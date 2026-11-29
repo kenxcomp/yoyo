@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # t3-cr-state.sh — configuration, branch state machine, active-round CAS coordinator,
-# and findings ledger for the t3-cr-loop T3 Code plugin (v1.0.0).
+# and findings ledger for the t3-cr-loop T3 Code plugin (v1.1.0).
 #
 # Subcommands:
 #   config-path
@@ -19,6 +19,7 @@
 #   cancel-round ROUND_DIR --owner T [--reason R]
 #   finish ROUND_DIR [--merged MERGED_JSON] [--dismissed-findings FILE] [--partial-approved REASON] [--ignore-project-config]
 #   ack-rules FP [--base REF] [--ignore-project-config] [NOTE...]
+#   accept-risk RISK_FP (--all | --classes C1,C2) [--base REF] [--ignore-project-config] --reason TEXT
 #   mark-converged [--post-rebase] [--base REF] [--round ROUND_DIR] [--ignore-project-config]
 #   release-state get | set KEY=VAL... | clear
 #   note TEXT...
@@ -36,7 +37,7 @@
 
 set -u
 
-SELF_VERSION="1.0.0"
+SELF_VERSION="1.1.0"
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 RULES="$HERE/review-rules.sh"
 PARSER="$HERE/parse-review.pl"
@@ -64,6 +65,10 @@ user_config_path() {
 
 branch_state_key() {
   printf '%s' "$1" | sed 's#/#__#g; s#[^A-Za-z0-9._-]#-#g'
+}
+
+compute_risk_fp() {
+  perl -MDigest::SHA=sha256_hex -e 'print substr(sha256_hex(join("|", @ARGV)), 0, 16)' -- "$1" "$2" "$3" "$4" "$5"
 }
 
 # Copy a regular non-symlink source file ONCE into an exclusively created (O_EXCL, 0600->0400)
@@ -1357,6 +1362,21 @@ cmd_next() {
     fi
   fi
 
+  # Priority 3b: pending 4h rule-file human approval on this exact HEAD/base/policy
+  rp_v=$(sget rules_pending_verdict); rp_r=$(sget rules_pending_round)
+  rp_h=$(sget rules_pending_head); rp_b=$(sget rules_pending_base_sha); rp_p=$(sget rules_pending_skip_p3)
+  if [ "$cs_explicit" -eq 0 ] && [ "$rp_v" = "needs-human" ] && [ -n "$rp_r" ] && [ "$rp_r" = "$(snum latest_finished_round)" ] && [ "$rp_h" = "$head" ] && [ "$rp_p" = "$SKIP_P3" ] && { [ -z "$base_sha" ] || [ "$rp_b" = "$base_sha" ]; }; then
+    printf 'PURPOSE=needs-human\nMODE=needs-human\nRULES_FP=%s\nREASON=rule-file edits awaiting human ack-rules before continuing\n' "$(sget rules_pending_fp)"
+    return 0
+  fi
+
+  # Priority 3c: 4r post-accept-risk confirmation round on this exact HEAD/base/policy (must not be preempted by ROUND_CAP)
+  rc_h=$(sget risk_confirm_head); rc_b=$(sget risk_confirm_base_sha); rc_p=$(sget risk_confirm_skip_p3)
+  if [ "$cs_explicit" -eq 0 ] && [ "$cs" -ge 1 ] && [ -n "$rc_h" ] && [ "$rc_h" = "$head" ] && [ "$rc_p" = "$SKIP_P3" ] && { [ -z "$base_sha" ] || [ "$rc_b" = "$base_sha" ]; }; then
+    printf 'PURPOSE=confirmation-full\nMODE=full\nPROFILE=default\nREASON=4r post-accept-risk confirmation round on the same HEAD (whole diff + ledger)\n'
+    return 0
+  fi
+
   # Priority 4: round cap -> step-back (council) or stop
   if [ "$ROUND_CAP" -gt 0 ] && [ "$dsb" -ge "$ROUND_CAP" ]; then
     if [ "$sbd" -lt "$MAX_STEP_BACKS" ]; then
@@ -1424,6 +1444,7 @@ write_prompt() {
     printf -- '- Read the findings ledger first: %s\n' "$LEDGER"
     printf -- '- Never re-report a ledger class unless its fix is incomplete or regressed — then set reopens to its id (e.g. "C3") and fill still_wrong.\n'
     printf -- '- Never re-report classes noted as deferred / accepted / wontfix.\n'
+    printf -- '- For classes noted as accepted-risk (known risk): skip ONLY within the exact user-confirmed instances, edge-case trigger condition, and impact scope; MUST still reopen with the original Cn id if new commits or rebases add new instances, widen trigger/impact, or escalate severity (e.g. to P0/P1).\n'
     printf '\nWHAT TO REPORT\n'
     printf -- '- Only definite, actionable correctness, data-safety, concurrency or performance bugs introduced or left incomplete by this change.\n'
     printf -- '- Report bug CLASSES, not isolated lines: pattern, EVERY instance in scope, systematic fix, and prevention at source.\n'
@@ -2612,9 +2633,22 @@ cmd_finish() {
   pv() { printf '%s\n' "$parsed" | sed -n "s/^$1=//p"; }
   c0=$(pv P0); c1=$(pv P1); c2=$(pv P2); c3=$(pv P3); total=$(pv TOTAL)
   new=$(pv NEW); reo=$(pv REOPENED); nxt=$(pv NEXT)
+  bp2=$(pv BLOCKING_P2); bp3=$(pv BLOCKING_P3)
   if [ "$total" -eq 0 ]; then verdict=clean
   elif [ $(( c0 + c1 + c2 )) -eq 0 ] && [ "$SKIP_P3" = "1" ]; then verdict=p3-only
   else verdict=dirty
+  fi
+  risk_acceptable=0; risk_classes=""
+  if [ "$verdict" = "dirty" ] && [ "$c0" -eq 0 ] && [ "$c1" -eq 0 ]; then
+    if [ "$SKIP_P3" = "1" ]; then
+      risk_classes="$bp2"
+    else
+      if [ -n "$bp2" ] && [ -n "$bp3" ]; then risk_classes="$bp2,$bp3"
+      elif [ -n "$bp2" ]; then risk_classes="$bp2"
+      else risk_classes="$bp3"
+      fi
+    fi
+    [ -n "$risk_classes" ] && risk_acceptable=1
   fi
 
   # Single-pass rule-file scan + render
@@ -2652,7 +2686,9 @@ cmd_finish() {
   new_bch=$(sget base_converged_head); new_bcb=$(sget base_converged_base_sha)
   new_bcp=$(sget base_converged_skip_p3); new_bcr=$(sget base_converged_round)
   new_prh=$(sget post_rebase_confirmed_head); new_prb=$(sget post_rebase_confirmed_base_sha); new_prr=$(sget post_rebase_confirmed_round)
-  rp_fp=""; rp_verdict=""; rp_round=""; rp_head=""; rp_base=""; rp_p3=""; rp_mode=""; rp_tf=""; rp_hm=""
+  rp_fp=""; rp_verdict=""; rp_round=""; rp_head=""; rp_base=""; rp_p3=""; rp_mode=""; rp_tf=""; rp_hm=""; rp_raf=""
+  rk_fp=""; rk_round=""; rk_head=""; rk_base=""; rk_p3=""; rk_mode=""; rk_purpose=""; rk_tf=""; rk_hm=""; rk_classes=""; rk_ro=""; rk_rfp=""
+  rk_pbch=""; rk_pbcb=""; rk_pbcp=""; rk_pbcr=""
 
   case "$verdict" in
     clean|p3-only)
@@ -2669,9 +2705,18 @@ cmd_finish() {
       rp_tf="$cur_tf"; rp_hm="$cur_hm"
       ;;
     dirty)
+      if [ "$risk_acceptable" = "1" ] && [ "$purpose" = "post-rebase-confirmation" ]; then
+        rk_pbch="$new_bch"; rk_pbcb="$new_bcb"; rk_pbcp="$new_bcp"; rk_pbcr="$new_bcr"
+      fi
       new_cs=0; new_lch=""; new_lcb=""; new_lcp=""; new_lcm=""
       new_bch=""; new_bcb=""; new_bcp=""; new_bcr=""
       new_prh=""; new_prb=""; new_prr=""
+      if [ "$risk_acceptable" = "1" ]; then
+        rk_fp=$(compute_risk_fp "$n" "$risk_classes" "$reviewed" "$rbase" "$SKIP_P3")
+        rk_round="$n"; rk_head="$reviewed"; rk_base="$rbase"; rk_p3="$SKIP_P3"
+        rk_mode="$mode"; rk_purpose="$purpose"; rk_tf="$cur_tf"; rk_hm="$cur_hm"
+        rk_classes="$risk_classes"; rk_ro="$rules_open"; rk_rfp="$rules_fp"
+      fi
       ;;
   esac
 
@@ -2744,6 +2789,29 @@ cmd_finish() {
     "rules_pending_mode=$rp_mode" \
     "rules_pending_tree_fp=$rp_tf" \
     "rules_pending_head_moves=$rp_hm" \
+    "rules_pending_risk_accepted_full=$rp_raf" \
+    "risk_pending_fp=$rk_fp" \
+    "risk_pending_round=$rk_round" \
+    "risk_pending_head=$rk_head" \
+    "risk_pending_base_sha=$rk_base" \
+    "risk_pending_skip_p3=$rk_p3" \
+    "risk_pending_mode=$rk_mode" \
+    "risk_pending_purpose=$rk_purpose" \
+    "risk_pending_tree_fp=$rk_tf" \
+    "risk_pending_head_moves=$rk_hm" \
+    "risk_pending_classes=$rk_classes" \
+    "risk_pending_rules_open=$rk_ro" \
+    "risk_pending_rules_fp=$rk_rfp" \
+    "risk_pending_prev_bch=$rk_pbch" \
+    "risk_pending_prev_bcb=$rk_pbcb" \
+    "risk_pending_prev_bcp=$rk_pbcp" \
+    "risk_pending_prev_bcr=$rk_pbcr" \
+    "risk_confirm_head=" "risk_confirm_base_sha=" "risk_confirm_skip_p3=" \
+    "risk_last_accepted_fp=" "risk_last_accepted_round=" "risk_last_accepted_head=" \
+    "risk_last_accepted_base_sha=" "risk_last_accepted_skip_p3=" "risk_last_accepted_tree_fp=" \
+    "risk_last_accepted_head_moves=" "risk_last_accepted_classes=" "risk_last_accepted_remaining=" \
+    "risk_last_accepted_all=" "risk_last_accepted_next_action=" "risk_last_accepted_next_fp=" \
+    "risk_last_accepted_clean_streak=" "risk_last_accepted_rules_fp=" \
     "active_round_dir=$new_ar"
 
   recurring=$(compute_recurring "$tx_dir/ledger.full")
@@ -2751,6 +2819,7 @@ cmd_finish() {
     printf 'VERDICT=%s\nPURPOSE=%s\nMODE=%s\nROUND=%s\nP0=%s\nP1=%s\nP2=%s\nP3=%s\n' \
       "$verdict" "$purpose" "$mode" "$n" "$c0" "$c1" "$c2" "$c3"
     printf 'NEW_CLASSES=%s\nREOPENED=%s\nRECURRING=%s\n' "$new" "$reo" "$recurring"
+    printf 'RISK_ACCEPTABLE=%s\nRISK_CLASSES=%s\nRISK_FP=%s\n' "$risk_acceptable" "$risk_classes" "$rk_fp"
     printf 'DIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nCLEAN_STREAK=%s\n' \
       "$new_dsb" "$ROUND_CAP" "$new_sbd" "$MAX_STEP_BACKS" "$new_cs"
     printf 'REVIEWED_HEAD=%s\nBASE_SHA=%s\nRESULT=%s\nRESULT_JSON=%s\nLEDGER=%s\n' \
@@ -2809,7 +2878,10 @@ cmd_ack_rules() {
   fi
 
   cur_cs=$(snum clean_streak)
-  if [ "$phead" = "$(sget last_clean_head)" ] && [ "$pbase" = "$(sget last_clean_base_sha)" ] && [ "$pp3" = "$(sget last_clean_skip_p3)" ]; then
+  praf=$(sget rules_pending_risk_accepted_full)
+  if [ "$praf" = "1" ] && [ "$pmode" = "full" ]; then
+    new_cs=2
+  elif [ "$phead" = "$(sget last_clean_head)" ] && [ "$pbase" = "$(sget last_clean_base_sha)" ] && [ "$pp3" = "$(sget last_clean_skip_p3)" ]; then
     new_cs=$(( cur_cs + 1 ))
   else
     new_cs=1
@@ -2818,16 +2890,23 @@ cmd_ack_rules() {
   tx_dir="$STATE_DIR/tx-ack.$$"
   mkdir -p "$tx_dir" || die "cannot create $tx_dir"
   {
-    cat "$LEDGER"
+    cat "$LEDGER" &&
     printf -- '- note %s @%s: rule-file edits approved by a person (fingerprint %s)%s\n' \
       "$(now_utc)" "$(git rev-parse --short HEAD)" "$fp" "${*:+ — $*}"
   } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare ack ledger"; }
+
+  rc_h=""; rc_b=""; rc_p=""
+  if [ "$new_cs" -eq 1 ] && [ "$pmode" = "incremental" ] && [ "$(sget risk_last_accepted_round)" = "$pround" ]; then
+    rc_h="$phead"; rc_b="$pbase"; rc_p="$pp3"
+  fi
 
   build_state_file "$tx_dir/state.full" \
     "rules_ack_fp=$fp" \
     "rules_pending_fp=" "rules_pending_verdict=" "rules_pending_round=" \
     "rules_pending_head=" "rules_pending_base_sha=" "rules_pending_skip_p3=" \
     "rules_pending_mode=" "rules_pending_tree_fp=" "rules_pending_head_moves=" \
+    "rules_pending_risk_accepted_full=" \
+    "risk_confirm_head=$rc_h" "risk_confirm_base_sha=$rc_b" "risk_confirm_skip_p3=$rc_p" \
     "clean_streak=$new_cs" \
     "last_clean_head=$phead" "last_clean_base_sha=$pbase" \
     "last_clean_skip_p3=$pp3" "last_clean_mode=$pmode"
@@ -2835,6 +2914,248 @@ cmd_ack_rules() {
   commit_tx "$tx_dir" ack-rules
   rm -rf "$tx_dir"
   printf 'ACKED=%s\nCLEAN_STREAK=%s\n' "$fp" "$new_cs"
+}
+
+cmd_accept_risk() {
+  resolve_paths; ensure_state
+  fp_arg="${1:-}"
+  case "$fp_arg" in
+    ''|-*) die "accept-risk: RISK_FP positional argument is required before flags" ;;
+    *) shift ;;
+  esac
+  all_flag=0; classes_arg=""; base_arg=""; reason_arg=""; ign_arg=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --all) all_flag=1; shift ;;
+      --classes) [ $# -ge 2 ] || die "accept-risk: --classes requires a comma-separated list"; classes_arg="$2"; shift 2 ;;
+      --base) [ $# -ge 2 ] || die "accept-risk: --base requires a value"; base_arg="$2"; shift 2 ;;
+      --reason) [ $# -ge 2 ] || die "accept-risk: --reason requires a value"; reason_arg="$2"; shift 2 ;;
+      --ignore-project-config) ign_arg=1; shift ;;
+      --use-project-config) ign_arg=0; shift ;;
+      *) die "accept-risk: unknown arg '$1'" ;;
+    esac
+  done
+  resolve_knobs "$ign_arg"
+  if [ "$all_flag" -eq 1 ] && [ -n "$classes_arg" ]; then
+    die "accept-risk: pass either --all or --classes, not both"
+  fi
+  if [ "$all_flag" -eq 0 ] && [ -z "$classes_arg" ]; then
+    die "accept-risk: --all or --classes C1,C2 is required"
+  fi
+  reason_clean=$(printf '%s' "$reason_arg" | tr '\r\n' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  [ -n "$reason_clean" ] || die "accept-risk: non-empty --reason (business impact & user confirmation) is required"
+
+  ar=$(sget active_round_dir)
+  if [ -n "$ar" ] && [ -d "$ar" ] && [ ! -f "$ar/finished" ]; then
+    die "accept-risk: active round in progress ($ar) — finish or cancel-round first"
+  fi
+
+  head=$(git rev-parse HEAD) || die "accept-risk: cannot resolve HEAD"
+  lfr=$(snum latest_finished_round)
+
+  # Idempotent replay after pending.tx recovery or retried identical call
+  la_fp=$(sget risk_last_accepted_fp)
+  if [ -n "$la_fp" ] && [ "$fp_arg" = "$la_fp" ] && [ "$(sget risk_last_accepted_round)" = "$lfr" ]; then
+    la_head=$(sget risk_last_accepted_head); la_base=$(sget risk_last_accepted_base_sha)
+    la_p3=$(sget risk_last_accepted_skip_p3); la_tf=$(sget risk_last_accepted_tree_fp); la_hm=$(sget risk_last_accepted_head_moves)
+    [ "$head" = "$la_head" ] || die "accept-risk: replay HEAD mismatch"
+    [ "$SKIP_P3" = "$la_p3" ] || die "accept-risk: replay CR_LOOP_SKIP_P3 mismatch"
+    if [ -n "$base_arg" ]; then
+      bsha=$(git rev-parse --verify --quiet "$base_arg^{commit}") || die "accept-risk: --base '$base_arg' does not resolve"
+      [ "$bsha" = "$la_base" ] || die "accept-risk: replay base mismatch"
+    fi
+    if [ -n "$la_hm" ]; then
+      cur_hm=$(head_moves) || die "accept-risk: cannot read HEAD reflog"
+      [ "$cur_hm" = "$la_hm" ] || die "accept-risk: HEAD moved since accepted round"
+    fi
+    if [ -n "$la_tf" ]; then
+      cur_tf=$(tree_fp_v2) || die "accept-risk: cannot snapshot working tree"
+      [ "$cur_tf" = "$la_tf" ] || die "accept-risk: working tree changed since accepted round"
+    fi
+    la_all=$(sget risk_last_accepted_all); la_cls=$(sget risk_last_accepted_classes)
+    if [ "$all_flag" -eq 1 ]; then
+      [ "$la_all" = "1" ] || die "accept-risk: replay mismatch (previous call for $fp_arg was not --all)"
+    else
+      norm_req=$(printf '%s' "$classes_arg" | tr -d '[:space:]')
+      [ "$norm_req" = "$la_cls" ] || die "accept-risk: replay mismatch (previous call accepted '$la_cls', not '$norm_req')"
+    fi
+    la_rem=$(sget risk_last_accepted_remaining); la_act=$(sget risk_last_accepted_next_action)
+    la_nfp=$(sget risk_last_accepted_next_fp); la_cs=$(sget risk_last_accepted_clean_streak); la_rfp=$(sget risk_last_accepted_rules_fp)
+    printf 'IDEMPOTENT_REPLAY=1\nACCEPTED_RISK=%s\nREMAINING_RISK_CLASSES=%s\n' "$la_cls" "$la_rem"
+    [ -n "$la_nfp" ] && printf 'NEXT_RISK_FP=%s\n' "$la_nfp"
+    [ -n "$la_rfp" ] && printf 'RULES_FP=%s\n' "$la_rfp"
+    [ -n "$la_cs" ] && printf 'CLEAN_STREAK=%s\n' "$la_cs"
+    printf 'NEXT_ACTION=%s\n' "$la_act"
+    return 0
+  fi
+
+  rfp_pending=$(sget risk_pending_fp); rround=$(sget risk_pending_round); rclasses=$(sget risk_pending_classes)
+  [ -n "$rfp_pending" ] && [ -n "$rround" ] && [ -n "$rclasses" ] || die "accept-risk: no P0/P1-free risk-acceptable findings awaiting confirmation"
+  [ "$fp_arg" = "$rfp_pending" ] || die "accept-risk: RISK_FP '$fp_arg' does not match pending ($rfp_pending)"
+  [ "$rround" = "$lfr" ] || die "accept-risk: pending risk confirmation (round $rround) superseded by round $lfr"
+
+  rhead=$(sget risk_pending_head); rbase=$(sget risk_pending_base_sha)
+  rp3=$(sget risk_pending_skip_p3); rmode=$(sget risk_pending_mode)
+  rpurpose=$(sget risk_pending_purpose)
+  rtf=$(sget risk_pending_tree_fp); rhm=$(sget risk_pending_head_moves)
+  rro=$(sget risk_pending_rules_open); rrfp=$(sget risk_pending_rules_fp)
+  rpbch=$(sget risk_pending_prev_bch); rpbcb=$(sget risk_pending_prev_bcb)
+  rpbcp=$(sget risk_pending_prev_bcp); rpbcr=$(sget risk_pending_prev_bcr)
+
+  [ "$head" = "$rhead" ] || die "accept-risk: HEAD mismatch (expected $rhead, got $head)"
+  [ "$SKIP_P3" = "$rp3" ] || die "accept-risk: CR_LOOP_SKIP_P3 mismatch"
+  if [ -n "$base_arg" ]; then
+    bsha=$(git rev-parse --verify --quiet "$base_arg^{commit}") || die "accept-risk: --base '$base_arg' does not resolve"
+    [ "$bsha" = "$rbase" ] || die "accept-risk: base mismatch (expected $rbase, got $bsha)"
+  fi
+  if [ -n "$rhm" ]; then
+    cur_hm=$(head_moves) || die "accept-risk: cannot read HEAD reflog"
+    [ "$cur_hm" = "$rhm" ] || die "accept-risk: HEAD moved and returned since round $rround"
+  fi
+  if [ -n "$rtf" ]; then
+    cur_tf=$(tree_fp_v2) || die "accept-risk: cannot snapshot working tree"
+    [ "$cur_tf" = "$rtf" ] || die "accept-risk: working tree changed since round $rround"
+  fi
+
+  if [ "$all_flag" -eq 1 ]; then
+    req_classes="$rclasses"
+  else
+    req_classes="$classes_arg"
+  fi
+
+  split_out=$(perl -e '
+    use strict; use warnings;
+    my ($allowed_csv, $req_csv, $rnd) = @ARGV;
+    my @allowed = grep { length } split /,/, $allowed_csv;
+    my %allowed_set = map { $_ => 1 } @allowed;
+    my @req = split /,/, $req_csv, -1;
+    @req or die "empty --classes\n";
+    my (%seen, @acc);
+    for my $raw (@req) {
+      my $c = $raw; $c =~ s/^\s+|\s+$//g;
+      $c =~ /\AC[1-9][0-9]*\z/ or die "invalid class id \x27$raw\x27\n";
+      die "duplicate class id \x27$c\x27\n" if $seen{$c}++;
+      die "class \x27$c\x27 is not an open P0/P1-free finding from round $rnd (allowed: $allowed_csv)\n" unless $allowed_set{$c};
+      push @acc, $c;
+    }
+    my @rem = grep { !$seen{$_} } @allowed;
+    print "ACCEPTED=", join(",", @acc), "\n";
+    print "REMAINING=", join(",", @rem), "\n";
+  ' -- "$rclasses" "$req_classes" "$rround" 2>&1) || die "accept-risk: $split_out"
+
+  accepted_csv=$(printf '%s\n' "$split_out" | sed -n 's/^ACCEPTED=//p' | head -n 1)
+  remaining_csv=$(printf '%s\n' "$split_out" | sed -n 's/^REMAINING=//p' | head -n 1)
+
+  tx_dir="$STATE_DIR/tx-risk.$$"
+  mkdir -p "$tx_dir" || die "cannot create $tx_dir"
+  {
+    cat "$LEDGER" &&
+    printf -- '- note %s @%s: accepted-risk (known risk, confirmed by user; round %s; fp %s; scoped to confirmed instances/trigger/impact): %s — %s\n' \
+      "$(now_utc)" "$(git rev-parse --short HEAD)" "$rround" "$fp_arg" "$accepted_csv" "$reason_clean"
+  } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare accept-risk ledger"; }
+
+  if [ -n "$remaining_csv" ]; then
+    next_rfp=$(compute_risk_fp "$rround" "$remaining_csv" "$rhead" "$rbase" "$rp3")
+    build_state_file "$tx_dir/state.full" \
+      "risk_pending_fp=$next_rfp" \
+      "risk_pending_classes=$remaining_csv" \
+      "risk_last_accepted_fp=$fp_arg" "risk_last_accepted_round=$rround" \
+      "risk_last_accepted_head=$rhead" "risk_last_accepted_base_sha=$rbase" \
+      "risk_last_accepted_skip_p3=$rp3" "risk_last_accepted_tree_fp=$rtf" \
+      "risk_last_accepted_head_moves=$rhm" "risk_last_accepted_classes=$accepted_csv" \
+      "risk_last_accepted_remaining=$remaining_csv" "risk_last_accepted_all=$all_flag" \
+      "risk_last_accepted_next_action=fix-remaining" "risk_last_accepted_next_fp=$next_rfp" \
+      "risk_last_accepted_clean_streak=" "risk_last_accepted_rules_fp="
+    commit_tx "$tx_dir" accept-risk
+    rm -rf "$tx_dir"
+    printf 'ACCEPTED_RISK=%s\nREMAINING_RISK_CLASSES=%s\nNEXT_RISK_FP=%s\nNEXT_ACTION=fix-remaining\n' \
+      "$accepted_csv" "$remaining_csv" "$next_rfp"
+    return 0
+  fi
+
+  # All blocking low-ROI findings in this round have been accepted by the user.
+  cur_dsb=$(snum dirty_since_step_back)
+  new_dsb="$cur_dsb"
+  [ "$new_dsb" -gt 0 ] && new_dsb=$(( new_dsb - 1 ))
+
+  eff_mode="$rmode"
+  [ "$eff_mode" = "step-back" ] && eff_mode="full"
+
+  # Never bypass unapproved rule-file edits (4h needs-human).
+  if [ "$rro" = "1" ] && [ -n "$rrfp" ] && [ "$rrfp" != "$(sget rules_ack_fp)" ]; then
+    raf=0; [ "$eff_mode" = "full" ] && raf=1
+    restore_bch="$(sget base_converged_head)"; restore_bcb="$(sget base_converged_base_sha)"
+    restore_bcp="$(sget base_converged_skip_p3)"; restore_bcr="$(sget base_converged_round)"
+    if [ "$rpurpose" = "post-rebase-confirmation" ] && [ -n "$rpbch" ]; then
+      restore_bch="$rpbch"; restore_bcb="$rpbcb"; restore_bcp="$rpbcp"; restore_bcr="$rpbcr"
+    fi
+    build_state_file "$tx_dir/state.full" \
+      "dirty_since_step_back=$new_dsb" \
+      "base_converged_head=$restore_bch" "base_converged_base_sha=$restore_bcb" \
+      "base_converged_skip_p3=$restore_bcp" "base_converged_round=$restore_bcr" \
+      "risk_pending_fp=" "risk_pending_round=" "risk_pending_head=" "risk_pending_base_sha=" \
+      "risk_pending_skip_p3=" "risk_pending_mode=" "risk_pending_purpose=" \
+      "risk_pending_tree_fp=" "risk_pending_head_moves=" "risk_pending_classes=" \
+      "risk_pending_rules_open=" "risk_pending_rules_fp=" \
+      "risk_pending_prev_bch=" "risk_pending_prev_bcb=" "risk_pending_prev_bcp=" "risk_pending_prev_bcr=" \
+      "risk_confirm_head=" "risk_confirm_base_sha=" "risk_confirm_skip_p3=" \
+      "risk_last_accepted_fp=$fp_arg" "risk_last_accepted_round=$rround" \
+      "risk_last_accepted_head=$rhead" "risk_last_accepted_base_sha=$rbase" \
+      "risk_last_accepted_skip_p3=$rp3" "risk_last_accepted_tree_fp=$rtf" \
+      "risk_last_accepted_head_moves=$rhm" "risk_last_accepted_classes=$accepted_csv" \
+      "risk_last_accepted_remaining=" "risk_last_accepted_all=$all_flag" \
+      "risk_last_accepted_next_action=needs-human" "risk_last_accepted_next_fp=" \
+      "risk_last_accepted_clean_streak=" "risk_last_accepted_rules_fp=$rrfp" \
+      "rules_pending_fp=$rrfp" "rules_pending_verdict=needs-human" "rules_pending_round=$rround" \
+      "rules_pending_head=$rhead" "rules_pending_base_sha=$rbase" "rules_pending_skip_p3=$rp3" \
+      "rules_pending_mode=$eff_mode" "rules_pending_tree_fp=$rtf" "rules_pending_head_moves=$rhm" \
+      "rules_pending_risk_accepted_full=$raf"
+    commit_tx "$tx_dir" accept-risk
+    rm -rf "$tx_dir"
+    printf 'ACCEPTED_RISK=%s\nREMAINING_RISK_CLASSES=\nRULES_FP=%s\nNEXT_ACTION=needs-human\n' \
+      "$accepted_csv" "$rrfp"
+    return 0
+  fi
+
+  rc_h=""; rc_b=""; rc_p=""
+  if [ "$eff_mode" = "full" ]; then
+    new_cs=2
+    next_act="converged"
+  else
+    new_cs=1
+    next_act="confirmation-full"
+    rc_h="$rhead"; rc_b="$rbase"; rc_p="$rp3"
+  fi
+  restore_bch="$(sget base_converged_head)"; restore_bcb="$(sget base_converged_base_sha)"
+  restore_bcp="$(sget base_converged_skip_p3)"; restore_bcr="$(sget base_converged_round)"
+  if [ "$rpurpose" = "post-rebase-confirmation" ] && [ -n "$rpbch" ]; then
+    restore_bch="$rpbch"; restore_bcb="$rpbcb"; restore_bcp="$rpbcp"; restore_bcr="$rpbcr"
+  fi
+
+  build_state_file "$tx_dir/state.full" \
+    "dirty_since_step_back=$new_dsb" \
+    "clean_streak=$new_cs" \
+    "last_clean_head=$rhead" "last_clean_base_sha=$rbase" \
+    "last_clean_skip_p3=$rp3" "last_clean_mode=$eff_mode" \
+    "base_converged_head=$restore_bch" "base_converged_base_sha=$restore_bcb" \
+    "base_converged_skip_p3=$restore_bcp" "base_converged_round=$restore_bcr" \
+    "risk_confirm_head=$rc_h" "risk_confirm_base_sha=$rc_b" "risk_confirm_skip_p3=$rc_p" \
+    "risk_pending_fp=" "risk_pending_round=" "risk_pending_head=" "risk_pending_base_sha=" \
+    "risk_pending_skip_p3=" "risk_pending_mode=" "risk_pending_purpose=" \
+    "risk_pending_tree_fp=" "risk_pending_head_moves=" "risk_pending_classes=" \
+    "risk_pending_rules_open=" "risk_pending_rules_fp=" \
+    "risk_pending_prev_bch=" "risk_pending_prev_bcb=" "risk_pending_prev_bcp=" "risk_pending_prev_bcr=" \
+    "risk_last_accepted_fp=$fp_arg" "risk_last_accepted_round=$rround" \
+    "risk_last_accepted_head=$rhead" "risk_last_accepted_base_sha=$rbase" \
+    "risk_last_accepted_skip_p3=$rp3" "risk_last_accepted_tree_fp=$rtf" \
+    "risk_last_accepted_head_moves=$rhm" "risk_last_accepted_classes=$accepted_csv" \
+    "risk_last_accepted_remaining=" "risk_last_accepted_all=$all_flag" \
+    "risk_last_accepted_next_action=$next_act" "risk_last_accepted_next_fp=" \
+    "risk_last_accepted_clean_streak=$new_cs" "risk_last_accepted_rules_fp="
+  commit_tx "$tx_dir" accept-risk
+  rm -rf "$tx_dir"
+  printf 'ACCEPTED_RISK=%s\nREMAINING_RISK_CLASSES=\nCLEAN_STREAK=%s\nNEXT_ACTION=%s\n' \
+    "$accepted_csv" "$new_cs" "$next_act"
 }
 
 cmd_mark_converged() {
@@ -3009,7 +3330,7 @@ cmd_paths() { resolve_paths; validate_branch_ownership; printf 'STATE_DIR=%s\nLE
 
 sub="${1:-}"
 case "$sub" in
-  init|next|prepare|claim-slot|record-dispatch|update-slot|record-result|round-summary|cancel-round|finish|ack-rules|mark-converged|release-state|note|add|reset)
+  init|next|prepare|claim-slot|record-dispatch|update-slot|record-result|round-summary|cancel-round|finish|ack-rules|accept-risk|mark-converged|release-state|note|add|reset)
     [ -n "${T3_CR_LOCK_HELD:-}" ] || with_branch_lock "$@" ;;
 esac
 [ $# -gt 0 ] && shift
@@ -3029,6 +3350,7 @@ case "$sub" in
   cancel-round)              cmd_cancel_round "$@" ;;
   finish)                    cmd_finish "$@" ;;
   ack-rules)                 cmd_ack_rules "$@" ;;
+  accept-risk)               cmd_accept_risk "$@" ;;
   mark-converged)            cmd_mark_converged "$@" ;;
   release-state)             cmd_release_state "$@" ;;
   note)                      cmd_note "$@" ;;

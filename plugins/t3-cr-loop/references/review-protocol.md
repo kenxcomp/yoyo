@@ -204,11 +204,28 @@ Inspect current slot state with `bash "$T3_STATE" round-summary "$ROUND_DIR"`.
 - **4h. Rule-file edits need a person** (`VERDICT=needs-human`):
   - Show `RULE|` lines, `review.md`'s rule-file section, and `git diff <BASE_SHA>...<REVIEWED_HEAD> -- <paths>`.
   - Ask the user (host prompt tool / dialogue):
-    - **(A) Approve**: run `bash "$T3_STATE" ack-rules <RULES_FP> --base "$BASE" "<who / why>"` (atomically commits approval and updates `CLEAN_STREAK=` via normal 4a rules), then continue with **4a**.
+    - **(A) Approve**: run `bash "$T3_STATE" ack-rules <RULES_FP> --base "$BASE" "<who / why>"` (atomically commits approval and updates `CLEAN_STREAK=` via normal 4a rules; if `ack-rules` follows a full-round `accept-risk`, `CLEAN_STREAK` reaches `2` directly), then continue with **4a**.
     - **(B) Restore rules**: revert removed/rewritten/type-changed rule lines, commit (step 6), return to step 3.
     - **(C) Stop**: handoff with `Stop reason: rule-edits-declined`.
   - "No response" is never consent; an agent never approves its own rule edits.
-- **4b. Dirty**: if `MODE == step-back`, follow **4s**; else follow **step 5**.
+- **4r. Low-ROI edge-case known-risk gate** (`VERDICT=dirty` AND `RISK_ACCEPTABLE=1`, i.e. **`P0 == 0 && P1 == 0`**):
+  - **Hard guard**: NEVER enter 4r when `P0 > 0` or `P1 > 0` (`t3-cr-state.sh accept-risk` enforces this fail-closed).
+  - Inspect the cited code for every class in `RISK_CLASSES=`. Only when the remaining findings are **edge-case issues with low fix ROI** (rare trigger condition, disproportionate implementation/regression cost vs. real-world value), pause and present each candidate `Cn` to the user with:
+    1. **边界触发条件**（为什么是边缘场景）
+    2. **业务影响**（中文直白说明对用户/业务的真实影响）
+    3. **修复 ROI 评估**（改动面、引入回归的风险 vs 收益）
+  - Ask the user explicitly via host prompt tool (`ask_question` / dialogue) — **"No response" is never consent; an agent NEVER marks known risk on its own** (always bind the call to the exact `RISK_FP=` printed by `finish`, or `NEXT_RISK_FP=` after a partial acceptance, so a stale round can never accept a newer round's findings):
+    - **(A) 全部标记为已知风险（Accepted Risk），不再复审**: run:
+      ```bash
+      bash "$T3_STATE" accept-risk "<RISK_FP>" --all --base "$BASE" --reason "<concise business impact & user confirmation>"
+      ```
+      Then follow `NEXT_ACTION=` returned by `accept-risk`:
+      - `converged` (when the round was `full` or `step-back` — whole branch diff already reviewed with zero P0/P1): run `mark-converged` (or `mark-converged --post-rebase` inside PR Step 8.0) and proceed directly to **step 8** (0 extra review rounds).
+      - `confirmation-full` (when the round was `incremental`): return to **step 3** for **1** `confirmation-full` round (reviewers read `ledger.md`, skip `accepted-risk` classes ONLY within the user-confirmed instances/trigger/impact scope, and MUST reopen with the original `Cn` if new commits/rebases add instances, widen impact, or escalate severity to P0/P1).
+      - `needs-human` (unapproved rule-file edits also exist on this HEAD): proceed to **4h** (`ack-rules`) before converging.
+    - **(B) 部分标记为已知风险，其余修复**: run `bash "$T3_STATE" accept-risk "<RISK_FP>" --classes <C...> --base "$BASE" --reason "<business impact & user confirmation>"` (`NEXT_ACTION=fix-remaining`, returning `NEXT_RISK_FP=` for any further acceptance), then proceed to **step 5** (or **4s** on `step-back`) to fix ONLY `REMAINING_RISK_CLASSES=`.
+    - **(C) 全部修复**: proceed directly to **4b** (`step 5` or `4s`) as usual.
+- **4b. Dirty**: if `MODE == step-back`, follow **4s**; else follow **step 5** (skipping any classes already accepted in **4r**).
 - **4c. Step-back exhausted** (`PURPOSE=stop`): write `step-back-exhausted` handoff and ask the user:
   - (A) Authorize one more step-back (`CR_LOOP_MAX_STEP_BACKS=<done+1>`), (B) Split work, (C) Manual redesign, (D) Stop.
 - **4s. Step-back procedure** (replaces step 5 for one round):
@@ -253,9 +270,10 @@ Write `.cr-loop-handoff-round-<N>.md` at the repo root (ignored by `t3-cr-state.
 ### 9b. Final report (always)
 - **Rounds & Models**: rounds executed by purpose/mode, models participated per round (and any absent models on approved partial council rounds).
 - **Classes**: new, reopened, recurring, codified artifacts, out-of-scope items.
+- **Accepted / Known Risks**: every class marked `accepted-risk` by the user via `4r` (`Cn`, edge-case trigger, Chinese business impact, and confirmation reason), or `none`.
 - **Tests**: commands run and final green status.
 - **Commits**: `git log --oneline $START..HEAD`.
-- **Stop reason & handoff path** (when written) + **Confirmation** (when converged: last two rounds clean on `<sha>`, second over whole diff).
+- **Stop reason & handoff path** (when written) + **Confirmation** (when converged: report actual basis on `<sha>` — either two consecutive clean rounds with second over whole diff, OR Step 4r user-accepted known risks naming the exact rounds executed, accepted `Cn` classes, and whether an extra `confirmation-full` round ran; never claim "two clean rounds" when converged directly via 4r).
 - **Business-impact summary** (中文；始终输出，不可省略):
   - **有业务可观测改动** → 3–8 行中文（首行总览 + 按 commit 顺序描述“旧行为 → 新行为”）。
   - **全部为代码层重构** → 仅输出一行固定字面值 `无业务逻辑影响`。

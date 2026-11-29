@@ -52,6 +52,7 @@ Child review delegates run with `role: "review"`, `mode: "async"`, and `isolatio
   2. Deterministic host rule inspection (`scripts/review-rules.sh`, raw git modes & blobs, immune to `.gitattributes` and `diff.relative=true`) blocking removed/rewritten/deleted/binary/symlink/gitlink rule edits with `VERDICT=needs-human` until explicitly approved via `ack-rules`.
   3. JSON-only child responses validated fail-closed (`scripts/parse-review.pl`), plus start/finish `tree_fp` (v2) drift checks covering tracked diffs and non-ignored, non-handoff untracked files (gitignored files, edited-and-reverted files, git metadata, and startup-loaded instructions are outside `tree_fp`'s visibility).
   4. Project `.t3-cr-loop.json` provider authorization: any `providerInstanceId` not in the user's `authorizedProviders` requires explicit user approval before sending repo context.
+  5. Low-ROI edge-case known-risk gate (`4r` / `t3-cr-state.sh accept-risk`, v1.1.0): strictly gated to rounds with `P0=0 && P1=0 && RISK_ACCEPTABLE=1`. Presents edge-case trigger, Chinese business impact, and fix-ROI rationale for explicit user confirmation (never auto-accepted; never bypasses rule-file `needs-human`). Accepting all findings on a `full`/`step-back` round converges immediately (`0` extra review rounds); on an `incremental` round, records `accepted-risk` in the ledger and runs `1` `confirmation-full` round. All accepted risks are transparently recorded in the final report and PR body.
 
 ## Running Regression Tests
 
