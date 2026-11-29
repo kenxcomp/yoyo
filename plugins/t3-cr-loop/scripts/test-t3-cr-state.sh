@@ -1218,5 +1218,193 @@ mkdir -p "$UNB_HOST/nested-unb"
   [ "$rc_u" -eq 0 ] && ! printf '%s' "$err_u" | grep -q "fatal: Needed a single revision"
 ) && ok || bad "t3 prepare leaked unborn stderr or failed on unborn nested gitdir"
 
+# --- 9. Low-ROI edge-case known-risk gate (accept-risk, v1.1.0) ---
+RK_REPO="$TMP/t3-risk-repo"
+mkdir -p "$RK_REPO" && (
+  cd "$RK_REPO" || exit 2
+  git init -q -b main . && git config user.email t@example.invalid && git config user.name t
+  printf 'a\n' > app.txt
+  printf '# REVIEW\n\n## keep-invariant\nKeep invariant.\n' > REVIEW.md
+  git add . && git commit -qm base
+  git switch -qc feat/risk
+  printf 'b\n' >> app.txt && git commit -qam change1
+
+  F_P1="$TMP/rk-p1.json"
+  cat > "$F_P1" <<'EOF'
+{
+  "summary": "Has P1",
+  "verdict": "findings",
+  "findings": [{
+    "severity": "P1", "reopens": "", "title": "Real P1 bug", "location": "app.txt:2",
+    "pattern": "broken check", "still_wrong": "", "instances": ["app.txt:2"],
+    "fix": "fix check", "prevent": "add test"
+  }],
+  "step_back": [], "out_of_scope": []
+}
+EOF
+  F_P2_TWO="$TMP/rk-p2-two.json"
+  cat > "$F_P2_TWO" <<'EOF'
+{
+  "summary": "Two edge-case P2s",
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P2", "reopens": "", "title": "Rare race edge case A", "location": "app.txt:1",
+      "pattern": "edge A", "still_wrong": "", "instances": ["app.txt:1"],
+      "fix": "complex lock", "prevent": "stress test"
+    },
+    {
+      "severity": "P2", "reopens": "", "title": "Rare race edge case B", "location": "app.txt:2",
+      "pattern": "edge B", "still_wrong": "", "instances": ["app.txt:2"],
+      "fix": "refactor state", "prevent": "unit test"
+    }
+  ],
+  "step_back": [], "out_of_scope": []
+}
+EOF
+  F_P2_ONE="$TMP/rk-p2-one.json"
+  cat > "$F_P2_ONE" <<'EOF'
+{
+  "summary": "One edge-case P2",
+  "verdict": "findings",
+  "findings": [{
+    "severity": "P2", "reopens": "", "title": "Rare incremental edge case", "location": "app.txt:3",
+    "pattern": "edge C", "still_wrong": "", "instances": ["app.txt:3"],
+    "fix": "rewrite", "prevent": "guard"
+  }],
+  "step_back": [], "out_of_scope": []
+}
+EOF
+
+  run_single_round() {
+    _purp="$1"; _mode="$2"; _infile="$3"; _since="${4:-}"
+    _po=$(bash "$ST" prepare --purpose "$_purp" --mode "$_mode" --base main ${_since:+--since "$_since"} --slots s1 --owner "$OWNER") || return 2
+    _rd=$(printf '%s\n' "$_po" | kv ROUND_DIR)
+    bash "$ST" claim-slot "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null || return 2
+    bash "$ST" record-dispatch "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t-$_purp-$$" --child-thread-id "ct-$_purp-$$" >/dev/null || return 2
+    bash "$ST" record-result "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t-$_purp-$$" --input "$_infile" >/dev/null || return 2
+    bash "$ST" finish "$_rd"
+  }
+
+  # 9a. P1 round MUST emit RISK_ACCEPTABLE=0 and reject accept-risk fail-closed
+  out_r1=$(run_single_round initial-full full "$F_P1")
+  [ "$(printf '%s\n' "$out_r1" | kv RISK_ACCEPTABLE)" = "0" ] || exit 11
+  bash "$ST" accept-risk deadbeef00000000 --all --base main --reason "should fail on P1" >/dev/null 2>&1 && exit 12
+
+  # 9b. P2-only full round: partial accept -> fix-remaining + NEXT_RISK_FP; stale FP rejected across rounds on same HEAD
+  printf 'c\n' >> app.txt && git commit -qam fix_p1
+  out_r2=$(run_single_round full full "$F_P2_TWO")
+  [ "$(printf '%s\n' "$out_r2" | kv RISK_ACCEPTABLE)" = "1" ] || exit 13
+  rcls=$(printf '%s\n' "$out_r2" | kv RISK_CLASSES)
+  rfp2=$(printf '%s\n' "$out_r2" | kv RISK_FP)
+  c_first="${rcls%%,*}"; c_second="${rcls#*,}"
+  [ -n "$rfp2" ] && [ -n "$c_first" ] && [ -n "$c_second" ] && [ "$c_first" != "$c_second" ] || exit 14
+
+  # P1-1 regression: a newer round on the SAME HEAD invalidates the prior round's RISK_FP!
+  out_r2b=$(run_single_round full full "$F_P2_TWO")
+  rcls2b=$(printf '%s\n' "$out_r2b" | kv RISK_CLASSES)
+  rfp2b=$(printf '%s\n' "$out_r2b" | kv RISK_FP)
+  c_first="${rcls2b%%,*}"; c_second="${rcls2b#*,}"
+  [ "$rfp2b" != "$rfp2" ] || exit 50
+  bash "$ST" accept-risk "$rfp2" --all --base main --reason "stale round FP must fail" >/dev/null 2>&1 && exit 51
+
+  # Reject empty reason & unknown class ID
+  bash "$ST" accept-risk "$rfp2b" --classes "$c_first" --base main --reason "   " >/dev/null 2>&1 && exit 15
+  bash "$ST" accept-risk "$rfp2b" --classes "C999" --base main --reason "bad id" >/dev/null 2>&1 && exit 16
+
+  # Partial accept returns NEXT_RISK_FP; old FP cannot accept remaining
+  out_part=$(bash "$ST" accept-risk "$rfp2b" --classes "$c_first" --base main --reason "罕见边界，仅极低概率提示重试") || exit 17
+  [ "$(printf '%s\n' "$out_part" | kv NEXT_ACTION)" = "fix-remaining" ] || exit 18
+  [ "$(printf '%s\n' "$out_part" | kv REMAINING_RISK_CLASSES)" = "$c_second" ] || exit 19
+  next_rfp=$(printf '%s\n' "$out_part" | kv NEXT_RISK_FP)
+  [ -n "$next_rfp" ] && [ "$next_rfp" != "$rfp2b" ] || exit 52
+
+  # Idempotent replay of exact same partial call returns same NEXT_RISK_FP without duplicating ledger
+  ledger_p=$(bash "$ST" paths | kv LEDGER)
+  l_before=$(wc -l < "$ledger_p")
+  out_part_rep=$(bash "$ST" accept-risk "$rfp2b" --classes "$c_first" --base main --reason "罕见边界，仅极低概率提示重试") || exit 53
+  [ "$(printf '%s\n' "$out_part_rep" | kv IDEMPOTENT_REPLAY)" = "1" ] || exit 54
+  [ "$(printf '%s\n' "$out_part_rep" | kv NEXT_RISK_FP)" = "$next_rfp" ] || exit 55
+  [ "$(wc -l < "$ledger_p")" = "$l_before" ] || exit 56
+
+  # Duplicate accept of already-accepted class under NEXT_RISK_FP fails closed
+  bash "$ST" accept-risk "$next_rfp" --classes "$c_first" --base main --reason "dup" >/dev/null 2>&1 && exit 20
+
+  # Drift check: dirtying tree blocks accept-risk
+  printf 'tmp\n' > dirty-untracked.txt
+  bash "$ST" accept-risk "$next_rfp" --classes "$c_second" --base main --reason "dirty tree" >/dev/null 2>&1 && exit 21
+  rm -f dirty-untracked.txt
+
+  # P2-3 regression: unreadable ledger MUST abort before overwriting ledger!
+  chmod 000 "$ledger_p"
+  bash "$ST" accept-risk "$next_rfp" --all --base main --reason "unreadable ledger" >/dev/null 2>&1
+  rc_unr=$?
+  chmod 644 "$ledger_p"
+  [ "$rc_unr" -ne 0 ] || exit 57
+  [ "$(wc -l < "$ledger_p")" = "$l_before" ] || exit 58
+
+  # Accept remaining class on full round -> CLEAN_STREAK=2, NEXT_ACTION=converged, mark-converged succeeds!
+  out_full=$(bash "$ST" accept-risk "$next_rfp" --all --base main --reason "用户确认已知风险，不再复审") || exit 22
+  [ "$(printf '%s\n' "$out_full" | kv NEXT_ACTION)" = "converged" ] || exit 23
+  [ "$(printf '%s\n' "$out_full" | kv CLEAN_STREAK)" = "2" ] || exit 24
+  bash "$ST" mark-converged --base main >/dev/null || exit 25
+  grep -q "accepted-risk.*$c_first" "$ledger_p" || exit 26
+  grep -q "accepted-risk.*$c_second" "$ledger_p" || exit 27
+
+  # 9c. P2-only post-rebase-confirmation round preserves prior convergence record for mark-converged --post-rebase!
+  out_pr=$(run_single_round post-rebase-confirmation full "$F_P2_ONE")
+  [ "$(printf '%s\n' "$out_pr" | kv RISK_ACCEPTABLE)" = "1" ] || exit 28
+  rfp_pr=$(printf '%s\n' "$out_pr" | kv RISK_FP)
+  out_pr_acc=$(bash "$ST" accept-risk "$rfp_pr" --all --base main --reason "post-rebase 低 ROI 边界确认") || exit 29
+  [ "$(printf '%s\n' "$out_pr_acc" | kv NEXT_ACTION)" = "converged" ] || exit 30
+  bash "$ST" mark-converged --post-rebase --base main >/dev/null || exit 31
+
+  # 9d. P2-only incremental round -> CLEAN_STREAK=1, NEXT_ACTION=confirmation-full; NOT preempted by lowered ROUND_CAP (P2-5)!
+  prev_h=$(git rev-parse HEAD)
+  printf 'd\n' >> app.txt && git commit -qam change2
+  out_inc=$(run_single_round incremental incremental "$F_P2_ONE" "$prev_h")
+  [ "$(printf '%s\n' "$out_inc" | kv RISK_ACCEPTABLE)" = "1" ] || exit 32
+  rfp_inc=$(printf '%s\n' "$out_inc" | kv RISK_FP)
+  out_inc_acc=$(bash "$ST" accept-risk "$rfp_inc" --all --base main --reason "增量轮已知风险") || exit 33
+  [ "$(printf '%s\n' "$out_inc_acc" | kv NEXT_ACTION)" = "confirmation-full" ] || exit 34
+  [ "$(printf '%s\n' "$out_inc_acc" | kv CLEAN_STREAK)" = "1" ] || exit 35
+  # Even if dirty_since_step_back >= CR_LOOP_ROUND_CAP (e.g. cap lowered to 1), next MUST return confirmation-full!
+  out_nxt=$(CR_LOOP_ROUND_CAP=1 bash "$ST" next --base main)
+  [ "$(printf '%s\n' "$out_nxt" | kv PURPOSE)" = "confirmation-full" ] || exit 36
+  [ "$(printf '%s\n' "$out_nxt" | kv MODE)" = "full" ] || exit 37
+
+  # P1-2 regression: generated prompt explicitly scopes accepted-risk exemption & requires reopening on P0/P1 escalation
+  po_p=$(bash "$ST" prepare --purpose confirmation-full --mode full --base main --slots s1 --owner "$OWNER") || exit 59
+  rd_p=$(printf '%s\n' "$po_p" | kv ROUND_DIR)
+  grep -q "skip ONLY within the exact user-confirmed instances" "$rd_p/prompt.md" || exit 60
+  grep -q "escalate severity" "$rd_p/prompt.md" || exit 61
+  bash "$ST" cancel-round "$rd_p" --owner "$OWNER" --reason "prompt check done" >/dev/null || exit 62
+
+  # 9e. P2-only full round WITH unapproved rule-file edit MUST NOT bypass 4h needs-human; replay & next preserve needs-human (P2-4)!
+  printf '# REVIEW\n\n## changed-rule\nRewritten rule.\n' > REVIEW.md
+  git commit -qam edit_rule
+  out_rl=$(run_single_round full full "$F_P2_ONE")
+  [ "$(printf '%s\n' "$out_rl" | kv RISK_ACCEPTABLE)" = "1" ] || exit 38
+  rfp_rl=$(printf '%s\n' "$out_rl" | kv RISK_FP)
+  out_rl_acc=$(bash "$ST" accept-risk "$rfp_rl" --all --base main --reason "接受 P2 但规则改动仍需人批") || exit 39
+  [ "$(printf '%s\n' "$out_rl_acc" | kv NEXT_ACTION)" = "needs-human" ] || exit 40
+  rfp=$(printf '%s\n' "$out_rl_acc" | kv RULES_FP)
+  [ -n "$rfp" ] || exit 41
+  # Idempotent retry returns the exact same NEXT_ACTION=needs-human & RULES_FP, and next reports PURPOSE=needs-human!
+  out_rl_rep=$(bash "$ST" accept-risk "$rfp_rl" --all --base main --reason "接受 P2 但规则改动仍需人批") || exit 63
+  [ "$(printf '%s\n' "$out_rl_rep" | kv IDEMPOTENT_REPLAY)" = "1" ] || exit 64
+  [ "$(printf '%s\n' "$out_rl_rep" | kv NEXT_ACTION)" = "needs-human" ] || exit 65
+  [ "$(printf '%s\n' "$out_rl_rep" | kv RULES_FP)" = "$rfp" ] || exit 66
+  out_nxt_nh=$(bash "$ST" next --base main)
+  [ "$(printf '%s\n' "$out_nxt_nh" | kv PURPOSE)" = "needs-human" ] || exit 67
+  [ "$(printf '%s\n' "$out_nxt_nh" | kv RULES_FP)" = "$rfp" ] || exit 68
+  # mark-converged MUST still fail before ack-rules
+  bash "$ST" mark-converged --base main >/dev/null 2>&1 && exit 42
+  out_ack=$(bash "$ST" ack-rules "$rfp" --base main "user approved rule edit") || exit 43
+  [ "$(printf '%s\n' "$out_ack" | kv CLEAN_STREAK)" = "2" ] || exit 44
+  bash "$ST" mark-converged --base main >/dev/null || exit 45
+)
+expect "section 9 accept-risk state machine (P1 reject, stale FP, partial+replay, unreadable ledger, full converge, post-rebase, incremental+cap->confirm-full, scoped prompt, rule gate+replay)" "0" "$?"
+
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

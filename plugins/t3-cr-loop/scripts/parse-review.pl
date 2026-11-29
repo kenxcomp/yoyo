@@ -236,7 +236,7 @@ if (!$validate_only && open(my $lf, '<:encoding(UTF-8)', $ledger)) {
 
 my %count = (P0 => 0, P1 => 0, P2 => 0, P3 => 0);
 my %seen_reopens;
-my (@new, @reopened, @md_find, @frag_find);
+my (@new, @reopened, @p2_ids, @p3_ids, @md_find, @frag_find);
 my $i = 0;
 for my $fn (@findings) {
   $i++;
@@ -273,6 +273,8 @@ for my $fn (@findings) {
       $hdr_md   = "- [$sev] $s{title} — $s{location}$src_tag";
       $hdr_frag = "### $id [$sev] $s{title} — $s{location}$src_tag$note";
     }
+    push @p2_ids, $id if $sev eq 'P2';
+    push @p3_ids, $id if $sev eq 'P3';
     my @body = ("  Pattern: $s{pattern}");
     push @body, "  Still wrong: $s{still_wrong}" if length $s{still_wrong};
     push @body, '  Instances: ' . join(', ', @inst), "  Fix: $s{fix}", "  Prevent: $s{prevent}";
@@ -341,4 +343,5 @@ close $fo or fail("cannot close $frag_out");
 
 print "P0=$count{P0}\nP1=$count{P1}\nP2=$count{P2}\nP3=$count{P3}\nTOTAL=$total\n";
 print 'NEW=' . join(',', @new) . "\nREOPENED=" . join(',', @reopened) . "\nNEXT=$next_id\n";
+print 'BLOCKING_P2=' . join(',', @p2_ids) . "\nBLOCKING_P3=" . join(',', @p3_ids) . "\n";
 exit 0;

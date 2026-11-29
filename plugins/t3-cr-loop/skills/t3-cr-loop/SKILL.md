@@ -11,8 +11,8 @@ Run multi-model review rounds in T3 Code against `<base-ref>`, fix every bug **c
 
 Resolve `PLUGIN_ROOT` by following this `SKILL.md`'s real path (`../../` from `skills/t3-cr-loop/SKILL.md`), then **read `<PLUGIN_ROOT>/references/review-protocol.md` in full** before step 2. It defines:
 - Step 0: live model discovery (`orchestrator_capabilities`), first-run onboarding (`~/.config/t3-cr-loop/config.json`), project `.t3-cr-loop.json` provider authorization, and per-invocation `model=` / `effort=` / `council=` / `single=` / `reconfigure` overrides
-- Steps 2–7: `scripts/t3-cr-state.sh`, parallel `delegate_task` (`isolation: "shared"`, `role: "review"`), strict JSON validation, retry & partial-failure handling, council synthesis, base-sourced rule gate (4h), 3-round council `step-back`, always-on interaction guard (5a), and codify-at-source (5c)
-- Step 9: handoff file and final report with mandatory Chinese business-impact summary
+- Steps 2–7: `scripts/t3-cr-state.sh`, parallel `delegate_task` (`isolation: "shared"`, `role: "review"`), strict JSON validation, retry & partial-failure handling, council synthesis, base-sourced rule gate (4h), low-ROI edge-case known-risk confirmation gate (4r / `accept-risk`, strictly when `P0=0 && P1=0`), 3-round council `step-back`, always-on interaction guard (5a), and codify-at-source (5c)
+- Step 9: handoff file and final report with mandatory Chinese business-impact summary and any user-accepted known risks
 
 ## Procedure
 
