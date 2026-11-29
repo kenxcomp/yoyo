@@ -168,7 +168,9 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
      - 若属纯视觉 UI 调整或无稳定契约边界的紧耦合探索重构而豁免 TDD：说明原因后改走单轨实现，并沿用下方「小型/豁免 TDD 通用审查、发布与收尾步骤」完成审查、PR 交付及唯一一次 `/t3-task-cleanup`。
 - <若为小型低风险任务，或豁免 TDD 的单轨实现：>
   1. 按规范实现并完成验收。
-  2. 以 `EXPLICIT_BASE=<BASE_REF>` 执行 `/t3-cr-loop` 并记录不可变 `REVIEWED_BASE_SHA` 与 `LAST_REVIEWED_HEAD`；若修复改变了 `HEAD`，推送前重跑受影响验收并绑定至 `LAST_REVIEWED_HEAD`。
+  2. 以 `EXPLICIT_BASE=<BASE_REF>` 执行 `/t3-cr-loop`（Skill 版）并记录不可变 `REVIEWED_BASE_SHA` 与 `LAST_REVIEWED_HEAD`：
+     - **CR 修复分流**：局部小修（P2/P3、简单边界/文案）由宿主 `MODEL_CONFIG.HOST` 直接修改；若在豁免 TDD 的中大型任务中出现 **P0/P1 核心业务逻辑重修或 `step-back` 结构性重构**，宿主保留 5a 交互门禁后可串行委派给 `MODEL_CONFIG.BLUE`（`isolation: "shared"`，登记至 `ALL_DELEGATES[]` 并在复验前完成终态/HEAD/干净树与范围审计）。
+     - 若修复改变了 `HEAD`，推送前重跑受影响验收并绑定至 `LAST_REVIEWED_HEAD`。
   3. 若具备发布授权：先确认远端 `origin/<TARGET_BRANCH>` 存在（不存在则记为 `publish-held`、通知统筹，并可在本地验收完成后直接走第 4 步本地收尾）；刷新 `origin/<TARGET_BRANCH>` 得 `PR_TARGET_TIP` 并计算 `PR_MB=$(git merge-base "$PR_TARGET_TIP" "$LAST_REVIEWED_HEAD")`——**必须确认 `PR_TARGET_TIP` 是 `LAST_REVIEWED_HEAD` 的祖先且 `REVIEWED_BASE_SHA == PR_MB`**（确保最终 PR 的实际 `PR_MB...HEAD` 差异已全量通过审查，防止目标前进或回退产生未审 diff）。若不满足，先 rebase（如需）并直接以 `PR_TARGET_TIP` 为基线重跑 `/t3-cr-loop` 全量确认，再重跑受影响验收。确认 `HEAD == LAST_REVIEWED_HEAD == VERIFIED_SHA` 且工作区干净后：
      - 首次推送或更新远端均使用精确 SHA refspec：`git push -u origin "${VERIFIED_SHA}:refs/heads/<task-branch>"`（带 `-u` 在首次发布时建立 upstream）。
      - PR 交付前先查目标仓库与是否已存在 PR（`pull_request_list` / `pull_request_read`）：
