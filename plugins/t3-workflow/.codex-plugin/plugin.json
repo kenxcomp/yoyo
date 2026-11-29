@@ -1,6 +1,6 @@
 {
   "name": "t3-workflow",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "T3 Code-native branch coordination, Red/Blue adversarial TDD, and task wrap-up cleanup skills (t3-branch-coordinator, t3-tdd-adversarial, t3-task-cleanup). Works seamlessly with t3-tri-plan and t3-cr-loop for end-to-end release-branch orchestration.",
   "author": {
     "name": "kenxcomp",
