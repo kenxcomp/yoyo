@@ -191,7 +191,7 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 - [ ] <若走 TDD：逐 ID 可观测红灯证明 + 最终测试版本绿灯证明>
 - [ ] <真实运行验证证据：截图 / step-trace / 日志，或说明不适用的原因>
 - [ ] <构建 / lint / PR（base 与 head SHA）等交付物>
-- [ ] <`/t3-task-cleanup` 收尾回执：`git status` 干净状态、`df -h .` 磁盘余量、已清理临时文件/子 worktree/临时分支清单>
+- [ ] <`/t3-task-cleanup` 收尾回执：`git status` 干净状态、`df -h .` 磁盘余量、已清理临时文件/子 worktree/临时分支/本会话独占模拟器与 `DerivedData` 清单>
 
 ## 协调与汇报规则（强制）
 1. **禁止自行创建任务卡**：严禁调用 `t3_thread_launch` 或 `create_threads` 私自创建新顶层 session。需拆卡、发现额外 bug 或范围膨胀时，先向统筹汇报由统筹统一派单。

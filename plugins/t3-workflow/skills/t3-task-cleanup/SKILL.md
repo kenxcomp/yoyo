@@ -1,6 +1,6 @@
 ---
 name: t3-task-cleanup
-description: Run a safe, task-scoped post-merge wrap-up protocol in T3 Code after all child delegate changes are integrated into the host task branch and tests are green. Enumerates tracked/untracked/ignored files before file-by-file cleanup, verifies authoritative T3 identity & exclusivity before removing ONLY this task's child worktrees, runs dry-run-checked worktree prune, atomically deletes ONLY this task's verified temp branches via update-ref CAS, and reports git status and df -h . disk space.
+description: Run a safe, task-scoped post-merge wrap-up protocol in T3 Code after all child delegate changes are integrated into the host task branch and tests are green. Enumerates tracked/untracked/ignored files before file-by-file cleanup, verifies authoritative T3 identity & exclusivity before removing ONLY this task's child worktrees, runs dry-run-checked worktree prune, atomically deletes ONLY this task's verified temp branches via update-ref CAS, shuts down/cleans unused session-owned simulators and DerivedData/build outputs, and reports git status and df -h . disk space.
 ---
 
 # T3 Task Cleanup (`t3-task-cleanup`)
@@ -18,7 +18,9 @@ Before deleting ANY file, worktree, or branch, verify ALL four preconditions:
 3. **Authoritative Task Ownership Manifest**: Cleanup applies **ONLY** to items explicitly recorded in THIS task's ownership manifest:
    - Delegate worktrees/branches in `ALL_DELEGATES[]` (`hasWorktree: true`): bound by authoritative T3 `taskId` / `childThreadId` and canonical workspace identity (never self-reported strings alone).
    - Host-created replay helpers in `REPLAY_SLOTS[]` (`owner: "host-helper"`): no delegate ID required; bound by host-recorded canonical worktree path, branch, `headSha`, and `disposition: "replay-evidence-saved"`.
-   - **NEVER** bulk-scan or delete worktrees/branches belonging to other sessions (other `~/.t3/worktrees/`, `.codex/worktrees/`, `.claude/worktrees/`, `orca/workspaces/`).
+   - Session simulators in `SIMULATORS[]`: recorded with `udid`, `hostId` (if opened via T3 Device panel), `origin` (`"session-created"` vs `"pre-existing"`), and `openedInDevicePanel` (`true`/`false`).
+   - Session build/DerivedData outputs in `BUILD_OUTPUTS[]`: explicit session-owned `--output-dir`, `-derivedDataPath`, or `derived-data-*` paths created exclusively by this task.
+   - **NEVER** bulk-scan or delete worktrees, branches, simulators, or `DerivedData` belonging to other sessions (other `~/.t3/worktrees/`, `.codex/worktrees/`, `.claude/worktrees/`, `orca/workspaces/`, global `~/Library/Developer/Xcode/DerivedData/`, or shared `/tmp/*.lock` kernel flock files).
    - **NEVER** remove the main repository checkout root or the host's own active worktree (`realpath "$(git rev-parse --show-toplevel)"`).
 4. **Protected Branch Denylist**: NEVER delete `main`, `master`, `<TARGET_BRANCH>`, the host's active `<TASK_BRANCH>`, or any branch checked out in any remaining worktree.
 
@@ -100,7 +102,40 @@ Only evaluate temporary branches recorded in THIS task's ownership manifest (aft
 
 ---
 
-## Step 4 — Final Cleanliness & Disk Space Report
+## Step 4 — Close/Clean Session Simulators & Session-Owned `DerivedData` / Build Outputs
+
+Run BEFORE the final `df -h .` check so reclaimed disk space is reflected accurately.
+
+### 4a. Simulators (`SIMULATORS[]`)
+Never shut down, erase, or delete any simulator not explicitly recorded in THIS session's `SIMULATORS[]`, and never touch a simulator while any other session, T3 thread, or runner is using it.
+
+1. **Check exclusivity before shutting down or deleting any recorded `<UDID>`**:
+   - Confirm no delegate in `ALL_DELEGATES[]` or local `xcodebuild` / test-runner process owned by this task is still active.
+   - Check `device_list` (for T3 Device-panel attachments), active processes (`ps`), and any repo simulator lock (e.g. non-blocking probe on `/tmp/kenotex-apple-tests-<uid>.sim-<UDID>.lock` — **NEVER delete lock files in `/tmp`**).
+   - If another session/runner holds the lock or uses `<UDID>`, or exclusivity cannot be proven:
+     - If attached to THIS thread's Device panel, detach safely without power-off: `device_close(deviceId: "<UDID>", hostId: "<hostId>", shutdown: false)`.
+     - Otherwise leave untouched and report `retained (in-use or exclusivity unverified)`.
+2. **When exclusive to this session**:
+   - **Pre-existing simulator (`origin: "pre-existing"`)**: **NEVER `xcrun simctl delete` or `erase`**.
+     - If opened via T3 Device tools: close & shut down via `device_close(deviceId: "<UDID>", hostId: "<hostId>", shutdown: true)`.
+     - If booted solely by a test runner without T3 Device tools: shut down cleanly (`xcrun simctl shutdown "<UDID>"`), never delete.
+   - **Session-created ephemeral simulator (`origin: "session-created"`, e.g. created via `xcrun simctl create` for this session's test run)**:
+     - If opened in this thread's Device panel: call `device_close(deviceId: "<UDID>", hostId: "<hostId>", shutdown: true)` first.
+     - Otherwise shut down (`xcrun simctl shutdown "<UDID>"`, ignoring already-shutdown), then delete ONLY this session-created device (`xcrun simctl delete "<UDID>"`).
+
+### 4b. Session-Owned `DerivedData` & Build/Test Output Roots (`BUILD_OUTPUTS[]`)
+Each Apple platform build leaves ~5–9 GB of `DerivedData`. Clean ONLY paths explicitly recorded in `BUILD_OUTPUTS[]` as created exclusively by this task:
+
+1. **Evidence-first**: verify all required acceptance evidence (`summary.json`, screenshots, step-traces, logs) has already been saved/cited in the task report before removing any run directory.
+2. **Safety & exclusivity check per recorded path**:
+   - Canonicalize `OUT_PATH=$(realpath "$RAW_OUT")` (skip cleanly if already absent).
+   - Reject unsafe targets: NEVER delete `/`, `$HOME`, `MAIN_ROOT`, `HOST_ROOT`, global `~/Library/Developer/Xcode/DerivedData` itself, or any kernel lock file under `/tmp/*.lock`.
+   - Verify no active `xcodebuild` / test runner holds the output-root lock (e.g. non-blocking probe on `"$OUT_PATH/.kenotex-runner.lock"` if present) and no live process references `$OUT_PATH`. If busy or exclusivity cannot be proven, **retain and report**.
+3. Measure approximate size (`du -sh "$OUT_PATH"`), remove verified session-owned `derived-data-*` / build output directories, and record the deleted paths & reclaimed size.
+
+---
+
+## Step 5 — Final Cleanliness & Disk Space Report
 
 Run in the host workspace:
 
@@ -118,3 +153,5 @@ Report concisely to the user (or include in the completion message sent to the c
    - Files removed file-by-file (exact paths, or `none`) and whether `.tmp/` was empty & removed via `rmdir`
    - Child worktrees removed (paths + `taskId`) + `git worktree prune --dry-run` / prune outcome + any retained/already-reclaimed worktrees
    - Temporary branches atomically deleted via `update-ref -d` (names + verified `EXPECTED_TIP_SHA` + basis) and any retained branches
+   - Simulators closed/shut down/deleted (UDID + `origin` + method: `device_close` / `simctl`) and any retained simulators (with reason)
+   - Session-owned `DerivedData` / build output roots removed (paths + approximate reclaimed size) and any retained roots
