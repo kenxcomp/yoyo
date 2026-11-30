@@ -20,7 +20,7 @@ Explicit user-confirmed choices always take precedence over defaults across **al
     - Implementation gate: once planning is activated/approved AND implementation is authorized, run **`/t3-tdd-adversarial`** (`BLUE` default: `claudeAgent / claude-opus-5-5` `effort=medium`; `RED` default: `antigravity / gemini-4-hydrogen` `thought_level=high`, escalating to `codex / gpt-6.2-sol` `reasoningEffort=high` for hardcore logic, concurrency, or strong-typing edge cases; `ARBITER` default: `codex / gpt-6.2-sol` `reasoningEffort=high`, read-only deadlock breaker only), unless exempt under the shared TDD applicability rule (pure visual UI polish OR tightly coupled exploratory refactoring with no stable contract seam).
     - Review, PR & cleanup gate: run `/t3-cr-loop`, verify full PR-diff coverage and final-SHA acceptance evidence **before** pushing by exact SHA refspec, publish PR against `<TARGET_BRANCH>` when authorized, and run `/t3-task-cleanup` **once** as the sole host wrap-up step.
   - **Small & low-risk tasks**:
-    - `HOST`: `antigravity / gemini-4-neon`, `options: [{ id: "thought_level", value: "high" }]` — direct implementation (no `/t3-tri-plan`, no `/t3-tdd-adversarial`).
+    - `HOST`: `antigravity / gemini-4-neon`, `options: [{ id: "thought_level", value: "high" }]` — direct implementation, verification, and direct PR submission (no `/t3-tri-plan`, no `/t3-tdd-adversarial`, no `/t3-cr-loop` / `/t3-cr-loop-pr`), followed by `/t3-task-cleanup`.
 - **UI / frontend modification gate**:
   - Any frontend task that modifies UI MUST first run a parallel dual-model UI design step (**Gemini 4 Neon `high`** + **Claude Opus 5.5 `effort=medium`**) and get user sign-off before dispatching implementation (Step 2a).
 - **Default workspace**: `worktree` (`workspaceStrategy.type = "worktree"`). User may override to `existing_worktree` or `root` only with explicit path/branch/SHA/dirty-state verification (Step 3).
@@ -96,7 +96,7 @@ If the task is a frontend task that **modifies UI** (layout, visual hierarchy, c
      - Planning: `/t3-tri-plan` (`HAS_TRELLIS=yes`) or explicit written design & user approval (`HAS_TRELLIS=no`).
      - Implementation: `/t3-tdd-adversarial` with explicit resolved `BLUE` (default `claudeAgent / claude-opus-5-5`, `effort=medium`), `RED` (default `antigravity / gemini-4-hydrogen`, `thought_level=high`; escalate to `codex / gpt-6.2-sol`, `reasoningEffort=high` for hardcore logic, concurrency, or strong-typing edge cases), and `ARBITER` (default `codex / gpt-6.2-sol`, `reasoningEffort=high`) — unless exempt under the shared applicability rule (pure visual UI polish OR tightly coupled exploratory refactoring with no stable contract seam).
    - **Small change AND low risk**:
-     - `HOST`: `antigravity / gemini-4-neon` (`thought_level: "high"`), direct implementation.
+     - `HOST`: `antigravity / gemini-4-neon` (`thought_level: "high"`), direct implementation + verification + direct PR (no `/t3-tri-plan`, `/t3-tdd-adversarial`, or `/t3-cr-loop` / `/t3-cr-loop-pr`).
 2. **Write concrete「完成的证据」(Evidence of Completion)** bound to the **final HEAD SHA** (exact test commands + expected test IDs, red-to-green proof if TDD, build/lint checks, real-app screenshot/step-trace matching approved UI mockup, PR base & head SHA, and `/t3-task-cleanup` receipt).
 3. **Confirm dispatch parameters** briefly (unless the user already asked to dispatch immediately with defaults):
    - Task title & branch name (`fix/<slug>`, `feat/<slug>`, `perf/<slug>`)
@@ -150,7 +150,7 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 
 ## 授权与模型配置（优先于 skill 默认值）
 - 实施授权：<已授权直接实施 / 仅规划至审批暂停>
-- 发布授权：<已授权验证后提 PR（base=<TARGET_BRANCH>） / 仅本地 /t3-cr-loop 收敛不推送>
+- 发布授权：<已授权验证后提 PR（base=<TARGET_BRANCH>） / 仅本地收敛不推送>
 - 已确认 MODEL_CONFIG：
   - HOST: `<MODEL_CONFIG.HOST>`
   - BLUE（若走 TDD）: `<MODEL_CONFIG.BLUE>`
@@ -165,19 +165,25 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
   2. **实施、审查、发布与唯一收尾**：
      - 严格沿用上方已确认 `MODEL_CONFIG`（含初始派发、修复轮与仲裁轮）。
      - 若符合 TDD 适用条件：交给 `/t3-tdd-adversarial` 闭环执行（其 Step 5 统一负责审查收敛、全量 PR diff 覆盖与最终 SHA 验收门禁、精确 SHA 推送与 PR 交付、以及**最终仅调用一次 `/t3-task-cleanup`**）。
-     - 若属纯视觉 UI 调整或无稳定契约边界的紧耦合探索重构而豁免 TDD：说明原因后改走单轨实现，并沿用下方「小型/豁免 TDD 通用审查、发布与收尾步骤」完成审查、PR 交付及唯一一次 `/t3-task-cleanup`。
-- <若为小型低风险任务，或豁免 TDD 的单轨实现：>
+     - 若属纯视觉 UI 调整或无稳定契约边界的紧耦合探索重构而豁免 TDD：说明原因后改走单轨实现，并执行下方「豁免 TDD 的中大型任务审查与发布步骤」。
+- <若为豁免 TDD 的中大型或中高风险任务（单轨实现）：>
   1. 按规范实现并完成验收。
   2. 以 `EXPLICIT_BASE=<BASE_REF>` 执行 `/t3-cr-loop`（Skill 版）并记录不可变 `REVIEWED_BASE_SHA` 与 `LAST_REVIEWED_HEAD`：
-     - **CR 修复分流**：局部小修（P2/P3、简单边界/文案）由宿主 `MODEL_CONFIG.HOST` 直接修改；若在豁免 TDD 的中大型任务中出现 **P0/P1 核心业务逻辑重修或 `step-back` 结构性重构**，宿主保留 5a 交互门禁后可串行委派给 `MODEL_CONFIG.BLUE`（`isolation: "shared"`，登记至 `ALL_DELEGATES[]` 并在复验前完成终态/HEAD/干净树与范围审计）。
+     - **CR 修复分流**：局部小修（P2/P3、简单边界/文案）由宿主 `MODEL_CONFIG.HOST` 直接修改；若出现 **P0/P1 核心业务逻辑重修或 `step-back` 结构性重构**，宿主保留 5a 交互门禁后可串行委派给 `MODEL_CONFIG.BLUE`（`isolation: "shared"`，登记至 `ALL_DELEGATES[]` 并在复验前完成终态/HEAD/干净树与范围审计）。
      - 若修复改变了 `HEAD`，推送前重跑受影响验收并绑定至 `LAST_REVIEWED_HEAD`。
-  3. 若具备发布授权：先确认远端 `origin/<TARGET_BRANCH>` 存在（不存在则记为 `publish-held`、通知统筹，并可在本地验收完成后直接走第 4 步本地收尾）；刷新 `origin/<TARGET_BRANCH>` 得 `PR_TARGET_TIP` 并计算 `PR_MB=$(git merge-base "$PR_TARGET_TIP" "$LAST_REVIEWED_HEAD")`——**必须确认 `PR_TARGET_TIP` 是 `LAST_REVIEWED_HEAD` 的祖先且 `REVIEWED_BASE_SHA == PR_MB`**（确保最终 PR 的实际 `PR_MB...HEAD` 差异已全量通过审查，防止目标前进或回退产生未审 diff）。若不满足，先 rebase（如需）并直接以 `PR_TARGET_TIP` 为基线重跑 `/t3-cr-loop` 全量确认，再重跑受影响验收。确认 `HEAD == LAST_REVIEWED_HEAD == VERIFIED_SHA` 且工作区干净后：
-     - 首次推送或更新远端均使用精确 SHA refspec：`git push -u origin "${VERIFIED_SHA}:refs/heads/<task-branch>"`（带 `-u` 在首次发布时建立 upstream）。
-     - PR 交付前先查目标仓库与是否已存在 PR（`pull_request_list` / `pull_request_read`）：
-       - **首次建 PR**：若宿主可证明对当前检出的独占且本地/upstream/远端 ref 全等于 `VERIFIED_SHA`，调用原生 `pull_request_create`（`base: <TARGET_BRANCH>`）；若无法约束原生隐式推送或目标仓库不同，改用只基于已推远端分支的 `gh pr create --base <TARGET_BRANCH> --head <task-branch>`。
-       - **更新已有 PR**：先核验已有 PR 的实际 `repo`、`base`、`head`——注意原生 `pull_request_update` 不支持修改 `base`，若已有 PR 的 `base != <TARGET_BRANCH>`，须用 `gh pr edit <number> --base <TARGET_BRANCH>` 修正（或暂停报统筹），再用 `pull_request_update` 更新标题/正文。
-     - 开/改 PR 后核对实际 PR 的 `base` OID/分支与 `head` OID `== VERIFIED_SHA`。
+  3. 若具备发布授权：先确认远端 `origin/<TARGET_BRANCH>` 存在（不存在则记为 `publish-held`、通知统筹，并可在本地验收完成后直接走第 4 步本地收尾）；刷新 `origin/<TARGET_BRANCH>` 得 `PR_TARGET_TIP` 并计算 `PR_MB=$(git merge-base "$PR_TARGET_TIP" "$LAST_REVIEWED_HEAD")`——**必须确认 `PR_TARGET_TIP` 是 `LAST_REVIEWED_HEAD` 的祖先且 `REVIEWED_BASE_SHA == PR_MB`**（确保最终 PR 的实际 `PR_MB...HEAD` 差异已全量通过审查，防止目标前进或回退产生未审 diff）。若不满足，先 rebase（如需）并直接以 `PR_TARGET_TIP` 为基线重跑 `/t3-cr-loop` 全量确认，再重跑受影响验收。确认 `HEAD == LAST_REVIEWED_HEAD == VERIFIED_SHA` 且工作区干净后，按下方「PR 推送与核对步骤」交付。
   4. 最终验证与（若已发布）PR 核对全部完成后（含本地模式与 `publish-held` 模式），由宿主调用**一次** `/t3-task-cleanup` 收尾。
+- <若为小型低风险任务（无需 `/t3-tri-plan`、`/t3-tdd-adversarial`、`/t3-cr-loop` / `/t3-cr-loop-pr`）：>
+  1. 按项目规范直接实现并完成全部必要测试/构建/lint 验收，确保工作区干净并将最终「完成的证据」绑定到 `VERIFIED_SHA == HEAD`。
+  2. 若具备发布授权，**直接开/更新 PR（不跑 `/t3-cr-loop` / `/t3-cr-loop-pr`）**：先确认远端 `origin/<TARGET_BRANCH>` 存在（不存在则记为 `publish-held`、通知统筹并走第 3 步本地收尾）；刷新 `origin/<TARGET_BRANCH>`，若目标前移则先 rebase 并重跑受影响验收更新 `VERIFIED_SHA`，确认 `HEAD == VERIFIED_SHA` 且工作区干净后，按下方「PR 推送与核对步骤」直接推送开 PR。
+  3. 最终验证与（若已发布）PR 核对全部完成后（含本地模式与 `publish-held` 模式），由宿主调用**一次** `/t3-task-cleanup` 收尾。
+
+### PR 推送与核对步骤（已授权发布时共用）
+- 首次推送或更新远端均使用精确 SHA refspec：`git push -u origin "${VERIFIED_SHA}:refs/heads/<task-branch>"`（带 `-u` 在首次发布时建立 upstream）。
+- PR 交付前先查目标仓库与是否已存在 PR（`pull_request_list` / `pull_request_read`）：
+  - **首次建 PR**：若宿主可证明对当前检出的独占且本地/upstream/远端 ref 全等于 `VERIFIED_SHA`，调用原生 `pull_request_create`（`base: <TARGET_BRANCH>`）；若无法约束原生隐式推送或目标仓库不同，改用只基于已推远端分支的 `gh pr create --base <TARGET_BRANCH> --head <task-branch>`。
+  - **更新已有 PR**：先核验已有 PR 的实际 `repo`、`base`、`head`——注意原生 `pull_request_update` 不支持修改 `base`，若已有 PR 的 `base != <TARGET_BRANCH>`，须用 `gh pr edit <number> --base <TARGET_BRANCH>` 修正（或暂停报统筹），再用 `pull_request_update` 更新标题/正文。
+- 开/改 PR 后核对实际 PR 的 `base` OID/分支与 `head` OID `== VERIFIED_SHA`。
 
 ## 工作区、分支与交付约定
 - 预期工作区：`<worktree | root: EXPECTED_WORKSPACE_PATH | existing_worktree: EXPECTED_WORKSPACE_PATH>`
