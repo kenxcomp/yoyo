@@ -194,9 +194,9 @@ Once all expected test IDs are green:
    - **Rebase tracking (ANY rebase, including `/t3-cr-loop` preflight rebase)**: whenever a rebase rewrites branch history, re-map and re-prove post-rebase equivalents for `POST_RED_HEAD` / `POST_BLUE_HEAD` in the Merge State Record (or mark them `invalidated` so Step 5.5 retains their temp branches safely).
    - If `/t3-cr-loop` fixes or rebase moved `HEAD`, check `LAST_RED_INPUT_TREE` (re-run Step 5.2 replay if contract/wiring/tests/fixtures changed) and re-run affected acceptance verification so green evidence is bound strictly to `VERIFIED_SHA == LAST_REVIEWED_HEAD`.
 4. **Authorized PR Publishing (Hold push until full PR-diff coverage & final SHA are verified)**:
-   - If PR publishing is NOT authorized → keep local with clean working tree and `FINAL_SHA == LAST_REVIEWED_HEAD == VERIFIED_SHA`, then proceed directly to Step 5.5 (cleanup).
+   - If PR publishing is NOT authorized → keep local with clean working tree and `FINAL_SHA == LAST_REVIEWED_HEAD == VERIFIED_SHA`, then proceed directly to Step 5.5 (defer cleanup & report).
    - If PR publishing IS authorized:
-     - First confirm `origin/<TARGET_BRANCH>` exists on remote (if not, set status `publish-held`, notify coordinator/user, and proceed to Step 5.5 local wrap-up).
+     - First confirm `origin/<TARGET_BRANCH>` exists on remote (if not, set status `publish-held`, notify coordinator/user, and proceed to Step 5.5).
      - Fetch `origin/<TARGET_BRANCH>`, resolve `PR_TARGET_TIP`, and compute `PR_MB=$(git merge-base "$PR_TARGET_TIP" "$LAST_REVIEWED_HEAD")`.
      - **Exact PR-diff coverage gate**: require BOTH:
        1. `git merge-base --is-ancestor "$PR_TARGET_TIP" "$LAST_REVIEWED_HEAD"` (remote target hasn't moved ahead), AND
@@ -212,6 +212,8 @@ Once all expected test IDs are green:
          - **New PR**: under verified exclusive host checkout ownership where local `refs/heads/${TASK_BRANCH}`, upstream, and `refs/remotes/origin/${TASK_BRANCH}` all equal `VERIFIED_SHA`, call native `pull_request_create` (`base: <TARGET_BRANCH>`); if exclusivity against implicit native push cannot be guaranteed (or target repo differs), open the PR strictly from the already-pushed remote branch via `gh pr create --base <TARGET_BRANCH> --head <TASK_BRANCH>`.
          - **Existing PR**: verify actual `repo`, `base`, and `head` first. Because native `pull_request_update` does NOT support changing `base`, if existing `base != <TARGET_BRANCH>`, fix via `gh pr edit <number> --base <TARGET_BRANCH>` (or pause and notify coordinator), then update title/body via `pull_request_update`.
        - After creating/updating PR, verify actual PR `base` branch/OID and `head` OID `== VERIFIED_SHA`, and ensure every item of「完成的证据」cites `VERIFIED_SHA`.
-5. **Single Host Wrap-Up — Run `/t3-task-cleanup` (Local-Only, Publish-Held, and PR Modes)**:
-   - Host is the **sole wrap-up executor** and invokes `/t3-task-cleanup` **once** here — after final verification (and after PR verification when published, or immediately after local verification in local-only / `publish-held` modes), passing `ALL_DELEGATES[]`, `REPLAY_SLOTS[]` (with replay evidence already saved), `SIMULATORS[]`, and `BUILD_OUTPUTS[]`.
-6. Report final evidence (per-ID Red-light & Green-light proof, triage summary, `FINAL_SHA`, PR link or `publish-held` note, and `/t3-task-cleanup` workspace/disk report) to the user or coordinator thread (using `t3_thread_send` with `mode: "queue"` for routine completion).
+5. **Defer `/t3-task-cleanup` Until Explicit Trigger (Keep Warm Artifacts for Manual Testing)**:
+   - Do **NOT** auto-run `/t3-task-cleanup` immediately after PR creation or local verification.
+   - Preserve the warm `DerivedData`, session simulators, and full cleanup ownership manifest (`ALL_DELEGATES[]`, `REPLAY_SLOTS[]` with replay evidence already saved, `SIMULATORS[]`, `BUILD_OUTPUTS[]`) so the user can manually test and iterate on any discovered bugs without rebuilding from scratch.
+   - Host remains the **sole wrap-up executor** and invokes `/t3-task-cleanup` **only** when explicitly instructed by the user (directly in this session) or by the coordinator during wrap-up / `settle`.
+6. Report final evidence (per-ID Red-light & Green-light proof, triage summary, `FINAL_SHA`, PR link or `publish-held` note, and pending cleanup manifest summary noting that `/t3-task-cleanup` is awaiting explicit wrap-up/`settle` trigger) to the user or coordinator thread (using `t3_thread_send` with `mode: "queue"` for routine completion).

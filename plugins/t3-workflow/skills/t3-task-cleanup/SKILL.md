@@ -5,9 +5,11 @@ description: Run a safe, task-scoped post-merge wrap-up protocol in T3 Code afte
 
 # T3 Task Cleanup (`t3-task-cleanup`)
 
-Execute the **Task Wrap-Up Protocol (任务收尾协议)** once — as the **sole host wrap-up step** — after all delegated child changes have been integrated into the host task branch, all final verification checks pass, and (when PR publishing was executed) PR base/head verification is complete.
+Execute the **Task Wrap-Up Protocol (任务收尾协议)** once — as the **sole host wrap-up step** — **ONLY when explicitly triggered** by:
+1. The user directly invoking `/t3-task-cleanup` in this task session, OR
+2. The coordinator (`$t3-branch-coordinator`) sending a wrap-up / pre-`settle` cleanup instruction after the user approves wrapping up or settling the task.
 
-> Applies to **all** wrap-up modes: PR-published, local-only, and `publish-held` (when PR publishing is authorized but remote target branch doesn't exist yet). Always save any Step 5.2 replay evidence into the task report BEFORE removing replay helpers.
+> **Never auto-run immediately after PR creation**: keeping warm `DerivedData`, session simulators, and worktrees intact until manual testing passes avoids expensive rebuilds when bugs are found during manual testing. Applies to PR-published, local-only, and `publish-held` modes once wrap-up is explicitly requested. Always save any Step 5.2 replay evidence into the task report BEFORE removing replay helpers; when triggered by a coordinator before `settle`, report the Step 5 receipt back via `t3_thread_send(..., mode: "queue")` so the coordinator can safely `t3_thread_organize(action: "settle")` this thread.
 
 ## Strict Safety Preconditions (Fail-Closed)
 

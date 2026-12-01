@@ -18,9 +18,9 @@ Explicit user-confirmed choices always take precedence over defaults across **al
     - `HOST`: `antigravity / gemini-4-neon`, `options: [{ id: "thought_level", value: "high" }]`.
     - Planning gate: if `.trellis/` exists (`HAS_TRELLIS=yes`), run **`/t3-tri-plan`**; if `HAS_TRELLIS=no`, produce a written design & acceptance plan and obtain user approval before implementation.
     - Implementation gate: once planning is activated/approved AND implementation is authorized, run **`/t3-tdd-adversarial`** (`BLUE` default: `claudeAgent / claude-opus-5-5` `effort=medium`; `RED` default: `antigravity / gemini-4-hydrogen` `thought_level=high`, escalating to `codex / gpt-6.2-sol` `reasoningEffort=high` for hardcore logic, concurrency, or strong-typing edge cases; `ARBITER` default: `codex / gpt-6.2-sol` `reasoningEffort=high`, read-only deadlock breaker only), unless exempt under the shared TDD applicability rule (pure visual UI polish OR tightly coupled exploratory refactoring with no stable contract seam).
-    - Review, PR & cleanup gate: run `/t3-cr-loop`, verify full PR-diff coverage and final-SHA acceptance evidence **before** pushing by exact SHA refspec, publish PR against `<TARGET_BRANCH>` when authorized, and run `/t3-task-cleanup` **once** as the sole host wrap-up step.
+    - Review & PR gate: run `/t3-cr-loop`, verify full PR-diff coverage and final-SHA acceptance evidence **before** pushing by exact SHA refspec, and publish PR against `<TARGET_BRANCH>` when authorized. **Do NOT auto-run `/t3-task-cleanup` on PR completion** — keep warm `DerivedData`, simulators, and cleanup manifests ready for user manual testing and follow-up fixes; run `/t3-task-cleanup` ONLY when explicitly triggered by the user or when the coordinator instructs wrap-up / `settle` (Step 4).
   - **Small & low-risk tasks**:
-    - `HOST`: `antigravity / gemini-4-neon`, `options: [{ id: "thought_level", value: "high" }]` — direct implementation, verification, and direct PR submission (no `/t3-tri-plan`, no `/t3-tdd-adversarial`, no `/t3-cr-loop` / `/t3-cr-loop-pr`), followed by `/t3-task-cleanup`.
+    - `HOST`: `antigravity / gemini-4-neon`, `options: [{ id: "thought_level", value: "high" }]` — direct implementation, verification, and direct PR submission (no `/t3-tri-plan`, no `/t3-tdd-adversarial`, no `/t3-cr-loop` / `/t3-cr-loop-pr`). Defer `/t3-task-cleanup` until explicitly triggered by the user or coordinator wrap-up / `settle`.
 - **UI / frontend modification gate**:
   - Any frontend task that modifies UI MUST first run a parallel dual-model UI design step (**Gemini 4 Neon `high`** + **Claude Opus 5.5 `effort=medium`**) and get user sign-off before dispatching implementation (Step 2a).
 - **Default workspace**: `worktree` (`workspaceStrategy.type = "worktree"`). User may override to `existing_worktree` or `root` only with explicit path/branch/SHA/dirty-state verification (Step 3).
@@ -97,7 +97,7 @@ If the task is a frontend task that **modifies UI** (layout, visual hierarchy, c
      - Implementation: `/t3-tdd-adversarial` with explicit resolved `BLUE` (default `claudeAgent / claude-opus-5-5`, `effort=medium`), `RED` (default `antigravity / gemini-4-hydrogen`, `thought_level=high`; escalate to `codex / gpt-6.2-sol`, `reasoningEffort=high` for hardcore logic, concurrency, or strong-typing edge cases), and `ARBITER` (default `codex / gpt-6.2-sol`, `reasoningEffort=high`) — unless exempt under the shared applicability rule (pure visual UI polish OR tightly coupled exploratory refactoring with no stable contract seam).
    - **Small change AND low risk**:
      - `HOST`: `antigravity / gemini-4-neon` (`thought_level: "high"`), direct implementation + verification + direct PR (no `/t3-tri-plan`, `/t3-tdd-adversarial`, or `/t3-cr-loop` / `/t3-cr-loop-pr`).
-2. **Write concrete「完成的证据」(Evidence of Completion)** bound to the **final HEAD SHA** (exact test commands + expected test IDs, red-to-green proof if TDD, build/lint checks, real-app screenshot/step-trace matching approved UI mockup, PR base & head SHA, and `/t3-task-cleanup` receipt).
+2. **Write concrete「完成的证据」(Evidence of Completion)** bound to the **final HEAD SHA** (exact test commands + expected test IDs, red-to-green proof if TDD, build/lint checks, real-app screenshot/step-trace matching approved UI mockup, PR base & head SHA, and pending cleanup resource manifest for later wrap-up / `settle`).
 3. **Confirm dispatch parameters** briefly (unless the user already asked to dispatch immediately with defaults):
    - Task title & branch name (`fix/<slug>`, `feat/<slug>`, `perf/<slug>`)
    - Resolved `MODEL_CONFIG` (`HOST`, plus `BLUE`/`RED`/`ARBITER` if TDD) & workflow tier
@@ -162,21 +162,21 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
   1. **规划门禁**：
      - <若 HAS_TRELLIS=yes：>先走 `/t3-tri-plan`；仅当具备实施授权、当前活跃任务匹配且 `check-freshness` 返回 `FRESH=1`、`PHASE6_STATE=activated`、`NEXT_STAGE=done` 时才进入实施，绝不越过 `ready` 暂停点。
      - <若 HAS_TRELLIS=no：>先输出书面设计与验收方案，确认已获批准且具备实施授权后再进入实施。
-  2. **实施、审查、发布与唯一收尾**：
+  2. **实施、审查与发布（不自动清理）**：
      - 严格沿用上方已确认 `MODEL_CONFIG`（含初始派发、修复轮与仲裁轮）。
-     - 若符合 TDD 适用条件：交给 `/t3-tdd-adversarial` 闭环执行（其 Step 5 统一负责审查收敛、全量 PR diff 覆盖与最终 SHA 验收门禁、精确 SHA 推送与 PR 交付、以及**最终仅调用一次 `/t3-task-cleanup`**）。
+     - 若符合 TDD 适用条件：交给 `/t3-tdd-adversarial` 闭环执行（其 Step 5 统一负责审查收敛、全量 PR diff 覆盖与最终 SHA 验收门禁、精确 SHA 推送与 PR 交付；**PR 完成后严禁自动执行 `/t3-task-cleanup`**，保留 `DerivedData`、模拟器与待清理清单供用户手动测试，待用户手动触发或统筹指示收尾/`settle` 时再清理）。
      - 若属纯视觉 UI 调整或无稳定契约边界的紧耦合探索重构而豁免 TDD：说明原因后改走单轨实现，并执行下方「豁免 TDD 的中大型任务审查与发布步骤」。
 - <若为豁免 TDD 的中大型或中高风险任务（单轨实现）：>
   1. 按规范实现并完成验收。
   2. 以 `EXPLICIT_BASE=<BASE_REF>` 执行 `/t3-cr-loop`（Skill 版）并记录不可变 `REVIEWED_BASE_SHA` 与 `LAST_REVIEWED_HEAD`：
      - **CR 修复分流**：局部小修（P2/P3、简单边界/文案）由宿主 `MODEL_CONFIG.HOST` 直接修改；若出现 **P0/P1 核心业务逻辑重修或 `step-back` 结构性重构**，宿主保留 5a 交互门禁后可串行委派给 `MODEL_CONFIG.BLUE`（`isolation: "shared"`，登记至 `ALL_DELEGATES[]` 并在复验前完成终态/HEAD/干净树与范围审计）。
      - 若修复改变了 `HEAD`，推送前重跑受影响验收并绑定至 `LAST_REVIEWED_HEAD`。
-  3. 若具备发布授权：先确认远端 `origin/<TARGET_BRANCH>` 存在（不存在则记为 `publish-held`、通知统筹，并可在本地验收完成后直接走第 4 步本地收尾）；刷新 `origin/<TARGET_BRANCH>` 得 `PR_TARGET_TIP` 并计算 `PR_MB=$(git merge-base "$PR_TARGET_TIP" "$LAST_REVIEWED_HEAD")`——**必须确认 `PR_TARGET_TIP` 是 `LAST_REVIEWED_HEAD` 的祖先且 `REVIEWED_BASE_SHA == PR_MB`**（确保最终 PR 的实际 `PR_MB...HEAD` 差异已全量通过审查，防止目标前进或回退产生未审 diff）。若不满足，先 rebase（如需）并直接以 `PR_TARGET_TIP` 为基线重跑 `/t3-cr-loop` 全量确认，再重跑受影响验收。确认 `HEAD == LAST_REVIEWED_HEAD == VERIFIED_SHA` 且工作区干净后，按下方「PR 推送与核对步骤」交付。
-  4. 最终验证与（若已发布）PR 核对全部完成后（含本地模式与 `publish-held` 模式），由宿主调用**一次** `/t3-task-cleanup` 收尾。
+  3. 若具备发布授权：先确认远端 `origin/<TARGET_BRANCH>` 存在（不存在则记为 `publish-held`、通知统筹）；刷新 `origin/<TARGET_BRANCH>` 得 `PR_TARGET_TIP` 并计算 `PR_MB=$(git merge-base "$PR_TARGET_TIP" "$LAST_REVIEWED_HEAD")`——**必须确认 `PR_TARGET_TIP` 是 `LAST_REVIEWED_HEAD` 的祖先且 `REVIEWED_BASE_SHA == PR_MB`**（确保最终 PR 的实际 `PR_MB...HEAD` 差异已全量通过审查，防止目标前进或回退产生未审 diff）。若不满足，先 rebase（如需）并直接以 `PR_TARGET_TIP` 为基线重跑 `/t3-cr-loop` 全量确认，再重跑受影响验收。确认 `HEAD == LAST_REVIEWED_HEAD == VERIFIED_SHA` 且工作区干净后，按下方「PR 推送与核对步骤」交付。
+  4. **禁止自动执行 `/t3-task-cleanup`**：交付后保留工作区、热 `DerivedData`、模拟器与待清理清单（`ALL_DELEGATES[]`、`SIMULATORS[]`、`BUILD_OUTPUTS[]`）供用户手动测试与后续修 bug；仅当用户手动要求或统筹发送收尾/`settle` 指令时，再调用一次 `/t3-task-cleanup` 并回报回执。
 - <若为小型低风险任务（无需 `/t3-tri-plan`、`/t3-tdd-adversarial`、`/t3-cr-loop` / `/t3-cr-loop-pr`）：>
   1. 按项目规范直接实现并完成全部必要测试/构建/lint 验收，确保工作区干净并将最终「完成的证据」绑定到 `VERIFIED_SHA == HEAD`。
-  2. 若具备发布授权，**直接开/更新 PR（不跑 `/t3-cr-loop` / `/t3-cr-loop-pr`）**：先确认远端 `origin/<TARGET_BRANCH>` 存在（不存在则记为 `publish-held`、通知统筹并走第 3 步本地收尾）；刷新 `origin/<TARGET_BRANCH>`，若目标前移则先 rebase 并重跑受影响验收更新 `VERIFIED_SHA`，确认 `HEAD == VERIFIED_SHA` 且工作区干净后，按下方「PR 推送与核对步骤」直接推送开 PR。
-  3. 最终验证与（若已发布）PR 核对全部完成后（含本地模式与 `publish-held` 模式），由宿主调用**一次** `/t3-task-cleanup` 收尾。
+  2. 若具备发布授权，**直接开/更新 PR（不跑 `/t3-cr-loop` / `/t3-cr-loop-pr`）**：先确认远端 `origin/<TARGET_BRANCH>` 存在（不存在则记为 `publish-held`、通知统筹）；刷新 `origin/<TARGET_BRANCH>`，若目标前移则先 rebase 并重跑受影响验收更新 `VERIFIED_SHA`，确认 `HEAD == VERIFIED_SHA` 且工作区干净后，按下方「PR 推送与核对步骤」直接推送开 PR。
+  3. **禁止自动执行 `/t3-task-cleanup`**：交付后保留工作区、热 `DerivedData`、模拟器与待清理清单供用户手动测试；仅当用户手动要求或统筹指示收尾/`settle` 时，再调用一次 `/t3-task-cleanup` 并回报回执。
 
 ### PR 推送与核对步骤（已授权发布时共用）
 - 首次推送或更新远端均使用精确 SHA refspec：`git push -u origin "${VERIFIED_SHA}:refs/heads/<task-branch>"`（带 `-u` 在首次发布时建立 upstream）。
@@ -197,7 +197,7 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 - [ ] <若走 TDD：逐 ID 可观测红灯证明 + 最终测试版本绿灯证明>
 - [ ] <真实运行验证证据：截图 / step-trace / 日志，或说明不适用的原因>
 - [ ] <构建 / lint / PR（base 与 head SHA）等交付物>
-- [ ] <`/t3-task-cleanup` 收尾回执：`git status` 干净状态、`df -h .` 磁盘余量、已清理临时文件/子 worktree/临时分支/本会话独占模拟器与 `DerivedData` 清单>
+- [ ] <待清理资源清单（保留供手动测试，待确认收尾/`settle` 时再跑 `/t3-task-cleanup`）：临时文件/子 worktree/临时分支/本会话模拟器/`DerivedData` 清单>
 
 ## 协调与汇报规则（强制）
 1. **禁止自行创建任务卡**：严禁调用 `t3_thread_launch` 或 `create_threads` 私自创建新顶层 session。需拆卡、发现额外 bug 或范围膨胀时，先向统筹汇报由统筹统一派单。
@@ -207,9 +207,15 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 3. **ACP fallback**：若当前环境未直接暴露某 T3 MCP 工具（含 `t3_thread_send`、`delegate_task`、`task_cancel`、`t3_pending_request`、`pull_request_*`）且存在 `T3_ACP_MCP_NODE`，统一通过 `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call <tool_name> '<json>'` 调用。
 ```
 
-## Step 4 — Ongoing Coordination & Optional Serialized `.trellis` Push
+## Step 4 — Ongoing Coordination, On-Demand Wrap-Up / Settle & Optional Serialized `.trellis` Push
 
 - When a task session reports back (or the user asks for status), inspect via `t3_thread_read`, update the ledger, and steer (`t3_thread_send` with `mode: "steer"` or `"queue"`) or spawn follow-up task cards only after coordinating with the user.
+- **On-demand task wrap-up & `settle` (NEVER auto-triggered on PR completion)**:
+  - Keep task worktrees, warm `DerivedData`, and simulators untouched after a PR opens so the user can manually test and fix any discovered bugs without rebuilding from scratch.
+  - Only when the **user explicitly instructs** the coordinator to wrap up or `settle` a task (or the user invokes `/t3-task-cleanup` directly in the task session):
+    1. Send a wrap-up instruction to the task session via `t3_thread_send({ threadId: "<TASK_THREAD_ID>", mode: "auto", message: "请立即执行 /t3-task-cleanup 清理本任务临时文件、子 worktree、已合流临时分支及本会话独占的模拟器与 DerivedData，完成后回报 git status、df -h . 与清理回执。" })`.
+    2. Wait (`t3_thread_wait`) or read (`t3_thread_read`) the task session's `/t3-task-cleanup` receipt and confirm cleanup completed cleanly.
+    3. If the user asked to `settle` the task thread, call `t3_thread_organize({ threadId: "<TASK_THREAD_ID>", action: "settle" })` and mark the task settled in the coordinator ledger.
 - **Coordinator-serialized `.trellis` push (ONLY when explicitly authorized by user)**:
   1. Run `git fetch origin "<TARGET_BRANCH>"` and anchor `FETCHED_TARGET_SHA=$(git rev-parse "refs/remotes/origin/<TARGET_BRANCH>")`. Prepare a clean local checkout starting strictly from `FETCHED_TARGET_SHA`.
   2. For each task card's declared artifact commit SHA(s), verify each is a single-parent non-merge commit (`git rev-list --parents -n 1 "$SHA"` has 2 hashes) and audit `git diff --name-status -z --no-renames "${SHA}^" "$SHA"` so **every single touched path in every individual commit** lies strictly inside **that card's exact authorized `.trellis/` path(s)** (never allow an unauthorized `.trellis` file added in commit 1 and deleted in commit 2 to slip into remote history!). Apply cleanly; on conflict or any out-of-scope path, `--abort` and **pause**.
