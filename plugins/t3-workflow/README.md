@@ -8,7 +8,7 @@ t3-branch-coordinator (interview, UI mockups, centralized dispatch via t3_thread
         ├── /t3-tri-plan        (triple-blind design + council review + Phase 6 activation)
         ├── /t3-tdd-adversarial (contract-first Red/Blue parallel worktree TDD + net-patch gate)
         ├── /t3-cr-loop         (multi-model code review + exact PR-diff & SHA pre-push gate)
-        └── /t3-task-cleanup    (fail-closed file-by-file, worktree, and CAS branch wrap-up)
+        └── /t3-task-cleanup    (on-demand / pre-settle fail-closed file-by-file, worktree, CAS branch, simulator & DerivedData wrap-up)
 ```
 
 ## Included Skills
