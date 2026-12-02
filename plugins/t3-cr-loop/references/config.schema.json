@@ -59,6 +59,8 @@
       "properties": {
         "roundCap": { "type": "integer", "minimum": 0 },
         "maxStepBacks": { "type": "integer", "minimum": 0 },
+        "maxRounds": { "type": "integer", "minimum": 0 },
+        "maxClassReopens": { "type": "integer", "minimum": 0 },
         "skipP3": { "type": "integer", "enum": [0, 1] },
         "requireRebased": { "type": "integer", "enum": [0, 1] },
         "prAutoRebase": { "type": "integer", "enum": [0, 1] }

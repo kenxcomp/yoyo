@@ -1,4 +1,4 @@
-# t3-cr-loop review protocol (v1.0.0)
+# t3-cr-loop review protocol (v1.2.0)
 
 This document is the **authoritative review-loop body** shared by `t3-cr-loop`, `t3-cr-loop-merge`, and `t3-cr-loop-pr`. Each skill owns only its preflight (step 1) and its completion step (step 8), plus command-specific stop reasons and report lines. Steps 0, 2–7, and the shared parts of step 9 are defined here.
 
@@ -6,11 +6,14 @@ This document is the **authoritative review-loop body** shared by `t3-cr-loop`, 
 
 1. **Multi-model council on high-leverage rounds, default single model on fast rounds.**
    - `initial-full` (first round of a convergence cycle, base switch, or rewritten history) and `step-back` run a **parallel multi-model council** via T3 Code `delegate_task` (default recommendation when available on host: `antigravity/gemini-4-neon`, `claudeAgent/claude-opus-5-5`, `codex/gpt-6.2-sol`).
-   - `incremental` (diff-only re-review after fixes), `confirmation-full` (2nd clean round on same HEAD), and `post-rebase-confirmation` (PR Step 8.0) run the configured **default single model**.
+   - `incremental` (diff-only re-review after fixes), `confirmation-full` (2nd clean round on same HEAD — convergence verification only), and `post-rebase-confirmation` (PR Step 8.0) run the configured **default single model**.
 2. **Class-format findings (`Pattern / Instances / Fix / Prevent`)** validated strictly as JSON (no prose parsing, no duplicate keys, no extra properties).
 3. **Per-branch no-repeat ledger** under `<git-common-dir>/t3-cr-loop/<branch-key>/ledger.md` with stable class ids (`C1`, `C2`, …), shared across worktrees and isolated from `codex-cr-loop`.
-4. **3-round step-back + codify at source**: `CR_LOOP_ROUND_CAP=3` dirty rounds trigger a council `step-back` round; recurring classes must ship a repository prevention artifact (lint rule, guard test, or `REVIEW.md` entry).
-5. **Convergence**: two consecutive clean rounds on the same `HEAD`, `base_sha`, and `CR_LOOP_SKIP_P3`, with the second round covering the whole diff (`full`).
+4. **Anti-loop circuit breakers + codify at source**:
+   - `CR_LOOP_ROUND_CAP=3` dirty rounds OR `CR_LOOP_MAX_CLASS_REOPENS=2` reopens of any single class `Cn` since the last `step-back` triggers a council `step-back` (or stops if `CR_LOOP_MAX_STEP_BACKS=1` is exhausted).
+   - `CR_LOOP_MAX_ROUNDS=8` caps total rounds per convergence cycle so large/churning diffs cannot run indefinitely (run `t3-cr-state.sh diagnose` and pick a root-cause exit; never recommend inertial "+1 step-back").
+   - Recurring classes must ship a repository prevention artifact (lint rule, source-guard test, or `REVIEW.md` entry).
+5. **Convergence**: two consecutive clean rounds on the same `HEAD`, `base_sha`, and `CR_LOOP_SKIP_P3`, with the second round covering the whole diff (`full`) — OR explicit user acceptance of remaining P0/P1-free low-ROI edge-case P2s via Step `4r`.
 
 ## Security Boundary (Honest T3 Code Contract)
 
@@ -89,7 +92,7 @@ bash "$T3_STATE" config-show --capabilities "$CAPS_JSON" \
 bash "$T3_STATE" init [--ignore-project-config]
 ```
 
-- Shared knobs (env overrides or `config.json` `knobs`): `CR_LOOP_ROUND_CAP=3` (`0` disables step-back), `CR_LOOP_MAX_STEP_BACKS=1`, `CR_LOOP_SKIP_P3=1`, `CR_LOOP_REQUIRE_REBASED=1`, `CR_PR_AUTO_REBASE=1`. Passing `--ignore-project-config` to `init` persists the ignore policy in branch state so subsequent `next`/`prepare`/`finish`/`ack-rules`/`mark-converged` commands consume the same effective knobs on resume.
+- Shared knobs (env overrides or `config.json` `knobs`): `CR_LOOP_ROUND_CAP=3` (`0` disables step-back & per-class reopen escalation), `CR_LOOP_MAX_STEP_BACKS=1`, `CR_LOOP_MAX_ROUNDS=8` (`0` disables cycle round cap), `CR_LOOP_MAX_CLASS_REOPENS=2` (`0` disables per-class reopen breaker), `CR_LOOP_SKIP_P3=1`, `CR_LOOP_REQUIRE_REBASED=1`, `CR_PR_AUTO_REBASE=1`. Passing `--ignore-project-config` to `init` persists the ignore policy in branch state so subsequent `next`/`prepare`/`finish`/`ack-rules`/`accept-risk`/`mark-converged`/`diagnose` commands consume the same effective knobs on resume.
 - If `ACTIVE_ROUND=` is present, an earlier async round is still open — follow step 3a (`PURPOSE=resume`) before starting anything new.
 
 ---
@@ -109,8 +112,11 @@ Priority table implemented by `t3-cr-state.sh next`:
 | 1 | Open `active_round_dir` exists | `resume` | — | Resume / recover active slots (3c) |
 | 2 | Explicit `--purpose post-rebase-confirmation` | `post-rebase-confirmation` | `full` | `default` |
 | 3 | `clean_streak ≥ 2` with `last_clean_mode == full`, or matching `base_converged_*` for current `HEAD/base_sha/SKIP_P3` | `converged` | `converged` | Re-verify HEAD/base, ensure `mark-converged`, go to step 8 |
-| 4 | `CR_LOOP_ROUND_CAP > 0` and `dirty_since_step_back ≥ CR_LOOP_ROUND_CAP` | `step-back` (if `step_backs_done < MAX`) else `stop` | `step-back` / `stop` | `council` / 4c user prompt |
-| 5 | `clean_streak == 1` matching current `HEAD/base_sha/SKIP_P3` | `confirmation-full` | `full` | `default` |
+| 3b | Pending `4h` `needs-human` rule-file edits on current `HEAD/base_sha/SKIP_P3` | `needs-human` | `needs-human` | Go to 4h (`ack-rules`) |
+| 3c | Pending `4r` post-accept-risk confirmation (`risk_confirm_*` matches `HEAD/base_sha/SKIP_P3`) | `confirmation-full` | `full` | `default` |
+| 3d | `CR_LOOP_MAX_ROUNDS > 0`, `clean_streak == 0`, and `rounds_in_cycle ≥ CR_LOOP_MAX_ROUNDS` | `stop` (`STOP_REASON=max-rounds-reached`) | `stop` | 4c diagnostic stop handoff |
+| 4 | `CR_LOOP_ROUND_CAP > 0` and (`dirty_since_step_back ≥ CR_LOOP_ROUND_CAP` OR (`CR_LOOP_MAX_CLASS_REOPENS > 0` and `clean_streak == 0` and any blocking class reopened `≥ CR_LOOP_MAX_CLASS_REOPENS` since last `step-back`)) | `step-back` (if `step_backs_done < MAX` AND remaining cycle budget leaves ≥1 verification round after `step-back`) else `stop` (`class-reopen-exhausted` / `step-back-exhausted` / `max-rounds-reached`) | `step-back` / `stop` | `council` / 4c diagnostic stop handoff |
+| 5 | `clean_streak == 1` matching current `HEAD/base_sha/SKIP_P3` | `confirmation-full` | `full` | `default` (convergence verification only) |
 | 6 | New convergence cycle (`rounds_in_cycle == 0`), material base switch (`last_reviewed_base_sha != base_sha`), or `last_reviewed_head` not ancestor of `HEAD` | `initial-full` | `full` | `council` |
 | 7 | `last_reviewed_head == HEAD` (same HEAD after dirty/unacked round) | `full` | `full` | `default` (warn HEAD unchanged) |
 | 8 | `last_reviewed_head` strict ancestor of `HEAD` | `incremental` | `incremental` | `default` (`SINCE=last_reviewed_head`) |
@@ -210,7 +216,8 @@ Inspect current slot state with `bash "$T3_STATE" round-summary "$ROUND_DIR"`.
   - "No response" is never consent; an agent never approves its own rule edits.
 - **4r. Low-ROI edge-case known-risk gate** (`VERDICT=dirty` AND `RISK_ACCEPTABLE=1`, i.e. **`P0 == 0 && P1 == 0`**):
   - **Hard guard**: NEVER enter 4r when `P0 > 0` or `P1 > 0` (`t3-cr-state.sh accept-risk` enforces this fail-closed).
-  - Inspect the cited code for every class in `RISK_CLASSES=`. Only when the remaining findings are **edge-case issues with low fix ROI** (rare trigger condition, disproportionate implementation/regression cost vs. real-world value), pause and present each candidate `Cn` to the user with:
+  - **Mandatory late-stage / confirmation trigger (anti-Zeno rule)**: whenever **`CONFIRMATION_NEW_P2_ONLY=1`** (brand-new P2 findings discovered on a `confirmation-full` or `post-rebase-confirmation` round with zero P0/P1 and zero reopened classes) OR **`RISK_ACCEPTABLE=1` on a late cycle round (`rounds_in_cycle >= 4`)**, **MUST immediately pause and present Step 4r to the user** instead of silently fixing and resetting `clean_streak` in a late P2 Zeno loop. On earlier rounds (`rounds_in_cycle < 4`), inspect the cited code and enter 4r whenever remaining findings are low-ROI edge cases.
+  - Present each candidate `Cn` in `RISK_CLASSES=` to the user with:
     1. **边界触发条件**（为什么是边缘场景）
     2. **业务影响**（中文直白说明对用户/业务的真实影响）
     3. **修复 ROI 评估**（改动面、引入回归的风险 vs 收益）
@@ -225,13 +232,20 @@ Inspect current slot state with `bash "$T3_STATE" round-summary "$ROUND_DIR"`.
       - `needs-human` (unapproved rule-file edits also exist on this HEAD): proceed to **4h** (`ack-rules`) before converging.
     - **(B) 部分标记为已知风险，其余修复**: run `bash "$T3_STATE" accept-risk "<RISK_FP>" --classes <C...> --base "$BASE" --reason "<business impact & user confirmation>"` (`NEXT_ACTION=fix-remaining`, returning `NEXT_RISK_FP=` for any further acceptance), then proceed to **step 5** (or **4s** on `step-back`) to fix ONLY `REMAINING_RISK_CLASSES=`.
     - **(C) 全部修复**: proceed directly to **4b** (`step 5` or `4s`) as usual.
-- **4b. Dirty**: if `MODE == step-back`, follow **4s**; else follow **step 5** (skipping any classes already accepted in **4r**).
-- **4c. Step-back exhausted** (`PURPOSE=stop`): write `step-back-exhausted` handoff and ask the user:
-  - (A) Authorize one more step-back (`CR_LOOP_MAX_STEP_BACKS=<done+1>`), (B) Split work, (C) Manual redesign, (D) Stop.
+- **4c. Circuit-breaker stop handoff (CHECK BEFORE ANY CODE EDITS IN 4b!)** (`STOP_REQUIRED=1` from `finish` OR `PURPOSE=stop` from `next` — `STOP_REASON` is `step-back-exhausted`, `class-reopen-exhausted`, or `max-rounds-reached`):
+  - **CRITICAL (stay on reviewed HEAD)**: whenever `finish` emits `STOP_REQUIRED=1` (or `next --base "$BASE"` returns `PURPOSE=stop`), **DO NOT modify files or commit a fix in Step 5 / 4s first** — enter **4c** immediately while still on the exact reviewed `HEAD` and clean working tree so `diagnose --base "$BASE"` and Option (B) `accept-risk` remain valid.
+  1. Run `bash "$T3_STATE" diagnose --base "$BASE"` FIRST (pure read-only, validates `RISK_ACCEPTABLE` against live `HEAD`/`BASE`/`SKIP_P3`/tree) and include its full root-cause health table (`ROUNDS_IN_CYCLE`, `CLEAN_ROUNDS`, `PENDING_HUMAN_ROUNDS`, `P0_P1_ROUNDS`, `P2_ONLY_ROUNDS`, `CONFIRMATION_NEW_P2_ROUNDS`, `TOP_REOPENED_CLASSES`, `REOPEN_BREACHED`, `DIAGNOSIS`, `RISK_ACCEPTABLE`) in the handoff file and user prompt.
+  2. **HARD BAN on inertial "+1" recommendations**: NEVER recommend "+1 `CR_LOOP_MAX_STEP_BACKS`", "+1 `CR_LOOP_MAX_ROUNDS`", or "just run one more fix round" as a default/recommended option! Repeated point-fix rounds are the exact failure mode this breaker stops.
+  3. Write the handoff file with `Stop reason: <STOP_REASON>` and ask the user to choose a **root-cause exit**:
+     - **(A) Structural redesign / Split PR**: step out of the fix loop, split oversized multi-subsystem diffs into smaller PRs or redesign the offending invariant around a single source of truth.
+     - **(B) Accept remaining P2s via Step 4r & converge** *(ONLY offer when `diagnose --base "$BASE"` reports `RISK_ACCEPTABLE=1`, i.e. live `HEAD`/`BASE`/`SKIP_P3`/tree all match and `LATEST_P0 == 0 && LATEST_P1 == 0`)*: review the candidate P2s under Step **4r** and converge via `accept-risk`.
+     - **(C) Human takeover / Stop**: keep ledger & handoff, let a human take over directly.
+- **4b. Dirty** *(enter ONLY when `STOP_REQUIRED=0` and after any applicable `4r` decision)*: if `MODE == step-back`, follow **4s**; else follow **step 5** (skipping any classes already accepted in **4r**).
 - **4s. Step-back procedure** (replaces step 5 for one round):
-  1. Write the step-back assessment for every recurring class (root pattern, why approach invites it, structural change, prevention artifact) and record via `bash "$T3_STATE" note "..."`.
-  2. If structural change crosses branch scope or alters a public contract, ask user before editing; if it alters user-visible UX, run **5a** first.
-  3. Make one structural change per recurring class, fix remaining instances, add mandatory prevention artifact (**5c**), verify tests green, commit as `refactor(<scope>): t3-cr-loop step-back K — <headline>`, and return to step 3.
+  1. Write the step-back assessment for every recurring or breached class (`STEP_BACK_REOPEN_BREACHED=` snapshotted at `prepare` and emitted by `finish`, plus any `RECURRING=` classes) — root pattern, why approach invites it, structural change, prevention artifact — and record via `bash "$T3_STATE" note "..."`.
+  2. **Hard rule for `STEP_BACK_REOPEN_BREACHED` classes**: per-callsite `guard` / defensive patches are **FORBIDDEN** — you MUST consolidate ownership behind a single source of truth / unified gate AND ship a source-guard regression test (**5c**).
+  3. If structural change crosses branch scope or alters a public contract, ask user before editing; if it alters user-visible UX, run **5a** first.
+  4. Make one structural change per recurring/breached class, fix remaining instances, add mandatory prevention artifact (**5c**), verify tests green, commit as `refactor(<scope>): t3-cr-loop step-back K — <headline>`, and return to step 3.
 
 ---
 
@@ -265,7 +279,7 @@ Record fixed classes with `bash "$T3_STATE" note "<Cn> fixed in <short-sha> (<k>
 ## Step 9 — Handoff & Final Report (Shared)
 
 ### 9a. Handoff file (on any non-converged exit)
-Write `.cr-loop-handoff-round-<N>.md` at the repo root (ignored by `t3-cr-state.sh tree-clean`, auto-deleted only on successful step 8 completion). Shared stop reasons: `head-drift-during-review`, `reviewer-error`, `reviewer-partial-failure`, `rule-edits-declined`, `step-back-exhausted`, `step-back-scope-declined`, `user-stopped`. Include stop reason, `HEAD`, `START`, counters, ledger summary table, active/absent models, and exact resume instructions.
+Write `.cr-loop-handoff-round-<N>.md` at the repo root (ignored by `t3-cr-state.sh tree-clean`, auto-deleted only on successful step 8 completion). Shared stop reasons: `head-drift-during-review`, `reviewer-error`, `reviewer-partial-failure`, `rule-edits-declined`, `step-back-exhausted`, `class-reopen-exhausted`, `max-rounds-reached`, `step-back-scope-declined`, `user-stopped`. Include stop reason, `HEAD`, `START`, counters, `diagnose` root-cause summary (on breaker stops), ledger summary table, active/absent models, and exact resume instructions.
 
 ### 9b. Final report (always)
 - **Rounds & Models**: rounds executed by purpose/mode, models participated per round (and any absent models on approved partial council rounds).

@@ -53,6 +53,10 @@ Child review delegates run with `role: "review"`, `mode: "async"`, and `isolatio
   3. JSON-only child responses validated fail-closed (`scripts/parse-review.pl`), plus start/finish `tree_fp` (v2) drift checks covering tracked diffs and non-ignored, non-handoff untracked files (gitignored files, edited-and-reverted files, git metadata, and startup-loaded instructions are outside `tree_fp`'s visibility).
   4. Project `.t3-cr-loop.json` provider authorization: any `providerInstanceId` not in the user's `authorizedProviders` requires explicit user approval before sending repo context.
   5. Low-ROI edge-case known-risk gate (`4r` / `t3-cr-state.sh accept-risk`, v1.1.0): strictly gated to rounds with `P0=0 && P1=0 && RISK_ACCEPTABLE=1`. Presents edge-case trigger, Chinese business impact, and fix-ROI rationale for explicit user confirmation (never auto-accepted; never bypasses rule-file `needs-human`). Accepting all findings on a `full`/`step-back` round converges immediately (`0` extra review rounds); on an `incremental` round, records `accepted-risk` in the ledger and runs `1` `confirmation-full` round. All accepted risks are transparently recorded in the final report and PR body.
+  6. Anti-loop convergence guards (v1.2.0):
+     - **Convergence-only `confirmation-full` scope + `CONFIRMATION_NEW_P2_ONLY=1` escalation**: confirmation rounds verify zero P0/P1, zero regressions, and zero reopened classes without hunting for brand-new low-ROI P2 nitpicks; late/confirmation-only P2s immediately escalate to Step `4r`.
+     - **Per-class reopen circuit breaker (`CR_LOOP_MAX_CLASS_REOPENS=2`)**: any class reopened `>= 2` times since the last `step-back` immediately escalates to structural `step-back` (forbidding per-callsite `guard` patches) or stops with `STOP_REASON=class-reopen-exhausted`.
+     - **Hard total-round budget per cycle (`CR_LOOP_MAX_ROUNDS=8`) + `diagnose`**: caps runaway cycles (`STOP_REASON=max-rounds-reached`), outputs a root-cause health table via `t3-cr-state.sh diagnose`, and forbids inertial "+1 step-back" recommendations at Step `4c`.
 
 ## Running Regression Tests
 

@@ -21,7 +21,7 @@ Run the shared T3 Code multi-model review protocol from `<PLUGIN_ROOT>/reference
    - Verify `refs/heads/$CR_MERGE_TARGET` exists locally and `FEATURE_BRANCH != $CR_MERGE_TARGET`.
    - Verify `BASE` resolves and `git merge-base --is-ancestor "$BASE" "$CR_MERGE_TARGET"`.
    - **Base-currency gate** (`CR_LOOP_REQUIRE_REBASED=1`): verify `git merge-base --is-ancestor "$BASE" HEAD`; if stale, ask user **(A) Rebase first** (`git rebase "$BASE"`) or **(B) Abort**. Never auto-rebase.
-3. **Steps 2–7 — Review Loop**: run protocol Steps 2–7 with local `BASE` (including Step 4r low-ROI edge-case known-risk confirmation via `accept-risk` when `P0=0 && P1=0`).
+3. **Steps 2–7 — Review Loop**: run protocol Steps 2–7 with local `BASE` (including Step 4r low-ROI edge-case known-risk confirmation via `accept-risk` when `P0=0 && P1=0`, convergence-only `confirmation-full`, per-class reopen breaker `CR_LOOP_MAX_CLASS_REOPENS=2`, hard cycle cap `CR_LOOP_MAX_ROUNDS=8`, and `diagnose` on stop).
 4. **Step 8 — Merge into local `$CR_MERGE_TARGET`** (after convergence):
    - All five preconditions must hold (otherwise defer to step 9 with handoff):
      - **(a)** `bash "$T3_STATE" tree-clean` prints `TREE=clean`.
