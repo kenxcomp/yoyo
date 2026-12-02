@@ -71,7 +71,11 @@ When the user brings a bug, optimization, or feature:
 
 1. **Inspect the codebase first** to verify facts, locate owners, and understand blast radius. Do not ask questions the code already answers.
 2. **Interview concisely** to settle ambiguous requirements, scope boundaries, non-goals, edge cases, and UX/API trade-offs. Offer a recommended option for each open question.
-3. **Stay in coordinator scope**: do not write feature/bug-fix code on `<TARGET_BRANCH>` unless the user explicitly asks for a trivial direct edit (e.g. version bump or small doc update).
+3. **PR Scope & Subsystem-Boundary Budget (prevent oversized CR loops)**: before drafting a task card, check how many architectural layers/subsystems the change crosses (e.g. **DB schema / persistence**, **Sync / CloudKit / wire**, **Domain / Recurrence / ViewModel state machine**, **UI / platform views**).
+   - **Prefer single-subsystem-boundary PRs** (typically `≤ ~12` production files / `≤ ~600–800` changed production lines, or one clear vertical contract boundary) so Round 1 council review stays sharp and `/t3-cr-loop` converges in 2–5 rounds.
+   - **Never bundle 3+ orthogonal subsystems** (e.g. schema migration + sync + ViewModel + multi-platform UI) into one PR unless they are atomically inseparable; proactively propose a **stacked/sequenced split** (e.g. PR 1: schema + persistence + domain contract; PR 2: sync/wire; PR 3: ViewModel + UI) during Step 1/2b and confirm the split with the user before launching.
+   - If a task genuinely spans a single wide contract that cannot be split safely, call out the invariant owner explicitly in the task card (single source of truth + source-guard test) so downstream CR does not devolve into per-callsite whack-a-mole patches.
+4. **Stay in coordinator scope**: do not write feature/bug-fix code on `<TARGET_BRANCH>` unless the user explicitly asks for a trivial direct edit (e.g. version bump or small doc update).
 
 ## Step 2 — Assess Risk, UI Design Gate & Draft Task Card
 

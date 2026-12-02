@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # t3-cr-state.sh — configuration, branch state machine, active-round CAS coordinator,
-# and findings ledger for the t3-cr-loop T3 Code plugin (v1.1.0).
+# and findings ledger for the t3-cr-loop T3 Code plugin (v1.2.0).
 #
 # Subcommands:
 #   config-path
@@ -22,6 +22,7 @@
 #   accept-risk RISK_FP (--all | --classes C1,C2) [--base REF] [--ignore-project-config] --reason TEXT
 #   mark-converged [--post-rebase] [--base REF] [--round ROUND_DIR] [--ignore-project-config]
 #   release-state get | set KEY=VAL... | clear
+#   diagnose [--base REF] [--ignore-project-config]
 #   note TEXT...
 #   add SEVERITY TITLE [DETAIL]
 #   reset | paths | tree-clean
@@ -37,7 +38,7 @@
 
 set -u
 
-SELF_VERSION="1.1.0"
+SELF_VERSION="1.2.0"
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 RULES="$HERE/review-rules.sh"
 PARSER="$HERE/parse-review.pl"
@@ -189,7 +190,7 @@ resolve_knobs() {
     PROJECT_CONFIG_IGNORED_ACTIVE=1
   fi
 
-  cfg_rc=""; cfg_sb=""; cfg_p3=""; cfg_rr=""; cfg_prar=""
+  cfg_rc=""; cfg_sb=""; cfg_mr=""; cfg_mcr=""; cfg_p3=""; cfg_rr=""; cfg_prar=""
   ucfg=$(user_config_path)
   pcfg=""
   if [ "$PROJECT_CONFIG_IGNORED_ACTIVE" -eq 0 ]; then
@@ -216,11 +217,10 @@ resolve_knobs() {
         next if $is_proj && exists $j->{authorizedProviders};
         next unless ref($j->{knobs}) eq "HASH";
         my $kh = $j->{knobs};
-        if (defined $kh->{roundCap} && !ref $kh->{roundCap} && $kh->{roundCap} =~ /\A[0-9]+\z/) {
-          $k{roundCap} = $kh->{roundCap};
-        }
-        if (defined $kh->{maxStepBacks} && !ref $kh->{maxStepBacks} && $kh->{maxStepBacks} =~ /\A[0-9]+\z/) {
-          $k{maxStepBacks} = $kh->{maxStepBacks};
+        for my $ik (qw(roundCap maxStepBacks maxRounds maxClassReopens)) {
+          if (defined $kh->{$ik} && !ref $kh->{$ik} && $kh->{$ik} =~ /\A[0-9]+\z/) {
+            $k{$ik} = $kh->{$ik};
+          }
         }
         for my $bk (qw(skipP3 requireRebased prAutoRebase)) {
           next unless exists $kh->{$bk};
@@ -231,12 +231,16 @@ resolve_knobs() {
       }
       print "RC=$k{roundCap}\n" if defined $k{roundCap};
       print "SB=$k{maxStepBacks}\n" if defined $k{maxStepBacks};
+      print "MR=$k{maxRounds}\n" if defined $k{maxRounds};
+      print "MCR=$k{maxClassReopens}\n" if defined $k{maxClassReopens};
       print "P3=$k{skipP3}\n" if defined $k{skipP3};
       print "RR=$k{requireRebased}\n" if defined $k{requireRebased};
       print "PRAR=$k{prAutoRebase}\n" if defined $k{prAutoRebase};
     ' -- "$ucfg" "$pcfg" 2>/dev/null || true)
     cfg_rc=$(printf '%s\n' "$kv_out" | sed -n 's/^RC=//p' | tail -n 1)
     cfg_sb=$(printf '%s\n' "$kv_out" | sed -n 's/^SB=//p' | tail -n 1)
+    cfg_mr=$(printf '%s\n' "$kv_out" | sed -n 's/^MR=//p' | tail -n 1)
+    cfg_mcr=$(printf '%s\n' "$kv_out" | sed -n 's/^MCR=//p' | tail -n 1)
     cfg_p3=$(printf '%s\n' "$kv_out" | sed -n 's/^P3=//p' | tail -n 1)
     cfg_rr=$(printf '%s\n' "$kv_out" | sed -n 's/^RR=//p' | tail -n 1)
     cfg_prar=$(printf '%s\n' "$kv_out" | sed -n 's/^PRAR=//p' | tail -n 1)
@@ -244,11 +248,15 @@ resolve_knobs() {
 
   ROUND_CAP="${CR_LOOP_ROUND_CAP:-${cfg_rc:-3}}"
   MAX_STEP_BACKS="${CR_LOOP_MAX_STEP_BACKS:-${cfg_sb:-1}}"
+  MAX_ROUNDS="${CR_LOOP_MAX_ROUNDS:-${cfg_mr:-8}}"
+  MAX_CLASS_REOPENS="${CR_LOOP_MAX_CLASS_REOPENS:-${cfg_mcr:-2}}"
   SKIP_P3="${CR_LOOP_SKIP_P3:-${cfg_p3:-1}}"
   REQUIRE_REBASED="${CR_LOOP_REQUIRE_REBASED:-${cfg_rr:-1}}"
   PR_AUTO_REBASE="${CR_PR_AUTO_REBASE:-${cfg_prar:-1}}"
   is_uint "$ROUND_CAP" || die "CR_LOOP_ROUND_CAP must be a non-negative integer (got '$ROUND_CAP')"
   is_uint "$MAX_STEP_BACKS" || die "CR_LOOP_MAX_STEP_BACKS must be a non-negative integer (got '$MAX_STEP_BACKS')"
+  is_uint "$MAX_ROUNDS" || die "CR_LOOP_MAX_ROUNDS must be a non-negative integer (got '$MAX_ROUNDS')"
+  is_uint "$MAX_CLASS_REOPENS" || die "CR_LOOP_MAX_CLASS_REOPENS must be a non-negative integer (got '$MAX_CLASS_REOPENS')"
   case "$SKIP_P3" in 0|1) ;; *) die "CR_LOOP_SKIP_P3 must be 0 or 1 (got '$SKIP_P3')" ;; esac
   case "$REQUIRE_REBASED" in 0|1) ;; *) die "CR_LOOP_REQUIRE_REBASED must be 0 or 1 (got '$REQUIRE_REBASED')" ;; esac
   case "$PR_AUTO_REBASE" in 0|1) ;; *) die "CR_PR_AUTO_REBASE must be 0 or 1 (got '$PR_AUTO_REBASE')" ;; esac
@@ -438,7 +446,7 @@ cmd_config_set() {
       die "knobs must be object\n" unless $h->{knobs}[0] eq "obj";
       my $kh = $h->{knobs}[1];
       for my $k (sort keys %$kh) {
-        if ($k eq "roundCap" || $k eq "maxStepBacks") {
+        if ($k eq "roundCap" || $k eq "maxStepBacks" || $k eq "maxRounds" || $k eq "maxClassReopens") {
           die "knobs.$k must be non-negative integer\n" unless $kh->{$k}[0] eq "num" && $kh->{$k}[2] && $kh->{$k}[1] >= 0;
         } elsif ($k eq "skipP3" || $k eq "requireRebased" || $k eq "prAutoRebase") {
           my $n = $kh->{$k};
@@ -741,7 +749,7 @@ cmd_config_show() {
         else {
           my $kh = $h->{knobs}[1];
           for my $k (sort keys %$kh) {
-            if ($k eq "roundCap" || $k eq "maxStepBacks") {
+            if ($k eq "roundCap" || $k eq "maxStepBacks" || $k eq "maxRounds" || $k eq "maxClassReopens") {
               push @errors, "$prefix knobs.$k must be non-negative integer" unless $kh->{$k}[0] eq "num" && $kh->{$k}[2] && $kh->{$k}[1] >= 0;
             } elsif ($k eq "skipP3" || $k eq "requireRebased" || $k eq "prAutoRebase") {
               my $n = $kh->{$k};
@@ -1258,6 +1266,89 @@ compute_recurring() {
   ' -- "$1"
 }
 
+compute_reopen_breached() {
+  _crb_ledger="$1"; _crb_thresh="${2:-2}"; _crb_skip_p3="${3:-${SKIP_P3:-1}}"
+  [ "$_crb_thresh" -gt 0 ] 2>/dev/null || return 0
+  perl -e '
+    use strict; use warnings;
+    my ($f, $thresh, $skip_p3) = @ARGV;
+    open(my $fh, "<:encoding(UTF-8)", $f) or exit 0;
+    my @lines = <$fh>; close $fh;
+    my $start = 0;
+    for (my $i = 0; $i < @lines; $i++) { $start = $i + 1 if $lines[$i] =~ /^## Converged\b/; }
+    my ($in_round, %round_seen, %reopens) = (0);
+    for (my $i = $start; $i < @lines; $i++) {
+      my $l = $lines[$i];
+      if ($l =~ /^## Round \d+ (?:\x{2014}|--?) step-back\b/) {
+        # Step-back resets the per-class reopen window and does not count its own pre-fix listing.
+        %reopens = (); %round_seen = (); $in_round = 0;
+      } elsif ($l =~ /^## Round /) {
+        $in_round = 1; %round_seen = ();
+      } elsif ($l =~ /^## /) {
+        $in_round = 0;
+      } elsif ($in_round && $l =~ /^### (C\d+)\s+\(reopened\)\s+\[(P[0-3])\]/) {
+        next if $skip_p3 eq "1" && $2 eq "P3";
+        $reopens{$1}++ unless $round_seen{$1}++;
+      } elsif ($l =~ /^- note .*?: accepted-risk \([^)]*\): (C\d+(?:,C\d+)*)/) {
+        for my $ac (split /,/, $1) { delete $reopens{$ac}; }
+      }
+    }
+    my @hit = map { "$_($reopens{$_})" }
+      sort { my ($a1)=($a=~/(\d+)/); my ($b1)=($b=~/(\d+)/); $a1 <=> $b1 }
+      grep { $reopens{$_} >= $thresh } keys %reopens;
+    print join(",", @hit);
+  ' -- "$_crb_ledger" "$_crb_thresh" "$_crb_skip_p3"
+}
+
+validate_risk_pending_state() {
+  _vr_head="$1"; _vr_base_sha="${2:-}"
+  RISK_VALID_ERR=""
+  _vr_ar=$(sget active_round_dir)
+  if [ -n "$_vr_ar" ] && [ -d "$_vr_ar" ] && [ ! -f "$_vr_ar/finished" ]; then
+    RISK_VALID_ERR="active round in progress ($_vr_ar) — finish or cancel-round first"
+    return 1
+  fi
+  _vr_fp=$(sget risk_pending_fp); _vr_rnd=$(sget risk_pending_round); _vr_cls=$(sget risk_pending_classes)
+  if [ -z "$_vr_fp" ] || [ -z "$_vr_rnd" ] || [ -z "$_vr_cls" ]; then
+    RISK_VALID_ERR="no P0/P1-free risk-acceptable findings awaiting confirmation"
+    return 1
+  fi
+  _vr_lfr=$(snum latest_finished_round)
+  if [ "$_vr_rnd" != "$_vr_lfr" ]; then
+    RISK_VALID_ERR="pending risk confirmation (round $_vr_rnd) superseded by round $_vr_lfr"
+    return 1
+  fi
+  _vr_rhead=$(sget risk_pending_head); _vr_rbase=$(sget risk_pending_base_sha)
+  _vr_rp3=$(sget risk_pending_skip_p3); _vr_rtf=$(sget risk_pending_tree_fp); _vr_rhm=$(sget risk_pending_head_moves)
+  if [ "$_vr_head" != "$_vr_rhead" ]; then
+    RISK_VALID_ERR="HEAD mismatch (expected $_vr_rhead, got $_vr_head)"
+    return 1
+  fi
+  if [ "$SKIP_P3" != "$_vr_rp3" ]; then
+    RISK_VALID_ERR="CR_LOOP_SKIP_P3 mismatch"
+    return 1
+  fi
+  if [ -n "$_vr_base_sha" ] && [ "$_vr_base_sha" != "$_vr_rbase" ]; then
+    RISK_VALID_ERR="base mismatch (expected $_vr_rbase, got $_vr_base_sha)"
+    return 1
+  fi
+  if [ -n "$_vr_rhm" ]; then
+    _vr_chm=$(head_moves) || { RISK_VALID_ERR="cannot read HEAD reflog"; return 1; }
+    if [ "$_vr_chm" != "$_vr_rhm" ]; then
+      RISK_VALID_ERR="HEAD moved and returned since round $_vr_rnd"
+      return 1
+    fi
+  fi
+  if [ -n "$_vr_rtf" ]; then
+    _vr_ctf=$(tree_fp_v2) || { RISK_VALID_ERR="cannot snapshot working tree"; return 1; }
+    if [ "$_vr_ctf" != "$_vr_rtf" ]; then
+      RISK_VALID_ERR="working tree changed since round $_vr_rnd"
+      return 1
+    fi
+  fi
+  return 0
+}
+
 effective_persisted_streak() {
   eh="$1"; eb="$2"
   pcs=$(snum clean_streak)
@@ -1294,8 +1385,8 @@ cmd_init() {
   ucfg=$(user_config_path)
   printf 'T3_CR_VERSION=%s\nBRANCH=%s\nSTATE_DIR=%s\nLEDGER=%s\n' "$SELF_VERSION" "$BRANCH" "$STATE_DIR" "$LEDGER"
   printf 'USER_CONFIG=%s\nCONFIGURED=%s\nPROJECT_CONFIG_IGNORED=%s\n' "$ucfg" "$([ -f "$ucfg" ] && echo 1 || echo 0)" "$PROJECT_CONFIG_IGNORED_ACTIVE"
-  printf 'ROUND_CAP=%s\nMAX_STEP_BACKS=%s\nSKIP_P3=%s\nREQUIRE_REBASED=%s\nPR_AUTO_REBASE=%s\n' \
-    "$ROUND_CAP" "$MAX_STEP_BACKS" "$SKIP_P3" "$REQUIRE_REBASED" "$PR_AUTO_REBASE"
+  printf 'ROUND_CAP=%s\nMAX_STEP_BACKS=%s\nMAX_ROUNDS=%s\nMAX_CLASS_REOPENS=%s\nSKIP_P3=%s\nREQUIRE_REBASED=%s\nPR_AUTO_REBASE=%s\n' \
+    "$ROUND_CAP" "$MAX_STEP_BACKS" "$MAX_ROUNDS" "$MAX_CLASS_REOPENS" "$SKIP_P3" "$REQUIRE_REBASED" "$PR_AUTO_REBASE"
   printf 'ROUNDS_TOTAL=%s\nROUNDS_IN_CYCLE=%s\nDIRTY_SINCE_STEP_BACK=%s\nSTEP_BACKS_DONE=%s\n' \
     "$(snum rounds_total)" "$(snum rounds_in_cycle)" "$(snum dirty_since_step_back)" "$(snum step_backs_done)"
   printf 'CLEAN_STREAK=%s\nLAST_CLEAN_HEAD=%s\nLAST_CLEAN_MODE=%s\nLAST_REVIEWED_HEAD=%s\nCONVERGED_HEAD=%s\nCONVERGED_BASE_SHA=%s\nCLASSES=%s\n' \
@@ -1377,12 +1468,41 @@ cmd_next() {
     return 0
   fi
 
-  # Priority 4: round cap -> step-back (council) or stop
-  if [ "$ROUND_CAP" -gt 0 ] && [ "$dsb" -ge "$ROUND_CAP" ]; then
+  # Priority 3d: hard total-round budget per cycle -> stop (allow a single confirmation-full if cs >= 1)
+  if [ "$MAX_ROUNDS" -gt 0 ] && [ "$cs" -eq 0 ] && [ "$ric" -ge "$MAX_ROUNDS" ]; then
+    printf 'PURPOSE=stop\nMODE=stop\nSTOP_REASON=max-rounds-reached\nROUNDS_IN_CYCLE=%s/%s\nREASON=cycle reached hard round budget (%s/%s) — run diagnose and choose a root-cause exit (no inertial +1)\n' \
+      "$ric" "$MAX_ROUNDS" "$ric" "$MAX_ROUNDS"
+    return 0
+  fi
+
+  # Priority 4: round cap OR per-class reopen breaker -> step-back (council) or stop
+  rb=""
+  if [ "$ROUND_CAP" -gt 0 ] && [ "$MAX_CLASS_REOPENS" -gt 0 ] && [ "$cs" -eq 0 ]; then
+    rb=$(compute_reopen_breached "$LEDGER" "$MAX_CLASS_REOPENS" "$SKIP_P3")
+  fi
+  if [ "$ROUND_CAP" -gt 0 ] && { [ "$dsb" -ge "$ROUND_CAP" ] || [ -n "$rb" ]; }; then
     if [ "$sbd" -lt "$MAX_STEP_BACKS" ]; then
-      printf 'PURPOSE=step-back\nMODE=step-back\nPROFILE=council\nREASON=%s dirty rounds since last step-back (cap %s)\n' "$dsb" "$ROUND_CAP"
+      if [ "$MAX_ROUNDS" -gt 0 ] && [ "$(( ric + 1 ))" -ge "$MAX_ROUNDS" ]; then
+        printf 'PURPOSE=stop\nMODE=stop\nSTOP_REASON=max-rounds-reached\nROUNDS_IN_CYCLE=%s/%s\n' "$ric" "$MAX_ROUNDS"
+        [ -n "$rb" ] && printf 'REOPEN_BREACHED=%s\n' "$rb"
+        printf 'REASON=only 1 round left in cycle budget (%s/%s) — insufficient for step-back plus verification; run diagnose --base and choose a root-cause exit\n' "$ric" "$MAX_ROUNDS"
+      elif [ -n "$rb" ] && [ "$dsb" -lt "$ROUND_CAP" ]; then
+        printf 'PURPOSE=step-back\nMODE=step-back\nPROFILE=council\nREOPEN_BREACHED=%s\nREASON=per-class reopen breaker triggered (%s >= %s reopens since last step-back)\n' \
+          "$rb" "$rb" "$MAX_CLASS_REOPENS"
+      else
+        printf 'PURPOSE=step-back\nMODE=step-back\nPROFILE=council\n'
+        [ -n "$rb" ] && printf 'REOPEN_BREACHED=%s\n' "$rb"
+        printf 'REASON=%s dirty rounds since last step-back (cap %s)\n' "$dsb" "$ROUND_CAP"
+      fi
     else
-      printf 'PURPOSE=stop\nMODE=stop\nREASON=step-back-exhausted (%s/%s step-backs used, %s dirty rounds since)\n' "$sbd" "$MAX_STEP_BACKS" "$dsb"
+      if [ -n "$rb" ] && [ "$dsb" -lt "$ROUND_CAP" ]; then
+        printf 'PURPOSE=stop\nMODE=stop\nSTOP_REASON=class-reopen-exhausted\nREOPEN_BREACHED=%s\nREASON=class-reopen-exhausted (%s >= %s reopens; %s/%s step-backs used)\n' \
+          "$rb" "$rb" "$MAX_CLASS_REOPENS" "$sbd" "$MAX_STEP_BACKS"
+      else
+        printf 'PURPOSE=stop\nMODE=stop\nSTOP_REASON=step-back-exhausted\n'
+        [ -n "$rb" ] && printf 'REOPEN_BREACHED=%s\n' "$rb"
+        printf 'REASON=step-back-exhausted (%s/%s step-backs used, %s dirty rounds since)\n' "$sbd" "$MAX_STEP_BACKS" "$dsb"
+      fi
     fi
     return 0
   fi
@@ -1410,7 +1530,7 @@ cmd_next() {
 }
 
 write_prompt() {
-  d="$1"; purpose="$2"; mode="$3"; base_ref="$4"; base_sha="$5"; head="$6"; since="$7"; n="$8"
+  d="$1"; purpose="$2"; mode="$3"; base_ref="$4"; base_sha="$5"; head="$6"; since="$7"; n="$8"; rb_prompt="${9:-}"
   dsb=$(snum dirty_since_step_back); sbd=$(snum step_backs_done)
   p="$d/prompt.md"
   {
@@ -1429,6 +1549,10 @@ write_prompt() {
         ;;
       step-back)
         printf -- '- This branch has had %s dirty rounds since the last step-back (%s step-back(s) so far). Point fixes are not converging.\n' "$dsb" "$sbd"
+        if [ -n "$rb_prompt" ]; then
+          printf -- '- PER-CLASS REOPEN BREAKER TRIGGERED: %s (reopened >= %s times since last step-back).\n' "$rb_prompt" "$MAX_CLASS_REOPENS"
+          printf -- '- For each breached class, FORBID per-callsite guard patches; require a single-source-of-truth / unified-gate structural refactor plus a source-guard regression test.\n'
+        fi
         printf -- '- Review the whole branch diff `git diff %s...%s` together with the FULL ledger.\n' "$base_sha" "$head"
         printf -- '- Main job: (1) identify RECURRING bug classes behind the ledger entries; (2) explain why the current approach structurally invites each;\n'
         printf -- '  (3) propose the structural approach change (single source of truth, ownership, invariant, API shape) plus prevention artifact in step_back[],\n'
@@ -1436,7 +1560,16 @@ write_prompt() {
         ;;
       *)
         printf -- '- Review the whole branch diff `git diff %s...%s` (start with --stat, then inspect hunks and needed context).\n' "$base_sha" "$head"
-        printf -- '- If the ledger already lists classes, also check for cross-cutting issues introduced together by earlier fixes.\n'
+        case "$purpose" in
+          confirmation-full|post-rebase-confirmation)
+            printf -- '- CONVERGENCE VERIFICATION ONLY: this branch already passed its prior review round on this code/cycle.\n'
+            printf -- '- Verify: (1) zero P0/P1 defects; (2) zero regressions or cross-cutting issues introduced by earlier fixes/rebase; (3) zero incomplete or reopened ledger classes.\n'
+            printf -- '- Do NOT hunt for brand-new low-ROI P2 nitpicks in already-reviewed unchanged hunks — record defensive/marginal polish as P3 or out_of_scope[] unless it causes a real user-visible bug or measurable regression.\n'
+            ;;
+          *)
+            printf -- '- If the ledger already lists classes, also check for cross-cutting issues introduced together by earlier fixes.\n'
+            ;;
+        esac
         ;;
     esac
     bash "$RULES" prompt "$base_ref" "$base_sha" "$head" || return 1
@@ -1502,17 +1635,22 @@ cmd_prepare() {
   hm=$(head_moves) || die "prepare: could not snapshot HEAD reflog (fail-closed)"
   tf=$(tree_fp_v2) || die "prepare: could not snapshot working tree (fail-closed)"
 
+  trigger_rb=""
+  if [ "$mode" = "step-back" ] && [ "$MAX_CLASS_REOPENS" -gt 0 ]; then
+    trigger_rb=$(compute_reopen_breached "$LEDGER" "$MAX_CLASS_REOPENS" "$SKIP_P3")
+  fi
+
   n=$(( $(snum rounds_started) + 1 ))
   d="$STATE_DIR/rounds/$(printf '%03d' "$n")-$purpose"
   mkdir -p "$STATE_DIR/rounds" && mkdir "$d" 2>/dev/null || die "prepare: round dir already exists: $d"
   {
     printf 'purpose=%s\nmode=%s\nbase_ref=%s\nbase_sha=%s\nsince=%s\nreviewed_head=%s\nround=%s\n' \
       "$purpose" "$mode" "$base" "$base_sha" "$since" "$head" "$n"
-    printf 'owner_thread_id=%s\nroot=%s\nstarted_at=%s\nhead_moves=%s\ntree_fp=%s\n' \
-      "$owner" "$ROOT" "$(now_utc)" "$hm" "$tf"
+    printf 'owner_thread_id=%s\nroot=%s\nstarted_at=%s\nhead_moves=%s\ntree_fp=%s\ntrigger_reopen_breached=%s\n' \
+      "$owner" "$ROOT" "$(now_utc)" "$hm" "$tf" "$trigger_rb"
   } > "$d/meta" || { rm -rf "$d"; die "prepare: cannot write meta"; }
 
-  if ! write_prompt "$d" "$purpose" "$mode" "$base" "$base_sha" "$head" "$since" "$n"; then
+  if ! write_prompt "$d" "$purpose" "$mode" "$base" "$base_sha" "$head" "$since" "$n" "$trigger_rb"; then
     rm -rf "$d"; die "prepare: failed building reviewer prompt (rule-file scan failed)"
   fi
 
@@ -2755,6 +2893,52 @@ cmd_finish() {
     fi
   } > "$tx_dir/ledger.full" || die "cannot prepare tx ledger"
 
+  recurring=$(compute_recurring "$tx_dir/ledger.full")
+  reopen_breached=""
+  if [ "$MAX_CLASS_REOPENS" -gt 0 ]; then
+    reopen_breached=$(compute_reopen_breached "$tx_dir/ledger.full" "$MAX_CLASS_REOPENS" "$SKIP_P3")
+  fi
+  sb_trigger_rb=$(mget "$d" trigger_reopen_breached)
+  blocking_reopened=$(perl -e '
+    use strict; use warnings;
+    my ($f, $sp3) = @ARGV;
+    open(my $fh, "<:encoding(UTF-8)", $f) or exit 0;
+    my @ids;
+    while (<$fh>) {
+      if (/^### (C\d+)\s+\(reopened\)\s+\[(P[0-3])\]/) {
+        next if $sp3 eq "1" && $2 eq "P3";
+        push @ids, $1;
+      }
+    }
+    close $fh;
+    print join(",", @ids);
+  ' -- "$frag" "$SKIP_P3")
+  conf_new_p2_only=0
+  case "$purpose" in
+    confirmation-full|post-rebase-confirmation)
+      if [ "$verdict" = "dirty" ] && [ "$c0" -eq 0 ] && [ "$c1" -eq 0 ] && [ "$c2" -gt 0 ] && [ -z "$blocking_reopened" ]; then
+        conf_new_p2_only=1
+      fi
+      ;;
+  esac
+  stop_required=0; stop_reason=""
+  if [ "$verdict" = "dirty" ]; then
+    if [ "$MAX_ROUNDS" -gt 0 ] && [ "$new_ric" -ge "$MAX_ROUNDS" ]; then
+      stop_required=1; stop_reason=max-rounds-reached
+    elif [ "$ROUND_CAP" -gt 0 ] && { [ "$new_dsb" -ge "$ROUND_CAP" ] || [ -n "$reopen_breached" ]; }; then
+      if [ "$new_sbd" -ge "$MAX_STEP_BACKS" ]; then
+        stop_required=1
+        if [ -n "$reopen_breached" ] && [ "$new_dsb" -lt "$ROUND_CAP" ]; then
+          stop_reason=class-reopen-exhausted
+        else
+          stop_reason=step-back-exhausted
+        fi
+      elif [ "$MAX_ROUNDS" -gt 0 ] && [ "$(( new_ric + 1 ))" -ge "$MAX_ROUNDS" ]; then
+        stop_required=1; stop_reason=max-rounds-reached
+      fi
+    fi
+  fi
+
   build_state_file "$tx_dir/state.full" \
     "next_class_id=$new_next_id" \
     "rounds_total=$new_rounds_total" \
@@ -2768,6 +2952,7 @@ cmd_finish() {
     "last_reviewed_skip_p3=$SKIP_P3" \
     "dirty_since_step_back=$new_dsb" \
     "step_backs_done=$new_sbd" \
+    "reopen_breached=$reopen_breached" \
     "clean_streak=$new_cs" \
     "last_clean_head=$new_lch" \
     "last_clean_base_sha=$new_lcb" \
@@ -2814,14 +2999,16 @@ cmd_finish() {
     "risk_last_accepted_clean_streak=" "risk_last_accepted_rules_fp=" \
     "active_round_dir=$new_ar"
 
-  recurring=$(compute_recurring "$tx_dir/ledger.full")
   {
     printf 'VERDICT=%s\nPURPOSE=%s\nMODE=%s\nROUND=%s\nP0=%s\nP1=%s\nP2=%s\nP3=%s\n' \
       "$verdict" "$purpose" "$mode" "$n" "$c0" "$c1" "$c2" "$c3"
-    printf 'NEW_CLASSES=%s\nREOPENED=%s\nRECURRING=%s\n' "$new" "$reo" "$recurring"
-    printf 'RISK_ACCEPTABLE=%s\nRISK_CLASSES=%s\nRISK_FP=%s\n' "$risk_acceptable" "$risk_classes" "$rk_fp"
-    printf 'DIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nCLEAN_STREAK=%s\n' \
-      "$new_dsb" "$ROUND_CAP" "$new_sbd" "$MAX_STEP_BACKS" "$new_cs"
+    printf 'NEW_CLASSES=%s\nREOPENED=%s\nRECURRING=%s\nREOPEN_BREACHED=%s\nSTEP_BACK_REOPEN_BREACHED=%s\n' \
+      "$new" "$reo" "$recurring" "$reopen_breached" "$sb_trigger_rb"
+    printf 'RISK_ACCEPTABLE=%s\nRISK_CLASSES=%s\nRISK_FP=%s\nCONFIRMATION_NEW_P2_ONLY=%s\n' \
+      "$risk_acceptable" "$risk_classes" "$rk_fp" "$conf_new_p2_only"
+    printf 'STOP_REQUIRED=%s\nSTOP_REASON=%s\n' "$stop_required" "$stop_reason"
+    printf 'ROUNDS_IN_CYCLE=%s/%s\nDIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nCLEAN_STREAK=%s\n' \
+      "$new_ric" "$MAX_ROUNDS" "$new_dsb" "$ROUND_CAP" "$new_sbd" "$MAX_STEP_BACKS" "$new_cs"
     printf 'REVIEWED_HEAD=%s\nBASE_SHA=%s\nRESULT=%s\nRESULT_JSON=%s\nLEDGER=%s\n' \
       "$reviewed" "$rbase" "$md" "$res" "$LEDGER"
     if [ -n "$slot_chk" ]; then printf 'ABSENT_SLOTS=%s\n' "$slot_chk"; fi
@@ -2992,7 +3179,11 @@ cmd_accept_risk() {
   rfp_pending=$(sget risk_pending_fp); rround=$(sget risk_pending_round); rclasses=$(sget risk_pending_classes)
   [ -n "$rfp_pending" ] && [ -n "$rround" ] && [ -n "$rclasses" ] || die "accept-risk: no P0/P1-free risk-acceptable findings awaiting confirmation"
   [ "$fp_arg" = "$rfp_pending" ] || die "accept-risk: RISK_FP '$fp_arg' does not match pending ($rfp_pending)"
-  [ "$rround" = "$lfr" ] || die "accept-risk: pending risk confirmation (round $rround) superseded by round $lfr"
+  bsha=""
+  if [ -n "$base_arg" ]; then
+    bsha=$(git rev-parse --verify --quiet "$base_arg^{commit}") || die "accept-risk: --base '$base_arg' does not resolve"
+  fi
+  validate_risk_pending_state "$head" "$bsha" || die "accept-risk: $RISK_VALID_ERR"
 
   rhead=$(sget risk_pending_head); rbase=$(sget risk_pending_base_sha)
   rp3=$(sget risk_pending_skip_p3); rmode=$(sget risk_pending_mode)
@@ -3001,21 +3192,6 @@ cmd_accept_risk() {
   rro=$(sget risk_pending_rules_open); rrfp=$(sget risk_pending_rules_fp)
   rpbch=$(sget risk_pending_prev_bch); rpbcb=$(sget risk_pending_prev_bcb)
   rpbcp=$(sget risk_pending_prev_bcp); rpbcr=$(sget risk_pending_prev_bcr)
-
-  [ "$head" = "$rhead" ] || die "accept-risk: HEAD mismatch (expected $rhead, got $head)"
-  [ "$SKIP_P3" = "$rp3" ] || die "accept-risk: CR_LOOP_SKIP_P3 mismatch"
-  if [ -n "$base_arg" ]; then
-    bsha=$(git rev-parse --verify --quiet "$base_arg^{commit}") || die "accept-risk: --base '$base_arg' does not resolve"
-    [ "$bsha" = "$rbase" ] || die "accept-risk: base mismatch (expected $rbase, got $bsha)"
-  fi
-  if [ -n "$rhm" ]; then
-    cur_hm=$(head_moves) || die "accept-risk: cannot read HEAD reflog"
-    [ "$cur_hm" = "$rhm" ] || die "accept-risk: HEAD moved and returned since round $rround"
-  fi
-  if [ -n "$rtf" ]; then
-    cur_tf=$(tree_fp_v2) || die "accept-risk: cannot snapshot working tree"
-    [ "$cur_tf" = "$rtf" ] || die "accept-risk: working tree changed since round $rround"
-  fi
 
   if [ "$all_flag" -eq 1 ]; then
     req_classes="$rclasses"
@@ -3203,7 +3379,7 @@ cmd_mark_converged() {
     } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare converged ledger"; }
     build_state_file "$tx_dir/state.full" \
       "post_rebase_confirmed_head=$head" "post_rebase_confirmed_base_sha=$base_sha" "post_rebase_confirmed_round=$rn" \
-      "dirty_since_step_back=0" "step_backs_done=0" "rounds_in_cycle=0"
+      "dirty_since_step_back=0" "step_backs_done=0" "rounds_in_cycle=0" "reopen_breached="
   else
     cs=$(snum clean_streak)
     [ "$cs" -ge 2 ] || die "mark-converged: requires clean_streak >= 2 (got $cs)"
@@ -3220,12 +3396,175 @@ cmd_mark_converged() {
     build_state_file "$tx_dir/state.full" \
       "base_converged_head=$head" "base_converged_base_sha=$lcb" "base_converged_skip_p3=$SKIP_P3" "base_converged_round=$lfr" \
       "post_rebase_confirmed_head=" "post_rebase_confirmed_base_sha=" "post_rebase_confirmed_round=" \
-      "dirty_since_step_back=0" "step_backs_done=0" "rounds_in_cycle=0"
+      "dirty_since_step_back=0" "step_backs_done=0" "rounds_in_cycle=0" "reopen_breached="
   fi
   commit_tx "$tx_dir" mark-converged
   rm -rf "$tx_dir"
   if [ "$post_rebase" -eq 1 ]; then conv_base="$base_sha"; else conv_base="$lcb"; fi
   printf 'CONVERGED=%s\nBASE_SHA=%s\n' "$head" "$conv_base"
+}
+
+cmd_diagnose() {
+  resolve_paths
+  base_arg=""; ign_arg=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --base) [ $# -ge 2 ] || die "diagnose: --base requires a value"; base_arg="$2"; shift 2 ;;
+      --ignore-project-config) ign_arg=1; shift ;;
+      --use-project-config) ign_arg=0; shift ;;
+      *) die "diagnose: unknown arg $1" ;;
+    esac
+  done
+  resolve_knobs "$ign_arg"
+  base_sha=""
+  if [ -n "$base_arg" ]; then
+    base_sha=$(git rev-parse --verify --quiet "$base_arg^{commit}") || die "diagnose: --base '$base_arg' does not resolve"
+  fi
+
+  # Strictly read-only: never create $STATE_DIR, state, ledger, lock, or replay pending.tx!
+  if [ ! -d "$STATE_DIR" ] || [ ! -f "$STATE" ]; then
+    printf 'BRANCH=%s\nSTATE_STATUS=uninitialized\nPENDING_TX=0\nROUNDS_IN_CYCLE=0/%s\nDIRTY_SINCE_STEP_BACK=0/%s\nSTEP_BACKS_DONE=0/%s\nMAX_CLASS_REOPENS=%s\n' \
+      "$BRANCH" "$MAX_ROUNDS" "$ROUND_CAP" "$MAX_STEP_BACKS" "$MAX_CLASS_REOPENS"
+    printf 'RISK_ACCEPTABLE=0\nRISK_CLASSES=\nRISK_FP=\nRISK_STALE_REASON=no state initialized for branch\nDIAGNOSIS=uninitialized\nRECOMMENDED_EXITS=run-init-and-review\n'
+    return 0
+  fi
+  validate_branch_ownership
+  if [ -e "$STATE_DIR/pending.tx" ] || [ -L "$STATE_DIR/pending.tx" ]; then
+    printf 'BRANCH=%s\nSTATE_STATUS=pending-tx-recovery-needed\nPENDING_TX=1\nROUNDS_IN_CYCLE=%s/%s\nDIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nMAX_CLASS_REOPENS=%s\n' \
+      "$BRANCH" "$(snum rounds_in_cycle)" "$MAX_ROUNDS" "$(snum dirty_since_step_back)" "$ROUND_CAP" "$(snum step_backs_done)" "$MAX_STEP_BACKS" "$MAX_CLASS_REOPENS"
+    printf 'RISK_ACCEPTABLE=0\nRISK_CLASSES=\nRISK_FP=\nRISK_STALE_REASON=pending.tx exists — run a locked state command (e.g. init/next) to recover before accept-risk\nDIAGNOSIS=pending-tx-recovery-needed\nRECOMMENDED_EXITS=recover-pending-tx-via-init | human-takeover\n'
+    return 0
+  fi
+
+  head=$(git rev-parse HEAD) || die "diagnose: cannot resolve HEAD"
+  ric=$(snum rounds_in_cycle); dsb=$(snum dirty_since_step_back); sbd=$(snum step_backs_done)
+  rb=""
+  if [ "$MAX_CLASS_REOPENS" -gt 0 ]; then
+    rb=$(compute_reopen_breached "$LEDGER" "$MAX_CLASS_REOPENS" "$SKIP_P3")
+  fi
+  risk_ok=0; risk_fp=""; risk_cls=""; risk_stale=""
+  if validate_risk_pending_state "$head" "$base_sha"; then
+    risk_ok=1
+    risk_fp=$(sget risk_pending_fp)
+    risk_cls=$(sget risk_pending_classes)
+  else
+    risk_stale="$RISK_VALID_ERR"
+  fi
+  printf 'BRANCH=%s\nSTATE_STATUS=ok\nPENDING_TX=0\nROUNDS_IN_CYCLE=%s/%s\nDIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nMAX_CLASS_REOPENS=%s\n' \
+    "$BRANCH" "$ric" "$MAX_ROUNDS" "$dsb" "$ROUND_CAP" "$sbd" "$MAX_STEP_BACKS" "$MAX_CLASS_REOPENS"
+  perl -e '
+    use strict; use warnings;
+    my ($ledger, $max_reopens, $skip_p3, $rb, $risk_ok, $risk_fp, $risk_cls, $risk_stale) = @ARGV;
+    my @lines;
+    if (open(my $fh, "<:encoding(UTF-8)", $ledger)) {
+      @lines = <$fh>;
+      close $fh;
+    }
+    my $start = 0;
+    for (my $i = 0; $i < @lines; $i++) {
+      $start = $i + 1 if $lines[$i] =~ /^## Converged\b/;
+    }
+    my ($logged, $clean, $pending_human, $dirty, $p01, $p2only, $conf_new_p2) = (0, 0, 0, 0, 0, 0, 0);
+    my ($lat_rnd, $lat_purpose, $lat_verdict, $lat_p0, $lat_p1, $lat_p2, $lat_p3) = ("", "", "", 0, 0, 0, 0);
+    my %reopens_cycle;
+    my @nh_rounds;
+    my ($in_round, $cur_purpose, $cur_verdict, $cur_p0, $cur_p1, $cur_p2, $cur_p3, $cur_has_blocking_reopen, $cur_nh_fp)
+      = (0, "", "", 0, 0, 0, 0, 0, "");
+    my %round_seen;
+    my $flush_round = sub {
+      return unless $in_round;
+      if ($cur_verdict eq "dirty" && $cur_p0 == 0 && $cur_p1 == 0 && $cur_p2 > 0 && !$cur_has_blocking_reopen
+          && ($cur_purpose eq "confirmation-full" || $cur_purpose eq "post-rebase-confirmation")) {
+        $conf_new_p2++;
+      }
+      if ($cur_verdict eq "needs-human") {
+        push @nh_rounds, { fp => $cur_nh_fp, acked => 0 };
+      }
+      $in_round = 0;
+    };
+    for (my $i = $start; $i < @lines; $i++) {
+      my $l = $lines[$i];
+      if ($l =~ /^## Round (\d+) (?:\x{2014}|--?) ([a-z-]+) \(([^)]+)\) (?:\x{2014}|--?) [0-9a-f]+ (?:\x{2014}|--?) ([a-z0-9-]+) \(P0(?:\x{00d7}|x)(\d+) P1(?:\x{00d7}|x)(\d+) P2(?:\x{00d7}|x)(\d+) P3(?:\x{00d7}|x)(\d+)\)/) {
+        $flush_round->();
+        $logged++;
+        $in_round = 1; %round_seen = (); $cur_has_blocking_reopen = 0; $cur_nh_fp = "";
+        my ($rn, $mode, $purp, $verd, $c0, $c1, $c2, $c3) = ($1, $2, $3, $4, int($5), int($6), int($7), int($8));
+        ($cur_purpose, $cur_verdict, $cur_p0, $cur_p1, $cur_p2, $cur_p3) = ($purp, $verd, $c0, $c1, $c2, $c3);
+        ($lat_rnd, $lat_purpose, $lat_verdict, $lat_p0, $lat_p1, $lat_p2, $lat_p3) = ($rn, $purp, $verd, $c0, $c1, $c2, $c3);
+        if ($verd eq "dirty") {
+          $dirty++;
+          if ($c0 > 0 || $c1 > 0) { $p01++; }
+          else { $p2only++; }
+        } elsif ($verd eq "clean" || $verd eq "p3-only") {
+          $clean++;
+        }
+      } elsif ($l =~ /^## /) {
+        $flush_round->();
+      } elsif ($in_round && $l =~ /^### (C\d+)\s+\(reopened\)\s+\[(P[0-3])\]/) {
+        next if $skip_p3 eq "1" && $2 eq "P3";
+        $cur_has_blocking_reopen = 1;
+        $reopens_cycle{$1}++ unless $round_seen{$1}++;
+      } elsif ($in_round && $l =~ /^#### Rule-file edits awaiting a person \(fingerprint ([0-9a-f]+)\)/) {
+        $cur_nh_fp = $1;
+      } elsif ($l =~ /^- note .*?: rule-file edits approved by a person \(fingerprint ([0-9a-f]+)\)/) {
+        my $ack_fp = $1;
+        $flush_round->();
+        for my $nr (@nh_rounds) {
+          if (!$nr->{acked} && length($nr->{fp}) && $nr->{fp} eq $ack_fp) {
+            $nr->{acked} = 1;
+          }
+        }
+      }
+    }
+    $flush_round->();
+    for my $nr (@nh_rounds) {
+      if ($nr->{acked}) { $clean++; }
+      else { $pending_human++; }
+    }
+
+    my @top = map { "$_($reopens_cycle{$_})" }
+      sort {
+        $reopens_cycle{$b} <=> $reopens_cycle{$a}
+          || do { my ($a1)=($a=~/(\d+)/); my ($b1)=($b=~/(\d+)/); $a1 <=> $b1 }
+      } keys %reopens_cycle;
+    my $thresh = ($max_reopens > 0) ? $max_reopens : 2;
+    my $has_heavy_reopen = (length($rb) > 0) || (grep { $reopens_cycle{$_} >= $thresh } keys %reopens_cycle);
+
+    my $diag = "mixed";
+    if ($dirty == 0 || ($logged <= 2 && !$has_heavy_reopen && $conf_new_p2 == 0)) {
+      $diag = "healthy";
+    } elsif ($has_heavy_reopen) {
+      $diag = "whack-a-mole-reopens";
+    } elsif (($p2only >= 2 || $conf_new_p2 >= 1) && $lat_p0 == 0 && $lat_p1 == 0) {
+      $diag = "late-p2-zeno-loop";
+    } elsif ($p01 >= 3) {
+      $diag = "oversized-diff-p1-churn";
+    }
+
+    my $exits = $risk_ok
+      ? "accept-risk-4r (P0=0, P1=0) | structural-redesign-or-split-pr | human-takeover"
+      : "structural-redesign-or-split-pr | human-takeover";
+
+    print "CYCLE_ROUNDS_LOGGED=$logged\n";
+    print "CLEAN_ROUNDS=$clean\n";
+    print "PENDING_HUMAN_ROUNDS=$pending_human\n";
+    print "DIRTY_ROUNDS=$dirty\n";
+    print "P0_P1_ROUNDS=$p01\n";
+    print "P2_ONLY_ROUNDS=$p2only\n";
+    print "CONFIRMATION_NEW_P2_ROUNDS=$conf_new_p2\n";
+    print "TOP_REOPENED_CLASSES=" . join(",", @top) . "\n";
+    print "REOPEN_BREACHED=$rb\n";
+    print "LATEST_ROUND=$lat_rnd\n";
+    print "LATEST_PURPOSE=$lat_purpose\n";
+    print "LATEST_VERDICT=$lat_verdict\n";
+    print "LATEST_P0=$lat_p0\nLATEST_P1=$lat_p1\nLATEST_P2=$lat_p2\nLATEST_P3=$lat_p3\n";
+    print "RISK_ACCEPTABLE=$risk_ok\n";
+    print "RISK_CLASSES=$risk_cls\n";
+    print "RISK_FP=$risk_fp\n";
+    print "RISK_STALE_REASON=$risk_stale\n" if !$risk_ok && length($risk_stale);
+    print "DIAGNOSIS=$diag\n";
+    print "RECOMMENDED_EXITS=$exits\n";
+  ' -- "$LEDGER" "$MAX_CLASS_REOPENS" "$SKIP_P3" "$rb" "$risk_ok" "$risk_fp" "$risk_cls" "$risk_stale"
 }
 
 cmd_release_state() {
@@ -3352,6 +3691,7 @@ case "$sub" in
   ack-rules)                 cmd_ack_rules "$@" ;;
   accept-risk)               cmd_accept_risk "$@" ;;
   mark-converged)            cmd_mark_converged "$@" ;;
+  diagnose)                  cmd_diagnose "$@" ;;
   release-state)             cmd_release_state "$@" ;;
   note)                      cmd_note "$@" ;;
   add)                       cmd_add "$@" ;;

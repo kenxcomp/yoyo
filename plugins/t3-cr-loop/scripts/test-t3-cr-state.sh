@@ -16,7 +16,7 @@ expect() { if [ "$2" = "$3" ]; then ok; else bad "$1: expected '$2', got '$3'"; 
 kv()     { sed -n "s/^$1=//p" | head -n 1; }
 
 export T3_CR_LOOP_CONFIG="$TMP/user-config/config.json"
-unset CR_LOOP_ROUND_CAP CR_LOOP_MAX_STEP_BACKS CR_LOOP_SKIP_P3
+unset CR_LOOP_ROUND_CAP CR_LOOP_MAX_STEP_BACKS CR_LOOP_MAX_ROUNDS CR_LOOP_MAX_CLASS_REOPENS CR_LOOP_SKIP_P3
 
 # Build mock orchestrator_capabilities JSON matching real T3 Code structure
 CAPS="$TMP/caps.json"
@@ -1405,6 +1405,264 @@ EOF
   bash "$ST" mark-converged --base main >/dev/null || exit 45
 )
 expect "section 9 accept-risk state machine (P1 reject, stale FP, partial+replay, unreadable ledger, full converge, post-rebase, incremental+cap->confirm-full, scoped prompt, rule gate+replay)" "0" "$?"
+
+# --- 10. Anti-loop v1.2.0 guards (confirmation-full scope & CONFIRMATION_NEW_P2_ONLY, per-class reopen breaker, hard MAX_ROUNDS, diagnose, config knobs) ---
+(
+  set +e
+  export T3_CR_LOOP_CONFIG="$TMP/u10-default.json"
+  R10="$TMP/repo-antiloop"
+  mkdir -p "$R10" && cd "$R10" || exit 1
+  git init -q -b main .
+  git config user.email test@example.com
+  git config user.name Test
+  printf 'base\n' > app.txt
+  git add app.txt && git commit -qm base
+  git checkout -q -b feat/antiloop
+  printf 'v1\n' >> app.txt && git commit -qam v1
+
+  F_CLEAN10="$TMP/a10-clean.json"
+  F_P1_10="$TMP/a10-p1.json"
+  F_P2_NEW="$TMP/a10-p2-new.json"
+  F_P2_REO_C1="$TMP/a10-p2-reo-c1.json"
+  F_P1_REO_C1="$TMP/a10-p1-reo-c1.json"
+  F_P2_TWO_C1="$TMP/a10-p2-two-c1.json"
+  cat > "$F_CLEAN10" <<'JSON'
+{"summary":"clean","verdict":"clean","findings":[],"step_back":[],"out_of_scope":[]}
+JSON
+  cat > "$F_P1_10" <<'JSON'
+{"summary":"p1","verdict":"findings","findings":[{"severity":"P1","reopens":"","title":"Core invariant bug","location":"app.txt:2","pattern":"bad state","still_wrong":"","instances":["app.txt:2"],"fix":"fix state","prevent":"unit test"}],"step_back":[],"out_of_scope":[]}
+JSON
+  cat > "$F_P2_NEW" <<'JSON'
+{"summary":"new p2","verdict":"findings","findings":[{"severity":"P2","reopens":"","title":"Marginal edge polish","location":"app.txt:2","pattern":"rare edge","still_wrong":"","instances":["app.txt:2"],"fix":"add guard","prevent":"test"}],"step_back":[],"out_of_scope":[]}
+JSON
+  cat > "$F_P2_REO_C1" <<'JSON'
+{"summary":"reopen c1 p2","verdict":"findings","findings":[{"severity":"P2","reopens":"C1","title":"Still missing site","location":"app.txt:2","pattern":"bad state","still_wrong":"callsite 2 missed","instances":["app.txt:2"],"fix":"centralize","prevent":"guard test"}],"step_back":[],"out_of_scope":[]}
+JSON
+  cat > "$F_P1_REO_C1" <<'JSON'
+{"summary":"reopen c1 p1","verdict":"findings","findings":[{"severity":"P1","reopens":"C1","title":"Core invariant bug","location":"app.txt:2","pattern":"bad state","still_wrong":"still broken","instances":["app.txt:2"],"fix":"centralize","prevent":"guard test"}],"step_back":[],"out_of_scope":[]}
+JSON
+  cat > "$F_P2_TWO_C1" <<'JSON'
+{"summary":"reopen c1 + new p2","verdict":"findings","findings":[{"severity":"P2","reopens":"C1","title":"Still missing site","location":"app.txt:2","pattern":"bad state","still_wrong":"callsite 2","instances":["app.txt:2"],"fix":"centralize","prevent":"guard test"},{"severity":"P2","reopens":"","title":"Second p2","location":"app.txt:3","pattern":"edge","still_wrong":"","instances":["app.txt:3"],"fix":"f","prevent":"t"}],"step_back":[],"out_of_scope":[]}
+JSON
+
+  run_r10() { # purpose mode file [since]
+    local p="$1" m="$2" f="$3" s="${4:-}"
+    local po rd
+    po=$(bash "$ST" prepare --purpose "$p" --mode "$m" --base main ${s:+--since "$s"} --slots s1 --owner "$OWNER") || return 9
+    rd=$(printf '%s\n' "$po" | kv ROUND_DIR)
+    bash "$ST" claim-slot "$rd" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null || return 9
+    bash "$ST" record-dispatch "$rd" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t10-$rd" --child-thread-id "ct10-$rd" >/dev/null || return 9
+    bash "$ST" record-result "$rd" --slot s1 --attempt 1 --owner "$OWNER" --input "$f" >/dev/null || return 9
+    bash "$ST" finish "$rd" --merged "$f"
+  }
+
+  # 10a. confirmation-full prompt scope + CONFIRMATION_NEW_P2_ONLY
+  bash "$ST" init >/dev/null || exit 10
+  run_r10 initial-full full "$F_CLEAN10" >/dev/null || exit 11
+  po_cf=$(bash "$ST" prepare --purpose confirmation-full --mode full --base main --slots s1 --owner "$OWNER") || exit 12
+  rd_cf=$(printf '%s\n' "$po_cf" | kv ROUND_DIR)
+  grep -q "CONVERGENCE VERIFICATION ONLY" "$rd_cf/prompt.md" || exit 13
+  grep -q "Do NOT hunt for brand-new low-ROI P2 nitpicks" "$rd_cf/prompt.md" || exit 14
+  bash "$ST" claim-slot "$rd_cf" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null || exit 15
+  bash "$ST" record-dispatch "$rd_cf" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t10-cf" --child-thread-id "ct10-cf" >/dev/null || exit 16
+  bash "$ST" record-result "$rd_cf" --slot s1 --attempt 1 --owner "$OWNER" --input "$F_P2_NEW" >/dev/null || exit 17
+  out_cf=$(bash "$ST" finish "$rd_cf" --merged "$F_P2_NEW") || exit 18
+  [ "$(printf '%s\n' "$out_cf" | kv CONFIRMATION_NEW_P2_ONLY)" = "1" ] || exit 19
+  [ "$(printf '%s\n' "$out_cf" | kv RISK_ACCEPTABLE)" = "1" ] || exit 20
+  # Diagnose on confirmation-full brand-new P2s reports late-p2-zeno-loop
+  out_diag_p2=$(bash "$ST" diagnose) || exit 21
+  [ "$(printf '%s\n' "$out_diag_p2" | kv DIAGNOSIS)" = "late-p2-zeno-loop" ] || exit 22
+  [ "$(printf '%s\n' "$out_diag_p2" | kv CONFIRMATION_NEW_P2_ROUNDS)" = "1" ] || exit 23
+  [ "$(printf '%s\n' "$out_diag_p2" | kv RISK_ACCEPTABLE)" = "1" ] || exit 24
+  # Reopened P2 on confirmation-full -> CONFIRMATION_NEW_P2_ONLY=0; P1 on confirmation-full -> CONFIRMATION_NEW_P2_ONLY=0
+  out_cf_reo=$(run_r10 confirmation-full full "$F_P2_REO_C1") || exit 25
+  [ "$(printf '%s\n' "$out_cf_reo" | kv CONFIRMATION_NEW_P2_ONLY)" = "0" ] || exit 26
+  out_cf_p1=$(run_r10 confirmation-full full "$F_P1_10") || exit 27
+  [ "$(printf '%s\n' "$out_cf_p1" | kv CONFIRMATION_NEW_P2_ONLY)" = "0" ] || exit 28
+
+  # 10b. Per-class reopen circuit breaker (CR_LOOP_MAX_CLASS_REOPENS=2) with high ROUND_CAP=5
+  git checkout -q -b feat/reopen-breaker main
+  printf 'r1\n' >> app.txt && git commit -qam r1
+  bash "$ST" init >/dev/null || exit 30
+  out_rb1=$(run_r10 initial-full full "$F_P1_10") || exit 31
+  [ "$(printf '%s\n' "$out_rb1" | kv NEW_CLASSES)" = "C1" ] || exit 32
+  # 1st reopen -> not breached yet (dsb=2 < 5, reopens=1 < 2)
+  h1=$(git rev-parse HEAD); printf 'r2\n' >> app.txt && git commit -qam r2
+  out_rb2=$(CR_LOOP_ROUND_CAP=5 run_r10 incremental incremental "$F_P1_REO_C1" "$h1") || exit 33
+  [ -z "$(printf '%s\n' "$out_rb2" | kv REOPEN_BREACHED)" ] || exit 34
+  h2=$(git rev-parse HEAD); printf 'r3\n' >> app.txt && git commit -qam r3
+  nx_pre=$(CR_LOOP_ROUND_CAP=5 bash "$ST" next --base main) || exit 35
+  [ "$(printf '%s\n' "$nx_pre" | kv PURPOSE)" = "incremental" ] || exit 36
+  # 2nd reopen -> REOPEN_BREACHED=C1(2) triggers step-back early even though dsb=3 < ROUND_CAP=5!
+  out_rb3=$(CR_LOOP_ROUND_CAP=5 run_r10 incremental incremental "$F_P1_REO_C1" "$h2") || exit 37
+  [ "$(printf '%s\n' "$out_rb3" | kv REOPEN_BREACHED)" = "C1(2)" ] || exit 38
+  h3=$(git rev-parse HEAD); printf 'r4\n' >> app.txt && git commit -qam r4
+  nx_sb=$(CR_LOOP_ROUND_CAP=5 bash "$ST" next --base main) || exit 39
+  [ "$(printf '%s\n' "$nx_sb" | kv PURPOSE)" = "step-back" ] || exit 40
+  [ "$(printf '%s\n' "$nx_sb" | kv PROFILE)" = "council" ] || exit 41
+  [ "$(printf '%s\n' "$nx_sb" | kv REOPEN_BREACHED)" = "C1(2)" ] || exit 42
+  # CR_LOOP_MAX_CLASS_REOPENS=0 disables per-class breaker
+  [ "$(CR_LOOP_ROUND_CAP=5 CR_LOOP_MAX_CLASS_REOPENS=0 bash "$ST" next --base main | kv PURPOSE)" = "incremental" ] || exit 43
+  # step-back prompt injects REOPEN_BREACHED and forbids per-callsite guard patches
+  po_sb=$(bash "$ST" prepare --purpose step-back --mode step-back --base main --slots s1 --owner "$OWNER") || exit 44
+  rd_sb=$(printf '%s\n' "$po_sb" | kv ROUND_DIR)
+  grep -q "PER-CLASS REOPEN BREAKER TRIGGERED: C1(2)" "$rd_sb/prompt.md" || exit 45
+  grep -q "FORBID per-callsite guard patches" "$rd_sb/prompt.md" || exit 46
+  bash "$ST" claim-slot "$rd_sb" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null || exit 47
+  bash "$ST" record-dispatch "$rd_sb" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t10-sb" --child-thread-id "ct10-sb" >/dev/null || exit 48
+  bash "$ST" record-result "$rd_sb" --slot s1 --attempt 1 --owner "$OWNER" --input "$F_P1_REO_C1" >/dev/null || exit 49
+  out_sb_fin=$(bash "$ST" finish "$rd_sb" --merged "$F_P1_REO_C1") || exit 50
+  # After step-back finishes dirty: STEP_BACK_REOPEN_BREACHED preserves trigger snapshot (C1(2)) while REOPEN_BREACHED resets for post-step-back verification!
+  [ "$(printf '%s\n' "$out_sb_fin" | kv STEP_BACK_REOPEN_BREACHED)" = "C1(2)" ] || exit 51
+  [ -z "$(printf '%s\n' "$out_sb_fin" | kv REOPEN_BREACHED)" ] || exit 101
+  h4=$(git rev-parse HEAD); printf 'r5\n' >> app.txt && git commit -qam r5
+  nx_after_sb=$(CR_LOOP_ROUND_CAP=5 bash "$ST" next --base main) || exit 52
+  [ "$(printf '%s\n' "$nx_after_sb" | kv PURPOSE)" = "incremental" ] || exit 53
+  # Two more reopens of C1 after step-back -> finish ALREADY emits STOP_REQUIRED=1 + STOP_REASON=class-reopen-exhausted BEFORE editing code!
+  run_r10 incremental incremental "$F_P2_REO_C1" "$h4" >/dev/null || exit 54
+  h5=$(git rev-parse HEAD); printf 'r6\n' >> app.txt && git commit -qam r6
+  out_exh=$(CR_LOOP_ROUND_CAP=5 CR_LOOP_MAX_ROUNDS=20 run_r10 incremental incremental "$F_P2_TWO_C1" "$h5") || exit 55
+  [ "$(printf '%s\n' "$out_exh" | kv REOPEN_BREACHED)" = "C1(2)" ] || exit 56
+  [ "$(printf '%s\n' "$out_exh" | kv STOP_REQUIRED)" = "1" ] || exit 102
+  [ "$(printf '%s\n' "$out_exh" | kv STOP_REASON)" = "class-reopen-exhausted" ] || exit 103
+  nx_exh=$(CR_LOOP_ROUND_CAP=5 CR_LOOP_MAX_ROUNDS=20 bash "$ST" next --base main) || exit 57
+  [ "$(printf '%s\n' "$nx_exh" | kv PURPOSE)" = "stop" ] || exit 58
+  [ "$(printf '%s\n' "$nx_exh" | kv STOP_REASON)" = "class-reopen-exhausted" ] || exit 59
+  [ "$(printf '%s\n' "$nx_exh" | kv REOPEN_BREACHED)" = "C1(2)" ] || exit 60
+  # Diagnose --base main detects whack-a-mole-reopens, validates live RISK_ACCEPTABLE=1, and rejects stale tree/SKIP_P3/base!
+  out_diag_wm=$(bash "$ST" diagnose --base main) || exit 61
+  [ "$(printf '%s\n' "$out_diag_wm" | kv DIAGNOSIS)" = "whack-a-mole-reopens" ] || exit 62
+  [ "$(printf '%s\n' "$out_diag_wm" | kv RISK_ACCEPTABLE)" = "1" ] || exit 104
+  printf '%s\n' "$out_diag_wm" | grep -q "TOP_REOPENED_CLASSES=C1(" || exit 63
+  printf '%s\n' "$out_diag_wm" | grep -q "MAX_STEP_BACKS" && exit 64
+  # Dirty working tree makes diagnose report RISK_ACCEPTABLE=0 (parity with accept-risk!)
+  printf 'dirty\n' > diag-dirty.tmp
+  out_diag_dirty=$(bash "$ST" diagnose --base main) || exit 105
+  [ "$(printf '%s\n' "$out_diag_dirty" | kv RISK_ACCEPTABLE)" = "0" ] || exit 106
+  rm -f diag-dirty.tmp
+  # Mismatched SKIP_P3 makes diagnose report RISK_ACCEPTABLE=0
+  [ "$(CR_LOOP_SKIP_P3=0 bash "$ST" diagnose --base main | kv RISK_ACCEPTABLE)" = "0" ] || exit 107
+  # Mismatched --base makes diagnose report RISK_ACCEPTABLE=0
+  [ "$(bash "$ST" diagnose --base HEAD | kv RISK_ACCEPTABLE)" = "0" ] || exit 108
+  # Partial accept-risk on C1 clears C1 from REOPEN_BREACHED so remaining class can be fixed & verified
+  rfp_exh=$(printf '%s\n' "$out_exh" | kv RISK_FP)
+  bash "$ST" accept-risk "$rfp_exh" --classes C1 --base main --reason "用户接受 C1 已知边缘风险" >/dev/null || exit 65
+  printf 'r7\n' >> app.txt && git commit -qam r7
+  [ "$(CR_LOOP_ROUND_CAP=5 CR_LOOP_MAX_ROUNDS=20 bash "$ST" next --base main | kv PURPOSE)" = "incremental" ] || exit 66
+  # Moved HEAD makes diagnose report RISK_ACCEPTABLE=0
+  [ "$(bash "$ST" diagnose --base main | kv RISK_ACCEPTABLE)" = "0" ] || exit 109
+
+  # 10c. Hard cycle round budget (CR_LOOP_MAX_ROUNDS) + step-back budget guard + finish STOP_REQUIRED + clean_streak=1 exemption + reset
+  git checkout -q -b feat/max-rounds main
+  printf 'm1\n' >> app.txt && git commit -qam m1
+  bash "$ST" init >/dev/null || exit 70
+  run_r10 initial-full full "$F_P2_NEW" >/dev/null || exit 71
+  hm1=$(git rev-parse HEAD); printf 'm2\n' >> app.txt && git commit -qam m2
+  run_r10 incremental incremental "$F_P2_NEW" "$hm1" >/dev/null || exit 72
+  hm2=$(git rev-parse HEAD); printf 'm3\n' >> app.txt && git commit -qam m3
+  out_m3=$(CR_LOOP_MAX_ROUNDS=3 CR_LOOP_ROUND_CAP=10 run_r10 incremental incremental "$F_P2_NEW" "$hm2") || exit 73
+  # finish on round 3 with MAX_ROUNDS=3 ALREADY emits STOP_REQUIRED=1 BEFORE any step 5 edit!
+  [ "$(printf '%s\n' "$out_m3" | kv STOP_REQUIRED)" = "1" ] || exit 110
+  [ "$(printf '%s\n' "$out_m3" | kv STOP_REASON)" = "max-rounds-reached" ] || exit 111
+  # Step-back budget guard: with MAX_ROUNDS=4 and ROUND_CAP=3, 3 dirty rounds leave only 1 round (insufficient for step-back+verify) -> stop!
+  nx_sbg=$(CR_LOOP_MAX_ROUNDS=4 CR_LOOP_ROUND_CAP=3 bash "$ST" next --base main) || exit 112
+  [ "$(printf '%s\n' "$nx_sbg" | kv PURPOSE)" = "stop" ] || exit 113
+  [ "$(printf '%s\n' "$nx_sbg" | kv STOP_REASON)" = "max-rounds-reached" ] || exit 114
+  # 3 dirty rounds reached with CR_LOOP_MAX_ROUNDS=3 -> STOP_REASON=max-rounds-reached!
+  nx_mr=$(CR_LOOP_MAX_ROUNDS=3 CR_LOOP_ROUND_CAP=10 bash "$ST" next --base main) || exit 74
+  [ "$(printf '%s\n' "$nx_mr" | kv PURPOSE)" = "stop" ] || exit 75
+  [ "$(printf '%s\n' "$nx_mr" | kv STOP_REASON)" = "max-rounds-reached" ] || exit 76
+  [ "$(printf '%s\n' "$nx_mr" | kv ROUNDS_IN_CYCLE)" = "3/3" ] || exit 77
+  # CR_LOOP_MAX_ROUNDS=0 disables hard round budget
+  [ "$(CR_LOOP_MAX_ROUNDS=0 CR_LOOP_ROUND_CAP=10 bash "$ST" next --base main | kv PURPOSE)" = "full" ] || exit 78
+  # When round 4 finishes CLEAN (cs=1), CR_LOOP_MAX_ROUNDS=4 STILL allows 1 confirmation-full to finish converging!
+  hm3=$(git rev-parse HEAD); printf 'm4\n' >> app.txt && git commit -qam m4
+  run_r10 incremental incremental "$F_CLEAN10" "$hm3" >/dev/null || exit 79
+  [ "$(CR_LOOP_MAX_ROUNDS=4 CR_LOOP_ROUND_CAP=10 bash "$ST" next --base main | kv PURPOSE)" = "confirmation-full" ] || exit 80
+  run_r10 confirmation-full full "$F_CLEAN10" >/dev/null || exit 81
+  bash "$ST" mark-converged --base main >/dev/null || exit 82
+  # New cycle after mark-converged resets rounds_in_cycle=0 -> initial-full even with CR_LOOP_MAX_ROUNDS=3
+  printf 'm5\n' >> app.txt && git commit -qam m5
+  [ "$(CR_LOOP_MAX_ROUNDS=3 bash "$ST" next --base main | kv PURPOSE)" = "initial-full" ] || exit 83
+
+  # 10d. P3 filtering in reopen breaker & CONFIRMATION_NEW_P2_ONLY + pure read-only diagnose + needs-human accounting
+  F_P3_NEW="$TMP/a10-p3-new.json"
+  F_P3_REO_C1="$TMP/a10-p3-reo-c1.json"
+  F_P2_PLUS_P3REO="$TMP/a10-p2-plus-p3reo.json"
+  cat > "$F_P3_NEW" <<'JSON'
+{"summary":"p3 only","verdict":"findings","findings":[{"severity":"P3","reopens":"","title":"Minor style note","location":"app.txt:2","pattern":"minor","still_wrong":"","instances":["app.txt:2"],"fix":"f","prevent":"t"}],"step_back":[],"out_of_scope":[]}
+JSON
+  cat > "$F_P3_REO_C1" <<'JSON'
+{"summary":"p3 reopen","verdict":"findings","findings":[{"severity":"P3","reopens":"C1","title":"Minor style note","location":"app.txt:2","pattern":"minor","still_wrong":"still","instances":["app.txt:2"],"fix":"f","prevent":"t"}],"step_back":[],"out_of_scope":[]}
+JSON
+  cat > "$F_P2_PLUS_P3REO" <<'JSON'
+{"summary":"new p2 + skipped p3 reopen","verdict":"findings","findings":[{"severity":"P2","reopens":"","title":"New p2","location":"app.txt:2","pattern":"edge","still_wrong":"","instances":["app.txt:2"],"fix":"f","prevent":"t"},{"severity":"P3","reopens":"C1","title":"Minor style note","location":"app.txt:2","pattern":"minor","still_wrong":"still","instances":["app.txt:2"],"fix":"f","prevent":"t"}],"step_back":[],"out_of_scope":[]}
+JSON
+  # Pure read-only diagnose on uninitialized branch creates ZERO state dir or files!
+  git checkout -q -b feat/p3-and-readonly main
+  printf 'p1\n' >> app.txt && git commit -qam p1
+  sdir_ro="$(git rev-parse --git-common-dir)/t3-cr-loop/feat__p3-and-readonly"
+  out_ro=$(bash "$ST" diagnose --base main) || exit 115
+  [ "$(printf '%s\n' "$out_ro" | kv STATE_STATUS)" = "uninitialized" ] || exit 116
+  [ ! -e "$sdir_ro" ] || exit 117
+  # Under SKIP_P3=1, two P3 reopens of C1 do NOT trigger REOPEN_BREACHED, and a skipped P3 reopen does NOT suppress CONFIRMATION_NEW_P2_ONLY=1!
+  bash "$ST" init >/dev/null || exit 118
+  run_r10 initial-full full "$F_P3_NEW" >/dev/null || exit 119
+  run_r10 confirmation-full full "$F_P3_REO_C1" >/dev/null || exit 120
+  out_p2p3=$(run_r10 confirmation-full full "$F_P2_PLUS_P3REO") || exit 121
+  [ -z "$(printf '%s\n' "$out_p2p3" | kv REOPEN_BREACHED)" ] || exit 122
+  [ "$(printf '%s\n' "$out_p2p3" | kv CONFIRMATION_NEW_P2_ONLY)" = "1" ] || exit 123
+  # Under SKIP_P3=0, pure new P3 (P2=0) does NOT set CONFIRMATION_NEW_P2_ONLY=1!
+  out_p3only=$(CR_LOOP_SKIP_P3=0 run_r10 confirmation-full full "$F_P3_NEW") || exit 124
+  [ "$(printf '%s\n' "$out_p3only" | kv CONFIRMATION_NEW_P2_ONLY)" = "0" ] || exit 125
+  [ "$(printf '%s\n' "$out_p3only" | kv RISK_ACCEPTABLE)" = "1" ] || exit 126
+  # Pending transaction reported read-only by diagnose without mutating/deleting pending.tx!
+  printf 'tx_kind=finish\n' > "$sdir_ro/pending.tx"
+  out_ptx=$(bash "$ST" diagnose --base main) || exit 127
+  [ "$(printf '%s\n' "$out_ptx" | kv STATE_STATUS)" = "pending-tx-recovery-needed" ] || exit 128
+  [ "$(printf '%s\n' "$out_ptx" | kv PENDING_TX)" = "1" ] || exit 129
+  [ "$(printf '%s\n' "$out_ptx" | kv RISK_ACCEPTABLE)" = "0" ] || exit 130
+  [ -f "$sdir_ro/pending.tx" ] || exit 131
+  rm -f "$sdir_ro/pending.tx"
+  # needs-human counted in PENDING_HUMAN_ROUNDS (not CLEAN_ROUNDS) until ack-rules succeeds!
+  git checkout -q main
+  printf '# REVIEW\n\n## r\nOriginal rule.\n' > REVIEW.md
+  git add REVIEW.md && git commit -qam base_rule
+  git checkout -q -b feat/diag-nh main
+  printf '# REVIEW\n\n## r\nChanged rule.\n' > REVIEW.md
+  git commit -qam rewrite_rule_on_branch
+  bash "$ST" init >/dev/null || exit 132
+  out_nh10=$(run_r10 initial-full full "$F_CLEAN10") || exit 133
+  [ "$(printf '%s\n' "$out_nh10" | kv VERDICT)" = "needs-human" ] || exit 134
+  rfp_nh10=$(printf '%s\n' "$out_nh10" | kv RULES_FP)
+  out_dnh1=$(bash "$ST" diagnose --base main) || exit 135
+  [ "$(printf '%s\n' "$out_dnh1" | kv CLEAN_ROUNDS)" = "0" ] || exit 136
+  [ "$(printf '%s\n' "$out_dnh1" | kv PENDING_HUMAN_ROUNDS)" = "1" ] || exit 137
+  bash "$ST" ack-rules "$rfp_nh10" --base main "approved" >/dev/null || exit 138
+  out_dnh2=$(bash "$ST" diagnose --base main) || exit 139
+  [ "$(printf '%s\n' "$out_dnh2" | kv CLEAN_ROUNDS)" = "1" ] || exit 140
+  [ "$(printf '%s\n' "$out_dnh2" | kv PENDING_HUMAN_ROUNDS)" = "0" ] || exit 141
+
+  # 10e. config-set / config-show / init knob persistence for maxRounds & maxClassReopens
+  CFG10="$TMP/cfg10.json"
+  cat > "$CFG10" <<'JSON'
+{
+  "version": 1,
+  "authorizedProviders": ["codex"],
+  "defaultReviewer": {"providerInstanceId":"codex","model":"gpt-6.2-sol","effortKey":"reasoningEffort","effort":"high"},
+  "council": {"effortMode":"per-model","reviewers":[{"providerInstanceId":"codex","model":"gpt-6.2-sol","effortKey":"reasoningEffort","effort":"high"}]},
+  "knobs": {"roundCap":4,"maxStepBacks":2,"maxRounds":10,"maxClassReopens":3,"skipP3":true,"requireRebased":true,"prAutoRebase":true}
+}
+JSON
+  T3_CR_LOOP_CONFIG="$TMP/u10.json" bash "$ST" config-set --file "$CFG10" >/dev/null || exit 90
+  cs10=$(T3_CR_LOOP_CONFIG="$TMP/u10.json" bash "$ST" config-show) || exit 91
+  [ "$(printf '%s\n' "$cs10" | kv KNOB_maxRounds)" = "10" ] || exit 92
+  [ "$(printf '%s\n' "$cs10" | kv KNOB_maxClassReopens)" = "3" ] || exit 93
+  in10=$(T3_CR_LOOP_CONFIG="$TMP/u10.json" bash "$ST" init) || exit 94
+  [ "$(printf '%s\n' "$in10" | kv MAX_ROUNDS)" = "10" ] || exit 95
+  [ "$(printf '%s\n' "$in10" | kv MAX_CLASS_REOPENS)" = "3" ] || exit 96
+)
+expect "section 10 anti-loop v1.2.0 guards (confirmation-full scope + new-P2 flag, per-class reopen breaker + step-back reset + partial accept-risk, hard MAX_ROUNDS + clean confirm exemption + cycle reset, diagnose, config knobs)" "0" "$?"
 
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
