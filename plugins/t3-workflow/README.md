@@ -3,12 +3,20 @@
 A T3 Code-native orchestration plugin bundling three composable skills that work alongside [`t3-tri-plan`](../t3-tri-plan) and [`t3-cr-loop`](../t3-cr-loop) to form an end-to-end release-branch workflow:
 
 ```text
-t3-branch-coordinator (interview, UI mockups, centralized dispatch via t3_thread_launch)
-  └── medium/large/high-risk task session (Gemini 4 Neon high)
-        ├── /t3-tri-plan        (triple-blind design + council review + Phase 6 activation)
-        ├── /t3-tdd-adversarial (contract-first Red/Blue parallel worktree TDD + net-patch gate)
-        ├── /t3-cr-loop         (multi-model code review + exact PR-diff & SHA pre-push gate)
-        └── /t3-task-cleanup    (on-demand / pre-settle fail-closed file-by-file, worktree, CAS branch, simulator & DerivedData wrap-up)
+t3-branch-coordinator (interview, PR scope budget, UI mockups, 3-stage same-thread freshContext: true orchestration)
+  └── medium/large/high-risk task session (same threadId, same worktree, worktree-private t3-workflow-state.json)
+        ├── Stage 1: /t3-tri-plan       (triple-blind design + council review + Phase 6 activation -> PLAN_COMMIT_SHA)
+        ├── [freshContext: true] Stage 2: /t3-tdd-adversarial (Steps 1–5.2) + Plan Calibration Gate (Step 5.2.5) -> IMPLEMENTED_SHA
+        ├── [freshContext: true] Stage 3: /t3-cr-loop + exact PR-diff & SHA pre-push gate (loads Plan + t3-workflow-state.json)
+        └── [on-demand / pre-settle] /t3-task-cleanup (restores full ownership manifest from t3-workflow-state.json)
+```
+
+## Persistent State (`scripts/t3-workflow-state.sh`)
+
+Long-running tasks persist `taskMeta`, `mergeState`, `planCalibration`, `crState`, and `ownership` (`allDelegates[]`, `replaySlots[]`, `simulators[]`, `buildOutputs[]`) outside the working tree at `$(git rev-parse --git-dir)/t3-workflow-state.json`. It is isolated per linked worktree, invisible to `git status` and `t3-cr-state.sh tree-clean`, and lets Stage 2, Stage 3, and `/t3-task-cleanup` resume losslessly after `freshContext: true` or `/clear`.
+
+```bash
+bash plugins/t3-workflow/scripts/test-t3-workflow-state.sh
 ```
 
 ## Included Skills

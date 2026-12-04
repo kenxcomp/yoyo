@@ -1,0 +1,1431 @@
+#!/usr/bin/env bash
+# t3-workflow-state.sh — worktree-private persistent state & ownership manifest manager for t3-workflow (v1.3.0).
+#
+# Stores state outside the working tree at:
+#   $(git rev-parse --git-dir)/t3-workflow-state.json
+# so linked worktrees are isolated, git status / t3-cr-state.sh tree-clean stay clean,
+# and Stage 1 -> Stage 2 -> Stage 3 (freshContext: true) -> /t3-task-cleanup recover full state losslessly.
+#
+# Subcommands:
+#   path                                                        (read-only: print STATE_FILE & EXISTS)
+#   show [--section NAME] [--summary] [--allow-branch-mismatch] (read-only: print state JSON or summary)
+#   init [--file JSON] [--force]                                (create state from JSON file or stdin)
+#   patch (--file JSON | --json STR)                            (merge partial updates; planCalibration managed via record-calibration)
+#   upsert-delegate (--json STR | --file JSON)                  (merge/update ownership.allDelegates[], preserving identity)
+#   upsert-replay (--json STR | --file JSON)                    (add/update ownership.replaySlots[])
+#   upsert-simulator (--json STR | --file JSON)                 (add/update ownership.simulators[] keyed by hostId+udid)
+#   upsert-build-output (--json STR | --file JSON)              (add/update ownership.buildOutputs[])
+#   compute-red-tree (--paths P1,P2 | --paths-file F | --paths-null-file F) [--rev REF]
+#                                                               (read-only: exact-byte literal-pathspec HEAD blob hash)
+#   record-calibration (--file JSON | --json STR) [--allow-dirty]
+#                                                               (record Implementation-vs-Plan calibration)
+#   check-stage-ready --for (stage2|stage3|cleanup)             (read-only: single-snapshot preflight gate; 0=ready, 1=not ready, 2=error)
+#   reset --confirm [--force]                                   (archive/remove state file)
+#
+# Compatible with macOS bash 3.2 + Perl core JSON::PP.
+
+set -u
+
+SELF_VERSION="1.3.0"
+die() { printf 't3-workflow-state: %s\n' "$*" >&2; exit 2; }
+now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+self_path() {
+  _sp_d=$(cd "$(dirname "$0")" && pwd -P)
+  printf '%s/%s\n' "$_sp_d" "$(basename "$0")"
+}
+
+resolve_git_path_abs() {
+  _rgp_rel="$1"
+  _rgp_gdir=$(git rev-parse --git-dir 2>/dev/null) || return 1
+  case "$_rgp_gdir" in
+    /*) ;;
+    *) _rgp_gdir="$(pwd -P)/$_rgp_gdir" ;;
+  esac
+  [ -d "$_rgp_gdir" ] || return 1
+  _rgp_cdir=$(cd "$_rgp_gdir" && pwd -P) || return 1
+  printf '%s/%s\n' "$_rgp_cdir" "$_rgp_rel"
+}
+
+resolve_paths() {
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "not inside a git work tree"
+  WORKTREE_ROOT=$(cd "$(git rev-parse --show-toplevel)" && pwd -P) || die "cannot resolve worktree root"
+  _cg=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || _cg=""
+  if [ -z "$_cg" ]; then
+    _cg=$(git rev-parse --git-common-dir 2>/dev/null) || die "cannot resolve git common dir"
+    case "$_cg" in /*) ;; *) _cg="$(pwd -P)/$_cg" ;; esac
+  fi
+  GIT_COMMON_DIR=$(cd "$_cg" && pwd -P) || die "cannot resolve canonical git common dir"
+  BRANCH=$(git branch --show-current 2>/dev/null || true)
+  STATE_FILE=$(resolve_git_path_abs "t3-workflow-state.json") || die "cannot resolve git-dir t3-workflow-state.json"
+  LOCK_FILE=$(resolve_git_path_abs "t3-workflow-state.lock") || die "cannot resolve git-dir t3-workflow-state.lock"
+}
+
+require_attached_branch() {
+  [ -n "$BRANCH" ] || die "detached HEAD — check out a task branch first"
+}
+
+check_target_safe() {
+  _cts="$1"
+  [ ! -L "$_cts" ] || die "refusing symlink target: $_cts"
+  [ ! -d "$_cts" ] || die "refusing directory target: $_cts"
+}
+
+with_state_lock() {
+  resolve_paths
+  check_target_safe "$LOCK_FILE"
+  exec perl -MFcntl=:flock,O_RDWR,O_CREAT,F_SETFD -MPOSIX=dup2 -e '
+    my $lf = shift @ARGV;
+    my $o_nofollow = eval { Fcntl::O_NOFOLLOW() } || 0;
+    if (-l $lf || -d $lf) { print STDERR "t3-workflow-state: refusing symlink/directory lockfile $lf\n"; exit 2; }
+    sysopen(my $l, $lf, O_RDWR | O_CREAT | $o_nofollow, 0600)
+      or do { print STDERR "t3-workflow-state: cannot open lock $lf: $!\n"; exit 2 };
+    if (!-f $l) { close $l; print STDERR "t3-workflow-state: lockfile is not a regular file: $lf\n"; exit 2; }
+    flock($l, LOCK_EX) or do { print STDERR "t3-workflow-state: flock failed on $lf: $!\n"; exit 2 };
+    if (fileno($l) != 9) { defined POSIX::dup2(fileno($l), 9) or do { print STDERR "t3-workflow-state: dup2: $!\n"; exit 2 } }
+    open(my $nine, "+<&=", 9) or do { print STDERR "t3-workflow-state: fd 9: $!\n"; exit 2 };
+    defined fcntl($nine, F_SETFD, 0) or do { print STDERR "t3-workflow-state: fcntl(F_SETFD): $!\n"; exit 2 };
+    $ENV{T3_WF_LOCK_HELD} = 1;
+    exec @ARGV or do { print STDERR "t3-workflow-state: exec: $!\n"; exit 2 };
+  ' -- "$LOCK_FILE" bash "$(self_path)" "$@"
+}
+
+read_json_input_to_file() {
+  _rji_src="$1"; _rji_inline="$2"; _rji_dst="$3"
+  if [ -n "$_rji_src" ] && [ -n "$_rji_inline" ]; then
+    die "pass either --file or --json, not both"
+  fi
+  if [ -n "$_rji_src" ]; then
+    [ -f "$_rji_src" ] && [ ! -L "$_rji_src" ] || die "input file not found or symlink: $_rji_src"
+    cat < "$_rji_src" > "$_rji_dst" || die "cannot read $_rji_src"
+  elif [ -n "$_rji_inline" ]; then
+    printf '%s\n' "$_rji_inline" > "$_rji_dst" || die "cannot write temp json"
+  else
+    cat > "$_rji_dst" || die "cannot read JSON from stdin"
+  fi
+}
+
+# Reusable strict typed-JSON + schema + atomic-commit Perl engine.
+# Exits 0 on success, 1 on check-ready READY=0, 2 on ANY validation/IO/identity error.
+run_state_perl() {
+  perl -MJSON::PP -MEncode -MDigest::SHA=sha256_hex -MFcntl=O_RDONLY,O_WRONLY,O_CREAT,O_EXCL -MFile::Basename=dirname -e '
+    use strict; use warnings;
+    binmode(STDOUT, ":raw");
+    binmode(STDERR, ":raw");
+    my $op = shift @ARGV;
+    my $O_NOFOLLOW = eval { Fcntl::O_NOFOLLOW() } || 0;
+    my $J = JSON::PP->new->utf8->canonical->pretty;
+
+    my $dec_utf8 = sub {
+      my ($b) = @_;
+      return "" unless defined $b;
+      my $u = eval { Encode::decode("UTF-8", $b, Encode::FB_CROAK | Encode::LEAVE_SRC) };
+      return (defined($u) && !$@) ? $u : Encode::decode("UTF-8", $b);
+    };
+    sub out_line {
+      my ($line) = @_;
+      print STDOUT Encode::encode("UTF-8", $line) . "\n";
+    }
+    sub fail2 {
+      my ($msg) = @_;
+      $msg =~ s/\r?\n\z//;
+      print STDERR Encode::encode("UTF-8", "t3-workflow-state: $msg\n");
+      exit 2;
+    }
+
+    # Strict typed JSON parser: preserves exact JSON types (str vs num vs bool vs null vs arr vs obj)
+    # and rejects duplicate keys and invalid UTF-8!
+    my $parse_typed_json = sub {
+      my ($raw, $label) = @_;
+      my $src = eval { Encode::decode("UTF-8", $raw, Encode::FB_CROAK | Encode::LEAVE_SRC) };
+      fail2("invalid UTF-8 JSON in $label") if $@ || !defined $src;
+      my ($pos, $len) = (0, length($src));
+      my $skip = sub { $pos++ while $pos < $len && substr($src, $pos, 1) =~ /[ \t\r\n]/; };
+      my ($p_str, $p_val);
+      $p_str = sub {
+        substr($src, $pos, 1) eq "\"" or fail2("expected string in $label");
+        $pos++; my $s = "";
+        while ($pos < $len) {
+          my $c = substr($src, $pos, 1);
+          if ($c eq "\"") { $pos++; return ["str", $s]; }
+          if ($c eq "\\") {
+            $pos++; $pos < $len or fail2("unterminated escape in $label");
+            my $e = substr($src, $pos++, 1);
+            if    ($e eq "\"") { $s .= "\""; } elsif ($e eq "\\") { $s .= "\\"; }
+            elsif ($e eq "/")  { $s .= "/"; }  elsif ($e eq "b")  { $s .= "\b"; }
+            elsif ($e eq "f")  { $s .= "\f"; } elsif ($e eq "n")  { $s .= "\n"; }
+            elsif ($e eq "r")  { $s .= "\r"; } elsif ($e eq "t")  { $s .= "\t"; }
+            elsif ($e eq "u") {
+              $pos + 4 <= $len or fail2("truncated \\u in $label");
+              my $hx = substr($src, $pos, 4); $hx =~ /\A[0-9a-fA-F]{4}\z/ or fail2("bad \\u in $label");
+              $pos += 4; my $cp = hex($hx);
+              if ($cp >= 0xD800 && $cp <= 0xDBFF) {
+                ($pos + 6 <= $len && substr($src, $pos, 2) eq "\\u") or fail2("bad surrogate in $label");
+                my $hx2 = substr($src, $pos + 2, 4); $hx2 =~ /\A[0-9a-fA-F]{4}\z/ or fail2("bad surrogate in $label");
+                my $cp2 = hex($hx2); ($cp2 >= 0xDC00 && $cp2 <= 0xDFFF) or fail2("bad surrogate in $label");
+                $pos += 6; $cp = 0x10000 + (($cp - 0xD800) << 10) + ($cp2 - 0xDC00);
+              } elsif ($cp >= 0xDC00 && $cp <= 0xDFFF) { fail2("unpaired low surrogate in $label"); }
+              $s .= chr($cp);
+            } else { fail2("invalid escape \\$e in $label"); }
+          } else {
+            fail2("unescaped control char in $label") if ord($c) < 0x20;
+            $s .= $c; $pos++;
+          }
+        }
+        fail2("unterminated string in $label");
+      };
+      $p_val = sub {
+        $skip->(); $pos < $len or fail2("unexpected EOF in $label");
+        my $c = substr($src, $pos, 1);
+        return $p_str->() if $c eq "\"";
+        if ($c eq "{") {
+          $pos++; my %o; $skip->();
+          if ($pos < $len && substr($src, $pos, 1) eq "}") { $pos++; return ["obj", \%o]; }
+          while (1) {
+            $skip->();
+            ($pos < $len && substr($src, $pos, 1) eq "\"") or fail2("expected key in $label");
+            my $k = $p_str->()->[1];
+            fail2("duplicate JSON key '\''$k'\'' in $label") if exists $o{$k};
+            $skip->(); ($pos < $len && substr($src, $pos, 1) eq ":") or fail2("expected : in $label");
+            $pos++; $o{$k} = $p_val->();
+            $skip->(); $pos < $len or fail2("unterminated object in $label");
+            my $sep = substr($src, $pos, 1);
+            if ($sep eq "}") { $pos++; return ["obj", \%o]; }
+            $sep eq "," or fail2("expected , or } in $label"); $pos++;
+          }
+        }
+        if ($c eq "[") {
+          $pos++; my @a; $skip->();
+          if ($pos < $len && substr($src, $pos, 1) eq "]") { $pos++; return ["arr", \@a]; }
+          while (1) {
+            push @a, $p_val->();
+            $skip->(); $pos < $len or fail2("unterminated array in $label");
+            my $sep = substr($src, $pos, 1);
+            if ($sep eq "]") { $pos++; return ["arr", \@a]; }
+            $sep eq "," or fail2("expected , or ] in $label"); $pos++;
+          }
+        }
+        if (substr($src, $pos, 4) eq "true")  { $pos += 4; return ["bool", 1]; }
+        if (substr($src, $pos, 5) eq "false") { $pos += 5; return ["bool", 0]; }
+        if (substr($src, $pos, 4) eq "null")  { $pos += 4; return ["null", undef]; }
+        my $rest = substr($src, $pos);
+        if ($rest =~ /\A(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/) {
+          $pos += length($1);
+          return ["num", $1];
+        }
+        fail2("invalid JSON token in $label");
+      };
+      my $root = $p_val->();
+      $skip->();
+      fail2("trailing data in $label") if $pos < $len;
+      return $root;
+    };
+
+    my $ast_to_plain;
+    $ast_to_plain = sub {
+      my ($n) = @_;
+      my $t = $n->[0];
+      return $n->[1] if $t eq "str";
+      if ($t eq "num") {
+        my $raw = $n->[1];
+        if ($raw =~ /[.eE]/) {
+          my $v = 0.0 + $raw;
+          fail2("non-finite JSON number '\''$raw'\''")
+            if $v != $v || $v == 9**9**9 || $v == -(9**9**9) || "$v" =~ /inf|nan/i;
+          return $v;
+        }
+        fail2("integer out of safe 64-bit range: '\''$raw'\''")
+          if $raw =~ /\A-?[0-9]{19,}\z/;
+        return int($raw);
+      }
+      return $n->[1] ? JSON::PP::true : JSON::PP::false if $t eq "bool";
+      return undef if $t eq "null";
+      return [ map { $ast_to_plain->($_) } @{$n->[1]} ] if $t eq "arr";
+      return { map { $_ => $ast_to_plain->($n->[1]{$_}) } keys %{$n->[1]} } if $t eq "obj";
+      fail2("internal AST node error");
+    };
+
+    my $read_typed_file = sub {
+      my ($f, $label) = @_;
+      fail2("refusing symlink $f") if -l $f;
+      sysopen(my $fh, $f, O_RDONLY | $O_NOFOLLOW) or fail2("cannot open $label ($f): $!");
+      if (!-f $fh) { close $fh; fail2("$label is not a regular file: $f"); }
+      binmode($fh, ":raw");
+      local $/; my $raw = <$fh>;
+      close $fh or fail2("cannot close $label ($f): $!");
+      return $parse_typed_json->(defined $raw ? $raw : "", $label);
+    };
+
+    my $commit_ast_atomically = sub {
+      my ($dst, $ast) = @_;
+      fail2("refusing symlink/directory target $dst") if -l $dst || -d $dst;
+      my $dir = dirname($dst);
+      my $bytes = $J->encode($ast_to_plain->($ast));
+      my ($tmp, $oh);
+      for (1 .. 32) {
+        my $rnd = sprintf("%08x%08x", int(rand(0xFFFFFFFF)), int(rand(0xFFFFFFFF)));
+        my $cand = "$dir/.t3-workflow-state.$$.$rnd.tmp";
+        if (sysopen($oh, $cand, O_WRONLY | O_CREAT | O_EXCL | $O_NOFOLLOW, 0600)) {
+          $tmp = $cand; last;
+        }
+        $oh = undef;
+      }
+      fail2("cannot create exclusive temp file in $dir") unless defined $tmp && $oh;
+      binmode($oh, ":raw");
+      if (!print $oh $bytes) { close $oh; unlink $tmp; fail2("write failed: $tmp"); }
+      if (!close $oh) { unlink $tmp; fail2("close failed: $tmp"); }
+      if (-l $dst || -d $dst) { unlink $tmp; fail2("refusing symlink/directory target $dst"); }
+      if (!rename($tmp, $dst)) { unlink $tmp; fail2("atomic rename to $dst failed: $!"); }
+    };
+
+    my %VALID_STAGE = map { $_ => 1 } qw(stage1-planning stage2-implementing stage2-calibrated stage3-cr-pr completed cleaned-up);
+    my %VALID_TIER  = map { $_ => 1 } qw(tdd single-track small-direct);
+    my %VALID_HEAD_STATUS = map { $_ => 1 } qw(unset valid remapped invalidated);
+    my %VALID_VERIFIED_STAGE = map { $_ => 1 } qw(unset contract red-merged red-verified blue-merged green-verified calibrated cr-converged published);
+    my %VALID_CAL_STATUS = map { $_ => 1 } qw(pending passed passed-with-notes blocked-replan-required);
+    my %VALID_PUB_STATUS = map { $_ => 1 } qw(unset published publish-held local-only);
+    my %VALID_TERM = map { $_ => 1 } qw(active completed failed cancelled interrupted);
+    my %VALID_DISP = map { $_ => 1 } qw(active integrated ported approved-discard retain cleaned);
+    my %VALID_REPLAY_DISP = map { $_ => 1 } qw(active replay-evidence-saved cleaned retain);
+    my %VALID_SIM_ORIGIN = map { $_ => 1 } qw(session-created pre-existing);
+    my %VALID_SIM_DISP = map { $_ => 1 } qw(active closed deleted retained);
+    my %VALID_BO_KIND = map { $_ => 1 } qw(derived-data test-output other);
+    my %VALID_BO_DISP = map { $_ => 1 } qw(active cleaned retained);
+
+    my $req_str = sub {
+      my ($n, $w) = @_;
+      fail2("$w must be a JSON string") unless defined($n) && $n->[0] eq "str";
+      return $n->[1];
+    };
+    my $req_nonempty_str = sub {
+      my ($n, $w) = @_;
+      my $s = $req_str->($n, $w);
+      fail2("$w must be non-empty string") unless length($s);
+      return $s;
+    };
+    my $req_bool = sub {
+      my ($n, $w) = @_;
+      fail2("$w must be a JSON boolean") unless defined($n) && $n->[0] eq "bool";
+      return $n->[1];
+    };
+    my $req_pos_int = sub {
+      my ($n, $w) = @_;
+      fail2("$w must be a positive integer") unless defined($n) && $n->[0] eq "num";
+      my $raw = $n->[1];
+      fail2("$w must be a positive integer (got '\''$raw'\'')")
+        unless $raw =~ /\A([0-9]+)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?\z/;
+      my ($ip, $fp, $ex_str) = ($1, defined($2) ? $2 : "", defined($3) ? $3 : "0");
+      my $digits = $ip . $fp;
+      $digits =~ s/\A0+//;
+      fail2("$w must be >= 1 (got '\''$raw'\'')") unless length($digits);
+      my $tz = 0;
+      if ($digits =~ s/(0+)\z//) { $tz = length($1); }
+      my $ex_sign = ($ex_str =~ s/\A([+-])//) ? $1 : "+";
+      $ex_str =~ s/\A0+//;
+      $ex_str = "0" unless length($ex_str);
+      fail2("$w exponent out of range (got '\''$raw'\'')") if length($ex_str) > 9;
+      my $ex_val = ($ex_sign eq "-") ? -int($ex_str) : int($ex_str);
+      my $shift = $ex_val - length($fp) + $tz;
+      fail2("$w must be an exact integer (got '\''$raw'\'')") if $shift < 0;
+      fail2("$w out of safe integer range (got '\''$raw'\'')") if length($digits) + $shift > 16;
+      my $int_str = $digits . ("0" x $shift);
+      fail2("$w out of safe 64-bit integer range (got '\''$raw'\'')")
+        if length($int_str) == 16 && $int_str gt "9007199254740991";
+      $n->[1] = $int_str;
+      return int($int_str);
+    };
+    my $req_str_arr = sub {
+      my ($n, $w) = @_;
+      fail2("$w must be an array of strings") unless defined($n) && $n->[0] eq "arr";
+      my @out;
+      for my $i (0 .. $#{$n->[1]}) { push @out, $req_str->($n->[1][$i], "${w}[$i]"); }
+      return \@out;
+    };
+    my $req_sha_or_empty = sub {
+      my ($n, $w) = @_;
+      my $s = $req_str->($n, $w);
+      fail2("$w must be empty or 40-64 hex commit SHA (got '\''$s'\'')")
+        if length($s) && $s !~ /\A[0-9a-f]{40,64}\z/;
+      return $s;
+    };
+    my $req_obj_keys = sub {
+      my ($n, $w, $req_list) = @_;
+      fail2("$w must be a JSON object") unless defined($n) && $n->[0] eq "obj";
+      my $h = $n->[1];
+      my %allowed = map { $_ => 1 } @$req_list;
+      for my $k (@$req_list) { fail2("$w.$k is required") unless exists $h->{$k}; }
+      for my $k (keys %$h) { fail2("unknown key $w.$k") unless $allowed{$k}; }
+      return $h;
+    };
+
+    my $S = sub { ["str", $_[0]] };
+    my $B = sub { ["bool", $_[0] ? 1 : 0] };
+    my $N = sub { ["num", "$_[0]"] };
+    my $A = sub { ["arr", $_[0] || []] };
+    my $O = sub { ["obj", $_[0] || {}] };
+    my $NULL = sub { ["null", undef] };
+
+    my $default_cal_ast = sub {
+      return $O->({
+        status             => $S->("pending"),
+        taskDir            => $S->(""),
+        planDocRef         => $S->(""),
+        planCommitSha      => $S->(""),
+        implementedSha     => $S->(""),
+        calibratedAt       => $S->(""),
+        changedFiles       => $A->([]),
+        keyContracts       => $A->([]),
+        testCommand        => $S->(""),
+        expectedTestIds    => $A->([]),
+        verifiedTests      => $A->([]),
+        redToGreenEvidence => $S->(""),
+        alignmentSummary   => $S->(""),
+        minorAdjustments   => $A->([]),
+        crFocusNotes       => $A->([]),
+      });
+    };
+
+    my $default_state_ast = sub {
+      my ($wt, $common, $branch, $now) = @_;
+      return $O->({
+        schemaVersion => $N->(1),
+        worktreeRoot  => $S->($wt),
+        gitCommonDir  => $S->($common),
+        taskBranch    => $S->($branch),
+        stage         => $S->("stage1-planning"),
+        createdAt     => $S->($now),
+        updatedAt     => $S->($now),
+        taskMeta => $O->({
+          taskTitle                => $S->(""),
+          targetBranch             => $S->(""),
+          baseRef                  => $S->(""),
+          expectedBaseSha          => $S->(""),
+          planCommitSha            => $S->(""),
+          taskDir                  => $S->(""),
+          planDocRef               => $S->(""),
+          hasTrellis               => $B->(0),
+          workflowTier             => $S->("tdd"),
+          tddExemptReason          => $S->(""),
+          implementationAuthorized => $B->(0),
+          publishAuthorized        => $B->(0),
+          coordinatorThreadId      => $S->(""),
+          taskThreadId             => $S->(""),
+          uiMockupRef              => $S->(""),
+          uiConstraints            => $S->(""),
+          testCommand              => $S->(""),
+          expectedTestIds          => $A->([]),
+          completionEvidence       => $A->([]),
+          modelConfig              => $O->({}),
+        }),
+        mergeState => $O->({
+          contractSha        => $S->(""),
+          preMergeHead       => $S->(""),
+          postRedHead        => $S->(""),
+          postBlueHead       => $S->(""),
+          postRedHeadStatus  => $S->("unset"),
+          postBlueHeadStatus => $S->("unset"),
+          lastVerifiedStage  => $S->("unset"),
+          lastRedInputTree   => $S->(""),
+          lastRedInputPaths  => $A->([]),
+          activeMergeIntent  => $NULL->(),
+        }),
+        planCalibration => $default_cal_ast->(),
+        crState => $O->({
+          reviewedBaseSha  => $S->(""),
+          lastReviewedHead => $S->(""),
+          verifiedSha      => $S->(""),
+          prUrl            => $S->(""),
+          publishStatus    => $S->("unset"),
+        }),
+        ownership => $O->({
+          allDelegates => $A->([]),
+          replaySlots  => $A->([]),
+          simulators   => $A->([]),
+          buildOutputs => $A->([]),
+        }),
+      });
+    };
+
+    my $validate_delegate_ast = sub {
+      my ($n, $w) = @_;
+      my $h = $req_obj_keys->($n, $w, [qw(role step generation clientRequestId taskId childThreadId link hasWorktree canonicalWorktreePath branch headSha terminalState disposition)]);
+      $req_nonempty_str->($h->{role}, "$w.role");
+      $req_nonempty_str->($h->{step}, "$w.step");
+      $req_pos_int->($h->{generation}, "$w.generation");
+      my $crid = $req_str->($h->{clientRequestId}, "$w.clientRequestId");
+      my $tid  = $req_str->($h->{taskId}, "$w.taskId");
+      fail2("$w requires non-empty taskId or clientRequestId") unless length($tid) || length($crid);
+      $req_str->($h->{childThreadId}, "$w.childThreadId");
+      $req_str->($h->{link}, "$w.link");
+      $req_bool->($h->{hasWorktree}, "$w.hasWorktree");
+      $req_str->($h->{canonicalWorktreePath}, "$w.canonicalWorktreePath");
+      $req_str->($h->{branch}, "$w.branch");
+      $req_sha_or_empty->($h->{headSha}, "$w.headSha");
+      my $ts = $req_str->($h->{terminalState}, "$w.terminalState");
+      fail2("invalid $w.terminalState '\''$ts'\''") unless $VALID_TERM{$ts};
+      my $dp = $req_str->($h->{disposition}, "$w.disposition");
+      fail2("invalid $w.disposition '\''$dp'\''") unless $VALID_DISP{$dp};
+    };
+
+    my $validate_replay_ast = sub {
+      my ($n, $w) = @_;
+      my $h = $req_obj_keys->($n, $w, [qw(owner canonicalWorktreePath branch headSha disposition)]);
+      my $ow = $req_str->($h->{owner}, "$w.owner");
+      fail2("$w.owner must be host-helper") unless $ow eq "host-helper";
+      $req_nonempty_str->($h->{canonicalWorktreePath}, "$w.canonicalWorktreePath");
+      $req_str->($h->{branch}, "$w.branch");
+      $req_sha_or_empty->($h->{headSha}, "$w.headSha");
+      my $dp = $req_str->($h->{disposition}, "$w.disposition");
+      fail2("invalid $w.disposition '\''$dp'\''") unless $VALID_REPLAY_DISP{$dp};
+    };
+
+    my $validate_sim_ast = sub {
+      my ($n, $w) = @_;
+      my $h = $req_obj_keys->($n, $w, [qw(udid hostId origin openedInDevicePanel disposition)]);
+      $req_nonempty_str->($h->{udid}, "$w.udid");
+      $req_nonempty_str->($h->{hostId}, "$w.hostId");
+      my $or = $req_str->($h->{origin}, "$w.origin");
+      fail2("invalid $w.origin '\''$or'\''") unless $VALID_SIM_ORIGIN{$or};
+      $req_bool->($h->{openedInDevicePanel}, "$w.openedInDevicePanel");
+      my $dp = $req_str->($h->{disposition}, "$w.disposition");
+      fail2("invalid $w.disposition '\''$dp'\''") unless $VALID_SIM_DISP{$dp};
+    };
+
+    my $validate_bo_ast = sub {
+      my ($n, $w) = @_;
+      my $h = $req_obj_keys->($n, $w, [qw(path kind disposition)]);
+      $req_nonempty_str->($h->{path}, "$w.path");
+      my $kd = $req_str->($h->{kind}, "$w.kind");
+      fail2("invalid $w.kind '\''$kd'\''") unless $VALID_BO_KIND{$kd};
+      my $dp = $req_str->($h->{disposition}, "$w.disposition");
+      fail2("invalid $w.disposition '\''$dp'\''") unless $VALID_BO_DISP{$dp};
+    };
+
+    my $validate_state_ast = sub {
+      my ($ast) = @_;
+      my $s = $req_obj_keys->($ast, "state", [qw(schemaVersion worktreeRoot gitCommonDir taskBranch stage createdAt updatedAt taskMeta mergeState planCalibration crState ownership)]);
+      fail2("unsupported schemaVersion") unless $req_pos_int->($s->{schemaVersion}, "schemaVersion") == 1;
+      $req_nonempty_str->($s->{worktreeRoot}, "worktreeRoot");
+      $req_nonempty_str->($s->{gitCommonDir}, "gitCommonDir");
+      $req_nonempty_str->($s->{taskBranch}, "taskBranch");
+      $req_nonempty_str->($s->{createdAt}, "createdAt");
+      $req_nonempty_str->($s->{updatedAt}, "updatedAt");
+      my $st = $req_str->($s->{stage}, "stage");
+      fail2("invalid stage '\''$st'\''") unless $VALID_STAGE{$st};
+
+      my $tm = $req_obj_keys->($s->{taskMeta}, "taskMeta", [qw(taskTitle targetBranch baseRef expectedBaseSha planCommitSha taskDir planDocRef hasTrellis workflowTier tddExemptReason implementationAuthorized publishAuthorized coordinatorThreadId taskThreadId uiMockupRef uiConstraints testCommand expectedTestIds completionEvidence modelConfig)]);
+      for my $k (qw(taskTitle targetBranch baseRef taskDir planDocRef tddExemptReason coordinatorThreadId taskThreadId uiMockupRef uiConstraints testCommand)) {
+        $req_str->($tm->{$k}, "taskMeta.$k");
+      }
+      $req_sha_or_empty->($tm->{expectedBaseSha}, "taskMeta.expectedBaseSha");
+      $req_sha_or_empty->($tm->{planCommitSha}, "taskMeta.planCommitSha");
+      $req_bool->($tm->{hasTrellis}, "taskMeta.hasTrellis");
+      $req_bool->($tm->{implementationAuthorized}, "taskMeta.implementationAuthorized");
+      $req_bool->($tm->{publishAuthorized}, "taskMeta.publishAuthorized");
+      my $tier = $req_str->($tm->{workflowTier}, "taskMeta.workflowTier");
+      fail2("invalid taskMeta.workflowTier '\''$tier'\''") unless $VALID_TIER{$tier};
+      $req_str_arr->($tm->{expectedTestIds}, "taskMeta.expectedTestIds");
+      $req_str_arr->($tm->{completionEvidence}, "taskMeta.completionEvidence");
+      fail2("taskMeta.modelConfig must be a JSON object") unless $tm->{modelConfig}[0] eq "obj";
+
+      my $ms = $req_obj_keys->($s->{mergeState}, "mergeState", [qw(contractSha preMergeHead postRedHead postBlueHead postRedHeadStatus postBlueHeadStatus lastVerifiedStage lastRedInputTree lastRedInputPaths activeMergeIntent)]);
+      for my $k (qw(contractSha preMergeHead postRedHead postBlueHead)) { $req_sha_or_empty->($ms->{$k}, "mergeState.$k"); }
+      fail2("invalid mergeState.postRedHeadStatus") unless $VALID_HEAD_STATUS{$req_str->($ms->{postRedHeadStatus}, "mergeState.postRedHeadStatus")};
+      fail2("invalid mergeState.postBlueHeadStatus") unless $VALID_HEAD_STATUS{$req_str->($ms->{postBlueHeadStatus}, "mergeState.postBlueHeadStatus")};
+      fail2("invalid mergeState.lastVerifiedStage") unless $VALID_VERIFIED_STAGE{$req_str->($ms->{lastVerifiedStage}, "mergeState.lastVerifiedStage")};
+      $req_str->($ms->{lastRedInputTree}, "mergeState.lastRedInputTree");
+      $req_str_arr->($ms->{lastRedInputPaths}, "mergeState.lastRedInputPaths");
+      if ($ms->{activeMergeIntent}[0] ne "null") {
+        my $ami = $req_obj_keys->($ms->{activeMergeIntent}, "mergeState.activeMergeIntent", [qw(step preHead sourceSha expectedTreeHash patchHash)]);
+        for my $k (qw(step preHead sourceSha expectedTreeHash patchHash)) { $req_nonempty_str->($ami->{$k}, "activeMergeIntent.$k"); }
+      }
+
+      my $pc = $req_obj_keys->($s->{planCalibration}, "planCalibration", [qw(status taskDir planDocRef planCommitSha implementedSha calibratedAt changedFiles keyContracts testCommand expectedTestIds verifiedTests redToGreenEvidence alignmentSummary minorAdjustments crFocusNotes)]);
+      fail2("invalid planCalibration.status") unless $VALID_CAL_STATUS{$req_str->($pc->{status}, "planCalibration.status")};
+      for my $k (qw(taskDir planDocRef calibratedAt testCommand redToGreenEvidence alignmentSummary)) { $req_str->($pc->{$k}, "planCalibration.$k"); }
+      $req_sha_or_empty->($pc->{planCommitSha}, "planCalibration.planCommitSha");
+      $req_sha_or_empty->($pc->{implementedSha}, "planCalibration.implementedSha");
+      for my $k (qw(changedFiles keyContracts expectedTestIds verifiedTests minorAdjustments crFocusNotes)) {
+        $req_str_arr->($pc->{$k}, "planCalibration.$k");
+      }
+
+      my $cr = $req_obj_keys->($s->{crState}, "crState", [qw(reviewedBaseSha lastReviewedHead verifiedSha prUrl publishStatus)]);
+      for my $k (qw(reviewedBaseSha lastReviewedHead verifiedSha)) { $req_sha_or_empty->($cr->{$k}, "crState.$k"); }
+      $req_str->($cr->{prUrl}, "crState.prUrl");
+      fail2("invalid crState.publishStatus") unless $VALID_PUB_STATUS{$req_str->($cr->{publishStatus}, "crState.publishStatus")};
+
+      my $ow = $req_obj_keys->($s->{ownership}, "ownership", [qw(allDelegates replaySlots simulators buildOutputs)]);
+      for my $k (qw(allDelegates replaySlots simulators buildOutputs)) { fail2("ownership.$k must be array") unless $ow->{$k}[0] eq "arr"; }
+      for my $i (0 .. $#{$ow->{allDelegates}[1]}) { $validate_delegate_ast->($ow->{allDelegates}[1][$i], "ownership.allDelegates[$i]"); }
+      for my $i (0 .. $#{$ow->{replaySlots}[1]})  { $validate_replay_ast->($ow->{replaySlots}[1][$i], "ownership.replaySlots[$i]"); }
+      for my $i (0 .. $#{$ow->{simulators}[1]})   { $validate_sim_ast->($ow->{simulators}[1][$i], "ownership.simulators[$i]"); }
+      for my $i (0 .. $#{$ow->{buildOutputs}[1]}) { $validate_bo_ast->($ow->{buildOutputs}[1][$i], "ownership.buildOutputs[$i]"); }
+    };
+
+    my $check_identity = sub {
+      my ($ast, $wt, $branch, $allow_bm) = @_;
+      my $s = $ast->[1];
+      fail2("state worktreeRoot mismatch (stored=$s->{worktreeRoot}[1], current=$wt)")
+        unless $s->{worktreeRoot}[1] eq $wt;
+      if (!$allow_bm && $s->{taskBranch}[1] ne $branch) {
+        fail2("state taskBranch mismatch (stored=$s->{taskBranch}[1], current=$branch)");
+      }
+    };
+
+    my $merge_patch = sub {
+      my ($ast, $patch_ast, $is_init) = @_;
+      fail2("patch payload must be a JSON object") unless $patch_ast->[0] eq "obj";
+      my $p = $patch_ast->[1];
+      my %allowed = map { $_ => 1 } qw(stage taskMeta mergeState crState);
+      for my $k (keys %$p) {
+        if ($k eq "planCalibration") {
+          fail2("planCalibration cannot be modified via init/patch — use record-calibration");
+        }
+        fail2("cannot modify top-level key '\''$k'\'' via patch (use upsert-* for ownership)") unless $allowed{$k};
+      }
+      if (exists $p->{stage}) {
+        my $ns = $req_str->($p->{stage}, "stage");
+        fail2("stage '\''stage2-calibrated'\'' can only be set by record-calibration")
+          if $ns eq "stage2-calibrated";
+        if ($ns eq "stage3-cr-pr" && $ast->[1]{planCalibration}[1]{status}[1] !~ /\A(?:passed|passed-with-notes)\z/) {
+          fail2("cannot enter stage3-cr-pr before record-calibration passes");
+        }
+        $ast->[1]{stage} = $p->{stage};
+        if ($ns eq "stage1-planning") {
+          $ast->[1]{planCalibration} = $default_cal_ast->();
+          if ($ast->[1]{mergeState}[1]{lastVerifiedStage}[1] eq "calibrated") {
+            $ast->[1]{mergeState}[1]{lastVerifiedStage} = $S->("unset");
+          }
+        }
+      }
+      for my $sec (qw(taskMeta mergeState crState)) {
+        next unless exists $p->{$sec};
+        fail2("patch.$sec must be a JSON object") unless $p->{$sec}[0] eq "obj";
+        my $sh = $p->{$sec}[1];
+        for my $fk (keys %$sh) {
+          if ($sec eq "mergeState" && $fk eq "lastVerifiedStage") {
+            my $lv = $req_str->($sh->{$fk}, "mergeState.lastVerifiedStage");
+            fail2("mergeState.lastVerifiedStage '\''calibrated'\'' can only be set by record-calibration")
+              if $lv eq "calibrated";
+          }
+          $ast->[1]{$sec}[1]{$fk} = $sh->{$fk};
+        }
+      }
+    };
+
+    my $run_git_raw = sub {
+      my ($dir, @args) = @_;
+      my $pid = open(my $gh, "-|");
+      fail2("fork failed") unless defined $pid;
+      if ($pid == 0) {
+        open(STDERR, ">", "/dev/null");
+        exec("git", "-C", $dir, @args) or exit 127;
+      }
+      binmode($gh, ":raw");
+      local $/; my $out = <$gh>;
+      close $gh;
+      return ($?, defined $out ? $out : "");
+    };
+
+    # Exact-byte, literal-pathspec, submodule-aware tree hash at exact $rev!
+    my $compute_red_tree_bytes = sub {
+      my ($root, $rev, $raw_paths_ref) = @_;
+      my (%seen, @paths);
+      for my $p (@$raw_paths_ref) {
+        next unless defined $p && length($p) > 0;
+        fail2("empty or NUL-containing path in compute-red-tree") if index($p, "\0") >= 0;
+        if ($p =~ m{\A/|/\z|//|\A\.\.?(?:/|\z)|/\.\.?(?:/|\z)}) {
+          my $p_disp = $dec_utf8->($p);
+          fail2("non-canonical repo-relative path '\''$p_disp'\'' (no leading /, ./, trailing /, //, or . / .. segments)");
+        }
+        next if $seen{$p}++;
+        push @paths, $p;
+      }
+      @paths = sort @paths;
+      fail2("no paths provided to compute-red-tree") unless @paths;
+
+      # Discover all gitlink submodules at $rev to reject unsupported submodule-internal paths.
+      my ($rc_all, $all_out) = $run_git_raw->($root, "--literal-pathspecs", "ls-tree", "-r", "-z", $rev);
+      fail2("git ls-tree failed at $rev") if $rc_all != 0;
+      my %gitlinks;
+      for my $ent (split /\0/, $all_out) {
+        if ($ent =~ /\A160000 commit [0-9a-f]{40,64}\t(.+)\z/s) {
+          $gitlinks{$1} = 1;
+        }
+      }
+
+      my $ctx = Digest::SHA->new(256);
+      my $missing = 0;
+      for my $p (@paths) {
+        # Reject any path strictly inside a gitlink submodule!
+        for my $gl (keys %gitlinks) {
+          if (index($p, "$gl/") == 0) {
+            my ($p_disp, $gl_disp) = ($dec_utf8->($p), $dec_utf8->($gl));
+            fail2("submodule-internal path '\''$p_disp'\'' is unsupported — track the submodule gitlink path '\''$gl_disp'\'' directly");
+          }
+        }
+        my ($rc, $out) = $run_git_raw->($root, "--literal-pathspecs", "ls-tree", "-z", $rev, "--", $p);
+        fail2("git ls-tree failed for path") if $rc != 0;
+        if (length $out) {
+          if ($out =~ /\A160000 commit /) {
+            $ctx->add("gitlink\0" . length($p) . "\0$p\0$out\0");
+          } else {
+            $ctx->add("present\0" . length($p) . "\0$p\0$out\0");
+          }
+        } else {
+          $missing++;
+          $ctx->add("missing\0" . length($p) . "\0$p\0");
+        }
+      }
+      return ("v1:" . $ctx->hexdigest, scalar(@paths), $missing);
+    };
+
+    if ($op eq "init") {
+      my ($in_file, $st_file, $wt_raw, $common_raw, $branch_raw, $now) = @ARGV;
+      my ($wt, $common, $branch) = ($dec_utf8->($wt_raw), $dec_utf8->($common_raw), $dec_utf8->($branch_raw));
+      my $ast = $default_state_ast->($wt, $common, $branch, $now);
+      if (length($in_file) && -s $in_file) {
+        my $patch = $read_typed_file->($in_file, "init input");
+        $merge_patch->($ast, $patch, 1);
+      }
+      $validate_state_ast->($ast);
+      $commit_ast_atomically->($st_file, $ast);
+      exit 0;
+    }
+
+    if ($op eq "patch") {
+      my ($st_file, $in_file, $wt_raw, $branch_raw, $now) = @ARGV;
+      my ($wt, $branch) = ($dec_utf8->($wt_raw), $dec_utf8->($branch_raw));
+      my $ast = $read_typed_file->($st_file, "state");
+      $validate_state_ast->($ast);
+      $check_identity->($ast, $wt, $branch, 0);
+      my $patch = $read_typed_file->($in_file, "patch input");
+      $merge_patch->($ast, $patch, 0);
+      $ast->[1]{updatedAt} = $S->($now);
+      $validate_state_ast->($ast);
+      $commit_ast_atomically->($st_file, $ast);
+      exit 0;
+    }
+
+    if ($op eq "upsert-delegate") {
+      my ($st_file, $in_file, $wt_raw, $branch_raw, $now) = @ARGV;
+      my ($wt, $branch) = ($dec_utf8->($wt_raw), $dec_utf8->($branch_raw));
+      my $ast = $read_typed_file->($st_file, "state");
+      $validate_state_ast->($ast);
+      $check_identity->($ast, $wt, $branch, 0);
+      my $rec_ast = $read_typed_file->($in_file, "delegate record");
+      fail2("delegate record must be a JSON object") unless $rec_ast->[0] eq "obj";
+      my $rh = $rec_ast->[1];
+      my %dk = map { $_ => 1 } qw(role step generation clientRequestId taskId childThreadId link hasWorktree canonicalWorktreePath branch headSha terminalState disposition);
+      for my $k (keys %$rh) { fail2("unknown delegate field '\''$k'\''") unless $dk{$k}; }
+      my $in_tid  = exists $rh->{taskId}          ? $req_str->($rh->{taskId}, "delegate.taskId")                   : "";
+      my $in_crid = exists $rh->{clientRequestId} ? $req_str->($rh->{clientRequestId}, "delegate.clientRequestId") : "";
+      fail2("delegate requires non-empty taskId or clientRequestId") unless length($in_tid) || length($in_crid);
+
+      my $list = $ast->[1]{ownership}[1]{allDelegates}[1];
+      my ($idx_tid, $idx_crid) = (-1, -1);
+      for my $i (0 .. $#$list) {
+        my $ch = $list->[$i][1];
+        if (length($in_tid) && $ch->{taskId}[1] eq $in_tid) {
+          fail2("duplicate taskId in stored state") if $idx_tid >= 0;
+          $idx_tid = $i;
+        }
+        if (length($in_crid) && $ch->{clientRequestId}[1] eq $in_crid) {
+          fail2("duplicate clientRequestId in stored state") if $idx_crid >= 0;
+          $idx_crid = $i;
+        }
+      }
+      if ($idx_tid >= 0 && $idx_crid >= 0 && $idx_tid != $idx_crid) {
+        fail2("conflicting delegate identity: taskId and clientRequestId match different existing entries");
+      }
+      my $idx = ($idx_tid >= 0) ? $idx_tid : $idx_crid;
+
+      if ($idx >= 0) {
+        # Merge update onto existing entry; preserve omitted fields & reject immutable identity mutation!
+        my $cur = $list->[$idx][1];
+        my %merged = %$cur;
+        for my $imm (qw(role step clientRequestId taskId childThreadId)) {
+          next unless exists $rh->{$imm};
+          my $nv = $req_str->($rh->{$imm}, "delegate.$imm");
+          if (length($cur->{$imm}[1]) && length($nv) && $nv ne $cur->{$imm}[1]) {
+            fail2("refusing immutable delegate.$imm change (\x27$cur->{$imm}[1]\x27 -> \x27$nv\x27)");
+          }
+          $merged{$imm} = $S->($nv) if length($nv);
+        }
+        if (exists $rh->{generation}) {
+          my $ng = $req_pos_int->($rh->{generation}, "delegate.generation");
+          fail2("refusing immutable delegate.generation change") if $ng != int($cur->{generation}[1]);
+        }
+        if (exists $rh->{hasWorktree}) {
+          my $nhw = $req_bool->($rh->{hasWorktree}, "delegate.hasWorktree");
+          fail2("refusing immutable delegate.hasWorktree change") if $nhw != $cur->{hasWorktree}[1];
+        }
+        for my $mut (qw(link canonicalWorktreePath branch headSha)) {
+          next unless exists $rh->{$mut};
+          my $nv = $req_str->($rh->{$mut}, "delegate.$mut");
+          $merged{$mut} = $S->($nv) if length($nv) || $mut eq "link";
+        }
+        for my $req_enum (qw(terminalState disposition)) {
+          next unless exists $rh->{$req_enum};
+          my $nv = $req_str->($rh->{$req_enum}, "delegate.$req_enum");
+          $merged{$req_enum} = $S->($nv);
+        }
+        my $m_ast = $O->(\%merged);
+        $validate_delegate_ast->($m_ast, "delegate");
+        $list->[$idx] = $m_ast;
+      } else {
+        # Brand new insert: fill optional strings with "" if omitted, require core fields.
+        my %full = %$rh;
+        for my $opt (qw(clientRequestId taskId childThreadId link canonicalWorktreePath branch headSha)) {
+          $full{$opt} = $S->("") unless exists $full{$opt};
+        }
+        my $n_ast = $O->(\%full);
+        $validate_delegate_ast->($n_ast, "delegate");
+        push @$list, $n_ast;
+      }
+      $ast->[1]{updatedAt} = $S->($now);
+      $validate_state_ast->($ast);
+      $commit_ast_atomically->($st_file, $ast);
+      print "DELEGATE_COUNT=" . scalar(@$list) . "\n";
+      exit 0;
+    }
+
+    if ($op eq "upsert-replay") {
+      my ($st_file, $in_file, $wt_raw, $branch_raw, $now) = @ARGV;
+      my ($wt, $branch) = ($dec_utf8->($wt_raw), $dec_utf8->($branch_raw));
+      my $ast = $read_typed_file->($st_file, "state");
+      $validate_state_ast->($ast);
+      $check_identity->($ast, $wt, $branch, 0);
+      my $rec_ast = $read_typed_file->($in_file, "replay record");
+      fail2("replay record must be a JSON object") unless $rec_ast->[0] eq "obj";
+      my %full = %{$rec_ast->[1]};
+      for my $opt (qw(branch headSha)) { $full{$opt} = $S->("") unless exists $full{$opt}; }
+      my $n_ast = $O->(\%full);
+      $validate_replay_ast->($n_ast, "replay");
+      my $path = $n_ast->[1]{canonicalWorktreePath}[1];
+      my $list = $ast->[1]{ownership}[1]{replaySlots}[1];
+      my $idx = -1;
+      for my $i (0 .. $#$list) { if ($list->[$i][1]{canonicalWorktreePath}[1] eq $path) { $idx = $i; last; } }
+      if ($idx >= 0) { $list->[$idx] = $n_ast; } else { push @$list, $n_ast; }
+      $ast->[1]{updatedAt} = $S->($now);
+      $validate_state_ast->($ast);
+      $commit_ast_atomically->($st_file, $ast);
+      print "REPLAY_SLOT_COUNT=" . scalar(@$list) . "\n";
+      exit 0;
+    }
+
+    if ($op eq "upsert-simulator") {
+      my ($st_file, $in_file, $wt_raw, $branch_raw, $now) = @ARGV;
+      my ($wt, $branch) = ($dec_utf8->($wt_raw), $dec_utf8->($branch_raw));
+      my $ast = $read_typed_file->($st_file, "state");
+      $validate_state_ast->($ast);
+      $check_identity->($ast, $wt, $branch, 0);
+      my $rec_ast = $read_typed_file->($in_file, "simulator record");
+      fail2("simulator record must be a JSON object") unless $rec_ast->[0] eq "obj";
+      my $rh = $rec_ast->[1];
+      my %sk = map { $_ => 1 } qw(udid hostId origin openedInDevicePanel disposition);
+      for my $k (keys %$rh) { fail2("unknown simulator field '\''$k'\''") unless $sk{$k}; }
+      my $udid = $req_nonempty_str->($rh->{udid}, "simulator.udid");
+      my $hid  = $req_nonempty_str->($rh->{hostId}, "simulator.hostId");
+      my $list = $ast->[1]{ownership}[1]{simulators}[1];
+      my $idx = -1;
+      for my $i (0 .. $#$list) {
+        if ($list->[$i][1]{hostId}[1] eq $hid && $list->[$i][1]{udid}[1] eq $udid) { $idx = $i; last; }
+      }
+      if ($idx >= 0) {
+        my $cur = $list->[$idx][1];
+        my %merged = %$cur;
+        if (exists $rh->{origin}) {
+          my $no = $req_str->($rh->{origin}, "simulator.origin");
+          fail2("refusing immutable simulator.origin change") if $no ne $cur->{origin}[1];
+        }
+        $merged{openedInDevicePanel} = $rh->{openedInDevicePanel} if exists $rh->{openedInDevicePanel};
+        $merged{disposition}         = $rh->{disposition}         if exists $rh->{disposition};
+        my $m_ast = $O->(\%merged);
+        $validate_sim_ast->($m_ast, "simulator");
+        $list->[$idx] = $m_ast;
+      } else {
+        $validate_sim_ast->($rec_ast, "simulator");
+        push @$list, $rec_ast;
+      }
+      $ast->[1]{updatedAt} = $S->($now);
+      $validate_state_ast->($ast);
+      $commit_ast_atomically->($st_file, $ast);
+      print "SIMULATOR_COUNT=" . scalar(@$list) . "\n";
+      exit 0;
+    }
+
+    if ($op eq "upsert-build-output") {
+      my ($st_file, $in_file, $wt_raw, $branch_raw, $now) = @ARGV;
+      my ($wt, $branch) = ($dec_utf8->($wt_raw), $dec_utf8->($branch_raw));
+      my $ast = $read_typed_file->($st_file, "state");
+      $validate_state_ast->($ast);
+      $check_identity->($ast, $wt, $branch, 0);
+      my $rec_ast = $read_typed_file->($in_file, "build output record");
+      $validate_bo_ast->($rec_ast, "buildOutput");
+      my $path = $rec_ast->[1]{path}[1];
+      my $list = $ast->[1]{ownership}[1]{buildOutputs}[1];
+      my $idx = -1;
+      for my $i (0 .. $#$list) { if ($list->[$i][1]{path}[1] eq $path) { $idx = $i; last; } }
+      if ($idx >= 0) { $list->[$idx] = $rec_ast; } else { push @$list, $rec_ast; }
+      $ast->[1]{updatedAt} = $S->($now);
+      $validate_state_ast->($ast);
+      $commit_ast_atomically->($st_file, $ast);
+      print "BUILD_OUTPUT_COUNT=" . scalar(@$list) . "\n";
+      exit 0;
+    }
+
+    if ($op eq "compute-red-tree") {
+      my ($wt, $rev, $mode, $src) = @ARGV;
+      my @raw_paths;
+      if ($mode eq "null-file") {
+        fail2("refusing symlink $src") if -l $src;
+        sysopen(my $fh, $src, O_RDONLY | $O_NOFOLLOW) or fail2("cannot open $src: $!");
+        binmode($fh, ":raw");
+        local $/ = "\0";
+        while (defined(my $p = <$fh>)) { chomp $p; push @raw_paths, $p if length($p); }
+        close $fh;
+      } elsif ($mode eq "line-file") {
+        fail2("refusing symlink $src") if -l $src;
+        sysopen(my $fh, $src, O_RDONLY | $O_NOFOLLOW) or fail2("cannot open $src: $!");
+        binmode($fh, ":raw");
+        while (defined(my $p = <$fh>)) {
+          $p =~ s/\r?\n\z//;
+          push @raw_paths, $p if length($p);
+        }
+        close $fh;
+      } else {
+        # comma-separated raw bytes (preserving internal/leading/trailing spaces)
+        for my $p (split /,/, $src, -1) { push @raw_paths, $p if length($p); }
+      }
+      my ($hash, $cnt, $miss) = $compute_red_tree_bytes->($wt, $rev, \@raw_paths);
+      print "RED_INPUT_TREE=$hash\nPATH_COUNT=$cnt\nMISSING_COUNT=$miss\n";
+      exit 0;
+    }
+
+    if ($op eq "record-calibration") {
+      my ($st_file, $in_file, $wt_raw, $branch_raw, $head_sha, $now) = @ARGV;
+      my ($wt_u, $branch) = ($dec_utf8->($wt_raw), $dec_utf8->($branch_raw));
+      my $wt = $wt_raw;
+      my $ast = $read_typed_file->($st_file, "state");
+      $validate_state_ast->($ast);
+      $check_identity->($ast, $wt_u, $branch, 0);
+      my $cal_ast = $read_typed_file->($in_file, "calibration payload");
+      fail2("calibration payload must be a JSON object") unless $cal_ast->[0] eq "obj";
+      my $ch = $cal_ast->[1];
+      my %ck = map { $_ => 1 } qw(status taskDir planDocRef planCommitSha implementedSha changedFiles keyContracts testCommand expectedTestIds verifiedTests redToGreenEvidence alignmentSummary minorAdjustments crFocusNotes);
+      for my $k (keys %$ch) { fail2("unknown calibration field '\''$k'\''") unless $ck{$k}; }
+      my $st = $req_str->($ch->{status}, "calibration.status");
+      fail2("calibration.status must be passed, passed-with-notes, or blocked-replan-required")
+        unless $st eq "passed" || $st eq "passed-with-notes" || $st eq "blocked-replan-required";
+      my $summary = $req_str->($ch->{alignmentSummary}, "calibration.alignmentSummary");
+      fail2("calibration.alignmentSummary must be non-blank") unless $summary =~ /\S/;
+      my $isha = exists $ch->{implementedSha} ? $req_sha_or_empty->($ch->{implementedSha}, "calibration.implementedSha") : $head_sha;
+
+      my $tm = $ast->[1]{taskMeta}[1];
+      my $ms = $ast->[1]{mergeState}[1];
+      my $ow = $ast->[1]{ownership}[1];
+      my $cur_stage = $ast->[1]{stage}[1];
+      my $tier = $tm->{workflowTier}[1];
+      my $has_trellis = $tm->{hasTrellis}[1];
+      my $tdir = exists $ch->{taskDir} ? $req_str->($ch->{taskDir}, "calibration.taskDir") : $tm->{taskDir}[1];
+      my $pdoc = exists $ch->{planDocRef} ? $req_str->($ch->{planDocRef}, "calibration.planDocRef") : $tm->{planDocRef}[1];
+      my $psha = exists $ch->{planCommitSha} ? $req_sha_or_empty->($ch->{planCommitSha}, "calibration.planCommitSha") : $tm->{planCommitSha}[1];
+      my $r2g  = exists $ch->{redToGreenEvidence} ? $req_str->($ch->{redToGreenEvidence}, "calibration.redToGreenEvidence") : "";
+
+      if ($st eq "passed" || $st eq "passed-with-notes") {
+        fail2("cannot record passing calibration while stage is '\''$cur_stage'\'' (must enter stage2-implementing first)")
+          if $cur_stage eq "stage1-planning" || $cur_stage eq "cleaned-up";
+        fail2("implementationAuthorized must be true before recording passing calibration")
+          unless $tm->{implementationAuthorized}[1];
+        fail2("taskMeta.modelConfig.HOST is required before recording passing calibration")
+          unless exists $tm->{modelConfig}[1]{HOST} && $tm->{modelConfig}[1]{HOST}[0] eq "obj" && scalar(keys %{$tm->{modelConfig}[1]{HOST}[1]}) > 0;
+        fail2("cannot record passing calibration while mergeState.activeMergeIntent is open")
+          if $ms->{activeMergeIntent}[0] ne "null";
+        my $active_del = scalar(grep { $_->[1]{terminalState}[1] eq "active" } @{$ow->{allDelegates}[1]});
+        fail2("cannot record passing calibration while $active_del active delegate(s) remain")
+          if $active_del > 0;
+        fail2("calibration.taskDir ($tdir) must match taskMeta.taskDir ($tm->{taskDir}[1])")
+          if $tdir ne $tm->{taskDir}[1];
+        fail2("calibration.planDocRef ($pdoc) must match taskMeta.planDocRef ($tm->{planDocRef}[1])")
+          if $pdoc ne $tm->{planDocRef}[1];
+        fail2("calibration.planCommitSha ($psha) must match taskMeta.planCommitSha ($tm->{planCommitSha}[1])")
+          if $psha ne $tm->{planCommitSha}[1];
+        fail2("calibration.implementedSha ($isha) must match current HEAD ($head_sha)")
+          unless length($isha) && $isha eq $head_sha;
+        my $vtests = $req_str_arr->($ch->{verifiedTests}, "calibration.verifiedTests");
+        fail2("calibration.verifiedTests must contain at least one non-blank entry") unless @$vtests > 0;
+        for my $i (0 .. $#$vtests) {
+          fail2("calibration.verifiedTests[$i] must not be blank") unless $vtests->[$i] =~ /\S/;
+        }
+        if ($has_trellis && $tier ne "small-direct") {
+          fail2("Trellis task calibration requires non-empty taskDir") unless length($tdir);
+          fail2("Trellis task calibration requires non-empty planCommitSha") unless length($psha);
+          my ($rc_anc) = $run_git_raw->($wt, "merge-base", "--is-ancestor", $psha, $head_sha);
+          fail2("planCommitSha ($psha) is not an ancestor of HEAD ($head_sha)") if $rc_anc != 0;
+        } elsif (!$has_trellis && $tier ne "small-direct") {
+          fail2("non-Trellis task calibration requires planDocRef or planCommitSha")
+            unless length($pdoc) || length($psha);
+          if (length($psha)) {
+            my ($rc_anc) = $run_git_raw->($wt, "merge-base", "--is-ancestor", $psha, $head_sha);
+            fail2("planCommitSha ($psha) is not an ancestor of HEAD ($head_sha)") if $rc_anc != 0;
+          }
+        }
+        if ($tier eq "tdd") {
+          my $csha = $ms->{contractSha}[1];
+          fail2("TDD calibration requires non-empty mergeState.contractSha") unless length($csha);
+          my ($rc_c) = $run_git_raw->($wt, "merge-base", "--is-ancestor", $csha, $head_sha);
+          fail2("TDD mergeState.contractSha ($csha) is not a valid ancestor commit of HEAD ($head_sha)") if $rc_c != 0;
+          fail2("TDD calibration requires non-empty mergeState.lastRedInputTree") unless length($ms->{lastRedInputTree}[1]);
+          my $rpaths = $req_str_arr->($ms->{lastRedInputPaths}, "mergeState.lastRedInputPaths");
+          fail2("TDD calibration requires non-empty mergeState.lastRedInputPaths") unless @$rpaths > 0;
+          fail2("TDD calibration requires non-blank redToGreenEvidence") unless $r2g =~ /\S/;
+          my @raw_rp = map { Encode::encode("UTF-8", $_) } @$rpaths;
+          my ($live_tree) = $compute_red_tree_bytes->($wt, $head_sha, \@raw_rp);
+          fail2("mergeState.lastRedInputTree does not match current HEAD (run Step 5.2 replay before calibration)")
+            if $live_tree ne $ms->{lastRedInputTree}[1];
+        }
+      }
+
+      my $pc = $ast->[1]{planCalibration}[1];
+      $pc->{status}             = $S->($st);
+      $pc->{taskDir}            = $S->($tdir);
+      $pc->{planDocRef}         = $S->($pdoc);
+      $pc->{planCommitSha}      = $S->($psha);
+      $pc->{implementedSha}     = $S->($isha);
+      $pc->{calibratedAt}       = $S->($now);
+      $pc->{changedFiles}       = exists $ch->{changedFiles}    ? $ch->{changedFiles}    : $A->([]);
+      $pc->{keyContracts}       = exists $ch->{keyContracts}    ? $ch->{keyContracts}    : $A->([]);
+      $pc->{testCommand}        = exists $ch->{testCommand}     ? $ch->{testCommand}     : $tm->{testCommand};
+      $pc->{expectedTestIds}    = exists $ch->{expectedTestIds} ? $ch->{expectedTestIds} : $tm->{expectedTestIds};
+      $pc->{verifiedTests}      = exists $ch->{verifiedTests}   ? $ch->{verifiedTests}   : $A->([]);
+      $pc->{redToGreenEvidence} = $S->($r2g);
+      $pc->{alignmentSummary}   = $S->($summary);
+      $pc->{minorAdjustments}   = exists $ch->{minorAdjustments} ? $ch->{minorAdjustments} : $A->([]);
+      $pc->{crFocusNotes}       = exists $ch->{crFocusNotes}     ? $ch->{crFocusNotes}     : $A->([]);
+      if ($st eq "passed" || $st eq "passed-with-notes") {
+        $ast->[1]{stage} = $S->("stage2-calibrated");
+        $ast->[1]{mergeState}[1]{lastVerifiedStage} = $S->("calibrated");
+      }
+      $ast->[1]{updatedAt} = $S->($now);
+      $validate_state_ast->($ast);
+      $commit_ast_atomically->($st_file, $ast);
+      print "CALIBRATION_STATUS=$st\nIMPLEMENTED_SHA=$isha\nSTAGE=$ast->[1]{stage}[1]\n";
+      exit 0;
+    }
+
+    if ($op eq "show") {
+      my ($st_file, $section, $summary, $wt_raw, $branch_raw, $allow_bm) = @ARGV;
+      my ($wt, $branch) = ($dec_utf8->($wt_raw), $dec_utf8->($branch_raw));
+      my $ast = $read_typed_file->($st_file, "state");
+      $validate_state_ast->($ast);
+      $check_identity->($ast, $wt, $branch, $allow_bm);
+      my $plain = $ast_to_plain->($ast);
+      if ($summary eq "1") {
+        my $ow = $plain->{ownership};
+        my $active_del = scalar(grep { $_->{terminalState} eq "active" } @{$ow->{allDelegates}});
+        my $wt_del     = scalar(grep { $_->{hasWorktree} } @{$ow->{allDelegates}});
+        out_line("STATE_EXISTS=1");
+        out_line("TASK_BRANCH=$plain->{taskBranch}");
+        out_line("STAGE=$plain->{stage}");
+        out_line("TARGET_BRANCH=$plain->{taskMeta}{targetBranch}");
+        out_line("BASE_REF=$plain->{taskMeta}{baseRef}");
+        out_line("EXPECTED_BASE_SHA=$plain->{taskMeta}{expectedBaseSha}");
+        out_line("PLAN_COMMIT_SHA=$plain->{taskMeta}{planCommitSha}");
+        out_line("TASK_DIR=$plain->{taskMeta}{taskDir}");
+        out_line("PLAN_DOC_REF=$plain->{taskMeta}{planDocRef}");
+        out_line("WORKFLOW_TIER=$plain->{taskMeta}{workflowTier}");
+        out_line("IMPLEMENTATION_AUTHORIZED=" . ($plain->{taskMeta}{implementationAuthorized} ? 1 : 0));
+        out_line("PUBLISH_AUTHORIZED=" . ($plain->{taskMeta}{publishAuthorized} ? 1 : 0));
+        out_line("CONTRACT_SHA=$plain->{mergeState}{contractSha}");
+        out_line("POST_RED_HEAD=$plain->{mergeState}{postRedHead}");
+        out_line("POST_RED_HEAD_STATUS=$plain->{mergeState}{postRedHeadStatus}");
+        out_line("POST_BLUE_HEAD=$plain->{mergeState}{postBlueHead}");
+        out_line("POST_BLUE_HEAD_STATUS=$plain->{mergeState}{postBlueHeadStatus}");
+        out_line("LAST_VERIFIED_STAGE=$plain->{mergeState}{lastVerifiedStage}");
+        out_line("LAST_RED_INPUT_TREE=$plain->{mergeState}{lastRedInputTree}");
+        out_line("HAS_ACTIVE_MERGE_INTENT=" . (defined($plain->{mergeState}{activeMergeIntent}) ? 1 : 0));
+        out_line("CALIBRATION_STATUS=$plain->{planCalibration}{status}");
+        out_line("IMPLEMENTED_SHA=$plain->{planCalibration}{implementedSha}");
+        out_line("DELEGATE_COUNT=" . scalar(@{$ow->{allDelegates}}));
+        out_line("ACTIVE_DELEGATE_COUNT=$active_del");
+        out_line("WORKTREE_DELEGATE_COUNT=$wt_del");
+        out_line("REPLAY_SLOT_COUNT=" . scalar(@{$ow->{replaySlots}}));
+        out_line("SIMULATOR_COUNT=" . scalar(@{$ow->{simulators}}));
+        out_line("BUILD_OUTPUT_COUNT=" . scalar(@{$ow->{buildOutputs}}));
+        exit 0;
+      }
+      if (length $section) {
+        fail2("unknown section '\''$section'\''") unless exists $plain->{$section};
+        print STDOUT $J->encode($plain->{$section});
+      } else {
+        print STDOUT $J->encode($plain);
+      }
+      exit 0;
+    }
+
+    # Single-snapshot, locked, pinned-HEAD check-stage-ready (zero split-read race!)
+    if ($op eq "check-ready") {
+      my ($st_file, $for_stage, $wt_raw, $branch_raw) = @ARGV;
+      my ($wt_u, $branch) = ($dec_utf8->($wt_raw), $dec_utf8->($branch_raw));
+      my $wt = $wt_raw;
+      my $ast = $read_typed_file->($st_file, "state");
+      $validate_state_ast->($ast);
+      $check_identity->($ast, $wt_u, $branch, 0);
+      my $plain = $ast_to_plain->($ast);
+
+      my ($rc_h, $head_sha) = $run_git_raw->($wt, "rev-parse", "--verify", "HEAD");
+      $head_sha =~ s/\s+//g;
+      fail2("cannot resolve HEAD") if $rc_h != 0 || $head_sha !~ /\A[0-9a-f]{40,64}\z/;
+      my ($rc_st, $porc) = $run_git_raw->($wt, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none");
+      fail2("git status failed") if $rc_st != 0;
+      my $tree_clean = length($porc) ? 0 : 1;
+
+      my @errs;
+      my $tm = $plain->{taskMeta};
+      my $ms = $plain->{mergeState};
+      my $pc = $plain->{planCalibration};
+      my $ow = $plain->{ownership};
+      my $active_del = scalar(grep { $_->{terminalState} eq "active" } @{$ow->{allDelegates}});
+      my $has_ami    = defined($ms->{activeMergeIntent}) ? 1 : 0;
+      my $replay_needed = 0;
+
+      my $check_stage2_prereqs = sub {
+        push @errs, "implementationAuthorized is false" unless $tm->{implementationAuthorized};
+        push @errs, "modelConfig.HOST is missing" unless ref($tm->{modelConfig}{HOST}) eq "HASH" && scalar(keys %{$tm->{modelConfig}{HOST}}) > 0;
+        if ($tm->{hasTrellis} && $tm->{workflowTier} ne "small-direct") {
+          push @errs, "taskMeta.taskDir is empty" unless length($tm->{taskDir});
+          if (!length($tm->{planCommitSha})) {
+            push @errs, "taskMeta.planCommitSha is empty";
+          } else {
+            my ($rc_a) = $run_git_raw->($wt, "merge-base", "--is-ancestor", $tm->{planCommitSha}, $head_sha);
+            push @errs, "taskMeta.planCommitSha ($tm->{planCommitSha}) is not an ancestor of HEAD ($head_sha)" if $rc_a != 0;
+          }
+        } elsif (!$tm->{hasTrellis} && $tm->{workflowTier} ne "small-direct") {
+          push @errs, "taskMeta.planDocRef or planCommitSha is required for non-Trellis tasks"
+            unless length($tm->{planDocRef}) || length($tm->{planCommitSha});
+          if (length($tm->{planCommitSha})) {
+            my ($rc_a) = $run_git_raw->($wt, "merge-base", "--is-ancestor", $tm->{planCommitSha}, $head_sha);
+            push @errs, "taskMeta.planCommitSha ($tm->{planCommitSha}) is not an ancestor of HEAD ($head_sha)" if $rc_a != 0;
+          }
+        }
+      };
+
+      if ($for_stage eq "stage2") {
+        push @errs, "working tree is not clean" unless $tree_clean;
+        $check_stage2_prereqs->();
+      } elsif ($for_stage eq "stage3") {
+        push @errs, "working tree is not clean" unless $tree_clean;
+        push @errs, "stage '\''$plain->{stage}'\'' is not eligible for stage3 (must be stage2-calibrated, stage3-cr-pr, or completed)"
+          unless $plain->{stage} eq "stage2-calibrated" || $plain->{stage} eq "stage3-cr-pr" || $plain->{stage} eq "completed";
+        $check_stage2_prereqs->();
+        push @errs, "activeMergeIntent is still open" if $has_ami;
+        push @errs, "active non-terminal delegates remain ($active_del)" if $active_del > 0;
+        my $cst = $pc->{status};
+        push @errs, "planCalibration.status is '\''$cst'\'' (must be passed or passed-with-notes)"
+          unless $cst eq "passed" || $cst eq "passed-with-notes";
+        push @errs, "planCalibration.implementedSha ($pc->{implementedSha}) != current HEAD ($head_sha)"
+          unless length($pc->{implementedSha}) && $pc->{implementedSha} eq $head_sha;
+        push @errs, "planCalibration.taskDir ($pc->{taskDir}) != taskMeta.taskDir ($tm->{taskDir})"
+          if $pc->{taskDir} ne $tm->{taskDir};
+        push @errs, "planCalibration.planDocRef ($pc->{planDocRef}) != taskMeta.planDocRef ($tm->{planDocRef})"
+          if $pc->{planDocRef} ne $tm->{planDocRef};
+        push @errs, "planCalibration.planCommitSha ($pc->{planCommitSha}) != taskMeta.planCommitSha ($tm->{planCommitSha})"
+          if $pc->{planCommitSha} ne $tm->{planCommitSha};
+        my @nonblank_vt = grep { /\S/ } @{$pc->{verifiedTests}};
+        push @errs, "planCalibration.verifiedTests has no non-blank entries" unless @nonblank_vt > 0;
+        if ($tm->{workflowTier} eq "tdd") {
+          if (!length($ms->{contractSha})) {
+            push @errs, "TDD stage3 requires non-empty mergeState.contractSha";
+          } else {
+            my ($rc_c) = $run_git_raw->($wt, "merge-base", "--is-ancestor", $ms->{contractSha}, $head_sha);
+            push @errs, "TDD mergeState.contractSha ($ms->{contractSha}) is not a valid ancestor commit of HEAD ($head_sha)" if $rc_c != 0;
+          }
+          push @errs, "TDD stage3 requires non-blank planCalibration.redToGreenEvidence" unless $pc->{redToGreenEvidence} =~ /\S/;
+          my @rpaths = @{$ms->{lastRedInputPaths}};
+          if (!@rpaths || !length($ms->{lastRedInputTree})) {
+            $replay_needed = 1;
+            push @errs, "TDD stage3 requires mergeState.lastRedInputPaths and lastRedInputTree";
+          } else {
+            my @raw_rp = map { Encode::encode("UTF-8", $_) } @rpaths;
+            my ($live_tree) = $compute_red_tree_bytes->($wt, $head_sha, \@raw_rp);
+            if ($live_tree ne $ms->{lastRedInputTree}) {
+              $replay_needed = 1;
+              push @errs, "lastRedInputTree mismatch against HEAD (Step 5.2 contract-stub replay required before Stage 3)";
+            }
+          }
+        }
+      } elsif ($for_stage eq "cleanup") {
+        push @errs, "activeMergeIntent is still open" if $has_ami;
+        push @errs, "active non-terminal delegates remain ($active_del)" if $active_del > 0;
+      } else {
+        fail2("unknown --for stage '\''$for_stage'\''");
+      }
+
+      my $ready = @errs ? 0 : 1;
+      out_line("READY=$ready");
+      out_line("FOR=$for_stage");
+      out_line("STATE_EXISTS=1");
+      out_line("STAGE=$plain->{stage}");
+      out_line("HEAD=$head_sha");
+      out_line("REPLAY_NEEDED=$replay_needed") if $for_stage eq "stage3";
+      out_line("DELEGATE_COUNT=" . scalar(@{$ow->{allDelegates}}));
+      out_line("ACTIVE_DELEGATE_COUNT=$active_del");
+      out_line("REPLAY_SLOT_COUNT=" . scalar(@{$ow->{replaySlots}}));
+      out_line("SIMULATOR_COUNT=" . scalar(@{$ow->{simulators}}));
+      out_line("BUILD_OUTPUT_COUNT=" . scalar(@{$ow->{buildOutputs}}));
+      out_line("POST_RED_HEAD=$ms->{postRedHead}");
+      out_line("POST_RED_HEAD_STATUS=$ms->{postRedHeadStatus}");
+      out_line("POST_BLUE_HEAD=$ms->{postBlueHead}");
+      out_line("POST_BLUE_HEAD_STATUS=$ms->{postBlueHeadStatus}");
+      out_line("REASON=$_") for @errs;
+      exit($ready ? 0 : 1);
+    }
+
+    if ($op eq "check-reset") {
+      my ($st_file, $wt_raw, $branch_raw, $force) = @ARGV;
+      my ($wt, $branch) = ($dec_utf8->($wt_raw), $dec_utf8->($branch_raw));
+      my $ast = $read_typed_file->($st_file, "state");
+      $validate_state_ast->($ast);
+      $check_identity->($ast, $wt, $branch, $force eq "1" ? 1 : 0);
+      if ($force ne "1") {
+        fail2("refusing reset while activeMergeIntent is open (pass --force to override)")
+          if $ast->[1]{mergeState}[1]{activeMergeIntent}[0] ne "null";
+        my $active_del = scalar(grep { $_->[1]{terminalState}[1] eq "active" } @{$ast->[1]{ownership}[1]{allDelegates}[1]});
+        fail2("refusing reset while $active_del active delegate(s) remain (pass --force to override)")
+          if $active_del > 0;
+      }
+      exit 0;
+    }
+
+    fail2("unknown internal op $op");
+  ' -- "$@"
+}
+
+cmd_path() {
+  resolve_paths
+  printf 'STATE_FILE=%s\nEXISTS=%s\nWORKTREE_ROOT=%s\nTASK_BRANCH=%s\n' \
+    "$STATE_FILE" "$([ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ] && echo 1 || echo 0)" "$WORKTREE_ROOT" "$BRANCH"
+}
+
+cmd_show() {
+  resolve_paths
+  section=""; summary=0; allow_bm=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --section) [ $# -ge 2 ] || die "show: --section requires a value"; section="$2"; shift 2 ;;
+      --summary) summary=1; shift ;;
+      --allow-branch-mismatch) allow_bm=1; shift ;;
+      *) die "show: unknown arg $1" ;;
+    esac
+  done
+  check_target_safe "$STATE_FILE"
+  if [ ! -f "$STATE_FILE" ]; then
+    if [ "$summary" -eq 1 ]; then
+      printf 'STATE_EXISTS=0\nSTATE_FILE=%s\n' "$STATE_FILE"
+      return 0
+    fi
+    die "state file does not exist: $STATE_FILE"
+  fi
+  run_state_perl show "$STATE_FILE" "$section" "$summary" "$WORKTREE_ROOT" "$BRANCH" "$allow_bm"
+}
+
+cmd_init() {
+  resolve_paths; require_attached_branch
+  infile=""; force=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --file) [ $# -ge 2 ] || die "init: --file requires a path"; infile="$2"; shift 2 ;;
+      --force) force=1; shift ;;
+      *) die "init: unknown arg $1" ;;
+    esac
+  done
+  check_target_safe "$STATE_FILE"
+  if [ -f "$STATE_FILE" ] && [ "$force" -ne 1 ]; then
+    die "state file already exists ($STATE_FILE) — use 'patch' or pass --force"
+  fi
+  in_tmp=$(mktemp "${TMPDIR:-/tmp}/t3wf-in.XXXXXX") || die "cannot create temp file"
+  if [ -n "$infile" ]; then
+    read_json_input_to_file "$infile" "" "$in_tmp"
+  elif [ ! -t 0 ]; then
+    cat > "$in_tmp" || { rm -f "$in_tmp"; die "cannot read stdin"; }
+  else
+    : > "$in_tmp"
+  fi
+  run_state_perl init "$in_tmp" "$STATE_FILE" "$WORKTREE_ROOT" "$GIT_COMMON_DIR" "$BRANCH" "$(now_utc)"
+  rc=$?
+  rm -f "$in_tmp"
+  [ "$rc" -eq 0 ] || exit "$rc"
+  printf 'INITIALIZED=%s\nTASK_BRANCH=%s\n' "$STATE_FILE" "$BRANCH"
+}
+
+cmd_patch() {
+  resolve_paths; require_attached_branch
+  infile=""; inline=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --file) [ $# -ge 2 ] || die "patch: --file requires a path"; infile="$2"; shift 2 ;;
+      --json) [ $# -ge 2 ] || die "patch: --json requires a JSON string"; inline="$2"; shift 2 ;;
+      *) die "patch: unknown arg $1" ;;
+    esac
+  done
+  check_target_safe "$STATE_FILE"
+  [ -f "$STATE_FILE" ] || die "patch: state file missing ($STATE_FILE) — run init first"
+  in_tmp=$(mktemp "${TMPDIR:-/tmp}/t3wf-patch.XXXXXX") || die "cannot create temp file"
+  read_json_input_to_file "$infile" "$inline" "$in_tmp"
+  run_state_perl patch "$STATE_FILE" "$in_tmp" "$WORKTREE_ROOT" "$BRANCH" "$(now_utc)"
+  rc=$?
+  rm -f "$in_tmp"
+  [ "$rc" -eq 0 ] || exit "$rc"
+  printf 'PATCHED=%s\n' "$STATE_FILE"
+}
+
+cmd_upsert() {
+  op="$1"; shift
+  resolve_paths; require_attached_branch
+  infile=""; inline=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --file) [ $# -ge 2 ] || die "$op: --file requires a path"; infile="$2"; shift 2 ;;
+      --json) [ $# -ge 2 ] || die "$op: --json requires a JSON string"; inline="$2"; shift 2 ;;
+      *) die "$op: unknown arg $1" ;;
+    esac
+  done
+  check_target_safe "$STATE_FILE"
+  [ -f "$STATE_FILE" ] || die "$op: state file missing ($STATE_FILE) — run init first"
+  in_tmp=$(mktemp "${TMPDIR:-/tmp}/t3wf-up.XXXXXX") || die "cannot create temp file"
+  read_json_input_to_file "$infile" "$inline" "$in_tmp"
+  run_state_perl "$op" "$STATE_FILE" "$in_tmp" "$WORKTREE_ROOT" "$BRANCH" "$(now_utc)"
+  rc=$?
+  rm -f "$in_tmp"
+  return "$rc"
+}
+
+cmd_compute_red_tree() {
+  resolve_paths
+  pcsv=""; pfile=""; pnull=""; rev="HEAD"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --paths) [ $# -ge 2 ] || die "compute-red-tree: --paths requires comma-separated paths"; pcsv="$2"; shift 2 ;;
+      --paths-file) [ $# -ge 2 ] || die "compute-red-tree: --paths-file requires a file"; pfile="$2"; shift 2 ;;
+      --paths-null-file) [ $# -ge 2 ] || die "compute-red-tree: --paths-null-file requires a file"; pnull="$2"; shift 2 ;;
+      --rev) [ $# -ge 2 ] || die "compute-red-tree: --rev requires a git revision"; rev="$2"; shift 2 ;;
+      *) die "compute-red-tree: unknown arg $1" ;;
+    esac
+  done
+  cnt=0
+  [ -n "$pcsv" ] && cnt=$((cnt + 1))
+  [ -n "$pfile" ] && cnt=$((cnt + 1))
+  [ -n "$pnull" ] && cnt=$((cnt + 1))
+  [ "$cnt" -eq 1 ] || die "compute-red-tree: pass exactly one of --paths, --paths-file, or --paths-null-file"
+  rev_sha=$(git rev-parse --verify --quiet "${rev}^{commit}") || die "compute-red-tree: --rev '$rev' does not resolve"
+  if [ -n "$pnull" ]; then
+    run_state_perl compute-red-tree "$WORKTREE_ROOT" "$rev_sha" "null-file" "$pnull"
+  elif [ -n "$pfile" ]; then
+    run_state_perl compute-red-tree "$WORKTREE_ROOT" "$rev_sha" "line-file" "$pfile"
+  else
+    run_state_perl compute-red-tree "$WORKTREE_ROOT" "$rev_sha" "csv" "$pcsv"
+  fi
+}
+
+cmd_record_calibration() {
+  resolve_paths; require_attached_branch
+  infile=""; inline=""; allow_dirty=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --file) [ $# -ge 2 ] || die "record-calibration: --file requires a path"; infile="$2"; shift 2 ;;
+      --json) [ $# -ge 2 ] || die "record-calibration: --json requires a JSON string"; inline="$2"; shift 2 ;;
+      --allow-dirty) allow_dirty=1; shift ;;
+      *) die "record-calibration: unknown arg $1" ;;
+    esac
+  done
+  check_target_safe "$STATE_FILE"
+  [ -f "$STATE_FILE" ] || die "record-calibration: state file missing ($STATE_FILE) — run init first"
+  if [ "$allow_dirty" -ne 1 ]; then
+    porc=$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none 2>/dev/null) || die "record-calibration: git status failed"
+    [ -z "$porc" ] || die "record-calibration: working tree must be clean before recording calibration (commit first or pass --allow-dirty)"
+  fi
+  head_sha=$(git rev-parse HEAD) || die "record-calibration: cannot resolve HEAD"
+  in_tmp=$(mktemp "${TMPDIR:-/tmp}/t3wf-cal.XXXXXX") || die "cannot create temp file"
+  read_json_input_to_file "$infile" "$inline" "$in_tmp"
+  run_state_perl record-calibration "$STATE_FILE" "$in_tmp" "$WORKTREE_ROOT" "$BRANCH" "$head_sha" "$(now_utc)"
+  rc=$?
+  rm -f "$in_tmp"
+  return "$rc"
+}
+
+cmd_check_stage_ready() {
+  resolve_paths
+  for_stage=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --for) [ $# -ge 2 ] || die "check-stage-ready: --for requires stage2|stage3|cleanup"; for_stage="$2"; shift 2 ;;
+      *) die "check-stage-ready: unknown arg $1" ;;
+    esac
+  done
+  case "$for_stage" in stage2|stage3|cleanup) ;; *) die "check-stage-ready: --for must be stage2|stage3|cleanup" ;; esac
+  if [ "${T3_WF_UNINIT_FAST_PATH:-0}" = "1" ]; then
+    printf 'READY=0\nFOR=%s\nSTATE_EXISTS=0\nREASON=state file missing (%s)\n' "$for_stage" "$STATE_FILE"
+    return 1
+  fi
+  check_target_safe "$STATE_FILE"
+  if [ ! -f "$STATE_FILE" ]; then
+    printf 'READY=0\nFOR=%s\nSTATE_EXISTS=0\nREASON=state file missing (%s)\n' "$for_stage" "$STATE_FILE"
+    return 1
+  fi
+  run_state_perl check-ready "$STATE_FILE" "$for_stage" "$WORKTREE_ROOT" "$BRANCH"
+}
+
+cmd_reset() {
+  resolve_paths
+  confirm=0; force=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --confirm) confirm=1; shift ;;
+      --force) force=1; shift ;;
+      *) die "reset: unknown arg $1" ;;
+    esac
+  done
+  [ "$confirm" -eq 1 ] || die "reset: --confirm is required"
+  check_target_safe "$STATE_FILE"
+  if [ ! -f "$STATE_FILE" ]; then
+    printf 'NOTHING_TO_RESET=1\n'
+    return 0
+  fi
+  run_state_perl check-reset "$STATE_FILE" "$WORKTREE_ROOT" "$BRANCH" "$force" || exit 2
+  dest="${STATE_FILE}.archived-$(date -u +%Y%m%dT%H%M%SZ)"
+  mv "$STATE_FILE" "$dest" || die "reset: failed archiving $STATE_FILE"
+  printf 'ARCHIVED=%s\n' "$dest"
+}
+
+sub="${1:-}"
+case "$sub" in
+  init|patch|upsert-delegate|upsert-replay|upsert-simulator|upsert-build-output|record-calibration|reset)
+    [ -n "${T3_WF_LOCK_HELD:-}" ] || with_state_lock "$@" ;;
+  check-stage-ready)
+    if [ -z "${T3_WF_LOCK_HELD:-}" ]; then
+      resolve_paths
+      if [ -e "$LOCK_FILE" ] || [ -L "$LOCK_FILE" ] || [ -e "$STATE_FILE" ] || [ -L "$STATE_FILE" ]; then
+        with_state_lock "$@"
+      else
+        T3_WF_UNINIT_FAST_PATH=1
+      fi
+    fi ;;
+esac
+[ $# -gt 0 ] && shift
+case "$sub" in
+  path)                cmd_path "$@" ;;
+  show)                cmd_show "$@" ;;
+  init)                cmd_init "$@" ;;
+  patch)               cmd_patch "$@" ;;
+  upsert-delegate)     cmd_upsert upsert-delegate "$@" ;;
+  upsert-replay)       cmd_upsert upsert-replay "$@" ;;
+  upsert-simulator)    cmd_upsert upsert-simulator "$@" ;;
+  upsert-build-output) cmd_upsert upsert-build-output "$@" ;;
+  compute-red-tree)    cmd_compute_red_tree "$@" ;;
+  record-calibration)  cmd_record_calibration "$@" ;;
+  check-stage-ready)   cmd_check_stage_ready "$@" ;;
+  reset)               cmd_reset "$@" ;;
+  ''|-h|--help|help)   sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *)                   die "unknown subcommand '$sub' (try --help)" ;;
+esac

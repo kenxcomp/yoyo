@@ -11,6 +11,23 @@ Execute the **Task Wrap-Up Protocol (任务收尾协议)** once — as the **sol
 
 > **Never auto-run immediately after PR creation**: keeping warm `DerivedData`, session simulators, and worktrees intact until manual testing passes avoids expensive rebuilds when bugs are found during manual testing. Applies to PR-published, local-only, and `publish-held` modes once wrap-up is explicitly requested. Always save any Step 5.2 replay evidence into the task report BEFORE removing replay helpers; when triggered by a coordinator before `settle`, report the Step 5 receipt back via `t3_thread_send(..., mode: "queue")` so the coordinator can safely `t3_thread_organize(action: "settle")` this thread.
 
+## Step 0 — Restore Authoritative Ownership Manifest (`t3-workflow-state.sh`)
+
+Because long tasks may have crossed 1–2 same-thread `freshContext: true` transitions (Stage 1 → Stage 2 → Stage 3), **never assume conversation history alone holds the complete manifest**:
+
+1. Resolve `WORKFLOW_STATE` from this `SKILL.md`'s real path (`../../scripts/t3-workflow-state.sh`), and inspect the worktree-private state file at `$(git rev-parse --git-dir)/t3-workflow-state.json`:
+   ```bash
+   bash "$WORKFLOW_STATE" check-stage-ready --for cleanup
+   bash "$WORKFLOW_STATE" show
+   ```
+2. **When `STATE_EXISTS=1`**:
+   - Treat `ownership.allDelegates[]`, `ownership.replaySlots[]`, `ownership.simulators[]`, `ownership.buildOutputs[]`, and `mergeState` (`postRedHead`/`postRedHeadStatus`, `postBlueHead`/`postBlueHeadStatus`, `activeMergeIntent`) from `t3-workflow-state.json` as the **authoritative manifest** (merging any newer in-thread items recorded after the last write).
+   - **Fail-closed gate**: if `check-stage-ready --for cleanup` returns `READY=0` (e.g. `activeMergeIntent` is non-null, any delegate has `terminalState == "active"`, or branch/worktree mismatches), **STOP immediately** — resolve/verify terminal state first and never delete anything while `READY=0`.
+3. **When `STATE_EXISTS=0`** (e.g. standalone or small direct task that never initialized `t3-workflow-state.json`):
+   - Fall back strictly to items explicitly verifiable from this thread's own records; **never** bulk-scan unknown worktrees, branches, simulators, or `DerivedData`.
+
+---
+
 ## Strict Safety Preconditions (Fail-Closed)
 
 Before deleting ANY file, worktree, or branch, verify ALL four preconditions:
@@ -108,22 +125,24 @@ Only evaluate temporary branches recorded in THIS task's ownership manifest (aft
 
 Run BEFORE the final `df -h .` check so reclaimed disk space is reflected accurately.
 
-### 4a. Simulators (`SIMULATORS[]`)
-Never shut down, erase, or delete any simulator not explicitly recorded in THIS session's `SIMULATORS[]`, and never touch a simulator while any other session, T3 thread, or runner is using it.
+### 4a. Simulators (`SIMULATORS[]`, strictly host-bound by `(hostId, udid)`)
+Never shut down, erase, or delete any simulator not explicitly recorded in THIS session's `SIMULATORS[]`, and never touch a simulator while any other session, T3 thread, or runner is using it. **Every check and every shutdown/delete action MUST stay bound to the recorded `hostId`** (`"local"` for this machine; explicit remote `hostId` for SSH/remote hosts) — **NEVER run local `xcrun simctl shutdown/delete "$UDID"` for an entry whose `hostId != "local"`** (a colliding UDID on this machine could belong to a different local device!).
 
-1. **Check exclusivity before shutting down or deleting any recorded `<UDID>`**:
-   - Confirm no delegate in `ALL_DELEGATES[]` or local `xcodebuild` / test-runner process owned by this task is still active.
-   - Check `device_list` (for T3 Device-panel attachments), active processes (`ps`), and any repo simulator lock (e.g. non-blocking probe on `/tmp/kenotex-apple-tests-<uid>.sim-<UDID>.lock` — **NEVER delete lock files in `/tmp`**).
-   - If another session/runner holds the lock or uses `<UDID>`, or exclusivity cannot be proven:
+1. **Check exclusivity on the recorded `hostId` before shutting down or deleting any `(hostId, udid)`**:
+   - Confirm no delegate in `ALL_DELEGATES[]` or test-runner process owned by this task is still active.
+   - Check `device_list(hostId: "<hostId>")` (for T3 Device-panel attachments), active processes (`ps` on `"local"`), and any repo simulator lock (e.g. non-blocking probe on `/tmp/kenotex-apple-tests-<uid>.sim-<UDID>.lock` on `"local"` — **NEVER delete lock files in `/tmp`**).
+   - If another session/runner holds the lock or uses `(hostId, udid)`, or exclusivity on that exact host cannot be proven:
      - If attached to THIS thread's Device panel, detach safely without power-off: `device_close(deviceId: "<UDID>", hostId: "<hostId>", shutdown: false)`.
-     - Otherwise leave untouched and report `retained (in-use or exclusivity unverified)`.
-2. **When exclusive to this session**:
+     - Otherwise leave untouched and report `retained (in-use or exclusivity unverified on <hostId>)`.
+2. **When exclusive to this session on the recorded `hostId`**:
    - **Pre-existing simulator (`origin: "pre-existing"`)**: **NEVER `xcrun simctl delete` or `erase`**.
      - If opened via T3 Device tools: close & shut down via `device_close(deviceId: "<UDID>", hostId: "<hostId>", shutdown: true)`.
-     - If booted solely by a test runner without T3 Device tools: shut down cleanly (`xcrun simctl shutdown "<UDID>"`), never delete.
+     - If `hostId == "local"` and booted solely by a local test runner without T3 Device tools: shut down cleanly (`xcrun simctl shutdown "<UDID>"`), never delete.
+     - If `hostId != "local"` and not opened via T3 Device tools: do NOT run local `xcrun simctl`; retain and report unless explicitly executed on that exact remote host.
    - **Session-created ephemeral simulator (`origin: "session-created"`, e.g. created via `xcrun simctl create` for this session's test run)**:
      - If opened in this thread's Device panel: call `device_close(deviceId: "<UDID>", hostId: "<hostId>", shutdown: true)` first.
-     - Otherwise shut down (`xcrun simctl shutdown "<UDID>"`, ignoring already-shutdown), then delete ONLY this session-created device (`xcrun simctl delete "<UDID>"`).
+     - If `hostId == "local"`: shut down (`xcrun simctl shutdown "<UDID>"`, ignoring already-shutdown), then delete ONLY this session-created local device (`xcrun simctl delete "<UDID>"`).
+     - If `hostId != "local"`: **NEVER run local `xcrun simctl shutdown/delete`** — retain and report unless explicitly routed to that exact remote host.
 
 ### 4b. Session-Owned `DerivedData` & Build/Test Output Roots (`BUILD_OUTPUTS[]`)
 Each Apple platform build leaves ~5–9 GB of `DerivedData`. Clean ONLY paths explicitly recorded in `BUILD_OUTPUTS[]` as created exclusively by this task:
@@ -146,7 +165,7 @@ git status --short --branch
 df -h .
 ```
 
-Also verify via `git worktree list --porcelain` that none of this task's removed child worktrees remain registered.
+Also verify via `git worktree list --porcelain` that none of this task's removed child worktrees remain registered. If `t3-workflow-state.json` exists, update cleaned item dispositions and patch `stage: "cleaned-up"` via `bash "$WORKFLOW_STATE" patch` (the file lives inside Git metadata outside the working tree, so `git status` remains clean while preserving post-cleanup audit history).
 
 Report concisely to the user (or include in the completion message sent to the coordinator):
 1. **Workspace cleanliness**: exact `git status --short --branch` output, active branch, and `FINAL_SHA`.

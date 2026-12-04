@@ -287,6 +287,7 @@ sub init_fresh_state {
   return {
     pipeline              => 't3-tri-plan',
     schema_version        => 2,
+    baseline_version      => 2,
     generation            => 1,
     owner_generation      => 1,
     last_tx_id            => '',
@@ -1796,7 +1797,18 @@ sub cmd_prepare_review {
     my $eff_prd      = $st->{effective_prd_sha256};
     die_err("prd.md changed without commit-phase0") unless sha256_file("$real_task/prd.md") eq $eff_prd;
 
-    my ($non_prd_sha, $non_prd_payload, $rules) = compute_non_prd_baseline($repo, $real_task, $trel, $st);
+    my $rev_cur = (ref($st->{review}) eq 'HASH') ? $st->{review} : {};
+    if (($st->{baseline_version} // 1) == 1 &&
+        ($rev_cur->{clean_streak} // 0) == 0 &&
+        !defined($rev_cur->{converged_at_round}) &&
+        !defined($rev_cur->{user_decision}) &&
+        ref($st->{phases}{'5'}) ne 'HASH' &&
+        ref($st->{phases}{'6'}) ne 'HASH') {
+      $st->{baseline_version} = 2;
+    }
+    my $bv = $st->{baseline_version} // 1;
+
+    my ($non_prd_sha, $non_prd_payload, $rules) = compute_non_prd_baseline($repo, $real_task, $trel, $st, $bv);
     my $baseline_sha = compute_review_baseline($eff_prd, $non_prd_sha);
 
     my $round_num = scalar(@{$st->{review}{rounds} || []}) + 1;
@@ -1910,6 +1922,7 @@ sub cmd_prepare_review {
       round_input_manifest_sha256  => $input_man_sha,
       round_input_sha256           => $round_input_sha,
       effective_prd_sha256         => $eff_prd,
+      baseline_version             => $bv,
       non_prd_baseline_sha256      => $non_prd_sha,
       review_baseline_sha256       => $baseline_sha,
       pre_ledger_sha256            => $ledger_sha,
@@ -3659,7 +3672,8 @@ sub cmd_finish_review_round {
           push @$drifts, "$label modified mid-round ($rel: $want -> $got)" if $got ne $want;
         }
       }
-      my ($live_non_prd) = compute_non_prd_baseline($repo, $real_task, $trel, $st);
+      my $run_bv = defined($run->{baseline_version}) ? int($run->{baseline_version}) : ($st->{baseline_version} // 1);
+      my ($live_non_prd) = compute_non_prd_baseline($repo, $real_task, $trel, $st, $run_bv);
       my $live_baseline  = compute_review_baseline($live_prd_sha, $live_non_prd);
       push @$drifts, "review_baseline_sha256 drifted mid-round ($run->{review_baseline_sha256} -> $live_baseline)"
         if $live_baseline ne $run->{review_baseline_sha256};
@@ -4396,6 +4410,102 @@ sub _evaluate_freshness {
   return { ok => 1, next_stage => ($p6_st eq 'activated' ? 'done' : 'phase6_ready'), reasons => [], live_baseline => $live_baseline, phase6_state => $p6_st };
 }
 
+# Rebind ONLY verified live-matching v1 baseline hashes to baseline_version=2 from ONE single snapshot,
+# asserting the snapshot's v1 digest still matches $verified_v1_base so concurrent drift can NEVER be absorbed!
+sub _migrate_verified_v1_baseline {
+  my ($repo, $real_task, $trel, $st, $verified_v1_base) = @_;
+  my $eff_prd = $st->{effective_prd_sha256} // '';
+  die_err("prd.md missing or drifted during v1->v2 baseline migration", 3)
+    unless -f "$real_task/prd.md" && !-l "$real_task/prd.md" && sha256_file("$real_task/prd.md") eq $eff_prd;
+  my ($v1_non_prd, $v2_non_prd) = compute_non_prd_baseline($repo, $real_task, $trel, $st, 'both');
+  die_err("prd.md missing or drifted during v1->v2 baseline migration", 3)
+    unless -f "$real_task/prd.md" && !-l "$real_task/prd.md" && sha256_file("$real_task/prd.md") eq $eff_prd;
+  my $v1_base = compute_review_baseline($eff_prd, $v1_non_prd);
+  die_err("concurrent drift detected during v1->v2 baseline migration ($verified_v1_base -> $v1_base)", 3)
+    unless defined($verified_v1_base) && length($verified_v1_base) && $v1_base eq $verified_v1_base;
+  my $v2_base = compute_review_baseline($eff_prd, $v2_non_prd);
+
+  my $rev = (ref($st->{review}) eq 'HASH') ? $st->{review} : {};
+  if (($rev->{converged_baseline_sha256} // '') eq $v1_base) {
+    $rev->{converged_baseline_sha256} = $v2_base;
+    $rev->{converged_non_prd_sha256}  = $v2_non_prd if ($rev->{converged_non_prd_sha256} // '') eq $v1_non_prd;
+  }
+  if (($rev->{last_clean_baseline_sha256} // '') eq $v1_base) {
+    $rev->{last_clean_baseline_sha256} = $v2_base;
+    $rev->{last_clean_non_prd_sha256}  = $v2_non_prd if ($rev->{last_clean_non_prd_sha256} // '') eq $v1_non_prd;
+  }
+  if (ref($rev->{user_decision}) eq 'HASH' && ($rev->{user_decision}{review_baseline_sha256} // '') eq $v1_base) {
+    $rev->{user_decision}{review_baseline_sha256}  = $v2_base;
+    $rev->{user_decision}{non_prd_baseline_sha256} = $v2_non_prd
+      if ($rev->{user_decision}{non_prd_baseline_sha256} // '') eq $v1_non_prd;
+  }
+  if (ref($st->{phases}{'5'}) eq 'HASH' && ($st->{phases}{'5'}{review_baseline_sha256} // '') eq $v1_base) {
+    $st->{phases}{'5'}{review_baseline_sha256} = $v2_base;
+  }
+  if (ref($st->{phases}{'6'}) eq 'HASH' && ($st->{phases}{'6'}{ready_baseline_sha256} // '') eq $v1_base) {
+    $st->{phases}{'6'}{ready_baseline_sha256} = $v2_base;
+  }
+  $st->{baseline_version} = 2;
+  return ($v2_non_prd, $v2_base);
+}
+
+sub cmd_migrate_baseline {
+  my %opt = @_;
+  die_err("migrate-baseline requires --task") unless defined $opt{task} && -d $opt{task};
+  with_task_lock($opt{task}, sub {
+    my ($real_task, $plans_dir) = @_;
+    my $act_guard_fh = _try_activation_lock($plans_dir);
+    if (!$act_guard_fh) {
+      print "ACTIVATION_IN_PROGRESS=1\nREASON=cannot migrate baseline while Phase 6 activation holds .activation.lock\n";
+      exit 5;
+    }
+    my $run_err;
+    eval {
+      recover_tx($real_task, $plans_dir);
+      my $st = load_state_or_undef($plans_dir) // die_err("missing planning-state.json");
+      die_err("cannot migrate baseline while an active review/design run exists", 3) if -f "$plans_dir/active-run.json";
+      my $p6_cur = (ref($st->{phases}{'6'}) eq 'HASH') ? ($st->{phases}{'6'}{state} // 'none') : 'none';
+      die_err("cannot migrate baseline while Phase 6 is '$p6_cur' — resolve or recover activation first", 3)
+        if $p6_cur eq 'activating' || $p6_cur eq 'activation_uncertain';
+
+      my $repo = resolve_repo_root($opt{repo}, $real_task);
+      my $trel = task_rel_path($repo, $real_task);
+      if (($st->{baseline_version} // 1) >= 2) {
+        my ($np) = compute_non_prd_baseline($repo, $real_task, $trel, $st, 2);
+        my $bs   = compute_review_baseline($st->{effective_prd_sha256} // '', $np);
+        print "BASELINE_VERSION=2\nMIGRATED=0\nREVIEW_BASELINE_SHA256=$bs\n";
+        return;
+      }
+
+      my $ign_proj = _effective_ignore_project_config($st, \%opt);
+      my $has_p5 = (ref($st->{phases}{'5'}) eq 'HASH' && ($st->{phases}{'5'}{status} // '') eq 'completed') ? 1 : 0;
+      my $ver_res = $has_p5
+        ? _evaluate_freshness($real_task, $plans_dir, $repo, $trel, $st, $ign_proj)
+        : _evaluate_upstream_freshness($real_task, $plans_dir, $repo, $trel, $st, $ign_proj);
+      die_err("legacy v1 baseline verification failed ($ver_res->{next_stage}: " . join('; ', @{$ver_res->{reasons} || []}) . ")", 3)
+        unless $ver_res->{ok};
+
+      my ($v2_np, $v2_base) = _migrate_verified_v1_baseline($repo, $real_task, $trel, $st, $ver_res->{live_baseline});
+      my $gen = $st->{generation};
+      my $tx_id = "tx-mig-base-" . time() . "-$$";
+      $st->{last_tx_id} = $tx_id;
+      execute_tx($real_task, $plans_dir, {
+        tx_id               => $tx_id,
+        expected_generation => $gen,
+        next_generation     => $gen,
+        writes              => [
+          { dst => 'research/plans/planning-state.json', bytes => encode_canonical($st), is_state_file => 1 },
+        ],
+      });
+      print "BASELINE_VERSION=2\nMIGRATED=1\nREVIEW_BASELINE_SHA256=$v2_base\n";
+    };
+    $run_err = $@;
+    flock($act_guard_fh, LOCK_UN);
+    close $act_guard_fh;
+    die $run_err if $run_err;
+  });
+}
+
 sub cmd_check_freshness {
   my %opt = @_;
   die_err("check-freshness requires --task") unless defined $opt{task} && -d $opt{task};
@@ -4497,12 +4607,16 @@ sub cmd_commit_phase5 {
       my $gen = $st->{generation};
       my $tx_id = "tx-p5-" . time() . "-$$";
       $st->{last_tx_id} = $tx_id;
+      my $p5_base = $up->{live_baseline};
+      if (($st->{baseline_version} // 1) == 1) {
+        (undef, $p5_base) = _migrate_verified_v1_baseline($repo, $real_task, $trel, $st, $up->{live_baseline});
+      }
       $st->{phases}{'5'} = {
         status                 => 'completed',
         effective_prd_sha256   => $st->{effective_prd_sha256},
         final_design_sha256    => $des_sha,
         review_closure_kind    => $up->{review_closure},
-        review_baseline_sha256 => $up->{live_baseline},
+        review_baseline_sha256 => $p5_base,
         ledger_sha256          => $led_sha,
         implement_md_sha256    => $imp_sha,
         implement_jsonl_sha256 => $ij_sha,
@@ -4519,7 +4633,7 @@ sub cmd_commit_phase5 {
           { dst => 'research/plans/planning-state.json', bytes => encode_canonical($st), is_state_file => 1 },
         ],
       });
-      print "PHASE5_COMMITTED=1\nIMPLEMENT_MD_SHA256=$imp_sha\nREVIEW_BASELINE_SHA256=$up->{live_baseline}\n";
+      print "PHASE5_COMMITTED=1\nIMPLEMENT_MD_SHA256=$imp_sha\nREVIEW_BASELINE_SHA256=$p5_base\n";
     };
     $run_err = $@;
     flock($act_guard_fh, LOCK_UN);
@@ -4563,11 +4677,15 @@ sub cmd_commit_phase6_ready {
       my $gen = $st->{generation};
       my $tx_id = "tx-p6-ready-" . time() . "-$$";
       $st->{last_tx_id} = $tx_id;
+      my $p6_base = $res->{live_baseline};
+      if (($st->{baseline_version} // 1) == 1) {
+        (undef, $p6_base) = _migrate_verified_v1_baseline($repo, $real_task, $trel, $st, $res->{live_baseline});
+      }
       $st->{authorization} = $opt{authorization} if defined $opt{authorization} && length $opt{authorization};
       $st->{phases}{'6'} = {
         state                 => 'ready',
         ready_at              => now_iso(),
-        ready_baseline_sha256 => $res->{live_baseline},
+        ready_baseline_sha256 => $p6_base,
         implement_md_sha256   => $st->{phases}{'5'}{implement_md_sha256},
         authorization_scope   => $st->{authorization},
       };
@@ -4580,7 +4698,7 @@ sub cmd_commit_phase6_ready {
           { dst => 'research/plans/planning-state.json', bytes => encode_canonical($st), is_state_file => 1 },
         ],
       });
-      print "PHASE6_READY=1\nREVIEW_BASELINE_SHA256=$res->{live_baseline}\n";
+      print "PHASE6_READY=1\nREVIEW_BASELINE_SHA256=$p6_base\n";
     };
     $run_err = $@;
     flock($act_guard_fh, LOCK_UN);
@@ -5225,6 +5343,7 @@ elsif ($cmd eq 'authorize-step-back')         { cmd_authorize_step_back(%opt); }
 elsif ($cmd eq 'record-user-decision')        { cmd_record_user_decision(%opt); }
 elsif ($cmd eq 'clear-manual-redesign')       { cmd_clear_manual_redesign(%opt); }
 elsif ($cmd eq 'commit-phase5')               { cmd_commit_phase5(%opt); }
+elsif ($cmd eq 'migrate-baseline')            { cmd_migrate_baseline(%opt); }
 elsif ($cmd eq 'check-freshness')             { cmd_check_freshness(%opt); }
 elsif ($cmd eq 'commit-phase6-ready')         { cmd_commit_phase6_ready(%opt); }
 elsif ($cmd eq 'activate-task')               { cmd_activate_task(%opt); }

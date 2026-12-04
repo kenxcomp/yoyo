@@ -886,6 +886,14 @@ out=$(bash "$STATE" check-freshness --task "$TASK" --repo "$REPO" 2>&1); rc=$?
 assert_rc "post-activation freshness passes" "$rc" 0
 assert_contains "NEXT_STAGE=done" "$out" "NEXT_STAGE=done"
 
+# Regression (t3-workflow Stage 1 -> Stage 2): committing ONLY task-internal .trellis/tasks/<task>/ artifacts
+# MUST preserve FRESH=1, PHASE6_STATE=activated, NEXT_STAGE=done!
+git -C "$REPO" add -- "$TASK" && git -C "$REPO" commit -qm "chore(plan): commit Stage 1 planning artifacts"
+out=$(bash "$STATE" check-freshness --task "$TASK" --repo "$REPO" 2>&1); rc=$?
+assert_rc "pure task-dir planning commit preserves post-activation freshness (FRESH=1)" "$rc" 0
+assert_contains "NEXT_STAGE=done after pure task-dir commit" "$out" "NEXT_STAGE=done"
+assert_contains "PHASE6_STATE=activated after pure task-dir commit" "$out" "PHASE6_STATE=activated"
+
 # Regression: commit-phase6-ready MUST refuse downgrading a valid activated state back to ready!
 out=$(bash "$STATE" commit-phase6-ready --task "$TASK" --repo "$REPO" --authorization "impl" 2>&1); rc=$?
 assert_rc "commit-phase6-ready refuses downgrading valid activated -> ready" "$rc" 3
@@ -2612,6 +2620,53 @@ out=$(bash "$STATE" finish-review-round --task "$TASK_AMB" --repo "$REPO_AMB" --
 assert_rc "t3-tri-plan rejects ambiguous model tag in --dismissed-findings when 2 slots share same model (exit 3)" "$rc" 3
 out=$(bash "$STATE" finish-review-round --task "$TASK_AMB" --repo "$REPO_AMB" --merged-input "$TMP/rev-amb-m.json" --dismissed-findings "$TMP/dism-amb-ok.json" 2>&1); rc=$?
 assert_rc "t3-tri-plan accepts explicit canonical slot id + index in --dismissed-findings" "$rc" 0
+
+# Regression: Legacy v1.0.0 activated plan (no baseline_version, v1 repo_head + head-bound rules digest)
+# MUST remain FRESH=1 / NEXT_STAGE=done after upgrading TriTx.pm, fail closed on repo drift, and
+# migrate atomically via migrate-baseline so subsequent pure task-dir commits preserve freshness!
+REPO_V1="$TMP/repo-v1-compat"
+cp -R "$REPO_K" "$REPO_V1"
+TASK_V1="$REPO_V1/.trellis/tasks/01-中文"
+perl -I"$HERE/lib" -MStrictJson=load_json_file,encode_canonical -MTriTx=compute_non_prd_baseline,compute_review_baseline -e '
+  my ($repo, $task, $trel) = @ARGV;
+  my $sf = "$task/research/plans/planning-state.json";
+  my $st = load_json_file($sf);
+  delete $st->{baseline_version};
+  my ($v1_np) = compute_non_prd_baseline($repo, $task, $trel, $st, 1);
+  my $v1_bs   = compute_review_baseline($st->{effective_prd_sha256}, $v1_np);
+  $st->{review}{converged_non_prd_sha256}  = $v1_np;
+  $st->{review}{converged_baseline_sha256} = $v1_bs;
+  $st->{review}{last_clean_non_prd_sha256}  = $v1_np;
+  $st->{review}{last_clean_baseline_sha256} = $v1_bs;
+  $st->{phases}{"5"}{review_baseline_sha256} = $v1_bs;
+  $st->{phases}{"6"}{ready_baseline_sha256}  = $v1_bs;
+  open my $fh, ">:raw", $sf or die $!;
+  print $fh encode_canonical($st);
+  close $fh or die $!;
+' "$REPO_V1" "$TASK_V1" ".trellis/tasks/01-中文"
+assert_rc "prepare legacy v1.0.0 fixture succeeds" "$?" 0
+out=$(bash "$STATE" check-freshness --task "$TASK_V1" --repo "$REPO_V1" 2>&1); rc=$?
+assert_rc "legacy v1.0.0 activated task remains FRESH=1 after upgrade" "$rc" 0
+assert_contains "legacy v1.0.0 activated task reports NEXT_STAGE=done" "$out" "NEXT_STAGE=done"
+assert_contains "legacy v1.0.0 activated task reports PHASE6_STATE=activated" "$out" "PHASE6_STATE=activated"
+
+# Drift on legacy v1.0.0 MUST fail both check-freshness and migrate-baseline!
+printf '\n# drift\n' >> "$REPO_V1/src/app.py"
+out=$(bash "$STATE" check-freshness --task "$TASK_V1" --repo "$REPO_V1" 2>&1); rc=$?
+assert_rc "drifted legacy v1.0.0 task fails check-freshness" "$rc" 1
+out=$(bash "$STATE" migrate-baseline --task "$TASK_V1" --repo "$REPO_V1" 2>&1); rc=$?
+assert_rc "migrate-baseline refuses drifted legacy v1.0.0 task (exit 3)" "$rc" 3
+git -C "$REPO_V1" checkout -- src/app.py
+
+# Verified legacy v1.0.0 migrates cleanly to baseline_version=2 and survives pure task-dir commit!
+out=$(bash "$STATE" migrate-baseline --task "$TASK_V1" --repo "$REPO_V1" 2>&1); rc=$?
+assert_rc "migrate-baseline upgrades verified legacy v1.0.0 task to v2" "$rc" 0
+assert_contains "migrate-baseline emits MIGRATED=1" "$out" "MIGRATED=1"
+assert_contains "migrate-baseline emits BASELINE_VERSION=2" "$out" "BASELINE_VERSION=2"
+git -C "$REPO_V1" add -- "$TASK_V1" && git -C "$REPO_V1" commit -qm "chore(plan): commit migrated Stage 1 plan"
+out=$(bash "$STATE" check-freshness --task "$TASK_V1" --repo "$REPO_V1" 2>&1); rc=$?
+assert_rc "migrated v2 task preserves FRESH=1 across pure task-dir commit" "$rc" 0
+assert_contains "migrated v2 task keeps NEXT_STAGE=done after task-dir commit" "$out" "NEXT_STAGE=done"
 
 printf '\n========================================\n'
 printf 'Results: %d passed, %d failed\n' "$PASS" "$FAIL"

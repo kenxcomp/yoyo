@@ -1,0 +1,305 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "t3-workflow worktree-private persistent state",
+  "description": "Stored outside the working tree at $(git rev-parse --git-dir)/t3-workflow-state.json so linked worktrees stay isolated and git status / t3-cr-state.sh tree-clean remain clean across freshContext: true stage transitions.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "worktreeRoot",
+    "gitCommonDir",
+    "taskBranch",
+    "stage",
+    "createdAt",
+    "updatedAt",
+    "taskMeta",
+    "mergeState",
+    "planCalibration",
+    "crState",
+    "ownership"
+  ],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "worktreeRoot": { "type": "string", "minLength": 1 },
+    "gitCommonDir": { "type": "string", "minLength": 1 },
+    "taskBranch": { "type": "string", "minLength": 1 },
+    "stage": {
+      "type": "string",
+      "enum": [
+        "stage1-planning",
+        "stage2-implementing",
+        "stage2-calibrated",
+        "stage3-cr-pr",
+        "completed",
+        "cleaned-up"
+      ]
+    },
+    "createdAt": { "type": "string", "minLength": 1 },
+    "updatedAt": { "type": "string", "minLength": 1 },
+    "taskMeta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "taskTitle",
+        "targetBranch",
+        "baseRef",
+        "expectedBaseSha",
+        "planCommitSha",
+        "taskDir",
+        "planDocRef",
+        "hasTrellis",
+        "workflowTier",
+        "tddExemptReason",
+        "implementationAuthorized",
+        "publishAuthorized",
+        "coordinatorThreadId",
+        "taskThreadId",
+        "uiMockupRef",
+        "uiConstraints",
+        "testCommand",
+        "expectedTestIds",
+        "completionEvidence",
+        "modelConfig"
+      ],
+      "properties": {
+        "taskTitle": { "type": "string" },
+        "targetBranch": { "type": "string" },
+        "baseRef": { "type": "string" },
+        "expectedBaseSha": { "type": "string", "pattern": "^(?:|[0-9a-f]{40,64})$" },
+        "planCommitSha": { "type": "string", "pattern": "^(?:|[0-9a-f]{40,64})$" },
+        "taskDir": { "type": "string" },
+        "planDocRef": { "type": "string" },
+        "hasTrellis": { "type": "boolean" },
+        "workflowTier": {
+          "type": "string",
+          "enum": ["tdd", "single-track", "small-direct"]
+        },
+        "tddExemptReason": { "type": "string" },
+        "implementationAuthorized": { "type": "boolean" },
+        "publishAuthorized": { "type": "boolean" },
+        "coordinatorThreadId": { "type": "string" },
+        "taskThreadId": { "type": "string" },
+        "uiMockupRef": { "type": "string" },
+        "uiConstraints": { "type": "string" },
+        "testCommand": { "type": "string" },
+        "expectedTestIds": { "type": "array", "items": { "type": "string" } },
+        "completionEvidence": { "type": "array", "items": { "type": "string" } },
+        "modelConfig": { "type": "object", "additionalProperties": true }
+      }
+    },
+    "mergeState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contractSha",
+        "preMergeHead",
+        "postRedHead",
+        "postBlueHead",
+        "postRedHeadStatus",
+        "postBlueHeadStatus",
+        "lastVerifiedStage",
+        "lastRedInputTree",
+        "lastRedInputPaths",
+        "activeMergeIntent"
+      ],
+      "properties": {
+        "contractSha": { "type": "string", "pattern": "^(?:|[0-9a-f]{40,64})$" },
+        "preMergeHead": { "type": "string", "pattern": "^(?:|[0-9a-f]{40,64})$" },
+        "postRedHead": { "type": "string", "pattern": "^(?:|[0-9a-f]{40,64})$" },
+        "postBlueHead": { "type": "string", "pattern": "^(?:|[0-9a-f]{40,64})$" },
+        "postRedHeadStatus": {
+          "type": "string",
+          "enum": ["unset", "valid", "remapped", "invalidated"]
+        },
+        "postBlueHeadStatus": {
+          "type": "string",
+          "enum": ["unset", "valid", "remapped", "invalidated"]
+        },
+        "lastVerifiedStage": {
+          "type": "string",
+          "enum": [
+            "unset",
+            "contract",
+            "red-merged",
+            "red-verified",
+            "blue-merged",
+            "green-verified",
+            "calibrated",
+            "cr-converged",
+            "published"
+          ]
+        },
+        "lastRedInputTree": { "type": "string" },
+        "lastRedInputPaths": { "type": "array", "items": { "type": "string" } },
+        "activeMergeIntent": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["step", "preHead", "sourceSha", "expectedTreeHash", "patchHash"],
+          "properties": {
+            "step": { "type": "string", "minLength": 1 },
+            "preHead": { "type": "string", "minLength": 1 },
+            "sourceSha": { "type": "string", "minLength": 1 },
+            "expectedTreeHash": { "type": "string", "minLength": 1 },
+            "patchHash": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "planCalibration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "taskDir",
+        "planDocRef",
+        "planCommitSha",
+        "implementedSha",
+        "calibratedAt",
+        "changedFiles",
+        "keyContracts",
+        "testCommand",
+        "expectedTestIds",
+        "verifiedTests",
+        "redToGreenEvidence",
+        "alignmentSummary",
+        "minorAdjustments",
+        "crFocusNotes"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["pending", "passed", "passed-with-notes", "blocked-replan-required"]
+        },
+        "taskDir": { "type": "string" },
+        "planDocRef": { "type": "string" },
+        "planCommitSha": { "type": "string", "pattern": "^(?:|[0-9a-f]{40,64})$" },
+        "implementedSha": { "type": "string", "pattern": "^(?:|[0-9a-f]{40,64})$" },
+        "calibratedAt": { "type": "string" },
+        "changedFiles": { "type": "array", "items": { "type": "string" } },
+        "keyContracts": { "type": "array", "items": { "type": "string" } },
+        "testCommand": { "type": "string" },
+        "expectedTestIds": { "type": "array", "items": { "type": "string" } },
+        "verifiedTests": { "type": "array", "items": { "type": "string" } },
+        "redToGreenEvidence": { "type": "string" },
+        "alignmentSummary": { "type": "string" },
+        "minorAdjustments": { "type": "array", "items": { "type": "string" } },
+        "crFocusNotes": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "crState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reviewedBaseSha", "lastReviewedHead", "verifiedSha", "prUrl", "publishStatus"],
+      "properties": {
+        "reviewedBaseSha": { "type": "string", "pattern": "^(?:|[0-9a-f]{40,64})$" },
+        "lastReviewedHead": { "type": "string", "pattern": "^(?:|[0-9a-f]{40,64})$" },
+        "verifiedSha": { "type": "string", "pattern": "^(?:|[0-9a-f]{40,64})$" },
+        "prUrl": { "type": "string" },
+        "publishStatus": {
+          "type": "string",
+          "enum": ["unset", "published", "publish-held", "local-only"]
+        }
+      }
+    },
+    "ownership": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["allDelegates", "replaySlots", "simulators", "buildOutputs"],
+      "properties": {
+        "allDelegates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "role",
+              "step",
+              "generation",
+              "clientRequestId",
+              "taskId",
+              "childThreadId",
+              "link",
+              "hasWorktree",
+              "canonicalWorktreePath",
+              "branch",
+              "headSha",
+              "terminalState",
+              "disposition"
+            ],
+            "anyOf": [
+              { "properties": { "taskId": { "minLength": 1 } }, "required": ["taskId"] },
+              { "properties": { "clientRequestId": { "minLength": 1 } }, "required": ["clientRequestId"] }
+            ],
+            "properties": {
+              "role": { "type": "string", "minLength": 1 },
+              "step": { "type": "string", "minLength": 1 },
+              "generation": { "type": "integer", "minimum": 1 },
+              "clientRequestId": { "type": "string" },
+              "taskId": { "type": "string" },
+              "childThreadId": { "type": "string" },
+              "link": { "type": "string" },
+              "hasWorktree": { "type": "boolean" },
+              "canonicalWorktreePath": { "type": "string" },
+              "branch": { "type": "string" },
+              "headSha": { "type": "string", "pattern": "^(?:|[0-9a-f]{40,64})$" },
+              "terminalState": {
+                "type": "string",
+                "enum": ["active", "completed", "failed", "cancelled", "interrupted"]
+              },
+              "disposition": {
+                "type": "string",
+                "enum": ["active", "integrated", "ported", "approved-discard", "retain", "cleaned"]
+              }
+            }
+          }
+        },
+        "replaySlots": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["owner", "canonicalWorktreePath", "branch", "headSha", "disposition"],
+            "properties": {
+              "owner": { "type": "string", "const": "host-helper" },
+              "canonicalWorktreePath": { "type": "string", "minLength": 1 },
+              "branch": { "type": "string" },
+              "headSha": { "type": "string", "pattern": "^(?:|[0-9a-f]{40,64})$" },
+              "disposition": {
+                "type": "string",
+                "enum": ["active", "replay-evidence-saved", "cleaned", "retain"]
+              }
+            }
+          }
+        },
+        "simulators": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["udid", "hostId", "origin", "openedInDevicePanel", "disposition"],
+            "properties": {
+              "udid": { "type": "string", "minLength": 1 },
+              "hostId": { "type": "string", "minLength": 1 },
+              "origin": { "type": "string", "enum": ["session-created", "pre-existing"] },
+              "openedInDevicePanel": { "type": "boolean" },
+              "disposition": { "type": "string", "enum": ["active", "closed", "deleted", "retained"] }
+            }
+          }
+        },
+        "buildOutputs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "kind", "disposition"],
+            "properties": {
+              "path": { "type": "string", "minLength": 1 },
+              "kind": { "type": "string", "enum": ["derived-data", "test-output", "other"] },
+              "disposition": { "type": "string", "enum": ["active", "cleaned", "retained"] }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1066,19 +1066,27 @@ sub scan_repo_rules {
     }
   }
 
+  # Hash rule content + worktree deltas only (v2, independent of raw HEAD SHA, which is already guarded
+  # via non_task_head_tree in compute_non_prd_baseline). Also compute v1 legacy_digest (including raw
+  # head) so pre-v1.0.1 activated tasks validate cleanly until migrated to baseline_version=2.
   my $digest = sha256_bytes(encode_compact({
+    base_rules => \%base_rules,
+    wt_deltas  => \%wt_deltas,
+  }));
+  my $legacy_digest = sha256_bytes(encode_compact({
     head       => $head,
     base_rules => \%base_rules,
     wt_deltas  => \%wt_deltas,
   }));
 
   return {
-    base_head   => $head,
-    base_rules  => \%base_rules,
-    wt_deltas   => \%wt_deltas,
-    rule_files  => \%rule_files,
-    rules_index => \%rules_index,
-    digest      => $digest,
+    base_head     => $head,
+    base_rules    => \%base_rules,
+    wt_deltas     => \%wt_deltas,
+    rule_files    => \%rule_files,
+    rules_index   => \%rules_index,
+    digest        => $digest,
+    legacy_digest => $legacy_digest,
   };
 }
 
@@ -1090,7 +1098,13 @@ sub scan_repo_rules {
 #      + referenced .trellis/spec/ files
 #   4. frozen repo rule baseline + worktree rule deltas
 sub compute_non_prd_baseline {
-  my ($repo_root, $task_dir, $task_rel, $state) = @_;
+  my ($repo_root, $task_dir, $task_rel, $state, $version_opt) = @_;
+  my $want_both = (defined($version_opt) && $version_opt eq 'both') ? 1 : 0;
+  my $ver = $want_both
+    ? 2
+    : (defined($version_opt)
+        ? int($version_opt)
+        : ((ref($state) eq 'HASH' && defined($state->{baseline_version})) ? int($state->{baseline_version}) : 1));
   my $design_path = "$task_dir/design.md";
   my $design_sha  = (-f $design_path && !-l $design_path) ? sha256_file($design_path) : 'MISSING';
 
@@ -1151,17 +1165,68 @@ sub compute_non_prd_baseline {
 
   my $rules = scan_repo_rules($repo_root);
 
-  my $payload = {
-    design_sha                => $design_sha,
-    candidates                => $cands,
-    blind_eval_sha            => $be_sha,
-    synthesis_body_locked_sha => $sb_sha,
-    repo_head                 => $fp->{head},
-    non_task_staged           => \%non_task_staged,
-    non_task_wt               => \%non_task_wt,
-    spec_shas                 => \%spec_shas,
-    rules_digest              => $rules->{digest},
-  };
+  my $payload_v1;
+  if ($want_both || $ver <= 1) {
+    # Legacy v1.0.0 baseline format (raw repo_head + head-bound rules legacy_digest).
+    $payload_v1 = {
+      design_sha                => $design_sha,
+      candidates                => $cands,
+      blind_eval_sha            => $be_sha,
+      synthesis_body_locked_sha => $sb_sha,
+      repo_head                 => $fp->{head},
+      non_task_staged           => \%non_task_staged,
+      non_task_wt               => \%non_task_wt,
+      spec_shas                 => \%spec_shas,
+      rules_digest              => $rules->{legacy_digest},
+    };
+  }
+
+  my $payload_v2;
+  if ($want_both || $ver >= 2) {
+    # v2 baseline format: hash all committed HEAD files OUTSIDE $task_prefix and Trellis runtime
+    # pointers so committing pure task-internal planning artifacts (.trellis/tasks/<task>/) preserves
+    # freshness, while ANY committed code, spec, rule, or other-task change invalidates the baseline!
+    my $non_task_head_tree = 'UNBORN';
+    if (($fp->{head} // 'UNBORN') ne 'UNBORN') {
+      my ($rc_lt, $lt_out) = _git($repo_root, 'ls-tree', '-r', '-z', $fp->{head});
+      die "git ls-tree $fp->{head} failed in compute_non_prd_baseline\n" if $rc_lt != 0;
+      my @kept;
+      for my $ent (split /\0/, $lt_out) {
+        next unless length $ent;
+        if ($ent =~ /\A([0-7]+ \S+ [0-9a-f]{40,64})\t(.+)\z/s) {
+          my ($meta, $raw_p) = ($1, $2);
+          my $p_key = _decode_git_path($raw_p);
+          next if length($task_prefix) && index($p_key, $task_prefix) == 0;
+          next if $is_trellis_runtime->($p_key);
+          push @kept, "$meta\t$raw_p";
+        }
+      }
+      $non_task_head_tree = sha256_bytes(join("\0", sort @kept));
+    }
+
+    $payload_v2 = {
+      design_sha                => $design_sha,
+      candidates                => $cands,
+      blind_eval_sha            => $be_sha,
+      synthesis_body_locked_sha => $sb_sha,
+      non_task_head_tree        => $non_task_head_tree,
+      non_task_staged           => \%non_task_staged,
+      non_task_wt               => \%non_task_wt,
+      spec_shas                 => \%spec_shas,
+      rules_digest              => $rules->{digest},
+    };
+  }
+
+  if ($want_both) {
+    return (
+      sha256_bytes(encode_compact($payload_v1)),
+      sha256_bytes(encode_compact($payload_v2)),
+      $payload_v1,
+      $payload_v2,
+      $rules,
+    );
+  }
+  my $payload = ($ver <= 1) ? $payload_v1 : $payload_v2;
   my $non_prd_sha = sha256_bytes(encode_compact($payload));
   return ($non_prd_sha, $payload, $rules);
 }

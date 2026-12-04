@@ -28,6 +28,13 @@ This document defines the complete orchestration protocol for `/t3-tri-plan`. Ev
 
 ## 2. Step 0 — Host Preflight, Capabilities & Configuration
 
+### Universal ACP Fallback (All T3 MCP Tools)
+Whenever ANY required T3 MCP tool (`orchestrator_capabilities`, `delegate_task`, `task_cancel`, `t3_thread_list`, `t3_thread_read`) is absent from native tool declarations and `T3_ACP_MCP_NODE` is present, invoke that exact tool via terminal:
+```bash
+ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call <tool_name> '<json>'
+```
+This applies uniformly across Step 0b (`orchestrator_capabilities`), Section 3 dispatch (`delegate_task`), and Section 3 cancel/recovery (`task_cancel`, `t3_thread_list`, `t3_thread_read`). **NEVER** substitute `create_threads` or `t3_thread_launch` for `delegate_task`; if neither the native tool nor `T3_ACP_MCP_NODE` is available, **STOP and report the missing capability**.
+
 ### 0a. Trellis Preflight
 ```bash
 bash "$TRI_STATE" preflight-trellis --repo "$REPO_ROOT"
@@ -80,7 +87,9 @@ For each slot to launch:
      --owner "$PARENT_THREAD_ID" --owner-gen "$OWNER_GEN" --generation "$GEN"
    ```
    Capture `ATTEMPT`, `CLIENT_REQUEST_ID`, and `CORRELATION_MARKER` (`[tri-plan:<run_id>:g<g>:og<og>:<slot>:a<att>:cid<cid>]`).
-2. **Call `delegate_task`**:
+2. **Call `delegate_task` (HARD DISPATCH GUARDRAIL — NEVER USE `create_threads` / `t3_thread_launch`)**:
+   - **HARD PROHIBITION**: **NEVER** substitute `create_threads` or `t3_thread_launch` for `delegate_task` for any designer, judge, or reviewer slot.
+   - **ACP Fallback**: if `delegate_task` (or any T3 MCP tool in Step 0b/Section 3) is absent from native tool declarations and `T3_ACP_MCP_NODE` is present, invoke the exact tool via Section 2's Universal ACP Fallback (`acp-mcp-call <tool_name> '<json>'`, e.g. `acp-mcp-call delegate_task '<json>'`). If neither is available, **STOP and report the missing dispatch capability** — never downgrade to top-level threads.
    - `mode: "async"`, `isolation: "shared"`, `clientRequestId: "$CLIENT_REQUEST_ID"`
    - `role`: `"design"` for Phase 1, `"review"` for Phase 2a & Phase 3
    - `title`: `"$CORRELATION_MARKER $SHORT_DESC"`
@@ -200,4 +209,4 @@ Check open run via `bash "$TRI_STATE" run-summary --task "$TASK"`:
    - If `ACTIVATION_IN_PROGRESS=1` (exit 5): another starter is alive — do NOT retry.
    - If interrupted in `activating`: run `recover-activation --task "$TASK"` (`unstarted` → `cancel-activating`; partial pointer or hooks `true`/`unknown` → `activation_uncertain`).
    - If `activation_uncertain`: NEVER auto-rerun `task.py start`. Surface full logs/hooks/pointer status to the user; exit ONLY via explicit human-verified `resolve-activation --resolution confirmed_activated|reset_to_ready --evidence "..."` (`confirmed_activated` runs the exact same shared postcondition predicate, so a cleared pointer cannot be bypassed).
-3. Only after `phases["6"].state == "activated"` and `check-freshness` passes does implementation hand off to native Trellis implementation steps.
+3. Only after `phases["6"].state == "activated"` and `check-freshness` passes does implementation hand off to native Trellis implementation steps (or, under `$t3-branch-coordinator` 3-stage `freshContext: true` orchestration, commit `.trellis/` artifacts cleanly as `PLAN_COMMIT_SHA`, persist state in `t3-workflow-state.json`, report back to the coordinator, and end Stage 1 idle so Stage 2 starts with a fresh context).

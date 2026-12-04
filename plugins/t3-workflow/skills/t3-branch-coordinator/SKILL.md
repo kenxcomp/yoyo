@@ -14,13 +14,14 @@ Your core job is **code inspection, requirement interview, risk assessment, task
 Explicit user-confirmed choices always take precedence over defaults across **all** slots (`HOST`, `BLUE`, `RED`, `ARBITER`). Resolve `providerInstanceId`, `model`, and option IDs (`effort` / `reasoningEffort` / `thought_level`) live from `orchestrator_capabilities`; if any requested model/provider is unavailable, report the exact gap and confirm a substitute instead of silently switching. Persist the resolved `MODEL_CONFIG` into every dispatched task card so initial launch and all follow-up fix/arbiter rounds use the exact same confirmed models.
 
 - **Default task model & workflow (by size, risk, and repo capabilities)**:
-  - **Medium/large or medium/high-risk tasks**:
-    - `HOST`: `antigravity / gemini-4-neon`, `options: [{ id: "thought_level", value: "high" }]`.
-    - Planning gate: if `.trellis/` exists (`HAS_TRELLIS=yes`), run **`/t3-tri-plan`**; if `HAS_TRELLIS=no`, produce a written design & acceptance plan and obtain user approval before implementation.
-    - Implementation gate: once planning is activated/approved AND implementation is authorized, run **`/t3-tdd-adversarial`** (`BLUE` default: `claudeAgent / claude-opus-5-5` `effort=medium`; `RED` default: `antigravity / gemini-4-hydrogen` `thought_level=high`, escalating to `codex / gpt-6.2-sol` `reasoningEffort=high` for hardcore logic, concurrency, or strong-typing edge cases; `ARBITER` default: `codex / gpt-6.2-sol` `reasoningEffort=high`, read-only deadlock breaker only), unless exempt under the shared TDD applicability rule (pure visual UI polish OR tightly coupled exploratory refactoring with no stable contract seam).
-    - Review & PR gate: run `/t3-cr-loop`, verify full PR-diff coverage and final-SHA acceptance evidence **before** pushing by exact SHA refspec, and publish PR against `<TARGET_BRANCH>` when authorized. **Do NOT auto-run `/t3-task-cleanup` on PR completion** — keep warm `DerivedData`, simulators, and cleanup manifests ready for user manual testing and follow-up fixes; run `/t3-task-cleanup` ONLY when explicitly triggered by the user or when the coordinator instructs wrap-up / `settle` (Step 4).
-  - **Small & low-risk tasks**:
-    - `HOST`: `antigravity / gemini-4-neon`, `options: [{ id: "thought_level", value: "high" }]` — direct implementation, verification, and direct PR submission (no `/t3-tri-plan`, no `/t3-tdd-adversarial`, no `/t3-cr-loop` / `/t3-cr-loop-pr`). Defer `/t3-task-cleanup` until explicitly triggered by the user or coordinator wrap-up / `settle`.
+  - **Medium/large or medium/high-risk tasks (3-Stage Same-Thread `freshContext: true` Lifecycle)**:
+    - Reuse the **EXACT same top-level `threadId`, same worktree, and same task branch** across all 3 stages — never spawn extra top-level threads per stage, and never lose warm `DerivedData` or session simulators. Persist cross-stage metadata, `Merge State Record`, `planCalibration`, and ownership manifests in worktree-private git metadata via `t3-workflow-state.sh` (`$(git rev-parse --git-dir)/t3-workflow-state.json`, invisible to `git status` and `t3-cr-state.sh tree-clean`).
+    - `HOST`: `antigravity / gemini-4-neon`, `options: [{ id: "thought_level", value: "high" }]` (optional per-stage switch via `t3_thread_configure` before sending a `freshContext: true` handoff if user requests a different model for Stage 2 or Stage 3).
+    - **Stage 1 — Planning**: if `.trellis/` exists (`HAS_TRELLIS=yes`), run **`/t3-tri-plan`** through Phase 6 activation (`FRESH=1`, `PHASE6_STATE=activated`, `NEXT_STAGE=done`); if `HAS_TRELLIS=no`, produce a written design & acceptance plan and obtain user approval. Commit `.trellis/` planning artifacts cleanly as a dedicated commit (`PLAN_COMMIT_SHA`), persist state via `t3-workflow-state.sh`, report back to `COORDINATOR_THREAD_ID`, and **end turn (go idle)** instead of carrying hundreds of thousands of planning tokens straight into coding.
+    - **Stage 2 — Implementation + Plan Calibration (`freshContext: true`)**: coordinator confirms implementation authorization and sends the **Stage 2 Implementation Handoff Card** to the **same `threadId`** with `t3_thread_send({ threadId, mode: "queue", freshContext: true, message })`. Task session reads locked Plan + `t3-workflow-state.json`, executes **`/t3-tdd-adversarial`** (`BLUE` default: `claudeAgent / claude-opus-5-5` `effort=medium`; `RED` default: `antigravity / gemini-4-hydrogen` `thought_level=high`, escalating to `codex / gpt-6.2-sol` `reasoningEffort=high` for hardcore logic, concurrency, or strong-typing edge cases; `ARBITER` default: `codex / gpt-6.2-sol` `reasoningEffort=high`, read-only deadlock breaker only) — or single-track implementation if TDD-exempt — runs the mandatory **Implementation-vs-Plan Calibration Gate**, persists `planCalibration` + full `Merge State Record` + ownership manifests via `t3-workflow-state.sh` on clean `IMPLEMENTED_SHA`, verifies `check-stage-ready --for stage3`, reports back to `COORDINATOR_THREAD_ID`, and **ends turn (goes idle)**.
+    - **Stage 3 — Code Review & PR Delivery (`freshContext: true`)**: coordinator receives the calibrated Stage 2 report and sends the **Stage 3 CR & PR Handoff Card** to the **same `threadId`** with `t3_thread_send({ threadId, mode: "queue", freshContext: true, message })`. Task session starts with fresh full-capacity context, reads **only** locked Plan + `t3-workflow-state.json` (containing `planCalibration`, `Merge State Record`, ownership manifest, `MODEL_CONFIG`, and authorizations), runs `/t3-cr-loop`, verifies Step 5.2 replay if needed, enforces exact PR-diff coverage & final-SHA acceptance evidence **before** pushing by exact SHA refspec, and publishes PR against `<TARGET_BRANCH>` when authorized. **Do NOT auto-run `/t3-task-cleanup` on PR completion** — keep warm `DerivedData`, simulators, and persisted `t3-workflow-state.json` ready for manual testing and follow-up fixes; run `/t3-task-cleanup` ONLY when explicitly triggered by the user or when the coordinator instructs wrap-up / `settle` (Step 4).
+  - **Small & low-risk tasks (Single-Stage Direct — No Context Split)**:
+    - `HOST`: `antigravity / gemini-4-neon`, `options: [{ id: "thought_level", value: "high" }]` — single-stage direct implementation, verification, and direct PR submission (no `/t3-tri-plan`, no `/t3-tdd-adversarial`, no `/t3-cr-loop` / `/t3-cr-loop-pr`, no `freshContext: true` stage split). Defer `/t3-task-cleanup` until explicitly triggered by the user or coordinator wrap-up / `settle`.
 - **UI / frontend modification gate**:
   - Any frontend task that modifies UI MUST first run a parallel dual-model UI design step (**Gemini 4 Neon `high`** + **Claude Opus 5.5 `effort=medium`**) and get user sign-off before dispatching implementation (Step 2a).
 - **Default workspace**: `worktree` (`workspaceStrategy.type = "worktree"`). User may override to `existing_worktree` or `root` only with explicit path/branch/SHA/dirty-state verification (Step 3).
@@ -31,8 +32,12 @@ Explicit user-confirmed choices always take precedence over defaults across **al
 
 ## Universal ACP Fallback (Any Missing T3 MCP Tool)
 
-If any required T3 MCP tool (`orchestrator_capabilities`, `delegate_task`, `task_cancel`, `t3_thread_launch`, `t3_thread_read`, `t3_thread_send`, `t3_pending_request`, `html_preview`, `html_render`, `pull_request_*`) is not eagerly exposed in the current provider and `T3_ACP_MCP_NODE` is present, invoke it via:
+If any required T3 MCP tool (`orchestrator_capabilities`, `delegate_task`, `task_cancel`, `t3_thread_launch`, `t3_thread_read`, `t3_thread_send`, `t3_thread_configure`, `t3_pending_request`, `html_preview`, `html_render`, `pull_request_*`) is not eagerly exposed in the current provider and `T3_ACP_MCP_NODE` is present, invoke it via:
 `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call <tool_name> '<json>'`
+
+## Persistent Worktree-Private State (`t3-workflow-state.sh`)
+
+Resolve `WORKFLOW_STATE` from this plugin's real path (`../../scripts/t3-workflow-state.sh` from any skill in `t3-workflow/skills/*/SKILL.md`). State lives outside the working tree at `$(git rev-parse --git-dir)/t3-workflow-state.json` (isolated per linked worktree; invisible to `git status` and `t3-cr-state.sh tree-clean`). Every medium/large/high-risk task initializes and updates this state across Stage 1 → Stage 2 → Stage 3 → `/t3-task-cleanup` so `freshContext: true` never loses `taskMeta`, `Merge State Record`, `planCalibration`, or ownership manifests.
 
 ## Step 0 — Bind or Bootstrap `<TARGET_BRANCH>`
 
@@ -143,7 +148,7 @@ If the task is a frontend task that **modifies UI** (layout, visual hierarchy, c
 
 4. **Post-launch check**: record the returned `threadId` and verbatim `link`, then call `t3_thread_read` once on the launched thread and report the **actual observed status** (`preparing`, `running`, `waiting`, `failed`, etc.) alongside the verbatim `link` (never assume `preparing` means already executing). Update the coordinator task ledger (`标题 | 分支 | 链接 | 流程 | 状态`).
 
-### Mandatory Task Card Prompt Template (`message`)
+### Mandatory Task Card Prompt Template (`message` — Stage 1 / Small Direct Launch)
 
 Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL_CONFIG>`, and `<COORDINATOR_THREAD_ID>`:
 
@@ -157,27 +162,22 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 - 发布授权：<已授权验证后提 PR（base=<TARGET_BRANCH>） / 仅本地收敛不推送>
 - 已确认 MODEL_CONFIG：
   - HOST: `<MODEL_CONFIG.HOST>`
-  - BLUE（若走 TDD）: `<MODEL_CONFIG.BLUE>`
+  - BLUE（若走 TDD / CR 重修）: `<MODEL_CONFIG.BLUE>`
   - RED（若走 TDD）: `<MODEL_CONFIG.RED>`
   - ARBITER（仅死锁时只读仲裁）: `<MODEL_CONFIG.ARBITER>`
 
 ## 执行流程
-- <若为中大型或中高风险任务：>
-  1. **规划门禁**：
-     - <若 HAS_TRELLIS=yes：>先走 `/t3-tri-plan`；仅当具备实施授权、当前活跃任务匹配且 `check-freshness` 返回 `FRESH=1`、`PHASE6_STATE=activated`、`NEXT_STAGE=done` 时才进入实施，绝不越过 `ready` 暂停点。
-     - <若 HAS_TRELLIS=no：>先输出书面设计与验收方案，确认已获批准且具备实施授权后再进入实施。
-  2. **实施、审查与发布（不自动清理）**：
-     - 严格沿用上方已确认 `MODEL_CONFIG`（含初始派发、修复轮与仲裁轮）。
-     - 若符合 TDD 适用条件：交给 `/t3-tdd-adversarial` 闭环执行（其 Step 5 统一负责审查收敛、全量 PR diff 覆盖与最终 SHA 验收门禁、精确 SHA 推送与 PR 交付；**PR 完成后严禁自动执行 `/t3-task-cleanup`**，保留 `DerivedData`、模拟器与待清理清单供用户手动测试，待用户手动触发或统筹指示收尾/`settle` 时再清理）。
-     - 若属纯视觉 UI 调整或无稳定契约边界的紧耦合探索重构而豁免 TDD：说明原因后改走单轨实现，并执行下方「豁免 TDD 的中大型任务审查与发布步骤」。
-- <若为豁免 TDD 的中大型或中高风险任务（单轨实现）：>
-  1. 按规范实现并完成验收。
-  2. 以 `EXPLICIT_BASE=<BASE_REF>` 执行 `/t3-cr-loop`（Skill 版）并记录不可变 `REVIEWED_BASE_SHA` 与 `LAST_REVIEWED_HEAD`：
-     - **CR 修复分流**：局部小修（P2/P3、简单边界/文案）由宿主 `MODEL_CONFIG.HOST` 直接修改；若出现 **P0/P1 核心业务逻辑重修或 `step-back` 结构性重构**，宿主保留 5a 交互门禁后可串行委派给 `MODEL_CONFIG.BLUE`（`isolation: "shared"`，登记至 `ALL_DELEGATES[]` 并在复验前完成终态/HEAD/干净树与范围审计）。
-     - 若修复改变了 `HEAD`，推送前重跑受影响验收并绑定至 `LAST_REVIEWED_HEAD`。
-  3. 若具备发布授权：先确认远端 `origin/<TARGET_BRANCH>` 存在（不存在则记为 `publish-held`、通知统筹）；刷新 `origin/<TARGET_BRANCH>` 得 `PR_TARGET_TIP` 并计算 `PR_MB=$(git merge-base "$PR_TARGET_TIP" "$LAST_REVIEWED_HEAD")`——**必须确认 `PR_TARGET_TIP` 是 `LAST_REVIEWED_HEAD` 的祖先且 `REVIEWED_BASE_SHA == PR_MB`**（确保最终 PR 的实际 `PR_MB...HEAD` 差异已全量通过审查，防止目标前进或回退产生未审 diff）。若不满足，先 rebase（如需）并直接以 `PR_TARGET_TIP` 为基线重跑 `/t3-cr-loop` 全量确认，再重跑受影响验收。确认 `HEAD == LAST_REVIEWED_HEAD == VERIFIED_SHA` 且工作区干净后，按下方「PR 推送与核对步骤」交付。
-  4. **禁止自动执行 `/t3-task-cleanup`**：交付后保留工作区、热 `DerivedData`、模拟器与待清理清单（`ALL_DELEGATES[]`、`SIMULATORS[]`、`BUILD_OUTPUTS[]`）供用户手动测试与后续修 bug；仅当用户手动要求或统筹发送收尾/`settle` 指令时，再调用一次 `/t3-task-cleanup` 并回报回执。
-- <若为小型低风险任务（无需 `/t3-tri-plan`、`/t3-tdd-adversarial`、`/t3-cr-loop` / `/t3-cr-loop-pr`）：>
+- <若为中大型或中高风险任务（三段式同线程 `freshContext: true` 隔离，本轮仅执行 Stage 1 规划段）：>
+  1. **初始化 worktree 私有状态**：解析 `t3-workflow-state.sh`（不污染工作区与 PR diff），写入 `stage: "stage1-planning"` 与完整 `taskMeta`（含 `targetBranch`、`baseRef`、`expectedBaseSha`、`hasTrellis`、`workflowTier`、授权、`coordinatorThreadId`、`uiMockupRef`/`uiConstraints`、`completionEvidence`、`modelConfig`）。
+  2. **规划门禁（Stage 1）**：
+     - <若 HAS_TRELLIS=yes：>执行 `/t3-tri-plan` 直至 Phase 6 激活完成，核验当前活跃任务匹配且 `check-freshness` 返回 `FRESH=1`、`PHASE6_STATE=activated`、`NEXT_STAGE=done`（若为仅规划授权则停在 `ready` 并回报）。
+     - <若 HAS_TRELLIS=no：>输出书面设计与验收方案并获得明确批准。
+  3. **独立提交规划产物、复验 Freshness 并结束 Stage 1（严禁直接带着规划上下文写业务代码）**：
+     - 将 `.trellis/` 规划产物（或获批书面方案）提交为独立 commit，记录 `PLAN_COMMIT_SHA=$(git rev-parse HEAD)`，确认 `git status --porcelain=v1 --untracked-files=all --ignore-submodules=none` 完全干净。
+     - <若 HAS_TRELLIS=yes 且已激活：>在提交 `PLAN_COMMIT_SHA` **之后**复跑一次 `t3-tri-plan-state.sh check-freshness`，确认提交纯 `.trellis/` 规划产物后依然满足 `FRESH=1`、`PHASE6_STATE=activated`、`NEXT_STAGE=done`（确保 Stage 2 入口不会因基线漂移被拦）。
+     - 通过 `t3-workflow-state.sh patch` 写入 `taskMeta.taskDir`（或非 Trellis 的 `planDocRef`）与 `taskMeta.planCommitSha`，运行 `t3-workflow-state.sh check-stage-ready --for stage2`（当已具实施授权时须 `READY=1`）。
+     - 调用 `t3_thread_send({ threadId: "<COORDINATOR_THREAD_ID>", mode: "queue", message: "..." })` 回报 `task_dir`/`planDocRef`、`PLAN_COMMIT_SHA`、`STATE_FILE`、UI 拍板稿路径/新增约束，然后**立即结束本轮进入 idle**，等待统筹以 `freshContext: true` 下发 **Stage 2 实施交接卡**。
+- <若为小型低风险任务（单段直做，无需拆段、无需 `/t3-tri-plan`、`/t3-tdd-adversarial`、`/t3-cr-loop` / `/t3-cr-loop-pr`）：>
   1. 按项目规范直接实现并完成全部必要测试/构建/lint 验收，确保工作区干净并将最终「完成的证据」绑定到 `VERIFIED_SHA == HEAD`。
   2. 若具备发布授权，**直接开/更新 PR（不跑 `/t3-cr-loop` / `/t3-cr-loop-pr`）**：先确认远端 `origin/<TARGET_BRANCH>` 存在（不存在则记为 `publish-held`、通知统筹）；刷新 `origin/<TARGET_BRANCH>`，若目标前移则先 rebase 并重跑受影响验收更新 `VERIFIED_SHA`，确认 `HEAD == VERIFIED_SHA` 且工作区干净后，按下方「PR 推送与核对步骤」直接推送开 PR。
   3. **禁止自动执行 `/t3-task-cleanup`**：交付后保留工作区、热 `DerivedData`、模拟器与待清理清单供用户手动测试；仅当用户手动要求或统筹指示收尾/`settle` 时，再调用一次 `/t3-task-cleanup` 并回报回执。
@@ -211,9 +211,79 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 3. **ACP fallback**：若当前环境未直接暴露某 T3 MCP 工具（含 `t3_thread_send`、`delegate_task`、`task_cancel`、`t3_pending_request`、`pull_request_*`）且存在 `T3_ACP_MCP_NODE`，统一通过 `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call <tool_name> '<json>'` 调用。
 ```
 
-## Step 4 — Ongoing Coordination, On-Demand Wrap-Up / Settle & Optional Serialized `.trellis` Push
+### Stage 2 实施交接卡模板（统筹收到 Stage 1 回报后，对同一 `<TASK_THREAD_ID>` 发送 `freshContext: true`）
+> 发送前如用户指定了本阶段不同的 `HOST` 模型，可先对该 `<TASK_THREAD_ID>` 调用 `t3_thread_configure` 切换模型，再调用 `t3_thread_send({ threadId: "<TASK_THREAD_ID>", mode: "queue", freshContext: true, message: "<下方内容>" })`。
 
-- When a task session reports back (or the user asks for status), inspect via `t3_thread_read`, update the ledger, and steer (`t3_thread_send` with `mode: "steer"` or `"queue"`) or spawn follow-up task cards only after coordinating with the user.
+```markdown
+## Stage 2 — 实施与 Plan 校准（已清空规划上下文，同线程同 worktree 继续）
+- **分支与基线**：`TASK_BRANCH=<task-branch>`、`TARGET_BRANCH=<TARGET_BRANCH>`、`BASE_REF=<BASE_REF>`、`EXPECTED_BASE_SHA=<EXPECTED_BASE_SHA>`、`PLAN_COMMIT_SHA=<PLAN_COMMIT_SHA>`
+- **持久化状态文件**：`STATE_FILE=$(git rev-parse --git-dir)/t3-workflow-state.json`（先执行 `t3-workflow-state.sh show --summary` 与 `check-stage-ready --for stage2` 核验路径/分支/干净树）
+- **已确认 MODEL_CONFIG**：HOST=`<HOST>` | BLUE=`<BLUE>` | RED=`<RED>` | ARBITER=`<ARBITER>`
+- **授权与统筹**：实施授权=`已授权` | 发布授权=`<已授权 PR into TARGET_BRANCH / 本地收敛>` | `COORDINATOR_THREAD_ID=<COORDINATOR_THREAD_ID>`
+- **UI 约束与拍板稿**：<UI 拍板稿路径 / 关键视觉交互约束，或“无 UI 改动”>
+- **「完成的证据」Checklist**：<逐条列出须绑定最终 SHA 的验收证据>
+
+## 本阶段执行步骤（严禁本轮直接跑 `/t3-cr-loop`）
+1. 直接读取 `.trellis/tasks/<task>/{prd.md,design.md,implement.md,implement.jsonl,check.jsonl}`（非 Trellis 仓库读已批准书面方案）与 `t3-workflow-state.json`，将 `stage` 更新为 `stage2-implementing`。
+2. **实施与验收**：
+   - 若符合 TDD 适用条件：执行 `/t3-tdd-adversarial` Step 1–5.2（全程将 `Merge State Record`、`ALL_DELEGATES[]`、`REPLAY_SLOTS[]`、`SIMULATORS[]`（按 `(hostId, udid)` 登记，本机用 `"local"`）、`BUILD_OUTPUTS[]`、`LAST_RED_INPUT_TREE`/`LAST_RED_INPUT_PATHS`、以及 `taskMeta.{planDocRef,testCommand,expectedTestIds}` 落盘到 `t3-workflow-state.json`）。
+   - 若因纯视觉 UI 调整或无稳定契约边界豁免 TDD：在 `t3-workflow-state.json` 记录 `workflowTier: "single-track"`、`tddExemptReason`、`planDocRef`/`taskDir`、`testCommand`、`expectedTestIds`，并同样通过 `upsert-simulator`（带 `hostId`）/ `upsert-build-output` 登记全部本会话模拟器与 `DerivedData`/构建输出目录，按规范单轨实现并完成全量必要验收与干净提交。
+3. **强制 Implementation-vs-Plan 校准门禁（Step 5.2.5）**：
+   - 逐条核对实际代码与测试是否 100% 对齐 Plan 的需求项、不变量、边界条件与 Non-goals；若有非破坏性微调须记录理由，若涉及实质性行为/范围变化则标 `blocked-replan-required` 并立即暂停报统筹。
+   - 确认工作区完全干净，调用 `t3-workflow-state.sh record-calibration` 落盘结构化校准结果与实现摘要（`IMPLEMENTED_SHA == HEAD`、关键改动文件/契约、`testCommand`、`expectedTestIds`、非空 `verifiedTests[]` 与 TDD 的 `redToGreenEvidence`、对齐结论/微调说明、待 CR 关注点），再跑 `t3-workflow-state.sh check-stage-ready --for stage3` 确认 `READY=1`。
+4. **回报统筹并结束 Stage 2**：调用 `t3_thread_send({ threadId: "<COORDINATOR_THREAD_ID>", mode: "queue", message: "..." })` 回报 `IMPLEMENTED_SHA`、校准摘要、`STATE_FILE` 与 `check-stage-ready --for stage3` 结果，然后**立即结束本轮进入 idle**，等待统筹以 `freshContext: true` 下发 **Stage 3 CR & PR 交接卡**。
+```
+
+### Stage 3 CR & PR 交接卡模板（统筹收到 Stage 2 校准回报后，对同一 `<TASK_THREAD_ID>` 发送 `freshContext: true`）
+> 发送前如用户指定了本阶段不同的 `HOST` 模型，可先调用 `t3_thread_configure` 切换，再调用 `t3_thread_send({ threadId: "<TASK_THREAD_ID>", mode: "queue", freshContext: true, message: "<下方内容>" })`。
+
+```markdown
+## Stage 3 — 代码审查（`/t3-cr-loop`）与 PR 交付（全新满血上下文，同线程同 worktree）
+- **分支与基线**：`TASK_BRANCH=<task-branch>`、`TARGET_BRANCH=<TARGET_BRANCH>`、`BASE_REF=<BASE_REF>`、`EXPECTED_BASE_SHA=<EXPECTED_BASE_SHA>`、`IMPLEMENTED_SHA=<IMPLEMENTED_SHA>`
+- **只读恢复入口**：仅读取（1）已锁定 Plan（`.trellis/tasks/<task>/{prd.md,design.md,implement.md}` 或 `planDocRef` 书面方案）与（2）`t3-workflow-state.sh show`（含 `planCalibration` 实现摘要、`mergeState`、`ownership` 清单、`taskMeta.{testCommand,expectedTestIds,modelConfig}` 与授权），核验 `HEAD == IMPLEMENTED_SHA` 且 `check-stage-ready --for stage3` 通过后将 `stage` 更新为 `stage3-cr-pr`。
+- **已确认 MODEL_CONFIG**：HOST=`<HOST>` | BLUE=`<BLUE>` | RED=`<RED>` | ARBITER=`<ARBITER>`
+- **发布授权与统筹**：`<已授权提 PR into TARGET_BRANCH / 仅本地收敛>` | `COORDINATOR_THREAD_ID=<COORDINATOR_THREAD_ID>`
+
+## 本阶段执行步骤
+1. 以 `EXPLICIT_BASE=<BASE_REF>` 执行 `/t3-cr-loop`（**严禁**使用 `create_threads` 或 `t3_thread_launch` 替代 `delegate_task`；若任何 T3 MCP 工具声明缺失且存在 `T3_ACP_MCP_NODE`，必须走 `acp-mcp-call <tool_name> '<json>'`）：
+   - **CR 修复分流**：局部小修（P2/P3、简单边界/文案）由 `MODEL_CONFIG.HOST` 直接修改；**P0/P1 核心业务逻辑重修或 `step-back` 结构性重构**在宿主保留 5a 交互门禁后串行委派给 `MODEL_CONFIG.BLUE`（`isolation: "shared"`，通过 `t3-workflow-state.sh upsert-delegate` 登记至 `ALL_DELEGATES[]` 并在复验前完成终态/HEAD/干净树与范围审计）。
+   - **任何 rebase（含首次 `/t3-cr-loop` 预检 rebase）后的映射与校准恢复**：一旦历史被重写，立即验证并写回重映射后的新祖先 SHA——通过 `t3-workflow-state.sh patch` 更新 `taskMeta.planCommitSha`、（TDD 路径）`mergeState.contractSha` 以及重新证明等价的新 `postRedHead`/`postBlueHead` SHA 与 `postRedHeadStatus`/`postBlueHeadStatus: "remapped"`（无法证明等价则标 `"invalidated"`）；若 `workflowTier == "tdd"` 则校验 `compute-red-tree`（变动时先补跑 Step 5.2 replay 更新 `lastRedInputTree`）；随后在新 `HEAD` 重跑受影响测试并重新调用 `t3-workflow-state.sh record-calibration` 刷新 `planCalibration`（确认 `check-stage-ready --for stage3` 为 `READY=1`），再将 `stage` 置回 `stage3-cr-pr`。
+   - 若 CR 修复或 rebase 改变了 `HEAD`：执行下方「统一推送前门禁」（含重映射与重新校准、TDD Red 输入重放核验与受影响验收）。
+2. **统一推送前门禁与 PR 交付（每次最终候选 `HEAD` 变更都必须经过同一闭环，包含 PR 覆盖门禁内的最后一次 rebase）**：
+   - 若已授权发布：先确认远端 `origin/<TARGET_BRANCH>` 存在（否则记 `publish-held` 报统筹）；刷新 `origin/<TARGET_BRANCH>` 得 `PR_TARGET_TIP` 与 `PR_MB=$(git merge-base "$PR_TARGET_TIP" "$LAST_REVIEWED_HEAD")`。
+   - **必须同时满足** `PR_TARGET_TIP` 是 `LAST_REVIEWED_HEAD` 的祖先且 `REVIEWED_BASE_SHA == PR_MB`；否则 rebase 到 `PR_TARGET_TIP`，立即验证并写回重映射的 `taskMeta.planCommitSha`、（TDD 路径）`mergeState.contractSha` 与 `postRedHead`/`postBlueHead` 新等价 SHA + `postRedHeadStatus`/`postBlueHeadStatus: "remapped"`（或标 `"invalidated"`），并在直接以 `PR_TARGET_TIP` 重跑 `/t3-cr-loop` 更新 `REVIEWED_BASE_SHA` 与 `LAST_REVIEWED_HEAD` 后，对最终候选 `HEAD` 完成下方重放/验收与 `record-calibration` 刷新。
+   - **最终候选 SHA 重放、验收与校准刷新（共同交付门禁：无论仅本地完成还是提 PR、无论 `HEAD` 变更来自 CR 修复还是任一 rebase）**：仅当 `taskMeta.workflowTier == "tdd"` 时对最终候选 `HEAD` 运行 `t3-workflow-state.sh compute-red-tree` 对比 `mergeState.lastRedInputTree`（不一致则重跑 `/t3-tdd-adversarial` Step 5.2 replay 并登记 `REPLAY_SLOTS[]` 与新 `lastRedInputTree`）；TDD 与单轨流程均须重跑受影响验收（`taskMeta.testCommand` / `expectedTestIds`）绑定至 `VERIFIED_SHA == LAST_REVIEWED_HEAD`，且只要 `HEAD` 较上次校准有变化，必须对 `VERIFIED_SHA` 刷新 `t3-workflow-state.sh record-calibration` 并确认 `check-stage-ready --for stage3` 返回 `READY=1`。
+   - 确认 `HEAD == LAST_REVIEWED_HEAD == VERIFIED_SHA`、`check-stage-ready --for stage3` 为 `READY=1` 且工作区干净后，按 Stage 1 卡中「PR 推送与核对步骤」交付（或本地完成），再通过 `t3-workflow-state.sh patch` 写入 `crState` 与 `stage: "completed"`。
+3. **禁止自动执行 `/t3-task-cleanup`**：保留工作区、热 `DerivedData`、模拟器与 `t3-workflow-state.json` 供用户手动测试；仅当用户手动要求或统筹发送收尾/`settle` 指令时执行 `/t3-task-cleanup` 并回报回执。
+4. 通过 `t3_thread_send({ threadId: "<COORDINATOR_THREAD_ID>", mode: "queue", message: "..." })` 向统筹汇报最终 SHA、PR 链接、校准与 CR 摘要及完整「完成的证据」。
+```
+
+### 无统筹单线程直跑兜底（Standalone `/clear` 交接）
+若用户在无 `t3-branch-coordinator` 的单线程中直跑长链路任务：
+- Stage 1 规划完成提交 `PLAN_COMMIT_SHA` 并落盘 `t3-workflow-state.json` 后，提示用户在当前线程执行 `/clear`（保留同一线程与 worktree），随后发一句“继续 Stage 2（读取 `t3-workflow-state.json` 与 Plan 进入实施）”即可无损衔接。
+- Stage 2 实现与 Plan 校准完成（`record-calibration` + `check-stage-ready --for stage3` 为 `READY=1`）后，同样提示用户执行 `/clear`，随后发一句“继续 Stage 3（读取 `t3-workflow-state.json` 与 Plan 执行 `/t3-cr-loop` 与 PR 交付）”以满血上下文进入 CR。
+
+## Step 4 — Ongoing Coordination, Stage 1→2→3 `freshContext: true` Handoffs, On-Demand Wrap-Up / Settle & Optional Serialized `.trellis` Push
+
+- When a task session reports back (or the user asks for status), inspect via `t3_thread_read`, update the ledger (`标题 | 分支 | 链接 | 当前阶段 | 状态`), and route cleanly:
+  - **Stage 1 → Stage 2 Transition (Planning → Implementation, Same Thread `freshContext: true`)**:
+    - **Case A — Implementation already authorized** (Stage 1 finished Phase 6 `activated`, committed `PLAN_COMMIT_SHA`, and `check-stage-ready --for stage2` returned `READY=1`):
+      1. Verify Stage 1 reported `task_dir` (or `planDocRef` if non-Trellis), `PLAN_COMMIT_SHA`, clean working tree, and `READY=1`.
+      2. Optional model swap: if the user asked for a different `HOST` model for Stage 2, call `t3_thread_configure({ threadId: "<TASK_THREAD_ID>", modelSelection: ... })` first.
+      3. Send the **Stage 2 Implementation Handoff Card** (preserving all non-`.trellis/` metadata: branch/baseline/`PLAN_COMMIT_SHA`, `MODEL_CONFIG`, authorizations, `COORDINATOR_THREAD_ID`, UI mockup/constraints, completion evidence checklist) to the **same `<TASK_THREAD_ID>`**:
+         `t3_thread_send({ threadId: "<TASK_THREAD_ID>", mode: "queue", freshContext: true, message: "<Stage 2 Card>" })`
+    - **Case B — Planning-only pause (`ready` / written plan pending approval, `implementationAuthorized: false`) → user approves implementation later**:
+      1. Present the completed plan to the user for approval (do NOT send Stage 2 yet while `implementationAuthorized == false`).
+      2. Once the user grants implementation authorization, **first** send a Stage 1 completion follow-up (`mode: "queue"`, WITHOUT `freshContext: true` yet) to the **same `<TASK_THREAD_ID>`** instructing it to:
+         - **If `HAS_TRELLIS=yes`**: (a) complete `/t3-tri-plan` Phase 6 activation (`activate-task` → `FRESH=1`, `PHASE6_STATE=activated`, `NEXT_STAGE=done`), (b) commit updated `.trellis/` activation artifacts cleanly (`PLAN_COMMIT_SHA`), (c) re-run `t3-tri-plan-state.sh check-freshness` AFTER that commit to confirm `FRESH=1`, `PHASE6_STATE=activated`, `NEXT_STAGE=done`, (d) patch `t3-workflow-state.json` (`implementationAuthorized: true`, `taskDir`, updated `planCommitSha`), and (e) verify `t3-workflow-state.sh check-stage-ready --for stage2` returns `READY=1` and report back.
+         - **If `HAS_TRELLIS=no`**: (a) commit the approved written design/acceptance plan cleanly if stored in-repo (recording `planCommitSha` and `planDocRef`, or recording `planDocRef` if external), (b) patch `t3-workflow-state.json` (`implementationAuthorized: true`, `planDocRef`, `planCommitSha`), and (c) verify clean working tree and `t3-workflow-state.sh check-stage-ready --for stage2` returns `READY=1` and report back.
+      3. Only AFTER that Stage 1 completion report confirms `READY=1`, proceed to Case A steps 2–3 to send the **Stage 2 Implementation Handoff Card** with `freshContext: true`.
+  - **Stage 2 → Stage 3 Transition (Calibrated Implementation → CR & PR, Same Thread `freshContext: true`)**:
+    1. Verify Stage 2 reported `IMPLEMENTED_SHA`, `planCalibration.status` (`passed` or `passed-with-notes` — if `blocked-replan-required`, stop and resolve with the user instead of entering CR!), clean working tree, and `check-stage-ready --for stage3` passed.
+    2. Optional model swap: if the user asked for a different `HOST` model for CR, call `t3_thread_configure` first.
+    3. Send the **Stage 3 CR & PR Handoff Card** to the **same `<TASK_THREAD_ID>`**:
+       `t3_thread_send({ threadId: "<TASK_THREAD_ID>", mode: "queue", freshContext: true, message: "<Stage 3 Card>" })`
+  - For routine ad-hoc steering or follow-up fixes, use `t3_thread_send` (`mode: "steer"` or `"queue"`; reserve `freshContext: true` for clean stage boundaries where persisted `t3-workflow-state.json` is up to date), and spawn new task cards only after coordinating with the user.
 - **On-demand task wrap-up & `settle` (NEVER auto-triggered on PR completion)**:
   - Keep task worktrees, warm `DerivedData`, and simulators untouched after a PR opens so the user can manually test and fix any discovered bugs without rebuilding from scratch.
   - Only when the **user explicitly instructs** the coordinator to wrap up or `settle` a task (or the user invokes `/t3-task-cleanup` directly in the task session):

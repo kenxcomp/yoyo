@@ -1,4 +1,4 @@
-# t3-cr-loop review protocol (v1.2.0)
+# t3-cr-loop review protocol (v1.2.1)
 
 This document is the **authoritative review-loop body** shared by `t3-cr-loop`, `t3-cr-loop-merge`, and `t3-cr-loop-pr`. Each skill owns only its preflight (step 1) and its completion step (step 8), plus command-specific stop reasons and report lines. Steps 0, 2–7, and the shared parts of step 9 are defined here.
 
@@ -40,6 +40,13 @@ T3_STATE="$PLUGIN_ROOT/scripts/t3-cr-state.sh"
 ---
 
 ## Step 0 — Live Capability Discovery & Configuration
+
+### Universal ACP Fallback (All T3 MCP Tools)
+Whenever ANY required T3 MCP tool (`orchestrator_capabilities`, `delegate_task`, `task_cancel`, `t3_thread_list`, `t3_thread_read`, `pull_request_*`, `link_pull_request`) is not exposed in the provider's native tool declarations and `T3_ACP_MCP_NODE` is present, invoke that exact tool via terminal:
+```bash
+ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call <tool_name> '<json>'
+```
+This applies uniformly across Step 0a (`orchestrator_capabilities`), Step 3b (`delegate_task`), Step 3c (`task_cancel` / `t3_thread_list` / `t3_thread_read`), and PR Step 8 (`pull_request_*`). **NEVER** substitute `create_threads` or `t3_thread_launch` for `delegate_task`; if neither the native tool nor `T3_ACP_MCP_NODE` is available, **STOP and report the missing capability**.
 
 Configuration precedence (highest to lowest):
 1. **Per-invocation overrides** parsed from the user's message (natural language or `key=value`):
@@ -137,10 +144,13 @@ Priority table implemented by `t3-cr-state.sh next`:
        --owner "$PARENT_THREAD_ID" --provider "$PROV" --model "$MODEL" --options-json "$OPTS_JSON"
      ```
      Capture `CLIENT_REQUEST_ID`.
-   - **Call `delegate_task`**:
-     - `role: "review"`, `mode: "async"`, `isolation: "shared"`, `clientRequestId: "$CLIENT_REQUEST_ID"`
-     - `target: { providerInstanceId: "$PROV", model: "$MODEL", options: <parsed OPTS_JSON> }`
-     - `task`: exact contents of `$ROUND_DIR/prompt.md` (with a one-line header identifying slot & reviewer model).
+   - **Call `delegate_task` (HARD DISPATCH GUARDRAIL — NEVER USE `create_threads` / `t3_thread_launch`)**:
+     - **HARD PROHIBITION**: **NEVER** substitute `create_threads` or `t3_thread_launch` for `delegate_task` to create any review slot (those create top-level user threads, break `taskId`/`clientRequestId` CAS tracking, and leak orphan threads).
+     - **ACP Fallback**: if `delegate_task` (or any T3 MCP tool in Step 0/3c/8) is absent from native tool declarations and `T3_ACP_MCP_NODE` is present, invoke the exact tool name via Step 0's Universal ACP Fallback (`acp-mcp-call <tool_name> '<json>'`, e.g. `acp-mcp-call delegate_task '<json>'`). If neither is available, **STOP and report the missing dispatch capability to the user** — NEVER downgrade to `create_threads` or `t3_thread_launch`.
+     - Arguments:
+       - `role: "review"`, `mode: "async"`, `isolation: "shared"`, `clientRequestId: "$CLIENT_REQUEST_ID"`
+       - `target: { providerInstanceId: "$PROV", model: "$MODEL", options: <parsed OPTS_JSON> }`
+       - `task`: exact contents of `$ROUND_DIR/prompt.md` (with a one-line header identifying slot & reviewer model).
    - **Immediately record dispatch metadata**:
      ```bash
      bash "$T3_STATE" record-dispatch "$ROUND_DIR" --slot "$SLOT" --attempt "$ATTEMPT" \

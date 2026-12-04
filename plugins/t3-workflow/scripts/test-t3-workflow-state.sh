@@ -1,0 +1,385 @@
+#!/usr/bin/env bash
+# test-t3-workflow-state.sh — self-contained regression suite for plugins/t3-workflow (v1.3.0).
+# Usage: bash plugins/t3-workflow/scripts/test-t3-workflow-state.sh   (exit 0 = all pass)
+
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+WF_STATE="$HERE/t3-workflow-state.sh"
+WF_INSTALL="$HERE/install-skills.sh"
+REPO_ROOT=$(cd "$HERE/../../.." && pwd -P)
+CR_STATE="$REPO_ROOT/plugins/t3-cr-loop/scripts/t3-cr-state.sh"
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/t3-wf-test.XXXXXX") || exit 2
+trap 'rm -rf "$TMP"' EXIT
+PASS=0; FAIL=0
+
+ok()     { PASS=$((PASS + 1)); }
+bad()    { FAIL=$((FAIL + 1)); printf 'FAIL: %s\n' "$*"; }
+expect() { if [ "$2" = "$3" ]; then ok; else bad "$1: expected '$2', got '$3'"; fi; }
+kv()     { sed -n "s/^$1=//p" | head -n 1; }
+
+# Setup main repo + two linked worktrees
+MAIN="$TMP/repo"
+WT1="$TMP/wt1"
+WT2="$TMP/wt2"
+mkdir -p "$MAIN" && cd "$MAIN" || exit 2
+git init -q -b main .
+git config user.email test@example.invalid
+git config user.name Test
+printf 'contract v1\n' > contract.txt
+printf 'test v1\n' > test.txt
+printf 'impl v0\n' > impl.txt
+git add . && git commit -qm base
+BASE_SHA=$(git rev-parse main)
+
+git worktree add -q -b feat/task-a "$WT1" main
+git worktree add -q -b feat/task-b "$WT2" main
+
+# --- 1. Pure read-only pre-init checks create ZERO files ---
+cd "$WT1" || exit 2
+p_wt1=$(bash "$WF_STATE" path)
+SF1=$(printf '%s\n' "$p_wt1" | kv STATE_FILE)
+expect "wt1 path reports EXISTS=0 before init" "0" "$(printf '%s\n' "$p_wt1" | kv EXISTS)"
+expect "wt1 show --summary reports STATE_EXISTS=0" "0" "$(bash "$WF_STATE" show --summary | kv STATE_EXISTS)"
+bash "$WF_STATE" check-stage-ready --for stage2 >/dev/null 2>&1
+expect "check-stage-ready fails when uninitialized" "1" "$?"
+[ ! -e "$SF1" ] && [ ! -e "$(dirname "$SF1")/t3-workflow-state.lock" ] && ok || bad "read-only commands created state or lock file!"
+
+# --- 2. Linked worktree isolation + clean tree compatibility with git status & t3-cr-state.sh tree-clean ---
+cat > "$TMP/init1.json" <<JSON
+{
+  "stage": "stage1-planning",
+  "taskMeta": {
+    "taskTitle": "Task A",
+    "targetBranch": "main",
+    "baseRef": "main",
+    "expectedBaseSha": "$BASE_SHA",
+    "hasTrellis": true,
+    "workflowTier": "tdd",
+    "implementationAuthorized": false,
+    "publishAuthorized": true,
+    "coordinatorThreadId": "coord-1",
+    "taskThreadId": "task-a-1",
+    "modelConfig": {
+      "HOST": { "providerInstanceId": "antigravity", "model": "gemini-4-neon" },
+      "BLUE": { "providerInstanceId": "claudeAgent", "model": "claude-opus-5-5" },
+      "RED": { "providerInstanceId": "codex", "model": "gpt-6.2-sol" }
+    }
+  }
+}
+JSON
+bash "$WF_STATE" init --file "$TMP/init1.json" >/dev/null
+expect "wt1 init succeeds" "0" "$?"
+bash "$WF_STATE" init --file "$TMP/init1.json" >/dev/null 2>&1
+expect "duplicate init without --force fails" "2" "$?"
+
+cd "$WT2" || exit 2
+SF2=$(bash "$WF_STATE" path | kv STATE_FILE)
+[ "$SF1" != "$SF2" ] && ok || bad "linked worktrees share state file path ($SF1)!"
+expect "wt2 remains uninitialized after wt1 init" "0" "$(bash "$WF_STATE" path | kv EXISTS)"
+bash "$WF_STATE" init --file "$TMP/init1.json" >/dev/null
+expect "wt2 init independent of wt1" "0" "$?"
+
+cd "$WT1" || exit 2
+porc=$(git status --porcelain=v1 --untracked-files=all --ignored=traditional --ignore-submodules=none)
+expect "wt1 git status remains completely clean after state init" "" "$porc"
+if [ -f "$CR_STATE" ]; then
+  expect "t3-cr-state.sh tree-clean stays clean with t3-workflow-state.json" "TREE=clean" "$(bash "$CR_STATE" tree-clean | head -n 1)"
+fi
+
+# --- 3. Stage 1 -> Stage 2 readiness gate ---
+out_s2_fail=$(bash "$WF_STATE" check-stage-ready --for stage2)
+expect "stage2 fails while unauthorized and missing planCommitSha" "1:0" "$?:$(printf '%s\n' "$out_s2_fail" | kv READY)"
+
+mkdir -p .trellis/tasks/01-task-a
+printf '# PRD\n' > .trellis/tasks/01-task-a/prd.md
+git add .trellis && git commit -qm "chore(plan): lock tri-plan for task-a"
+PLAN_SHA=$(git rev-parse HEAD)
+
+bash "$WF_STATE" patch --json "{\"taskMeta\":{\"taskDir\":\".trellis/tasks/01-task-a\",\"planCommitSha\":\"$PLAN_SHA\",\"implementationAuthorized\":true}}" >/dev/null
+expect "patch planCommitSha & authorization succeeds" "0" "$?"
+out_s2_ok=$(bash "$WF_STATE" check-stage-ready --for stage2)
+expect "stage2 passes after clean plan commit & auth" "0:1" "$?:$(printf '%s\n' "$out_s2_ok" | kv READY)"
+
+# Dirty tree blocks stage2
+printf 'untracked\n' > dirty.tmp
+out_s2_dirty=$(bash "$WF_STATE" check-stage-ready --for stage2)
+expect "stage2 fails when working tree is dirty" "1:0" "$?:$(printf '%s\n' "$out_s2_dirty" | kv READY)"
+rm -f dirty.tmp
+
+# --- 4. Ownership upserts, deduplication, merge-preservation & validation ---
+# Pre-dispatch delegate registration by clientRequestId, then partial update adding taskId (must merge & deduplicate!)
+out_d1=$(bash "$WF_STATE" upsert-delegate --json '{"role":"blue","step":"step2","generation":1,"clientRequestId":"crid-blue-1","hasWorktree":true,"terminalState":"active","disposition":"active"}')
+expect "upsert-delegate pre-dispatch count=1" "0:1" "$?:$(printf '%s\n' "$out_d1" | kv DELEGATE_COUNT)"
+out_d1b=$(bash "$WF_STATE" upsert-delegate --json "{\"clientRequestId\":\"crid-blue-1\",\"taskId\":\"tid-blue-1\",\"childThreadId\":\"ct-blue-1\",\"canonicalWorktreePath\":\"/tmp/wt-blue\",\"branch\":\"tmp/blue\",\"headSha\":\"$PLAN_SHA\",\"terminalState\":\"active\",\"disposition\":\"active\"}")
+expect "upsert-delegate merges by clientRequestId (count still 1)" "0:1" "$?:$(printf '%s\n' "$out_d1b" | kv DELEGATE_COUNT)"
+# Partial terminalState update by taskId ONLY must NOT wipe clientRequestId, childThreadId, or canonicalWorktreePath!
+bash "$WF_STATE" upsert-delegate --json '{"taskId":"tid-blue-1","terminalState":"completed","disposition":"integrated"}' >/dev/null
+expect "partial update by taskId succeeds" "0" "$?"
+d1_json=$(bash "$WF_STATE" show --section ownership)
+printf '%s\n' "$d1_json" | grep -q '"clientRequestId" : "crid-blue-1"' && printf '%s\n' "$d1_json" | grep -q '"/tmp/wt-blue"' && ok || bad "partial delegate update wiped identity/worktree fields!"
+
+# Add second delegate (red); conflicting taskId+clientRequestId across two entries MUST fail closed!
+bash "$WF_STATE" upsert-delegate --json "{\"role\":\"red\",\"step\":\"step2\",\"generation\":1,\"clientRequestId\":\"crid-red-1\",\"taskId\":\"tid-red-1\",\"hasWorktree\":true,\"canonicalWorktreePath\":\"/tmp/wt-red\",\"branch\":\"tmp/red\",\"headSha\":\"$PLAN_SHA\",\"terminalState\":\"active\",\"disposition\":\"active\"}" >/dev/null
+expect "upsert second delegate succeeds" "0" "$?"
+bash "$WF_STATE" upsert-delegate --json '{"taskId":"tid-blue-1","clientRequestId":"crid-red-1","terminalState":"completed","disposition":"integrated"}' >/dev/null 2>&1
+expect "conflicting taskId & clientRequestId rejected fail-closed" "2" "$?"
+bash "$WF_STATE" upsert-delegate --json '{"taskId":"tid-blue-1","role":"red","terminalState":"completed","disposition":"integrated"}' >/dev/null 2>&1
+expect "immutable role change rejected fail-closed" "2" "$?"
+
+# Replay slot + simulator keyed by (hostId, udid) + build output
+bash "$WF_STATE" upsert-replay --json "{\"owner\":\"host-helper\",\"canonicalWorktreePath\":\"/tmp/wt-replay\",\"branch\":\"tmp/replay\",\"headSha\":\"$PLAN_SHA\",\"disposition\":\"replay-evidence-saved\"}" >/dev/null
+expect "upsert-replay succeeds" "0" "$?"
+bash "$WF_STATE" upsert-replay --json '{"owner":"not-host","canonicalWorktreePath":"/tmp/x","disposition":"active"}' >/dev/null 2>&1
+expect "upsert-replay rejects non-host-helper owner" "2" "$?"
+bash "$WF_STATE" upsert-simulator --json '{"udid":"SIM-123","hostId":"local","origin":"session-created","openedInDevicePanel":true,"disposition":"active"}' >/dev/null
+expect "upsert-simulator (local, SIM-123) succeeds" "0" "$?"
+# Same UDID on a second hostId MUST NOT overwrite local host's simulator!
+out_s2h=$(bash "$WF_STATE" upsert-simulator --json '{"udid":"SIM-123","hostId":"ssh-mac-2","origin":"pre-existing","openedInDevicePanel":false,"disposition":"active"}')
+expect "upsert-simulator keys by (hostId, udid) -> count=2" "0:2" "$?:$(printf '%s\n' "$out_s2h" | kv SIMULATOR_COUNT)"
+# Updating same (hostId, udid) with conflicting origin MUST fail closed!
+bash "$WF_STATE" upsert-simulator --json '{"udid":"SIM-123","hostId":"local","origin":"pre-existing","disposition":"closed"}' >/dev/null 2>&1
+expect "upsert-simulator rejects origin mutation" "2" "$?"
+bash "$WF_STATE" upsert-build-output --json '{"path":"/tmp/dd-1","kind":"derived-data","disposition":"active"}' >/dev/null
+expect "upsert-build-output succeeds" "0" "$?"
+
+# Explicit empty terminalState / disposition on existing delegate MUST fail closed (exit 2), NOT silently preserve old value!
+bash "$WF_STATE" upsert-delegate --json '{"taskId":"tid-blue-1","terminalState":""}' >/dev/null 2>&1
+expect "explicit empty terminalState rejected fail-closed" "2" "$?"
+bash "$WF_STATE" upsert-delegate --json '{"taskId":"tid-blue-1","disposition":""}' >/dev/null 2>&1
+expect "explicit empty disposition rejected fail-closed" "2" "$?"
+
+# Strict typed JSON checks: duplicate keys, numeric string forgery (taskTitle: 42), non-finite 1e999, and direct planCalibration patch MUST fail closed!
+bash "$WF_STATE" patch --json '{"stage":"stage2-implementing","stage":"stage3-cr-pr"}' >/dev/null 2>&1
+expect "duplicate JSON key rejected" "2" "$?"
+bash "$WF_STATE" patch --json '{"taskMeta":{"taskTitle":42}}' >/dev/null 2>&1
+expect "number masquerading as string (taskTitle: 42) rejected" "2" "$?"
+bash "$WF_STATE" patch --json '{"taskMeta":{"modelConfig":{"HOST":{"x":1e999}}}}' >/dev/null 2>&1
+expect "non-finite JSON number (1e999) rejected fail-closed" "2" "$?"
+bash "$WF_STATE" patch --json '{"planCalibration":{"status":"passed"}}' >/dev/null 2>&1
+expect "patch cannot forge planCalibration" "2" "$?"
+bash "$WF_STATE" patch --json '{"stage":"stage2-calibrated"}' >/dev/null 2>&1
+expect "patch cannot forge stage2-calibrated" "2" "$?"
+
+# Non-canonical repo-relative paths rejected fail-closed by compute-red-tree
+bash "$WF_STATE" compute-red-tree --paths "./contract.txt" >/dev/null 2>&1
+expect "compute-red-tree rejects non-canonical ./ path" "2" "$?"
+bash "$WF_STATE" compute-red-tree --paths "sub/../contract.txt" >/dev/null 2>&1
+expect "compute-red-tree rejects .. traversal path" "2" "$?"
+
+# --- 5. Deterministic compute-red-tree (exact bytes, UTF-8/Chinese, leading/trailing spaces, NUL-file newlines, literal pathspecs) ---
+rt1=$(bash "$WF_STATE" compute-red-tree --paths "contract.txt,test.txt")
+RT1_HASH=$(printf '%s\n' "$rt1" | kv RED_INPUT_TREE)
+expect "compute-red-tree produces v1 hash and 0 missing" "2:0" "$(printf '%s\n' "$rt1" | kv PATH_COUNT):$(printf '%s\n' "$rt1" | kv MISSING_COUNT)"
+
+# Test Chinese filename + leading/trailing space filename + NUL-delimited path with newline!
+printf 'cn\n' > "中文用例.txt"
+printf 'sp\n' > " lead-space.txt "
+git add "中文用例.txt" " lead-space.txt " && git commit -qm "test: unicode and space paths"
+printf '%s\0%s\0' "中文用例.txt" " lead-space.txt " > "$TMP/null-paths.bin"
+rt_uni=$(bash "$WF_STATE" compute-red-tree --paths-null-file "$TMP/null-paths.bin")
+expect "compute-red-tree handles UTF-8 Chinese & leading/trailing space paths cleanly" "0:2:0" \
+  "$?:$(printf '%s\n' "$rt_uni" | kv PATH_COUNT):$(printf '%s\n' "$rt_uni" | kv MISSING_COUNT)"
+# Leading-space path must NOT collide with trimmed path!
+rt_trim=$(bash "$WF_STATE" compute-red-tree --paths "lead-space.txt")
+expect "trimmed path does not collide with leading/trailing space file (MISSING_COUNT=1)" "0:1" "$?:$(printf '%s\n' "$rt_trim" | kv MISSING_COUNT)"
+
+printf 'impl v1\n' > impl.txt
+git commit -qam "feat: implement task-a"
+IMPL_SHA=$(git rev-parse HEAD)
+RT1_SAME=$(bash "$WF_STATE" compute-red-tree --paths "contract.txt,test.txt" | kv RED_INPUT_TREE)
+expect "unrelated impl change keeps RED_INPUT_TREE identical" "$RT1_HASH" "$RT1_SAME"
+
+bash "$WF_STATE" patch --json "{\"stage\":\"stage2-implementing\",\"mergeState\":{\"contractSha\":\"$PLAN_SHA\",\"postRedHead\":\"$PLAN_SHA\",\"postRedHeadStatus\":\"valid\",\"postBlueHead\":\"$IMPL_SHA\",\"postBlueHeadStatus\":\"valid\",\"lastVerifiedStage\":\"green-verified\",\"lastRedInputTree\":\"$RT1_HASH\",\"lastRedInputPaths\":[\"contract.txt\",\"test.txt\"],\"activeMergeIntent\":{\"step\":\"apply-blue\",\"preHead\":\"$PLAN_SHA\",\"sourceSha\":\"$IMPL_SHA\",\"expectedTreeHash\":\"abc\",\"patchHash\":\"def\"}}}" >/dev/null
+expect "patch mergeState succeeds" "0" "$?"
+
+# --- 6. Plan Calibration Gate & Stage 3 / Cleanup readiness ---
+# Reject calibration while activeMergeIntent is open / active delegate remains!
+bash "$WF_STATE" record-calibration --json "{\"status\":\"passed\",\"implementedSha\":\"$IMPL_SHA\",\"verifiedTests\":[\"T1\"],\"redToGreenEvidence\":\"ok\",\"alignmentSummary\":\"ok\"}" >/dev/null 2>&1
+expect "record-calibration rejects while activeMergeIntent/active delegate open" "2" "$?"
+# Stage 3, cleanup, and reset MUST also fail while activeMergeIntent is open AND red delegate is still active!
+out_s3_blk=$(bash "$WF_STATE" check-stage-ready --for stage3)
+expect "stage3 blocked by activeMergeIntent + active delegate" "1:0" "$?:$(printf '%s\n' "$out_s3_blk" | kv READY)"
+bash "$WF_STATE" check-stage-ready --for cleanup >/dev/null 2>&1
+expect "cleanup blocked by activeMergeIntent + active delegate" "1" "$?"
+bash "$WF_STATE" reset --confirm >/dev/null 2>&1
+expect "reset refuses while activeMergeIntent/delegate open" "2" "$?"
+
+# Clear activeMergeIntent and mark red delegate completed
+bash "$WF_STATE" patch --json '{"mergeState":{"activeMergeIntent":null}}' >/dev/null
+bash "$WF_STATE" upsert-delegate --json '{"taskId":"tid-red-1","terminalState":"completed","disposition":"integrated"}' >/dev/null
+
+# Reject blank/empty verifiedTests, missing redToGreenEvidence on TDD, mismatched planCommitSha, wrong implementedSha, dirty tree
+bash "$WF_STATE" record-calibration --json "{\"status\":\"passed\",\"implementedSha\":\"$IMPL_SHA\",\"verifiedTests\":[\"\"],\"redToGreenEvidence\":\"ok\",\"alignmentSummary\":\"ok\"}" >/dev/null 2>&1
+expect "record-calibration rejects blank string in verifiedTests" "2" "$?"
+bash "$WF_STATE" record-calibration --json "{\"status\":\"passed\",\"implementedSha\":\"$IMPL_SHA\",\"verifiedTests\":[\"T1\"],\"redToGreenEvidence\":\"   \",\"alignmentSummary\":\"ok\"}" >/dev/null 2>&1
+expect "record-calibration rejects blank redToGreenEvidence on TDD" "2" "$?"
+bash "$WF_STATE" record-calibration --json "{\"status\":\"passed\",\"planCommitSha\":\"$BASE_SHA\",\"implementedSha\":\"$IMPL_SHA\",\"verifiedTests\":[\"T1\"],\"redToGreenEvidence\":\"ok\",\"alignmentSummary\":\"ok\"}" >/dev/null 2>&1
+expect "record-calibration rejects mismatched planCommitSha" "2" "$?"
+bash "$WF_STATE" record-calibration --json "{\"status\":\"passed\",\"implementedSha\":\"$PLAN_SHA\",\"verifiedTests\":[\"T1\"],\"redToGreenEvidence\":\"ok\",\"alignmentSummary\":\"ok\"}" >/dev/null 2>&1
+expect "record-calibration rejects mismatched implementedSha" "2" "$?"
+printf 'tmp\n' > stray.tmp
+bash "$WF_STATE" record-calibration --json "{\"status\":\"passed\",\"implementedSha\":\"$IMPL_SHA\",\"verifiedTests\":[\"T1\"],\"redToGreenEvidence\":\"ok\",\"alignmentSummary\":\"ok\"}" >/dev/null 2>&1
+expect "record-calibration rejects dirty tree" "2" "$?"
+rm -f stray.tmp
+
+# Fake nonexistent contractSha (valid 40-hex format but not a real commit) MUST fail record-calibration & stage3!
+FAKE_SHA="deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+bash "$WF_STATE" patch --json "{\"mergeState\":{\"contractSha\":\"$FAKE_SHA\"}}" >/dev/null
+bash "$WF_STATE" record-calibration --json "{\"status\":\"passed\",\"implementedSha\":\"$IMPL_SHA\",\"verifiedTests\":[\"T1\"],\"redToGreenEvidence\":\"ok\",\"alignmentSummary\":\"ok\"}" >/dev/null 2>&1
+expect "record-calibration rejects nonexistent contractSha" "2" "$?"
+bash "$WF_STATE" patch --json "{\"mergeState\":{\"contractSha\":\"$PLAN_SHA\"}}" >/dev/null
+
+# Record valid calibration
+out_cal=$(bash "$WF_STATE" record-calibration --json "{\"status\":\"passed-with-notes\",\"implementedSha\":\"$IMPL_SHA\",\"changedFiles\":[\"impl.txt\"],\"keyContracts\":[\"contract.txt\"],\"verifiedTests\":[\"T1\",\"T2\"],\"redToGreenEvidence\":\"T1/T2 red->green\",\"alignmentSummary\":\"100% aligned with minor helper extraction\",\"minorAdjustments\":[\"extracted helper\"],\"crFocusNotes\":[\"check concurrency\"]}")
+expect "record-calibration advances stage to stage2-calibrated" "0:stage2-calibrated" "$?:$(printf '%s\n' "$out_cal" | kv STAGE)"
+
+# Stage 3 & cleanup both READY=1!
+out_s3_ok=$(bash "$WF_STATE" check-stage-ready --for stage3)
+expect "stage3 passes when calibrated, clean, terminal, and red tree matches" "0:1:0" "$?:$(printf '%s\n' "$out_s3_ok" | kv READY):$(printf '%s\n' "$out_s3_ok" | kv REPLAY_NEEDED)"
+
+# Re-verify stage3 rejects nonexistent contractSha even after calibration passed!
+bash "$WF_STATE" patch --json "{\"mergeState\":{\"contractSha\":\"$FAKE_SHA\"}}" >/dev/null
+out_s3_fake=$(bash "$WF_STATE" check-stage-ready --for stage3)
+expect "stage3 rejects nonexistent contractSha" "1:0" "$?:$(printf '%s\n' "$out_s3_fake" | kv READY)"
+bash "$WF_STATE" patch --json "{\"mergeState\":{\"contractSha\":\"$PLAN_SHA\"}}" >/dev/null
+
+out_cl_ok=$(bash "$WF_STATE" check-stage-ready --for cleanup)
+expect "cleanup passes and reports full restored counts (2 sims across 2 hosts!)" "0:1:2:1:2:1" \
+  "$?:$(printf '%s\n' "$out_cl_ok" | kv READY):$(printf '%s\n' "$out_cl_ok" | kv DELEGATE_COUNT):$(printf '%s\n' "$out_cl_ok" | kv REPLAY_SLOT_COUNT):$(printf '%s\n' "$out_cl_ok" | kv SIMULATOR_COUNT):$(printf '%s\n' "$out_cl_ok" | kv BUILD_OUTPUT_COUNT)"
+
+# Modifying test.txt moves HEAD & changes RED_INPUT_TREE -> record-calibration MUST reject stale lastRedInputTree on TDD!
+printf 'test v2\n' > test.txt
+git commit -qam "test: tweak assertion"
+NEW_HEAD=$(git rev-parse HEAD)
+bash "$WF_STATE" record-calibration --json "{\"status\":\"passed\",\"implementedSha\":\"$NEW_HEAD\",\"verifiedTests\":[\"T1\",\"T2\"],\"redToGreenEvidence\":\"T1/T2\",\"alignmentSummary\":\"recalibrated\"}" >/dev/null 2>&1
+expect "TDD record-calibration rejects stale lastRedInputTree before replay" "2" "$?"
+out_s3_rep=$(bash "$WF_STATE" check-stage-ready --for stage3)
+expect "stage3 detects stale lastRedInputTree (REPLAY_NEEDED=1)" "1:0:1" "$?:$(printf '%s\n' "$out_s3_rep" | kv READY):$(printf '%s\n' "$out_s3_rep" | kv REPLAY_NEEDED)"
+
+# Check-stage-ready exits 2 (not 255!) on branch mismatch!
+git checkout -q -b feat/other-branch
+bash "$WF_STATE" check-stage-ready --for stage3 >/dev/null 2>&1
+expect "check-stage-ready exits 2 on branch mismatch" "2" "$?"
+bash "$WF_STATE" show --summary >/dev/null 2>&1
+expect "show fails closed with exit 2 on branch mismatch" "2" "$?"
+expect "show --allow-branch-mismatch reads stored branch" "feat/task-a" "$(bash "$WF_STATE" show --summary --allow-branch-mismatch | kv TASK_BRANCH)"
+git checkout -q feat/task-a
+
+# Default-initialized wt2 (unauthorized, no planCommitSha, no contractSha) MUST NOT pass record-calibration or stage3!
+cd "$WT2" || exit 2
+bash "$WF_STATE" record-calibration --json "{\"status\":\"passed\",\"implementedSha\":\"$(git rev-parse HEAD)\",\"verifiedTests\":[\"T1\"],\"redToGreenEvidence\":\"ok\",\"alignmentSummary\":\"fake\"}" >/dev/null 2>&1
+expect "wt2 rejects record-calibration while implementationAuthorized=false" "2" "$?"
+
+# --- 7b. Round 3 regressions: stage1 rollback clears calibration, single-track skips stale Red, integer 1.0, check-stage-ready locking, non-ASCII UTF-8 ---
+cd "$WT1" || exit 2
+# (a) JSON Schema integer 1.0 & scientific 10000000000000000000e-19 accepted & normalized to 1; 1.5 and 0.0 rejected!
+bash "$WF_STATE" upsert-delegate --json '{"role":"blue","step":"step4-fix","generation":1.0,"clientRequestId":"crid-int-norm","taskId":"tid-int-norm","hasWorktree":false,"terminalState":"completed","disposition":"integrated"}' >/dev/null
+expect "upsert-delegate accepts JSON integer 1.0 (schema parity)" "0" "$?"
+bash "$WF_STATE" show --section ownership | grep -q '"generation" : 1,' && ok || bad "generation 1.0 not normalized to canonical integer 1!"
+bash "$WF_STATE" upsert-delegate --json '{"role":"blue","step":"step4-fix","generation":10000000000000000000e-19,"clientRequestId":"crid-int-sci","taskId":"tid-int-sci","hasWorktree":false,"terminalState":"completed","disposition":"integrated"}' >/dev/null
+expect "upsert-delegate accepts scientific integer 10000000000000000000e-19 == 1" "0" "$?"
+bash "$WF_STATE" upsert-delegate --json '{"role":"blue","step":"step4-fix","generation":1e+0000000000,"clientRequestId":"crid-int-zexp","taskId":"tid-int-zexp","hasWorktree":false,"terminalState":"completed","disposition":"integrated"}' >/dev/null
+expect "upsert-delegate accepts leading-zero exponent 1e+0000000000 == 1" "0" "$?"
+bash "$WF_STATE" upsert-delegate --json '{"role":"blue","step":"step4-fix","generation":0.01e+0000000002,"clientRequestId":"crid-int-zexp2","taskId":"tid-int-zexp2","hasWorktree":false,"terminalState":"completed","disposition":"integrated"}' >/dev/null
+expect "upsert-delegate accepts leading-zero exponent 0.01e+0000000002 == 1" "0" "$?"
+bash "$WF_STATE" upsert-delegate --json '{"role":"blue","step":"step4-fix","generation":1.5,"clientRequestId":"crid-int-bad","taskId":"tid-int-bad","hasWorktree":false,"terminalState":"completed","disposition":"integrated"}' >/dev/null 2>&1
+expect "upsert-delegate rejects non-integer 1.5" "2" "$?"
+bash "$WF_STATE" upsert-delegate --json '{"role":"blue","step":"step4-fix","generation":0.0,"clientRequestId":"crid-int-zero","taskId":"tid-int-zero","hasWorktree":false,"terminalState":"completed","disposition":"integrated"}' >/dev/null 2>&1
+expect "upsert-delegate rejects zero 0.0" "2" "$?"
+
+# Non-ASCII Chinese path error message in compute-red-tree MUST preserve exact UTF-8 (no mojibake)!
+err_cn_path=$(bash "$WF_STATE" compute-red-tree --paths './中文用例.txt' 2>&1); rc_cn_path=$?
+expect "compute-red-tree rejects non-canonical ./中文用例.txt" "2" "$rc_cn_path"
+printf '%s\n' "$err_cn_path" | grep -q './中文用例.txt' && ok || bad "Chinese path error message mojibake: $err_cn_path"
+
+# (b) Single-track switching with stale lastRedInputPaths/Tree MUST pass stage3!
+bash "$WF_STATE" patch --json '{"taskMeta":{"workflowTier":"single-track"},"mergeState":{"lastRedInputTree":"v1:stale0000"}}' >/dev/null
+expect "patch switching to single-track with stale Red tree succeeds" "0" "$?"
+bash "$WF_STATE" record-calibration --json "{\"status\":\"passed\",\"implementedSha\":\"$(git rev-parse HEAD)\",\"verifiedTests\":[\"T-SINGLE\"],\"alignmentSummary\":\"Single track calibrated\"}" >/dev/null
+expect "record-calibration succeeds on single-track despite stale Red hash" "0" "$?"
+out_st3=$(bash "$WF_STATE" check-stage-ready --for stage3)
+expect "check-stage-ready --for stage3 passes on single-track with stale Red inputs" "0:1" "$?:$(printf '%s\n' "$out_st3" | kv READY)"
+
+# (c) Rolling stage back to stage1-planning clears stale calibration & blocks stage3!
+bash "$WF_STATE" patch --json '{"stage":"stage1-planning"}' >/dev/null
+expect "patch back to stage1-planning succeeds" "0" "$?"
+expect "rollback to stage1-planning resets planCalibration.status to pending" "pending" "$(bash "$WF_STATE" show --summary | kv CALIBRATION_STATUS)"
+out_s1_s3=$(bash "$WF_STATE" check-stage-ready --for stage3 2>&1); rc_s1_s3=$?
+expect "check-stage-ready --for stage3 fails when stage is stage1-planning" "1:0" "$rc_s1_s3:$(printf '%s\n' "$out_s1_s3" | kv READY)"
+
+# (d) check-stage-ready honors flock (cannot race with a concurrent writer holding state lock!)
+LOCK1="$(dirname "$SF1")/t3-workflow-state.lock"
+perl -MFcntl=:flock,O_RDWR,O_CREAT -e '
+  sysopen(my $fh, $ARGV[0], O_RDWR|O_CREAT, 0600) or die $!;
+  flock($fh, LOCK_EX) or die $!;
+  open my $sig, ">", $ARGV[1] or die $!; print $sig "locked\n"; close $sig;
+  select(undef, undef, undef, 0.8);
+  close $fh;
+' "$LOCK1" "$TMP/lock.ready" &
+PID_LOCK=$!
+while [ ! -f "$TMP/lock.ready" ]; do sleep 0.05; done
+t0=$(perl -MTime::HiRes=time -e 'print time')
+bash "$WF_STATE" check-stage-ready --for cleanup >/dev/null 2>&1
+t1=$(perl -MTime::HiRes=time -e 'print time')
+wait "$PID_LOCK"
+waited=$(perl -e 'print (($ARGV[1] - $ARGV[0]) >= 0.4 ? "1" : "0")' "$t0" "$t1")
+expect "check-stage-ready serialized under t3-workflow-state.lock" "1" "$waited"
+
+# (e) Non-ASCII Chinese worktree directory & branch name preserved without mojibake!
+CN_REPO="$TMP/中文工作区"
+mkdir -p "$CN_REPO"
+(
+  cd "$CN_REPO" || exit 2
+  git init -q -b main .
+  git config user.email test@example.com
+  git config user.name Tester
+  echo hi > readme.md && git add . && git commit -qm init
+  git checkout -q -b "功能分支"
+  bash "$WF_STATE" init >/dev/null
+  out_cn_json=$(bash "$WF_STATE" show)
+  out_cn_sum=$(bash "$WF_STATE" show --summary)
+  printf '%s\n' "$out_cn_json" > "$TMP/cn.json"
+  printf '%s\n' "$out_cn_sum" > "$TMP/cn.sum"
+)
+grep -q "中文工作区" "$TMP/cn.json" && ok || bad "Chinese worktreeRoot mojibake in show JSON!"
+grep -q '"taskBranch" : "功能分支"' "$TMP/cn.json" && ok || bad "Chinese taskBranch mojibake in show JSON!"
+expect "Chinese taskBranch exact in show --summary" "功能分支" "$(kv TASK_BRANCH < "$TMP/cn.sum")"
+
+cd "$WT1" || exit 2
+
+# Reset archives cleanly
+out_rst=$(bash "$WF_STATE" reset --confirm)
+expect "reset --confirm succeeds once all delegates terminal" "0" "$?"
+ARCH=$(printf '%s\n' "$out_rst" | kv ARCHIVED)
+[ -f "$ARCH" ] && [ ! -e "$SF1" ] && ok || bad "reset did not archive $SF1 cleanly!"
+
+# Symlink refusal
+ln -s "$ARCH" "$SF1"
+bash "$WF_STATE" show --summary >/dev/null 2>&1
+expect "symlink at STATE_FILE refused fail-closed" "2" "$?"
+rm -f "$SF1"
+
+# --- 8. Cross-skill guardrails & install-skills verification ---
+for f in \
+  "$REPO_ROOT/plugins/t3-cr-loop/references/review-protocol.md" \
+  "$REPO_ROOT/plugins/t3-cr-loop/skills/t3-cr-loop/SKILL.md" \
+  "$REPO_ROOT/plugins/t3-cr-loop/skills/t3-cr-loop-merge/SKILL.md" \
+  "$REPO_ROOT/plugins/t3-cr-loop/skills/t3-cr-loop-pr/SKILL.md" \
+  "$REPO_ROOT/plugins/t3-tri-plan/references/plan-protocol.md" \
+  "$REPO_ROOT/plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md"
+do
+  grep -q "create_threads" "$f" && grep -q "T3_ACP_MCP_NODE" "$f" && ok || bad "missing create_threads ban or T3_ACP_MCP_NODE fallback in $f"
+done
+
+OTHER_REPO="$TMP/other-wf-repo"
+mkdir -p "$OTHER_REPO" && (cd "$OTHER_REPO" && git init -q -b main .)
+bash "$WF_INSTALL" --project "$OTHER_REPO" >/dev/null
+expect "t3-workflow install-skills into separate repo" "0" "$?"
+out_chk=$(bash "$WF_INSTALL" --project "$OTHER_REPO" --check)
+expect "t3-workflow install-skills --check passes (3 skills)" "0:3" "$?:$(printf '%s\n' "$out_chk" | grep -c '^OK ')"
+bash "$WF_INSTALL" --project "$OTHER_REPO" --uninstall >/dev/null
+expect "t3-workflow install-skills --uninstall clean" "0" "$?"
+
+printf '%s passed, %s failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]
