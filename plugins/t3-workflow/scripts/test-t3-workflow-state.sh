@@ -371,6 +371,14 @@ for f in \
 do
   grep -q "create_threads" "$f" && grep -q "T3_ACP_MCP_NODE" "$f" && ok || bad "missing create_threads ban or T3_ACP_MCP_NODE fallback in $f"
 done
+for ref in \
+  "$REPO_ROOT/plugins/t3-workflow/references/coordinator-templates.md" \
+  "$REPO_ROOT/plugins/t3-workflow/references/tdd-recovery-and-edge-cases.md" \
+  "$REPO_ROOT/plugins/t3-cr-loop/references/edge-cases.md" \
+  "$REPO_ROOT/plugins/t3-cr-loop/references/pr-fallback-and-recovery.md"
+do
+  [ -f "$ref" ] && ok || bad "missing on-demand cold-path reference $ref"
+done
 
 OTHER_REPO="$TMP/other-wf-repo"
 mkdir -p "$OTHER_REPO" && (cd "$OTHER_REPO" && git init -q -b main .)

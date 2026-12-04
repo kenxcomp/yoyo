@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # t3-cr-state.sh — configuration, branch state machine, active-round CAS coordinator,
-# and findings ledger for the t3-cr-loop T3 Code plugin (v1.2.1).
+# and findings ledger for the t3-cr-loop T3 Code plugin (v1.3.0).
 #
 # Subcommands:
 #   config-path
@@ -21,6 +21,7 @@
 #   ack-rules FP [--base REF] [--ignore-project-config] [NOTE...]
 #   accept-risk RISK_FP (--all | --classes C1,C2) [--base REF] [--ignore-project-config] --reason TEXT
 #   mark-converged [--post-rebase] [--base REF] [--round ROUND_DIR] [--ignore-project-config]
+#   verify-final-gate --base REF [--head SHA] [--ignore-project-config]
 #   release-state get | set KEY=VAL... | clear
 #   diagnose [--base REF] [--ignore-project-config]
 #   note TEXT...
@@ -38,7 +39,7 @@
 
 set -u
 
-SELF_VERSION="1.2.1"
+SELF_VERSION="1.3.0"
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 RULES="$HERE/review-rules.sh"
 PARSER="$HERE/parse-review.pl"
@@ -171,6 +172,7 @@ with_branch_lock() {
     open(my $nine, "+<&=", 9) or do { print STDERR "t3-cr-state: fd 9: $!\n"; exit 2 };
     defined fcntl($nine, F_SETFD, 0) or do { print STDERR "t3-cr-state: fcntl(F_SETFD): $!\n"; exit 2 };
     $ENV{T3_CR_LOCK_HELD} = 1;
+    $ENV{T3_CR_LOCK_PATH} = $f;
     exec @ARGV or do { print STDERR "t3-cr-state: exec: $!\n"; exit 2 };
   ' -- "$lockfile" bash "$(self_path)" "$@"
 }
@@ -1438,17 +1440,26 @@ cmd_next() {
   last=$(sget last_reviewed_head); lrb=$(sget last_reviewed_base_sha)
   lcm=$(sget last_clean_mode)
   bch=$(sget base_converged_head); bcb=$(sget base_converged_base_sha); bcp=$(sget base_converged_skip_p3)
+  prh=$(sget post_rebase_confirmed_head); prb=$(sget post_rebase_confirmed_base_sha); prp=$(sget post_rebase_confirmed_skip_p3); prr=$(sget post_rebase_confirmed_round)
+  if [ -z "$prp" ] && [ -n "$prh" ] && [ -n "$prr" ] && [ "$prr" = "$(snum latest_finished_round)" ] && [ "$(sget last_clean_head)" = "$prh" ] && [ "$(sget last_clean_base_sha)" = "$prb" ]; then
+    prp=$(sget last_clean_skip_p3)
+  fi
 
   # Priority 3: already converged on this exact HEAD/base/policy
   if [ "$cs_explicit" -eq 0 ]; then
-    if [ "$cs" -ge 2 ] && [ "$lcm" = "full" ]; then
-      printf 'PURPOSE=converged\nMODE=converged\nCLEAN_STREAK=%s\nCONVERGED_HEAD=%s\nCONVERGED_BASE_SHA=%s\nREASON=already converged on this HEAD/base/policy\n' \
-        "$cs" "$head" "$(sget last_clean_base_sha)"
+    if [ -n "$bch" ] && [ "$bch" = "$head" ] && [ "$bcp" = "$SKIP_P3" ] && { [ -z "$base_sha" ] || [ "$bcb" = "$base_sha" ]; }; then
+      printf 'PURPOSE=converged\nMODE=converged\nCONVERGENCE_RECORDED=1\nCLEAN_STREAK=%s\nCONVERGED_HEAD=%s\nCONVERGED_BASE_SHA=%s\nREASON=recorded convergence already holds for this HEAD/base/policy\n' \
+        "$cs" "$bch" "$bcb"
       return 0
     fi
-    if [ -n "$bch" ] && [ "$bch" = "$head" ] && [ "$bcp" = "$SKIP_P3" ] && { [ -z "$base_sha" ] || [ "$bcb" = "$base_sha" ]; }; then
-      printf 'PURPOSE=converged\nMODE=converged\nCLEAN_STREAK=%s\nCONVERGED_HEAD=%s\nCONVERGED_BASE_SHA=%s\nREASON=recorded convergence already holds for this HEAD/base/policy\n' \
-        "$cs" "$bch" "$bcb"
+    if [ -n "$bch" ] && [ -n "$prh" ] && [ "$prh" = "$head" ] && [ "$prp" = "$SKIP_P3" ] && { [ -z "$base_sha" ] || [ "$prb" = "$base_sha" ]; }; then
+      printf 'PURPOSE=converged\nMODE=converged\nCONVERGENCE_RECORDED=1\nPOST_REBASE_CONFIRMED=1\nCLEAN_STREAK=%s\nCONVERGED_HEAD=%s\nCONVERGED_BASE_SHA=%s\nREASON=recorded post-rebase confirmation already holds for this HEAD/base/policy\n' \
+        "$cs" "$prh" "$prb"
+      return 0
+    fi
+    if [ "$cs" -ge 2 ] && [ "$lcm" = "full" ]; then
+      printf 'PURPOSE=converged\nMODE=converged\nCONVERGENCE_RECORDED=0\nCLEAN_STREAK=%s\nCONVERGED_HEAD=%s\nCONVERGED_BASE_SHA=%s\nREASON=two clean rounds passed on this HEAD/base/policy — run mark-converged before step 8\n' \
+        "$cs" "$head" "$(sget last_clean_base_sha)"
       return 0
     fi
   fi
@@ -2823,7 +2834,7 @@ cmd_finish() {
   new_lcp=$(sget last_clean_skip_p3); new_lcm=$(sget last_clean_mode)
   new_bch=$(sget base_converged_head); new_bcb=$(sget base_converged_base_sha)
   new_bcp=$(sget base_converged_skip_p3); new_bcr=$(sget base_converged_round)
-  new_prh=$(sget post_rebase_confirmed_head); new_prb=$(sget post_rebase_confirmed_base_sha); new_prr=$(sget post_rebase_confirmed_round)
+  new_prh=$(sget post_rebase_confirmed_head); new_prb=$(sget post_rebase_confirmed_base_sha); new_prp=$(sget post_rebase_confirmed_skip_p3); new_prr=$(sget post_rebase_confirmed_round)
   rp_fp=""; rp_verdict=""; rp_round=""; rp_head=""; rp_base=""; rp_p3=""; rp_mode=""; rp_tf=""; rp_hm=""; rp_raf=""
   rk_fp=""; rk_round=""; rk_head=""; rk_base=""; rk_p3=""; rk_mode=""; rk_purpose=""; rk_tf=""; rk_hm=""; rk_classes=""; rk_ro=""; rk_rfp=""
   rk_pbch=""; rk_pbcb=""; rk_pbcp=""; rk_pbcr=""
@@ -2848,7 +2859,7 @@ cmd_finish() {
       fi
       new_cs=0; new_lch=""; new_lcb=""; new_lcp=""; new_lcm=""
       new_bch=""; new_bcb=""; new_bcp=""; new_bcr=""
-      new_prh=""; new_prb=""; new_prr=""
+      new_prh=""; new_prb=""; new_prp=""; new_prr=""
       if [ "$risk_acceptable" = "1" ]; then
         rk_fp=$(compute_risk_fp "$n" "$risk_classes" "$reviewed" "$rbase" "$SKIP_P3")
         rk_round="$n"; rk_head="$reviewed"; rk_base="$rbase"; rk_p3="$SKIP_P3"
@@ -2964,6 +2975,7 @@ cmd_finish() {
     "base_converged_round=$new_bcr" \
     "post_rebase_confirmed_head=$new_prh" \
     "post_rebase_confirmed_base_sha=$new_prb" \
+    "post_rebase_confirmed_skip_p3=$new_prp" \
     "post_rebase_confirmed_round=$new_prr" \
     "rules_pending_fp=$rp_fp" \
     "rules_pending_verdict=$rp_verdict" \
@@ -3356,8 +3368,6 @@ cmd_mark_converged() {
   fi
   lfr=$(snum latest_finished_round)
 
-  tx_dir="$STATE_DIR/tx-conv.$$"
-  mkdir -p "$tx_dir" || die "cannot create $tx_dir"
   if [ "$post_rebase" -eq 1 ]; then
     bch=$(sget base_converged_head)
     [ -n "$bch" ] || die "mark-converged --post-rebase: no prior two-round convergence record exists"
@@ -3365,12 +3375,26 @@ cmd_mark_converged() {
     if [ -n "$round_arg" ]; then
       rd=$(validate_round_dir "$round_arg"); rn=$(mget "$rd" round)
       [ "$rn" = "$lfr" ] || die "mark-converged --post-rebase: --round ($rn) is not latest finished round ($lfr)"
-    else rn="$lfr"
+    else
+      rn="$lfr"
+      rd="$STATE_DIR/rounds/$(printf '%03d' "$lfr")-post-rebase-confirmation"
+      [ -d "$rd" ] && [ -f "$rd/meta" ] || die "mark-converged --post-rebase: latest finished round ($lfr) is not a post-rebase-confirmation round"
+    fi
+    [ "$(mget "$rd" purpose)" = "post-rebase-confirmation" ] || die "mark-converged --post-rebase: round $rn purpose must be post-rebase-confirmation (got '$(mget "$rd" purpose)')"
+    [ "$(mget "$rd" reviewed_head)" = "$head" ] || die "mark-converged --post-rebase: round $rn HEAD mismatch"
+    [ "$(mget "$rd" base_sha)" = "$base_sha" ] || die "mark-converged --post-rebase: round $rn base mismatch"
+    if [ "$(sget rel_rebased_in_8_0)" = "1" ]; then
+      rel_tb=$(sget rel_target_base_sha)
+      if [ -n "$rel_tb" ]; then
+        [ "$base_sha" = "$rel_tb" ] || die "mark-converged --post-rebase: base ($base_sha) does not match Step 8.0 target ($rel_tb)"
+      fi
     fi
     [ "$(sget last_clean_head)" = "$head" ] || die "mark-converged --post-rebase: HEAD has no clean confirmation round"
     [ "$(sget last_clean_base_sha)" = "$base_sha" ] || die "mark-converged --post-rebase: base mismatch"
     [ "$(sget last_clean_skip_p3)" = "$SKIP_P3" ] || die "mark-converged --post-rebase: SKIP_P3 mismatch"
     [ "$(sget last_clean_mode)" = "full" ] || die "mark-converged --post-rebase: confirmation round must be full"
+    tx_dir="$STATE_DIR/tx-conv.$$"
+    mkdir -p "$tx_dir" || die "cannot create $tx_dir"
     bch_short=$(git rev-parse --short "$bch" 2>/dev/null || printf '%s' "$bch")
     {
       cat "$LEDGER"
@@ -3378,7 +3402,7 @@ cmd_mark_converged() {
         "$short_head" "$(now_utc)" "$bch_short" "$(git rev-parse --short "$base_sha")" "$rn"
     } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare converged ledger"; }
     build_state_file "$tx_dir/state.full" \
-      "post_rebase_confirmed_head=$head" "post_rebase_confirmed_base_sha=$base_sha" "post_rebase_confirmed_round=$rn" \
+      "post_rebase_confirmed_head=$head" "post_rebase_confirmed_base_sha=$base_sha" "post_rebase_confirmed_skip_p3=$SKIP_P3" "post_rebase_confirmed_round=$rn" \
       "dirty_since_step_back=0" "step_backs_done=0" "rounds_in_cycle=0" "reopen_breached="
   else
     cs=$(snum clean_streak)
@@ -3388,6 +3412,8 @@ cmd_mark_converged() {
     [ "$(sget last_clean_skip_p3)" = "$SKIP_P3" ] || die "mark-converged: SKIP_P3 mismatch"
     lcb=$(sget last_clean_base_sha)
     if [ -n "$base_sha" ]; then [ "$lcb" = "$base_sha" ] || die "mark-converged: --base mismatch"; fi
+    tx_dir="$STATE_DIR/tx-conv.$$"
+    mkdir -p "$tx_dir" || die "cannot create $tx_dir"
     {
       cat "$LEDGER"
       printf '\n## Converged at %s — %s (rounds so far: %s, step-backs: %s)\n' \
@@ -3395,7 +3421,7 @@ cmd_mark_converged() {
     } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare converged ledger"; }
     build_state_file "$tx_dir/state.full" \
       "base_converged_head=$head" "base_converged_base_sha=$lcb" "base_converged_skip_p3=$SKIP_P3" "base_converged_round=$lfr" \
-      "post_rebase_confirmed_head=" "post_rebase_confirmed_base_sha=" "post_rebase_confirmed_round=" \
+      "post_rebase_confirmed_head=" "post_rebase_confirmed_base_sha=" "post_rebase_confirmed_skip_p3=" "post_rebase_confirmed_round=" \
       "dirty_since_step_back=0" "step_backs_done=0" "rounds_in_cycle=0" "reopen_breached="
   fi
   commit_tx "$tx_dir" mark-converged
@@ -3665,12 +3691,104 @@ cmd_tree_clean() {
   printf 'TREE=clean\nIGNORED_HANDOFFS=%s\n' "$ignored"
 }
 
+cmd_verify_final_gate() {
+  base_arg=""; exp_head=""; ign_arg=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --base) [ $# -ge 2 ] || die "verify-final-gate: --base requires a value"; base_arg="$2"; shift 2 ;;
+      --head) [ $# -ge 2 ] || die "verify-final-gate: --head requires a value"; exp_head="$2"; shift 2 ;;
+      --ignore-project-config) ign_arg=1; shift ;;
+      --use-project-config) ign_arg=0; shift ;;
+      *) die "verify-final-gate: unknown arg $1" ;;
+    esac
+  done
+  [ -n "$base_arg" ] || die "verify-final-gate: --base <ref> is required"
+  resolve_paths
+  head=$(git rev-parse --verify --quiet HEAD) || die "verify-final-gate: cannot resolve HEAD"
+  base_sha=$(git rev-parse --verify --quiet "$base_arg^{commit}") || die "verify-final-gate: --base '$base_arg' does not resolve"
+
+  # 1. Working tree must be clean (ignoring only untracked root handoff files; never refresh .git/index)
+  all=$(git --no-optional-locks status --porcelain --untracked-files=all --ignore-submodules=none 2>/dev/null) || die "verify-final-gate: git status failed"
+  rest=$(printf '%s\n' "$all" | grep -vE '^\?\? \.cr-loop-handoff-round-[0-9]+\.md$' | grep -v '^$')
+  if [ -n "$rest" ]; then
+    printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=dirty\nREASON=working tree is not clean\n' "$head" "$base_sha"
+    printf '%s\n' "$rest" | sed 's/^/DIRTY| /'
+    exit 1
+  fi
+
+  # 2. Optional pinned candidate HEAD check
+  if [ -n "$exp_head" ] && [ "$head" != "$exp_head" ]; then
+    printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nREASON=HEAD drifted from expected candidate (%s != %s)\n' "$head" "$base_sha" "$head" "$exp_head"
+    exit 1
+  fi
+
+  # 3. Recorded convergence proof for exact HEAD + base_sha + SKIP_P3 (pure read-only)
+  if [ "${T3_CR_UNINIT_FAST_PATH:-0}" = "1" ] || [ ! -f "$STATE" ]; then
+    printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=0\nREASON=branch review state not initialized\n' "$head" "$base_sha"
+    exit 1
+  fi
+  validate_branch_ownership
+  if [ -f "$STATE_DIR/pending.tx" ]; then
+    printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=0\nREASON=pending transaction recovery needed (run next/init first)\n' "$head" "$base_sha"
+    exit 1
+  fi
+  resolve_knobs "$ign_arg"
+  ar=$(sget active_round_dir)
+  if [ -n "$ar" ] && [ -d "$ar" ] && [ ! -f "$ar/finished" ]; then
+    printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=0\nREASON=active review round still open (%s)\n' "$head" "$base_sha" "$ar"
+    exit 1
+  fi
+  bch=$(sget base_converged_head); bcb=$(sget base_converged_base_sha); bcp=$(sget base_converged_skip_p3)
+  prh=$(sget post_rebase_confirmed_head); prb=$(sget post_rebase_confirmed_base_sha); prp=$(sget post_rebase_confirmed_skip_p3); prr=$(sget post_rebase_confirmed_round)
+  if [ -z "$prp" ] && [ -n "$prh" ] && [ -n "$prr" ] && [ "$prr" = "$(snum latest_finished_round)" ] && [ "$(sget last_clean_head)" = "$prh" ] && [ "$(sget last_clean_base_sha)" = "$prb" ]; then
+    prp=$(sget last_clean_skip_p3)
+  fi
+  conv_ok=0; post_reb=0
+  if [ -n "$bch" ] && [ "$bch" = "$head" ] && [ "$bcp" = "$SKIP_P3" ] && [ "$bcb" = "$base_sha" ]; then
+    conv_ok=1
+  elif [ -n "$bch" ] && [ -n "$prh" ] && [ "$prh" = "$head" ] && [ "$prp" = "$SKIP_P3" ] && [ "$prb" = "$base_sha" ]; then
+    conv_ok=1; post_reb=1
+  fi
+  if [ "$conv_ok" -ne 1 ]; then
+    printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=0\nREASON=no recorded convergence matches current HEAD/base/SKIP_P3 (run mark-converged or return to Step 3)\n' "$head" "$base_sha"
+    exit 1
+  fi
+
+  # 4. Range-scoped git diff --check on reviewed commits ($base_sha...$head), immune to diff.relative=true
+  dc_out=$(git diff --no-relative --check "$base_sha...$head" -- 2>&1); dc_rc=$?
+  if [ "$dc_rc" -ne 0 ]; then
+    printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=1\nDIFF_CHECK=failed\nREASON=git diff --check failed on reviewed range %s...%s\n' "$head" "$base_sha" "$base_sha" "$head"
+    printf '%s\n' "$dc_out" | head -n 40 | sed 's/^/DIFF_CHECK| /'
+    exit 1
+  fi
+
+  printf 'FINAL_GATE_OK=1\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nDIFF_CHECK=clean\nCONVERGENCE_RECORDED=1\nPOST_REBASE_CONFIRMED=%s\n' \
+    "$head" "$base_sha" "$post_reb"
+}
+
 cmd_paths() { resolve_paths; validate_branch_ownership; printf 'STATE_DIR=%s\nLEDGER=%s\nSTATE=%s\n' "$STATE_DIR" "$LEDGER" "$STATE"; }
 
 sub="${1:-}"
 case "$sub" in
   init|next|prepare|claim-slot|record-dispatch|update-slot|record-result|round-summary|cancel-round|finish|ack-rules|accept-risk|mark-converged|release-state|note|add|reset)
-    [ -n "${T3_CR_LOCK_HELD:-}" ] || with_branch_lock "$@" ;;
+    if [ -z "${T3_CR_LOCK_HELD:-}" ]; then
+      with_branch_lock "$@"
+    else
+      resolve_paths
+      [ "${T3_CR_LOCK_PATH:-}" = "$STATE_DIR.lock" ] || die "branch switched while awaiting lock (held=${T3_CR_LOCK_PATH:-unset}, current=$STATE_DIR.lock)"
+    fi ;;
+  verify-final-gate)
+    if [ -z "${T3_CR_LOCK_HELD:-}" ]; then
+      resolve_paths
+      if [ -d "$STATE_DIR" ] || [ -e "$STATE_DIR.lock" ]; then
+        with_branch_lock "$@"
+      else
+        T3_CR_UNINIT_FAST_PATH=1
+      fi
+    else
+      resolve_paths
+      [ "${T3_CR_LOCK_PATH:-}" = "$STATE_DIR.lock" ] || die "branch switched while awaiting lock (held=${T3_CR_LOCK_PATH:-unset}, current=$STATE_DIR.lock)"
+    fi ;;
 esac
 [ $# -gt 0 ] && shift
 case "$sub" in
@@ -3691,6 +3809,7 @@ case "$sub" in
   ack-rules)                 cmd_ack_rules "$@" ;;
   accept-risk)               cmd_accept_risk "$@" ;;
   mark-converged)            cmd_mark_converged "$@" ;;
+  verify-final-gate)         cmd_verify_final_gate "$@" ;;
   diagnose)                  cmd_diagnose "$@" ;;
   release-state)             cmd_release_state "$@" ;;
   note)                      cmd_note "$@" ;;

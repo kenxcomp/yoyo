@@ -1664,5 +1664,180 @@ JSON
 )
 expect "section 10 anti-loop v1.2.0 guards (confirmation-full scope + new-P2 flag, per-class reopen breaker + step-back reset + partial accept-risk, hard MAX_ROUNDS + clean confirm exemption + cycle reset, diagnose, config knobs)" "0" "$?"
 
+# --- 11. v1.3.0 Tiered testing & Step 8 Final Full Verification closed-loop safety ---
+(
+  R11="$TMP/repo11"
+  mkdir -p "$R11"
+  cd "$R11" || exit 1
+  git init -q -b main .
+  git config user.email test@example.com
+  git config user.name Tester
+  printf 'v0\n' > app.txt
+  git add app.txt && git commit -qm base
+  git checkout -q -b feat/step8-final-verify
+  printf 'v1\n' >> app.txt && git commit -qam feat_v1
+
+  F_CLEAN11="$TMP/clean11.json"
+  cat > "$F_CLEAN11" <<'JSON'
+{"summary":"Clean.","verdict":"clean","findings":[],"step_back":[],"out_of_scope":[]}
+JSON
+
+  run_r11() {
+    _p="$1"; _m="$2"; _f="$3"
+    _po=$(bash "$ST" prepare --purpose "$_p" --mode "$_m" --base main --slots s1 --owner "$OWNER") || return 1
+    _rd=$(printf '%s\n' "$_po" | kv ROUND_DIR)
+    bash "$ST" claim-slot "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null || return 1
+    bash "$ST" record-dispatch "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t11-$_p-$$" --child-thread-id "ct11-$_p-$$" >/dev/null || return 1
+    bash "$ST" record-result "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t11-$_p-$$" --input "$_f" >/dev/null || return 1
+    bash "$ST" finish "$_rd" --merged "$_f"
+  }
+
+  bash "$ST" init >/dev/null || exit 10
+  run_r11 initial-full full "$F_CLEAN11" >/dev/null || exit 11
+  run_r11 confirmation-full full "$F_CLEAN11" >/dev/null || exit 12
+  # Before mark-converged, next reports PURPOSE=converged with CONVERGENCE_RECORDED=0!
+  nx_unrec=$(bash "$ST" next --base main) || exit 45
+  [ "$(printf '%s\n' "$nx_unrec" | kv PURPOSE)" = "converged" ] || exit 46
+  [ "$(printf '%s\n' "$nx_unrec" | kv CONVERGENCE_RECORDED)" = "0" ] || exit 47
+  # verify-final-gate MUST fail when CONVERGENCE_RECORDED=0!
+  if bash "$ST" verify-final-gate --base main >/dev/null 2>&1; then exit 49; fi
+  bash "$ST" mark-converged --base main >/dev/null || exit 13
+
+  # After mark-converged, next reports PURPOSE=converged with CONVERGENCE_RECORDED=1!
+  nx_ok=$(bash "$ST" next --base main) || exit 14
+  [ "$(printf '%s\n' "$nx_ok" | kv PURPOSE)" = "converged" ] || exit 15
+  [ "$(printf '%s\n' "$nx_ok" | kv CONVERGENCE_RECORDED)" = "1" ] || exit 48
+
+  # 11c. verify-final-gate unit tests (clean pass, dirty fail, --head drift fail, committed trailing-whitespace fail!)
+  H11=$(git rev-parse HEAD)
+  vfg_ok=$(bash "$ST" verify-final-gate --base main --head "$H11") || exit 50
+  [ "$(printf '%s\n' "$vfg_ok" | kv FINAL_GATE_OK)" = "1" ] || exit 51
+  [ "$(printf '%s\n' "$vfg_ok" | kv DIFF_CHECK)" = "clean" ] || exit 52
+  # Dirty working tree fails verify-final-gate
+  printf 'dirty\n' >> app.txt
+  if bash "$ST" verify-final-gate --base main --head "$H11" >/dev/null 2>&1; then exit 53; fi
+  git checkout -- app.txt
+  # --head mismatch fails verify-final-gate
+  if bash "$ST" verify-final-gate --base main --head 0000000000000000000000000000000000000000 >/dev/null 2>&1; then exit 54; fi
+
+  # Simulate Step 8 Final Full Verification discovering a bug -> fix commit advances HEAD!
+  printf 'step8_fix\n' >> app.txt && git commit -qam "fix: resolve Step 8 final verification issue"
+
+  # Closed-loop invariant: next MUST invalidate convergence and route back to Step 3 review,
+  # and mark-converged / verify-final-gate MUST fail closed until re-converged on the new HEAD!
+  nx_after=$(bash "$ST" next --base main) || exit 16
+  [ "$(printf '%s\n' "$nx_after" | kv PURPOSE)" != "converged" ] || exit 17
+  [ "$(printf '%s\n' "$nx_after" | kv PURPOSE)" = "initial-full" ] || exit 18
+  if bash "$ST" mark-converged --base main >/dev/null 2>&1; then
+    exit 19
+  fi
+  if bash "$ST" verify-final-gate --base main >/dev/null 2>&1; then
+    exit 55
+  fi
+
+  # Re-converging with two clean rounds on the new HEAD allows mark-converged again.
+  run_r11 initial-full full "$F_CLEAN11" >/dev/null || exit 20
+  run_r11 confirmation-full full "$F_CLEAN11" >/dev/null || exit 21
+  bash "$ST" mark-converged --base main >/dev/null || exit 22
+  nx_reconv=$(bash "$ST" next --base main) || exit 23
+  [ "$(printf '%s\n' "$nx_reconv" | kv PURPOSE)" = "converged" ] || exit 24
+
+  # 11b. Post-rebase confirmation resume: after mark-converged --post-rebase succeeds,
+  # resuming on the exact same HEAD/base/SKIP_P3 (e.g. after a transient Step 8.1 env failure)
+  # MUST return PURPOSE=converged (POST_REBASE_CONFIRMED=1) without an extra confirmation-full round,
+  # while changing SKIP_P3 or advancing HEAD MUST invalidate it!
+  git checkout -q main
+  printf 'main_adv\n' >> main.txt && git add main.txt && git commit -qm main_adv
+  NEW_BASE_SHA=$(git rev-parse main)
+  git checkout -q feat/step8-final-verify
+  git rebase -q main || exit 25
+  bash "$ST" release-state set rel_pre_rebase_head=deadbeef rel_pinned_remote_head_sha=cafebabe rel_target_base_sha="$NEW_BASE_SHA" rel_rebased_in_8_0=1 >/dev/null || exit 26
+  out_pr11=$(run_r11 post-rebase-confirmation full "$F_CLEAN11") || exit 27
+  bash "$ST" mark-converged --post-rebase --base main >/dev/null || exit 28
+  nx_pr_ok=$(bash "$ST" next --base main) || exit 29
+  [ "$(printf '%s\n' "$nx_pr_ok" | kv PURPOSE)" = "converged" ] || exit 30
+  [ "$(printf '%s\n' "$nx_pr_ok" | kv POST_REBASE_CONFIRMED)" = "1" ] || exit 31
+  # verify-final-gate succeeds on post-rebase confirmed HEAD with POST_REBASE_CONFIRMED=1!
+  vfg_pr=$(bash "$ST" verify-final-gate --base main) || exit 56
+  [ "$(printf '%s\n' "$vfg_pr" | kv FINAL_GATE_OK)" = "1" ] || exit 57
+  [ "$(printf '%s\n' "$vfg_pr" | kv POST_REBASE_CONFIRMED)" = "1" ] || exit 58
+  # Changing SKIP_P3 must NOT reuse post-rebase convergence
+  nx_pr_p3=$(CR_LOOP_SKIP_P3=0 bash "$ST" next --base main) || exit 32
+  [ "$(printf '%s\n' "$nx_pr_p3" | kv PURPOSE)" != "converged" ] || exit 33
+  # Legacy state (missing post_rebase_confirmed_skip_p3) MUST NOT misattribute a newer SKIP_P3=0
+  # clean round's last_clean_skip_p3 to the older post_rebase_confirmed_round!
+  sfile11="$(git rev-parse --git-common-dir)/t3-cr-loop/feat__step8-final-verify/state"
+  grep -v '^post_rebase_confirmed_skip_p3=' "$sfile11" > "$sfile11.tmp" && mv "$sfile11.tmp" "$sfile11"
+  # While latest_finished_round == post_rebase_confirmed_round and SKIP_P3=1, legacy fallback matches:
+  nx_leg_ok=$(bash "$ST" next --base main) || exit 39
+  [ "$(printf '%s\n' "$nx_leg_ok" | kv PURPOSE)" = "converged" ] || exit 40
+  # After running ONE clean round with SKIP_P3=0 (advancing latest_finished_round), SKIP_P3=0 MUST NOT become converged!
+  CR_LOOP_SKIP_P3=0 run_r11 initial-full full "$F_CLEAN11" >/dev/null || exit 41
+  nx_leg_p3=$(CR_LOOP_SKIP_P3=0 bash "$ST" next --base main) || exit 42
+  [ "$(printf '%s\n' "$nx_leg_p3" | kv PURPOSE)" != "converged" ] || exit 43
+  [ "$(printf '%s\n' "$nx_leg_p3" | kv PURPOSE)" = "confirmation-full" ] || exit 44
+  # Release-state lease remains intact across resume
+  rs11=$(bash "$ST" release-state get) || exit 34
+  [ "$(printf '%s\n' "$rs11" | kv REBASED_IN_8_0)" = "1" ] || exit 35
+  [ "$(printf '%s\n' "$rs11" | kv PINNED_REMOTE_HEAD_SHA)" = "cafebabe" ] || exit 36
+  # Fixing a Step 8.1 defect on top of post-rebase HEAD invalidates convergence!
+  printf 'post_rebase_fix\n' >> app.txt && git commit -qam "fix: step8 post-rebase fix"
+  nx_pr_fix=$(bash "$ST" next --base main) || exit 37
+  [ "$(printf '%s\n' "$nx_pr_fix" | kv PURPOSE)" != "converged" ] || exit 38
+  # Spoof guard: a single clean initial-full round after a Step 8 fix MUST NOT pass mark-converged --post-rebase!
+  run_r11 initial-full full "$F_CLEAN11" >/dev/null || exit 67
+  if bash "$ST" mark-converged --post-rebase --base main >/dev/null 2>&1; then exit 68; fi
+
+  # 11d. Range-scoped diff-check inside verify-final-gate catches committed trailing whitespace on a clean tree
+  # EVEN from a subdirectory with diff.relative=true, and NEVER refreshes .git/index!
+  git checkout -q -b feat/trailing-ws main
+  mkdir -p sub && printf 'ok\n' > sub/ok.txt
+  printf 'bad_trailing_ws   \n' >> app.txt && git add sub/ok.txt app.txt && git commit -qam "feat: committed trailing whitespace"
+  bash "$ST" init >/dev/null || exit 59
+  run_r11 initial-full full "$F_CLEAN11" >/dev/null || exit 60
+  run_r11 confirmation-full full "$F_CLEAN11" >/dev/null || exit 61
+  bash "$ST" mark-converged --base main >/dev/null || exit 62
+  git config diff.relative true
+  vfg_ws=$( (cd sub && bash "$ST" verify-final-gate --base main 2>&1) ); rc_ws=$?
+  git config --unset diff.relative
+  [ "$rc_ws" -eq 1 ] || exit 63
+  [ "$(printf '%s\n' "$vfg_ws" | kv DIFF_CHECK)" = "failed" ] || exit 64
+  # .git/index mtime/content must not be rewritten by read-only verify-final-gate even after touching a file!
+  git checkout -q -b feat/no-index-refresh main
+  printf 'clean_line\n' >> app.txt && git commit -qam "feat: clean"
+  bash "$ST" init >/dev/null || exit 69
+  run_r11 initial-full full "$F_CLEAN11" >/dev/null || exit 70
+  run_r11 confirmation-full full "$F_CLEAN11" >/dev/null || exit 71
+  bash "$ST" mark-converged --base main >/dev/null || exit 72
+  idx_before=$(perl -MDigest::SHA=sha256_hex -e 'open my $f,"<:raw",$ARGV[0]; local $/; print sha256_hex(<$f>)' .git/index)
+  touch -t 202601010000 app.txt
+  bash "$ST" verify-final-gate --base main >/dev/null || exit 73
+  idx_after=$(perl -MDigest::SHA=sha256_hex -e 'open my $f,"<:raw",$ARGV[0]; local $/; print sha256_hex(<$f>)' .git/index)
+  [ "$idx_before" = "$idx_after" ] || exit 74
+
+  # 11e. Pure read-only verify-final-gate on uninitialized branch creates ZERO state or lock files!
+  git checkout -q -b feat/vfg-uninit main
+  sdir_u="$(git rev-parse --git-common-dir)/t3-cr-loop/feat__vfg-uninit"
+  if bash "$ST" verify-final-gate --base main >/dev/null 2>&1; then exit 65; fi
+  [ ! -e "$sdir_u" ] && [ ! -e "$sdir_u.lock" ] || exit 66
+)
+expect "section 11a-11e Step 8 verify-final-gate, closed-loop invalidation, post-rebase resume & range-scoped diff-check" "0" "$?"
+
+PLUGIN_DIR=$(cd "$HERE/.." && pwd -P)
+for f in \
+  "$PLUGIN_DIR/references/review-protocol.md" \
+  "$PLUGIN_DIR/skills/t3-cr-loop/SKILL.md" \
+  "$PLUGIN_DIR/skills/t3-cr-loop-merge/SKILL.md" \
+  "$PLUGIN_DIR/skills/t3-cr-loop-pr/SKILL.md"
+do
+  grep -q "Final Full Verification Gate" "$f" && grep -q "verify-final-gate" "$f" && grep -q "final-verification-failed" "$f" && ok || bad "missing Step 8 verify-final-gate / Final Full Verification Gate / final-verification-failed in $f"
+done
+for ref in \
+  "$PLUGIN_DIR/references/edge-cases.md" \
+  "$PLUGIN_DIR/references/pr-fallback-and-recovery.md"
+do
+  [ -f "$ref" ] && ok || bad "missing cold-path reference file $ref"
+done
+
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

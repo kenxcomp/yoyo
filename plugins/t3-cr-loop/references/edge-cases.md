@@ -1,0 +1,102 @@
+# t3-cr-loop Edge Cases & Recovery Reference (On-Demand Only)
+
+Read this file **ONLY** when one of the following rare/cold-path branches triggers during a `t3-cr-loop` run. Normal happy-path rounds stay strictly in `review-protocol.md`.
+
+---
+
+## Step 0b — First-Run Setup & Project Provider Authorization (`CONFIGURED=0`, `reconfigure`, or `NEEDS_PROVIDER_AUTH=1`)
+
+Use the host interactive prompt tool (`ask_question` if exposed, else `form-base`, else concise plain-text multiple choice). Never invent defaults without user confirmation or persist unconfirmed choices.
+
+1. Show live available providers, models, and real effort option values from `orchestrator_capabilities`.
+2. **Default single reviewer + effort** (for `incremental`, `confirmation-full`, `post-rebase-confirmation`).
+3. **Council reviewers** (for `initial-full` and `step-back`; pre-recommend available `antigravity/gemini-4-neon`, `claudeAgent/claude-opus-5-5`, `codex/gpt-6.2-sol`).
+4. **Council effort strategy**: unified effort (strict intersection of allowed values across selected models — never silently clamp) or per-model effort.
+5. Persist via `bash "$T3_STATE" config-set --file <tmp.json>` with `authorizedProviders` listing the approved `providerInstanceId`s.
+
+- **If `config-show` exits 3 (`CONFIG_VALID=0`)**: surface every `CONFIG_ERROR=` verbatim and ask the user to reconfigure or specify an available model. Never silently substitute models or clamp effort.
+- **If `NEEDS_PROVIDER_AUTH=1`** (repo `.t3-cr-loop.json` selects an unauthorized provider): pause, display effective reviewers + `UNAUTHORIZED_PROVIDERS`, and ask:
+  - **(A) Authorize**: `bash "$T3_STATE" config-authorize-provider <id>` and proceed.
+  - **(B) Ignore project override**: pass `--ignore-project-config` to `config-show` AND `init --ignore-project-config` (persisted for this branch).
+  - **(C) Abort**.
+
+---
+
+## Step 3c (Cold) — Crash Recovery, Retries & Partial Council Failures
+
+- **Slot stuck in `dispatching` (no `taskId` persisted)**: inspect `t3_thread_list(includeSubagents: true)`. If the child exists, record via `record-dispatch`; if identity cannot be confirmed, pause and ask the user — never blindly dispatch a duplicate reviewer.
+- **Parent exited after reading a terminal completion before `record-result`**: fetch the child's full final message via `t3_thread_read(threadId: "$CHILD_THREAD_ID", view: "messages")` (paginating `textOffset` if truncated) and call `record-result` idempotently.
+- **Stale wakeup**: reject any wakeup whose `taskId` does not match the slot's active `attempt`.
+- **`waiting` (pending question/approval)**: record `update-slot --state waiting`, surface the child thread `link` to the user, and wait (never treat as failure).
+- **`cancel_requested`**: record `update-slot --state cancel_requested`, wait until `task_cancel` confirms cancellation before any retry.
+- **Terminal failure (`failed` / `cancelled` / `interrupted` / `completed_invalid`)**:
+  - Record `update-slot --state <failed|cancelled|interrupted>` (non-`record-result` failures). `interrupted` is never `clean`.
+  - **1 auto-retry per slot**: if `attempt == 1` and the round was not cancelled (`cancel-round`), claim `attempt=2`, dispatch ONE fresh `delegate_task` with the new `clientRequestId` (for `completed_invalid`, append a brief JSON-only schema reminder), and `record-dispatch`. Never reuse `t3_thread_send`.
+- **Whole-round cancel**: `task_cancel` all running tasks and run `bash "$T3_STATE" cancel-round "$ROUND_DIR" --owner "$PARENT_THREAD_ID"` (disables auto-retry).
+- **Partial council failure (`VALID_SLOTS >= 1 && FAILED_SLOTS >= 1` after retry)**: pause and ask the user ("no response" is never consent):
+  - **(A) Proceed with valid reviewer(s)**: pass `--partial-approved "<summary>"` to `finish` and list absent models in Step 9b.
+  - **(B) Abort**: `cancel-round`, write handoff with `Stop reason: reviewer-partial-failure`, stop.
+- **`VALID_SLOTS == 0`**: close active round, write `reviewer-error` handoff (9a), stop.
+
+---
+
+## Step 3d (Cold) — Multi-Model Council Synthesis & Provenance
+
+- Keep every raw canonical `result-<slot>-a<k>.json` untouched.
+- Merge into `$ROUND_DIR/merged-result.json`:
+  1. Every merged `findings[]` and `step_back[]` entry MUST include exact 0-based `merged_from: [{ "slot": "<slot-id>", "index": <int> }, ...]`, matching `sources[]`, and (when merging `>= 2` distinct slots) a non-empty `merge_rationale`.
+  2. Findings sharing a verified root pattern become one class: highest severity (`P0 > P1 > P2 > P3`), deduplicated union of `instances[]` (preserving every source's `location` and `instances[]`), strongest `pattern`/`fix`/`prevent`, unique non-empty `reopens`. Never collapse two items from the same slot or two unrelated root causes at the same line.
+  3. **Divergent findings**: inspect cited code directly; keep valid issues. Dismissing a council blocking finding as false positive requires `--dismissed-findings <json>` with `[{ "slot": "<canonical-slot-id>", "index": <int>, "title": "...", "severity": "...", "code_evidence": "..." }]` (disallowed in single-reviewer rounds).
+  4. Merge `step_back[]` similarly, keeping independent `approach_change` proposals separate even if they share a title. Set `verdict: "clean"` iff merged `findings` is empty.
+
+---
+
+## Step 4h — Rule-File Edits Need Human Approval (`VERDICT=needs-human`)
+
+Show `RULE|` lines, `review.md`'s rule-file section, and `git diff <BASE_SHA>...<REVIEWED_HEAD> -- <paths>`. Ask the user ("no response" is never consent; an agent never approves its own rule edits):
+- **(A) Approve**: `bash "$T3_STATE" ack-rules <RULES_FP> --base "$BASE" "<who / why>"` (updates `CLEAN_STREAK=`), then continue with **4a**.
+- **(B) Restore rules**: revert removed/rewritten/type-changed rule lines, commit (Step 6), return to Step 3.
+- **(C) Stop**: handoff with `Stop reason: rule-edits-declined`.
+
+---
+
+## Step 4r — Low-ROI Edge-Case Known-Risk Gate (`VERDICT=dirty && RISK_ACCEPTABLE=1`, i.e. `P0=0 && P1=0`)
+
+- **Hard guard**: NEVER enter 4r when `P0 > 0` or `P1 > 0` (`accept-risk` enforces fail-closed).
+- **Mandatory trigger (anti-Zeno rule)**: whenever `CONFIRMATION_NEW_P2_ONLY=1` OR (`RISK_ACCEPTABLE=1` and `rounds_in_cycle >= 4`), MUST immediately pause and present 4r instead of silently fixing. Earlier rounds (`rounds_in_cycle < 4`) may enter 4r for verified low-ROI edge cases.
+- For each `Cn` in `RISK_CLASSES=`, present: (1) 边界触发条件, (2) 中文业务影响, (3) 修复 ROI 评估.
+- Ask the user explicitly ("no response" is never consent; bind strictly to exact `RISK_FP=` or `NEXT_RISK_FP=`):
+  - **(A) 全部标记为已知风险（Accepted Risk）**:
+    `bash "$T3_STATE" accept-risk "<RISK_FP>" --all --base "$BASE" --reason "<business impact & user confirmation>"`
+    Follow `NEXT_ACTION=`:
+    - `converged` (`full` / `step-back`): run `mark-converged` (or `mark-converged --post-rebase` inside PR 8.0) → Step 8.
+    - `confirmation-full` (`incremental`): return to Step 3 for 1 `confirmation-full` round (skipping accepted classes ONLY within confirmed scope; MUST reopen `Cn` if scope widens or escalates to P0/P1).
+    - `needs-human`: proceed to **4h** (`ack-rules`).
+  - **(B) 部分标记，其余修复**: `accept-risk "<RISK_FP>" --classes <C...> --base "$BASE" --reason "..."` (`NEXT_ACTION=fix-remaining`), then fix ONLY `REMAINING_RISK_CLASSES=`.
+  - **(C) 全部修复**: proceed to **4b**.
+
+---
+
+## Step 4c — Circuit-Breaker Stop Handoff (`STOP_REQUIRED=1` or `PURPOSE=stop`)
+
+**CRITICAL**: stay on the untouched reviewed `HEAD` and clean tree — do NOT edit/commit in Step 5 / 4s first.
+1. Run `bash "$T3_STATE" diagnose --base "$BASE"` and include its full root-cause health table in the handoff and prompt.
+2. **HARD BAN on inertial "+1" recommendations**: NEVER recommend "+1 `CR_LOOP_MAX_STEP_BACKS`" or "+1 `CR_LOOP_MAX_ROUNDS`" as a default option.
+3. Write handoff with `Stop reason: <STOP_REASON>` and ask for a root-cause exit:
+   - **(A) Structural redesign / Split PR**
+   - **(B) Accept remaining P2s via Step 4r & converge** *(ONLY when `diagnose --base "$BASE"` prints `RISK_ACCEPTABLE=1`)*
+   - **(C) Human takeover / Stop**
+
+---
+
+## Step 5a — Interaction-Logic Guard (ALWAYS ON, No Override)
+
+Any change to gestures/hit targets, modal/dialog/menu/sheet type, keyboard shortcuts/accessibility actions, navigation flow, or default actions (Return / primary button / outside-tap) MUST block and ask the user: current behavior, proposed change, 2–3 UX-preserving alternatives, and explicit "skip / leave as-is" ("no response" is never consent). Record `Interaction decision:` + `Original finding:` trailers (or `User-deferred interaction finding:` + `t3-cr-state.sh note` on skip so it is never re-reported).
+
+---
+
+## Step 9a — Handoff File Schema (Non-Converged Exit)
+
+Write `.cr-loop-handoff-round-<N>.md` at repo root (ignored by `tree-clean`, deleted only on successful Step 8 completion).
+- **Shared stop reasons**: `head-drift-during-review`, `reviewer-error`, `reviewer-partial-failure`, `rule-edits-declined`, `step-back-exhausted`, `class-reopen-exhausted`, `max-rounds-reached`, `step-back-scope-declined`, `final-verification-failed`, `user-stopped`.
+- Include: stop reason, `HEAD`, `START`, counters, `diagnose` summary (on breaker stops), ledger table, active/absent models, and exact resume instructions.
