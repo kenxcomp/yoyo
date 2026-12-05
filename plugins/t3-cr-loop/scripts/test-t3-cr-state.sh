@@ -16,7 +16,7 @@ expect() { if [ "$2" = "$3" ]; then ok; else bad "$1: expected '$2', got '$3'"; 
 kv()     { sed -n "s/^$1=//p" | head -n 1; }
 
 export T3_CR_LOOP_CONFIG="$TMP/user-config/config.json"
-unset CR_LOOP_ROUND_CAP CR_LOOP_MAX_STEP_BACKS CR_LOOP_MAX_ROUNDS CR_LOOP_MAX_CLASS_REOPENS CR_LOOP_SKIP_P3
+unset CR_LOOP_TIER CR_LOOP_ROUND_CAP CR_LOOP_MAX_STEP_BACKS CR_LOOP_MAX_ROUNDS CR_LOOP_MAX_CLASS_REOPENS CR_LOOP_SKIP_P3
 
 # Build mock orchestrator_capabilities JSON matching real T3 Code structure
 CAPS="$TMP/caps.json"
@@ -1822,6 +1822,179 @@ JSON
   [ ! -e "$sdir_u" ] && [ ! -e "$sdir_u.lock" ] || exit 66
 )
 expect "section 11a-11e Step 8 verify-final-gate, closed-loop invalidation, post-rebase resume & range-scoped diff-check" "0" "$?"
+
+# --- 12. v1.4.0 Pragmatic P1 ceiling, class-scope policy boundary, late-round P1 downgrade appeal & PR risk tiers ---
+(
+  export T3_CR_LOOP_CONFIG="$TMP/u12-default.json"
+  R12="$TMP/repo12"
+  mkdir -p "$R12"
+  cd "$R12" || exit 1
+  git init -q -b main .
+  git config user.email test@example.com
+  git config user.name Tester
+  printf 'v0\n' > app.txt
+  git add app.txt && git commit -qm base
+  git checkout -q -b feat/v140-tier-and-appeal
+  printf 'v1\n' >> app.txt && git commit -qam feat_v1
+
+  F_P0_P1="$TMP/v140-p0p1.json"
+  F_P1_ONE="$TMP/v140-p1-one.json"
+  F_P1_TWO_P2="$TMP/v140-p1-two-p2.json"
+  F_P2_ONLY="$TMP/v140-p2-only.json"
+  cat > "$F_P0_P1" <<'JSON'
+{"summary":"p0 and p1","verdict":"findings","findings":[{"severity":"P0","reopens":"","title":"Data loss","location":"app.txt:1","pattern":"p0","still_wrong":"","instances":["app.txt:1"],"fix":"f","prevent":"t"},{"severity":"P1","reopens":"","title":"Copy nit","location":"app.txt:2","pattern":"p1","still_wrong":"","instances":["app.txt:2"],"fix":"f","prevent":"t"}],"step_back":[],"out_of_scope":[]}
+JSON
+  cat > "$F_P1_ONE" <<'JSON'
+{"summary":"single p1","verdict":"findings","findings":[{"severity":"P1","reopens":"","title":"Over-graded race","location":"app.txt:1","pattern":"narrow race","still_wrong":"","instances":["app.txt:1"],"fix":"f","prevent":"t"}],"step_back":[],"out_of_scope":[]}
+JSON
+  cat > "$F_P1_TWO_P2" <<'JSON'
+{"summary":"two p1 plus one p2","verdict":"findings","findings":[{"severity":"P1","reopens":"","title":"Over-graded copy","location":"app.txt:1","pattern":"copy","still_wrong":"","instances":["app.txt:1"],"fix":"f","prevent":"t"},{"severity":"P1","reopens":"","title":"Over-graded race","location":"app.txt:2","pattern":"race","still_wrong":"","instances":["app.txt:2"],"fix":"f","prevent":"t"},{"severity":"P2","reopens":"","title":"Minor edge","location":"app.txt:3","pattern":"edge","still_wrong":"","instances":["app.txt:3"],"fix":"f","prevent":"t"}],"step_back":[],"out_of_scope":[]}
+JSON
+  cat > "$F_P2_ONLY" <<'JSON'
+{"summary":"single p2","verdict":"findings","findings":[{"severity":"P2","reopens":"","title":"Sub-rule combo","location":"app.txt:2","pattern":"422 zero-write","still_wrong":"","instances":["app.txt:2"],"fix":"f","prevent":"t"}],"step_back":[],"out_of_scope":[]}
+JSON
+
+  run_r12() {
+    _p="$1"; _m="$2"; _f="$3"; _tag="$4"; _s="${5:-}"
+    _po=$(bash "$ST" prepare --purpose "$_p" --mode "$_m" --base main ${_s:+--since "$_s"} --slots s1 --owner "$OWNER") || return 1
+    _rd=$(printf '%s\n' "$_po" | kv ROUND_DIR)
+    bash "$ST" claim-slot "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null || return 1
+    bash "$ST" record-dispatch "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t12-$_tag" --child-thread-id "ct12-$_tag" >/dev/null || return 1
+    bash "$ST" record-result "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t12-$_tag" --input "$_f" >/dev/null || return 1
+    bash "$ST" finish "$_rd" --merged "$_f"
+  }
+
+  # 12a. Prompt calibration (project-agnostic positive P0/P1 dual-bar + default-downgrade & policy-boundary no-reopen) & default high-risk tier
+  in_def=$(bash "$ST" init) || exit 10
+  [ "$(printf '%s\n' "$in_def" | kv CR_LOOP_TIER)" = "high-risk" ] || exit 11
+  [ "$(printf '%s\n' "$in_def" | kv ROUND_CAP)" = "3" ] || exit 12
+  [ "$(printf '%s\n' "$in_def" | kv MAX_ROUNDS)" = "8" ] || exit 13
+  [ "$(printf '%s\n' "$in_def" | kv RISK_PROMPT_ROUND)" = "4" ] || exit 14
+  po12=$(bash "$ST" prepare --purpose initial-full --mode full --base main --slots s1 --owner "$OWNER") || exit 15
+  rd12=$(printf '%s\n' "$po12" | kv ROUND_DIR)
+  grep -q "if a finding fails ANY requirement of a level, downgrade it" "$rd12/prompt.md" || exit 16
+  grep -q "MUST satisfy BOTH" "$rd12/prompt.md" || exit 17
+  grep -q "fail-closed/zero-wrong-write edge cases recoverable by retry" "$rd12/prompt.md" || exit 18
+  if grep -qE "UNUserNotificationCenter|What's New|UTC-11" "$rd12/prompt.md"; then exit 19; fi
+  grep -q "policy-boundary" "$rd12/prompt.md" || exit 20
+  bash "$ST" cancel-round "$rd12" --owner "$OWNER" >/dev/null || exit 21
+
+  # 12b. accept-risk --scope-boundary persistence, empty rejection & replay validation
+  out_sb1=$(run_r12 initial-full full "$F_P2_ONLY" sb1) || exit 22
+  rfp_sb=$(printf '%s\n' "$out_sb1" | kv RISK_FP)
+  if bash "$ST" accept-risk "$rfp_sb" --all --base main --scope-boundary "   " --reason "ok" >/dev/null 2>&1; then exit 23; fi
+  ar_sb=$(bash "$ST" accept-risk "$rfp_sb" --all --base main --scope-boundary "completed root with redundant completed:true (422 zero-write)" --reason "user accepted zero-write 422") || exit 24
+  [ "$(printf '%s\n' "$ar_sb" | kv NEXT_ACTION)" = "converged" ] || exit 25
+  [ "$(printf '%s\n' "$ar_sb" | kv SCOPE_BOUNDARY)" = "completed root with redundant completed:true (422 zero-write)" ] || exit 26
+  led12=$(bash "$ST" paths | kv LEDGER)
+  grep -q '\[policy-boundary: completed root with redundant completed:true (422 zero-write)\]' "$led12" || exit 27
+  # Replay with matching scope-boundary succeeds; mismatched scope-boundary fails closed
+  ar_rep=$(bash "$ST" accept-risk "$rfp_sb" --all --base main --scope-boundary "completed root with redundant completed:true (422 zero-write)" --reason "user accepted zero-write 422") || exit 28
+  [ "$(printf '%s\n' "$ar_rep" | kv IDEMPOTENT_REPLAY)" = "1" ] || exit 29
+  [ "$(printf '%s\n' "$ar_rep" | kv SCOPE_BOUNDARY)" = "completed root with redundant completed:true (422 zero-write)" ] || exit 30
+  if bash "$ST" accept-risk "$rfp_sb" --all --base main --scope-boundary "different boundary" --reason "ok" >/dev/null 2>&1; then exit 31; fi
+
+  # 12c. Late-round P1 downgrade appeal (gated on rounds_in_cycle >= 3 and P0 == 0)
+  git checkout -q -b feat/v140-p1-appeal main
+  printf 'a1\n' >> app.txt && git commit -qam a1
+  bash "$ST" init >/dev/null || exit 32
+  # Round 1 (ric=1): P1 appeal NOT eligible
+  out_r1=$(run_r12 initial-full full "$F_P1_ONE" r1) || exit 33
+  [ "$(printf '%s\n' "$out_r1" | kv P1_APPEAL_ELIGIBLE)" = "0" ] || exit 34
+  # Round 2 (ric=2): P1 appeal still NOT eligible
+  h_r1=$(git rev-parse HEAD)
+  printf 'a2\n' >> app.txt && git commit -qam a2
+  out_r2=$(run_r12 incremental incremental "$F_P1_ONE" r2 "$h_r1") || exit 35
+  [ "$(printf '%s\n' "$out_r2" | kv P1_APPEAL_ELIGIBLE)" = "0" ] || exit 36
+  # Round 3 (ric=3) with P0 > 0: P1 appeal MUST NOT be eligible!
+  printf 'a3\n' >> app.txt && git commit -qam a3
+  out_r3_p0=$(run_r12 full full "$F_P0_P1" r3p0) || exit 37
+  [ "$(printf '%s\n' "$out_r3_p0" | kv P1_APPEAL_ELIGIBLE)" = "0" ] || exit 38
+  # Round 4 (ric=4) with P0 == 0, 2 P1s + 1 P2: eligible!
+  printf 'a4\n' >> app.txt && git commit -qam a4
+  out_r4=$(run_r12 full full "$F_P1_TWO_P2" r4) || exit 39
+  [ "$(printf '%s\n' "$out_r4" | kv P1_APPEAL_ELIGIBLE)" = "1" ] || exit 40
+  p1_cls=$(printf '%s\n' "$out_r4" | kv P1_APPEAL_CLASSES)
+  p1_fp=$(printf '%s\n' "$out_r4" | kv P1_APPEAL_FP)
+  [ -n "$p1_cls" ] && [ -n "$p1_fp" ] || exit 41
+  first_p1=$(printf '%s' "$p1_cls" | cut -d, -f1)
+  second_p1=$(printf '%s' "$p1_cls" | cut -d, -f2)
+  # Read-only diagnose surfaces P1_APPEAL_ELIGIBLE=1 & p1-downgrade-appeal-4r exit
+  dg12=$(bash "$ST" diagnose --base main) || exit 42
+  [ "$(printf '%s\n' "$dg12" | kv P1_APPEAL_ELIGIBLE)" = "1" ] || exit 43
+  [ "$(printf '%s\n' "$dg12" | kv P1_APPEAL_FP)" = "$p1_fp" ] || exit 44
+  printf '%s\n' "$dg12" | kv RECOMMENDED_EXITS | grep -q 'p1-downgrade-appeal-4r' || exit 45
+  # Fail-closed checks: empty reason, wrong FP, dirty tree
+  if bash "$ST" downgrade-p1 "$p1_fp" --all --base main --reason "   " >/dev/null 2>&1; then exit 46; fi
+  if bash "$ST" downgrade-p1 "0000000000000000" --all --base main --reason "ok" >/dev/null 2>&1; then exit 47; fi
+  printf 'dirty\n' >> app.txt
+  if bash "$ST" downgrade-p1 "$p1_fp" --all --base main --reason "ok" >/dev/null 2>&1; then exit 48; fi
+  git checkout -- app.txt
+  # Partial downgrade first_p1 -> remaining second_p1 + replay
+  dp1=$(bash "$ST" downgrade-p1 "$p1_fp" --classes "$first_p1" --base main --reason "user confirmed display copy only") || exit 49
+  [ "$(printf '%s\n' "$dp1" | kv DOWNGRADED_P1)" = "$first_p1" ] || exit 50
+  [ "$(printf '%s\n' "$dp1" | kv REMAINING_P1_CLASSES)" = "$second_p1" ] || exit 51
+  [ "$(printf '%s\n' "$dp1" | kv RISK_ACCEPTABLE)" = "0" ] || exit 52
+  next_p1_fp=$(printf '%s\n' "$dp1" | kv NEXT_P1_APPEAL_FP)
+  [ -n "$next_p1_fp" ] || exit 53
+  dp1_rep=$(bash "$ST" downgrade-p1 "$p1_fp" --classes "$first_p1" --base main --reason "user confirmed display copy only") || exit 54
+  [ "$(printf '%s\n' "$dp1_rep" | kv IDEMPOTENT_REPLAY)" = "1" ] || exit 55
+  [ "$(printf '%s\n' "$dp1_rep" | kv NEXT_P1_APPEAL_FP)" = "$next_p1_fp" ] || exit 56
+  # Downgrade remaining second_p1 -> transitions cleanly to RISK_ACCEPTABLE=1 with all 3 classes (2 downgraded P1s + 1 original P2)!
+  dp2=$(bash "$ST" downgrade-p1 "$next_p1_fp" --classes "$second_p1" --base main --reason "user confirmed zero-write narrow race") || exit 57
+  [ "$(printf '%s\n' "$dp2" | kv RISK_ACCEPTABLE)" = "1" ] || exit 58
+  [ "$(printf '%s\n' "$dp2" | kv NEXT_ACTION)" = "accept-risk-4r" ] || exit 59
+  rfp_after=$(printf '%s\n' "$dp2" | kv RISK_FP)
+  rcls_after=$(printf '%s\n' "$dp2" | kv RISK_CLASSES)
+  [ -n "$rfp_after" ] && [ "$(printf '%s\n' "$rcls_after" | tr ',' '\n' | wc -l | tr -d ' ')" = "3" ] || exit 60
+  # Replay of final downgrade returns exact same RISK_FP
+  dp2_rep=$(bash "$ST" downgrade-p1 "$next_p1_fp" --classes "$second_p1" --base main --reason "user confirmed zero-write narrow race") || exit 61
+  [ "$(printf '%s\n' "$dp2_rep" | kv IDEMPOTENT_REPLAY)" = "1" ] || exit 62
+  [ "$(printf '%s\n' "$dp2_rep" | kv RISK_FP)" = "$rfp_after" ] || exit 63
+  # Now accept-risk converges cleanly on the full round and mark-converged succeeds!
+  ar_after=$(bash "$ST" accept-risk "$rfp_after" --all --base main --scope-boundary "display copy + zero-write 422 race" --reason "user confirmed all downgraded P2s") || exit 64
+  [ "$(printf '%s\n' "$ar_after" | kv NEXT_ACTION)" = "converged" ] || exit 65
+  bash "$ST" mark-converged --base main >/dev/null || exit 66
+  bash "$ST" verify-final-gate --base main >/dev/null || exit 67
+
+  # 12d. PR risk-tier preset ui-light (init --tier ui-light, early RISK_PROMPT_MANDATORY at round 2, env override, config knobs.tier)
+  git checkout -q -b feat/v140-ui-light main
+  printf 'u1\n' >> app.txt && git commit -qam u1
+  in_ui=$(bash "$ST" init --tier ui-light) || exit 68
+  [ "$(printf '%s\n' "$in_ui" | kv CR_LOOP_TIER)" = "ui-light" ] || exit 69
+  [ "$(printf '%s\n' "$in_ui" | kv ROUND_CAP)" = "2" ] || exit 70
+  [ "$(printf '%s\n' "$in_ui" | kv MAX_ROUNDS)" = "4" ] || exit 71
+  [ "$(printf '%s\n' "$in_ui" | kv RISK_PROMPT_ROUND)" = "2" ] || exit 72
+  # Explicit CR_LOOP_ROUND_CAP overrides ui-light preset while MAX_ROUNDS stays 4
+  in_ui_ov=$(CR_LOOP_ROUND_CAP=3 bash "$ST" init) || exit 73
+  [ "$(printf '%s\n' "$in_ui_ov" | kv ROUND_CAP)" = "3" ] || exit 74
+  [ "$(printf '%s\n' "$in_ui_ov" | kv MAX_ROUNDS)" = "4" ] || exit 75
+  # Round 1 dirty P2 -> RISK_PROMPT_MANDATORY=0; Round 2 dirty P2 -> RISK_PROMPT_MANDATORY=1 (early 4r aggregation!)
+  u_r1=$(run_r12 initial-full full "$F_P2_ONLY" u1) || exit 76
+  [ "$(printf '%s\n' "$u_r1" | kv RISK_PROMPT_MANDATORY)" = "0" ] || exit 77
+  h_u1=$(git rev-parse HEAD)
+  printf 'u2\n' >> app.txt && git commit -qam u2
+  u_r2=$(run_r12 incremental incremental "$F_P2_ONLY" u2 "$h_u1") || exit 78
+  [ "$(printf '%s\n' "$u_r2" | kv RISK_PROMPT_MANDATORY)" = "1" ] || exit 79
+  # Config knobs.tier validation
+  CFG12_OK="$TMP/cfg12-ok.json"
+  CFG12_BAD="$TMP/cfg12-bad.json"
+  cat > "$CFG12_OK" <<'JSON'
+{"version":1,"authorizedProviders":["codex"],"defaultReviewer":{"providerInstanceId":"codex","model":"gpt-6.2-sol","effortKey":"reasoningEffort","effort":"medium"},"council":{"effortMode":"per-model","reviewers":[{"providerInstanceId":"codex","model":"gpt-6.2-sol","effortKey":"reasoningEffort","effort":"high"}]},"knobs":{"tier":"ui-light"}}
+JSON
+  cat > "$CFG12_BAD" <<'JSON'
+{"version":1,"authorizedProviders":["codex"],"defaultReviewer":{"providerInstanceId":"codex","model":"gpt-6.2-sol","effortKey":"reasoningEffort","effort":"medium"},"council":{"effortMode":"per-model","reviewers":[{"providerInstanceId":"codex","model":"gpt-6.2-sol","effortKey":"reasoningEffort","effort":"high"}]},"knobs":{"tier":"bogus"}}
+JSON
+  T3_CR_LOOP_CONFIG="$TMP/u12.json" bash "$ST" config-set --file "$CFG12_OK" >/dev/null || exit 80
+  if T3_CR_LOOP_CONFIG="$TMP/u12-bad.json" bash "$ST" config-set --file "$CFG12_BAD" >/dev/null 2>&1; then exit 81; fi
+  git checkout -q -b feat/v140-cfg-tier main
+  in_cfg_ui=$(T3_CR_LOOP_CONFIG="$TMP/u12.json" bash "$ST" init) || exit 82
+  [ "$(printf '%s\n' "$in_cfg_ui" | kv CR_LOOP_TIER)" = "ui-light" ] || exit 83
+  [ "$(printf '%s\n' "$in_cfg_ui" | kv ROUND_CAP)" = "2" ] || exit 84
+  [ "$(printf '%s\n' "$in_cfg_ui" | kv MAX_ROUNDS)" = "4" ] || exit 85
+  [ "$(printf '%s\n' "$in_cfg_ui" | kv RISK_PROMPT_ROUND)" = "2" ] || exit 86
+)
+expect "section 12 v1.4.0 positive P0/P1 dual-bar rubric, --scope-boundary policy exemption, late-round downgrade-p1 -> 4r, and CR_LOOP_TIER ui-light presets" "0" "$?"
 
 PLUGIN_DIR=$(cd "$HERE/.." && pwd -P)
 for f in \

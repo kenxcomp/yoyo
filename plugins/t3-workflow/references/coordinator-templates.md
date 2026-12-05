@@ -11,11 +11,11 @@ Read the relevant section of this file **ONLY** when:
 
 1. Assign a unique `clientRequestId` per slot and launch 2 parallel read-only delegates via `delegate_task` (`role: "design"`, `isolation: "shared"`, `mode: "async"`):
    - **Designer A (Neon 4)**: `antigravity / gemini-4-neon` (`thought_level: "high"`).
-   - **Designer B (Opus 5.5)**: `claudeAgent / claude-opus-5-5` (`effort: "medium"`).
+   - **Designer B (Opus 5.5)**: `claudeAgent / claude-opus-5-5` (`effort: "high"`).
    - Record each slot's `clientRequestId`, `taskId`, and verbatim `link`.
    - **Async recovery**: follow `next` (never poll); retry unconfirmed transport error with exact original `clientRequestId`; never re-launch a slot with a `taskId`; handle `hasPendingQuestion` via `t3_pending_request`, surface `pendingApproval` to user, cancel unneeded slots via `task_cancel`.
 2. Brief both with existing UI files/design system, requirements, and platform constraints; ask for a self-contained HTML visual mockup (≤2000px or cleanly split sections) + trade-off notes without editing source files.
-3. Run `html_preview`, then `html_render` inline (`height = min(max(contentHeight, 80), 2000)`, labeled **方案 A：Gemini 4 Neon (high)** and **方案 B：Claude Opus 5.5 (effort=medium)**). Let user pick or merge.
+3. Run `html_preview`, then `html_render` inline (`height = min(max(contentHeight, 80), 2000)`, labeled **方案 A：Gemini 4 Neon (high)** and **方案 B：Claude Opus 5.5 (effort=high)**). Let user pick or merge.
 4. Pass key visual/interaction constraints + approved HTML mockup (inline or worktree-readable path) into the task card.
 
 ---
@@ -88,7 +88,10 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 - **MODEL_CONFIG / 授权**：HOST=`<HOST>` | BLUE=`<BLUE>` | RED=`<RED>` | ARBITER=`<ARBITER>` | 发布=`<PR/本地>` | `COORDINATOR_THREAD_ID=<COORDINATOR_THREAD_ID>`
 
 ## 本阶段步骤
-1. 以 `EXPLICIT_BASE=<BASE_REF>` 执行 `/t3-cr-loop`（严禁 `create_threads`/`t3_thread_launch` 替代 `delegate_task`；缺失工具走 ACP）：
+1. 以 `EXPLICIT_BASE=<BASE_REF>` 与指定 `CR_LOOP_TIER=<high-risk|ui-light>` 执行 `/t3-cr-loop`（严禁 `create_threads`/`t3_thread_launch` 替代 `delegate_task`；缺失工具走 ACP）：
+   - **PR 风险分级预设**：
+     - **高风险数据 / 同步 / 并发事务 PR**（默认 `CR_LOOP_TIER=high-risk`）：3 模型 Council + 完整收敛（`ROUND_CAP=3`、`MAX_ROUNDS=8`、`RISK_PROMPT_ROUND=4`）。
+     - **纯 UI / 动画 / 文案 / 局部交互调整 PR**（`CR_LOOP_TIER=ui-light` 或 `t3-cr-state.sh init --tier ui-light`）：轻量档（`ROUND_CAP=2`、`MAX_ROUNDS=4`、`RISK_PROMPT_ROUND=2`，非崩溃 P2 从第 2 轮起提前收口至 Step `4r`）。
    - **修复分流**：小修由 `HOST` 直接做；P0/P1 核心逻辑或 `step-back` 保留 5a 后串行委派 `BLUE`（`isolation: "shared"`，登记 `upsert-delegate` 并审计终态/HEAD/树干净/范围）。
    - **分层测试（遵循 `t3-cr-loop` `review-protocol.md` 单一权威定义）**：中间修复轮（`5b`/`4s`）只跑最小 focused/模块边界测试；完整验证留到收敛后 Step 8 统一执行一次。
    - **任何 rebase 后**：通过 `t3-workflow-state.sh patch` 写回重映射的 `planCommitSha`、TDD `contractSha` 与 `postRedHead`/`postBlueHead`（`remapped` 或 `invalidated`），校验 `compute-red-tree`（变动则补 Step 5.2 replay），跑聚焦验证刷新 `record-calibration` 后回 `stage3-cr-pr`。

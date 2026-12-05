@@ -9,8 +9,8 @@ Read this file **ONLY** when one of the following rare/cold-path branches trigge
 Use the host interactive prompt tool (`ask_question` if exposed, else `form-base`, else concise plain-text multiple choice). Never invent defaults without user confirmation or persist unconfirmed choices.
 
 1. Show live available providers, models, and real effort option values from `orchestrator_capabilities`.
-2. **Default single reviewer + effort** (for `incremental`, `confirmation-full`, `post-rebase-confirmation`).
-3. **Council reviewers** (for `initial-full` and `step-back`; pre-recommend available `antigravity/gemini-4-neon`, `claudeAgent/claude-opus-5-5`, `codex/gpt-6.2-sol`).
+2. **Default single reviewer + effort** (for `incremental`, `confirmation-full`, `post-rebase-confirmation`; pre-recommend available `codex/gpt-6.2-sol` at `reasoningEffort: "medium"`).
+3. **Council reviewers** (for `initial-full` and `step-back`; pre-recommend available `antigravity/gemini-4-neon` at `thought_level: "high"`, `claudeAgent/claude-opus-5-5` at `effort: "high"`, `codex/gpt-6.2-sol` at `reasoningEffort: "high"`).
 4. **Council effort strategy**: unified effort (strict intersection of allowed values across selected models — never silently clamp) or per-model effort.
 5. Persist via `bash "$T3_STATE" config-set --file <tmp.json>` with `authorizedProviders` listing the approved `providerInstanceId`s.
 
@@ -60,19 +60,24 @@ Show `RULE|` lines, `review.md`'s rule-file section, and `git diff <BASE_SHA>...
 
 ---
 
-## Step 4r — Low-ROI Edge-Case Known-Risk Gate (`VERDICT=dirty && RISK_ACCEPTABLE=1`, i.e. `P0=0 && P1=0`)
+## Step 4r — Low-ROI Edge-Case Known-Risk Gate & Late-Round P1 Appeal (`RISK_ACCEPTABLE=1` or `P1_APPEAL_ELIGIBLE=1`)
 
-- **Hard guard**: NEVER enter 4r when `P0 > 0` or `P1 > 0` (`accept-risk` enforces fail-closed).
-- **Mandatory trigger (anti-Zeno rule)**: whenever `CONFIRMATION_NEW_P2_ONLY=1` OR (`RISK_ACCEPTABLE=1` and `rounds_in_cycle >= 4`), MUST immediately pause and present 4r instead of silently fixing. Earlier rounds (`rounds_in_cycle < 4`) may enter 4r for verified low-ROI edge cases.
-- For each `Cn` in `RISK_CLASSES=`, present: (1) 边界触发条件, (2) 中文业务影响, (3) 修复 ROI 评估.
+- **Hard guard**: NEVER enter `accept-risk` when `P0 > 0` or `P1 > 0` (`accept-risk` enforces fail-closed). `P0` can NEVER be downgraded or accepted.
+- **Mandatory trigger (anti-Zeno rule)**: whenever `RISK_PROMPT_MANDATORY=1` (i.e. `CONFIRMATION_NEW_P2_ONLY=1` OR `rounds_in_cycle >= RISK_PROMPT_ROUND`, where `RISK_PROMPT_ROUND=4` for `high-risk` and `2` for `ui-light`), MUST immediately pause and present 4r instead of silently fixing. Earlier rounds may enter 4r for verified low-ROI edge cases.
+- **Late-Round P1 Downgrade Appeal (`P1_APPEAL_ELIGIBLE=1`, strictly `P0=0 && rounds_in_cycle >= 3`, NEVER agent self-approval)**:
+  - Only when remaining `P1` finding(s) fail the strict P1 dual bar (e.g. non-breaking display/copy imprecision, platform/OS API limits, or fail-closed zero-wrong-write narrow races), present direct code evidence, realistic trigger probability, and Chinese business impact, and ask the user explicitly whether to downgrade `P1 → P2` ("no response" is never consent).
+  - Upon explicit user confirmation, run:
+    `bash "$T3_STATE" downgrade-p1 "<P1_APPEAL_FP>" (--all | --classes <C...>) --base "$BASE" --reason "<code evidence & user confirmation>"`
+  - If `NEXT_ACTION=accept-risk-4r` (all P1s downgraded), continue immediately below using the newly minted `RISK_FP=` and `RISK_CLASSES=` (which cover all downgraded P1s plus any original P2s). If `NEXT_ACTION=fix-or-downgrade-remaining-p1`, fix or appeal `REMAINING_P1_CLASSES=`.
+- For each `Cn` in `RISK_CLASSES=`, present: (1) 边界触发条件, (2) 中文业务影响, (3) 修复 ROI 评估, and (4) optional **class-scope policy boundary** (`--scope-boundary "<policy>"`, e.g. `"redundant state-transition input returns 422 zero-write"` — prevents reviewers from reopening `Cn` for another sub-rule combination that stays inside that zero-bad-write boundary).
 - Ask the user explicitly ("no response" is never consent; bind strictly to exact `RISK_FP=` or `NEXT_RISK_FP=`):
   - **(A) 全部标记为已知风险（Accepted Risk）**:
-    `bash "$T3_STATE" accept-risk "<RISK_FP>" --all --base "$BASE" --reason "<business impact & user confirmation>"`
+    `bash "$T3_STATE" accept-risk "<RISK_FP>" --all --base "$BASE" [--scope-boundary "<policy>"] --reason "<business impact & user confirmation>"`
     Follow `NEXT_ACTION=`:
     - `converged` (`full` / `step-back`): run `mark-converged` (or `mark-converged --post-rebase` inside PR 8.0) → Step 8.
-    - `confirmation-full` (`incremental`): return to Step 3 for 1 `confirmation-full` round (skipping accepted classes ONLY within confirmed scope; MUST reopen `Cn` if scope widens or escalates to P0/P1).
+    - `confirmation-full` (`incremental`): return to Step 3 for 1 `confirmation-full` round (skipping accepted classes within confirmed scope/policy-boundary; MUST reopen `Cn` if new write/corruption paths appear or severity escalates to P0/P1).
     - `needs-human`: proceed to **4h** (`ack-rules`).
-  - **(B) 部分标记，其余修复**: `accept-risk "<RISK_FP>" --classes <C...> --base "$BASE" --reason "..."` (`NEXT_ACTION=fix-remaining`), then fix ONLY `REMAINING_RISK_CLASSES=`.
+  - **(B) 部分标记，其余修复**: `accept-risk "<RISK_FP>" --classes <C...> --base "$BASE" [--scope-boundary "<policy>"] --reason "..."` (`NEXT_ACTION=fix-remaining`), then fix ONLY `REMAINING_RISK_CLASSES=`.
   - **(C) 全部修复**: proceed to **4b**.
 
 ---
@@ -85,6 +90,7 @@ Show `RULE|` lines, `review.md`'s rule-file section, and `git diff <BASE_SHA>...
 3. Write handoff with `Stop reason: <STOP_REASON>` and ask for a root-cause exit:
    - **(A) Structural redesign / Split PR**
    - **(B) Accept remaining P2s via Step 4r & converge** *(ONLY when `diagnose --base "$BASE"` prints `RISK_ACCEPTABLE=1`)*
+   - **(B2) Downgrade over-graded late-round P1 → P2 & enter Step 4r** *(ONLY when `diagnose --base "$BASE"` prints `P1_APPEAL_ELIGIBLE=1`, strictly `P0=0 && rounds_in_cycle >= 3` with explicit user confirmation via `downgrade-p1`)*
    - **(C) Human takeover / Stop**
 
 ---

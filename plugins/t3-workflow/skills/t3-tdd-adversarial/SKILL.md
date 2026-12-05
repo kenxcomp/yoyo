@@ -11,7 +11,7 @@ Execute contract-first, process-isolated adversarial TDD on a task branch, handi
 
 ## Model Roles, Dispatch Guardrail & ACP Fallback
 
-Explicit user/coordinator `MODEL_CONFIG` overrides defaults (`HOST`: `antigravity/gemini-4-neon` `thought_level=high`; `BLUE`: `claudeAgent/claude-opus-5-5` `effort=medium`; `RED`: `antigravity/gemini-4-hydrogen` `thought_level=high` or `codex/gpt-6.2-sol` `reasoningEffort=high` for hardcore logic/concurrency/typing; `ARBITER`: read-only `codex/gpt-6.2-sol` `reasoningEffort=high` on Round 2 deadlock only). Verify live via `orchestrator_capabilities`; never silently swap.
+Explicit user/coordinator `MODEL_CONFIG` overrides defaults (`HOST`: `antigravity/gemini-4-neon` `thought_level=high`; `BLUE`: `claudeAgent/claude-opus-5-5` `effort=high`; `RED`: `antigravity/gemini-4-hydrogen` `thought_level=high` or `codex/gpt-6.2-sol` `reasoningEffort=high` for hardcore logic/concurrency/typing; `ARBITER`: read-only `codex/gpt-6.2-sol` `reasoningEffort=high` on Round 2 deadlock only). Verify live via `orchestrator_capabilities`; never silently swap.
 
 - **HARD DISPATCH GUARDRAIL**: **NEVER** substitute `create_threads` or `t3_thread_launch` for `delegate_task` (Blue, Red, Arbiter, or CR fixes).
 - **Universal ACP Fallback**: if any T3 MCP tool (`orchestrator_capabilities`, `delegate_task`, `task_cancel`, `task_status`, `t3_thread_send`, `t3_thread_read`, `t3_pending_request`, `pull_request_*`) is absent and `T3_ACP_MCP_NODE` is set, invoke via:

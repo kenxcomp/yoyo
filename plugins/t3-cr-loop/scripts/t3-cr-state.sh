@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # t3-cr-state.sh — configuration, branch state machine, active-round CAS coordinator,
-# and findings ledger for the t3-cr-loop T3 Code plugin (v1.3.0).
+# and findings ledger for the t3-cr-loop T3 Code plugin (v1.4.0).
 #
 # Subcommands:
 #   config-path
@@ -8,7 +8,7 @@
 #               [--override-council SPEC] [--single PROV/MODEL[:EFFORT]] [--ignore-project-config]
 #   config-set [--file FILE]                       (reads JSON from FILE or stdin)
 #   config-authorize-provider PROVIDER_INSTANCE_ID
-#   init [--ignore-project-config|--use-project-config]
+#   init [--tier high-risk|ui-light] [--ignore-project-config|--use-project-config]
 #   next [--base REF] [--purpose P] [--clean-streak N] [--ignore-project-config]
 #   prepare --purpose P --mode M --base REF [--since SHA] --slots S1,S2 --owner THREAD_ID [--ignore-project-config]
 #   claim-slot ROUND_DIR --slot S --attempt K --owner T --provider P --model M --options-json J
@@ -19,7 +19,8 @@
 #   cancel-round ROUND_DIR --owner T [--reason R]
 #   finish ROUND_DIR [--merged MERGED_JSON] [--dismissed-findings FILE] [--partial-approved REASON] [--ignore-project-config]
 #   ack-rules FP [--base REF] [--ignore-project-config] [NOTE...]
-#   accept-risk RISK_FP (--all | --classes C1,C2) [--base REF] [--ignore-project-config] --reason TEXT
+#   downgrade-p1 P1_APPEAL_FP (--all | --classes C1,C2) [--base REF] [--ignore-project-config] --reason TEXT
+#   accept-risk RISK_FP (--all | --classes C1,C2) [--base REF] [--ignore-project-config] [--scope-boundary TEXT] --reason TEXT
 #   mark-converged [--post-rebase] [--base REF] [--round ROUND_DIR] [--ignore-project-config]
 #   verify-final-gate --base REF [--head SHA] [--ignore-project-config]
 #   release-state get | set KEY=VAL... | clear
@@ -39,7 +40,7 @@
 
 set -u
 
-SELF_VERSION="1.3.0"
+SELF_VERSION="1.4.0"
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 RULES="$HERE/review-rules.sh"
 PARSER="$HERE/parse-review.pl"
@@ -192,7 +193,7 @@ resolve_knobs() {
     PROJECT_CONFIG_IGNORED_ACTIVE=1
   fi
 
-  cfg_rc=""; cfg_sb=""; cfg_mr=""; cfg_mcr=""; cfg_p3=""; cfg_rr=""; cfg_prar=""
+  cfg_rc=""; cfg_sb=""; cfg_mr=""; cfg_mcr=""; cfg_p3=""; cfg_rr=""; cfg_prar=""; cfg_tier=""
   ucfg=$(user_config_path)
   pcfg=""
   if [ "$PROJECT_CONFIG_IGNORED_ACTIVE" -eq 0 ]; then
@@ -230,6 +231,9 @@ resolve_knobs() {
           if (JSON::PP::is_bool($v)) { $k{$bk} = $v ? 1 : 0; }
           elsif (defined $v && !ref $v && ($v eq "0" || $v eq "1")) { $k{$bk} = $v; }
         }
+        if (defined $kh->{tier} && !ref $kh->{tier} && ($kh->{tier} eq "high-risk" || $kh->{tier} eq "ui-light")) {
+          $k{tier} = $kh->{tier};
+        }
       }
       print "RC=$k{roundCap}\n" if defined $k{roundCap};
       print "SB=$k{maxStepBacks}\n" if defined $k{maxStepBacks};
@@ -238,6 +242,7 @@ resolve_knobs() {
       print "P3=$k{skipP3}\n" if defined $k{skipP3};
       print "RR=$k{requireRebased}\n" if defined $k{requireRebased};
       print "PRAR=$k{prAutoRebase}\n" if defined $k{prAutoRebase};
+      print "TIER=$k{tier}\n" if defined $k{tier};
     ' -- "$ucfg" "$pcfg" 2>/dev/null || true)
     cfg_rc=$(printf '%s\n' "$kv_out" | sed -n 's/^RC=//p' | tail -n 1)
     cfg_sb=$(printf '%s\n' "$kv_out" | sed -n 's/^SB=//p' | tail -n 1)
@@ -246,11 +251,37 @@ resolve_knobs() {
     cfg_p3=$(printf '%s\n' "$kv_out" | sed -n 's/^P3=//p' | tail -n 1)
     cfg_rr=$(printf '%s\n' "$kv_out" | sed -n 's/^RR=//p' | tail -n 1)
     cfg_prar=$(printf '%s\n' "$kv_out" | sed -n 's/^PRAR=//p' | tail -n 1)
+    cfg_tier=$(printf '%s\n' "$kv_out" | sed -n 's/^TIER=//p' | tail -n 1)
   fi
 
-  ROUND_CAP="${CR_LOOP_ROUND_CAP:-${cfg_rc:-3}}"
+  st_tier=""
+  if [ -n "${STATE:-}" ] && [ -f "$STATE" ]; then
+    st_tier=$(sget cr_loop_tier)
+  fi
+  tier_explicit=0
+  if [ -n "${CR_LOOP_TIER:-}" ]; then
+    CR_TIER="$CR_LOOP_TIER"; tier_explicit=1
+  elif [ -n "$st_tier" ]; then
+    CR_TIER="$st_tier"; tier_explicit=1
+  elif [ -n "$cfg_tier" ]; then
+    CR_TIER="$cfg_tier"
+  else
+    CR_TIER="high-risk"
+  fi
+  case "$CR_TIER" in
+    high-risk) tier_rc=3; tier_mr=8; RISK_PROMPT_ROUND=4 ;;
+    ui-light)  tier_rc=2; tier_mr=4; RISK_PROMPT_ROUND=2 ;;
+    *) die "CR_LOOP_TIER must be high-risk or ui-light (got '$CR_TIER')" ;;
+  esac
+
+  if [ "$tier_explicit" -eq 1 ]; then
+    ROUND_CAP="${CR_LOOP_ROUND_CAP:-$tier_rc}"
+    MAX_ROUNDS="${CR_LOOP_MAX_ROUNDS:-$tier_mr}"
+  else
+    ROUND_CAP="${CR_LOOP_ROUND_CAP:-${cfg_rc:-$tier_rc}}"
+    MAX_ROUNDS="${CR_LOOP_MAX_ROUNDS:-${cfg_mr:-$tier_mr}}"
+  fi
   MAX_STEP_BACKS="${CR_LOOP_MAX_STEP_BACKS:-${cfg_sb:-1}}"
-  MAX_ROUNDS="${CR_LOOP_MAX_ROUNDS:-${cfg_mr:-8}}"
   MAX_CLASS_REOPENS="${CR_LOOP_MAX_CLASS_REOPENS:-${cfg_mcr:-2}}"
   SKIP_P3="${CR_LOOP_SKIP_P3:-${cfg_p3:-1}}"
   REQUIRE_REBASED="${CR_LOOP_REQUIRE_REBASED:-${cfg_rr:-1}}"
@@ -454,6 +485,8 @@ cmd_config_set() {
           my $n = $kh->{$k};
           my $ok_flag = ($n->[0] eq "bool") || ($n->[0] eq "num" && $n->[2] && ($n->[1] == 0 || $n->[1] == 1));
           die "knobs.$k must be boolean or 0/1\n" unless $ok_flag;
+        } elsif ($k eq "tier") {
+          die "knobs.tier must be high-risk|ui-light\n" unless $kh->{$k}[0] eq "str" && ($kh->{$k}[1] eq "high-risk" || $kh->{$k}[1] eq "ui-light");
         } else {
           die "unknown knob '\''$k'\''\n";
         }
@@ -1351,6 +1384,60 @@ validate_risk_pending_state() {
   return 0
 }
 
+validate_p1_appeal_pending_state() {
+  _vp_head="$1"; _vp_base_sha="${2:-}"
+  P1_APPEAL_VALID_ERR=""
+  _vp_ar=$(sget active_round_dir)
+  if [ -n "$_vp_ar" ] && [ -d "$_vp_ar" ] && [ ! -f "$_vp_ar/finished" ]; then
+    P1_APPEAL_VALID_ERR="active round in progress ($_vp_ar) — finish or cancel-round first"
+    return 1
+  fi
+  _vp_fp=$(sget p1_appeal_pending_fp); _vp_rnd=$(sget p1_appeal_pending_round); _vp_cls=$(sget p1_appeal_pending_classes)
+  if [ -z "$_vp_fp" ] || [ -z "$_vp_rnd" ] || [ -z "$_vp_cls" ]; then
+    P1_APPEAL_VALID_ERR="no late-round P0-free P1 findings eligible for downgrade appeal"
+    return 1
+  fi
+  _vp_ric=$(snum rounds_in_cycle)
+  if [ "$_vp_ric" -lt 3 ]; then
+    P1_APPEAL_VALID_ERR="P1 downgrade appeal requires rounds_in_cycle >= 3 (current $_vp_ric)"
+    return 1
+  fi
+  _vp_lfr=$(snum latest_finished_round)
+  if [ "$_vp_rnd" != "$_vp_lfr" ]; then
+    P1_APPEAL_VALID_ERR="pending P1 appeal (round $_vp_rnd) superseded by round $_vp_lfr"
+    return 1
+  fi
+  _vp_rhead=$(sget p1_appeal_pending_head); _vp_rbase=$(sget p1_appeal_pending_base_sha)
+  _vp_rp3=$(sget p1_appeal_pending_skip_p3); _vp_rtf=$(sget p1_appeal_pending_tree_fp); _vp_rhm=$(sget p1_appeal_pending_head_moves)
+  if [ "$_vp_head" != "$_vp_rhead" ]; then
+    P1_APPEAL_VALID_ERR="HEAD mismatch (expected $_vp_rhead, got $_vp_head)"
+    return 1
+  fi
+  if [ "$SKIP_P3" != "$_vp_rp3" ]; then
+    P1_APPEAL_VALID_ERR="CR_LOOP_SKIP_P3 mismatch"
+    return 1
+  fi
+  if [ -n "$_vp_base_sha" ] && [ "$_vp_base_sha" != "$_vp_rbase" ]; then
+    P1_APPEAL_VALID_ERR="base mismatch (expected $_vp_rbase, got $_vp_base_sha)"
+    return 1
+  fi
+  if [ -n "$_vp_rhm" ]; then
+    _vp_chm=$(head_moves) || { P1_APPEAL_VALID_ERR="cannot read HEAD reflog"; return 1; }
+    if [ "$_vp_chm" != "$_vp_rhm" ]; then
+      P1_APPEAL_VALID_ERR="HEAD moved and returned since round $_vp_rnd"
+      return 1
+    fi
+  fi
+  if [ -n "$_vp_rtf" ]; then
+    _vp_ctf=$(tree_fp_v2) || { P1_APPEAL_VALID_ERR="cannot snapshot working tree"; return 1; }
+    if [ "$_vp_ctf" != "$_vp_rtf" ]; then
+      P1_APPEAL_VALID_ERR="working tree changed since round $_vp_rnd"
+      return 1
+    fi
+  fi
+  return 0
+}
+
 effective_persisted_streak() {
   eh="$1"; eb="$2"
   pcs=$(snum clean_streak)
@@ -1367,19 +1454,29 @@ effective_persisted_streak() {
 
 cmd_init() {
   resolve_paths; ensure_state
-  ign_set=""
+  ign_set=""; tier_set=""
   while [ $# -gt 0 ]; do
     case "$1" in
+      --tier)
+        [ $# -ge 2 ] || die "init: --tier requires high-risk|ui-light"
+        case "$2" in high-risk|ui-light) tier_set="$2" ;; *) die "init: --tier must be high-risk or ui-light (got '$2')" ;; esac
+        shift 2 ;;
       --ignore-project-config) ign_set=1; shift ;;
       --use-project-config) ign_set=0; shift ;;
       *) die "init: unknown arg $1" ;;
     esac
   done
-  if [ -n "$ign_set" ]; then
+  if [ -n "$ign_set" ] || [ -n "$tier_set" ]; then
     [ ! -L "$STATE" ] && [ ! -d "$STATE" ] || die "init: invalid state target $STATE"
     stmp="$STATE.tmp.$$"
-    build_state_file "$stmp" "ignore_project_config=$ign_set"
-    mv "$stmp" "$STATE" || { rm -f "$stmp"; die "init: failed saving ignore_project_config"; }
+    if [ -n "$ign_set" ] && [ -n "$tier_set" ]; then
+      build_state_file "$stmp" "ignore_project_config=$ign_set" "cr_loop_tier=$tier_set"
+    elif [ -n "$ign_set" ]; then
+      build_state_file "$stmp" "ignore_project_config=$ign_set"
+    else
+      build_state_file "$stmp" "cr_loop_tier=$tier_set"
+    fi
+    mv "$stmp" "$STATE" || { rm -f "$stmp"; die "init: failed saving branch settings"; }
   fi
   resolve_knobs "$ign_set"
   conv_head=$(sget post_rebase_confirmed_head); conv_base=$(sget post_rebase_confirmed_base_sha)
@@ -1387,8 +1484,8 @@ cmd_init() {
   ucfg=$(user_config_path)
   printf 'T3_CR_VERSION=%s\nBRANCH=%s\nSTATE_DIR=%s\nLEDGER=%s\n' "$SELF_VERSION" "$BRANCH" "$STATE_DIR" "$LEDGER"
   printf 'USER_CONFIG=%s\nCONFIGURED=%s\nPROJECT_CONFIG_IGNORED=%s\n' "$ucfg" "$([ -f "$ucfg" ] && echo 1 || echo 0)" "$PROJECT_CONFIG_IGNORED_ACTIVE"
-  printf 'ROUND_CAP=%s\nMAX_STEP_BACKS=%s\nMAX_ROUNDS=%s\nMAX_CLASS_REOPENS=%s\nSKIP_P3=%s\nREQUIRE_REBASED=%s\nPR_AUTO_REBASE=%s\n' \
-    "$ROUND_CAP" "$MAX_STEP_BACKS" "$MAX_ROUNDS" "$MAX_CLASS_REOPENS" "$SKIP_P3" "$REQUIRE_REBASED" "$PR_AUTO_REBASE"
+  printf 'CR_LOOP_TIER=%s\nRISK_PROMPT_ROUND=%s\nROUND_CAP=%s\nMAX_STEP_BACKS=%s\nMAX_ROUNDS=%s\nMAX_CLASS_REOPENS=%s\nSKIP_P3=%s\nREQUIRE_REBASED=%s\nPR_AUTO_REBASE=%s\n' \
+    "$CR_TIER" "$RISK_PROMPT_ROUND" "$ROUND_CAP" "$MAX_STEP_BACKS" "$MAX_ROUNDS" "$MAX_CLASS_REOPENS" "$SKIP_P3" "$REQUIRE_REBASED" "$PR_AUTO_REBASE"
   printf 'ROUNDS_TOTAL=%s\nROUNDS_IN_CYCLE=%s\nDIRTY_SINCE_STEP_BACK=%s\nSTEP_BACKS_DONE=%s\n' \
     "$(snum rounds_total)" "$(snum rounds_in_cycle)" "$(snum dirty_since_step_back)" "$(snum step_backs_done)"
   printf 'CLEAN_STREAK=%s\nLAST_CLEAN_HEAD=%s\nLAST_CLEAN_MODE=%s\nLAST_REVIEWED_HEAD=%s\nCONVERGED_HEAD=%s\nCONVERGED_BASE_SHA=%s\nCLASSES=%s\n' \
@@ -1588,11 +1685,15 @@ write_prompt() {
     printf -- '- Read the findings ledger first: %s\n' "$LEDGER"
     printf -- '- Never re-report a ledger class unless its fix is incomplete or regressed — then set reopens to its id (e.g. "C3") and fill still_wrong.\n'
     printf -- '- Never re-report classes noted as deferred / accepted / wontfix.\n'
-    printf -- '- For classes noted as accepted-risk (known risk): skip ONLY within the exact user-confirmed instances, edge-case trigger condition, and impact scope; MUST still reopen with the original Cn id if new commits or rebases add new instances, widen trigger/impact, or escalate severity (e.g. to P0/P1).\n'
+    printf -- '- For classes noted as accepted-risk (known risk): skip ONLY within the exact user-confirmed instances, edge-case trigger/impact scope, AND any recorded `policy-boundary` — do NOT reopen an accepted class for another sub-rule combination that stays inside that accepted policy boundary without changing risk nature (e.g. still zero bad writes / same failure class); MUST still reopen with the original Cn id if new commits/rebases add new write/corruption paths, break the policy boundary, or escalate severity (e.g. to P0/P1).\n'
     printf '\nWHAT TO REPORT\n'
     printf -- '- Only definite, actionable correctness, data-safety, concurrency or performance bugs introduced or left incomplete by this change.\n'
     printf -- '- Report bug CLASSES, not isolated lines: pattern, EVERY instance in scope, systematic fix, and prevention at source.\n'
-    printf -- '- Severity: P0 data loss / security / common-path crash; P1 wrong behavior on realistic path; P2 edge case / measurable perf regression; P3 minor/defensive.\n'
+    printf -- '- Severity (classify strictly; if a finding fails ANY requirement of a level, downgrade it):\n'
+    printf -- '  - P0: Data loss/corruption, wrong persistent write, security/privacy breach, or common-path crash/deadlock.\n'
+    printf -- '  - P1: MUST satisfy BOTH (a) reproducible on a normal user/API path without narrow timing interleaving or contrived host setups, AND (b) causes material functional failure, broken contract, or wrong persistent state.\n'
+    printf -- '  - P2: Real defects that fail P1'\''s bar — e.g. narrow/sub-frame concurrency races, fail-closed/zero-wrong-write edge cases recoverable by retry, platform/OS API limits, measurable perf regressions, non-breaking UX/copy imprecision, or narrow-env test-only assumptions.\n'
+    printf -- '  - P3: Minor defensive or cleanup items.\n'
     printf -- '- Pre-existing issues outside this change go in out_of_scope[] and do not count.\n'
     printf '\nSTRICT OUTPUT CONTRACT (CRITICAL — NO PROSE OUTSIDE JSON)\n'
     printf -- '- Return ONLY a single valid JSON object (bare or inside one ```json ... ``` fence) matching this exact schema — NO surrounding commentary, NO extra keys, NO duplicate keys:\n'
@@ -2782,21 +2883,23 @@ cmd_finish() {
   pv() { printf '%s\n' "$parsed" | sed -n "s/^$1=//p"; }
   c0=$(pv P0); c1=$(pv P1); c2=$(pv P2); c3=$(pv P3); total=$(pv TOTAL)
   new=$(pv NEW); reo=$(pv REOPENED); nxt=$(pv NEXT)
-  bp2=$(pv BLOCKING_P2); bp3=$(pv BLOCKING_P3)
+  bp1=$(pv BLOCKING_P1); bp2=$(pv BLOCKING_P2); bp3=$(pv BLOCKING_P3)
   if [ "$total" -eq 0 ]; then verdict=clean
   elif [ $(( c0 + c1 + c2 )) -eq 0 ] && [ "$SKIP_P3" = "1" ]; then verdict=p3-only
   else verdict=dirty
   fi
+  other_blocking=""
+  if [ "$SKIP_P3" = "1" ]; then
+    other_blocking="$bp2"
+  else
+    if [ -n "$bp2" ] && [ -n "$bp3" ]; then other_blocking="$bp2,$bp3"
+    elif [ -n "$bp2" ]; then other_blocking="$bp2"
+    else other_blocking="$bp3"
+    fi
+  fi
   risk_acceptable=0; risk_classes=""
   if [ "$verdict" = "dirty" ] && [ "$c0" -eq 0 ] && [ "$c1" -eq 0 ]; then
-    if [ "$SKIP_P3" = "1" ]; then
-      risk_classes="$bp2"
-    else
-      if [ -n "$bp2" ] && [ -n "$bp3" ]; then risk_classes="$bp2,$bp3"
-      elif [ -n "$bp2" ]; then risk_classes="$bp2"
-      else risk_classes="$bp3"
-      fi
-    fi
+    risk_classes="$other_blocking"
     [ -n "$risk_classes" ] && risk_acceptable=1
   fi
 
@@ -2838,6 +2941,14 @@ cmd_finish() {
   rp_fp=""; rp_verdict=""; rp_round=""; rp_head=""; rp_base=""; rp_p3=""; rp_mode=""; rp_tf=""; rp_hm=""; rp_raf=""
   rk_fp=""; rk_round=""; rk_head=""; rk_base=""; rk_p3=""; rk_mode=""; rk_purpose=""; rk_tf=""; rk_hm=""; rk_classes=""; rk_ro=""; rk_rfp=""
   rk_pbch=""; rk_pbcb=""; rk_pbcp=""; rk_pbcr=""
+  p1_appeal_eligible=0; p1_appeal_classes=""
+  p1a_fp=""; p1a_round=""; p1a_head=""; p1a_base=""; p1a_p3=""; p1a_mode=""; p1a_purpose=""; p1a_tf=""; p1a_hm=""
+  p1a_classes=""; p1a_other=""; p1a_ro=""; p1a_rfp=""
+  p1a_pbch=""; p1a_pbcb=""; p1a_pbcp=""; p1a_pbcr=""
+  if [ "$verdict" = "dirty" ] && [ "$c0" -eq 0 ] && [ "$c1" -gt 0 ] && [ "$new_ric" -ge 3 ] && [ -n "$bp1" ]; then
+    p1_appeal_eligible=1
+    p1_appeal_classes="$bp1"
+  fi
 
   case "$verdict" in
     clean|p3-only)
@@ -2857,6 +2968,9 @@ cmd_finish() {
       if [ "$risk_acceptable" = "1" ] && [ "$purpose" = "post-rebase-confirmation" ]; then
         rk_pbch="$new_bch"; rk_pbcb="$new_bcb"; rk_pbcp="$new_bcp"; rk_pbcr="$new_bcr"
       fi
+      if [ "$p1_appeal_eligible" = "1" ] && [ "$purpose" = "post-rebase-confirmation" ]; then
+        p1a_pbch="$new_bch"; p1a_pbcb="$new_bcb"; p1a_pbcp="$new_bcp"; p1a_pbcr="$new_bcr"
+      fi
       new_cs=0; new_lch=""; new_lcb=""; new_lcp=""; new_lcm=""
       new_bch=""; new_bcb=""; new_bcp=""; new_bcr=""
       new_prh=""; new_prb=""; new_prp=""; new_prr=""
@@ -2865,6 +2979,11 @@ cmd_finish() {
         rk_round="$n"; rk_head="$reviewed"; rk_base="$rbase"; rk_p3="$SKIP_P3"
         rk_mode="$mode"; rk_purpose="$purpose"; rk_tf="$cur_tf"; rk_hm="$cur_hm"
         rk_classes="$risk_classes"; rk_ro="$rules_open"; rk_rfp="$rules_fp"
+      elif [ "$p1_appeal_eligible" = "1" ]; then
+        p1a_fp=$(compute_risk_fp "p1-appeal:$n" "$p1_appeal_classes" "$reviewed" "$rbase" "$SKIP_P3")
+        p1a_round="$n"; p1a_head="$reviewed"; p1a_base="$rbase"; p1a_p3="$SKIP_P3"
+        p1a_mode="$mode"; p1a_purpose="$purpose"; p1a_tf="$cur_tf"; p1a_hm="$cur_hm"
+        p1a_classes="$p1_appeal_classes"; p1a_other="$other_blocking"; p1a_ro="$rules_open"; p1a_rfp="$rules_fp"
       fi
       ;;
   esac
@@ -2932,6 +3051,10 @@ cmd_finish() {
       fi
       ;;
   esac
+  risk_prompt_mandatory=0
+  if [ "$risk_acceptable" = "1" ] && { [ "$conf_new_p2_only" = "1" ] || [ "$new_ric" -ge "$RISK_PROMPT_ROUND" ]; }; then
+    risk_prompt_mandatory=1
+  fi
   stop_required=0; stop_reason=""
   if [ "$verdict" = "dirty" ]; then
     if [ "$MAX_ROUNDS" -gt 0 ] && [ "$new_ric" -ge "$MAX_ROUNDS" ]; then
@@ -3008,7 +3131,29 @@ cmd_finish() {
     "risk_last_accepted_base_sha=" "risk_last_accepted_skip_p3=" "risk_last_accepted_tree_fp=" \
     "risk_last_accepted_head_moves=" "risk_last_accepted_classes=" "risk_last_accepted_remaining=" \
     "risk_last_accepted_all=" "risk_last_accepted_next_action=" "risk_last_accepted_next_fp=" \
-    "risk_last_accepted_clean_streak=" "risk_last_accepted_rules_fp=" \
+    "risk_last_accepted_clean_streak=" "risk_last_accepted_rules_fp=" "risk_last_accepted_scope_boundary=" \
+    "p1_appeal_pending_fp=$p1a_fp" \
+    "p1_appeal_pending_round=$p1a_round" \
+    "p1_appeal_pending_head=$p1a_head" \
+    "p1_appeal_pending_base_sha=$p1a_base" \
+    "p1_appeal_pending_skip_p3=$p1a_p3" \
+    "p1_appeal_pending_mode=$p1a_mode" \
+    "p1_appeal_pending_purpose=$p1a_purpose" \
+    "p1_appeal_pending_tree_fp=$p1a_tf" \
+    "p1_appeal_pending_head_moves=$p1a_hm" \
+    "p1_appeal_pending_classes=$p1a_classes" \
+    "p1_appeal_pending_other_classes=$p1a_other" \
+    "p1_appeal_pending_rules_open=$p1a_ro" \
+    "p1_appeal_pending_rules_fp=$p1a_rfp" \
+    "p1_appeal_pending_prev_bch=$p1a_pbch" \
+    "p1_appeal_pending_prev_bcb=$p1a_pbcb" \
+    "p1_appeal_pending_prev_bcp=$p1a_pbcp" \
+    "p1_appeal_pending_prev_bcr=$p1a_pbcr" \
+    "p1_appeal_last_fp=" "p1_appeal_last_round=" "p1_appeal_last_head=" \
+    "p1_appeal_last_base_sha=" "p1_appeal_last_skip_p3=" "p1_appeal_last_tree_fp=" \
+    "p1_appeal_last_head_moves=" "p1_appeal_last_classes=" "p1_appeal_last_remaining=" \
+    "p1_appeal_last_all=" "p1_appeal_last_next_action=" "p1_appeal_last_next_fp=" \
+    "p1_appeal_last_risk_fp=" "p1_appeal_last_risk_classes=" \
     "active_round_dir=$new_ar"
 
   {
@@ -3016,8 +3161,10 @@ cmd_finish() {
       "$verdict" "$purpose" "$mode" "$n" "$c0" "$c1" "$c2" "$c3"
     printf 'NEW_CLASSES=%s\nREOPENED=%s\nRECURRING=%s\nREOPEN_BREACHED=%s\nSTEP_BACK_REOPEN_BREACHED=%s\n' \
       "$new" "$reo" "$recurring" "$reopen_breached" "$sb_trigger_rb"
-    printf 'RISK_ACCEPTABLE=%s\nRISK_CLASSES=%s\nRISK_FP=%s\nCONFIRMATION_NEW_P2_ONLY=%s\n' \
-      "$risk_acceptable" "$risk_classes" "$rk_fp" "$conf_new_p2_only"
+    printf 'RISK_ACCEPTABLE=%s\nRISK_CLASSES=%s\nRISK_FP=%s\nCONFIRMATION_NEW_P2_ONLY=%s\nRISK_PROMPT_MANDATORY=%s\n' \
+      "$risk_acceptable" "$risk_classes" "$rk_fp" "$conf_new_p2_only" "$risk_prompt_mandatory"
+    printf 'P1_APPEAL_ELIGIBLE=%s\nP1_APPEAL_CLASSES=%s\nP1_APPEAL_FP=%s\n' \
+      "$p1_appeal_eligible" "$p1_appeal_classes" "$p1a_fp"
     printf 'STOP_REQUIRED=%s\nSTOP_REASON=%s\n' "$stop_required" "$stop_reason"
     printf 'ROUNDS_IN_CYCLE=%s/%s\nDIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nCLEAN_STREAK=%s\n' \
       "$new_ric" "$MAX_ROUNDS" "$new_dsb" "$ROUND_CAP" "$new_sbd" "$MAX_STEP_BACKS" "$new_cs"
@@ -3115,6 +3262,203 @@ cmd_ack_rules() {
   printf 'ACKED=%s\nCLEAN_STREAK=%s\n' "$fp" "$new_cs"
 }
 
+cmd_downgrade_p1() {
+  resolve_paths; ensure_state
+  fp_arg="${1:-}"
+  case "$fp_arg" in
+    ''|-*) die "downgrade-p1: P1_APPEAL_FP positional argument is required before flags" ;;
+    *) shift ;;
+  esac
+  all_flag=0; classes_arg=""; base_arg=""; reason_arg=""; ign_arg=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --all) all_flag=1; shift ;;
+      --classes) [ $# -ge 2 ] || die "downgrade-p1: --classes requires a comma-separated list"; classes_arg="$2"; shift 2 ;;
+      --base) [ $# -ge 2 ] || die "downgrade-p1: --base requires a value"; base_arg="$2"; shift 2 ;;
+      --reason) [ $# -ge 2 ] || die "downgrade-p1: --reason requires a value"; reason_arg="$2"; shift 2 ;;
+      --ignore-project-config) ign_arg=1; shift ;;
+      --use-project-config) ign_arg=0; shift ;;
+      *) die "downgrade-p1: unknown arg '$1'" ;;
+    esac
+  done
+  resolve_knobs "$ign_arg"
+  if [ "$all_flag" -eq 1 ] && [ -n "$classes_arg" ]; then
+    die "downgrade-p1: pass either --all or --classes, not both"
+  fi
+  if [ "$all_flag" -eq 0 ] && [ -z "$classes_arg" ]; then
+    die "downgrade-p1: --all or --classes C1,C2 is required"
+  fi
+  reason_clean=$(printf '%s' "$reason_arg" | tr '\r\n' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  [ -n "$reason_clean" ] || die "downgrade-p1: non-empty --reason (code evidence & user confirmation) is required"
+
+  ar=$(sget active_round_dir)
+  if [ -n "$ar" ] && [ -d "$ar" ] && [ ! -f "$ar/finished" ]; then
+    die "downgrade-p1: active round in progress ($ar) — finish or cancel-round first"
+  fi
+
+  head=$(git rev-parse HEAD) || die "downgrade-p1: cannot resolve HEAD"
+  lfr=$(snum latest_finished_round)
+
+  # Idempotent replay after pending.tx recovery or retried identical call
+  la_fp=$(sget p1_appeal_last_fp)
+  if [ -n "$la_fp" ] && [ "$fp_arg" = "$la_fp" ] && [ "$(sget p1_appeal_last_round)" = "$lfr" ]; then
+    la_head=$(sget p1_appeal_last_head); la_base=$(sget p1_appeal_last_base_sha)
+    la_p3=$(sget p1_appeal_last_skip_p3); la_tf=$(sget p1_appeal_last_tree_fp); la_hm=$(sget p1_appeal_last_head_moves)
+    [ "$head" = "$la_head" ] || die "downgrade-p1: replay HEAD mismatch"
+    [ "$SKIP_P3" = "$la_p3" ] || die "downgrade-p1: replay CR_LOOP_SKIP_P3 mismatch"
+    if [ -n "$base_arg" ]; then
+      bsha=$(git rev-parse --verify --quiet "$base_arg^{commit}") || die "downgrade-p1: --base '$base_arg' does not resolve"
+      [ "$bsha" = "$la_base" ] || die "downgrade-p1: replay base mismatch"
+    fi
+    if [ -n "$la_hm" ]; then
+      cur_hm=$(head_moves) || die "downgrade-p1: cannot read HEAD reflog"
+      [ "$cur_hm" = "$la_hm" ] || die "downgrade-p1: HEAD moved since downgraded round"
+    fi
+    if [ -n "$la_tf" ]; then
+      cur_tf=$(tree_fp_v2) || die "downgrade-p1: cannot snapshot working tree"
+      [ "$cur_tf" = "$la_tf" ] || die "downgrade-p1: working tree changed since downgraded round"
+    fi
+    la_all=$(sget p1_appeal_last_all); la_cls=$(sget p1_appeal_last_classes)
+    if [ "$all_flag" -eq 1 ]; then
+      [ "$la_all" = "1" ] || die "downgrade-p1: replay mismatch (previous call for $fp_arg was not --all)"
+    else
+      norm_req=$(printf '%s' "$classes_arg" | tr -d '[:space:]')
+      [ "$norm_req" = "$la_cls" ] || die "downgrade-p1: replay mismatch (previous call downgraded '$la_cls', not '$norm_req')"
+    fi
+    la_rem=$(sget p1_appeal_last_remaining); la_act=$(sget p1_appeal_last_next_action)
+    la_nfp=$(sget p1_appeal_last_next_fp); la_rfp=$(sget p1_appeal_last_risk_fp); la_rcls=$(sget p1_appeal_last_risk_classes)
+    printf 'IDEMPOTENT_REPLAY=1\nDOWNGRADED_P1=%s\nREMAINING_P1_CLASSES=%s\n' "$la_cls" "$la_rem"
+    if [ -n "$la_nfp" ]; then
+      printf 'NEXT_P1_APPEAL_FP=%s\nRISK_ACCEPTABLE=0\n' "$la_nfp"
+    else
+      printf 'RISK_ACCEPTABLE=1\nRISK_CLASSES=%s\nRISK_FP=%s\n' "$la_rcls" "$la_rfp"
+    fi
+    printf 'NEXT_ACTION=%s\n' "$la_act"
+    return 0
+  fi
+
+  pfp_pending=$(sget p1_appeal_pending_fp); pround=$(sget p1_appeal_pending_round); pclasses=$(sget p1_appeal_pending_classes)
+  [ -n "$pfp_pending" ] && [ -n "$pround" ] && [ -n "$pclasses" ] || die "downgrade-p1: no late-round P0-free P1 findings eligible for downgrade appeal"
+  [ "$fp_arg" = "$pfp_pending" ] || die "downgrade-p1: P1_APPEAL_FP '$fp_arg' does not match pending ($pfp_pending)"
+  bsha=""
+  if [ -n "$base_arg" ]; then
+    bsha=$(git rev-parse --verify --quiet "$base_arg^{commit}") || die "downgrade-p1: --base '$base_arg' does not resolve"
+  fi
+  validate_p1_appeal_pending_state "$head" "$bsha" || die "downgrade-p1: $P1_APPEAL_VALID_ERR"
+
+  phead=$(sget p1_appeal_pending_head); pbase=$(sget p1_appeal_pending_base_sha)
+  pp3=$(sget p1_appeal_pending_skip_p3); pmode=$(sget p1_appeal_pending_mode)
+  ppurpose=$(sget p1_appeal_pending_purpose)
+  ptf=$(sget p1_appeal_pending_tree_fp); phm=$(sget p1_appeal_pending_head_moves)
+  pother=$(sget p1_appeal_pending_other_classes)
+  pro=$(sget p1_appeal_pending_rules_open); prfp=$(sget p1_appeal_pending_rules_fp)
+  ppbch=$(sget p1_appeal_pending_prev_bch); ppbcb=$(sget p1_appeal_pending_prev_bcb)
+  ppbcp=$(sget p1_appeal_pending_prev_bcp); ppbcr=$(sget p1_appeal_pending_prev_bcr)
+
+  if [ "$all_flag" -eq 1 ]; then
+    req_classes="$pclasses"
+  else
+    req_classes="$classes_arg"
+  fi
+
+  split_out=$(perl -e '
+    use strict; use warnings;
+    my ($allowed_csv, $req_csv, $other_csv, $rnd) = @ARGV;
+    my @allowed = grep { length } split /,/, $allowed_csv;
+    my %allowed_set = map { $_ => 1 } @allowed;
+    my @req = split /,/, $req_csv, -1;
+    @req or die "empty --classes\n";
+    my (%seen, @down);
+    for my $raw (@req) {
+      my $c = $raw; $c =~ s/^\s+|\s+$//g;
+      $c =~ /\AC[1-9][0-9]*\z/ or die "invalid class id \x27$raw\x27\n";
+      die "duplicate class id \x27$c\x27\n" if $seen{$c}++;
+      die "class \x27$c\x27 is not an open P1 finding from round $rnd (allowed: $allowed_csv)\n" unless $allowed_set{$c};
+      push @down, $c;
+    }
+    my @rem = grep { !$seen{$_} } @allowed;
+    my %comb_seen;
+    my @comb = grep { !$comb_seen{$_}++ } (grep { length } split(/,/, $other_csv)), @down;
+    @comb = sort { my ($a1)=($a=~/(\d+)/); my ($b1)=($b=~/(\d+)/); $a1 <=> $b1 } @comb;
+    print "DOWNGRADED=", join(",", @down), "\n";
+    print "REMAINING=", join(",", @rem), "\n";
+    print "COMBINED=", join(",", @comb), "\n";
+  ' -- "$pclasses" "$req_classes" "$pother" "$pround" 2>&1) || die "downgrade-p1: $split_out"
+
+  downgraded_csv=$(printf '%s\n' "$split_out" | sed -n 's/^DOWNGRADED=//p' | head -n 1)
+  remaining_csv=$(printf '%s\n' "$split_out" | sed -n 's/^REMAINING=//p' | head -n 1)
+  combined_csv=$(printf '%s\n' "$split_out" | sed -n 's/^COMBINED=//p' | head -n 1)
+
+  tx_dir="$STATE_DIR/tx-p1down.$$"
+  mkdir -p "$tx_dir" || die "cannot create $tx_dir"
+  {
+    cat "$LEDGER" &&
+    printf -- '- note %s @%s: p1-downgraded-to-p2 (confirmed by user; round %s; fp %s): %s — %s\n' \
+      "$(now_utc)" "$(git rev-parse --short HEAD)" "$pround" "$fp_arg" "$downgraded_csv" "$reason_clean"
+  } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare downgrade-p1 ledger"; }
+
+  if [ -n "$remaining_csv" ]; then
+    next_pfp=$(compute_risk_fp "p1-appeal:$pround" "$remaining_csv" "$phead" "$pbase" "$pp3")
+    build_state_file "$tx_dir/state.full" \
+      "p1_appeal_pending_fp=$next_pfp" \
+      "p1_appeal_pending_classes=$remaining_csv" \
+      "p1_appeal_pending_other_classes=$combined_csv" \
+      "p1_appeal_last_fp=$fp_arg" "p1_appeal_last_round=$pround" \
+      "p1_appeal_last_head=$phead" "p1_appeal_last_base_sha=$pbase" \
+      "p1_appeal_last_skip_p3=$pp3" "p1_appeal_last_tree_fp=$ptf" \
+      "p1_appeal_last_head_moves=$phm" "p1_appeal_last_classes=$downgraded_csv" \
+      "p1_appeal_last_remaining=$remaining_csv" "p1_appeal_last_all=$all_flag" \
+      "p1_appeal_last_next_action=fix-or-downgrade-remaining-p1" "p1_appeal_last_next_fp=$next_pfp" \
+      "p1_appeal_last_risk_fp=" "p1_appeal_last_risk_classes="
+    commit_tx "$tx_dir" downgrade-p1
+    rm -rf "$tx_dir"
+    printf 'DOWNGRADED_P1=%s\nREMAINING_P1_CLASSES=%s\nNEXT_P1_APPEAL_FP=%s\nRISK_ACCEPTABLE=0\nNEXT_ACTION=fix-or-downgrade-remaining-p1\n' \
+      "$downgraded_csv" "$remaining_csv" "$next_pfp"
+    return 0
+  fi
+
+  # All P1s in this round have been explicitly user-downgraded to P2 -> open Step 4r risk_pending_*
+  new_rk_fp=$(compute_risk_fp "$pround" "$combined_csv" "$phead" "$pbase" "$pp3")
+  build_state_file "$tx_dir/state.full" \
+    "p1_appeal_pending_fp=" "p1_appeal_pending_round=" "p1_appeal_pending_head=" "p1_appeal_pending_base_sha=" \
+    "p1_appeal_pending_skip_p3=" "p1_appeal_pending_mode=" "p1_appeal_pending_purpose=" \
+    "p1_appeal_pending_tree_fp=" "p1_appeal_pending_head_moves=" "p1_appeal_pending_classes=" \
+    "p1_appeal_pending_other_classes=" "p1_appeal_pending_rules_open=" "p1_appeal_pending_rules_fp=" \
+    "p1_appeal_pending_prev_bch=" "p1_appeal_pending_prev_bcb=" "p1_appeal_pending_prev_bcp=" "p1_appeal_pending_prev_bcr=" \
+    "risk_pending_fp=$new_rk_fp" \
+    "risk_pending_round=$pround" \
+    "risk_pending_head=$phead" \
+    "risk_pending_base_sha=$pbase" \
+    "risk_pending_skip_p3=$pp3" \
+    "risk_pending_mode=$pmode" \
+    "risk_pending_purpose=$ppurpose" \
+    "risk_pending_tree_fp=$ptf" \
+    "risk_pending_head_moves=$phm" \
+    "risk_pending_classes=$combined_csv" \
+    "risk_pending_rules_open=$pro" \
+    "risk_pending_rules_fp=$prfp" \
+    "risk_pending_prev_bch=$ppbch" \
+    "risk_pending_prev_bcb=$ppbcb" \
+    "risk_pending_prev_bcp=$ppbcp" \
+    "risk_pending_prev_bcr=$ppbcr" \
+    "risk_last_accepted_fp=" "risk_last_accepted_round=" "risk_last_accepted_head=" \
+    "risk_last_accepted_base_sha=" "risk_last_accepted_skip_p3=" "risk_last_accepted_tree_fp=" \
+    "risk_last_accepted_head_moves=" "risk_last_accepted_classes=" "risk_last_accepted_remaining=" \
+    "risk_last_accepted_all=" "risk_last_accepted_next_action=" "risk_last_accepted_next_fp=" \
+    "risk_last_accepted_clean_streak=" "risk_last_accepted_rules_fp=" "risk_last_accepted_scope_boundary=" \
+    "p1_appeal_last_fp=$fp_arg" "p1_appeal_last_round=$pround" \
+    "p1_appeal_last_head=$phead" "p1_appeal_last_base_sha=$pbase" \
+    "p1_appeal_last_skip_p3=$pp3" "p1_appeal_last_tree_fp=$ptf" \
+    "p1_appeal_last_head_moves=$phm" "p1_appeal_last_classes=$downgraded_csv" \
+    "p1_appeal_last_remaining=" "p1_appeal_last_all=$all_flag" \
+    "p1_appeal_last_next_action=accept-risk-4r" "p1_appeal_last_next_fp=" \
+    "p1_appeal_last_risk_fp=$new_rk_fp" "p1_appeal_last_risk_classes=$combined_csv"
+  commit_tx "$tx_dir" downgrade-p1
+  rm -rf "$tx_dir"
+  printf 'DOWNGRADED_P1=%s\nREMAINING_P1_CLASSES=\nRISK_ACCEPTABLE=1\nRISK_CLASSES=%s\nRISK_FP=%s\nNEXT_ACTION=accept-risk-4r\n' \
+    "$downgraded_csv" "$combined_csv" "$new_rk_fp"
+}
+
 cmd_accept_risk() {
   resolve_paths; ensure_state
   fp_arg="${1:-}"
@@ -3122,13 +3466,14 @@ cmd_accept_risk() {
     ''|-*) die "accept-risk: RISK_FP positional argument is required before flags" ;;
     *) shift ;;
   esac
-  all_flag=0; classes_arg=""; base_arg=""; reason_arg=""; ign_arg=""
+  all_flag=0; classes_arg=""; base_arg=""; reason_arg=""; scope_arg=""; scope_passed=0; ign_arg=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --all) all_flag=1; shift ;;
       --classes) [ $# -ge 2 ] || die "accept-risk: --classes requires a comma-separated list"; classes_arg="$2"; shift 2 ;;
       --base) [ $# -ge 2 ] || die "accept-risk: --base requires a value"; base_arg="$2"; shift 2 ;;
       --reason) [ $# -ge 2 ] || die "accept-risk: --reason requires a value"; reason_arg="$2"; shift 2 ;;
+      --scope-boundary) [ $# -ge 2 ] || die "accept-risk: --scope-boundary requires a value"; scope_arg="$2"; scope_passed=1; shift 2 ;;
       --ignore-project-config) ign_arg=1; shift ;;
       --use-project-config) ign_arg=0; shift ;;
       *) die "accept-risk: unknown arg '$1'" ;;
@@ -3143,6 +3488,11 @@ cmd_accept_risk() {
   fi
   reason_clean=$(printf '%s' "$reason_arg" | tr '\r\n' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
   [ -n "$reason_clean" ] || die "accept-risk: non-empty --reason (business impact & user confirmation) is required"
+  scope_clean=""
+  if [ "$scope_passed" -eq 1 ]; then
+    scope_clean=$(printf '%s' "$scope_arg" | tr '\r\n' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    [ -n "$scope_clean" ] || die "accept-risk: --scope-boundary must be non-empty when provided"
+  fi
 
   ar=$(sget active_round_dir)
   if [ -n "$ar" ] && [ -d "$ar" ] && [ ! -f "$ar/finished" ]; then
@@ -3180,7 +3530,10 @@ cmd_accept_risk() {
     fi
     la_rem=$(sget risk_last_accepted_remaining); la_act=$(sget risk_last_accepted_next_action)
     la_nfp=$(sget risk_last_accepted_next_fp); la_cs=$(sget risk_last_accepted_clean_streak); la_rfp=$(sget risk_last_accepted_rules_fp)
+    la_sb=$(sget risk_last_accepted_scope_boundary)
+    [ "$scope_clean" = "$la_sb" ] || die "accept-risk: replay mismatch (--scope-boundary differs from previous call)"
     printf 'IDEMPOTENT_REPLAY=1\nACCEPTED_RISK=%s\nREMAINING_RISK_CLASSES=%s\n' "$la_cls" "$la_rem"
+    [ -n "$la_sb" ] && printf 'SCOPE_BOUNDARY=%s\n' "$la_sb"
     [ -n "$la_nfp" ] && printf 'NEXT_RISK_FP=%s\n' "$la_nfp"
     [ -n "$la_rfp" ] && printf 'RULES_FP=%s\n' "$la_rfp"
     [ -n "$la_cs" ] && printf 'CLEAN_STREAK=%s\n' "$la_cs"
@@ -3236,10 +3589,12 @@ cmd_accept_risk() {
 
   tx_dir="$STATE_DIR/tx-risk.$$"
   mkdir -p "$tx_dir" || die "cannot create $tx_dir"
+  scope_suffix=""
+  [ -n "$scope_clean" ] && scope_suffix=" [policy-boundary: $scope_clean]"
   {
     cat "$LEDGER" &&
-    printf -- '- note %s @%s: accepted-risk (known risk, confirmed by user; round %s; fp %s; scoped to confirmed instances/trigger/impact): %s — %s\n' \
-      "$(now_utc)" "$(git rev-parse --short HEAD)" "$rround" "$fp_arg" "$accepted_csv" "$reason_clean"
+    printf -- '- note %s @%s: accepted-risk (known risk, confirmed by user; round %s; fp %s; scoped to confirmed instances/trigger/impact): %s — %s%s\n' \
+      "$(now_utc)" "$(git rev-parse --short HEAD)" "$rround" "$fp_arg" "$accepted_csv" "$reason_clean" "$scope_suffix"
   } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare accept-risk ledger"; }
 
   if [ -n "$remaining_csv" ]; then
@@ -3253,11 +3608,13 @@ cmd_accept_risk() {
       "risk_last_accepted_head_moves=$rhm" "risk_last_accepted_classes=$accepted_csv" \
       "risk_last_accepted_remaining=$remaining_csv" "risk_last_accepted_all=$all_flag" \
       "risk_last_accepted_next_action=fix-remaining" "risk_last_accepted_next_fp=$next_rfp" \
-      "risk_last_accepted_clean_streak=" "risk_last_accepted_rules_fp="
+      "risk_last_accepted_clean_streak=" "risk_last_accepted_rules_fp=" \
+      "risk_last_accepted_scope_boundary=$scope_clean"
     commit_tx "$tx_dir" accept-risk
     rm -rf "$tx_dir"
-    printf 'ACCEPTED_RISK=%s\nREMAINING_RISK_CLASSES=%s\nNEXT_RISK_FP=%s\nNEXT_ACTION=fix-remaining\n' \
-      "$accepted_csv" "$remaining_csv" "$next_rfp"
+    printf 'ACCEPTED_RISK=%s\nREMAINING_RISK_CLASSES=%s\n' "$accepted_csv" "$remaining_csv"
+    [ -n "$scope_clean" ] && printf 'SCOPE_BOUNDARY=%s\n' "$scope_clean"
+    printf 'NEXT_RISK_FP=%s\nNEXT_ACTION=fix-remaining\n' "$next_rfp"
     return 0
   fi
 
@@ -3294,14 +3651,16 @@ cmd_accept_risk() {
       "risk_last_accepted_remaining=" "risk_last_accepted_all=$all_flag" \
       "risk_last_accepted_next_action=needs-human" "risk_last_accepted_next_fp=" \
       "risk_last_accepted_clean_streak=" "risk_last_accepted_rules_fp=$rrfp" \
+      "risk_last_accepted_scope_boundary=$scope_clean" \
       "rules_pending_fp=$rrfp" "rules_pending_verdict=needs-human" "rules_pending_round=$rround" \
       "rules_pending_head=$rhead" "rules_pending_base_sha=$rbase" "rules_pending_skip_p3=$rp3" \
       "rules_pending_mode=$eff_mode" "rules_pending_tree_fp=$rtf" "rules_pending_head_moves=$rhm" \
       "rules_pending_risk_accepted_full=$raf"
     commit_tx "$tx_dir" accept-risk
     rm -rf "$tx_dir"
-    printf 'ACCEPTED_RISK=%s\nREMAINING_RISK_CLASSES=\nRULES_FP=%s\nNEXT_ACTION=needs-human\n' \
-      "$accepted_csv" "$rrfp"
+    printf 'ACCEPTED_RISK=%s\nREMAINING_RISK_CLASSES=\n' "$accepted_csv"
+    [ -n "$scope_clean" ] && printf 'SCOPE_BOUNDARY=%s\n' "$scope_clean"
+    printf 'RULES_FP=%s\nNEXT_ACTION=needs-human\n' "$rrfp"
     return 0
   fi
 
@@ -3339,11 +3698,13 @@ cmd_accept_risk() {
     "risk_last_accepted_head_moves=$rhm" "risk_last_accepted_classes=$accepted_csv" \
     "risk_last_accepted_remaining=" "risk_last_accepted_all=$all_flag" \
     "risk_last_accepted_next_action=$next_act" "risk_last_accepted_next_fp=" \
-    "risk_last_accepted_clean_streak=$new_cs" "risk_last_accepted_rules_fp="
+    "risk_last_accepted_clean_streak=$new_cs" "risk_last_accepted_rules_fp=" \
+    "risk_last_accepted_scope_boundary=$scope_clean"
   commit_tx "$tx_dir" accept-risk
   rm -rf "$tx_dir"
-  printf 'ACCEPTED_RISK=%s\nREMAINING_RISK_CLASSES=\nCLEAN_STREAK=%s\nNEXT_ACTION=%s\n' \
-    "$accepted_csv" "$new_cs" "$next_act"
+  printf 'ACCEPTED_RISK=%s\nREMAINING_RISK_CLASSES=\n' "$accepted_csv"
+  [ -n "$scope_clean" ] && printf 'SCOPE_BOUNDARY=%s\n' "$scope_clean"
+  printf 'CLEAN_STREAK=%s\nNEXT_ACTION=%s\n' "$new_cs" "$next_act"
 }
 
 cmd_mark_converged() {
@@ -3449,16 +3810,16 @@ cmd_diagnose() {
 
   # Strictly read-only: never create $STATE_DIR, state, ledger, lock, or replay pending.tx!
   if [ ! -d "$STATE_DIR" ] || [ ! -f "$STATE" ]; then
-    printf 'BRANCH=%s\nSTATE_STATUS=uninitialized\nPENDING_TX=0\nROUNDS_IN_CYCLE=0/%s\nDIRTY_SINCE_STEP_BACK=0/%s\nSTEP_BACKS_DONE=0/%s\nMAX_CLASS_REOPENS=%s\n' \
-      "$BRANCH" "$MAX_ROUNDS" "$ROUND_CAP" "$MAX_STEP_BACKS" "$MAX_CLASS_REOPENS"
-    printf 'RISK_ACCEPTABLE=0\nRISK_CLASSES=\nRISK_FP=\nRISK_STALE_REASON=no state initialized for branch\nDIAGNOSIS=uninitialized\nRECOMMENDED_EXITS=run-init-and-review\n'
+    printf 'BRANCH=%s\nCR_LOOP_TIER=%s\nRISK_PROMPT_ROUND=%s\nSTATE_STATUS=uninitialized\nPENDING_TX=0\nROUNDS_IN_CYCLE=0/%s\nDIRTY_SINCE_STEP_BACK=0/%s\nSTEP_BACKS_DONE=0/%s\nMAX_CLASS_REOPENS=%s\n' \
+      "$BRANCH" "$CR_TIER" "$RISK_PROMPT_ROUND" "$MAX_ROUNDS" "$ROUND_CAP" "$MAX_STEP_BACKS" "$MAX_CLASS_REOPENS"
+    printf 'RISK_ACCEPTABLE=0\nRISK_CLASSES=\nRISK_FP=\nRISK_STALE_REASON=no state initialized for branch\nP1_APPEAL_ELIGIBLE=0\nP1_APPEAL_CLASSES=\nP1_APPEAL_FP=\nDIAGNOSIS=uninitialized\nRECOMMENDED_EXITS=run-init-and-review\n'
     return 0
   fi
   validate_branch_ownership
   if [ -e "$STATE_DIR/pending.tx" ] || [ -L "$STATE_DIR/pending.tx" ]; then
-    printf 'BRANCH=%s\nSTATE_STATUS=pending-tx-recovery-needed\nPENDING_TX=1\nROUNDS_IN_CYCLE=%s/%s\nDIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nMAX_CLASS_REOPENS=%s\n' \
-      "$BRANCH" "$(snum rounds_in_cycle)" "$MAX_ROUNDS" "$(snum dirty_since_step_back)" "$ROUND_CAP" "$(snum step_backs_done)" "$MAX_STEP_BACKS" "$MAX_CLASS_REOPENS"
-    printf 'RISK_ACCEPTABLE=0\nRISK_CLASSES=\nRISK_FP=\nRISK_STALE_REASON=pending.tx exists — run a locked state command (e.g. init/next) to recover before accept-risk\nDIAGNOSIS=pending-tx-recovery-needed\nRECOMMENDED_EXITS=recover-pending-tx-via-init | human-takeover\n'
+    printf 'BRANCH=%s\nCR_LOOP_TIER=%s\nRISK_PROMPT_ROUND=%s\nSTATE_STATUS=pending-tx-recovery-needed\nPENDING_TX=1\nROUNDS_IN_CYCLE=%s/%s\nDIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nMAX_CLASS_REOPENS=%s\n' \
+      "$BRANCH" "$CR_TIER" "$RISK_PROMPT_ROUND" "$(snum rounds_in_cycle)" "$MAX_ROUNDS" "$(snum dirty_since_step_back)" "$ROUND_CAP" "$(snum step_backs_done)" "$MAX_STEP_BACKS" "$MAX_CLASS_REOPENS"
+    printf 'RISK_ACCEPTABLE=0\nRISK_CLASSES=\nRISK_FP=\nRISK_STALE_REASON=pending.tx exists — run a locked state command (e.g. init/next) to recover before accept-risk\nP1_APPEAL_ELIGIBLE=0\nP1_APPEAL_CLASSES=\nP1_APPEAL_FP=\nDIAGNOSIS=pending-tx-recovery-needed\nRECOMMENDED_EXITS=recover-pending-tx-via-init | human-takeover\n'
     return 0
   fi
 
@@ -3476,11 +3837,19 @@ cmd_diagnose() {
   else
     risk_stale="$RISK_VALID_ERR"
   fi
-  printf 'BRANCH=%s\nSTATE_STATUS=ok\nPENDING_TX=0\nROUNDS_IN_CYCLE=%s/%s\nDIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nMAX_CLASS_REOPENS=%s\n' \
-    "$BRANCH" "$ric" "$MAX_ROUNDS" "$dsb" "$ROUND_CAP" "$sbd" "$MAX_STEP_BACKS" "$MAX_CLASS_REOPENS"
+  p1a_ok=0; p1a_fp=""; p1a_cls=""; p1a_stale=""
+  if validate_p1_appeal_pending_state "$head" "$base_sha"; then
+    p1a_ok=1
+    p1a_fp=$(sget p1_appeal_pending_fp)
+    p1a_cls=$(sget p1_appeal_pending_classes)
+  elif [ -n "$(sget p1_appeal_pending_fp)" ]; then
+    p1a_stale="$P1_APPEAL_VALID_ERR"
+  fi
+  printf 'BRANCH=%s\nCR_LOOP_TIER=%s\nRISK_PROMPT_ROUND=%s\nSTATE_STATUS=ok\nPENDING_TX=0\nROUNDS_IN_CYCLE=%s/%s\nDIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nMAX_CLASS_REOPENS=%s\n' \
+    "$BRANCH" "$CR_TIER" "$RISK_PROMPT_ROUND" "$ric" "$MAX_ROUNDS" "$dsb" "$ROUND_CAP" "$sbd" "$MAX_STEP_BACKS" "$MAX_CLASS_REOPENS"
   perl -e '
     use strict; use warnings;
-    my ($ledger, $max_reopens, $skip_p3, $rb, $risk_ok, $risk_fp, $risk_cls, $risk_stale) = @ARGV;
+    my ($ledger, $max_reopens, $skip_p3, $rb, $risk_ok, $risk_fp, $risk_cls, $risk_stale, $p1a_ok, $p1a_fp, $p1a_cls, $p1a_stale) = @ARGV;
     my @lines;
     if (open(my $fh, "<:encoding(UTF-8)", $ledger)) {
       @lines = <$fh>;
@@ -3569,7 +3938,9 @@ cmd_diagnose() {
 
     my $exits = $risk_ok
       ? "accept-risk-4r (P0=0, P1=0) | structural-redesign-or-split-pr | human-takeover"
-      : "structural-redesign-or-split-pr | human-takeover";
+      : ($p1a_ok
+          ? "p1-downgrade-appeal-4r (P0=0, rounds_in_cycle>=3, user-confirmed only) | structural-redesign-or-split-pr | human-takeover"
+          : "structural-redesign-or-split-pr | human-takeover");
 
     print "CYCLE_ROUNDS_LOGGED=$logged\n";
     print "CLEAN_ROUNDS=$clean\n";
@@ -3588,9 +3959,13 @@ cmd_diagnose() {
     print "RISK_CLASSES=$risk_cls\n";
     print "RISK_FP=$risk_fp\n";
     print "RISK_STALE_REASON=$risk_stale\n" if !$risk_ok && length($risk_stale);
+    print "P1_APPEAL_ELIGIBLE=$p1a_ok\n";
+    print "P1_APPEAL_CLASSES=$p1a_cls\n";
+    print "P1_APPEAL_FP=$p1a_fp\n";
+    print "P1_APPEAL_STALE_REASON=$p1a_stale\n" if !$p1a_ok && length($p1a_stale);
     print "DIAGNOSIS=$diag\n";
     print "RECOMMENDED_EXITS=$exits\n";
-  ' -- "$LEDGER" "$MAX_CLASS_REOPENS" "$SKIP_P3" "$rb" "$risk_ok" "$risk_fp" "$risk_cls" "$risk_stale"
+  ' -- "$LEDGER" "$MAX_CLASS_REOPENS" "$SKIP_P3" "$rb" "$risk_ok" "$risk_fp" "$risk_cls" "$risk_stale" "$p1a_ok" "$p1a_fp" "$p1a_cls" "$p1a_stale"
 }
 
 cmd_release_state() {
@@ -3770,7 +4145,7 @@ cmd_paths() { resolve_paths; validate_branch_ownership; printf 'STATE_DIR=%s\nLE
 
 sub="${1:-}"
 case "$sub" in
-  init|next|prepare|claim-slot|record-dispatch|update-slot|record-result|round-summary|cancel-round|finish|ack-rules|accept-risk|mark-converged|release-state|note|add|reset)
+  init|next|prepare|claim-slot|record-dispatch|update-slot|record-result|round-summary|cancel-round|finish|ack-rules|downgrade-p1|accept-risk|mark-converged|release-state|note|add|reset)
     if [ -z "${T3_CR_LOCK_HELD:-}" ]; then
       with_branch_lock "$@"
     else
@@ -3807,6 +4182,7 @@ case "$sub" in
   cancel-round)              cmd_cancel_round "$@" ;;
   finish)                    cmd_finish "$@" ;;
   ack-rules)                 cmd_ack_rules "$@" ;;
+  downgrade-p1)              cmd_downgrade_p1 "$@" ;;
   accept-risk)               cmd_accept_risk "$@" ;;
   mark-converged)            cmd_mark_converged "$@" ;;
   verify-final-gate)         cmd_verify_final_gate "$@" ;;
@@ -3817,6 +4193,6 @@ case "$sub" in
   reset)                     cmd_reset "$@" ;;
   paths)                     cmd_paths "$@" ;;
   tree-clean)                cmd_tree_clean "$@" ;;
-  ''|-h|--help|help)         sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//' ;;
+  ''|-h|--help|help)         sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//' ;;
   *)                         die "unknown subcommand '$sub' (try --help)" ;;
 esac

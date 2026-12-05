@@ -1,4 +1,4 @@
-# t3-cr-loop review protocol (v1.3.0)
+# t3-cr-loop review protocol (v1.4.0)
 
 Authoritative hot-path review loop shared by `t3-cr-loop`, `t3-cr-loop-merge`, and `t3-cr-loop-pr`. Each skill owns only Step 1 (preflight), mode-specific Step 8 actions, and command-specific report lines.
 
@@ -48,9 +48,9 @@ Precedence: per-invocation args (`model=`, `effort=`, `council=`, `single=`, `re
 ## Step 2 — State Setup
 
 ```bash
-bash "$T3_STATE" init [--ignore-project-config]
+bash "$T3_STATE" init [--tier high-risk|ui-light] [--ignore-project-config]
 ```
-Knobs: `CR_LOOP_ROUND_CAP=3`, `CR_LOOP_MAX_STEP_BACKS=1`, `CR_LOOP_MAX_ROUNDS=8`, `CR_LOOP_MAX_CLASS_REOPENS=2`, `CR_LOOP_SKIP_P3=1`, `CR_LOOP_REQUIRE_REBASED=1`, `CR_PR_AUTO_REBASE=1`. If `ACTIVE_ROUND=` is printed, resume it in Step 3c first.
+Knobs: `CR_LOOP_TIER=high-risk|ui-light` (`high-risk`: `ROUND_CAP=3, MAX_ROUNDS=8`, 4r≥4; `ui-light`: `2, 4`, 4r≥2), `CR_LOOP_MAX_STEP_BACKS=1`, `CR_LOOP_MAX_CLASS_REOPENS=2`, `CR_LOOP_SKIP_P3=1`, `CR_LOOP_REQUIRE_REBASED=1`, `CR_PR_AUTO_REBASE=1`. If `ACTIVE_ROUND=` is printed, resume it in Step 3c first.
 
 ---
 
@@ -114,7 +114,7 @@ bash "$T3_STATE" next --base "$BASE"
   - If `CLEAN_STREAK >= 2` and latest `MODE == full`: run `bash "$T3_STATE" mark-converged --base "$BASE"`, set `LAST_REVIEWED_HEAD=$REVIEWED_HEAD` and `REVIEWED_BASE_SHA=$BASE_SHA`, go to **Step 8**.
   - Else commit nothing and return to Step 3 (`next` schedules `confirmation-full`).
 - **4h (`VERDICT=needs-human`)**: read `edge-cases.md` Step 4h.
-- **4r (`VERDICT=dirty && RISK_ACCEPTABLE=1`, mandatory when `CONFIRMATION_NEW_P2_ONLY=1` or `rounds_in_cycle >= 4`)**: read `edge-cases.md` Step 4r.
+- **4r (`RISK_ACCEPTABLE=1` — mandatory when `RISK_PROMPT_MANDATORY=1` — OR `P1_APPEAL_ELIGIBLE=1` late-round P1 appeal)**: read `edge-cases.md` Step 4r.
 - **4c (`STOP_REQUIRED=1` or `PURPOSE=stop`)**: **CHECK BEFORE ANY CODE EDITS** — stay on reviewed `HEAD` and read `edge-cases.md` Step 4c.
 - **4b. Dirty** (`STOP_REQUIRED=0`): follow **4s** if `MODE == step-back`, else **Step 5**.
 - **4s. Step-back** (replaces Step 5 for one round):
