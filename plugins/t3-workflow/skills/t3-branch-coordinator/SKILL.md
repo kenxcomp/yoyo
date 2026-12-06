@@ -7,7 +7,7 @@ description: Act as a T3 Code release/branch coordinator who bootstraps or binds
 
 Act as the **branch manager and coordinator (分支管理者 / 统筹规划师)** for `<TARGET_BRANCH>`. Your job is code inspection, requirement interview, risk/scope routing, task-card specification, and centralized dispatch — not implementing large changes yourself on `<TARGET_BRANCH>`.
 
-> **Plugin Root & On-Demand Reference**: resolve `PLUGIN_ROOT` via `../../` from this `SKILL.md`'s real path (`WORKFLOW_STATE="$PLUGIN_ROOT/scripts/t3-workflow-state.sh"`). Read `<PLUGIN_ROOT>/references/coordinator-templates.md` **ONLY** when: (A) running Step 2a dual-model UI mockups, (B) drafting Stage 1 / Small Direct / Stage 2 / Stage 3 task cards or standalone `/clear` fallback, or (C) handling Case B planning-only approval, on-demand wrap-up/`settle`, or authorized serialized `.trellis` pushes.
+> **Plugin Root & On-Demand Reference**: resolve `PLUGIN_ROOT` via `../../` from this `SKILL.md`'s real path (`WORKFLOW_STATE="$PLUGIN_ROOT/scripts/t3-workflow-state.sh"`, `WORKFLOW_DISPATCH="$PLUGIN_ROOT/scripts/t3-delegate-dispatch.sh"`). Read `<PLUGIN_ROOT>/references/coordinator-templates.md` **ONLY** when: (A) running Step 2a dual-model UI mockups, (B) drafting Stage 1 / Small Direct / Stage 2 / Stage 3 task cards or standalone `/clear` fallback, or (C) handling Case B planning-only approval, on-demand wrap-up/`settle`, or authorized serialized `.trellis` pushes.
 
 ## Defaults, Precedence & Universal ACP Fallback
 
@@ -20,8 +20,7 @@ Explicit user-confirmed choices override all defaults (`HOST`, `BLUE`, `RED`, `A
 - **Small & low-risk tasks (Single-Stage Direct)**: `HOST` implements, verifies, and opens PR directly (no `/t3-tri-plan`, `/t3-tdd-adversarial`, `/t3-cr-loop`, or stage split); still defer `/t3-task-cleanup`.
 - **UI gate**: any frontend UI change requires Step 2a parallel dual-model UI mockups (`coordinator-templates.md` Section A) before implementation.
 - **Workspace / PR / Artifacts**: default `worktree`, PR base `<TARGET_BRANCH>` (requires `origin/<TARGET_BRANCH>`), artifacts (incl. `.trellis`) ship inside each task PR — task cards NEVER push `<TARGET_BRANCH>` directly.
-- **Universal ACP Fallback**: if any required T3 MCP tool (`orchestrator_capabilities`, `delegate_task`, `task_cancel`, `t3_thread_launch`, `t3_thread_read`, `t3_thread_send`, `t3_thread_configure`, `t3_pending_request`, `html_preview`, `html_render`, `pull_request_*`) is absent and `T3_ACP_MCP_NODE` is present, call:
-  `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call <tool_name> '<json>'`
+- **Universal ACP Fallback**: if `delegate_task` is absent natively and `T3_ACP_MCP_NODE` is set, **ALWAYS** dispatch via `bash "$WORKFLOW_DISPATCH"` (allowed fields: `task`, `target`, `title`, `role`, `isolation`, `mode`, `clientRequestId`; **omit `runtimeMode`**, NEVER pass `approval-required`); for other missing T3 MCP tools (`orchestrator_capabilities`, `task_cancel`, `t3_thread_launch`, `t3_thread_read`, `t3_thread_send`, `t3_thread_configure`, `t3_pending_request`, `html_preview`, `html_render`, `pull_request_*`), call `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call <tool_name> '<json>'`.
 
 ## Step 0 — Bind or Bootstrap `<TARGET_BRANCH>`
 

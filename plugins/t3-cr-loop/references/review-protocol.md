@@ -1,4 +1,4 @@
-# t3-cr-loop review protocol (v1.4.0)
+# t3-cr-loop review protocol (v1.4.1)
 
 Authoritative hot-path review loop shared by `t3-cr-loop`, `t3-cr-loop-merge`, and `t3-cr-loop-pr`. Each skill owns only Step 1 (preflight), mode-specific Step 8 actions, and command-specific report lines.
 
@@ -20,13 +20,14 @@ Resolve `PLUGIN_ROOT` from the active `SKILL.md` (following symlinks):
 ```bash
 PLUGIN_ROOT=$(cd -- "$(dirname "$(readlink -f -- "<skill-dir>/SKILL.md" 2>/dev/null || perl -MCwd=abs_path -e 'print abs_path(shift)' -- "<skill-dir>/SKILL.md")")/../.." && pwd -P)
 T3_STATE="$PLUGIN_ROOT/scripts/t3-cr-state.sh"
+T3_DISPATCH="$PLUGIN_ROOT/scripts/t3-delegate-dispatch.sh"
 ```
 
-Whenever ANY required T3 MCP tool (`orchestrator_capabilities`, `delegate_task`, `task_cancel`, `t3_thread_list`, `t3_thread_read`, `pull_request_*`, `link_pull_request`) is not declared natively and `T3_ACP_MCP_NODE` is set, invoke it via:
+Whenever ANY required T3 MCP tool (`orchestrator_capabilities`, `delegate_task`, `task_cancel`, `t3_thread_list`, `t3_thread_read`, `pull_request_*`, `link_pull_request`) is absent natively and `T3_ACP_MCP_NODE` is set: for `delegate_task` **ALWAYS** use `bash "$T3_DISPATCH"` (deterministic payload, omits `runtimeMode`, rejects `approval-required`); for other tools use:
 ```bash
 ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call <tool_name> '<json>'
 ```
-**HARD PROHIBITION**: NEVER substitute `create_threads` or `t3_thread_launch` for `delegate_task`. If neither native `delegate_task` nor `T3_ACP_MCP_NODE` is available, STOP and report the missing capability.
+**HARD PROHIBITION**: NEVER substitute `create_threads`/`t3_thread_launch` for `delegate_task`, and NEVER pass `runtimeMode: "approval-required"` (not a read-only sandbox; read-only is enforced by prompt + `tree_fp`). If neither native `delegate_task` nor `T3_ACP_MCP_NODE` is available, STOP.
 
 ---
 
@@ -83,7 +84,7 @@ bash "$T3_STATE" next --base "$BASE"
    Read `$ROUND_DIR/prompt.md`.
 3. For each slot (in parallel):
    - Claim: `bash "$T3_STATE" claim-slot "$ROUND_DIR" --slot "$SLOT" --attempt "$ATTEMPT" --owner "$PARENT_THREAD_ID" --provider "$PROV" --model "$MODEL" --options-json "$OPTS_JSON"` → capture `CLIENT_REQUEST_ID`.
-   - Dispatch via `delegate_task` (`role: "review"`, `mode: "async"`, `isolation: "shared"`, `clientRequestId: "$CLIENT_REQUEST_ID"`, `target: { providerInstanceId, model, options }`, `task: <prompt.md>`). **NEVER** substitute `create_threads`/`t3_thread_launch`; use ACP fallback if absent.
+   - Dispatch via `delegate_task` — allowed fields ONLY (`task: <prompt.md>`, `target: { providerInstanceId, model, options }`, `role: "review"`, `isolation: "shared"`, `mode: "async"`, `clientRequestId: "$CLIENT_REQUEST_ID"`, optional `title`; **omit `runtimeMode`**, NEVER pass `approval-required` or `create_threads` fields). If `delegate_task` is absent natively, run `bash "$T3_DISPATCH" --provider "$PROV" --model "$MODEL" --options-json "$OPTS_JSON" --role review --isolation shared --mode async --client-request-id "$CLIENT_REQUEST_ID" --task-file "$ROUND_DIR/prompt.md"`. **NEVER** substitute `create_threads`/`t3_thread_launch`.
    - Record: `bash "$T3_STATE" record-dispatch "$ROUND_DIR" --slot "$SLOT" --attempt "$ATTEMPT" --owner "$PARENT_THREAD_ID" --task-id "$TASK_ID" --child-thread-id "$CHILD_THREAD_ID" --child-run-id "$CHILD_RUN_ID"`.
 4. Mention launched child threads by verbatim `link`, then **end turn** (follow `next`, never poll).
 

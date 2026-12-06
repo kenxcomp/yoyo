@@ -2012,5 +2012,15 @@ do
   [ -f "$ref" ] && ok || bad "missing cold-path reference file $ref"
 done
 
+CR_DISP="$HERE/t3-delegate-dispatch.sh"
+out_cr_d=$(bash "$CR_DISP" --provider codex --model gpt-6.2-sol --options-json '{"reasoningEffort":"medium"}' --role review --isolation shared --mode async --client-request-id cr-1 --task "review diff" --dry-run)
+expect "t3-cr-loop t3-delegate-dispatch --dry-run succeeds" "0" "$?"
+perl -MJSON::PP -e 'my $j = JSON::PP->new->utf8->decode($ARGV[0]); die if exists $j->{runtimeMode}; die unless $j->{role} eq "review" && $j->{target}{options}{reasoningEffort} eq "medium";' -- "$out_cr_d"
+expect "t3-cr-loop dispatch payload omits runtimeMode" "0" "$?"
+bash "$CR_DISP" --provider codex --model gpt-6.2-sol --role review --task "x" --runtime-mode approval-required --dry-run >/dev/null 2>&1
+expect "t3-cr-loop dispatch rejects approval-required" "2" "$?"
+bash "$CR_DISP" --provider codex --model gpt-6.2-sol --role reviewer --task "x" --dry-run >/dev/null 2>&1
+expect "t3-cr-loop dispatch rejects role=reviewer" "2" "$?"
+
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

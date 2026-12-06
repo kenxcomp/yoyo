@@ -5,7 +5,7 @@ description: Run the T3 Code multi-model review convergence loop, then merge the
 
 # T3 CR Loop Merge (Local Merge — Never Push)
 
-Resolve `PLUGIN_ROOT` via `../../` from this `SKILL.md`'s real path and read `<PLUGIN_ROOT>/references/review-protocol.md` (authoritative Steps 0, 2–7, shared Step 8 Final Full Verification Gate, and Step 9). **NEVER** substitute `create_threads` or `t3_thread_launch` for `delegate_task`; if any T3 MCP tool is absent and `T3_ACP_MCP_NODE` is set, use `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call <tool_name> '<json>'`, else STOP. Never push to any remote; keep current worktree.
+Resolve `PLUGIN_ROOT` via `../../` from this `SKILL.md`'s real path and read `<PLUGIN_ROOT>/references/review-protocol.md` (authoritative Steps 0, 2–7, shared Step 8 Final Full Verification Gate, and Step 9). **NEVER** substitute `create_threads` or `t3_thread_launch` for `delegate_task`, and NEVER pass `runtimeMode: "approval-required"` (omit `runtimeMode`); under ACP fallback (`T3_ACP_MCP_NODE`), dispatch `delegate_task` via `scripts/t3-delegate-dispatch.sh` and other tools via `acp-mcp-call`, else STOP. Never push to any remote; keep current worktree.
 
 ## Extra Knobs
 - `CR_MERGE_TARGET=` — local target branch (unset → auto-detected local default branch).

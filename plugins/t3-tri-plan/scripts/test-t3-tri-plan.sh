@@ -2668,6 +2668,17 @@ out=$(bash "$STATE" check-freshness --task "$TASK_V1" --repo "$REPO_V1" 2>&1); r
 assert_rc "migrated v2 task preserves FRESH=1 across pure task-dir commit" "$rc" 0
 assert_contains "migrated v2 task keeps NEXT_STAGE=done after task-dir commit" "$out" "NEXT_STAGE=done"
 
+# --- Section: v1.0.2 deterministic t3-delegate-dispatch.sh contract ---
+TP_DISP="$HERE/t3-delegate-dispatch.sh"
+out_tp_d=$(bash "$TP_DISP" --provider codex --driver-kind codex --model gpt-6.2-sol --options-json '{"reasoningEffort":"high"}' --role review --isolation shared --mode async --client-request-id tp-1 --title "[tri-plan:r1] Review" --task "[tri-plan:r1] review" --dry-run 2>&1); rc=$?
+assert_rc "t3-tri-plan t3-delegate-dispatch --dry-run succeeds" "$rc" 0
+perl -MJSON::PP -e 'my $j = JSON::PP->new->utf8->decode($ARGV[0]); die if exists $j->{runtimeMode}; die unless $j->{role} eq "review" && $j->{target}{driverKind} eq "codex" && $j->{title} eq "[tri-plan:r1] Review";' -- "$out_tp_d"
+assert_rc "t3-tri-plan dispatch payload omits runtimeMode & keeps driverKind/title" "$?" 0
+bash "$TP_DISP" --provider codex --model gpt-6.2-sol --role review --task "x" --runtime-mode approval-required --dry-run >/dev/null 2>&1
+assert_rc "t3-tri-plan dispatch refuses approval-required" "$?" 2
+bash "$TP_DISP" --provider codex --model gpt-6.2-sol --role reviewer --task "x" --dry-run >/dev/null 2>&1
+assert_rc "t3-tri-plan dispatch refuses invalid role reviewer" "$?" 2
+
 printf '\n========================================\n'
 printf 'Results: %d passed, %d failed\n' "$PASS" "$FAIL"
 printf '========================================\n'

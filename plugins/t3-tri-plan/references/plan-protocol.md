@@ -1,4 +1,4 @@
-# t3-tri-plan Authoritative Protocol (v1.0.0)
+# t3-tri-plan Authoritative Protocol (v1.0.2)
 
 This document defines the complete orchestration protocol for `/t3-tri-plan`. Every state transition MUST execute through `<PLUGIN_ROOT>/scripts/t3-tri-plan-state.sh` (backed by Perl `Fcntl::flock`, two-phase replayable `.pending.tx.json`, and `StrictJson.pm` unique-key JSON parsing).
 
@@ -29,11 +29,13 @@ This document defines the complete orchestration protocol for `/t3-tri-plan`. Ev
 ## 2. Step 0 — Host Preflight, Capabilities & Configuration
 
 ### Universal ACP Fallback (All T3 MCP Tools)
-Whenever ANY required T3 MCP tool (`orchestrator_capabilities`, `delegate_task`, `task_cancel`, `t3_thread_list`, `t3_thread_read`) is absent from native tool declarations and `T3_ACP_MCP_NODE` is present, invoke that exact tool via terminal:
+Whenever ANY required T3 MCP tool (`orchestrator_capabilities`, `delegate_task`, `task_cancel`, `t3_thread_list`, `t3_thread_read`) is absent from native tool declarations and `T3_ACP_MCP_NODE` is present:
+- For `delegate_task`: **ALWAYS** dispatch via `bash "$PLUGIN_ROOT/scripts/t3-delegate-dispatch.sh"` (deterministic payload builder; never hand-assemble JSON or pass `runtimeMode: "approval-required"`).
+- For other tools (`orchestrator_capabilities`, `task_cancel`, `t3_thread_list`, `t3_thread_read`):
 ```bash
 ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call <tool_name> '<json>'
 ```
-This applies uniformly across Step 0b (`orchestrator_capabilities`), Section 3 dispatch (`delegate_task`), and Section 3 cancel/recovery (`task_cancel`, `t3_thread_list`, `t3_thread_read`). **NEVER** substitute `create_threads` or `t3_thread_launch` for `delegate_task`; if neither the native tool nor `T3_ACP_MCP_NODE` is available, **STOP and report the missing capability**.
+**NEVER** substitute `create_threads` or `t3_thread_launch` for `delegate_task`; if neither the native tool nor `T3_ACP_MCP_NODE` is available, **STOP and report the missing capability**.
 
 ### 0a. Trellis Preflight
 ```bash
@@ -88,13 +90,9 @@ For each slot to launch:
    ```
    Capture `ATTEMPT`, `CLIENT_REQUEST_ID`, and `CORRELATION_MARKER` (`[tri-plan:<run_id>:g<g>:og<og>:<slot>:a<att>:cid<cid>]`).
 2. **Call `delegate_task` (HARD DISPATCH GUARDRAIL — NEVER USE `create_threads` / `t3_thread_launch`)**:
-   - **HARD PROHIBITION**: **NEVER** substitute `create_threads` or `t3_thread_launch` for `delegate_task` for any designer, judge, or reviewer slot.
-   - **ACP Fallback**: if `delegate_task` (or any T3 MCP tool in Step 0b/Section 3) is absent from native tool declarations and `T3_ACP_MCP_NODE` is present, invoke the exact tool via Section 2's Universal ACP Fallback (`acp-mcp-call <tool_name> '<json>'`, e.g. `acp-mcp-call delegate_task '<json>'`). If neither is available, **STOP and report the missing dispatch capability** — never downgrade to top-level threads.
-   - `mode: "async"`, `isolation: "shared"`, `clientRequestId: "$CLIENT_REQUEST_ID"`
-   - `role`: `"design"` for Phase 1, `"review"` for Phase 2a & Phase 3
-   - `title`: `"$CORRELATION_MARKER $SHORT_DESC"`
-   - `task`: first line MUST be `"$CORRELATION_MARKER"`, followed by pinned header fields and full canonical prompt from `references/`.
-   - `target`: exact `{ providerInstanceId, driverKind, model, options }` from `config-show` (or frozen slot target on resume).
+   - **HARD PROHIBITION**: **NEVER** substitute `create_threads` or `t3_thread_launch` for `delegate_task`. **NEVER** pass `runtimeMode: "approval-required"` (`approval-required` is NOT a read-only sandbox — it blocks read-only commands with approval prompts; omit `runtimeMode` so children inherit parent mode; read-only safety is enforced by prompt + `worktree_fp`).
+   - **Allowed `delegate_task` fields ONLY** (never mix `prompt`/`workspaceStrategy`/`await` from `create_threads`): `task` (line 1 = `"$CORRELATION_MARKER"` + pinned header + canonical prompt), `target` (`{ providerInstanceId, driverKind, model, options }`), `title` (`"$CORRELATION_MARKER $SHORT_DESC"`), `role` (`"design"` for Phase 1; `"review"` for Phase 2a & Phase 3 — enum `implementation|research|review|design|test|general`, never `"reviewer"`), `isolation: "shared"`, `mode: "async"`, `clientRequestId: "$CLIENT_REQUEST_ID"`.
+   - **ACP Fallback**: if `delegate_task` is absent from native tools and `T3_ACP_MCP_NODE` is set, **ALWAYS** invoke `bash "$PLUGIN_ROOT/scripts/t3-delegate-dispatch.sh" --provider "$PROV" --driver-kind "$DRIVER_KIND" --model "$MODEL" --options-json "$OPTS_JSON" --role "$ROLE" --isolation shared --mode async --client-request-id "$CLIENT_REQUEST_ID" --title "$TITLE" --task-file "$TASK_FILE"` (if neither native tool nor `T3_ACP_MCP_NODE` exists, **STOP**).
 3. **Record dispatch immediately**:
    ```bash
    bash "$TRI_STATE" record-dispatch --task "$TASK" --run-id "$RUN_ID" --generation "$GEN" \

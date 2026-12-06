@@ -16,6 +16,7 @@ Resolve `PLUGIN_ROOT` by following this `SKILL.md`'s real path (`../../` from `s
 ```bash
 PLUGIN_ROOT=$(cd -- "$(dirname "$(readlink -f -- "<skill-dir>/SKILL.md" 2>/dev/null || perl -MCwd=abs_path -e 'print abs_path(shift)' -- "<skill-dir>/SKILL.md")")/../.." && pwd -P)
 TRI_STATE="$PLUGIN_ROOT/scripts/t3-tri-plan-state.sh"
+TRI_DISPATCH="$PLUGIN_ROOT/scripts/t3-delegate-dispatch.sh"
 ```
 
 ## Entry Arguments & Overrides
@@ -37,4 +38,4 @@ TRI_STATE="$PLUGIN_ROOT/scripts/t3-tri-plan-state.sh"
 1. **`/t3-tri-plan` is the sole resume/re-plan entrypoint for tri-plan tasks.** Native Trellis implementation/check/finish-work entrypoints may take over ONLY after Phase 6 reaches `activated` and `check-freshness` passes (or consume `ready` as a read-only planning deliverable).
 2. **Legacy `dual-plan` tasks**: `inspect-task` detects `LEGACY_DUAL_PLAN`. By default keep them on `/trellis:dual-plan`; only migrate on explicit user confirmation (`migrate-legacy --confirm`), which preserves legacy files and never auto-trusts short hashes or mismatched `user_decision` digests.
 3. **Never hand-edit `planning-state.json`, `active-run.json`, or `review-ledger.md`.** Always drive state transitions through `t3-tri-plan-state.sh` so `flock`, `.pending.tx.json`, `StrictJson.pm`, `worktree_fp` v3, and `review_baseline_sha256` stay intact.
-4. **Never poll `delegate_task` and never substitute `create_threads` / `t3_thread_launch`**. If `delegate_task` is absent from native tool declarations and `T3_ACP_MCP_NODE` is present, dispatch via Universal ACP Fallback (`ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call delegate_task '<json>'`), else STOP. After dispatching async children (`claim-slot` → `delegate_task` → `record-dispatch`), end your turn with verbatim child thread `link`s and wait for T3 Code wakeups.
+4. **Never poll `delegate_task`, never substitute `create_threads`/`t3_thread_launch`, and NEVER pass `runtimeMode: "approval-required"`** (omit `runtimeMode` to inherit parent mode; read-only safety is enforced by prompt + `worktree_fp`). If `delegate_task` is absent from native tools and `T3_ACP_MCP_NODE` is set, ALWAYS dispatch via `bash "$TRI_DISPATCH"` (validates allowed fields `task`, `target`, `title`, `role`, `isolation`, `mode`, `clientRequestId` and refuses `approval-required`), else STOP. After dispatching async children (`claim-slot` → `delegate_task` → `record-dispatch`), end your turn with verbatim child thread `link`s and wait for T3 Code wakeups.

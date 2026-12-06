@@ -360,16 +360,18 @@ bash "$WF_STATE" show --summary >/dev/null 2>&1
 expect "symlink at STATE_FILE refused fail-closed" "2" "$?"
 rm -f "$SF1"
 
-# --- 8. Cross-skill guardrails & install-skills verification ---
+# --- 8. Cross-skill guardrails, t3-delegate-dispatch.sh & install-skills verification ---
 for f in \
   "$REPO_ROOT/plugins/t3-cr-loop/references/review-protocol.md" \
   "$REPO_ROOT/plugins/t3-cr-loop/skills/t3-cr-loop/SKILL.md" \
   "$REPO_ROOT/plugins/t3-cr-loop/skills/t3-cr-loop-merge/SKILL.md" \
   "$REPO_ROOT/plugins/t3-cr-loop/skills/t3-cr-loop-pr/SKILL.md" \
   "$REPO_ROOT/plugins/t3-tri-plan/references/plan-protocol.md" \
-  "$REPO_ROOT/plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md"
+  "$REPO_ROOT/plugins/t3-tri-plan/skills/t3-tri-plan/SKILL.md" \
+  "$REPO_ROOT/plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md" \
+  "$REPO_ROOT/plugins/t3-workflow/skills/t3-branch-coordinator/SKILL.md"
 do
-  grep -q "create_threads" "$f" && grep -q "T3_ACP_MCP_NODE" "$f" && ok || bad "missing create_threads ban or T3_ACP_MCP_NODE fallback in $f"
+  grep -q "T3_ACP_MCP_NODE" "$f" && grep -q "t3-delegate-dispatch.sh" "$f" && grep -q "approval-required" "$f" && ok || bad "missing ACP/t3-delegate-dispatch.sh/approval-required guardrail in $f"
 done
 for ref in \
   "$REPO_ROOT/plugins/t3-workflow/references/coordinator-templates.md" \
@@ -379,6 +381,80 @@ for ref in \
 do
   [ -f "$ref" ] && ok || bad "missing on-demand cold-path reference $ref"
 done
+
+# 8b. Deterministic t3-delegate-dispatch.sh unit tests & cross-plugin byte-identity check
+WF_DISP="$HERE/t3-delegate-dispatch.sh"
+CR_DISP="$REPO_ROOT/plugins/t3-cr-loop/scripts/t3-delegate-dispatch.sh"
+TP_DISP="$REPO_ROOT/plugins/t3-tri-plan/scripts/t3-delegate-dispatch.sh"
+cmp -s "$WF_DISP" "$CR_DISP" && cmp -s "$WF_DISP" "$TP_DISP" && ok || bad "t3-delegate-dispatch.sh diverged across plugins"
+
+DISP_TASK="$TMP/disp-task.md"
+printf 'Line 1: Strictly READ-ONLY\nLine 2: 中文 '\''quotes'\'' "dbl" $var `cmd`\n' > "$DISP_TASK"
+out_dry=$(bash "$WF_DISP" \
+  --provider codex --driver-kind codex --model gpt-6.2-sol \
+  --options-json '{"reasoningEffort":"high"}' \
+  --role review --isolation shared --mode async \
+  --client-request-id cid-1 --title "[marker] Review" \
+  --task-file "$DISP_TASK" --dry-run)
+expect "t3-delegate-dispatch --dry-run exits 0" "0" "$?"
+perl -MJSON::PP -e '
+  my $j = JSON::PP->new->utf8->decode($ARGV[0]);
+  die "runtimeMode must be omitted by default" if exists $j->{runtimeMode};
+  die "bad role" unless ($j->{role} // "") eq "review";
+  die "bad isolation" unless ($j->{isolation} // "") eq "shared";
+  die "bad mode" unless ($j->{mode} // "") eq "async";
+  die "bad cid" unless ($j->{clientRequestId} // "") eq "cid-1";
+  die "bad title" unless ($j->{title} // "") eq "[marker] Review";
+  die "bad provider" unless ($j->{target}{providerInstanceId} // "") eq "codex";
+  die "bad driverKind" unless ($j->{target}{driverKind} // "") eq "codex";
+  die "bad model" unless ($j->{target}{model} // "") eq "gpt-6.2-sol";
+  die "bad options" unless ($j->{target}{options}{reasoningEffort} // "") eq "high";
+  die "bad task" unless index($j->{task}, "Strictly READ-ONLY") == 8;
+' -- "$out_dry"
+expect "default payload omits runtimeMode & matches strict schema" "0" "$?"
+
+# --task-file - (stdin) & --runtime-mode inherit both omit runtimeMode
+out_stdin=$(printf 'stdin brief\n' | bash "$WF_DISP" --provider claudeAgent --model claude-opus-5-5 --role implementation --isolation worktree --runtime-mode inherit --task-file - --dry-run)
+expect "stdin + inherit runtime-mode exits 0" "0" "$?"
+perl -MJSON::PP -e 'my $j = JSON::PP->new->utf8->decode($ARGV[0]); die if exists $j->{runtimeMode}; die unless $j->{isolation} eq "worktree" && $j->{task} eq "stdin brief\n";' -- "$out_stdin"
+expect "stdin + inherit omits runtimeMode" "0" "$?"
+
+# Fail-closed rejections: approval-required without opt-in, invalid role, confused create_threads flags, bad options JSON
+bash "$WF_DISP" --provider codex --model gpt-6.2-sol --role review --task "hi" --runtime-mode approval-required --dry-run >/dev/null 2>&1
+expect "refuses --runtime-mode approval-required without opt-in" "2" "$?"
+out_opt=$(bash "$WF_DISP" --provider codex --model gpt-6.2-sol --role review --task "hi" --runtime-mode approval-required --allow-approval-required --dry-run)
+expect "allows --runtime-mode approval-required with explicit opt-in" "0" "$?"
+perl -MJSON::PP -e 'my $j = JSON::PP->new->utf8->decode($ARGV[0]); die unless ($j->{runtimeMode} // "") eq "approval-required";' -- "$out_opt"
+expect "opt-in approval-required emits runtimeMode" "0" "$?"
+bash "$WF_DISP" --provider codex --model gpt-6.2-sol --role reviewer --task "hi" --dry-run >/dev/null 2>&1
+expect "refuses invalid role reviewer" "2" "$?"
+bash "$WF_DISP" --provider codex --model gpt-6.2-sol --role review --prompt "hi" --dry-run >/dev/null 2>&1
+expect "refuses create_threads --prompt flag" "2" "$?"
+bash "$WF_DISP" --provider codex --model gpt-6.2-sol --role review --task "hi" --workspace-strategy worktree --dry-run >/dev/null 2>&1
+expect "refuses t3_thread_launch --workspace-strategy flag" "2" "$?"
+bash "$WF_DISP" --provider codex --model gpt-6.2-sol --role review --task "hi" --options-json '["bad"]' --dry-run >/dev/null 2>&1
+expect "refuses non-object --options-json" "2" "$?"
+(unset T3_ACP_MCP_NODE; bash "$WF_DISP" --provider codex --model gpt-6.2-sol --role review --task "hi" >/dev/null 2>&1)
+expect "missing T3_ACP_MCP_NODE exits 3 fail-closed" "3" "$?"
+
+# Live ACP exec test with mock T3_ACP_MCP_NODE
+MOCK_NODE="$TMP/mock-acp-node.sh"
+MOCK_OUT="$TMP/mock-acp-args.txt"
+cat > "$MOCK_NODE" <<'MOCK'
+#!/usr/bin/env bash
+printf 'ELECTRON=%s\nARG1=%s\nARG2=%s\nARG3=%s\nARG4=%s\n' "${ELECTRON_RUN_AS_NODE:-}" "${1:-}" "${2:-}" "${3:-}" "${4:-}" > "$MOCK_CAPTURE"
+printf '{"taskId":"mock-t1"}\n'
+MOCK
+chmod +x "$MOCK_NODE"
+mock_res=$(MOCK_CAPTURE="$MOCK_OUT" T3_ACP_MCP_NODE="$MOCK_NODE" T3_ACP_MCP_ENTRYPOINT="/fake/bin.mjs" \
+  bash "$WF_DISP" --provider codex --model gpt-6.2-sol --options-json '{"reasoningEffort":"high"}' --role review --task "check live")
+expect "live ACP mock dispatch exits 0" "0" "$?"
+expect "live ACP mock captures ELECTRON_RUN_AS_NODE=1 & acp-mcp-call delegate_task" \
+  "1|/fake/bin.mjs|acp-mcp-call|delegate_task" \
+  "$(sed -n 's/^ELECTRON=//p' "$MOCK_OUT")|$(sed -n 's/^ARG1=//p' "$MOCK_OUT")|$(sed -n 's/^ARG2=//p' "$MOCK_OUT")|$(sed -n 's/^ARG3=//p' "$MOCK_OUT")"
+mock_json=$(sed -n 's/^ARG4=//p' "$MOCK_OUT")
+perl -MJSON::PP -e 'my $j = JSON::PP->new->utf8->decode($ARGV[0]); die if exists $j->{runtimeMode}; die unless $j->{role} eq "review" && $j->{task} eq "check live";' -- "$mock_json"
+expect "live ACP mock payload omits runtimeMode" "0" "$?"
 
 OTHER_REPO="$TMP/other-wf-repo"
 mkdir -p "$OTHER_REPO" && (cd "$OTHER_REPO" && git init -q -b main .)

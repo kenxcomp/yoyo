@@ -9,7 +9,7 @@ Read the relevant section of this file **ONLY** when:
 
 ## Section A — Step 2a Dual-Model UI Design Gate (UI Modifications Only)
 
-1. Assign a unique `clientRequestId` per slot and launch 2 parallel read-only delegates via `delegate_task` (`role: "design"`, `isolation: "shared"`, `mode: "async"`):
+1. Assign a unique `clientRequestId` per slot and launch 2 parallel read-only delegates via `delegate_task` (`role: "design"`, `isolation: "shared"`, `mode: "async"`; **omit `runtimeMode`** — NEVER pass `approval-required`; under ACP fallback ALWAYS invoke `bash "$WORKFLOW_DISPATCH" --provider ... --model ... --options-json ... --role design --isolation shared --mode async --client-request-id ... --task-file ...`):
    - **Designer A (Neon 4)**: `antigravity / gemini-4-neon` (`thought_level: "high"`).
    - **Designer B (Opus 5.5)**: `claudeAgent / claude-opus-5-5` (`effort: "high"`).
    - Record each slot's `clientRequestId`, `taskId`, and verbatim `link`.
@@ -59,7 +59,7 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 
 ## 协调与汇报规则
 1. 严禁私自调用 `t3_thread_launch` 或 `create_threads`；例行汇报用 `t3_thread_send(mode: "queue")`，紧急阻塞用 `mode: "auto"`。
-2. 缺失 T3 MCP 工具且存在 `T3_ACP_MCP_NODE` 时统一走 `acp-mcp-call <tool_name> '<json>'`。
+2. 缺失 T3 MCP 工具且存在 `T3_ACP_MCP_NODE` 时：`delegate_task` 统一走 `scripts/t3-delegate-dispatch.sh`（严禁传 `runtimeMode: "approval-required"`，省略以继承父线程模式），其余工具走 `acp-mcp-call <tool_name> '<json>'`。
 ```
 
 ### B2. Stage 2 实施交接卡（同 `<TASK_THREAD_ID>`，`freshContext: true`）

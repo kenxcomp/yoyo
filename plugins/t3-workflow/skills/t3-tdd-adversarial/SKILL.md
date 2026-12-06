@@ -7,16 +7,14 @@ description: Run a contract-first, process-isolated Red/Blue adversarial TDD wor
 
 Execute contract-first, process-isolated adversarial TDD on a task branch, handing off calibrated green code to `/t3-cr-loop` with worktree-private persistent state.
 
-> **Plugin Root & On-Demand Reference**: resolve `PLUGIN_ROOT` via `../../` from this `SKILL.md`'s real path (`WORKFLOW_STATE="$PLUGIN_ROOT/scripts/t3-workflow-state.sh"`). Read `<PLUGIN_ROOT>/references/tdd-recovery-and-edge-cases.md` **ONLY** when triggered by: (A) mid-flight shared-manifest change, (B) Step 3 crash resume, (C) Step 4 test failures / Arbiter, (D) Step 5.2 `compute-red-tree` mismatch replay, or (E) Step 5.3–5.4 rebase remapping / PR-diff coverage / `gh` fallback.
+> **Plugin Root & On-Demand Reference**: resolve `PLUGIN_ROOT` via `../../` from this `SKILL.md`'s real path (`WORKFLOW_STATE="$PLUGIN_ROOT/scripts/t3-workflow-state.sh"`, `WORKFLOW_DISPATCH="$PLUGIN_ROOT/scripts/t3-delegate-dispatch.sh"`). Read `<PLUGIN_ROOT>/references/tdd-recovery-and-edge-cases.md` **ONLY** when triggered by: (A) mid-flight shared-manifest change, (B) Step 3 crash resume, (C) Step 4 test failures / Arbiter, (D) Step 5.2 `compute-red-tree` mismatch replay, or (E) Step 5.3–5.4 rebase remapping / PR-diff coverage / `gh` fallback.
 
 ## Model Roles, Dispatch Guardrail & ACP Fallback
 
 Explicit user/coordinator `MODEL_CONFIG` overrides defaults (`HOST`: `antigravity/gemini-4-neon` `thought_level=high`; `BLUE`: `claudeAgent/claude-opus-5-5` `effort=high`; `RED`: `antigravity/gemini-4-hydrogen` `thought_level=high` or `codex/gpt-6.2-sol` `reasoningEffort=high` for hardcore logic/concurrency/typing; `ARBITER`: read-only `codex/gpt-6.2-sol` `reasoningEffort=high` on Round 2 deadlock only). Verify live via `orchestrator_capabilities`; never silently swap.
 
-- **HARD DISPATCH GUARDRAIL**: **NEVER** substitute `create_threads` or `t3_thread_launch` for `delegate_task` (Blue, Red, Arbiter, or CR fixes).
-- **Universal ACP Fallback**: if any T3 MCP tool (`orchestrator_capabilities`, `delegate_task`, `task_cancel`, `task_status`, `t3_thread_send`, `t3_thread_read`, `t3_pending_request`, `pull_request_*`) is absent and `T3_ACP_MCP_NODE` is set, invoke via:
-  `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call <tool_name> '<json>'`
-  If neither native `delegate_task` nor `T3_ACP_MCP_NODE` exists, **STOP and report the missing capability**.
+- **HARD DISPATCH GUARDRAIL**: **NEVER** substitute `create_threads` or `t3_thread_launch` for `delegate_task` (Blue, Red, Arbiter, or CR fixes), and **NEVER** pass `runtimeMode: "approval-required"` (not a read-only sandbox — omit `runtimeMode` to inherit parent mode). Allowed `delegate_task` fields ONLY: `task`, `target`, `title`, `role` (`implementation|research|review|design|test|general`), `isolation` (`shared|worktree`), `mode` (`async|sync`), `clientRequestId`.
+- **Universal ACP Fallback**: if `delegate_task` is absent natively and `T3_ACP_MCP_NODE` is set, **ALWAYS** dispatch via `bash "$WORKFLOW_DISPATCH"` (never hand-assemble JSON); for other missing T3 MCP tools (`orchestrator_capabilities`, `task_cancel`, `task_status`, `t3_thread_send`, `t3_thread_read`, `t3_pending_request`, `pull_request_*`), invoke `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call <tool_name> '<json>'`. If neither native `delegate_task` nor `T3_ACP_MCP_NODE` exists, **STOP**.
 
 ## Persistent Worktree-Private State (`t3-workflow-state.sh`) & Common Bootstrap
 
