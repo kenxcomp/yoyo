@@ -115,7 +115,7 @@ bash "$T3_STATE" next --base "$BASE"
   - If `CLEAN_STREAK >= 2` and latest `MODE == full`: run `bash "$T3_STATE" mark-converged --base "$BASE"`, set `LAST_REVIEWED_HEAD=$REVIEWED_HEAD` and `REVIEWED_BASE_SHA=$BASE_SHA`, go to **Step 8**.
   - Else commit nothing and return to Step 3 (`next` schedules `confirmation-full`).
 - **4h (`VERDICT=needs-human`)**: read `edge-cases.md` Step 4h.
-- **4r (`RISK_ACCEPTABLE=1` — mandatory when `RISK_PROMPT_MANDATORY=1` — OR `P1_APPEAL_ELIGIBLE=1` late-round P1 appeal)**: read `edge-cases.md` Step 4r. *(Opt-in `/t3-autonomous-mode` ONLY: when `t3-autonomous-state.sh status` reports `ACTIVE=1` and `P0 == 0 && P1 == 0 && RISK_ACCEPTABLE == 1` with no `4h`/`5a`/business-flow impact, auto-run `accept-risk --autonomous-session <SESSION_ID>` per `t3-workflow/references/autonomous-mode-protocol.md`; NEVER auto-decide `4h`/`4c`/`5a`/`downgrade-p1`.)*
+- **4r (`RISK_ACCEPTABLE=1` — mandatory when `RISK_PROMPT_MANDATORY=1` — OR `P1_APPEAL_ELIGIBLE=1` late-round P1 appeal)**: read `edge-cases.md` Step 4r. *(Opt-in `/t3-autonomous-mode` ONLY: when `ACTIVE=1` and `P0=0, P1=0, RISK_ACCEPTABLE=1` with no `4h`/`5a`/business-flow impact, execute the Agent's ROI recommendation — `--all`, `--classes <low-roi>` + fix high-ROI, or `4b` fix — with `--autonomous-session <SESSION_ID>` per `autonomous-mode-protocol.md`; NEVER auto-decide `4h`/`4c`/`5a`/`downgrade-p1`.)*
 - **4c (`STOP_REQUIRED=1` or `PURPOSE=stop`)**: **CHECK BEFORE ANY CODE EDITS** — stay on reviewed `HEAD` and read `edge-cases.md` Step 4c.
 - **4b. Dirty** (`STOP_REQUIRED=0`): follow **4s** if `MODE == step-back`, else **Step 5**.
 - **4s. Step-back** (replaces Step 5 for one round):
