@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # t3-cr-state.sh — configuration, branch state machine, active-round CAS coordinator,
-# and findings ledger for the t3-cr-loop T3 Code plugin (v1.4.2).
+# and findings ledger for the t3-cr-loop T3 Code plugin (v1.4.3).
 #
 # Subcommands:
 #   config-path
@@ -40,7 +40,7 @@
 
 set -u
 
-SELF_VERSION="1.4.2"
+SELF_VERSION="1.4.3"
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 RULES="$HERE/review-rules.sh"
 PARSER="$HERE/parse-review.pl"

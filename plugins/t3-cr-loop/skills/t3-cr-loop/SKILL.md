@@ -20,7 +20,7 @@ Resolve `PLUGIN_ROOT` via `../../` from this `SKILL.md`'s real path and read `<P
    - If `BASE` is `<remote>/<branch>`, `git fetch <remote> <branch> --quiet` (abort on error).
    - Check `bash "$T3_STATE" tree-clean` (`TREE=clean`), record `START=$(git rev-parse HEAD)` and `FEATURE_BRANCH=$(git branch --show-current)` (abort on detached HEAD), verify `git rev-parse --verify "$BASE"`.
    - **Base-currency gate** (`CR_LOOP_REQUIRE_REBASED=1`, `0` to skip): require `git merge-base --is-ancestor "$BASE" HEAD`; if stale, ask user **(A) Rebase first** (`git rebase "$BASE"`, stop — never auto-rebase) or **(B) Abort**.
-3. **Steps 2–7 — Review Loop**: run protocol Steps 2–7 with `BASE`.
+3. **Steps 2–7 — Review Loop**: run protocol Steps 2–7 with `BASE` (on Step `4c` / `4r` user prompts, lead with 1–2 plain Chinese business sentences on real trigger, worst user-visible impact & trade-offs before listing `Cn` and `file:line`).
 4. **Step 8 — Final Full Verification Gate & Stop** (after convergence):
    - Run protocol **Step 8 Final Full Verification Gate** (`verify-final-gate` + full task-scope verification; on code fix return to Step 3; on non-code failure stop with `final-verification-failed`).
    - **No remote interaction, no checkout, no merge.** Once Step 8 passes (`FINAL_GATE_OK=1`), delete stale untracked `.cr-loop-handoff-round-*.md` at repo root and keep worktree & ledger.

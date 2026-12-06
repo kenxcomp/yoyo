@@ -17,7 +17,7 @@ Read this file **ONLY** when explicitly operating `/t3-autonomous-mode`. Normal 
 ## 2. Decision Principles & `t3-autonomous-state.sh` Machine Contracts
 
 Every autonomous action runs `evaluate-risk` first and logs `record-decision` (which re-validates the exact same gate under `flock`).
-- **Universal rule**: follow the **Agent's recommended option** (never hard-code a fixed choice) iff all 5 universal invariants hold (`affectsBusinessFlow=false`, `affectsUxInteraction=false`, `isDestructive=false`, `touchesRulesOrAuth=false`, `riskConfidence=clear-low`) and no red-line triggers. Anything else — or **anything uncertain** — fails closed to `escalate-high-risk` and is saved to Checklist B via `queue-pending` (with `threadId` + `dedupeKey`).
+- **Universal rule**: follow the **Agent's recommended option** (never hard-code a fixed choice) iff all 5 universal invariants hold (`affectsBusinessFlow=false`, `affectsUxInteraction=false`, `isDestructive=false`, `touchesRulesOrAuth=false`, `riskConfidence=clear-low`) and no red-line triggers. Anything else — or **anything uncertain** — fails closed to `escalate-high-risk` and is saved to Checklist B via `queue-pending` (with `threadId` + `dedupeKey`; write `blockingPoint`/`riskReason`/`impactAnalysis`/`options`/`recommendedOption` in plain product/user business language — trigger, visible UX/data/compat impact, option trade-offs — keeping symbols/paths/SHAs as trailing references so the user can decide at a glance).
 
 ### 2A. Allowed Categories & Machine-Checked Preconditions
 
@@ -76,4 +76,4 @@ Bind the returned ID immediately via `bash "$AUTO_STATE" bind-schedule --session
 ## 4. Disable & Audit Report
 
 1. Delete bound `SCHEDULED_TASK_ID` first (`deleted` / `not-found` / `failed` with exact error; even on `failed`, still disable autonomous mode immediately to halt auto-decisions and surface the warning + ID in the report).
-2. Snapshot `t3_thread_list(settled: false)` to `$THREADS_JSON`, run `disable --session "$SESSION_ID" --schedule-cleanup-status ... --active-threads-file "$THREADS_JSON"`, then print `bash "$AUTO_STATE" report --session "$SESSION_ID"` verbatim (**清单 A 已代决事项 + 清单 B 待拍板高风险事项 + 巡检与清理回执**).
+2. Snapshot `t3_thread_list(settled: false)` to `$THREADS_JSON`, run `disable --session "$SESSION_ID" --schedule-cleanup-status ... --active-threads-file "$THREADS_JSON"`, then print `bash "$AUTO_STATE" report --session "$SESSION_ID"` verbatim (**清单 A 已代决事项 + 清单 B 业务化待拍板高风险事项 + 巡检与清理回执**).

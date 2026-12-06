@@ -17,7 +17,7 @@ Never rely on ad-hoc intuition or fixed hard-coded answers. Every decision passe
    - Execute the **Agent's actual recommendation** (e.g. on Step `4r` — including `4c` stops caused solely by pure-P2 `class-reopen-exhausted` with `P0=0, P1=0, RISK_ACCEPTABLE=1` — follow ROI recommendation: `--all`, `--classes <low-roi>` + fix high-ROI, or `4b` fix all, never blindly `--all`; on `pr-auto-merge`, merge with exact `expectedHeadSha` only when whitelisted + Codex Review clean + required CI green, deferring if pending).
    - Always log verifiable evidence via `record-decision` (**Checklist A**).
 2. **Escalate (NEVER auto-decide)** — if ANY red-line applies (business flow, UX interaction `5a`, UI design sign-off, `P0`, `P1` dispute/`downgrade-p1`, `4h` rules, `4c` breaker other than pure-P2 `class-reopen-exhausted` with `P0=0, P1=0, RISK_ACCEPTABLE=1`, `blocked-replan-required`, planning-only approval, cross-contract `step-back`, non-whitelisted/conflicting/Codex-objected PR, force-push/destructive cleanup/prod release) OR **risk is uncertain**:
-   - Pause ONLY that affected thread, persist full context + recommended options via `queue-pending` (**Checklist B**), and keep advancing independent threads.
+   - Pause ONLY that affected thread, persist full context + recommended options via `queue-pending` (**Checklist B**) — writing user-facing business language (real trigger, visible UX/data/compat impact, option trade-offs; append code symbols/file:line/SHAs at the end or in reference fields so the closure report is immediately actionable) — and keep advancing independent threads.
 
 ## Operations
 

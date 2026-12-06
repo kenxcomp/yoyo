@@ -60,6 +60,9 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 ## 协调与汇报规则
 1. 严禁私自调用 `t3_thread_launch` 或 `create_threads`；例行汇报用 `t3_thread_send(mode: "queue")`，紧急阻塞用 `mode: "auto"`。
 2. 缺失 T3 MCP 工具且存在 `T3_ACP_MCP_NODE` 时：`delegate_task` 统一走 `scripts/t3-delegate-dispatch.sh`（严禁传 `runtimeMode: "approval-required"`，省略以继承父线程模式），其余工具走 `acp-mcp-call <tool_name> '<json>'`。
+3. **阻塞/熔断/风险/需用户拍板汇报格式（必填两段式）**：
+   - **① 业务影响摘要**：用产品/用户听得懂的话说清真实触发条件、最坏可见后果及各备选方案的业务取舍对比（体验/数据安全/兼容/节奏），**不要堆砌函数名、内部表名或类目号**；
+   - **② 技术证据与定位**：附上 SHA、文件/行号、类目号（`Cn`）与验证证据，供统筹核验与后续派活。
 ```
 
 ### B2. Stage 2 实施交接卡（同 `<TASK_THREAD_ID>`，`freshContext: true`）
@@ -75,7 +78,7 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 ## 本阶段步骤（严禁本轮直接跑 `/t3-cr-loop`）
 1. 读取锁定 Plan（`.trellis/tasks/<task>/{prd,design,implement}.md` + `*.jsonl` 或 `planDocRef`）与 `t3-workflow-state.json`，patch `stage: "stage2-implementing"`。
 2. 符合 TDD 则跑 `/t3-tdd-adversarial` Step 1–5.2（全程通过 `t3-workflow-state.sh` 持久化归属与状态）；TDD 豁免则记 `workflowTier: "single-track"` + `tddExemptReason` + `upsert-simulator`/`upsert-build-output`，单轨实现并全量验收。
-3. 执行 **Step 5.2.5 Implementation-vs-Plan 校准门禁**：逐项核对 Plan，发现实质性偏差则记 `blocked-replan-required` 暂停报统筹；通过后干净提交、调用 `record-calibration` 并确认 `check-stage-ready --for stage3` 为 `READY=1`。
+3. 执行 **Step 5.2.5 Implementation-vs-Plan 校准门禁**：逐项核对 Plan，发现实质性偏差则记 `blocked-replan-required` 暂停报统筹（按 B1 两段式汇报：**① 业务影响摘要 + ② 技术证据与定位**）；通过后干净提交、调用 `record-calibration` 并确认 `check-stage-ready --for stage3` 为 `READY=1`。
 4. `t3_thread_send(mode: "queue")` 回报 `IMPLEMENTED_SHA`、校准摘要与 `STATE_FILE`，**立即结束本轮进入 idle**，等待 Stage 3 `freshContext: true` 交接卡。
 ```
 
@@ -100,7 +103,7 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
    - TDD 路径校验 `compute-red-tree`（变动则补 Step 5.2 replay）；直接复用 `/t3-cr-loop` Step 8 已在该干净 `VERIFIED_SHA == LAST_REVIEWED_HEAD` 上通过的完整验证证据（未覆盖全量项时补齐；若因此改代码须提交并回 `/t3-cr-loop` Step 3 重收敛）。
    - 只要 `HEAD` 变化 **或** `planCalibration.verifiedTests` 尚未记录 `VERIFIED_SHA` 上的最终完整验证证据，刷新 `record-calibration` 并确认 `check-stage-ready --for stage3` 为 `READY=1`。
    - 推送或写入 `completed` 前最后一次实时复验：工作区干净、`HEAD == LAST_REVIEWED_HEAD == VERIFIED_SHA`，且发布时重新抓取 `origin/<TARGET_BRANCH>` 确认精确覆盖不变，再按 B1「PR 推送与核对步骤」交付（或本地完成）并 patch `crState` 与 `stage: "completed"`。
-3. **禁止自动 `/t3-task-cleanup`**；保留热 `DerivedData`、模拟器与 `t3-workflow-state.json`，用 `t3_thread_send(mode: "queue")` 回报最终 SHA、PR 与完整证据。
+3. **禁止自动 `/t3-task-cleanup`**；保留热 `DerivedData`、模拟器与 `t3-workflow-state.json`，用 `t3_thread_send(mode: "queue")` 回报最终 SHA、PR 与完整证据（如遇 `4c`/`4r`/阻塞需用户拍板，须按 B1 两段式回报：**① 业务影响摘要 + ② 技术证据与定位**）。
 ```
 
 ### B4. Standalone `/clear` Fallback (No Coordinator)

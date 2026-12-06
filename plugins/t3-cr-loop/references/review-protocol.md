@@ -1,4 +1,4 @@
-# t3-cr-loop review protocol (v1.4.1)
+# t3-cr-loop review protocol (v1.4.3)
 
 Authoritative hot-path review loop shared by `t3-cr-loop`, `t3-cr-loop-merge`, and `t3-cr-loop-pr`. Each skill owns only Step 1 (preflight), mode-specific Step 8 actions, and command-specific report lines.
 
@@ -115,8 +115,8 @@ bash "$T3_STATE" next --base "$BASE"
   - If `CLEAN_STREAK >= 2` and latest `MODE == full`: run `bash "$T3_STATE" mark-converged --base "$BASE"`, set `LAST_REVIEWED_HEAD=$REVIEWED_HEAD` and `REVIEWED_BASE_SHA=$BASE_SHA`, go to **Step 8**.
   - Else commit nothing and return to Step 3 (`next` schedules `confirmation-full`).
 - **4h (`VERDICT=needs-human`)**: read `edge-cases.md` Step 4h.
-- **4r (`RISK_ACCEPTABLE=1` — mandatory when `RISK_PROMPT_MANDATORY=1` — OR `P1_APPEAL_ELIGIBLE=1` late-round P1 appeal)**: read `edge-cases.md` Step 4r. *(Opt-in `/t3-autonomous-mode` ONLY: when `ACTIVE=1` and `P0=0, P1=0, RISK_ACCEPTABLE=1` with no `4h`/`5a`/business-flow impact — including `4c` pure-P2 `class-reopen-exhausted` — execute the Agent's ROI recommendation with `--autonomous-session <SESSION_ID>` per `autonomous-mode-protocol.md`; NEVER auto-decide `4h`/`5a`/`downgrade-p1` or non-P2-reopen `4c`.)*
-- **4c (`STOP_REQUIRED=1` or `PURPOSE=stop`)**: **CHECK BEFORE ANY CODE EDITS** — stay on reviewed `HEAD` and read `edge-cases.md` Step 4c.
+- **4r (`RISK_ACCEPTABLE=1` — mandatory when `RISK_PROMPT_MANDATORY=1` — OR `P1_APPEAL_ELIGIBLE=1` late-round P1 appeal)**: read `edge-cases.md` Step 4r (lead every item with plain Chinese business trigger, worst user-visible impact & trade-off before `Cn`/`file:line`). *(Opt-in `/t3-autonomous-mode` ONLY: when `ACTIVE=1` and `P0=0, P1=0, RISK_ACCEPTABLE=1` with no `4h`/`5a`/business-flow impact — including `4c` pure-P2 `class-reopen-exhausted` — execute the Agent's ROI recommendation with `--autonomous-session <SESSION_ID>` per `autonomous-mode-protocol.md`; NEVER auto-decide `4h`/`5a`/`downgrade-p1` or non-P2-reopen `4c`.)*
+- **4c (`STOP_REQUIRED=1` or `PURPOSE=stop`)**: **CHECK BEFORE ANY CODE EDITS** — stay on reviewed `HEAD` and read `edge-cases.md` Step 4c (lead with plain Chinese business trigger/impact/exit trade-offs before `Cn`/`file:line` & `diagnose`).
 - **4b. Dirty** (`STOP_REQUIRED=0`): follow **4s** if `MODE == step-back`, else **Step 5**.
 - **4s. Step-back** (replaces Step 5 for one round):
   1. Note step-back assessment for recurring / `STEP_BACK_REOPEN_BREACHED=` classes via `bash "$T3_STATE" note "..."`. For `STEP_BACK_REOPEN_BREACHED`, per-callsite `guard` patches are **FORBIDDEN** — consolidate behind a single source of truth + source-guard test (`5c`).
