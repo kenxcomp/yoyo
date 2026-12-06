@@ -521,7 +521,6 @@ run_auto_perl() {
       isP0
       isP1
       isRuleEdit4h
-      isCircuitBreaker4c
       isP1Downgrade
       isDestructive
       isProductionRelease
@@ -549,6 +548,11 @@ run_auto_perl() {
         }
       }
 
+      my $is_cb4c = 0;
+      if (exists $h->{isCircuitBreaker4c}) {
+        $is_cb4c = $req_bool->($h->{isCircuitBreaker4c}, "isCircuitBreaker4c");
+      }
+
       # 2. Explicit high-risk or unknown category -> fail-closed high-risk
       if ($HIGH_RISK_CATS{$cat}) {
         return (0, "high", "escalate-high-risk", "category '\''$cat'\'' is a high-risk / red-line category and cannot be auto-decided");
@@ -570,6 +574,12 @@ run_auto_perl() {
             return (0, "high", "escalate-high-risk", "red-line flag preconditions.$flag=true forbids autonomous decision");
           }
         }
+      }
+      if (exists $ch->{isCircuitBreaker4c}) {
+        $is_cb4c = $is_cb4c || $req_bool->($ch->{isCircuitBreaker4c}, "preconditions.isCircuitBreaker4c");
+      }
+      if ($is_cb4c && $cat ne "cr-4r-known-risk") {
+        return (0, "high", "escalate-high-risk", "red-line flag isCircuitBreaker4c=true forbids autonomous decision outside pure-P2 cr-4r-known-risk");
       }
 
       # Universal requirement: affectsBusinessFlow must be explicitly false (fail-closed if omitted)
@@ -596,6 +606,14 @@ run_auto_perl() {
         return (0, "high", "escalate-high-risk", "5a UX interaction changes cannot be auto-decided") if $aux;
         my $rfp = exists $ch->{riskFp} ? $req_str->($ch->{riskFp}, "riskFp") : "";
         return (0, "high", "escalate-high-risk", "cr-4r-known-risk requires non-empty riskFp") unless length($rfp);
+        if ($is_cb4c) {
+          my $sr = exists $ch->{stopReason}
+            ? $req_str->($ch->{stopReason}, "stopReason")
+            : (exists $h->{stopReason} ? $req_str->($h->{stopReason}, "stopReason") : "");
+          return (0, "high", "escalate-high-risk", "4c stop can only auto-enter 4r when stopReason=class-reopen-exhausted (got '\''$sr'\'')")
+            unless $sr eq "class-reopen-exhausted";
+          return (1, "low", "auto-allow", "verified 4c pure-P2 class-reopen-exhausted (P0=0, P1=0, RISK_ACCEPTABLE=1, no 4h/5a/business-flow impact) -> auto 4r per recommendation");
+        }
         return (1, "low", "auto-allow", "verified P0=0, P1=0, RISK_ACCEPTABLE=1, no 4h/5a/business-flow impact");
       }
 

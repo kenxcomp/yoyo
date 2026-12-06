@@ -89,7 +89,7 @@ Show `RULE|` lines, `review.md`'s rule-file section, and `git diff <BASE_SHA>...
 2. **HARD BAN on inertial "+1" recommendations**: NEVER recommend "+1 `CR_LOOP_MAX_STEP_BACKS`" or "+1 `CR_LOOP_MAX_ROUNDS`" as a default option.
 3. Write handoff with `Stop reason: <STOP_REASON>` and ask for a root-cause exit:
    - **(A) Structural redesign / Split PR**
-   - **(B) Accept remaining P2s via Step 4r & converge** *(ONLY when `diagnose --base "$BASE"` prints `RISK_ACCEPTABLE=1`)*
+   - **(B) Accept remaining P2s via Step 4r & converge** *(ONLY when `diagnose --base "$BASE"` prints `RISK_ACCEPTABLE=1`; under opt-in `/t3-autonomous-mode`, if `STOP_REASON=class-reopen-exhausted` AND `diagnose` confirms `LATEST_P0=0, LATEST_P1=0, RISK_ACCEPTABLE=1` with zero `4h`/`5a`/business-flow impact, verify via `t3-autonomous-state.sh evaluate-risk` with `category: "cr-4r-known-risk"`, `isCircuitBreaker4c: true`, `stopReason: "class-reopen-exhausted"` and execute the Agent's recommended Step 4r exit automatically; all other `4c` stops MUST escalate to Checklist B)*
    - **(B2) Downgrade over-graded late-round P1 → P2 & enter Step 4r** *(ONLY when `diagnose --base "$BASE"` prints `P1_APPEAL_ELIGIBLE=1`, strictly `P0=0 && rounds_in_cycle >= 3` with explicit user confirmation via `downgrade-p1`)*
    - **(C) Human takeover / Stop**
 

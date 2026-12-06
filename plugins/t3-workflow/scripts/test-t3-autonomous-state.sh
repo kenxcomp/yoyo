@@ -185,10 +185,19 @@ done
 bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true,\"threadId\":\"th-a\",\"threadLink\":\"[Task A](thread://th-a)\",\"summary\":\"s\",\"recommendedChoice\":\"merge\",\"rationale\":\"r\",\"evidence\":{\"prUrl\":\"https://github.com/org/repo/pull/43\",\"prBaseBranch\":\"release/2.0\",\"expectedHeadSha\":\"$SHA_OLD\",\"codexReviewBasis\":\"clean\",\"mergeMethod\":\"squash\"}}" >/dev/null 2>&1
 expect "pr-auto-merge rejects evidence.expectedHeadSha mismatch" "2" "$?"
 
+# 5b. 4c circuit breaker caused SOLELY by pure-P2 class-reopen-exhausted with P0=0, P1=0, RISK_ACCEPTABLE=1 -> auto-allow into 4r!
+out_4c_p2=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json '{"category":"cr-4r-known-risk","isCircuitBreaker4c":true,"stopReason":"class-reopen-exhausted","affectsBusinessFlow":false,"p0Count":0,"p1Count":0,"riskAcceptable":true,"rulesPending":false,"affectsUxInteraction":false,"riskFp":"abcdef0123456789"}')
+expect "4c pure-P2 class-reopen-exhausted with P0=0,P1=0,RISK_ACCEPTABLE=1 allowed into 4r" "0:1:auto-allow" "$?:$(printf '%s\n' "$out_4c_p2" | kv ALLOWED):$(printf '%s\n' "$out_4c_p2" | kv DECISION)"
+
 # ==============================================================================
 # 6. High-risk red-lines & fail-closed rejections (NEVER auto-decided)
 # ==============================================================================
 for red_json in \
+  '{"category":"cr-4r-known-risk","isCircuitBreaker4c":true,"stopReason":"step-back-exhausted","affectsBusinessFlow":false,"p0Count":0,"p1Count":0,"riskAcceptable":true,"riskFp":"abcdef0123456789"}' \
+  '{"category":"cr-4r-known-risk","isCircuitBreaker4c":true,"stopReason":"max-rounds-reached","affectsBusinessFlow":false,"p0Count":0,"p1Count":0,"riskAcceptable":true,"riskFp":"abcdef0123456789"}' \
+  '{"category":"cr-4r-known-risk","isCircuitBreaker4c":true,"affectsBusinessFlow":false,"p0Count":0,"p1Count":0,"riskAcceptable":true,"riskFp":"abcdef0123456789"}' \
+  '{"category":"cr-4r-known-risk","isCircuitBreaker4c":true,"stopReason":"class-reopen-exhausted","affectsBusinessFlow":false,"p0Count":0,"p1Count":1,"riskAcceptable":true,"riskFp":"abcdef0123456789"}' \
+  '{"category":"low-risk-tech-confirm","isCircuitBreaker4c":true,"affectsBusinessFlow":false,"affectsUxInteraction":false,"isDestructive":false,"touchesRulesOrAuth":false,"riskConfidence":"clear-low"}' \
   '{"category":"cr-4r-known-risk","affectsBusinessFlow":false,"p0Count":1,"p1Count":0,"riskAcceptable":true,"riskFp":"abcdef0123456789"}' \
   '{"category":"cr-4r-known-risk","affectsBusinessFlow":false,"p0Count":0,"p1Count":1,"riskAcceptable":true,"riskFp":"abcdef0123456789"}' \
   '{"category":"cr-4r-known-risk","affectsBusinessFlow":false,"p0Count":0,"p1Count":0,"riskAcceptable":true,"rulesPending":true,"riskFp":"abcdef0123456789"}' \
