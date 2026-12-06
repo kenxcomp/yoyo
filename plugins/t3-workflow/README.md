@@ -1,6 +1,6 @@
 # T3 Workflow (`t3-workflow`)
 
-A T3 Code-native orchestration plugin bundling three composable skills that work alongside [`t3-tri-plan`](../t3-tri-plan) and [`t3-cr-loop`](../t3-cr-loop) to form an end-to-end release-branch workflow:
+A T3 Code-native orchestration plugin bundling four composable skills that work alongside [`t3-tri-plan`](../t3-tri-plan) and [`t3-cr-loop`](../t3-cr-loop) to form an end-to-end release-branch workflow:
 
 ```text
 t3-branch-coordinator (interview, PR scope budget, UI mockups, 3-stage same-thread freshContext: true orchestration)
@@ -17,7 +17,15 @@ Long-running tasks persist `taskMeta`, `mergeState`, `planCalibration`, `crState
 
 ```bash
 bash plugins/t3-workflow/scripts/test-t3-workflow-state.sh
+bash plugins/t3-workflow/scripts/test-t3-autonomous-state.sh
 ```
+
+## Autonomous / Overnight Mode (`scripts/t3-autonomous-state.sh`)
+
+Opt-in unattended governance skill (`t3-autonomous-mode`, NEVER enabled by default). Persists state outside the working tree at `${T3_AUTONOMOUS_STATE_DIR:-$HOME/.config/t3-workflow/autonomous}/<project-key>/sessions/<coord-key>.json` with per-project `git-common-dir` + per-coordinator isolation and Perl `flock` atomic writes:
+- Registers a 1-hour T3 scheduled patrol (`schedule_task` / Universal ACP Fallback) to catch forgotten task reports, unblock verified low-risk gates, advance `READY=1` stages, and auto-merge whitelisted open PRs once GitHub Codex Review and required CI checks pass on exact `expectedHeadSha`; automatically deletes the scheduled task on disable.
+- Auto-decides ONLY deterministic allowlisted low-risk categories (`cr-4r-known-risk`, `stage-advance-1-to-2`, `stage-advance-2-to-3`, `pr-auto-merge`, `low-risk-tech-confirm`) while hard-blocking all red-lines (`P0`, `P1`/`downgrade-p1`, `4h`, `4c`, `5a`, business-flow changes, `blocked-replan-required`, planning-only approvals, UI sign-off, non-whitelisted PR bases, force-push/destructive cleanup/production releases, or uncertain risks) into a pending-decisions queue.
+- Outputs a structured Chinese audit report on disable (Checklist A auto-decisions, Checklist B pending high-risk decisions, and Patrol & Cleanup Receipt).
 
 ## Included Skills
 
@@ -26,10 +34,11 @@ bash plugins/t3-workflow/scripts/test-t3-workflow-state.sh
 | `t3-branch-coordinator` | Bootstraps or binds `<TARGET_BRANCH>`, interviews requirements, runs dual-model UI mockups (`Gemini 4 Neon high` + `Claude Opus 5.5 high`) for UI changes, defines completion evidence, and launches governed top-level task sessions via `t3_thread_launch` with centralized dispatch & queued reporting. |
 | `t3-tdd-adversarial` | Runs contract-first, process-isolated Red/Blue TDD in parallel worktrees (Blue: `Claude Opus 5.5 high`; Red: `Gemini 4 Hydrogen high`, escalating to `GPT-6.2 Sol high` for hardcore logic/strong-typing edge cases), enforces audited single net-patch allowlist gates, verifies per-ID observable red-to-green proof, routes heavy P0/P1 & `step-back` `/t3-cr-loop` fixes to Blue (while Host fixes small findings directly), and enforces exact PR-diff coverage & SHA refspec pushing. |
 | `t3-task-cleanup` | Fail-closed, task-scoped post-merge wrap-up: enumerates tracked/untracked/ignored (`--ignored=traditional`) files before file-by-file cleanup, verifies authoritative T3 identity & exclusivity before removing ONLY this task's child worktrees, runs dry-run-checked scoped `worktree prune`, atomically deletes verified temp branches via `git update-ref -d`, shuts down/cleans unused session-owned simulators & `DerivedData` build roots, and reports `git status` + `df -h .`. |
+| `t3-autonomous-mode` | Opt-in overnight/autonomous governance (never silent default): schedules a 1-hour anti-drop patrol (auto-deleted on disable), auto-decides strictly allowlisted low-risk gates (4r P0/P1-free risks, `READY=1` Stage 1→2 / 2→3 handoffs, and whitelisted PR auto-merges after clean GitHub Codex Review + CI on exact `expectedHeadSha`), queues all high-risk / business-flow / uncertain decisions safely without blocking independent branches, and emits a structured Chinese audit report on close. |
 
 ## Installation
 
-Install all three skills into `~/.agents/skills/` (and optionally `~/.claude/skills/`):
+Install all four skills into `~/.agents/skills/` (and optionally `~/.claude/skills/`):
 
 ```bash
 bash plugins/t3-workflow/scripts/install-skills.sh

@@ -18,7 +18,7 @@
 
 | 插件 | 包含 Skill | 描述 |
 |------|------------|------|
-| [t3-workflow](./plugins/t3-workflow) | `t3-branch-coordinator`、`t3-tdd-adversarial`、`t3-task-cleanup` | 分支统筹规划（需求 interview、双模型 UI 出图、`t3_thread_launch` 派单）、契约先行红蓝对抗 TDD、以及任务级安全收尾清理 |
+| [t3-workflow](./plugins/t3-workflow) | `t3-branch-coordinator`、`t3-tdd-adversarial`、`t3-task-cleanup`、`t3-autonomous-mode` | 分支统筹规划（需求 interview、双模型 UI 出图、`t3_thread_launch` 派单）、契约先行红蓝对抗 TDD、任务级安全收尾清理，以及可选开启的自主模式（1 小时定时巡检防丢单、白名单低风险自动决策与 PR 自动合并、高风险红线拦截入队、关闭中文审计报告） |
 | [t3-tri-plan](./plugins/t3-tri-plan) | `t3-tri-plan` | 三盲多模型 Trellis 规划、零历史盲评裁决、多模型设计审查收敛与带锁 Phase 6 激活 |
 | [t3-cr-loop](./plugins/t3-cr-loop) | `t3-cr-loop`、`t3-cr-loop-merge`、`t3-cr-loop-pr` | 多模型代码审查收敛循环（首轮与 step-back 走 Council，增量与确认走单模型），支持本地收敛、合并与提 PR |
 

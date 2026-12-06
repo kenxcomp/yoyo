@@ -1,0 +1,215 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "t3-workflow Autonomous Mode State (schemaVersion 1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "projectKey",
+    "gitCommonDir",
+    "scopeLabel",
+    "coordinatorKey",
+    "coordinatorThreadId",
+    "coordinatorLink",
+    "targetBranch",
+    "allowMergeTargets",
+    "enabled",
+    "status",
+    "sessionId",
+    "enabledAt",
+    "disabledAt",
+    "updatedAt",
+    "enableNote",
+    "schedule",
+    "autoDecisions",
+    "pendingDecisions",
+    "patrols",
+    "finalActiveThreads"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "projectKey": { "type": "string", "minLength": 1 },
+    "gitCommonDir": { "type": "string" },
+    "scopeLabel": { "type": "string" },
+    "coordinatorKey": { "type": "string", "minLength": 1 },
+    "coordinatorThreadId": { "type": "string" },
+    "coordinatorLink": { "type": "string" },
+    "targetBranch": { "type": "string" },
+    "allowMergeTargets": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "enabled": { "type": "boolean" },
+    "status": { "type": "string", "enum": ["active", "disabled"] },
+    "sessionId": { "type": "string", "minLength": 4 },
+    "enabledAt": { "type": "string" },
+    "disabledAt": { "type": "string" },
+    "updatedAt": { "type": "string" },
+    "enableNote": { "type": "string" },
+    "schedule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scheduledTaskId",
+        "clientRequestId",
+        "intervalMs",
+        "boundAt",
+        "nextRunAt",
+        "cleanupStatus",
+        "cleanupAt",
+        "cleanupNote"
+      ],
+      "properties": {
+        "scheduledTaskId": { "type": "string" },
+        "clientRequestId": { "type": "string" },
+        "intervalMs": { "type": "integer", "minimum": 60000 },
+        "boundAt": { "type": "string" },
+        "nextRunAt": { "type": "string" },
+        "cleanupStatus": { "type": "string", "enum": ["unset", "deleted", "not-found", "failed", "none"] },
+        "cleanupAt": { "type": "string" },
+        "cleanupNote": { "type": "string" }
+      }
+    },
+    "autoDecisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "decidedAt",
+          "threadId",
+          "threadLink",
+          "branch",
+          "category",
+          "stage",
+          "summary",
+          "recommendedChoice",
+          "rationale",
+          "dedupeKey",
+          "evidence"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "decidedAt": { "type": "string" },
+          "threadId": { "type": "string", "minLength": 1 },
+          "threadLink": { "type": "string", "minLength": 1 },
+          "branch": { "type": "string" },
+          "category": {
+            "type": "string",
+            "enum": [
+              "cr-4r-known-risk",
+              "stage-advance-1-to-2",
+              "stage-advance-2-to-3",
+              "pr-auto-merge",
+              "low-risk-tech-confirm"
+            ]
+          },
+          "stage": { "type": "string" },
+          "summary": { "type": "string", "minLength": 1 },
+          "recommendedChoice": { "type": "string", "minLength": 1 },
+          "rationale": { "type": "string", "minLength": 1 },
+          "dedupeKey": { "type": "string" },
+          "evidence": {
+            "oneOf": [
+              { "type": "object", "minProperties": 1 },
+              { "type": "string", "minLength": 1 }
+            ]
+          }
+        }
+      }
+    },
+    "pendingDecisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "recordedAt",
+          "lastSeenAt",
+          "threadId",
+          "threadLink",
+          "branch",
+          "category",
+          "blockingPoint",
+          "riskReason",
+          "impactAnalysis",
+          "options",
+          "recommendedOption",
+          "status",
+          "dedupeKey"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "recordedAt": { "type": "string" },
+          "lastSeenAt": { "type": "string" },
+          "threadId": { "type": "string", "minLength": 1 },
+          "threadLink": { "type": "string", "minLength": 1 },
+          "branch": { "type": "string" },
+          "category": { "type": "string", "minLength": 1 },
+          "blockingPoint": { "type": "string", "minLength": 1 },
+          "riskReason": { "type": "string", "minLength": 1 },
+          "impactAnalysis": { "type": "string", "minLength": 1 },
+          "options": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string" }
+          },
+          "recommendedOption": { "type": "string", "minLength": 1 },
+          "status": { "type": "string", "enum": ["pending", "resolved"] },
+          "dedupeKey": { "type": "string" }
+        }
+      }
+    },
+    "patrols": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "seq",
+          "at",
+          "threadsChecked",
+          "forgottenReportsRecovered",
+          "autoDecisionsMade",
+          "pendingAdded",
+          "summary",
+          "activeThreads"
+        ],
+        "properties": {
+          "seq": { "type": "integer", "minimum": 1 },
+          "at": { "type": "string" },
+          "threadsChecked": { "type": "integer", "minimum": 0 },
+          "forgottenReportsRecovered": { "type": "integer", "minimum": 0 },
+          "autoDecisionsMade": { "type": "integer", "minimum": 0 },
+          "pendingAdded": { "type": "integer", "minimum": 0 },
+          "summary": { "type": "string", "minLength": 1 },
+          "activeThreads": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/threadSnapshot" }
+          }
+        }
+      }
+    },
+    "finalActiveThreads": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/threadSnapshot" }
+    }
+  },
+  "$defs": {
+    "threadSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["threadId", "link", "title", "branch", "stage", "status"],
+      "properties": {
+        "threadId": { "type": "string" },
+        "link": { "type": "string" },
+        "title": { "type": "string" },
+        "branch": { "type": "string" },
+        "stage": { "type": "string" },
+        "status": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

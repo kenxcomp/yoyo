@@ -1,0 +1,1547 @@
+#!/usr/bin/env bash
+# t3-autonomous-state.sh — deterministic state machine, fail-closed risk gate,
+# decision/pending ledger, patrol heartbeat logger, and Chinese closure reporter
+# for T3 Code Autonomous / Overnight Mode (t3-workflow v1.4.0).
+#
+# Stores state OUTSIDE the working tree (never pollutes git status or tree-clean):
+#   ${T3_AUTONOMOUS_STATE_DIR:-$HOME/.config/t3-workflow/autonomous}/<project-key>/sessions/<coord-key>.json
+#
+# Subcommands:
+#   path [--scope KEY] [--coordinator ID] [--session ID]
+#   status [--scope KEY] [--coordinator ID] [--session ID]
+#   show [--scope KEY] [--coordinator ID] [--session ID]
+#   enable [--scope KEY] [--coordinator ID] [--coordinator-link LINK]
+#          [--target-branch BRANCH] [--allow-merge-targets B1,B2] [--disable-pr-auto-merge]
+#          [--interval-ms 3600000] [--note TEXT]
+#   bind-schedule --session ID --scheduled-task-id TID [--client-request-id CRID]
+#          [--interval-ms MS] [--next-run-at ISO] [--scope KEY] [--coordinator ID]
+#   evaluate-risk --session ID (--json STR | --file JSON) [--scope KEY] [--coordinator ID]
+#   record-decision --session ID (--json STR | --file JSON) [--scope KEY] [--coordinator ID]
+#   queue-pending --session ID (--json STR | --file JSON) [--scope KEY] [--coordinator ID]
+#   record-patrol --session ID (--json STR | --file JSON) [--scope KEY] [--coordinator ID]
+#   disable [--session ID] [--schedule-cleanup-status deleted|not-found|failed|none]
+#          [--schedule-cleanup-note TEXT] [--active-threads-json STR | --active-threads-file FILE]
+#          [--scope KEY] [--coordinator ID]
+#   report [--session ID] [--scope KEY] [--coordinator ID]
+#
+# Exit codes:
+#   0 = success (or evaluate-risk ALLOWED=1)
+#   1 = evaluate-risk disallowed (escalate-high-risk / manual-required)
+#   2 = validation, safety, identity, or I/O error (fail-closed)
+#
+# Compatible with macOS bash 3.2 (set -u) + Perl core JSON::PP + Fcntl::flock.
+
+set -u
+
+SELF_VERSION="1.4.0"
+die() { printf 't3-autonomous-state: %s\n' "$*" >&2; exit 2; }
+now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+self_path() {
+  _sp_d=$(cd "$(dirname "$0")" && pwd -P)
+  printf '%s/%s\n' "$_sp_d" "$(basename "$0")"
+}
+
+base_state_dir() {
+  printf '%s\n' "${T3_AUTONOMOUS_STATE_DIR:-$HOME/.config/t3-workflow/autonomous}"
+}
+
+sanitize_key_with_hash() {
+  perl -MDigest::SHA=sha256_hex -e '
+    my ($raw, $fallback) = @ARGV;
+    $raw = $fallback unless defined $raw && length $raw;
+    my $slug = $raw;
+    $slug =~ s/[^A-Za-z0-9._-]+/-/g;
+    $slug =~ s/^-+|-+$//g;
+    $slug = $fallback unless length $slug;
+    $slug = substr($slug, 0, 32);
+    my $h = substr(sha256_hex($raw), 0, 12);
+    print "${slug}-${h}\n";
+  ' -- "$1" "$2"
+}
+
+sanitize_coord_key() {
+  perl -MDigest::SHA=sha256_hex -e '
+    my ($raw) = @ARGV;
+    if (!defined $raw || !length $raw || $raw eq "default") {
+      print "default\n";
+      exit 0;
+    }
+    my $slug = $raw;
+    $slug =~ s/[^A-Za-z0-9._-]+/-/g;
+    $slug =~ s/^-+|-+$//g;
+    $slug = "coord" unless length $slug;
+    $slug = substr($slug, 0, 32);
+    my $h = substr(sha256_hex($raw), 0, 10);
+    print "${slug}-${h}\n";
+  ' -- "${1:-}"
+}
+
+validate_session_id_token() {
+  perl -e '
+    my ($s) = @ARGV;
+    exit 1 unless defined $s && $s =~ /\A[A-Za-z0-9][A-Za-z0-9._:-]{3,79}\z/;
+    exit 1 if $s =~ /\.\./;
+    exit 0;
+  ' -- "${1:-}"
+}
+
+# Resolve project root directory under base_state_dir() WITHOUT creating any files.
+resolve_project_context() {
+  _rpc_scope="${1:-}"
+  BASE_DIR=$(base_state_dir)
+  GIT_COMMON_DIR=""
+  WORKTREE_COORD_HINT=""
+  if [ -n "$_rpc_scope" ]; then
+    SCOPE_LABEL="$_rpc_scope"
+    PROJECT_KEY=$(sanitize_key_with_hash "scope:$_rpc_scope" "scope")
+  elif git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    _cg=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || _cg=""
+    if [ -z "$_cg" ]; then
+      _cg=$(git rev-parse --git-common-dir 2>/dev/null) || die "cannot resolve git common dir"
+      case "$_cg" in /*) ;; *) _cg="$(pwd -P)/$_cg" ;; esac
+    fi
+    GIT_COMMON_DIR=$(cd "$_cg" && pwd -P) || die "cannot resolve canonical git common dir"
+    _parent=$(basename "$(dirname "$GIT_COMMON_DIR")")
+    if [ -z "$_parent" ] || [ "$_parent" = "/" ]; then _parent="repo"; fi
+    SCOPE_LABEL="$_parent"
+    PROJECT_KEY=$(sanitize_key_with_hash "$GIT_COMMON_DIR" "repo")
+    # Read-only hint: check if worktree-private t3-workflow-state.json names coordinatorThreadId
+    _gdir=$(git rev-parse --git-dir 2>/dev/null) || _gdir=""
+    if [ -n "$_gdir" ]; then
+      case "$_gdir" in /*) ;; *) _gdir="$(pwd -P)/$_gdir" ;; esac
+      if [ -f "$_gdir/t3-workflow-state.json" ] && [ ! -L "$_gdir/t3-workflow-state.json" ]; then
+        WORKTREE_COORD_HINT=$(perl -MJSON::PP -e '
+          my ($f) = @ARGV;
+          open(my $fh, "<:raw", $f) or exit 0;
+          local $/; my $raw = <$fh>; close $fh;
+          my $d = eval { JSON::PP->new->utf8->decode($raw) };
+          exit 0 unless ref($d) eq "HASH" && ref($d->{taskMeta}) eq "HASH";
+          my $c = $d->{taskMeta}{coordinatorThreadId};
+          print $c if defined $c && !ref($c) && length($c);
+        ' -- "$_gdir/t3-workflow-state.json" 2>/dev/null || true)
+      fi
+    fi
+  else
+    _cwd=$(pwd -P)
+    SCOPE_LABEL=$(basename "$_cwd")
+    [ -n "$SCOPE_LABEL" ] || SCOPE_LABEL="workspace"
+    PROJECT_KEY=$(sanitize_key_with_hash "cwd:$_cwd" "workspace")
+  fi
+  PROJECT_DIR="$BASE_DIR/$PROJECT_KEY"
+  SESSIONS_DIR="$PROJECT_DIR/sessions"
+  ARCHIVE_DIR="$PROJECT_DIR/archive"
+}
+
+# Read-only discovery of target session file given optional coordinator & session id.
+# Sets: RESOLVED_COORD_KEY, RESOLVED_STATE_FILE, RESOLVED_LOCK_FILE, RESOLVED_ARCHIVE_FILE,
+#       DISCOVERY_AMBIGUOUS (0|1), DISCOVERY_ACTIVE_LIST
+discover_session_target() {
+  _dst_coord="${1:-}"
+  _dst_sess="${2:-}"
+  _dst_mode="${3:-read}" # read | write-existing | enable
+
+  RESOLVED_COORD_KEY=""
+  RESOLVED_STATE_FILE=""
+  RESOLVED_LOCK_FILE=""
+  RESOLVED_ARCHIVE_FILE=""
+  DISCOVERY_AMBIGUOUS=0
+  DISCOVERY_ACTIVE_LIST=""
+
+  if [ -n "$_dst_coord" ]; then
+    RESOLVED_COORD_KEY=$(sanitize_coord_key "$_dst_coord")
+    RESOLVED_STATE_FILE="$SESSIONS_DIR/$RESOLVED_COORD_KEY.json"
+    RESOLVED_LOCK_FILE="$SESSIONS_DIR/$RESOLVED_COORD_KEY.lock"
+    if [ -n "$_dst_sess" ] && [ -f "$ARCHIVE_DIR/$_dst_sess.json" ] && [ ! -L "$ARCHIVE_DIR/$_dst_sess.json" ]; then
+      RESOLVED_ARCHIVE_FILE="$ARCHIVE_DIR/$_dst_sess.json"
+    fi
+    return 0
+  fi
+
+  if [ "$_dst_mode" = "enable" ]; then
+    if [ -n "$WORKTREE_COORD_HINT" ]; then
+      RESOLVED_COORD_KEY=$(sanitize_coord_key "$WORKTREE_COORD_HINT")
+    else
+      RESOLVED_COORD_KEY="default"
+    fi
+    RESOLVED_STATE_FILE="$SESSIONS_DIR/$RESOLVED_COORD_KEY.json"
+    RESOLVED_LOCK_FILE="$SESSIONS_DIR/$RESOLVED_COORD_KEY.lock"
+    return 0
+  fi
+
+  # Auto-discover without creating any files.
+  _disc=$(perl -MJSON::PP -e '
+    use strict; use warnings;
+    my ($sdir, $adir, $want_sess, $hint_coord) = @ARGV;
+    my @files = -d $sdir ? sort glob("$sdir/*.json") : ();
+    my (@active, @all, $sess_match, $hint_match);
+    for my $f (@files) {
+      next if -l $f || !-f $f;
+      open(my $fh, "<:raw", $f) or next;
+      local $/; my $raw = <$fh>; close $fh;
+      my $d = eval { JSON::PP->new->utf8->decode($raw) };
+      next unless ref($d) eq "HASH";
+      my $ck = $d->{coordinatorKey} // "";
+      my $cid = $d->{coordinatorThreadId} // "";
+      my $sid = $d->{sessionId} // "";
+      my $en = $d->{enabled} ? 1 : 0;
+      my $upd = $d->{updatedAt} // "";
+      my $rec = { file => $f, ck => $ck, cid => $cid, sid => $sid, en => $en, upd => $upd };
+      push @all, $rec;
+      push @active, $rec if $en;
+      if (length($want_sess) && $sid eq $want_sess) {
+        $sess_match = $rec;
+      }
+      if (length($hint_coord) && $cid eq $hint_coord && $en) {
+        $hint_match = $rec;
+      }
+    }
+    if (length($want_sess)) {
+      if ($sess_match) {
+        print "CK=$sess_match->{ck}\n";
+        print "SF=$sess_match->{file}\n";
+        exit 0;
+      }
+      my $af = "$adir/$want_sess.json";
+      if (-f $af && !-l $af) {
+        print "AF=$af\n";
+        exit 0;
+      }
+      print "CK=default\nSF=$sdir/default.json\n";
+      exit 0;
+    }
+    if ($hint_match) {
+      print "CK=$hint_match->{ck}\nSF=$hint_match->{file}\n";
+      exit 0;
+    }
+    if (@active == 1) {
+      print "CK=$active[0]{ck}\nSF=$active[0]{file}\n";
+      exit 0;
+    }
+    if (@active > 1) {
+      my $list = join(",", map { ($_->{cid} || $_->{ck}) . ":" . $_->{sid} } @active);
+      print "AMBIG=1\nLIST=$list\n";
+      exit 0;
+    }
+    if (@all > 0) {
+      @all = sort { $b->{upd} cmp $a->{upd} } @all;
+      print "CK=$all[0]{ck}\nSF=$all[0]{file}\n";
+      exit 0;
+    }
+    print "CK=default\nSF=$sdir/default.json\n";
+  ' -- "$SESSIONS_DIR" "$ARCHIVE_DIR" "$_dst_sess" "$WORKTREE_COORD_HINT")
+
+  _amb=$(printf '%s\n' "$_disc" | sed -n 's/^AMBIG=//p' | head -n 1)
+  if [ "$_amb" = "1" ]; then
+    DISCOVERY_AMBIGUOUS=1
+    DISCOVERY_ACTIVE_LIST=$(printf '%s\n' "$_disc" | sed -n 's/^LIST=//p' | head -n 1)
+    return 0
+  fi
+  RESOLVED_COORD_KEY=$(printf '%s\n' "$_disc" | sed -n 's/^CK=//p' | head -n 1)
+  RESOLVED_STATE_FILE=$(printf '%s\n' "$_disc" | sed -n 's/^SF=//p' | head -n 1)
+  RESOLVED_ARCHIVE_FILE=$(printf '%s\n' "$_disc" | sed -n 's/^AF=//p' | head -n 1)
+  if [ -n "$RESOLVED_COORD_KEY" ]; then
+    RESOLVED_LOCK_FILE="$SESSIONS_DIR/$RESOLVED_COORD_KEY.lock"
+  fi
+}
+
+with_session_lock() {
+  _wsl_lock="$1"; shift
+  _wsl_dir=$(dirname "$_wsl_lock")
+  mkdir -p "$_wsl_dir" || die "cannot create $_wsl_dir"
+  [ ! -L "$_wsl_lock" ] || die "refusing symlink lockfile: $_wsl_lock"
+  [ ! -d "$_wsl_lock" ] || die "refusing directory lockfile: $_wsl_lock"
+  exec perl -MFcntl=:flock,O_RDWR,O_CREAT,F_SETFD -MPOSIX=dup2 -e '
+    my $lf = shift @ARGV;
+    my $o_nofollow = eval { Fcntl::O_NOFOLLOW() } || 0;
+    if (-l $lf || -d $lf) { print STDERR "t3-autonomous-state: refusing symlink/directory lockfile $lf\n"; exit 2; }
+    sysopen(my $l, $lf, O_RDWR | O_CREAT | $o_nofollow, 0600)
+      or do { print STDERR "t3-autonomous-state: cannot open lock $lf: $!\n"; exit 2 };
+    if (!-f $l) { close $l; print STDERR "t3-autonomous-state: lockfile is not a regular file: $lf\n"; exit 2; }
+    flock($l, LOCK_EX) or do { print STDERR "t3-autonomous-state: flock failed on $lf: $!\n"; exit 2 };
+    if (fileno($l) != 9) { defined POSIX::dup2(fileno($l), 9) or do { print STDERR "t3-autonomous-state: dup2: $!\n"; exit 2 } }
+    open(my $nine, "+<&=", 9) or do { print STDERR "t3-autonomous-state: fd 9: $!\n"; exit 2 };
+    defined fcntl($nine, F_SETFD, 0) or do { print STDERR "t3-autonomous-state: fcntl(F_SETFD): $!\n"; exit 2 };
+    $ENV{T3_AUTO_LOCK_HELD} = 1;
+    exec @ARGV or do { print STDERR "t3-autonomous-state: exec: $!\n"; exit 2 };
+  ' -- "$_wsl_lock" bash "$(self_path)" "$@"
+}
+
+read_json_input_to_file() {
+  _rji_src="$1"; _rji_inline="$2"; _rji_dst="$3"
+  if [ -n "$_rji_src" ] && [ -n "$_rji_inline" ]; then
+    die "pass either --file or --json, not both"
+  fi
+  if [ -n "$_rji_src" ]; then
+    [ -f "$_rji_src" ] && [ ! -L "$_rji_src" ] || die "input file not found or symlink: $_rji_src"
+    cat < "$_rji_src" > "$_rji_dst" || die "cannot read $_rji_src"
+  elif [ -n "$_rji_inline" ]; then
+    printf '%s\n' "$_rji_inline" > "$_rji_dst" || die "cannot write temp json"
+  else
+    cat > "$_rji_dst" || die "cannot read JSON from stdin"
+  fi
+}
+
+# Core Perl engine: strict typed JSON parser (rejects duplicate keys & invalid UTF-8),
+# deterministic fail-closed risk classifier, atomic O_EXCL + rename persistence,
+# and structured Chinese closure report generator.
+run_auto_perl() {
+  perl -MJSON::PP -MEncode -MDigest::SHA=sha256_hex -MFcntl=O_RDONLY,O_WRONLY,O_CREAT,O_EXCL -MFile::Basename=dirname -MFile::Path=make_path -e '
+    use strict; use warnings; use utf8;
+    binmode(STDOUT, ":raw");
+    binmode(STDERR, ":raw");
+    my $op = shift @ARGV;
+    my $O_NOFOLLOW = eval { Fcntl::O_NOFOLLOW() } || 0;
+    my $J = JSON::PP->new->utf8->canonical->pretty;
+
+    my $dec_utf8 = sub {
+      my ($b) = @_;
+      return "" unless defined $b;
+      my $u = eval { Encode::decode("UTF-8", $b, Encode::FB_CROAK | Encode::LEAVE_SRC) };
+      return (defined($u) && !$@) ? $u : Encode::decode("UTF-8", $b);
+    };
+    sub out_line {
+      my ($line) = @_;
+      print STDOUT Encode::encode("UTF-8", $line) . "\n";
+    }
+    sub fail2 {
+      my ($msg) = @_;
+      $msg =~ s/\r?\n\z//;
+      print STDERR Encode::encode("UTF-8", "t3-autonomous-state: $msg\n");
+      exit 2;
+    }
+
+    my $parse_typed_json = sub {
+      my ($raw, $label) = @_;
+      my $src = eval { Encode::decode("UTF-8", $raw, Encode::FB_CROAK | Encode::LEAVE_SRC) };
+      fail2("invalid UTF-8 JSON in $label") if $@ || !defined $src;
+      my ($pos, $len) = (0, length($src));
+      my $skip = sub { $pos++ while $pos < $len && substr($src, $pos, 1) =~ /[ \t\r\n]/; };
+      my ($p_str, $p_val);
+      $p_str = sub {
+        substr($src, $pos, 1) eq "\"" or fail2("expected string in $label");
+        $pos++; my $s = "";
+        while ($pos < $len) {
+          my $c = substr($src, $pos, 1);
+          if ($c eq "\"") { $pos++; return ["str", $s]; }
+          if ($c eq "\\") {
+            $pos++; $pos < $len or fail2("unterminated escape in $label");
+            my $e = substr($src, $pos++, 1);
+            if    ($e eq "\"") { $s .= "\""; } elsif ($e eq "\\") { $s .= "\\"; }
+            elsif ($e eq "/")  { $s .= "/"; }  elsif ($e eq "b")  { $s .= "\b"; }
+            elsif ($e eq "f")  { $s .= "\f"; } elsif ($e eq "n")  { $s .= "\n"; }
+            elsif ($e eq "r")  { $s .= "\r"; } elsif ($e eq "t")  { $s .= "\t"; }
+            elsif ($e eq "u") {
+              $pos + 4 <= $len or fail2("truncated \\u in $label");
+              my $hx = substr($src, $pos, 4); $hx =~ /\A[0-9a-fA-F]{4}\z/ or fail2("bad \\u in $label");
+              $pos += 4; my $cp = hex($hx);
+              if ($cp >= 0xD800 && $cp <= 0xDBFF) {
+                ($pos + 6 <= $len && substr($src, $pos, 2) eq "\\u") or fail2("bad surrogate in $label");
+                my $hx2 = substr($src, $pos + 2, 4); $hx2 =~ /\A[0-9a-fA-F]{4}\z/ or fail2("bad surrogate in $label");
+                my $cp2 = hex($hx2); ($cp2 >= 0xDC00 && $cp2 <= 0xDFFF) or fail2("bad surrogate in $label");
+                $pos += 6; $cp = 0x10000 + (($cp - 0xD800) << 10) + ($cp2 - 0xDC00);
+              } elsif ($cp >= 0xDC00 && $cp <= 0xDFFF) { fail2("unpaired low surrogate in $label"); }
+              $s .= chr($cp);
+            } else { fail2("invalid escape \\$e in $label"); }
+          } else {
+            fail2("unescaped control char in $label") if ord($c) < 0x20;
+            $s .= $c; $pos++;
+          }
+        }
+        fail2("unterminated string in $label");
+      };
+      $p_val = sub {
+        $skip->(); $pos < $len or fail2("unexpected EOF in $label");
+        my $c = substr($src, $pos, 1);
+        return $p_str->() if $c eq "\"";
+        if ($c eq "{") {
+          $pos++; my %o; $skip->();
+          if ($pos < $len && substr($src, $pos, 1) eq "}") { $pos++; return ["obj", \%o]; }
+          while (1) {
+            $skip->();
+            ($pos < $len && substr($src, $pos, 1) eq "\"") or fail2("expected key in $label");
+            my $k = $p_str->()->[1];
+            fail2("duplicate JSON key '\''$k'\'' in $label") if exists $o{$k};
+            $skip->(); ($pos < $len && substr($src, $pos, 1) eq ":") or fail2("expected : in $label");
+            $pos++; $o{$k} = $p_val->();
+            $skip->(); $pos < $len or fail2("unterminated object in $label");
+            my $sep = substr($src, $pos, 1);
+            if ($sep eq "}") { $pos++; return ["obj", \%o]; }
+            $sep eq "," or fail2("expected , or } in $label"); $pos++;
+          }
+        }
+        if ($c eq "[") {
+          $pos++; my @a; $skip->();
+          if ($pos < $len && substr($src, $pos, 1) eq "]") { $pos++; return ["arr", \@a]; }
+          while (1) {
+            push @a, $p_val->();
+            $skip->(); $pos < $len or fail2("unterminated array in $label");
+            my $sep = substr($src, $pos, 1);
+            if ($sep eq "]") { $pos++; return ["arr", \@a]; }
+            $sep eq "," or fail2("expected , or ] in $label"); $pos++;
+          }
+        }
+        if (substr($src, $pos, 4) eq "true")  { $pos += 4; return ["bool", 1]; }
+        if (substr($src, $pos, 5) eq "false") { $pos += 5; return ["bool", 0]; }
+        if (substr($src, $pos, 4) eq "null")  { $pos += 4; return ["null", undef]; }
+        my $rest = substr($src, $pos);
+        if ($rest =~ /\A(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/) {
+          $pos += length($1);
+          return ["num", $1];
+        }
+        fail2("invalid JSON token in $label");
+      };
+      my $root = $p_val->();
+      $skip->();
+      fail2("trailing data in $label") if $pos < $len;
+      return $root;
+    };
+
+    my $ast_to_plain;
+    $ast_to_plain = sub {
+      my ($n) = @_;
+      my $t = $n->[0];
+      return $n->[1] if $t eq "str";
+      if ($t eq "num") {
+        my $raw = $n->[1];
+        if ($raw =~ /[.eE]/) {
+          my $v = 0.0 + $raw;
+          fail2("non-finite JSON number '\''$raw'\''")
+            if $v != $v || $v == 9**9**9 || $v == -(9**9**9) || "$v" =~ /inf|nan/i;
+          return $v;
+        }
+        fail2("integer out of safe 64-bit range: '\''$raw'\''") if $raw =~ /\A-?[0-9]{19,}\z/;
+        return int($raw);
+      }
+      return $n->[1] ? JSON::PP::true : JSON::PP::false if $t eq "bool";
+      return undef if $t eq "null";
+      return [ map { $ast_to_plain->($_) } @{$n->[1]} ] if $t eq "arr";
+      return { map { $_ => $ast_to_plain->($n->[1]{$_}) } keys %{$n->[1]} } if $t eq "obj";
+      fail2("internal AST node error");
+    };
+
+    my $read_typed_file = sub {
+      my ($f, $label) = @_;
+      fail2("refusing symlink $f") if -l $f;
+      sysopen(my $fh, $f, O_RDONLY | $O_NOFOLLOW) or fail2("cannot open $label ($f): $!");
+      if (!-f $fh) { close $fh; fail2("$label is not a regular file: $f"); }
+      binmode($fh, ":raw");
+      local $/; my $raw = <$fh>;
+      close $fh or fail2("cannot close $label ($f): $!");
+      return $parse_typed_json->(defined $raw ? $raw : "", $label);
+    };
+
+    my $commit_plain_atomically = sub {
+      my ($dst, $plain) = @_;
+      fail2("refusing symlink/directory target $dst") if -l $dst || -d $dst;
+      my $dir = dirname($dst);
+      make_path($dir, { mode => 0700 }) unless -d $dir;
+      my $bytes = $J->encode($plain);
+      my ($tmp, $oh);
+      for (1 .. 32) {
+        my $rnd = sprintf("%08x%08x", int(rand(0xFFFFFFFF)), int(rand(0xFFFFFFFF)));
+        my $cand = "$dir/.t3-autonomous.$$.$rnd.tmp";
+        if (sysopen($oh, $cand, O_WRONLY | O_CREAT | O_EXCL | $O_NOFOLLOW, 0600)) {
+          $tmp = $cand; last;
+        }
+        $oh = undef;
+      }
+      fail2("cannot create exclusive temp file in $dir") unless defined $tmp && $oh;
+      binmode($oh, ":raw");
+      if (!print $oh $bytes) { close $oh; unlink $tmp; fail2("write failed: $tmp"); }
+      if (!close $oh) { unlink $tmp; fail2("close failed: $tmp"); }
+      if (-l $dst || -d $dst) { unlink $tmp; fail2("refusing symlink/directory target $dst"); }
+      if (!rename($tmp, $dst)) { unlink $tmp; fail2("atomic rename to $dst failed: $!"); }
+    };
+
+    my $req_str = sub {
+      my ($n, $w) = @_;
+      fail2("$w must be a JSON string") unless defined($n) && $n->[0] eq "str";
+      return $n->[1];
+    };
+    my $req_nonempty_str = sub {
+      my ($n, $w) = @_;
+      my $s = $req_str->($n, $w);
+      my $t = $s; $t =~ s/^\s+|\s+$//g;
+      fail2("$w must be a non-empty string") unless length($t);
+      return $s;
+    };
+    my $opt_str = sub {
+      my ($h, $k, $w) = @_;
+      return "" unless exists $h->{$k};
+      return $req_str->($h->{$k}, "$w.$k");
+    };
+    my $req_bool = sub {
+      my ($n, $w) = @_;
+      fail2("$w must be a JSON boolean") unless defined($n) && $n->[0] eq "bool";
+      return $n->[1] ? 1 : 0;
+    };
+    my $opt_bool = sub {
+      my ($h, $k, $w, $def) = @_;
+      return $def unless exists $h->{$k};
+      return $req_bool->($h->{$k}, "$w.$k");
+    };
+    my $req_uint = sub {
+      my ($n, $w) = @_;
+      fail2("$w must be a non-negative integer") unless defined($n) && $n->[0] eq "num" && $n->[1] =~ /\A(?:0|[1-9][0-9]*)\z/;
+      return int($n->[1]);
+    };
+    my $req_str_arr = sub {
+      my ($n, $w) = @_;
+      fail2("$w must be an array of strings") unless defined($n) && $n->[0] eq "arr";
+      my @out;
+      for my $i (0 .. $#{$n->[1]}) { push @out, $req_str->($n->[1][$i], "${w}[$i]"); }
+      return \@out;
+    };
+
+    my %LOW_RISK_CATS = map { $_ => 1 } qw(
+      cr-4r-known-risk
+      stage-advance-1-to-2
+      stage-advance-2-to-3
+      pr-auto-merge
+      low-risk-tech-confirm
+    );
+    my %HIGH_RISK_CATS = map { $_ => 1 } qw(
+      p0-defect
+      p1-dispute-or-downgrade
+      rule-file-edit-4h
+      cr-circuit-breaker-4c
+      ux-interaction-5a
+      business-flow-change
+      plan-replan-required
+      planning-only-approval
+      step-back-cross-contract
+      ui-design-signoff
+      pr-merge-blocked-or-unlisted-target
+      destructive-git-or-push
+      production-release
+      uncertain-risk
+    );
+    my %REDLINE_FLAGS = map { $_ => 1 } qw(
+      isP0
+      isP1
+      isRuleEdit4h
+      isCircuitBreaker4c
+      isP1Downgrade
+      isDestructive
+      isProductionRelease
+      affectsBusinessFlow
+      affectsUxInteraction
+      touchesRulesOrAuth
+      crossesPublicContract
+    );
+
+    # Deterministic fail-closed risk classifier.
+    # Returns ($allowed 0|1, $risk_level low|high|pending, $decision auto-allow|escalate-high-risk|defer-retry, $reason)
+    my $evaluate_risk_ast = sub {
+      my ($obj_ast, $session_plain) = @_;
+      fail2("risk payload must be a JSON object") unless defined($obj_ast) && $obj_ast->[0] eq "obj";
+      my $h = $obj_ast->[1];
+      my $cat = exists $h->{category} ? $req_str->($h->{category}, "category") : "uncertain-risk";
+
+      # 1. Any explicit red-line boolean true -> immediate high-risk block
+      for my $flag (sort keys %REDLINE_FLAGS) {
+        if (exists $h->{$flag}) {
+          my $v = $req_bool->($h->{$flag}, $flag);
+          if ($v) {
+            return (0, "high", "escalate-high-risk", "red-line flag $flag=true forbids autonomous decision");
+          }
+        }
+      }
+
+      # 2. Explicit high-risk or unknown category -> fail-closed high-risk
+      if ($HIGH_RISK_CATS{$cat}) {
+        return (0, "high", "escalate-high-risk", "category '\''$cat'\'' is a high-risk / red-line category and cannot be auto-decided");
+      }
+      if (!$LOW_RISK_CATS{$cat}) {
+        return (0, "high", "escalate-high-risk", "unknown or unapproved category '\''$cat'\'' defaults fail-closed to high-risk");
+      }
+
+      # 3. Category-specific mandatory preconditions
+      my $ctx = exists $h->{preconditions} ? $h->{preconditions} : $obj_ast;
+      fail2("preconditions must be a JSON object") unless $ctx->[0] eq "obj";
+      my $ch = $ctx->[1];
+
+      # Also check red-line flags if placed inside preconditions
+      for my $flag (sort keys %REDLINE_FLAGS) {
+        if (exists $ch->{$flag}) {
+          my $v = $req_bool->($ch->{$flag}, "preconditions.$flag");
+          if ($v) {
+            return (0, "high", "escalate-high-risk", "red-line flag preconditions.$flag=true forbids autonomous decision");
+          }
+        }
+      }
+
+      # Universal requirement: affectsBusinessFlow must be explicitly false (fail-closed if omitted)
+      if (!exists $ch->{affectsBusinessFlow} && !exists $h->{affectsBusinessFlow}) {
+        return (0, "high", "escalate-high-risk", "missing explicit affectsBusinessFlow=false assertion (fail-closed)");
+      }
+      my $abf = exists $ch->{affectsBusinessFlow}
+        ? $req_bool->($ch->{affectsBusinessFlow}, "affectsBusinessFlow")
+        : $req_bool->($h->{affectsBusinessFlow}, "affectsBusinessFlow");
+      return (0, "high", "escalate-high-risk", "business-flow change cannot be auto-decided") if $abf;
+
+      if ($cat eq "cr-4r-known-risk") {
+        return (0, "high", "escalate-high-risk", "cr-4r-known-risk requires explicit p0Count=0") unless exists $ch->{p0Count};
+        return (0, "high", "escalate-high-risk", "cr-4r-known-risk requires explicit p1Count=0") unless exists $ch->{p1Count};
+        my $p0 = $req_uint->($ch->{p0Count}, "p0Count");
+        my $p1 = $req_uint->($ch->{p1Count}, "p1Count");
+        return (0, "high", "escalate-high-risk", "P0 > 0 ($p0) is a hard red-line") if $p0 > 0;
+        return (0, "high", "escalate-high-risk", "P1 > 0 ($p1) cannot be auto-accepted or downgraded") if $p1 > 0;
+        return (0, "high", "escalate-high-risk", "cr-4r-known-risk requires riskAcceptable=true")
+          unless exists $ch->{riskAcceptable} && $req_bool->($ch->{riskAcceptable}, "riskAcceptable");
+        my $rp = exists $ch->{rulesPending} ? $req_bool->($ch->{rulesPending}, "rulesPending") : 0;
+        return (0, "high", "escalate-high-risk", "pending 4h rule edits cannot be bypassed") if $rp;
+        my $aux = exists $ch->{affectsUxInteraction} ? $req_bool->($ch->{affectsUxInteraction}, "affectsUxInteraction") : 0;
+        return (0, "high", "escalate-high-risk", "5a UX interaction changes cannot be auto-decided") if $aux;
+        my $rfp = exists $ch->{riskFp} ? $req_str->($ch->{riskFp}, "riskFp") : "";
+        return (0, "high", "escalate-high-risk", "cr-4r-known-risk requires non-empty riskFp") unless length($rfp);
+        return (1, "low", "auto-allow", "verified P0=0, P1=0, RISK_ACCEPTABLE=1, no 4h/5a/business-flow impact");
+      }
+
+      if ($cat eq "stage-advance-1-to-2") {
+        return (0, "high", "escalate-high-risk", "stage-advance-1-to-2 requires stageReady=true (READY=1)")
+          unless exists $ch->{stageReady} && $req_bool->($ch->{stageReady}, "stageReady");
+        return (0, "high", "escalate-high-risk", "stage-advance-1-to-2 requires implementationAuthorized=true (planning-only tasks require human approval)")
+          unless exists $ch->{implementationAuthorized} && $req_bool->($ch->{implementationAuthorized}, "implementationAuthorized");
+        return (1, "low", "auto-allow", "verified implementationAuthorized=true and check-stage-ready --for stage2 READY=1");
+      }
+
+      if ($cat eq "stage-advance-2-to-3") {
+        return (0, "high", "escalate-high-risk", "stage-advance-2-to-3 requires stageReady=true (READY=1)")
+          unless exists $ch->{stageReady} && $req_bool->($ch->{stageReady}, "stageReady");
+        my $cs = exists $ch->{calibrationStatus} ? $req_str->($ch->{calibrationStatus}, "calibrationStatus") : "";
+        return (0, "high", "escalate-high-risk", "calibrationStatus '\''$cs'\'' is not passed/passed-with-notes (blocked-replan-required must escalate)")
+          unless $cs eq "passed" || $cs eq "passed-with-notes";
+        return (1, "low", "auto-allow", "verified calibrationStatus=$cs and check-stage-ready --for stage3 READY=1");
+      }
+
+      if ($cat eq "pr-auto-merge") {
+        my $base_br = exists $ch->{prBaseBranch} ? $req_str->($ch->{prBaseBranch}, "prBaseBranch") : "";
+        return (0, "high", "escalate-high-risk", "pr-auto-merge requires non-empty prBaseBranch") unless length($base_br);
+        my $allowed_targets = (defined($session_plain) && ref($session_plain->{allowMergeTargets}) eq "ARRAY")
+          ? $session_plain->{allowMergeTargets} : [];
+        my %allowed_set = map { $_ => 1 } @$allowed_targets;
+        if (!@$allowed_targets) {
+          return (0, "high", "escalate-high-risk", "PR auto-merge is disabled (allowMergeTargets is empty)");
+        }
+        if (!$allowed_set{$base_br}) {
+          my $wl = join(",", @$allowed_targets);
+          return (0, "high", "escalate-high-risk", "PR base branch '\''$base_br'\'' is not in allowMergeTargets ([$wl])");
+        }
+        my $pr_state = exists $ch->{prState} ? $req_str->($ch->{prState}, "prState") : "";
+        return (0, "high", "escalate-high-risk", "PR state must be open (got '\''$pr_state'\'')") unless $pr_state eq "open";
+        return (0, "high", "escalate-high-risk", "draft PR cannot be auto-merged (requires explicit isDraft=false)")
+          unless exists $ch->{isDraft} && !$req_bool->($ch->{isDraft}, "isDraft");
+        return (0, "high", "escalate-high-risk", "PR with merge conflicts cannot be auto-merged (requires explicit hasMergeConflicts=false)")
+          unless exists $ch->{hasMergeConflicts} && !$req_bool->($ch->{hasMergeConflicts}, "hasMergeConflicts");
+        my $head_sha = exists $ch->{expectedHeadSha} ? $req_str->($ch->{expectedHeadSha}, "expectedHeadSha") : "";
+        return (0, "high", "escalate-high-risk", "pr-auto-merge requires exact 40-64 hex expectedHeadSha")
+          unless $head_sha =~ /\A[0-9a-f]{40,64}\z/;
+        my $codex_sha = exists $ch->{codexReviewHeadSha} ? $req_str->($ch->{codexReviewHeadSha}, "codexReviewHeadSha") : "";
+        my $codex_state = exists $ch->{codexReviewState} ? $req_str->($ch->{codexReviewState}, "codexReviewState") : "";
+        my $checks_state = exists $ch->{checksState} ? $req_str->($ch->{checksState}, "checksState") : "";
+        my $unres = exists $ch->{unresolvedThreadsCount} ? $req_uint->($ch->{unresolvedThreadsCount}, "unresolvedThreadsCount") : -1;
+        my $block = exists $ch->{blockingCommentsCount} ? $req_uint->($ch->{blockingCommentsCount}, "blockingCommentsCount") : -1;
+        return (0, "high", "escalate-high-risk", "unresolved review threads ($unres) must be 0 before auto-merge") if $unres != 0;
+        return (0, "high", "escalate-high-risk", "blocking/change-request review comments ($block) must be 0 before auto-merge") if $block != 0;
+        if ($codex_state eq "changes-requested" || $codex_state eq "failed") {
+          return (0, "high", "escalate-high-risk", "GitHub Codex Review reported issues ($codex_state) — escalate instead of merging");
+        }
+        if ($checks_state eq "failing" || $checks_state eq "failed") {
+          return (0, "high", "escalate-high-risk", "required CI checks are failing ($checks_state) — cannot auto-merge");
+        }
+        my $codex_clean = exists $ch->{codexReviewClean} ? $req_bool->($ch->{codexReviewClean}, "codexReviewClean") : 0;
+        my $checks_pass = exists $ch->{requiredChecksPassed} ? $req_bool->($ch->{requiredChecksPassed}, "requiredChecksPassed") : 0;
+        if (!$codex_clean || $codex_sha ne $head_sha) {
+          if ($codex_state eq "pending") {
+            return (0, "pending", "defer-retry", "GitHub Codex Review pending for exact headSha $head_sha — defer to next patrol");
+          }
+          return (0, "high", "escalate-high-risk", "GitHub Codex Review not verified clean on exact expectedHeadSha ($head_sha vs '\''$codex_sha'\'')");
+        }
+        if (!$checks_pass) {
+          if ($checks_state eq "pending") {
+            return (0, "pending", "defer-retry", "required CI checks still pending for $head_sha — defer to next patrol");
+          }
+          return (0, "high", "escalate-high-risk", "required CI checks have not passed (requires requiredChecksPassed=true)");
+        }
+        return (1, "low", "auto-allow", "verified PR open/non-draft/conflict-free on whitelisted base '\''$base_br'\'', exact headSha=$head_sha, Codex Review clean, 0 unresolved threads/comments, required CI passed");
+      }
+
+      if ($cat eq "low-risk-tech-confirm") {
+        my $conf = exists $ch->{riskConfidence} ? $req_str->($ch->{riskConfidence}, "riskConfidence") : "";
+        return (0, "high", "escalate-high-risk", "low-risk-tech-confirm requires riskConfidence=clear-low (uncertain items escalate)")
+          unless $conf eq "clear-low";
+        return (0, "high", "escalate-high-risk", "low-risk-tech-confirm requires explicit affectsUxInteraction=false")
+          unless exists $ch->{affectsUxInteraction} && !$req_bool->($ch->{affectsUxInteraction}, "affectsUxInteraction");
+        return (0, "high", "escalate-high-risk", "low-risk-tech-confirm requires explicit isDestructive=false")
+          unless exists $ch->{isDestructive} && !$req_bool->($ch->{isDestructive}, "isDestructive");
+        return (0, "high", "escalate-high-risk", "low-risk-tech-confirm requires explicit touchesRulesOrAuth=false")
+          unless exists $ch->{touchesRulesOrAuth} && !$req_bool->($ch->{touchesRulesOrAuth}, "touchesRulesOrAuth");
+        return (1, "low", "auto-allow", "verified clear-low technical confirmation with zero business/UX/rule/destructive impact");
+      }
+
+      return (0, "high", "escalate-high-risk", "fail-closed default");
+    };
+
+    my $load_state_plain = sub {
+      my ($f) = @_;
+      my $ast = $read_typed_file->($f, "autonomous state");
+      fail2("autonomous state root must be JSON object") unless $ast->[0] eq "obj";
+      my $p = $ast_to_plain->($ast);
+      fail2("unsupported autonomous schemaVersion") unless defined($p->{schemaVersion}) && $p->{schemaVersion} == 1;
+      return $p;
+    };
+
+    my $md_cell = sub {
+      my ($v) = @_;
+      $v = "" unless defined $v;
+      $v =~ s/\r?\n/ /g;
+      $v =~ s/\|/\\|/g;
+      $v =~ s/^\s+|\s+$//g;
+      return length($v) ? $v : "—";
+    };
+
+    my $fmt_evidence = sub {
+      my ($ev) = @_;
+      return "—" unless defined $ev;
+      if (!ref($ev)) { return $md_cell->($ev); }
+      if (ref($ev) eq "HASH") {
+        my @parts;
+        for my $k (sort keys %$ev) {
+          my $val = $ev->{$k};
+          next unless defined $val;
+          if (ref($val) eq "ARRAY") {
+            next unless @$val;
+            push @parts, "$k=" . join(",", @$val);
+          } elsif (!ref($val) && length("$val")) {
+            push @parts, "$k=$val";
+          }
+        }
+        return @parts ? $md_cell->(join("; ", @parts)) : "—";
+      }
+      return "—";
+    };
+
+    if ($op eq "enable") {
+      my ($st_file, $proj_key, $git_common_raw, $scope_raw, $coord_key, $coord_id_raw, $coord_link_raw, $target_br_raw, $allow_targets_raw, $disable_pr_merge, $interval_ms, $note_raw, $now) = @ARGV;
+      my ($git_common, $scope_lbl, $coord_id, $coord_link, $target_br, $allow_targets_str, $note) = map { $dec_utf8->($_) }
+        ($git_common_raw, $scope_raw, $coord_id_raw, $coord_link_raw, $target_br_raw, $allow_targets_raw, $note_raw);
+      fail2("interval-ms must be an integer >= 60000") unless defined($interval_ms) && $interval_ms =~ /\A[0-9]+\z/ && int($interval_ms) >= 60000;
+
+      my @allow_targets;
+      if (!$disable_pr_merge) {
+        if (length($allow_targets_str)) {
+          my %seen_t;
+          for my $raw_b (split /,/, $allow_targets_str) {
+            my $b = $raw_b; $b =~ s/^\s+|\s+$//g;
+            next unless length($b);
+            fail2("invalid target branch name in --allow-merge-targets: '\''$b'\''") if $b =~ /[\s\x00-\x1f]/;
+            next if $seen_t{$b}++;
+            push @allow_targets, $b;
+          }
+        } elsif (length($target_br)) {
+          push @allow_targets, $target_br;
+        }
+      }
+
+      if (-f $st_file && !-l $st_file) {
+        my $cur = $load_state_plain->($st_file);
+        if ($cur->{enabled}) {
+          my $wl = join(",", @{$cur->{allowMergeTargets} || []});
+          out_line("ALREADY_ACTIVE=1");
+          out_line("ACTIVE=1");
+          out_line("SESSION_ID=" . ($cur->{sessionId} // ""));
+          out_line("PROJECT_KEY=" . ($cur->{projectKey} // $proj_key));
+          out_line("COORD_KEY=" . ($cur->{coordinatorKey} // $coord_key));
+          out_line("ALLOW_MERGE_TARGETS=$wl");
+          out_line("SCHEDULED_TASK_ID=" . ($cur->{schedule}{scheduledTaskId} // ""));
+          out_line("PATROL_INTERVAL_MS=" . ($cur->{schedule}{intervalMs} // 3600000));
+          out_line("STATE_FILE=$st_file");
+          exit 0;
+        }
+      }
+
+      my $ts_compact = $now; $ts_compact =~ s/[-:]//g;
+      my $rnd = sprintf("%08x", int(rand(0xFFFFFFFF)));
+      my $sid = "auto-${ts_compact}-${rnd}";
+      my $state = {
+        schemaVersion       => 1,
+        projectKey          => $proj_key,
+        gitCommonDir        => $git_common,
+        scopeLabel          => $scope_lbl,
+        coordinatorKey      => $coord_key,
+        coordinatorThreadId => $coord_id,
+        coordinatorLink     => $coord_link,
+        targetBranch        => $target_br,
+        allowMergeTargets   => \@allow_targets,
+        enabled             => JSON::PP::true,
+        status              => "active",
+        sessionId           => $sid,
+        enabledAt           => $now,
+        disabledAt          => "",
+        updatedAt           => $now,
+        enableNote          => $note,
+        schedule            => {
+          scheduledTaskId => "",
+          clientRequestId => "autonomous-patrol-$sid",
+          intervalMs      => int($interval_ms),
+          boundAt         => "",
+          nextRunAt       => "",
+          cleanupStatus   => "unset",
+          cleanupAt       => "",
+          cleanupNote     => "",
+        },
+        autoDecisions      => [],
+        pendingDecisions   => [],
+        patrols            => [],
+        finalActiveThreads => [],
+      };
+      $commit_plain_atomically->($st_file, $state);
+      out_line("ALREADY_ACTIVE=0");
+      out_line("ACTIVE=1");
+      out_line("SESSION_ID=$sid");
+      out_line("PROJECT_KEY=$proj_key");
+      out_line("COORD_KEY=$coord_key");
+      out_line("ALLOW_MERGE_TARGETS=" . join(",", @allow_targets));
+      out_line("PATROL_CLIENT_REQUEST_ID=autonomous-patrol-$sid");
+      out_line("PATROL_INTERVAL_MS=" . int($interval_ms));
+      out_line("STATE_FILE=$st_file");
+      exit 0;
+    }
+
+    if ($op eq "bind-schedule") {
+      my ($st_file, $want_sid, $tid_raw, $crid_raw, $interval_ms, $next_run_raw, $now) = @ARGV;
+      my ($tid, $crid, $next_run) = map { $dec_utf8->($_) } ($tid_raw, $crid_raw, $next_run_raw);
+      fail2("autonomous state does not exist ($st_file)") unless -f $st_file;
+      my $cur = $load_state_plain->($st_file);
+      fail2("autonomous mode is not active") unless $cur->{enabled};
+      fail2("sessionId mismatch (stored=" . ($cur->{sessionId} // "") . ", got=$want_sid)")
+        unless ($cur->{sessionId} // "") eq $want_sid;
+      fail2("--scheduled-task-id must be non-empty") unless length($tid);
+      if (length($interval_ms)) {
+        fail2("interval-ms must be >= 60000") unless $interval_ms =~ /\A[0-9]+\z/ && int($interval_ms) >= 60000;
+        $cur->{schedule}{intervalMs} = int($interval_ms);
+      }
+      my $prev = $cur->{schedule}{scheduledTaskId} // "";
+      if (length($prev) && $prev ne $tid) {
+        fail2("session already bound to scheduledTaskId '\''$prev'\'' (refusing silent overwrite with '\''$tid'\'')");
+      }
+      $cur->{schedule}{scheduledTaskId} = $tid;
+      $cur->{schedule}{clientRequestId} = $crid if length($crid);
+      $cur->{schedule}{boundAt} = $now unless length($cur->{schedule}{boundAt} // "");
+      $cur->{schedule}{nextRunAt} = $next_run if length($next_run);
+      $cur->{updatedAt} = $now;
+      $commit_plain_atomically->($st_file, $cur);
+      out_line("SESSION_ID=$want_sid");
+      out_line("SCHEDULED_TASK_ID=$tid");
+      out_line("PATROL_INTERVAL_MS=" . $cur->{schedule}{intervalMs});
+      exit 0;
+    }
+
+    if ($op eq "evaluate-risk") {
+      my ($st_file, $want_sid, $in_file) = @ARGV;
+      my $in_ast = $read_typed_file->($in_file, "evaluate-risk input");
+      if (!-f $st_file) {
+        out_line("ACTIVE=0");
+        out_line("ALLOWED=0");
+        out_line("RISK_LEVEL=manual");
+        out_line("DECISION=manual-required");
+        out_line("REASON=autonomous mode is not active");
+        exit 1;
+      }
+      my $cur = $load_state_plain->($st_file);
+      if (!$cur->{enabled}) {
+        out_line("ACTIVE=0");
+        out_line("ALLOWED=0");
+        out_line("RISK_LEVEL=manual");
+        out_line("DECISION=manual-required");
+        out_line("REASON=autonomous mode is disabled");
+        exit 1;
+      }
+      if (length($want_sid) && ($cur->{sessionId} // "") ne $want_sid) {
+        fail2("sessionId mismatch (stored=" . ($cur->{sessionId} // "") . ", got=$want_sid)");
+      }
+      my ($allowed, $level, $decision, $reason) = $evaluate_risk_ast->($in_ast, $cur);
+      out_line("ACTIVE=1");
+      out_line("SESSION_ID=" . ($cur->{sessionId} // ""));
+      out_line("ALLOWED=$allowed");
+      out_line("RISK_LEVEL=$level");
+      out_line("DECISION=$decision");
+      out_line("REASON=$reason");
+      exit($allowed ? 0 : 1);
+    }
+
+    if ($op eq "record-decision") {
+      my ($st_file, $want_sid, $in_file, $now) = @ARGV;
+      fail2("autonomous mode is not active (no state file)") unless -f $st_file;
+      my $cur = $load_state_plain->($st_file);
+      fail2("autonomous mode is not active (disabled)") unless $cur->{enabled};
+      fail2("sessionId mismatch (stored=" . ($cur->{sessionId} // "") . ", got=$want_sid)")
+        unless ($cur->{sessionId} // "") eq $want_sid;
+
+      my $in_ast = $read_typed_file->($in_file, "decision input");
+      my ($allowed, $level, $decision, $reason) = $evaluate_risk_ast->($in_ast, $cur);
+      fail2("refusing auto-decision ($decision / $level): $reason") unless $allowed;
+
+      my $h = $in_ast->[1];
+      my $cat       = $req_nonempty_str->($h->{category}, "category");
+      my $tid       = $req_nonempty_str->($h->{threadId}, "threadId");
+      my $tlink     = $req_nonempty_str->($h->{threadLink}, "threadLink");
+      my $branch    = $opt_str->($h, "branch", "decision");
+      my $stage     = $opt_str->($h, "stage", "decision");
+      my $summary   = $req_nonempty_str->($h->{summary}, "summary");
+      my $choice    = $req_nonempty_str->($h->{recommendedChoice}, "recommendedChoice");
+      my $rationale = $req_nonempty_str->($h->{rationale}, "rationale");
+      my $dedupe    = $opt_str->($h, "dedupeKey", "decision");
+      fail2("evidence is required for auditable auto-decision") unless exists $h->{evidence};
+      my $ev_plain  = $ast_to_plain->($h->{evidence});
+      if (ref($ev_plain) eq "HASH") {
+        fail2("evidence object must be non-empty") unless keys %$ev_plain;
+      } elsif (!ref($ev_plain)) {
+        fail2("evidence must be non-empty") unless defined($ev_plain) && length("$ev_plain");
+      } else {
+        fail2("evidence must be a JSON object or non-empty string");
+      }
+      if ($cat eq "pr-auto-merge") {
+        fail2("pr-auto-merge requires evidence object with prUrl/prNumber, prBaseBranch, expectedHeadSha, codexReviewBasis, mergeMethod")
+          unless ref($ev_plain) eq "HASH";
+        my $has_pr_id = (defined($ev_plain->{prUrl}) && length("$ev_plain->{prUrl}"))
+          || (defined($ev_plain->{prNumber}) && length("$ev_plain->{prNumber}"));
+        fail2("pr-auto-merge evidence requires prUrl or prNumber") unless $has_pr_id;
+        for my $ek (qw(prBaseBranch expectedHeadSha codexReviewBasis mergeMethod)) {
+          fail2("pr-auto-merge evidence.$ek is required")
+            unless defined($ev_plain->{$ek}) && !ref($ev_plain->{$ek}) && length("$ev_plain->{$ek}");
+        }
+        my $ctx_h = exists($h->{preconditions}) ? $h->{preconditions}[1] : $h;
+        fail2("pr-auto-merge evidence.prBaseBranch must match preconditions.prBaseBranch")
+          unless $ev_plain->{prBaseBranch} eq $ctx_h->{prBaseBranch}[1];
+        fail2("pr-auto-merge evidence.expectedHeadSha must match preconditions.expectedHeadSha")
+          unless $ev_plain->{expectedHeadSha} eq $ctx_h->{expectedHeadSha}[1];
+        my %valid_mm = map { $_ => 1 } qw(merge squash rebase fast-forward);
+        fail2("pr-auto-merge evidence.mergeMethod must be merge|squash|rebase|fast-forward")
+          unless $valid_mm{$ev_plain->{mergeMethod}};
+      }
+
+      my $list = $cur->{autoDecisions} || [];
+      if (length($dedupe)) {
+        for my $ex (@$list) {
+          if (($ex->{threadId} // "") eq $tid && ($ex->{dedupeKey} // "") eq $dedupe) {
+            out_line("DEDUPLICATED=1");
+            out_line("DECISION_ID=$ex->{id}");
+            out_line("AUTO_DECISIONS_COUNT=" . scalar(@$list));
+            exit 0;
+          }
+        }
+      }
+      my $next_num = scalar(@$list) + 1;
+      my $id = sprintf("AD-%03d", $next_num);
+      push @$list, {
+        id                => $id,
+        decidedAt         => $now,
+        threadId          => $tid,
+        threadLink        => $tlink,
+        branch            => $branch,
+        category          => $cat,
+        stage             => $stage,
+        summary           => $summary,
+        recommendedChoice => $choice,
+        rationale         => $rationale,
+        dedupeKey         => $dedupe,
+        evidence          => $ev_plain,
+      };
+      $cur->{autoDecisions} = $list;
+      $cur->{updatedAt} = $now;
+      $commit_plain_atomically->($st_file, $cur);
+      out_line("DEDUPLICATED=0");
+      out_line("DECISION_ID=$id");
+      out_line("AUTO_DECISIONS_COUNT=" . scalar(@$list));
+      exit 0;
+    }
+
+    if ($op eq "queue-pending") {
+      my ($st_file, $want_sid, $in_file, $now) = @ARGV;
+      fail2("autonomous mode is not active (no state file)") unless -f $st_file;
+      my $cur = $load_state_plain->($st_file);
+      fail2("autonomous mode is not active (disabled)") unless $cur->{enabled};
+      fail2("sessionId mismatch (stored=" . ($cur->{sessionId} // "") . ", got=$want_sid)")
+        unless ($cur->{sessionId} // "") eq $want_sid;
+
+      my $in_ast = $read_typed_file->($in_file, "pending decision input");
+      fail2("pending decision input must be a JSON object") unless $in_ast->[0] eq "obj";
+      my $h = $in_ast->[1];
+      my $cat = exists $h->{category} ? $req_nonempty_str->($h->{category}, "category") : "uncertain-risk";
+      $cat = "uncertain-risk" unless $HIGH_RISK_CATS{$cat} || $LOW_RISK_CATS{$cat};
+      my $tid      = $req_nonempty_str->($h->{threadId}, "threadId");
+      my $tlink    = $req_nonempty_str->($h->{threadLink}, "threadLink");
+      my $branch   = $opt_str->($h, "branch", "pending");
+      my $bp       = $req_nonempty_str->($h->{blockingPoint}, "blockingPoint");
+      my $rreason  = $req_nonempty_str->($h->{riskReason}, "riskReason");
+      my $impact   = $req_nonempty_str->($h->{impactAnalysis}, "impactAnalysis");
+      my $opts     = $req_str_arr->($h->{options}, "options");
+      fail2("options must contain at least 1 option") unless @$opts >= 1;
+      my $rec      = $req_nonempty_str->($h->{recommendedOption}, "recommendedOption");
+      my $dedupe   = $opt_str->($h, "dedupeKey", "pending");
+
+      my $list = $cur->{pendingDecisions} || [];
+      if (length($dedupe)) {
+        for my $ex (@$list) {
+          if (($ex->{status} // "pending") eq "pending" && ($ex->{threadId} // "") eq $tid && ($ex->{dedupeKey} // "") eq $dedupe) {
+            $ex->{lastSeenAt} = $now;
+            $cur->{updatedAt} = $now;
+            $commit_plain_atomically->($st_file, $cur);
+            out_line("DEDUPLICATED=1");
+            out_line("PENDING_ID=$ex->{id}");
+            out_line("PENDING_DECISIONS_COUNT=" . scalar(@$list));
+            exit 0;
+          }
+        }
+      }
+      my $next_num = scalar(@$list) + 1;
+      my $id = sprintf("PD-%03d", $next_num);
+      push @$list, {
+        id                => $id,
+        recordedAt        => $now,
+        lastSeenAt        => $now,
+        threadId          => $tid,
+        threadLink        => $tlink,
+        branch            => $branch,
+        category          => $cat,
+        blockingPoint     => $bp,
+        riskReason        => $rreason,
+        impactAnalysis    => $impact,
+        options           => $opts,
+        recommendedOption => $rec,
+        status            => "pending",
+        dedupeKey         => $dedupe,
+      };
+      $cur->{pendingDecisions} = $list;
+      $cur->{updatedAt} = $now;
+      $commit_plain_atomically->($st_file, $cur);
+      out_line("DEDUPLICATED=0");
+      out_line("PENDING_ID=$id");
+      out_line("PENDING_DECISIONS_COUNT=" . scalar(@$list));
+      exit 0;
+    }
+
+    if ($op eq "record-patrol") {
+      my ($st_file, $want_sid, $in_file, $now) = @ARGV;
+      fail2("autonomous mode is not active (no state file)") unless -f $st_file;
+      my $cur = $load_state_plain->($st_file);
+      fail2("autonomous mode is not active (disabled)") unless $cur->{enabled};
+      fail2("sessionId mismatch (stored=" . ($cur->{sessionId} // "") . ", got=$want_sid)")
+        unless ($cur->{sessionId} // "") eq $want_sid;
+
+      my $in_ast = $read_typed_file->($in_file, "patrol input");
+      fail2("patrol input must be a JSON object") unless $in_ast->[0] eq "obj";
+      my $h = $in_ast->[1];
+      my $checked   = exists $h->{threadsChecked}            ? $req_uint->($h->{threadsChecked}, "threadsChecked")                       : 0;
+      my $recovered = exists $h->{forgottenReportsRecovered} ? $req_uint->($h->{forgottenReportsRecovered}, "forgottenReportsRecovered") : 0;
+      my $auto_cnt  = exists $h->{autoDecisionsMade}         ? $req_uint->($h->{autoDecisionsMade}, "autoDecisionsMade")                 : 0;
+      my $pend_cnt  = exists $h->{pendingAdded}              ? $req_uint->($h->{pendingAdded}, "pendingAdded")                           : 0;
+      my $summary   = $req_nonempty_str->($h->{summary}, "summary");
+      my @threads;
+      if (exists $h->{activeThreads}) {
+        fail2("activeThreads must be a JSON array") unless $h->{activeThreads}[0] eq "arr";
+        for my $i (0 .. $#{$h->{activeThreads}[1]}) {
+          my $ta = $h->{activeThreads}[1][$i];
+          fail2("activeThreads[$i] must be an object") unless $ta->[0] eq "obj";
+          my $th = $ta->[1];
+          push @threads, {
+            threadId => $opt_str->($th, "threadId", "activeThreads[$i]"),
+            link     => $opt_str->($th, "link", "activeThreads[$i]"),
+            title    => $opt_str->($th, "title", "activeThreads[$i]"),
+            branch   => $opt_str->($th, "branch", "activeThreads[$i]"),
+            stage    => $opt_str->($th, "stage", "activeThreads[$i]"),
+            status   => $req_nonempty_str->($th->{status}, "activeThreads[$i].status"),
+          };
+        }
+      }
+      my $list = $cur->{patrols} || [];
+      my $seq = scalar(@$list) + 1;
+      push @$list, {
+        seq                       => $seq,
+        at                        => $now,
+        threadsChecked            => $checked,
+        forgottenReportsRecovered => $recovered,
+        autoDecisionsMade         => $auto_cnt,
+        pendingAdded              => $pend_cnt,
+        summary                   => $summary,
+        activeThreads             => \@threads,
+      };
+      $cur->{patrols} = $list;
+      $cur->{updatedAt} = $now;
+      $commit_plain_atomically->($st_file, $cur);
+      out_line("PATROL_SEQ=$seq");
+      out_line("PATROL_COUNT=$seq");
+      exit 0;
+    }
+
+    if ($op eq "disable") {
+      my ($st_file, $archive_dir, $want_sid, $cleanup_st, $cleanup_note_raw, $threads_file, $now) = @ARGV;
+      my $cleanup_note = $dec_utf8->($cleanup_note_raw);
+      if (!-f $st_file) {
+        out_line("IDEMPOTENT_NOOP=1");
+        out_line("ACTIVE=0");
+        out_line("LAST_SESSION_ID=");
+        exit 0;
+      }
+      my $cur = $load_state_plain->($st_file);
+      if (!$cur->{enabled}) {
+        if (length($want_sid) && ($cur->{sessionId} // "") ne $want_sid) {
+          fail2("sessionId mismatch on already-disabled state (stored=" . ($cur->{sessionId} // "") . ", got=$want_sid)");
+        }
+        out_line("IDEMPOTENT_NOOP=1");
+        out_line("ACTIVE=0");
+        out_line("LAST_SESSION_ID=" . ($cur->{sessionId} // ""));
+        out_line("SCHEDULED_TASK_ID=" . ($cur->{schedule}{scheduledTaskId} // ""));
+        out_line("SCHEDULE_CLEANUP_STATUS=" . ($cur->{schedule}{cleanupStatus} // "unset"));
+        exit 0;
+      }
+      if (length($want_sid) && ($cur->{sessionId} // "") ne $want_sid) {
+        fail2("sessionId mismatch (stored=" . ($cur->{sessionId} // "") . ", got=$want_sid)");
+      }
+      my $bound_tid = $cur->{schedule}{scheduledTaskId} // "";
+      my %valid_cs = map { $_ => 1 } qw(deleted not-found failed none);
+      if (length($bound_tid)) {
+        if (!length($cleanup_st) || $cleanup_st eq "none") {
+          fail2("bound scheduledTaskId '\''$bound_tid'\'' must be deleted first via delete_scheduled_task, then pass --schedule-cleanup-status deleted|not-found|failed");
+        }
+        fail2("invalid --schedule-cleanup-status '\''$cleanup_st'\''") unless $valid_cs{$cleanup_st};
+      } else {
+        $cleanup_st = "none" unless length($cleanup_st);
+        fail2("invalid --schedule-cleanup-status '\''$cleanup_st'\''") unless $valid_cs{$cleanup_st};
+      }
+
+      if (length($threads_file) && -s $threads_file) {
+        my $ta = $read_typed_file->($threads_file, "active threads input");
+        fail2("active threads input must be a JSON array") unless $ta->[0] eq "arr";
+        my @ft;
+        for my $i (0 .. $#{$ta->[1]}) {
+          my $item = $ta->[1][$i];
+          fail2("activeThreads[$i] must be a JSON object") unless $item->[0] eq "obj";
+          my $th = $item->[1];
+          push @ft, {
+            threadId => $opt_str->($th, "threadId", "activeThreads[$i]"),
+            link     => $opt_str->($th, "link", "activeThreads[$i]"),
+            title    => $opt_str->($th, "title", "activeThreads[$i]"),
+            branch   => $opt_str->($th, "branch", "activeThreads[$i]"),
+            stage    => $opt_str->($th, "stage", "activeThreads[$i]"),
+            status   => $req_nonempty_str->($th->{status}, "activeThreads[$i].status"),
+          };
+        }
+        $cur->{finalActiveThreads} = \@ft;
+      }
+
+      $cur->{enabled} = JSON::PP::false;
+      $cur->{status} = "disabled";
+      $cur->{disabledAt} = $now;
+      $cur->{updatedAt} = $now;
+      $cur->{schedule}{cleanupStatus} = $cleanup_st;
+      $cur->{schedule}{cleanupAt} = $now;
+      $cur->{schedule}{cleanupNote} = $cleanup_note;
+
+      my $sid = $cur->{sessionId} // "unknown";
+      my $arch_file = "$archive_dir/$sid.json";
+      $commit_plain_atomically->($arch_file, $cur);
+      $commit_plain_atomically->($st_file, $cur);
+
+      out_line("IDEMPOTENT_NOOP=0");
+      out_line("ACTIVE=0");
+      out_line("SESSION_ID=$sid");
+      out_line("SCHEDULED_TASK_ID=$bound_tid");
+      out_line("SCHEDULE_CLEANUP_STATUS=$cleanup_st");
+      out_line("AUTO_DECISIONS_COUNT=" . scalar(@{$cur->{autoDecisions} || []}));
+      out_line("PENDING_DECISIONS_COUNT=" . scalar(@{$cur->{pendingDecisions} || []}));
+      out_line("PATROL_COUNT=" . scalar(@{$cur->{patrols} || []}));
+      out_line("ARCHIVE_FILE=$arch_file");
+      exit 0;
+    }
+
+    if ($op eq "status") {
+      my ($st_file, $proj_key, $coord_key) = @ARGV;
+      if (!-f $st_file) {
+        out_line("ACTIVE=0");
+        out_line("EXISTS=0");
+        out_line("PROJECT_KEY=$proj_key");
+        out_line("COORD_KEY=$coord_key");
+        out_line("SESSION_ID=");
+        out_line("SCHEDULED_TASK_ID=");
+        out_line("AUTO_DECISIONS_COUNT=0");
+        out_line("PENDING_DECISIONS_COUNT=0");
+        out_line("PATROL_COUNT=0");
+        out_line("STATE_FILE=$st_file");
+        exit 0;
+      }
+      my $cur = $load_state_plain->($st_file);
+      out_line("ACTIVE=" . ($cur->{enabled} ? 1 : 0));
+      out_line("EXISTS=1");
+      out_line("STATUS=" . ($cur->{status} // ""));
+      out_line("PROJECT_KEY=" . ($cur->{projectKey} // $proj_key));
+      out_line("COORD_KEY=" . ($cur->{coordinatorKey} // $coord_key));
+      out_line("SESSION_ID=" . ($cur->{sessionId} // ""));
+      out_line("COORDINATOR_THREAD_ID=" . ($cur->{coordinatorThreadId} // ""));
+      out_line("TARGET_BRANCH=" . ($cur->{targetBranch} // ""));
+      out_line("ALLOW_MERGE_TARGETS=" . join(",", @{$cur->{allowMergeTargets} || []}));
+      out_line("ENABLED_AT=" . ($cur->{enabledAt} // ""));
+      out_line("DISABLED_AT=" . ($cur->{disabledAt} // ""));
+      out_line("SCHEDULED_TASK_ID=" . ($cur->{schedule}{scheduledTaskId} // ""));
+      out_line("SCHEDULE_CLEANUP_STATUS=" . ($cur->{schedule}{cleanupStatus} // "unset"));
+      out_line("PATROL_INTERVAL_MS=" . ($cur->{schedule}{intervalMs} // 3600000));
+      out_line("PATROL_COUNT=" . scalar(@{$cur->{patrols} || []}));
+      out_line("AUTO_DECISIONS_COUNT=" . scalar(@{$cur->{autoDecisions} || []}));
+      out_line("PENDING_DECISIONS_COUNT=" . scalar(@{$cur->{pendingDecisions} || []}));
+      out_line("STATE_FILE=$st_file");
+      exit 0;
+    }
+
+    if ($op eq "show") {
+      my ($st_file) = @ARGV;
+      fail2("session state file not found ($st_file)") unless -f $st_file;
+      my $cur = $load_state_plain->($st_file);
+      print STDOUT $J->encode($cur);
+      exit 0;
+    }
+
+    if ($op eq "report") {
+      my ($st_file) = @ARGV;
+      fail2("no autonomous mode session found to report ($st_file)") unless -f $st_file;
+      my $cur = $load_state_plain->($st_file);
+      my $sid = $cur->{sessionId} // "—";
+      my $status_zh = $cur->{enabled} ? "运行中（实时快照）" : "已关闭";
+      my $scope_lbl = $cur->{scopeLabel} // $cur->{projectKey} // "—";
+      my $coord_disp = length($cur->{coordinatorLink} // "") ? $cur->{coordinatorLink} : ($cur->{coordinatorThreadId} || $cur->{coordinatorKey} || "default");
+      my $tbr = $cur->{targetBranch} || "—";
+      my $amt_list = $cur->{allowMergeTargets} || [];
+      my $amt_disp = @$amt_list ? join(", ", map { "`$_`" } @$amt_list) : "（未授权 PR 自动合并）";
+      my $en_at = $cur->{enabledAt} || "—";
+      my $dis_at = $cur->{disabledAt} || "—";
+      my $tid = $cur->{schedule}{scheduledTaskId} || "（未绑定）";
+      my $cst = $cur->{schedule}{cleanupStatus} || "unset";
+      my $cnote = $cur->{schedule}{cleanupNote} || "";
+      my $ads = $cur->{autoDecisions} || [];
+      my $pds = $cur->{pendingDecisions} || [];
+      my $pats = $cur->{patrols} || [];
+
+      out_line("# 自主模式（Autonomous Mode）审计报告");
+      out_line("");
+      out_line("- **会话 ID**：`$sid`（状态：$status_zh）");
+      out_line("- **项目 / 目标分支**：`$scope_lbl` / `$tbr`");
+      out_line("- **允许 PR 自动合并的目标分支白名单**：$amt_disp");
+      out_line("- **统筹会话**：$coord_disp");
+      out_line("- **时间范围**：`$en_at` → `$dis_at`");
+      out_line("");
+
+      out_line("## 清单 A：自主模式期间已替用户决策事项（共 " . scalar(@$ads) . " 项）");
+      out_line("");
+      if (@$ads == 0) {
+        out_line("（无）");
+      } else {
+        out_line("| 编号 | 时间 (UTC) | 线程 | 类别 / 阶段 | 问题摘要 | 采纳的推荐决策与理由 | 可验证凭证 |");
+        out_line("|---|---|---|---|---|---|---|");
+        for my $d (@$ads) {
+          my $cat_st = $md_cell->(($d->{category} // "") . (length($d->{stage} // "") ? " / $d->{stage}" : ""));
+          my $choice_rat = $md_cell->(($d->{recommendedChoice} // "") . " — " . ($d->{rationale} // ""));
+          out_line(sprintf("| %s | %s | %s | %s | %s | %s | %s |",
+            $md_cell->($d->{id}),
+            $md_cell->($d->{decidedAt}),
+            $md_cell->($d->{threadLink} || $d->{threadId}),
+            $cat_st,
+            $md_cell->($d->{summary}),
+            $choice_rat,
+            $fmt_evidence->($d->{evidence}),
+          ));
+        }
+      }
+      out_line("");
+
+      out_line("## 清单 B：搁置待用户统一拍板的高风险 / 业务流程改动事项（共 " . scalar(@$pds) . " 项）");
+      out_line("");
+      if (@$pds == 0) {
+        out_line("（无）");
+      } else {
+        for my $p (@$pds) {
+          my $opts_str = join(" / ", @{$p->{options} || []});
+          out_line("### " . ($p->{id} // "PD") . " · " . ($p->{blockingPoint} // "高风险阻塞") . "（`" . ($p->{category} // "uncertain-risk") . "`）");
+          out_line("- **时间 (UTC)**：`" . ($p->{recordedAt} // "—") . "`（最近巡检确认：`" . ($p->{lastSeenAt} // "—") . "`）");
+          out_line("- **线程**：" . ($p->{threadLink} || $p->{threadId} || "—") . (length($p->{branch} // "") ? "（分支：`$p->{branch}`）" : ""));
+          out_line("- **风险原因**：" . ($p->{riskReason} // "—"));
+          out_line("- **影响分析**：" . ($p->{impactAnalysis} // "—"));
+          out_line("- **当前状态**：`" . ($p->{status} // "pending") . "`（已安全暂停等待用户拍板）");
+          out_line("- **待选方案**：$opts_str");
+          out_line("- **Agent 推荐项**：" . ($p->{recommendedOption} // "—"));
+          out_line("");
+        }
+      }
+
+      out_line("## 巡检与清理回执");
+      out_line("");
+      my $cst_line = "`$cst`";
+      if ($cst eq "failed") {
+        $cst_line .= " ⚠️ **告警：定时任务删除失败，请手动在 T3 Code 删除 `$tid`！**";
+      }
+      $cst_line .= "（$cnote）" if length($cnote);
+      out_line("- **定时巡检任务 ID**：`$tid`");
+      out_line("- **定时任务清理状态**：$cst_line");
+      out_line("- **轮询巡检次数**：`" . scalar(@$pats) . "` 次（间隔 `" . ($cur->{schedule}{intervalMs} // 3600000) . "` ms）");
+      if (@$pats > 0) {
+        my $last = $pats->[-1];
+        out_line("- **最近一次巡检心跳**：第 $last->{seq} 次 @ `" . ($last->{at} // "—") . "` — 检查 $last->{threadsChecked} 个线程，补录漏报 $last->{forgottenReportsRecovered} 个，自动代决 $last->{autoDecisionsMade} 项，入队待拍板 $last->{pendingAdded} 项；摘要：" . ($last->{summary} // "—"));
+      } else {
+        out_line("- **最近一次巡检心跳**：（期间尚未触发定时轮询）");
+      }
+      out_line("");
+
+      my $threads = $cur->{finalActiveThreads} || [];
+      if (@$threads == 0 && @$pats > 0) {
+        $threads = $pats->[-1]{activeThreads} || [];
+      }
+      out_line("### 当前活跃线程状态快照");
+      out_line("");
+      if (@$threads == 0) {
+        out_line("（无记录的活跃线程快照）");
+      } else {
+        out_line("| 线程 | 标题 | 分支 | 阶段 | 状态 |");
+        out_line("|---|---|---|---|---|");
+        for my $t (@$threads) {
+          out_line(sprintf("| %s | %s | %s | %s | %s |",
+            $md_cell->($t->{link} || $t->{threadId}),
+            $md_cell->($t->{title}),
+            $md_cell->($t->{branch}),
+            $md_cell->($t->{stage}),
+            $md_cell->($t->{status}),
+          ));
+        }
+      }
+      exit 0;
+    }
+
+    fail2("unknown internal op '\''$op'\''");
+  ' -- "$@"
+}
+
+# ---------------------------------------------------------------- CLI ----
+
+[ $# -ge 1 ] || die "usage: t3-autonomous-state.sh <path|status|show|enable|bind-schedule|evaluate-risk|record-decision|queue-pending|record-patrol|disable|report> [args...]"
+CMD="$1"; shift
+
+# Parse common + command-specific flags cleanly
+SCOPE_ARG=""
+COORD_ARG=""
+COORD_LINK_ARG=""
+SESS_ARG=""
+TARGET_BRANCH_ARG=""
+ALLOW_MERGE_TARGETS_ARG=""
+DISABLE_PR_MERGE_ARG=0
+INTERVAL_MS_ARG=""
+NOTE_ARG=""
+SCHED_TID_ARG=""
+CRID_ARG=""
+NEXT_RUN_ARG=""
+FILE_ARG=""
+JSON_ARG=""
+CLEANUP_STATUS_ARG=""
+CLEANUP_NOTE_ARG=""
+THREADS_FILE_ARG=""
+THREADS_JSON_ARG=""
+
+# Save original args for lock re-exec
+ORIG_ARGS=("$CMD")
+for _a in "$@"; do
+  ORIG_ARGS+=("$_a")
+done
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --scope)                   [ $# -ge 2 ] || die "--scope requires a value"; SCOPE_ARG="$2"; shift 2 ;;
+    --coordinator)             [ $# -ge 2 ] || die "--coordinator requires a value"; COORD_ARG="$2"; shift 2 ;;
+    --coordinator-link)        [ $# -ge 2 ] || die "--coordinator-link requires a value"; COORD_LINK_ARG="$2"; shift 2 ;;
+    --session)                 [ $# -ge 2 ] || die "--session requires a value"; SESS_ARG="$2"; shift 2 ;;
+    --target-branch)           [ $# -ge 2 ] || die "--target-branch requires a value"; TARGET_BRANCH_ARG="$2"; shift 2 ;;
+    --allow-merge-targets)     [ $# -ge 2 ] || die "--allow-merge-targets requires a value"; ALLOW_MERGE_TARGETS_ARG="$2"; shift 2 ;;
+    --disable-pr-auto-merge)   DISABLE_PR_MERGE_ARG=1; shift ;;
+    --interval-ms)             [ $# -ge 2 ] || die "--interval-ms requires a value"; INTERVAL_MS_ARG="$2"; shift 2 ;;
+    --note)                    [ $# -ge 2 ] || die "--note requires a value"; NOTE_ARG="$2"; shift 2 ;;
+    --scheduled-task-id)       [ $# -ge 2 ] || die "--scheduled-task-id requires a value"; SCHED_TID_ARG="$2"; shift 2 ;;
+    --client-request-id)       [ $# -ge 2 ] || die "--client-request-id requires a value"; CRID_ARG="$2"; shift 2 ;;
+    --next-run-at)             [ $# -ge 2 ] || die "--next-run-at requires a value"; NEXT_RUN_ARG="$2"; shift 2 ;;
+    --file)                    [ $# -ge 2 ] || die "--file requires a value"; FILE_ARG="$2"; shift 2 ;;
+    --json)                    [ $# -ge 2 ] || die "--json requires a value"; JSON_ARG="$2"; shift 2 ;;
+    --schedule-cleanup-status) [ $# -ge 2 ] || die "--schedule-cleanup-status requires a value"; CLEANUP_STATUS_ARG="$2"; shift 2 ;;
+    --schedule-cleanup-note)   [ $# -ge 2 ] || die "--schedule-cleanup-note requires a value"; CLEANUP_NOTE_ARG="$2"; shift 2 ;;
+    --active-threads-file)     [ $# -ge 2 ] || die "--active-threads-file requires a value"; THREADS_FILE_ARG="$2"; shift 2 ;;
+    --active-threads-json)     [ $# -ge 2 ] || die "--active-threads-json requires a value"; THREADS_JSON_ARG="$2"; shift 2 ;;
+    -h|--help)                 sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *)                         die "unknown argument: $1" ;;
+  esac
+done
+
+if [ -n "$SESS_ARG" ]; then
+  validate_session_id_token "$SESS_ARG" || die "invalid --session token: $SESS_ARG"
+fi
+
+resolve_project_context "$SCOPE_ARG"
+
+case "$CMD" in
+  path)
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "read"
+    if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
+      printf 'AMBIGUOUS=1\nACTIVE_SESSIONS=%s\nPROJECT_KEY=%s\n' "$DISCOVERY_ACTIVE_LIST" "$PROJECT_KEY"
+      exit 0
+    fi
+    _ex=0; [ -f "$RESOLVED_STATE_FILE" ] && _ex=1
+    printf 'PROJECT_KEY=%s\nCOORD_KEY=%s\nSTATE_FILE=%s\nLOCK_FILE=%s\nEXISTS=%s\n' \
+      "$PROJECT_KEY" "$RESOLVED_COORD_KEY" "$RESOLVED_STATE_FILE" "$RESOLVED_LOCK_FILE" "$_ex"
+    ;;
+
+  status)
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "read"
+    if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
+      printf 'ACTIVE=0\nAMBIGUOUS=1\nACTIVE_SESSIONS=%s\nPROJECT_KEY=%s\n' "$DISCOVERY_ACTIVE_LIST" "$PROJECT_KEY"
+      exit 0
+    fi
+    _target="$RESOLVED_STATE_FILE"
+    if [ -n "$RESOLVED_ARCHIVE_FILE" ] && [ ! -f "$_target" ]; then
+      _target="$RESOLVED_ARCHIVE_FILE"
+    fi
+    run_auto_perl status "$_target" "$PROJECT_KEY" "$RESOLVED_COORD_KEY"
+    ;;
+
+  show)
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "read"
+    if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
+      die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
+    fi
+    _target="$RESOLVED_STATE_FILE"
+    if [ -n "$RESOLVED_ARCHIVE_FILE" ]; then
+      _target="$RESOLVED_ARCHIVE_FILE"
+    fi
+    run_auto_perl show "$_target"
+    ;;
+
+  report)
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "read"
+    if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
+      die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
+    fi
+    _target="$RESOLVED_STATE_FILE"
+    if [ -n "$RESOLVED_ARCHIVE_FILE" ]; then
+      _target="$RESOLVED_ARCHIVE_FILE"
+    fi
+    run_auto_perl report "$_target"
+    ;;
+
+  evaluate-risk)
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "read"
+    if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
+      printf 'ACTIVE=0\nAMBIGUOUS=1\nALLOWED=0\nRISK_LEVEL=high\nDECISION=manual-required\nREASON=multiple active autonomous sessions (%s) — pass --coordinator or --session\n' "$DISCOVERY_ACTIVE_LIST"
+      exit 1
+    fi
+    _tmp=$(mktemp "${TMPDIR:-/tmp}/t3-auto-eval.XXXXXX") || die "cannot create temp file"
+    trap 'rm -f "$_tmp"' EXIT
+    read_json_input_to_file "$FILE_ARG" "$JSON_ARG" "$_tmp"
+    run_auto_perl evaluate-risk "$RESOLVED_STATE_FILE" "$SESS_ARG" "$_tmp"
+    ;;
+
+  enable)
+    discover_session_target "$COORD_ARG" "" "enable"
+    if [ "${T3_AUTO_LOCK_HELD:-0}" != "1" ]; then
+      with_session_lock "$RESOLVED_LOCK_FILE" "${ORIG_ARGS[@]}"
+    fi
+    _iv="${INTERVAL_MS_ARG:-3600000}"
+    _cid="$COORD_ARG"
+    [ -n "$_cid" ] || _cid="$WORKTREE_COORD_HINT"
+    run_auto_perl enable "$RESOLVED_STATE_FILE" "$PROJECT_KEY" "$GIT_COMMON_DIR" "$SCOPE_LABEL" \
+      "$RESOLVED_COORD_KEY" "$_cid" "$COORD_LINK_ARG" "$TARGET_BRANCH_ARG" \
+      "$ALLOW_MERGE_TARGETS_ARG" "$DISABLE_PR_MERGE_ARG" "$_iv" "$NOTE_ARG" "$(now_utc)"
+    ;;
+
+  bind-schedule)
+    [ -n "$SESS_ARG" ] || die "bind-schedule requires --session ID"
+    [ -n "$SCHED_TID_ARG" ] || die "bind-schedule requires --scheduled-task-id TID"
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "write-existing"
+    if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
+      die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
+    fi
+    [ -f "$RESOLVED_STATE_FILE" ] || die "autonomous mode is not active (no state file)"
+    if [ "${T3_AUTO_LOCK_HELD:-0}" != "1" ]; then
+      with_session_lock "$RESOLVED_LOCK_FILE" "${ORIG_ARGS[@]}"
+    fi
+    run_auto_perl bind-schedule "$RESOLVED_STATE_FILE" "$SESS_ARG" "$SCHED_TID_ARG" "$CRID_ARG" \
+      "$INTERVAL_MS_ARG" "$NEXT_RUN_ARG" "$(now_utc)"
+    ;;
+
+  record-decision)
+    [ -n "$SESS_ARG" ] || die "record-decision requires --session ID"
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "write-existing"
+    if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
+      die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
+    fi
+    [ -f "$RESOLVED_STATE_FILE" ] || die "autonomous mode is not active (no state file)"
+    if [ "${T3_AUTO_LOCK_HELD:-0}" != "1" ]; then
+      with_session_lock "$RESOLVED_LOCK_FILE" "${ORIG_ARGS[@]}"
+    fi
+    _tmp=$(mktemp "${TMPDIR:-/tmp}/t3-auto-dec.XXXXXX") || die "cannot create temp file"
+    trap 'rm -f "$_tmp"' EXIT
+    read_json_input_to_file "$FILE_ARG" "$JSON_ARG" "$_tmp"
+    run_auto_perl record-decision "$RESOLVED_STATE_FILE" "$SESS_ARG" "$_tmp" "$(now_utc)"
+    ;;
+
+  queue-pending)
+    [ -n "$SESS_ARG" ] || die "queue-pending requires --session ID"
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "write-existing"
+    if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
+      die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
+    fi
+    [ -f "$RESOLVED_STATE_FILE" ] || die "autonomous mode is not active (no state file)"
+    if [ "${T3_AUTO_LOCK_HELD:-0}" != "1" ]; then
+      with_session_lock "$RESOLVED_LOCK_FILE" "${ORIG_ARGS[@]}"
+    fi
+    _tmp=$(mktemp "${TMPDIR:-/tmp}/t3-auto-pend.XXXXXX") || die "cannot create temp file"
+    trap 'rm -f "$_tmp"' EXIT
+    read_json_input_to_file "$FILE_ARG" "$JSON_ARG" "$_tmp"
+    run_auto_perl queue-pending "$RESOLVED_STATE_FILE" "$SESS_ARG" "$_tmp" "$(now_utc)"
+    ;;
+
+  record-patrol)
+    [ -n "$SESS_ARG" ] || die "record-patrol requires --session ID"
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "write-existing"
+    if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
+      die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
+    fi
+    [ -f "$RESOLVED_STATE_FILE" ] || die "autonomous mode is not active (no state file)"
+    if [ "${T3_AUTO_LOCK_HELD:-0}" != "1" ]; then
+      with_session_lock "$RESOLVED_LOCK_FILE" "${ORIG_ARGS[@]}"
+    fi
+    _tmp=$(mktemp "${TMPDIR:-/tmp}/t3-auto-pat.XXXXXX") || die "cannot create temp file"
+    trap 'rm -f "$_tmp"' EXIT
+    read_json_input_to_file "$FILE_ARG" "$JSON_ARG" "$_tmp"
+    run_auto_perl record-patrol "$RESOLVED_STATE_FILE" "$SESS_ARG" "$_tmp" "$(now_utc)"
+    ;;
+
+  disable)
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "write-existing"
+    if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
+      die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
+    fi
+    if [ ! -f "$RESOLVED_STATE_FILE" ]; then
+      printf 'IDEMPOTENT_NOOP=1\nACTIVE=0\nLAST_SESSION_ID=\n'
+      exit 0
+    fi
+    if [ "${T3_AUTO_LOCK_HELD:-0}" != "1" ]; then
+      with_session_lock "$RESOLVED_LOCK_FILE" "${ORIG_ARGS[@]}"
+    fi
+    _ttmp=""
+    if [ -n "$THREADS_FILE_ARG" ] || [ -n "$THREADS_JSON_ARG" ]; then
+      _ttmp=$(mktemp "${TMPDIR:-/tmp}/t3-auto-thr.XXXXXX") || die "cannot create temp file"
+      trap 'rm -f "$_ttmp"' EXIT
+      read_json_input_to_file "$THREADS_FILE_ARG" "$THREADS_JSON_ARG" "$_ttmp"
+    fi
+    run_auto_perl disable "$RESOLVED_STATE_FILE" "$ARCHIVE_DIR" "$SESS_ARG" \
+      "$CLEANUP_STATUS_ARG" "$CLEANUP_NOTE_ARG" "$_ttmp" "$(now_utc)"
+    ;;
+
+  *)
+    die "unknown subcommand: $CMD"
+    ;;
+esac

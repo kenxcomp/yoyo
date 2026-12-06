@@ -20,7 +20,7 @@
 #   finish ROUND_DIR [--merged MERGED_JSON] [--dismissed-findings FILE] [--partial-approved REASON] [--ignore-project-config]
 #   ack-rules FP [--base REF] [--ignore-project-config] [NOTE...]
 #   downgrade-p1 P1_APPEAL_FP (--all | --classes C1,C2) [--base REF] [--ignore-project-config] --reason TEXT
-#   accept-risk RISK_FP (--all | --classes C1,C2) [--base REF] [--ignore-project-config] [--scope-boundary TEXT] --reason TEXT
+#   accept-risk RISK_FP (--all | --classes C1,C2) [--base REF] [--ignore-project-config] [--scope-boundary TEXT] [--autonomous-session SESSION_ID] --reason TEXT
 #   mark-converged [--post-rebase] [--base REF] [--round ROUND_DIR] [--ignore-project-config]
 #   verify-final-gate --base REF [--head SHA] [--ignore-project-config]
 #   release-state get | set KEY=VAL... | clear
@@ -3466,7 +3466,7 @@ cmd_accept_risk() {
     ''|-*) die "accept-risk: RISK_FP positional argument is required before flags" ;;
     *) shift ;;
   esac
-  all_flag=0; classes_arg=""; base_arg=""; reason_arg=""; scope_arg=""; scope_passed=0; ign_arg=""
+  all_flag=0; classes_arg=""; base_arg=""; reason_arg=""; scope_arg=""; scope_passed=0; auto_sess_arg=""; auto_sess_passed=0; ign_arg=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --all) all_flag=1; shift ;;
@@ -3474,6 +3474,7 @@ cmd_accept_risk() {
       --base) [ $# -ge 2 ] || die "accept-risk: --base requires a value"; base_arg="$2"; shift 2 ;;
       --reason) [ $# -ge 2 ] || die "accept-risk: --reason requires a value"; reason_arg="$2"; shift 2 ;;
       --scope-boundary) [ $# -ge 2 ] || die "accept-risk: --scope-boundary requires a value"; scope_arg="$2"; scope_passed=1; shift 2 ;;
+      --autonomous-session) [ $# -ge 2 ] || die "accept-risk: --autonomous-session requires a session id"; auto_sess_arg="$2"; auto_sess_passed=1; shift 2 ;;
       --ignore-project-config) ign_arg=1; shift ;;
       --use-project-config) ign_arg=0; shift ;;
       *) die "accept-risk: unknown arg '$1'" ;;
@@ -3492,6 +3493,12 @@ cmd_accept_risk() {
   if [ "$scope_passed" -eq 1 ]; then
     scope_clean=$(printf '%s' "$scope_arg" | tr '\r\n' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
     [ -n "$scope_clean" ] || die "accept-risk: --scope-boundary must be non-empty when provided"
+  fi
+  auto_sess_clean=""
+  if [ "$auto_sess_passed" -eq 1 ]; then
+    auto_sess_clean=$(printf '%s' "$auto_sess_arg" | tr -d '\r\n')
+    perl -e 'exit($ARGV[0] =~ /\A[A-Za-z0-9][A-Za-z0-9._:-]{3,79}\z/ && $ARGV[0] !~ /\.\./ ? 0 : 1)' -- "$auto_sess_clean" \
+      || die "accept-risk: invalid --autonomous-session id '$auto_sess_clean'"
   fi
 
   ar=$(sget active_round_dir)
@@ -3532,8 +3539,11 @@ cmd_accept_risk() {
     la_nfp=$(sget risk_last_accepted_next_fp); la_cs=$(sget risk_last_accepted_clean_streak); la_rfp=$(sget risk_last_accepted_rules_fp)
     la_sb=$(sget risk_last_accepted_scope_boundary)
     [ "$scope_clean" = "$la_sb" ] || die "accept-risk: replay mismatch (--scope-boundary differs from previous call)"
+    la_as=$(sget risk_last_accepted_autonomous_session)
+    [ "$auto_sess_clean" = "$la_as" ] || die "accept-risk: replay mismatch (--autonomous-session differs from previous call)"
     printf 'IDEMPOTENT_REPLAY=1\nACCEPTED_RISK=%s\nREMAINING_RISK_CLASSES=%s\n' "$la_cls" "$la_rem"
     [ -n "$la_sb" ] && printf 'SCOPE_BOUNDARY=%s\n' "$la_sb"
+    [ -n "$la_as" ] && printf 'AUTONOMOUS_SESSION=%s\n' "$la_as"
     [ -n "$la_nfp" ] && printf 'NEXT_RISK_FP=%s\n' "$la_nfp"
     [ -n "$la_rfp" ] && printf 'RULES_FP=%s\n' "$la_rfp"
     [ -n "$la_cs" ] && printf 'CLEAN_STREAK=%s\n' "$la_cs"
@@ -3591,10 +3601,12 @@ cmd_accept_risk() {
   mkdir -p "$tx_dir" || die "cannot create $tx_dir"
   scope_suffix=""
   [ -n "$scope_clean" ] && scope_suffix=" [policy-boundary: $scope_clean]"
+  source_tag="confirmed by user"
+  [ -n "$auto_sess_clean" ] && source_tag="autonomous-mode session $auto_sess_clean"
   {
     cat "$LEDGER" &&
-    printf -- '- note %s @%s: accepted-risk (known risk, confirmed by user; round %s; fp %s; scoped to confirmed instances/trigger/impact): %s — %s%s\n' \
-      "$(now_utc)" "$(git rev-parse --short HEAD)" "$rround" "$fp_arg" "$accepted_csv" "$reason_clean" "$scope_suffix"
+    printf -- '- note %s @%s: accepted-risk (known risk, %s; round %s; fp %s; scoped to confirmed instances/trigger/impact): %s — %s%s\n' \
+      "$(now_utc)" "$(git rev-parse --short HEAD)" "$source_tag" "$rround" "$fp_arg" "$accepted_csv" "$reason_clean" "$scope_suffix"
   } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare accept-risk ledger"; }
 
   if [ -n "$remaining_csv" ]; then
@@ -3609,11 +3621,13 @@ cmd_accept_risk() {
       "risk_last_accepted_remaining=$remaining_csv" "risk_last_accepted_all=$all_flag" \
       "risk_last_accepted_next_action=fix-remaining" "risk_last_accepted_next_fp=$next_rfp" \
       "risk_last_accepted_clean_streak=" "risk_last_accepted_rules_fp=" \
-      "risk_last_accepted_scope_boundary=$scope_clean"
+      "risk_last_accepted_scope_boundary=$scope_clean" \
+      "risk_last_accepted_autonomous_session=$auto_sess_clean"
     commit_tx "$tx_dir" accept-risk
     rm -rf "$tx_dir"
     printf 'ACCEPTED_RISK=%s\nREMAINING_RISK_CLASSES=%s\n' "$accepted_csv" "$remaining_csv"
     [ -n "$scope_clean" ] && printf 'SCOPE_BOUNDARY=%s\n' "$scope_clean"
+    [ -n "$auto_sess_clean" ] && printf 'AUTONOMOUS_SESSION=%s\n' "$auto_sess_clean"
     printf 'NEXT_RISK_FP=%s\nNEXT_ACTION=fix-remaining\n' "$next_rfp"
     return 0
   fi
@@ -3652,6 +3666,7 @@ cmd_accept_risk() {
       "risk_last_accepted_next_action=needs-human" "risk_last_accepted_next_fp=" \
       "risk_last_accepted_clean_streak=" "risk_last_accepted_rules_fp=$rrfp" \
       "risk_last_accepted_scope_boundary=$scope_clean" \
+      "risk_last_accepted_autonomous_session=$auto_sess_clean" \
       "rules_pending_fp=$rrfp" "rules_pending_verdict=needs-human" "rules_pending_round=$rround" \
       "rules_pending_head=$rhead" "rules_pending_base_sha=$rbase" "rules_pending_skip_p3=$rp3" \
       "rules_pending_mode=$eff_mode" "rules_pending_tree_fp=$rtf" "rules_pending_head_moves=$rhm" \
@@ -3660,6 +3675,7 @@ cmd_accept_risk() {
     rm -rf "$tx_dir"
     printf 'ACCEPTED_RISK=%s\nREMAINING_RISK_CLASSES=\n' "$accepted_csv"
     [ -n "$scope_clean" ] && printf 'SCOPE_BOUNDARY=%s\n' "$scope_clean"
+    [ -n "$auto_sess_clean" ] && printf 'AUTONOMOUS_SESSION=%s\n' "$auto_sess_clean"
     printf 'RULES_FP=%s\nNEXT_ACTION=needs-human\n' "$rrfp"
     return 0
   fi
@@ -3699,11 +3715,13 @@ cmd_accept_risk() {
     "risk_last_accepted_remaining=" "risk_last_accepted_all=$all_flag" \
     "risk_last_accepted_next_action=$next_act" "risk_last_accepted_next_fp=" \
     "risk_last_accepted_clean_streak=$new_cs" "risk_last_accepted_rules_fp=" \
-    "risk_last_accepted_scope_boundary=$scope_clean"
+    "risk_last_accepted_scope_boundary=$scope_clean" \
+    "risk_last_accepted_autonomous_session=$auto_sess_clean"
   commit_tx "$tx_dir" accept-risk
   rm -rf "$tx_dir"
   printf 'ACCEPTED_RISK=%s\nREMAINING_RISK_CLASSES=\n' "$accepted_csv"
   [ -n "$scope_clean" ] && printf 'SCOPE_BOUNDARY=%s\n' "$scope_clean"
+  [ -n "$auto_sess_clean" ] && printf 'AUTONOMOUS_SESSION=%s\n' "$auto_sess_clean"
   printf 'CLEAN_STREAK=%s\nNEXT_ACTION=%s\n' "$new_cs" "$next_act"
 }
 

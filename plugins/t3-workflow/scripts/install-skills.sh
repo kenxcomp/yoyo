@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install-skills.sh — install or uninstall t3-workflow's three skills for T3 Code.
+# install-skills.sh — install or uninstall t3-workflow's four skills for T3 Code.
 #
 # Usage:
 #   bash plugins/t3-workflow/scripts/install-skills.sh                  # symlink into ~/.agents/skills/
@@ -15,7 +15,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 PLUGIN_ROOT=$(cd "$HERE/.." && pwd -P)
 SKILLS_SRC="$PLUGIN_ROOT/skills"
-SKILLS="t3-branch-coordinator t3-tdd-adversarial t3-task-cleanup"
+SKILLS="t3-branch-coordinator t3-tdd-adversarial t3-task-cleanup t3-autonomous-mode"
 
 die() { printf 'install-skills: %s\n' "$*" >&2; exit 2; }
 

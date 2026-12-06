@@ -18,7 +18,7 @@ The three T3 Code-native plugins work together as a unified release-branch pipel
 
 | Plugin | Skills | Description |
 |--------|--------|-------------|
-| [t3-workflow](./plugins/t3-workflow) | `t3-branch-coordinator`, `t3-tdd-adversarial`, `t3-task-cleanup` | Release-branch coordinator (interview, dual-model UI mockups, `t3_thread_launch` dispatch), contract-first Red/Blue adversarial TDD, and fail-closed post-merge task cleanup |
+| [t3-workflow](./plugins/t3-workflow) | `t3-branch-coordinator`, `t3-tdd-adversarial`, `t3-task-cleanup`, `t3-autonomous-mode` | Release-branch coordinator (interview, dual-model UI mockups, `t3_thread_launch` dispatch), contract-first Red/Blue adversarial TDD, fail-closed post-merge task cleanup, and opt-in Autonomous / Overnight Mode (1h anti-drop patrol, allowlisted low-risk auto-decisions & whitelisted PR auto-merge, high-risk queueing, Chinese audit report) |
 | [t3-tri-plan](./plugins/t3-tri-plan) | `t3-tri-plan` | Triple-blind multi-model Trellis planning, blind judge synthesis, council design-review convergence, and process-locked Phase 6 activation |
 | [t3-cr-loop](./plugins/t3-cr-loop) | `t3-cr-loop`, `t3-cr-loop-merge`, `t3-cr-loop-pr` | Multi-model code review convergence loop (council on Round 1 & step-back, single reviewer on incremental/confirmation) with stop, local merge, and PR modes |
 

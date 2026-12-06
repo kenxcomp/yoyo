@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+# test-t3-autonomous-state.sh — comprehensive unit & safety regression suite for
+# plugins/t3-workflow/scripts/t3-autonomous-state.sh (v1.4.0).
+#
+# Usage: bash plugins/t3-workflow/scripts/test-t3-autonomous-state.sh   (exit 0 = all pass)
+# Compatible with macOS bash 3.2 (set -u).
+
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+AUTO_STATE="$HERE/t3-autonomous-state.sh"
+WF_STATE="$HERE/t3-workflow-state.sh"
+WF_INSTALL="$HERE/install-skills.sh"
+REPO_ROOT=$(cd "$HERE/../../.." && pwd -P)
+CR_STATE="$REPO_ROOT/plugins/t3-cr-loop/scripts/t3-cr-state.sh"
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/t3-auto-test.XXXXXX") || exit 2
+trap 'rm -rf "$TMP"' EXIT
+export T3_AUTONOMOUS_STATE_DIR="$TMP/autonomous-home"
+
+PASS=0; FAIL=0
+ok()     { PASS=$((PASS + 1)); }
+bad()    { FAIL=$((FAIL + 1)); printf 'FAIL: %s\n' "$*"; }
+expect() { if [ "$2" = "$3" ]; then ok; else bad "$1: expected '$2', got '$3'"; fi; }
+kv()     { sed -n "s/^$1=//p" | head -n 1; }
+
+# Create two independent repos + a linked worktree on repo1
+REPO1="$TMP/repo1"
+WT1="$TMP/repo1-wt1"
+REPO2="$TMP/repo2"
+mkdir -p "$REPO1" "$REPO2"
+(
+  cd "$REPO1" || exit 2
+  git init -q -b main . && git config user.email t@example.invalid && git config user.name T
+  printf 'hello\n' > app.txt && git add app.txt && git commit -qm base
+  git worktree add -q -b feat/task-a "$WT1" main
+) || exit 2
+(
+  cd "$REPO2" || exit 2
+  git init -q -b main . && git config user.email t@example.invalid && git config user.name T
+  printf 'other\n' > app.txt && git add app.txt && git commit -qm base
+) || exit 2
+
+SHA_HEAD="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+SHA_OLD="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+# ==============================================================================
+# 1. Non-autonomous baseline: zero files created, fail-closed manual-required
+# ==============================================================================
+cd "$REPO1" || exit 2
+p0=$(bash "$AUTO_STATE" path)
+expect "pre-enable path reports EXISTS=0" "0" "$(printf '%s\n' "$p0" | kv EXISTS)"
+s0=$(bash "$AUTO_STATE" status)
+expect "pre-enable status reports ACTIVE=0" "0" "$(printf '%s\n' "$s0" | kv ACTIVE)"
+ev0=$(bash "$AUTO_STATE" evaluate-risk --json '{"category":"cr-4r-known-risk","affectsBusinessFlow":false,"p0Count":0,"p1Count":0,"riskAcceptable":true,"rulesPending":false,"affectsUxInteraction":false,"riskFp":"1234567890abcdef"}')
+rc_ev0=$?
+expect "pre-enable evaluate-risk exits 1 manual-required" "1:0:manual-required" "$rc_ev0:$(printf '%s\n' "$ev0" | kv ALLOWED):$(printf '%s\n' "$ev0" | kv DECISION)"
+bash "$AUTO_STATE" record-decision --session "auto-20261206T000000Z-12345678" --json '{"category":"cr-4r-known-risk","affectsBusinessFlow":false,"p0Count":0,"p1Count":0,"riskAcceptable":true,"riskFp":"1234567890abcdef","threadId":"t1","threadLink":"[t1](thread://t1)","summary":"s","recommendedChoice":"c","rationale":"r","evidence":{"riskFp":"1234567890abcdef"}}' >/dev/null 2>&1
+expect "pre-enable record-decision fails closed (exit 2)" "2" "$?"
+[ ! -e "$T3_AUTONOMOUS_STATE_DIR" ] && ok || bad "read-only pre-enable commands created state directory!"
+
+# ==============================================================================
+# 2. Enable, idempotency, git-status cleanliness, cross-worktree & multi-repo isolation
+# ==============================================================================
+en1=$(bash "$AUTO_STATE" enable \
+  --coordinator "coord-alpha" \
+  --coordinator-link "[Coord Alpha](thread://coord-alpha)" \
+  --target-branch "release/2.0" \
+  --interval-ms 3600000 \
+  --note "overnight run")
+expect "enable succeeds with ACTIVE=1, ALREADY_ACTIVE=0, default allowMergeTargets=release/2.0" \
+  "0:1:0:release/2.0" \
+  "$?:$(printf '%s\n' "$en1" | kv ACTIVE):$(printf '%s\n' "$en1" | kv ALREADY_ACTIVE):$(printf '%s\n' "$en1" | kv ALLOW_MERGE_TARGETS)"
+SID1=$(printf '%s\n' "$en1" | kv SESSION_ID)
+SF1=$(printf '%s\n' "$en1" | kv STATE_FILE)
+[ -n "$SID1" ] && [ -f "$SF1" ] && ok || bad "missing SESSION_ID or STATE_FILE after enable"
+
+# Business repo git status & tree-clean MUST stay 100% clean
+porc1=$(git status --porcelain=v1 --untracked-files=all --ignored=traditional --ignore-submodules=none)
+expect "repo1 git status completely clean after enable" "" "$porc1"
+if [ -f "$CR_STATE" ]; then
+  expect "repo1 t3-cr-state tree-clean stays clean" "TREE=clean" "$(cd "$WT1" && bash "$CR_STATE" tree-clean | head -n 1)"
+fi
+
+# Repeat enable is idempotent (same SESSION_ID, ALREADY_ACTIVE=1)
+en1_dup=$(bash "$AUTO_STATE" enable --coordinator "coord-alpha" --target-branch "release/2.0")
+expect "repeat enable is idempotent and preserves SESSION_ID" \
+  "0:1:$SID1" \
+  "$?:$(printf '%s\n' "$en1_dup" | kv ALREADY_ACTIVE):$(printf '%s\n' "$en1_dup" | kv SESSION_ID)"
+
+# Cross-worktree visibility: linked WT1 sees REPO1's active session automatically
+cd "$WT1" || exit 2
+s_wt1=$(bash "$AUTO_STATE" status)
+expect "linked worktree automatically discovers active session" "1:$SID1" "$(printf '%s\n' "$s_wt1" | kv ACTIVE):$(printf '%s\n' "$s_wt1" | kv SESSION_ID)"
+
+# Multi-project isolation: REPO2 remains completely inactive
+cd "$REPO2" || exit 2
+s_r2=$(bash "$AUTO_STATE" status)
+expect "repo2 stays isolated and inactive" "0" "$(printf '%s\n' "$s_r2" | kv ACTIVE)"
+
+# ==============================================================================
+# 3. Schedule task binding & fail-closed cleanup check on disable
+# ==============================================================================
+cd "$REPO1" || exit 2
+bs1=$(bash "$AUTO_STATE" bind-schedule --session "$SID1" --scheduled-task-id "sched-1001" --next-run-at "2026-12-06T22:00:00Z")
+expect "bind-schedule succeeds" "0:sched-1001" "$?:$(printf '%s\n' "$bs1" | kv SCHEDULED_TASK_ID)"
+# Re-binding same id is idempotent; different id fails closed
+bash "$AUTO_STATE" bind-schedule --session "$SID1" --scheduled-task-id "sched-1001" >/dev/null
+expect "bind-schedule same id is idempotent" "0" "$?"
+bash "$AUTO_STATE" bind-schedule --session "$SID1" --scheduled-task-id "sched-9999" >/dev/null 2>&1
+expect "bind-schedule refuses overwriting with different scheduledTaskId" "2" "$?"
+
+# Disable MUST fail closed if scheduledTaskId is bound and no cleanup status is given
+bash "$AUTO_STATE" disable --session "$SID1" >/dev/null 2>&1
+expect "disable fails closed without --schedule-cleanup-status when scheduledTaskId bound" "2" "$?"
+bash "$AUTO_STATE" disable --session "$SID1" --schedule-cleanup-status none >/dev/null 2>&1
+expect "disable fails closed with --schedule-cleanup-status none when scheduledTaskId bound" "2" "$?"
+
+# ==============================================================================
+# 4. Low-risk allowlist evaluation & decision recording (4r, stages, tech-confirm)
+# ==============================================================================
+# 4a. Valid cr-4r-known-risk
+ev_4r_ok=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json '{"category":"cr-4r-known-risk","affectsBusinessFlow":false,"p0Count":0,"p1Count":0,"riskAcceptable":true,"rulesPending":false,"affectsUxInteraction":false,"riskFp":"abcdef0123456789"}')
+expect "cr-4r-known-risk allowed when P0=0 P1=0 RISK_ACCEPTABLE=1 no 4h/5a/business" "0:1:auto-allow" "$?:$(printf '%s\n' "$ev_4r_ok" | kv ALLOWED):$(printf '%s\n' "$ev_4r_ok" | kv DECISION)"
+
+rd_4r=$(bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"cr-4r-known-risk\",\"affectsBusinessFlow\":false,\"p0Count\":0,\"p1Count\":0,\"riskAcceptable\":true,\"rulesPending\":false,\"affectsUxInteraction\":false,\"riskFp\":\"abcdef0123456789\",\"threadId\":\"th-a\",\"threadLink\":\"[Task A](thread://th-a)\",\"branch\":\"feat/task-a\",\"stage\":\"stage3-cr-pr\",\"summary\":\"P2 边界空输入格式化提示\",\"recommendedChoice\":\"accept-risk --all\",\"rationale\":\"P0=0/P1=0，零错写影响，修复 ROI 极低\",\"dedupeKey\":\"4r-abcdef0123456789\",\"evidence\":{\"riskFp\":\"abcdef0123456789\",\"headSha\":\"$SHA_HEAD\",\"classes\":[\"C3\"],\"ledgerPath\":\".git/t3-cr-loop/feat__task-a/ledger.md\"}}")
+expect "record-decision logs AD-001 for cr-4r-known-risk" "0:AD-001:0" "$?:$(printf '%s\n' "$rd_4r" | kv DECISION_ID):$(printf '%s\n' "$rd_4r" | kv DEDUPLICATED)"
+
+# Deduplication on identical dedupeKey
+rd_4r_dup=$(bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"cr-4r-known-risk\",\"affectsBusinessFlow\":false,\"p0Count\":0,\"p1Count\":0,\"riskAcceptable\":true,\"rulesPending\":false,\"affectsUxInteraction\":false,\"riskFp\":\"abcdef0123456789\",\"threadId\":\"th-a\",\"threadLink\":\"[Task A](thread://th-a)\",\"branch\":\"feat/task-a\",\"stage\":\"stage3-cr-pr\",\"summary\":\"P2 边界空输入格式化提示\",\"recommendedChoice\":\"accept-risk --all\",\"rationale\":\"retry\",\"dedupeKey\":\"4r-abcdef0123456789\",\"evidence\":{\"riskFp\":\"abcdef0123456789\"}}")
+expect "record-decision deduplicates identical dedupeKey" "0:1:AD-001" "$?:$(printf '%s\n' "$rd_4r_dup" | kv DEDUPLICATED):$(printf '%s\n' "$rd_4r_dup" | kv DECISION_ID)"
+
+# 4b. Stage 1->2 & Stage 2->3 advancement
+rd_s12=$(bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"stage-advance-1-to-2\",\"affectsBusinessFlow\":false,\"stageReady\":true,\"implementationAuthorized\":true,\"threadId\":\"th-b\",\"threadLink\":\"[Task B](thread://th-b)\",\"branch\":\"feat/task-b\",\"stage\":\"stage1-planning\",\"summary\":\"Stage 1 规划落盘就绪，推进 Stage 2\",\"recommendedChoice\":\"发送 Stage 2 freshContext 卡\",\"rationale\":\"implementationAuthorized=true 且 READY=1\",\"evidence\":{\"planCommitSha\":\"$SHA_HEAD\",\"readyFlag\":\"READY=1\"}}")
+expect "stage-advance-1-to-2 allowed & recorded as AD-002" "0:AD-002" "$?:$(printf '%s\n' "$rd_s12" | kv DECISION_ID)"
+
+rd_s23=$(bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"stage-advance-2-to-3\",\"affectsBusinessFlow\":false,\"stageReady\":true,\"calibrationStatus\":\"passed-with-notes\",\"threadId\":\"th-b\",\"threadLink\":\"[Task B](thread://th-b)\",\"branch\":\"feat/task-b\",\"stage\":\"stage2-calibrated\",\"summary\":\"Plan 校准通过，推进 Stage 3 CR\",\"recommendedChoice\":\"发送 Stage 3 freshContext 卡\",\"rationale\":\"calibrationStatus=passed-with-notes 且 READY=1\",\"evidence\":{\"implementedSha\":\"$SHA_HEAD\",\"calibrationStatus\":\"passed-with-notes\"}}")
+expect "stage-advance-2-to-3 allowed & recorded as AD-003" "0:AD-003" "$?:$(printf '%s\n' "$rd_s23" | kv DECISION_ID)"
+
+# 4c. low-risk-tech-confirm
+ev_tc=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json '{"category":"low-risk-tech-confirm","affectsBusinessFlow":false,"affectsUxInteraction":false,"isDestructive":false,"touchesRulesOrAuth":false,"riskConfidence":"clear-low"}')
+expect "low-risk-tech-confirm allowed when clear-low" "0:1" "$?:$(printf '%s\n' "$ev_tc" | kv ALLOWED)"
+ev_tc_unc=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json '{"category":"low-risk-tech-confirm","affectsBusinessFlow":false,"affectsUxInteraction":false,"isDestructive":false,"touchesRulesOrAuth":false,"riskConfidence":"uncertain"}')
+expect "low-risk-tech-confirm rejects uncertain confidence fail-closed" "1:0:escalate-high-risk" "$?:$(printf '%s\n' "$ev_tc_unc" | kv ALLOWED):$(printf '%s\n' "$ev_tc_unc" | kv DECISION)"
+
+# ==============================================================================
+# 5. PR Auto-Merge allowlist & exact-SHA Codex Review + CI fail-closed gates
+# ==============================================================================
+# 5a. Valid whitelisted PR (base=release/2.0, exact headSha == codexReviewHeadSha, clean, CI passed)
+ev_pr_ok=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}")
+expect "pr-auto-merge allowed for whitelisted target + clean Codex Review on exact SHA + CI pass" \
+  "0:1:auto-allow" "$?:$(printf '%s\n' "$ev_pr_ok" | kv ALLOWED):$(printf '%s\n' "$ev_pr_ok" | kv DECISION)"
+
+rd_pr=$(bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true,\"threadId\":\"th-a\",\"threadLink\":\"[Task A](thread://th-a)\",\"branch\":\"feat/task-a\",\"stage\":\"stage3-cr-pr\",\"summary\":\"PR #42 Codex Review 无问题且 CI 全绿，自动合入 release/2.0\",\"recommendedChoice\":\"pull_request_merge (squash)\",\"rationale\":\"精确 headSha 通过 GitHub Codex Review 与全部 required CI\",\"evidence\":{\"prUrl\":\"https://github.com/org/repo/pull/42\",\"prNumber\":\"42\",\"prBaseBranch\":\"release/2.0\",\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewBasis\":\"GitHub Codex Review clean on $SHA_HEAD, 0 unresolved threads, 0 blocking comments\",\"mergeMethod\":\"squash\"}}")
+expect "pr-auto-merge recorded as AD-004" "0:AD-004" "$?:$(printf '%s\n' "$rd_pr" | kv DECISION_ID)"
+
+# 5b. Non-whitelisted target branch (main) MUST fail closed!
+ev_pr_badbase=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"main\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}")
+expect "pr-auto-merge rejects non-whitelisted base branch 'main'" "1:0:escalate-high-risk" "$?:$(printf '%s\n' "$ev_pr_badbase" | kv ALLOWED):$(printf '%s\n' "$ev_pr_badbase" | kv DECISION)"
+
+# 5c. Stale Codex Review SHA (codexReviewHeadSha != expectedHeadSha) MUST fail closed!
+ev_pr_stalesha=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_OLD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}")
+expect "pr-auto-merge rejects stale Codex Review SHA" "1:0:escalate-high-risk" "$?:$(printf '%s\n' "$ev_pr_stalesha" | kv ALLOWED):$(printf '%s\n' "$ev_pr_stalesha" | kv DECISION)"
+
+# 5d. Pending Codex Review & Pending CI return defer-retry (ALLOWED=0, exit 1) AND record-decision fails closed (exit 2)
+ev_pr_pend_codex=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"\",\"codexReviewClean\":false,\"codexReviewState\":\"pending\",\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}")
+expect "pr-auto-merge defers when Codex Review is pending" "1:0:defer-retry" "$?:$(printf '%s\n' "$ev_pr_pend_codex" | kv ALLOWED):$(printf '%s\n' "$ev_pr_pend_codex" | kv DECISION)"
+
+ev_pr_pend_ci=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":false,\"checksState\":\"pending\"}")
+expect "pr-auto-merge defers when CI checks are pending" "1:0:defer-retry" "$?:$(printf '%s\n' "$ev_pr_pend_ci" | kv ALLOWED):$(printf '%s\n' "$ev_pr_pend_ci" | kv DECISION)"
+
+# 5e. Draft, conflicts, unresolved threads, blocking comments, changes-requested, failing CI, evidence mismatch -> all fail closed!
+for bad_pr in \
+  "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":true,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}" \
+  "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":true,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}" \
+  "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":1,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}" \
+  "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":false,\"codexReviewState\":\"changes-requested\",\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":1,\"requiredChecksPassed\":true}" \
+  "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":false,\"checksState\":\"failing\"}" \
+  "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"isProductionRelease\":true,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}"
+do
+  out_bpr=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json "$bad_pr")
+  expect "pr-auto-merge rejects unsafe PR state fail-closed" "1:0:escalate-high-risk" "$?:$(printf '%s\n' "$out_bpr" | kv ALLOWED):$(printf '%s\n' "$out_bpr" | kv DECISION)"
+done
+
+# Evidence SHA mismatch in record-decision for pr-auto-merge fails closed
+bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true,\"threadId\":\"th-a\",\"threadLink\":\"[Task A](thread://th-a)\",\"summary\":\"s\",\"recommendedChoice\":\"merge\",\"rationale\":\"r\",\"evidence\":{\"prUrl\":\"https://github.com/org/repo/pull/43\",\"prBaseBranch\":\"release/2.0\",\"expectedHeadSha\":\"$SHA_OLD\",\"codexReviewBasis\":\"clean\",\"mergeMethod\":\"squash\"}}" >/dev/null 2>&1
+expect "pr-auto-merge rejects evidence.expectedHeadSha mismatch" "2" "$?"
+
+# ==============================================================================
+# 6. High-risk red-lines & fail-closed rejections (NEVER auto-decided)
+# ==============================================================================
+for red_json in \
+  '{"category":"cr-4r-known-risk","affectsBusinessFlow":false,"p0Count":1,"p1Count":0,"riskAcceptable":true,"riskFp":"abcdef0123456789"}' \
+  '{"category":"cr-4r-known-risk","affectsBusinessFlow":false,"p0Count":0,"p1Count":1,"riskAcceptable":true,"riskFp":"abcdef0123456789"}' \
+  '{"category":"cr-4r-known-risk","affectsBusinessFlow":false,"p0Count":0,"p1Count":0,"riskAcceptable":true,"rulesPending":true,"riskFp":"abcdef0123456789"}' \
+  '{"category":"cr-4r-known-risk","affectsBusinessFlow":true,"p0Count":0,"p1Count":0,"riskAcceptable":true,"riskFp":"abcdef0123456789"}' \
+  '{"category":"cr-4r-known-risk","p0Count":0,"p1Count":0,"riskAcceptable":true,"riskFp":"abcdef0123456789"}' \
+  '{"category":"stage-advance-1-to-2","affectsBusinessFlow":false,"stageReady":true,"implementationAuthorized":false}' \
+  '{"category":"stage-advance-2-to-3","affectsBusinessFlow":false,"stageReady":true,"calibrationStatus":"blocked-replan-required"}' \
+  '{"category":"p0-defect","affectsBusinessFlow":false}' \
+  '{"category":"p1-dispute-or-downgrade","affectsBusinessFlow":false}' \
+  '{"category":"rule-file-edit-4h","affectsBusinessFlow":false}' \
+  '{"category":"cr-circuit-breaker-4c","affectsBusinessFlow":false}' \
+  '{"category":"ux-interaction-5a","affectsBusinessFlow":false}' \
+  '{"category":"business-flow-change","affectsBusinessFlow":true}' \
+  '{"category":"plan-replan-required","affectsBusinessFlow":false}' \
+  '{"category":"step-back-cross-contract","affectsBusinessFlow":false}' \
+  '{"category":"ui-design-signoff","affectsBusinessFlow":false}' \
+  '{"category":"destructive-git-or-push","affectsBusinessFlow":false}' \
+  '{"category":"production-release","affectsBusinessFlow":false}' \
+  '{"category":"uncertain-risk","affectsBusinessFlow":false}' \
+  '{"category":"unknown-random-category","affectsBusinessFlow":false}'
+do
+  out_red=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json "$red_json")
+  expect "red-line/high-risk payload rejected fail-closed" "1:0:escalate-high-risk" "$?:$(printf '%s\n' "$out_red" | kv ALLOWED):$(printf '%s\n' "$out_red" | kv DECISION)"
+done
+
+# record-decision MUST also reject red-line payload with exit 2
+bash "$AUTO_STATE" record-decision --session "$SID1" --json '{"category":"rule-file-edit-4h","affectsBusinessFlow":false,"threadId":"th-c","threadLink":"[Task C](thread://th-c)","summary":"s","recommendedChoice":"c","rationale":"r","evidence":"e"}' >/dev/null 2>&1
+expect "record-decision fails closed on 4h rule edit" "2" "$?"
+
+# ==============================================================================
+# 7. High-risk pending-decisions queueing + deduplication + patrol heartbeat
+# ==============================================================================
+qp1=$(bash "$AUTO_STATE" queue-pending --session "$SID1" --json '{"category":"ux-interaction-5a","threadId":"th-c","threadLink":"[Task C](thread://th-c)","branch":"feat/task-c","blockingPoint":"t3-cr-loop Step 5a 交互逻辑门禁","riskReason":"修复涉及弹窗关闭快捷键与默认主按钮行为变更","impactAnalysis":"影响用户键盘快捷键习惯及现有弹窗交互流程","options":["A: 保持现有快捷键不变仅补文案","B: 调整默认主按钮并更新快捷键","C: 跳过此项"],"recommendedOption":"A: 保持现有快捷键不变仅补文案","dedupeKey":"5a-modal-shortcut"}')
+expect "queue-pending adds PD-001" "0:PD-001:0" "$?:$(printf '%s\n' "$qp1" | kv PENDING_ID):$(printf '%s\n' "$qp1" | kv DEDUPLICATED)"
+
+qp1_dup=$(bash "$AUTO_STATE" queue-pending --session "$SID1" --json '{"category":"ux-interaction-5a","threadId":"th-c","threadLink":"[Task C](thread://th-c)","branch":"feat/task-c","blockingPoint":"t3-cr-loop Step 5a 交互逻辑门禁","riskReason":"重复巡检","impactAnalysis":"同上","options":["A","B"],"recommendedOption":"A","dedupeKey":"5a-modal-shortcut"}')
+expect "queue-pending deduplicates open item by threadId+dedupeKey" "0:PD-001:1:1" "$?:$(printf '%s\n' "$qp1_dup" | kv PENDING_ID):$(printf '%s\n' "$qp1_dup" | kv DEDUPLICATED):$(printf '%s\n' "$qp1_dup" | kv PENDING_DECISIONS_COUNT)"
+
+pat1=$(bash "$AUTO_STATE" record-patrol --session "$SID1" --json '{"threadsChecked":3,"forgottenReportsRecovered":1,"autoDecisionsMade":2,"pendingAdded":1,"summary":"巡检完成：补录 Task A 汇报、自动合入 PR #42、暂存 Task C 5a 交互变更待拍板","activeThreads":[{"threadId":"th-a","link":"[Task A](thread://th-a)","title":"Task A","branch":"feat/task-a","stage":"completed","status":"merged"},{"threadId":"th-c","link":"[Task C](thread://th-c)","title":"Task C","branch":"feat/task-c","stage":"stage3-cr-pr","status":"paused-pending-user"}]}')
+expect "record-patrol logs seq=1" "0:1:1" "$?:$(printf '%s\n' "$pat1" | kv PATROL_SEQ):$(printf '%s\n' "$pat1" | kv PATROL_COUNT)"
+
+# ==============================================================================
+# 8. Multi-coordinator isolation + ambiguity fail-closed + worktree hint resolution
+# ==============================================================================
+en2=$(bash "$AUTO_STATE" enable \
+  --coordinator "coord-beta" \
+  --target-branch "release/2.1" \
+  --disable-pr-auto-merge)
+SID2=$(printf '%s\n' "$en2" | kv SESSION_ID)
+expect "second coordinator enables independently with empty allowMergeTargets" \
+  "0:1:" "$?:$(printf '%s\n' "$en2" | kv ACTIVE):$(printf '%s\n' "$en2" | kv ALLOW_MERGE_TARGETS)"
+
+# With --disable-pr-auto-merge, even PR targeting release/2.1 is rejected fail-closed!
+ev_pr_dis=$(bash "$AUTO_STATE" evaluate-risk --session "$SID2" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.1\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}")
+expect "disable-pr-auto-merge blocks all PR auto-merges fail-closed" "1:0:escalate-high-risk" "$?:$(printf '%s\n' "$ev_pr_dis" | kv ALLOWED):$(printf '%s\n' "$ev_pr_dis" | kv DECISION)"
+
+# Ambiguous status without --coordinator or --session fails closed when 2 coordinators active!
+amb_st=$(bash "$AUTO_STATE" status)
+expect "ambiguous multi-coordinator status fails closed with ACTIVE=0 AMBIGUOUS=1" \
+  "0:1" "$(printf '%s\n' "$amb_st" | kv ACTIVE):$(printf '%s\n' "$amb_st" | kv AMBIGUOUS)"
+
+# Worktree with t3-workflow-state.json coordinatorThreadId disambiguates automatically!
+cd "$WT1" || exit 2
+printf '%s\n' '{"stage":"stage1-planning","taskMeta":{"coordinatorThreadId":"coord-alpha"}}' | bash "$WF_STATE" init >/dev/null
+expect "wt1 workflow state initialized with coordinatorThreadId=coord-alpha" "0" "$?"
+wt1_disamb=$(bash "$AUTO_STATE" status)
+expect "wt1 auto-disambiguates to coord-alpha via t3-workflow-state.json" \
+  "1:$SID1" "$(printf '%s\n' "$wt1_disamb" | kv ACTIVE):$(printf '%s\n' "$wt1_disamb" | kv SESSION_ID)"
+
+# Disable coord-beta cleanly (no scheduled task bound -> cleanupStatus=none allowed)
+cd "$REPO1" || exit 2
+dis2=$(bash "$AUTO_STATE" disable --session "$SID2")
+expect "disable coord-beta without bound schedule succeeds cleanly" "0:0:none" "$?:$(printf '%s\n' "$dis2" | kv ACTIVE):$(printf '%s\n' "$dis2" | kv SCHEDULE_CLEANUP_STATUS)"
+
+# ==============================================================================
+# 9. Concurrent flock atomicity test (8 parallel writers -> zero lost writes)
+# ==============================================================================
+pids=""
+for i in 1 2 3 4; do
+  bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"low-risk-tech-confirm\",\"affectsBusinessFlow\":false,\"affectsUxInteraction\":false,\"isDestructive\":false,\"touchesRulesOrAuth\":false,\"riskConfidence\":\"clear-low\",\"threadId\":\"th-conc-$i\",\"threadLink\":\"[Conc $i](thread://th-conc-$i)\",\"summary\":\"concurrent decision $i\",\"recommendedChoice\":\"opt-$i\",\"rationale\":\"safe\",\"evidence\":{\"seq\":\"$i\"}}" >/dev/null &
+  pids="$pids $!"
+  bash "$AUTO_STATE" queue-pending --session "$SID1" --json "{\"category\":\"business-flow-change\",\"threadId\":\"th-pend-$i\",\"threadLink\":\"[Pend $i](thread://th-pend-$i)\",\"blockingPoint\":\"bp-$i\",\"riskReason\":\"biz-$i\",\"impactAnalysis\":\"imp-$i\",\"options\":[\"A\",\"B\"],\"recommendedOption\":\"A\"}" >/dev/null &
+  pids="$pids $!"
+done
+conc_ok=1
+for p in $pids; do
+  wait "$p" || conc_ok=0
+done
+expect "all 8 concurrent flock writers exited 0" "1" "$conc_ok"
+st_conc=$(bash "$AUTO_STATE" status --session "$SID1")
+# Previously 4 autoDecisions + 4 new = 8; previously 1 pendingDecision + 4 new = 5
+expect "flock preserved all concurrent autoDecisions (8) and pendingDecisions (5)" \
+  "8:5" "$(printf '%s\n' "$st_conc" | kv AUTO_DECISIONS_COUNT):$(printf '%s\n' "$st_conc" | kv PENDING_DECISIONS_COUNT)"
+
+# ==============================================================================
+# 10. Clean disable + structured Chinese audit report + idempotency + fresh re-enable
+# ==============================================================================
+dis1=$(bash "$AUTO_STATE" disable \
+  --session "$SID1" \
+  --schedule-cleanup-status deleted \
+  --schedule-cleanup-note "deleted via delete_scheduled_task" \
+  --active-threads-json '[{"threadId":"th-a","link":"[Task A](thread://th-a)","title":"Task A","branch":"feat/task-a","stage":"completed","status":"PR #42 merged"},{"threadId":"th-c","link":"[Task C](thread://th-c)","title":"Task C","branch":"feat/task-c","stage":"stage3-cr-pr","status":"paused-pending-user"}]')
+expect "disable with verified schedule cleanup succeeds" \
+  "0:0:deleted:8:5:1" \
+  "$?:$(printf '%s\n' "$dis1" | kv ACTIVE):$(printf '%s\n' "$dis1" | kv SCHEDULE_CLEANUP_STATUS):$(printf '%s\n' "$dis1" | kv AUTO_DECISIONS_COUNT):$(printf '%s\n' "$dis1" | kv PENDING_DECISIONS_COUNT):$(printf '%s\n' "$dis1" | kv PATROL_COUNT)"
+ARCH1=$(printf '%s\n' "$dis1" | kv ARCHIVE_FILE)
+[ -f "$ARCH1" ] && ok || bad "archive snapshot not written on disable"
+
+# Repeat disable is idempotent
+dis1_dup=$(bash "$AUTO_STATE" disable --session "$SID1")
+expect "repeat disable is idempotent (IDEMPOTENT_NOOP=1)" "0:1:0" "$?:$(printf '%s\n' "$dis1_dup" | kv IDEMPOTENT_NOOP):$(printf '%s\n' "$dis1_dup" | kv ACTIVE)"
+
+# Post-disable fail-closed check
+bash "$AUTO_STATE" record-decision --session "$SID1" --json '{"category":"low-risk-tech-confirm","affectsBusinessFlow":false,"affectsUxInteraction":false,"isDestructive":false,"touchesRulesOrAuth":false,"riskConfidence":"clear-low","threadId":"t","threadLink":"l","summary":"s","recommendedChoice":"c","rationale":"r","evidence":"e"}' >/dev/null 2>&1
+expect "record-decision rejected after disable" "2" "$?"
+
+# Structured Chinese closure report verification
+rep1=$(bash "$AUTO_STATE" report --session "$SID1")
+expect "report exits 0" "0" "$?"
+printf '%s\n' "$rep1" | grep -q '清单 A：自主模式期间已替用户决策事项（共 8 项）' && ok || bad "report missing Checklist A count"
+printf '%s\n' "$rep1" | grep -q '清单 B：搁置待用户统一拍板的高风险 / 业务流程改动事项（共 5 项）' && ok || bad "report missing Checklist B count"
+printf '%s\n' "$rep1" | grep -q '巡检与清理回执' && ok || bad "report missing Patrol & Cleanup Receipt section"
+printf '%s\n' "$rep1" | grep -q 'sched-1001' && printf '%s\n' "$rep1" | grep -q '`deleted`' && ok || bad "report missing deleted scheduledTaskId receipt"
+printf '%s\n' "$rep1" | grep -q 'https://github.com/org/repo/pull/42' && printf '%s\n' "$rep1" | grep -q "$SHA_HEAD" && printf '%s\n' "$rep1" | grep -q 'squash' && ok || bad "report missing PR auto-merge evidence"
+printf '%s\n' "$rep1" | grep -q 'abcdef0123456789' && ok || bad "report missing 4r riskFp evidence"
+printf '%s\n' "$rep1" | grep -q 'Step 5a 交互逻辑门禁' && ok || bad "report missing Checklist B blockingPoint"
+printf '%s\n' "$rep1" | grep -q 'PR #42 merged' && ok || bad "report missing active threads snapshot"
+
+# Re-enabling starts a brand new session with clean ledgers and multi-branch --allow-merge-targets
+en3=$(bash "$AUTO_STATE" enable --coordinator "coord-alpha" --target-branch "release/3.0" --allow-merge-targets "release/3.0,staging")
+SID3=$(printf '%s\n' "$en3" | kv SESSION_ID)
+[ "$SID3" != "$SID1" ] && ok || bad "re-enable reused closed sessionId!"
+expect "re-enable supports multi-branch --allow-merge-targets" "release/3.0,staging" "$(printf '%s\n' "$en3" | kv ALLOW_MERGE_TARGETS)"
+ev_stg=$(bash "$AUTO_STATE" evaluate-risk --session "$SID3" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"staging\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}")
+expect "multi-branch allowMergeTargets allows staging" "0:1" "$?:$(printf '%s\n' "$ev_stg" | kv ALLOWED)"
+
+# Failed schedule cleanup still disables autonomous mode AND prints warning in report
+bash "$AUTO_STATE" bind-schedule --session "$SID3" --scheduled-task-id "sched-3003" >/dev/null
+dis3=$(bash "$AUTO_STATE" disable --session "$SID3" --schedule-cleanup-status failed --schedule-cleanup-note "timeout")
+expect "disable with cleanup=failed still disables mode" "0:0:failed" "$?:$(printf '%s\n' "$dis3" | kv ACTIVE):$(printf '%s\n' "$dis3" | kv SCHEDULE_CLEANUP_STATUS)"
+rep3=$(bash "$AUTO_STATE" report --session "$SID3")
+printf '%s\n' "$rep3" | grep -q '定时任务删除失败' && printf '%s\n' "$rep3" | grep -q 'sched-3003' && ok || bad "report missing failed schedule cleanup warning"
+
+# ==============================================================================
+# 11. Symlink refusal safety check
+# ==============================================================================
+SYM_IN="$TMP/sym-input.json"
+printf '{}\n' > "$TMP/real-input.json"
+ln -s "$TMP/real-input.json" "$SYM_IN"
+bash "$AUTO_STATE" evaluate-risk --file "$SYM_IN" >/dev/null 2>&1
+expect "refuses symlink --file input" "2" "$?"
+
+printf '%s passed, %s failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

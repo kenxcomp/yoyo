@@ -2022,5 +2022,53 @@ expect "t3-cr-loop dispatch rejects approval-required" "2" "$?"
 bash "$CR_DISP" --provider codex --model gpt-6.2-sol --role reviewer --task "x" --dry-run >/dev/null 2>&1
 expect "t3-cr-loop dispatch rejects role=reviewer" "2" "$?"
 
+# Section 13: v1.4.2 accept-risk --autonomous-session audit marker, replay parity, and human-only red-lines
+AUTO_CR_REPO="$TMP/auto-cr-repo"
+mkdir -p "$AUTO_CR_REPO"
+(
+  cd "$AUTO_CR_REPO" || exit 2
+  git init -q -b main . && git config user.email t@example.invalid && git config user.name t
+  printf 'a\n' > app.txt && git add app.txt && git commit -qm base
+  git switch -qc feat/auto-4r
+  printf 'b\n' >> app.txt && git commit -qam feat1
+  bash "$ST" init >/dev/null || exit 10
+
+  F_P2_A="$TMP/p2-auto.json"
+  cat > "$F_P2_A" <<'EOF'
+{"summary":"One low-ROI P2 edge case.","verdict":"findings","findings":[{"severity":"P2","reopens":"","title":"Tiny edge formatting","location":"app.txt:2","pattern":"edge","still_wrong":"","instances":["app.txt:2"],"fix":"trim","prevent":"none"}],"step_back":[],"out_of_scope":[]}
+EOF
+  po_a=$(bash "$ST" prepare --purpose initial-full --mode full --base main --slots s1 --owner "$OWNER") || exit 11
+  RDA=$(printf '%s\n' "$po_a" | kv ROUND_DIR)
+  bash "$ST" claim-slot "$RDA" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null || exit 12
+  bash "$ST" record-dispatch "$RDA" --slot s1 --attempt 1 --owner "$OWNER" --task-id ta1 --child-thread-id cta1 >/dev/null || exit 13
+  bash "$ST" record-result "$RDA" --slot s1 --attempt 1 --owner "$OWNER" --task-id ta1 --input "$F_P2_A" >/dev/null || exit 14
+  fin_a=$(bash "$ST" finish "$RDA") || exit 15
+  RFP_A=$(printf '%s\n' "$fin_a" | kv RISK_FP)
+  [ -n "$RFP_A" ] || exit 16
+
+  # Malformed --autonomous-session fails closed (path traversal / whitespace / short)
+  if bash "$ST" accept-risk "$RFP_A" --all --base main --autonomous-session "../evil" --reason "bad" >/dev/null 2>&1; then exit 17; fi
+  if bash "$ST" accept-risk "$RFP_A" --all --base main --autonomous-session "ab" --reason "bad" >/dev/null 2>&1; then exit 18; fi
+
+  # Valid --autonomous-session succeeds, prints AUTONOMOUS_SESSION=, records audit marker in ledger
+  ar_out=$(bash "$ST" accept-risk "$RFP_A" --all --base main --autonomous-session "auto-20261206T120000Z-deadbeef" --reason "low-ROI P2 edge case") || exit 19
+  [ "$(printf '%s\n' "$ar_out" | kv AUTONOMOUS_SESSION)" = "auto-20261206T120000Z-deadbeef" ] || exit 20
+  [ "$(printf '%s\n' "$ar_out" | kv NEXT_ACTION)" = "converged" ] || exit 21
+  LEDGER_A=$(bash "$ST" paths | kv LEDGER)
+  grep -q 'autonomous-mode session auto-20261206T120000Z-deadbeef' "$LEDGER_A" || exit 22
+
+  # Idempotent replay matches identical --autonomous-session and rejects mismatched or omitted one
+  rep_ok=$(bash "$ST" accept-risk "$RFP_A" --all --base main --autonomous-session "auto-20261206T120000Z-deadbeef" --reason "low-ROI P2 edge case") || exit 23
+  [ "$(printf '%s\n' "$rep_ok" | kv IDEMPOTENT_REPLAY)" = "1" ] || exit 24
+  [ "$(printf '%s\n' "$rep_ok" | kv AUTONOMOUS_SESSION)" = "auto-20261206T120000Z-deadbeef" ] || exit 25
+  if bash "$ST" accept-risk "$RFP_A" --all --base main --autonomous-session "auto-20261206T120000Z-other111" --reason "mismatch" >/dev/null 2>&1; then exit 26; fi
+  if bash "$ST" accept-risk "$RFP_A" --all --base main --reason "omitted" >/dev/null 2>&1; then exit 27; fi
+
+  # downgrade-p1 and ack-rules MUST NEVER accept --autonomous-session
+  if bash "$ST" downgrade-p1 "0123456789abcdef" --all --base main --autonomous-session "auto-20261206T120000Z-deadbeef" --reason "forbid" >/dev/null 2>&1; then exit 28; fi
+  if bash "$ST" ack-rules "0123456789abcdef" --base main --autonomous-session "auto-20261206T120000Z-deadbeef" >/dev/null 2>&1; then exit 29; fi
+)
+expect "section 13 v1.4.2 accept-risk --autonomous-session ledger audit, replay parity, and human-only downgrade-p1/ack-rules" "0" "$?"
+
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
