@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # t3-cr-state.sh — configuration, branch state machine, active-round CAS coordinator,
-# and findings ledger for the t3-cr-loop T3 Code plugin (v1.4.0).
+# and findings ledger for the t3-cr-loop T3 Code plugin (v1.4.2).
 #
 # Subcommands:
 #   config-path
@@ -40,7 +40,7 @@
 
 set -u
 
-SELF_VERSION="1.4.0"
+SELF_VERSION="1.4.2"
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 RULES="$HERE/review-rules.sh"
 PARSER="$HERE/parse-review.pl"
@@ -3131,7 +3131,7 @@ cmd_finish() {
     "risk_last_accepted_base_sha=" "risk_last_accepted_skip_p3=" "risk_last_accepted_tree_fp=" \
     "risk_last_accepted_head_moves=" "risk_last_accepted_classes=" "risk_last_accepted_remaining=" \
     "risk_last_accepted_all=" "risk_last_accepted_next_action=" "risk_last_accepted_next_fp=" \
-    "risk_last_accepted_clean_streak=" "risk_last_accepted_rules_fp=" "risk_last_accepted_scope_boundary=" \
+    "risk_last_accepted_clean_streak=" "risk_last_accepted_rules_fp=" "risk_last_accepted_scope_boundary=" "risk_last_accepted_autonomous_session=" \
     "p1_appeal_pending_fp=$p1a_fp" \
     "p1_appeal_pending_round=$p1a_round" \
     "p1_appeal_pending_head=$p1a_head" \
@@ -3445,7 +3445,7 @@ cmd_downgrade_p1() {
     "risk_last_accepted_base_sha=" "risk_last_accepted_skip_p3=" "risk_last_accepted_tree_fp=" \
     "risk_last_accepted_head_moves=" "risk_last_accepted_classes=" "risk_last_accepted_remaining=" \
     "risk_last_accepted_all=" "risk_last_accepted_next_action=" "risk_last_accepted_next_fp=" \
-    "risk_last_accepted_clean_streak=" "risk_last_accepted_rules_fp=" "risk_last_accepted_scope_boundary=" \
+    "risk_last_accepted_clean_streak=" "risk_last_accepted_rules_fp=" "risk_last_accepted_scope_boundary=" "risk_last_accepted_autonomous_session=" \
     "p1_appeal_last_fp=$fp_arg" "p1_appeal_last_round=$pround" \
     "p1_appeal_last_head=$phead" "p1_appeal_last_base_sha=$pbase" \
     "p1_appeal_last_skip_p3=$pp3" "p1_appeal_last_tree_fp=$ptf" \
