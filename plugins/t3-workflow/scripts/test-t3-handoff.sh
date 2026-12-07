@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# test-t3-handoff.sh — comprehensive unit & safety regression suite for
+# plugins/t3-workflow/scripts/t3-handoff.sh (t3-workflow v1.6.0).
+#
+# Usage: bash plugins/t3-workflow/scripts/test-t3-handoff.sh   (exit 0 = all pass)
+# Compatible with macOS bash 3.2 (set -u).
+
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+HANDOFF="$HERE/t3-handoff.sh"
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/t3-handoff-test.XXXXXX") || exit 2
+trap 'rm -rf "$TMP"' EXIT
+
+PASS=0; FAIL=0
+ok()     { PASS=$((PASS + 1)); }
+bad()    { FAIL=$((FAIL + 1)); printf 'FAIL: %s\n' "$*"; }
+expect() { if [ "$2" = "$3" ]; then ok; else bad "$1: expected '$2', got '$3'"; fi; }
+kv()     { sed -n "s/^$1=//p" | head -n 1; }
+
+# Isolated fake git repo + scratch artifacts + mock t3 binary
+REPO="$TMP/business-repo"
+mkdir -p "$REPO"
+(
+  cd "$REPO" || exit 2
+  git init -q -b main . && git config user.email t@example.invalid && git config user.name T
+  printf 'app\n' > app.swift && git add app.swift && git commit -qm base
+) || exit 2
+
+ART_SRC="$TMP/claude-out"
+mkdir -p "$ART_SRC/sub"
+printf '<!doctype html><h1>Final Mockup</h1>\n' > "$ART_SRC/design.html"
+printf '<!doctype html><h1>Second Mockup</h1>\n' > "$ART_SRC/sub/design.html"
+printf '# Spec\n- Keep single source of truth\n' > "$ART_SRC/spec.md"
+printf 'Confirmed design summary with "quotes" & 中文内容\n' > "$ART_SRC/summary.md"
+
+HANDOFF_ROOT="$TMP/t3-scratch/handoffs"
+export T3_HANDOFF_ROOT="$HANDOFF_ROOT"
+
+MOCK_LOG="$TMP/mock-t3.log"
+MOCK_PAYLOAD="$TMP/mock-t3-stdin.txt"
+MOCK_THREADS="$TMP/mock-threads.json"
+MOCK_FAIL_LIST="$TMP/mock-fail-list"
+MOCK_T3="$TMP/mock-t3"
+
+cat > "$MOCK_T3" <<EOF
+#!/usr/bin/env bash
+set -u
+printf 'CALL:%s\n' "\$*" >> "$MOCK_LOG"
+case "\${1:-}" in
+  status)
+    [ -f "$MOCK_FAIL_LIST" ] && exit 1
+    printf 'T3 Connect on\n'
+    exit 0
+    ;;
+  app)
+    printf 'APP_OPENED:%s\n' "\$*" >> "$MOCK_LOG"
+    exit 0
+    ;;
+  thread)
+    shift
+    sub="\${1:-}"; shift || true
+    case "\$sub" in
+      list)
+        if [ -f "$MOCK_FAIL_LIST" ]; then
+          printf 'connection refused\n' >&2
+          exit 1
+        fi
+        cat "$MOCK_THREADS"
+        exit 0
+        ;;
+      start)
+        # Ensure --wait is NEVER passed
+        for a in "\$@"; do
+          if [ "\$a" = "--wait" ]; then
+            printf 'FORBIDDEN --wait\n' >&2
+            exit 99
+          fi
+        done
+        cat > "$MOCK_PAYLOAD"
+        printf '{"threadId":"th-new-9001","link":"https://app.t3.codes/threads/env1/th-new-9001"}\n'
+        exit 0
+        ;;
+      send)
+        for a in "\$@"; do
+          if [ "\$a" = "--wait" ]; then
+            printf 'FORBIDDEN --wait\n' >&2
+            exit 99
+          fi
+        done
+        cat > "$MOCK_PAYLOAD"
+        printf '{"threadId":"%s","link":"https://app.t3.codes/threads/env1/sent"}\n' "\${2:-th-sent}"
+        exit 0
+        ;;
+    esac
+    ;;
+esac
+printf 'unexpected mock args: %s\n' "\$*" >&2
+exit 2
+EOF
+chmod +x "$MOCK_T3"
+export T3_BIN="$MOCK_T3"
+
+cat > "$MOCK_THREADS" <<'EOF'
+[
+  {"threadId":"coord-160","title":"创建 1.6.0 功能分支","link":"https://app.t3.codes/threads/env1/coord-160","status":"idle","settled":false,"relationshipToParent":null},
+  {"threadId":"mcp:launch:task-160","title":"1.6.0 任务卡：想法页重构","link":"https://app.t3.codes/threads/env1/task-160","status":"running","settled":false,"relationshipToParent":null},
+  {"threadId":"coord-152-old","title":"1.5.2 已关闭统筹","link":"https://app.t3.codes/threads/env1/coord-152-old","status":"completed","settled":true,"relationshipToParent":null},
+  {"threadId":"coord-152-fork","title":"1.5.2 分支与想法页分块编辑","link":"https://app.t3.codes/threads/env1/coord-152-fork","status":"completed","settled":false,"relationshipToParent":"fork"},
+  {"threadId":"coord-amb-1","title":"release/2.0 主分支统筹 A","link":"https://app.t3.codes/threads/env1/coord-amb-1","status":"idle","settled":false,"relationshipToParent":null},
+  {"threadId":"coord-amb-2","title":"release/2.0 主分支统筹 B","link":"https://app.t3.codes/threads/env1/coord-amb-2","status":"running","settled":false,"relationshipToParent":null}
+]
+EOF
+
+# ==============================================================================
+# 1. Probe & list-coordinators filtering (ignores settled & mcp:launch:*)
+# ==============================================================================
+p_ok=$(bash "$HANDOFF" probe --project "$REPO" --target-branch "release/1.6.0")
+expect "probe succeeds and matches single 1.6.0 coordinator (ignoring mcp:launch:*)" \
+  "0:1:1:coord-160" \
+  "$?:$(printf '%s\n' "$p_ok" | kv REACHABLE):$(printf '%s\n' "$p_ok" | kv MATCH_COUNT):$(printf '%s\n' "$p_ok" | kv MATCH_THREAD_ID)"
+
+lc_152=$(bash "$HANDOFF" list-coordinators --project "$REPO" --target-branch "release/1.5.2")
+expect "list-coordinators matches forked active coordinator and ignores settled thread" \
+  "0:1:coord-152-fork" \
+  "$?:$(printf '%s\n' "$lc_152" | kv MATCH_COUNT):$(printf '%s\n' "$lc_152" | kv MATCH_THREAD_ID)"
+
+# Server unreachable fails closed with exit 2
+touch "$MOCK_FAIL_LIST"
+bash "$HANDOFF" probe --project "$REPO" >/dev/null 2>&1
+expect "probe fails closed when T3 server is unreachable" "2" "$?"
+rm -f "$MOCK_FAIL_LIST"
+
+# ==============================================================================
+# 2. Package outside git repo + duplicate filename dedupe + refuse inside git repo
+# ==============================================================================
+bash "$HANDOFF" package --slug "bad" --out-root "$REPO/scratch" --copy-file "$ART_SRC/design.html" >/dev/null 2>&1
+expect "package refuses writing handoff bundle inside a Git working tree" "2" "$?"
+
+pkg_out=$(bash "$HANDOFF" package --slug "idea-editor v2!" --copy-file "$ART_SRC/design.html" --copy-file "$ART_SRC/sub/design.html" --copy-file "$ART_SRC/spec.md" --summary-file "$ART_SRC/summary.md")
+expect "package succeeds with 3 deduplicated artifacts" "0:3" "$?:$(printf '%s\n' "$pkg_out" | kv ARTIFACT_COUNT)"
+PKG_DIR=$(printf '%s\n' "$pkg_out" | kv HANDOFF_DIR)
+PKG_MAN=$(printf '%s\n' "$pkg_out" | kv MANIFEST_FILE)
+[ -d "$PKG_DIR" ] && [ -f "$PKG_MAN" ] && [ -f "$PKG_DIR/artifacts/design.html" ] && [ -f "$PKG_DIR/artifacts/design-2.html" ] && [ -f "$PKG_DIR/HANDOFF-BRIEF.md" ] && ok || bad "package files or manifest missing"
+perl -MJSON::PP -e 'open my $fh,"<",$ARGV[0] or die; local $/; my $j=JSON::PP->new->utf8->decode(<$fh>); die unless @{$j->{artifacts}}==3;' -- "$PKG_MAN"
+expect "MANIFEST.json is valid JSON with 3 artifacts" "0" "$?"
+
+# ==============================================================================
+# 3. Dispatch auto-routing: single matching coordinator -> t3 thread send (stdin -)
+# ==============================================================================
+: > "$MOCK_LOG"
+: > "$MOCK_PAYLOAD"
+d_send=$(bash "$HANDOFF" dispatch \
+  --project "$REPO" \
+  --target-branch "release/1.6.0" \
+  --source "Claude Desktop (Code)" \
+  --ui-sign-off completed \
+  --slug "idea-ui" \
+  --copy-artifact "$ART_SRC/design.html" \
+  --copy-artifact "$ART_SRC/spec.md" \
+  --summary-file "$ART_SRC/summary.md" \
+  --decisions "卡片圆角 16pt，顶部保留单栏切换" \
+  --non-goals "本期不改同步协议")
+expect "dispatch auto-routes to existing 1.6.0 coordinator in send mode" \
+  "0:send:0:coord-160:completed:2" \
+  "$?:$(printf '%s\n' "$d_send" | kv MODE):$(printf '%s\n' "$d_send" | kv DRY_RUN):$(printf '%s\n' "$d_send" | kv THREAD_ID):$(printf '%s\n' "$d_send" | kv UI_SIGN_OFF):$(printf '%s\n' "$d_send" | kv ARTIFACTS_COUNT)"
+grep -q 'CALL:thread send --json coord-160 -' "$MOCK_LOG" && ok || bad "expected exact stdin send call"
+grep -q 'UI_SIGN_OFF.*completed' "$MOCK_PAYLOAD" && grep -q '跳过 Step 2a 双模型 UI 出图' "$MOCK_PAYLOAD" && grep -q 'design.html' "$MOCK_PAYLOAD" && grep -q '本期不改同步协议' "$MOCK_PAYLOAD" && ok || bad "send payload missing required handoff fields"
+grep -q '^\$t3-branch-coordinator$' "$MOCK_PAYLOAD" && bad "send mode should not prepend duplicate \$t3-branch-coordinator trigger" || ok
+
+# Business repo git status MUST remain 100% clean!
+expect "business repo git status stays clean after dispatch --copy-artifact" "" "$(git -C "$REPO" status --porcelain=v1 --untracked-files=all)"
+
+# ==============================================================================
+# 4. Dispatch ambiguity fail-closed when >1 active coordinator matches branch
+# ==============================================================================
+bash "$HANDOFF" dispatch --project "$REPO" --target-branch "release/2.0" --summary "test" >/dev/null 2>&1
+expect "dispatch fails closed on ambiguous active coordinators (>1 match)" "2" "$?"
+
+# Explicit --thread-id resolves ambiguity cleanly
+: > "$MOCK_LOG"
+d_expl=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "release/2.0" --thread-id "coord-amb-2" --summary "explicit target")
+expect "dispatch with explicit --thread-id routes to specified thread" "0:send:coord-amb-2" "$?:$(printf '%s\n' "$d_expl" | kv MODE):$(printf '%s\n' "$d_expl" | kv THREAD_ID)"
+
+# ==============================================================================
+# 5. Dispatch new branch / --new-thread -> t3 thread start + default model + --open-app
+# ==============================================================================
+: > "$MOCK_LOG"
+: > "$MOCK_PAYLOAD"
+d_start=$(bash "$HANDOFF" dispatch \
+  --project "$REPO" \
+  --target-branch "release/1.7.0" \
+  --title "1.7.0 日历卡片改版" \
+  --ui-sign-off completed \
+  --artifact "$PKG_DIR/artifacts/design.html" \
+  --summary "新建 1.7.0 主统筹线程" \
+  --worktree "origin/main" \
+  --branch "release/1.7.0" \
+  --open-app)
+expect "dispatch starts new top-level coordinator thread and opens app" \
+  "0:start:0:th-new-9001:https://app.t3.codes/threads/env1/th-new-9001:1:1" \
+  "$?:$(printf '%s\n' "$d_start" | kv MODE):$(printf '%s\n' "$d_start" | kv DRY_RUN):$(printf '%s\n' "$d_start" | kv THREAD_ID):$(printf '%s\n' "$d_start" | kv THREAD_LINK):$(printf '%s\n' "$d_start" | kv ARTIFACTS_COUNT):$(printf '%s\n' "$d_start" | kv APP_OPENED)"
+grep -q -- '--provider antigravity --model gemini-4-neon --option thought_level=high --worktree origin/main --branch release/1.7.0 --json' "$MOCK_LOG" && ok || bad "start command missing expected provider/model/option/worktree flags"
+grep -q 'APP_OPENED:' "$MOCK_LOG" && ok || bad "--open-app did not invoke t3 app"
+head -n 1 "$MOCK_PAYLOAD" | grep -q '^\$t3-branch-coordinator$' && ok || bad "start payload must begin with \$t3-branch-coordinator"
+
+# Custom provider/model does not inject thought_level=high unless passed
+: > "$MOCK_LOG"
+d_custom=$(bash "$HANDOFF" dispatch --project "$REPO" --new-thread --provider claudeAgent --model claude-opus-5-5 --option effort=high --summary "custom model")
+expect "dispatch supports custom provider/model/option" "0:start" "$?:$(printf '%s\n' "$d_custom" | kv MODE)"
+grep -q -- '--provider claudeAgent --model claude-opus-5-5 --option effort=high' "$MOCK_LOG" && ok || bad "custom provider/model options not forwarded"
+grep -q 'thought_level=high' "$MOCK_LOG" && bad "default thought_level leaked into custom provider call" || ok
+
+# ==============================================================================
+# 6. Dry-run preview (zero writes to t3 thread start/send)
+# ==============================================================================
+: > "$MOCK_LOG"
+d_dry=$(bash "$HANDOFF" dispatch --project "$REPO" --new-thread --ui-sign-off completed --artifact "$ART_SRC/design.html" --summary "dry run check" --dry-run)
+expect "dry-run exits 0 with DRY_RUN=1 and MODE=start" "0:1:start" "$?:$(printf '%s\n' "$d_dry" | kv DRY_RUN):$(printf '%s\n' "$d_dry" | kv MODE)"
+printf '%s\n' "$d_dry" | grep -q 'PAYLOAD BEGIN' && printf '%s\n' "$d_dry" | grep -q 'UI_SIGN_OFF.*completed' && ok || bad "dry-run missing payload preview"
+[ ! -s "$MOCK_LOG" ] && ok || bad "dry-run unexpectedly invoked mock t3 CLI!"
+
+# ==============================================================================
+# 7. Fail-closed validation checks
+# ==============================================================================
+bash "$HANDOFF" dispatch --project "$REPO" --wait --summary "x" >/dev/null 2>&1
+expect "refuses --wait flag fail-closed" "2" "$?"
+bash "$HANDOFF" dispatch --project "$REPO" --thread-id "t1" --new-thread --summary "x" >/dev/null 2>&1
+expect "refuses combining --thread-id and --new-thread" "2" "$?"
+bash "$HANDOFF" dispatch --project "$REPO" --ui-sign-off bogus --summary "x" >/dev/null 2>&1
+expect "refuses invalid --ui-sign-off value" "2" "$?"
+bash "$HANDOFF" dispatch --project "$REPO" --artifact "$TMP/does-not-exist.html" --summary "x" >/dev/null 2>&1
+expect "refuses missing --artifact file" "2" "$?"
+bash "$HANDOFF" dispatch --summary "missing project" >/dev/null 2>&1
+expect "refuses missing --project" "2" "$?"
+T3_BIN="$TMP/missing-t3" bash "$HANDOFF" probe >/dev/null 2>&1
+expect "fails closed when T3_BIN is missing" "2" "$?"
+
+printf '%s passed, %s failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

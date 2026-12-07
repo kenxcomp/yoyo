@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# install-skills.sh — install or uninstall t3-workflow's four skills for T3 Code.
+# install-skills.sh — install or uninstall t3-workflow's five skills for T3 Code / Claude.
 #
 # Usage:
 #   bash plugins/t3-workflow/scripts/install-skills.sh                  # symlink into ~/.agents/skills/
+#   bash plugins/t3-workflow/scripts/install-skills.sh --claude         # symlink into ~/.claude/skills/
 #   bash plugins/t3-workflow/scripts/install-skills.sh --project <repo> # symlink into <repo>/.agents/skills/
 #   bash plugins/t3-workflow/scripts/install-skills.sh --target <dir>   # symlink into custom skills dir
 #   bash plugins/t3-workflow/scripts/install-skills.sh --check          # verify installation
@@ -15,7 +16,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 PLUGIN_ROOT=$(cd "$HERE/.." && pwd -P)
 SKILLS_SRC="$PLUGIN_ROOT/skills"
-SKILLS="t3-branch-coordinator t3-tdd-adversarial t3-task-cleanup t3-autonomous-mode"
+SKILLS="t3-branch-coordinator t3-tdd-adversarial t3-task-cleanup t3-autonomous-mode t3-handoff"
 
 die() { printf 'install-skills: %s\n' "$*" >&2; exit 2; }
 
@@ -51,6 +52,10 @@ while [ $# -gt 0 ]; do
       case "$2" in /*) _proj_p="$2" ;; *) _proj_p="./$2" ;; esac
       TARGET_DIR="$(cd -- "$_proj_p" && pwd -P)/.agents/skills" || die "invalid --project path: $2"
       shift 2
+      ;;
+    --claude)
+      TARGET_DIR="$HOME/.claude/skills"
+      shift
       ;;
     --target)
       [ $# -ge 2 ] && [ -n "${2:-}" ] || die "--target requires a directory path"

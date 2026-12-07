@@ -9,6 +9,8 @@ Read the relevant section of this file **ONLY** when:
 
 ## Section A — Step 2a Dual-Model UI Design Gate (UI Modifications Only)
 
+> **External Pre-Approved Handoff Bypass (`UI_SIGN_OFF=completed`)**: when the incoming message is a `/t3-handoff` payload (or explicit user handoff) with **`UI_SIGN_OFF=completed`** and absolute path(s) to externally finalized UI design files (HTML/Markdown/images), **first read and verify those files exist and are readable** — if valid, summarize the key visual/interaction constraints, **skip Steps 1–3 below (do NOT launch dual-model designers)**, proceed directly to Step 2 risk routing & Step 3 task-card launch, and pass the verified absolute paths verbatim into B1 (`## 任务目标`) and B2 (`UI=`). If any referenced file is missing/unreadable or `UI_SIGN_OFF != completed`, fall through to Steps 1–4 normally.
+
 1. Assign a unique `clientRequestId` per slot and launch 2 parallel read-only delegates via `delegate_task` (`role: "design"`, `isolation: "shared"`, `mode: "async"`; **omit `runtimeMode`** — NEVER pass `approval-required`; under ACP fallback ALWAYS invoke `bash "$WORKFLOW_DISPATCH" --provider ... --model ... --options-json ... --role design --isolation shared --mode async --client-request-id ... --task-file ...`):
    - **Designer A (Neon 4)**: `antigravity / gemini-4-neon` (`thought_level: "high"`).
    - **Designer B (Opus 5.5)**: `claudeAgent / claude-opus-5-5` (`effort: "high"`).
