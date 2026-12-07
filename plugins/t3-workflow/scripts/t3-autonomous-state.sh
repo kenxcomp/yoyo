@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # t3-autonomous-state.sh — deterministic state machine, full-autonomous decision
 # gate (with objective PR readiness checks), decision/pending ledger with mandatory
-# availableOptions recording, patrol heartbeat logger, and Chinese closure reporter
-# for T3 Code Autonomous / Overnight Mode (t3-workflow v1.5.0).
+# availableOptions recording, patrol heartbeat logger, and file-based Chinese closure
+# reporter for T3 Code Autonomous / Overnight Mode (t3-workflow v1.5.1).
 #
 # Stores state OUTSIDE the working tree (never pollutes git status or tree-clean):
 #   ${T3_AUTONOMOUS_STATE_DIR:-$HOME/.config/t3-workflow/autonomous}/<project-key>/sessions/<coord-key>.json
@@ -23,7 +23,7 @@
 #   disable [--session ID] [--schedule-cleanup-status deleted|not-found|failed|none]
 #          [--schedule-cleanup-note TEXT] [--active-threads-json STR | --active-threads-file FILE]
 #          [--scope KEY] [--coordinator ID]
-#   report [--session ID] [--scope KEY] [--coordinator ID]
+#   report [--session ID] [--output FILE | --stdout] [--scope KEY] [--coordinator ID]
 #
 # Exit codes:
 #   0 = success (or evaluate-risk ALLOWED=1)
@@ -34,7 +34,7 @@
 
 set -u
 
-SELF_VERSION="1.5.0"
+SELF_VERSION="1.5.1"
 die() { printf 't3-autonomous-state: %s\n' "$*" >&2; exit 2; }
 now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
@@ -132,6 +132,7 @@ resolve_project_context() {
   PROJECT_DIR="$BASE_DIR/$PROJECT_KEY"
   SESSIONS_DIR="$PROJECT_DIR/sessions"
   ARCHIVE_DIR="$PROJECT_DIR/archive"
+  REPORTS_DIR="$PROJECT_DIR/reports"
 }
 
 # Read-only discovery of target session file given optional coordinator & session id.
@@ -432,12 +433,11 @@ run_auto_perl() {
       return $parse_typed_json->(defined $raw ? $raw : "", $label);
     };
 
-    my $commit_plain_atomically = sub {
-      my ($dst, $plain) = @_;
+    my $write_bytes_atomically = sub {
+      my ($dst, $bytes) = @_;
       fail2("refusing symlink/directory target $dst") if -l $dst || -d $dst;
       my $dir = dirname($dst);
       make_path($dir, { mode => 0700 }) unless -d $dir;
-      my $bytes = $J->encode($plain);
       my ($tmp, $oh);
       for (1 .. 32) {
         my $rnd = sprintf("%08x%08x", int(rand(0xFFFFFFFF)), int(rand(0xFFFFFFFF)));
@@ -453,6 +453,11 @@ run_auto_perl() {
       if (!close $oh) { unlink $tmp; fail2("close failed: $tmp"); }
       if (-l $dst || -d $dst) { unlink $tmp; fail2("refusing symlink/directory target $dst"); }
       if (!rename($tmp, $dst)) { unlink $tmp; fail2("atomic rename to $dst failed: $!"); }
+    };
+
+    my $commit_plain_atomically = sub {
+      my ($dst, $plain) = @_;
+      $write_bytes_atomically->($dst, $J->encode($plain));
     };
 
     my $req_str = sub {
@@ -1138,8 +1143,151 @@ run_auto_perl() {
       exit 0;
     }
 
+    my $render_report_md = sub {
+      my ($cur) = @_;
+      my $sid = $cur->{sessionId} // "—";
+      my $status_zh = $cur->{enabled} ? "运行中（实时快照）" : "已关闭";
+      my $scope_lbl = $cur->{scopeLabel} // $cur->{projectKey} // "—";
+      my $coord_disp = length($cur->{coordinatorLink} // "") ? $cur->{coordinatorLink} : ($cur->{coordinatorThreadId} || $cur->{coordinatorKey} || "default");
+      my $tbr = $cur->{targetBranch} || "—";
+      my $amt_list = $cur->{allowMergeTargets} || [];
+      my $amt_disp = @$amt_list ? join(", ", map { "`$_`" } @$amt_list) : "（未授权 PR 自动合并）";
+      my $en_at = $cur->{enabledAt} || "—";
+      my $dis_at = $cur->{disabledAt} || "—";
+      my $tid = $cur->{schedule}{scheduledTaskId} || "（未绑定）";
+      my $cst = $cur->{schedule}{cleanupStatus} || "unset";
+      my $cnote = $cur->{schedule}{cleanupNote} || "";
+      my $ads = $cur->{autoDecisions} || [];
+      my $pds = $cur->{pendingDecisions} || [];
+      my $pats = $cur->{patrols} || [];
+
+      my ($hi_cnt, $med_cnt, $low_cnt) = (0, 0, 0);
+      for my $d (@$ads) {
+        my $rl = $d->{riskLevel} // "low";
+        if ($rl eq "high") { $hi_cnt++; }
+        elsif ($rl eq "medium") { $med_cnt++; }
+        else { $low_cnt++; }
+      }
+
+      my @lines;
+      my $add = sub { push @lines, $_[0]; };
+      $add->("# 自主模式（Autonomous Mode）审计报告");
+      $add->("");
+      $add->("- **会话 ID**：`$sid`（状态：$status_zh）");
+      $add->("- **项目 / 目标分支**：`$scope_lbl` / `$tbr`");
+      $add->("- **允许 PR 自动合并的目标分支白名单**：$amt_disp");
+      $add->("- **统筹会话**：$coord_disp");
+      $add->("- **时间范围**：`$en_at` → `$dis_at`");
+      $add->("- **决策概览**：共 `" . scalar(@$ads) . "` 项（高风险 `$hi_cnt` · 中风险 `$med_cnt` · 低风险 `$low_cnt`）｜物理阻塞 `" . scalar(@$pds) . "` 项｜巡检 `" . scalar(@$pats) . "` 次");
+      $add->("");
+
+      my %risk_zh = (low => "低风险", medium => "中风险", high => "高风险");
+      $add->("## 清单 A：自主模式期间已替用户决策事项（共 " . scalar(@$ads) . " 项）");
+      $add->("");
+      if (@$ads == 0) {
+        $add->("（无）");
+      } else {
+        for my $d (@$ads) {
+          my $rl = $d->{riskLevel} // "low";
+          my $rl_zh = $risk_zh{$rl} // $rl;
+          my $cat_st = "`" . ($d->{category} // "general-decision") . "`" . (length($d->{stage} // "") ? " / `" . $d->{stage} . "`" : "");
+          $add->("### " . ($d->{id} // "AD") . " · " . ($d->{summary} // "自主决策") . "（$rl_zh · $cat_st）");
+          $add->("- **时间 (UTC)**：`" . ($d->{decidedAt} // "—") . "`");
+          $add->("- **线程**：" . ($d->{threadLink} || $d->{threadId} || "—") . (length($d->{branch} // "") ? "（分支：`$d->{branch}`）" : ""));
+          my $aopts = (ref($d->{availableOptions}) eq "ARRAY") ? $d->{availableOptions} : [];
+          if (@$aopts > 0) {
+            $add->("- **当时全部可选项**：");
+            my $idx = 1;
+            for my $opt (@$aopts) {
+              my $opt_line = $opt // "";
+              $opt_line =~ s/\r?\n/ /g;
+              $add->("  $idx. $opt_line");
+              $idx++;
+            }
+          } else {
+            $add->("- **当时全部可选项**：（历史会话未记录）");
+          }
+          $add->("- **采纳的推荐方案**：" . ($d->{recommendedChoice} // "—"));
+          $add->("- **决策理由**：" . ($d->{rationale} // "—"));
+          $add->("- **可验证凭证**：" . $fmt_evidence->($d->{evidence}));
+          $add->("");
+        }
+      }
+      $add->("");
+
+      $add->("## 清单 B：物理阻塞待用户介入事项（共 " . scalar(@$pds) . " 项）");
+      $add->("");
+      if (@$pds == 0) {
+        $add->("（无）");
+      } else {
+        for my $p (@$pds) {
+          my $opts_str = join(" / ", @{$p->{options} || []});
+          $add->("### " . ($p->{id} // "PD") . " · " . ($p->{blockingPoint} // "物理阻塞") . "（`" . ($p->{category} // "external-blocker-requires-human") . "`）");
+          $add->("- **时间 (UTC)**：`" . ($p->{recordedAt} // "—") . "`（最近巡检确认：`" . ($p->{lastSeenAt} // "—") . "`）");
+          $add->("- **线程**：" . ($p->{threadLink} || $p->{threadId} || "—") . (length($p->{branch} // "") ? "（分支：`$p->{branch}`）" : ""));
+          $add->("- **阻塞原因**：" . ($p->{riskReason} // "—"));
+          $add->("- **影响分析**：" . ($p->{impactAnalysis} // "—"));
+          $add->("- **当前状态**：`" . ($p->{status} // "pending") . "`（已安全暂停等待用户介入）");
+          $add->("- **待选方案**：$opts_str");
+          $add->("- **Agent 推荐项**：" . ($p->{recommendedOption} // "—"));
+          $add->("");
+        }
+      }
+
+      $add->("## 巡检与清理回执");
+      $add->("");
+      my $cst_line = "`$cst`";
+      if ($cst eq "failed") {
+        $cst_line .= " ⚠️ **告警：定时任务删除失败，请手动在 T3 Code 删除 `$tid`！**";
+      }
+      $cst_line .= "（$cnote）" if length($cnote);
+      $add->("- **定时巡检任务 ID**：`$tid`");
+      $add->("- **定时任务清理状态**：$cst_line");
+      $add->("- **轮询巡检次数**：`" . scalar(@$pats) . "` 次（间隔 `" . ($cur->{schedule}{intervalMs} // 3600000) . "` ms）");
+      if (@$pats > 0) {
+        my $last = $pats->[-1];
+        $add->("- **最近一次巡检心跳**：第 $last->{seq} 次 @ `" . ($last->{at} // "—") . "` — 检查 $last->{threadsChecked} 个线程，补录漏报 $last->{forgottenReportsRecovered} 个，自动代决 $last->{autoDecisionsMade} 项，入队物理阻塞 $last->{pendingAdded} 项；摘要：" . ($last->{summary} // "—"));
+      } else {
+        $add->("- **最近一次巡检心跳**：（期间尚未触发定时轮询）");
+      }
+      $add->("");
+
+      my $threads = $cur->{finalActiveThreads} || [];
+      if (@$threads == 0 && @$pats > 0) {
+        $threads = $pats->[-1]{activeThreads} || [];
+      }
+      $add->("### 当前活跃线程状态快照");
+      $add->("");
+      if (@$threads == 0) {
+        $add->("（无记录的活跃线程快照）");
+      } else {
+        $add->("| 线程 | 标题 | 分支 | 阶段 | 状态 |");
+        $add->("|---|---|---|---|---|");
+        for my $t (@$threads) {
+          $add->(sprintf("| %s | %s | %s | %s | %s |",
+            $md_cell->($t->{link} || $t->{threadId}),
+            $md_cell->($t->{title}),
+            $md_cell->($t->{branch}),
+            $md_cell->($t->{stage}),
+            $md_cell->($t->{status}),
+          ));
+        }
+      }
+
+      my $md = join("\n", @lines) . "\n";
+      my $stats = {
+        total   => scalar(@$ads),
+        high    => $hi_cnt,
+        medium  => $med_cnt,
+        low     => $low_cnt,
+        pending => scalar(@$pds),
+        patrols => scalar(@$pats),
+      };
+      return ($md, $stats);
+    };
+
     if ($op eq "disable") {
-      my ($st_file, $archive_dir, $want_sid, $cleanup_st, $cleanup_note_raw, $threads_file, $now) = @ARGV;
+      my ($st_file, $archive_dir, $reports_dir, $want_sid, $cleanup_st, $cleanup_note_raw, $threads_file, $now) = @ARGV;
       my $cleanup_note = $dec_utf8->($cleanup_note_raw);
       if (!-f $st_file) {
         out_line("IDEMPOTENT_NOOP=1");
@@ -1152,11 +1300,14 @@ run_auto_perl() {
         if (length($want_sid) && ($cur->{sessionId} // "") ne $want_sid) {
           fail2("sessionId mismatch on already-disabled state (stored=" . ($cur->{sessionId} // "") . ", got=$want_sid)");
         }
+        my $ex_sid = $cur->{sessionId} // "";
+        my $ex_rep = length($ex_sid) ? "$reports_dir/$ex_sid.md" : "";
         out_line("IDEMPOTENT_NOOP=1");
         out_line("ACTIVE=0");
-        out_line("LAST_SESSION_ID=" . ($cur->{sessionId} // ""));
+        out_line("LAST_SESSION_ID=$ex_sid");
         out_line("SCHEDULED_TASK_ID=" . ($cur->{schedule}{scheduledTaskId} // ""));
         out_line("SCHEDULE_CLEANUP_STATUS=" . ($cur->{schedule}{cleanupStatus} // "unset"));
+        out_line("REPORT_FILE=$ex_rep") if length($ex_rep) && -f $ex_rep;
         exit 0;
       }
       if (length($want_sid) && ($cur->{sessionId} // "") ne $want_sid) {
@@ -1204,18 +1355,25 @@ run_auto_perl() {
 
       my $sid = $cur->{sessionId} // "unknown";
       my $arch_file = "$archive_dir/$sid.json";
+      my $rep_file = "$reports_dir/$sid.md";
+      my ($md_str, $stats) = $render_report_md->($cur);
       $commit_plain_atomically->($arch_file, $cur);
       $commit_plain_atomically->($st_file, $cur);
+      $write_bytes_atomically->($rep_file, Encode::encode("UTF-8", $md_str));
 
       out_line("IDEMPOTENT_NOOP=0");
       out_line("ACTIVE=0");
       out_line("SESSION_ID=$sid");
       out_line("SCHEDULED_TASK_ID=$bound_tid");
       out_line("SCHEDULE_CLEANUP_STATUS=$cleanup_st");
-      out_line("AUTO_DECISIONS_COUNT=" . scalar(@{$cur->{autoDecisions} || []}));
-      out_line("PENDING_DECISIONS_COUNT=" . scalar(@{$cur->{pendingDecisions} || []}));
-      out_line("PATROL_COUNT=" . scalar(@{$cur->{patrols} || []}));
+      out_line("AUTO_DECISIONS_COUNT=$stats->{total}");
+      out_line("HIGH_RISK_COUNT=$stats->{high}");
+      out_line("MEDIUM_RISK_COUNT=$stats->{medium}");
+      out_line("LOW_RISK_COUNT=$stats->{low}");
+      out_line("PENDING_DECISIONS_COUNT=$stats->{pending}");
+      out_line("PATROL_COUNT=$stats->{patrols}");
       out_line("ARCHIVE_FILE=$arch_file");
+      out_line("REPORT_FILE=$rep_file");
       exit 0;
     }
 
@@ -1265,126 +1423,28 @@ run_auto_perl() {
     }
 
     if ($op eq "report") {
-      my ($st_file) = @ARGV;
+      my ($st_file, $reports_dir, $out_file_raw, $to_stdout) = @ARGV;
       fail2("no autonomous mode session found to report ($st_file)") unless -f $st_file;
       my $cur = $load_state_plain->($st_file);
-      my $sid = $cur->{sessionId} // "—";
-      my $status_zh = $cur->{enabled} ? "运行中（实时快照）" : "已关闭";
-      my $scope_lbl = $cur->{scopeLabel} // $cur->{projectKey} // "—";
-      my $coord_disp = length($cur->{coordinatorLink} // "") ? $cur->{coordinatorLink} : ($cur->{coordinatorThreadId} || $cur->{coordinatorKey} || "default");
-      my $tbr = $cur->{targetBranch} || "—";
-      my $amt_list = $cur->{allowMergeTargets} || [];
-      my $amt_disp = @$amt_list ? join(", ", map { "`$_`" } @$amt_list) : "（未授权 PR 自动合并）";
-      my $en_at = $cur->{enabledAt} || "—";
-      my $dis_at = $cur->{disabledAt} || "—";
-      my $tid = $cur->{schedule}{scheduledTaskId} || "（未绑定）";
-      my $cst = $cur->{schedule}{cleanupStatus} || "unset";
-      my $cnote = $cur->{schedule}{cleanupNote} || "";
-      my $ads = $cur->{autoDecisions} || [];
-      my $pds = $cur->{pendingDecisions} || [];
-      my $pats = $cur->{patrols} || [];
-
-      out_line("# 自主模式（Autonomous Mode）审计报告");
-      out_line("");
-      out_line("- **会话 ID**：`$sid`（状态：$status_zh）");
-      out_line("- **项目 / 目标分支**：`$scope_lbl` / `$tbr`");
-      out_line("- **允许 PR 自动合并的目标分支白名单**：$amt_disp");
-      out_line("- **统筹会话**：$coord_disp");
-      out_line("- **时间范围**：`$en_at` → `$dis_at`");
-      out_line("");
-
-      my %risk_zh = (low => "低风险", medium => "中风险", high => "高风险");
-      out_line("## 清单 A：自主模式期间已替用户决策事项（共 " . scalar(@$ads) . " 项）");
-      out_line("");
-      if (@$ads == 0) {
-        out_line("（无）");
-      } else {
-        for my $d (@$ads) {
-          my $rl = $d->{riskLevel} // "low";
-          my $rl_zh = $risk_zh{$rl} // $rl;
-          my $cat_st = "`" . ($d->{category} // "general-decision") . "`" . (length($d->{stage} // "") ? " / `" . $d->{stage} . "`" : "");
-          out_line("### " . ($d->{id} // "AD") . " · " . ($d->{summary} // "自主决策") . "（$rl_zh · $cat_st）");
-          out_line("- **时间 (UTC)**：`" . ($d->{decidedAt} // "—") . "`");
-          out_line("- **线程**：" . ($d->{threadLink} || $d->{threadId} || "—") . (length($d->{branch} // "") ? "（分支：`$d->{branch}`）" : ""));
-          my $aopts = (ref($d->{availableOptions}) eq "ARRAY") ? $d->{availableOptions} : [];
-          if (@$aopts > 0) {
-            out_line("- **当时全部可选项**：");
-            my $idx = 1;
-            for my $opt (@$aopts) {
-              my $opt_line = $opt // "";
-              $opt_line =~ s/\r?\n/ /g;
-              out_line("  $idx. $opt_line");
-              $idx++;
-            }
-          } else {
-            out_line("- **当时全部可选项**：（历史会话未记录）");
-          }
-          out_line("- **采纳的推荐方案**：" . ($d->{recommendedChoice} // "—"));
-          out_line("- **决策理由**：" . ($d->{rationale} // "—"));
-          out_line("- **可验证凭证**：" . $fmt_evidence->($d->{evidence}));
-          out_line("");
-        }
+      my ($md_str, $stats) = $render_report_md->($cur);
+      if ($to_stdout) {
+        print STDOUT Encode::encode("UTF-8", $md_str);
+        exit 0;
       }
-      out_line("");
-
-      out_line("## 清单 B：物理阻塞待用户介入事项（共 " . scalar(@$pds) . " 项）");
-      out_line("");
-      if (@$pds == 0) {
-        out_line("（无）");
-      } else {
-        for my $p (@$pds) {
-          my $opts_str = join(" / ", @{$p->{options} || []});
-          out_line("### " . ($p->{id} // "PD") . " · " . ($p->{blockingPoint} // "高风险阻塞") . "（`" . ($p->{category} // "uncertain-risk") . "`）");
-          out_line("- **时间 (UTC)**：`" . ($p->{recordedAt} // "—") . "`（最近巡检确认：`" . ($p->{lastSeenAt} // "—") . "`）");
-          out_line("- **线程**：" . ($p->{threadLink} || $p->{threadId} || "—") . (length($p->{branch} // "") ? "（分支：`$p->{branch}`）" : ""));
-          out_line("- **风险原因**：" . ($p->{riskReason} // "—"));
-          out_line("- **影响分析**：" . ($p->{impactAnalysis} // "—"));
-          out_line("- **当前状态**：`" . ($p->{status} // "pending") . "`（已安全暂停等待用户拍板）");
-          out_line("- **待选方案**：$opts_str");
-          out_line("- **Agent 推荐项**：" . ($p->{recommendedOption} // "—"));
-          out_line("");
-        }
-      }
-
-      out_line("## 巡检与清理回执");
-      out_line("");
-      my $cst_line = "`$cst`";
-      if ($cst eq "failed") {
-        $cst_line .= " ⚠️ **告警：定时任务删除失败，请手动在 T3 Code 删除 `$tid`！**";
-      }
-      $cst_line .= "（$cnote）" if length($cnote);
-      out_line("- **定时巡检任务 ID**：`$tid`");
-      out_line("- **定时任务清理状态**：$cst_line");
-      out_line("- **轮询巡检次数**：`" . scalar(@$pats) . "` 次（间隔 `" . ($cur->{schedule}{intervalMs} // 3600000) . "` ms）");
-      if (@$pats > 0) {
-        my $last = $pats->[-1];
-        out_line("- **最近一次巡检心跳**：第 $last->{seq} 次 @ `" . ($last->{at} // "—") . "` — 检查 $last->{threadsChecked} 个线程，补录漏报 $last->{forgottenReportsRecovered} 个，自动代决 $last->{autoDecisionsMade} 项，入队待拍板 $last->{pendingAdded} 项；摘要：" . ($last->{summary} // "—"));
-      } else {
-        out_line("- **最近一次巡检心跳**：（期间尚未触发定时轮询）");
-      }
-      out_line("");
-
-      my $threads = $cur->{finalActiveThreads} || [];
-      if (@$threads == 0 && @$pats > 0) {
-        $threads = $pats->[-1]{activeThreads} || [];
-      }
-      out_line("### 当前活跃线程状态快照");
-      out_line("");
-      if (@$threads == 0) {
-        out_line("（无记录的活跃线程快照）");
-      } else {
-        out_line("| 线程 | 标题 | 分支 | 阶段 | 状态 |");
-        out_line("|---|---|---|---|---|");
-        for my $t (@$threads) {
-          out_line(sprintf("| %s | %s | %s | %s | %s |",
-            $md_cell->($t->{link} || $t->{threadId}),
-            $md_cell->($t->{title}),
-            $md_cell->($t->{branch}),
-            $md_cell->($t->{stage}),
-            $md_cell->($t->{status}),
-          ));
-        }
-      }
+      my $sid = $cur->{sessionId} // "unknown";
+      my $dst = length($out_file_raw) ? $out_file_raw : "$reports_dir/$sid.md";
+      $write_bytes_atomically->($dst, Encode::encode("UTF-8", $md_str));
+      out_line("SESSION_ID=$sid");
+      out_line("STATUS=" . ($cur->{status} // ($cur->{enabled} ? "active" : "disabled")));
+      out_line("REPORT_FILE=$dst");
+      out_line("AUTO_DECISIONS_COUNT=$stats->{total}");
+      out_line("HIGH_RISK_COUNT=$stats->{high}");
+      out_line("MEDIUM_RISK_COUNT=$stats->{medium}");
+      out_line("LOW_RISK_COUNT=$stats->{low}");
+      out_line("PENDING_DECISIONS_COUNT=$stats->{pending}");
+      out_line("PATROL_COUNT=$stats->{patrols}");
+      out_line("SCHEDULED_TASK_ID=" . ($cur->{schedule}{scheduledTaskId} // ""));
+      out_line("SCHEDULE_CLEANUP_STATUS=" . ($cur->{schedule}{cleanupStatus} // "unset"));
       exit 0;
     }
 
@@ -1416,6 +1476,8 @@ CLEANUP_STATUS_ARG=""
 CLEANUP_NOTE_ARG=""
 THREADS_FILE_ARG=""
 THREADS_JSON_ARG=""
+OUTPUT_FILE_ARG=""
+STDOUT_REPORT_ARG=0
 
 # Save original args for lock re-exec
 ORIG_ARGS=("$CMD")
@@ -1443,6 +1505,8 @@ while [ $# -gt 0 ]; do
     --schedule-cleanup-note)   [ $# -ge 2 ] || die "--schedule-cleanup-note requires a value"; CLEANUP_NOTE_ARG="$2"; shift 2 ;;
     --active-threads-file)     [ $# -ge 2 ] || die "--active-threads-file requires a value"; THREADS_FILE_ARG="$2"; shift 2 ;;
     --active-threads-json)     [ $# -ge 2 ] || die "--active-threads-json requires a value"; THREADS_JSON_ARG="$2"; shift 2 ;;
+    --output)                  [ $# -ge 2 ] || die "--output requires a value"; OUTPUT_FILE_ARG="$2"; shift 2 ;;
+    --stdout)                  STDOUT_REPORT_ARG=1; shift ;;
     -h|--help)                 sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *)                         die "unknown argument: $1" ;;
   esac
@@ -1500,7 +1564,7 @@ case "$CMD" in
     if [ -n "$RESOLVED_ARCHIVE_FILE" ]; then
       _target="$RESOLVED_ARCHIVE_FILE"
     fi
-    run_auto_perl report "$_target"
+    run_auto_perl report "$_target" "$REPORTS_DIR" "$OUTPUT_FILE_ARG" "$STDOUT_REPORT_ARG"
     ;;
 
   evaluate-risk)
@@ -1609,7 +1673,7 @@ case "$CMD" in
       trap 'rm -f "$_ttmp"' EXIT
       read_json_input_to_file "$THREADS_FILE_ARG" "$THREADS_JSON_ARG" "$_ttmp"
     fi
-    run_auto_perl disable "$RESOLVED_STATE_FILE" "$ARCHIVE_DIR" "$SESS_ARG" \
+    run_auto_perl disable "$RESOLVED_STATE_FILE" "$ARCHIVE_DIR" "$REPORTS_DIR" "$SESS_ARG" \
       "$CLEANUP_STATUS_ARG" "$CLEANUP_NOTE_ARG" "$_ttmp" "$(now_utc)"
     ;;
 

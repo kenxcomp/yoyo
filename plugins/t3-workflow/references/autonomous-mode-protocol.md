@@ -7,10 +7,10 @@ Read this file **ONLY** when explicitly operating `/t3-autonomous-mode`. Normal 
 ## 1. State Isolation & Guarantees
 
 - **Storage (outside repo — zero `git status` / `tree-clean` impact)**:
-  `${T3_AUTONOMOUS_STATE_DIR:-$HOME/.config/t3-workflow/autonomous}/<project-key>/{sessions/<coord-key>.{json,lock},archive/<session-id>.json}`
+  `${T3_AUTONOMOUS_STATE_DIR:-$HOME/.config/t3-workflow/autonomous}/<project-key>/{sessions/<coord-key>.{json,lock},archive/<session-id>.json,reports/<session-id>.md}`
   - `<project-key>` hashes canonical `git-common-dir` (shared across main checkout + linked worktrees, isolated per repo).
   - Omitting `--coordinator` checks worktree-private `t3-workflow-state.json` (`taskMeta.coordinatorThreadId`) first, then succeeds iff exactly 1 active session exists for the project (else `ACTIVE=0 AMBIGUOUS=1`).
-- **Read-only & idempotency**: `path`/`status`/`show`/`evaluate-risk`/`report` create zero files; repeated `enable` returns `ALREADY_ACTIVE=1`; repeated `disable` returns `IDEMPOTENT_NOOP=1`.
+- **Read-only & idempotency**: `path`/`status`/`show`/`evaluate-risk`/`report --stdout` create zero files; `report` (default) writes/refreshes `reports/<session-id>.md` (or `--output <path>`) and outputs only compact metadata (`REPORT_FILE=` + counts) to protect conversation context; repeated `enable` returns `ALREADY_ACTIVE=1`; repeated `disable` returns `IDEMPOTENT_NOOP=1`.
 
 ---
 
@@ -72,7 +72,8 @@ Bind the returned ID immediately via `bash "$AUTO_STATE" bind-schedule --session
 
 ---
 
-## 4. Disable & Audit Report
+## 4. Disable & File-Based Audit Report (Context-Safe)
 
-1. Delete bound `SCHEDULED_TASK_ID` first (`deleted` / `not-found` / `failed` with exact error; even on `failed`, still disable autonomous mode immediately to halt auto-decisions and surface the warning + ID in the report).
-2. Snapshot `t3_thread_list(settled: false)` to `$THREADS_JSON`, run `disable --session "$SESSION_ID" --schedule-cleanup-status ... --active-threads-file "$THREADS_JSON"`, then print `bash "$AUTO_STATE" report --session "$SESSION_ID"` verbatim (**清单 A 含风险分级、当时全部可选项、采纳的推荐方案与凭证 + 清单 B 物理阻塞事项 + 巡检与清理回执**).
+1. Delete bound `SCHEDULED_TASK_ID` first (`deleted` / `not-found` / `failed` with exact error; even on `failed`, still disable autonomous mode immediately to halt auto-decisions and surface the warning + ID).
+2. Snapshot `t3_thread_list(settled: false)` to `$THREADS_JSON` and run `disable --session "$SESSION_ID" --schedule-cleanup-status ... --active-threads-file "$THREADS_JSON"`. `disable` automatically writes the full Markdown audit report to `REPORT_FILE` (`.../reports/<SESSION_ID>.md`, outside the git repo) and returns compact summary counts (`AUTO_DECISIONS_COUNT`, `HIGH_RISK_COUNT`, `MEDIUM_RISK_COUNT`, `LOW_RISK_COUNT`, `PENDING_DECISIONS_COUNT`, `PATROL_COUNT`, `REPORT_FILE`).
+3. **Do NOT paste the full report into chat**: reply with a concise summary + clickable Markdown link `[查看完整自主模式审计报告 (<SESSION_ID>.md)](<REPORT_FILE>)` (contains **清单 A 含风险分级、当时全部可选项、采纳的推荐方案与凭证 + 清单 B 物理阻塞事项 + 巡检与清理回执**). Use `report --session "$SESSION_ID" [--output <path>]` to refresh a mid-run snapshot file, or `report --stdout` only for CLI/debug printing.

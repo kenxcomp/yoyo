@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # test-t3-autonomous-state.sh — comprehensive unit & safety regression suite for
-# plugins/t3-workflow/scripts/t3-autonomous-state.sh (v1.5.0).
+# plugins/t3-workflow/scripts/t3-autonomous-state.sh (v1.5.1).
 #
 # Usage: bash plugins/t3-workflow/scripts/test-t3-autonomous-state.sh   (exit 0 = all pass)
 # Compatible with macOS bash 3.2 (set -u).
@@ -311,33 +311,55 @@ dis1=$(bash "$AUTO_STATE" disable \
   --schedule-cleanup-note "deleted via delete_scheduled_task" \
   --active-threads-json '[{"threadId":"th-a","link":"[Task A](thread://th-a)","title":"Task A","branch":"feat/task-a","stage":"completed","status":"PR #42 merged"},{"threadId":"th-d","link":"[Task D](thread://th-d)","title":"Task D","branch":"feat/task-d","stage":"stage2-impl","status":"waiting-external-secret"}]')
 expect "disable with verified schedule cleanup succeeds" \
-  "0:0:deleted:9:5:1" \
-  "$?:$(printf '%s\n' "$dis1" | kv ACTIVE):$(printf '%s\n' "$dis1" | kv SCHEDULE_CLEANUP_STATUS):$(printf '%s\n' "$dis1" | kv AUTO_DECISIONS_COUNT):$(printf '%s\n' "$dis1" | kv PENDING_DECISIONS_COUNT):$(printf '%s\n' "$dis1" | kv PATROL_COUNT)"
+  "0:0:deleted:9:5:1:1:0:8" \
+  "$?:$(printf '%s\n' "$dis1" | kv ACTIVE):$(printf '%s\n' "$dis1" | kv SCHEDULE_CLEANUP_STATUS):$(printf '%s\n' "$dis1" | kv AUTO_DECISIONS_COUNT):$(printf '%s\n' "$dis1" | kv PENDING_DECISIONS_COUNT):$(printf '%s\n' "$dis1" | kv PATROL_COUNT):$(printf '%s\n' "$dis1" | kv HIGH_RISK_COUNT):$(printf '%s\n' "$dis1" | kv MEDIUM_RISK_COUNT):$(printf '%s\n' "$dis1" | kv LOW_RISK_COUNT)"
 ARCH1=$(printf '%s\n' "$dis1" | kv ARCHIVE_FILE)
+REP_FILE1=$(printf '%s\n' "$dis1" | kv REPORT_FILE)
 [ -f "$ARCH1" ] && ok || bad "archive snapshot not written on disable"
+[ -f "$REP_FILE1" ] && ok || bad "markdown report file not auto-written on disable"
 
-# Repeat disable is idempotent
+# Business repo git status MUST remain 100% clean after report file generation
+expect "repo1 git status stays clean after disable & report file write" "" "$(git status --porcelain=v1 --untracked-files=all --ignored=traditional --ignore-submodules=none)"
+
+# Repeat disable is idempotent and still surfaces REPORT_FILE
 dis1_dup=$(bash "$AUTO_STATE" disable --session "$SID1")
-expect "repeat disable is idempotent (IDEMPOTENT_NOOP=1)" "0:1:0" "$?:$(printf '%s\n' "$dis1_dup" | kv IDEMPOTENT_NOOP):$(printf '%s\n' "$dis1_dup" | kv ACTIVE)"
+expect "repeat disable is idempotent (IDEMPOTENT_NOOP=1) and returns REPORT_FILE" "0:1:0:$REP_FILE1" "$?:$(printf '%s\n' "$dis1_dup" | kv IDEMPOTENT_NOOP):$(printf '%s\n' "$dis1_dup" | kv ACTIVE):$(printf '%s\n' "$dis1_dup" | kv REPORT_FILE)"
 
 # Post-disable fail-closed check
 bash "$AUTO_STATE" record-decision --session "$SID1" --json '{"category":"low-risk-tech-confirm","affectsBusinessFlow":false,"affectsUxInteraction":false,"isDestructive":false,"touchesRulesOrAuth":false,"riskConfidence":"clear-low","threadId":"t","threadLink":"l","summary":"s","availableOptions":["A","B"],"recommendedChoice":"c","rationale":"r","evidence":"e"}' >/dev/null 2>&1
 expect "record-decision rejected after disable" "2" "$?"
 
-# Structured Chinese closure report verification (incl. all availableOptions & risk levels!)
-rep1=$(bash "$AUTO_STATE" report --session "$SID1")
-expect "report exits 0" "0" "$?"
-printf '%s\n' "$rep1" | grep -q '清单 A：自主模式期间已替用户决策事项（共 9 项）' && ok || bad "report missing Checklist A count"
-printf '%s\n' "$rep1" | grep -q '清单 B：物理阻塞待用户介入事项（共 5 项）' && ok || bad "report missing Checklist B count"
-printf '%s\n' "$rep1" | grep -q '当时全部可选项' && ok || bad "report missing availableOptions heading"
-printf '%s\n' "$rep1" | grep -q '方案 A：标记为已知风险并直接收敛（推荐）' && printf '%s\n' "$rep1" | grep -q '方案 B：仅接受部分低 ROI 项并修复其余' && printf '%s\n' "$rep1" | grep -q '方案 C：全部回炉修复' && ok || bad "report missing full availableOptions items for AD-001"
-printf '%s\n' "$rep1" | grep -q '高风险' && printf '%s\n' "$rep1" | grep -q '弹窗关闭快捷键与默认主按钮行为取舍' && printf '%s\n' "$rep1" | grep -q '方案 B：调整默认主按钮并更新快捷键' && printf '%s\n' "$rep1" | grep -q '方案 C：跳过此项保留原状' && ok || bad "report missing high-risk AD-005 & its availableOptions"
-printf '%s\n' "$rep1" | grep -q '巡检与清理回执' && ok || bad "report missing Patrol & Cleanup Receipt section"
-printf '%s\n' "$rep1" | grep -q 'sched-1001' && printf '%s\n' "$rep1" | grep -q '`deleted`' && ok || bad "report missing deleted scheduledTaskId receipt"
-printf '%s\n' "$rep1" | grep -q 'https://github.com/org/repo/pull/42' && printf '%s\n' "$rep1" | grep -q "$SHA_HEAD" && printf '%s\n' "$rep1" | grep -q 'squash' && ok || bad "report missing PR auto-merge evidence"
-printf '%s\n' "$rep1" | grep -q 'abcdef0123456789' && ok || bad "report missing 4r riskFp evidence"
-printf '%s\n' "$rep1" | grep -q '缺少外部服务 API Token' && ok || bad "report missing Checklist B blockingPoint"
-printf '%s\n' "$rep1" | grep -q 'PR #42 merged' && ok || bad "report missing active threads snapshot"
+# Default `report` writes/refreshes Markdown document and outputs ONLY compact metadata (context-safe!)
+rep_meta=$(bash "$AUTO_STATE" report --session "$SID1")
+expect "default report writes file and returns compact metadata" "0:$REP_FILE1:9:1:0:8" "$?:$(printf '%s\n' "$rep_meta" | kv REPORT_FILE):$(printf '%s\n' "$rep_meta" | kv AUTO_DECISIONS_COUNT):$(printf '%s\n' "$rep_meta" | kv HIGH_RISK_COUNT):$(printf '%s\n' "$rep_meta" | kv MEDIUM_RISK_COUNT):$(printf '%s\n' "$rep_meta" | kv LOW_RISK_COUNT)"
+printf '%s\n' "$rep_meta" | grep -q '清单 A' && bad "default report leaked full markdown body to stdout!" || ok
+
+# Custom --output path works and refuses symlink target
+CUSTOM_REP="$TMP/custom-audit-report.md"
+rep_cust=$(bash "$AUTO_STATE" report --session "$SID1" --output "$CUSTOM_REP")
+expect "report --output writes to custom path" "0:$CUSTOM_REP" "$?:$(printf '%s\n' "$rep_cust" | kv REPORT_FILE)"
+[ -f "$CUSTOM_REP" ] && ok || bad "custom report file missing"
+SYM_OUT="$TMP/sym-report.md"
+ln -s "$CUSTOM_REP" "$SYM_OUT"
+bash "$AUTO_STATE" report --session "$SID1" --output "$SYM_OUT" >/dev/null 2>&1
+expect "report --output refuses symlink destination fail-closed" "2" "$?"
+
+# Verify written Markdown document contents (and --stdout parity!)
+rep_file_body=$(cat "$REP_FILE1")
+rep_stdout=$(bash "$AUTO_STATE" report --session "$SID1" --stdout)
+expect "report --stdout exits 0 and matches written file" "0:1" "$?:$([ "$rep_file_body" = "$rep_stdout" ] && echo 1 || echo 0)"
+printf '%s\n' "$rep_file_body" | grep -q '决策概览' && ok || bad "report missing decision overview stats"
+printf '%s\n' "$rep_file_body" | grep -q '清单 A：自主模式期间已替用户决策事项（共 9 项）' && ok || bad "report missing Checklist A count"
+printf '%s\n' "$rep_file_body" | grep -q '清单 B：物理阻塞待用户介入事项（共 5 项）' && ok || bad "report missing Checklist B count"
+printf '%s\n' "$rep_file_body" | grep -q '当时全部可选项' && ok || bad "report missing availableOptions heading"
+printf '%s\n' "$rep_file_body" | grep -q '方案 A：标记为已知风险并直接收敛（推荐）' && printf '%s\n' "$rep_file_body" | grep -q '方案 B：仅接受部分低 ROI 项并修复其余' && printf '%s\n' "$rep_file_body" | grep -q '方案 C：全部回炉修复' && ok || bad "report missing full availableOptions items for AD-001"
+printf '%s\n' "$rep_file_body" | grep -q '高风险' && printf '%s\n' "$rep_file_body" | grep -q '弹窗关闭快捷键与默认主按钮行为取舍' && printf '%s\n' "$rep_file_body" | grep -q '方案 B：调整默认主按钮并更新快捷键' && printf '%s\n' "$rep_file_body" | grep -q '方案 C：跳过此项保留原状' && ok || bad "report missing high-risk AD-005 & its availableOptions"
+printf '%s\n' "$rep_file_body" | grep -q '巡检与清理回执' && ok || bad "report missing Patrol & Cleanup Receipt section"
+printf '%s\n' "$rep_file_body" | grep -q 'sched-1001' && printf '%s\n' "$rep_file_body" | grep -q '`deleted`' && ok || bad "report missing deleted scheduledTaskId receipt"
+printf '%s\n' "$rep_file_body" | grep -q 'https://github.com/org/repo/pull/42' && printf '%s\n' "$rep_file_body" | grep -q "$SHA_HEAD" && printf '%s\n' "$rep_file_body" | grep -q 'squash' && ok || bad "report missing PR auto-merge evidence"
+printf '%s\n' "$rep_file_body" | grep -q 'abcdef0123456789' && ok || bad "report missing 4r riskFp evidence"
+printf '%s\n' "$rep_file_body" | grep -q '缺少外部服务 API Token' && ok || bad "report missing Checklist B blockingPoint"
+printf '%s\n' "$rep_file_body" | grep -q 'PR #42 merged' && ok || bad "report missing active threads snapshot"
 
 # Re-enabling starts a brand new session with clean ledgers and multi-branch --allow-merge-targets
 en3=$(bash "$AUTO_STATE" enable --coordinator "coord-alpha" --target-branch "release/3.0" --allow-merge-targets "release/3.0,staging")
@@ -347,12 +369,12 @@ expect "re-enable supports multi-branch --allow-merge-targets" "release/3.0,stag
 ev_stg=$(bash "$AUTO_STATE" evaluate-risk --session "$SID3" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"staging\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}")
 expect "multi-branch allowMergeTargets allows staging" "0:1" "$?:$(printf '%s\n' "$ev_stg" | kv ALLOWED)"
 
-# Failed schedule cleanup still disables autonomous mode AND prints warning in report
+# Failed schedule cleanup still disables autonomous mode AND prints warning in written report file
 bash "$AUTO_STATE" bind-schedule --session "$SID3" --scheduled-task-id "sched-3003" >/dev/null
 dis3=$(bash "$AUTO_STATE" disable --session "$SID3" --schedule-cleanup-status failed --schedule-cleanup-note "timeout")
 expect "disable with cleanup=failed still disables mode" "0:0:failed" "$?:$(printf '%s\n' "$dis3" | kv ACTIVE):$(printf '%s\n' "$dis3" | kv SCHEDULE_CLEANUP_STATUS)"
-rep3=$(bash "$AUTO_STATE" report --session "$SID3")
-printf '%s\n' "$rep3" | grep -q '定时任务删除失败' && printf '%s\n' "$rep3" | grep -q 'sched-3003' && ok || bad "report missing failed schedule cleanup warning"
+REP_FILE3=$(printf '%s\n' "$dis3" | kv REPORT_FILE)
+[ -f "$REP_FILE3" ] && grep -q '定时任务删除失败' "$REP_FILE3" && grep -q 'sched-3003' "$REP_FILE3" && ok || bad "report file missing failed schedule cleanup warning"
 
 # ==============================================================================
 # 11. Symlink refusal safety check

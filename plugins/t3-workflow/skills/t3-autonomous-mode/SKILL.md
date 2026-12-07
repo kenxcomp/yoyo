@@ -37,7 +37,7 @@ Never pause or stall a thread because of risk tier when `ACTIVE=1`. Every decisi
 4. Confirm `SESSION_ID`, `ALLOW_MERGE_TARGETS`, `SCHEDULED_TASK_ID`, and next patrol time to the user.
 
 ### 2. Inspect Status (`查看自主模式状态`)
-Run `bash "$AUTO_STATE" status [--coordinator "$COORDINATOR_THREAD_ID"]` and `bash "$AUTO_STATE" report [--session "$SESSION_ID"]`.
+Run `bash "$AUTO_STATE" report [--coordinator "$COORDINATOR_THREAD_ID" | --session "$SESSION_ID"]`. It writes/refreshes the full Markdown snapshot outside the git repo (`REPORT_FILE=<abs_path>`) and prints only compact counts. Reply with a brief status summary + clickable link `[查看完整审计报告 (<SESSION_ID>.md)](<REPORT_FILE>)` (**NEVER paste the full report body into chat**).
 
 ### 3. Hourly Patrol Tick (`定时巡检`)
 1. Verify `bash "$AUTO_STATE" status --session "$SESSION_ID"` reports `ACTIVE=1` (if `ACTIVE=0`, immediately delete the stale `SCHEDULED_TASK_ID` and stop).
@@ -47,9 +47,9 @@ Run `bash "$AUTO_STATE" status [--coordinator "$COORDINATOR_THREAD_ID"]` and `ba
 ### 4. Disable & Audit Report (`关闭自主模式`)
 1. Read `SESSION_ID` and `SCHEDULED_TASK_ID` via `status`.
 2. **Mandatory schedule cleanup first**: delete `SCHEDULED_TASK_ID` via `delete_scheduled_task` (or ACP fallback) → record `deleted | not-found | failed`.
-3. Snapshot current unsettled threads into `$THREADS_JSON`, close atomically (fails closed if a bound schedule lacks cleanup status), and present the Chinese audit report verbatim (**清单 A 含全部可选项与风险分级 + 清单 B + 巡检与清理回执**):
+3. Snapshot current unsettled threads into `$THREADS_JSON` and close atomically (fails closed if a bound schedule lacks cleanup status; automatically writes the full Chinese Markdown report to `REPORT_FILE` outside the git repo and outputs compact counts):
    ```bash
    bash "$AUTO_STATE" disable --session "$SESSION_ID" --schedule-cleanup-status "<deleted|not-found|failed|none>" \
      --schedule-cleanup-note "<detail>" --active-threads-file "$THREADS_JSON"
-   bash "$AUTO_STATE" report --session "$SESSION_ID"
    ```
+4. **Context-safe delivery (file link, NOT full paste)**: NEVER dump the full report body into chat! Reply with a concise 4–6 line summary (会话 ID、总决策数及高/中/低风险分布、清单 B 物理阻塞数、巡检次数与定时任务清理回执——若 `failed` 必须显著告警并附 `SCHEDULED_TASK_ID`) plus a clickable Markdown link `[查看完整自主模式审计报告 (<SESSION_ID>.md)](<REPORT_FILE>)` so the user clicks to inspect the full report (含每项决策的当时全部可选项与凭证) directly in T3 Code's file viewer.
