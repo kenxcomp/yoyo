@@ -2064,11 +2064,66 @@ EOF
   if bash "$ST" accept-risk "$RFP_A" --all --base main --autonomous-session "auto-20261206T120000Z-other111" --reason "mismatch" >/dev/null 2>&1; then exit 26; fi
   if bash "$ST" accept-risk "$RFP_A" --all --base main --reason "omitted" >/dev/null 2>&1; then exit 27; fi
 
-  # downgrade-p1 and ack-rules MUST NEVER accept --autonomous-session
-  if bash "$ST" downgrade-p1 "0123456789abcdef" --all --base main --autonomous-session "auto-20261206T120000Z-deadbeef" --reason "forbid" >/dev/null 2>&1; then exit 28; fi
-  if bash "$ST" ack-rules "0123456789abcdef" --base main --autonomous-session "auto-20261206T120000Z-deadbeef" >/dev/null 2>&1; then exit 29; fi
+  # downgrade-p1 and ack-rules reject malformed --autonomous-session tokens fail-closed
+  if bash "$ST" downgrade-p1 "0123456789abcdef" --all --base main --autonomous-session "../evil" --reason "forbid" >/dev/null 2>&1; then exit 28; fi
+  if bash "$ST" ack-rules "0123456789abcdef" --base main --autonomous-session "ab" >/dev/null 2>&1; then exit 29; fi
+
+  # v1.4.4: ack-rules accepts valid --autonomous-session and records audit note in ledger
+  git switch -qc feat/auto-rules main
+  printf 'rule-line-1\nrule-line-2\n' > AGENTS.md
+  git add AGENTS.md && git commit -qm add-rules
+  git switch -qc feat/auto-rules-mod
+  printf 'rule-line-1-rewritten\n' > AGENTS.md
+  git commit -qam rewrite-rules
+  bash "$ST" init >/dev/null || exit 30
+  F_CLEAN_R="$TMP/clean-rules-auto.json"
+  cat > "$F_CLEAN_R" <<'EOF'
+{"summary":"Clean code.","verdict":"clean","findings":[],"step_back":[],"out_of_scope":[]}
+EOF
+  po_r=$(bash "$ST" prepare --purpose initial-full --mode full --base feat/auto-rules --slots s1 --owner "$OWNER") || exit 31
+  RDR=$(printf '%s\n' "$po_r" | kv ROUND_DIR)
+  bash "$ST" claim-slot "$RDR" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null || exit 32
+  bash "$ST" record-dispatch "$RDR" --slot s1 --attempt 1 --owner "$OWNER" --task-id tr1 --child-thread-id ctr1 >/dev/null || exit 33
+  bash "$ST" record-result "$RDR" --slot s1 --attempt 1 --owner "$OWNER" --task-id tr1 --input "$F_CLEAN_R" >/dev/null || exit 34
+  fin_r=$(bash "$ST" finish "$RDR") || exit 35
+  RULES_FP_A=$(printf '%s\n' "$fin_r" | kv RULES_FP)
+  [ -n "$RULES_FP_A" ] || exit 36
+  ack_out=$(bash "$ST" ack-rules "$RULES_FP_A" --base feat/auto-rules --autonomous-session "auto-20261207T010000Z-aaaa1111" "recommended rule update") || exit 37
+  [ "$(printf '%s\n' "$ack_out" | kv AUTONOMOUS_SESSION)" = "auto-20261207T010000Z-aaaa1111" ] || exit 38
+  LEDGER_R=$(bash "$ST" paths | kv LEDGER)
+  grep -q 'autonomous-mode session auto-20261207T010000Z-aaaa1111' "$LEDGER_R" || exit 39
+
+  # v1.4.4: downgrade-p1 accepts valid --autonomous-session with audit note & replay parity (rounds_in_cycle >= 3)
+  git switch -qc feat/auto-p1 main
+  printf 'x\n' >> app.txt && git commit -qam p1-c1
+  bash "$ST" init >/dev/null || exit 40
+  F_P1_A="$TMP/p1-auto.json"
+  cat > "$F_P1_A" <<'EOF'
+{"summary":"One late P1.","verdict":"findings","findings":[{"severity":"P1","reopens":"","title":"Over-graded copy issue","location":"app.txt:2","pattern":"copy","still_wrong":"","instances":["app.txt:2"],"fix":"tweak","prevent":"none"}],"step_back":[],"out_of_scope":[]}
+EOF
+  for rn in 1 2 3; do
+    po_p=$(bash "$ST" prepare --purpose initial-full --mode full --base main --slots s1 --owner "$OWNER") || exit 41
+    RDP=$(printf '%s\n' "$po_p" | kv ROUND_DIR)
+    bash "$ST" claim-slot "$RDP" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null || exit 42
+    bash "$ST" record-dispatch "$RDP" --slot s1 --attempt 1 --owner "$OWNER" --task-id "tp$rn" --child-thread-id "ctp$rn" >/dev/null || exit 43
+    bash "$ST" record-result "$RDP" --slot s1 --attempt 1 --owner "$OWNER" --task-id "tp$rn" --input "$F_P1_A" >/dev/null || exit 44
+    fin_p=$(bash "$ST" finish "$RDP") || exit 45
+    if [ "$rn" -lt 3 ]; then
+      printf 'y%s\n' "$rn" >> app.txt && git commit -qam "p1-c$rn"
+    fi
+  done
+  P1_FP_A=$(printf '%s\n' "$fin_p" | kv P1_APPEAL_FP)
+  [ -n "$P1_FP_A" ] || exit 46
+  dp_out=$(bash "$ST" downgrade-p1 "$P1_FP_A" --all --base main --autonomous-session "auto-20261207T010000Z-bbbb2222" --reason "over-graded copy issue") || exit 47
+  [ "$(printf '%s\n' "$dp_out" | kv AUTONOMOUS_SESSION)" = "auto-20261207T010000Z-bbbb2222" ] || exit 48
+  [ "$(printf '%s\n' "$dp_out" | kv NEXT_ACTION)" = "accept-risk-4r" ] || exit 49
+  LEDGER_P=$(bash "$ST" paths | kv LEDGER)
+  grep -q 'autonomous-mode session auto-20261207T010000Z-bbbb2222' "$LEDGER_P" || exit 50
+  dp_rep=$(bash "$ST" downgrade-p1 "$P1_FP_A" --all --base main --autonomous-session "auto-20261207T010000Z-bbbb2222" --reason "over-graded copy issue") || exit 51
+  [ "$(printf '%s\n' "$dp_rep" | kv IDEMPOTENT_REPLAY)" = "1" ] || exit 52
+  if bash "$ST" downgrade-p1 "$P1_FP_A" --all --base main --autonomous-session "auto-20261207T010000Z-other333" --reason "mismatch" >/dev/null 2>&1; then exit 53; fi
 )
-expect "section 13 v1.4.2 accept-risk --autonomous-session ledger audit, replay parity, and human-only downgrade-p1/ack-rules" "0" "$?"
+expect "section 13 v1.4.4 accept-risk/ack-rules/downgrade-p1 --autonomous-session audit & replay parity" "0" "$?"
 
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

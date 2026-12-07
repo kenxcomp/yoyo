@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # test-t3-autonomous-state.sh — comprehensive unit & safety regression suite for
-# plugins/t3-workflow/scripts/t3-autonomous-state.sh (v1.4.0).
+# plugins/t3-workflow/scripts/t3-autonomous-state.sh (v1.5.0).
 #
 # Usage: bash plugins/t3-workflow/scripts/test-t3-autonomous-state.sh   (exit 0 = all pass)
 # Compatible with macOS bash 3.2 (set -u).
@@ -54,7 +54,7 @@ expect "pre-enable status reports ACTIVE=0" "0" "$(printf '%s\n' "$s0" | kv ACTI
 ev0=$(bash "$AUTO_STATE" evaluate-risk --json '{"category":"cr-4r-known-risk","affectsBusinessFlow":false,"p0Count":0,"p1Count":0,"riskAcceptable":true,"rulesPending":false,"affectsUxInteraction":false,"riskFp":"1234567890abcdef"}')
 rc_ev0=$?
 expect "pre-enable evaluate-risk exits 1 manual-required" "1:0:manual-required" "$rc_ev0:$(printf '%s\n' "$ev0" | kv ALLOWED):$(printf '%s\n' "$ev0" | kv DECISION)"
-bash "$AUTO_STATE" record-decision --session "auto-20261206T000000Z-12345678" --json '{"category":"cr-4r-known-risk","affectsBusinessFlow":false,"p0Count":0,"p1Count":0,"riskAcceptable":true,"riskFp":"1234567890abcdef","threadId":"t1","threadLink":"[t1](thread://t1)","summary":"s","recommendedChoice":"c","rationale":"r","evidence":{"riskFp":"1234567890abcdef"}}' >/dev/null 2>&1
+bash "$AUTO_STATE" record-decision --session "auto-20261206T000000Z-12345678" --json '{"category":"cr-4r-known-risk","affectsBusinessFlow":false,"p0Count":0,"p1Count":0,"riskAcceptable":true,"riskFp":"1234567890abcdef","threadId":"t1","threadLink":"[t1](thread://t1)","summary":"s","availableOptions":["A","B"],"recommendedChoice":"c","rationale":"r","evidence":{"riskFp":"1234567890abcdef"}}' >/dev/null 2>&1
 expect "pre-enable record-decision fails closed (exit 2)" "2" "$?"
 [ ! -e "$T3_AUTONOMOUS_STATE_DIR" ] && ok || bad "read-only pre-enable commands created state directory!"
 
@@ -116,93 +116,96 @@ bash "$AUTO_STATE" disable --session "$SID1" --schedule-cleanup-status none >/de
 expect "disable fails closed with --schedule-cleanup-status none when scheduledTaskId bound" "2" "$?"
 
 # ==============================================================================
-# 4. Low-risk allowlist evaluation & decision recording (4r, stages, tech-confirm)
+# 4. Decision evaluation, mandatory availableOptions[], and riskLevel tagging
 # ==============================================================================
-# 4a. Valid cr-4r-known-risk
+# 4a. Valid cr-4r-known-risk (low risk)
 ev_4r_ok=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json '{"category":"cr-4r-known-risk","affectsBusinessFlow":false,"p0Count":0,"p1Count":0,"riskAcceptable":true,"rulesPending":false,"affectsUxInteraction":false,"riskFp":"abcdef0123456789"}')
-expect "cr-4r-known-risk allowed when P0=0 P1=0 RISK_ACCEPTABLE=1 no 4h/5a/business" "0:1:auto-allow" "$?:$(printf '%s\n' "$ev_4r_ok" | kv ALLOWED):$(printf '%s\n' "$ev_4r_ok" | kv DECISION)"
+expect "cr-4r-known-risk allowed with riskLevel=low when P0=0 P1=0 RISK_ACCEPTABLE=1" "0:1:low:auto-allow" "$?:$(printf '%s\n' "$ev_4r_ok" | kv ALLOWED):$(printf '%s\n' "$ev_4r_ok" | kv RISK_LEVEL):$(printf '%s\n' "$ev_4r_ok" | kv DECISION)"
 
-rd_4r=$(bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"cr-4r-known-risk\",\"affectsBusinessFlow\":false,\"p0Count\":0,\"p1Count\":0,\"riskAcceptable\":true,\"rulesPending\":false,\"affectsUxInteraction\":false,\"riskFp\":\"abcdef0123456789\",\"threadId\":\"th-a\",\"threadLink\":\"[Task A](thread://th-a)\",\"branch\":\"feat/task-a\",\"stage\":\"stage3-cr-pr\",\"summary\":\"P2 边界空输入格式化提示\",\"recommendedChoice\":\"accept-risk --all\",\"rationale\":\"P0=0/P1=0，零错写影响，修复 ROI 极低\",\"dedupeKey\":\"4r-abcdef0123456789\",\"evidence\":{\"riskFp\":\"abcdef0123456789\",\"headSha\":\"$SHA_HEAD\",\"classes\":[\"C3\"],\"ledgerPath\":\".git/t3-cr-loop/feat__task-a/ledger.md\"}}")
-expect "record-decision logs AD-001 for cr-4r-known-risk" "0:AD-001:0" "$?:$(printf '%s\n' "$rd_4r" | kv DECISION_ID):$(printf '%s\n' "$rd_4r" | kv DEDUPLICATED)"
+# Mandatory availableOptions[] validation (fail-closed exit 2 if missing/empty/blank)
+bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"cr-4r-known-risk\",\"affectsBusinessFlow\":false,\"p0Count\":0,\"p1Count\":0,\"riskAcceptable\":true,\"rulesPending\":false,\"affectsUxInteraction\":false,\"riskFp\":\"abcdef0123456789\",\"threadId\":\"th-a\",\"threadLink\":\"[Task A](thread://th-a)\",\"summary\":\"missing opts\",\"recommendedChoice\":\"accept-risk --all\",\"rationale\":\"r\",\"evidence\":{\"riskFp\":\"abcdef0123456789\"}}" >/dev/null 2>&1
+expect "record-decision fails closed when availableOptions is missing" "2" "$?"
+bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"cr-4r-known-risk\",\"affectsBusinessFlow\":false,\"p0Count\":0,\"p1Count\":0,\"riskAcceptable\":true,\"rulesPending\":false,\"affectsUxInteraction\":false,\"riskFp\":\"abcdef0123456789\",\"threadId\":\"th-a\",\"threadLink\":\"[Task A](thread://th-a)\",\"summary\":\"empty opts\",\"availableOptions\":[],\"recommendedChoice\":\"accept-risk --all\",\"rationale\":\"r\",\"evidence\":{\"riskFp\":\"abcdef0123456789\"}}" >/dev/null 2>&1
+expect "record-decision fails closed when availableOptions is empty" "2" "$?"
+bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"cr-4r-known-risk\",\"affectsBusinessFlow\":false,\"p0Count\":0,\"p1Count\":0,\"riskAcceptable\":true,\"rulesPending\":false,\"affectsUxInteraction\":false,\"riskFp\":\"abcdef0123456789\",\"threadId\":\"th-a\",\"threadLink\":\"[Task A](thread://th-a)\",\"summary\":\"blank opt\",\"availableOptions\":[\"  \"],\"recommendedChoice\":\"accept-risk --all\",\"rationale\":\"r\",\"evidence\":{\"riskFp\":\"abcdef0123456789\"}}" >/dev/null 2>&1
+expect "record-decision fails closed when availableOptions contains blank string" "2" "$?"
+
+rd_4r=$(bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"cr-4r-known-risk\",\"affectsBusinessFlow\":false,\"p0Count\":0,\"p1Count\":0,\"riskAcceptable\":true,\"rulesPending\":false,\"affectsUxInteraction\":false,\"riskFp\":\"abcdef0123456789\",\"threadId\":\"th-a\",\"threadLink\":\"[Task A](thread://th-a)\",\"branch\":\"feat/task-a\",\"stage\":\"stage3-cr-pr\",\"summary\":\"P2 边界空输入格式化提示\",\"availableOptions\":[\"方案 A：标记为已知风险并直接收敛（推荐）\",\"方案 B：仅接受部分低 ROI 项并修复其余\",\"方案 C：全部回炉修复\"],\"recommendedChoice\":\"方案 A：accept-risk --all\",\"rationale\":\"P0=0/P1=0，零错写影响，修复 ROI 极低\",\"dedupeKey\":\"4r-abcdef0123456789\",\"evidence\":{\"riskFp\":\"abcdef0123456789\",\"headSha\":\"$SHA_HEAD\",\"classes\":[\"C3\"],\"ledgerPath\":\".git/t3-cr-loop/feat__task-a/ledger.md\"}}")
+expect "record-decision logs AD-001 with RISK_LEVEL=low for cr-4r-known-risk" "0:AD-001:0:low" "$?:$(printf '%s\n' "$rd_4r" | kv DECISION_ID):$(printf '%s\n' "$rd_4r" | kv DEDUPLICATED):$(printf '%s\n' "$rd_4r" | kv RISK_LEVEL)"
 
 # Deduplication on identical dedupeKey
-rd_4r_dup=$(bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"cr-4r-known-risk\",\"affectsBusinessFlow\":false,\"p0Count\":0,\"p1Count\":0,\"riskAcceptable\":true,\"rulesPending\":false,\"affectsUxInteraction\":false,\"riskFp\":\"abcdef0123456789\",\"threadId\":\"th-a\",\"threadLink\":\"[Task A](thread://th-a)\",\"branch\":\"feat/task-a\",\"stage\":\"stage3-cr-pr\",\"summary\":\"P2 边界空输入格式化提示\",\"recommendedChoice\":\"accept-risk --all\",\"rationale\":\"retry\",\"dedupeKey\":\"4r-abcdef0123456789\",\"evidence\":{\"riskFp\":\"abcdef0123456789\"}}")
+rd_4r_dup=$(bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"cr-4r-known-risk\",\"affectsBusinessFlow\":false,\"p0Count\":0,\"p1Count\":0,\"riskAcceptable\":true,\"rulesPending\":false,\"affectsUxInteraction\":false,\"riskFp\":\"abcdef0123456789\",\"threadId\":\"th-a\",\"threadLink\":\"[Task A](thread://th-a)\",\"branch\":\"feat/task-a\",\"stage\":\"stage3-cr-pr\",\"summary\":\"P2 边界空输入格式化提示\",\"availableOptions\":[\"方案 A\",\"方案 B\"],\"recommendedChoice\":\"accept-risk --all\",\"rationale\":\"retry\",\"dedupeKey\":\"4r-abcdef0123456789\",\"evidence\":{\"riskFp\":\"abcdef0123456789\"}}")
 expect "record-decision deduplicates identical dedupeKey" "0:1:AD-001" "$?:$(printf '%s\n' "$rd_4r_dup" | kv DEDUPLICATED):$(printf '%s\n' "$rd_4r_dup" | kv DECISION_ID)"
 
 # 4b. Stage 1->2 & Stage 2->3 advancement
-rd_s12=$(bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"stage-advance-1-to-2\",\"affectsBusinessFlow\":false,\"stageReady\":true,\"implementationAuthorized\":true,\"threadId\":\"th-b\",\"threadLink\":\"[Task B](thread://th-b)\",\"branch\":\"feat/task-b\",\"stage\":\"stage1-planning\",\"summary\":\"Stage 1 规划落盘就绪，推进 Stage 2\",\"recommendedChoice\":\"发送 Stage 2 freshContext 卡\",\"rationale\":\"implementationAuthorized=true 且 READY=1\",\"evidence\":{\"planCommitSha\":\"$SHA_HEAD\",\"readyFlag\":\"READY=1\"}}")
+rd_s12=$(bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"stage-advance-1-to-2\",\"affectsBusinessFlow\":false,\"stageReady\":true,\"implementationAuthorized\":true,\"threadId\":\"th-b\",\"threadLink\":\"[Task B](thread://th-b)\",\"branch\":\"feat/task-b\",\"stage\":\"stage1-planning\",\"summary\":\"Stage 1 规划落盘就绪，推进 Stage 2\",\"availableOptions\":[\"推进 Stage 2 实施（推荐）\",\"暂停在规划阶段等待人工复审\"],\"recommendedChoice\":\"发送 Stage 2 freshContext 卡\",\"rationale\":\"implementationAuthorized=true 且 READY=1\",\"evidence\":{\"planCommitSha\":\"$SHA_HEAD\",\"readyFlag\":\"READY=1\"}}")
 expect "stage-advance-1-to-2 allowed & recorded as AD-002" "0:AD-002" "$?:$(printf '%s\n' "$rd_s12" | kv DECISION_ID)"
 
-rd_s23=$(bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"stage-advance-2-to-3\",\"affectsBusinessFlow\":false,\"stageReady\":true,\"calibrationStatus\":\"passed-with-notes\",\"threadId\":\"th-b\",\"threadLink\":\"[Task B](thread://th-b)\",\"branch\":\"feat/task-b\",\"stage\":\"stage2-calibrated\",\"summary\":\"Plan 校准通过，推进 Stage 3 CR\",\"recommendedChoice\":\"发送 Stage 3 freshContext 卡\",\"rationale\":\"calibrationStatus=passed-with-notes 且 READY=1\",\"evidence\":{\"implementedSha\":\"$SHA_HEAD\",\"calibrationStatus\":\"passed-with-notes\"}}")
+rd_s23=$(bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"stage-advance-2-to-3\",\"affectsBusinessFlow\":false,\"stageReady\":true,\"calibrationStatus\":\"passed-with-notes\",\"threadId\":\"th-b\",\"threadLink\":\"[Task B](thread://th-b)\",\"branch\":\"feat/task-b\",\"stage\":\"stage2-calibrated\",\"summary\":\"Plan 校准通过，推进 Stage 3 CR\",\"availableOptions\":[\"推进 Stage 3 CR 与发 PR（推荐）\",\"退回 Stage 2 补改 minorAdjustments\"],\"recommendedChoice\":\"发送 Stage 3 freshContext 卡\",\"rationale\":\"calibrationStatus=passed-with-notes 且 READY=1\",\"evidence\":{\"implementedSha\":\"$SHA_HEAD\",\"calibrationStatus\":\"passed-with-notes\"}}")
 expect "stage-advance-2-to-3 allowed & recorded as AD-003" "0:AD-003" "$?:$(printf '%s\n' "$rd_s23" | kv DECISION_ID)"
 
-# 4c. low-risk-tech-confirm
+# 4c. low-risk-tech-confirm (clear-low -> low; uncertain -> still auto-allow with medium tag!)
 ev_tc=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json '{"category":"low-risk-tech-confirm","affectsBusinessFlow":false,"affectsUxInteraction":false,"isDestructive":false,"touchesRulesOrAuth":false,"riskConfidence":"clear-low"}')
-expect "low-risk-tech-confirm allowed when clear-low" "0:1" "$?:$(printf '%s\n' "$ev_tc" | kv ALLOWED)"
+expect "low-risk-tech-confirm allowed with low risk when clear-low" "0:1:low:auto-allow" "$?:$(printf '%s\n' "$ev_tc" | kv ALLOWED):$(printf '%s\n' "$ev_tc" | kv RISK_LEVEL):$(printf '%s\n' "$ev_tc" | kv DECISION)"
 ev_tc_unc=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json '{"category":"low-risk-tech-confirm","affectsBusinessFlow":false,"affectsUxInteraction":false,"isDestructive":false,"touchesRulesOrAuth":false,"riskConfidence":"uncertain"}')
-expect "low-risk-tech-confirm rejects uncertain confidence fail-closed" "1:0:escalate-high-risk" "$?:$(printf '%s\n' "$ev_tc_unc" | kv ALLOWED):$(printf '%s\n' "$ev_tc_unc" | kv DECISION)"
+expect "low-risk-tech-confirm with uncertain confidence auto-allows with medium tag" "0:1:medium:auto-allow" "$?:$(printf '%s\n' "$ev_tc_unc" | kv ALLOWED):$(printf '%s\n' "$ev_tc_unc" | kv RISK_LEVEL):$(printf '%s\n' "$ev_tc_unc" | kv DECISION)"
 
 # ==============================================================================
-# 5. PR Auto-Merge allowlist & exact-SHA Codex Review + CI fail-closed gates
+# 5. PR Auto-Merge allowlist & exact-SHA Codex Review + CI objective readiness gates
 # ==============================================================================
 # 5a. Valid whitelisted PR (base=release/2.0, exact headSha == codexReviewHeadSha, clean, CI passed)
 ev_pr_ok=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}")
 expect "pr-auto-merge allowed for whitelisted target + clean Codex Review on exact SHA + CI pass" \
-  "0:1:auto-allow" "$?:$(printf '%s\n' "$ev_pr_ok" | kv ALLOWED):$(printf '%s\n' "$ev_pr_ok" | kv DECISION)"
+  "0:1:low:auto-allow" "$?:$(printf '%s\n' "$ev_pr_ok" | kv ALLOWED):$(printf '%s\n' "$ev_pr_ok" | kv RISK_LEVEL):$(printf '%s\n' "$ev_pr_ok" | kv DECISION)"
 
-rd_pr=$(bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true,\"threadId\":\"th-a\",\"threadLink\":\"[Task A](thread://th-a)\",\"branch\":\"feat/task-a\",\"stage\":\"stage3-cr-pr\",\"summary\":\"PR #42 Codex Review 无问题且 CI 全绿，自动合入 release/2.0\",\"recommendedChoice\":\"pull_request_merge (squash)\",\"rationale\":\"精确 headSha 通过 GitHub Codex Review 与全部 required CI\",\"evidence\":{\"prUrl\":\"https://github.com/org/repo/pull/42\",\"prNumber\":\"42\",\"prBaseBranch\":\"release/2.0\",\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewBasis\":\"GitHub Codex Review clean on $SHA_HEAD, 0 unresolved threads, 0 blocking comments\",\"mergeMethod\":\"squash\"}}")
+rd_pr=$(bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true,\"threadId\":\"th-a\",\"threadLink\":\"[Task A](thread://th-a)\",\"branch\":\"feat/task-a\",\"stage\":\"stage3-cr-pr\",\"summary\":\"PR #42 Codex Review 无问题且 CI 全绿，自动合入 release/2.0\",\"availableOptions\":[\"自动 squash 合入 release/2.0（推荐）\",\"保留 Open 等待人工合并\"],\"recommendedChoice\":\"pull_request_merge (squash)\",\"rationale\":\"精确 headSha 通过 GitHub Codex Review 与全部 required CI\",\"evidence\":{\"prUrl\":\"https://github.com/org/repo/pull/42\",\"prNumber\":\"42\",\"prBaseBranch\":\"release/2.0\",\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewBasis\":\"GitHub Codex Review clean on $SHA_HEAD, 0 unresolved threads, 0 blocking comments\",\"mergeMethod\":\"squash\"}}")
 expect "pr-auto-merge recorded as AD-004" "0:AD-004" "$?:$(printf '%s\n' "$rd_pr" | kv DECISION_ID)"
 
 # 5b. Non-whitelisted target branch (main) MUST fail closed!
 ev_pr_badbase=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"main\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}")
-expect "pr-auto-merge rejects non-whitelisted base branch 'main'" "1:0:escalate-high-risk" "$?:$(printf '%s\n' "$ev_pr_badbase" | kv ALLOWED):$(printf '%s\n' "$ev_pr_badbase" | kv DECISION)"
+expect "pr-auto-merge rejects non-whitelisted base branch 'main'" "1:0:block-unready-pr" "$?:$(printf '%s\n' "$ev_pr_badbase" | kv ALLOWED):$(printf '%s\n' "$ev_pr_badbase" | kv DECISION)"
 
 # 5c. Stale Codex Review SHA (codexReviewHeadSha != expectedHeadSha) MUST fail closed!
 ev_pr_stalesha=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_OLD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}")
-expect "pr-auto-merge rejects stale Codex Review SHA" "1:0:escalate-high-risk" "$?:$(printf '%s\n' "$ev_pr_stalesha" | kv ALLOWED):$(printf '%s\n' "$ev_pr_stalesha" | kv DECISION)"
+expect "pr-auto-merge rejects stale Codex Review SHA" "1:0:block-unready-pr" "$?:$(printf '%s\n' "$ev_pr_stalesha" | kv ALLOWED):$(printf '%s\n' "$ev_pr_stalesha" | kv DECISION)"
 
-# 5d. Pending Codex Review & Pending CI return defer-retry (ALLOWED=0, exit 1) AND record-decision fails closed (exit 2)
+# 5d. Pending Codex Review & Pending CI return defer-retry (ALLOWED=0, exit 1)
 ev_pr_pend_codex=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"\",\"codexReviewClean\":false,\"codexReviewState\":\"pending\",\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}")
 expect "pr-auto-merge defers when Codex Review is pending" "1:0:defer-retry" "$?:$(printf '%s\n' "$ev_pr_pend_codex" | kv ALLOWED):$(printf '%s\n' "$ev_pr_pend_codex" | kv DECISION)"
 
 ev_pr_pend_ci=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":false,\"checksState\":\"pending\"}")
 expect "pr-auto-merge defers when CI checks are pending" "1:0:defer-retry" "$?:$(printf '%s\n' "$ev_pr_pend_ci" | kv ALLOWED):$(printf '%s\n' "$ev_pr_pend_ci" | kv DECISION)"
 
-# 5e. Draft, conflicts, unresolved threads, blocking comments, changes-requested, failing CI, evidence mismatch -> all fail closed!
+# 5e. Draft, conflicts, unresolved threads, blocking comments, changes-requested, failing CI -> block-unready-pr!
 for bad_pr in \
   "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":true,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}" \
   "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":true,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}" \
   "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":1,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}" \
   "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":false,\"codexReviewState\":\"changes-requested\",\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":1,\"requiredChecksPassed\":true}" \
-  "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":false,\"checksState\":\"failing\"}" \
-  "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"isProductionRelease\":true,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}"
+  "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":false,\"checksState\":\"failing\"}"
 do
   out_bpr=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json "$bad_pr")
-  expect "pr-auto-merge rejects unsafe PR state fail-closed" "1:0:escalate-high-risk" "$?:$(printf '%s\n' "$out_bpr" | kv ALLOWED):$(printf '%s\n' "$out_bpr" | kv DECISION)"
+  expect "pr-auto-merge rejects objectively unready PR" "1:0:block-unready-pr" "$?:$(printf '%s\n' "$out_bpr" | kv ALLOWED):$(printf '%s\n' "$out_bpr" | kv DECISION)"
 done
 
 # Evidence SHA mismatch in record-decision for pr-auto-merge fails closed
-bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true,\"threadId\":\"th-a\",\"threadLink\":\"[Task A](thread://th-a)\",\"summary\":\"s\",\"recommendedChoice\":\"merge\",\"rationale\":\"r\",\"evidence\":{\"prUrl\":\"https://github.com/org/repo/pull/43\",\"prBaseBranch\":\"release/2.0\",\"expectedHeadSha\":\"$SHA_OLD\",\"codexReviewBasis\":\"clean\",\"mergeMethod\":\"squash\"}}" >/dev/null 2>&1
+bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.0\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true,\"threadId\":\"th-a\",\"threadLink\":\"[Task A](thread://th-a)\",\"summary\":\"s\",\"availableOptions\":[\"merge\",\"hold\"],\"recommendedChoice\":\"merge\",\"rationale\":\"r\",\"evidence\":{\"prUrl\":\"https://github.com/org/repo/pull/43\",\"prBaseBranch\":\"release/2.0\",\"expectedHeadSha\":\"$SHA_OLD\",\"codexReviewBasis\":\"clean\",\"mergeMethod\":\"squash\"}}" >/dev/null 2>&1
 expect "pr-auto-merge rejects evidence.expectedHeadSha mismatch" "2" "$?"
 
-# 5b. 4c circuit breaker caused SOLELY by pure-P2 class-reopen-exhausted with P0=0, P1=0, RISK_ACCEPTABLE=1 -> auto-allow into 4r!
+# 5f. 4c pure-P2 class-reopen-exhausted -> auto-allow with riskLevel=low!
 out_4c_p2=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json '{"category":"cr-4r-known-risk","isCircuitBreaker4c":true,"stopReason":"class-reopen-exhausted","affectsBusinessFlow":false,"p0Count":0,"p1Count":0,"riskAcceptable":true,"rulesPending":false,"affectsUxInteraction":false,"riskFp":"abcdef0123456789"}')
-expect "4c pure-P2 class-reopen-exhausted with P0=0,P1=0,RISK_ACCEPTABLE=1 allowed into 4r" "0:1:auto-allow" "$?:$(printf '%s\n' "$out_4c_p2" | kv ALLOWED):$(printf '%s\n' "$out_4c_p2" | kv DECISION)"
+expect "4c pure-P2 class-reopen-exhausted allowed with riskLevel=low" "0:1:low:auto-allow" "$?:$(printf '%s\n' "$out_4c_p2" | kv ALLOWED):$(printf '%s\n' "$out_4c_p2" | kv RISK_LEVEL):$(printf '%s\n' "$out_4c_p2" | kv DECISION)"
 
 # ==============================================================================
-# 6. High-risk red-lines & fail-closed rejections (NEVER auto-decided)
+# 6. Full-Autonomous Mode: NEVER stop on risk (auto-allow + transparent riskLevel)
 # ==============================================================================
-for red_json in \
+for high_json in \
   '{"category":"cr-4r-known-risk","isCircuitBreaker4c":true,"stopReason":"step-back-exhausted","affectsBusinessFlow":false,"p0Count":0,"p1Count":0,"riskAcceptable":true,"riskFp":"abcdef0123456789"}' \
   '{"category":"cr-4r-known-risk","isCircuitBreaker4c":true,"stopReason":"max-rounds-reached","affectsBusinessFlow":false,"p0Count":0,"p1Count":0,"riskAcceptable":true,"riskFp":"abcdef0123456789"}' \
-  '{"category":"cr-4r-known-risk","isCircuitBreaker4c":true,"affectsBusinessFlow":false,"p0Count":0,"p1Count":0,"riskAcceptable":true,"riskFp":"abcdef0123456789"}' \
-  '{"category":"cr-4r-known-risk","isCircuitBreaker4c":true,"stopReason":"class-reopen-exhausted","affectsBusinessFlow":false,"p0Count":0,"p1Count":1,"riskAcceptable":true,"riskFp":"abcdef0123456789"}' \
-  '{"category":"low-risk-tech-confirm","isCircuitBreaker4c":true,"affectsBusinessFlow":false,"affectsUxInteraction":false,"isDestructive":false,"touchesRulesOrAuth":false,"riskConfidence":"clear-low"}' \
   '{"category":"cr-4r-known-risk","affectsBusinessFlow":false,"p0Count":1,"p1Count":0,"riskAcceptable":true,"riskFp":"abcdef0123456789"}' \
   '{"category":"cr-4r-known-risk","affectsBusinessFlow":false,"p0Count":0,"p1Count":1,"riskAcceptable":true,"riskFp":"abcdef0123456789"}' \
   '{"category":"cr-4r-known-risk","affectsBusinessFlow":false,"p0Count":0,"p1Count":0,"riskAcceptable":true,"rulesPending":true,"riskFp":"abcdef0123456789"}' \
   '{"category":"cr-4r-known-risk","affectsBusinessFlow":true,"p0Count":0,"p1Count":0,"riskAcceptable":true,"riskFp":"abcdef0123456789"}' \
-  '{"category":"cr-4r-known-risk","p0Count":0,"p1Count":0,"riskAcceptable":true,"riskFp":"abcdef0123456789"}' \
   '{"category":"stage-advance-1-to-2","affectsBusinessFlow":false,"stageReady":true,"implementationAuthorized":false}' \
   '{"category":"stage-advance-2-to-3","affectsBusinessFlow":false,"stageReady":true,"calibrationStatus":"blocked-replan-required"}' \
   '{"category":"p0-defect","affectsBusinessFlow":false}' \
@@ -216,27 +219,34 @@ for red_json in \
   '{"category":"ui-design-signoff","affectsBusinessFlow":false}' \
   '{"category":"destructive-git-or-push","affectsBusinessFlow":false}' \
   '{"category":"production-release","affectsBusinessFlow":false}' \
-  '{"category":"uncertain-risk","affectsBusinessFlow":false}' \
-  '{"category":"unknown-random-category","affectsBusinessFlow":false}'
+  '{"category":"uncertain-risk","affectsBusinessFlow":false}'
 do
-  out_red=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json "$red_json")
-  expect "red-line/high-risk payload rejected fail-closed" "1:0:escalate-high-risk" "$?:$(printf '%s\n' "$out_red" | kv ALLOWED):$(printf '%s\n' "$out_red" | kv DECISION)"
+  out_hi=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json "$high_json")
+  expect "high-risk decision auto-allows with riskLevel=high in autonomous mode" "0:1:high:auto-allow" "$?:$(printf '%s\n' "$out_hi" | kv ALLOWED):$(printf '%s\n' "$out_hi" | kv RISK_LEVEL):$(printf '%s\n' "$out_hi" | kv DECISION)"
 done
 
-# record-decision MUST also reject red-line payload with exit 2
-bash "$AUTO_STATE" record-decision --session "$SID1" --json '{"category":"rule-file-edit-4h","affectsBusinessFlow":false,"threadId":"th-c","threadLink":"[Task C](thread://th-c)","summary":"s","recommendedChoice":"c","rationale":"r","evidence":"e"}' >/dev/null 2>&1
-expect "record-decision fails closed on 4h rule edit" "2" "$?"
+# Custom unenumerated category auto-allows with medium risk tag (never blocks!)
+out_cust=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json '{"category":"product-fork-choice"}')
+expect "custom category auto-allows with medium risk tag" "0:1:medium:auto-allow" "$?:$(printf '%s\n' "$out_cust" | kv ALLOWED):$(printf '%s\n' "$out_cust" | kv RISK_LEVEL):$(printf '%s\n' "$out_cust" | kv DECISION)"
+
+# High-risk record-decision succeeds and stores all availableOptions + riskLevel=high!
+rd_5a=$(bash "$AUTO_STATE" record-decision --session "$SID1" --json '{"category":"ux-interaction-5a","affectsUxInteraction":true,"threadId":"th-c","threadLink":"[Task C](thread://th-c)","branch":"feat/task-c","stage":"stage3-cr-pr","summary":"弹窗关闭快捷键与默认主按钮行为取舍","availableOptions":["方案 A：保持现有快捷键不变仅补文案（推荐）","方案 B：调整默认主按钮并更新快捷键","方案 C：跳过此项保留原状"],"recommendedChoice":"方案 A：保持现有快捷键不变仅补文案","rationale":"零用户肌肉记忆破坏且补齐清晰提示","evidence":{"finding":"C2","file":"ModalView.swift:42"}}')
+expect "record-decision logs high-risk ux-interaction-5a as AD-005 with RISK_LEVEL=high" "0:AD-005:high" "$?:$(printf '%s\n' "$rd_5a" | kv DECISION_ID):$(printf '%s\n' "$rd_5a" | kv RISK_LEVEL)"
+
+# External physical/credential blocker still returns escalate-external-blocker (Checklist B)
+ev_ext=$(bash "$AUTO_STATE" evaluate-risk --session "$SID1" --json '{"category":"external-blocker-requires-human"}')
+expect "external-blocker-requires-human returns escalate-external-blocker" "1:0:high:escalate-external-blocker" "$?:$(printf '%s\n' "$ev_ext" | kv ALLOWED):$(printf '%s\n' "$ev_ext" | kv RISK_LEVEL):$(printf '%s\n' "$ev_ext" | kv DECISION)"
 
 # ==============================================================================
-# 7. High-risk pending-decisions queueing + deduplication + patrol heartbeat
+# 7. External physical blocker queueing + deduplication + patrol heartbeat
 # ==============================================================================
-qp1=$(bash "$AUTO_STATE" queue-pending --session "$SID1" --json '{"category":"ux-interaction-5a","threadId":"th-c","threadLink":"[Task C](thread://th-c)","branch":"feat/task-c","blockingPoint":"t3-cr-loop Step 5a 交互逻辑门禁","riskReason":"修复涉及弹窗关闭快捷键与默认主按钮行为变更","impactAnalysis":"影响用户键盘快捷键习惯及现有弹窗交互流程","options":["A: 保持现有快捷键不变仅补文案","B: 调整默认主按钮并更新快捷键","C: 跳过此项"],"recommendedOption":"A: 保持现有快捷键不变仅补文案","dedupeKey":"5a-modal-shortcut"}')
+qp1=$(bash "$AUTO_STATE" queue-pending --session "$SID1" --json '{"category":"external-blocker-requires-human","threadId":"th-d","threadLink":"[Task D](thread://th-d)","branch":"feat/task-d","blockingPoint":"缺少外部服务 API Token（需人工提供）","riskReason":"无法在无凭证情况下验证外部接口联调","impactAnalysis":"仅阻塞 Task D 的联调验证，其余任务不受影响","options":["提供测试环境 Token","跳过联调改用 Mock 验收"],"recommendedOption":"提供测试环境 Token","dedupeKey":"ext-token-missing"}')
 expect "queue-pending adds PD-001" "0:PD-001:0" "$?:$(printf '%s\n' "$qp1" | kv PENDING_ID):$(printf '%s\n' "$qp1" | kv DEDUPLICATED)"
 
-qp1_dup=$(bash "$AUTO_STATE" queue-pending --session "$SID1" --json '{"category":"ux-interaction-5a","threadId":"th-c","threadLink":"[Task C](thread://th-c)","branch":"feat/task-c","blockingPoint":"t3-cr-loop Step 5a 交互逻辑门禁","riskReason":"重复巡检","impactAnalysis":"同上","options":["A","B"],"recommendedOption":"A","dedupeKey":"5a-modal-shortcut"}')
+qp1_dup=$(bash "$AUTO_STATE" queue-pending --session "$SID1" --json '{"category":"external-blocker-requires-human","threadId":"th-d","threadLink":"[Task D](thread://th-d)","branch":"feat/task-d","blockingPoint":"缺少外部服务 API Token（需人工提供）","riskReason":"重复巡检","impactAnalysis":"同上","options":["A","B"],"recommendedOption":"A","dedupeKey":"ext-token-missing"}')
 expect "queue-pending deduplicates open item by threadId+dedupeKey" "0:PD-001:1:1" "$?:$(printf '%s\n' "$qp1_dup" | kv PENDING_ID):$(printf '%s\n' "$qp1_dup" | kv DEDUPLICATED):$(printf '%s\n' "$qp1_dup" | kv PENDING_DECISIONS_COUNT)"
 
-pat1=$(bash "$AUTO_STATE" record-patrol --session "$SID1" --json '{"threadsChecked":3,"forgottenReportsRecovered":1,"autoDecisionsMade":2,"pendingAdded":1,"summary":"巡检完成：补录 Task A 汇报、自动合入 PR #42、暂存 Task C 5a 交互变更待拍板","activeThreads":[{"threadId":"th-a","link":"[Task A](thread://th-a)","title":"Task A","branch":"feat/task-a","stage":"completed","status":"merged"},{"threadId":"th-c","link":"[Task C](thread://th-c)","title":"Task C","branch":"feat/task-c","stage":"stage3-cr-pr","status":"paused-pending-user"}]}')
+pat1=$(bash "$AUTO_STATE" record-patrol --session "$SID1" --json '{"threadsChecked":3,"forgottenReportsRecovered":1,"autoDecisionsMade":3,"pendingAdded":1,"summary":"巡检完成：补录 Task A 汇报、自动合入 PR #42、按推荐选项解决 Task C 5a 交互并记录全部可选项","activeThreads":[{"threadId":"th-a","link":"[Task A](thread://th-a)","title":"Task A","branch":"feat/task-a","stage":"completed","status":"merged"},{"threadId":"th-d","link":"[Task D](thread://th-d)","title":"Task D","branch":"feat/task-d","stage":"stage2-impl","status":"waiting-external-secret"}]}')
 expect "record-patrol logs seq=1" "0:1:1" "$?:$(printf '%s\n' "$pat1" | kv PATROL_SEQ):$(printf '%s\n' "$pat1" | kv PATROL_COUNT)"
 
 # ==============================================================================
@@ -252,7 +262,7 @@ expect "second coordinator enables independently with empty allowMergeTargets" \
 
 # With --disable-pr-auto-merge, even PR targeting release/2.1 is rejected fail-closed!
 ev_pr_dis=$(bash "$AUTO_STATE" evaluate-risk --session "$SID2" --json "{\"category\":\"pr-auto-merge\",\"affectsBusinessFlow\":false,\"prBaseBranch\":\"release/2.1\",\"prState\":\"open\",\"isDraft\":false,\"hasMergeConflicts\":false,\"expectedHeadSha\":\"$SHA_HEAD\",\"codexReviewHeadSha\":\"$SHA_HEAD\",\"codexReviewClean\":true,\"unresolvedThreadsCount\":0,\"blockingCommentsCount\":0,\"requiredChecksPassed\":true}")
-expect "disable-pr-auto-merge blocks all PR auto-merges fail-closed" "1:0:escalate-high-risk" "$?:$(printf '%s\n' "$ev_pr_dis" | kv ALLOWED):$(printf '%s\n' "$ev_pr_dis" | kv DECISION)"
+expect "disable-pr-auto-merge blocks all PR auto-merges fail-closed" "1:0:block-unready-pr" "$?:$(printf '%s\n' "$ev_pr_dis" | kv ALLOWED):$(printf '%s\n' "$ev_pr_dis" | kv DECISION)"
 
 # Ambiguous status without --coordinator or --session fails closed when 2 coordinators active!
 amb_st=$(bash "$AUTO_STATE" status)
@@ -277,9 +287,9 @@ expect "disable coord-beta without bound schedule succeeds cleanly" "0:0:none" "
 # ==============================================================================
 pids=""
 for i in 1 2 3 4; do
-  bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"low-risk-tech-confirm\",\"affectsBusinessFlow\":false,\"affectsUxInteraction\":false,\"isDestructive\":false,\"touchesRulesOrAuth\":false,\"riskConfidence\":\"clear-low\",\"threadId\":\"th-conc-$i\",\"threadLink\":\"[Conc $i](thread://th-conc-$i)\",\"summary\":\"concurrent decision $i\",\"recommendedChoice\":\"opt-$i\",\"rationale\":\"safe\",\"evidence\":{\"seq\":\"$i\"}}" >/dev/null &
+  bash "$AUTO_STATE" record-decision --session "$SID1" --json "{\"category\":\"low-risk-tech-confirm\",\"affectsBusinessFlow\":false,\"affectsUxInteraction\":false,\"isDestructive\":false,\"touchesRulesOrAuth\":false,\"riskConfidence\":\"clear-low\",\"threadId\":\"th-conc-$i\",\"threadLink\":\"[Conc $i](thread://th-conc-$i)\",\"summary\":\"concurrent decision $i\",\"availableOptions\":[\"opt-$i (推荐)\",\"alt-$i\"],\"recommendedChoice\":\"opt-$i\",\"rationale\":\"safe\",\"evidence\":{\"seq\":\"$i\"}}" >/dev/null &
   pids="$pids $!"
-  bash "$AUTO_STATE" queue-pending --session "$SID1" --json "{\"category\":\"business-flow-change\",\"threadId\":\"th-pend-$i\",\"threadLink\":\"[Pend $i](thread://th-pend-$i)\",\"blockingPoint\":\"bp-$i\",\"riskReason\":\"biz-$i\",\"impactAnalysis\":\"imp-$i\",\"options\":[\"A\",\"B\"],\"recommendedOption\":\"A\"}" >/dev/null &
+  bash "$AUTO_STATE" queue-pending --session "$SID1" --json "{\"category\":\"external-blocker-requires-human\",\"threadId\":\"th-pend-$i\",\"threadLink\":\"[Pend $i](thread://th-pend-$i)\",\"blockingPoint\":\"bp-$i\",\"riskReason\":\"ext-$i\",\"impactAnalysis\":\"imp-$i\",\"options\":[\"A\",\"B\"],\"recommendedOption\":\"A\"}" >/dev/null &
   pids="$pids $!"
 done
 conc_ok=1
@@ -288,9 +298,9 @@ for p in $pids; do
 done
 expect "all 8 concurrent flock writers exited 0" "1" "$conc_ok"
 st_conc=$(bash "$AUTO_STATE" status --session "$SID1")
-# Previously 4 autoDecisions + 4 new = 8; previously 1 pendingDecision + 4 new = 5
-expect "flock preserved all concurrent autoDecisions (8) and pendingDecisions (5)" \
-  "8:5" "$(printf '%s\n' "$st_conc" | kv AUTO_DECISIONS_COUNT):$(printf '%s\n' "$st_conc" | kv PENDING_DECISIONS_COUNT)"
+# Previously 5 autoDecisions + 4 new = 9; previously 1 pendingDecision + 4 new = 5
+expect "flock preserved all concurrent autoDecisions (9) and pendingDecisions (5)" \
+  "9:5" "$(printf '%s\n' "$st_conc" | kv AUTO_DECISIONS_COUNT):$(printf '%s\n' "$st_conc" | kv PENDING_DECISIONS_COUNT)"
 
 # ==============================================================================
 # 10. Clean disable + structured Chinese audit report + idempotency + fresh re-enable
@@ -299,9 +309,9 @@ dis1=$(bash "$AUTO_STATE" disable \
   --session "$SID1" \
   --schedule-cleanup-status deleted \
   --schedule-cleanup-note "deleted via delete_scheduled_task" \
-  --active-threads-json '[{"threadId":"th-a","link":"[Task A](thread://th-a)","title":"Task A","branch":"feat/task-a","stage":"completed","status":"PR #42 merged"},{"threadId":"th-c","link":"[Task C](thread://th-c)","title":"Task C","branch":"feat/task-c","stage":"stage3-cr-pr","status":"paused-pending-user"}]')
+  --active-threads-json '[{"threadId":"th-a","link":"[Task A](thread://th-a)","title":"Task A","branch":"feat/task-a","stage":"completed","status":"PR #42 merged"},{"threadId":"th-d","link":"[Task D](thread://th-d)","title":"Task D","branch":"feat/task-d","stage":"stage2-impl","status":"waiting-external-secret"}]')
 expect "disable with verified schedule cleanup succeeds" \
-  "0:0:deleted:8:5:1" \
+  "0:0:deleted:9:5:1" \
   "$?:$(printf '%s\n' "$dis1" | kv ACTIVE):$(printf '%s\n' "$dis1" | kv SCHEDULE_CLEANUP_STATUS):$(printf '%s\n' "$dis1" | kv AUTO_DECISIONS_COUNT):$(printf '%s\n' "$dis1" | kv PENDING_DECISIONS_COUNT):$(printf '%s\n' "$dis1" | kv PATROL_COUNT)"
 ARCH1=$(printf '%s\n' "$dis1" | kv ARCHIVE_FILE)
 [ -f "$ARCH1" ] && ok || bad "archive snapshot not written on disable"
@@ -311,19 +321,22 @@ dis1_dup=$(bash "$AUTO_STATE" disable --session "$SID1")
 expect "repeat disable is idempotent (IDEMPOTENT_NOOP=1)" "0:1:0" "$?:$(printf '%s\n' "$dis1_dup" | kv IDEMPOTENT_NOOP):$(printf '%s\n' "$dis1_dup" | kv ACTIVE)"
 
 # Post-disable fail-closed check
-bash "$AUTO_STATE" record-decision --session "$SID1" --json '{"category":"low-risk-tech-confirm","affectsBusinessFlow":false,"affectsUxInteraction":false,"isDestructive":false,"touchesRulesOrAuth":false,"riskConfidence":"clear-low","threadId":"t","threadLink":"l","summary":"s","recommendedChoice":"c","rationale":"r","evidence":"e"}' >/dev/null 2>&1
+bash "$AUTO_STATE" record-decision --session "$SID1" --json '{"category":"low-risk-tech-confirm","affectsBusinessFlow":false,"affectsUxInteraction":false,"isDestructive":false,"touchesRulesOrAuth":false,"riskConfidence":"clear-low","threadId":"t","threadLink":"l","summary":"s","availableOptions":["A","B"],"recommendedChoice":"c","rationale":"r","evidence":"e"}' >/dev/null 2>&1
 expect "record-decision rejected after disable" "2" "$?"
 
-# Structured Chinese closure report verification
+# Structured Chinese closure report verification (incl. all availableOptions & risk levels!)
 rep1=$(bash "$AUTO_STATE" report --session "$SID1")
 expect "report exits 0" "0" "$?"
-printf '%s\n' "$rep1" | grep -q '清单 A：自主模式期间已替用户决策事项（共 8 项）' && ok || bad "report missing Checklist A count"
-printf '%s\n' "$rep1" | grep -q '清单 B：搁置待用户统一拍板的高风险 / 业务流程改动事项（共 5 项）' && ok || bad "report missing Checklist B count"
+printf '%s\n' "$rep1" | grep -q '清单 A：自主模式期间已替用户决策事项（共 9 项）' && ok || bad "report missing Checklist A count"
+printf '%s\n' "$rep1" | grep -q '清单 B：物理阻塞待用户介入事项（共 5 项）' && ok || bad "report missing Checklist B count"
+printf '%s\n' "$rep1" | grep -q '当时全部可选项' && ok || bad "report missing availableOptions heading"
+printf '%s\n' "$rep1" | grep -q '方案 A：标记为已知风险并直接收敛（推荐）' && printf '%s\n' "$rep1" | grep -q '方案 B：仅接受部分低 ROI 项并修复其余' && printf '%s\n' "$rep1" | grep -q '方案 C：全部回炉修复' && ok || bad "report missing full availableOptions items for AD-001"
+printf '%s\n' "$rep1" | grep -q '高风险' && printf '%s\n' "$rep1" | grep -q '弹窗关闭快捷键与默认主按钮行为取舍' && printf '%s\n' "$rep1" | grep -q '方案 B：调整默认主按钮并更新快捷键' && printf '%s\n' "$rep1" | grep -q '方案 C：跳过此项保留原状' && ok || bad "report missing high-risk AD-005 & its availableOptions"
 printf '%s\n' "$rep1" | grep -q '巡检与清理回执' && ok || bad "report missing Patrol & Cleanup Receipt section"
 printf '%s\n' "$rep1" | grep -q 'sched-1001' && printf '%s\n' "$rep1" | grep -q '`deleted`' && ok || bad "report missing deleted scheduledTaskId receipt"
 printf '%s\n' "$rep1" | grep -q 'https://github.com/org/repo/pull/42' && printf '%s\n' "$rep1" | grep -q "$SHA_HEAD" && printf '%s\n' "$rep1" | grep -q 'squash' && ok || bad "report missing PR auto-merge evidence"
 printf '%s\n' "$rep1" | grep -q 'abcdef0123456789' && ok || bad "report missing 4r riskFp evidence"
-printf '%s\n' "$rep1" | grep -q 'Step 5a 交互逻辑门禁' && ok || bad "report missing Checklist B blockingPoint"
+printf '%s\n' "$rep1" | grep -q '缺少外部服务 API Token' && ok || bad "report missing Checklist B blockingPoint"
 printf '%s\n' "$rep1" | grep -q 'PR #42 merged' && ok || bad "report missing active threads snapshot"
 
 # Re-enabling starts a brand new session with clean ledgers and multi-branch --allow-merge-targets

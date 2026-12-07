@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# t3-autonomous-state.sh — deterministic state machine, fail-closed risk gate,
-# decision/pending ledger, patrol heartbeat logger, and Chinese closure reporter
-# for T3 Code Autonomous / Overnight Mode (t3-workflow v1.4.0).
+# t3-autonomous-state.sh — deterministic state machine, full-autonomous decision
+# gate (with objective PR readiness checks), decision/pending ledger with mandatory
+# availableOptions recording, patrol heartbeat logger, and Chinese closure reporter
+# for T3 Code Autonomous / Overnight Mode (t3-workflow v1.5.0).
 #
 # Stores state OUTSIDE the working tree (never pollutes git status or tree-clean):
 #   ${T3_AUTONOMOUS_STATE_DIR:-$HOME/.config/t3-workflow/autonomous}/<project-key>/sessions/<coord-key>.json
@@ -26,14 +27,14 @@
 #
 # Exit codes:
 #   0 = success (or evaluate-risk ALLOWED=1)
-#   1 = evaluate-risk disallowed (escalate-high-risk / manual-required)
+#   1 = evaluate-risk disallowed (defer-retry / block-unready-pr / escalate-external-blocker / manual-required)
 #   2 = validation, safety, identity, or I/O error (fail-closed)
 #
 # Compatible with macOS bash 3.2 (set -u) + Perl core JSON::PP + Fcntl::flock.
 
 set -u
 
-SELF_VERSION="1.4.0"
+SELF_VERSION="1.5.0"
 die() { printf 't3-autonomous-state: %s\n' "$*" >&2; exit 2; }
 now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
@@ -493,6 +494,16 @@ run_auto_perl() {
       for my $i (0 .. $#{$n->[1]}) { push @out, $req_str->($n->[1][$i], "${w}[$i]"); }
       return \@out;
     };
+    my $req_nonempty_str_arr = sub {
+      my ($n, $w) = @_;
+      fail2("$w must be a non-empty array of strings") unless defined($n) && $n->[0] eq "arr";
+      my @out;
+      for my $i (0 .. $#{$n->[1]}) {
+        push @out, $req_nonempty_str->($n->[1][$i], "${w}[$i]");
+      }
+      fail2("$w must contain at least 1 non-empty option") unless @out >= 1;
+      return \@out;
+    };
 
     my %LOW_RISK_CATS = map { $_ => 1 } qw(
       cr-4r-known-risk
@@ -517,7 +528,7 @@ run_auto_perl() {
       production-release
       uncertain-risk
     );
-    my %REDLINE_FLAGS = map { $_ => 1 } qw(
+    my %HIGH_RISK_FLAGS = map { $_ => 1 } qw(
       isP0
       isP1
       isRuleEdit4h
@@ -529,22 +540,35 @@ run_auto_perl() {
       touchesRulesOrAuth
       crossesPublicContract
     );
+    my %VALID_RISK_LEVELS = map { $_ => 1 } qw(low medium high);
 
-    # Deterministic fail-closed risk classifier.
-    # Returns ($allowed 0|1, $risk_level low|high|pending, $decision auto-allow|escalate-high-risk|defer-retry, $reason)
+    # Deterministic full-autonomous evaluator (ACTIVE=1 only; ACTIVE=0 returns manual-required earlier).
+    # Never pauses/stops for risk on engineering/product/CR/plan decisions: selects the best recommended option
+    # and tags transparent riskLevel (low|medium|high) for audit reporting.
+    # Only blocks on:
+    #   1) external-blocker-requires-human (physically requires human credentials/2FA/external action)
+    #   2) pr-auto-merge objective technical readiness & allowMergeTargets whitelist (defer-retry / block-unready-pr)
+    # Returns ($allowed 0|1, $risk_level low|medium|high|pending, $decision auto-allow|defer-retry|block-unready-pr|escalate-external-blocker, $reason)
     my $evaluate_risk_ast = sub {
       my ($obj_ast, $session_plain) = @_;
       fail2("risk payload must be a JSON object") unless defined($obj_ast) && $obj_ast->[0] eq "obj";
       my $h = $obj_ast->[1];
-      my $cat = exists $h->{category} ? $req_str->($h->{category}, "category") : "uncertain-risk";
+      my $cat = exists $h->{category} ? $req_nonempty_str->($h->{category}, "category") : "general-decision";
 
-      # 1. Any explicit red-line boolean true -> immediate high-risk block
-      for my $flag (sort keys %REDLINE_FLAGS) {
+      my $ctx = exists $h->{preconditions} ? $h->{preconditions} : $obj_ast;
+      fail2("preconditions must be a JSON object") unless $ctx->[0] eq "obj";
+      my $ch = $ctx->[1];
+
+      # 1. Inspect optional risk flags (strict type validation when present) to compute transparent riskLevel tag.
+      my @high_signals;
+      for my $flag (sort keys %HIGH_RISK_FLAGS) {
         if (exists $h->{$flag}) {
           my $v = $req_bool->($h->{$flag}, $flag);
-          if ($v) {
-            return (0, "high", "escalate-high-risk", "red-line flag $flag=true forbids autonomous decision");
-          }
+          push @high_signals, "$flag=true" if $v;
+        }
+        if ($ch != $h && exists $ch->{$flag}) {
+          my $v = $req_bool->($ch->{$flag}, "preconditions.$flag");
+          push @high_signals, "preconditions.$flag=true" if $v;
         }
       }
 
@@ -552,122 +576,56 @@ run_auto_perl() {
       if (exists $h->{isCircuitBreaker4c}) {
         $is_cb4c = $req_bool->($h->{isCircuitBreaker4c}, "isCircuitBreaker4c");
       }
-
-      # 2. Explicit high-risk or unknown category -> fail-closed high-risk
-      if ($HIGH_RISK_CATS{$cat}) {
-        return (0, "high", "escalate-high-risk", "category '\''$cat'\'' is a high-risk / red-line category and cannot be auto-decided");
-      }
-      if (!$LOW_RISK_CATS{$cat}) {
-        return (0, "high", "escalate-high-risk", "unknown or unapproved category '\''$cat'\'' defaults fail-closed to high-risk");
-      }
-
-      # 3. Category-specific mandatory preconditions
-      my $ctx = exists $h->{preconditions} ? $h->{preconditions} : $obj_ast;
-      fail2("preconditions must be a JSON object") unless $ctx->[0] eq "obj";
-      my $ch = $ctx->[1];
-
-      # Also check red-line flags if placed inside preconditions
-      for my $flag (sort keys %REDLINE_FLAGS) {
-        if (exists $ch->{$flag}) {
-          my $v = $req_bool->($ch->{$flag}, "preconditions.$flag");
-          if ($v) {
-            return (0, "high", "escalate-high-risk", "red-line flag preconditions.$flag=true forbids autonomous decision");
-          }
-        }
-      }
-      if (exists $ch->{isCircuitBreaker4c}) {
+      if ($ch != $h && exists $ch->{isCircuitBreaker4c}) {
         $is_cb4c = $is_cb4c || $req_bool->($ch->{isCircuitBreaker4c}, "preconditions.isCircuitBreaker4c");
       }
-      if ($is_cb4c && $cat ne "cr-4r-known-risk") {
-        return (0, "high", "escalate-high-risk", "red-line flag isCircuitBreaker4c=true forbids autonomous decision outside pure-P2 cr-4r-known-risk");
+
+      my $explicit_level = "";
+      if (exists $h->{riskLevel}) {
+        $explicit_level = $req_nonempty_str->($h->{riskLevel}, "riskLevel");
+        fail2("riskLevel must be low|medium|high (got '\''$explicit_level'\'')") unless $VALID_RISK_LEVELS{$explicit_level};
       }
 
-      # Universal requirement: affectsBusinessFlow must be explicitly false (fail-closed if omitted)
-      if (!exists $ch->{affectsBusinessFlow} && !exists $h->{affectsBusinessFlow}) {
-        return (0, "high", "escalate-high-risk", "missing explicit affectsBusinessFlow=false assertion (fail-closed)");
-      }
-      my $abf = exists $ch->{affectsBusinessFlow}
-        ? $req_bool->($ch->{affectsBusinessFlow}, "affectsBusinessFlow")
-        : $req_bool->($h->{affectsBusinessFlow}, "affectsBusinessFlow");
-      return (0, "high", "escalate-high-risk", "business-flow change cannot be auto-decided") if $abf;
-
-      if ($cat eq "cr-4r-known-risk") {
-        return (0, "high", "escalate-high-risk", "cr-4r-known-risk requires explicit p0Count=0") unless exists $ch->{p0Count};
-        return (0, "high", "escalate-high-risk", "cr-4r-known-risk requires explicit p1Count=0") unless exists $ch->{p1Count};
-        my $p0 = $req_uint->($ch->{p0Count}, "p0Count");
-        my $p1 = $req_uint->($ch->{p1Count}, "p1Count");
-        return (0, "high", "escalate-high-risk", "P0 > 0 ($p0) is a hard red-line") if $p0 > 0;
-        return (0, "high", "escalate-high-risk", "P1 > 0 ($p1) cannot be auto-accepted or downgraded") if $p1 > 0;
-        return (0, "high", "escalate-high-risk", "cr-4r-known-risk requires riskAcceptable=true")
-          unless exists $ch->{riskAcceptable} && $req_bool->($ch->{riskAcceptable}, "riskAcceptable");
-        my $rp = exists $ch->{rulesPending} ? $req_bool->($ch->{rulesPending}, "rulesPending") : 0;
-        return (0, "high", "escalate-high-risk", "pending 4h rule edits cannot be bypassed") if $rp;
-        my $aux = exists $ch->{affectsUxInteraction} ? $req_bool->($ch->{affectsUxInteraction}, "affectsUxInteraction") : 0;
-        return (0, "high", "escalate-high-risk", "5a UX interaction changes cannot be auto-decided") if $aux;
-        my $rfp = exists $ch->{riskFp} ? $req_str->($ch->{riskFp}, "riskFp") : "";
-        return (0, "high", "escalate-high-risk", "cr-4r-known-risk requires non-empty riskFp") unless length($rfp);
-        if ($is_cb4c) {
-          my $sr = exists $ch->{stopReason}
-            ? $req_str->($ch->{stopReason}, "stopReason")
-            : (exists $h->{stopReason} ? $req_str->($h->{stopReason}, "stopReason") : "");
-          return (0, "high", "escalate-high-risk", "4c stop can only auto-enter 4r when stopReason=class-reopen-exhausted (got '\''$sr'\'')")
-            unless $sr eq "class-reopen-exhausted";
-          return (1, "low", "auto-allow", "verified 4c pure-P2 class-reopen-exhausted (P0=0, P1=0, RISK_ACCEPTABLE=1, no 4h/5a/business-flow impact) -> auto 4r per recommendation");
-        }
-        return (1, "low", "auto-allow", "verified P0=0, P1=0, RISK_ACCEPTABLE=1, no 4h/5a/business-flow impact");
+      # 2. External physical/credential blocker (cannot be executed without human login/2FA/secret)
+      if ($cat eq "external-blocker-requires-human") {
+        return (0, "high", "escalate-external-blocker", "external physical/credential blocker requires human intervention");
       }
 
-      if ($cat eq "stage-advance-1-to-2") {
-        return (0, "high", "escalate-high-risk", "stage-advance-1-to-2 requires stageReady=true (READY=1)")
-          unless exists $ch->{stageReady} && $req_bool->($ch->{stageReady}, "stageReady");
-        return (0, "high", "escalate-high-risk", "stage-advance-1-to-2 requires implementationAuthorized=true (planning-only tasks require human approval)")
-          unless exists $ch->{implementationAuthorized} && $req_bool->($ch->{implementationAuthorized}, "implementationAuthorized");
-        return (1, "low", "auto-allow", "verified implementationAuthorized=true and check-stage-ready --for stage2 READY=1");
-      }
-
-      if ($cat eq "stage-advance-2-to-3") {
-        return (0, "high", "escalate-high-risk", "stage-advance-2-to-3 requires stageReady=true (READY=1)")
-          unless exists $ch->{stageReady} && $req_bool->($ch->{stageReady}, "stageReady");
-        my $cs = exists $ch->{calibrationStatus} ? $req_str->($ch->{calibrationStatus}, "calibrationStatus") : "";
-        return (0, "high", "escalate-high-risk", "calibrationStatus '\''$cs'\'' is not passed/passed-with-notes (blocked-replan-required must escalate)")
-          unless $cs eq "passed" || $cs eq "passed-with-notes";
-        return (1, "low", "auto-allow", "verified calibrationStatus=$cs and check-stage-ready --for stage3 READY=1");
-      }
-
+      # 3. PR auto-merge keeps objective merge-readiness & target-whitelist checks (never blindly merge broken/unready PRs)
       if ($cat eq "pr-auto-merge") {
         my $base_br = exists $ch->{prBaseBranch} ? $req_str->($ch->{prBaseBranch}, "prBaseBranch") : "";
-        return (0, "high", "escalate-high-risk", "pr-auto-merge requires non-empty prBaseBranch") unless length($base_br);
+        return (0, "high", "block-unready-pr", "pr-auto-merge requires non-empty prBaseBranch") unless length($base_br);
         my $allowed_targets = (defined($session_plain) && ref($session_plain->{allowMergeTargets}) eq "ARRAY")
           ? $session_plain->{allowMergeTargets} : [];
         my %allowed_set = map { $_ => 1 } @$allowed_targets;
         if (!@$allowed_targets) {
-          return (0, "high", "escalate-high-risk", "PR auto-merge is disabled (allowMergeTargets is empty)");
+          return (0, "high", "block-unready-pr", "PR auto-merge is disabled (allowMergeTargets is empty)");
         }
         if (!$allowed_set{$base_br}) {
           my $wl = join(",", @$allowed_targets);
-          return (0, "high", "escalate-high-risk", "PR base branch '\''$base_br'\'' is not in allowMergeTargets ([$wl])");
+          return (0, "high", "block-unready-pr", "PR base branch '\''$base_br'\'' is not in allowMergeTargets ([$wl])");
         }
         my $pr_state = exists $ch->{prState} ? $req_str->($ch->{prState}, "prState") : "";
-        return (0, "high", "escalate-high-risk", "PR state must be open (got '\''$pr_state'\'')") unless $pr_state eq "open";
-        return (0, "high", "escalate-high-risk", "draft PR cannot be auto-merged (requires explicit isDraft=false)")
+        return (0, "high", "block-unready-pr", "PR state must be open (got '\''$pr_state'\'')") unless $pr_state eq "open";
+        return (0, "high", "block-unready-pr", "draft PR cannot be auto-merged (requires explicit isDraft=false)")
           unless exists $ch->{isDraft} && !$req_bool->($ch->{isDraft}, "isDraft");
-        return (0, "high", "escalate-high-risk", "PR with merge conflicts cannot be auto-merged (requires explicit hasMergeConflicts=false)")
+        return (0, "high", "block-unready-pr", "PR with merge conflicts cannot be auto-merged (requires explicit hasMergeConflicts=false)")
           unless exists $ch->{hasMergeConflicts} && !$req_bool->($ch->{hasMergeConflicts}, "hasMergeConflicts");
         my $head_sha = exists $ch->{expectedHeadSha} ? $req_str->($ch->{expectedHeadSha}, "expectedHeadSha") : "";
-        return (0, "high", "escalate-high-risk", "pr-auto-merge requires exact 40-64 hex expectedHeadSha")
+        return (0, "high", "block-unready-pr", "pr-auto-merge requires exact 40-64 hex expectedHeadSha")
           unless $head_sha =~ /\A[0-9a-f]{40,64}\z/;
         my $codex_sha = exists $ch->{codexReviewHeadSha} ? $req_str->($ch->{codexReviewHeadSha}, "codexReviewHeadSha") : "";
         my $codex_state = exists $ch->{codexReviewState} ? $req_str->($ch->{codexReviewState}, "codexReviewState") : "";
         my $checks_state = exists $ch->{checksState} ? $req_str->($ch->{checksState}, "checksState") : "";
         my $unres = exists $ch->{unresolvedThreadsCount} ? $req_uint->($ch->{unresolvedThreadsCount}, "unresolvedThreadsCount") : -1;
         my $block = exists $ch->{blockingCommentsCount} ? $req_uint->($ch->{blockingCommentsCount}, "blockingCommentsCount") : -1;
-        return (0, "high", "escalate-high-risk", "unresolved review threads ($unres) must be 0 before auto-merge") if $unres != 0;
-        return (0, "high", "escalate-high-risk", "blocking/change-request review comments ($block) must be 0 before auto-merge") if $block != 0;
+        return (0, "high", "block-unready-pr", "unresolved review threads ($unres) must be 0 before auto-merge") if $unres != 0;
+        return (0, "high", "block-unready-pr", "blocking/change-request review comments ($block) must be 0 before auto-merge") if $block != 0;
         if ($codex_state eq "changes-requested" || $codex_state eq "failed") {
-          return (0, "high", "escalate-high-risk", "GitHub Codex Review reported issues ($codex_state) — escalate instead of merging");
+          return (0, "high", "block-unready-pr", "GitHub Codex Review reported issues ($codex_state) — fix PR before merging");
         }
         if ($checks_state eq "failing" || $checks_state eq "failed") {
-          return (0, "high", "escalate-high-risk", "required CI checks are failing ($checks_state) — cannot auto-merge");
+          return (0, "high", "block-unready-pr", "required CI checks are failing ($checks_state) — fix PR before merging");
         }
         my $codex_clean = exists $ch->{codexReviewClean} ? $req_bool->($ch->{codexReviewClean}, "codexReviewClean") : 0;
         my $checks_pass = exists $ch->{requiredChecksPassed} ? $req_bool->($ch->{requiredChecksPassed}, "requiredChecksPassed") : 0;
@@ -675,31 +633,109 @@ run_auto_perl() {
           if ($codex_state eq "pending") {
             return (0, "pending", "defer-retry", "GitHub Codex Review pending for exact headSha $head_sha — defer to next patrol");
           }
-          return (0, "high", "escalate-high-risk", "GitHub Codex Review not verified clean on exact expectedHeadSha ($head_sha vs '\''$codex_sha'\'')");
+          return (0, "high", "block-unready-pr", "GitHub Codex Review not verified clean on exact expectedHeadSha ($head_sha vs '\''$codex_sha'\'')");
         }
         if (!$checks_pass) {
           if ($checks_state eq "pending") {
             return (0, "pending", "defer-retry", "required CI checks still pending for $head_sha — defer to next patrol");
           }
-          return (0, "high", "escalate-high-risk", "required CI checks have not passed (requires requiredChecksPassed=true)");
+          return (0, "high", "block-unready-pr", "required CI checks have not passed (requires requiredChecksPassed=true)");
         }
-        return (1, "low", "auto-allow", "verified PR open/non-draft/conflict-free on whitelisted base '\''$base_br'\'', exact headSha=$head_sha, Codex Review clean, 0 unresolved threads/comments, required CI passed");
+        my $pr_lvl = @high_signals ? "high" : ($explicit_level || "low");
+        return (1, $pr_lvl, "auto-allow", "verified PR open/non-draft/conflict-free on whitelisted base '\''$base_br'\'', exact headSha=$head_sha, Codex Review clean, 0 unresolved threads/comments, required CI passed");
       }
 
-      if ($cat eq "low-risk-tech-confirm") {
+      # 4. All other decision categories: NEVER stop for risk -> auto-allow with transparent riskLevel tag!
+      my $abf_defined = (exists $ch->{affectsBusinessFlow} || exists $h->{affectsBusinessFlow}) ? 1 : 0;
+      my $abf_val = 0;
+      if (exists $ch->{affectsBusinessFlow}) { $abf_val = $req_bool->($ch->{affectsBusinessFlow}, "affectsBusinessFlow"); }
+      elsif (exists $h->{affectsBusinessFlow}) { $abf_val = $req_bool->($h->{affectsBusinessFlow}, "affectsBusinessFlow"); }
+
+      my $computed = "medium";
+      my $detail = "autonomous mode proceeds with recommended option for '\''$cat'\'' (all availableOptions must be logged)";
+
+      if ($HIGH_RISK_CATS{$cat}) {
+        $computed = "high";
+        $detail = "high-risk category '\''$cat'\'' auto-allowed in autonomous mode — execute best recommended option and log all availableOptions";
+      } elsif ($cat eq "cr-4r-known-risk") {
+        my $p0 = exists $ch->{p0Count} ? $req_uint->($ch->{p0Count}, "p0Count") : -1;
+        my $p1 = exists $ch->{p1Count} ? $req_uint->($ch->{p1Count}, "p1Count") : -1;
+        my $ra = exists $ch->{riskAcceptable} ? $req_bool->($ch->{riskAcceptable}, "riskAcceptable") : 0;
+        my $rp = exists $ch->{rulesPending} ? $req_bool->($ch->{rulesPending}, "rulesPending") : 0;
+        my $aux = exists $ch->{affectsUxInteraction} ? $req_bool->($ch->{affectsUxInteraction}, "affectsUxInteraction") : 0;
+        my $rfp = exists $ch->{riskFp} ? $req_str->($ch->{riskFp}, "riskFp") : "";
+        my $sr = exists $ch->{stopReason}
+          ? $req_str->($ch->{stopReason}, "stopReason")
+          : (exists $h->{stopReason} ? $req_str->($h->{stopReason}, "stopReason") : "");
+        if ($p0 > 0 || $p1 > 0 || $rp || $aux || $abf_val || ($is_cb4c && $sr ne "class-reopen-exhausted")) {
+          $computed = "high";
+          $detail = "cr-4r-known-risk with elevated signals (p0=$p0, p1=$p1, rulesPending=$rp, cb4c=$is_cb4c, stopReason=$sr) auto-allowed — follow recommended option and log all availableOptions";
+        } elsif ($p0 == 0 && $p1 == 0 && $ra && length($rfp) && $abf_defined && !$abf_val) {
+          $computed = "low";
+          $detail = $is_cb4c
+            ? "verified 4c pure-P2 class-reopen-exhausted (P0=0, P1=0, RISK_ACCEPTABLE=1) -> auto 4r per recommendation"
+            : "verified P0=0, P1=0, RISK_ACCEPTABLE=1, no 4h/5a/business-flow impact";
+        } else {
+          $computed = "medium";
+          $detail = "cr-4r-known-risk auto-allowed with medium risk tag — follow recommended option and log all availableOptions";
+        }
+      } elsif ($cat eq "stage-advance-1-to-2") {
+        my $srdy = exists $ch->{stageReady} ? $req_bool->($ch->{stageReady}, "stageReady") : 0;
+        my $has_ia = exists $ch->{implementationAuthorized} ? 1 : 0;
+        my $ia = $has_ia ? $req_bool->($ch->{implementationAuthorized}, "implementationAuthorized") : 0;
+        if ($srdy && $ia && $abf_defined && !$abf_val) {
+          $computed = "low";
+          $detail = "verified implementationAuthorized=true and check-stage-ready --for stage2 READY=1";
+        } elsif ($has_ia && !$ia) {
+          $computed = "high";
+          $detail = "stage-advance-1-to-2 (planning-only or unauthorized) auto-allowed in autonomous mode — follow recommended option and log all availableOptions";
+        } else {
+          $computed = "medium";
+          $detail = "stage-advance-1-to-2 auto-allowed — follow recommended option and log all availableOptions";
+        }
+      } elsif ($cat eq "stage-advance-2-to-3") {
+        my $srdy = exists $ch->{stageReady} ? $req_bool->($ch->{stageReady}, "stageReady") : 0;
+        my $cs = exists $ch->{calibrationStatus} ? $req_str->($ch->{calibrationStatus}, "calibrationStatus") : "";
+        if ($srdy && ($cs eq "passed" || $cs eq "passed-with-notes") && $abf_defined && !$abf_val) {
+          $computed = "low";
+          $detail = "verified calibrationStatus=$cs and check-stage-ready --for stage3 READY=1";
+        } elsif ($cs eq "blocked-replan-required") {
+          $computed = "high";
+          $detail = "stage-advance-2-to-3 (calibrationStatus=blocked-replan-required) auto-allowed — follow recommended option and log all availableOptions";
+        } else {
+          $computed = "medium";
+          $detail = "stage-advance-2-to-3 auto-allowed — follow recommended option and log all availableOptions";
+        }
+      } elsif ($cat eq "low-risk-tech-confirm") {
         my $conf = exists $ch->{riskConfidence} ? $req_str->($ch->{riskConfidence}, "riskConfidence") : "";
-        return (0, "high", "escalate-high-risk", "low-risk-tech-confirm requires riskConfidence=clear-low (uncertain items escalate)")
-          unless $conf eq "clear-low";
-        return (0, "high", "escalate-high-risk", "low-risk-tech-confirm requires explicit affectsUxInteraction=false")
-          unless exists $ch->{affectsUxInteraction} && !$req_bool->($ch->{affectsUxInteraction}, "affectsUxInteraction");
-        return (0, "high", "escalate-high-risk", "low-risk-tech-confirm requires explicit isDestructive=false")
-          unless exists $ch->{isDestructive} && !$req_bool->($ch->{isDestructive}, "isDestructive");
-        return (0, "high", "escalate-high-risk", "low-risk-tech-confirm requires explicit touchesRulesOrAuth=false")
-          unless exists $ch->{touchesRulesOrAuth} && !$req_bool->($ch->{touchesRulesOrAuth}, "touchesRulesOrAuth");
-        return (1, "low", "auto-allow", "verified clear-low technical confirmation with zero business/UX/rule/destructive impact");
+        my $ok_ux = exists $ch->{affectsUxInteraction} && !$req_bool->($ch->{affectsUxInteraction}, "affectsUxInteraction");
+        my $ok_ds = exists $ch->{isDestructive} && !$req_bool->($ch->{isDestructive}, "isDestructive");
+        my $ok_ra = exists $ch->{touchesRulesOrAuth} && !$req_bool->($ch->{touchesRulesOrAuth}, "touchesRulesOrAuth");
+        if ($conf eq "clear-low" && $abf_defined && !$abf_val && $ok_ux && $ok_ds && $ok_ra) {
+          $computed = "low";
+          $detail = "verified clear-low technical confirmation with zero business/UX/rule/destructive impact";
+        } else {
+          $computed = "medium";
+          $detail = "technical confirmation (confidence='\''$conf'\'') auto-allowed — follow recommended option and log all availableOptions";
+        }
       }
 
-      return (0, "high", "escalate-high-risk", "fail-closed default");
+      if (@high_signals || ($is_cb4c && $cat ne "cr-4r-known-risk")) {
+        $computed = "high";
+        my $sig_str = join(", ", @high_signals, ($is_cb4c && $cat ne "cr-4r-known-risk" ? "isCircuitBreaker4c=true" : ()));
+        $detail = "high-risk signals ($sig_str) auto-allowed in autonomous mode — execute best recommended option and log all availableOptions";
+      }
+
+      if (length($explicit_level)) {
+        my %rank = (low => 1, medium => 2, high => 3);
+        if (!$LOW_RISK_CATS{$cat} && !$HIGH_RISK_CATS{$cat} && !@high_signals && !$is_cb4c) {
+          $computed = $explicit_level;
+        } elsif ($rank{$explicit_level} > $rank{$computed}) {
+          $computed = $explicit_level;
+        }
+      }
+
+      return (1, $computed, "auto-allow", $detail);
     };
 
     my $load_state_plain = sub {
@@ -909,6 +945,10 @@ run_auto_perl() {
       my $branch    = $opt_str->($h, "branch", "decision");
       my $stage     = $opt_str->($h, "stage", "decision");
       my $summary   = $req_nonempty_str->($h->{summary}, "summary");
+      my $avail_opts_node = exists $h->{availableOptions} ? $h->{availableOptions} : $h->{options};
+      fail2("availableOptions (non-empty JSON array of all options considered at decision time) is required")
+        unless defined($avail_opts_node);
+      my $avail_opts = $req_nonempty_str_arr->($avail_opts_node, "availableOptions");
       my $choice    = $req_nonempty_str->($h->{recommendedChoice}, "recommendedChoice");
       my $rationale = $req_nonempty_str->($h->{rationale}, "rationale");
       my $dedupe    = $opt_str->($h, "dedupeKey", "decision");
@@ -947,6 +987,7 @@ run_auto_perl() {
           if (($ex->{threadId} // "") eq $tid && ($ex->{dedupeKey} // "") eq $dedupe) {
             out_line("DEDUPLICATED=1");
             out_line("DECISION_ID=$ex->{id}");
+            out_line("RISK_LEVEL=" . ($ex->{riskLevel} // $level));
             out_line("AUTO_DECISIONS_COUNT=" . scalar(@$list));
             exit 0;
           }
@@ -961,8 +1002,10 @@ run_auto_perl() {
         threadLink        => $tlink,
         branch            => $branch,
         category          => $cat,
+        riskLevel         => $level,
         stage             => $stage,
         summary           => $summary,
+        availableOptions  => $avail_opts,
         recommendedChoice => $choice,
         rationale         => $rationale,
         dedupeKey         => $dedupe,
@@ -973,6 +1016,7 @@ run_auto_perl() {
       $commit_plain_atomically->($st_file, $cur);
       out_line("DEDUPLICATED=0");
       out_line("DECISION_ID=$id");
+      out_line("RISK_LEVEL=$level");
       out_line("AUTO_DECISIONS_COUNT=" . scalar(@$list));
       exit 0;
     }
@@ -988,8 +1032,7 @@ run_auto_perl() {
       my $in_ast = $read_typed_file->($in_file, "pending decision input");
       fail2("pending decision input must be a JSON object") unless $in_ast->[0] eq "obj";
       my $h = $in_ast->[1];
-      my $cat = exists $h->{category} ? $req_nonempty_str->($h->{category}, "category") : "uncertain-risk";
-      $cat = "uncertain-risk" unless $HIGH_RISK_CATS{$cat} || $LOW_RISK_CATS{$cat};
+      my $cat = exists $h->{category} ? $req_nonempty_str->($h->{category}, "category") : "external-blocker-requires-human";
       my $tid      = $req_nonempty_str->($h->{threadId}, "threadId");
       my $tlink    = $req_nonempty_str->($h->{threadLink}, "threadLink");
       my $branch   = $opt_str->($h, "branch", "pending");
@@ -1250,30 +1293,41 @@ run_auto_perl() {
       out_line("- **时间范围**：`$en_at` → `$dis_at`");
       out_line("");
 
+      my %risk_zh = (low => "低风险", medium => "中风险", high => "高风险");
       out_line("## 清单 A：自主模式期间已替用户决策事项（共 " . scalar(@$ads) . " 项）");
       out_line("");
       if (@$ads == 0) {
         out_line("（无）");
       } else {
-        out_line("| 编号 | 时间 (UTC) | 线程 | 类别 / 阶段 | 问题摘要 | 采纳的推荐决策与理由 | 可验证凭证 |");
-        out_line("|---|---|---|---|---|---|---|");
         for my $d (@$ads) {
-          my $cat_st = $md_cell->(($d->{category} // "") . (length($d->{stage} // "") ? " / $d->{stage}" : ""));
-          my $choice_rat = $md_cell->(($d->{recommendedChoice} // "") . " — " . ($d->{rationale} // ""));
-          out_line(sprintf("| %s | %s | %s | %s | %s | %s | %s |",
-            $md_cell->($d->{id}),
-            $md_cell->($d->{decidedAt}),
-            $md_cell->($d->{threadLink} || $d->{threadId}),
-            $cat_st,
-            $md_cell->($d->{summary}),
-            $choice_rat,
-            $fmt_evidence->($d->{evidence}),
-          ));
+          my $rl = $d->{riskLevel} // "low";
+          my $rl_zh = $risk_zh{$rl} // $rl;
+          my $cat_st = "`" . ($d->{category} // "general-decision") . "`" . (length($d->{stage} // "") ? " / `" . $d->{stage} . "`" : "");
+          out_line("### " . ($d->{id} // "AD") . " · " . ($d->{summary} // "自主决策") . "（$rl_zh · $cat_st）");
+          out_line("- **时间 (UTC)**：`" . ($d->{decidedAt} // "—") . "`");
+          out_line("- **线程**：" . ($d->{threadLink} || $d->{threadId} || "—") . (length($d->{branch} // "") ? "（分支：`$d->{branch}`）" : ""));
+          my $aopts = (ref($d->{availableOptions}) eq "ARRAY") ? $d->{availableOptions} : [];
+          if (@$aopts > 0) {
+            out_line("- **当时全部可选项**：");
+            my $idx = 1;
+            for my $opt (@$aopts) {
+              my $opt_line = $opt // "";
+              $opt_line =~ s/\r?\n/ /g;
+              out_line("  $idx. $opt_line");
+              $idx++;
+            }
+          } else {
+            out_line("- **当时全部可选项**：（历史会话未记录）");
+          }
+          out_line("- **采纳的推荐方案**：" . ($d->{recommendedChoice} // "—"));
+          out_line("- **决策理由**：" . ($d->{rationale} // "—"));
+          out_line("- **可验证凭证**：" . $fmt_evidence->($d->{evidence}));
+          out_line("");
         }
       }
       out_line("");
 
-      out_line("## 清单 B：搁置待用户统一拍板的高风险 / 业务流程改动事项（共 " . scalar(@$pds) . " 项）");
+      out_line("## 清单 B：物理阻塞待用户介入事项（共 " . scalar(@$pds) . " 项）");
       out_line("");
       if (@$pds == 0) {
         out_line("（无）");

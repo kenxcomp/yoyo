@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # t3-cr-state.sh — configuration, branch state machine, active-round CAS coordinator,
-# and findings ledger for the t3-cr-loop T3 Code plugin (v1.4.3).
+# and findings ledger for the t3-cr-loop T3 Code plugin (v1.4.4).
 #
 # Subcommands:
 #   config-path
@@ -18,8 +18,8 @@
 #   round-summary [ROUND_DIR]
 #   cancel-round ROUND_DIR --owner T [--reason R]
 #   finish ROUND_DIR [--merged MERGED_JSON] [--dismissed-findings FILE] [--partial-approved REASON] [--ignore-project-config]
-#   ack-rules FP [--base REF] [--ignore-project-config] [NOTE...]
-#   downgrade-p1 P1_APPEAL_FP (--all | --classes C1,C2) [--base REF] [--ignore-project-config] --reason TEXT
+#   ack-rules FP [--base REF] [--autonomous-session SESSION_ID] [--ignore-project-config] [NOTE...]
+#   downgrade-p1 P1_APPEAL_FP (--all | --classes C1,C2) [--base REF] [--autonomous-session SESSION_ID] [--ignore-project-config] --reason TEXT
 #   accept-risk RISK_FP (--all | --classes C1,C2) [--base REF] [--ignore-project-config] [--scope-boundary TEXT] [--autonomous-session SESSION_ID] --reason TEXT
 #   mark-converged [--post-rebase] [--base REF] [--round ROUND_DIR] [--ignore-project-config]
 #   verify-final-gate --base REF [--head SHA] [--ignore-project-config]
@@ -40,7 +40,7 @@
 
 set -u
 
-SELF_VERSION="1.4.3"
+SELF_VERSION="1.4.4"
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 RULES="$HERE/review-rules.sh"
 PARSER="$HERE/parse-review.pl"
@@ -3153,7 +3153,7 @@ cmd_finish() {
     "p1_appeal_last_base_sha=" "p1_appeal_last_skip_p3=" "p1_appeal_last_tree_fp=" \
     "p1_appeal_last_head_moves=" "p1_appeal_last_classes=" "p1_appeal_last_remaining=" \
     "p1_appeal_last_all=" "p1_appeal_last_next_action=" "p1_appeal_last_next_fp=" \
-    "p1_appeal_last_risk_fp=" "p1_appeal_last_risk_classes=" \
+    "p1_appeal_last_risk_fp=" "p1_appeal_last_risk_classes=" "p1_appeal_last_autonomous_session=" \
     "active_round_dir=$new_ar"
 
   {
@@ -3187,16 +3187,23 @@ cmd_finish() {
 cmd_ack_rules() {
   resolve_paths; ensure_state
   fp="${1:-}"; [ $# -gt 0 ] && shift
-  base_arg=""; ign_arg=""
+  base_arg=""; auto_sess_arg=""; auto_sess_passed=0; ign_arg=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --base) [ $# -ge 2 ] || die "ack-rules: --base requires a value"; base_arg="$2"; shift 2 ;;
+      --autonomous-session) [ $# -ge 2 ] || die "ack-rules: --autonomous-session requires a session id"; auto_sess_arg="$2"; auto_sess_passed=1; shift 2 ;;
       --ignore-project-config) ign_arg=1; shift ;;
       --use-project-config) ign_arg=0; shift ;;
       *) break ;;
     esac
   done
   resolve_knobs "$ign_arg"
+  auto_sess_clean=""
+  if [ "$auto_sess_passed" -eq 1 ]; then
+    auto_sess_clean=$(printf '%s' "$auto_sess_arg" | tr -d '\r\n')
+    perl -e 'exit($ARGV[0] =~ /\A[A-Za-z0-9][A-Za-z0-9._:-]{3,79}\z/ && $ARGV[0] !~ /\.\./ ? 0 : 1)' -- "$auto_sess_clean" \
+      || die "ack-rules: invalid --autonomous-session id '$auto_sess_clean'"
+  fi
   pending=$(sget rules_pending_fp); pverdict=$(sget rules_pending_verdict)
   [ -n "$pending" ] && [ "$pverdict" = "needs-human" ] || die "ack-rules: no needs-human rule-file edits awaiting a person"
   [ "$fp" = "$pending" ] || die "ack-rules: fingerprint '$fp' does not match pending ($pending)"
@@ -3235,10 +3242,12 @@ cmd_ack_rules() {
 
   tx_dir="$STATE_DIR/tx-ack.$$"
   mkdir -p "$tx_dir" || die "cannot create $tx_dir"
+  ack_actor="approved by a person (fingerprint $fp)"
+  [ -n "$auto_sess_clean" ] && ack_actor="approved (autonomous-mode session $auto_sess_clean; fingerprint $fp)"
   {
     cat "$LEDGER" &&
-    printf -- '- note %s @%s: rule-file edits approved by a person (fingerprint %s)%s\n' \
-      "$(now_utc)" "$(git rev-parse --short HEAD)" "$fp" "${*:+ — $*}"
+    printf -- '- note %s @%s: rule-file edits %s%s\n' \
+      "$(now_utc)" "$(git rev-parse --short HEAD)" "$ack_actor" "${*:+ — $*}"
   } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare ack ledger"; }
 
   rc_h=""; rc_b=""; rc_p=""
@@ -3260,6 +3269,8 @@ cmd_ack_rules() {
   commit_tx "$tx_dir" ack-rules
   rm -rf "$tx_dir"
   printf 'ACKED=%s\nCLEAN_STREAK=%s\n' "$fp" "$new_cs"
+  [ -n "$auto_sess_clean" ] && printf 'AUTONOMOUS_SESSION=%s\n' "$auto_sess_clean"
+  return 0
 }
 
 cmd_downgrade_p1() {
@@ -3269,13 +3280,14 @@ cmd_downgrade_p1() {
     ''|-*) die "downgrade-p1: P1_APPEAL_FP positional argument is required before flags" ;;
     *) shift ;;
   esac
-  all_flag=0; classes_arg=""; base_arg=""; reason_arg=""; ign_arg=""
+  all_flag=0; classes_arg=""; base_arg=""; reason_arg=""; auto_sess_arg=""; auto_sess_passed=0; ign_arg=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --all) all_flag=1; shift ;;
       --classes) [ $# -ge 2 ] || die "downgrade-p1: --classes requires a comma-separated list"; classes_arg="$2"; shift 2 ;;
       --base) [ $# -ge 2 ] || die "downgrade-p1: --base requires a value"; base_arg="$2"; shift 2 ;;
       --reason) [ $# -ge 2 ] || die "downgrade-p1: --reason requires a value"; reason_arg="$2"; shift 2 ;;
+      --autonomous-session) [ $# -ge 2 ] || die "downgrade-p1: --autonomous-session requires a session id"; auto_sess_arg="$2"; auto_sess_passed=1; shift 2 ;;
       --ignore-project-config) ign_arg=1; shift ;;
       --use-project-config) ign_arg=0; shift ;;
       *) die "downgrade-p1: unknown arg '$1'" ;;
@@ -3289,7 +3301,13 @@ cmd_downgrade_p1() {
     die "downgrade-p1: --all or --classes C1,C2 is required"
   fi
   reason_clean=$(printf '%s' "$reason_arg" | tr '\r\n' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
-  [ -n "$reason_clean" ] || die "downgrade-p1: non-empty --reason (code evidence & user confirmation) is required"
+  [ -n "$reason_clean" ] || die "downgrade-p1: non-empty --reason (code evidence & confirmation) is required"
+  auto_sess_clean=""
+  if [ "$auto_sess_passed" -eq 1 ]; then
+    auto_sess_clean=$(printf '%s' "$auto_sess_arg" | tr -d '\r\n')
+    perl -e 'exit($ARGV[0] =~ /\A[A-Za-z0-9][A-Za-z0-9._:-]{3,79}\z/ && $ARGV[0] !~ /\.\./ ? 0 : 1)' -- "$auto_sess_clean" \
+      || die "downgrade-p1: invalid --autonomous-session id '$auto_sess_clean'"
+  fi
 
   ar=$(sget active_round_dir)
   if [ -n "$ar" ] && [ -d "$ar" ] && [ ! -f "$ar/finished" ]; then
@@ -3327,7 +3345,10 @@ cmd_downgrade_p1() {
     fi
     la_rem=$(sget p1_appeal_last_remaining); la_act=$(sget p1_appeal_last_next_action)
     la_nfp=$(sget p1_appeal_last_next_fp); la_rfp=$(sget p1_appeal_last_risk_fp); la_rcls=$(sget p1_appeal_last_risk_classes)
+    la_as=$(sget p1_appeal_last_autonomous_session)
+    [ "$auto_sess_clean" = "$la_as" ] || die "downgrade-p1: replay mismatch (--autonomous-session differs from previous call)"
     printf 'IDEMPOTENT_REPLAY=1\nDOWNGRADED_P1=%s\nREMAINING_P1_CLASSES=%s\n' "$la_cls" "$la_rem"
+    [ -n "$la_as" ] && printf 'AUTONOMOUS_SESSION=%s\n' "$la_as"
     if [ -n "$la_nfp" ]; then
       printf 'NEXT_P1_APPEAL_FP=%s\nRISK_ACCEPTABLE=0\n' "$la_nfp"
     else
@@ -3391,10 +3412,12 @@ cmd_downgrade_p1() {
 
   tx_dir="$STATE_DIR/tx-p1down.$$"
   mkdir -p "$tx_dir" || die "cannot create $tx_dir"
+  p1_actor="confirmed by user"
+  [ -n "$auto_sess_clean" ] && p1_actor="autonomous-mode session $auto_sess_clean"
   {
     cat "$LEDGER" &&
-    printf -- '- note %s @%s: p1-downgraded-to-p2 (confirmed by user; round %s; fp %s): %s — %s\n' \
-      "$(now_utc)" "$(git rev-parse --short HEAD)" "$pround" "$fp_arg" "$downgraded_csv" "$reason_clean"
+    printf -- '- note %s @%s: p1-downgraded-to-p2 (%s; round %s; fp %s): %s — %s\n' \
+      "$(now_utc)" "$(git rev-parse --short HEAD)" "$p1_actor" "$pround" "$fp_arg" "$downgraded_csv" "$reason_clean"
   } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare downgrade-p1 ledger"; }
 
   if [ -n "$remaining_csv" ]; then
@@ -3409,11 +3432,13 @@ cmd_downgrade_p1() {
       "p1_appeal_last_head_moves=$phm" "p1_appeal_last_classes=$downgraded_csv" \
       "p1_appeal_last_remaining=$remaining_csv" "p1_appeal_last_all=$all_flag" \
       "p1_appeal_last_next_action=fix-or-downgrade-remaining-p1" "p1_appeal_last_next_fp=$next_pfp" \
-      "p1_appeal_last_risk_fp=" "p1_appeal_last_risk_classes="
+      "p1_appeal_last_risk_fp=" "p1_appeal_last_risk_classes=" \
+      "p1_appeal_last_autonomous_session=$auto_sess_clean"
     commit_tx "$tx_dir" downgrade-p1
     rm -rf "$tx_dir"
-    printf 'DOWNGRADED_P1=%s\nREMAINING_P1_CLASSES=%s\nNEXT_P1_APPEAL_FP=%s\nRISK_ACCEPTABLE=0\nNEXT_ACTION=fix-or-downgrade-remaining-p1\n' \
-      "$downgraded_csv" "$remaining_csv" "$next_pfp"
+    printf 'DOWNGRADED_P1=%s\nREMAINING_P1_CLASSES=%s\n' "$downgraded_csv" "$remaining_csv"
+    [ -n "$auto_sess_clean" ] && printf 'AUTONOMOUS_SESSION=%s\n' "$auto_sess_clean"
+    printf 'NEXT_P1_APPEAL_FP=%s\nRISK_ACCEPTABLE=0\nNEXT_ACTION=fix-or-downgrade-remaining-p1\n' "$next_pfp"
     return 0
   fi
 
@@ -3452,11 +3477,14 @@ cmd_downgrade_p1() {
     "p1_appeal_last_head_moves=$phm" "p1_appeal_last_classes=$downgraded_csv" \
     "p1_appeal_last_remaining=" "p1_appeal_last_all=$all_flag" \
     "p1_appeal_last_next_action=accept-risk-4r" "p1_appeal_last_next_fp=" \
-    "p1_appeal_last_risk_fp=$new_rk_fp" "p1_appeal_last_risk_classes=$combined_csv"
+    "p1_appeal_last_risk_fp=$new_rk_fp" "p1_appeal_last_risk_classes=$combined_csv" \
+    "p1_appeal_last_autonomous_session=$auto_sess_clean"
   commit_tx "$tx_dir" downgrade-p1
   rm -rf "$tx_dir"
-  printf 'DOWNGRADED_P1=%s\nREMAINING_P1_CLASSES=\nRISK_ACCEPTABLE=1\nRISK_CLASSES=%s\nRISK_FP=%s\nNEXT_ACTION=accept-risk-4r\n' \
-    "$downgraded_csv" "$combined_csv" "$new_rk_fp"
+  printf 'DOWNGRADED_P1=%s\nREMAINING_P1_CLASSES=\n' "$downgraded_csv"
+  [ -n "$auto_sess_clean" ] && printf 'AUTONOMOUS_SESSION=%s\n' "$auto_sess_clean"
+  printf 'RISK_ACCEPTABLE=1\nRISK_CLASSES=%s\nRISK_FP=%s\nNEXT_ACTION=accept-risk-4r\n' \
+    "$combined_csv" "$new_rk_fp"
 }
 
 cmd_accept_risk() {

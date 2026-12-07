@@ -189,7 +189,7 @@ Check open run via `bash "$TRI_STATE" run-summary --task "$TASK"`:
   - **(C)** `manual_redesign` (hard blocker across `next-review`, Phase 5, and Phase 6 until PRD material change or `clear-manual-redesign`)
   - **(D)** `dispose_and_close_review` (dispose every remaining class via 4a, record bound decision)
   Record via `record-user-decision --task "$TASK" --choice <enum> --reason "..."`.
-- **Autonomous Mode red-line (opt-in only)**: even when `/t3-autonomous-mode` is active, Phase 2a `product_forks[]`, `4a`/`4d` scope decisions, `activation_uncertain`, and planning-only approvals are NEVER auto-decided — pause and queue via `t3-autonomous-state.sh queue-pending`.
+- **Autonomous Mode (opt-in only)**: when `/t3-autonomous-mode` is active (`ACTIVE=1`), do NOT stop on Phase 2a `product_forks[]`, `4a`/`4d` scope decisions, `activation_uncertain`, or planning-only approvals — execute the most appropriate recommended option and log all `availableOptions[]` + `riskLevel` via `t3-autonomous-state.sh record-decision`.
 
 ### Phase 5 — Execution Plan & Context Manifests
 1. Generate `<TASK>/implement.md` (ordered verifiable steps, acceptance mapping, AND explicit checklist items for every `moved-to-implement` class, every `recurring` class's `I-n` + guard test, and any applicable `REVIEW.md` codification step).

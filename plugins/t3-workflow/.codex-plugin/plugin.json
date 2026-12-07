@@ -1,6 +1,6 @@
 {
   "name": "t3-workflow",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "T3 Code-native branch coordination, Red/Blue adversarial TDD, task wrap-up cleanup, and opt-in Autonomous / Overnight Mode skills (t3-branch-coordinator, t3-tdd-adversarial, t3-task-cleanup, t3-autonomous-mode). Works seamlessly with t3-tri-plan and t3-cr-loop for end-to-end release-branch orchestration.",
   "author": {
     "name": "kenxcomp",
@@ -24,7 +24,7 @@
   "interface": {
     "displayName": "T3 Workflow",
     "shortDescription": "Branch coordinator, Red/Blue adversarial TDD, fail-closed task cleanup, and opt-in Autonomous / Overnight Mode for T3 Code.",
-    "longDescription": "T3 Code-native orchestration suite containing four composable skills: t3-branch-coordinator (bootstrap/bind target branch, interview requirements, run dual-model UI mockups, and launch governed top-level task sessions via t3_thread_launch), t3-tdd-adversarial (contract-first Red/Blue parallel worktree TDD with audited net-patch allowlist gates, per-ID red-to-green verification, and pre-push SHA/PR-coverage gates), t3-task-cleanup (fail-closed, identity-bound post-merge cleanup of task temp files, child worktrees, and atomic CAS temp-branch deletion), and t3-autonomous-mode (opt-in overnight governance with 1-hour anti-drop patrol, fail-closed low-risk auto-decisions including 4r P0/P1-free risks, routine stage handoffs, and whitelisted PR auto-merges after clean GitHub Codex Review + CI, high-risk decision queueing, and structured Chinese closure audit reports).",
+    "longDescription": "T3 Code-native orchestration suite containing four composable skills: t3-branch-coordinator (bootstrap/bind target branch, interview requirements, run dual-model UI mockups, and launch governed top-level task sessions via t3_thread_launch), t3-tdd-adversarial (contract-first Red/Blue parallel worktree TDD with audited net-patch allowlist gates, per-ID red-to-green verification, and pre-push SHA/PR-coverage gates), t3-task-cleanup (fail-closed, identity-bound post-merge cleanup of task temp files, child worktrees, and atomic CAS temp-branch deletion), and t3-autonomous-mode (opt-in full-autonomous overnight governance with 1-hour anti-drop patrol, executing the most appropriate recommended option across all decision gates without stopping for risk while preserving objective PR readiness/whitelist checks, mandatory recording of all availableOptions[] with transparent riskLevel tagging, and structured Chinese closure audit reports).",
     "developerName": "kenxcomp",
     "category": "Developer Tools",
     "capabilities": [
