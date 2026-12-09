@@ -55,6 +55,7 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 ## 工作区、分支与交付约定
 - 预期工作区：`<worktree | root: PATH | existing_worktree: PATH>`；分支 `<task-branch>`，基线 `<BASE_REF>` @ `<EXPECTED_BASE_SHA>`；预存脏状态：`<clean | 清单及隔离规则>`。
 - **启动自检（写入前强制）**：核验路径、分支、基线与脏状态；严禁直接在 `<TARGET_BRANCH>` 提交业务代码或自行 push `<TARGET_BRANCH>`。
+- **构建缓存复用与测试入口**：若任务使用隔离构建/测试输出根目录（如 `--output-dir` / `-derivedDataPath` 等），首次创建即固定单一路径并通过 `t3-workflow-state.sh upsert-build-output` 登记，跨 Stage 与各测试/CR 轮次一律复用 `ownership.buildOutputs[]` 路径（**禁止按轮次或单次命令新建临时冷构建目录**），保留至 `/t3-task-cleanup` 统一回收；若仓库提供统一 test runner / 并发锁脚本，测试验证必须优先通过该 runner 执行，禁止绕过 runner 裸跑。
 
 ## 完成的证据（必填，绑定最终 HEAD SHA）
 - [ ] <测试命令、预期用例 ID 与结果> / <TDD 逐 ID 红绿证明> / <真实运行证据> / <构建/lint/PR base+head SHA> / <待清理资源清单>
@@ -78,7 +79,7 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 - **「完成的证据」Checklist**：<逐条列出>
 
 ## 本阶段步骤（严禁本轮直接跑 `/t3-cr-loop`）
-1. 读取锁定 Plan（`.trellis/tasks/<task>/{prd,design,implement}.md` + `*.jsonl` 或 `planDocRef`）与 `t3-workflow-state.json`，patch `stage: "stage2-implementing"`。
+1. 读取锁定 Plan（`.trellis/tasks/<task>/{prd,design,implement}.md` + `*.jsonl` 或 `planDocRef`）与 `t3-workflow-state.json`，patch `stage: "stage2-implementing"`；若存在已登记的 `ownership.buildOutputs[]` 构建输出根目录则直接复用（首次创建时固定单一路径并通过 `upsert-build-output` 登记，禁止另起冷构建目录），测试验证优先通过仓库级 test runner 执行（禁止绕过 runner 裸跑）。
 2. 符合 TDD 则跑 `/t3-tdd-adversarial` Step 1–5.2（全程通过 `t3-workflow-state.sh` 持久化归属与状态）；TDD 豁免则记 `workflowTier: "single-track"` + `tddExemptReason` + `upsert-simulator`/`upsert-build-output`，单轨实现并全量验收。
 3. 执行 **Step 5.2.5 Implementation-vs-Plan 校准门禁**：逐项核对 Plan，发现实质性偏差则记 `blocked-replan-required` 暂停报统筹（按 B1 两段式汇报：**① 业务影响摘要 + ② 技术证据与定位**）；通过后干净提交、调用 `record-calibration` 并确认 `check-stage-ready --for stage3` 为 `READY=1`。
 4. `t3_thread_send(mode: "queue")` 回报 `IMPLEMENTED_SHA`、校准摘要与 `STATE_FILE`，**立即结束本轮进入 idle**，等待 Stage 3 `freshContext: true` 交接卡。
@@ -89,7 +90,7 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 ```markdown
 ## Stage 3 — 代码审查（`/t3-cr-loop`）与 PR 交付（全新上下文，同线程同 worktree）
 - **分支与基线**：`TASK_BRANCH=<task-branch>` | `TARGET_BRANCH=<TARGET_BRANCH>` | `BASE_REF=<BASE_REF>` | `EXPECTED_BASE_SHA=<EXPECTED_BASE_SHA>` | `IMPLEMENTED_SHA=<IMPLEMENTED_SHA>`
-- **只读恢复入口**：仅读锁定 Plan + `t3-workflow-state.sh show`，核验 `HEAD == IMPLEMENTED_SHA` 且 `check-stage-ready --for stage3` 通过后 patch `stage: "stage3-cr-pr"`。
+- **只读恢复入口**：仅读锁定 Plan + `t3-workflow-state.sh show`（同步恢复已登记的 `ownership.buildOutputs[]` 固定构建目录），核验 `HEAD == IMPLEMENTED_SHA` 且 `check-stage-ready --for stage3` 通过后 patch `stage: "stage3-cr-pr"`。
 - **MODEL_CONFIG / 授权**：HOST=`<HOST>` | BLUE=`<BLUE>` | RED=`<RED>` | ARBITER=`<ARBITER>` | 发布=`<PR/本地>` | `COORDINATOR_THREAD_ID=<COORDINATOR_THREAD_ID>`
 
 ## 本阶段步骤
@@ -98,7 +99,7 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
      - **高风险数据 / 同步 / 并发事务 PR**（默认 `CR_LOOP_TIER=high-risk`）：3 模型 Council + 完整收敛（`ROUND_CAP=3`、`MAX_ROUNDS=8`、`RISK_PROMPT_ROUND=4`）。
      - **纯 UI / 动画 / 文案 / 局部交互调整 PR**（`CR_LOOP_TIER=ui-light` 或 `t3-cr-state.sh init --tier ui-light`）：轻量档（`ROUND_CAP=2`、`MAX_ROUNDS=4`、`RISK_PROMPT_ROUND=2`，非崩溃 P2 从第 2 轮起提前收口至 Step `4r`）。
    - **修复分流**：小修由 `HOST` 直接做；P0/P1 核心逻辑或 `step-back` 保留 5a 后串行委派 `BLUE`（`isolation: "shared"`，登记 `upsert-delegate` 并审计终态/HEAD/树干净/范围）。
-   - **分层测试（遵循 `t3-cr-loop` `review-protocol.md` 单一权威定义）**：中间修复轮（`5b`/`4s`）只跑最小 focused/模块边界测试；完整验证留到收敛后 Step 8 统一执行一次。
+   - **分层测试与缓存复用（遵循 `t3-cr-loop` `review-protocol.md` 单一权威定义）**：中间修复轮（`5b`/`4s`）只跑最小 focused/模块边界测试；完整验证留到收敛后 Step 8 统一执行一次。所有构建/测试验证必须复用 `ownership.buildOutputs[]` 中已登记的固定路径（首次创建即 `upsert-build-output`，**严禁按 CR 轮次新建临时冷构建目录**），并优先走仓库级 test runner（禁止绕过 runner 裸跑）。
    - **任何 rebase 后**：通过 `t3-workflow-state.sh patch` 写回重映射的 `planCommitSha`、TDD `contractSha` 与 `postRedHead`/`postBlueHead`（`remapped` 或 `invalidated`），校验 `compute-red-tree`（变动则补 Step 5.2 replay），跑聚焦验证刷新 `record-calibration` 后回 `stage3-cr-pr`。
 2. **共同交付门禁与 PR 发布（同一候选 SHA 不重复跑完整验证）**：
    - 若已授权发布：确认 `origin/<TARGET_BRANCH>` 存在（否则 `publish-held`），核验 `PR_TARGET_TIP` 为 `LAST_REVIEWED_HEAD` 祖先且 `REVIEWED_BASE_SHA == PR_MB`（不满足则 rebase、写回重映射 SHA、以 `PR_TARGET_TIP` 重跑 `/t3-cr-loop`）。
