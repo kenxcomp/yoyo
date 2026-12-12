@@ -1,26 +1,14 @@
 {
   "name": "yoyo",
   "interface": {
-    "displayName": "Yoyo"
+    "displayName": "Yoyo for T3 Code"
   },
   "plugins": [
     {
-      "name": "code-review-loop",
+      "name": "t3-workflow",
       "source": {
         "source": "local",
-        "path": "./plugins/code-review-loop"
-      },
-      "policy": {
-        "installation": "AVAILABLE",
-        "authentication": "ON_INSTALL"
-      },
-      "category": "Developer Tools"
-    },
-    {
-      "name": "t3-cr-loop",
-      "source": {
-        "source": "local",
-        "path": "./plugins/t3-cr-loop"
+        "path": "./plugins/t3-workflow"
       },
       "policy": {
         "installation": "AVAILABLE",
@@ -41,10 +29,10 @@
       "category": "Developer Tools"
     },
     {
-      "name": "t3-workflow",
+      "name": "t3-cr-loop",
       "source": {
         "source": "local",
-        "path": "./plugins/t3-workflow"
+        "path": "./plugins/t3-cr-loop"
       },
       "policy": {
         "installation": "AVAILABLE",

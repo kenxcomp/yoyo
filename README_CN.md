@@ -1,181 +1,76 @@
-# Claude 插件市场
+# Yoyo for T3 Code
 
-一个精选的 Claude Code 实用插件集合。
+**在本地 Web UI 里，给每个角色选模型。** 让一个模型写代码，另一个模型独立写测试，再让多个模型一起审查。某个任务需要换一组模型？只改这一次，项目默认设置保持不变。
 
-## 可用插件
+[English](README.md) · [快速开始](#快速开始) · [按场景选技能](#按场景选技能) · [模型设置详解](plugins/t3-workflow/README.md#local-model-settings)
 
-| 插件 | 描述 | 标签 |
-|------|------|------|
-| [project-memory-updater](./plugins/project-memory-updater) | 用于管理 CLAUDE.md 配置的插件，支持自动更新检测 | 配置, 效率, 钩子 |
-| [darwin](./plugins/darwin) | 自动错误修复插件，将运行时错误交给专用代理处理，保留主对话上下文 | 错误处理, 代理, 自动化 |
-| [plan-guardian](./plugins/plan-guardian) | 计划审查工作流插件，确保计划在执行前经过严格审查 | 规划, 审查, 代理, 质量 |
-| [socratic-questioning](./plugins/socratic-questioning) | 引导 Claude 使用苏格拉底式提问方法，在行动前澄清不明确的需求 | 思维, 方法论, 钩子 |
-| [bug-fix-testcase](./plugins/bug-fix-testcase) | 端到端 `/bugfix` 命令 + 在隔离的 git worktree 中生成子代理编写回归测试 | 测试, 修复, 回归, 代理, worktree |
+![T3 Workflow 本地模型设置面板，展示本次任务的模型、推理强度和继承来源](docs/images/t3-model-settings.png)
 
-### T3 Code 套件插件（`.agents/plugins/marketplace.json`）
+*截图使用示例数据。任务主持和设计师 B 有待保存的改动，外部交接和设计师 A 仍沿用上层设置。*
 
-以下三个 T3 Code 原生插件组合构成完整的发布分支工作流（`t3-branch-coordinator` → `t3-tri-plan` → `t3-tdd-adversarial` → `t3-cr-loop` → `t3-task-cleanup`）：
+## 快速开始
 
-| 插件 | 包含 Skill | 描述 |
-|------|------------|------|
-| [t3-workflow](./plugins/t3-workflow) | `t3-branch-coordinator`、`t3-tdd-adversarial`、`t3-task-cleanup`、`t3-autonomous-mode`、`t3-handoff`、`t3-model-settings` | 分支统筹、红蓝对抗开发、任务清理、自主模式和外部交接。在 T3 Code 中调用 `/t3-model-settings` 打开本地面板，按任务、线程、项目或全局设置各角色的模型和推理强度，并保存预设。 |
-| [t3-tri-plan](./plugins/t3-tri-plan) | `t3-tri-plan` | 三盲多模型 Trellis 规划、零历史盲评裁决、多模型设计审查收敛与带锁 Phase 6 激活 |
-| [t3-cr-loop](./plugins/t3-cr-loop) | `t3-cr-loop`、`t3-cr-loop-merge`、`t3-cr-loop-pr` | 多模型代码审查收敛循环（首轮与 step-back 走 Council，增量与确认走单模型），支持本地收敛、合并与提 PR |
-
-## 安装方法
-
-### 方法一：添加市场并安装插件（推荐）
-
-首先，将此市场添加到 Claude Code：
-
-```
-/plugin marketplace add kenxcomp/yoyo
-```
-
-然后安装所需的插件：
-
-```
-/plugin install project-memory-updater@yoyo
-/plugin install darwin@yoyo
-/plugin install plan-guardian@yoyo
-/plugin install socratic-questioning@yoyo
-/plugin install bug-fix-testcase@yoyo
-```
-
-### 方法二：交互式界面
-
-使用交互式插件管理器：
-
-```
-/plugin
-```
-
-进入 **Marketplaces** 标签页 → 添加此市场 → 切换到 **Discover** 标签页 → 安装所需插件。
-
-### 方法三：本地开发
-
-克隆仓库并本地加载插件进行开发/测试：
+需要 T3 Code 和至少一个能运行子任务的模型服务商，以及 Git、Bash、Perl 和 Python 3.9+。面板只用 Python 标准库。
 
 ```bash
-git clone https://github.com/kenxcomp/yoyo.git
-claude --plugin-dir ./yoyo/plugins/project-memory-updater
+(
+  set -e
+  git clone https://github.com/kenxcomp/yoyo.git
+  cd yoyo
+  for plugin in t3-workflow t3-tri-plan t3-cr-loop; do
+    bash "plugins/$plugin/scripts/install-skills.sh"
+    bash "plugins/$plugin/scripts/install-skills.sh" --check
+  done
+)
 ```
 
-> **注意**: 需要 Claude Code 1.0.33 或更高版本。使用 `claude --version` 检查版本。
+安装脚本会将 10 个技能以符号链接的方式装到 `~/.agents/skills/`，请保留克隆的仓库目录。安装完成后，在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里输入下面这句话。
 
-## 插件结构
+> 用 `/t3-model-settings` 打开当前项目的模型设置。
 
-每个插件遵循以下标准结构：
+### 只为这次代码审查换模型
 
-```
-plugin-name/
-├── .claude-plugin/
-│   └── plugin.json      # 插件元数据和配置
-├── hooks/               # 钩子定义
-├── commands/            # 自定义命令
-├── agents/              # 自定义代理
-├── skills/              # 自定义技能
-└── README.md            # 插件文档
-```
+假设这次改的是结账流程，你想让多个模型一起做首轮审查，后续修复交给一个模型复查，其他任务继续沿用原配置。
 
-## 插件功能
+1. 在这项任务中打开面板，选择 **本次任务 → 代码审查**。
+2. 在 **代码联合审查** 里选首轮审查的模型，再到 **常规审查** 里选复查模型和推理强度。
+3. 点击 **保存更改**。下一批新派发的 Agent 会使用新设置。运行中的 Agent 和同一批次的重试继续用原配置。
 
-### project-memory-updater 插件
+### 复用常用配置
 
-`project-memory-updater` 插件提供工作会话期间的重大更新自动检测功能。主要特性：
+- **14 个角色**。从统筹、界面设计、方案评审到开发、测试和代码审查，每个角色都能单独选择模型和推理强度。
+- **4 种范围**。先设全局默认值，再按项目、统筹线程或单次任务覆盖个别角色。同一项目的工作树共享项目配置。派发时明确指定的模型优先。
+- **命名预设**。把整套配置存为「日常开发」或「发布前审查」，在其他项目里预览后再应用。单个角色也能随时恢复继承。
 
-- **SessionStart 钩子**：在会话启动时注入 CLAUDE.md 更新意识
-- **重大变更提示**：在 git 仓库中完成代码架构、功能或配置方面的重大变更后，Claude 会主动询问是否更新 CLAUDE.md
-- **更新技能**：引导用户更新或创建 CLAUDE.md
+面板只监听本机回环地址，空闲 30 分钟后自动关闭。偏好和预设保存在本机，模型请求仍会发给你在 T3 Code 中授权的服务商。更换服务商后，重新打开面板即可刷新模型列表。
 
-### 重大更新判断标准
+## 按场景选技能
 
-- **代码架构变更**：新增模块、重构代码结构、修改核心逻辑
-- **功能性变更**：新增功能、删除功能、修改 API 接口
-- **配置/规范变更**：修改项目配置、编码规范、依赖更新
+[Yoyo 插件市场](.agents/plugins/marketplace.json)收录了 [T3 Workflow](plugins/t3-workflow)、[T3 Tri-Plan](plugins/t3-tri-plan) 和 [T3 CR Loop](plugins/t3-cr-loop)。可以单独用一个技能，也可以交给统筹线程串起各个阶段。
 
-### darwin 插件
+| 想做什么 | 从这里开始 | 工作方式 |
+| --- | --- | --- |
+| 写代码前先比较方案 | [`/t3-tri-plan`](plugins/t3-tri-plan) | 三个不同模型独立提案，裁判在不知道作者的情况下评选，定稿后再揭晓来源。需要已初始化 `.trellis/` 的项目。 |
+| 统筹一个功能的交付 | [`/t3-branch-coordinator`](plugins/t3-workflow) | 明确目标分支和验收条件。较大的任务在同一工作树中依次完成规划、开发和审查。 |
+| 让测试独立于实现 | [`/t3-tdd-adversarial`](plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md) | Blue 写实现，Red 在独立工作树中写测试，验证测试能在修复前失败、修复后通过。 |
+| 审查分支并修复问题 | [`/t3-cr-loop`](plugins/t3-cr-loop) | 首轮由多个模型联合审查，后续由单个模型复查改动并做最终确认。默认在本地结束。 |
 
-`darwin` 插件通过将运行时错误交给专用代理处理，实现自动错误修复。主要特性：
+第一次体验可以在有提交的功能分支上运行 `/t3-cr-loop`。规划和代码审查在首次运行时会分别引导你配置模型并授权服务商。要在本地合并，使用 `/t3-cr-loop-merge`。要推送并创建或更新 PR，使用 `/t3-cr-loop-pr`。
 
-- **SessionStart 钩子**：在会话启动时注入技能感知
-- **Auto-Fixer 技能**：遇到运行时错误时自动触发（Python、Bash、构建、测试失败）
-- **Error-Fixer 代理**：分析错误、实施修复、验证方案并返回摘要
-- **Config-Fixer 代理**：记录解决方案并更新配置以供未来参考
+[**T3 Workflow**](plugins/t3-workflow) 还提供三个技能。用 `/t3-handoff` 交接已确认的设计，用 `/t3-task-cleanup` 清理任务创建的资源，用 `/t3-autonomous-mode` 开启无人值守。自主模式默认关闭，开启后可以自动处理高风险决策，并将满足条件的 PR 合并到允许的目标分支。
 
-**支持的错误类型：**
-- 文件/路径错误（FileNotFoundError、目录缺失）
-- 导入错误（ModuleNotFoundError、依赖缺失）
-- 语法错误（Python 语法错误、JSON 解析错误）
-- 运行时错误（TypeError、AttributeError）
-- 构建错误（npm、cargo、make、gradle 失败）
-- 测试失败（pytest、jest、vitest）
-- 权限错误
+## 旧版插件
 
-### plan-guardian 插件
+原有的 8 个独立 Claude Code 和 Codex 插件已停止在本仓库维护。仍在使用旧插件的用户可以从[清理前的固定版本](https://github.com/kenxcomp/yoyo/tree/da52020af28471f368d3dfd75b444f838676404f)获取源码、安装说明和市场清单。
 
-`plan-guardian` 插件强制在执行前对计划进行严格审查。主要特性：
+<details>
+<summary>单独下载旧版插件市场</summary>
 
-- **SessionStart 钩子**：在每个会话启动时注入计划模式规则作为 additionalContext
-- **ExitPlanMode 钩子**：在计划审查代理批准计划之前阻止退出计划模式
-- **EnterPlanMode 钩子**：进入新的规划会话时清除之前的审查状态
-- **Plan-Reviewer 代理**：根据 8 项质量标准评估计划（边界情况、异常场景、风格一致性、逻辑一致性、验证步骤、不明确意图、语义歧义、用户意图）
-- **/plan-review 技能**：随时手动触发计划审查
-- **Codex 审查门禁**（v1.5.0,可选退出):`PreToolUse:ExitPlanMode` 钩子拦截退出计划模式,直到 `/plan-guardian:codex-plan-review` 循环调用 `codex exec` 直至 `NO_CONCERNS`;审查通过以**内联标记**记录在计划文本中(计划模式期间不写任何状态文件)。设 `CODEX_PLAN_REVIEW=0` 可禁用。详见[插件 README](./plugins/plan-guardian/README.md)。
-
-**审查工作流程：**
-1. 进入计划模式 → 清除之前的审查状态
-2. 将计划写入 `.plan-review/yoplan.md`
-3. 启动 plan-reviewer 代理 → 评估所有 8 项标准
-4. 如果通过，解除 ExitPlanMode 阻塞
-5. 如果被阻塞，重新运行 plan-reviewer 并重试
-
-### socratic-questioning 插件
-
-`socratic-questioning` 插件使用苏格拉底式提问方法，确保在行动前充分理解用户需求。主要特性：
-
-- **UserPromptSubmit 钩子**：评估每个用户提示的清晰度
-- **多轮对话**：每次只问一个聚焦的问题，直到需求明确
-- **双语支持**：自动检测并使用用户的语言（中文/英文）回复
-- **不做推断**：从不假设或猜测，始终通过提问确认
-
-**清晰度评估标准：**
-- 具体性（模糊词汇是否有定义？）
-- 上下文（是否提供了范围/环境？）
-- 需求（预期结果是否明确？）
-- 假设（是否识别了隐含信念？）
-- 约束（是否说明了限制条件？）
-
-### bug-fix-testcase 插件
-
-`bug-fix-testcase` 插件在修复 Bug 时生成专用代理编写回归测试。主要特性：
-
-- **SessionStart 钩子**：在会话启动时注入技能感知
-- **UserPromptSubmit 钩子**：自动检测修复 Bug 的关键词（fix bug、bugfix、hotfix、patch、regression、defect、修复）
-- **Bug-Fix 技能**：使用 Bug 上下文协调 testcase-writer 代理调用
-- **Testcase-Writer 代理**（opus）：在隔离的 git worktree 中编写回归测试
-- **/bugfix 命令**：端到端工作流 — 分析 → 网络搜索 → 制定方案 → 修复 + 并行测试 → 合并 → 验证
-
-**使用方法：**
-```
-/bug-fix-testcase:bugfix <Bug 描述或问题引用>
+```bash
+git clone https://github.com/kenxcomp/yoyo.git yoyo-legacy &&
+  git -C yoyo-legacy switch --detach da52020af28471f368d3dfd75b444f838676404f
 ```
 
-**支持的测试框架：**
-- Python (pytest)、JavaScript (Jest, Vitest)、TypeScript、Rust (cargo test)、Go (go test)、Ruby (RSpec)、Java (JUnit)
+</details>
 
-**Worktree 隔离：**
-- 测试在 `.bug-fix-testcase/worktree-<timestamp>` 中的独立分支上编写
-- 通过 `git cherry-pick`、`git checkout -- <file>` 或 `git merge` 合并
-- 使用 `git worktree remove <path>` 清理
-
-## 贡献指南
-
-1. Fork 本仓库
-2. 在 `plugins/` 目录下创建你的插件目录
-3. 遵循标准插件结构
-4. 提交 Pull Request
-
-## 许可证
-
-MIT
+**许可证** · MIT

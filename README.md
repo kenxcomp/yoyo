@@ -1,175 +1,76 @@
-# Claude Plugin Marketplace
+# Yoyo for T3 Code
 
-A curated collection of useful plugins for Claude Code.
+**Choose a model for each role in a local web UI.** Have one model write code, another write tests and a team of models review the result. Change the lineup for a single task without touching your project defaults.
 
-## Available Plugins
+[简体中文](README_CN.md) · [Quick start](#quick-start) · [Workflow guide](#choose-a-workflow) · [Model settings](plugins/t3-workflow/README.md#local-model-settings)
 
-| Plugin | Description | Tags |
-|--------|-------------|------|
-| [project-memory-updater](./plugins/project-memory-updater) | A plugin for managing CLAUDE.md configurations with auto-update detection | configuration, productivity, hooks |
-| [darwin](./plugins/darwin) | Automatic error-fixing plugin that offloads runtime errors to dedicated agents, preserving main conversation context | error-handling, agents, automation |
-| [plan-guardian](./plugins/plan-guardian) | Plan review workflow plugin that ensures plans are rigorously reviewed before execution | planning, review, agents, quality |
-| [socratic-questioning](./plugins/socratic-questioning) | A plugin that guides Claude to use Socratic questioning methods to clarify unclear prompts before action | thinking, methodology, hooks |
-| [bug-fix-testcase](./plugins/bug-fix-testcase) | End-to-end `/bugfix` command + subagent in isolated git worktree for regression tests | testing, bugfix, regression, agents, worktree |
+![T3 Workflow model settings showing task-specific model and effort changes alongside inherited project defaults](docs/images/t3-model-settings.png)
 
-### T3 Code Plugins (`.agents/plugins/marketplace.json`)
+*The panel in Chinese, with example data. The task host and Designer B have pending changes. The other two roles inherit their settings.*
 
-The three T3 Code-native plugins work together as a unified release-branch pipeline (`t3-branch-coordinator` → `t3-tri-plan` → `t3-tdd-adversarial` → `t3-cr-loop` → `t3-task-cleanup`):
+## Quick start
 
-| Plugin | Skills | Description |
-|--------|--------|-------------|
-| [t3-workflow](./plugins/t3-workflow) | `t3-branch-coordinator`, `t3-tdd-adversarial`, `t3-task-cleanup`, `t3-autonomous-mode`, `t3-handoff`, `t3-model-settings` | Branch coordination, adversarial TDD, cleanup, autonomous mode, external handoff and a local model settings panel with role presets and task, thread, project and global scopes. |
-| [t3-tri-plan](./plugins/t3-tri-plan) | `t3-tri-plan` | Triple-blind multi-model Trellis planning, blind judge synthesis, council design-review convergence, and process-locked Phase 6 activation |
-| [t3-cr-loop](./plugins/t3-cr-loop) | `t3-cr-loop`, `t3-cr-loop-merge`, `t3-cr-loop-pr` | Multi-model code review convergence loop (council on Round 1 & step-back, single reviewer on incremental/confirmation) with stop, local merge, and PR modes |
-
-## Installation
-
-### Method 1: Add Marketplace and Install Plugins (Recommended)
-
-First, add this marketplace to Claude Code:
-
-```
-/plugin marketplace add kenxcomp/yoyo
-```
-
-Then install the plugins you need:
-
-```
-/plugin install project-memory-updater@yoyo
-/plugin install darwin@yoyo
-/plugin install plan-guardian@yoyo
-/plugin install socratic-questioning@yoyo
-/plugin install bug-fix-testcase@yoyo
-```
-
-### Method 2: Interactive UI
-
-Use the interactive plugin manager:
-
-```
-/plugin
-```
-
-Navigate to **Marketplaces** tab → Add this marketplace → Switch to **Discover** tab → Install desired plugins.
-
-### Method 3: Local Development
-
-Clone the repository and load plugins locally for development/testing:
+You need T3 Code with a provider that can run child tasks, Git, Bash, Perl and Python 3.9+. The panel uses the Python standard library.
 
 ```bash
-git clone https://github.com/kenxcomp/yoyo.git
-claude --plugin-dir ./yoyo/plugins/project-memory-updater
+(
+  set -e
+  git clone https://github.com/kenxcomp/yoyo.git
+  cd yoyo
+  for plugin in t3-workflow t3-tri-plan t3-cr-loop; do
+    bash "plugins/$plugin/scripts/install-skills.sh"
+    bash "plugins/$plugin/scripts/install-skills.sh" --check
+  done
+)
 ```
 
-> **Note**: Requires Claude Code version 1.0.33 or later. Check with `claude --version`.
+Keep the checkout in place. The installers link 10 skills into `~/.agents/skills/`. Select **Restart agent session** in T3 Code, then send this prompt in your project.
 
-## Plugin Structure
+> Open `/t3-model-settings` for this project.
 
-Each plugin follows this standard structure:
+### Try a change for one task
 
-```
-plugin-name/
-├── .claude-plugin/
-│   └── plugin.json      # Plugin metadata and configuration
-├── hooks/               # Hook definitions
-├── commands/            # Custom commands
-├── agents/              # Custom agents
-├── skills/              # Custom skills
-└── README.md            # Plugin documentation
-```
+Suppose you want a more thorough review of a checkout change, but your usual settings work well for everything else.
 
-## Plugin Features
+1. Open the panel from that task and choose **本次任务** (This task) → **代码审查** (Code review).
+2. Pick the models for the first review under **代码联合审查**. Choose a single reviewer and reasoning effort for follow-ups under **常规审查**.
+3. Click **保存更改** (Save changes). The next batch picks up the changes. Running agents and retries in the same batch keep their assignments.
 
-### project-memory-updater Plugin
+### Reuse a setup
 
-The `project-memory-updater` plugin provides automatic detection of major updates during your work session. Key features:
+- **14 roles.** Set the model and reasoning effort separately for coordination, UI design, planning, implementation, testing and review.
+- **Four scopes.** Set defaults for all projects, then override individual roles for a project and its worktrees, a coordinator thread or a single task. Explicit choices at dispatch take priority.
+- **Named presets.** Save the full set of roles, preview it in another project and apply it when ready. Reset any role to inherit its settings again.
 
-- **SessionStart Hook**: Injects CLAUDE.md update awareness at session start
-- **Major-Change Prompt**: After significant code architecture, functional, or configuration changes in a git repo, Claude asks whether to update CLAUDE.md
-- **Update Skill**: Guides users through updating or creating CLAUDE.md
+The panel listens on loopback and closes after 30 idle minutes. Preferences stay on your machine. Model calls still go to the providers you authorize in T3 Code. Reopen the panel after changing providers to refresh the model list.
 
-### darwin Plugin
+## Choose a workflow
 
-The `darwin` plugin provides automatic error-fixing by offloading runtime errors to dedicated agents. Key features:
+The [Yoyo marketplace](.agents/plugins/marketplace.json) includes [T3 Workflow](plugins/t3-workflow), [T3 Tri-Plan](plugins/t3-tri-plan) and [T3 CR Loop](plugins/t3-cr-loop). Start with one skill or have the coordinator run the stages together.
 
-- **SessionStart Hook**: Injects skill awareness at session start
-- **Auto-Fixer Skill**: Triggers when runtime errors are encountered (Python, Bash, build, test failures)
-- **Error-Fixer Agent**: Analyzes errors, implements fixes, verifies solutions, and returns summaries
-- **Config-Fixer Agent**: Logs solutions and updates configurations for future reference
+| Goal | Start with | What happens |
+| --- | --- | --- |
+| Compare designs before coding | [`/t3-tri-plan`](plugins/t3-tri-plan) | Three different models propose solutions independently. A judge evaluates anonymous proposals before seeing who wrote them. Requires a Trellis project with `.trellis/`. |
+| Coordinate a feature | [`/t3-branch-coordinator`](plugins/t3-workflow) | Define the target branch and acceptance criteria. Larger tasks move through planning, implementation and review in the same worktree. |
+| Test an implementation independently | [`/t3-tdd-adversarial`](plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md) | Blue writes the implementation and Red writes tests in separate worktrees. Verify that the tests fail before the fix and pass afterwards. |
+| Review a branch and fix findings | [`/t3-cr-loop`](plugins/t3-cr-loop) | Multiple models review the first diff. A single reviewer checks fixes and confirms the final result. The default command stops locally. |
 
-**Error Categories Handled:**
-- File/Path errors (FileNotFoundError, missing directories)
-- Import errors (ModuleNotFoundError, missing dependencies)
-- Syntax errors (Python syntax, JSON parse errors)
-- Runtime errors (TypeError, AttributeError)
-- Build errors (npm, cargo, make, gradle failures)
-- Test failures (pytest, jest, vitest)
-- Permission errors
+For a first run, try `/t3-cr-loop` on a branch with committed changes. Planning and review each have a first-run setup for models and provider access. Use `/t3-cr-loop-merge` for a local merge or `/t3-cr-loop-pr` to push and open or update a pull request.
 
-### plan-guardian Plugin
+[**T3 Workflow**](plugins/t3-workflow) also includes `/t3-handoff` for approved designs, `/t3-task-cleanup` for task-owned resources and `/t3-autonomous-mode` for unattended work. Autonomous mode is off by default. When enabled, it can make high-risk decisions and merge eligible PRs into allowed branches.
 
-The `plan-guardian` plugin enforces rigorous plan review before execution. Key features:
+## Earlier plugins
 
-- **SessionStart Hook**: Injects Plan Mode Rules into every session as additionalContext
-- **ExitPlanMode Hook**: Blocks exiting plan mode until the plan-reviewer agent has approved the plan
-- **EnterPlanMode Hook**: Clears previous review state when entering a new planning session
-- **Plan-Reviewer Agent**: Evaluates plans against 8 quality criteria (edge cases, abnormal scenarios, style consistency, logical consistency, verification steps, unclear intentions, semantic ambiguity, user intent)
-- **/plan-review Skill**: Manually trigger a plan review at any time
-- **Codex Review Gate** (v1.5.0, opt-out): a `PreToolUse:ExitPlanMode` hook blocks plan-mode exit until `/plan-guardian:codex-plan-review` loops `codex exec` to `NO_CONCERNS`; approval is recorded as an inline marker in the plan text (no state files written during plan mode). Set `CODEX_PLAN_REVIEW=0` to disable. See the [plugin README](./plugins/plan-guardian/README.md) for details.
+The eight standalone Claude Code and Codex plugins are no longer maintained here. Their source, installation guides and marketplace files remain in the [last snapshot before the T3-only cleanup](https://github.com/kenxcomp/yoyo/tree/da52020af28471f368d3dfd75b444f838676404f). Use that revision if you depend on an older plugin.
 
-**Review Workflow:**
-1. Enter plan mode → previous review state is cleared
-2. Write plan to `.plan-review/yoplan.md`
-3. Launch plan-reviewer agent → evaluates all 8 criteria
-4. If approved, ExitPlanMode is unblocked
-5. If blocked, re-run plan-reviewer and retry
+<details>
+<summary>Get a separate copy of the old marketplace</summary>
 
-### socratic-questioning Plugin
-
-The `socratic-questioning` plugin uses Socratic questioning methodology to ensure clarity before taking action. Key features:
-
-- **UserPromptSubmit Hook**: Evaluates every user prompt for clarity
-- **Multi-round Dialogue**: Asks ONE focused question at a time until requirements are clear
-- **Bilingual Support**: Automatically detects and responds in user's language (English/Chinese)
-- **No Inference**: Never assumes or guesses - always asks to confirm
-
-**Clarity Criteria:**
-- Specificity (are vague terms defined?)
-- Context (is scope/environment provided?)
-- Requirements (are expected outcomes clear?)
-- Assumptions (are implicit beliefs identified?)
-- Constraints (are limitations specified?)
-
-### bug-fix-testcase Plugin
-
-The `bug-fix-testcase` plugin spawns a dedicated agent to write regression tests while you fix bugs. Key features:
-
-- **SessionStart Hook**: Injects skill awareness at session start
-- **UserPromptSubmit Hook**: Auto-detects bug-fixing keywords (fix bug, bugfix, hotfix, patch, regression, defect)
-- **Bug-Fix Skill**: Orchestrates the testcase-writer agent invocation with bug context
-- **Testcase-Writer Agent** (opus): Writes regression tests in an isolated git worktree
-- **/bugfix Command**: End-to-end workflow — analyze → web search → plan → fix + parallel tests → merge → verify
-
-**Usage:**
-```
-/bug-fix-testcase:bugfix <bug description or issue reference>
+```bash
+git clone https://github.com/kenxcomp/yoyo.git yoyo-legacy &&
+  git -C yoyo-legacy switch --detach da52020af28471f368d3dfd75b444f838676404f
 ```
 
-**Supported Test Frameworks:**
-- Python (pytest), JavaScript (Jest, Vitest), TypeScript, Rust (cargo test), Go (go test), Ruby (RSpec), Java (JUnit)
+</details>
 
-**Worktree Isolation:**
-- Tests are written in `.bug-fix-testcase/worktree-<timestamp>` on a separate branch
-- Merge via `git cherry-pick`, `git checkout -- <file>`, or `git merge`
-- Clean up with `git worktree remove <path>`
-
-## Contributing
-
-1. Fork this repository
-2. Create your plugin directory under `plugins/`
-3. Follow the standard plugin structure
-4. Submit a pull request
-
-## License
-
-MIT
+**License** · MIT
