@@ -33,12 +33,13 @@ ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_
 
 ## Step 0 — Capabilities & Configuration
 
-Precedence: per-invocation args (`model=`, `effort=`, `council=`, `single=`, `reconfigure`) > `<repo-root>/.t3-cr-loop.json` > `${T3_CR_LOOP_CONFIG:-$HOME/.config/t3-cr-loop/config.json}`.
+Precedence per role: invocation > panel task/thread/project > `<repo-root>/.t3-cr-loop.json` > panel global > `${T3_CR_LOOP_CONFIG:-$HOME/.config/t3-cr-loop/config.json}`. `reconfigure` changes only the native user settings.
 
 1. Call `orchestrator_capabilities` once per thread (use `search` if a requested model is missing and `omittedModels > 0`), keep providers with `canRunChildTask == true`, save raw JSON to `$CAPS_JSON`.
-2. Run:
+2. Use the installed panel adapter at `$PLUGIN_ROOT/../t3-workflow/model-settings/panel.py` or `../../model-settings/panel.py` from the **real directory** of `~/.agents/skills/t3-model-settings`. Export `T3_MODEL_WORKFLOW` pointing to the task’s worktree-private workflow state (scope and explicit pins only). Standalone: export `T3_MODEL_THREAD` and `T3_MODEL_TASK` with current thread and stable unique task ID, reusing the panel ID when supplied. Only if the adapter is absent use `bash "$T3_STATE" config-show` with the same arguments after `--`. Never bypass adapter errors.
    ```bash
-   bash "$T3_STATE" config-show --capabilities "$CAPS_JSON" \
+   python3 "$PANEL" config-show --kind cr --script "$T3_STATE" --repo "$(git rev-parse --show-toplevel)" -- \
+     --capabilities "$CAPS_JSON" \
      [--override-model ...] [--override-effort ...] [--override-council ...] [--single ...] [--ignore-project-config]
    ```
    - If `CONFIGURED=0`, `reconfigure`, exit 3 (`CONFIG_VALID=0`), or `NEEDS_PROVIDER_AUTH=1`: read `<PLUGIN_ROOT>/references/edge-cases.md` Step 0b.
@@ -75,7 +76,12 @@ bash "$T3_STATE" next --base "$BASE"
 | 8 | `last_reviewed_head` ancestor of `HEAD` | `incremental` | `default` (`SINCE=last_reviewed_head`) |
 
 ### 3b. Prepare & dispatch parallel `delegate_task` reviewers
-1. `SLOTS`: `slot1` (`default`) or `slot1,slot2,...` (`council`).
+1. **Refresh before every new round**, including post-rebase confirmation. Use `CR_COUNCIL` for initial-full/step-back and `CR_REVIEWER` otherwise. With the Step 0 adapter:
+   ```bash
+   python3 "$PANEL" batch --repo "$(git rev-parse --show-toplevel)" --id "$BATCH_ID" --roles "$ROLE" \
+     --script "$T3_STATE" --capabilities "$CAPS_JSON" -- "${INVOCATION_ARGS[@]}"
+   ```
+   Use a fresh UUID per round, retaining only explicit invocation overrides and project flags. Derive `SLOTS` (`slot1,slot2,...`) from the returned `targets` array, including a single slot for `--single`. Bind this receipt and batch ID to the round. Claim and dispatch each slot using that same array’s providerInstanceId, model and options. Reuse on retry/recovery. Stop on error and follow Step 0 for authorization/configuration. If the adapter is absent repeat native Step 0 configuration per round.
 2. Prepare:
    ```bash
    bash "$T3_STATE" prepare --purpose "$PURPOSE" --mode "$MODE" --base "$BASE" \

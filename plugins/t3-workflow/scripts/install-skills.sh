@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install-skills.sh — install or uninstall t3-workflow's five skills for T3 Code / Claude.
+# install-skills.sh — install or uninstall t3-workflow's six skills for T3 Code / Claude.
 #
 # Usage:
 #   bash plugins/t3-workflow/scripts/install-skills.sh                  # symlink into ~/.agents/skills/
@@ -16,7 +16,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 PLUGIN_ROOT=$(cd "$HERE/.." && pwd -P)
 SKILLS_SRC="$PLUGIN_ROOT/skills"
-SKILLS="t3-branch-coordinator t3-tdd-adversarial t3-task-cleanup t3-autonomous-mode t3-handoff"
+SKILLS="t3-branch-coordinator t3-tdd-adversarial t3-task-cleanup t3-autonomous-mode t3-handoff t3-model-settings"
 
 die() { printf 'install-skills: %s\n' "$*" >&2; exit 2; }
 
@@ -81,7 +81,8 @@ case "$MODE" in
           existing=$(resolve_link_target "$dst" || printf '<unresolvable>')
           die "refusing to overwrite foreign symlink at $dst -> $existing (expected $src)"
         fi
-        rm -f -- "$dst" || die "cannot replace owned symlink $dst"
+        printf 'UNCHANGED %s\n' "$dst"
+        continue
       elif [ -e "$dst" ]; then
         die "refusing to overwrite non-symlink at $dst — move or remove it first"
       fi

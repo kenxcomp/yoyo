@@ -11,7 +11,11 @@ Execute contract-first, process-isolated adversarial TDD on a task branch, handi
 
 ## Model Roles, Dispatch Guardrail & ACP Fallback
 
-Explicit user/coordinator `MODEL_CONFIG` overrides defaults (`HOST`: `antigravity/gemini-4-neon` `thought_level=high`; `BLUE`: `claudeAgent/claude-opus-5-5` `effort=high`; `RED`: `antigravity/gemini-4-hydrogen` `thought_level=high` or `codex/gpt-6.2-sol` `reasoningEffort=high` for hardcore logic/concurrency/typing; `ARBITER`: read-only `codex/gpt-6.2-sol` `reasoningEffort=high` on Round 2 deadlock only). Verify live via `orchestrator_capabilities`; never silently swap.
+Use `export T3_MODEL_WORKFLOW="$(git rev-parse --git-dir)/t3-workflow-state.json"` once the card exists, including after fresh context. For standalone initialization run `python3 "$PLUGIN_ROOT/model-settings/panel.py" batch --thread "$CURRENT_THREAD_ID" --task "$MODEL_TASK_ID" --roles HOST --id "$BATCH_ID" --capabilities "$CAPS_JSON"` with a unique task ID (reuse the pending panel ID) and optional `--override FILE` containing only explicit pins. Store its `modelConfig` with only explicit pins under `_routing.pins`. Never change the active host mid-turn.
+
+Before each new delegate batch run `python3 "$PLUGIN_ROOT/model-settings/panel.py" batch --repo "$PWD" --workflow "$T3_MODEL_WORKFLOW" --id "$BATCH_ID" --roles "$ROLES" --capabilities "$CAPS_JSON"`. Use a fresh UUID per batch and the current thread's capabilities. Resolve `BLUE,RED` together at Step 2. Each new serial fix, fixture repair, arbitration or delegated replay resolves its own `BLUE`, `RED` or `ARBITER` batch. Add `--complex` for logic/concurrency/typing to use RED_LOGIC unless RED is explicitly pinned. Use each returned target's providerInstanceId, driverKind, model and options, record the receipt, and reuse the same ID for transport retries only. On failure stop before dispatch.
+
+Explicit user pins override panel choices and defaults (`HOST`: `antigravity/gemini-4-neon` `thought_level=high`; `BLUE`: `claudeAgent/claude-opus-5-5` `effort=high`; `RED`: `antigravity/gemini-4-hydrogen` `thought_level=high` or `codex/gpt-6.2-sol` `reasoningEffort=high` for hardcore logic/concurrency/typing; `ARBITER`: read-only `codex/gpt-6.2-sol` `reasoningEffort=high` on Round 2 deadlock only). Verify live via `orchestrator_capabilities`; never silently swap.
 
 - **HARD DISPATCH GUARDRAIL**: **NEVER** substitute `create_threads` or `t3_thread_launch` for `delegate_task` (Blue, Red, Arbiter, or CR fixes), and **NEVER** pass `runtimeMode: "approval-required"` (not a read-only sandbox — omit `runtimeMode` to inherit parent mode). Allowed `delegate_task` fields ONLY: `task`, `target`, `title`, `role` (`implementation|research|review|design|test|general`), `isolation` (`shared|worktree`), `mode` (`async|sync`), `clientRequestId`.
 - **Universal ACP Fallback**: if `delegate_task` is absent natively and `T3_ACP_MCP_NODE` is set, **ALWAYS** dispatch via `bash "$WORKFLOW_DISPATCH"` (never hand-assemble JSON); for other missing T3 MCP tools (`orchestrator_capabilities`, `task_cancel`, `task_status`, `t3_thread_send`, `t3_thread_read`, `t3_pending_request`, `pull_request_*`), invoke `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call <tool_name> '<json>'`. If neither native `delegate_task` nor `T3_ACP_MCP_NODE` exists, **STOP**.
@@ -52,8 +56,8 @@ Generate unique `clientRequestId` per slot, launch Blue & Red in parallel (`isol
 
 > **Process blindness boundary**: local `isolation: "worktree"` shares Git objects/permissions; both briefs MUST instruct reading ONLY own worktree + frozen/brief materials and never inspecting sibling worktrees/refs. All participants obey repo test-runner lock rules.
 
-- **Blue Brief (`role: "implementation"`, `MODEL_CONFIG.BLUE`)**: implement business logic against `CONTRACT_SHA` using Blue allowlist ONLY; verify compile; commit cleanly; return `worktreePath`, `branch`, `headSha`, `changedFiles`, summary.
-- **Red Brief (`role: "test"`, `MODEL_CONFIG.RED`)**: write spec-only tests with stable test IDs using Red allowlist ONLY; run targeted IDs against stub baseline confirming **per-ID observable Red light** (every expected ID executes and fails on contract assertion); commit cleanly; return `worktreePath`, `branch`, `headSha`, `changedFiles`, `testCommand`, `expectedTestIds`, per-ID Red summary.
+- **Blue Brief (`role: "implementation"`, `BLUE`)**: implement business logic against `CONTRACT_SHA` using Blue allowlist ONLY; verify compile; commit cleanly; return `worktreePath`, `branch`, `headSha`, `changedFiles`, summary.
+- **Red Brief (`role: "test"`, `RED`)**: write spec-only tests with stable test IDs using Red allowlist ONLY; run targeted IDs against stub baseline confirming **per-ID observable Red light** (every expected ID executes and fails on contract assertion); commit cleanly; return `worktreePath`, `branch`, `headSha`, `changedFiles`, `testCommand`, `expectedTestIds`, per-ID Red summary.
 
 ---
 
@@ -84,7 +88,7 @@ If all expected test IDs pass → proceed to Step 5. Otherwise read `<PLUGIN_ROO
 3. **Stage 3 — `/t3-cr-loop` (Tiered Testing & Fix Routing)**:
    - On fresh-context start: run `show` + `check-stage-ready --for stage3`, load ONLY locked Plan + `t3-workflow-state.json`, verify `HEAD == planCalibration.implementedSha`, patch `stage: "stage3-cr-pr"`, and reuse any registered `ownership.buildOutputs[]` cache root + repo test runner (never create per-round cold build dirs or bypass the runner).
    - Run `/t3-cr-loop` (`EXPLICIT_BASE=origin/<TARGET_BRANCH>` or local `<TARGET_BRANCH>`), capturing immutable `REVIEWED_BASE_SHA` & `LAST_REVIEWED_HEAD`:
-     - **Fix routing**: `HOST` fixes localized P2/P3 directly; P0/P1 core logic or `step-back` delegates serially to `MODEL_CONFIG.BLUE` (`isolation: "shared"`, `upsert-delegate`, Step 4 host audit).
+     - **Fix routing**: `HOST` fixes localized P2/P3 directly; P0/P1 core logic or `step-back` delegates serially to `BLUE` (`isolation: "shared"`, `upsert-delegate`, Step 4 host audit).
      - **Tiered testing**: follow `t3-cr-loop` `review-protocol.md` (single authoritative definition) — focused/single-platform tests on intermediate `5b` rounds, module-boundary tests on `4s`, and full task-scope verification **once** upon convergence in `/t3-cr-loop` Step 8 (`verify-final-gate`).
      - **On any rebase**: read `tdd-recovery-and-edge-cases.md` Section E1.
 4. **Common Final-HEAD Delivery Gate & Authorized PR Publishing**:

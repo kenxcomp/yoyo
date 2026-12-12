@@ -17,7 +17,7 @@ Read this file **ONLY** when Step 8.0 requires rebasing/post-rebase confirmation
    - On conflict: capture `git diff --name-only --diff-filter=U`, run `git rebase --abort`; clear `release-state` ONLY if prior `REBASED_IN_8_0 == 0` and `HEAD == PRE_REBASE_HEAD`; defer `pr-deferred-rebase-conflict`.
    - On clean rebase: update `BASE="$NEW_BASE_TIP"` for the rest of the flow.
 4. **If `NEW_BASE_TIP` IS ancestor of `$LAST_REVIEWED_HEAD` but `$REVIEWED_BASE_SHA` is NOT ancestor of `$PR_MB` (coverage gap / target rewind)**: do not rebase; update `BASE="$NEW_BASE_TIP"`.
-5. **Run 1 `post-rebase-confirmation` round** (default single reviewer, `MODE=full` against `BASE="$NEW_BASE_TIP"`):
+5. **Run 1 `post-rebase-confirmation` round** (refresh via Step 3b as a new batch, default single reviewer, `MODE=full` against `BASE="$NEW_BASE_TIP"`):
    - If `finish` returns `VERDICT=dirty` with `CONFIRMATION_NEW_P2_ONLY=1` or low-ROI `RISK_ACCEPTABLE=1` (`P0=0 && P1=0`), run `edge-cases.md` Step **4r** FIRST on untouched `HEAD` and route by `NEXT_ACTION=`.
    - **Clean** (or P3-only with `SKIP_P3=1`, acked `4h`, or `4r` `NEXT_ACTION=converged`): run `bash "$T3_STATE" mark-converged --post-rebase --base "$NEW_BASE_TIP" --round "$ROUND_DIR"`, update `LAST_REVIEWED_HEAD=$REVIEWED_HEAD` and `REVIEWED_BASE_SHA=$NEW_BASE_TIP`, continue to **Step 8.1**.
    - **Dirty** (unaccepted findings remain): if `STOP_REQUIRED=1`, enter `edge-cases.md` **4c** on untouched `HEAD`; else fix (Steps 5–6) and return to Step 3 with `BASE="$NEW_BASE_TIP"` (keeping `rel_pinned_remote_head_sha` & `rel_rebased_in_8_0=1` persisted) to re-converge with 2 full clean rounds.

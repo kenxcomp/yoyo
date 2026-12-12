@@ -60,8 +60,12 @@ When `config-show` reports `CONFIGURED=0` or user passed `reconfigure`:
 3. Save confirmed config via `bash "$TRI_STATE" config-set --file "$TMP_CFG"`, setting `authorizedProviders` to the approved `providerInstanceId`s.
 
 ### 0d. Resolve Effective Config & Provider Authorization
+Use the installed panel adapter at `$PLUGIN_ROOT/../t3-workflow/model-settings/panel.py` or `../../model-settings/panel.py` from the **real directory** of `~/.agents/skills/t3-model-settings`. Export `T3_MODEL_WORKFLOW` pointing to the task’s worktree-private workflow state (scope and explicit pins only). Standalone: export `T3_MODEL_THREAD` and `T3_MODEL_TASK` with current thread and stable unique task ID, reusing the panel ID when supplied. Only if the adapter is absent use `bash "$TRI_STATE" config-show --repo "$REPO_ROOT"` with the same arguments after `--`. Never bypass adapter errors.
+
+Precedence per role: invocation > panel task/thread/project > repo config > panel global > native user config. `reconfigure` changes only the native user settings.
 ```bash
-bash "$TRI_STATE" config-show --repo "$REPO_ROOT" --capabilities "$CAPS_JSON" \
+python3 "$PANEL" config-show --kind plan --script "$TRI_STATE" --repo "$REPO_ROOT" -- \
+  --capabilities "$CAPS_JSON" \
   [--override-designers ...] [--override-judge ...] [--override-model ...] \
   [--override-effort ...] [--override-council ...] [--single ...] [--allow-non-tri] \
   [--ignore-project-config]
@@ -80,6 +84,15 @@ bash "$TRI_STATE" config-show --repo "$REPO_ROOT" --capabilities "$CAPS_JSON" \
 ## 3. Unified Async Dispatch, Reconciliation & Takeover Contract
 
 Applies identically to **Phase 1 (`phase1-design`)**, **Phase 2a (`phase2-judge`)**, and **Phase 3 (`phase3-review`)**.
+
+### Refresh before each new batch
+
+Step 0 is preflight. With the adapter installed, immediately before each **new** `prepare-design`, `prepare-judge` or `prepare-review`, run:
+```bash
+python3 "$PANEL" batch --repo "$REPO_ROOT" --id "$BATCH_ID" --roles "$ROLE" \
+  --script "$TRI_STATE" --capabilities "$CAPS_JSON" -- --task "$TASK" "${INVOCATION_ARGS[@]}"
+```
+Use one new UUID per batch. Carry forward only explicit invocation overrides and project flags, never previous resolved values. Stop on failure and follow Step 0 authorization/configuration handling. Keep the receipt with the run. For design use `DESIGNERS` and write `.targets` to DESIGNERS_JSON. For judging use `JUDGE` and write `.targets[0]` to JUDGE_JSON. For every new review use `PLAN_COUNCIL` on initial-full/step-back, otherwise `PLAN_REVIEWER`, writing `.targets` to REVIEWERS_JSON. Keep these files outside the checkout. Preserve blind shuffling and dispatch each slot from its prepared target. On retry/resume preserve original slot targets and batch ID. If the adapter is absent repeat native Step 0d for each new batch.
 
 ### Dispatching Slots (Parallel Within One Turn)
 For each slot to launch:
@@ -141,14 +154,14 @@ Check open run via `bash "$TRI_STATE" run-summary --task "$TASK"`:
    - Wording-only change: `commit-phase0 --task "$TASK" --change-kind wording --evidence "..."` (preserves historical `reviewed_prd_sha256` and valid Phase 1/2 artifacts; existing `clean_streak == 1`, `converged`, or `user_decision` MUST still be explicitly rebound via `ack-wording-closure --evidence "..."` — which succeeds ONLY if `non_prd_baseline_sha256` and `review-ledger.md` are byte-identical — or re-verified by confirmation review!).
 
 ### Phase 1 — True Triple-Blind Parallel Design
-1. `prepare-design --task "$TASK" --slots-json "$DESIGNERS_JSON" --owner "$PARENT_THREAD_ID"` (shuffles slots into `candidate-a/b/c`, snapshots `worktree_fp_start`).
+1. Refresh DESIGNERS (§3), then `prepare-design --task "$TASK" --slots-json "$DESIGNERS_JSON" --owner "$PARENT_THREAD_ID"` (shuffles slots into `candidate-a/b/c`, snapshots `worktree_fp_start`).
 2. Dispatch all designers in parallel using `references/blind-design-prompt.md` (`role: "design"`, read-only, zero file writes).
 3. Validate each reply via `record-result` (`validate-candidate.pl`). Retry invalid/failed slots at most once. If still partial (e.g., 2/3 valid), pause and ask the user: (A) Retry / (B) Proceed with valid candidates (`--degraded-approval`) / (C) Replace failed designer / (D) Abort.
 4. Run `commit-phase1 --task "$TASK" [--degraded-approval "..."]` to check `worktree_fp` v3 and atomically publish anonymous `candidates/candidate-*.md` + store `blind_map`.
 
 ### Phase 2 — Zero-History Anonymous Blind Judge (2a) & Mechanical Reveal/Assembly (2b)
 - **Phase 2a (STRICTLY BLIND — before `reveal-blind-map`)**:
-  1. `prepare-judge --task "$TASK" --target-json "$JUDGE_JSON" --owner "$PARENT_THREAD_ID"`.
+  1. Refresh JUDGE (§3), then `prepare-judge --task "$TASK" --target-json "$JUDGE_JSON" --owner "$PARENT_THREAD_ID"`.
   2. Dispatch 1 fresh zero-history read-only Blind Judge `delegate_task` (`role: "review"`) with `references/blind-judge-prompt.md`, pinned `prd.md` SHA-256, and the anonymous `candidates/candidate-*.md` paths + SHA-256s (NO `blind_map`, NO dispatch history).
   3. **Zero parent technical arbitration**: the parent dispatched Phase 1 and saw model attribution, so the parent MUST NOT edit `blind-eval.json` or arbitrate technical disputes. If the Blind Judge returns non-empty `product_forks[]`, `record-result` transitions the `judge` slot to `completed_forks_pending` (`FORKS=<N>`): the parent ONLY forwards the anonymous `Option 1 / Option 2` choices to the user via `ask_question`, then claims a fresh judge attempt (`claim-slot`) and dispatches a fresh Blind Judge call carrying the user's verbatim anonymous `product_decisions[]` so the Blind Judge produces final `blind-eval.json` (`product_forks: []`, `SLOT_STATE=completed_valid`), `synthesis_body_markdown`, and `initial_design_markdown`.
   4. Run `commit-phase2a --task "$TASK"` to validate (`validate-blind-eval.pl` + `StrictJson.pm`), check `worktree_fp` v3, and perform a one-time `unlocked → locked` CAS freezing `blind-eval.json`, `synthesis-body-locked.md`, AND `initial-design.md` (`initial_design_sha256`).
@@ -162,7 +175,7 @@ Check open run via `bash "$TRI_STATE" run-summary --task "$TASK"`:
    bash "$TRI_STATE" next-review --task "$TASK"
    ```
    Routes strictly in order: `resume` → `blocked-manual-redesign` → `disposition-required` (Phase 4) → `converged` / `user-decided` (Phase 5) → `step-back` (`reviewCouncil`) / `stop` (Phase 4d) → `confirmation-full` (`defaultReviewer`) → `initial-full` (`reviewCouncil`) → `full` (`defaultReviewer`) → `incremental` (`defaultReviewer`, falling back to `full` if previous snapshot is missing/corrupt).
-2. Run `prepare-review --task "$TASK" --purpose "$PURPOSE" --mode "$MODE" --slots-json "$REVIEWERS_JSON" --owner "$PARENT_THREAD_ID"`.
+2. For a new round refresh reviewers (§3), then run `prepare-review --task "$TASK" --purpose "$PURPOSE" --mode "$MODE" --slots-json "$REVIEWERS_JSON" --owner "$PARENT_THREAD_ID"`.
 3. Dispatch reviewer slot(s) in parallel using `references/design-review-prompt.md` (`role: "review"`, read-only, JSON-only reply).
 4. Ingest each slot via `record-result` (`parse-design-review.pl` against frozen `ledger-manifest.json` + frozen baseline rule index). Retry invalid/failed slots once; on partial council failure after retry, pause and ask the user (never silently drop or substitute; zero valid reviewers cannot commit).
 5. **Council synthesis** (`initial-full` / `step-back`, or single reviewer pass-through):

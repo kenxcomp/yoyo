@@ -17,7 +17,7 @@ Use this skill when the user has finalized a UI visual design (HTML mockup, spec
 4. **Prevent Dual Coordinators**: when `--target-branch` is specified (and neither `--thread-id` nor `--new-thread` is given), `t3-handoff.sh` queries active non-settled top-level threads (`t3 thread list --json`, ignoring `mcp:launch:*` task cards):
    - **1 matching active coordinator** → sends into that existing thread (`t3 thread send <threadId> --json -`, queued cleanly if busy).
    - **>1 matching active coordinators** → fails closed and lists candidates; ask the user or pass `--thread-id <ID>` / `--new-thread`.
-   - **0 matching coordinators** (or `--new-thread`) → starts a new top-level thread (`t3 thread start ... --provider antigravity --model gemini-4-neon --option thought_level=high --json -`) whose first line invokes `$t3-branch-coordinator`.
+   - **0 matching coordinators** (or `--new-thread`) → starts a new top-level thread (`t3 thread start ... --json -`) whose first line invokes `$t3-branch-coordinator`.
 5. **External UI Sign-Off (`UI_SIGN_OFF=completed`)**: set `--ui-sign-off completed` **ONLY** when the user has explicitly approved the visual design in this session. `$t3-branch-coordinator` will inspect the referenced artifact files and **skip Step 2a dual-model UI mockups**, passing the approved paths directly into the task card.
 
 ## Execution Steps
@@ -58,7 +58,7 @@ bash "$HANDOFF_SH" dispatch \
 Useful optional flags:
 - `--thread-id <ID>`: force sending to a specific existing T3 thread.
 - `--new-thread`: force starting a fresh top-level `$t3-branch-coordinator` thread even if another active thread matches `--target-branch`.
-- `--provider <id> --model <slug> [--option k=v]`: override default `antigravity / gemini-4-neon (thought_level=high)` when creating a new thread.
+- `--provider <id> --model <slug> [--option k=v]`: override the new thread’s model for this invocation. Otherwise the script resolves the `HANDOFF` role saved via `/t3-model-settings` (Python 3), falling back to `antigravity/gemini-4-neon` with `thought_level=high` if unset. Pass the project **directory** for project settings, plus `T3_MODEL_THREAD` / `T3_MODEL_TASK` in the environment when targeting a specific saved scope. A standalone `--option` overrides only its matching saved option. Existing threads keep their model.
 - `--worktree <baseRef> --branch <name>`: optionally bind the new thread directly to a git worktree.
 - `--dry-run`: preview routing decision, exact `t3` command, and rendered payload without sending.
 

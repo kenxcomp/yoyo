@@ -1,6 +1,6 @@
 # T3 Workflow (`t3-workflow`)
 
-A T3 Code-native orchestration plugin bundling four composable skills that work alongside [`t3-tri-plan`](../t3-tri-plan) and [`t3-cr-loop`](../t3-cr-loop) to form an end-to-end release-branch workflow:
+A T3 Code-native orchestration plugin bundling six composable skills that work alongside [`t3-tri-plan`](../t3-tri-plan) and [`t3-cr-loop`](../t3-cr-loop) to form an end-to-end release-branch workflow:
 
 ```text
 t3-branch-coordinator (interview, PR scope budget, UI mockups, 3-stage same-thread freshContext: true orchestration)
@@ -10,6 +10,18 @@ t3-branch-coordinator (interview, PR scope budget, UI mockups, 3-stage same-thre
         ├── [freshContext: true] Stage 3: /t3-cr-loop + exact PR-diff & SHA pre-push gate (loads Plan + t3-workflow-state.json)
         └── [on-demand / pre-settle] /t3-task-cleanup (restores full ownership manifest from t3-workflow-state.json)
 ```
+
+## Local model settings
+
+Ask T3 Code to open `/t3-model-settings`. The Chinese web panel uses the T3 capabilities supplied at launch, with a separate model and effort selector per role. Reopen to refresh the catalogue. Save a named preset, preview it and save to the selected scope. Use the reset icon to inherit a role again. Saving updates the next agent batch, including new stages and review rounds on an existing card. Active agents finish on their original models.
+
+Requires Python 3.9+ (standard library). The launcher uses a random loopback port and a private browser link, and stops after 30 idle minutes. Preferences and presets live in `~/.config/t3-workflow/model-settings.json`. Project keys use the canonical Git common directory so linked worktrees share preferences. Thread and task keys additionally include the coordinator and unique task identifiers. Temporary choices apply only with matching identifiers, including retries. Clear the layer to remove them from local storage.
+
+Per-role precedence is explicit invocation, task, thread, local project, native repository config, panel global, then native user config or built-in defaults. Plan and CR still require native onboarding and provider authorization. Their files are read-only inputs to the panel. The task card preserves scope IDs and explicit pins. Each new batch resolves the latest inherited choices before launch. Parallel slots and retries share an immutable selection receipt under `~/.config/t3-workflow/model-batches/`, keyed by project, thread, task and batch. Receipts record selected provider, model, effort and time. They do not prove that the provider executed a request. The next idle stage transition can change the child thread’s host.
+
+Old workflow state and `T3_MODEL_SNAPSHOT` are accepted as scope hints. Earlier versions did not distinguish pins from defaults. Carry over only explicitly confirmed selections with `--override` when resuming old tasks. Use the original panel task ID if known.  T3 handoff consults the new-thread role only on start.
+
+See [launch instructions](skills/t3-model-settings/SKILL.md) for shell usage. Run `python3 -B -m unittest discover -s plugins/t3-workflow/model-settings` to verify settings and the native adapters.
 
 ## Persistent State (`scripts/t3-workflow-state.sh`)
 
@@ -31,6 +43,8 @@ Opt-in unattended governance skill (`t3-autonomous-mode`, NEVER enabled by defau
 
 | Skill | Role |
 | --- | --- |
+| `t3-model-settings` | Local model, effort and preset editor across the workflow. |
+| `t3-handoff` | Sends a finalized design or plan to a coordinator, optionally starting a new thread. |
 | `t3-branch-coordinator` | Bootstraps or binds `<TARGET_BRANCH>`, interviews requirements, runs dual-model UI mockups (`Gemini 4 Neon high` + `Claude Opus 5.5 high`) for UI changes, defines completion evidence, and launches governed top-level task sessions via `t3_thread_launch` with centralized dispatch & queued reporting. |
 | `t3-tdd-adversarial` | Runs contract-first, process-isolated Red/Blue TDD in parallel worktrees (Blue: `Claude Opus 5.5 high`; Red: `Gemini 4 Hydrogen high`, escalating to `GPT-6.2 Sol high` for hardcore logic/strong-typing edge cases), enforces audited single net-patch allowlist gates, verifies per-ID observable red-to-green proof, routes heavy P0/P1 & `step-back` `/t3-cr-loop` fixes to Blue (while Host fixes small findings directly), and enforces exact PR-diff coverage & SHA refspec pushing. |
 | `t3-task-cleanup` | Fail-closed, task-scoped post-merge wrap-up: enumerates tracked/untracked/ignored (`--ignored=traditional`) files before file-by-file cleanup, verifies authoritative T3 identity & exclusivity before removing ONLY this task's child worktrees, runs dry-run-checked scoped `worktree prune`, atomically deletes verified temp branches via `git update-ref -d`, shuts down/cleans unused session-owned simulators & `DerivedData` build roots, and reports `git status` + `df -h .`. |
@@ -38,7 +52,7 @@ Opt-in unattended governance skill (`t3-autonomous-mode`, NEVER enabled by defau
 
 ## Installation
 
-Install all four skills into `~/.agents/skills/` (and optionally `~/.claude/skills/`):
+Install all six skills into `~/.agents/skills/` (and optionally `~/.claude/skills/`):
 
 ```bash
 bash plugins/t3-workflow/scripts/install-skills.sh

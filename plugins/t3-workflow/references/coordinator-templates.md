@@ -11,13 +11,13 @@ Read the relevant section of this file **ONLY** when:
 
 > **External Pre-Approved Handoff Bypass (`UI_SIGN_OFF=completed`)**: when the incoming message is a `/t3-handoff` payload (or explicit user handoff) with **`UI_SIGN_OFF=completed`** and absolute path(s) to externally finalized UI design files (HTML/Markdown/images), **first read and verify those files exist and are readable** — if valid, summarize the key visual/interaction constraints, **skip Steps 1–3 below (do NOT launch dual-model designers)**, proceed directly to Step 2 risk routing & Step 3 task-card launch, and pass the verified absolute paths verbatim into B1 (`## 任务目标`) and B2 (`UI=`). If any referenced file is missing/unreadable or `UI_SIGN_OFF != completed`, fall through to Steps 1–4 normally.
 
-1. Assign a unique `clientRequestId` per slot and launch 2 parallel read-only delegates via `delegate_task` (`role: "design"`, `isolation: "shared"`, `mode: "async"`; **omit `runtimeMode`** — NEVER pass `approval-required`; under ACP fallback ALWAYS invoke `bash "$WORKFLOW_DISPATCH" --provider ... --model ... --options-json ... --role design --isolation shared --mode async --client-request-id ... --task-file ...`):
-   - **Designer A (Neon 4)**: `antigravity / gemini-4-neon` (`thought_level: "high"`).
-   - **Designer B (Opus 5.5)**: `claudeAgent / claude-opus-5-5` (`effort: "high"`).
+1. Resolve one new `UI_A,UI_B` batch via the coordinator command. Use its two targets in order. Assign a unique `clientRequestId` per slot and launch 2 parallel read-only delegates via `delegate_task` (`role: "design"`, `isolation: "shared"`, `mode: "async"`; **omit `runtimeMode`** — NEVER pass `approval-required`; under ACP fallback ALWAYS invoke `bash "$WORKFLOW_DISPATCH" --provider ... --model ... --options-json ... --role design --isolation shared --mode async --client-request-id ... --task-file ...`):
+   - **Designer A**: use `targets[0]`, default `antigravity / gemini-4-neon` (`thought_level: "high"`).
+   - **Designer B**: use `targets[1]`, default `claudeAgent / claude-opus-5-5` (`effort: "high"`).
    - Record each slot's `clientRequestId`, `taskId`, and verbatim `link`.
    - **Async recovery**: follow `next` (never poll); retry unconfirmed transport error with exact original `clientRequestId`; never re-launch a slot with a `taskId`; handle `hasPendingQuestion` via `t3_pending_request`, surface `pendingApproval` to user, cancel unneeded slots via `task_cancel`.
 2. Brief both with existing UI files/design system, requirements, and platform constraints; ask for a self-contained HTML visual mockup (≤2000px or cleanly split sections) + trade-off notes without editing source files.
-3. Run `html_preview`, then `html_render` inline (`height = min(max(contentHeight, 80), 2000)`, labeled **方案 A：Gemini 4 Neon (high)** and **方案 B：Claude Opus 5.5 (effort=high)**). Let user pick or merge.
+3. Run `html_preview`, then `html_render` inline (`height = min(max(contentHeight, 80), 2000)`, label each option with its actual model and effort). Let user pick or merge.
 4. Pass key visual/interaction constraints + approved HTML mockup (inline or worktree-readable path) into the task card.
 
 ---
@@ -35,7 +35,7 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 ## 授权与模型配置（优先于 skill 默认值）
 - 实施授权：<已授权直接实施 / 仅规划至审批暂停>
 - 发布授权：<已授权验证后提 PR（base=<TARGET_BRANCH>） / 仅本地收敛不推送>
-- 已确认 MODEL_CONFIG：HOST=`<HOST>` | BLUE=`<BLUE>` | RED=`<RED>` | ARBITER=`<ARBITER>`
+- 模型配置：`<HOST 批次返回的 modelConfig，含 _routing>`。原样写入 `taskMeta.modelConfig`。各阶段用 `export T3_MODEL_WORKFLOW="$(git rev-parse --git-dir)/t3-workflow-state.json"` 恢复范围和用户指定项，每批新派发前重读面板，同批和重试复用同一份回执。
 
 ## 执行流程
 - <中大型/中高风险（三段式同线程 `freshContext: true`，本轮仅执行 Stage 1 规划段）：>
@@ -69,12 +69,12 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 ```
 
 ### B2. Stage 2 实施交接卡（同 `<TASK_THREAD_ID>`，`freshContext: true`）
-> 如需切换本阶段 `HOST` 模型，先调用 `t3_thread_configure`，再 `t3_thread_send({ threadId, mode: "queue", freshContext: true, message })`。
+> 每次交接前按统筹 Step 4 重新读取 HOST，在任务线程空闲时核对并应用，再发送新阶段卡。
 
 ```markdown
 ## Stage 2 — 实施与 Plan 校准（全新上下文，同线程同 worktree）
 - **分支与基线**：`TASK_BRANCH=<task-branch>` | `TARGET_BRANCH=<TARGET_BRANCH>` | `BASE_REF=<BASE_REF>` | `EXPECTED_BASE_SHA=<EXPECTED_BASE_SHA>` | `PLAN_COMMIT_SHA=<PLAN_COMMIT_SHA>`
-- **状态恢复**：先跑 `t3-workflow-state.sh show --summary` 与 `check-stage-ready --for stage2`；`MODEL_CONFIG`：HOST=`<HOST>` | BLUE=`<BLUE>` | RED=`<RED>` | ARBITER=`<ARBITER>`
+- **状态恢复**：先跑 `t3-workflow-state.sh show --summary` 与 `check-stage-ready --for stage2`；从 `taskMeta.modelConfig._routing` 恢复范围与用户指定项，按 TDD 协议逐批解析。
 - **授权与统筹**：实施=`已授权` | 发布=`<PR into TARGET_BRANCH / 本地收敛>` | `COORDINATOR_THREAD_ID=<COORDINATOR_THREAD_ID>` | UI=`<路径/约束或无>`
 - **「完成的证据」Checklist**：<逐条列出>
 
@@ -91,14 +91,14 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 ## Stage 3 — 代码审查（`/t3-cr-loop`）与 PR 交付（全新上下文，同线程同 worktree）
 - **分支与基线**：`TASK_BRANCH=<task-branch>` | `TARGET_BRANCH=<TARGET_BRANCH>` | `BASE_REF=<BASE_REF>` | `EXPECTED_BASE_SHA=<EXPECTED_BASE_SHA>` | `IMPLEMENTED_SHA=<IMPLEMENTED_SHA>`
 - **只读恢复入口**：仅读锁定 Plan + `t3-workflow-state.sh show`（同步恢复已登记的 `ownership.buildOutputs[]` 固定构建目录），核验 `HEAD == IMPLEMENTED_SHA` 且 `check-stage-ready --for stage3` 通过后 patch `stage: "stage3-cr-pr"`。
-- **MODEL_CONFIG / 授权**：HOST=`<HOST>` | BLUE=`<BLUE>` | RED=`<RED>` | ARBITER=`<ARBITER>` | 发布=`<PR/本地>` | `COORDINATOR_THREAD_ID=<COORDINATOR_THREAD_ID>`
+- **MODEL_CONFIG / 授权**：每轮重新解析，审查前执行 `export T3_MODEL_WORKFLOW="$(git rev-parse --git-dir)/t3-workflow-state.json"` | 发布=`<PR/本地>` | `COORDINATOR_THREAD_ID=<COORDINATOR_THREAD_ID>`
 
 ## 本阶段步骤
 1. 以 `EXPLICIT_BASE=<BASE_REF>` 与指定 `CR_LOOP_TIER=<high-risk|ui-light>` 执行 `/t3-cr-loop`（严禁 `create_threads`/`t3_thread_launch` 替代 `delegate_task`；缺失工具走 ACP）：
    - **PR 风险分级预设**：
-     - **高风险数据 / 同步 / 并发事务 PR**（默认 `CR_LOOP_TIER=high-risk`）：3 模型 Council + 完整收敛（`ROUND_CAP=3`、`MAX_ROUNDS=8`、`RISK_PROMPT_ROUND=4`）。
+     - **高风险数据 / 同步 / 并发事务 PR**（默认 `CR_LOOP_TIER=high-risk`）：按配置组建 Council + 完整收敛（`ROUND_CAP=3`、`MAX_ROUNDS=8`、`RISK_PROMPT_ROUND=4`）。
      - **纯 UI / 动画 / 文案 / 局部交互调整 PR**（`CR_LOOP_TIER=ui-light` 或 `t3-cr-state.sh init --tier ui-light`）：轻量档（`ROUND_CAP=2`、`MAX_ROUNDS=4`、`RISK_PROMPT_ROUND=2`，非崩溃 P2 从第 2 轮起提前收口至 Step `4r`）。
-   - **修复分流**：小修由 `HOST` 直接做；P0/P1 核心逻辑或 `step-back` 保留 5a 后串行委派 `BLUE`（`isolation: "shared"`，登记 `upsert-delegate` 并审计终态/HEAD/树干净/范围）。
+   - **修复分流**：小修由 `HOST` 直接做；P0/P1 核心逻辑或 `step-back` 保留 5a 后按 TDD 协议重新解析并串行委派 `BLUE`（`isolation: "shared"`，登记 `upsert-delegate` 并审计终态/HEAD/树干净/范围）。
    - **分层测试与缓存复用（遵循 `t3-cr-loop` `review-protocol.md` 单一权威定义）**：中间修复轮（`5b`/`4s`）只跑最小 focused/模块边界测试；完整验证留到收敛后 Step 8 统一执行一次。所有构建/测试验证必须复用 `ownership.buildOutputs[]` 中已登记的固定路径（首次创建即 `upsert-build-output`，**严禁按 CR 轮次新建临时冷构建目录**），并优先走仓库级 test runner（禁止绕过 runner 裸跑）。
    - **任何 rebase 后**：通过 `t3-workflow-state.sh patch` 写回重映射的 `planCommitSha`、TDD `contractSha` 与 `postRedHead`/`postBlueHead`（`remapped` 或 `invalidated`），校验 `compute-red-tree`（变动则补 Step 5.2 replay），跑聚焦验证刷新 `record-calibration` 后回 `stage3-cr-pr`。
 2. **共同交付门禁与 PR 发布（同一候选 SHA 不重复跑完整验证）**：

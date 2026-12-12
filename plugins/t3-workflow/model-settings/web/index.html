@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>模型设置 · T3 Workflow</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <button type="button" class="skip">跳到角色配置</button>
+  <header class="bar">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <rect width="36" height="36" rx="10" fill="currentColor"/>
+        <path d="M10 11h6c5 0 4 14 9 14M10 25h5c6 0 5-14 10-14" stroke="white" stroke-width="2.4"/>
+        <path d="M10 11h6c5 0 4 14 9 14" stroke="#c9ff5c" stroke-width="2.4"/>
+        <g fill="white"><circle cx="10" cy="25" r="3"/><circle cx="25" cy="11" r="3"/></g>
+        <g fill="#c9ff5c"><circle cx="10" cy="11" r="3"/><circle cx="25" cy="25" r="3"/></g>
+      </svg>
+      <div class="brand-text"><span>T3 Workflow</span><h1>模型设置</h1></div>
+      <span id="catalog" class="catalog"></span>
+      <button class="icon-btn" id="reload" title="重新读取配置" aria-label="重新读取配置"></button>
+    </div>
+    <div class="commit" id="commit" hidden>
+      <div class="commit-text" aria-live="polite">
+        <strong id="summary"></strong>
+        <span id="notice"></span>
+      </div>
+      <button id="reset" class="ghost">撤销更改</button>
+      <button id="save" class="primary">保存更改</button>
+    </div>
+  </header>
+  <div id="loading" class="loading" role="status"><span class="pulse" aria-hidden="true"></span>正在读取本机模型配置…</div>
+  <div class="layout" id="editor" hidden>
+    <aside class="rail">
+      <section class="rail-block">
+        <h2 class="label" id="scopeTitle">生效范围</h2>
+        <p class="hint">范围越具体，优先级越高</p>
+        <div id="scopes" class="scopes" role="group" aria-labelledby="scopeTitle"></div>
+      </section>
+      <section class="rail-block stages">
+        <h2 class="label" id="stageTitle">工作流阶段</h2>
+        <nav aria-labelledby="stageTitle"></nav>
+      </section>
+      <section class="rail-block presets">
+        <h2 class="label"><label for="presets">模型预设</label></h2>
+        <div class="preset-line">
+          <select id="presets"></select>
+          <button class="icon-btn danger" id="delete" aria-label="删除所选预设" title="删除所选预设"></button>
+        </div>
+        <button id="create" class="outline">另存为预设</button>
+        <p class="hint">选中预设即可预览整套配置，确认后点「保存更改」才会写入当前范围。</p>
+      </section>
+    </aside>
+    <main>
+      <section class="hero" aria-labelledby="scopeName">
+        <div class="hero-head">
+          <p class="eyebrow" id="eyebrow"></p>
+          <h2 id="scopeName"></h2>
+          <p id="context" class="context"></p>
+          <code id="contextPath" class="path"></code>
+        </div>
+        <div class="hero-side">
+          <p class="label">生效顺序 · 后者优先</p>
+          <ol id="chain" class="chain"></ol>
+          <ul class="rules">
+            <li>保存后从<b>下一批新派发的 Agent</b> 开始生效。</li>
+            <li>运行中的 Agent 和同一批内的派发保持原配置。</li>
+            <li>派发时明确指定的角色优先于这里的设置。</li>
+          </ul>
+        </div>
+      </section>
+      <div id="preview" class="preview" role="status" hidden></div>
+      <div class="legend" aria-label="来源图例">
+        <span class="label">来源</span>
+        <span class="src src-explicit">本层指定</span>
+        <span class="src src-inherit">继承上层</span>
+        <span class="src src-repo">仓库配置</span>
+        <span class="src src-base">默认配置</span>
+        <span class="src src-dirty">未保存</span>
+      </div>
+      <div id="groups"></div>
+    </main>
+  </div>
+  <dialog aria-labelledby="modalTitle">
+    <form method="dialog">
+      <p class="eyebrow">模型预设</p>
+      <h2 id="modalTitle">另存为预设</h2>
+      <p>将当前显示的全部 14 个角色及其推理强度保存为一套本机预设，包含尚未保存的更改。</p>
+      <label for="name">预设名称</label>
+      <input id="name" required maxlength="40" placeholder="例如：日常开发" autocomplete="off" autofocus>
+      <div class="actions">
+        <button value="cancel" class="ghost" formnovalidate>取消</button>
+        <button value="create" class="primary">保存预设</button>
+      </div>
+    </form>
+  </dialog>
+  <div id="status" class="toast" role="status" hidden></div>
+</body>
+</html>

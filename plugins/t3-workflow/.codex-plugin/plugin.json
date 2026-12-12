@@ -1,7 +1,7 @@
 {
   "name": "t3-workflow",
-  "version": "1.6.1",
-  "description": "T3 Code-native branch coordination, Red/Blue adversarial TDD, task wrap-up cleanup, opt-in Autonomous / Overnight Mode, and external design/plan handoff skills (t3-branch-coordinator, t3-tdd-adversarial, t3-task-cleanup, t3-autonomous-mode, t3-handoff). Works seamlessly with t3-tri-plan and t3-cr-loop for end-to-end release-branch orchestration.",
+  "version": "1.7.0",
+  "description": "T3 Code-native branch coordination, Red/Blue adversarial TDD, task wrap-up cleanup, opt-in Autonomous / Overnight Mode, and external design/plan handoff skills (t3-branch-coordinator, t3-tdd-adversarial, t3-task-cleanup, t3-autonomous-mode, t3-handoff, t3-model-settings). Works seamlessly with t3-tri-plan and t3-cr-loop for end-to-end release-branch orchestration.",
   "author": {
     "name": "kenxcomp",
     "url": "https://github.com/kenxcomp"
@@ -23,8 +23,8 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "T3 Workflow",
-    "shortDescription": "Branch coordinator, Red/Blue adversarial TDD, fail-closed task cleanup, Autonomous Mode, and external design handoff for T3 Code.",
-    "longDescription": "T3 Code-native orchestration suite containing five composable skills: t3-branch-coordinator (bootstrap/bind target branch, interview requirements, run dual-model UI mockups or accept external UI_SIGN_OFF=completed handoffs, and launch governed top-level task sessions via t3_thread_launch), t3-tdd-adversarial (contract-first Red/Blue parallel worktree TDD with audited net-patch allowlist gates, per-ID red-to-green verification, and pre-push SHA/PR-coverage gates), t3-task-cleanup (fail-closed, identity-bound post-merge cleanup of task temp files, child worktrees, and atomic CAS temp-branch deletion), t3-autonomous-mode (opt-in full-autonomous overnight governance with 1-hour anti-drop patrol, executing the most appropriate recommended option across all decision gates without stopping for risk while preserving objective PR readiness/whitelist checks, mandatory recording of all availableOptions[] with transparent riskLevel tagging, and file-based Chinese closure audit reports), and t3-handoff (packages finalized external UI/spec artifacts outside git repos under ~/.t3/scratch/handoffs/ and dispatches them via t3 CLI stdin to an existing or new $t3-branch-coordinator thread with UI_SIGN_OFF=completed).",
+    "shortDescription": "Branch coordinator, Red/Blue adversarial TDD, fail-closed task cleanup, Autonomous Mode, external handoff, and local model preferences for T3 Code.",
+    "longDescription": "T3 Code-native orchestration suite containing six composable skills: t3-model-settings (local model and effort editor with scoped preferences and presets), t3-branch-coordinator (bootstrap/bind target branch, interview requirements, run dual-model UI mockups or accept external UI_SIGN_OFF=completed handoffs, and launch governed top-level task sessions via t3_thread_launch), t3-tdd-adversarial (contract-first Red/Blue parallel worktree TDD with audited net-patch allowlist gates, per-ID red-to-green verification, and pre-push SHA/PR-coverage gates), t3-task-cleanup (fail-closed, identity-bound post-merge cleanup of task temp files, child worktrees, and atomic CAS temp-branch deletion), t3-autonomous-mode (opt-in full-autonomous overnight governance with 1-hour anti-drop patrol, executing the most appropriate recommended option across all decision gates without stopping for risk while preserving objective PR readiness/whitelist checks, mandatory recording of all availableOptions[] with transparent riskLevel tagging, and file-based Chinese closure audit reports), and t3-handoff (packages finalized external UI/spec artifacts outside git repos under ~/.t3/scratch/handoffs/ and dispatches them via t3 CLI stdin to an existing or new $t3-branch-coordinator thread with UI_SIGN_OFF=completed).",
     "developerName": "kenxcomp",
     "category": "Developer Tools",
     "capabilities": [

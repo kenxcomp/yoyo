@@ -19,6 +19,8 @@ TRI_STATE="$PLUGIN_ROOT/scripts/t3-tri-plan-state.sh"
 TRI_DISPATCH="$PLUGIN_ROOT/scripts/t3-delegate-dispatch.sh"
 ```
 
+Before each new design, judging or review batch, refresh models per protocol §3. Resume prepared slots with their original assignments.
+
 ## Entry Arguments & Overrides
 
 - **No args**: inspect current Trellis task, run `check-freshness`, and resume from the earliest invalid/incomplete stage (including recovering open async runs or Phase 6 activation).

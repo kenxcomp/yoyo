@@ -1,0 +1,150 @@
+"""Exercise the real loopback API and scope storage using an isolated home."""
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from panel import server_for
+from settings import Settings, catalog, normalize
+
+
+CAPS = {"providers": [
+    {"providerInstanceId": "codex", "canRunChildTask": True,
+     "models": [{"id": "one", "options": [{"id": "reasoningEffort", "values": ["low", "high"]}]},
+                {"id": "two"}, {"id": "three"}]},
+    {"providerInstanceId": "disabled", "canRunChildTask": False, "models": [{"id": "hidden"}]},
+    {"providerInstanceId": "other", "canRunChildTask": True, "canRunCrossProviderChildTask": False,
+     "models": [{"id": "hidden"}]},
+]}
+ONE = dict(provider="codex", model="one", effort="high")
+TWO = dict(provider="codex", model="two", effort="")
+THREE = dict(provider="codex", model="three", effort="")
+
+
+class PanelTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "T3_"))}
+        env.update(HOME=temp.name)
+        mocked = patch.dict(os.environ, env, clear=True)
+        mocked.start()
+        self.addCleanup(mocked.stop)
+        self.repo = Path(temp.name) / "示例项目"
+        self.repo.mkdir()
+        self.models = catalog(CAPS)
+        self.settings = Settings(self.repo, "coordinator", "task", models=self.models)
+
+    def save(self, scope, roles):
+        return self.settings.change(dict(action="save", scope=scope,
+                                         roles=roles, revision=self.settings.state()["revision"]))
+
+    def test_scope_fallback_isolation_and_clear(self):
+        self.save("global", {"HOST": ONE})
+        self.save("project", {"HOST": TWO})
+        self.save("thread", {"HOST": THREE})
+        self.save("task", {"HOST": ONE})
+        other = self.repo.parent
+        for repo, thread, task, expected in [
+            (self.repo, "coordinator", "task", "one"),
+            (self.repo, "coordinator", "different", "three"),
+            (self.repo, "new", "task", "two"),
+            (other, "coordinator", "task", "one"),
+        ]:
+            self.assertEqual(Settings(repo, thread, task).overrides()["HOST"]["model"], expected)
+        self.save("task", {})
+        self.assertEqual(self.settings.overrides()["HOST"]["model"], "three")
+        self.assertEqual(self.settings.path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(list(self.repo.iterdir()), [])
+
+    def test_worktrees_share_project_but_not_thread(self):
+        def git(*args):
+            subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+        git("init", "-q")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c",
+            "commit.gpgsign=false", "commit", "--allow-empty", "-m", "test")
+        linked = self.repo.parent / "linked"
+        git("worktree", "add", "--detach", str(linked), "HEAD")
+        self.settings = Settings(self.repo, "coord", models=self.models)
+        self.save("project", {"HOST": ONE})
+        self.save("thread", {"HOST": TWO})
+        self.assertEqual(Settings(linked, "different").overrides()["HOST"]["model"], "one")
+        self.assertEqual(Settings(linked, "coord").overrides()["HOST"]["model"], "two")
+
+    def test_catalog_and_group_validation(self):
+        self.assertEqual(len(self.models), 3)
+        for bad in [{"DESIGNERS": [ONE, TWO]}, {"CR_COUNCIL": [ONE, ONE]},
+                    {"HOST": dict(ONE, effort="ultra")}, {"HOST": dict(TWO, effort="low")},
+                    {"HOST": dict(TWO, provider="disabled")}, {"UNKNOWN": TWO}]:
+            with self.assertRaises(ValueError):
+                self.save("global", bad)
+        self.assertFalse(self.settings.path.exists())
+        value = normalize({"DESIGNERS": [ONE, TWO, THREE]}, self.models)
+        self.assertEqual(value["DESIGNERS"][0]["effortKey"], "reasoningEffort")
+        self.assertEqual(value["DESIGNERS"][1]["effortKey"], "")
+
+    def test_presets_do_not_activate_automatically(self):
+        result = self.settings.change(dict(action="preset", name="日常",
+                                           revision=self.settings.state()["revision"], roles={"HOST": ONE}))
+        self.assertIn("日常", result["presets"])
+        self.assertEqual(self.settings.overrides(), {})
+        self.save("project", result["presets"]["日常"])
+        self.settings.change(dict(action="delete", name="日常", revision=self.settings.state()["revision"]))
+        self.assertEqual(self.settings.state()["presets"], {})
+        self.assertEqual(self.settings.overrides()["HOST"]["model"], "one")
+
+    def test_native_plugin_files_are_independent(self):
+        self.save("global", {"CR_REVIEWER": ONE, "JUDGE": TWO})
+        (self.repo / ".t3-tri-plan.json").write_text("{")
+        self.assertEqual(list(self.settings.overrides(kind="cr")), ["CR_REVIEWER"])
+        with self.assertRaises(ValueError):
+            self.settings.overrides(kind="plan")
+
+    def test_corrupt_file_preserved(self):
+        self.save("project", {"BLUE": ONE})
+        self.settings.path.write_text("{")
+        with self.assertRaises(ValueError):
+            self.settings.state()
+        self.assertEqual(self.settings.path.read_text(), "{")
+
+    def test_api_access_and_concurrent_edits(self):
+        server = server_for(self.settings)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        self.assertEqual(server.server_address[0], "127.0.0.1")
+        def request(change=None, **headers):
+            client = HTTPConnection(server.host, timeout=4)
+            try:
+                args = {"Content-Type": "application/json", "X-Panel-Token": server.token,
+                        "Origin": "http://" + server.host, **headers}
+                client.request("POST" if change else "GET", "/api/state",
+                               json.dumps(change) if change else None, args)
+                response = client.getresponse()
+                return response.status, json.loads(response.read())
+            finally:
+                client.close()
+        self.assertEqual(request(**{"X-Panel-Token": ""})[0], 403)
+        self.assertEqual(request(Host="example.invalid")[0], 403)
+        status, state = request()
+        self.assertEqual(status, 200)
+        self.assertFalse(self.settings.path.exists())
+        body = dict(action="save", scope="project", roles={"HOST": ONE}, revision=state["revision"])
+        self.assertEqual(request(body, Origin="https://example.invalid")[0], 403)
+        self.assertEqual(request(dict(body, roles={"BLUE": None}))[0], 400)
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(request, [body, dict(body, roles={"HOST": TWO})]))
+        self.assertEqual(sorted(status for status, _ in results), [200, 409])
+        self.assertIn("HOST", self.settings.overrides())
+
+
+if __name__ == "__main__":
+    unittest.main()

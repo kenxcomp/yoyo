@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # test-t3-handoff.sh — comprehensive unit & safety regression suite for
-# plugins/t3-workflow/scripts/t3-handoff.sh (t3-workflow v1.6.0).
+# plugins/t3-workflow/scripts/t3-handoff.sh.
 #
 # Usage: bash plugins/t3-workflow/scripts/test-t3-handoff.sh   (exit 0 = all pass)
 # Compatible with macOS bash 3.2 (set -u).
@@ -12,11 +12,16 @@ HANDOFF="$HERE/t3-handoff.sh"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/t3-handoff-test.XXXXXX") || exit 2
 trap 'rm -rf "$TMP"' EXIT
 
+export HOME="$TMP/home"
+unset T3_MODEL_THREAD T3_MODEL_TASK
+mkdir -p "$HOME/.config/t3-workflow" || exit 2
+
 PASS=0; FAIL=0
 ok()     { PASS=$((PASS + 1)); }
 bad()    { FAIL=$((FAIL + 1)); printf 'FAIL: %s\n' "$*"; }
 expect() { if [ "$2" = "$3" ]; then ok; else bad "$1: expected '$2', got '$3'"; fi; }
-kv()     { sed -n "s/^$1=//p" | head -n 1; }
+# Bash 3.2 %q may mix byte escapes and UTF-8 in dry-run COMMAND. Read keys as bytes.
+kv()     { LC_ALL=C sed -n "s/^$1=//p" | head -n 1; }
 
 # Isolated fake git repo + scratch artifacts + mock t3 binary
 REPO="$TMP/business-repo"
@@ -235,6 +240,62 @@ bash "$HANDOFF" dispatch --summary "missing project" >/dev/null 2>&1
 expect "refuses missing --project" "2" "$?"
 T3_BIN="$TMP/missing-t3" bash "$HANDOFF" probe >/dev/null 2>&1
 expect "fails closed when T3_BIN is missing" "2" "$?"
+
+# 8. The HANDOFF role is consulted only for implicit new-thread targets.
+settings="$HOME/.config/t3-workflow/model-settings.json"
+cat > "$settings" <<'EOF'
+{
+  "version": 1,
+  "global": {"HANDOFF": {"provider":"codex","model":"gpt-6.3-astra","effort":"high","effortKey":"reasoningEffort"}},
+  "projects": {}, "threads": {}, "tasks": {}, "presets": {}
+}
+EOF
+: > "$MOCK_LOG"
+bash "$HANDOFF" dispatch --project "$REPO" --new-thread --summary "use saved role" >/dev/null
+expect "dispatch with saved HANDOFF succeeds" "0" "$?"
+grep -q -- '--provider codex --model gpt-6.3-astra --option reasoningEffort=high --json' "$MOCK_LOG" &&
+  ok || bad "saved HANDOFF provider, model and option must reach thread start"
+
+preview_start() {
+  bash "$HANDOFF" dispatch --project "$REPO" --new-thread --dry-run "$@" | kv COMMAND
+}
+custom=$(preview_start --option reasoningEffort=medium)
+case "$custom" in
+  *"--provider codex --model gpt-6.3-astra --option reasoningEffort=medium --json"*) ok ;;
+  *) bad "explicit effort should replace saved value exactly once" ;;
+esac
+custom=$(preview_start --option serviceTier=priority)
+case "$custom" in
+  *"--option serviceTier=priority --option reasoningEffort=high --json"*) ok ;;
+  *) bad "distinct options should preserve saved effort" ;;
+esac
+
+cat > "$settings" <<'EOF'
+{
+  "version": 1,
+  "global": {"HANDOFF": {"provider":"example","model":"basic","effort":"","effortKey":""}},
+  "projects": {}, "threads": {}, "tasks": {}, "presets": {}
+}
+EOF
+custom=$(bash "$HANDOFF" dispatch --project "t3-project-opaque-id" --new-thread --dry-run | kv COMMAND)
+case "$custom" in
+  *"--provider example --model basic --json"*) ok ;;
+  *) bad "global HANDOFF with a project id must not add unsupported effort options" ;;
+esac
+
+printf 'broken json\n' > "$settings"
+: > "$MOCK_LOG"
+bash "$HANDOFF" dispatch --project "$REPO" --new-thread >/dev/null 2>&1
+expect "invalid model settings block implicit thread start" "2" "$?"
+[ ! -s "$MOCK_LOG" ] && ok || bad "invalid settings must stop before dispatch"
+custom=$(preview_start --provider claudeAgent --model claude-opus-5-5)
+case "$custom" in
+  *"--provider claudeAgent --model claude-opus-5-5 --json"*) ok ;;
+  *) bad "explicit model bypasses saved settings" ;;
+esac
+bash "$HANDOFF" dispatch --project "$REPO" --thread-id coord-160 >/dev/null
+expect "existing-thread send ignores even malformed model settings" "0" "$?"
+grep -q 'CALL:thread send --json coord-160 -' "$MOCK_LOG" && ok || bad "send must keep its original model"
 
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

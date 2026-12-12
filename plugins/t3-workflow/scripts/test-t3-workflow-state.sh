@@ -461,7 +461,7 @@ mkdir -p "$OTHER_REPO" && (cd "$OTHER_REPO" && git init -q -b main .)
 bash "$WF_INSTALL" --project "$OTHER_REPO" >/dev/null
 expect "t3-workflow install-skills into separate repo" "0" "$?"
 out_chk=$(bash "$WF_INSTALL" --project "$OTHER_REPO" --check)
-expect "t3-workflow install-skills --check passes (5 skills)" "0:5" "$?:$(printf '%s\n' "$out_chk" | grep -c '^OK ')"
+expect "t3-workflow install-skills --check passes (6 skills)" "0:6" "$?:$(printf '%s\n' "$out_chk" | grep -c '^OK ')"
 bash "$WF_INSTALL" --project "$OTHER_REPO" --uninstall >/dev/null
 expect "t3-workflow install-skills --uninstall clean" "0" "$?"
 

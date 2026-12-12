@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Local T3 settings launcher and workflow adapter. Standard library only."""
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import time
+import webbrowser
+
+sys.dont_write_bytecode = True
+import batches
+from settings import SCOPES, WORKFLOW, Conflict, catalog, normalize, read
+
+WEB = Path(__file__).resolve().parent / "web"
+STATIC = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"),
+          "/app.js": ("app.js", "text/javascript")}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass  # Do not persist URLs or local settings.
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(5)
+
+    def reply(self, status, content, mime="application/json"):
+        if not isinstance(content, bytes):
+            content = json.dumps(content, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; "
+                         "base-uri 'none'; object-src 'none'; form-action 'none'")
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def handle_request(self, write=False):
+        host = self.server.host
+        if self.headers.get("Host") != host:
+            return self.reply(403, {"error": "请使用原始面板地址。"})
+        if not write and self.path in STATIC:
+            file, mime = STATIC[self.path]
+            return self.reply(200, (WEB / file).read_bytes(), mime)
+        if self.path != "/api/state":
+            return self.reply(404, {"error": "未找到此页面。"})
+        token = self.headers.get("X-Panel-Token", "").encode()
+        if (not secrets.compare_digest(token, self.server.token.encode())
+                or (write and self.headers.get("Origin") != "http://" + host)):
+            return self.reply(403, {"error": "面板链接无效，请重新打开。"})
+        try:
+            if write:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 131072 or self.headers.get_content_type() != "application/json":
+                    raise ValueError("请求过大或格式不正确。")
+                result = self.server.settings.change(json.loads(self.rfile.read(length)))
+            else:
+                result = self.server.settings.state()
+            self.server.last_active = time.monotonic()
+            self.reply(200, result)
+        except Conflict as exc:
+            self.reply(409, {"error": str(exc)})
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+            self.reply(400, {"error": f"无法读取设置，请检查配置。{exc}"})
+        except OSError:
+            self.reply(500, {"error": "无法读写配置文件，请检查目录权限和磁盘空间。"})
+
+    def do_GET(self):
+        self.handle_request()
+
+    def do_POST(self):
+        self.handle_request(True)
+
+
+def server_for(settings):
+    settings.state()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.host = "127.0.0.1:" + str(server.server_port)
+    server.token = secrets.token_urlsafe(32)
+    server.settings = settings
+    server.timeout = 1
+    server.last_active = time.monotonic()
+    return server
+
+
+def load_caps(path):
+    return json.load(sys.stdin) if path == "-" else read(Path(path))
+
+
+def serve(args, settings):
+    settings.models = catalog(load_caps(args.capabilities))
+    with server_for(settings) as server:
+        print(f"http://{server.host}/#{server.token}", flush=True)
+        while time.monotonic() - server.last_active < args.idle:
+            server.handle_request()
+
+
+def launch(args):
+    # Transfer only the catalogue via a private pipe. The detached server exits on idle.
+    caps = load_caps(args.capabilities)
+    catalog(caps)
+    cmd = [sys.executable, str(Path(__file__).resolve()), "serve", "--repo", args.repo,
+           "--thread", args.thread, "--task", args.task, "--scope", args.scope,
+           "--idle", str(args.idle), "--capabilities", "-"]
+    proc = subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True)
+    try:
+        json.dump(caps, proc.stdin)
+        proc.stdin.close()
+        url = proc.stdout.readline().strip()
+        if not url.startswith("http://127.0.0.1:"):
+            raise ValueError(url or "面板启动失败。")
+    except BaseException:
+        proc.terminate()
+        raise
+    finally:
+        proc.stdout.close()
+    print(url, flush=True)
+    if not args.no_browser:
+        webbrowser.open(url)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("open", "serve", "resolve", "batch", "config-show", "handoff"):
+        cmd = commands.add_parser(name)
+        cmd.add_argument("--repo", default=os.getcwd())
+        cmd.add_argument("--thread", default=os.getenv("T3_MODEL_THREAD", ""))
+        cmd.add_argument("--task", default=os.getenv("T3_MODEL_TASK", ""))
+        if name in ("serve", "open"):
+            cmd.add_argument("--scope", choices=SCOPES, default="project")
+            cmd.add_argument("--idle", type=int, default=1800)
+            cmd.add_argument("--capabilities", required=True)
+            cmd.add_argument("--no-browser", action="store_true")
+        if name in ("resolve", "config-show", "batch", "open"):
+            cmd.add_argument("--workflow", "--snapshot", default=os.getenv("T3_MODEL_WORKFLOW")
+                             or os.getenv("T3_MODEL_SNAPSHOT"))
+        if name in ("resolve", "batch"):
+            cmd.add_argument("--capabilities", required=name == "batch")
+            cmd.add_argument("--override", help="Explicit JSON role selections")
+        if name == "config-show":
+            cmd.add_argument("--kind", choices=("plan", "cr"), required=True)
+            cmd.add_argument("--script", required=True)
+        if name == "batch":
+            cmd.add_argument("--id", required=True)
+            cmd.add_argument("--roles", required=True)
+            cmd.add_argument("--complex", action="store_true")
+            cmd.add_argument("--script")
+        if name in ("batch", "config-show"):
+            cmd.add_argument("args", nargs=argparse.REMAINDER)
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    if args.command != "handoff" and not Path(args.repo).is_dir():
+        raise ValueError("项目目录不存在。")
+    if args.command in ("serve", "open") and not 30 <= args.idle <= 86400:
+        raise ValueError("空闲超时应在 30 至 86400 秒之间。")
+    settings, pins = batches.context(args)
+    args.thread, args.task = settings.thread, settings.task
+    if args.command == "open":
+        launch(args)
+    elif args.command == "serve":
+        serve(args, settings)
+    elif args.command == "handoff":
+        role = None
+        for layer in settings.layers(settings.load()).values():
+            if "HANDOFF" in layer:
+                role = normalize({"HANDOFF": layer["HANDOFF"]})["HANDOFF"]
+        if role:
+            option = role["effortKey"] + "=" + role["effort"] if role["effort"] else ""
+            print(role["provider"], role["model"], option, sep="\t")
+    elif args.command == "resolve":
+        roles = {**WORKFLOW, **settings.overrides(), **pins}
+        models = catalog(load_caps(args.capabilities)) if args.capabilities else None
+        print(json.dumps(normalize(roles, models), ensure_ascii=False))
+    elif args.command == "batch":
+        print(json.dumps(batches.batch(args, settings, pins), ensure_ascii=False))
+    else:
+        extra = args.args[1:] if args.args[:1] == ["--"] else args.args
+        result = batches.native_config(args.kind, args.script, settings, pins, extra)
+        print(result.stdout, end="")
+        return result.returncode
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (KeyError, ValueError, TypeError, OSError, AttributeError, subprocess.SubprocessError) as exc:
+        print(f"t3-model-settings: {exc}", file=sys.stderr)
+        sys.exit(2)

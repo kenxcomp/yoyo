@@ -1,6 +1,6 @@
 {
   "name": "t3-tri-plan",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "T3 Code-native triple-blind Trellis planning pipeline: parallel read-only multi-model design (e.g. Gemini 4 Neon + Claude Opus 5.5 + GPT 6.2 Sol), zero-history anonymous blind judging with pre-reveal decision & initial-design freeze, council design-review convergence loop, transactional flock state machine, and safe Phase 6 activation.",
   "author": {
     "name": "kenxcomp",
