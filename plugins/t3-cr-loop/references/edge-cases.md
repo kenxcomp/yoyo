@@ -6,7 +6,7 @@ Read this file **ONLY** when one of the following rare/cold-path branches trigge
 
 ## Step 0b — First-Run Setup & Project Provider Authorization (`CONFIGURED=0`, `reconfigure`, or `NEEDS_PROVIDER_AUTH=1`)
 
-Use the host interactive prompt tool (`ask_question` if exposed, else `form-base`, else concise plain-text multiple choice). Never invent defaults without user confirmation or persist unconfirmed choices.
+Use the host interactive prompt tool when available. Otherwise, offer concise multiple-choice options in plain text. Never invent defaults without user confirmation or persist unconfirmed choices.
 
 1. Show live available providers, models, and real effort option values from `orchestrator_capabilities`.
 2. **Default single reviewer + effort** (for `incremental`, `confirmation-full`, `post-rebase-confirmation`; pre-recommend available `codex/gpt-6.2-sol` at `reasoningEffort: "medium"`).

@@ -1,4 +1,4 @@
-# t3-tri-plan (v1.0.0)
+# T3 Tri-Plan
 
 T3 Code-native **triple-blind Trellis planning & design-review convergence pipeline** — standalone plugin usable across any repository with `.trellis/`, without modifying repository-local `/trellis:dual-plan`, `workflow.md`, or `continue.md`.
 
@@ -46,6 +46,8 @@ bash plugins/t3-tri-plan/scripts/install-skills.sh --uninstall
 Restart your T3 Code agent session after installing so the `t3-tri-plan` skill loads.
 
 ## Configuration & Overrides
+
+With [T3 Workflow](../t3-workflow/README.md#local-model-settings) installed, open `/t3-model-settings` and select **规划与评审** to assign the three designers, blind judge, single reviewer and review council. Complete first-run setup and authorize providers in Tri-Plan. Explicit invocation options take precedence over panel choices.
 
 - **User config** (independent from `t3-cr-loop`): `~/.config/t3-tri-plan/config.json` (override path with `T3_TRI_PLAN_CONFIG`). Guided interactively on first run (`reconfigure` to re-run).
 - **Optional repo override**: `<repo-root>/.t3-tri-plan.json` (cannot set `authorizedProviders`; new providers require explicit user authorization).
