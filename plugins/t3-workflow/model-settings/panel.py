@@ -13,11 +13,12 @@ import webbrowser
 
 sys.dont_write_bytecode = True
 import batches
-from settings import SCOPES, WORKFLOW, Conflict, catalog, normalize, read
+from settings import SCOPES, WORKFLOW, Conflict, SettingsError, catalog, normalize, read
 
 WEB = Path(__file__).resolve().parent / "web"
 STATIC = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"),
-          "/app.js": ("app.js", "text/javascript")}
+          "/app.js": ("app.js", "text/javascript"), "/i18n.js": ("i18n.js", "text/javascript"),
+          "/elements.js": ("elements.js", "text/javascript")}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -42,35 +43,44 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
+    def error_reply(self, status, zh, en):
+        # The panel already chose one supported locale. Keep the choice request-local.
+        language = self.headers.get("Accept-Language", "").lower().split("-", 1)[0]
+        self.reply(status, {"error": en if language == "en" else zh})
+
     def handle_request(self, write=False):
         host = self.server.host
         if self.headers.get("Host") != host:
-            return self.reply(403, {"error": "请使用原始面板地址。"})
+            return self.error_reply(403, "请使用原始面板地址。", "Use the original panel URL.")
         if not write and self.path in STATIC:
             file, mime = STATIC[self.path]
             return self.reply(200, (WEB / file).read_bytes(), mime)
         if self.path != "/api/state":
-            return self.reply(404, {"error": "未找到此页面。"})
+            return self.error_reply(404, "未找到此页面。", "Page not found.")
         token = self.headers.get("X-Panel-Token", "").encode()
         if (not secrets.compare_digest(token, self.server.token.encode())
                 or (write and self.headers.get("Origin") != "http://" + host)):
-            return self.reply(403, {"error": "面板链接无效，请重新打开。"})
+            return self.error_reply(403, "面板链接无效，请重新打开。",
+                                    "Invalid panel link. Reopen model settings in T3 Code.")
         try:
             if write:
                 length = int(self.headers.get("Content-Length", "0"))
                 if not 0 < length <= 131072 or self.headers.get_content_type() != "application/json":
-                    raise ValueError("请求过大或格式不正确。")
+                    return self.error_reply(400, "请求过大或格式不正确。",
+                                            "The request is too large or has an invalid format.")
                 result = self.server.settings.change(json.loads(self.rfile.read(length)))
             else:
                 result = self.server.settings.state()
             self.server.last_active = time.monotonic()
             self.reply(200, result)
-        except Conflict as exc:
-            self.reply(409, {"error": str(exc)})
-        except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
-            self.reply(400, {"error": f"无法读取设置，请检查配置。{exc}"})
+        except SettingsError as exc:
+            self.error_reply(409 if isinstance(exc, Conflict) else 400, str(exc), exc.en)
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            self.error_reply(400, "无法读取设置，请检查配置或请求格式。",
+                             "Could not read settings. Check the configuration or request format.")
         except OSError:
-            self.reply(500, {"error": "无法读写配置文件，请检查目录权限和磁盘空间。"})
+            self.error_reply(500, "无法读写配置文件，请检查目录权限和磁盘空间。",
+                             "Could not read or write settings. Check folder permissions and disk space.")
 
     def do_GET(self):
         self.handle_request()

@@ -228,7 +228,6 @@ input { cursor: text; background: var(--surface) }
 .multi .slot { display: grid; gap: 8px; align-content: start; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 10px }
 .slot-head { display: flex; justify-content: space-between; align-items: center; min-height: 30px; padding-left: 4px }
 .slot-index { font: 600 12px var(--mono); color: var(--faint); letter-spacing: .06em }
-.slot-index::before { content: "成员 "; font-family: inherit; letter-spacing: 0 }
 .field {
   display: grid; position: relative; min-width: 0; background: var(--surface); border: 1px solid var(--line-strong);
   border-radius: 11px; padding: 6px 12px 3px; cursor: pointer; transition: border-color .15s, box-shadow .15s;
@@ -294,9 +293,13 @@ dialog input { margin: 8px 0 24px; font-size: 15px }
   .scope { grid-template-columns: 30px minmax(0, 1fr); border-color: var(--line) }
   .scope .count { grid-column: 2; grid-row: auto; justify-self: start }
   .scope small { display: none }
-  nav { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)) }
+  nav { grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)) }
   .stage { grid-template-columns: 22px 18px minmax(0, 1fr) auto }
   .stage-count { display: none }
+}
+@media (min-width: 721px) and (max-width: 930px) {
+  .catalog { display: none }
+  .brand { flex-shrink: 0 }
 }
 /* Phone: commit actions dock to the bottom; the page reserves room so nothing is hidden. */
 @media (max-width: 720px) {
@@ -338,13 +341,26 @@ dialog input { margin: 8px 0 24px; font-size: 15px }
   .group-head h2 { font-size: 16.5px }
   .role { padding: 13px 13px 14px; gap: 12px; border-radius: 14px }
   .role.single { min-width: 100% }
-  .single .slot { grid-template-columns: minmax(0, 1fr) 7.6rem; gap: 8px }
+  .single .slot { grid-template-columns: minmax(0, 1fr) 8.2rem; gap: 8px }
   .field { padding-inline: 10px }
   .field select { font-size: 15px }
   .add { min-height: 64px; flex-direction: row }
 }
+@media (max-width: 460px) {
+  :root { scroll-padding-bottom: calc(140px + env(safe-area-inset-bottom)) }
+  body { padding-bottom: calc(140px + env(safe-area-inset-bottom)) }
+  .commit { display: grid; grid-template-columns: auto 1fr }
+  .commit-text { grid-column: 1 / -1 }
+  .presets { grid-template-columns: minmax(0, 1fr) }
+  .toast { flex-wrap: wrap }
+  .toast::before { display: none }
+  .toast span { flex-basis: 100% }
+}
+@media (max-width: 420px) {
+  .catalog { display: none }
+  .brand .icon-btn { margin-left: auto }
+}
 @media (max-width: 380px) {
   .single .slot { grid-template-columns: minmax(0, 1fr) }
-  .catalog { display: none }
   .commit .ghost { padding: 11px 6px; font-size: 13px }
 }

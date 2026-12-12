@@ -4,9 +4,13 @@ Use `/t3-model-settings` to choose the model and reasoning effort for each role 
 
 ## Local model settings
 
-![Local model settings with sample task overrides](../../docs/images/t3-model-settings.png)
+![English view of the model settings for a checkout redesign, with two task-specific overrides](../../docs/images/t3-model-settings-en.png)
 
-The Chinese web panel uses the T3 capabilities supplied at launch, with a separate model and effort selector per role. Reopen to refresh the catalogue. Save a named preset, preview it and save to the selected scope. Use the reset icon to inherit a role again. Saving updates the next agent batch, including new stages and review rounds on an existing card. Active agents finish on their original models.
+The panel follows your browser’s preferred languages in order. The first English or Chinese entry wins. All Chinese variants use [Simplified Chinese](../../README_CN.md). Other languages fall back to English. Changing browser languages keeps your draft and preset preview intact. If your browser does not signal the change, save your edits before refreshing.
+
+The panel lists the models and reasoning options available in T3 Code when you open it. Reopen it after changing providers to refresh the list. Choose a model and reasoning effort for each role, then select **Save changes**. The next batch picks up your choices, including later stages and review rounds on the same task. Active agents finish on their original models.
+
+Use **Save as preset** to reuse a setup across projects. Preview a preset before applying it to the selected scope, or choose **Reset** on a role to inherit its settings again.
 
 Requires Python 3.9+ (standard library). The launcher uses a random loopback port and a private browser link, and stops after 30 idle minutes. Preferences and presets live in `~/.config/t3-workflow/model-settings.json`. Project keys use the canonical Git common directory so linked worktrees share preferences. Thread and task keys additionally include the coordinator and unique task identifiers. Task settings require both a coordinator and task ID. A complete explicit ID pair supersedes an unrelated inherited workflow card and its pins. Conflicts with an explicitly supplied card or a partial ID pair stop dispatch. Clear the layer to remove them from local storage.
 
@@ -14,7 +18,7 @@ Per-role precedence is explicit invocation, task, thread, local project, native 
 
 Old workflow state and `T3_MODEL_SNAPSHOT` are accepted as scope hints. Earlier versions did not distinguish pins from defaults. Carry over only explicitly confirmed selections with `--override` when resuming old tasks. Use the original panel task ID if known. T3 handoff consults the new-thread role only on start.
 
-See [launch instructions](skills/t3-model-settings/SKILL.md) for shell usage. Run `python3 -B -m unittest discover -s plugins/t3-workflow/model-settings` to verify settings and the native adapters.
+See [launch instructions](skills/t3-model-settings/SKILL.md) for shell usage. Run `python3 -B -m unittest discover -s plugins/t3-workflow/model-settings` to verify settings and the native adapters. Run `node --test plugins/t3-workflow/model-settings/test_i18n.mjs` with Node.js 22.7+ to check browser language selection and translated labels. The panel itself does not require Node.js.
 
 ## Coordinating a branch
 

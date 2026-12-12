@@ -12,7 +12,7 @@ T3 Code-native multi-model code review convergence loops, forked from `codex-cr-
 
 ## Multi-Model Council & First-Run Setup
 
-With [T3 Workflow](../t3-workflow/README.md#local-model-settings) installed, open `/t3-model-settings` and select **代码审查** to choose the review council and single reviewer. Save before the next review round. First-run setup and provider authorization still apply.
+With [T3 Workflow](../t3-workflow/README.md#local-model-settings) installed, open `/t3-model-settings` and select **Code review**. Choose a group of models for the first review and a single reviewer for follow-ups. Save before the next review round. First-run setup and provider authorization still apply.
 
 1. **Dynamic host discovery**: calls T3 Code `orchestrator_capabilities` (with `search` when `omittedModels > 0`) to inspect enabled providers (`canRunChildTask == true`), exact model IDs, and each provider's real effort option key (`thought_level` for Antigravity, `effort` for Claude, `reasoningEffort` for Codex).
 2. **First-run onboarding** (when `~/.config/t3-cr-loop/config.json` does not exist, or when `reconfigure` is passed):

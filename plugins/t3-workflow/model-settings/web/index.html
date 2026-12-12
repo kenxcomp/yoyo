@@ -1,15 +1,15 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
-  <title>模型设置 · T3 Workflow</title>
+  <title>T3 Workflow</title>
   <link rel="stylesheet" href="/style.css">
-  <script defer src="/app.js"></script>
+  <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <button type="button" class="skip">跳到角色配置</button>
+  <button type="button" class="skip" data-text="skip"></button>
   <header class="bar">
     <div class="brand">
       <svg class="logo" viewBox="0 0 36 36" fill="none" aria-hidden="true">
@@ -19,39 +19,39 @@
         <g fill="white"><circle cx="10" cy="25" r="3"/><circle cx="25" cy="11" r="3"/></g>
         <g fill="#c9ff5c"><circle cx="10" cy="11" r="3"/><circle cx="25" cy="25" r="3"/></g>
       </svg>
-      <div class="brand-text"><span>T3 Workflow</span><h1>模型设置</h1></div>
+      <div class="brand-text"><span>T3 Workflow</span><h1 data-text="title"></h1></div>
       <span id="catalog" class="catalog"></span>
-      <button class="icon-btn" id="reload" title="重新读取配置" aria-label="重新读取配置"></button>
+      <button class="icon-btn" id="reload" data-icon-label="reload"></button>
     </div>
     <div class="commit" id="commit" hidden>
       <div class="commit-text" aria-live="polite">
         <strong id="summary"></strong>
         <span id="notice"></span>
       </div>
-      <button id="reset" class="ghost">撤销更改</button>
-      <button id="save" class="primary">保存更改</button>
+      <button id="reset" class="ghost" data-text="discard"></button>
+      <button id="save" class="primary" data-text="save"></button>
     </div>
   </header>
-  <div id="loading" class="loading" role="status"><span class="pulse" aria-hidden="true"></span>正在读取本机模型配置…</div>
+  <div id="loading" class="loading" role="status"><span class="pulse" aria-hidden="true"></span><span id="loadMessage" data-text="loading"></span></div>
   <div class="layout" id="editor" hidden>
     <aside class="rail">
       <section class="rail-block">
-        <h2 class="label" id="scopeTitle">生效范围</h2>
-        <p class="hint">范围越具体，优先级越高</p>
+        <h2 class="label" id="scopeTitle" data-text="scope"></h2>
+        <p class="hint" data-text="priorityHint"></p>
         <div id="scopes" class="scopes" role="group" aria-labelledby="scopeTitle"></div>
       </section>
       <section class="rail-block stages">
-        <h2 class="label" id="stageTitle">工作流阶段</h2>
+        <h2 class="label" id="stageTitle" data-text="workflow"></h2>
         <nav aria-labelledby="stageTitle"></nav>
       </section>
       <section class="rail-block presets">
-        <h2 class="label"><label for="presets">模型预设</label></h2>
+        <h2 class="label"><label for="presets" data-text="presets"></label></h2>
         <div class="preset-line">
           <select id="presets"></select>
-          <button class="icon-btn danger" id="delete" aria-label="删除所选预设" title="删除所选预设"></button>
+          <button class="icon-btn danger" id="delete" data-icon-label="deletePreset"></button>
         </div>
-        <button id="create" class="outline">另存为预设</button>
-        <p class="hint">选中预设即可预览整套配置，确认后点「保存更改」才会写入当前范围。</p>
+        <button id="create" class="outline" data-text="saveAs"></button>
+        <p class="hint" data-text="presetHint"></p>
       </section>
     </aside>
     <main>
@@ -63,37 +63,37 @@
           <code id="contextPath" class="path"></code>
         </div>
         <div class="hero-side">
-          <p class="label">生效顺序 · 后者优先</p>
+          <p class="label" data-text="priority"></p>
           <ol id="chain" class="chain"></ol>
           <ul class="rules">
-            <li>保存后从<b>下一批新派发的 Agent</b> 开始生效。</li>
-            <li>运行中的 Agent 和同一批内的派发保持原配置。</li>
-            <li>派发时明确指定的角色优先于这里的设置。</li>
+            <li><span data-text="applies"></span><b data-text="nextBatch"></b><span data-text="appliesEnd"></span></li>
+            <li data-text="active"></li>
+            <li data-text="explicit"></li>
           </ul>
         </div>
       </section>
       <div id="preview" class="preview" role="status" hidden></div>
-      <div class="legend" aria-label="来源图例">
-        <span class="label">来源</span>
-        <span class="src src-explicit">本层指定</span>
-        <span class="src src-inherit">继承上层</span>
-        <span class="src src-repo">仓库配置</span>
-        <span class="src src-base">默认配置</span>
-        <span class="src src-dirty">未保存</span>
+      <div class="legend" role="group">
+        <span class="label" data-text="source"></span>
+        <span class="src src-explicit" data-text="setHere"></span>
+        <span class="src src-inherit" data-text="inherited"></span>
+        <span class="src src-repo" data-text="repo"></span>
+        <span class="src src-base" data-text="base"></span>
+        <span class="src src-dirty" data-text="unsaved"></span>
       </div>
       <div id="groups"></div>
     </main>
   </div>
   <dialog aria-labelledby="modalTitle">
     <form method="dialog">
-      <p class="eyebrow">模型预设</p>
-      <h2 id="modalTitle">另存为预设</h2>
-      <p>将当前显示的全部 14 个角色及其推理强度保存为一套本机预设，包含尚未保存的更改。</p>
-      <label for="name">预设名称</label>
-      <input id="name" required maxlength="40" placeholder="例如：日常开发" autocomplete="off" autofocus>
+      <p class="eyebrow" data-text="presets"></p>
+      <h2 id="modalTitle" data-text="saveAs"></h2>
+      <p data-text="presetDetails"></p>
+      <label for="name" data-text="presetName"></label>
+      <input id="name" required maxlength="40" autocomplete="off" autofocus>
       <div class="actions">
-        <button value="cancel" class="ghost" formnovalidate>取消</button>
-        <button value="create" class="primary">保存预设</button>
+        <button value="cancel" class="ghost" formnovalidate data-text="cancel"></button>
+        <button value="create" class="primary" data-text="savePreset"></button>
       </div>
     </form>
   </dialog>
