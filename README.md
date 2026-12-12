@@ -1,12 +1,12 @@
 # Yoyo for T3 Code
 
-**Choose a model for each role in a local web UI.** Have one model write code, another write tests and a team of models review the result. Change the lineup for a single task without touching your project defaults.
+**Choose which models design, build, test and review your code.** Yoyo opens a local web UI inside T3 Code, next to your conversation. Set a default for each role, then change just the roles you need for one task.
 
 [简体中文](README_CN.md) · [Quick start](#quick-start) · [Workflow guide](#choose-a-workflow) · [Model settings](plugins/t3-workflow/README.md#local-model-settings)
 
-![T3 Workflow model settings showing task-specific model and effort changes alongside inherited project defaults](docs/images/t3-model-settings.png)
+![Model settings for a checkout redesign. Task host and Designer B have unsaved changes. Handoff and Designer A inherit their settings.](docs/images/t3-model-settings-en.png)
 
-*The panel in Chinese, with example data. The task host and Designer B have pending changes. The other two roles inherit their settings.*
+*The panel follows your browser’s language preferences. It uses the first English or Chinese entry and defaults to English if neither is listed. [See the Chinese version](README_CN.md).*
 
 ## Quick start
 
@@ -24,17 +24,19 @@ You need T3 Code with a provider that can run child tasks, Git, Bash, Perl and P
 )
 ```
 
-Keep the checkout in place. The installers link 10 skills into `~/.agents/skills/`. Select **Restart agent session** in T3 Code, then send this prompt in your project.
+The installers create symlinks for 10 skills in `~/.agents/skills/`, so keep the cloned directory in place. In T3 Code, select **Restart agent session**, then try this prompt in your project.
 
 > Open `/t3-model-settings` for this project.
 
-### Try a change for one task
+The panel opens in a new **Browser** tab in this thread. If T3 Code’s browser is unavailable, the skill opens the same local panel in your system browser. You can also ask for the system browser explicitly.
 
-Suppose you want a more thorough review of a checkout change, but your usual settings work well for everything else.
+### Change models for one task
 
-1. Open the panel from that task and choose **本次任务** (This task) → **代码审查** (Code review).
-2. Pick the models for the first review under **代码联合审查**. Choose a single reviewer and reasoning effort for follow-ups under **常规审查**.
-3. Click **保存更改** (Save changes). The next batch picks up the changes. Running agents and retries in the same batch keep their assignments.
+For a checkout redesign, you want two independent UI proposals. The example above changes the task host and Designer B while keeping Designer A on the global default.
+
+1. Open the panel from the task and select **This task** under **Scope**.
+2. Under **Coordination**, choose a model for **Task host**. Under **UI design**, adjust **Designer B**’s reasoning effort. Leave **Designer A** unchanged.
+3. Click **Save changes**. The next batch uses the new settings. Running agents and retries in the current batch keep their original assignments.
 
 ### Reuse a setup
 

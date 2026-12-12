@@ -128,7 +128,7 @@ class PanelTests(unittest.TestCase):
             self.settings.state()
         self.assertEqual(self.settings.path.read_text(), "{")
 
-    def test_api_access_and_concurrent_edits(self):
+    def start_api(self):
         server = server_for(self.settings)
         self.addCleanup(server.server_close)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -136,6 +136,7 @@ class PanelTests(unittest.TestCase):
         self.addCleanup(thread.join)
         self.addCleanup(server.shutdown)
         self.assertEqual(server.server_address[0], "127.0.0.1")
+
         def request(change=None, **headers):
             client = HTTPConnection(server.host, timeout=4)
             try:
@@ -147,6 +148,48 @@ class PanelTests(unittest.TestCase):
                 return response.status, json.loads(response.read())
             finally:
                 client.close()
+        return request
+
+    def test_api_errors_follow_each_panels_language(self):
+        request = self.start_api()
+        en = {"Accept-Language": "en"}
+        zh = {"Accept-Language": "zh-CN"}
+        invalid_token = {"X-Panel-Token": ""}
+        self.assertIn("Invalid panel link", request(**en, **invalid_token)[1]["error"])
+        self.assertIn("面板链接无效", request(**zh, **invalid_token)[1]["error"])
+        self.assertEqual(request(**invalid_token), request(**zh, **invalid_token))
+
+        revision = request(**en)[1]["revision"]
+        body = dict(action="save", scope="project", revision=revision)
+        invalid = dict(body, roles={"DESIGNERS": [ONE, TWO]})
+        status, result = request(invalid, **en)
+        self.assertEqual(status, 400)
+        self.assertIn("3 distinct models", result["error"])
+        self.assertIn("3 个不同的模型", request(invalid, **zh)[1]["error"])
+        self.assertFalse(self.settings.path.exists())
+        body["roles"] = {"HOST": ONE}
+        self.assertEqual(request(body, **zh)[0], 200)
+        status, result = request(body, **en)
+        self.assertEqual(status, 409)
+        self.assertIn("changed elsewhere", result["error"])
+        self.assertIn("设置已在别处更改", request(body, **zh)[1]["error"])
+        self.assertEqual(request(**zh), request(**en))
+
+    def test_api_internal_errors_hide_exception_details(self):
+        request = self.start_api()
+        for exc, code, en, zh in [
+            (ValueError("private detail"), 400, "request format", "请求格式"),
+            (OSError("private detail"), 500, "disk space", "磁盘空间"),
+        ]:
+            with patch.object(self.settings, "state", side_effect=exc):
+                for language, message in (("en", en), ("zh-CN", zh)):
+                    status, response = request(**{"Accept-Language": language})
+                    self.assertEqual(status, code)
+                    self.assertIn(message, response["error"])
+                    self.assertNotIn("private detail", response["error"])
+
+    def test_api_access_and_concurrent_edits(self):
+        request = self.start_api()
         self.assertEqual(request(**{"X-Panel-Token": ""})[0], 403)
         self.assertEqual(request(Host="example.invalid")[0], 403)
         status, state = request()

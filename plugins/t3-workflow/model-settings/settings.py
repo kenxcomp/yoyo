@@ -14,6 +14,17 @@ EFFORTS = ("reasoningEffort", "thought_level", "effort")
 SAFE_ID = re.compile(r"[\w.][\w./+-]*")
 
 
+class SettingsError(ValueError):
+    """User-facing validation failure. The CLI keeps its original Chinese text."""
+    def __init__(self, zh, en):
+        super().__init__(zh)
+        self.en = en
+
+
+class Conflict(SettingsError):
+    pass
+
+
 def member(provider, model, effort="high"):
     return dict(provider=provider, model=model, effort=effort,
                 effortKey={"codex": "reasoningEffort", "claudeAgent": "effort",
@@ -57,24 +68,26 @@ def catalog(caps):
 
 def normalize(roles, models=None):
     if not isinstance(roles, dict) or roles.keys() - DEFAULTS.keys():
-        raise ValueError("包含未知的模型角色。")
+        raise SettingsError("包含未知的模型角色。", "Unknown model role.")
 
     def one(item):
         if not isinstance(item, dict):
-            raise ValueError("模型配置格式无效。")
+            raise SettingsError("模型配置格式无效。", "Invalid model configuration.")
         pid, mid, effort = (item.get(k, "") for k in ("provider", "model", "effort"))
         if (not all(isinstance(s, str) for s in (pid, mid, effort))
                 or not SAFE_ID.fullmatch(pid) or "/" in pid or not SAFE_ID.fullmatch(mid)
                 or (effort and not SAFE_ID.fullmatch(effort))):
-            raise ValueError("模型或推理强度格式无效。")
+            raise SettingsError("模型或推理强度格式无效。", "Invalid model or reasoning effort format.")
         key = item.get("effortKey", "")
         if models is not None:
             spec = models.get((pid, mid))
             if not spec or effort not in (spec["efforts"] or [""]):
-                raise ValueError(f"{pid} / {mid} 的模型或推理强度不可用，请重新选择。")
+                raise SettingsError(f"{pid} / {mid} 的模型或推理强度不可用，请重新选择。",
+                                    f"Choose an available model and reasoning effort for {pid} / {mid}.")
             key = spec["effortKey"]
         if key not in ("", *EFFORTS) or (effort and not key):
-            raise ValueError(f"{pid} / {mid} 的推理参数无效。")
+            raise SettingsError(f"{pid} / {mid} 的推理参数无效。",
+                                f"Invalid reasoning effort option for {pid} / {mid}.")
         return dict(provider=pid, model=mid, effort=effort, effortKey=key)
 
     result = {}
@@ -83,12 +96,13 @@ def normalize(roles, models=None):
             result[role] = one(value)
             continue
         if not isinstance(value, list) or not 1 <= len(value) <= 8:
-            raise ValueError("评审组应包含 1 至 8 个模型。")
+            raise SettingsError("评审组应包含 1 至 8 个模型。", "Select 1 to 8 models for the review group.")
         if role == "DESIGNERS" and len(value) != 3:
-            raise ValueError("三方规划需要 3 个不同的模型。")
+            raise SettingsError("三方规划需要 3 个不同的模型。", "Tri-Plan requires 3 distinct models.")
         group = [one(item) for item in value]
         if len({(m["provider"], m["model"]) for m in group}) != len(group):
-            raise ValueError("同组内不能重复选择同一服务商的同一模型。")
+            raise SettingsError("同组内不能重复选择同一服务商的同一模型。",
+                                "Choose each provider and model combination only once per group.")
         result[role] = group
     return result
 
@@ -102,7 +116,7 @@ def read(path, fallback=None):
             raise
         return fallback
     if not isinstance(value, dict):
-        raise ValueError(f"{path.name} 应为 JSON 对象。")
+        raise SettingsError(f"{path.name} 应为 JSON 对象。", f"{path.name} must contain a JSON object.")
     return value
 
 
@@ -156,10 +170,6 @@ def identify(repo):
     return str((repo / result.stdout.strip()).resolve() if not result.returncode else repo)
 
 
-class Conflict(ValueError):
-    pass
-
-
 class Settings:
     def __init__(self, repo, thread="", task="", scope=None, models=None):
         self.path = Path.home() / ".config/t3-workflow/model-settings.json"
@@ -180,10 +190,11 @@ class Settings:
     def load(self):
         empty = {"version": 1, "global": {}, "projects": {}, "threads": {}, "tasks": {}, "presets": {}}
         if self.path.is_symlink():
-            raise ValueError("配置文件不能是符号链接。")
+            raise SettingsError("配置文件不能是符号链接。", "The settings file cannot be a symbolic link.")
         data = read(self.path, empty)
         if data.get("version") != 1 or not all(isinstance(data.get(k), dict) for k in empty if k != "version"):
-            raise ValueError("模型设置版本或格式无效，已保留原文件。")
+            raise SettingsError("模型设置版本或格式无效，已保留原文件。",
+                                "Invalid settings version or format. The original file is unchanged.")
         return data
 
     def layers(self, data):
@@ -218,14 +229,15 @@ class Settings:
 
     def change(self, request):
         if not isinstance(request, dict):
-            raise ValueError("请求格式无效。")
+            raise SettingsError("请求格式无效。", "Invalid request format.")
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(self.path.with_suffix(".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "r+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             data = self.load()
             if self.state(data)["revision"] != request.get("revision"):
-                raise Conflict("设置已在别处更改，请刷新后重试。")
+                raise Conflict("设置已在别处更改，请刷新后重试。",
+                               "Settings changed elsewhere. Reload and try again.")
             action = request.get("action")
             if action == "save":
                 scope = request["scope"]
@@ -239,19 +251,20 @@ class Settings:
                     else:
                         entries.pop(self.keys[scope], None)
                 else:
-                    raise ValueError("此范围不可用。")
+                    raise SettingsError("此范围不可用。", "This scope is unavailable.")
             elif action in ("preset", "delete"):
                 name = request["name"]
                 if (not isinstance(name, str) or not 1 <= len(name.strip()) <= 40
                         or name != name.strip() or not name.isprintable()
                         or name in ("__proto__", "prototype", "constructor")):
-                    raise ValueError("请输入 1 至 40 个字符的预设名称。")
+                    raise SettingsError("请输入 1 至 40 个字符的预设名称。",
+                                        "Enter a valid preset name of 1 to 40 characters.")
                 if action == "preset":
                     data["presets"][name] = normalize(request["roles"], self.models)
                 else:
                     data["presets"].pop(name, None)
             else:
-                raise ValueError("未知操作。")
+                raise SettingsError("未知操作。", "Unknown action.")
             result = self.state(data)
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
                                              delete=False) as f:

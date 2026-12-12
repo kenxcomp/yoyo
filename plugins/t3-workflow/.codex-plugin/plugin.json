@@ -1,7 +1,7 @@
 {
   "name": "t3-workflow",
-  "version": "1.7.1",
-  "description": "Choose models and reasoning effort by role in a local web UI for T3 Code. Save presets, coordinate branches, hand off designs, run Red/Blue TDD and clean up task worktrees.",
+  "version": "1.8.0",
+  "description": "Choose models and reasoning effort by role in T3 Code’s built-in browser. The local panel supports English and Chinese. Save presets, coordinate branches, hand off designs, run Red/Blue TDD and clean up task worktrees.",
   "author": {
     "name": "kenxcomp",
     "url": "https://github.com/kenxcomp"
