@@ -63,6 +63,21 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(self.settings.path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(list(self.repo.iterdir()), [])
 
+    def test_task_scope_requires_a_coordinator(self):
+        incomplete = Settings(self.repo, task="job", scope="project", models=self.models)
+        state = incomplete.state()
+        self.assertFalse(state["task"])
+        self.assertFalse(incomplete.keys["task"])
+        with self.assertRaises(ValueError):
+            incomplete.change(dict(action="save", scope="task", roles={"BLUE": ONE},
+                                   revision=state["revision"]))
+        self.assertFalse(incomplete.path.exists())
+        with self.assertRaises(ValueError):
+            Settings(self.repo, task="job", scope="task", models=self.models)
+        incomplete.change(dict(action="save", scope="project", roles={"BLUE": TWO},
+                               revision=state["revision"]))
+        self.assertEqual(self.settings.overrides()["BLUE"]["model"], "two")
+
     def test_worktrees_share_project_but_not_thread(self):
         def git(*args):
             subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)

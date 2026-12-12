@@ -25,10 +25,11 @@ class BatchTests(NativeFixture):
     def select(self, roles, key, *extra, fail=False, pins=None):
         cmd = [sys.executable, "-B", str(self.panel), "batch", "--id", key, "--roles", roles,
                "--repo", str(self.repo), "--capabilities", str(self.caps)]
-        if self.state.is_file():
-            cmd += ["--workflow", str(self.state)]
-        else:
-            cmd += ["--thread", "coord", "--task", "job"]
+        if not {"--workflow", "--thread", "--task"}.intersection(extra):
+            if self.state.is_file():
+                cmd += ["--workflow", str(self.state)]
+            else:
+                cmd += ["--thread", "coord", "--task", "job"]
         if pins:
             path = self.caps.parent / "explicit.json"
             path.write_text(json.dumps(pins))
@@ -69,6 +70,49 @@ class BatchTests(NativeFixture):
         self.assertEqual(self.models("ARBITER", "arbitrate"), ["d"])
         self.assertEqual(os.stat(first["receipt"]).st_mode & 0o777, 0o600)
         self.assertIn("另一组", self.select("BLUE", "pair", fail=True))
+
+    def test_explicit_scope_isolated_from_an_inherited_card(self):
+        self.launch(BLUE=model("d"))
+        other = Settings(self.repo, "coord2", "job2", models=self.settings.models)
+        other.change(dict(action="save", scope="task", roles={"BLUE": model("b")},
+                          revision=other.state()["revision"]))
+        new = ("--thread", "coord2", "--task", "job2")
+        same = ("--thread", "coord", "--task", "job")
+        for variable in ("T3_MODEL_WORKFLOW", "T3_MODEL_SNAPSHOT"):
+            with self.subTest(variable=variable):
+                os.environ[variable] = str(self.state)
+                result = self.select("BLUE", variable, *new)
+                self.assertEqual(result["targets"][0]["model"], "b")
+                original = self.select("BLUE", variable, *same)
+                self.assertEqual(original["targets"][0]["model"], "d")
+                self.assertNotEqual(result["receipt"], original["receipt"])
+                del os.environ[variable]
+                self.assertEqual(self.select("BLUE", variable, *new), result)
+
+    def test_new_task_in_same_thread_does_not_inherit_pins(self):
+        self.launch(BLUE=model("d"))
+        os.environ["T3_MODEL_WORKFLOW"] = str(self.state)
+        self.save(BLUE=model("a"), HOST=model("a"))
+        next_scope = ("--thread", "coord", "--task", "different")
+        other = Settings(self.repo, "coord", "different", models=self.settings.models)
+        other.change(dict(action="save", scope="task", roles={"HOST": model("b")},
+                          revision=other.state()["revision"]))
+        card = self.select("HOST", "next", *next_scope)["modelConfig"]
+        self.assertEqual(card["HOST"]["model"], "b")
+        self.assertEqual(card["_routing"]["task"], "different")
+        self.assertEqual(card["_routing"]["pins"], {})
+        os.environ.update(T3_MODEL_THREAD="stale", T3_MODEL_TASK="stale")
+        self.assertEqual(self.models("BLUE", "resume", "--workflow", str(self.state)), ["d"])
+
+    def test_conflicting_explicit_card_fails_before_dispatch(self):
+        self.launch(BLUE=model("d"))
+        for flag, value in (("--thread", "coord2"), ("--task", "job2")):
+            with self.subTest(flag=flag):
+                error = self.select("BLUE", flag[2:], "--workflow", str(self.state), flag, value, fail=True)
+                self.assertIn("不匹配", error)
+        os.environ["T3_MODEL_WORKFLOW"] = str(self.state)
+        self.assertIn("不匹配", self.select("BLUE", "partial", "--thread", "coord2", fail=True))
+        self.assertEqual(self.models("BLUE", "partial"), ["d"])
 
     def test_plan_and_cr_each_refresh_between_rounds(self):
         self.launch(JUDGE=model("a"))

@@ -133,16 +133,15 @@ def parse_args():
     for name in ("open", "serve", "resolve", "batch", "config-show", "handoff"):
         cmd = commands.add_parser(name)
         cmd.add_argument("--repo", default=os.getcwd())
-        cmd.add_argument("--thread", default=os.getenv("T3_MODEL_THREAD", ""))
-        cmd.add_argument("--task", default=os.getenv("T3_MODEL_TASK", ""))
+        cmd.add_argument("--thread")
+        cmd.add_argument("--task")
         if name in ("serve", "open"):
             cmd.add_argument("--scope", choices=SCOPES, default="project")
             cmd.add_argument("--idle", type=int, default=1800)
             cmd.add_argument("--capabilities", required=True)
             cmd.add_argument("--no-browser", action="store_true")
         if name in ("resolve", "config-show", "batch", "open"):
-            cmd.add_argument("--workflow", "--snapshot", default=os.getenv("T3_MODEL_WORKFLOW")
-                             or os.getenv("T3_MODEL_SNAPSHOT"))
+            cmd.add_argument("--workflow", "--snapshot")
         if name in ("resolve", "batch"):
             cmd.add_argument("--capabilities", required=name == "batch")
             cmd.add_argument("--override", help="Explicit JSON role selections")

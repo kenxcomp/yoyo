@@ -9,21 +9,49 @@ import bridge
 from settings import WORKFLOW, Settings, catalog, digest, normalize, read
 
 
-def context(args):
-    """Only explicit pins survive a new batch. Old cards contained derived defaults too."""
-    repo = bridge.repo_root(args.repo)
-    state = read(Path(args.workflow)) if getattr(args, "workflow", None) else {}
+def _scope(args):
+    """Resolve scope and pins together so they always come from the same card."""
+    env_thread = os.getenv("T3_MODEL_THREAD", "")
+    thread = args.thread if args.thread is not None else env_thread
+    task = args.task
+    if task is None:
+        task = os.getenv("T3_MODEL_TASK", "") if thread == env_thread else ""
+    if not hasattr(args, "workflow"):
+        return thread, task, {}
+
+    workflow = args.workflow or os.getenv("T3_MODEL_WORKFLOW") or os.getenv("T3_MODEL_SNAPSHOT")
+    if not workflow:
+        return thread, task, {}
+    state = read(Path(workflow))
     meta = state.get("taskMeta", {})
     card = meta.get("modelConfig", state)
     route = card.get("_routing", {})
     if not isinstance(route, dict):
         raise ValueError("任务模型范围格式无效。")
-    thread = route.get("thread") or meta.get("coordinatorThreadId") or args.thread
-    task = route.get("task") or args.task or meta.get("taskThreadId", "")
+    card_thread = route.get("thread") or meta.get("coordinatorThreadId")
+    card_task = route.get("task")
     if route and (not route.get("thread") or not route.get("task") or route.get("version") != 1):
         raise ValueError("任务卡的模型范围无效。")
-    if route and meta.get("coordinatorThreadId") and meta["coordinatorThreadId"] != thread:
+    if route and meta.get("coordinatorThreadId") and meta["coordinatorThreadId"] != card_thread:
         raise ValueError("任务卡与统筹线程不匹配。")
+
+    # Explicit cards supply their own scope. An inherited card may be stale
+    # after the coordinator has moved on to a different task in the same shell.
+    if args.workflow:
+        thread = args.thread or card_thread or thread
+        task = args.task or card_task or (task if thread == env_thread else "")
+    if ((card_thread and thread and thread != card_thread)
+            or (card_task and task and task != card_task)):
+        if args.workflow or not (args.thread and args.task):
+            raise ValueError("任务标识与任务卡不匹配，请核对 --workflow、--thread 和 --task。")
+        # Discard all of the old card, including its pins and receipt identity.
+        return args.thread, args.task, {}
+    return card_thread or thread, card_task or task or meta.get("taskThreadId", ""), route
+
+
+def context(args):
+    repo = bridge.repo_root(args.repo)
+    thread, task, route = _scope(args)
     settings = Settings(repo, thread, task, getattr(args, "scope", "global"))
     if route and route.get("project") != settings.keys["project"]:
         raise ValueError("模型配置属于另一个项目。")

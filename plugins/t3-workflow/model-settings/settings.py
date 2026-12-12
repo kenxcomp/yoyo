@@ -165,6 +165,10 @@ class Settings:
         self.path = Path.home() / ".config/t3-workflow/model-settings.json"
         self.repo = Path(repo).expanduser().resolve()
         identity = identify(self.repo)
+        # A task belongs to one coordinator. Never persist a key that batch
+        # dispatch cannot look up, even if a client submits an incomplete scope.
+        if not identity or not thread:
+            task = ""
         self.keys = {"project": digest(identity) if identity else "",
                      "thread": digest([identity, thread]) if identity and thread else "",
                      "task": digest([identity, thread, task]) if identity and task else ""}

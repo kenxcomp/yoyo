@@ -172,6 +172,7 @@ function resolve(id) {
 }
 
 function available(key) {
+  if (key === 'task') return !!(state.project && state.thread && state.task);
   return key === 'global' || !!state[key];
 }
 
@@ -181,7 +182,8 @@ function renderScopes() {
     const count = Object.keys(state.layers[key] || {}).length;
     option.setAttribute('aria-pressed', String(key === scope));
     option.disabled = !available(key);
-    option.title = option.disabled ? '打开面板时需指定' + scopes[key] : descriptions[key];
+    const required = key === 'task' ? '统筹线程和任务标识' : scopes[key];
+    option.title = option.disabled ? '打开面板时需指定' + required : descriptions[key];
     option.querySelector('.count').textContent = option.disabled ? '未指定' : count ? count + ' 项' : '—';
   });
   const chain = $('#chain');

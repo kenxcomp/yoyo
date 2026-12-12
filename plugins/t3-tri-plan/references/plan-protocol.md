@@ -63,12 +63,15 @@ When `config-show` reports `CONFIGURED=0` or user passed `reconfigure`:
 Use the installed panel adapter at `$PLUGIN_ROOT/../t3-workflow/model-settings/panel.py` or `../../model-settings/panel.py` from the **real directory** of `~/.agents/skills/t3-model-settings`. Export `T3_MODEL_WORKFLOW` pointing to the task’s worktree-private workflow state (scope and explicit pins only). Standalone: export `T3_MODEL_THREAD` and `T3_MODEL_TASK` with current thread and stable unique task ID, reusing the panel ID when supplied. Only if the adapter is absent use `bash "$TRI_STATE" config-show --repo "$REPO_ROOT"` with the same arguments after `--`. Never bypass adapter errors.
 
 Precedence per role: invocation > panel task/thread/project > repo config > panel global > native user config. `reconfigure` changes only the native user settings.
+
+On resume, pass the Trellis task directory as `--task "$TASK"` to both preflight and batch selection so they honor the saved project-config decision. Keep it **after** the adapter's `--` and include it in the native fallback. Omit it only before a new task directory exists.
+
 ```bash
 python3 "$PANEL" config-show --kind plan --script "$TRI_STATE" --repo "$REPO_ROOT" -- \
-  --capabilities "$CAPS_JSON" \
+  --task "$TASK" --capabilities "$CAPS_JSON" \
   [--override-designers ...] [--override-judge ...] [--override-model ...] \
   [--override-effort ...] [--override-council ...] [--single ...] [--allow-non-tri] \
-  [--ignore-project-config]
+  [--ignore-project-config | --use-project-config]
 ```
 - **Precedence & conflict table**:
   - `designers=`: replaces Phase 1 group (requires 3 distinct `provider/model` unless `--allow-non-tri`).
