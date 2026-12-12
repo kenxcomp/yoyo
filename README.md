@@ -1,6 +1,6 @@
 # Yoyo for T3 Code
 
-**Choose which models design, build, test and review your code.** Yoyo adds a local web UI to your T3 Code workflow. Set a default for each role, then change just the roles you need for one task.
+**Choose which models design, build, test and review your code.** Yoyo opens a local web UI inside T3 Code, next to your conversation. Set a default for each role, then change just the roles you need for one task.
 
 [简体中文](README_CN.md) · [Quick start](#quick-start) · [Workflow guide](#choose-a-workflow) · [Model settings](plugins/t3-workflow/README.md#local-model-settings)
 
@@ -27,6 +27,8 @@ You need T3 Code with a provider that can run child tasks, Git, Bash, Perl and P
 The installers create symlinks for 10 skills in `~/.agents/skills/`, so keep the cloned directory in place. In T3 Code, select **Restart agent session**, then try this prompt in your project.
 
 > Open `/t3-model-settings` for this project.
+
+The panel opens in a new **Browser** tab in this thread. If T3 Code’s browser is unavailable, the skill opens the same local panel in your system browser. You can also ask for the system browser explicitly.
 
 ### Change models for one task
 

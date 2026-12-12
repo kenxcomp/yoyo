@@ -4,6 +4,8 @@ Use `/t3-model-settings` to choose the model and reasoning effort for each role 
 
 ## Local model settings
 
+On a local T3 Code host, `/t3-model-settings` opens a new tab in the current thread’s **Browser**. Existing tabs stay in place. If agent browser access is disabled or the preview fails, the skill uses the system browser. You can also ask for the system browser or just a private link. Remote hosts use link-only mode. The link works on the host running the panel.
+
 ![English view of the model settings for a checkout redesign, with two task-specific overrides](../../docs/images/t3-model-settings-en.png)
 
 The panel follows your browser’s preferred languages in order. The first English or Chinese entry wins. All Chinese variants use [Simplified Chinese](../../README_CN.md). Other languages fall back to English. Changing browser languages keeps your draft and preset preview intact. If your browser does not signal the change, save your edits before refreshing.
@@ -18,7 +20,9 @@ Per-role precedence is explicit invocation, task, thread, local project, native 
 
 Old workflow state and `T3_MODEL_SNAPSHOT` are accepted as scope hints. Earlier versions did not distinguish pins from defaults. Carry over only explicitly confirmed selections with `--override` when resuming old tasks. Use the original panel task ID if known. T3 handoff consults the new-thread role only on start.
 
-See [launch instructions](skills/t3-model-settings/SKILL.md) for shell usage. Run `python3 -B -m unittest discover -s plugins/t3-workflow/model-settings` to verify settings and the native adapters. Run `node --test plugins/t3-workflow/model-settings/test_i18n.mjs` with Node.js 22.7+ to check browser language selection and translated labels. The panel itself does not require Node.js.
+The [skill](skills/t3-model-settings/SKILL.md) calls T3’s browser tools. From a shell, plain `panel.py open` uses the system browser. The `--t3-preview` flag returns private JSON for `preview_open`, while `--no-browser` returns only the private link. Keep the full loopback URL intact.
+
+Run `python3 -B -m unittest discover -s plugins/t3-workflow/model-settings` to verify settings and the native adapters. Run `node --test plugins/t3-workflow/model-settings/test_i18n.mjs` with Node.js 22.7+ to check browser language selection and translated labels. The panel itself does not require Node.js.
 
 ## Coordinating a branch
 

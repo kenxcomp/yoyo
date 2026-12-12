@@ -1,21 +1,35 @@
 ---
 name: t3-model-settings
-description: Open the independent local T3 Workflow model settings web panel. Choose providers, models and reasoning effort by role for one task, coordinator thread, project or all projects. Manage reusable presets. 用于打开模型设置、调整工作流模型或保存模型预设。
+description: Open local model settings in T3 Code's built-in Browser. Choose providers, models and reasoning effort by role for one task, coordinator thread, project or all projects. Manage reusable presets. 在 T3 内置浏览器打开模型设置、调整工作流模型或保存模型预设。
 ---
 
 # T3 Workflow model settings
 
 Use the real directory of this SKILL.md (resolve symlinks) and set `PANEL=<real-skill-dir>/../../model-settings/panel.py`. Requires Python 3.9+ on the local T3 host.
 
+## Prepare the panel
+
 1. Use this thread's live `orchestrator_capabilities` result (once per thread). If the host supports search and omits a requested model, merge its live listing by provider and model ID. Use the structured object with `providers`, including exact IDs, option enums and capability flags. Never invent entries. If unavailable, explain that the panel needs T3 Code's model catalogue. For ACP use the coordinator's normal ACP tool transport.
 2. Use the user's project root and actual coordinator ID (otherwise current thread ID). When editing an existing task, supply `--workflow "$STATE_FILE"` to recover the original scope across worktrees and stages. For an upcoming task reuse its unique request ID or allocate one UUID, retain it for that task only. No branch/title matching. Task scope requires both IDs. For a new task pass both explicitly. For an existing card omit conflicting IDs and use the scope stored on that card. Select the requested scope, defaulting to project. If an old task predates scope tracking, use the original panel task ID when available and preserve only explicit task choices. Supply the catalogue via stdin or a private temporary file outside the checkout. Do not include credentials or unrelated tool output.
-3. Open locally, supplying the actual IDs. Remove the temporary file afterwards. The launcher returns immediately and the loopback service exits after 30 idle minutes. On a remote host or if asked for a link only use `--no-browser`. Never publish the private link externally.
+
+## Open in the current thread
+
+Prefer T3 Code's Browser for a local interactive request. The agent owns the browser tools. The launcher starts one loopback service and returns private launch data. Keep this data in memory, out of chat, logs, commits and command arguments. Remove temporary catalogue files after launch. The service exits after 30 idle minutes.
+
+1. For a link-only request or a remote host, use `open --no-browser` and skip browser automation. Explain that the link is local to the host. Only share the private link directly with the requester when requested. For an explicit system-browser request use plain `open`.
+2. Otherwise check `preview_status` first. A missing tab is normal. If Browser access or `preview_open` is unavailable, use plain `open` locally. Do not change T3 settings. If available, capture the following command's stdout as a JSON object. For an existing task replace the two ID flags with `--workflow "$STATE_FILE"` as above. Use the same scope and catalogue flags in all modes.
 
 ```bash
-python3 "$PANEL" open --repo "$REPO_ROOT" --thread "$COORDINATOR_THREAD_ID" \
+python3 "$PANEL" open --t3-preview --repo "$REPO_ROOT" --thread "$COORDINATOR_THREAD_ID" \
   --task "$MODEL_TASK_ID" --scope project --capabilities "$CAPS_JSON"
 ```
 
-4. Confirm the panel is available. The user commits changes in the UI. Do not start work, change the running thread model or rewrite native plugin files merely for opening the panel. On subsequent dispatch in this conversation use the same IDs with `batch` as described in the coordinator skill. Use the task ID only for the chosen task, including its retries. For direct planning, review or handoff pass `T3_MODEL_THREAD` and `T3_MODEL_TASK` with the command. For other tasks use new IDs. Saves affect the next new batch, including later stages of existing tasks. Running agents, same-batch retries and explicit user pins keep their assignments.
+3. Pass that object unchanged to `preview_open` in this thread. It requests a visible new tab without replacing the user's page. Keep the complete `url`, including its fragment. Do not use an environment-port target, rewrite `127.0.0.1` to `localhost` or embed an iframe. The panel requires its original origin.
+4. On the returned tab, use `preview_wait_for` with selector `#editor:not([hidden]) #HOST0` and a 10-second timeout to confirm the settings loaded. Leave the working tab open for the user. Do not read or change their choices just to verify the panel.
+5. If the preview cannot open or load, follow the host's browser retry policy. Check the returned tab before retrying to avoid duplicates. Close only a failed tab you created and still control. To fall back locally, pipe the **original launch JSON** via stdin to `python3 "$PANEL" open-external`. This reuses the same service. Never run a second `open` for fallback. Report the fallback or any failure. A launcher or configuration error needs to be reported directly.
+
+## After opening
+
+The user commits changes in the UI. Do not start work, change the running thread model or rewrite native plugin files merely for opening the panel. On subsequent dispatch in this conversation use the same IDs with `batch` as described in the coordinator skill. Use the task ID only for the chosen task, including its retries. For direct planning, review or handoff pass `T3_MODEL_THREAD` and `T3_MODEL_TASK` with the command. For other tasks use new IDs. Saves affect the next new batch, including later stages of existing tasks. Running agents, same-batch retries and explicit user pins keep their assignments.
 
 The panel reads the catalogue captured at launch. Reopen with refreshed capabilities after a provider change. Native planning/review setup and provider approval still apply. The UI's reset arrow restores inheritance for a single role; saving an empty scope removes its selections.
