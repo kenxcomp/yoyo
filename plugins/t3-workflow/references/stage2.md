@@ -1,0 +1,8 @@
+Stage 2 only. Locate t3-workflow from the installed coordinator's real SKILL.md. For each model batch export
+T3_MODEL_WORKFLOW to the absolute worktree-private t3-workflow-state.json from scripts/t3-workflow-state.sh path.
+Read the approved plan (Trellis PRD, design, implementation, JSONL and fresh activated gate, or planDocRef).
+Recheck authorization, HEAD and clean tree before patching stage2-implementing. Never edit or push target.
+Reuse registered outputs and repository test runner. Run /t3-tdd-adversarial through Step 5.2.5,
+including contract and per-ID evidence. For an approved single-track exemption implement and verify
+directly, still applying Step 5.2.5. Stop and report material plan drift. Commit, record-calibration
+and check-stage-ready --for stage3. Return stage.completed and stop. No CR, publishing or cleanup.

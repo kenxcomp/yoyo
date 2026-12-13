@@ -1,0 +1,48 @@
+"""Only active branches are included. Scripts resolve from the real plugin root."""
+from .contracts import ROOT, encode
+
+BOOT = """Locate t3-workflow via the real path of installed t3-branch-coordinator/SKILL.md (../..).
+Before writing verify workspace, branch, baseline and dirty scope. Never push target or launch threads.
+Initialize scripts/t3-workflow-state.sh with supplied meta as taskMeta plus actual taskThreadId.
+For every model batch export T3_MODEL_WORKFLOW to its absolute STATE_FILE from the path command.
+Reuse registered build outputs and repo test runner. Only the coordinator advances stages."""
+PLAN = """Set stage1-planning. Trellis: /t3-tri-plan. Activate only when authorized. Otherwise obtain approved written
+design and acceptance plan. Record taskDir or planDocRef. Planning-only: pause before activation
+with decision.required.
+When authorized, activate, commit the plan separately, recheck Trellis freshness (activated/done),
+patch taskDir/planDocRef and planCommitSha. Require clean tree and check-stage-ready --for stage2.
+Return stage.completed. STOP before implementation."""
+DIRECT = """Small direct only. Set stage2-implementing. Implement and verify all required evidence
+on clean HEAD, no plan/TDD/CR loop. Follow references/delivery.md for final checks, authorized
+publication and task.completed. Never auto-clean."""
+APPROVAL = """Same context. Planning approval granted. Finish Stage 1 only. Activate, commit,
+recheck freshness and patch implementationAuthorized=true plus plan refs. Verify stage2 readiness.
+Return stage.completed. STOP before implementation."""
+
+
+def message(command, launch=None, resolution=None):
+    if command["op"] == "stage.resume":
+        return (encode(command) + "\nFrom installed t3-branch-coordinator's real skill root, run "
+                'python3 -B ../../scripts/t3-flow.py context --request <request> --thread <your-id> '
+                "using the absolute script path in your task worktree. Stop on error. Follow its instructions.")
+    if launch is not None:
+        procedure = DIRECT if launch["meta"]["workflowTier"] == "small-direct" else PLAN
+        return "\n".join((encode(command), BOOT, encode(launch), procedure, receipt(command)))
+    if resolution:
+        return "\n".join((encode(command), "Continue this stage only. Recheck side effects first. "
+                          "No expansion of authority.", resolution, receipt(command)))
+    return "\n".join((encode(command), APPROVAL, receipt(command)))
+
+
+def receipt(command):
+    channel = ("t3_submit_output(json)" if command["channel"] == "output" else
+               't3_thread_send(mode:"queue") to coordinator')
+    return (f'Return only via {channel}. Generate JSON with scripts/t3-flow.py result '
+            f'--request {command["request"]} --thread <your-id>. '
+            "For decisions/blockers/failures see references/incident.md. End turn.")
+
+
+def context_card(command, projection):
+    stage = command["stage"]
+    text = (ROOT / "references" / f"stage{stage}.md").read_text(encoding="utf-8")
+    return "\n".join([encode(projection), f'CR_LOOP_TIER={command["tier"]}', text, receipt(command)])

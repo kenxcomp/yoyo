@@ -74,4 +74,25 @@ Child review delegates run with `role: "review"`, `mode: "async"`, and `isolatio
 
 ```bash
 bash plugins/t3-cr-loop/scripts/test-t3-cr-state.sh
+bash plugins/t3-cr-loop/scripts/test-t3-cr-context.sh
 ```
+
+## Shared-checkout review pilot
+
+The [dispatch protocol](references/review-protocol.md#3b-prepare--dispatch-parallel-delegate_task-reviewers) supports an opt-in short task for native reviewers sharing a trusted local plugin and checkout. The existing Bash, Perl and Git installation suffices. Inline prompts remain available for older or non-shared installations. ACP still sends the prepared file directly.
+
+```bash
+# After prepare and claim-slot, send stdout as the native task.
+perl "$PLUGIN_ROOT/scripts/t3-cr-context.pl" card "$ROUND_DIR" "$PARENT_THREAD_ID" "$CLIENT_REQUEST_ID"
+# Before leaving the checkout, render only this run's consecutive review rounds.
+perl "$PLUGIN_ROOT/scripts/t3-cr-report.pl" "$PARENT_THREAD_ID" "${ROUND_DIRS[@]}"
+perl "$PLUGIN_ROOT/scripts/t3-cr-report.pl" --index "$PARENT_THREAD_ID" "${ROUND_DIRS[@]}"
+```
+
+The reviewer runs the card's `read` command. Incremental reviews preserve class IDs, patterns, instances, prevention, notes and the latest fixes. Earlier proposed fixes and pre-existing issues are available via `expand`. Full reviews retain the complete finding history. The reader removes partial approval text and absent provider details from both views. It uses the original round records to distinguish proposed fixes from author notes. Keep those records available throughout the run. A mismatch requires [recovery](references/edge-cases.md#review-references).
+
+The Markdown table hashes the exact canonical index bytes including the trailing newline. The index checks recorded slot digests and transaction copies, revalidates merged counts and fingerprints the current archived files for comparison. Store the digest with the task receipt. It cannot authenticate edits made before collection or replace the original council decision. The report marks a verdict as historical when a later round starts, HEAD changes, or the recorded base ref moves or disappears. Record risk decisions, actual tests, gate outcomes and delivery evidence separately. Both tools write only to stdout, leaving evidence in the existing branch state until manual cleanup.
+
+**Existing path limitation.** A Chinese path in the Git common directory reproduced a missing result file at `finish`, including with inline dispatch. Treat it as a reviewer error. A linked worktree with Chinese characters and an ASCII common directory passed the standalone tests.
+
+**中文**　仅在同一工作区、可信安装路径及 Git 状态均可读时试用短派单。子线程按摘要读取原轮次提示词和台账，增量轮可按需展开历史修复建议。摘要或工作区不符时停止并按原规程恢复。报告按轮次列出参与和缺席的评审、结论与问题编号，保留原有裁决、风险审批和最终完整验证。脚本不创建仓库文件，不触发清理。

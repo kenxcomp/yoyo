@@ -40,9 +40,16 @@ Use the host interactive prompt tool when available. Otherwise, offer concise mu
 
 ---
 
+### Review references
+
+- The native pilot requires a trusted local install outside the branch under review. Keep the exact plugin version, batch receipt, historical round directories and ledger available through completion. Verify the child can read the same checkout, common Git directory and plugin. With unknown capabilities or an older install, choose the existing inline path before dispatch. Keep in-flight attempts on their original path.
+- A card binds the prepared prompt and ledger to the current worktree, branch, owner, round, slot, attempt and SHA range. A child reads only the verified payload. For incremental rounds it may use the supplied `expand` command for the full ledger. Report cross-cutting concerns to the parent, which reruns `next` to determine scope. Rewritten history, base changes, confirmation and step-back retain their original wider scope.
+- A busy lock permits one local reread after the writer completes. For drift or a digest mismatch discard the reference, inspect the original state and use the normal cancellation/replanning path. Never regenerate a reference to bypass a mismatch. Confirm dispatch status before any retry. After a confirmed terminal failure, use Step 3c with a new attempt and card, or the same verified prompt inline if only the shared reader was unavailable. Keep the JSON reminder on invalid-result retries.
+- Report generation errors require explicit investigation of the referenced round and full evidence. Use Step 9 from original records if the optional helper is unavailable. For resumed work across parent threads, report each owner's consecutive rounds separately.
+
 ## Step 3d (Cold) — Multi-Model Council Synthesis & Provenance
 
-- Keep every raw canonical `result-<slot>-a<k>.json` untouched.
+- Keep every raw canonical `result-<slot>-a<k>.json` untouched. Use slot IDs in `sources[]` so later ledger readers can trace provenance without receiving provider names.
 - Merge into `$ROUND_DIR/merged-result.json`:
   1. Every merged `findings[]` and `step_back[]` entry MUST include exact 0-based `merged_from: [{ "slot": "<slot-id>", "index": <int> }, ...]`, matching `sources[]`, and (when merging `>= 2` distinct slots) a non-empty `merge_rationale`.
   2. Findings sharing a verified root pattern become one class: highest severity (`P0 > P1 > P2 > P3`), deduplicated union of `instances[]` (preserving every source's `location` and `instances[]`), strongest `pattern`/`fix`/`prevent`, unique non-empty `reopens`. Never collapse two items from the same slot or two unrelated root causes at the same line.

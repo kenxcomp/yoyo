@@ -6,6 +6,8 @@
 - [T3 Tri-Plan](plugins/t3-tri-plan/README.md) owns independent proposals, blind judging, design review and Trellis activation.
 - [T3 CR Loop](plugins/t3-cr-loop/README.md) owns review rounds and the local stop, local merge and PR workflows.
 
+See [ADR 001](docs/agent-architecture.md) for stage authority, evidence and recovery.
+
 ## Plugin layout
 
 The [marketplace](.agents/plugins/marketplace.json) points to plugin roots. Each root contains its version and discovery metadata in `.codex-plugin/plugin.json`, skill entry points in `skills/<name>/SKILL.md`, and an installer in `scripts/install-skills.sh`. Keep installer lists in sync with the skill directories. Resolve script paths from the real skill directory because installs use symlinks.
@@ -23,6 +25,11 @@ bash plugins/t3-workflow/scripts/test-t3-autonomous-state.sh
 bash plugins/t3-workflow/scripts/test-t3-handoff.sh
 bash plugins/t3-tri-plan/scripts/test-t3-tri-plan.sh
 bash plugins/t3-cr-loop/scripts/test-t3-cr-state.sh
+python3 -B -m unittest discover -s plugins/t3-workflow/tests
+python3 -B -m unittest discover -s plugins/t3-workflow/observability
+python3 -B -m unittest discover -s plugins/t3-workflow/benchmarks
+python3 -B plugins/t3-tri-plan/scripts/test-blind-v2.py
+bash plugins/t3-cr-loop/scripts/test-t3-cr-context.sh
 ```
 
 To test installation without changing active skills, pass `--target` with a temporary directory to the installer, then use the same target with `--check` and `--uninstall`.

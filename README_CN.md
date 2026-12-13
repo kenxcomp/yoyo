@@ -2,7 +2,7 @@
 
 **在 T3 Code 里，为设计、开发、测试和代码审查分别选模型。** Yoyo 的本地 Web UI 就在对话旁边。设好常用组合后，还可以只为某次任务调整个别角色，保留项目默认设置。
 
-[English](README.md) · [快速开始](#快速开始) · [按场景选技能](#按场景选技能) · [模型设置详解](plugins/t3-workflow/README.md#local-model-settings)
+[English](README.md) · [新用户安装](#新用户安装) · [升级已有安装](#升级已有安装) · [按场景选技能](#按场景选技能) · [模型设置详解](plugins/t3-workflow/README.md#local-model-settings)
 
 ![T3 Workflow 本地模型设置面板，展示本次任务的模型、推理强度和继承来源](docs/images/t3-model-settings.png)
 
@@ -10,7 +10,11 @@
 
 ## 快速开始
 
-需要 T3 Code 和至少一个能运行子任务的模型服务商，以及 Git、Bash、Perl 和 Python 3.9+。面板只用 Python 标准库。
+### 新用户安装
+
+需要 T3 Code 和至少一个能运行子任务的模型服务商，以及 Git、Bash、Perl 和 Python 3.9+。面板和工作流脚本只用 Python 标准库。
+
+在准备长期存放 Yoyo 的目录里打开终端，执行以下命令，安装并检查全部三个插件。
 
 ```bash
 (
@@ -24,11 +28,32 @@
 )
 ```
 
-安装脚本会在 `~/.agents/skills/` 下为 10 个技能创建符号链接，请保留克隆的仓库目录。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
+检查结果应有 10 行 `OK`，每行对应一个技能。安装脚本会在 `~/.agents/skills/` 下创建符号链接，请保留克隆的仓库目录。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
 
 > 用 `/t3-model-settings` 打开当前项目的模型设置。
 
 面板默认在当前线程的 **Browser** 中打开新标签页。内置浏览器不可用时，技能会改用系统浏览器打开同一个本地面板。你也可以直接指定用系统浏览器打开。
+
+保存模型设置后，用 `/t3-branch-coordinator` 启动任务。首次使用 Tri-Plan 或 CR Loop 时，按提示完成服务商授权。
+
+### 升级已有安装
+
+原来用上述脚本安装的用户，请先让在途任务按原协议结束，或保留原目录供它们使用。在原 Yoyo 仓库的干净 `main` 分支执行以下命令。原路径下的链接会自动跟随更新，重复安装只补齐缺少的链接。
+
+```bash
+(
+  set -e
+  git pull --ff-only origin main
+  for plugin in t3-workflow t3-tri-plan t3-cr-loop; do
+    bash "plugins/$plugin/scripts/install-skills.sh"
+    bash "plugins/$plugin/scripts/install-skills.sh" --check
+  done
+)
+```
+
+如果之前还安装到了 `~/.claude/skills`，给两条安装脚本命令都加上 `--target "$HOME/.claude/skills"` 再执行一次。项目内安装沿用原来的 `--project <repo>`。完成后选择 **Restart agent session**。
+
+遇到 `WRONG SOURCE` 表示链接仍指向另一份源码。要迁移时，先从原目录对相应插件和目标执行 `--uninstall`，再从新目录安装并检查。脚本会保留其他来源的链接、普通目录和 `~/.config/t3-workflow/model-settings.json` 中的偏好与预设。项目设置跟随目标项目的 Git 公共目录，重新克隆目标项目会产生新的项目范围。
 
 ### 只为这次任务换模型
 
@@ -45,6 +70,8 @@
 - **命名预设**。把整套配置存为「日常开发」或「发布前审查」，在其他项目里预览后再应用。单个角色也能随时恢复继承。
 
 面板只监听本机回环地址，空闲 30 分钟后自动关闭。偏好和预设保存在本机，模型请求仍会发给你在 T3 Code 中授权的服务商。更换服务商后，重新打开面板即可刷新模型列表。
+
+[多 Agent 架构](docs/agent-architecture.md)介绍了线程间的短消息交接、异常恢复与盲审边界。可用[离线回放和可选的本机统计](plugins/t3-workflow/references/observability.md)检查通信开销。
 
 ## 按场景选技能
 

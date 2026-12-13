@@ -1,0 +1,14 @@
+{
+  "type": "object", "additionalProperties": false,
+  "required": ["v","op","task","request","stage","head","tier","channel"],
+  "properties": {
+    "v": {"type":"integer","enum":[1]},
+    "op": {"type":"string","enum":["task.start","stage.resume","decision.resolved"]},
+    "task": {"type":"string","pattern":"^[A-Za-z0-9_][A-Za-z0-9_./:+-]{0,127}$"},
+    "request": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,128}$"},
+    "stage": {"type":"integer","enum":[1,2,3]},
+    "head": {"type":"string","pattern":"^[0-9a-f]{40}([0-9a-f]{24})?$"},
+    "tier": {"type":"string","enum":["ui-light","high-risk"]},
+    "channel": {"type":"string","enum":["message","output"]}
+  }
+}

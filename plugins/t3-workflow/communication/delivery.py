@@ -1,0 +1,250 @@
+"""Transport state machine. Caller holds store.transaction for each operation."""
+from pathlib import Path
+from uuid import uuid4
+
+from . import state
+from .cards import message
+from .contracts import digest, require, schema, validate
+
+
+def expected_root(repo, workspace):
+    if workspace == "worktree":
+        return None
+    require(isinstance(workspace, dict) and workspace.get("type") in ("existing_worktree", "root"),
+            "use worktree or an explicit existing_worktree/root with worktreePath")
+    path = Path(workspace["worktreePath"])
+    require(path.is_absolute() and state.common(path) == state.common(repo), "wrong workspace")
+    return str(path.resolve(strict=True))
+
+
+def recover(record, stage):
+    root = record["worker"]
+    head = state.git(root, "rev-parse", "HEAD")
+    state.check_checkout(root, record, head)
+    require(head == record["receivedHead"], "HEAD changed during hold")
+    if stage == 1 and "EXISTS=0" in state.workflow(root, "path").splitlines():
+        require(head == record["base"] and not record.get("activating"), "missing state")
+        return head
+    live, current = state.snapshot(root)
+    require(live == head, "workspace changed during recovery")
+    state.check_owner(root, record, current, recovering=True)
+    if stage in (2, 3) and current["stage"] == {2: "stage1-planning", 3: "stage2-calibrated"}[stage]:
+        state.check_transition(record, stage)
+        return head
+    allowed = {1: {"stage2-implementing"} if record["direct"] else {"stage1-planning"},
+               2: {"stage2-implementing", "stage2-calibrated"},
+               3: {"stage3-cr-pr", "stage2-calibrated"}}
+    require(current["stage"] in allowed[stage], "wrong stage during recovery")
+    return head
+
+
+def check_plan(record):
+    root = record["worker"]
+    head, current = state.snapshot(root)
+    state.check_checkout(root, record, head)
+    state.check_owner(root, record, current, recovering=True)
+    require(current["stage"] == "stage1-planning" and head == record["receivedHead"]
+            and record.get("planGuard") == state.plan_guard(root, current),
+            "plan changed while paused or no recorded plan")
+    return head
+
+
+def start(repo, coordinator, task, launch, tier, record):
+    meta = launch["meta"]
+    state.identity(repo, meta, task, coordinator)
+    require(all(isinstance(meta[k], str) and meta[k].strip()
+                for k in ("taskTitle", "baseRef", "targetBranch")), "missing task or branch")
+    require(state.git(repo, "check-ref-format", "--branch", meta["targetBranch"]) == meta["targetBranch"],
+            "invalid target branch")
+    require(launch["goal"].strip() and launch["dirty"].strip() and
+            launch["branch"] and launch["branch"] != meta["targetBranch"],
+            "missing launch constraints or unsafe branch")
+    evidence = meta["completionEvidence"]
+    require(meta["baseRef"] and isinstance(evidence, list) and evidence and
+            all(isinstance(x, str) and x.strip() for x in evidence), "missing evidence or baseline")
+    require(state.git(repo, "rev-parse", "--verify", "--end-of-options",
+                      meta["baseRef"] + "^{commit}") == meta["expectedBaseSha"], "base moved")
+    require(state.git(repo, "check-ref-format", "--branch", launch["branch"]) == launch["branch"],
+            "invalid task branch")
+    require(meta["workflowTier"] in ("tdd", "single-track", "small-direct"), "invalid workflow")
+    require(meta["workflowTier"] != "single-track" or meta.get("tddExemptReason", "").strip(),
+            "missing TDD exemption")
+    require("taskThreadId" not in meta, "task thread is assigned only after launch")
+    for key in ("uiMockupRef", "uiConstraints", "testCommand", "tddExemptReason"):
+        require(isinstance(meta.get(key, ""), str), "invalid " + key)
+    ids = meta.get("expectedTestIds", [])
+    require(isinstance(ids, list) and all(isinstance(i, str) and i.strip() for i in ids),
+            "invalid test IDs")
+    for key in ("publishAuthorized", "implementationAuthorized", "hasTrellis"):
+        require(type(meta[key]) is bool, "expected boolean " + key)
+    direct = meta["workflowTier"] == "small-direct"
+    require(not direct or meta["implementationAuthorized"], "direct requires authorization")
+    record.update(version=1, task=task, coordinator=coordinator, branch=launch["branch"],
+                  scope=state.scope_hash(meta), authorized=meta["implementationAuthorized"],
+                  base=meta["expectedBaseSha"], expectedRoot=expected_root(repo, launch["workspace"]),
+                  direct=direct, workflowTier=meta["workflowTier"], tier=tier, history=[], project=state.project_key(repo))
+    return meta["expectedBaseSha"]
+
+
+def selection_hash(actual):
+    require(isinstance(actual, dict), "supply the observed modelSelection with --selection")
+    options = actual.get("options")
+    if options is None:
+        options = {}
+    if isinstance(options, list):
+        pairs = {x["id"]: x["value"] for x in options}
+        require(len(pairs) == len(options), "ambiguous model options")
+        options = pairs
+    require(isinstance(options, dict), "invalid model options")
+    effort = {k: options[k] for k in ("reasoningEffort", "thought_level", "effort") if k in options}
+    return digest(dict(instanceId=actual["instanceId"], model=actual["model"], options=effort))
+
+
+def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
+            config, selection, observed=None, tier=None,
+            launch=None, retry=None, approve=False, resolution=None):
+    require(all(host) and batch, "missing environment, project or batch")
+    require(not launch or not (approve or resolution), "unexpected initial card")
+    require(not record or tier is None or tier == record["tier"], "CR tier changed")
+    if launch is not None:
+        meta = launch["meta"]
+        require(meta.get("modelConfig", config) == config, "launch does not match HOST batch")
+        meta["modelConfig"] = config
+    else:
+        require(selection_hash(observed) == digest(selection), "idle HOST differs from panel batch")
+    if record:
+        require(digest(config["_routing"]) == record["routing"], "task scope or explicit pins changed")
+    resolving = resolution is not None
+    if resolving:
+        require(resolution.strip() and len(resolution) <= 3000, "invalid resolution")
+    if record:
+        require(host == record["host"] and coordinator == record["coordinator"] and
+                task == record["task"], "wrong coordinator scope")
+        previous = record["command"]
+        if retry:
+            require(retry == previous["request"] and not record.get("run") and
+                    batch == record["batch"] and stage == previous["stage"] and
+                    previous["channel"] == channel, "not an outstanding transport retry")
+            cmd = previous
+            if cmd["op"] == "task.start":
+                require(launch and start(repo, coordinator, task, launch, record["tier"], {}) == cmd["head"],
+                        "launch baseline changed")
+            elif cmd["op"] == "stage.resume":
+                state.check_transition(record, stage)
+            elif cmd["op"] == "decision.resolved":
+                if resolving:
+                    recover(record, stage)
+                else:
+                    require(approve, "retry must repeat --approve-plan")
+                    check_plan(record)
+        else:
+            require(record.get("event"), "request in flight, reconcile before retry")
+            if resolving:
+                require(stage == previous["stage"] and
+                        record["event"] in ("decision.required", "failed", "blocked"),
+                        "resolution requires a held stage")
+                head = recover(record, stage)
+            elif approve:
+                require(stage == previous["stage"] == 1 and not record["authorized"] and
+                        record["event"] == "decision.required", "not awaiting planning approval")
+                head = check_plan(record)
+                record.update(authorized=True, activating=True)
+            else:
+                require(record["event"] == "stage.completed" and stage == previous["stage"] + 1,
+                        "not eligible for a new stage")
+                state.check_transition(record, stage)
+                head = record["readyHead"]
+            require(batch != record["batch"] and all(h["batch"] != batch for h in record["history"]),
+                    "new stage needs a new batch")
+            record["history"].append(dict(request=previous["request"], run=record["run"],
+                                          receipt=record["receipt"], batch=record["batch"]))
+            for key in ("event", "run", "receipt"):
+                del record[key]
+    else:
+        require(stage == 1 and launch and not approve and not retry and not resolving, "missing initial task")
+        head = start(repo, coordinator, task, launch, tier, record)
+        record["host"] = host
+        record["routing"] = digest(config["_routing"])
+    if not retry:
+        op = "decision.resolved" if approve or resolving else ("task.start" if stage == 1 else "stage.resume")
+        cmd = dict(v=1, task=task, op=op, stage=stage, channel=channel, request=str(uuid4()),
+                   head=head, tier=record["tier"])
+    validate("command", cmd)
+    require((launch is not None) == (cmd["op"] == "task.start"), "wrong launch card")
+    payload = dict(clientRequestId=cmd["request"], message=message(cmd, launch, resolution))
+    if cmd["channel"] == "output":
+        payload["outputSchema"] = schema("event")
+    if cmd["op"] != "task.start":
+        payload.update(threadId=record["thread"], mode="queue", freshContext=cmd["op"] == "stage.resume")
+    else:
+        payload["modelSelection"] = selection
+    if retry:
+        require(digest(selection) == record["selection"], "batch selection changed on retry")
+        require(digest(payload) == record["payload"], "payload changed on retry")
+    else:
+        record.update(command=cmd, batch=batch, payload=digest(payload), selection=digest(selection))
+    return payload
+
+
+def bind(repo, record, *, host, request, thread, run, worker, observed):
+    require(request == record["command"]["request"] and host == record["host"],
+            "wrong request or host")
+    if record["command"]["op"] == "task.start" or observed is not None:
+        require(selection_hash(observed) == record["selection"], "launched HOST differs from panel batch")
+    root = Path(worker).resolve(strict=True)
+    require(thread and run and state.common(root) == state.common(repo), "wrong task workspace")
+    state.check_checkout(root, record, "HEAD")
+    require(thread == record.get("thread", thread) and str(root) == record.get("worker", str(root))
+            and run == record.get("run", run) and not any(h["run"] == run for h in record["history"]),
+            "conflicting run binding")
+    record.update(thread=thread, run=run, worker=str(root))
+    return {"bound": True}
+
+
+def consume(record, event, *, host, thread, run, channel, idle, status, publication=None):
+    require(host == record["host"] and thread == record.get("thread") and run and idle
+            and status == "completed", "unbound, busy or non-completed run")
+    token = digest([run, channel, event])
+    if any(h["run"] == run and h["receipt"] == token for h in record["history"]):
+        return {"action": "duplicate"}
+    cmd = record["command"]
+    require(run == record.get("run") and channel == cmd["channel"] and
+            all(event[k] == cmd[k] for k in ("task", "request", "stage")), "stale result")
+    if record.get("receipt"):
+        require(token == record["receipt"], "conflicting receipt")
+        return {"action": "duplicate"}
+    action = "hold"
+    if event["event"] in ("stage.completed", "task.completed"):
+        state_obj = state.verify_success(record, event)
+        record.pop("activating", None)
+        if event["event"] == "stage.completed":
+            record.update(guard=state.fingerprint(state_obj), readyHead=event["head"])
+            action = "ready"
+        else:
+            if state_obj["taskMeta"]["publishAuthorized"]:
+                expected = dict(url=state_obj["crState"]["prUrl"], head=event["head"],
+                                remoteHead=event["head"], branch=record["branch"],
+                                base=state_obj["taskMeta"]["targetBranch"])
+                require(isinstance(publication, dict), "missing remote PR observation")
+                tip = publication["targetHead"]
+                require(state.git(record["worker"], "rev-parse", "--verify", "--end-of-options",
+                                  tip + "^{commit}") == tip, "invalid target tip")
+                state.git(record["worker"], "merge-base", "--is-ancestor", tip, event["head"])
+                if not record["direct"]:
+                    require(state_obj["crState"]["reviewedBaseSha"] == tip, "stale review base")
+                require(publication == dict(expected, targetHead=tip), "mismatched remote PR observation")
+            else:
+                require(publication is None, "unexpected remote delivery")
+            action = "delivered"
+    elif event["event"] == "decision.required" and cmd["stage"] == 1 and not record["authorized"]:
+        # A product decision can precede a plan. It may be resolved, never auto-approved.
+        record.pop("planGuard", None)
+        root = record["worker"]
+        if "EXISTS=1" in state.workflow(root, "path").splitlines():
+            head, current = state.snapshot(root)
+            require(head == event["head"], "decision does not match HEAD")
+            guard = state.plan_guard(root, current)
+            if guard:
+                record["planGuard"] = guard
+    record.update(event=event["event"], receivedHead=event["head"], receipt=token)
+    return dict(action=action, stage=cmd["stage"], head=event["head"])

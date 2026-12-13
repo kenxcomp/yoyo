@@ -37,6 +37,24 @@ t3-branch-coordinator (interview, PR scope budget, UI mockups, 3-stage same-thre
         └── [on-demand / pre-settle] /t3-task-cleanup (restores full ownership manifest from t3-workflow-state.json)
 ```
 
+## Communication and evidence
+
+New local, three-stage tasks use [short commands and typed receipts](references/communication.md).
+The coordinator prepares host arguments, binds the actual run, consumes a single result and
+rechecks the task worktree before dispatching again. Native output is conditional on working
+wakeups. The default message channel uses the same local validator. Small direct tasks retain
+the lightweight path. Existing unbound or remote tasks retain the original handoff.
+
+Run `python3 -B scripts/t3-flow.py --help` here. From a bound task's worktree, invoke that
+absolute script path with `project --role coordinator` for a summary or `evidence --markdown`
+for registered checks and their SHA alignment. Review the original test output before marking
+delivery complete. A current SHA alone cannot prove a pass.
+
+The Git common directory holds a private `t3-flow-v1` dispatch ledger keyed by coordinator and
+task, including workspace bindings and receipt hashes. Retain it through recovery. No content
+is posted to a server by this helper. For measurement scope and cleanup see
+[observability](references/observability.md). See also the [architecture decision](../../docs/agent-architecture.md).
+
 ## Persistent State (`scripts/t3-workflow-state.sh`)
 
 Long-running tasks persist `taskMeta`, `mergeState`, `planCalibration`, `crState`, and `ownership` (`allDelegates[]`, `replaySlots[]`, `simulators[]`, `buildOutputs[]`) outside the working tree at `$(git rev-parse --git-dir)/t3-workflow-state.json`. It is isolated per linked worktree, invisible to `git status` and `t3-cr-state.sh tree-clean`, and lets Stage 2, Stage 3, and `/t3-task-cleanup` resume losslessly after `freshContext: true` or `/clear`.

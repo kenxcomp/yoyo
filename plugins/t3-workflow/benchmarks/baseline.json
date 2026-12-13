@@ -1,0 +1,199 @@
+{
+  "A": {
+    "by_kind": {
+      "command": 6554,
+      "read": 4883,
+      "result": 218,
+      "script": 278,
+      "tool": 83
+    },
+    "bytes": 12016,
+    "digest": "079c1999ac5ed17200e27daa0b9dc7e9725291b6a8834a1088d39804c1ad2326",
+    "gate": "ok",
+    "generated": {
+      "B1": 3277
+    },
+    "max_return": 278
+  },
+  "B-local": {
+    "by_kind": {
+      "command": 19412,
+      "prompt": 43746,
+      "read": 26297,
+      "receipt": 2226,
+      "result": 506,
+      "script": 5146,
+      "tool": 1510
+    },
+    "bytes": 98843,
+    "digest": "ba3e12f8bc0ebd558bbbcddc13008656eb77f71c06f5af8ac2f705654ee4174e",
+    "gate": "ok",
+    "generated": {
+      "B1": 3634,
+      "B2": 2058,
+      "B3": 4014
+    },
+    "max_return": 2140
+  },
+  "B-pr": {
+    "by_kind": {
+      "command": 20502,
+      "prompt": 43746,
+      "read": 26297,
+      "receipt": 2226,
+      "result": 506,
+      "script": 5129,
+      "tool": 1612
+    },
+    "bytes": 100018,
+    "digest": "e99ed81fa2f0774d8ecdf35cf83f1e2426334d6740d4de360027861ba2fb5b8d",
+    "gate": "ok",
+    "generated": {
+      "B1": 4179,
+      "B2": 2058,
+      "B3": 4014
+    },
+    "max_return": 2136
+  },
+  "B-ui": {
+    "by_kind": {
+      "command": 20750,
+      "prompt": 43746,
+      "read": 26297,
+      "receipt": 2226,
+      "result": 506,
+      "script": 5255,
+      "tool": 1612
+    },
+    "bytes": 100392,
+    "digest": "4e934f4fb91570129d6c0afcc750cb59da7800d3a0353e57575de6efe304393e",
+    "gate": "ok",
+    "generated": {
+      "B1": 4243,
+      "B2": 2119,
+      "B3": 4013
+    },
+    "max_return": 2199
+  },
+  "C-local": {
+    "by_kind": {
+      "command": 19440,
+      "prompt": 109452,
+      "read": 56971,
+      "receipt": 22510,
+      "result": 506,
+      "schema": 30209,
+      "script": 5148,
+      "tool": 11343
+    },
+    "bytes": 255579,
+    "digest": "20ee5a0d5d1473a4b01e83021c7afde5fe37c2f009dbd9c06328f15e091ca08d",
+    "gate": "ok",
+    "generated": {
+      "B1": 3648,
+      "B2": 2058,
+      "B3": 4014
+    },
+    "max_return": 7115
+  },
+  "C-pr": {
+    "by_kind": {
+      "command": 20530,
+      "prompt": 109452,
+      "read": 56971,
+      "receipt": 22510,
+      "result": 506,
+      "schema": 30209,
+      "script": 5131,
+      "tool": 11445
+    },
+    "bytes": 256754,
+    "digest": "69f673af85cfa3ec9e93bc080353cb948b37583676565dc77c3b26d148ecf025",
+    "gate": "ok",
+    "generated": {
+      "B1": 4193,
+      "B2": 2058,
+      "B3": 4014
+    },
+    "max_return": 7115
+  },
+  "C-ui": {
+    "by_kind": {
+      "command": 20778,
+      "prompt": 109452,
+      "read": 56971,
+      "receipt": 22510,
+      "result": 506,
+      "schema": 30209,
+      "script": 5257,
+      "tool": 11445
+    },
+    "bytes": 257128,
+    "digest": "464f2322668d1118b0e42fc269c46268558b31ee0446b3fd98b47b2f4081c9a9",
+    "gate": "ok",
+    "generated": {
+      "B1": 4257,
+      "B2": 2119,
+      "B3": 4013
+    },
+    "max_return": 7115
+  },
+  "D": {
+    "by_kind": {
+      "command": 19596,
+      "prompt": 43746,
+      "read": 26297,
+      "receipt": 2226,
+      "result": 670,
+      "script": 5393,
+      "tool": 1667
+    },
+    "bytes": 99595,
+    "digest": "4539b22fcb554c48c6aa36b659b3e0629a74c62258d2cd62b2e28079f62974bc",
+    "gate": "ok",
+    "generated": {
+      "B1": 3631,
+      "B2": 2058,
+      "B3": 4014,
+      "approval": 95
+    },
+    "max_return": 2134
+  },
+  "E1": {
+    "by_kind": {
+      "command": 21460,
+      "prompt": 43746,
+      "read": 26297,
+      "receipt": 2226,
+      "recovery": 37,
+      "result": 515,
+      "script": 5121,
+      "tool": 1510
+    },
+    "bytes": 100912,
+    "digest": "0be0a627640d02687907cd03f3cda3df1e4f843732935f6ec13f4a1f85be1326",
+    "gate": "ok",
+    "generated": {
+      "B1": 3629,
+      "B2": 2058,
+      "B3": 4014
+    },
+    "max_return": 2135
+  },
+  "E2": {
+    "by_kind": {
+      "command": 6556,
+      "read": 4883,
+      "result": 218,
+      "script": 279,
+      "tool": 83
+    },
+    "bytes": 12019,
+    "digest": "4b58aebd22caf5bd3f8b34c6d4975827f5eebc4d8b8e48737febf5bb0226f3ca",
+    "gate": "ok",
+    "generated": {
+      "B1": 3278
+    },
+    "max_return": 279
+  }
+}

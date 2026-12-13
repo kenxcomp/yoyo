@@ -2,7 +2,7 @@
 
 **Choose which models design, build, test and review your code.** Yoyo opens a local web UI inside T3 Code, next to your conversation. Set a default for each role, then change just the roles you need for one task.
 
-[简体中文](README_CN.md) · [Quick start](#quick-start) · [Workflow guide](#choose-a-workflow) · [Model settings](plugins/t3-workflow/README.md#local-model-settings)
+[简体中文](README_CN.md) · [First-time installation](#first-time-installation) · [Upgrade](#upgrade-an-existing-installation) · [Workflow guide](#choose-a-workflow) · [Model settings](plugins/t3-workflow/README.md#local-model-settings)
 
 ![Model settings for a checkout redesign. Task host and Designer B have unsaved changes. Handoff and Designer A inherit their settings.](docs/images/t3-model-settings-en.png)
 
@@ -10,7 +10,11 @@
 
 ## Quick start
 
-You need T3 Code with a provider that can run child tasks, Git, Bash, Perl and Python 3.9+. The panel uses the Python standard library.
+### First-time installation
+
+You need T3 Code with a provider that can run child tasks, Git, Bash, Perl and Python 3.9+. The panel and workflow scripts use the Python standard library.
+
+Open a terminal in the directory where you want to keep Yoyo. Run the following commands to install and verify all three plugins.
 
 ```bash
 (
@@ -24,11 +28,32 @@ You need T3 Code with a provider that can run child tasks, Git, Bash, Perl and P
 )
 ```
 
-The installers create symlinks for 10 skills in `~/.agents/skills/`, so keep the cloned directory in place. In T3 Code, select **Restart agent session**, then try this prompt in your project.
+Look for 10 `OK` lines, one per skill. The installers create symlinks in `~/.agents/skills/`, so keep the cloned directory in place. In T3 Code, select **Restart agent session**, then try this prompt in your project.
 
 > Open `/t3-model-settings` for this project.
 
 The panel opens in a new **Browser** tab in this thread. If T3 Code’s browser is unavailable, the skill opens the same local panel in your system browser. You can also ask for the system browser explicitly.
+
+Save your model choices, then start a task with `/t3-branch-coordinator`. Follow any first-run prompts from Tri-Plan or CR Loop to authorize providers.
+
+### Upgrade an existing installation
+
+Finish active tasks on their original protocol or keep their original checkout available. For an installation made with the scripts above, run the following from a clean `main` branch in the original Yoyo clone. Existing links follow the updated files. Reinstalling adds any missing links.
+
+```bash
+(
+  set -e
+  git pull --ff-only origin main
+  for plugin in t3-workflow t3-tri-plan t3-cr-loop; do
+    bash "plugins/$plugin/scripts/install-skills.sh"
+    bash "plugins/$plugin/scripts/install-skills.sh" --check
+  done
+)
+```
+
+If you also installed into `~/.claude/skills`, repeat both installer commands with `--target "$HOME/.claude/skills"`. For a project installation reuse the original `--project <repo>`. Then select **Restart agent session**.
+
+`WRONG SOURCE` means a link still points elsewhere. To move installations, run the original checkout’s installer with `--uninstall` for the affected plugin and target, then install and check from the new checkout. The scripts preserve other links, regular directories and preferences and presets in `~/.config/t3-workflow/model-settings.json`. Project settings follow the target project's Git common directory. A fresh clone of that project creates a new scope.
 
 ### Change models for one task
 
@@ -45,6 +70,8 @@ For a checkout redesign, you want two independent UI proposals. The example abov
 - **Named presets.** Save the full set of roles, preview it in another project and apply it when ready. Reset any role to inherit its settings again.
 
 The panel listens on loopback and closes after 30 idle minutes. Preferences stay on your machine. Model calls still go to the providers you authorize in T3 Code. Reopen the panel after changing providers to refresh the model list.
+
+Read the [multi-agent architecture decision](docs/agent-architecture.md) for stage handoffs, recovery and blind review boundaries. Use [offline replay and optional local measurements](plugins/t3-workflow/references/observability.md) to check communication overhead.
 
 ## Choose a workflow
 

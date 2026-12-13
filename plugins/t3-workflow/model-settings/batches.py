@@ -129,6 +129,17 @@ def targets_for(args, settings, pins, roles, caps):
     return targets
 
 
+def receipt_path(settings, batch_id):
+    root = settings.path.parent / "model-batches" / settings.keys["project"]
+    return root / (digest([settings.keys["task"], batch_id]) + ".json")
+
+
+def host_selection(receipt):
+    """Translate the panel target into T3's launch/configure shape."""
+    host = receipt["targets"][receipt["roles"].index("HOST")]
+    return dict(instanceId=host["providerInstanceId"], model=host["model"], options=host["options"])
+
+
 def batch(args, settings, pins):
     if not settings.thread or not settings.task or not args.id.strip():
         raise ValueError("派发需要统筹线程、任务和批次标识。")
@@ -136,9 +147,9 @@ def batch(args, settings, pins):
     if not all(roles) or len(roles) != len(set(roles)):
         raise ValueError("派发角色为空或重复。")
     caps = read(Path(args.capabilities))
-    root = settings.path.parent / "model-batches" / settings.keys["project"]
+    path = receipt_path(settings, args.id)
+    root = path.parent
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path = root / (digest([settings.keys["task"], args.id]) + ".json")
     if path.is_symlink():
         raise ValueError("批次记录不能是符号链接。")
     if not path.exists():
@@ -170,4 +181,7 @@ def batch(args, settings, pins):
         model = available.get((slot["providerInstanceId"], slot["model"]))
         if not model or slot["effort"] not in (model["efforts"] or [""]) or slot["effortKey"] != model["effortKey"]:
             raise ValueError(f"批次模型 {slot['providerInstanceId']}/{slot['model']} 或推理强度不可用。")
-    return {**saved, "receipt": str(path)}
+    result = {**saved, "receipt": str(path)}
+    if "HOST" in roles:
+        result["modelSelection"] = host_selection(saved)
+    return result

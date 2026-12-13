@@ -1,0 +1,247 @@
+{
+  "schema_version": 2,
+  "candidate_set": [
+    {
+      "slot": "candidate-a",
+      "sha256": "c24e6a4636f633942a26972a7d0b87c5e0bae3b60bbc9a4cdecff618f80ce3eb"
+    },
+    {
+      "slot": "candidate-b",
+      "sha256": "95408549bee13df0da9c425107b824718b805a324a4e1b22d9b5fc4224e6c3d8"
+    },
+    {
+      "slot": "candidate-c",
+      "sha256": "91014a17f36858ecda4c646a6fd4e092317bc6cc009a73eec9b590028c980f21"
+    }
+  ],
+  "fact_checks": [
+    {
+      "id": "F1",
+      "candidate_slot": "candidate-a",
+      "claim": "共享事务",
+      "status": "CONFIRMED",
+      "file_line_evidence": "src/store.py:12"
+    },
+    {
+      "id": "F2",
+      "candidate_slot": "candidate-b",
+      "claim": "存在超时检查",
+      "status": "CONFIRMED",
+      "file_line_evidence": "src/store.py:13"
+    },
+    {
+      "id": "F3",
+      "candidate_slot": "candidate-c",
+      "claim": "仅单线程写入",
+      "status": "REFUTED",
+      "file_line_evidence": "src/store.py:14"
+    }
+  ],
+  "axis_matrix": {
+    "architecture_fit": {
+      "candidate-a": {
+        "rating": "strong",
+        "evidence_note": "单写入口"
+      },
+      "candidate-b": {
+        "rating": "acceptable",
+        "evidence_note": "需新增写路径"
+      },
+      "candidate-c": {
+        "rating": "weak",
+        "evidence_note": "保留双写"
+      }
+    },
+    "ssot_invariants": {
+      "candidate-a": {
+        "rating": "strong",
+        "evidence_note": "唯一真源"
+      },
+      "candidate-b": {
+        "rating": "acceptable",
+        "evidence_note": "派生结果可重建"
+      },
+      "candidate-c": {
+        "rating": "weak",
+        "evidence_note": "旧值优先级不明"
+      }
+    },
+    "hidden_callers": {
+      "candidate-a": {
+        "rating": "strong",
+        "evidence_note": "覆盖 CLI"
+      },
+      "candidate-b": {
+        "rating": "acceptable",
+        "evidence_note": "漏掉 CLI"
+      },
+      "candidate-c": {
+        "rating": "weak",
+        "evidence_note": "覆盖 CLI"
+      }
+    },
+    "migration_compat": {
+      "candidate-a": {
+        "rating": "strong",
+        "evidence_note": "兼容旧条目"
+      },
+      "candidate-b": {
+        "rating": "acceptable",
+        "evidence_note": "需迁移"
+      },
+      "candidate-c": {
+        "rating": "weak",
+        "evidence_note": "回滚可能丢值"
+      }
+    },
+    "real_entrypoint_tests": {
+      "candidate-a": {
+        "rating": "strong",
+        "evidence_note": "覆盖批量重试"
+      },
+      "candidate-b": {
+        "rating": "acceptable",
+        "evidence_note": "仅单元测试"
+      },
+      "candidate-c": {
+        "rating": "weak",
+        "evidence_note": "有迁移演练"
+      }
+    },
+    "abstraction_restraint": {
+      "candidate-a": {
+        "rating": "strong",
+        "evidence_note": "复用解析器"
+      },
+      "candidate-b": {
+        "rating": "acceptable",
+        "evidence_note": "新增队列"
+      },
+      "candidate-c": {
+        "rating": "weak",
+        "evidence_note": "引入转换层"
+      }
+    },
+    "prd_scope_fidelity": {
+      "candidate-a": {
+        "rating": "strong",
+        "evidence_note": "符合验收"
+      },
+      "candidate-b": {
+        "rating": "acceptable",
+        "evidence_note": "延后导入"
+      },
+      "candidate-c": {
+        "rating": "weak",
+        "evidence_note": "未覆盖失败提示"
+      }
+    },
+    "rollback_viability": {
+      "candidate-a": {
+        "rating": "strong",
+        "evidence_note": "可回退旧版"
+      },
+      "candidate-b": {
+        "rating": "acceptable",
+        "evidence_note": "需回滚队列"
+      },
+      "candidate-c": {
+        "rating": "weak",
+        "evidence_note": "字段冲突"
+      }
+    },
+    "unique_risks": {
+      "candidate-a": {
+        "rating": "strong",
+        "evidence_note": "无重复写"
+      },
+      "candidate-b": {
+        "rating": "acceptable",
+        "evidence_note": "可检测超时"
+      },
+      "candidate-c": {
+        "rating": "weak",
+        "evidence_note": "存在覆盖风险"
+      }
+    },
+    "key_assumptions": {
+      "candidate-a": {
+        "rating": "strong",
+        "evidence_note": "已有事务"
+      },
+      "candidate-b": {
+        "rating": "acceptable",
+        "evidence_note": "依赖后台服务"
+      },
+      "candidate-c": {
+        "rating": "weak",
+        "evidence_note": "假设单线程"
+      }
+    },
+    "dependency_order": {
+      "candidate-a": {
+        "rating": "strong",
+        "evidence_note": "先读后写"
+      },
+      "candidate-b": {
+        "rating": "acceptable",
+        "evidence_note": "先部署服务"
+      },
+      "candidate-c": {
+        "rating": "weak",
+        "evidence_note": "先迁移"
+      }
+    },
+    "failure_recovery_acceptance": {
+      "candidate-a": {
+        "rating": "strong",
+        "evidence_note": "重试无重复"
+      },
+      "candidate-b": {
+        "rating": "acceptable",
+        "evidence_note": "重试有时限"
+      },
+      "candidate-c": {
+        "rating": "weak",
+        "evidence_note": "部分失败需人工处理"
+      }
+    }
+  },
+  "primary_winner": "candidate-a",
+  "winner_rationale": "共享事务覆盖所有写入口，兼容旧版。",
+  "eliminated": [
+    {
+      "slot": "candidate-b",
+      "rationale": "队列增加运维成本"
+    },
+    {
+      "slot": "candidate-c",
+      "rationale": "多写者冲突"
+    }
+  ],
+  "cherry_picks": [
+    {
+      "source_slot": "candidate-b",
+      "gap_description": "补足超时检测",
+      "evidence_fact_check_id": "F2",
+      "evidence_quote": "超时检查",
+      "compatible_with_winner_architecture": true
+    }
+  ],
+  "rejected_ideas": [
+    {
+      "source_slot": "candidate-c",
+      "idea": "双写",
+      "reason": "违反唯一真源"
+    }
+  ],
+  "product_forks": [],
+  "product_decisions": [
+    {
+      "fork_id": "P1",
+      "chosen_option": "Option 1",
+      "user_answer": "保留旧条目"
+    }
+  ],
+  "initial_design_markdown": "# 批量导入\n\n## 不变量\nI-1 所有写入经 src/store.py:12 的同一事务。\n\n## 实施与验收\nAC1 复用现有事务，加入 src/store.py:13 的超时检查，超时回滚后重试。CLI 导入旧条目两次，断言无重复且旧值不变。\n"
+}
