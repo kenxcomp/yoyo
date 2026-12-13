@@ -55,6 +55,20 @@ task, including workspace bindings and receipt hashes. Retain it through recover
 is posted to a server by this helper. For measurement scope and cleanup see
 [observability](references/observability.md). See also the [architecture decision](../../docs/agent-architecture.md).
 
+## Workflow insights
+
+Set `T3_WORKFLOW_METRICS=1` wherever the coordinator and workers run `t3-flow.py` **before** dispatch. This records handoffs locally. Direct tasks may leave no records, and earlier runs cannot be recovered. Use the same local account to read the [workflow report](references/insights.md).
+
+```text
+/t3-insights project --repo /path/to/project --days 30
+```
+
+Diagnostics have no minimum sample size. To see actual token counts, [import provider usage](references/observability.md#optional-local-collection). Local byte counts alone cannot establish token usage.
+
+Replace `project` with `optimize` to investigate retries and failures or `models` to inspect imported usage by model. Keep `--repo` for both. Add `--role reviewer` to `models` to focus on reviewer usage. Use `/t3-insights overview` only when you want all local projects included.
+
+You can also give the agent an existing report to read offline. Reports leave model settings and workflow policies unchanged.
+
 ## Persistent State (`scripts/t3-workflow-state.sh`)
 
 Long-running tasks persist `taskMeta`, `mergeState`, `planCalibration`, `crState`, and `ownership` (`allDelegates[]`, `replaySlots[]`, `simulators[]`, `buildOutputs[]`) outside the working tree at `$(git rev-parse --git-dir)/t3-workflow-state.json`. It is isolated per linked worktree, invisible to `git status` and `t3-cr-state.sh tree-clean`, and lets Stage 2, Stage 3, and `/t3-task-cleanup` resume losslessly after `freshContext: true` or `/clear`.
@@ -75,6 +89,7 @@ Disabling the mode removes the patrol and produces a Chinese audit report with t
 | Skill | Role |
 | --- | --- |
 | `t3-model-settings` | Local model, effort and preset editor across the workflow. |
+| [`t3-insights`](references/insights.md) | Reads local workflow measurements and suggests improvements. |
 | `t3-handoff` | Sends a finalized design or plan to a coordinator, optionally starting a new thread. |
 | `t3-branch-coordinator` | Defines acceptance criteria and routes tasks through design, implementation and review. |
 | `t3-tdd-adversarial` | Separates implementation and testing across worktrees and verifies each red-to-green result. |
@@ -83,7 +98,7 @@ Disabling the mode removes the patrol and produces a Chinese audit report with t
 
 ## Installation
 
-Run these commands from the Yoyo checkout to link the six skills into `~/.agents/skills/`.
+Run these commands from the Yoyo checkout to link the seven skills into `~/.agents/skills/`.
 
 ```bash
 bash plugins/t3-workflow/scripts/install-skills.sh

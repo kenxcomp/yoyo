@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install-skills.sh — install or uninstall t3-workflow's six skills for T3 Code / Claude.
+# install-skills.sh — install or uninstall t3-workflow's skills for T3 Code / Claude.
 #
 # Usage:
 #   bash plugins/t3-workflow/scripts/install-skills.sh                  # symlink into ~/.agents/skills/
@@ -16,7 +16,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 PLUGIN_ROOT=$(cd "$HERE/.." && pwd -P)
 SKILLS_SRC="$PLUGIN_ROOT/skills"
-SKILLS="t3-branch-coordinator t3-tdd-adversarial t3-task-cleanup t3-autonomous-mode t3-handoff t3-model-settings"
+SKILLS="t3-branch-coordinator t3-tdd-adversarial t3-task-cleanup t3-autonomous-mode t3-handoff t3-model-settings t3-insights"
 
 die() { printf 'install-skills: %s\n' "$*" >&2; exit 2; }
 
@@ -70,11 +70,12 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$MODE" != uninstall ]; then
-  for f in scripts/{t3-flow.py,t3-workflow-state.sh} scripts/{t3-autonomous-state,t3-handoff,t3-handoff-thread,t3-delegate-dispatch}.sh \
+  for f in scripts/{t3-flow.py,t3-insights.py,t3-workflow-state.sh} scripts/{t3-autonomous-state,t3-handoff,t3-handoff-thread,t3-delegate-dispatch}.sh \
            model-settings/{panel,settings,batches,bridge}.py \
            model-settings/web/{index.html,app.js,elements.js,i18n.js,style.css} \
            communication/{__init__,contracts,delivery,state,cards,store,evidence}.py \
-           observability/{__init__,__main__,report,store}.py references/{communication,stage2,stage3,delivery,incident}.md \
+           observability/{__init__,__main__,report,store,insights}.py \
+           references/{communication,stage2,stage3,delivery,incident,insights,observability,model-calibration}.md \
            references/{command,event}.schema.json; do
     [ -r "$PLUGIN_ROOT/$f" ] || die "missing workflow resource: $f"
   done

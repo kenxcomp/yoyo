@@ -28,7 +28,7 @@ Open a terminal in the directory where you want to keep Yoyo. Run the following 
 )
 ```
 
-Look for 10 `OK` lines, one per skill. The installers create symlinks in `~/.agents/skills/`, so keep the cloned directory in place. In T3 Code, select **Restart agent session**, then try this prompt in your project.
+Look for 11 `OK` lines, one per skill. The installers create symlinks in `~/.agents/skills/`, so keep the cloned directory in place. In T3 Code, select **Restart agent session**, then try this prompt in your project.
 
 > Open `/t3-model-settings` for this project.
 
@@ -83,10 +83,17 @@ The [Yoyo marketplace](.agents/plugins/marketplace.json) includes [T3 Workflow](
 | Coordinate a feature | [`/t3-branch-coordinator`](plugins/t3-workflow) | Define the target branch and acceptance criteria. Larger tasks move through planning, implementation and review in the same worktree. |
 | Test an implementation independently | [`/t3-tdd-adversarial`](plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md) | Blue writes the implementation and Red writes tests in separate worktrees. Verify that the tests fail before the fix and pass afterwards. |
 | Review a branch and fix findings | [`/t3-cr-loop`](plugins/t3-cr-loop) | Multiple models review the first diff. A single reviewer checks fixes and confirms the final result. The default command stops locally. |
+| Find communication overhead | [`/t3-insights`](plugins/t3-workflow/references/insights.md) | Inspect local measurements for a project and review suggestions without changing settings. |
 
 For a first run, try `/t3-cr-loop` on a branch with committed changes. Planning and review each have a first-run setup for models and provider access. Use `/t3-cr-loop-merge` for a local merge or `/t3-cr-loop-pr` to push and open or update a pull request.
 
 [**T3 Workflow**](plugins/t3-workflow) also includes `/t3-handoff` for approved designs, `/t3-task-cleanup` for task-owned resources and `/t3-autonomous-mode` for unattended work. Autonomous mode is off by default. When enabled, it can make high-risk decisions and merge eligible PRs into allowed branches.
+
+### Inspect a project’s workflow
+
+Before starting a task, set `T3_WORKFLOW_METRICS=1` wherever the coordinator and workers run `t3-flow.py`. This records handoffs locally. Direct tasks may leave no records, and earlier runs cannot be recovered. Diagnostics have no minimum sample size. Actual token counts require a [provider usage import](plugins/t3-workflow/references/observability.md#optional-local-collection).
+
+Under the same local account, try `/t3-insights project --repo /path/to/project --days 30`. Replace `project` with `optimize` to investigate retries and failures or `models` to inspect imported usage by model. Use `/t3-insights overview` only when you want all projects included.
 
 ## Earlier plugins
 

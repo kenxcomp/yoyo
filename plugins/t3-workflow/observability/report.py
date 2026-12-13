@@ -15,9 +15,9 @@ def _tokens(rows):
     rejected = 0
     covered = set()
     dimensions = ("source", "provider", "model", "role", "stage", "tokenizer",
-                  "cache_in_input", "reasoning_in_output")
+                  "cache_in_input", "reasoning_in_output", "effort", "problem")
     for (source, run, _), group in runs.items():
-        labels = {tuple(r[k] for k in dimensions) for r in group}
+        labels = {tuple(r.get(k) for k in dimensions) for r in group}
         modes = {r["mode"] for r in group}
         batches = {r["batch"] for r in group if r["batch"]}
         if len(labels) != 1 or len(modes) != 1 or len(batches) > 1:
@@ -39,8 +39,15 @@ def _tokens(rows):
         if source == "actual":
             covered.add(run)
     usage = {"actual": [], "estimate": []}
-    for key, slices in sorted(totals.items()):
+    # Old and new exports can coexist. Only normalize absent labels for sorting.
+    def sort_key(item):
+        return tuple("" if field is None else field for field in item[0])
+
+    for key, slices in sorted(totals.items(), key=sort_key):
         labels = dict(zip(dimensions, key))
+        for field in ("effort", "problem"):
+            if labels[field] is None:
+                del labels[field]
         # Missing values remain unknown. Cache/reasoning inclusion varies across
         # providers, so expose only native subtotals and explicit provider totals.
         labels["tokens"] = {k: sum(s[k] for s in slices) if all(k in s for s in slices)

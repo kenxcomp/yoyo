@@ -28,7 +28,7 @@
 )
 ```
 
-检查结果应有 10 行 `OK`，每行对应一个技能。安装脚本会在 `~/.agents/skills/` 下创建符号链接，请保留克隆的仓库目录。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
+检查结果应有 11 行 `OK`，每行对应一个技能。安装脚本会在 `~/.agents/skills/` 下创建符号链接，请保留克隆的仓库目录。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
 
 > 用 `/t3-model-settings` 打开当前项目的模型设置。
 
@@ -83,10 +83,17 @@
 | 统筹一个功能的交付 | [`/t3-branch-coordinator`](plugins/t3-workflow) | 明确目标分支和验收条件。较大的任务在同一工作树中依次完成规划、开发和审查。 |
 | 让测试独立于实现 | [`/t3-tdd-adversarial`](plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md) | Blue 写实现，Red 在独立工作树中写测试，验证测试能在修复前失败、修复后通过。 |
 | 审查分支并修复问题 | [`/t3-cr-loop`](plugins/t3-cr-loop) | 首轮由多个模型联合审查，后续由单个模型复查改动并做最终确认。默认在本地结束。 |
+| 排查通信开销 | [`/t3-insights`](plugins/t3-workflow/references/insights.md) | 查看项目在本机记录的统计数据和优化建议，不会修改设置。 |
 
 第一次体验可以在有提交的功能分支上运行 `/t3-cr-loop`。规划和代码审查在首次运行时会分别引导你配置模型并授权服务商。要在本地合并，使用 `/t3-cr-loop-merge`。要推送并创建或更新 PR，使用 `/t3-cr-loop-pr`。
 
 [**T3 Workflow**](plugins/t3-workflow) 还提供三个技能。用 `/t3-handoff` 交接已确认的设计，用 `/t3-task-cleanup` 清理任务创建的资源，用 `/t3-autonomous-mode` 开启无人值守。自主模式默认关闭，开启后可以自动处理高风险决策，并将满足条件的 PR 合并到允许的目标分支。
+
+### 查看项目的工作流报告
+
+任务开始前，在统筹线程和执行线程运行 `t3-flow.py` 的环境里都设置 `T3_WORKFLOW_METRICS=1`。交接记录保存在本机，直接执行的任务可能不留记录，以前的任务也无法补采。诊断没有最低样本量要求。要查看实际 token 用量，需[导入服务商的用量记录](plugins/t3-workflow/references/observability.md#optional-local-collection)。
+
+用同一个本机账号运行 `/t3-insights project --repo /path/to/project --days 30`，查看近 30 天的报告。把 `project` 换成 `optimize` 可排查重试和失败，换成 `models` 可按模型查看已导入的用量。只有需要汇总所有项目时，才使用 `/t3-insights overview`。
 
 ## 旧版插件
 

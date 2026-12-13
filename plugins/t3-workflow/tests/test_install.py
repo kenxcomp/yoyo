@@ -57,7 +57,7 @@ class Installation(unittest.TestCase):
         project = self.home / "独立 project"
         target = project / ".agents/skills"
         target.mkdir(parents=True)
-        for name, last in zip(NAMES, ("t3-model-settings", "t3-tri-plan", "t3-cr-loop-pr")):
+        for name, last in zip(NAMES, ("t3-insights", "t3-tri-plan", "t3-cr-loop-pr")):
             conflict = target / last
             conflict.mkdir()
             (conflict / "SKILL.md").write_text("user-owned")
@@ -72,9 +72,23 @@ class Installation(unittest.TestCase):
             self.install(self.new, name, "--project", project, "--uninstall")
 
     def test_missing_runtime_resource_fails_check(self):
-        for name, file in zip(NAMES, ("communication/cards.py", "scripts/lib/BlindReport.pm",
-                                      "scripts/CRRound.pm")):
-            self.install(self.new, name)
-            (self.new / name / file).unlink()
-            self.install(self.new, name, "--check", ok=False)
-            self.install(self.new, name, "--uninstall")
+        for name, file in (
+            ("t3-workflow", "communication/cards.py"),
+            ("t3-workflow", "scripts/t3-insights.py"),
+            ("t3-workflow", "observability/insights.py"),
+            ("t3-workflow", "references/insights.md"),
+            ("t3-workflow", "references/model-calibration.md"),
+            ("t3-tri-plan", "scripts/lib/BlindReport.pm"),
+            ("t3-cr-loop", "scripts/CRRound.pm"),
+        ):
+            with self.subTest(plugin=name, file=file):
+                self.install(self.new, name)
+                resource = self.new / name / file
+                backup = resource.rename(self.home / resource.name)
+                try:
+                    self.assertIn(file, self.install(self.new, name, "--check", ok=False))
+                    self.install(self.new, name, "--uninstall")
+                    self.assertIn(file, self.install(self.new, name, ok=False))
+                    self.assertEqual(list((self.home / ".agents/skills").iterdir()), [])
+                finally:
+                    backup.rename(resource)

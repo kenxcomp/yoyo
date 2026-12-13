@@ -1,7 +1,7 @@
 {
   "name": "t3-workflow",
   "version": "1.8.0",
-  "description": "Choose models and reasoning effort by role in T3 Code’s built-in browser. The local panel supports English and Chinese. Save presets, coordinate branches, hand off designs, run Red/Blue TDD and clean up task worktrees.",
+  "description": "Choose models and reasoning effort by role in T3 Code’s built-in browser. The local panel supports English and Chinese. Save presets, coordinate branches, hand off designs, run Red/Blue TDD, clean up task worktrees and inspect workflow metrics.",
   "author": {
     "name": "kenxcomp",
     "url": "https://github.com/kenxcomp"
@@ -11,6 +11,7 @@
   "keywords": [
     "t3-code",
     "model-settings",
+    "insights",
     "web-ui",
     "presets",
     "branch-coordinator",
@@ -27,7 +28,7 @@
   "interface": {
     "displayName": "T3 Workflow",
     "shortDescription": "Pick models by role in a local web UI and coordinate T3 Code tasks from design to review.",
-    "longDescription": "Open t3-model-settings to assign models and reasoning effort across 14 roles. Preview presets and save choices for one task, a coordinator thread, a project or all projects. Use t3-handoff and t3-branch-coordinator to turn an approved design into tasks, t3-tdd-adversarial to separate implementation from testing, and t3-task-cleanup to remove task-owned resources. Optional t3-autonomous-mode makes decisions unattended and records them in an audit report.",
+    "longDescription": "Open t3-model-settings to assign models and reasoning effort across 14 roles. Preview presets and save choices for one task, a coordinator thread, a project or all projects. Use t3-handoff and t3-branch-coordinator to turn an approved design into tasks, t3-tdd-adversarial to separate implementation from testing, and t3-task-cleanup to remove task-owned resources. Optional t3-autonomous-mode makes decisions unattended and records them in an audit report. Use t3-insights to review local workflow metrics without changing settings.",
     "developerName": "kenxcomp",
     "category": "Developer Tools",
     "capabilities": [
@@ -38,6 +39,7 @@
     ],
     "defaultPrompt": [
       "Open t3-model-settings so I can choose models for this project.",
+      "Use t3-insights to summarize this project's workflow metrics for the past 30 days.",
       "Use t3-branch-coordinator to manage this release branch.",
       "Run t3-tdd-adversarial on the current activated task.",
       "Run t3-task-cleanup to wrap up this completed task.",

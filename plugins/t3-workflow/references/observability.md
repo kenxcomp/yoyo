@@ -66,6 +66,13 @@ Import only trusted per-run exports normalized to one JSON object per line, with
 {"event_id":"snapshot-2","stage":2,"role":"host","run":"R1","batch":"B1","attempt":1,"kind":"usage","direction":"in","model":"demo","provider":"mock","source":"actual","mode":"cumulative","cache_in_input":"yes","reasoning_in_output":"yes","counters":{"input":100,"cache_read":20,"output":30,"reasoning":8,"total":130}}
 ```
 
+For [cross-thread insights](insights.md), usage rows may also include normalized `effort`
+(none, minimal, low, medium, high, xhigh, max) and `problem` (routine, design, implementation,
+debugging, concurrency, testing, review). Only supply an effort that the provider actually used.
+Omit unsupported or unknown labels. These labels describe usage and never configure a model.
+Keep both labels consistent across snapshots of one run. Unlabelled historical runs remain
+in their own groups. Older readers may classify labelled rows as malformed.
+
 Import accepts only usage events with unique JSON keys. Use stable event IDs for re-imports and unique IDs for distinct snapshots. A changed attempt or role for the same run and usage event is a conflict. `delta` is for non-overlapping increments. `cumulative` needs one snapshot containing all maxima for that run. Mixed modes, conflicting batches or models within a run and incomparable snapshots are flagged. Missing counters are unknown (`null` or empty groups). Native totals are never reconstructed from cache, reasoning or partial counts. For `estimate`, supply a versioned tokenizer identifier. Estimates and actual usage stay separate. Coverage includes only observed run IDs, including imports. A missing start or gate leaves elapsed time unknown.
 
 Records under `~/.t3-workflow-observations/` persist until explicitly cleared. Project, coordinator, task, event, model, provider, run, batch and tokenizer identifiers are hashed. Files contain allowlisted labels, time and counts only. Neither prompt bodies nor paths, configuration, links or credentials are stored. Private directories and files use modes 0700 and 0600. Writers atomically publish one event and never wait for report or cleanup locks. A busy lock, unsafe directory or measurement error can lower coverage. Reports expose interrupted writes, malformed files, replayed event identities and conflicting counts. A conflict preserves the first observation. Clear only after writers for that task have finished.
