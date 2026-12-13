@@ -1,0 +1,31 @@
+#profiles { display: grid; gap: 12px; margin-top: 16px; min-width: 0 }
+#profiles section, #profiles > details {
+  background: var(--surface); padding: clamp(14px,2vw,22px); border: 1px solid var(--line);
+  border-radius: 16px; min-width: 0; overflow-wrap: anywhere;
+}
+#profiles h2 { font-size: 18px }
+#profiles summary { cursor: pointer; font-weight: 600; padding-block: 4px }
+#profiles summary + *, #profiles .profile-row + *, #profiles p + * { margin-top: 10px }
+#profiles .profile-row { display: flex; gap: 10px 14px; align-items: center; flex-wrap: wrap; min-width: 0 }
+#profiles button { white-space: normal; padding: 8px 12px; font-size: 14px }
+#profiles [aria-pressed=true] { color: var(--accent-ink); background: var(--accent-soft); border-color: var(--accent) }
+#profiles select {
+  border-radius: 10px; padding: 8px; background: var(--surface-2); border: 1px solid var(--line-strong);
+  max-width: 100%; min-width: 0;
+}
+#profiles label { display: inline-flex; align-items: center; gap: 6px; max-width: 100% }
+#profiles input[type=checkbox] { width: 18px; height: 18px; flex: none; min-height: auto; cursor: pointer }
+#profiles .choice {
+  border-top: 1px solid var(--line); padding-block: 10px; font-size: 14px; margin-top: 10px;
+}
+#profiles .ranking { padding: 8px 10px; background: var(--surface-2); border-radius: 10px; margin-top: 6px }
+#profiles .selected { color: var(--accent-ink); background: var(--accent-soft) }
+#profiles .ineligible { color: var(--muted); filter: grayscale(1) }
+#profiles .evidence { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-block: 4px; font-size: 13px }
+#profiles a { color: inherit; text-underline-offset: 2px }
+#profiles .notice { color: var(--amber); background: var(--amber-soft); border-radius: 8px; padding: 8px 12px }
+#profiles .access-list { max-height: 260px; overflow: auto }
+#profiles .access-list > div { justify-content: space-between; border-bottom: 1px solid var(--line); padding-block: 8px }
+#profiles .ineligible button:disabled {
+  text-align: start; color: var(--muted); border: 0; background: transparent; opacity: 1; padding: 0;
+}

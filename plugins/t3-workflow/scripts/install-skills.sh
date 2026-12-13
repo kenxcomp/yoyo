@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install-skills.sh — install or uninstall t3-workflow's six skills for T3 Code / Claude.
+# install-skills.sh — install or uninstall t3-workflow's skills for T3 Code / Claude.
 #
 # Usage:
 #   bash plugins/t3-workflow/scripts/install-skills.sh                  # symlink into ~/.agents/skills/
@@ -16,7 +16,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 PLUGIN_ROOT=$(cd "$HERE/.." && pwd -P)
 SKILLS_SRC="$PLUGIN_ROOT/skills"
-SKILLS="t3-branch-coordinator t3-tdd-adversarial t3-task-cleanup t3-autonomous-mode t3-handoff t3-model-settings"
+SKILLS="t3-branch-coordinator t3-tdd-adversarial t3-task-cleanup t3-autonomous-mode t3-handoff t3-model-settings t3-insights"
 
 die() { printf 'install-skills: %s\n' "$*" >&2; exit 2; }
 
@@ -69,23 +69,43 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ "$MODE" != uninstall ]; then
+  for f in scripts/{t3-flow.py,t3-insights.py,t3-policy.py,t3-quality.py,t3-recommend.py,t3-workflow-state.sh} scripts/{t3-autonomous-state,t3-handoff,t3-handoff-thread,t3-delegate-dispatch}.sh \
+           model-settings/{panel,settings,batches,bridge,profiles}.py \
+           model-settings/web/{index.html,app.js,elements.js,i18n.js,style.css,profile-copy.js,profiles.js,profiles.css} \
+           recommendations/{__init__,cache,evidence,panel}.py \
+           policy/{__init__,preferences,routing,dispatch,standard}.py \
+           communication/{__init__,contracts,delivery,state,cards,store,evidence}.py \
+           observability/{__init__,__main__,report,store,insights,quality,quality_report,retention}.py \
+           references/{communication,stage2,stage3,delivery,incident,insights,observability,model-calibration,policy,standard}.md \
+           references/recommend-example.json references/{command,event,risk,strategy,quality-event,disposition}.schema.json; do
+    [ -r "$PLUGIN_ROOT/$f" ] || die "missing workflow resource: $f"
+  done
+fi
+
 case "$MODE" in
   install)
+    # Keep plugins independently installable. Preflight the entire set before
+    # writing any link so a later conflict cannot leave a mixed installation.
+    for s in $SKILLS; do
+      src="$SKILLS_SRC/$s"
+      dst="$TARGET_DIR/$s"
+      [ -f "$src/SKILL.md" ] || die "missing source skill: $src"
+      if [ -L "$dst" ]; then
+        is_owned_symlink "$dst" "$src" || die "refusing to overwrite foreign symlink at $dst (expected $src)"
+      elif [ -e "$dst" ]; then
+        die "refusing to overwrite non-symlink at $dst — move or remove it first"
+      fi
+    done
     mkdir -p -- "$TARGET_DIR" || die "cannot create $TARGET_DIR"
     for s in $SKILLS; do
       src="$SKILLS_SRC/$s"
       dst="$TARGET_DIR/$s"
-      [ -d "$src" ] || die "missing source skill dir: $src"
-      if [ -L "$dst" ]; then
-        if ! is_owned_symlink "$dst" "$src"; then
-          existing=$(resolve_link_target "$dst" || printf '<unresolvable>')
-          die "refusing to overwrite foreign symlink at $dst -> $existing (expected $src)"
-        fi
+      if is_owned_symlink "$dst" "$src"; then
         printf 'UNCHANGED %s\n' "$dst"
         continue
-      elif [ -e "$dst" ]; then
-        die "refusing to overwrite non-symlink at $dst — move or remove it first"
       fi
+      [ ! -e "$dst" ] && [ ! -L "$dst" ] || die "destination changed: $dst"
       ln -s -- "$src" "$dst" || die "failed to symlink $dst -> $src"
       printf 'INSTALLED %s -> %s\n' "$dst" "$src"
     done
@@ -115,6 +135,11 @@ case "$MODE" in
       dst="$TARGET_DIR/$s"
       if [ ! -f "$dst/SKILL.md" ]; then
         printf 'MISSING %s/SKILL.md\n' "$dst"
+        ok=0
+        continue
+      fi
+      if ! is_owned_symlink "$dst" "$SKILLS_SRC/$s"; then
+        printf 'WRONG SOURCE %s (expected %s)\n' "$dst" "$SKILLS_SRC/$s"
         ok=0
         continue
       fi

@@ -20,6 +20,7 @@ TRI_DISPATCH="$PLUGIN_ROOT/scripts/t3-delegate-dispatch.sh"
 ```
 
 Before each new design, judging or review batch, refresh models per protocol §3. Resume prepared slots with their original assignments.
+For new blind batches use the parent-only `scripts/blind-role.pl` after claiming each slot. Keep line one intact. Give the judge no history and preserve the exact raw reply. See protocol §4 for v2 freeze, pending forks and legacy replay.
 
 ## Entry Arguments & Overrides
 

@@ -63,8 +63,15 @@ With [T3 Workflow](../t3-workflow/README.md#local-model-settings) installed, ope
 - **Safe native handoff**: once `t3-tri-plan` completes Phase 6 (`activated`) and `check-freshness` passes, native Trellis implementation/check/finish-work steps can consume `task.json`, `prd.md`, `design.md`, `implement.md`, `implement.jsonl`, `check.jsonl`, and `planning-state.json`.
 - **Unsafe native resume**: native `/trellis:dual-plan` and `/trellis:continue` freshness reroutes do not understand 3-candidate artifacts, `.tri-plan.lock`, `.pending.tx.json`, `active-run.json`, `review_baseline_sha256`, `design_revisions[]`, or `activation_uncertain`. Always use `/t3-tri-plan` to resume or re-plan a tri-plan task.
 
+## Anonymous role inputs and v2 receipts
+
+For new batches the parent uses [blind-role.pl](scripts/blind-role.pl) to build a task from a claimed slot. Judges provide their decisions, evidence and full design once. The [receipt protocol](references/blind-receipts.md) describes the deterministic report, exact raw evidence, pre-reveal freeze and legacy replay. No Workflow installation is required.
+
+新批次由父线程按已领取的角色生成匿名任务卡。评委独立核验证据，保留十二维判断、技术取舍和完整设计。脚本在揭示归属前生成报告并封存原始回执及摘要。旧批次沿用原协议，已锁定产物保持不变。共享工作区的盲审仍依赖只读约定和人工核验。
+
 ## Running Regression Tests
 
 ```bash
+python3 -B plugins/t3-tri-plan/scripts/test-blind-v2.py
 bash plugins/t3-tri-plan/scripts/test-t3-tri-plan.sh
 ```

@@ -2,18 +2,17 @@
 
 Read the relevant section of this file **ONLY** when:
 - **Section A**: task modifies UI / frontend visuals (Step 2a dual-model UI mockups).
-- **Section B**: drafting/sending Stage 1, Small Direct, Stage 2, or Stage 3 task cards (or standalone `/clear` fallback).
+- **Section B**: legacy or Small Direct cards (or standalone `/clear` fallback).
 - **Section C**: handling Case B (planning-only → later approval), on-demand wrap-up / `settle`, or authorized serialized `.trellis` pushes.
 
 ---
 
 ## Section A — Step 2a Dual-Model UI Design Gate (UI Modifications Only)
 
-> **External Pre-Approved Handoff Bypass (`UI_SIGN_OFF=completed`)**: when the incoming message is a `/t3-handoff` payload (or explicit user handoff) with **`UI_SIGN_OFF=completed`** and absolute path(s) to externally finalized UI design files (HTML/Markdown/images), **first read and verify those files exist and are readable** — if valid, summarize the key visual/interaction constraints, **skip Steps 1–3 below (do NOT launch dual-model designers)**, proceed directly to Step 2 risk routing & Step 3 task-card launch, and pass the verified absolute paths verbatim into B1 (`## 任务目标`) and B2 (`UI=`). If any referenced file is missing/unreadable or `UI_SIGN_OFF != completed`, fall through to Steps 1–4 normally.
+> **External Pre-Approved Handoff Bypass (`UI_SIGN_OFF=completed`)**: when the incoming message is a `/t3-handoff` payload (or explicit user handoff) with **`UI_SIGN_OFF=completed`** and absolute path(s) to externally finalized UI design files (HTML/Markdown/images), **first read and verify those files exist and are readable** — if valid, summarize the key visual/interaction constraints, **skip Steps 1–3 below (do NOT launch dual-model designers)**, proceed directly to Step 2 risk routing & Step 3 task-card launch, and pass the verified absolute paths and constraints in taskMeta.uiMockupRef/uiConstraints (legacy B1 and B2 UI fields). If any referenced file is missing/unreadable or `UI_SIGN_OFF != completed`, fall through to Steps 1–4 normally.
 
 1. Resolve one new `UI_A,UI_B` batch via the coordinator command. Use its two targets in order. Assign a unique `clientRequestId` per slot and launch 2 parallel read-only delegates via `delegate_task` (`role: "design"`, `isolation: "shared"`, `mode: "async"`; **omit `runtimeMode`** — NEVER pass `approval-required`; under ACP fallback ALWAYS invoke `bash "$WORKFLOW_DISPATCH" --provider ... --model ... --options-json ... --role design --isolation shared --mode async --client-request-id ... --task-file ...`):
-   - **Designer A**: use `targets[0]`, default `antigravity / gemini-4-neon` (`thought_level: "high"`).
-   - **Designer B**: use `targets[1]`, default `claudeAgent / claude-opus-5-5` (`effort: "high"`).
+   - Use `targets[0]` for Designer A and `targets[1]` for Designer B, including their resolved options.
    - Record each slot's `clientRequestId`, `taskId`, and verbatim `link`.
    - **Async recovery**: follow `next` (never poll); retry unconfirmed transport error with exact original `clientRequestId`; never re-launch a slot with a `taskId`; handle `hasPendingQuestion` via `t3_pending_request`, surface `pendingApproval` to user, cancel unneeded slots via `task_cancel`.
 2. Brief both with existing UI files/design system, requirements, and platform constraints; ask for a self-contained HTML visual mockup (≤2000px or cleanly split sections) + trade-off notes without editing source files.
@@ -22,7 +21,9 @@ Read the relevant section of this file **ONLY** when:
 
 ---
 
-## Section B — Task Card & Stage Handoff Templates
+## Section B — Standalone and legacy task cards
+
+For new local three-stage protocol tasks follow [communication.md](communication.md) instead of B1–B3. Keep the templates below for small-direct tasks, in-flight unbound tasks and workers without shared local state. Never combine legacy callbacks with protocol results.
 
 Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL_CONFIG>`, `<COORDINATOR_THREAD_ID>`.
 

@@ -2,7 +2,7 @@
 
 **Choose which models design, build, test and review your code.** Yoyo opens a local web UI inside T3 Code, next to your conversation. Set a default for each role, then change just the roles you need for one task.
 
-[简体中文](README_CN.md) · [Quick start](#quick-start) · [Workflow guide](#choose-a-workflow) · [Model settings](plugins/t3-workflow/README.md#local-model-settings)
+[简体中文](README_CN.md) · [First-time installation](#first-time-installation) · [Upgrade](#upgrade-an-existing-installation) · [Workflow guide](#choose-a-workflow) · [Model settings](plugins/t3-workflow/README.md#local-model-settings)
 
 ![Model settings for a checkout redesign. Task host and Designer B have unsaved changes. Handoff and Designer A inherit their settings.](docs/images/t3-model-settings-en.png)
 
@@ -10,7 +10,11 @@
 
 ## Quick start
 
-You need T3 Code with a provider that can run child tasks, Git, Bash, Perl and Python 3.9+. The panel uses the Python standard library.
+### First-time installation
+
+You need T3 Code with a provider that can run child tasks, Git, Bash, Perl and Python 3.9+. The panel and workflow scripts use the Python standard library.
+
+Open a terminal in the directory where you want to keep Yoyo. Run the following commands to install and verify all three plugins.
 
 ```bash
 (
@@ -24,11 +28,32 @@ You need T3 Code with a provider that can run child tasks, Git, Bash, Perl and P
 )
 ```
 
-The installers create symlinks for 10 skills in `~/.agents/skills/`, so keep the cloned directory in place. In T3 Code, select **Restart agent session**, then try this prompt in your project.
+Look for 11 `OK` lines, one per skill. The installers create symlinks in `~/.agents/skills/`, so keep the cloned directory in place. In T3 Code, select **Restart agent session**, then try this prompt in your project.
 
 > Open `/t3-model-settings` for this project.
 
 The panel opens in a new **Browser** tab in this thread. If T3 Code’s browser is unavailable, the skill opens the same local panel in your system browser. You can also ask for the system browser explicitly.
+
+Save your model choices, then start a task with `/t3-branch-coordinator`. Follow any first-run prompts from Tri-Plan or CR Loop to authorize providers.
+
+### Upgrade an existing installation
+
+Finish active tasks on their original protocol or keep their original checkout available. For an installation made with the scripts above, run the following from a clean `main` branch in the original Yoyo clone. Existing links follow the updated files. Reinstalling adds any missing links.
+
+```bash
+(
+  set -e
+  git pull --ff-only origin main
+  for plugin in t3-workflow t3-tri-plan t3-cr-loop; do
+    bash "plugins/$plugin/scripts/install-skills.sh"
+    bash "plugins/$plugin/scripts/install-skills.sh" --check
+  done
+)
+```
+
+If you also installed into `~/.claude/skills`, repeat both installer commands with `--target "$HOME/.claude/skills"`. For a project installation reuse the original `--project <repo>`. Then select **Restart agent session**.
+
+`WRONG SOURCE` means a link still points elsewhere. To move installations, run the original checkout’s installer with `--uninstall` for the affected plugin and target, then install and check from the new checkout. The scripts preserve other links, regular directories and preferences and presets in `~/.config/t3-workflow/model-settings.json`. Project settings follow the target project's Git common directory. A fresh clone of that project creates a new scope.
 
 ### Change models for one task
 
@@ -46,6 +71,8 @@ For a checkout redesign, you want two independent UI proposals. The example abov
 
 The panel listens on loopback and closes after 30 idle minutes. Preferences stay on your machine. Model calls still go to the providers you authorize in T3 Code. Reopen the panel after changing providers to refresh the model list.
 
+Read the [multi-agent architecture decision](docs/agent-architecture.md) for stage handoffs, recovery and blind review boundaries. Use [offline replay and optional local measurements](plugins/t3-workflow/references/observability.md) to check communication overhead.
+
 ## Choose a workflow
 
 The [Yoyo marketplace](.agents/plugins/marketplace.json) includes [T3 Workflow](plugins/t3-workflow), [T3 Tri-Plan](plugins/t3-tri-plan) and [T3 CR Loop](plugins/t3-cr-loop). Start with one skill or have the coordinator run the stages together.
@@ -56,10 +83,25 @@ The [Yoyo marketplace](.agents/plugins/marketplace.json) includes [T3 Workflow](
 | Coordinate a feature | [`/t3-branch-coordinator`](plugins/t3-workflow) | Define the target branch and acceptance criteria. Larger tasks move through planning, implementation and review in the same worktree. |
 | Test an implementation independently | [`/t3-tdd-adversarial`](plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md) | Blue writes the implementation and Red writes tests in separate worktrees. Verify that the tests fail before the fix and pass afterwards. |
 | Review a branch and fix findings | [`/t3-cr-loop`](plugins/t3-cr-loop) | Multiple models review the first diff. A single reviewer checks fixes and confirms the final result. The default command stops locally. |
+| Find communication overhead | [`/t3-insights`](plugins/t3-workflow/references/insights.md) | Inspect local measurements for a project and review suggestions without changing settings. |
 
 For a first run, try `/t3-cr-loop` on a branch with committed changes. Planning and review each have a first-run setup for models and provider access. Use `/t3-cr-loop-merge` for a local merge or `/t3-cr-loop-pr` to push and open or update a pull request.
 
 [**T3 Workflow**](plugins/t3-workflow) also includes `/t3-handoff` for approved designs, `/t3-task-cleanup` for task-owned resources and `/t3-autonomous-mode` for unattended work. Autonomous mode is off by default. When enabled, it can make high-risk decisions and merge eligible PRs into allowed branches.
+
+### Choose a workflow tier and model profile
+
+Existing routes and role selections remain in place after upgrading. In `/t3-model-settings`, set the [execution tier](plugins/t3-workflow/references/policy.md) separately from the model profile. **Standard** keeps a short plan, implementation, tests and independent review in one task thread. **Auto** compares a suggestion with the existing route and leaves execution unchanged. Direct, Deep and Critical are available explicitly subject to risk and authorization.
+
+- **Best Performance** ranks by role quality. **Best Value** compares cost per accepted result, including retries, subject to a quality threshold. Both select a cost-effective effort by problem type. Copy either to **Custom** to edit and save.
+- An unavailable leader stays visible in grey. The panel highlights the best usable subscribed candidate. Confirm access locally when the provider omits entitlement information. Catalogue presence alone cannot establish coverage. Coordinator and handoff recommendations are advisory.
+- To get started, ask the agent to “Use `/t3-model-settings` to research models and reasoning effort online and preview the results.” The host agent follows the [calibration procedure](plugins/t3-workflow/references/model-calibration.md). Gaps remain visible. Checks on open and following new versions are opt-in. Refresh evidence after seven days or a catalogue change. Activation requires authorization.
+
+### Inspect a project’s workflow
+
+Collection defaults to off. Before starting a task, enable local metrics under Global in the panel or set `T3_WORKFLOW_METRICS=1` wherever the coordinator and workers run `t3-flow.py`. This records handoffs locally. Direct tasks may leave no records, and earlier runs cannot be recovered. Diagnostics have no minimum sample size. Actual token counts require a [provider usage import](plugins/t3-workflow/references/observability.md#optional-local-collection).
+
+Under the same local account, try `/t3-insights project --repo /path/to/project --days 30`. Replace `project` with `optimize` to investigate retries and failures or `models` to inspect imported usage by model. Use `quality` for unique discoveries, rework, feedback and shadow comparisons. In a fresh Yoyo thread point `--repo` at the project where tasks actually ran. Check one delivery for coverage, look for patterns after 5–10 comparable tasks and consider a pilot after 20–30 per alternative. These [sample guidelines](plugins/t3-workflow/references/insights.md) provide no statistical guarantee. Use `/t3-insights overview` only when you want all projects included.
 
 ## Earlier plugins
 

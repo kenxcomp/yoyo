@@ -1,0 +1,273 @@
+"""Scoped recommendations are snapshots. Only explicitly followed roles may track newer evidence."""
+import os
+from pathlib import Path
+import sys
+
+from settings import DEFAULTS, SCOPES, Conflict, SettingsError, digest, normalize, read
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+# The legacy handoff helper has no live capabilities. Coordinator model changes
+# belong to T3 itself. Neither is ever silently applied by a recommendation.
+ASSIGNABLE = DEFAULTS.keys() - {"HANDOFF"}
+NATIVE = {"t3-tri-plan": {"DESIGNERS", "JUDGE", "PLAN_COUNCIL", "PLAN_REVIEWER"},
+          "t3-cr-loop": {"CR_REVIEWER", "CR_COUNCIL"}}
+
+
+def identity(spec):
+    return digest([spec[k] for k in ("provider", "model", "version", "effortKey", "efforts")])
+
+
+def checked_catalog(models, data, roles=ASSIGNABLE):
+    """Only a user confirmation can fill an unknown. It never overrides a denial."""
+    allowed = {}
+    for plugin, owned in NATIVE.items():
+        if not owned.intersection(roles):
+            continue
+        var = plugin.upper().replace("-", "_") + "_CONFIG"
+        file = Path(os.getenv(var) or Path.home() / ".config" / plugin / "config.json")
+        providers = read(file, {}).get("authorizedProviders", [])
+        allowed.update({role: providers if isinstance(providers, list) else [] for role in owned})
+    result = {}
+    confirmed = set(data.get("confirmed", []))
+    for key, spec in models.items():
+        denied = [role for role, providers in allowed.items() if key[0] not in providers]
+        verified = spec.get("access") == "unknown" and identity(spec) in confirmed
+        result[key] = dict(spec, unauthorizedRoles=denied, confirmed=verified)
+        if verified:
+            result[key]["access"] = "subscribed"
+    return result
+
+
+def ranking(models, version=None, problem="routine"):
+    if not (ROOT / "recommendations/panel.py").is_file():
+        return dict(status="missing", version="", versions=[], roles={}, problems=[], problem=problem)
+    from recommendations.panel import preview
+    result = preview(models, version=version, problem=problem)
+    result["comparison"] = digest(result)
+    return result
+
+
+def refresh_status(result, data):
+    status = result["status"]
+    due = status != "ok"
+    enabled = data.get("autoCheck") is True
+    return dict(autoCheck=enabled, due=enabled and due, status=status)
+
+
+def active(data, keys):
+    return {scope: data.get("profiles", {}).get(key, {}) for scope, key in
+            {"global": "global", **keys}.items() if key}
+
+
+def preferences(keys):
+    if not (ROOT / "policy/preferences.py").is_file():
+        return None
+    from policy.preferences import read_preferences
+    return read_preferences(keys)
+
+
+def set_preferences(keys, request):
+    from policy.preferences import save_preferences
+    if request["metrics"] is not None and request["scope"] != "global":
+        raise SettingsError("请在全局范围修改统计。", "Change metrics under Global.")
+    try:
+        return save_preferences(keys, revision=request["policyRevision"], scope=request["scope"],
+                                tier=request["tier"], shadow=request["shadow"], metrics=request["metrics"])
+    except ValueError as exc:
+        if preferences(keys)["revision"] != request["policyRevision"]:
+            raise Conflict("策略已更改，请刷新。", "Strategy changed. Reload and retry.") from exc
+        raise
+
+
+def assigned(result, mode):
+    if mode not in ("best", "value") or result["status"] != "ok":
+        return {}
+    return {role: entry[mode]["selection"] for role, entry in result["roles"].items()
+            if role in ASSIGNABLE and entry[mode]["selection"]}
+
+
+def routes(value, models):
+    return [identity(models[item["provider"], item["model"]])
+            for item in (value if isinstance(value, list) else [value])]
+
+
+def verified(role, value, models):
+    for item in value if isinstance(value, list) else [value]:
+        spec = models.get((item["provider"], item["model"]))
+        if (not spec or spec["access"] != "subscribed" or role in spec["unauthorizedRoles"]
+                or role not in spec.get("roles", ASSIGNABLE) or item["effortKey"] != spec["effortKey"]
+                or item["effort"] not in (spec["efforts"] or [""])):
+            return False
+    return True
+
+
+def resolve(settings, data, layers, wanted=None, *, display=False):
+    """Resolve only winning assignments so a blocked parent cannot suppress a pin."""
+    profiles = active(data, settings.keys)
+    errors, sources, updates = {}, {}, {}
+    pending = set(ASSIGNABLE if wanted is None else wanted)
+    models = None
+    cache = {}
+    active_version = None
+    for scope in reversed(SCOPES):
+        current = layers[scope]
+        profile = profiles.get(scope) or {}
+        selected = set(profile.get("roles", [])) & current.keys() & pending
+        if not display:
+            pending.difference_update(current)
+        if not selected:
+            continue
+        if settings.models is None:
+            raise SettingsError("推荐方案需要实时模型目录。", "Recommended profiles require a live catalogue.")
+        if models is None:
+            models = checked_catalog(settings.models, data, ASSIGNABLE if wanted is None else wanted)
+        tracking = selected.intersection(profile["tracking"]) if profile["follow"] else set()
+        if tracking:
+            problem = profile["problem"]
+            if problem not in cache:
+                cache[problem] = ranking(models, version=active_version, problem=problem)
+                active_version = cache[problem]["version"]
+            latest = cache[problem]
+            choices = assigned(latest, profile["mode"])
+            current = layers[scope] = current.copy()
+        for role in selected:
+            version = profile["history"][role]
+            expected = profile["routes"][role]
+            blocked = False
+            if role in tracking:
+                # Never silently revert to the initial profile on stale evidence.
+                # Only a new version may change a verified choice, once per role.
+                if latest["status"] != "ok" or role not in choices:
+                    blocked = True
+                elif latest["version"] != version:
+                    version = latest["version"]
+                    current[role] = choices[role]
+                    expected = routes(current[role], models)
+                    updates.setdefault(scope, {})[role] = current[role]
+            if blocked or not verified(role, current[role], models) or routes(current[role], models) != expected:
+                errors.setdefault(scope, []).append(role)
+            sources.setdefault(scope, {})[role] = version
+    if errors and not display:
+        names = ", ".join(sorted(role for items in errors.values() for role in items))
+        raise SettingsError(f"{names} 的推荐不可用，请检查证据、订阅和授权或选择自定义方案。",
+                            f"{names} unavailable. Check evidence, plan access and authorization or choose Custom.")
+    return dict(profiles=profiles, blocked=errors, versions=sources, updates=updates)
+
+
+def freeze_updates(settings, data, info):
+    """Called under the model-settings lock only for new dispatches."""
+    profiles = active(data, settings.keys)
+    layers = settings.layers(data)
+    for scope, changes in info["updates"].items():
+        for role, value in changes.items():
+            layers[scope][role] = value
+            profiles[scope]["history"][role] = info["versions"][scope][role]
+            profiles[scope]["routes"][role] = routes(value, settings.models)
+
+
+def panel_state(settings, data, layers):
+    result = resolve(settings, data, layers, display=True)
+    models = checked_catalog(settings.models, data)
+    current = ranking(models)
+    result.update(recommendation=current, refresh=refresh_status(current, data),
+                  confirmed=[identity(spec) in data.get("confirmed", []) for spec in settings.models.values()],
+                  rollback=[s for s, key in {"global": "global", **settings.keys}.items()
+                            if key and key in data.get("previous", {})],
+                  policy=preferences(settings.keys))
+    return result
+
+
+def modify(settings, data, request):
+    action = request["action"]
+    if action == "autoCheck":
+        if not isinstance(request["enabled"], bool):
+            raise ValueError("Invalid automatic check preference")
+        data["autoCheck"] = request["enabled"]
+        return
+    if action == "confirm":
+        spec = settings.models[request["provider"], request["model"]]
+        # A fresh catalogue may know the status now. Still allow revocation
+        # so that an old manual confirmation cannot resurface later.
+        if (not isinstance(request["subscribed"], bool)
+                or (request["subscribed"] and spec["access"] != "unknown")):
+            raise SettingsError("只能确认未知的订阅状态。", "Only unknown access can be confirmed.")
+        confirmations = set(data.get("confirmed", []))
+        if request["subscribed"]:
+            confirmations.add(identity(spec))
+        else:
+            confirmations.discard(identity(spec))
+        data["confirmed"] = sorted(confirmations)
+        return
+
+    scope = request["scope"]
+    key = "global" if scope == "global" else settings.keys.get(scope)
+    if not key:
+        raise SettingsError("此范围不可用。", "This scope is unavailable.")
+    layers = settings.layers(data)
+    old = active(data, settings.keys).get(scope)
+    if old:
+        prior = resolve(settings, data, layers, display=True)
+        old = dict(old, follow=False, tracking=[], history=prior["versions"].get(scope, {}))
+        old["routes"] = {role: routes(layers[scope][role], settings.models)
+                         if role not in prior["blocked"].get(scope, []) else old["routes"][role]
+                         for role in old["roles"]}
+    profile = None
+    if action == "profile":
+        checked = checked_catalog(settings.models, data)
+        result = ranking(checked, request["version"], request["problem"])
+        if not request.get("comparison") or request["comparison"] != result.get("comparison"):
+            raise Conflict("推荐证据已更新，请刷新。", "Evidence changed. Reload the preview.")
+        mode, follow = request["mode"], request["follow"]
+        choices = assigned(result, mode)
+        if (not choices or not isinstance(follow, bool) or
+                any(not verified(role, value, checked) for role, value in choices.items())):
+            raise SettingsError("没有可应用的推荐，请核对订阅与证据。", "Check subscription and evidence.")
+        if follow and ranking(checked)["version"] != result["version"]:
+            raise Conflict("只能从当前推荐版本开始跟随。", "Follow updates from the current version only.")
+        roles = {**layers[scope], **normalize(choices, settings.models)}
+        # A partial recommendation must never turn previously protected
+        # assignments into unguarded custom overrides.
+        history = dict(old["history"]) if old else {}
+        identities = dict(old["routes"]) if old else {}
+        for role, value in choices.items():
+            history[role] = result["version"]
+            identities[role] = routes(value, checked)
+        profile = dict(mode=mode, problem=result["problem"], follow=follow,
+                       roles=sorted(history), tracking=sorted(choices) if follow else [],
+                       history=history, routes=identities)
+    elif action == "rollback":
+        previous = data["previous"][key]
+        roles = normalize(previous["roles"], settings.models)
+        profile = previous["profile"]
+    else:
+        roles = normalize(request["roles"], settings.models)
+        # The editor posts an entire layer even when only one role changed.
+        # Keep unavailable, untouched assignments protected until the user
+        # removes or replaces them. Never convert them to manual routes.
+        if old:
+            blocked = prior["blocked"].get(scope, [])
+            retained = [role for role in blocked if roles.get(role) == layers[scope][role]]
+            if retained:
+                names = ", ".join(sorted(retained))
+                raise SettingsError(f"请先恢复订阅、更新证据、重选或移除 {names}。",
+                                    f"Restore access, refresh evidence, replace or remove {names} first.")
+    # Freeze the actual previous choices, including followed versions. Undo
+    # must restore those choices even if newer evidence has since arrived.
+    previous = data.setdefault("previous", {})
+    if not roles and not profile and action == "save":
+        previous.pop(key, None)
+    else:
+        previous[key] = dict(roles=layers[scope], profile=old)
+    if profile:
+        data.setdefault("profiles", {})[key] = profile
+    else:
+        data.get("profiles", {}).pop(key, None)
+    if scope == "global":
+        data["global"] = roles
+    elif roles:
+        data[scope + "s"][key] = roles
+    else:
+        data[scope + "s"].pop(key, None)

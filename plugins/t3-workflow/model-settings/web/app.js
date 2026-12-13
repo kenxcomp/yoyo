@@ -1,3 +1,4 @@
+import {consume, pendingPolicy, renderProfiles, resetProfile, supportsRole} from './profiles.js';
 import {element, field, hue, icon} from './elements.js';
 import {localizeDocument, panelLanguage} from './i18n.js';
 
@@ -68,12 +69,13 @@ async function request(body) {
       const detail = language === document.documentElement.lang && data.error;
       throw new Error(detail || (conflict ? text.conflict : text.tryAgain));
     }
+    if (body && consume(data, body.action, state, notify)) return profilePanel();
     state = data;
     $('#loading').hidden = true;
     $('#editor').hidden = false;
     $('#commit').hidden = false;
     $('#catalog').textContent = text.catalog(state.models.length);
-    if (!body || body.action === 'save') {
+    if (!body || !['delete','preset'].includes(body.action)) {
       selectScope(scope || state.scope || 'global');
       if (body) notify(text.saved(scopes[scope]));
     } else {
@@ -144,6 +146,7 @@ function renderScopes() {
 }
 
 function selectScope(key) {
+  resetProfile();
   scope = key;
   draft = {...state.layers[key]};
   preview = '';
@@ -158,6 +161,19 @@ function renderEditor() {
   $('#contextPath').textContent = scope === 'global' ? text.allProjects : state[scope];
   renderPresets();
   renderGroups();
+  profilePanel();
+}
+
+function profilePanel() {
+  renderProfiles({state, scope, roles, request, discard, current:id => resolve(id).value,
+    copy(choices) {
+      draft = {...draft, ...choices};
+      preview = '';
+      resetProfile(true);
+      renderEditor();
+      $('#groups').scrollIntoView({block:'start'});
+    }
+  });
 }
 
 function renderPresets() {
@@ -217,7 +233,7 @@ function renderSlot(meta, values, index, box) {
       model.append(group);
     }
     const option = new Option(candidate.label || candidate.model, i);
-    option.disabled = values.some((other, j) => index !== j && match(other, candidate));
+    option.disabled = !supportsRole(candidate, id) || values.some((other, j) => index !== j && match(other, candidate));
     groups.get(candidate.provider).append(option);
   });
   const current = state.models.findIndex(candidate => match(candidate, slot));
@@ -236,7 +252,7 @@ function renderSlot(meta, values, index, box) {
   if (invalidEffort) effort.add(new Option((slot?.effort || text.choose) + ' ⚠', slot?.effort || ''));
   effort.value = slot?.effort || '';
   effort.disabled = !spec || (!choices.length && !invalidEffort);
-  const issue = !spec ? text.noModel : duplicate ? text.duplicate : invalidEffort ? text.noEffort : '';
+  const issue = !supportsRole(spec, id) ? text.noModel : duplicate ? text.duplicate : invalidEffort ? text.noEffort : '';
   const modelField = field(slot?.provider || text.unset, model, 'model-field');
   modelField.tag.classList.add('provider');
   modelField.box.style.setProperty('--hue', hue(slot?.provider));
@@ -283,6 +299,7 @@ function change(meta, values, focus) {
   else delete draft[id];
   document.getElementById(id).replaceWith(renderRole(meta));
   updateSummary();
+  profilePanel();
   document.getElementById(focus)?.focus({preventScroll:true});
 }
 
@@ -314,7 +331,7 @@ function renderRole(meta) {
   const box = element('div', 'slots');
   values.forEach((_, index) => renderSlot(meta, values, index, box));
   if (max === 8 && values.length < max) {
-    const next = state.models.find(m => !values.some(item => match(m, item)));
+    const next = state.models.find(m => supportsRole(m, id) && !values.some(item => match(m, item)));
     const add = element('button', 'add');
     add.append(icon('plus'), element('span', '', next ? text.add : text.noMore));
     add.disabled = !next;
@@ -365,7 +382,7 @@ function markStage() {
 }
 
 function discard() {
-  return !dirty() || confirm(text.discardPrompt);
+  return !(dirty() || pendingPolicy()) || confirm(text.discardPrompt);
 }
 
 function renderNavigation() {
@@ -402,14 +419,16 @@ $('.skip').onclick = () => {
 $('#delete').replaceChildren(icon('trash'));
 $('#reload').replaceChildren(icon('reload'));
 $('#reload').onclick = () => { if (discard()) request(); };
-$('#reset').onclick = () => selectScope(scope);
-$('#save').onclick = () => request({action:'save', scope, roles:draft});
+$('#reset').onclick = () => { if (!pendingPolicy() || discard()) selectScope(scope); };
+$('#save').onclick = () => { if (!pendingPolicy() || discard()) request({action:'save', scope, roles:draft}); };
 $('#presets').onchange = event => {
   if (!discard()) return renderPresets();
+  resetProfile();
   preview = event.target.value;
   draft = {...(preview ? state.presets[preview] : state.layers[scope])};
   renderPresets();
   renderGroups();
+  profilePanel();
 };
 $('#delete').onclick = () => {
   if (preview && confirm(text.deletePrompt(preview))) {
@@ -431,7 +450,7 @@ $('dialog').onclose = () => {
 window.addEventListener('scroll', markStage, {passive:true});
 window.addEventListener('resize', markStage, {passive:true});
 window.addEventListener('beforeunload', event => {
-  if (dirty()) { event.preventDefault(); event.returnValue = true; }
+  if (dirty() || pendingPolicy()) { event.preventDefault(); event.returnValue = true; }
 });
 
 function localize() {

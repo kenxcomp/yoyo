@@ -2,9 +2,11 @@
 
 ## Repository map
 
-- [T3 Workflow](plugins/t3-workflow/README.md) owns the model settings panel, branch coordination, design handoff, Red/Blue TDD, autonomous mode and task cleanup.
+- [T3 Workflow](plugins/t3-workflow/README.md) owns the model settings panel, branch coordination, design handoff, Red/Blue TDD, autonomous mode, task cleanup and [read-only workflow reports](plugins/t3-workflow/references/insights.md).
 - [T3 Tri-Plan](plugins/t3-tri-plan/README.md) owns independent proposals, blind judging, design review and Trellis activation.
 - [T3 CR Loop](plugins/t3-cr-loop/README.md) owns review rounds and the local stop, local merge and PR workflows.
+
+See [ADR 001](docs/agent-architecture.md) for stage authority, evidence and recovery, and [ADR 002](docs/execution-policy.md) for strategy, recommendations and shadow evaluation.
 
 ## Plugin layout
 
@@ -18,11 +20,19 @@ Run the relevant suites from the repository root.
 
 ```bash
 python3 -B -m unittest discover -s plugins/t3-workflow/model-settings
+python3 -B -m unittest discover -s plugins/t3-workflow/recommendations
+node --test plugins/t3-workflow/model-settings/test_i18n.mjs
+python3 -B plugins/t3-workflow/benchmarks/replay.py verify-baseline
 bash plugins/t3-workflow/scripts/test-t3-workflow-state.sh
 bash plugins/t3-workflow/scripts/test-t3-autonomous-state.sh
 bash plugins/t3-workflow/scripts/test-t3-handoff.sh
 bash plugins/t3-tri-plan/scripts/test-t3-tri-plan.sh
 bash plugins/t3-cr-loop/scripts/test-t3-cr-state.sh
+python3 -B -m unittest discover -s plugins/t3-workflow/tests
+python3 -B -m unittest discover -s plugins/t3-workflow/observability
+python3 -B -m unittest discover -s plugins/t3-workflow/benchmarks
+python3 -B plugins/t3-tri-plan/scripts/test-blind-v2.py
+bash plugins/t3-cr-loop/scripts/test-t3-cr-context.sh
 ```
 
 To test installation without changing active skills, pass `--target` with a temporary directory to the installer, then use the same target with `--check` and `--uninstall`.

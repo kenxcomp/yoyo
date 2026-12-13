@@ -19,6 +19,9 @@ from settings import SCOPES, WORKFLOW, Conflict, SettingsError, catalog, normali
 WEB = Path(__file__).resolve().parent / "web"
 STATIC = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"),
           "/app.js": ("app.js", "text/javascript"), "/i18n.js": ("i18n.js", "text/javascript"),
+          "/profiles.js": ("profiles.js", "text/javascript"),
+          "/profiles.css": ("profiles.css", "text/css"),
+          "/profile-copy.js": ("profile-copy.js", "text/javascript"),
           "/elements.js": ("elements.js", "text/javascript")}
 
 
@@ -163,6 +166,8 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("open-external", help="Open an existing T3 panel from its private launch JSON on stdin")
+    refresh = commands.add_parser("refresh-status", help="Check whether to request fresh evidence")
+    refresh.add_argument("--capabilities", required=True)
     for name in ("open", "serve", "resolve", "batch", "config-show", "handoff"):
         cmd = commands.add_parser(name)
         cmd.add_argument("--repo", default=os.getcwd())
@@ -197,6 +202,13 @@ def parse_args():
 
 def main():
     args = parse_args()
+    if args.command == "refresh-status":
+        import profiles
+        from settings import Settings
+        data = Settings(Path.cwd(), scope="global").load()
+        result = profiles.ranking(catalog(load_caps(args.capabilities)))
+        print(json.dumps(profiles.refresh_status(result, data)))
+        return
     if args.command == "open-external":
         payload = json.load(sys.stdin)
         open_external(panel_url(payload.get("url") if isinstance(payload, dict) else None))
@@ -220,8 +232,8 @@ def main():
             option = role["effortKey"] + "=" + role["effort"] if role["effort"] else ""
             print(role["provider"], role["model"], option, sep="\t")
     elif args.command == "resolve":
-        roles = {**WORKFLOW, **settings.overrides(), **pins}
-        models = catalog(load_caps(args.capabilities)) if args.capabilities else None
+        models = settings.models = catalog(load_caps(args.capabilities)) if args.capabilities else None
+        roles = {**WORKFLOW, **settings.overrides(pins=pins), **pins}
         print(json.dumps(normalize(roles, models), ensure_ascii=False))
     elif args.command == "batch":
         print(json.dumps(batches.batch(args, settings, pins), ensure_ascii=False))

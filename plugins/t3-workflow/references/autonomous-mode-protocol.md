@@ -66,7 +66,7 @@ Bind the returned ID immediately via `bash "$AUTO_STATE" bind-schedule --session
 2. Inspect unsettled threads (`t3_thread_list(settled: false)` + `t3_thread_read`) and linked open PRs (`list_thread_pull_requests` + `pull_request_read(include: ["checks","threads","comments"])`):
    - Recover completed task cards that forgot to report back.
    - Unblock ALL pending decision gates (`t3_pending_request`, CR `4r`/`4c`/`4h`/`5a`/`downgrade-p1`, plan forks, UI/UX choices, stage handoffs) WITHOUT stopping for risk: run `evaluate-risk`, execute the most appropriate recommended option, and log `record-decision` with **all `availableOptions[]`**, `recommendedChoice`, `rationale`, and `evidence`.
-   - Advance verified `READY=1` Stage 1->2 / 2->3 handoffs and merge verified whitelisted Codex-clean + CI-green PRs with exact `expectedHeadSha` (if `defer-retry`, wait; if CI/Codex failed, route fix). Only use `queue-pending` for physically unresolvable external blockers (`external-blocker-requires-human`).
+   - For bound protocol tasks consume the original run via [communication.md](communication.md) first. Only a fresh ready result or a reconciled pending handoff can advance. Preserve all autonomous decision and disclosure gates. Advance verified `READY=1` Stage 1->2 / 2->3 handoffs and merge verified whitelisted Codex-clean + CI-green PRs with exact `expectedHeadSha` (if `defer-retry`, wait; if CI/Codex failed, route fix). Only use `queue-pending` for physically unresolvable external blockers (`external-blocker-requires-human`).
 3. Log heartbeat: `bash "<AUTO_STATE>" record-patrol --session "<SESSION_ID>" --file <patrol.json>`.
 ```
 

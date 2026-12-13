@@ -1,0 +1,31 @@
+"""Render registered evidence without interpreting arbitrary test output as a pass."""
+import json
+from .contracts import require
+
+
+def index(head, state):
+    cal = state["planCalibration"]
+    cr = state["crState"]
+    meta = state["taskMeta"]
+    result = dict(head=head, stage=state["stage"], plan=meta["taskDir"] or meta["planDocRef"],
+                  planCommit=meta["planCommitSha"], required=meta["completionEvidence"],
+                  calibration=cal["status"], recordedTests=cal["verifiedTests"],
+                  expectedIds=cal["expectedTestIds"] or meta["expectedTestIds"],
+                  redToGreen=cal["redToGreenEvidence"], delivery=cr,
+                  retained={k: len(v) for k, v in state["ownership"].items()})
+    for name, sha in (("calibrationHead", cal["implementedSha"]),
+                      ("reviewHead", cr["lastReviewedHead"]), ("verificationHead", cr["verifiedSha"])):
+        result[name] = "unrecorded" if not sha else ("current" if sha == head else "stale")
+    return result
+
+
+def render(result):
+    lines = ["# Workflow evidence", ""]
+    for key, value in result.items():
+        require(key.isidentifier(), "bad evidence key")
+        # Indented code keeps untrusted test descriptions out of Markdown links/HTML.
+        lines.extend(["## " + key, ""])
+        body = json.dumps(value, ensure_ascii=False, indent=2)
+        lines.extend("    " + s for s in body.splitlines())
+        lines.append("")
+    return "\n".join(lines)

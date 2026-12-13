@@ -1,0 +1,8 @@
+Stage 3 only. Locate t3-workflow from the installed coordinator's real SKILL.md. For each model batch export
+T3_MODEL_WORKFLOW to the absolute STATE_FILE from scripts/t3-workflow-state.sh path. Read the locked plan and delivery.md here.
+Recheck HEAD, authorization and clean tree, then patch stage3-cr-pr. Run /t3-cr-loop with EXPLICIT_BASE=baseRef
+and supplied CR_LOOP_TIER. Preserve panel batch routing and delegate_task only. Use registered build roots
+and repo runner. HOST handles small fixes. Route P0/P1 core or step-back fixes via serial BLUE per
+/t3-tdd-adversarial with dispatch registration, terminal state and scope checks. Focused tests between
+rounds, full Step 8 once on convergence. After any rebase follow tdd-recovery-and-edge-cases.md E1–E2
+for SHA remapping, replay and renewed review. Escalate unresolved 4c/4r before proceeding.

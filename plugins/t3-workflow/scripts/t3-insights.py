@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Summarize local Yoyo observations without reading conversations or changing settings."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from communication.state import project_key
+from observability.insights import report
+from observability.store import ROLES, collection_enabled
+
+
+def markdown(result):
+    # Only report data, never CLI arguments, paths or raw events.
+    quality = result["quality"]
+    coverage, shadow = quality["coverage"], quality["shadow"]
+    def omitted(key):
+        return shadow[key] if shadow["with_omitted_reports"] else "unknown"
+
+    lines = [f"# Yoyo {result['mode']} · {result['days']} days", "",
+             f"Scope `{result['scope']}` · Tasks observed {coverage['tasks']} · "
+             f"Successful final gates {result['counts']['delivered']} · "
+             f"Tasks with quality evidence {coverage['with_quality']} · "
+             f"Tasks with feedback {coverage['with_feedback']}", "",
+             f"Policy comparisons {shadow['compared']} · "
+             f"Missing omission lists {shadow['unknown_omissions']} · "
+             f"Unmatched reviewer lists {shadow['unmatched_reports']} · "
+             f"Incomplete tasks excluded {coverage['incomplete_policy_tasks']}", "",
+             f"Tasks with omitted reviewer reports {shadow['with_omitted_reports']} · "
+             f"Partial {shadow['partial_omitted_reports']} · "
+             f"No omitted reviewer reports {shadow['without_omitted_reports']}", "",
+             "Confirmed P0/P1 classes reported exclusively by reviewers the proposed policy would omit", "",
+             f"- Single reporter {omitted('omitted_unique_p0_p1')}",
+             f"- Multiple reporters {omitted('omitted_shared_p0_p1')}", "",
+             "Missing feedback and missing reviewer evidence are unknown. "
+             "Shadow comparisons cannot establish delivery safety.", ""]
+    rows = [{"kind": kind, "outcome": label, "events": count}
+            for kind in ("test", "rework", "feedback") for label, count in sorted(quality[kind].items())]
+    for title, group in (("Observed outcomes", {"groups": rows}),
+                         ("Reviewer contributions", quality["reviewers"]),
+                         ("Policy comparisons", shadow["comparisons"]),
+                         ("Reviewers omitted in shadow", shadow["omitted_reviewers"]),
+                         ("Usage", result.get("usage"))):
+        if not group or not group["groups"]:
+            continue
+        columns = list(dict.fromkeys(k for row in group["groups"] for k in row))
+        lines.extend(["## " + title, "", "| " + " | ".join(columns) + " |", "| --- " * len(columns) + "|"])
+        for row in group["groups"]:
+            values = (json.dumps(row.get(k), sort_keys=True) if isinstance(row.get(k), dict)
+                      else "unknown" if row.get(k, "") is None else str(row.get(k, "")) for k in columns)
+            lines.append("| " + " | ".join(values) + " |")
+        lines.append("")
+    lines.extend(["## Report data", "", "```json", json.dumps(result, sort_keys=True, indent=2), "```"])
+    return "\n".join(lines)
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    modes = cli.add_subparsers(dest="mode", required=True)
+    for mode in ("project", "overview", "optimize", "models", "quality"):
+        command = modes.add_parser(mode)
+        command.add_argument("--days", type=int, default=30, help="task starts in trailing days (default 30)")
+        command.add_argument("--format", choices=("json", "markdown"), default="json")
+        command.add_argument("--export", type=Path, help="write a new private report instead of stdout")
+        if mode != "overview":
+            command.add_argument("--repo", type=Path, required=True, help="target project checkout")
+        if mode == "models":
+            command.add_argument("--role", choices=sorted(ROLES))
+            command.add_argument("--model", help="exact local model ID to match by hash")
+    args = cli.parse_args()
+    if args.days < 1:
+        cli.error("--days must be positive")
+    project = None if args.mode == "overview" else project_key(args.repo.expanduser().resolve(strict=True))
+    result = report(project, args.mode, args.days, role=getattr(args, "role", None),
+                    model=getattr(args, "model", None))
+    result["collection_in_this_process"] = collection_enabled()
+    content = (markdown(result) if args.format == "markdown" else
+               json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    if args.export:
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
+        with os.fdopen(os.open(args.export.expanduser(), flags, 0o600), "w", encoding="utf-8") as out:
+            print(content, file=out)
+    else:
+        print(content)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        sys.exit("t3-insights: cannot inspect project or private observation store (" +
+                 type(exc).__name__ + ")")

@@ -2,7 +2,9 @@
 
 Authoritative hot-path review loop shared by `t3-cr-loop`, `t3-cr-loop-merge`, and `t3-cr-loop-pr`. Each skill owns only Step 1 (preflight), mode-specific Step 8 actions, and command-specific report lines.
 
-> **On-demand cold-path reference**: read `<PLUGIN_ROOT>/references/edge-cases.md` **ONLY** when triggered by: first-run onboarding (`CONFIGURED=0` / `reconfigure` / `NEEDS_PROVIDER_AUTH=1`), async crash/retry/partial failure (`3c`), multi-model council merge (`3d`), rule edits (`4h` `needs-human`), low-ROI P2 known-risk gate (`4r` `RISK_ACCEPTABLE=1`), circuit-breaker stop (`4c` `STOP_REQUIRED=1` / `PURPOSE=stop`), UX interaction edits (`5a`), or non-converged handoff (`9a`).
+> **On-demand cold-path reference**: read `<PLUGIN_ROOT>/references/edge-cases.md` **ONLY** when triggered by: first-run onboarding (`CONFIGURED=0` / `reconfigure` / `NEEDS_PROVIDER_AUTH=1`), review reference or report failures, async crash/retry/partial failure (`3c`), multi-model council merge (`3d`), rule edits (`4h` `needs-human`), low-ROI P2 known-risk gate (`4r` `RISK_ACCEPTABLE=1`), circuit-breaker stop (`4c` `STOP_REQUIRED=1` / `PURPOSE=stop`), UX interaction edits (`5a`), or non-converged handoff (`9a`).
+
+For a bound Yoyo workflow with local metrics enabled, the host records [quality events](../../t3-workflow/references/observability.md#quality-events) after adjudication. Match each original reporter to the predeclared council order (slot1, slot2, …), keep a common cause ID for duplicates and distinguish false positives and decisions. Include actual reruns, skips and rework. Do not infer unobserved attribution. Skip this integration for standalone reviews. Observation failures cannot change a review gate.
 
 ## Core Design & Security Boundary
 
@@ -87,10 +89,11 @@ bash "$T3_STATE" next --base "$BASE"
    bash "$T3_STATE" prepare --purpose "$PURPOSE" --mode "$MODE" --base "$BASE" \
      ${SINCE:+--since "$SINCE"} --slots "$SLOTS" --owner "$PARENT_THREAD_ID"
    ```
-   Read `$ROUND_DIR/prompt.md`.
+   Record the returned directory in this run’s ordered `ROUND_DIRS` list alongside its pinned HEAD, base and owner. Include resumed and cancelled rounds once. Choose one transport before claiming any slot and keep it with the batch receipt.
 3. For each slot (in parallel):
    - Claim: `bash "$T3_STATE" claim-slot "$ROUND_DIR" --slot "$SLOT" --attempt "$ATTEMPT" --owner "$PARENT_THREAD_ID" --provider "$PROV" --model "$MODEL" --options-json "$OPTS_JSON"` → capture `CLIENT_REQUEST_ID`.
-   - Dispatch via `delegate_task` — allowed fields ONLY (`task: <prompt.md>`, `target: { providerInstanceId, model, options }`, `role: "review"`, `isolation: "shared"`, `mode: "async"`, `clientRequestId: "$CLIENT_REQUEST_ID"`, optional `title`; **omit `runtimeMode`**, NEVER pass `approval-required` or `create_threads` fields). If `delegate_task` is absent natively, run `bash "$T3_DISPATCH" --provider "$PROV" --model "$MODEL" --options-json "$OPTS_JSON" --role review --isolation shared --mode async --client-request-id "$CLIENT_REQUEST_ID" --task-file "$ROUND_DIR/prompt.md"`. **NEVER** substitute `create_threads`/`t3_thread_launch`.
+   - For an **opt-in native shared-checkout pilot** with the same readable Git state and trusted plugin path, run `perl "$PLUGIN_ROOT/scripts/t3-cr-context.pl" card "$ROUND_DIR" "$PARENT_THREAD_ID" "$CLIENT_REQUEST_ID"`. Use its short stdout verbatim as `task`, appending the Step 3c JSON reminder only on an invalid-result retry. Keep the card digest with the slot receipt. Do not also read or send the prompt or ledger. Otherwise use the complete prepared prompt inline for native dispatch. ACP always uses the file below. On stale, invalid or inaccessible evidence stop and follow [reference recovery](edge-cases.md#review-references) and Step 3c.
+   - Dispatch via `delegate_task` — allowed fields ONLY (`task`, `target: { providerInstanceId, model, options }`, `role: "review"`, `isolation: "shared"`, `mode: "async"`, `clientRequestId: "$CLIENT_REQUEST_ID"`, optional `title`; **omit `runtimeMode`**, NEVER pass `approval-required` or `create_threads` fields). If `delegate_task` is absent natively, run `bash "$T3_DISPATCH" --provider "$PROV" --model "$MODEL" --options-json "$OPTS_JSON" --role review --isolation shared --mode async --client-request-id "$CLIENT_REQUEST_ID" --task-file "$ROUND_DIR/prompt.md"`. **NEVER** substitute `create_threads`/`t3_thread_launch`.
    - Record: `bash "$T3_STATE" record-dispatch "$ROUND_DIR" --slot "$SLOT" --attempt "$ATTEMPT" --owner "$PARENT_THREAD_ID" --task-id "$TASK_ID" --child-thread-id "$CHILD_THREAD_ID" --child-run-id "$CHILD_RUN_ID"`.
 4. Mention launched child threads by verbatim `link`, then **end turn** (follow `next`, never poll).
 
@@ -168,7 +171,7 @@ Executed **once** on the final converged `LAST_REVIEWED_HEAD` before stopping (`
 
 ## Step 9 — Final Report (Always)
 
-For non-converged handoffs, read `edge-cases.md` Step 9a. Always output:
+For non-converged handoffs, read `edge-cases.md` Step 9a. Before leaving the feature checkout, use `perl "$PLUGIN_ROOT/scripts/t3-cr-report.pl" "$PARENT_THREAD_ID" "${ROUND_DIRS[@]}"` once per owner’s consecutive rounds. Save the index digest with the report. If no round ran, cite the reused evidence or the stop reason. If the optional helper is absent, use the original records. Investigate evidence mismatches via [reference recovery](edge-cases.md#review-references). Cite the index and outcome for routine updates. Expand failures, ambiguity, requests for detail and missing evidence from original records. The report never determines convergence, risk approval or test results. Always cover the following in Step 9.
 - **Rounds & Models**: rounds by purpose/mode + participating/absent models.
 - **Classes**: new, reopened, recurring, codified artifacts, out-of-scope.
 - **Accepted / Known Risks**: 4r-accepted `Cn` classes (trigger, Chinese business impact, reason) or `none`.

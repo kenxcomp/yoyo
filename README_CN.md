@@ -2,7 +2,7 @@
 
 **在 T3 Code 里，为设计、开发、测试和代码审查分别选模型。** Yoyo 的本地 Web UI 就在对话旁边。设好常用组合后，还可以只为某次任务调整个别角色，保留项目默认设置。
 
-[English](README.md) · [快速开始](#快速开始) · [按场景选技能](#按场景选技能) · [模型设置详解](plugins/t3-workflow/README.md#local-model-settings)
+[English](README.md) · [新用户安装](#新用户安装) · [升级已有安装](#升级已有安装) · [按场景选技能](#按场景选技能) · [模型设置详解](plugins/t3-workflow/README.md#local-model-settings)
 
 ![T3 Workflow 本地模型设置面板，展示本次任务的模型、推理强度和继承来源](docs/images/t3-model-settings.png)
 
@@ -10,7 +10,11 @@
 
 ## 快速开始
 
-需要 T3 Code 和至少一个能运行子任务的模型服务商，以及 Git、Bash、Perl 和 Python 3.9+。面板只用 Python 标准库。
+### 新用户安装
+
+需要 T3 Code 和至少一个能运行子任务的模型服务商，以及 Git、Bash、Perl 和 Python 3.9+。面板和工作流脚本只用 Python 标准库。
+
+在准备长期存放 Yoyo 的目录里打开终端，执行以下命令，安装并检查全部三个插件。
 
 ```bash
 (
@@ -24,11 +28,32 @@
 )
 ```
 
-安装脚本会在 `~/.agents/skills/` 下为 10 个技能创建符号链接，请保留克隆的仓库目录。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
+检查结果应有 11 行 `OK`，每行对应一个技能。安装脚本会在 `~/.agents/skills/` 下创建符号链接，请保留克隆的仓库目录。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
 
 > 用 `/t3-model-settings` 打开当前项目的模型设置。
 
 面板默认在当前线程的 **Browser** 中打开新标签页。内置浏览器不可用时，技能会改用系统浏览器打开同一个本地面板。你也可以直接指定用系统浏览器打开。
+
+保存模型设置后，用 `/t3-branch-coordinator` 启动任务。首次使用 Tri-Plan 或 CR Loop 时，按提示完成服务商授权。
+
+### 升级已有安装
+
+原来用上述脚本安装的用户，请先让在途任务按原协议结束，或保留原目录供它们使用。在原 Yoyo 仓库的干净 `main` 分支执行以下命令。原路径下的链接会自动跟随更新，重复安装只补齐缺少的链接。
+
+```bash
+(
+  set -e
+  git pull --ff-only origin main
+  for plugin in t3-workflow t3-tri-plan t3-cr-loop; do
+    bash "plugins/$plugin/scripts/install-skills.sh"
+    bash "plugins/$plugin/scripts/install-skills.sh" --check
+  done
+)
+```
+
+如果之前还安装到了 `~/.claude/skills`，给两条安装脚本命令都加上 `--target "$HOME/.claude/skills"` 再执行一次。项目内安装沿用原来的 `--project <repo>`。完成后选择 **Restart agent session**。
+
+遇到 `WRONG SOURCE` 表示链接仍指向另一份源码。要迁移时，先从原目录对相应插件和目标执行 `--uninstall`，再从新目录安装并检查。脚本会保留其他来源的链接、普通目录和 `~/.config/t3-workflow/model-settings.json` 中的偏好与预设。项目设置跟随目标项目的 Git 公共目录，重新克隆目标项目会产生新的项目范围。
 
 ### 只为这次任务换模型
 
@@ -46,6 +71,8 @@
 
 面板只监听本机回环地址，空闲 30 分钟后自动关闭。偏好和预设保存在本机，模型请求仍会发给你在 T3 Code 中授权的服务商。更换服务商后，重新打开面板即可刷新模型列表。
 
+[多 Agent 架构](docs/agent-architecture.md)介绍了线程间的短消息交接、异常恢复与盲审边界。可用[离线回放和可选的本机统计](plugins/t3-workflow/references/observability.md)检查通信开销。
+
 ## 按场景选技能
 
 [Yoyo 插件市场](.agents/plugins/marketplace.json)收录了 [T3 Workflow](plugins/t3-workflow)、[T3 Tri-Plan](plugins/t3-tri-plan) 和 [T3 CR Loop](plugins/t3-cr-loop)。可以单独用一个技能，也可以交给统筹线程串起各个阶段。
@@ -56,10 +83,25 @@
 | 统筹一个功能的交付 | [`/t3-branch-coordinator`](plugins/t3-workflow) | 明确目标分支和验收条件。较大的任务在同一工作树中依次完成规划、开发和审查。 |
 | 让测试独立于实现 | [`/t3-tdd-adversarial`](plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md) | Blue 写实现，Red 在独立工作树中写测试，验证测试能在修复前失败、修复后通过。 |
 | 审查分支并修复问题 | [`/t3-cr-loop`](plugins/t3-cr-loop) | 首轮由多个模型联合审查，后续由单个模型复查改动并做最终确认。默认在本地结束。 |
+| 排查通信开销 | [`/t3-insights`](plugins/t3-workflow/references/insights.md) | 查看项目在本机记录的统计数据和优化建议，不会修改设置。 |
 
 第一次体验可以在有提交的功能分支上运行 `/t3-cr-loop`。规划和代码审查在首次运行时会分别引导你配置模型并授权服务商。要在本地合并，使用 `/t3-cr-loop-merge`。要推送并创建或更新 PR，使用 `/t3-cr-loop-pr`。
 
 [**T3 Workflow**](plugins/t3-workflow) 还提供三个技能。用 `/t3-handoff` 交接已确认的设计，用 `/t3-task-cleanup` 清理任务创建的资源，用 `/t3-autonomous-mode` 开启无人值守。自主模式默认关闭，开启后可以自动处理高风险决策，并将满足条件的 PR 合并到允许的目标分支。
+
+### 选择任务档位和模型方案
+
+升级后原流程与已有角色配置继续生效。在 `/t3-model-settings` 中可以分别调整[任务档位](plugins/t3-workflow/references/policy.md)和模型方案。**Standard** 适合需要独立审查、又无需完整三阶段的任务。它在同一个任务线程中完成短计划、实现、验证和独立复审。**Auto** 保持原流程并给出建议，开启统计后可回放差异。Direct、Deep 和 Critical 可按风险与授权显式选择。
+
+- **最佳表现**按角色能力排名。**最佳性价比**比较达到质量要求后每项验收通过的成本，包含重试。两套方案都按问题类型选择有证据支持的高性价比推理强度。也可以复制为**自定义**，再按自己的习惯修改、保存。
+- 榜首不可用时置灰，并突出当前订阅内可用的候选。若服务商没有提供订阅信息，需要在本机确认覆盖范围。仅能在目录中看到模型不足以确认权益。统筹和新线程交接仅展示建议。
+- 首次使用可向 Agent 说「用 `/t3-model-settings` 联网校准模型与推理强度，先给我预览」。[校准流程](plugins/t3-workflow/references/model-calibration.md)由宿主 Agent 查证公开资料。无可靠数据时保留空缺。可选的打开时检查和跟随新版本默认关闭，证据满 7 天或模型目录变化会提示重新校准。启用新版本需要授权。
+
+### 查看项目的工作流报告
+
+采集默认关闭。任务开始前，在模型面板的全局范围开启本机统计，或在统筹线程和执行线程运行 `t3-flow.py` 的环境里都设置 `T3_WORKFLOW_METRICS=1`。交接记录保存在本机，直接执行的任务可能不留记录，以前的任务也无法补采。诊断没有最低样本量要求。要查看实际 token 用量，需[导入服务商的用量记录](plugins/t3-workflow/references/observability.md#optional-local-collection)。
+
+用同一个本机账号运行 `/t3-insights project --repo /path/to/project --days 30`，查看近 30 天的报告。把 `project` 换成 `optimize` 可排查重试和失败，换成 `models` 可按模型查看已导入的用量。换成 `quality` 可查看独有发现、返工、反馈和影子评估。在 Yoyo 新开线程时，`--repo` 指向实际执行任务的项目。一次交付即可核对采集，5–10 个同类任务可开始找规律，比较策略时建议每组先积累 20–30 个样本。[样本建议](plugins/t3-workflow/references/insights.md)不代表统计保证。只有需要汇总所有项目时，才使用 `/t3-insights overview`。
 
 ## 旧版插件
 

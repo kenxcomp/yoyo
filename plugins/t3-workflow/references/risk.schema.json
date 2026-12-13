@@ -1,0 +1,14 @@
+{
+  "type": "object", "additionalProperties": false,
+  "required": ["v","complexity","impact","uncertainty","recoverability","exposure","signals"],
+  "properties": {
+    "v": {"type":"integer","enum":[1]},
+    "complexity": {"type":"string","enum":["low","medium","high"]},
+    "impact": {"type":"string","enum":["low","medium","high","critical"]},
+    "uncertainty": {"type":"string","enum":["low","medium","high"]},
+    "recoverability": {"type":"string","enum":["low","medium","high"]},
+    "exposure": {"type":"string","enum":["low","medium","high"]},
+    "signals": {"type":"array","uniqueItems":true,"minItems":0,"maxItems":16,
+      "items":{"type":"string","enum":["data-loss","irreversible-migration","authorization","subscription-entitlement","concurrency","cross-device","persistent-state","core-path","regression","contract-change","independent-test","full-tdd","release","user-required-review","full-design","legacy-compatibility"]}}
+  }
+}

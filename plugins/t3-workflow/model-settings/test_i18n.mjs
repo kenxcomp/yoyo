@@ -47,3 +47,69 @@ test('localize static labels, counts and prompts while keeping user input intact
     assert.ok(ui.deletePrompt(name).includes(name));
   }
 });
+
+import {assignments, candidateLabel} from './web/profiles.js';
+import {profileCopy} from './web/profile-copy.js';
+
+test('disabled global leader and highest confirmed model keep global and local ranks in both languages', () => {
+  const selection = {provider:'included', model:'B'};
+  const leader = {provider:'other', model:'A', rank:1, reason:'unsubscribed'};
+  const chosen = {...selection, rank:3, localRank:1, reason:''};
+  for (const locale of ['en', 'zh-CN']) {
+    const text = profileCopy(locale);
+    const first = candidateLabel(leader, selection, text);
+    assert.equal(first.disabled, true);
+    assert.equal(first.selected, false);
+    assert.ok(first.label.includes(text.reasons.unsubscribed));
+    const third = candidateLabel(chosen, selection, text);
+    assert.equal(third.selected, true);
+    assert.equal(third.disabled, false);
+    assert.match(third.label, /#3.*#1/);
+    for (const group of ['modes','tiers','reasons','status','problems']) {
+      for (const copy of Object.values(text[group])) {
+        assert.equal(/\p{Script=Han}/u.test(copy), locale === 'zh-CN');
+      }
+    }
+  }
+});
+
+test('profile copy excludes coordinator, handoff, empty selections and stale evidence', () => {
+  const choice = {provider:'included', model:'B'};
+  const role = {best:{selection:choice}, value:{selection:null}};
+  const result = {status:'ok', roles:{HOST:role, COORDINATOR:role, HANDOFF:role}};
+  assert.deepEqual(assignments(result, 'best'), {HOST:choice});
+  assert.deepEqual(assignments(result, 'value'), {});
+  assert.deepEqual(assignments({...result, status:'expired'}, 'best'), {});
+});
+
+import {canChangeConfirmation, supportsRole} from './web/profiles.js';
+
+test('manual confirmation stays revocable and explicit route denials disable Custom', () => {
+  const denied = {access:'unauthorized'};
+  assert.equal(canChangeConfirmation(denied, true), true);
+  assert.equal(canChangeConfirmation(denied, false), false);
+  assert.equal(canChangeConfirmation({access:'unknown'}, false), true);
+  assert.equal(supportsRole(denied, 'BLUE'), false);
+  assert.equal(supportsRole({access:'temporary'}, 'BLUE'), false);
+  assert.equal(supportsRole({roles:['RED']}, 'BLUE'), false);
+  assert.equal(supportsRole({roles:['RED']}, 'RED'), true);
+  assert.equal(supportsRole({}, 'HOST'), true);
+});
+
+import {policyDraft, consume, resetProfile} from './web/profiles.js';
+
+test('a pending strategy keeps its original revision across an unrelated preset save', () => {
+  const policy = {revision:'first', metrics:false, layers:{global:{tier:'deep'}}};
+  const edited = {...policyDraft(policy, 'global'), tier:'standard'};
+  const latest = {...policy, metrics:true, revision:'second'};
+  assert.equal(policyDraft(latest, 'global', edited).revision, 'first');
+  assert.equal(policyDraft(latest, 'global').revision, 'second');
+});
+
+test('preview updates active version after a concurrent evidence refresh', () => {
+  const state = {recommendation:{version:'old'}};
+  const result = {version:'old', active:{version:'new'}};
+  assert.equal(consume(result, 'preview', state), true);
+  assert.equal(state.recommendation.version, 'new');
+  resetProfile();
+});

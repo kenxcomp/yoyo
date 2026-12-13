@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Raw judge v2 reply. The validator adds the report and receipt only after checking this input.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "candidate_set",
+    "fact_checks",
+    "axis_matrix",
+    "primary_winner",
+    "winner_rationale",
+    "eliminated",
+    "cherry_picks",
+    "rejected_ideas",
+    "product_forks",
+    "product_decisions",
+    "initial_design_markdown"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 2
+    },
+    "candidate_set": {
+      "$ref": "blind-eval.schema.json#/properties/candidate_set"
+    },
+    "fact_checks": {
+      "$ref": "blind-eval.schema.json#/properties/fact_checks"
+    },
+    "axis_matrix": {
+      "$ref": "blind-eval.schema.json#/properties/axis_matrix"
+    },
+    "primary_winner": {
+      "$ref": "blind-eval.schema.json#/properties/primary_winner"
+    },
+    "winner_rationale": {
+      "$ref": "blind-eval.schema.json#/properties/winner_rationale"
+    },
+    "eliminated": {
+      "$ref": "blind-eval.schema.json#/properties/eliminated"
+    },
+    "cherry_picks": {
+      "$ref": "blind-eval.schema.json#/properties/cherry_picks"
+    },
+    "rejected_ideas": {
+      "$ref": "blind-eval.schema.json#/properties/rejected_ideas"
+    },
+    "product_forks": {
+      "$ref": "blind-eval.schema.json#/properties/product_forks"
+    },
+    "product_decisions": {
+      "$ref": "blind-eval.schema.json#/properties/product_decisions"
+    },
+    "initial_design_markdown": {
+      "$ref": "blind-eval.schema.json#/properties/initial_design_markdown"
+    }
+  }
+}

@@ -1,4 +1,5 @@
 """Local model preferences. Existing plan/CR settings remain owned by their plugins."""
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -58,19 +59,42 @@ def catalog(caps):
             option = next((o for o in model.get("options") or [] if o["id"] in EFFORTS), {})
             values = [v for v in option.get("values", []) if isinstance(v, str)]
             default = option.get("default")
+            states = provider.get("access"), model.get("access")
+            access = next((v for v in ("unauthorized", "unsubscribed", "temporary") if v in states),
+                          model.get("access", provider.get("access")))
+            restricted = [item["roles"] for item in (provider, model) if "roles" in item]
             models[pid, mid] = dict(provider=pid, model=mid, label=model.get("label") or mid,
+                                    access=access if access in ("subscribed", "unsubscribed", "unauthorized",
+                                                                 "temporary") else "unknown",
+                                    version=model.get("version") or mid,
+                                    verifiedDefault=default if default in values else "",
                                     efforts=values, effortKey=option.get("id", ""),
                                     defaultEffort=default if default in values else next(iter(values), ""))
+            if restricted:
+                allowed = set(DEFAULTS) | {"COORDINATOR"}
+                for roles in restricted:
+                    if not isinstance(roles, list):
+                        allowed.clear()
+                        break
+                    allowed.intersection_update(role for role in roles if isinstance(role, str))
+                models[pid, mid]["roles"] = sorted(allowed)
     if not models:
         raise ValueError("T3 未返回可用模型，请检查服务商连接并重新打开面板。")
     return models
+
+
+def supported(spec, role):
+    # Explicit custom selections can name a metered model. They cannot override
+    # a disabled route or a role restriction reported by the live host.
+    return bool(spec and spec.get("access") not in ("unauthorized", "temporary")
+                and ("roles" not in spec or role in spec["roles"]))
 
 
 def normalize(roles, models=None):
     if not isinstance(roles, dict) or roles.keys() - DEFAULTS.keys():
         raise SettingsError("包含未知的模型角色。", "Unknown model role.")
 
-    def one(item):
+    def one(item, role):
         if not isinstance(item, dict):
             raise SettingsError("模型配置格式无效。", "Invalid model configuration.")
         pid, mid, effort = (item.get(k, "") for k in ("provider", "model", "effort"))
@@ -81,7 +105,7 @@ def normalize(roles, models=None):
         key = item.get("effortKey", "")
         if models is not None:
             spec = models.get((pid, mid))
-            if not spec or effort not in (spec["efforts"] or [""]):
+            if not supported(spec, role) or effort not in (spec["efforts"] or [""]):
                 raise SettingsError(f"{pid} / {mid} 的模型或推理强度不可用，请重新选择。",
                                     f"Choose an available model and reasoning effort for {pid} / {mid}.")
             key = spec["effortKey"]
@@ -93,13 +117,13 @@ def normalize(roles, models=None):
     result = {}
     for role, value in roles.items():
         if role not in GROUPS:
-            result[role] = one(value)
+            result[role] = one(value, role)
             continue
         if not isinstance(value, list) or not 1 <= len(value) <= 8:
             raise SettingsError("评审组应包含 1 至 8 个模型。", "Select 1 to 8 models for the review group.")
         if role == "DESIGNERS" and len(value) != 3:
             raise SettingsError("三方规划需要 3 个不同的模型。", "Tri-Plan requires 3 distinct models.")
-        group = [one(item) for item in value]
+        group = [one(item, role) for item in value]
         if len({(m["provider"], m["model"]) for m in group}) != len(group):
             raise SettingsError("同组内不能重复选择同一服务商的同一模型。",
                                 "Choose each provider and model combination only once per group.")
@@ -203,18 +227,39 @@ class Settings:
             layers[scope] = data[scope + "s"].get(key, {}) if key else {}
         return layers
 
-    def overrides(self, ignore_project=False, kind=None, data=None):
-        layers = self.layers(self.load() if data is None else data)
+    def overrides(self, ignore_project=False, kind=None, data=None, pins=(), wanted=None):
+        import profiles
+        data = self.load() if data is None else data
+        if wanted is not None and any(p.get("follow") for p in profiles.active(data, self.keys).values()):
+            # Serialize a newly followed choice with UI writes and competing
+            # batches. Further dispatches on this version revalidate that choice.
+            with self.locked():
+                data = self.load()
+                result = self._resolve(ignore_project, kind, data, pins, wanted)
+                if self.profile_info["updates"]:
+                    profiles.freeze_updates(self, data, self.profile_info)
+                    self.write(data)
+                return result
+        return self._resolve(ignore_project, kind, data, pins, wanted)
+
+    def _resolve(self, ignore_project, kind, data, pins, wanted):
+        import profiles
+        layers = self.layers(data)
         if kind:
-            relevant = {"CR_REVIEWER", "CR_COUNCIL"}
+            relevant = WORKFLOW if kind == "workflow" else {"CR_REVIEWER", "CR_COUNCIL"}
             if kind == "plan":
                 relevant = {"JUDGE", "DESIGNERS", "PLAN_REVIEWER", "PLAN_COUNCIL"}
             layers = {scope: {k: v for k, v in roles.items() if k in relevant}
                       for scope, roles in layers.items()}
-        result = layers["global"].copy()
-        if not ignore_project and result.keys() - WORKFLOW.keys():
+        if not ignore_project and layers["global"].keys() - WORKFLOW.keys():
+            layers["global"] = layers["global"].copy()
             for role in legacy(self.repo, kind)["project"]:
-                result.pop(role, None)
+                layers["global"].pop(role, None)
+        roles = set(DEFAULTS if wanted is None else wanted) - set(pins)
+        if kind:
+            roles.intersection_update(relevant)
+        self.profile_info = profiles.resolve(self, data, layers, roles)
+        result = layers["global"].copy()
         for level in SCOPES[1:]:
             result.update(layers[level])
         return normalize(result)
@@ -222,36 +267,36 @@ class Settings:
     def state(self, data=None):
         if data is None:
             data = self.load()
+        import profiles
         base = legacy(self.repo)
+        layers = self.layers(data)
+        metadata = profiles.panel_state(self, data, layers)
         return dict(revision=digest([data, base]), project=str(self.repo), thread=self.thread,
                     task=self.task, scope=self.scope, models=list(self.models.values()),
-                    layers=self.layers(data), base=base, presets=data["presets"])
+                    layers=layers, base=base, presets=data["presets"], **metadata)
 
     def change(self, request):
         if not isinstance(request, dict):
             raise SettingsError("请求格式无效。", "Invalid request format.")
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(self.path.with_suffix(".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "r+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        import profiles
+        action = request.get("action")
+        if action == "preview":
+            models = profiles.checked_catalog(self.models, self.load())
+            problem = request.get("problem", "routine")
+            result = profiles.ranking(models, request.get("version"), problem)
+            latest = profiles.ranking(models, problem=problem)
+            if result["version"] != latest["version"]:
+                result["active"] = latest
+            return result
+        if action == "policy":
+            return profiles.set_preferences(self.keys, request)
+        with self.locked():
             data = self.load()
-            if self.state(data)["revision"] != request.get("revision"):
+            if digest([data, legacy(self.repo)]) != request.get("revision"):
                 raise Conflict("设置已在别处更改，请刷新后重试。",
                                "Settings changed elsewhere. Reload and try again.")
-            action = request.get("action")
-            if action == "save":
-                scope = request["scope"]
-                roles = normalize(request["roles"], self.models)
-                if scope == "global":
-                    data["global"] = roles
-                elif self.keys.get(scope):
-                    entries = data[scope + "s"]
-                    if roles:
-                        entries[self.keys[scope]] = roles
-                    else:
-                        entries.pop(self.keys[scope], None)
-                else:
-                    raise SettingsError("此范围不可用。", "This scope is unavailable.")
+            if action in ("save", "profile", "rollback", "autoCheck", "confirm"):
+                profiles.modify(self, data, request)
             elif action in ("preset", "delete"):
                 name = request["name"]
                 if (not isinstance(name, str) or not 1 <= len(name.strip()) <= 40
@@ -266,13 +311,24 @@ class Settings:
             else:
                 raise SettingsError("未知操作。", "Unknown action.")
             result = self.state(data)
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
-                                             delete=False) as f:
-                try:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
-                    f.flush()
-                    os.fsync(f.fileno())
-                    os.replace(f.name, self.path)
-                finally:
-                    Path(f.name).unlink(missing_ok=True)
+            self.write(data)
             return result
+
+    @contextmanager
+    def locked(self):
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(self.path.with_suffix(".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def write(self, data):
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
+                                         delete=False) as f:
+            try:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+                os.replace(f.name, self.path)
+            finally:
+                Path(f.name).unlink(missing_ok=True)

@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "asOf": "2025-01-01",
+  "cases": [
+    {
+      "role": "BLUE",
+      "problem": "routine",
+      "criteria": "Synthetic isolated edit with all assertions passing",
+      "harness": "Synthetic public test set v1 with identical tools and one retry",
+      "runs": 10,
+      "minAccepted": 8,
+      "candidates": [
+        {
+          "provider": "demo",
+          "model": "fake-a-1",
+          "version": "fake-a-1",
+          "family": "demo-a",
+          "effortKey": "reasoningEffort",
+          "sources": [
+            {"kind": "official", "url": "https://vendor.invalid/model-a", "date": "2024-12-01"},
+            {"kind": "price", "url": "https://vendor.invalid/price", "date": "2024-12-01"},
+            {"kind": "benchmark", "url": "https://lab.invalid/published-runs", "date": "2024-12-20"}
+          ],
+          "trials": [
+            {"effort": "low", "firstPass": 4, "accepted": 8, "retries": 6, "workMicros": 100000, "retryMicros": 600000, "elapsedSeconds": 350},
+            {"effort": "medium", "firstPass": 9, "accepted": 9, "retries": 1, "workMicros": 450000, "retryMicros": 45000, "elapsedSeconds": 190},
+            {"effort": "high", "firstPass": 10, "accepted": 10, "retries": 0, "workMicros": 900000, "retryMicros": 0, "elapsedSeconds": 310}
+          ]
+        },
+        {
+          "provider": "demo",
+          "model": "fake-b-2",
+          "version": "fake-b-2",
+          "family": "demo-b",
+          "effortKey": "",
+          "sources": [
+            {"kind": "official", "url": "https://vendor.invalid/model-b", "date": "2024-12-01"},
+            {"kind": "price", "url": "https://vendor.invalid/price", "date": "2024-12-01"},
+            {"kind": "community", "url": "https://lab.invalid/published-runs", "date": "2024-12-20"}
+          ],
+          "trials": [
+            {"effort": "", "firstPass": 8, "accepted": 8, "retries": 0, "workMicros": 240000, "retryMicros": 0, "elapsedSeconds": 90}
+          ]
+        }
+      ]
+    }
+  ]
+}

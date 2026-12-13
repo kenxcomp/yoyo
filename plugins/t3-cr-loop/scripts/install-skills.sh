@@ -64,22 +64,36 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ "$MODE" != uninstall ]; then
+  for f in scripts/{t3-cr-state.sh,t3-cr-context.pl,t3-cr-report.pl,CRRound.pm,parse-review.pl,cr-tx.sh,review-rules.sh,t3-delegate-dispatch.sh} \
+           references/{review-protocol,edge-cases}.md; do
+    [ -r "$PLUGIN_ROOT/$f" ] || die "missing CR resource: $f"
+  done
+fi
+
 case "$MODE" in
   install)
+    # Keep plugins independently installable. Preflight the entire set before
+    # writing any link so a later conflict cannot leave a mixed installation.
+    for s in $SKILLS; do
+      src="$SKILLS_SRC/$s"
+      dst="$TARGET_DIR/$s"
+      [ -f "$src/SKILL.md" ] || die "missing source skill: $src"
+      if [ -L "$dst" ]; then
+        is_owned_symlink "$dst" "$src" || die "refusing to overwrite foreign symlink at $dst (expected $src)"
+      elif [ -e "$dst" ]; then
+        die "refusing to overwrite non-symlink at $dst — move or remove it first"
+      fi
+    done
     mkdir -p -- "$TARGET_DIR" || die "cannot create $TARGET_DIR"
     for s in $SKILLS; do
       src="$SKILLS_SRC/$s"
       dst="$TARGET_DIR/$s"
-      [ -d "$src" ] || die "missing source skill dir: $src"
-      if [ -L "$dst" ]; then
-        if ! is_owned_symlink "$dst" "$src"; then
-          existing=$(resolve_link_target "$dst" || printf '<unresolvable>')
-          die "refusing to overwrite foreign symlink at $dst -> $existing (expected $src)"
-        fi
-        rm -f -- "$dst" || die "cannot replace owned symlink $dst"
-      elif [ -e "$dst" ]; then
-        die "refusing to overwrite non-symlink at $dst — move or remove it first"
+      if is_owned_symlink "$dst" "$src"; then
+        printf 'UNCHANGED %s\n' "$dst"
+        continue
       fi
+      [ ! -e "$dst" ] && [ ! -L "$dst" ] || die "destination changed: $dst"
       ln -s -- "$src" "$dst" || die "failed to symlink $dst -> $src"
       printf 'INSTALLED %s -> %s\n' "$dst" "$src"
     done
@@ -109,6 +123,11 @@ case "$MODE" in
       dst="$TARGET_DIR/$s"
       if [ ! -f "$dst/SKILL.md" ]; then
         printf 'MISSING %s/SKILL.md\n' "$dst"
+        ok=0
+        continue
+      fi
+      if ! is_owned_symlink "$dst" "$SKILLS_SRC/$s"; then
+        printf 'WRONG SOURCE %s (expected %s)\n' "$dst" "$SKILLS_SRC/$s"
         ok=0
         continue
       fi

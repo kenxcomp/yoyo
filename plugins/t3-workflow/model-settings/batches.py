@@ -6,7 +6,8 @@ from pathlib import Path
 import tempfile
 
 import bridge
-from settings import WORKFLOW, Settings, catalog, digest, normalize, read
+import profiles
+from settings import WORKFLOW, Settings, catalog, digest, normalize, read, supported
 
 
 def _scope(args):
@@ -61,13 +62,35 @@ def context(args):
     return settings, pins
 
 
-def native_config(kind, script, settings, pins, extra):
+def native_pins(kind, extra):
+    # Native model flags take precedence over any unavailable recommendation.
+    # Only flags parsed as flags count. A task ID that looks like one is data.
+    prefix = kind.upper()
+    reviewer, council = prefix + "_REVIEWER", prefix + "_COUNCIL"
+    assignments = {"--single": (reviewer, council), "--override-model": (reviewer,),
+                   "--override-council": (council,), "--override-judge": ("JUDGE",),
+                   "--override-designers": ("DESIGNERS",)}
+    pinned = set()
+    args = iter(extra)
+    for flag in args:
+        if flag in ("--ignore-project-config", "--use-project-config", "--allow-non-tri"):
+            continue
+        if next(args, None):
+            pinned.update(assignments.get(flag, ()))
+    return pinned
+
+
+def native_config(kind, script, settings, pins, extra, wanted=None):
     data = settings.load()
     project = ".t3-tri-plan.json" if kind == "plan" else ".t3-cr-loop.json"
     ignore = "--ignore-project-config" in extra
     if (settings.repo / project).is_file() and data["global"]:
         ignore = bridge.project_ignored(kind, script, settings.repo, extra)
-    roles = settings.overrides(ignore, kind, data)
+    if data.get("profiles") and not settings.models and "--capabilities" in extra:
+        index = extra.index("--capabilities") + 1
+        if index < len(extra):
+            settings.models = catalog(read(Path(extra[index])))
+    roles = settings.overrides(ignore, kind, data, set(pins) | native_pins(kind, extra), wanted)
     return bridge.resolve(kind, script, settings.repo, {**roles, **pins}, extra)
 
 
@@ -90,9 +113,13 @@ def native_members(kind, role, output):
     return result
 
 
+def source_role(role, args, pins):
+    return "RED_LOGIC" if role == "RED" and args.complex and role not in pins else role
+
+
 def targets_for(args, settings, pins, roles, caps):
     kind = next((k for k, fields in bridge.FIELDS.items() if roles[0] in fields), None)
-    models = catalog(caps)
+    models = settings.models = catalog(caps)
     if kind:
         if not args.script or len(roles) != 1:
             raise ValueError("每次规划或审查派发需要一个角色和对应的原生脚本。")
@@ -100,7 +127,7 @@ def targets_for(args, settings, pins, roles, caps):
         if "--capabilities" in extra:
             raise ValueError("请只在 -- 之前指定模型目录。")
         result = native_config(kind, args.script, settings, pins,
-                               ["--capabilities", args.capabilities, *extra])
+                               ["--capabilities", args.capabilities, *extra], roles)
         if result.returncode:
             raise ValueError(result.stdout.strip() or "原生模型解析失败。")
         slots = native_members(kind, roles[0], result.stdout)
@@ -109,14 +136,12 @@ def targets_for(args, settings, pins, roles, caps):
             raise ValueError("工作流角色或参数无效。")
         # Read one coherent version, even when Blue and Red are launched in parallel.
         selected = WORKFLOW.copy()
-        for layer in settings.layers(settings.load()).values():
-            selected.update(layer)
+        actual = [source_role(role, args, pins) for role in roles]
+        selected.update(settings.overrides(True, kind="workflow", pins=pins, wanted=set(actual)))
         selected.update(pins)
-        if args.complex and "RED" not in pins:
-            selected["RED"] = selected["RED_LOGIC"]
-        values = normalize({role: selected[role] for role in roles}, models)
+        values = normalize({role: selected[role] for role in actual}, models)
         slots = [dict(providerInstanceId=m["provider"], model=m["model"],
-                      effortKey=m["effortKey"], effort=m["effort"]) for m in values.values()]
+                      effortKey=m["effortKey"], effort=m["effort"]) for m in (values[r] for r in actual)]
     drivers = {p["providerInstanceId"]: p.get("driverKind") or p["providerInstanceId"]
                for p in caps["providers"]}
     targets = []
@@ -129,6 +154,45 @@ def targets_for(args, settings, pins, roles, caps):
     return targets
 
 
+def receipt_path(settings, batch_id):
+    root = settings.path.parent / "model-batches" / settings.keys["project"]
+    return root / (digest([settings.keys["task"], batch_id]) + ".json")
+
+
+def host_selection(receipt):
+    """Translate the panel target into T3's launch/configure shape."""
+    host = receipt["targets"][receipt["roles"].index("HOST")]
+    return dict(instanceId=host["providerInstanceId"], model=host["model"], options=host["options"])
+
+
+def recommended_routes(receipt, available, settings):
+    # A frozen model is never re-ranked. Reconfirm that the exact route is
+    # still included and authorized before returning it to a retrying worker.
+    roles = {role for group in receipt["recommendationVersions"].values() for role in group}
+    models = profiles.checked_catalog(available, settings.load(), roles)
+    routes = {role: [] for role in roles}
+    for slot in receipt["targets"]:
+        role = receipt.get("redRole", "RED") if slot["role"] == "RED" else slot["role"]
+        if role not in roles:
+            continue
+        model = models[slot["providerInstanceId"], slot["model"]]
+        if model["access"] != "subscribed" or role in model["unauthorizedRoles"]:
+            raise ValueError(f"{role} 已暂停，请核实原模型订阅及授权。")
+        routes[role].append(profiles.identity(model))
+    if not all(routes.values()):
+        raise ValueError("推荐批次角色与回执不匹配。")
+    return routes
+
+
+def validate_targets(receipt, available):
+    for slot in receipt["targets"]:
+        model = available.get((slot["providerInstanceId"], slot["model"]))
+        role = receipt.get("redRole", "RED") if slot["role"] == "RED" else slot["role"]
+        if (not supported(model, role) or slot["effort"] not in (model["efforts"] or [""])
+                or slot["effortKey"] != model["effortKey"]):
+            raise ValueError(f"批次模型 {slot['providerInstanceId']}/{slot['model']} 或推理强度不可用。")
+
+
 def batch(args, settings, pins):
     if not settings.thread or not settings.task or not args.id.strip():
         raise ValueError("派发需要统筹线程、任务和批次标识。")
@@ -136,15 +200,21 @@ def batch(args, settings, pins):
     if not all(roles) or len(roles) != len(set(roles)):
         raise ValueError("派发角色为空或重复。")
     caps = read(Path(args.capabilities))
-    root = settings.path.parent / "model-batches" / settings.keys["project"]
+    path = receipt_path(settings, args.id)
+    root = path.parent
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path = root / (digest([settings.keys["task"], args.id]) + ".json")
     if path.is_symlink():
         raise ValueError("批次记录不能是符号链接。")
     if not path.exists():
         targets = targets_for(args, settings, pins, roles, caps)
         receipt = dict(version=1, batch=args.id, roles=roles, targets=targets,
                        selectedAt=datetime.now(timezone.utc).isoformat())
+        if "RED" in roles and source_role("RED", args, pins) == "RED_LOGIC":
+            receipt["redRole"] = "RED_LOGIC"
+        validate_targets(receipt, settings.models)
+        if settings.profile_info["versions"]:
+            receipt["recommendationVersions"] = settings.profile_info["versions"]
+            receipt["recommendationRoutes"] = recommended_routes(receipt, settings.models, settings)
         if "HOST" in roles:
             host = targets[roles.index("HOST")]
             receipt["modelConfig"] = {
@@ -166,8 +236,12 @@ def batch(args, settings, pins):
     if saved["batch"] != args.id or saved["roles"] != roles or not saved["targets"]:
         raise ValueError("该批次已分配给另一组角色，请核对批次标识。")
     available = catalog(caps)
-    for slot in saved["targets"]:
-        model = available.get((slot["providerInstanceId"], slot["model"]))
-        if not model or slot["effort"] not in (model["efforts"] or [""]) or slot["effortKey"] != model["effortKey"]:
-            raise ValueError(f"批次模型 {slot['providerInstanceId']}/{slot['model']} 或推理强度不可用。")
-    return {**saved, "receipt": str(path)}
+    validate_targets(saved, available)
+    if saved.get("recommendationVersions"):
+        expected = recommended_routes(saved, available, settings)
+        if expected != saved.get("recommendationRoutes"):
+            raise ValueError("推荐批次模型版本或能力已变化，已暂停。请核对后创建新批次。")
+    result = {**saved, "receipt": str(path)}
+    if "HOST" in roles:
+        result["modelSelection"] = host_selection(saved)
+    return result

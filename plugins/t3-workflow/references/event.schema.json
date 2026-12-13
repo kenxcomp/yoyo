@@ -1,0 +1,17 @@
+{
+  "type": "object", "additionalProperties": false,
+  "required": ["v","event","task","request","stage","head","evidenceRef"],
+  "properties": {
+    "v": {"type":"integer","enum":[1]},
+    "event": {"type":"string","enum":["stage.completed","task.completed","blocked","failed","decision.required"]},
+    "task": {"type":"string","pattern":"^[A-Za-z0-9_][A-Za-z0-9_./:+-]{0,127}$"},
+    "request": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,128}$"},
+    "stage": {"type":"integer","enum":[1,2,3]},
+    "head": {"type":"string","pattern":"^[0-9a-f]{40}([0-9a-f]{24})?$"},
+    "evidenceRef": {"type":"string","enum":["plan","calibration","delivery","incident"]},
+    "summary": {"type":"string","minLength":1,"maxLength":1500},
+    "options": {"type":"array","minItems":2,"maxItems":8,"items":{"type":"string","minLength":1,"maxLength":600}},
+    "recommendation": {"type":"string","minLength":1,"maxLength":600},
+    "retryable": {"type":"boolean"}
+  }
+}
