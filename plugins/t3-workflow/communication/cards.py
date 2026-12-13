@@ -26,7 +26,13 @@ def message(command, launch=None, resolution=None):
                 'python3 -B ../../scripts/t3-flow.py context --request <request> --thread <your-id> '
                 "using the absolute script path in your task worktree. Stop on error. Follow its instructions.")
     if launch is not None:
+        if "standard" in launch:
+            instruction = ("Standard only. Initialize stage2-implementing. Follow references/standard.md "
+                           "through independent review and checkpoint before delivery. No stage switch.")
+            return "\n".join((encode(command), BOOT, encode(launch), instruction, receipt(command)))
         procedure = DIRECT if launch["meta"]["workflowTier"] == "small-direct" else PLAN
+        if launch.get("critical"):
+            procedure += " Critical. Enforce full TDD, strict high-risk review and applicable recovery tests."
         return "\n".join((encode(command), BOOT, encode(launch), procedure, receipt(command)))
     if resolution:
         return "\n".join((encode(command), "Continue this stage only. Recheck side effects first. "
@@ -42,7 +48,11 @@ def receipt(command):
             "For decisions/blockers/failures see references/incident.md. End turn.")
 
 
-def context_card(command, projection):
+def context_card(command, projection, *, critical=False, recovery=False):
     stage = command["stage"]
     text = (ROOT / "references" / f"stage{stage}.md").read_text(encoding="utf-8")
+    if critical:
+        text += "\nCritical. Enforce full TDD and strict high-risk review."
+    if recovery:
+        text += "\nRequire a passed recovery test in verifiedTests as recovery:<test and evidence>."
     return "\n".join([encode(projection), f'CR_LOOP_TIER={command["tier"]}', text, receipt(command)])

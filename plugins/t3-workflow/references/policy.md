@@ -1,0 +1,113 @@
+# Execution policy v1
+
+The coordinator owns scope and authorizations. The task host owns evidence. The
+evaluator proposes a plan from observed risk. It cannot grant authority, alter a
+running task, change a model, or approve a merge. Apply this at intake for new work.
+Resolve PLUGIN_ROOT from the real coordinator skill path and use the same project,
+coordinator and immutable task ID as the model panel.
+
+~~~bash
+POLICY="$PLUGIN_ROOT/scripts/t3-policy.py"
+scope=(--repo "$PWD" --coordinator "$COORDINATOR_THREAD_ID" --task "$MODEL_TASK_ID")
+python3 -B "$POLICY" preferences "${scope[@]}"
+~~~
+
+The effective layer order is global → project → coordinator → task. A specific
+user direction for this launch wins. An unset tier keeps the established small
+direct or three-stage path. Auto evaluates that same path in shadow only.
+A shadow toggle alone changes no gates. No extra Judge or routine round of
+model calls is needed. Skip evaluation on unconfigured legacy tasks.
+
+## Assess before seeing results
+
+For an explicit strategy, Auto or shadow, gather concrete evidence about change
+size, impact of failure, uncertainty, recovery and exposure. Keep supporting notes
+with the task. Use the closed [risk contract](risk.schema.json) for the assessment.
+Do not guess low risk from a small diff. With missing evidence keep the existing
+safe route and label the observation incomplete. For Auto and shadow a missing or
+invalid assessment appears as assessmentStatus in flow status and is excluded from
+observations. Explicit execution tiers still require valid inputs. Never force a lower explicit tier.
+
+~~~json
+{"v":1,"complexity":"medium","impact":"low","uncertainty":"low","exposure":"low","recoverability":"high","signals":[]}
+~~~
+
+For example, to evaluate a planned full review with three known slots run
+
+~~~bash
+python3 -B "$POLICY" evaluate "${scope[@]}" --actual deep --risk "$RISK" \
+  --reviewer slot1 --reviewer slot2 --reviewer slot3
+~~~
+
+Use the actual number in frozen order. Omit all slots if unknown. Standard uses
+slot1. The [strategy](strategy.schema.json) gives design, implementation, tests,
+review, arbitration and recovery requirements. Explain material differences in
+terms of user impact. The assessment never relaxes repository or user requirements.
+
+| Choice | Execution and safety floor |
+| --- | --- |
+| Direct | Bounded low-risk changes with easy recovery, all agreed checks and no independent review requirement. |
+| Standard | Authorized local work with a short plan, an independent reviewer and risk-dependent independent tests. See [Standard](standard.md). |
+| Deep | Full planning, TDD, initial review council and existing convergence gates. Use full Tri-Plan with Trellis or the approved written plan path without it. |
+| Critical | Deep plus strict high-risk review. Data loss or irreversible migrations require recovery evidence. |
+
+A single serious consequence can outweigh frequency. High impact, difficult
+recovery, high uncertainty, authorization, entitlements, concurrency, mandatory
+full design/TDD and shared cross-device persistence need at least Deep.
+Critical impact, data loss and irreversible migration require Critical. When
+recovery tests apply write actual results as `recovery:<test and evidence>`
+in calibration verifiedTests. Never claim an unrun test. Classify old clients
+by reach, consequence, reversibility and value of verification. Document any
+agreed exclusion before execution. Do not drop required compatibility tests.
+
+## Dispatch
+
+For a new bound task use [prepare and bind](communication.md). Add these fields
+at the top level of the private launch brief, outside meta.
+
+- `strategy` is the explicit user choice in lowercase when supplied. Otherwise
+  omit it to inherit. Add `risk` with the object above and optional `reviewers`
+  with the ordered IDs. These inputs stay with the coordinator. The worker gets
+  only the applicable instructions. Keep the brief unchanged for transport retries.
+- Direct maps to meta.workflowTier `small-direct`. For the legacy direct card,
+  run evaluate with --actual direct before launch, only proceed on a direct
+  recommendation for an explicit Direct choice. Add --record for this unbound
+  evaluation only if collecting. Auto observations never authorize a direct task.
+- Standard uses `single-track`, implementationAuthorized=true, a real
+  tddExemptReason explaining why full adversarial TDD is unnecessary, and
+  `plan` as 1–12 concrete steps. Required RED verification still applies.
+  Do not set reserved launch fields standard or critical. If full TDD, blind
+  planning, planning-only approval or a non-shared host is required, choose
+  the existing compatible route with the user. Never silently bypass a gate.
+- Explicit Deep and Critical use `tdd`. Use --tier high-risk for Deep-level
+  or higher risk and every Critical task. CR tier is separate from strategy.
+
+Reassess if new evidence changes scope or invalidates a floor. Hold affected
+work, report the evidence, decision it can change and cost of the next step.
+Respect existing incident, budget, approval and autonomous-mode boundaries.
+No live automatic upgrade, downgrade, arbitration or spending is authorized here.
+
+## Evaluate changes offline
+
+With [collection enabled](insights.md), bound starts with a strategy or shadow
+and an assessment store one pseudonymous policy observation. Standard also
+records its checklist and reviewer dispositions. For other runs the host uses
+[quality events](observability.md#quality-events) to record verified findings,
+test reuse, skips, rework and later feedback. Never infer them from elapsed time.
+
+~~~bash
+python3 -B "$POLICY" replay --repo "$REPO" --days 30
+python3 -B "$PLUGIN_ROOT/scripts/t3-insights.py" quality --repo "$REPO" --days 30
+~~~
+
+Replay applies the current rules to recorded assessments. For a private JSONL
+fixture use --file instead of --repo, with actual and assessment per row, optional
+recommended, ordered reviewers and findings in the quality event format. Compare
+actual and previous recommendations separately. Direct would omit every review
+slot, Standard retains the first, full routes omit none. Only matched findings
+with a known original order contribute to replayed discovery counts. Missing
+reports and old observations without order cannot establish zero misses. Without
+any matched reports from omitted slots, the discovery result is null. See
+reviewer_coverage for partial or mismatched reports. Multiple
+policy events in one task are excluded. Findings from omitted slots identify risks
+to investigate, never a measured defect rate under a different policy.

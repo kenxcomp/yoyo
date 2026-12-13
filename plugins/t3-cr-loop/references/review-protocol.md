@@ -4,6 +4,8 @@ Authoritative hot-path review loop shared by `t3-cr-loop`, `t3-cr-loop-merge`, a
 
 > **On-demand cold-path reference**: read `<PLUGIN_ROOT>/references/edge-cases.md` **ONLY** when triggered by: first-run onboarding (`CONFIGURED=0` / `reconfigure` / `NEEDS_PROVIDER_AUTH=1`), review reference or report failures, async crash/retry/partial failure (`3c`), multi-model council merge (`3d`), rule edits (`4h` `needs-human`), low-ROI P2 known-risk gate (`4r` `RISK_ACCEPTABLE=1`), circuit-breaker stop (`4c` `STOP_REQUIRED=1` / `PURPOSE=stop`), UX interaction edits (`5a`), or non-converged handoff (`9a`).
 
+For a bound Yoyo workflow with local metrics enabled, the host records [quality events](../../t3-workflow/references/observability.md#quality-events) after adjudication. Match each original reporter to the predeclared council order (slot1, slot2, …), keep a common cause ID for duplicates and distinguish false positives and decisions. Include actual reruns, skips and rework. Do not infer unobserved attribution. Skip this integration for standalone reviews. Observation failures cannot change a review gate.
+
 ## Core Design & Security Boundary
 
 1. **Council on high-leverage rounds, single model on fast rounds**: `initial-full` & `step-back` run parallel multi-model council via `delegate_task`; `incremental`, `confirmation-full`, and `post-rebase-confirmation` run the default single reviewer.

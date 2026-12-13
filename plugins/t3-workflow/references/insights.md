@@ -22,20 +22,25 @@ a different identity. There is no need to reopen a coordinator thread.
 
 ## Getting data
 
-Set `T3_WORKFLOW_METRICS=1` in **each** coordinator and worker environment running
+Collection is off by default. An explicit global metrics preference applies when
+the environment variable is absent. To override it per process, set
+`T3_WORKFLOW_METRICS=1` in **each** coordinator and worker environment running
 `t3-flow.py` before dispatch. In isolated shells prefix each invocation, for example
 `T3_WORKFLOW_METRICS=1 python3 -B "$FLOW" prepare ...` with the normal arguments.
 An export in a separate terminal may not reach T3. The report flag describes only
-the current CLI process. This skill does not turn collection on. Unset the variable
-to stop future writes. Missing history cannot be reconstructed from a new chat.
+the current CLI process. This skill does not turn collection on. Set the variable
+to `0` to stop writes in that process. Missing history cannot be reconstructed from a new chat.
 
-The current instrumented path covers protocol handoffs. Legacy cards, ordinary direct
+Instrumented paths include protocol handoffs, recorded policy decisions and Standard review checkpoints. Legacy cards, ordinary direct
 work and uninstrumented agents may leave no records. No task minimum unlocks these.
 For actual provider counters use [trusted local usage imports](observability.md#optional-local-collection).
 Optionally supply `effort` and `problem` on those JSONL records if independently observed.
 Omit unknown labels. A provider's default must not be guessed from today's settings.
 
-The CLI writes JSON to stdout. To analyze on a different account, explicitly save a
+The CLI writes JSON to stdout by default. Every view also accepts `--format markdown`.
+Use `--export NEW_FILE` only on request. It creates a private local file and refuses to
+replace existing files or links. The report includes aggregates and pseudonymous
+aliases only. To analyze on a different account, explicitly save a
 report in a private file and supply it to the reviewing agent. Reports contain pseudonymous
 identifiers and activity counts. Do not publish them or send them to model search sites.
 
@@ -65,6 +70,50 @@ identifiers and activity counts. Do not publish them or send them to model searc
   cache conventions and actual observations separate. Run coverage counts distinct
   observed runs per task, including imported usage. Missing run IDs limit that denominator.
 - Quality, unique reviewer discoveries, exact bills, task complexity and regressions
-  are not recorded by the handoff counters. Request relevant evidence if a decision
+  require separate evidence beyond handoff counters. Request relevant evidence if a decision
   depends on them. Compare accepted results per unit of time or cost only when outcomes
   and costs exist. Never infer a best model from a raw token total.
+
+## Quality and shadow comparisons
+
+Use `quality --repo "$REPO" --days 30` for a stage breakdown. All views include
+quality totals. The observation window follows task starts, so use a larger window
+for recent feedback about older deliveries. The [quality event contract](observability.md#quality-events)
+describes trusted imports and explicit feedback.
+
+- Compare `quality.coverage` with all observed and delivered tasks. Findings, test
+  outcomes and feedback come from separate records. Missing reports can hide genuine
+  problems. No feedback does not mean clean delivery. Feedback event totals include
+  separate incidents. `feedback_tasks` counts distinct tasks per outcome, which may
+  overlap. A test skip says nothing about whether the skipped check was necessary.
+- `findings.confirmed` counts confirmed source reports. `confirmed_classes` counts
+  distinct confirmed causes within each task. `unique_confirmed` requires exactly
+  one observed reporter after including duplicates. Multiple reviewers on one
+  confirmed cause yield one shared class. False positives and decisions are separate.
+  The highest confirmed severity wins. Repeated reports from the same reviewer
+  leave the class count unchanged. These counts depend on complete, accurate
+  attribution. An omitted source can make a shared discovery appear unique.
+- `shadow` compares actual tiers with recommendations by policy version and risk.
+  Multiple policy events in one task are ambiguous and excluded. The report and
+  offline replay also exclude tasks with damaged or interrupted records from
+  policy comparison. The scan still reports those gaps. A supplied assessment
+  provides the risk group through its impact field. The omitted-reviewer
+  table counts observed contributions from reviewers the proposed strategy would
+  have dropped. Investigate each uniquely confirmed P0/P1. The
+  `omitted_shared_p0_p1` counter additionally captures severe classes reported by
+  multiple people who would all have been omitted. Missing reviewer rows
+  or omitted lists leave the impact unknown. A declared reviewer order that
+  disagrees with finding authors increments `unmatched_reports` and excludes
+  the task from omission attribution. `with_omitted_reports` counts tasks where
+  at least one omitted reviewer reported a finding. `partial_omitted_reports`
+  is the subset with gaps. `without_omitted_reports` counts tasks with named
+  omissions but no reports from those reviewers. With no such evidence, discovery
+  counts remain null. Even partial reports can overstate exclusive credit.
+  Table limits are 40 groups with
+  severe discoveries first. Aggregate counts include groups outside the table.
+- Keep observed delivery outcomes with the actual tier. A retrospective recommendation
+  cannot reveal how the task would have ended with a smaller team. In particular,
+  a problem shared by two omitted reviewers could still escape review. Review rework,
+  test coverage, provider usage, waiting time and post-delivery feedback together.
+  Report unknown manual investigation time, unmetered retries and missing feedback
+  before estimating savings. Preserve current safeguards where evidence is incomplete.

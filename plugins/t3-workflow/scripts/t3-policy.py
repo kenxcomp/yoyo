@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Read strategy preferences, preview a recommendation or replay historical inputs."""
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "model-settings")]
+from communication.contracts import decode, encode, require, validate
+from communication.state import project_key
+from policy.preferences import read_preferences, TIERS
+from policy.routing import evaluate, record, replay, validate_strategy
+from settings import Settings
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cmds = cli.add_subparsers(dest="op", required=True)
+    for op in ("preferences", "evaluate"):
+        c = cmds.add_parser(op)
+        c.add_argument("--repo", type=Path, default=Path.cwd())
+        c.add_argument("--coordinator", required=True)
+        c.add_argument("--task", required=True)
+        if op == "evaluate":
+            c.add_argument("--risk", type=Path, required=True)
+            c.add_argument("--actual", choices=TIERS, required=True)
+            c.add_argument("--reviewer", action="append", default=[])
+            c.add_argument("--record", action="store_true", help="save one opt-in comparison for legacy tasks")
+    c = cmds.add_parser("replay")
+    source = c.add_mutually_exclusive_group(required=True)
+    source.add_argument("--repo", type=Path)
+    source.add_argument("--file", type=Path, help="JSONL of actual and assessment objects")
+    c.add_argument("--days", type=int, default=30)
+    c = cmds.add_parser("validate")
+    c.add_argument("kind", choices=("risk", "strategy", "disposition"))
+    c.add_argument("file", type=Path)
+    args = cli.parse_args()
+    if args.op == "validate":
+        data = decode(args.file.read_bytes())
+        if args.kind == "disposition":
+            from policy.standard import validate_disposition
+            validate_disposition(data)
+        elif args.kind == "strategy":
+            validate_strategy(data)
+        else:
+            validate(args.kind, data)
+        return {"valid": True}
+    if args.op == "replay":
+        if args.file:
+            with args.file.open("rb") as rows:
+                return replay(decode(line) for line in rows if line.strip())
+        from observability.insights import policies
+        require(args.days > 0, "invalid window")
+        events, health = policies(project_key(args.repo), args.days)
+        return dict(replay(events), scan=health)
+    require(args.coordinator.strip() and args.task.strip(), "missing scope")
+    project = project_key(args.repo)
+    keys = Settings(args.repo, args.coordinator, args.task).keys
+    prefs = read_preferences(keys)
+    if args.op == "preferences":
+        return prefs["effective"]
+    result = evaluate(decode(args.risk.read_bytes()), args.actual, args.reviewer)
+    if args.record:
+        result["recorded"] = record(project, args.coordinator, args.task, result)
+    return result
+
+
+if __name__ == "__main__":
+    try:
+        print(encode(main()))
+    except (ValueError, TypeError, KeyError, OSError, AttributeError, RecursionError,
+            subprocess.TimeoutExpired) as exc:
+        sys.exit("t3-policy: " + (str(exc) if type(exc) is ValueError else type(exc).__name__))

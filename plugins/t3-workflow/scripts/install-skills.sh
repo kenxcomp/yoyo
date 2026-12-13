@@ -70,13 +70,15 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$MODE" != uninstall ]; then
-  for f in scripts/{t3-flow.py,t3-insights.py,t3-workflow-state.sh} scripts/{t3-autonomous-state,t3-handoff,t3-handoff-thread,t3-delegate-dispatch}.sh \
-           model-settings/{panel,settings,batches,bridge}.py \
-           model-settings/web/{index.html,app.js,elements.js,i18n.js,style.css} \
+  for f in scripts/{t3-flow.py,t3-insights.py,t3-policy.py,t3-quality.py,t3-recommend.py,t3-workflow-state.sh} scripts/{t3-autonomous-state,t3-handoff,t3-handoff-thread,t3-delegate-dispatch}.sh \
+           model-settings/{panel,settings,batches,bridge,profiles}.py \
+           model-settings/web/{index.html,app.js,elements.js,i18n.js,style.css,profile-copy.js,profiles.js,profiles.css} \
+           recommendations/{__init__,cache,evidence,panel}.py \
+           policy/{__init__,preferences,routing,dispatch,standard}.py \
            communication/{__init__,contracts,delivery,state,cards,store,evidence}.py \
-           observability/{__init__,__main__,report,store,insights}.py \
-           references/{communication,stage2,stage3,delivery,incident,insights,observability,model-calibration}.md \
-           references/{command,event}.schema.json; do
+           observability/{__init__,__main__,report,store,insights,quality,quality_report,retention}.py \
+           references/{communication,stage2,stage3,delivery,incident,insights,observability,model-calibration,policy,standard}.md \
+           references/recommend-example.json references/{command,event,risk,strategy,quality-event,disposition}.schema.json; do
     [ -r "$PLUGIN_ROOT/$f" ] || die "missing workflow resource: $f"
   done
 fi

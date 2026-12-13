@@ -1,4 +1,4 @@
-"""Wire contracts. Only the closed, flat schema subset used by our two local
+"""Wire contracts. Only the closed, flat schema subset used by our local
 contracts is supported. Never evaluate a schema supplied by a sender.
 """
 import hashlib
@@ -35,7 +35,7 @@ def digest(obj):
 
 
 def schema(kind):
-    require(kind in ("command", "event"), "unknown contract")
+    require(kind in ("command", "event", "risk", "strategy", "disposition"), "unknown contract")
     return decode((ROOT / "references" / (kind + ".schema.json")).read_bytes())
 
 
@@ -54,6 +54,8 @@ def field(value, spec, name):
         require(spec["minItems"] <= len(value) <= spec["maxItems"], "invalid " + name)
         for item in value:
             field(item, spec["items"], name)
+        if spec.get("uniqueItems"):
+            require(len(value) == len(set(value)), "duplicate " + name)
 
 
 def validate(kind, data):
@@ -65,6 +67,8 @@ def validate(kind, data):
         require(name in data, "missing " + name)
     for k, v in data.items():
         field(v, props[k], k)
+    if kind in ("risk", "strategy", "disposition"):
+        return data
     if kind == "command":
         require(data["op"] == "decision.resolved" or (data["op"] == "stage.resume") == (data["stage"] != 1),
                 "incompatible command and stage")

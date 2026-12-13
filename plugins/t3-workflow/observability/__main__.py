@@ -29,9 +29,18 @@ def main():
                 rejected += 1
         print(json.dumps(dict(accepted=accepted, rejected=rejected)))
         return int(rejected > 0)
-    rows, status = load(**scope, clear=args.action == "clear")
+    try:
+        rows, status = load(**scope, clear=args.action == "clear")
+    except (OSError, ValueError):
+        parser.error("check the private task directory and observation integrity")
     if args.action == "report":
-        print(json.dumps(dict(summarize(rows), storage=status), indent=2, sort_keys=True))
+        result = dict(summarize(rows), storage=status)
+        if any(row["kind"] == "quality" for row in rows):
+            from .quality_report import QualityReport
+            quality = QualityReport()
+            quality.add(rows, result["final_gate"] == "ok", status)
+            result["quality"] = quality.result()
+        print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 
 

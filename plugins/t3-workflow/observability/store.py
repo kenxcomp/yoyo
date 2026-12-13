@@ -99,6 +99,8 @@ def observation(*, project, coordinator, task, event_id, stage, kind, direction,
 
 def key(row):
     # Event identity is independent of collection time, payload size and process.
+    if row["kind"] == "quality":
+        return digest("quality/" + row["event_id"])
     if row["kind"] == "usage":
         # A retry can re-export the same provider delta with different dispatch
         # metadata. Treat changed labels as conflicts, never as new usage.
@@ -139,72 +141,117 @@ def _read(path):
     return decode(path.read_bytes())
 
 
+def collection_enabled():
+    override = os.getenv("T3_WORKFLOW_METRICS")
+    if override is not None:
+        return override == "1"
+    try:
+        from policy.preferences import metrics_enabled
+        return metrics_enabled() is True
+    except Exception:
+        # Standalone collectors and unreadable preferences default to off.
+        return False
+
+
+def publish(project, coordinator, task, row):
+    with directory(project, coordinator, task) as folder:
+        name = key(row)
+        dest = folder / (name + ".json")
+        with tempfile.NamedTemporaryFile(mode="w", dir=folder, suffix=".pending") as tmp:
+            json.dump(row, tmp)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            try:
+                os.link(tmp.name, dest)
+            except FileExistsError:
+                saved = _read(dest)
+                same = dict(saved, timestamp_ms=row["timestamp_ms"]) == row
+                flag = ".replay" if same else ".conflict"
+                try:
+                    os.link(tmp.name, folder / (name + flag))
+                except FileExistsError:
+                    # A third or later import is still recent activity. Keep the
+                    # original immutable row and refresh only our own audit flag.
+                    path = folder / (name + flag)
+                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    try:
+                        info = os.fstat(fd)
+                        if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                                and info.st_nlink == 1 and not info.st_mode & 0o077
+                                and checked_row(path, folder)):
+                            os.utime(fd)
+                    finally:
+                        os.close(fd)
+                return same
+    return True
+
+
 def record(**kwargs):
     """Best effort. A replay succeeds only if its counters match the saved observation."""
-    if os.getenv("T3_WORKFLOW_METRICS") != "1":
-        return False
     try:
-        row = observation(**kwargs)
-        with directory(kwargs["project"], kwargs["coordinator"], kwargs["task"]) as folder:
-            name = key(row)
-            dest = folder / (name + ".json")
-            with tempfile.NamedTemporaryFile(mode="w", dir=folder, suffix=".pending") as tmp:
-                json.dump(row, tmp)
-                tmp.flush()
-                os.fsync(tmp.fileno())
-                try:
-                    os.link(tmp.name, dest)
-                except FileExistsError:
-                    saved = _read(dest)
-                    same = dict(saved, timestamp_ms=row["timestamp_ms"]) == row
-                    flag = ".replay" if same else ".conflict"
-                    try:
-                        os.link(tmp.name, folder / (name + flag))
-                    except FileExistsError:
-                        pass
-                    return same
-        return True
+        if not collection_enabled():
+            return False
+        return publish(kwargs["project"], kwargs["coordinator"], kwargs["task"], observation(**kwargs))
     except Exception:
         # This boundary is intentionally fail-open, including invalid payload/encoding.
         return False
 
 
+def checked_row(path, folder):
+    """Validate originals and audit flags with the same scope and schema rules."""
+    row = _read(path)
+    if (row["project"] != folder.parents[1].name or row["coordinator"] != folder.parent.name
+            or row["task"] != folder.name or key(row) != path.stem):
+        raise ValueError("wrong scope or event identity")
+    if row["kind"] == "quality":
+        from .quality import check_saved
+        check_saved(row)
+        return row
+    args = row.copy()
+    length = args.pop("bytes")
+    if length is not None:
+        integer(length)
+    ids = ("project", "coordinator", "task", "event_id", "batch", "run", "provider", "model", "tokenizer")
+    checked = observation(**args)
+    for field in ids:
+        if args.get(field) is not None:
+            if len(args[field]) != 64 or bytes.fromhex(args[field]).hex() != args[field]:
+                raise ValueError("bad digest")
+            checked[field] = args[field]
+    if dict(checked, bytes=length) != row or (row["source"] != "bytes" and length is not None):
+        raise ValueError("invalid record")
+    return row
+
+
 def _records(folder, *, clear=False):
     rows = []
     status = dict(interrupted=0, malformed=0, replayed_events=0, conflicts=0)
-    flags = {".pending": "interrupted", ".replay": "replayed_events", ".conflict": "conflicts"}
+    flags = {".replay": "replayed_events", ".conflict": "conflicts"}
+    paths = []
+    audits = set()
     for path in folder.iterdir():
+        if path.suffix == ".pending":
+            status["interrupted"] += 1
+            continue
         if path.suffix not in {*flags, ".json"}:
             continue
-        if clear:
-            path.unlink()
-            continue
-        if path.suffix in flags:
-            status[flags[path.suffix]] += 1
-            continue
         try:
-            row = _read(path)
-            # Reconstruct the allowlist before any stored fields can reach a report.
-            if (row["project"] != folder.parents[1].name or row["coordinator"] != folder.parent.name
-                    or row["task"] != folder.name):
-                raise ValueError("wrong scope")
-            args = row.copy()
-            length = args.pop("bytes")
-            if length is not None:
-                integer(length)
-            ids = ("project", "coordinator", "task", "event_id", "batch", "run", "provider", "model", "tokenizer")
-            checked = observation(**args)
-            for field in ids:
-                if args.get(field) is not None:
-                    if len(args[field]) != 64 or bytes.fromhex(args[field]).hex() != args[field]:
-                        raise ValueError("bad digest")
-                    checked[field] = args[field]
-            if (dict(checked, bytes=length) != row or key(row) != path.stem
-                    or (row["source"] != "bytes" and length is not None)):
-                raise ValueError("invalid record")
-            rows.append(row)
-        except (TypeError, ValueError, KeyError, OSError, AttributeError, RecursionError):
+            row = checked_row(path, folder)
+            paths.append(path)
+            if path.suffix in flags:
+                audits.add(path.stem)
+                status[flags[path.suffix]] += 1
+            else:
+                rows.append(row)
+        except (TypeError, ValueError, KeyError, OSError, AttributeError, RecursionError, ImportError):
             status["malformed"] += 1
+    status["malformed"] += len(audits - {key(row) for row in rows})
+    if clear:
+        if status["malformed"] or status["interrupted"]:
+            raise ValueError("inspect malformed or interrupted task before clearing")
+        for path in paths:
+            path.unlink()
+        rows.clear()
     return rows, status
 
 

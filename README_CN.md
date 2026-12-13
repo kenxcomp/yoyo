@@ -89,11 +89,19 @@
 
 [**T3 Workflow**](plugins/t3-workflow) 还提供三个技能。用 `/t3-handoff` 交接已确认的设计，用 `/t3-task-cleanup` 清理任务创建的资源，用 `/t3-autonomous-mode` 开启无人值守。自主模式默认关闭，开启后可以自动处理高风险决策，并将满足条件的 PR 合并到允许的目标分支。
 
+### 选择任务档位和模型方案
+
+升级后原流程与已有角色配置继续生效。在 `/t3-model-settings` 中可以分别调整[任务档位](plugins/t3-workflow/references/policy.md)和模型方案。**Standard** 适合需要独立审查、又无需完整三阶段的任务。它在同一个任务线程中完成短计划、实现、验证和独立复审。**Auto** 保持原流程并给出建议，开启统计后可回放差异。Direct、Deep 和 Critical 可按风险与授权显式选择。
+
+- **最佳表现**按角色能力排名。**最佳性价比**比较达到质量要求后每项验收通过的成本，包含重试。两套方案都按问题类型选择有证据支持的高性价比推理强度。也可以复制为**自定义**，再按自己的习惯修改、保存。
+- 榜首不可用时置灰，并突出当前订阅内可用的候选。若服务商没有提供订阅信息，需要在本机确认覆盖范围。仅能在目录中看到模型不足以确认权益。统筹和新线程交接仅展示建议。
+- 首次使用可向 Agent 说「用 `/t3-model-settings` 联网校准模型与推理强度，先给我预览」。[校准流程](plugins/t3-workflow/references/model-calibration.md)由宿主 Agent 查证公开资料。无可靠数据时保留空缺。可选的打开时检查和跟随新版本默认关闭，证据满 7 天或模型目录变化会提示重新校准。启用新版本需要授权。
+
 ### 查看项目的工作流报告
 
-任务开始前，在统筹线程和执行线程运行 `t3-flow.py` 的环境里都设置 `T3_WORKFLOW_METRICS=1`。交接记录保存在本机，直接执行的任务可能不留记录，以前的任务也无法补采。诊断没有最低样本量要求。要查看实际 token 用量，需[导入服务商的用量记录](plugins/t3-workflow/references/observability.md#optional-local-collection)。
+采集默认关闭。任务开始前，在模型面板的全局范围开启本机统计，或在统筹线程和执行线程运行 `t3-flow.py` 的环境里都设置 `T3_WORKFLOW_METRICS=1`。交接记录保存在本机，直接执行的任务可能不留记录，以前的任务也无法补采。诊断没有最低样本量要求。要查看实际 token 用量，需[导入服务商的用量记录](plugins/t3-workflow/references/observability.md#optional-local-collection)。
 
-用同一个本机账号运行 `/t3-insights project --repo /path/to/project --days 30`，查看近 30 天的报告。把 `project` 换成 `optimize` 可排查重试和失败，换成 `models` 可按模型查看已导入的用量。只有需要汇总所有项目时，才使用 `/t3-insights overview`。
+用同一个本机账号运行 `/t3-insights project --repo /path/to/project --days 30`，查看近 30 天的报告。把 `project` 换成 `optimize` 可排查重试和失败，换成 `models` 可按模型查看已导入的用量。换成 `quality` 可查看独有发现、返工、反馈和影子评估。在 Yoyo 新开线程时，`--repo` 指向实际执行任务的项目。一次交付即可核对采集，5–10 个同类任务可开始找规律，比较策略时建议每组先积累 20–30 个样本。[样本建议](plugins/t3-workflow/references/insights.md)不代表统计保证。只有需要汇总所有项目时，才使用 `/t3-insights overview`。
 
 ## 旧版插件
 

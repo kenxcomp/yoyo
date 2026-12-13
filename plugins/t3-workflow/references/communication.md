@@ -1,6 +1,6 @@
 # Local dispatch and recovery
 
-Use for **new three-stage** tasks on the same machine with the same Git common directory and installed plugin.
+Use for new three-stage or Standard tasks sharing one host, Git common directory and plugin.
 Run from the coordinator checkout. Resolve FLOW to the absolute scripts/t3-flow.py inside the
 installed t3-workflow plugin, never a script from the task under review. Use private files outside
 the checkout for inputs. Never copy credentials or a panel URL. All IDs below come from observed
@@ -81,7 +81,8 @@ Workers must use this workflow file for every planning, TDD or CR batch, includi
 ## Recovery
 
 Run `python3 -B "$FLOW" status "${scope[@]}"` and reconcile against live tools. A prepared request without
-a binding may already be running. Only for an unknown transport outcome repeat the exact prepare with
+a binding may already be running. Only for an unknown transport outcome recheck the frozen batch
+via panel.py batch with live capabilities. Stop on failure. Repeat prepare with
 `--retry ORIGINAL_REQUEST_ID` and original batch, inputs and channel. The host must deduplicate by
 clientRequestId. If uncertain, hold. A bound request resumes observation of that same run. Never change
 channel or repeat a push after a lost response. For an already consumed completion, restore the next
@@ -95,6 +96,6 @@ remote effects and pending work. Use a fresh batch with `prepare ... --stage N -
 (approved instructions only), queue without freshContext and bind the new run. This never grants
 implementation or publication. Use --approve-plan for the distinct planning-only transition.
 Before initialization, retain the original brief and verify the original baseline. At stage entry
-rerun context using the new request ID. On interrupted approval finish activation before marking
+rerun context for stages 2–3 only. Standard resumes the same context and checkpoint. On interrupted approval finish activation before marking
 implementation authorized in workflow state. If the HEAD no longer matches, stop automatic recovery. An interrupted host with no
 valid terminal output requires reconciliation of the original run, not a synthetic success.

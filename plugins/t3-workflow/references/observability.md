@@ -6,16 +6,16 @@ The pinned baseline is `fbc2247822f9ed5b7a8811a76959c7daa67a369c`. The compariso
 
 | Scenario | Historical bytes | Message trial | Output trial |
 | --- | ---: | ---: | ---: |
-| A small direct | 12,016 | 18,421 | 20,111 |
-| B local / no Trellis | 98,843 | 61,841 | 66,999 |
-| B mock PR | 100,018 | 62,118 | 67,276 |
-| B signed UI / mock PR | 100,392 | 62,557 | 67,715 |
-| C local / Trellis + TDD | 255,579 | 190,139 | 195,297 |
-| C mock PR | 256,754 | 190,416 | 195,574 |
-| C signed UI / mock PR | 257,128 | 190,855 | 196,013 |
-| D planning pause and approval | 99,595 | 66,436 | 73,284 |
-| E1 interrupted and recovered | 100,912 | 62,751 | 69,665 |
-| E2 concurrent small direct | 12,019 | 18,432 | 20,122 |
+| A small direct | 12,016 | 18,525 | 20,215 |
+| B local / no Trellis | 98,843 | 61,945 | 67,103 |
+| B mock PR | 100,018 | 62,222 | 67,380 |
+| B signed UI / mock PR | 100,392 | 62,661 | 67,819 |
+| C local / Trellis + TDD | 255,579 | 190,243 | 195,401 |
+| C mock PR | 256,754 | 190,520 | 195,678 |
+| C signed UI / mock PR | 257,128 | 190,959 | 196,117 |
+| D planning pause and approval | 99,595 | 66,540 | 73,388 |
+| E1 interrupted and recovered | 100,912 | 62,855 | 69,769 |
+| E2 concurrent small direct | 12,019 | 18,536 | 20,226 |
 
 A and E2 measure the **cost of opting into the trial**. Keep the existing direct route. Loading the entire communication procedure outweighs the shorter startup message. The sampled traffic for three-stage cases is lower in both channels. Prefer message unless the host can support and resume structured output. A three-stage output run without retries or pauses adds six copies of the schema, three inside script returns and three in host calls.
 
@@ -49,7 +49,7 @@ For live validation, pair at least three tasks per class on identical models, ef
 
 ## Optional local collection
 
-Set `T3_WORKFLOW_METRICS=1` in the workflow script environment before dispatch. Unset it to stop collection. The dispatch CLI records only events it can observe locally. A prepared command or generated result measures local text, with no proof of provider delivery. Missing records cannot be recovered by asking the model to repeat the content. Metrics never grant authorization or determine readiness.
+Collection defaults to off. The global workflow metrics setting applies when the environment variable is absent. Set `T3_WORKFLOW_METRICS=1` before dispatch to opt in for a script process or `T3_WORKFLOW_METRICS=0` to disable it. Unreadable preferences default to off. The dispatch CLI records only events it can observe locally. A prepared command or generated result measures local text, with no proof of provider delivery. Missing records cannot be recovered by asking the model to repeat the content. Metrics never grant authorization or determine readiness.
 
 Use the exact project key, coordinator thread ID and task ID from `taskMeta.modelConfig._routing`. Run these commands from the installed Workflow plugin root.
 
@@ -75,4 +75,64 @@ in their own groups. Older readers may classify labelled rows as malformed.
 
 Import accepts only usage events with unique JSON keys. Use stable event IDs for re-imports and unique IDs for distinct snapshots. A changed attempt or role for the same run and usage event is a conflict. `delta` is for non-overlapping increments. `cumulative` needs one snapshot containing all maxima for that run. Mixed modes, conflicting batches or models within a run and incomparable snapshots are flagged. Missing counters are unknown (`null` or empty groups). Native totals are never reconstructed from cache, reasoning or partial counts. For `estimate`, supply a versioned tokenizer identifier. Estimates and actual usage stay separate. Coverage includes only observed run IDs, including imports. A missing start or gate leaves elapsed time unknown.
 
-Records under `~/.t3-workflow-observations/` persist until explicitly cleared. Project, coordinator, task, event, model, provider, run, batch and tokenizer identifiers are hashed. Files contain allowlisted labels, time and counts only. Neither prompt bodies nor paths, configuration, links or credentials are stored. Private directories and files use modes 0700 and 0600. Writers atomically publish one event and never wait for report or cleanup locks. A busy lock, unsafe directory or measurement error can lower coverage. Reports expose interrupted writes, malformed files, replayed event identities and conflicting counts. A conflict preserves the first observation. Clear only after writers for that task have finished.
+Records under `~/.t3-workflow-observations/` persist until explicitly cleared or pruned. Project, coordinator, task, event, model, provider, run, batch and tokenizer identifiers are hashed. Files contain allowlisted labels, time and counts only. Neither prompt bodies nor paths, configuration, links or credentials are stored. Private directories and files use modes 0700 and 0600. Writers atomically publish one event and never wait for report or cleanup locks. A busy lock, unsafe directory or measurement error can lower coverage. Reports expose interrupted writes, malformed files, replayed event identities and conflicting counts. A conflict preserves the first observation. Clear only after writers for that task have finished.
+
+## Quality events
+
+Only record observed evidence. For a trusted local JSONL export, supply one
+[quality event](quality-event.schema.json) per line (8 KiB maximum including newline).
+The collector validates the closed schema, rejects duplicate JSON keys and hashes
+event IDs, reviewer IDs, ordered and omitted reviewer IDs and finding IDs before writing. No
+titles, evidence text, locations, messages, links, paths or payload fields are accepted.
+Use opaque IDs only. Keep source material private and outside this observation store.
+
+```jsonl
+{"v":1,"kind":"policy","event_id":"initial-strategy","policy_version":1,"actual":"deep","recommended":"standard","risk":"medium","omitted_reviewers":["slot2","slot3"]}
+{"v":1,"kind":"finding","event_id":"r1:slot3:0","stage":3,"reviewer":"slot3","finding":"C1","severity":"P1","outcome":"confirmed"}
+{"v":1,"kind":"finding","event_id":"r1:slot2:0","stage":3,"reviewer":"slot2","finding":"C1","severity":"P1","outcome":"duplicate"}
+{"v":1,"kind":"test","event_id":"suite1:reuse","stage":3,"outcome":"reused"}
+{"v":1,"kind":"rework","event_id":"r2:fix","outcome":"fix"}
+{"v":1,"kind":"feedback","event_id":"incident7:rollback","outcome":"rollback"}
+```
+
+- Use the same stable task-scoped event ID for each retry. A changed body with the
+  same ID conflicts and preserves the first record. The CLI counts identical retries
+  as accepted, reports rejected lines and exits nonzero on any rejection. Valid lines
+  persist even in a partially rejected batch. An optional stage is 0–3.
+- Record one policy per task. Supply the ordered reviewer list before observing
+  results when using the policy evaluator. A hand-imported policy can omit the
+  omission list if unknown. The optional `reviewers` array preserves the original
+  order for offline [replay](policy.md#evaluate-changes-offline). Only a validated [risk assessment](risk.schema.json)
+  in `assessment` supports re-evaluation. If supplied together, `risk` must
+  equal `assessment.impact`. Omit unavailable evidence.
+- Reuse the same finding ID for a root cause across reviews within a task. Assign
+  one outcome per source, distinguishing confirmed issues, corroborating duplicates,
+  false positives and decisions. Use stable reviewer IDs matching the policy.
+  Keep task IDs, slot meanings and versions consistent when comparing samples.
+- Test outcomes distinguish `ran`, `failed`, `reused` and `skipped`. Rework outcomes are
+  `fix`, `reopen` and `redesign`. Reserve feedback for explicitly observed post-delivery
+  `regression`, `reopen`, `rollback` or `clean` evidence. Feedback never marks a gate passed.
+
+Run from the plugin root. Use an existing workflow state file whose routing matches
+the checkout and coordinator, or provide the original coordinator and task IDs.
+Direct IDs allow feedback after the original worktree has been retired. Verify the
+association first. No chat history, PR or user feedback is automatically searched.
+
+```bash
+python3 -B scripts/t3-quality.py import --repo "$REPO" --workflow "$WORKFLOW_STATE" < "$QUALITY_JSONL"
+python3 -B scripts/t3-quality.py feedback --repo "$REPO" --coordinator "$COORDINATOR_THREAD_ID" --task "$TASK_ID" --event-id incident7:reopen --outcome reopen
+python3 -B scripts/t3-insights.py quality --repo "$REPO" --days 30
+```
+
+## Local retention
+
+Turning off collection preserves existing history. To preview project-scoped expiry,
+run `python3 -B scripts/t3-quality.py prune --repo "$REPO" --keep-days 90`.
+Only on explicit cleanup authorization, append `--apply` to clear all observations
+(including usage and audit flags) for eligible tasks. The command keeps a task
+together until both its newest event and newest file modification are older than
+the cutoff. Repeated imports refresh the audit flag modification time while
+preserving the original event timestamp. Busy, malformed and interrupted tasks
+are skipped. Both task clear and project prune validate scope, record names and
+audit flag contents before removal. Clear stops if inspection is required. The scan reports
+coverage gaps. Empty hashed directories remain. Exports have independent lifetimes.

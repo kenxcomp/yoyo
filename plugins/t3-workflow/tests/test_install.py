@@ -73,6 +73,10 @@ class Installation(unittest.TestCase):
 
     def test_missing_runtime_resource_fails_check(self):
         for name, file in (
+            ("t3-workflow", "policy/standard.py"),
+            ("t3-workflow", "recommendations/evidence.py"),
+            ("t3-workflow", "model-settings/web/profiles.js"),
+            ("t3-workflow", "references/quality-event.schema.json"),
             ("t3-workflow", "communication/cards.py"),
             ("t3-workflow", "scripts/t3-insights.py"),
             ("t3-workflow", "observability/insights.py"),

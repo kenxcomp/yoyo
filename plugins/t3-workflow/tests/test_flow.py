@@ -22,7 +22,7 @@ SCOPE = ["--coordinator", "coord", "--task", "T42"]
 T3 = [*SCOPE, "--project", "p1"]
 
 
-class Flow(unittest.TestCase):
+class FlowFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -71,6 +71,8 @@ class Flow(unittest.TestCase):
         workflow = private / "t3-workflow-state.json"
         scope = (["--workflow", workflow] if workflow.exists() else
                  ["--thread", "coord", "--task", "T42", "--override", self.pins])
+        if roles.startswith("CR_"):
+            scope.extend(["--script", ROOT.parent / "t3-cr-loop/scripts/t3-cr-state.sh"])
         return json.loads(subprocess.check_output([
             sys.executable, "-B", ROOT / "model-settings/panel.py", "batch",
             "--repo", self.worker, "--capabilities", self.caps, "--id", name,
@@ -131,6 +133,8 @@ class Flow(unittest.TestCase):
                         "--status", "completed", *(["--idle"] if idle else []),
                         *(["--publication", self.file("pr", pr)] if pr else []), ok=ok)
 
+
+class Flow(FlowFixture):
     def test_panel_binds_host_and_pins_to_real_workflow(self):
         missing = self.cli("prepare", *T3, "--stage", "1", "--batch", "unknown",
                            "--launch", self.file("brief", self.launch), ok=False)
@@ -399,3 +403,38 @@ class Flow(unittest.TestCase):
         with transaction(self.repo, "coord", "other") as row:
             self.assertFalse(row)
         self.cli("status", "--task", "T42", "--coordinator", "other", ok=False)
+
+    def test_auto_from_panel_keeps_original_flow_and_records_the_suggestion(self):
+        from observability.insights import policies
+        from policy.preferences import read_preferences, save_preferences
+        keys = self.settings.keys
+        save_preferences(keys, revision=read_preferences(keys)["revision"], scope="task",
+                         tier="auto", shadow=None, metrics=None)
+        self.launch.update(risk=dict(v=1, complexity="medium", exposure="low", recoverability="high",
+                                     impact="low", uncertainty="low", signals=[]),
+                           reviewers=["slot1", "slot2"])
+        card = self.first()
+        self.assertNotIn("standard.md", card["message"])
+        self.assertNotIn("slot2", card["message"])
+        self.assertEqual(self.consume(self.child("result"))["action"], "ready")
+        events, _ = policies(state.project_key(self.repo))
+        self.assertEqual(len(events), 1)
+        self.assertEqual((events[0]["actual"], events[0]["recommended"]), ("deep", "standard"))
+        self.assertEqual(events[0]["omitted_reviewers"], events[0]["reviewers"][1:])
+
+    def test_recovery_evidence_required_before_stage_three(self):
+        self.first()
+        self.consume(self.child("result"))
+        self.prepare(2)
+        self.bind("r2")
+        with transaction(self.repo, "coord", "T42") as record:
+            # Isolate this gate from the TDD contract and replay engine.
+            record.update(recoveryTest=True)
+        self.assertIn("recovery:", self.child("context"))
+        self.workflow("patch", stage="stage2-implementing")
+        self.workflow("record-calibration", status="passed", alignmentSummary="aligned", verifiedTests=["unit"])
+        self.assertIn("missing recovery verification", self.child("result", ok=False))
+        self.workflow("patch", stage="stage2-implementing")
+        self.workflow("record-calibration", status="passed", alignmentSummary="aligned",
+                      verifiedTests=["unit", "recovery:restore#1"])
+        self.assertEqual(self.consume(self.child("result"))["action"], "ready")

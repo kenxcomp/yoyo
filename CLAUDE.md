@@ -6,7 +6,7 @@
 - [T3 Tri-Plan](plugins/t3-tri-plan/README.md) owns independent proposals, blind judging, design review and Trellis activation.
 - [T3 CR Loop](plugins/t3-cr-loop/README.md) owns review rounds and the local stop, local merge and PR workflows.
 
-See [ADR 001](docs/agent-architecture.md) for stage authority, evidence and recovery.
+See [ADR 001](docs/agent-architecture.md) for stage authority, evidence and recovery, and [ADR 002](docs/execution-policy.md) for strategy, recommendations and shadow evaluation.
 
 ## Plugin layout
 
@@ -20,6 +20,9 @@ Run the relevant suites from the repository root.
 
 ```bash
 python3 -B -m unittest discover -s plugins/t3-workflow/model-settings
+python3 -B -m unittest discover -s plugins/t3-workflow/recommendations
+node --test plugins/t3-workflow/model-settings/test_i18n.mjs
+python3 -B plugins/t3-workflow/benchmarks/replay.py verify-baseline
 bash plugins/t3-workflow/scripts/test-t3-workflow-state.sh
 bash plugins/t3-workflow/scripts/test-t3-autonomous-state.sh
 bash plugins/t3-workflow/scripts/test-t3-handoff.sh

@@ -5,6 +5,7 @@ import re
 from statistics import median
 import time
 
+from .quality_report import QualityReport
 from .report import summarize
 from .store import check_directory, digest, read_existing
 
@@ -67,6 +68,25 @@ def cohorts(project, since, now, health):
         yield ident[:16], rows, start, status
 
 
+def policies(project, days=30):
+    """Validated, pseudonymous task decisions for offline policy replay."""
+    if not project or type(days) is not int or days < 1:
+        raise ValueError("project and positive days required")
+    now = time.time_ns() // 1_000_000
+    health = Counter()
+    events = []
+    for _, rows, _, status in cohorts(project, now - days * DAY, now, health):
+        decisions = [r["data"] for r in rows if r["kind"] == "quality" and r["data"]["kind"] == "policy"]
+        if decisions and (status["malformed"] or status["interrupted"]):
+            health["incomplete_policy_tasks"] += 1
+        elif len(decisions) == 1:
+            findings = [r["data"] for r in rows if r["kind"] == "quality" and r["data"]["kind"] == "finding"]
+            events.append(dict(decisions[0], findings=findings))
+        elif decisions:
+            health["ambiguous_policy"] += 1
+    return events, health
+
+
 def add_usage(groups, usage, role, model):
     for source, measurements in usage.items():
         for measurement in measurements:
@@ -105,6 +125,7 @@ def report(project, mode, days, *, role=None, model=None, now=None):
     since = now - days * DAY
     health = Counter()
     counts = Counter(tasks=0, delivered=0, without_start=0, without_gate=0, usage_only=0)
+    quality = QualityReport()
     usage = defaultdict(list)
     totals = Counter()
     by_kind = Counter()
@@ -113,6 +134,7 @@ def report(project, mode, days, *, role=None, model=None, now=None):
     durations, volumes, anomalies = [], [], []
     for alias, rows, start, status in cohorts(project, since, now, health):
         summary = summarize(rows)
+        quality.add(rows, summary["final_gate"] == "ok", status)
         counts["tasks"] += 1
         counts["without_start"] += start is None
         counts["without_gate"] += summary["final_gate"] == "unknown"
@@ -129,7 +151,7 @@ def report(project, mode, days, *, role=None, model=None, now=None):
                 if summary["bytes"] is not None:
                     volumes.append(summary["bytes"])
         signals = {k: summary[k] for k in ("retries", "recoveries", "invalid_receipts", "failed_events")}
-        signals["blocked_events"] = sum(r["result"] == "blocked" for r in rows)
+        signals["blocked_events"] = sum(r.get("result") == "blocked" for r in rows)
         totals.update(signals)
         if any(signals.values()) or status["conflicts"]:
             anomalies.append(dict(task=alias, conflicts=status["conflicts"], **signals))
@@ -140,6 +162,7 @@ def report(project, mode, days, *, role=None, model=None, now=None):
     result = dict(mode=mode, days=days, since_ms=since, through_ms=now,
                   scope="all_projects" if project is None else "one_project",
                   counts=counts, coverage=coverage, scan=health, events=totals,
+                  quality=quality.result(by_stage=mode == "quality"),
                   observed_bytes=sum(by_kind.values()) if coverage["byte_samples"] else None,
                   by_kind_bytes=by_kind, by_stage_role=dict(sorted(by_stage_role.items())),
                   delivered_with_start=dict(wall_ms=distribution(durations), observed_bytes=distribution(volumes)))

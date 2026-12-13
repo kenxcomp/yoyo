@@ -31,6 +31,10 @@ def recover(record, stage):
     if stage in (2, 3) and current["stage"] == {2: "stage1-planning", 3: "stage2-calibrated"}[stage]:
         state.check_transition(record, stage)
         return head
+    if "standard" in record:
+        require(current["stage"] in ("stage2-implementing", "stage2-calibrated", "completed"),
+                "invalid Standard recovery")
+        return head
     allowed = {1: {"stage2-implementing"} if record["direct"] else {"stage1-planning"},
                2: {"stage2-implementing", "stage2-calibrated"},
                3: {"stage3-cr-pr", "stage2-calibrated"}}

@@ -14,6 +14,8 @@ from communication import cards, delivery, evidence, state
 from communication.contracts import decode, encode, require, validate
 from communication.store import transaction
 from observability import record
+from policy import dispatch, routing, standard
+from policy.preferences import read_preferences
 
 
 def read(path):
@@ -55,10 +57,12 @@ def parser():
                 c.add_argument("--publication", help="observed PR and remote ref JSON file")
                 c.add_argument("--status", required=True, help="observed T3 run status")
                 c.add_argument("--idle", action="store_true", help="observed settled, no pending work")
-    for name in ("context", "result"):
+    for name in ("context", "result", "checkpoint"):
         c = commands.add_parser(name)
         c.add_argument("--request", required=True)
         c.add_argument("--thread", required=True)
+        if name == "checkpoint":
+            c.add_argument("--file", required=True)
         if name == "result":
             c.add_argument("--incident", help="exception-specific JSON fields")
     c = commands.add_parser("project")
@@ -81,15 +85,24 @@ def measure(r, kind, direction, payload, *, role="coordinator", outcome="ok"):
 def worker(root, args, head, current):
     meta = current["taskMeta"]
     task = meta["modelConfig"]["_routing"]["task"]
-    with transaction(root, meta["coordinatorThreadId"], task, write=False) as r:
+    with transaction(root, meta["coordinatorThreadId"], task, write=args.op == "checkpoint") as r:
         cmd = r["command"]
         require(args.request == cmd["request"] and args.thread == r["thread"] == meta["taskThreadId"]
                 and str(root) == r["worker"] and not r.get("event"), "unbound or closed request")
+        if args.op == "checkpoint":
+            require(r.get("run") and r.get("authorized"), "unbound or unauthorized checkpoint")
+            state.check_checkout(root, r, head)
+            state.check_owner(root, r, current)
+            require(state.snapshot(root, "stage3") == (head, current), "state changed during checkpoint")
+            settings = Settings(root, r["coordinator"], task)
+            return standard.checkpoint(r, current, args.proof, head,
+                                       lambda batch, role: delegate_selection(settings, batch, role))
         if args.op == "context":
             stage = cmd["stage"]
             require(stage in (2, 3), "not a fresh handoff")
             checked = state.check_transition(r, stage)
-            card = cards.context_card(cmd, state.project(checked, "stage" + str(stage)))
+            card = cards.context_card(cmd, state.project(checked, "stage" + str(stage)),
+                                      critical=r.get("strategy") == "critical", recovery=r.get("recoveryTest"))
             measure(r, "script", "in", card, role="host")
             return card
         event = {k: cmd[k] for k in ("v", "stage", "task", "request")}
@@ -100,13 +113,24 @@ def worker(root, args, head, current):
                     "invalid incident fields")
             event.update(extra, evidenceRef="incident")
         else:
-            final = r["direct"] or cmd["stage"] == 3
+            final = r["direct"] or "standard" in r or cmd["stage"] == 3
             ref = "delivery" if final else ("plan" if cmd["stage"] == 1 else "calibration")
             event.update(event="task.completed" if final else "stage.completed", evidenceRef=ref)
             state.verify_success(r, event)
         validate("event", event)
         measure(r, "result", "out", event, role="host")
         return event
+
+
+def delegate_selection(settings, batch, role):
+    path = receipt_path(settings, batch)
+    require(path.is_file() and not path.is_symlink(), "missing delegate batch receipt")
+    data = read(path)
+    require(type(data["version"]) is int and data["version"] == 1 and data["batch"] == batch
+            and data["roles"] == [role] and len(data["targets"]) == 1
+            and data["targets"][0]["role"] == role, "wrong delegate scope")
+    slot = data["targets"][0]
+    return {k: slot[k] for k in ("providerInstanceId", "model", "options")}
 
 
 def host_batch(root, args):
@@ -146,17 +170,30 @@ def coordinator(root, args, r, event):
     if args.op == "status":
         require(r, "no request")
         return {k: r[k] for k in ("command", "host", "batch", "attempt", "thread", "run",
-                                  "worker", "event", "receivedHead") if k in r}
+                                  "worker", "event", "receivedHead", "strategy", "assessmentStatus",
+                                  "standard", "review") if k in r}
     host = [args.environment, args.project]
     if args.op == "prepare":
         config, selection = host_batch(root, args)
+        launch = read(args.launch) if args.launch else None
+        route = None
+        if launch is not None:
+            if args.retry:
+                dispatch.configure(launch, None, retry=r)
+            else:
+                keys = Settings(root, args.coordinator, args.task).keys
+                prefs = read_preferences(keys)["effective"]
+                route, args.comparison = dispatch.configure(launch, prefs)
+                require(not route.get("highRisk") or args.tier == "high-risk", "risk requires high-risk CR")
         payload = delivery.prepare(root, r, config=config, selection=selection,
                                    observed=read(args.selection) if args.selection else None,
                                    coordinator=args.coordinator, task=args.task, host=host,
                                    batch=args.batch, stage=args.stage, tier=args.tier,
-                                   launch=read(args.launch) if args.launch else None,
+                                   launch=launch,
                                    retry=args.retry, approve=args.approve_plan, channel=args.channel,
                                    resolution=Path(args.resolution).read_text() if args.resolution else None)
+        if route:
+            r.update(route)
         r["attempt"] = r.get("attempt", 0) + 1 if args.retry else 1
         return payload
     require(r, "no request")
@@ -176,6 +213,8 @@ def observe(args, r, result, event):
             measure(r, "recovery", "in", None)
         elif r["command"]["op"] == "task.start":
             measure(r, "start", "out", None)
+        if getattr(args, "comparison", None):
+            routing.record(r["project"], r["coordinator"], r["task"], args.comparison)
         measure(r, "command", "out", result["message"])
         if "outputSchema" in result:
             measure(r, "schema", "out", result["outputSchema"])
@@ -194,13 +233,20 @@ def main(args):
         validate(args.kind, read(args.file))
         return {"valid": True}
     root = Path.cwd().resolve()
-    if args.op in ("project", "context", "result", "evidence"):
+    if args.op in ("project", "context", "result", "evidence", "checkpoint"):
         head, current = state.snapshot(root)
         if args.op == "project":
             return state.project(current, args.role)
         if args.op == "evidence":
             result = evidence.index(head, current)
             return evidence.render(result) if args.markdown else result
+        if args.op == "checkpoint":
+            args.proof = read(args.file)
+            result = worker(root, args, head, current)
+            meta = current["taskMeta"]["modelConfig"]["_routing"]
+            standard.quality(dict(project=meta["project"], coordinator=meta["thread"], task=meta["task"]),
+                             args.proof)
+            return result
         return worker(root, args, head, current)
     with transaction(root, args.coordinator, args.task, write=args.op != "status") as r:
         event = read_result(args, r) if args.op == "consume" else None

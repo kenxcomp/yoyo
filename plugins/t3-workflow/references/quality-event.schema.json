@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Yoyo quality event v1",
+  "$defs": {
+    "id": {"type":"string","pattern":"^[A-Za-z0-9_][A-Za-z0-9_./:@+-]{0,255}$"},
+    "version": {"type":"integer","enum":[1]},
+    "stage": {"type":"integer","enum":[0,1,2,3]},
+    "tier": {"type":"string","enum":["direct","standard","deep","critical"]}
+  },
+  "oneOf": [
+    {
+      "type":"object", "additionalProperties":false,
+      "required":["v","event_id","kind","actual","recommended","policy_version"],
+      "properties":{
+        "v":{"$ref":"#/$defs/version"},
+        "event_id":{"$ref":"#/$defs/id"},
+        "stage":{"$ref":"#/$defs/stage"},
+        "kind":{"type":"string","enum":["policy"]},
+        "actual":{"$ref":"#/$defs/tier"},
+        "recommended":{"$ref":"#/$defs/tier"},
+        "risk":{"type":"string","enum":["low","medium","high","critical"]},
+        "assessment":{"$ref":"risk.schema.json"},
+        "policy_version":{"type":"integer","minimum":1,"maximum":2147483647},
+        "reviewers":{"type":"array","minItems":0,"maxItems":32,"uniqueItems":true,
+                     "items":{"$ref":"#/$defs/id"}},
+        "omitted_reviewers":{"type":"array","minItems":0,"maxItems":32,"uniqueItems":true,
+                             "items":{"$ref":"#/$defs/id"}}
+      }
+    },
+    {
+      "type":"object", "additionalProperties":false,
+      "required":["v","event_id","kind","reviewer","finding","severity","outcome"],
+      "properties":{
+        "v":{"$ref":"#/$defs/version"},
+        "event_id":{"$ref":"#/$defs/id"},
+        "stage":{"$ref":"#/$defs/stage"},
+        "kind":{"type":"string","enum":["finding"]},
+        "reviewer":{"$ref":"#/$defs/id"},
+        "finding":{"$ref":"#/$defs/id"},
+        "severity":{"type":"string","enum":["P0","P1","P2","P3"]},
+        "outcome":{"type":"string","enum":["confirmed","duplicate","false_positive","decision"]}
+      }
+    },
+    {
+      "type":"object", "additionalProperties":false,
+      "required":["v","event_id","kind","outcome"],
+      "properties":{
+        "v":{"$ref":"#/$defs/version"},
+        "event_id":{"$ref":"#/$defs/id"},
+        "stage":{"$ref":"#/$defs/stage"},
+        "kind":{"type":"string","enum":["test"]},
+        "outcome":{"type":"string","enum":["ran","reused","skipped","failed"]}
+      }
+    },
+    {
+      "type":"object", "additionalProperties":false,
+      "required":["v","event_id","kind","outcome"],
+      "properties":{
+        "v":{"$ref":"#/$defs/version"},
+        "event_id":{"$ref":"#/$defs/id"},
+        "stage":{"$ref":"#/$defs/stage"},
+        "kind":{"type":"string","enum":["rework"]},
+        "outcome":{"type":"string","enum":["fix","reopen","redesign"]}
+      }
+    },
+    {
+      "type":"object", "additionalProperties":false,
+      "required":["v","event_id","kind","outcome"],
+      "properties":{
+        "v":{"$ref":"#/$defs/version"},
+        "event_id":{"$ref":"#/$defs/id"},
+        "stage":{"$ref":"#/$defs/stage"},
+        "kind":{"type":"string","enum":["feedback"]},
+        "outcome":{"type":"string","enum":["regression","reopen","rollback","clean"]}
+      }
+    }
+  ]
+}

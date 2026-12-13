@@ -123,6 +123,8 @@ def check_owner(root, record, state, *, recovering=False):
     require(before_activation or meta["implementationAuthorized"] == record["authorized"],
             "authorization changed")
     require(meta["workflowTier"] == record["workflowTier"], "workflow changed")
+    for key, expected in record.get("standardInputs", {}).items():
+        require(digest(meta[key]) == expected, "approved Standard input changed")
     require(meta["workflowTier"] != "single-track" or meta["tddExemptReason"].strip(),
             "missing TDD exemption")
     require(not state["mergeState"]["activeMergeIntent"] and
@@ -131,7 +133,7 @@ def check_owner(root, record, state, *, recovering=False):
 
 
 def check_transition(record, stage):
-    require(stage in (2, 3) and not record["direct"], "invalid transition")
+    require(stage in (2, 3) and not record["direct"] and "standard" not in record, "invalid transition")
     root = record["worker"]
     head, state = snapshot(root, "stage" + str(stage))
     check_checkout(root, record, head)
@@ -145,16 +147,19 @@ def check_transition(record, stage):
 
 def verify_success(record, event):
     stage = event["stage"]
-    final = record["direct"] or stage == 3
+    final = record["direct"] or "standard" in record or stage == 3
     require(event["event"] == ("task.completed" if final else "stage.completed"),
             "unexpected completion")
     root = record["worker"]
-    gate = None if record["direct"] else ("stage2" if stage == 1 else "stage3")
+    gate = None if record["direct"] else ("stage2" if stage == 1 and "standard" not in record else "stage3")
     head, state = snapshot(root, gate)
     require(head == event["head"], "result does not match HEAD")
     check_checkout(root, record, head)
     check_owner(root, record, state)
     require(record["authorized"], "implementation not authorized")
+    if record.get("recoveryTest") and stage >= 2:
+        require(any(s.startswith("recovery:") and s[9:].strip() for s in
+                    state["planCalibration"]["verifiedTests"]), "missing recovery verification")
     if final:
         cr = state["crState"]
         require(state["stage"] == "completed" and cr["verifiedSha"] == head,
@@ -164,6 +169,9 @@ def verify_success(record, event):
         if not record["direct"]:
             require(cr["lastReviewedHead"] == head and cr["reviewedBaseSha"], "review missing")
             git(root, "merge-base", "--is-ancestor", cr["reviewedBaseSha"], head)
+        if "standard" in record:
+            from policy.standard import verify
+            verify(record, state, head)
         if state["taskMeta"]["publishAuthorized"]:
             require(cr["publishStatus"] == "published" and cr["prUrl"].startswith("https://"),
                     "publication not verified")

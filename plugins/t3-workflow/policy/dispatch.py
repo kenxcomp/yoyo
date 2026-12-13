@@ -1,0 +1,74 @@
+"""Separate the user's chosen execution path from a local shadow assessment."""
+from communication.contracts import digest, require
+from .preferences import TIERS
+from .routing import evaluate, strategy
+
+
+def configure(launch, prefs, *, retry=None):
+    """Strip coordinator-only data before generating the worker message.
+
+    Freeze the inputs at prepare so a panel change cannot reroute a retry.
+    """
+    risk = launch.pop("risk", None)
+    slots = launch.pop("reviewers", [])
+    requested = launch.pop("strategy", None)
+    inputs = digest([risk, slots, requested])
+    meta = launch["meta"]
+    legacy = "direct" if meta["workflowTier"] == "small-direct" else "deep"
+    if retry is not None:
+        require(inputs == retry.get("policyInputs", digest([None, [], None])), "changed strategy on retry")
+        if "standard" in retry:
+            launch["standard"] = retry["standard"]
+        if retry.get("strategy") == "critical":
+            launch["critical"] = True
+        return None
+    require("standard" not in launch and "critical" not in launch, "reserved launch field")
+    selected = requested if requested is not None else prefs["tier"]
+    require(selected in (None, "auto", *TIERS), "invalid strategy")
+    # With no configured strategy, older launch inputs remain valid. Auto never
+    # turns a recommendation into a different run or blocks for missing evidence.
+    actual = selected if selected in TIERS else legacy
+    if actual == "standard":
+        require(meta["workflowTier"] == "single-track" and meta["implementationAuthorized"] is True,
+                "Standard requires authorized single-track execution")
+    else:
+        require((actual == "direct") == (legacy == "direct"), "strategy and execution path disagree")
+    route = dict(strategy=actual, policyInputs=inputs)
+    if selected not in TIERS:
+        if selected is None and not prefs["shadow"]:
+            return route, None
+        if risk is None:
+            return dict(route, assessmentStatus="missing"), None
+        try:
+            return route, evaluate(risk, actual, slots)
+        except (ValueError, OSError):
+            # Observational inputs never govern the established execution route.
+            return dict(route, assessmentStatus="invalid"), None
+
+    require(risk is not None, "explicit execution strategy requires a risk assessment")
+    comparison = evaluate(risk, actual, slots)
+    floor = comparison["recommended"]
+    if actual in ("direct", "standard"):
+        require(TIERS.index(actual) >= TIERS.index(floor), "insufficient safeguards for assessed risk")
+    if floor == "critical":
+        require(actual == "critical", "critical risk requires Critical safeguards")
+    if actual in ("critical", "deep"):
+        route["highRisk"] = actual == "critical" or floor in ("deep", "critical")
+        route["recoveryTest"] = comparison["candidate"]["recoveryTest"]
+        require(meta["workflowTier"] == "tdd", "risk requires full TDD")
+    if actual == "standard":
+        require(slots in ([], ["slot1"]), "Standard uses a single slot1 reviewer")
+        comparison = evaluate(risk, actual, ["slot1"])
+        plan = launch.get("plan")
+        require(isinstance(plan, list) and 1 <= len(plan) <= 12 and
+                all(type(s) is str and 0 < len(s.strip()) <= 500 for s in plan), "missing short plan")
+        # Keep any pre-approved Trellis references and the reason for skipping
+        # full TDD bound to this launch, even before the first checkpoint.
+        route["standardInputs"] = {key: digest(meta[key]) for key in
+                                   ("taskDir", "planCommitSha", "tddExemptReason") if meta.get(key)}
+        standard = strategy(actual, risk, ["user-selected"])
+        launch["standard"] = route["standard"] = dict(
+            independentTest=standard["testing"] == "independent-red", planDigest=digest(plan))
+    if actual == "critical":
+        launch["critical"] = True
+    return route, comparison

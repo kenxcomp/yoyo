@@ -89,11 +89,19 @@ For a first run, try `/t3-cr-loop` on a branch with committed changes. Planning 
 
 [**T3 Workflow**](plugins/t3-workflow) also includes `/t3-handoff` for approved designs, `/t3-task-cleanup` for task-owned resources and `/t3-autonomous-mode` for unattended work. Autonomous mode is off by default. When enabled, it can make high-risk decisions and merge eligible PRs into allowed branches.
 
+### Choose a workflow tier and model profile
+
+Existing routes and role selections remain in place after upgrading. In `/t3-model-settings`, set the [execution tier](plugins/t3-workflow/references/policy.md) separately from the model profile. **Standard** keeps a short plan, implementation, tests and independent review in one task thread. **Auto** compares a suggestion with the existing route and leaves execution unchanged. Direct, Deep and Critical are available explicitly subject to risk and authorization.
+
+- **Best Performance** ranks by role quality. **Best Value** compares cost per accepted result, including retries, subject to a quality threshold. Both select a cost-effective effort by problem type. Copy either to **Custom** to edit and save.
+- An unavailable leader stays visible in grey. The panel highlights the best usable subscribed candidate. Confirm access locally when the provider omits entitlement information. Catalogue presence alone cannot establish coverage. Coordinator and handoff recommendations are advisory.
+- To get started, ask the agent to “Use `/t3-model-settings` to research models and reasoning effort online and preview the results.” The host agent follows the [calibration procedure](plugins/t3-workflow/references/model-calibration.md). Gaps remain visible. Checks on open and following new versions are opt-in. Refresh evidence after seven days or a catalogue change. Activation requires authorization.
+
 ### Inspect a project’s workflow
 
-Before starting a task, set `T3_WORKFLOW_METRICS=1` wherever the coordinator and workers run `t3-flow.py`. This records handoffs locally. Direct tasks may leave no records, and earlier runs cannot be recovered. Diagnostics have no minimum sample size. Actual token counts require a [provider usage import](plugins/t3-workflow/references/observability.md#optional-local-collection).
+Collection defaults to off. Before starting a task, enable local metrics under Global in the panel or set `T3_WORKFLOW_METRICS=1` wherever the coordinator and workers run `t3-flow.py`. This records handoffs locally. Direct tasks may leave no records, and earlier runs cannot be recovered. Diagnostics have no minimum sample size. Actual token counts require a [provider usage import](plugins/t3-workflow/references/observability.md#optional-local-collection).
 
-Under the same local account, try `/t3-insights project --repo /path/to/project --days 30`. Replace `project` with `optimize` to investigate retries and failures or `models` to inspect imported usage by model. Use `/t3-insights overview` only when you want all projects included.
+Under the same local account, try `/t3-insights project --repo /path/to/project --days 30`. Replace `project` with `optimize` to investigate retries and failures or `models` to inspect imported usage by model. Use `quality` for unique discoveries, rework, feedback and shadow comparisons. In a fresh Yoyo thread point `--repo` at the project where tasks actually ran. Check one delivery for coverage, look for patterns after 5–10 comparable tasks and consider a pilot after 20–30 per alternative. These [sample guidelines](plugins/t3-workflow/references/insights.md) provide no statistical guarantee. Use `/t3-insights overview` only when you want all projects included.
 
 ## Earlier plugins
 
