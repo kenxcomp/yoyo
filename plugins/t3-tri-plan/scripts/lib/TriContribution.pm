@@ -1,0 +1,130 @@
+package TriContribution;
+
+use strict;
+use warnings;
+use Cwd qw(abs_path);
+use Digest::SHA qw(sha256_hex);
+use Encode qw(encode);
+use File::Spec ();
+use FindBin qw($Bin);
+use POSIX ();
+use StrictJson qw(decode_strict encode_compact);
+use TriTx qw(read_raw_file);
+
+# Project only from already committed state. Never hand the sibling collector
+# an artifact path, a child id, or access to the pre-reveal candidate mapping.
+my $collector = "$Bin/../../t3-workflow/scripts/t3-contribution.py";
+my @events;
+
+sub _queue {
+  my ($round, $kind, %fields) = @_;
+  return unless defined($round) && $round =~ /\Arun-p1-\d+-\d+-\d+\z/;
+  push @events, {kind => $kind, round => $round, %fields};
+}
+
+sub start { _queue($_[0], 'plan_start'); }
+sub void { _queue($_[0], 'plan_void', reason => $_[1]); }
+
+sub supersedable_id {
+  my ($st) = @_;
+  my $p1 = $st->{phases}{'1'};
+  # A degraded or unidentified run already has a terminal void receipt.
+  return undef unless ref($p1) eq 'HASH' && ref($p1->{candidates}) eq 'HASH'
+      && keys(%{$p1->{candidates}}) == 3;
+  my $p2 = $st->{phases}{'2'};
+  return undef if ref($p2) eq 'HASH' && ($p2->{status} // '') eq 'completed'
+      && !_targets($st->{blind_map});
+  return $p1->{design_run_id};
+}
+
+sub route {
+  my ($target) = @_;
+  return undef unless ref($target) eq 'HASH';
+  my %route = (provider => $target->{providerInstanceId}, model => $target->{model},
+               effort => $target->{effort} // '');
+  return undef if grep { !defined || ref || length > 160 || /[\s\p{Cc}]/ } values %route;
+  return undef unless length($route{provider}) && length($route{model});
+  return \%route;
+}
+
+sub _targets {
+  my ($map) = @_;
+  return unless ref($map) eq 'HASH';
+  my (%routes, %seen);
+  for my $slot (qw(candidate-a candidate-b candidate-c)) {
+    my $route = route($map->{$slot}) or return;
+    return if $seen{$route->{provider}}{$route->{model}}++;
+    $routes{$slot} = $route;
+  }
+  return \%routes;
+}
+
+sub result {
+  my ($st, $dir, $render) = @_;
+  my $id = $st->{phases}{'1'}{design_run_id};
+  return unless $id && -f $collector && ($ENV{T3_WORKFLOW_METRICS} // '') ne '0';
+  eval {
+    my $p2 = $st->{phases}{'2'};
+    return unless $p2->{phase2a_locked} && $p2->{status} eq 'completed';
+    my $map = $st->{blind_map};
+    return unless ref($map) eq 'HASH' && keys(%$map) == 3;
+    # Manual Phase 2b may only have checked the locked prefix. Require the
+    # canonical attribution table before exporting the anonymous slot order.
+    my $body = read_raw_file("$dir/synthesis-body-locked.md");
+    my $reveal = encode('UTF-8', $render->($map, $p2->{primary_winner}));
+    return unless sha256_hex($body . $reveal) eq $p2->{synthesis_sha256};
+    my $raw = read_raw_file("$dir/blind-eval.json");
+    return unless sha256_hex($raw) eq $p2->{blind_eval_sha256};
+    my $eval = decode_strict($raw);
+    return unless $eval->{primary_winner} eq $p2->{primary_winner};
+    my $targets = _targets($map) or return void($id, 'unknown');
+    my %picks;
+    $picks{$_->{source_slot}}++ for @{$eval->{cherry_picks}};
+    my (@candidates, $winner);
+    for my $slot (sort keys %$map) {
+      return unless ($map->{$slot}{candidate_sha256} // '') eq $p2->{candidates}{$slot};
+      my $target = $targets->{$slot};
+      $winner = scalar(@candidates) if $slot eq $eval->{primary_winner};
+      push @candidates, {%$target, picks => $picks{$slot} // 0};
+    }
+    return unless defined $winner;
+    my $judge = $p2->{judge_route};
+    my $clean = ref($judge) eq 'HASH' ? route({
+      providerInstanceId => $judge->{provider}, model => $judge->{model}, effort => $judge->{effort},
+    }) : undef;
+    _queue($id, 'plan_result', candidates => \@candidates, winner => $winner, judge => $clean);
+  };
+}
+
+# Run *after* the state engine releases the task lock. Collector output,
+# timeout and exit status have no bearing on the native phase receipt.
+sub flush {
+  my ($task, $repo) = @_;
+  return unless @events && -f $collector && ($ENV{T3_WORKFLOW_METRICS} // '') ne '0';
+  local $?;
+  local $SIG{PIPE} = 'IGNORE';
+  eval {
+    $task = abs_path($task) or return;
+    if (!defined($repo) || !length($repo)) {
+      open(my $git, '-|', 'git', '-C', $task, 'rev-parse', '--show-toplevel') or return;
+      $repo = <$git>;
+      close($git) or return;
+      chomp($repo);
+    }
+    $repo = abs_path($repo) or return;
+    my $case = sha256_hex("plan\0" . File::Spec->abs2rel($task, $repo));
+    my $bytes = join('', map { encode_compact({%$_, case => $case}) . "\n" } @events);
+    my $pid = open(my $pipe, '|-');
+    return unless defined $pid;
+    if (!$pid) {
+      open(STDOUT, '>', File::Spec->devnull) or POSIX::_exit(1);
+      open(STDERR, '>&', STDOUT) or POSIX::_exit(1);
+      alarm 4;
+      exec('python3', '-B', $collector, 'capture', '--repo', $repo) or POSIX::_exit(1);
+    }
+    print {$pipe} $bytes;
+    close($pipe);
+  };
+}
+
+1;

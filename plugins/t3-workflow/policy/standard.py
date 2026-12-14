@@ -164,6 +164,8 @@ def verify(record, current, head):
 def quality(record, proof):
     from observability.quality import record_quality
     scope = {key: record[key] for key in ("project", "coordinator", "task")}
+    from observability.contribution import standard_review
+    standard_review(scope, proof)
     prefix = digest(proof["reviewer"]["taskId"])
     for index, check in enumerate(proof["checks"]):
         outcome = "ran" if check["result"] == "passed" else check["result"]

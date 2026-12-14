@@ -19,6 +19,7 @@
 #   round-summary [ROUND_DIR]
 #   cancel-round ROUND_DIR --owner T [--reason R]
 #   finish ROUND_DIR [--merged MERGED_JSON] [--dismissed-findings FILE] [--partial-approved REASON] [--ignore-project-config]
+#   contribution-id ROUND_DIR
 #   ack-rules FP [--base REF] [--autonomous-session SESSION_ID] [--ignore-project-config] [NOTE...]
 #   downgrade-p1 P1_APPEAL_FP (--all | --classes C1,C2) [--base REF] [--autonomous-session SESSION_ID] [--ignore-project-config] --reason TEXT
 #   accept-risk RISK_FP (--all | --classes C1,C2) [--base REF] [--ignore-project-config] [--scope-boundary TEXT] [--autonomous-session SESSION_ID] --reason TEXT
@@ -50,6 +51,27 @@ PARSER="$HERE/parse-review.pl"
 . "$HERE/cr-tx.sh"
 
 die() { printf 't3-cr-state: %s\n' "$*" >&2; exit 2; }
+
+# The observer sees only committed state. It never determines a gate, and
+# a standalone install has no Python or workflow collector requirement.
+observe_cr() {
+  case "${T3_WORKFLOW_METRICS-}" in
+    1) ;;
+    '') [ -f "${HOME:-}/.config/t3-workflow/strategy.json" ] || return 0 ;;
+    *) return 0 ;;
+  esac
+  [ -f "$HERE/../../t3-workflow/scripts/t3-contribution.py" ] && [ -f "$HERE/t3-cr-observe.py" ] && command -v python3 >/dev/null || return 0
+  python3 -I -B "$HERE/t3-cr-observe.py" "$ROOT" "$STATE_DIR" "$@" </dev/null 9>&- 2>/dev/null \
+    || printf 't3-cr-state: review metrics unavailable for %s (gate unchanged)\n' "$1" >&2
+  return 0
+}
+
+cmd_contribution_id() {
+  [ "$#" -eq 1 ] || die "contribution-id: ROUND_DIR required"
+  resolve_paths
+  d=$(validate_round_dir "$1") || exit 2
+  python3 -I -B "$HERE/t3-cr-observe.py" "$ROOT" "$STATE_DIR" id "$d" || die "cannot read review identity"
+}
 
 self_path() {
   case "$0" in
@@ -193,6 +215,7 @@ ensure_state() {
     {
       printf 'branch=%s\n' "$BRANCH"
       printf 'created_at=%s\n' "$(now_utc)"
+      printf 'review_nonce=%s-%s-%s\n' "$$" "$RANDOM" "$RANDOM"
       printf 'rounds_started=0\nrounds_total=0\nlatest_finished_round=0\nrounds_in_cycle=0\n'
       printf 'dirty_since_step_back=0\nstep_backs_done=0\nnext_class_id=1\nclean_streak=0\n'
     } > "$tmp" && mv "$tmp" "$STATE" || { rm -f "$tmp"; die "cannot initialize $STATE"; }
@@ -1817,6 +1840,7 @@ write_prompt() {
             ;;
           *)
             printf -- '- If the ledger already lists classes, also check for cross-cutting issues introduced together by earlier fixes.\n'
+            printf -- '- Independently review the entire diff against the shared acceptance scope. Never divide responsibility by model or consult current peer reports. Report every supported P0/P1 even if others may find it. No finding quotas.\n'
             ;;
         esac
         ;;
@@ -1978,6 +2002,7 @@ cmd_prepare() {
     build_state_file "$stmp" "rounds_started=$n" "active_round_dir=$d"
   fi
   mv "$stmp" "$STATE" || { rm -f "$stmp"; die "prepare: cannot update state"; }
+  observe_cr prepare "$d"
 
   printf 'ROUND=%s\nPURPOSE=%s\nMODE=%s\nROUND_DIR=%s\nPROMPT=%s/prompt.md\nREVIEWED_HEAD=%s\nBASE_SHA=%s\n' \
     "$n" "$purpose" "$mode" "$d" "$d" "$head" "$base_sha"
@@ -2043,6 +2068,7 @@ cmd_claim_slot() {
   ' -- "$af" "$atmp" "$slot" "$attempt" "$owner" "$prov" "$model" "$opts" "$crid" "$(now_utc)" \
     || { rm -f "$atmp"; die "claim-slot CAS failed"; }
   mv "$atmp" "$af" || { rm -f "$atmp"; die "claim-slot: failed replacing $af"; }
+  observe_cr slot "$d" "$slot"
   printf 'CLAIMED=%s\nATTEMPT=%s\nCLIENT_REQUEST_ID=%s\n' "$slot" "$attempt" "$crid"
 }
 
@@ -2085,6 +2111,7 @@ cmd_record_dispatch() {
   ' -- "$af" "$atmp" "$slot" "$attempt" "$owner" "$tid" "$ctid" "$crid" \
     || { rm -f "$atmp"; die "record-dispatch CAS failed"; }
   mv "$atmp" "$af" || { rm -f "$atmp"; die "record-dispatch: failed replacing $af"; }
+  observe_cr slot "$d" "$slot"
   printf 'RECORDED=%s\nSTATE=running\nTASK_ID=%s\n' "$slot" "$tid"
 }
 
@@ -2134,6 +2161,7 @@ cmd_update_slot() {
   ' -- "$af" "$atmp" "$slot" "$attempt" "$owner" "$st" "$reason" \
     || { rm -f "$atmp"; die "update-slot CAS failed"; }
   mv "$atmp" "$af" || { rm -f "$atmp"; die "update-slot: failed replacing $af"; }
+  observe_cr slot "$d" "$slot"
   printf 'SLOT=%s\nATTEMPT=%s\nSLOT_STATE=%s\n' "$slot" "$attempt" "$st"
 }
 
@@ -2280,6 +2308,7 @@ cmd_record_result() {
   ' -- "$res_path") || { rm -f "$atmp"; die "record-result: post-move hash failed on $res_path"; }
   [ "$post_sha" = "$art_sha" ] || { rm -f "$atmp"; die "record-result: post-move byte verification failed on $res_path"; }
   mv "$atmp" "$af" || { rm -f "$atmp"; die "record-result: failed replacing $af"; }
+  observe_cr slot "$d" "$slot"
 
   if [ "$vrc" -ne 0 ]; then
     printf 'SLOT=%s\nATTEMPT=%s\nSLOT_STATE=completed_invalid\nREASON=%s\nRAW=%s\n' "$slot" "$attempt" "$err_reason" "$invalid_out"
@@ -2352,6 +2381,7 @@ cmd_cancel_round() {
     build_state_file "$stmp" "active_round_dir="
     mv "$stmp" "$STATE" || { rm -f "$stmp"; die "cancel-round: failed updating state"; }
   fi
+  observe_cr cancel "$d"
   printf 'CANCELLED_ROUND=%s\n' "$d"
 }
 
@@ -2473,6 +2503,7 @@ cmd_finish() {
       build_state_file "$stmp" "active_round_dir="
       mv "$stmp" "$STATE" || rm -f "$stmp"
     fi
+    observe_cr cancel "$d"
     printf 'VERDICT=head-drift\nREASON=%s\nREVIEWED_HEAD=%s\nHEAD=%s\n' "$drift" "$reviewed" "$head"
     exit 3
   fi
@@ -3197,10 +3228,12 @@ cmd_finish() {
     $obj->{status} = "finished";
     $obj->{verdict} = $v;
     $obj->{partialApproved} = $pr if length $pr;
+    $obj->{mergedSha256} = $ARGV[4];
+    $obj->{dismissedSha256} = $ARGV[5] if length $ARGV[5];
     open(my $oh, ">:raw", $out) or die "cannot write $out\n";
     print $oh $J->pretty->canonical->encode($obj);
     close $oh or die "cannot close $out\n";
-  ' -- "$af" "$tx_dir/active_round.json" "$verdict" "$partial_reason" || die "cannot prepare tx active_round.json"
+  ' -- "$af" "$tx_dir/active_round.json" "$verdict" "$partial_reason" "$snap_merged_sha" "$snap_dism_sha" || die "cannot prepare tx active_round.json"
 
   {
     cat "$LEDGER"
@@ -4854,6 +4887,7 @@ case "$sub" in
   update-slot)               cmd_update_slot "$@" ;;
   record-result)             cmd_record_result "$@" ;;
   round-summary)             cmd_round_summary "$@" ;;
+  contribution-id)           cmd_contribution_id "$@" ;;
   cancel-round)              cmd_cancel_round "$@" ;;
   finish)                    cmd_finish "$@" ;;
   ack-rules)                 cmd_ack_rules "$@" ;;

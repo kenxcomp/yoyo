@@ -3,6 +3,7 @@ import json
 from test_flow import FlowFixture, state
 from communication.contracts import digest
 from observability.insights import policies
+from observability.contribution_report import report
 
 
 class Standard(FlowFixture):
@@ -64,6 +65,10 @@ class Standard(FlowFixture):
         proof = self.checkpoint()
         self.assertTrue(proof["ready"])
         self.assertEqual(proof, self.checkpoint())
+        review = report(state.project_key(self.repo), 30)["reviews"]
+        participant, = review["models"]
+        self.assertEqual((participant["scope"], participant["purpose"], participant["completed"],
+                          participant["zero_findings"]), ("bound", "standard", 1, 1))
         self.finish()
         event = self.child("result")
         self.assertEqual(self.consume(event)["action"], "delivered")

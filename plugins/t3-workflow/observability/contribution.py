@@ -1,0 +1,248 @@
+"""Closed, pseudonymous native receipts. No chat, prompts, source or model output."""
+import json
+from pathlib import Path
+import re
+import time
+
+from communication.contracts import require
+from .store import (choice, collection_enabled, digest, EFFORTS, integer, PROBLEMS,
+                    publish, read_existing, check_directory)
+
+OWNER = "native-contributions-v1"
+OUTCOMES = {"confirmed", "false_positive", "excluded", "decision", "pending"}
+EVIDENCE = {"location", "static", "reproduction", "test", "fix_verified", "unknown"}
+LEVELS = {"P0", "P1", "P2", "P3"}
+EFFORT = EFFORTS | {"", "ultra", "persistent", "ultrathink", "auto"}
+RISK = {"low", "medium", "high", "critical", "unknown"}
+# Required, optional and logical identity fields, within a single round.
+FIELDS = {
+    "plan_start": ("", "", ""),
+    "plan_void": ("", "reason", ""),
+    "plan_result": ("candidates winner judge", "", ""),
+    "cr_start": ("purpose base head slots", "risk timed", ""),
+    "cr_slot": ("slot attempt provider model effort status", "run", "slot attempt status"),
+    "cr_finding": ("slot finding severity outcome evidence", "original_severity reopened", "slot finding"),
+    "cr_end": ("status", "findings", ""),
+    "cr_revision": ("finding severity outcome revision", "basis", "finding revision"),
+    "cr_impact": ("finding action evidence proof", "", "finding action"),
+    "cr_check": ("slot finding evidence result proof", "", "slot finding"),
+    "cr_miss": ("finding severity source status revision proof", "existed in_scope unreported", "finding revision"),
+    "cr_rework": ("proof", "tokens elapsed_ms cost_micros", ""),
+    "cr_usage": ("slot attempt provider model effort proof", "version run tokens elapsed_ms cost_micros", "slot attempt"),
+    "plan_execution": ("position provider model effort proof", "version", "position"),
+    "plan_adoption": ("status revision proof", "", "revision"),
+    "context": ("risk problem proof", "", ""),
+}
+ANNOTATIONS = {"cr_rework", "cr_check", "plan_execution", "cr_miss", "cr_impact", "cr_usage", "plan_adoption", "context"}
+STATUS = {
+    "plan_adoption": {"retained", "discarded", "implemented", "delivered"},
+    "cr_slot": {"claimed", "dispatched", "completed", "failed", "cancelled", "missing", "interrupted"},
+    "cr_miss": {"confirmed", "withdrawn", "new_change", "unfixed", "accepted_risk", "out_of_scope"},
+    "cr_end": {"completed", "partial", "cancelled"},
+}
+ENUMS = {
+    "result": {"verified", "failed"}, "effort": EFFORT, "risk": RISK, "problem": PROBLEMS,
+    "basis": {"lower", "out-of-scope", "accept", "downgrade-to-risk"},
+    "purpose": {"initial-full", "full", "step-back", "incremental", "confirmation-full",
+                "post-rebase-confirmation", "standard"},
+    "reason": {"failed", "superseded", "cancelled", "unknown"},
+    "severity": LEVELS, "original_severity": LEVELS, "outcome": OUTCOMES,
+    "evidence": EVIDENCE, "action": {"fix", "test", "block", "redesign", "accept_risk"},
+    "source": {"test", "review", "feedback", "rollback"},
+}
+HASHES = {"case", "round", "provider", "model", "slot", "finding", "run", "version", "proof", "base", "head"}
+
+
+def identifier(value, saved=False):
+    require(isinstance(value, str) and value.strip() and len(value) <= 2048, "invalid identifier")
+    if saved:
+        require(re.fullmatch("[0-9a-f]{64}", value), "expected digest")
+        return value
+    return digest(value)
+
+
+def route(obj, saved, candidate):
+    required = {"provider", "model", "effort"} | ({"picks"} if candidate else set())
+    require(isinstance(obj, dict) and required <= obj.keys() <= required | {"version"}, "invalid plan route")
+    if candidate and obj["picks"] is not None:
+        integer(obj["picks"])
+    choice(obj["effort"], EFFORT)
+    return {k: identifier(v, saved) if k in HASHES else v for k, v in obj.items()}
+
+
+def normalize(raw, saved=False):
+    require(isinstance(raw, dict), "object required")
+    kind = choice(raw.get("kind"), FIELDS)
+    fields, optional, _ = FIELDS[kind]
+    required = {"kind", "case", "round", *fields.split()}
+    require(required <= raw.keys() <= required | set(optional.split()), "unexpected contribution fields")
+    data = raw.copy()
+    for k in data.keys() & ENUMS.keys():
+        choice(data[k], ENUMS[k])
+    for k in data.keys() & HASHES:
+        if not saved and k in ("base", "head"):
+            require(isinstance(data[k], str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", data[k]),
+                    "full commit required")
+        if kind == "cr_slot" and k in ("provider", "model") and data[k] == "":
+            continue
+        data[k] = identifier(data[k], saved)
+    for k in data.keys() & {"attempt", "revision", "winner", "findings", "tokens", "elapsed_ms", "cost_micros"}:
+        require(integer(data[k]) >= int(k in ("attempt", "revision")), "invalid counter")
+    for key in data.keys() & {"reopened", "timed", "existed", "in_scope", "unreported"}:
+        require(type(data[key]) is bool, "invalid flag")
+    if kind == "plan_execution":
+        require(integer(data["position"]) <= 3, "invalid candidate or judge")
+    if kind in STATUS:
+        choice(data["status"], STATUS[kind])
+    if kind == "cr_end" and data["status"] != "cancelled":
+        require("findings" in data, "missing result count")
+    if kind == "cr_start":
+        slots = data["slots"]
+        require(isinstance(slots, list) and 1 <= len(slots) <= 32, "invalid slots")
+        data["slots"] = [identifier(s, saved) for s in slots]
+        require(len(set(data["slots"])) == len(slots), "duplicate slots")
+    if kind == "plan_result":
+        entries = data["candidates"]
+        require(isinstance(entries, list) and len(entries) == 3 and data["winner"] < 3, "invalid plan")
+        data["candidates"] = [route(c, saved, True) for c in entries]
+        require(len({(c["provider"], c["model"]) for c in data["candidates"]}) == 3, "duplicate route")
+        if data["judge"] is not None:
+            data["judge"] = route(data["judge"], saved, False)
+    if kind == "cr_miss":
+        choice(data["severity"], {"P0", "P1"})
+        if data["status"] == "confirmed":
+            require(all(data.get(k) is True for k in ("existed", "in_scope", "unreported")),
+                    "original scope and omission require explicit verification")
+    return data
+
+
+def event_id(data):
+    kind = data["kind"]
+    keys = ["case", "round", "kind", *FIELDS[kind][2].split()]
+    return digest(json.dumps([data[k] for k in keys]))
+
+
+def check_saved(row):
+    require(set(row) == {"kind", "project", "coordinator", "task", "timestamp_ms", "event_id", "data", "scope"}
+            and row["coordinator"] == digest(OWNER), "invalid contribution")
+    integer(row["timestamp_ms"])
+    choice(row["scope"], {"standalone", "bound"})
+    data = normalize(row["data"], True)
+    require(data["case"] == row["task"] and event_id(data) == row["event_id"], "wrong identity")
+
+
+def record(project, scope, raw):
+    if not collection_enabled():
+        return False
+    data = normalize(raw)
+    row = dict(kind="contribution", data=data, project=digest(project), task=data["case"],
+               coordinator=digest(OWNER), scope=scope, event_id=event_id(data),
+               timestamp_ms=time.time_ns() // 1_000_000)
+    check_saved(row)
+    return publish(project, OWNER, raw["case"], row)
+
+
+def prior(project, case, number):
+    path = Path.home() / ".t3-workflow-observations"
+    for part in (digest(project), digest(OWNER), digest(case)):
+        check_directory(path)
+        path /= part
+    rows, health = read_existing(path)
+    require(not any(health[k] for k in ("malformed", "interrupted", "conflicts")), "unreliable case")
+    matches = [x for x in rows if x["kind"] == "contribution" and x["data"]["round"] == digest(number)]
+    require(matches and len({x["scope"] for x in matches}) == 1, "missing or inconsistent round")
+    return matches[0]["scope"], [x["data"] for x in matches]
+
+
+def annotate(project, raw):
+    """A human-attested outcome must match a specific observed review or revealed plan."""
+    require(isinstance(raw, dict) and raw.get("verified") is True, "verification required")
+    entry = raw.copy()
+    del entry["verified"]
+    kind = choice(entry.get("kind"), ANNOTATIONS)
+    identifier(entry["case"])
+    identifier(entry["round"])
+    scope, rows = prior(project, entry["case"], entry["round"])
+    start = next((e for e in rows if e["kind"] == "cr_start"), None)
+    if start:
+        require(kind not in ("plan_adoption", "plan_execution") and all(digest(entry.pop(k)) == start[k] for k in ("base", "head")),
+                "wrong original review")
+    else:
+        require(kind in ("plan_adoption", "plan_execution", "context") and any(e["kind"] == "plan_result" for e in rows),
+                "missing revealed result")
+    data = normalize(entry)
+    if kind == "plan_execution":
+        plan = next(e for e in rows if e["kind"] == "plan_result")
+        target = (plan["candidates"] + [plan["judge"]])[data["position"]]
+        require(target and all(target[k] == data[k] for k in ("provider", "model"))
+                and target["effort"] in ("", data["effort"])
+                and target.get("version") in (None, data.get("version")), "wrong plan route")
+    if kind in ("cr_miss", "cr_impact", "cr_check"):
+        require(any(e["kind"] == "cr_end" and e["status"] == "completed" for e in rows),
+                "not a completed review")
+        findings = [e for e in rows if e["kind"] == "cr_finding"]
+        require(all(x["findings"] == len(findings) for x in rows if x["kind"] == "cr_end" and "findings" in x),
+                "incomplete findings")
+        found = any(e["finding"] == data["finding"] for e in findings)
+        if kind == "cr_miss":
+            require(all(sum(e["kind"] == "cr_slot" and e["slot"] == s and e["status"] == "completed"
+                            for e in rows) == 1 for s in start["slots"]), "missing participants")
+            if data["status"] == "confirmed":
+                require(not found, "already reported")
+            if data["status"] in ("unfixed", "accepted_risk"):
+                require(found, "unknown finding")
+        elif kind == "cr_check":
+            require(any(e["finding"] == data["finding"] and e["slot"] == data["slot"] for e in findings),
+                    "unknown original claim")
+        else:
+            require(found, "unknown finding")
+    if kind == "cr_rework":
+        require(any(e["kind"] == "cr_end" and e["status"] == "completed" for e in rows)
+                and data.keys() & {"tokens", "elapsed_ms", "cost_micros"}, "missing closed rework totals")
+    if kind == "cr_usage":
+        slots = [e for e in rows if e["kind"] == "cr_slot" and e["slot"] == data["slot"]
+                 and e["attempt"] == data["attempt"]]
+        require(slots and all(e[k] == data[k] for e in slots for k in ("provider", "model")), "wrong route")
+        require(all(e["effort"] in ("", data["effort"]) and
+                    ("run" not in e or e["run"] == data.get("run")) for e in slots), "wrong attempt")
+    same = [e for e in rows if event_id(e) == event_id(data)]
+    require(not same or same == [data], "conflicting annotation")
+    if "revision" in data and not same:
+        history = [e for e in rows if e["kind"] == kind and e.get("finding") == data.get("finding")]
+        require(data["revision"] == 1 + max((e["revision"] for e in history), default=0),
+                "unexpected annotation revision")
+        if kind == "cr_miss" and data["status"] == "withdrawn":
+            require(history, "missing original miss")
+    return record(project, scope, entry)
+
+
+def standard_review(scope, proof):
+    """Called only after the Standard checkpoint verified the observed delegate."""
+    try:
+        if not collection_enabled():
+            return
+        reviewer = proof["reviewer"]
+        selection = reviewer["selection"]
+        case = digest(json.dumps([scope["coordinator"], scope["task"]]))
+        number = reviewer["batch"]
+
+        def emit(kind, **fields):
+            return record(scope["project"], "bound", dict(kind=kind, case=case, round=number, **fields))
+
+        emit("cr_start", purpose="standard", timed=False, base=proof["base"], head=proof["head"], slots=["slot1"])
+        options = selection.get("options", {})
+        effort = next((options[k] for k in ("reasoningEffort", "effort", "thought_level") if k in options), "")
+        emit("cr_slot", slot="slot1", attempt=1, provider=selection["providerInstanceId"],
+             model=selection["model"], effort=effort, status="completed")
+        count = 0
+        for item in proof["dispositions"]:
+            if item["resolution"] == "duplicate":
+                continue
+            count += 1
+            outcome = "false_positive" if item["resolution"] == "false-positive" else "confirmed"
+            emit("cr_finding", slot="slot1", finding=item["finding"], severity=item["severity"],
+                 outcome=outcome, evidence="unknown")
+        emit("cr_end", status="completed", findings=count)
+    except Exception:
+        # Checkpoint acceptance is authoritative even when optional telemetry fails.
+        return

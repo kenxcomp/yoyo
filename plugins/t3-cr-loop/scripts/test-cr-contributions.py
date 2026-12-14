@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Exercise actual state commands and optional workflow collection in a private home."""
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+SCRIPTS = Path(__file__).resolve().parent
+COLLECTOR = SCRIPTS.parents[1] / "t3-workflow/scripts/t3-contribution.py"
+OWNER = "private-review-owner"
+
+
+def digest(value):
+    return sha256(value.encode()).hexdigest()
+
+
+def report(*items):
+    return dict(summary="private review", verdict="findings" if items else "clean",
+                findings=items, step_back=[], out_of_scope=[])
+
+
+class ReviewCapture(unittest.TestCase):
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name).resolve()
+        self.repo = self.home / "repo"
+        self.repo.mkdir()
+        self.env = dict(HOME=str(self.home), PATH=os.environ["PATH"], GIT_CONFIG_NOSYSTEM="1",
+                        T3_WORKFLOW_METRICS="1", T3_CR_LOOP_CONFIG=str(self.home / "config.json"))
+        self.scripts = SCRIPTS
+        for args in ("init -q -b main", "config user.name Test", "config user.email anon@example.invalid",
+                     "commit -qm base --allow-empty", "switch -qc feature"):
+            self.run_ok("git", *args.split())
+        (self.repo / "app.txt").write_text("sample\n")
+        self.run_ok("git", "add", "app.txt")
+        self.run_ok("git", "commit", "-qm", "sample")
+
+    def run_ok(self, *args):
+        proc = subprocess.run(args, capture_output=True, text=True, env=self.env, cwd=self.repo)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertNotIn("metrics unavailable", proc.stderr)
+        return proc.stdout.strip()
+
+    def cr(self, *args):
+        out = self.run_ok("bash", self.scripts / "t3-cr-state.sh", *args)
+        return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+    def prepare(self, slots="A,B,C", purpose="initial-full"):
+        self.directory = Path(self.cr("prepare", "--purpose", purpose, "--mode", "full",
+                                      "--base", "main", "--slots", slots, "--owner", OWNER)["ROUND_DIR"])
+
+    def save(self, name, obj):
+        path = self.home / name
+        path.write_text(json.dumps(obj))
+        return path
+
+    def dispatch(self, slot, output, attempt="1"):
+        args = [self.directory, "--owner", OWNER, "--slot", slot, "--attempt", attempt]
+        self.cr("claim-slot", *args, "--provider", "codex", "--model", "private-model-" + slot,
+                "--options-json", '{"reasoningEffort":"high"}' if slot == "A" else "{}")
+        self.cr("record-dispatch", *args, "--task-id", "private-task", "--child-thread-id", "private-thread",
+                "--child-run-id", f"private-run-{slot}-{attempt}")
+        if output is None:
+            self.cr("update-slot", *args, "--state", "interrupted", "--reason", "private reason")
+        else:
+            self.cr("record-result", *args, "--input", self.save("result", output))
+
+    def rows(self, kind):
+        rows = []
+        for path in (self.home / ".t3-workflow-observations").rglob("*.json"):
+            raw = path.read_text()
+            self.assertNotIn("private", raw)
+            self.assertNotIn("app.txt", raw)
+            entry = json.loads(raw)
+            if entry["data"]["kind"] == kind:
+                rows.append(entry["data"])
+        return rows
+
+    @unittest.skipUnless(COLLECTOR.is_file(), "workflow plugin absent")
+    def test_council_and_adjudication(self):
+        self.prepare()
+        self.assertIn("Independently review the entire diff", (self.directory / "prompt.md").read_text())
+        identity = self.cr("contribution-id", self.directory)
+        self.assertEqual(identity["ROUND"], "1")
+        self.assertEqual(identity["FINDINGS"], "")
+        self.assertEqual(identity["BASE"], self.run_ok("git", "rev-parse", "main"))
+        self.assertEqual(identity["HEAD"], self.run_ok("git", "rev-parse", "HEAD"))
+        original = dict(title="Missing null guard", severity="P1", reopens="", location="app.txt:1",
+                        pattern="Unchecked input", still_wrong="", instances=["app.txt:1"],
+                        fix="Validate at boundary", prevent="Add invariant test")
+        dismissed = dict(original, title="Other issue", severity="P2")
+        self.dispatch("A", report(original, dismissed))
+        self.dispatch("B", report(dict(original, severity="P2")))
+        self.dispatch("C", None)
+        self.dispatch("C", report(), "2")
+        merged = dict(original, sources=["A", "B"], merged_from=[dict(slot=s, index=0) for s in "AB"],
+                      merge_rationale="Same missing null guard on the same line")
+        outcome = dict(slot="A", index=1, title=dismissed["title"], severity="P2",
+                       code_evidence="private code evidence", outcome="false_positive")
+        verdict = self.cr("finish", self.directory, "--merged", self.save("merged", report(merged)),
+                          "--dismissed-findings", self.save("dismissed", [outcome]))
+        self.cr("finish", self.directory)
+        self.assertEqual(self.cr("contribution-id", self.directory), dict(identity, FINDINGS="C1"))
+        start, = self.rows("cr_start")
+        self.assertEqual(start["case"], digest(identity["CASE"]))
+        self.assertEqual(start["round"], digest(identity["ROUND"]))
+        self.assertEqual(start["purpose"], "initial-full")
+        receipts = self.rows("cr_slot")
+        self.assertEqual(len(receipts), 12)
+        self.assertEqual(sum(e["status"] == "interrupted" for e in receipts), 1)
+        self.assertEqual(sum(e["status"] == "completed" for e in receipts), 3)
+        for event in receipts:
+            self.assertEqual(event["effort"], "high" if event["slot"] == digest("A") else "")
+        findings = self.rows("cr_finding")
+        self.assertEqual({(r["slot"], r["finding"], r["outcome"]) for r in findings},
+                         {(digest(s), digest("C1"), "confirmed") for s in "AB"} |
+                         {(digest("A"), digest("U1-1-1"), "false_positive")})
+        self.assertEqual({(r["original_severity"], r["severity"]) for r in findings
+                          if r["finding"] == digest("C1")}, {("P2", "P1"), ("P1", "P1")})
+        end, = self.rows("cr_end")
+        self.assertEqual((end["status"], end["findings"]), ("completed", 3))
+        def summary():
+            output = self.run_ok("python3", "-B", COLLECTOR.with_name("t3-insights.py"),
+                                 "contributions", "--repo", self.repo)
+            return json.loads(output)["reviews"]["team"]
+
+        before = summary()
+        self.assertEqual((before["shared_p0_p1"], before["p1"], before["zero_findings"]), (1, 1, 1))
+        self.assertEqual((before["attempts"], before["interrupted_attempts"]), (4, 1))
+        self.cr("adjudicate-scope", verdict["DISPUTE_FP"], "--base", "main", "--classes", "C1",
+                "--decision", "out-of-scope", "--user-confirmed", "--reason", "private reason",
+                "--scope-boundary", "private boundary", "--evidence", "private evidence")
+        revision, = self.rows("cr_revision")
+        self.assertEqual((revision["outcome"], revision["finding"]), ("excluded", digest("C1")))
+        self.assertEqual(revision["round"], start["round"])
+        self.assertEqual(revision["basis"], "out-of-scope")
+        after = summary()
+        self.assertEqual((after["p1"], after["excluded"], after["false_positive"]), (0, 1, 1))
+        self.assertEqual(after["adjustments"], {"out-of-scope": 1})
+
+    @unittest.skipUnless(COLLECTOR.is_file(), "workflow plugin absent")
+    def test_opt_out_cancellation_and_zero_findings(self):
+        self.env["T3_WORKFLOW_METRICS"] = "0"
+        self.prepare("A")
+        self.cr("cancel-round", self.directory, "--owner", OWNER, "--reason", "private")
+        self.assertFalse((self.home / ".t3-workflow-observations").exists())
+        self.env["T3_WORKFLOW_METRICS"] = "1"
+        self.prepare("A", purpose="full")
+        self.dispatch("A", report())
+        self.cr("finish", self.directory)
+        self.prepare("A", purpose="confirmation-full")
+        self.cr("cancel-round", self.directory, "--owner", OWNER, "--reason", "private")
+        self.assertEqual({e["purpose"] for e in self.rows("cr_start")}, {"full", "confirmation-full"})
+        self.assertEqual({(e["status"], e.get("findings")) for e in self.rows("cr_end")},
+                         {("cancelled", None), ("completed", 0)})
+
+    @unittest.skipUnless(COLLECTOR.is_file(), "workflow plugin absent")
+    def test_bound_partial_and_transaction_recovery(self):
+        project = digest(json.dumps(str(self.repo / ".git")))
+        route = dict(project=project, version=1, task="private-task", thread=OWNER)
+        workflow = dict(taskMeta=dict(modelConfig={"_routing": route}, coordinatorThreadId=OWNER))
+        self.env["T3_MODEL_WORKFLOW"] = str(self.save("workflow.json", workflow))
+        self.prepare("A,B")
+        self.dispatch("A", report())
+        self.dispatch("B", None)
+        self.cr("finish", self.directory, "--partial-approved", "private approval")
+        state = self.directory.parents[1]
+        # Replay an interrupted finish publication using its existing sealed data.
+        (state / "pending.tx").write_text(
+            f"tx_dir={self.directory}/tx\ntx_branch=feature\ntx_kind=finish\ntx_round_dir={self.directory}\n")
+        self.cr("finish", self.directory)
+        end, = self.rows("cr_end")
+        self.assertEqual(end["status"], "partial")
+        self.assertFalse((state / "pending.tx").exists())
+        paths = (self.home / ".t3-workflow-observations").rglob("*.json")
+        self.assertEqual({json.loads(path.read_text())["scope"] for path in paths}, {"bound"})
+
+    @unittest.skipUnless(COLLECTOR.is_file(), "workflow plugin absent")
+    def test_drift_discards_completed_reports(self):
+        self.prepare("A")
+        self.dispatch("A", report())
+        self.run_ok("git", "commit", "-qm", "next", "--allow-empty")
+        proc = subprocess.run(["bash", SCRIPTS / "t3-cr-state.sh", "finish", self.directory],
+                              capture_output=True, text=True, cwd=self.repo, env=self.env)
+        self.assertEqual(proc.returncode, 3, proc.stderr)
+        self.assertIn("VERDICT=head-drift", proc.stdout)
+        end, = self.rows("cr_end")
+        self.assertEqual(end["status"], "cancelled")
+        self.assertNotIn("findings", end)
+
+    def test_optional_observer_does_not_gate(self):
+        self.scripts = self.home / "plugins/t3-cr-loop/scripts"
+        shutil.copytree(SCRIPTS, self.scripts)
+        self.prepare("A")
+        self.dispatch("A", report())
+        broken = self.home / "plugins/t3-workflow/scripts/t3-contribution.py"
+        broken.parent.mkdir(parents=True)
+        broken.write_text("raise RuntimeError('private')\n")
+        proc = subprocess.run(["bash", self.scripts / "t3-cr-state.sh", "finish", self.directory],
+                              capture_output=True, text=True, cwd=self.repo, env=self.env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("VERDICT=clean", proc.stdout)
+        self.assertIn("metrics unavailable", proc.stderr)
+        self.assertNotIn("private", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

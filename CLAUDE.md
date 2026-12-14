@@ -28,6 +28,7 @@ bash plugins/t3-workflow/scripts/test-t3-autonomous-state.sh
 bash plugins/t3-workflow/scripts/test-t3-handoff.sh
 bash plugins/t3-tri-plan/scripts/test-t3-tri-plan.sh
 bash plugins/t3-cr-loop/scripts/test-t3-cr-state.sh
+python3 -B plugins/t3-cr-loop/scripts/test-cr-contributions.py
 python3 -B -m unittest discover -s plugins/t3-workflow/tests
 python3 -B -m unittest discover -s plugins/t3-workflow/observability
 python3 -B -m unittest discover -s plugins/t3-workflow/benchmarks

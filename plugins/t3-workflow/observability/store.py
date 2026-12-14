@@ -99,6 +99,8 @@ def observation(*, project, coordinator, task, event_id, stage, kind, direction,
 
 def key(row):
     # Event identity is independent of collection time, payload size and process.
+    if row["kind"] == "contribution":
+        return digest("contribution/" + row["event_id"])
     if row["kind"] == "quality":
         return digest("quality/" + row["event_id"])
     if row["kind"] == "usage":
@@ -203,6 +205,10 @@ def checked_row(path, folder):
     if (row["project"] != folder.parents[1].name or row["coordinator"] != folder.parent.name
             or row["task"] != folder.name or key(row) != path.stem):
         raise ValueError("wrong scope or event identity")
+    if row["kind"] == "contribution":
+        from .contribution import check_saved
+        check_saved(row)
+        return row
     if row["kind"] == "quality":
         from .quality import check_saved
         check_saved(row)

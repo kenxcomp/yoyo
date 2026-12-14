@@ -24,6 +24,7 @@ use StrictJson qw(
 );
 binmode STDOUT, ':encoding(UTF-8)';
 binmode STDERR, ':encoding(UTF-8)';
+use TriContribution ();
 use TriTx qw(
   sha256_file sha256_bytes with_task_lock
   check_stale_readonly recover_tx execute_tx
@@ -1468,6 +1469,8 @@ sub cmd_commit_phase0 {
         ],
       });
 
+      TriContribution::void($old_run_id, 'superseded');
+      TriContribution::void(TriContribution::supersedable_id($st), 'superseded');
       print "PHASE0_COMMITTED=1\nCHANGE_KIND=material\nOLD_PRD_SHA256=$cur_eff_prd\nPRD_SHA256=$prd_sha\nGENERATION=$next_gen\nSUPERSEDED_DIR=$sup_rel\n";
       print "PROJECT_CONFIG_IGNORED=1\n" if $ign_proj;
     });
@@ -1675,6 +1678,7 @@ sub cmd_prepare_design {
     };
 
     _create_active_run($real_task, $plans_dir, $st, $run_obj);
+    TriContribution::start($run_id);
     print "RUN_ID=$run_id\nPHASE=phase1-design\nGENERATION=$st->{generation}\nOWNER_GENERATION=$st->{owner_generation}\n";
       print "SLOTS=" . join(',', @slot_names) . "\n";
     });
@@ -2463,6 +2467,7 @@ sub cmd_takeover_run {
           { dst => 'research/plans/planning-state.json', bytes => encode_canonical($st), is_state_file => 1 },
         ],
       });
+      TriContribution::void($old_run_id, 'cancelled');
       print "TAKEOVER_COMPLETE=1\nGENERATION=$next_gen\nOWNER_GENERATION=$next_og\nORPHANED_COUNT=" . scalar(@orphans) . "\n";
     });
   });
@@ -2495,6 +2500,10 @@ sub cmd_abort_run {
           { dst => 'research/plans/planning-state.json', bytes => encode_canonical($st), is_state_file => 1 },
         ],
       });
+      if ($r->{phase} eq 'phase1-design') {
+        my $failed = grep { ($_->{state} // '') =~ /\A(?:failed|completed_invalid)\z/ } values %{$r->{slots}};
+        TriContribution::void($r->{run_id}, $failed ? 'failed' : 'cancelled');
+      }
       print "ABORTED=1\nCLOSED_RUN_ID=$r->{run_id}\n";
     });
   });
@@ -2601,8 +2610,10 @@ sub cmd_commit_phase1 {
       my $gen = $st->{generation};
       my $tx_id = "tx-p1-" . time() . "-$$";
       $st->{last_tx_id} = $tx_id;
+      my $prior_design = TriContribution::supersedable_id($st);
       $st->{blind_map}  = \%blind_map;
       $st->{phases}{'1'} = {
+        design_run_id     => $run->{run_id},
         status            => 'completed',
         prd_sha256        => $run->{input_manifest}{prd_sha256},
         candidates        => \%cand_shas,
@@ -2632,6 +2643,8 @@ sub cmd_commit_phase1 {
         writes              => \@writes,
       });
 
+      TriContribution::void($prior_design, 'superseded');
+      TriContribution::void($run->{run_id}, 'failed') unless @valid_slots == 3;
       print "PHASE1_COMMITTED=1\nCANDIDATES=" . join(',', @valid_slots) . "\n";
     });
   });
@@ -2665,6 +2678,7 @@ sub cmd_commit_phase2a {
       my $trel = task_rel_path($repo, $real_task);
 
       my $input_file = $opt{input};
+      my $judge_route;
       my $raw_judge_bytes;
       my $closes_run_id;
       my @removes;
@@ -2693,6 +2707,7 @@ sub cmd_commit_phase2a {
           die_err("--input does not match recorded phase2-judge slot result", 3)
             unless sha256_bytes($in_bytes) eq $expected_sha && $in_bytes eq $slot_bytes;
         }
+        $judge_route = TriContribution::route($js->{target});
         $raw_judge_bytes = $slot_bytes;
         $closes_run_id = $run->{run_id};
         push @removes, 'research/plans/active-run.json';
@@ -2757,6 +2772,7 @@ sub cmd_commit_phase2a {
         phase2a_locked               => JSON::PP::true,
         prd_sha256                   => $st->{effective_prd_sha256},
         candidates                   => $p1->{candidates},
+        judge_route                  => $judge_route,
         primary_winner               => $be->{primary_winner},
         blind_eval_sha256            => $be_sha,
         synthesis_body_locked_sha256 => $synth_body_sha,
@@ -2858,6 +2874,7 @@ sub cmd_commit_phase2b {
         my $same_synth  = (-f "$plans_dir/synthesis.md" && !-l "$plans_dir/synthesis.md" &&
                            sha256_file("$plans_dir/synthesis.md") eq ($p2->{synthesis_sha256} // '')) ? 1 : 0;
         if (!$has_revs && !$has_rounds && $same_design && $same_synth) {
+          TriContribution::result($st, $plans_dir, \&_render_attribution_section);
           print "PHASE2B_COMMITTED=1\nPHASE2B_IDEMPOTENT=1\nSYNTHESIS_SHA256=$p2->{synthesis_sha256}\nDESIGN_SHA256=$p2->{design_sha256}\n";
           return;
         }
@@ -2909,6 +2926,7 @@ sub cmd_commit_phase2b {
         writes              => \@writes,
       });
 
+      TriContribution::result($st, $plans_dir, \&_render_attribution_section);
       print "PHASE2B_COMMITTED=1\nSYNTHESIS_SHA256=$synth_sha\nDESIGN_SHA256=$design_sha\n";
     });
   });
@@ -5351,3 +5369,5 @@ elsif ($cmd eq 'recover-activation')          { cmd_recover_activation(%opt); }
 elsif ($cmd eq 'cancel-activating')           { cmd_cancel_activating(%opt); }
 elsif ($cmd eq 'resolve-activation')          { cmd_resolve_activation(%opt); }
 else { die_err("unknown subcommand '$cmd'"); }
+
+TriContribution::flush($opt{task}, $opt{repo});
