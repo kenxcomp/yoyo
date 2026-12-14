@@ -133,6 +133,8 @@ class ClassifierTests(unittest.TestCase):
             ("npx -y playwright test", "repo-wide"),
             ("npx mocha", "repo-wide"),
             ("node --test --test-reporter spec", "repo-wide"),
+            ("node --test '*.test.js'", "repo-wide"),
+            ("node --test tests/", "repo-wide"),
             ("go test ./...", "repo-wide"),
             ("cargo test", "repo-wide"),
             ("cargo --offline test", "repo-wide"),
@@ -971,7 +973,23 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         r_kill = self.tg("abort-run", "--kill")
         self.assertEqual(r_kill.returncode, 0, r_kill.stderr)
         runner.wait(timeout=5)
-        self.assertIsNone(json.loads(self.tg("status").stdout)["activeRun"])
+        st_after_kill = json.loads(self.tg("status").stdout)
+        self.assertIsNone(st_after_kill["activeRun"])
+        if st_after_kill["pendingFailureDiagnosis"] is not None:
+            self.assertEqual(
+                self.tg("record-failure-cause", "--category", "flaky-or-env", "--summary", "aborted sleeper", "--prevention", "none").returncode,
+                0,
+            )
+
+        # 8. Manual record-full-failure uses canonical suiteKey matching managed run retry!
+        self.assertEqual(
+            self.tg("record-full-failure", "--command", "echo suite-red", "--tier", "task-full", "--exit-code", "1", "--duration-ms", "5").returncode,
+            0,
+        )
+        manual_hash = json.loads(self.tg("status").stdout)["pendingFailureDiagnosis"]["commandHash"]
+        sp_red = test_gate.parse_final_gate_invocation("echo suite-red", None, self.host_wt)
+        expected_hash = test_gate.suite_identity_hash(sp_red["cwd"], self.host_wt, sp_red["argv"], sp_red["env_overrides"])
+        self.assertEqual(manual_hash, expected_hash)
 
 
 if __name__ == "__main__":

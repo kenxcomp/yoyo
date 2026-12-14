@@ -1563,6 +1563,11 @@ def classify_segment(raw_segment, tokens, policy):
             return "focused", "node-test", max(1, len(rest)), ""
         if not rest:
             return "repo-wide", "node-test", 0, "Pass a specific test file or --test-name-pattern to node --test."
+        broad = [r for r in rest if "*" in r or "?" in r or r.endswith("/") or not CONCRETE_JS_FILE_RE.search(r)]
+        if broad:
+            if any("*" in p or "?" in p or p in (".", "./", "src", "src/", "test", "test/", "tests", "tests/") for p in broad):
+                return "repo-wide", "node-test", 0, "Broad glob/directory selector in node --test; pass concrete test file(s) or --test-name-pattern."
+            return "task-full", "node-test", len(broad), "Directory selector in node --test counts as task-full; pass concrete test file(s)."
         if len(rest) <= policy["maxFocusedTargets"]:
             return "focused", "node-test", len(rest), ""
         return "task-full", "node-test", len(rest), f"Too many node --test files ({len(rest)} > {policy['maxFocusedTargets']})."
@@ -2613,10 +2618,15 @@ def record_full_failure(cwd, *, command, tier, exit_code, duration_ms):
             "PENDING_FAILURE_DIAGNOSIS_REQUIRED: resolve existing failure diagnosis before recording another failure",
         )
         head = ctx["info"]["head"]
+        try:
+            spec = parse_final_gate_invocation(command, None, cwd)
+            skey = suite_identity_hash(spec["cwd"], ctx["info"]["worktreeRoot"], spec["argv"], spec["env_overrides"])
+        except ValueError:
+            skey = command_hash(command)
         pending = {
             "headSha": head,
             "tier": tier,
-            "commandHash": command_hash(command),
+            "commandHash": skey,
             "commandSummary": command_summary(command),
             "exitCode": exit_code,
             "durationMs": duration_ms,
