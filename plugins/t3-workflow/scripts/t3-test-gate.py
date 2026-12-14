@@ -249,17 +249,19 @@ def cmd_run(args):
             child_pgid = proc.pid
             test_gate.update_active_run_pgid(target_wt, run_id=run_id, pgid=child_pgid)
 
-            def _forward_term(_signum, _frame):
+            def _forward_signal(signum, _frame):
                 try:
-                    os.killpg(child_pgid, signal.SIGTERM)
+                    os.killpg(child_pgid, signum)
                 except OSError:
                     pass
 
-            prev_handler = signal.signal(signal.SIGTERM, _forward_term)
+            prev_term = signal.signal(signal.SIGTERM, _forward_signal)
+            prev_int = signal.signal(signal.SIGINT, _forward_signal)
             try:
                 exec_rc = proc.wait()
             finally:
-                signal.signal(signal.SIGTERM, prev_handler)
+                signal.signal(signal.SIGTERM, prev_term)
+                signal.signal(signal.SIGINT, prev_int)
         elif argv is not None:
             proc = subprocess.run(argv, cwd=args.cwd, shell=False)
             exec_rc = proc.returncode

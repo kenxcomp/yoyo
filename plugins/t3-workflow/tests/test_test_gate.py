@@ -112,6 +112,7 @@ class ClassifierTests(unittest.TestCase):
             ("swift test", "repo-wide"),
             ("swift test --filter '.*'", "repo-wide"),
             ("pytest", "repo-wide"),
+            ("pytest --ignore-glob tests/test_slow.py", "repo-wide"),
             ("python3 -Bm pytest", "repo-wide"),
             ("python3 -m pytest tests/", "repo-wide"),
             ("python3 -B -m unittest discover", "repo-wide"),
@@ -937,14 +938,16 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         st_path.write_text(json.dumps(cur), encoding="utf-8")
         comm_state.verify_success(rec, {"event": "task.completed", "stage": 2, "head": head_sha})
 
-        # 5. env -u VAR produces a distinct suiteKey from bare command!
+        # 5. env -u VAR and env -i produce distinct suiteKeys from bare command!
         sp_plain = test_gate.parse_final_gate_invocation("echo suite-red", None, self.host_wt)
         sp_unset = test_gate.parse_final_gate_invocation("env -u PLATFORM echo suite-red", None, self.host_wt)
+        sp_clean = test_gate.parse_final_gate_invocation("env -i echo suite-red", None, self.host_wt)
         self.assertEqual(sp_unset["env_overrides"], {"PLATFORM": None})
-        self.assertNotEqual(
-            test_gate.suite_identity_hash(sp_plain["cwd"], self.host_wt, sp_plain["argv"], sp_plain["env_overrides"]),
-            test_gate.suite_identity_hash(sp_unset["cwd"], self.host_wt, sp_unset["argv"], sp_unset["env_overrides"]),
-        )
+        self.assertEqual(sp_clean["env_overrides"], {"*": None})
+        h_plain = test_gate.suite_identity_hash(sp_plain["cwd"], self.host_wt, sp_plain["argv"], sp_plain["env_overrides"])
+        h_unset = test_gate.suite_identity_hash(sp_unset["cwd"], self.host_wt, sp_unset["argv"], sp_unset["env_overrides"])
+        h_clean = test_gate.suite_identity_hash(sp_clean["cwd"], self.host_wt, sp_clean["argv"], sp_clean["env_overrides"])
+        self.assertEqual(len({h_plain, h_unset, h_clean}), 3)
 
         # 6. Non-test build/lint retry without --final-check records verifiedFullRuns pass on recovery!
         cur["stage"] = "stage2-implementing"
@@ -990,6 +993,33 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         sp_red = test_gate.parse_final_gate_invocation("echo suite-red", None, self.host_wt)
         expected_hash = test_gate.suite_identity_hash(sp_red["cwd"], self.host_wt, sp_red["argv"], sp_red["env_overrides"])
         self.assertEqual(manual_hash, expected_hash)
+        self.assertEqual(
+            self.tg("record-failure-cause", "--category", "flaky-or-env", "--summary", "clear manual", "--prevention", "none").returncode,
+            0,
+        )
+
+        # 9. SIGINT sent to managed runner forwards to child process group and settles activeRun cleanly!
+        import signal as _sig
+        self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "sigint test").returncode, 0)
+        int_runner = subprocess.Popen(
+            [sys.executable, "-B", str(TG_CLI), "run", "--", sys.executable, "-B", "-c", "import time; time.sleep(30)"],
+            cwd=self.host_wt,
+            env={**os.environ, **self.env},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(lambda: (int_runner.terminate(), int_runner.wait(timeout=5)) if int_runner.poll() is None else None)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            ar_int = json.loads(self.tg("status").stdout).get("activeRun")
+            if isinstance(ar_int, dict) and ar_int.get("pgid", 0) > 0:
+                break
+            time.sleep(0.1)
+        int_runner.send_signal(_sig.SIGINT)
+        int_runner.wait(timeout=5)
+        st_int = json.loads(self.tg("status").stdout)
+        self.assertIsNone(st_int["activeRun"])
+        self.assertIsNotNone(st_int["pendingFailureDiagnosis"])
 
 
 if __name__ == "__main__":

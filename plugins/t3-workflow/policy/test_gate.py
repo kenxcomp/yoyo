@@ -578,6 +578,9 @@ def _peel_env_and_wrappers(tokens, cur_cwd):
                     cand = Path(t[2:]).expanduser()
                     cwd = (cand if cand.is_absolute() else (cwd / cand)).resolve()
                     idx += 1
+                elif t in ("-i", "-", "--ignore-environment"):
+                    env_overrides = {"*": None}
+                    idx += 1
                 elif t in ("-u", "--unset") and idx + 1 < len(tokens):
                     env_overrides[tokens[idx + 1]] = None
                     idx += 2
@@ -953,7 +956,7 @@ def _classify_pytest(args, policy):
     skip_next = False
     value_flags = {
         "-k", "-m", "-c", "-o", "--rootdir", "--confcutdir", "--junitxml", "--maxfail",
-        "-n", "--ignore", "--deselect", "--basetemp", "--log-level", "--tb", "--durations",
+        "-n", "--ignore", "--ignore-glob", "--deselect", "--basetemp", "--log-level", "--tb", "--durations",
     }
     for i, tok in enumerate(args):
         if skip_next:
