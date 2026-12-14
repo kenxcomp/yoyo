@@ -100,15 +100,20 @@ def command_hash(cmd):
     return hashlib.sha256(cmd.strip().encode("utf-8", errors="replace")).hexdigest()
 
 
-def suite_identity_hash(effective_cwd, worktree_root, unwrapped_tokens):
-    """Canonical suite identity preserving quoted argument boundaries and relative directory,
-    while ignoring transparent wrapper prefixes (env/time/nohup/xcrun).
+def suite_identity_hash(effective_cwd, worktree_root, unwrapped_tokens, env_overrides=None):
+    """Canonical suite identity preserving quoted argument boundaries, relative directory,
+    and explicit environment selection overrides (e.g. PLATFORM=ios vs PLATFORM=macos).
     """
     try:
         rel = str(Path(effective_cwd).resolve().relative_to(Path(worktree_root).resolve()))
     except ValueError:
         rel = str(Path(effective_cwd).resolve())
-    payload = json.dumps({"cwd": rel, "argv": list(unwrapped_tokens)}, ensure_ascii=False, separators=(",", ":"))
+    norm_env = sorted((str(k), str(v)) for k, v in (env_overrides or {}).items())
+    payload = json.dumps(
+        {"cwd": rel, "env": norm_env, "argv": list(unwrapped_tokens)},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
     return hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()
 
 
@@ -129,7 +134,6 @@ def _pid_is_alive(pid):
     except OSError as exc:
         if exc.errno == errno.ESRCH:
             return False
-    # Exclude zombie processes (state starts with 'Z') whose parent has not yet reaped them.
     try:
         proc = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=2)
         if proc.returncode != 0:
@@ -140,6 +144,34 @@ def _pid_is_alive(pid):
     except Exception:
         pass
     return True
+
+
+def _pgid_is_alive(pgid):
+    if not isinstance(pgid, int) or pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return False
+    try:
+        proc = subprocess.run(["ps", "-o", "stat=", "-g", str(pgid)], capture_output=True, text=True, timeout=2)
+        if proc.returncode != 0:
+            return False
+        live = [s.strip() for s in proc.stdout.splitlines() if s.strip() and not s.strip().startswith("Z")]
+        return bool(live)
+    except Exception:
+        return True
+
+
+def _active_run_is_alive(ar):
+    if not isinstance(ar, dict):
+        return False
+    return _pid_is_alive(ar.get("pid")) or _pgid_is_alive(ar.get("pgid"))
 
 
 def _check_regex_list(items, name):
@@ -499,6 +531,14 @@ def split_shell_segments_with_ops(command):
                     i += 1
                     continue
                 if ch in "|&":
+                    # Preserve fd redirections (2>&1, 1>&2, >&2, <&0, &>/dev/null) intact!
+                    if ch == "&":
+                        prev_c = command[i - 1] if i > 0 else ""
+                        next_c = command[i + 1] if i + 1 < n else ""
+                        if prev_c in (">", "<") or next_c == ">":
+                            buf.append(ch)
+                            i += 1
+                            continue
                     op = ch * 2 if (i + 1 < n and command[i + 1] == ch) else ch
                     flush(op)
                     i += len(op)
@@ -513,39 +553,133 @@ def split_shell_segments(command):
     return [seg for seg, _, _, _, _ in split_shell_segments_with_ops(command)]
 
 
-def has_unsafe_final_gate_shell(command, depth=0):
-    """Detect shell constructs at ANY nesting depth that could mask a test failure exit code
-    (;, ||, background &, newlines, leading ! negation, or subshell/sh -c hiding those).
-    """
-    if depth > 6:
-        return True
-    segs = split_shell_segments_with_ops(command)
-    for seg, is_sub, sep_before, sep_after, sub_negated in segs:
-        if sep_before in (";", "||", "&", "\n") or sep_after in (";", "||", "&", "\n") or sub_negated:
-            return True
-        if is_sub:
-            if has_unsafe_final_gate_shell(seg, depth + 1):
-                return True
+def _peel_env_and_wrappers(tokens, cur_cwd):
+    """Peel leading KEY=VAL and transparent wrappers (env/time/nohup/xcrun/command) into (cwd, env_overrides, argv)."""
+    env_overrides = {}
+    cwd = Path(cur_cwd).resolve()
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if ENV_ASSIGN_RE.match(tok):
+            k, v = tok.split("=", 1)
+            env_overrides[k] = v
+            idx += 1
             continue
-        raw_toks = _safe_split_tokens(seg)
-        if any(t == "!" for t in raw_toks[:3]):
-            return True
-        # Inspect inner shell -c / eval strings recursively!
-        unwrapped = _strip_shell_grammar(_strip_redirections(raw_toks))
-        if unwrapped:
-            cmd0 = Path(unwrapped[0]).name
-            if cmd0 in SHELL_BINARIES:
-                for k in range(1, len(unwrapped)):
-                    if unwrapped[k] == "--":
-                        break
-                    if unwrapped[k].startswith("-") and not unwrapped[k].startswith("--") and "c" in unwrapped[k][1:]:
-                        if k + 1 < len(unwrapped) and has_unsafe_final_gate_shell(unwrapped[k + 1], depth + 1):
-                            return True
-                        break
-            if cmd0 == "eval" and len(unwrapped) > 1:
-                if has_unsafe_final_gate_shell(" ".join(unwrapped[1:]), depth + 1):
-                    return True
-    return False
+        base = Path(tok).name
+        if base == "env":
+            idx += 1
+            while idx < len(tokens):
+                t = tokens[idx]
+                if t in ("-C", "--chdir") and idx + 1 < len(tokens):
+                    cand = Path(tokens[idx + 1]).expanduser()
+                    cwd = (cand if cand.is_absolute() else (cwd / cand)).resolve()
+                    idx += 2
+                elif t.startswith("-C") and len(t) > 2:
+                    cand = Path(t[2:]).expanduser()
+                    cwd = (cand if cand.is_absolute() else (cwd / cand)).resolve()
+                    idx += 1
+                elif t in ("-u", "--unset") and idx + 1 < len(tokens):
+                    env_overrides.pop(tokens[idx + 1], None)
+                    idx += 2
+                elif ENV_ASSIGN_RE.match(t):
+                    k, v = t.split("=", 1)
+                    env_overrides[k] = v
+                    idx += 1
+                elif t.startswith("-"):
+                    idx += 1
+                else:
+                    break
+            continue
+        if base in TRANSPARENT_WRAPPERS:
+            idx += 1
+            if base == "time":
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    idx += 1
+            continue
+        if base == "nice":
+            idx += 1
+            if idx < len(tokens) and tokens[idx] == "-n" and idx + 1 < len(tokens):
+                idx += 2
+            elif idx < len(tokens) and tokens[idx].startswith("-"):
+                idx += 1
+            continue
+        if base == "timeout":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                if tokens[idx] in ("-s", "-k", "--signal", "--kill-after") and idx + 1 < len(tokens):
+                    idx += 2
+                else:
+                    idx += 1
+            if idx < len(tokens):
+                idx += 1
+            continue
+        if base == "caffeinate":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                if tokens[idx] in ("-t", "-w") and idx + 1 < len(tokens):
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if base == "arch":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                idx += 1
+            continue
+        break
+    return cwd, env_overrides, tokens[idx:]
+
+
+def parse_final_gate_invocation(cmd_str, argv, base_cwd):
+    """Single-source-of-truth parser for final-gate managed runs (always executed with shell=False).
+
+    Accepts either direct argv (`run -- <cmd...>`) or a single simple `--command` string
+    (with optional single leading `cd <dir> &&`), rejecting shell operators (; || | & newlines),
+    subshells, command substitutions, negation (!), and shell binaries (sh/bash/zsh/eval).
+    """
+    eff_cwd = Path(base_cwd).resolve()
+    if argv is not None:
+        raw_tokens = list(argv)
+    else:
+        if not cmd_str or not cmd_str.strip():
+            raise ValueError("UNSAFE_FINAL_GATE_SHELL: empty final-gate command")
+        if _extract_command_substitutions(cmd_str) or "`" in cmd_str:
+            raise ValueError("UNSAFE_FINAL_GATE_SHELL: command substitutions are forbidden in final-gate runs; pass direct argv via 'run -- <cmd>'")
+        segs = split_shell_segments_with_ops(cmd_str)
+        if not segs or len(segs) > 2:
+            raise ValueError("UNSAFE_FINAL_GATE_SHELL: final-gate runs must execute a single command per invocation (use 'run -- <cmd>')")
+        for seg, is_sub, sep_b, sep_a, sub_neg in segs:
+            if is_sub or sub_neg or sep_b in (";", "||", "|", "&", "\n") or sep_a in (";", "||", "|", "&", "\n"):
+                raise ValueError("UNSAFE_FINAL_GATE_SHELL: shell operators (;, ||, |, &, subshells, !) are forbidden in final-gate runs; pass direct argv via 'run -- <cmd>'")
+        if len(segs) == 2:
+            first_toks = _safe_split_tokens(segs[0][0])
+            if not (first_toks and first_toks[0] == "cd" and segs[0][3] == "&&"):
+                raise ValueError(
+                    "COMPOUND_MULTI_SUITE_FORBIDDEN_IN_FINAL_GATE: only a single 'cd <dir> && <cmd>' prefix is allowed; run each suite separately via 'run -- <cmd>'"
+                )
+            target = next((t for t in first_toks[1:] if not t.startswith("-")), None)
+            if not target or target == "-":
+                raise ValueError("UNSAFE_FINAL_GATE_SHELL: explicit directory path required for 'cd' in final-gate")
+            cand = Path(target).expanduser()
+            eff_cwd = (cand if cand.is_absolute() else (eff_cwd / cand)).resolve()
+            raw_tokens = _safe_split_tokens(segs[1][0])
+        else:
+            raw_tokens = _safe_split_tokens(segs[0][0])
+
+    if not raw_tokens or raw_tokens[0] == "!":
+        raise ValueError("UNSAFE_FINAL_GATE_SHELL: negation or empty command forbidden in final-gate runs")
+    if any(t in (">", ">>", "2>", "2>>", "&>", "1>", "<", "2>&1") for t in raw_tokens):
+        raise ValueError("UNSAFE_FINAL_GATE_SHELL: shell redirections require a shell; pass direct test command via 'run -- <cmd>'")
+
+    eff_cwd, env_overrides, unwrapped = _peel_env_and_wrappers(raw_tokens, eff_cwd)
+    if not unwrapped:
+        raise ValueError("UNSAFE_FINAL_GATE_SHELL: missing executable command")
+    cmd0 = Path(unwrapped[0]).name
+    if cmd0 in SHELL_BINARIES or cmd0 in ("eval", "exec", "source", "."):
+        raise ValueError(
+            f"UNSAFE_FINAL_GATE_SHELL: invoking shell '{cmd0}' in final-gate is forbidden so exit codes cannot be masked; pass the test command directly via 'run -- <cmd>'"
+        )
+    return {"cwd": eff_cwd, "env_overrides": env_overrides, "argv": unwrapped}
 
 
 def _safe_split_tokens(segment):
@@ -597,23 +731,21 @@ def _strip_shell_grammar(tokens):
 
 
 def expand_commands(command, base_cwd, depth=0):
-    """Expand shell command into [(candidate_cwds_tuple, raw_segment, unwrapped_tokens)] recursively.
-
-    Tracks cd, bare cd (~), pushd/popd, isolated subshells, and conditional || fallbacks
-    conservatively so a failed cd branch cannot misroute subsequent test classification.
-    """
+    """Expand shell command into [(candidate_cwds_tuple, raw_segment, unwrapped_tokens, env_overrides)] recursively."""
     if depth > 6 or not command or not command.strip():
         return []
     results = []
     cur_cwd = Path(base_cwd).resolve()
+    old_cwd = cur_cwd
     dir_stack = []
-    # Conservative set of possible cwds when a prior cd may or may not have succeeded (e.g. cd X || cmd).
     possible_cwds = [cur_cwd]
+    prev_was_cd = False
 
     for seg, is_sub, sep_before, _, _ in split_shell_segments_with_ops(command):
         if is_sub:
             for cand_cwd in possible_cwds:
                 results.extend(expand_commands(seg, cand_cwd, depth + 1))
+            prev_was_cd = False
             continue
 
         for sub in _extract_command_substitutions(seg):
@@ -622,103 +754,54 @@ def expand_commands(command, base_cwd, depth=0):
 
         tokens = _strip_shell_grammar(_strip_redirections(_safe_split_tokens(seg)))
         if not tokens:
+            prev_was_cd = False
             continue
 
-        # Track cd / pushd / popd conservatively.
+        # Track cd / cd - / pushd / popd conservatively.
         if tokens[0] in ("cd", "pushd"):
             prev_cwd = cur_cwd
-            target = next((t for t in tokens[1:] if not t.startswith("-")), None)
             if tokens[0] == "pushd":
                 dir_stack.append(prev_cwd)
-            if target is None:
-                cur_cwd = Path.home().resolve()
+            if len(tokens) > 1 and tokens[1] == "-":
+                cur_cwd, old_cwd = old_cwd, prev_cwd
             else:
-                cand = Path(target).expanduser()
-                cur_cwd = (cand if cand.is_absolute() else (prev_cwd / cand)).resolve()
-            # Remember both cur_cwd and prev_cwd in case cd fails and flows into || or ;!
-            possible_cwds = [cur_cwd] if cur_cwd == prev_cwd else [cur_cwd, prev_cwd]
-            results.append((tuple(possible_cwds), seg, tokens))
+                target = next((t for t in tokens[1:] if not t.startswith("-")), None)
+                if target is None:
+                    old_cwd = prev_cwd
+                    cur_cwd = Path.home().resolve()
+                else:
+                    cand = Path(target).expanduser()
+                    old_cwd = prev_cwd
+                    cur_cwd = (cand if cand.is_absolute() else (prev_cwd / cand)).resolve()
+            possible_cwds = list(dict.fromkeys([cur_cwd, prev_cwd]))
+            results.append((tuple(possible_cwds), seg, tokens, {}))
+            prev_was_cd = True
             continue
 
         if tokens[0] == "popd":
             prev_cwd = cur_cwd
             if dir_stack:
+                old_cwd = prev_cwd
                 cur_cwd = dir_stack.pop()
-            possible_cwds = [cur_cwd] if cur_cwd == prev_cwd else [cur_cwd, prev_cwd]
-            results.append((tuple(possible_cwds), seg, tokens))
+            possible_cwds = list(dict.fromkeys([cur_cwd, prev_cwd]))
+            results.append((tuple(possible_cwds), seg, tokens, {}))
+            prev_was_cd = True
             continue
 
-        # After `cd X && ...`, the `&&` branch only runs if cd succeeded -> narrow back to [cur_cwd].
-        if sep_before == "&&":
+        # Narrow to [cur_cwd] on `&&` ONLY directly after a `cd`/`pushd`/`popd` segment (not after `|| true &&`)!
+        if sep_before == "&&" and prev_was_cd:
             possible_cwds = [cur_cwd]
+        prev_was_cd = False
 
-        # Unwrap leading env vars and transparent command wrappers.
-        seg_cwds = list(possible_cwds)
-        idx = 0
-        while idx < len(tokens):
-            tok = tokens[idx]
-            if ENV_ASSIGN_RE.match(tok):
-                idx += 1
-                continue
-            base = Path(tok).name
-            if base == "env":
-                idx += 1
-                while idx < len(tokens):
-                    t = tokens[idx]
-                    if t in ("-C", "--chdir") and idx + 1 < len(tokens):
-                        cand = Path(tokens[idx + 1]).expanduser()
-                        seg_cwds = [(cand if cand.is_absolute() else (c / cand)).resolve() for c in seg_cwds]
-                        idx += 2
-                    elif t.startswith("-C") and len(t) > 2:
-                        cand = Path(t[2:]).expanduser()
-                        seg_cwds = [(cand if cand.is_absolute() else (c / cand)).resolve() for c in seg_cwds]
-                        idx += 1
-                    elif t in ("-u", "--unset") and idx + 1 < len(tokens):
-                        idx += 2
-                    elif t.startswith("-") or ENV_ASSIGN_RE.match(t):
-                        idx += 1
-                    else:
-                        break
-                continue
-            if base in TRANSPARENT_WRAPPERS:
-                idx += 1
-                if base == "time":
-                    while idx < len(tokens) and tokens[idx].startswith("-"):
-                        idx += 1
-                continue
-            if base == "nice":
-                idx += 1
-                if idx < len(tokens) and tokens[idx] == "-n" and idx + 1 < len(tokens):
-                    idx += 2
-                elif idx < len(tokens) and tokens[idx].startswith("-"):
-                    idx += 1
-                continue
-            if base == "timeout":
-                idx += 1
-                while idx < len(tokens) and tokens[idx].startswith("-"):
-                    if tokens[idx] in ("-s", "-k", "--signal", "--kill-after") and idx + 1 < len(tokens):
-                        idx += 2
-                    else:
-                        idx += 1
-                if idx < len(tokens):
-                    idx += 1
-                continue
-            if base == "caffeinate":
-                idx += 1
-                while idx < len(tokens) and tokens[idx].startswith("-"):
-                    if tokens[idx] in ("-t", "-w") and idx + 1 < len(tokens):
-                        idx += 2
-                    else:
-                        idx += 1
-                continue
-            if base == "arch":
-                idx += 1
-                while idx < len(tokens) and tokens[idx].startswith("-"):
-                    idx += 1
-                continue
-            break
-
-        unwrapped = _strip_shell_grammar(tokens[idx:])
+        # Unwrap leading env vars and transparent command wrappers via the shared helper.
+        seg_cwds = []
+        env_overrides = {}
+        unwrapped = []
+        for cand_cwd in possible_cwds:
+            eff_c, env_ov, u_toks = _peel_env_and_wrappers(tokens, cand_cwd)
+            seg_cwds.append(eff_c)
+            env_overrides = env_ov
+            unwrapped = _strip_shell_grammar(u_toks)
         if not unwrapped:
             continue
 
@@ -752,15 +835,13 @@ def expand_commands(command, base_cwd, depth=0):
                 results.extend(expand_commands(inner, c, depth + 1))
             continue
 
-        results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped))
+        results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides))
     return results
 
 
 def _is_wildcard_filter(val):
     s = val.strip()
-    if not s or bool(WILDCARD_FILTER_RE.match(s)) or s in ("*", "**", "all", "ALL"):
-        return True
-    if re.fullmatch(r"[\*\.\?/#]+(?:Test[\*\.\?/#]*)?", s, re.IGNORECASE):
+    if not s or "*" in s or "?" in s or bool(WILDCARD_FILTER_RE.match(s)) or s in ("all", "ALL"):
         return True
     return False
 
@@ -1105,23 +1186,34 @@ def _classify_cargo_test(args, policy):
 
 def _classify_jvm_test(name, tokens, policy):
     if name == "gradle":
-        # Check if tests are explicitly excluded (-x test / --exclude-task test)
-        excluded_test = False
-        for i, t in enumerate(tokens[1:], 1):
-            if t in ("-x", "--exclude-task") and i + 1 < len(tokens) and tokens[i + 1] in ("test", "check"):
-                excluded_test = True
-        if excluded_test:
-            return "non-test", "gradle", 0, ""
-        # Gradle `build`, `check`, and `test` all run tests!
-        has_test_task = any(
-            t in ("test", "check", "build")
-            or t.endswith(":test")
-            or t.endswith(":check")
-            or t.endswith(":build")
-            or t.endswith("Test")
-            for t in tokens[1:] if not t.startswith("-")
-        )
-        if not has_test_task:
+        # Collect explicitly excluded tasks (-x <task> / --exclude-task <task>) and requested tasks separately!
+        excluded = set()
+        tasks = []
+        i = 1
+        while i < len(tokens):
+            t = tokens[i]
+            if t in ("-x", "--exclude-task") and i + 1 < len(tokens):
+                excluded.add(tokens[i + 1])
+                i += 2
+                continue
+            if t.startswith("--exclude-task="):
+                excluded.add(t.split("=", 1)[1])
+                i += 1
+                continue
+            if t == "--tests" and i + 1 < len(tokens):
+                i += 2
+                continue
+            if not t.startswith("-"):
+                tasks.append(t)
+            i += 1
+        # A requested task runs tests unless excluded directly (or via -x test when task is build/check).
+        def _task_runs_tests(task):
+            if task in excluded:
+                return False
+            if task in ("build", "check") or task.endswith(":build") or task.endswith(":check"):
+                return "test" not in excluded and "check" not in excluded
+            return task == "test" or task.endswith(":test") or task.endswith("Test")
+        if not any(_task_runs_tests(t) for t in tasks):
             return "non-test", "gradle", 0, ""
         filters = []
         i = 1
@@ -1238,9 +1330,26 @@ def classify_segment(raw_segment, tokens, policy):
     # 3. Built-in generic framework detectors.
     cmd0 = Path(tokens[0]).name
 
-    # Never classify Yoyo's own test-gate wrapper as a raw test (it enforces inner command itself).
-    if cmd0 == "t3-test-gate.py" or (cmd0.startswith("python") and any(Path(t).name == "t3-test-gate.py" for t in tokens[1:6])):
+    # Never classify Yoyo's own test-gate wrapper invocation as a raw test (exact script position only).
+    if cmd0 == "t3-test-gate.py":
         return "non-test", "t3-test-gate", 0, ""
+    if cmd0 in ("python", "python3") or re.match(r"^python3\.\d+$", cmd0):
+        py_script = None
+        k = 1
+        while k < len(tokens):
+            tok = tokens[k]
+            if tok in ("-m", "-c") or re.match(r"^-[A-Za-z]+[mc]$", tok):
+                break
+            if tok in ("-W", "-X") and k + 1 < len(tokens):
+                k += 2
+                continue
+            if tok.startswith("-"):
+                k += 1
+                continue
+            py_script = tok
+            break
+        if py_script and Path(py_script).name == "t3-test-gate.py":
+            return "non-test", "t3-test-gate", 0, ""
 
     if cmd0 == "xcodebuild":
         return _classify_xcodebuild(tokens, policy)
@@ -1336,11 +1445,22 @@ def classify_segment(raw_segment, tokens, policy):
         sub = tokens[k:]
         if not sub:
             return "non-test", cmd0, 0, ""
-        # Handle `npm exec` / `pnpm exec` / `yarn exec` / `yarn dlx`
+        # Handle `npm exec` / `pnpm exec` / `yarn exec` / `yarn dlx` (strip wrapper options like --yes, -y, -p <pkg>)
         if sub[0] in ("exec", "dlx") and len(sub) > 1:
-            rest = sub[1:]
-            if rest and rest[0] == "--":
-                rest = rest[1:]
+            j = 1
+            while j < len(sub):
+                t = sub[j]
+                if t == "--":
+                    j += 1
+                    break
+                if t in ("-p", "--package", "-c", "--call") and j + 1 < len(sub):
+                    j += 2
+                    continue
+                if t.startswith("-"):
+                    j += 1
+                    continue
+                break
+            rest = sub[j:]
             if rest:
                 return classify_segment(" ".join(rest), rest, policy)
         if sub[0] == "run":
@@ -1349,14 +1469,18 @@ def classify_segment(raw_segment, tokens, policy):
             script_name = sub[0]
             if script_name in ("test", "t"):
                 tier, fw, cnt, hint = _classify_js_runner(f"{cmd0}-test", sub[1:], policy)
-                if is_recursive and tier != "focused":
+                if is_recursive:
+                    if tier == "focused":
+                        return "task-full", f"{cmd0}-recursive-test", cnt, f"Recursive {cmd0} test runs across multiple workspace packages."
                     return "repo-wide", f"{cmd0}-recursive-test", 0, f"Recursive {cmd0} test runs all workspace packages; pass a focused file or filter."
                 if has_scoped_filter and tier == "repo-wide":
                     return "task-full", f"{cmd0}-scoped-test", 1, f"Package-scoped {cmd0} test runs a whole workspace package."
                 return tier, fw, cnt, hint
             if script_name.startswith("test:") or script_name in ("test-all", "test:all", "test:full", "test:e2e", "test:integration", "test:unit"):
                 tier, _, cnt, hint = _classify_js_runner(f"{cmd0}-{script_name}", sub[1:], policy)
-                if is_recursive and tier != "focused":
+                if is_recursive:
+                    if tier == "focused":
+                        return "task-full", f"{cmd0}-{script_name}", cnt, f"Recursive '{script_name}' runs across multiple workspace packages."
                     return "repo-wide", f"{cmd0}-{script_name}", 0, f"Recursive '{script_name}' runs across workspace."
                 if tier == "repo-wide" and script_name not in ("test:all", "test:full", "test-all"):
                     return "task-full", f"{cmd0}-{script_name}", 0, f"Package script '{script_name}' invoked without focus filter."
@@ -1468,7 +1592,7 @@ def classify_command(command, cwd, policy):
     """Classify a full shell command string across all segments and nested subshells."""
     expanded = expand_commands(command, cwd)
     best = ("non-test", "none", 0, "", "", Path(cwd), [])
-    for seg_cwds, raw_seg, tokens in expanded:
+    for seg_cwds, raw_seg, tokens, _ in expanded:
         tier, fw, cnt, hint = classify_segment(raw_seg, tokens, policy)
         if TIER_RANK[tier] > TIER_RANK[best[0]]:
             best = (tier, fw, cnt, hint, raw_seg, seg_cwds[0], tokens)
@@ -1664,12 +1788,13 @@ def discover_context(cwd):
             base_sha = (st.get("taskMeta") or {}).get("expectedBaseSha", "")
             if not (csha and csha != base_sha):
                 continue
-            # Match freshly created child worktree at contractSha OR while an active worktree delegate lacks a recorded path.
+            # Match ONLY while an active worktree delegate has been registered without a canonicalWorktreePath yet
+            # (never hijack unrelated worktrees that happen to sit at contractSha).
             has_unregistered_delegate = any(
                 d.get("terminalState") == "active" and d.get("hasWorktree") and not d.get("canonicalWorktreePath")
                 for d in ((st.get("ownership") or {}).get("allDelegates") or [])
             )
-            if info["head"] == csha or (has_unregistered_delegate and _is_ancestor(info["worktreeRoot"], csha, info["head"])):
+            if has_unregistered_delegate and _is_ancestor(info["worktreeRoot"], csha, info["head"]):
                 return _build_ctx("child-delegate", info, sf, st, matched_by="contract-ancestor")
         marker_hit = _active_delegate_marker_matches(cdir, info)
         if marker_hit is not None:
@@ -1781,7 +1906,7 @@ def _already_verified(tg, head_sha, tier, suite_key=None):
     return None
 
 
-def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx):
+def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None):
     tamper = _detect_segment_tampering(raw_seg, tokens, ctx)
     state = ctx["state"]
     tg = state["testGate"]
@@ -1806,7 +1931,7 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx):
         }
 
     tier, fw, cnt, hint = classify_segment(raw_seg, tokens, ctx["policy"])
-    skey = suite_identity_hash(seg_cwd, ctx["info"]["worktreeRoot"], tokens)
+    skey = suite_identity_hash(seg_cwd, ctx["info"]["worktreeRoot"], tokens, env_overrides=env_overrides)
     base_res = {
         "governed": True,
         "role": ctx["role"],
@@ -1918,9 +2043,10 @@ def evaluate_command(command, cwd):
 
     best_allowed = None
     governed_worktrees = []
-    full_suite_keys = []
+    full_invocation_count = 0
     any_governed = False
-    for seg_cwds, raw_seg, tokens in expanded:
+    for seg_cwds, raw_seg, tokens, env_overrides in expanded:
+        seg_had_full = False
         for seg_cwd in seg_cwds:
             ctx = ctx_for(seg_cwd)
             if ctx is None:
@@ -1929,21 +2055,21 @@ def evaluate_command(command, cwd):
             wt_str = str(ctx["info"]["worktreeRoot"])
             if wt_str not in governed_worktrees:
                 governed_worktrees.append(wt_str)
-            res = _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx)
+            res = _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=env_overrides)
             if not res["allowed"]:
                 res["governedWorktrees"] = governed_worktrees
-                res["fullSuiteCount"] = len(full_suite_keys)
+                res["fullSuiteCount"] = full_invocation_count
                 return res
             if res["tier"] in ("task-full", "repo-wide"):
-                sk = res.get("suiteKey")
-                if sk and sk not in full_suite_keys:
-                    full_suite_keys.append(sk)
+                seg_had_full = True
             if best_allowed is None or TIER_RANK.get(res["tier"], -1) > TIER_RANK.get(best_allowed["tier"], -1):
                 best_allowed = res
+        if seg_had_full:
+            full_invocation_count += 1
 
     if best_allowed is not None:
         best_allowed["governedWorktrees"] = governed_worktrees
-        best_allowed["fullSuiteCount"] = len(full_suite_keys)
+        best_allowed["fullSuiteCount"] = full_invocation_count
         return best_allowed
 
     if not any_governed:
@@ -2109,7 +2235,7 @@ def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl
         require(tg["pendingFailureDiagnosis"] is None,
                 "PENDING_FAILURE_DIAGNOSIS_REQUIRED: record root cause via record-failure-cause before re-unlocking")
         existing_ar = tg.get("activeRun")
-        if isinstance(existing_ar, dict) and _pid_is_alive(existing_ar.get("pid")):
+        if _active_run_is_alive(existing_ar):
             raise ValueError(f"RUN_ALREADY_IN_PROGRESS: active run {existing_ar['runId']} is still alive")
         _require_clean_tree(wt)
 
@@ -2220,11 +2346,12 @@ def grant_override(cwd, *, reason, allow_repo_wide=False, allow_planning_baselin
     return res
 
 
-def claim_active_run(cwd, *, command, tier, suite_key, pid=None):
-    """Internal atomic activeRun claim under flock. Never replaces an activeRun whose PID is still alive."""
+def claim_active_run(cwd, *, command, tier, suite_key, pid=None, pgid=0):
+    """Internal atomic activeRun claim under flock. Never replaces a live process/process-group."""
     require(tier in TIERS, "invalid run tier")
     owner_pid = int(pid) if pid is not None else os.getpid()
     require(owner_pid > 0, "valid pid required")
+    owner_pgid = max(0, int(pgid or 0))
 
     def _apply(ctx, tg):
         wt = ctx["info"]["worktreeRoot"]
@@ -2236,12 +2363,10 @@ def claim_active_run(cwd, *, command, tier, suite_key, pid=None):
         require(tg["pendingFailureDiagnosis"] is None, "PENDING_FAILURE_DIAGNOSIS_REQUIRED")
 
         existing = tg.get("activeRun")
-        if isinstance(existing, dict):
-            if _pid_is_alive(existing.get("pid")):
-                raise ValueError(
-                    f"RUN_ALREADY_IN_PROGRESS: active run {existing['runId']} (pid={existing['pid']}) is still running on HEAD {existing['headSha'][:12]}"
-                )
-            # Only reclaim if previous owner PID is confirmed dead!
+        if _active_run_is_alive(existing):
+            raise ValueError(
+                f"RUN_ALREADY_IN_PROGRESS: active run {existing['runId']} (pid={existing.get('pid')}, pgid={existing.get('pgid', 0)}) is still running on HEAD {existing['headSha'][:12]}"
+            )
 
         cmd_h = command_hash(command)
         is_override = lease.get("purpose") == "override"
@@ -2256,6 +2381,7 @@ def claim_active_run(cwd, *, command, tier, suite_key, pid=None):
         tg["activeRun"] = {
             "runId": run_id,
             "pid": owner_pid,
+            "pgid": owner_pgid,
             "headSha": head,
             "treeHash": tree_hash,
             "tier": tier,
@@ -2264,34 +2390,56 @@ def claim_active_run(cwd, *, command, tier, suite_key, pid=None):
             "commandSummary": command_summary(command),
             "startedAt": now_utc(),
         }
-        return {"claimed": True, "runId": run_id, "pid": owner_pid, "headSha": head, "treeHash": tree_hash, "suiteKey": suite_key}
+        return {"claimed": True, "runId": run_id, "pid": owner_pid, "pgid": owner_pgid, "headSha": head, "treeHash": tree_hash, "suiteKey": suite_key}
 
     _, res = _mutate_host_test_gate(cwd, _apply)
     return res
 
 
+def update_active_run_pgid(cwd, *, run_id, pgid):
+    """Attach the spawned child process-group ID (start_new_session=True) to the activeRun record."""
+    if not isinstance(pgid, int) or pgid <= 0:
+        return
+    def _apply(ctx, tg):
+        ar = tg.get("activeRun")
+        if isinstance(ar, dict) and ar.get("runId") == run_id:
+            ar["pgid"] = pgid
+        return True
+    try:
+        _mutate_host_test_gate(cwd, _apply)
+    except ValueError:
+        pass
+
+
 def abort_active_run(cwd, *, run_id=None, kill_alive=False):
-    """Clear a dead activeRun (or terminate+wait a live one when kill_alive=True) and revoke lease."""
+    """Clear a dead/legacy activeRun (or terminate+wait its live process group when kill_alive=True) and revoke lease."""
     def _apply(ctx, tg):
         ar = tg.get("activeRun")
         require(isinstance(ar, dict), "no activeRun to abort")
         if run_id:
             require(ar.get("runId") == run_id, "activeRun runId mismatch")
-        pid = ar.get("pid")
-        if _pid_is_alive(pid):
+        pid = ar.get("pid") or 0
+        pgid = ar.get("pgid") or 0
+        if _active_run_is_alive(ar):
             if not kill_alive:
                 raise ValueError(
-                    f"ACTIVE_RUN_PROCESS_ALIVE: activeRun {ar['runId']} (pid={pid}) is still running; wait for exit or pass --kill"
+                    f"ACTIVE_RUN_PROCESS_ALIVE: activeRun {ar['runId']} (pid={pid}, pgid={pgid}) is still running; wait for exit or pass --kill"
                 )
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
+            if pgid > 0:
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except OSError:
+                    pass
+            if pid > 0:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
             deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline and _pid_is_alive(pid):
+            while time.monotonic() < deadline and _active_run_is_alive(ar):
                 time.sleep(0.05)
-            if _pid_is_alive(pid):
-                raise ValueError(f"ACTIVE_RUN_PROCESS_ALIVE: pid={pid} did not exit after SIGTERM")
+            if _active_run_is_alive(ar):
+                raise ValueError(f"ACTIVE_RUN_PROCESS_ALIVE: pid={pid}/pgid={pgid} did not exit after SIGTERM")
         tg["activeRun"] = None
         tg["scope"] = "focused-only"
         tg["lease"] = None
@@ -2393,7 +2541,7 @@ def record_full_failure(cwd, *, command, tier, exit_code, duration_ms):
 
     def _apply(ctx, tg):
         ar = tg.get("activeRun")
-        if isinstance(ar, dict) and _pid_is_alive(ar.get("pid")):
+        if _active_run_is_alive(ar):
             raise ValueError(f"RUN_ALREADY_IN_PROGRESS: cannot overwrite live activeRun {ar['runId']}")
         require(
             tg.get("pendingFailureDiagnosis") is None,

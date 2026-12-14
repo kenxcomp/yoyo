@@ -5,6 +5,7 @@ import hashlib
 import os
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -195,10 +196,11 @@ def cmd_run(args):
         return BLOCK_EXIT_CODE
 
     # Every command executed via `t3-test-gate.py run` during an active final-gate lease
-    # (including task-full, repo-wide, focused, build, lint) is managed for drift & failure diagnosis!
+    # (including task-full, repo-wide, focused, build, lint) is managed with shell=False for exact exit status & drift checks!
     managed_final = in_final_gate
     target_wt = str(ctx["info"]["worktreeRoot"]) if (result.get("governed") and ctx) else args.cwd
     suite_key = result.get("suiteKey") or test_gate.command_hash(cmd_str)
+    final_spec = None
 
     if managed_final:
         if len(gov_wts) > 1:
@@ -207,18 +209,14 @@ def cmd_run(args):
                 "Reason: A final-gate run must target a single governed worktree per invocation.\n"
             )
             return BLOCK_EXIT_CODE
-        if test_gate.has_unsafe_final_gate_shell(cmd_str):
-            sys.stderr.write(
-                "[T3_TEST_GATE_BLOCKED] code=UNSAFE_FINAL_GATE_SHELL "
-                "Reason: Rejecting shell constructs (;, ||, &, !, newlines, or nested masking) in final-gate runs so failures cannot be masked.\n"
-            )
+        try:
+            final_spec = test_gate.parse_final_gate_invocation(cmd_str, argv, args.cwd)
+        except ValueError as exc:
+            sys.stderr.write(f"[T3_TEST_GATE_BLOCKED] {exc}\n")
             return BLOCK_EXIT_CODE
-        if result.get("fullSuiteCount", 0) > 1:
-            sys.stderr.write(
-                "[T3_TEST_GATE_BLOCKED] code=COMPOUND_MULTI_SUITE_FORBIDDEN_IN_FINAL_GATE "
-                "Reason: Run each task-full/repo-wide suite in its own managed invocation so per-suite evidence and dedup stay exact.\n"
-            )
-            return BLOCK_EXIT_CODE
+        suite_key = test_gate.suite_identity_hash(
+            final_spec["cwd"], target_wt, final_spec["argv"], env_overrides=final_spec["env_overrides"]
+        )
 
     run_id = None
     if managed_final:
@@ -238,11 +236,32 @@ def cmd_run(args):
     started = time.monotonic()
     exec_rc = 127
     try:
-        if argv is not None:
-            proc = subprocess.run(argv, cwd=args.cwd)
-            exec_rc = proc.returncode
-        elif managed_final:
-            proc = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", cmd_str], cwd=args.cwd)
+        if managed_final and final_spec is not None:
+            run_env = dict(os.environ)
+            run_env.update(final_spec["env_overrides"])
+            proc = subprocess.Popen(
+                final_spec["argv"],
+                cwd=final_spec["cwd"],
+                env=run_env,
+                shell=False,
+                start_new_session=True,
+            )
+            child_pgid = proc.pid
+            test_gate.update_active_run_pgid(target_wt, run_id=run_id, pgid=child_pgid)
+
+            def _forward_term(_signum, _frame):
+                try:
+                    os.killpg(child_pgid, signal.SIGTERM)
+                except OSError:
+                    pass
+
+            prev_handler = signal.signal(signal.SIGTERM, _forward_term)
+            try:
+                exec_rc = proc.wait()
+            finally:
+                signal.signal(signal.SIGTERM, prev_handler)
+        elif argv is not None:
+            proc = subprocess.run(argv, cwd=args.cwd, shell=False)
             exec_rc = proc.returncode
         else:
             proc = subprocess.run(cmd_str, cwd=args.cwd, shell=True)

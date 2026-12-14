@@ -28,7 +28,7 @@ Open a terminal in the directory where you want to keep Yoyo. Run the following 
 )
 ```
 
-Look for 11 `OK` lines, one per skill. The installers create symlinks in `~/.agents/skills/`, so keep the cloned directory in place. To enable process-level tiered test-gate hooks across Claude Code, Antigravity and Codex (blocking mid-task full suites while allowing normal work outside active Yoyo workflows), install `t3-workflow` with `--with-hooks` (or run `python3 -B plugins/t3-workflow/scripts/t3-test-gate.py install-hooks --all`; optionally add `.t3-test-policy.json` in a repo or `~/.config/t3-workflow/test-policy.json` for custom test runners). In T3 Code, select **Restart agent session**, then try this prompt in your project.
+Look for 11 `OK` lines, one per skill. The installers create symlinks in `~/.agents/skills/`, so keep the cloned directory in place. To enable process-level tiered test-gate hooks across Claude Code, Antigravity and Codex (an engineering guardrail that blocks mid-task full suites, deduplicates same-HEAD final runs, and requires root-cause diagnosis on unexpected final failures inside active Yoyo workflows, while leaving normal work untouched), install `t3-workflow` with `--with-hooks` (or run `python3 -B plugins/t3-workflow/scripts/t3-test-gate.py install-hooks --all`; optionally add `.t3-test-policy.json` in a repo or `~/.config/t3-workflow/test-policy.json` for custom test runners). In T3 Code, select **Restart agent session**, then try this prompt in your project.
 
 > Open `/t3-model-settings` for this project.
 

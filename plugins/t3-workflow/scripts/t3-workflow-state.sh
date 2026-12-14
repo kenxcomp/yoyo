@@ -566,9 +566,16 @@ run_state_perl() {
         $req_str->($ls->{expiresAt}, "$w.lease.expiresAt");
       }
       if ($h->{activeRun}[0] ne "null") {
-        my $ar = $req_obj_keys->($h->{activeRun}, "$w.activeRun", [qw(runId pid headSha treeHash tier suiteKey commandHash commandSummary startedAt)]);
+        fail2("$w.activeRun must be an object or null") unless $h->{activeRun}[0] eq "obj";
+        my $ar = $h->{activeRun}[1];
+        # Pre-upgrade migration: backfill pid/pgid/suiteKey on legacy activeRun objects so abort-run can clear them cleanly.
+        $ar->{pid} = $N->(0) unless exists $ar->{pid};
+        $ar->{pgid} = $N->(0) unless exists $ar->{pgid};
+        $ar->{suiteKey} = $ar->{commandHash} if !exists $ar->{suiteKey} && exists $ar->{commandHash};
+        $req_obj_keys->($h->{activeRun}, "$w.activeRun", [qw(runId pid pgid headSha treeHash tier suiteKey commandHash commandSummary startedAt)]);
         $req_nonempty_str->($ar->{runId}, "$w.activeRun.runId");
-        $req_pos_int->($ar->{pid}, "$w.activeRun.pid");
+        $req_nonneg_int->($ar->{pid}, "$w.activeRun.pid");
+        $req_nonneg_int->($ar->{pgid}, "$w.activeRun.pgid");
         $req_sha->($ar->{headSha}, "$w.activeRun.headSha");
         $req_sha->($ar->{treeHash}, "$w.activeRun.treeHash");
         my $rt = $req_str->($ar->{tier}, "$w.activeRun.tier");
@@ -848,6 +855,8 @@ run_state_perl() {
       $check_identity->($ast, $wt, $branch, 0);
       my $patch = $read_typed_file->($in_file, "patch input");
       $merge_patch->($ast, $patch, 0);
+      my $cur_rev = int($ast->[1]{testGate}[1]{revision}[1]);
+      $ast->[1]{testGate}[1]{revision} = $N->($cur_rev + 1);
       $ast->[1]{updatedAt} = $S->($now);
       $validate_state_ast->($ast);
       $commit_ast_atomically->($st_file, $ast);
@@ -970,6 +979,8 @@ run_state_perl() {
         $validate_delegate_ast->($n_ast, "delegate");
         push @$list, $n_ast;
       }
+      my $cur_rev = int($ast->[1]{testGate}[1]{revision}[1]);
+      $ast->[1]{testGate}[1]{revision} = $N->($cur_rev + 1);
       $ast->[1]{updatedAt} = $S->($now);
       $validate_state_ast->($ast);
       $commit_ast_atomically->($st_file, $ast);

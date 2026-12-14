@@ -67,6 +67,7 @@ class ClassifierTests(unittest.TestCase):
             ("xcodebuild test-without-building -only-testing:DemoTests/A -only-testing:DemoTests/B", "focused"),
             ("swift test --filter AuthTests", "focused"),
             ("pytest tests/test_auth.py", "focused"),
+            ("pytest tests/test_auth.py 2>&1 | tee /tmp/test.log", "focused"),
             ("python3 -B -m pytest -k test_login", "focused"),
             ("python3 -Bm pytest tests/test_auth.py", "focused"),
             ("uv run pytest tests/test_a.py::test_one", "focused"),
@@ -103,6 +104,7 @@ class ClassifierTests(unittest.TestCase):
             ("./scripts/run-tests.sh --only-testing A/1,A/2,A/3,A/4", "task-full"),
             ("npm run test:unit", "task-full"),
             ("pnpm --filter app test", "task-full"),
+            ("pnpm -r test src/auth.test.ts", "task-full"),
             ("npx jest --selectProjects api", "task-full"),
             # Repo-wide (unfiltered whole repo & flag edge cases)
             ("xcodebuild test -scheme Demo", "repo-wide"),
@@ -117,6 +119,8 @@ class ClassifierTests(unittest.TestCase):
             ("pnpm test", "repo-wide"),
             ("pnpm -r test", "repo-wide"),
             ("pnpm exec vitest run", "repo-wide"),
+            ("npm exec --yes -- vitest run", "repo-wide"),
+            ("python3 -m pytest --deselect t3-test-gate.py", "repo-wide"),
             ("vitest run", "repo-wide"),
             ("vitest run src/", "repo-wide"),
             ("vitest run 'src/**/*.test.ts'", "repo-wide"),
@@ -131,8 +135,10 @@ class ClassifierTests(unittest.TestCase):
             ("cargo test --workspace -j 4", "repo-wide"),
             ("cargo test --workspace --color always", "repo-wide"),
             ("./gradlew test", "repo-wide"),
+            ("./gradlew test -x check", "repo-wide"),
             ("./gradlew build", "repo-wide"),
             ("./gradlew test --tests '*Test*'", "repo-wide"),
+            ("./gradlew test --tests com.example.*", "repo-wide"),
             ("mvn test", "repo-wide"),
             ("mvn package", "repo-wide"),
             ("mvn verify -Dtest=AuthTest", "repo-wide"),
@@ -166,20 +172,29 @@ class ClassifierTests(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.classify(cmd), "repo-wide")
 
-        unsafe = [
-            "false # task-full; echo suite-red",
-            "! false # task-full",
-            "! (false # task-full)",
-            "echo suite-red &",
-            'bash -c "false; true"',
-            "(false; true)",
-            "false || true",
-        ]
-        for cmd in unsafe:
-            with self.subTest(unsafe=cmd):
-                self.assertTrue(test_gate.has_unsafe_final_gate_shell(cmd))
-        self.assertFalse(test_gate.has_unsafe_final_gate_shell("pytest -k 'a or b'"))
-        self.assertFalse(test_gate.has_unsafe_final_gate_shell("cd pkgA && echo suite-red"))
+        # Final-gate single-source-of-truth parser rejects shell operators, subshells, negation & shell wrappers (shell=False)
+        for bad_cmd, bad_argv in (
+            ("false # task-full; echo suite-red", None),
+            ("! false # task-full", None),
+            ("! (false # task-full)", None),
+            ("echo suite-red &", None),
+            ('set +o pipefail && pytest | true', None),
+            ('env bash -c "false; true"', None),
+            (None, ["env", "bash", "-c", "false; true"]),
+            (None, ["bash", "-c", "false; true"]),
+            ("false || true", None),
+        ):
+            with self.subTest(bad_cmd=bad_cmd, bad_argv=bad_argv):
+                with self.assertRaisesRegex(ValueError, "UNSAFE_FINAL_GATE_SHELL"):
+                    test_gate.parse_final_gate_invocation(bad_cmd, bad_argv, "/tmp")
+
+        spec = test_gate.parse_final_gate_invocation("PLATFORM=ios echo suite-red", None, "/tmp")
+        self.assertEqual(spec["argv"], ["echo", "suite-red"])
+        self.assertEqual(spec["env_overrides"], {"PLATFORM": "ios"})
+        # Source-guard: final-gate managed execution uses shell=False and start_new_session=True
+        tg_src = TG_CLI.read_text(encoding="utf-8")
+        self.assertIn("shell=False", tg_src)
+        self.assertIn("start_new_session=True", tg_src)
 
     def test_custom_project_policy_and_strict_unknown(self):
         custom = test_gate._merge_policy(
@@ -344,22 +359,25 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
         self.assertIn("FINAL_GATE_REQUIRES_MANAGED_RUN", out["hookSpecificOutput"]["permissionDecisionReason"])
 
-        # Unsafe shell constructs (including negation, background &, nested bash -c via argv) rejected in final-gate! (C1)
+        # Unsafe shell constructs (including wrapped env bash -c, set +o pipefail, negation, &) rejected in final-gate! (C1)
         for bad_args in (
             ["run", "--command", "false # task-full; echo suite-red"],
             ["run", "--command", "! false # task-full"],
             ["run", "--command", "! (false # task-full)"],
             ["run", "--command", "echo suite-red &"],
+            ["run", "--command", 'env bash -c "false; true"'],
             ["run", "--", "bash", "-c", "false; true"],
+            ["run", "--", "env", "bash", "-c", "false; true"],
         ):
             r = self.tg(*bad_args)
             self.assertEqual(r.returncode, 42, f"{bad_args}: {r.stderr}")
             self.assertIn("UNSAFE_FINAL_GATE_SHELL", r.stderr)
 
-        # Compound multi-suite run rejected in final-gate so per-suite dedup stays exact! (C4)
-        r = self.tg("run", "--command", "echo suite-red && echo suite-affected")
-        self.assertEqual(r.returncode, 42)
-        self.assertIn("COMPOUND_MULTI_SUITE_FORBIDDEN_IN_FINAL_GATE", r.stderr)
+        # Compound multi-suite (including duplicate same-suite) run rejected in final-gate! (C4)
+        for dup_cmd in ("echo suite-red && echo suite-affected", "echo suite-red && echo suite-red"):
+            r = self.tg("run", "--command", dup_cmd)
+            self.assertEqual(r.returncode, 42)
+            self.assertIn("COMPOUND_MULTI_SUITE_FORBIDDEN_IN_FINAL_GATE", r.stderr)
 
         # Public CLI claim-run & record-full-pass removed (cannot fabricate passes from CLI)! (C1)
         self.assertNotEqual(self.tg("claim-run", "--command", "echo suite-red", "--tier", "task-full").returncode, 0)
@@ -381,30 +399,36 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         self.assertEqual(r.returncode, 42)
         (self.host_wt / "after-unlock.txt").unlink()
 
-        # Multi-suite final-gate: suite-red AND suite-affected BOTH succeed ONCE on same HEAD! (C4)
+        # Multi-suite final-gate: suite-red, suite-affected, and distinct PLATFORM env configs ALL succeed ONCE on same HEAD! (C4)
         self.assertEqual(self.tg("run", "--command", "echo suite-red").returncode, 0)
         self.assertEqual(self.tg("run", "--command", "echo suite-affected").returncode, 0)
+        self.assertEqual(self.tg("run", "--command", "PLATFORM=ios echo suite-red").returncode, 0)
+        self.assertEqual(self.tg("run", "--command", "PLATFORM=macos echo suite-red").returncode, 0)
 
-        # Same-SHA per-suite dedup: re-running suite-red (even wrapped with env/time) is BLOCKED! (C4)
+        # Same-SHA per-suite dedup: re-running suite-red or PLATFORM=ios (even via env wrapper) is BLOCKED! (C4)
         r = self.tg("check", "--json", "--command", "echo suite-red")
         self.assertEqual(r.returncode, 42)
         self.assertEqual(json.loads(r.stdout)["code"], "ALREADY_VERIFIED_FOR_HEAD")
-        r = self.tg("check", "--json", "--command", "env FOO=1 time echo suite-red")
+        r = self.tg("check", "--json", "--command", "env PLATFORM=ios time echo suite-red")
         self.assertEqual(r.returncode, 42)
         self.assertEqual(json.loads(r.stdout)["code"], "ALREADY_VERIFIED_FOR_HEAD")
 
-        # Suite identity includes relative cwd AND preserves quoted arg spacing! (C4)
+        # Suite identity includes relative cwd, env overrides, AND preserves quoted arg spacing! (C4)
         sk_a = test_gate.suite_identity_hash(self.host_wt / "pkgA", self.host_wt, ["pytest", "tests/"])
         sk_b = test_gate.suite_identity_hash(self.host_wt / "pkgB", self.host_wt, ["pytest", "tests/"])
         self.assertNotEqual(sk_a, sk_b)
+        sk_ios = test_gate.suite_identity_hash(self.host_wt, self.host_wt, ["pytest", "tests/"], {"PLATFORM": "ios"})
+        sk_mac = test_gate.suite_identity_hash(self.host_wt, self.host_wt, ["pytest", "tests/"], {"PLATFORM": "macos"})
+        self.assertNotEqual(sk_ios, sk_mac)
         sk_q1 = test_gate.suite_identity_hash(self.host_wt, self.host_wt, ["pytest", "-k", "a  b"])
         sk_q2 = test_gate.suite_identity_hash(self.host_wt, self.host_wt, ["pytest", "-k", "a b"])
         self.assertNotEqual(sk_q1, sk_q2)
 
-        # Live PID in activeRun blocks overlapping claim AND abort-run without --kill; --kill terminates & cleans! (C10)
-        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        # Live process group in activeRun blocks overlapping claim AND abort-run without --kill; --kill terminates whole pgid! (C10)
+        self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "pgid test").returncode, 0)
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
         self.addCleanup(lambda: (sleeper.terminate(), sleeper.wait(timeout=5)) if sleeper.poll() is None else None)
-        c_live = test_gate.claim_active_run(self.host_wt, command="true # task-full", tier="task-full", suite_key="sk-live", pid=sleeper.pid)
+        c_live = test_gate.claim_active_run(self.host_wt, command="true # task-full", tier="task-full", suite_key="sk-live", pid=sleeper.pid, pgid=sleeper.pid)
         with self.assertRaisesRegex(ValueError, "RUN_ALREADY_IN_PROGRESS"):
             test_gate.claim_active_run(self.host_wt, command="true # task-full", tier="task-full", suite_key="sk-live2", pid=os.getpid())
         r_abort_no_kill = self.tg("abort-run")
@@ -414,13 +438,13 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         r_fail_live = self.tg("record-full-failure", "--command", "x", "--tier", "task-full", "--exit-code", "1", "--duration-ms", "5")
         self.assertNotEqual(r_fail_live.returncode, 0)
         self.assertIn("RUN_ALREADY_IN_PROGRESS", r_fail_live.stderr)
-        # abort-run --kill terminates sleeper & clears activeRun
+        # abort-run --kill terminates sleeper process group & clears activeRun
         self.assertEqual(self.tg("abort-run", "--run-id", c_live["runId"], "--kill").returncode, 0)
         self.assertIsNotNone(sleeper.wait(timeout=5))
 
-        # Mid-run dirty drift invalidates pass! (C1)
+        # Mid-run dirty drift invalidates pass (via single shell=False argv command)! (C1)
         self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "drift test").returncode, 0)
-        r = self.tg("run", "--command", "touch midrun-dirty.tmp && true # task-full")
+        r = self.tg("run", "--", sys.executable, "-c", "from pathlib import Path; Path('midrun-dirty.tmp').write_text('x')")
         self.assertEqual(r.returncode, 42)
         self.assertIn("POST_RUN_DRIFT_INVALIDATES_PASS", r.stderr)
         (self.host_wt / "midrun-dirty.tmp").unlink(missing_ok=True)
@@ -496,7 +520,10 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         run_cmd(["git", "commit", "-qm", "fix regression"], self.host_wt)
         self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "post-fix").returncode, 0)
         # Non-zero exit that ALSO creates untracked file MUST still record pendingFailureDiagnosis!
-        self.assertNotEqual(self.tg("run", "--command", "touch dirty-on-fail.tmp && false").returncode, 0)
+        self.assertNotEqual(
+            self.tg("run", "--", sys.executable, "-c", "from pathlib import Path; Path('dirty-on-fail.tmp').write_text('x'); raise SystemExit(1)").returncode,
+            0,
+        )
         (self.host_wt / "dirty-on-fail.tmp").unlink(missing_ok=True)
         self.assertIsNotNone(json.loads(self.tg("status").stdout)["pendingFailureDiagnosis"])
         r = self.tg(
@@ -564,15 +591,36 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "host final").returncode, 0)
 
-        # Spawn child worktree from contractSha -> inherits focused-only even while host is in final-gate!
+        # Spawn unrelated worktree at contractSha with NO active delegate or marker -> stays ungoverned (no blind hijack)! (C6)
+        marker_dir = self.main / ".git/t3-test-gate-delegates"
+        if marker_dir.is_dir():
+            for mf in marker_dir.iterdir():
+                mf.unlink(missing_ok=True)
         blue_wt = self.tmp / "wt-blue"
         run_cmd(["git", "worktree", "add", "-q", "-b", "tmp/blue-1", str(blue_wt), contract_sha], self.host_wt)
+        self.assertFalse(json.loads(self.tg("status", "--cwd", str(blue_wt)).stdout)["governed"])
+
+        # Register blue_wt as an active delegate -> immediately locked to focused-only even while host is in final-gate!
+        run_cmd(
+            ["bash", str(WF_STATE), "upsert-delegate", "--json", json.dumps({
+                "role": "blue", "step": "step2", "generation": 2, "clientRequestId": "b2",
+                "hasWorktree": True, "canonicalWorktreePath": str(blue_wt.resolve()),
+                "terminalState": "active", "disposition": "active",
+            })],
+            self.host_wt,
+            env=self.env,
+        )
         self.assertEqual(json.loads(self.tg("status", "--cwd", str(blue_wt)).stdout)["role"], "child-delegate")
 
         # Cross-worktree cd from final-gate host into focused-only child MUST be blocked! (C7)
         r = self.tg("check", "--json", "--cwd", str(self.host_wt), "--command", f"cd {blue_wt} && echo suite-red")
         self.assertEqual(r.returncode, 42)
         self.assertEqual(json.loads(r.stdout)["code"], "CHILD_DELEGATE_FOCUSED_ONLY")
+
+        # Failed cd fallback followed by && MUST still govern host_wt! (C7)
+        r_fb = self.tg("check", "--json", "--cwd", str(self.host_wt), "--command", "cd /nonexistent-dir-999 || true && pytest")
+        self.assertEqual(r_fb.returncode, 42)
+        self.assertEqual(json.loads(r_fb.stdout)["code"], "REPO_WIDE_FORBIDDEN_EVEN_IN_FINAL_GATE")
 
         # Child process passing `--cwd <host_wt>` CANNOT escalate privileges! (C3)
         r = run_cmd(
@@ -587,6 +635,13 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         r = self.tg("check", "--json", "--cwd", str(blue_wt), "--command", f"python3 -B -u -s -E -I {TG_CLI} record-full-failure --command x --tier task-full")
         self.assertEqual(r.returncode, 42)
         self.assertEqual(json.loads(r.stdout)["code"], "CHILD_WORKTREE_CANNOT_UNLOCK")
+
+        # Complete b2 so record-calibration can run
+        run_cmd(
+            ["bash", str(WF_STATE), "upsert-delegate", "--json", '{"clientRequestId":"b2","terminalState":"completed","disposition":"integrated"}'],
+            self.host_wt,
+            env=self.env,
+        )
 
         # record-calibration clears active final-gate lease! (C13)
         run_cmd(["bash", str(WF_STATE), "patch", "--json", json.dumps({"mergeState": {"lastRedInputTree": "v1:" + "0" * 64, "lastRedInputPaths": ["app.py"]}})], self.host_wt, env=self.env)
@@ -744,6 +799,39 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         st_path.write_text(json.dumps(legacy), encoding="utf-8")
         self.assertIn("TEST_GATE_SCOPE=focused-only", run_cmd(["bash", str(WF_STATE), "show", "--summary"], self.host_wt, env=self.env).stdout)
         self.assertEqual(self.tg("check", "--command", "pytest").returncode, 42)
+
+        # Pre-upgrade legacy activeRun (omitting pid, pgid, suiteKey) recovers cleanly via abort-run! (C14)
+        cur_st = json.loads(st_path.read_text(encoding="utf-8"))
+        head_sha = run_cmd(["git", "rev-parse", "HEAD"], self.host_wt).stdout.strip()
+        tree_sha = run_cmd(["git", "rev-parse", "HEAD^{tree}"], self.host_wt).stdout.strip()
+        cur_st["testGate"] = test_gate.default_test_gate()
+        cur_st["testGate"]["activeRun"] = {
+            "runId": "legacy-run-1",
+            "headSha": head_sha,
+            "treeHash": tree_sha,
+            "tier": "task-full",
+            "commandHash": "abc123",
+            "commandSummary": "legacy",
+            "startedAt": "2026-01-01T00:00:00Z",
+        }
+        st_path.write_text(json.dumps(cur_st), encoding="utf-8")
+        self.assertEqual(self.tg("abort-run").returncode, 0)
+        self.assertIsNone(json.loads(self.tg("status").stdout)["activeRun"])
+
+        # Whole-state revision bump: upsert-delegate invalidates stale testGate revision CAS! (C2)
+        rev_before = json.loads(self.tg("status").stdout)["revision"]
+        run_cmd(
+            ["bash", str(WF_STATE), "upsert-delegate", "--json", '{"role":"blue","step":"step2","generation":1,"clientRequestId":"cas1","hasWorktree":false,"terminalState":"active","disposition":"active"}'],
+            self.host_wt,
+            env=self.env,
+        )
+        stale_cas = run_cmd(
+            ["bash", str(WF_STATE), "update-test-gate", "--expected-revision", str(rev_before), "--json", json.dumps(test_gate.default_test_gate())],
+            self.host_wt,
+            env=self.env,
+        )
+        self.assertEqual(stale_cas.returncode, 2)
+        self.assertIn("STATE_CONFLICT", stale_cas.stderr)
 
         # install-skills.sh --with-hooks round-trip
         ins_home = self.tmp / "ins-home"

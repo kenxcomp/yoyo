@@ -336,10 +336,11 @@
         "activeRun": {
           "type": ["object", "null"],
           "additionalProperties": false,
-          "required": ["runId", "pid", "headSha", "treeHash", "tier", "suiteKey", "commandHash", "commandSummary", "startedAt"],
+          "required": ["runId", "pid", "pgid", "headSha", "treeHash", "tier", "suiteKey", "commandHash", "commandSummary", "startedAt"],
           "properties": {
             "runId": { "type": "string", "minLength": 1 },
-            "pid": { "type": "integer", "minimum": 1 },
+            "pid": { "type": "integer", "minimum": 0 },
+            "pgid": { "type": "integer", "minimum": 0 },
             "headSha": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
             "treeHash": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
             "tier": { "type": "string", "enum": ["focused", "task-full", "repo-wide", "non-test"] },
