@@ -460,12 +460,12 @@ class RetryEngine(unittest.TestCase):
         self.store.bind_candidate(sess_leg["id"], "c2", status="completed")
 
         real_git_bytes = snap_mod._git_bytes
-        def legacy_git_bytes(cwd, *args, check=True, input_bytes=None):
+        def legacy_git_bytes(cwd, *args, check=True, input_bytes=None, extra_env=None):
             if args and args[0] == "merge-tree" and any(a.startswith("--merge-base=") for a in args):
                 return subprocess.CompletedProcess(
                     ["git", *args], 129, b"", b"error: unknown option `merge-base'\nusage: git merge-tree ..."
                 )
-            return real_git_bytes(cwd, *args, check=check, input_bytes=input_bytes)
+            return real_git_bytes(cwd, *args, extra_env=extra_env, check=check, input_bytes=input_bytes)
 
         with patch.object(snap_mod, "_git_bytes", side_effect=legacy_git_bytes):
             # Conflicting candidate must fail closed leaving working tree and index completely unchanged.
@@ -528,12 +528,12 @@ class RetryEngine(unittest.TestCase):
         (self.repo / "keep.txt").write_text("v2-live\n", encoding="utf-8")
         self.store.bind_candidate(sess_ldel["id"], "c1", status="completed")
         real_git_bytes = snap_mod._git_bytes
-        def no_merge_base(cwd, *args, check=True, input_bytes=None):
+        def no_merge_base(cwd, *args, check=True, input_bytes=None, extra_env=None):
             if args and args[0] == "merge-tree" and any(a.startswith("--merge-base=") for a in args):
                 return subprocess.CompletedProcess(
                     ["git", *args], 129, b"", b"error: unknown option `merge-base'\nusage: git merge-tree ..."
                 )
-            return real_git_bytes(cwd, *args, check=check, input_bytes=input_bytes)
+            return real_git_bytes(cwd, *args, extra_env=extra_env, check=check, input_bytes=input_bytes)
         with patch.object(snap_mod, "_git_bytes", side_effect=no_merge_base):
             res_ldel = self.store.resolve_session(sess_ldel["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
         self.assertTrue(res_ldel["adopted"]["applied"] and res_ldel["adopted"]["empty"])
@@ -586,11 +586,15 @@ class RetryEngine(unittest.TestCase):
         from retry import snapshots as snap_mod
 
         (self.home / ".gitconfig").write_text(
-            "[diff]\n\tnoprefix = true\n\texternal = /usr/bin/true\n"
+            "[diff]\n\tnoprefix = true\n\tmnemonicPrefix = true\n\texternal = /usr/bin/true\n"
+            "\tcontext = 0\n\torderFile = /nonexistent/order\n\tignoreSubmodules = all\n"
             "[color]\n\tui = always\n\tdiff = always\n"
             "[user]\n\tuseConfigOnly = true\n",
             encoding="utf-8",
         )
+        # Structural guard: snapshots.py uses plumbing `diff-tree` and never porcelain `git diff`.
+        snap_src = (ROOT / "retry" / "snapshots.py").read_text(encoding="utf-8")
+        self.assertNotIn('"diff",', snap_src)
         (self.repo / "README.md").write_text("shared content\n", encoding="utf-8")
         (self.repo / "docs").mkdir()
         (self.repo / "docs" / "README.md").write_text("shared content\n", encoding="utf-8")
@@ -598,6 +602,11 @@ class RetryEngine(unittest.TestCase):
         _git(self.repo, "add", "README.md", "docs/README.md", "multi.txt")
         _git(self.repo, "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
              "commit", "--no-gpg-sign", "-qm", "nested and multi")
+        # Also poison repo-local .git/config to prove plumbing diff-tree overrides local diff settings too.
+        _git(self.repo, "config", "diff.context", "0")
+        _git(self.repo, "config", "diff.orderFile", "/nonexistent/order")
+        _git(self.repo, "config", "diff.noprefix", "true")
+        _git(self.repo, "config", "diff.ignoreSubmodules", "all")
 
         # C7: create_snapshot must not mutate or stat-refresh .git/index even when mtime shifts.
         readme = self.repo / "README.md"
@@ -643,12 +652,12 @@ class RetryEngine(unittest.TestCase):
         self.store.bind_candidate(sess2["id"], "c1", status="completed")
 
         real_git_bytes = snap_mod._git_bytes
-        def no_merge_base(cwd, *args, check=True, input_bytes=None):
+        def no_merge_base(cwd, *args, check=True, input_bytes=None, extra_env=None):
             if args and args[0] == "merge-tree" and any(a.startswith("--merge-base=") for a in args):
                 return subprocess.CompletedProcess(
                     ["git", *args], 129, b"", b"error: unknown option `merge-base'\nusage: git merge-tree ..."
                 )
-            return real_git_bytes(cwd, *args, check=check, input_bytes=input_bytes)
+            return real_git_bytes(cwd, *args, extra_env=extra_env, check=check, input_bytes=input_bytes)
         with patch.object(snap_mod, "_git_bytes", side_effect=no_merge_base):
             res2 = self.store.resolve_session(sess2["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
         self.assertTrue(res2["adopted"]["applied"] and not res2["adopted"]["empty"])
@@ -703,6 +712,44 @@ class RetryEngine(unittest.TestCase):
         self.assertEqual((self.repo / "app.py").read_bytes(), app_before)
         self.assertEqual(_git(self.repo, "status", "--porcelain").stdout, status_before)
         self.assertTrue(wt_pure.exists() and wt_mixed.exists())
+
+        # C3 step-back: (a) .gitmodules ignore=all with UNSTAGED submodule commit; (b) UNCOMMITTED edit inside submodule.
+        _git(self.repo, "config", "-f", ".gitmodules", "submodule.sub.ignore", "all")
+        _git(self.repo, "add", ".gitmodules")
+        _git(self.repo, "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "ignore sub in gitmodules")
+        snap_ign = self.store.create_snapshot(label="sub-ign", source_point=dict(type="run", runId="r41"), prompt="Sub dirty")
+        sess_ign = self.store.plan_session(
+            snapshot_id=snap_ign["id"], mode="worktree", role="HOST",
+            candidates=[
+                dict(provider="codex", model="gpt-6.2-sol", effort="high"),
+                dict(provider="claudeAgent", model="claude-opus-5-5", effort="high"),
+            ],
+        )
+        wt_unstaged = Path(sess_ign["candidates"][0]["worktreePath"])
+        wt_uncommitted = Path(sess_ign["candidates"][1]["worktreePath"])
+        for wt in (wt_unstaged, wt_uncommitted):
+            _git(wt, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q", "sub")
+        # (a) Commit inside sub WITHOUT `git add sub` in superproject under .gitmodules ignore=all.
+        (wt_unstaged / "sub" / "lib.py").write_text("VER = 4\n", encoding="utf-8")
+        _git(wt_unstaged / "sub", "add", "lib.py")
+        _git(wt_unstaged / "sub", "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "sub v4 unstaged")
+        # (b) Uncommitted edit inside sub.
+        (wt_uncommitted / "sub" / "lib.py").write_text("VER = dirty\n", encoding="utf-8")
+        self.store.bind_candidate(sess_ign["id"], "c1", status="completed")
+        self.store.bind_candidate(sess_ign["id"], "c2", status="completed")
+
+        with self.assertRaises(RuntimeError):
+            self.store.resolve_session(sess_ign["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        with self.assertRaises(RuntimeError):
+            self.store.resolve_session(sess_ign["id"], outcome="selected", winner_id="c2", adopt=True, cleanup=True)
+        self.assertTrue(wt_unstaged.exists() and wt_uncommitted.exists())
+        # Even all_rejected + cleanup=True MUST retain both dirty-submodule worktrees instead of deleting them!
+        rej = self.store.resolve_session(sess_ign["id"], outcome="all_rejected", cleanup=True)
+        self.assertEqual(set(rej["retainedWorktrees"]), {"c1", "c2"})
+        self.assertEqual(rej["cleanedWorktrees"], [])
+        self.assertTrue(wt_unstaged.exists() and wt_uncommitted.exists())
 
     def test_one_shot_claim_failed_metrics_empty_prompt_tree_postcleanup_and_concurrent_adopt(self):
         import threading
@@ -851,6 +898,133 @@ class RetryEngine(unittest.TestCase):
         t1.join(timeout=30); t2.join(timeout=30)
         self.assertEqual(errors, [])
         self.assertEqual((self.repo / "shared.txt").read_text(encoding="utf-8"), "A1\na2\na3\na4\nB5\n")
+
+    def test_step_back_ignorestat_cancel_bind_resolution_intent_and_plan_rollback(self):
+        # 1) C9: core.ignoreStat=true (assume-unchanged) edits are captured on adopt AND deferred cleanup.
+        _git(self.repo, "config", "core.ignoreStat", "true")
+        snap_ig = self.store.create_snapshot(label="ig", source_point=dict(type="run", runId="r60"), prompt="Edit under ignoreStat")
+        sess_ig = self.store.plan_session(
+            snapshot_id=snap_ig["id"], mode="worktree", role="HOST",
+            candidates=[
+                dict(provider="codex", model="gpt-6.2-sol", effort="high"),
+                dict(provider="claudeAgent", model="claude-opus-5-5", effort="high"),
+            ],
+        )
+        wt_ig1 = Path(sess_ig["candidates"][0]["worktreePath"])
+        wt_ig2 = Path(sess_ig["candidates"][1]["worktreePath"])
+        (wt_ig1 / "app.py").write_text("def greet():\n    return 'ignorestat-win'\n", encoding="utf-8")
+        (wt_ig2 / "app.py").write_text("def greet():\n    return 'ignorestat-sib'\n", encoding="utf-8")
+        self.store.bind_candidate(sess_ig["id"], "c1", status="completed")
+        self.store.bind_candidate(sess_ig["id"], "c2", status="completed")
+
+        diff_ig = candidate_diff(wt_ig1, snap_ig["gitSha"])
+        self.assertEqual(diff_ig["changedCount"], 1)
+        res_ig = self.store.resolve_session(sess_ig["id"], outcome="merged", winner_id="c1", adopt=True, cleanup=False)
+        self.assertTrue(res_ig["adopted"]["applied"] and not res_ig["adopted"]["empty"])
+        self.assertEqual((self.repo / "app.py").read_text(encoding="utf-8"), "def greet():\n    return 'ignorestat-win'\n")
+        self.assertEqual(
+            _git(self.repo, "show", f"{res_ig['session']['candidates'][0]['resultRef']}:app.py").stdout,
+            "def greet():\n    return 'ignorestat-win'\n",
+        )
+        # Post-resolve edit under core.ignoreStat=true must be captured into -post before removing wt_ig2.
+        (wt_ig2 / "app.py").write_text("def greet():\n    return 'ignorestat-post'\n", encoding="utf-8")
+        clean_ig = self.store.cleanup_session_worktrees(sess_ig["id"])
+        c2_ig = clean_ig["session"]["candidates"][1]
+        self.assertTrue(c2_ig.get("postCleanupRef"))
+        self.assertEqual(
+            _git(self.repo, "show", f"{c2_ig['postCleanupRef']}:app.py").stdout,
+            "def greet():\n    return 'ignorestat-post'\n",
+        )
+        _git(self.repo, "config", "--unset", "core.ignoreStat")
+
+        # 2) C2: Cancel between claim (`running`) and first threadId bind allows one-time bind, then terminal finish + cleanup.
+        snap_cb = self.store.create_snapshot(label="cb", source_point=dict(type="run", runId="r61"), prompt="Cancel race")
+        sess_cb = self.store.plan_session(
+            snapshot_id=snap_cb["id"], mode="worktree", role="HOST",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        wt_cb = Path(sess_cb["candidates"][0]["worktreePath"])
+        self.store.bind_candidate(sess_cb["id"], "c1", status="running")
+        self.store.resolve_session(sess_cb["id"], outcome="cancelled", cleanup=True)
+        self.assertTrue(wt_cb.exists())
+        # First threadId bind after cancel succeeds; overwriting with a different threadId still fails.
+        bound = self.store.bind_candidate(sess_cb["id"], "c1", thread_id="late-t1", thread_link="[late](t3-thread://v2/e/late-t1)")
+        self.assertEqual(bound["threadId"], "late-t1")
+        with self.assertRaises(ValueError):
+            self.store.bind_candidate(sess_cb["id"], "c1", thread_id="late-t2")
+        # Still running -> cleanup still retains worktree until terminal status recorded.
+        still = self.store.cleanup_session_worktrees(sess_cb["id"])
+        self.assertEqual(still["retainedWorktrees"], ["c1"])
+        self.assertTrue(wt_cb.exists())
+        self.store.bind_candidate(sess_cb["id"], "c1", status="cancelled")
+        done_cb = self.store.cleanup_session_worktrees(sess_cb["id"])
+        self.assertEqual(done_cb["cleanedWorktrees"], ["c1"])
+        self.assertFalse(wt_cb.exists())
+
+        # 3) C13: Post-adopt state _write failure locks pendingResolution so caller cannot switch to another candidate.
+        snap_tx = self.store.create_snapshot(label="tx", source_point=dict(type="run", runId="r62"), prompt="Tx test")
+        sess_tx = self.store.plan_session(
+            snapshot_id=snap_tx["id"], mode="worktree", role="HOST",
+            candidates=[
+                dict(provider="codex", model="gpt-6.2-sol", effort="high"),
+                dict(provider="claudeAgent", model="claude-opus-5-5", effort="high"),
+            ],
+        )
+        (Path(sess_tx["candidates"][0]["worktreePath"]) / "app.py").write_text("def greet():\n    return 'tx-c1'\n", encoding="utf-8")
+        (Path(sess_tx["candidates"][1]["worktreePath"]) / "other.py").write_text("x = 2\n", encoding="utf-8")
+        self.store.bind_candidate(sess_tx["id"], "c1", status="completed")
+        self.store.bind_candidate(sess_tx["id"], "c2", status="completed")
+
+        real_write = self.store._write
+        writes = [0]
+        def fail_second_write(payload):
+            writes[0] += 1
+            if writes[0] == 2:
+                raise OSError("simulated disk full after adopt")
+            return real_write(payload)
+
+        metrics_before = report(self.store.project_key, "comparisons", 30)["comparisons"]["totals"]["total"]
+        with patch.object(self.store, "_write", side_effect=fail_second_write):
+            with self.assertRaises(OSError):
+                self.store.resolve_session(sess_tx["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        # Checkout has c1's edit, NO metrics emitted yet, and switching to c2 is rejected!
+        self.assertEqual((self.repo / "app.py").read_text(encoding="utf-8"), "def greet():\n    return 'tx-c1'\n")
+        self.assertEqual(report(self.store.project_key, "comparisons", 30)["comparisons"]["totals"]["total"], metrics_before)
+        with self.assertRaises(ValueError):
+            self.store.resolve_session(sess_tx["id"], outcome="selected", winner_id="c2", adopt=True, cleanup=True)
+        self.assertFalse((self.repo / "other.py").exists())
+        # Retrying the exact same c1 resolution finishes cleanly and publishes metrics once.
+        fin_tx = self.store.resolve_session(sess_tx["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        self.assertTrue(fin_tx["metricsRecorded"])
+        self.assertEqual(fin_tx["session"]["winnerId"], "c1")
+        self.assertEqual(report(self.store.project_key, "comparisons", 30)["comparisons"]["totals"]["total"], metrics_before + 1)
+
+        # 4) C14: Failing post-checkout hook and failing _write during plan_session leave zero orphan worktrees or refs.
+        wt_root = self.repo / ".git" / "t3-retry-worktrees"
+        refs_before = _git(self.repo, "for-each-ref", REF_PREFIX).stdout
+        hook = self.repo / ".git" / "hooks" / "post-checkout"
+        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        try:
+            with self.assertRaises(RuntimeError):
+                self.store.plan_session(
+                    snapshot_id=snap_tx["id"], mode="worktree", role="HOST",
+                    candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+                )
+        finally:
+            hook.unlink(missing_ok=True)
+        self.assertEqual(list(wt_root.iterdir()) if wt_root.exists() else [], [])
+        self.assertEqual(_git(self.repo, "for-each-ref", REF_PREFIX).stdout, refs_before)
+
+        with patch.object(self.store, "_write", side_effect=OSError("disk full on plan")):
+            with self.assertRaises(OSError):
+                self.store.plan_session(
+                    source_point=dict(type="run", runId="r63"), mode="worktree", role="HOST",
+                    origin_prompt="Rollback test",
+                    candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+                )
+        self.assertEqual(list(wt_root.iterdir()) if wt_root.exists() else [], [])
+        self.assertEqual(_git(self.repo, "for-each-ref", REF_PREFIX).stdout, refs_before)
 
     def test_refuses_removing_user_worktree_outside_retry_root(self):
         with self.assertRaises(ValueError):

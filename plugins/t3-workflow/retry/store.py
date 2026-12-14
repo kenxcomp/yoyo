@@ -13,8 +13,10 @@ import time
 
 from observability.quality import contracts as quality_contracts
 from .snapshots import (
+    REF_PREFIX,
     adopt_worktree,
     candidate_diff,
+    candidate_worktree_path,
     capture_tree_commit,
     commit_exists,
     create_candidate_worktree,
@@ -338,8 +340,9 @@ class RetryStore:
                     workspace_strategy = None
                     dispatch_kind = "fork"
                     if mode == "worktree":
+                        wt_target = candidate_worktree_path(self.repo, session_id, cid)
+                        created_worktrees.append(wt_target)
                         wt = create_candidate_worktree(self.repo, snap["gitSha"], session_id, cid)
-                        created_worktrees.append(wt)
                         dispatch_kind = "worktree_launch"
                         workspace_strategy = dict(type="existing_worktree", worktreePath=wt)
                     model_sel = dict(instanceId=route["provider"], model=route["model"])
@@ -364,6 +367,39 @@ class RetryStore:
                         elapsedMs=None,
                         summary="",
                     ))
+
+                effective_origin = origin_norm if origin_norm is not None else snap.get("origin")
+                session = dict(
+                    id=session_id,
+                    repoRoot=str(self.repo),
+                    snapshotId=snap["id"],
+                    snapshotRef=session_ref,
+                    snapshotSha=snap["gitSha"],
+                    headSha=snap.get("headSha", ""),
+                    sourcePoint=snap["sourcePoint"],
+                    createdAt=_now_ms(),
+                    status="running",
+                    mode=mode,
+                    role=role,
+                    problem=problem,
+                    reason=reason,
+                    blind=bool(blind),
+                    attemptRound=int(attempt_round),
+                    priorTurns=int(prior_turns),
+                    origin=effective_origin,
+                    originPrompt=resolved_origin_prompt,
+                    retryInstructions=retry_instructions,
+                    prompt=effective_prompt,
+                    candidates=built_candidates,
+                    winnerId="",
+                    outcome="",
+                    adoptedAt=None,
+                    preAdoptRef="",
+                    recordedEventId="",
+                    evalCandidate=bool(eval_candidate),
+                )
+                data["sessions"].insert(0, session)
+                self._write(data)
             except Exception:
                 for wt in created_worktrees:
                     remove_worktree(self.repo, wt)
@@ -372,39 +408,6 @@ class RetryStore:
                 if auto_snap_ref:
                     delete_snapshot(self.repo, auto_snap_ref)
                 raise
-
-            effective_origin = origin_norm if origin_norm is not None else snap.get("origin")
-            session = dict(
-                id=session_id,
-                repoRoot=str(self.repo),
-                snapshotId=snap["id"],
-                snapshotRef=session_ref,
-                snapshotSha=snap["gitSha"],
-                headSha=snap.get("headSha", ""),
-                sourcePoint=snap["sourcePoint"],
-                createdAt=_now_ms(),
-                status="running",
-                mode=mode,
-                role=role,
-                problem=problem,
-                reason=reason,
-                blind=bool(blind),
-                attemptRound=int(attempt_round),
-                priorTurns=int(prior_turns),
-                origin=effective_origin,
-                originPrompt=resolved_origin_prompt,
-                retryInstructions=retry_instructions,
-                prompt=effective_prompt,
-                candidates=built_candidates,
-                winnerId="",
-                outcome="",
-                adoptedAt=None,
-                preAdoptRef="",
-                recordedEventId="",
-                evalCandidate=bool(eval_candidate),
-            )
-            data["sessions"].insert(0, session)
-            self._write(data)
             return session
 
     def bind_candidate(self, session_id, candidate_id, *, thread_id=None, thread_link=None,
@@ -417,10 +420,15 @@ class RetryStore:
             cand = next((c for c in session["candidates"] if c["id"] == candidate_id), None)
             if not cand:
                 raise KeyError(f"unknown candidate: {candidate_id}")
+            if session.get("pendingResolution"):
+                raise ValueError(f"session {session_id} has an unfinished resolution; finish resolving before updating candidates")
             outcome = session.get("outcome", "")
-            finishing_cancelled_runner = (
-                outcome == "cancelled" and cand["status"] == "running"
-                and status in TERMINAL_CANDIDATE_STATES
+            cancelled_runner = outcome == "cancelled" and cand["status"] == "running"
+            finishing_cancelled_runner = cancelled_runner and (status in TERMINAL_CANDIDATE_STATES)
+            binding_cancelled_runner = (
+                cancelled_runner and status is None
+                and elapsed_ms is None and summary is None
+                and (thread_id is not None or thread_link is not None)
             )
             if status is not None:
                 if status not in VALID_CANDIDATE_TRANSITIONS:
@@ -436,7 +444,7 @@ class RetryStore:
                 if outcome and status != cur and not finishing_cancelled_runner:
                     raise ValueError(f"cannot change candidate status after session resolved as {outcome}")
                 cand["status"] = status
-            if outcome and not finishing_cancelled_runner:
+            if outcome and not finishing_cancelled_runner and not binding_cancelled_runner:
                 if thread_id is not None and thread_id != cand.get("threadId", ""):
                     raise ValueError(f"cannot modify candidate threadId after session resolved as {outcome}")
                 if thread_link is not None and thread_link != cand.get("threadLink", ""):
@@ -485,6 +493,13 @@ class RetryStore:
             return True
         try:
             info = capture_tree_commit(wt, message=f"t3-retry result {session_id}/{cand['id']}")
+            if info.get("submoduleDirty"):
+                subs = ", ".join(info.get("dirtySubmodules") or ["submodule"])
+                cand["snapshotError"] = (
+                    f"uncommitted or unstaged submodule changes cannot be captured safely ({subs}); "
+                    f"worktree retained"
+                )
+                return False
             if post_cleanup and cand.get("resultSha"):
                 prev_tree = cand.get("resultTreeSha") or tree_sha_of(self.repo, cand["resultSha"])
                 prev_idx_tree = cand.get("resultIndexTreeSha") or index_tree_sha_of(self.repo, cand["resultSha"])
@@ -566,10 +581,32 @@ class RetryStore:
                 if session["outcome"] == outcome and session.get("winnerId", "") == (winner_id or ""):
                     if adopt and not session.get("adoptedAt"):
                         raise ValueError("session already resolved without adoption; cannot adopt after resolution")
+                    recorded = bool(session.get("recordedEventId"))
+                    if record_metrics and not recorded:
+                        event_id = f"retry:{session['id']}"
+                        replay_winner = next((c for c in session["candidates"] if c["id"] == session.get("winnerId")), None)
+                        recorded = self._record_observation(
+                            session, replay_winner, event_id,
+                            coordinator_id=coordinator_id or self.thread_id,
+                            task_id=task_id or session["id"],
+                        )
+                        if recorded:
+                            session["recordedEventId"] = event_id
+                            self._write(data)
                     return dict(session=session, adopted=None, cleanedWorktrees=[],
-                                metricsRecorded=bool(session.get("recordedEventId")), idempotentReplay=True)
+                                metricsRecorded=recorded, idempotentReplay=True)
                 raise ValueError(f"session {session_id} already resolved as {session['outcome']} "
                                  f"(winner={session.get('winnerId') or 'none'})")
+
+            pending = session.get("pendingResolution")
+            if pending:
+                if (pending.get("outcome") != outcome
+                        or pending.get("winnerId", "") != (winner_id or "")
+                        or bool(pending.get("adopt")) != bool(adopt)):
+                    raise ValueError(
+                        f"session {session_id} has an unfinished resolution for {pending.get('outcome')} "
+                        f"(winner={pending.get('winnerId') or 'none'}); retry the same resolution to finish"
+                    )
 
             winner = None
             if outcome in ("selected", "merged"):
@@ -599,28 +636,54 @@ class RetryStore:
                 else:
                     snap_ok[cand["id"]] = False
 
-            # Phase 2: Adopt winner atomically from its Phase-1 pinned resultSha (never re-capturing live worktree).
+            # Phase 2: Persist resolution intent BEFORE mutating checkout so post-adopt write failure cannot switch winners.
             adopt_info = None
             if adopt:
                 if not winner:
                     raise ValueError("adopt=True requires a winning candidate")
                 if session["mode"] != "worktree":
                     raise ValueError("adopt=True only applies to worktree sessions")
-                if not winner.get("resultSha"):
+                target_sha = (pending.get("resultSha") if pending else "") or winner.get("resultSha", "")
+                if not target_sha or (not pending and winner.get("snapshotError")):
                     err = winner.get("snapshotError") or "winning candidate worktree is missing or could not be snapshotted"
-                    raise ValueError(f"cannot adopt winner: {err}")
-                backup_id = _short_id("preadopt")
-                adopt_info = adopt_worktree(self.repo, winner["resultSha"], session["snapshotSha"], backup_id)
+                    raise RuntimeError(f"cannot adopt winner: {err}")
+                orig_backup_id = (pending.get("backupId") if pending else "") or _short_id("preadopt")
+                orig_backup_ref = REF_PREFIX + orig_backup_id
+                has_orig_backup = bool(pending) and commit_exists(self.repo, orig_backup_ref)
+                run_backup_id = _short_id("preadopt") if has_orig_backup else orig_backup_id
+                if not pending:
+                    session["pendingResolution"] = dict(
+                        outcome=outcome,
+                        winnerId=winner["id"],
+                        adopt=True,
+                        resultSha=target_sha,
+                        backupId=orig_backup_id,
+                    )
+                    self._write(data)
+                try:
+                    adopt_info = adopt_worktree(self.repo, target_sha, session["snapshotSha"], run_backup_id)
+                except (RuntimeError, ValueError):
+                    if not pending:
+                        session.pop("pendingResolution", None)
+                        self._write(data)
+                    raise
                 session["adoptedAt"] = _now_ms()
-                session["preAdoptRef"] = adopt_info["preAdoptRef"]
+                if has_orig_backup:
+                    if adopt_info.get("preAdoptRef") and adopt_info["preAdoptRef"] != orig_backup_ref:
+                        delete_snapshot(self.repo, adopt_info["preAdoptRef"])
+                    session["preAdoptRef"] = orig_backup_ref
+                else:
+                    session["preAdoptRef"] = adopt_info["preAdoptRef"]
                 session["preAdoptIndexCommitSha"] = adopt_info["preAdoptIndexCommitSha"]
 
-            # Phase 3: Commit resolution + metrics BEFORE cleanup so cleanup failures never lose adoption state.
+            # Phase 3: Persist final resolution FIRST before publishing comparison metrics or deleting worktrees.
             session["outcome"] = outcome
             session["winnerId"] = winner["id"] if winner else ""
             session["status"] = "adopted" if adopt_info else ("rejected" if outcome == "all_rejected" else outcome)
             if eval_candidate is not None:
                 session["evalCandidate"] = bool(eval_candidate)
+            session.pop("pendingResolution", None)
+            self._write(data)
 
             recorded = False
             event_id = f"retry:{session['id']}"
@@ -632,7 +695,7 @@ class RetryStore:
                 )
                 if recorded:
                     session["recordedEventId"] = event_id
-            self._write(data)
+                    self._write(data)
 
             # Phase 4: Clean up ONLY non-running, safely-snapshotted candidate worktrees; retain running or unsaved ones.
             cleaned, retained = [], []
