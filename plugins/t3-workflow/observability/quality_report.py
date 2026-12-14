@@ -89,15 +89,19 @@ class QualityReport:
                     self.test_gate["blocked"] += 1
                 elif event["outcome"] == "override":
                     self.test_gate["overrides"] += 1
-                if event.get("scope") in ("task-full", "repo-wide"):
-                    if event["outcome"] in ("ran", "failed"):
-                        self.test_gate["full_runs"] += 1
-                    if event["outcome"] == "failed":
-                        self.test_gate["full_failed"] += 1
-                    if isinstance(event.get("duration_ms"), int):
-                        self.test_gate["full_duration_ms"] += event["duration_ms"]
-                if event.get("failure_cause"):
-                    self.failure_causes[event["failure_cause"]] += 1
+                elif event["outcome"] == "diagnosed":
+                    if event.get("failure_cause"):
+                        self.failure_causes[event["failure_cause"]] += 1
+                else:
+                    if event.get("scope") in ("task-full", "repo-wide"):
+                        if event["outcome"] in ("ran", "failed"):
+                            self.test_gate["full_runs"] += 1
+                        if event["outcome"] == "failed":
+                            self.test_gate["full_failed"] += 1
+                        if isinstance(event.get("duration_ms"), int):
+                            self.test_gate["full_duration_ms"] += event["duration_ms"]
+                    if event.get("failure_cause"):
+                        self.failure_causes[event["failure_cause"]] += 1
             if kind == "feedback":
                 feedback.add(event["outcome"])
         self.feedback_tasks.update(feedback)

@@ -159,17 +159,19 @@ if [ "$dry_run" -eq 0 ]; then
     printf 't3-delegate-dispatch: T3_ACP_MCP_NODE is not executable: %s\n' "$T3_ACP_MCP_NODE" >&2
     exit 3
   fi
-  # Programmatic cross-worktree test-gate inheritance: mark active dispatch under git-common-dir
-  # so newly spawned worktree delegates inherit focused-only before upsert-delegate finishes.
-  _disp_dir=$(cd "$(dirname "$0")" && pwd -P)
-  _tg_script=""
-  if [ -f "$_disp_dir/t3-test-gate.py" ]; then
-    _tg_script="$_disp_dir/t3-test-gate.py"
-  elif [ -f "$_disp_dir/../../t3-workflow/scripts/t3-test-gate.py" ]; then
-    _tg_script="$_disp_dir/../../t3-workflow/scripts/t3-test-gate.py"
-  fi
-  if [ -n "$_tg_script" ] && command -v python3 >/dev/null 2>&1; then
-    python3 -B "$_tg_script" mark-delegate --cwd "$PWD" --role "$role" --client-request-id "$client_req_id" >/dev/null 2>&1 || true
+  # Programmatic cross-worktree test-gate inheritance: mark active worktree dispatch under git-common-dir
+  # ONLY for isolation=worktree so newly spawned child worktrees inherit focused-only before upsert-delegate finishes.
+  if [ "$isolation" = "worktree" ]; then
+    _disp_dir=$(cd "$(dirname "$0")" && pwd -P)
+    _tg_script=""
+    if [ -f "$_disp_dir/t3-test-gate.py" ]; then
+      _tg_script="$_disp_dir/t3-test-gate.py"
+    elif [ -f "$_disp_dir/../../t3-workflow/scripts/t3-test-gate.py" ]; then
+      _tg_script="$_disp_dir/../../t3-workflow/scripts/t3-test-gate.py"
+    fi
+    if [ -n "$_tg_script" ] && command -v python3 >/dev/null 2>&1; then
+      python3 -B "$_tg_script" mark-delegate --cwd "$PWD" --role "$role" --client-request-id "$client_req_id" >/dev/null 2>&1 || true
+    fi
   fi
 fi
 

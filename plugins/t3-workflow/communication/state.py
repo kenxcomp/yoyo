@@ -160,6 +160,12 @@ def verify_success(record, event):
     tg = state.get("testGate") or {}
     require(tg.get("pendingFailureDiagnosis") is None,
             "unresolved final test failure diagnosis required")
+    same_head_failures = [f for f in (tg.get("failureHistory") or []) if f.get("headSha") == head]
+    require(
+        not (same_head_failures and same_head_failures[-1].get("causeCategory") in
+             ("focused-scope-gap", "cross-module-regression", "red-spec-mismatch")),
+        "diagnosed final test code defect on current HEAD requires a new commit",
+    )
     if record.get("recoveryTest") and stage >= 2:
         require(any(s.startswith("recovery:") and s[9:].strip() for s in
                     state["planCalibration"]["verifiedTests"]), "missing recovery verification")
