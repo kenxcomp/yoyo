@@ -19,7 +19,10 @@ def rounds(project, since, now, health, min_followup_days):
             health["busy_or_unreadable"] += 1
             continue
         health.update(status)
-        if status["malformed"] or status["interrupted"] or status["conflicts"]:
+        # Only linked records have been published. A killed writer can leave
+        # an unlinked temp file, reported in scan.interrupted. Validate each
+        # round independently so that earlier complete receipts stay usable.
+        if status["malformed"] or status["conflicts"]:
             health["excluded_cases"] += 1
             if health["excluded_cases"] <= 10:
                 health.setdefault("excluded_case_refs", []).append(folder.name[:16])
@@ -41,7 +44,9 @@ def rounds(project, since, now, health, min_followup_days):
                     continue
             elif min_followup_days and "cr" in groups:
                 end = next((e for e in events if e["kind"] == "cr_end"), None)
-                if not end or end["at"] > now - min_followup_days * DAY:
+                # Old open rounds are missing evidence, not recent completions.
+                anchor = end["at"] if end else min(e["at"] for e in events)
+                if anchor > now - min_followup_days * DAY:
                     health["insufficient_followup"] += 1
                     context_only = True
             if context_only:

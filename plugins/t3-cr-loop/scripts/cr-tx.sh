@@ -105,14 +105,19 @@ recover_pending_tx() {
     [ -f "$fin" ] && [ ! -L "$fin" ] || die "tx replay post-verify failed for finished marker (pending.tx preserved)"
   fi
 
-  rm -f "$ptx" || die "tx replay failed removing pending.tx"
-  REPLAYED_TX_KIND="$tx_kind"
-  REPLAYED_TX_ROUND="$tx_round"
+  # Committed native files are authoritative. Keep recovery available if
+  # interrupted during best-effort publication of their idempotent receipts.
   case "$tx_kind" in
     finish) observe_cr finish "$tx_round" ;;
     downgrade-p1|adjudicate-scope|accept-risk)
-      [ -z "$tx_decision" ] || observe_cr revision "$tx_dir" "$tx_decision" ;;
+      tx_scope=$(tx_get "$ptx" tx_scope)
+      if [ -n "$tx_decision" ] && [ -n "$tx_scope" ] && [ "$tx_scope" = "$(cr_receipt_scope)" ]; then
+        observe_cr revision "$tx_dir" "$tx_decision"
+      fi ;;
   esac
+  rm -f "$ptx" || die "tx replay failed removing pending.tx"
+  REPLAYED_TX_KIND="$tx_kind"
+  REPLAYED_TX_ROUND="$tx_round"
 }
 
 commit_tx() {
@@ -128,6 +133,9 @@ commit_tx() {
     printf 'tx_branch=%s\n' "$BRANCH"
     printf 'tx_kind=%s\n' "$tx_kind"
     printf 'tx_round_dir=%s\n' "$tx_round"
+    case "$tx_kind" in
+      downgrade-p1|adjudicate-scope|accept-risk) printf 'tx_scope=%s\n' "$(cr_receipt_scope)" ;;
+    esac
     # Preserve only validated class IDs and disposition across a crash.
     case "$tx_kind" in
       downgrade-p1) printf 'tx_decision=%s:lower:%s\n' "$pround" "$downgraded_csv" ;;

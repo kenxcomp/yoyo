@@ -197,7 +197,7 @@ sys.exit(5)  # Simulate collector I/O failure.
     def events(self):
         return [json.loads(line) for line in self.log.read_bytes().splitlines()]
 
-    def begin(self, unknown=False):
+    def begin(self, unknown=False, effort="high"):
         self.repo = self.tmp / 'repo'
         self.task = self.repo / '.trellis/tasks/任务 多语言'
         self.task.mkdir(parents=True, exist_ok=True)
@@ -209,15 +209,15 @@ sys.exit(5)  # Simulate collector I/O failure.
         self.state('commit-phase0')
         targets = [dict(providerInstanceId=f'private-{i}', model=f'private-model-{i}')
                    for i in range(3)]
-        targets[0]['effort'] = 'high'
+        targets[0]['effort'] = effort
         if unknown:
             targets[1]['model'] = ''
         target = self.tmp / 'target.json'
         target.write_bytes(dump(targets))
         return self.state('prepare-design', '--slots-json', target, '--owner', 'private-owner')
 
-    def prepare(self, unknown=False):
-        run = self.begin(unknown)
+    def prepare(self, unknown=False, effort="high"):
+        run = self.begin(unknown, effort)
         target = self.tmp / 'target.json'
         for slot in run['SLOTS'].split(','):
             self.claim(run['RUN_ID'], slot)
@@ -234,6 +234,78 @@ sys.exit(5)  # Simulate collector I/O failure.
         self.state('commit-phase1')
         target.write_bytes(dump(json.loads(target.read_bytes())[0]))
         return self.state('prepare-judge', '--target-json', target, '--owner', 'private-owner')['RUN_ID']
+
+    def crash_after_marker(self, *args):
+        self.env['T3_TRI_PLAN_TEST_CRASH_TX'] = 'after_commit_marker'
+        try:
+            self.state(*args, ok=False)
+        finally:
+            del self.env['T3_TRI_PLAN_TEST_CRASH_TX']
+        pending = json.loads((self.plans / '.pending.tx.json').read_bytes())
+        self.assertEqual(pending['commit_marker'], 'committed')
+        return pending
+
+    def test_recovered_lifecycle(self):
+        self.capture()
+        run = self.begin()
+        args = ('abort-run', '--reason', 'private abort')
+        self.crash_after_marker(*args)
+        self.assertEqual(len(self.events()), 1)
+        self.assertEqual(self.state(*args)['ABORTED'], '0')
+        start, void = self.events()
+        self.assertEqual(void, dict(start, kind='plan_void', reason='cancelled'))
+        # A retry after a recovered prepare finds an existing active run.
+        args = ('prepare-design', '--slots-json', self.tmp / 'target.json', '--owner', 'private-owner')
+        self.crash_after_marker(*args)
+        self.state(*args, ok=False)
+        self.assertEqual(len(self.events()), 3)
+        self.assertEqual(self.events()[-1]['kind'], 'plan_start')
+        self.assertNotEqual(self.events()[-1]['round'], run['RUN_ID'])
+        self.env['T3_WORKFLOW_METRICS'] = '0'
+        pending = self.crash_after_marker('abort-run', '--reason', 'opt out')
+        self.assertNotIn('notices', pending)
+        self.env['T3_WORKFLOW_METRICS'] = '1'
+        self.state('inspect-task')
+        self.assertEqual(len(self.events()), 3)
+
+    def test_recovered_reveal_and_replacement(self):
+        self.capture()
+        self.claim(self.prepare(effort='provider-custom'), 'judge')
+        self.obj['candidate_set'] = self.project()['candidate_set']
+        self.submit(dump(self.obj))
+        self.state('commit-phase2a')
+        pending = self.crash_after_marker('commit-phase2b', '--assemble')
+        start, = self.events()
+        self.assertEqual(pending['notices'], dict(scope='standalone', items=[[start['round'], 'result']]))
+        self.assertEqual(self.state('inspect-task')['TX_RECOVERED'], '2')
+        _, result = self.events()
+        self.assertEqual(result['kind'], 'plan_result')
+        self.assertEqual(result['judge']['effort'], '')
+        self.assertEqual({c['effort'] for c in result['candidates']}, {''})
+        self.prd.write_text('changed scope')
+        args = ('commit-phase0', '--change-kind', 'material', '--reason', 'changed')
+        self.crash_after_marker(*args)
+        self.assertEqual(len(self.events()), 2)
+        self.state(*args)
+        self.state('inspect-task')
+        self.assertEqual(self.events(), [start, result, dict(start, kind='plan_void', reason='superseded')])
+
+    def test_no_retroactive_reveal(self):
+        self.capture()
+        self.claim(self.prepare(), 'judge')
+        self.obj['candidate_set'] = self.project()['candidate_set']
+        self.submit(dump(self.obj))
+        self.state('commit-phase2a')
+        del self.env['T3_WORKFLOW_METRICS']
+        pref = self.tmp / '.config/t3-workflow/strategy.json'
+        pref.parent.mkdir(parents=True)
+        pref.write_bytes(dump(dict(v=1, metrics=False, global_layer={}, project={}, thread={}, task={})))
+        pending = self.crash_after_marker('commit-phase2b', '--assemble')
+        self.assertNotIn('notices', pending)
+        self.env['T3_WORKFLOW_METRICS'] = '1'
+        self.state('commit-phase2b', '--assemble')
+        self.state('commit-phase2b', '--assemble')
+        self.assertEqual([e['kind'] for e in self.events()], ['plan_start'])
 
     def test_observation_lifecycle(self):
         self.capture()
@@ -260,7 +332,10 @@ sys.exit(5)  # Simulate collector I/O failure.
 
     @unittest.skipUnless(COLLECTOR.is_file(), 'optional workflow sibling absent')
     def test_native_collector(self):
-        self.env['T3_WORKFLOW_METRICS'] = '1'
+        del self.env['T3_WORKFLOW_METRICS']
+        pref = self.tmp / '.config/t3-workflow/strategy.json'
+        pref.parent.mkdir(parents=True)
+        pref.write_bytes(dump(dict(v=1, metrics=True, global_layer={}, project={}, thread={}, task={})))
         root = self.tmp / '.t3-workflow-observations'
         self.begin()
         self.state('abort-run', '--reason', 'standalone cancellation')
@@ -413,6 +488,10 @@ sys.exit(5)  # Simulate collector I/O failure.
         self.state('commit-phase2b', '--assemble')
         _, event, replay = self.events()
         self.assertEqual(event, replay)
+        self.env['T3_MODEL_WORKFLOW'] = str(self.tmp / 'other-workflow')
+        self.state('commit-phase2b', '--assemble')
+        self.assertEqual(len(self.events()), 3)
+        del self.env['T3_MODEL_WORKFLOW']
         state = json.loads((self.plans / 'planning-state.json').read_bytes())
         self.assertEqual(state['phases']['1']['design_run_id'], start['round'])
         slots = sorted(state['blind_map'])

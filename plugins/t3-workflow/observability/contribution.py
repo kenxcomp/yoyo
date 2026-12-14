@@ -1,4 +1,5 @@
 """Closed, pseudonymous native receipts. No chat, prompts, source or model output."""
+from collections import Counter
 import json
 from pathlib import Path
 import re
@@ -148,10 +149,24 @@ def prior(project, case, number):
         check_directory(path)
         path /= part
     rows, health = read_existing(path)
-    require(not any(health[k] for k in ("malformed", "interrupted", "conflicts")), "unreliable case")
+    # Unpublished .pending files never participate in the original round.
+    require(not health["malformed"] and not health["conflicts"], "unreliable case")
     matches = [x for x in rows if x["kind"] == "contribution" and x["data"]["round"] == digest(number)]
     require(matches and len({x["scope"] for x in matches}) == 1, "missing or inconsistent round")
     return matches[0]["scope"], [x["data"] for x in matches]
+
+
+def _closed_findings(start, rows, *, full_roster):
+    end = next((e for e in rows if e["kind"] == "cr_end"), None)
+    require(end and end["status"] in ("completed", "partial"), "review not closed")
+    findings = [e for e in rows if e["kind"] == "cr_finding"]
+    completed = Counter(e["slot"] for e in rows if e["kind"] == "cr_slot" and e["status"] == "completed")
+    valid = {slot for slot in start["slots"] if completed[slot] == 1}
+    require(end["findings"] == len(findings) and all(e["slot"] in valid for e in findings),
+            "incomplete findings")
+    if full_roster:
+        require(end["status"] == "completed" and len(valid) == len(start["slots"]), "missing participants")
+    return findings
 
 
 def annotate(project, raw):
@@ -171,6 +186,8 @@ def annotate(project, raw):
         require(kind in ("plan_adoption", "plan_execution", "context") and any(e["kind"] == "plan_result" for e in rows),
                 "missing revealed result")
     data = normalize(entry)
+    if kind == "plan_adoption":
+        require(not any(e["kind"] == "plan_void" for e in rows), "plan no longer current")
     if kind == "plan_execution":
         plan = next(e for e in rows if e["kind"] == "plan_result")
         target = (plan["candidates"] + [plan["judge"]])[data["position"]]
@@ -178,15 +195,9 @@ def annotate(project, raw):
                 and target["effort"] in ("", data["effort"])
                 and target.get("version") in (None, data.get("version")), "wrong plan route")
     if kind in ("cr_miss", "cr_impact", "cr_check"):
-        require(any(e["kind"] == "cr_end" and e["status"] == "completed" for e in rows),
-                "not a completed review")
-        findings = [e for e in rows if e["kind"] == "cr_finding"]
-        require(all(x["findings"] == len(findings) for x in rows if x["kind"] == "cr_end" and "findings" in x),
-                "incomplete findings")
+        findings = _closed_findings(start, rows, full_roster=kind == "cr_miss")
         found = any(e["finding"] == data["finding"] for e in findings)
         if kind == "cr_miss":
-            require(all(sum(e["kind"] == "cr_slot" and e["slot"] == s and e["status"] == "completed"
-                            for e in rows) == 1 for s in start["slots"]), "missing participants")
             if data["status"] == "confirmed":
                 require(not found, "already reported")
             if data["status"] in ("unfixed", "accepted_risk"):
@@ -226,23 +237,32 @@ def standard_review(scope, proof):
         case = digest(json.dumps([scope["coordinator"], scope["task"]]))
         number = reviewer["batch"]
 
-        def emit(kind, **fields):
-            return record(scope["project"], "bound", dict(kind=kind, case=case, round=number, **fields))
-
-        emit("cr_start", purpose="standard", timed=False, base=proof["base"], head=proof["head"], slots=["slot1"])
         options = selection.get("options", {})
-        effort = next((options[k] for k in ("reasoningEffort", "effort", "thought_level") if k in options), "")
-        emit("cr_slot", slot="slot1", attempt=1, provider=selection["providerInstanceId"],
-             model=selection["model"], effort=effort, status="completed")
+        values = [options[k] for k in ("reasoningEffort", "effort", "thought_level") if k in options]
+        effort = values[0] if len(values) == 1 and isinstance(values[0], str) and values[0] in EFFORT else ""
+        events = []
+
+        def prepare(kind, **fields):
+            raw = dict(kind=kind, case=case, round=number, **fields)
+            normalize(raw)
+            events.append(raw)
+
+        # Validate the complete checkpoint before publishing any of its rows.
+        prepare("cr_start", purpose="standard", timed=False, base=proof["base"], head=proof["head"], slots=["slot1"])
+        prepare("cr_slot", slot="slot1", attempt=1, provider=selection["providerInstanceId"],
+                model=selection["model"], effort=effort, status="completed")
         count = 0
         for item in proof["dispositions"]:
             if item["resolution"] == "duplicate":
                 continue
             count += 1
             outcome = "false_positive" if item["resolution"] == "false-positive" else "confirmed"
-            emit("cr_finding", slot="slot1", finding=item["finding"], severity=item["severity"],
-                 outcome=outcome, evidence="unknown")
-        emit("cr_end", status="completed", findings=count)
+            prepare("cr_finding", slot="slot1", finding=item["finding"], severity=item["severity"],
+                    outcome=outcome, evidence="unknown")
+        prepare("cr_end", status="completed", findings=count)
+        for event in events:
+            if not record(scope["project"], "bound", event):
+                return
     except Exception:
         # Checkpoint acceptance is authoritative even when optional telemetry fails.
         return

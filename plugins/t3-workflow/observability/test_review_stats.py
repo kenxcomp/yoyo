@@ -47,7 +47,9 @@ class ReviewStats(unittest.TestCase):
         events.extend([dict(events[1], status=status, attempt=1, elapsed_ms=8)
                        for status in ("claimed", "interrupted")])
         data = summarize([events])
-        self.assertEqual(data["team"]["elapsed_ms"], 25)
+        self.assertEqual(data["team"]["measured_usage"]["elapsed_ms"], 25)
+        self.assertIn("checkpoint_only", data["team"]["cost_gaps"])
+        self.assertIsNone(data["team"]["elapsed_ms_per_case"])
         self.assertEqual(model(data, "a")["interrupted_attempts"], 1)
         self.assertIsNone(data["team"]["round_wall_ms"])
         self.assertEqual(data["team"]["completed"], 1)
@@ -173,7 +175,7 @@ class ReviewStats(unittest.TestCase):
         self.assertEqual(route["excluded"], 1)
 
     def test_attempts_are_charged_once_with_failed_attempts_and_no_partial_totals(self):
-        events = review(finding("a"), slots="a", scope="bound", purpose="standard")
+        events = review(finding("a"), slots="a", scope="bound")
         receipt = events[1]
         receipt.update(attempt=2, verified=True, version="v" * 64, cost_micros=20,
                        elapsed_ms=10, tokens=20)
@@ -192,6 +194,49 @@ class ReviewStats(unittest.TestCase):
         self.assertEqual(outcome["team"]["round_wall_ms"], 30)
         del events[-1]["cost_micros"]
         self.assertIsNone(summarize([events])["team"]["cost_micros"])
+
+    def test_cost_requires_intact_results_and_contiguous_attempts(self):
+        good = review(finding("a"), slots="a")
+        good[1]["tokens"] = 20
+        bad = review(case="other", slots="a", status="cancelled")
+        bad[1]["tokens"] = 50
+        for other in (bad, bad[:-1]):
+            result = summarize([good, other])
+            for group in (result["team"], model(result, "a")):
+                self.assertEqual(group["measured_usage"]["tokens"], 70)
+                self.assertIsNone(group["tokens_per_case"])
+                self.assertIsNone(group["tokens_per_severe"])
+        good[1].update(attempt=2, verified=True)
+        missing = summarize([good])
+        self.assertIsNone(missing["team"]["tokens"])
+        self.assertIn("missing_attempt", model(missing, "a")["cost_gaps"])
+        good.append(dict(good[1], attempt=1, verified=False, status="interrupted", tokens=None))
+        retry = summarize([good])
+        verified, = [m for m in retry["models"] if m["verified"]]
+        self.assertIn("split_retry", verified["cost_gaps"])
+        self.assertIsNone(verified["tokens_per_severe"])
+        self.assertIsNone(retry["team"]["tokens"])
+        good.append(dict(good[1], status="failed"))
+        ambiguous = summarize([good])
+        self.assertEqual(ambiguous["coverage"]["ambiguous_attempts"], 1)
+        self.assertEqual(ambiguous["team"]["measured_usage"], {})
+
+    def test_independent_slots_with_identical_model(self):
+        for both in (True, False):
+            hits = [finding("b")] + ([finding("a")] if both else [])
+            events = review(*hits, slots="ab")
+            events[2]["model"] = "a"
+            result = summarize([events])
+            group, = result["models"]
+            self.assertEqual((group["completed"], group["zero_findings"]), (2, int(not both)))
+            self.assertEqual((group["p1"], group["peer_misses"]), (1, int(not both)))
+            self.assertEqual(group["shared_p0_p1"], int(both))
+            self.assertEqual(group["unique_p0_p1"], int(not both))
+            self.assertEqual(result["team"].get("omitted_unique_p0_p1", 0), int(not both))
+
+    def test_dismissed_reopen_remains_adjudicated(self):
+        result = summarize([review(finding("a", "U1", outcome="false_positive", reopened=True))])
+        self.assertEqual(model(result, "a")["false_positive_rate"], 1)
 
     def test_separate_cases_and_versions_do_not_leak(self):
         a = review(finding("a"), case="first-secret", slots="a")

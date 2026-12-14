@@ -15,7 +15,8 @@ Here PLUGIN_ROOT is the real `plugins/t3-workflow` directory. Use `--format mark
 for a readable summary with JSON details. Each project includes its linked
 worktrees. The window starts at the first observed receipt per round. Widen it
 to include old reviews with recent feedback. Add `--min-followup-days 7`
-to restrict CR to rounds closed at least a week ago. This controls the
+to focus on CR rounds closed at least a week ago. Older rounds with no end
+receipt remain visible as incomplete, using the first observation for age. This controls the
 opportunity for feedback, without implying feedback actually arrived. Only recorded rounds are observable.
 There is no backfill from conversations. Keep the same frozen `T3_MODEL_WORKFLOW`
 path throughout a bound workflow. Leave it unset for standalone use.
@@ -39,7 +40,9 @@ Missing effort is an empty string. Version and unknown rates use null.
    For Standard compare the verified checkpoint. Compare `bound` and `standalone`
    separately. A missing result is not a zero-finding review.
 4. Inspect `scan`, both coverage objects and omitted group counts before analysis.
-   Conflicting, malformed and interrupted cases are excluded. Up to ten case
+   Conflicting or malformed cases are excluded. Unpublished temporary files
+   appear in `scan.interrupted` and never invalidate unrelated completed rounds.
+   Inspect interrupted writes before cleanup or drawing conclusions. Up to ten case
    folder prefixes appear in `scan.excluded_case_refs`. Keep the original
    task ledger to investigate. The owner directory is the SHA-256 of
    `native-contributions-v1` and the case folder is the SHA-256 of the local
@@ -59,7 +62,9 @@ Missing effort is an empty string. Version and unknown rates use null.
   provider specialty, reveal peer findings early, incentivize finding volume
   or penalize agreement. Keep incremental and confirmation boundaries intact.
   One confirmed root counts once for the team and once for each reporting
-  route. Known rechecks do not create hits. Revisions supersede earlier levels.
+  route. Completion, zero findings, peer misses and shared hits use independent
+  slots even when the model is identical. The model receives one hit per root.
+  Known rechecks do not create hits. Revisions supersede earlier levels.
   Scope decisions remain in the original ledger. `peer_misses` describe
   differences within a round. `known_misses` require later evidence of a
   team omission. Silence is unknown. Neither measure gives actual recall.
@@ -77,6 +82,10 @@ Missing effort is an empty string. Version and unknown rates use null.
   `elapsed_ms` sums measured work. `round_wall_ms` sums observed round intervals
   including waits and is unknown for replayed Standard checkpoints. Per-case
   and per-severe ratios require complete measurement and a positive denominator.
+  Check `cost_gaps` for incomplete results, skipped attempts and Standard
+  checkpoint-only coverage. `measured_usage` retains observed subtotals.
+  A retry split across different routes or verified identities suppresses
+  per-model totals for that slot without guessing its earlier execution identity.
   The separate `including_rework` totals add verified remediation work only
   when every included round and measurement is complete.
   Untracked work, human time and subscription costs are outside
@@ -117,6 +126,8 @@ only after checking the original review and subsequent evidence.
   A known class cannot be relabeled a miss. Use `withdrawn` to retract,
   `new_change` or `out_of_scope` for unrelated regressions, and the original
   class ID for `unfixed` or `accepted_risk`.
+- Approved partial rounds permit checks and impacts for intact, reported
+  claims. They cannot substantiate team misses.
 - `cr_check` requires original `slot`, `finding`, `evidence` and independent
   check `result` of `verified|failed`. `cr_impact` requires `finding`, `evidence`
   and `action` of `fix|test|block|redesign|accept_risk`. Use the original
@@ -133,7 +144,8 @@ only after checking the original review and subsequent evidence.
   unknown dimensions. Never attribute shared remediation to one model.
 - `plan_execution` uses `position` 0–2 in revealed slot order or 3 for judge,
   `provider`, `model`, `effort` and optional `version`. Route mismatches are
-  rejected. `plan_adoption` uses a contiguous `revision` from 1 and the current
+  rejected. Superseded designs retain historical execution evidence and
+  reject new adoption annotations, including replays. `plan_adoption` uses a contiguous `revision` from 1 and the current
   primary design `status` of `retained|discarded|implemented|delivered`.
 - `context` for either protocol requires `risk` of `low|medium|high|critical|unknown`
   and `problem` of `routine|design|implementation|debugging|concurrency|testing|review`.

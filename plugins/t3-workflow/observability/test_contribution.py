@@ -88,7 +88,12 @@ class Contributions(unittest.TestCase):
         self.assertIn("## plans", export.read_text())
         self.assertNotIn("private-", export.read_text())
         self.capture(dict(kind="plan_void", reason="superseded"))
+        for revision, status in [(2, "discarded"), (3, "delivered")]:
+            with self.assertRaisesRegex(ValueError, "no longer current"):
+                self.feedback(kind="plan_adoption", revision=revision, status=status)
+        self.feedback(kind="plan_execution", position=1, **dict(ROUTE, model="private-B"))
         newer = report(self.key, 30)["plans"]
+        self.assertEqual(sum(g["verified"] for g in newer["models"]), 2)
         self.assertEqual(newer["coverage"]["current"], 0)
         self.assertEqual(sum(g.get("superseded_wins", 0) for g in newer["models"]), 1)
         self.assertEqual(sum(g.get("discarded", 0) for g in newer["models"]), 0)
@@ -119,6 +124,44 @@ class Contributions(unittest.TestCase):
         self.assertIsNone(report(self.key, 30)["reviews"]["team"]["known_misses"])
         self.cli("annotate", rows=[dict(miss, revision=3, existed=False, status="new_change")])
         self.assertEqual(report(self.key, 30)["reviews"]["coverage"]["new_change"], 1)
+
+    def test_partial_review_allows_verified_claims_but_not_team_misses(self):
+        self.capture(dict(START, slots=["reviewer", "other"]), SLOT,
+                     dict(SLOT, slot="other", status="failed"),
+                     dict(kind="cr_finding", finding="C1", severity="P1", outcome="confirmed",
+                          slot="reviewer", evidence="location"),
+                     dict(kind="cr_end", status="partial", findings=1))
+        self.feedback(kind="cr_check", slot="reviewer", finding="C1", evidence="test", result="verified", **BASE)
+        self.feedback(kind="cr_impact", finding="C1", evidence="test", action="fix", **BASE)
+        team = report(self.key, 30)["reviews"]["team"]
+        self.assertEqual(team["impacts"], {"fix": 1})
+        self.assertEqual(team["evidence_checks"], {"verified": 1})
+        with self.assertRaisesRegex(ValueError, "unknown original claim"):
+            self.feedback(kind="cr_check", slot="other", finding="C1", evidence="test", result="verified", **BASE)
+        with self.assertRaisesRegex(ValueError, "missing participants"):
+            self.feedback(kind="cr_miss", finding="late", status="confirmed", severity="P1", revision=1,
+                          source="feedback", existed=True, in_scope=True, unreported=True, **BASE)
+
+    def test_unpublished_temp_file_does_not_block_intact_round(self):
+        self.capture(START, SLOT, dict(kind="cr_end", status="completed", findings=0))
+        # Simulate a collector hard timeout after writing but before publication.
+        code = """import os, sys
+from unittest.mock import patch
+from observability.contribution import record
+from observability.test_contribution import START, IDS
+with patch('os.fsync', lambda _: os._exit(42)):
+    record(sys.argv[1], 'standalone', dict(IDS, **START, round='2'))
+"""
+        child = subprocess.run([sys.executable, "-B", "-c", code, self.key], cwd=ROOT, timeout=10)
+        self.assertEqual(child.returncode, 42)
+        data = report(self.key, 30)
+        self.assertEqual(data["scan"]["interrupted"], 1)
+        self.assertEqual(data["reviews"]["coverage"]["complete_rounds"], 1)
+        self.feedback(kind="context", risk="low", problem="review", **BASE)
+        self.capture(dict(START, round="2"), dict(SLOT, round="2"),
+                     dict(kind="cr_end", status="partial", findings=1, round="2"))
+        with self.assertRaisesRegex(ValueError, "incomplete findings"):
+            self.feedback(kind="cr_impact", finding="C1", action="fix", evidence="test", round="2", **BASE)
 
     def test_verified_claim_execution_cost_and_impact(self):
         self.capture(START, SLOT, dict(kind="cr_finding", finding="C1", severity="P0", outcome="confirmed",
@@ -178,6 +221,21 @@ class Contributions(unittest.TestCase):
         self.assertEqual(group["zero_findings"], 1)
         self.assertIsNone(result["team"]["round_wall_ms"])
 
+    def test_standard_unknown_effort_preserves_complete_checkpoint(self):
+        scope = dict(project=self.key, coordinator="coord", task="task")
+        for index, options in enumerate([dict(reasoningEffort="unexpected"), dict(effort=["high"]),
+                                         dict(thought_level="high", effort="low")]):
+            selection = dict(providerInstanceId="provider", model="model", options=options)
+            reviewer = dict(batch=str(index), selection=selection)
+            standard_review(scope, dict(BASE, reviewer=reviewer, dispositions=[]))
+        reviews = report(self.key, 30)["reviews"]
+        self.assertEqual(reviews["coverage"]["complete_rounds"], 3)
+        group, = reviews["models"]
+        self.assertEqual((group["effort"], group["zero_findings"]), ("", 3))
+        standard_review(scope, dict(BASE, reviewer=dict(reviewer, batch="invalid"),
+                                    dispositions=[dict(resolution="open", finding="C1", severity="invalid")]))
+        self.assertEqual(report(self.key, 30)["reviews"]["coverage"]["rounds"], 3)
+
     def test_window_preserves_earlier_knowledge_and_later_revision(self):
         hit = dict(kind="cr_finding", finding="C1", severity="P1", outcome="confirmed",
                    slot="reviewer", evidence="location")
@@ -191,6 +249,27 @@ class Contributions(unittest.TestCase):
         self.assertEqual((recent["completed"], recent["rechecks"], recent["p1"]), (1, 1, 0))
         mature = report(self.key, 30, min_followup_days=7)["reviews"]["team"]
         self.assertEqual((mature["p1"], mature["p2"], mature["completed"]), (0, 1, 1))
+
+    def test_followup_distinguishes_old_unclosed_and_older_orphan(self):
+        with patch("time.time_ns", return_value=time.time_ns() - 10 * DAY * 1_000_000):
+            self.capture(START, dict(SLOT, status="dispatched"))
+        report_old = report(self.key, 30, min_followup_days=7)
+        stats = report_old["reviews"]["coverage"]
+        self.assertEqual((stats["partial_rounds"], stats["unknown_results"], stats["not_returned"]), (1, 1, 1))
+        self.assertNotIn("insufficient_followup", report_old["scan"])
+
+    def test_outside_window_orphan_supplies_history_without_affecting_cost(self):
+        hit = dict(kind="cr_finding", finding="C1", severity="P1", outcome="confirmed",
+                   slot="reviewer", evidence="location")
+        with patch("time.time_ns", return_value=time.time_ns() - 10 * DAY * 1_000_000):
+            self.capture(dict(hit, round="old"))
+        self.capture(START, SLOT, hit, dict(kind="cr_end", status="completed", findings=1))
+        self.feedback(kind="cr_usage", slot="reviewer", attempt=1, tokens=100, **ROUTE, **BASE)
+        self.feedback(kind="cr_rework", tokens=50, **BASE)
+        data = report(self.key, 7)["reviews"]
+        self.assertEqual(data["team"]["rechecks"], 1)
+        self.assertNotIn("unmatched_rounds", data["coverage"])
+        self.assertEqual(data["including_rework"]["tokens"], 150)
 
     def test_conflict_excluded_and_closed_schema(self):
         self.cli("capture", rows=[dict(START, prompt="private-data"), dict(START, head="short")], ok=False)

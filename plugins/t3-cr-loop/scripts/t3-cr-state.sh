@@ -52,6 +52,21 @@ PARSER="$HERE/parse-review.pl"
 
 die() { printf 't3-cr-state: %s\n' "$*" >&2; exit 2; }
 
+# Persist eligibility with replayable transitions. Enabling metrics later
+# must never backfill an opted-out result. The collector rechecks live consent.
+cr_receipt_scope() {
+  case "${T3_WORKFLOW_METRICS-}" in
+    1) ;;
+    '')
+      [ -f "${HOME:-}/.config/t3-workflow/strategy.json" ] || return 0
+      [ -f "$HERE/../../t3-workflow/policy/preferences.py" ] || return 0
+      python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); from policy.preferences import metrics_enabled; sys.exit(not metrics_enabled())' \
+        "$HERE/../../t3-workflow" </dev/null 9>&- 2>/dev/null || return 0 ;;
+    *) return 0 ;;
+  esac
+  if [ -n "${T3_MODEL_WORKFLOW:-}" ]; then printf 'bound'; else printf 'standalone'; fi
+}
+
 # The observer sees only committed state. It never determines a gate, and
 # a standalone install has no Python or workflow collector requirement.
 observe_cr() {
@@ -2228,6 +2243,7 @@ cmd_record_result() {
   in_sha=$(printf '%s\n' "$pre_chk" | sed -n 's/^IN_SHA=//p' | head -n 1)
   if [ "$act" = "dup" ]; then
     rm -f -- "$snap_in"
+    observe_cr slot "$d" "$slot"
     dup_st=$(printf '%s\n' "$pre_chk" | sed -n 's/^STATE=//p' | head -n 1)
     dup_rf=$(printf '%s\n' "$pre_chk" | sed -n 's/^RESULT_FILE=//p' | head -n 1)
     printf 'DUPLICATE_NOOP=1\nSLOT=%s\nATTEMPT=%s\nSLOT_STATE=%s\nRESULT_FILE=%s\n' "$slot" "$attempt" "$dup_st" "$dup_rf"
@@ -2289,10 +2305,11 @@ cmd_record_result() {
     $s->{resultSha256} = $art_sha;
     $s->{rawInputSha256} = $in_sha;
     $s->{reason} = $err;
+    $s->{observeScope} = $ARGV[10];
     open(my $oh, ">:raw", $out) or die "cannot write $out\n";
     print $oh $J->pretty->canonical->encode($obj);
     close $oh or die "cannot close $out\n";
-  ' -- "$af" "$atmp" "$slot" "$attempt" "$owner" "$new_st" "$res_path" "$in_sha" "$art_sha" "$err_reason" \
+  ' -- "$af" "$atmp" "$slot" "$attempt" "$owner" "$new_st" "$res_path" "$in_sha" "$art_sha" "$err_reason" "$(cr_receipt_scope)" \
     || { rm -f "$atmp" "$tmp_canon" "$tmp_inv"; die "record-result CAS failed"; }
 
   mv "$staged_art" "$res_path" || { rm -f "$atmp" "$staged_art"; die "record-result: failed moving $res_path"; }
@@ -2406,6 +2423,9 @@ cmd_finish() {
     d=$(validate_round_dir "$explicit_arg")
     if [ -f "$d/finished" ]; then
       [ -f "$d/verdict" ] || die "round already finished but verdict missing: $d"
+      if [ "$REPLAYED_TX_KIND" != finish ] || [ "$REPLAYED_TX_ROUND" != "$d" ]; then
+        observe_cr finish "$d"
+      fi
       cat "$d/verdict"
       return 0
     fi
@@ -3230,10 +3250,11 @@ cmd_finish() {
     $obj->{partialApproved} = $pr if length $pr;
     $obj->{mergedSha256} = $ARGV[4];
     $obj->{dismissedSha256} = $ARGV[5] if length $ARGV[5];
+    $obj->{observeScope} = $ARGV[6];
     open(my $oh, ">:raw", $out) or die "cannot write $out\n";
     print $oh $J->pretty->canonical->encode($obj);
     close $oh or die "cannot close $out\n";
-  ' -- "$af" "$tx_dir/active_round.json" "$verdict" "$partial_reason" "$snap_merged_sha" "$snap_dism_sha" || die "cannot prepare tx active_round.json"
+  ' -- "$af" "$tx_dir/active_round.json" "$verdict" "$partial_reason" "$snap_merged_sha" "$snap_dism_sha" "$(cr_receipt_scope)" || die "cannot prepare tx active_round.json"
 
   {
     cat "$LEDGER"

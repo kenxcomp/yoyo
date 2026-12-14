@@ -27,12 +27,17 @@ binmode STDERR, ':encoding(UTF-8)';
 use TriContribution ();
 use TriTx qw(
   sha256_file sha256_bytes with_task_lock
-  check_stale_readonly recover_tx execute_tx
+  check_stale_readonly
   compute_worktree_fp compare_worktree_fp
   scan_repo_rules compute_non_prd_baseline compute_review_baseline
   ensure_no_symlink_components
   write_atomic_bytes read_raw_file
 );
+
+# Both paths must project the same transition from committed state under lock.
+sub _observe_commit { TriContribution::committed(@_, \&_render_attribution_section); }
+sub recover_tx { TriTx::recover_tx(@_, \&_observe_commit); }
+sub execute_tx { TriTx::execute_tx(@_, \&_observe_commit); }
 
 my $VALIDATE_CAND  = "$Bin/validate-candidate.pl";
 my $VALIDATE_JUDGE = "$Bin/validate-blind-eval.pl";
@@ -1461,6 +1466,8 @@ sub cmd_commit_phase0 {
         expected_generation => $old_gen,
         next_generation     => $next_gen,
         closes_run_id       => $old_run_id,
+        notices             => TriContribution::notices([$old_run_id, 'superseded'],
+                                    [TriContribution::supersedable_id($st), 'superseded']),
         state_first         => 1,
         moves               => \@moves,
         writes              => [
@@ -1469,8 +1476,6 @@ sub cmd_commit_phase0 {
         ],
       });
 
-      TriContribution::void($old_run_id, 'superseded');
-      TriContribution::void(TriContribution::supersedable_id($st), 'superseded');
       print "PHASE0_COMMITTED=1\nCHANGE_KIND=material\nOLD_PRD_SHA256=$cur_eff_prd\nPRD_SHA256=$prd_sha\nGENERATION=$next_gen\nSUPERSEDED_DIR=$sup_rel\n";
       print "PROJECT_CONFIG_IGNORED=1\n" if $ign_proj;
     });
@@ -1592,6 +1597,7 @@ sub _create_active_run {
     tx_id               => $tx_id,
     expected_generation => $gen,
     next_generation     => $gen,
+    notices             => TriContribution::notices([$run_obj->{run_id}, 'start']),
     writes              => [
       { dst => 'research/plans/active-run.json', bytes => encode_canonical($run_obj), is_state_file => 0 },
       { dst => 'research/plans/planning-state.json', bytes => encode_canonical($st), is_state_file => 1 },
@@ -1678,7 +1684,6 @@ sub cmd_prepare_design {
     };
 
     _create_active_run($real_task, $plans_dir, $st, $run_obj);
-    TriContribution::start($run_id);
     print "RUN_ID=$run_id\nPHASE=phase1-design\nGENERATION=$st->{generation}\nOWNER_GENERATION=$st->{owner_generation}\n";
       print "SLOTS=" . join(',', @slot_names) . "\n";
     });
@@ -2461,13 +2466,13 @@ sub cmd_takeover_run {
         next_generation       => $next_gen,
         next_owner_generation => $next_og,
         closes_run_id         => $old_run_id,
+        notices               => TriContribution::notices([$old_run_id, 'cancelled']),
         state_first           => 1,
         removes               => \@removes,
         writes                => [
           { dst => 'research/plans/planning-state.json', bytes => encode_canonical($st), is_state_file => 1 },
         ],
       });
-      TriContribution::void($old_run_id, 'cancelled');
       print "TAKEOVER_COMPLETE=1\nGENERATION=$next_gen\nOWNER_GENERATION=$next_og\nORPHANED_COUNT=" . scalar(@orphans) . "\n";
     });
   });
@@ -2490,20 +2495,18 @@ sub cmd_abort_run {
       my $tx_id = "tx-abort-" . time() . "-$$";
       $st->{last_tx_id}        = $tx_id;
       $st->{orphaned_attempts} = \@orphans;
+      my $failed = grep { ($_->{state} // '') =~ /\A(?:failed|completed_invalid)\z/ } values %{$r->{slots}};
       execute_tx($real_task, $plans_dir, {
         tx_id               => $tx_id,
         expected_generation => $gen,
         next_generation     => $gen,
         closes_run_id       => $r->{run_id},
+        notices             => TriContribution::notices([$r->{run_id}, $failed ? 'failed' : 'cancelled']),
         removes             => ['research/plans/active-run.json'],
         writes              => [
           { dst => 'research/plans/planning-state.json', bytes => encode_canonical($st), is_state_file => 1 },
         ],
       });
-      if ($r->{phase} eq 'phase1-design') {
-        my $failed = grep { ($_->{state} // '') =~ /\A(?:failed|completed_invalid)\z/ } values %{$r->{slots}};
-        TriContribution::void($r->{run_id}, $failed ? 'failed' : 'cancelled');
-      }
       print "ABORTED=1\nCLOSED_RUN_ID=$r->{run_id}\n";
     });
   });
@@ -2639,12 +2642,12 @@ sub cmd_commit_phase1 {
         expected_generation => $gen,
         next_generation     => $gen,
         closes_run_id       => $run->{run_id},
+        notices             => TriContribution::notices([$prior_design, 'superseded'],
+                                    [@valid_slots == 3 ? undef : $run->{run_id}, 'failed']),
         removes             => \@p1_removes,
         writes              => \@writes,
       });
 
-      TriContribution::void($prior_design, 'superseded');
-      TriContribution::void($run->{run_id}, 'failed') unless @valid_slots == 3;
       print "PHASE1_COMMITTED=1\nCANDIDATES=" . join(',', @valid_slots) . "\n";
     });
   });
@@ -2912,6 +2915,7 @@ sub cmd_commit_phase2b {
       my $tx_id = "tx-p2b-" . time() . "-$$";
       $st->{last_tx_id} = $tx_id;
       $p2->{status}            = 'completed';
+      $p2->{receipt_scope}     = TriContribution::scope() if TriContribution::scope();
       $p2->{synthesis}         = $synth_sha;
       $p2->{synthesis_sha256}  = $synth_sha;
       $p2->{design_sha256}     = $design_sha;
@@ -2923,10 +2927,10 @@ sub cmd_commit_phase2b {
         tx_id               => $tx_id,
         expected_generation => $gen,
         next_generation     => $gen,
+        notices             => TriContribution::notices([$st->{phases}{'1'}{design_run_id}, 'result']),
         writes              => \@writes,
       });
 
-      TriContribution::result($st, $plans_dir, \&_render_attribution_section);
       print "PHASE2B_COMMITTED=1\nSYNTHESIS_SHA256=$synth_sha\nDESIGN_SHA256=$design_sha\n";
     });
   });
@@ -5273,6 +5277,7 @@ sub cmd_resolve_activation {
 
 my $cmd = shift @ARGV // die_err("missing subcommand");
 my %opt;
+my $state_pid = $$;
 my @pos;
 while (@ARGV) {
   my $a = shift @ARGV;
@@ -5370,4 +5375,6 @@ elsif ($cmd eq 'cancel-activating')           { cmd_cancel_activating(%opt); }
 elsif ($cmd eq 'resolve-activation')          { cmd_resolve_activation(%opt); }
 else { die_err("unknown subcommand '$cmd'"); }
 
-TriContribution::flush($opt{task}, $opt{repo});
+# A retry can recover a committed transition and then exit early (e.g. an
+# already-active design). Keep the original exit status and never flush in forks.
+END { TriContribution::flush($opt{task}, $opt{repo}) if defined($state_pid) && $$ == $state_pid; }

@@ -81,6 +81,15 @@ class ReviewCapture(unittest.TestCase):
                 rows.append(entry["data"])
         return rows
 
+    def lose_receipt(self, kind, status):
+        # Simulate a stopped observer after the native CAS or transaction.
+        for path in (self.home / ".t3-workflow-observations").rglob("*.json"):
+            entry = json.loads(path.read_text())["data"]
+            if entry["kind"] == kind and entry.get("status") == status:
+                path.unlink()
+                return
+        self.fail("missing receipt to discard")
+
     @unittest.skipUnless(COLLECTOR.is_file(), "workflow plugin absent")
     def test_council_and_adjudication(self):
         self.prepare()
@@ -94,16 +103,18 @@ class ReviewCapture(unittest.TestCase):
                         pattern="Unchecked input", still_wrong="", instances=["app.txt:1"],
                         fix="Validate at boundary", prevent="Add invariant test")
         dismissed = dict(original, title="Other issue", severity="P2")
-        self.dispatch("A", report(original, dismissed))
+        reopen = dict(dismissed, title="Disproved reopen", reopens="C1", still_wrong="Reported again")
+        self.dispatch("A", report(original, dismissed, reopen))
         self.dispatch("B", report(dict(original, severity="P2")))
         self.dispatch("C", None)
         self.dispatch("C", report(), "2")
         merged = dict(original, sources=["A", "B"], merged_from=[dict(slot=s, index=0) for s in "AB"],
                       merge_rationale="Same missing null guard on the same line")
         outcome = dict(slot="A", index=1, title=dismissed["title"], severity="P2",
-                       code_evidence="private code evidence", outcome="false_positive")
+                       code_evidence="private code evidence", outcome="false_positive", reopens=None)
+        second = dict(outcome, title=reopen["title"], index=2, reopens="C1")
         verdict = self.cr("finish", self.directory, "--merged", self.save("merged", report(merged)),
-                          "--dismissed-findings", self.save("dismissed", [outcome]))
+                          "--dismissed-findings", self.save("dismissed", [outcome, second]))
         self.cr("finish", self.directory)
         self.assertEqual(self.cr("contribution-id", self.directory), dict(identity, FINDINGS="C1"))
         start, = self.rows("cr_start")
@@ -119,17 +130,19 @@ class ReviewCapture(unittest.TestCase):
         findings = self.rows("cr_finding")
         self.assertEqual({(r["slot"], r["finding"], r["outcome"]) for r in findings},
                          {(digest(s), digest("C1"), "confirmed") for s in "AB"} |
-                         {(digest("A"), digest("U1-1-1"), "false_positive")})
+                         {(digest("A"), digest(f"U1-1-{i}"), "false_positive") for i in (1, 2)})
+        self.assertFalse(any(r["reopened"] for r in findings))
         self.assertEqual({(r["original_severity"], r["severity"]) for r in findings
                           if r["finding"] == digest("C1")}, {("P2", "P1"), ("P1", "P1")})
         end, = self.rows("cr_end")
-        self.assertEqual((end["status"], end["findings"]), ("completed", 3))
+        self.assertEqual((end["status"], end["findings"]), ("completed", 4))
         def summary():
             output = self.run_ok("python3", "-B", COLLECTOR.with_name("t3-insights.py"),
                                  "contributions", "--repo", self.repo)
             return json.loads(output)["reviews"]["team"]
 
         before = summary()
+        self.assertEqual(before["false_positive"], 2)
         self.assertEqual((before["shared_p0_p1"], before["p1"], before["zero_findings"]), (1, 1, 1))
         self.assertEqual((before["attempts"], before["interrupted_attempts"]), (4, 1))
         self.cr("adjudicate-scope", verdict["DISPUTE_FP"], "--base", "main", "--classes", "C1",
@@ -140,7 +153,7 @@ class ReviewCapture(unittest.TestCase):
         self.assertEqual(revision["round"], start["round"])
         self.assertEqual(revision["basis"], "out-of-scope")
         after = summary()
-        self.assertEqual((after["p1"], after["excluded"], after["false_positive"]), (0, 1, 1))
+        self.assertEqual((after["p1"], after["excluded"], after["false_positive"]), (0, 1, 2))
         self.assertEqual(after["adjustments"], {"out-of-scope": 1})
 
     @unittest.skipUnless(COLLECTOR.is_file(), "workflow plugin absent")
@@ -160,6 +173,35 @@ class ReviewCapture(unittest.TestCase):
                          {("cancelled", None), ("completed", 0)})
 
     @unittest.skipUnless(COLLECTOR.is_file(), "workflow plugin absent")
+    def test_result_and_finish_replay_restore_lost_receipts(self):
+        self.prepare("A")
+        self.dispatch("A", report())
+        self.lose_receipt("cr_slot", "completed")
+        for _ in range(2):
+            duplicate = self.cr("record-result", self.directory, "--owner", OWNER, "--slot", "A",
+                                "--attempt", "1", "--input", self.home / "result")
+            self.assertEqual(duplicate["DUPLICATE_NOOP"], "1")
+        self.assertEqual(sum(e["status"] == "completed" for e in self.rows("cr_slot")), 1)
+        verdict = self.cr("finish", self.directory)
+        self.lose_receipt("cr_end", "completed")
+        self.assertEqual(self.cr("finish", self.directory), verdict)
+        self.assertEqual(len(self.rows("cr_end")), 1)
+
+    @unittest.skipUnless(COLLECTOR.is_file(), "workflow plugin absent")
+    def test_idempotent_replay_respects_original_opt_out(self):
+        self.env["T3_WORKFLOW_METRICS"] = "0"
+        self.prepare("A")
+        self.dispatch("A", report())
+        self.env["T3_WORKFLOW_METRICS"] = "1"
+        self.cr("record-result", self.directory, "--owner", OWNER, "--slot", "A",
+                "--attempt", "1", "--input", self.home / "result")
+        self.env["T3_WORKFLOW_METRICS"] = "0"
+        self.cr("finish", self.directory)
+        self.env["T3_WORKFLOW_METRICS"] = "1"
+        self.cr("finish", self.directory)
+        self.assertFalse((self.home / ".t3-workflow-observations").exists())
+
+    @unittest.skipUnless(COLLECTOR.is_file(), "workflow plugin absent")
     def test_bound_partial_and_transaction_recovery(self):
         project = digest(json.dumps(str(self.repo / ".git")))
         route = dict(project=project, version=1, task="private-task", thread=OWNER)
@@ -169,11 +211,12 @@ class ReviewCapture(unittest.TestCase):
         self.dispatch("A", report())
         self.dispatch("B", None)
         self.cr("finish", self.directory, "--partial-approved", "private approval")
+        self.lose_receipt("cr_end", "partial")
         state = self.directory.parents[1]
         # Replay an interrupted finish publication using its existing sealed data.
         (state / "pending.tx").write_text(
             f"tx_dir={self.directory}/tx\ntx_branch=feature\ntx_kind=finish\ntx_round_dir={self.directory}\n")
-        self.cr("finish", self.directory)
+        self.cr("finish")
         end, = self.rows("cr_end")
         self.assertEqual(end["status"], "partial")
         self.assertFalse((state / "pending.tx").exists())

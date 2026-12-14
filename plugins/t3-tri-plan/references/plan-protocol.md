@@ -186,6 +186,10 @@ The state engine sends anonymous design starts and invalidations to the sibling
 unset. Set `T3_WORKFLOW_METRICS=0` to suppress collection in this process.
 No collector, an unavailable store or a rejected record leaves the planning
 receipt unchanged. An unmatched start means the result is unknown.
+A committed transaction can replay its anonymous transition after interruption.
+Recovery and Phase 2b retries require collection enabled both at commit and at
+replay, with the same standalone or bound scope. A new opt-in never backfills
+earlier reveals. Unrecognized effort labels are reported as unknown.
 
 Only a completed Phase 2b with the canonical reveal can send three frozen
 dispatch targets, the judge target if recorded, the primary winner index and

@@ -8,21 +8,73 @@ use Encode qw(encode);
 use File::Spec ();
 use FindBin qw($Bin);
 use POSIX ();
-use StrictJson qw(decode_strict encode_compact);
+use StrictJson qw(decode_strict encode_compact load_json_file);
 use TriTx qw(read_raw_file);
 
 # Project only from already committed state. Never hand the sibling collector
 # an artifact path, a child id, or access to the pre-reveal candidate mapping.
 my $collector = "$Bin/../../t3-workflow/scripts/t3-contribution.py";
 my @events;
+my %effort = map { $_ => 1 } qw(none minimal low medium high xhigh max ultra persistent ultrathink auto);
 
 sub _queue {
   my ($round, $kind, %fields) = @_;
   return unless defined($round) && $round =~ /\Arun-p1-\d+-\d+-\d+\z/;
+  return if grep { $_->{kind} eq $kind && $_->{round} eq $round } @events;
   push @events, {kind => $kind, round => $round, %fields};
 }
 
-sub start { _queue($_[0], 'plan_start'); }
+# Record dispatch scope only when opted in at commit time. The collector also
+# checks live consent. Avoid importing the optional workflow on standalone installs.
+sub _enabled {
+  return 0 unless -f $collector;
+  return $ENV{T3_WORKFLOW_METRICS} eq '1' if exists $ENV{T3_WORKFLOW_METRICS};
+  return 0 unless $ENV{HOME} && -f "$ENV{HOME}/.config/t3-workflow/strategy.json";
+  local $?;
+  my $pid = fork();
+  return 0 unless defined $pid;
+  if (!$pid) {
+    open(STDOUT, '>', File::Spec->devnull) or POSIX::_exit(1);
+    open(STDERR, '>&', STDOUT) or POSIX::_exit(1);
+    alarm 2;
+    exec('python3', '-I', '-B', '-c',
+         'import sys; sys.path.insert(0, sys.argv[1]); from policy.preferences import metrics_enabled; sys.exit(not metrics_enabled())',
+         "$Bin/../../t3-workflow") or POSIX::_exit(1);
+  }
+  return waitpid($pid, 0) == $pid && $? == 0;
+}
+
+my $scope;
+sub scope {
+  $scope //= _enabled() ? (length($ENV{T3_MODEL_WORKFLOW} // '') ? 'bound' : 'standalone') : '';
+  return $scope;
+}
+
+# Journal only the scope, design run and transition in the existing transaction.
+# Never persist a projection or a mapping for the observer to replay.
+sub notices {
+  my @items = grep { ($_->[0] // '') =~ /\Arun-p1-\d+-\d+-\d+\z/ } @_;
+  return undef unless @items && scope();
+  return {scope => scope(), items => \@items};
+}
+
+sub committed {
+  my ($dir, $notice, $render) = @_;
+  return unless scope() && ($notice->{scope} // '') eq scope();
+  for my $item (@{$notice->{items}}) {
+    my ($id, $action) = @$item;
+    if ($action eq 'start') {
+      _queue($id, 'plan_start');
+    } elsif ($action eq 'result') {
+      my $st = load_json_file("$dir/planning-state.json");
+      next unless ($st->{phases}{'1'}{design_run_id} // '') eq $id;
+      result($st, $dir, $render);
+    } elsif ($action =~ /\A(?:failed|cancelled|superseded)\z/) {
+      void($id, $action);
+    }
+  }
+}
+
 sub void { _queue($_[0], 'plan_void', reason => $_[1]); }
 
 sub supersedable_id {
@@ -42,6 +94,7 @@ sub route {
   return undef unless ref($target) eq 'HASH';
   my %route = (provider => $target->{providerInstanceId}, model => $target->{model},
                effort => $target->{effort} // '');
+  $route{effort} = '' if ref($route{effort}) || !$effort{$route{effort}};
   return undef if grep { !defined || ref || length > 160 || /[\s\p{Cc}]/ } values %route;
   return undef unless length($route{provider}) && length($route{model});
   return \%route;
@@ -62,7 +115,7 @@ sub _targets {
 sub result {
   my ($st, $dir, $render) = @_;
   my $id = $st->{phases}{'1'}{design_run_id};
-  return unless $id && -f $collector && ($ENV{T3_WORKFLOW_METRICS} // '') ne '0';
+  return unless $id && scope() && ($st->{phases}{'2'}{receipt_scope} // '') eq scope();
   eval {
     my $p2 = $st->{phases}{'2'};
     return unless $p2->{phase2a_locked} && $p2->{status} eq 'completed';

@@ -135,10 +135,12 @@ def findings(directory, review):
             item = dismissed.get((slot, index), {})
             outcome = "pending"
             if (item.get("outcome") in ("false_positive", "excluded", "decision")
-                    and all(item.get(k, "") == raw.get(k, "") for k in ("severity", "title", "reopens"))):
+                    and all(item.get(k) == raw[k] for k in ("severity", "title"))
+                    and (item.get("reopens") or "") == raw["reopens"]):
                 outcome = item["outcome"]
             cause = f"U{review['round']}-{ordinal}-{index}"
-            add(slot, index, cause, raw["severity"], bool(raw.get("reopens")), outcome)
+            # A proposed reopen is a distinct claim until the ledger accepts it.
+            add(slot, index, cause, raw["severity"], False, outcome)
     return list(rows.values())
 
 
@@ -163,6 +165,7 @@ def events(state_dir, action, directory, *extra):
     if directory.parent != state_dir / "rounds" or directory.is_symlink():
         raise ValueError("unknown round")
     review = json.loads(read(directory / "active_round.json"))
+    scope = "bound" if os.environ.get("T3_MODEL_WORKFLOW") else "standalone"
     number = str(review["round"])
     if action in ("prepare", "id"):
         base = review["baseSha"]
@@ -186,6 +189,8 @@ def events(state_dir, action, directory, *extra):
     elif action == "slot":
         slot = extra[0]
         receipt = review["slots"][slot]
+        if receipt["state"] in ("completed_valid", "completed_invalid") and receipt.get("observeScope") != scope:
+            return []
         # Cancellation can be requested before a dispatch ever received a task ID.
         if receipt["state"] in ("waiting", "cancel_requested"):
             return []
@@ -197,6 +202,8 @@ def events(state_dir, action, directory, *extra):
                 if receipt["attempt"] and receipt["state"] == "cancelled"]
         rows.append(dict(kind="cr_end", status="cancelled"))
     elif action == "finish":
+        if review.get("observeScope") != scope:
+            return []
         rows = findings(directory, review)
         complete = all(r["state"] == "completed_valid" for r in review["slots"].values())
         rows.append(dict(kind="cr_end", status="completed" if complete else "partial", findings=len(rows)))
