@@ -49,7 +49,7 @@ Resolve `PLUGIN_ROOT` two levels above the **real** directory containing this `S
    - **If `candidate.dispatchKind == "fork"` (`mode: "readonly"`)**:
      1. `t3_thread_transfer(action: "fork", threadId: <THIS_THREAD_ID>, sourcePoint: session.sourcePoint, title: "[Retry <session.id>] <alias>")`
      2. `t3_thread_configure(threadId: <FORK_THREAD_ID>, modelSelection: candidate.modelSelection)`
-     3. Bind `threadId`/`threadLink` via `t3-retry.py bind-candidate` (allowed once even if the session was cancelled mid-launch; if cancelled, stop/do not send and bind `--status cancelled` once finished), then start with `t3_thread_send(threadId: <FORK_THREAD_ID>, message: session.prompt)`.
+     3. Bind `threadId`/`threadLink` via `t3-retry.py bind-candidate` (returns `sessionCancelled: true|false` read under the store lock; if `sessionCancelled == true`, do NOT call `t3_thread_send` and immediately bind `--status cancelled`), otherwise start with `t3_thread_send(threadId: <FORK_THREAD_ID>, message: session.prompt)`.
    - **If `candidate.dispatchKind == "worktree_launch"` (`mode: "worktree"`)**:
      1. `t3_thread_launch(title: "[Retry <session.id>] <alias>", modelSelection: candidate.modelSelection, workspaceStrategy: candidate.workspaceStrategy, message: "<concise context brief from anchor run + session.prompt>")`
      2. Call `t3_thread_read(threadId: <CHILD_THREAD_ID>, limit: 1)` and confirm `thread.worktreePath == candidate.worktreePath` (abort if unbound).

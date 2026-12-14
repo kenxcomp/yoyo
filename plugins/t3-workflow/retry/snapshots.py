@@ -30,20 +30,21 @@ _SAFE_DIFF_FLAGS = ("--no-ext-diff", "--no-color", "--no-textconv", "--ignore-su
 _SAFE_PATCH_FLAGS = ("-p", "--binary", "--full-index", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/", *_SAFE_DIFF_FLAGS)
 
 
-def _env(extra=None):
+def _env(extra=None, *, isolate_config=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env["GIT_CONFIG_GLOBAL"] = os.devnull
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    if isolate_config:
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["LC_ALL"] = "C"
     if extra:
         env.update(extra)
     return env
 
 
-def _git(cwd, *args, extra_env=None, check=True, input_text=None):
+def _git(cwd, *args, extra_env=None, check=True, input_text=None, isolate_config=False):
     proc = subprocess.run(
         ["git", "-C", str(cwd), *args],
-        env=_env(extra_env),
+        env=_env(extra_env, isolate_config=isolate_config),
         text=True,
         errors="replace",
         input=input_text,
@@ -55,11 +56,11 @@ def _git(cwd, *args, extra_env=None, check=True, input_text=None):
     return proc
 
 
-def _git_bytes(cwd, *args, extra_env=None, check=True, input_bytes=None):
+def _git_bytes(cwd, *args, extra_env=None, check=True, input_bytes=None, isolate_config=False):
     """Run git preserving exact raw bytes (CRLF and non-UTF-8 safe)."""
     proc = subprocess.run(
         ["git", "-C", str(cwd), *args],
-        env=_env(extra_env),
+        env=_env(extra_env, isolate_config=isolate_config),
         input=input_bytes,
         capture_output=True,
         timeout=30,
@@ -109,25 +110,50 @@ def pin_snapshot_ref(repo, ref_id, sha):
     return ref
 
 
+def create_unique_ref(repo, ref_id, sha):
+    """Atomically create refs/t3-snapshots/<ref_id> ONLY if it does not already exist (zero-OID CAS)."""
+    _check_id(ref_id, "ref_id")
+    top, _ = repo_paths(repo)
+    ref = REF_PREFIX + ref_id
+    _git(top, "update-ref", ref, sha, "")
+    return ref
+
+
+def commit_sha_of(repo, rev):
+    top, _ = repo_paths(repo)
+    return _git(top, "--no-optional-locks", "rev-parse", f"{rev}^{{commit}}", isolate_config=True).stdout.strip()
+
+
 def tree_sha_of(repo, sha):
     top, _ = repo_paths(repo)
-    return _git(top, "--no-optional-locks", "rev-parse", f"{sha}^{{tree}}").stdout.strip()
+    return _git(top, "--no-optional-locks", "rev-parse", f"{sha}^{{tree}}", isolate_config=True).stdout.strip()
+
+
+def index_commit_sha_of(repo, sha):
+    """Read the staged-index parent commit SHA from a capture_tree_commit snapshot, or '' if unavailable."""
+    top, _ = repo_paths(repo)
+    parents = _git(top, "--no-optional-locks", "rev-list", "--parents", "-n", "1", sha,
+                   check=False, isolate_config=True).stdout.strip().split()
+    if len(parents) < 2:
+        return ""
+    # capture_tree_commit always attaches index_commit_sha as the final parent (2nd with HEAD, 1st on unborn repo).
+    return parents[-1]
 
 
 def index_tree_sha_of(repo, sha):
     """Read the staged-index parent commit's tree SHA from a capture_tree_commit snapshot, or '' if unavailable."""
     top, _ = repo_paths(repo)
-    parents = _git(top, "--no-optional-locks", "rev-list", "--parents", "-n", "1", sha, check=False).stdout.strip().split()
-    if len(parents) < 2:
+    idx_commit = index_commit_sha_of(top, sha)
+    if not idx_commit:
         return ""
-    # capture_tree_commit always attaches index_commit_sha as the final parent (2nd with HEAD, 1st on unborn repo).
-    proc = _git(top, "--no-optional-locks", "rev-parse", f"{parents[-1]}^{{tree}}", check=False)
+    proc = _git(top, "--no-optional-locks", "rev-parse", f"{idx_commit}^{{tree}}", check=False, isolate_config=True)
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
 def _diff_patch(cwd, a, b):
     """Generate a binary unified-3 patch via plumbing diff-tree immune to user/repo Git diff config."""
-    return _git_bytes(cwd, "--no-optional-locks", *_DIFF_CONFIG, "diff-tree", "-r", *_SAFE_PATCH_FLAGS, a, b).stdout
+    return _git_bytes(cwd, "--no-optional-locks", *_DIFF_CONFIG, "diff-tree", "-r", *_SAFE_PATCH_FLAGS, a, b,
+                      isolate_config=True).stdout
 
 
 def _diff_tree_raw(cwd, a, b):
@@ -135,6 +161,7 @@ def _diff_tree_raw(cwd, a, b):
     raw = _git_bytes(
         cwd, "--no-optional-locks", *_DIFF_CONFIG,
         "diff-tree", "-r", "--raw", "--no-renames", "-z", *_SAFE_DIFF_FLAGS, a, b,
+        isolate_config=True,
     ).stdout
     tokens = raw.split(b"\x00")
     entries = {}
@@ -155,15 +182,15 @@ def _diff_tree_raw(cwd, a, b):
 def _diff_tree_summary(cwd, a, b):
     """Return (name_status_lines, stat_text) via plumbing diff-tree -r."""
     ns = _git(cwd, "--no-optional-locks", *_DIFF_CONFIG,
-              "diff-tree", "-r", "--name-status", *_SAFE_DIFF_FLAGS, a, b).stdout.splitlines()
+              "diff-tree", "-r", "--name-status", *_SAFE_DIFF_FLAGS, a, b, isolate_config=True).stdout.splitlines()
     stat = _git(cwd, "--no-optional-locks", *_DIFF_CONFIG,
-                "diff-tree", "-r", "--stat", *_SAFE_DIFF_FLAGS, a, b).stdout.strip()
+                "diff-tree", "-r", "--stat", *_SAFE_DIFF_FLAGS, a, b, isolate_config=True).stdout.strip()
     return [line for line in ns if line], stat
 
 
 def _trees_equal(cwd, a, b):
-    ta = _git(cwd, "--no-optional-locks", "rev-parse", f"{a}^{{tree}}").stdout.strip()
-    tb = _git(cwd, "--no-optional-locks", "rev-parse", f"{b}^{{tree}}").stdout.strip()
+    ta = _git(cwd, "--no-optional-locks", "rev-parse", f"{a}^{{tree}}", isolate_config=True).stdout.strip()
+    tb = _git(cwd, "--no-optional-locks", "rev-parse", f"{b}^{{tree}}", isolate_config=True).stdout.strip()
     return bool(ta) and ta == tb
 
 
@@ -172,11 +199,45 @@ def _has_gitlink_change(cwd, a, b):
     return any("160000" in (m1, m2) for (m1, m2, *_rest) in _diff_tree_raw(cwd, a, b).values())
 
 
-def _inspect_status(top):
+def _gitlinks_in_tree(top, rev):
+    """Return {path_str: gitlink_sha} for all 160000 entries in tree/commit rev."""
+    if not rev:
+        return {}
+    proc = _git_bytes(top, "--no-optional-locks", "ls-tree", "-r", "-z", rev, check=False, isolate_config=True)
+    if proc.returncode != 0:
+        return {}
+    out = {}
+    for rec in proc.stdout.split(b"\x00"):
+        if not rec or b"\t" not in rec:
+            continue
+        meta, path_b = rec.split(b"\t", 1)
+        parts = meta.decode("ascii", errors="replace").split()
+        if len(parts) >= 3 and parts[0] == "160000":
+            out[path_b.decode("utf-8", errors="surrogateescape")] = parts[2]
+    return out
+
+
+def _gitlinks_in_index(top, env):
+    """Return set of path_str for all 160000 entries in the given index."""
+    proc = _git_bytes(top, "--no-optional-locks", "ls-files", "--stage", "-z", extra_env=env, check=False)
+    if proc.returncode != 0:
+        return set()
+    out = set()
+    for rec in proc.stdout.split(b"\x00"):
+        if not rec or b"\t" not in rec:
+            continue
+        meta, path_b = rec.split(b"\t", 1)
+        if meta.startswith(b"160000 "):
+            out.add(path_b.decode("utf-8", errors="surrogateescape"))
+    return out
+
+
+def _inspect_status(top, extra_env=None):
     """Return (dirty_count, dirty_submodules) via status --porcelain=v2 -z --ignore-submodules=none."""
     raw = _git_bytes(
         top, "--no-optional-locks", *_DIFF_CONFIG, "-c", "status.showUntrackedFiles=normal",
         "status", "--porcelain=v2", "-z", "--ignore-submodules=none",
+        extra_env=extra_env,
     ).stdout
     tokens = raw.split(b"\x00")
     dirty_count = 0
@@ -215,11 +276,10 @@ def _checkout_adopt_lock(common_dir, top):
         yield
 
 
-def capture_tree_commit(repo, message="t3-retry snapshot"):
+def capture_tree_commit(repo, message="t3-retry snapshot", *, base_sha=""):
     """Capture working tree seeded from the real index without mutating or refreshing the real index."""
     top, _ = repo_paths(repo)
     head_sha = _git(top, "--no-optional-locks", "rev-parse", "HEAD").stdout.strip() if _has_head(top) else ""
-    dirty_count, dirty_submodules = _inspect_status(top)
     idx_raw = _git(top, "--no-optional-locks", "rev-parse", "--git-path", "index").stdout.strip()
     real_idx = Path(idx_raw) if os.path.isabs(idx_raw) else (top / idx_raw)
 
@@ -231,6 +291,11 @@ def capture_tree_commit(repo, message="t3-retry snapshot"):
         elif head_sha:
             _git(top, "read-tree", head_sha, extra_env=env)
         index_tree_sha = _git(top, "write-tree", extra_env=env).stdout.strip()
+        known_gitlinks = _gitlinks_in_index(top, env)
+        if head_sha:
+            known_gitlinks.update(_gitlinks_in_tree(top, head_sha).keys())
+        if base_sha:
+            known_gitlinks.update(_gitlinks_in_tree(top, base_sha).keys())
         # Clear assume-unchanged (e.g. core.ignoreStat=true) in the temp index only while preserving sparse-checkout (S).
         ls_raw = _git_bytes(top, "--no-optional-locks", "ls-files", "-v", "-z", extra_env=env).stdout
         assume_unchanged = [rec[2:] for rec in ls_raw.split(b"\x00") if rec.startswith(b"h ") and len(rec) > 2]
@@ -239,20 +304,43 @@ def capture_tree_commit(repo, message="t3-retry snapshot"):
                 top, "-c", "core.ignoreStat=false", "update-index", "--no-assume-unchanged", "-z", "--stdin",
                 extra_env=env, input_bytes=b"\x00".join(assume_unchanged) + b"\x00",
             )
+        # Inspect status on the cleared temp index so assume-unchanged submodules cannot hide dirty state.
+        dirty_count, dirty_submodules = _inspect_status(top, extra_env=env)
         _git(top, "-c", "core.ignoreStat=false", "add", "-A", extra_env=env)
         tree_sha = _git(top, "write-tree", extra_env=env).stdout.strip()
+
+    # Also verify every known gitlink path (from index, HEAD, or base_sha) still present on disk as a git repo
+    # — catches submodules removed from index via `git rm --cached` that still hold local commits or edits.
+    captured_gitlinks = _gitlinks_in_tree(top, tree_sha)
+    dirty_set = set(dirty_submodules)
+    for sub_rel in sorted(known_gitlinks):
+        sub_dir = top / sub_rel
+        if not (sub_dir.is_dir() and (sub_dir / ".git").exists()):
+            continue
+        sub_status = _git_bytes(
+            sub_dir, "--no-optional-locks", *_DIFF_CONFIG, "-c", "status.showUntrackedFiles=normal",
+            "status", "--porcelain", "-z", check=False,
+        )
+        if sub_status.returncode != 0 or sub_status.stdout:
+            dirty_set.add(sub_rel)
+            continue
+        sub_head = _git(sub_dir, "--no-optional-locks", "rev-parse", "HEAD", check=False, isolate_config=True).stdout.strip()
+        if sub_rel not in captured_gitlinks or (sub_head and captured_gitlinks[sub_rel] != sub_head):
+            dirty_set.add(sub_rel)
+    dirty_submodules = sorted(dirty_set)
+
     # Commit the staged index tree as a parent (like `git stash create`) so pinning
     # snapshotSha via a ref keeps both the working tree and staged index reachable across git gc.
     idx_args = ["commit-tree", index_tree_sha, "-m", f"{message} (index)"]
     if head_sha:
         idx_args.extend(["-p", head_sha])
-    index_commit_sha = _git(top, *idx_args, extra_env=_COMMIT_ENV).stdout.strip()
+    index_commit_sha = _git(top, *idx_args, extra_env=_COMMIT_ENV, isolate_config=True).stdout.strip()
 
     args = ["commit-tree", tree_sha, "-m", message]
     if head_sha:
         args.extend(["-p", head_sha])
     args.extend(["-p", index_commit_sha])
-    snap_sha = _git(top, *args, extra_env=_COMMIT_ENV).stdout.strip()
+    snap_sha = _git(top, *args, extra_env=_COMMIT_ENV, isolate_config=True).stdout.strip()
     return dict(
         repoRoot=str(top),
         headSha=head_sha,
@@ -313,7 +401,7 @@ def candidate_diff_bytes(wt_path, base_sha):
     wt = Path(wt_path).expanduser().resolve()
     if not wt.is_dir():
         return dict(exists=False, files=[], stat="", patchBytes=b"", changedCount=0)
-    current = capture_tree_commit(wt, message="t3-retry candidate capture")
+    current = capture_tree_commit(wt, message="t3-retry candidate capture", base_sha=base_sha)
     snap_sha = current["snapshotSha"]
     name_status, stat_text = _diff_tree_summary(wt, base_sha, snap_sha)
     patch_bytes = _diff_patch(wt, base_sha, snap_sha)
@@ -362,18 +450,20 @@ def _isolated_worktree_three_way_delta(top, live_sha, patch_bytes):
 
 def _two_commit_merge_tree(top, base_sha, live_sha, result_sha):
     """Git 2.38/2.39 fallback: anchor two synthetic commits to base_sha so 2-arg `merge-tree --write-tree` uses base_sha."""
-    live_tree = _git(top, "--no-optional-locks", "rev-parse", f"{live_sha}^{{tree}}").stdout.strip()
-    res_tree = _git(top, "--no-optional-locks", "rev-parse", f"{result_sha}^{{tree}}").stdout.strip()
-    c_live = _git(top, "commit-tree", live_tree, "-p", base_sha, "-m", "t3-retry live", extra_env=_COMMIT_ENV).stdout.strip()
-    c_res = _git(top, "commit-tree", res_tree, "-p", base_sha, "-m", "t3-retry result", extra_env=_COMMIT_ENV).stdout.strip()
-    return _git_bytes(top, "merge-tree", "--write-tree", c_live, c_res, check=False)
+    live_tree = _git(top, "--no-optional-locks", "rev-parse", f"{live_sha}^{{tree}}", isolate_config=True).stdout.strip()
+    res_tree = _git(top, "--no-optional-locks", "rev-parse", f"{result_sha}^{{tree}}", isolate_config=True).stdout.strip()
+    c_live = _git(top, "commit-tree", live_tree, "-p", base_sha, "-m", "t3-retry live",
+                  extra_env=_COMMIT_ENV, isolate_config=True).stdout.strip()
+    c_res = _git(top, "commit-tree", res_tree, "-p", base_sha, "-m", "t3-retry result",
+                 extra_env=_COMMIT_ENV, isolate_config=True).stdout.strip()
+    return _git_bytes(top, "merge-tree", "--write-tree", c_live, c_res, check=False, isolate_config=True)
 
 
 def _object_db_three_way_delta(top, base_sha, live_sha, result_sha, patch_bytes):
     """Compute a base-anchored 3-way merge in Git's object DB; returns (merged_tree_sha, delta_patch_bytes)."""
     proc = _git_bytes(
         top, "merge-tree", "--write-tree", f"--merge-base={base_sha}", live_sha, result_sha,
-        check=False,
+        check=False, isolate_config=True,
     )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
