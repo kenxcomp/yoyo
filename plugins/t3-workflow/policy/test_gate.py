@@ -671,15 +671,40 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
     if any(t in (">", ">>", "2>", "2>>", "&>", "1>", "<", "2>&1") for t in raw_tokens):
         raise ValueError("UNSAFE_FINAL_GATE_SHELL: shell redirections require a shell; pass direct test command via 'run -- <cmd>'")
 
-    eff_cwd, env_overrides, unwrapped = _peel_env_and_wrappers(raw_tokens, eff_cwd)
-    if not unwrapped:
+    # Keep real wrapper binaries (timeout/xcrun/nice/nohup/time/arch/caffeinate) intact for execution,
+    # peeling ONLY leading shell KEY=VAL assignments (and shell builtin `command`) for exec_argv!
+    exec_cwd = eff_cwd
+    exec_env = {}
+    exec_idx = 0
+    while exec_idx < len(raw_tokens):
+        tok = raw_tokens[exec_idx]
+        if ENV_ASSIGN_RE.match(tok):
+            k, v = tok.split("=", 1)
+            exec_env[k] = v
+            exec_idx += 1
+            continue
+        if Path(tok).name == "command":
+            exec_idx += 1
+            continue
+        break
+    exec_argv = raw_tokens[exec_idx:]
+
+    suite_cwd, env_overrides, unwrapped = _peel_env_and_wrappers(raw_tokens, eff_cwd)
+    if not unwrapped or not exec_argv:
         raise ValueError("UNSAFE_FINAL_GATE_SHELL: missing executable command")
     cmd0 = Path(unwrapped[0]).name
     if cmd0 in SHELL_BINARIES or cmd0 in ("eval", "exec", "source", "."):
         raise ValueError(
             f"UNSAFE_FINAL_GATE_SHELL: invoking shell '{cmd0}' in final-gate is forbidden so exit codes cannot be masked; pass the test command directly via 'run -- <cmd>'"
         )
-    return {"cwd": eff_cwd, "env_overrides": env_overrides, "argv": unwrapped}
+    return {
+        "cwd": suite_cwd,
+        "env_overrides": env_overrides,
+        "argv": unwrapped,
+        "exec_cwd": exec_cwd,
+        "exec_env": exec_env,
+        "exec_argv": exec_argv,
+    }
 
 
 def _safe_split_tokens(segment):
@@ -1362,7 +1387,8 @@ def classify_segment(raw_segment, tokens, policy):
 
     if cmd0 in ("python", "python3") or re.match(r"^python3\.\d+$", cmd0):
         m_idx = None
-        for k in range(1, len(tokens)):
+        k = 1
+        while k < len(tokens):
             tok = tokens[k]
             if tok == "-m" and k + 1 < len(tokens):
                 m_idx = k
@@ -1370,8 +1396,14 @@ def classify_segment(raw_segment, tokens, policy):
             if re.match(r"^-[A-Za-z]+m$", tok) and k + 1 < len(tokens):
                 m_idx = k
                 break
+            if tok == "-c" or re.match(r"^-[A-Za-z]+c$", tok):
+                break
+            if tok in ("-W", "-X") and k + 1 < len(tokens):
+                k += 2
+                continue
             if not tok.startswith("-"):
                 break
+            k += 1
         if m_idx is not None:
             mod = tokens[m_idx + 1]
             if mod in ("pytest", "py.test"):
@@ -2449,11 +2481,13 @@ def abort_active_run(cwd, *, run_id=None, kill_alive=False):
     return res
 
 
-def settle_active_run(cwd, *, run_id, command, tier, suite_key, exit_code, duration_ms):
+def settle_active_run(cwd, *, run_id, command, tier, suite_key, exit_code, duration_ms, final_check=False):
     """Atomically settle a claimed final-gate run verifying runId, tier, suiteKey, commandHash, and zero drift.
 
     If exit_code != 0 (even when working tree also drifted!), ALWAYS revokes lease and records
     pendingFailureDiagnosis so failing runs can never escape root-cause diagnosis.
+    Passing final-gate runs (including focused suites and --final-check commands) persist
+    verification evidence in verifiedFullRuns so delivery checks work for small/focused tasks too.
     """
     require(isinstance(run_id, str) and run_id.strip(), "run_id required")
     require(type(duration_ms) is int and duration_ms >= 0, "duration_ms must be non-negative int")
@@ -2507,16 +2541,18 @@ def settle_active_run(cwd, *, run_id, command, tier, suite_key, exit_code, durat
             }
 
         entry = None
-        if tier in ("task-full", "repo-wide"):
+        if tier in ("task-full", "repo-wide", "focused") or final_check:
+            record_tier = tier if tier in ("task-full", "repo-wide") else "task-full"
             entry = {
                 "headSha": expected_head,
-                "tier": tier,
+                "tier": record_tier,
                 "commandHash": suite_key,
                 "commandSummary": command_summary(command),
                 "durationMs": duration_ms,
                 "recordedAt": now_utc(),
             }
             tg["verifiedFullRuns"].append(entry)
+        if tier in ("task-full", "repo-wide"):
             lease = tg.get("lease")
             if isinstance(lease, dict) and lease.get("headSha") == expected_head:
                 rem = int(lease.get("remainingRuns", 1)) - 1

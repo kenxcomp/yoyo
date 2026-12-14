@@ -171,13 +171,26 @@ def verify_success(record, event):
     if final:
         head_failures = [f for f in (tg.get("failureHistory") or []) if f.get("headSha") == head]
         if head_failures:
-            latest_fail = max((f.get("diagnosedAt") or f.get("failedAt") or "") for f in head_failures)
-            head_passes = [r for r in (tg.get("verifiedFullRuns") or []) if r.get("headSha") == head]
-            latest_pass = max(((r.get("recordedAt") or "") for r in head_passes), default="")
-            require(
-                bool(head_passes) and latest_pass >= latest_fail,
-                "final-gate failure on current HEAD has not been re-verified after diagnosis",
-            )
+            fail_by_suite = {}
+            for f in head_failures:
+                ch = f.get("commandHash") or ""
+                ts = f.get("diagnosedAt") or f.get("failedAt") or ""
+                if ts >= fail_by_suite.get(ch, ""):
+                    fail_by_suite[ch] = ts
+            pass_by_suite = {}
+            for r in (tg.get("verifiedFullRuns") or []):
+                if r.get("headSha") != head:
+                    continue
+                ch = r.get("commandHash") or ""
+                ts = r.get("recordedAt") or ""
+                if ts >= pass_by_suite.get(ch, ""):
+                    pass_by_suite[ch] = ts
+            for ch, fail_ts in fail_by_suite.items():
+                pass_ts = pass_by_suite.get(ch, "")
+                require(
+                    bool(pass_ts) and pass_ts >= fail_ts,
+                    "failed final-gate suite on current HEAD has not been re-verified after diagnosis",
+                )
     if record.get("recoveryTest") and stage >= 2:
         require(any(s.startswith("recovery:") and s[9:].strip() for s in
                     state["planCalibration"]["verifiedTests"]), "missing recovery verification")

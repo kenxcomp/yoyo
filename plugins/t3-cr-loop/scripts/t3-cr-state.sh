@@ -4199,7 +4199,7 @@ cmd_verify_final_gate() {
       if (defined $tg->{activeRun}) { print "ACTIVE_RUN\n"; exit 0; }
       if (defined $tg->{pendingFailureDiagnosis}) { print "PENDING\n"; exit 0; }
       my $fh_list = ref($tg->{failureHistory}) eq "ARRAY" ? $tg->{failureHistory} : [];
-      my $latest_fail = "";
+      my %fail_by_suite;
       for my $item (@$fh_list) {
         next unless ref($item) eq "HASH" && ($item->{headSha} // "") eq $ARGV[1];
         my $cat = $item->{causeCategory} // "";
@@ -4207,26 +4207,31 @@ cmd_verify_final_gate() {
           print "CODE_DEFECT:$cat\n";
           exit 0;
         }
+        my $ch = $item->{commandHash} // "";
         my $ts = $item->{diagnosedAt} // $item->{failedAt} // "";
-        $latest_fail = $ts if $ts gt $latest_fail;
+        $fail_by_suite{$ch} = $ts if !exists($fail_by_suite{$ch}) || $ts gt $fail_by_suite{$ch};
       }
       if ($ARGV[2] eq "1") {
         my $vr = ref($tg->{verifiedFullRuns}) eq "ARRAY" ? $tg->{verifiedFullRuns} : [];
-        my $latest_pass = "";
+        my %pass_by_suite;
         my $pass_cnt = 0;
         for my $r (@$vr) {
           next unless ref($r) eq "HASH" && ($r->{headSha} // "") eq $ARGV[1];
           $pass_cnt++;
+          my $ch = $r->{commandHash} // "";
           my $ts = $r->{recordedAt} // "";
-          $latest_pass = $ts if $ts gt $latest_pass;
+          $pass_by_suite{$ch} = $ts if !exists($pass_by_suite{$ch}) || $ts gt $pass_by_suite{$ch};
         }
         if ($pass_cnt == 0) {
           print "MISSING_VERIFIED_RUN\n";
           exit 0;
         }
-        if (length($latest_fail) && $latest_pass lt $latest_fail) {
-          print "UNREVERIFIED_AFTER_FAILURE\n";
-          exit 0;
+        for my $ch (keys %fail_by_suite) {
+          my $pts = $pass_by_suite{$ch} // "";
+          if (!length($pts) || $pts lt $fail_by_suite{$ch}) {
+            print "UNREVERIFIED_AFTER_FAILURE\n";
+            exit 0;
+          }
         }
       }
     ' -- "$wf_state_file" "$head" "$req_ver" 2>/dev/null || true)

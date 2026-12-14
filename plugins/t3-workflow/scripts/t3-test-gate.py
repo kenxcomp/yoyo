@@ -238,10 +238,10 @@ def cmd_run(args):
     try:
         if managed_final and final_spec is not None:
             run_env = dict(os.environ)
-            run_env.update(final_spec["env_overrides"])
+            run_env.update(final_spec["exec_env"])
             proc = subprocess.Popen(
-                final_spec["argv"],
-                cwd=final_spec["cwd"],
+                final_spec["exec_argv"],
+                cwd=final_spec["exec_cwd"],
                 env=run_env,
                 shell=False,
                 start_new_session=True,
@@ -280,6 +280,7 @@ def cmd_run(args):
             suite_key=suite_key,
             exit_code=exec_rc,
             duration_ms=duration_ms,
+            final_check=bool(args.final_check),
         )
         if exec_rc != 0:
             obs_tier = tier if tier in ("task-full", "repo-wide") else "task-full"

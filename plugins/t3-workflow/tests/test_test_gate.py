@@ -5,6 +5,7 @@ final-gate failure diagnosis and observability.
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -115,6 +116,9 @@ class ClassifierTests(unittest.TestCase):
             ("python3 -m pytest tests/", "repo-wide"),
             ("python3 -B -m unittest discover", "repo-wide"),
             ("python3 -B -m unittest -v discover", "repo-wide"),
+            ("python3 -W error -m unittest discover", "repo-wide"),
+            ("python3 -X dev -m unittest discover", "repo-wide"),
+            ("python3 -W ignore -m pytest", "repo-wide"),
             ("npm test", "repo-wide"),
             ("pnpm test", "repo-wide"),
             ("pnpm -r test", "repo-wide"),
@@ -190,7 +194,12 @@ class ClassifierTests(unittest.TestCase):
 
         spec = test_gate.parse_final_gate_invocation("PLATFORM=ios echo suite-red", None, "/tmp")
         self.assertEqual(spec["argv"], ["echo", "suite-red"])
+        self.assertEqual(spec["exec_argv"], ["echo", "suite-red"])
         self.assertEqual(spec["env_overrides"], {"PLATFORM": "ios"})
+        # Wrapper binaries like timeout/xcrun are preserved in exec_argv while unwrapped for classification!
+        t_spec = test_gate.parse_final_gate_invocation(None, ["timeout", "0.1", "sleep", "0.3"], "/tmp")
+        self.assertEqual(t_spec["exec_argv"], ["timeout", "0.1", "sleep", "0.3"])
+        self.assertEqual(t_spec["argv"], ["sleep", "0.3"])
         # Source-guard: final-gate managed execution uses shell=False and start_new_session=True
         tg_src = TG_CLI.read_text(encoding="utf-8")
         self.assertIn("shell=False", tg_src)
@@ -840,6 +849,88 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         self.assertEqual(run_cmd(["bash", str(INSTALL_SH), "--with-hooks"], self.tmp, env=ins_env).returncode, 0)
         self.assertEqual(run_cmd(["bash", str(INSTALL_SH), "--check", "--with-hooks"], self.tmp, env=ins_env).returncode, 0)
         self.assertEqual(run_cmd(["bash", str(INSTALL_SH), "--uninstall", "--with-hooks"], self.tmp, env=ins_env).returncode, 0)
+
+    def test_pr14_review_regressions(self):
+        # 1. Timeout wrapper is preserved during managed final-gate execution (not stripped before Popen)!
+        self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "pr14 checks").returncode, 0)
+        if shutil.which("timeout"):
+            r_to = self.tg("run", "--final-check", "--", "timeout", "0.1", "sleep", "0.4")
+            self.assertNotEqual(r_to.returncode, 0)
+            self.assertIsNotNone(json.loads(self.tg("status").stdout)["pendingFailureDiagnosis"])
+            self.assertEqual(
+                self.tg("record-failure-cause", "--category", "flaky-or-env", "--summary", "timed out", "--prevention", "raise timeout").returncode,
+                0,
+            )
+            self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "after timeout").returncode, 0)
+
+        # 2. Passing focused / --final-check run in final-gate persists verifiedFullRuns evidence!
+        r_foc = self.tg("run", "--final-check", "--", sys.executable, "-B", "-c", "print('focused ok')")
+        self.assertEqual(r_foc.returncode, 0, r_foc.stderr)
+        st_foc = json.loads(self.tg("status").stdout)
+        self.assertTrue(any(v["headSha"] == st_foc["head"] for v in st_foc["verifiedFullRuns"]))
+
+        # 3. Stage patch preserves live activeRun on idempotent stage patch and rejects stage change while activeRun is open!
+        os.environ["HOME"] = str(self.home)
+        c_ar = test_gate.claim_active_run(self.host_wt, command="echo suite-red", tier="task-full", suite_key="sk-ar", pid=99999999)
+        idem = run_cmd(["bash", str(WF_STATE), "patch", "--json", '{"stage":"stage2-implementing"}'], self.host_wt, env=self.env)
+        self.assertEqual(idem.returncode, 0, idem.stderr)
+        self.assertEqual(json.loads(self.tg("status").stdout)["activeRun"]["runId"], c_ar["runId"])
+        chg = run_cmd(["bash", str(WF_STATE), "patch", "--json", '{"stage":"stage1-planning"}'], self.host_wt, env=self.env)
+        self.assertEqual(chg.returncode, 2)
+        self.assertIn("activeRun", chg.stderr)
+        self.assertEqual(self.tg("abort-run").returncode, 0)
+
+        # 4. Per-suite post-diagnosis recovery: passing unrelated suite B MUST NOT satisfy failure of suite A!
+        (self.host_wt / "app.py").write_text("VALUE = 99\n", encoding="utf-8")
+        run_cmd(["git", "add", "app.py"], self.host_wt)
+        run_cmd(["git", "commit", "-qm", "commit for per-suite recovery"], self.host_wt)
+        head_sha = run_cmd(["git", "rev-parse", "HEAD"], self.host_wt).stdout.strip()
+        self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "per-suite recovery").returncode, 0)
+        # Fail suite A (via a single python command matching taskFullPatterns)
+        r_fail_a = self.tg("run", "--final-check", "--", sys.executable, "-B", "-c", "raise SystemExit(1)")
+        self.assertNotEqual(r_fail_a.returncode, 0)
+        self.assertEqual(
+            self.tg("record-failure-cause", "--category", "flaky-or-env", "--summary", "suite A env flake", "--prevention", "retry A").returncode,
+            0,
+        )
+        # Pass ONLY unrelated suite B (echo suite-affected)
+        self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "run unrelated B").returncode, 0)
+        self.assertEqual(self.tg("run", "--command", "echo suite-affected").returncode, 0)
+        # Verify communication.state.verify_success rejects because suite A was NOT re-verified!
+        from communication import state as comm_state
+        st_path = Path(run_cmd(["bash", str(WF_STATE), "path"], self.host_wt, env=self.env).stdout.splitlines()[0].split("=", 1)[1])
+        cur = json.loads(st_path.read_text(encoding="utf-8"))
+        cur["stage"] = "completed"
+        cur["crState"]["verifiedSha"] = head_sha
+        cur["crState"]["publishStatus"] = "local-only"
+        st_path.write_text(json.dumps(cur), encoding="utf-8")
+        rec = {
+            "direct": True,
+            "worker": str(self.host_wt),
+            "project": self.real_project_key,
+            "branch": "feat/demo",
+            "base": self.base_sha,
+            "authorized": True,
+            "task": "task-demo",
+            "thread": "task-demo",
+            "coordinator": "coord-demo",
+            "workflowTier": "tdd",
+            "scope": comm_state.scope_hash(cur["taskMeta"]),
+        }
+        with self.assertRaisesRegex(ValueError, "failed final-gate suite on current HEAD has not been re-verified"):
+            comm_state.verify_success(rec, {"event": "task.completed", "stage": 2, "head": head_sha})
+        # Once the exact failed suite (matching commandHash) is re-verified, verify_success succeeds!
+        failed_hash = cur["testGate"]["failureHistory"][-1]["commandHash"]
+        cur["testGate"]["verifiedFullRuns"].append({
+            "headSha": head_sha,
+            "tier": "task-full",
+            "commandHash": failed_hash,
+            "commandSummary": "suite A rerun",
+            "durationMs": 5,
+            "recordedAt": "2099-01-01T00:00:00Z",
+        })
+        st_path.write_text(json.dumps(cur), encoding="utf-8")
+        comm_state.verify_success(rec, {"event": "task.completed", "stage": 2, "head": head_sha})
 
 
 if __name__ == "__main__":

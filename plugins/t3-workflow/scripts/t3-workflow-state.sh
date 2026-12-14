@@ -731,19 +731,24 @@ run_state_perl() {
       }
       if (exists $p->{stage}) {
         my $ns = $req_str->($p->{stage}, "stage");
+        my $cur_stage = $ast->[1]{stage}[1];
         fail2("stage '\''stage2-calibrated'\'' can only be set by record-calibration")
           if $ns eq "stage2-calibrated";
         if ($ns eq "stage3-cr-pr" && $ast->[1]{planCalibration}[1]{status}[1] !~ /\A(?:passed|passed-with-notes)\z/) {
           fail2("cannot enter stage3-cr-pr before record-calibration passes");
         }
-        $ast->[1]{stage} = $p->{stage};
-        if ($ns eq "stage1-planning" || $ns eq "stage2-implementing" || $ns eq "stage3-cr-pr") {
-          $ast->[1]{testGate} = $default_test_gate_ast->() unless exists $ast->[1]{testGate};
-          my $cur_rev = int($ast->[1]{testGate}[1]{revision}[1]);
-          $ast->[1]{testGate}[1]{revision} = $N->($cur_rev + 1);
-          $ast->[1]{testGate}[1]{scope} = $S->("focused-only");
-          $ast->[1]{testGate}[1]{lease} = $NULL->();
-          $ast->[1]{testGate}[1]{activeRun} = $NULL->();
+        if ($ns ne $cur_stage) {
+          if (!$is_init && exists $ast->[1]{testGate} && $ast->[1]{testGate}[1]{activeRun}[0] ne "null") {
+            fail2("cannot change stage while final-gate activeRun is in progress (settle or abort-run first)");
+          }
+          $ast->[1]{stage} = $p->{stage};
+          if ($ns eq "stage1-planning" || $ns eq "stage2-implementing" || $ns eq "stage3-cr-pr") {
+            $ast->[1]{testGate} = $default_test_gate_ast->() unless exists $ast->[1]{testGate};
+            my $cur_rev = int($ast->[1]{testGate}[1]{revision}[1]);
+            $ast->[1]{testGate}[1]{revision} = $N->($cur_rev + 1);
+            $ast->[1]{testGate}[1]{scope} = $S->("focused-only");
+            $ast->[1]{testGate}[1]{lease} = $NULL->();
+          }
         }
         if ($ns eq "stage1-planning") {
           $ast->[1]{planCalibration} = $default_cal_ast->();
