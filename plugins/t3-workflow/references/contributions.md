@@ -86,7 +86,8 @@ Missing effort is an empty string. Version and unknown rates use null.
   checkpoint-only coverage. `measured_usage` retains observed subtotals.
   Without a round start, measured attempts contribute only to the team
   subtotal. Groups with a matching provider, model and scope have unknown
-  unit costs unless a known effort rules out the match.
+  unit costs unless both effort values are known, differ and come from
+  comparable evidence (both requested or both verified).
   A retry split across different routes or verified identities suppresses
   per-model totals for that slot without guessing its earlier execution identity.
   The separate `including_rework` totals add verified remediation work only

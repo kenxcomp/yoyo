@@ -240,7 +240,23 @@ class ReviewStats(unittest.TestCase):
             self.assertEqual(model(result, "b")["tokens_per_case"], 50)
         good[1]["effort"] = ""
         self.assertIsNone(model(summarize([lost, good]), "a")["tokens_per_case"])
-        good[1]["effort"] = "low"
+
+    def test_missing_start_requires_comparable_effort_evidence(self):
+        good = review(finding("a"), slots="a")
+        good[1].update(tokens=100, effort="low")
+        lost = review(slots="a", case="other")[1:2]
+        lost[0].update(status="dispatched", effort="high")
+        for verified, other_verified in ((True, False), (False, True), (True, True), (False, False)):
+            with self.subTest(verified=verified, other_verified=other_verified):
+                good[1]["verified"] = verified
+                lost[0]["verified"] = other_verified
+                group = model(summarize([lost, good]), "a")
+                expected = 100 if verified == other_verified else None
+                self.assertEqual(group["tokens_per_case"], expected)
+                self.assertEqual(group["tokens_per_severe"], expected)
+                self.assertEqual(group["measured_usage"]["tokens"], 100)
+        lost[0]["scope"] = "bound"
+        good[1]["verified"] = True
         self.assertEqual(model(summarize([lost, good]), "a")["tokens_per_case"], 100)
 
     def test_independent_slots_with_identical_model(self):

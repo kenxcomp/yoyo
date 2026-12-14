@@ -53,9 +53,14 @@ class Totals:
         return result
 
 
+def _effort_evidence(event):
+    return event["effort"], event.get("verified", False)
+
+
 def _route(event, start):
-    return (event["provider"], event["model"], event["effort"], start["scope"],
-            start["purpose"], start.get("risk", "unknown"), event.get("verified", False),
+    effort, verified = _effort_evidence(event)
+    return (event["provider"], event["model"], effort, start["scope"],
+            start["purpose"], start.get("risk", "unknown"), verified,
             event.get("version") or "", start.get("problem", "unknown"))
 
 
@@ -256,7 +261,7 @@ def summarize(rounds):
                 for e in kinds["cr_slot"]:
                     attempts[e["slot"], e["attempt"]].append(e)
                     if e["provider"] and e["model"]:
-                        unmatched_efforts[e["provider"], e["model"], e["scope"]].add(e["effort"])
+                        unmatched_efforts[e["provider"], e["model"], e["scope"]].add(_effort_evidence(e))
                 for receipts in attempts.values():
                     team.attempt(receipts)
             if events:
@@ -328,8 +333,11 @@ def summarize(rounds):
     identified = sorted(route for route in models if route[0])
     for route in identified[:LIMIT]:
         provider, model, effort, scope, purpose, risk, verified, version, problem = route
-        missing = unmatched_efforts.get((provider, model, scope))
-        if missing and (not effort or "" in missing or effort in missing):
+        # Requested and verified effort describe different facts. Only
+        # unequal, known values of the same kind can exclude an attempt.
+        missing = unmatched_efforts.get((provider, model, scope), ())
+        if any(verified != checked or not effort or not other or effort == other
+               for other, checked in missing):
             models[route].cost_gaps.add("missing_start")
         groups.append(dict(provider=provider[:16], model=model[:16], effort=effort,
                            scope=scope, purpose=purpose, risk=risk, problem=problem, verified=verified,
