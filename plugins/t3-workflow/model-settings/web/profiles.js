@@ -208,6 +208,11 @@ export function consume(data, action, state, notify) {
     state.recommendation = data.active || data;
     return true;
   }
+  if (action === 'personalPreview') {
+    state.personal = data.personal;
+    view.personalLoading = false;
+    return true;
+  }
   return false;
 }
 
@@ -220,9 +225,25 @@ export function personalAssignments(personal) {
   return out;
 }
 
-function personalPanel(state, scope, roles, current, text, submit, copy) {
+function personalPanel(state, scope, roles, current, text, submit, copy, request, render) {
   const data = state.personal?.[scope] || (scope === 'global' ? state.personal?.global : state.personal?.project);
-  const box = details(text.personalTitle, !!view.personalOpen, open => view.personalOpen = open);
+  const box = details(text.personalTitle, !!view.personalOpen, open => {
+    view.personalOpen = open;
+    if (!open) view.personalLoading = false;
+    if (open && !state.personal && !view.personalLoading) {
+      view.personalLoading = true;
+      render();
+      request({action: 'personalPreview'});
+    }
+  });
+  if (view.personalLoading) {
+    box.append(hint(text.personalLoading));
+    return box;
+  }
+  if (!state.personal) {
+    box.append(hint(text.personalHint));
+    return box;
+  }
   if (!data || !data.totalComparisons) {
     box.append(hint(text.personalEmpty));
     return box;
@@ -252,10 +273,15 @@ function personalPanel(state, scope, roles, current, text, submit, copy) {
       card.append(element('div', 'ranking' + (item.supported ? '' : ' ineligible'), line));
     }
     if (entry.selection && !advisory(entry.role)) {
+      const soloAllowed = entry.canApplySolo !== false;
+      const applyOne = button(text.personalApplyRole, () => submit({action: 'personal', scope, roles: {[entry.role]: entry.selection}}));
+      applyOne.disabled = !soloAllowed;
+      if (!soloAllowed) applyOne.title = text.personalSwapTogether;
       card.append(row(
-        button(text.personalApplyRole, () => submit({action: 'personal', scope, roles: {[entry.role]: entry.selection}})),
+        applyOne,
         button(text.copyRole, () => copy({[entry.role]: entry.selection})),
       ));
+      if (!soloAllowed) card.append(hint(text.personalSwapTogether));
     }
     box.append(card);
   }
@@ -333,6 +359,6 @@ export function renderProfiles({state, scope, roles, current, request, discard, 
   if (state.rollback.includes(scope)) actions.append(button(text.undo, () => submit({action:'rollback', scope})));
   if (actions.childNodes.length) panel.append(actions);
   panel.append(refreshControls(state, text, submit));
-  container.replaceChildren(panel, personalPanel(state, scope, roles, current, text, submit, copy), accessPanel(state, text, submit));
+  container.replaceChildren(panel, personalPanel(state, scope, roles, current, text, submit, copy, request, render), accessPanel(state, text, submit));
   if (state.policy) container.append(strategy(state.policy, scope, text, request, render));
 }

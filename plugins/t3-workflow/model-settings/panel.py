@@ -74,7 +74,7 @@ class Handler(BaseHTTPRequestHandler):
                                             "The request is too large or has an invalid format.")
                 result = self.server.settings.change(json.loads(self.rfile.read(length)))
             else:
-                result = self.server.settings.state()
+                result = self.server.settings.state(include_personal=False)
             self.server.last_active = time.monotonic()
             self.reply(200, result)
         except SettingsError as exc:

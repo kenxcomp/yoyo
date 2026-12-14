@@ -117,6 +117,13 @@ def source_role(role, args, pins):
     return "RED_LOGIC" if role == "RED" and args.complex and role not in pins else role
 
 
+def _assert_distinct_ui_pair(values):
+    if {"UI_A", "UI_B"} <= set(values):
+        a, b = values["UI_A"], values["UI_B"]
+        if (a["provider"], a["model"]) == (b["provider"], b["model"]):
+            raise ValueError("UI_A 和 UI_B 解析为同一模型，已暂停派发。请在模型设置中为两者指定不同模型。")
+
+
 def targets_for(args, settings, pins, roles, caps):
     kind = next((k for k, fields in bridge.FIELDS.items() if roles[0] in fields), None)
     models = settings.models = catalog(caps)
@@ -135,14 +142,21 @@ def targets_for(args, settings, pins, roles, caps):
         if args.args or args.script or not set(roles) <= WORKFLOW.keys():
             raise ValueError("工作流角色或参数无效。")
         # Read one coherent version, even when Blue and Red are launched in parallel.
-        selected = WORKFLOW.copy()
         actual = [source_role(role, args, pins) for role in roles]
-        selected.update(settings.overrides(True, kind="workflow", pins=pins, wanted=set(actual)))
+
+        def _validate_merged(resolved):
+            candidate = WORKFLOW.copy()
+            candidate.update(resolved)
+            candidate.update(pins)
+            vals = normalize({role: candidate[role] for role in actual}, models)
+            _assert_distinct_ui_pair(vals)
+
+        selected = WORKFLOW.copy()
+        selected.update(settings.overrides(True, kind="workflow", pins=pins, wanted=set(actual),
+                                           validator=_validate_merged if {"UI_A", "UI_B"} <= set(actual) else None))
         selected.update(pins)
         values = normalize({role: selected[role] for role in actual}, models)
-        if {"UI_A", "UI_B"} <= set(actual):
-            if (values["UI_A"]["provider"], values["UI_A"]["model"]) == (values["UI_B"]["provider"], values["UI_B"]["model"]):
-                raise ValueError("UI_A 和 UI_B 解析为同一模型，已暂停派发。请在模型设置中为两者指定不同模型。")
+        _assert_distinct_ui_pair(values)
         slots = [dict(providerInstanceId=m["provider"], model=m["model"],
                       effortKey=m["effortKey"], effort=m["effort"]) for m in (values[r] for r in actual)]
     drivers = {p["providerInstanceId"]: p.get("driverKind") or p["providerInstanceId"]
@@ -188,12 +202,16 @@ def recommended_routes(receipt, available, settings):
 
 
 def validate_targets(receipt, available):
+    by_role = {}
     for slot in receipt["targets"]:
         model = available.get((slot["providerInstanceId"], slot["model"]))
         role = receipt.get("redRole", "RED") if slot["role"] == "RED" else slot["role"]
         if (not supported(model, role) or slot["effort"] not in (model["efforts"] or [""])
                 or slot["effortKey"] != model["effortKey"]):
             raise ValueError(f"批次模型 {slot['providerInstanceId']}/{slot['model']} 或推理强度不可用。")
+        by_role[role] = dict(provider=slot["providerInstanceId"], model=slot["model"])
+    if {"UI_A", "UI_B"} <= set(by_role):
+        _assert_distinct_ui_pair(by_role)
 
 
 def batch(args, settings, pins):

@@ -1,4 +1,5 @@
 """Verify end-to-end feedback loop: retry/UI comparisons -> Settings.state().personal -> per-role apply + Scope Undo."""
+import copy
 import json
 import os
 from pathlib import Path
@@ -363,6 +364,180 @@ class PersonalFeedback(unittest.TestCase):
             settings.change(dict(action="save", scope="project", revision=st_fresh["revision"],
                                  roles={"HOST": neon}))
             self.assertEqual(seen_folders, [])
+
+    def test_pr1_round2_regressions_atomic_ui_batch_solo_swap_partial_undo_and_lazy_panel(self):
+        import argparse
+        import threading
+        from urllib.request import Request, urlopen
+        import batches
+        import panel as panel_mod
+        import profiles
+        from observability import insights as ins_mod
+
+        settings = Settings(self.repo, thread="th-2", task="tk-2", scope="project", models=catalog(CAPS))
+        pkey = settings.keys["project"]
+        neon = dict(provider="antigravity", model="gemini-4-neon", effort="high", effortKey="thought_level")
+        opus = dict(provider="claudeAgent", model="claude-opus-5-5", effort="high", effortKey="effort")
+        sol = dict(provider="codex", model="gpt-6.2-sol", effort="xhigh", effortKey="reasoningEffort")
+
+        # Seed swap UI comparisons: Opus beats Neon (2-1 -> UI_A=Opus, UI_B=Neon) + HOST=Sol.
+        for i in range(3):
+            self.assertTrue(record_quality(
+                project=pkey, coordinator="c", task=f"swap-ui-{i}",
+                event=dict(
+                    v=1, event_id=f"swap-ui-{i}", kind="comparison", source="ui_gate",
+                    role="UI", problem="ui", reason="exploratory_ab",
+                    candidates=[
+                        dict(provider="claudeAgent", model="claude-opus-5-5", effort="high"),
+                        dict(provider="antigravity", model="gemini-4-neon", effort="high"),
+                    ],
+                    winner=(dict(provider="claudeAgent", model="claude-opus-5-5", effort="high") if i < 2
+                            else dict(provider="antigravity", model="gemini-4-neon", effort="high")),
+                    outcome="selected",
+                ),
+            ))
+            self.assertTrue(record_quality(
+                project=pkey, coordinator="c", task=f"swap-host-{i}",
+                event=dict(
+                    v=1, event_id=f"swap-host-{i}", kind="comparison", source="retry_fork",
+                    role="HOST", problem="debugging", reason="buggy_code",
+                    candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="xhigh")],
+                    winner=dict(provider="codex", model="gpt-6.2-sol", effort="xhigh"),
+                    outcome="selected",
+                ),
+            ))
+
+        # 1) C2: Default pair Neon/Opus with reverse proposal Opus/Neon -> canApplySolo=False on both UI slots,
+        # while applying the pair together succeeds cleanly!
+        st_swap = settings.state()
+        proj_roles = st_swap["personal"]["project"]["roles"]
+        self.assertEqual(proj_roles["UI_A"]["selection"]["model"], "claude-opus-5-5")
+        self.assertEqual(proj_roles["UI_B"]["selection"]["model"], "gemini-4-neon")
+        self.assertFalse(proj_roles["UI_A"]["canApplySolo"])
+        self.assertFalse(proj_roles["UI_B"]["canApplySolo"])
+        # Batch apply of both succeeds cleanly.
+        swapped = settings.change(dict(
+            action="personal", scope="project", revision=st_swap["revision"],
+            roles={"UI_A": proj_roles["UI_A"]["selection"], "UI_B": proj_roles["UI_B"]["selection"]},
+        ))
+        self.assertEqual(swapped["layers"]["project"]["UI_A"]["model"], "claude-opus-5-5")
+        self.assertEqual(swapped["layers"]["project"]["UI_B"]["model"], "gemini-4-neon")
+
+        # 2) C1 [P0]: Followed UI_A update colliding with UI_B=Opus MUST fail BEFORE writing settings or receipt,
+        # AND an existing receipt with duplicate UI_A==UI_B MUST also be rejected on replay!
+        caps_file = self.home / "caps.json"
+        caps_file.write_text(json.dumps(CAPS), encoding="utf-8")
+        data = settings.load()
+        data["global"] = {"UI_A": neon, "UI_B": opus}
+        data["projects"][pkey] = {}
+        data["profiles"] = {
+            "global": dict(
+                mode="best", problem="ui", follow=True,
+                roles=["UI_A"], tracking=["UI_A"],
+                history={"UI_A": "v1"},
+                routes={"UI_A": profiles.routes(neon, settings.models)},
+            )
+        }
+        settings.path.parent.mkdir(parents=True, exist_ok=True)
+        settings.write(data)
+        before_disk = settings.path.read_text(encoding="utf-8")
+        fake_v2 = dict(status="ok", version="v2", problem="ui", roles={"UI_A": {"best": {"selection": opus}}})
+        bargs = argparse.Namespace(id="b-ui-conflict", roles="UI_A,UI_B", args=[], script="",
+                                   capabilities=str(caps_file), complex=False)
+        with patch.object(profiles, "ranking", return_value=fake_v2):
+            with self.assertRaises(ValueError):
+                batches.batch(bargs, settings, {})
+        # Zero writes to settings AND zero receipt written!
+        self.assertEqual(settings.path.read_text(encoding="utf-8"), before_disk)
+        self.assertFalse(batches.receipt_path(settings, "b-ui-conflict").exists())
+
+        # Pre-existing legacy receipt with duplicate UI_A == UI_B MUST be rejected on read-back!
+        dup_path = batches.receipt_path(settings, "b-ui-legacy-dup")
+        dup_path.parent.mkdir(parents=True, exist_ok=True)
+        dup_path.write_text(json.dumps(dict(
+            version=1, batch="b-ui-legacy-dup", roles=["UI_A", "UI_B"],
+            targets=[
+                dict(role="UI_A", providerInstanceId="claudeAgent", driverKind="claudeAgent",
+                     model="claude-opus-5-5", effortKey="effort", effort="high", options={"effort": "high"}),
+                dict(role="UI_B", providerInstanceId="claudeAgent", driverKind="claudeAgent",
+                     model="claude-opus-5-5", effortKey="effort", effort="high", options={"effort": "high"}),
+            ],
+            selectedAt="2026-12-15T00:00:00+00:00",
+        )), encoding="utf-8")
+        bargs_dup = argparse.Namespace(id="b-ui-legacy-dup", roles="UI_A,UI_B", args=[], script="",
+                                       capabilities=str(caps_file), complex=False)
+        with self.assertRaises(ValueError):
+            batches.batch(bargs_dup, settings, {})
+
+        # 3) C4: Untouched followed BLUE has unpersisted live v2=Opus; apply personal HOST=Sol,
+        # then delist Opus from catalog -> rollback MUST still restore HOST and keep BLUE followed!
+        data = settings.load()
+        data["global"] = {}
+        data["projects"][pkey] = {"BLUE": neon, "HOST": neon}
+        data["profiles"] = {
+            pkey: dict(
+                mode="best", problem="routine", follow=True,
+                roles=["BLUE"], tracking=["BLUE"],
+                history={"BLUE": "v1"},
+                routes={"BLUE": profiles.routes(neon, settings.models)},
+            )
+        }
+        settings.write(data)
+        fake_blue_v2 = dict(status="ok", version="v2", problem="routine", roles={"BLUE": {"best": {"selection": opus}}})
+        with patch.object(profiles, "ranking", return_value=fake_blue_v2):
+            st_pre = settings.state()
+            st_post = settings.change(dict(action="personal", scope="project", revision=st_pre["revision"],
+                                           roles={"HOST": sol}))
+        # Delist Opus from the live catalog before clicking Undo!
+        caps_no_opus = copy.deepcopy(CAPS)
+        caps_no_opus["providers"] = [p for p in caps_no_opus["providers"] if p["providerInstanceId"] != "claudeAgent"]
+        settings_after = Settings(self.repo, thread="th-2", task="tk-2", scope="project", models=catalog(caps_no_opus))
+        rolled = settings_after.change(dict(action="rollback", scope="project", revision=st_post["revision"]))
+        persisted = settings_after.load()
+        self.assertEqual(persisted["projects"][pkey]["HOST"], neon)
+        self.assertEqual(persisted["projects"][pkey]["BLUE"], neon)
+        self.assertTrue(persisted["profiles"][pkey]["follow"])
+        self.assertEqual(persisted["profiles"][pkey]["tracking"], ["BLUE"])
+
+        # 4) C6: Model-settings panel initial GET /api/state & ordinary save do ZERO observation scans;
+        # expanding personal panel triggers action='personalPreview' scanning each folder once!
+        panel_settings = Settings(self.repo, thread="th-2", task="tk-2", scope="project", models=catalog(CAPS))
+        seen = []
+        orig_folders = ins_mod.folders
+        def spy_folders(project, health):
+            for f in orig_folders(project, health):
+                seen.append(f)
+                yield f
+        with patch.object(ins_mod, "folders", side_effect=spy_folders):
+            srv = panel_mod.server_for(panel_settings)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            base = f"http://{srv.host}"
+
+            def req(path, body=None):
+                hdrs = {"X-Panel-Token": srv.token}
+                raw = None
+                if body is not None:
+                    hdrs["Content-Type"] = "application/json"
+                    hdrs["Origin"] = base
+                    raw = json.dumps(body).encode("utf-8")
+                r = Request(base + path, data=raw, headers=hdrs, method="POST" if body is not None else "GET")
+                with urlopen(r, timeout=5) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            initial = req("/api/state")
+            self.assertIsNone(initial["personal"])
+            self.assertEqual(seen, [])
+            req("/api/state", {"action": "save", "scope": "project", "revision": initial["revision"],
+                               "roles": {"HOST": neon}})
+            self.assertEqual(seen, [])
+            # Expanding personal panel triggers lazy single-pass scan.
+            preview = req("/api/state", {"action": "personalPreview"})
+            self.assertEqual(preview["personal"]["project"]["totalComparisons"], 6)
+            self.assertEqual(len(seen), len(set(seen)))
+            self.assertGreater(len(seen), 0)
 
 
 if __name__ == "__main__":

@@ -244,6 +244,11 @@ def _guard_ui_diversity(cal, settings, data, scope):
         elif "UI_B" in incoming:
             ui_b["selection"] = None
             ui_b["diversityBlocked"] = True
+    # Independently evaluate whether each remaining UI slot can be applied solo (e.g. a swap pair needs batch apply).
+    for ui_role in ("UI_A", "UI_B"):
+        ent = guarded["roles"].get(ui_role)
+        if ent and ent.get("status") == "ready" and ent.get("selection"):
+            ent["canApplySolo"] = not _ui_pair_collides(settings, data, scope, {ui_role: ent["selection"]})
     return guarded
 
 
@@ -384,12 +389,51 @@ def modify(settings, data, request):
                 )
     elif action == "rollback":
         previous = data["previous"][key]
-        prev_roles = previous["roles"]
-        # Preserve untouched entries identical to the current layer so a delisted unrelated model never blocks Undo.
-        kept_prev = {r: v for r, v in prev_roles.items() if raw_layer.get(r) == v}
-        changed_prev = {r: v for r, v in prev_roles.items() if raw_layer.get(r) != v}
-        roles = {**kept_prev, **normalize(changed_prev, settings.models)}
-        profile = previous["profile"]
+        if previous.get("kind") == "personal":
+            # Restore ONLY roles actually changed by the personal apply, leaving untouched followed/delisted roles intact.
+            roles = dict(raw_layer)
+            restored = normalize(previous.get("roles", {}), settings.models)
+            for r in previous.get("changed", []):
+                if r in restored:
+                    roles[r] = restored[r]
+                else:
+                    roles.pop(r, None)
+            prev_prof_roles = previous.get("profile_roles") or {}
+            if prev_prof_roles:
+                base_prof = orig_profile or previous.get("profile_meta")
+                if base_prof:
+                    r_set = set(orig_profile.get("roles", [])) if orig_profile else set()
+                    t_set = set(orig_profile.get("tracking", [])) if orig_profile else set()
+                    hist = dict(orig_profile.get("history", {})) if orig_profile else {}
+                    rts = dict(orig_profile.get("routes", {})) if orig_profile else {}
+                    for r, meta in prev_prof_roles.items():
+                        r_set.add(r)
+                        if meta.get("tracked"):
+                            t_set.add(r)
+                        if meta.get("history") is not None:
+                            hist[r] = meta["history"]
+                        if meta.get("routes") is not None:
+                            rts[r] = meta["routes"]
+                    profile = dict(
+                        mode=base_prof["mode"],
+                        problem=base_prof["problem"],
+                        follow=bool(base_prof.get("follow") and t_set),
+                        roles=sorted(r_set),
+                        tracking=sorted(t_set),
+                        history=hist,
+                        routes=rts,
+                    )
+                else:
+                    profile = orig_profile
+            else:
+                profile = orig_profile
+        else:
+            prev_roles = previous["roles"]
+            # Preserve untouched entries identical to the current layer so a delisted unrelated model never blocks Undo.
+            kept_prev = {r: v for r, v in prev_roles.items() if raw_layer.get(r) == v}
+            changed_prev = {r: v for r, v in prev_roles.items() if raw_layer.get(r) != v}
+            roles = {**kept_prev, **normalize(changed_prev, settings.models)}
+            profile = previous["profile"]
     else:
         roles = normalize(request["roles"], settings.models)
         # The editor posts an entire layer even when only one role changed.
@@ -407,6 +451,34 @@ def modify(settings, data, request):
     previous = data.setdefault("previous", {})
     if not roles and not profile and action == "save":
         previous.pop(key, None)
+    elif action == "personal":
+        changed_keys = sorted(incoming.keys())
+        prev_prof_roles = {}
+        if orig_profile:
+            for r in changed_keys:
+                if r in orig_profile.get("roles", []):
+                    prev_prof_roles[r] = dict(
+                        history=orig_profile.get("history", {}).get(r),
+                        routes=orig_profile.get("routes", {}).get(r),
+                        tracked=r in orig_profile.get("tracking", []),
+                    )
+        previous[key] = dict(
+            kind="personal",
+            changed=changed_keys,
+            roles={r: raw_layer[r] for r in changed_keys if r in raw_layer},
+            profile_meta=(dict(mode=orig_profile["mode"], problem=orig_profile["problem"],
+                               follow=bool(orig_profile.get("follow"))) if orig_profile and prev_prof_roles else None),
+            profile_roles=prev_prof_roles,
+        )
+    elif action == "rollback" and previous.get(key, {}).get("kind") == "personal":
+        prev_changed = list(previous[key].get("changed", []))
+        previous[key] = dict(
+            kind="personal",
+            changed=prev_changed,
+            roles={r: raw_layer[r] for r in prev_changed if r in raw_layer},
+            profile_meta=None,
+            profile_roles={},
+        )
     else:
         previous[key] = dict(roles=layers[scope], profile=old)
     if profile:

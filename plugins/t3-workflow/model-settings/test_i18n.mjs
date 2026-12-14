@@ -114,9 +114,15 @@ test('personalAssignments includes only ready assignable roles', () => {
     assert.equal(/\p{Script=Han}/u.test(text.personalTitle), locale === 'zh-CN');
     assert.equal(/\p{Script=Han}/u.test(text.personalApply), locale === 'zh-CN');
     assert.equal(/\p{Script=Han}/u.test(text.personalApplyRole), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.personalSwapTogether), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.personalLoading), locale === 'zh-CN');
     assert.equal(/\p{Script=Han}/u.test(text.personalUnknownEffort), locale === 'zh-CN');
     assert.equal(/\p{Script=Han}/u.test(text.personalDefaultEffort), locale === 'zh-CN');
   }
+  const lazyState = {personal: null};
+  assert.equal(consume({personal: {project: personal}}, 'personalPreview', lazyState), true);
+  assert.deepEqual(lazyState.personal, {project: personal});
+  resetProfile();
 });
 
 test('a pending strategy keeps its original revision across an unrelated preset save', () => {

@@ -227,20 +227,25 @@ class Settings:
             layers[scope] = data[scope + "s"].get(key, {}) if key else {}
         return layers
 
-    def overrides(self, ignore_project=False, kind=None, data=None, pins=(), wanted=None):
+    def overrides(self, ignore_project=False, kind=None, data=None, pins=(), wanted=None, validator=None):
         import profiles
         data = self.load() if data is None else data
         if wanted is not None and any(p.get("follow") for p in profiles.active(data, self.keys).values()):
             # Serialize a newly followed choice with UI writes and competing
-            # batches. Further dispatches on this version revalidate that choice.
+            # batches. Validate final dispatch invariants BEFORE freezing updates to disk.
             with self.locked():
                 data = self.load()
                 result = self._resolve(ignore_project, kind, data, pins, wanted)
+                if validator is not None:
+                    validator(result)
                 if self.profile_info["updates"]:
                     profiles.freeze_updates(self, data, self.profile_info)
                     self.write(data)
                 return result
-        return self._resolve(ignore_project, kind, data, pins, wanted)
+        result = self._resolve(ignore_project, kind, data, pins, wanted)
+        if validator is not None:
+            validator(result)
+        return result
 
     def _resolve(self, ignore_project, kind, data, pins, wanted):
         import profiles
@@ -292,6 +297,10 @@ class Settings:
             return result
         if action == "policy":
             return profiles.set_preferences(self.keys, request)
+        if action == "personalPreview":
+            data = self.load()
+            models = profiles.checked_catalog(self.models, data)
+            return dict(personal=profiles.personal(self, data, models, refresh=True))
         with self.locked():
             data = self.load()
             if digest([data, legacy(self.repo)]) != request.get("revision"):
@@ -314,7 +323,7 @@ class Settings:
                 raise SettingsError("未知操作。", "Unknown action.")
             self.write(data)
         # Recompute response state outside the settings write lock without rescanning observation logs.
-        return self.state(data, refresh_personal=False)
+        return self.state(data, include_personal=bool(getattr(self, "_personal_raw", None)), refresh_personal=False)
 
     @contextmanager
     def locked(self):
