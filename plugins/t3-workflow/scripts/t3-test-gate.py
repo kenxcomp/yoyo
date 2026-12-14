@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""Hard-enforced tiered test gate CLI: PreToolUse hook, managed runner, state-machine locks and hook installer."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from communication.contracts import encode
+from observability.quality import record_quality
+from policy import test_gate
+
+BLOCK_EXIT_CODE = 42
+
+
+def _stage_num(stage_name):
+    if stage_name.startswith("stage1"):
+        return 1
+    if stage_name.startswith("stage2"):
+        return 2
+    if stage_name.startswith("stage3") or stage_name == "completed":
+        return 3
+    return 0
+
+
+def _emit_quality(ctx, *, event_id, outcome, scope=None, duration_ms=None, failure_cause=None):
+    """Best-effort, fail-open quality observation. Never affects gate decisions."""
+    try:
+        if not ctx:
+            return
+        meta = ctx["state"].get("taskMeta") or {}
+        route = (meta.get("modelConfig") or {}).get("_routing") or {}
+        project = route.get("project") or ctx.get("projectId")
+        coordinator = route.get("thread") or meta.get("coordinatorThreadId")
+        task = route.get("task") or meta.get("taskThreadId") or ctx["state"].get("taskBranch")
+        if not (project and coordinator and task):
+            return
+        event = {
+            "v": 1,
+            "event_id": event_id,
+            "kind": "test",
+            "stage": _stage_num(ctx["state"].get("stage", "")),
+            "outcome": outcome,
+        }
+        if scope in ("focused", "task-full", "repo-wide"):
+            event["scope"] = scope
+        if isinstance(duration_ms, int) and duration_ms >= 0:
+            event["duration_ms"] = min(duration_ms, 86_400_000)
+        if failure_cause in test_gate.FAILURE_CAUSES:
+            event["failure_cause"] = failure_cause
+        record_quality(project=project, coordinator=coordinator, task=task, event=event)
+    except Exception:
+        pass
+
+
+def _safe_event_id(prefix, *parts):
+    h = hashlib.sha256(":".join(str(p) for p in parts).encode("utf-8", errors="replace")).hexdigest()[:24]
+    return f"tg:{prefix}:{h}"
+
+
+def _command_from_args(args):
+    if getattr(args, "command", None):
+        return args.command, None
+    rest = list(getattr(args, "cmd", []) or [])
+    if rest and rest[0] == "--":
+        rest = rest[1:]
+    if not rest:
+        raise ValueError("provide --command <str> or -- <cmd...>")
+    return " ".join(shlex.quote(x) for x in rest), rest
+
+
+def cmd_hook(args):
+    raw = sys.stdin.read()
+    try:
+        parsed = test_gate.parse_hook_stdin(raw, harness=args.harness)
+    except Exception:
+        rc, out, err = test_gate.format_hook_response(args.harness if args.harness != "auto" else "claude", True)
+        if out:
+            print(out)
+        if err:
+            sys.stderr.write(err)
+        return rc
+
+    harness = parsed["harness"]
+    command = parsed["command"]
+    cwd = parsed["cwd"]
+    if not command:
+        rc, out, err = test_gate.format_hook_response(harness, True)
+        if out:
+            print(out)
+        return rc
+
+    result = test_gate.evaluate_command(command, cwd)
+    # Require raw task-full/repo-wide commands even in final-gate to execute via `t3-test-gate.py run`
+    # so lease consumption, drift verification, same-SHA dedup, and mandatory failure diagnosis are enforced!
+    if result["allowed"] and result.get("code") == "ALLOWED_FINAL_GATE":
+        script_abs = str(Path(__file__).resolve())
+        result = dict(
+            result,
+            allowed=False,
+            code="FINAL_GATE_REQUIRES_MANAGED_RUN",
+            reason=(
+                f"Final-gate {result['tier']} test run MUST execute through managed wrapper "
+                "so clean-tree binding, lease consumption, same-SHA dedup, and failure diagnosis are enforced."
+            ),
+            hint=f'python3 -B "{script_abs}" run -- {command}',
+        )
+
+    if result["allowed"]:
+        rc, out, err = test_gate.format_hook_response(harness, True)
+        if out:
+            print(out)
+        return rc
+
+    ctx = result.get("context")
+    if ctx:
+        test_gate.record_blocked_best_effort(ctx)
+        _emit_quality(
+            ctx,
+            event_id=_safe_event_id("blk", result.get("head", ""), result["code"], time.time_ns()),
+            outcome="blocked",
+            scope=result["tier"] if result["tier"] in ("focused", "task-full", "repo-wide") else None,
+        )
+
+    msg = test_gate.format_block_message(result)
+    rc, out, err = test_gate.format_hook_response(harness, False, msg)
+    if out:
+        print(out)
+    if err:
+        sys.stderr.write(err)
+    return rc
+
+
+def cmd_check(args):
+    cmd_str, _ = _command_from_args(args)
+    result = test_gate.evaluate_command(cmd_str, args.cwd)
+    public = {k: v for k, v in result.items() if k != "context"}
+    if not result["allowed"]:
+        ctx = result.get("context")
+        if ctx and not args.dry_run:
+            test_gate.record_blocked_best_effort(ctx)
+            _emit_quality(
+                ctx,
+                event_id=_safe_event_id("chk", result.get("head", ""), result["code"], time.time_ns()),
+                outcome="blocked",
+                scope=result["tier"] if result["tier"] in ("focused", "task-full", "repo-wide") else None,
+            )
+        if args.json:
+            print(encode(public))
+        else:
+            sys.stderr.write(test_gate.format_block_message(result) + "\n")
+        return BLOCK_EXIT_CODE
+    if args.json:
+        print(encode(public))
+    return 0
+
+
+def cmd_run(args):
+    cmd_str, argv = _command_from_args(args)
+    result = test_gate.evaluate_command(cmd_str, args.cwd)
+    if not result["allowed"]:
+        ctx = result.get("context")
+        if ctx:
+            test_gate.record_blocked_best_effort(ctx)
+            _emit_quality(
+                ctx,
+                event_id=_safe_event_id("runblk", result.get("head", ""), result["code"], time.time_ns()),
+                outcome="blocked",
+                scope=result["tier"] if result["tier"] in ("focused", "task-full", "repo-wide") else None,
+            )
+        sys.stderr.write(test_gate.format_block_message(result) + "\n")
+        return BLOCK_EXIT_CODE
+
+    tier = result.get("tier")
+    ctx = result.get("context")
+    gov_wts = result.get("governedWorktrees") or []
+    in_final_gate = bool(
+        result.get("governed")
+        and ctx
+        and ctx["role"] == "host"
+        and test_gate._lease_valid(ctx["state"]["testGate"], ctx["info"]["head"])[0]
+    )
+    if args.final_check and result.get("governed") and not in_final_gate:
+        sys.stderr.write(
+            "[T3_TEST_GATE_BLOCKED] code=FINAL_CHECK_REQUIRES_ACTIVE_LEASE "
+            "Reason: --final-check requires an active host final-gate lease on current HEAD; will not fall back to unmanaged execution.\n"
+        )
+        return BLOCK_EXIT_CODE
+
+    # Every command executed via `t3-test-gate.py run` during an active final-gate lease
+    # (including task-full, repo-wide, focused, build, lint) is managed with shell=False for exact exit status & drift checks!
+    managed_final = in_final_gate
+    target_wt = str(ctx["info"]["worktreeRoot"]) if (result.get("governed") and ctx) else args.cwd
+    suite_key = result.get("suiteKey") or test_gate.command_hash(cmd_str)
+    final_spec = None
+
+    if managed_final:
+        if len(gov_wts) > 1:
+            sys.stderr.write(
+                "[T3_TEST_GATE_BLOCKED] code=MULTI_WORKTREE_FINAL_RUN_FORBIDDEN "
+                "Reason: A final-gate run must target a single governed worktree per invocation.\n"
+            )
+            return BLOCK_EXIT_CODE
+        try:
+            final_spec = test_gate.parse_final_gate_invocation(cmd_str, argv, args.cwd)
+        except ValueError as exc:
+            sys.stderr.write(f"[T3_TEST_GATE_BLOCKED] {exc}\n")
+            return BLOCK_EXIT_CODE
+        suite_key = test_gate.suite_identity_hash(
+            final_spec["cwd"], target_wt, final_spec["argv"], env_overrides=final_spec["env_overrides"]
+        )
+
+    run_id = None
+    if managed_final:
+        try:
+            claim = test_gate.claim_active_run(
+                target_wt,
+                command=cmd_str,
+                tier=tier,
+                suite_key=suite_key,
+                pid=os.getpid(),
+            )
+            run_id = claim["runId"]
+        except ValueError as exc:
+            sys.stderr.write(f"[T3_TEST_GATE_BLOCKED] {exc}\n")
+            return BLOCK_EXIT_CODE
+
+    started = time.monotonic()
+    exec_rc = 127
+    try:
+        if managed_final and final_spec is not None:
+            run_env = dict(os.environ)
+            run_env.update(final_spec["exec_env"])
+            proc = subprocess.Popen(
+                final_spec["exec_argv"],
+                cwd=final_spec["exec_cwd"],
+                env=run_env,
+                shell=False,
+                start_new_session=True,
+            )
+            child_pgid = proc.pid
+            test_gate.update_active_run_pgid(target_wt, run_id=run_id, pgid=child_pgid)
+
+            def _forward_signal(signum, _frame):
+                try:
+                    os.killpg(child_pgid, signum)
+                except OSError:
+                    pass
+
+            prev_term = signal.signal(signal.SIGTERM, _forward_signal)
+            prev_int = signal.signal(signal.SIGINT, _forward_signal)
+            try:
+                exec_rc = proc.wait()
+            finally:
+                signal.signal(signal.SIGTERM, prev_term)
+                signal.signal(signal.SIGINT, prev_int)
+        elif argv is not None:
+            proc = subprocess.run(argv, cwd=args.cwd, shell=False)
+            exec_rc = proc.returncode
+        else:
+            proc = subprocess.run(cmd_str, cwd=args.cwd, shell=True)
+            exec_rc = proc.returncode
+    except OSError as exc:
+        sys.stderr.write(f"t3-test-gate: failed to execute command: {exc}\n")
+        exec_rc = 127
+    duration_ms = max(0, int((time.monotonic() - started) * 1000))
+
+    if managed_final and run_id is not None:
+        settled = test_gate.settle_active_run(
+            target_wt,
+            run_id=run_id,
+            command=cmd_str,
+            tier=tier,
+            suite_key=suite_key,
+            exit_code=exec_rc,
+            duration_ms=duration_ms,
+            final_check=bool(args.final_check),
+        )
+        if exec_rc != 0:
+            obs_tier = tier if tier in ("task-full", "repo-wide") else "task-full"
+            _emit_quality(
+                ctx,
+                event_id=_safe_event_id("fail", result["head"], obs_tier, run_id),
+                outcome="failed",
+                scope=obs_tier,
+                duration_ms=duration_ms,
+            )
+            sys.stderr.write(
+                f"\n[T3_TEST_GATE_FINAL_FAILURE] Unexpected {obs_tier} failure on HEAD {result['head'][:12]} "
+                f"(exit={exec_rc}, duration={duration_ms}ms).\n"
+                "Because prior focused tests passed, final-gate lease has been revoked and root-cause diagnosis is REQUIRED.\n"
+                "Record cause before re-unlocking or delivering:\n"
+                f"  python3 -B \"{Path(__file__).resolve()}\" record-failure-cause "
+                "--category focused-scope-gap|cross-module-regression|red-spec-mismatch|flaky-or-env|stale-fixture-or-state "
+                "--summary \"<why focused tests missed this>\" --prevention \"<how to prevent>\"\n"
+            )
+            return exec_rc
+        if settled.get("drifted"):
+            sys.stderr.write(f"\n[T3_TEST_GATE_DRIFT] {settled['reason']}\n")
+            return BLOCK_EXIT_CODE
+        if tier in ("task-full", "repo-wide"):
+            _emit_quality(
+                ctx,
+                event_id=_safe_event_id("pass", result["head"], tier, suite_key),
+                outcome="ran",
+                scope=tier,
+                duration_ms=duration_ms,
+            )
+    elif result.get("governed") and ctx and tier == "focused":
+        _emit_quality(
+            ctx,
+            event_id=_safe_event_id("foc", result["head"], suite_key, time.time_ns()),
+            outcome="ran" if exec_rc == 0 else "failed",
+            scope="focused",
+            duration_ms=duration_ms,
+        )
+    return exec_rc
+
+
+def cmd_status(args):
+    ctx = test_gate.discover_context(args.cwd)
+    if ctx is None:
+        print(encode({"governed": False}))
+        return 0
+    tg = ctx["state"]["testGate"]
+    head = ctx["info"]["head"]
+    lease_ok, lease = test_gate._lease_valid(tg, head)
+    out = {
+        "governed": True,
+        "role": ctx["role"],
+        "stage": ctx["state"]["stage"],
+        "head": head,
+        "revision": tg.get("revision", 0),
+        "effectiveScope": "focused-only" if ctx["role"] == "child-delegate" else ("final-gate" if lease_ok else "focused-only"),
+        "storedScope": tg["scope"],
+        "leaseActive": lease_ok and ctx["role"] == "host",
+        "lease": lease if lease_ok else None,
+        "activeRun": tg.get("activeRun"),
+        "verifiedFullRuns": tg["verifiedFullRuns"],
+        "pendingFailureDiagnosis": tg["pendingFailureDiagnosis"],
+        "failureHistoryCount": len(tg["failureHistory"]),
+        "blockedCount": tg["blockedCount"],
+        "overrideCount": len(tg["overrides"]),
+        "policy": ctx["policy"],
+        "policySources": ctx["policySources"],
+    }
+    print(encode(out))
+    return 0
+
+
+def cmd_unlock_final(args):
+    res = test_gate.unlock_final(
+        args.cwd,
+        purpose=args.purpose,
+        reason=args.reason,
+        allow_repo_wide=args.allow_repo_wide,
+        max_runs=args.max_runs,
+        ttl_seconds=args.ttl,
+        cr_base=args.base,
+    )
+    print(encode(res))
+    return 0
+
+
+def cmd_grant_override(args):
+    ctx = test_gate.discover_context(args.cwd)
+    res = test_gate.grant_override(
+        args.cwd,
+        reason=args.reason,
+        allow_repo_wide=args.allow_repo_wide,
+        allow_planning_baseline=args.allow_planning_baseline,
+        runs=args.runs,
+        ttl_seconds=args.ttl,
+    )
+    if ctx:
+        _emit_quality(
+            ctx,
+            event_id=_safe_event_id("ovr", res["head"], time.time_ns()),
+            outcome="override",
+            scope="repo-wide" if args.allow_repo_wide else "task-full",
+        )
+    print(encode(res))
+    return 0
+
+
+def cmd_abort_run(args):
+    res = test_gate.abort_active_run(args.cwd, run_id=args.run_id, kill_alive=args.kill)
+    print(encode(res))
+    return 0
+
+
+def cmd_record_full_failure(args):
+    ctx = test_gate.discover_context(args.cwd)
+    res = test_gate.record_full_failure(
+        args.cwd,
+        command=args.command,
+        tier=args.tier,
+        exit_code=args.exit_code,
+        duration_ms=args.duration_ms,
+    )
+    if ctx:
+        _emit_quality(
+            ctx,
+            event_id=_safe_event_id("fail", res["pendingFailureDiagnosis"]["headSha"], args.tier, time.time_ns()),
+            outcome="failed",
+            scope=args.tier,
+            duration_ms=args.duration_ms,
+        )
+    print(encode(res))
+    return 0
+
+
+def cmd_record_failure_cause(args):
+    ctx = test_gate.discover_context(args.cwd)
+    res = test_gate.record_failure_cause(
+        args.cwd,
+        category=args.category,
+        summary=args.summary,
+        prevention_hint=args.prevention,
+    )
+    if ctx:
+        _emit_quality(
+            ctx,
+            event_id=_safe_event_id("diag", res["record"]["headSha"], args.category, time.time_ns()),
+            outcome="diagnosed",
+            scope=res["record"]["tier"],
+            failure_cause=args.category,
+        )
+    print(encode(res))
+    return 0
+
+
+def cmd_mark_delegate(args):
+    path = test_gate.record_dispatch_marker(args.cwd, args.role, args.client_request_id)
+    print(encode({"marked": bool(path), "path": str(path) if path else ""}))
+    return 0
+
+
+def cmd_install_hooks(args):
+    harnesses = []
+    if args.all:
+        harnesses = ["claude", "antigravity", "codex"]
+    else:
+        if args.claude:
+            harnesses.append("claude")
+        if args.antigravity:
+            harnesses.append("antigravity")
+        if args.codex:
+            harnesses.append("codex")
+    if not harnesses:
+        harnesses = ["claude", "antigravity", "codex"]
+    mode = "check" if args.check else ("uninstall" if args.uninstall else "install")
+    res = test_gate.manage_hooks(
+        harnesses=harnesses,
+        mode=mode,
+        project_root=args.project,
+        home_dir=args.home,
+        script_path=Path(__file__).resolve(),
+    )
+    print(encode(res))
+    return 0 if res["ok"] else 1
+
+
+def build_parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest="op", required=True)
+
+    c = sub.add_parser("hook", help="PreToolUse hook handler (reads JSON on stdin)")
+    c.add_argument("--harness", choices=("auto", "claude", "antigravity", "codex"), default="auto")
+
+    c = sub.add_parser("check", help="Check whether a command is allowed in the current worktree")
+    c.add_argument("--cwd", default=os.getcwd())
+    c.add_argument("--command", help="shell command string")
+    c.add_argument("--json", action="store_true")
+    c.add_argument("--dry-run", action="store_true")
+    c.add_argument("cmd", nargs=argparse.REMAINDER)
+
+    c = sub.add_parser("run", help="Managed test execution wrapper with hard gate & auto-recording")
+    c.add_argument("--cwd", default=os.getcwd())
+    c.add_argument("--command", help="shell command string")
+    c.add_argument("--final-check", action="store_true", help="Require active final-gate lease (never fall back to unmanaged execution)")
+    c.add_argument("cmd", nargs=argparse.REMAINDER)
+
+    c = sub.add_parser("status", help="Show current governing test-gate status")
+    c.add_argument("--cwd", default=os.getcwd())
+
+    c = sub.add_parser("unlock-final", help="Unlock final-gate lease for current clean HEAD")
+    c.add_argument("--cwd", default=os.getcwd())
+    c.add_argument("--purpose", choices=("stage3-final", "stage2-final", "direct-final", "standard-final"), required=True)
+    c.add_argument("--reason", required=True)
+    c.add_argument("--allow-repo-wide", action="store_true")
+    c.add_argument("--max-runs", type=int, default=4)
+    c.add_argument("--ttl", type=int, default=0)
+    c.add_argument("--base", help="CR base ref override when verifying stage3-final")
+
+    c = sub.add_parser("grant-override", help="Explicit audited override lease for current HEAD")
+    c.add_argument("--cwd", default=os.getcwd())
+    c.add_argument("--reason", required=True)
+    c.add_argument("--allow-repo-wide", action="store_true")
+    c.add_argument("--allow-planning-baseline", action="store_true")
+    c.add_argument("--runs", type=int, default=1)
+    c.add_argument("--ttl", type=int, default=1800)
+
+    c = sub.add_parser("abort-run", help="Clear a dead activeRun (or kill+wait with --kill) and revoke lease")
+    c.add_argument("--cwd", default=os.getcwd())
+    c.add_argument("--run-id", help="Optional expected runId")
+    c.add_argument("--kill", action="store_true", help="Terminate live activeRun process before clearing")
+
+    c = sub.add_parser("record-full-failure", help="Record an unexpected final-gate failure requiring root-cause diagnosis")
+    c.add_argument("--cwd", default=os.getcwd())
+    c.add_argument("--command", required=True)
+    c.add_argument("--tier", choices=("task-full", "repo-wide"), required=True)
+    c.add_argument("--exit-code", type=int, default=1)
+    c.add_argument("--duration-ms", type=int, default=0)
+
+    c = sub.add_parser("record-failure-cause", help="Diagnose and clear a pending final-gate failure")
+    c.add_argument("--cwd", default=os.getcwd())
+    c.add_argument("--category", choices=test_gate.FAILURE_CAUSES, required=True)
+    c.add_argument("--summary", required=True)
+    c.add_argument("--prevention", required=True)
+
+    c = sub.add_parser("mark-delegate", help="Write short-lived dispatch marker for immediate worktree delegate inheritance")
+    c.add_argument("--cwd", default=os.getcwd())
+    c.add_argument("--role", required=True)
+    c.add_argument("--client-request-id", default="")
+
+    c = sub.add_parser("install-hooks", help="Install, check, or uninstall PreToolUse test-gate hooks")
+    c.add_argument("--claude", action="store_true")
+    c.add_argument("--antigravity", action="store_true")
+    c.add_argument("--codex", action="store_true")
+    c.add_argument("--all", action="store_true")
+    c.add_argument("--project", help="Install into project-local configs instead of user home")
+    c.add_argument("--home", help="Override home directory (primarily for testing)")
+    group = c.add_mutually_exclusive_group()
+    group.add_argument("--check", action="store_true")
+    group.add_argument("--uninstall", action="store_true")
+    return p
+
+
+DISPATCH = {
+    "hook": cmd_hook,
+    "check": cmd_check,
+    "run": cmd_run,
+    "status": cmd_status,
+    "unlock-final": cmd_unlock_final,
+    "grant-override": cmd_grant_override,
+    "abort-run": cmd_abort_run,
+    "record-full-failure": cmd_record_full_failure,
+    "record-failure-cause": cmd_record_failure_cause,
+    "mark-delegate": cmd_mark_delegate,
+    "install-hooks": cmd_install_hooks,
+}
+
+
+if __name__ == "__main__":
+    try:
+        parsed_args = build_parser().parse_args()
+        sys.exit(DISPATCH[parsed_args.op](parsed_args))
+    except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
+        reason = str(exc) if type(exc) is ValueError else type(exc).__name__
+        sys.exit("t3-test-gate: " + reason)

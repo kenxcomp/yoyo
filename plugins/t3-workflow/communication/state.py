@@ -37,7 +37,7 @@ def workflow(root, *args):
 
 
 def fingerprint(state):
-    return digest({k: v for k, v in state.items() if k != "updatedAt"})
+    return digest({k: v for k, v in state.items() if k not in ("updatedAt", "testGate")})
 
 
 def plan_guard(root, current):
@@ -157,6 +157,40 @@ def verify_success(record, event):
     check_checkout(root, record, head)
     check_owner(root, record, state)
     require(record["authorized"], "implementation not authorized")
+    tg = state.get("testGate") or {}
+    require(tg.get("activeRun") is None, "final-gate test run still in progress")
+    require(tg.get("pendingFailureDiagnosis") is None,
+            "unresolved final test failure diagnosis required")
+    has_code_defect = any(
+        f.get("headSha") == head and f.get("causeCategory") in
+        ("focused-scope-gap", "cross-module-regression", "red-spec-mismatch")
+        for f in (tg.get("failureHistory") or [])
+    )
+    require(not has_code_defect,
+            "diagnosed final test code defect on current HEAD requires a new commit")
+    if final:
+        head_failures = [f for f in (tg.get("failureHistory") or []) if f.get("headSha") == head]
+        if head_failures:
+            fail_by_suite = {}
+            for f in head_failures:
+                ch = f.get("commandHash") or ""
+                ts = f.get("diagnosedAt") or f.get("failedAt") or ""
+                if ts >= fail_by_suite.get(ch, ""):
+                    fail_by_suite[ch] = ts
+            pass_by_suite = {}
+            for r in (tg.get("verifiedFullRuns") or []):
+                if r.get("headSha") != head:
+                    continue
+                ch = r.get("commandHash") or ""
+                ts = r.get("recordedAt") or ""
+                if ts >= pass_by_suite.get(ch, ""):
+                    pass_by_suite[ch] = ts
+            for ch, fail_ts in fail_by_suite.items():
+                pass_ts = pass_by_suite.get(ch, "")
+                require(
+                    bool(pass_ts) and pass_ts >= fail_ts,
+                    "failed final-gate suite on current HEAD has not been re-verified after diagnosis",
+                )
     if record.get("recoveryTest") and stage >= 2:
         require(any(s.startswith("recovery:") and s[9:].strip() for s in
                     state["planCalibration"]["verifiedTests"]), "missing recovery verification")
@@ -200,7 +234,8 @@ def project(state, role):
                 "contract not ready")
         brief = dict(contractSha=sha, goal=meta["taskTitle"])
         if role == "red":
-            brief.update(testCommand=meta["testCommand"], expectedTestIds=meta["expectedTestIds"])
+            brief.update(testCommand=meta["testCommand"], expectedTestIds=meta["expectedTestIds"],
+                         testScope="focused-only")
         return brief
     require(role in ("stage2", "stage3"), "unknown projection")
     keys = ["taskTitle", "targetBranch", "baseRef", "expectedBaseSha", "taskDir", "planDocRef",
@@ -210,6 +245,7 @@ def project(state, role):
     data = {key: meta[key] for key in keys if meta[key] != ""}
     data["buildOutputs"] = [b["path"] for b in state["ownership"]["buildOutputs"]
                             if b["disposition"] != "cleaned"]
+    data["testScope"] = (state.get("testGate") or {}).get("scope", "focused-only")
     if role == "stage3":
         data["crFocusNotes"] = state["planCalibration"]["crFocusNotes"]
     else:

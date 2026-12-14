@@ -7,12 +7,21 @@ def index(head, state):
     cal = state["planCalibration"]
     cr = state["crState"]
     meta = state["taskMeta"]
+    tg = state.get("testGate") or {}
     result = dict(head=head, stage=state["stage"], plan=meta["taskDir"] or meta["planDocRef"],
                   planCommit=meta["planCommitSha"], required=meta["completionEvidence"],
                   calibration=cal["status"], recordedTests=cal["verifiedTests"],
                   expectedIds=cal["expectedTestIds"] or meta["expectedTestIds"],
                   redToGreen=cal["redToGreenEvidence"], delivery=cr,
-                  retained={k: len(v) for k, v in state["ownership"].items()})
+                  retained={k: len(v) for k, v in state["ownership"].items()},
+                  testGate=dict(
+                      scope=tg.get("scope", "focused-only"),
+                      verifiedFullRuns=tg.get("verifiedFullRuns", []),
+                      pendingFailureDiagnosis=tg.get("pendingFailureDiagnosis"),
+                      failureHistory=tg.get("failureHistory", []),
+                      blockedCount=tg.get("blockedCount", 0),
+                      overrideCount=len(tg.get("overrides", [])),
+                  ))
     for name, sha in (("calibrationHead", cal["implementedSha"]),
                       ("reviewHead", cr["lastReviewedHead"]), ("verificationHead", cr["verifiedSha"])):
         result[name] = "unrecorded" if not sha else ("current" if sha == head else "stale")

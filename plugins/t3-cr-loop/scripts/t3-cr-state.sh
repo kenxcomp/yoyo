@@ -4113,11 +4113,12 @@ cmd_tree_clean() {
 }
 
 cmd_verify_final_gate() {
-  base_arg=""; exp_head=""; ign_arg=""
+  base_arg=""; exp_head=""; ign_arg=""; req_ver=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --base) [ $# -ge 2 ] || die "verify-final-gate: --base requires a value"; base_arg="$2"; shift 2 ;;
       --head) [ $# -ge 2 ] || die "verify-final-gate: --head requires a value"; exp_head="$2"; shift 2 ;;
+      --require-verified) req_ver=1; shift ;;
       --ignore-project-config) ign_arg=1; shift ;;
       --use-project-config) ign_arg=0; shift ;;
       *) die "verify-final-gate: unknown arg $1" ;;
@@ -4181,6 +4182,75 @@ cmd_verify_final_gate() {
     printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=1\nDIFF_CHECK=failed\nREASON=git diff --check failed on reviewed range %s...%s\n' "$head" "$base_sha" "$base_sha" "$head"
     printf '%s\n' "$dc_out" | head -n 40 | sed 's/^/DIFF_CHECK| /'
     exit 1
+  fi
+
+  # 5. If a worktree-private t3-workflow-state.json exists, fail closed when a prior final-gate test failure lacks root-cause diagnosis or diagnosed a code defect on current HEAD.
+  wf_gdir=$(git rev-parse --git-dir 2>/dev/null || true)
+  case "$wf_gdir" in /*) ;; '') ;; *) wf_gdir="$(pwd -P)/$wf_gdir" ;; esac
+  wf_state_file=""
+  [ -n "$wf_gdir" ] && [ -f "$wf_gdir/t3-workflow-state.json" ] && [ ! -L "$wf_gdir/t3-workflow-state.json" ] && wf_state_file="$wf_gdir/t3-workflow-state.json"
+  if [ -n "$wf_state_file" ]; then
+    wf_tg_block=$(perl -MJSON::PP -e '
+      open(my $fh, "<:raw", $ARGV[0]) or exit 0;
+      local $/; my $raw = <$fh>; close $fh;
+      my $j = eval { JSON::PP->new->utf8->decode($raw) };
+      exit 0 unless ref($j) eq "HASH" && ref($j->{testGate}) eq "HASH";
+      my $tg = $j->{testGate};
+      if (defined $tg->{activeRun}) { print "ACTIVE_RUN\n"; exit 0; }
+      if (defined $tg->{pendingFailureDiagnosis}) { print "PENDING\n"; exit 0; }
+      my $fh_list = ref($tg->{failureHistory}) eq "ARRAY" ? $tg->{failureHistory} : [];
+      my %fail_by_suite;
+      for my $item (@$fh_list) {
+        next unless ref($item) eq "HASH" && ($item->{headSha} // "") eq $ARGV[1];
+        my $cat = $item->{causeCategory} // "";
+        if ($cat eq "focused-scope-gap" || $cat eq "cross-module-regression" || $cat eq "red-spec-mismatch") {
+          print "CODE_DEFECT:$cat\n";
+          exit 0;
+        }
+        my $ch = $item->{commandHash} // "";
+        my $ts = $item->{diagnosedAt} // $item->{failedAt} // "";
+        $fail_by_suite{$ch} = $ts if !exists($fail_by_suite{$ch}) || $ts gt $fail_by_suite{$ch};
+      }
+      if ($ARGV[2] eq "1") {
+        my $vr = ref($tg->{verifiedFullRuns}) eq "ARRAY" ? $tg->{verifiedFullRuns} : [];
+        my %pass_by_suite;
+        my $pass_cnt = 0;
+        for my $r (@$vr) {
+          next unless ref($r) eq "HASH" && ($r->{headSha} // "") eq $ARGV[1];
+          $pass_cnt++;
+          my $ch = $r->{commandHash} // "";
+          my $ts = $r->{recordedAt} // "";
+          $pass_by_suite{$ch} = $ts if !exists($pass_by_suite{$ch}) || $ts gt $pass_by_suite{$ch};
+        }
+        if ($pass_cnt == 0) {
+          print "MISSING_VERIFIED_RUN\n";
+          exit 0;
+        }
+        for my $ch (keys %fail_by_suite) {
+          my $pts = $pass_by_suite{$ch} // "";
+          if (!length($pts) || $pts lt $fail_by_suite{$ch}) {
+            print "UNREVERIFIED_AFTER_FAILURE\n";
+            exit 0;
+          }
+        }
+      }
+    ' -- "$wf_state_file" "$head" "$req_ver" 2>/dev/null || true)
+    if [ "$wf_tg_block" = "ACTIVE_RUN" ]; then
+      printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=1\nREASON=final-gate test run still in progress (activeRun)\n' "$head" "$base_sha"
+      exit 1
+    elif [ "$wf_tg_block" = "PENDING" ]; then
+      printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=1\nREASON=unresolved final test failure diagnosis required (run t3-test-gate.py record-failure-cause)\n' "$head" "$base_sha"
+      exit 1
+    elif [ "$wf_tg_block" = "MISSING_VERIFIED_RUN" ]; then
+      printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=1\nREASON=no verified final-gate run recorded for current HEAD\n' "$head" "$base_sha"
+      exit 1
+    elif [ "$wf_tg_block" = "UNREVERIFIED_AFTER_FAILURE" ]; then
+      printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=1\nREASON=final-gate failure on current HEAD has not been re-verified after diagnosis\n' "$head" "$base_sha"
+      exit 1
+    elif [ -n "$wf_tg_block" ]; then
+      printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=1\nREASON=diagnosed final test code defect on current HEAD (%s) requires a new commit\n' "$head" "$base_sha" "$wf_tg_block"
+      exit 1
+    fi
   fi
 
   printf 'FINAL_GATE_OK=1\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nDIFF_CHECK=clean\nCONVERGENCE_RECORDED=1\nPOST_REBASE_CONFIRMED=%s\n' \

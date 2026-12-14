@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Yoyo tiered test-gate policy v1",
+  "description": "Project-level (.t3-test-policy.json) or user-level (~/.config/t3-workflow/test-policy.json) configuration for hard-enforced tiered testing.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["v"],
+  "properties": {
+    "v": { "type": "integer", "const": 1 },
+    "maxFocusedTargets": { "type": "integer", "minimum": 1, "maximum": 50 },
+    "allowRepoWideInFinalGate": { "type": "boolean" },
+    "allowWholeTargetInFocused": { "type": "boolean" },
+    "strictUnknownScripts": { "type": "boolean" },
+    "focusedPatterns": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+    },
+    "taskFullPatterns": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+    },
+    "repoWidePatterns": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+    },
+    "allowCommands": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+    },
+    "customRunners": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "commandPattern"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "commandPattern": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "focusFlags": {
+            "type": "array",
+            "maxItems": 32,
+            "items": { "type": "string", "minLength": 1, "maxLength": 128 }
+          },
+          "taskFullFlags": {
+            "type": "array",
+            "maxItems": 32,
+            "items": { "type": "string", "minLength": 1, "maxLength": 128 }
+          },
+          "repoWideFlags": {
+            "type": "array",
+            "maxItems": 32,
+            "items": { "type": "string", "minLength": 1, "maxLength": 128 }
+          },
+          "defaultWithoutFocus": {
+            "type": "string",
+            "enum": ["focused", "task-full", "repo-wide"]
+          }
+        }
+      }
+    }
+  }
+}

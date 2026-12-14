@@ -34,9 +34,32 @@ def main():
     source.add_argument("--file", type=Path, help="JSONL of actual and assessment objects")
     c.add_argument("--days", type=int, default=30)
     c = cmds.add_parser("validate")
-    c.add_argument("kind", choices=("risk", "strategy", "disposition"))
+    c.add_argument("kind", choices=("risk", "strategy", "disposition", "test-policy"))
     c.add_argument("file", type=Path)
+    c = cmds.add_parser("test-gate")
+    c.add_argument("--repo", type=Path, default=Path.cwd())
     args = cli.parse_args()
+    if args.op == "test-gate":
+        from policy import test_gate
+        repo = args.repo.expanduser().resolve()
+        ctx = test_gate.discover_context(repo)
+        if ctx is not None:
+            tg = ctx["state"]["testGate"]
+            lease_ok, lease = test_gate._lease_valid(tg, ctx["info"]["head"])
+            return {
+                "governed": True,
+                "role": ctx["role"],
+                "stage": ctx["state"]["stage"],
+                "head": ctx["info"]["head"],
+                "effectiveScope": "focused-only" if ctx["role"] == "child-delegate" else ("final-gate" if lease_ok else "focused-only"),
+                "lease": lease if lease_ok else None,
+                "pendingFailureDiagnosis": tg["pendingFailureDiagnosis"],
+                "policy": ctx["policy"],
+                "policySources": ctx["policySources"],
+            }
+        pid = project_key(repo) if (repo / ".git").exists() else None
+        policy, sources = test_gate.load_policy(repo, pid)
+        return {"governed": False, "policy": policy, "policySources": sources}
     if args.op == "validate":
         data = decode(args.file.read_bytes())
         if args.kind == "disposition":
@@ -44,6 +67,9 @@ def main():
             validate_disposition(data)
         elif args.kind == "strategy":
             validate_strategy(data)
+        elif args.kind == "test-policy":
+            from policy.test_gate import validate_policy
+            validate_policy(data)
         else:
             validate(args.kind, data)
         return {"valid": True}

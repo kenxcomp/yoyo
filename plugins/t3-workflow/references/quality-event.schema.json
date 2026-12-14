@@ -49,7 +49,10 @@
         "event_id":{"$ref":"#/$defs/id"},
         "stage":{"$ref":"#/$defs/stage"},
         "kind":{"type":"string","enum":["test"]},
-        "outcome":{"type":"string","enum":["ran","reused","skipped","failed"]}
+        "outcome":{"type":"string","enum":["ran","reused","skipped","failed","blocked","override","diagnosed"]},
+        "scope":{"type":"string","enum":["focused","task-full","repo-wide"]},
+        "duration_ms":{"type":"integer","minimum":0,"maximum":86400000},
+        "failure_cause":{"type":"string","enum":["focused-scope-gap","cross-module-regression","red-spec-mismatch","flaky-or-env","stale-fixture-or-state"]}
       }
     },
     {
