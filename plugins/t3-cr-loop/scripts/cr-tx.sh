@@ -86,6 +86,9 @@ recover_pending_tx() {
   fi
 
   _tx_replace_file "$tx_dir/ledger.full" "$LEDGER" "ledger"
+  if [ -f "$tx_dir/scope-whitelist.full" ]; then
+    _tx_replace_file "$tx_dir/scope-whitelist.full" "$STATE_DIR/scope-whitelist.md" "scope-whitelist"
+  fi
   _tx_replace_file "$tx_dir/state.full" "$STATE" "state"
 
   if [ "$tx_kind" = "finish" ]; then

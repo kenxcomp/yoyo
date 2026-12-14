@@ -2,7 +2,7 @@
 
 Authoritative hot-path review loop shared by `t3-cr-loop`, `t3-cr-loop-merge`, and `t3-cr-loop-pr`. Each skill owns only Step 1 (preflight), mode-specific Step 8 actions, and command-specific report lines.
 
-> **On-demand cold-path reference**: read `<PLUGIN_ROOT>/references/edge-cases.md` **ONLY** when triggered by: first-run onboarding (`CONFIGURED=0` / `reconfigure` / `NEEDS_PROVIDER_AUTH=1`), review reference or report failures, async crash/retry/partial failure (`3c`), multi-model council merge (`3d`), rule edits (`4h` `needs-human`), low-ROI P2 known-risk gate (`4r` `RISK_ACCEPTABLE=1`), circuit-breaker stop (`4c` `STOP_REQUIRED=1` / `PURPOSE=stop`), UX interaction edits (`5a`), or non-converged handoff (`9a`).
+> **On-demand cold-path reference**: read `<PLUGIN_ROOT>/references/edge-cases.md` **ONLY** when triggered by: first-run onboarding (`CONFIGURED=0` / `reconfigure` / `NEEDS_PROVIDER_AUTH=1`), review reference or report failures, async crash/retry/partial failure (`3c`), multi-model council merge (`3d`), rule edits (`4h` `needs-human`), any-round user scope/severity dispute (`4d`), low-ROI P2 known-risk gate (`4r` `RISK_ACCEPTABLE=1`), circuit-breaker stop (`4c` `STOP_REQUIRED=1` / `PURPOSE=stop`), UX interaction edits (`5a`), or non-converged handoff (`9a`).
 
 For a bound Yoyo workflow with local metrics enabled, the host records [quality events](../../t3-workflow/references/observability.md#quality-events) after adjudication. Match each original reporter to the predeclared council order (slot1, slot2, …), keep a common cause ID for duplicates and distinguish false positives and decisions. Include actual reruns, skips and rework. Do not infer unobserved attribution. Skip this integration for standalone reviews. Observation failures cannot change a review gate.
 
@@ -52,9 +52,9 @@ Precedence per role: invocation > panel task/thread/project > `<repo-root>/.t3-c
 ## Step 2 — State Setup
 
 ```bash
-bash "$T3_STATE" init [--tier high-risk|ui-light] [--ignore-project-config]
+bash "$T3_STATE" init [--tier high-risk|standard|ui-light] [--scope-brief "<scope/non-goals/threat-model>" | --scope-brief-file <path>] [--ignore-project-config]
 ```
-Knobs: `CR_LOOP_TIER=high-risk|ui-light` (`high-risk`: `ROUND_CAP=3, MAX_ROUNDS=8`, 4r≥4; `ui-light`: `2, 4`, 4r≥2), `CR_LOOP_MAX_STEP_BACKS=1`, `CR_LOOP_MAX_CLASS_REOPENS=2`, `CR_LOOP_SKIP_P3=1`, `CR_LOOP_REQUIRE_REBASED=1`, `CR_PR_AUTO_REBASE=1`. If `ACTIVE_ROUND=` is printed, resume it in Step 3c first.
+Knobs: `CR_LOOP_TIER=high-risk|standard|ui-light` (`high-risk`: `ROUND_CAP=3, MAX_ROUNDS=8`, 4r≥4; `standard`: `2, 6`, 4r≥2; `ui-light`: `2, 4`, 4r≥2), `CR_LOOP_MAX_STEP_BACKS=1`, `CR_LOOP_MAX_CLASS_REOPENS=2`, `CR_LOOP_SKIP_P3=1`, `CR_LOOP_REQUIRE_REBASED=1`, `CR_PR_AUTO_REBASE=1`. To update or clear the persisted review boundary later, run `bash "$T3_STATE" set-scope-brief (--text "..." | --file <path> | --clear)` (or pass `--scope-brief`/`--scope-brief-file` to `prepare`). Any non-empty `scope-brief.md` and user-confirmed `scope-whitelist.md` are automatically injected near the top of every round's `prompt.md`. If `ACTIVE_ROUND=` is printed, resume it in Step 3c first.
 
 ---
 
@@ -124,6 +124,9 @@ bash "$T3_STATE" next --base "$BASE"
   - If `CLEAN_STREAK >= 2` and latest `MODE == full`: run `bash "$T3_STATE" mark-converged --base "$BASE"`, set `LAST_REVIEWED_HEAD=$REVIEWED_HEAD` and `REVIEWED_BASE_SHA=$BASE_SHA`, go to **Step 8**.
   - Else commit nothing and return to Step 3 (`next` schedules `confirmation-full`).
 - **4h (`VERDICT=needs-human`)**: read `edge-cases.md` Step 4h.
+- **4d (Any-round Scope/Severity Dispute & Diff-Bloat Guard)**:
+  - If `DIFF_BLOAT_WARNING=1` (branch diff grew `>= 1.5x` and `+200` lines vs Round 1 baseline): pause and check whether fixes are ratcheting into speculative over-defense for out-of-scope concerns before writing more code.
+  - At **any** dirty round (single-reviewer or council, `P0`/`P1`/`P2`), if a blocking finding clearly crosses the branch's stated Scope/Non-Goals/Threat Model or demands disproportionate complexity, read `edge-cases.md` Step 4d and escalate to the **user** for explicit adjudication via `adjudicate-scope` (strictly user-confirmed; agent self-dismissal is forbidden).
 - **4r (`RISK_ACCEPTABLE=1` — mandatory when `RISK_PROMPT_MANDATORY=1` — OR `P1_APPEAL_ELIGIBLE=1` late-round P1 appeal)**: read `edge-cases.md` Step 4r (lead every item with plain Chinese business trigger, worst user-visible impact & trade-off before `Cn`/`file:line`). *(Opt-in `/t3-autonomous-mode` ONLY: when `ACTIVE=1`, do NOT stop on risk — execute the most appropriate recommended option across `4r`/`4c`/`4h`/`5a`/`downgrade-p1`, passing `--autonomous-session <SESSION_ID>` to `accept-risk`/`downgrade-p1`/`ack-rules` and logging all `availableOptions[]` via `t3-autonomous-state.sh record-decision`.)*
 - **4c (`STOP_REQUIRED=1` or `PURPOSE=stop`)**: **CHECK BEFORE ANY CODE EDITS** — stay on reviewed `HEAD` and read `edge-cases.md` Step 4c (lead with plain Chinese business trigger/impact/exit trade-offs before `Cn`/`file:line` & `diagnose`).
 - **4b. Dirty** (`STOP_REQUIRED=0`): follow **4s** if `MODE == step-back`, else **Step 5**.
@@ -175,7 +178,7 @@ Executed **once** on the final converged `LAST_REVIEWED_HEAD` before stopping (`
 For non-converged handoffs, read `edge-cases.md` Step 9a. Before leaving the feature checkout, use `perl "$PLUGIN_ROOT/scripts/t3-cr-report.pl" "$PARENT_THREAD_ID" "${ROUND_DIRS[@]}"` once per owner’s consecutive rounds. Save the index digest with the report. If no round ran, cite the reused evidence or the stop reason. If the optional helper is absent, use the original records. Investigate evidence mismatches via [reference recovery](edge-cases.md#review-references). Cite the index and outcome for routine updates. Expand failures, ambiguity, requests for detail and missing evidence from original records. The report never determines convergence, risk approval or test results. Always cover the following in Step 9.
 - **Rounds & Models**: rounds by purpose/mode + participating/absent models.
 - **Classes**: new, reopened, recurring, codified artifacts, out-of-scope.
-- **Accepted / Known Risks**: 4r-accepted `Cn` classes (trigger, Chinese business impact, reason) or `none`.
+- **Accepted / Known Risks & User Adjudications**: 4r-accepted `Cn` classes and any `4d` user-adjudicated `scope-excluded` / `downgrade-to-risk` / `must-fix` rulings (boundary, trigger, Chinese business impact, reason) or `none`.
 - **Tests (two tiers)**:
   - **Intermediate rounds (focused / module-boundary)**: per-round commands & results (or `none`).
   - **Final converged gate (full scope on `<LAST_REVIEWED_HEAD>`)**: full suites, cross-platform tests/builds, lint, `verify-final-gate` result (or exact-SHA reuse note when `HEAD == START`).

@@ -2125,5 +2125,232 @@ EOF
 )
 expect "section 13 v1.4.4 accept-risk/ack-rules/downgrade-p1 --autonomous-session audit & replay parity" "0" "$?"
 
+# Section 14: Review boundary injection (scope-brief), anti-over-engineering red line & DIFF_BLOAT_WARNING,
+# any-round user-adjudicated dispute gate (adjudicate-scope), and standard review tier
+(
+  export T3_CR_LOOP_CONFIG="$TMP/u14-default.json"
+  R14="$TMP/repo14"
+  mkdir -p "$R14"
+  cd "$R14" || exit 1
+  git init -q -b main .
+  git config user.email test@example.com
+  git config user.name Tester
+  printf 'base_line\n' > app.txt
+  git add app.txt && git commit -qm base
+
+  F14_P0_P2="$TMP/s14-p0-p2.json"
+  F14_P0_ONLY="$TMP/s14-p0-only.json"
+  F14_P2_ONLY="$TMP/s14-p2-only.json"
+  F14_P2_REOPEN="$TMP/s14-p2-reopen.json"
+  F14_CLEAN="$TMP/s14-clean.json"
+  cat > "$F14_P0_P2" <<'JSON'
+{"summary":"out-of-scope P0 and minor P2","verdict":"findings","findings":[{"severity":"P0","reopens":"","title":"Adversarial host shell bypass","location":"app.txt:1","pattern":"untrusted local root shell","still_wrong":"","instances":["app.txt:1"],"fix":"sandbox","prevent":"test"},{"severity":"P2","reopens":"","title":"Minor edge formatting","location":"app.txt:2","pattern":"formatting","still_wrong":"","instances":["app.txt:2"],"fix":"trim","prevent":"test"}],"step_back":[],"out_of_scope":[]}
+JSON
+  cat > "$F14_P0_ONLY" <<'JSON'
+{"summary":"single out-of-scope P0","verdict":"findings","findings":[{"severity":"P0","reopens":"","title":"Speculative local sandbox escape","location":"app.txt:1","pattern":"local shell","still_wrong":"","instances":["app.txt:1"],"fix":"sandbox","prevent":"test"}],"step_back":[],"out_of_scope":[]}
+JSON
+  cat > "$F14_P2_ONLY" <<'JSON'
+{"summary":"single p2","verdict":"findings","findings":[{"severity":"P2","reopens":"","title":"Minor edge","location":"app.txt:2","pattern":"edge","still_wrong":"","instances":["app.txt:2"],"fix":"f","prevent":"t"}],"step_back":[],"out_of_scope":[]}
+JSON
+  cat > "$F14_P2_REOPEN" <<'JSON'
+{"summary":"reopen C1","verdict":"findings","findings":[{"severity":"P2","reopens":"C1","title":"Minor edge","location":"app.txt:2","pattern":"edge","still_wrong":"still open","instances":["app.txt:2"],"fix":"f","prevent":"t"}],"step_back":[],"out_of_scope":[]}
+JSON
+  cat > "$F14_CLEAN" <<'JSON'
+{"summary":"clean","verdict":"clean","findings":[],"step_back":[],"out_of_scope":[]}
+JSON
+
+  run_r14() {
+    _p="$1"; _m="$2"; _f="$3"; _tag="$4"; _s="${5:-}"
+    _po=$(bash "$ST" prepare --purpose "$_p" --mode "$_m" --base main ${_s:+--since "$_s"} --slots s1 --owner "$OWNER") || return 1
+    _rd=$(printf '%s\n' "$_po" | kv ROUND_DIR)
+    bash "$ST" claim-slot "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null || return 1
+    bash "$ST" record-dispatch "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t14-$_tag" --child-thread-id "ct14-$_tag" >/dev/null || return 1
+    bash "$ST" record-result "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t14-$_tag" --input "$_f" >/dev/null || return 1
+    bash "$ST" finish "$_rd" --merged "$_f"
+  }
+
+  # 14a. standard tier preset (init --tier standard, early RISK_PROMPT_MANDATORY at round 2, config-set + config-show)
+  git checkout -q -b feat/s14-standard main
+  printf 'std1\n' >> app.txt && git commit -qam std1
+  in_std=$(bash "$ST" init --tier standard) || exit 10
+  [ "$(printf '%s\n' "$in_std" | kv CR_LOOP_TIER)" = "standard" ] || exit 11
+  [ "$(printf '%s\n' "$in_std" | kv ROUND_CAP)" = "2" ] || exit 12
+  [ "$(printf '%s\n' "$in_std" | kv MAX_ROUNDS)" = "6" ] || exit 13
+  [ "$(printf '%s\n' "$in_std" | kv RISK_PROMPT_ROUND)" = "2" ] || exit 14
+  s_r1=$(run_r14 initial-full full "$F14_P2_ONLY" std1) || exit 15
+  [ "$(printf '%s\n' "$s_r1" | kv RISK_PROMPT_MANDATORY)" = "0" ] || exit 16
+  h_s1=$(git rev-parse HEAD)
+  printf 'std2\n' >> app.txt && git commit -qam std2
+  s_r2=$(run_r14 incremental incremental "$F14_P2_ONLY" std2 "$h_s1") || exit 17
+  [ "$(printf '%s\n' "$s_r2" | kv RISK_PROMPT_MANDATORY)" = "1" ] || exit 18
+
+  CFG14_STD="$TMP/cfg14-std.json"
+  cat > "$CFG14_STD" <<'JSON'
+{"version":1,"authorizedProviders":["codex"],"defaultReviewer":{"providerInstanceId":"codex","model":"gpt-6.2-sol","effortKey":"reasoningEffort","effort":"medium"},"council":{"effortMode":"per-model","reviewers":[{"providerInstanceId":"codex","model":"gpt-6.2-sol","effortKey":"reasoningEffort","effort":"high"}]},"knobs":{"tier":"standard"}}
+JSON
+  T3_CR_LOOP_CONFIG="$TMP/u14-std.json" bash "$ST" config-set --file "$CFG14_STD" >/dev/null || exit 19
+  cs14=$(T3_CR_LOOP_CONFIG="$TMP/u14-std.json" bash "$ST" config-show) || exit 20
+  [ "$(printf '%s\n' "$cs14" | kv CONFIG_VALID)" = "1" ] || exit 21
+  [ "$(printf '%s\n' "$cs14" | kv KNOB_tier)" = "standard" ] || exit 22
+  git checkout -q -b feat/s14-cfg-std main
+  in_cfg_std=$(T3_CR_LOOP_CONFIG="$TMP/u14-std.json" bash "$ST" init) || exit 23
+  [ "$(printf '%s\n' "$in_cfg_std" | kv CR_LOOP_TIER)" = "standard" ] || exit 24
+  [ "$(printf '%s\n' "$in_cfg_std" | kv MAX_ROUNDS)" = "6" ] || exit 25
+
+  # 14b. Review boundary injection (--scope-brief, --scope-brief-file, set-scope-brief) & proportionality red line
+  git checkout -q -b feat/s14-scope-brief main
+  printf 'sb1\n' >> app.txt && git commit -qam sb1
+  in_sb=$(bash "$ST" init --scope-brief "Scope: UI settings only. Non-Goals: multi-tenant OS sandbox hardening.") || exit 26
+  [ "$(printf '%s\n' "$in_sb" | kv SCOPE_BRIEF_SET)" = "1" ] || exit 27
+  po_sb=$(bash "$ST" prepare --purpose initial-full --mode full --base main --slots s1 --owner "$OWNER") || exit 28
+  rd_sb=$(printf '%s\n' "$po_sb" | kv ROUND_DIR)
+  grep -q "REVIEW BOUNDARY & NON-GOALS (AUTHORITATIVE SCOPE)" "$rd_sb/prompt.md" || exit 29
+  grep -q "Non-Goals: multi-tenant OS sandbox hardening." "$rd_sb/prompt.md" || exit 30
+  grep -q "MUST go in out_of_scope\[\]" "$rd_sb/prompt.md" || exit 31
+  grep -q "Proportionality & anti-over-engineering" "$rd_sb/prompt.md" || exit 32
+  # Verify t3-cr-context.pl card + read stays 100% compatible with scope-brief injected prompts
+  c_sb=$(bash "$ST" claim-slot "$rd_sb" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}') || exit 33
+  crid_sb=$(printf '%s\n' "$c_sb" | kv CLIENT_REQUEST_ID)
+  card_sb=$(perl "$HERE/t3-cr-context.pl" card "$rd_sb" "$OWNER" "$crid_sb") || exit 34
+  printf '%s\n' "$card_sb" | grep -q 't3-cr-context.pl' || exit 35
+  bash "$ST" cancel-round "$rd_sb" --owner "$OWNER" >/dev/null || exit 36
+  # set-scope-brief --file, --clear, and symlink / empty rejections
+  SB_FILE="$TMP/s14-brief.md"
+  printf 'Threat model: trusted local developer workstation.\n' > "$SB_FILE"
+  ln -s "$SB_FILE" "$TMP/s14-brief-link.md"
+  if bash "$ST" set-scope-brief --file "$TMP/s14-brief-link.md" >/dev/null 2>&1; then exit 37; fi
+  if bash "$ST" set-scope-brief --text "   " >/dev/null 2>&1; then exit 38; fi
+  ssb_f=$(bash "$ST" set-scope-brief --file "$SB_FILE") || exit 39
+  [ "$(printf '%s\n' "$ssb_f" | kv SCOPE_BRIEF_SET)" = "1" ] || exit 40
+  po_sb2=$(bash "$ST" prepare --purpose initial-full --mode full --base main --slots s1 --owner "$OWNER") || exit 41
+  rd_sb2=$(printf '%s\n' "$po_sb2" | kv ROUND_DIR)
+  grep -q "Threat model: trusted local developer workstation." "$rd_sb2/prompt.md" || exit 42
+  bash "$ST" cancel-round "$rd_sb2" --owner "$OWNER" >/dev/null || exit 43
+  ssb_clr=$(bash "$ST" set-scope-brief --clear) || exit 44
+  [ "$(printf '%s\n' "$ssb_clr" | kv SCOPE_BRIEF_SET)" = "0" ] || exit 45
+
+  # 14c. Advisory DIFF_BLOAT_WARNING (Round 1 baseline -> Round 2 small fix=0 -> Round 3 bloated +250 lines=1)
+  git checkout -q -b feat/s14-bloat main
+  perl -e 'print "base_feat_line_$_\n" for 1..50' > bloat.txt
+  git add bloat.txt && git commit -qm "feat: 50-line baseline"
+  bash "$ST" init >/dev/null || exit 46
+  b_r1=$(run_r14 initial-full full "$F14_P2_ONLY" b1) || exit 47
+  [ "$(printf '%s\n' "$b_r1" | kv BASELINE_DIFF_LINES)" = "50" ] || exit 48
+  [ "$(printf '%s\n' "$b_r1" | kv CURRENT_DIFF_LINES)" = "50" ] || exit 49
+  [ "$(printf '%s\n' "$b_r1" | kv DIFF_BLOAT_WARNING)" = "0" ] || exit 50
+  h_b1=$(git rev-parse HEAD)
+  perl -e 'print "small_fix_$_\n" for 1..10' >> bloat.txt
+  git commit -qam "fix: small 10-line fix"
+  b_r2=$(run_r14 incremental incremental "$F14_P2_ONLY" b2 "$h_b1") || exit 51
+  [ "$(printf '%s\n' "$b_r2" | kv BASELINE_DIFF_LINES)" = "50" ] || exit 52
+  [ "$(printf '%s\n' "$b_r2" | kv CURRENT_DIFF_LINES)" = "60" ] || exit 53
+  [ "$(printf '%s\n' "$b_r2" | kv DIFF_BLOAT_WARNING)" = "0" ] || exit 54
+  h_b2=$(git rev-parse HEAD)
+  perl -e 'print "defensive_bloat_$_\n" for 1..250' >> bloat.txt
+  git commit -qam "fix: over-engineered 250-line defense"
+  b_r3=$(run_r14 incremental incremental "$F14_P2_ONLY" b3 "$h_b2") || exit 55
+  [ "$(printf '%s\n' "$b_r3" | kv BASELINE_DIFF_LINES)" = "50" ] || exit 56
+  [ "$(printf '%s\n' "$b_r3" | kv CURRENT_DIFF_LINES)" = "310" ] || exit 57
+  [ "$(printf '%s\n' "$b_r3" | kv DIFF_BLOAT_WARNING)" = "1" ] || exit 58
+
+  # 14d. Any-round user-adjudicated dispute gate (adjudicate-scope --user-confirmed)
+  git checkout -q -b feat/s14-adjudicate main
+  printf 'adj1\n' >> app.txt && git commit -qam adj1
+  bash "$ST" init >/dev/null || exit 59
+  # Round 1 single-reviewer P0 + P2 emits DISPUTE_FP and DISPUTE_CLASSES
+  a_r1=$(run_r14 initial-full full "$F14_P0_P2" adj1) || exit 60
+  dfp1=$(printf '%s\n' "$a_r1" | kv DISPUTE_FP)
+  dcls1=$(printf '%s\n' "$a_r1" | kv DISPUTE_CLASSES)
+  [ -n "$dfp1" ] && [ "$dcls1" = "C1,C2" ] || exit 61
+  # Read-only diagnose surfaces DISPUTE_FP
+  dg14=$(bash "$ST" diagnose --base main) || exit 62
+  [ "$(printf '%s\n' "$dg14" | kv DISPUTE_FP)" = "$dfp1" ] || exit 63
+  # Fail-closed: missing --user-confirmed MUST fail (agent self-approval forbidden!)
+  if bash "$ST" adjudicate-scope "$dfp1" --classes C1 --decision out-of-scope --reason "out" --evidence "app.txt:1" --scope-boundary "local CLI" --base main >/dev/null 2>&1; then exit 64; fi
+  # Fail-closed: out-of-scope without --scope-boundary MUST fail
+  if bash "$ST" adjudicate-scope "$dfp1" --classes C1 --decision out-of-scope --user-confirmed --reason "out" --evidence "app.txt:1" --base main >/dev/null 2>&1; then exit 65; fi
+  # Fail-closed: missing --evidence MUST fail
+  if bash "$ST" adjudicate-scope "$dfp1" --classes C1 --decision out-of-scope --user-confirmed --reason "out" --scope-boundary "local CLI" --base main >/dev/null 2>&1; then exit 66; fi
+  # Fail-closed: wrong DISPUTE_FP or dirty tree MUST fail
+  if bash "$ST" adjudicate-scope "0000000000000000" --classes C1 --decision must-fix --user-confirmed --reason "r" --evidence "e" --base main >/dev/null 2>&1; then exit 67; fi
+  printf 'dirty\n' >> app.txt
+  if bash "$ST" adjudicate-scope "$dfp1" --classes C1 --decision must-fix --user-confirmed --reason "r" --evidence "e" --base main >/dev/null 2>&1; then exit 68; fi
+  git checkout -- app.txt
+  # Ruling 1: must-fix on C2 records audit note and keeps C1,C2 blocking
+  mf_out=$(bash "$ST" adjudicate-scope "$dfp1" --classes C2 --decision must-fix --user-confirmed --reason "user wants formatting fixed" --evidence "app.txt:2 trivial fix" --base main) || exit 69
+  [ "$(printf '%s\n' "$mf_out" | kv DECISION)" = "must-fix" ] || exit 70
+  [ "$(printf '%s\n' "$mf_out" | kv NEXT_ACTION)" = "fix-must-fix" ] || exit 71
+  [ "$(printf '%s\n' "$mf_out" | kv REMAINING_BLOCKING_CLASSES)" = "C1,C2" ] || exit 72
+  led14=$(bash "$ST" paths | kv LEDGER)
+  sdir14=$(bash "$ST" paths | kv STATE_DIR)
+  grep -q "user-confirmed-must-fix.*C2" "$led14" || exit 73
+  # Ruling 2: out-of-scope on Round 1 P0 (C1) writes scope-excluded + scope-whitelist.md & opens RISK_ACCEPTABLE=1 for remaining C2
+  oos_out=$(bash "$ST" adjudicate-scope "$dfp1" --classes C1 --decision out-of-scope --user-confirmed \
+    --reason "local dev guardrail only" --evidence "app.txt:1 not an OS sandbox" \
+    --scope-boundary "Local developer CLI — adversarial host shell is outside threat model" --base main) || exit 74
+  [ "$(printf '%s\n' "$oos_out" | kv DECISION)" = "out-of-scope" ] || exit 75
+  [ "$(printf '%s\n' "$oos_out" | kv SCOPE_WHITELIST_UPDATED)" = "1" ] || exit 76
+  [ "$(printf '%s\n' "$oos_out" | kv REMAINING_BLOCKING_CLASSES)" = "C2" ] || exit 77
+  [ "$(printf '%s\n' "$oos_out" | kv RISK_ACCEPTABLE)" = "1" ] || exit 78
+  [ "$(printf '%s\n' "$oos_out" | kv NEXT_ACTION)" = "fix-remaining" ] || exit 79
+  ndfp=$(printf '%s\n' "$oos_out" | kv NEXT_DISPUTE_FP)
+  [ -n "$ndfp" ] || exit 80
+  grep -q "scope-excluded (confirmed by user" "$led14" || exit 81
+  grep -q "Local developer CLI — adversarial host shell is outside threat model" "$sdir14/scope-whitelist.md" || exit 82
+  # Verify next prompt automatically injects scope-whitelist.md, and t3-cr-report.pl still works on round 1!
+  r1_dir=$(dirname "$(printf '%s\n' "$a_r1" | kv RESULT)")
+  perl "$HERE/t3-cr-report.pl" "$OWNER" "$r1_dir" >/dev/null || exit 83
+  po_wl=$(bash "$ST" prepare --purpose full --mode full --base main --slots s1 --owner "$OWNER") || exit 84
+  rd_wl=$(printf '%s\n' "$po_wl" | kv ROUND_DIR)
+  grep -q "User-confirmed out-of-scope boundaries (do not re-report):" "$rd_wl/prompt.md" || exit 85
+  grep -q "Local developer CLI — adversarial host shell is outside threat model" "$rd_wl/prompt.md" || exit 86
+  bash "$ST" cancel-round "$rd_wl" --owner "$OWNER" >/dev/null || exit 87
+  # Ruling 3: downgrade-to-risk on remaining C2 converges the full round cleanly -> mark-converged + verify-final-gate succeed!
+  dtr_out=$(bash "$ST" adjudicate-scope "$ndfp" --classes C2 --decision downgrade-to-risk --user-confirmed \
+    --reason "user accepted minor formatting edge" --evidence "app.txt:2 cosmetic only" --base main) || exit 88
+  [ "$(printf '%s\n' "$dtr_out" | kv DECISION)" = "downgrade-to-risk" ] || exit 89
+  [ "$(printf '%s\n' "$dtr_out" | kv CLEAN_STREAK)" = "2" ] || exit 90
+  [ "$(printf '%s\n' "$dtr_out" | kv NEXT_ACTION)" = "converged" ] || exit 91
+  grep -q "accepted-risk (known risk, confirmed by user via scope/severity adjudication" "$led14" || exit 92
+  bash "$ST" mark-converged --base main >/dev/null || exit 93
+  bash "$ST" verify-final-gate --base main >/dev/null || exit 94
+
+  # 14e. Incremental round out-of-scope adjudication -> transitions to confirmation-full (clean_streak=1)
+  git checkout -q -b feat/s14-inc-adjudicate main
+  printf 'inc1\n' >> app.txt && git commit -qam inc1
+  bash "$ST" init >/dev/null || exit 95
+  run_r14 initial-full full "$F14_P2_ONLY" inc1 >/dev/null || exit 96
+  h_inc1=$(git rev-parse HEAD)
+  printf 'inc2\n' >> app.txt && git commit -qam inc2
+  inc_r2=$(run_r14 incremental incremental "$F14_P0_ONLY" inc2 "$h_inc1") || exit 97
+  dfp_inc=$(printf '%s\n' "$inc_r2" | kv DISPUTE_FP)
+  cls_inc=$(printf '%s\n' "$inc_r2" | kv DISPUTE_CLASSES)
+  inc_adj=$(bash "$ST" adjudicate-scope "$dfp_inc" --classes "$cls_inc" --decision out-of-scope --user-confirmed \
+    --reason "out of threat model" --evidence "app.txt:1" --scope-boundary "No local root sandbox" --base main) || exit 98
+  [ "$(printf '%s\n' "$inc_adj" | kv CLEAN_STREAK)" = "1" ] || exit 99
+  [ "$(printf '%s\n' "$inc_adj" | kv NEXT_ACTION)" = "confirmation-full" ] || exit 100
+  nx_inc=$(bash "$ST" next --base main) || exit 101
+  [ "$(printf '%s\n' "$nx_inc" | kv PURPOSE)" = "confirmation-full" ] || exit 102
+
+  # 14f. scope-excluded clears per-class reopen breach counter
+  git checkout -q -b feat/s14-reopen-clear main
+  printf 'rc1\n' >> app.txt && git commit -qam rc1
+  bash "$ST" init >/dev/null || exit 103
+  run_r14 initial-full full "$F14_P2_ONLY" rc1 >/dev/null || exit 104
+  h_rc1=$(git rev-parse HEAD)
+  printf 'rc2\n' >> app.txt && git commit -qam rc2
+  run_r14 incremental incremental "$F14_P2_REOPEN" rc2 "$h_rc1" >/dev/null || exit 105
+  h_rc2=$(git rev-parse HEAD)
+  printf 'rc3\n' >> app.txt && git commit -qam rc3
+  rc_r3=$(run_r14 incremental incremental "$F14_P2_REOPEN" rc3 "$h_rc2") || exit 106
+  [ -n "$(printf '%s\n' "$rc_r3" | kv REOPEN_BREACHED)" ] || exit 107
+  dfp_rc=$(printf '%s\n' "$rc_r3" | kv DISPUTE_FP)
+  bash "$ST" adjudicate-scope "$dfp_rc" --classes C1 --decision out-of-scope --user-confirmed \
+    --reason "excluded by user" --evidence "app.txt:2" --scope-boundary "Ignore formatting edge" --base main >/dev/null || exit 108
+  nx_rc=$(bash "$ST" next --base main) || exit 109
+  [ "$(printf '%s\n' "$nx_rc" | kv PURPOSE)" = "confirmation-full" ] || exit 110
+)
+expect "section 14 review boundary injection, anti-over-engineering & DIFF_BLOAT_WARNING, adjudicate-scope, and standard tier" "0" "$?"
+
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
