@@ -191,17 +191,24 @@ def _simulate_scope_data(settings, data, scope, roles, profile):
 
 
 def _ui_pair_collides_for_data(settings, proposed_data, start_scope):
-    """Single source of truth: verify UI_A != UI_B at start_scope and every downstream dispatch layer."""
-    resolved_layers = {k: dict(v) for k, v in settings.layers(proposed_data).items()}
+    """Single source of truth: verify UI_A != UI_B across raw persisted AND live-resolved layers from start_scope up."""
+    raw_layers = {k: dict(v) for k, v in settings.layers(proposed_data).items()}
+    start_idx = SCOPES.index(start_scope)
+
+    def _has_collision(layer_map):
+        merged = dict(DEFAULTS)
+        for idx, level in enumerate(SCOPES):
+            merged.update(layer_map[level])
+            if idx >= start_idx and _same_pair(merged.get("UI_A"), merged.get("UI_B")):
+                return True
+        return False
+
+    if _has_collision(raw_layers):
+        return True
+    resolved_layers = {k: dict(v) for k, v in raw_layers.items()}
     if settings.models is not None:
         resolve(settings, proposed_data, resolved_layers, wanted={"UI_A", "UI_B"}, display=True)
-    merged = dict(DEFAULTS)
-    start_idx = SCOPES.index(start_scope)
-    for idx, level in enumerate(SCOPES):
-        merged.update(resolved_layers[level])
-        if idx >= start_idx and _same_pair(merged.get("UI_A"), merged.get("UI_B")):
-            return True
-    return False
+    return _has_collision(resolved_layers)
 
 
 def _ui_pair_collides(settings, data, scope, incoming=None):
@@ -330,7 +337,7 @@ def _guard_ui_diversity(cal, settings, data, scope):
     return guarded
 
 
-def personal(settings, data, models, *, refresh=True):
+def personal(settings, data, models, *, refresh=True, strict=False):
     """Best-effort personal comparison rankings matched to the live catalog (single-pass + cached on settings)."""
     if not (ROOT / "observability/comparisons.py").is_file():
         return None
@@ -355,6 +362,8 @@ def personal(settings, data, models, *, refresh=True):
                 out[extra] = _guard_ui_diversity(scoped_src, settings, data, extra)
         return out
     except Exception:
+        if strict:
+            raise
         return None
 
 

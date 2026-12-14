@@ -309,7 +309,11 @@ class Settings:
         if action == "personalPreview":
             data = self.load()
             models = profiles.checked_catalog(self.models, data)
-            return dict(personal=profiles.personal(self, data, models, refresh=True))
+            try:
+                return dict(personal=profiles.personal(self, data, models, refresh=True, strict=True))
+            except Exception as exc:
+                raise SettingsError("无法读取本机观测库，请检查目录权限后重试。",
+                                    "Could not read local observation store. Check permissions and retry.") from exc
         with self.locked():
             data = self.load()
             if digest([data, legacy(self.repo)]) != request.get("revision"):

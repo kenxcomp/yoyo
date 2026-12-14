@@ -655,6 +655,49 @@ class PersonalFeedback(unittest.TestCase):
         self.assertEqual(settings.load()["profiles"][pkey], p_u1)
         self.assertEqual(s_u3["blocked"], {})
 
+        # 4) C1 raw-persisted check: swap recommendation masked by transient pin on UI_B=Sol MUST NOT freeze UI_A=Opus
+        # onto global UI_B=Opus, AND personal apply UI_B=Neon MUST NOT collide with raw UI_A=Neon (following live Sol).
+        data = settings.load()
+        data["global"] = {"UI_A": neon, "UI_B": opus}
+        data["projects"][pkey] = {}
+        data["profiles"] = {
+            "global": dict(
+                mode="best", problem="design", follow=True,
+                roles=["UI_A", "UI_B"], tracking=["UI_A", "UI_B"],
+                history={"UI_A": "v1", "UI_B": "v1"},
+                routes={"UI_A": profiles.routes(neon, settings.models),
+                        "UI_B": profiles.routes(opus, settings.models)},
+            )
+        }
+        settings.write(data)
+        before_swap = settings.path.read_text(encoding="utf-8")
+        swap_v2 = dict(status="ok", version="v2", problem="design",
+                       roles={"UI_A": {"best": {"selection": opus}}, "UI_B": {"best": {"selection": neon}}})
+        bargs_swap = argparse.Namespace(id="b-sb-half-swap", roles="UI_A,UI_B", args=[], script="",
+                                        capabilities=str(caps_file), complex=False)
+        with patch.object(profiles, "ranking", return_value=swap_v2):
+            with self.assertRaises(ValueError):
+                batches.batch(bargs_swap, settings, {"UI_B": sol})
+        self.assertEqual(settings.path.read_text(encoding="utf-8"), before_swap)
+        self.assertFalse(batches.receipt_path(settings, "b-sb-half-swap").exists())
+        live_sol = dict(status="ok", version="v2", problem="design", roles={"UI_A": {"best": {"selection": sol}}})
+        with patch.object(profiles, "ranking", return_value=live_sol):
+            st_raw = settings.state()
+            with self.assertRaises(SettingsError):
+                settings.change(dict(action="personal", scope="global", revision=st_raw["revision"],
+                                     roles={"UI_B": neon}))
+
+        # 5) C6: personalPreview distinguishes observation store PermissionError (raises SettingsError for Retry UI)
+        # from clean empty store while ordinary save remains unaffected.
+        from observability import comparisons as comp_mod
+        with patch.object(comp_mod, "personal_calibrations", side_effect=PermissionError("unsafe")):
+            with self.assertRaises(SettingsError):
+                settings.change(dict(action="personalPreview"))
+            st_ok = settings.state(include_personal=False)
+            settings.change(dict(action="save", scope="project", revision=st_ok["revision"], roles={"HOST": sol}))
+        ok_preview = settings.change(dict(action="personalPreview"))
+        self.assertIn("global", ok_preview["personal"])
+
 
 if __name__ == "__main__":
     unittest.main()
