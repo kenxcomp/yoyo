@@ -22,12 +22,16 @@ thread IDs, history export or new agents are needed.
 - Use `quality` for reviewer findings, test reuse, skipped tests, rework, delivery
   feedback and shadow comparisons. Read [interpretation guidance](../../references/insights.md#quality-and-shadow-comparisons)
   before drawing conclusions about omitted reviewers or changing safeguards.
+- Use `comparisons` for subjective model comparisons recorded by `/t3-retry` (breakpoint fork
+  retries), `/t3-branch-coordinator` Step 2a (`UI_A` / `UI_B` selections) and blind judging,
+  including win rates, rescue counts, replacement flows and eval-candidate counts.
 
 ```bash
 python3 -B "$PLUGIN_ROOT/scripts/t3-insights.py" project --repo "$REPO" --days 30
 python3 -B "$PLUGIN_ROOT/scripts/t3-insights.py" optimize --repo "$REPO" --days 30
 python3 -B "$PLUGIN_ROOT/scripts/t3-insights.py" models --repo "$REPO" --days 30 --role reviewer
 python3 -B "$PLUGIN_ROOT/scripts/t3-insights.py" quality --repo "$REPO" --days 30
+python3 -B "$PLUGIN_ROOT/scripts/t3-insights.py" comparisons --repo "$REPO" --days 30
 python3 -B "$PLUGIN_ROOT/scripts/t3-insights.py" overview --days 30
 ```
 

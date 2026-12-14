@@ -5,6 +5,7 @@ import re
 from statistics import median
 import time
 
+from .comparisons import ComparisonReport
 from .quality_report import QualityReport
 from .report import summarize
 from .store import check_directory, digest, read_existing
@@ -126,6 +127,7 @@ def report(project, mode, days, *, role=None, model=None, now=None):
     health = Counter()
     counts = Counter(tasks=0, delivered=0, without_start=0, without_gate=0, usage_only=0)
     quality = QualityReport()
+    comparisons = ComparisonReport()
     usage = defaultdict(list)
     totals = Counter()
     by_kind = Counter()
@@ -133,6 +135,11 @@ def report(project, mode, days, *, role=None, model=None, now=None):
     coverage = Counter(runs=0, actual_runs=0, rejected_usage=0, byte_samples=0)
     durations, volumes, anomalies = [], [], []
     for alias, rows, start, status in cohorts(project, since, now, health):
+        comparisons.add(rows)
+        # Standalone comparison-only cohorts (e.g. /t3-retry sessions) must not
+        # inflate workflow task counts or missing start/gate diagnostics.
+        if all(r["kind"] == "quality" and r["data"]["kind"] == "comparison" for r in rows):
+            continue
         summary = summarize(rows)
         quality.add(rows, summary["final_gate"] == "ok", status)
         counts["tasks"] += 1
@@ -163,6 +170,7 @@ def report(project, mode, days, *, role=None, model=None, now=None):
                   scope="all_projects" if project is None else "one_project",
                   counts=counts, coverage=coverage, scan=health, events=totals,
                   quality=quality.result(by_stage=mode == "quality"),
+                  comparisons=comparisons.result(),
                   observed_bytes=sum(by_kind.values()) if coverage["byte_samples"] else None,
                   by_kind_bytes=by_kind, by_stage_role=dict(sorted(by_stage_role.items())),
                   delivered_with_start=dict(wall_ms=distribution(durations), observed_bytes=distribution(volumes)))

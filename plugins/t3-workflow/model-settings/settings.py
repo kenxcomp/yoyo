@@ -295,7 +295,7 @@ class Settings:
             if digest([data, legacy(self.repo)]) != request.get("revision"):
                 raise Conflict("设置已在别处更改，请刷新后重试。",
                                "Settings changed elsewhere. Reload and try again.")
-            if action in ("save", "profile", "rollback", "autoCheck", "confirm"):
+            if action in ("save", "profile", "personal", "rollback", "autoCheck", "confirm"):
                 profiles.modify(self, data, request)
             elif action in ("preset", "delete"):
                 name = request["name"]

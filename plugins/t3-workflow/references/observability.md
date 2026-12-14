@@ -93,6 +93,7 @@ Use opaque IDs only. Keep source material private and outside this observation s
 {"v":1,"kind":"test","event_id":"suite1:reuse","stage":3,"outcome":"reused"}
 {"v":1,"kind":"rework","event_id":"r2:fix","outcome":"fix"}
 {"v":1,"kind":"feedback","event_id":"incident7:rollback","outcome":"rollback"}
+{"v":1,"kind":"comparison","event_id":"retry:s1","source":"retry_fork","role":"HOST","problem":"debugging","reason":"buggy_code","origin":{"provider":"antigravity","model":"gemini-4-neon","effort":"high"},"candidates":[{"provider":"codex","model":"gpt-6.2-sol","effort":"xhigh"},{"provider":"claudeAgent","model":"claude-opus-5-5","effort":"high"}],"winner":{"provider":"codex","model":"gpt-6.2-sol","effort":"xhigh"},"outcome":"selected","attempt_round":1}
 ```
 
 - Use the same stable task-scoped event ID for each retry. A changed body with the

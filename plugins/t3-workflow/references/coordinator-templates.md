@@ -16,8 +16,18 @@ Read the relevant section of this file **ONLY** when:
    - Record each slot's `clientRequestId`, `taskId`, and verbatim `link`.
    - **Async recovery**: follow `next` (never poll); retry unconfirmed transport error with exact original `clientRequestId`; never re-launch a slot with a `taskId`; handle `hasPendingQuestion` via `t3_pending_request`, surface `pendingApproval` to user, cancel unneeded slots via `task_cancel`.
 2. Brief both with existing UI files/design system, requirements, and platform constraints; ask for a self-contained HTML visual mockup (≤2000px or cleanly split sections) + trade-off notes without editing source files.
-3. Run `html_preview`, then `html_render` inline (`height = min(max(contentHeight, 80), 2000)`, label each option with its actual model and effort). Let user pick or merge.
-4. Pass key visual/interaction constraints + approved HTML mockup (inline or worktree-readable path) into the task card.
+3. Run `html_preview`, then `html_render` inline (`height = min(max(contentHeight, 80), 2000)`). Prefer **randomized blind labels** (`Option A` / `Option B` — flip which of `UI_A` / `UI_B` gets `Option A` randomly per task so position never reveals the model, unless the user asks to show model names upfront), then reveal each option's actual provider, model, and effort once the user picks, merges, or rejects both.
+4. **Record UI selection metrics (best-effort, non-blocking)**: once the user decides, if local workflow metrics are enabled, log one `comparison` event so `$t3-insights` and `$t3-model-settings` can track personal UI preferences (`UI_A` / `UI_B` win rates). Skip silently if collection is disabled:
+   ```bash
+   python3 -B "$PLUGIN_ROOT/scripts/t3-quality.py" comparison --repo "$REPO_ROOT" \
+     --coordinator "$COORDINATOR_THREAD_ID" --task "$MODEL_TASK_ID" \
+     --event-id "ui-gate:${BATCH_ID}" --source ui_gate --role UI --problem ui --reason exploratory_ab \
+     --blind --candidate "${UI_A_PROVIDER}/${UI_A_MODEL}@${UI_A_EFFORT}" \
+     --candidate "${UI_B_PROVIDER}/${UI_B_MODEL}@${UI_B_EFFORT}" \
+     --winner "${WINNER_PROVIDER}/${WINNER_MODEL}@${WINNER_EFFORT}" --outcome selected
+   ```
+   (Omit `--blind` if model names were shown upfront; omit `--winner` when `--outcome all_rejected`; use `--outcome merged` with the primary winner when merging both designs; omit `@effort` when a model has no effort option.)
+5. Pass key visual/interaction constraints + approved HTML mockup (inline or worktree-readable path) into the task card.
 
 ---
 

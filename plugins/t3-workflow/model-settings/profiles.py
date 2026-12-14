@@ -1,4 +1,5 @@
 """Scoped recommendations are snapshots. Only explicitly followed roles may track newer evidence."""
+import copy
 import os
 from pathlib import Path
 import sys
@@ -168,6 +169,82 @@ def freeze_updates(settings, data, info):
             profiles[scope]["routes"][role] = routes(value, settings.models)
 
 
+def _ui_pair_collides(settings, data, scope, incoming=None):
+    """Verify UI_A != UI_B at both target scope and full active dispatch stack after live profile resolution."""
+    proposed_data = copy.deepcopy(data)
+    if incoming:
+        scope_key = settings.keys.get(scope)
+        if scope_key and scope_key in proposed_data.get("profiles", {}):
+            prof = proposed_data["profiles"][scope_key]
+            kept = [r for r in prof.get("roles", []) if r not in incoming]
+            if kept:
+                prof["roles"] = kept
+                prof["tracking"] = [r for r in prof.get("tracking", []) if r not in incoming]
+                prof["history"] = {r: v for r, v in prof.get("history", {}).items() if r not in incoming}
+                prof["routes"] = {r: v for r, v in prof.get("routes", {}).items() if r not in incoming}
+            else:
+                proposed_data["profiles"].pop(scope_key, None)
+    resolved_layers = {k: dict(v) for k, v in settings.layers(proposed_data).items()}
+    if incoming:
+        resolved_layers[scope].update(incoming)
+    if settings.models is not None:
+        resolve(settings, proposed_data, resolved_layers, wanted={"UI_A", "UI_B"}, display=True)
+    merged = dict(DEFAULTS)
+    scope_pair = None
+    for level in SCOPES:
+        merged.update(resolved_layers[level])
+        if level == scope:
+            scope_pair = (merged.get("UI_A"), merged.get("UI_B"))
+    full_pair = (merged.get("UI_A"), merged.get("UI_B"))
+    return _same_pair(*scope_pair) or _same_pair(*full_pair)
+
+
+def _same_pair(a, b):
+    return bool(a and b and a["provider"] == b["provider"] and a["model"] == b["model"])
+
+
+def _guard_ui_diversity(cal, settings, data, scope):
+    if not cal or "roles" not in cal:
+        return cal
+    ui_a = cal["roles"].get("UI_A")
+    ui_b = cal["roles"].get("UI_B")
+    if not ui_a or not ui_b:
+        return cal
+    incoming = {}
+    if ui_a.get("status") == "ready" and ui_a.get("selection"):
+        incoming["UI_A"] = ui_a["selection"]
+    if ui_b.get("status") == "ready" and ui_b.get("selection"):
+        incoming["UI_B"] = ui_b["selection"]
+    if not incoming:
+        return cal
+    if _ui_pair_collides(settings, data, scope, incoming):
+        # Preserve existing diverse UI pair when evidence only supports one winning model that collides with the other slot.
+        if "UI_A" in incoming and "UI_B" not in incoming:
+            ui_a["selection"] = None
+            ui_a["diversityBlocked"] = True
+        elif "UI_B" in incoming and "UI_A" not in incoming:
+            ui_b["selection"] = None
+            ui_b["diversityBlocked"] = True
+    return cal
+
+
+def personal(settings, data, models):
+    """Best-effort personal comparison rankings matched to the live catalog."""
+    if not (ROOT / "observability/comparisons.py").is_file():
+        return None
+    try:
+        from observability.comparisons import personal_calibration
+        project_key = settings.keys.get("project") or None
+        proj = (_guard_ui_diversity(personal_calibration(project_key, models, days=90, min_samples=3),
+                                    settings, data, "project")
+                if project_key else None)
+        glob = _guard_ui_diversity(personal_calibration(None, models, days=90, min_samples=3),
+                                   settings, data, "global")
+        return dict(project=proj, **{"global": glob})
+    except Exception:
+        return None
+
+
 def panel_state(settings, data, layers):
     result = resolve(settings, data, layers, display=True)
     models = checked_catalog(settings.models, data)
@@ -176,7 +253,8 @@ def panel_state(settings, data, layers):
                   confirmed=[identity(spec) in data.get("confirmed", []) for spec in settings.models.values()],
                   rollback=[s for s, key in {"global": "global", **settings.keys}.items()
                             if key and key in data.get("previous", {})],
-                  policy=preferences(settings.keys))
+                  policy=preferences(settings.keys),
+                  personal=personal(settings, data, models))
     return result
 
 
@@ -207,7 +285,9 @@ def modify(settings, data, request):
     if not key:
         raise SettingsError("此范围不可用。", "This scope is unavailable.")
     layers = settings.layers(data)
-    old = active(data, settings.keys).get(scope)
+    raw_layer = dict(layers[scope])
+    orig_profile = active(data, settings.keys).get(scope)
+    old = orig_profile
     if old:
         prior = resolve(settings, data, layers, display=True)
         old = dict(old, follow=False, tracking=[], history=prior["versions"].get(scope, {}))
@@ -238,6 +318,38 @@ def modify(settings, data, request):
         profile = dict(mode=mode, problem=result["problem"], follow=follow,
                        roles=sorted(history), tracking=sorted(choices) if follow else [],
                        history=history, routes=identities)
+    elif action == "personal":
+        incoming = normalize(request["roles"], settings.models)
+        if not incoming:
+            raise SettingsError("没有可应用的个人实测建议。", "No personal recommendations to apply.")
+        checked = checked_catalog(settings.models, data, incoming.keys())
+        for role, value in incoming.items():
+            for item in (value if isinstance(value, list) else [value]):
+                spec = checked.get((item["provider"], item["model"]))
+                if (not spec or spec.get("access") in ("unauthorized", "temporary")
+                        or role in spec.get("unauthorizedRoles", [])
+                        or role not in spec.get("roles", ASSIGNABLE)):
+                    raise SettingsError(f"{role} 的模型未获当前角色或插件授权，无法应用。",
+                                        f"{role} model is unauthorized or unsupported for this role.")
+        if "UI_A" in incoming or "UI_B" in incoming:
+            if _ui_pair_collides(settings, data, scope, incoming):
+                raise SettingsError("UI_A 和 UI_B 必须使用两个不同的模型，以保留双模对比。",
+                                    "UI_A and UI_B must use two distinct models to preserve dual-model comparison.")
+        # Merge into raw_layer (pre-display-resolve) so untouched followed roles stay aligned with orig_profile.
+        roles = {**raw_layer, **incoming}
+        # Preserve live recommendation/follow metadata for all untouched roles in this scope.
+        if orig_profile:
+            kept_roles = [r for r in orig_profile["roles"] if r not in incoming]
+            if kept_roles:
+                kept_tracking = [r for r in orig_profile.get("tracking", []) if r not in incoming]
+                profile = dict(
+                    orig_profile,
+                    roles=kept_roles,
+                    tracking=kept_tracking,
+                    history={r: v for r, v in orig_profile.get("history", {}).items() if r not in incoming},
+                    routes={r: v for r, v in orig_profile.get("routes", {}).items() if r not in incoming},
+                    follow=bool(orig_profile.get("follow") and kept_tracking),
+                )
     elif action == "rollback":
         previous = data["previous"][key]
         roles = normalize(previous["roles"], settings.models)

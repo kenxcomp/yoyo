@@ -211,6 +211,65 @@ export function consume(data, action, state, notify) {
   return false;
 }
 
+export function personalAssignments(personal) {
+  if (!personal || !personal.roles) return {};
+  const out = {};
+  for (const [role, entry] of Object.entries(personal.roles)) {
+    if (!advisory(role) && entry.status === 'ready' && entry.selection) out[role] = entry.selection;
+  }
+  return out;
+}
+
+function personalPanel(state, scope, roles, current, text, submit, copy) {
+  const data = scope === 'global' ? state.personal?.global : (state.personal?.project || state.personal?.global);
+  const box = details(text.personalTitle, !!view.personalOpen, open => view.personalOpen = open);
+  if (!data || !data.totalComparisons) {
+    box.append(hint(text.personalEmpty));
+    return box;
+  }
+  const labels = Object.fromEntries(roles.map(([id, name]) => [id, name]));
+  box.append(
+    hint(text.personalSummary(data.totalComparisons, data.uiComparisons || 0, data.retryComparisons || 0)),
+    hint(text.personalHint),
+  );
+  const readyChoices = personalAssignments(data);
+  const activeRoles = Object.values(data.roles || {}).filter(entry => entry.samples > 0);
+  for (const entry of activeRoles) {
+    const card = element('div', 'choice');
+    const badge = entry.status === 'ready'
+      ? text.personalReady(entry.samples)
+      : text.personalCollecting(entry.samples, entry.minSamples);
+    card.append(element('strong', '', `${labels[entry.role] || entry.role} · ${badge}`));
+    const before = format(current(entry.role));
+    card.append(hint(text.change + ' · ' + before + ' → ' + (entry.selection ? format(entry.selection) : text.unchanged)));
+    for (const item of entry.candidates.slice(0, 4)) {
+      const line = [route(item), item.effort, text.personalStats(item.wins, item.participations, item.winRate, item.rescues, item.abandoned)]
+        .filter(Boolean).join(' · ');
+      card.append(element('div', 'ranking' + (item.supported ? '' : ' ineligible'), line));
+    }
+    if (entry.selection && !advisory(entry.role)) {
+      card.append(button(text.copyRole, () => copy({[entry.role]: entry.selection})));
+    }
+    box.append(card);
+  }
+  if (data.transitions?.length) {
+    box.append(element('strong', '', text.personalFlows));
+    for (const tr of data.transitions.slice(0, 5)) {
+      const from = [tr.origin_provider + '/' + tr.origin_model, tr.origin_effort].filter(Boolean).join(' ');
+      const to = [tr.winner_provider + '/' + tr.winner_model, tr.winner_effort].filter(Boolean).join(' ');
+      box.append(hint(`${tr.role} · ${from} → ${to} ×${tr.count}${tr.top_reason ? ' (' + tr.top_reason + ')' : ''}`));
+    }
+  }
+  const hasReady = !!Object.keys(readyChoices).length;
+  const apply = button(text.personalApply, () => submit({
+    action: 'personal', scope, roles: readyChoices
+  }), 'primary');
+  const toDraft = button(text.personalCopy, () => copy(readyChoices));
+  apply.disabled = toDraft.disabled = !hasReady;
+  box.append(row(apply, toDraft));
+  return box;
+}
+
 export function renderProfiles({state, scope, roles, current, request, discard, copy}) {
   const container = document.getElementById('profiles');
   const text = profileCopy(document.documentElement.lang);
@@ -267,6 +326,6 @@ export function renderProfiles({state, scope, roles, current, request, discard, 
   if (state.rollback.includes(scope)) actions.append(button(text.undo, () => submit({action:'rollback', scope})));
   if (actions.childNodes.length) panel.append(actions);
   panel.append(refreshControls(state, text, submit));
-  container.replaceChildren(panel, accessPanel(state, text, submit));
+  container.replaceChildren(panel, personalPanel(state, scope, roles, current, text, submit, copy), accessPanel(state, text, submit));
   if (state.policy) container.append(strategy(state.policy, scope, text, request, render));
 }

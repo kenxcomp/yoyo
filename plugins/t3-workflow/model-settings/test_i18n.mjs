@@ -96,7 +96,25 @@ test('manual confirmation stays revocable and explicit route denials disable Cus
   assert.equal(supportsRole({}, 'HOST'), true);
 });
 
-import {policyDraft, consume, resetProfile} from './web/profiles.js';
+import {policyDraft, consume, resetProfile, personalAssignments} from './web/profiles.js';
+
+test('personalAssignments includes only ready assignable roles', () => {
+  const pick = {provider:'codex', model:'gpt-6.2-sol', effort:'xhigh', effortKey:'reasoningEffort'};
+  const personal = {
+    roles: {
+      HOST: {status:'ready', selection:pick},
+      UI_A: {status:'collecting', selection:null},
+      COORDINATOR: {status:'ready', selection:pick},
+    }
+  };
+  assert.deepEqual(personalAssignments(personal), {HOST: pick});
+  assert.deepEqual(personalAssignments(null), {});
+  for (const locale of ['en', 'zh-CN']) {
+    const text = profileCopy(locale);
+    assert.equal(/\p{Script=Han}/u.test(text.personalTitle), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.personalApply), locale === 'zh-CN');
+  }
+});
 
 test('a pending strategy keeps its original revision across an unrelated preset save', () => {
   const policy = {revision:'first', metrics:false, layers:{global:{tier:'deep'}}};

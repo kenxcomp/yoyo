@@ -73,6 +73,24 @@ export function profileCopy(locale) {
     change:p('原选择 → 推荐', 'Current → proposed'),
     unchanged:p('保留原选择', 'Keep current'),
     active:p('当前', 'Active'),
-    compare:p('当前版本推荐', 'Active version recommendation')
+    compare:p('当前版本推荐', 'Active version recommendation'),
+    personalTitle:p('个人实测对比与调优建议', 'Personal comparison calibration'),
+    personalEmpty:p('暂无本地对比样本。开启全局本地统计并在 /t3-retry 断点重试或 UI 双模选择后，将自动汇总胜率与换模流向。',
+      'No local comparison samples yet. Enable global local metrics and use /t3-retry or UI A/B gates to build personal win-rate rankings.'),
+    personalHint:p('仅基于你本机的真实重试与 UI 盲选结果，不自动覆盖配置；点击应用将写入当前范围并保留一键撤销。',
+      'Built from your local retry and UI selection history. Never auto-overwrites; applying writes to this scope with Undo.'),
+    personalSummary:(total, ui, retry) => p(
+      `近 90 天累计 ${total} 次对比（重试 ${retry} · UI 选择 ${ui}）`,
+      `${total} comparisons in 90d (${retry} retries · ${ui} UI picks)`
+    ),
+    personalApply:p('一键应用已达标角色到此范围', 'Apply ready personal picks to scope'),
+    personalCopy:p('复制到自定义草稿', 'Copy personal picks to draft'),
+    personalCollecting:(n, min) => p(`样本收集中 (${n}/${min})`, `Collecting (${n}/${min})`),
+    personalReady:(n) => p(`已达标 (${n} 样本)`, `Ready (${n} samples)`),
+    personalFlows:p('常见换模救场流向', 'Top model replacement flows'),
+    personalStats:(w, pCount, rate, rescues, abandoned) => p(
+      `胜 ${w}/${pCount} (${rate}%) · 救场 ${rescues} · 被换 ${abandoned}`,
+      `${w}/${pCount} wins (${rate}%) · ${rescues} rescues · ${abandoned} replaced`
+    )
   };
 }
