@@ -77,6 +77,10 @@
 
 [Yoyo 插件市场](.agents/plugins/marketplace.json)收录了 [T3 Workflow](plugins/t3-workflow)、[T3 Tri-Plan](plugins/t3-tri-plan) 和 [T3 CR Loop](plugins/t3-cr-loop)。可以单独用一个技能，也可以交给统筹线程串起各个阶段。
 
+![Yoyo 工作流路由图。模型设置和设计交接进入分支统筹，统筹按任务档位把任务分到单线程通道，或依次经过 Tri-Plan、红蓝对抗 TDD 和 CR Loop 三个阶段。CR Loop 可在本地结束、本地合并或创建 PR。收尾清理、自主模式和工作流报告位于流程外围。](docs/images/yoyo-workflow-routing.svg)
+
+*实线是统筹编排的路径。点线表示单独启动某个技能，以及可选的本机观测记录。琥珀色菱形是决策门，开启 `/t3-autonomous-mode` 后可自动处理。*
+
 | 想做什么 | 从这里开始 | 工作方式 |
 | --- | --- | --- |
 | 写代码前先比较方案 | [`/t3-tri-plan`](plugins/t3-tri-plan) | 三个不同模型独立提案，裁判在不知道作者的情况下评选，定稿后再揭晓来源。需要已初始化 `.trellis/` 的项目。 |
