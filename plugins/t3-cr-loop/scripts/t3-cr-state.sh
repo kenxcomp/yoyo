@@ -3660,6 +3660,8 @@ cmd_downgrade_p1() {
       "p1_appeal_pending_fp=$next_pfp" \
       "p1_appeal_pending_classes=$remaining_csv" \
       "p1_appeal_pending_other_classes=$combined_csv" \
+      "dispute_pending_p1=$remaining_csv" \
+      "dispute_pending_other=$combined_csv" \
       "p1_appeal_last_fp=$fp_arg" "p1_appeal_last_round=$pround" \
       "p1_appeal_last_head=$phead" "p1_appeal_last_base_sha=$pbase" \
       "p1_appeal_last_skip_p3=$pp3" "p1_appeal_last_tree_fp=$ptf" \
@@ -3694,6 +3696,8 @@ cmd_downgrade_p1() {
     "risk_pending_tree_fp=$ptf" \
     "risk_pending_head_moves=$phm" \
     "risk_pending_classes=$combined_csv" \
+    "dispute_pending_p1=" \
+    "dispute_pending_other=$combined_csv" \
     "risk_pending_rules_open=$pro" \
     "risk_pending_rules_fp=$prfp" \
     "risk_pending_prev_bch=$ppbch" \

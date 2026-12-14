@@ -2374,6 +2374,36 @@ JSON
   grep -q "autonomous-mode session auto-20261214T112000Z-aaaa1111" "$sdir_auto/scope-whitelist.md" || exit 121
   bash "$ST" mark-converged --base main >/dev/null || exit 122
   bash "$ST" verify-final-gate --base main >/dev/null || exit 123
+
+  # 14h. Synchronize dispute_pending_{p1,other} with downgrade-p1 when switching between downgrade-p1 and adjudicate-scope
+  F14_P1_P2="$TMP/s14-p1-p2.json"
+  cat > "$F14_P1_P2" <<'JSON'
+{"summary":"late p1 and p2","verdict":"findings","findings":[{"severity":"P1","reopens":"","title":"Late P1 copy","location":"app.txt:1","pattern":"copy","still_wrong":"","instances":["app.txt:1"],"fix":"f","prevent":"t"},{"severity":"P2","reopens":"","title":"Late P2 edge","location":"app.txt:2","pattern":"edge","still_wrong":"","instances":["app.txt:2"],"fix":"f","prevent":"t"}],"step_back":[],"out_of_scope":[]}
+JSON
+  git checkout -q -b feat/s14-p1-sync main
+  printf 'ps1\n' >> app.txt && git commit -qam ps1
+  bash "$ST" init >/dev/null || exit 124
+  run_r14 initial-full full "$F14_P2_ONLY" ps1 >/dev/null || exit 125
+  printf 'ps2\n' >> app.txt && git commit -qam ps2
+  run_r14 full full "$F14_P2_ONLY" ps2 >/dev/null || exit 126
+  printf 'ps3\n' >> app.txt && git commit -qam ps3
+  ps_r3=$(run_r14 full full "$F14_P1_P2" ps3) || exit 127
+  p1_fp_ps=$(printf '%s\n' "$ps_r3" | kv P1_APPEAL_FP)
+  p1_cls_ps=$(printf '%s\n' "$ps_r3" | kv P1_APPEAL_CLASSES)
+  dfp_ps=$(printf '%s\n' "$ps_r3" | kv DISPUTE_FP)
+  dcls_ps=$(printf '%s\n' "$ps_r3" | kv DISPUTE_CLASSES)
+  p2_cls_ps=$(printf '%s' "$dcls_ps" | tr ',' '\n' | grep -vx "$p1_cls_ps" | head -n 1)
+  [ -n "$p1_fp_ps" ] && [ -n "$p1_cls_ps" ] && [ -n "$dfp_ps" ] && [ -n "$p2_cls_ps" ] || exit 128
+  # Downgrade the P1 -> then exclude the P2 via adjudicate-scope -> remaining downgraded class MUST stay RISK_ACCEPTABLE=1 (NOT P1!)
+  bash "$ST" downgrade-p1 "$p1_fp_ps" --classes "$p1_cls_ps" --base main --reason "user confirmed copy only" >/dev/null || exit 129
+  ps_adj=$(bash "$ST" adjudicate-scope "$dfp_ps" --classes "$p2_cls_ps" --decision out-of-scope --user-confirmed \
+    --reason "out of scope" --evidence "app.txt:2" --scope-boundary "Ignore P2 edge" --base main) || exit 130
+  [ "$(printf '%s\n' "$ps_adj" | kv RISK_ACCEPTABLE)" = "1" ] || exit 131
+  [ "$(printf '%s\n' "$ps_adj" | kv RISK_CLASSES)" = "$p1_cls_ps" ] || exit 132
+  dg_ps=$(bash "$ST" diagnose --base main) || exit 133
+  [ "$(printf '%s\n' "$dg_ps" | kv P1_APPEAL_ELIGIBLE)" = "0" ] || exit 134
+  [ "$(printf '%s\n' "$dg_ps" | kv RISK_ACCEPTABLE)" = "1" ] || exit 135
+  [ "$(printf '%s\n' "$dg_ps" | kv RISK_CLASSES)" = "$p1_cls_ps" ] || exit 136
 )
 expect "section 14 review boundary injection, anti-over-engineering & DIFF_BLOAT_WARNING, adjudicate-scope, and standard tier" "0" "$?"
 
