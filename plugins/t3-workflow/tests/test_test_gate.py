@@ -135,6 +135,9 @@ class ClassifierTests(unittest.TestCase):
             ("node --test --test-reporter spec", "repo-wide"),
             ("go test ./...", "repo-wide"),
             ("cargo test", "repo-wide"),
+            ("cargo --offline test", "repo-wide"),
+            ("cargo --locked test", "repo-wide"),
+            ("cargo +nightly --offline nextest run", "repo-wide"),
             ("cargo test --workspace", "repo-wide"),
             ("cargo test --workspace -j 4", "repo-wide"),
             ("cargo test --workspace --color always", "repo-wide"),
@@ -931,6 +934,44 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         })
         st_path.write_text(json.dumps(cur), encoding="utf-8")
         comm_state.verify_success(rec, {"event": "task.completed", "stage": 2, "head": head_sha})
+
+        # 5. env -u VAR produces a distinct suiteKey from bare command!
+        sp_plain = test_gate.parse_final_gate_invocation("echo suite-red", None, self.host_wt)
+        sp_unset = test_gate.parse_final_gate_invocation("env -u PLATFORM echo suite-red", None, self.host_wt)
+        self.assertEqual(sp_unset["env_overrides"], {"PLATFORM": None})
+        self.assertNotEqual(
+            test_gate.suite_identity_hash(sp_plain["cwd"], self.host_wt, sp_plain["argv"], sp_plain["env_overrides"]),
+            test_gate.suite_identity_hash(sp_unset["cwd"], self.host_wt, sp_unset["argv"], sp_unset["env_overrides"]),
+        )
+
+        # 6. Non-test build/lint retry without --final-check records verifiedFullRuns pass on recovery!
+        cur["stage"] = "stage2-implementing"
+        st_path.write_text(json.dumps(cur), encoding="utf-8")
+        self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "non-test retry").returncode, 0)
+        before_cnt = len(json.loads(self.tg("status").stdout)["verifiedFullRuns"])
+        self.assertEqual(self.tg("run", "--", sys.executable, "-B", "-c", "print('lint ok')").returncode, 0)
+        after_cnt = len(json.loads(self.tg("status").stdout)["verifiedFullRuns"])
+        self.assertEqual(after_cnt, before_cnt + 1)
+
+        # 7. Real managed runner killed via abort-run --kill succeeds cleanly even when runner settles on SIGTERM!
+        runner = subprocess.Popen(
+            [sys.executable, "-B", str(TG_CLI), "run", "--", sys.executable, "-B", "-c", "import time; time.sleep(30)"],
+            cwd=self.host_wt,
+            env={**os.environ, **self.env},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(lambda: (runner.terminate(), runner.wait(timeout=5)) if runner.poll() is None else None)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            ar_now = json.loads(self.tg("status").stdout).get("activeRun")
+            if isinstance(ar_now, dict) and ar_now.get("pgid", 0) > 0:
+                break
+            time.sleep(0.1)
+        r_kill = self.tg("abort-run", "--kill")
+        self.assertEqual(r_kill.returncode, 0, r_kill.stderr)
+        runner.wait(timeout=5)
+        self.assertIsNone(json.loads(self.tg("status").stdout)["activeRun"])
 
 
 if __name__ == "__main__":

@@ -108,7 +108,7 @@ def suite_identity_hash(effective_cwd, worktree_root, unwrapped_tokens, env_over
         rel = str(Path(effective_cwd).resolve().relative_to(Path(worktree_root).resolve()))
     except ValueError:
         rel = str(Path(effective_cwd).resolve())
-    norm_env = sorted((str(k), str(v)) for k, v in (env_overrides or {}).items())
+    norm_env = sorted((str(k), None if v is None else str(v)) for k, v in (env_overrides or {}).items())
     payload = json.dumps(
         {"cwd": rel, "env": norm_env, "argv": list(unwrapped_tokens)},
         ensure_ascii=False,
@@ -579,8 +579,14 @@ def _peel_env_and_wrappers(tokens, cur_cwd):
                     cwd = (cand if cand.is_absolute() else (cwd / cand)).resolve()
                     idx += 1
                 elif t in ("-u", "--unset") and idx + 1 < len(tokens):
-                    env_overrides.pop(tokens[idx + 1], None)
+                    env_overrides[tokens[idx + 1]] = None
                     idx += 2
+                elif t.startswith("--unset=") and len(t) > 8:
+                    env_overrides[t.split("=", 1)[1]] = None
+                    idx += 1
+                elif t.startswith("-u") and len(t) > 2:
+                    env_overrides[t[2:]] = None
+                    idx += 1
                 elif ENV_ASSIGN_RE.match(t):
                     k, v = t.split("=", 1)
                     env_overrides[k] = v
@@ -1565,10 +1571,25 @@ def classify_segment(raw_segment, tokens, policy):
         return _classify_go_test(tokens[2:], policy)
 
     if cmd0 == "cargo" and len(tokens) > 1:
-        if tokens[1] == "test":
-            return _classify_cargo_test(tokens[2:], policy)
-        if tokens[1] == "nextest" and len(tokens) > 2 and tokens[2] == "run":
-            return _classify_cargo_test(tokens[3:], policy)
+        k = 1
+        cargo_val_flags = {"-C", "--config", "--color", "-Z", "--explain"}
+        while k < len(tokens):
+            tok = tokens[k]
+            if tok.startswith("+"):
+                k += 1
+                continue
+            if tok in cargo_val_flags and k + 1 < len(tokens):
+                k += 2
+                continue
+            if tok.startswith("-"):
+                k += 1
+                continue
+            break
+        if k < len(tokens):
+            if tokens[k] == "test":
+                return _classify_cargo_test(tokens[k + 1 :], policy)
+            if tokens[k] == "nextest" and k + 1 < len(tokens) and tokens[k + 1] == "run":
+                return _classify_cargo_test(tokens[k + 2 :], policy)
         return "non-test", "cargo", 0, ""
 
     if cmd0 in ("gradle", "gradlew"):
@@ -2445,8 +2466,15 @@ def update_active_run_pgid(cwd, *, run_id, pgid):
 
 def abort_active_run(cwd, *, run_id=None, kill_alive=False):
     """Clear a dead/legacy activeRun (or terminate+wait its live process group when kill_alive=True) and revoke lease."""
+    killed_run_id = [None]
+
     def _apply(ctx, tg):
         ar = tg.get("activeRun")
+        if ar is None and killed_run_id[0] is not None:
+            # The managed runner settled its own termination during our kill wait; accept as clean abort!
+            tg["scope"] = "focused-only"
+            tg["lease"] = None
+            return {"aborted": True, "runId": killed_run_id[0], "settledDuringAbort": True}
         require(isinstance(ar, dict), "no activeRun to abort")
         if run_id:
             require(ar.get("runId") == run_id, "activeRun runId mismatch")
@@ -2457,6 +2485,7 @@ def abort_active_run(cwd, *, run_id=None, kill_alive=False):
                 raise ValueError(
                     f"ACTIVE_RUN_PROCESS_ALIVE: activeRun {ar['runId']} (pid={pid}, pgid={pgid}) is still running; wait for exit or pass --kill"
                 )
+            killed_run_id[0] = ar["runId"]
             if pgid > 0:
                 try:
                     os.killpg(pgid, signal.SIGTERM)
@@ -2540,18 +2569,18 @@ def settle_active_run(cwd, *, run_id, command, tier, suite_key, exit_code, durat
                 "reason": "POST_RUN_DRIFT_INVALIDATES_PASS: HEAD or working tree changed during final-gate execution",
             }
 
-        entry = None
-        if tier in ("task-full", "repo-wide", "focused") or final_check:
-            record_tier = tier if tier in ("task-full", "repo-wide") else "task-full"
-            entry = {
-                "headSha": expected_head,
-                "tier": record_tier,
-                "commandHash": suite_key,
-                "commandSummary": command_summary(command),
-                "durationMs": duration_ms,
-                "recordedAt": now_utc(),
-            }
-            tg["verifiedFullRuns"].append(entry)
+        # Every passing managed final-gate run (including focused suites and non-test build/lint retries)
+        # persists verification evidence so post-diagnosis per-suite recovery and --require-verified succeed.
+        record_tier = tier if tier in ("task-full", "repo-wide") else "task-full"
+        entry = {
+            "headSha": expected_head,
+            "tier": record_tier,
+            "commandHash": suite_key,
+            "commandSummary": command_summary(command),
+            "durationMs": duration_ms,
+            "recordedAt": now_utc(),
+        }
+        tg["verifiedFullRuns"].append(entry)
         if tier in ("task-full", "repo-wide"):
             lease = tg.get("lease")
             if isinstance(lease, dict) and lease.get("headSha") == expected_head:
