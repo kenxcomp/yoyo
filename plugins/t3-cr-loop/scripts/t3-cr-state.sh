@@ -4113,11 +4113,12 @@ cmd_tree_clean() {
 }
 
 cmd_verify_final_gate() {
-  base_arg=""; exp_head=""; ign_arg=""
+  base_arg=""; exp_head=""; ign_arg=""; req_ver=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --base) [ $# -ge 2 ] || die "verify-final-gate: --base requires a value"; base_arg="$2"; shift 2 ;;
       --head) [ $# -ge 2 ] || die "verify-final-gate: --head requires a value"; exp_head="$2"; shift 2 ;;
+      --require-verified) req_ver=1; shift ;;
       --ignore-project-config) ign_arg=1; shift ;;
       --use-project-config) ign_arg=0; shift ;;
       *) die "verify-final-gate: unknown arg $1" ;;
@@ -4195,18 +4196,51 @@ cmd_verify_final_gate() {
       my $j = eval { JSON::PP->new->utf8->decode($raw) };
       exit 0 unless ref($j) eq "HASH" && ref($j->{testGate}) eq "HASH";
       my $tg = $j->{testGate};
+      if (defined $tg->{activeRun}) { print "ACTIVE_RUN\n"; exit 0; }
       if (defined $tg->{pendingFailureDiagnosis}) { print "PENDING\n"; exit 0; }
       my $fh_list = ref($tg->{failureHistory}) eq "ARRAY" ? $tg->{failureHistory} : [];
-      my @same = grep { ref($_) eq "HASH" && ($_->{headSha} // "") eq $ARGV[1] } @$fh_list;
-      if (@same) {
-        my $cat = $same[-1]{causeCategory} // "";
+      my $latest_fail = "";
+      for my $item (@$fh_list) {
+        next unless ref($item) eq "HASH" && ($item->{headSha} // "") eq $ARGV[1];
+        my $cat = $item->{causeCategory} // "";
         if ($cat eq "focused-scope-gap" || $cat eq "cross-module-regression" || $cat eq "red-spec-mismatch") {
           print "CODE_DEFECT:$cat\n";
+          exit 0;
+        }
+        my $ts = $item->{diagnosedAt} // $item->{failedAt} // "";
+        $latest_fail = $ts if $ts gt $latest_fail;
+      }
+      if ($ARGV[2] eq "1") {
+        my $vr = ref($tg->{verifiedFullRuns}) eq "ARRAY" ? $tg->{verifiedFullRuns} : [];
+        my $latest_pass = "";
+        my $pass_cnt = 0;
+        for my $r (@$vr) {
+          next unless ref($r) eq "HASH" && ($r->{headSha} // "") eq $ARGV[1];
+          $pass_cnt++;
+          my $ts = $r->{recordedAt} // "";
+          $latest_pass = $ts if $ts gt $latest_pass;
+        }
+        if ($pass_cnt == 0) {
+          print "MISSING_VERIFIED_RUN\n";
+          exit 0;
+        }
+        if (length($latest_fail) && $latest_pass lt $latest_fail) {
+          print "UNREVERIFIED_AFTER_FAILURE\n";
+          exit 0;
         }
       }
-    ' -- "$wf_state_file" "$head" 2>/dev/null || true)
-    if [ "$wf_tg_block" = "PENDING" ]; then
+    ' -- "$wf_state_file" "$head" "$req_ver" 2>/dev/null || true)
+    if [ "$wf_tg_block" = "ACTIVE_RUN" ]; then
+      printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=1\nREASON=final-gate test run still in progress (activeRun)\n' "$head" "$base_sha"
+      exit 1
+    elif [ "$wf_tg_block" = "PENDING" ]; then
       printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=1\nREASON=unresolved final test failure diagnosis required (run t3-test-gate.py record-failure-cause)\n' "$head" "$base_sha"
+      exit 1
+    elif [ "$wf_tg_block" = "MISSING_VERIFIED_RUN" ]; then
+      printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=1\nREASON=no verified final-gate run recorded for current HEAD\n' "$head" "$base_sha"
+      exit 1
+    elif [ "$wf_tg_block" = "UNREVERIFIED_AFTER_FAILURE" ]; then
+      printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=1\nREASON=final-gate failure on current HEAD has not been re-verified after diagnosis\n' "$head" "$base_sha"
       exit 1
     elif [ -n "$wf_tg_block" ]; then
       printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=1\nREASON=diagnosed final test code defect on current HEAD (%s) requires a new commit\n' "$head" "$base_sha" "$wf_tg_block"

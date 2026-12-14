@@ -158,14 +158,26 @@ def verify_success(record, event):
     check_owner(root, record, state)
     require(record["authorized"], "implementation not authorized")
     tg = state.get("testGate") or {}
+    require(tg.get("activeRun") is None, "final-gate test run still in progress")
     require(tg.get("pendingFailureDiagnosis") is None,
             "unresolved final test failure diagnosis required")
-    same_head_failures = [f for f in (tg.get("failureHistory") or []) if f.get("headSha") == head]
-    require(
-        not (same_head_failures and same_head_failures[-1].get("causeCategory") in
-             ("focused-scope-gap", "cross-module-regression", "red-spec-mismatch")),
-        "diagnosed final test code defect on current HEAD requires a new commit",
+    has_code_defect = any(
+        f.get("headSha") == head and f.get("causeCategory") in
+        ("focused-scope-gap", "cross-module-regression", "red-spec-mismatch")
+        for f in (tg.get("failureHistory") or [])
     )
+    require(not has_code_defect,
+            "diagnosed final test code defect on current HEAD requires a new commit")
+    if final:
+        head_failures = [f for f in (tg.get("failureHistory") or []) if f.get("headSha") == head]
+        if head_failures:
+            latest_fail = max((f.get("diagnosedAt") or f.get("failedAt") or "") for f in head_failures)
+            head_passes = [r for r in (tg.get("verifiedFullRuns") or []) if r.get("headSha") == head]
+            latest_pass = max(((r.get("recordedAt") or "") for r in head_passes), default="")
+            require(
+                bool(head_passes) and latest_pass >= latest_fail,
+                "final-gate failure on current HEAD has not been re-verified after diagnosis",
+            )
     if record.get("recoveryTest") and stage >= 2:
         require(any(s.startswith("recovery:") and s[9:].strip() for s in
                     state["planCalibration"]["verifiedTests"]), "missing recovery verification")

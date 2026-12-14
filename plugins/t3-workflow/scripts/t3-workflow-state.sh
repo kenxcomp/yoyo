@@ -19,8 +19,8 @@
 #                                                               (read-only: exact-byte literal-pathspec HEAD blob hash)
 #   record-calibration (--file JSON | --json STR) [--allow-dirty]
 #                                                               (record Implementation-vs-Plan calibration)
-#   update-test-gate (--file JSON | --json STR) [--expected-updated-at TS]
-#                                                               (atomically update validated testGate section with optional CAS)
+#   update-test-gate (--file JSON | --json STR) --expected-revision N
+#                                                               (atomically update validated testGate section with monotonic CAS)
 #   increment-test-blocked                                      (atomically increment testGate.blockedCount under lock)
 #   check-stage-ready --for (stage2|stage3|cleanup)             (read-only: single-snapshot preflight gate; 0=ready, 1=not ready, 2=error)
 #   reset --confirm [--force]                                   (archive/remove state file)
@@ -393,6 +393,7 @@ run_state_perl() {
     my $default_test_gate_ast = sub {
       return $O->({
         scope                   => $S->("focused-only"),
+        revision                => $N->(0),
         lease                   => $NULL->(),
         activeRun               => $NULL->(),
         verifiedFullRuns        => $A->([]),
@@ -545,10 +546,12 @@ run_state_perl() {
       fail2("$w must be a JSON object") unless defined($n) && $n->[0] eq "obj";
       my $h = $n->[1];
       my @req_k = qw(scope lease verifiedFullRuns pendingFailureDiagnosis failureHistory overrides blockedCount);
-      my %allowed = map { $_ => 1 } (@req_k, "activeRun");
+      my %allowed = map { $_ => 1 } (@req_k, "activeRun", "revision");
       for my $k (@req_k) { fail2("$w.$k is required") unless exists $h->{$k}; }
       for my $k (keys %$h) { fail2("unknown key $w.$k") unless $allowed{$k}; }
       $h->{activeRun} = $NULL->() unless exists $h->{activeRun};
+      $h->{revision} = $N->(0) unless exists $h->{revision};
+      $req_nonneg_int->($h->{revision}, "$w.revision");
       my $sc = $req_str->($h->{scope}, "$w.scope");
       fail2("invalid $w.scope '\''$sc'\''") unless $VALID_TG_SCOPE{$sc};
       if ($h->{lease}[0] ne "null") {
@@ -563,12 +566,14 @@ run_state_perl() {
         $req_str->($ls->{expiresAt}, "$w.lease.expiresAt");
       }
       if ($h->{activeRun}[0] ne "null") {
-        my $ar = $req_obj_keys->($h->{activeRun}, "$w.activeRun", [qw(runId headSha treeHash tier commandHash commandSummary startedAt)]);
+        my $ar = $req_obj_keys->($h->{activeRun}, "$w.activeRun", [qw(runId pid headSha treeHash tier suiteKey commandHash commandSummary startedAt)]);
         $req_nonempty_str->($ar->{runId}, "$w.activeRun.runId");
+        $req_pos_int->($ar->{pid}, "$w.activeRun.pid");
         $req_sha->($ar->{headSha}, "$w.activeRun.headSha");
         $req_sha->($ar->{treeHash}, "$w.activeRun.treeHash");
         my $rt = $req_str->($ar->{tier}, "$w.activeRun.tier");
         fail2("invalid $w.activeRun.tier '\''$rt'\''") unless $VALID_TG_RUN_TIER{$rt};
+        $req_nonempty_str->($ar->{suiteKey}, "$w.activeRun.suiteKey");
         $req_nonempty_str->($ar->{commandHash}, "$w.activeRun.commandHash");
         $req_str->($ar->{commandSummary}, "$w.activeRun.commandSummary");
         $req_nonempty_str->($ar->{startedAt}, "$w.activeRun.startedAt");
@@ -727,6 +732,8 @@ run_state_perl() {
         $ast->[1]{stage} = $p->{stage};
         if ($ns eq "stage1-planning" || $ns eq "stage2-implementing" || $ns eq "stage3-cr-pr") {
           $ast->[1]{testGate} = $default_test_gate_ast->() unless exists $ast->[1]{testGate};
+          my $cur_rev = int($ast->[1]{testGate}[1]{revision}[1]);
+          $ast->[1]{testGate}[1]{revision} = $N->($cur_rev + 1);
           $ast->[1]{testGate}[1]{scope} = $S->("focused-only");
           $ast->[1]{testGate}[1]{lease} = $NULL->();
           $ast->[1]{testGate}[1]{activeRun} = $NULL->();
@@ -848,22 +855,25 @@ run_state_perl() {
     }
 
     if ($op eq "update-test-gate") {
-      my ($st_file, $in_file, $wt_raw, $branch_raw, $now, $exp_updated) = @ARGV;
+      my ($st_file, $in_file, $wt_raw, $branch_raw, $now, $exp_rev) = @ARGV;
       my ($wt, $branch) = ($dec_utf8->($wt_raw), $dec_utf8->($branch_raw));
       my $ast = $read_typed_file->($st_file, "state");
       $validate_state_ast->($ast);
       $check_identity->($ast, $wt, $branch, 0);
-      if (defined($exp_updated) && length($exp_updated)) {
-        my $cur_u = $ast->[1]{updatedAt}[1];
-        fail2("STATE_CONFLICT: expected updatedAt=$exp_updated, got $cur_u") unless $cur_u eq $exp_updated;
-      }
+      fail2("update-test-gate requires --expected-revision <non-negative int>")
+        unless defined($exp_rev) && $exp_rev =~ /\A[0-9]+\z/;
+      my $cur_rev = int($ast->[1]{testGate}[1]{revision}[1]);
+      fail2("STATE_CONFLICT: expected testGate.revision=$exp_rev, got $cur_rev")
+        unless $cur_rev == int($exp_rev);
       my $tg_ast = $read_typed_file->($in_file, "testGate payload");
       $validate_test_gate_ast->($tg_ast, "testGate");
+      my $next_rev = $cur_rev + 1;
+      $tg_ast->[1]{revision} = $N->($next_rev);
       $ast->[1]{testGate} = $tg_ast;
       $ast->[1]{updatedAt} = $S->($now);
       $validate_state_ast->($ast);
       $commit_ast_atomically->($st_file, $ast);
-      print "TEST_GATE_SCOPE=" . $tg_ast->[1]{scope}[1] . "\nUPDATED_AT=$now\n";
+      print "TEST_GATE_SCOPE=" . $tg_ast->[1]{scope}[1] . "\nTEST_GATE_REVISION=$next_rev\nUPDATED_AT=$now\n";
       exit 0;
     }
 
@@ -874,11 +884,13 @@ run_state_perl() {
       $validate_state_ast->($ast);
       $check_identity->($ast, $wt, $branch, 0);
       my $cur_cnt = int($ast->[1]{testGate}[1]{blockedCount}[1]);
+      my $cur_rev = int($ast->[1]{testGate}[1]{revision}[1]);
       $ast->[1]{testGate}[1]{blockedCount} = $N->($cur_cnt + 1);
+      $ast->[1]{testGate}[1]{revision} = $N->($cur_rev + 1);
       $ast->[1]{updatedAt} = $S->($now);
       $validate_state_ast->($ast);
       $commit_ast_atomically->($st_file, $ast);
-      print "TEST_GATE_BLOCKED_COUNT=" . ($cur_cnt + 1) . "\n";
+      print "TEST_GATE_BLOCKED_COUNT=" . ($cur_cnt + 1) . "\nTEST_GATE_REVISION=" . ($cur_rev + 1) . "\n";
       exit 0;
     }
 
@@ -1120,13 +1132,14 @@ run_state_perl() {
         my $active_del = scalar(grep { $_->[1]{terminalState}[1] eq "active" } @{$ow->{allDelegates}[1]});
         fail2("cannot record passing calibration while $active_del active delegate(s) remain")
           if $active_del > 0;
-        if (exists $ast->[1]{testGate} && $ast->[1]{testGate}[1]{pendingFailureDiagnosis}[0] ne "null") {
-          fail2("cannot record passing calibration while testGate.pendingFailureDiagnosis is unresolved (run t3-test-gate.py record-failure-cause)");
-        }
         if (exists $ast->[1]{testGate}) {
-          my @same_fh = grep { $_->[1]{headSha}[1] eq $head_sha } @{$ast->[1]{testGate}[1]{failureHistory}[1]};
-          if (@same_fh && $CODE_DEFECT_CAUSE{$same_fh[-1][1]{causeCategory}[1]}) {
-            fail2("cannot record passing calibration on HEAD ($head_sha) with diagnosed code-defect failure ($same_fh[-1][1]{causeCategory}[1]); commit a fix first");
+          fail2("cannot record passing calibration while testGate.activeRun is still in progress")
+            if $ast->[1]{testGate}[1]{activeRun}[0] ne "null";
+          fail2("cannot record passing calibration while testGate.pendingFailureDiagnosis is unresolved (run t3-test-gate.py record-failure-cause)")
+            if $ast->[1]{testGate}[1]{pendingFailureDiagnosis}[0] ne "null";
+          my @code_defects = grep { $_->[1]{headSha}[1] eq $head_sha && $CODE_DEFECT_CAUSE{$_->[1]{causeCategory}[1]} } @{$ast->[1]{testGate}[1]{failureHistory}[1]};
+          if (@code_defects) {
+            fail2("cannot record passing calibration on HEAD ($head_sha) with diagnosed code-defect failure ($code_defects[0][1]{causeCategory}[1]); commit a fix first");
           }
         }
         fail2("calibration.taskDir ($tdir) must match taskMeta.taskDir ($tm->{taskDir}[1])")
@@ -1191,6 +1204,8 @@ run_state_perl() {
         $ast->[1]{stage} = $S->("stage2-calibrated");
         $ast->[1]{mergeState}[1]{lastVerifiedStage} = $S->("calibrated");
         $ast->[1]{testGate} = $default_test_gate_ast->() unless exists $ast->[1]{testGate};
+        my $cur_rev = int($ast->[1]{testGate}[1]{revision}[1]);
+        $ast->[1]{testGate}[1]{revision} = $N->($cur_rev + 1);
         $ast->[1]{testGate}[1]{scope} = $S->("focused-only");
         $ast->[1]{testGate}[1]{lease} = $NULL->();
         $ast->[1]{testGate}[1]{activeRun} = $NULL->();
@@ -1314,12 +1329,15 @@ run_state_perl() {
         $check_stage2_prereqs->();
         push @errs, "activeMergeIntent is still open" if $has_ami;
         push @errs, "active non-terminal delegates remain ($active_del)" if $active_del > 0;
+        if (defined($plain->{testGate}{activeRun})) {
+          push @errs, "final-gate test run is still in progress (activeRun)";
+        }
         if (defined($plain->{testGate}{pendingFailureDiagnosis})) {
           push @errs, "unresolved final test failure diagnosis required (run t3-test-gate.py record-failure-cause)";
         }
-        my @same_fh = grep { $_->{headSha} eq $head_sha } @{$plain->{testGate}{failureHistory}};
-        if (@same_fh && $CODE_DEFECT_CAUSE{$same_fh[-1]{causeCategory}}) {
-          push @errs, "diagnosed final test code defect on current HEAD ($same_fh[-1]{causeCategory}) requires a new commit";
+        my @code_defects = grep { $_->{headSha} eq $head_sha && $CODE_DEFECT_CAUSE{$_->{causeCategory}} } @{$plain->{testGate}{failureHistory}};
+        if (@code_defects) {
+          push @errs, "diagnosed final test code defect on current HEAD ($code_defects[0]{causeCategory}) requires a new commit";
         }
         my $cst = $pc->{status};
         push @errs, "planCalibration.status is '\''$cst'\'' (must be passed or passed-with-notes)"
@@ -1358,12 +1376,15 @@ run_state_perl() {
       } elsif ($for_stage eq "cleanup") {
         push @errs, "activeMergeIntent is still open" if $has_ami;
         push @errs, "active non-terminal delegates remain ($active_del)" if $active_del > 0;
+        if (defined($plain->{testGate}{activeRun})) {
+          push @errs, "final-gate test run is still in progress (activeRun)";
+        }
         if (defined($plain->{testGate}{pendingFailureDiagnosis})) {
           push @errs, "unresolved final test failure diagnosis required (run t3-test-gate.py record-failure-cause)";
         }
-        my @same_fh = grep { $_->{headSha} eq $head_sha } @{$plain->{testGate}{failureHistory}};
-        if (@same_fh && $CODE_DEFECT_CAUSE{$same_fh[-1]{causeCategory}}) {
-          push @errs, "diagnosed final test code defect on current HEAD ($same_fh[-1]{causeCategory}) requires a new commit";
+        my @code_defects = grep { $_->{headSha} eq $head_sha && $CODE_DEFECT_CAUSE{$_->{causeCategory}} } @{$plain->{testGate}{failureHistory}};
+        if (@code_defects) {
+          push @errs, "diagnosed final test code defect on current HEAD ($code_defects[0]{causeCategory}) requires a new commit";
         }
       } else {
         fail2("unknown --for stage '\''$for_stage'\''");
@@ -1510,20 +1531,21 @@ cmd_upsert() {
 
 cmd_update_test_gate() {
   resolve_paths; require_attached_branch
-  infile=""; inline=""; exp_updated=""
+  infile=""; inline=""; exp_rev=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --file) [ $# -ge 2 ] || die "update-test-gate: --file requires a path"; infile="$2"; shift 2 ;;
       --json) [ $# -ge 2 ] || die "update-test-gate: --json requires a JSON string"; inline="$2"; shift 2 ;;
-      --expected-updated-at) [ $# -ge 2 ] || die "update-test-gate: --expected-updated-at requires a value"; exp_updated="$2"; shift 2 ;;
+      --expected-revision) [ $# -ge 2 ] || die "update-test-gate: --expected-revision requires an integer"; exp_rev="$2"; shift 2 ;;
       *) die "update-test-gate: unknown arg $1" ;;
     esac
   done
+  [ -n "$exp_rev" ] || die "update-test-gate: --expected-revision is required"
   check_target_safe "$STATE_FILE"
   [ -f "$STATE_FILE" ] || die "update-test-gate: state file missing ($STATE_FILE) — run init first"
   in_tmp=$(mktemp "${TMPDIR:-/tmp}/t3wf-tg.XXXXXX") || die "cannot create temp file"
   read_json_input_to_file "$infile" "$inline" "$in_tmp"
-  run_state_perl update-test-gate "$STATE_FILE" "$in_tmp" "$WORKTREE_ROOT" "$BRANCH" "$(now_utc)" "$exp_updated"
+  run_state_perl update-test-gate "$STATE_FILE" "$in_tmp" "$WORKTREE_ROOT" "$BRANCH" "$(now_utc)" "$exp_rev"
   rc=$?
   rm -f "$in_tmp"
   return "$rc"

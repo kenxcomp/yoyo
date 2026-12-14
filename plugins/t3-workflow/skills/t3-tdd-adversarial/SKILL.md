@@ -57,7 +57,7 @@ On the verified task branch (never `<TARGET_BRANCH>`):
 
 For protocol tasks use `python3 -B "$PLUGIN_ROOT/scripts/t3-flow.py" project --role blue` or `--role red` on the HOST after freezing the contract. Supply only that projection, the role-specific allowlist, approved contract materials and instructions below. Do not forward the workflow file, peer reasoning, model routing or unrelated history. Both roles read their own contract sources independently.
 
-Generate unique `clientRequestId` per slot, launch Blue & Red in parallel (`isolation: "worktree"`, `mode: "async"`), and register both via `upsert-delegate`. Follow `next` (never poll; retry unconfirmed transport error with exact original `clientRequestId`).
+Generate unique `clientRequestId` per slot, run `python3 -B "$PLUGIN_ROOT/scripts/t3-test-gate.py" mark-delegate --role <role> --client-request-id <id>` before native `isolation: "worktree"` dispatch (ACP fallback does this automatically), launch Blue & Red in parallel (`isolation: "worktree"`, `mode: "async"`), and register both via `upsert-delegate`. Follow `next` (never poll; retry unconfirmed transport error with exact original `clientRequestId`).
 
 > **Process blindness boundary**: local `isolation: "worktree"` shares Git objects/permissions; both briefs MUST instruct reading ONLY own worktree + frozen/brief materials and never inspecting sibling worktrees/refs. All participants obey repo test-runner lock rules.
 

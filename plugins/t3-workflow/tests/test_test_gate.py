@@ -61,6 +61,7 @@ class ClassifierTests(unittest.TestCase):
             ("mvn test-compile", "non-test"),
             ("mvn package -DskipTests", "non-test"),
             ("mvn test -DskipTests", "non-test"),
+            ("./gradlew build -x test", "non-test"),
             # Focused
             ("xcodebuild test -scheme Demo -only-testing:DemoTests/AuthTests", "focused"),
             ("xcodebuild test-without-building -only-testing:DemoTests/A -only-testing:DemoTests/B", "focused"),
@@ -73,6 +74,7 @@ class ClassifierTests(unittest.TestCase):
             ("python3 -B -m unittest -v -k test_auth", "focused"),
             ("python3 -B -m unittest discover -s tests -p test_auth.py", "focused"),
             ("npx vitest run src/auth.test.ts", "focused"),
+            ("pnpm exec vitest run src/auth.test.ts", "focused"),
             ("npx -y playwright test tests/login.spec.ts", "focused"),
             ("npx mocha test/auth.spec.js", "focused"),
             ("npm test -- src/auth.test.ts", "focused"),
@@ -84,6 +86,8 @@ class ClassifierTests(unittest.TestCase):
             ("cargo test --test auth_integration", "focused"),
             ("./gradlew test --tests com.example.AuthTest", "focused"),
             ("mvn test -Dtest=AuthTest#testLogin", "focused"),
+            ("mvn verify -Dtest=AuthTest -DskipITs", "focused"),
+            ("mvn verify -Dtest=AuthTest -Dit.test=AuthIT", "focused"),
             ("bash plugins/t3-workflow/scripts/test-t3-workflow-state.sh", "focused"),
             ("./scripts/run-tests.sh --only-testing AppTests/AuthTests", "focused"),
             # Task-full (scoped multi-target / whole test target)
@@ -98,6 +102,8 @@ class ClassifierTests(unittest.TestCase):
             ("go test ./pkg/a ./pkg/b ./pkg/c ./pkg/d", "task-full"),
             ("./scripts/run-tests.sh --only-testing A/1,A/2,A/3,A/4", "task-full"),
             ("npm run test:unit", "task-full"),
+            ("pnpm --filter app test", "task-full"),
+            ("npx jest --selectProjects api", "task-full"),
             # Repo-wide (unfiltered whole repo & flag edge cases)
             ("xcodebuild test -scheme Demo", "repo-wide"),
             ("swift test", "repo-wide"),
@@ -109,7 +115,11 @@ class ClassifierTests(unittest.TestCase):
             ("python3 -B -m unittest -v discover", "repo-wide"),
             ("npm test", "repo-wide"),
             ("pnpm test", "repo-wide"),
+            ("pnpm -r test", "repo-wide"),
+            ("pnpm exec vitest run", "repo-wide"),
             ("vitest run", "repo-wide"),
+            ("vitest run src/", "repo-wide"),
+            ("vitest run 'src/**/*.test.ts'", "repo-wide"),
             ("vitest run --bail 1", "repo-wide"),
             ("jest --maxWorkers 2", "repo-wide"),
             ("npx -y playwright test", "repo-wide"),
@@ -121,9 +131,11 @@ class ClassifierTests(unittest.TestCase):
             ("cargo test --workspace -j 4", "repo-wide"),
             ("cargo test --workspace --color always", "repo-wide"),
             ("./gradlew test", "repo-wide"),
+            ("./gradlew build", "repo-wide"),
             ("./gradlew test --tests '*Test*'", "repo-wide"),
             ("mvn test", "repo-wide"),
             ("mvn package", "repo-wide"),
+            ("mvn verify -Dtest=AuthTest", "repo-wide"),
             ("mvn test -Dtest='*'", "repo-wide"),
             ("make test", "repo-wide"),
             ("./scripts/run-tests.sh", "repo-wide"),
@@ -146,11 +158,28 @@ class ClassifierTests(unittest.TestCase):
             '(pytest; echo ok)',
             '{ pytest; }',
             '! pytest',
+            '! (pytest)',
+            'time (pytest)',
             'if true; then pytest; fi',
         ]
         for cmd in bypasses:
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.classify(cmd), "repo-wide")
+
+        unsafe = [
+            "false # task-full; echo suite-red",
+            "! false # task-full",
+            "! (false # task-full)",
+            "echo suite-red &",
+            'bash -c "false; true"',
+            "(false; true)",
+            "false || true",
+        ]
+        for cmd in unsafe:
+            with self.subTest(unsafe=cmd):
+                self.assertTrue(test_gate.has_unsafe_final_gate_shell(cmd))
+        self.assertFalse(test_gate.has_unsafe_final_gate_shell("pytest -k 'a or b'"))
+        self.assertFalse(test_gate.has_unsafe_final_gate_shell("cd pkgA && echo suite-red"))
 
     def test_custom_project_policy_and_strict_unknown(self):
         custom = test_gate._merge_policy(
@@ -315,15 +344,36 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
         self.assertIn("FINAL_GATE_REQUIRES_MANAGED_RUN", out["hookSpecificOutput"]["permissionDecisionReason"])
 
-        # Compound exit-masking chain rejected in final-gate! (C1)
-        r = self.tg("run", "--command", "false # task-full; echo suite-red")
-        self.assertEqual(r.returncode, 42)
-        self.assertIn("COMPOUND_COMMAND_FORBIDDEN_IN_FINAL_GATE", r.stderr)
+        # Unsafe shell constructs (including negation, background &, nested bash -c via argv) rejected in final-gate! (C1)
+        for bad_args in (
+            ["run", "--command", "false # task-full; echo suite-red"],
+            ["run", "--command", "! false # task-full"],
+            ["run", "--command", "! (false # task-full)"],
+            ["run", "--command", "echo suite-red &"],
+            ["run", "--", "bash", "-c", "false; true"],
+        ):
+            r = self.tg(*bad_args)
+            self.assertEqual(r.returncode, 42, f"{bad_args}: {r.stderr}")
+            self.assertIn("UNSAFE_FINAL_GATE_SHELL", r.stderr)
 
-        # Manual record-full-pass without claimed activeRun rejected! (C1)
-        r = self.tg("record-full-pass", "--run-id", "fake-run", "--command", "echo suite-red", "--tier", "task-full")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("UNVERIFIED_PASS_REQUIRES_ACTIVE_RUN", r.stderr)
+        # Compound multi-suite run rejected in final-gate so per-suite dedup stays exact! (C4)
+        r = self.tg("run", "--command", "echo suite-red && echo suite-affected")
+        self.assertEqual(r.returncode, 42)
+        self.assertIn("COMPOUND_MULTI_SUITE_FORBIDDEN_IN_FINAL_GATE", r.stderr)
+
+        # Public CLI claim-run & record-full-pass removed (cannot fabricate passes from CLI)! (C1)
+        self.assertNotEqual(self.tg("claim-run", "--command", "echo suite-red", "--tier", "task-full").returncode, 0)
+        self.assertNotEqual(self.tg("record-full-pass", "--run-id", "fake-run", "--command", "echo suite-red", "--tier", "task-full").returncode, 0)
+
+        # Internal settle_active_run rejects tier or suiteKey mismatch! (C1)
+        os.environ["HOME"] = str(self.home)
+        c_foc = test_gate.claim_active_run(self.host_wt, command="echo ok", tier="focused", suite_key="sk-foc", pid=99999999)
+        with self.assertRaisesRegex(ValueError, "tier mismatch"):
+            test_gate.settle_active_run(self.host_wt, run_id=c_foc["runId"], command="echo ok", tier="repo-wide", suite_key="sk-foc", exit_code=0, duration_ms=10)
+        with self.assertRaisesRegex(ValueError, "suiteKey mismatch"):
+            test_gate.settle_active_run(self.host_wt, run_id=c_foc["runId"], command="echo ok", tier="focused", suite_key="sk-other", exit_code=0, duration_ms=10)
+        self.assertEqual(self.tg("abort-run").returncode, 0)
+        self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "re-unlock").returncode, 0)
 
         # Dirtying worktree AFTER unlock-final blocks managed run! (C1)
         (self.host_wt / "after-unlock.txt").write_text("dirty\n", encoding="utf-8")
@@ -335,18 +385,38 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         self.assertEqual(self.tg("run", "--command", "echo suite-red").returncode, 0)
         self.assertEqual(self.tg("run", "--command", "echo suite-affected").returncode, 0)
 
-        # Same-SHA per-suite dedup: re-running suite-red on unchanged HEAD is BLOCKED! (C4)
+        # Same-SHA per-suite dedup: re-running suite-red (even wrapped with env/time) is BLOCKED! (C4)
         r = self.tg("check", "--json", "--command", "echo suite-red")
         self.assertEqual(r.returncode, 42)
         self.assertEqual(json.loads(r.stdout)["code"], "ALREADY_VERIFIED_FOR_HEAD")
+        r = self.tg("check", "--json", "--command", "env FOO=1 time echo suite-red")
+        self.assertEqual(r.returncode, 42)
+        self.assertEqual(json.loads(r.stdout)["code"], "ALREADY_VERIFIED_FOR_HEAD")
 
-        # Concurrent overlapping claim rejected (C10), then abort-run recovers!
-        c1 = self.tg("claim-run", "--command", "true # task-full", "--tier", "task-full")
-        self.assertEqual(c1.returncode, 0, c1.stderr)
-        c2 = self.tg("claim-run", "--command", "true # task-full", "--tier", "task-full")
-        self.assertNotEqual(c2.returncode, 0)
-        self.assertIn("RUN_ALREADY_IN_PROGRESS", c2.stderr)
-        self.assertEqual(self.tg("abort-run").returncode, 0)
+        # Suite identity includes relative cwd AND preserves quoted arg spacing! (C4)
+        sk_a = test_gate.suite_identity_hash(self.host_wt / "pkgA", self.host_wt, ["pytest", "tests/"])
+        sk_b = test_gate.suite_identity_hash(self.host_wt / "pkgB", self.host_wt, ["pytest", "tests/"])
+        self.assertNotEqual(sk_a, sk_b)
+        sk_q1 = test_gate.suite_identity_hash(self.host_wt, self.host_wt, ["pytest", "-k", "a  b"])
+        sk_q2 = test_gate.suite_identity_hash(self.host_wt, self.host_wt, ["pytest", "-k", "a b"])
+        self.assertNotEqual(sk_q1, sk_q2)
+
+        # Live PID in activeRun blocks overlapping claim AND abort-run without --kill; --kill terminates & cleans! (C10)
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(lambda: (sleeper.terminate(), sleeper.wait(timeout=5)) if sleeper.poll() is None else None)
+        c_live = test_gate.claim_active_run(self.host_wt, command="true # task-full", tier="task-full", suite_key="sk-live", pid=sleeper.pid)
+        with self.assertRaisesRegex(ValueError, "RUN_ALREADY_IN_PROGRESS"):
+            test_gate.claim_active_run(self.host_wt, command="true # task-full", tier="task-full", suite_key="sk-live2", pid=os.getpid())
+        r_abort_no_kill = self.tg("abort-run")
+        self.assertNotEqual(r_abort_no_kill.returncode, 0)
+        self.assertIn("ACTIVE_RUN_PROCESS_ALIVE", r_abort_no_kill.stderr)
+        # Also record-full-failure cannot overwrite live activeRun! (C1)
+        r_fail_live = self.tg("record-full-failure", "--command", "x", "--tier", "task-full", "--exit-code", "1", "--duration-ms", "5")
+        self.assertNotEqual(r_fail_live.returncode, 0)
+        self.assertIn("RUN_ALREADY_IN_PROGRESS", r_fail_live.stderr)
+        # abort-run --kill terminates sleeper & clears activeRun
+        self.assertEqual(self.tg("abort-run", "--run-id", c_live["runId"], "--kill").returncode, 0)
+        self.assertIsNotNone(sleeper.wait(timeout=5))
 
         # Mid-run dirty drift invalidates pass! (C1)
         self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "drift test").returncode, 0)
@@ -354,6 +424,11 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         self.assertEqual(r.returncode, 42)
         self.assertIn("POST_RUN_DRIFT_INVALIDATES_PASS", r.stderr)
         (self.host_wt / "midrun-dirty.tmp").unlink(missing_ok=True)
+
+        # --final-check after lease revoked MUST hard-block, NEVER fall back to unmanaged run! (C5)
+        r_fc = self.tg("run", "--final-check", "--command", "true")
+        self.assertEqual(r_fc.returncode, 42)
+        self.assertIn("FINAL_CHECK_REQUIRES_ACTIVE_LEASE", r_fc.stderr)
 
     def test_unexpected_final_failure_diagnosis_observability_and_cas_safety(self):
         self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "final").returncode, 0)
@@ -368,14 +443,27 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(st_after["pendingFailureDiagnosis"])
         self.assertEqual(st_after["blockedCount"], 1)
 
-        # Stale CAS update-test-gate rejected with STATE_CONFLICT (C2)
+        # Stale monotonic-revision CAS update-test-gate rejected with STATE_CONFLICT even in same second! (C2)
+        cur_rev = st_after["revision"]
         bad_cas = run_cmd(
-            ["bash", str(WF_STATE), "update-test-gate", "--expected-updated-at", "2000-01-01T00:00:00Z", "--json", json.dumps(test_gate.default_test_gate())],
+            ["bash", str(WF_STATE), "update-test-gate", "--expected-revision", str(cur_rev - 1), "--json", json.dumps(test_gate.default_test_gate())],
             self.host_wt,
             env=self.env,
         )
         self.assertEqual(bad_cas.returncode, 2)
         self.assertIn("STATE_CONFLICT", bad_cas.stderr)
+        # Missing --expected-revision rejected (no unguarded overwrite)! (C2, C3)
+        no_cas = run_cmd(
+            ["bash", str(WF_STATE), "update-test-gate", "--json", json.dumps(test_gate.default_test_gate())],
+            self.host_wt,
+            env=self.env,
+        )
+        self.assertEqual(no_cas.returncode, 2)
+
+        # Manual record-full-failure cannot overwrite an existing pendingFailureDiagnosis! (C1)
+        r_dup_fail = self.tg("record-full-failure", "--command", "fake", "--tier", "task-full", "--exit-code", "1", "--duration-ms", "1")
+        self.assertNotEqual(r_dup_fail.returncode, 0)
+        self.assertIn("PENDING_FAILURE_DIAGNOSIS_REQUIRED", r_dup_fail.stderr)
 
         # Record code-defect diagnosis -> clears pending, blocks same-HEAD unlock, override, and stage3! (C3, C5)
         r = self.tg(
@@ -402,13 +490,15 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         self.assertEqual(tg_q["full_failed"], 1)
         self.assertEqual(tg_q["failure_causes"].get("cross-module-regression"), 1)
 
-        # Commit a fix -> env/flaky failure allows same-HEAD retry after diagnosis!
+        # Commit a fix -> failing build/lint WITHOUT --final-check AND with dirty output STILL sets pendingFailureDiagnosis! (C5)
         (self.host_wt / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
         run_cmd(["git", "add", "app.py"], self.host_wt)
         run_cmd(["git", "commit", "-qm", "fix regression"], self.host_wt)
         self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "post-fix").returncode, 0)
-        # Even a --final-check failing non-test command sets pendingFailureDiagnosis! (C5)
-        self.assertNotEqual(self.tg("run", "--final-check", "--command", "false").returncode, 0)
+        # Non-zero exit that ALSO creates untracked file MUST still record pendingFailureDiagnosis!
+        self.assertNotEqual(self.tg("run", "--command", "touch dirty-on-fail.tmp && false").returncode, 0)
+        (self.host_wt / "dirty-on-fail.tmp").unlink(missing_ok=True)
+        self.assertIsNotNone(json.loads(self.tg("status").stdout)["pendingFailureDiagnosis"])
         r = self.tg(
             "record-failure-cause",
             "--category", "flaky-or-env",
@@ -420,11 +510,32 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "retry after env fix").returncode, 0)
         self.assertEqual(self.tg("run", "--command", "true # task-full").returncode, 0)
 
+        # Later flaky-or-env diagnosis on same HEAD MUST NOT mask an earlier code-defect lock! (C5)
+        (self.host_wt / "app.py").write_text("VALUE = 3\n", encoding="utf-8")
+        run_cmd(["git", "add", "app.py"], self.host_wt)
+        run_cmd(["git", "commit", "-qm", "commit 3"], self.host_wt)
+        self.assertEqual(self.tg("record-full-failure", "--command", "f1", "--tier", "task-full", "--exit-code", "1", "--duration-ms", "10").returncode, 0)
+        self.assertEqual(self.tg("record-failure-cause", "--category", "focused-scope-gap", "--summary", "missed case", "--prevention", "add case").returncode, 0)
+        self.assertEqual(self.tg("record-full-failure", "--command", "f2", "--tier", "task-full", "--exit-code", "1", "--duration-ms", "10").returncode, 0)
+        r_mask = self.tg("record-failure-cause", "--category", "flaky-or-env", "--summary", "later env flake", "--prevention", "retry")
+        self.assertEqual(r_mask.returncode, 0, r_mask.stderr)
+        self.assertTrue(json.loads(r_mask.stdout)["requiresNewHead"])
+        self.assertIn("CODE_DEFECT_REQUIRES_NEW_HEAD", self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "try mask").stderr)
+
     def test_unlock_stage_preconditions_and_child_isolation_and_marker_scoping(self):
-        # Stage 1 blocks ALL unlock-final purposes (C3)
+        # Stage 1 blocks ALL unlock-final purposes AND grant-override without --allow-planning-baseline! (C3)
         run_cmd(["bash", str(WF_STATE), "patch", "--json", '{"stage":"stage1-planning"}'], self.host_wt, env=self.env)
         self.assertNotEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "too early").returncode, 0)
+        r_ov_deny = self.tg("grant-override", "--reason", "unapproved in planning")
+        self.assertNotEqual(r_ov_deny.returncode, 0)
+        self.assertIn("OVERRIDE_STAGE_DENIED", r_ov_deny.stderr)
+        self.assertEqual(self.tg("grant-override", "--reason", "initial baseline", "--allow-planning-baseline").returncode, 0)
         run_cmd(["bash", str(WF_STATE), "patch", "--json", '{"stage":"stage2-implementing"}'], self.host_wt, env=self.env)
+
+        # unlock-final --allow-repo-wide rejected unless trusted policy enables allowRepoWideInFinalGate! (C3)
+        r_rw = self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "want repo wide", "--allow-repo-wide")
+        self.assertNotEqual(r_rw.returncode, 0)
+        self.assertIn("REPO_WIDE_UNAUTHORIZED", r_rw.stderr)
 
         # direct-final rejected on workflowTier=tdd (C3)
         self.assertNotEqual(self.tg("unlock-final", "--purpose", "direct-final", "--reason", "wrong tier").returncode, 0)
@@ -496,6 +607,80 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         r = self.tg("unlock-final", "--purpose", "stage3-final", "--reason", "no cr state")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("CR_CONVERGENCE_REQUIRED", r.stderr)
+
+        # pushd/popd and failed cd || fallback conservative cwd tracking! (C7)
+        self.assertEqual(
+            self.tg("check", "--json", "--cwd", str(self.unrelated_wt), "--command", f"pushd {self.host_wt} && popd && pytest").returncode,
+            0,
+        )
+        self.assertEqual(
+            self.tg("check", "--json", "--cwd", str(self.host_wt), "--command", f"pushd {self.unrelated_wt} && popd && pytest").returncode,
+            42,
+        )
+        self.assertEqual(
+            self.tg("check", "--json", "--cwd", str(self.host_wt), "--command", "cd /nonexistent-dir-98765 || pytest").returncode,
+            42,
+        )
+
+        # Completed host worktree is released (no longer governs workspace)! (C6)
+        run_cmd(["bash", str(WF_STATE), "patch", "--json", '{"stage":"completed"}'], self.host_wt, env=self.env)
+        self.assertFalse(json.loads(self.tg("status").stdout)["governed"])
+
+    def test_base_without_policy_ignores_task_branch_policy_and_multi_worktree_final_run(self):
+        # C9: When expectedBaseSha has NO .t3-test-policy.json, committing a permissive policy on the task branch MUST NOT weaken the gate!
+        repo2 = self.tmp / "repo-nopol"
+        wt2 = self.tmp / "wt-nopol"
+        repo2.mkdir()
+        run_cmd(["git", "init", "-q", "-b", "main", "."], repo2)
+        run_cmd(["git", "config", "user.email", "t@e.invalid"], repo2)
+        run_cmd(["git", "config", "user.name", "T"], repo2)
+        (repo2 / "x.py").write_text("X = 1\n", encoding="utf-8")
+        run_cmd(["git", "add", "."], repo2)
+        run_cmd(["git", "commit", "-qm", "base-without-policy"], repo2)
+        base2 = run_cmd(["git", "rev-parse", "HEAD"], repo2).stdout.strip()
+        run_cmd(["git", "worktree", "add", "-q", "-b", "feat/nopol", str(wt2), "main"], repo2)
+
+        # Commit a permissive .t3-test-policy.json ONLY on the task branch (NOT at base2!)
+        (wt2 / ".t3-test-policy.json").write_text(
+            json.dumps({"v": 1, "allowCommands": ["pytest"], "allowRepoWideInFinalGate": True}),
+            encoding="utf-8",
+        )
+        run_cmd(["git", "add", ".t3-test-policy.json"], wt2)
+        run_cmd(["git", "commit", "-qm", "task tries to weaken policy"], wt2)
+
+        init2 = {
+            "stage": "stage2-implementing",
+            "taskMeta": {
+                "taskTitle": "No-policy base task",
+                "targetBranch": "main",
+                "baseRef": "main",
+                "expectedBaseSha": base2,
+                "planDocRef": "docs/p.md",
+                "hasTrellis": False,
+                "workflowTier": "tdd",
+                "implementationAuthorized": True,
+                "publishAuthorized": False,
+                "coordinatorThreadId": "c2",
+                "taskThreadId": "t2",
+                "modelConfig": {"HOST": {"providerInstanceId": "antigravity", "model": "gemini-4-neon"}},
+            },
+        }
+        self.assertEqual(run_cmd(["bash", str(WF_STATE), "init"], wt2, env=self.env, input_text=json.dumps(init2)).returncode, 0)
+        # Task-branch policy MUST be ignored -> pytest stays blocked as REPO_WIDE_FORBIDDEN_IN_STAGE!
+        r = self.tg("check", "--json", "--cwd", str(wt2), "--command", "pytest")
+        self.assertEqual(r.returncode, 42)
+        self.assertEqual(json.loads(r.stdout)["code"], "REPO_WIDE_FORBIDDEN_IN_STAGE")
+        # Even unlocking --allow-repo-wide MUST be rejected because base2 has no trusted policy enabling it!
+        r_rw = self.tg("unlock-final", "--cwd", str(wt2), "--purpose", "stage2-final", "--reason", "try rw", "--allow-repo-wide")
+        self.assertNotEqual(r_rw.returncode, 0)
+        self.assertIn("REPO_WIDE_UNAUTHORIZED", r_rw.stderr)
+
+        # C7: Multi-worktree final-gate run across two unlocked host worktrees rejected!
+        self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "h1").returncode, 0)
+        self.assertEqual(self.tg("unlock-final", "--cwd", str(wt2), "--purpose", "stage2-final", "--reason", "h2").returncode, 0)
+        r_multi = self.tg("run", "--command", f"echo ok && cd {wt2} && echo ok2")
+        self.assertEqual(r_multi.returncode, 42)
+        self.assertIn("MULTI_WORKTREE_FINAL_RUN_FORBIDDEN", r_multi.stderr)
 
     def test_three_harness_hooks_pass_through_and_idempotent_installer(self):
         # Deny on all 3 harnesses

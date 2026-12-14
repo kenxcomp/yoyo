@@ -1,14 +1,16 @@
 """Hard-enforced tiered test gate: stage state machine, 3-tier command classifier,
-cross-worktree inheritance, pinned policy loading, multi-harness PreToolUse hooks
-and idempotent hook installer.
+cross-worktree inheritance, base-pinned policy loading, monotonic-revision CAS,
+multi-harness PreToolUse hooks and idempotent hook installer.
 """
 from datetime import datetime, timedelta, timezone
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import subprocess
 import tempfile
 import time
@@ -59,12 +61,12 @@ RUNNER_SCRIPT_RE = re.compile(
     re.IGNORECASE,
 )
 UNKNOWN_TEST_SCRIPT_RE = re.compile(r"(?:^|/)[^/]*test[^/]*\.(?:sh|bash|zsh|py|mjs|cjs|js|rb)$", re.IGNORECASE)
+CONCRETE_JS_FILE_RE = re.compile(r"\.(?:[cm]?[jt]sx?|spec|test)$", re.IGNORECASE)
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 WILDCARD_FILTER_RE = re.compile(r"^[\.\*\+\^\$\?\[\]\(\)\|\\#:/]+$")
 HOOK_MARKER = "t3-test-gate.py"
 ANTIGRAVITY_HOOK_KEY = "yoyo-t3-test-gate"
 DELEGATE_MARKER_TTL_SECONDS = 120
-ACTIVE_RUN_STALE_SECONDS = 6 * 3600
 
 
 def now_utc():
@@ -83,6 +85,7 @@ def parse_utc(text):
 def default_test_gate():
     return {
         "scope": "focused-only",
+        "revision": 0,
         "lease": None,
         "activeRun": None,
         "verifiedFullRuns": [],
@@ -94,13 +97,49 @@ def default_test_gate():
 
 
 def command_hash(cmd):
-    normalized = " ".join(cmd.strip().split())
-    return hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest()
+    return hashlib.sha256(cmd.strip().encode("utf-8", errors="replace")).hexdigest()
+
+
+def suite_identity_hash(effective_cwd, worktree_root, unwrapped_tokens):
+    """Canonical suite identity preserving quoted argument boundaries and relative directory,
+    while ignoring transparent wrapper prefixes (env/time/nohup/xcrun).
+    """
+    try:
+        rel = str(Path(effective_cwd).resolve().relative_to(Path(worktree_root).resolve()))
+    except ValueError:
+        rel = str(Path(effective_cwd).resolve())
+    payload = json.dumps({"cwd": rel, "argv": list(unwrapped_tokens)}, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()
 
 
 def command_summary(cmd, limit=180):
     compact = " ".join(cmd.strip().split())
     return compact if len(compact) <= limit else compact[: limit - 3] + "..."
+
+
+def _pid_is_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return False
+    # Exclude zombie processes (state starts with 'Z') whose parent has not yet reaped them.
+    try:
+        proc = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=2)
+        if proc.returncode != 0:
+            return False
+        stat = proc.stdout.strip()
+        if not stat or stat.startswith("Z"):
+            return False
+    except Exception:
+        pass
+    return True
 
 
 def _check_regex_list(items, name):
@@ -182,14 +221,11 @@ def _read_git_pinned_policy(repo_root, rev):
         return None
 
 
-def _merge_policy(base, layer, *, allow_privilege_expansion=True):
+def _merge_policy(base, layer):
     out = dict(base)
-    for k in ("maxFocusedTargets", "allowWholeTargetInFocused", "strictUnknownScripts"):
+    for k in ("maxFocusedTargets", "allowRepoWideInFinalGate", "allowWholeTargetInFocused", "strictUnknownScripts"):
         if k in layer:
             out[k] = layer[k]
-    if "allowRepoWideInFinalGate" in layer:
-        if allow_privilege_expansion or not layer["allowRepoWideInFinalGate"]:
-            out["allowRepoWideInFinalGate"] = layer["allowRepoWideInFinalGate"]
     for k in ("focusedPatterns", "taskFullPatterns", "repoWidePatterns", "allowCommands"):
         if k in layer:
             out[k] = list(out[k]) + list(layer[k])
@@ -206,13 +242,12 @@ def user_policy_path():
     return Path(override).expanduser() if override else Path.home() / ".config/t3-workflow/test-policy.json"
 
 
-def load_policy(repo_root=None, project_id=None, *, governed=False, base_sha=None, head_sha=None):
+def load_policy(repo_root=None, project_id=None, *, governed=False, base_sha=None):
     """Load merged test-gate policy.
 
-    When governed=True, never reads mutable uncommitted working-tree .t3-test-policy.json:
-    reads the committed policy pinned at base_sha (or head_sha when base_sha has none, without
-    allowing task-branch commits to expand allowRepoWideInFinalGate). User-level config remains
-    the authoritative operator override.
+    When governed=True, ONLY reads repo .t3-test-policy.json pinned at base_sha (expectedBaseSha).
+    If base_sha has no policy file or is unset, never falls back to task-branch HEAD or working tree
+    so a governed task cannot weaken its own enforcement. User-level config remains authoritative.
     """
     merged = json.loads(json.dumps(DEFAULT_POLICY))
     sources = []
@@ -230,14 +265,14 @@ def load_policy(repo_root=None, project_id=None, *, governed=False, base_sha=Non
                 layer = dict(user_data["default"], v=user_data.get("v", 1))
                 try:
                     validate_policy(layer)
-                    merged = _merge_policy(merged, layer, allow_privilege_expansion=True)
+                    merged = _merge_policy(merged, layer)
                     sources.append(str(user_file) + "#default")
                 except ValueError:
                     pass
         else:
             try:
                 validate_policy(user_data)
-                merged = _merge_policy(merged, user_data, allow_privilege_expansion=True)
+                merged = _merge_policy(merged, user_data)
                 sources.append(str(user_file))
             except ValueError:
                 pass
@@ -245,17 +280,11 @@ def load_policy(repo_root=None, project_id=None, *, governed=False, base_sha=Non
     if repo_root is not None:
         proj_data = None
         proj_src = None
-        from_trusted_base = True
         if governed:
             if base_sha:
                 proj_data = _read_git_pinned_policy(repo_root, base_sha)
                 if proj_data is not None:
                     proj_src = f"{repo_root}/.t3-test-policy.json@{base_sha[:12]}"
-            if proj_data is None and head_sha:
-                proj_data = _read_git_pinned_policy(repo_root, head_sha)
-                if proj_data is not None:
-                    proj_src = f"{repo_root}/.t3-test-policy.json@{head_sha[:12]}"
-                    from_trusted_base = (base_sha == head_sha) if base_sha else False
         else:
             proj_file = Path(repo_root) / ".t3-test-policy.json"
             try:
@@ -268,7 +297,7 @@ def load_policy(repo_root=None, project_id=None, *, governed=False, base_sha=Non
         if isinstance(proj_data, dict):
             try:
                 validate_policy(proj_data)
-                merged = _merge_policy(merged, proj_data, allow_privilege_expansion=from_trusted_base)
+                merged = _merge_policy(merged, proj_data)
                 sources.append(proj_src)
             except ValueError:
                 pass
@@ -285,7 +314,7 @@ def load_policy(repo_root=None, project_id=None, *, governed=False, base_sha=Non
                 layer = dict(projects[key], v=user_data.get("v", 1))
                 try:
                     validate_policy(layer)
-                    merged = _merge_policy(merged, layer, allow_privilege_expansion=True)
+                    merged = _merge_policy(merged, layer)
                     sources.append(f"{user_file}#projects.{key}")
                 except ValueError:
                     pass
@@ -363,8 +392,17 @@ def _extract_command_substitutions(text):
     return subs
 
 
+def _prefix_allows_subshell(prefix_text):
+    """Return True if prefix before '(' consists only of whitespace and shell prefixes like '!', 'time', '{', 'if', 'then', 'do'."""
+    stripped = prefix_text.strip()
+    if not stripped:
+        return True
+    toks = stripped.split()
+    return all(t in SHELL_GRAMMAR_PREFIXES or t in TRANSPARENT_WRAPPERS for t in toks)
+
+
 def split_shell_segments_with_ops(command):
-    """Split shell command into [(text, is_subshell, sep_before)] preserving subshells cleanly."""
+    """Split shell command into [(text, is_subshell, sep_before, sep_after)] preserving subshells cleanly."""
     segments = []
     buf = []
     n = len(command)
@@ -373,15 +411,21 @@ def split_shell_segments_with_ops(command):
     in_double = False
     paren_depth = 0
     is_sub = False
+    sub_negated = False
     sep_before = ""
 
     def flush(next_sep=""):
-        nonlocal buf, is_sub, sep_before
+        nonlocal buf, is_sub, sub_negated, sep_before
         seg = "".join(buf).strip()
         if seg:
-            segments.append((seg, is_sub, sep_before))
+            segments.append((seg, is_sub, sep_before, next_sep, sub_negated))
+        elif next_sep == "&" and segments:
+            # Record trailing background '&' on preceding segment!
+            prev_s, prev_sub, prev_bef, _, prev_neg = segments[-1]
+            segments[-1] = (prev_s, prev_sub, prev_bef, "&", prev_neg)
         buf = []
         is_sub = False
+        sub_negated = False
         sep_before = next_sep
 
     while i < n:
@@ -428,9 +472,12 @@ def split_shell_segments_with_ops(command):
                     i += 1
                 continue
             if ch == "(":
-                if paren_depth == 0 and not "".join(buf).strip():
+                prefix_str = "".join(buf)
+                if paren_depth == 0 and _prefix_allows_subshell(prefix_str):
                     paren_depth = 1
                     is_sub = True
+                    sub_negated = any(t == "!" for t in _safe_split_tokens(prefix_str))
+                    buf = []
                     i += 1
                     continue
                 paren_depth += 1
@@ -463,17 +510,41 @@ def split_shell_segments_with_ops(command):
 
 
 def split_shell_segments(command):
-    return [seg for seg, _, _ in split_shell_segments_with_ops(command)]
+    return [seg for seg, _, _, _, _ in split_shell_segments_with_ops(command)]
 
 
-def has_exit_masking_chain(command):
-    """Detect top-level ';', '||', '&', or newline chains that could mask a test failure exit code."""
+def has_unsafe_final_gate_shell(command, depth=0):
+    """Detect shell constructs at ANY nesting depth that could mask a test failure exit code
+    (;, ||, background &, newlines, leading ! negation, or subshell/sh -c hiding those).
+    """
+    if depth > 6:
+        return True
     segs = split_shell_segments_with_ops(command)
-    if len(segs) <= 1:
-        return False
-    for _, _, sep in segs[1:]:
-        if sep in (";", "||", "&", "\n"):
+    for seg, is_sub, sep_before, sep_after, sub_negated in segs:
+        if sep_before in (";", "||", "&", "\n") or sep_after in (";", "||", "&", "\n") or sub_negated:
             return True
+        if is_sub:
+            if has_unsafe_final_gate_shell(seg, depth + 1):
+                return True
+            continue
+        raw_toks = _safe_split_tokens(seg)
+        if any(t == "!" for t in raw_toks[:3]):
+            return True
+        # Inspect inner shell -c / eval strings recursively!
+        unwrapped = _strip_shell_grammar(_strip_redirections(raw_toks))
+        if unwrapped:
+            cmd0 = Path(unwrapped[0]).name
+            if cmd0 in SHELL_BINARIES:
+                for k in range(1, len(unwrapped)):
+                    if unwrapped[k] == "--":
+                        break
+                    if unwrapped[k].startswith("-") and not unwrapped[k].startswith("--") and "c" in unwrapped[k][1:]:
+                        if k + 1 < len(unwrapped) and has_unsafe_final_gate_shell(unwrapped[k + 1], depth + 1):
+                            return True
+                        break
+            if cmd0 == "eval" and len(unwrapped) > 1:
+                if has_unsafe_final_gate_shell(" ".join(unwrapped[1:]), depth + 1):
+                    return True
     return False
 
 
@@ -526,37 +597,63 @@ def _strip_shell_grammar(tokens):
 
 
 def expand_commands(command, base_cwd, depth=0):
-    """Expand a shell command into [(effective_cwd, raw_segment, unwrapped_tokens)] recursively."""
+    """Expand shell command into [(candidate_cwds_tuple, raw_segment, unwrapped_tokens)] recursively.
+
+    Tracks cd, bare cd (~), pushd/popd, isolated subshells, and conditional || fallbacks
+    conservatively so a failed cd branch cannot misroute subsequent test classification.
+    """
     if depth > 6 or not command or not command.strip():
         return []
     results = []
-    cur_cwd = Path(base_cwd)
+    cur_cwd = Path(base_cwd).resolve()
+    dir_stack = []
+    # Conservative set of possible cwds when a prior cd may or may not have succeeded (e.g. cd X || cmd).
+    possible_cwds = [cur_cwd]
 
-    for seg, is_sub, _ in split_shell_segments_with_ops(command):
+    for seg, is_sub, sep_before, _, _ in split_shell_segments_with_ops(command):
         if is_sub:
-            # Subshell (...) runs in an isolated copy of cur_cwd so inner cd does not leak outside.
-            results.extend(expand_commands(seg, cur_cwd, depth + 1))
+            for cand_cwd in possible_cwds:
+                results.extend(expand_commands(seg, cand_cwd, depth + 1))
             continue
 
-        # Also inspect any command substitutions inside this segment.
         for sub in _extract_command_substitutions(seg):
-            results.extend(expand_commands(sub, cur_cwd, depth + 1))
+            for cand_cwd in possible_cwds:
+                results.extend(expand_commands(sub, cand_cwd, depth + 1))
 
         tokens = _strip_shell_grammar(_strip_redirections(_safe_split_tokens(seg)))
         if not tokens:
             continue
 
-        # Track cd / pushd for subsequent segments.
+        # Track cd / pushd / popd conservatively.
         if tokens[0] in ("cd", "pushd"):
+            prev_cwd = cur_cwd
             target = next((t for t in tokens[1:] if not t.startswith("-")), None)
-            if target:
+            if tokens[0] == "pushd":
+                dir_stack.append(prev_cwd)
+            if target is None:
+                cur_cwd = Path.home().resolve()
+            else:
                 cand = Path(target).expanduser()
-                cur_cwd = (cand if cand.is_absolute() else (cur_cwd / cand)).resolve()
-            results.append((cur_cwd, seg, tokens))
+                cur_cwd = (cand if cand.is_absolute() else (prev_cwd / cand)).resolve()
+            # Remember both cur_cwd and prev_cwd in case cd fails and flows into || or ;!
+            possible_cwds = [cur_cwd] if cur_cwd == prev_cwd else [cur_cwd, prev_cwd]
+            results.append((tuple(possible_cwds), seg, tokens))
             continue
 
+        if tokens[0] == "popd":
+            prev_cwd = cur_cwd
+            if dir_stack:
+                cur_cwd = dir_stack.pop()
+            possible_cwds = [cur_cwd] if cur_cwd == prev_cwd else [cur_cwd, prev_cwd]
+            results.append((tuple(possible_cwds), seg, tokens))
+            continue
+
+        # After `cd X && ...`, the `&&` branch only runs if cd succeeded -> narrow back to [cur_cwd].
+        if sep_before == "&&":
+            possible_cwds = [cur_cwd]
+
         # Unwrap leading env vars and transparent command wrappers.
-        seg_cwd = cur_cwd
+        seg_cwds = list(possible_cwds)
         idx = 0
         while idx < len(tokens):
             tok = tokens[idx]
@@ -570,11 +667,11 @@ def expand_commands(command, base_cwd, depth=0):
                     t = tokens[idx]
                     if t in ("-C", "--chdir") and idx + 1 < len(tokens):
                         cand = Path(tokens[idx + 1]).expanduser()
-                        seg_cwd = (cand if cand.is_absolute() else (seg_cwd / cand)).resolve()
+                        seg_cwds = [(cand if cand.is_absolute() else (c / cand)).resolve() for c in seg_cwds]
                         idx += 2
                     elif t.startswith("-C") and len(t) > 2:
                         cand = Path(t[2:]).expanduser()
-                        seg_cwd = (cand if cand.is_absolute() else (seg_cwd / cand)).resolve()
+                        seg_cwds = [(cand if cand.is_absolute() else (c / cand)).resolve() for c in seg_cwds]
                         idx += 1
                     elif t in ("-u", "--unset") and idx + 1 < len(tokens):
                         idx += 2
@@ -604,7 +701,7 @@ def expand_commands(command, base_cwd, depth=0):
                     else:
                         idx += 1
                 if idx < len(tokens):
-                    idx += 1  # duration
+                    idx += 1
                 continue
             if base == "caffeinate":
                 idx += 1
@@ -625,13 +722,13 @@ def expand_commands(command, base_cwd, depth=0):
         if not unwrapped:
             continue
 
-        # Track git -C / make -C directory hints for governing state lookup.
+        # Track git -C / make -C / pnpm -C directory hints.
         first_base = Path(unwrapped[0]).name
-        if first_base in ("git", "make") and len(unwrapped) >= 3:
+        if first_base in ("git", "make", "pnpm") and len(unwrapped) >= 3:
             for k in range(1, len(unwrapped) - 1):
-                if unwrapped[k] == "-C":
+                if unwrapped[k] in ("-C", "--dir"):
                     cand = Path(unwrapped[k + 1]).expanduser()
-                    seg_cwd = (cand if cand.is_absolute() else (seg_cwd / cand)).resolve()
+                    seg_cwds = [(cand if cand.is_absolute() else (c / cand)).resolve() for c in seg_cwds]
                     break
 
         # Recursively expand sh/bash/zsh -c "..." and eval "..."
@@ -646,14 +743,16 @@ def expand_commands(command, base_cwd, depth=0):
                     break
             if c_idx is not None and c_idx + 1 < len(unwrapped):
                 inner = unwrapped[c_idx + 1]
-                results.extend(expand_commands(inner, seg_cwd, depth + 1))
+                for c in seg_cwds:
+                    results.extend(expand_commands(inner, c, depth + 1))
                 continue
         if first_base == "eval" and len(unwrapped) > 1:
             inner = " ".join(unwrapped[1:])
-            results.extend(expand_commands(inner, seg_cwd, depth + 1))
+            for c in seg_cwds:
+                results.extend(expand_commands(inner, c, depth + 1))
             continue
 
-        results.append((seg_cwd, seg, unwrapped))
+        results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped))
     return results
 
 
@@ -661,7 +760,6 @@ def _is_wildcard_filter(val):
     s = val.strip()
     if not s or bool(WILDCARD_FILTER_RE.match(s)) or s in ("*", "**", "all", "ALL"):
         return True
-    # Catch patterns like "*Test*", "*.Test*", "*#*", "**/*"
     if re.fullmatch(r"[\*\.\?/#]+(?:Test[\*\.\?/#]*)?", s, re.IGNORECASE):
         return True
     return False
@@ -697,7 +795,6 @@ def _classify_xcodebuild(tokens, policy):
             f"{policy['maxFocusedTargets']} targets) for focused runs.",
         )
 
-    # Require at least two non-empty slash-separated components (Target/Class) for focused runs.
     whole_target = any(len([p for p in tgt.split("/") if p.strip()]) < 2 for tgt in only_targets)
     if whole_target and not policy["allowWholeTargetInFocused"]:
         return (
@@ -783,7 +880,6 @@ def _classify_pytest(args, policy):
 
 
 def _classify_unittest(args, policy):
-    # Parse pre-subcommand unittest options (-v, -f, -b, -c, -k <pat>, --durations <n>, --locals)
     has_k = False
     rest = []
     i = 0
@@ -855,7 +951,9 @@ def _classify_unittest(args, policy):
 
 def _classify_js_runner(name, args, policy):
     has_filter = False
-    files = []
+    has_select_projects = False
+    concrete_files = []
+    broad_paths = []
     skip_next = False
     filter_flags = {"-t", "--testNamePattern", "--filter", "-g", "--grep"}
     val_flags = {
@@ -865,34 +963,64 @@ def _classify_js_runner(name, args, policy):
         "--shard", "--testPathIgnorePatterns", "--testRunner", "--env",
         "--mode", "--root", "--dir", "--browser", "--retries",
     }
-    for i, tok in enumerate(args):
+    i = 0
+    while i < len(args):
+        tok = args[i]
         if skip_next:
             skip_next = False
+            i += 1
+            continue
+        if tok == "--selectProjects":
+            has_select_projects = True
+            # Consume all non-flag project names following --selectProjects!
+            i += 1
+            while i < len(args) and not args[i].startswith("-") and args[i] != "--":
+                i += 1
+            continue
+        if tok.startswith("--selectProjects="):
+            has_select_projects = True
+            i += 1
             continue
         if tok in filter_flags and i + 1 < len(args):
             if not _is_wildcard_filter(args[i + 1]):
                 has_filter = True
             skip_next = True
+            i += 1
             continue
         if any(tok.startswith(f + "=") for f in filter_flags):
             val = tok.split("=", 1)[1]
             if not _is_wildcard_filter(val):
                 has_filter = True
+            i += 1
             continue
         if tok in val_flags:
             skip_next = True
+            i += 1
             continue
         if tok == "--" or tok.startswith("-") or tok in ("run", "watch", "test"):
+            i += 1
             continue
-        files.append(tok)
+        # Distinguish concrete test files from directories or globs!
+        if "*" in tok or "?" in tok or tok.endswith("/") or not CONCRETE_JS_FILE_RE.search(tok):
+            broad_paths.append(tok)
+        else:
+            concrete_files.append(tok)
+        i += 1
+
     if has_filter:
-        if len(files) > policy["maxFocusedTargets"]:
-            return "task-full", name, len(files), f"Reduce target files for focused {name} runs."
-        return "focused", name, max(1, len(files)), ""
-    if files:
-        if len(files) <= policy["maxFocusedTargets"]:
-            return "focused", name, len(files), ""
-        return "task-full", name, len(files), f"Too many test files ({len(files)} > {policy['maxFocusedTargets']})."
+        if len(concrete_files) > policy["maxFocusedTargets"]:
+            return "task-full", name, len(concrete_files), f"Reduce target files for focused {name} runs."
+        return "focused", name, max(1, len(concrete_files)), ""
+    if concrete_files and not broad_paths:
+        if len(concrete_files) <= policy["maxFocusedTargets"]:
+            return "focused", name, len(concrete_files), ""
+        return "task-full", name, len(concrete_files), f"Too many test files ({len(concrete_files)} > {policy['maxFocusedTargets']})."
+    if broad_paths:
+        if any(p in (".", "./", "src", "src/", "test", "test/", "tests", "tests/") or "*" in p or "?" in p for p in broad_paths):
+            return "repo-wide", name, 0, f"Broad directory/glob selector in {name}; specify concrete test file(s) or -t/-g <pattern>."
+        return "task-full", name, len(broad_paths), f"Directory selector in {name} counts as task-full; specify concrete test file(s)."
+    if has_select_projects:
+        return "task-full", name, 1, f"--selectProjects in {name} runs whole project(s); specify concrete test file(s) or -t <pattern>."
     return "repo-wide", name, 0, f"Pass a specific test file or -t/-g <pattern> for focused {name} runs."
 
 
@@ -928,7 +1056,6 @@ def _classify_go_test(args, policy):
     if any("..." in p or p == "all" for p in pkgs):
         return "repo-wide", "go-test", 0, "Add -run <TestRegex> or a single package path for focused go test runs."
     if not pkgs:
-        # `go test` with no package argument tests only the current package directory.
         return "focused", "go-test", 1, ""
     if len(pkgs) <= policy["maxFocusedTargets"]:
         return "focused", "go-test", len(pkgs), ""
@@ -978,8 +1105,20 @@ def _classify_cargo_test(args, policy):
 
 def _classify_jvm_test(name, tokens, policy):
     if name == "gradle":
+        # Check if tests are explicitly excluded (-x test / --exclude-task test)
+        excluded_test = False
+        for i, t in enumerate(tokens[1:], 1):
+            if t in ("-x", "--exclude-task") and i + 1 < len(tokens) and tokens[i + 1] in ("test", "check"):
+                excluded_test = True
+        if excluded_test:
+            return "non-test", "gradle", 0, ""
+        # Gradle `build`, `check`, and `test` all run tests!
         has_test_task = any(
-            t == "test" or t == "check" or t.endswith(":test") or t.endswith(":check") or t.endswith("Test")
+            t in ("test", "check", "build")
+            or t.endswith(":test")
+            or t.endswith(":check")
+            or t.endswith(":build")
+            or t.endswith("Test")
             for t in tokens[1:] if not t.startswith("-")
         )
         if not has_test_task:
@@ -994,25 +1133,38 @@ def _classify_jvm_test(name, tokens, policy):
                 filters.append(tokens[i].split("=", 1)[1])
             i += 1
         if not filters or any(_is_wildcard_filter(f) for f in filters):
-            return "repo-wide", "gradle", 0, "Add concrete --tests <ClassOrMethod> (not wildcard) for focused Gradle test runs."
+            return "repo-wide", "gradle", 0, "Add concrete --tests <ClassOrMethod> (or -x test for build-only) for focused Gradle runs."
         if len(filters) <= policy["maxFocusedTargets"]:
             return "focused", "gradle", len(filters), ""
         return "task-full", "gradle", len(filters), f"Too many --tests filters ({len(filters)} > {policy['maxFocusedTargets']})."
 
-    # Maven (includes package/install/deploy lifecycles unless tests are skipped!)
-    test_goals = {"test", "verify", "integration-test", "surefire:test", "failsafe:integration-test", "package", "install", "deploy"}
-    has_test_goal = any(t in test_goals for t in tokens[1:] if not t.startswith("-"))
-    if not has_test_goal or any(t in ("-DskipTests", "-DskipTests=true", "-Dmaven.test.skip=true") for t in tokens[1:]):
+    # Maven: distinguish unit-only goals (test, package, surefire:test) vs dual unit+IT goals (verify, integration-test, install, deploy)!
+    unit_goals = {"test", "surefire:test", "package"}
+    it_goals = {"verify", "integration-test", "failsafe:integration-test", "install", "deploy"}
+    goals = [t for t in tokens[1:] if not t.startswith("-")]
+    runs_unit = any(g in unit_goals or g in it_goals for g in goals)
+    runs_it = any(g in it_goals for g in goals)
+    if not runs_unit or any(t in ("-DskipTests", "-DskipTests=true", "-Dmaven.test.skip=true") for t in tokens[1:]):
         return "non-test", "maven", 0, ""
-    dtest = [t.split("=", 1)[1] for t in tokens[1:] if t.startswith("-Dtest=") or t.startswith("-Dit.test=")]
-    if not dtest:
-        return "repo-wide", "maven", 0, "Add -Dtest=<Class#method> (or -DskipTests for build-only) for focused Maven runs."
-    parts = [p.strip() for item in dtest for p in item.split(",") if p.strip()]
-    if not parts or any(_is_wildcard_filter(p) for p in parts):
-        return "repo-wide", "maven", 0, "Avoid wildcard -Dtest=* selectors; specify concrete test classes."
-    if len(parts) <= policy["maxFocusedTargets"]:
-        return "focused", "maven", len(parts), ""
-    return "task-full", "maven", len(parts), f"Too many -Dtest targets ({len(parts)} > {policy['maxFocusedTargets']})."
+
+    skip_its = any(t in ("-DskipITs", "-DskipITs=true") for t in tokens[1:])
+    dtest = [p.strip() for t in tokens[1:] if t.startswith("-Dtest=") for p in t.split("=", 1)[1].split(",") if p.strip()]
+    dit = [p.strip() for t in tokens[1:] if t.startswith("-Dit.test=") for p in t.split("=", 1)[1].split(",") if p.strip()]
+
+    if runs_it and not skip_its:
+        # Both unit and integration tests run unless filtered or skipped!
+        if not dit or any(_is_wildcard_filter(p) for p in dit):
+            return "repo-wide", "maven", 0, "Maven verify/install runs all integration tests; pass -Dit.test=<Class> or -DskipITs with -Dtest=<Class>."
+        if not dtest or any(_is_wildcard_filter(p) for p in dtest):
+            return "repo-wide", "maven", 0, "Maven verify/install runs all unit tests unless -Dtest=<Class> is also specified."
+        total = len(dtest) + len(dit)
+        return ("focused", "maven", total, "") if total <= policy["maxFocusedTargets"] else ("task-full", "maven", total, "Too many Maven test filters.")
+
+    if not dtest or any(_is_wildcard_filter(p) for p in dtest):
+        return "repo-wide", "maven", 0, "Add concrete -Dtest=<Class#method> (or -DskipTests for build-only) for focused Maven runs."
+    if len(dtest) <= policy["maxFocusedTargets"]:
+        return "focused", "maven", len(dtest), ""
+    return "task-full", "maven", len(dtest), f"Too many -Dtest targets ({len(dtest)} > {policy['maxFocusedTargets']})."
 
 
 def _count_flag_targets(tokens, flags):
@@ -1100,7 +1252,6 @@ def classify_segment(raw_segment, tokens, policy):
         return _classify_pytest(tokens[1:], policy)
 
     if cmd0 in ("python", "python3") or re.match(r"^python3\.\d+$", cmd0):
-        # Handle both `-m mod` and combined short flags like `-Bm pytest`, `-uBm unittest`.
         m_idx = None
         for k in range(1, len(tokens)):
             tok = tokens[k]
@@ -1126,7 +1277,6 @@ def classify_segment(raw_segment, tokens, policy):
             return classify_segment(" ".join(sub_tokens), sub_tokens, policy)
 
     if cmd0 in ("npx", "bunx") and len(tokens) > 1:
-        # Skip npx/bunx wrapper flags (-y, --yes, --no, -q, -p <pkg>, --package <pkg>)
         k = 1
         while k < len(tokens):
             t = tokens[k]
@@ -1151,15 +1301,63 @@ def classify_segment(raw_segment, tokens, policy):
         return "non-test", "playwright", 0, ""
 
     if cmd0 in ("npm", "pnpm", "yarn"):
-        sub = tokens[1:]
-        if sub and sub[0] == "run":
+        # Parse leading workspace/recursive flags before subcommand!
+        is_recursive = False
+        has_scoped_filter = False
+        k = 1
+        pm_val_flags = {"--filter", "-F", "-C", "--dir", "--prefix", "--workspace", "-w", "--cwd"}
+        while k < len(tokens):
+            t = tokens[k]
+            if t in ("-r", "--recursive", "--workspaces", "-ws"):
+                is_recursive = True
+                k += 1
+                continue
+            if t in pm_val_flags and k + 1 < len(tokens):
+                if t in ("--filter", "-F", "--workspace", "-w"):
+                    val = tokens[k + 1]
+                    if "*" in val or "..." in val:
+                        is_recursive = True
+                    else:
+                        has_scoped_filter = True
+                k += 2
+                continue
+            if any(t.startswith(f + "=") for f in ("--filter", "--workspace")):
+                val = t.split("=", 1)[1]
+                if "*" in val or "..." in val:
+                    is_recursive = True
+                else:
+                    has_scoped_filter = True
+                k += 1
+                continue
+            if t.startswith("-"):
+                k += 1
+                continue
+            break
+        sub = tokens[k:]
+        if not sub:
+            return "non-test", cmd0, 0, ""
+        # Handle `npm exec` / `pnpm exec` / `yarn exec` / `yarn dlx`
+        if sub[0] in ("exec", "dlx") and len(sub) > 1:
+            rest = sub[1:]
+            if rest and rest[0] == "--":
+                rest = rest[1:]
+            if rest:
+                return classify_segment(" ".join(rest), rest, policy)
+        if sub[0] == "run":
             sub = sub[1:]
         if sub:
             script_name = sub[0]
             if script_name in ("test", "t"):
-                return _classify_js_runner(f"{cmd0}-test", sub[1:], policy)
+                tier, fw, cnt, hint = _classify_js_runner(f"{cmd0}-test", sub[1:], policy)
+                if is_recursive and tier != "focused":
+                    return "repo-wide", f"{cmd0}-recursive-test", 0, f"Recursive {cmd0} test runs all workspace packages; pass a focused file or filter."
+                if has_scoped_filter and tier == "repo-wide":
+                    return "task-full", f"{cmd0}-scoped-test", 1, f"Package-scoped {cmd0} test runs a whole workspace package."
+                return tier, fw, cnt, hint
             if script_name.startswith("test:") or script_name in ("test-all", "test:all", "test:full", "test:e2e", "test:integration", "test:unit"):
                 tier, _, cnt, hint = _classify_js_runner(f"{cmd0}-{script_name}", sub[1:], policy)
+                if is_recursive and tier != "focused":
+                    return "repo-wide", f"{cmd0}-{script_name}", 0, f"Recursive '{script_name}' runs across workspace."
                 if tier == "repo-wide" and script_name not in ("test:all", "test:full", "test-all"):
                     return "task-full", f"{cmd0}-{script_name}", 0, f"Package script '{script_name}' invoked without focus filter."
                 return tier, f"{cmd0}-{script_name}", cnt, hint
@@ -1269,11 +1467,11 @@ def classify_segment(raw_segment, tokens, policy):
 def classify_command(command, cwd, policy):
     """Classify a full shell command string across all segments and nested subshells."""
     expanded = expand_commands(command, cwd)
-    best = ("non-test", "none", 0, "", "", Path(cwd))
-    for seg_cwd, raw_seg, tokens in expanded:
+    best = ("non-test", "none", 0, "", "", Path(cwd), [])
+    for seg_cwds, raw_seg, tokens in expanded:
         tier, fw, cnt, hint = classify_segment(raw_seg, tokens, policy)
         if TIER_RANK[tier] > TIER_RANK[best[0]]:
-            best = (tier, fw, cnt, hint, raw_seg, seg_cwd)
+            best = (tier, fw, cnt, hint, raw_seg, seg_cwds[0], tokens)
     return {
         "tier": best[0],
         "framework": best[1],
@@ -1281,6 +1479,7 @@ def classify_command(command, cwd, policy):
         "hint": best[3],
         "matchedSegment": best[4],
         "effectiveCwd": str(best[5]),
+        "unwrappedTokens": best[6],
         "segments": expanded,
     }
 
@@ -1319,6 +1518,7 @@ def _read_workflow_state_file(path):
         data["testGate"] = default_test_gate()
     else:
         data["testGate"].setdefault("activeRun", None)
+        data["testGate"].setdefault("revision", 0)
     return data
 
 
@@ -1333,7 +1533,6 @@ def _is_ancestor(repo_dir, ancestor_sha, descendant_sha):
 
 
 def _worktree_created_epoch(git_dir):
-    """Best-effort creation/init timestamp of a linked worktree gitdir."""
     candidates = [git_dir / "gitdir", git_dir / "commondir", git_dir]
     times = []
     for p in candidates:
@@ -1363,7 +1562,6 @@ def _active_delegate_marker_matches(common_dir, info):
         if not isinstance(issued_ep, (int, float)):
             dt = parse_utc(marker.get("issuedAt", ""))
             issued_ep = dt.timestamp() if dt else 0.0
-        # Prune expired markers (> DELEGATE_MARKER_TTL_SECONDS) or completed parent workflows.
         state_path = Path(marker.get("parentStateFile", ""))
         state = _read_workflow_state_file(state_path)
         if now_ep - issued_ep > DELEGATE_MARKER_TTL_SECONDS or not state or state.get("stage") in ("completed", "cleaned-up"):
@@ -1372,7 +1570,6 @@ def _active_delegate_marker_matches(common_dir, info):
             except OSError:
                 pass
             continue
-        # Never hijack a pre-existing unrelated worktree that existed before dispatch!
         existing_wts = set(marker.get("existingWorktrees") or [])
         if info["gitDir"].name in existing_wts:
             continue
@@ -1387,9 +1584,7 @@ def _active_delegate_marker_matches(common_dir, info):
 def _build_ctx(role, info, state_file, state, matched_by=None):
     pid = project_key(info["worktreeRoot"])
     base_sha = (state.get("taskMeta") or {}).get("expectedBaseSha") or None
-    policy, sources = load_policy(
-        info["worktreeRoot"], pid, governed=True, base_sha=base_sha, head_sha=info["head"]
-    )
+    policy, sources = load_policy(info["worktreeRoot"], pid, governed=True, base_sha=base_sha)
     res = {
         "role": role,
         "info": info,
@@ -1405,7 +1600,14 @@ def _build_ctx(role, info, state_file, state, matched_by=None):
 
 
 def discover_context(cwd):
-    """Discover governing Yoyo workflow state for cwd (host worktree or inherited child worktree)."""
+    """Discover governing Yoyo workflow state for cwd.
+
+    Precedence:
+    1. Active registered delegate / replaySlot in any active workflow under git-common-dir -> child-delegate.
+    2. Direct <git-dir>/t3-workflow-state.json (active stage, matching worktreeRoot & taskBranch) -> host.
+    3. Pre-registration linked-worktree window (exact contractSha / unpopulated delegate slot / fresh marker) -> child-delegate.
+    Completed and cleaned-up workflows release the worktree cleanly.
+    """
     start = Path(cwd).expanduser()
     if not start.exists():
         return None
@@ -1413,18 +1615,6 @@ def discover_context(cwd):
     if not info:
         return None
 
-    direct_file = info["gitDir"] / "t3-workflow-state.json"
-    direct_state = _read_workflow_state_file(direct_file)
-    if direct_state is not None:
-        if direct_state.get("stage") == "cleaned-up":
-            return None
-        # Verify worktreeRoot and branch identity so switching branches doesn't misapply another task's gate.
-        wt_match = Path(direct_state.get("worktreeRoot", "")).resolve() == info["worktreeRoot"]
-        br_match = (not info["branch"]) or (direct_state.get("taskBranch") == info["branch"])
-        if wt_match and br_match:
-            return _build_ctx("host", info, direct_file, direct_state)
-
-    # Not a matching host worktree: check if this worktree is a child delegate under the same git-common-dir.
     cdir = info["gitCommonDir"]
     candidates = []
     root_state = cdir / "t3-workflow-state.json"
@@ -1440,7 +1630,7 @@ def discover_context(cwd):
     cur_wt = str(info["worktreeRoot"])
     is_linked = info["gitDir"] != info["gitCommonDir"]
 
-    # Pass 1: exact match against registered active delegates or replay slots.
+    # Pass 1: registered active child delegates ALWAYS take precedence over any stale local state file!
     for sf in candidates:
         st = _read_workflow_state_file(sf)
         if not st or st.get("stage") in ("completed", "cleaned-up"):
@@ -1453,7 +1643,18 @@ def discover_context(cwd):
             if r.get("disposition") == "active" and r.get("canonicalWorktreePath") == cur_wt:
                 return _build_ctx("child-delegate", info, sf, st, matched_by="replay-slot")
 
-    # Pass 2: pre-registration race window for linked worktrees branched from an active contractSha or fresh worktree dispatch.
+    # Pass 2: direct host worktree state file (completed & cleaned-up release the worktree cleanly).
+    direct_file = info["gitDir"] / "t3-workflow-state.json"
+    direct_state = _read_workflow_state_file(direct_file)
+    if direct_state is not None:
+        if direct_state.get("stage") in ("completed", "cleaned-up"):
+            return None
+        wt_match = Path(direct_state.get("worktreeRoot", "")).resolve() == info["worktreeRoot"]
+        br_match = (not info["branch"]) or (direct_state.get("taskBranch") == info["branch"])
+        if wt_match and br_match:
+            return _build_ctx("host", info, direct_file, direct_state)
+
+    # Pass 3: pre-registration linked-worktree window only.
     if is_linked:
         for sf in candidates:
             st = _read_workflow_state_file(sf)
@@ -1461,8 +1662,14 @@ def discover_context(cwd):
                 continue
             csha = (st.get("mergeState") or {}).get("contractSha", "")
             base_sha = (st.get("taskMeta") or {}).get("expectedBaseSha", "")
-            # Only treat contractSha ancestry as delegate binding when contractSha is a distinct task commit (not main/base).
-            if csha and csha != base_sha and _is_ancestor(info["worktreeRoot"], csha, info["head"]):
+            if not (csha and csha != base_sha):
+                continue
+            # Match freshly created child worktree at contractSha OR while an active worktree delegate lacks a recorded path.
+            has_unregistered_delegate = any(
+                d.get("terminalState") == "active" and d.get("hasWorktree") and not d.get("canonicalWorktreePath")
+                for d in ((st.get("ownership") or {}).get("allDelegates") or [])
+            )
+            if info["head"] == csha or (has_unregistered_delegate and _is_ancestor(info["worktreeRoot"], csha, info["head"])):
                 return _build_ctx("child-delegate", info, sf, st, matched_by="contract-ancestor")
         marker_hit = _active_delegate_marker_matches(cdir, info)
         if marker_hit is not None:
@@ -1528,8 +1735,8 @@ def _detect_segment_tampering(raw_seg, tokens, ctx):
     if ctx["role"] == "child-delegate":
         if any(Path(t).name == "t3-test-gate.py" for t in tokens):
             forbidden_ops = {
-                "unlock-final", "grant-override", "record-full-pass",
-                "record-full-failure", "record-failure-cause", "claim-run", "abort-run",
+                "unlock-final", "grant-override", "record-full-failure",
+                "record-failure-cause", "abort-run",
             }
             if any(op in forbidden_ops for op in tokens):
                 return (
@@ -1560,22 +1767,21 @@ def _lease_valid(tg, head_sha):
     return True, lease
 
 
-def _already_verified(tg, head_sha, tier, cmd_hash=None):
-    """Per-(HEAD, suite) dedup: blocks re-running the same commandHash on the same HEAD,
-    or re-running repo-wide after a repo-wide pass on the same HEAD, while permitting distinct
-    task-full suites (e.g. Red suite + affected suite + second platform) once each.
+def _already_verified(tg, head_sha, tier, suite_key=None):
+    """Per-(HEAD, canonical suiteKey) dedup: blocks re-running the exact same suite (same relative cwd + unwrapped argv)
+    on the same HEAD, or re-running repo-wide after a repo-wide pass on the same HEAD.
     """
     for rec in reversed(tg.get("verifiedFullRuns") or []):
         if rec.get("headSha") != head_sha:
             continue
-        if cmd_hash and rec.get("commandHash") == cmd_hash:
+        if suite_key and rec.get("commandHash") == suite_key:
             return rec
         if tier == "repo-wide" and rec.get("tier") == "repo-wide":
             return rec
     return None
 
 
-def _evaluate_segment_in_ctx(raw_seg, tokens, ctx, full_command=None):
+def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx):
     tamper = _detect_segment_tampering(raw_seg, tokens, ctx)
     state = ctx["state"]
     tg = state["testGate"]
@@ -1600,6 +1806,7 @@ def _evaluate_segment_in_ctx(raw_seg, tokens, ctx, full_command=None):
         }
 
     tier, fw, cnt, hint = classify_segment(raw_seg, tokens, ctx["policy"])
+    skey = suite_identity_hash(seg_cwd, ctx["info"]["worktreeRoot"], tokens)
     base_res = {
         "governed": True,
         "role": ctx["role"],
@@ -1611,6 +1818,9 @@ def _evaluate_segment_in_ctx(raw_seg, tokens, ctx, full_command=None):
         "targetCount": cnt,
         "hint": hint,
         "matchedSegment": raw_seg,
+        "effectiveCwd": str(seg_cwd),
+        "suiteKey": skey,
+        "unwrappedTokens": list(tokens),
         "context": ctx,
     }
 
@@ -1643,10 +1853,8 @@ def _evaluate_segment_in_ctx(raw_seg, tokens, ctx, full_command=None):
 
     lease_ok, lease = _lease_valid(tg, head)
     is_override = bool(lease_ok and lease and lease.get("purpose") == "override")
-    cmd_h = command_hash(full_command or raw_seg)
-    seg_h = command_hash(raw_seg)
 
-    prev = _already_verified(tg, head, tier, cmd_h) or _already_verified(tg, head, tier, seg_h)
+    prev = _already_verified(tg, head, tier, skey)
     if prev is not None and not is_override:
         return dict(
             base_res,
@@ -1684,7 +1892,7 @@ def _evaluate_segment_in_ctx(raw_seg, tokens, ctx, full_command=None):
             reason=(
                 f"Unfiltered repo-wide test run ({fw}) is blocked even in final-gate "
                 f"(HEAD={head[:12]}). Final-gate unlocks task-scoped full tests (Red-team + change-affected suites), "
-                "not whole-repository suites, unless explicitly authorized via --allow-repo-wide or allowRepoWideInFinalGate."
+                "not whole-repository suites, unless explicitly authorized via operator policy or grant-override."
             ),
         )
 
@@ -1698,7 +1906,7 @@ def _evaluate_segment_in_ctx(raw_seg, tokens, ctx, full_command=None):
 
 
 def evaluate_command(command, cwd):
-    """Evaluate EVERY expanded segment against its own effective worktree context."""
+    """Evaluate EVERY expanded segment against ALL its candidate worktree contexts."""
     expanded = expand_commands(command, cwd)
     ctx_cache = {}
 
@@ -1709,22 +1917,35 @@ def evaluate_command(command, cwd):
         return ctx_cache[key]
 
     best_allowed = None
+    governed_worktrees = []
+    full_suite_keys = []
     any_governed = False
-    for seg_cwd, raw_seg, tokens in expanded:
-        ctx = ctx_for(seg_cwd)
-        if ctx is None:
-            continue
-        any_governed = True
-        res = _evaluate_segment_in_ctx(raw_seg, tokens, ctx, full_command=command)
-        if not res["allowed"]:
-            return res
-        if best_allowed is None or TIER_RANK.get(res["tier"], -1) > TIER_RANK.get(best_allowed["tier"], -1):
-            best_allowed = res
+    for seg_cwds, raw_seg, tokens in expanded:
+        for seg_cwd in seg_cwds:
+            ctx = ctx_for(seg_cwd)
+            if ctx is None:
+                continue
+            any_governed = True
+            wt_str = str(ctx["info"]["worktreeRoot"])
+            if wt_str not in governed_worktrees:
+                governed_worktrees.append(wt_str)
+            res = _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx)
+            if not res["allowed"]:
+                res["governedWorktrees"] = governed_worktrees
+                res["fullSuiteCount"] = len(full_suite_keys)
+                return res
+            if res["tier"] in ("task-full", "repo-wide"):
+                sk = res.get("suiteKey")
+                if sk and sk not in full_suite_keys:
+                    full_suite_keys.append(sk)
+            if best_allowed is None or TIER_RANK.get(res["tier"], -1) > TIER_RANK.get(best_allowed["tier"], -1):
+                best_allowed = res
 
     if best_allowed is not None:
+        best_allowed["governedWorktrees"] = governed_worktrees
+        best_allowed["fullSuiteCount"] = len(full_suite_keys)
         return best_allowed
 
-    # Fallback: check initial cwd if command had no segments (e.g. empty).
     if not any_governed:
         init_ctx = ctx_for(Path(cwd))
         if init_ctx is not None:
@@ -1738,6 +1959,9 @@ def evaluate_command(command, cwd):
                 "tier": "non-test",
                 "code": "ALLOWED_NON_TEST",
                 "reason": "Allowed.",
+                "effectiveCwd": str(Path(cwd).resolve()),
+                "suiteKey": command_hash(command),
+                "governedWorktrees": [str(init_ctx["info"]["worktreeRoot"])],
                 "context": init_ctx,
             }
 
@@ -1747,6 +1971,7 @@ def evaluate_command(command, cwd):
         "code": "UNGOVERNED",
         "tier": "non-test",
         "reason": "No active Yoyo workflow state governs this workspace.",
+        "governedWorktrees": [],
     }
 
 
@@ -1766,11 +1991,17 @@ def format_block_message(result):
 
 # ---------------------------------------------- State Machine Transitions ----
 
-def _save_test_gate_cas(worktree_root, tg, expected_updated_at):
+class ConflictError(ValueError):
+    pass
+
+
+def _save_test_gate_cas(worktree_root, tg, expected_revision):
     script = ROOT / "scripts/t3-workflow-state.sh"
-    args = ["bash", str(script), "update-test-gate", "--json", encode(tg)]
-    if expected_updated_at:
-        args.extend(["--expected-updated-at", expected_updated_at])
+    args = [
+        "bash", str(script), "update-test-gate",
+        "--expected-revision", str(int(expected_revision)),
+        "--json", encode(tg),
+    ]
     proc = subprocess.run(
         args,
         cwd=worktree_root,
@@ -1787,37 +2018,33 @@ def _save_test_gate_cas(worktree_root, tg, expected_updated_at):
     return proc.stdout.strip()
 
 
-class ConflictError(ValueError):
-    pass
-
-
-def _mutate_host_test_gate(cwd, mutator, *, allow_cwd_override=False):
-    """Execute a read-validate-commit transition with optimistic CAS retries under flock."""
-    for _ in range(5):
-        ctx = _require_host_context(cwd, allow_cwd_override=allow_cwd_override)
-        wt = ctx["info"]["worktreeRoot"]
-        expected_updated = ctx["state"].get("updatedAt", "")
-        tg = json.loads(json.dumps(ctx["state"]["testGate"]))
-        tg.setdefault("activeRun", None)
-        result = mutator(ctx, tg)
-        try:
-            _save_test_gate_cas(wt, tg, expected_updated)
-            return ctx, result
-        except ConflictError:
-            continue
-    raise ValueError("STATE_CONFLICT: concurrent testGate updates exceeded retry limit")
-
-
-def _require_host_context(cwd, *, allow_cwd_override=False):
-    # Prevent child-delegate privilege escalation via `--cwd <host-worktree>`.
-    if not allow_cwd_override:
-        proc_ctx = discover_context(os.getcwd())
-        if proc_ctx is not None and proc_ctx["role"] == "child-delegate":
-            raise ValueError("CHILD_WORKTREE_CANNOT_UNLOCK: child delegate process cannot mutate host testGate state")
+def _require_host_context(cwd):
+    # Always verify process cwd is NOT a child delegate (prevents --cwd <host> privilege escalation).
+    proc_ctx = discover_context(os.getcwd())
+    if proc_ctx is not None and proc_ctx["role"] == "child-delegate":
+        raise ValueError("CHILD_WORKTREE_CANNOT_UNLOCK: child delegate process cannot mutate host testGate state")
     ctx = discover_context(cwd)
     require(ctx is not None, "no active Yoyo workflow state in this worktree")
     require(ctx["role"] == "host", "CHILD_WORKTREE_CANNOT_UNLOCK: operation allowed only in host worktree")
     return ctx
+
+
+def _mutate_host_test_gate(cwd, mutator):
+    """Execute a read-validate-commit transition with monotonic-revision CAS retries under flock."""
+    for _ in range(5):
+        ctx = _require_host_context(cwd)
+        wt = ctx["info"]["worktreeRoot"]
+        tg = json.loads(json.dumps(ctx["state"]["testGate"]))
+        tg.setdefault("activeRun", None)
+        expected_rev = int(tg.get("revision", 0))
+        tg["revision"] = expected_rev
+        result = mutator(ctx, tg)
+        try:
+            _save_test_gate_cas(wt, tg, expected_rev)
+            return ctx, result
+        except ConflictError:
+            continue
+    raise ValueError("STATE_CONFLICT: concurrent testGate updates exceeded retry limit")
 
 
 def _require_clean_tree(worktree_root):
@@ -1826,14 +2053,15 @@ def _require_clean_tree(worktree_root):
     require(not rest, "working tree must be clean for final-gate operation")
 
 
-def _latest_head_code_defect(tg, head):
-    same_head = [f for f in (tg.get("failureHistory") or []) if f.get("headSha") == head]
-    if same_head and same_head[-1].get("causeCategory") in CODE_DEFECT_CAUSES:
-        return same_head[-1]
+def _has_head_code_defect(tg, head):
+    """Return the first diagnosed code-defect on `head` (never maskable by a later env diagnosis)."""
+    for f in (tg.get("failureHistory") or []):
+        if f.get("headSha") == head and f.get("causeCategory") in CODE_DEFECT_CAUSES:
+            return f
     return None
 
 
-def _verify_cr_final_gate(ctx, *, cr_base=None, required=False):
+def _verify_cr_final_gate(ctx, *, cr_base=None):
     cr_script = ROOT.parent / "t3-cr-loop/scripts/t3-cr-state.sh"
     wt = ctx["info"]["worktreeRoot"]
     branch = ctx["info"]["branch"]
@@ -1844,9 +2072,7 @@ def _verify_cr_final_gate(ctx, *, cr_base=None, required=False):
         if cand.is_file():
             cr_state_file = cand
     if cr_state_file is None:
-        if required:
-            raise ValueError("CR_CONVERGENCE_REQUIRED: stage3-final in stage3-cr-pr requires initialized and converged t3-cr-loop state")
-        return
+        raise ValueError("CR_CONVERGENCE_REQUIRED: stage3-final requires initialized and converged t3-cr-loop state")
     require(cr_script.is_file(), "t3-cr-state.sh missing for stage3-final verification")
     base = cr_base or ctx["state"]["taskMeta"].get("baseRef") or ctx["state"]["taskMeta"].get("targetBranch")
     require(bool(base), "stage3-final unlock requires --base or taskMeta.baseRef when CR state is active")
@@ -1882,9 +2108,12 @@ def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl
                 f"cannot unlock final-gate while stage is '{stage}'")
         require(tg["pendingFailureDiagnosis"] is None,
                 "PENDING_FAILURE_DIAGNOSIS_REQUIRED: record root cause via record-failure-cause before re-unlocking")
+        existing_ar = tg.get("activeRun")
+        if isinstance(existing_ar, dict) and _pid_is_alive(existing_ar.get("pid")):
+            raise ValueError(f"RUN_ALREADY_IN_PROGRESS: active run {existing_ar['runId']} is still alive")
         _require_clean_tree(wt)
 
-        defect = _latest_head_code_defect(tg, head)
+        defect = _has_head_code_defect(tg, head)
         if defect is not None:
             raise ValueError(
                 f"CODE_DEFECT_REQUIRES_NEW_HEAD: failure on HEAD {head[:12]} was diagnosed as "
@@ -1892,6 +2121,10 @@ def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl
             )
 
         if allow_repo_wide:
+            require(
+                bool(ctx["policy"].get("allowRepoWideInFinalGate")),
+                "REPO_WIDE_UNAUTHORIZED: --allow-repo-wide requires trusted policy allowRepoWideInFinalGate=true (or explicit grant-override)",
+            )
             prev_rw = _already_verified(tg, head, "repo-wide")
             if prev_rw is not None:
                 raise ValueError(
@@ -1900,9 +2133,9 @@ def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl
 
         active_delegates = [d for d in (ow.get("allDelegates") or []) if d.get("terminalState") == "active"]
         if purpose == "stage3-final":
-            require(stage in ("stage3-cr-pr", "stage2-calibrated"),
-                    f"stage3-final unlock requires stage3-cr-pr or stage2-calibrated (got {stage})")
-            _verify_cr_final_gate(ctx, cr_base=cr_base, required=(stage == "stage3-cr-pr"))
+            require(stage == "stage3-cr-pr",
+                    f"stage3-final unlock requires stage3-cr-pr (got {stage})")
+            _verify_cr_final_gate(ctx, cr_base=cr_base)
         elif purpose == "stage2-final":
             require(stage in ("stage2-implementing", "stage2-calibrated"),
                     f"stage2-final unlock requires stage2-implementing or stage2-calibrated (got {stage})")
@@ -1913,11 +2146,14 @@ def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl
             require(meta.get("workflowTier") == "small-direct" and stage == "stage2-implementing",
                     "direct-final requires workflowTier=small-direct in stage2-implementing")
             require(bool(meta.get("implementationAuthorized")), "implementationAuthorized must be true for direct-final")
+            require(not active_delegates, f"cannot unlock direct-final while {len(active_delegates)} active delegate(s) remain")
+            require(ms.get("activeMergeIntent") is None, "cannot unlock direct-final while activeMergeIntent is open")
         elif purpose == "standard-final":
             require(meta.get("workflowTier") == "single-track" and stage in ("stage2-implementing", "stage2-calibrated"),
                     "standard-final requires workflowTier=single-track in stage2-implementing or stage2-calibrated")
             require(bool(meta.get("implementationAuthorized")), "implementationAuthorized must be true for standard-final")
             require(not active_delegates, f"cannot unlock standard-final while {len(active_delegates)} active delegate(s) remain")
+            require(ms.get("activeMergeIntent") is None, "cannot unlock standard-final while activeMergeIntent is open")
 
         issued = datetime.now(timezone.utc)
         expires = (issued + timedelta(seconds=ttl_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ") if ttl_seconds > 0 else ""
@@ -1937,15 +2173,24 @@ def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl
     return res
 
 
-def grant_override(cwd, *, reason, allow_repo_wide=False, runs=1, ttl_seconds=1800):
+def grant_override(cwd, *, reason, allow_repo_wide=False, allow_planning_baseline=False, runs=1, ttl_seconds=1800):
     require(isinstance(reason, str) and reason.strip(), "non-empty --reason is required for override")
     require(type(runs) is int and 1 <= runs <= 5, "override runs must be 1..5")
 
     def _apply(ctx, tg):
         head = ctx["info"]["head"]
+        stage = ctx["state"]["stage"]
+        meta = ctx["state"]["taskMeta"]
+        require(stage not in ("completed", "cleaned-up"), f"cannot grant override while stage is '{stage}'")
+        if stage == "stage1-planning":
+            require(allow_planning_baseline,
+                    "OVERRIDE_STAGE_DENIED: grant-override in stage1-planning requires explicit --allow-planning-baseline")
+        else:
+            require(bool(meta.get("implementationAuthorized")),
+                    "OVERRIDE_UNAUTHORIZED: implementationAuthorized must be true before granting override")
         require(tg["pendingFailureDiagnosis"] is None,
                 "PENDING_FAILURE_DIAGNOSIS_REQUIRED: record root cause via record-failure-cause first")
-        defect = _latest_head_code_defect(tg, head)
+        defect = _has_head_code_defect(tg, head)
         if defect is not None:
             raise ValueError(
                 f"CODE_DEFECT_REQUIRES_NEW_HEAD: failure on HEAD {head[:12]} was diagnosed as "
@@ -1975,9 +2220,11 @@ def grant_override(cwd, *, reason, allow_repo_wide=False, runs=1, ttl_seconds=18
     return res
 
 
-def claim_active_run(cwd, *, command, tier):
-    """Atomically claim activeRun under flock before executing a final-gate command."""
+def claim_active_run(cwd, *, command, tier, suite_key, pid=None):
+    """Internal atomic activeRun claim under flock. Never replaces an activeRun whose PID is still alive."""
     require(tier in TIERS, "invalid run tier")
+    owner_pid = int(pid) if pid is not None else os.getpid()
+    require(owner_pid > 0, "valid pid required")
 
     def _apply(ctx, tg):
         wt = ctx["info"]["worktreeRoot"]
@@ -1990,17 +2237,16 @@ def claim_active_run(cwd, *, command, tier):
 
         existing = tg.get("activeRun")
         if isinstance(existing, dict):
-            started = parse_utc(existing.get("startedAt", ""))
-            is_stale = started is not None and (datetime.now(timezone.utc) - started).total_seconds() > ACTIVE_RUN_STALE_SECONDS
-            if not is_stale:
+            if _pid_is_alive(existing.get("pid")):
                 raise ValueError(
-                    f"RUN_ALREADY_IN_PROGRESS: active run {existing['runId']} is already running on HEAD {existing['headSha'][:12]}"
+                    f"RUN_ALREADY_IN_PROGRESS: active run {existing['runId']} (pid={existing['pid']}) is still running on HEAD {existing['headSha'][:12]}"
                 )
+            # Only reclaim if previous owner PID is confirmed dead!
 
         cmd_h = command_hash(command)
         is_override = lease.get("purpose") == "override"
         if tier in ("task-full", "repo-wide") and not is_override:
-            prev = _already_verified(tg, head, tier, cmd_h)
+            prev = _already_verified(tg, head, tier, suite_key)
             if prev is not None:
                 raise ValueError(
                     f"ALREADY_VERIFIED_FOR_HEAD: HEAD {head[:12]} already passed this {prev['tier']} suite at {prev['recordedAt']}"
@@ -2009,26 +2255,43 @@ def claim_active_run(cwd, *, command, tier):
         run_id = str(uuid4())
         tg["activeRun"] = {
             "runId": run_id,
+            "pid": owner_pid,
             "headSha": head,
             "treeHash": tree_hash,
             "tier": tier,
+            "suiteKey": suite_key,
             "commandHash": cmd_h,
             "commandSummary": command_summary(command),
             "startedAt": now_utc(),
         }
-        return {"claimed": True, "runId": run_id, "headSha": head, "treeHash": tree_hash, "commandHash": cmd_h}
+        return {"claimed": True, "runId": run_id, "pid": owner_pid, "headSha": head, "treeHash": tree_hash, "suiteKey": suite_key}
 
-    _, res = _mutate_host_test_gate(cwd, _apply, allow_cwd_override=True)
+    _, res = _mutate_host_test_gate(cwd, _apply)
     return res
 
 
-def abort_active_run(cwd, *, run_id=None):
-    """Clear an interrupted activeRun and revoke lease for safety."""
+def abort_active_run(cwd, *, run_id=None, kill_alive=False):
+    """Clear a dead activeRun (or terminate+wait a live one when kill_alive=True) and revoke lease."""
     def _apply(ctx, tg):
         ar = tg.get("activeRun")
         require(isinstance(ar, dict), "no activeRun to abort")
         if run_id:
             require(ar.get("runId") == run_id, "activeRun runId mismatch")
+        pid = ar.get("pid")
+        if _pid_is_alive(pid):
+            if not kill_alive:
+                raise ValueError(
+                    f"ACTIVE_RUN_PROCESS_ALIVE: activeRun {ar['runId']} (pid={pid}) is still running; wait for exit or pass --kill"
+                )
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and _pid_is_alive(pid):
+                time.sleep(0.05)
+            if _pid_is_alive(pid):
+                raise ValueError(f"ACTIVE_RUN_PROCESS_ALIVE: pid={pid} did not exit after SIGTERM")
         tg["activeRun"] = None
         tg["scope"] = "focused-only"
         tg["lease"] = None
@@ -2038,8 +2301,12 @@ def abort_active_run(cwd, *, run_id=None):
     return res
 
 
-def settle_active_run(cwd, *, run_id, command, tier, exit_code, duration_ms):
-    """Atomically settle a claimed final-gate run, verifying zero HEAD/tree/dirty drift."""
+def settle_active_run(cwd, *, run_id, command, tier, suite_key, exit_code, duration_ms):
+    """Atomically settle a claimed final-gate run verifying runId, tier, suiteKey, commandHash, and zero drift.
+
+    If exit_code != 0 (even when working tree also drifted!), ALWAYS revokes lease and records
+    pendingFailureDiagnosis so failing runs can never escape root-cause diagnosis.
+    """
     require(isinstance(run_id, str) and run_id.strip(), "run_id required")
     require(type(duration_ms) is int and duration_ms >= 0, "duration_ms must be non-negative int")
     require(type(exit_code) is int, "exit_code must be int")
@@ -2050,19 +2317,39 @@ def settle_active_run(cwd, *, run_id, command, tier, exit_code, duration_ms):
         ar = tg.get("activeRun")
         require(isinstance(ar, dict) and ar.get("runId") == run_id,
                 "UNVERIFIED_PASS_REQUIRES_ACTIVE_RUN: no matching claimed activeRun for runId")
+        require(ar.get("tier") == tier, f"activeRun tier mismatch (claimed={ar.get('tier')}, settled={tier})")
+        require(ar.get("suiteKey") == suite_key, "activeRun suiteKey mismatch")
+        require(ar.get("commandHash") == command_hash(command), "command does not match claimed activeRun")
         expected_head = ar["headSha"]
         expected_tree = ar["treeHash"]
-        expected_hash = ar["commandHash"]
-        require(command_hash(command) == expected_hash, "command does not match claimed activeRun")
 
-        # Always clear activeRun on settlement.
         tg["activeRun"] = None
 
-        # Verify zero drift during execution!
         live_tree = git(wt, "rev-parse", "--verify", f"{live_head}^{{tree}}")
         porc = git(wt, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")
         dirty = [line for line in porc.splitlines() if line.strip() and not re.match(r"^\?\? \.cr-loop-handoff-round-[0-9]+\.md$", line)]
-        if live_head != expected_head or live_tree != expected_tree or dirty:
+        drifted = (live_head != expected_head) or (live_tree != expected_tree) or bool(dirty)
+
+        # Non-zero exit ALWAYS records pendingFailureDiagnosis (even if the failing run also dirtied files)!
+        if exit_code != 0:
+            record_tier = tier if tier in ("task-full", "repo-wide") else "task-full"
+            suffix = " [drifted]" if drifted else ""
+            pending = {
+                "headSha": expected_head,
+                "tier": record_tier,
+                "commandHash": suite_key,
+                "commandSummary": command_summary(command + suffix),
+                "exitCode": max(1, exit_code),
+                "durationMs": duration_ms,
+                "failedAt": now_utc(),
+                "diagnosisRequired": True,
+            }
+            tg["scope"] = "focused-only"
+            tg["lease"] = None
+            tg["pendingFailureDiagnosis"] = pending
+            return {"drifted": drifted, "failureRecorded": True, "pendingFailureDiagnosis": pending}
+
+        if drifted:
             tg["scope"] = "focused-only"
             tg["lease"] = None
             return {
@@ -2071,58 +2358,31 @@ def settle_active_run(cwd, *, run_id, command, tier, exit_code, duration_ms):
                 "reason": "POST_RUN_DRIFT_INVALIDATES_PASS: HEAD or working tree changed during final-gate execution",
             }
 
-        if exit_code == 0:
-            entry = None
-            if tier in ("task-full", "repo-wide"):
-                entry = {
-                    "headSha": expected_head,
-                    "tier": tier,
-                    "commandHash": expected_hash,
-                    "commandSummary": command_summary(command),
-                    "durationMs": duration_ms,
-                    "recordedAt": now_utc(),
-                }
-                tg["verifiedFullRuns"].append(entry)
-                lease = tg.get("lease")
-                if isinstance(lease, dict) and lease.get("headSha") == expected_head:
-                    rem = int(lease.get("remainingRuns", 1)) - 1
-                    if rem > 0:
-                        lease["remainingRuns"] = rem
-                    else:
-                        tg["lease"] = None
-                        tg["scope"] = "focused-only"
+        entry = None
+        if tier in ("task-full", "repo-wide"):
+            entry = {
+                "headSha": expected_head,
+                "tier": tier,
+                "commandHash": suite_key,
+                "commandSummary": command_summary(command),
+                "durationMs": duration_ms,
+                "recordedAt": now_utc(),
+            }
+            tg["verifiedFullRuns"].append(entry)
+            lease = tg.get("lease")
+            if isinstance(lease, dict) and lease.get("headSha") == expected_head:
+                rem = int(lease.get("remainingRuns", 1)) - 1
+                if rem > 0:
+                    lease["remainingRuns"] = rem
                 else:
                     tg["lease"] = None
                     tg["scope"] = "focused-only"
-            return {"drifted": False, "recorded": True, "entry": entry, "scope": tg["scope"]}
+            else:
+                tg["lease"] = None
+                tg["scope"] = "focused-only"
+        return {"drifted": False, "recorded": True, "entry": entry, "scope": tg["scope"]}
 
-        # Non-zero exit during active final-gate: ALWAYS revoke lease and require root-cause diagnosis!
-        record_tier = tier if tier in ("task-full", "repo-wide") else "task-full"
-        pending = {
-            "headSha": expected_head,
-            "tier": record_tier,
-            "commandHash": expected_hash,
-            "commandSummary": command_summary(command),
-            "exitCode": max(1, exit_code),
-            "durationMs": duration_ms,
-            "failedAt": now_utc(),
-            "diagnosisRequired": True,
-        }
-        tg["scope"] = "focused-only"
-        tg["lease"] = None
-        tg["pendingFailureDiagnosis"] = pending
-        return {"drifted": False, "failureRecorded": True, "pendingFailureDiagnosis": pending}
-
-    _, res = _mutate_host_test_gate(cwd, _apply, allow_cwd_override=True)
-    return res
-
-
-def record_full_pass(cwd, *, run_id, command, tier, duration_ms):
-    """Record a passed full run strictly against a matching claimed activeRun."""
-    require(tier in ("task-full", "repo-wide"), "tier must be task-full or repo-wide")
-    res = settle_active_run(cwd, run_id=run_id, command=command, tier=tier, exit_code=0, duration_ms=duration_ms)
-    if res.get("drifted"):
-        raise ValueError(res["reason"])
+    _, res = _mutate_host_test_gate(cwd, _apply)
     return res
 
 
@@ -2132,6 +2392,13 @@ def record_full_failure(cwd, *, command, tier, exit_code, duration_ms):
     require(type(duration_ms) is int and duration_ms >= 0, "duration_ms must be non-negative int")
 
     def _apply(ctx, tg):
+        ar = tg.get("activeRun")
+        if isinstance(ar, dict) and _pid_is_alive(ar.get("pid")):
+            raise ValueError(f"RUN_ALREADY_IN_PROGRESS: cannot overwrite live activeRun {ar['runId']}")
+        require(
+            tg.get("pendingFailureDiagnosis") is None,
+            "PENDING_FAILURE_DIAGNOSIS_REQUIRED: resolve existing failure diagnosis before recording another failure",
+        )
         head = ctx["info"]["head"]
         pending = {
             "headSha": head,
@@ -2175,7 +2442,7 @@ def record_failure_cause(cwd, *, category, summary, prevention_hint):
         }
         tg["failureHistory"].append(record_item)
         tg["pendingFailureDiagnosis"] = None
-        requires_new_head = category in CODE_DEFECT_CAUSES
+        requires_new_head = category in CODE_DEFECT_CAUSES or _has_head_code_defect(tg, pending["headSha"]) is not None
         return {
             "diagnosed": True,
             "record": record_item,
@@ -2297,7 +2564,6 @@ def _is_yoyo_hook_entry(entry):
 
 
 def _install_claude_or_codex(config_path, harness, script_path, mode):
-    """Safely merge/check/uninstall Yoyo PreToolUse Bash hook in Claude settings.json or Codex hooks.json."""
     expected_cmd = _hook_command_for(harness, script_path)
     exists = config_path.exists()
     if exists:
@@ -2378,7 +2644,6 @@ def _install_claude_or_codex(config_path, harness, script_path, mode):
 
 
 def _install_antigravity(config_path, script_path, mode):
-    """Safely merge/check/uninstall Yoyo PreToolUse run_command hook in Antigravity hooks.json."""
     expected_cmd = _hook_command_for("antigravity", script_path)
     exists = config_path.exists()
     if exists:
@@ -2425,7 +2690,6 @@ def _install_antigravity(config_path, script_path, mode):
 
 
 def manage_hooks(*, harnesses, mode="install", project_root=None, home_dir=None, script_path=None):
-    """Install, check, or uninstall PreToolUse test-gate hooks across Claude/Antigravity/Codex."""
     require(mode in ("install", "check", "uninstall"), "invalid hook mode")
     home = Path(home_dir).expanduser().resolve() if home_dir else Path.home().resolve()
     script = Path(script_path).resolve() if script_path else (ROOT / "scripts/t3-test-gate.py").resolve()

@@ -315,6 +315,7 @@
       ],
       "properties": {
         "scope": { "type": "string", "enum": ["focused-only", "final-gate"] },
+        "revision": { "type": "integer", "minimum": 0 },
         "lease": {
           "type": ["object", "null"],
           "additionalProperties": false,
@@ -335,12 +336,14 @@
         "activeRun": {
           "type": ["object", "null"],
           "additionalProperties": false,
-          "required": ["runId", "headSha", "treeHash", "tier", "commandHash", "commandSummary", "startedAt"],
+          "required": ["runId", "pid", "headSha", "treeHash", "tier", "suiteKey", "commandHash", "commandSummary", "startedAt"],
           "properties": {
             "runId": { "type": "string", "minLength": 1 },
+            "pid": { "type": "integer", "minimum": 1 },
             "headSha": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
             "treeHash": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
             "tier": { "type": "string", "enum": ["focused", "task-full", "repo-wide", "non-test"] },
+            "suiteKey": { "type": "string", "minLength": 1 },
             "commandHash": { "type": "string", "minLength": 1 },
             "commandSummary": { "type": "string" },
             "startedAt": { "type": "string", "minLength": 1 }
