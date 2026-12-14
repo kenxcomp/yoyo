@@ -5,6 +5,7 @@ import time
 
 from . import review_stats
 from .contribution import OWNER
+from .review_evidence import close_time
 from .insights import DAY, GROUP_LIMIT, folders
 from .store import digest, read_existing
 
@@ -45,8 +46,11 @@ def rounds(project, since, now, health, min_followup_days):
             elif min_followup_days and "cr" in groups:
                 end = next((e for e in events if e["kind"] == "cr_end"), None)
                 # Old open rounds are missing evidence, not recent completions.
-                anchor = end["at"] if end else min(e["at"] for e in events)
-                if anchor > now - min_followup_days * DAY:
+                anchor = close_time(end) if end else min(e["at"] for e in events)
+                if not anchor:
+                    health["unknown_followup"] += 1
+                    context_only = True
+                elif anchor > now - min_followup_days * DAY:
                     health["insufficient_followup"] += 1
                     context_only = True
             if context_only:
@@ -74,11 +78,8 @@ def apply_receipt(route, receipt):
 
 
 def enrich_review(events):
-    usage = {(e["slot"], e["attempt"]): e for e in events if e["kind"] == "cr_usage"}
     checks = {(e["slot"], e["finding"]): e for e in events if e["kind"] == "cr_check"}
     for event in events:
-        if event["kind"] == "cr_slot":
-            apply_receipt(event, usage.get((event["slot"], event["attempt"])))
         if event["kind"] == "cr_finding":
             check = checks.get((event["slot"], event["finding"]))
             if check:

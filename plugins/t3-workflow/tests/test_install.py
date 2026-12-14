@@ -83,6 +83,7 @@ class Installation(unittest.TestCase):
             ("t3-workflow", "communication/cards.py"),
             ("t3-workflow", "scripts/t3-insights.py"),
             ("t3-workflow", "observability/insights.py"),
+            ("t3-workflow", "observability/review_evidence.py"),
             ("t3-workflow", "references/insights.md"),
             ("t3-workflow", "references/model-calibration.md"),
             ("t3-tri-plan", "scripts/lib/BlindReport.pm"),

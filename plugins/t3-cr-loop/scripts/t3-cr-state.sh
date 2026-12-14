@@ -67,6 +67,12 @@ cr_receipt_scope() {
   if [ -n "${T3_MODEL_WORKFLOW:-}" ]; then printf 'bound'; else printf 'standalone'; fi
 }
 
+# Timing is optional. A minimal Perl installation must still seal the round.
+cr_receipt_time_ms() {
+  perl -MTime::HiRes -e 'print int(Time::HiRes::time() * 1000)' 2>/dev/null \
+    || printf 't3-cr-state: review timing unavailable (gate unchanged)\n' >&2
+}
+
 # The observer sees only committed state. It never determines a gate, and
 # a standalone install has no Python or workflow collector requirement.
 observe_cr() {
@@ -2077,10 +2083,11 @@ cmd_claim_slot() {
     $s->{rawInputSha256} = "";
     $s->{reason} = "";
     $s->{dispatchedAt} = $now;
+    $s->{observeScope} = $ARGV[10];
     open(my $oh, ">:raw", $out) or die "cannot write $out\n";
     print $oh $J->pretty->canonical->encode($obj);
     close $oh or die "cannot close $out\n";
-  ' -- "$af" "$atmp" "$slot" "$attempt" "$owner" "$prov" "$model" "$opts" "$crid" "$(now_utc)" \
+  ' -- "$af" "$atmp" "$slot" "$attempt" "$owner" "$prov" "$model" "$opts" "$crid" "$(now_utc)" "$(cr_receipt_scope)" \
     || { rm -f "$atmp"; die "claim-slot CAS failed"; }
   mv "$atmp" "$af" || { rm -f "$atmp"; die "claim-slot: failed replacing $af"; }
   observe_cr slot "$d" "$slot"
@@ -2120,10 +2127,12 @@ cmd_record_dispatch() {
     $s->{taskId} = $tid;
     $s->{childThreadId} = $ctid;
     $s->{childRunId} = $crid;
+    # A running heartbeat or a return from waiting reuses this dispatch.
+    $s->{observeScope} = $ARGV[8];
     open(my $oh, ">:raw", $out) or die "cannot write $out\n";
     print $oh $J->pretty->canonical->encode($obj);
     close $oh or die "cannot close $out\n";
-  ' -- "$af" "$atmp" "$slot" "$attempt" "$owner" "$tid" "$ctid" "$crid" \
+  ' -- "$af" "$atmp" "$slot" "$attempt" "$owner" "$tid" "$ctid" "$crid" "$(cr_receipt_scope)" \
     || { rm -f "$atmp"; die "record-dispatch CAS failed"; }
   mv "$atmp" "$af" || { rm -f "$atmp"; die "record-dispatch: failed replacing $af"; }
   observe_cr slot "$d" "$slot"
@@ -2364,6 +2373,38 @@ cmd_round_summary() {
   ' -- "$af"
 }
 
+# Both explicit cancellation and HEAD drift close the round. Only a new
+# transition can assign eligibility or time, including for each slot.
+seal_aborted_round() {
+  perl -MJSON::PP -e '
+    use strict; use warnings;
+    my ($af, $out, $status, $owner, $reason, $scope, $closed) = @ARGV;
+    my $J = JSON::PP->new->utf8;
+    open(my $fh, "<:raw", $af) or die "cannot read $af\n"; local $/; my $obj = $J->decode(<$fh>); close $fh;
+    if ($status eq "cancelled") {
+      die "owner mismatch\n" unless ($obj->{ownerThreadId} // "") eq $owner;
+    }
+    if ($obj->{status} eq "active") {
+      $obj->{status} = $status;
+      $obj->{observeScope} = $scope;
+      $obj->{closedMs} = int($closed) if length($scope) && length($closed);
+      if ($status eq "cancelled") {
+        $obj->{cancelReason} = $reason;
+        for my $s (values %{$obj->{slots}}) {
+          next unless $s->{state} =~ /^(unclaimed|dispatching|running|waiting|cancel_requested)$/;
+          $s->{state} = "cancelled";
+          $s->{observeScope} = $scope;
+        }
+      } else {
+        $obj->{driftReason} = $reason;
+      }
+    }
+    open(my $oh, ">:raw", $out) or die "cannot write $out\n";
+    print $oh $J->pretty->canonical->encode($obj);
+    close $oh or die "cannot close $out\n";
+  ' -- "$@" "$(cr_receipt_scope)" "$(cr_receipt_time_ms)"
+}
+
 cmd_cancel_round() {
   resolve_paths; ensure_state
   [ $# -ge 1 ] || die "cancel-round: ROUND_DIR required"
@@ -2379,22 +2420,7 @@ cmd_cancel_round() {
   [ -n "$owner" ] || die "cancel-round: --owner required"
   af="$d/active_round.json"; [ -f "$af" ] || die "cancel-round: missing $af"
   atmp="$af.tmp.$$"
-  perl -MJSON::PP -e '
-    use strict; use warnings;
-    my ($af, $out, $owner, $reason) = @ARGV;
-    my $J = JSON::PP->new->utf8;
-    open(my $fh, "<:raw", $af) or die "cannot read $af\n"; local $/; my $obj = $J->decode(<$fh>); close $fh;
-    die "owner mismatch\n" unless ($obj->{ownerThreadId} // "") eq $owner;
-    $obj->{status} = "cancelled";
-    $obj->{cancelReason} = $reason;
-    for my $k (@{$obj->{slotOrder}}) {
-      my $s = $obj->{slots}{$k};
-      $s->{state} = "cancelled" if $s->{state} =~ /^(unclaimed|dispatching|running|waiting|cancel_requested)$/;
-    }
-    open(my $oh, ">:raw", $out) or die "cannot write $out\n";
-    print $oh $J->pretty->canonical->encode($obj);
-    close $oh or die "cannot close $out\n";
-  ' -- "$af" "$atmp" "$owner" "$reason" || { rm -f "$atmp"; die "cancel-round failed"; }
+  seal_aborted_round "$af" "$atmp" cancelled "$owner" "$reason" || { rm -f "$atmp"; die "cancel-round failed"; }
   mv "$atmp" "$af" || { rm -f "$atmp"; die "cancel-round: failed replacing $af"; }
   if [ "$(sget active_round_dir)" = "$d" ]; then
     stmp="$STATE.tmp.$$"
@@ -2510,17 +2536,7 @@ cmd_finish() {
   if [ -n "$drift" ]; then
     # Mark round drifted and clear active_round_dir so next run does not loop in PURPOSE=resume!
     atmp="$af.tmp.$$"
-    perl -MJSON::PP -e '
-      use strict; use warnings;
-      my ($af, $out, $reason) = @ARGV;
-      my $J = JSON::PP->new->utf8;
-      open(my $fh, "<:raw", $af) or die "cannot read $af\n"; local $/; my $obj = $J->decode(<$fh>); close $fh;
-      $obj->{status} = "drifted";
-      $obj->{driftReason} = $reason;
-      open(my $oh, ">:raw", $out) or die "cannot write $out\n";
-      print $oh $J->pretty->canonical->encode($obj);
-      close $oh or die "cannot close $out\n";
-    ' -- "$af" "$atmp" "$drift" && mv "$atmp" "$af" || rm -f "$atmp"
+    seal_aborted_round "$af" "$atmp" drifted "" "$drift" && mv "$atmp" "$af" || rm -f "$atmp"
     if [ "$(sget active_round_dir)" = "$d" ]; then
       stmp="$STATE.tmp.$$"
       build_state_file "$stmp" "active_round_dir="
@@ -3254,10 +3270,12 @@ cmd_finish() {
     $obj->{mergedSha256} = $ARGV[4];
     $obj->{dismissedSha256} = $ARGV[5] if length $ARGV[5];
     $obj->{observeScope} = $ARGV[6];
+    $obj->{closedMs} = int($ARGV[7]) if length($ARGV[6]) && length($ARGV[7]);
     open(my $oh, ">:raw", $out) or die "cannot write $out\n";
     print $oh $J->pretty->canonical->encode($obj);
     close $oh or die "cannot close $out\n";
-  ' -- "$af" "$tx_dir/active_round.json" "$verdict" "$partial_reason" "$snap_merged_sha" "$snap_dism_sha" "$(cr_receipt_scope)" || die "cannot prepare tx active_round.json"
+  ' -- "$af" "$tx_dir/active_round.json" "$verdict" "$partial_reason" "$snap_merged_sha" "$snap_dism_sha" \
+    "$(cr_receipt_scope)" "$(cr_receipt_time_ms)" || die "cannot prepare tx active_round.json"
 
   {
     cat "$LEDGER"

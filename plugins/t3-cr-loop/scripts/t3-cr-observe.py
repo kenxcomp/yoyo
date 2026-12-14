@@ -190,7 +190,7 @@ def events(state_dir, action, directory, *extra):
     elif action == "slot":
         slot = extra[0]
         receipt = review["slots"][slot]
-        if receipt["state"] in TERMINAL and receipt.get("observeScope") != scope:
+        if receipt.get("observeScope") != scope:
             return []
         # Cancellation can be requested before a dispatch ever received a task ID.
         if receipt["state"] in ("waiting", "cancel_requested"):
@@ -198,21 +198,25 @@ def events(state_dir, action, directory, *extra):
         if receipt["state"] == "running" and not receipt.get("taskId"):
             return []
         rows = [slot_event(slot, receipt)]
-    elif action == "cancel":
-        rows = [slot_event(slot, receipt) for slot, receipt in review["slots"].items()
-                if receipt["attempt"] and receipt["state"] == "cancelled"]
-        rows.append(dict(kind="cr_end", status="cancelled"))
-    elif action == "finish":
-        if review.get("observeScope") != scope:
+    elif action in ("cancel", "finish"):
+        sealed = ("cancelled", "drifted") if action == "cancel" else ("finished",)
+        if review["status"] not in sealed or review.get("observeScope") != scope:
             return []
-        reports = findings(directory, review)
-        # After sealing, record-result cannot be retried. Reproduce eligible
-        # terminal receipts from the immutable round, never today's settings.
+        # A slot may have closed before the round under different consent.
+        eligible = {"cancelled"} if action == "cancel" else TERMINAL
         rows = [slot_event(slot, receipt) for slot, receipt in review["slots"].items()
-                if receipt["state"] in TERMINAL and receipt.get("observeScope") == scope]
-        rows.extend(reports)
-        complete = all(r["state"] == "completed_valid" for r in review["slots"].values())
-        rows.append(dict(kind="cr_end", status="completed" if complete else "partial", findings=len(reports)))
+                if receipt["attempt"] and receipt["state"] in eligible and receipt.get("observeScope") == scope]
+        end = dict(kind="cr_end", status="cancelled")
+        if "closedMs" in review:  # Old seals have no trustworthy closure time.
+            end["closed_ms"] = review["closedMs"]
+        if action == "finish":
+            reports = findings(directory, review)
+            # The merge can happen after a reviewer opted out. Keep the
+            # expected count so a withheld claim cannot look like a clean review.
+            rows.extend(r for r in reports if review["slots"][r["slot"]].get("observeScope") == scope)
+            complete = all(r["state"] == "completed_valid" for r in review["slots"].values())
+            end.update(status="completed" if complete else "partial", findings=len(reports))
+        rows.append(end)
     else:
         raise ValueError("invalid action")
     return [dict(event, round=number) for event in rows]

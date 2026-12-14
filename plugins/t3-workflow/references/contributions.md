@@ -6,6 +6,11 @@ before starting. Set it to `0` to opt out. No Auto or shadow switch is required.
 Install the three plugins as siblings from the same checkout for both native
 collectors. A missing collector never blocks a review or a plan. A single
 authorized run is enough to check capture. A single verdict cannot rank models.
+Retries of CR transitions and Standard checkpoints require both original and
+current collection consent in the same scope. Turning metrics on later cannot
+recover opted-out results. An interrupted collector followed by a retry, scope
+change, opt-out or plan replacement can lose historical attempts or leave
+a superseded plan marked current. Check native records before relying on those cases.
 
 ```bash
 python3 -B "$PLUGIN_ROOT/scripts/t3-insights.py" contributions --repo "$REPO" --days 14
@@ -16,7 +21,10 @@ for a readable summary with JSON details. Each project includes its linked
 worktrees. The window starts at the first observed receipt per round. Widen it
 to include old reviews with recent feedback. Add `--min-followup-days 7`
 to focus on CR rounds closed at least a week ago. Older rounds with no end
-receipt remain visible as incomplete, using the first observation for age. This controls the
+receipt remain visible as incomplete, using the first observation for age.
+Follow-up uses the original closure time, even if a receipt arrives days later.
+Older seals without that time have unknown duration and are excluded by a
+positive follow-up filter (`scan.unknown_followup`). This controls the
 opportunity for feedback, without implying feedback actually arrived. Only recorded rounds are observable.
 There is no backfill from conversations. Keep the same frozen `T3_MODEL_WORKFLOW`
 path throughout a bound workflow. Leave it unset for standalone use.
@@ -80,14 +88,16 @@ Missing effort is an empty string. Version and unknown rates use null.
   These data cannot change dispatch, gates, subscriptions or Auto.
 - CR team and model costs cover recorded reviewer attempts only, including retries and failures.
   `elapsed_ms` sums measured work. `round_wall_ms` sums observed round intervals
-  including waits and is unknown for replayed Standard checkpoints. Per-case
+  including waits and is unknown for Standard checkpoints and rounds without
+  a valid completed reviewer. Per-case
   and per-severe ratios require complete measurement and a positive denominator.
   Check `cost_gaps` for incomplete results, skipped attempts and Standard
   checkpoint-only coverage. `measured_usage` retains observed subtotals.
-  Without a round start, measured attempts contribute only to the team
-  subtotal. Groups with a matching provider, model and scope have unknown
-  unit costs unless both effort values are known, differ and come from
-  comparable evidence (both requested or both verified).
+  A missing start or a usage receipt without its slot can contribute measured
+  usage to the team subtotal only. Ambiguous attempts, missing slots and
+  incomplete rounds suppress unit costs for every group the evidence could
+  match. Unknown dimensions cannot rule out a match. Compare effort only
+  when both values are known and both are requested or both verified.
   A retry split across different routes or verified identities suppresses
   per-model totals for that slot without guessing its earlier execution identity.
   The separate `including_rework` totals add verified remediation work only
@@ -104,6 +114,9 @@ provider authentication service. Never send source, free text, proposals, test
 logs, secrets or evidence bodies. Use a stable opaque reference for `proof`.
 Keep the matching evidence and rationale with the original task. Only a hash of
 the reference is stored. Do not automatically publish private benchmark cases.
+Each annotation validates and publishes under the same case lock. If the
+case is busy, retry the unchanged entry after the other writer finishes.
+Recheck the latest revision before submitting a different decision.
 
 ```bash
 python3 -B "$PLUGIN_ROOT/scripts/t3-contribution.py" annotate --repo "$REPO" < "$PRIVATE_JSONL"

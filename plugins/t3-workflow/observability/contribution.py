@@ -1,13 +1,12 @@
 """Closed, pseudonymous native receipts. No chat, prompts, source or model output."""
-from collections import Counter
 import json
-from pathlib import Path
 import re
 import time
 
 from communication.contracts import require
+from .review_evidence import Review
 from .store import (choice, collection_enabled, digest, EFFORTS, integer, PROBLEMS,
-                    publish, read_existing, check_directory)
+                    directory, publish, publish_locked, _records)
 
 OWNER = "native-contributions-v1"
 OUTCOMES = {"confirmed", "false_positive", "excluded", "decision", "pending"}
@@ -23,7 +22,7 @@ FIELDS = {
     "cr_start": ("purpose base head slots", "risk timed", ""),
     "cr_slot": ("slot attempt provider model effort status", "run", "slot attempt status"),
     "cr_finding": ("slot finding severity outcome evidence", "original_severity reopened", "slot finding"),
-    "cr_end": ("status", "findings", ""),
+    "cr_end": ("status", "findings closed_ms", ""),
     "cr_revision": ("finding severity outcome revision", "basis", "finding revision"),
     "cr_impact": ("finding action evidence proof", "", "finding action"),
     "cr_check": ("slot finding evidence result proof", "", "slot finding"),
@@ -87,7 +86,7 @@ def normalize(raw, saved=False):
         if kind == "cr_slot" and k in ("provider", "model") and data[k] == "":
             continue
         data[k] = identifier(data[k], saved)
-    for k in data.keys() & {"attempt", "revision", "winner", "findings", "tokens", "elapsed_ms", "cost_micros"}:
+    for k in data.keys() & {"attempt", "revision", "winner", "findings", "tokens", "elapsed_ms", "cost_micros", "closed_ms"}:
         require(integer(data[k]) >= int(k in ("attempt", "revision")), "invalid counter")
     for key in data.keys() & {"reopened", "timed", "existed", "in_scope", "unreported"}:
         require(type(data[key]) is bool, "invalid flag")
@@ -132,41 +131,36 @@ def check_saved(row):
     require(data["case"] == row["task"] and event_id(data) == row["event_id"], "wrong identity")
 
 
-def record(project, scope, raw):
-    if not collection_enabled():
-        return False
-    data = normalize(raw)
+def _row(project, scope, data):
     row = dict(kind="contribution", data=data, project=digest(project), task=data["case"],
                coordinator=digest(OWNER), scope=scope, event_id=event_id(data),
                timestamp_ms=time.time_ns() // 1_000_000)
     check_saved(row)
+    return row
+
+
+def record(project, scope, raw):
+    if not collection_enabled():
+        return False
+    row = _row(project, scope, normalize(raw))
     return publish(project, OWNER, raw["case"], row)
 
 
-def prior(project, case, number):
-    path = Path.home() / ".t3-workflow-observations"
-    for part in (digest(project), digest(OWNER), digest(case)):
-        check_directory(path)
-        path /= part
-    rows, health = read_existing(path)
+def _prior_locked(folder, number):
+    rows, health = _records(folder)
     # Unpublished .pending files never participate in the original round.
     require(not health["malformed"] and not health["conflicts"], "unreliable case")
-    matches = [x for x in rows if x["kind"] == "contribution" and x["data"]["round"] == digest(number)]
+    matches = [x for x in rows if x["kind"] == "contribution" and x["data"]["round"] == number]
     require(matches and len({x["scope"] for x in matches}) == 1, "missing or inconsistent round")
     return matches[0]["scope"], [x["data"] for x in matches]
 
 
-def _closed_findings(start, rows, *, full_roster):
-    end = next((e for e in rows if e["kind"] == "cr_end"), None)
-    require(end and end["status"] in ("completed", "partial"), "review not closed")
-    findings = [e for e in rows if e["kind"] == "cr_finding"]
-    completed = Counter(e["slot"] for e in rows if e["kind"] == "cr_slot" and e["status"] == "completed")
-    valid = {slot for slot in start["slots"] if completed[slot] == 1}
-    require(end["findings"] == len(findings) and all(e["slot"] in valid for e in findings),
-            "incomplete findings")
-    if full_roster:
-        require(end["status"] == "completed" and len(valid) == len(start["slots"]), "missing participants")
-    return findings
+def _closed_findings(rows, *, full_roster):
+    review = Review(rows)
+    require(review.closed, "review not closed")
+    require(review.intact, "incomplete findings")
+    require(not full_roster or review.complete, "missing participants")
+    return review.rows["cr_finding"]
 
 
 def annotate(project, raw):
@@ -174,10 +168,21 @@ def annotate(project, raw):
     require(isinstance(raw, dict) and raw.get("verified") is True, "verification required")
     entry = raw.copy()
     del entry["verified"]
-    kind = choice(entry.get("kind"), ANNOTATIONS)
+    choice(entry.get("kind"), ANNOTATIONS)
     identifier(entry["case"])
-    identifier(entry["round"])
-    scope, rows = prior(project, entry["case"], entry["round"])
+    number = identifier(entry["round"])
+    # Exclude native appends and competing revisions until the validated
+    # annotation is visible. Do not recursively lock via record() or load().
+    with directory(project, OWNER, entry["case"], exclusive=True, create=False) as folder:
+        scope, rows = _prior_locked(folder, number)
+        data = _validate_annotation(entry, rows)
+        if not collection_enabled():
+            return False
+        return publish_locked(folder, _row(project, scope, data))
+
+
+def _validate_annotation(entry, rows):
+    kind = entry["kind"]
     start = next((e for e in rows if e["kind"] == "cr_start"), None)
     if start:
         require(kind not in ("plan_adoption", "plan_execution") and all(digest(entry.pop(k)) == start[k] for k in ("base", "head")),
@@ -195,7 +200,7 @@ def annotate(project, raw):
                 and target["effort"] in ("", data["effort"])
                 and target.get("version") in (None, data.get("version")), "wrong plan route")
     if kind in ("cr_miss", "cr_impact", "cr_check"):
-        findings = _closed_findings(start, rows, full_roster=kind == "cr_miss")
+        findings = _closed_findings(rows, full_roster=kind == "cr_miss")
         found = any(e["finding"] == data["finding"] for e in findings)
         if kind == "cr_miss":
             if data["status"] == "confirmed":
@@ -224,10 +229,10 @@ def annotate(project, raw):
                 "unexpected annotation revision")
         if kind == "cr_miss" and data["status"] == "withdrawn":
             require(history, "missing original miss")
-    return record(project, scope, entry)
+    return data
 
 
-def standard_review(scope, proof):
+def standard_review(scope, proof, *, closed_ms=None):
     """Called only after the Standard checkpoint verified the observed delegate."""
     try:
         if not collection_enabled():
@@ -259,7 +264,8 @@ def standard_review(scope, proof):
             outcome = "false_positive" if item["resolution"] == "false-positive" else "confirmed"
             prepare("cr_finding", slot="slot1", finding=item["finding"], severity=item["severity"],
                     outcome=outcome, evidence="unknown")
-        prepare("cr_end", status="completed", findings=count)
+        timing = {} if closed_ms is None else {"closed_ms": closed_ms}
+        prepare("cr_end", status="completed", findings=count, **timing)
         for event in events:
             if not record(scope["project"], "bound", event):
                 return

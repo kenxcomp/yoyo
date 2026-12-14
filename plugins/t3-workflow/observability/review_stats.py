@@ -1,6 +1,8 @@
 """CR attribution from frozen round receipts. No model ranking or dispatch decisions."""
 from collections import Counter, defaultdict
 
+from .review_evidence import Review, close_time
+
 LIMIT = 40
 USAGE = ("cost_micros", "tokens", "elapsed_ms")
 
@@ -21,7 +23,6 @@ class Totals:
         self.usage = Counter()
         self.measured = Counter()
         self.cases = set()
-        self.cost_gaps = set()
 
     def attempt(self, events):
         self.counts["attempts"] += 1
@@ -32,7 +33,12 @@ class Totals:
                 self.measured[key] += 1
                 self.usage[key] += values.pop()
 
-    def result(self):
+    def result(self, gaps, route=None):
+        # Split retries and anonymous reporters can still have exact team usage.
+        if route is None:
+            reasons = {reason for reason, _ in gaps if reason not in {"split_retry", "unknown_model"}}
+        else:
+            reasons = {reason for reason, candidate in gaps if candidate.could_match(route)}
         counts = self.counts
         denominator = counts["confirmed"] + counts["false_positive"]
         severe = counts["p0"] + counts["p1"]
@@ -43,87 +49,77 @@ class Totals:
                       miss_sources=dict(self.misses),
                       known_misses=sum(self.misses.values()) if self.misses else None,
                       measured_attempts=dict(self.measured), measured_usage=dict(self.usage),
-                      cost_gaps=sorted(self.cost_gaps))
-        for key in USAGE:
-            complete = not self.cost_gaps and counts["attempts"] and self.measured[key] == counts["attempts"]
-            total = self.usage[key] if complete else None
-            result[key] = total
-            result[key + "_per_severe"] = total / severe if complete and severe else None
-            result[key + "_per_case"] = total / len(self.cases) if complete and self.cases else None
-        return result
+                      cost_gaps=sorted(reasons))
+        usage = {key: self.usage[key] for key in USAGE if not reasons and counts["attempts"]
+                 and self.measured[key] == counts["attempts"]}
+        return _costs(result, usage, len(self.cases), severe)
 
 
-def _effort_evidence(event):
-    return event["effort"], event.get("verified", False)
-
-
-def _route(event, start):
-    effort, verified = _effort_evidence(event)
-    return (event["provider"], event["model"], effort, start["scope"],
-            start["purpose"], start.get("risk", "unknown"), verified,
-            event.get("version") or "", start.get("problem", "unknown"))
-
-
-def _participants(events, start, models, team, coverage):
-    attempts = defaultdict(list)
-    for event in events:
-        attempts[event["slot"], event["attempt"]].append(event)
-    completed = defaultdict(list)
-    routes_by_slot = defaultdict(set)
+def _account(review, models, team, coverage, gaps):
+    """Charge a logical attempt once. Retain candidate identities even on rejected paths."""
+    routes = defaultdict(set)
     numbers = defaultdict(set)
-    gaps = set()
-    for (slot, number), receipts in sorted(attempts.items()):
-        verified = [e for e in receipts if e.get("verified")]
-        routes = {_route(event, start) for event in verified or receipts
-                  if event["provider"] and event["model"]}
-        if any(e["status"] == "dispatched" for e in receipts):
+    for attempt in review.attempts:
+        routes[attempt.slot].update(attempt.candidates)
+        numbers[attempt.slot].add(attempt.number)
+        if attempt.dispatched:
             coverage["dispatched_attempts"] += 1
-        terminal = {e["status"] for e in receipts} - {"claimed", "dispatched"}
-        if slot not in start["slots"] or len(routes) > 1 or len(terminal) > 1:
+        state = attempt.state
+        if state == "ambiguous":
             coverage["ambiguous_attempts"] += 1
-            gaps.add("ambiguous_attempt")
+            gaps.update(("ambiguous_attempt", r) for r in attempt.candidates)
             continue
-        team.attempt(receipts)
-        if routes:
-            route = routes.pop()
-        else:
-            # A valid report with missing identity still affects team coverage.
-            # Keep the opaque slot separate internally and never export it.
-            coverage["unknown_models"] += 1
-            route = ("", slot)
-        routes_by_slot[slot].add(route)
-        numbers[slot].add(number)
-        model = models[route]
-        model.attempt(receipts)
-        state = next(iter(terminal), "incomplete")
+        team.attempt(attempt.receipts)
+        route = attempt.route
+        if state == "orphan_usage":
+            coverage["orphan_usage"] += 1
+            gaps.add(("missing_slot", route))
+            continue
+        if not review.start:
+            continue
         if state == "incomplete":
-            gaps.add("incomplete_attempt")
-            coverage["not_returned" if any(e["status"] == "dispatched" for e in receipts)
-                     else "claim_only"] += 1
-        if state == "completed":
-            completed[slot].append(route)
+            gaps.add(("incomplete_attempt", route))
+            coverage["not_returned" if attempt.dispatched else "claim_only"] += 1
+        if not route.provider or not route.model:
+            coverage["unknown_models"] += 1
+            gaps.add(("unknown_model", route))
+            target = models["", attempt.slot]
         else:
-            for target in (team, model):
-                target.counts[state + "_attempts"] += 1
-    # A finding carries the slot, not an attempt. Never guess between two results.
-    valid = {slot: routes[0] for slot, routes in completed.items() if len(routes) == 1}
-    coverage["ambiguous_slots"] += sum(len(routes) > 1 for routes in completed.values())
-    coverage["missing_slots"] += len(start["slots"]) - len(valid)
-    touched = {models[r] for routes in routes_by_slot.values() for r in routes}
+            target = models[route]
+        target.attempt(attempt.receipts)
+        if state != "completed":
+            for bucket in (team, target):
+                bucket.counts[state + "_attempts"] += 1
+
+    # A lost attempt has no trustworthy model, even if the retry has one.
     for slot, ids in numbers.items():
         if len(ids) != max(ids):
-            gaps.add("missing_attempt")
             coverage["attempt_gaps"] += 1
-        # Never move a failed attempt into a different verified model/version.
-        # Team usage can still be complete when a slot switched routes.
-        if len(routes_by_slot[slot]) > 1:
-            for route in routes_by_slot[slot]:
-                models[route].cost_gaps.add("split_retry")
-    if start["purpose"] == "standard":
-        gaps.add("checkpoint_only")
-    for target in touched | {team}:
-        target.cost_gaps.update(gaps)
-    return valid, touched
+            gaps.add(("missing_attempt", review.route()))
+        if len(routes[slot]) > 1 and len(ids) > 1:
+            gaps.update(("split_retry", r) for r in routes[slot])
+    if set(review.slots) - routes.keys():
+        gaps.add(("missing_slot", review.route()))
+    candidates = set().union(*routes.values()) or {review.route()}
+    if not review.start:
+        coverage["unmatched_rounds"] += 1
+        gaps.update(("missing_start", r) for r in candidates)
+        return
+    if not review.complete:
+        gaps.update(("incomplete_round", r) for r in candidates)
+    if review.start["purpose"] == "standard":
+        gaps.update(("checkpoint_only", r) for r in candidates)
+    coverage["ambiguous_slots"] += review.ambiguous_slots
+    coverage["missing_slots"] += len(review.slots) - len(review.valid)
+
+
+def _costs(result, usage, cases, severe):
+    for key in USAGE:
+        total = usage.get(key)
+        result[key] = total
+        result[key + "_per_severe"] = total / severe if severe and total is not None else None
+        result[key + "_per_case"] = total / cases if cases and total is not None else None
+    return result
 
 
 def _latest(events):
@@ -220,15 +216,9 @@ def _with_rework(team, coverage, rework):
     result = dict(rounds_with_rework_receipt=len(rework))
     complete = (len(rework) == coverage["complete_rounds"] == coverage["rounds"]
                 and not coverage["unmatched_rounds"] and not coverage["ambiguous_attempts"])
-    severe = team["p0"] + team["p1"]
-    for key in USAGE:
-        total = None
-        if complete and team[key] is not None and all(key in interval for interval in rework):
-            total = team[key] + sum(interval[key] for interval in rework)
-        result[key] = total
-        result[key + "_per_severe"] = total / severe if severe and total is not None else None
-        result[key + "_per_case"] = total / team["cases"] if team["cases"] and total is not None else None
-    return result
+    usage = {key: team[key] + sum(interval[key] for interval in rework) for key in USAGE
+             if complete and team[key] is not None and all(key in interval for interval in rework)}
+    return _costs(result, usage, team["cases"], team["p0"] + team["p1"])
 
 
 def summarize(rounds):
@@ -238,59 +228,35 @@ def summarize(rounds):
     team = Totals()
     revisions, impacts = defaultdict(list), defaultdict(set)
     ordered = []
-    unmatched_efforts = defaultdict(set)
+    gaps = set()
     for events in rounds:
-        kinds = defaultdict(list)
-        for event in events:
-            kinds[event["kind"]].append(event)
-        for event in kinds["cr_revision"]:
+        review = Review(events)
+        for event in review.rows["cr_revision"]:
             revisions[event["case"], event["finding"]].append(event)
-        for event in kinds["cr_impact"]:
+        for event in review.rows["cr_impact"]:
             impacts[event["case"], event["finding"]].add((event["action"], event["evidence"]))
-        if len(kinds["cr_start"]) == 1:
-            ordered.append((kinds["cr_start"][0], kinds))
-        else:
-            # A missing start cannot create participation. Preserve dated facts
-            # so later rechecks still see previously reported classes.
-            if not events or not events[0].get("context_only"):
-                coverage["unmatched_rounds"] += 1
-                team.cost_gaps.add("missing_start")
-                # Missing purpose/risk prevents assigning usage to a specific
-                # model group. Retain the once-per-attempt team measurement.
-                attempts = defaultdict(list)
-                for e in kinds["cr_slot"]:
-                    attempts[e["slot"], e["attempt"]].append(e)
-                    if e["provider"] and e["model"]:
-                        unmatched_efforts[e["provider"], e["model"], e["scope"]].add(_effort_evidence(e))
-                for receipts in attempts.values():
-                    team.attempt(receipts)
-            if events:
-                first = min(events, key=lambda e: e["at"])
-                ordered.append((dict(first, context_only=True), kinds))
+        if not events or not events[0].get("context_only"):
+            _account(review, models, team, coverage, gaps)
+        if events:
+            # A lost start cannot establish participation but preserves prior knowledge.
+            first = review.start or min(events, key=lambda e: e["at"])
+            ordered.append((first, review))
 
     seen = set()
     wall_ms = 0
     rework = []
-    for start, kinds in sorted(ordered, key=lambda pair: (pair[0]["at"], pair[0]["round"])):
+    for start, review in sorted(ordered, key=lambda pair: (pair[0]["at"], pair[0]["round"])):
         case = start["case"]
-        if start.get("context_only"):
+        kinds = review.rows
+        if not review.start or start.get("context_only"):
             seen.update((case, event["finding"]) for event in kinds["cr_finding"])
             continue
         rework.extend(kinds["cr_rework"])
         coverage["rounds"] += 1
-        valid, touched = _participants(kinds["cr_slot"], start, models, team, coverage)
-        end = kinds["cr_end"][0] if len(kinds["cr_end"]) == 1 else None
+        valid, complete = review.valid, review.complete
         findings = kinds["cr_finding"]
-        closed = bool(end and end["status"] in ("completed", "partial"))
-        intact = (closed and end.get("findings", len(findings)) == len(findings)
-                  and all(e["slot"] in valid for e in findings))
-        complete = (intact and end["status"] == "completed"
-                    and len(valid) == len(start["slots"]) and bool(valid))
         coverage["complete_rounds" if complete else "partial_rounds"] += 1
-        if not complete:
-            for target in touched | {team}:
-                target.cost_gaps.add("incomplete_round")
-        if not intact:
+        if not review.intact:
             coverage["unknown_results"] += 1
             # Lost receipts prevent attribution, but a recorded problem was
             # already known and cannot become a fresh hit or a later miss.
@@ -299,8 +265,9 @@ def summarize(rounds):
             continue
         # Replayed receipts (e.g. a completed Standard checkpoint) do not
         # measure the wall time of the original review.
-        if start.get("timed", True) and end["at"] >= start["at"]:
-            wall_ms += end["at"] - start["at"]
+        closed = close_time(review.end)
+        if start.get("timed", True) and closed and start["at"] <= closed:
+            wall_ms += closed - start["at"]
             coverage["timed_rounds"] += 1
         reported = {e["slot"] for e in findings}
         for slot, route in valid.items():
@@ -333,17 +300,11 @@ def summarize(rounds):
     identified = sorted(route for route in models if route[0])
     for route in identified[:LIMIT]:
         provider, model, effort, scope, purpose, risk, verified, version, problem = route
-        # Requested and verified effort describe different facts. Only
-        # unequal, known values of the same kind can exclude an attempt.
-        missing = unmatched_efforts.get((provider, model, scope), ())
-        if any(verified != checked or not effort or not other or effort == other
-               for other, checked in missing):
-            models[route].cost_gaps.add("missing_start")
         groups.append(dict(provider=provider[:16], model=model[:16], effort=effort,
                            scope=scope, purpose=purpose, risk=risk, problem=problem, verified=verified,
-                           version=version[:16] or None, **models[route].result()))
+                           version=version[:16] or None, **models[route].result(gaps, route)))
     timed = coverage["timed_rounds"] and coverage["timed_rounds"] == coverage["rounds"]
-    team_result = dict(team.result(), round_wall_ms=wall_ms if timed else None)
+    team_result = dict(team.result(gaps), round_wall_ms=wall_ms if timed else None)
     return dict(coverage=dict(coverage), team=team_result,
                 including_rework=_with_rework(team_result, coverage, rework),
                 models=groups, omitted_groups=len(identified) - len(groups))

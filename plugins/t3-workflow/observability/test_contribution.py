@@ -107,7 +107,8 @@ class Contributions(unittest.TestCase):
                           coverage["failed"], coverage["valid"]), (3, 1, 1, 1, 0))
 
     def test_miss_requires_original_scope_and_revision(self):
-        self.capture(START, SLOT, dict(kind="cr_end", status="completed", findings=0))
+        self.capture(START, SLOT, dict(kind="cr_end", status="completed", findings=0,
+                                       closed_ms=time.time_ns() // 1_000_000))
         miss = dict(kind="cr_miss", status="confirmed", severity="P1", revision=1, source="feedback",
                     finding="private-defect", existed=True, in_scope=True, unreported=True, **PROOF, **BASE)
         for change in [dict(head="c" * 40), dict(severity="P2"), dict(verified=False), dict(existed=False),
@@ -241,7 +242,8 @@ with patch('os.fsync', lambda _: os._exit(42)):
                    slot="reviewer", evidence="location")
         end = dict(kind="cr_end", status="completed", findings=1)
         with patch("time.time_ns", return_value=time.time_ns() - 10 * DAY * 1_000_000):
-            self.capture(START, SLOT, hit, end)
+            self.capture(START, SLOT, hit, dict(end, closed_ms=time.time_ns() // 1_000_000))
+        end["closed_ms"] = time.time_ns() // 1_000_000
         revise = dict(kind="cr_revision", finding="C1", severity="P2", revision=1,
                       outcome="confirmed", basis="lower")
         self.capture(*(dict(e, round="2") for e in (START, SLOT, hit, end, revise)))
@@ -249,6 +251,29 @@ with patch('os.fsync', lambda _: os._exit(42)):
         self.assertEqual((recent["completed"], recent["rechecks"], recent["p1"]), (1, 1, 0))
         mature = report(self.key, 30, min_followup_days=7)["reviews"]["team"]
         self.assertEqual((mature["p1"], mature["p2"], mature["completed"]), (0, 1, 1))
+
+    def test_delayed_end_uses_native_close_and_legacy_age_is_unknown(self):
+        old = time.time_ns() // 1_000_000 - 8 * DAY
+        with patch("time.time_ns", return_value=old * 1_000_000):
+            self.capture(START, SLOT)
+        end = dict(kind="cr_end", status="completed", findings=0)
+        self.capture(dict(end, closed_ms=old + 123))
+        mature = report(self.key, 30, min_followup_days=7)
+        self.assertEqual(mature["reviews"]["team"]["round_wall_ms"], 123)
+        self.assertEqual(mature["reviews"]["coverage"]["complete_rounds"], 1)
+        self.capture(*(dict(e, round="legacy") for e in (START, SLOT, end)))
+        self.assertIsNone(report(self.key, 30)["reviews"]["team"]["round_wall_ms"])
+        mature = report(self.key, 30, min_followup_days=7)
+        self.assertEqual(mature["scan"]["unknown_followup"], 1)
+        self.assertEqual(mature["reviews"]["coverage"]["rounds"], 1)
+
+    def test_ambiguous_slot_blocks_both_report_and_miss_annotation(self):
+        self.capture(START, SLOT, dict(SLOT, status="failed"),
+                     dict(kind="cr_end", status="completed", findings=0))
+        self.assertEqual(report(self.key, 30)["reviews"]["coverage"]["unknown_results"], 1)
+        with self.assertRaisesRegex(ValueError, "incomplete findings"):
+            self.feedback(kind="cr_miss", finding="late", status="confirmed", severity="P1", revision=1,
+                          source="feedback", existed=True, in_scope=True, unreported=True, **BASE)
 
     def test_followup_distinguishes_old_unclosed_and_older_orphan(self):
         with patch("time.time_ns", return_value=time.time_ns() - 10 * DAY * 1_000_000):

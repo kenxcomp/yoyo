@@ -1,6 +1,9 @@
 """Bind Standard's review and checklist evidence to the actual task and commit."""
+import time
+
 from communication.state import git
 from communication.contracts import digest, require, validate
+from observability.store import collection_enabled
 
 
 def text(value):
@@ -150,6 +153,9 @@ def checkpoint(record, current, proof, head, lookup):
         record["review"] = dict(head=head, base=base, tree=tree, guard=guard(current), proof=token,
                                 ready=passed and not open_ids, unresolved=len(open_ids),
                                 pending=[digest(key) for key in open_ids])
+        # Bind consent to this exact proof. A legacy writer can replace a
+        # review without clearing private fields it doesn't know about.
+        record["reviewObservation"] = {token: time.time_ns() // 1_000_000} if collection_enabled() else {}
     return dict(ready=record["review"]["ready"], head=head, unresolved=open_ids,
                 checksPassed=passed, proof=token)
 
@@ -162,10 +168,16 @@ def verify(record, current, head):
 
 
 def quality(record, proof):
+    receipt = record.get("reviewObservation")
+    if not isinstance(receipt, dict):
+        return
+    closed_ms = receipt.get(record["review"]["proof"])
+    if type(closed_ms) is not int or closed_ms <= 0 or not collection_enabled():
+        return
+    from observability.contribution import standard_review
     from observability.quality import record_quality
     scope = {key: record[key] for key in ("project", "coordinator", "task")}
-    from observability.contribution import standard_review
-    standard_review(scope, proof)
+    standard_review(scope, proof, closed_ms=closed_ms)
     prefix = digest(proof["reviewer"]["taskId"])
     for index, check in enumerate(proof["checks"]):
         outcome = "ran" if check["result"] == "passed" else check["result"]

@@ -1,7 +1,11 @@
 """The native model bridge, worker state and coordinator all see the same reviewed revision."""
 import json
+import os
+from unittest.mock import patch
+
 from test_flow import FlowFixture, state
 from communication.contracts import digest
+from communication.store import transaction
 from observability.insights import policies
 from observability.contribution_report import report
 
@@ -52,6 +56,50 @@ class Standard(FlowFixture):
     def finish(self):
         self.workflow("patch", stage="completed", crState=dict(verifiedSha=self.head,
                       reviewedBaseSha=self.sha, lastReviewedHead=self.head, publishStatus="local-only"))
+
+    def checkpoint_rows(self):
+        rows = {}
+        for path in (self.home / ".t3-workflow-observations").rglob("*.json"):
+            row = json.loads(path.read_text())
+            if row["kind"] in ("quality", "contribution"):
+                rows[path] = row["data"]
+        return rows
+
+    def test_checkpoint_replay_cannot_backfill_opted_out_review(self):
+        self.start()
+        before = self.checkpoint_rows()
+        with patch.dict(os.environ, T3_WORKFLOW_METRICS="0"):
+            approved = self.checkpoint()
+        self.assertTrue(approved["ready"])
+        self.assertEqual(approved, self.checkpoint())
+        self.assertEqual(self.checkpoint_rows(), before)
+        # An older writer may leave the private marker of a previous proof.
+        for previous in ({digest("previous"): 123}, None):
+            with transaction(self.repo, "coord", "T42") as record:
+                if previous is None:
+                    record.pop("reviewObservation")
+                else:
+                    record["reviewObservation"] = previous
+            self.assertEqual(approved, self.checkpoint())
+            self.assertEqual(self.checkpoint_rows(), before)
+
+    def test_checkpoint_replay_preserves_original_closure_and_live_opt_out(self):
+        self.start()
+        before = self.checkpoint_rows()
+        approved = self.checkpoint()
+        rows = self.checkpoint_rows()
+        saved = {path: rows[path] for path in rows.keys() - before.keys()}
+        self.assertCountEqual([event["kind"] for event in saved.values()],
+                              ["test", "cr_start", "cr_slot", "cr_end"])
+        for path in saved:
+            path.unlink()
+        with patch.dict(os.environ, T3_WORKFLOW_METRICS="0"):
+            self.assertEqual(self.checkpoint(), approved)
+            self.assertEqual(self.checkpoint_rows(), before)
+        self.assertEqual(self.checkpoint(), approved)
+        self.assertEqual(self.checkpoint_rows(), rows)
+        end, = [event for event in saved.values() if event["kind"] == "cr_end"]
+        self.assertGreater(end["closed_ms"], 0)
 
     def test_standard_delivery_and_replay(self):
         self.start(["contract-change"])

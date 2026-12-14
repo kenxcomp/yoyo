@@ -59,12 +59,22 @@ class ReviewCapture(unittest.TestCase):
         path.write_text(json.dumps(obj))
         return path
 
-    def dispatch(self, slot, output, attempt="1"):
+    def bind_workflow(self):
+        project = digest(json.dumps(str(self.repo / ".git")))
+        route = dict(project=project, version=1, task="private-task", thread=OWNER)
+        workflow = dict(taskMeta=dict(modelConfig={"_routing": route}, coordinatorThreadId=OWNER))
+        self.env["T3_MODEL_WORKFLOW"] = str(self.save("workflow.json", workflow))
+
+    def launch(self, slot, attempt="1"):
         args = [self.directory, "--owner", OWNER, "--slot", slot, "--attempt", attempt]
         self.cr("claim-slot", *args, "--provider", "codex", "--model", "private-model-" + slot,
                 "--options-json", '{"reasoningEffort":"high"}' if slot == "A" else "{}")
         self.cr("record-dispatch", *args, "--task-id", "private-task", "--child-thread-id", "private-thread",
                 "--child-run-id", f"private-run-{slot}-{attempt}")
+        return args
+
+    def dispatch(self, slot, output, attempt="1"):
+        args = self.launch(slot, attempt)
         if output is None:
             self.cr("update-slot", *args, "--state", "interrupted", "--reason", "private reason")
         else:
@@ -173,6 +183,52 @@ class ReviewCapture(unittest.TestCase):
                          {("cancelled", None), ("completed", 0)})
 
     @unittest.skipUnless(COLLECTOR.is_file(), "workflow plugin absent")
+    def test_running_and_cancel_replay_cannot_backfill_opt_out(self):
+        self.env["T3_WORKFLOW_METRICS"] = "0"
+        self.prepare("A")
+        slot = self.launch("A")
+        self.env["T3_WORKFLOW_METRICS"] = "1"
+        self.cr("update-slot", *slot, "--state", "running")
+        self.assertEqual(self.rows("cr_slot"), [])
+        cancel = ["cancel-round", self.directory, "--owner", OWNER]
+        self.env["T3_WORKFLOW_METRICS"] = "0"
+        self.cr(*cancel)
+        self.env["T3_WORKFLOW_METRICS"] = "1"
+        self.cr(*cancel)
+        self.assertFalse((self.home / ".t3-workflow-observations").exists())
+
+    @unittest.skipUnless(COLLECTOR.is_file(), "workflow plugin absent")
+    def test_cancel_preserves_slot_eligibility_and_original_scope(self):
+        self.prepare("A,B")
+        first = self.launch("A")
+        self.lose_receipt("cr_slot", "dispatched")
+        self.bind_workflow()
+        self.cr("update-slot", *first, "--state", "running")
+        self.assertFalse(any(e["status"] == "dispatched" for e in self.rows("cr_slot")))
+        self.env.pop("T3_MODEL_WORKFLOW")
+        self.cr("update-slot", *first, "--state", "running")
+        self.assertTrue(any(e["status"] == "dispatched" for e in self.rows("cr_slot")))
+        self.launch("B")
+        self.env["T3_WORKFLOW_METRICS"] = "0"
+        self.cr("update-slot", *first, "--state", "cancelled")
+        self.env["T3_WORKFLOW_METRICS"] = "1"
+        cancel = ["cancel-round", self.directory, "--owner", OWNER]
+        self.cr(*cancel)
+        original, = self.rows("cr_end")
+        cancelled, = [e for e in self.rows("cr_slot") if e["status"] == "cancelled"]
+        self.assertEqual(cancelled["slot"], digest("B"))
+        self.lose_receipt("cr_end", "cancelled")
+        self.lose_receipt("cr_slot", "cancelled")
+        self.bind_workflow()
+        self.cr(*cancel)
+        self.assertEqual(self.rows("cr_end"), [])
+        self.assertFalse(any(e["status"] == "cancelled" for e in self.rows("cr_slot")))
+        self.env.pop("T3_MODEL_WORKFLOW")
+        self.cr(*cancel)
+        self.assertEqual(self.rows("cr_end"), [original])
+        self.assertEqual([e for e in self.rows("cr_slot") if e["status"] == "cancelled"], [cancelled])
+
+    @unittest.skipUnless(COLLECTOR.is_file(), "workflow plugin absent")
     def test_result_and_finish_replay_restore_lost_receipts(self):
         self.prepare("A")
         self.dispatch("A", report())
@@ -183,6 +239,8 @@ class ReviewCapture(unittest.TestCase):
             self.assertEqual(duplicate["DUPLICATE_NOOP"], "1")
         self.assertEqual(sum(e["status"] == "completed" for e in self.rows("cr_slot")), 1)
         verdict = self.cr("finish", self.directory)
+        closed, = self.rows("cr_end")
+        self.assertGreater(closed["closed_ms"], 0)
         self.lose_receipt("cr_end", "completed")
         # A sealed round can no longer accept record-result. The finish
         # receipt must be sufficient to restore the final slot as well.
@@ -190,7 +248,20 @@ class ReviewCapture(unittest.TestCase):
         self.assertEqual(self.cr("finish", self.directory), verdict)
         self.assertEqual(sum(e["status"] == "completed" for e in self.rows("cr_slot")), 1)
         self.assertEqual(self.cr("finish", self.directory), verdict)
-        self.assertEqual(len(self.rows("cr_end")), 1)
+        self.assertEqual(self.rows("cr_end"), [closed])
+
+    @unittest.skipUnless(COLLECTOR.is_file(), "workflow plugin absent")
+    def test_finish_cannot_backfill_opted_out_findings(self):
+        self.prepare("A")
+        self.env["T3_WORKFLOW_METRICS"] = "0"
+        self.dispatch("A", report(dict(title="Missing check", severity="P1", reopens="", location="app.txt:1",
+                                       pattern="Unchecked input", still_wrong="", instances=["app.txt:1"],
+                                       fix="Validate", prevent="Add test")))
+        self.env["T3_WORKFLOW_METRICS"] = "1"
+        self.cr("finish", self.directory)
+        self.cr("finish", self.directory)
+        self.assertEqual(self.rows("cr_slot") + self.rows("cr_finding"), [])
+        self.assertEqual(self.rows("cr_end")[0]["findings"], 1)
 
     @unittest.skipUnless(COLLECTOR.is_file(), "workflow plugin absent")
     def test_idempotent_replay_respects_original_opt_out(self):
@@ -208,10 +279,7 @@ class ReviewCapture(unittest.TestCase):
 
     @unittest.skipUnless(COLLECTOR.is_file(), "workflow plugin absent")
     def test_bound_partial_and_transaction_recovery(self):
-        project = digest(json.dumps(str(self.repo / ".git")))
-        route = dict(project=project, version=1, task="private-task", thread=OWNER)
-        workflow = dict(taskMeta=dict(modelConfig={"_routing": route}, coordinatorThreadId=OWNER))
-        self.env["T3_MODEL_WORKFLOW"] = str(self.save("workflow.json", workflow))
+        self.bind_workflow()
         self.prepare("A,B")
         self.dispatch("A", report())
         self.dispatch("B", None)

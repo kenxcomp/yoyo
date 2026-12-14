@@ -81,7 +81,7 @@ if [ "$MODE" != uninstall ]; then
            recommendations/{__init__,cache,evidence,panel}.py \
            policy/{__init__,preferences,routing,dispatch,standard,test_gate}.py \
            communication/{__init__,contracts,delivery,state,cards,store,evidence}.py \
-           observability/{__init__,__main__,report,store,insights,quality,quality_report,retention,contribution,contribution_report,review_stats}.py \
+           observability/{__init__,__main__,report,store,insights,quality,quality_report,retention,contribution,contribution_report,review_evidence,review_stats}.py \
            references/{communication,stage2,stage3,delivery,incident,insights,contributions,observability,model-calibration,policy,standard}.md \
            references/recommend-example.json references/{command,event,risk,strategy,quality-event,disposition,test-policy}.schema.json; do
     [ -r "$PLUGIN_ROOT/$f" ] || die "missing workflow resource: $f"

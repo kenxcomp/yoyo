@@ -1,5 +1,6 @@
 """Synthetic independent reviews. No repository, account or profile data."""
 from pathlib import Path
+import ast
 import json
 import sys
 import unittest
@@ -18,7 +19,7 @@ def review(*entries, number=1, slots="abc", completed=None, status="completed",
         observations.append(dict(kind="cr_slot", slot=slot, provider="p", model=slot,
                                  effort="high", attempt=1, status="completed"))
     observations.extend(entries)
-    observations.append(dict(kind="cr_end", status=status, at=common["at"] + 30,
+    observations.append(dict(kind="cr_end", status=status, at=common["at"] + 30, closed_ms=common["at"] + 30,
                              findings=sum(e["kind"] == "cr_finding" for e in entries)))
     return [dict(common, **event) for event in observations]
 
@@ -258,6 +259,67 @@ class ReviewStats(unittest.TestCase):
         lost[0]["scope"] = "bound"
         good[1]["verified"] = True
         self.assertEqual(model(summarize([lost, good]), "a")["tokens_per_case"], 100)
+
+    def test_cost_accounting_has_one_entry_for_attempts_and_ratios(self):
+        tree = ast.parse(Path(__file__).with_name("review_stats.py").read_text())
+        charges, ratios, matching = set(), set(), set()
+        for function in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
+            for node in ast.walk(function):
+                if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "attempt":
+                    charges.add(function.name)
+                if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "could_match":
+                    matching.add(function.name)
+                if isinstance(node, ast.Attribute):
+                    self.assertNotEqual(node.attr, "cost_gaps", "do not mutate individual cost buckets")
+                if isinstance(node, ast.Constant) and node.value in ("_per_case", "_per_severe"):
+                    ratios.add(function.name)
+        self.assertEqual(charges, {"_account"})
+        self.assertEqual(matching, {"result"})
+        self.assertEqual(ratios, {"_costs"})
+
+    def test_attempt_loss_matrix_and_unrelated_groups(self):
+        good = review(finding("a"), slots="a")
+        good[1].update(tokens=100, effort="low", verified=True)
+        start, slot, end = review(slots="a", case="other")
+        usage = dict(slot, kind="cr_usage", tokens=900, effort="low")
+        del usage["status"]
+        variants = {
+            "ambiguous terminal": [start, slot, dict(slot, status="failed"), end],
+            "ambiguous model": [start, slot, dict(slot, model="b"), end],
+            "undeclared slot": [dict(start, slots=["b"]), slot, end],
+            "missing slot": [start, end],
+            "anonymous": [dict(slot, model="", provider="")],
+            "missing start and slot": [end],
+            "cancelled": [start, dict(slot, status="failed"), dict(end, status="cancelled")],
+            "missing attempt": [start, dict(slot, attempt=2), end],
+            "split retry": [start, dict(slot, status="failed"), dict(slot, attempt=2, model="b"), end],
+            "orphan usage": [start, usage, end],
+            "usage only": [usage],
+        }
+        for name, events in variants.items():
+            with self.subTest(name=name):
+                data = summarize([good, events])
+                self.assertEqual(data, summarize([events[::-1], good]))
+                verified, = [m for m in data["models"] if m["verified"]]
+                for group in (data["team"], verified, data["including_rework"]):
+                    self.assertIsNone(group["tokens_per_case"])
+                    self.assertIsNone(group["tokens_per_severe"])
+                self.assertTrue(verified["cost_gaps"])
+                if usage in events:
+                    self.assertEqual(data["team"]["measured_usage"]["tokens"], 1000)
+                unrelated = [dict(e, scope="bound") for e in events]
+                control, = [m for m in summarize([good, unrelated])["models"] if m["verified"]]
+                self.assertEqual(control["tokens_per_case"], 100)
+        for other in ([dict(start, risk="low"), end], [dict(start, purpose="full"), end],
+                      [start, dict(slot, model="b", status="failed"), end]):
+            self.assertEqual(model(summarize([good, other]), "a")["tokens_per_case"], 100)
+
+    def test_zero_valid_slots_do_not_establish_a_timed_review(self):
+        start, slot, end = review(slots="a")
+        for rows in ([start, end], [start, slot, dict(slot, status="failed"), end]):
+            data = summarize([rows])
+            self.assertEqual(data["coverage"]["unknown_results"], 1)
+            self.assertIsNone(data["team"]["round_wall_ms"])
 
     def test_independent_slots_with_identical_model(self):
         for both in (True, False):
