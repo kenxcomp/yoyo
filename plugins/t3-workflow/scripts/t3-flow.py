@@ -38,7 +38,7 @@ def parser():
             c.add_argument("--batch", required=True)
             c.add_argument("--selection", help="idle thread's observed modelSelection JSON file")
             c.add_argument("--stage", required=True, type=int, choices=(1, 2, 3))
-            c.add_argument("--tier", choices=("high-risk", "ui-light"))
+            c.add_argument("--tier", choices=("high-risk", "standard", "ui-light"))
             c.add_argument("--channel", choices=("message", "output"), default="message")
             c.add_argument("--retry", help="unbound original request ID only")
             choices = c.add_mutually_exclusive_group()

@@ -114,7 +114,7 @@ def fill(template, case):
         "待清理资源清单": CHECKS[2], "逐条列出": compact(CHECKS), "PLAN_COMMIT_SHA": PLAN,
         "IMPLEMENTED_SHA": IMPLEMENTED, "PR into TARGET_BRANCH / 本地收敛": publication,
         "PR/本地": publication, "COORDINATOR_THREAD_ID": "C1", "路径/约束或无": ui or "无",
-        "task": "demo", "high-risk|ui-light": case.tier,
+        "task": "demo", "high-risk|standard|ui-light": case.tier, "high-risk|ui-light": case.tier,
     }
     for tag, value in substitutions.items():
         template = template.replace("<" + tag + ">", value)

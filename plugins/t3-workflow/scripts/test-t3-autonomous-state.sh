@@ -210,6 +210,7 @@ for high_json in \
   '{"category":"stage-advance-2-to-3","affectsBusinessFlow":false,"stageReady":true,"calibrationStatus":"blocked-replan-required"}' \
   '{"category":"p0-defect","affectsBusinessFlow":false}' \
   '{"category":"p1-dispute-or-downgrade","affectsBusinessFlow":false}' \
+  '{"category":"cr-4d-scope-adjudication","affectsBusinessFlow":false}' \
   '{"category":"rule-file-edit-4h","affectsBusinessFlow":false}' \
   '{"category":"cr-circuit-breaker-4c","affectsBusinessFlow":false}' \
   '{"category":"ux-interaction-5a","affectsBusinessFlow":false}' \

@@ -8,9 +8,10 @@
 #               [--override-council SPEC] [--single PROV/MODEL[:EFFORT]] [--ignore-project-config]
 #   config-set [--file FILE]                       (reads JSON from FILE or stdin)
 #   config-authorize-provider PROVIDER_INSTANCE_ID
-#   init [--tier high-risk|ui-light] [--ignore-project-config|--use-project-config]
+#   init [--tier high-risk|standard|ui-light] [--scope-brief TEXT | --scope-brief-file FILE] [--ignore-project-config|--use-project-config]
+#   set-scope-brief (--text TEXT | --file FILE | --clear)
 #   next [--base REF] [--purpose P] [--clean-streak N] [--ignore-project-config]
-#   prepare --purpose P --mode M --base REF [--since SHA] --slots S1,S2 --owner THREAD_ID [--ignore-project-config]
+#   prepare --purpose P --mode M --base REF [--since SHA] --slots S1,S2 --owner THREAD_ID [--scope-brief TEXT | --scope-brief-file FILE] [--ignore-project-config]
 #   claim-slot ROUND_DIR --slot S --attempt K --owner T --provider P --model M --options-json J
 #   record-dispatch ROUND_DIR --slot S --attempt K --owner T --task-id TID --child-thread-id CTID [--child-run-id CRID]
 #   update-slot ROUND_DIR --slot S --attempt K --owner T --state ST [--reason R]
@@ -21,6 +22,7 @@
 #   ack-rules FP [--base REF] [--autonomous-session SESSION_ID] [--ignore-project-config] [NOTE...]
 #   downgrade-p1 P1_APPEAL_FP (--all | --classes C1,C2) [--base REF] [--autonomous-session SESSION_ID] [--ignore-project-config] --reason TEXT
 #   accept-risk RISK_FP (--all | --classes C1,C2) [--base REF] [--ignore-project-config] [--scope-boundary TEXT] [--autonomous-session SESSION_ID] --reason TEXT
+#   adjudicate-scope DISPUTE_FP --classes C1[,C2] --decision out-of-scope|downgrade-to-risk|must-fix (--user-confirmed | --autonomous-session SESSION_ID) --reason TEXT --evidence TEXT [--scope-boundary TEXT] [--base REF] [--ignore-project-config]
 #   mark-converged [--post-rebase] [--base REF] [--round ROUND_DIR] [--ignore-project-config]
 #   verify-final-gate --base REF [--head SHA] [--ignore-project-config]
 #   release-state get | set KEY=VAL... | clear
@@ -72,6 +74,56 @@ branch_state_key() {
 
 compute_risk_fp() {
   perl -MDigest::SHA=sha256_hex -e 'print substr(sha256_hex(join("|", @ARGV)), 0, 16)' -- "$1" "$2" "$3" "$4" "$5"
+}
+
+save_scope_brief() {
+  _ssb_mode="$1"; _ssb_val="${2:-}"
+  _ssb_dst="$STATE_DIR/scope-brief.md"
+  [ ! -L "$_ssb_dst" ] && [ ! -d "$_ssb_dst" ] || die "scope-brief: refusing symlink or directory at $_ssb_dst"
+  if [ "$_ssb_mode" = "clear" ]; then
+    rm -f -- "$_ssb_dst" || die "scope-brief: cannot remove $_ssb_dst"
+    return 0
+  fi
+  _ssb_tmp="$_ssb_dst.tmp.$$"
+  if [ "$_ssb_mode" = "file" ]; then
+    [ -n "$_ssb_val" ] || die "scope-brief: file path is required"
+    [ ! -L "$_ssb_val" ] && [ -f "$_ssb_val" ] || die "scope-brief: file not found or not a regular file: $_ssb_val"
+    perl -e '
+      use strict; use warnings;
+      my ($src, $dst) = @ARGV;
+      open(my $in, "<:raw", $src) or die "cannot open $src: $!\n";
+      local $/; my $raw = <$in>; close $in or die "cannot close $src: $!\n";
+      $raw = "" unless defined $raw;
+      die "scope-brief file is empty\n" unless $raw =~ /\S/;
+      die "scope-brief exceeds 32768 bytes — keep boundary brief concise\n" if length($raw) > 32768;
+      open(my $out, ">:raw", $dst) or die "cannot write $dst: $!\n";
+      print $out $raw;
+      print $out "\n" unless $raw =~ /\n\z/;
+      close $out or die "cannot close $dst: $!\n";
+    ' -- "$_ssb_val" "$_ssb_tmp" || { rm -f -- "$_ssb_tmp"; die "scope-brief: invalid file '$_ssb_val'"; }
+  elif [ "$_ssb_mode" = "text" ]; then
+    perl -e '
+      use strict; use warnings;
+      my ($txt, $dst) = @ARGV;
+      die "scope-brief text must be non-empty\n" unless defined $txt && $txt =~ /\S/;
+      die "scope-brief exceeds 32768 bytes — keep boundary brief concise\n" if length($txt) > 32768;
+      open(my $out, ">:raw", $dst) or die "cannot write $dst: $!\n";
+      print $out $txt;
+      print $out "\n" unless $txt =~ /\n\z/;
+      close $out or die "cannot close $dst: $!\n";
+    ' -- "$_ssb_val" "$_ssb_tmp" || { rm -f -- "$_ssb_tmp"; die "scope-brief: invalid text"; }
+  else
+    die "scope-brief: internal mode error '$_ssb_mode'"
+  fi
+  chmod 0600 "$_ssb_tmp" || { rm -f -- "$_ssb_tmp"; die "scope-brief: cannot chmod $_ssb_tmp"; }
+  mv -f -- "$_ssb_tmp" "$_ssb_dst" || { rm -f -- "$_ssb_tmp"; die "scope-brief: cannot save $_ssb_dst"; }
+}
+
+count_diff_lines() {
+  _cdl_base="$1"; _cdl_head="$2"
+  [ -n "$_cdl_base" ] && [ -n "$_cdl_head" ] || { printf '0\n'; return 0; }
+  git -C "$ROOT" diff --numstat "$_cdl_base...$_cdl_head" 2>/dev/null \
+    | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { s += $1 + $2 } END { printf "%d\n", s + 0 }'
 }
 
 # Copy a regular non-symlink source file ONCE into an exclusively created (O_EXCL, 0600->0400)
@@ -231,7 +283,7 @@ resolve_knobs() {
           if (JSON::PP::is_bool($v)) { $k{$bk} = $v ? 1 : 0; }
           elsif (defined $v && !ref $v && ($v eq "0" || $v eq "1")) { $k{$bk} = $v; }
         }
-        if (defined $kh->{tier} && !ref $kh->{tier} && ($kh->{tier} eq "high-risk" || $kh->{tier} eq "ui-light")) {
+        if (defined $kh->{tier} && !ref $kh->{tier} && ($kh->{tier} eq "high-risk" || $kh->{tier} eq "standard" || $kh->{tier} eq "ui-light")) {
           $k{tier} = $kh->{tier};
         }
       }
@@ -270,8 +322,9 @@ resolve_knobs() {
   fi
   case "$CR_TIER" in
     high-risk) tier_rc=3; tier_mr=8; RISK_PROMPT_ROUND=4 ;;
+    standard)  tier_rc=2; tier_mr=6; RISK_PROMPT_ROUND=2 ;;
     ui-light)  tier_rc=2; tier_mr=4; RISK_PROMPT_ROUND=2 ;;
-    *) die "CR_LOOP_TIER must be high-risk or ui-light (got '$CR_TIER')" ;;
+    *) die "CR_LOOP_TIER must be high-risk, standard, or ui-light (got '$CR_TIER')" ;;
   esac
 
   if [ "$tier_explicit" -eq 1 ]; then
@@ -486,7 +539,7 @@ cmd_config_set() {
           my $ok_flag = ($n->[0] eq "bool") || ($n->[0] eq "num" && $n->[2] && ($n->[1] == 0 || $n->[1] == 1));
           die "knobs.$k must be boolean or 0/1\n" unless $ok_flag;
         } elsif ($k eq "tier") {
-          die "knobs.tier must be high-risk|ui-light\n" unless $kh->{$k}[0] eq "str" && ($kh->{$k}[1] eq "high-risk" || $kh->{$k}[1] eq "ui-light");
+          die "knobs.tier must be high-risk|standard|ui-light\n" unless $kh->{$k}[0] eq "str" && ($kh->{$k}[1] eq "high-risk" || $kh->{$k}[1] eq "standard" || $kh->{$k}[1] eq "ui-light");
         } else {
           die "unknown knob '\''$k'\''\n";
         }
@@ -790,6 +843,9 @@ cmd_config_show() {
               my $n = $kh->{$k};
               my $ok_flag = ($n->[0] eq "bool") || ($n->[0] eq "num" && $n->[2] && ($n->[1] == 0 || $n->[1] == 1));
               push @errors, "$prefix knobs.$k must be boolean or 0/1" unless $ok_flag;
+            } elsif ($k eq "tier") {
+              push @errors, "$prefix knobs.tier must be high-risk|standard|ui-light"
+                unless $kh->{$k}[0] eq "str" && ($kh->{$k}[1] eq "high-risk" || $kh->{$k}[1] eq "standard" || $kh->{$k}[1] eq "ui-light");
             } else {
               push @errors, "$prefix unknown knob '\''$k'\''";
             }
@@ -1324,7 +1380,7 @@ compute_reopen_breached() {
       } elsif ($in_round && $l =~ /^### (C\d+)\s+\(reopened\)\s+\[(P[0-3])\]/) {
         next if $skip_p3 eq "1" && $2 eq "P3";
         $reopens{$1}++ unless $round_seen{$1}++;
-      } elsif ($l =~ /^- note .*?: accepted-risk \([^)]*\): (C\d+(?:,C\d+)*)/) {
+      } elsif ($l =~ /^- note .*?: (?:accepted-risk|scope-excluded) \([^)]*\): (C\d+(?:,C\d+)*)/) {
         for my $ac (split /,/, $1) { delete $reopens{$ac}; }
       }
     }
@@ -1438,6 +1494,55 @@ validate_p1_appeal_pending_state() {
   return 0
 }
 
+validate_dispute_pending_state() {
+  _vd_head="$1"; _vd_base_sha="${2:-}"
+  DISPUTE_VALID_ERR=""
+  _vd_ar=$(sget active_round_dir)
+  if [ -n "$_vd_ar" ] && [ -d "$_vd_ar" ] && [ ! -f "$_vd_ar/finished" ]; then
+    DISPUTE_VALID_ERR="active round in progress ($_vd_ar) — finish or cancel-round first"
+    return 1
+  fi
+  _vd_fp=$(sget dispute_pending_fp); _vd_rnd=$(sget dispute_pending_round); _vd_cls=$(sget dispute_pending_classes)
+  if [ -z "$_vd_fp" ] || [ -z "$_vd_rnd" ] || [ -z "$_vd_cls" ]; then
+    DISPUTE_VALID_ERR="no open blocking findings awaiting scope/severity adjudication"
+    return 1
+  fi
+  _vd_lfr=$(snum latest_finished_round)
+  if [ "$_vd_rnd" != "$_vd_lfr" ]; then
+    DISPUTE_VALID_ERR="pending scope dispute (round $_vd_rnd) superseded by round $_vd_lfr"
+    return 1
+  fi
+  _vd_rhead=$(sget dispute_pending_head); _vd_rbase=$(sget dispute_pending_base_sha)
+  _vd_rp3=$(sget dispute_pending_skip_p3); _vd_rtf=$(sget dispute_pending_tree_fp); _vd_rhm=$(sget dispute_pending_head_moves)
+  if [ "$_vd_head" != "$_vd_rhead" ]; then
+    DISPUTE_VALID_ERR="HEAD mismatch (expected $_vd_rhead, got $_vd_head)"
+    return 1
+  fi
+  if [ "$SKIP_P3" != "$_vd_rp3" ]; then
+    DISPUTE_VALID_ERR="CR_LOOP_SKIP_P3 mismatch"
+    return 1
+  fi
+  if [ -n "$_vd_base_sha" ] && [ "$_vd_base_sha" != "$_vd_rbase" ]; then
+    DISPUTE_VALID_ERR="base mismatch (expected $_vd_rbase, got $_vd_base_sha)"
+    return 1
+  fi
+  if [ -n "$_vd_rhm" ]; then
+    _vd_chm=$(head_moves) || { DISPUTE_VALID_ERR="cannot read HEAD reflog"; return 1; }
+    if [ "$_vd_chm" != "$_vd_rhm" ]; then
+      DISPUTE_VALID_ERR="HEAD moved and returned since round $_vd_rnd"
+      return 1
+    fi
+  fi
+  if [ -n "$_vd_rtf" ]; then
+    _vd_ctf=$(tree_fp_v2) || { DISPUTE_VALID_ERR="cannot snapshot working tree"; return 1; }
+    if [ "$_vd_ctf" != "$_vd_rtf" ]; then
+      DISPUTE_VALID_ERR="working tree changed since round $_vd_rnd"
+      return 1
+    fi
+  fi
+  return 0
+}
+
 effective_persisted_streak() {
   eh="$1"; eb="$2"
   pcs=$(snum clean_streak)
@@ -1454,18 +1559,28 @@ effective_persisted_streak() {
 
 cmd_init() {
   resolve_paths; ensure_state
-  ign_set=""; tier_set=""
+  ign_set=""; tier_set=""; sb_text=""; sb_file=""; sb_text_set=0; sb_file_set=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --tier)
-        [ $# -ge 2 ] || die "init: --tier requires high-risk|ui-light"
-        case "$2" in high-risk|ui-light) tier_set="$2" ;; *) die "init: --tier must be high-risk or ui-light (got '$2')" ;; esac
+        [ $# -ge 2 ] || die "init: --tier requires high-risk|standard|ui-light"
+        case "$2" in high-risk|standard|ui-light) tier_set="$2" ;; *) die "init: --tier must be high-risk, standard, or ui-light (got '$2')" ;; esac
         shift 2 ;;
+      --scope-brief) [ $# -ge 2 ] || die "init: --scope-brief requires text"; sb_text="$2"; sb_text_set=1; shift 2 ;;
+      --scope-brief-file) [ $# -ge 2 ] || die "init: --scope-brief-file requires a path"; sb_file="$2"; sb_file_set=1; shift 2 ;;
       --ignore-project-config) ign_set=1; shift ;;
       --use-project-config) ign_set=0; shift ;;
       *) die "init: unknown arg $1" ;;
     esac
   done
+  if [ "$sb_text_set" -eq 1 ] && [ "$sb_file_set" -eq 1 ]; then
+    die "init: pass either --scope-brief or --scope-brief-file, not both"
+  fi
+  if [ "$sb_text_set" -eq 1 ]; then
+    save_scope_brief text "$sb_text"
+  elif [ "$sb_file_set" -eq 1 ]; then
+    save_scope_brief file "$sb_file"
+  fi
   if [ -n "$ign_set" ] || [ -n "$tier_set" ]; then
     [ ! -L "$STATE" ] && [ ! -d "$STATE" ] || die "init: invalid state target $STATE"
     stmp="$STATE.tmp.$$"
@@ -1482,8 +1597,9 @@ cmd_init() {
   conv_head=$(sget post_rebase_confirmed_head); conv_base=$(sget post_rebase_confirmed_base_sha)
   if [ -z "$conv_head" ]; then conv_head=$(sget base_converged_head); conv_base=$(sget base_converged_base_sha); fi
   ucfg=$(user_config_path)
+  sb_set=0; [ -f "$STATE_DIR/scope-brief.md" ] && [ ! -L "$STATE_DIR/scope-brief.md" ] && [ -s "$STATE_DIR/scope-brief.md" ] && sb_set=1
   printf 'T3_CR_VERSION=%s\nBRANCH=%s\nSTATE_DIR=%s\nLEDGER=%s\n' "$SELF_VERSION" "$BRANCH" "$STATE_DIR" "$LEDGER"
-  printf 'USER_CONFIG=%s\nCONFIGURED=%s\nPROJECT_CONFIG_IGNORED=%s\n' "$ucfg" "$([ -f "$ucfg" ] && echo 1 || echo 0)" "$PROJECT_CONFIG_IGNORED_ACTIVE"
+  printf 'USER_CONFIG=%s\nCONFIGURED=%s\nPROJECT_CONFIG_IGNORED=%s\nSCOPE_BRIEF_SET=%s\n' "$ucfg" "$([ -f "$ucfg" ] && echo 1 || echo 0)" "$PROJECT_CONFIG_IGNORED_ACTIVE" "$sb_set"
   printf 'CR_LOOP_TIER=%s\nRISK_PROMPT_ROUND=%s\nROUND_CAP=%s\nMAX_STEP_BACKS=%s\nMAX_ROUNDS=%s\nMAX_CLASS_REOPENS=%s\nSKIP_P3=%s\nREQUIRE_REBASED=%s\nPR_AUTO_REBASE=%s\n' \
     "$CR_TIER" "$RISK_PROMPT_ROUND" "$ROUND_CAP" "$MAX_STEP_BACKS" "$MAX_ROUNDS" "$MAX_CLASS_REOPENS" "$SKIP_P3" "$REQUIRE_REBASED" "$PR_AUTO_REBASE"
   printf 'ROUNDS_TOTAL=%s\nROUNDS_IN_CYCLE=%s\nDIRTY_SINCE_STEP_BACK=%s\nSTEP_BACKS_DONE=%s\n' \
@@ -1493,6 +1609,31 @@ cmd_init() {
   ar=$(sget active_round_dir)
   if [ -n "$ar" ] && [ -d "$ar" ]; then printf 'ACTIVE_ROUND=%s\n' "$ar"; fi
   return 0
+}
+
+cmd_set_scope_brief() {
+  resolve_paths; ensure_state
+  sb_text=""; sb_file=""; sb_text_set=0; sb_file_set=0; sb_clear=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --text) [ $# -ge 2 ] || die "set-scope-brief: --text requires text"; sb_text="$2"; sb_text_set=1; shift 2 ;;
+      --file) [ $# -ge 2 ] || die "set-scope-brief: --file requires a path"; sb_file="$2"; sb_file_set=1; shift 2 ;;
+      --clear) sb_clear=1; shift ;;
+      *) die "set-scope-brief: unknown arg $1" ;;
+    esac
+  done
+  modes=$(( sb_text_set + sb_file_set + sb_clear ))
+  [ "$modes" -eq 1 ] || die "set-scope-brief: pass exactly one of --text, --file, or --clear"
+  if [ "$sb_clear" -eq 1 ]; then
+    save_scope_brief clear
+    printf 'SCOPE_BRIEF_SET=0\nSCOPE_BRIEF_PATH=%s/scope-brief.md\n' "$STATE_DIR"
+  elif [ "$sb_text_set" -eq 1 ]; then
+    save_scope_brief text "$sb_text"
+    printf 'SCOPE_BRIEF_SET=1\nSCOPE_BRIEF_PATH=%s/scope-brief.md\n' "$STATE_DIR"
+  else
+    save_scope_brief file "$sb_file"
+    printf 'SCOPE_BRIEF_SET=1\nSCOPE_BRIEF_PATH=%s/scope-brief.md\n' "$STATE_DIR"
+  fi
 }
 
 cmd_next() {
@@ -1680,15 +1821,34 @@ write_prompt() {
         esac
         ;;
     esac
+    _wp_sb="$STATE_DIR/scope-brief.md"
+    _wp_sw="$STATE_DIR/scope-whitelist.md"
+    _wp_has_sb=0; [ -f "$_wp_sb" ] && [ ! -L "$_wp_sb" ] && [ -s "$_wp_sb" ] && _wp_has_sb=1
+    _wp_has_sw=0; [ -f "$_wp_sw" ] && [ ! -L "$_wp_sw" ] && [ -s "$_wp_sw" ] && _wp_has_sw=1
+    if [ "$_wp_has_sb" -eq 1 ] || [ "$_wp_has_sw" -eq 1 ]; then
+      printf '\nREVIEW BOUNDARY & NON-GOALS (AUTHORITATIVE SCOPE)\n'
+      printf -- '- Treat the scope, non-goals, and threat model below as authoritative for this branch.\n'
+      printf -- '- Defensive hardening, speculative adversarial scenarios, or suggestions outside this boundary MUST go in out_of_scope[] and MUST NOT be filed as blocking findings (P0/P1/P2).\n'
+      if [ "$_wp_has_sb" -eq 1 ]; then
+        printf '\nBranch scope / non-goals / threat model:\n'
+        cat "$_wp_sb"
+      fi
+      if [ "$_wp_has_sw" -eq 1 ]; then
+        printf '\nUser-confirmed out-of-scope boundaries (do not re-report):\n'
+        cat "$_wp_sw"
+      fi
+    fi
     bash "$RULES" prompt "$base_ref" "$base_sha" "$head" || return 1
     printf '\nLEDGER (no repeats)\n'
     printf -- '- Read the findings ledger first: %s\n' "$LEDGER"
     printf -- '- Never re-report a ledger class unless its fix is incomplete or regressed — then set reopens to its id (e.g. "C3") and fill still_wrong.\n'
     printf -- '- Never re-report classes noted as deferred / accepted / wontfix.\n'
     printf -- '- For classes noted as accepted-risk (known risk): skip ONLY within the exact user-confirmed instances, edge-case trigger/impact scope, AND any recorded `policy-boundary` — do NOT reopen an accepted class for another sub-rule combination that stays inside that accepted policy boundary without changing risk nature (e.g. still zero bad writes / same failure class); MUST still reopen with the original Cn id if new commits/rebases add new write/corruption paths, break the policy boundary, or escalate severity (e.g. to P0/P1).\n'
+    printf -- '- For classes noted as scope-excluded (confirmed by user or recorded autonomous-mode ruling): do NOT re-report within the recorded out-of-scope boundary; place any related note in out_of_scope[] unless new code clearly violates an in-scope contract.\n'
     printf '\nWHAT TO REPORT\n'
     printf -- '- Only definite, actionable correctness, data-safety, concurrency or performance bugs introduced or left incomplete by this change.\n'
     printf -- '- Report bug CLASSES, not isolated lines: pattern, EVERY instance in scope, systematic fix, and prevention at source.\n'
+    printf -- '- Proportionality & anti-over-engineering: requested fixes MUST be commensurate with real user/business impact under this repo'\''s actual threat model. Do NOT demand heavy custom parsers, multi-layer locking, or speculative adversarial hardening for low-probability or contrived scenarios. Suggestions whose fix complexity clearly outweighs real benefit belong in P3 or out_of_scope[], never P0/P1/P2.\n'
     printf -- '- Severity (classify strictly; if a finding fails ANY requirement of a level, downgrade it):\n'
     printf -- '  - P0: Data loss/corruption, wrong persistent write, security/privacy breach, or common-path crash/deadlock.\n'
     printf -- '  - P1: MUST satisfy BOTH (a) reproducible on a normal user/API path without narrow timing interleaving or contrived host setups, AND (b) causes material functional failure, broken contract, or wrong persistent state.\n'
@@ -1711,6 +1871,7 @@ write_prompt() {
 cmd_prepare() {
   resolve_paths; ensure_state
   purpose=""; mode=""; base=""; since=""; slots=""; owner=""; ign_arg=""
+  sb_text=""; sb_file=""; sb_text_set=0; sb_file_set=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --purpose) [ $# -ge 2 ] || die "prepare: --purpose requires a value"; purpose="$2"; shift 2 ;;
@@ -1719,11 +1880,21 @@ cmd_prepare() {
       --since) [ $# -ge 2 ] || die "prepare: --since requires a value"; since="$2"; shift 2 ;;
       --slots) [ $# -ge 2 ] || die "prepare: --slots requires a value"; slots="$2"; shift 2 ;;
       --owner) [ $# -ge 2 ] || die "prepare: --owner requires a value"; owner="$2"; shift 2 ;;
+      --scope-brief) [ $# -ge 2 ] || die "prepare: --scope-brief requires text"; sb_text="$2"; sb_text_set=1; shift 2 ;;
+      --scope-brief-file) [ $# -ge 2 ] || die "prepare: --scope-brief-file requires a path"; sb_file="$2"; sb_file_set=1; shift 2 ;;
       --ignore-project-config) ign_arg=1; shift ;;
       --use-project-config) ign_arg=0; shift ;;
       *) die "prepare: unknown arg $1" ;;
     esac
   done
+  if [ "$sb_text_set" -eq 1 ] && [ "$sb_file_set" -eq 1 ]; then
+    die "prepare: pass either --scope-brief or --scope-brief-file, not both"
+  fi
+  if [ "$sb_text_set" -eq 1 ]; then
+    save_scope_brief text "$sb_text"
+  elif [ "$sb_file_set" -eq 1 ]; then
+    save_scope_brief file "$sb_file"
+  fi
   resolve_knobs "$ign_arg"
   case "$mode" in full|incremental|step-back) ;; *) die "prepare: --mode must be full|incremental|step-back" ;; esac
   [ -n "$purpose" ] || die "prepare: --purpose is required"
@@ -2883,7 +3054,7 @@ cmd_finish() {
   pv() { printf '%s\n' "$parsed" | sed -n "s/^$1=//p"; }
   c0=$(pv P0); c1=$(pv P1); c2=$(pv P2); c3=$(pv P3); total=$(pv TOTAL)
   new=$(pv NEW); reo=$(pv REOPENED); nxt=$(pv NEXT)
-  bp1=$(pv BLOCKING_P1); bp2=$(pv BLOCKING_P2); bp3=$(pv BLOCKING_P3)
+  bp0=$(pv BLOCKING_P0); bp1=$(pv BLOCKING_P1); bp2=$(pv BLOCKING_P2); bp3=$(pv BLOCKING_P3)
   if [ "$total" -eq 0 ]; then verdict=clean
   elif [ $(( c0 + c1 + c2 )) -eq 0 ] && [ "$SKIP_P3" = "1" ]; then verdict=p3-only
   else verdict=dirty
@@ -2896,6 +3067,15 @@ cmd_finish() {
     elif [ -n "$bp2" ]; then other_blocking="$bp2"
     else other_blocking="$bp3"
     fi
+  fi
+  dispute_classes=""
+  if [ "$verdict" = "dirty" ]; then
+    dispute_classes=$(perl -e '
+      my %seen;
+      my @all = grep { length && !$seen{$_}++ } map { split /,/ } @ARGV;
+      @all = sort { my ($a1)=($a=~/(\d+)/); my ($b1)=($b=~/(\d+)/); ($a1||0) <=> ($b1||0) } @all;
+      print join(",", @all);
+    ' -- "$bp0" "$bp1" "$other_blocking")
   fi
   risk_acceptable=0; risk_classes=""
   if [ "$verdict" = "dirty" ] && [ "$c0" -eq 0 ] && [ "$c1" -eq 0 ]; then
@@ -2945,6 +3125,9 @@ cmd_finish() {
   p1a_fp=""; p1a_round=""; p1a_head=""; p1a_base=""; p1a_p3=""; p1a_mode=""; p1a_purpose=""; p1a_tf=""; p1a_hm=""
   p1a_classes=""; p1a_other=""; p1a_ro=""; p1a_rfp=""
   p1a_pbch=""; p1a_pbcb=""; p1a_pbcp=""; p1a_pbcr=""
+  disp_fp=""; disp_round=""; disp_head=""; disp_base=""; disp_p3=""; disp_mode=""; disp_purpose=""; disp_tf=""; disp_hm=""
+  disp_classes=""; disp_p0=""; disp_p1=""; disp_other=""; disp_ro=""; disp_rfp=""
+  disp_pbch=""; disp_pbcb=""; disp_pbcp=""; disp_pbcr=""
   if [ "$verdict" = "dirty" ] && [ "$c0" -eq 0 ] && [ "$c1" -gt 0 ] && [ "$new_ric" -ge 3 ] && [ -n "$bp1" ]; then
     p1_appeal_eligible=1
     p1_appeal_classes="$bp1"
@@ -2971,9 +3154,19 @@ cmd_finish() {
       if [ "$p1_appeal_eligible" = "1" ] && [ "$purpose" = "post-rebase-confirmation" ]; then
         p1a_pbch="$new_bch"; p1a_pbcb="$new_bcb"; p1a_pbcp="$new_bcp"; p1a_pbcr="$new_bcr"
       fi
+      if [ -n "$dispute_classes" ] && [ "$purpose" = "post-rebase-confirmation" ]; then
+        disp_pbch="$new_bch"; disp_pbcb="$new_bcb"; disp_pbcp="$new_bcp"; disp_pbcr="$new_bcr"
+      fi
       new_cs=0; new_lch=""; new_lcb=""; new_lcp=""; new_lcm=""
       new_bch=""; new_bcb=""; new_bcp=""; new_bcr=""
       new_prh=""; new_prb=""; new_prp=""; new_prr=""
+      if [ -n "$dispute_classes" ]; then
+        disp_fp=$(compute_risk_fp "dispute:$n" "$dispute_classes" "$reviewed" "$rbase" "$SKIP_P3")
+        disp_round="$n"; disp_head="$reviewed"; disp_base="$rbase"; disp_p3="$SKIP_P3"
+        disp_mode="$mode"; disp_purpose="$purpose"; disp_tf="$cur_tf"; disp_hm="$cur_hm"
+        disp_classes="$dispute_classes"; disp_p0="$bp0"; disp_p1="$bp1"; disp_other="$other_blocking"
+        disp_ro="$rules_open"; disp_rfp="$rules_fp"
+      fi
       if [ "$risk_acceptable" = "1" ]; then
         rk_fp=$(compute_risk_fp "$n" "$risk_classes" "$reviewed" "$rbase" "$SKIP_P3")
         rk_round="$n"; rk_head="$reviewed"; rk_base="$rbase"; rk_p3="$SKIP_P3"
@@ -3073,6 +3266,23 @@ cmd_finish() {
     fi
   fi
 
+  cur_diff_lines=$(count_diff_lines "$rbase" "$reviewed")
+  prev_bdl=$(sget baseline_diff_lines); prev_bdb=$(sget baseline_diff_base_sha)
+  if [ "$new_ric" -eq 1 ] || ! is_uint "$prev_bdl" || [ "$prev_bdb" != "$rbase" ]; then
+    base_diff_lines="$cur_diff_lines"
+    base_diff_base="$rbase"
+  else
+    base_diff_lines="$prev_bdl"
+    base_diff_base="$prev_bdb"
+  fi
+  diff_bloat_ratio="1.00"; diff_bloat_warning=0
+  if [ "$base_diff_lines" -gt 0 ]; then
+    diff_bloat_ratio=$(awk -v c="$cur_diff_lines" -v b="$base_diff_lines" 'BEGIN { printf "%.2f\n", c / b }')
+    if [ "$new_ric" -ge 2 ] && [ $(( cur_diff_lines * 2 )) -ge $(( base_diff_lines * 3 )) ] && [ $(( cur_diff_lines - base_diff_lines )) -ge 200 ]; then
+      diff_bloat_warning=1
+    fi
+  fi
+
   build_state_file "$tx_dir/state.full" \
     "next_class_id=$new_next_id" \
     "rounds_total=$new_rounds_total" \
@@ -3084,6 +3294,8 @@ cmd_finish() {
     "last_reviewed_purpose=$purpose" \
     "last_reviewed_verdict=$verdict" \
     "last_reviewed_skip_p3=$SKIP_P3" \
+    "baseline_diff_lines=$base_diff_lines" \
+    "baseline_diff_base_sha=$base_diff_base" \
     "dirty_since_step_back=$new_dsb" \
     "step_backs_done=$new_sbd" \
     "reopen_breached=$reopen_breached" \
@@ -3154,6 +3366,25 @@ cmd_finish() {
     "p1_appeal_last_head_moves=" "p1_appeal_last_classes=" "p1_appeal_last_remaining=" \
     "p1_appeal_last_all=" "p1_appeal_last_next_action=" "p1_appeal_last_next_fp=" \
     "p1_appeal_last_risk_fp=" "p1_appeal_last_risk_classes=" "p1_appeal_last_autonomous_session=" \
+    "dispute_pending_fp=$disp_fp" \
+    "dispute_pending_round=$disp_round" \
+    "dispute_pending_head=$disp_head" \
+    "dispute_pending_base_sha=$disp_base" \
+    "dispute_pending_skip_p3=$disp_p3" \
+    "dispute_pending_mode=$disp_mode" \
+    "dispute_pending_purpose=$disp_purpose" \
+    "dispute_pending_tree_fp=$disp_tf" \
+    "dispute_pending_head_moves=$disp_hm" \
+    "dispute_pending_classes=$disp_classes" \
+    "dispute_pending_p0=$disp_p0" \
+    "dispute_pending_p1=$disp_p1" \
+    "dispute_pending_other=$disp_other" \
+    "dispute_pending_rules_open=$disp_ro" \
+    "dispute_pending_rules_fp=$disp_rfp" \
+    "dispute_pending_prev_bch=$disp_pbch" \
+    "dispute_pending_prev_bcb=$disp_pbcb" \
+    "dispute_pending_prev_bcp=$disp_pbcp" \
+    "dispute_pending_prev_bcr=$disp_pbcr" \
     "active_round_dir=$new_ar"
 
   {
@@ -3165,6 +3396,9 @@ cmd_finish() {
       "$risk_acceptable" "$risk_classes" "$rk_fp" "$conf_new_p2_only" "$risk_prompt_mandatory"
     printf 'P1_APPEAL_ELIGIBLE=%s\nP1_APPEAL_CLASSES=%s\nP1_APPEAL_FP=%s\n' \
       "$p1_appeal_eligible" "$p1_appeal_classes" "$p1a_fp"
+    printf 'DISPUTE_FP=%s\nDISPUTE_CLASSES=%s\n' "$disp_fp" "$disp_classes"
+    printf 'BASELINE_DIFF_LINES=%s\nCURRENT_DIFF_LINES=%s\nDIFF_BLOAT_RATIO=%s\nDIFF_BLOAT_WARNING=%s\n' \
+      "$base_diff_lines" "$cur_diff_lines" "$diff_bloat_ratio" "$diff_bloat_warning"
     printf 'STOP_REQUIRED=%s\nSTOP_REASON=%s\n' "$stop_required" "$stop_reason"
     printf 'ROUNDS_IN_CYCLE=%s/%s\nDIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nCLEAN_STREAK=%s\n' \
       "$new_ric" "$MAX_ROUNDS" "$new_dsb" "$ROUND_CAP" "$new_sbd" "$MAX_STEP_BACKS" "$new_cs"
@@ -3426,6 +3660,8 @@ cmd_downgrade_p1() {
       "p1_appeal_pending_fp=$next_pfp" \
       "p1_appeal_pending_classes=$remaining_csv" \
       "p1_appeal_pending_other_classes=$combined_csv" \
+      "dispute_pending_p1=$remaining_csv" \
+      "dispute_pending_other=$combined_csv" \
       "p1_appeal_last_fp=$fp_arg" "p1_appeal_last_round=$pround" \
       "p1_appeal_last_head=$phead" "p1_appeal_last_base_sha=$pbase" \
       "p1_appeal_last_skip_p3=$pp3" "p1_appeal_last_tree_fp=$ptf" \
@@ -3460,6 +3696,8 @@ cmd_downgrade_p1() {
     "risk_pending_tree_fp=$ptf" \
     "risk_pending_head_moves=$phm" \
     "risk_pending_classes=$combined_csv" \
+    "dispute_pending_p1=" \
+    "dispute_pending_other=$combined_csv" \
     "risk_pending_rules_open=$pro" \
     "risk_pending_rules_fp=$prfp" \
     "risk_pending_prev_bch=$ppbch" \
@@ -3639,9 +3877,13 @@ cmd_accept_risk() {
 
   if [ -n "$remaining_csv" ]; then
     next_rfp=$(compute_risk_fp "$rround" "$remaining_csv" "$rhead" "$rbase" "$rp3")
+    next_dfp=$(compute_risk_fp "dispute:$rround" "$remaining_csv" "$rhead" "$rbase" "$rp3")
     build_state_file "$tx_dir/state.full" \
       "risk_pending_fp=$next_rfp" \
       "risk_pending_classes=$remaining_csv" \
+      "dispute_pending_fp=$next_dfp" \
+      "dispute_pending_classes=$remaining_csv" \
+      "dispute_pending_other=$remaining_csv" \
       "risk_last_accepted_fp=$fp_arg" "risk_last_accepted_round=$rround" \
       "risk_last_accepted_head=$rhead" "risk_last_accepted_base_sha=$rbase" \
       "risk_last_accepted_skip_p3=$rp3" "risk_last_accepted_tree_fp=$rtf" \
@@ -3685,6 +3927,12 @@ cmd_accept_risk() {
       "risk_pending_tree_fp=" "risk_pending_head_moves=" "risk_pending_classes=" \
       "risk_pending_rules_open=" "risk_pending_rules_fp=" \
       "risk_pending_prev_bch=" "risk_pending_prev_bcb=" "risk_pending_prev_bcp=" "risk_pending_prev_bcr=" \
+      "dispute_pending_fp=" "dispute_pending_round=" "dispute_pending_head=" "dispute_pending_base_sha=" \
+      "dispute_pending_skip_p3=" "dispute_pending_mode=" "dispute_pending_purpose=" \
+      "dispute_pending_tree_fp=" "dispute_pending_head_moves=" "dispute_pending_classes=" \
+      "dispute_pending_p0=" "dispute_pending_p1=" "dispute_pending_other=" \
+      "dispute_pending_rules_open=" "dispute_pending_rules_fp=" \
+      "dispute_pending_prev_bch=" "dispute_pending_prev_bcb=" "dispute_pending_prev_bcp=" "dispute_pending_prev_bcr=" \
       "risk_confirm_head=" "risk_confirm_base_sha=" "risk_confirm_skip_p3=" \
       "risk_last_accepted_fp=$fp_arg" "risk_last_accepted_round=$rround" \
       "risk_last_accepted_head=$rhead" "risk_last_accepted_base_sha=$rbase" \
@@ -3736,6 +3984,12 @@ cmd_accept_risk() {
     "risk_pending_tree_fp=" "risk_pending_head_moves=" "risk_pending_classes=" \
     "risk_pending_rules_open=" "risk_pending_rules_fp=" \
     "risk_pending_prev_bch=" "risk_pending_prev_bcb=" "risk_pending_prev_bcp=" "risk_pending_prev_bcr=" \
+    "dispute_pending_fp=" "dispute_pending_round=" "dispute_pending_head=" "dispute_pending_base_sha=" \
+    "dispute_pending_skip_p3=" "dispute_pending_mode=" "dispute_pending_purpose=" \
+    "dispute_pending_tree_fp=" "dispute_pending_head_moves=" "dispute_pending_classes=" \
+    "dispute_pending_p0=" "dispute_pending_p1=" "dispute_pending_other=" \
+    "dispute_pending_rules_open=" "dispute_pending_rules_fp=" \
+    "dispute_pending_prev_bch=" "dispute_pending_prev_bcb=" "dispute_pending_prev_bcp=" "dispute_pending_prev_bcr=" \
     "risk_last_accepted_fp=$fp_arg" "risk_last_accepted_round=$rround" \
     "risk_last_accepted_head=$rhead" "risk_last_accepted_base_sha=$rbase" \
     "risk_last_accepted_skip_p3=$rp3" "risk_last_accepted_tree_fp=$rtf" \
@@ -3749,6 +4003,300 @@ cmd_accept_risk() {
   rm -rf "$tx_dir"
   printf 'ACCEPTED_RISK=%s\nREMAINING_RISK_CLASSES=\n' "$accepted_csv"
   [ -n "$scope_clean" ] && printf 'SCOPE_BOUNDARY=%s\n' "$scope_clean"
+  [ -n "$auto_sess_clean" ] && printf 'AUTONOMOUS_SESSION=%s\n' "$auto_sess_clean"
+  printf 'CLEAN_STREAK=%s\nNEXT_ACTION=%s\n' "$new_cs" "$next_act"
+}
+
+cmd_adjudicate_scope() {
+  resolve_paths; ensure_state
+  fp_arg="${1:-}"
+  case "$fp_arg" in
+    ''|-*) die "adjudicate-scope: DISPUTE_FP positional argument is required before flags" ;;
+    *) shift ;;
+  esac
+  classes_arg=""; decision_arg=""; user_confirmed=0; auto_sess_arg=""; auto_sess_passed=0; reason_arg=""; evidence_arg=""
+  scope_arg=""; scope_passed=0; base_arg=""; ign_arg=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --classes) [ $# -ge 2 ] || die "adjudicate-scope: --classes requires a comma-separated list"; classes_arg="$2"; shift 2 ;;
+      --decision) [ $# -ge 2 ] || die "adjudicate-scope: --decision requires out-of-scope|downgrade-to-risk|must-fix"; decision_arg="$2"; shift 2 ;;
+      --user-confirmed) user_confirmed=1; shift ;;
+      --autonomous-session) [ $# -ge 2 ] || die "adjudicate-scope: --autonomous-session requires a session id"; auto_sess_arg="$2"; auto_sess_passed=1; shift 2 ;;
+      --reason) [ $# -ge 2 ] || die "adjudicate-scope: --reason requires text"; reason_arg="$2"; shift 2 ;;
+      --evidence) [ $# -ge 2 ] || die "adjudicate-scope: --evidence requires text"; evidence_arg="$2"; shift 2 ;;
+      --scope-boundary) [ $# -ge 2 ] || die "adjudicate-scope: --scope-boundary requires text"; scope_arg="$2"; scope_passed=1; shift 2 ;;
+      --base) [ $# -ge 2 ] || die "adjudicate-scope: --base requires a value"; base_arg="$2"; shift 2 ;;
+      --ignore-project-config) ign_arg=1; shift ;;
+      --use-project-config) ign_arg=0; shift ;;
+      *) die "adjudicate-scope: unknown arg '$1'" ;;
+    esac
+  done
+  resolve_knobs "$ign_arg"
+  if [ "$user_confirmed" -eq 1 ] && [ "$auto_sess_passed" -eq 1 ]; then
+    die "adjudicate-scope: pass either --user-confirmed or --autonomous-session, not both"
+  fi
+  if [ "$user_confirmed" -eq 0 ] && [ "$auto_sess_passed" -eq 0 ]; then
+    die "adjudicate-scope: --user-confirmed (or --autonomous-session SESSION_ID in opt-in autonomous mode) is mandatory — silent agent self-approval is forbidden"
+  fi
+  auto_sess_clean=""
+  if [ "$auto_sess_passed" -eq 1 ]; then
+    auto_sess_clean=$(printf '%s' "$auto_sess_arg" | tr -d '\r\n')
+    perl -e 'exit($ARGV[0] =~ /\A[A-Za-z0-9][A-Za-z0-9._:-]{3,79}\z/ && $ARGV[0] !~ /\.\./ ? 0 : 1)' -- "$auto_sess_clean" \
+      || die "adjudicate-scope: invalid --autonomous-session id '$auto_sess_clean'"
+  fi
+  [ -n "$classes_arg" ] || die "adjudicate-scope: --classes C1[,C2] is required"
+  case "$decision_arg" in
+    out-of-scope|downgrade-to-risk|must-fix) ;;
+    *) die "adjudicate-scope: --decision must be out-of-scope, downgrade-to-risk, or must-fix (got '$decision_arg')" ;;
+  esac
+  reason_clean=$(printf '%s' "$reason_arg" | tr '\r\n' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  [ -n "$reason_clean" ] || die "adjudicate-scope: non-empty --reason is required"
+  evidence_clean=$(printf '%s' "$evidence_arg" | tr '\r\n' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  [ -n "$evidence_clean" ] || die "adjudicate-scope: non-empty --evidence (code/impact/cost basis) is required"
+  scope_clean=""
+  if [ "$scope_passed" -eq 1 ]; then
+    scope_clean=$(printf '%s' "$scope_arg" | tr '\r\n' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    [ -n "$scope_clean" ] || die "adjudicate-scope: --scope-boundary must be non-empty when provided"
+  fi
+  if [ "$decision_arg" = "out-of-scope" ] && [ -z "$scope_clean" ]; then
+    die "adjudicate-scope: --scope-boundary is required when --decision is out-of-scope"
+  fi
+
+  head=$(git rev-parse HEAD) || die "adjudicate-scope: cannot resolve HEAD"
+  bsha=""
+  if [ -n "$base_arg" ]; then
+    bsha=$(git rev-parse --verify --quiet "$base_arg^{commit}") || die "adjudicate-scope: --base '$base_arg' does not resolve"
+  fi
+  dfp_pending=$(sget dispute_pending_fp); dround=$(sget dispute_pending_round); dclasses=$(sget dispute_pending_classes)
+  [ -n "$dfp_pending" ] && [ -n "$dround" ] && [ -n "$dclasses" ] || die "adjudicate-scope: no open blocking findings awaiting adjudication"
+  [ "$fp_arg" = "$dfp_pending" ] || die "adjudicate-scope: DISPUTE_FP '$fp_arg' does not match pending ($dfp_pending)"
+  validate_dispute_pending_state "$head" "$bsha" || die "adjudicate-scope: $DISPUTE_VALID_ERR"
+
+  dhead=$(sget dispute_pending_head); dbase=$(sget dispute_pending_base_sha)
+  dp3=$(sget dispute_pending_skip_p3); dmode=$(sget dispute_pending_mode)
+  dpurpose=$(sget dispute_pending_purpose); dtf=$(sget dispute_pending_tree_fp); dhm=$(sget dispute_pending_head_moves)
+  dp0=$(sget dispute_pending_p0); dp1=$(sget dispute_pending_p1); dother=$(sget dispute_pending_other)
+  dro=$(sget dispute_pending_rules_open); drfp=$(sget dispute_pending_rules_fp)
+  dpbch=$(sget dispute_pending_prev_bch); dpbcb=$(sget dispute_pending_prev_bcb)
+  dpbcp=$(sget dispute_pending_prev_bcp); dpbcr=$(sget dispute_pending_prev_bcr)
+
+  split_out=$(perl -e '
+    use strict; use warnings;
+    my ($allowed_csv, $req_csv, $p0_csv, $p1_csv, $oth_csv, $rnd) = @ARGV;
+    my @allowed = grep { length } split /,/, $allowed_csv;
+    my %allowed_set = map { $_ => 1 } @allowed;
+    my @req = split /,/, $req_csv, -1;
+    @req or die "empty --classes\n";
+    my (%seen, @adj);
+    for my $raw (@req) {
+      my $c = $raw; $c =~ s/^\s+|\s+$//g;
+      $c =~ /\AC[1-9][0-9]*\z/ or die "invalid class id \x27$raw\x27\n";
+      die "duplicate class id \x27$c\x27\n" if $seen{$c}++;
+      die "class \x27$c\x27 is not an open blocking finding from round $rnd (allowed: $allowed_csv)\n" unless $allowed_set{$c};
+      push @adj, $c;
+    }
+    my $filter = sub {
+      my ($csv) = @_;
+      return join(",", grep { length && !$seen{$_} } split(/,/, $csv));
+    };
+    print "ADJ=", join(",", @adj), "\n";
+    print "REM_ALL=", join(",", grep { !$seen{$_} } @allowed), "\n";
+    print "REM_P0=", $filter->($p0_csv), "\n";
+    print "REM_P1=", $filter->($p1_csv), "\n";
+    print "REM_OTH=", $filter->($oth_csv), "\n";
+  ' -- "$dclasses" "$classes_arg" "$dp0" "$dp1" "$dother" "$dround" 2>&1) || die "adjudicate-scope: $split_out"
+
+  adj_csv=$(printf '%s\n' "$split_out" | sed -n 's/^ADJ=//p' | head -n 1)
+  rem_all=$(printf '%s\n' "$split_out" | sed -n 's/^REM_ALL=//p' | head -n 1)
+  rem_p0=$(printf '%s\n' "$split_out" | sed -n 's/^REM_P0=//p' | head -n 1)
+  rem_p1=$(printf '%s\n' "$split_out" | sed -n 's/^REM_P1=//p' | head -n 1)
+  rem_oth=$(printf '%s\n' "$split_out" | sed -n 's/^REM_OTH=//p' | head -n 1)
+
+  tx_dir="$STATE_DIR/tx-adjudicate.$$"
+  mkdir -p "$tx_dir" || die "cannot create $tx_dir"
+  short_h=$(git rev-parse --short HEAD)
+  ts_now=$(now_utc)
+  adj_actor="confirmed by user"
+  wl_actor="user-confirmed"
+  if [ -n "$auto_sess_clean" ]; then
+    adj_actor="autonomous-mode session $auto_sess_clean"
+    wl_actor="autonomous-mode session $auto_sess_clean"
+  fi
+
+  if [ "$decision_arg" = "must-fix" ]; then
+    {
+      cat "$LEDGER" &&
+      printf -- '- note %s @%s: user-confirmed-must-fix (%s; round %s; fp %s): %s — reason: %s | evidence: %s\n' \
+        "$ts_now" "$short_h" "$adj_actor" "$dround" "$fp_arg" "$adj_csv" "$reason_clean" "$evidence_clean"
+    } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare adjudicate-scope ledger"; }
+    build_state_file "$tx_dir/state.full"
+    commit_tx "$tx_dir" adjudicate-scope
+    rm -rf "$tx_dir"
+    printf 'ADJUDICATED_CLASSES=%s\nDECISION=must-fix\nREMAINING_BLOCKING_CLASSES=%s\nDISPUTE_FP=%s\n' \
+      "$adj_csv" "$dclasses" "$fp_arg"
+    [ -n "$auto_sess_clean" ] && printf 'AUTONOMOUS_SESSION=%s\n' "$auto_sess_clean"
+    printf 'NEXT_ACTION=fix-must-fix\n'
+    return 0
+  fi
+
+  wl_updated=0
+  if [ "$decision_arg" = "out-of-scope" ]; then
+    {
+      cat "$LEDGER" &&
+      printf -- '- note %s @%s: scope-excluded (%s; round %s; fp %s): %s — boundary: %s | reason: %s | evidence: %s\n' \
+        "$ts_now" "$short_h" "$adj_actor" "$dround" "$fp_arg" "$adj_csv" "$scope_clean" "$reason_clean" "$evidence_clean"
+    } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare adjudicate-scope ledger"; }
+    wl_path="$STATE_DIR/scope-whitelist.md"
+    [ ! -L "$wl_path" ] && [ ! -d "$wl_path" ] || { rm -rf "$tx_dir"; die "adjudicate-scope: refusing symlink or directory at $wl_path"; }
+    {
+      [ -f "$wl_path" ] && cat "$wl_path"
+      printf -- '- [%s @round %s] %s (%s: %s)\n' "$adj_csv" "$dround" "$scope_clean" "$wl_actor" "$reason_clean"
+    } > "$tx_dir/scope-whitelist.full" || { rm -rf "$tx_dir"; die "cannot prepare scope-whitelist.md"; }
+    wl_updated=1
+  else
+    scope_suffix=""
+    [ -n "$scope_clean" ] && scope_suffix=" [policy-boundary: $scope_clean]"
+    {
+      cat "$LEDGER" &&
+      printf -- '- note %s @%s: accepted-risk (known risk, %s via scope/severity adjudication; round %s; fp %s; scoped to confirmed instances/trigger/impact): %s — reason: %s | evidence: %s%s\n' \
+        "$ts_now" "$short_h" "$adj_actor" "$dround" "$fp_arg" "$adj_csv" "$reason_clean" "$evidence_clean" "$scope_suffix"
+    } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare adjudicate-scope ledger"; }
+  fi
+
+  if [ -n "$rem_all" ]; then
+    next_dfp=$(compute_risk_fp "dispute:$dround" "$rem_all" "$dhead" "$dbase" "$dp3")
+    nrk_fp=""; nrk_round=""; nrk_head=""; nrk_base=""; nrk_p3=""; nrk_mode=""; nrk_purpose=""; nrk_tf=""; nrk_hm=""
+    nrk_classes=""; nrk_ro=""; nrk_rfp=""; nrk_pbch=""; nrk_pbcb=""; nrk_pbcp=""; nrk_pbcr=""
+    np1_fp=""; np1_round=""; np1_head=""; np1_base=""; np1_p3=""; np1_mode=""; np1_purpose=""; np1_tf=""; np1_hm=""
+    np1_classes=""; np1_other=""; np1_ro=""; np1_rfp=""; np1_pbch=""; np1_pbcb=""; np1_pbcp=""; np1_pbcr=""
+    cur_ric=$(snum rounds_in_cycle)
+    if [ -z "$rem_p0" ] && [ -z "$rem_p1" ] && [ -n "$rem_oth" ]; then
+      nrk_fp=$(compute_risk_fp "$dround" "$rem_oth" "$dhead" "$dbase" "$dp3")
+      nrk_round="$dround"; nrk_head="$dhead"; nrk_base="$dbase"; nrk_p3="$dp3"
+      nrk_mode="$dmode"; nrk_purpose="$dpurpose"; nrk_tf="$dtf"; nrk_hm="$dhm"
+      nrk_classes="$rem_oth"; nrk_ro="$dro"; nrk_rfp="$drfp"
+      nrk_pbch="$dpbch"; nrk_pbcb="$dpbcb"; nrk_pbcp="$dpbcp"; nrk_pbcr="$dpbcr"
+    elif [ -z "$rem_p0" ] && [ -n "$rem_p1" ] && [ "$cur_ric" -ge 3 ]; then
+      np1_fp=$(compute_risk_fp "p1-appeal:$dround" "$rem_p1" "$dhead" "$dbase" "$dp3")
+      np1_round="$dround"; np1_head="$dhead"; np1_base="$dbase"; np1_p3="$dp3"
+      np1_mode="$dmode"; np1_purpose="$dpurpose"; np1_tf="$dtf"; np1_hm="$dhm"
+      np1_classes="$rem_p1"; np1_other="$rem_oth"; np1_ro="$dro"; np1_rfp="$drfp"
+      np1_pbch="$dpbch"; np1_pbcb="$dpbcb"; np1_pbcp="$dpbcp"; np1_pbcr="$dpbcr"
+    fi
+    build_state_file "$tx_dir/state.full" \
+      "dispute_pending_fp=$next_dfp" \
+      "dispute_pending_classes=$rem_all" \
+      "dispute_pending_p0=$rem_p0" \
+      "dispute_pending_p1=$rem_p1" \
+      "dispute_pending_other=$rem_oth" \
+      "risk_pending_fp=$nrk_fp" "risk_pending_round=$nrk_round" "risk_pending_head=$nrk_head" "risk_pending_base_sha=$nrk_base" \
+      "risk_pending_skip_p3=$nrk_p3" "risk_pending_mode=$nrk_mode" "risk_pending_purpose=$nrk_purpose" \
+      "risk_pending_tree_fp=$nrk_tf" "risk_pending_head_moves=$nrk_hm" "risk_pending_classes=$nrk_classes" \
+      "risk_pending_rules_open=$nrk_ro" "risk_pending_rules_fp=$nrk_rfp" \
+      "risk_pending_prev_bch=$nrk_pbch" "risk_pending_prev_bcb=$nrk_pbcb" "risk_pending_prev_bcp=$nrk_pbcp" "risk_pending_prev_bcr=$nrk_pbcr" \
+      "p1_appeal_pending_fp=$np1_fp" "p1_appeal_pending_round=$np1_round" "p1_appeal_pending_head=$np1_head" "p1_appeal_pending_base_sha=$np1_base" \
+      "p1_appeal_pending_skip_p3=$np1_p3" "p1_appeal_pending_mode=$np1_mode" "p1_appeal_pending_purpose=$np1_purpose" \
+      "p1_appeal_pending_tree_fp=$np1_tf" "p1_appeal_pending_head_moves=$np1_hm" "p1_appeal_pending_classes=$np1_classes" \
+      "p1_appeal_pending_other_classes=$np1_other" "p1_appeal_pending_rules_open=$np1_ro" "p1_appeal_pending_rules_fp=$np1_rfp" \
+      "p1_appeal_pending_prev_bch=$np1_pbch" "p1_appeal_pending_prev_bcb=$np1_pbcb" "p1_appeal_pending_prev_bcp=$np1_pbcp" "p1_appeal_pending_prev_bcr=$np1_pbcr"
+    commit_tx "$tx_dir" adjudicate-scope
+    rm -rf "$tx_dir"
+    printf 'ADJUDICATED_CLASSES=%s\nDECISION=%s\nREMAINING_BLOCKING_CLASSES=%s\nNEXT_DISPUTE_FP=%s\n' \
+      "$adj_csv" "$decision_arg" "$rem_all" "$next_dfp"
+    [ "$wl_updated" -eq 1 ] && printf 'SCOPE_WHITELIST_UPDATED=1\nSCOPE_BOUNDARY=%s\n' "$scope_clean"
+    [ -n "$auto_sess_clean" ] && printf 'AUTONOMOUS_SESSION=%s\n' "$auto_sess_clean"
+    [ -n "$nrk_fp" ] && printf 'RISK_ACCEPTABLE=1\nRISK_CLASSES=%s\nRISK_FP=%s\n' "$nrk_classes" "$nrk_fp"
+    printf 'NEXT_ACTION=fix-remaining\n'
+    return 0
+  fi
+
+  # Zero blocking findings remain for this round -> transition cleanly.
+  cur_dsb=$(snum dirty_since_step_back)
+  new_dsb="$cur_dsb"
+  [ "$new_dsb" -gt 0 ] && new_dsb=$(( new_dsb - 1 ))
+  eff_mode="$dmode"
+  [ "$eff_mode" = "step-back" ] && eff_mode="full"
+
+  restore_bch="$(sget base_converged_head)"; restore_bcb="$(sget base_converged_base_sha)"
+  restore_bcp="$(sget base_converged_skip_p3)"; restore_bcr="$(sget base_converged_round)"
+  if [ "$dpurpose" = "post-rebase-confirmation" ] && [ -n "$dpbch" ]; then
+    restore_bch="$dpbch"; restore_bcb="$dpbcb"; restore_bcp="$dpbcp"; restore_bcr="$dpbcr"
+  fi
+
+  # Never bypass unapproved rule-file edits (4h needs-human).
+  if [ "$dro" = "1" ] && [ -n "$drfp" ] && [ "$drfp" != "$(sget rules_ack_fp)" ]; then
+    raf=0; [ "$eff_mode" = "full" ] && raf=1
+    build_state_file "$tx_dir/state.full" \
+      "dirty_since_step_back=$new_dsb" \
+      "base_converged_head=$restore_bch" "base_converged_base_sha=$restore_bcb" \
+      "base_converged_skip_p3=$restore_bcp" "base_converged_round=$restore_bcr" \
+      "dispute_pending_fp=" "dispute_pending_round=" "dispute_pending_head=" "dispute_pending_base_sha=" \
+      "dispute_pending_skip_p3=" "dispute_pending_mode=" "dispute_pending_purpose=" \
+      "dispute_pending_tree_fp=" "dispute_pending_head_moves=" "dispute_pending_classes=" \
+      "dispute_pending_p0=" "dispute_pending_p1=" "dispute_pending_other=" \
+      "dispute_pending_rules_open=" "dispute_pending_rules_fp=" \
+      "dispute_pending_prev_bch=" "dispute_pending_prev_bcb=" "dispute_pending_prev_bcp=" "dispute_pending_prev_bcr=" \
+      "risk_pending_fp=" "risk_pending_round=" "risk_pending_head=" "risk_pending_base_sha=" \
+      "risk_pending_skip_p3=" "risk_pending_mode=" "risk_pending_purpose=" \
+      "risk_pending_tree_fp=" "risk_pending_head_moves=" "risk_pending_classes=" \
+      "risk_pending_rules_open=" "risk_pending_rules_fp=" \
+      "risk_pending_prev_bch=" "risk_pending_prev_bcb=" "risk_pending_prev_bcp=" "risk_pending_prev_bcr=" \
+      "p1_appeal_pending_fp=" "p1_appeal_pending_round=" "p1_appeal_pending_head=" "p1_appeal_pending_base_sha=" \
+      "p1_appeal_pending_skip_p3=" "p1_appeal_pending_mode=" "p1_appeal_pending_purpose=" \
+      "p1_appeal_pending_tree_fp=" "p1_appeal_pending_head_moves=" "p1_appeal_pending_classes=" \
+      "p1_appeal_pending_other_classes=" "p1_appeal_pending_rules_open=" "p1_appeal_pending_rules_fp=" \
+      "p1_appeal_pending_prev_bch=" "p1_appeal_pending_prev_bcb=" "p1_appeal_pending_prev_bcp=" "p1_appeal_pending_prev_bcr=" \
+      "risk_confirm_head=" "risk_confirm_base_sha=" "risk_confirm_skip_p3=" \
+      "rules_pending_fp=$drfp" "rules_pending_verdict=needs-human" "rules_pending_round=$dround" \
+      "rules_pending_head=$dhead" "rules_pending_base_sha=$dbase" "rules_pending_skip_p3=$dp3" \
+      "rules_pending_mode=$eff_mode" "rules_pending_tree_fp=$dtf" "rules_pending_head_moves=$dhm" \
+      "rules_pending_risk_accepted_full=$raf"
+    commit_tx "$tx_dir" adjudicate-scope
+    rm -rf "$tx_dir"
+    printf 'ADJUDICATED_CLASSES=%s\nDECISION=%s\nREMAINING_BLOCKING_CLASSES=\n' "$adj_csv" "$decision_arg"
+    [ "$wl_updated" -eq 1 ] && printf 'SCOPE_WHITELIST_UPDATED=1\nSCOPE_BOUNDARY=%s\n' "$scope_clean"
+    [ -n "$auto_sess_clean" ] && printf 'AUTONOMOUS_SESSION=%s\n' "$auto_sess_clean"
+    printf 'RULES_FP=%s\nNEXT_ACTION=needs-human\n' "$drfp"
+    return 0
+  fi
+
+  rc_h=""; rc_b=""; rc_p=""
+  if [ "$eff_mode" = "full" ]; then
+    new_cs=2
+    next_act="converged"
+  else
+    new_cs=1
+    next_act="confirmation-full"
+    rc_h="$dhead"; rc_b="$dbase"; rc_p="$dp3"
+  fi
+  build_state_file "$tx_dir/state.full" \
+    "dirty_since_step_back=$new_dsb" \
+    "clean_streak=$new_cs" \
+    "last_clean_head=$dhead" "last_clean_base_sha=$dbase" \
+    "last_clean_skip_p3=$dp3" "last_clean_mode=$eff_mode" \
+    "base_converged_head=$restore_bch" "base_converged_base_sha=$restore_bcb" \
+    "base_converged_skip_p3=$restore_bcp" "base_converged_round=$restore_bcr" \
+    "risk_confirm_head=$rc_h" "risk_confirm_base_sha=$rc_b" "risk_confirm_skip_p3=$rc_p" \
+    "dispute_pending_fp=" "dispute_pending_round=" "dispute_pending_head=" "dispute_pending_base_sha=" \
+    "dispute_pending_skip_p3=" "dispute_pending_mode=" "dispute_pending_purpose=" \
+    "dispute_pending_tree_fp=" "dispute_pending_head_moves=" "dispute_pending_classes=" \
+    "dispute_pending_p0=" "dispute_pending_p1=" "dispute_pending_other=" \
+    "dispute_pending_rules_open=" "dispute_pending_rules_fp=" \
+    "dispute_pending_prev_bch=" "dispute_pending_prev_bcb=" "dispute_pending_prev_bcp=" "dispute_pending_prev_bcr=" \
+    "risk_pending_fp=" "risk_pending_round=" "risk_pending_head=" "risk_pending_base_sha=" \
+    "risk_pending_skip_p3=" "risk_pending_mode=" "risk_pending_purpose=" \
+    "risk_pending_tree_fp=" "risk_pending_head_moves=" "risk_pending_classes=" \
+    "risk_pending_rules_open=" "risk_pending_rules_fp=" \
+    "risk_pending_prev_bch=" "risk_pending_prev_bcb=" "risk_pending_prev_bcp=" "risk_pending_prev_bcr=" \
+    "p1_appeal_pending_fp=" "p1_appeal_pending_round=" "p1_appeal_pending_head=" "p1_appeal_pending_base_sha=" \
+    "p1_appeal_pending_skip_p3=" "p1_appeal_pending_mode=" "p1_appeal_pending_purpose=" \
+    "p1_appeal_pending_tree_fp=" "p1_appeal_pending_head_moves=" "p1_appeal_pending_classes=" \
+    "p1_appeal_pending_other_classes=" "p1_appeal_pending_rules_open=" "p1_appeal_pending_rules_fp=" \
+    "p1_appeal_pending_prev_bch=" "p1_appeal_pending_prev_bcb=" "p1_appeal_pending_prev_bcp=" "p1_appeal_pending_prev_bcr="
+  commit_tx "$tx_dir" adjudicate-scope
+  rm -rf "$tx_dir"
+  printf 'ADJUDICATED_CLASSES=%s\nDECISION=%s\nREMAINING_BLOCKING_CLASSES=\n' "$adj_csv" "$decision_arg"
+  [ "$wl_updated" -eq 1 ] && printf 'SCOPE_WHITELIST_UPDATED=1\nSCOPE_BOUNDARY=%s\n' "$scope_clean"
   [ -n "$auto_sess_clean" ] && printf 'AUTONOMOUS_SESSION=%s\n' "$auto_sess_clean"
   printf 'CLEAN_STREAK=%s\nNEXT_ACTION=%s\n' "$new_cs" "$next_act"
 }
@@ -3810,7 +4358,9 @@ cmd_mark_converged() {
     } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare converged ledger"; }
     build_state_file "$tx_dir/state.full" \
       "post_rebase_confirmed_head=$head" "post_rebase_confirmed_base_sha=$base_sha" "post_rebase_confirmed_skip_p3=$SKIP_P3" "post_rebase_confirmed_round=$rn" \
-      "dirty_since_step_back=0" "step_backs_done=0" "rounds_in_cycle=0" "reopen_breached="
+      "dirty_since_step_back=0" "step_backs_done=0" "rounds_in_cycle=0" "reopen_breached=" \
+      "baseline_diff_lines=" "baseline_diff_base_sha=" \
+      "dispute_pending_fp=" "dispute_pending_classes="
   else
     cs=$(snum clean_streak)
     [ "$cs" -ge 2 ] || die "mark-converged: requires clean_streak >= 2 (got $cs)"
@@ -3829,7 +4379,9 @@ cmd_mark_converged() {
     build_state_file "$tx_dir/state.full" \
       "base_converged_head=$head" "base_converged_base_sha=$lcb" "base_converged_skip_p3=$SKIP_P3" "base_converged_round=$lfr" \
       "post_rebase_confirmed_head=" "post_rebase_confirmed_base_sha=" "post_rebase_confirmed_skip_p3=" "post_rebase_confirmed_round=" \
-      "dirty_since_step_back=0" "step_backs_done=0" "rounds_in_cycle=0" "reopen_breached="
+      "dirty_since_step_back=0" "step_backs_done=0" "rounds_in_cycle=0" "reopen_breached=" \
+      "baseline_diff_lines=" "baseline_diff_base_sha=" \
+      "dispute_pending_fp=" "dispute_pending_classes="
   fi
   commit_tx "$tx_dir" mark-converged
   rm -rf "$tx_dir"
@@ -3891,8 +4443,14 @@ cmd_diagnose() {
   elif [ -n "$(sget p1_appeal_pending_fp)" ]; then
     p1a_stale="$P1_APPEAL_VALID_ERR"
   fi
+  disp_fp=""; disp_cls=""
+  if validate_dispute_pending_state "$head" "$base_sha"; then
+    disp_fp=$(sget dispute_pending_fp)
+    disp_cls=$(sget dispute_pending_classes)
+  fi
   printf 'BRANCH=%s\nCR_LOOP_TIER=%s\nRISK_PROMPT_ROUND=%s\nSTATE_STATUS=ok\nPENDING_TX=0\nROUNDS_IN_CYCLE=%s/%s\nDIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nMAX_CLASS_REOPENS=%s\n' \
     "$BRANCH" "$CR_TIER" "$RISK_PROMPT_ROUND" "$ric" "$MAX_ROUNDS" "$dsb" "$ROUND_CAP" "$sbd" "$MAX_STEP_BACKS" "$MAX_CLASS_REOPENS"
+  [ -n "$disp_fp" ] && printf 'DISPUTE_FP=%s\nDISPUTE_CLASSES=%s\n' "$disp_fp" "$disp_cls"
   perl -e '
     use strict; use warnings;
     my ($ledger, $max_reopens, $skip_p3, $rb, $risk_ok, $risk_fp, $risk_cls, $risk_stale, $p1a_ok, $p1a_fp, $p1a_cls, $p1a_stale) = @ARGV;
@@ -4261,7 +4819,7 @@ cmd_paths() { resolve_paths; validate_branch_ownership; printf 'STATE_DIR=%s\nLE
 
 sub="${1:-}"
 case "$sub" in
-  init|next|prepare|claim-slot|record-dispatch|update-slot|record-result|round-summary|cancel-round|finish|ack-rules|downgrade-p1|accept-risk|mark-converged|release-state|note|add|reset)
+  init|set-scope-brief|next|prepare|claim-slot|record-dispatch|update-slot|record-result|round-summary|cancel-round|finish|ack-rules|downgrade-p1|accept-risk|adjudicate-scope|mark-converged|release-state|note|add|reset)
     if [ -z "${T3_CR_LOCK_HELD:-}" ]; then
       with_branch_lock "$@"
     else
@@ -4288,6 +4846,7 @@ case "$sub" in
   config-set)                cmd_config_set "$@" ;;
   config-authorize-provider) cmd_config_authorize_provider "$@" ;;
   init)                      cmd_init "$@" ;;
+  set-scope-brief)           cmd_set_scope_brief "$@" ;;
   next)                      cmd_next "$@" ;;
   prepare)                   cmd_prepare "$@" ;;
   claim-slot)                cmd_claim_slot "$@" ;;
@@ -4300,6 +4859,7 @@ case "$sub" in
   ack-rules)                 cmd_ack_rules "$@" ;;
   downgrade-p1)              cmd_downgrade_p1 "$@" ;;
   accept-risk)               cmd_accept_risk "$@" ;;
+  adjudicate-scope)          cmd_adjudicate_scope "$@" ;;
   mark-converged)            cmd_mark_converged "$@" ;;
   verify-final-gate)         cmd_verify_final_gate "$@" ;;
   diagnose)                  cmd_diagnose "$@" ;;
@@ -4309,6 +4869,6 @@ case "$sub" in
   reset)                     cmd_reset "$@" ;;
   paths)                     cmd_paths "$@" ;;
   tree-clean)                cmd_tree_clean "$@" ;;
-  ''|-h|--help|help)         sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//' ;;
+  ''|-h|--help|help)         sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//' ;;
   *)                         die "unknown subcommand '$sub' (try --help)" ;;
 esac

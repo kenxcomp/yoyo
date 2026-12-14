@@ -67,10 +67,36 @@ Show `RULE|` lines, `review.md`'s rule-file section, and `git diff <BASE_SHA>...
 
 ---
 
+## Step 4d — Any-Round User Scope/Severity Dispute Adjudication (`DISPUTE_FP=`, User-Confirmed or Opt-in Autonomous Mode)
+
+Use this gate at **any** dirty round (Round 1+, single-reviewer or council, `P0`/`P1`/`P2`) when one or more blocking findings clearly fall outside the branch's stated Scope / Non-Goals / Threat Model or demand disproportionate defensive complexity relative to real business risk. **Security floor: in manual mode (`ACTIVE=0`), agents NEVER self-approve, silently drop, or silently downgrade findings — `--user-confirmed` requires an explicit human ruling ("no response" is never consent).** *(Opt-in `/t3-autonomous-mode` ONLY: when `ACTIVE=1`, do NOT stall on risk — run `t3-autonomous-state.sh evaluate-risk` with `category: "cr-4d-scope-adjudication"`, execute the best recommended option passing `--autonomous-session "<SESSION_ID>"` instead of `--user-confirmed`, and log all 3 `availableOptions[]` + `evidence` via `t3-autonomous-state.sh record-decision`.)*
+
+1. **Business-first presentation (mandatory)**: for each disputed `Cn`, explain in plain Chinese: (a) what real user/business scenario triggers it and realistic probability, (b) why it crosses the stated boundary/threat model or why fix complexity outweighs benefit (with direct `file:line` code evidence), and (c) the three explicit user choices:
+   - **(1) 确认超纲并写入边界白名单 (`out-of-scope`)**: records `scope-excluded` in `ledger.md` and atomically appends the confirmed boundary to `$STATE_DIR/scope-whitelist.md` (auto-injected into all subsequent round `prompt.md`s so reviewers stop repeating it).
+   - **(2) 降级为已知风险 (`downgrade-to-risk`)**: records `accepted-risk` (user-adjudicated downgrade) in `ledger.md` and reports it transparently in Step 9 / PR body.
+   - **(3) 确认必须修复 (`must-fix`)**: records `user-confirmed-must-fix` in `ledger.md` and keeps the finding blocking for Step 5.
+2. **Record the ruling** (bound strictly to exact `DISPUTE_FP=` / `NEXT_DISPUTE_FP=`, `HEAD`, `base`, working tree, and reflog; pass exactly one of `--user-confirmed` or `--autonomous-session "<SESSION_ID>"`):
+   ```bash
+   bash "$T3_STATE" adjudicate-scope "<DISPUTE_FP>" --classes <C1[,C2]> \
+     --decision <out-of-scope|downgrade-to-risk|must-fix> \
+     (--user-confirmed | --autonomous-session "<SESSION_ID>") \
+     --reason "<ruling & business rationale>" \
+     --evidence "<file:line code evidence, trigger probability & fix cost>" \
+     [--scope-boundary "<authoritative boundary (required for out-of-scope)>"] \
+     --base "$BASE"
+   ```
+3. **Follow `NEXT_ACTION=`**:
+   - `converged` (`full` / `step-back` with zero blocking findings left): run `mark-converged` (or `mark-converged --post-rebase` inside PR 8.0) → Step 8.
+   - `confirmation-full` (`incremental` with zero blocking findings left): return to Step 3 for 1 `confirmation-full` round (carrying the updated ledger + `scope-whitelist.md`).
+   - `needs-human`: proceed to **4h** (`ack-rules`).
+   - `fix-remaining` / `fix-must-fix`: fix remaining blocking classes in Step 5 (or enter **4r** if `RISK_ACCEPTABLE=1` is emitted for remaining P2s).
+
+---
+
 ## Step 4r — Low-ROI Edge-Case Known-Risk Gate & Late-Round P1 Appeal (`RISK_ACCEPTABLE=1` or `P1_APPEAL_ELIGIBLE=1`)
 
-- **Hard guard**: NEVER enter `accept-risk` when `P0 > 0` or `P1 > 0` (`accept-risk` enforces fail-closed). `P0` can NEVER be downgraded or accepted.
-- **Mandatory trigger (anti-Zeno rule)**: whenever `RISK_PROMPT_MANDATORY=1` (i.e. `CONFIRMATION_NEW_P2_ONLY=1` OR `rounds_in_cycle >= RISK_PROMPT_ROUND`, where `RISK_PROMPT_ROUND=4` for `high-risk` and `2` for `ui-light`), MUST immediately pause and present 4r instead of silently fixing. Earlier rounds may enter 4r for verified low-ROI edge cases.
+- **Hard guard**: NEVER enter `accept-risk` when `P0 > 0` or `P1 > 0` (`accept-risk` enforces fail-closed). For out-of-scope or disproportionate `P0`/`P1` findings at any round, use Step **4d** (`adjudicate-scope --user-confirmed`) instead of silent dropping or over-engineering.
+- **Mandatory trigger (anti-Zeno rule)**: whenever `RISK_PROMPT_MANDATORY=1` (i.e. `CONFIRMATION_NEW_P2_ONLY=1` OR `rounds_in_cycle >= RISK_PROMPT_ROUND`, where `RISK_PROMPT_ROUND=4` for `high-risk`, `2` for `standard`, and `2` for `ui-light`), MUST immediately pause and present 4r instead of silently fixing. Earlier rounds may enter 4r for verified low-ROI edge cases.
 - **Late-Round P1 Downgrade Appeal (`P1_APPEAL_ELIGIBLE=1`, strictly `P0=0 && rounds_in_cycle >= 3`, NEVER agent self-approval)**:
   - Only when remaining `P1` finding(s) fail the strict P1 dual bar (e.g. non-breaking display/copy imprecision, platform/OS API limits, or fail-closed zero-wrong-write narrow races), present direct code evidence, realistic trigger probability, and Chinese business impact, and ask the user explicitly whether to downgrade `P1 → P2` ("no response" is never consent).
   - Upon explicit user confirmation, run:

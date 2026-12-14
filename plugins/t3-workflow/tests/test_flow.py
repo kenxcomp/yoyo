@@ -438,3 +438,16 @@ class Flow(FlowFixture):
         self.workflow("record-calibration", status="passed", alignmentSummary="aligned",
                       verifiedTests=["unit", "recovery:restore#1"])
         self.assertEqual(self.consume(self.child("result"))["action"], "ready")
+
+    def test_standard_tier_accepted(self):
+        payload = self.cli("prepare", *T3, "--channel", self.channel, "--stage", "1",
+                           "--batch", "b1", "--launch", self.file("launch", self.launch),
+                           "--tier", "standard")
+        self.request = payload["clientRequestId"]
+        self.bind("r1")
+        self.workflow("init", stage="stage1-planning",
+                      taskMeta=dict(self.meta, taskThreadId="worker", planDocRef="approved"))
+        self.consume(self.child("result"))
+        self.prepare(2)
+        self.bind("r2")
+        self.assertIn("standard", self.child("context"))
