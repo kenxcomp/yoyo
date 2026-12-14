@@ -1,0 +1,71 @@
+---
+name: t3-retry
+description: Create dual-dimensional breakpoints (context runId/checkpoint + hidden Git tree snapshot), batch-fork multiple models from a chosen anchor with optional isolated worktrees, compare and adopt the winning result, and record structured comparison metrics that feed into $t3-insights and $t3-model-settings. 在对当前模型结果不满意时打断点/快照、批量选模型并发 Fork 重试、对比采纳并沉淀量化数据。
+---
+
+# T3 Retry — Breakpoints, Batch Fork & Comparison Metrics
+
+Resolve `PLUGIN_ROOT` two levels above the **real** directory containing this `SKILL.md` (`RETRY="$PLUGIN_ROOT/scripts/t3-retry.py"`).
+
+## Core Principles
+
+- **Immutable dual-dimensional breakpoints**: every breakpoint freezes **both** an immutable T3 conversation anchor (`runId` or `checkpointId` — never dynamic `latest_stable`) and a hidden Git tree ref (`refs/t3-snapshots/<id>`) seeded from the real Git index without modifying the user's working tree or staging index.
+- **Native T3 Code compatibility & strict workspace isolation**:
+  - `mode: "readonly"` (`dispatchKind: "fork"` — Q&A, planning, review, HTML UI mockups): uses native `t3_thread_transfer(action: "fork", sourcePoint: ...)` + `t3_thread_configure` + `t3_thread_send` for lossless context replay with zero extra worktrees (instruct candidates not to edit files).
+  - `mode: "worktree"` (`dispatchKind: "worktree_launch"` — code-modifying retries): because `t3_thread_transfer(fork)` inherits the parent checkout, `t3-retry.py` allocates an isolated temporary worktree per candidate under `<git-common-dir>/t3-retry-worktrees/<session>/<candidate>` and emits `candidate.workspaceStrategy` (`{"type": "existing_worktree", "worktreePath": "..."}`). Dispatch each candidate with **`t3_thread_launch(workspaceStrategy: candidate.workspaceStrategy, modelSelection: candidate.modelSelection, message: ...)`** carrying a structured context brief + the exact retry prompt, then call `t3_thread_read` to verify `thread.worktreePath == candidate.worktreePath` BEFORE treating the run as isolated. Never rely on prose-only path instructions on a shared checkout.
+- **Metrics feedback loop**: resolving a session automatically writes a redacted `comparison` event (hashed provider/model, allowlisted role/problem/reason/outcome, no prompt or source text) into `~/.t3-workflow-observations/` when local metrics collection is enabled (`T3_WORKFLOW_METRICS=1` or Global metrics setting in `/t3-model-settings`).
+
+## Workflow
+
+### 1. Capture a breakpoint or open the interactive Retry Panel
+
+1. Call `orchestrator_capabilities` once per thread (if not already fetched) and read current thread history via `t3_thread_read(threadId: <THIS_THREAD_ID>, limit: 10)` to obtain concrete `recentRuns` (`runId`, `ordinal`, `providerInstanceId`, `model`).
+2. **Quick breakpoint in chat** (always pass a concrete `--run-id` or `--checkpoint-id`; pass `--origin` ONLY from the verified `recentRuns` entry for `$ANCHOR_RUN_ID`, omitting `@effort` unless verified for that exact run, plus `--prompt` so eval export stays replayable):
+   ```bash
+   python3 -B "$RETRY" snapshot --repo "$REPO_ROOT" --thread "$THIS_THREAD_ID" \
+     --run-id "$ANCHOR_RUN_ID" --origin "$ANCHOR_PROVIDER/$ANCHOR_MODEL" \
+     --prompt "$ORIGINAL_REQUEST" --label "$LABEL"
+   ```
+3. **Interactive Retry Panel (recommended for batch model selection & adoption)**:
+   Save live `capabilities` and `recentRuns` to private temporary files outside the checkout, launch with `--t3-preview` (checking `preview_status` first; fall back to `open-external` or `--no-browser` if T3 Browser is unavailable), pass the JSON unchanged to `preview_open`, and remove temporary files afterward:
+   ```bash
+   python3 -B "$RETRY" open --t3-preview --repo "$REPO_ROOT" --thread "$THIS_THREAD_ID" \
+     --capabilities "$CAPS_JSON" --runs "$RUNS_JSON" --origin "$CUR_PROVIDER/$CUR_MODEL@$CUR_EFFORT"
+   ```
+
+### 2. Plan & dispatch a batch retry
+
+1. Either read the session the user created in the panel (`python3 -B "$RETRY" list --repo "$REPO_ROOT" --thread "$THIS_THREAD_ID"`) or create one directly:
+   ```bash
+   python3 -B "$RETRY" plan-session --repo "$REPO_ROOT" --thread "$THIS_THREAD_ID" \
+     --snapshot-id "$SNAP_ID" --mode worktree --role HOST --problem debugging --reason buggy_code \
+     --prompt "$RETRY_REQUEST" \
+     --candidate "claudeAgent/claude-opus-5-5@high" --candidate "codex/gpt-6.2-sol@xhigh"
+   ```
+2. For each candidate slot in `session.candidates[]` (run all candidates in parallel):
+   - **Always register occupancy BEFORE launching** via `python3 -B "$RETRY" bind-candidate --repo "$REPO_ROOT" --thread "$THIS_THREAD_ID" --session-id "$SESSION_ID" --candidate-id "$CID" --status running` (so an in-flight cancel retains the worktree and blocks late launches).
+   - **If `candidate.dispatchKind == "fork"` (`mode: "readonly"`)**:
+     1. `t3_thread_transfer(action: "fork", threadId: <THIS_THREAD_ID>, sourcePoint: session.sourcePoint, title: "[Retry <session.id>] <alias>")`
+     2. `t3_thread_configure(threadId: <FORK_THREAD_ID>, modelSelection: candidate.modelSelection)`
+     3. Bind `threadId`/`threadLink` and start with `t3_thread_send(threadId: <FORK_THREAD_ID>, message: session.prompt)`.
+   - **If `candidate.dispatchKind == "worktree_launch"` (`mode: "worktree"`)**:
+     1. `t3_thread_launch(title: "[Retry <session.id>] <alias>", modelSelection: candidate.modelSelection, workspaceStrategy: candidate.workspaceStrategy, message: "<concise context brief from anchor run + session.prompt>")`
+     2. Call `t3_thread_read(threadId: <CHILD_THREAD_ID>, limit: 1)` and confirm `thread.worktreePath == candidate.worktreePath` (abort if unbound).
+     3. Bind `--thread-id ... --thread-link ...` via `t3-retry.py bind-candidate`.
+3. Wait for all candidate runs (`t3_thread_wait`), inspect outputs and worktree diffs (`python3 -B "$RETRY" diff ...`), bind terminal status (`completed`/`failed`/`cancelled`), timing, and summary via `bind-candidate`, and present a concise side-by-side comparison (keeping `alias` blinded when `session.blind == true` until the user decides).
+
+### 3. Adopt winner, iterate or export for Phase 2 private evals
+
+1. When the user picks a winner (or rejects all to iterate from a new/existing breakpoint):
+   ```bash
+   python3 -B "$RETRY" resolve --repo "$REPO_ROOT" --thread "$THIS_THREAD_ID" \
+     --session-id "$SESSION_ID" --outcome selected --winner-id "$CAND_ID" --adopt
+   ```
+   - `--adopt` automatically takes a safety backup snapshot (`refs/t3-snapshots/preadopt-*`) before applying the winning patch and cleans up all temporary retry worktrees.
+   - Optionally call `t3_thread_transfer(action: "merge_back", threadId: <WINNING_FORK_THREAD_ID>, targetThreadId: <THIS_THREAD_ID>)` when the user wants the winning conversation context merged back into the main thread.
+2. To continue iterating until satisfied, create a new snapshot from the adopted state or pick an earlier snapshot/fork point and repeat Step 2 with `attemptRound + 1`.
+3. To prepare a representative failure case for a Phase 2 private benchmark repository, run:
+   ```bash
+   python3 -B "$RETRY" export-eval --repo "$REPO_ROOT" --thread "$THIS_THREAD_ID" --session-id "$SESSION_ID"
+   ```
+4. View aggregated win rates and replacement flows in `/t3-insights` (`comparisons` view) and apply personal recommendations in `/t3-model-settings`.

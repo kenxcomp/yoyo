@@ -1,0 +1,716 @@
+"""Thread-scoped snapshot and batch-retry session store + Phase 2 eval export contract."""
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import tempfile
+import time
+
+from observability.quality import contracts as quality_contracts
+from .snapshots import (
+    adopt_worktree,
+    candidate_diff,
+    commit_exists,
+    create_candidate_worktree,
+    create_snapshot,
+    delete_snapshot,
+    pin_snapshot_ref,
+    remove_worktree,
+    repo_paths,
+)
+
+EFFORT_KEYS = {"codex": "reasoningEffort", "claudeAgent": "effort", "antigravity": "thought_level"}
+VALID_OUTCOMES = ("selected", "merged", "all_rejected", "cancelled")
+VALID_MODES = ("readonly", "worktree")
+TERMINAL_CANDIDATE_STATES = ("completed", "failed", "cancelled")
+VALID_CANDIDATE_TRANSITIONS = {
+    "pending": {"pending", "running", "completed", "failed", "cancelled"},
+    "running": {"running", "completed", "failed", "cancelled"},
+    "completed": {"completed"},
+    "failed": {"failed"},
+    "cancelled": {"cancelled"},
+}
+ROUTE_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./:@+-]{0,255}$")
+MAX_ELAPSED_MS = 86_400_000
+
+
+def comparison_enums():
+    props = quality_contracts()["comparison"][1]
+    efforts = tuple(props["origin"]["properties"]["effort"]["enum"])
+    return dict(
+        roles=tuple(props["role"]["enum"]),
+        problems=tuple(props["problem"]["enum"]),
+        reasons=tuple(props["reason"]["enum"]),
+        efforts=efforts,
+    )
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _now_ms():
+    return time.time_ns() // 1_000_000
+
+
+def _short_id(prefix):
+    return f"{prefix}-{secrets.token_hex(4)}"
+
+
+def _alias(index):
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    return f"Option {letters[index]}" if index < len(letters) else f"Option {index + 1}"
+
+
+def _normalize_source_point(source_point):
+    """Require an immutable anchor (runId or checkpointId) so breakpoints never drift."""
+    if not isinstance(source_point, dict):
+        raise ValueError("sourcePoint with concrete runId or checkpointId is required")
+    kind = source_point.get("type")
+    if kind == "run":
+        run_id = (source_point.get("runId") or "").strip()
+        if not run_id:
+            raise ValueError("sourcePoint.runId is required for type=run")
+        return {"type": "run", "runId": run_id}
+    if kind == "checkpoint":
+        cp_id = (source_point.get("checkpointId") or "").strip()
+        if not cp_id:
+            raise ValueError("sourcePoint.checkpointId is required for type=checkpoint")
+        return {"type": "checkpoint", "checkpointId": cp_id}
+    raise ValueError("sourcePoint must resolve to a concrete runId or checkpointId (not dynamic latest_stable)")
+
+
+def _normalize_route(item):
+    provider = (item or {}).get("provider", "").strip()
+    model = (item or {}).get("model", "").strip()
+    if not provider or not model:
+        raise ValueError("route requires provider and model")
+    if not ROUTE_ID_RE.fullmatch(provider) or not ROUTE_ID_RE.fullmatch(model):
+        raise ValueError(f"invalid route identifier: {provider}/{model}")
+    effort = (item.get("effort") or "").strip()
+    if effort and effort not in comparison_enums()["efforts"]:
+        raise ValueError(f"unsupported effort value for comparison contract: {effort}")
+    effort_key = (item.get("effortKey") or "").strip()
+    if effort and not effort_key:
+        effort_key = EFFORT_KEYS.get(provider, "")
+    return dict(provider=provider, model=model, effort=effort, effortKey=effort_key)
+
+
+def _require_replay_prompt(origin_prompt):
+    if not (origin_prompt or "").strip():
+        raise ValueError("original request (originPrompt) is required for eval candidates and export; "
+                         "provide prompt on the snapshot or pass originPrompt explicitly")
+
+
+def _compose_prompt(origin_prompt, retry_instructions, replace_prompt=False):
+    orig = (origin_prompt or "").strip()
+    extra = (retry_instructions or "").strip()
+    if replace_prompt or not orig:
+        return extra
+    if not extra:
+        return orig
+    return f"{orig}\n\n[Retry Instructions]\n{extra}"
+
+
+def _validate_metadata(role, problem, reason, attempt_round, prior_turns):
+    enums = comparison_enums()
+    if role not in enums["roles"]:
+        raise ValueError(f"invalid role: {role}")
+    if problem and problem not in enums["problems"]:
+        raise ValueError(f"invalid problem: {problem}")
+    if reason and reason not in enums["reasons"]:
+        raise ValueError(f"invalid reason: {reason}")
+    if type(attempt_round) is not int or not 1 <= attempt_round <= 99:
+        raise ValueError("attempt_round must be integer in 1..99")
+    if type(prior_turns) is not int or not 0 <= prior_turns <= 999:
+        raise ValueError("prior_turns must be integer in 0..999")
+
+
+class RetryStore:
+    def __init__(self, repo, thread_id):
+        if not thread_id or not isinstance(thread_id, str):
+            raise ValueError("thread_id is required")
+        self.repo, self.common_dir = repo_paths(repo)
+        self.thread_id = thread_id
+        self.project_key = _digest(str(self.common_dir))
+        base = Path.home() / ".config/t3-workflow/retry" / self.project_key
+        self.path = base / (_digest(thread_id) + ".json")
+
+    @contextmanager
+    def locked(self):
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock_path = self.path.with_suffix(".lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def _empty(self):
+        return dict(
+            version=1,
+            project=str(self.repo),
+            threadId=self.thread_id,
+            snapshots=[],
+            sessions=[],
+            savedCombos=[],
+        )
+
+    def load(self):
+        if not self.path.exists():
+            return self._empty()
+        if self.path.is_symlink():
+            raise ValueError("retry state file cannot be a symlink")
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        if data.get("version") != 1:
+            raise ValueError("unsupported retry state version")
+        return data
+
+    def _write(self, data):
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False) as tmp:
+            try:
+                os.chmod(tmp.name, 0o600)
+                json.dump(data, tmp, ensure_ascii=False, indent=2)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                os.replace(tmp.name, self.path)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+
+    def create_snapshot(self, *, label="", source_point=None, origin=None, note="", prompt="", eval_candidate=False):
+        sp = _normalize_source_point(source_point)
+        origin_norm = _normalize_route(origin) if origin else None
+        clean_prompt = prompt.strip()
+        if eval_candidate:
+            _require_replay_prompt(clean_prompt)
+        snap_id = _short_id("snap")
+        git_info = create_snapshot(self.repo, snap_id, message=f"t3-retry {label or snap_id}")
+        entry = dict(
+            id=snap_id,
+            label=label.strip() or snap_id,
+            createdAt=_now_ms(),
+            repoRoot=str(self.repo),
+            sourcePoint=sp,
+            gitRef=git_info["gitRef"],
+            gitSha=git_info["snapshotSha"],
+            headSha=git_info["headSha"],
+            indexTreeSha=git_info["indexTreeSha"],
+            indexCommitSha=git_info["indexCommitSha"],
+            dirtyCount=git_info["dirtyCount"],
+            origin=origin_norm,
+            prompt=clean_prompt,
+            note=note.strip(),
+            evalCandidate=bool(eval_candidate),
+        )
+        with self.locked():
+            data = self.load()
+            data["snapshots"].insert(0, entry)
+            self._write(data)
+        return entry
+
+    def delete_snapshot(self, snapshot_id):
+        with self.locked():
+            data = self.load()
+            active_refs = [s["id"] for s in data["sessions"]
+                           if s.get("snapshotId") == snapshot_id and not s.get("outcome")]
+            if active_refs:
+                raise ValueError(f"snapshot {snapshot_id} is referenced by active session(s): {', '.join(active_refs)}")
+            kept, removed = [], None
+            for item in data["snapshots"]:
+                if item["id"] == snapshot_id:
+                    removed = item
+                else:
+                    kept.append(item)
+            if not removed:
+                raise KeyError(f"unknown snapshot: {snapshot_id}")
+            data["snapshots"] = kept
+            self._write(data)
+        if removed.get("gitRef"):
+            delete_snapshot(self.repo, removed["gitRef"])
+        return removed
+
+    def save_combo(self, name, routes):
+        clean = (name or "").strip()
+        if not 1 <= len(clean) <= 40:
+            raise ValueError("combo name must be 1..40 chars")
+        normalized = [_normalize_route(r) for r in routes]
+        if not normalized:
+            raise ValueError("combo requires at least one candidate")
+        with self.locked():
+            data = self.load()
+            combos = [c for c in data.get("savedCombos", []) if c["name"] != clean]
+            combos.insert(0, dict(name=clean, routes=normalized, updatedAt=_now_ms()))
+            data["savedCombos"] = combos[:20]
+            self._write(data)
+            return data["savedCombos"]
+
+    def delete_combo(self, name):
+        with self.locked():
+            data = self.load()
+            data["savedCombos"] = [c for c in data.get("savedCombos", []) if c["name"] != name]
+            self._write(data)
+            return data["savedCombos"]
+
+    def plan_session(self, *, snapshot_id=None, source_point=None, mode="readonly", candidates=(),
+                     role="HOST", problem="implementation", reason="other", blind=False,
+                     origin=None, origin_prompt="", prompt="", replace_prompt=False, prior_turns=0,
+                     attempt_round=1, eval_candidate=False):
+        if mode not in VALID_MODES:
+            raise ValueError(f"invalid mode: {mode}")
+        _validate_metadata(role, problem, reason, int(attempt_round), int(prior_turns))
+        cand_routes = [_normalize_route(c) for c in candidates]
+        if not 1 <= len(cand_routes) <= 12:
+            raise ValueError("candidates must contain 1..12 routes")
+        origin_norm = _normalize_route(origin) if origin else None
+
+        with self.locked():
+            data = self.load()
+            snap = None
+            auto_snap_ref = ""
+            if snapshot_id:
+                snap = next((s for s in data["snapshots"] if s["id"] == snapshot_id), None)
+                if not snap:
+                    raise KeyError(f"unknown snapshot: {snapshot_id}")
+                if snap.get("repoRoot") and snap["repoRoot"] != str(self.repo):
+                    raise ValueError(f"snapshot belongs to checkout {snap['repoRoot']}, not {self.repo}")
+            else:
+                sp = _normalize_source_point(source_point)
+                auto_orig_prompt = prompt.strip() if (replace_prompt and prompt.strip()) else origin_prompt.strip()
+                if eval_candidate:
+                    _require_replay_prompt(auto_orig_prompt)
+                snap_id = _short_id("snap")
+                git_info = create_snapshot(self.repo, snap_id, message=f"t3-retry auto {snap_id}")
+                auto_snap_ref = git_info["gitRef"]
+                snap = dict(
+                    id=snap_id,
+                    label=f"Auto ({role}/{problem})",
+                    createdAt=_now_ms(),
+                    repoRoot=str(self.repo),
+                    sourcePoint=sp,
+                    gitRef=git_info["gitRef"],
+                    gitSha=git_info["snapshotSha"],
+                    headSha=git_info["headSha"],
+                    indexTreeSha=git_info["indexTreeSha"],
+                    indexCommitSha=git_info["indexCommitSha"],
+                    dirtyCount=git_info["dirtyCount"],
+                    origin=origin_norm,
+                    prompt=auto_orig_prompt,
+                    note="",
+                    evalCandidate=bool(eval_candidate),
+                )
+                data["snapshots"].insert(0, snap)
+
+            if snapshot_id:
+                # Preserve the snapshot's recorded originPrompt by default; only accept form fallback when missing.
+                resolved_origin_prompt = (snap.get("prompt") or "").strip() or origin_prompt.strip()
+            else:
+                resolved_origin_prompt = origin_prompt.strip()
+            if replace_prompt and prompt.strip():
+                resolved_origin_prompt = prompt.strip()
+                retry_instructions = ""
+            else:
+                retry_instructions = prompt.strip()
+            effective_prompt = _compose_prompt(resolved_origin_prompt, retry_instructions, replace_prompt=False)
+            if eval_candidate:
+                _require_replay_prompt(resolved_origin_prompt)
+
+            session_id = _short_id("retry")
+            session_ref = ""
+            built_candidates = []
+            created_worktrees = []
+            # Shuffle candidates BEFORE assigning c1/c2 IDs, aliases and worktrees so blind IDs never leak order.
+            ordered_routes = list(cand_routes)
+            if blind:
+                secrets.SystemRandom().shuffle(ordered_routes)
+            try:
+                session_ref = pin_snapshot_ref(self.repo, f"sess-{session_id}", snap["gitSha"])
+                for idx, route in enumerate(ordered_routes):
+                    cid = f"c{idx + 1}"
+                    wt = None
+                    workspace_strategy = None
+                    dispatch_kind = "fork"
+                    if mode == "worktree":
+                        wt = create_candidate_worktree(self.repo, snap["gitSha"], session_id, cid)
+                        created_worktrees.append(wt)
+                        dispatch_kind = "worktree_launch"
+                        workspace_strategy = dict(type="existing_worktree", worktreePath=wt)
+                    model_sel = dict(instanceId=route["provider"], model=route["model"])
+                    if route["effort"] and route["effortKey"]:
+                        model_sel["options"] = {route["effortKey"]: route["effort"]}
+                    built_candidates.append(dict(
+                        id=cid,
+                        alias=_alias(idx),
+                        provider=route["provider"],
+                        model=route["model"],
+                        effort=route["effort"],
+                        effortKey=route["effortKey"],
+                        dispatchKind=dispatch_kind,
+                        workspaceStrategy=workspace_strategy,
+                        modelSelection=model_sel,
+                        worktreePath=wt,
+                        resultRef="",
+                        resultSha="",
+                        threadId="",
+                        threadLink="",
+                        status="pending",
+                        elapsedMs=None,
+                        summary="",
+                    ))
+            except Exception:
+                for wt in created_worktrees:
+                    remove_worktree(self.repo, wt)
+                if session_ref:
+                    delete_snapshot(self.repo, session_ref)
+                if auto_snap_ref:
+                    delete_snapshot(self.repo, auto_snap_ref)
+                raise
+
+            effective_origin = origin_norm if origin_norm is not None else snap.get("origin")
+            session = dict(
+                id=session_id,
+                repoRoot=str(self.repo),
+                snapshotId=snap["id"],
+                snapshotRef=session_ref,
+                snapshotSha=snap["gitSha"],
+                headSha=snap.get("headSha", ""),
+                sourcePoint=snap["sourcePoint"],
+                createdAt=_now_ms(),
+                status="running",
+                mode=mode,
+                role=role,
+                problem=problem,
+                reason=reason,
+                blind=bool(blind),
+                attemptRound=int(attempt_round),
+                priorTurns=int(prior_turns),
+                origin=effective_origin,
+                originPrompt=resolved_origin_prompt,
+                retryInstructions=retry_instructions,
+                prompt=effective_prompt,
+                candidates=built_candidates,
+                winnerId="",
+                outcome="",
+                adoptedAt=None,
+                preAdoptRef="",
+                recordedEventId="",
+                evalCandidate=bool(eval_candidate),
+            )
+            data["sessions"].insert(0, session)
+            self._write(data)
+            return session
+
+    def bind_candidate(self, session_id, candidate_id, *, thread_id=None, thread_link=None,
+                       status=None, elapsed_ms=None, summary=None):
+        with self.locked():
+            data = self.load()
+            session = next((s for s in data["sessions"] if s["id"] == session_id), None)
+            if not session:
+                raise KeyError(f"unknown session: {session_id}")
+            cand = next((c for c in session["candidates"] if c["id"] == candidate_id), None)
+            if not cand:
+                raise KeyError(f"unknown candidate: {candidate_id}")
+            outcome = session.get("outcome", "")
+            finishing_cancelled_runner = (
+                outcome == "cancelled" and cand["status"] == "running"
+                and status in TERMINAL_CANDIDATE_STATES
+            )
+            if status is not None:
+                if status not in VALID_CANDIDATE_TRANSITIONS:
+                    raise ValueError(f"invalid candidate status: {status}")
+                cur = cand["status"]
+                if status not in VALID_CANDIDATE_TRANSITIONS[cur]:
+                    raise ValueError(f"illegal candidate status transition: {cur} -> {status}")
+                if outcome and status != cur and not finishing_cancelled_runner:
+                    raise ValueError(f"cannot change candidate status after session resolved as {outcome}")
+                cand["status"] = status
+            if outcome and not finishing_cancelled_runner:
+                if thread_id is not None and thread_id != cand.get("threadId", ""):
+                    raise ValueError(f"cannot modify candidate threadId after session resolved as {outcome}")
+                if thread_link is not None and thread_link != cand.get("threadLink", ""):
+                    raise ValueError(f"cannot modify candidate threadLink after session resolved as {outcome}")
+                if elapsed_ms is not None and int(elapsed_ms) != cand.get("elapsedMs"):
+                    raise ValueError(f"cannot modify candidate elapsedMs after session resolved as {outcome}")
+                if summary is not None and summary[:2000] != cand.get("summary", ""):
+                    raise ValueError(f"cannot modify candidate summary after session resolved as {outcome}")
+            if thread_id is not None:
+                cand["threadId"] = thread_id
+            if thread_link is not None:
+                cand["threadLink"] = thread_link
+            if elapsed_ms is not None:
+                cand["elapsedMs"] = int(elapsed_ms)
+            if summary is not None:
+                cand["summary"] = summary[:2000]
+            self._write(data)
+            return cand
+
+    def session_diffs(self, session_id):
+        data = self.load()
+        session = next((s for s in data["sessions"] if s["id"] == session_id), None)
+        if not session:
+            raise KeyError(f"unknown session: {session_id}")
+        base_sha = session["snapshotSha"]
+        diffs = {}
+        for cand in session["candidates"]:
+            if cand.get("worktreePath"):
+                try:
+                    diffs[cand["id"]] = candidate_diff(cand["worktreePath"], base_sha)
+                except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+                    diffs[cand["id"]] = dict(exists=True, error=str(exc)[:300],
+                                             changedCount=0, files=[], stat="", patch="")
+            else:
+                diffs[cand["id"]] = dict(exists=False, changedCount=0, files=[], stat="", patch="")
+        return diffs
+
+    def _snapshot_candidate_worktree(self, session_id, cand, *, post_cleanup=False):
+        """Best-effort snapshot of a candidate worktree; preserves resolution-time resultRef when post_cleanup=True."""
+        wt = cand.get("worktreePath")
+        if not wt or not Path(wt).is_dir():
+            return True
+        try:
+            ref_id = f"{session_id}-{cand['id']}-post" if (post_cleanup and cand.get("resultSha")) else f"{session_id}-{cand['id']}"
+            info = create_snapshot(wt, ref_id, message=f"t3-retry result {session_id}/{cand['id']}")
+            if post_cleanup and cand.get("resultSha"):
+                if info["snapshotSha"] != cand["resultSha"]:
+                    cand["postCleanupRef"] = info["gitRef"]
+                    cand["postCleanupSha"] = info["snapshotSha"]
+                else:
+                    delete_snapshot(self.repo, info["gitRef"])
+            else:
+                cand["resultRef"] = info["gitRef"]
+                cand["resultSha"] = info["snapshotSha"]
+            cand.pop("snapshotError", None)
+            return True
+        except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+            cand["snapshotError"] = str(exc)[:300]
+            return False
+
+    def _verify_checkout(self, session):
+        expected = session.get("repoRoot")
+        if expected and expected != str(self.repo):
+            raise ValueError(f"session {session['id']} belongs to checkout {expected}, not {self.repo}")
+
+    def _cleanup_candidates(self, session, *, snap_ok=None, post_cleanup=False):
+        """Shared per-candidate worktree cleanup with uniform TimeoutExpired/OSError/RuntimeError fault isolation."""
+        cleaned, retained = [], []
+        for cand in session["candidates"]:
+            wt = cand.get("worktreePath")
+            if not wt:
+                continue
+            if cand.get("status") == "running":
+                retained.append(cand["id"])
+                continue
+            if snap_ok is not None:
+                if not snap_ok.get(cand["id"]):
+                    retained.append(cand["id"])
+                    continue
+            elif not self._snapshot_candidate_worktree(session["id"], cand, post_cleanup=post_cleanup):
+                retained.append(cand["id"])
+                continue
+            try:
+                remove_worktree(self.repo, wt)
+                cleaned.append(cand["id"])
+                cand["worktreePath"] = ""
+            except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                retained.append(cand["id"])
+        return cleaned, retained
+
+    def cleanup_session_worktrees(self, session_id):
+        """Snapshot and remove retained temporary worktrees for non-running candidates of a resolved session."""
+        with self.locked():
+            data = self.load()
+            session = next((s for s in data["sessions"] if s["id"] == session_id), None)
+            if not session:
+                raise KeyError(f"unknown session: {session_id}")
+            self._verify_checkout(session)
+            if not session.get("outcome"):
+                raise ValueError("cannot clean up worktrees before session is resolved or cancelled")
+            cleaned, retained = self._cleanup_candidates(session, post_cleanup=True)
+            self._write(data)
+            return dict(session=session, cleanedWorktrees=cleaned, retainedWorktrees=retained)
+
+    def resolve_session(self, session_id, *, outcome, winner_id="", adopt=False, cleanup=True,
+                        eval_candidate=None, record_metrics=True, coordinator_id=None, task_id=None):
+        if outcome not in VALID_OUTCOMES:
+            raise ValueError(f"invalid outcome: {outcome}")
+        with self.locked():
+            data = self.load()
+            session = next((s for s in data["sessions"] if s["id"] == session_id), None)
+            if not session:
+                raise KeyError(f"unknown session: {session_id}")
+            self._verify_checkout(session)
+
+            # Idempotent replay or conflict rejection BEFORE any Git operation.
+            if session.get("outcome"):
+                if session["outcome"] == outcome and session.get("winnerId", "") == (winner_id or ""):
+                    if adopt and not session.get("adoptedAt"):
+                        raise ValueError("session already resolved without adoption; cannot adopt after resolution")
+                    return dict(session=session, adopted=None, cleanedWorktrees=[],
+                                metricsRecorded=bool(session.get("recordedEventId")), idempotentReplay=True)
+                raise ValueError(f"session {session_id} already resolved as {session['outcome']} "
+                                 f"(winner={session.get('winnerId') or 'none'})")
+
+            winner = None
+            if outcome in ("selected", "merged"):
+                if not winner_id:
+                    raise ValueError(f"winner_id is required when outcome is {outcome}")
+                winner = next((c for c in session["candidates"] if c["id"] == winner_id), None)
+                if not winner:
+                    raise KeyError(f"unknown winner candidate: {winner_id}")
+                if winner["status"] != "completed":
+                    raise ValueError(f"winner candidate {winner_id} must be completed (current status: {winner['status']})")
+            elif winner_id:
+                raise ValueError("cannot set winner_id when outcome is all_rejected or cancelled")
+
+            if outcome != "cancelled":
+                unfinished = [c["id"] for c in session["candidates"] if c["status"] not in TERMINAL_CANDIDATE_STATES]
+                if unfinished:
+                    raise ValueError(f"cannot resolve while candidates are still pending/running: {', '.join(unfinished)}")
+
+            if eval_candidate:
+                _require_replay_prompt(session.get("originPrompt", ""))
+
+            # Phase 1: Snapshot non-running candidate worktrees BEFORE mutating the main checkout.
+            snap_ok = {}
+            for cand in session["candidates"]:
+                if cand.get("worktreePath") and cand.get("status") != "running":
+                    snap_ok[cand["id"]] = self._snapshot_candidate_worktree(session["id"], cand)
+                else:
+                    snap_ok[cand["id"]] = False
+
+            # Phase 2: Adopt winner atomically from its Phase-1 pinned resultSha (never re-capturing live worktree).
+            adopt_info = None
+            if adopt:
+                if not winner:
+                    raise ValueError("adopt=True requires a winning candidate")
+                if session["mode"] != "worktree":
+                    raise ValueError("adopt=True only applies to worktree sessions")
+                if not winner.get("resultSha"):
+                    err = winner.get("snapshotError") or "winning candidate worktree is missing or could not be snapshotted"
+                    raise ValueError(f"cannot adopt winner: {err}")
+                backup_id = _short_id("preadopt")
+                adopt_info = adopt_worktree(self.repo, winner["resultSha"], session["snapshotSha"], backup_id)
+                session["adoptedAt"] = _now_ms()
+                session["preAdoptRef"] = adopt_info["preAdoptRef"]
+                session["preAdoptIndexCommitSha"] = adopt_info["preAdoptIndexCommitSha"]
+
+            # Phase 3: Commit resolution + metrics BEFORE cleanup so cleanup failures never lose adoption state.
+            session["outcome"] = outcome
+            session["winnerId"] = winner["id"] if winner else ""
+            session["status"] = "adopted" if adopt_info else ("rejected" if outcome == "all_rejected" else outcome)
+            if eval_candidate is not None:
+                session["evalCandidate"] = bool(eval_candidate)
+
+            recorded = False
+            event_id = f"retry:{session['id']}"
+            if record_metrics:
+                recorded = self._record_observation(
+                    session, winner, event_id,
+                    coordinator_id=coordinator_id or self.thread_id,
+                    task_id=task_id or session["id"],
+                )
+                if recorded:
+                    session["recordedEventId"] = event_id
+            self._write(data)
+
+            # Phase 4: Clean up ONLY non-running, safely-snapshotted candidate worktrees; retain running or unsaved ones.
+            cleaned, retained = [], []
+            if cleanup:
+                cleaned, retained = self._cleanup_candidates(session, snap_ok=snap_ok)
+                self._write(data)
+
+            return dict(session=session, adopted=adopt_info, cleanedWorktrees=cleaned,
+                        retainedWorktrees=retained, metricsRecorded=recorded, idempotentReplay=False)
+
+    def _record_observation(self, session, winner, event_id, *, coordinator_id, task_id):
+        from observability.quality import record_quality
+
+        def to_route(item):
+            route = dict(provider=item["provider"], model=item["model"])
+            if item.get("effort"):
+                route["effort"] = item["effort"]
+            elapsed = item.get("elapsedMs")
+            if isinstance(elapsed, int) and 0 <= elapsed <= MAX_ELAPSED_MS:
+                route["elapsed_ms"] = elapsed
+            return route
+
+        event = dict(
+            v=1,
+            event_id=event_id,
+            kind="comparison",
+            source="retry_fork",
+            role=session["role"],
+            outcome=session["outcome"],
+            candidates=[to_route(c) for c in session["candidates"]],
+            attempt_round=session["attemptRound"],
+            prior_turns=session["priorTurns"],
+        )
+        if session.get("problem"):
+            event["problem"] = session["problem"]
+        if session.get("reason"):
+            event["reason"] = session["reason"]
+        if session.get("blind"):
+            event["blind"] = True
+        if session.get("origin"):
+            event["origin"] = to_route(session["origin"])
+        if winner:
+            event["winner"] = to_route(winner)
+        if session.get("evalCandidate"):
+            event["eval_candidate"] = True
+        return record_quality(project=self.project_key, coordinator=coordinator_id, task=task_id, event=event)
+
+    def export_eval_case(self, session_id):
+        """Phase 2 contract: export a replayable private benchmark case spec."""
+        data = self.load()
+        session = next((s for s in data["sessions"] if s["id"] == session_id), None)
+        if not session:
+            raise KeyError(f"unknown session: {session_id}")
+        if session.get("blind") and not session.get("outcome"):
+            raise ValueError("resolve the blind session before exporting candidate identities")
+        origin_prompt = (session.get("originPrompt") or "").strip()
+        _require_replay_prompt(origin_prompt)
+        prompt = (session.get("prompt") or origin_prompt).strip()
+        snap_sha = session.get("snapshotSha", "")
+        if not commit_exists(self.repo, snap_sha):
+            raise ValueError(f"snapshot commit {snap_sha} is no longer reachable in this repository")
+        snap = next((s for s in data["snapshots"] if s["id"] == session["snapshotId"]), {})
+        git_ref = session.get("snapshotRef") or snap.get("gitRef", "")
+        if not git_ref:
+            raise ValueError("session has no pinned snapshot ref for replay")
+        return dict(
+            schemaVersion=1,
+            caseId=f"eval-{session['id']}",
+            exportedAt=_now_ms(),
+            role=session["role"],
+            problem=session["problem"],
+            reason=session["reason"],
+            source="retry_fork",
+            snapshot=dict(
+                id=session["snapshotId"],
+                gitRef=git_ref,
+                gitSha=snap_sha,
+                headSha=session.get("headSha") or snap.get("headSha", ""),
+                sourcePoint=session["sourcePoint"],
+            ),
+            originPrompt=session.get("originPrompt", ""),
+            retryInstructions=session.get("retryInstructions", ""),
+            prompt=prompt,
+            origin=session.get("origin"),
+            candidates=[
+                dict(id=c["id"], alias=c["alias"], provider=c["provider"], model=c["model"], effort=c["effort"],
+                     status=c["status"], elapsedMs=c["elapsedMs"], summary=c["summary"],
+                     resultRef=c.get("resultRef", ""), resultSha=c.get("resultSha", ""))
+                for c in session["candidates"]
+            ],
+            winnerId=session.get("winnerId", ""),
+            outcome=session.get("outcome", ""),
+            rubricTemplate=dict(
+                verificationCommands=[],
+                acceptanceCriteria=[],
+                antiPatterns=[],
+            ),
+        )

@@ -1,0 +1,592 @@
+"""Verify dual-dimensional Git snapshots, isolated candidate worktrees, atomic adoption, cleanup and metrics."""
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from observability.insights import report
+from retry.snapshots import REF_PREFIX, _git, candidate_diff, delete_snapshot, remove_worktree
+from retry.store import RetryStore
+
+
+class RetryEngine(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        env = patch.dict(os.environ, HOME=str(self.home), T3_WORKFLOW_METRICS="1")
+        env.start()
+        self.addCleanup(env.stop)
+        self.repo = self.home / "demo-repo"
+        self.repo.mkdir()
+        _git(self.repo, "init", "-q", "-b", "main")
+        (self.repo / ".gitignore").write_text("*.ignored\n", encoding="utf-8")
+        (self.repo / "app.py").write_text("def greet():\n    return 'v1'\n", encoding="utf-8")
+        _git(self.repo, "add", ".gitignore", "app.py")
+        _git(self.repo, "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "init")
+        self.store = RetryStore(self.repo, "thread-123")
+
+    def test_snapshot_preserves_force_staged_ignored_and_real_index_and_forbids_dynamic_anchor(self):
+        # Reject dynamic latest_stable anchor on persisted breakpoints (C6).
+        with self.assertRaises(ValueError):
+            self.store.create_snapshot(label="bad", source_point=dict(type="latest_stable"))
+
+        # Stage an ignored file via git add -f and create staged vs unstaged diff on app.py (C7).
+        (self.repo / "secret.ignored").write_text("forced-staged\n", encoding="utf-8")
+        _git(self.repo, "add", "-f", "secret.ignored")
+        (self.repo / "app.py").write_text("def greet():\n    return 'staged'\n", encoding="utf-8")
+        _git(self.repo, "add", "app.py")
+        (self.repo / "app.py").write_text("def greet():\n    return 'unstaged'\n", encoding="utf-8")
+        (self.repo / "notes.txt").write_text("untracked\n", encoding="utf-8")
+        status_before = _git(self.repo, "status", "--porcelain").stdout
+
+        snap = self.store.create_snapshot(
+            label="before refactor",
+            source_point=dict(type="run", runId="run:thread:123:ordinal:4"),
+            origin=dict(provider="antigravity", model="gemini-4-neon", effort="high"),
+            prompt="Refactor greet()",
+            note="stuck on edge case",
+            eval_candidate=True,
+        )
+        self.assertTrue(snap["gitRef"].startswith(REF_PREFIX))
+        self.assertTrue(snap["indexTreeSha"])
+        self.assertEqual(_git(self.repo, "status", "--porcelain").stdout, status_before)
+        # Verify force-staged ignored file IS captured in the snapshot tree,
+        # AND both working-tree and staged-index trees survive git gc --prune=now (C7).
+        tree_files = _git(self.repo, "ls-tree", "-r", "--name-only", snap["gitSha"]).stdout.splitlines()
+        self.assertIn("secret.ignored", tree_files)
+        self.assertIn("notes.txt", tree_files)
+        (self.repo / "app.py").write_text("def greet():\n    return 'overwritten'\n", encoding="utf-8")
+        _git(self.repo, "add", "app.py")
+        _git(self.repo, "gc", "--prune=now", "-q")
+        self.assertEqual(_git(self.repo, "show", f"{snap['gitRef']}:app.py").stdout, "def greet():\n    return 'unstaged'\n")
+        self.assertEqual(_git(self.repo, "show", f"{snap['indexCommitSha']}:app.py").stdout, "def greet():\n    return 'staged'\n")
+
+        self.store.delete_snapshot(snap["id"])
+        self.assertEqual(self.store.load()["snapshots"], [])
+        self.assertNotEqual(_git(self.repo, "rev-parse", "--verify", snap["gitRef"], check=False).returncode, 0)
+
+    def test_worktree_batch_isolation_adopt_lifecycle_cleanup_and_eval_export(self):
+        (self.repo / "app.py").write_text("def greet():\n    return 'base-wip'\n", encoding="utf-8")
+        snap = self.store.create_snapshot(
+            label="wip checkpoint",
+            source_point=dict(type="checkpoint", checkpointId="cp-42"),
+            origin=dict(provider="antigravity", model="gemini-4-neon", effort="high"),
+            prompt="Fix greet() cleanly",
+        )
+        # Invalid metadata and invalid route effort rejected before creating worktrees (C17).
+        with self.assertRaises(ValueError):
+            self.store.plan_session(
+                snapshot_id=snap["id"], mode="worktree", role="BOGUS_ROLE",
+                candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+            )
+        with self.assertRaises(ValueError):
+            self.store.plan_session(
+                snapshot_id=snap["id"], mode="worktree", role="HOST",
+                candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="x-high")],
+            )
+
+        session = self.store.plan_session(
+            snapshot_id=snap["id"],
+            mode="worktree",
+            role="BLUE",
+            problem="debugging",
+            reason="buggy_code",
+            blind=True,
+            prompt="Use TDD",
+            candidates=[
+                dict(provider="claudeAgent", model="claude-opus-5-5", effort="high"),
+                dict(provider="codex", model="gpt-6.2-sol", effort="xhigh"),
+            ],
+            eval_candidate=True,
+        )
+        # Supplementary retry instructions preserve original prompt (C13).
+        self.assertEqual(session["originPrompt"], "Fix greet() cleanly")
+        self.assertEqual(session["retryInstructions"], "Use TDD")
+        self.assertIn("Fix greet() cleanly", session["prompt"])
+        self.assertIn("Use TDD", session["prompt"])
+        # Verify workspace binding metadata (C5).
+        c1, c2 = session["candidates"]
+        self.assertEqual(c1["dispatchKind"], "worktree_launch")
+        self.assertEqual(c1["workspaceStrategy"], {"type": "existing_worktree", "worktreePath": c1["worktreePath"]})
+
+        # Active snapshot cannot be deleted while referenced by unresolved session (C13).
+        with self.assertRaises(ValueError):
+            self.store.delete_snapshot(snap["id"])
+
+        # Blind session cannot be exported before resolution (C12).
+        with self.assertRaises(ValueError):
+            self.store.export_eval_case(session["id"])
+
+        # Pending candidates cannot be resolved as selected (C3).
+        with self.assertRaises(ValueError):
+            self.store.resolve_session(session["id"], outcome="selected", winner_id=c1["id"], adopt=True)
+
+        wt1, wt2 = Path(c1["worktreePath"]), Path(c2["worktreePath"])
+        (wt1 / "app.py").write_text("def greet():\n    return 'opus-fix'\n", encoding="utf-8")
+        (wt1 / "test_app.py").write_text("assert True\n", encoding="utf-8")
+        (wt2 / "app.py").write_text("def greet():\n    return 'sol-fix'\n", encoding="utf-8")
+
+        # Out-of-range elapsed_ms is omitted cleanly rather than dropping comparison metrics (C17).
+        self.store.bind_candidate(session["id"], c1["id"], thread_id="fork-1", status="completed", elapsed_ms=3400)
+        self.store.bind_candidate(session["id"], c2["id"], thread_id="fork-2", status="completed", elapsed_ms=999_999_999)
+
+        # Winnerless selected must fail (C3).
+        with self.assertRaises(ValueError):
+            self.store.resolve_session(session["id"], outcome="selected", winner_id="", adopt=True)
+
+        # Resolve from a DIFFERENT worktree of the same repo must fail closed (C2).
+        other_wt = self.home / "other-wt"
+        _git(self.repo, "worktree", "add", "-q", "--detach", str(other_wt), "HEAD")
+        other_store = RetryStore(other_wt, "thread-123")
+        with self.assertRaises(ValueError):
+            other_store.resolve_session(session["id"], outcome="selected", winner_id=c1["id"], adopt=True)
+        self.assertEqual((other_wt / "app.py").read_text(encoding="utf-8"), "def greet():\n    return 'v1'\n")
+        self.assertTrue(wt1.exists())
+
+        # Adopt c1 from originating checkout -> clean adopt + preAdopt backup + resultRef preserved + cleanup.
+        res = self.store.resolve_session(session["id"], outcome="selected", winner_id=c1["id"], adopt=True, cleanup=True)
+        self.assertTrue(res["adopted"]["applied"])
+        self.assertTrue(res["adopted"]["preAdoptRef"].startswith(REF_PREFIX))
+        self.assertEqual(set(res["cleanedWorktrees"]), {c1["id"], c2["id"]})
+        self.assertFalse(wt1.exists() or wt2.exists())
+        self.assertTrue(res["session"]["candidates"][1]["resultRef"].startswith(REF_PREFIX))
+        self.assertEqual((self.repo / "app.py").read_text(encoding="utf-8"), "def greet():\n    return 'opus-fix'\n")
+
+        # Identical replay is idempotent; conflicting re-resolution is rejected (C3).
+        replay = self.store.resolve_session(session["id"], outcome="selected", winner_id=c1["id"], adopt=True)
+        self.assertTrue(replay["idempotentReplay"])
+        with self.assertRaises(ValueError):
+            self.store.resolve_session(session["id"], outcome="selected", winner_id=c2["id"], adopt=False)
+
+        # Post-resolution bind_candidate rejects mutating terminal winner/candidate status (C3).
+        with self.assertRaises(ValueError):
+            self.store.bind_candidate(session["id"], c1["id"], status="failed")
+        with self.assertRaises(ValueError):
+            self.store.bind_candidate(session["id"], c2["id"], status="running")
+
+        # Deleting the user breakpoint after resolution STILL keeps eval export valid via session.snapshotRef (C13).
+        self.store.delete_snapshot(snap["id"])
+        bundle = self.store.export_eval_case(session["id"])
+        self.assertEqual(bundle["schemaVersion"], 1)
+        self.assertEqual(bundle["originPrompt"], "Fix greet() cleanly")
+        self.assertEqual(bundle["retryInstructions"], "Use TDD")
+        self.assertIn("Fix greet() cleanly", bundle["prompt"])
+        self.assertIn("Use TDD", bundle["prompt"])
+        self.assertTrue(bundle["snapshot"]["gitRef"].startswith(REF_PREFIX))
+
+        # Standalone retry session does NOT inflate workflow tasks/without_start/without_gate (C14).
+        ins = report(self.store.project_key, "comparisons", 30)
+        self.assertEqual(ins["comparisons"]["totals"]["total"], 1)
+        self.assertEqual(ins["counts"]["tasks"], 0)
+        self.assertEqual(ins["counts"]["without_start"], 0)
+        self.assertEqual(ins["counts"]["without_gate"], 0)
+
+    def test_conflict_adoption_fails_closed_without_touching_worktree_or_index(self):
+        snap = self.store.create_snapshot(label="base", source_point=dict(type="run", runId="r1"), prompt="edit")
+        sess = self.store.plan_session(
+            snapshot_id=snap["id"], mode="worktree", role="HOST",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        wt = Path(sess["candidates"][0]["worktreePath"])
+        (wt / "app.py").write_text("def greet():\n    return 'candidate-change'\n", encoding="utf-8")
+        self.store.bind_candidate(sess["id"], "c1", status="completed")
+
+        # User commits a conflicting change on the same line after snapshotting (C1).
+        (self.repo / "app.py").write_text("def greet():\n    return 'user-conflict'\n", encoding="utf-8")
+        _git(self.repo, "add", "app.py")
+        _git(self.repo, "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "conflict")
+        bytes_before = (self.repo / "app.py").read_bytes()
+        status_before = _git(self.repo, "status", "--porcelain").stdout
+
+        with self.assertRaises(RuntimeError):
+            self.store.resolve_session(sess["id"], outcome="selected", winner_id="c1", adopt=True)
+
+        self.assertEqual((self.repo / "app.py").read_bytes(), bytes_before)
+        self.assertEqual(_git(self.repo, "status", "--porcelain").stdout, status_before)
+
+    def test_crlf_and_non_utf8_and_merged_sibling_preservation(self):
+        # Preserve CRLF and handle non-UTF-8 files cleanly (C16).
+        (self.repo / "win.txt").write_bytes(b"line1\r\nline2\r\n")
+        (self.repo / "latin.bin").write_bytes(b"hdr:\xff\xfe\x80\n")
+        _git(self.repo, "add", "win.txt", "latin.bin")
+        _git(self.repo, "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "crlf+bin")
+
+        snap = self.store.create_snapshot(label="bin", source_point=dict(type="run", runId="r2"), prompt="p")
+        sess = self.store.plan_session(
+            snapshot_id=snap["id"], mode="worktree", role="HOST",
+            candidates=[
+                dict(provider="claudeAgent", model="claude-opus-5-5", effort="high"),
+                dict(provider="codex", model="gpt-6.2-sol", effort="high"),
+            ],
+        )
+        wt1, wt2 = Path(sess["candidates"][0]["worktreePath"]), Path(sess["candidates"][1]["worktreePath"])
+        (wt1 / "win.txt").write_bytes(b"line1\r\nupdated\r\n")
+        (wt1 / "latin.bin").write_bytes(b"hdr:\xff\xfe\x81\n")
+        (wt2 / "extra.py").write_text("sibling = 42\n", encoding="utf-8")
+        self.store.bind_candidate(sess["id"], "c1", status="completed")
+        self.store.bind_candidate(sess["id"], "c2", status="completed")
+
+        diff = candidate_diff(wt1, snap["gitSha"])
+        self.assertEqual(diff["changedCount"], 2)
+
+        # Resolve as merged with cleanup=False keeps sibling worktree AND saves resultRef (C15).
+        res = self.store.resolve_session(sess["id"], outcome="merged", winner_id="c1", adopt=True, cleanup=False)
+        self.assertEqual((self.repo / "win.txt").read_bytes(), b"line1\r\nupdated\r\n")
+        self.assertEqual((self.repo / "latin.bin").read_bytes(), b"hdr:\xff\xfe\x81\n")
+        self.assertTrue(wt2.exists())
+        self.assertTrue(res["session"]["candidates"][1]["resultRef"].startswith(REF_PREFIX))
+
+        # Explicit cleanup snapshots and removes retained worktrees cleanly.
+        cleaned = self.store.cleanup_session_worktrees(sess["id"])
+        self.assertEqual(set(cleaned["cleanedWorktrees"]), {"c1", "c2"})
+        self.assertFalse(wt2.exists())
+
+        # Test blind mode shuffles BEFORE assigning c1/c2 IDs (C12) and eval_candidate requires prompt (C13).
+        with self.assertRaises(ValueError):
+            self.store.create_snapshot(label="no-prompt", source_point=dict(type="run", runId="r99"), eval_candidate=True)
+        with patch("secrets.SystemRandom.shuffle", side_effect=lambda seq: seq.reverse()):
+            shuf = self.store.plan_session(
+                snapshot_id=snap["id"], mode="readonly", role="HOST", blind=True,
+                candidates=[
+                    dict(provider="claudeAgent", model="claude-opus-5-5", effort="high"),
+                    dict(provider="codex", model="gpt-6.2-sol", effort="xhigh"),
+                ],
+            )
+        self.assertEqual(shuf["candidates"][0]["id"], "c1")
+        self.assertEqual(shuf["candidates"][0]["model"], "gpt-6.2-sol")
+
+    def test_failed_candidate_unmerged_index_and_already_present_edit_and_running_cancel(self):
+        # 1) Failed candidate with unmerged index must NOT break adopting completed winner (C3).
+        snap = self.store.create_snapshot(label="s3", source_point=dict(type="run", runId="r3"), prompt="fix")
+        sess = self.store.plan_session(
+            snapshot_id=snap["id"], mode="worktree", role="HOST",
+            candidates=[
+                dict(provider="claudeAgent", model="claude-opus-5-5", effort="high"),
+                dict(provider="codex", model="gpt-6.2-sol", effort="high"),
+            ],
+        )
+        wt1, wt2 = Path(sess["candidates"][0]["worktreePath"]), Path(sess["candidates"][1]["worktreePath"])
+        (wt1 / "app.py").write_text("def greet():\n    return 'winner'\n", encoding="utf-8")
+        # Create an unmerged index stage entry in failed candidate wt2 so git write-tree fails there.
+        blob = _git(wt2, "rev-parse", "HEAD:app.py").stdout.strip()
+        _git(wt2, "update-index", "--index-info", input_text=f"100644 {blob} 2\tapp.py\n")
+        self.store.bind_candidate(sess["id"], "c1", status="completed")
+        self.store.bind_candidate(sess["id"], "c2", status="failed")
+
+        # session_diffs isolates per-candidate errors so healthy c1 diff still loads (C3).
+        diffs = self.store.session_diffs(sess["id"])
+        self.assertEqual(diffs["c1"]["changedCount"], 1)
+        self.assertIn("error", diffs["c2"])
+
+        res = self.store.resolve_session(sess["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        self.assertTrue(res["adopted"]["applied"])
+        self.assertEqual(res["cleanedWorktrees"], ["c1"])
+        self.assertEqual(res["retainedWorktrees"], ["c2"])
+        self.assertTrue(wt2.exists())
+        self.assertEqual(self.store.load()["sessions"][0]["winnerId"], "c1")
+        self.assertEqual((self.repo / "app.py").read_text(encoding="utf-8"), "def greet():\n    return 'winner'\n")
+        # Clean up wt2 after resetting its index.
+        _git(wt2, "reset", "-q")
+        self.store.cleanup_session_worktrees(sess["id"])
+        self.assertFalse(wt2.exists())
+
+        # 2) Candidate edit already identically applied in main checkout succeeds as empty adopt (C19).
+        snap2 = self.store.create_snapshot(label="s4", source_point=dict(type="run", runId="r4"), prompt="same")
+        sess2 = self.store.plan_session(
+            snapshot_id=snap2["id"], mode="worktree", role="HOST",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        wt = Path(sess2["candidates"][0]["worktreePath"])
+        (wt / "app.py").write_text("def greet():\n    return 'identical'\n", encoding="utf-8")
+        (self.repo / "app.py").write_text("def greet():\n    return 'identical'\n", encoding="utf-8")
+        self.store.bind_candidate(sess2["id"], "c1", status="completed")
+        res2 = self.store.resolve_session(sess2["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        self.assertTrue(res2["adopted"]["applied"] and res2["adopted"]["empty"])
+
+        # 3) Cancelling while a candidate is running retains its worktree until it exits,
+        # and rejects late pending->running after cancel (C3).
+        sess3 = self.store.plan_session(
+            snapshot_id=snap2["id"], mode="worktree", role="HOST",
+            candidates=[
+                dict(provider="codex", model="gpt-6.2-sol", effort="high"),
+                dict(provider="claudeAgent", model="claude-opus-5-5", effort="high"),
+            ],
+        )
+        wt3 = Path(sess3["candidates"][0]["worktreePath"])
+        self.store.bind_candidate(sess3["id"], "c1", status="running")
+        res3 = self.store.resolve_session(sess3["id"], outcome="cancelled", cleanup=True)
+        self.assertEqual(res3["retainedWorktrees"], ["c1"])
+        self.assertTrue(wt3.exists())
+        with self.assertRaises(ValueError):
+            self.store.bind_candidate(sess3["id"], "c2", status="running")
+        self.store.bind_candidate(sess3["id"], "c1", status="cancelled")
+        clean3 = self.store.cleanup_session_worktrees(sess3["id"])
+        self.assertEqual(clean3["cleanedWorktrees"], ["c1"])
+        self.assertFalse(wt3.exists())
+
+        # 4) Both candidate and live checkout deleting the same file adopts cleanly via merge-tree (C19).
+        (self.repo / "extra.txt").write_text("keep\n", encoding="utf-8")
+        _git(self.repo, "add", "extra.txt")
+        _git(self.repo, "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "add extra")
+        snap_del = self.store.create_snapshot(label="del", source_point=dict(type="run", runId="r5"), prompt="rm")
+        sess_del = self.store.plan_session(
+            snapshot_id=snap_del["id"], mode="worktree", role="HOST",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        wt_del = Path(sess_del["candidates"][0]["worktreePath"])
+        (wt_del / "app.py").unlink()
+        (self.repo / "app.py").unlink()
+        (self.repo / "extra.txt").write_text("unrelated-edit\n", encoding="utf-8")
+        self.store.bind_candidate(sess_del["id"], "c1", status="completed")
+        res_del = self.store.resolve_session(sess_del["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        self.assertTrue(res_del["adopted"]["applied"] and res_del["adopted"]["empty"])
+        self.assertFalse((self.repo / "app.py").exists())
+        self.assertEqual((self.repo / "extra.txt").read_text(encoding="utf-8"), "unrelated-edit\n")
+
+    def test_round4_regressions_prompt_freeze_postcleanup_timeout_and_legacy_git_fallback(self):
+        import subprocess
+        from retry import snapshots as snap_mod
+
+        # 1) C13: supplementary retry constraint alone cannot satisfy evalCandidate/export on promptless snapshot or auto-snapshot.
+        blank_snap = self.store.create_snapshot(label="blank", source_point=dict(type="run", runId="r10"), prompt="")
+        with self.assertRaises(ValueError):
+            self.store.plan_session(
+                snapshot_id=blank_snap["id"], mode="readonly", role="HOST",
+                prompt="Use TDD", eval_candidate=True,
+                candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+            )
+        with self.assertRaises(ValueError):
+            self.store.plan_session(
+                source_point=dict(type="run", runId="r10"), mode="readonly", role="HOST",
+                prompt="Use TDD", eval_candidate=True,
+                candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+            )
+        eval_sess = self.store.plan_session(
+            snapshot_id=blank_snap["id"], mode="readonly", role="HOST",
+            origin_prompt="Fix sync bug", prompt="Use TDD", eval_candidate=True,
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        self.store.bind_candidate(eval_sess["id"], "c1", status="completed", elapsed_ms=1200, summary="done")
+        self.store.resolve_session(eval_sess["id"], outcome="selected", winner_id="c1", eval_candidate=True)
+        bundle = self.store.export_eval_case(eval_sess["id"])
+        self.assertEqual(bundle["originPrompt"], "Fix sync bug")
+        self.assertEqual(bundle["retryInstructions"], "Use TDD")
+        self.assertIn("Fix sync bug", bundle["prompt"])
+        self.assertIn("Use TDD", bundle["prompt"])
+
+        # 2) C3: bind_candidate freezes elapsed_ms/summary/thread_id after resolution;
+        # session_diffs isolates subprocess.TimeoutExpired per candidate.
+        with self.assertRaises(ValueError):
+            self.store.bind_candidate(eval_sess["id"], "c1", elapsed_ms=9999)
+        with self.assertRaises(ValueError):
+            self.store.bind_candidate(eval_sess["id"], "c1", summary="tampered")
+        with self.assertRaises(ValueError):
+            self.store.bind_candidate(eval_sess["id"], "c1", thread_id="late-thread")
+
+        # 3) C20: merged resolve (cleanup=False) preserves resolution-time resultRef/resultSha
+        # even if candidate worktree is edited before cleanup_session_worktrees.
+        snap_m = self.store.create_snapshot(label="m", source_point=dict(type="run", runId="r11"), prompt="Merge test")
+        sess_m = self.store.plan_session(
+            snapshot_id=snap_m["id"], mode="worktree", role="HOST",
+            candidates=[
+                dict(provider="codex", model="gpt-6.2-sol", effort="high"),
+                dict(provider="claudeAgent", model="claude-opus-5-5", effort="high"),
+            ],
+        )
+        wt_m1 = Path(sess_m["candidates"][0]["worktreePath"])
+        wt_m2 = Path(sess_m["candidates"][1]["worktreePath"])
+        (wt_m1 / "app.py").write_text("def greet():\n    return 'at-resolve'\n", encoding="utf-8")
+        (wt_m2 / "app.py").write_text("def greet():\n    return 'other'\n", encoding="utf-8")
+        self.store.bind_candidate(sess_m["id"], "c1", status="completed")
+        self.store.bind_candidate(sess_m["id"], "c2", status="completed")
+
+        real_cand_diff = self.store_cand_diff = snap_mod.candidate_diff
+        def flaky_diff(wt, base):
+            if str(wt) == str(wt_m2):
+                raise subprocess.TimeoutExpired(cmd=["git", "diff"], timeout=10)
+            return real_cand_diff(wt, base)
+        with patch("retry.store.candidate_diff", side_effect=flaky_diff):
+            diffs = self.store.session_diffs(sess_m["id"])
+        self.assertEqual(diffs["c1"]["changedCount"], 1)
+        self.assertIn("error", diffs["c2"])
+
+        res_m = self.store.resolve_session(sess_m["id"], outcome="merged", winner_id="c1",
+                                           adopt=False, cleanup=False, eval_candidate=True)
+        orig_sha = res_m["session"]["candidates"][0]["resultSha"]
+        orig_ref = res_m["session"]["candidates"][0]["resultRef"]
+        self.assertTrue(orig_sha and orig_ref)
+        # Mutate wt_m1 AFTER resolution, then clean up.
+        (wt_m1 / "app.py").write_text("def greet():\n    return 'post-resolve-edit'\n", encoding="utf-8")
+        cleaned_m = self.store.cleanup_session_worktrees(sess_m["id"])
+        c1_after = cleaned_m["session"]["candidates"][0]
+        self.assertEqual(c1_after["resultSha"], orig_sha)
+        self.assertEqual(c1_after["resultRef"], orig_ref)
+        self.assertTrue(c1_after.get("postCleanupRef") and c1_after.get("postCleanupSha"))
+        self.assertNotEqual(c1_after["postCleanupSha"], orig_sha)
+        exported_m = self.store.export_eval_case(sess_m["id"])
+        self.assertEqual(exported_m["candidates"][0]["resultSha"], orig_sha)
+
+        # 4) C22: Git < 2.40 fallback when `merge-tree --merge-base` returns unknown option.
+        (self.repo / "multi.txt").write_text("line1\nline2\nline3\nline4\nline5\n", encoding="utf-8")
+        _git(self.repo, "add", "multi.txt")
+        _git(self.repo, "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "add multi")
+        snap_leg = self.store.create_snapshot(label="leg", source_point=dict(type="run", runId="r12"), prompt="legacy")
+        sess_leg = self.store.plan_session(
+            snapshot_id=snap_leg["id"], mode="worktree", role="HOST",
+            candidates=[
+                dict(provider="codex", model="gpt-6.2-sol", effort="high"),
+                dict(provider="claudeAgent", model="claude-opus-5-5", effort="high"),
+            ],
+        )
+        wt_ok = Path(sess_leg["candidates"][0]["worktreePath"])
+        wt_conf = Path(sess_leg["candidates"][1]["worktreePath"])
+        # Candidate 1 edits line 5; main edits line 1 -> non-overlapping 3-way merge.
+        (wt_ok / "multi.txt").write_text("line1\nline2\nline3\nline4\nline5-cand\n", encoding="utf-8")
+        # Candidate 2 conflicts on line 1.
+        (wt_conf / "multi.txt").write_text("line1-conflict\nline2\nline3\nline4\nline5\n", encoding="utf-8")
+        (self.repo / "multi.txt").write_text("line1-main\nline2\nline3\nline4\nline5\n", encoding="utf-8")
+        self.store.bind_candidate(sess_leg["id"], "c1", status="completed")
+        self.store.bind_candidate(sess_leg["id"], "c2", status="completed")
+
+        real_git_bytes = snap_mod._git_bytes
+        def legacy_git_bytes(cwd, *args, check=True, input_bytes=None):
+            if args and args[0] == "merge-tree" and any(a.startswith("--merge-base=") for a in args):
+                return subprocess.CompletedProcess(
+                    ["git", *args], 129, b"", b"error: unknown option `merge-base'\nusage: git merge-tree ..."
+                )
+            return real_git_bytes(cwd, *args, check=check, input_bytes=input_bytes)
+
+        with patch.object(snap_mod, "_git_bytes", side_effect=legacy_git_bytes):
+            # Conflicting candidate must fail closed leaving working tree and index completely unchanged.
+            before_bytes = (self.repo / "multi.txt").read_bytes()
+            before_status = _git(self.repo, "status", "--porcelain").stdout
+            with self.assertRaises(RuntimeError):
+                self.store.resolve_session(sess_leg["id"], outcome="selected", winner_id="c2", adopt=True, cleanup=False)
+            self.assertEqual((self.repo / "multi.txt").read_bytes(), before_bytes)
+            self.assertEqual(_git(self.repo, "status", "--porcelain").stdout, before_status)
+
+            # Non-conflicting candidate adopts cleanly via direct or isolated 3-way fallback.
+            res_ok = self.store.resolve_session(sess_leg["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+            self.assertTrue(res_ok["adopted"]["applied"])
+            self.assertEqual((self.repo / "multi.txt").read_text(encoding="utf-8"),
+                             "line1-main\nline2\nline3\nline4\nline5-cand\n")
+
+    def test_duplicate_block_conflict_legacy_deletion_origin_precedence_and_cleanup_timeout(self):
+        import subprocess
+        from retry import snapshots as snap_mod
+
+        # 1) C23: Direct git apply MUST NOT shift a conflicting hunk from block 1 into identical block 2.
+        dup_text = (
+            "def first():\n    x = 1\n    y = 2\n    return x + y\n\n"
+            "def second():\n    x = 1\n    y = 2\n    return x + y\n"
+        )
+        (self.repo / "dup.py").write_text(dup_text, encoding="utf-8")
+        _git(self.repo, "add", "dup.py")
+        _git(self.repo, "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "add dup")
+        snap_dup = self.store.create_snapshot(label="dup", source_point=dict(type="run", runId="r20"), prompt="Edit first")
+        sess_dup = self.store.plan_session(
+            snapshot_id=snap_dup["id"], mode="worktree", role="HOST",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        wt_dup = Path(sess_dup["candidates"][0]["worktreePath"])
+        (wt_dup / "dup.py").write_text(dup_text.replace("x = 1", "x = 10", 1), encoding="utf-8")
+        live_dup = dup_text.replace("x = 1", "x = 20", 1)
+        (self.repo / "dup.py").write_text(live_dup, encoding="utf-8")
+        self.store.bind_candidate(sess_dup["id"], "c1", status="completed")
+        before_status = _git(self.repo, "status", "--porcelain").stdout
+        with self.assertRaises(RuntimeError):
+            self.store.resolve_session(sess_dup["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=False)
+        self.assertEqual((self.repo / "dup.py").read_text(encoding="utf-8"), live_dup)
+        self.assertEqual(_git(self.repo, "status", "--porcelain").stdout, before_status)
+        self.store.resolve_session(sess_dup["id"], outcome="cancelled", cleanup=True)
+
+        # 2) C19: Git < 2.40 lacking --merge-base still adopts identical deletion via two-commit merge-tree.
+        (self.repo / "keep.txt").write_text("v1\n", encoding="utf-8")
+        _git(self.repo, "add", "keep.txt")
+        _git(self.repo, "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "add keep")
+        snap_ldel = self.store.create_snapshot(label="ldel", source_point=dict(type="run", runId="r21"), prompt="Delete dup")
+        sess_ldel = self.store.plan_session(
+            snapshot_id=snap_ldel["id"], mode="worktree", role="HOST",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        wt_ldel = Path(sess_ldel["candidates"][0]["worktreePath"])
+        (wt_ldel / "dup.py").unlink()
+        (self.repo / "dup.py").unlink()
+        (self.repo / "keep.txt").write_text("v2-live\n", encoding="utf-8")
+        self.store.bind_candidate(sess_ldel["id"], "c1", status="completed")
+        real_git_bytes = snap_mod._git_bytes
+        def no_merge_base(cwd, *args, check=True, input_bytes=None):
+            if args and args[0] == "merge-tree" and any(a.startswith("--merge-base=") for a in args):
+                return subprocess.CompletedProcess(
+                    ["git", *args], 129, b"", b"error: unknown option `merge-base'\nusage: git merge-tree ..."
+                )
+            return real_git_bytes(cwd, *args, check=check, input_bytes=input_bytes)
+        with patch.object(snap_mod, "_git_bytes", side_effect=no_merge_base):
+            res_ldel = self.store.resolve_session(sess_ldel["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        self.assertTrue(res_ldel["adopted"]["applied"] and res_ldel["adopted"]["empty"])
+        self.assertFalse((self.repo / "dup.py").exists())
+        self.assertEqual((self.repo / "keep.txt").read_text(encoding="utf-8"), "v2-live\n")
+
+        # 3) C13: Snapshot's saved originPrompt takes precedence over stale form origin_prompt unless replace_prompt=True.
+        snap_b = self.store.create_snapshot(label="task-b", source_point=dict(type="run", runId="r22"), prompt="Task B")
+        sess_b = self.store.plan_session(
+            snapshot_id=snap_b["id"], mode="readonly", role="HOST",
+            origin_prompt="Stale Task A", prompt="Use TDD", eval_candidate=True,
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        self.assertEqual(sess_b["originPrompt"], "Task B")
+        self.assertEqual(sess_b["retryInstructions"], "Use TDD")
+        self.store.bind_candidate(sess_b["id"], "c1", status="completed")
+        self.store.resolve_session(sess_b["id"], outcome="selected", winner_id="c1", eval_candidate=True)
+        self.assertEqual(self.store.export_eval_case(sess_b["id"])["originPrompt"], "Task B")
+
+        # 4) C3: Auto-cleanup TimeoutExpired on c1 preserves saved resolution and still cleans c2.
+        snap_to = self.store.create_snapshot(label="to", source_point=dict(type="run", runId="r23"), prompt="Timeout cleanup")
+        sess_to = self.store.plan_session(
+            snapshot_id=snap_to["id"], mode="worktree", role="HOST",
+            candidates=[
+                dict(provider="codex", model="gpt-6.2-sol", effort="high"),
+                dict(provider="claudeAgent", model="claude-opus-5-5", effort="high"),
+            ],
+        )
+        wt_c1 = Path(sess_to["candidates"][0]["worktreePath"])
+        wt_c2 = Path(sess_to["candidates"][1]["worktreePath"])
+        (wt_c1 / "keep.txt").write_text("v3-win\n", encoding="utf-8")
+        self.store.bind_candidate(sess_to["id"], "c1", status="completed")
+        self.store.bind_candidate(sess_to["id"], "c2", status="completed")
+        real_rm = snap_mod.remove_worktree
+        def flaky_rm(repo, wt):
+            if str(wt) == str(wt_c1):
+                raise subprocess.TimeoutExpired(cmd=["git", "worktree", "remove"], timeout=10)
+            return real_rm(repo, wt)
+        with patch("retry.store.remove_worktree", side_effect=flaky_rm):
+            res_to = self.store.resolve_session(sess_to["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        self.assertEqual(res_to["retainedWorktrees"], ["c1"])
+        self.assertEqual(res_to["cleanedWorktrees"], ["c2"])
+        self.assertTrue(wt_c1.exists())
+        self.assertFalse(wt_c2.exists())
+        self.store.cleanup_session_worktrees(sess_to["id"])
+        self.assertFalse(wt_c1.exists())
+
+    def test_refuses_removing_user_worktree_outside_retry_root(self):
+        with self.assertRaises(ValueError):
+            remove_worktree(self.repo, str(self.repo))
+        with self.assertRaises(ValueError):
+            delete_snapshot(self.repo, "refs/heads/main")
+
+
+if __name__ == "__main__":
+    unittest.main()
