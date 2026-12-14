@@ -253,6 +253,24 @@ class RetryPanelTests(unittest.TestCase):
         })
         self.assertEqual(snap_cur["created"]["origin"]["effort"], "high")
 
+        # C12: Omitting effort on --origin keeps effort unknown even for matching origin_run_id,
+        # and explicit run.effort takes precedence over self.origin.
+        self.app.origin = dict(provider="antigravity", model="gemini-4-neon", effort="")
+        self.app.origin_run_id = "run:1"
+        _, snap_no_eff = self._req("/api/action", {
+            "action": "snapshot", "label": "no-eff",
+            "sourcePoint": {"type": "run", "runId": "run:1"},
+        })
+        self.assertEqual(snap_no_eff["created"]["origin"]["effort"], "")
+        self.app.runs[1]["effort"] = "medium"
+        self.app.origin = dict(provider="antigravity", model="gemini-4-neon", effort="high", effortKey="thought_level")
+        self.app.origin_run_id = "run:2"
+        _, snap_run_eff = self._req("/api/action", {
+            "action": "snapshot", "label": "run-eff",
+            "sourcePoint": {"type": "run", "runId": "run:2"},
+        })
+        self.assertEqual(snap_run_eff["created"]["origin"]["effort"], "medium")
+
         # C10: subprocess.TimeoutExpired during an action returns HTTP 504 JSON cleanly.
         with patch.object(self.store, "create_snapshot", side_effect=subprocess.TimeoutExpired(cmd=["git"], timeout=30)):
             with self.assertRaises(HTTPError) as ctx:

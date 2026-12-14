@@ -17,7 +17,7 @@ _COMMIT_ENV = {
     "GIT_COMMITTER_NAME": "T3 Retry",
     "GIT_COMMITTER_EMAIL": "t3-retry@local.invalid",
 }
-_SAFE_DIFF_FLAGS = ("--no-ext-diff", "--no-color", "--no-textconv")
+_SAFE_DIFF_FLAGS = ("--no-ext-diff", "--no-color", "--no-textconv", "--ignore-submodules=none")
 _SAFE_PATCH_FLAGS = ("--binary", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", *_SAFE_DIFF_FLAGS)
 
 
@@ -102,13 +102,26 @@ def tree_sha_of(repo, sha):
     return _git(top, "--no-optional-locks", "rev-parse", f"{sha}^{{tree}}").stdout.strip()
 
 
+def index_tree_sha_of(repo, sha):
+    """Read the staged-index parent commit's tree SHA from a capture_tree_commit snapshot, or '' if unavailable."""
+    top, _ = repo_paths(repo)
+    parents = _git(top, "--no-optional-locks", "rev-list", "--parents", "-n", "1", sha, check=False).stdout.strip().split()
+    if len(parents) < 2:
+        return ""
+    # capture_tree_commit always attaches index_commit_sha as the final parent (2nd with HEAD, 1st on unborn repo).
+    proc = _git(top, "--no-optional-locks", "rev-parse", f"{parents[-1]}^{{tree}}", check=False)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
 def _diff_patch(cwd, a, b):
-    """Generate a binary patch immune to user Git diff config (diff.noprefix, diff.external, color, textconv)."""
+    """Generate a binary patch immune to user Git diff config (diff.noprefix, diff.external, color, textconv, submodules)."""
     return _git_bytes(cwd, "--no-optional-locks", "diff", *_SAFE_PATCH_FLAGS, a, b).stdout
 
 
 def _trees_equal(cwd, a, b):
-    return _git_bytes(cwd, "--no-optional-locks", "diff", "--quiet", *_SAFE_DIFF_FLAGS, a, b, check=False).returncode == 0
+    ta = _git(cwd, "--no-optional-locks", "rev-parse", f"{a}^{{tree}}").stdout.strip()
+    tb = _git(cwd, "--no-optional-locks", "rev-parse", f"{b}^{{tree}}").stdout.strip()
+    return bool(ta) and ta == tb
 
 
 def _has_gitlink_change(cwd, a, b):
@@ -307,7 +320,7 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id):
                                   base_sha, result_sha).stdout.splitlines()
             if line
         ]
-        if not changed_files or _trees_equal(top, base_sha, result_sha):
+        if _trees_equal(top, base_sha, result_sha):
             return dict(applied=True, empty=True, preAdoptRef=backup["gitRef"],
                         preAdoptSha=live_sha, preAdoptIndexTreeSha=backup["indexTreeSha"],
                         preAdoptIndexCommitSha=backup["indexCommitSha"], changedCount=0)

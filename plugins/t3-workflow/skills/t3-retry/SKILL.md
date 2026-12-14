@@ -27,11 +27,12 @@ Resolve `PLUGIN_ROOT` two levels above the **real** directory containing this `S
      --prompt "$ORIGINAL_REQUEST" --label "$LABEL"
    ```
 3. **Interactive Retry Panel (recommended for batch model selection & adoption)**:
-   Save live `capabilities` and `recentRuns` to private temporary files outside the checkout, launch with `--t3-preview` (checking `preview_status` first; fall back to `open-external` or `--no-browser` if T3 Browser is unavailable), pass the JSON unchanged to `preview_open`, and remove temporary files afterward:
+   Save live `capabilities` and `recentRuns` to private temporary files outside the checkout, launch with `--t3-preview` (checking `preview_status` first; fall back to `open-external` or `--no-browser` if T3 Browser is unavailable), pass the JSON unchanged to `preview_open`, and remove temporary files afterward. Only pass `--origin` + `--origin-run-id` from the **same** verified run entry (and omit `@$RUN_EFFORT` whenever that run's effort is not directly confirmed, so current thread effort is never attributed to a historical run):
    ```bash
    python3 -B "$RETRY" open --t3-preview --repo "$REPO_ROOT" --thread "$THIS_THREAD_ID" \
      --capabilities "$CAPS_JSON" --runs "$RUNS_JSON" \
-     --origin "$CUR_PROVIDER/$CUR_MODEL@$CUR_EFFORT" --origin-run-id "$ANCHOR_RUN_ID"
+     --origin "$RUN_PROVIDER/$RUN_MODEL" --origin-run-id "$VERIFIED_RUN_ID"
+   # Append @$RUN_EFFORT to --origin ONLY when $RUN_EFFORT is directly verified on $VERIFIED_RUN_ID.
    ```
 
 ### 2. Plan & dispatch a batch retry
@@ -44,7 +45,7 @@ Resolve `PLUGIN_ROOT` two levels above the **real** directory containing this `S
      --candidate "claudeAgent/claude-opus-5-5@high" --candidate "codex/gpt-6.2-sol@xhigh"
    ```
 2. For each candidate slot in `session.candidates[]` (run all candidates in parallel):
-   - **Always claim occupancy once BEFORE launching** via `python3 -B "$RETRY" bind-candidate --repo "$REPO_ROOT" --thread "$THIS_THREAD_ID" --session-id "$SESSION_ID" --candidate-id "$CID" --status running` (strictly one-shot `pending -> running`; abort launching that slot if claiming fails so no two models ever share one worktree).
+   - **Always claim occupancy once BEFORE launching** via `python3 -B "$RETRY" bind-candidate --repo "$REPO_ROOT" --thread "$THIS_THREAD_ID" --session-id "$SESSION_ID" --candidate-id "$CID" --status running` (strictly one-shot `pending -> running`; also rejects legacy sessions with an empty `session.prompt`—if rejected, recreate the session with a non-empty request; abort launching that slot if claiming fails so no two models ever share one worktree).
    - **If `candidate.dispatchKind == "fork"` (`mode: "readonly"`)**:
      1. `t3_thread_transfer(action: "fork", threadId: <THIS_THREAD_ID>, sourcePoint: session.sourcePoint, title: "[Retry <session.id>] <alias>")`
      2. `t3_thread_configure(threadId: <FORK_THREAD_ID>, modelSelection: candidate.modelSelection)`

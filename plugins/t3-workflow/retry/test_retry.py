@@ -656,6 +656,8 @@ class RetryEngine(unittest.TestCase):
                          "line1-main\nline2\nline3\nline4\nline5-cand\n")
 
     def test_submodule_gitlink_adoption_fails_closed(self):
+        # C3: Even under diff.ignoreSubmodules = all, both pure gitlink bumps and mixed (gitlink + file) edits fail closed.
+        (self.home / ".gitconfig").write_text("[diff]\n\tignoreSubmodules = all\n", encoding="utf-8")
         sub_src = self.home / "sub-src"
         sub_src.mkdir()
         _git(sub_src, "init", "-q", "-b", "main")
@@ -670,24 +672,37 @@ class RetryEngine(unittest.TestCase):
         snap = self.store.create_snapshot(label="sub-base", source_point=dict(type="run", runId="r40"), prompt="Bump sub")
         sess = self.store.plan_session(
             snapshot_id=snap["id"], mode="worktree", role="HOST",
-            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+            candidates=[
+                dict(provider="codex", model="gpt-6.2-sol", effort="high"),
+                dict(provider="claudeAgent", model="claude-opus-5-5", effort="high"),
+            ],
         )
-        wt = Path(sess["candidates"][0]["worktreePath"])
-        _git(wt, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q", "sub")
-        (wt / "sub" / "lib.py").write_text("VER = 2\n", encoding="utf-8")
-        _git(wt / "sub", "add", "lib.py")
-        _git(wt / "sub", "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
-             "commit", "--no-gpg-sign", "-qm", "sub v2")
-        _git(wt, "add", "sub")
+        wt_pure = Path(sess["candidates"][0]["worktreePath"])
+        wt_mixed = Path(sess["candidates"][1]["worktreePath"])
+        for wt, ver in ((wt_pure, "VER = 2\n"), (wt_mixed, "VER = 3\n")):
+            _git(wt, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q", "sub")
+            (wt / "sub" / "lib.py").write_text(ver, encoding="utf-8")
+            _git(wt / "sub", "add", "lib.py")
+            _git(wt / "sub", "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+                 "commit", "--no-gpg-sign", "-qm", f"sub {ver.strip()}")
+            _git(wt, "add", "sub")
+        (wt_mixed / "app.py").write_text("def greet():\n    return 'mixed-edit'\n", encoding="utf-8")
         self.store.bind_candidate(sess["id"], "c1", status="completed")
+        self.store.bind_candidate(sess["id"], "c2", status="completed")
 
         sub_sha_before = _git(self.repo, "rev-parse", "HEAD:sub").stdout.strip()
+        app_before = (self.repo / "app.py").read_bytes()
         status_before = _git(self.repo, "status", "--porcelain").stdout
+        # Pure gitlink update rejected.
         with self.assertRaises(RuntimeError):
             self.store.resolve_session(sess["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        # Mixed gitlink + normal file update rejected without writing normal file.
+        with self.assertRaises(RuntimeError):
+            self.store.resolve_session(sess["id"], outcome="selected", winner_id="c2", adopt=True, cleanup=True)
         self.assertEqual(_git(self.repo, "rev-parse", "HEAD:sub").stdout.strip(), sub_sha_before)
+        self.assertEqual((self.repo / "app.py").read_bytes(), app_before)
         self.assertEqual(_git(self.repo, "status", "--porcelain").stdout, status_before)
-        self.assertTrue(wt.exists())
+        self.assertTrue(wt_pure.exists() and wt_mixed.exists())
 
     def test_one_shot_claim_failed_metrics_empty_prompt_tree_postcleanup_and_concurrent_adopt(self):
         import threading
@@ -742,25 +757,66 @@ class RetryEngine(unittest.TestCase):
         res_fail = self.store.resolve_session(sess_fail["id"], outcome="all_rejected")
         self.assertFalse(res_fail["metricsRecorded"])
 
-        # C9: Unmodified worktree produces NO -post ref on cleanup even when commit timestamp advances.
+        # C5: Legacy pre-upgrade session with empty prompt cannot be claimed for dispatch (stays pending).
+        sess_legacy = self.store.plan_session(
+            snapshot_id=blank["id"], mode="readonly", role="HOST", origin_prompt="temp",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        raw_state = self.store.load()
+        for item in raw_state["sessions"]:
+            if item["id"] == sess_legacy["id"]:
+                item["prompt"] = ""
+                item["originPrompt"] = ""
+        self.store._write(raw_state)
+        with self.assertRaises(ValueError):
+            self.store.bind_candidate(sess_legacy["id"], "c1", status="running")
+        reloaded = next(s for s in self.store.load()["sessions"] if s["id"] == sess_legacy["id"])
+        self.assertEqual(reloaded["candidates"][0]["status"], "pending")
+
+        # C9: Unmodified worktree produces NO -post ref on cleanup even when commit timestamp advances;
+        # legacy record missing resultIndexTreeSha STILL detects staged-only changes via index parent commit.
         snap_post = self.store.create_snapshot(label="post", source_point=dict(type="run", runId="r51"), prompt="Post check")
         sess_post = self.store.plan_session(
             snapshot_id=snap_post["id"], mode="worktree", role="HOST",
-            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+            candidates=[
+                dict(provider="codex", model="gpt-6.2-sol", effort="high"),
+                dict(provider="claudeAgent", model="claude-opus-5-5", effort="high"),
+            ],
         )
         wt_post = Path(sess_post["candidates"][0]["worktreePath"])
+        wt_staged = Path(sess_post["candidates"][1]["worktreePath"])
         (wt_post / "app.py").write_text("def greet():\n    return 'clean-merge'\n", encoding="utf-8")
+        (wt_staged / "app.py").write_text("def greet():\n    return 'worktree-same'\n", encoding="utf-8")
         self.store.bind_candidate(sess_post["id"], "c1", status="completed")
+        self.store.bind_candidate(sess_post["id"], "c2", status="completed")
         self.store.resolve_session(sess_post["id"], outcome="merged", winner_id="c1", adopt=False, cleanup=False)
+        # Strip resultTreeSha/resultIndexTreeSha from c2 to simulate a pre-upgrade persisted session.
+        raw_post = self.store.load()
+        for item in raw_post["sessions"]:
+            if item["id"] == sess_post["id"]:
+                item["candidates"][1].pop("resultTreeSha", None)
+                item["candidates"][1].pop("resultIndexTreeSha", None)
+        self.store._write(raw_post)
+        # Stage a new edit in wt_staged then restore the working file so ONLY the index changed.
+        (wt_staged / "app.py").write_text("def greet():\n    return 'staged-only-secret'\n", encoding="utf-8")
+        _git(wt_staged, "add", "app.py")
+        (wt_staged / "app.py").write_text("def greet():\n    return 'worktree-same'\n", encoding="utf-8")
+
         future_env = {**snap_mod._COMMIT_ENV, "GIT_AUTHOR_DATE": "2030-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2030-01-01T00:00:00Z"}
         with patch.dict(snap_mod._COMMIT_ENV, future_env):
             cleaned = self.store.cleanup_session_worktrees(sess_post["id"])
-        c1_clean = cleaned["session"]["candidates"][0]
+        c1_clean, c2_clean = cleaned["session"]["candidates"]
         self.assertFalse(c1_clean.get("postCleanupRef"))
         self.assertFalse(c1_clean.get("postCleanupSha"))
         self.assertNotEqual(
             _git(self.repo, "rev-parse", "--verify", f"{REF_PREFIX}{sess_post['id']}-c1-post", check=False).returncode,
             0,
+        )
+        # c2's staged-only change MUST be preserved in -post ref's index parent commit.
+        self.assertTrue(c2_clean.get("postCleanupRef") and c2_clean.get("postCleanupSha"))
+        self.assertEqual(
+            _git(self.repo, "show", f"{c2_clean['postCleanupRef']}^2:app.py").stdout,
+            "def greet():\n    return 'staged-only-secret'\n",
         )
 
         # C6: Concurrent adoption from two different thread stores on the same checkout serializes cleanly.

@@ -20,6 +20,7 @@ from .snapshots import (
     create_candidate_worktree,
     create_snapshot,
     delete_snapshot,
+    index_tree_sha_of,
     pin_snapshot_ref,
     remove_worktree,
     repo_paths,
@@ -425,8 +426,11 @@ class RetryStore:
                 if status not in VALID_CANDIDATE_TRANSITIONS:
                     raise ValueError(f"invalid candidate status: {status}")
                 cur = cand["status"]
-                if status == "running" and outcome:
-                    raise ValueError(f"cannot claim candidate after session resolved as {outcome}")
+                if status == "running":
+                    if outcome:
+                        raise ValueError(f"cannot claim candidate after session resolved as {outcome}")
+                    if not (session.get("prompt") or "").strip():
+                        raise ValueError("session has an empty prompt; recreate the retry session with a non-empty request")
                 if status not in VALID_CANDIDATE_TRANSITIONS[cur]:
                     raise ValueError(f"illegal candidate status transition: {cur} -> {status}")
                 if outcome and status != cur and not finishing_cancelled_runner:
@@ -483,8 +487,9 @@ class RetryStore:
             info = capture_tree_commit(wt, message=f"t3-retry result {session_id}/{cand['id']}")
             if post_cleanup and cand.get("resultSha"):
                 prev_tree = cand.get("resultTreeSha") or tree_sha_of(self.repo, cand["resultSha"])
-                prev_idx_tree = cand.get("resultIndexTreeSha", "")
-                changed = (info["treeSha"] != prev_tree) or (prev_idx_tree and info["indexTreeSha"] != prev_idx_tree)
+                prev_idx_tree = cand.get("resultIndexTreeSha") or index_tree_sha_of(self.repo, cand["resultSha"])
+                # Fail-safe: if previous index tree cannot be resolved, pin -post rather than dropping staged-only edits.
+                changed = (info["treeSha"] != prev_tree) or (not prev_idx_tree) or (info["indexTreeSha"] != prev_idx_tree)
                 if changed:
                     ref = pin_snapshot_ref(self.repo, f"{session_id}-{cand['id']}-post", info["snapshotSha"])
                     cand["postCleanupRef"] = ref
