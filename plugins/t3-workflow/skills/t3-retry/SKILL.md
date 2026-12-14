@@ -30,7 +30,8 @@ Resolve `PLUGIN_ROOT` two levels above the **real** directory containing this `S
    Save live `capabilities` and `recentRuns` to private temporary files outside the checkout, launch with `--t3-preview` (checking `preview_status` first; fall back to `open-external` or `--no-browser` if T3 Browser is unavailable), pass the JSON unchanged to `preview_open`, and remove temporary files afterward:
    ```bash
    python3 -B "$RETRY" open --t3-preview --repo "$REPO_ROOT" --thread "$THIS_THREAD_ID" \
-     --capabilities "$CAPS_JSON" --runs "$RUNS_JSON" --origin "$CUR_PROVIDER/$CUR_MODEL@$CUR_EFFORT"
+     --capabilities "$CAPS_JSON" --runs "$RUNS_JSON" \
+     --origin "$CUR_PROVIDER/$CUR_MODEL@$CUR_EFFORT" --origin-run-id "$ANCHOR_RUN_ID"
    ```
 
 ### 2. Plan & dispatch a batch retry
@@ -43,7 +44,7 @@ Resolve `PLUGIN_ROOT` two levels above the **real** directory containing this `S
      --candidate "claudeAgent/claude-opus-5-5@high" --candidate "codex/gpt-6.2-sol@xhigh"
    ```
 2. For each candidate slot in `session.candidates[]` (run all candidates in parallel):
-   - **Always register occupancy BEFORE launching** via `python3 -B "$RETRY" bind-candidate --repo "$REPO_ROOT" --thread "$THIS_THREAD_ID" --session-id "$SESSION_ID" --candidate-id "$CID" --status running` (so an in-flight cancel retains the worktree and blocks late launches).
+   - **Always claim occupancy once BEFORE launching** via `python3 -B "$RETRY" bind-candidate --repo "$REPO_ROOT" --thread "$THIS_THREAD_ID" --session-id "$SESSION_ID" --candidate-id "$CID" --status running` (strictly one-shot `pending -> running`; abort launching that slot if claiming fails so no two models ever share one worktree).
    - **If `candidate.dispatchKind == "fork"` (`mode: "readonly"`)**:
      1. `t3_thread_transfer(action: "fork", threadId: <THIS_THREAD_ID>, sourcePoint: session.sourcePoint, title: "[Retry <session.id>] <alias>")`
      2. `t3_thread_configure(threadId: <FORK_THREAD_ID>, modelSelection: candidate.modelSelection)`

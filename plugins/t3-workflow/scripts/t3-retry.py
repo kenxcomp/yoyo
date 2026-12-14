@@ -119,6 +119,7 @@ def parse_args():
     op.add_argument("--capabilities", required=True)
     op.add_argument("--runs", help="Optional JSON file of recentRuns from t3_thread_read")
     op.add_argument("--origin", help="provider/model[@effort]")
+    op.add_argument("--origin-run-id", default="", help="Verified runId matching --origin so effort is only applied to that run")
     op.add_argument("--idle", type=int, default=1800)
     browser = op.add_mutually_exclusive_group()
     browser.add_argument("--t3-preview", action="store_true")
@@ -143,7 +144,8 @@ def main():
             raise ValueError("idle timeout must be between 30 and 86400 seconds")
         payload = _load_json(args.payload)
         serve_panel(args.repo, args.thread, payload["capabilities"],
-                    runs=payload.get("runs"), origin=payload.get("origin"), idle=args.idle)
+                    runs=payload.get("runs"), origin=payload.get("origin"),
+                    origin_run_id=payload.get("originRunId", ""), idle=args.idle)
         return 0
     if args.command == "open":
         if not 30 <= args.idle <= 86400:
@@ -153,7 +155,7 @@ def main():
         runs = raw_runs.get("recentRuns", []) if isinstance(raw_runs, dict) else raw_runs
         origin = _parse_route(args.origin) if args.origin else None
         launch_panel(Path(__file__).resolve(), args.repo, args.thread, caps,
-                     runs=runs, origin=origin, idle=args.idle,
+                     runs=runs, origin=origin, origin_run_id=args.origin_run_id, idle=args.idle,
                      t3_preview=args.t3_preview, no_browser=args.no_browser)
         return 0
 
@@ -221,8 +223,9 @@ def main():
 
 
 if __name__ == "__main__":
+    import subprocess
     try:
         sys.exit(main())
-    except (ValueError, KeyError, RuntimeError, OSError) as exc:
+    except (ValueError, KeyError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
         print(f"t3-retry: {exc}", file=sys.stderr)
         sys.exit(2)

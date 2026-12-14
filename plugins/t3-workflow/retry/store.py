@@ -15,6 +15,7 @@ from observability.quality import contracts as quality_contracts
 from .snapshots import (
     adopt_worktree,
     candidate_diff,
+    capture_tree_commit,
     commit_exists,
     create_candidate_worktree,
     create_snapshot,
@@ -22,15 +23,17 @@ from .snapshots import (
     pin_snapshot_ref,
     remove_worktree,
     repo_paths,
+    tree_sha_of,
 )
 
 EFFORT_KEYS = {"codex": "reasoningEffort", "claudeAgent": "effort", "antigravity": "thought_level"}
 VALID_OUTCOMES = ("selected", "merged", "all_rejected", "cancelled")
 VALID_MODES = ("readonly", "worktree")
 TERMINAL_CANDIDATE_STATES = ("completed", "failed", "cancelled")
+# Claiming pending -> running is strictly one-shot so two dispatches can never share one candidate slot/worktree.
 VALID_CANDIDATE_TRANSITIONS = {
     "pending": {"pending", "running", "completed", "failed", "cancelled"},
-    "running": {"running", "completed", "failed", "cancelled"},
+    "running": {"completed", "failed", "cancelled"},
     "completed": {"completed"},
     "failed": {"failed"},
     "cancelled": {"cancelled"},
@@ -278,11 +281,24 @@ class RetryStore:
                     raise KeyError(f"unknown snapshot: {snapshot_id}")
                 if snap.get("repoRoot") and snap["repoRoot"] != str(self.repo):
                     raise ValueError(f"snapshot belongs to checkout {snap['repoRoot']}, not {self.repo}")
+                # Preserve the snapshot's recorded originPrompt by default; only accept form fallback when missing.
+                resolved_origin_prompt = (snap.get("prompt") or "").strip() or origin_prompt.strip()
             else:
                 sp = _normalize_source_point(source_point)
-                auto_orig_prompt = prompt.strip() if (replace_prompt and prompt.strip()) else origin_prompt.strip()
-                if eval_candidate:
-                    _require_replay_prompt(auto_orig_prompt)
+                resolved_origin_prompt = origin_prompt.strip()
+
+            if replace_prompt and prompt.strip():
+                resolved_origin_prompt = prompt.strip()
+                retry_instructions = ""
+            else:
+                retry_instructions = prompt.strip()
+            effective_prompt = _compose_prompt(resolved_origin_prompt, retry_instructions, replace_prompt=False)
+            if not effective_prompt:
+                raise ValueError("a non-empty original request (originPrompt) or retry instruction (prompt) is required")
+            if eval_candidate:
+                _require_replay_prompt(resolved_origin_prompt)
+
+            if not snapshot_id:
                 snap_id = _short_id("snap")
                 git_info = create_snapshot(self.repo, snap_id, message=f"t3-retry auto {snap_id}")
                 auto_snap_ref = git_info["gitRef"]
@@ -299,25 +315,11 @@ class RetryStore:
                     indexCommitSha=git_info["indexCommitSha"],
                     dirtyCount=git_info["dirtyCount"],
                     origin=origin_norm,
-                    prompt=auto_orig_prompt,
+                    prompt=resolved_origin_prompt,
                     note="",
                     evalCandidate=bool(eval_candidate),
                 )
                 data["snapshots"].insert(0, snap)
-
-            if snapshot_id:
-                # Preserve the snapshot's recorded originPrompt by default; only accept form fallback when missing.
-                resolved_origin_prompt = (snap.get("prompt") or "").strip() or origin_prompt.strip()
-            else:
-                resolved_origin_prompt = origin_prompt.strip()
-            if replace_prompt and prompt.strip():
-                resolved_origin_prompt = prompt.strip()
-                retry_instructions = ""
-            else:
-                retry_instructions = prompt.strip()
-            effective_prompt = _compose_prompt(resolved_origin_prompt, retry_instructions, replace_prompt=False)
-            if eval_candidate:
-                _require_replay_prompt(resolved_origin_prompt)
 
             session_id = _short_id("retry")
             session_ref = ""
@@ -423,6 +425,8 @@ class RetryStore:
                 if status not in VALID_CANDIDATE_TRANSITIONS:
                     raise ValueError(f"invalid candidate status: {status}")
                 cur = cand["status"]
+                if status == "running" and outcome:
+                    raise ValueError(f"cannot claim candidate after session resolved as {outcome}")
                 if status not in VALID_CANDIDATE_TRANSITIONS[cur]:
                     raise ValueError(f"illegal candidate status transition: {cur} -> {status}")
                 if outcome and status != cur and not finishing_cancelled_runner:
@@ -438,8 +442,12 @@ class RetryStore:
                 if summary is not None and summary[:2000] != cand.get("summary", ""):
                     raise ValueError(f"cannot modify candidate summary after session resolved as {outcome}")
             if thread_id is not None:
+                if cand.get("threadId") and thread_id != cand["threadId"]:
+                    raise ValueError(f"candidate {candidate_id} is already bound to thread {cand['threadId']}")
                 cand["threadId"] = thread_id
             if thread_link is not None:
+                if cand.get("threadLink") and thread_link != cand["threadLink"] and cand.get("threadId"):
+                    raise ValueError(f"candidate {candidate_id} threadLink cannot be overwritten once bound")
                 cand["threadLink"] = thread_link
             if elapsed_ms is not None:
                 cand["elapsedMs"] = int(elapsed_ms)
@@ -467,22 +475,26 @@ class RetryStore:
         return diffs
 
     def _snapshot_candidate_worktree(self, session_id, cand, *, post_cleanup=False):
-        """Best-effort snapshot of a candidate worktree; preserves resolution-time resultRef when post_cleanup=True."""
+        """Best-effort snapshot of a candidate worktree; deduplicates post-cleanup captures by tree SHA."""
         wt = cand.get("worktreePath")
         if not wt or not Path(wt).is_dir():
             return True
         try:
-            ref_id = f"{session_id}-{cand['id']}-post" if (post_cleanup and cand.get("resultSha")) else f"{session_id}-{cand['id']}"
-            info = create_snapshot(wt, ref_id, message=f"t3-retry result {session_id}/{cand['id']}")
+            info = capture_tree_commit(wt, message=f"t3-retry result {session_id}/{cand['id']}")
             if post_cleanup and cand.get("resultSha"):
-                if info["snapshotSha"] != cand["resultSha"]:
-                    cand["postCleanupRef"] = info["gitRef"]
+                prev_tree = cand.get("resultTreeSha") or tree_sha_of(self.repo, cand["resultSha"])
+                prev_idx_tree = cand.get("resultIndexTreeSha", "")
+                changed = (info["treeSha"] != prev_tree) or (prev_idx_tree and info["indexTreeSha"] != prev_idx_tree)
+                if changed:
+                    ref = pin_snapshot_ref(self.repo, f"{session_id}-{cand['id']}-post", info["snapshotSha"])
+                    cand["postCleanupRef"] = ref
                     cand["postCleanupSha"] = info["snapshotSha"]
-                else:
-                    delete_snapshot(self.repo, info["gitRef"])
             else:
-                cand["resultRef"] = info["gitRef"]
+                ref = pin_snapshot_ref(self.repo, f"{session_id}-{cand['id']}", info["snapshotSha"])
+                cand["resultRef"] = ref
                 cand["resultSha"] = info["snapshotSha"]
+                cand["resultTreeSha"] = info["treeSha"]
+                cand["resultIndexTreeSha"] = info["indexTreeSha"]
             cand.pop("snapshotError", None)
             return True
         except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
@@ -638,14 +650,23 @@ class RetryStore:
                 route["elapsed_ms"] = elapsed
             return route
 
+        outcome = session["outcome"]
+        if outcome != "cancelled":
+            comparable = [c for c in session["candidates"] if c.get("status") == "completed"]
+            if not comparable:
+                # No candidate produced a comparable output (e.g. all failed/cancelled); do not pollute win rates.
+                return False
+        else:
+            comparable = list(session["candidates"])
+
         event = dict(
             v=1,
             event_id=event_id,
             kind="comparison",
             source="retry_fork",
             role=session["role"],
-            outcome=session["outcome"],
-            candidates=[to_route(c) for c in session["candidates"]],
+            outcome=outcome,
+            candidates=[to_route(c) for c in comparable],
             attempt_round=session["attemptRound"],
             prior_turns=session["priorTurns"],
         )

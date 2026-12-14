@@ -1,4 +1,7 @@
 """Lightweight hidden-ref Git snapshots and isolated retry worktrees."""
+from contextlib import contextmanager
+import fcntl
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -8,6 +11,14 @@ import tempfile
 
 REF_PREFIX = "refs/t3-snapshots/"
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_COMMIT_ENV = {
+    "GIT_AUTHOR_NAME": "T3 Retry",
+    "GIT_AUTHOR_EMAIL": "t3-retry@local.invalid",
+    "GIT_COMMITTER_NAME": "T3 Retry",
+    "GIT_COMMITTER_EMAIL": "t3-retry@local.invalid",
+}
+_SAFE_DIFF_FLAGS = ("--no-ext-diff", "--no-color", "--no-textconv")
+_SAFE_PATCH_FLAGS = ("--binary", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", *_SAFE_DIFF_FLAGS)
 
 
 def _env(extra=None):
@@ -86,12 +97,47 @@ def pin_snapshot_ref(repo, ref_id, sha):
     return ref
 
 
-def capture_tree_commit(repo, message="t3-retry snapshot"):
-    """Capture working tree seeded from the real index (reusing stat cache & force-staged entries)."""
+def tree_sha_of(repo, sha):
     top, _ = repo_paths(repo)
-    head_sha = _git(top, "rev-parse", "HEAD").stdout.strip() if _has_head(top) else ""
-    status_lines = [line for line in _git(top, "status", "--porcelain").stdout.splitlines() if line]
-    idx_raw = _git(top, "rev-parse", "--git-path", "index").stdout.strip()
+    return _git(top, "--no-optional-locks", "rev-parse", f"{sha}^{{tree}}").stdout.strip()
+
+
+def _diff_patch(cwd, a, b):
+    """Generate a binary patch immune to user Git diff config (diff.noprefix, diff.external, color, textconv)."""
+    return _git_bytes(cwd, "--no-optional-locks", "diff", *_SAFE_PATCH_FLAGS, a, b).stdout
+
+
+def _trees_equal(cwd, a, b):
+    return _git_bytes(cwd, "--no-optional-locks", "diff", "--quiet", *_SAFE_DIFF_FLAGS, a, b, check=False).returncode == 0
+
+
+def _has_gitlink_change(cwd, a, b):
+    """Detect submodule (160000 gitlink) changes that index-less `git apply` would silently ignore."""
+    raw = _git(cwd, "--no-optional-locks", "diff", "--raw", "--no-renames", *_SAFE_DIFF_FLAGS, a, b).stdout
+    for line in raw.splitlines():
+        if line.startswith(":"):
+            parts = line[1:].split()
+            if len(parts) >= 2 and ("160000" in (parts[0], parts[1])):
+                return True
+    return False
+
+
+@contextmanager
+def _checkout_adopt_lock(common_dir, top):
+    lock_name = f"t3-retry-adopt-{hashlib.sha256(str(top).encode()).hexdigest()[:16]}.lock"
+    lock_path = Path(common_dir) / lock_name
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+b") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
+def capture_tree_commit(repo, message="t3-retry snapshot"):
+    """Capture working tree seeded from the real index without mutating or refreshing the real index."""
+    top, _ = repo_paths(repo)
+    head_sha = _git(top, "--no-optional-locks", "rev-parse", "HEAD").stdout.strip() if _has_head(top) else ""
+    status_lines = [line for line in _git(top, "--no-optional-locks", "status", "--porcelain").stdout.splitlines() if line]
+    idx_raw = _git(top, "--no-optional-locks", "rev-parse", "--git-path", "index").stdout.strip()
     real_idx = Path(idx_raw) if os.path.isabs(idx_raw) else (top / idx_raw)
 
     with tempfile.TemporaryDirectory(prefix="t3-snap-idx-") as tmp:
@@ -104,24 +150,18 @@ def capture_tree_commit(repo, message="t3-retry snapshot"):
         index_tree_sha = _git(top, "write-tree", extra_env=env).stdout.strip()
         _git(top, "add", "-A", extra_env=env)
         tree_sha = _git(top, "write-tree", extra_env=env).stdout.strip()
-    commit_env = {
-        "GIT_AUTHOR_NAME": "T3 Retry",
-        "GIT_AUTHOR_EMAIL": "t3-retry@local.invalid",
-        "GIT_COMMITTER_NAME": "T3 Retry",
-        "GIT_COMMITTER_EMAIL": "t3-retry@local.invalid",
-    }
     # Commit the staged index tree as a parent (like `git stash create`) so pinning
     # snapshotSha via a ref keeps both the working tree and staged index reachable across git gc.
     idx_args = ["commit-tree", index_tree_sha, "-m", f"{message} (index)"]
     if head_sha:
         idx_args.extend(["-p", head_sha])
-    index_commit_sha = _git(top, *idx_args, extra_env=commit_env).stdout.strip()
+    index_commit_sha = _git(top, *idx_args, extra_env=_COMMIT_ENV).stdout.strip()
 
     args = ["commit-tree", tree_sha, "-m", message]
     if head_sha:
         args.extend(["-p", head_sha])
     args.extend(["-p", index_commit_sha])
-    snap_sha = _git(top, *args, extra_env=commit_env).stdout.strip()
+    snap_sha = _git(top, *args, extra_env=_COMMIT_ENV).stdout.strip()
     return dict(
         repoRoot=str(top),
         headSha=head_sha,
@@ -172,9 +212,9 @@ def candidate_diff_bytes(wt_path, base_sha):
         return dict(exists=False, files=[], stat="", patchBytes=b"", changedCount=0)
     current = capture_tree_commit(wt, message="t3-retry candidate capture")
     snap_sha = current["snapshotSha"]
-    name_status = _git(wt, "diff", "--name-status", base_sha, snap_sha).stdout.splitlines()
-    stat_text = _git(wt, "diff", "--stat", base_sha, snap_sha).stdout.strip()
-    patch_bytes = _git_bytes(wt, "diff", "--binary", base_sha, snap_sha).stdout
+    name_status = _git(wt, "--no-optional-locks", "diff", "--name-status", *_SAFE_DIFF_FLAGS, base_sha, snap_sha).stdout.splitlines()
+    stat_text = _git(wt, "--no-optional-locks", "diff", "--stat", *_SAFE_DIFF_FLAGS, base_sha, snap_sha).stdout.strip()
+    patch_bytes = _diff_patch(wt, base_sha, snap_sha)
     files = []
     for line in name_status:
         parts = line.split("\t")
@@ -204,13 +244,13 @@ def _isolated_worktree_three_way_delta(top, live_sha, patch_bytes):
         wt = Path(tmp) / "merge"
         _git(top, "worktree", "add", "--detach", str(wt), live_sha)
         try:
-            proc = _git_bytes(wt, "apply", "--3way", "--whitespace=nowarn", "-",
+            proc = _git_bytes(wt, "apply", "--3way", "-p1", "--whitespace=nowarn", "-",
                               check=False, input_bytes=patch_bytes)
             if proc.returncode != 0:
                 err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
                 raise RuntimeError(err or "3-way merge conflict")
             merged = capture_tree_commit(wt, message="t3-retry 3way merged")
-            return _git_bytes(wt, "diff", "--binary", live_sha, merged["snapshotSha"]).stdout
+            return merged["treeSha"], _diff_patch(wt, live_sha, merged["snapshotSha"])
         finally:
             _git(top, "worktree", "remove", "--force", str(wt), check=False)
             _git(top, "worktree", "prune", check=False)
@@ -218,15 +258,15 @@ def _isolated_worktree_three_way_delta(top, live_sha, patch_bytes):
 
 def _two_commit_merge_tree(top, base_sha, live_sha, result_sha):
     """Git 2.38/2.39 fallback: anchor two synthetic commits to base_sha so 2-arg `merge-tree --write-tree` uses base_sha."""
-    live_tree = _git(top, "rev-parse", f"{live_sha}^{{tree}}").stdout.strip()
-    res_tree = _git(top, "rev-parse", f"{result_sha}^{{tree}}").stdout.strip()
-    c_live = _git(top, "commit-tree", live_tree, "-p", base_sha, "-m", "t3-retry live").stdout.strip()
-    c_res = _git(top, "commit-tree", res_tree, "-p", base_sha, "-m", "t3-retry result").stdout.strip()
+    live_tree = _git(top, "--no-optional-locks", "rev-parse", f"{live_sha}^{{tree}}").stdout.strip()
+    res_tree = _git(top, "--no-optional-locks", "rev-parse", f"{result_sha}^{{tree}}").stdout.strip()
+    c_live = _git(top, "commit-tree", live_tree, "-p", base_sha, "-m", "t3-retry live", extra_env=_COMMIT_ENV).stdout.strip()
+    c_res = _git(top, "commit-tree", res_tree, "-p", base_sha, "-m", "t3-retry result", extra_env=_COMMIT_ENV).stdout.strip()
     return _git_bytes(top, "merge-tree", "--write-tree", c_live, c_res, check=False)
 
 
 def _object_db_three_way_delta(top, base_sha, live_sha, result_sha, patch_bytes):
-    """Compute a base-anchored 3-way merge in Git's object DB (handles identical deletions/edits & duplicate blocks)."""
+    """Compute a base-anchored 3-way merge in Git's object DB; returns (merged_tree_sha, delta_patch_bytes)."""
     proc = _git_bytes(
         top, "merge-tree", "--write-tree", f"--merge-base={base_sha}", live_sha, result_sha,
         check=False,
@@ -247,70 +287,93 @@ def _object_db_three_way_delta(top, base_sha, live_sha, result_sha, patch_bytes)
     merged_tree = proc.stdout.decode("utf-8", errors="replace").splitlines()[0].strip()
     if not merged_tree:
         raise RuntimeError("git merge-tree returned empty tree")
-    return _git_bytes(top, "diff", "--binary", live_sha, merged_tree).stdout
+    return merged_tree, _diff_patch(top, live_sha, merged_tree)
 
 
 def adopt_worktree(repo, result_sha, base_sha, backup_id):
-    """Atomically apply a pinned result commit onto repo without touching the staging index."""
+    """Atomically apply a pinned result commit onto repo without touching the staging index (serialized per checkout)."""
     _check_id(backup_id, "backup_id")
-    top, _ = repo_paths(repo)
+    top, common = repo_paths(repo)
     if not commit_exists(top, result_sha):
         raise RuntimeError(f"pinned candidate commit {result_sha} is missing")
-    backup = create_snapshot(top, backup_id, message="t3-retry pre-adopt backup")
-    live_sha = backup["snapshotSha"]
 
-    stat_text = _git(top, "diff", "--stat", base_sha, result_sha).stdout.strip()
-    changed_files = [line for line in _git(top, "diff", "--name-status", base_sha, result_sha).stdout.splitlines() if line]
-    if not changed_files:
-        return dict(applied=True, empty=True, preAdoptRef=backup["gitRef"],
-                    preAdoptSha=live_sha, preAdoptIndexTreeSha=backup["indexTreeSha"],
-                    preAdoptIndexCommitSha=backup["indexCommitSha"], changedCount=0)
+    with _checkout_adopt_lock(common, top):
+        backup = create_snapshot(top, backup_id, message="t3-retry pre-adopt backup")
+        live_sha = backup["snapshotSha"]
 
-    patch_bytes = _git_bytes(top, "diff", "--binary", base_sha, result_sha).stdout
-    # Allow direct atomic `git apply` ONLY when every path touched by the candidate is byte- and mode-identical
-    # between base_sha and live_sha; otherwise always run base-anchored 3-way merge so hunks never shift into duplicate blocks.
-    touched_raw = _git_bytes(top, "diff", "--no-renames", "--name-only", "-z", base_sha, result_sha).stdout
-    touched_paths = [p.decode("utf-8", errors="surrogateescape") for p in touched_raw.split(b"\x00") if p]
-    diverged = bool(touched_paths) and bool(
-        _git_bytes(top, "diff", "--quiet", base_sha, live_sha, "--", *touched_paths, check=False).returncode
-    )
-    if not diverged:
-        direct_check = _git_bytes(top, "apply", "--check", "--whitespace=nowarn", "-",
-                                  check=False, input_bytes=patch_bytes)
-        if direct_check.returncode == 0:
-            to_apply = patch_bytes
-        else:
-            diverged = True
-    if diverged:
-        try:
-            to_apply = _object_db_three_way_delta(top, base_sha, live_sha, result_sha, patch_bytes)
-        except RuntimeError as exc:
-            raise RuntimeError(
-                f"failed to merge candidate cleanly (checkout and index untouched; backup at {backup['gitRef']}): {exc}"
-            ) from exc
-        if not to_apply.strip():
+        stat_text = _git(top, "--no-optional-locks", "diff", "--stat", *_SAFE_DIFF_FLAGS, base_sha, result_sha).stdout.strip()
+        changed_files = [
+            line for line in _git(top, "--no-optional-locks", "diff", "--name-status", *_SAFE_DIFF_FLAGS,
+                                  base_sha, result_sha).stdout.splitlines()
+            if line
+        ]
+        if not changed_files or _trees_equal(top, base_sha, result_sha):
             return dict(applied=True, empty=True, preAdoptRef=backup["gitRef"],
                         preAdoptSha=live_sha, preAdoptIndexTreeSha=backup["indexTreeSha"],
                         preAdoptIndexCommitSha=backup["indexCommitSha"], changedCount=0)
-        delta_check = _git_bytes(top, "apply", "--check", "--whitespace=nowarn", "-",
-                                 check=False, input_bytes=to_apply)
-        if delta_check.returncode != 0:
-            err = (delta_check.stderr or delta_check.stdout).decode("utf-8", errors="replace").strip()
+
+        if _has_gitlink_change(top, base_sha, result_sha):
             raise RuntimeError(
-                f"failed to verify merged delta cleanly (checkout and index untouched; backup at {backup['gitRef']}): {err}"
+                f"cannot adopt submodule (gitlink) pointer changes without mutating Git index "
+                f"(checkout and index untouched; backup at {backup['gitRef']})"
             )
 
-    _git_bytes(top, "apply", "--whitespace=nowarn", "-", input_bytes=to_apply)
-    return dict(
-        applied=True,
-        empty=False,
-        preAdoptRef=backup["gitRef"],
-        preAdoptSha=live_sha,
-        preAdoptIndexTreeSha=backup["indexTreeSha"],
-        preAdoptIndexCommitSha=backup["indexCommitSha"],
-        changedCount=len(changed_files),
-        stat=stat_text,
-    )
+        patch_bytes = _diff_patch(top, base_sha, result_sha)
+        # Allow direct atomic `git apply` ONLY when every path touched by the candidate is byte- and mode-identical
+        # between base_sha and live_sha; otherwise always run base-anchored 3-way merge so hunks never shift into duplicate blocks.
+        touched_raw = _git_bytes(top, "--no-optional-locks", "diff", "--no-renames", "--name-only", "-z",
+                                 *_SAFE_DIFF_FLAGS, base_sha, result_sha).stdout
+        touched_paths = [p.decode("utf-8", errors="surrogateescape") for p in touched_raw.split(b"\x00") if p]
+        diverged = bool(touched_paths) and bool(
+            _git_bytes(top, "--no-optional-locks", "diff", "--quiet", *_SAFE_DIFF_FLAGS,
+                       base_sha, live_sha, "--", *touched_paths, check=False).returncode
+        )
+        if not diverged:
+            if not patch_bytes.strip():
+                raise RuntimeError(f"diff generated empty patch for non-empty tree delta (backup at {backup['gitRef']})")
+            direct_check = _git_bytes(top, "apply", "--check", "-p1", "--whitespace=nowarn", "-",
+                                      check=False, input_bytes=patch_bytes)
+            if direct_check.returncode == 0:
+                to_apply = patch_bytes
+            else:
+                diverged = True
+        if diverged:
+            try:
+                merged_tree, to_apply = _object_db_three_way_delta(top, base_sha, live_sha, result_sha, patch_bytes)
+            except RuntimeError as exc:
+                raise RuntimeError(
+                    f"failed to merge candidate cleanly (checkout and index untouched; backup at {backup['gitRef']}): {exc}"
+                ) from exc
+            if _trees_equal(top, live_sha, merged_tree):
+                return dict(applied=True, empty=True, preAdoptRef=backup["gitRef"],
+                            preAdoptSha=live_sha, preAdoptIndexTreeSha=backup["indexTreeSha"],
+                            preAdoptIndexCommitSha=backup["indexCommitSha"], changedCount=0)
+            if _has_gitlink_change(top, live_sha, merged_tree):
+                raise RuntimeError(
+                    f"cannot adopt submodule (gitlink) pointer changes without mutating Git index "
+                    f"(checkout and index untouched; backup at {backup['gitRef']})"
+                )
+            if not to_apply.strip():
+                raise RuntimeError(f"merged delta patch was unexpectedly empty (backup at {backup['gitRef']})")
+            delta_check = _git_bytes(top, "apply", "--check", "-p1", "--whitespace=nowarn", "-",
+                                     check=False, input_bytes=to_apply)
+            if delta_check.returncode != 0:
+                err = (delta_check.stderr or delta_check.stdout).decode("utf-8", errors="replace").strip()
+                raise RuntimeError(
+                    f"failed to verify merged delta cleanly (checkout and index untouched; backup at {backup['gitRef']}): {err}"
+                )
+
+        _git_bytes(top, "apply", "-p1", "--whitespace=nowarn", "-", input_bytes=to_apply)
+        return dict(
+            applied=True,
+            empty=False,
+            preAdoptRef=backup["gitRef"],
+            preAdoptSha=live_sha,
+            preAdoptIndexTreeSha=backup["indexTreeSha"],
+            preAdoptIndexCommitSha=backup["indexCommitSha"],
+            changedCount=len(changed_files),
+            stat=stat_text,
+        )
 
 
 def remove_worktree(repo, wt_path):

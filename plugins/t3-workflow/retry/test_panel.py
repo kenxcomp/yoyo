@@ -230,6 +230,78 @@ class RetryPanelTests(unittest.TestCase):
         exported = run("export-eval", "--repo", str(self.repo), "--thread", "t-cli", "--session-id", sess["id"])
         self.assertEqual(exported["winnerId"], "c1")
 
+    def test_origin_run_id_scoping_timeout_504_and_open_cli_wiring(self):
+        # C11: origin_run_id applies effort ONLY to the matching runId, leaving older runs' effort unknown.
+        self.app.runs = [
+            {"runId": "run:1", "ordinal": 1, "status": "completed",
+             "providerInstanceId": "antigravity", "executedModel": "gemini-4-neon"},
+            {"runId": "run:2", "ordinal": 2, "status": "completed",
+             "providerInstanceId": "antigravity", "executedModel": "gemini-4-neon"},
+        ]
+        self.app.origin = dict(provider="antigravity", model="gemini-4-neon", effort="high", effortKey="thought_level")
+        self.app.origin_run_id = "run:2"
+
+        _, snap_old = self._req("/api/action", {
+            "action": "snapshot", "label": "old-run",
+            "sourcePoint": {"type": "run", "runId": "run:1"},
+        })
+        self.assertEqual(snap_old["created"]["origin"]["effort"], "")
+
+        _, snap_cur = self._req("/api/action", {
+            "action": "snapshot", "label": "cur-run",
+            "sourcePoint": {"type": "run", "runId": "run:2"},
+        })
+        self.assertEqual(snap_cur["created"]["origin"]["effort"], "high")
+
+        # C10: subprocess.TimeoutExpired during an action returns HTTP 504 JSON cleanly.
+        with patch.object(self.store, "create_snapshot", side_effect=subprocess.TimeoutExpired(cmd=["git"], timeout=30)):
+            with self.assertRaises(HTTPError) as ctx:
+                self._req("/api/action", {
+                    "action": "snapshot", "label": "slow",
+                    "sourcePoint": {"type": "run", "runId": "run:2"},
+                })
+            self.assertEqual(ctx.exception.code, 504)
+            body = json.loads(ctx.exception.read().decode("utf-8"))
+            self.assertIn("timed out", body["error"].lower())
+            ctx.exception.close()
+
+        # C11: CLI `open --origin-run-id` forwards originRunId into launch_panel -> serve payload.
+        from contextlib import redirect_stdout
+        import io
+        from retry import panel as panel_mod
+        captured = {}
+        class FakeStdin:
+            def write(self, data):
+                captured["raw"] = captured.get("raw", "") + data
+            def close(self):
+                pass
+        class FakeStdout:
+            def readline(self):
+                return f"http://127.0.0.1:45678/#{'a' * 43}\n"
+            def close(self):
+                pass
+        class FakeProc:
+            stdin = FakeStdin()
+            stdout = FakeStdout()
+            def terminate(self):
+                pass
+        out_buf = io.StringIO()
+        with patch.object(panel_mod.subprocess, "Popen", return_value=FakeProc()), redirect_stdout(out_buf):
+            panel_mod.launch_panel(
+                ROOT / "scripts/t3-retry.py", self.repo, "t-open", CAPS,
+                runs=self.app.runs, origin=self.app.origin, origin_run_id="run:2", no_browser=True,
+            )
+        self.assertTrue(out_buf.getvalue().strip().startswith("http://127.0.0.1:45678/#"))
+        payload = json.loads(captured["raw"])
+        self.assertEqual(payload["originRunId"], "run:2")
+
+        help_proc = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts/t3-retry.py"), "open", "--help"],
+            text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(help_proc.returncode, 0)
+        self.assertIn("--origin-run-id", help_proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

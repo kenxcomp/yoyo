@@ -253,6 +253,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {"error": str(exc)})
         except RuntimeError as exc:
             return self.reply(409, {"error": str(exc)})
+        except subprocess.TimeoutExpired as exc:
+            return self.reply(504, {"error": f"Git operation timed out: {exc}"})
         except OSError as exc:
             return self.reply(500, {"error": str(exc)})
 
@@ -274,17 +276,17 @@ def server_for(app):
     return server
 
 
-def serve_panel(repo, thread_id, caps, *, runs=None, origin=None, idle=1800):
+def serve_panel(repo, thread_id, caps, *, runs=None, origin=None, origin_run_id="", idle=1800):
     models = catalog(caps)
     store = RetryStore(repo, thread_id)
-    app = RetryPanelApp(store, models, runs=runs, origin=origin)
+    app = RetryPanelApp(store, models, runs=runs, origin=origin, origin_run_id=origin_run_id)
     with server_for(app) as server:
         print(f"http://{server.host}/#{server.token}", flush=True)
         while time.monotonic() - server.last_active < idle:
             server.handle_request()
 
 
-def launch_panel(script_path, repo, thread_id, caps, *, runs=None, origin=None, idle=1800,
+def launch_panel(script_path, repo, thread_id, caps, *, runs=None, origin=None, origin_run_id="", idle=1800,
                  t3_preview=False, no_browser=False):
     catalog(caps)
     cmd = [sys.executable, "-B", str(script_path), "serve",
@@ -292,7 +294,7 @@ def launch_panel(script_path, repo, thread_id, caps, *, runs=None, origin=None, 
     proc = subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
     try:
-        json.dump(dict(capabilities=caps, runs=runs or [], origin=origin), proc.stdin)
+        json.dump(dict(capabilities=caps, runs=runs or [], origin=origin, originRunId=origin_run_id or ""), proc.stdin)
         proc.stdin.close()
         line = proc.stdout.readline().strip()
         if not line.startswith("http://127.0.0.1:"):
