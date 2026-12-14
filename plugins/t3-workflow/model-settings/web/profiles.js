@@ -221,7 +221,7 @@ export function personalAssignments(personal) {
 }
 
 function personalPanel(state, scope, roles, current, text, submit, copy) {
-  const data = scope === 'global' ? state.personal?.global : (state.personal?.project || state.personal?.global);
+  const data = state.personal?.[scope] || (scope === 'global' ? state.personal?.global : state.personal?.project);
   const box = details(text.personalTitle, !!view.personalOpen, open => view.personalOpen = open);
   if (!data || !data.totalComparisons) {
     box.append(hint(text.personalEmpty));
@@ -241,14 +241,21 @@ function personalPanel(state, scope, roles, current, text, submit, copy) {
       : text.personalCollecting(entry.samples, entry.minSamples);
     card.append(element('strong', '', `${labels[entry.role] || entry.role} · ${badge}`));
     const before = format(current(entry.role));
-    card.append(hint(text.change + ' · ' + before + ' → ' + (entry.selection ? format(entry.selection) : text.unchanged)));
+    const fallbackNote = entry.selection && entry.selectionEffortSource === 'default_fallback'
+      ? ` · ${text.personalDefaultEffort}`
+      : '';
+    card.append(hint(text.change + ' · ' + before + ' → ' + (entry.selection ? format(entry.selection) : text.unchanged) + fallbackNote));
     for (const item of entry.candidates.slice(0, 4)) {
-      const line = [route(item), item.effort, text.personalStats(item.wins, item.participations, item.winRate, item.rescues, item.abandoned)]
+      const effortLabel = item.effort || text.personalUnknownEffort;
+      const line = [route(item), effortLabel, text.personalStats(item.wins, item.participations, item.winRate, item.rescues, item.abandoned)]
         .filter(Boolean).join(' · ');
       card.append(element('div', 'ranking' + (item.supported ? '' : ' ineligible'), line));
     }
     if (entry.selection && !advisory(entry.role)) {
-      card.append(button(text.copyRole, () => copy({[entry.role]: entry.selection})));
+      card.append(row(
+        button(text.personalApplyRole, () => submit({action: 'personal', scope, roles: {[entry.role]: entry.selection}})),
+        button(text.copyRole, () => copy({[entry.role]: entry.selection})),
+      ));
     }
     box.append(card);
   }

@@ -84,7 +84,10 @@ export function profileCopy(locale) {
       `${total} comparisons in 90d (${retry} retries · ${ui} UI picks)`
     ),
     personalApply:p('一键应用已达标角色到此范围', 'Apply ready personal picks to scope'),
+    personalApplyRole:p('应用此角色到此范围', 'Apply role to scope'),
     personalCopy:p('复制到自定义草稿', 'Copy personal picks to draft'),
+    personalUnknownEffort:p('未记录强度', 'unknown effort'),
+    personalDefaultEffort:p('基于未记录强度胜绩，套用目录默认强度', 'from unknown-effort wins, uses catalogue default effort'),
     personalCollecting:(n, min) => p(`样本收集中 (${n}/${min})`, `Collecting (${n}/${min})`),
     personalReady:(n) => p(`已达标 (${n} 样本)`, `Ready (${n} samples)`),
     personalFlows:p('常见换模救场流向', 'Top model replacement flows'),

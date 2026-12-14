@@ -240,6 +240,130 @@ class PersonalFeedback(unittest.TestCase):
             ui_models = {(selected[r]["provider"], selected[r]["model"]) for r in ("UI_A", "UI_B")}
             self.assertEqual(len(ui_models), 2)
 
+    def test_pr1_cr_regressions_global_profile_dual_slot_rollback_batches_and_single_scan(self):
+        import argparse
+        import batches
+        import profiles
+        from observability import comparisons as comp_mod
+
+        settings = Settings(self.repo, thread="th-1", task="tk-1", scope="thread", models=catalog(CAPS))
+        pkey = settings.keys["project"]
+        neon = dict(provider="antigravity", model="gemini-4-neon", effort="high", effortKey="thought_level")
+        opus = dict(provider="claudeAgent", model="claude-opus-5-5", effort="high", effortKey="effort")
+        sol = dict(provider="codex", model="gpt-6.2-sol", effort="xhigh", effortKey="reasoningEffort")
+
+        # Seed 2 winning UI models (Opus 2 wins, Neon 1 win -> UI_A=Opus, UI_B=Neon) and HOST=Sol (3 wins).
+        for i in range(3):
+            self.assertTrue(record_quality(
+                project=pkey, coordinator="c", task=f"dual-ui-{i}",
+                event=dict(
+                    v=1, event_id=f"dual-ui-{i}", kind="comparison", source="ui_gate",
+                    role="UI", problem="ui", reason="exploratory_ab",
+                    candidates=[
+                        dict(provider="claudeAgent", model="claude-opus-5-5", effort="high"),
+                        dict(provider="antigravity", model="gemini-4-neon", effort="high"),
+                    ],
+                    winner=(dict(provider="claudeAgent", model="claude-opus-5-5", effort="high") if i < 2
+                            else dict(provider="antigravity", model="gemini-4-neon", effort="high")),
+                    outcome="selected",
+                ),
+            ))
+            self.assertTrue(record_quality(
+                project=pkey, coordinator="c", task=f"host-win-{i}",
+                event=dict(
+                    v=1, event_id=f"host-win-{i}", kind="comparison", source="retry_fork",
+                    role="HOST", problem="debugging", reason="buggy_code",
+                    candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="xhigh")],
+                    winner=dict(provider="codex", model="gpt-6.2-sol", effort="xhigh"),
+                    outcome="selected",
+                ),
+            ))
+
+        # 1) C1: global-scope followed profile tracking UI_A (v1=Neon, live v2=Sol) while global UI_B=Opus.
+        # Applying global personal UI_A=Opus MUST prune global profile before checking -> blocked!
+        data = settings.load()
+        data["global"]["UI_A"] = neon
+        data["global"]["UI_B"] = opus
+        data["profiles"] = {
+            "global": dict(
+                mode="best", problem="ui", follow=True,
+                roles=["UI_A"], tracking=["UI_A"],
+                history={"UI_A": "v1"},
+                routes={"UI_A": profiles.routes(neon, settings.models)},
+            )
+        }
+        settings.path.parent.mkdir(parents=True, exist_ok=True)
+        settings.write(data)
+        fake_glob_v2 = dict(status="ok", version="v2", problem="ui", roles={"UI_A": {"best": {"selection": sol}}})
+        with patch.object(profiles, "ranking", return_value=fake_glob_v2):
+            st = settings.state()
+            with self.assertRaises(SettingsError):
+                settings.change(dict(action="personal", scope="global", revision=st["revision"],
+                                     roles={"UI_A": opus}))
+
+        # 2) C1 intermediate layer + C2 dual-slot + active thread/task scopes:
+        # global sets UI_A=Sol, project pins UI_B=Opus, thread overrides UI_B=Neon -> global apply UI_A=Opus MUST still
+        # detect the intermediate project collision (Opus/Opus) while keeping safe UI_B=Neon + HOST!
+        data = settings.load()
+        data["profiles"] = {}
+        data["global"] = {"UI_A": sol}
+        data["projects"][pkey] = {"UI_B": opus}
+        data["threads"][settings.keys["thread"]] = {"UI_B": neon}
+        settings.write(data)
+        st = settings.state()
+        for sc in ("global", "project", "thread", "task"):
+            self.assertIn(sc, st["personal"])
+            ready = {r: e["selection"] for r, e in st["personal"][sc]["roles"].items()
+                     if e["status"] == "ready" and e["selection"]}
+            self.assertIn("HOST", ready)
+            if sc == "global":
+                self.assertIsNone(st["personal"]["global"]["roles"]["UI_A"]["selection"])
+                self.assertTrue(st["personal"]["global"]["roles"]["UI_A"].get("diversityBlocked"))
+                self.assertIsNotNone(st["personal"]["global"]["roles"]["UI_B"]["selection"])
+            saved_sc = settings.change(dict(action="personal", scope=sc, revision=st["revision"], roles=ready))
+            st = saved_sc
+
+        # 3) C1 batches.py UI dispatch guard refuses identical UI_A/UI_B even after manual custom override.
+        data = settings.load()
+        data["global"] = {"UI_A": opus, "UI_B": opus}
+        data["projects"][pkey] = {}
+        data["threads"][settings.keys["thread"]] = {}
+        data["tasks"][settings.keys["task"]] = {}
+        settings.write(data)
+        args = argparse.Namespace(args=[], script="", capabilities="", complex=False)
+        with self.assertRaises(ValueError):
+            batches.targets_for(args, settings, {}, ["UI_A", "UI_B"], CAPS)
+
+        # 4) C4: unrelated delisted model in RED must NOT block Scope Undo after applying personal HOST.
+        data = settings.load()
+        delisted_red = dict(provider="legacy", model="retired-model-1", effort="high", effortKey="effort")
+        data["projects"][pkey] = {"RED": delisted_red, "HOST": neon}
+        settings.write(data)
+        st_undo = settings.state()
+        applied = settings.change(dict(action="personal", scope="project", revision=st_undo["revision"],
+                                       roles={"HOST": sol}))
+        self.assertEqual(applied["layers"]["project"]["HOST"]["model"], "gpt-6.2-sol")
+        rolled = settings.change(dict(action="rollback", scope="project", revision=applied["revision"]))
+        self.assertEqual(rolled["layers"]["project"]["HOST"]["model"], "gemini-4-neon")
+        self.assertEqual(rolled["layers"]["project"]["RED"], delisted_red)
+
+        # 5) C6: ordinary save does NOT read observation store; state() visits each observation folder at most once.
+        from observability import insights as ins_mod
+        seen_folders = []
+        orig_folders = ins_mod.folders
+        def spy_folders(project, health):
+            for f in orig_folders(project, health):
+                seen_folders.append(f)
+                yield f
+        with patch.object(ins_mod, "folders", side_effect=spy_folders):
+            st_fresh = settings.state()
+            self.assertEqual(len(seen_folders), len(set(seen_folders)))
+            seen_folders.clear()
+            # Ordinary save must NOT trigger any observation folder scan.
+            settings.change(dict(action="save", scope="project", revision=st_fresh["revision"],
+                                 roles={"HOST": neon}))
+            self.assertEqual(seen_folders, [])
+
 
 if __name__ == "__main__":
     unittest.main()

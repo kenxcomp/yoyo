@@ -203,17 +203,32 @@ def _setting_entry(spec, effort):
     return dict(provider=spec["provider"], model=spec["model"], effort=chosen, effortKey=key if chosen else "")
 
 
-def personal_calibration(project, models, *, days=90, min_samples=3, now=None):
-    """Build local personal comparison rankings matched against the live catalog."""
-    from .insights import DAY, cohorts
+def _folder_has_comparison(folder):
+    """Fast O_NOFOLLOW pre-check so non-comparison tasks skip full JSON parsing and schema validation."""
+    import os
+    import stat as stat_mod
+    for path in folder.iterdir():
+        if path.suffix != ".json":
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            info = os.fstat(fd)
+            if not stat_mod.S_ISREG(info.st_mode) or info.st_size > 1_048_576:
+                continue
+            raw = os.read(fd, info.st_size or 4096)
+            if b'"comparison"' in raw:
+                return True
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+    return False
 
-    now = time.time_ns() // 1_000_000 if now is None else now
-    since = now - days * DAY
-    health = Counter()
-    comp = ComparisonReport()
-    for _, rows, _, _ in cohorts(project, since, now, health):
-        comp.add(rows)
 
+def _build_calibration(comp, project, models, *, days=90, min_samples=3):
     resolver = {(digest(pid), digest(mid)): (pid, mid) for (pid, mid) in (models or {})}
     raw = comp.result(resolver=resolver)
 
@@ -287,9 +302,12 @@ def personal_calibration(project, models, *, days=90, min_samples=3, now=None):
             cands.append(dict(
                 provider=pid,
                 model=mid,
-                effort=_effective_effort(spec, effort) if spec else effort,
+                # Keep observed effort distinct ("" when unknown) so unknown-effort wins are never mislabeled as default effort.
+                effort=effort,
+                effectiveEffort=_effective_effort(spec, effort) if spec else effort,
                 effortKey=(spec.get("effortKey", "") if spec else ""),
                 observedEffort=effort,
+                effortSource="observed" if effort else "default_fallback",
                 participations=part,
                 wins=wins,
                 winRate=round(100.0 * wins / part, 1) if part else 0.0,
@@ -311,20 +329,23 @@ def personal_calibration(project, models, *, days=90, min_samples=3, now=None):
         # Only candidates with actual positive participation and wins may become actionable recommendations.
         usable = [c for c in cands if c["supported"] and c["participations"] > 0 and c["wins"] > 0]
         selection = None
+        selection_effort_source = None
         if status == "ready" and usable:
             if role in ASSIGNABLE_GROUPS:
                 limit = ASSIGNABLE_GROUPS[role]
-                chosen, seen = [], set()
+                chosen, seen, sources = [], set(), []
                 for c in usable:
                     pair = (c["provider"], c["model"])
                     if pair in seen:
                         continue
                     seen.add(pair)
                     chosen.append(_setting_entry(models[pair], c["observedEffort"]))
+                    sources.append(c["effortSource"])
                     if len(chosen) == limit:
                         break
                 if (role == "DESIGNERS" and len(chosen) == 3) or (role != "DESIGNERS" and chosen):
                     selection = chosen
+                    selection_effort_source = "default_fallback" if "default_fallback" in sources else "observed"
             elif role == "UI_B":
                 # Require a distinct runner-up model relative to UI_A; NEVER collapse UI_B onto UI_A's model.
                 ui_a_sel = roles_out.get("UI_A", {}).get("selection")
@@ -333,9 +354,11 @@ def personal_calibration(project, models, *, days=90, min_samples=3, now=None):
                               None)
                 if runner is not None:
                     selection = _setting_entry(models[(runner["provider"], runner["model"])], runner["observedEffort"])
+                    selection_effort_source = runner["effortSource"]
             else:
                 top = usable[0]
                 selection = _setting_entry(models[(top["provider"], top["model"])], top["observedEffort"])
+                selection_effort_source = top["effortSource"]
         roles_out[role] = dict(
             role=role,
             samples=samples,
@@ -344,6 +367,7 @@ def personal_calibration(project, models, *, days=90, min_samples=3, now=None):
             candidates=cands[:8],
             transitions=role_trans[role][:5],
             selection=selection,
+            selectionEffortSource=selection_effort_source,
         )
 
     return dict(
@@ -359,3 +383,66 @@ def personal_calibration(project, models, *, days=90, min_samples=3, now=None):
         roles=roles_out,
         transitions=raw["transitions"]["groups"][:10],
     )
+
+
+def personal_calibrations(project, models, *, days=90, min_samples=3, now=None):
+    """Single-pass scan producing (project_calibration, global_calibration) reading each scope folder at most once."""
+    from .insights import DAY, folders
+    from .store import read_existing
+
+    now = time.time_ns() // 1_000_000 if now is None else now
+    since = now - days * DAY
+    health = Counter()
+    target_digest = digest(project) if project is not None else None
+    proj_comp = ComparisonReport() if project is not None else None
+    glob_comp = ComparisonReport()
+
+    for folder in folders(None, health):
+        if not _folder_has_comparison(folder):
+            continue
+        try:
+            rows, _status = read_existing(folder)
+        except OSError:
+            continue
+        rows = [r for r in rows if r["timestamp_ms"] <= now]
+        if not rows:
+            continue
+        start = min((r["timestamp_ms"] for r in rows if r["kind"] == "start"), default=None)
+        anchor = start if start is not None else min(r["timestamp_ms"] for r in rows)
+        if anchor < since:
+            continue
+        glob_comp.add(rows)
+        if proj_comp is not None and folder.parents[1].name == target_digest:
+            proj_comp.add(rows)
+
+    proj_cal = (_build_calibration(proj_comp, project, models, days=days, min_samples=min_samples)
+                if proj_comp is not None else None)
+    glob_cal = _build_calibration(glob_comp, None, models, days=days, min_samples=min_samples)
+    return proj_cal, glob_cal
+
+
+def personal_calibration(project, models, *, days=90, min_samples=3, now=None):
+    """Build local personal comparison rankings matched against the live catalog."""
+    from .insights import DAY, folders
+    from .store import read_existing
+
+    now = time.time_ns() // 1_000_000 if now is None else now
+    since = now - days * DAY
+    health = Counter()
+    comp = ComparisonReport()
+    for folder in folders(project, health):
+        if not _folder_has_comparison(folder):
+            continue
+        try:
+            rows, _status = read_existing(folder)
+        except OSError:
+            continue
+        rows = [r for r in rows if r["timestamp_ms"] <= now]
+        if not rows:
+            continue
+        start = min((r["timestamp_ms"] for r in rows if r["kind"] == "start"), default=None)
+        anchor = start if start is not None else min(r["timestamp_ms"] for r in rows)
+        if anchor < since:
+            continue
+        comp.add(rows)
+    return _build_calibration(comp, project, models, days=days, min_samples=min_samples)

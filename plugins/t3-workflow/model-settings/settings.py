@@ -264,13 +264,15 @@ class Settings:
             result.update(layers[level])
         return normalize(result)
 
-    def state(self, data=None):
+    def state(self, data=None, *, include_personal=True, refresh_personal=True):
         if data is None:
             data = self.load()
         import profiles
         base = legacy(self.repo)
         layers = self.layers(data)
-        metadata = profiles.panel_state(self, data, layers)
+        metadata = profiles.panel_state(self, data, layers,
+                                        include_personal=include_personal,
+                                        refresh_personal=refresh_personal)
         return dict(revision=digest([data, base]), project=str(self.repo), thread=self.thread,
                     task=self.task, scope=self.scope, models=list(self.models.values()),
                     layers=layers, base=base, presets=data["presets"], **metadata)
@@ -310,9 +312,9 @@ class Settings:
                     data["presets"].pop(name, None)
             else:
                 raise SettingsError("未知操作。", "Unknown action.")
-            result = self.state(data)
             self.write(data)
-            return result
+        # Recompute response state outside the settings write lock without rescanning observation logs.
+        return self.state(data, refresh_personal=False)
 
     @contextmanager
     def locked(self):

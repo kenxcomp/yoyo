@@ -113,6 +113,9 @@ test('personalAssignments includes only ready assignable roles', () => {
     const text = profileCopy(locale);
     assert.equal(/\p{Script=Han}/u.test(text.personalTitle), locale === 'zh-CN');
     assert.equal(/\p{Script=Han}/u.test(text.personalApply), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.personalApplyRole), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.personalUnknownEffort), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.personalDefaultEffort), locale === 'zh-CN');
   }
 });
 

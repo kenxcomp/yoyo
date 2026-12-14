@@ -169,17 +169,23 @@ def freeze_updates(settings, data, info):
             profiles[scope]["routes"][role] = routes(value, settings.models)
 
 
+def _scope_profile_key(settings, scope):
+    return "global" if scope == "global" else settings.keys.get(scope)
+
+
 def _ui_pair_collides(settings, data, scope, incoming=None):
-    """Verify UI_A != UI_B at both target scope and full active dispatch stack after live profile resolution."""
+    """Verify UI_A != UI_B at target scope and EVERY downstream dispatch layer after live profile resolution."""
     proposed_data = copy.deepcopy(data)
     if incoming:
-        scope_key = settings.keys.get(scope)
+        scope_key = _scope_profile_key(settings, scope)
         if scope_key and scope_key in proposed_data.get("profiles", {}):
             prof = proposed_data["profiles"][scope_key]
             kept = [r for r in prof.get("roles", []) if r not in incoming]
             if kept:
+                kept_tracking = [r for r in prof.get("tracking", []) if r not in incoming]
                 prof["roles"] = kept
-                prof["tracking"] = [r for r in prof.get("tracking", []) if r not in incoming]
+                prof["tracking"] = kept_tracking
+                prof["follow"] = bool(prof.get("follow") and kept_tracking)
                 prof["history"] = {r: v for r, v in prof.get("history", {}).items() if r not in incoming}
                 prof["routes"] = {r: v for r, v in prof.get("routes", {}).items() if r not in incoming}
             else:
@@ -190,13 +196,12 @@ def _ui_pair_collides(settings, data, scope, incoming=None):
     if settings.models is not None:
         resolve(settings, proposed_data, resolved_layers, wanted={"UI_A", "UI_B"}, display=True)
     merged = dict(DEFAULTS)
-    scope_pair = None
-    for level in SCOPES:
+    start_idx = SCOPES.index(scope)
+    for idx, level in enumerate(SCOPES):
         merged.update(resolved_layers[level])
-        if level == scope:
-            scope_pair = (merged.get("UI_A"), merged.get("UI_B"))
-    full_pair = (merged.get("UI_A"), merged.get("UI_B"))
-    return _same_pair(*scope_pair) or _same_pair(*full_pair)
+        if idx >= start_idx and _same_pair(merged.get("UI_A"), merged.get("UI_B")):
+            return True
+    return False
 
 
 def _same_pair(a, b):
@@ -206,46 +211,71 @@ def _same_pair(a, b):
 def _guard_ui_diversity(cal, settings, data, scope):
     if not cal or "roles" not in cal:
         return cal
-    ui_a = cal["roles"].get("UI_A")
-    ui_b = cal["roles"].get("UI_B")
+    guarded = copy.deepcopy(cal)
+    ui_a = guarded["roles"].get("UI_A")
+    ui_b = guarded["roles"].get("UI_B")
     if not ui_a or not ui_b:
-        return cal
+        return guarded
     incoming = {}
     if ui_a.get("status") == "ready" and ui_a.get("selection"):
         incoming["UI_A"] = ui_a["selection"]
     if ui_b.get("status") == "ready" and ui_b.get("selection"):
         incoming["UI_B"] = ui_b["selection"]
     if not incoming:
-        return cal
+        return guarded
     if _ui_pair_collides(settings, data, scope, incoming):
-        # Preserve existing diverse UI pair when evidence only supports one winning model that collides with the other slot.
-        if "UI_A" in incoming and "UI_B" not in incoming:
+        if "UI_A" in incoming and "UI_B" in incoming:
+            a_ok = not _ui_pair_collides(settings, data, scope, {"UI_A": incoming["UI_A"]})
+            b_ok = not _ui_pair_collides(settings, data, scope, {"UI_B": incoming["UI_B"]})
+            if a_ok:
+                ui_b["selection"] = None
+                ui_b["diversityBlocked"] = True
+            elif b_ok:
+                ui_a["selection"] = None
+                ui_a["diversityBlocked"] = True
+            else:
+                ui_a["selection"] = None
+                ui_a["diversityBlocked"] = True
+                ui_b["selection"] = None
+                ui_b["diversityBlocked"] = True
+        elif "UI_A" in incoming:
             ui_a["selection"] = None
             ui_a["diversityBlocked"] = True
-        elif "UI_B" in incoming and "UI_A" not in incoming:
+        elif "UI_B" in incoming:
             ui_b["selection"] = None
             ui_b["diversityBlocked"] = True
-    return cal
+    return guarded
 
 
-def personal(settings, data, models):
-    """Best-effort personal comparison rankings matched to the live catalog."""
+def personal(settings, data, models, *, refresh=True):
+    """Best-effort personal comparison rankings matched to the live catalog (single-pass + cached on settings)."""
     if not (ROOT / "observability/comparisons.py").is_file():
         return None
     try:
-        from observability.comparisons import personal_calibration
         project_key = settings.keys.get("project") or None
-        proj = (_guard_ui_diversity(personal_calibration(project_key, models, days=90, min_samples=3),
-                                    settings, data, "project")
-                if project_key else None)
-        glob = _guard_ui_diversity(personal_calibration(None, models, days=90, min_samples=3),
-                                   settings, data, "global")
-        return dict(project=proj, **{"global": glob})
+        cached = getattr(settings, "_personal_raw", None)
+        if refresh:
+            from observability.comparisons import personal_calibrations
+            raw_proj, raw_glob = personal_calibrations(project_key, models, days=90, min_samples=3)
+            settings._personal_raw = (project_key, raw_proj, raw_glob)
+        elif cached and cached[0] == project_key:
+            _, raw_proj, raw_glob = cached
+        else:
+            return None
+        out = {
+            "global": _guard_ui_diversity(raw_glob, settings, data, "global"),
+            "project": _guard_ui_diversity(raw_proj, settings, data, "project") if project_key else None,
+        }
+        scoped_src = raw_proj if raw_proj is not None else raw_glob
+        for extra in ("thread", "task"):
+            if settings.keys.get(extra):
+                out[extra] = _guard_ui_diversity(scoped_src, settings, data, extra)
+        return out
     except Exception:
         return None
 
 
-def panel_state(settings, data, layers):
+def panel_state(settings, data, layers, *, include_personal=True, refresh_personal=True):
     result = resolve(settings, data, layers, display=True)
     models = checked_catalog(settings.models, data)
     current = ranking(models)
@@ -254,7 +284,7 @@ def panel_state(settings, data, layers):
                   rollback=[s for s, key in {"global": "global", **settings.keys}.items()
                             if key and key in data.get("previous", {})],
                   policy=preferences(settings.keys),
-                  personal=personal(settings, data, models))
+                  personal=personal(settings, data, models, refresh=refresh_personal) if include_personal else None)
     return result
 
 
@@ -281,7 +311,7 @@ def modify(settings, data, request):
         return
 
     scope = request["scope"]
-    key = "global" if scope == "global" else settings.keys.get(scope)
+    key = _scope_profile_key(settings, scope)
     if not key:
         raise SettingsError("此范围不可用。", "This scope is unavailable.")
     layers = settings.layers(data)
@@ -324,6 +354,8 @@ def modify(settings, data, request):
             raise SettingsError("没有可应用的个人实测建议。", "No personal recommendations to apply.")
         checked = checked_catalog(settings.models, data, incoming.keys())
         for role, value in incoming.items():
+            if role not in ASSIGNABLE:
+                raise SettingsError(f"{role} 不支持个人自动应用。", f"{role} cannot be applied automatically.")
             for item in (value if isinstance(value, list) else [value]):
                 spec = checked.get((item["provider"], item["model"]))
                 if (not spec or spec.get("access") in ("unauthorized", "temporary")
@@ -352,7 +384,11 @@ def modify(settings, data, request):
                 )
     elif action == "rollback":
         previous = data["previous"][key]
-        roles = normalize(previous["roles"], settings.models)
+        prev_roles = previous["roles"]
+        # Preserve untouched entries identical to the current layer so a delisted unrelated model never blocks Undo.
+        kept_prev = {r: v for r, v in prev_roles.items() if raw_layer.get(r) == v}
+        changed_prev = {r: v for r, v in prev_roles.items() if raw_layer.get(r) != v}
+        roles = {**kept_prev, **normalize(changed_prev, settings.models)}
         profile = previous["profile"]
     else:
         roles = normalize(request["roles"], settings.models)

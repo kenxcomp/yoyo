@@ -140,6 +140,9 @@ def targets_for(args, settings, pins, roles, caps):
         selected.update(settings.overrides(True, kind="workflow", pins=pins, wanted=set(actual)))
         selected.update(pins)
         values = normalize({role: selected[role] for role in actual}, models)
+        if {"UI_A", "UI_B"} <= set(actual):
+            if (values["UI_A"]["provider"], values["UI_A"]["model"]) == (values["UI_B"]["provider"], values["UI_B"]["model"]):
+                raise ValueError("UI_A 和 UI_B 解析为同一模型，已暂停派发。请在模型设置中为两者指定不同模型。")
         slots = [dict(providerInstanceId=m["provider"], model=m["model"],
                       effortKey=m["effortKey"], effort=m["effort"]) for m in (values[r] for r in actual)]
     drivers = {p["providerInstanceId"]: p.get("driverKind") or p["providerInstanceId"]

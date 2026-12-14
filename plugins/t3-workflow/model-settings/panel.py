@@ -94,7 +94,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def server_for(settings):
-    settings.state()
+    settings.state(include_personal=False)
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.host = "127.0.0.1:" + str(server.server_port)
     server.token = secrets.token_urlsafe(32)

@@ -341,5 +341,60 @@ class Comparisons(unittest.TestCase):
         self.assertEqual(neon_empty["abandoned"], 5)
 
 
+        # 4) Unknown-effort wins keep effort="" (not mislabeled as default "high") and flag default_fallback (C5),
+        # while personal_calibrations skips non-comparison folders and visits each folder once (C6).
+        from observability.comparisons import personal_calibrations
+        from observability.store import record as record_obs
+        for i in range(3):
+            self.assertTrue(record_quality(
+                project=self.project, coordinator="c", task=f"unk-win-{i}",
+                event=dict(
+                    v=1, event_id=f"unk-win-{i}", kind="comparison", source="retry_fork",
+                    role="RED", problem="testing", reason="other",
+                    candidates=[dict(provider="antigravity", model="gemini-4-neon")],
+                    winner=dict(provider="antigravity", model="gemini-4-neon"),
+                    outcome="selected",
+                ),
+            ))
+            self.assertTrue(record_quality(
+                project=self.project, coordinator="c", task=f"high-loss-{i}",
+                event=dict(
+                    v=1, event_id=f"high-loss-{i}", kind="comparison", source="retry_fork",
+                    role="RED", problem="testing", reason="other",
+                    candidates=[
+                        dict(provider="antigravity", model="gemini-4-neon", effort="high"),
+                        dict(provider="codex", model="gpt-6.2-sol", effort="xhigh"),
+                    ],
+                    outcome="all_rejected",
+                ),
+            ))
+        # Add an unrelated non-comparison observation task and verify read_existing skips it.
+        from observability.store import digest as obs_digest
+        self.assertTrue(record_quality(
+            project=self.project, coordinator="c", task="non-comp-task",
+            event=dict(v=1, kind="finding", event_id="f-skip-1", reviewer="slot1",
+                       finding="C1", severity="P1", outcome="confirmed"),
+        ))
+        from observability import store as store_mod
+        read_calls = []
+        orig_read = store_mod.read_existing
+        def spy_read(folder):
+            read_calls.append(folder)
+            return orig_read(folder)
+        with patch.object(store_mod, "read_existing", side_effect=spy_read):
+            proj_cal, glob_cal = personal_calibrations(self.project, MODELS, days=30, min_samples=3)
+        self.assertEqual(len(read_calls), len(set(read_calls)))
+        self.assertNotIn(obs_digest("non-comp-task"), [f.name for f in read_calls])
+        red_role = proj_cal["roles"]["RED"]
+        unk_row = next(c for c in red_role["candidates"] if c["model"] == "gemini-4-neon" and c["observedEffort"] == "")
+        high_row = next(c for c in red_role["candidates"] if c["model"] == "gemini-4-neon" and c["observedEffort"] == "high")
+        self.assertEqual(unk_row["effort"], "")
+        self.assertEqual(unk_row["effortSource"], "default_fallback")
+        self.assertEqual(high_row["effort"], "high")
+        self.assertEqual(high_row["wins"], 0)
+        self.assertEqual(red_role["selectionEffortSource"], "default_fallback")
+        self.assertEqual(glob_cal["totalComparisons"], proj_cal["totalComparisons"])
+
+
 if __name__ == "__main__":
     unittest.main()
