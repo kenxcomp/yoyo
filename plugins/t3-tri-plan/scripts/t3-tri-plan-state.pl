@@ -36,7 +36,11 @@ use TriTx qw(
 
 # Both paths must project the same transition from committed state under lock.
 sub _observe_commit { TriContribution::committed(@_, \&_render_attribution_section); }
-sub recover_tx { TriTx::recover_tx(@_, \&_observe_commit); }
+sub recover_tx {
+  my $status = TriTx::recover_tx(@_, \&_observe_commit);
+  eval { TriContribution::retry($_[1], \&_render_attribution_section); };
+  return $status;
+}
 sub execute_tx { TriTx::execute_tx(@_, \&_observe_commit); }
 
 my $VALIDATE_CAND  = "$Bin/validate-candidate.pl";

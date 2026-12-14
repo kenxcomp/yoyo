@@ -16,6 +16,7 @@ STATUS = {
     "failed": "failed", "interrupted": "interrupted",
     "completed_valid": "completed", "completed_invalid": "failed", "cancelled": "cancelled",
 }
+TERMINAL = {"completed_valid", "completed_invalid", "failed", "interrupted", "cancelled"}
 EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
            "ultrathink", "persistent", "auto"}
 
@@ -189,7 +190,7 @@ def events(state_dir, action, directory, *extra):
     elif action == "slot":
         slot = extra[0]
         receipt = review["slots"][slot]
-        if receipt["state"] in ("completed_valid", "completed_invalid") and receipt.get("observeScope") != scope:
+        if receipt["state"] in TERMINAL and receipt.get("observeScope") != scope:
             return []
         # Cancellation can be requested before a dispatch ever received a task ID.
         if receipt["state"] in ("waiting", "cancel_requested"):
@@ -204,9 +205,14 @@ def events(state_dir, action, directory, *extra):
     elif action == "finish":
         if review.get("observeScope") != scope:
             return []
-        rows = findings(directory, review)
+        reports = findings(directory, review)
+        # After sealing, record-result cannot be retried. Reproduce eligible
+        # terminal receipts from the immutable round, never today's settings.
+        rows = [slot_event(slot, receipt) for slot, receipt in review["slots"].items()
+                if receipt["state"] in TERMINAL and receipt.get("observeScope") == scope]
+        rows.extend(reports)
         complete = all(r["state"] == "completed_valid" for r in review["slots"].values())
-        rows.append(dict(kind="cr_end", status="completed" if complete else "partial", findings=len(rows)))
+        rows.append(dict(kind="cr_end", status="completed" if complete else "partial", findings=len(reports)))
     else:
         raise ValueError("invalid action")
     return [dict(event, round=number) for event in rows]

@@ -6,6 +6,7 @@ use Cwd qw(abs_path);
 use Digest::SHA qw(sha256_hex);
 use Encode qw(encode);
 use File::Spec ();
+use Fcntl qw(O_WRONLY O_CREAT O_EXCL);
 use FindBin qw($Bin);
 use POSIX ();
 use StrictJson qw(decode_strict encode_compact load_json_file);
@@ -14,12 +15,14 @@ use TriTx qw(read_raw_file);
 # Project only from already committed state. Never hand the sibling collector
 # an artifact path, a child id, or access to the pre-reveal candidate mapping.
 my $collector = "$Bin/../../t3-workflow/scripts/t3-contribution.py";
-my @events;
+my (@events, %pending);
+my $run = qr/run-p1-[0-9]+-[0-9]+-[0-9]+/;
+my $transition = qr/start|result|failed|cancelled|superseded/;
 my %effort = map { $_ => 1 } qw(none minimal low medium high xhigh max ultra persistent ultrathink auto);
 
 sub _queue {
   my ($round, $kind, %fields) = @_;
-  return unless defined($round) && $round =~ /\Arun-p1-\d+-\d+-\d+\z/;
+  return unless defined($round) && $round =~ /\A$run\z/;
   return if grep { $_->{kind} eq $kind && $_->{round} eq $round } @events;
   push @events, {kind => $kind, round => $round, %fields};
 }
@@ -53,25 +56,85 @@ sub scope {
 # Journal only the scope, design run and transition in the existing transaction.
 # Never persist a projection or a mapping for the observer to replay.
 sub notices {
-  my @items = grep { ($_->[0] // '') =~ /\Arun-p1-\d+-\d+-\d+\z/ } @_;
+  my @items = grep { ($_->[0] // '') =~ /\A$run\z/ } @_;
   return undef unless @items && scope();
   return {scope => scope(), items => \@items};
 }
 
+# Empty, task-specific markers live outside the checkout. Keep only the
+# original scope and anonymous transition until the collector acknowledges.
+my $root;
+sub _outbox {
+  my ($dir) = @_;
+  if (!defined $root) {
+    my ($rc, $git) = TriTx::_git($dir, 'rev-parse', '--absolute-git-dir');
+    return undef if $rc;
+    chomp $git;
+    return undef unless -d $git && -O $git && !-l $git;
+    $root = "$git/tri-plan-notices-" . sha256_hex($dir);
+  }
+  return undef if -l $root || (-e $root && (!-d $root || !-O $root || (stat($root))[2] & 0077));
+  return $root;
+}
+
+sub _safe_marker {
+  my ($file) = @_;
+  return !-l $file && -f _ && -z _ && -O _ && (stat(_))[3] == 1;
+}
+
+sub retry {
+  my ($dir, $render) = @_;
+  return unless -f $collector && ($ENV{T3_WORKFLOW_METRICS} // '1') eq '1';
+  my $path = _outbox($dir) or return;
+  return unless -d $path && scope();
+  opendir(my $dh, $path) or return;
+  my (@items, $active);
+  while (my $name = readdir($dh)) {
+    next unless $name =~ /\A$scope-($run)-($transition)\z/ && _safe_marker("$path/$name");
+    my ($id, $action) = ($1, $2);
+    if ($action eq 'result') {
+      # Superseded designs may no longer have a live reveal. Do not let
+      # their markers starve invalidations or match a newer candidate set.
+      $active //= eval { load_json_file("$dir/planning-state.json")->{phases}{'1'}{design_run_id} } // '';
+      next unless $active eq $id;
+    }
+    push @items, [$id, $action];
+    last if @items == 16;
+  }
+  closedir($dh);
+  committed($dir, {scope => $scope, items => \@items}, $render, 1);
+}
+
 sub committed {
-  my ($dir, $notice, $render) = @_;
+  my ($dir, $notice, $render, $retry) = @_;
   return unless scope() && ($notice->{scope} // '') eq scope();
+  my $path = _outbox($dir);
+  mkdir($path, 0700) if $path && !$retry && !-e $path;
   for my $item (@{$notice->{items}}) {
     my ($id, $action) = @$item;
+    next unless $id =~ /\A$run\z/ && $action =~ /\A$transition\z/;
+    my $marker = $path && "$path/$scope-$id-$action";
+    if ($marker) {
+      next if $pending{$marker};
+      if ($retry) {
+        next unless _safe_marker($marker);
+      } elsif (sysopen(my $fh, $marker, O_WRONLY | O_CREAT | O_EXCL, 0600)) {
+        close($fh);
+      }
+    } elsif ($retry) {
+      next;
+    }
+    my $before = scalar @events;
     if ($action eq 'start') {
       _queue($id, 'plan_start');
     } elsif ($action eq 'result') {
       my $st = load_json_file("$dir/planning-state.json");
       next unless ($st->{phases}{'1'}{design_run_id} // '') eq $id;
       result($st, $dir, $render);
-    } elsif ($action =~ /\A(?:failed|cancelled|superseded)\z/) {
+    } else {
       void($id, $action);
     }
+    $pending{$marker} = 1 if @events > $before && $marker && _safe_marker($marker);
   }
 }
 
@@ -175,8 +238,11 @@ sub flush {
       alarm 4;
       exec('python3', '-B', $collector, 'capture', '--repo', $repo) or POSIX::_exit(1);
     }
-    print {$pipe} $bytes;
-    close($pipe);
+    my $sent = print {$pipe} $bytes;
+    return unless close($pipe) && $sent;
+    for my $marker (keys %pending) {
+      unlink $marker if !-l $root && _safe_marker($marker);
+    }
   };
 }
 

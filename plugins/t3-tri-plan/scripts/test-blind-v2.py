@@ -188,10 +188,11 @@ class Blind(unittest.TestCase):
 from pathlib import Path
 home = Path.home()
 assert sys.argv[1:] == ['capture', '--repo', str(home / 'repo')]
+if os.environ.get('TEST_COLLECTOR_FAILURE'):
+    sys.exit(5)  # A failed launch consumes no events.
 with (home / 'events.jsonl').open('ab') as dest:
     dest.write(sys.stdin.buffer.read())
 print('BAD_STDOUT=1')
-sys.exit(5)  # Simulate collector I/O failure.
 ''')
 
     def events(self):
@@ -288,6 +289,49 @@ sys.exit(5)  # Simulate collector I/O failure.
         self.assertEqual(len(self.events()), 2)
         self.state(*args)
         self.state('inspect-task')
+        self.assertEqual(self.events(), [start, result, dict(start, kind='plan_void', reason='superseded')])
+
+    def test_replay_after_transaction_cleanup(self):
+        self.capture()
+        self.claim(self.prepare(), 'judge')
+        self.obj['candidate_set'] = self.project()['candidate_set']
+        self.submit(dump(self.obj))
+        self.state('commit-phase2a')
+        self.state('commit-phase2b', '--assemble')
+        start, result = self.events()
+        self.prd.write_text('replacement scope')
+        args = ('commit-phase0', '--change-kind', 'material', '--reason', 'new scope')
+        # Kill the test engine after native cleanup, with the shutdown hook unrun.
+        engine = self.scripts / 't3-tri-plan-state.pl'
+        original = engine.read_text()
+        engine.write_text(original + '\nPOSIX::_exit(75);\n')
+        self.state(*args, ok=False)
+        engine.write_text(original)
+        self.assertFalse((self.plans / '.pending.tx.json').exists())
+        root, = (self.repo / '.git').glob('tri-plan-notices-*')
+        notice, = root.iterdir()
+        self.assertEqual(notice.name, 'standalone-' + start['round'] + '-superseded')
+        self.assertEqual(notice.read_bytes(), b'')
+        self.env['T3_WORKFLOW_METRICS'] = '0'
+        self.state(*args)
+        self.env['T3_WORKFLOW_METRICS'] = '1'
+        self.env['T3_MODEL_WORKFLOW'] = 'different'
+        self.state(*args)
+        del self.env['T3_MODEL_WORKFLOW']
+        self.env['TEST_COLLECTOR_FAILURE'] = '1'
+        self.assertEqual(self.state(*args)['CHANGE_KIND'], 'unchanged')
+        del self.env['TEST_COLLECTOR_FAILURE']
+        self.assertTrue(notice.exists())
+        self.assertEqual(self.events(), [start, result])
+        for index in range(20):
+            (root / f'standalone-run-p1-1-2-{index}-result').touch(mode=0o600)
+        bad = root / 'standalone-run-p1-1-2-3-start'
+        bad.write_text('unexpected')
+        (root / 'standalone-run-p1-1-2-4-start').symlink_to(notice)
+        (root / 'standalone-run-p1-1-2-5-start').mkdir()
+        self.state(*args)
+        self.assertFalse(notice.exists())
+        self.state(*args)
         self.assertEqual(self.events(), [start, result, dict(start, kind='plan_void', reason='superseded')])
 
     def test_no_retroactive_reveal(self):

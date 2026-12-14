@@ -481,6 +481,15 @@ sub _replay_op {
   }
 }
 
+# Keep the committed manifest until the observer can preserve its replay key.
+# A failure in optional observation must never invalidate a native transaction.
+sub _finalize_committed {
+  my ($plans_dir, $tx, $tx_file, $staged_dir, $on_commit) = @_;
+  eval { $on_commit->($plans_dir, $tx->{notices}) } if $on_commit && $tx->{notices};
+  remove_tree($staged_dir) if -d $staged_dir && !-l $staged_dir;
+  unlink($tx_file) or die "cannot finalize $tx_file: $!\n";
+}
+
 # Recover any uncommitted or committed .pending.tx.json under flock.
 sub recover_tx {
   my ($task_dir, $plans_dir, $on_commit) = @_;
@@ -521,10 +530,7 @@ sub recover_tx {
     die "tx verification failed: op did not reach done state\n" unless $st eq 'done';
   }
 
-  remove_tree($staged_dir) if -d $staged_dir && !-l $staged_dir;
-  unlink($tx_file) or die "cannot finalize $tx_file: $!\n";
-  # A rolled-back or partially applied manifest must never publish a notice.
-  eval { $on_commit->($plans_dir, $tx->{notices}) } if $on_commit && $tx->{notices};
+  _finalize_committed($plans_dir, $tx, $tx_file, $staged_dir, $on_commit);
   return 2;
 }
 
@@ -667,9 +673,7 @@ sub execute_tx {
     }
   }
 
-  remove_tree($staged_dir) if -d $staged_dir;
-  unlink($tx_file) or die "cannot finalize $tx_file: $!\n";
-  eval { $on_commit->($plans_dir, $tx->{notices}) } if $on_commit && $tx->{notices};
+  _finalize_committed($plans_dir, $tx, $tx_file, $staged_dir, $on_commit);
   return $tx_id;
 }
 

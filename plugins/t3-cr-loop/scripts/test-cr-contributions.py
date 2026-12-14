@@ -184,6 +184,11 @@ class ReviewCapture(unittest.TestCase):
         self.assertEqual(sum(e["status"] == "completed" for e in self.rows("cr_slot")), 1)
         verdict = self.cr("finish", self.directory)
         self.lose_receipt("cr_end", "completed")
+        # A sealed round can no longer accept record-result. The finish
+        # receipt must be sufficient to restore the final slot as well.
+        self.lose_receipt("cr_slot", "completed")
+        self.assertEqual(self.cr("finish", self.directory), verdict)
+        self.assertEqual(sum(e["status"] == "completed" for e in self.rows("cr_slot")), 1)
         self.assertEqual(self.cr("finish", self.directory), verdict)
         self.assertEqual(len(self.rows("cr_end")), 1)
 
@@ -212,6 +217,7 @@ class ReviewCapture(unittest.TestCase):
         self.dispatch("B", None)
         self.cr("finish", self.directory, "--partial-approved", "private approval")
         self.lose_receipt("cr_end", "partial")
+        self.lose_receipt("cr_slot", "interrupted")
         state = self.directory.parents[1]
         # Replay an interrupted finish publication using its existing sealed data.
         (state / "pending.tx").write_text(
@@ -219,6 +225,7 @@ class ReviewCapture(unittest.TestCase):
         self.cr("finish")
         end, = self.rows("cr_end")
         self.assertEqual(end["status"], "partial")
+        self.assertEqual(sum(e["status"] == "interrupted" for e in self.rows("cr_slot")), 1)
         self.assertFalse((state / "pending.tx").exists())
         paths = (self.home / ".t3-workflow-observations").rglob("*.json")
         self.assertEqual({json.loads(path.read_text())["scope"] for path in paths}, {"bound"})

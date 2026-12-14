@@ -2168,12 +2168,15 @@ cmd_update_slot() {
     );
     die "CAS failed: illegal slot transition '\''$s->{state}'\'' -> '\''$st'\''\n"
       unless $allowed_from{$st}{$s->{state} // ""};
+    if ($st =~ /^(?:failed|cancelled|interrupted)$/ && $s->{state} ne $st) {
+      $s->{observeScope} = $ARGV[7];
+    }
     $s->{state} = $st;
     $s->{reason} = $reason if length $reason;
     open(my $oh, ">:raw", $out) or die "cannot write $out\n";
     print $oh $J->pretty->canonical->encode($obj);
     close $oh or die "cannot close $out\n";
-  ' -- "$af" "$atmp" "$slot" "$attempt" "$owner" "$st" "$reason" \
+  ' -- "$af" "$atmp" "$slot" "$attempt" "$owner" "$st" "$reason" "$(cr_receipt_scope)" \
     || { rm -f "$atmp"; die "update-slot CAS failed"; }
   mv "$atmp" "$af" || { rm -f "$atmp"; die "update-slot: failed replacing $af"; }
   observe_cr slot "$d" "$slot"

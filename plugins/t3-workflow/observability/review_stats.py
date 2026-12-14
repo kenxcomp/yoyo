@@ -233,6 +233,7 @@ def summarize(rounds):
     team = Totals()
     revisions, impacts = defaultdict(list), defaultdict(set)
     ordered = []
+    unmatched_efforts = defaultdict(set)
     for events in rounds:
         kinds = defaultdict(list)
         for event in events:
@@ -249,6 +250,15 @@ def summarize(rounds):
             if not events or not events[0].get("context_only"):
                 coverage["unmatched_rounds"] += 1
                 team.cost_gaps.add("missing_start")
+                # Missing purpose/risk prevents assigning usage to a specific
+                # model group. Retain the once-per-attempt team measurement.
+                attempts = defaultdict(list)
+                for e in kinds["cr_slot"]:
+                    attempts[e["slot"], e["attempt"]].append(e)
+                    if e["provider"] and e["model"]:
+                        unmatched_efforts[e["provider"], e["model"], e["scope"]].add(e["effort"])
+                for receipts in attempts.values():
+                    team.attempt(receipts)
             if events:
                 first = min(events, key=lambda e: e["at"])
                 ordered.append((dict(first, context_only=True), kinds))
@@ -318,6 +328,9 @@ def summarize(rounds):
     identified = sorted(route for route in models if route[0])
     for route in identified[:LIMIT]:
         provider, model, effort, scope, purpose, risk, verified, version, problem = route
+        missing = unmatched_efforts.get((provider, model, scope))
+        if missing and (not effort or "" in missing or effort in missing):
+            models[route].cost_gaps.add("missing_start")
         groups.append(dict(provider=provider[:16], model=model[:16], effort=effort,
                            scope=scope, purpose=purpose, risk=risk, problem=problem, verified=verified,
                            version=version[:16] or None, **models[route].result()))

@@ -221,6 +221,28 @@ class ReviewStats(unittest.TestCase):
         self.assertEqual(ambiguous["coverage"]["ambiguous_attempts"], 1)
         self.assertEqual(ambiguous["team"]["measured_usage"], {})
 
+    def test_missing_start_does_not_hide_model_cost_gap(self):
+        good = review(finding("a"), slots="ab")
+        good[1].update(tokens=100, verified=True, version="v1")
+        good[2].update(tokens=50)
+        lost = review(slots="a", case="other")[1:]
+        lost[0].update(tokens=900)
+        lost.append(dict(lost[0], status="dispatched"))
+        for rounds in ([good, lost], [lost, good]):
+            result = summarize(rounds)
+            self.assertEqual(result["team"]["measured_usage"]["tokens"], 1050)
+            self.assertIsNone(result["team"]["tokens_per_case"])
+            affected = model(result, "a")
+            self.assertIn("missing_start", affected["cost_gaps"])
+            self.assertIsNone(affected["tokens_per_case"])
+            self.assertIsNone(affected["tokens_per_severe"])
+            self.assertEqual(affected["completed"], 1)
+            self.assertEqual(model(result, "b")["tokens_per_case"], 50)
+        good[1]["effort"] = ""
+        self.assertIsNone(model(summarize([lost, good]), "a")["tokens_per_case"])
+        good[1]["effort"] = "low"
+        self.assertEqual(model(summarize([lost, good]), "a")["tokens_per_case"], 100)
+
     def test_independent_slots_with_identical_model(self):
         for both in (True, False):
             hits = [finding("b")] + ([finding("a")] if both else [])

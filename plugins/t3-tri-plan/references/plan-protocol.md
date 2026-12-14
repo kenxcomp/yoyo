@@ -191,6 +191,15 @@ Recovery and Phase 2b retries require collection enabled both at commit and at
 replay, with the same standalone or bound scope. A new opt-in never backfills
 earlier reveals. Unrecognized effort labels are reported as unknown.
 
+Before removing the committed transaction, the engine preserves pending
+transitions as empty markers under the worktree's private Git directory.
+A marker names only a scope, anonymous design run and transition. If the
+process stops or the collector fails, repeat the original command or run
+`inspect-task --task "$TASK"` in the same scope. Each invocation retries up
+to 16 pending transitions. The collector deduplicates retries. Successful
+delivery removes the markers. An unavailable Git store prevents durable
+replay but never blocks planning.
+
 Only a completed Phase 2b with the canonical reveal can send three frozen
 dispatch targets, the judge target if recorded, the primary winner index and
 counts from locked `cherry_picks`. These targets describe dispatch. Actual

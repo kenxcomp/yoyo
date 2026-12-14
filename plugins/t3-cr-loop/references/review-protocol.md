@@ -6,7 +6,7 @@ Authoritative hot-path review loop shared by `t3-cr-loop`, `t3-cr-loop-merge`, a
 
 With local Yoyo metrics enabled, the optional sibling workflow collector records standalone and bound CR rounds automatically. Keep `T3_MODEL_WORKFLOW` exported throughout a bound review, including recovery and adjudication. Do not re-submit the native receipts. Bound hosts still record the distinct [workflow quality events](../../t3-workflow/references/observability.md#quality-events) for decisions, skips and rework. Observation failures never change a gate.
 
-After interruption, retrying the original `record-result` or `finish ROUND_DIR` can restore the corresponding missing observation. Recovery uses the committed receipt and requires metrics enabled both originally and on retry, in the same standalone or bound mode.
+After interruption, retrying the original `record-result` or `finish ROUND_DIR` can restore the corresponding missing observation. After sealing, use `finish ROUND_DIR` to restore eligible terminal slot receipts along with the verdict. Recovery uses the committed receipt and requires metrics enabled both originally and on retry, in the same standalone or bound mode.
 
 For a follow-up, run `bash "$T3_STATE" contribution-id "$ROUND_DIR"` before resetting the branch. Use `CASE`, `ROUND`, `BASE` (the actual `--since` for incremental rounds) and `HEAD`. For a reported issue, select the ledger class (e.g. `C1`) from `FINDINGS`. Preserve these references in the private handoff when needed. Frozen dispatch options show requested effort only. Supply verified execution or impact evidence through the workflow annotation command. Never infer it from current settings or the number of findings.
 
