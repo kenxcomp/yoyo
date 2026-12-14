@@ -96,7 +96,7 @@ test('manual confirmation stays revocable and explicit route denials disable Cus
   assert.equal(supportsRole({}, 'HOST'), true);
 });
 
-import {policyDraft, consume, resetProfile, personalAssignments} from './web/profiles.js';
+import {policyDraft, consume, resetProfile, personalAssignments, loadPersonalState, personalStatus} from './web/profiles.js';
 
 test('personalAssignments includes only ready assignable roles', () => {
   const pick = {provider:'codex', model:'gpt-6.2-sol', effort:'xhigh', effortKey:'reasoningEffort'};
@@ -116,12 +116,40 @@ test('personalAssignments includes only ready assignable roles', () => {
     assert.equal(/\p{Script=Han}/u.test(text.personalApplyRole), locale === 'zh-CN');
     assert.equal(/\p{Script=Han}/u.test(text.personalSwapTogether), locale === 'zh-CN');
     assert.equal(/\p{Script=Han}/u.test(text.personalLoading), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.personalLoadError), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.personalRetry), locale === 'zh-CN');
     assert.equal(/\p{Script=Han}/u.test(text.personalUnknownEffort), locale === 'zh-CN');
     assert.equal(/\p{Script=Han}/u.test(text.personalDefaultEffort), locale === 'zh-CN');
   }
   const lazyState = {personal: null};
   assert.equal(consume({personal: {project: personal}}, 'personalPreview', lazyState), true);
   assert.deepEqual(lazyState.personal, {project: personal});
+  resetProfile();
+});
+
+test('loadPersonalState terminates on null payload, exits loading on error, and discards stale reset', async () => {
+  resetProfile();
+  const s1 = {personal: null};
+  let updates = 0;
+  const ok = await loadPersonalState(s1, async () => ({personal: null}), () => { updates += 1; });
+  assert.equal(ok, true);
+  assert.equal(s1.personal, null);
+  assert.equal(personalStatus(), 'loaded');
+  assert.equal(updates, 2);
+
+  resetProfile();
+  const s2 = {personal: null};
+  const failed = await loadPersonalState(s2, async () => { throw new Error('boom'); }, () => {});
+  assert.equal(failed, false);
+  assert.equal(personalStatus(), 'error');
+
+  resetProfile();
+  let resolveSlow;
+  const slow = loadPersonalState({personal: null}, () => new Promise(r => { resolveSlow = r; }), () => {});
+  resetProfile();
+  resolveSlow({personal: {project: {totalComparisons: 9}}});
+  assert.equal(await slow, false);
+  assert.equal(personalStatus(), 'idle');
   resetProfile();
 });
 

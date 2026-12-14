@@ -395,6 +395,16 @@ class Comparisons(unittest.TestCase):
         self.assertEqual(red_role["selectionEffortSource"], "default_fallback")
         self.assertEqual(glob_cal["totalComparisons"], proj_cal["totalComparisons"])
 
+        # 5) C8: Concurrent folder prune (OSError in iterdir) is skipped gracefully without aborting scan.
+        from observability import insights as ins_mod
+        orig_folders = ins_mod.folders
+        def vanished_first(project, health):
+            yield Path(self.home) / "vanished-folder-does-not-exist"
+            yield from orig_folders(project, health)
+        with patch.object(ins_mod, "folders", side_effect=vanished_first):
+            proj_after, _ = personal_calibrations(self.project, MODELS, days=30, min_samples=3)
+        self.assertEqual(proj_after["totalComparisons"], proj_cal["totalComparisons"])
+
 
 if __name__ == "__main__":
     unittest.main()

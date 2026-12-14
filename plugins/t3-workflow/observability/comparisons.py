@@ -207,7 +207,11 @@ def _folder_has_comparison(folder):
     """Fast O_NOFOLLOW pre-check so non-comparison tasks skip full JSON parsing and schema validation."""
     import os
     import stat as stat_mod
-    for path in folder.iterdir():
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return False
+    for path in entries:
         if path.suffix != ".json":
             continue
         try:
@@ -385,51 +389,11 @@ def _build_calibration(comp, project, models, *, days=90, min_samples=3):
     )
 
 
-def personal_calibrations(project, models, *, days=90, min_samples=3, now=None):
-    """Single-pass scan producing (project_calibration, global_calibration) reading each scope folder at most once."""
-    from .insights import DAY, folders
+def _iter_comparison_rows(project, since, now, health):
+    """Yield (folder, rows) for comparison-containing observation folders within [since, now], skipping OSErrors."""
+    from .insights import folders
     from .store import read_existing
 
-    now = time.time_ns() // 1_000_000 if now is None else now
-    since = now - days * DAY
-    health = Counter()
-    target_digest = digest(project) if project is not None else None
-    proj_comp = ComparisonReport() if project is not None else None
-    glob_comp = ComparisonReport()
-
-    for folder in folders(None, health):
-        if not _folder_has_comparison(folder):
-            continue
-        try:
-            rows, _status = read_existing(folder)
-        except OSError:
-            continue
-        rows = [r for r in rows if r["timestamp_ms"] <= now]
-        if not rows:
-            continue
-        start = min((r["timestamp_ms"] for r in rows if r["kind"] == "start"), default=None)
-        anchor = start if start is not None else min(r["timestamp_ms"] for r in rows)
-        if anchor < since:
-            continue
-        glob_comp.add(rows)
-        if proj_comp is not None and folder.parents[1].name == target_digest:
-            proj_comp.add(rows)
-
-    proj_cal = (_build_calibration(proj_comp, project, models, days=days, min_samples=min_samples)
-                if proj_comp is not None else None)
-    glob_cal = _build_calibration(glob_comp, None, models, days=days, min_samples=min_samples)
-    return proj_cal, glob_cal
-
-
-def personal_calibration(project, models, *, days=90, min_samples=3, now=None):
-    """Build local personal comparison rankings matched against the live catalog."""
-    from .insights import DAY, folders
-    from .store import read_existing
-
-    now = time.time_ns() // 1_000_000 if now is None else now
-    since = now - days * DAY
-    health = Counter()
-    comp = ComparisonReport()
     for folder in folders(project, health):
         if not _folder_has_comparison(folder):
             continue
@@ -444,5 +408,39 @@ def personal_calibration(project, models, *, days=90, min_samples=3, now=None):
         anchor = start if start is not None else min(r["timestamp_ms"] for r in rows)
         if anchor < since:
             continue
+        yield folder, rows
+
+
+def personal_calibrations(project, models, *, days=90, min_samples=3, now=None):
+    """Single-pass scan producing (project_calibration, global_calibration) reading each scope folder at most once."""
+    from .insights import DAY
+
+    now = time.time_ns() // 1_000_000 if now is None else now
+    since = now - days * DAY
+    health = Counter()
+    target_digest = digest(project) if project is not None else None
+    proj_comp = ComparisonReport() if project is not None else None
+    glob_comp = ComparisonReport()
+
+    for folder, rows in _iter_comparison_rows(None, since, now, health):
+        glob_comp.add(rows)
+        if proj_comp is not None and folder.parents[1].name == target_digest:
+            proj_comp.add(rows)
+
+    proj_cal = (_build_calibration(proj_comp, project, models, days=days, min_samples=min_samples)
+                if proj_comp is not None else None)
+    glob_cal = _build_calibration(glob_comp, None, models, days=days, min_samples=min_samples)
+    return proj_cal, glob_cal
+
+
+def personal_calibration(project, models, *, days=90, min_samples=3, now=None):
+    """Build local personal comparison rankings matched against the live catalog."""
+    from .insights import DAY
+
+    now = time.time_ns() // 1_000_000 if now is None else now
+    since = now - days * DAY
+    health = Counter()
+    comp = ComparisonReport()
+    for _, rows in _iter_comparison_rows(project, since, now, health):
         comp.add(rows)
     return _build_calibration(comp, project, models, days=days, min_samples=min_samples)

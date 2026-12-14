@@ -1,5 +1,6 @@
 """Local model preferences. Existing plan/CR settings remain owned by their plugins."""
 from contextlib import contextmanager
+import copy
 import fcntl
 import hashlib
 import json
@@ -239,6 +240,14 @@ class Settings:
                 if validator is not None:
                     validator(result)
                 if self.profile_info["updates"]:
+                    ui_scopes = [sc for sc, ch in self.profile_info["updates"].items()
+                                 if "UI_A" in ch or "UI_B" in ch]
+                    if ui_scopes:
+                        proposed = copy.deepcopy(data)
+                        profiles.freeze_updates(self, proposed, self.profile_info)
+                        lowest = min(ui_scopes, key=SCOPES.index)
+                        if profiles._ui_pair_collides_for_data(self, proposed, lowest):
+                            raise ValueError("UI_A 和 UI_B 的跟随更新会在持久化范围产生重复模型，已暂停落盘。请调整模型设置后再重试。")
                     profiles.freeze_updates(self, data, self.profile_info)
                     self.write(data)
                 return result

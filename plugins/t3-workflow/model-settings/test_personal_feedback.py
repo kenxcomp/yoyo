@@ -539,6 +539,122 @@ class PersonalFeedback(unittest.TestCase):
             self.assertEqual(len(seen), len(set(seen)))
             self.assertGreater(len(seen), 0)
 
+    def test_pr1_step_back_unified_ui_write_guard_and_symmetric_undo_roundtrip(self):
+        import argparse
+        import batches
+        import profiles
+
+        settings = Settings(self.repo, thread="th-sb", task="tk-sb", scope="project", models=catalog(CAPS))
+        pkey = settings.keys["project"]
+        neon = dict(provider="antigravity", model="gemini-4-neon", effort="high", effortKey="thought_level")
+        opus = dict(provider="claudeAgent", model="claude-opus-5-5", effort="high", effortKey="effort")
+        sol = dict(provider="codex", model="gpt-6.2-sol", effort="xhigh", effortKey="reasoningEffort")
+        caps_file = self.home / "caps-sb.json"
+        caps_file.write_text(json.dumps(CAPS), encoding="utf-8")
+
+        # 1) C1: Project override OR transient batch pin on UI_B=Sol MUST NOT allow global followed UI_A->Opus
+        # to freeze global Opus/Opus onto disk!
+        data = settings.load()
+        data["global"] = {"UI_A": neon, "UI_B": opus}
+        data["projects"][pkey] = {"UI_B": sol}
+        data["profiles"] = {
+            "global": dict(
+                mode="best", problem="ui", follow=True,
+                roles=["UI_A"], tracking=["UI_A"],
+                history={"UI_A": "v1"},
+                routes={"UI_A": profiles.routes(neon, settings.models)},
+            )
+        }
+        settings.path.parent.mkdir(parents=True, exist_ok=True)
+        settings.write(data)
+        before_disk = settings.path.read_text(encoding="utf-8")
+        fake_v2 = dict(status="ok", version="v2", problem="ui", roles={"UI_A": {"best": {"selection": opus}}})
+        bargs = argparse.Namespace(id="b-sb-mask", roles="UI_A,UI_B", args=[], script="",
+                                   capabilities=str(caps_file), complex=False)
+        with patch.object(profiles, "ranking", return_value=fake_v2):
+            with self.assertRaises(ValueError):
+                batches.batch(bargs, settings, {})
+        self.assertEqual(settings.path.read_text(encoding="utf-8"), before_disk)
+        # Same check with transient pin UI_B=Sol (project empty).
+        data["projects"][pkey] = {}
+        settings.write(data)
+        before_disk2 = settings.path.read_text(encoding="utf-8")
+        bargs_pin = argparse.Namespace(id="b-sb-pin", roles="UI_A,UI_B", args=[], script="",
+                                       capabilities=str(caps_file), complex=False)
+        with patch.object(profiles, "ranking", return_value=fake_v2):
+            with self.assertRaises(ValueError):
+                batches.batch(bargs_pin, settings, {"UI_B": sol})
+        self.assertEqual(settings.path.read_text(encoding="utf-8"), before_disk2)
+
+        # 2) C1: Custom save of single-side swap (UI_A=Opus against default UI_B=Opus) AND conflicting rollback rejected!
+        data = settings.load()
+        data["global"] = {}
+        data["projects"][pkey] = {}
+        data["profiles"] = {}
+        settings.write(data)
+        st0 = settings.state()
+        with self.assertRaises(SettingsError):
+            settings.change(dict(action="save", scope="project", revision=st0["revision"], roles={"UI_A": opus}))
+        # Rollback colliding with a later global UI edit must also fail closed keeping current valid settings.
+        st1 = settings.change(dict(action="save", scope="project", revision=st0["revision"], roles={"UI_A": sol}))
+        st2 = settings.change(dict(action="save", scope="project", revision=st1["revision"], roles={"UI_A": neon}))
+        st3 = settings.change(dict(action="save", scope="global", revision=st2["revision"], roles={"UI_B": sol}))
+        with self.assertRaises(SettingsError):
+            settings.change(dict(action="rollback", scope="project", revision=st3["revision"]))
+        self.assertEqual(settings.load()["projects"][pkey]["UI_A"], neon)
+
+        # 3) C4: Symmetric round-trip apply -> Undo #1 -> Undo #2 -> Undo #3 on partially tracked profile
+        # (roles=['BLUE','HOST'], tracking=['HOST'], follow=True) + unchanged role RED delisted!
+        data = settings.load()
+        data["global"] = {}
+        data["projects"][pkey] = {"BLUE": opus, "HOST": neon, "RED": neon}
+        data["profiles"] = {
+            pkey: dict(
+                mode="best", problem="routine", follow=True,
+                roles=["BLUE", "HOST"], tracking=["HOST"],
+                history={"BLUE": "v1", "HOST": "v1"},
+                routes={"BLUE": profiles.routes(opus, settings.models),
+                        "HOST": profiles.routes(neon, settings.models)},
+            )
+        }
+        settings.write(data)
+        st = settings.state()
+        # Apply personal with HOST=Sol AND unchanged RED=Neon (non-profile no-op -> excluded from changed!).
+        s_apply = settings.change(dict(action="personal", scope="project", revision=st["revision"],
+                                       roles={"HOST": sol, "RED": neon}))
+        self.assertEqual(settings.load()["previous"][pkey]["changed"], ["HOST"])
+        self.assertFalse(settings.load()["profiles"][pkey]["follow"])
+        self.assertEqual(settings.load()["profiles"][pkey]["tracking"], [])
+        self.assertEqual(s_apply["blocked"], {})
+        self.assertEqual(settings.overrides(True, kind="workflow", wanted={"HOST"})["HOST"]["model"], "gpt-6.2-sol")
+
+        # Undo #1: HOST restored & frozen in profile; follow==bool(tracking)==False; zero blocked; dispatch works!
+        s_u1 = settings.change(dict(action="rollback", scope="project", revision=s_apply["revision"]))
+        p_u1 = settings.load()["profiles"][pkey]
+        l_u1 = settings.load()["projects"][pkey]
+        self.assertEqual(l_u1["HOST"], neon)
+        self.assertEqual(p_u1["roles"], ["BLUE", "HOST"])
+        self.assertEqual(p_u1["follow"], bool(p_u1["tracking"]))
+        self.assertEqual(s_u1["blocked"], {})
+        self.assertEqual(settings.overrides(True, kind="workflow", wanted={"HOST"})["HOST"]["model"], "gemini-4-neon")
+
+        # Undo #2 (redo): HOST restored to Sol AND stripped cleanly from profile; zero blocked; dispatch works!
+        s_u2 = settings.change(dict(action="rollback", scope="project", revision=s_u1["revision"]))
+        p_u2 = settings.load()["profiles"][pkey]
+        l_u2 = settings.load()["projects"][pkey]
+        self.assertEqual(l_u2["HOST"], sol)
+        self.assertEqual(p_u2["roles"], ["BLUE"])
+        self.assertNotIn("HOST", p_u2["history"])
+        self.assertNotIn("HOST", p_u2["routes"])
+        self.assertEqual(s_u2["blocked"], {})
+        self.assertEqual(settings.overrides(True, kind="workflow", wanted={"HOST"})["HOST"]["model"], "gpt-6.2-sol")
+
+        # Undo #3: byte-identical to Undo #1!
+        s_u3 = settings.change(dict(action="rollback", scope="project", revision=s_u2["revision"]))
+        self.assertEqual(settings.load()["projects"][pkey], l_u1)
+        self.assertEqual(settings.load()["profiles"][pkey], p_u1)
+        self.assertEqual(s_u3["blocked"], {})
+
 
 if __name__ == "__main__":
     unittest.main()

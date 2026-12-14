@@ -87,6 +87,8 @@ export function profileCopy(locale) {
     personalApplyRole:p('应用此角色到此范围', 'Apply role to scope'),
     personalSwapTogether:p('与当前另一 UI 槽位互换，请点击下方一键应用成对生效', 'Swaps with the other UI slot — apply together below'),
     personalLoading:p('正在按需加载本机对比排名…', 'Loading local comparison rankings…'),
+    personalLoadError:p('本机对比排名加载失败，普通设置仍可正常编辑和保存。', 'Failed to load local comparison rankings. Regular settings remain editable.'),
+    personalRetry:p('重试加载排名', 'Retry loading rankings'),
     personalCopy:p('复制到自定义草稿', 'Copy personal picks to draft'),
     personalUnknownEffort:p('未记录强度', 'unknown effort'),
     personalDefaultEffort:p('基于未记录强度胜绩，套用目录默认强度', 'from unknown-effort wins, uses catalogue default effort'),

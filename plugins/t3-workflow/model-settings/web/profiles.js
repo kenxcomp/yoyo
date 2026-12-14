@@ -48,9 +48,14 @@ function check(label, checked, action) {
 
 function details(label, open, changed) {
   const box = element('details');
-  box.open = open;
+  box.open = !!open;
+  let last = box.open;
   box.append(element('summary', '', label));
-  if (changed) box.ontoggle = () => changed(box.open);
+  if (changed) box.ontoggle = () => {
+    if (box.open === last) return;
+    last = box.open;
+    changed(box.open);
+  };
   return box;
 }
 
@@ -189,7 +194,9 @@ function refreshControls(state, text, submit) {
 }
 
 let view = {};
+let personalGen = 0;
 export function resetProfile(keepPolicy = false) {
+  personalGen += 1;
   view = keepPolicy ? {policy:view.policy, strategy:view.strategy} : {};
 }
 export function pendingPolicy() {
@@ -209,11 +216,46 @@ export function consume(data, action, state, notify) {
     return true;
   }
   if (action === 'personalPreview') {
-    state.personal = data.personal;
-    view.personalLoading = false;
+    state.personal = data.personal ?? null;
+    view.personalStatus = 'loaded';
     return true;
   }
   return false;
+}
+
+export async function loadPersonalState(state, fetcher, onUpdate) {
+  if (view.personalStatus === 'loading') return false;
+  const gen = personalGen;
+  view.personalStatus = 'loading';
+  if (onUpdate) onUpdate();
+  try {
+    const data = await fetcher();
+    if (gen !== personalGen) return false;
+    state.personal = data?.personal ?? null;
+    view.personalStatus = 'loaded';
+  } catch {
+    if (gen !== personalGen) return false;
+    view.personalStatus = 'error';
+  }
+  if (onUpdate) onUpdate();
+  return view.personalStatus === 'loaded';
+}
+
+export function personalStatus() {
+  return view.personalStatus || 'idle';
+}
+
+async function fetchPersonalPreview() {
+  const res = await fetch('/api/state', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Panel-Token': location.hash.slice(1),
+    },
+    body: JSON.stringify({action: 'personalPreview'}),
+  });
+  if (!res.ok) throw new Error('personalPreview failed');
+  return res.json();
 }
 
 export function personalAssignments(personal) {
@@ -225,22 +267,24 @@ export function personalAssignments(personal) {
   return out;
 }
 
-function personalPanel(state, scope, roles, current, text, submit, copy, request, render) {
+function personalPanel(state, scope, roles, current, text, submit, copy, render) {
   const data = state.personal?.[scope] || (scope === 'global' ? state.personal?.global : state.personal?.project);
+  const status = state.personal ? 'loaded' : (view.personalStatus || 'idle');
   const box = details(text.personalTitle, !!view.personalOpen, open => {
     view.personalOpen = open;
-    if (!open) view.personalLoading = false;
-    if (open && !state.personal && !view.personalLoading) {
-      view.personalLoading = true;
-      render();
-      request({action: 'personalPreview'});
+    if (open && !state.personal && (view.personalStatus || 'idle') === 'idle') {
+      loadPersonalState(state, fetchPersonalPreview, render);
     }
   });
-  if (view.personalLoading) {
+  if (status === 'loading') {
     box.append(hint(text.personalLoading));
     return box;
   }
-  if (!state.personal) {
+  if (status === 'error') {
+    box.append(hint(text.personalLoadError), row(button(text.personalRetry, () => loadPersonalState(state, fetchPersonalPreview, render))));
+    return box;
+  }
+  if (status === 'idle') {
     box.append(hint(text.personalHint));
     return box;
   }
@@ -359,6 +403,6 @@ export function renderProfiles({state, scope, roles, current, request, discard, 
   if (state.rollback.includes(scope)) actions.append(button(text.undo, () => submit({action:'rollback', scope})));
   if (actions.childNodes.length) panel.append(actions);
   panel.append(refreshControls(state, text, submit));
-  container.replaceChildren(panel, personalPanel(state, scope, roles, current, text, submit, copy, request, render), accessPanel(state, text, submit));
+  container.replaceChildren(panel, personalPanel(state, scope, roles, current, text, submit, copy, render), accessPanel(state, text, submit));
   if (state.policy) container.append(strategy(state.policy, scope, text, request, render));
 }
