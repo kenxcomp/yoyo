@@ -40,7 +40,19 @@ def markdown(result):
              "Shadow comparisons cannot establish delivery safety.", ""]
     rows = [{"kind": kind, "outcome": label, "events": count}
             for kind in ("test", "rework", "feedback") for label, count in sorted(quality[kind].items())]
+    tg = quality.get("test_gate") or {}
+    tg_rows = []
+    if any(tg.get(k, 0) for k in ("blocked", "overrides", "full_runs", "full_failed", "full_duration_ms")) or tg.get("failure_causes"):
+        tg_rows.append({
+            "blocked": tg.get("blocked", 0),
+            "overrides": tg.get("overrides", 0),
+            "full_runs": tg.get("full_runs", 0),
+            "full_failed": tg.get("full_failed", 0),
+            "full_duration_ms": tg.get("full_duration_ms", 0),
+            "failure_causes": tg.get("failure_causes", {}),
+        })
     for title, group in (("Observed outcomes", {"groups": rows}),
+                         ("Test gate", {"groups": tg_rows}),
                          ("Reviewer contributions", quality["reviewers"]),
                          ("Policy comparisons", shadow["comparisons"]),
                          ("Reviewers omitted in shadow", shadow["omitted_reviewers"]),

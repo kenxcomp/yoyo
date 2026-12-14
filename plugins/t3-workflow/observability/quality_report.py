@@ -56,6 +56,8 @@ class QualityReport:
         self.stages = defaultdict(Counter)
         self.findings = Counter()
         self.outcomes = {kind: Counter() for kind in ("test", "rework", "feedback")}
+        self.test_gate = Counter(blocked=0, overrides=0, full_runs=0, full_failed=0, full_duration_ms=0)
+        self.failure_causes = Counter()
         self.feedback_tasks = Counter()
         self.reviewers = defaultdict(Counter)
         self.omitted = defaultdict(Counter)
@@ -82,6 +84,20 @@ class QualityReport:
                 policies.append(event)
             if kind in self.outcomes:
                 self.outcomes[kind][event["outcome"]] += 1
+            if kind == "test":
+                if event["outcome"] == "blocked":
+                    self.test_gate["blocked"] += 1
+                elif event["outcome"] == "override":
+                    self.test_gate["overrides"] += 1
+                if event.get("scope") in ("task-full", "repo-wide"):
+                    if event["outcome"] in ("ran", "failed"):
+                        self.test_gate["full_runs"] += 1
+                    if event["outcome"] == "failed":
+                        self.test_gate["full_failed"] += 1
+                    if isinstance(event.get("duration_ms"), int):
+                        self.test_gate["full_duration_ms"] += event["duration_ms"]
+                if event.get("failure_cause"):
+                    self.failure_causes[event["failure_cause"]] += 1
             if kind == "feedback":
                 feedback.add(event["outcome"])
         self.feedback_tasks.update(feedback)
@@ -156,6 +172,7 @@ class QualityReport:
         return dict(coverage=self.coverage, events=self.events, findings=self.findings, **details,
                     reviewers=ranked(self.reviewers, reviewer, "unique_p0_p1"),
                     feedback_tasks=self.feedback_tasks, **self.outcomes,
+                    test_gate=dict(self.test_gate, failure_causes=dict(self.failure_causes)),
                     shadow=dict(shadow,
                                 comparisons=ranked(self.comparisons, comparison, "omitted_unique_p0_p1"),
                                 omitted_reviewers=ranked(self.omitted, reviewer, "unique_p0_p1")))

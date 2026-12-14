@@ -6,8 +6,9 @@
 #   bash plugins/t3-workflow/scripts/install-skills.sh --claude         # symlink into ~/.claude/skills/
 #   bash plugins/t3-workflow/scripts/install-skills.sh --project <repo> # symlink into <repo>/.agents/skills/
 #   bash plugins/t3-workflow/scripts/install-skills.sh --target <dir>   # symlink into custom skills dir
-#   bash plugins/t3-workflow/scripts/install-skills.sh --check          # verify installation
-#   bash plugins/t3-workflow/scripts/install-skills.sh --uninstall      # remove symlinks created by this plugin
+#   bash plugins/t3-workflow/scripts/install-skills.sh --with-hooks     # also install PreToolUse test-gate hooks (Claude/Antigravity/Codex)
+#   bash plugins/t3-workflow/scripts/install-skills.sh --check          # verify installation (add --with-hooks to check hooks too)
+#   bash plugins/t3-workflow/scripts/install-skills.sh --uninstall      # remove symlinks (add --with-hooks to uninstall hooks too)
 #
 # Compatible with macOS bash 3.2.
 
@@ -44,13 +45,16 @@ is_owned_symlink() {
 
 TARGET_DIR="$HOME/.agents/skills"
 MODE="install"
+WITH_HOOKS=0
+HOOK_PROJECT=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --project)
       [ $# -ge 2 ] && [ -n "${2:-}" ] || die "--project requires a repo path"
       case "$2" in /*) _proj_p="$2" ;; *) _proj_p="./$2" ;; esac
-      TARGET_DIR="$(cd -- "$_proj_p" && pwd -P)/.agents/skills" || die "invalid --project path: $2"
+      HOOK_PROJECT="$(cd -- "$_proj_p" && pwd -P)" || die "invalid --project path: $2"
+      TARGET_DIR="$HOOK_PROJECT/.agents/skills"
       shift 2
       ;;
     --claude)
@@ -62,23 +66,24 @@ while [ $# -gt 0 ]; do
       TARGET_DIR="$2"
       shift 2
       ;;
+    --with-hooks) WITH_HOOKS=1; shift ;;
     --check)     MODE="check"; shift ;;
     --uninstall) MODE="uninstall"; shift ;;
-    -h|--help)   sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)   sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *)           die "unknown arg: $1" ;;
   esac
 done
 
 if [ "$MODE" != uninstall ]; then
-  for f in scripts/{t3-flow.py,t3-insights.py,t3-policy.py,t3-quality.py,t3-recommend.py,t3-workflow-state.sh} scripts/{t3-autonomous-state,t3-handoff,t3-handoff-thread,t3-delegate-dispatch}.sh \
+  for f in scripts/{t3-flow.py,t3-insights.py,t3-policy.py,t3-quality.py,t3-recommend.py,t3-test-gate.py,t3-workflow-state.sh} scripts/{t3-autonomous-state,t3-handoff,t3-handoff-thread,t3-delegate-dispatch}.sh \
            model-settings/{panel,settings,batches,bridge,profiles}.py \
            model-settings/web/{index.html,app.js,elements.js,i18n.js,style.css,profile-copy.js,profiles.js,profiles.css} \
            recommendations/{__init__,cache,evidence,panel}.py \
-           policy/{__init__,preferences,routing,dispatch,standard}.py \
+           policy/{__init__,preferences,routing,dispatch,standard,test_gate}.py \
            communication/{__init__,contracts,delivery,state,cards,store,evidence}.py \
            observability/{__init__,__main__,report,store,insights,quality,quality_report,retention}.py \
            references/{communication,stage2,stage3,delivery,incident,insights,observability,model-calibration,policy,standard}.md \
-           references/recommend-example.json references/{command,event,risk,strategy,quality-event,disposition}.schema.json; do
+           references/recommend-example.json references/{command,event,risk,strategy,quality-event,disposition,test-policy}.schema.json; do
     [ -r "$PLUGIN_ROOT/$f" ] || die "missing workflow resource: $f"
   done
 fi
@@ -110,6 +115,13 @@ case "$MODE" in
       printf 'INSTALLED %s -> %s\n' "$dst" "$src"
     done
     printf 'PLUGIN_ROOT=%s\n' "$PLUGIN_ROOT"
+    if [ "$WITH_HOOKS" -eq 1 ]; then
+      if [ -n "$HOOK_PROJECT" ]; then
+        python3 -B "$PLUGIN_ROOT/scripts/t3-test-gate.py" install-hooks --all --project "$HOOK_PROJECT" || die "failed to install project test-gate hooks"
+      else
+        python3 -B "$PLUGIN_ROOT/scripts/t3-test-gate.py" install-hooks --all || die "failed to install user test-gate hooks"
+      fi
+    fi
     printf 'Note: restart your T3 Code agent session ("Restart agent session") so the new skills appear.\n'
     ;;
   uninstall)
@@ -128,6 +140,13 @@ case "$MODE" in
         printf 'SKIPPED %s (not a symlink; preserved)\n' "$dst"
       fi
     done
+    if [ "$WITH_HOOKS" -eq 1 ]; then
+      if [ -n "$HOOK_PROJECT" ]; then
+        python3 -B "$PLUGIN_ROOT/scripts/t3-test-gate.py" install-hooks --all --project "$HOOK_PROJECT" --uninstall || die "failed to uninstall project test-gate hooks"
+      else
+        python3 -B "$PLUGIN_ROOT/scripts/t3-test-gate.py" install-hooks --all --uninstall || die "failed to uninstall user test-gate hooks"
+      fi
+    fi
     ;;
   check)
     ok=1
@@ -153,6 +172,13 @@ case "$MODE" in
         ok=0
       fi
     done
+    if [ "$WITH_HOOKS" -eq 1 ]; then
+      if [ -n "$HOOK_PROJECT" ]; then
+        python3 -B "$PLUGIN_ROOT/scripts/t3-test-gate.py" install-hooks --all --project "$HOOK_PROJECT" --check || ok=0
+      else
+        python3 -B "$PLUGIN_ROOT/scripts/t3-test-gate.py" install-hooks --all --check || ok=0
+      fi
+    fi
     [ "$ok" -eq 1 ] || exit 1
     ;;
 esac

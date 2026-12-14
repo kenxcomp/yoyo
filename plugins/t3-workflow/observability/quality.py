@@ -35,7 +35,7 @@ def validate(event):
             continue
         field(value, spec, name)
         if "minimum" in spec:
-            require(spec["minimum"] <= value <= spec["maximum"], "invalid policy version")
+            require(spec["minimum"] <= value <= spec["maximum"], "value out of range for " + name)
     if "assessment" in event and "risk" in event:
         require(event["risk"] == event["assessment"]["impact"], "inconsistent risk assessment")
 

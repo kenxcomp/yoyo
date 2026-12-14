@@ -4183,6 +4183,25 @@ cmd_verify_final_gate() {
     exit 1
   fi
 
+  # 5. If a worktree-private t3-workflow-state.json exists, fail closed when a prior final-gate test failure lacks root-cause diagnosis.
+  wf_gdir=$(git rev-parse --git-dir 2>/dev/null || true)
+  case "$wf_gdir" in /*) ;; '') ;; *) wf_gdir="$(pwd -P)/$wf_gdir" ;; esac
+  wf_state_file=""
+  [ -n "$wf_gdir" ] && [ -f "$wf_gdir/t3-workflow-state.json" ] && [ ! -L "$wf_gdir/t3-workflow-state.json" ] && wf_state_file="$wf_gdir/t3-workflow-state.json"
+  if [ -n "$wf_state_file" ]; then
+    wf_pending=$(perl -MJSON::PP -e '
+      open(my $fh, "<:raw", $ARGV[0]) or exit 0;
+      local $/; my $raw = <$fh>; close $fh;
+      my $j = eval { JSON::PP->new->utf8->decode($raw) };
+      exit 0 unless ref($j) eq "HASH" && ref($j->{testGate}) eq "HASH";
+      print "1\n" if defined $j->{testGate}{pendingFailureDiagnosis};
+    ' -- "$wf_state_file" 2>/dev/null || true)
+    if [ "$wf_pending" = "1" ]; then
+      printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=1\nREASON=unresolved final test failure diagnosis required (run t3-test-gate.py record-failure-cause)\n' "$head" "$base_sha"
+      exit 1
+    fi
+  fi
+
   printf 'FINAL_GATE_OK=1\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nDIFF_CHECK=clean\nCONVERGENCE_RECORDED=1\nPOST_REBASE_CONFIRMED=%s\n' \
     "$head" "$base_sha" "$post_reb"
 }

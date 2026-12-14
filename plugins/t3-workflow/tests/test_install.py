@@ -74,6 +74,9 @@ class Installation(unittest.TestCase):
     def test_missing_runtime_resource_fails_check(self):
         for name, file in (
             ("t3-workflow", "policy/standard.py"),
+            ("t3-workflow", "policy/test_gate.py"),
+            ("t3-workflow", "scripts/t3-test-gate.py"),
+            ("t3-workflow", "references/test-policy.schema.json"),
             ("t3-workflow", "recommendations/evidence.py"),
             ("t3-workflow", "model-settings/web/profiles.js"),
             ("t3-workflow", "references/quality-event.schema.json"),

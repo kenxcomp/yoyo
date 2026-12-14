@@ -37,7 +37,7 @@ def workflow(root, *args):
 
 
 def fingerprint(state):
-    return digest({k: v for k, v in state.items() if k != "updatedAt"})
+    return digest({k: v for k, v in state.items() if k not in ("updatedAt", "testGate")})
 
 
 def plan_guard(root, current):
@@ -157,6 +157,9 @@ def verify_success(record, event):
     check_checkout(root, record, head)
     check_owner(root, record, state)
     require(record["authorized"], "implementation not authorized")
+    tg = state.get("testGate") or {}
+    require(tg.get("pendingFailureDiagnosis") is None,
+            "unresolved final test failure diagnosis required")
     if record.get("recoveryTest") and stage >= 2:
         require(any(s.startswith("recovery:") and s[9:].strip() for s in
                     state["planCalibration"]["verifiedTests"]), "missing recovery verification")
@@ -200,7 +203,8 @@ def project(state, role):
                 "contract not ready")
         brief = dict(contractSha=sha, goal=meta["taskTitle"])
         if role == "red":
-            brief.update(testCommand=meta["testCommand"], expectedTestIds=meta["expectedTestIds"])
+            brief.update(testCommand=meta["testCommand"], expectedTestIds=meta["expectedTestIds"],
+                         testScope="focused-only")
         return brief
     require(role in ("stage2", "stage3"), "unknown projection")
     keys = ["taskTitle", "targetBranch", "baseRef", "expectedBaseSha", "taskDir", "planDocRef",
@@ -210,6 +214,7 @@ def project(state, role):
     data = {key: meta[key] for key in keys if meta[key] != ""}
     data["buildOutputs"] = [b["path"] for b in state["ownership"]["buildOutputs"]
                             if b["disposition"] != "cleaned"]
+    data["testScope"] = (state.get("testGate") or {}).get("scope", "focused-only")
     if role == "stage3":
         data["crFocusNotes"] = state["planCalibration"]["crFocusNotes"]
     else:

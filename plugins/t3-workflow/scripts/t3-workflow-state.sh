@@ -19,6 +19,7 @@
 #                                                               (read-only: exact-byte literal-pathspec HEAD blob hash)
 #   record-calibration (--file JSON | --json STR) [--allow-dirty]
 #                                                               (record Implementation-vs-Plan calibration)
+#   update-test-gate (--file JSON | --json STR)                 (atomically update validated testGate section)
 #   check-stage-ready --for (stage2|stage3|cleanup)             (read-only: single-snapshot preflight gate; 0=ready, 1=not ready, 2=error)
 #   reset --confirm [--force]                                   (archive/remove state file)
 #
@@ -291,6 +292,10 @@ run_state_perl() {
     my %VALID_SIM_DISP = map { $_ => 1 } qw(active closed deleted retained);
     my %VALID_BO_KIND = map { $_ => 1 } qw(derived-data test-output other);
     my %VALID_BO_DISP = map { $_ => 1 } qw(active cleaned retained);
+    my %VALID_TG_SCOPE   = map { $_ => 1 } qw(focused-only final-gate);
+    my %VALID_TG_PURPOSE = map { $_ => 1 } qw(stage3-final stage2-final direct-final standard-final override);
+    my %VALID_TG_TIER    = map { $_ => 1 } qw(task-full repo-wide);
+    my %VALID_TG_CAUSE   = map { $_ => 1 } qw(focused-scope-gap cross-module-regression red-spec-mismatch flaky-or-env stale-fixture-or-state);
 
     my $req_str = sub {
       my ($n, $w) = @_;
@@ -334,6 +339,22 @@ run_state_perl() {
       $n->[1] = $int_str;
       return int($int_str);
     };
+    my $req_nonneg_int = sub {
+      my ($n, $w) = @_;
+      fail2("$w must be a non-negative integer") unless defined($n) && $n->[0] eq "num";
+      my $raw = $n->[1];
+      fail2("$w must be a non-negative integer (got '\''$raw'\'')")
+        unless $raw =~ /\A([0-9]+)\z/;
+      fail2("$w out of safe integer range (got '\''$raw'\'')") if length($raw) > 16;
+      return int($raw);
+    };
+    my $req_sha = sub {
+      my ($n, $w) = @_;
+      my $s = $req_str->($n, $w);
+      fail2("$w must be a 40-64 hex commit SHA (got '\''$s'\'')")
+        unless $s =~ /\A[0-9a-f]{40,64}\z/;
+      return $s;
+    };
     my $req_str_arr = sub {
       my ($n, $w) = @_;
       fail2("$w must be an array of strings") unless defined($n) && $n->[0] eq "arr";
@@ -364,6 +385,18 @@ run_state_perl() {
     my $A = sub { ["arr", $_[0] || []] };
     my $O = sub { ["obj", $_[0] || {}] };
     my $NULL = sub { ["null", undef] };
+
+    my $default_test_gate_ast = sub {
+      return $O->({
+        scope                   => $S->("focused-only"),
+        lease                   => $NULL->(),
+        verifiedFullRuns        => $A->([]),
+        pendingFailureDiagnosis => $NULL->(),
+        failureHistory          => $A->([]),
+        overrides               => $A->([]),
+        blockedCount            => $N->(0),
+      });
+    };
 
     my $default_cal_ast = sub {
       return $O->({
@@ -443,6 +476,7 @@ run_state_perl() {
           simulators   => $A->([]),
           buildOutputs => $A->([]),
         }),
+        testGate => $default_test_gate_ast->(),
       });
     };
 
@@ -501,9 +535,84 @@ run_state_perl() {
       fail2("invalid $w.disposition '\''$dp'\''") unless $VALID_BO_DISP{$dp};
     };
 
+    my $validate_test_gate_ast = sub {
+      my ($n, $w) = @_;
+      my $h = $req_obj_keys->($n, $w, [qw(scope lease verifiedFullRuns pendingFailureDiagnosis failureHistory overrides blockedCount)]);
+      my $sc = $req_str->($h->{scope}, "$w.scope");
+      fail2("invalid $w.scope '\''$sc'\''") unless $VALID_TG_SCOPE{$sc};
+      if ($h->{lease}[0] ne "null") {
+        my $ls = $req_obj_keys->($h->{lease}, "$w.lease", [qw(headSha purpose allowRepoWide remainingRuns reason issuedAt expiresAt)]);
+        $req_sha->($ls->{headSha}, "$w.lease.headSha");
+        my $pur = $req_str->($ls->{purpose}, "$w.lease.purpose");
+        fail2("invalid $w.lease.purpose '\''$pur'\''") unless $VALID_TG_PURPOSE{$pur};
+        $req_bool->($ls->{allowRepoWide}, "$w.lease.allowRepoWide");
+        $req_pos_int->($ls->{remainingRuns}, "$w.lease.remainingRuns");
+        $req_nonempty_str->($ls->{reason}, "$w.lease.reason");
+        $req_nonempty_str->($ls->{issuedAt}, "$w.lease.issuedAt");
+        $req_str->($ls->{expiresAt}, "$w.lease.expiresAt");
+      }
+      fail2("$w.verifiedFullRuns must be array") unless $h->{verifiedFullRuns}[0] eq "arr";
+      for my $i (0 .. $#{$h->{verifiedFullRuns}[1]}) {
+        my $vh = $req_obj_keys->($h->{verifiedFullRuns}[1][$i], "$w.verifiedFullRuns[$i]", [qw(headSha tier commandHash commandSummary durationMs recordedAt)]);
+        $req_sha->($vh->{headSha}, "$w.verifiedFullRuns[$i].headSha");
+        my $tr = $req_str->($vh->{tier}, "$w.verifiedFullRuns[$i].tier");
+        fail2("invalid $w.verifiedFullRuns[$i].tier '\''$tr'\''") unless $VALID_TG_TIER{$tr};
+        $req_nonempty_str->($vh->{commandHash}, "$w.verifiedFullRuns[$i].commandHash");
+        $req_str->($vh->{commandSummary}, "$w.verifiedFullRuns[$i].commandSummary");
+        $req_nonneg_int->($vh->{durationMs}, "$w.verifiedFullRuns[$i].durationMs");
+        $req_nonempty_str->($vh->{recordedAt}, "$w.verifiedFullRuns[$i].recordedAt");
+      }
+      if ($h->{pendingFailureDiagnosis}[0] ne "null") {
+        my $pf = $req_obj_keys->($h->{pendingFailureDiagnosis}, "$w.pendingFailureDiagnosis", [qw(headSha tier commandHash commandSummary exitCode durationMs failedAt diagnosisRequired)]);
+        $req_sha->($pf->{headSha}, "$w.pendingFailureDiagnosis.headSha");
+        my $tr = $req_str->($pf->{tier}, "$w.pendingFailureDiagnosis.tier");
+        fail2("invalid $w.pendingFailureDiagnosis.tier '\''$tr'\''") unless $VALID_TG_TIER{$tr};
+        $req_nonempty_str->($pf->{commandHash}, "$w.pendingFailureDiagnosis.commandHash");
+        $req_str->($pf->{commandSummary}, "$w.pendingFailureDiagnosis.commandSummary");
+        $req_pos_int->($pf->{exitCode}, "$w.pendingFailureDiagnosis.exitCode");
+        $req_nonneg_int->($pf->{durationMs}, "$w.pendingFailureDiagnosis.durationMs");
+        $req_nonempty_str->($pf->{failedAt}, "$w.pendingFailureDiagnosis.failedAt");
+        $req_bool->($pf->{diagnosisRequired}, "$w.pendingFailureDiagnosis.diagnosisRequired");
+      }
+      fail2("$w.failureHistory must be array") unless $h->{failureHistory}[0] eq "arr";
+      for my $i (0 .. $#{$h->{failureHistory}[1]}) {
+        my $fh = $req_obj_keys->($h->{failureHistory}[1][$i], "$w.failureHistory[$i]", [qw(headSha tier commandHash exitCode durationMs failedAt causeCategory summary preventionHint diagnosedAt)]);
+        $req_sha->($fh->{headSha}, "$w.failureHistory[$i].headSha");
+        my $tr = $req_str->($fh->{tier}, "$w.failureHistory[$i].tier");
+        fail2("invalid $w.failureHistory[$i].tier '\''$tr'\''") unless $VALID_TG_TIER{$tr};
+        $req_nonempty_str->($fh->{commandHash}, "$w.failureHistory[$i].commandHash");
+        $req_pos_int->($fh->{exitCode}, "$w.failureHistory[$i].exitCode");
+        $req_nonneg_int->($fh->{durationMs}, "$w.failureHistory[$i].durationMs");
+        $req_nonempty_str->($fh->{failedAt}, "$w.failureHistory[$i].failedAt");
+        my $cc = $req_str->($fh->{causeCategory}, "$w.failureHistory[$i].causeCategory");
+        fail2("invalid $w.failureHistory[$i].causeCategory '\''$cc'\''") unless $VALID_TG_CAUSE{$cc};
+        $req_nonempty_str->($fh->{summary}, "$w.failureHistory[$i].summary");
+        $req_nonempty_str->($fh->{preventionHint}, "$w.failureHistory[$i].preventionHint");
+        $req_nonempty_str->($fh->{diagnosedAt}, "$w.failureHistory[$i].diagnosedAt");
+      }
+      fail2("$w.overrides must be array") unless $h->{overrides}[0] eq "arr";
+      for my $i (0 .. $#{$h->{overrides}[1]}) {
+        my $ov = $req_obj_keys->($h->{overrides}[1][$i], "$w.overrides[$i]", [qw(headSha allowRepoWide reason grantedAt)]);
+        $req_sha->($ov->{headSha}, "$w.overrides[$i].headSha");
+        $req_bool->($ov->{allowRepoWide}, "$w.overrides[$i].allowRepoWide");
+        $req_nonempty_str->($ov->{reason}, "$w.overrides[$i].reason");
+        $req_nonempty_str->($ov->{grantedAt}, "$w.overrides[$i].grantedAt");
+      }
+      $req_nonneg_int->($h->{blockedCount}, "$w.blockedCount");
+    };
+
     my $validate_state_ast = sub {
       my ($ast) = @_;
-      my $s = $req_obj_keys->($ast, "state", [qw(schemaVersion worktreeRoot gitCommonDir taskBranch stage createdAt updatedAt taskMeta mergeState planCalibration crState ownership)]);
+      fail2("state must be a JSON object") unless defined($ast) && $ast->[0] eq "obj";
+      my $s = $ast->[1];
+      my @core = qw(schemaVersion worktreeRoot gitCommonDir taskBranch stage createdAt updatedAt taskMeta mergeState planCalibration crState ownership);
+      my %allowed = map { $_ => 1 } (@core, "testGate");
+      for my $k (@core) { fail2("state.$k is required") unless exists $s->{$k}; }
+      for my $k (keys %$s) { fail2("unknown key state.$k") unless $allowed{$k}; }
+      if (!exists $s->{testGate}) {
+        $s->{testGate} = $default_test_gate_ast->();
+      }
+      $validate_test_gate_ast->($s->{testGate}, "testGate");
       fail2("unsupported schemaVersion") unless $req_pos_int->($s->{schemaVersion}, "schemaVersion") == 1;
       $req_nonempty_str->($s->{worktreeRoot}, "worktreeRoot");
       $req_nonempty_str->($s->{gitCommonDir}, "gitCommonDir");
@@ -581,6 +690,9 @@ run_state_perl() {
         if ($k eq "planCalibration") {
           fail2("planCalibration cannot be modified via init/patch — use record-calibration");
         }
+        if ($k eq "testGate") {
+          fail2("testGate cannot be modified via init/patch — use update-test-gate");
+        }
         fail2("cannot modify top-level key '\''$k'\'' via patch (use upsert-* for ownership)") unless $allowed{$k};
       }
       if (exists $p->{stage}) {
@@ -591,6 +703,11 @@ run_state_perl() {
           fail2("cannot enter stage3-cr-pr before record-calibration passes");
         }
         $ast->[1]{stage} = $p->{stage};
+        if ($ns eq "stage1-planning" || $ns eq "stage2-implementing" || $ns eq "stage2-calibrated" || $ns eq "stage3-cr-pr") {
+          $ast->[1]{testGate} = $default_test_gate_ast->() unless exists $ast->[1]{testGate};
+          $ast->[1]{testGate}[1]{scope} = $S->("focused-only");
+          $ast->[1]{testGate}[1]{lease} = $NULL->();
+        }
         if ($ns eq "stage1-planning") {
           $ast->[1]{planCalibration} = $default_cal_ast->();
           if ($ast->[1]{mergeState}[1]{lastVerifiedStage}[1] eq "calibrated") {
@@ -704,6 +821,22 @@ run_state_perl() {
       $ast->[1]{updatedAt} = $S->($now);
       $validate_state_ast->($ast);
       $commit_ast_atomically->($st_file, $ast);
+      exit 0;
+    }
+
+    if ($op eq "update-test-gate") {
+      my ($st_file, $in_file, $wt_raw, $branch_raw, $now) = @ARGV;
+      my ($wt, $branch) = ($dec_utf8->($wt_raw), $dec_utf8->($branch_raw));
+      my $ast = $read_typed_file->($st_file, "state");
+      $validate_state_ast->($ast);
+      $check_identity->($ast, $wt, $branch, 0);
+      my $tg_ast = $read_typed_file->($in_file, "testGate payload");
+      $validate_test_gate_ast->($tg_ast, "testGate");
+      $ast->[1]{testGate} = $tg_ast;
+      $ast->[1]{updatedAt} = $S->($now);
+      $validate_state_ast->($ast);
+      $commit_ast_atomically->($st_file, $ast);
+      print "TEST_GATE_SCOPE=" . $tg_ast->[1]{scope}[1] . "\n";
       exit 0;
     }
 
@@ -945,6 +1078,9 @@ run_state_perl() {
         my $active_del = scalar(grep { $_->[1]{terminalState}[1] eq "active" } @{$ow->{allDelegates}[1]});
         fail2("cannot record passing calibration while $active_del active delegate(s) remain")
           if $active_del > 0;
+        if (exists $ast->[1]{testGate} && $ast->[1]{testGate}[1]{pendingFailureDiagnosis}[0] ne "null") {
+          fail2("cannot record passing calibration while testGate.pendingFailureDiagnosis is unresolved (run t3-test-gate.py record-failure-cause)");
+        }
         fail2("calibration.taskDir ($tdir) must match taskMeta.taskDir ($tm->{taskDir}[1])")
           if $tdir ne $tm->{taskDir}[1];
         fail2("calibration.planDocRef ($pdoc) must match taskMeta.planDocRef ($tm->{planDocRef}[1])")
@@ -1053,6 +1189,11 @@ run_state_perl() {
         out_line("REPLAY_SLOT_COUNT=" . scalar(@{$ow->{replaySlots}}));
         out_line("SIMULATOR_COUNT=" . scalar(@{$ow->{simulators}}));
         out_line("BUILD_OUTPUT_COUNT=" . scalar(@{$ow->{buildOutputs}}));
+        my $tg = $plain->{testGate};
+        out_line("TEST_GATE_SCOPE=$tg->{scope}");
+        out_line("TEST_GATE_BLOCKED_COUNT=$tg->{blockedCount}");
+        out_line("TEST_GATE_PENDING_DIAGNOSIS=" . (defined($tg->{pendingFailureDiagnosis}) ? 1 : 0));
+        out_line("TEST_GATE_VERIFIED_FULL_COUNT=" . scalar(@{$tg->{verifiedFullRuns}}));
         exit 0;
       }
       if (length $section) {
@@ -1121,6 +1262,9 @@ run_state_perl() {
         $check_stage2_prereqs->();
         push @errs, "activeMergeIntent is still open" if $has_ami;
         push @errs, "active non-terminal delegates remain ($active_del)" if $active_del > 0;
+        if (defined($plain->{testGate}{pendingFailureDiagnosis})) {
+          push @errs, "unresolved final test failure diagnosis required (run t3-test-gate.py record-failure-cause)";
+        }
         my $cst = $pc->{status};
         push @errs, "planCalibration.status is '\''$cst'\'' (must be passed or passed-with-notes)"
           unless $cst eq "passed" || $cst eq "passed-with-notes";
@@ -1158,6 +1302,9 @@ run_state_perl() {
       } elsif ($for_stage eq "cleanup") {
         push @errs, "activeMergeIntent is still open" if $has_ami;
         push @errs, "active non-terminal delegates remain ($active_del)" if $active_del > 0;
+        if (defined($plain->{testGate}{pendingFailureDiagnosis})) {
+          push @errs, "unresolved final test failure diagnosis required (run t3-test-gate.py record-failure-cause)";
+        }
       } else {
         fail2("unknown --for stage '\''$for_stage'\''");
       }
@@ -1400,7 +1547,7 @@ cmd_reset() {
 
 sub="${1:-}"
 case "$sub" in
-  init|patch|upsert-delegate|upsert-replay|upsert-simulator|upsert-build-output|record-calibration|reset)
+  init|patch|upsert-delegate|upsert-replay|upsert-simulator|upsert-build-output|record-calibration|update-test-gate|reset)
     [ -n "${T3_WF_LOCK_HELD:-}" ] || with_state_lock "$@" ;;
   check-stage-ready)
     if [ -z "${T3_WF_LOCK_HELD:-}" ]; then
@@ -1424,6 +1571,7 @@ case "$sub" in
   upsert-build-output) cmd_upsert upsert-build-output "$@" ;;
   compute-red-tree)    cmd_compute_red_tree "$@" ;;
   record-calibration)  cmd_record_calibration "$@" ;;
+  update-test-gate)    cmd_upsert update-test-gate "$@" ;;
   check-stage-ready)   cmd_check_stage_ready "$@" ;;
   reset)               cmd_reset "$@" ;;
   ''|-h|--help|help)   sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//' ;;

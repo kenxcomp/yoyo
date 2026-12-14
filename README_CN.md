@@ -28,7 +28,7 @@
 )
 ```
 
-检查结果应有 11 行 `OK`，每行对应一个技能。安装脚本会在 `~/.agents/skills/` 下创建符号链接，请保留克隆的仓库目录。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
+检查结果应有 11 行 `OK`，每行对应一个技能。安装脚本会在 `~/.agents/skills/` 下创建符号链接，请保留克隆的仓库目录。如需开启 Claude Code / Antigravity / Codex 进程级分层测试硬拦截（仅对活跃 Yoyo 任务生效，中途禁跑全量、同提交不重复全量、最终异常强制记录根因），在安装 `t3-workflow` 时附加 `--with-hooks`（或单独运行 `python3 -B plugins/t3-workflow/scripts/t3-test-gate.py install-hooks --all`；自定义测试脚本可在仓库放 `.t3-test-policy.json` 或在 `~/.config/t3-workflow/test-policy.json` 按项目覆盖）。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
 
 > 用 `/t3-model-settings` 打开当前项目的模型设置。
 
