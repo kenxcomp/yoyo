@@ -22,7 +22,7 @@
 #   ack-rules FP [--base REF] [--autonomous-session SESSION_ID] [--ignore-project-config] [NOTE...]
 #   downgrade-p1 P1_APPEAL_FP (--all | --classes C1,C2) [--base REF] [--autonomous-session SESSION_ID] [--ignore-project-config] --reason TEXT
 #   accept-risk RISK_FP (--all | --classes C1,C2) [--base REF] [--ignore-project-config] [--scope-boundary TEXT] [--autonomous-session SESSION_ID] --reason TEXT
-#   adjudicate-scope DISPUTE_FP --classes C1[,C2] --decision out-of-scope|downgrade-to-risk|must-fix --user-confirmed --reason TEXT --evidence TEXT [--scope-boundary TEXT] [--base REF] [--ignore-project-config]
+#   adjudicate-scope DISPUTE_FP --classes C1[,C2] --decision out-of-scope|downgrade-to-risk|must-fix (--user-confirmed | --autonomous-session SESSION_ID) --reason TEXT --evidence TEXT [--scope-boundary TEXT] [--base REF] [--ignore-project-config]
 #   mark-converged [--post-rebase] [--base REF] [--round ROUND_DIR] [--ignore-project-config]
 #   verify-final-gate --base REF [--head SHA] [--ignore-project-config]
 #   release-state get | set KEY=VAL... | clear
@@ -1844,7 +1844,7 @@ write_prompt() {
     printf -- '- Never re-report a ledger class unless its fix is incomplete or regressed — then set reopens to its id (e.g. "C3") and fill still_wrong.\n'
     printf -- '- Never re-report classes noted as deferred / accepted / wontfix.\n'
     printf -- '- For classes noted as accepted-risk (known risk): skip ONLY within the exact user-confirmed instances, edge-case trigger/impact scope, AND any recorded `policy-boundary` — do NOT reopen an accepted class for another sub-rule combination that stays inside that accepted policy boundary without changing risk nature (e.g. still zero bad writes / same failure class); MUST still reopen with the original Cn id if new commits/rebases add new write/corruption paths, break the policy boundary, or escalate severity (e.g. to P0/P1).\n'
-    printf -- '- For classes noted as scope-excluded (confirmed by user): do NOT re-report within the recorded out-of-scope boundary; place any related note in out_of_scope[] unless new code clearly violates an in-scope contract.\n'
+    printf -- '- For classes noted as scope-excluded (confirmed by user or recorded autonomous-mode ruling): do NOT re-report within the recorded out-of-scope boundary; place any related note in out_of_scope[] unless new code clearly violates an in-scope contract.\n'
     printf '\nWHAT TO REPORT\n'
     printf -- '- Only definite, actionable correctness, data-safety, concurrency or performance bugs introduced or left incomplete by this change.\n'
     printf -- '- Report bug CLASSES, not isolated lines: pattern, EVERY instance in scope, systematic fix, and prevention at source.\n'
@@ -4010,13 +4010,14 @@ cmd_adjudicate_scope() {
     ''|-*) die "adjudicate-scope: DISPUTE_FP positional argument is required before flags" ;;
     *) shift ;;
   esac
-  classes_arg=""; decision_arg=""; user_confirmed=0; reason_arg=""; evidence_arg=""
+  classes_arg=""; decision_arg=""; user_confirmed=0; auto_sess_arg=""; auto_sess_passed=0; reason_arg=""; evidence_arg=""
   scope_arg=""; scope_passed=0; base_arg=""; ign_arg=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --classes) [ $# -ge 2 ] || die "adjudicate-scope: --classes requires a comma-separated list"; classes_arg="$2"; shift 2 ;;
       --decision) [ $# -ge 2 ] || die "adjudicate-scope: --decision requires out-of-scope|downgrade-to-risk|must-fix"; decision_arg="$2"; shift 2 ;;
       --user-confirmed) user_confirmed=1; shift ;;
+      --autonomous-session) [ $# -ge 2 ] || die "adjudicate-scope: --autonomous-session requires a session id"; auto_sess_arg="$2"; auto_sess_passed=1; shift 2 ;;
       --reason) [ $# -ge 2 ] || die "adjudicate-scope: --reason requires text"; reason_arg="$2"; shift 2 ;;
       --evidence) [ $# -ge 2 ] || die "adjudicate-scope: --evidence requires text"; evidence_arg="$2"; shift 2 ;;
       --scope-boundary) [ $# -ge 2 ] || die "adjudicate-scope: --scope-boundary requires text"; scope_arg="$2"; scope_passed=1; shift 2 ;;
@@ -4027,7 +4028,18 @@ cmd_adjudicate_scope() {
     esac
   done
   resolve_knobs "$ign_arg"
-  [ "$user_confirmed" -eq 1 ] || die "adjudicate-scope: --user-confirmed is mandatory — scope/severity adjudication requires explicit user ruling (agent self-approval is forbidden)"
+  if [ "$user_confirmed" -eq 1 ] && [ "$auto_sess_passed" -eq 1 ]; then
+    die "adjudicate-scope: pass either --user-confirmed or --autonomous-session, not both"
+  fi
+  if [ "$user_confirmed" -eq 0 ] && [ "$auto_sess_passed" -eq 0 ]; then
+    die "adjudicate-scope: --user-confirmed (or --autonomous-session SESSION_ID in opt-in autonomous mode) is mandatory — silent agent self-approval is forbidden"
+  fi
+  auto_sess_clean=""
+  if [ "$auto_sess_passed" -eq 1 ]; then
+    auto_sess_clean=$(printf '%s' "$auto_sess_arg" | tr -d '\r\n')
+    perl -e 'exit($ARGV[0] =~ /\A[A-Za-z0-9][A-Za-z0-9._:-]{3,79}\z/ && $ARGV[0] !~ /\.\./ ? 0 : 1)' -- "$auto_sess_clean" \
+      || die "adjudicate-scope: invalid --autonomous-session id '$auto_sess_clean'"
+  fi
   [ -n "$classes_arg" ] || die "adjudicate-scope: --classes C1[,C2] is required"
   case "$decision_arg" in
     out-of-scope|downgrade-to-risk|must-fix) ;;
@@ -4100,18 +4112,26 @@ cmd_adjudicate_scope() {
   mkdir -p "$tx_dir" || die "cannot create $tx_dir"
   short_h=$(git rev-parse --short HEAD)
   ts_now=$(now_utc)
+  adj_actor="confirmed by user"
+  wl_actor="user-confirmed"
+  if [ -n "$auto_sess_clean" ]; then
+    adj_actor="autonomous-mode session $auto_sess_clean"
+    wl_actor="autonomous-mode session $auto_sess_clean"
+  fi
 
   if [ "$decision_arg" = "must-fix" ]; then
     {
       cat "$LEDGER" &&
-      printf -- '- note %s @%s: user-confirmed-must-fix (confirmed by user; round %s; fp %s): %s — reason: %s | evidence: %s\n' \
-        "$ts_now" "$short_h" "$dround" "$fp_arg" "$adj_csv" "$reason_clean" "$evidence_clean"
+      printf -- '- note %s @%s: user-confirmed-must-fix (%s; round %s; fp %s): %s — reason: %s | evidence: %s\n' \
+        "$ts_now" "$short_h" "$adj_actor" "$dround" "$fp_arg" "$adj_csv" "$reason_clean" "$evidence_clean"
     } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare adjudicate-scope ledger"; }
     build_state_file "$tx_dir/state.full"
     commit_tx "$tx_dir" adjudicate-scope
     rm -rf "$tx_dir"
-    printf 'ADJUDICATED_CLASSES=%s\nDECISION=must-fix\nREMAINING_BLOCKING_CLASSES=%s\nDISPUTE_FP=%s\nNEXT_ACTION=fix-must-fix\n' \
+    printf 'ADJUDICATED_CLASSES=%s\nDECISION=must-fix\nREMAINING_BLOCKING_CLASSES=%s\nDISPUTE_FP=%s\n' \
       "$adj_csv" "$dclasses" "$fp_arg"
+    [ -n "$auto_sess_clean" ] && printf 'AUTONOMOUS_SESSION=%s\n' "$auto_sess_clean"
+    printf 'NEXT_ACTION=fix-must-fix\n'
     return 0
   fi
 
@@ -4119,14 +4139,14 @@ cmd_adjudicate_scope() {
   if [ "$decision_arg" = "out-of-scope" ]; then
     {
       cat "$LEDGER" &&
-      printf -- '- note %s @%s: scope-excluded (confirmed by user; round %s; fp %s): %s — boundary: %s | reason: %s | evidence: %s\n' \
-        "$ts_now" "$short_h" "$dround" "$fp_arg" "$adj_csv" "$scope_clean" "$reason_clean" "$evidence_clean"
+      printf -- '- note %s @%s: scope-excluded (%s; round %s; fp %s): %s — boundary: %s | reason: %s | evidence: %s\n' \
+        "$ts_now" "$short_h" "$adj_actor" "$dround" "$fp_arg" "$adj_csv" "$scope_clean" "$reason_clean" "$evidence_clean"
     } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare adjudicate-scope ledger"; }
     wl_path="$STATE_DIR/scope-whitelist.md"
     [ ! -L "$wl_path" ] && [ ! -d "$wl_path" ] || { rm -rf "$tx_dir"; die "adjudicate-scope: refusing symlink or directory at $wl_path"; }
     {
       [ -f "$wl_path" ] && cat "$wl_path"
-      printf -- '- [%s @round %s] %s (user-confirmed: %s)\n' "$adj_csv" "$dround" "$scope_clean" "$reason_clean"
+      printf -- '- [%s @round %s] %s (%s: %s)\n' "$adj_csv" "$dround" "$scope_clean" "$wl_actor" "$reason_clean"
     } > "$tx_dir/scope-whitelist.full" || { rm -rf "$tx_dir"; die "cannot prepare scope-whitelist.md"; }
     wl_updated=1
   else
@@ -4134,8 +4154,8 @@ cmd_adjudicate_scope() {
     [ -n "$scope_clean" ] && scope_suffix=" [policy-boundary: $scope_clean]"
     {
       cat "$LEDGER" &&
-      printf -- '- note %s @%s: accepted-risk (known risk, confirmed by user via scope/severity adjudication; round %s; fp %s; scoped to confirmed instances/trigger/impact): %s — reason: %s | evidence: %s%s\n' \
-        "$ts_now" "$short_h" "$dround" "$fp_arg" "$adj_csv" "$reason_clean" "$evidence_clean" "$scope_suffix"
+      printf -- '- note %s @%s: accepted-risk (known risk, %s via scope/severity adjudication; round %s; fp %s; scoped to confirmed instances/trigger/impact): %s — reason: %s | evidence: %s%s\n' \
+        "$ts_now" "$short_h" "$adj_actor" "$dround" "$fp_arg" "$adj_csv" "$reason_clean" "$evidence_clean" "$scope_suffix"
     } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare adjudicate-scope ledger"; }
   fi
 
@@ -4180,6 +4200,7 @@ cmd_adjudicate_scope() {
     printf 'ADJUDICATED_CLASSES=%s\nDECISION=%s\nREMAINING_BLOCKING_CLASSES=%s\nNEXT_DISPUTE_FP=%s\n' \
       "$adj_csv" "$decision_arg" "$rem_all" "$next_dfp"
     [ "$wl_updated" -eq 1 ] && printf 'SCOPE_WHITELIST_UPDATED=1\nSCOPE_BOUNDARY=%s\n' "$scope_clean"
+    [ -n "$auto_sess_clean" ] && printf 'AUTONOMOUS_SESSION=%s\n' "$auto_sess_clean"
     [ -n "$nrk_fp" ] && printf 'RISK_ACCEPTABLE=1\nRISK_CLASSES=%s\nRISK_FP=%s\n' "$nrk_classes" "$nrk_fp"
     printf 'NEXT_ACTION=fix-remaining\n'
     return 0
@@ -4230,6 +4251,7 @@ cmd_adjudicate_scope() {
     rm -rf "$tx_dir"
     printf 'ADJUDICATED_CLASSES=%s\nDECISION=%s\nREMAINING_BLOCKING_CLASSES=\n' "$adj_csv" "$decision_arg"
     [ "$wl_updated" -eq 1 ] && printf 'SCOPE_WHITELIST_UPDATED=1\nSCOPE_BOUNDARY=%s\n' "$scope_clean"
+    [ -n "$auto_sess_clean" ] && printf 'AUTONOMOUS_SESSION=%s\n' "$auto_sess_clean"
     printf 'RULES_FP=%s\nNEXT_ACTION=needs-human\n' "$drfp"
     return 0
   fi
@@ -4271,6 +4293,7 @@ cmd_adjudicate_scope() {
   rm -rf "$tx_dir"
   printf 'ADJUDICATED_CLASSES=%s\nDECISION=%s\nREMAINING_BLOCKING_CLASSES=\n' "$adj_csv" "$decision_arg"
   [ "$wl_updated" -eq 1 ] && printf 'SCOPE_WHITELIST_UPDATED=1\nSCOPE_BOUNDARY=%s\n' "$scope_clean"
+  [ -n "$auto_sess_clean" ] && printf 'AUTONOMOUS_SESSION=%s\n' "$auto_sess_clean"
   printf 'CLEAN_STREAK=%s\nNEXT_ACTION=%s\n' "$new_cs" "$next_act"
 }
 

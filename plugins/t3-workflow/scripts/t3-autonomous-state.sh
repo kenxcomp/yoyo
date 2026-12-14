@@ -520,6 +520,7 @@ run_auto_perl() {
     my %HIGH_RISK_CATS = map { $_ => 1 } qw(
       p0-defect
       p1-dispute-or-downgrade
+      cr-4d-scope-adjudication
       rule-file-edit-4h
       cr-circuit-breaker-4c
       ux-interaction-5a

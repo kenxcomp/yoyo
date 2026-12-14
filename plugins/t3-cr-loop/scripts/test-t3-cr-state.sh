@@ -2349,6 +2349,31 @@ JSON
     --reason "excluded by user" --evidence "app.txt:2" --scope-boundary "Ignore formatting edge" --base main >/dev/null || exit 108
   nx_rc=$(bash "$ST" next --base main) || exit 109
   [ "$(printf '%s\n' "$nx_rc" | kv PURPOSE)" = "confirmation-full" ] || exit 110
+
+  # 14g. Opt-in /t3-autonomous-mode compatibility (--autonomous-session on adjudicate-scope)
+  git checkout -q -b feat/s14-auto-adjudicate main
+  printf 'auto1\n' >> app.txt && git commit -qam auto1
+  bash "$ST" init >/dev/null || exit 111
+  a_auto=$(run_r14 initial-full full "$F14_P0_ONLY" auto1) || exit 112
+  dfp_auto=$(printf '%s\n' "$a_auto" | kv DISPUTE_FP)
+  # Reject both --user-confirmed and --autonomous-session together, and reject malformed session IDs
+  if bash "$ST" adjudicate-scope "$dfp_auto" --classes C1 --decision out-of-scope --user-confirmed --autonomous-session "auto-20261214T112000Z-aaaa1111" --reason "r" --evidence "e" --scope-boundary "b" --base main >/dev/null 2>&1; then exit 113; fi
+  if bash "$ST" adjudicate-scope "$dfp_auto" --classes C1 --decision out-of-scope --autonomous-session "../evil" --reason "r" --evidence "e" --scope-boundary "b" --base main >/dev/null 2>&1; then exit 114; fi
+  if bash "$ST" adjudicate-scope "$dfp_auto" --classes C1 --decision out-of-scope --autonomous-session "ab" --reason "r" --evidence "e" --scope-boundary "b" --base main >/dev/null 2>&1; then exit 115; fi
+  # Valid --autonomous-session succeeds, prints AUTONOMOUS_SESSION=, logs autonomous-mode session in ledger & scope-whitelist, and converges
+  auto_out=$(bash "$ST" adjudicate-scope "$dfp_auto" --classes C1 --decision out-of-scope \
+    --autonomous-session "auto-20261214T112000Z-aaaa1111" \
+    --reason "outside local developer CLI threat model" --evidence "app.txt:1 not an OS sandbox" \
+    --scope-boundary "No local root sandbox hardening" --base main) || exit 116
+  [ "$(printf '%s\n' "$auto_out" | kv AUTONOMOUS_SESSION)" = "auto-20261214T112000Z-aaaa1111" ] || exit 117
+  [ "$(printf '%s\n' "$auto_out" | kv CLEAN_STREAK)" = "2" ] || exit 118
+  [ "$(printf '%s\n' "$auto_out" | kv NEXT_ACTION)" = "converged" ] || exit 119
+  led_auto=$(bash "$ST" paths | kv LEDGER)
+  sdir_auto=$(bash "$ST" paths | kv STATE_DIR)
+  grep -q "scope-excluded (autonomous-mode session auto-20261214T112000Z-aaaa1111" "$led_auto" || exit 120
+  grep -q "autonomous-mode session auto-20261214T112000Z-aaaa1111" "$sdir_auto/scope-whitelist.md" || exit 121
+  bash "$ST" mark-converged --base main >/dev/null || exit 122
+  bash "$ST" verify-final-gate --base main >/dev/null || exit 123
 )
 expect "section 14 review boundary injection, anti-over-engineering & DIFF_BLOAT_WARNING, adjudicate-scope, and standard tier" "0" "$?"
 
