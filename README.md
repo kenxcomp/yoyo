@@ -77,6 +77,10 @@ Read the [multi-agent architecture decision](docs/agent-architecture.md) for sta
 
 The [Yoyo marketplace](.agents/plugins/marketplace.json) includes [T3 Workflow](plugins/t3-workflow), [T3 Tri-Plan](plugins/t3-tri-plan) and [T3 CR Loop](plugins/t3-cr-loop). Start with one skill or have the coordinator run the stages together.
 
+![Yoyo workflow routing map. Model settings and handoff feed the branch coordinator, which routes each task by execution tier to a single-thread lane or the three-stage pipeline of Tri-Plan, Red/Blue TDD and CR Loop. CR Loop ends locally, with a local merge or with a pull request. Cleanup, autonomous mode and insights sit around the pipeline.](docs/images/yoyo-workflow-routing-en.svg)
+
+*Solid lines show the coordinated route. Dotted lines show standalone starts and opt-in local observations. Amber diamonds mark decision gates that `/t3-autonomous-mode` can decide when enabled.*
+
 | Goal | Start with | What happens |
 | --- | --- | --- |
 | Compare designs before coding | [`/t3-tri-plan`](plugins/t3-tri-plan) | Three different models propose solutions independently. A judge evaluates anonymous proposals before seeing who wrote them. Requires a Trellis project with `.trellis/`. |
