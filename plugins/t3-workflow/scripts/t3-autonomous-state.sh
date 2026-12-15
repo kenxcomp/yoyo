@@ -127,34 +127,32 @@ lookup_group_status_readonly() {
   perl -MJSON::PP -MDigest::SHA=sha256_hex -e '
     use strict; use warnings;
     my ($gdir, $gid, $tref) = @ARGV;
-    # Single authoritative branch-ref check: a grouped session is active ONLY if targetRef is STILL owned
-    # by this exact groupId with status=active (never reactivated after close + recreate on same branch, C19).
-    if (defined $tref && length $tref) {
-      my $f = "$gdir/" . sha256_hex($tref) . ".json";
-      if (!-f $f || -l $f) {
-        print "closed\n";
-        exit 0;
-      }
-      open my $fh, "<:raw", $f or do { print "closed\n"; exit 0; };
-      local $/; my $raw = <$fh>; close $fh;
-      my $d = eval { JSON::PP->new->utf8->decode($raw) };
-      if (ref($d) ne "HASH" || ($d->{groupId} // "") ne $gid || ($d->{status} // "active") ne "active") {
-        print "closed\n";
-        exit 0;
-      }
-      print "active\n";
-      exit 0;
-    }
+    # Single authoritative slot check: a grouped session is active ONLY if the canonical slot file for
+    # (targetRef, optional stream) STILL belongs to this exact groupId with status=active (never
+    # reactivated after close + recreate on same slot, C19; supports multi-stream groups on same branch).
     for my $f (sort glob("$gdir/*.json")) {
       next if -l $f || !-f $f;
       open my $fh, "<:raw", $f or next;
       local $/; my $raw = <$fh>; close $fh;
       my $d = eval { JSON::PP->new->utf8->decode($raw) };
       next unless ref($d) eq "HASH";
-      if (($d->{groupId} // "") eq $gid) {
-        print(($d->{status} // "active") . "\n");
+      next unless ($d->{groupId} // "") eq $gid;
+      my $gtref = $d->{targetRef} // "";
+      if (defined $tref && length $tref && $gtref ne $tref) {
+        print "closed\n";
         exit 0;
       }
+      my $stream = (defined $d->{stream} && !ref($d->{stream})) ? $d->{stream} : "";
+      my $want = length($stream)
+        ? sha256_hex($gtref . "\0" . lc($stream)) . ".json"
+        : sha256_hex($gtref) . ".json";
+      (my $base = $f) =~ s{.*/}{};
+      if ($base ne $want) {
+        print "closed\n";
+        exit 0;
+      }
+      print((($d->{status} // "active") eq "active") ? "active\n" : "closed\n");
+      exit 0;
     }
     print "closed\n";
   ' -- "$_lgs_common/t3-project-groups-v1/groups" "$_lgs_gid" "$_lgs_tref"

@@ -6,10 +6,11 @@
 #
 # Subcommands:
 #   probe [--project PATH_OR_ID] [--base-dir DIR]
-#   list-coordinators --project PATH_OR_ID [--target-branch BRANCH] [--base-dir DIR]
+#   list-coordinators --project PATH_OR_ID [--target-branch BRANCH] [--stream STREAM] [--base-dir DIR]
 #   package --slug SLUG [--out-root DIR] [--copy-file PATH]... [--summary TEXT | --summary-file FILE]
 #   dispatch --project PATH_OR_ID [options]
 #     --target-branch BRANCH       Target release/feature branch for coordinator routing
+#     --stream STREAM              Optional logical stream/version slug on --target-branch (e.g. v1.6.0)
 #     --thread-id ID               Explicit existing threadId to send to (forces send mode)
 #     --new-thread                 Force creating a new top-level coordinator thread
 #     --title TEXT                 Thread title when starting a new thread
@@ -218,6 +219,7 @@ esac
 
 PROJECT_ARG=""
 TARGET_BRANCH_ARG=""
+TARGET_STREAM_ARG=""
 THREAD_ID_ARG=""
 NEW_THREAD_ARG=0
 TITLE_ARG=""
@@ -247,6 +249,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --project)        [ $# -ge 2 ] || die "--project requires a value"; PROJECT_ARG="$2"; shift 2 ;;
     --target-branch)  [ $# -ge 2 ] || die "--target-branch requires a value"; TARGET_BRANCH_ARG="$2"; shift 2 ;;
+    --stream)         [ $# -ge 2 ] || die "--stream requires a value"; TARGET_STREAM_ARG="$2"; shift 2 ;;
     --thread-id)      [ $# -ge 2 ] || die "--thread-id requires a value"; THREAD_ID_ARG="$2"; shift 2 ;;
     --new-thread)     NEW_THREAD_ARG=1; shift ;;
     --title)          [ $# -ge 2 ] || die "--title requires a value"; TITLE_ARG="$2"; shift 2 ;;
@@ -288,7 +291,7 @@ case "$CMD" in
       trap 'rm -f "$_tmp_j"' EXIT
       fetch_threads_json "$T3" "$PROJECT_ARG" "$BASE_DIR_ARG" "$_tmp_j"
       printf 'REACHABLE=1\n'
-      analyze_coordinators "$_tmp_j" "$TARGET_BRANCH_ARG" "$PROJECT_ARG"
+      analyze_coordinators "$_tmp_j" "$TARGET_BRANCH_ARG" "$PROJECT_ARG" "$TARGET_STREAM_ARG"
     else
       if ! "$T3" status >/dev/null 2>&1; then
         die "t3 status failed — start /Applications/T3 Code (Beta).app or run 't3 up' on the Mac host"
@@ -303,7 +306,7 @@ case "$CMD" in
     _tmp_j=$(mktemp "${TMPDIR:-/tmp}/t3-handoff-list.XXXXXX") || die "cannot create temp file"
     trap 'rm -f "$_tmp_j"' EXIT
     fetch_threads_json "$T3" "$PROJECT_ARG" "$BASE_DIR_ARG" "$_tmp_j"
-    analyze_coordinators "$_tmp_j" "$TARGET_BRANCH_ARG" "$PROJECT_ARG"
+    analyze_coordinators "$_tmp_j" "$TARGET_BRANCH_ARG" "$PROJECT_ARG" "$TARGET_STREAM_ARG"
     ;;
 
   package)
@@ -365,13 +368,13 @@ case "$CMD" in
 
     # Resolve T3 CLI (unless pure dry-run without auto-routing or opaque-project verification)
     T3=""
-    if [ "$DRY_RUN_ARG" -eq 0 ] || { [ -z "$THREAD_ID_ARG" ] && [ "$NEW_THREAD_ARG" -eq 0 ] && [ -n "$TARGET_BRANCH_ARG" ]; } || { [ -n "$THREAD_ID_ARG" ] && [ ! -d "$PROJECT_ARG" ]; }; then
+    if [ "$DRY_RUN_ARG" -eq 0 ] || { [ -z "$THREAD_ID_ARG" ] && [ "$NEW_THREAD_ARG" -eq 0 ] && { [ -n "$TARGET_BRANCH_ARG" ] || [ -n "$TARGET_STREAM_ARG" ]; }; } || { [ -n "$THREAD_ID_ARG" ] && [ ! -d "$PROJECT_ARG" ]; }; then
       T3=$(resolve_t3_bin)
     else
       T3=$(resolve_t3_bin 2>/dev/null || printf 't3')
     fi
 
-    # Determine routing mode: send vs start (prevent dual coordinators on same branch)
+    # Determine routing mode: send vs start (prevent dual coordinators on same branch/stream)
     _mode=""
     _dest_tid="$THREAD_ID_ARG"
     _dest_link=""
@@ -385,17 +388,17 @@ case "$CMD" in
       _mode="send"
     elif [ "$NEW_THREAD_ARG" -eq 1 ]; then
       _mode="start"
-    elif [ -n "$TARGET_BRANCH_ARG" ]; then
+    elif [ -n "$TARGET_BRANCH_ARG" ] || [ -n "$TARGET_STREAM_ARG" ]; then
       _threads_json="$_tmp_dir/threads.json"
       fetch_threads_json "$T3" "$PROJECT_ARG" "$BASE_DIR_ARG" "$_threads_json"
-      _coord_info=$(analyze_coordinators "$_threads_json" "$TARGET_BRANCH_ARG" "$PROJECT_ARG") || exit $?
+      _coord_info=$(analyze_coordinators "$_threads_json" "$TARGET_BRANCH_ARG" "$PROJECT_ARG" "$TARGET_STREAM_ARG") || exit $?
       _mcount=$(printf '%s\n' "$_coord_info" | sed -n 's/^MATCH_COUNT=//p' | head -n 1)
       if [ "${_mcount:-0}" -eq 1 ]; then
         _mode="send"
         _dest_tid=$(printf '%s\n' "$_coord_info" | sed -n 's/^MATCH_THREAD_ID=//p' | head -n 1)
         _dest_link=$(printf '%s\n' "$_coord_info" | sed -n 's/^MATCH_THREAD_LINK=//p' | head -n 1)
       elif [ "${_mcount:-0}" -gt 1 ]; then
-        printf 't3-handoff: ambiguous active coordinator threads matching target branch "%s" (%s matches). Re-run with --thread-id <ID> or --new-thread:\n' "$TARGET_BRANCH_ARG" "$_mcount" >&2
+        printf 't3-handoff: ambiguous active coordinator threads matching target branch "%s" stream "%s" (%s matches). Re-run with --stream <STREAM>, --thread-id <ID>, or --new-thread:\n' "$TARGET_BRANCH_ARG" "$TARGET_STREAM_ARG" "$_mcount" >&2
         printf '%s\n' "$_coord_info" | grep '^CANDIDATE|' >&2
         exit 2
       else
@@ -407,7 +410,7 @@ case "$CMD" in
 
     _payload_file="$_tmp_dir/payload.md"
     build_handoff_payload "$_payload_file" "$_mode" "$SOURCE_ARG" "$PROJECT_ARG" "$TARGET_BRANCH_ARG" \
-      "$UI_SIGN_OFF_ARG" "$_handoff_dir" "$_art_list" "$_sum_file" "$DECISIONS_ARG" "$NON_GOALS_ARG"
+      "$UI_SIGN_OFF_ARG" "$_handoff_dir" "$_art_list" "$_sum_file" "$DECISIONS_ARG" "$NON_GOALS_ARG" "$TARGET_STREAM_ARG"
 
     # Assemble exact t3 CLI command (NEVER --wait; ALWAYS stdin `-`)
     CMD_ARR=("$T3" "thread")
@@ -420,8 +423,12 @@ case "$CMD" in
       [ -n "$BASE_DIR_ARG" ] && CMD_ARR+=("--base-dir" "$BASE_DIR_ARG")
       _eff_title="$TITLE_ARG"
       if [ -z "$_eff_title" ]; then
-        if [ -n "$TARGET_BRANCH_ARG" ]; then
+        if [ -n "$TARGET_BRANCH_ARG" ] && [ -n "$TARGET_STREAM_ARG" ]; then
+          _eff_title="[Handoff] $TARGET_BRANCH_ARG ($TARGET_STREAM_ARG)"
+        elif [ -n "$TARGET_BRANCH_ARG" ]; then
           _eff_title="[Handoff] $TARGET_BRANCH_ARG"
+        elif [ -n "$TARGET_STREAM_ARG" ]; then
+          _eff_title="[Handoff] $TARGET_STREAM_ARG"
         elif [ -n "$SLUG_ARG" ]; then
           _eff_title="[Handoff] $SLUG_ARG"
         else
@@ -442,6 +449,7 @@ case "$CMD" in
       printf 'THREAD_LINK=%s\n' "$_dest_link"
       printf 'PROJECT=%s\n' "$PROJECT_ARG"
       printf 'TARGET_BRANCH=%s\n' "$TARGET_BRANCH_ARG"
+      printf 'TARGET_STREAM=%s\n' "$TARGET_STREAM_ARG"
       printf 'UI_SIGN_OFF=%s\n' "$UI_SIGN_OFF_ARG"
       printf 'HANDOFF_DIR=%s\n' "$_handoff_dir"
       printf 'ARTIFACTS_COUNT=%s\n' "$_art_count"

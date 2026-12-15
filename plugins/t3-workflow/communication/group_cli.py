@@ -16,6 +16,8 @@ def register_group_parser(commands):
 
     c = sub.add_parser("bootstrap")
     c.add_argument("--target", required=True, help="target branch or refs/heads/...")
+    c.add_argument("--stream", help="optional logical stream/version slug on --target (e.g. v1.6.0)")
+    c.add_argument("--pr-prefix", help="optional PR title prefix for this group (e.g. '[v1.6.0]')")
     c.add_argument("--lead", required=True, help="main window threadId")
     c.add_argument("--project", required=True)
     c.add_argument("--environment", default="local")
@@ -36,6 +38,7 @@ def register_group_parser(commands):
 
     c = sub.add_parser("board")
     c.add_argument("--target")
+    c.add_argument("--stream", help="optional logical stream/version slug on --target")
     c.add_argument("--group")
     c.add_argument("--lead")
     c.add_argument("--task")
@@ -175,6 +178,7 @@ def dispatch_group(root, args):
             refresh_threshold_val=args.refresh_threshold, takeover=args.takeover,
             dispatcher_batch=args.dispatcher_batch,
             expected_dispatcher_model=args.expected_dispatcher_model,
+            stream=args.stream, pr_prefix=args.pr_prefix,
         )
     if op == "bind-dispatcher":
         return groups.bind_dispatcher(
@@ -185,8 +189,8 @@ def dispatch_group(root, args):
         )
     if op == "board":
         return groups.board(
-            root, target_ref=args.target, group_id=args.group, lead_thread=args.lead,
-            task_id=args.task, page=args.page, page_size=args.page_size,
+            root, target_ref=args.target, stream=args.stream, group_id=args.group,
+            lead_thread=args.lead, task_id=args.task, page=args.page, page_size=args.page_size,
         )
     if op == "submit":
         return group_commands.submit(

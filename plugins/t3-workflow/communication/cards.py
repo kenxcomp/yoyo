@@ -20,16 +20,22 @@ recheck freshness and patch implementationAuthorized=true plus plan refs. Verify
 Return stage.completed. STOP before implementation."""
 
 
-def message(command, launch=None, resolution=None, *, group_id=None):
+def message(command, launch=None, resolution=None, *, group_id=None, pr_prefix=""):
     if command["op"] == "stage.resume":
         return (encode(command) + "\nFrom installed t3-branch-coordinator's real skill root, run "
                 'python3 -B ../../scripts/t3-flow.py context --request <request> --thread <your-id> '
                 "using the absolute script path in your task worktree. Stop on error. Follow its instructions.")
     if launch is not None:
+        pr_note = (f'PR title prefix required: {pr_prefix} (format PR title as "{pr_prefix} <title>").'
+                   if pr_prefix else "")
         if "standard" in launch:
             instruction = ("Standard only. Initialize stage2-implementing. Follow references/standard.md "
                            "through independent review and checkpoint before delivery. No stage switch.")
-            return "\n".join((encode(command), BOOT, encode(launch), instruction, receipt(command, group_id=group_id)))
+            parts = [encode(command), BOOT, encode(launch), instruction]
+            if pr_note:
+                parts.append(pr_note)
+            parts.append(receipt(command, group_id=group_id))
+            return "\n".join(parts)
         procedure = DIRECT if launch["meta"]["workflowTier"] == "small-direct" else PLAN
         if launch.get("routine") and launch["meta"]["hasTrellis"]:
             procedure += (" For a new Trellis task use commit-phase0 --routine. "
@@ -37,7 +43,11 @@ def message(command, launch=None, resolution=None, *, group_id=None):
                           "switch to --strict and report before proceeding.")
         if launch.get("critical"):
             procedure += " Critical. Enforce full TDD, strict high-risk review and applicable recovery tests."
-        return "\n".join((encode(command), BOOT, encode(launch), procedure, receipt(command, group_id=group_id)))
+        parts = [encode(command), BOOT, encode(launch), procedure]
+        if pr_note:
+            parts.append(pr_note)
+        parts.append(receipt(command, group_id=group_id))
+        return "\n".join(parts)
     if resolution:
         return "\n".join((encode(command), "Continue this stage only. Recheck side effects first. "
                           "No expansion of authority.", resolution, receipt(command, group_id=group_id)))
@@ -69,7 +79,7 @@ def receipt(command, *, group_id=None):
             "For decisions/blockers/failures see references/incident.md. End turn.")
 
 
-def context_card(command, projection, *, critical=False, recovery=False, routine=False, group_id=None):
+def context_card(command, projection, *, critical=False, recovery=False, routine=False, group_id=None, pr_prefix=""):
     stage = command["stage"]
     text = (ROOT / "references" / f"stage{stage}.md").read_text(encoding="utf-8")
     if routine and stage == 3:
@@ -79,4 +89,6 @@ def context_card(command, projection, *, critical=False, recovery=False, routine
         text += "\nCritical. Enforce full TDD and strict high-risk review."
     if recovery:
         text += "\nRequire a passed recovery test in verifiedTests as recovery:<test and evidence>."
+    if pr_prefix and stage == 3:
+        text += f'\nPR title prefix required: {pr_prefix} (format PR title as "{pr_prefix} <title>").'
     return "\n".join([encode(projection), f'CR_LOOP_TIER={command["tier"]}', text, receipt(command, group_id=group_id)])

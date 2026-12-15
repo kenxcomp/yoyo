@@ -397,5 +397,30 @@ bash "$HANDOFF" dispatch --project "$REPO" --target-branch "release/3.0" --dry-r
 expect "corrupt group file fails closed on auto-dispatch" "2" "$?"
 rm -f "$CORRUPT_G"
 
+# Multi-stream routing on the SAME branch (main): v1.6.0 and v1.6.1 coexist without overwriting each other!
+(cd "$REPO" && python3 -B "$HERE/t3-flow.py" group bootstrap --target main --stream v1.6.0 --pr-prefix "[v1.6.0]" --lead "lead-main-160" --project "proj-ms" --lead-link "[1.6.0 Main](t3://lead-main-160)" >/dev/null)
+(cd "$REPO" && python3 -B "$HERE/t3-flow.py" group bootstrap --target main --stream v1.6.1 --pr-prefix "[v1.6.1]" --lead "lead-main-161" --project "proj-ms" --lead-link "[1.6.1 Main](t3://lead-main-161)" >/dev/null)
+cat > "$MOCK_THREADS" <<EOF
+[
+  {"threadId":"lead-main-160","title":"Main 协调器 v1.6.0","link":"[1.6.0 Main](t3://lead-main-160)","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"},
+  {"threadId":"lead-main-161","title":"Main 协调器 v1.6.1","link":"[1.6.1 Main](t3://lead-main-161)","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"}
+]
+EOF
+
+bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --dry-run >/dev/null 2>&1
+expect "multi-stream main without --stream fails closed with ambiguity" "2" "$?"
+
+ms_160=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "v1.6.0" --dry-run)
+expect "multi-stream main with --stream v1.6.0 routes to lead-main-160" "send:lead-main-160:v1.6.0" \
+  "$(printf '%s\n' "$ms_160" | sed -n 's/^MODE=//p'):$(printf '%s\n' "$ms_160" | sed -n 's/^THREAD_ID=//p'):$(printf '%s\n' "$ms_160" | sed -n 's/^TARGET_STREAM=//p')"
+
+ms_161=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "v1.6.1" --dry-run)
+expect "multi-stream main with --stream v1.6.1 routes to lead-main-161" "send:lead-main-161:v1.6.1" \
+  "$(printf '%s\n' "$ms_161" | sed -n 's/^MODE=//p'):$(printf '%s\n' "$ms_161" | sed -n 's/^THREAD_ID=//p'):$(printf '%s\n' "$ms_161" | sed -n 's/^TARGET_STREAM=//p')"
+
+ms_162=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "v1.6.2" --dry-run)
+expect "uncreated stream v1.6.2 on main starts a fresh thread with stream hint" "start:v1.6.2:1" \
+  "$(printf '%s\n' "$ms_162" | sed -n 's/^MODE=//p'):$(printf '%s\n' "$ms_162" | sed -n 's/^TARGET_STREAM=//p'):$(printf '%s\n' "$ms_162" | grep -c -- '--stream v1.6.2')"
+
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

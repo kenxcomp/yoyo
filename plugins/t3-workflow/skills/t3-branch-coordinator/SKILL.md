@@ -14,7 +14,7 @@ Act as the **sole user-facing branch manager & product coordinator (自由主窗
 
 ## Defaults, Scope Precedence & Universal ACP Fallback
 
-- **Immutable Group Scope (`I-2`)**: always resolve `GROUP_ID` and `GROUP_SCOPE_ID` (`group-<GROUP_ID>`) via read-only `python3 -B "$FLOW" group board --lead "$CURRENT_THREAD_ID" --json` (or `--target "$TARGET_BRANCH" --json`) BEFORE invoking `/t3-model-settings`, `panel.py`, `t3-policy.py`, or `/t3-autonomous-mode`. Never pass a rotating window ID as `--thread`/`--coordinator` for a grouped session.
+- **Immutable Group Scope (`I-2`)**: always resolve `GROUP_ID` and `GROUP_SCOPE_ID` (`group-<GROUP_ID>`) via read-only `python3 -B "$FLOW" group board --lead "$CURRENT_THREAD_ID" --json` (or `--target "$TARGET_BRANCH" [--stream "$STREAM"] --json`) BEFORE invoking `/t3-model-settings`, `panel.py`, `t3-policy.py`, or `/t3-autonomous-mode`. Never pass a rotating window ID as `--thread`/`--coordinator` for a grouped session.
 - **Model Selection & PF1 Rule**: use `/t3-model-settings` (15 roles including `DISPATCHER`) with `--thread "$GROUP_SCOPE_ID"`. At group bootstrap, resolve `DISPATCHER` once via:
   ```bash
   python3 -B "$PANEL" batch --repo "$REPO_ROOT" --thread "$GROUP_SCOPE_ID" \
@@ -33,17 +33,18 @@ Act as the **sole user-facing branch manager & product coordinator (自由主窗
 2. Resolve `<TARGET_BRANCH>` from the current thread's base branch or user-specified target branch (Mode A: create new branch from `origin/main` or base; Mode B: bind existing branch — verify local vs `origin/<TARGET_BRANCH>`, fail closed on divergence).
 3. Inspect existing group state read-only first:
    ```bash
-   python3 -B "$FLOW" group board --target "$TARGET_BRANCH" --json
+   python3 -B "$FLOW" group board --target "$TARGET_BRANCH" [--stream "$STREAM"] --json
    ```
+   - **Multi-Stream Trunk Mode (`--stream` + `--pr-prefix`)**: multiple independent Main Windows may share the same base branch (e.g. `origin/main`) concurrently by passing distinct `--stream` slugs (e.g. `--target main --stream v1.6.0 --pr-prefix "[v1.6.0]"` and `--target main --stream v1.6.1 --pr-prefix "[v1.6.1]"`). Each `(targetRef, stream)` slot owns its own `groupId`, `groupScopeId`, Dispatcher, model settings, Autonomous session, and automatic PR title prefix propagated into worker launch/Stage-3 cards. Omitting `--stream` uses the default single-group slot for `<TARGET_BRANCH>`.
    - If this thread already owns an in-flight legacy `version: 1` task on `<TARGET_BRANCH>` with no Project Group, load `references/legacy-coordinator.md` to drain it cleanly.
-   - Otherwise run `group bootstrap` (strictly enforces 1:1 `leadThreadId ↔ targetRef`; pass `--takeover` only when the user explicitly confirms taking over another window's active group, preserving immutable `groupScopeId` and handling any old Autonomous patrol):
+   - Otherwise run `group bootstrap` (strictly enforces 1:1 `leadThreadId ↔ (targetRef, stream)`; pass `--takeover` only when the user explicitly confirms taking over another window's active group on the same slot, preserving immutable `groupScopeId` and handling any old Autonomous patrol):
      ```bash
-     python3 -B "$FLOW" group bootstrap --target "$TARGET_BRANCH" --lead "$CURRENT_THREAD_ID" \
-       --project "$PROJECT_ID" --environment "${ENVIRONMENT_ID:-local}" --lead-link "$CURRENT_LINK"
+     python3 -B "$FLOW" group bootstrap --target "$TARGET_BRANCH" [--stream "$STREAM"] [--pr-prefix "$PR_PREFIX"] \
+       --lead "$CURRENT_THREAD_ID" --project "$PROJECT_ID" --environment "${ENVIRONMENT_ID:-local}" --lead-link "$CURRENT_LINK"
      ```
    - If `activeDispatcherThreadId` is null (new group): resolve the `DISPATCHER` model batch, launch `t3-branch-dispatcher` in the same repository via `t3_thread_launch` using `launchClientRequestId` (reused on lost reply), bind it via `python3 -B "$FLOW" group bind-dispatcher --group "$GROUP_ID" --dispatcher "$DISPATCHER_THREAD_ID" --dispatcher-link "$DISPATCHER_LINK"`, and deliver the `dispatcher.init` outbox pointer via `t3_thread_send(mode: "queue")`.
    - On re-entry, takeover, or after context compaction: inspect `group board` + `group pending-deliveries --group "$GROUP_ID"` (takeover atomically rebinds pending lead-window notifications to the new lead) and replay any unacked `outbox[]` entries by forwarding `outbox.hostCall.args` (`threadId`, `mode`, `clientRequestId`, `message`, `freshContext`) directly to `t3_thread_send`, then mark `pending-deliveries --ack "$OUTBOX_ID"` using `outbox.hostCall.ackOutboxId`.
-4. Print a concise **Project Group Binding Summary** (`TARGET_REF`, `GROUP_ID`, `GROUP_SCOPE_ID`, `activeDispatcherThreadId` link, `epoch`, Trellis/PR readiness).
+4. Print a concise **Project Group Binding Summary** (`TARGET_REF`, `STREAM` / `PR_PREFIX` if set, `GROUP_ID`, `GROUP_SCOPE_ID`, `activeDispatcherThreadId` link, `epoch`, Trellis/PR readiness).
 
 ---
 

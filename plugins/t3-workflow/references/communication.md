@@ -114,7 +114,7 @@ valid terminal output requires reconciliation of the original run, not a synthet
 
 When operating under a Project Group (`t3-branch-coordinator` Main Window + `t3-branch-dispatcher` Background Dispatcher):
 
-- **Authoritative Storage**: `<git-common-dir>/t3-project-groups-v1/groups/<sha256(targetRef)>.json` + `.lock` and repo-wide `groups.lock` (NO `registry.json`). Every group owns an immutable `groupScopeId = group-<groupId>`.
+- **Authoritative Storage**: `<git-common-dir>/t3-project-groups-v1/groups/<slotKey>.json` + `.lock` and repo-wide `groups.lock` (NO `registry.json`), where `slotKey` is `sha256(targetRef)` for the default unnamed group or `sha256(targetRef + "\0" + stream.lower())` for a named stream (enabling concurrent independent release/version streams such as `v1.6.0` and `v1.6.1` on the same `refs/heads/main`, with optional `prPrefix` propagated into worker cards). Every group owns an immutable `groupScopeId = group-<groupId>`.
 - **Closed Group Contracts**: `group-command.schema.json`, `group-notification.schema.json`, and `group-cleanup-receipt.schema.json`. Existing worker `command.schema.json` / `event.schema.json` remain untouched (`t3-flow.py validate command` rejects group ops).
 - **Grouped `v2` Isolation & Dual-Track Fencing (`I-3`, `I-10`)**:
   - Grouped `t3-flow-v1` records use `version: 2` (`groupId`, `groupScopeId`, `targetRef`, `writerRole: "dispatcher"`), causing frozen `v1` CLI to fail closed.

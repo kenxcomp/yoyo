@@ -503,5 +503,29 @@ expect "--session-only disable disables grouped A" "0:0:0" \
 st_ga_after=$(bash "$AUTO_STATE" status --group "$GA_ID" --target-ref "refs/heads/release/grp-a")
 expect "group A is inactive after --session-only disable" "0:0" "$?:$(printf '%s\n' "$st_ga_after" | kv ACTIVE)"
 
+# Multi-stream groups on the SAME target branch (refs/heads/main) keep independent autonomous state & close detection
+MS_160_JSON=$(python3 -B "$HERE/t3-flow.py" group bootstrap --target main --stream v1.6.0 --pr-prefix "[v1.6.0]" --lead "lead-ms-160" --project "proj-ms")
+MS_161_JSON=$(python3 -B "$HERE/t3-flow.py" group bootstrap --target main --stream v1.6.1 --pr-prefix "[v1.6.1]" --lead "lead-ms-161" --project "proj-ms")
+G160_ID=$(printf '%s' "$MS_160_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["groupId"])')
+G161_ID=$(printf '%s' "$MS_161_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["groupId"])')
+
+en_ms160=$(bash "$AUTO_STATE" enable --group "$G160_ID" --target-ref "refs/heads/main" --coordinator "group-$G160_ID" --target-branch "main")
+SID_MS160=$(printf '%s\n' "$en_ms160" | kv SESSION_ID)
+expect "stream v1.6.0 on main autonomous enable succeeds" "0:1:$G160_ID" \
+  "$?:$(printf '%s\n' "$en_ms160" | kv ACTIVE):$(printf '%s\n' "$en_ms160" | kv GROUP_ID)"
+
+st_ms160=$(bash "$AUTO_STATE" status --group "$G160_ID" --target-ref "refs/heads/main")
+expect "stream v1.6.0 status verifies streamed slot file and returns ACTIVE=1" "0:1:$SID_MS160" \
+  "$?:$(printf '%s\n' "$st_ms160" | kv ACTIVE):$(printf '%s\n' "$st_ms160" | kv SESSION_ID)"
+
+st_ms161=$(bash "$AUTO_STATE" status --group "$G161_ID" --target-ref "refs/heads/main")
+expect "sibling stream v1.6.1 on same main branch stays ACTIVE=0" "0:0" \
+  "$?:$(printf '%s\n' "$st_ms161" | kv ACTIVE)"
+
+python3 -B "$HERE/t3-flow.py" group close --group "$G160_ID" --lead "lead-ms-160" >/dev/null
+st_ms160_closed=$(bash "$AUTO_STATE" status --group "$G160_ID" --target-ref "refs/heads/main")
+expect "closing stream v1.6.0 group flips its autonomous status to ACTIVE=0" "0:0" \
+  "$?:$(printf '%s\n' "$st_ms160_closed" | kv ACTIVE)"
+
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

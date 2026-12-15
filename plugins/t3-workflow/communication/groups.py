@@ -18,13 +18,17 @@ from .group_store import (
     ensure_queued_command_wakes,
     file_lock,
     find_group,
+    find_groups,
     format_delivery,
     group_path,
+    group_slot_key,
     group_transaction,
     groups_dir,
     groups_root,
     is_pending_outbox,
     lock_rank_guard,
+    normalize_pr_prefix,
+    normalize_stream,
     normalize_target_ref,
     now_iso,
     publish_immutable_json,
@@ -43,9 +47,10 @@ __all__ = [
     "CLOSED_TASK_STATUSES", "DEFAULT_REFRESH_THRESHOLD", "GROUPS_DIR_NAME", "LOCK_RANKS",
     "VALID_TRANSPORT_MODES", "atomic_write_json", "autonomous_group_paths",
     "autonomous_project_key", "bind_dispatcher", "board", "bootstrap", "close_group",
-    "commands_dir", "ensure_private_dir", "file_lock", "find_group", "format_delivery",
-    "group_path", "group_transaction", "groups_dir", "groups_root", "is_open_task",
-    "is_pending_outbox", "lock_rank_guard", "normalize_target_ref", "now_iso",
+    "commands_dir", "ensure_private_dir", "file_lock", "find_group", "find_groups", "format_delivery",
+    "group_path", "group_slot_key", "group_transaction", "groups_dir", "groups_root", "is_open_task",
+    "is_pending_outbox", "lock_rank_guard", "normalize_pr_prefix", "normalize_stream",
+    "normalize_target_ref", "now_iso",
     "publish_immutable_json", "read_private_json", "rebind_lead_outbox", "receipts_dir",
     "ref_digest", "refresh_threshold", "repo_groups_lock", "require_active_group",
     "scan_groups", "verify_task_identity", "wake",
@@ -70,23 +75,31 @@ def _inherit_unbound_thread_prefs(repo, lead_thread, group_scope_id):
 
 def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
               lead_link="", inherit_prefs=True, refresh_threshold_val=None,
-              takeover=False, dispatcher_batch=None, expected_dispatcher_model=None):
+              takeover=False, dispatcher_batch=None, expected_dispatcher_model=None,
+              stream=None, pr_prefix=None):
     """Create, re-enter, or explicitly take over a Project Group (I-1, I-2, I-14)."""
     require(isinstance(lead_thread, str) and lead_thread.strip(), "missing lead thread")
     require(isinstance(project, str) and project.strip(), "missing project ID")
     norm = normalize_target_ref(target_ref)
+    norm_stream = normalize_stream(stream)
+    norm_pr_prefix = normalize_pr_prefix(pr_prefix)
     repo_project = project_key(repo)
     with repo_groups_lock(repo, write=True):
         ensure_private_dir(groups_dir(repo), create=True)
         ensure_private_dir(receipts_dir(repo), create=True)
         ensure_private_dir(commands_dir(repo), create=True)
         for other in scan_groups(repo, strict=True):
-            if other.get("status", "active") == "active" and other["leadThreadId"] == lead_thread and other["targetRef"] != norm:
+            same_slot = (
+                other["targetRef"] == norm
+                and normalize_stream(other.get("stream")).lower() == norm_stream.lower()
+            )
+            if other.get("status", "active") == "active" and other["leadThreadId"] == lead_thread and not same_slot:
+                other_label = f"{other['targetRef']} ({other['stream']})" if other.get("stream") else other["targetRef"]
                 raise ValueError(
                     f"main window {lead_thread} is already bound to active group {other['groupId']} "
-                    f"({other['targetRef']}); switch window/branch or close that group first"
+                    f"({other_label}); switch window/branch or close that group first"
                 )
-        with group_transaction(repo, norm, write=True) as group:
+        with group_transaction(repo, norm, stream=norm_stream, write=True) as group:
             if group and group.get("status", "active") == "active":
                 if group["leadThreadId"] == lead_thread:
                     if lead_link:
@@ -94,8 +107,9 @@ def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
                     action = "reentered"
                 else:
                     if not takeover:
+                        slot_label = f"{norm} (stream={norm_stream})" if norm_stream else norm
                         raise ValueError(
-                            f"active group {group['groupId']} for {norm} is owned by main window "
+                            f"active group {group['groupId']} for {slot_label} is owned by main window "
                             f"{group['leadThreadId']}; pass --takeover to transfer ownership"
                         )
                     group.setdefault("previousLeads", []).append({"threadId": group["leadThreadId"], "replacedAt": now_iso()})
@@ -103,6 +117,8 @@ def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
                     group["leadLink"] = lead_link or group.get("leadLink", "")
                     rebind_lead_outbox(group)
                     action = "taken_over"
+                if pr_prefix is not None:
+                    group["prPrefix"] = norm_pr_prefix
                 if refresh_threshold_val is not None:
                     require(isinstance(refresh_threshold_val, int) and refresh_threshold_val >= 1, "invalid refresh threshold")
                     group["refreshThreshold"] = refresh_threshold_val
@@ -111,7 +127,7 @@ def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
                 if expected_dispatcher_model is not None:
                     group["expectedDispatcherModel"] = expected_dispatcher_model
             else:
-                # Preserve retired Dispatchers & historical workers from a closed group on the same ref (C19).
+                # Preserve retired Dispatchers & historical workers from a closed group on the same slot (C19).
                 prior_dispatchers = []
                 prior_workers = []
                 if group:
@@ -129,6 +145,7 @@ def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
                     "version": 1, "status": "active", "groupId": gid, "groupScopeId": scope_id,
                     "repo": str(Path(repo).resolve(strict=True)), "projectKey": repo_project,
                     "project": project, "environment": environment, "targetRef": norm,
+                    "stream": norm_stream, "prPrefix": norm_pr_prefix,
                     "leadThreadId": lead_thread, "leadLink": lead_link, "previousLeads": [],
                     "activeDispatcherThreadId": None, "dispatcherLink": "",
                     "retiredDispatchers": prior_dispatchers,
@@ -144,7 +161,9 @@ def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
                 action = "created"
             return {
                 "action": action, "groupId": group["groupId"], "groupScopeId": group["groupScopeId"],
-                "targetRef": group["targetRef"], "leadThreadId": group["leadThreadId"],
+                "targetRef": group["targetRef"], "stream": group.get("stream", ""),
+                "prPrefix": group.get("prPrefix", ""),
+                "leadThreadId": group["leadThreadId"],
                 "activeDispatcherThreadId": group.get("activeDispatcherThreadId"),
                 "epoch": group["epoch"], "launchClientRequestId": group["launchClientRequestId"],
                 "inheritedThreadPrefs": group.get("inheritedThreadPrefs", False),
@@ -160,7 +179,7 @@ def bind_dispatcher(repo, *, group_id, dispatcher_thread, dispatcher_link="",
         require(existing is not None, "unknown project group")
         require(dispatcher_thread != existing["leadThreadId"],
                 "dispatcher thread cannot be the same as main window lead thread")
-        with group_transaction(repo, existing["targetRef"], write=True) as group:
+        with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
             require_active_group(group, group_id)
             current = group.get("activeDispatcherThreadId")
             if current is None:
@@ -212,6 +231,8 @@ def bind_dispatcher(repo, *, group_id, dispatcher_thread, dispatcher_link="",
                         "kind": "dispatcher.init", "groupId": group["groupId"],
                         "groupScopeId": group["groupScopeId"], "targetRef": group["targetRef"],
                         "epoch": group["epoch"],
+                        **({"stream": group["stream"]} if group.get("stream") else {}),
+                        **({"prPrefix": group["prPrefix"]} if group.get("prPrefix") else {}),
                     },
                     "acked": False, "createdAt": now_iso(),
                 }
@@ -273,7 +294,7 @@ def close_group(repo, *, group_id, lead_thread, force=False, reason=""):
     with repo_groups_lock(repo, write=True):
         existing = find_group(repo, group_id=group_id, strict=True)
         require(existing is not None, "unknown project group")
-        with group_transaction(repo, existing["targetRef"], write=True) as group:
+        with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
             require(group["leadThreadId"] == lead_thread,
                     "only the active group lead main window may close this group")
             if group.get("status") == "closed":
@@ -377,13 +398,23 @@ def _scan_receipts(repo, group_id):
     return {"results": results, "cleanups": cleanups, "standards": standards}
 
 
-def board(repo, *, target_ref=None, group_id=None, lead_thread=None, task_id=None,
+def board(repo, *, target_ref=None, stream=None, group_id=None, lead_thread=None, task_id=None,
           page=1, page_size=20):
     """Strictly read-only group board projection (I-14)."""
     require(page >= 1 and 1 <= page_size <= 100, "invalid pagination")
-    if target_ref is not None or group_id is not None or lead_thread is not None:
-        g = find_group(repo, group_id=group_id, target_ref=target_ref, lead_thread=lead_thread, strict=True)
+    single_selector = (
+        group_id is not None
+        or lead_thread is not None
+        or (target_ref is not None and stream is not None)
+    )
+    if single_selector:
+        g = find_group(
+            repo, group_id=group_id, target_ref=target_ref, stream=stream,
+            lead_thread=lead_thread, strict=True,
+        )
         selected = [g] if g is not None else []
+    elif target_ref is not None or stream is not None:
+        selected = find_groups(repo, target_ref=target_ref, stream=stream, strict=True)
     else:
         selected = scan_groups(repo, strict=True)
     items = []
@@ -405,7 +436,8 @@ def board(repo, *, target_ref=None, group_id=None, lead_thread=None, task_id=Non
         items.append({
             "groupId": g["groupId"], "groupScopeId": scope_id, "status": g.get("status", "active"),
             "repo": g.get("repo"), "project": g.get("project"), "environment": g.get("environment"),
-            "targetRef": g["targetRef"], "leadThreadId": g["leadThreadId"], "leadLink": g.get("leadLink", ""),
+            "targetRef": g["targetRef"], "stream": g.get("stream", ""), "prPrefix": g.get("prPrefix", ""),
+            "leadThreadId": g["leadThreadId"], "leadLink": g.get("leadLink", ""),
             "activeDispatcherThreadId": g.get("activeDispatcherThreadId"),
             "dispatcherLink": g.get("dispatcherLink", ""), "retiredDispatchers": g.get("retiredDispatchers") or [],
             "excludedWorkerThreadIds": excluded_workers,
@@ -414,8 +446,17 @@ def board(repo, *, target_ref=None, group_id=None, lead_thread=None, task_id=Non
             "pendingCommands": pending_cmds, "openDecisions": open_decisions, "pendingOutbox": pending_outbox,
             "receipts": _scan_receipts(repo, g["groupId"]), "consensus": g.get("consensus") or [],
         })
-    if target_ref is not None or group_id is not None or lead_thread is not None:
+    if single_selector:
         return {"found": bool(items), "group": items[0] if items else None}
+    if target_ref is not None or stream is not None:
+        if len(items) <= 1:
+            return {"found": bool(items), "group": items[0] if items else None}
+        out = {"found": True, "multiple": True, "groups": items, "count": len(items)}
+        if target_ref is not None:
+            out["targetRef"] = normalize_target_ref(target_ref)
+        if stream is not None:
+            out["stream"] = normalize_stream(stream)
+        return out
     return {"groups": items, "count": len(items)}
 
 
