@@ -608,8 +608,24 @@ class RetryEngine(unittest.TestCase):
             "[user]\n\tuseConfigOnly = true\n",
             encoding="utf-8",
         )
-        # C15: Globally ignored private.env MUST NOT enter snapshots or candidate worktrees.
+        # C15: Globally ignored private.env (default ~/.gitconfig) AND env_secret.env (via GIT_CONFIG_GLOBAL) MUST NOT enter snapshots.
         (self.repo / "private.env").write_text("SECRET_TOKEN=do-not-capture\n", encoding="utf-8")
+        custom_ignore = self.home / ".gitignore_env"
+        custom_ignore.write_text("env_secret.env\n", encoding="utf-8")
+        custom_gitconfig = self.home / "custom.gitconfig"
+        custom_gitconfig.write_text(f"[core]\n\texcludesFile = {custom_ignore}\n", encoding="utf-8")
+        (self.repo / "env_secret.env").write_text("ENV_SECRET=do-not-capture\n", encoding="utf-8")
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(custom_gitconfig)}):
+            snap_env = self.store.create_snapshot(label="env-ignore", source_point=dict(type="run", runId="r29"), prompt="Env ignore")
+            env_files = _git(self.repo, "ls-tree", "-r", "--name-only", snap_env["gitSha"]).stdout.splitlines()
+            self.assertNotIn("env_secret.env", env_files)
+            sess_env = self.store.plan_session(
+                snapshot_id=snap_env["id"], mode="worktree", role="HOST",
+                candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+            )
+            self.assertFalse((Path(sess_env["candidates"][0]["worktreePath"]) / "env_secret.env").exists())
+            self.store.resolve_session(sess_env["id"], outcome="cancelled", cleanup=True)
+        (self.repo / "env_secret.env").unlink()
         _git(self.repo, "config", "diff.context", "0")
         _git(self.repo, "config", "diff.orderFile", "/nonexistent/order")
         _git(self.repo, "config", "diff.noprefix", "true")
@@ -790,6 +806,46 @@ class RetryEngine(unittest.TestCase):
         def_clean = self.store.cleanup_session_worktrees(sess_sub2["id"])
         self.assertEqual(set(def_clean["retainedWorktrees"]), {"c1", "c2"})
         self.assertTrue(wt_au.exists() and wt_rm.exists())
+
+        # C9 Round 5: staged local submodule commit, rm-cached + inner assume-unchanged edit, and new nested git init repo
+        # are ALL retained on both immediate cleanup and deferred cleanup (never deleting unrecoverable child .git objects).
+        sess_sub3 = self.store.plan_session(
+            snapshot_id=snap_ign["id"], mode="worktree", role="HOST",
+            candidates=[
+                dict(provider="codex", model="gpt-6.2-sol", effort="high"),
+                dict(provider="claudeAgent", model="claude-opus-5-5", effort="high"),
+                dict(provider="antigravity", model="gemini-4-neon", effort="high"),
+            ],
+        )
+        wt_staged_sub = Path(sess_sub3["candidates"][0]["worktreePath"])
+        wt_inner_au = Path(sess_sub3["candidates"][1]["worktreePath"])
+        wt_nested_new = Path(sess_sub3["candidates"][2]["worktreePath"])
+        # (1) Staged gitlink pointing to new local submodule commit.
+        _git(wt_staged_sub, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q", "sub")
+        (wt_staged_sub / "sub" / "lib.py").write_text("VER = staged-local-commit\n", encoding="utf-8")
+        _git(wt_staged_sub / "sub", "add", "lib.py")
+        _git(wt_staged_sub / "sub", "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "local sub commit")
+        _git(wt_staged_sub, "add", "sub")
+        # (2) git rm --cached sub + assume-unchanged on file inside sub + edit.
+        _git(wt_inner_au, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q", "sub")
+        _git(wt_inner_au / "sub", "update-index", "--assume-unchanged", "lib.py")
+        (wt_inner_au / "sub" / "lib.py").write_text("VER = inner-assume-unchanged\n", encoding="utf-8")
+        _git(wt_inner_au, "rm", "--cached", "-q", "sub")
+        # (3) Brand-new nested git init repo inside candidate worktree with uncommitted edit.
+        nested_dir = wt_nested_new / "nested-repo"
+        nested_dir.mkdir()
+        _git(nested_dir, "init", "-q", "-b", "main")
+        (nested_dir / "notes.py").write_text("secret = 1\n", encoding="utf-8")
+        for cid in ("c1", "c2", "c3"):
+            self.store.bind_candidate(sess_sub3["id"], cid, status="completed")
+        rej3 = self.store.resolve_session(sess_sub3["id"], outcome="all_rejected", cleanup=True)
+        self.assertEqual(set(rej3["retainedWorktrees"]), {"c1", "c2", "c3"})
+        self.assertEqual(rej3["cleanedWorktrees"], [])
+        self.assertTrue(wt_staged_sub.exists() and wt_inner_au.exists() and wt_nested_new.exists())
+        def_clean3 = self.store.cleanup_session_worktrees(sess_sub3["id"])
+        self.assertEqual(set(def_clean3["retainedWorktrees"]), {"c1", "c2", "c3"})
+        self.assertTrue(wt_staged_sub.exists() and wt_inner_au.exists() and wt_nested_new.exists())
 
     def test_one_shot_claim_failed_metrics_empty_prompt_tree_postcleanup_and_concurrent_adopt(self):
         import threading
@@ -1072,7 +1128,8 @@ class RetryEngine(unittest.TestCase):
         self.assertFalse(r_nm2["metricsRecorded"])
         self.assertEqual(report(self.store.project_key, "comparisons", 30)["comparisons"]["totals"]["total"], metrics_before + 1)
 
-        # And if metrics WERE requested but first publish returned False, replay retries and publishes once.
+        # And if metrics WERE requested but first publish returned False, replay with --no-metrics stays opted out,
+        # while replay with record_metrics=True publishes once.
         sess_rm = self.store.plan_session(
             snapshot_id=snap_tx["id"], mode="readonly", role="HOST",
             candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
@@ -1081,8 +1138,39 @@ class RetryEngine(unittest.TestCase):
         with patch.object(self.store, "_record_observation", return_value=False):
             r_rm1 = self.store.resolve_session(sess_rm["id"], outcome="selected", winner_id="c1", record_metrics=True)
         self.assertFalse(r_rm1["metricsRecorded"])
+        r_rm_optout = self.store.resolve_session(sess_rm["id"], outcome="selected", winner_id="c1", record_metrics=False)
+        self.assertTrue(r_rm_optout["idempotentReplay"] and not r_rm_optout["metricsRecorded"])
+        self.assertEqual(report(self.store.project_key, "comparisons", 30)["comparisons"]["totals"]["total"], metrics_before + 1)
         r_rm2 = self.store.resolve_session(sess_rm["id"], outcome="selected", winner_id="c1", record_metrics=True)
         self.assertTrue(r_rm2["idempotentReplay"] and r_rm2["metricsRecorded"])
+        self.assertEqual(report(self.store.project_key, "comparisons", 30)["comparisons"]["totals"]["total"], metrics_before + 2)
+
+        # C16 Round 5: Resuming pendingResolution with --no-metrics OR legacy pendingResolution lacking recordMetrics emits NO metrics.
+        for strip_key, resume_flag in ((False, False), (True, True)):
+            sess_pm = self.store.plan_session(
+                snapshot_id=snap_tx["id"], mode="worktree", role="HOST",
+                candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+            )
+            self.store.bind_candidate(sess_pm["id"], "c1", status="completed")
+            w_cnt = [0]
+            def fail_2nd(payload):
+                w_cnt[0] += 1
+                if w_cnt[0] == 2:
+                    raise OSError("fail after adopt")
+                return real_write(payload)
+            with patch.object(self.store, "_write", side_effect=fail_2nd):
+                with self.assertRaises(OSError):
+                    self.store.resolve_session(sess_pm["id"], outcome="selected", winner_id="c1",
+                                               adopt=True, record_metrics=True, cleanup=True)
+            if strip_key:
+                st_data = self.store.load()
+                for item in st_data["sessions"]:
+                    if item["id"] == sess_pm["id"]:
+                        item["pendingResolution"].pop("recordMetrics", None)
+                self.store._write(st_data)
+            r_pm = self.store.resolve_session(sess_pm["id"], outcome="selected", winner_id="c1",
+                                              adopt=True, record_metrics=resume_flag, cleanup=True)
+            self.assertFalse(r_pm["metricsRecorded"])
         self.assertEqual(report(self.store.project_key, "comparisons", 30)["comparisons"]["totals"]["total"], metrics_before + 2)
 
         # 4) C14: Failing post-checkout hook, failing _write, and session ID collision never delete another session's worktree/ref.
@@ -1130,6 +1218,17 @@ class RetryEngine(unittest.TestCase):
         self.assertTrue(owner_wt.exists())
         self.assertEqual((owner_wt / "unsaved.txt").read_text(encoding="utf-8"), "keep-me\n")
         self.assertTrue(snap_commit_exists(self.repo, sess_owner["snapshotRef"]))
+
+        # C14 Round 5: Same-thread auto-snapshot session ID collision leaves ZERO orphan snapshot refs.
+        refs_same_before = _git(self.repo, "for-each-ref", REF_PREFIX).stdout
+        with patch("retry.store._short_id", return_value=sess_owner["id"]):
+            with self.assertRaises(RuntimeError):
+                self.store.plan_session(
+                    source_point=dict(type="run", runId="r65"), mode="readonly", role="HOST",
+                    origin_prompt="Same thread collision",
+                    candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+                )
+        self.assertEqual(_git(self.repo, "for-each-ref", REF_PREFIX).stdout, refs_same_before)
         self.store.resolve_session(sess_owner["id"], outcome="cancelled", cleanup=True)
 
     def test_refuses_removing_user_worktree_outside_retry_root(self):

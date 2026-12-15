@@ -303,6 +303,10 @@ class RetryStore:
             if eval_candidate:
                 _require_replay_prompt(resolved_origin_prompt)
 
+            session_id = _short_id("retry")
+            if any(s["id"] == session_id for s in data["sessions"]):
+                raise RuntimeError(f"session id collision: {session_id}")
+
             if not snapshot_id:
                 snap_id = _short_id("snap")
                 git_info = create_snapshot(self.repo, snap_id, message=f"t3-retry auto {snap_id}")
@@ -326,9 +330,6 @@ class RetryStore:
                 )
                 data["snapshots"].insert(0, snap)
 
-            session_id = _short_id("retry")
-            if any(s["id"] == session_id for s in data["sessions"]):
-                raise RuntimeError(f"session id collision: {session_id}")
             session_ref = ""
             built_candidates = []
             created_worktrees = []
@@ -592,7 +593,7 @@ class RetryStore:
                     if adopt and not session.get("adoptedAt"):
                         raise ValueError("session already resolved without adoption; cannot adopt after resolution")
                     recorded = bool(session.get("recordedEventId"))
-                    if session.get("metricsRequested", False) and not recorded:
+                    if record_metrics and session.get("metricsRequested", False) and not recorded:
                         event_id = f"retry:{session['id']}"
                         replay_winner = next((c for c in session["candidates"] if c["id"] == session.get("winnerId")), None)
                         recorded = self._record_observation(
@@ -652,7 +653,10 @@ class RetryStore:
                     snap_ok[cand["id"]] = False
 
             # Phase 2: Persist resolution intent BEFORE mutating checkout so post-adopt write failure cannot switch winners.
-            effective_record_metrics = bool(pending["recordMetrics"]) if (pending and "recordMetrics" in pending) else bool(record_metrics)
+            # Retry/resume publishes metrics ONLY when BOTH the original resolution requested metrics AND this call allows it.
+            effective_record_metrics = (
+                bool(record_metrics) and bool(pending.get("recordMetrics", False))
+            ) if pending else bool(record_metrics)
             adopt_info = None
             if adopt:
                 if not winner:

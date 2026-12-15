@@ -64,6 +64,7 @@ Resolve `PLUGIN_ROOT` two levels above the **real** directory containing this `S
      --session-id "$SESSION_ID" --outcome selected --winner-id "$CAND_ID" --adopt
    ```
    - `--adopt` automatically takes a safety backup snapshot (`refs/t3-snapshots/preadopt-*`) before applying the winning patch and cleans up all temporary retry worktrees.
+   - **Nested Git repo / submodule boundary**: parent snapshots capture superproject trees only (never child `.git` objects or submodule working trees). Any candidate worktree containing initialized nested `.git` directories or added/changed/removed gitlink entries refuses automatic adoption (fail-closed) and is **retained** during cleanup for manual inspection.
    - Optionally call `t3_thread_transfer(action: "merge_back", threadId: <WINNING_FORK_THREAD_ID>, targetThreadId: <THIS_THREAD_ID>)` when the user wants the winning conversation context merged back into the main thread.
 2. To continue iterating until satisfied, create a new snapshot from the adopted state or pick an earlier snapshot/fork point and repeat Step 2 with `attemptRound + 1`.
 3. To prepare a representative failure case for a Phase 2 private benchmark repository, run:

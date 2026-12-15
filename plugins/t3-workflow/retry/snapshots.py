@@ -30,11 +30,27 @@ _SAFE_DIFF_FLAGS = ("--no-ext-diff", "--no-color", "--no-textconv", "--ignore-su
 _SAFE_PATCH_FLAGS = ("-p", "--binary", "--full-index", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/", *_SAFE_DIFF_FLAGS)
 
 
+_PRESERVED_GIT_CONFIG_VARS = frozenset({
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+})
+
+
+def _is_git_config_env(key):
+    return key in _PRESERVED_GIT_CONFIG_VARS or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+
+
 def _env(extra=None, *, isolate_config=False):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     if isolate_config:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         env["GIT_CONFIG_GLOBAL"] = os.devnull
         env["GIT_CONFIG_NOSYSTEM"] = "1"
+    else:
+        # Preserve Git config-selection vars (e.g. GIT_CONFIG_GLOBAL for core.excludesFile) while stripping repo/index targeting.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or _is_git_config_env(k)}
     env["LC_ALL"] = "C"
     if extra:
         env.update(extra)
@@ -217,21 +233,6 @@ def _gitlinks_in_tree(top, rev):
     return out
 
 
-def _gitlinks_in_index(top, env):
-    """Return set of path_str for all 160000 entries in the given index."""
-    proc = _git_bytes(top, "--no-optional-locks", "ls-files", "--stage", "-z", extra_env=env, check=False)
-    if proc.returncode != 0:
-        return set()
-    out = set()
-    for rec in proc.stdout.split(b"\x00"):
-        if not rec or b"\t" not in rec:
-            continue
-        meta, path_b = rec.split(b"\t", 1)
-        if meta.startswith(b"160000 "):
-            out.add(path_b.decode("utf-8", errors="surrogateescape"))
-    return out
-
-
 def _inspect_status(top, extra_env=None):
     """Return (dirty_count, dirty_submodules) via status --porcelain=v2 -z --ignore-submodules=none."""
     raw = _git_bytes(
@@ -276,6 +277,21 @@ def _checkout_adopt_lock(common_dir, top):
         yield
 
 
+def _find_nested_git_repos(top):
+    """Find any nested .git file/directory inside top (excluding top/.git itself)."""
+    top_str = str(top)
+    found = []
+    for root, dirnames, filenames in os.walk(top_str, topdown=True, followlinks=False):
+        if root == top_str:
+            if ".git" in dirnames:
+                dirnames.remove(".git")
+            continue
+        if ".git" in dirnames or ".git" in filenames:
+            found.append(os.path.relpath(root, top_str).replace(os.sep, "/"))
+            dirnames[:] = []
+    return found
+
+
 def capture_tree_commit(repo, message="t3-retry snapshot", *, base_sha=""):
     """Capture working tree seeded from the real index without mutating or refreshing the real index."""
     top, _ = repo_paths(repo)
@@ -291,11 +307,6 @@ def capture_tree_commit(repo, message="t3-retry snapshot", *, base_sha=""):
         elif head_sha:
             _git(top, "read-tree", head_sha, extra_env=env)
         index_tree_sha = _git(top, "write-tree", extra_env=env).stdout.strip()
-        known_gitlinks = _gitlinks_in_index(top, env)
-        if head_sha:
-            known_gitlinks.update(_gitlinks_in_tree(top, head_sha).keys())
-        if base_sha:
-            known_gitlinks.update(_gitlinks_in_tree(top, base_sha).keys())
         # Clear assume-unchanged (e.g. core.ignoreStat=true) in the temp index only while preserving sparse-checkout (S).
         ls_raw = _git_bytes(top, "--no-optional-locks", "ls-files", "-v", "-z", extra_env=env).stdout
         assume_unchanged = [rec[2:] for rec in ls_raw.split(b"\x00") if rec.startswith(b"h ") and len(rec) > 2]
@@ -309,24 +320,17 @@ def capture_tree_commit(repo, message="t3-retry snapshot", *, base_sha=""):
         _git(top, "-c", "core.ignoreStat=false", "add", "-A", extra_env=env)
         tree_sha = _git(top, "write-tree", extra_env=env).stdout.strip()
 
-    # Also verify every known gitlink path (from index, HEAD, or base_sha) still present on disk as a git repo
-    # — catches submodules removed from index via `git rm --cached` that still hold local commits or edits.
-    captured_gitlinks = _gitlinks_in_tree(top, tree_sha)
+    # Fail-safe boundary for nested Git repositories / submodules: parent snapshots record only 160000 gitlink SHAs,
+    # never child .git objects or working-tree edits. Flag ANY nested .git repo on disk or ANY added/changed/removed
+    # gitlink relative to base_sha so candidate adoption fails closed and worktree cleanup retains the directory.
     dirty_set = set(dirty_submodules)
-    for sub_rel in sorted(known_gitlinks):
-        sub_dir = top / sub_rel
-        if not (sub_dir.is_dir() and (sub_dir / ".git").exists()):
-            continue
-        sub_status = _git_bytes(
-            sub_dir, "--no-optional-locks", *_DIFF_CONFIG, "-c", "status.showUntrackedFiles=normal",
-            "status", "--porcelain", "-z", check=False,
-        )
-        if sub_status.returncode != 0 or sub_status.stdout:
-            dirty_set.add(sub_rel)
-            continue
-        sub_head = _git(sub_dir, "--no-optional-locks", "rev-parse", "HEAD", check=False, isolate_config=True).stdout.strip()
-        if sub_rel not in captured_gitlinks or (sub_head and captured_gitlinks[sub_rel] != sub_head):
-            dirty_set.add(sub_rel)
+    dirty_set.update(_find_nested_git_repos(top))
+    if base_sha:
+        base_gitlinks = _gitlinks_in_tree(top, base_sha)
+        captured_gitlinks = _gitlinks_in_tree(top, tree_sha)
+        for path in set(base_gitlinks) | set(captured_gitlinks):
+            if base_gitlinks.get(path) != captured_gitlinks.get(path):
+                dirty_set.add(path)
     dirty_submodules = sorted(dirty_set)
 
     # Commit the staged index tree as a parent (like `git stash create`) so pinning
