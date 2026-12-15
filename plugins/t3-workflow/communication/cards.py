@@ -31,6 +31,10 @@ def message(command, launch=None, resolution=None):
                            "through independent review and checkpoint before delivery. No stage switch.")
             return "\n".join((encode(command), BOOT, encode(launch), instruction, receipt(command)))
         procedure = DIRECT if launch["meta"]["workflowTier"] == "small-direct" else PLAN
+        if launch.get("routine") and launch["meta"]["hasTrellis"]:
+            procedure += (" For a new Trellis task use commit-phase0 --routine. "
+                          "After canonical assembly follow next-review. If risk rises, "
+                          "switch to --strict and report before proceeding.")
         if launch.get("critical"):
             procedure += " Critical. Enforce full TDD, strict high-risk review and applicable recovery tests."
         return "\n".join((encode(command), BOOT, encode(launch), procedure, receipt(command)))
@@ -48,9 +52,12 @@ def receipt(command):
             "For decisions/blockers/failures see references/incident.md. End turn.")
 
 
-def context_card(command, projection, *, critical=False, recovery=False):
+def context_card(command, projection, *, critical=False, recovery=False, routine=False):
     stage = command["stage"]
     text = (ROOT / "references" / f"stage{stage}.md").read_text(encoding="utf-8")
+    if routine and stage == 3:
+        text += ("\nFor a new CR state use init --routine --tier " + command["tier"] +
+                 " only while the original risk assessment holds. Never downgrade existing state.")
     if critical:
         text += "\nCritical. Enforce full TDD and strict high-risk review."
     if recovery:

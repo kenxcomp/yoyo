@@ -14,7 +14,7 @@ from communication import cards, delivery, evidence, state
 from communication.contracts import decode, encode, require, validate
 from communication.store import transaction
 from observability import record
-from policy import dispatch, routing, standard
+from policy import dispatch, routing, standard, tdd
 from policy.preferences import read_preferences
 
 
@@ -40,6 +40,7 @@ def parser():
             c.add_argument("--stage", required=True, type=int, choices=(1, 2, 3))
             c.add_argument("--tier", choices=("high-risk", "standard", "ui-light"))
             c.add_argument("--channel", choices=("message", "output"), default="message")
+            c.add_argument("--fresh-context", action="store_true", help="reset Host context on a stage change")
             c.add_argument("--retry", help="unbound original request ID only")
             choices = c.add_mutually_exclusive_group()
             choices.add_argument("--approve-plan", action="store_true")
@@ -65,6 +66,15 @@ def parser():
             c.add_argument("--file", required=True)
         if name == "result":
             c.add_argument("--incident", help="exception-specific JSON fields")
+    c = commands.add_parser("audit-patch", help="check a frozen TDD role path list against a delegate commit")
+    c.add_argument("--role", choices=("blue", "red"), required=True)
+    c.add_argument("--candidate", required=True)
+    c.add_argument("--paths", required=True)
+    c.add_argument("--before", help="pre-fix HEAD for a serial repair")
+    c = commands.add_parser("reuse-red", help="compare a verified Red receipt after the Red-only merge")
+    c.add_argument("--evidence", required=True)
+    c.add_argument("--candidate", required=True)
+    c.add_argument("--environment", required=True)
     c = commands.add_parser("project")
     c.add_argument("--role", required=True, choices=("coordinator", "blue", "red"))
     c = commands.add_parser("evidence")
@@ -103,7 +113,8 @@ def worker(root, args, head, current):
             require(stage in (2, 3), "not a fresh handoff")
             checked = state.check_transition(r, stage)
             card = cards.context_card(cmd, state.project(checked, "stage" + str(stage)),
-                                      critical=r.get("strategy") == "critical", recovery=r.get("recoveryTest"))
+                                      critical=r.get("strategy") == "critical", recovery=r.get("recoveryTest"),
+                                      routine=r.get("routine", False))
             measure(r, "script", "in", card, role="host")
             return card
         event = {k: cmd[k] for k in ("v", "stage", "task", "request")}
@@ -172,7 +183,7 @@ def coordinator(root, args, r, event):
         require(r, "no request")
         return {k: r[k] for k in ("command", "host", "batch", "attempt", "thread", "run",
                                   "worker", "event", "receivedHead", "strategy", "assessmentStatus",
-                                  "standard", "review") if k in r}
+                                  "standard", "review", "routine", "freshContext") if k in r}
     host = [args.environment, args.project]
     if args.op == "prepare":
         config, selection = host_batch(root, args)
@@ -190,7 +201,7 @@ def coordinator(root, args, r, event):
                                    observed=read(args.selection) if args.selection else None,
                                    coordinator=args.coordinator, task=args.task, host=host,
                                    batch=args.batch, stage=args.stage, tier=args.tier,
-                                   launch=launch,
+                                   launch=launch, fresh_context=args.fresh_context,
                                    retry=args.retry, approve=args.approve_plan, channel=args.channel,
                                    resolution=Path(args.resolution).read_text() if args.resolution else None)
         if route:
@@ -234,12 +245,30 @@ def main(args):
         validate(args.kind, read(args.file))
         return {"valid": True}
     root = Path.cwd().resolve()
+    if args.op in ("audit-patch", "reuse-red"):
+        head, current = state.snapshot(root)
+        meta, merge = current["taskMeta"], current["mergeState"]
+        require(meta["implementationAuthorized"] and meta["workflowTier"] == "tdd"
+                and current["stage"] in ("stage2-implementing", "stage3-cr-pr")
+                and current["taskBranch"] == state.git(root, "branch", "--show-current"),
+                "not an active TDD checkout")
+        if args.op == "audit-patch":
+            if args.before:
+                require(head == args.candidate, "repair must match current HEAD")
+            return tdd.audit_patch(root, args.role, args.before or merge["contractSha"],
+                                   args.candidate, read(args.paths))
+        return dict(reuse=tdd.reusable_red(root, args.candidate, merge["postRedHead"],
+                    read(args.evidence), contract=merge["contractSha"],
+                    ids=meta["expectedTestIds"], command=meta["testCommand"],
+                    environment=args.environment))
     if args.op in ("project", "context", "result", "evidence", "checkpoint"):
         head, current = state.snapshot(root)
         if args.op == "project":
             return state.project(current, args.role)
         if args.op == "evidence":
-            result = evidence.index(head, current)
+            dirty = state.git(root, "status", "--porcelain=v1", "--untracked-files=all",
+                              "--ignore-submodules=none")
+            result = evidence.index(head, current, dirty=bool(dirty))
             return evidence.render(result) if args.markdown else result
         if args.op == "checkpoint":
             args.proof = read(args.file)

@@ -56,8 +56,10 @@ Precedence per role: invocation > panel task/thread/project > `<repo-root>/.t3-c
 ## Step 2 — State Setup
 
 ```bash
-bash "$T3_STATE" init [--tier high-risk|standard|ui-light] [--scope-brief "<scope/non-goals/threat-model>" | --scope-brief-file <path>] [--ignore-project-config]
+bash "$T3_STATE" init [--tier high-risk|standard|ui-light] [--routine] [--scope-brief "<scope/non-goals/threat-model>" | --scope-brief-file <path>] [--ignore-project-config]
 ```
+Only for **new coordinator tasks explicitly classified as routine**, pass `--routine --tier standard` or `--routine --tier ui-light` at first init. Resume the recorded policy. An existing strict review cannot opt in. High-risk, Critical, standalone and other unqualified work retain the strict path. If a new risk requires escalation, stop and re-evaluate before writing or publishing, then persist `init --tier high-risk` for a required upgrade. Once recorded, an upgrade from routine stays in force even if the original stage environment still specifies a lower tier. Never reset a ledger to change the policy.
+
 Knobs: `CR_LOOP_TIER=high-risk|standard|ui-light` (`high-risk`: `ROUND_CAP=3, MAX_ROUNDS=8`, 4r≥4; `standard`: `2, 6`, 4r≥2; `ui-light`: `2, 4`, 4r≥2), `CR_LOOP_MAX_STEP_BACKS=1`, `CR_LOOP_MAX_CLASS_REOPENS=2`, `CR_LOOP_SKIP_P3=1`, `CR_LOOP_REQUIRE_REBASED=1`, `CR_PR_AUTO_REBASE=1`. To update or clear the persisted review boundary later, run `bash "$T3_STATE" set-scope-brief (--text "..." | --file <path> | --clear)` (or pass `--scope-brief`/`--scope-brief-file` to `prepare`). Any non-empty `scope-brief.md` and user-confirmed `scope-whitelist.md` are automatically injected near the top of every round's `prompt.md`. If `ACTIVE_ROUND=` is printed, resume it in Step 3c first.
 
 ---
@@ -72,7 +74,7 @@ bash "$T3_STATE" next --base "$BASE"
 |---|---|---|---|
 | 1 | Open `active_round_dir` | `resume` | Recover active slots (`3c`) |
 | 2 | `--purpose post-rebase-confirmation` | `post-rebase-confirmation` | `default` (`full`) |
-| 3 | Converged (`CONVERGENCE_RECORDED=1` or `clean_streak ≥ 2` `full` with `CONVERGENCE_RECORDED=0`) | `converged` | If `CONVERGENCE_RECORDED=0`, run `mark-converged --base "$BASE"`; if `CONVERGENCE_RECORDED=1` (incl. `POST_REBASE_CONFIRMED=1`), reuse `CONVERGED_HEAD`/`CONVERGED_BASE_SHA` directly without calling plain `mark-converged`; go to Step 8 |
+| 3 | Converged (`CONVERGENCE_RECORDED=1` or an eligible routine/strict result with `CONVERGENCE_RECORDED=0`) | `converged` | If `CONVERGENCE_RECORDED=0`, run `mark-converged --base "$BASE"`; if `CONVERGENCE_RECORDED=1` (incl. `POST_REBASE_CONFIRMED=1`), reuse `CONVERGED_HEAD`/`CONVERGED_BASE_SHA` directly without calling plain `mark-converged`; go to Step 8 |
 | 3b | Pending `4h` rule edits | `needs-human` | Read `edge-cases.md` Step 4h |
 | 3c | Pending `4r` confirm | `confirmation-full` | `default` (`full`) |
 | 3d / 4 | `MAX_ROUNDS` / `ROUND_CAP` / `MAX_CLASS_REOPENS` hit | `step-back` or `stop` | `council` (`step-back`) or read `edge-cases.md` Step 4c (`stop`) |
@@ -114,19 +116,22 @@ bash "$T3_STATE" next --base "$BASE"
 - Commit round:
   ```bash
   bash "$T3_STATE" finish "$ROUND_DIR" [--merged "$ROUND_DIR/merged-result.json"] \
-    [--dismissed-findings "$ROUND_DIR/dismissed.json"] [--partial-approved "<reason>"]
+    [--dismissed-findings "$ROUND_DIR/dismissed.json"] [--partial-approved "<reason>"] [--local-impact "<verified scope and focused test results>"]
   ```
   - Exit 3 (`head-drift`): do NOT classify; write `head-drift-during-review` handoff (`edge-cases.md` 9a) and stop.
   - Exit 5 (`error`): fix merged JSON formatting or retry scan; else `reviewer-error` handoff.
+  - `--local-impact` is a Host attestation. Use it only on the first independent incremental recheck after one localized P2/P3 repair commit, with evidence of the changed boundary, closed issue IDs, passing focused checks and unaffected adjacent behavior. Omit for missing coverage, shared or cross-module changes, structural changes, multiple repair rounds, a test-scope gap, unresolved decisions or any uncertainty. A retry of a sealed round reuses its original decision.
   - Exit 0: proceed to Step 4.
 
 ---
 
 ## Step 4 — Classify and Decide
 
+**Every round, including clean rounds**: inspect original out-of-scope notes and newly separated instances. Fix only introduced or materially amplified defects, requirements of this task, and work essential to current correctness. For every confirmed medium/high issue outside that boundary (including other sites of the same cause and P2s with real medium impact), record evidence, impact and separation reason in the ledger. Group by root, then **ask the user explicitly** whether to create a separate card, link an existing card, or defer. Batch independent choices with the next necessary decision or delivery report. Raise urgent risks immediately. Even in autonomous mode only the user can authorize these cards. Pending means no creation, no new scope and no implicit risk acceptance. Keep unrelated work moving. Deduplicate before creating, record each decision and link, and do not implement the extra task without authorization. Scope disputes and risks affecting current delivery still require the applicable gate below.
+
 - **4a. Clean** (`clean`, or `p3-only` with `CR_LOOP_SKIP_P3=1`):
-  - If `CLEAN_STREAK >= 2` and latest `MODE == full`: run `bash "$T3_STATE" mark-converged --base "$BASE"`, set `LAST_REVIEWED_HEAD=$REVIEWED_HEAD` and `REVIEWED_BASE_SHA=$BASE_SHA`, go to **Step 8**.
-  - Else commit nothing and return to Step 3 (`next` schedules `confirmation-full`).
+  - Return to Step 3a without edits. Follow `next --base` and record convergence only when eligible. Keep the mandatory Step 8 gate.
+  - Routine eligibility requires a complete initial full council (at least two valid reviewers) with no blockers, unresolved rules, partial or dismissed reports, or a verified local incremental result as above. Other ordinary reviews need consecutive clean rounds with full confirmation. Never count an omitted round as clean.
 - **4h (`VERDICT=needs-human`)**: read `edge-cases.md` Step 4h.
 - **4d (Any-round Scope/Severity Dispute & Diff-Bloat Guard)**:
   - If `DIFF_BLOAT_WARNING=1` (branch diff grew `>= 1.5x` and `+200` lines vs Round 1 baseline): pause and check whether fixes are ratcheting into speculative over-defense for out-of-scope concerns before writing more code.
@@ -135,9 +140,9 @@ bash "$T3_STATE" next --base "$BASE"
 - **4c (`STOP_REQUIRED=1` or `PURPOSE=stop`)**: **CHECK BEFORE ANY CODE EDITS** — stay on reviewed `HEAD` and read `edge-cases.md` Step 4c (lead with plain Chinese business trigger/impact/exit trade-offs before `Cn`/`file:line` & `diagnose`).
 - **4b. Dirty** (`STOP_REQUIRED=0`): follow **4s** if `MODE == step-back`, else **Step 5**.
 - **4s. Step-back** (replaces Step 5 for one round):
-  1. Note step-back assessment for recurring / `STEP_BACK_REOPEN_BREACHED=` classes via `bash "$T3_STATE" note "..."`. For `STEP_BACK_REOPEN_BREACHED`, per-callsite `guard` patches are **FORBIDDEN** — consolidate behind a single source of truth + source-guard test (`5c`).
+  1. Note step-back assessment for recurring / `STEP_BACK_REOPEN_BREACHED=` classes via `bash "$T3_STATE" note "..."`. For `STEP_BACK_REOPEN_BREACHED`, per-callsite `guard` patches are **FORBIDDEN** — address the shared cause within scope and protect the invariant (`5c`).
   2. Ask user first if crossing branch scope / public contract; run `5a` if UX changes.
-  3. Apply structural fix + `5c` prevention artifact, run **module-boundary affected tests** (refactored layer + new source-guard test; avoid unnecessary full-repo/cross-platform re-runs) and **require green pass before committing** (fix failure first or stop with handoff), commit as `refactor(<scope>): t3-cr-loop step-back K — <headline>`, return to Step 3.
+  3. Apply the smallest in-scope root fix with `5c` prevention, run **module-boundary affected tests** (include affected callers and retained behavior) and **require green pass before committing** (fix failure first or stop with handoff), commit with a type matching the actual change, return to Step 3.
 
 ---
 
@@ -145,10 +150,10 @@ bash "$T3_STATE" next --base "$BASE"
 
 Process classes in order `P0 > P1 > P2 > P3`:
 - **5a. Interaction-logic guard (ALWAYS ON)**: if any fix changes gestures, modals/menus/sheets, shortcuts/accessibility, navigation, or default actions, read `edge-cases.md` Step 5a and ask the user BEFORE editing.
-- **5b. Fix the whole class + minimal focused tests**: sweep in-scope code for unlisted instances, fix root pattern, add regression test, and run **ONLY minimal focused tests directly affected by this round's diff** (incl. new regression/source-guard tests), **requiring green pass before committing** (fix failure first or stop with handoff):
+- **5b. Fix the in-scope class and run focused tests**: check related sites, address necessary instances and verify regression coverage. Select failures plus unit checks, affected business cases, callers and adjacent paths from the actual diff. Expand to the relevant module boundary if impact is unclear, **requiring green pass before committing** (fix failure first or stop with handoff):
   - **Single primary platform default**: when edits touch only shared/platform-agnostic logic, run focused tests on one primary dev platform — skip full task suites, cross-platform simulators, full builds, and repo-wide lint until Step 8.
   - **Platform-specific edit exception**: if a platform-specific file changed, run the focused test/build for that touched platform target.
-- **5c. Codify at source** (mandatory for `RECURRING=` or `step-back`): ship (1) lint rule, (2) source-guard test, or (3) repo `REVIEW.md` entry + `Prevention:` trailer + `t3-cr-state.sh note`. Never edit `~/.claude/**` or `~/.codex/**`.
+- **5c. Codify at source** (mandatory for `RECURRING=` or `step-back`): prefer a behavior regression or existing type/lint protection. Add a source guard only for a concrete architectural constraint that these cannot enforce. Record the evidence in `Prevention:` and `t3-cr-state.sh note`. Never edit `~/.claude/**` or `~/.codex/**`.
 - **6–7. Commit & loop** (one commit per dirty round, never `--no-verify`):
   ```text
   fix(<scope>): review round N (<purpose>) — <short summary>
@@ -166,7 +171,7 @@ Executed **once** on the final converged `LAST_REVIEWED_HEAD` before stopping (`
 
 1. **Pre-gate lock**: run `bash "$T3_STATE" verify-final-gate --base "$REVIEWED_BASE_SHA" --head "$LAST_REVIEWED_HEAD"` (verifies clean working tree, `HEAD == LAST_REVIEWED_HEAD`, recorded convergence, no unresolved final-gate failure diagnosis, and range-scoped `git diff --check "$REVIEWED_BASE_SHA...$LAST_REVIEWED_HEAD"`). Must exit 0 (`FINAL_GATE_OK=1`). When bound to `t3-workflow-state.json`, unlock the single-use `final-gate` lease via `python3 -B "$PLUGIN_ROOT/../t3-workflow/scripts/t3-test-gate.py" unlock-final --purpose stage3-final --base "$REVIEWED_BASE_SHA" --reason "CR converged on $LAST_REVIEWED_HEAD"` (skip if exact-SHA reuse already applies).
 2. **Task-scoped full verification** (strictly read-only against committed `LAST_REVIEWED_HEAD`; write build/test outputs outside tracked paths; zero edit-and-revert; execute via `t3-test-gate.py run -- <cmd>` when workflow state exists):
-   - Run complete **task-affected** test suite(s) (Red-team cases + all tests covering changed modules), required cross-platform tests/builds, and project-mandated lint/static checks (unfiltered whole-repo suites stay blocked unless explicitly authorized).
+   - Run complete **task-affected** test suite(s) (all current Red cases, affected historical business behavior, required unit checks and affected module suites), required cross-platform tests/builds, and project-mandated lint/static checks (unfiltered whole-repo suites stay blocked unless explicitly authorized).
    - **Zero-edit exact-SHA reuse**: if zero commits were added since `START` (no fixes, no rebase) AND all required suites, cross-platform targets/builds, and lint already passed on this exact clean `HEAD` immediately before `/t3-cr-loop`, you may cite that evidence instead of re-running (the test gate also hard-blocks duplicate full runs on the same `HEAD`).
 3. **Post-gate lock**: re-run `bash "$T3_STATE" verify-final-gate --base "$REVIEWED_BASE_SHA" --head "$LAST_REVIEWED_HEAD"` (adding `--require-verified` when `t3-workflow-state.json` is active to prove final-gate runs completed on `LAST_REVIEWED_HEAD` without unverified post-failure gaps) (`FINAL_GATE_OK=1`).
 4. **Failure / drift handling (closed-loop invariant)**:
@@ -182,6 +187,7 @@ Executed **once** on the final converged `LAST_REVIEWED_HEAD` before stopping (`
 For non-converged handoffs, read `edge-cases.md` Step 9a. Before leaving the feature checkout, use `perl "$PLUGIN_ROOT/scripts/t3-cr-report.pl" "$PARENT_THREAD_ID" "${ROUND_DIRS[@]}"` once per owner’s consecutive rounds. Save the index digest with the report. If no round ran, cite the reused evidence or the stop reason. If the optional helper is absent, use the original records. Investigate evidence mismatches via [reference recovery](edge-cases.md#review-references). Cite the index and outcome for routine updates. Expand failures, ambiguity, requests for detail and missing evidence from original records. The report never determines convergence, risk approval or test results. Always cover the following in Step 9.
 - **Rounds & Models**: rounds by purpose/mode + participating/absent models.
 - **Classes**: new, reopened, recurring, codified artifacts, out-of-scope.
+- **Separate cards**: include outstanding user choices, decisions and confirmed references by root. Never infer creation or acceptance.
 - **Accepted / Known Risks & User Adjudications**: 4r-accepted `Cn` classes and any `4d` user-adjudicated `scope-excluded` / `downgrade-to-risk` / `must-fix` rulings (boundary, trigger, Chinese business impact, reason) or `none`.
 - **Tests (two tiers)**:
   - **Intermediate rounds (focused / module-boundary)**: per-round commands & results (or `none`).

@@ -1,13 +1,15 @@
 # T3 Branch Coordinator — Templates, UI Gate & Cold-Path Procedures (On-Demand Only)
 
 Read the relevant section of this file **ONLY** when:
-- **Section A**: task modifies UI / frontend visuals (Step 2a dual-model UI mockups).
+- **Section A**: unresolved visual or interaction choice (Step 2a dual-model UI mockups).
 - **Section B**: legacy or Small Direct cards (or standalone `/clear` fallback).
 - **Section C**: handling Case B (planning-only → later approval), on-demand wrap-up / `settle`, or authorized serialized `.trellis` pushes.
 
 ---
 
-## Section A — Step 2a Dual-Model UI Design Gate (UI Modifications Only)
+## Section A — Step 2a Dual-Model UI Design Gate (Unresolved Choices Only)
+
+Skip comparison for a specified fix or established pattern. Keep visual constraints and check real behavior. Never create a comparison event without an actual comparison.
 
 > **External Pre-Approved Handoff Bypass (`UI_SIGN_OFF=completed`)**: when the incoming message is a `/t3-handoff` payload (or explicit user handoff) with **`UI_SIGN_OFF=completed`** and absolute path(s) to externally finalized UI design files (HTML/Markdown/images), **first read and verify those files exist and are readable** — if valid, summarize the key visual/interaction constraints, **skip Steps 1–4 below (do NOT launch dual-model designers or record a UI comparison)**, proceed directly to Step 2 risk routing & Step 3 task-card launch, and pass the verified absolute paths and constraints in taskMeta.uiMockupRef/uiConstraints (legacy B1 and B2 UI fields). If any referenced file is missing/unreadable or `UI_SIGN_OFF != completed`, fall through to Steps 1–5 normally.
 
@@ -122,7 +124,7 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 3. **禁止自动 `/t3-task-cleanup`**；保留热 `DerivedData`、模拟器与 `t3-workflow-state.json`，用 `t3_thread_send(mode: "queue")` 回报最终 SHA、PR 与完整证据（如遇 `4c`/`4r`/阻塞需用户拍板，须按 B1 两段式回报：**① 业务影响摘要 + ② 技术证据与定位**）。
 ```
 
-### B4. Standalone `/clear` Fallback (No Coordinator)
+### B4. Optional standalone recovery after context loss (No Coordinator)
 - Stage 1 落盘 `PLAN_COMMIT_SHA` 与 `t3-workflow-state.json` 后提示用户执行 `/clear`，再发“继续 Stage 2（读取 `t3-workflow-state.json` 与 Plan 进入实施）”。
 - Stage 2 `record-calibration` + `READY=1` 后同样提示 `/clear`，再发“继续 Stage 3（读取 `t3-workflow-state.json` 与 Plan 执行 `/t3-cr-loop` 与 PR 交付）”。
 

@@ -85,14 +85,18 @@
 | --- | --- | --- |
 | 写代码前先比较方案 | [`/t3-tri-plan`](plugins/t3-tri-plan) | 三个不同模型独立提案，裁判在不知道作者的情况下评选，定稿后再揭晓来源。需要已初始化 `.trellis/` 的项目。 |
 | 统筹一个功能的交付 | [`/t3-branch-coordinator`](plugins/t3-workflow) | 明确目标分支和验收条件。较大的任务在同一工作树中依次完成规划、开发和审查。 |
-| 让测试独立于实现 | [`/t3-tdd-adversarial`](plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md) | Blue 写实现，Red 在独立工作树中写测试，验证测试能在修复前失败、修复后通过。 |
-| 审查分支并修复问题 | [`/t3-cr-loop`](plugins/t3-cr-loop) | 首轮由多个模型联合审查，后续由单个模型复查改动并做最终确认。默认在本地结束。 |
+| 让测试独立于实现 | [`/t3-tdd-adversarial`](plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md) | Blue 负责实现与单测，Red 在独立工作树中验证新旧业务行为。新增和修复用例验证先红后绿，保留场景验证前后均通过。 |
+| 审查分支并修复问题 | [`/t3-cr-loop`](plugins/t3-cr-loop) | 首轮由多个模型独立完整审查，后续按实际改动和风险复核。默认在本地结束。 |
 | 对结果不满意，打断点换多模型重试 | [`/t3-retry`](plugins/t3-workflow/skills/t3-retry/SKILL.md) | 冻结对话锚点与隐藏 Git 树快照，批量勾选多个模型并发 Fork（改代码自动隔离临时工作树），对比 Diff 采纳胜出结果，并将胜率与换模流向反哺 `/t3-insights` 和 `/t3-model-settings`。 |
 | 排查通信开销与对比模型实测 | [`/t3-insights`](plugins/t3-workflow/references/insights.md) | 查看项目在本机记录的统计数据、UI/重试胜率与优化建议，不会修改设置。 |
 
 第一次体验可以在有提交的功能分支上运行 `/t3-cr-loop`。规划和代码审查在首次运行时会分别引导你配置模型并授权服务商。要在本地合并，使用 `/t3-cr-loop-merge`。要推送并创建或更新 PR，使用 `/t3-cr-loop-pr`。
 
 [**T3 Workflow**](plugins/t3-workflow) 还提供三个技能。用 `/t3-handoff` 交接已确认的设计，用 `/t3-task-cleanup` 清理任务创建的资源，用 `/t3-autonomous-mode` 开启无人值守。自主模式默认关闭，开启后可以自动处理高风险决策，并将满足条件的 PR 合并到允许的目标分支。
+
+新建的本地三阶段任务默认沿用 Host 上下文。统筹根据容量、交接和恢复需要决定是否重建上下文。普通完整 TDD 任务有明确风险依据时，统筹可在[任务卡](plugins/t3-workflow/references/policy.md)中指定 `routine`。完整三盲锁案后可直接准备实施，首轮完整 CR 无阻塞或满足条件的局部修复复核通过后可进入终验。高风险、在途和未指定的评审沿用严格规则。范围外的中高优先级 Bug 由用户决定是否另建卡，同根因的其他位置一并说明。
+
+[测试范围选择](plugins/t3-workflow/references/test-scope.md)支持聚焦本轮影响、核对任务验收和汇总版本发布前全模块的业务集成用例。已有项目运行器和授权边界继续生效。UI 仅在确有方案选择时启动双模型比选。断点重试按需使用。
 
 ### 选择任务档位和模型方案
 

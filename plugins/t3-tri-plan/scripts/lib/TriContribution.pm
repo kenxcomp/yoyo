@@ -148,7 +148,7 @@ sub supersedable_id {
       && keys(%{$p1->{candidates}}) == 3;
   my $p2 = $st->{phases}{'2'};
   return undef if ref($p2) eq 'HASH' && ($p2->{status} // '') eq 'completed'
-      && !_targets($st->{blind_map});
+      && !design_targets($st->{blind_map});
   return $p1->{design_run_id};
 }
 
@@ -163,7 +163,8 @@ sub route {
   return \%route;
 }
 
-sub _targets {
+# Shared roster validation is pure and independent of collection consent.
+sub design_targets {
   my ($map) = @_;
   return unless ref($map) eq 'HASH';
   my (%routes, %seen);
@@ -193,7 +194,7 @@ sub result {
     return unless sha256_hex($raw) eq $p2->{blind_eval_sha256};
     my $eval = decode_strict($raw);
     return unless $eval->{primary_winner} eq $p2->{primary_winner};
-    my $targets = _targets($map) or return void($id, 'unknown');
+    my $targets = design_targets($map) or return void($id, 'unknown');
     my %picks;
     $picks{$_->{source_slot}}++ for @{$eval->{cherry_picks}};
     my (@candidates, $winner);

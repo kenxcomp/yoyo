@@ -10,6 +10,12 @@ T3 Code-native multi-model code review convergence loops, forked from `codex-cr-
 | `t3-cr-loop-merge` | **Merges** into the local default branch (`CR_MERGE_TARGET`). Worktree-aware, never pushes. |
 | `t3-cr-loop-pr` | **Auto-rebases** onto the latest PR target (default ON) + 1 `full` confirmation round, pushes with explicit reviewed SHA refspec (and pre-rebase pinned `--force-with-lease` if updating an existing PR), and opens/updates the PR via T3 Code `pull_request_*` tools (`gh` fallback). |
 
+## Review scope and convergence
+
+New routine coordinator tasks may select `init --routine --tier standard` (or `ui-light`) before the first round. The state machine records actual rounds. It can close after a complete clean initial council or an independently verified local fix with focused evidence. All final checks still apply. Existing tasks, standalone defaults and high-risk work retain the strict policy. See [the review protocol](references/review-protocol.md#step-2--state-setup).
+
+For confirmed medium/high defects outside the current change, including additional sites of the same root, ask the user whether to create a separate card. Group duplicate roots and keep the current fix bounded. Autonomous scope rulings never authorize creating a card.
+
 ## Multi-Model Council & First-Run Setup
 
 With [T3 Workflow](../t3-workflow/README.md#local-model-settings) installed, open `/t3-model-settings` and select **Code review**. Choose a group of models for the first review and a single reviewer for follow-ups. Save before the next review round. First-run setup and provider authorization still apply.
@@ -61,7 +67,7 @@ Child review delegates run with `role: "review"`, `mode: "async"`, and `isolatio
      - **Hard total-round budget per cycle (`CR_LOOP_MAX_ROUNDS=8`) + `diagnose`**: caps runaway cycles (`STOP_REASON=max-rounds-reached`), outputs a root-cause health table via `t3-cr-state.sh diagnose`, and forbids inertial "+1 step-back" recommendations at Step `4c`.
   7. Tiered testing policy, script-enforced Step 8 gate & hot/cold reference split (v1.3.0):
      - **Intermediate routine fix rounds (`5b`)**: run only minimal focused tests directly affected by that round's diff (single primary dev platform when shared logic does not touch platform-specific files), requiring green pass before committing; skip full task suites, cross-platform simulators, full builds, and repo-wide lint during intermediate rounds.
-     - **Structural `step-back` rounds (`4s`)**: run module-boundary affected tests for the refactored layer + mandatory Step `5c` source-guard test, requiring green pass before committing.
+     - **Structural `step-back` rounds (`4s`)**: run module-boundary affected tests for the affected layer and Step `5c` regression protection, requiring green pass before committing.
      - **Post-convergence Final Full Verification Gate (Step 8, enforced by `t3-cr-state.sh verify-final-gate`)**: verifies clean working tree, pinned `HEAD == LAST_REVIEWED_HEAD`, recorded convergence (`CONVERGENCE_RECORDED=1`, incl. `POST_REBASE_CONFIRMED=1`), and range-scoped `git diff --check "$BASE_SHA...$HEAD"`, then runs full task-scope verification (complete suites + cross-platform tests/builds + lint) **once** on the final converged `LAST_REVIEWED_HEAD`; any code fix advances `HEAD` and MUST return to Step 3 to re-converge.
      - **Hot-path / cold-path split**: main `review-protocol.md` and `SKILL.md` files carry the lean hot path (~60% smaller default prompt context), while rare/recovery branches (`4h`, `4r`, `4c`, `5a`, crash recovery, council merge, PR rebase/force-push/`gh` fallback) live in on-demand `references/edge-cases.md` and `references/pr-fallback-and-recovery.md`.
   8. Pragmatic severity calibration, upgraded `4r` & PR risk-tier presets (v1.4.0):

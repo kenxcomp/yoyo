@@ -10,8 +10,9 @@ T3 Code-native **triple-blind Trellis planning & design-review convergence pipel
 2. **Zero-History Anonymous Blind Judging & Pre-Reveal Freeze (Phase 2)**:
    - A fresh zero-history read-only Blind Judge evaluates the anonymous candidates against real repository code, selects **1 Primary Winner** + **Surgical Cherry-Picks** (every cherry-pick backed by a `CONFIRMED` `file:line` fact check belonging to that exact source slot), and produces locked `blind-eval.json`, `synthesis-body-locked.md`, and `initial-design.md` **before** `reveal-blind-map` unlocks.
    - Phase 2b mechanically verifies `design.md` is byte-identical to pre-reveal `initial-design.md` and appends only the `## Attribution Reveal` table to `synthesis.md`.
-3. **Multi-Model Design Review Convergence Loop (Phase 3–4)**:
-   - Mirrors `t3-cr-loop`: parallel multi-model council on `initial-full` and `step-back` rounds; default single reviewer on `incremental` and `confirmation-full` rounds.
+3. **Risk-based design review (Phases 3–4)**:
+   - The default and all existing plans keep strict review. For a new routine task, the coordinator can request `commit-phase0 --routine`. Three distinct designers, a recorded judge, canonical assembly and an unchanged baseline allow `next-review` to report `routine-locked` and proceed to Phase 5. This records no review rounds. Use `commit-phase0 --strict` before activation if material risk emerges.
+   - Strict review uses parallel multi-model council on `initial-full` and `step-back` rounds; default single reviewer on `incremental` and `confirmation-full` rounds.
    - Fixes `dual-plan`'s `step-back` counter bug (`step_backs_done += 1` AND `dirty_since_step_back = 0` on committed `step-back`), enforces `disposition-required` before next review, checks cross-round `review_baseline_sha256` (detecting source code / `REVIEW.md` / spec drift between clean rounds), and enforces strict unique-key JSON validation (`StrictJson.pm`) + frozen baseline rule anchor verification.
 4. **Atomic `flock` Transactions & Safe Phase 6 Activation**:
    - Process-exit-safe `flock` + two-phase replayable `.pending.tx.json` (with 3-state Pre/Done/Conflict verification catching recreated archive sources and symlinks).

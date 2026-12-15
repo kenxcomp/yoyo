@@ -149,12 +149,76 @@ class Flow(FlowFixture):
         self.prepare(2, selection=dict(observed, options={}), ok=False)
         self.cli("prepare", *T3, "--stage", "2", "--batch", "b2", ok=False)
         stage = self.prepare(2, selection=observed)
+        self.assertTrue(stage["freshContext"])
         self.assertNotIn("modelSelection", stage)
         self.save_host("b")
         self.assertEqual(self.prepare(2, "--retry", self.request, selection=observed), stage)
         self.assertEqual(self.batch("b3")["modelSelection"]["model"], "b")
         pair = self.batch("pair", "BLUE,RED")
         self.assertEqual([t["model"] for t in pair["targets"]], ["d", "b"])
+
+    def test_context_decision_is_bound_to_handoff(self):
+        self.prepare(1, "--fresh-context", ok=False)
+        self.first()
+        self.consume(self.child("result"))
+        payload = self.prepare(2, "--fresh-context")
+        self.assertTrue(payload["freshContext"])
+        self.assertEqual(self.prepare(2, "--retry", self.request), payload)
+
+    def test_old_dispatch_keeps_original_reset(self):
+        self.first()
+        self.consume(self.child("result"))
+        with transaction(self.repo, "coord", "T42") as r:
+            del r["keepContext"]
+        self.assertTrue(self.prepare(2)["freshContext"])
+
+    def test_routine_handoff_and_unchanged_retry(self):
+        self.meta.update(workflowTier="tdd", hasTrellis=True)
+        self.launch.update(routine=True, risk=dict(v=1, complexity="medium", impact="low",
+            exposure="low", uncertainty="low", recoverability="high", signals=["full-tdd"]))
+        self.prepare(1, "--tier", "high-risk", ok=False)
+        card = self.prepare(1)
+        self.assertIn("commit-phase0 --routine", card["message"])
+        self.assertTrue(self.cli("status", *SCOPE)["routine"])
+        self.assertEqual(self.prepare(1, "--retry", self.request), card)
+        self.launch.pop("routine")
+        self.prepare(1, "--retry", self.request, ok=False)
+
+    def test_routine_tdd_carries_review_policy_through_calibration(self):
+        self.meta.update(workflowTier="tdd", expectedTestIds=["drag"], testCommand="runner drag")
+        self.launch.update(routine=True, risk=dict(v=1, complexity="medium", impact="low",
+            exposure="low", uncertainty="low", recoverability="high", signals=["full-tdd"]))
+        self.first()
+        self.consume(self.child("result"))
+        self.assertFalse(self.prepare(2)["freshContext"])
+        self.bind("r2")
+        self.assertNotIn("init --routine", self.child("context"))
+        self.workflow("patch", stage="stage2-implementing", mergeState=dict(contractSha=self.sha))
+        (self.worker / "drag.test").write_text("fixture")
+        state.git(self.worker, "add", "drag.test")
+        state.git(self.worker, "commit", "-qm", "integration scenario")
+        lines = state.workflow(self.worker, "compute-red-tree", "--paths", "drag.test").splitlines()
+        tree = next(line.split("=", 1)[1] for line in lines if line.startswith("RED_INPUT_TREE="))
+        self.workflow("patch", mergeState=dict(lastRedInputPaths=["drag.test"], lastRedInputTree=tree))
+        self.workflow("record-calibration", status="passed", alignmentSummary="aligned",
+                      redToGreenEvidence="drag: assertion failed then passed", verifiedTests=["drag"])
+        self.consume(self.child("result"))
+        self.assertFalse(self.prepare(3)["freshContext"])
+        self.bind("r3")
+        self.assertIn("init --routine --tier ui-light", self.child("context"))
+
+    def test_coordinator_can_require_strict_review_at_handoff(self):
+        self.meta.update(workflowTier="tdd")
+        self.launch.update(routine=True, risk=dict(v=1, complexity="medium", impact="low",
+            exposure="low", uncertainty="low", recoverability="high", signals=["full-design"]))
+        self.first()
+        self.consume(self.child("result"))
+        stage = self.prepare(2, "--tier", "high-risk")
+        self.assertFalse(self.cli("status", *SCOPE)["routine"])
+        self.assertEqual(self.prepare(2, "--retry", self.request), stage)
+        self.prepare(2, "--retry", self.request, "--tier", "ui-light", ok=False)
+        self.bind("r2")
+        self.assertIn("CR_LOOP_TIER=high-risk", self.child("context"))
 
     def test_end_to_end_and_delayed_duplicates(self):
         self.channel = "output"
@@ -170,7 +234,8 @@ class Flow(FlowFixture):
         self.assertEqual(self.consume(start)["action"], "duplicate")
         self.consume(dict(start, head="1" * 40), ok=False)
         self.prepare(3, ok=False)
-        self.assertTrue(self.prepare(2)["freshContext"])
+        self.assertFalse(self.prepare(2)["freshContext"])
+        self.prepare(2, "--retry", self.request, "--fresh-context", ok=False)
         self.bind("r2")
         self.assertEqual(self.consume(start, run="r1")["action"], "duplicate")
         self.workflow("upsert-build-output", path="/fixture", kind="other", disposition="active")
@@ -204,6 +269,10 @@ class Flow(FlowFixture):
         self.prepare(3, ok=False)
         self.assertEqual(self.cli("evidence", where=self.worker)["verificationHead"], "current")
         self.assertIn("unit", self.cli("evidence", "--markdown", where=self.worker, raw=True))
+        candidate = self.worker / "uncommitted"
+        candidate.write_text("adopted patch")
+        self.assertEqual(self.cli("evidence", where=self.worker)["verificationHead"], "stale")
+        candidate.unlink()
         rows = [json.loads(p.read_text()) for p in
                 (self.home / ".t3-workflow-observations").rglob("*.json")]
         self.assertEqual(sum(row["kind"] == "gate" for row in rows), 1)
@@ -266,7 +335,7 @@ class Flow(FlowFixture):
         self.bind("r1b")
         self.workflow("patch", taskMeta=dict(implementationAuthorized=True))
         self.consume(self.child("result"))
-        self.assertTrue(self.prepare(2)["freshContext"])
+        self.assertFalse(self.prepare(2)["freshContext"])
 
     def test_direct_does_not_skip_evidence_or_infer_publication(self):
         self.first(direct=True)
@@ -389,7 +458,10 @@ class Flow(FlowFixture):
         self.workflow("patch", stage="stage2-implementing", mergeState=dict(contractSha=self.sha))
         red = self.cli("project", "--role", "red", where=self.worker)
         blue = self.cli("project", "--role", "blue", where=self.worker)
-        self.assertEqual(set(blue), {"contractSha", "goal"})
+        self.assertEqual(set(blue), {"contractSha", "goal", "testScope", "owns"})
+        self.assertIn("unit tests", blue["owns"])
+        self.assertIn("integration tests", red["owns"])
+        self.assertEqual(blue["testScope"], "focused-only")
         self.assertEqual(red["expectedTestIds"], ["private-red-id"])
         self.assertNotIn("modelConfig", red)
 

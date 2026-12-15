@@ -198,7 +198,7 @@ print('BAD_STDOUT=1')
     def events(self):
         return [json.loads(line) for line in self.log.read_bytes().splitlines()]
 
-    def begin(self, unknown=False, effort="high"):
+    def begin(self, unknown=False, effort="high", routine=False):
         self.repo = self.tmp / 'repo'
         self.task = self.repo / '.trellis/tasks/任务 多语言'
         self.task.mkdir(parents=True, exist_ok=True)
@@ -207,7 +207,7 @@ print('BAD_STDOUT=1')
         (self.task / 'task.json').write_text('{"status":"planning","id":"task"}')
         self.prd = self.task / 'prd.md'
         self.prd.write_text('保留历史条目')
-        self.state('commit-phase0')
+        self.state('commit-phase0', *(['--routine'] if routine else []))
         targets = [dict(providerInstanceId=f'private-{i}', model=f'private-model-{i}')
                    for i in range(3)]
         targets[0]['effort'] = effort
@@ -217,8 +217,8 @@ print('BAD_STDOUT=1')
         target.write_bytes(dump(targets))
         return self.state('prepare-design', '--slots-json', target, '--owner', 'private-owner')
 
-    def prepare(self, unknown=False, effort="high"):
-        run = self.begin(unknown, effort)
+    def prepare(self, unknown=False, effort="high", routine=False):
+        run = self.begin(unknown, effort, routine)
         target = self.tmp / 'target.json'
         for slot in run['SLOTS'].split(','):
             self.claim(run['RUN_ID'], slot)
@@ -235,6 +235,57 @@ print('BAD_STDOUT=1')
         self.state('commit-phase1')
         target.write_bytes(dump(json.loads(target.read_bytes())[0]))
         return self.state('prepare-judge', '--target-json', target, '--owner', 'private-owner')['RUN_ID']
+
+    def lock_routine(self, unknown=False):
+        self.claim(self.prepare(unknown=unknown, routine=True), 'judge')
+        self.obj['candidate_set'] = self.project()['candidate_set']
+        self.submit(dump(self.obj))
+        self.state('commit-phase2a')
+        self.state('commit-phase2b', '--assemble')
+
+    def test_routine_lock_preserves_activation_and_receipts(self):
+        self.capture()
+        self.lock_routine()
+        self.assertEqual(self.state('next-review')['PURPOSE'], 'routine-locked')
+        self.assertEqual(self.state('check-freshness', ok=False)['NEXT_STAGE'], 'phase5')
+        self.state('commit-phase5', ok=False)
+        (self.task / 'implement.md').write_text('Verify persistence')
+        for filename in ('implement.jsonl', 'check.jsonl'):
+            entry = dict(file=self.prd.relative_to(self.repo).as_posix(), reason='Contract')
+            (self.task / filename).write_text(json.dumps(entry) + '\n')
+        self.state('commit-phase5')
+        self.state('commit-phase6-ready')
+        self.assertEqual(self.state('check-freshness')['PHASE6_STATE'], 'ready')
+        state = json.loads((self.plans / 'planning-state.json').read_bytes())
+        self.assertEqual(state['phases']['5']['review_closure_kind'], 'routine-locked')
+        self.assertEqual(state['review']['rounds'], [])
+        self.assertIsNone(state['review']['converged_at_round'])
+        self.assertEqual([e['kind'] for e in self.events()], ['plan_start', 'plan_result'])
+        # Even a previously ready plan must re-check the code and rules it was based on.
+        (self.repo / 'new-code.swift').write_text('changed')
+        self.assertEqual(self.state('check-freshness', ok=False)['NEXT_STAGE'], 'phase3')
+        self.state('commit-phase6-ready', ok=False)
+
+    def test_routine_can_only_escalate(self):
+        self.lock_routine()
+        self.state('commit-phase0', '--routine')
+        self.assertEqual(self.state('next-review')['PURPOSE'], 'routine-locked')
+        self.state('commit-phase0', '--strict')
+        self.state('commit-phase0', '--routine', ok=False)
+        self.assertEqual(self.state('next-review')['PURPOSE'], 'initial-full')
+        self.assertEqual(self.state('check-freshness', ok=False)['NEXT_STAGE'], 'phase3')
+
+    def test_material_replacement_requires_strict_review(self):
+        self.begin(routine=True)
+        self.assertEqual(self.state('inspect-task')['DESIGN_REVIEW'], 'routine')
+        self.prd.write_text('Replace storage and migrate existing accounts')
+        self.state('commit-phase0', '--change-kind', 'material', '--reason', 'new migration')
+        self.assertEqual(self.state('inspect-task')['DESIGN_REVIEW'], 'strict')
+        self.state('commit-phase0', '--routine', ok=False)
+
+    def test_routine_incomplete_roster_needs_review(self):
+        self.lock_routine(unknown=True)
+        self.assertEqual(self.state('next-review')['PURPOSE'], 'initial-full')
 
     def crash_after_marker(self, *args):
         self.env['T3_TRI_PLAN_TEST_CRASH_TX'] = 'after_commit_marker'

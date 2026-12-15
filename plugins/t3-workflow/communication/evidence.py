@@ -3,7 +3,7 @@ import json
 from .contracts import require
 
 
-def index(head, state):
+def index(head, state, *, dirty=False):
     cal = state["planCalibration"]
     cr = state["crState"]
     meta = state["taskMeta"]
@@ -24,7 +24,7 @@ def index(head, state):
                   ))
     for name, sha in (("calibrationHead", cal["implementedSha"]),
                       ("reviewHead", cr["lastReviewedHead"]), ("verificationHead", cr["verifiedSha"])):
-        result[name] = "unrecorded" if not sha else ("current" if sha == head else "stale")
+        result[name] = "unrecorded" if not sha else ("current" if sha == head and not dirty else "stale")
     return result
 
 

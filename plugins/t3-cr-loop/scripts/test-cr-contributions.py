@@ -80,6 +80,92 @@ class ReviewCapture(unittest.TestCase):
         else:
             self.cr("record-result", *args, "--input", self.save("result", output))
 
+    def reject(self, *args):
+        proc = subprocess.run(["bash", self.scripts / "t3-cr-state.sh", *args],
+                              capture_output=True, text=True, env=self.env, cwd=self.repo)
+        self.assertIn(proc.returncode, (1, 2), proc.stdout + proc.stderr)
+
+    def test_routine_complete_council_pins_policy(self):
+        self.reject("init", "--tier", "high-risk", "--routine")
+        self.cr("init", "--tier", "standard", "--routine")
+        self.assertEqual(self.cr("init")["ROUTINE_REVIEW"], "1")
+        self.prepare()
+        for slot in "ABC":
+            self.dispatch(slot, report())
+        out = self.cr("finish", self.directory, "--merged", self.save("merged", report()))
+        self.assertEqual((out["ROUTINE_BASIS"], out["CLEAN_STREAK"]), ("initial-full", "1"))
+        self.assertEqual(self.cr("next", "--base", "main")["CONVERGENCE_RECORDED"], "0")
+        self.reject("mark-converged", "--base", "HEAD")
+        self.cr("mark-converged", "--base", "main")
+        self.assertEqual(self.cr("next", "--base", "main")["CONVERGENCE_RECORDED"], "1")
+        self.cr("verify-final-gate", "--base", "main")
+        if COLLECTOR.is_file():
+            self.assertEqual(len(self.rows("cr_end")), 1)
+        self.env["CR_LOOP_TIER"] = "high-risk"
+        self.assertEqual(self.cr("next", "--base", "main")["PURPOSE"], "confirmation-full")
+        self.assertEqual(self.cr("release-state", "get")["CONVERGED_HEAD"], "")
+        self.reject("mark-converged", "--base", "main")
+        self.reject("verify-final-gate", "--base", "main")
+
+    def test_routine_escalation_survives_original_stage_environment(self):
+        self.env["CR_LOOP_TIER"] = "standard"
+        self.cr("init", "--tier", "standard", "--routine")
+        self.cr("init", "--tier", "high-risk")
+        status = self.cr("init")
+        self.assertEqual(status["CR_LOOP_TIER"], "high-risk")
+        self.assertEqual(status["RISK_PROMPT_ROUND"], "4")
+        self.assertEqual(status["ROUTINE_REVIEW"], "0")
+        self.reject("init", "--tier", "standard")
+
+    def test_routine_partial_cannot_close(self):
+        self.cr("init", "--tier", "ui-light", "--routine")
+        self.prepare()
+        for slot in "ABC":
+            self.dispatch(slot, None if slot == "C" else report())
+        self.cr("finish", self.directory, "--merged", self.save("merged", report()),
+                "--partial-approved", "accepted missing C")
+        self.assertEqual(self.cr("next", "--base", "main")["PURPOSE"], "confirmation-full")
+        self.reject("mark-converged", "--base", "main")
+
+    def test_existing_standard_cannot_opt_in(self):
+        self.cr("init", "--tier", "standard")
+        self.reject("init", "--tier", "standard", "--routine")
+        self.assertEqual(self.cr("init")["ROUTINE_REVIEW"], "0")
+
+    def local_review(self, evidence):
+        self.cr("init", "--tier", "standard", "--routine")
+        self.prepare("A,B")
+        item = dict(title="Missing guard", severity="P2", reopens="", location="app.txt:1",
+                    pattern="Unchecked input", still_wrong="", instances=["app.txt:1"],
+                    fix="Validate", prevent="Add test")
+        self.dispatch("A", report(item))
+        self.dispatch("B", report())
+        merged = dict(item, sources=["A"], merged_from=[dict(slot="A", index=0)])
+        first = self.cr("finish", self.directory, "--merged", self.save("merged", report(merged)))
+        (self.repo / "app.txt").write_text("checked\n")
+        self.run_ok("git", "commit", "-qam", "single local fix")
+        self.directory = Path(self.cr("prepare", "--purpose", "incremental", "--mode", "incremental",
+                                      "--since", first["REVIEWED_HEAD"], "--base", "main",
+                                      "--slots", "A", "--owner", OWNER)["ROUND_DIR"])
+        self.dispatch("A", report())
+        self.reject("finish", self.directory, "--local-impact", " ")
+        return self.cr("finish", self.directory, *evidence)
+
+    def test_local_incremental_requires_evidence(self):
+        self.local_review([])
+        self.assertEqual(self.cr("next", "--base", "main")["PURPOSE"], "confirmation-full")
+        self.reject("mark-converged", "--base", "main")
+
+    def test_local_incremental_preserves_real_streak(self):
+        evidence = "only app input handling, focused test_input passed"
+        out = self.local_review(["--local-impact", evidence])
+        self.assertEqual((out["ROUTINE_BASIS"], out["CLEAN_STREAK"]), ("local-impact", "1"))
+        self.assertIn(evidence, Path(out["LEDGER"]).read_text())
+        self.cr("mark-converged", "--base", "main")
+        self.cr("verify-final-gate", "--base", "main")
+        (self.repo / "app.txt").write_text("uncommitted candidate\n")
+        self.reject("verify-final-gate", "--base", "main")
+
     def rows(self, kind):
         rows = []
         for path in (self.home / ".t3-workflow-observations").rglob("*.json"):

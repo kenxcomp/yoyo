@@ -16,7 +16,8 @@ def run(root, *cmd):
         reasons = [s[7:] for s in proc.stdout.splitlines() if s.startswith("REASON=")]
         raise ValueError(f"{Path(cmd[0]).name} {cmd[2] if cmd[0]=='bash' else cmd[1]} failed"
                          + (" (" + reasons[0][:180] + ")" if reasons else ""))
-    return proc.stdout.strip()
+    # Preserve leading spaces in literal names for NUL-delimited net patch audits.
+    return proc.stdout if "-z" in cmd else proc.stdout.strip()
 
 
 def git(root, *args):
@@ -232,10 +233,10 @@ def project(state, role):
         require(sha and state["stage"] == "stage2-implementing" and
                 meta["implementationAuthorized"] and meta["workflowTier"] == "tdd",
                 "contract not ready")
-        brief = dict(contractSha=sha, goal=meta["taskTitle"])
+        brief = dict(contractSha=sha, goal=meta["taskTitle"], testScope="focused-only",
+                     owns="implementation + unit tests" if role == "blue" else "business integration tests")
         if role == "red":
-            brief.update(testCommand=meta["testCommand"], expectedTestIds=meta["expectedTestIds"],
-                         testScope="focused-only")
+            brief.update(testCommand=meta["testCommand"], expectedTestIds=meta["expectedTestIds"])
         return brief
     require(role in ("stage2", "stage3"), "unknown projection")
     keys = ["taskTitle", "targetBranch", "baseRef", "expectedBaseSha", "taskDir", "planDocRef",

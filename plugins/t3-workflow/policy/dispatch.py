@@ -1,7 +1,7 @@
 """Separate the user's chosen execution path from a local shadow assessment."""
 from communication.contracts import digest, require
 from .preferences import TIERS
-from .routing import evaluate, strategy
+from .routing import assess, evaluate, strategy
 
 
 def configure(launch, prefs, *, retry=None):
@@ -12,10 +12,13 @@ def configure(launch, prefs, *, retry=None):
     risk = launch.pop("risk", None)
     slots = launch.pop("reviewers", [])
     requested = launch.pop("strategy", None)
+    routine = launch.get("routine", False)
+    require(type(routine) is bool, "routine must be boolean")
     inputs = digest([risk, slots, requested])
     meta = launch["meta"]
     legacy = "direct" if meta["workflowTier"] == "small-direct" else "deep"
     if retry is not None:
+        require(routine == retry.get("routine", False), "changed review policy on retry")
         require(inputs == retry.get("policyInputs", digest([None, [], None])), "changed strategy on retry")
         if "standard" in retry:
             launch["standard"] = retry["standard"]
@@ -34,6 +37,18 @@ def configure(launch, prefs, *, retry=None):
     else:
         require((actual == "direct") == (legacy == "direct"), "strategy and execution path disagree")
     route = dict(strategy=actual, policyInputs=inputs)
+    if routine:
+        # Full design/TDD set the execution floor, not the severity of a defect.
+        # The coordinator requests this explicitly, never from a shadow prediction.
+        require(actual == "deep" and meta["workflowTier"] == "tdd",
+                "routine review requires a full TDD task")
+        floor, reasons = assess(risk)
+        require("user-required-review" not in risk["signals"],
+                "explicit review requirements preclude routine review")
+        require(floor != "critical" and not (
+            floor == "deep" and set(reasons) - {"full-design", "full-tdd"}
+        ), "routine review cannot weaken high-risk safeguards")
+        route["routine"] = True
     if selected not in TIERS:
         if selected is None and not prefs["shadow"]:
             return route, None
@@ -53,7 +68,7 @@ def configure(launch, prefs, *, retry=None):
     if floor == "critical":
         require(actual == "critical", "critical risk requires Critical safeguards")
     if actual in ("critical", "deep"):
-        route["highRisk"] = actual == "critical" or floor in ("deep", "critical")
+        route["highRisk"] = actual == "critical" or (floor in ("deep", "critical") and not routine)
         route["recoveryTest"] = comparison["candidate"]["recoveryTest"]
         require(meta["workflowTier"] == "tdd", "risk requires full TDD")
     if actual == "standard":

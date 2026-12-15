@@ -188,6 +188,9 @@ def cmd_run(args):
         and ctx["role"] == "host"
         and test_gate._lease_valid(ctx["state"]["testGate"], ctx["info"]["head"])[0]
     )
+    if args.final_check and in_final_gate and result["stage"] == "stage1-planning":
+        sys.stderr.write("[T3_TEST_GATE_BLOCKED] Planning baselines cannot use --final-check.\n")
+        return BLOCK_EXIT_CODE
     if args.final_check and result.get("governed") and not in_final_gate:
         sys.stderr.write(
             "[T3_TEST_GATE_BLOCKED] code=FINAL_CHECK_REQUIRES_ACTIVE_LEASE "
@@ -227,6 +230,7 @@ def cmd_run(args):
                 tier=tier,
                 suite_key=suite_key,
                 pid=os.getpid(),
+                expected_stage=result["stage"],
             )
             run_id = claim["runId"]
         except ValueError as exc:
@@ -284,6 +288,19 @@ def cmd_run(args):
             duration_ms=duration_ms,
             final_check=bool(args.final_check),
         )
+        if settled.get("planningBaseline"):
+            if tier in ("focused", "task-full", "repo-wide"):
+                _emit_quality(ctx, event_id=_safe_event_id("baseline", result["head"], tier, run_id),
+                              outcome="failed" if exec_rc else "ran", scope=tier, duration_ms=duration_ms)
+            sys.stderr.write(
+                f"\n[T3_TEST_GATE_PLANNING_BASELINE] HEAD {result['head'][:12]} "
+                f"(exit={exec_rc}, duration={duration_ms}ms). Diagnostic only, no final verification recorded.\n"
+            )
+            if settled["drifted"]:
+                sys.stderr.write("[T3_TEST_GATE_DRIFT] HEAD or working tree changed. Discard this baseline.\n")
+            if exec_rc:
+                sys.stderr.write("Record baseline failures and owners in the task plan before implementation.\n")
+            return exec_rc or (BLOCK_EXIT_CODE if settled["drifted"] else 0)
         if exec_rc != 0:
             obs_tier = tier if tier in ("task-full", "repo-wide") else "task-full"
             _emit_quality(
@@ -505,7 +522,8 @@ def build_parser():
     c.add_argument("--cwd", default=os.getcwd())
     c.add_argument("--reason", required=True)
     c.add_argument("--allow-repo-wide", action="store_true")
-    c.add_argument("--allow-planning-baseline", action="store_true")
+    c.add_argument("--allow-planning-baseline", action="store_true",
+                   help="Stage 1 diagnostics only. Results cannot satisfy final verification.")
     c.add_argument("--runs", type=int, default=1)
     c.add_argument("--ttl", type=int, default=1800)
 

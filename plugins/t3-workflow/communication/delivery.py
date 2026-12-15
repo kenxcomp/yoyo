@@ -86,7 +86,7 @@ def start(repo, coordinator, task, launch, tier, record):
     record.update(version=1, task=task, coordinator=coordinator, branch=launch["branch"],
                   scope=state.scope_hash(meta), authorized=meta["implementationAuthorized"],
                   base=meta["expectedBaseSha"], expectedRoot=expected_root(repo, launch["workspace"]),
-                  direct=direct, workflowTier=meta["workflowTier"], tier=tier, history=[], project=state.project_key(repo))
+                  keepContext=True, direct=direct, workflowTier=meta["workflowTier"], tier=tier, history=[], project=state.project_key(repo))
     return meta["expectedBaseSha"]
 
 
@@ -106,11 +106,22 @@ def selection_hash(actual):
 
 def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
             config, selection, observed=None, tier=None,
-            launch=None, retry=None, approve=False, resolution=None):
+            launch=None, retry=None, approve=False, resolution=None, fresh_context=False):
+    require(not fresh_context or (stage in (2, 3) and resolution is None and not approve),
+            "fresh context requires a stage handoff")
     require(all(host) and batch, "missing environment, project or batch")
     require(not launch or not (approve or resolution), "unexpected initial card")
-    require(not record or tier is None or tier == record["tier"], "CR tier changed")
+    if record and tier is not None and tier != record["tier"]:
+        # A coordinator may withdraw the shortcut at a boundary, never add it
+        # to a running task or rewrite a request already sent.
+        require(record.get("routine") and tier == "high-risk" and not retry
+                and not launch and not approve and resolution is None
+                and record.get("event") == "stage.completed"
+                and stage == record["command"]["stage"] + 1, "CR tier changed")
+        record.update(routine=False, tier=tier)
     if launch is not None:
+        require(not launch.get("routine") or (tier or record.get("tier")) in ("standard", "ui-light"),
+                "routine review needs standard or ui-light CR")
         meta = launch["meta"]
         require(meta.get("modelConfig", config) == config, "launch does not match HOST batch")
         meta["modelConfig"] = config
@@ -179,7 +190,17 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
     if cmd["channel"] == "output":
         payload["outputSchema"] = schema("event")
     if cmd["op"] != "task.start":
-        payload.update(threadId=record["thread"], mode="queue", freshContext=cmd["op"] == "stage.resume")
+        # Older dispatches always reset. Freeze the decision before sending so a
+        # transport retry cannot silently alter which conversation is resumed.
+        resume = cmd["op"] == "stage.resume"
+        if retry:
+            reset = record.get("freshContext", resume)
+            require(not fresh_context or reset, "changed context on retry")
+        else:
+            reset = resume and (fresh_context or not record.get("keepContext")
+                                or record["selection"] != digest(selection))
+            record["freshContext"] = reset
+        payload.update(threadId=record["thread"], mode="queue", freshContext=reset)
     else:
         payload["modelSelection"] = selection
     if retry:

@@ -85,14 +85,18 @@ The [Yoyo marketplace](.agents/plugins/marketplace.json) includes [T3 Workflow](
 | --- | --- | --- |
 | Compare designs before coding | [`/t3-tri-plan`](plugins/t3-tri-plan) | Three different models propose solutions independently. A judge evaluates anonymous proposals before seeing who wrote them. Requires a Trellis project with `.trellis/`. |
 | Coordinate a feature | [`/t3-branch-coordinator`](plugins/t3-workflow) | Define the target branch and acceptance criteria. Larger tasks move through planning, implementation and review in the same worktree. |
-| Test an implementation independently | [`/t3-tdd-adversarial`](plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md) | Blue writes the implementation and Red writes tests in separate worktrees. Verify that the tests fail before the fix and pass afterwards. |
-| Review a branch and fix findings | [`/t3-cr-loop`](plugins/t3-cr-loop) | Multiple models review the first diff. A single reviewer checks fixes and confirms the final result. The default command stops locally. |
+| Test an implementation independently | [`/t3-tdd-adversarial`](plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md) | Blue implements and unit-tests. Red independently checks business behavior. Verify new or fixed behavior goes red to green and retained behavior stays green. |
+| Review a branch and fix findings | [`/t3-cr-loop`](plugins/t3-cr-loop) | Multiple models independently review the full initial diff. Follow-up depends on impact and risk. The default command stops locally. |
 | Retry from a breakpoint across models | [`/t3-retry`](plugins/t3-workflow/skills/t3-retry/SKILL.md) | Freeze a conversation anchor plus hidden Git tree snapshot, batch-fork multiple models (with isolated worktrees for code edits), adopt the winner and feed win-rate metrics back into `/t3-insights` and `/t3-model-settings`. |
 | Find communication overhead | [`/t3-insights`](plugins/t3-workflow/references/insights.md) | Inspect local measurements, UI/retry comparison win rates and replacement flows without changing settings. |
 
 For a first run, try `/t3-cr-loop` on a branch with committed changes. Planning and review each have a first-run setup for models and provider access. Use `/t3-cr-loop-merge` for a local merge or `/t3-cr-loop-pr` to push and open or update a pull request.
 
 [**T3 Workflow**](plugins/t3-workflow) also includes `/t3-handoff` for approved designs, `/t3-task-cleanup` for task-owned resources and `/t3-autonomous-mode` for unattended work. Autonomous mode is off by default. When enabled, it can make high-risk decisions and merge eligible PRs into allowed branches.
+
+New local three-stage tasks keep the Host context unless the coordinator needs a reset for capacity, handoff or recovery. For ordinary full TDD with assessed risk, coordinators can request [routine review](plugins/t3-workflow/references/policy.md). A locked three-way blind design can proceed to implementation planning. A clean initial council or eligible local recheck can proceed to final verification. Strict review remains for high-risk, existing and unspecified reviews. Ask the user whether to open separate cards for confirmed out-of-scope medium/high defects, grouping related instances by cause.
+
+[Select checks](plugins/t3-workflow/references/test-scope.md) for a patch, task acceptance or all modules' business integration scenarios before release. Keep project runner and authorization boundaries. Compare UI options only for genuine design choices. Use breakpoint retries on request.
 
 ### Choose a workflow tier and model profile
 

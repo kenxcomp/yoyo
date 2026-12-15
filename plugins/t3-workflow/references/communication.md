@@ -27,6 +27,14 @@ publishAuthorized, coordinatorThreadId and completionEvidence (nonempty list) in
 Prepare injects modelConfig from the HOST receipt. Any supplied copy must match it exactly. Include applicable uiMockupRef, uiConstraints, testCommand, expectedTestIds and
 tddExemptReason. Keep this file unchanged for transport recovery. Never include taskThreadId before launch.
 
+For ordinary full TDD include `"routine":true` and `risk` per [policy](policy.md).
+The coordinator can request `--fresh-context` on a new stage handoff. Otherwise new
+bindings keep context unless Host selection changed. Old bindings retain reset
+semantics. To withdraw routine review after risk increases, reconcile the
+plan first and supply `--tier high-risk` at the next new stage transition.
+This is one-way. Transport retries preserve the original decision. Always use the
+returned payload unchanged and run context checks even when resuming in place.
+
 Use the returned JSON including modelSelection for t3_thread_launch. Add approved title, project
 and workspaceStrategy. When creating a worktree, verify actual worktree and branch
 in t3_thread_read (limit 1, maxCharsPerItem 256). Capture runId and save the observed launch

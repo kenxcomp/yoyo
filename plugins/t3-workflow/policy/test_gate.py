@@ -2373,6 +2373,8 @@ def grant_override(cwd, *, reason, allow_repo_wide=False, allow_planning_baselin
             require(allow_planning_baseline,
                     "OVERRIDE_STAGE_DENIED: grant-override in stage1-planning requires explicit --allow-planning-baseline")
         else:
+            require(not allow_planning_baseline,
+                    "OVERRIDE_STAGE_DENIED: --allow-planning-baseline is limited to stage1-planning")
             require(bool(meta.get("implementationAuthorized")),
                     "OVERRIDE_UNAUTHORIZED: implementationAuthorized must be true before granting override")
         require(tg["pendingFailureDiagnosis"] is None,
@@ -2407,7 +2409,7 @@ def grant_override(cwd, *, reason, allow_repo_wide=False, allow_planning_baselin
     return res
 
 
-def claim_active_run(cwd, *, command, tier, suite_key, pid=None, pgid=0):
+def claim_active_run(cwd, *, command, tier, suite_key, pid=None, pgid=0, expected_stage=None):
     """Internal atomic activeRun claim under flock. Never replaces a live process/process-group."""
     require(tier in TIERS, "invalid run tier")
     owner_pid = int(pid) if pid is not None else os.getpid()
@@ -2417,6 +2419,8 @@ def claim_active_run(cwd, *, command, tier, suite_key, pid=None, pgid=0):
     def _apply(ctx, tg):
         wt = ctx["info"]["worktreeRoot"]
         head = ctx["info"]["head"]
+        require(expected_stage is None or ctx["state"]["stage"] == expected_stage,
+                "stage changed before run claim, re-evaluate the command")
         _require_clean_tree(wt)
         tree_hash = git(wt, "rev-parse", "--verify", f"{head}^{{tree}}")
         lease_ok, lease = _lease_valid(tg, head)
@@ -2521,8 +2525,8 @@ def abort_active_run(cwd, *, run_id=None, kill_alive=False):
 def settle_active_run(cwd, *, run_id, command, tier, suite_key, exit_code, duration_ms, final_check=False):
     """Atomically settle a claimed final-gate run verifying runId, tier, suiteKey, commandHash, and zero drift.
 
-    If exit_code != 0 (even when working tree also drifted!), ALWAYS revokes lease and records
-    pendingFailureDiagnosis so failing runs can never escape root-cause diagnosis.
+    Stage 1 uses managed execution for diagnostics only. Final verification failures
+    revoke the lease and record pendingFailureDiagnosis even on worktree drift.
     Passing final-gate runs (including focused suites and --final-check commands) persist
     verification evidence in verifiedFullRuns so delivery checks work for small/focused tasks too.
     """
@@ -2549,7 +2553,23 @@ def settle_active_run(cwd, *, run_id, command, tier, suite_key, exit_code, durat
         dirty = [line for line in porc.splitlines() if line.strip() and not re.match(r"^\?\? \.cr-loop-handoff-round-[0-9]+\.md$", line)]
         drifted = (live_head != expected_head) or (live_tree != expected_tree) or bool(dirty)
 
-        # Non-zero exit ALWAYS records pendingFailureDiagnosis (even if the failing run also dirtied files)!
+        # State transitions cannot cross a live claim and clear leases on leaving planning.
+        # This also handles old planning overrides without changing persisted state.
+        planning = ctx["state"]["stage"] == "stage1-planning"
+        if exit_code != 0 or drifted:
+            tg["scope"] = "focused-only"
+            tg["lease"] = None
+        elif planning or tier in ("task-full", "repo-wide"):
+            lease = tg.get("lease")
+            if (lease and lease.get("headSha") == expected_head and lease["remainingRuns"] > 1):
+                lease["remainingRuns"] -= 1
+            else:
+                tg["lease"] = None
+                tg["scope"] = "focused-only"
+
+        if planning:
+            return {"planningBaseline": True, "drifted": drifted, "recorded": False}
+
         if exit_code != 0:
             record_tier = tier if tier in ("task-full", "repo-wide") else "task-full"
             suffix = " [drifted]" if drifted else ""
@@ -2563,14 +2583,10 @@ def settle_active_run(cwd, *, run_id, command, tier, suite_key, exit_code, durat
                 "failedAt": now_utc(),
                 "diagnosisRequired": True,
             }
-            tg["scope"] = "focused-only"
-            tg["lease"] = None
             tg["pendingFailureDiagnosis"] = pending
             return {"drifted": drifted, "failureRecorded": True, "pendingFailureDiagnosis": pending}
 
         if drifted:
-            tg["scope"] = "focused-only"
-            tg["lease"] = None
             return {
                 "drifted": True,
                 "recorded": False,
@@ -2589,18 +2605,6 @@ def settle_active_run(cwd, *, run_id, command, tier, suite_key, exit_code, durat
             "recordedAt": now_utc(),
         }
         tg["verifiedFullRuns"].append(entry)
-        if tier in ("task-full", "repo-wide"):
-            lease = tg.get("lease")
-            if isinstance(lease, dict) and lease.get("headSha") == expected_head:
-                rem = int(lease.get("remainingRuns", 1)) - 1
-                if rem > 0:
-                    lease["remainingRuns"] = rem
-                else:
-                    tg["lease"] = None
-                    tg["scope"] = "focused-only"
-            else:
-                tg["lease"] = None
-                tg["scope"] = "focused-only"
         return {"drifted": False, "recorded": True, "entry": entry, "scope": tg["scope"]}
 
     _, res = _mutate_host_test_gate(cwd, _apply)
@@ -2613,6 +2617,8 @@ def record_full_failure(cwd, *, command, tier, exit_code, duration_ms):
     require(type(duration_ms) is int and duration_ms >= 0, "duration_ms must be non-negative int")
 
     def _apply(ctx, tg):
+        require(ctx["state"]["stage"] != "stage1-planning",
+                "Record planning baseline failures in the task plan, outside final verification")
         ar = tg.get("activeRun")
         if _active_run_is_alive(ar):
             raise ValueError(f"RUN_ALREADY_IN_PROGRESS: cannot overwrite live activeRun {ar['runId']}")

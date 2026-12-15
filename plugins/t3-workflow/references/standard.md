@@ -12,10 +12,10 @@ Never activate a new execution tier, push or merge on the strength of a recommen
    the approved activated plan, committed planCommitSha and taskDir. Check
    stage2 readiness before implementation. Export T3_MODEL_WORKFLOW to the
    absolute STATE_FILE. Keep evidence files private and outside the worktree.
-2. The host implements, or uses a separately authorized BLUE. Consult a specialist
+2. The host or separately authorized BLUE owns implementation and relevant unit tests. Consult a specialist
    only for a concrete unresolved question. Commit the change and validate the
    agreed checklist on clean HEAD. When standard.independentTest is true send
-   an independent RED the contract, expected observations and test scope.
+   an independent RED the business inputs, expected outputs, retained behavior and integration scope.
    Record the tests and results. A failed or skipped required check blocks delivery.
 3. Record calibration via `t3-workflow-state.sh record-calibration --file "$INPUT"`
    with actual status, alignmentSummary, verifiedTests and crFocusNotes. Require
@@ -24,6 +24,12 @@ Never activate a new execution tier, push or merge on the strength of a recommen
    the verified target baseline to this exact HEAD. Provide acceptance criteria,
    applicable repository rules, user constraints and known test limitations.
    Preserve its original response, including every finding and severity.
+
+Classify pre-existing defects separately before recording the review. Never defer a
+current P0/P1 by labeling it out of scope. For confirmed unrelated medium/high
+bugs, including other locations of the same cause, group by cause and ask the
+user explicitly whether to open or link a separate card. Do not create or start it
+without confirmation. Waiting on a separate card does not block unrelated delivery.
 
 ## Independent batches
 
