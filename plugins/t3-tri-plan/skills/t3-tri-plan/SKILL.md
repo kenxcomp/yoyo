@@ -1,11 +1,11 @@
 ---
 name: t3-tri-plan
-description: "Run the T3 Code-native triple-blind Trellis planning pipeline: parallel read-only multi-model design (3 blind candidates), zero-history anonymous blind judge locking winner + surgical cherry-picks + initial design before reveal, multi-model council/default design-review convergence loop, execution plan validation, and safe Phase 6 activation."
+description: "Run the T3 Code-native triple-blind Trellis planning pipeline: parallel read-only multi-model design (3 blind candidates), zero-history anonymous blind judge locking winner + surgical cherry-picks + initial design before reveal, risk-based independent design review, execution plan validation, and safe Phase 6 activation."
 ---
 
 # T3 Tri-Plan (Triple-Blind Trellis Planning Pipeline)
 
-PRD → **3 Blind Read-Only Designers** (parallel `delegate_task`) → **Zero-History Anonymous Blind Judge** (locks Primary Winner + Surgical Cherry-Picks + `initial-design.md` BEFORE attribution reveal) → **Multi-Model Design Review Convergence Loop** (council on `initial-full` & `step-back`, default single model on `incremental` & `confirmation-full`, class ledger + 3-round step-back + 2 consecutive clean rounds) → `implement.md` & non-seed JSONLs → Safe Phase 6 activation.
+PRD → **3 Blind Read-Only Designers** (parallel `delegate_task`) → **Zero-History Anonymous Blind Judge** (locks Primary Winner + Surgical Cherry-Picks + `initial-design.md` BEFORE attribution reveal) → **Design review** (strict by default, with `routine-locked` available only for new routine plans per the protocol) → `implement.md` & non-seed JSONLs → Safe Phase 6 activation.
 
 Works across **any repository with Trellis** without modifying the repository's existing `/trellis:dual-plan`, `workflow.md`, or `continue.md`.
 

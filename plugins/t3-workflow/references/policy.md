@@ -18,6 +18,20 @@ direct or three-stage path. Auto evaluates that same path in shadow only.
 A shadow toggle alone changes no gates. No extra Judge or routine round of
 model calls is needed. Skip evaluation on unconfigured legacy tasks.
 
+### Ordinary full TDD
+
+For a new bound TDD launch the coordinator normally includes top-level
+`"routine":true` with a valid `risk` object and CR tier standard or ui-light
+when the change is reversible, its impact understood and no strict requirement
+applies. This explicit request is independent of shadow recommendations.
+`full-design` and `full-tdd` still require Deep but alone need no extra review.
+Other Deep or Critical reasons preclude routine. Omit the flag on missing
+evidence, strict requests or significant unresolved choices. The original
+review path then applies. A routine Trellis task needs three complete,
+independent designs and a locked judge decision to close without Phase 3.
+Code review retains the initial independent council. Escalate material new
+risks before proceeding. Never equate an omitted review with a clean report.
+
 ## Assess before seeing results
 
 For an explicit strategy, Auto or shadow, gather concrete evidence about change
@@ -79,8 +93,8 @@ at the top level of the private launch brief, outside meta.
   Do not set reserved launch fields standard or critical. If full TDD, blind
   planning, planning-only approval or a non-shared host is required, choose
   the existing compatible route with the user. Never silently bypass a gate.
-- Explicit Deep and Critical use `tdd`. Use --tier high-risk for Deep-level
-  or higher risk and every Critical task. CR tier is separate from strategy.
+- Explicit Deep and Critical use `tdd`. Use --tier high-risk for actual Deep-level risks and every Critical task.
+  Only approved routine tasks may distinguish full-process signals as above. CR tier is separate from strategy.
 
 Reassess if new evidence changes scope or invalidates a floor. Hold affected
 work, report the evidence, decision it can change and cost of the next step.

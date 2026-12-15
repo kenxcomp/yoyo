@@ -32,16 +32,18 @@ Best Performance ranks by peak measured acceptance for each role. Best Value min
 
 [Execution strategy](references/policy.md) inherits across the same four scopes, stored separately in `~/.config/t3-workflow/strategy.json`. Unconfigured tasks keep their route. Auto makes shadow comparisons only. Explicit [Standard](references/standard.md) uses one host context, a short plan, risk-based testing and an independent review checkpoint. Deep and Critical keep all three stages. Risk floors apply before launch.
 
-For larger tasks the coordinator reuses one worktree and starts each stage with a fresh context. Small, low-risk changes can go straight to implementation and verification.
+For larger tasks the coordinator reuses one worktree and keeps the Host context unless the coordinator requests recovery or Host selection changes. Small, low-risk changes can go straight to implementation and verification.
 
 ```text
-t3-branch-coordinator (interview, PR scope budget, UI mockups, 3-stage same-thread freshContext: true orchestration)
+t3-branch-coordinator (interview, PR scope budget, UI mockups, 3 stages in the same thread)
   └── medium/large/high-risk task session (same threadId, same worktree, worktree-private t3-workflow-state.json)
-        ├── Stage 1: /t3-tri-plan       (triple-blind design + council review + Phase 6 activation -> PLAN_COMMIT_SHA)
-        ├── [freshContext: true] Stage 2: /t3-tdd-adversarial (Steps 1–5.2) + Plan Calibration Gate (Step 5.2.5) -> IMPLEMENTED_SHA
-        ├── [freshContext: true] Stage 3: /t3-cr-loop + exact PR-diff & SHA pre-push gate (loads Plan + t3-workflow-state.json)
+        ├── Stage 1: /t3-tri-plan       (triple-blind design + risk-based review + Phase 6 activation -> PLAN_COMMIT_SHA)
+        ├── Stage 2: /t3-tdd-adversarial (Steps 1–5.2) + Plan Calibration Gate (Step 5.2.5) -> IMPLEMENTED_SHA
+        ├── Stage 3: /t3-cr-loop + exact PR-diff & SHA pre-push gate (loads Plan + t3-workflow-state.json)
         └── [on-demand / pre-settle] /t3-task-cleanup (restores full ownership manifest from t3-workflow-state.json)
 ```
+
+Blue owns implementation and unit tests. Red owns independent business scenarios, including preserved behavior. Select a focused, task or release set from the [project inventory](references/test-scope.md). The coordinator [requests routine review](references/policy.md) on ordinary full TDD tasks with sufficient evidence. Existing and high-risk reviews remain strict.
 
 ## Communication and evidence
 

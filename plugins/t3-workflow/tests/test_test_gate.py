@@ -564,6 +564,57 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         self.assertTrue(json.loads(r_mask.stdout)["requiresNewHead"])
         self.assertIn("CODE_DEFECT_REQUIRES_NEW_HEAD", self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "try mask").stderr)
 
+    def test_planning_baseline_never_certifies_or_deduplicates_a_later_final(self):
+        def stage(value):
+            r = run_cmd(["bash", str(WF_STATE), "patch", "--json", json.dumps({"stage": value})],
+                        self.host_wt, env=self.env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+        grant = ("grant-override", "--allow-planning-baseline", "--runs", "2", "--reason", "old behavior")
+        stage("stage1-planning")
+        self.assertEqual(self.tg(*grant).returncode, 0)
+        self.assertEqual(self.tg("run", "--final-check", "--command", "true").returncode, 42)
+        check = self.tg("run", "--command", "echo suite-red")
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertIn("T3_TEST_GATE_PLANNING_BASELINE", check.stderr)
+        status = json.loads(self.tg("status").stdout)
+        self.assertEqual(status["lease"]["remainingRuns"], 1)
+        self.assertEqual(status["verifiedFullRuns"], [])
+
+        stage("stage2-implementing")
+        self.assertFalse(json.loads(self.tg("status").stdout)["leaseActive"])
+        self.assertIn("OVERRIDE_STAGE_DENIED", self.tg(*grant).stderr)
+        self.assertEqual(self.tg("check", "--command", "echo suite-red").returncode, 42)
+        self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "actual").returncode, 0)
+        self.assertEqual(self.tg("run", "--command", "echo suite-red").returncode, 0)
+        self.assertEqual(len(json.loads(self.tg("status").stdout)["verifiedFullRuns"]), 1)
+        self.assertEqual(self.tg("grant-override", "--reason", "repeat verified").returncode, 0)
+        self.assertEqual(self.tg("run", "--command", "echo suite-red").returncode, 0)
+        self.assertEqual(len(json.loads(self.tg("status").stdout)["verifiedFullRuns"]), 2)
+
+    def test_planning_failure_keeps_exit_status_and_does_not_trigger_final_diagnosis(self):
+        p = run_cmd(["bash", str(WF_STATE), "patch", "--json", '{"stage":"stage1-planning"}'],
+                    self.host_wt, env=self.env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        grant = ("grant-override", "--reason", "baseline", "--allow-planning-baseline")
+        for cmd, code in [(("--command", "false # task-full"), 1),
+                          (("--", sys.executable, "-B", "-c", "raise SystemExit(7)"), 7)]:
+            self.assertEqual(self.tg(*grant).returncode, 0)
+            result = self.tg("run", *cmd)
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertIn("T3_TEST_GATE_PLANNING_BASELINE", result.stderr)
+            self.assertNotIn("T3_TEST_GATE_FINAL_FAILURE", result.stderr)
+            status = json.loads(self.tg("status").stdout)
+            self.assertIsNone(status["pendingFailureDiagnosis"])
+            self.assertEqual(status["failureHistoryCount"], 0)
+            self.assertEqual(status["verifiedFullRuns"], [])
+            self.assertFalse(status["leaseActive"])
+            self.assertIsNone(status["activeRun"])
+        manual = self.tg("record-full-failure", "--command", "false", "--tier", "task-full",
+                         "--exit-code", "1", "--duration-ms", "1")
+        self.assertNotEqual(manual.returncode, 0)
+        self.assertIsNone(json.loads(self.tg("status").stdout)["pendingFailureDiagnosis"])
+
     def test_unlock_stage_preconditions_and_child_isolation_and_marker_scoping(self):
         # Stage 1 blocks ALL unlock-final purposes AND grant-override without --allow-planning-baseline! (C3)
         run_cmd(["bash", str(WF_STATE), "patch", "--json", '{"stage":"stage1-planning"}'], self.host_wt, env=self.env)

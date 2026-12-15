@@ -3,7 +3,7 @@
 Never push the target branch or launch new top-level threads. Reuse registered caches and the repo runner.
 For Stage 3, require LAST_REVIEWED_HEAD == VERIFIED_SHA == HEAD. Use the CR Step 8 results for this clean SHA.
 Check the TDD red tree and replay on change. Recalibrate on HEAD change or missing full evidence and require
-check-stage-ready --for stage3. Any code change returns to review. Small direct requires the full agreed checks
+check-stage-ready --for stage3. Compare actual inputs, not just HEAD. A /t3-retry adoption can leave unstaged changes without moving HEAD. Resolve pending adoption before reuse. Re-audit role paths and the changed scope, then commit and review any actual code change. Read-only or verified zero-diff comparisons need no rerun. Small direct requires the full agreed checks
 at VERIFIED_SHA, without CR. Keep the exact results and evidence paths for each checklist item.
 
 Only if publishAuthorized, fetch origin and require the target to exist, otherwise set publish-held and report

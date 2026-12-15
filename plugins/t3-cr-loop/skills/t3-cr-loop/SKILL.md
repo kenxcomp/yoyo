@@ -1,6 +1,6 @@
 ---
 name: t3-cr-loop
-description: Run a T3 Code-native multi-model code review convergence loop (council on Round 1 and step-back via parallel delegate_task, default single model on incremental and confirmation rounds) until two consecutive clean rounds on the same HEAD, then stop without pushing, opening a PR, or merging.
+description: Run a T3 Code-native multi-model code review convergence loop (council on Round 1 and step-back via parallel delegate_task, default single model on incremental and confirmation rounds) until verified convergence under the recorded review policy, then stop without pushing, opening a PR, or merging.
 ---
 
 # T3 CR Loop (Review Only — Local Convergence)

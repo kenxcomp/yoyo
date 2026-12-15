@@ -55,6 +55,23 @@ class Policy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed strategy"):
             dispatch.configure(launch("deep", LOW), None, retry=frozen)
 
+    def test_routine_requires_evidence_separate_from_full_process(self):
+        for selected in ("deep", "auto", None):
+            data = launch(selected, dict(LOW, signals=["full-design", "full-tdd"]), "tdd")
+            route, _ = dispatch.configure(dict(data, routine=True), DEFAULT)
+            self.assertTrue(route["routine"])
+            self.assertFalse(route.get("highRisk"))
+            for risk in (None, dict(LOW, impact="high"), dict(LOW, uncertainty="high"),
+                         dict(LOW, signals=["full-design", "concurrency"]),
+                         dict(LOW, signals=["data-loss"]), dict(LOW, recoverability="low"),
+                         dict(LOW, signals=["persistent-state", "cross-device"])):
+                with self.assertRaises(ValueError):
+                    dispatch.configure(dict(data, routine=True, risk=risk), DEFAULT)
+        for task in (launch("critical", LOW, "tdd"), launch("standard", LOW),
+                     launch("direct", LOW, "small-direct"), launch(None, LOW)):
+            with self.assertRaises(ValueError):
+                dispatch.configure(dict(task, routine=True), DEFAULT)
+
     def test_incomplete_shadow_inputs_do_not_block_or_weaken_real_dispatch(self):
         data = launch("auto", dict(LOW, impact="unrecognized"))
         route, comparison = dispatch.configure(data, DEFAULT)

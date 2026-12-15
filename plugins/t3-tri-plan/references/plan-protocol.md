@@ -158,7 +158,8 @@ Check open run via `bash "$TRI_STATE" run-summary --task "$TASK"`:
 1. Check developer identity, `task.py current --source`, Git status, and session authorization. Create task via `task.py create` if authorized and none active.
 2. Author or update `<TASK>/prd.md` (background, goals, non-goals, requirements, constraints, compatibility, observable acceptance criteria, genuine open questions).
 3. Commit Phase 0:
-   - First time or unchanged: `bash "$TRI_STATE" commit-phase0 --task "$TASK" [--authorization "..."]`
+   - First time or unchanged: `bash "$TRI_STATE" commit-phase0 --task "$TASK" [--authorization "..."]`. Add `--routine` at creation only when the coordinator explicitly selects routine review for a bounded ordinary task. Use strict review (the default) when risk is unclear, the user or repo requires it, or a material risk involves data integrity, migration, cross-device persistence, concurrency, authorization or entitlements. Existing strict tasks cannot opt in later. `inspect-task` reports `DESIGN_REVIEW`. A material PRD replacement resets to strict.
+   - Track new, retained, changed and intentionally retired business behavior with observable input/output, owner and test coverage in the existing PRD. Resolve gaps for essential old behavior. Reuse module coverage and examine individual old cases only where migration, retirement or uncertainty requires a decision.
    - Material PRD change: `commit-phase0 --task "$TASK" --change-kind material --reason "..."` (state-first atomic tx invalidating downstream, incrementing `generation`, moving old artifacts into unique `superseded-<prd8>-<txid>/`, archiving ledger & resetting counters, recording any open run orphans).
    - Wording-only change: `commit-phase0 --task "$TASK" --change-kind wording --evidence "..."` (preserves historical `reviewed_prd_sha256` and valid Phase 1/2 artifacts; existing `clean_streak == 1`, `converged`, or `user_decision` MUST still be explicitly rebound via `ack-wording-closure --evidence "..."` — which succeeds ONLY if `non_prd_baseline_sha256` and `review-ledger.md` are byte-identical — or re-verified by confirmation review!).
 
@@ -232,12 +233,16 @@ print(json.dumps(dict(case=case, round=phases["1"]["design_run_id"])))
 PYTHON
 ```
 
-### Phase 3 — Multi-Model Design Review Loop
+### Phase 3 — Review routing
+
+After assembly verify acceptance coverage against the locked design. Resolve product decisions before proceeding. If a material conflict, missing requirement or higher risk emerges, run `commit-phase0 --task "$TASK" --strict` before activation to require independent review. This is a one-way escalation. For a material change to the requirement use the Phase 0 replacement protocol.
+
 1. Determine next step:
    ```bash
    bash "$TRI_STATE" next-review --task "$TASK"
    ```
-   Routes strictly in order: `resume` → `blocked-manual-redesign` → `disposition-required` (Phase 4) → `converged` / `user-decided` (Phase 5) → `step-back` (`reviewCouncil`) / `stop` (Phase 4d) → `confirmation-full` (`defaultReviewer`) → `initial-full` (`reviewCouncil`) → `full` (`defaultReviewer`) → `incremental` (`defaultReviewer`, falling back to `full` if previous snapshot is missing/corrupt).
+   Routes strictly in order: `resume` → `blocked-manual-redesign` → `disposition-required` (Phase 4) → `routine-locked` / `converged` / `user-decided` (Phase 5) → `step-back` (`reviewCouncil`) / `stop` (Phase 4d) → `confirmation-full` (`defaultReviewer`) → `initial-full` (`reviewCouncil`) → `full` (`defaultReviewer`) → `incremental` (`defaultReviewer`, falling back to `full` if previous snapshot is missing/corrupt).
+   On `routine-locked` go directly to Phase 5 with the existing locked design. No reviewers are dispatched and no clean rounds, votes or contributions are inferred. This route requires three valid distinct designer targets, a verified judge run without open forks, canonical `commit-phase2b --assemble`, no review activity or pending decisions, and the original PRD, design, candidates and code/rule baseline. Manual judge imports, degraded runs and drift fall back to normal review. Always honor `check-freshness` for missing or invalid artifacts.
 2. For a new round refresh reviewers (§3), then run `prepare-review --task "$TASK" --purpose "$PURPOSE" --mode "$MODE" --slots-json "$REVIEWERS_JSON" --owner "$PARENT_THREAD_ID"`.
 3. Dispatch reviewer slot(s) in parallel using `references/design-review-prompt.md` (`role: "review"`, read-only, JSON-only reply).
 4. Ingest each slot via `record-result` (`parse-design-review.pl` against frozen `ledger-manifest.json` + frozen baseline rule index). Retry invalid/failed slots once; on partial council failure after retry, pause and ask the user (never silently drop or substitute; zero valid reviewers cannot commit).
@@ -268,7 +273,7 @@ PYTHON
 - **Autonomous Mode (opt-in only)**: when `/t3-autonomous-mode` is active (`ACTIVE=1`), do NOT stop on Phase 2a `product_forks[]`, `4a`/`4d` scope decisions, `activation_uncertain`, or planning-only approvals — execute the most appropriate recommended option and log all `availableOptions[]` + `riskLevel` via `t3-autonomous-state.sh record-decision`.
 
 ### Phase 5 — Execution Plan & Context Manifests
-1. Generate `<TASK>/implement.md` (ordered verifiable steps, acceptance mapping, AND explicit checklist items for every `moved-to-implement` class, every `recurring` class's `I-n` + guard test, and any applicable `REVIEW.md` codification step).
+1. Map the existing PRD acceptance conditions to Red business tests and Blue implementation and unit tests. Name affected legacy behavior and the smallest meaningful verification scope. Generate `<TASK>/implement.md` (ordered verifiable steps, acceptance mapping, AND explicit checklist items for every `moved-to-implement` class, every `recurring` class's `I-n` + guard test, and any applicable `REVIEW.md` codification step).
 2. Populate `<TASK>/implement.jsonl` and `<TASK>/check.jsonl` with real spec/research entries (seed-only manifests are rejected).
 3. Run `bash "$TRI_STATE" commit-phase5 --task "$TASK"` (runs `task.py validate`, enforces non-seed JSONL existence/validity, verifies codification coverage in `design.md` & `implement.md`, binds live `review_baseline_sha256`).
 
@@ -284,4 +289,4 @@ PYTHON
    - If `ACTIVATION_IN_PROGRESS=1` (exit 5): another starter is alive — do NOT retry.
    - If interrupted in `activating`: run `recover-activation --task "$TASK"` (`unstarted` → `cancel-activating`; partial pointer or hooks `true`/`unknown` → `activation_uncertain`).
    - If `activation_uncertain`: NEVER auto-rerun `task.py start`. Surface full logs/hooks/pointer status to the user; exit ONLY via explicit human-verified `resolve-activation --resolution confirmed_activated|reset_to_ready --evidence "..."` (`confirmed_activated` runs the exact same shared postcondition predicate, so a cleared pointer cannot be bypassed).
-3. Only after `phases["6"].state == "activated"` and `check-freshness` passes does implementation hand off to native Trellis implementation steps (or, under `$t3-branch-coordinator` 3-stage `freshContext: true` orchestration, commit `.trellis/` artifacts cleanly as `PLAN_COMMIT_SHA`, persist state in `t3-workflow-state.json`, report back to the coordinator, and end Stage 1 idle so Stage 2 starts with a fresh context).
+3. Only after `phases["6"].state == "activated"` and `check-freshness` passes does implementation hand off to native Trellis implementation steps (or, under `$t3-branch-coordinator` three-stage orchestration, commit `.trellis/` artifacts cleanly as `PLAN_COMMIT_SHA`, persist state in `t3-workflow-state.json`, report back to the coordinator, and end Stage 1 idle so the coordinator can choose whether Stage 2 needs a fresh context).

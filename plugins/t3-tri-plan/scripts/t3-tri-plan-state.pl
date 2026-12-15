@@ -1113,6 +1113,7 @@ sub cmd_inspect_task {
       $st = load_json_file($sf);
       my $p6 = (ref($st->{phases}) eq 'HASH' && ref($st->{phases}{'6'}) eq 'HASH') ? $st->{phases}{'6'} : {};
       print "TASK_KIND=TRI_PLAN\n";
+      print "DESIGN_REVIEW=" . ($st->{design_review} // 'strict') . "\n";
       print "TASK_DIR=" . _display_path($real_task) . "\n";
       print "GENERATION=" . ($st->{generation} // 0) . "\n";
       print "OWNER_GENERATION=" . ($st->{owner_generation} // 0) . "\n";
@@ -1281,6 +1282,7 @@ sub cmd_commit_phase0 {
       my $knobs    = resolve_configured_knobs($repo, $ign_proj);
       if (!$st) {
         my $new_st = init_fresh_state($prd_sha, $opt{authorization} // '', $knobs, $ign_proj);
+        $new_st->{design_review} = 'routine' if $opt{routine};
         my $tx_id  = "tx-p0-" . time() . "-$$";
         $new_st->{last_tx_id} = $tx_id;
         execute_tx($real_task, $plans_dir, {
@@ -1299,6 +1301,18 @@ sub cmd_commit_phase0 {
       die_err("legacy dual-plan task detected — run migrate-legacy --confirm or use /trellis:dual-plan")
         unless ($st->{pipeline} // '') eq 't3-tri-plan';
 
+      # No retrofit on legacy or in-flight strict tasks. PRD replacement starts
+      # a fresh strict generation. Repeating the same launch is idempotent.
+      my $routine = ($st->{design_review} // 'strict') eq 'routine';
+      die_err("--routine is only available at initial Phase 0", 3)
+        if $opt{routine} && (!$routine || ($st->{effective_prd_sha256} // '') ne $prd_sha);
+      my $escalate = $routine && $opt{strict};
+      if ($escalate) {
+        die_err("cannot switch an activated task to strict review in place", 3)
+          if ref($st->{phases}{'6'}) eq 'HASH' && ($st->{phases}{'6'}{state} // '') eq 'activated';
+        $st->{design_review} = 'strict';
+      }
+
       my $cur_eff_prd = $st->{effective_prd_sha256} // '';
       my $p0_status   = (ref($st->{phases}) eq 'HASH' && ref($st->{phases}{'0'}) eq 'HASH')
         ? ($st->{phases}{'0'}{status} // '')
@@ -1307,7 +1321,7 @@ sub cmd_commit_phase0 {
       if ($cur_eff_prd eq $prd_sha) {
         my $auth_chg = (defined $opt{authorization} && length $opt{authorization} && $opt{authorization} ne ($st->{authorization} // '')) ? 1 : 0;
         my $ign_toggled = (($opt{ignore_project_config} || $opt{use_project_config}) && (($st->{ignore_project_config} ? 1 : 0) != $ign_proj)) ? 1 : 0;
-        if ($p0_incomplete || $auth_chg || $ign_toggled) {
+        if ($p0_incomplete || $auth_chg || $ign_toggled || $escalate) {
           _guard_phase6_not_in_flight($st, 'commit-phase0');
           my $old_gen = $st->{generation} // 1;
           my $tx_id = ($p0_incomplete ? "tx-p0-reverify-" : "tx-p0-auth-") . time() . "-$$";
@@ -2787,6 +2801,19 @@ sub cmd_commit_phase2a {
         phase2a_locked_at            => now_iso(),
       };
 
+      # Bind the native judge's verdict to the code and rules it saw. The
+      # three locked artifacts below are still pending this atomic write.
+      if (($st->{design_review} // '') eq 'routine' && $closes_run_id && $judge_route &&
+          !$p1->{degraded_approval} && keys(%{$p1->{candidates}}) == 3 &&
+          TriContribution::design_targets($st->{blind_map})) {
+        my (undef, $payload) = compute_non_prd_baseline($repo, $real_task, $trel, $st);
+        $payload->{design_sha} = $init_design_sha;
+        $payload->{blind_eval_sha} = $be_sha;
+        $payload->{synthesis_body_locked_sha} = $synth_body_sha;
+        $st->{phases}{'2'}{routine_baseline_sha256} =
+          compute_review_baseline($st->{effective_prd_sha256}, sha256_bytes(encode_compact($payload)));
+      }
+
       execute_tx($real_task, $plans_dir, {
         tx_id               => $tx_id,
         expected_generation => $gen,
@@ -2919,6 +2946,7 @@ sub cmd_commit_phase2b {
       my $tx_id = "tx-p2b-" . time() . "-$$";
       $st->{last_tx_id} = $tx_id;
       $p2->{status}            = 'completed';
+      delete $p2->{routine_baseline_sha256} unless $opt{assemble};
       $p2->{receipt_scope}     = TriContribution::scope() if TriContribution::scope();
       $p2->{synthesis}         = $synth_sha;
       $p2->{synthesis_sha256}  = $synth_sha;
@@ -3000,6 +3028,18 @@ sub _compute_next_review {
   my $live_ledger_sha = (-f "$plans_dir/review-ledger.md" && !-l "$plans_dir/review-ledger.md") ? sha256_file("$plans_dir/review-ledger.md") : '';
   my ($live_non_prd) = compute_non_prd_baseline($repo, $real_task, $trel, $st);
   my $live_baseline  = compute_review_baseline($eff_prd, $live_non_prd);
+
+  # A locked design is its own closure kind. It must never count as an
+  # executed review, or hide an active run, prior review or pending decision.
+  my $p2 = $st->{phases}{'2'};
+  if (($st->{design_review} // '') eq 'routine' &&
+      ref($p2) eq 'HASH' && $p2->{phase2a_locked} && ($p2->{status} // '') eq 'completed' &&
+      ($p2->{routine_baseline_sha256} // '') eq $live_baseline &&
+      !-e "$plans_dir/active-run.json" && !-e "$plans_dir/review-ledger.md" &&
+      !@{$st->{design_revisions}} && !@{$rev->{rounds}} &&
+      !defined($rev->{user_decision}) && !@{$rev->{cleared_manual_redesigns} || []}) {
+    return { purpose => 'routine-locked', mode => 'none', profile => 'none', baseline => $live_baseline };
+  }
 
   # 4. converged (clean_streak >= 2, last_clean_mode == full, live baseline AND ledger match!)
   if (($rev->{clean_streak} // 0) >= 2 &&
@@ -4369,7 +4409,7 @@ sub _evaluate_upstream_freshness {
   if ($nr->{purpose} eq 'disposition-required') {
     return { ok => 0, next_stage => 'phase4', reasons => [$nr->{reason}] };
   }
-  if ($nr->{purpose} ne 'converged' && $nr->{purpose} ne 'user-decided') {
+  if ($nr->{purpose} ne 'routine-locked' && $nr->{purpose} ne 'converged' && $nr->{purpose} ne 'user-decided') {
     return { ok => 0, next_stage => 'phase3', reasons => ["review not closed (next=$nr->{purpose})"] };
   }
 
@@ -5299,6 +5339,11 @@ while (@ARGV) {
   elsif ($a eq '--ignore-project-config')        { $opt{ignore_project_config}      = 1; }
   elsif ($a eq '--use-project-config')           { $opt{use_project_config}         = 1; }
   elsif ($a eq '--confirm')                      { $opt{confirm}                    = 1; }
+  elsif ($a eq '--routine' || $a eq '--strict') {
+    die_err("$a requires commit-phase0 and a single review policy")
+      if $cmd ne 'commit-phase0' || $opt{routine} || $opt{strict};
+    $opt{substr($a, 2)} = 1;
+  }
   elsif ($a eq '--change-kind')                  { $opt{change_kind}                = _decode_cli_text(shift @ARGV, $a); }
   elsif ($a eq '--reason')                       { $opt{reason}                     = _decode_cli_text(shift @ARGV, $a); }
   elsif ($a eq '--evidence')                     { $opt{evidence}                   = _decode_cli_text(shift @ARGV, $a); }

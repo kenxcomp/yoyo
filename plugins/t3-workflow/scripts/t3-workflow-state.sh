@@ -742,7 +742,7 @@ run_state_perl() {
             fail2("cannot change stage while final-gate activeRun is in progress (settle or abort-run first)");
           }
           $ast->[1]{stage} = $p->{stage};
-          if ($ns eq "stage1-planning" || $ns eq "stage2-implementing" || $ns eq "stage3-cr-pr") {
+          if ($cur_stage eq "stage1-planning" || $ns eq "stage1-planning" || $ns eq "stage2-implementing" || $ns eq "stage3-cr-pr") {
             $ast->[1]{testGate} = $default_test_gate_ast->() unless exists $ast->[1]{testGate};
             my $cur_rev = int($ast->[1]{testGate}[1]{revision}[1]);
             $ast->[1]{testGate}[1]{revision} = $N->($cur_rev + 1);

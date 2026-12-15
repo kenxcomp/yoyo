@@ -33,6 +33,8 @@ If `patchHash` mismatches or unexpected edits exist, preserve workspace and stop
 
 ## Section C — Step 4 Serial Root-Cause Triage & Fix Loop (Max 3 Logic Rounds)
 
+Keep one entry per issue in the existing task checklist. Record owner, next action, acknowledgment and result. A transfer remains Host-owned until accepted. Re-run failed IDs **and** the actual patch impact, including retained behavior and consumers (see [test scope](test-scope.md)). A shared delegate must never switch HEAD via checkout, switch branches, reset or rebase. Use read-only Git comparisons. Verify branch and pre-fix ancestry, then audit the actual patch with `audit-patch --before <pre-fix-sha>`. Stop on drift and preserve other work.
+
 Classify every failure BEFORE delegating (1 logic round = 1 serial fix + host audit + test re-run):
 1. **Environment / runner failure** (simulator lock, flaky infra): fix directly without blaming Blue/Red (does not consume a logic round).
 2. **Implementation bug / contract violation** (default):
@@ -48,8 +50,8 @@ Classify every failure BEFORE delegating (1 logic round = 1 serial fix + host au
 ## Section D — Step 5.2 Isolated Contract-Stub Replay Helper
 
 Triggered whenever `compute-red-tree` on candidate `HEAD` differs from `mergeState.lastRedInputTree`:
-1. Create an isolated temporary worktree (`upsert-replay` into `REPLAY_SLOTS[]`, `owner: "host-helper"`) carrying final contract + final shared wiring + observable non-crashing stub bodies + final tests & fixtures.
-2. Run all expected test IDs there to confirm every ID compiles and fails observably at its expected contract assertion (Red), and confirm the exact same IDs pass on `HEAD` (Green).
+1. Create an isolated temporary worktree (`upsert-replay` into `REPLAY_SLOTS[]`, `owner: "host-helper"`) carrying final tests and fixtures against the reproducible pre-fix implementation or minimal stubs for missing interfaces. Preserve compatible wiring. If reproduction is no longer meaningful, report the affected behavior and resolve the contract instead of inventing a failure.
+2. Run all changed-behavior expected IDs there to confirm every ID compiles and fails observably at its expected contract assertion (Red), and confirm the exact same IDs pass on `HEAD` (Green). Check retained behavior for continued success, never require it to fail.
 3. Persist per-ID Red→Green replay evidence, update `mergeState.lastRedInputTree` & `lastRedInputPaths` via `patch`, and mark helper `disposition: "replay-evidence-saved"` via `upsert-replay` for `/t3-task-cleanup`.
 
 ---
