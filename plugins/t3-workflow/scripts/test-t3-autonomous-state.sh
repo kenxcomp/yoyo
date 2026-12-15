@@ -444,11 +444,18 @@ assert schema.get("dependentRequired", {}).get("groupId") == ["targetRef"]
 PY
 expect "grouped autonomous state conforms to autonomous-state.schema.json" "0" "$?"
 
-# C10: report --group A --session B MUST fail closed both while B is active and after B is archived!
+# C10: report --group A --session B MUST fail closed both while B is active and after B is archived,
+# AND --session A --target-ref B (without --group!) MUST also fail closed on both report and disable!
 en_gb=$(bash "$AUTO_STATE" enable --group "$GB_ID" --target-ref "refs/heads/release/grp-b" --coordinator "group-$GB_ID" --target-branch "release/grp-b")
 SID_GB=$(printf '%s\n' "$en_gb" | kv SESSION_ID)
 bash "$AUTO_STATE" report --group "$GA_ID" --target-ref "refs/heads/release/grp-a" --session "$SID_GB" >/dev/null 2>&1
 expect "report refuses active cross-group session mismatch" "2" "$?"
+bash "$AUTO_STATE" report --session "$SID_GA" --target-ref "release/grp-b" --stdout >/dev/null 2>&1
+expect "report --session with wrong --target-ref fails closed without --group" "2" "$?"
+bash "$AUTO_STATE" disable --session "$SID_GA" --target-ref "release/grp-b" --schedule-cleanup-status none >/dev/null 2>&1
+expect "disable --session with wrong --target-ref fails closed without mutating group A" "2" "$?"
+expect "group A remains ACTIVE=1 after rejected wrong-targetRef disable" "1" \
+  "$(bash "$AUTO_STATE" status --group "$GA_ID" --target-ref "refs/heads/release/grp-a" --session "$SID_GA" | kv ACTIVE)"
 # Disable B via --session-only (must NOT return IDEMPOTENT_NOOP=1!)
 dis_gb=$(bash "$AUTO_STATE" disable --session "$SID_GB" --schedule-cleanup-status none)
 expect "--session-only disable disables grouped B (never no-op)" "0:0:0" \

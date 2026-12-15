@@ -334,7 +334,7 @@ with tempfile.TemporaryDirectory() as td:
     sf.write_text(json.dumps({
         "version": 1, "groupId": gid, "targetRef": "refs/heads/release/3.0",
         "commandId": "c-cl-30", "op": "task.settle", "authSource": "user-confirmed",
-        "evidenceRef": "u", "taskId": "t-30",
+        "evidenceRef": "u", "taskId": "t-30", "workerThreadId": "worker-30",
     }))
     run("submit", "--file", str(sf))
     run("claim", "--group", gid, "--dispatcher", "disp-active-30", "--epoch", "2", "--command", "c-cl-30")

@@ -298,9 +298,8 @@ def _run_fenced_flow(root, args):
     require(meta_group is not None, "unknown project group")
     require(args.coordinator == meta_group["groupScopeId"],
             "grouped flow --coordinator must equal immutable groupScopeId")
-    launch_meta = None
-    if args.op == "prepare" and getattr(args, "launch", None):
-        launch_meta = (read(args.launch) or {}).get("meta")
+    launch_obj = read(args.launch) if (args.op == "prepare" and getattr(args, "launch", None)) else None
+    resolution_text = Path(args.resolution).read_text() if (args.op == "prepare" and getattr(args, "resolution", None)) else None
     with groups.group_transaction(root, meta_group["targetRef"], write=False) as live_group:
         with transaction(root, args.coordinator, args.task, write=True) as r:
             if r:
@@ -311,14 +310,15 @@ def _run_fenced_flow(root, args):
                 live_group, r, op=args.op, dispatcher_thread=args.dispatcher_thread,
                 epoch=args.epoch, command_id=args.command_id,
                 stage=getattr(args, "stage", None),
-                launch=True if getattr(args, "launch", None) else None,
+                launch=True if launch_obj is not None else None,
                 retry=getattr(args, "retry", None),
                 approve=getattr(args, "approve_plan", False),
                 resolution=getattr(args, "resolution", None),
                 request_id=getattr(args, "request", None),
                 worker_thread=getattr(args, "thread", None),
                 run_id=getattr(args, "run", None),
-                task_id=args.task, launch_meta=launch_meta,
+                task_id=args.task, launch_obj=launch_obj,
+                resolution_text=resolution_text, repo=root,
                 event=event, channel=getattr(args, "channel", None),
             )
             result = coordinator(root, args, r, event, group=live_group)

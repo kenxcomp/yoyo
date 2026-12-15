@@ -105,6 +105,16 @@ def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
                 if expected_dispatcher_model is not None:
                     group["expectedDispatcherModel"] = expected_dispatcher_model
             else:
+                # Preserve retired Dispatchers & historical workers from a closed group on the same ref (C19).
+                prior_dispatchers = []
+                prior_workers = []
+                if group:
+                    for d in (group.get("retiredDispatchers") or []):
+                        if d and d not in prior_dispatchers:
+                            prior_dispatchers.append(d)
+                    if group.get("activeDispatcherThreadId") and group["activeDispatcherThreadId"] not in prior_dispatchers:
+                        prior_dispatchers.append(group["activeDispatcherThreadId"])
+                    prior_workers = _collect_excluded_workers(repo, group)
                 group.clear()
                 gid = "g-" + uuid4().hex[:12]
                 scope_id = f"group-{gid}"
@@ -114,7 +124,9 @@ def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
                     "repo": str(Path(repo).resolve(strict=True)), "projectKey": repo_project,
                     "project": project, "environment": environment, "targetRef": norm,
                     "leadThreadId": lead_thread, "leadLink": lead_link, "previousLeads": [],
-                    "activeDispatcherThreadId": None, "dispatcherLink": "", "retiredDispatchers": [],
+                    "activeDispatcherThreadId": None, "dispatcherLink": "",
+                    "retiredDispatchers": prior_dispatchers,
+                    "historicalExcludedWorkers": prior_workers,
                     "epoch": 1, "launchClientRequestId": str(uuid4()),
                     "pendingDispatcherBatch": dispatcher_batch,
                     "expectedDispatcherModel": expected_dispatcher_model,
@@ -307,8 +319,8 @@ def _project_v2_task(repo, scope_id, task_id, entry):
 
 
 def _collect_excluded_workers(repo, group):
-    """Collect unpaginated workerThreadIds across ALL tasks for handoff exclusion (C12/C14)."""
-    workers = set()
+    """Collect unpaginated workerThreadIds across ALL tasks & historical closed groups (C12/C14/C19)."""
+    workers = {w for w in (group.get("historicalExcludedWorkers") or []) if isinstance(w, str) and w.strip()}
     scope_id = group["groupScopeId"]
     for tid, t in (group.get("tasks") or {}).items():
         if not isinstance(t, dict):
@@ -389,9 +401,10 @@ def board(repo, *, target_ref=None, group_id=None, lead_thread=None, task_id=Non
 
 
 def wake(repo, *, group_id, task_id=None, request_id=None, kind="result", command_id=None):
-    """Strictly read-only active-Dispatcher wake resolver (I-2, I-12, I-17)."""
+    """Strictly read-only active-Dispatcher wake resolver (I-2, I-12, I-17, C19)."""
     g = find_group(repo, group_id=group_id, strict=True)
     require(g is not None, "unknown project group")
+    require(g.get("status", "active") == "active", "project group is closed")
     dispatcher = g.get("activeDispatcherThreadId")
     require(dispatcher, "no active dispatcher bound for group")
     epoch = g["epoch"]

@@ -255,10 +255,19 @@ discover_session_target() {
     return 0
   fi
 
+  # Normalize any explicit --target-ref / --target-branch even when --group is omitted (C10).
+  _explicit_ref_raw="$_dst_tref"
+  [ -n "$_explicit_ref_raw" ] || _explicit_ref_raw="$TARGET_BRANCH_ARG"
+  _explicit_norm_ref=""
+  if [ -n "$_explicit_ref_raw" ]; then
+    _norm_pair=$(sanitize_group_ref_digest8 "$_explicit_ref_raw") || die "invalid --target-ref '$_explicit_ref_raw'"
+    _explicit_norm_ref=$(printf '%s' "$_norm_pair" | cut -f1)
+  fi
+
   # Auto-discover without creating any files.
   _disc=$(perl -MJSON::PP -e '
     use strict; use warnings;
-    my ($sdir, $gdir, $adir, $want_sess, $hint_coord) = @ARGV;
+    my ($sdir, $gdir, $adir, $want_sess, $hint_coord, $want_tref) = @ARGV;
     my @files = -d $sdir ? sort glob("$sdir/*.json") : ();
     my (@active, @all, $sess_match, $hint_match);
     for my $f (@files) {
@@ -282,8 +291,8 @@ discover_session_target() {
         $hint_match = $rec;
       }
     }
-    # C9: Explicit --session without --group also resolves grouped sessions in groups/*.json
-    # (never fallback when --session is omitted, preserving I-8 zero cross-branch inheritance).
+    # C9 + C10: Explicit --session without --group also resolves grouped sessions in groups/*.json
+    # while enforcing any caller-supplied --target-ref / --target-branch constraint.
     if (length($want_sess) && !$sess_match && -d $gdir) {
       for my $gf (sort glob("$gdir/*.json")) {
         next if -l $gf || !-f $gf;
@@ -293,12 +302,22 @@ discover_session_target() {
         next unless ref($d) eq "HASH";
         next unless ($d->{sessionId} // "") eq $want_sess;
         (my $lf = $gf) =~ s/\.json\z/.lock/;
+        my $stored_tref = $d->{targetRef} // "";
+        if (length($want_tref) && $stored_tref ne $want_tref) {
+          print "MISMATCH=1\n";
+          print "CK=" . ($d->{coordinatorKey} // "") . "\n";
+          print "SF=$gdir/target-mismatch.json\n";
+          print "LF=$gdir/target-mismatch.lock\n";
+          print "GID=" . ($d->{groupId} // "") . "\n";
+          print "TREF=$want_tref\n";
+          exit 0;
+        }
         $sess_match = {
           file => $gf,
           ck => ($d->{coordinatorKey} // ""),
           lock => $lf,
           gid => ($d->{groupId} // ""),
-          tref => ($d->{targetRef} // ""),
+          tref => $stored_tref,
         };
         last;
       }
@@ -309,15 +328,18 @@ discover_session_target() {
         print "SF=$sess_match->{file}\n";
         print "LF=$sess_match->{lock}\n";
         print "GID=$sess_match->{gid}\n" if length($sess_match->{gid});
-        print "TREF=$sess_match->{tref}\n" if length($sess_match->{tref});
+        print "TREF=" . (length($want_tref) ? $want_tref : $sess_match->{tref}) . "\n"
+          if length($want_tref) || length($sess_match->{tref});
         exit 0;
       }
       my $af = "$adir/$want_sess.json";
       if (-f $af && !-l $af) {
         print "AF=$af\n";
+        print "TREF=$want_tref\n" if length($want_tref);
         exit 0;
       }
       print "CK=default\nSF=$sdir/default.json\nLF=$sdir/default.lock\n";
+      print "TREF=$want_tref\n" if length($want_tref);
       exit 0;
     }
     if ($hint_match) {
@@ -339,13 +361,17 @@ discover_session_target() {
       exit 0;
     }
     print "CK=default\nSF=$sdir/default.json\nLF=$sdir/default.lock\n";
-  ' -- "$SESSIONS_DIR" "$GROUPS_SESSIONS_DIR" "$ARCHIVE_DIR" "$_dst_sess" "$WORKTREE_COORD_HINT")
+  ' -- "$SESSIONS_DIR" "$GROUPS_SESSIONS_DIR" "$ARCHIVE_DIR" "$_dst_sess" "$WORKTREE_COORD_HINT" "$_explicit_norm_ref")
 
   _amb=$(printf '%s\n' "$_disc" | sed -n 's/^AMBIG=//p' | head -n 1)
   if [ "$_amb" = "1" ]; then
     DISCOVERY_AMBIGUOUS=1
     DISCOVERY_ACTIVE_LIST=$(printf '%s\n' "$_disc" | sed -n 's/^LIST=//p' | head -n 1)
     return 0
+  fi
+  _mis=$(printf '%s\n' "$_disc" | sed -n 's/^MISMATCH=//p' | head -n 1)
+  if [ "$_mis" = "1" ] && [ "$_dst_mode" = "write-existing" ]; then
+    die "targetRef mismatch for session $_dst_sess (requested $_explicit_norm_ref)"
   fi
   RESOLVED_COORD_KEY=$(printf '%s\n' "$_disc" | sed -n 's/^CK=//p' | head -n 1)
   RESOLVED_STATE_FILE=$(printf '%s\n' "$_disc" | sed -n 's/^SF=//p' | head -n 1)

@@ -206,15 +206,6 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
     def test_i2_i3_i10_d2_d9_grouped_v2_dual_track_rotation_and_v1_fail_closed(self):
         boot, _ = self._setup_group(target="main", lead="W1", dispatcher="D1")
         gid, scope = boot["groupId"], boot["groupScopeId"]
-        # Submit task.launch command
-        cmd_launch = {
-            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
-            "commandId": "cmd-launch-1", "op": "task.launch", "authSource": "user-confirmed",
-            "evidenceRef": "chat:confirm-1", "taskId": "task-1", "transportMode": "local-v2",
-        }
-        group_commands.submit(self.repo, cmd_launch)
-        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-launch-1")
-
         # Worker worktree
         wt = self.tmp / "wt-task-1"
         self._git(self.repo, "worktree", "add", "-q", "-b", "feat/task-1", str(wt), "main")
@@ -238,6 +229,25 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
         }
         brief_file = self.tmp / "brief1.json"
         brief_file.write_text(json.dumps(brief), encoding="utf-8")
+
+        # Submit task.launch command bound to frozen brief payload (C4)
+        cmd_launch = {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-launch-1", "op": "task.launch", "authSource": "user-confirmed",
+            "evidenceRef": "chat:confirm-1", "taskId": "task-1", "transportMode": "local-v2",
+        }
+        group_commands.submit(self.repo, cmd_launch, payload=brief)
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-launch-1")
+
+        # Tampered brief (different goal) MUST be rejected by fence (C4)
+        tampered_file = self.tmp / "brief1-tampered.json"
+        tampered_file.write_text(json.dumps({**brief, "goal": "TAMPERED"}), encoding="utf-8")
+        p_tamp = self._flow(self.repo, "prepare", "--coordinator", scope, "--task", "task-1",
+                            "--project", "proj-1", "--stage", "1", "--tier", "standard",
+                            "--launch", str(tampered_file), "--batch", "batch-1",
+                            "--group", gid, "--dispatcher-thread", "D1", "--epoch", "1",
+                            "--command-id", "cmd-launch-1", ok=False)
+        self.assertNotEqual(p_tamp.returncode, 0)
 
         # Trying to launch WITHOUT --group on a branch with an active group MUST fail closed (I-10)
         p_fail = self._flow(self.repo, "prepare", "--coordinator", scope, "--task", "task-1",
@@ -400,12 +410,6 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
     def test_i9_d6_grouped_standard_sidecar_multiround_and_four_consumers(self):
         boot, _ = self._setup_group(target="main", lead="W1", dispatcher="D1")
         gid, scope = boot["groupId"], boot["groupScopeId"]
-        group_commands.submit(self.repo, {
-            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
-            "commandId": "c-std", "op": "task.launch", "authSource": "user-confirmed",
-            "evidenceRef": "ok", "taskId": "t-std", "transportMode": "local-v2",
-        })
-        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="c-std")
         wt = self.tmp / "wt-std"
         self._git(self.repo, "worktree", "add", "-q", "-b", "feat/std", str(wt), "main")
         b_host = self._panel_batch(scope, "t-std", "b-std-host", "HOST", group=gid)
@@ -424,6 +428,12 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
                 "coordinatorThreadId": "D1", "completionEvidence": ["unit test"],
             },
         }
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "c-std", "op": "task.launch", "authSource": "user-confirmed",
+            "evidenceRef": "ok", "taskId": "t-std", "transportMode": "local-v2",
+        }, payload=brief)
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="c-std")
         brief_f = self.tmp / "std-brief.json"
         brief_f.write_text(json.dumps(brief), encoding="utf-8")
         p1 = self._flow(self.repo, "prepare", "--coordinator", scope, "--task", "t-std",
@@ -611,7 +621,7 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
         group_commands.submit(self.repo, {
             "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
             "commandId": "cmd-clean-1", "op": "task.settle", "authSource": "user-confirmed",
-            "evidenceRef": "u", "taskId": "t-clean",
+            "evidenceRef": "u", "taskId": "t-clean", "workerThreadId": "w-clean",
         })
         group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-clean-1")
         frozen = group_commands.freeze_cleanup_intent(
@@ -775,7 +785,7 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
                 "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
                 "commandId": cid, "op": "pr.merge", "authSource": "autonomous-policy",
                 "evidenceRef": "auto:AD-001", "taskId": "t-pr", "expectedHeadSha": self.base_sha,
-                "autonomousSessionId": sid, "decisionAuditId": "AD-001",
+                "autonomousSessionId": sid, "decisionAuditId": "AD-001", "prNumber": 42,
             })
             group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id=cid)
 
@@ -799,7 +809,7 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
             "prState": "open", "isDraft": False, "hasMergeConflicts": False,
             "targetBranchAllowed": True, "headSha": self.base_sha,
             "codexReviewClean": True, "unresolvedThreads": 0,
-            "blockingCommentsCount": 0, "ciAllRequiredPassed": True,
+            "blockingCommentsCount": 0, "ciAllRequiredPassed": True, "prNumber": 42,
         }
         for mutation, expected_reason in (
             ({"ciAllRequiredPassed": False}, "required_ci_not_passed"),
@@ -959,11 +969,11 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
         self.assertIn(f"group wake --group {gid}", rcpt_txt)
         self.assertIn("freshContext=wake.freshContext", rcpt_txt)
 
-        # C8: Same-run duplicate correlationMarker counts as 1 unique run; mismatched worktreePath rejected
+        # C8: Same-run duplicate correlationMarker counts as 1 unique run; mismatched worktreePath & wrong runId rejected
         group_commands.submit(self.repo, {
             "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
             "commandId": "cmd-cl-c8", "op": "task.settle", "authSource": "user-confirmed",
-            "evidenceRef": "u", "taskId": "t-c8",
+            "evidenceRef": "u", "taskId": "t-c8", "workerThreadId": "w-c8",
         })
         group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-cl-c8")
         fr8 = group_commands.freeze_cleanup_intent(
@@ -986,6 +996,79 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
                 receipt_data={"worktreePath": "/tmp/OTHER-WT", "gitStatusClean": True,
                               "removedWorktrees": [], "deletedBranches": [], "diskFreeSummary": "ok"},
             )
+        # C8: Wrong cleanupRunId or mismatched dispatcher intent MUST fail BEFORE writing sidecar
+        with self.assertRaisesRegex(ValueError, "cleanupRunId"):
+            group_commands.write_cleanup_receipt(
+                self.repo, group_id=gid, command_id="cmd-cl-c8", worker_thread="w-c8",
+                receipt_data={"worktreePath": "/tmp/wt-c8", "cleanupRunId": "wrong-run", "gitStatusClean": True,
+                              "removedWorktrees": [], "deletedBranches": [], "diskFreeSummary": "ok"},
+            )
+        with self.assertRaisesRegex(ValueError, "cleanupIntent"):
+            group_commands.write_cleanup_receipt(
+                self.repo, group_id=gid, command_id="cmd-cl-c8", worker_thread="wrong-worker",
+                from_dispatcher=True, dispatcher_thread="D1", epoch=1,
+                receipt_data={"worktreePath": "/tmp/wt-c8", "gitStatusClean": True,
+                              "removedWorktrees": [], "deletedBranches": [], "diskFreeSummary": "ok"},
+            )
+        # C7: Premature --confirm-organized before organizePending MUST fail closed!
+        group_commands.write_cleanup_receipt(
+            self.repo, group_id=gid, command_id="cmd-cl-c8", worker_thread="w-c8",
+            receipt_data={"worktreePath": "/tmp/wt-c8", "cleanupRunId": "same-run-1", "gitStatusClean": True,
+                          "removedWorktrees": [], "deletedBranches": [], "diskFreeSummary": "ok"},
+        )
+        with self.assertRaisesRegex(ValueError, "organizePending"):
+            group_commands.settle_cleanup(
+                self.repo, group_id=gid, command_id="cmd-cl-c8", task_id="t-c8",
+                dispatcher_thread="D1", epoch=1, run_id="same-run-1", run_status="completed",
+                run_idle=True, confirm_organized=True,
+            )
+
+        # C4: SHA-only pr.merge (missing prNumber & prUrl) MUST hold!
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-pr-noid", "op": "pr.merge", "authSource": "user-confirmed",
+            "evidenceRef": "u", "taskId": "t-pr", "expectedHeadSha": self.base_sha,
+        })
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-pr-noid")
+        v_noid = group_commands.verify_merge_gate(
+            self.repo, group_id=gid, command_id="cmd-pr-noid", dispatcher_thread="D1", epoch=1, pr_observation=obs77
+        )
+        self.assertFalse(v_noid["allowed"])
+        self.assertIn("missing_pr_identity_on_command", v_noid["reasons"])
+
+        # C3 + C15: Already-permitted command survives Dispatcher rotation D1 -> D2, executes verify-merge,
+        # and reconciled_merged counts ONCE toward completedOpsSinceRefresh!
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-rot-perm", "op": "pr.merge", "authSource": "autonomous-policy",
+            "evidenceRef": "auto:AD-003", "taskId": "t-pr", "expectedHeadSha": self.base_sha,
+            "autonomousSessionId": sid2, "decisionAuditId": "AD-003", "prNumber": 77,
+        })
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-rot-perm")
+        self.assertTrue(group_commands.permit(
+            self.repo, group_id=gid, command_id="cmd-rot-perm", dispatcher_thread="D1", epoch=1, session_id=sid2
+        )["permitted"])
+        # Rotate D1 -> D2; D2 re-claims and executes verify-merge cleanly!
+        groups.bind_dispatcher(self.repo, group_id=gid, dispatcher_thread="D2",
+                               rotate=True, old_dispatcher_dead_evidence="D1 crashed after permit")
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D2", epoch=2, command_id="cmd-rot-perm")
+        v_rot = group_commands.verify_merge_gate(
+            self.repo, group_id=gid, command_id="cmd-rot-perm", dispatcher_thread="D2", epoch=2, pr_observation=obs77
+        )
+        self.assertTrue(v_rot["allowed"])
+        self.assertEqual(v_rot["action"], "merge")
+        # Lost-reply reconcile counts ONCE toward completedOpsSinceRefresh, and follow-up complete() is idempotent (C15)
+        v_rec = group_commands.verify_merge_gate(
+            self.repo, group_id=gid, command_id="cmd-rot-perm", dispatcher_thread="D2", epoch=2,
+            pr_observation={**obs77, "prState": "merged", "mergedHeadSha": self.base_sha},
+        )
+        self.assertEqual(v_rec["action"], "reconciled_merged")
+        self.assertEqual(v_rec["completedOpsSinceRefresh"], 1)
+        c_rec = group_commands.complete(
+            self.repo, group_id=gid, command_id="cmd-rot-perm", dispatcher_thread="D2", epoch=2, result_ref="pr:77"
+        )
+        self.assertTrue(c_rec["idempotent"])
+        self.assertEqual(c_rec["completedOpsSinceRefresh"], 1)
 
         # C12: local-direct-legacy persists worker/run/worktree binding & appears in excludedWorkerThreadIds
         group_commands.submit(self.repo, {
@@ -994,7 +1077,7 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
             "evidenceRef": "u", "taskId": "t-ld", "transportMode": "local-direct-legacy",
         })
         group_commands.set_remote_task_state(
-            self.repo, group_id=gid, task_id="t-ld", dispatcher_thread="D1", epoch=1,
+            self.repo, group_id=gid, task_id="t-ld", dispatcher_thread="D2", epoch=2,
             environment_id="local", remote_thread_id="w-direct-1", active_remote_run_id="run-ld-1",
             worktree_path="/tmp/wt-ld", launch_client_request_id="crid-ld-1",
         )
@@ -1002,12 +1085,27 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
         self.assertEqual(bd_ld["tasks"]["t-ld"]["workerThreadId"], "w-direct-1")
         self.assertIn("w-direct-1", bd_ld["excludedWorkerThreadIds"])
 
-        # C19: group close refuses with open tasks unless --force --reason, then frees lead for another branch
+        # C19: group close refuses with open tasks unless --force --reason, blocks old Dispatcher on all live gates,
+        # frees lead for another branch, AND re-bootstrapping same branch preserves historical exclusions!
         with self.assertRaisesRegex(ValueError, "open commands"):
             groups.close_group(self.repo, group_id=gid, lead_thread="W2")
         closed = groups.close_group(self.repo, group_id=gid, lead_thread="W2", force=True, reason="retiring branch")
         self.assertTrue(closed["closed"])
         self.assertEqual(closed["status"], "closed")
+        # Closed group rejects wake, claim, and verify-merge from old Dispatcher D2!
+        with self.assertRaisesRegex(ValueError, "closed"):
+            groups.wake(self.repo, group_id=gid, task_id="t-ld", request_id="r1")
+        with self.assertRaisesRegex(ValueError, "closed"):
+            group_commands.verify_merge_gate(
+                self.repo, group_id=gid, command_id="cmd-pr-num", dispatcher_thread="D2", epoch=2, pr_observation=obs77
+            )
+        # Re-bootstrap main with a new lead W3 -> retains retired Dispatchers (D1, D2) & historical workers (w-direct-1)!
+        reboot = groups.bootstrap(self.repo, target_ref="main", lead_thread="W3", project="proj-1")
+        self.assertEqual(reboot["action"], "created")
+        bd_re = groups.board(self.repo, group_id=reboot["groupId"])["group"]
+        self.assertIn("D1", bd_re["retiredDispatchers"])
+        self.assertIn("D2", bd_re["retiredDispatchers"])
+        self.assertIn("w-direct-1", bd_re["excludedWorkerThreadIds"])
         # Lead W2 can now bootstrap a brand new group on release/next!
         self._git(self.repo, "branch", "release/next")
         b_next = groups.bootstrap(self.repo, target_ref="release/next", lead_thread="W2", project="proj-1")

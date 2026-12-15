@@ -4,6 +4,7 @@ from uuid import uuid4
 from .contracts import digest, require, validate
 from .group_receipts import (
     bind_cleanup_run,
+    check_flow_write_fence,
     freeze_cleanup_intent,
     load_standard_evidence,
     read_result_sidecar,
@@ -18,7 +19,8 @@ from .group_store import (
     VALID_TRANSPORT_MODES, autonomous_group_paths, autonomous_project_key,
     command_file_path, file_lock, find_group, group_transaction,
     is_pending_outbox, load_frozen_command, normalize_target_ref, now_iso,
-    publish_immutable_json, read_private_json, rebind_lead_outbox, refresh_threshold,
+    publish_immutable_json, read_private_json, rebind_lead_outbox,
+    refresh_threshold, require_active_dispatcher,
 )
 
 __all__ = [
@@ -135,13 +137,54 @@ def submit(repo, command, *, payload=None):
         return {"submitted": True, "idempotent": False, "command": entry, "outbox": outbox_item}
 
 
+def _finalize_command_completion(group, cmd, *, status="completed", result_ref=None, error=None):
+    """Shared first-completion transition & idempotent terminal handling for complete() and verify-merge (C15)."""
+    prev_status = cmd.get("status")
+    if prev_status in ("completed", "rejected"):
+        require(status == prev_status,
+                f"cannot overwrite terminal command status {prev_status} with {status}")
+        if result_ref is not None and cmd.get("resultRef") is None:
+            cmd["resultRef"] = result_ref
+        return True, None
+    cmd.update(status=status, completedAt=now_iso())
+    if result_ref is not None:
+        cmd["resultRef"] = result_ref
+    if error is not None:
+        cmd["error"] = error
+    if cmd["op"] == "task.resolve" and status == "completed" and cmd.get("decisionId"):
+        dec = (group.get("decisions") or {}).get(cmd["decisionId"])
+        if dec is not None:
+            dec.update(status="resolved", resolvedByCommandId=cmd["commandId"], resolvedAt=now_iso())
+    refresh_item = None
+    if status == "completed" and not cmd.get("completionCounted") and cmd["op"] != "dispatcher.refresh":
+        cmd["completionCounted"] = True
+        group["completedOpsSinceRefresh"] = int(group.get("completedOpsSinceRefresh", 0)) + 1
+        if group["completedOpsSinceRefresh"] >= refresh_threshold(group):
+            refresh_item = _enqueue_refresh_outbox(group, reason="threshold")
+    return False, refresh_item
+
+
+def _transfer_claim_and_permit(cmd, dispatcher_thread, epoch):
+    """Claim queued or take over open/already-permitted commands onto the newly active epoch (C3)."""
+    if cmd["status"] == "queued":
+        cmd.update(status="claimed", claimedEpoch=epoch, claimedBy=dispatcher_thread, claimedAt=now_iso())
+        return
+    if cmd["status"] in ("claimed", "permit_committed", "held") and (cmd.get("claimedEpoch") or 0) <= epoch:
+        cmd["claimedEpoch"] = epoch
+        cmd["claimedBy"] = dispatcher_thread
+        # Only transfer permitEpoch when an irreversible permit was ALREADY committed (never mint new permit!).
+        if cmd.get("permitCommittedAt") and (cmd.get("permitEpoch") or 0) <= epoch:
+            cmd["permitEpoch"] = epoch
+        return
+    raise ValueError(f"command {cmd.get('commandId')} cannot be claimed in status {cmd['status']}")
+
+
 def claim(repo, *, group_id, dispatcher_thread, epoch, command_id=None, claim_refresh_seq=None):
-    """Disk-first Dispatcher claim & refresh-claim before scanning receipts (I-11, I-17)."""
+    """Disk-first Dispatcher claim & refresh-claim before scanning receipts (I-11, I-17, C3/C19)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
     with group_transaction(repo, existing["targetRef"], write=True) as group:
-        require(group.get("activeDispatcherThreadId") == dispatcher_thread and group["epoch"] == epoch,
-                "stale or unauthorized dispatcher epoch")
+        require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
         claimed_refresh = None
         if claim_refresh_seq is not None:
             matched = [
@@ -162,22 +205,19 @@ def claim(repo, *, group_id, dispatcher_thread, epoch, command_id=None, claim_re
         if command_id is not None:
             cmd = commands.get(command_id)
             require(cmd is not None, "unknown commandId")
-            if cmd["status"] == "queued":
-                cmd.update(status="claimed", claimedEpoch=epoch, claimedBy=dispatcher_thread, claimedAt=now_iso())
-            elif cmd["status"] in ("claimed", "permit_committed") and cmd.get("claimedEpoch", 0) <= epoch:
-                cmd["claimedEpoch"] = epoch
-                cmd["claimedBy"] = dispatcher_thread
-            else:
-                raise ValueError(f"command {command_id} cannot be claimed in status {cmd['status']}")
+            _transfer_claim_and_permit(cmd, dispatcher_thread, epoch)
             claimed.append(cmd)
         else:
             for cid in sorted(commands.keys(), key=lambda k: commands[k].get("createdAt", "")):
                 cmd = commands[cid]
                 if cmd["status"] == "queued":
-                    cmd.update(status="claimed", claimedEpoch=epoch, claimedBy=dispatcher_thread, claimedAt=now_iso())
+                    _transfer_claim_and_permit(cmd, dispatcher_thread, epoch)
+                    claimed.append(cmd)
+                elif cmd["status"] in ("claimed", "permit_committed", "held") and (cmd.get("claimedEpoch") or 0) < epoch:
+                    _transfer_claim_and_permit(cmd, dispatcher_thread, epoch)
                     claimed.append(cmd)
         open_cmds = [c for c in commands.values()
-                     if c["status"] in ("claimed", "permit_committed", "dispatched", "reconcile_required")]
+                     if c["status"] in ("claimed", "permit_committed", "held", "dispatched", "reconcile_required")]
         return {
             "groupId": group_id, "epoch": epoch, "claimedRefresh": claimed_refresh,
             "claimed": claimed, "openCommands": open_cmds, "tasks": group.get("tasks") or {},
@@ -185,7 +225,7 @@ def claim(repo, *, group_id, dispatcher_thread, epoch, command_id=None, claim_re
 
 
 def permit(repo, *, group_id, command_id, dispatcher_thread, epoch, session_id=None):
-    """Serialize Autonomous execution permit with disable under autonomous_session -> group (I-6, I-8)."""
+    """Serialize Autonomous execution permit with disable under autonomous_session -> group (I-6, I-8, C3/C19)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
     target_ref = existing["targetRef"]
@@ -194,18 +234,22 @@ def permit(repo, *, group_id, command_id, dispatcher_thread, epoch, session_id=N
         sess_lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with file_lock(sess_lock, "autonomous_session", write=True):
         with group_transaction(repo, target_ref, write=True) as group:
-            require(group.get("activeDispatcherThreadId") == dispatcher_thread and group["epoch"] == epoch,
-                    "stale or unauthorized dispatcher epoch")
+            require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
             cmd = (group.get("commands") or {}).get(command_id)
             require(cmd is not None, "unknown commandId")
             require(cmd["authSource"] == "autonomous-policy", "permit applies only to autonomous commands")
-            # Bind strictly to the frozen command's autonomousSessionId; never borrow a later session (C3).
             frozen = load_frozen_command(repo, group_id, command_id)
             cmd_session = (frozen.get("command") or {}).get("autonomousSessionId") if frozen else cmd.get("autonomousSessionId")
             require(cmd_session, "missing autonomousSessionId on command")
             if session_id is not None:
                 require(session_id == cmd_session, "explicit --session does not match command autonomousSessionId")
             want_session = cmd_session
+            # Already-committed permit replays cleanly and binds permitEpoch to the active epoch after rotation (C3).
+            if cmd.get("permitCommittedAt") and cmd.get("permitSessionId") == want_session and cmd["status"] in ("permit_committed", "held"):
+                require(cmd.get("claimedEpoch") == epoch, "re-claim command in current epoch before permit recovery")
+                cmd["permitEpoch"] = epoch
+                return {"permitted": True, "idempotent": True, "status": cmd["status"],
+                        "commandId": command_id, "sessionId": want_session, "permitEpoch": epoch}
             active, reason = False, "autonomous_session_missing"
             if sess_file.exists() and not sess_file.is_symlink():
                 try:
@@ -217,9 +261,6 @@ def permit(repo, *, group_id, command_id, dispatcher_thread, epoch, session_id=N
                         reason = "autonomous_disabled_or_mismatch"
                 except ValueError:
                     reason = "autonomous_state_corrupt"
-            if cmd["status"] == "permit_committed" and cmd.get("permitSessionId") == want_session:
-                return {"permitted": True, "idempotent": True, "status": "permit_committed",
-                        "commandId": command_id, "sessionId": want_session}
             if not active:
                 if cmd["status"] in ("queued", "claimed"):
                     cmd.update(status="rejected", rejectedReason=reason, rejectedAt=now_iso())
@@ -230,19 +271,16 @@ def permit(repo, *, group_id, command_id, dispatcher_thread, epoch, session_id=N
             cmd.update(status="permit_committed", permitCommittedAt=now_iso(),
                        permitEpoch=epoch, permitSessionId=want_session)
             return {"permitted": True, "idempotent": False, "status": "permit_committed",
-                    "commandId": command_id, "sessionId": want_session, "ACTIVE": 1}
+                    "commandId": command_id, "sessionId": want_session, "permitEpoch": epoch, "ACTIVE": 1}
 
 
 def verify_merge_gate(repo, *, group_id, command_id, pr_observation,
                       dispatcher_thread=None, epoch=None):
-    """Just-in-time live PR/CI/Codex/PR-identity verification fenced by active Dispatcher epoch (I-16, C3/C4)."""
+    """Just-in-time live PR/CI/Codex/PR-identity verification fenced by active Dispatcher epoch (I-16, C3/C4/C15/C19)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
     with group_transaction(repo, existing["targetRef"], write=True) as group:
-        require(dispatcher_thread and epoch is not None
-                and group.get("activeDispatcherThreadId") == dispatcher_thread
-                and group["epoch"] == epoch,
-                "stale or unauthorized dispatcher epoch for verify-merge")
+        require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
         cmd = (group.get("commands") or {}).get(command_id)
         require(cmd is not None and cmd["op"] == "pr.merge", "unknown pr.merge command")
         expected_head = cmd["expectedHeadSha"]
@@ -258,13 +296,16 @@ def verify_merge_gate(repo, *, group_id, command_id, pr_observation,
             return {"allowed": False, "action": "hold",
                     "reasons": ["autonomous_permit_not_committed"],
                     "expectedHeadSha": expected_head, "decisionAuditId": cmd.get("decisionAuditId")}
-        # Verify PR identity against frozen command/payload when recorded (C4).
+        # Require explicit PR identity (prNumber or prUrl) bound to the frozen command/payload (C4).
         frozen = load_frozen_command(repo, group_id, command_id)
         fcmd = (frozen.get("command") or {}) if frozen else {}
         fpay = (frozen.get("payload") or {}) if frozen else {}
         want_pr_num = fcmd.get("prNumber") if fcmd.get("prNumber") is not None else (fpay.get("prNumber") if isinstance(fpay, dict) else None)
         want_pr_url = fcmd.get("prUrl") or (fpay.get("prUrl") if isinstance(fpay, dict) else None)
         want_repo = fpay.get("repository") if isinstance(fpay, dict) else None
+        if want_pr_num is None and not want_pr_url:
+            return {"allowed": False, "action": "hold", "reasons": ["missing_pr_identity_on_command"],
+                    "expectedHeadSha": expected_head, "decisionAuditId": cmd.get("decisionAuditId")}
         if want_pr_num is not None and pr_observation.get("prNumber") != want_pr_num:
             return {"allowed": False, "action": "hold", "reasons": ["pr_number_mismatch"],
                     "expectedHeadSha": expected_head, "decisionAuditId": cmd.get("decisionAuditId")}
@@ -275,9 +316,12 @@ def verify_merge_gate(repo, *, group_id, command_id, pr_observation,
             return {"allowed": False, "action": "hold", "reasons": ["pr_repository_mismatch"],
                     "expectedHeadSha": expected_head, "decisionAuditId": cmd.get("decisionAuditId")}
         if pr_observation.get("prState") == "merged" and pr_observation.get("mergedHeadSha") == expected_head:
-            cmd.update(status="completed", reconciledMergedAt=now_iso())
+            cmd["reconciledMergedAt"] = now_iso()
+            _idem, refresh_item = _finalize_command_completion(group, cmd, status="completed")
             return {"allowed": False, "action": "reconciled_merged",
-                    "expectedHeadSha": expected_head, "commandId": command_id}
+                    "expectedHeadSha": expected_head, "commandId": command_id,
+                    "completedOpsSinceRefresh": group.get("completedOpsSinceRefresh", 0),
+                    "refreshOutbox": refresh_item}
         checks = (
             (pr_observation.get("prState") != "open", f"prState={pr_observation.get('prState')}"),
             (pr_observation.get("isDraft") is not False, "pr_is_draft"),
@@ -304,35 +348,14 @@ def complete(repo, *, group_id, command_id, dispatcher_thread, epoch,
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
     with group_transaction(repo, existing["targetRef"], write=True) as group:
-        require(group.get("activeDispatcherThreadId") == dispatcher_thread and group["epoch"] == epoch,
-                "stale or unauthorized dispatcher epoch")
+        require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
         cmd = (group.get("commands") or {}).get(command_id)
         require(cmd is not None, "unknown commandId")
-        prev_status = cmd.get("status")
-        if prev_status in ("completed", "rejected"):
-            require(status == prev_status,
-                    f"cannot overwrite terminal command status {prev_status} with {status}")
-            return {
-                "command": cmd, "idempotent": True,
-                "completedOpsSinceRefresh": group.get("completedOpsSinceRefresh", 0),
-                "refreshOutbox": None,
-            }
-        cmd.update(status=status, completedAt=now_iso())
-        if result_ref is not None:
-            cmd["resultRef"] = result_ref
-        if error is not None:
-            cmd["error"] = error
-        if cmd["op"] == "task.resolve" and status == "completed" and cmd.get("decisionId"):
-            dec = (group.get("decisions") or {}).get(cmd["decisionId"])
-            if dec is not None:
-                dec.update(status="resolved", resolvedByCommandId=command_id, resolvedAt=now_iso())
-        refresh_item = None
-        if status == "completed" and cmd["op"] != "dispatcher.refresh":
-            group["completedOpsSinceRefresh"] = int(group.get("completedOpsSinceRefresh", 0)) + 1
-            if group["completedOpsSinceRefresh"] >= refresh_threshold(group):
-                refresh_item = _enqueue_refresh_outbox(group, reason="threshold")
+        idem, refresh_item = _finalize_command_completion(
+            group, cmd, status=status, result_ref=result_ref, error=error,
+        )
         return {
-            "command": cmd, "idempotent": False,
+            "command": cmd, "idempotent": idem,
             "completedOpsSinceRefresh": group.get("completedOpsSinceRefresh", 0),
             "refreshOutbox": refresh_item,
         }
@@ -343,9 +366,7 @@ def notify(repo, notification, *, dispatcher_thread):
     existing = find_group(repo, group_id=notification["groupId"], strict=True)
     require(existing is not None, "unknown project group")
     with group_transaction(repo, existing["targetRef"], write=True) as group:
-        require(group.get("activeDispatcherThreadId") == dispatcher_thread
-                and group["epoch"] == notification["epoch"],
-                "stale or unauthorized dispatcher epoch")
+        require_active_dispatcher(group, notification["groupId"], dispatcher_thread, notification["epoch"])
         nid = notification["notificationId"]
         notes = group.setdefault("notifications", {})
         if nid in notes:
@@ -392,6 +413,7 @@ def pending_deliveries(repo, *, group_id, ack_outbox_id=None, rebind_for_current
             require(len(matched) == 1, "unknown outboxId")
             matched[0].update(acked=True, ackedAt=now_iso())
         if rebind_for_current:
+            require(group.get("status", "active") == "active", "project group is closed")
             rebind_lead_outbox(group)
             for o in list(outbox):
                 if o.get("acked"):
@@ -417,82 +439,3 @@ def pending_deliveries(repo, *, group_id, ack_outbox_id=None, rebind_for_current
                         })
         pending = [o for o in outbox if is_pending_outbox(o)]
         return {"groupId": group_id, "epoch": group["epoch"], "pending": pending}
-
-
-def check_flow_write_fence(group, record, *, op, dispatcher_thread, epoch,
-                           command_id=None, stage=None, launch=None, retry=None,
-                           approve=False, resolution=None, request_id=None,
-                           worker_thread=None, run_id=None, task_id=None,
-                           launch_meta=None, event=None, channel=None):
-    """Pure disk dual-track write fence for grouped t3-flow-v1 v2 writes (I-10, C3/C4/C15)."""
-    require(group is not None, "missing authoritative project group")
-    require(group.get("activeDispatcherThreadId") == dispatcher_thread and group["epoch"] == epoch,
-            "writer is not the active Dispatcher for current epoch")
-    commands = group.get("commands") or {}
-
-    def _require_claimed_command(allowed_ops, expected_task=None):
-        require(command_id and command_id in commands,
-                f"command-driven {op} requires an active claimed --command-id")
-        cmd = commands[command_id]
-        require(cmd.get("claimedEpoch") == epoch and cmd.get("op") in allowed_ops,
-                "command is not claimed for this epoch and op")
-        if cmd.get("authSource") == "autonomous-policy":
-            require(cmd.get("status") == "permit_committed" and cmd.get("permitEpoch") == epoch,
-                    "autonomous command requires committed permit in current epoch")
-        else:
-            require(cmd.get("status") in ("claimed", "permit_committed"),
-                    "command must be claimed before execution")
-        if expected_task is not None:
-            require(cmd.get("taskId") == expected_task, "command taskId mismatch")
-        return cmd
-
-    if op == "prepare":
-        require(group.get("status", "active") == "active", "project group is closed")
-        if launch is not None and not retry:
-            cmd = _require_claimed_command(("task.launch",), expected_task=task_id)
-            require(cmd.get("transportMode") == "local-v2",
-                    "local-v2 flow prepare requires a task.launch command with transportMode=local-v2")
-            if isinstance(launch_meta, dict) and launch_meta.get("targetBranch"):
-                require(normalize_target_ref(launch_meta["targetBranch"]) == group["targetRef"],
-                        "launch targetBranch does not match project group targetRef")
-            return "command-track"
-        if approve:
-            cmd = _require_claimed_command(("plan.approve",), expected_task=record.get("task"))
-            require(cmd.get("expectedHeadSha") == record.get("receivedHead"),
-                    "plan.approve expectedHeadSha does not match paused receivedHead")
-            return "command-track"
-        if resolution is not None:
-            cmd = _require_claimed_command(("task.resolve", "task.steer"), expected_task=record.get("task"))
-            if cmd["op"] == "task.resolve" and cmd.get("decisionId"):
-                dec = (group.get("decisions") or {}).get(cmd["decisionId"])
-                if dec and dec.get("taskId"):
-                    require(dec["taskId"] == record.get("task"), "resolved decision belongs to another task")
-            return "command-track"
-        if retry:
-            require(record and not record.get("run"), "retry fence requires an unbound in-flight record")
-            return "event-track"
-        if command_id:
-            cmd = _require_claimed_command(("stage.advance",), expected_task=record.get("task"))
-            require(cmd.get("stage") == stage, "stage.advance stage mismatch")
-            return "command-track"
-        require(record and record.get("authorized") is True
-                and record.get("event") == "stage.completed" and stage in (2, 3),
-                "silent stage prepare requires authorized stage.completed record")
-        return "event-track"
-    if op == "bind":
-        require(record and record.get("command") and record["command"]["request"] == request_id,
-                "bind requires matching in-flight request")
-        if record.get("run"):
-            require(record["run"] == run_id and record.get("thread") == worker_thread,
-                    "conflicting run binding on already-bound request")
-        return "event-track"
-    if op == "consume":
-        if record and record.get("run") == run_id and record.get("thread") == worker_thread:
-            return "event-track"
-        # Allow idempotent replay of an already-recorded historical receipt (C15).
-        if record and record.get("thread") == worker_thread and event is not None and channel is not None:
-            token = digest([run_id, channel, event])
-            if any(h.get("run") == run_id and h.get("receipt") == token for h in (record.get("history") or [])):
-                return "event-track"
-        raise ValueError("consume requires an existing matching bound run")
-    raise ValueError(f"unsupported fenced op: {op}")
