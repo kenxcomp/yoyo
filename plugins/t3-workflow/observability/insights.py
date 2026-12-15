@@ -6,6 +6,7 @@ from statistics import median
 import time
 
 from .comparisons import ComparisonReport
+from .contribution import OWNER
 from .quality_report import QualityReport
 from .report import summarize
 from .store import check_directory, digest, read_existing
@@ -50,6 +51,8 @@ def folders(project, health):
 
 def cohorts(project, since, now, health):
     for folder in folders(project, health):
+        if folder.parent.name == digest(OWNER):
+            continue
         try:
             rows, status = read_existing(folder)
         except OSError:
@@ -57,6 +60,7 @@ def cohorts(project, since, now, health):
             continue
         health.update(status)
         rows = [r for r in rows if r["timestamp_ms"] <= now]
+        rows = [r for r in rows if r["kind"] != "contribution"]
         if not rows:
             continue
         # Keep a complete task together, particularly cumulative usage snapshots.

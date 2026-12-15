@@ -105,6 +105,8 @@
 
 采集默认关闭。任务开始前，在模型面板的全局范围开启本机统计，或在统筹线程和执行线程运行 `t3-flow.py` 的环境里都设置 `T3_WORKFLOW_METRICS=1`。交接记录保存在本机，直接执行的任务可能不留记录，以前的任务也无法补采。诊断没有最低样本量要求。要查看实际 token 用量，需[导入服务商的用量记录](plugins/t3-workflow/references/observability.md#optional-local-collection)。
 
+用 [`/t3-insights contributions --repo /path/to/project --days 14`](plugins/t3-workflow/references/contributions.md) 查看 Tri-Plan 主方案胜出与局部采纳、CR 共同和独有发现、事后确认的 P0/P1 漏检。三个插件一起安装后，独立运行和绑定工作流都沿用原有统计开关。实际用量、最终采用和事后漏检需要核实后补录，报告不会自动换模型。
+
 用同一个本机账号运行 `/t3-insights project --repo /path/to/project --days 30`，查看近 30 天的报告。把 `project` 换成 `optimize` 可排查重试和失败，换成 `models` 可按模型查看已导入的用量。换成 `quality` 可查看独有发现、返工、反馈和影子评估。在 Yoyo 新开线程时，`--repo` 指向实际执行任务的项目。一次交付即可核对采集，5–10 个同类任务可开始找规律，比较策略时建议每组先积累 20–30 个样本。[样本建议](plugins/t3-workflow/references/insights.md)不代表统计保证。只有需要汇总所有项目时，才使用 `/t3-insights overview`。
 
 ## 旧版插件

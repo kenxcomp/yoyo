@@ -19,6 +19,7 @@
 #   round-summary [ROUND_DIR]
 #   cancel-round ROUND_DIR --owner T [--reason R]
 #   finish ROUND_DIR [--merged MERGED_JSON] [--dismissed-findings FILE] [--partial-approved REASON] [--ignore-project-config]
+#   contribution-id ROUND_DIR
 #   ack-rules FP [--base REF] [--autonomous-session SESSION_ID] [--ignore-project-config] [NOTE...]
 #   downgrade-p1 P1_APPEAL_FP (--all | --classes C1,C2) [--base REF] [--autonomous-session SESSION_ID] [--ignore-project-config] --reason TEXT
 #   accept-risk RISK_FP (--all | --classes C1,C2) [--base REF] [--ignore-project-config] [--scope-boundary TEXT] [--autonomous-session SESSION_ID] --reason TEXT
@@ -50,6 +51,48 @@ PARSER="$HERE/parse-review.pl"
 . "$HERE/cr-tx.sh"
 
 die() { printf 't3-cr-state: %s\n' "$*" >&2; exit 2; }
+
+# Persist eligibility with replayable transitions. Enabling metrics later
+# must never backfill an opted-out result. The collector rechecks live consent.
+cr_receipt_scope() {
+  case "${T3_WORKFLOW_METRICS-}" in
+    1) ;;
+    '')
+      [ -f "${HOME:-}/.config/t3-workflow/strategy.json" ] || return 0
+      [ -f "$HERE/../../t3-workflow/policy/preferences.py" ] || return 0
+      python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); from policy.preferences import metrics_enabled; sys.exit(not metrics_enabled())' \
+        "$HERE/../../t3-workflow" </dev/null 9>&- 2>/dev/null || return 0 ;;
+    *) return 0 ;;
+  esac
+  if [ -n "${T3_MODEL_WORKFLOW:-}" ]; then printf 'bound'; else printf 'standalone'; fi
+}
+
+# Timing is optional. A minimal Perl installation must still seal the round.
+cr_receipt_time_ms() {
+  perl -MTime::HiRes -e 'print int(Time::HiRes::time() * 1000)' 2>/dev/null \
+    || printf 't3-cr-state: review timing unavailable (gate unchanged)\n' >&2
+}
+
+# The observer sees only committed state. It never determines a gate, and
+# a standalone install has no Python or workflow collector requirement.
+observe_cr() {
+  case "${T3_WORKFLOW_METRICS-}" in
+    1) ;;
+    '') [ -f "${HOME:-}/.config/t3-workflow/strategy.json" ] || return 0 ;;
+    *) return 0 ;;
+  esac
+  [ -f "$HERE/../../t3-workflow/scripts/t3-contribution.py" ] && [ -f "$HERE/t3-cr-observe.py" ] && command -v python3 >/dev/null || return 0
+  python3 -I -B "$HERE/t3-cr-observe.py" "$ROOT" "$STATE_DIR" "$@" </dev/null 9>&- 2>/dev/null \
+    || printf 't3-cr-state: review metrics unavailable for %s (gate unchanged)\n' "$1" >&2
+  return 0
+}
+
+cmd_contribution_id() {
+  [ "$#" -eq 1 ] || die "contribution-id: ROUND_DIR required"
+  resolve_paths
+  d=$(validate_round_dir "$1") || exit 2
+  python3 -I -B "$HERE/t3-cr-observe.py" "$ROOT" "$STATE_DIR" id "$d" || die "cannot read review identity"
+}
 
 self_path() {
   case "$0" in
@@ -188,11 +231,13 @@ ensure_state() {
   mkdir -p "$STATE_DIR/rounds" || die "cannot create $STATE_DIR"
   validate_branch_ownership
   recover_pending_tx
+  inspect_active_round recover
   if [ ! -f "$STATE" ]; then
     tmp="$STATE.tmp.$$"
     {
       printf 'branch=%s\n' "$BRANCH"
       printf 'created_at=%s\n' "$(now_utc)"
+      printf 'review_nonce=%s-%s-%s\n' "$$" "$RANDOM" "$RANDOM"
       printf 'rounds_started=0\nrounds_total=0\nlatest_finished_round=0\nrounds_in_cycle=0\n'
       printf 'dirty_since_step_back=0\nstep_backs_done=0\nnext_class_id=1\nclean_streak=0\n'
     } > "$tmp" && mv "$tmp" "$STATE" || { rm -f "$tmp"; die "cannot initialize $STATE"; }
@@ -1394,9 +1439,8 @@ compute_reopen_breached() {
 validate_risk_pending_state() {
   _vr_head="$1"; _vr_base_sha="${2:-}"
   RISK_VALID_ERR=""
-  _vr_ar=$(sget active_round_dir)
-  if [ -n "$_vr_ar" ] && [ -d "$_vr_ar" ] && [ ! -f "$_vr_ar/finished" ]; then
-    RISK_VALID_ERR="active round in progress ($_vr_ar) — finish or cancel-round first"
+  if [ -n "$ROUND_BLOCKER" ]; then
+    RISK_VALID_ERR="$ROUND_BLOCKER"
     return 1
   fi
   _vr_fp=$(sget risk_pending_fp); _vr_rnd=$(sget risk_pending_round); _vr_cls=$(sget risk_pending_classes)
@@ -1443,9 +1487,8 @@ validate_risk_pending_state() {
 validate_p1_appeal_pending_state() {
   _vp_head="$1"; _vp_base_sha="${2:-}"
   P1_APPEAL_VALID_ERR=""
-  _vp_ar=$(sget active_round_dir)
-  if [ -n "$_vp_ar" ] && [ -d "$_vp_ar" ] && [ ! -f "$_vp_ar/finished" ]; then
-    P1_APPEAL_VALID_ERR="active round in progress ($_vp_ar) — finish or cancel-round first"
+  if [ -n "$ROUND_BLOCKER" ]; then
+    P1_APPEAL_VALID_ERR="$ROUND_BLOCKER"
     return 1
   fi
   _vp_fp=$(sget p1_appeal_pending_fp); _vp_rnd=$(sget p1_appeal_pending_round); _vp_cls=$(sget p1_appeal_pending_classes)
@@ -1497,9 +1540,8 @@ validate_p1_appeal_pending_state() {
 validate_dispute_pending_state() {
   _vd_head="$1"; _vd_base_sha="${2:-}"
   DISPUTE_VALID_ERR=""
-  _vd_ar=$(sget active_round_dir)
-  if [ -n "$_vd_ar" ] && [ -d "$_vd_ar" ] && [ ! -f "$_vd_ar/finished" ]; then
-    DISPUTE_VALID_ERR="active round in progress ($_vd_ar) — finish or cancel-round first"
+  if [ -n "$ROUND_BLOCKER" ]; then
+    DISPUTE_VALID_ERR="$ROUND_BLOCKER"
     return 1
   fi
   _vd_fp=$(sget dispute_pending_fp); _vd_rnd=$(sget dispute_pending_round); _vd_cls=$(sget dispute_pending_classes)
@@ -1606,7 +1648,7 @@ cmd_init() {
     "$(snum rounds_total)" "$(snum rounds_in_cycle)" "$(snum dirty_since_step_back)" "$(snum step_backs_done)"
   printf 'CLEAN_STREAK=%s\nLAST_CLEAN_HEAD=%s\nLAST_CLEAN_MODE=%s\nLAST_REVIEWED_HEAD=%s\nCONVERGED_HEAD=%s\nCONVERGED_BASE_SHA=%s\nCLASSES=%s\n' \
     "$(snum clean_streak)" "$(sget last_clean_head)" "$(sget last_clean_mode)" "$(sget last_reviewed_head)" "$conv_head" "$conv_base" "$(( $(snum next_class_id) - 1 ))"
-  ar=$(sget active_round_dir)
+  ar="$ACTIVE_ROUND"
   if [ -n "$ar" ] && [ -d "$ar" ]; then printf 'ACTIVE_ROUND=%s\n' "$ar"; fi
   return 0
 }
@@ -1658,8 +1700,8 @@ cmd_next() {
   fi
 
   # Priority 1: pending active_round exists
-  ar=$(sget active_round_dir)
-  if [ -n "$ar" ] && [ -d "$ar" ] && [ ! -f "$ar/finished" ]; then
+  ar="$ACTIVE_ROUND"
+  if [ -n "$ar" ]; then
     printf 'PURPOSE=resume\nROUND_DIR=%s\nREASON=active round in progress — resume or cancel before starting another\n' "$ar"
     return 0
   fi
@@ -1817,6 +1859,7 @@ write_prompt() {
             ;;
           *)
             printf -- '- If the ledger already lists classes, also check for cross-cutting issues introduced together by earlier fixes.\n'
+            printf -- '- Independently review the entire diff against the shared acceptance scope. Never divide responsibility by model or consult current peer reports. Report every supported P0/P1 even if others may find it. No finding quotas.\n'
             ;;
         esac
         ;;
@@ -1902,8 +1945,8 @@ cmd_prepare() {
   [ -n "$slots" ] || die "prepare: --slots is required (comma-separated slot ids)"
   [ -n "$owner" ] || die "prepare: --owner <parent-thread-id> is required"
 
-  ar=$(sget active_round_dir)
-  if [ -n "$ar" ] && [ -d "$ar" ] && [ ! -f "$ar/finished" ]; then
+  ar="$ACTIVE_ROUND"
+  if [ -n "$ar" ]; then
     die "prepare: an active round is already open: $ar (resume or cancel-round first)"
   fi
 
@@ -1978,6 +2021,7 @@ cmd_prepare() {
     build_state_file "$stmp" "rounds_started=$n" "active_round_dir=$d"
   fi
   mv "$stmp" "$STATE" || { rm -f "$stmp"; die "prepare: cannot update state"; }
+  observe_cr prepare "$d"
 
   printf 'ROUND=%s\nPURPOSE=%s\nMODE=%s\nROUND_DIR=%s\nPROMPT=%s/prompt.md\nREVIEWED_HEAD=%s\nBASE_SHA=%s\n' \
     "$n" "$purpose" "$mode" "$d" "$d" "$head" "$base_sha"
@@ -2037,12 +2081,14 @@ cmd_claim_slot() {
     $s->{rawInputSha256} = "";
     $s->{reason} = "";
     $s->{dispatchedAt} = $now;
+    $s->{observeScope} = $ARGV[10];
     open(my $oh, ">:raw", $out) or die "cannot write $out\n";
     print $oh $J->pretty->canonical->encode($obj);
     close $oh or die "cannot close $out\n";
-  ' -- "$af" "$atmp" "$slot" "$attempt" "$owner" "$prov" "$model" "$opts" "$crid" "$(now_utc)" \
+  ' -- "$af" "$atmp" "$slot" "$attempt" "$owner" "$prov" "$model" "$opts" "$crid" "$(now_utc)" "$(cr_receipt_scope)" \
     || { rm -f "$atmp"; die "claim-slot CAS failed"; }
   mv "$atmp" "$af" || { rm -f "$atmp"; die "claim-slot: failed replacing $af"; }
+  observe_cr slot "$d" "$slot"
   printf 'CLAIMED=%s\nATTEMPT=%s\nCLIENT_REQUEST_ID=%s\n' "$slot" "$attempt" "$crid"
 }
 
@@ -2079,12 +2125,15 @@ cmd_record_dispatch() {
     $s->{taskId} = $tid;
     $s->{childThreadId} = $ctid;
     $s->{childRunId} = $crid;
+    # A running heartbeat or a return from waiting reuses this dispatch.
+    $s->{observeScope} = $ARGV[8];
     open(my $oh, ">:raw", $out) or die "cannot write $out\n";
     print $oh $J->pretty->canonical->encode($obj);
     close $oh or die "cannot close $out\n";
-  ' -- "$af" "$atmp" "$slot" "$attempt" "$owner" "$tid" "$ctid" "$crid" \
+  ' -- "$af" "$atmp" "$slot" "$attempt" "$owner" "$tid" "$ctid" "$crid" "$(cr_receipt_scope)" \
     || { rm -f "$atmp"; die "record-dispatch CAS failed"; }
   mv "$atmp" "$af" || { rm -f "$atmp"; die "record-dispatch: failed replacing $af"; }
+  observe_cr slot "$d" "$slot"
   printf 'RECORDED=%s\nSTATE=running\nTASK_ID=%s\n' "$slot" "$tid"
 }
 
@@ -2126,14 +2175,18 @@ cmd_update_slot() {
     );
     die "CAS failed: illegal slot transition '\''$s->{state}'\'' -> '\''$st'\''\n"
       unless $allowed_from{$st}{$s->{state} // ""};
+    if ($st =~ /^(?:failed|cancelled|interrupted)$/ && $s->{state} ne $st) {
+      $s->{observeScope} = $ARGV[7];
+    }
     $s->{state} = $st;
     $s->{reason} = $reason if length $reason;
     open(my $oh, ">:raw", $out) or die "cannot write $out\n";
     print $oh $J->pretty->canonical->encode($obj);
     close $oh or die "cannot close $out\n";
-  ' -- "$af" "$atmp" "$slot" "$attempt" "$owner" "$st" "$reason" \
+  ' -- "$af" "$atmp" "$slot" "$attempt" "$owner" "$st" "$reason" "$(cr_receipt_scope)" \
     || { rm -f "$atmp"; die "update-slot CAS failed"; }
   mv "$atmp" "$af" || { rm -f "$atmp"; die "update-slot: failed replacing $af"; }
+  observe_cr slot "$d" "$slot"
   printf 'SLOT=%s\nATTEMPT=%s\nSLOT_STATE=%s\n' "$slot" "$attempt" "$st"
 }
 
@@ -2200,6 +2253,7 @@ cmd_record_result() {
   in_sha=$(printf '%s\n' "$pre_chk" | sed -n 's/^IN_SHA=//p' | head -n 1)
   if [ "$act" = "dup" ]; then
     rm -f -- "$snap_in"
+    observe_cr slot "$d" "$slot"
     dup_st=$(printf '%s\n' "$pre_chk" | sed -n 's/^STATE=//p' | head -n 1)
     dup_rf=$(printf '%s\n' "$pre_chk" | sed -n 's/^RESULT_FILE=//p' | head -n 1)
     printf 'DUPLICATE_NOOP=1\nSLOT=%s\nATTEMPT=%s\nSLOT_STATE=%s\nRESULT_FILE=%s\n' "$slot" "$attempt" "$dup_st" "$dup_rf"
@@ -2261,10 +2315,11 @@ cmd_record_result() {
     $s->{resultSha256} = $art_sha;
     $s->{rawInputSha256} = $in_sha;
     $s->{reason} = $err;
+    $s->{observeScope} = $ARGV[10];
     open(my $oh, ">:raw", $out) or die "cannot write $out\n";
     print $oh $J->pretty->canonical->encode($obj);
     close $oh or die "cannot close $out\n";
-  ' -- "$af" "$atmp" "$slot" "$attempt" "$owner" "$new_st" "$res_path" "$in_sha" "$art_sha" "$err_reason" \
+  ' -- "$af" "$atmp" "$slot" "$attempt" "$owner" "$new_st" "$res_path" "$in_sha" "$art_sha" "$err_reason" "$(cr_receipt_scope)" \
     || { rm -f "$atmp" "$tmp_canon" "$tmp_inv"; die "record-result CAS failed"; }
 
   mv "$staged_art" "$res_path" || { rm -f "$atmp" "$staged_art"; die "record-result: failed moving $res_path"; }
@@ -2280,6 +2335,7 @@ cmd_record_result() {
   ' -- "$res_path") || { rm -f "$atmp"; die "record-result: post-move hash failed on $res_path"; }
   [ "$post_sha" = "$art_sha" ] || { rm -f "$atmp"; die "record-result: post-move byte verification failed on $res_path"; }
   mv "$atmp" "$af" || { rm -f "$atmp"; die "record-result: failed replacing $af"; }
+  observe_cr slot "$d" "$slot"
 
   if [ "$vrc" -ne 0 ]; then
     printf 'SLOT=%s\nATTEMPT=%s\nSLOT_STATE=completed_invalid\nREASON=%s\nRAW=%s\n' "$slot" "$attempt" "$err_reason" "$invalid_out"
@@ -2291,7 +2347,7 @@ cmd_record_result() {
 cmd_round_summary() {
   resolve_paths; ensure_state
   d="${1:-}"
-  [ -n "$d" ] || d=$(sget active_round_dir)
+  [ -n "$d" ] || d="$ACTIVE_ROUND"
   [ -n "$d" ] || die "round-summary: no round specified and no active round"
   d=$(validate_round_dir "$d")
   af="$d/active_round.json"; [ -f "$af" ] || die "round-summary: missing $af"
@@ -2315,6 +2371,75 @@ cmd_round_summary() {
   ' -- "$af"
 }
 
+release_aborted_round() {
+  if [ "$ACTIVE_ROUND" = "$1" ]; then
+    stmp="$STATE.tmp.$$"
+    build_state_file "$stmp" "active_round_dir="
+    mv "$stmp" "$STATE" || { rm -f "$stmp"; die "cannot release aborted round"; }
+  fi
+  observe_cr cancel "$1"
+}
+
+# Inspect once after transaction recovery. Only locked commands may finish
+# an interrupted release. Diagnostics and the final gate are read-only.
+inspect_active_round() {
+  ACTIVE_ROUND=$(sget active_round_dir)
+  ROUND_BLOCKER=""
+  if [ -z "$ACTIVE_ROUND" ] || [ ! -d "$ACTIVE_ROUND" ] || [ -f "$ACTIVE_ROUND/finished" ]; then
+    ACTIVE_ROUND=""
+    return 0
+  fi
+  [ "$(validate_round_dir "$ACTIVE_ROUND")" = "$ACTIVE_ROUND" ] || die "invalid active round"
+  if perl -MJSON::PP -e '
+    open(my $fh, "<:raw", $ARGV[0]) or die "cannot read active round\n";
+    local $/; my $round = decode_json(<$fh>);
+    exit (($round->{status} // "") =~ /\A(?:drifted|cancelled)\z/ ? 0 : 1);
+  ' -- "$ACTIVE_ROUND/active_round.json"; then
+    if [ "${1:-}" = recover ]; then
+      release_aborted_round "$ACTIVE_ROUND"
+    else
+      ROUND_BLOCKER="closed review needs recovery — run next first"
+    fi
+    ACTIVE_ROUND=""
+  else
+    ROUND_BLOCKER="active round in progress ($ACTIVE_ROUND) — finish or cancel-round first"
+  fi
+}
+
+# Both explicit cancellation and HEAD drift close the round. Only a new
+# transition can assign eligibility or time, including for each slot.
+seal_aborted_round() {
+  perl -MJSON::PP -e '
+    use strict; use warnings;
+    my ($af, $out, $status, $owner, $reason, $scope, $closed) = @ARGV;
+    my $J = JSON::PP->new->utf8;
+    open(my $fh, "<:raw", $af) or die "cannot read $af\n"; local $/; my $obj = $J->decode(<$fh>); close $fh;
+    if ($status eq "cancelled") {
+      die "owner mismatch\n" unless ($obj->{ownerThreadId} // "") eq $owner;
+      die "cannot cancel a closed round: $obj->{status}\n"
+        unless $obj->{status} eq "active" || $obj->{status} eq "cancelled";
+    }
+    if ($obj->{status} eq "active") {
+      $obj->{status} = $status;
+      $obj->{observeScope} = $scope;
+      $obj->{closedMs} = int($closed) if length($scope) && length($closed);
+      if ($status eq "cancelled") {
+        $obj->{cancelReason} = $reason;
+        for my $s (values %{$obj->{slots}}) {
+          next unless $s->{state} =~ /^(unclaimed|dispatching|running|waiting|cancel_requested)$/;
+          $s->{state} = "cancelled";
+          $s->{observeScope} = $scope;
+        }
+      } else {
+        $obj->{driftReason} = $reason;
+      }
+    }
+    open(my $oh, ">:raw", $out) or die "cannot write $out\n";
+    print $oh $J->pretty->canonical->encode($obj);
+    close $oh or die "cannot close $out\n";
+  ' -- "$@" "$(cr_receipt_scope)" "$(cr_receipt_time_ms)"
+}
+
 cmd_cancel_round() {
   resolve_paths; ensure_state
   [ $# -ge 1 ] || die "cancel-round: ROUND_DIR required"
@@ -2330,28 +2455,9 @@ cmd_cancel_round() {
   [ -n "$owner" ] || die "cancel-round: --owner required"
   af="$d/active_round.json"; [ -f "$af" ] || die "cancel-round: missing $af"
   atmp="$af.tmp.$$"
-  perl -MJSON::PP -e '
-    use strict; use warnings;
-    my ($af, $out, $owner, $reason) = @ARGV;
-    my $J = JSON::PP->new->utf8;
-    open(my $fh, "<:raw", $af) or die "cannot read $af\n"; local $/; my $obj = $J->decode(<$fh>); close $fh;
-    die "owner mismatch\n" unless ($obj->{ownerThreadId} // "") eq $owner;
-    $obj->{status} = "cancelled";
-    $obj->{cancelReason} = $reason;
-    for my $k (@{$obj->{slotOrder}}) {
-      my $s = $obj->{slots}{$k};
-      $s->{state} = "cancelled" if $s->{state} =~ /^(unclaimed|dispatching|running|waiting|cancel_requested)$/;
-    }
-    open(my $oh, ">:raw", $out) or die "cannot write $out\n";
-    print $oh $J->pretty->canonical->encode($obj);
-    close $oh or die "cannot close $out\n";
-  ' -- "$af" "$atmp" "$owner" "$reason" || { rm -f "$atmp"; die "cancel-round failed"; }
+  seal_aborted_round "$af" "$atmp" cancelled "$owner" "$reason" || { rm -f "$atmp"; die "cancel-round failed"; }
   mv "$atmp" "$af" || { rm -f "$atmp"; die "cancel-round: failed replacing $af"; }
-  if [ "$(sget active_round_dir)" = "$d" ]; then
-    stmp="$STATE.tmp.$$"
-    build_state_file "$stmp" "active_round_dir="
-    mv "$stmp" "$STATE" || { rm -f "$stmp"; die "cancel-round: failed updating state"; }
-  fi
+  release_aborted_round "$d"
   printf 'CANCELLED_ROUND=%s\n' "$d"
 }
 
@@ -2376,6 +2482,9 @@ cmd_finish() {
     d=$(validate_round_dir "$explicit_arg")
     if [ -f "$d/finished" ]; then
       [ -f "$d/verdict" ] || die "round already finished but verdict missing: $d"
+      if [ "$REPLAYED_TX_KIND" != finish ] || [ "$REPLAYED_TX_ROUND" != "$d" ]; then
+        observe_cr finish "$d"
+      fi
       cat "$d/verdict"
       return 0
     fi
@@ -2384,7 +2493,7 @@ cmd_finish() {
       cat "$REPLAYED_TX_ROUND/verdict"
       return 0
     fi
-    d=$(sget active_round_dir)
+    d="$ACTIVE_ROUND"
     [ -n "$d" ] || die "finish: no round dir given and no active round"
     d=$(validate_round_dir "$d")
   fi
@@ -2457,22 +2566,10 @@ cmd_finish() {
   if [ -n "$drift" ]; then
     # Mark round drifted and clear active_round_dir so next run does not loop in PURPOSE=resume!
     atmp="$af.tmp.$$"
-    perl -MJSON::PP -e '
-      use strict; use warnings;
-      my ($af, $out, $reason) = @ARGV;
-      my $J = JSON::PP->new->utf8;
-      open(my $fh, "<:raw", $af) or die "cannot read $af\n"; local $/; my $obj = $J->decode(<$fh>); close $fh;
-      $obj->{status} = "drifted";
-      $obj->{driftReason} = $reason;
-      open(my $oh, ">:raw", $out) or die "cannot write $out\n";
-      print $oh $J->pretty->canonical->encode($obj);
-      close $oh or die "cannot close $out\n";
-    ' -- "$af" "$atmp" "$drift" && mv "$atmp" "$af" || rm -f "$atmp"
-    if [ "$(sget active_round_dir)" = "$d" ]; then
-      stmp="$STATE.tmp.$$"
-      build_state_file "$stmp" "active_round_dir="
-      mv "$stmp" "$STATE" || rm -f "$stmp"
-    fi
+    seal_aborted_round "$af" "$atmp" drifted "" "$drift" && mv "$atmp" "$af" || {
+      rm -f "$atmp"; die "finish: could not seal drifted round"
+    }
+    release_aborted_round "$d"
     printf 'VERDICT=head-drift\nREASON=%s\nREVIEWED_HEAD=%s\nHEAD=%s\n' "$drift" "$reviewed" "$head"
     exit 3
   fi
@@ -3181,7 +3278,7 @@ cmd_finish() {
       ;;
   esac
 
-  cur_ar=$(sget active_round_dir); new_ar="$cur_ar"
+  cur_ar="$ACTIVE_ROUND"; new_ar="$cur_ar"
   [ "$cur_ar" = "$d" ] && new_ar=""
   new_next_id=$(snum next_class_id); is_uint "$nxt" && new_next_id="$nxt"
 
@@ -3197,10 +3294,15 @@ cmd_finish() {
     $obj->{status} = "finished";
     $obj->{verdict} = $v;
     $obj->{partialApproved} = $pr if length $pr;
+    $obj->{mergedSha256} = $ARGV[4];
+    $obj->{dismissedSha256} = $ARGV[5] if length $ARGV[5];
+    $obj->{observeScope} = $ARGV[6];
+    $obj->{closedMs} = int($ARGV[7]) if length($ARGV[6]) && length($ARGV[7]);
     open(my $oh, ">:raw", $out) or die "cannot write $out\n";
     print $oh $J->pretty->canonical->encode($obj);
     close $oh or die "cannot close $out\n";
-  ' -- "$af" "$tx_dir/active_round.json" "$verdict" "$partial_reason" || die "cannot prepare tx active_round.json"
+  ' -- "$af" "$tx_dir/active_round.json" "$verdict" "$partial_reason" "$snap_merged_sha" "$snap_dism_sha" \
+    "$(cr_receipt_scope)" "$(cr_receipt_time_ms)" || die "cannot prepare tx active_round.json"
 
   {
     cat "$LEDGER"
@@ -3543,10 +3645,7 @@ cmd_downgrade_p1() {
       || die "downgrade-p1: invalid --autonomous-session id '$auto_sess_clean'"
   fi
 
-  ar=$(sget active_round_dir)
-  if [ -n "$ar" ] && [ -d "$ar" ] && [ ! -f "$ar/finished" ]; then
-    die "downgrade-p1: active round in progress ($ar) — finish or cancel-round first"
-  fi
+  [ -z "$ROUND_BLOCKER" ] || die "downgrade-p1: $ROUND_BLOCKER"
 
   head=$(git rev-parse HEAD) || die "downgrade-p1: cannot resolve HEAD"
   lfr=$(snum latest_finished_round)
@@ -3767,10 +3866,7 @@ cmd_accept_risk() {
       || die "accept-risk: invalid --autonomous-session id '$auto_sess_clean'"
   fi
 
-  ar=$(sget active_round_dir)
-  if [ -n "$ar" ] && [ -d "$ar" ] && [ ! -f "$ar/finished" ]; then
-    die "accept-risk: active round in progress ($ar) — finish or cancel-round first"
-  fi
+  [ -z "$ROUND_BLOCKER" ] || die "accept-risk: $ROUND_BLOCKER"
 
   head=$(git rev-parse HEAD) || die "accept-risk: cannot resolve HEAD"
   lfr=$(snum latest_finished_round)
@@ -4421,6 +4517,7 @@ cmd_diagnose() {
     return 0
   fi
 
+  inspect_active_round
   head=$(git rev-parse HEAD) || die "diagnose: cannot resolve HEAD"
   ric=$(snum rounds_in_cycle); dsb=$(snum dirty_since_step_back); sbd=$(snum step_backs_done)
   rb=""
@@ -4644,8 +4741,9 @@ cmd_reset() {
   [ -d "$STATE_DIR" ] || { printf 'NOTHING_TO_RESET\n'; return 0; }
   validate_branch_ownership
   recover_pending_tx
-  ar=$(sget active_round_dir)
-  if [ -n "$ar" ] && [ -d "$ar" ] && [ ! -f "$ar/finished" ]; then
+  inspect_active_round recover
+  ar="$ACTIVE_ROUND"
+  if [ -n "$ar" ]; then
     die "an active round is open ($ar) — cancel-round first"
   fi
   dest="$STATE_DIR.archived-$(date -u +%Y%m%dT%H%M%SZ)"
@@ -4713,9 +4811,9 @@ cmd_verify_final_gate() {
     exit 1
   fi
   resolve_knobs "$ign_arg"
-  ar=$(sget active_round_dir)
-  if [ -n "$ar" ] && [ -d "$ar" ] && [ ! -f "$ar/finished" ]; then
-    printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=0\nREASON=active review round still open (%s)\n' "$head" "$base_sha" "$ar"
+  inspect_active_round
+  if [ -n "$ROUND_BLOCKER" ]; then
+    printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=0\nREASON=%s\n' "$head" "$base_sha" "$ROUND_BLOCKER"
     exit 1
   fi
   bch=$(sget base_converged_head); bcb=$(sget base_converged_base_sha); bcp=$(sget base_converged_skip_p3)
@@ -4854,6 +4952,7 @@ case "$sub" in
   update-slot)               cmd_update_slot "$@" ;;
   record-result)             cmd_record_result "$@" ;;
   round-summary)             cmd_round_summary "$@" ;;
+  contribution-id)           cmd_contribution_id "$@" ;;
   cancel-round)              cmd_cancel_round "$@" ;;
   finish)                    cmd_finish "$@" ;;
   ack-rules)                 cmd_ack_rules "$@" ;;

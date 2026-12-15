@@ -178,6 +178,60 @@ Check open run via `bash "$TRI_STATE" run-summary --task "$TASK"`:
   1. Run `reveal-blind-map --task "$TASK"` (unlocked ONLY after `phase2a_locked == true`).
   2. Run `commit-phase2b --task "$TASK" --assemble` to mechanically write `design.md` (byte-identical copy of locked `initial-design.md`) and `research/plans/synthesis.md` (verbatim `synthesis-body-locked.md` + generated `## Attribution Reveal` table). Post-reveal winner/design tampering is rejected (`POST_REVEAL_TAMPER`).
 
+#### Optional local contribution receipts
+
+The state engine sends anonymous design starts and invalidations to the sibling
+`t3-workflow` collector when local metrics are enabled. Preserve the same
+`T3_MODEL_WORKFLOW` binding throughout a bound task. Standalone use leaves it
+unset. Set `T3_WORKFLOW_METRICS=0` to suppress collection in this process.
+No collector, an unavailable store or a rejected record leaves the planning
+receipt unchanged. An unmatched start means the result is unknown.
+A committed transaction can replay its anonymous transition after interruption.
+Recovery and Phase 2b retries require collection enabled both at commit and at
+replay, with the same standalone or bound scope. A new opt-in never backfills
+earlier reveals. Unrecognized effort labels are reported as unknown.
+
+Before removing the committed transaction, the engine preserves pending
+transitions as empty markers under the worktree's private Git directory.
+A marker names only a scope, anonymous design run and transition. If the
+process stops or the collector fails, repeat the original command or run
+`inspect-task --task "$TASK"` in the same scope. Each invocation retries up
+to 16 pending transitions. The collector deduplicates retries. Successful
+delivery removes the markers. An unavailable Git store prevents durable
+replay but never blocks planning.
+
+Only a completed Phase 2b with the canonical reveal can send three frozen
+dispatch targets, the judge target if recorded, the primary winner index and
+counts from locked `cherry_picks`. These targets describe dispatch. Actual
+execution and downstream adoption require separate evidence. A retried Phase
+2b uses the original design run. Material PRD changes and replacement designs
+supersede that run without erasing its blind decision. A pending judge may be
+retried against the same design. Aborting a failed or cancelled design closes
+its round. Restarting creates a new design run. Degraded or unidentifiable
+lineups are ineligible for winner statistics. Never send prompts, answers, mappings or
+thread IDs to the collector manually.
+
+For adoption and reporting, Tri-Plan checks the recorded run against the
+completed reveal in the original checkout. A missing invalidation alone
+cannot establish that the design is current. The check runs read-only,
+without replaying pending transactions or sending new run IDs to Insights.
+
+After reveal, obtain the two local lookup keys for a verified follow-up from
+the original worktree. Candidate indexes 0, 1 and 2 follow slots a, b and c.
+Index 3 denotes the judge. The command prints no model or task text.
+
+```bash
+python3 - "$REPO_ROOT" "$TASK" <<'PYTHON'
+import hashlib, json, os, pathlib, sys
+repo, task = map(os.path.realpath, sys.argv[1:])
+phases = json.loads((pathlib.Path(task) / "research/plans/planning-state.json").read_bytes())["phases"]
+if phases["2"]["status"] != "completed" or not phases["2"]["phase2a_locked"]:
+    raise SystemExit("A completed reveal is required")
+case = hashlib.sha256(b"plan\0" + os.fsencode(os.path.relpath(task, repo))).hexdigest()
+print(json.dumps(dict(case=case, round=phases["1"]["design_run_id"])))
+PYTHON
+```
+
 ### Phase 3 — Multi-Model Design Review Loop
 1. Determine next step:
    ```bash

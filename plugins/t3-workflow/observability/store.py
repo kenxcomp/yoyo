@@ -99,6 +99,8 @@ def observation(*, project, coordinator, task, event_id, stage, kind, direction,
 
 def key(row):
     # Event identity is independent of collection time, payload size and process.
+    if row["kind"] == "contribution":
+        return digest("contribution/" + row["event_id"])
     if row["kind"] == "quality":
         return digest("quality/" + row["event_id"])
     if row["kind"] == "usage":
@@ -117,17 +119,18 @@ def check_directory(path):
 
 
 @contextmanager
-def directory(project, coordinator, task, *, exclusive=False):
+def directory(project, coordinator, task, *, exclusive=False, create=True, wait=False):
     root = Path.home() / ".t3-workflow-observations"
     folder = root / digest(project) / digest(coordinator) / digest(task)
     for path in (root, folder.parents[1], folder.parent, folder):
-        path.mkdir(mode=0o700, exist_ok=True)
+        if create:
+            path.mkdir(mode=0o700, exist_ok=True)
         check_directory(path)
     handle = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        # Readers and cleanup need a consistent snapshot. Never wait on the dispatch path.
-        lock = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH | fcntl.LOCK_NB
-        fcntl.flock(handle, lock)
+        # Both native captures and manual annotations fail fast on a busy case.
+        lock = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        fcntl.flock(handle, lock if wait else lock | fcntl.LOCK_NB)
         yield folder
     finally:
         os.close(handle)
@@ -155,34 +158,39 @@ def collection_enabled():
 
 def publish(project, coordinator, task, row):
     with directory(project, coordinator, task) as folder:
-        name = key(row)
-        dest = folder / (name + ".json")
-        with tempfile.NamedTemporaryFile(mode="w", dir=folder, suffix=".pending") as tmp:
-            json.dump(row, tmp)
-            tmp.flush()
-            os.fsync(tmp.fileno())
+        return publish_locked(folder, row)
+
+
+def publish_locked(folder, row):
+    """Caller holds the task directory lock through publication."""
+    name = key(row)
+    dest = folder / (name + ".json")
+    with tempfile.NamedTemporaryFile(mode="w", dir=folder, suffix=".pending") as tmp:
+        json.dump(row, tmp)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        try:
+            os.link(tmp.name, dest)
+        except FileExistsError:
+            saved = _read(dest)
+            same = dict(saved, timestamp_ms=row["timestamp_ms"]) == row
+            flag = ".replay" if same else ".conflict"
             try:
-                os.link(tmp.name, dest)
+                os.link(tmp.name, folder / (name + flag))
             except FileExistsError:
-                saved = _read(dest)
-                same = dict(saved, timestamp_ms=row["timestamp_ms"]) == row
-                flag = ".replay" if same else ".conflict"
+                # A third or later import is still recent activity. Keep the
+                # original immutable row and refresh only our own audit flag.
+                path = folder / (name + flag)
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                 try:
-                    os.link(tmp.name, folder / (name + flag))
-                except FileExistsError:
-                    # A third or later import is still recent activity. Keep the
-                    # original immutable row and refresh only our own audit flag.
-                    path = folder / (name + flag)
-                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                    try:
-                        info = os.fstat(fd)
-                        if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-                                and info.st_nlink == 1 and not info.st_mode & 0o077
-                                and checked_row(path, folder)):
-                            os.utime(fd)
-                    finally:
-                        os.close(fd)
-                return same
+                    info = os.fstat(fd)
+                    if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                            and info.st_nlink == 1 and not info.st_mode & 0o077
+                            and checked_row(path, folder)):
+                        os.utime(fd)
+                finally:
+                    os.close(fd)
+            return same
     return True
 
 
@@ -203,6 +211,10 @@ def checked_row(path, folder):
     if (row["project"] != folder.parents[1].name or row["coordinator"] != folder.parent.name
             or row["task"] != folder.name or key(row) != path.stem):
         raise ValueError("wrong scope or event identity")
+    if row["kind"] == "contribution":
+        from .contribution import check_saved
+        check_saved(row)
+        return row
     if row["kind"] == "quality":
         from .quality import check_saved
         check_saved(row)
@@ -256,7 +268,7 @@ def _records(folder, *, clear=False):
 
 
 def load(project, coordinator, task, *, clear=False):
-    with directory(project, coordinator, task, exclusive=True) as folder:
+    with directory(project, coordinator, task, exclusive=True, wait=True) as folder:
         return _records(folder, clear=clear)
 
 
