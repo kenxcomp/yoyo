@@ -298,21 +298,22 @@ analyze_coordinators() {
     };
     my $match_unbound_stream = sub {
       return unless length($stream);
-      my $qs = quotemeta(lc($stream));
-      my $tb_lc = lc($tb);
-      (my $tail = $tb_lc) =~ s{\A.*/}{};
-      my %generic = map { $_ => 1 } qw(main master dev develop staging prod release beta alpha feat fix perf chore);
-      my $use_tail = (length($tail) >= 4 && !$generic{$tail}) ? 1 : 0;
-      my $qtb = quotemeta($tb_lc);
-      my $qtail = quotemeta($tail);
+      my $st_lc = lc($stream);
+      my $pat = length($norm_ref)
+        ? qr/\[stream:\Q$norm_ref\E#\Q$st_lc\E\]/i
+        : qr/\[stream:(?:[^\]#]+#)?\Q$st_lc\E\]/i;
       for my $t (@active_coords) {
         next if exists $lead_group{$t->{threadId} // ""};
-        my $title_lc = lc($t->{title} // "");
-        next unless $title_lc =~ /(?:^|[^A-Za-z0-9._-])$qs(?:$|[^A-Za-z0-9._-])/;
-        if (length($tb_lc)) {
-          my $branch_ok = ($title_lc =~ /(?:^|[^A-Za-z0-9._\/-])$qtb(?:$|[^A-Za-z0-9._\/-])/)
-            || ($use_tail && $title_lc =~ /(?:^|[^A-Za-z0-9._-])$qtail(?:$|[^A-Za-z0-9._-])/);
-          next unless $branch_ok;
+        my $title = $t->{title} // "";
+        if (length($norm_ref)) {
+          # Match targetRef case-sensitively and stream slug case-insensitively (matching group_slot_key).
+          my $ok = 0;
+          while ($title =~ /\[stream:\Q$norm_ref\E#([^\]]+)\]/g) {
+            $ok = 1 if lc($1) eq $st_lc;
+          }
+          next unless $ok;
+        } else {
+          next unless $title =~ $pat;
         }
         push @matches, $t;
       }

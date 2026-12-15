@@ -1594,7 +1594,10 @@ run_auto_perl() {
 
     if ($op eq "status") {
       my ($st_file, $proj_key, $coord_key, $want_group, $want_tref, $want_sess, $group_closed) = @ARGV;
-      $want_group //= ""; $want_tref //= ""; $want_sess //= ""; $group_closed //= "0";
+      $want_group = $dec_utf8->($want_group);
+      $want_tref  = $dec_utf8->($want_tref);
+      $want_sess  = $dec_utf8->($want_sess);
+      $group_closed //= "0";
       if (!-f $st_file) {
         out_line("ACTIVE=0");
         out_line("EXISTS=0");
@@ -1645,7 +1648,10 @@ run_auto_perl() {
 
     if ($op eq "show") {
       my ($st_file, $want_group, $want_tref, $want_sess, $group_closed) = @ARGV;
-      $want_group //= ""; $want_tref //= ""; $want_sess //= ""; $group_closed //= "0";
+      $want_group = $dec_utf8->($want_group);
+      $want_tref  = $dec_utf8->($want_tref);
+      $want_sess  = $dec_utf8->($want_sess);
+      $group_closed //= "0";
       if (!-f $st_file) {
         if (length($want_group)) {
           print STDOUT $J->encode({ ACTIVE => 0, enabled => JSON::PP::false, groupId => $want_group, targetRef => $want_tref, reason => ($group_closed eq "1" ? "group_closed" : "session_missing") });
@@ -1672,6 +1678,9 @@ run_auto_perl() {
 
     if ($op eq "report") {
       my ($st_file, $arch_file, $reports_dir, $out_file_raw, $to_stdout, $want_group, $want_tref, $want_sess) = @ARGV;
+      $want_group = $dec_utf8->($want_group);
+      $want_tref  = $dec_utf8->($want_tref);
+      $want_sess  = $dec_utf8->($want_sess);
       my $check_identity = sub {
         my ($d) = @_;
         return 0 if length($want_group) && ($d->{groupId} // "") ne $want_group;

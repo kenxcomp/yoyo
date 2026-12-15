@@ -427,36 +427,49 @@ ms_live=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --st
 expect "live dispatch outputs TARGET_STREAM=v1.6.1 and routes to lead-main-161" "send:0:lead-main-161:v1.6.1" \
   "$(printf '%s\n' "$ms_live" | kv MODE):$(printf '%s\n' "$ms_live" | kv DRY_RUN):$(printf '%s\n' "$ms_live" | kv THREAD_ID):$(printf '%s\n' "$ms_live" | kv TARGET_STREAM)"
 
-# C4: Pending unbound thread matching [Handoff] main (v1.6.2) prevents duplicate start on repeated handoff
+# C4: Pending unbound thread uses exact canonical marker [stream:refs/heads/main#v1.6.2]
+# (never false-matches sibling prose mentioning v1.6.2, AND works interchangeably across main vs refs/heads/main!)
 cat > "$MOCK_THREADS" <<EOF
 [
   {"threadId":"lead-main-160","title":"Main 协调器 v1.6.0","link":"[1.6.0 Main](t3://lead-main-160)","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"},
   {"threadId":"lead-main-161","title":"Main 协调器 v1.6.1","link":"[1.6.1 Main](t3://lead-main-161)","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"},
-  {"threadId":"pending-main-162","title":"[Handoff] main (v1.6.2)","link":"[Pending 1.6.2](t3://pending-162)","status":"running","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"}
+  {"threadId":"pending-main-160-prose","title":"main v1.6.0 (backport from v1.6.2) [stream:refs/heads/main#v1.6.0]","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"},
+  {"threadId":"pending-main-162","title":"[Handoff] main [stream:refs/heads/main#v1.6.2]","link":"[Pending 1.6.2](t3://pending-162)","status":"running","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"}
 ]
 EOF
 ms_162_dup=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "v1.6.2" --dry-run)
-expect "repeated handoff for unbound stream v1.6.2 routes to existing pending window" "send:pending-main-162:v1.6.2" \
+expect "repeated handoff for unbound stream v1.6.2 matches exact marker (ignoring prose sibling)" "send:pending-main-162:v1.6.2" \
   "$(printf '%s\n' "$ms_162_dup" | kv MODE):$(printf '%s\n' "$ms_162_dup" | kv THREAD_ID):$(printf '%s\n' "$ms_162_dup" | kv TARGET_STREAM)"
-ms_163=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "v1.6.3" --dry-run)
-expect "sibling uncreated stream v1.6.3 still starts independently" "start:v1.6.3" \
-  "$(printf '%s\n' "$ms_163" | kv MODE):$(printf '%s\n' "$ms_163" | kv TARGET_STREAM)"
+ms_162_fullref=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "refs/heads/main" --stream "v1.6.2" --dry-run)
+expect "retrying with refs/heads/main still matches the same unbound pending window" "send:pending-main-162:v1.6.2" \
+  "$(printf '%s\n' "$ms_162_fullref" | kv MODE):$(printf '%s\n' "$ms_162_fullref" | kv THREAD_ID):$(printf '%s\n' "$ms_162_fullref" | kv TARGET_STREAM)"
+ms_163=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "v1.6.3" --title "Custom 1.6.3" --dry-run)
+expect "sibling uncreated stream v1.6.3 starts independently and appends exact marker to custom title" "start:v1.6.3:1" \
+  "$(printf '%s\n' "$ms_163" | kv MODE):$(printf '%s\n' "$ms_163" | kv TARGET_STREAM):$(printf '%s\n' "$ms_163" | grep -c 'stream:refs/heads/main\\*#v1\.6\.3')"
 
-# Ambiguous pending unbound windows for same stream fail closed
+# Ambiguous pending unbound windows with same canonical marker fail closed
 cat > "$MOCK_THREADS" <<EOF
 [
-  {"threadId":"pending-162-a","title":"[Handoff] main (v1.6.2)","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"},
-  {"threadId":"pending-162-b","title":"main 协调器 (v1.6.2)","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"}
+  {"threadId":"pending-162-a","title":"[Handoff] main [stream:refs/heads/main#v1.6.2]","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"},
+  {"threadId":"pending-162-b","title":"Custom [stream:refs/heads/main#v1.6.2]","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"}
 ]
 EOF
 bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "v1.6.2" --dry-run >/dev/null 2>&1
-expect "multiple pending unbound windows for same stream fail closed" "2" "$?"
+expect "multiple pending unbound windows with same canonical marker fail closed" "2" "$?"
 
-# C7: Invalid --stream slugs rejected fail-closed BEFORE routing or --new-thread start
-bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "v1.6/RC" --dry-run >/dev/null 2>&1
-expect "invalid --stream with slash rejected on auto-route" "2" "$?"
+# C7: Invalid --stream slugs rejected fail-closed with ORIGINAL value in stderr; whitespace/Unicode trimming aligns with normalize_stream
+err_slash=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "v1.6/RC" --dry-run 2>&1)
+expect "invalid --stream with slash rejected with original value in error" "2:1" \
+  "$?:$(printf '%s' "$err_slash" | grep -c "v1.6/RC")"
 bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "../bad" --new-thread --dry-run >/dev/null 2>&1
 expect "invalid --stream with .. rejected on --new-thread" "2" "$?"
+ms_ws=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "release/3.0" --stream "   " --dry-run)
+expect "whitespace-only --stream normalizes to empty default stream (matching normalize_stream)" "0:" \
+  "$?:$(printf '%s\n' "$ms_ws" | kv TARGET_STREAM)"
+NBSP_STREAM=$(printf '\302\240v1.6.1\302\240')
+ms_nbsp=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "$NBSP_STREAM" --dry-run)
+expect "Unicode-whitespace-trimmed --stream resolves cleanly to v1.6.1" "send:lead-main-161:v1.6.1" \
+  "$(printf '%s\n' "$ms_nbsp" | kv MODE):$(printf '%s\n' "$ms_nbsp" | kv THREAD_ID):$(printf '%s\n' "$ms_nbsp" | kv TARGET_STREAM)"
 
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

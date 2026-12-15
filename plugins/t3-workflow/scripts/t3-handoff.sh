@@ -283,12 +283,18 @@ case "$UI_SIGN_OFF_ARG" in
 esac
 
 if [ -n "$TARGET_STREAM_ARG" ]; then
-  TARGET_STREAM_ARG=$(perl -e '
-    my $s = $ARGV[0] // "";
-    $s =~ s/^\s+|\s+$//g;
-    exit 1 if !length($s) || $s =~ /\.\./ || $s !~ /\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z/;
-    print $s;
-  ' -- "$TARGET_STREAM_ARG") || die "invalid --stream '$TARGET_STREAM_ARG' (must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ without '..')"
+  _raw_stream="$TARGET_STREAM_ARG"
+  _norm_stream=$(perl -MEncode -e '
+    use strict; use warnings;
+    my $s = Encode::decode("UTF-8", $ARGV[0] // "");
+    $s =~ s/\A\s+|\s+\z//gu;
+    if (!length($s)) {
+      exit 0;
+    }
+    exit 1 if $s =~ /\.\./ || $s !~ /\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z/;
+    print Encode::encode("UTF-8", $s);
+  ' -- "$_raw_stream") || die "invalid --stream '$_raw_stream' (must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ without '..')"
+  TARGET_STREAM_ARG="$_norm_stream"
 fi
 
 case "$CMD" in
@@ -431,34 +437,46 @@ case "$CMD" in
       CMD_ARR+=("start")
       [ -n "$BASE_DIR_ARG" ] && CMD_ARR+=("--base-dir" "$BASE_DIR_ARG")
       _eff_title="$TITLE_ARG"
+      _stream_marker=""
+      if [ -n "$TARGET_STREAM_ARG" ]; then
+        _norm_ref=""
+        if [ -n "$TARGET_BRANCH_ARG" ]; then
+          case "$TARGET_BRANCH_ARG" in
+            refs/*) _norm_ref="$TARGET_BRANCH_ARG" ;;
+            *)      _norm_ref="refs/heads/$TARGET_BRANCH_ARG" ;;
+          esac
+          _stream_marker="[stream:${_norm_ref}#${TARGET_STREAM_ARG}]"
+        else
+          _stream_marker="[stream:${TARGET_STREAM_ARG}]"
+        fi
+      fi
       if [ -z "$_eff_title" ]; then
-        if [ -n "$TARGET_BRANCH_ARG" ] && [ -n "$TARGET_STREAM_ARG" ]; then
-          _eff_title="[Handoff] $TARGET_BRANCH_ARG ($TARGET_STREAM_ARG)"
+        if [ -n "$TARGET_BRANCH_ARG" ] && [ -n "$_stream_marker" ]; then
+          _eff_title="[Handoff] $TARGET_BRANCH_ARG $_stream_marker"
         elif [ -n "$TARGET_BRANCH_ARG" ]; then
           _eff_title="[Handoff] $TARGET_BRANCH_ARG"
-        elif [ -n "$TARGET_STREAM_ARG" ]; then
-          _eff_title="[Handoff] ($TARGET_STREAM_ARG)"
+        elif [ -n "$_stream_marker" ]; then
+          _eff_title="[Handoff] $_stream_marker"
         elif [ -n "$SLUG_ARG" ]; then
           _eff_title="[Handoff] $SLUG_ARG"
         else
           _eff_title="[Handoff] 外部设计交接"
         fi
-      elif [ -n "$TARGET_STREAM_ARG" ]; then
+      elif [ -n "$_stream_marker" ]; then
         _eff_title=$(perl -MEncode -e '
-          my ($t, $b, $s) = map { Encode::decode("UTF-8", $_ // "") } @ARGV;
-          my $qs = quotemeta(lc($s));
-          my $has_s = (lc($t) =~ /(?:^|[^A-Za-z0-9._-])$qs(?:$|[^A-Za-z0-9._-])/);
-          my $qb = quotemeta(lc($b));
-          my $has_b = !length($b) || (lc($t) =~ /(?:^|[^A-Za-z0-9._\/-])$qb(?:$|[^A-Za-z0-9._\/-])/);
-          if (!$has_s && !$has_b) {
-            $t .= " [$b ($s)]";
-          } elsif (!$has_s) {
-            $t .= " ($s)";
-          } elsif (!$has_b) {
-            $t .= " [$b]";
+          use strict; use warnings;
+          my ($t, $nref, $st, $mk) = map { Encode::decode("UTF-8", $_ // "") } @ARGV;
+          my $found = 0;
+          if (length($nref)) {
+            while ($t =~ /\[stream:\Q$nref\E#([^\]]+)\]/g) {
+              $found = 1 if lc($1) eq lc($st);
+            }
+          } else {
+            $found = 1 if $t =~ /\[stream:\Q$st\E\]/i;
           }
+          $t .= " $mk" unless $found;
           print Encode::encode("UTF-8", $t);
-        ' -- "$_eff_title" "$TARGET_BRANCH_ARG" "$TARGET_STREAM_ARG")
+        ' -- "$_eff_title" "${_norm_ref:-}" "$TARGET_STREAM_ARG" "$_stream_marker")
       fi
       CMD_ARR+=("--title" "$_eff_title")
       append_start_model_args
