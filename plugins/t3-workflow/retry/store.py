@@ -432,7 +432,7 @@ class RetryStore:
                 retained_nested = []
                 for wt in created_worktrees:
                     try:
-                        remove_worktree(self.repo, wt)
+                        remove_worktree(self.repo, wt, base_sha=snap["gitSha"])
                     except NestedGitRetainedError as nexc:
                         retained_nested.append(nexc.worktree_path or wt)
                     except (OSError, RuntimeError, subprocess.TimeoutExpired):
@@ -601,7 +601,7 @@ class RetryStore:
                 retained.append(cand["id"])
                 continue
             try:
-                remove_worktree(self.repo, wt)
+                remove_worktree(self.repo, wt, base_sha=session.get("snapshotSha", ""))
                 cleaned.append(cand["id"])
                 cand["worktreePath"] = ""
             except (OSError, RuntimeError, subprocess.TimeoutExpired):
@@ -698,6 +698,7 @@ class RetryStore:
                 has_pending_backup = bool(pending_backup_ref) and commit_exists(self.repo, pending_backup_ref)
                 pending_state = pending_adoption_state(
                     self.repo, pending.get("resultSha", ""), session.get("snapshotSha", ""), pending_backup_ref,
+                    write_started=bool(pending.get("writeStarted")),
                 )
                 if outcome == "cancelled" and not winner_id and not adopt:
                     if confirm_pending == "finalize":
@@ -728,6 +729,11 @@ class RetryStore:
                 else:
                     if confirm_pending == "abandon":
                         raise ValueError("confirm_pending='abandon' requires outcome='cancelled' without winner_id or adopt")
+                    if confirm_pending == "finalize" and pending_state == "unwritten":
+                        raise ValueError(
+                            f"cannot finalize pending adoption for {pending.get('winnerId')}: adoption never entered "
+                            f"write phase (checkout matches pre-adopt backup); retry without confirm_pending to adopt or cancel it"
+                        )
                     if pending_state == "uncertain" and confirm_pending != "finalize":
                         raise RuntimeError(
                             f"cannot auto-resume pending adoption for {pending.get('winnerId')}: checkout state is uncertain "
@@ -808,10 +814,22 @@ class RetryStore:
                             resultSha=target_sha,
                             backupId=orig_backup_id,
                             recordMetrics=effective_record_metrics,
+                            writeStarted=False,
                         )
                         self._write(data)
+
+                    def _mark_write_started():
+                        cur_data = self.load()
+                        cur_sess = next((s for s in cur_data["sessions"] if s["id"] == session_id), None)
+                        if cur_sess and isinstance(cur_sess.get("pendingResolution"), dict):
+                            cur_sess["pendingResolution"]["writeStarted"] = True
+                            self._write(cur_data)
+
                     try:
-                        adopt_info = adopt_worktree(self.repo, target_sha, session["snapshotSha"], orig_backup_id)
+                        adopt_info = adopt_worktree(
+                            self.repo, target_sha, session["snapshotSha"], orig_backup_id,
+                            on_before_apply=_mark_write_started,
+                        )
                     except AdoptPreMutationError:
                         # Checkout guaranteed untouched: clear pendingResolution without saving transient mutations and drop unused backup ref.
                         self._clear_pending_resolution(session_id, delete_backup_ref=orig_backup_ref)

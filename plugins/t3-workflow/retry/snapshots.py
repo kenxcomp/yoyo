@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
+import unicodedata
 
 REF_PREFIX = "refs/t3-snapshots/"
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -425,7 +427,7 @@ def create_candidate_worktree(repo, snapshot_sha, session_id, candidate_id):
     except Exception as orig_exc:
         retained_msg = ""
         try:
-            remove_worktree(top, str(dest))
+            remove_worktree(top, str(dest), base_sha=snapshot_sha)
         except NestedGitRetainedError as nexc:
             retained_msg = f"; {nexc}"
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
@@ -539,21 +541,34 @@ def _compose_direct_tree(top, live_sha, patch_bytes):
         return _git(top, "-c", "core.ignorecase=false", "write-tree", extra_env=env, isolate_config=True).stdout.strip()
 
 
-def _case_colliding_deletes(delta_raw):
-    """Return deleted paths that alias an added path case-insensitively (e.g. readme.md -> README.md on macOS APFS)."""
+def _case_colliding_deletes(top, delta_raw):
+    """Return deleted paths that alias an added path on the target filesystem (ASCII & Unicode casefold / APFS NFD)."""
     deleted = [p for p, (m1, m2, *_r) in delta_raw.items() if m2 == "000000"]
     added = [p for p, (m1, m2, *_r) in delta_raw.items() if m1 == "000000"]
     if not deleted or not added:
         return []
     added_set = set(added)
-    added_low = [p.lower() for p in added]
+    added_decoded = [p.decode("utf-8", errors="surrogateescape") for p in added]
+    added_folded = [unicodedata.normalize("NFD", s).casefold() for s in added_decoded]
     out = []
     for p in deleted:
         if p in added_set:
             continue
-        pl = p.lower()
-        if any(al == pl or al.startswith(pl + b"/") or pl.startswith(al + b"/") for al in added_low):
+        s = p.decode("utf-8", errors="surrogateescape")
+        sf = unicodedata.normalize("NFD", s).casefold()
+        if any(af == sf or af.startswith(sf + "/") or sf.startswith(af + "/") for af in added_folded):
             out.append(p)
+            continue
+        del_path = top / s
+        if os.path.lexists(del_path):
+            for a_str in added_decoded:
+                add_path = top / a_str
+                try:
+                    if os.path.lexists(add_path) and os.path.samefile(del_path, add_path):
+                        out.append(p)
+                        break
+                except OSError:
+                    pass
     return out
 
 
@@ -567,7 +582,7 @@ def _is_git_apply_check_phase_error(err_text):
 def _run_temp_index_apply(top, from_sha, to_tree, delta_raw):
     """Apply tree delta using a throwaway GIT_INDEX_FILE seeded from from_sha so real .git/index is never touched.
     Returns (ok, err_text, phase1_deletes_applied)."""
-    case_deletes = _case_colliding_deletes(delta_raw)
+    case_deletes = _case_colliding_deletes(top, delta_raw)
     with tempfile.TemporaryDirectory(prefix="t3-apply-") as tmp:
         apply_env = {"GIT_INDEX_FILE": str(Path(tmp) / "apply.idx")}
         # Seed temp index under the EXACT same user Git config as capture_tree_commit (honors autocrlf, filters, filemode).
@@ -614,18 +629,79 @@ def _run_temp_index_apply(top, from_sha, to_tree, delta_raw):
         return True, "", []
 
 
-def pending_adoption_state(repo, result_sha, base_sha, orig_backup_ref=""):
+def _build_partial_restore_tree(top, after_sha, live_sha, restore_paths):
+    """Build a tree identical to after_sha except restore_paths are reset to their exact live_sha entries."""
+    live_entries = {}
+    raw_ls = _git_bytes(top, "--no-optional-locks", "ls-tree", "-r", "-z", live_sha, isolate_config=True).stdout
+    for rec in raw_ls.split(b"\x00"):
+        if b"\t" in rec:
+            meta, pb = rec.split(b"\t", 1)
+            parts = meta.decode("ascii", errors="replace").split()
+            if len(parts) >= 3:
+                live_entries[pb] = (parts[0], parts[2])
+    with tempfile.TemporaryDirectory(prefix="t3-rb-") as tmp:
+        env = {"GIT_INDEX_FILE": str(Path(tmp) / "rb.idx")}
+        _git(top, "-c", "core.ignorecase=false", "read-tree", after_sha, extra_env=env, isolate_config=True)
+        to_remove = [p for p in restore_paths if p not in live_entries]
+        if to_remove:
+            _git_bytes(
+                top, "-c", "core.ignorecase=false", "update-index", "--force-remove", "-z", "--stdin",
+                extra_env=env, input_bytes=b"\x00".join(to_remove) + b"\x00", isolate_config=True,
+            )
+        for p in restore_paths:
+            if p in live_entries:
+                mode, oid = live_entries[p]
+                rel = p.decode("utf-8", errors="surrogateescape")
+                _git(
+                    top, "-c", "core.ignorecase=false", "update-index", "--add", "--cacheinfo",
+                    f"{mode},{oid},{rel}", extra_env=env, isolate_config=True,
+                )
+        return _git(top, "-c", "core.ignorecase=false", "write-tree", extra_env=env, isolate_config=True).stdout.strip()
+
+
+def _changed_gitlinks(top, wt_target, base_sha):
+    """Return sorted gitlink paths added, changed, or removed in wt_target (HEAD or index) relative to base_sha."""
+    if not base_sha or not commit_exists(top, base_sha):
+        return []
+    base_gl = _gitlinks_in_tree(top, base_sha)
+    changed = set()
+    # Check HEAD gitlinks inside wt_target (catches hooks that committed a gitlink without initializing nested .git).
+    head_proc = _git(wt_target, "--no-optional-locks", "rev-parse", "--verify", "HEAD", check=False, isolate_config=True)
+    if head_proc.returncode == 0 and head_proc.stdout.strip():
+        head_gl = _gitlinks_in_tree(wt_target, head_proc.stdout.strip())
+        for p in set(base_gl) | set(head_gl):
+            if base_gl.get(p) != head_gl.get(p):
+                changed.add(p)
+    # Also check staged index gitlinks inside wt_target.
+    idx_proc = _git_bytes(wt_target, "--no-optional-locks", "ls-files", "--stage", "-z", check=False, isolate_config=True)
+    if idx_proc.returncode == 0:
+        idx_gl = {}
+        for rec in idx_proc.stdout.split(b"\x00"):
+            if b"\t" not in rec:
+                continue
+            meta, path_b = rec.split(b"\t", 1)
+            parts = meta.decode("ascii", errors="replace").split()
+            if len(parts) >= 2 and parts[0] == "160000":
+                idx_gl[path_b.decode("utf-8", errors="replace")] = parts[1]
+        for p in set(base_gl) | set(idx_gl):
+            if base_gl.get(p) != idx_gl.get(p):
+                changed.add(p)
+    return sorted(changed)
+
+
+def pending_adoption_state(repo, result_sha, base_sha, orig_backup_ref="", *, write_started=False):
     """Classify an unfinished adoption as 'unwritten', 'landed', or 'uncertain' without mutating checkout."""
     try:
         top, common = repo_paths(repo)
         if not orig_backup_ref or not commit_exists(top, orig_backup_ref):
-            return "unwritten"
+            return "uncertain" if write_started else "unwritten"
         if not commit_exists(top, result_sha) or not commit_exists(top, base_sha):
             return "uncertain"
         with _checkout_adopt_lock(common, top):
             live_sha = capture_tree_commit(top, message="t3-retry pending state check")["snapshotSha"]
             if _trees_equal(top, live_sha, orig_backup_ref):
-                return "unwritten"
+                # Once the write phase started, tree == backup cannot distinguish 'unwritten' from 'wrote then user reverted all'.
+                return "uncertain" if write_started else "unwritten"
             if _trees_equal(top, base_sha, result_sha):
                 return "landed"
             patch_bytes = _diff_patch(top, base_sha, result_sha)
@@ -638,7 +714,7 @@ def pending_adoption_state(repo, result_sha, base_sha, orig_backup_ref=""):
         return "uncertain"
 
 
-def adopt_worktree(repo, result_sha, base_sha, backup_id):
+def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=None):
     """Atomically apply a pinned result commit onto repo without touching the staging index (serialized per checkout)."""
     _check_id(backup_id, "backup_id")
     applying = False
@@ -699,12 +775,29 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id):
                     f"(checkout and index untouched; backup at {backup['gitRef']})"
                 )
 
+            # Record original POSIX permissions (e.g. 0o600) of existing target files so rollback restores exact modes.
+            saved_modes = {}
+            for path_b in final_raw:
+                full = top / path_b.decode("utf-8", errors="surrogateescape")
+                try:
+                    st = os.lstat(full)
+                    if stat.S_ISREG(st.st_mode):
+                        saved_modes[path_b] = stat.S_IMODE(st.st_mode)
+                except OSError:
+                    pass
+
+            if on_before_apply is not None:
+                on_before_apply()
             applying = True
             ok, err, phase1_deletes = _run_temp_index_apply(top, live_sha, final_tree, final_raw)
             if not ok:
-                # Observe actual working tree under the adopt lock; never guess pre- vs post-mutation from generic errno text.
+                # Observe target paths under the adopt lock; ignore unrelated concurrent saves outside target_paths.
                 after_sha = capture_tree_commit(top, message="t3-retry post-apply check")["snapshotSha"]
-                if _trees_equal(top, live_sha, after_sha):
+                diff_after = _diff_tree_raw(top, live_sha, after_sha)
+                phase1_set = set(phase1_deletes)
+                target_paths = set(final_raw.keys()) | phase1_set
+                target_diff = {p: v for p, v in diff_after.items() if p in target_paths}
+                if not target_diff:
                     raise AdoptPreMutationError(
                         f"adoption aborted before modifying checkout (checkout and index untouched): {err}"
                     )
@@ -712,21 +805,39 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id):
                     raise AdoptPreMutationError(
                         f"working tree changed externally before apply (checkout and index untouched): {err}"
                     )
-                # Check whether every on-disk difference is strictly owned by this partial write; if so, roll back cleanly.
-                diff_after = _diff_tree_raw(top, live_sha, after_sha)
-                phase1_set = set(phase1_deletes)
-                all_owned = bool(diff_after) and all(
-                    (p in final_raw and (am2, as2) == (final_raw[p][1], final_raw[p][3]))
-                    or (p in phase1_set and am2 == "000000")
-                    for p, (_am1, am2, _as1, as2, _ast) in diff_after.items()
-                )
-                if all_owned:
+                # Partition target changes into owned partial writes vs unexpected/foreign target edits; roll back owned paths only.
+                owned_paths = []
+                foreign_targets = []
+                for p, (_am1, am2, _as1, as2, _ast) in target_diff.items():
+                    # During write-phase abort, git apply may have already written final_raw[p] OR unlinked p before recreating it.
+                    is_owned = (
+                        (p in final_raw and ((am2, as2) == (final_raw[p][1], final_raw[p][3]) or am2 == "000000"))
+                        or (p in phase1_set and am2 == "000000")
+                    )
+                    if is_owned:
+                        owned_paths.append(p)
+                    else:
+                        foreign_targets.append(p)
+                if owned_paths:
+                    rb_tree = _build_partial_restore_tree(top, after_sha, live_sha, owned_paths)
                     rb_ok, _rb_err, _ = _run_temp_index_apply(
-                        top, after_sha, live_sha, _diff_tree_raw(top, after_sha, live_sha),
+                        top, after_sha, rb_tree, _diff_tree_raw(top, after_sha, rb_tree),
                     )
                     if rb_ok:
+                        modes_ok = True
+                        for p in owned_paths:
+                            if p in saved_modes:
+                                full = top / p.decode("utf-8", errors="surrogateescape")
+                                try:
+                                    os.chmod(full, saved_modes[p])
+                                    if stat.S_IMODE(os.lstat(full).st_mode) != saved_modes[p]:
+                                        modes_ok = False
+                                except OSError:
+                                    modes_ok = False
                         post_rb = capture_tree_commit(top, message="t3-retry rollback verify")["snapshotSha"]
-                        if _trees_equal(top, post_rb, live_sha):
+                        post_diff = _diff_tree_raw(top, live_sha, post_rb)
+                        owned_restored = all(p not in post_diff for p in owned_paths)
+                        if modes_ok and owned_restored and not foreign_targets:
                             raise AdoptPreMutationError(
                                 f"adoption failed mid-write and rolled back cleanly (checkout and index untouched): {err}"
                             )
@@ -759,9 +870,9 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id):
     )
 
 
-def remove_worktree(repo, wt_path, *, allow_nested_git=False):
+def remove_worktree(repo, wt_path, *, allow_nested_git=False, base_sha=""):
     """Safely remove ONLY worktrees located inside <git-common-dir>/t3-retry-worktrees/.
-    Refuses to delete worktrees containing initialized nested Git repos unless allow_nested_git=True."""
+    Refuses to delete worktrees containing initialized nested Git repos or gitlink changes unless allow_nested_git=True."""
     if not wt_path:
         return False
     top, common = repo_paths(repo)
@@ -772,11 +883,13 @@ def remove_worktree(repo, wt_path, *, allow_nested_git=False):
     if target.exists():
         if not allow_nested_git:
             nested = _find_nested_git_repos(target)
-            if nested:
+            changed_gl = _changed_gitlinks(top, target, base_sha)
+            protected = sorted(set(nested) | set(changed_gl))
+            if protected:
                 raise NestedGitRetainedError(
-                    f"refusing to delete worktree containing nested git repo(s) ({', '.join(nested)}): {target}",
+                    f"refusing to delete worktree containing nested git repo / gitlink changes ({', '.join(protected)}): {target}",
                     worktree_path=str(target),
-                    nested_repos=nested,
+                    nested_repos=protected,
                 )
         proc = _git(top, "worktree", "remove", "--force", str(target), check=False)
         if proc.returncode != 0 and target.exists():
