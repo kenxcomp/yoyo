@@ -140,13 +140,16 @@ class Contributions(unittest.TestCase):
         state.symlink_to(state.rename(self.home / "other-state"))
         self.assertEqual(report(self.key, 30, repo=self.repo)["plans"]["coverage"]["unknown_current"], 1)
 
-    def test_adoption_and_reporting_share_native_reveal_check(self):
+    def test_annotation_and_reporting_share_round_and_reveal_checks(self):
         import ast
-        for name, entry in (("contribution.py", "annotate"), ("contribution_report.py", "plans")):
+        for name, entry, check in (("contribution.py", "annotate", "current_reveals"),
+                                   ("contribution_report.py", "plans", "current_reveals"),
+                                   ("contribution.py", "_prior_locked", "grouped_events"),
+                                   ("contribution_report.py", "rounds", "grouped_events")):
             source = Path(__file__).with_name(name).read_text()
             self.assertNotIn("planning-state.json", source)
             function = next(f for f in ast.parse(source).body if isinstance(f, ast.FunctionDef) and f.name == entry)
-            self.assertTrue(any(isinstance(n, ast.Call) and getattr(n.func, "id", "") == "current_reveals"
+            self.assertTrue(any(isinstance(n, ast.Call) and getattr(n.func, "id", "") == check
                                 for n in ast.walk(function)))
 
     def test_failed_round_unmatched_and_duplicate_candidates(self):
@@ -197,6 +200,20 @@ class Contributions(unittest.TestCase):
         reviews = report(self.key, 30)["reviews"]
         self.assertEqual(reviews["team"]["known_misses"], 1)
         self.assertEqual(reviews["coverage"].get("unverifiable_misses", 0), 0)
+
+    def test_mixed_scope_history_cannot_establish_a_prior_report(self):
+        with patch("time.time_ns", return_value=time.time_ns() - 1_000_000):
+            self.capture(START)
+            self.assertTrue(record(self.key, "bound", dict(IDS, kind="cr_finding", finding="C1",
+                            severity="P1", outcome="confirmed", slot="reviewer", evidence="location")))
+        self.ids = dict(IDS, round="2")
+        self.capture(START, SLOT, dict(kind="cr_end", status="completed", findings=0))
+        miss = dict(kind="cr_miss", status="confirmed", severity="P1", revision=1, source="review",
+                    finding="C1", existed=True, in_scope=True, unreported=True, **PROOF, **BASE)
+        self.cli("annotate", rows=[miss])
+        result = report(self.key, 30)
+        self.assertEqual(result["scan"]["ambiguous_rounds"], 1)
+        self.assertEqual(result["reviews"]["team"]["known_misses"], 1)
 
     def test_partial_review_allows_verified_claims_but_not_team_misses(self):
         self.capture(dict(START, slots=["reviewer", "other"]), SLOT,

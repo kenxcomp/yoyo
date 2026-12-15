@@ -28,17 +28,13 @@ def rounds(project, since, now, health, min_followup_days):
             if health["excluded_cases"] <= 10:
                 health.setdefault("excluded_case_refs", []).append(folder.name[:16])
             continue
-        for events in grouped_events(rows, now).values():
-            groups = {e["kind"].split("_")[0] for e in events} - {"context"}
-            if len(groups) != 1 or len({e["scope"] for e in events}) != 1:
-                health["ambiguous_rounds"] += 1
-                continue
+        for group, events in grouped_events(rows, now, health).values():
             context_only = min(e["at"] for e in events) < since
             if context_only:
                 health["before_window"] += 1
-                if "plan" in groups:
+                if group == "plan":
                     continue
-            elif min_followup_days and "cr" in groups:
+            elif min_followup_days and group == "cr":
                 end = next((e for e in events if e["kind"] == "cr_end"), None)
                 # Old open rounds are missing evidence, not recent completions.
                 anchor = close_time(end) if end else min(e["at"] for e in events)
@@ -59,7 +55,7 @@ def rounds(project, since, now, health, min_followup_days):
                     for attr in ("risk", "problem"):
                         if attr in context:
                             event[attr] = context[attr]
-            yield groups.pop(), events
+            yield group, events
 
 
 def apply_receipt(route, receipt):

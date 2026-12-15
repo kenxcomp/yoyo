@@ -231,6 +231,7 @@ ensure_state() {
   mkdir -p "$STATE_DIR/rounds" || die "cannot create $STATE_DIR"
   validate_branch_ownership
   recover_pending_tx
+  inspect_active_round recover
   if [ ! -f "$STATE" ]; then
     tmp="$STATE.tmp.$$"
     {
@@ -1438,9 +1439,8 @@ compute_reopen_breached() {
 validate_risk_pending_state() {
   _vr_head="$1"; _vr_base_sha="${2:-}"
   RISK_VALID_ERR=""
-  _vr_ar=$(sget active_round_dir)
-  if [ -n "$_vr_ar" ] && [ -d "$_vr_ar" ] && [ ! -f "$_vr_ar/finished" ]; then
-    RISK_VALID_ERR="active round in progress ($_vr_ar) — finish or cancel-round first"
+  if [ -n "$ROUND_BLOCKER" ]; then
+    RISK_VALID_ERR="$ROUND_BLOCKER"
     return 1
   fi
   _vr_fp=$(sget risk_pending_fp); _vr_rnd=$(sget risk_pending_round); _vr_cls=$(sget risk_pending_classes)
@@ -1487,9 +1487,8 @@ validate_risk_pending_state() {
 validate_p1_appeal_pending_state() {
   _vp_head="$1"; _vp_base_sha="${2:-}"
   P1_APPEAL_VALID_ERR=""
-  _vp_ar=$(sget active_round_dir)
-  if [ -n "$_vp_ar" ] && [ -d "$_vp_ar" ] && [ ! -f "$_vp_ar/finished" ]; then
-    P1_APPEAL_VALID_ERR="active round in progress ($_vp_ar) — finish or cancel-round first"
+  if [ -n "$ROUND_BLOCKER" ]; then
+    P1_APPEAL_VALID_ERR="$ROUND_BLOCKER"
     return 1
   fi
   _vp_fp=$(sget p1_appeal_pending_fp); _vp_rnd=$(sget p1_appeal_pending_round); _vp_cls=$(sget p1_appeal_pending_classes)
@@ -1541,9 +1540,8 @@ validate_p1_appeal_pending_state() {
 validate_dispute_pending_state() {
   _vd_head="$1"; _vd_base_sha="${2:-}"
   DISPUTE_VALID_ERR=""
-  _vd_ar=$(sget active_round_dir)
-  if [ -n "$_vd_ar" ] && [ -d "$_vd_ar" ] && [ ! -f "$_vd_ar/finished" ]; then
-    DISPUTE_VALID_ERR="active round in progress ($_vd_ar) — finish or cancel-round first"
+  if [ -n "$ROUND_BLOCKER" ]; then
+    DISPUTE_VALID_ERR="$ROUND_BLOCKER"
     return 1
   fi
   _vd_fp=$(sget dispute_pending_fp); _vd_rnd=$(sget dispute_pending_round); _vd_cls=$(sget dispute_pending_classes)
@@ -1650,7 +1648,7 @@ cmd_init() {
     "$(snum rounds_total)" "$(snum rounds_in_cycle)" "$(snum dirty_since_step_back)" "$(snum step_backs_done)"
   printf 'CLEAN_STREAK=%s\nLAST_CLEAN_HEAD=%s\nLAST_CLEAN_MODE=%s\nLAST_REVIEWED_HEAD=%s\nCONVERGED_HEAD=%s\nCONVERGED_BASE_SHA=%s\nCLASSES=%s\n' \
     "$(snum clean_streak)" "$(sget last_clean_head)" "$(sget last_clean_mode)" "$(sget last_reviewed_head)" "$conv_head" "$conv_base" "$(( $(snum next_class_id) - 1 ))"
-  ar=$(sget active_round_dir)
+  ar="$ACTIVE_ROUND"
   if [ -n "$ar" ] && [ -d "$ar" ]; then printf 'ACTIVE_ROUND=%s\n' "$ar"; fi
   return 0
 }
@@ -1702,8 +1700,8 @@ cmd_next() {
   fi
 
   # Priority 1: pending active_round exists
-  ar=$(sget active_round_dir)
-  if round_still_open "$ar"; then
+  ar="$ACTIVE_ROUND"
+  if [ -n "$ar" ]; then
     printf 'PURPOSE=resume\nROUND_DIR=%s\nREASON=active round in progress — resume or cancel before starting another\n' "$ar"
     return 0
   fi
@@ -1947,8 +1945,8 @@ cmd_prepare() {
   [ -n "$slots" ] || die "prepare: --slots is required (comma-separated slot ids)"
   [ -n "$owner" ] || die "prepare: --owner <parent-thread-id> is required"
 
-  ar=$(sget active_round_dir)
-  if round_still_open "$ar"; then
+  ar="$ACTIVE_ROUND"
+  if [ -n "$ar" ]; then
     die "prepare: an active round is already open: $ar (resume or cancel-round first)"
   fi
 
@@ -2349,7 +2347,7 @@ cmd_record_result() {
 cmd_round_summary() {
   resolve_paths; ensure_state
   d="${1:-}"
-  [ -n "$d" ] || d=$(sget active_round_dir)
+  [ -n "$d" ] || d="$ACTIVE_ROUND"
   [ -n "$d" ] || die "round-summary: no round specified and no active round"
   d=$(validate_round_dir "$d")
   af="$d/active_round.json"; [ -f "$af" ] || die "round-summary: missing $af"
@@ -2374,7 +2372,7 @@ cmd_round_summary() {
 }
 
 release_aborted_round() {
-  if [ "$(sget active_round_dir)" = "$1" ]; then
+  if [ "$ACTIVE_ROUND" = "$1" ]; then
     stmp="$STATE.tmp.$$"
     build_state_file "$stmp" "active_round_dir="
     mv "$stmp" "$STATE" || { rm -f "$stmp"; die "cannot release aborted round"; }
@@ -2382,20 +2380,30 @@ release_aborted_round() {
   observe_cr cancel "$1"
 }
 
-# A crash after the seal rename can leave the branch pointing at a closed
-# round. Under the branch lock, finish releasing it without rewriting the seal.
-round_still_open() {
-  [ -n "$1" ] && [ -d "$1" ] && [ ! -f "$1/finished" ] || return 1
-  [ "$(validate_round_dir "$1")" = "$1" ] || die "invalid active round"
+# Inspect once after transaction recovery. Only locked commands may finish
+# an interrupted release. Diagnostics and the final gate are read-only.
+inspect_active_round() {
+  ACTIVE_ROUND=$(sget active_round_dir)
+  ROUND_BLOCKER=""
+  if [ -z "$ACTIVE_ROUND" ] || [ ! -d "$ACTIVE_ROUND" ] || [ -f "$ACTIVE_ROUND/finished" ]; then
+    ACTIVE_ROUND=""
+    return 0
+  fi
+  [ "$(validate_round_dir "$ACTIVE_ROUND")" = "$ACTIVE_ROUND" ] || die "invalid active round"
   if perl -MJSON::PP -e '
     open(my $fh, "<:raw", $ARGV[0]) or die "cannot read active round\n";
     local $/; my $round = decode_json(<$fh>);
     exit (($round->{status} // "") =~ /\A(?:drifted|cancelled)\z/ ? 0 : 1);
-  ' -- "$1/active_round.json"; then
-    release_aborted_round "$1"
-    return 1
+  ' -- "$ACTIVE_ROUND/active_round.json"; then
+    if [ "${1:-}" = recover ]; then
+      release_aborted_round "$ACTIVE_ROUND"
+    else
+      ROUND_BLOCKER="closed review needs recovery — run next first"
+    fi
+    ACTIVE_ROUND=""
+  else
+    ROUND_BLOCKER="active round in progress ($ACTIVE_ROUND) — finish or cancel-round first"
   fi
-  return 0
 }
 
 # Both explicit cancellation and HEAD drift close the round. Only a new
@@ -2485,7 +2493,7 @@ cmd_finish() {
       cat "$REPLAYED_TX_ROUND/verdict"
       return 0
     fi
-    d=$(sget active_round_dir)
+    d="$ACTIVE_ROUND"
     [ -n "$d" ] || die "finish: no round dir given and no active round"
     d=$(validate_round_dir "$d")
   fi
@@ -3270,7 +3278,7 @@ cmd_finish() {
       ;;
   esac
 
-  cur_ar=$(sget active_round_dir); new_ar="$cur_ar"
+  cur_ar="$ACTIVE_ROUND"; new_ar="$cur_ar"
   [ "$cur_ar" = "$d" ] && new_ar=""
   new_next_id=$(snum next_class_id); is_uint "$nxt" && new_next_id="$nxt"
 
@@ -3637,10 +3645,7 @@ cmd_downgrade_p1() {
       || die "downgrade-p1: invalid --autonomous-session id '$auto_sess_clean'"
   fi
 
-  ar=$(sget active_round_dir)
-  if [ -n "$ar" ] && [ -d "$ar" ] && [ ! -f "$ar/finished" ]; then
-    die "downgrade-p1: active round in progress ($ar) — finish or cancel-round first"
-  fi
+  [ -z "$ROUND_BLOCKER" ] || die "downgrade-p1: $ROUND_BLOCKER"
 
   head=$(git rev-parse HEAD) || die "downgrade-p1: cannot resolve HEAD"
   lfr=$(snum latest_finished_round)
@@ -3861,10 +3866,7 @@ cmd_accept_risk() {
       || die "accept-risk: invalid --autonomous-session id '$auto_sess_clean'"
   fi
 
-  ar=$(sget active_round_dir)
-  if [ -n "$ar" ] && [ -d "$ar" ] && [ ! -f "$ar/finished" ]; then
-    die "accept-risk: active round in progress ($ar) — finish or cancel-round first"
-  fi
+  [ -z "$ROUND_BLOCKER" ] || die "accept-risk: $ROUND_BLOCKER"
 
   head=$(git rev-parse HEAD) || die "accept-risk: cannot resolve HEAD"
   lfr=$(snum latest_finished_round)
@@ -4515,6 +4517,7 @@ cmd_diagnose() {
     return 0
   fi
 
+  inspect_active_round
   head=$(git rev-parse HEAD) || die "diagnose: cannot resolve HEAD"
   ric=$(snum rounds_in_cycle); dsb=$(snum dirty_since_step_back); sbd=$(snum step_backs_done)
   rb=""
@@ -4738,8 +4741,9 @@ cmd_reset() {
   [ -d "$STATE_DIR" ] || { printf 'NOTHING_TO_RESET\n'; return 0; }
   validate_branch_ownership
   recover_pending_tx
-  ar=$(sget active_round_dir)
-  if round_still_open "$ar"; then
+  inspect_active_round recover
+  ar="$ACTIVE_ROUND"
+  if [ -n "$ar" ]; then
     die "an active round is open ($ar) — cancel-round first"
   fi
   dest="$STATE_DIR.archived-$(date -u +%Y%m%dT%H%M%SZ)"
@@ -4807,9 +4811,9 @@ cmd_verify_final_gate() {
     exit 1
   fi
   resolve_knobs "$ign_arg"
-  ar=$(sget active_round_dir)
-  if [ -n "$ar" ] && [ -d "$ar" ] && [ ! -f "$ar/finished" ]; then
-    printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=0\nREASON=active review round still open (%s)\n' "$head" "$base_sha" "$ar"
+  inspect_active_round
+  if [ -n "$ROUND_BLOCKER" ]; then
+    printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=0\nREASON=%s\n' "$head" "$base_sha" "$ROUND_BLOCKER"
     exit 1
   fi
   bch=$(sget base_converged_head); bcb=$(sget base_converged_base_sha); bcp=$(sget base_converged_skip_p3)

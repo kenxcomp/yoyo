@@ -148,30 +148,41 @@ def record(project, scope, raw):
     return publish(project, OWNER, raw["case"], row)
 
 
-def grouped_events(rows, now):
+def grouped_events(rows, now, health=None):
+    """Only unambiguous rounds can establish prior knowledge or support feedback."""
     grouped = {}
     for row in rows:
         if row["kind"] == "contribution" and row["timestamp_ms"] <= now:
             data = row["data"]
             grouped.setdefault(data["round"], []).append(dict(data, at=row["timestamp_ms"], scope=row["scope"]))
-    return grouped
+    eligible = {}
+    for number, events in grouped.items():
+        groups = {e["kind"].split("_")[0] for e in events} - {"context"}
+        if len(groups) != 1 or len({e["scope"] for e in events}) != 1:
+            if health is not None:
+                health["ambiguous_rounds"] += 1
+            continue
+        eligible[number] = groups.pop(), events
+    return eligible
 
 
 def _prior_locked(folder, number):
     rows, health = _records(folder)
     # Unpublished .pending files never participate in the original round.
     require(not health["malformed"] and not health["conflicts"], "unreliable case")
-    matches = [x for x in rows if x["kind"] == "contribution" and x["data"]["round"] == number]
-    require(matches and len({x["scope"] for x in matches}) == 1, "missing or inconsistent round")
-    return matches[0]["scope"], [x["data"] for x in matches], rows
-
-
-def _check_prior_reports(rows, miss):
     groups = grouped_events(rows, time.time_ns() // 1_000_000)
-    require(miss["round"] in groups, "missing review")
-    target = review_order(groups[miss["round"]])
-    for events in groups.values():
-        if review_order(events) < target:
+    require(number in groups, "missing or inconsistent round")
+    _, events = groups[number]
+    # Keep storage metadata out of normalized annotation identity checks.
+    matches = [x["data"] for x in rows if x["kind"] == "contribution" and x["data"]["round"] == number]
+    require(len(matches) == len(events), "round contains future receipts")
+    return events[0]["scope"], matches, groups
+
+
+def _check_prior_reports(groups, miss):
+    target = review_order(groups[miss["round"]][1])
+    for group, events in groups.values():
+        if group == "cr" and review_order(events) < target:
             require(not any(e["kind"] == "cr_finding" and e["finding"] == miss["finding"]
                             for e in events), "already reported in earlier review")
 
@@ -213,10 +224,10 @@ def annotate(project, raw, *, repo=None):
     # Exclude native appends and competing revisions until the validated
     # annotation is visible. Do not recursively lock via record() or load().
     with directory(project, OWNER, entry["case"], exclusive=True, create=False) as folder:
-        scope, rows, case_rows = _prior_locked(folder, number)
+        scope, rows, groups = _prior_locked(folder, number)
         data = _validate_annotation(entry, rows)
         if data["kind"] == "cr_miss" and data["status"] == "confirmed":
-            _check_prior_reports(case_rows, data)
+            _check_prior_reports(groups, data)
         if not collection_enabled():
             return False
         if data["kind"] == "plan_adoption":

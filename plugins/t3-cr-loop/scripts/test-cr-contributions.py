@@ -318,11 +318,34 @@ class ReviewCapture(unittest.TestCase):
         sealed = seal.read_bytes()
         self.assertEqual(json.loads(sealed)["status"], "drifted")
         state.write_bytes(active)
+        for action in ("diagnose", "verify-final-gate"):
+            with self.subTest(action=action):
+                result = subprocess.run(["bash", self.scripts / "t3-cr-state.sh", action, "--base", "main"],
+                                        capture_output=True, text=True, cwd=self.repo, env=self.env)
+                self.assertEqual(result.returncode, int(action == "verify-final-gate"))
+                self.assertIn("run next", result.stdout)
+                self.assertEqual(state.read_bytes(), active)
+        for args in (("accept-risk", "missing", "--all"), ("downgrade-p1", "missing", "--all"),
+                     ("adjudicate-scope", "missing", "--classes", "C1", "--decision", "must-fix",
+                      "--user-confirmed", "--evidence", "fixture")):
+            with self.subTest(action=args[0]):
+                state.write_bytes(active)
+                result = subprocess.run(["bash", self.scripts / "t3-cr-state.sh", *args, "--reason", "fixture"],
+                                        capture_output=True, text=True, cwd=self.repo, env=self.env)
+                self.assertEqual(result.returncode, 2)  # No valid pending decision.
+                self.assertNotIn("active round", result.stderr)
+                self.assertNotIn(str(self.directory), state.read_text())
+                self.assertEqual(seal.read_bytes(), sealed)
+        state.write_bytes(active)
         self.assertNotEqual(self.cr("next", "--base", "main")["PURPOSE"], "resume")
         self.assertNotIn(str(self.directory), state.read_text())
         self.prepare("A")
         self.assertEqual(seal.read_bytes(), sealed)
         self.assertEqual(self.rows("cr_end"), [end])
+
+    def test_round_pointer_is_classified_once(self):
+        source = (SCRIPTS / "t3-cr-state.sh").read_text()
+        self.assertEqual(source.count("$(sget active_round_dir)"), 1)
 
     def test_optional_observer_does_not_gate(self):
         self.scripts = self.home / "plugins/t3-cr-loop/scripts"

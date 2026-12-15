@@ -149,7 +149,9 @@ only after checking the original review and subsequent evidence.
   source `test|review|feedback|rollback`, and contiguous revisions from 1.
   Confirm the issue existed on this baseline, was in scope and was unreported.
   A class reported in this or an earlier round of the same case cannot be
-  relabeled a miss. A later discovery can document an earlier omission.
+  relabeled a miss. Both annotation and reporting exclude rounds with mixed
+  collection scopes from that history. Check `scan.ambiguous_rounds` before
+  interpreting omissions. A later discovery can document an earlier omission.
   Use `withdrawn` to retract,
   `new_change` or `out_of_scope` for unrelated regressions, and the original
   class ID for `unfixed` or `accepted_risk`.
