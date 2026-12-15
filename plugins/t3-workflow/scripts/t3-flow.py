@@ -126,7 +126,8 @@ def worker(root, args, head, current):
             wake_target = None
             if group_id:
                 g = groups.find_group(root, group_id=group_id, strict=True)
-                require(g is not None and g.get("activeDispatcherThreadId"), "missing active group dispatcher")
+                require(g is not None and g.get("status", "active") == "active"
+                        and g.get("activeDispatcherThreadId"), "missing active group dispatcher")
                 wake_target = g["activeDispatcherThreadId"]
             card = cards.context_card(cmd, state.project(checked, "stage" + str(stage), wake=wake_target),
                                       critical=r.get("strategy") == "critical", recovery=r.get("recoveryTest"),
@@ -307,7 +308,8 @@ def _run_fenced_flow(root, args):
                         "cannot mix legacy v1 record with grouped v2 write")
             event = read_result(args, r) if args.op == "consume" else None
             group_commands.check_flow_write_fence(
-                live_group, r, op=args.op, dispatcher_thread=args.dispatcher_thread,
+                live_group, r, op=args.op, group_id=group_id,
+                dispatcher_thread=args.dispatcher_thread,
                 epoch=args.epoch, command_id=args.command_id,
                 stage=getattr(args, "stage", None),
                 launch=True if launch_obj is not None else None,

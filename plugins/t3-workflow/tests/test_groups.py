@@ -379,11 +379,14 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
         # Group validate accepts valid group-command
         self.assertTrue(self._flow(self.repo, "group", "validate", "group-command", str(bad_cmd))["valid"])
         # Idempotent submit same digest; conflict on different digest
-        s1 = group_commands.submit(self.repo, json.loads(bad_cmd.read_text()))
-        s2 = group_commands.submit(self.repo, json.loads(bad_cmd.read_text()))
+        launch_pay = {"goal": "Minimal v2 brief", "branch": "feat/t1", "dirty": "clean",
+                      "meta": {"targetBranch": "main"}}
+        s1 = group_commands.submit(self.repo, json.loads(bad_cmd.read_text()), payload=launch_pay)
+        s2 = group_commands.submit(self.repo, json.loads(bad_cmd.read_text()), payload=launch_pay)
         self.assertTrue(s2["idempotent"])
         with self.assertRaises(ValueError):
-            group_commands.submit(self.repo, dict(json.loads(bad_cmd.read_text()), evidenceRef="e2-diff"))
+            group_commands.submit(self.repo, dict(json.loads(bad_cmd.read_text()), evidenceRef="e2-diff"),
+                                  payload=launch_pay)
         # Terminal notifications must be terminal=True; decision.required terminal=False
         n_ack = {"version": 1, "groupId": gid, "notificationId": "n1", "kind": "ack",
                  "terminal": True, "epoch": 1, "summary": "Command queued"}
@@ -818,7 +821,7 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
         # Crash recovery after permit_committed on cmd-m1: live PR state degraded (CI rerun / blocking comment / closed) -> REFUSE merge (D18)
         base_obs = {
             "prState": "open", "isDraft": False, "hasMergeConflicts": False,
-            "targetBranchAllowed": True, "headSha": self.base_sha,
+            "baseBranch": "main", "targetBranchAllowed": True, "headSha": self.base_sha,
             "codexReviewClean": True, "unresolvedThreads": 0,
             "blockingCommentsCount": 0, "ciAllRequiredPassed": True,
             "prNumber": 42, "prUrl": "https://github.com/org/repo/pull/42",
@@ -936,9 +939,10 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
         group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-auto-pr")
         # Unpermitted autonomous pr.merge MUST be held
         obs77 = {"prState": "open", "isDraft": False, "hasMergeConflicts": False,
-                 "targetBranchAllowed": True, "headSha": self.base_sha, "codexReviewClean": True,
-                 "unresolvedThreads": 0, "blockingCommentsCount": 0, "ciAllRequiredPassed": True,
-                 "prNumber": 77, "prUrl": "https://github.com/org/repo/pull/77"}
+                 "baseBranch": "main", "targetBranchAllowed": True, "headSha": self.base_sha,
+                 "codexReviewClean": True, "unresolvedThreads": 0, "blockingCommentsCount": 0,
+                 "ciAllRequiredPassed": True, "prNumber": 77,
+                 "prUrl": "https://github.com/org/repo/pull/77"}
         unperm = group_commands.verify_merge_gate(
             self.repo, group_id=gid, command_id="cmd-auto-pr", dispatcher_thread="D1", epoch=1, pr_observation=obs77
         )
@@ -1061,18 +1065,14 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
                 run_idle=True, confirm_organized=True,
             )
 
-        # C4: prNumber-only pr.merge (without prUrl or repository) MUST hold against cross-repo confusion!
-        group_commands.submit(self.repo, {
-            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
-            "commandId": "cmd-pr-noid", "op": "pr.merge", "authSource": "user-confirmed",
-            "evidenceRef": "u", "taskId": "t-pr", "expectedHeadSha": self.base_sha, "prNumber": 77,
-        })
-        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-pr-noid")
-        v_noid = group_commands.verify_merge_gate(
-            self.repo, group_id=gid, command_id="cmd-pr-noid", dispatcher_thread="D1", epoch=1, pr_observation=obs77
-        )
-        self.assertFalse(v_noid["allowed"])
-        self.assertIn("missing_full_pr_identity_on_command", v_noid["reasons"])
+        # C4: prNumber-only pr.merge (without prUrl) MUST be rejected at admission with zero file written!
+        with self.assertRaisesRegex(ValueError, "prUrl"):
+            group_commands.submit(self.repo, {
+                "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+                "commandId": "cmd-pr-noid", "op": "pr.merge", "authSource": "user-confirmed",
+                "evidenceRef": "u", "taskId": "t-pr", "expectedHeadSha": self.base_sha, "prNumber": 77,
+            })
+        self.assertFalse((cmd_dir / f"{gid}-cmd-pr-noid.json").exists())
 
         # C3 + C15: Already-permitted command entering reconcile_required survives Dispatcher rotation D1 -> D2,
         # gets taken over by bulk claim, and reconciles cleanly counting ONCE toward completedOpsSinceRefresh!
@@ -1150,6 +1150,242 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
         self._git(self.repo, "branch", "release/next")
         b_next = groups.bootstrap(self.repo, target_ref="release/next", lead_thread="W2", project="proj-1")
         self.assertEqual(b_next["action"], "created")
+
+    # ---- CR R4 Step-Back Structural Invariants: C3, C4, C5, C8, C9, C19 ----
+    def test_cr_r4_step_back_structural_invariants(self):
+        # 1. C9: Pre-bind submit persists queued command with outbox=None (never targetThreadId=None);
+        # initial bind_dispatcher materializes live command.wake with serializedMessage + hostCall!
+        boot = groups.bootstrap(self.repo, target_ref="main", lead_thread="W1", project="proj-1")
+        gid, scope = boot["groupId"], boot["groupScopeId"]
+        pre_sub = group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-prebind", "op": "task.steer", "authSource": "user-confirmed",
+            "evidenceRef": "u", "taskId": "t-pre", "summary": "pre-bind steer",
+        })
+        self.assertTrue(pre_sub["awaitingDispatcherBind"])
+        self.assertIsNone(pre_sub["outbox"])
+        self.assertEqual(group_commands.pending_deliveries(self.repo, group_id=gid)["pending"], [])
+
+        bound = groups.bind_dispatcher(self.repo, group_id=gid, dispatcher_thread="D1")
+        self.assertIsInstance(bound["initOutbox"]["serializedMessage"], str)
+        self.assertEqual(bound["initOutbox"]["hostCall"]["args"]["threadId"], "D1")
+        pend = group_commands.pending_deliveries(self.repo, group_id=gid)["pending"]
+        wakes = [o for o in pend if o["kind"] == "command.wake" and o["commandId"] == "cmd-prebind"]
+        self.assertEqual(len(wakes), 1)
+        self.assertEqual(wakes[0]["targetThreadId"], "D1")
+        self.assertEqual(wakes[0]["hostCall"]["args"]["message"], wakes[0]["serializedMessage"])
+
+        # Drain cmd-prebind
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-prebind")
+        group_commands.complete(self.repo, group_id=gid, command_id="cmd-prebind", dispatcher_thread="D1", epoch=1)
+
+        # 2. C9: notify() idempotent replay returns outbox=None once acked; format_delivery when pending.
+        note = {"version": 1, "groupId": gid, "notificationId": "n-r4", "kind": "ack",
+                "terminal": True, "epoch": 1, "summary": "Acked"}
+        n1 = group_commands.notify(self.repo, note, dispatcher_thread="D1")
+        self.assertIsInstance(n1["outbox"]["serializedMessage"], str)
+        self.assertEqual(n1["outbox"]["hostCall"]["args"]["threadId"], "W1")
+        group_commands.pending_deliveries(self.repo, group_id=gid, ack_outbox_id=n1["outbox"]["outboxId"])
+        n2 = group_commands.notify(self.repo, note, dispatcher_thread="D1")
+        self.assertTrue(n2["idempotent"])
+        self.assertIsNone(n2["outbox"])
+
+        # 3. C5: output-channel grouped receipt card ALSO wakes live active Dispatcher with freshContext!
+        from communication import cards
+        out_cmd = {"v": 1, "task": "t-out", "op": "task.start", "stage": 1, "channel": "output",
+                   "request": "req-out-1", "head": self.base_sha, "tier": "standard"}
+        out_card = cards.receipt(out_cmd, group_id=gid)
+        self.assertIn("t3_submit_output(json)", out_card)
+        self.assertIn(f"group wake --group {gid} --kind result --task t-out --request req-out-1", out_card)
+        self.assertIn("freshContext=wake.freshContext", out_card)
+
+        # 4. C4: Admission validation rejects local-v2 launch without payload & mismatched targetBranch without burning file;
+        # verify_merge_gate rejects retargeted baseBranch even when targetBranchAllowed=True (two whitelisted branches)!
+        cmd_dir = groups.commands_dir(self.repo)
+        with self.assertRaisesRegex(ValueError, "launch payload"):
+            group_commands.submit(self.repo, {
+                "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+                "commandId": "cmd-nopay", "op": "task.launch", "authSource": "user-confirmed",
+                "evidenceRef": "u", "taskId": "t-nopay", "transportMode": "local-v2",
+            })
+        self.assertFalse((cmd_dir / f"{gid}-cmd-nopay.json").exists())
+        with self.assertRaisesRegex(ValueError, "targetBranch"):
+            group_commands.submit(self.repo, {
+                "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+                "commandId": "cmd-badbr", "op": "task.launch", "authSource": "user-confirmed",
+                "evidenceRef": "u", "taskId": "t-badbr", "transportMode": "local-v2",
+            }, payload={"goal": "x", "meta": {"targetBranch": "release/other"}})
+        self.assertFalse((cmd_dir / f"{gid}-cmd-badbr.json").exists())
+
+        en_out = run_cmd([
+            "bash", str(AUTO_STATE), "enable", "--group", gid, "--target-ref", "refs/heads/main",
+            "--coordinator", scope, "--target-branch", "main", "--allow-merge-targets", "main,release/b",
+        ], self.repo, env=self.env).stdout
+        sid = [ln.split("=", 1)[1] for ln in en_out.splitlines() if ln.startswith("SESSION_ID=")][0]
+        run_cmd(["bash", str(AUTO_STATE), "bind-schedule", "--session", sid, "--scheduled-task-id", "sched-r4"],
+                self.repo, env=self.env)
+
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-pr-base", "op": "pr.merge", "authSource": "autonomous-policy",
+            "evidenceRef": "auto:AD-101", "taskId": "t-pr-b", "expectedHeadSha": self.base_sha,
+            "autonomousSessionId": sid, "decisionAuditId": "AD-101",
+            "prNumber": 99, "prUrl": "https://github.com/org/repo/pull/99",
+        })
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-pr-base")
+        self.assertTrue(group_commands.permit(
+            self.repo, group_id=gid, command_id="cmd-pr-base", dispatcher_thread="D1", epoch=1, session_id=sid
+        )["permitted"])
+        # Retargeted PR to release/b (even with targetBranchAllowed=True, same PR & HEAD) MUST HOLD!
+        obs_retarget = {
+            "prState": "open", "isDraft": False, "hasMergeConflicts": False,
+            "baseBranch": "release/b", "targetBranchAllowed": True, "headSha": self.base_sha,
+            "codexReviewClean": True, "unresolvedThreads": 0, "blockingCommentsCount": 0,
+            "ciAllRequiredPassed": True, "prNumber": 99, "prUrl": "https://github.com/org/repo/pull/99",
+        }
+        v_rt = group_commands.verify_merge_gate(
+            self.repo, group_id=gid, command_id="cmd-pr-base", dispatcher_thread="D1", epoch=1,
+            pr_observation=obs_retarget,
+        )
+        self.assertFalse(v_rt["allowed"])
+        self.assertIn("base_branch_mismatch", v_rt["reasons"])
+
+        # 5. C3: `dispatched` command (with committed permit) survives rotation D1 -> D2,
+        # re-claims cleanly, replays permit, and merges when baseBranch matches main!
+        group_commands.complete(
+            self.repo, group_id=gid, command_id="cmd-pr-base", dispatcher_thread="D1", epoch=1, status="dispatched"
+        )
+        groups.bind_dispatcher(self.repo, group_id=gid, dispatcher_thread="D2",
+                               rotate=True, old_dispatcher_dead_evidence="D1 crashed mid-dispatch")
+        reclaimed = group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D2", epoch=2)
+        self.assertIn("cmd-pr-base", [c["commandId"] for c in reclaimed["claimed"]])
+        perm_replay = group_commands.permit(
+            self.repo, group_id=gid, command_id="cmd-pr-base", dispatcher_thread="D2", epoch=2, session_id=sid
+        )
+        self.assertTrue(perm_replay["permitted"] and perm_replay["idempotent"])
+        v_ok = group_commands.verify_merge_gate(
+            self.repo, group_id=gid, command_id="cmd-pr-base", dispatcher_thread="D2", epoch=2,
+            pr_observation={**obs_retarget, "baseBranch": "main"},
+        )
+        self.assertTrue(v_ok["allowed"])
+        group_commands.complete(self.repo, group_id=gid, command_id="cmd-pr-base", dispatcher_thread="D2", epoch=2)
+
+        # 6. C4 + C8 + C19: Remote task preserves registered environmentId when omitted; monotonic cleanup sidecar
+        # rejects worker writes on remote-legacy, rejects post-organizePending/settled writes,
+        # rejects wrong taskId, AND replaying empty bind_cleanup_run after completion NEVER reverts command status!
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-rem-launch", "op": "task.launch", "authSource": "user-confirmed",
+            "evidenceRef": "u", "taskId": "t-rem-r4", "transportMode": "remote-legacy",
+        })
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D2", epoch=2, command_id="cmd-rem-launch")
+        group_commands.set_remote_task_state(
+            self.repo, group_id=gid, task_id="t-rem-r4", dispatcher_thread="D2", epoch=2,
+            environment_id="ssh-mac-9", remote_thread_id="w-rem-9", worktree_path="/remote/wt-9",
+        )
+        group_commands.complete(self.repo, group_id=gid, command_id="cmd-rem-launch", dispatcher_thread="D2", epoch=2)
+
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-rem-settle", "op": "task.settle", "authSource": "user-confirmed",
+            "evidenceRef": "u", "taskId": "t-rem-r4",
+        })
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D2", epoch=2, command_id="cmd-rem-settle")
+        with self.assertRaisesRegex(ValueError, "environmentId"):
+            group_commands.freeze_cleanup_intent(
+                self.repo, group_id=gid, command_id="cmd-rem-settle", task_id="t-rem-r4",
+                worker_thread="w-rem-9", expected_worktree="/remote/wt-9",
+                dispatcher_thread="D2", epoch=2, environment_id="local",
+            )
+        fr_rem = group_commands.freeze_cleanup_intent(
+            self.repo, group_id=gid, command_id="cmd-rem-settle", task_id="t-rem-r4",
+            worker_thread="w-rem-9", expected_worktree="/remote/wt-9",
+            dispatcher_thread="D2", epoch=2,
+        )["cleanupIntent"]
+        self.assertEqual(fr_rem["environmentId"], "ssh-mac-9")
+        group_commands.bind_cleanup_run(
+            self.repo, group_id=gid, command_id="cmd-rem-settle", task_id="t-rem-r4",
+            dispatcher_thread="D2", epoch=2, cleanup_run_id="run-rem-9",
+        )
+        with self.assertRaisesRegex(ValueError, "remote-legacy"):
+            group_commands.write_cleanup_receipt(
+                self.repo, group_id=gid, command_id="cmd-rem-settle", worker_thread="w-rem-9",
+                receipt_data={"worktreePath": "/remote/wt-9", "cleanupRunId": "run-rem-9",
+                              "gitStatusClean": True, "removedWorktrees": [], "deletedBranches": [], "diskFreeSummary": "ok"},
+            )
+        with self.assertRaisesRegex(ValueError, "taskId"):
+            group_commands.write_cleanup_receipt(
+                self.repo, group_id=gid, command_id="cmd-rem-settle", worker_thread="w-rem-9",
+                from_dispatcher=True, dispatcher_thread="D2", epoch=2,
+                receipt_data={"taskId": "other-task", "worktreePath": "/remote/wt-9", "cleanupRunId": "run-rem-9",
+                              "gitStatusClean": True, "removedWorktrees": [], "deletedBranches": [], "diskFreeSummary": "ok"},
+            )
+        group_commands.write_cleanup_receipt(
+            self.repo, group_id=gid, command_id="cmd-rem-settle", worker_thread="w-rem-9",
+            from_dispatcher=True, dispatcher_thread="D2", epoch=2,
+            receipt_data={"worktreePath": "/remote/wt-9", "cleanupRunId": "run-rem-9",
+                          "gitStatusClean": True, "removedWorktrees": [], "deletedBranches": [], "diskFreeSummary": "ok"},
+        )
+        s1 = group_commands.settle_cleanup(
+            self.repo, group_id=gid, command_id="cmd-rem-settle", task_id="t-rem-r4",
+            dispatcher_thread="D2", epoch=2, run_id="run-rem-9", run_status="completed", run_idle=True,
+        )
+        self.assertEqual(s1["action"], "organize_once")
+        with self.assertRaisesRegex(ValueError, "settlement has started"):
+            group_commands.write_cleanup_receipt(
+                self.repo, group_id=gid, command_id="cmd-rem-settle", worker_thread="w-rem-9",
+                from_dispatcher=True, dispatcher_thread="D2", epoch=2,
+                receipt_data={"worktreePath": "/remote/wt-9", "cleanupRunId": "run-rem-9",
+                              "gitStatusClean": True, "removedWorktrees": [], "deletedBranches": [], "diskFreeSummary": "ok"},
+            )
+        s2 = group_commands.settle_cleanup(
+            self.repo, group_id=gid, command_id="cmd-rem-settle", task_id="t-rem-r4",
+            dispatcher_thread="D2", epoch=2, run_id="run-rem-9", run_status="completed",
+            run_idle=True, confirm_organized=True,
+        )
+        self.assertEqual(s2["action"], "settled")
+        group_commands.complete(self.repo, group_id=gid, command_id="cmd-rem-settle", dispatcher_thread="D2", epoch=2)
+        replay_b = group_commands.bind_cleanup_run(
+            self.repo, group_id=gid, command_id="cmd-rem-settle", task_id="t-rem-r4",
+            dispatcher_thread="D2", epoch=2, observed_messages=[],
+        )
+        self.assertTrue(replay_b["terminal"])
+        self.assertEqual(groups.board(self.repo, group_id=gid)["group"]["pendingCommands"], [])
+
+        # 7. C19: Rejecting a never-started task.launch marks placeholder task rejected so normal close_group succeeds!
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-rej-launch", "op": "task.launch", "authSource": "user-confirmed",
+            "evidenceRef": "u", "taskId": "t-rej-never-started", "transportMode": "local-direct-legacy",
+        })
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D2", epoch=2, command_id="cmd-rej-launch")
+        group_commands.complete(
+            self.repo, group_id=gid, command_id="cmd-rej-launch", dispatcher_thread="D2", epoch=2, status="rejected"
+        )
+        closed_ok = groups.close_group(self.repo, group_id=gid, lead_thread="W1")
+        self.assertTrue(closed_ok["closed"])
+
+        # 8. C19: Closing group makes autonomous patrol see ACTIVE=0 + GROUP_CLOSED=1 + SCHEDULED_TASK_ID,
+        # blocks new enable on closed group, while still allowing disable!
+        st_closed = run_cmd(["bash", str(AUTO_STATE), "status", "--session", sid], self.repo, env=self.env).stdout
+        kv = dict(ln.split("=", 1) for ln in st_closed.splitlines() if "=" in ln)
+        self.assertEqual(kv["ACTIVE"], "0")
+        self.assertEqual(kv.get("GROUP_CLOSED"), "1")
+        self.assertEqual(kv["SCHEDULED_TASK_ID"], "sched-r4")
+        en_closed = run_cmd([
+            "bash", str(AUTO_STATE), "enable", "--group", gid, "--target-ref", "refs/heads/main",
+        ], self.repo, env=self.env, ok=False)
+        self.assertNotEqual(en_closed.returncode, 0)
+        run_cmd(["bash", str(AUTO_STATE), "disable", "--session", sid, "--schedule-cleanup-status", "deleted"],
+                self.repo, env=self.env)
+
+        # 9. C19: Re-bootstrapping main rejects initial bind_dispatcher using retired D1 or D2!
+        re2 = groups.bootstrap(self.repo, target_ref="main", lead_thread="W9", project="proj-1")
+        with self.assertRaisesRegex(ValueError, "retired"):
+            groups.bind_dispatcher(self.repo, group_id=re2["groupId"], dispatcher_thread="D1")
+        with self.assertRaisesRegex(ValueError, "retired"):
+            groups.bind_dispatcher(self.repo, group_id=re2["groupId"], dispatcher_thread="D2")
+        self.assertTrue(groups.bind_dispatcher(self.repo, group_id=re2["groupId"], dispatcher_thread="D3")["bound"])
 
 
 if __name__ == "__main__":

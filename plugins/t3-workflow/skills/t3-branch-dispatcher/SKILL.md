@@ -29,7 +29,7 @@ On **EVERY** wakeup (`dispatcher.init`, `dispatcher.refresh`, `command.wake`, `w
      --epoch "$EPOCH" --claim-refresh-seq "$REFRESH_SEQ"
    ```
 4. **Disk-first command & receipt scan (`I-11`)**: run `python3 -B "$FLOW" group claim --group "$GROUP_ID" --dispatcher "$DISPATCHER_THREAD_ID" --epoch "$EPOCH"` to claim all `queued` commands (including any left unclaimed before a previous Dispatcher died) and inspect all open commands (`claimed`, `permit_committed`, `dispatched`, `reconcile_required`), active worker runs, and unconsumed sidecars under `receipts/` (`result-*`, `cleanup-*`, `standard-*`).
-5. Replay any unacked `outbox[]` entries via `pending-deliveries` using their exact `deliveryClientRequestId`, `frozenPayload`, and `freshContext` flag (forwarding `freshContext: true` when `outbox.freshContext == true`); acknowledge once host delivery confirms.
+5. Replay any unacked `outbox[]` entries via `pending-deliveries` using `outbox.hostCall.args` (`deliveryClientRequestId`, `serializedMessage`, and `freshContext` flag — forwarding `freshContext: true` when `outbox.freshContext == true`); acknowledge once host delivery confirms.
 
 ---
 
@@ -64,7 +64,7 @@ Never switch a task's `transportMode` mid-lifecycle:
      --dispatcher "$DISPATCHER_THREAD_ID" --epoch "$EPOCH" --session "$SESSION_ID"
    ```
    If `permitted == false` (`ACTIVE=0`), abort immediately with ZERO host calls and notify the Main Window.
-2. **Just-in-time `pr.merge` technical gate (`I-16`)**: before EVERY `pull_request_merge` call (both first attempt and crash recovery after `permit_committed`), read live `pull_request_read(include: ["checks","threads","comments"])` and run:
+2. **Just-in-time `pr.merge` technical gate (`I-16`)**: before EVERY `pull_request_merge` call (both first attempt and crash recovery after `permit_committed`), read live `pull_request_read(include: ["checks","threads","comments"])` (including `baseBranch`/`baseRef`, `prUrl`, `prNumber`, `headSha`) and run:
    ```bash
    python3 -B "$FLOW" group verify-merge --group "$GROUP_ID" --command "$COMMAND_ID" \
      --dispatcher "$DISPATCHER_THREAD_ID" --epoch "$EPOCH" --pr-observation "$PR_OBS_JSON"

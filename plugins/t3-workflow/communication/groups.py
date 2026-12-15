@@ -4,6 +4,7 @@ from uuid import uuid4
 
 from .contracts import digest, encode, require
 from .group_store import (
+    CLOSED_TASK_STATUSES,
     DEFAULT_REFRESH_THRESHOLD,
     GROUPS_DIR_NAME,
     LOCK_RANKS,
@@ -14,8 +15,10 @@ from .group_store import (
     autonomous_project_key,
     commands_dir,
     ensure_private_dir,
+    ensure_queued_command_wakes,
     file_lock,
     find_group,
+    format_delivery,
     group_path,
     group_transaction,
     groups_dir,
@@ -31,19 +34,21 @@ from .group_store import (
     ref_digest,
     refresh_threshold,
     repo_groups_lock,
+    require_active_group,
     scan_groups,
 )
 from .state import project_key
 
 __all__ = [
-    "DEFAULT_REFRESH_THRESHOLD", "GROUPS_DIR_NAME", "LOCK_RANKS", "VALID_TRANSPORT_MODES",
-    "atomic_write_json", "autonomous_group_paths", "autonomous_project_key",
-    "bind_dispatcher", "board", "bootstrap", "close_group", "commands_dir", "ensure_private_dir",
-    "file_lock", "find_group", "group_path", "group_transaction", "groups_dir", "groups_root",
+    "CLOSED_TASK_STATUSES", "DEFAULT_REFRESH_THRESHOLD", "GROUPS_DIR_NAME", "LOCK_RANKS",
+    "VALID_TRANSPORT_MODES", "atomic_write_json", "autonomous_group_paths",
+    "autonomous_project_key", "bind_dispatcher", "board", "bootstrap", "close_group",
+    "commands_dir", "ensure_private_dir", "file_lock", "find_group", "format_delivery",
+    "group_path", "group_transaction", "groups_dir", "groups_root", "is_open_task",
     "is_pending_outbox", "lock_rank_guard", "normalize_target_ref", "now_iso",
     "publish_immutable_json", "read_private_json", "rebind_lead_outbox", "receipts_dir",
-    "ref_digest", "refresh_threshold", "repo_groups_lock", "scan_groups", "verify_task_identity",
-    "wake",
+    "ref_digest", "refresh_threshold", "repo_groups_lock", "require_active_group",
+    "scan_groups", "verify_task_identity", "wake",
 ]
 
 
@@ -156,9 +161,11 @@ def bind_dispatcher(repo, *, group_id, dispatcher_thread, dispatcher_link="",
         require(dispatcher_thread != existing["leadThreadId"],
                 "dispatcher thread cannot be the same as main window lead thread")
         with group_transaction(repo, existing["targetRef"], write=True) as group:
-            require(group.get("status", "active") == "active", "project group is closed")
+            require_active_group(group, group_id)
             current = group.get("activeDispatcherThreadId")
             if current is None:
+                require(dispatcher_thread not in (group.get("retiredDispatchers") or []),
+                        "cannot rebind a retired dispatcher thread")
                 group["activeDispatcherThreadId"] = dispatcher_thread
                 group["dispatcherLink"] = dispatcher_link
                 group["launchClientRequestId"] = str(uuid4())
@@ -209,10 +216,12 @@ def bind_dispatcher(repo, *, group_id, dispatcher_thread, dispatcher_link="",
                     "acked": False, "createdAt": now_iso(),
                 }
                 outbox.append(init_item)
+            # Enqueue live command.wake outbox items for any commands submitted before initial bind (C9).
+            ensure_queued_command_wakes(group)
             return {
                 "bound": True, "rotated": bool(rotate), "groupId": group["groupId"],
                 "groupScopeId": group["groupScopeId"], "activeDispatcherThreadId": dispatcher_thread,
-                "epoch": group["epoch"], "initOutbox": init_item,
+                "epoch": group["epoch"], "initOutbox": format_delivery(init_item),
             }
 
 
@@ -248,6 +257,16 @@ def verify_task_identity(repo, meta, task, coordinator_or_scope=None, *, require
     }
 
 
+def is_open_task(repo, group, task_id, entry):
+    """Single authoritative open-task predicate shared by close_group and board (C19)."""
+    proj = _project_v2_task(repo, group["groupScopeId"], task_id, entry)
+    if proj.get("status") in CLOSED_TASK_STATUSES:
+        return False
+    if (proj.get("cleanupIntent") or {}).get("settled"):
+        return False
+    return True
+
+
 def close_group(repo, *, group_id, lead_thread, force=False, reason=""):
     """Close/retire an active Project Group under repo_groups -> group (C19)."""
     require(isinstance(lead_thread, str) and lead_thread.strip(), "missing lead thread")
@@ -266,8 +285,7 @@ def close_group(repo, *, group_id, lead_thread, force=False, reason=""):
             ]
             open_tasks = [
                 tid for tid, t in (group.get("tasks") or {}).items()
-                if t.get("status") not in ("settled", "completed", "closed")
-                and not (t.get("cleanupIntent") or {}).get("settled")
+                if is_open_task(repo, group, tid, t)
             ]
             if (open_cmds or open_tasks) and not force:
                 raise ValueError(
@@ -381,7 +399,7 @@ def board(repo, *, target_ref=None, group_id=None, lead_thread=None, task_id=Non
         commands = g.get("commands") or {}
         pending_cmds = [c for c in commands.values() if c.get("status") in OPEN_COMMAND_STATUSES]
         open_decisions = [d for d in (g.get("decisions") or {}).values() if d.get("status") == "open"]
-        pending_outbox = [o for o in (g.get("outbox") or []) if is_pending_outbox(o)]
+        pending_outbox = [format_delivery(o) for o in (g.get("outbox") or []) if is_pending_outbox(o)]
         excluded_workers = _collect_excluded_workers(repo, g)
         items.append({
             "groupId": g["groupId"], "groupScopeId": scope_id, "status": g.get("status", "active"),
@@ -403,8 +421,7 @@ def board(repo, *, target_ref=None, group_id=None, lead_thread=None, task_id=Non
 def wake(repo, *, group_id, task_id=None, request_id=None, kind="result", command_id=None):
     """Strictly read-only active-Dispatcher wake resolver (I-2, I-12, I-17, C19)."""
     g = find_group(repo, group_id=group_id, strict=True)
-    require(g is not None, "unknown project group")
-    require(g.get("status", "active") == "active", "project group is closed")
+    require_active_group(g, group_id)
     dispatcher = g.get("activeDispatcherThreadId")
     require(dispatcher, "no active dispatcher bound for group")
     epoch = g["epoch"]

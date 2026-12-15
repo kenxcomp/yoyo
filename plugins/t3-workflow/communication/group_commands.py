@@ -3,6 +3,7 @@ from uuid import uuid4
 
 from .contracts import digest, encode, require, validate
 from .group_receipts import (
+    authoritative_task_binding,
     bind_cleanup_run,
     check_flow_write_fence,
     freeze_cleanup_intent,
@@ -16,11 +17,14 @@ from .group_receipts import (
     write_result_sidecar,
 )
 from .group_store import (
-    OPEN_COMMAND_STATUSES, VALID_TRANSPORT_MODES, autonomous_group_paths,
-    autonomous_project_key, command_file_path, file_lock, find_group,
-    group_transaction, is_pending_outbox, load_frozen_command,
-    normalize_target_ref, now_iso, publish_immutable_json, read_private_json,
+    OPEN_COMMAND_STATUSES, RECOVERABLE_COMMAND_STATUSES, TERMINAL_COMMAND_STATUSES,
+    VALID_TRANSPORT_MODES, autonomous_group_paths, autonomous_project_key,
+    command_file_path, ensure_queued_command_wakes, file_lock, find_group,
+    format_delivery, group_transaction, is_pending_outbox,
+    load_verified_frozen_command, make_command_wake_outbox, normalize_target_ref,
+    normalize_worktree_path, now_iso, publish_immutable_json, read_private_json,
     rebind_lead_outbox, refresh_threshold, require_active_dispatcher,
+    require_active_group,
 )
 
 __all__ = [
@@ -35,6 +39,8 @@ __all__ = [
 
 def _enqueue_refresh_outbox(group, *, reason="threshold", command_id=None):
     dispatcher = group.get("activeDispatcherThreadId")
+    if not dispatcher:
+        return None
     epoch = group["epoch"]
     outbox = group.setdefault("outbox", [])
     existing = next(
@@ -62,8 +68,19 @@ def _enqueue_refresh_outbox(group, *, reason="threshold", command_id=None):
     return item
 
 
+def _mark_rejected_launch_task(group, cmd):
+    """Ensure a rejected task.launch never leaves a queued placeholder task blocking close_group (C19)."""
+    if cmd.get("op") != "task.launch" or not cmd.get("taskId"):
+        return
+    task = (group.get("tasks") or {}).get(cmd["taskId"])
+    if (isinstance(task, dict) and task.get("launchCommandId") == cmd.get("commandId")
+            and task.get("status") == "queued"):
+        task["status"] = "rejected"
+        task["rejectedAt"] = now_iso()
+
+
 def submit(repo, command, *, payload=None):
-    """Validate and submit a closed group command; publish immutable file only after admission (I-4, I-5, C13)."""
+    """Validate and submit a closed group command; publish immutable file only after admission (I-4, I-5, C4/C9/C13)."""
     validate("group-command", command)
     group_id = command["groupId"]
     target_ref = normalize_target_ref(command["targetRef"])
@@ -72,18 +89,22 @@ def submit(repo, command, *, payload=None):
     envelope = {"command": command, "payload": payload}
     body_digest = digest(envelope)
     with group_transaction(repo, target_ref, write=True) as group:
-        require(group and group["groupId"] == group_id, "group not found or mismatched")
-        require(group.get("status", "active") == "active", "project group is closed")
+        require_active_group(group, group_id)
         commands = group.setdefault("commands", {})
         if cmd_id in commands:
             existing = commands[cmd_id]
             require(existing["digest"] == body_digest, "commandId conflict with different payload digest")
-            # Return ONLY a live pending outbox entry; never return an acked or superseded entry (C9).
+            # Return ONLY a live pending outbox entry (including threshold-created refresh for dispatcher.refresh, C9).
             outbox = next((o for o in group.get("outbox", [])
                            if o.get("commandId") == cmd_id and is_pending_outbox(o)), None)
-            if outbox is not None and "serializedMessage" not in outbox:
-                outbox = {**outbox, "serializedMessage": encode(outbox["frozenPayload"])}
-            return {"submitted": True, "idempotent": True, "command": existing, "outbox": outbox}
+            if (outbox is None and command["op"] == "dispatcher.refresh"
+                    and existing.get("status") in OPEN_COMMAND_STATUSES):
+                outbox = next((o for o in group.get("outbox", [])
+                               if o.get("kind") == "dispatcher.refresh"
+                               and o.get("epoch") == group["epoch"]
+                               and o.get("state") == "pending" and is_pending_outbox(o)), None)
+            return {"submitted": True, "idempotent": True, "command": existing,
+                    "outbox": format_delivery(outbox)}
         op = command["op"]
         if op == "task.resolve":
             dec = (group.get("decisions") or {}).get(command["decisionId"])
@@ -91,13 +112,32 @@ def submit(repo, command, *, payload=None):
                     "decision missing, expired or already resolved")
             if dec.get("taskId") and command.get("taskId"):
                 require(dec["taskId"] == command["taskId"], "decisionId does not belong to taskId")
-        if op == "task.launch":
+        elif op == "task.launch":
             mode = command["transportMode"]
             require(mode in VALID_TRANSPORT_MODES, "invalid transportMode")
             tasks = group.setdefault("tasks", {})
             t_entry = tasks.get(command["taskId"])
             if t_entry is not None:
                 require(t_entry["transportMode"] == mode, "cannot change frozen task transportMode")
+            if mode == "local-v2":
+                require(isinstance(payload, dict), "local-v2 task.launch requires a JSON launch payload")
+                lmeta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+                if lmeta.get("targetBranch"):
+                    require(normalize_target_ref(lmeta["targetBranch"]) == target_ref,
+                            "launch targetBranch does not match project group targetRef")
+        elif op == "task.settle":
+            bound_worker, bound_wt, _bound_env = authoritative_task_binding(repo, group, command["taskId"])
+            cmd_worker = command.get("workerThreadId")
+            pay_wt = payload.get("worktreePath") if isinstance(payload, dict) else None
+            require(bool(bound_worker or cmd_worker),
+                    "task.settle requires a bound task worker or explicit workerThreadId")
+            require(bool(bound_wt or pay_wt),
+                    "task.settle requires a bound task worktreePath or payload.worktreePath")
+            if bound_worker and cmd_worker:
+                require(bound_worker == cmd_worker, "task.settle workerThreadId conflicts with bound task")
+            if bound_wt and pay_wt:
+                require(normalize_worktree_path(bound_wt) == normalize_worktree_path(pay_wt),
+                        "task.settle worktreePath conflicts with bound task")
         # All admission checks passed — publish immutable command file create-only before mutating group state (C13).
         published_digest = publish_immutable_json(command_file_path(repo, group_id, cmd_id), envelope)
         require(published_digest == body_digest, "command digest mismatch")
@@ -119,30 +159,23 @@ def submit(repo, command, *, payload=None):
             "createdAt": now_iso(),
         }
         commands[cmd_id] = entry
+        dispatcher = group.get("activeDispatcherThreadId")
+        if not dispatcher:
+            return {"submitted": True, "idempotent": False, "command": entry,
+                    "outbox": None, "awaitingDispatcherBind": True}
         if op == "dispatcher.refresh":
             outbox_item = _enqueue_refresh_outbox(group, reason="explicit-command", command_id=cmd_id)
         else:
-            outbox_item = {
-                "outboxId": "ob-" + uuid4().hex[:12], "kind": "command.wake",
-                "businessKey": f"command.wake:{group_id}:{cmd_id}:e{group['epoch']}",
-                "targetThreadId": group.get("activeDispatcherThreadId"),
-                "epoch": group["epoch"], "commandId": cmd_id,
-                "deliveryClientRequestId": str(uuid4()),
-                "frozenPayload": {
-                    "kind": "command.wake", "groupId": group_id,
-                    "commandId": cmd_id, "op": op, "epoch": group["epoch"],
-                },
-                "acked": False, "createdAt": now_iso(),
-            }
+            outbox_item = make_command_wake_outbox(group, cmd_id, op)
             group.setdefault("outbox", []).append(outbox_item)
-        outbox_view = {**outbox_item, "serializedMessage": encode(outbox_item["frozenPayload"])}
-        return {"submitted": True, "idempotent": False, "command": entry, "outbox": outbox_view}
+        return {"submitted": True, "idempotent": False, "command": entry,
+                "outbox": format_delivery(outbox_item)}
 
 
 def _finalize_command_completion(group, cmd, *, status="completed", result_ref=None, error=None):
-    """Shared first-completion transition & idempotent terminal handling for complete() and verify-merge (C15)."""
+    """Shared first-completion transition & idempotent terminal handling for complete() and verify-merge (C15/C19)."""
     prev_status = cmd.get("status")
-    if prev_status in ("completed", "rejected"):
+    if prev_status in TERMINAL_COMMAND_STATUSES:
         require(status == prev_status,
                 f"cannot overwrite terminal command status {prev_status} with {status}")
         if result_ref is not None and cmd.get("resultRef") is None:
@@ -153,6 +186,8 @@ def _finalize_command_completion(group, cmd, *, status="completed", result_ref=N
         cmd["resultRef"] = result_ref
     if error is not None:
         cmd["error"] = error
+    if status == "rejected":
+        _mark_rejected_launch_task(group, cmd)
     if cmd["op"] == "task.resolve" and status == "completed" and cmd.get("decisionId"):
         dec = (group.get("decisions") or {}).get(cmd["decisionId"])
         if dec is not None:
@@ -167,11 +202,11 @@ def _finalize_command_completion(group, cmd, *, status="completed", result_ref=N
 
 
 def _transfer_claim_and_permit(cmd, dispatcher_thread, epoch):
-    """Claim queued or take over open/already-permitted/reconcile_required commands onto active epoch (C3)."""
+    """Claim queued or take over ANY recoverable command (including dispatched) onto active epoch (C3)."""
     if cmd["status"] == "queued":
         cmd.update(status="claimed", claimedEpoch=epoch, claimedBy=dispatcher_thread, claimedAt=now_iso())
         return
-    if cmd["status"] in ("claimed", "permit_committed", "held", "reconcile_required") and (cmd.get("claimedEpoch") or 0) <= epoch:
+    if cmd["status"] in RECOVERABLE_COMMAND_STATUSES and (cmd.get("claimedEpoch") or 0) <= epoch:
         cmd["claimedEpoch"] = epoch
         cmd["claimedBy"] = dispatcher_thread
         # Only transfer permitEpoch when an irreversible permit was ALREADY committed (never mint new permit!).
@@ -215,7 +250,7 @@ def claim(repo, *, group_id, dispatcher_thread, epoch, command_id=None, claim_re
                 if cmd["status"] == "queued":
                     _transfer_claim_and_permit(cmd, dispatcher_thread, epoch)
                     claimed.append(cmd)
-                elif cmd["status"] in ("claimed", "permit_committed", "held", "reconcile_required") and (cmd.get("claimedEpoch") or 0) < epoch:
+                elif cmd["status"] in RECOVERABLE_COMMAND_STATUSES and (cmd.get("claimedEpoch") or 0) < epoch:
                     _transfer_claim_and_permit(cmd, dispatcher_thread, epoch)
                     claimed.append(cmd)
         open_cmds = [c for c in commands.values() if c.get("status") in OPEN_COMMAND_STATUSES and c.get("status") != "queued"]
@@ -239,15 +274,15 @@ def permit(repo, *, group_id, command_id, dispatcher_thread, epoch, session_id=N
             cmd = (group.get("commands") or {}).get(command_id)
             require(cmd is not None, "unknown commandId")
             require(cmd["authSource"] == "autonomous-policy", "permit applies only to autonomous commands")
-            frozen = load_frozen_command(repo, group_id, command_id)
-            cmd_session = (frozen.get("command") or {}).get("autonomousSessionId") if frozen else cmd.get("autonomousSessionId")
+            frozen = load_verified_frozen_command(repo, group_id, command_id, cmd["digest"])
+            cmd_session = (frozen.get("command") or {}).get("autonomousSessionId")
             require(cmd_session, "missing autonomousSessionId on command")
             if session_id is not None:
                 require(session_id == cmd_session, "explicit --session does not match command autonomousSessionId")
             want_session = cmd_session
-            # Already-committed permit replays cleanly and binds permitEpoch to the active epoch after rotation (C3).
+            # Already-committed permit replays cleanly across all recoverable statuses (including dispatched, C3).
             if (cmd.get("permitCommittedAt") and cmd.get("permitSessionId") == want_session
-                    and cmd["status"] in ("permit_committed", "held", "reconcile_required")):
+                    and cmd["status"] in RECOVERABLE_COMMAND_STATUSES):
                 require(cmd.get("claimedEpoch") == epoch, "re-claim command in current epoch before permit recovery")
                 cmd["permitEpoch"] = epoch
                 return {"permitted": True, "idempotent": True, "status": cmd["status"],
@@ -266,6 +301,7 @@ def permit(repo, *, group_id, command_id, dispatcher_thread, epoch, session_id=N
             if not active:
                 if cmd["status"] in ("queued", "claimed"):
                     cmd.update(status="rejected", rejectedReason=reason, rejectedAt=now_iso())
+                    _mark_rejected_launch_task(group, cmd)
                 return {"permitted": False, "status": cmd["status"], "reason": reason,
                         "commandId": command_id, "ACTIVE": 0}
             require(cmd["status"] == "claimed" and cmd.get("claimedEpoch") == epoch,
@@ -289,7 +325,7 @@ def verify_merge_gate(repo, *, group_id, command_id, pr_observation,
         if cmd["status"] == "completed" and cmd.get("reconciledMergedAt"):
             return {"allowed": False, "action": "reconciled_merged",
                     "expectedHeadSha": expected_head, "commandId": command_id}
-        if cmd["status"] not in ("claimed", "permit_committed", "held", "reconcile_required") or cmd.get("claimedEpoch") != epoch:
+        if cmd["status"] not in RECOVERABLE_COMMAND_STATUSES or cmd.get("claimedEpoch") != epoch:
             return {"allowed": False, "action": "hold",
                     "reasons": [f"command_not_executable_in_status:{cmd['status']}"],
                     "expectedHeadSha": expected_head, "decisionAuditId": cmd.get("decisionAuditId")}
@@ -298,15 +334,14 @@ def verify_merge_gate(repo, *, group_id, command_id, pr_observation,
             return {"allowed": False, "action": "hold",
                     "reasons": ["autonomous_permit_not_committed"],
                     "expectedHeadSha": expected_head, "decisionAuditId": cmd.get("decisionAuditId")}
-        # Require full cross-repo PR identity: prUrl OR (repository + prNumber) bound to frozen command/payload (C4).
-        frozen = load_frozen_command(repo, group_id, command_id)
-        fcmd = (frozen.get("command") or {}) if frozen else {}
-        fpay = (frozen.get("payload") or {}) if frozen else {}
+        # Fail-closed digest-verified frozen command + full PR identity & approved base ref binding (C4).
+        frozen = load_verified_frozen_command(repo, group_id, command_id, cmd["digest"])
+        fcmd = frozen["command"]
+        fpay = frozen.get("payload") or {}
         want_pr_num = fcmd.get("prNumber") if fcmd.get("prNumber") is not None else (fpay.get("prNumber") if isinstance(fpay, dict) else None)
         want_pr_url = fcmd.get("prUrl") or (fpay.get("prUrl") if isinstance(fpay, dict) else None)
         want_repo = fpay.get("repository") if isinstance(fpay, dict) else None
-        has_full_id = bool(want_pr_url) or (want_pr_num is not None and bool(want_repo))
-        if not has_full_id:
+        if not (bool(want_pr_url) or (want_pr_num is not None and bool(want_repo))):
             return {"allowed": False, "action": "hold", "reasons": ["missing_full_pr_identity_on_command"],
                     "expectedHeadSha": expected_head, "decisionAuditId": cmd.get("decisionAuditId")}
         if want_pr_num is not None and pr_observation.get("prNumber") != want_pr_num:
@@ -324,11 +359,17 @@ def verify_merge_gate(repo, *, group_id, command_id, pr_observation,
             return {"allowed": False, "action": "reconciled_merged",
                     "expectedHeadSha": expected_head, "commandId": command_id,
                     "completedOpsSinceRefresh": group.get("completedOpsSinceRefresh", 0),
-                    "refreshOutbox": refresh_item}
+                    "refreshOutbox": format_delivery(refresh_item)}
+        obs_base_raw = pr_observation.get("baseRef") or pr_observation.get("baseBranch")
+        try:
+            base_matches = bool(obs_base_raw) and normalize_target_ref(obs_base_raw) == group["targetRef"]
+        except ValueError:
+            base_matches = False
         checks = (
             (pr_observation.get("prState") != "open", f"prState={pr_observation.get('prState')}"),
             (pr_observation.get("isDraft") is not False, "pr_is_draft"),
             (pr_observation.get("hasMergeConflicts") is not False, "merge_conflicts_or_unknown"),
+            (not base_matches, "base_branch_mismatch"),
             (pr_observation.get("targetBranchAllowed") is not True, "target_branch_not_whitelisted"),
             (pr_observation.get("headSha") != expected_head, "head_sha_changed"),
             (pr_observation.get("codexReviewClean") is not True, "codex_review_not_clean"),
@@ -360,7 +401,7 @@ def complete(repo, *, group_id, command_id, dispatcher_thread, epoch,
         return {
             "command": cmd, "idempotent": idem,
             "completedOpsSinceRefresh": group.get("completedOpsSinceRefresh", 0),
-            "refreshOutbox": refresh_item,
+            "refreshOutbox": format_delivery(refresh_item),
         }
 
 
@@ -375,13 +416,12 @@ def notify(repo, notification, *, dispatcher_thread):
         if nid in notes:
             require(digest(notes[nid]) == digest(notification), "conflicting notificationId")
             prefix = f"notification:{group['groupId']}:{nid}"
+            # Return ONLY a live pending outbox entry on idempotent replay; never return acked/superseded (C9).
             ob = next((o for o in reversed(group.get("outbox", []))
                        if (o.get("businessKey") == prefix or (o.get("businessKey") or "").startswith(prefix + ":"))
                        and is_pending_outbox(o)), None)
-            if ob is None:
-                ob = next((o for o in reversed(group.get("outbox", []))
-                           if o.get("businessKey") == prefix or (o.get("businessKey") or "").startswith(prefix + ":")), None)
-            return {"notified": True, "idempotent": True, "notification": notes[nid], "outbox": ob}
+            return {"notified": True, "idempotent": True, "notification": notes[nid],
+                    "outbox": format_delivery(ob)}
         notes[nid] = notification
         if notification["kind"] == "decision.required":
             did = notification["decisionId"]
@@ -399,48 +439,32 @@ def notify(repo, notification, *, dispatcher_thread):
             "acked": False, "createdAt": now_iso(),
         }
         group.setdefault("outbox", []).append(ob)
-        return {"notified": True, "idempotent": False, "notification": notification, "outbox": ob}
+        return {"notified": True, "idempotent": False, "notification": notification,
+                "outbox": format_delivery(ob)}
 
 
 def pending_deliveries(repo, *, group_id, ack_outbox_id=None, rebind_for_current=False):
-    """Unified outbox query, ack, and post-rotation/takeover rebind (I-11, C1)."""
+    """Unified outbox query, ack, and post-rotation/takeover/pre-bind rebind (I-11, C1/C9/C19)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
     if ack_outbox_id is None and not rebind_for_current:
-        pending = [{**o, "serializedMessage": encode(o["frozenPayload"])}
-                   for o in (existing.get("outbox") or []) if is_pending_outbox(o)]
+        pending = [format_delivery(o) for o in (existing.get("outbox") or []) if is_pending_outbox(o)]
         return {"groupId": group_id, "epoch": existing["epoch"], "pending": pending}
     with group_transaction(repo, existing["targetRef"], write=True) as group:
+        require_active_group(group, group_id)
         outbox = group.setdefault("outbox", [])
         if ack_outbox_id is not None:
             matched = [o for o in outbox if o["outboxId"] == ack_outbox_id]
             require(len(matched) == 1, "unknown outboxId")
             matched[0].update(acked=True, ackedAt=now_iso())
         if rebind_for_current:
-            require(group.get("status", "active") == "active", "project group is closed")
             rebind_lead_outbox(group)
-            for o in list(outbox):
-                if o.get("acked"):
-                    continue
-                if (o["kind"] == "command.wake"
-                        and o.get("targetThreadId") != group.get("activeDispatcherThreadId")
-                        and "supersededByEpoch" in o):
-                    cid = o.get("commandId")
-                    cmd = (group.get("commands") or {}).get(cid)
-                    if cmd and cmd.get("status") == "queued" and not o.get("rebound"):
+            dispatcher = group.get("activeDispatcherThreadId")
+            if dispatcher:
+                for o in list(outbox):
+                    if (not o.get("acked") and o["kind"] == "command.wake"
+                            and o.get("targetThreadId") != dispatcher and "supersededByEpoch" in o):
                         o["rebound"] = True
-                        outbox.append({
-                            "outboxId": "ob-" + uuid4().hex[:12], "kind": "command.wake",
-                            "businessKey": f"command.wake:{group_id}:{cid}:e{group['epoch']}",
-                            "targetThreadId": group.get("activeDispatcherThreadId"),
-                            "epoch": group["epoch"], "commandId": cid,
-                            "deliveryClientRequestId": str(uuid4()),
-                            "frozenPayload": {
-                                "kind": "command.wake", "groupId": group_id,
-                                "commandId": cid, "op": cmd["op"], "epoch": group["epoch"],
-                            },
-                            "acked": False, "createdAt": now_iso(),
-                        })
-        pending = [{**o, "serializedMessage": encode(o["frozenPayload"])}
-                   for o in outbox if is_pending_outbox(o)]
+                ensure_queued_command_wakes(group, enqueue_refresh=_enqueue_refresh_outbox)
+        pending = [format_delivery(o) for o in outbox if is_pending_outbox(o)]
         return {"groupId": group_id, "epoch": group["epoch"], "pending": pending}

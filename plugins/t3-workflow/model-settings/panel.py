@@ -171,6 +171,7 @@ def parse_args():
     dg = commands.add_parser("downgrade-role", help="Idempotently strip a newer role for safe legacy rollback")
     dg.add_argument("role", choices=("DISPATCHER",))
     dg.add_argument("--repo", default=os.getcwd())
+    dg.add_argument("--capabilities", help="optional live capabilities JSON for exact runtime resolvability check")
     for name in ("open", "serve", "resolve", "batch", "config-show", "handoff"):
         cmd = commands.add_parser(name)
         cmd.add_argument("--repo", default=os.getcwd())
@@ -208,7 +209,8 @@ def main():
     args = parse_args()
     if args.command == "downgrade-role":
         import downgrade
-        print(json.dumps(downgrade.downgrade_role(args.role, repo=args.repo), ensure_ascii=False))
+        live_models = catalog(load_caps(args.capabilities)) if args.capabilities else None
+        print(json.dumps(downgrade.downgrade_role(args.role, repo=args.repo, models=live_models), ensure_ascii=False))
         return
     if args.command == "refresh-status":
         import profiles

@@ -75,7 +75,7 @@ def _validate_group_command(data):
         "task.resolve": ("taskId", "decisionId", "choice"),
         "task.steer": ("taskId", "summary"),
         "task.settle": ("taskId",),
-        "pr.merge": ("taskId", "expectedHeadSha"),
+        "pr.merge": ("taskId", "expectedHeadSha", "prUrl"),
         "dispatcher.refresh": ("freshContext",),
     }
     for req in required_by_op[op]:

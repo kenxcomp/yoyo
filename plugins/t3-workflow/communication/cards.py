@@ -46,16 +46,21 @@ def message(command, launch=None, resolution=None, *, group_id=None):
 
 def receipt(command, *, group_id=None):
     if group_id:
+        wake_step = (
+            f'then resolve the live active Dispatcher with scripts/t3-flow.py group wake '
+            f'--group {group_id} --kind result --task {command["task"]} --request {command["request"]} '
+            'and call t3_thread_send(threadId=wake.threadId, mode="queue", '
+            'clientRequestId=wake.clientRequestId, message=wake.message, freshContext=wake.freshContext) '
+            "— NEVER send raw results to a stale coordinator ID. "
+        )
         if command["channel"] == "output":
             return (f'Generate JSON and sidecar with scripts/t3-flow.py result '
-                    f'--request {command["request"]} --thread <your-id>, then return via t3_submit_output(json). '
+                    f'--request {command["request"]} --thread <your-id>, return via t3_submit_output(json), '
+                    f'{wake_step}'
                     "For decisions/blockers/failures see references/incident.md. End turn.")
         return (f'Write the result sidecar with scripts/t3-flow.py result '
-                f'--request {command["request"]} --thread <your-id>, then resolve the live active Dispatcher '
-                f'with scripts/t3-flow.py group wake --group {group_id} --kind result '
-                f'--task {command["task"]} --request {command["request"]} and call '
-                't3_thread_send(threadId=wake.threadId, mode="queue", clientRequestId=wake.clientRequestId, '
-                'message=wake.message, freshContext=wake.freshContext) — NEVER send raw results to a stale coordinator ID. '
+                f'--request {command["request"]} --thread <your-id>, '
+                f'{wake_step}'
                 "For decisions/blockers/failures see references/incident.md. End turn.")
     channel = ("t3_submit_output(json)" if command["channel"] == "output" else
                't3_thread_send(mode:"queue") to coordinator')

@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from datetime import date
 import fcntl
 import hashlib
+from itertools import combinations
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import stat
 import tempfile
 from urllib.parse import urlsplit
 
-from .evidence import LIMIT, check, decode, fields, today, validate
+from .evidence import GROUPS, LIMIT, check, decode, fields, today, validate
 
 HASH = re.compile(r"[a-f0-9]{64}")
 TTL_DAYS = 7
@@ -132,16 +133,35 @@ def publish(root, name, value, *, replace=False):
             Path(tmp.name).unlink(missing_ok=True)
 
 
+def _case_selectable(case):
+    """Static resolvability floor: at least one eligible candidate (or valid distinct-family group) meets minAccepted (C11)."""
+    min_acc = case.get("minAccepted", 1)
+    eligible = [
+        c for c in (case.get("candidates") or [])
+        if any((t.get("accepted") or 0) >= min_acc for t in (c.get("trials") or []))
+    ]
+    role = case.get("role")
+    if role not in GROUPS:
+        return bool(eligible)
+    sizes = (3,) if role == "DESIGNERS" else (3, 2)
+    for size in sizes:
+        for members in combinations(eligible, size):
+            if (len({(m.get("family") or "").casefold() for m in members}) == size
+                    and len({(m.get("version") or "").casefold() for m in members}) == size):
+                return True
+    return False
+
+
 def _record_roles(record):
     return {case["role"] for case in (record.get("evidence", {}).get("cases") or [])}
 
 
-def _record_roles_by_problem(record):
+def _record_selectable_roles_by_problem(record):
     by_problem = {}
     for case in (record.get("evidence", {}).get("cases") or []):
         prob = case.get("problem")
         role = case.get("role")
-        if prob and role:
+        if prob and role and _case_selectable(case):
             by_problem.setdefault(prob, set()).add(role)
     return {k: sorted(v) for k, v in sorted(by_problem.items())}
 
@@ -176,10 +196,21 @@ def locked_cache():
         yield root, snapshot()
 
 
-def plan_compatible_restore(removed_role="DISPATCHER"):
-    """Inspect current cache & compat-rollback.json to determine valid non-expired legacy restore target (I-13)."""
+def plan_compatible_restore(removed_role="DISPATCHER", *, models=None):
+    """Inspect current cache & compat-rollback.json to determine valid non-expired legacy restore target (I-13, C11)."""
     idx = snapshot()
     all_versions = list(idx.get("versions") or [])
+    active_ver = idx.get("active") or ""
+    active_catalog = None
+    if models is not None:
+        active_catalog = fingerprint(models)
+    elif active_ver:
+        try:
+            active_rec = load(active_ver)
+            if not _is_expired(active_rec):
+                active_catalog = active_rec.get("catalog")
+        except (OSError, ValueError, TypeError):
+            active_catalog = None
     compatible = []
     valid_non_expired = {}
     for ver in all_versions:
@@ -200,13 +231,20 @@ def plan_compatible_restore(removed_role="DISPATCHER"):
         # Pick the most recent asOf non-expired compatible version deterministically.
         target = max(valid_non_expired.keys(),
                      key=lambda v: (valid_non_expired[v]["evidence"]["asOf"], v))
-    covered = sorted(_record_roles(valid_non_expired[target])) if target else []
-    covered_by_problem = _record_roles_by_problem(valid_non_expired[target]) if target else {}
+    target_rec = valid_non_expired[target] if target else None
+    catalog_drifted = bool(target_rec and active_catalog and target_rec.get("catalog") != active_catalog)
+    if target_rec and not catalog_drifted:
+        covered_by_problem = _record_selectable_roles_by_problem(target_rec)
+        covered = sorted({r for roles in covered_by_problem.values() for r in roles})
+    else:
+        covered_by_problem = {}
+        covered = []
     return {
         "targetVersion": target,
         "compatibleVersions": sorted(compatible),
         "coveredRoles": covered,
         "coveredByProblem": covered_by_problem,
+        "catalogDrifted": catalog_drifted,
         "unlinked": target is None,
     }
 

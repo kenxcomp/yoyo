@@ -119,6 +119,27 @@ lookup_group_target_ref_readonly() {
   ' -- "$_lgt_common/t3-project-groups-v1/groups" "$_lgt_gid"
 }
 
+lookup_group_status_readonly() {
+  _lgs_common="$1"
+  _lgs_gid="$2"
+  [ -n "$_lgs_common" ] && [ -n "$_lgs_gid" ] && [ -d "$_lgs_common/t3-project-groups-v1/groups" ] || return 0
+  perl -MJSON::PP -e '
+    use strict; use warnings;
+    my ($gdir, $gid) = @ARGV;
+    for my $f (sort glob("$gdir/*.json")) {
+      next if -l $f || !-f $f;
+      open my $fh, "<:raw", $f or next;
+      local $/; my $raw = <$fh>; close $fh;
+      my $d = eval { JSON::PP->new->utf8->decode($raw) };
+      next unless ref($d) eq "HASH";
+      if (($d->{groupId} // "") eq $gid) {
+        print(($d->{status} // "active") . "\n");
+        exit 0;
+      }
+    }
+  ' -- "$_lgs_common/t3-project-groups-v1/groups" "$_lgs_gid"
+}
+
 # Resolve project root directory under base_state_dir() WITHOUT creating any files.
 resolve_project_context() {
   _rpc_scope="${1:-}"
@@ -198,18 +219,27 @@ discover_session_target() {
   DISCOVERY_AMBIGUOUS=0
   DISCOVERY_ACTIVE_LIST=""
 
-  # I-8: Grouped tasks & explicit --group calls use strict (projectKey, groupId, targetRef) addressing
-  # under $GROUPS_SESSIONS_DIR/<groupId>-<refDigest8>.{json,lock} and NEVER fall back to repo-wide sessions.
+  # I-8 / C10: Explicit-selector-first precedence!
+  # 1) Explicit --group -> strict grouped path (never repo-wide fallback)
+  # 2) Explicit --coordinator (without --group) -> legacy coordinator path (never hijacked by worktree hint)
+  # 3) Explicit --session (without --group) -> exact scan of sessions/*.json + groups/*.json + archive/
+  # 4) Worktree group hint (ONLY when no explicit --group / --coordinator / --session was supplied)
+  # 5) Legacy auto-discover
   _eff_group="$_dst_group"
-  if [ -z "$_eff_group" ] && [ -n "$WORKTREE_GROUP_HINT" ]; then
+  if [ -z "$_eff_group" ] && [ -z "$_dst_coord" ] && [ -z "$_dst_sess" ] && [ -n "$WORKTREE_GROUP_HINT" ]; then
     _eff_group="$WORKTREE_GROUP_HINT"
   fi
   if [ -n "$_eff_group" ]; then
     _raw_ref="$_dst_tref"
     [ -n "$_raw_ref" ] || _raw_ref="$TARGET_BRANCH_ARG"
-    [ -n "$_raw_ref" ] || _raw_ref="$WORKTREE_TARGET_REF_HINT"
+    if [ -z "$_raw_ref" ] && [ -z "$_dst_group" ]; then
+      _raw_ref="$WORKTREE_TARGET_REF_HINT"
+    fi
     if [ -z "$_raw_ref" ] && [ -n "$GIT_COMMON_DIR" ]; then
       _raw_ref=$(lookup_group_target_ref_readonly "$GIT_COMMON_DIR" "$_eff_group" 2>/dev/null || true)
+    fi
+    if [ -z "$_raw_ref" ] && [ -n "$WORKTREE_TARGET_REF_HINT" ] && [ "$_eff_group" = "$WORKTREE_GROUP_HINT" ]; then
+      _raw_ref="$WORKTREE_TARGET_REF_HINT"
     fi
     if [ -z "$_raw_ref" ]; then
       if [ "$_dst_mode" = "enable" ] || [ "$_dst_mode" = "write-existing" ]; then
@@ -1535,8 +1565,8 @@ run_auto_perl() {
     }
 
     if ($op eq "status") {
-      my ($st_file, $proj_key, $coord_key, $want_group, $want_tref, $want_sess) = @ARGV;
-      $want_group //= ""; $want_tref //= ""; $want_sess //= "";
+      my ($st_file, $proj_key, $coord_key, $want_group, $want_tref, $want_sess, $group_closed) = @ARGV;
+      $want_group //= ""; $want_tref //= ""; $want_sess //= ""; $group_closed //= "0";
       if (!-f $st_file) {
         out_line("ACTIVE=0");
         out_line("EXISTS=0");
@@ -1544,6 +1574,7 @@ run_auto_perl() {
         out_line("COORD_KEY=$coord_key");
         out_line("GROUP_ID=$want_group") if length($want_group);
         out_line("TARGET_REF=$want_tref") if length($want_tref);
+        out_line("GROUP_CLOSED=1") if $group_closed eq "1";
         out_line("SESSION_ID=");
         out_line("SCHEDULED_TASK_ID=");
         out_line("AUTO_DECISIONS_COUNT=0");
@@ -1557,11 +1588,13 @@ run_auto_perl() {
       $mismatch = 1 if length($want_group) && ($cur->{groupId} // "") ne $want_group;
       $mismatch = 1 if length($want_tref) && ($cur->{targetRef} // "") ne $want_tref;
       $mismatch = 1 if length($want_sess) && ($cur->{sessionId} // "") ne $want_sess;
-      my $is_active = (!$mismatch && $cur->{enabled}) ? 1 : 0;
+      my $is_closed = ($group_closed eq "1") ? 1 : 0;
+      my $is_active = (!$mismatch && !$is_closed && $cur->{enabled}) ? 1 : 0;
       out_line("ACTIVE=$is_active");
       out_line("MISMATCH=1") if $mismatch;
+      out_line("GROUP_CLOSED=1") if $is_closed;
       out_line("EXISTS=1");
-      out_line("STATUS=" . ($cur->{status} // ""));
+      out_line("STATUS=" . ($is_closed ? "group_closed" : ($cur->{status} // "")));
       out_line("PROJECT_KEY=" . ($cur->{projectKey} // $proj_key));
       out_line("COORD_KEY=" . ($cur->{coordinatorKey} // $coord_key));
       out_line("GROUP_ID=" . ($cur->{groupId} // "")) if length($cur->{groupId} // "");
@@ -1583,11 +1616,11 @@ run_auto_perl() {
     }
 
     if ($op eq "show") {
-      my ($st_file, $want_group, $want_tref, $want_sess) = @ARGV;
-      $want_group //= ""; $want_tref //= ""; $want_sess //= "";
+      my ($st_file, $want_group, $want_tref, $want_sess, $group_closed) = @ARGV;
+      $want_group //= ""; $want_tref //= ""; $want_sess //= ""; $group_closed //= "0";
       if (!-f $st_file) {
         if (length($want_group)) {
-          print STDOUT $J->encode({ ACTIVE => 0, enabled => JSON::PP::false, groupId => $want_group, targetRef => $want_tref, reason => "session_missing" });
+          print STDOUT $J->encode({ ACTIVE => 0, enabled => JSON::PP::false, groupId => $want_group, targetRef => $want_tref, reason => ($group_closed eq "1" ? "group_closed" : "session_missing") });
           exit 0;
         }
         fail2("session state file not found ($st_file)");
@@ -1598,8 +1631,9 @@ run_auto_perl() {
         $mismatch = 1 if ($cur->{groupId} // "") ne $want_group;
         $mismatch = 1 if length($want_tref) && ($cur->{targetRef} // "") ne $want_tref;
         $mismatch = 1 if length($want_sess) && ($cur->{sessionId} // "") ne $want_sess;
-        if ($mismatch || !$cur->{enabled}) {
-          print STDOUT $J->encode({ ACTIVE => 0, enabled => JSON::PP::false, groupId => ($cur->{groupId} // ""), targetRef => ($cur->{targetRef} // ""), sessionId => ($cur->{sessionId} // ""), reason => ($mismatch ? "identity_mismatch" : "disabled") });
+        if ($mismatch || $group_closed eq "1" || !$cur->{enabled}) {
+          my $rsn = $mismatch ? "identity_mismatch" : ($group_closed eq "1" ? "group_closed" : "disabled");
+          print STDOUT $J->encode({ ACTIVE => 0, enabled => JSON::PP::false, groupClosed => ($group_closed eq "1" ? JSON::PP::true : JSON::PP::false), groupId => ($cur->{groupId} // ""), targetRef => ($cur->{targetRef} // ""), sessionId => ($cur->{sessionId} // ""), scheduledTaskId => ($cur->{schedule}{scheduledTaskId} // ""), reason => $rsn });
           exit 0;
         }
         $cur = { %$cur, ACTIVE => 1 };
@@ -1754,7 +1788,12 @@ case "$CMD" in
     if [ -n "$RESOLVED_ARCHIVE_FILE" ] && [ ! -f "$_target" ]; then
       _target="$RESOLVED_ARCHIVE_FILE"
     fi
-    run_auto_perl status "$_target" "$PROJECT_KEY" "$RESOLVED_COORD_KEY" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" "$SESS_ARG"
+    _gclosed=0
+    if [ -n "$RESOLVED_GROUP_ID" ] && [ -n "$GIT_COMMON_DIR" ]; then
+      _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" 2>/dev/null || true)
+      [ "$_gst" = "closed" ] && _gclosed=1
+    fi
+    run_auto_perl status "$_target" "$PROJECT_KEY" "$RESOLVED_COORD_KEY" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" "$SESS_ARG" "$_gclosed"
     ;;
 
   show)
@@ -1766,7 +1805,12 @@ case "$CMD" in
     if [ -n "$RESOLVED_ARCHIVE_FILE" ] && [ -z "$RESOLVED_GROUP_ID" ]; then
       _target="$RESOLVED_ARCHIVE_FILE"
     fi
-    run_auto_perl show "$_target" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" "$SESS_ARG"
+    _gclosed=0
+    if [ -n "$RESOLVED_GROUP_ID" ] && [ -n "$GIT_COMMON_DIR" ]; then
+      _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" 2>/dev/null || true)
+      [ "$_gst" = "closed" ] && _gclosed=1
+    fi
+    run_auto_perl show "$_target" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" "$SESS_ARG" "$_gclosed"
     ;;
 
   report)
@@ -1792,6 +1836,12 @@ case "$CMD" in
 
   enable)
     discover_session_target "$COORD_ARG" "" "enable" "$GROUP_ARG" "$TARGET_REF_ARG"
+    if [ -n "$RESOLVED_GROUP_ID" ] && [ -n "$GIT_COMMON_DIR" ]; then
+      _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" 2>/dev/null || true)
+      if [ "$_gst" = "closed" ]; then
+        die "cannot enable autonomous mode for closed project group $RESOLVED_GROUP_ID"
+      fi
+    fi
     if [ "${T3_AUTO_LOCK_HELD:-0}" != "1" ]; then
       with_session_lock "$RESOLVED_LOCK_FILE" "${ORIG_ARGS[@]}"
     fi

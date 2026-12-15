@@ -458,6 +458,56 @@ class ProfileTests(NativeFixture):
                                      args=[], script=None, complex=False)
         self.assertEqual(batch(args_host3, self.settings, {})["targets"][0]["model"], self.a["id"])
 
+        # Scenario D2 (C11): 14-role snapshot has a HOST case whose candidates all fail minAccepted ->
+        # downgrade converts unselectable HOST to custom while keeping genuinely selectable RED tracked!
+        low_host = _case("HOST")
+        low_host["minAccepted"] = 8
+        for t in low_host["candidates"][0]["trials"]:
+            t["accepted"] = 1
+            t["firstPass"] = 1
+        v14_insuff = rec_cache.activate(
+            {"schema": 1, "asOf": today_str, "cases": [_case("RED"), low_host]},
+            models, rec_cache.active(),
+        )
+        v15_insuff = rec_cache.activate(
+            {"schema": 1, "asOf": today_str, "cases": [_case("RED"), _case("HOST"), _case("DISPATCHER")]},
+            models, v14_insuff,
+        )
+        preview_in = self.settings.change({"action": "preview", "version": v15_insuff, "problem": "routine"})
+        self.change("profile", scope="project", mode="best", follow=True,
+                    version=v15_insuff, problem="routine", comparison=preview_in["comparison"])
+        res_insuff = downgrade.downgrade_role("DISPATCHER", repo=self.repo)
+        self.assertEqual(res_insuff["targetVersion"], v14_insuff)
+        raw_insuff = self.settings.load()
+        self.assertNotIn("HOST", raw_insuff["profiles"][pkey]["roles"])
+        self.assertIn("RED", raw_insuff["profiles"][pkey]["roles"])
+        args_host4 = SimpleNamespace(roles="HOST", capabilities=str(self.caps), id="post-dg-insuff",
+                                     args=[], script=None, complex=False)
+        self.assertEqual(batch(args_host4, self.settings, {})["targets"][0]["model"], self.a["id"])
+
+        # Scenario D3 (C11): 14-role snapshot has catalog drift vs active 15-role snapshot (or live models) ->
+        # downgrade detects catalogDrifted=True and converts all followed roles to custom so batch never blocks on drift!
+        drifted_models = dict(models)
+        first_key = next(iter(drifted_models))
+        drifted_models[first_key] = dict(drifted_models[first_key], efforts=["low"])
+        v14_drift = rec_cache.activate(
+            {"schema": 1, "asOf": today_str, "cases": [_case("RED"), _case("HOST")]},
+            drifted_models, rec_cache.active(),
+        )
+        v15_live = rec_cache.activate(
+            {"schema": 1, "asOf": today_str, "cases": [_case("RED"), _case("HOST"), _case("DISPATCHER")]},
+            models, v14_drift,
+        )
+        preview_dr = self.settings.change({"action": "preview", "version": v15_live, "problem": "routine"})
+        self.change("profile", scope="project", mode="best", follow=True,
+                    version=v15_live, problem="routine", comparison=preview_dr["comparison"])
+        res_drift = downgrade.downgrade_role("DISPATCHER", repo=self.repo, models=models)
+        self.assertTrue(res_drift["catalogDrifted"])
+        self.assertNotIn(pkey, self.settings.load().get("profiles", {}))
+        args_host5 = SimpleNamespace(roles="HOST", capabilities=str(self.caps), id="post-dg-drift",
+                                     args=[], script=None, complex=False)
+        self.assertEqual(batch(args_host5, self.settings, {})["targets"][0]["model"], self.a["id"])
+
         # Scenario E (C17): inherited T3_MODEL_WORKFLOW grouped card from another repo is discarded when explicit
         # --repo/--thread/--task identify a new batch!
         import os

@@ -70,13 +70,37 @@ def _create_backup(settings_path, cache_root):
     return str(bdir)
 
 
-def _effective_covered(problem, covered_roles, covered_by_problem):
+def _runtime_covered_by_problem_mode(data, target_version, models):
+    """Exact runtime resolvability check matching profiles.resolve() when live models are available (C11)."""
+    if not target_version or models is None:
+        return None
+    import profiles as prof_mod
+    from recommendations import panel as rec_panel
+
+    checked = prof_mod.checked_catalog(models, data)
+    try:
+        rec = rec_cache.load(target_version)
+    except (OSError, ValueError, TypeError):
+        return {}
+    by_pm = {}
+    problems = {c.get("problem") for c in (rec.get("evidence", {}).get("cases") or []) if c.get("problem")}
+    for prob in problems:
+        rep = rec_panel.report(rec, checked, prob, version=target_version)
+        for mode in ("best", "value"):
+            by_pm[(prob, mode)] = set(prof_mod.assigned(rep, mode).keys())
+    return by_pm
+
+
+def _effective_covered(problem, mode, covered_roles, covered_by_problem, runtime_by_pm):
+    if runtime_by_pm is not None:
+        return set(runtime_by_pm.get((problem or "routine", mode or "best")) or ())
     if problem and isinstance(covered_by_problem, dict):
         return set(covered_by_problem.get(problem) or ())
     return set(covered_roles)
 
 
-def _strip_role_from_profile(profile, role, target_version, covered_roles, covered_by_problem, layer_roles):
+def _strip_role_from_profile(profile, role, target_version, covered_roles, covered_by_problem,
+                             layer_roles, runtime_by_pm=None):
     """Strip `role` and convert unresolvable followed roles to custom selections (preserving saved models)."""
     if not isinstance(profile, dict):
         return None
@@ -90,8 +114,10 @@ def _strip_role_from_profile(profile, role, target_version, covered_roles, cover
     elif isinstance(prof.get("applied"), list):
         prof["applied"] = [r for r in prof["applied"] if r != role]
 
-    # Check coverage against THIS profile's specific problem (not union across all problems, C11).
-    problem_covered = _effective_covered(prof.get("problem"), covered_roles, covered_by_problem)
+    # Check coverage against THIS profile's specific (problem, mode) & live resolvability (C11).
+    problem_covered = _effective_covered(
+        prof.get("problem"), prof.get("mode"), covered_roles, covered_by_problem, runtime_by_pm
+    )
     kept_roles = []
     kept_tracking = []
     for r in roles:
@@ -121,7 +147,8 @@ def _strip_role_from_profile(profile, role, target_version, covered_roles, cover
     return prof
 
 
-def _strip_role_from_previous(prev_entry, role, target_version, covered_roles, covered_by_problem):
+def _strip_role_from_previous(prev_entry, role, target_version, covered_roles, covered_by_problem,
+                              runtime_by_pm=None):
     if not isinstance(prev_entry, dict):
         return None
     entry = copy.deepcopy(prev_entry)
@@ -130,7 +157,9 @@ def _strip_role_from_previous(prev_entry, role, target_version, covered_roles, c
         entry["roles"] = {k: v for k, v in (entry.get("roles") or {}).items() if k != role}
         proles = {k: v for k, v in (entry.get("profile_roles") or {}).items() if k != role}
         pmeta = entry.get("profile_meta") if isinstance(entry.get("profile_meta"), dict) else {}
-        prob_cov = _effective_covered(pmeta.get("problem"), covered_roles, covered_by_problem)
+        prob_cov = _effective_covered(
+            pmeta.get("problem"), pmeta.get("mode"), covered_roles, covered_by_problem, runtime_by_pm
+        )
         if not target_version:
             proles = {}
         else:
@@ -140,14 +169,17 @@ def _strip_role_from_previous(prev_entry, role, target_version, covered_roles, c
             entry["profile_meta"] = None
         return entry if entry["changed"] or entry["roles"] else None
     roles = {k: v for k, v in (entry.get("roles") or {}).items() if k != role}
-    prof = _strip_role_from_profile(entry.get("profile"), role, target_version, covered_roles, covered_by_problem, roles)
+    prof = _strip_role_from_profile(
+        entry.get("profile"), role, target_version, covered_roles, covered_by_problem, roles, runtime_by_pm
+    )
     entry["roles"] = roles
     entry["profile"] = prof
     return entry
 
 
-def _scrub_settings_data(data, role, target_version, covered_roles, covered_by_problem=None):
+def _scrub_settings_data(data, role, target_version, covered_roles, covered_by_problem=None, models=None):
     cleaned = copy.deepcopy(data)
+    runtime_by_pm = _runtime_covered_by_problem_mode(cleaned, target_version, models)
     if isinstance(cleaned.get("global"), dict):
         cleaned["global"].pop(role, None)
     for bucket in ("projects", "threads", "tasks"):
@@ -170,7 +202,7 @@ def _scrub_settings_data(data, role, target_version, covered_roles, covered_by_p
                            or cleaned.get("threads", {}).get(key)
                            or cleaned.get("tasks", {}).get(key) or {})
             updated = _strip_role_from_profile(
-                profiles[key], role, target_version, covered_roles, covered_by_problem, layer_roles
+                profiles[key], role, target_version, covered_roles, covered_by_problem, layer_roles, runtime_by_pm
             )
             if updated is None:
                 profiles.pop(key, None)
@@ -180,7 +212,7 @@ def _scrub_settings_data(data, role, target_version, covered_roles, covered_by_p
     if isinstance(previous, dict):
         for key in list(previous.keys()):
             updated = _strip_role_from_previous(
-                previous[key], role, target_version, covered_roles, covered_by_problem
+                previous[key], role, target_version, covered_roles, covered_by_problem, runtime_by_pm
             )
             if updated is None:
                 previous.pop(key, None)
@@ -189,11 +221,11 @@ def _scrub_settings_data(data, role, target_version, covered_roles, covered_by_p
     return cleaned
 
 
-def downgrade_role(role="DISPATCHER", *, repo=None, _after_settings_hook=None):
-    """Execute idempotent, crash-resumable downgrade under settings.lock -> cache.lock (I-13)."""
+def downgrade_role(role="DISPATCHER", *, repo=None, models=None, _after_settings_hook=None):
+    """Execute idempotent, crash-resumable downgrade under settings.lock -> cache.lock (I-13, C11)."""
     if role != "DISPATCHER":
         raise ValueError(f"Unsupported downgrade role: {role}")
-    settings = Settings(Path(repo or os.getcwd()), scope="global")
+    settings = Settings(Path(repo or os.getcwd()), scope="global", models=models)
     cache_root = rec_cache.directory()
     raw_prior = _load_state() or {}
     # A finished downgrade (cacheRestored=True) or different role starts a fresh transaction & backup (C2).
@@ -204,7 +236,7 @@ def downgrade_role(role="DISPATCHER", *, repo=None, _after_settings_hook=None):
     # Strict lock order: settings.lock (outer) -> recommendations/cache.lock (inner).
     with settings.locked():
         # Live-revalidate target compatible snapshot right before scrubbing & committing.
-        plan = rec_cache.plan_compatible_restore(role)
+        plan = rec_cache.plan_compatible_restore(role, models=models)
         target_version = plan["targetVersion"]
         actual_target = f"version:{target_version}" if target_version else "unlinked"
         covered_roles = set(plan["coveredRoles"])
@@ -212,7 +244,7 @@ def downgrade_role(role="DISPATCHER", *, repo=None, _after_settings_hook=None):
 
         # Always verify current settings under lock and scrub if dirty or target changed (C2/C11).
         data = settings.load()
-        cleaned = _scrub_settings_data(data, role, target_version, covered_roles, covered_by_problem)
+        cleaned = _scrub_settings_data(data, role, target_version, covered_roles, covered_by_problem, models=models)
         if cleaned != data or prior_state.get("settingsCleanedTarget") != actual_target:
             if cleaned != data:
                 settings.write(cleaned)
@@ -235,12 +267,13 @@ def downgrade_role(role="DISPATCHER", *, repo=None, _after_settings_hook=None):
 
         # Acquire cache.lock inside settings.locked() and re-verify target didn't expire mid-step.
         with rec_cache.locked_cache() as (_root, _index):
-            live_plan = rec_cache.plan_compatible_restore(role)
+            live_plan = rec_cache.plan_compatible_restore(role, models=models)
             live_version = live_plan["targetVersion"]
             live_target = f"version:{live_version}" if live_version else "unlinked"
             live_data = settings.load()
             live_cleaned = _scrub_settings_data(
-                live_data, role, live_version, set(live_plan["coveredRoles"]), live_plan.get("coveredByProblem") or {}
+                live_data, role, live_version, set(live_plan["coveredRoles"]),
+                live_plan.get("coveredByProblem") or {}, models=models,
             )
             if live_cleaned != live_data or live_target != prior_state.get("settingsCleanedTarget"):
                 if live_cleaned != live_data:
@@ -259,6 +292,7 @@ def downgrade_role(role="DISPATCHER", *, repo=None, _after_settings_hook=None):
             "targetVersion": live_version or "",
             "compatibleVersions": commit["compatibleVersions"],
             "activeUnlinked": commit["unlinked"],
+            "catalogDrifted": bool(live_plan.get("catalogDrifted")),
             "readyForLegacyRestore": True,
             "updatedAt": datetime.now(timezone.utc).isoformat(),
         }

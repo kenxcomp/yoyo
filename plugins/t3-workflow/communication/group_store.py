@@ -18,13 +18,14 @@ VALID_TRANSPORT_MODES = ("local-v2", "local-direct-legacy", "remote-legacy", "no
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 TARGET_REF_RE = re.compile(r"^refs/heads/[^\x00\s~^:?*\[]+$")
 
-# Strict global lock order (I-1): autonomous_session -> repo_groups -> group -> task -> standard_evidence
+# Strict global lock order (I-1): autonomous_session -> repo_groups -> group -> task -> standard_evidence/cleanup_receipt
 LOCK_RANKS = {
     "autonomous_session": 0,
     "repo_groups": 1,
     "group": 2,
     "task": 3,
     "standard_evidence": 4,
+    "cleanup_receipt": 4,
 }
 _LOCK_STATE = threading.local()
 
@@ -291,6 +292,81 @@ def is_pending_outbox(item):
     )
 
 
+def format_delivery(item):
+    """Single authoritative outbox wire view with serializedMessage, freshContext, and hostCall (C9)."""
+    if item is None:
+        return None
+    msg = encode(item["frozenPayload"])
+    fresh = bool(item.get("freshContext", False))
+    return {
+        **item,
+        "freshContext": fresh,
+        "serializedMessage": msg,
+        "hostCall": {
+            "tool": "t3_thread_send",
+            "args": {
+                "threadId": item.get("targetThreadId"),
+                "mode": "queue",
+                "clientRequestId": item["deliveryClientRequestId"],
+                "message": msg,
+                "freshContext": fresh,
+            },
+            "ackOutboxId": item["outboxId"],
+        },
+    }
+
+
+def make_command_wake_outbox(group, command_id, op):
+    """Build a single canonical command.wake outbox entry for the current active Dispatcher & epoch (C9)."""
+    from uuid import uuid4
+
+    return {
+        "outboxId": "ob-" + uuid4().hex[:12],
+        "kind": "command.wake",
+        "businessKey": f"command.wake:{group['groupId']}:{command_id}:e{group['epoch']}",
+        "targetThreadId": group["activeDispatcherThreadId"],
+        "epoch": group["epoch"],
+        "commandId": command_id,
+        "deliveryClientRequestId": str(uuid4()),
+        "frozenPayload": {
+            "kind": "command.wake",
+            "groupId": group["groupId"],
+            "commandId": command_id,
+            "op": op,
+            "epoch": group["epoch"],
+        },
+        "acked": False,
+        "createdAt": now_iso(),
+    }
+
+
+def ensure_queued_command_wakes(group, *, enqueue_refresh=None):
+    """Ensure every still-queued command has a live pending outbox item for the active Dispatcher (C9)."""
+    dispatcher = group.get("activeDispatcherThreadId")
+    if not dispatcher:
+        return []
+    outbox = group.setdefault("outbox", [])
+    created = []
+    for cid, cmd in sorted((group.get("commands") or {}).items(), key=lambda kv: kv[1].get("createdAt", "")):
+        if cmd.get("status") != "queued":
+            continue
+        if cmd.get("op") == "dispatcher.refresh":
+            if enqueue_refresh is not None:
+                enqueue_refresh(group, reason="explicit-command", command_id=cid)
+            continue
+        has_live = any(
+            is_pending_outbox(o) and o.get("kind") == "command.wake"
+            and o.get("commandId") == cid and o.get("targetThreadId") == dispatcher
+            and o.get("epoch") == group["epoch"]
+            for o in outbox
+        )
+        if not has_live:
+            item = make_command_wake_outbox(group, cid, cmd["op"])
+            outbox.append(item)
+            created.append(item)
+    return created
+
+
 def rebind_lead_outbox(group):
     """Atomically supersede and rebind pending lead-window notifications to current leadThreadId (C1)."""
     from uuid import uuid4
@@ -340,16 +416,54 @@ def load_frozen_command(repo, group_id, command_id):
 
 
 OPEN_COMMAND_STATUSES = ("queued", "claimed", "permit_committed", "held", "dispatched", "reconcile_required")
+RECOVERABLE_COMMAND_STATUSES = ("claimed", "permit_committed", "held", "dispatched", "reconcile_required")
+TERMINAL_COMMAND_STATUSES = ("completed", "rejected")
+CLOSED_TASK_STATUSES = ("settled", "completed", "closed", "rejected")
+
+
+def require_active_group(group, group_id=None):
+    """Single authoritative active-group guard (C19)."""
+    require(isinstance(group, dict) and bool(group.get("groupId")), "project group not found")
+    if group_id is not None:
+        require(group.get("groupId") == group_id, "project group not found or mismatched")
+    require(group.get("status", "active") == "active", "project group is closed")
+    return group
 
 
 def require_active_dispatcher(group, group_id, dispatcher_thread, epoch):
     """Single authoritative active-group + active-dispatcher + epoch guard (C19 / I-10)."""
-    require(group and group.get("groupId") == group_id, "project group not found or mismatched")
-    require(group.get("status", "active") == "active", "project group is closed")
+    require_active_group(group, group_id)
     require(bool(dispatcher_thread) and epoch is not None
             and group.get("activeDispatcherThreadId") == dispatcher_thread
             and group.get("epoch") == epoch,
             "stale or unauthorized dispatcher epoch")
+
+
+def load_verified_frozen_command(repo, group_id, command_id, expected_digest):
+    """Load immutable command envelope and fail closed on missing or tampered file (C4)."""
+    frozen = load_frozen_command(repo, group_id, command_id)
+    require(isinstance(frozen, dict) and isinstance(frozen.get("command"), dict),
+            "missing or corrupt immutable command envelope")
+    require(digest(frozen) == expected_digest, "immutable command envelope digest mismatch")
+    return frozen
+
+
+def authorize_command(repo, group, group_id, command_id, *, allowed_ops,
+                      dispatcher_thread, epoch, expected_task=None):
+    """Single execution-gate authority shared across flow fence, cleanup freeze, and merge (C3/C4/C19)."""
+    require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
+    cmd = (group.get("commands") or {}).get(command_id)
+    require(cmd is not None and cmd.get("op") in allowed_ops,
+            f"unknown or incompatible command for {allowed_ops}")
+    require(cmd.get("status") in RECOVERABLE_COMMAND_STATUSES and cmd.get("claimedEpoch") == epoch,
+            "command must be claimed in current epoch before execution")
+    if cmd.get("authSource") == "autonomous-policy":
+        require(bool(cmd.get("permitCommittedAt")) and cmd.get("permitEpoch") == epoch,
+                "autonomous command requires committed permit in current epoch")
+    if expected_task is not None and cmd.get("taskId") is not None:
+        require(cmd["taskId"] == expected_task, "command taskId mismatch")
+    frozen = load_verified_frozen_command(repo, group_id, command_id, cmd["digest"]) if repo is not None else None
+    return cmd, frozen
 
 
 def _strip_model_config(obj):

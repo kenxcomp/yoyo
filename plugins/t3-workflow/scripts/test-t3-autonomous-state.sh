@@ -475,6 +475,20 @@ st_wt_b=$(cd "$WT_B" && bash "$AUTO_STATE" status)
 expect "grouped worker B auto-discovery returns ACTIVE=0 while A is active" "0:0" \
   "$?:$(printf '%s\n' "$st_wt_b" | kv ACTIVE)"
 
+# C10: Inside grouped worker B worktree, explicit --session A and explicit --coordinator MUST win over WORKTREE_GROUP_HINT!
+st_wt_b_exp_sess=$(cd "$WT_B" && bash "$AUTO_STATE" status --session "$SID_GA")
+expect "explicit --session wins over WORKTREE_GROUP_HINT inside grouped worktree" "0:1:$GA_ID" \
+  "$?:$(printf '%s\n' "$st_wt_b_exp_sess" | kv ACTIVE):$(printf '%s\n' "$st_wt_b_exp_sess" | kv GROUP_ID)"
+en_leg_in_wt=$(cd "$WT_B" && bash "$AUTO_STATE" enable --coordinator "coord-explicit-in-wt" --target-branch "release/grp-b")
+SID_LEG_WT=$(printf '%s\n' "$en_leg_in_wt" | kv SESSION_ID)
+expect "explicit --coordinator enable wins over WORKTREE_GROUP_HINT" "0:1:" \
+  "$?:$(printf '%s\n' "$en_leg_in_wt" | kv ACTIVE):$(printf '%s\n' "$en_leg_in_wt" | kv GROUP_ID)"
+st_leg_in_wt=$(cd "$WT_B" && bash "$AUTO_STATE" status --coordinator "coord-explicit-in-wt")
+expect "explicit --coordinator status wins over WORKTREE_GROUP_HINT" "0:1:$SID_LEG_WT" \
+  "$?:$(printf '%s\n' "$st_leg_in_wt" | kv ACTIVE):$(printf '%s\n' "$st_leg_in_wt" | kv SESSION_ID)"
+bash "$AUTO_STATE" disable --coordinator "coord-explicit-in-wt" --session "$SID_LEG_WT" --schedule-cleanup-status none >/dev/null
+expect "explicit --coordinator disable succeeds cleanly" "0" "$?"
+
 # Enable B independently, disable B, verify A remains ACTIVE=1!
 en_gb=$(bash "$AUTO_STATE" enable --group "$GB_ID" --target-ref "refs/heads/release/grp-b" --coordinator "group-$GB_ID" --target-branch "release/grp-b")
 SID_GB=$(printf '%s\n' "$en_gb" | kv SESSION_ID)
