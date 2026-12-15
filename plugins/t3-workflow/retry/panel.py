@@ -72,22 +72,51 @@ class RetryPanelApp:
         self.origin_run_id = origin_run_id
 
     def _resolve_anchor(self, source_point):
-        sp = source_point or {"type": "latest_stable"}
+        sp = source_point if source_point is not None else {"type": "latest_stable"}
+        if not isinstance(sp, dict):
+            raise ValueError("sourcePoint must be an object")
         kind = sp.get("type")
         if kind == "checkpoint":
             return sp
         if kind == "run":
             run_id = (sp.get("runId") or "").strip()
+            if not run_id:
+                raise ValueError("sourcePoint.runId is required when type is 'run'")
             match = next((r for r in self.runs if r.get("runId") == run_id), None)
             if match is not None and match.get("status") != "completed":
                 raise ValueError(f"Run {run_id} is not completed (status={match.get('status')}); choose a completed run.")
             return sp
+        if kind != "latest_stable":
+            raise ValueError(f"invalid sourcePoint.type: {kind!r} (expected 'run', 'checkpoint', or 'latest_stable')")
         # Strict allowlist: pick highest-ordinal completed run regardless of input order.
         completed = [r for r in self.runs if r.get("runId") and r.get("status") == "completed"]
         if not completed:
             raise ValueError("No completed runId available to resolve latest_stable; select a concrete runId or checkpointId.")
         picked = max(completed, key=lambda r: (r.get("ordinal") if isinstance(r.get("ordinal"), int) else -1))
         return {"type": "run", "runId": picked["runId"]}
+
+    def _validate_candidates(self, candidates):
+        if not isinstance(candidates, list) or not candidates:
+            raise ValueError("candidates must be a non-empty list")
+        validated = []
+        for raw in candidates:
+            if not isinstance(raw, dict):
+                raise ValueError("each candidate must be an object")
+            prov = (raw.get("provider") or "").strip()
+            mod = (raw.get("model") or "").strip()
+            spec = self.models.get((prov, mod))
+            if not spec:
+                raise ValueError(f"model {prov}/{mod} is not available in live capabilities")
+            access = spec.get("access", "")
+            if access in ("unauthorized", "temporary"):
+                raise ValueError(f"model {prov}/{mod} is currently {access} and cannot be scheduled")
+            effort = (raw.get("effort") or "").strip()
+            efforts = spec.get("efforts") or []
+            if effort and effort not in efforts:
+                raise ValueError(f"unsupported effort {effort!r} for {prov}/{mod} (allowed: {efforts})")
+            effort_key = spec.get("effortKey") or raw.get("effortKey") or ""
+            validated.append(dict(provider=prov, model=mod, effort=effort, effortKey=effort_key if effort else ""))
+        return validated
 
     def _origin_for_run(self, source_point):
         # Never borrow current thread config onto a manual checkpoint or unverified/older run.
@@ -160,14 +189,18 @@ class RetryPanelApp:
             return dict(state=self.state())
         if action == "planSession":
             snap_id = body.get("snapshotId") or None
-            sp = None if snap_id else self._resolve_anchor(body.get("sourcePoint"))
+            raw_sp = body.get("sourcePoint")
+            if snap_id and raw_sp is not None:
+                raise ValueError("cannot specify both snapshotId and sourcePoint")
+            candidates = self._validate_candidates(body.get("candidates", []))
+            sp = None if snap_id else self._resolve_anchor(raw_sp)
             # When reusing an existing snapshot, keep its stored origin unless explicitly overridden.
             origin = body.get("origin") if snap_id else (body.get("origin") or self._origin_for_run(sp))
             session = self.store.plan_session(
                 snapshot_id=snap_id,
                 source_point=sp,
                 mode=body.get("mode", "worktree"),
-                candidates=body.get("candidates", []),
+                candidates=candidates,
                 role=body.get("role", "HOST"),
                 problem=body.get("problem", "implementation"),
                 reason=body.get("reason", "other"),
@@ -249,7 +282,7 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.app.state()
             self.server.last_active = time.monotonic()
             return self.reply(200, result)
-        except (ValueError, KeyError, TypeError) as exc:
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
             return self.reply(400, {"error": str(exc)})
         except RuntimeError as exc:
             return self.reply(409, {"error": str(exc)})

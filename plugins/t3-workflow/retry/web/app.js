@@ -162,15 +162,46 @@ function renderCombos() {
   for (const c of state.savedCombos) sel.add(new Option(`${c.name} (${c.routes.length})`, c.name));
 }
 
+function isModelAvailable(m) {
+  return m && m.access !== 'unauthorized' && m.access !== 'temporary';
+}
+
+function liveModelMap() {
+  const map = new Map();
+  for (const m of state?.models || []) map.set(modelKey(m), m);
+  return map;
+}
+
+function clampEffort(m, effort) {
+  if (!m.efforts?.length) return '';
+  if (effort && m.efforts.includes(effort)) return effort;
+  return m.defaultEffort || m.efforts[0];
+}
+
+function reconcilePicked() {
+  const live = liveModelMap();
+  for (const [key, entry] of [...picked.entries()]) {
+    const m = live.get(key);
+    if (!m || !isModelAvailable(m)) {
+      picked.delete(key);
+      continue;
+    }
+    const effort = clampEffort(m, entry.effort);
+    picked.set(key, {provider: m.provider, model: m.model, effort, effortKey: effort ? (m.effortKey || '') : ''});
+  }
+}
+
 function renderMatrix() {
+  reconcilePicked();
   const box = $('#modelMatrix');
   box.replaceChildren();
   const rescued = new Set((state.personal?.transitions || []).map(t => `${t.winner_provider}/${t.winner_model}`));
   for (const m of state.models) {
     const key = modelKey(m);
+    const available = isModelAvailable(m);
     const current = picked.get(key);
     const tile = document.createElement('div');
-    tile.className = 'model-tile' + (current ? ' picked' : '');
+    tile.className = 'model-tile' + (current ? ' picked' : '') + (available ? '' : ' unavailable');
 
     const top = document.createElement('div');
     top.className = 'model-top';
@@ -178,10 +209,15 @@ function renderMatrix() {
     label.className = 'check';
     const cb = document.createElement('input');
     cb.type = 'checkbox';
+    cb.disabled = !available;
     cb.checked = !!current;
     cb.onchange = () => {
-      if (cb.checked) picked.set(key, {provider: m.provider, model: m.model, effort: m.defaultEffort || '', effortKey: m.effortKey || ''});
-      else picked.delete(key);
+      if (cb.checked) {
+        const effort = clampEffort(m, m.defaultEffort || '');
+        picked.set(key, {provider: m.provider, model: m.model, effort, effortKey: effort ? (m.effortKey || '') : ''});
+      } else {
+        picked.delete(key);
+      }
       renderMatrix();
     };
     const name = document.createElement('span');
@@ -189,7 +225,9 @@ function renderMatrix() {
     name.textContent = `${m.provider} / ${m.label || m.model}`;
     label.append(cb, name);
     top.append(label);
-    if (rescued.has(key)) {
+    if (!available) {
+      top.append(badge(m.access === 'unauthorized' ? '未授权' : '暂不可用'));
+    } else if (rescued.has(key)) {
       const b = document.createElement('span');
       b.className = 'badge ok';
       b.textContent = '常胜救场';
@@ -199,8 +237,9 @@ function renderMatrix() {
 
     if (m.efforts?.length) {
       const eff = document.createElement('select');
+      eff.disabled = !available;
       for (const e of m.efforts) eff.add(new Option(`${m.effortKey || 'effort'}: ${e}`, e));
-      eff.value = current?.effort || m.defaultEffort || m.efforts[0];
+      eff.value = clampEffort(m, current?.effort);
       eff.onchange = () => {
         picked.set(key, {provider: m.provider, model: m.model, effort: eff.value, effortKey: m.effortKey || ''});
         renderMatrix();
@@ -318,6 +357,26 @@ function renderSessions() {
         pre.textContent = d.stat;
         cc.append(pre);
       }
+      if (d && (d.files?.length || d.patch)) {
+        const det = document.createElement('details');
+        det.className = 'diff-details';
+        const sum = document.createElement('summary');
+        sum.textContent = `查看文件列表与完整补丁 (${d.files?.length ?? d.changedCount ?? 0} 文件)`;
+        det.append(sum);
+        if (d.files?.length) {
+          const fl = document.createElement('pre');
+          fl.className = 'diff-files';
+          fl.textContent = d.files.map(f => `${f.status}\t${f.path}`).join('\n');
+          det.append(fl);
+        }
+        if (d.patch) {
+          const patchPre = document.createElement('pre');
+          patchPre.className = 'diff-patch';
+          patchPre.textContent = d.patch;
+          det.append(patchPre);
+        }
+        cc.append(det);
+      }
       if (c.summary) {
         const p = document.createElement('div');
         p.className = 'hint';
@@ -430,8 +489,20 @@ $('#comboSelect').onchange = () => {
   const combo = state.savedCombos.find(c => c.name === $('#comboSelect').value);
   if (!combo) return;
   picked.clear();
-  for (const r of combo.routes) picked.set(modelKey(r), {...r});
+  const live = liveModelMap();
+  const skipped = [];
+  for (const r of combo.routes) {
+    const key = modelKey(r);
+    const m = live.get(key);
+    if (!m || !isModelAvailable(m)) {
+      skipped.push(key);
+      continue;
+    }
+    const effort = clampEffort(m, r.effort);
+    picked.set(key, {provider: m.provider, model: m.model, effort, effortKey: effort ? (m.effortKey || '') : ''});
+  }
   renderMatrix();
+  if (skipped.length) toast(`已跳过当前不可用模型：${skipped.join(', ')}`, true);
 };
 $('#saveCombo').onclick = async () => {
   if (!picked.size) return toast('请先勾选至少 1 个模型', true);

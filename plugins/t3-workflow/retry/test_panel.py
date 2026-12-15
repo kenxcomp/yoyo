@@ -320,6 +320,79 @@ class RetryPanelTests(unittest.TestCase):
         self.assertEqual(help_proc.returncode, 0)
         self.assertIn("--origin-run-id", help_proc.stdout)
 
+    def test_cycle2_round1_anchor_validation_live_catalog_and_patch_preview(self):
+        # C8: Unknown sourcePoint.type returns 400 (never silently falls back to latest_stable).
+        with self.assertRaises(HTTPError) as ctx:
+            self._req("/api/action", {
+                "action": "snapshot", "label": "typo",
+                "sourcePoint": {"type": "ruun", "runId": "run:1"},
+            })
+        self.assertEqual(ctx.exception.code, 400)
+        ctx.exception.close()
+
+        # C8: Conflicting snapshotId + sourcePoint in planSession returns 400.
+        _, snap_ok = self._req("/api/action", {
+            "action": "snapshot", "label": "ok",
+            "sourcePoint": {"type": "run", "runId": "run:1"},
+            "prompt": "Fix bug",
+        })
+        snap_id = snap_ok["created"]["id"]
+        with self.assertRaises(HTTPError) as ctx:
+            self._req("/api/action", {
+                "action": "planSession", "snapshotId": snap_id,
+                "sourcePoint": {"type": "run", "runId": "run:1"},
+                "candidates": [{"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}],
+            })
+        self.assertEqual(ctx.exception.code, 400)
+        ctx.exception.close()
+
+        # C8: CLI plan-session rejects conflicting --snapshot-id + --run-id with non-zero exit.
+        p_conf = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts/t3-retry.py"), "plan-session",
+             "--repo", str(self.repo), "--thread", "t-conf",
+             "--snapshot-id", snap_id, "--run-id", "run:1",
+             "--candidate", "codex/gpt-6.2-sol@high"],
+            text=True, capture_output=True, timeout=10,
+        )
+        self.assertNotEqual(p_conf.returncode, 0)
+
+        # C4: planSession rejects models absent from live capabilities, unauthorized/temporary models, and unsupported efforts.
+        self.app.models[("codex", "gpt-6.2-sol")]["access"] = "unauthorized"
+        for bad_cand in (
+            {"provider": "codex", "model": "nonexistent-model", "effort": "high"},
+            {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+            {"provider": "claudeAgent", "model": "claude-opus-5-5", "effort": "low"},
+        ):
+            with self.assertRaises(HTTPError) as ctx:
+                self._req("/api/action", {
+                    "action": "planSession", "snapshotId": snap_id,
+                    "candidates": [bad_cand],
+                })
+            self.assertEqual(ctx.exception.code, 400)
+            ctx.exception.close()
+        self.app.models[("codex", "gpt-6.2-sol")]["access"] = "authorized"
+
+        # C2: Two worktree candidates with identical diffstat still expose distinct unified patch text in /api/action diffs,
+        # and web/app.js renders expandable diff-details + diff-patch preview.
+        _, plan_res = self._req("/api/action", {
+            "action": "planSession", "snapshotId": snap_id, "mode": "worktree",
+            "candidates": [
+                {"provider": "claudeAgent", "model": "claude-opus-5-5", "effort": "high"},
+                {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+            ],
+        })
+        sess_id = plan_res["session"]["id"]
+        raw_s = next(s for s in self.store.load()["sessions"] if s["id"] == sess_id)
+        (Path(raw_s["candidates"][0]["worktreePath"]) / "main.py").write_text("print('alpha')\n", encoding="utf-8")
+        (Path(raw_s["candidates"][1]["worktreePath"]) / "main.py").write_text("print('beta')\n", encoding="utf-8")
+        _, diff_res = self._req("/api/action", {"action": "diffs", "sessionId": sess_id})
+        self.assertIn("print('alpha')", diff_res["diffs"]["c1"]["patch"])
+        self.assertIn("print('beta')", diff_res["diffs"]["c2"]["patch"])
+        app_js = (ROOT / "retry/web/app.js").read_text(encoding="utf-8")
+        self.assertIn("diff-details", app_js)
+        self.assertIn("diff-patch", app_js)
+        self.assertIn("reconcilePicked", app_js)
+
 
 if __name__ == "__main__":
     unittest.main()

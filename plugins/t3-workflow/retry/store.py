@@ -14,7 +14,9 @@ import time
 from observability.quality import contracts as quality_contracts
 from .snapshots import (
     REF_PREFIX,
+    AdoptPreMutationError,
     adopt_worktree,
+    adoption_already_landed,
     candidate_diff,
     capture_tree_commit,
     commit_exists,
@@ -68,6 +70,19 @@ def _now_ms():
 
 def _short_id(prefix):
     return f"{prefix}-{secrets.token_hex(4)}"
+
+
+def _build_dispatch_prompt(mode, effective_prompt):
+    """Wrap readonly retries with explicit non-mutation guardrails on the shared checkout."""
+    if mode != "readonly":
+        return effective_prompt
+    return (
+        "[READ-ONLY RETRY ON SHARED CHECKOUT]\n"
+        "Do NOT modify, create, or delete any file in the working tree, staging index, or Git refs. "
+        "Analyze, plan, review, or propose code changes in text/diff blocks ONLY "
+        "(use mode='worktree' for code-modifying retries).\n\n"
+        f"Original task & retry context:\n{effective_prompt}"
+    )
 
 
 def _alias(index):
@@ -275,6 +290,8 @@ class RetryStore:
         if not 1 <= len(cand_routes) <= 12:
             raise ValueError("candidates must contain 1..12 routes")
         origin_norm = _normalize_route(origin) if origin else None
+        if snapshot_id and source_point:
+            raise ValueError("cannot specify both snapshot_id and source_point")
 
         with self.locked():
             data = self.load()
@@ -394,6 +411,7 @@ class RetryStore:
                     originPrompt=resolved_origin_prompt,
                     retryInstructions=retry_instructions,
                     prompt=effective_prompt,
+                    dispatchPrompt=_build_dispatch_prompt(mode, effective_prompt),
                     candidates=built_candidates,
                     winnerId="",
                     outcome="",
@@ -406,11 +424,20 @@ class RetryStore:
                 self._write(data)
             except Exception:
                 for wt in created_worktrees:
-                    remove_worktree(self.repo, wt)
+                    try:
+                        remove_worktree(self.repo, wt)
+                    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                        pass
                 if session_ref:
-                    delete_snapshot(self.repo, session_ref)
+                    try:
+                        delete_snapshot(self.repo, session_ref)
+                    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                        pass
                 if auto_snap_ref:
-                    delete_snapshot(self.repo, auto_snap_ref)
+                    try:
+                        delete_snapshot(self.repo, auto_snap_ref)
+                    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                        pass
                 raise
             return session
 
@@ -501,7 +528,10 @@ class RetryStore:
         if not wt or not Path(wt).is_dir():
             return True
         try:
-            info = capture_tree_commit(wt, message=f"t3-retry result {session_id}/{cand['id']}", base_sha=base_sha)
+            info = capture_tree_commit(
+                wt, message=f"t3-retry result {session_id}/{cand['id']}",
+                base_sha=base_sha, check_nested_git=True,
+            )
             if info.get("submoduleDirty"):
                 subs = ", ".join(info.get("dirtySubmodules") or ["submodule"])
                 cand["snapshotError"] = (
@@ -610,13 +640,24 @@ class RetryStore:
                                  f"(winner={session.get('winnerId') or 'none'})")
 
             pending = session.get("pendingResolution")
+            abandoning_pending = False
             if pending:
-                if (pending.get("outcome") != outcome
+                if outcome == "cancelled" and not winner_id and not adopt:
+                    # Allow abandoning a pending resolution ONLY after confirming the adoption never landed on disk.
+                    pending_sha = pending.get("resultSha", "")
+                    if pending_sha and adoption_already_landed(self.repo, pending_sha, session.get("snapshotSha", "")):
+                        raise ValueError(
+                            f"session {session_id} pending adoption for {pending.get('winnerId')} has already landed "
+                            f"in the checkout; retry the original resolution to finalize it"
+                        )
+                    abandoning_pending = True
+                elif (pending.get("outcome") != outcome
                         or pending.get("winnerId", "") != (winner_id or "")
                         or bool(pending.get("adopt")) != bool(adopt)):
                     raise ValueError(
                         f"session {session_id} has an unfinished resolution for {pending.get('outcome')} "
-                        f"(winner={pending.get('winnerId') or 'none'}); retry the same resolution to finish"
+                        f"(winner={pending.get('winnerId') or 'none'}); retry the same resolution to finish, "
+                        f"or cancel if the adoption has not landed"
                     )
 
             winner = None
@@ -645,7 +686,7 @@ class RetryStore:
             snap_ok = {}
             for cand in session["candidates"]:
                 if cand.get("worktreePath") and cand.get("status") != "running":
-                    use_post = bool(pending and cand.get("resultSha"))
+                    use_post = bool(pending and not abandoning_pending and cand.get("resultSha"))
                     snap_ok[cand["id"]] = self._snapshot_candidate_worktree(
                         session["id"], cand, post_cleanup=use_post, base_sha=session.get("snapshotSha", ""),
                     )
@@ -656,7 +697,7 @@ class RetryStore:
             # Retry/resume publishes metrics ONLY when BOTH the original resolution requested metrics AND this call allows it.
             effective_record_metrics = (
                 bool(record_metrics) and bool(pending.get("recordMetrics", False))
-            ) if pending else bool(record_metrics)
+            ) if (pending and not abandoning_pending) else bool(record_metrics)
             adopt_info = None
             if adopt:
                 if not winner:
@@ -664,46 +705,76 @@ class RetryStore:
                 if session["mode"] != "worktree":
                     raise ValueError("adopt=True only applies to worktree sessions")
                 target_sha = (pending.get("resultSha") if pending else "") or winner.get("resultSha", "")
-                if not target_sha or (not pending and winner.get("snapshotError")):
+                if not target_sha:
                     err = winner.get("snapshotError") or "winning candidate worktree is missing or could not be snapshotted"
                     raise RuntimeError(f"cannot adopt winner: {err}")
                 orig_backup_id = (pending.get("backupId") if pending else "") or _short_id("preadopt")
                 orig_backup_ref = REF_PREFIX + orig_backup_id
                 has_orig_backup = bool(pending) and commit_exists(self.repo, orig_backup_ref)
-                run_backup_id = _short_id("preadopt") if has_orig_backup else orig_backup_id
-                if not pending:
-                    session["pendingResolution"] = dict(
-                        outcome=outcome,
-                        winnerId=winner["id"],
-                        adopt=True,
-                        resultSha=target_sha,
-                        backupId=orig_backup_id,
-                        recordMetrics=effective_record_metrics,
-                    )
-                    self._write(data)
-                try:
-                    adopt_info = adopt_worktree(self.repo, target_sha, session["snapshotSha"], run_backup_id)
-                except (RuntimeError, ValueError):
+
+                # C6: Nested-git / snapshot errors MUST still block resuming if adoption has NOT already landed.
+                if winner.get("snapshotError"):
+                    if pending and has_orig_backup and adoption_already_landed(self.repo, target_sha, session["snapshotSha"]):
+                        orig_sha = commit_sha_of(self.repo, orig_backup_ref)
+                        orig_idx_commit = index_commit_sha_of(self.repo, orig_backup_ref)
+                        orig_idx_tree = index_tree_sha_of(self.repo, orig_backup_ref)
+                        adopt_info = dict(
+                            applied=True,
+                            empty=True,
+                            preAdoptRef=orig_backup_ref,
+                            preAdoptSha=orig_sha,
+                            preAdoptIndexTreeSha=orig_idx_tree,
+                            preAdoptIndexCommitSha=orig_idx_commit,
+                            changedCount=0,
+                        )
+                        session["adoptedAt"] = _now_ms()
+                        session["preAdoptRef"] = orig_backup_ref
+                        session["preAdoptIndexCommitSha"] = orig_idx_commit
+                    else:
+                        if pending:
+                            session.pop("pendingResolution", None)
+                            self._write(data)
+                        raise RuntimeError(f"cannot adopt winner: {winner['snapshotError']}")
+                else:
+                    run_backup_id = _short_id("preadopt") if has_orig_backup else orig_backup_id
                     if not pending:
+                        session["pendingResolution"] = dict(
+                            outcome=outcome,
+                            winnerId=winner["id"],
+                            adopt=True,
+                            resultSha=target_sha,
+                            backupId=orig_backup_id,
+                            recordMetrics=effective_record_metrics,
+                        )
+                        self._write(data)
+                    try:
+                        adopt_info = adopt_worktree(self.repo, target_sha, session["snapshotSha"], run_backup_id)
+                    except AdoptPreMutationError:
+                        # Checkout was strictly untouched: clear pending intent on BOTH first and resumed attempts.
                         session.pop("pendingResolution", None)
                         self._write(data)
-                    raise
-                session["adoptedAt"] = _now_ms()
-                if has_orig_backup:
-                    orig_sha = commit_sha_of(self.repo, orig_backup_ref)
-                    orig_idx_commit = index_commit_sha_of(self.repo, orig_backup_ref)
-                    orig_idx_tree = index_tree_sha_of(self.repo, orig_backup_ref)
-                    if adopt_info.get("preAdoptRef") and adopt_info["preAdoptRef"] != orig_backup_ref:
-                        delete_snapshot(self.repo, adopt_info["preAdoptRef"])
-                    adopt_info["preAdoptRef"] = orig_backup_ref
-                    adopt_info["preAdoptSha"] = orig_sha
-                    adopt_info["preAdoptIndexCommitSha"] = orig_idx_commit
-                    adopt_info["preAdoptIndexTreeSha"] = orig_idx_tree
-                    session["preAdoptRef"] = orig_backup_ref
-                    session["preAdoptIndexCommitSha"] = orig_idx_commit
-                else:
-                    session["preAdoptRef"] = adopt_info["preAdoptRef"]
-                    session["preAdoptIndexCommitSha"] = adopt_info["preAdoptIndexCommitSha"]
+                        raise
+                    except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
+                        if not has_orig_backup and not adoption_already_landed(self.repo, target_sha, session["snapshotSha"]):
+                            session.pop("pendingResolution", None)
+                            self._write(data)
+                        raise
+                    session["adoptedAt"] = _now_ms()
+                    if has_orig_backup:
+                        orig_sha = commit_sha_of(self.repo, orig_backup_ref)
+                        orig_idx_commit = index_commit_sha_of(self.repo, orig_backup_ref)
+                        orig_idx_tree = index_tree_sha_of(self.repo, orig_backup_ref)
+                        if adopt_info.get("preAdoptRef") and adopt_info["preAdoptRef"] != orig_backup_ref:
+                            delete_snapshot(self.repo, adopt_info["preAdoptRef"])
+                        adopt_info["preAdoptRef"] = orig_backup_ref
+                        adopt_info["preAdoptSha"] = orig_sha
+                        adopt_info["preAdoptIndexCommitSha"] = orig_idx_commit
+                        adopt_info["preAdoptIndexTreeSha"] = orig_idx_tree
+                        session["preAdoptRef"] = orig_backup_ref
+                        session["preAdoptIndexCommitSha"] = orig_idx_commit
+                    else:
+                        session["preAdoptRef"] = adopt_info["preAdoptRef"]
+                        session["preAdoptIndexCommitSha"] = adopt_info["preAdoptIndexCommitSha"]
 
             # Phase 3: Persist final resolution FIRST before publishing comparison metrics or deleting worktrees.
             session["outcome"] = outcome

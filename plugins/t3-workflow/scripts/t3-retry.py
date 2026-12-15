@@ -65,9 +65,10 @@ def parse_args():
 
     plan = sub.add_parser("plan-session", help="Create a batch retry session and allocate worktrees if needed")
     add_common(plan)
-    plan.add_argument("--snapshot-id")
-    plan.add_argument("--run-id")
-    plan.add_argument("--checkpoint-id")
+    plan_anchor = plan.add_mutually_exclusive_group(required=True)
+    plan_anchor.add_argument("--snapshot-id")
+    plan_anchor.add_argument("--run-id")
+    plan_anchor.add_argument("--checkpoint-id")
     plan.add_argument("--mode", choices=VALID_MODES, default="worktree")
     plan.add_argument("--candidate", action="append", required=True, help="provider/model[@effort], repeatable")
     plan.add_argument("--origin", help="provider/model[@effort]")

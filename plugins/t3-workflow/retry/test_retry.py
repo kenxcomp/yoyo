@@ -1231,6 +1231,124 @@ class RetryEngine(unittest.TestCase):
         self.assertEqual(_git(self.repo, "for-each-ref", REF_PREFIX).stdout, refs_same_before)
         self.store.resolve_session(sess_owner["id"], outcome="cancelled", cleanup=True)
 
+    def test_cycle2_round1_readonly_guard_optin_walk_external_save_pending_recovery_and_rmtree(self):
+        import subprocess
+        from retry import snapshots as snap_mod
+
+        # C1: Readonly retry wraps raw code-editing prompt with explicit non-mutation dispatchPrompt.
+        snap_ro = self.store.create_snapshot(
+            label="ro-code", source_point=dict(type="run", runId="r70"), prompt="Edit app.py to fix bug",
+        )
+        sess_ro = self.store.plan_session(
+            snapshot_id=snap_ro["id"], mode="readonly", role="HOST",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        self.assertIn("READ-ONLY RETRY ON SHARED CHECKOUT", sess_ro["dispatchPrompt"])
+        self.assertIn("Edit app.py to fix bug", sess_ro["dispatchPrompt"])
+        self.assertEqual(sess_ro["prompt"], "Edit app.py to fix bug")
+        # C8: Store rejects conflicting snapshot_id + source_point.
+        with self.assertRaises(ValueError):
+            self.store.plan_session(
+                snapshot_id=snap_ro["id"], source_point=dict(type="run", runId="r70"), mode="readonly", role="HOST",
+                candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+            )
+
+        # C3: Main-repo create_snapshot does NOT call _find_nested_git_repos; candidate captures DO.
+        with patch.object(snap_mod, "_find_nested_git_repos", side_effect=AssertionError("must not walk main repo")):
+            snap_fast = self.store.create_snapshot(label="fast", source_point=dict(type="run", runId="r71"), prompt="Fast")
+        self.assertTrue(snap_fast["gitRef"].startswith(REF_PREFIX))
+
+        # C5: External editor save on duplicate-block file between backup capture and git apply aborts cleanly.
+        dup_text = (
+            "def first():\n    x = 1\n    y = 2\n    return x + y\n\n"
+            "def second():\n    x = 1\n    y = 2\n    return x + y\n"
+        )
+        (self.repo / "dup2.py").write_text(dup_text, encoding="utf-8")
+        _git(self.repo, "add", "dup2.py")
+        _git(self.repo, "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "add dup2")
+        snap_ext = self.store.create_snapshot(label="ext", source_point=dict(type="run", runId="r72"), prompt="Edit first")
+        sess_ext = self.store.plan_session(
+            snapshot_id=snap_ext["id"], mode="worktree", role="HOST",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        wt_ext = Path(sess_ext["candidates"][0]["worktreePath"])
+        (wt_ext / "dup2.py").write_text(dup_text.replace("x = 1", "x = 10", 1), encoding="utf-8")
+        self.store.bind_candidate(sess_ext["id"], "c1", status="completed")
+        real_create_snap = snap_mod.create_snapshot
+        ext_saved = dup_text.replace("x = 1", "x = 99", 1)
+        def editor_save_after_backup(repo, sid, message="t3-retry snapshot"):
+            info = real_create_snap(repo, sid, message=message)
+            # Simulate an external editor modifying block 1 right after pre-adopt backup is taken.
+            (self.repo / "dup2.py").write_text(ext_saved, encoding="utf-8")
+            return info
+        status_before = _git(self.repo, "status", "--porcelain").stdout
+        with patch.object(snap_mod, "create_snapshot", side_effect=editor_save_after_backup):
+            with self.assertRaises(snap_mod.AdoptPreMutationError):
+                self.store.resolve_session(sess_ext["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=False)
+        # Block 2 MUST NOT be modified, editor's edit to block 1 preserved, and pendingResolution cleared!
+        self.assertEqual((self.repo / "dup2.py").read_text(encoding="utf-8"), ext_saved)
+        self.assertEqual(_git(self.repo, "status", "--porcelain").stdout, " M dup2.py\n")
+        reloaded_ext = next(s for s in self.store.load()["sessions"] if s["id"] == sess_ext["id"])
+        self.assertNotIn("pendingResolution", reloaded_ext)
+        (self.repo / "dup2.py").write_text(dup_text, encoding="utf-8")
+        self.assertEqual(_git(self.repo, "status", "--porcelain").stdout, status_before)
+
+        # C7: Pre-mutation TimeoutExpired and OSError inside adopt_worktree roll back pendingResolution cleanly.
+        for exc_obj in (subprocess.TimeoutExpired(cmd=["git"], timeout=30), OSError("temp dir full")):
+            with patch.object(snap_mod, "create_snapshot", side_effect=exc_obj):
+                with self.assertRaises(snap_mod.AdoptPreMutationError):
+                    self.store.resolve_session(sess_ext["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=False)
+            st_now = next(s for s in self.store.load()["sessions"] if s["id"] == sess_ext["id"])
+            self.assertNotIn("pendingResolution", st_now)
+
+        # C6 + C7: Interrupted pre-write pendingResolution where nested git repo appears blocks resume and allows cancel.
+        raw_st = self.store.load()
+        for s in raw_st["sessions"]:
+            if s["id"] == sess_ext["id"]:
+                s["pendingResolution"] = dict(
+                    outcome="selected", winnerId="c1", adopt=True,
+                    resultSha=s["candidates"][0]["resultSha"], backupId="preadopt-missing", recordMetrics=True,
+                )
+        self.store._write(raw_st)
+        nested = wt_ext / "sneaky-repo"
+        nested.mkdir()
+        _git(nested, "init", "-q", "-b", "main")
+        (nested / "x.txt").write_text("hi\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            self.store.resolve_session(sess_ext["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        # Parent checkout untouched, candidate worktree retained, and pendingResolution cleared so cancel works!
+        self.assertEqual((self.repo / "dup2.py").read_text(encoding="utf-8"), dup_text)
+        self.assertTrue(wt_ext.exists())
+        cancelled = self.store.resolve_session(sess_ext["id"], outcome="cancelled", cleanup=True)
+        self.assertEqual(cancelled["retainedWorktrees"], ["c1"])
+
+        # C10: Failing shutil.rmtree retains worktreePath in session state and reports candidate in retainedWorktrees.
+        snap_rm = self.store.create_snapshot(label="rm", source_point=dict(type="run", runId="r73"), prompt="Remove fail")
+        sess_rm = self.store.plan_session(
+            snapshot_id=snap_rm["id"], mode="worktree", role="HOST",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        wt_rm = Path(sess_rm["candidates"][0]["worktreePath"])
+        self.store.bind_candidate(sess_rm["id"], "c1", status="completed")
+        self.store.resolve_session(sess_rm["id"], outcome="all_rejected", cleanup=False)
+        real_git = snap_mod._git
+        def fail_wt_remove(cwd, *args, **kwargs):
+            if len(args) >= 2 and args[0] == "worktree" and args[1] == "remove":
+                return subprocess.CompletedProcess(["git", *args], 1, "", "locked")
+            return real_git(cwd, *args, **kwargs)
+        with patch.object(snap_mod, "_git", side_effect=fail_wt_remove), \
+                patch.object(snap_mod.shutil, "rmtree", side_effect=PermissionError("read-only")):
+            res_rm = self.store.cleanup_session_worktrees(sess_rm["id"])
+        self.assertEqual(res_rm["retainedWorktrees"], ["c1"])
+        self.assertEqual(res_rm["cleanedWorktrees"], [])
+        self.assertTrue(res_rm["session"]["candidates"][0]["worktreePath"])
+        self.assertTrue(wt_rm.exists())
+        # Retry cleanup once unlocked succeeds cleanly.
+        res_rm2 = self.store.cleanup_session_worktrees(sess_rm["id"])
+        self.assertEqual(res_rm2["cleanedWorktrees"], ["c1"])
+        self.assertFalse(wt_rm.exists())
+
     def test_refuses_removing_user_worktree_outside_retry_root(self):
         with self.assertRaises(ValueError):
             remove_worktree(self.repo, str(self.repo))
