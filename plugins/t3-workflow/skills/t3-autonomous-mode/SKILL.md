@@ -35,26 +35,28 @@ Never pause or stall a thread because of risk tier when `ACTIVE=1`. Every decisi
      --coordinator "${GROUP_SCOPE_ID:-$COORDINATOR_THREAD_ID}" --coordinator-link "$COORDINATOR_LINK" \
      --target-branch "$TARGET_BRANCH" [--allow-merge-targets "$ALLOW_TARGETS" | --disable-pr-auto-merge] --interval-ms 3600000
    ```
-3. If `ALREADY_ACTIVE=0` (or `SCHEDULED_TASK_ID` empty), register the 1-hour patrol via `schedule_task` (or ACP fallback per `autonomous-mode-protocol.md` Section 3) using `clientRequestId: "$PATROL_CLIENT_REQUEST_ID"`, then bind:
+3. If `ALREADY_ACTIVE=0` (or `SCHEDULED_TASK_ID` empty), register the 1-hour patrol via `schedule_task` (or ACP fallback per `autonomous-mode-protocol.md` Section 3 — use the **Project Group** Section 3B template when `GROUP_ID` is set!) using `clientRequestId: "$PATROL_CLIENT_REQUEST_ID"`, then bind:
    ```bash
-   bash "$AUTO_STATE" bind-schedule --session "$SESSION_ID" --scheduled-task-id "$SCHEDULED_TASK_ID" [--next-run-at "$NEXT_RUN_AT"]
+   bash "$AUTO_STATE" bind-schedule [--group "$GROUP_ID" --target-ref "$TARGET_REF"] \
+     --session "$SESSION_ID" --scheduled-task-id "$SCHEDULED_TASK_ID" [--next-run-at "$NEXT_RUN_AT"]
    ```
-4. Confirm `SESSION_ID`, `ALLOW_MERGE_TARGETS`, `SCHEDULED_TASK_ID`, and next patrol time to the user.
+4. Confirm `SESSION_ID`, `GROUP_ID`/`TARGET_REF` (if grouped), `ALLOW_MERGE_TARGETS`, `SCHEDULED_TASK_ID`, and next patrol time to the user.
 
 ### 2. Inspect Status (`查看自主模式状态`)
-Run `bash "$AUTO_STATE" report [--coordinator "$COORDINATOR_THREAD_ID" | --session "$SESSION_ID"]`. It writes/refreshes the full Markdown snapshot outside the git repo (`REPORT_FILE=<abs_path>`) and prints only compact counts. Reply with a brief status summary + clickable link `[查看完整审计报告 (<SESSION_ID>.md)](<REPORT_FILE>)` (**NEVER paste the full report body into chat**).
+Run `bash "$AUTO_STATE" report [--group "$GROUP_ID" --target-ref "$TARGET_REF"] [--coordinator "$COORDINATOR_THREAD_ID" | --session "$SESSION_ID"]`. It writes/refreshes the full Markdown snapshot outside the git repo (`REPORT_FILE=<abs_path>`) and prints only compact counts. Reply with a brief status summary + clickable link `[查看完整审计报告 (<SESSION_ID>.md)](<REPORT_FILE>)` (**NEVER paste the full report body into chat**).
 
 ### 3. Hourly Patrol Tick (`定时巡检`)
-1. Verify `bash "$AUTO_STATE" status --session "$SESSION_ID"` reports `ACTIVE=1` (if `ACTIVE=0`, immediately delete the stale `SCHEDULED_TASK_ID` and stop).
+1. Verify `bash "$AUTO_STATE" status [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID"` reports `ACTIVE=1` (if `ACTIVE=0`, immediately delete the stale `SCHEDULED_TASK_ID` and stop).
 2. Inspect `group board` (for Project Groups) or unsettled threads (`t3_thread_list(settled: false)` + `t3_thread_read`) and linked open PRs (`pull_request_read(include: ["checks","threads","comments"])`): recover forgotten reports, unblock ALL pending decision gates by executing the most appropriate recommended option and logging `record-decision` with **all `availableOptions[]`**, submit authorized grouped actions through `t3-flow.py group submit` (`authSource: "autonomous-policy"`, `autonomousSessionId`, `decisionAuditId` — Dispatcher commits `permit_committed` under `autonomous_session -> group` and re-verifies the live `pr.merge` technical gate before every merge, `I-6`/`I-16`), and queue ONLY physically unresolvable external blockers to Checklist B.
-3. Log heartbeat: `bash "$AUTO_STATE" record-patrol --session "$SESSION_ID" --file "$PATROL_JSON"`.
+3. Log heartbeat: `bash "$AUTO_STATE" record-patrol [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID" --file "$PATROL_JSON"`.
 
 ### 4. Disable & Audit Report (`关闭自主模式`)
 1. Read `SESSION_ID` and `SCHEDULED_TASK_ID` via `status`.
 2. **Mandatory schedule cleanup first**: delete `SCHEDULED_TASK_ID` via `delete_scheduled_task` (or ACP fallback) → record `deleted | not-found | failed`.
 3. Snapshot current unsettled threads into `$THREADS_JSON` and close atomically (fails closed if a bound schedule lacks cleanup status; automatically writes the full Chinese Markdown report to `REPORT_FILE` outside the git repo and outputs compact counts):
    ```bash
-   bash "$AUTO_STATE" disable --session "$SESSION_ID" --schedule-cleanup-status "<deleted|not-found|failed|none>" \
+   bash "$AUTO_STATE" disable [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID" \
+     --schedule-cleanup-status "<deleted|not-found|failed|none>" \
      --schedule-cleanup-note "<detail>" --active-threads-file "$THREADS_JSON"
    ```
 4. **Context-safe delivery (file link, NOT full paste)**: NEVER dump the full report body into chat! Reply with a concise 4–6 line summary (会话 ID、总决策数及高/中/低风险分布、清单 B 物理阻塞数、巡检次数与定时任务清理回执——若 `failed` 必须显著告警并附 `SCHEDULED_TASK_ID`) plus a clickable Markdown link `[查看完整自主模式审计报告 (<SESSION_ID>.md)](<REPORT_FILE>)` so the user clicks to inspect the full report (含每项决策的当时全部可选项与凭证) directly in T3 Code's file viewer.

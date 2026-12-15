@@ -109,13 +109,18 @@ load_group_projection_json() {
   rm -f "$_err_f"
 }
 
-# Validate an explicit --thread-id against group projection (cannot bypass Dispatcher/worker exclusions, I-14).
+# Validate an explicit --thread-id against group projection (cannot bypass Dispatcher/worker exclusions, I-14, C6/C14).
 verify_explicit_thread_target() {
   _proj="$1"
   _tid="$2"
   _threads_json="${3:-}"
   _repo_root=$(resolve_handoff_repo_root "$_proj" "$_threads_json" 2>/dev/null || true)
-  [ -n "$_repo_root" ] || return 0
+  if [ -z "$_repo_root" ]; then
+    if [ -n "$_proj" ] && [ ! -d "$_proj" ]; then
+      die "cannot resolve local git repository for opaque --project '$_proj' (pass local repo path or set T3_HANDOFF_REPO so Project Group Dispatcher/worker exclusions can be verified)"
+    fi
+    return 0
+  fi
   _grp_json=$(mktemp "${TMPDIR:-/tmp}/t3-handoff-grp-exp.XXXXXX") || die "cannot create temp file"
   load_group_projection_json "$_repo_root" "$_grp_json"
   _common=$(git -C "$_repo_root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || git -C "$_repo_root" rev-parse --git-common-dir 2>/dev/null || true)
@@ -135,6 +140,11 @@ verify_explicit_thread_target() {
       for my $rd (@{$g->{retiredDispatchers} || []}) {
         if ($rd eq $tid) {
           die "refusing --thread-id $tid: thread is retired Dispatcher for group $gid (use main window lead $lead)\n";
+        }
+      }
+      for my $wk (@{$g->{excludedWorkerThreadIds} || []}) {
+        if (defined $wk && $wk eq $tid) {
+          die "refusing --thread-id $tid: thread is registered worker for group $gid (use main window lead $lead)\n";
         }
       }
       for my $t (values %{$g->{tasks} || {}}) {
@@ -180,6 +190,10 @@ analyze_coordinators() {
     _common=$(git -C "$_repo_root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || git -C "$_repo_root" rev-parse --git-common-dir 2>/dev/null || true)
     case "$_common" in /*) ;; *) [ -n "$_common" ] && _common="$_repo_root/$_common" ;; esac
   else
+    if [ -n "$_proj_arg" ] && [ ! -d "$_proj_arg" ]; then
+      rm -f "$_grp_json"
+      die "cannot resolve local git repository for opaque --project '$_proj_arg' (pass local repo path or set T3_HANDOFF_REPO so Project Group projection can be verified)"
+    fi
     printf '{"groups":[],"count":0}\n' > "$_grp_json"
   fi
   perl -MJSON::PP -MEncode -e '
@@ -205,6 +219,9 @@ analyze_coordinators() {
       $excluded{$disp} = 1 if length($disp);
       for my $rd (@{$g->{retiredDispatchers} || []}) {
         $excluded{$rd} = 1 if defined $rd && length($rd);
+      }
+      for my $wk (@{$g->{excludedWorkerThreadIds} || []}) {
+        $excluded{$wk} = 1 if defined $wk && length($wk);
       }
       for my $t (values %{$g->{tasks} || {}}) {
         next unless ref($t) eq "HASH";
@@ -273,6 +290,8 @@ analyze_coordinators() {
       my $use_tail = (length($tail) >= 4 && !$generic{$tail}) ? 1 : 0;
 
       for my $t (@active_coords) {
+        # C6: never route an ungrouped target branch via title fallback to a lead window already bound to another active group.
+        next if exists $lead_group{$t->{threadId} // ""};
         my $title_lc = lc($t->{title} // "");
         my $matched = 0;
         if (index($title_lc, $tb_lc) >= 0) {

@@ -278,3 +278,62 @@ def group_transaction(repo, target_ref, *, write=True):
         if before != digest(record):
             record["updatedAt"] = now_iso()
             atomic_write_json(path, record)
+
+
+def is_pending_outbox(item):
+    """Single authoritative predicate for live undelivered outbox entries (C1 / I-11)."""
+    return (
+        isinstance(item, dict)
+        and not item.get("acked")
+        and item.get("state") != "superseded"
+        and "supersededByEpoch" not in item
+        and "supersededByLead" not in item
+    )
+
+
+def rebind_lead_outbox(group):
+    """Atomically supersede and rebind pending lead-window notifications to current leadThreadId (C1)."""
+    from uuid import uuid4
+
+    outbox = group.setdefault("outbox", [])
+    lead = group["leadThreadId"]
+    rebound = []
+    for o in list(outbox):
+        if not is_pending_outbox(o):
+            continue
+        if o.get("kind") == "notification.deliver" and o.get("targetThreadId") != lead:
+            o["supersededByLead"] = lead
+            new_item = {
+                "outboxId": "ob-" + uuid4().hex[:12],
+                "kind": "notification.deliver",
+                "businessKey": o["businessKey"] + f":lead:{lead[:8]}",
+                "targetThreadId": lead,
+                "epoch": group["epoch"],
+                "deliveryClientRequestId": str(uuid4()),
+                "frozenPayload": o["frozenPayload"],
+                "acked": False,
+                "createdAt": now_iso(),
+            }
+            outbox.append(new_item)
+            rebound.append(new_item)
+    return rebound
+
+
+def normalize_worktree_path(path_str):
+    require(isinstance(path_str, str) and path_str.strip(), "missing worktreePath")
+    p = Path(path_str)
+    try:
+        return str(p.resolve(strict=False))
+    except OSError:
+        return os.path.normpath(path_str)
+
+
+def command_file_path(repo, group_id, command_id):
+    return commands_dir(repo) / f"{group_id}-{command_id}.json"
+
+
+def load_frozen_command(repo, group_id, command_id):
+    path = command_file_path(repo, group_id, command_id)
+    if not path.exists():
+        return None
+    return read_private_json(path)

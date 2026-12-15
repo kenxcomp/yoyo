@@ -363,9 +363,9 @@ case "$CMD" in
     fi
     _art_count=$(grep -c . "$_art_list" 2>/dev/null || printf '0')
 
-    # Resolve T3 CLI (unless pure dry-run without auto-routing query)
+    # Resolve T3 CLI (unless pure dry-run without auto-routing or opaque-project verification)
     T3=""
-    if [ "$DRY_RUN_ARG" -eq 0 ] || { [ -z "$THREAD_ID_ARG" ] && [ "$NEW_THREAD_ARG" -eq 0 ] && [ -n "$TARGET_BRANCH_ARG" ]; }; then
+    if [ "$DRY_RUN_ARG" -eq 0 ] || { [ -z "$THREAD_ID_ARG" ] && [ "$NEW_THREAD_ARG" -eq 0 ] && [ -n "$TARGET_BRANCH_ARG" ]; } || { [ -n "$THREAD_ID_ARG" ] && [ ! -d "$PROJECT_ARG" ]; }; then
       T3=$(resolve_t3_bin)
     else
       T3=$(resolve_t3_bin 2>/dev/null || printf 't3')

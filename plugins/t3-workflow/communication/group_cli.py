@@ -61,9 +61,17 @@ def register_group_parser(commands):
     c.add_argument("--epoch", required=True, type=int)
     c.add_argument("--session")
 
+    c = sub.add_parser("close")
+    c.add_argument("--group", required=True)
+    c.add_argument("--lead", required=True)
+    c.add_argument("--force", action="store_true")
+    c.add_argument("--reason", default="")
+
     c = sub.add_parser("verify-merge")
     c.add_argument("--group", required=True)
     c.add_argument("--command", required=True)
+    c.add_argument("--dispatcher", required=True)
+    c.add_argument("--epoch", required=True, type=int)
     c.add_argument("--pr-observation", required=True, help="live PR/CI/Codex observation JSON")
 
     c = sub.add_parser("complete")
@@ -122,17 +130,21 @@ def register_group_parser(commands):
     c.add_argument("--run", required=True)
     c.add_argument("--status", required=True)
     c.add_argument("--idle", action="store_true")
+    c.add_argument("--confirm-organized", action="store_true")
 
-    c = sub.add_parser("remote-state")
-    c.add_argument("--group", required=True)
-    c.add_argument("--task", required=True)
-    c.add_argument("--dispatcher", required=True)
-    c.add_argument("--epoch", required=True, type=int)
-    c.add_argument("--environment", required=True)
-    c.add_argument("--remote-thread", required=True)
-    c.add_argument("--remote-run")
-    c.add_argument("--awaiting-recheck", action="store_true")
-    c.add_argument("--status")
+    for _sub_name in ("remote-state", "task-state"):
+        c = sub.add_parser(_sub_name)
+        c.add_argument("--group", required=True)
+        c.add_argument("--task", required=True)
+        c.add_argument("--dispatcher", required=True)
+        c.add_argument("--epoch", required=True, type=int)
+        c.add_argument("--environment", required=True)
+        c.add_argument("--remote-thread", required=True)
+        c.add_argument("--remote-run")
+        c.add_argument("--awaiting-recheck", action="store_true")
+        c.add_argument("--status")
+        c.add_argument("--worktree")
+        c.add_argument("--launch-request-id")
 
     c = sub.add_parser("verify-task")
     c.add_argument("--workflow", required=True, help="workflow state JSON file")
@@ -192,9 +204,15 @@ def dispatch_group(root, args):
             root, group_id=args.group, command_id=args.command,
             dispatcher_thread=args.dispatcher, epoch=args.epoch, session_id=args.session,
         )
+    if op == "close":
+        return groups.close_group(
+            root, group_id=args.group, lead_thread=args.lead,
+            force=args.force, reason=args.reason,
+        )
     if op == "verify-merge":
         return group_commands.verify_merge_gate(
             root, group_id=args.group, command_id=args.command,
+            dispatcher_thread=args.dispatcher, epoch=args.epoch,
             pr_observation=_read_json(args.pr_observation),
         )
     if op == "complete":
@@ -236,14 +254,16 @@ def dispatch_group(root, args):
             root, group_id=args.group, command_id=args.command, task_id=args.task,
             dispatcher_thread=args.dispatcher, epoch=args.epoch,
             run_id=args.run, run_status=args.status, run_idle=args.idle,
+            confirm_organized=args.confirm_organized,
         )
-    if op == "remote-state":
+    if op in ("remote-state", "task-state"):
         return group_commands.set_remote_task_state(
             root, group_id=args.group, task_id=args.task,
             dispatcher_thread=args.dispatcher, epoch=args.epoch,
             environment_id=args.environment, remote_thread_id=args.remote_thread,
             active_remote_run_id=args.remote_run, awaiting_remote_recheck=args.awaiting_recheck,
-            status=args.status,
+            status=args.status, worktree_path=args.worktree,
+            launch_client_request_id=args.launch_request_id,
         )
     if op == "verify-task":
         wf = _read_json(args.workflow)

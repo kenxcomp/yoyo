@@ -88,6 +88,9 @@ def start(repo, coordinator, task, launch, tier, record, *, group=None):
                   base=meta["expectedBaseSha"], expectedRoot=expected_root(repo, launch["workspace"]),
                   keepContext=True, direct=direct, workflowTier=meta["workflowTier"], tier=tier, history=[], project=state.project_key(repo))
     if group is not None:
+        from .group_store import normalize_target_ref
+        require(normalize_target_ref(meta["targetBranch"]) == group["targetRef"],
+                "task targetBranch does not match project group targetRef")
         record.update(groupId=group["groupId"], groupScopeId=group["groupScopeId"],
                       targetRef=group["targetRef"], writerRole="dispatcher")
     return meta["expectedBaseSha"]
@@ -189,7 +192,8 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
                    head=head, tier=record["tier"])
     validate("command", cmd)
     require((launch is not None) == (cmd["op"] == "task.start"), "wrong launch card")
-    payload = dict(clientRequestId=cmd["request"], message=message(cmd, launch, resolution))
+    payload = dict(clientRequestId=cmd["request"],
+                   message=message(cmd, launch, resolution, group_id=record.get("groupId")))
     if cmd["channel"] == "output":
         payload["outputSchema"] = schema("event")
     if cmd["op"] != "task.start":

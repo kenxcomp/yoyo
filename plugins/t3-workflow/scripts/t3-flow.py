@@ -130,7 +130,7 @@ def worker(root, args, head, current):
                 wake_target = g["activeDispatcherThreadId"]
             card = cards.context_card(cmd, state.project(checked, "stage" + str(stage), wake=wake_target),
                                       critical=r.get("strategy") == "critical", recovery=r.get("recoveryTest"),
-                                      routine=r.get("routine", False))
+                                      routine=r.get("routine", False), group_id=r.get("groupId"))
             measure(r, "script", "in", card, role="host")
             return card
         event = {k: cmd[k] for k in ("v", "stage", "task", "request")}
@@ -298,11 +298,15 @@ def _run_fenced_flow(root, args):
     require(meta_group is not None, "unknown project group")
     require(args.coordinator == meta_group["groupScopeId"],
             "grouped flow --coordinator must equal immutable groupScopeId")
+    launch_meta = None
+    if args.op == "prepare" and getattr(args, "launch", None):
+        launch_meta = (read(args.launch) or {}).get("meta")
     with groups.group_transaction(root, meta_group["targetRef"], write=False) as live_group:
         with transaction(root, args.coordinator, args.task, write=True) as r:
             if r:
                 require(r.get("version") == 2 and r.get("groupId") == group_id,
                         "cannot mix legacy v1 record with grouped v2 write")
+            event = read_result(args, r) if args.op == "consume" else None
             group_commands.check_flow_write_fence(
                 live_group, r, op=args.op, dispatcher_thread=args.dispatcher_thread,
                 epoch=args.epoch, command_id=args.command_id,
@@ -314,8 +318,9 @@ def _run_fenced_flow(root, args):
                 request_id=getattr(args, "request", None),
                 worker_thread=getattr(args, "thread", None),
                 run_id=getattr(args, "run", None),
+                task_id=args.task, launch_meta=launch_meta,
+                event=event, channel=getattr(args, "channel", None),
             )
-            event = read_result(args, r) if args.op == "consume" else None
             result = coordinator(root, args, r, event, group=live_group)
     observe(args, r, result, event)
     return result

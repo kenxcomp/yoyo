@@ -29,7 +29,7 @@ On **EVERY** wakeup (`dispatcher.init`, `dispatcher.refresh`, `command.wake`, `w
      --epoch "$EPOCH" --claim-refresh-seq "$REFRESH_SEQ"
    ```
 4. **Disk-first command & receipt scan (`I-11`)**: run `python3 -B "$FLOW" group claim --group "$GROUP_ID" --dispatcher "$DISPATCHER_THREAD_ID" --epoch "$EPOCH"` to claim all `queued` commands (including any left unclaimed before a previous Dispatcher died) and inspect all open commands (`claimed`, `permit_committed`, `dispatched`, `reconcile_required`), active worker runs, and unconsumed sidecars under `receipts/` (`result-*`, `cleanup-*`, `standard-*`).
-5. Replay any unacked `outbox[]` entries via `pending-deliveries` using their exact `deliveryClientRequestId` and `frozenPayload`; acknowledge once host delivery confirms.
+5. Replay any unacked `outbox[]` entries via `pending-deliveries` using their exact `deliveryClientRequestId`, `frozenPayload`, and `freshContext` flag (forwarding `freshContext: true` when `outbox.freshContext == true`); acknowledge once host delivery confirms.
 
 ---
 
@@ -50,7 +50,7 @@ Every grouped `t3-flow.py` write (`prepare`, `bind`, `consume`) MUST pass `--coo
 ### Frozen 4-Mode Transport Matrix (`I-15`)
 Never switch a task's `transportMode` mid-lifecycle:
 1. **`local-v2`**: grouped `t3-flow-v1` v2 + local sidecar receipts (`standard-*`, `result-*`, `cleanup-*`).
-2. **`local-direct-legacy`**: local Small Direct using Section B1 card + stable `clientRequestId`; tracked in group task index; explicit settle verifies local cleanup sidecar or Step 5 receipt before `t3_thread_organize`.
+2. **`local-direct-legacy`**: local Small Direct using Section B1 card + stable `clientRequestId`; persist worker/run/worktree binding via `group task-state --group "$GROUP_ID" --task "$TASK_ID" --dispatcher "$DISPATCHER_THREAD_ID" --epoch "$EPOCH" --environment local --remote-thread "$WORKER_THREAD_ID" --remote-run "$RUN_ID" --worktree "$WORKTREE" --launch-request-id "$CLIENT_REQUEST_ID"` so recovery, handoff exclusions, and explicit cleanup work cleanly after refresh/rotation.
 3. **`remote-legacy`**: remote/cross-machine worker (no local Git common dir). Pass explicit model/pin overrides ONLY (never local `project` key or `_routing.groupId`); require terminal messages to carry full stage result or Step 5 cleanup checklist with `[t3-cleanup:<GROUP_ID>:<COMMAND_ID>]`; persist `(environmentId, remoteThreadId, activeRemoteRunId)` via `group remote-state`. After rotation, attach completion continuation (`t3_thread_wait` / cross-environment callback) where supported; on hosts without non-launcher remote continuations, mark `--awaiting-recheck` (`awaiting_remote_recheck`) honestly on the board for re-check on next Main-Window inspect or patrol.
 4. **`non-shared-legacy`**: handled by `references/legacy-coordinator.md` in the originating coordinator.
 
@@ -66,17 +66,18 @@ Never switch a task's `transportMode` mid-lifecycle:
    If `permitted == false` (`ACTIVE=0`), abort immediately with ZERO host calls and notify the Main Window.
 2. **Just-in-time `pr.merge` technical gate (`I-16`)**: before EVERY `pull_request_merge` call (both first attempt and crash recovery after `permit_committed`), read live `pull_request_read(include: ["checks","threads","comments"])` and run:
    ```bash
-   python3 -B "$FLOW" group verify-merge --group "$GROUP_ID" --command "$COMMAND_ID" --pr-observation "$PR_OBS_JSON"
+   python3 -B "$FLOW" group verify-merge --group "$GROUP_ID" --command "$COMMAND_ID" \
+     --dispatcher "$DISPATCHER_THREAD_ID" --epoch "$EPOCH" --pr-observation "$PR_OBS_JSON"
    ```
    - `reconciled_merged` → converge cleanly (lost-reply recovery).
    - `hold` → do NOT merge; retain original `AD-xxx` audit and notify Main Window.
    - `merge` → execute `pull_request_merge` with exact `expectedHeadSha`.
 3. **Explicit cleanup & single `t3_thread_organize` (`I-12`, PF2)**: never auto-cleanup on PR creation. On `task.settle`:
    - Freeze `cleanupIntent` BEFORE `t3_thread_send`: `group freeze-cleanup ...` (message line 1 carries `[t3-cleanup:<GROUP_ID>:<COMMAND_ID>]`).
-   - Send `frozenMessageBody` with `cleanupClientRequestId` and bind returned `runId` via `group bind-cleanup --run "$RUN_ID"` (on lost reply, reconcile uniquely via `group bind-cleanup --messages "$MSGS_JSON"` from `t3_thread_read(view: "messages")`; 0 or >1 matches stay `reconcile_required`).
+   - Send `frozenMessageBody` with `cleanupClientRequestId` and bind returned `runId` via `group bind-cleanup --run "$RUN_ID"` (on lost reply, reconcile uniquely via `group bind-cleanup --messages "$MSGS_JSON"` from `t3_thread_read(view: "messages")`; deduplicated by unique `runId`, 0 or >1 unique runs stay `reconcile_required`).
    - If `cleanup.receipt` arrives while `cleanupRunId` is still running, `settle-cleanup` returns `await_run_completion` — await that exact `cleanupRunId` completion continuation, then re-run `settle-cleanup`.
    - For `remote-legacy`, record verified remote Step 5 receipt via `group cleanup-receipt --from-dispatcher` first.
-   - Only when `settle-cleanup` returns `organize_once` (`organizeRequired: true`), call `t3_thread_organize(action: "settle", threadId: "$WORKER_THREAD_ID")` once.
+   - Two-step host settlement: first `settle-cleanup` verifies the terminal `cleanupRunId`, matching `worktreePath`, and clean receipt, persists `organizePending`, and returns `organize_once` (`organizeRequired: true`); call `t3_thread_organize(action: "settle", threadId: "$WORKER_THREAD_ID")`, and ONLY after host settlement succeeds (or is observed settled on recovery), finalize via `settle-cleanup ... --confirm-organized`.
 
 ---
 

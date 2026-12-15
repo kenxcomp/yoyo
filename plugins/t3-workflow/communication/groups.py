@@ -19,11 +19,13 @@ from .group_store import (
     group_transaction,
     groups_dir,
     groups_root,
+    is_pending_outbox,
     lock_rank_guard,
     normalize_target_ref,
     now_iso,
     publish_immutable_json,
     read_private_json,
+    rebind_lead_outbox,
     receipts_dir,
     ref_digest,
     refresh_threshold,
@@ -35,11 +37,12 @@ from .state import project_key
 __all__ = [
     "DEFAULT_REFRESH_THRESHOLD", "GROUPS_DIR_NAME", "LOCK_RANKS", "VALID_TRANSPORT_MODES",
     "atomic_write_json", "autonomous_group_paths", "autonomous_project_key",
-    "bind_dispatcher", "board", "bootstrap", "commands_dir", "ensure_private_dir",
+    "bind_dispatcher", "board", "bootstrap", "close_group", "commands_dir", "ensure_private_dir",
     "file_lock", "find_group", "group_path", "group_transaction", "groups_dir", "groups_root",
-    "lock_rank_guard", "normalize_target_ref", "now_iso", "publish_immutable_json",
-    "read_private_json", "receipts_dir", "ref_digest", "refresh_threshold",
-    "repo_groups_lock", "scan_groups", "verify_task_identity", "wake",
+    "is_pending_outbox", "lock_rank_guard", "normalize_target_ref", "now_iso",
+    "publish_immutable_json", "read_private_json", "rebind_lead_outbox", "receipts_dir",
+    "ref_digest", "refresh_threshold", "repo_groups_lock", "scan_groups", "verify_task_identity",
+    "wake",
 ]
 
 
@@ -78,7 +81,7 @@ def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
                     f"({other['targetRef']}); switch window/branch or close that group first"
                 )
         with group_transaction(repo, norm, write=True) as group:
-            if group:
+            if group and group.get("status", "active") == "active":
                 if group["leadThreadId"] == lead_thread:
                     if lead_link:
                         group["leadLink"] = lead_link
@@ -92,6 +95,7 @@ def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
                     group.setdefault("previousLeads", []).append({"threadId": group["leadThreadId"], "replacedAt": now_iso()})
                     group["leadThreadId"] = lead_thread
                     group["leadLink"] = lead_link or group.get("leadLink", "")
+                    rebind_lead_outbox(group)
                     action = "taken_over"
                 if refresh_threshold_val is not None:
                     require(isinstance(refresh_threshold_val, int) and refresh_threshold_val >= 1, "invalid refresh threshold")
@@ -101,6 +105,7 @@ def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
                 if expected_dispatcher_model is not None:
                     group["expectedDispatcherModel"] = expected_dispatcher_model
             else:
+                group.clear()
                 gid = "g-" + uuid4().hex[:12]
                 scope_id = f"group-{gid}"
                 inherited = _inherit_unbound_thread_prefs(repo, lead_thread, scope_id) if inherit_prefs else False
@@ -138,10 +143,12 @@ def bind_dispatcher(repo, *, group_id, dispatcher_thread, dispatcher_link="",
         require(dispatcher_thread != existing["leadThreadId"],
                 "dispatcher thread cannot be the same as main window lead thread")
         with group_transaction(repo, existing["targetRef"], write=True) as group:
+            require(group.get("status", "active") == "active", "project group is closed")
             current = group.get("activeDispatcherThreadId")
             if current is None:
                 group["activeDispatcherThreadId"] = dispatcher_thread
                 group["dispatcherLink"] = dispatcher_link
+                group["launchClientRequestId"] = str(uuid4())
             elif current == dispatcher_thread and not rotate:
                 if dispatcher_link:
                     group["dispatcherLink"] = dispatcher_link
@@ -228,6 +235,98 @@ def verify_task_identity(repo, meta, task, coordinator_or_scope=None, *, require
     }
 
 
+def close_group(repo, *, group_id, lead_thread, force=False, reason=""):
+    """Close/retire an active Project Group under repo_groups -> group (C19)."""
+    require(isinstance(lead_thread, str) and lead_thread.strip(), "missing lead thread")
+    with repo_groups_lock(repo, write=True):
+        existing = find_group(repo, group_id=group_id, strict=True)
+        require(existing is not None, "unknown project group")
+        with group_transaction(repo, existing["targetRef"], write=True) as group:
+            require(group["leadThreadId"] == lead_thread,
+                    "only the active group lead main window may close this group")
+            if group.get("status") == "closed":
+                return {"closed": True, "idempotent": True, "groupId": group["groupId"],
+                        "targetRef": group["targetRef"], "status": "closed"}
+            open_cmds = [
+                cid for cid, c in (group.get("commands") or {}).items()
+                if c.get("status") in ("queued", "claimed", "permit_committed", "dispatched", "reconcile_required")
+            ]
+            open_tasks = [
+                tid for tid, t in (group.get("tasks") or {}).items()
+                if t.get("status") not in ("settled", "completed", "closed")
+                and not (t.get("cleanupIntent") or {}).get("settled")
+            ]
+            if (open_cmds or open_tasks) and not force:
+                raise ValueError(
+                    f"cannot close group with open commands ({len(open_cmds)}) or tasks ({len(open_tasks)}); "
+                    "drain them first or pass --force with --reason"
+                )
+            if force:
+                require(isinstance(reason, str) and reason.strip(), "--force requires a non-empty --reason")
+            for o in group.get("outbox") or []:
+                if is_pending_outbox(o):
+                    o["state"] = "superseded"
+                    o["supersededByClose"] = True
+            group["status"] = "closed"
+            group["closedAt"] = now_iso()
+            if reason and reason.strip():
+                group["closeReason"] = reason.strip()
+            return {"closed": True, "idempotent": False, "groupId": group["groupId"],
+                    "targetRef": group["targetRef"], "status": "closed"}
+
+
+def _project_v2_task(repo, scope_id, task_id, entry):
+    """Overlay live local-v2 flow state onto a task board entry read-only (C12)."""
+    out = dict(entry)
+    if out.get("transportMode") != "local-v2":
+        return out
+    from . import store as flow_store
+    try:
+        with flow_store.transaction(repo, scope_id, task_id, write=False) as rec:
+            if rec:
+                if rec.get("thread"):
+                    out["workerThreadId"] = rec["thread"]
+                if rec.get("run"):
+                    out["activeRunId"] = rec["run"]
+                if rec.get("worker"):
+                    out["worktreePath"] = rec["worker"]
+                if rec.get("event"):
+                    out["flowEvent"] = rec["event"]
+                if rec.get("command") and rec["command"].get("stage"):
+                    out["stage"] = rec["command"]["stage"]
+                if out.get("status") == "queued":
+                    if rec.get("event") == "task.completed":
+                        out["status"] = "completed"
+                    elif rec.get("run"):
+                        out["status"] = "running"
+                    elif rec.get("command"):
+                        out["status"] = "prepared"
+    except Exception:
+        pass
+    return out
+
+
+def _collect_excluded_workers(repo, group):
+    """Collect unpaginated workerThreadIds across ALL tasks for handoff exclusion (C12/C14)."""
+    workers = set()
+    scope_id = group["groupScopeId"]
+    for tid, t in (group.get("tasks") or {}).items():
+        if not isinstance(t, dict):
+            continue
+        for key in ("workerThreadId", "remoteThreadId"):
+            val = t.get(key)
+            if isinstance(val, str) and val.strip():
+                workers.add(val)
+        ci = t.get("cleanupIntent")
+        if isinstance(ci, dict) and isinstance(ci.get("workerThreadId"), str) and ci["workerThreadId"].strip():
+            workers.add(ci["workerThreadId"])
+        if t.get("transportMode") == "local-v2":
+            proj = _project_v2_task(repo, scope_id, tid, t)
+            if isinstance(proj.get("workerThreadId"), str) and proj["workerThreadId"].strip():
+                workers.add(proj["workerThreadId"])
+    return sorted(workers)
+
+
 def _scan_receipts(repo, group_id):
     rdir = receipts_dir(repo)
     if not rdir.exists():
@@ -258,24 +357,27 @@ def board(repo, *, target_ref=None, group_id=None, lead_thread=None, task_id=Non
     items = []
     for g in selected:
         tasks = g.get("tasks") or {}
+        scope_id = g["groupScopeId"]
         if task_id is not None:
-            task_entries = {task_id: tasks[task_id]} if task_id in tasks else {}
+            task_entries = ({task_id: _project_v2_task(repo, scope_id, task_id, tasks[task_id])}
+                            if task_id in tasks else {})
         else:
             keys = sorted(tasks.keys())
             start = (page - 1) * page_size
-            task_entries = {k: tasks[k] for k in keys[start:start + page_size]}
+            task_entries = {k: _project_v2_task(repo, scope_id, k, tasks[k]) for k in keys[start:start + page_size]}
         commands = g.get("commands") or {}
         pending_cmds = [c for c in commands.values()
                         if c.get("status") in ("queued", "claimed", "permit_committed", "dispatched", "reconcile_required")]
         open_decisions = [d for d in (g.get("decisions") or {}).values() if d.get("status") == "open"]
-        pending_outbox = [o for o in (g.get("outbox") or [])
-                          if not o.get("acked") and o.get("state") != "superseded" and "supersededByEpoch" not in o]
+        pending_outbox = [o for o in (g.get("outbox") or []) if is_pending_outbox(o)]
+        excluded_workers = _collect_excluded_workers(repo, g)
         items.append({
-            "groupId": g["groupId"], "groupScopeId": g["groupScopeId"], "status": g.get("status", "active"),
+            "groupId": g["groupId"], "groupScopeId": scope_id, "status": g.get("status", "active"),
             "repo": g.get("repo"), "project": g.get("project"), "environment": g.get("environment"),
             "targetRef": g["targetRef"], "leadThreadId": g["leadThreadId"], "leadLink": g.get("leadLink", ""),
             "activeDispatcherThreadId": g.get("activeDispatcherThreadId"),
             "dispatcherLink": g.get("dispatcherLink", ""), "retiredDispatchers": g.get("retiredDispatchers") or [],
+            "excludedWorkerThreadIds": excluded_workers,
             "epoch": g["epoch"], "completedOpsSinceRefresh": g.get("completedOpsSinceRefresh", 0),
             "refreshThreshold": refresh_threshold(g), "tasks": task_entries, "totalTasks": len(tasks),
             "pendingCommands": pending_cmds, "openDecisions": open_decisions, "pendingOutbox": pending_outbox,

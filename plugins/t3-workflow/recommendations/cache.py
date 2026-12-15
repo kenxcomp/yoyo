@@ -136,6 +136,16 @@ def _record_roles(record):
     return {case["role"] for case in (record.get("evidence", {}).get("cases") or [])}
 
 
+def _record_roles_by_problem(record):
+    by_problem = {}
+    for case in (record.get("evidence", {}).get("cases") or []):
+        prob = case.get("problem")
+        role = case.get("role")
+        if prob and role:
+            by_problem.setdefault(prob, set()).add(role)
+    return {k: sorted(v) for k, v in sorted(by_problem.items())}
+
+
 def _is_expired(record):
     return (today() - date.fromisoformat(record["evidence"]["asOf"])).days >= TTL_DAYS
 
@@ -191,10 +201,12 @@ def plan_compatible_restore(removed_role="DISPATCHER"):
         target = max(valid_non_expired.keys(),
                      key=lambda v: (valid_non_expired[v]["evidence"]["asOf"], v))
     covered = sorted(_record_roles(valid_non_expired[target])) if target else []
+    covered_by_problem = _record_roles_by_problem(valid_non_expired[target]) if target else {}
     return {
         "targetVersion": target,
         "compatibleVersions": sorted(compatible),
         "coveredRoles": covered,
+        "coveredByProblem": covered_by_problem,
         "unlinked": target is None,
     }
 

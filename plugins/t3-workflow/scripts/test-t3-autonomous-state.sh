@@ -418,6 +418,45 @@ printf '%s\n' "$sh_gb" | grep -q '"ACTIVE" : 0' && ok || bad "group B show with 
 st_mis=$(bash "$AUTO_STATE" status --group "$GA_ID" --target-ref "refs/heads/release/grp-b" --session "$SID_GA")
 expect "mismatched targetRef returns ACTIVE=0" "0:0" "$?:$(printf '%s\n' "$st_mis" | kv ACTIVE)"
 
+# C16: Legacy `path` MUST exit 0 (not 1!)
+p_leg=$(bash "$AUTO_STATE" path --coordinator "coord-legacy-exit0")
+expect "legacy path exits 0" "0" "$?"
+
+# C9: --session-only status, bind-schedule, record-patrol, report, and disable MUST target the grouped session!
+st_so=$(bash "$AUTO_STATE" status --session "$SID_GA")
+expect "--session-only status hits grouped session (ACTIVE=1)" "0:1" "$?:$(printf '%s\n' "$st_so" | kv ACTIVE)"
+bs_so=$(bash "$AUTO_STATE" bind-schedule --session "$SID_GA" --scheduled-task-id "sched-ga-1")
+expect "--session-only bind-schedule hits grouped session" "0:sched-ga-1" "$?:$(printf '%s\n' "$bs_so" | kv SCHEDULED_TASK_ID)"
+rp_so=$(bash "$AUTO_STATE" record-patrol --session "$SID_GA" --json '{"threadsChecked":1,"forgottenReportsRecovered":0,"autoDecisionsMade":0,"pendingAdded":0,"summary":"grouped patrol ok","activeThreads":[]}')
+expect "--session-only record-patrol hits grouped session" "0:1" "$?:$(printf '%s\n' "$rp_so" | kv PATROL_SEQ)"
+
+# C18: Generated grouped state file includes paired groupId/targetRef declared in autonomous-state.schema.json
+GA_STATE_FILE=$(printf '%s\n' "$en_ga" | kv STATE_FILE)
+python3 - "$HERE/../references/autonomous-state.schema.json" "$GA_STATE_FILE" <<'PY'
+import json, sys
+schema = json.loads(open(sys.argv[1]).read())
+state = json.loads(open(sys.argv[2]).read())
+props = set(schema["properties"].keys())
+extra = set(state.keys()) - props
+assert not extra, f"undeclared properties: {extra}"
+assert "groupId" in state and "targetRef" in state
+assert schema.get("dependentRequired", {}).get("groupId") == ["targetRef"]
+PY
+expect "grouped autonomous state conforms to autonomous-state.schema.json" "0" "$?"
+
+# C10: report --group A --session B MUST fail closed both while B is active and after B is archived!
+en_gb=$(bash "$AUTO_STATE" enable --group "$GB_ID" --target-ref "refs/heads/release/grp-b" --coordinator "group-$GB_ID" --target-branch "release/grp-b")
+SID_GB=$(printf '%s\n' "$en_gb" | kv SESSION_ID)
+bash "$AUTO_STATE" report --group "$GA_ID" --target-ref "refs/heads/release/grp-a" --session "$SID_GB" >/dev/null 2>&1
+expect "report refuses active cross-group session mismatch" "2" "$?"
+# Disable B via --session-only (must NOT return IDEMPOTENT_NOOP=1!)
+dis_gb=$(bash "$AUTO_STATE" disable --session "$SID_GB" --schedule-cleanup-status none)
+expect "--session-only disable disables grouped B (never no-op)" "0:0:0" \
+  "$?:$(printf '%s\n' "$dis_gb" | kv ACTIVE):$(printf '%s\n' "$dis_gb" | kv IDEMPOTENT_NOOP)"
+# After B is archived, report --group A --session B MUST STILL fail closed!
+bash "$AUTO_STATE" report --group "$GA_ID" --target-ref "refs/heads/release/grp-a" --session "$SID_GB" >/dev/null 2>&1
+expect "report refuses archived cross-group session mismatch" "2" "$?"
+
 # Grouped worker worktree auto-discovery for group B MUST NOT inherit group A's autonomous authorization!
 WT_B="$TMP/wt-grp-b"
 git worktree add -q -b "feat/worker-b" "$WT_B" "release/grp-b"
@@ -435,6 +474,13 @@ SID_GB=$(printf '%s\n' "$en_gb" | kv SESSION_ID)
 bash "$AUTO_STATE" disable --group "$GB_ID" --target-ref "refs/heads/release/grp-b" --session "$SID_GB" --schedule-cleanup-status none >/dev/null
 expect "disabling group B leaves group A ACTIVE=1" "1" \
   "$(bash "$AUTO_STATE" status --group "$GA_ID" --target-ref "refs/heads/release/grp-a" --session "$SID_GA" | kv ACTIVE)"
+
+# C9 final: disable A via --session-only and verify ACTIVE=0 afterwards
+dis_ga=$(bash "$AUTO_STATE" disable --session "$SID_GA" --schedule-cleanup-status deleted)
+expect "--session-only disable disables grouped A" "0:0:0" \
+  "$?:$(printf '%s\n' "$dis_ga" | kv ACTIVE):$(printf '%s\n' "$dis_ga" | kv IDEMPOTENT_NOOP)"
+st_ga_after=$(bash "$AUTO_STATE" status --group "$GA_ID" --target-ref "refs/heads/release/grp-a")
+expect "group A is inactive after --session-only disable" "0:0" "$?:$(printf '%s\n' "$st_ga_after" | kv ACTIVE)"
 
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

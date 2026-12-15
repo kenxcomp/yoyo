@@ -20,7 +20,7 @@ recheck freshness and patch implementationAuthorized=true plus plan refs. Verify
 Return stage.completed. STOP before implementation."""
 
 
-def message(command, launch=None, resolution=None):
+def message(command, launch=None, resolution=None, *, group_id=None):
     if command["op"] == "stage.resume":
         return (encode(command) + "\nFrom installed t3-branch-coordinator's real skill root, run "
                 'python3 -B ../../scripts/t3-flow.py context --request <request> --thread <your-id> '
@@ -29,7 +29,7 @@ def message(command, launch=None, resolution=None):
         if "standard" in launch:
             instruction = ("Standard only. Initialize stage2-implementing. Follow references/standard.md "
                            "through independent review and checkpoint before delivery. No stage switch.")
-            return "\n".join((encode(command), BOOT, encode(launch), instruction, receipt(command)))
+            return "\n".join((encode(command), BOOT, encode(launch), instruction, receipt(command, group_id=group_id)))
         procedure = DIRECT if launch["meta"]["workflowTier"] == "small-direct" else PLAN
         if launch.get("routine") and launch["meta"]["hasTrellis"]:
             procedure += (" For a new Trellis task use commit-phase0 --routine. "
@@ -37,14 +37,26 @@ def message(command, launch=None, resolution=None):
                           "switch to --strict and report before proceeding.")
         if launch.get("critical"):
             procedure += " Critical. Enforce full TDD, strict high-risk review and applicable recovery tests."
-        return "\n".join((encode(command), BOOT, encode(launch), procedure, receipt(command)))
+        return "\n".join((encode(command), BOOT, encode(launch), procedure, receipt(command, group_id=group_id)))
     if resolution:
         return "\n".join((encode(command), "Continue this stage only. Recheck side effects first. "
-                          "No expansion of authority.", resolution, receipt(command)))
-    return "\n".join((encode(command), APPROVAL, receipt(command)))
+                          "No expansion of authority.", resolution, receipt(command, group_id=group_id)))
+    return "\n".join((encode(command), APPROVAL, receipt(command, group_id=group_id)))
 
 
-def receipt(command):
+def receipt(command, *, group_id=None):
+    if group_id:
+        if command["channel"] == "output":
+            return (f'Generate JSON and sidecar with scripts/t3-flow.py result '
+                    f'--request {command["request"]} --thread <your-id>, then return via t3_submit_output(json). '
+                    "For decisions/blockers/failures see references/incident.md. End turn.")
+        return (f'Write the result sidecar with scripts/t3-flow.py result '
+                f'--request {command["request"]} --thread <your-id>, then resolve the live active Dispatcher '
+                f'with scripts/t3-flow.py group wake --group {group_id} --kind result '
+                f'--task {command["task"]} --request {command["request"]} and call '
+                't3_thread_send(threadId=wake.threadId, mode="queue", clientRequestId=wake.clientRequestId, '
+                'message=wake.message, freshContext=wake.freshContext) — NEVER send raw results to a stale coordinator ID. '
+                "For decisions/blockers/failures see references/incident.md. End turn.")
     channel = ("t3_submit_output(json)" if command["channel"] == "output" else
                't3_thread_send(mode:"queue") to coordinator')
     return (f'Return only via {channel}. Generate JSON with scripts/t3-flow.py result '
@@ -52,7 +64,7 @@ def receipt(command):
             "For decisions/blockers/failures see references/incident.md. End turn.")
 
 
-def context_card(command, projection, *, critical=False, recovery=False, routine=False):
+def context_card(command, projection, *, critical=False, recovery=False, routine=False, group_id=None):
     stage = command["stage"]
     text = (ROOT / "references" / f"stage{stage}.md").read_text(encoding="utf-8")
     if routine and stage == 3:
@@ -62,4 +74,4 @@ def context_card(command, projection, *, critical=False, recovery=False, routine
         text += "\nCritical. Enforce full TDD and strict high-risk review."
     if recovery:
         text += "\nRequire a passed recovery test in verifiedTests as recovery:<test and evidence>."
-    return "\n".join([encode(projection), f'CR_LOOP_TIER={command["tier"]}', text, receipt(command)])
+    return "\n".join([encode(projection), f'CR_LOOP_TIER={command["tier"]}', text, receipt(command, group_id=group_id)])

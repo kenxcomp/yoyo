@@ -667,13 +667,28 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
         self.assertEqual(early["action"], "await_run_completion")
         self.assertFalse(early["organizeRequired"])
 
-        # Once terminal + idle -> organize_once; replay -> already_settled (exactly once!)
+        # Once terminal + idle -> organize_once (repeatable until --confirm-organized, C7), then settled -> already_settled!
         settled = group_commands.settle_cleanup(
             self.repo, group_id=gid, command_id="cmd-clean-1", task_id="t-clean",
             dispatcher_thread="D1", epoch=1, run_id="run-clean-99", run_status="completed", run_idle=True,
         )
         self.assertEqual(settled["action"], "organize_once")
         self.assertTrue(settled["organizeRequired"])
+        # Retry before host confirmation still returns organize_once with same organizeClientRequestId (C7)
+        settled_retry = group_commands.settle_cleanup(
+            self.repo, group_id=gid, command_id="cmd-clean-1", task_id="t-clean",
+            dispatcher_thread="D1", epoch=1, run_id="run-clean-99", run_status="completed", run_idle=True,
+        )
+        self.assertEqual(settled_retry["action"], "organize_once")
+        self.assertEqual(settled_retry["organizeClientRequestId"], settled["organizeClientRequestId"])
+        # Confirm host organize succeeded -> settled; subsequent replay -> already_settled!
+        settled_done = group_commands.settle_cleanup(
+            self.repo, group_id=gid, command_id="cmd-clean-1", task_id="t-clean",
+            dispatcher_thread="D1", epoch=1, run_id="run-clean-99", run_status="completed", run_idle=True,
+            confirm_organized=True,
+        )
+        self.assertEqual(settled_done["action"], "settled")
+        self.assertFalse(settled_done["organizeRequired"])
         settled2 = group_commands.settle_cleanup(
             self.repo, group_id=gid, command_id="cmd-clean-1", task_id="t-clean",
             dispatcher_thread="D1", epoch=1, run_id="run-clean-99", run_status="completed", run_idle=True,
@@ -792,7 +807,8 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
             ({"prState": "closed"}, "prState=closed"),
         ):
             v = group_commands.verify_merge_gate(
-                self.repo, group_id=gid, command_id="cmd-m1", pr_observation={**base_obs, **mutation}
+                self.repo, group_id=gid, command_id="cmd-m1",
+                dispatcher_thread="D1", epoch=1, pr_observation={**base_obs, **mutation}
             )
             self.assertFalse(v["allowed"])
             self.assertEqual(v["action"], "hold")
@@ -800,14 +816,202 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
             self.assertEqual(v["decisionAuditId"], "AD-001")
 
         # Clean live PR state allows merge; already-merged lost-reply reconciles cleanly (D18)
-        v_ok = group_commands.verify_merge_gate(self.repo, group_id=gid, command_id="cmd-m1", pr_observation=base_obs)
+        v_ok = group_commands.verify_merge_gate(
+            self.repo, group_id=gid, command_id="cmd-m1",
+            dispatcher_thread="D1", epoch=1, pr_observation=base_obs,
+        )
         self.assertTrue(v_ok["allowed"])
         self.assertEqual(v_ok["action"], "merge")
+        # Rejected autonomous command cmd-m2 MUST be held and NEVER allowed to merge (C3)
+        v_rej = group_commands.verify_merge_gate(
+            self.repo, group_id=gid, command_id="cmd-m2",
+            dispatcher_thread="D1", epoch=1, pr_observation=base_obs,
+        )
+        self.assertFalse(v_rej["allowed"])
+        self.assertEqual(v_rej["action"], "hold")
         v_merged = group_commands.verify_merge_gate(
             self.repo, group_id=gid, command_id="cmd-m1",
+            dispatcher_thread="D1", epoch=1,
             pr_observation={**base_obs, "prState": "merged", "mergedHeadSha": self.base_sha},
         )
         self.assertEqual(v_merged["action"], "reconciled_merged")
+
+    # ---- CR R1 Regressions: C1, C3, C4, C5, C8, C12, C13, C15, C19 ----
+    def test_cr_r1_outbox_takeover_fencing_cards_cleanup_close_and_idempotency(self):
+        boot, _ = self._setup_group(target="main", lead="W1", dispatcher="D1")
+        gid, scope = boot["groupId"], boot["groupScopeId"]
+
+        # C1: Outbox takeover auto-rebinds lead notifications, read-only queries exclude supersededByLead,
+        # repeated --rebind never duplicates, and notify replay returns active new-lead outbox.
+        note = {"version": 1, "groupId": gid, "notificationId": "n-takeover", "kind": "milestone",
+                "terminal": True, "epoch": 1, "summary": "Ready"}
+        group_commands.notify(self.repo, note, dispatcher_thread="D1")
+        groups.bootstrap(self.repo, target_ref="main", lead_thread="W2", project="proj-1", takeover=True)
+        ro_pend = [o for o in group_commands.pending_deliveries(self.repo, group_id=gid)["pending"]
+                   if o["kind"] == "notification.deliver"]
+        self.assertEqual(len(ro_pend), 1)
+        self.assertEqual(ro_pend[0]["targetThreadId"], "W2")
+        bd_pend = [o for o in groups.board(self.repo, group_id=gid)["group"]["pendingOutbox"]
+                   if o["kind"] == "notification.deliver"]
+        self.assertEqual(len(bd_pend), 1)
+        self.assertEqual(bd_pend[0]["targetThreadId"], "W2")
+        # Repeated --rebind stays idempotent (still 1 entry for W2)
+        rb1 = [o for o in group_commands.pending_deliveries(self.repo, group_id=gid, rebind_for_current=True)["pending"]
+               if o["kind"] == "notification.deliver"]
+        rb2 = [o for o in group_commands.pending_deliveries(self.repo, group_id=gid, rebind_for_current=True)["pending"]
+               if o["kind"] == "notification.deliver"]
+        self.assertEqual(len(rb1), 1)
+        self.assertEqual(len(rb2), 1)
+        self.assertEqual(rb1[0]["outboxId"], rb2[0]["outboxId"])
+        # Idempotent notify replay returns the rebound W2 outbox entry
+        n_rep = group_commands.notify(self.repo, note, dispatcher_thread="D1")
+        self.assertTrue(n_rep["idempotent"])
+        self.assertEqual(n_rep["outbox"]["targetThreadId"], "W2")
+
+        # C13: Rejected submit leaves NO file in commands/ and allows retry with same commandId
+        cmd_dir = groups.commands_dir(self.repo)
+        bad_resolve = {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-retryable", "op": "task.resolve", "authSource": "user-confirmed",
+            "evidenceRef": "u", "decisionId": "nonexistent-dec", "choice": "A",
+        }
+        with self.assertRaises(ValueError):
+            group_commands.submit(self.repo, bad_resolve)
+        self.assertFalse((cmd_dir / f"{gid}-cmd-retryable.json").exists())
+        # Retry same commandId with valid op succeeds!
+        ok_steer = {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-retryable", "op": "task.steer", "authSource": "user-confirmed",
+            "evidenceRef": "u", "taskId": "t-ok", "summary": "steer",
+        }
+        self.assertTrue(group_commands.submit(self.repo, ok_steer)["submitted"])
+
+        # C15: Replaying complete() twice does NOT double-increment completedOpsSinceRefresh or overwrite terminal
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-retryable")
+        c1 = group_commands.complete(self.repo, group_id=gid, command_id="cmd-retryable", dispatcher_thread="D1", epoch=1)
+        c2 = group_commands.complete(self.repo, group_id=gid, command_id="cmd-retryable", dispatcher_thread="D1", epoch=1)
+        self.assertEqual(c1["completedOpsSinceRefresh"], 1)
+        self.assertEqual(c2["completedOpsSinceRefresh"], 1)
+        self.assertTrue(c2["idempotent"])
+        with self.assertRaises(ValueError):
+            group_commands.complete(self.repo, group_id=gid, command_id="cmd-retryable",
+                                    dispatcher_thread="D1", epoch=1, status="rejected")
+
+        # C3 & C4: Autonomous session borrowing blocked; unpermitted autonomous command blocked;
+        # verify_merge_gate rejects wrong prNumber & stale epoch; task.launch checks taskId/targetBranch.
+        en1 = run_cmd([
+            "bash", str(AUTO_STATE), "enable", "--group", gid, "--target-ref", "refs/heads/main",
+            "--coordinator", scope, "--target-branch", "main", "--allow-merge-targets", "main",
+        ], self.repo, env=self.env).stdout
+        sid1 = [ln.split("=", 1)[1] for ln in en1.splitlines() if ln.startswith("SESSION_ID=")][0]
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-auto-pr", "op": "pr.merge", "authSource": "autonomous-policy",
+            "evidenceRef": "auto:AD-002", "taskId": "t-pr", "expectedHeadSha": self.base_sha,
+            "autonomousSessionId": sid1, "decisionAuditId": "AD-002", "prNumber": 77,
+        })
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-auto-pr")
+        # Unpermitted autonomous pr.merge MUST be held
+        obs77 = {"prState": "open", "isDraft": False, "hasMergeConflicts": False,
+                 "targetBranchAllowed": True, "headSha": self.base_sha, "codexReviewClean": True,
+                 "unresolvedThreads": 0, "blockingCommentsCount": 0, "ciAllRequiredPassed": True, "prNumber": 77}
+        unperm = group_commands.verify_merge_gate(
+            self.repo, group_id=gid, command_id="cmd-auto-pr", dispatcher_thread="D1", epoch=1, pr_observation=obs77
+        )
+        self.assertFalse(unperm["allowed"])
+        self.assertIn("autonomous_permit_not_committed", unperm["reasons"])
+        # Disable sid1 and re-enable sid2 -> cmd-auto-pr CANNOT borrow sid2!
+        run_cmd(["bash", str(AUTO_STATE), "disable", "--session", sid1, "--schedule-cleanup-status", "none"],
+                self.repo, env=self.env)
+        en2 = run_cmd([
+            "bash", str(AUTO_STATE), "enable", "--group", gid, "--target-ref", "refs/heads/main",
+            "--coordinator", scope, "--target-branch", "main", "--allow-merge-targets", "main",
+        ], self.repo, env=self.env).stdout
+        sid2 = [ln.split("=", 1)[1] for ln in en2.splitlines() if ln.startswith("SESSION_ID=")][0]
+        with self.assertRaisesRegex(ValueError, "autonomousSessionId"):
+            group_commands.permit(self.repo, group_id=gid, command_id="cmd-auto-pr",
+                                  dispatcher_thread="D1", epoch=1, session_id=sid2)
+        # Wrong prNumber on a user-confirmed pr.merge MUST hold (C4)
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-pr-num", "op": "pr.merge", "authSource": "user-confirmed",
+            "evidenceRef": "u", "taskId": "t-pr", "expectedHeadSha": self.base_sha, "prNumber": 77,
+        })
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-pr-num")
+        wrong_pr = group_commands.verify_merge_gate(
+            self.repo, group_id=gid, command_id="cmd-pr-num", dispatcher_thread="D1", epoch=1,
+            pr_observation={**obs77, "prNumber": 88},
+        )
+        self.assertFalse(wrong_pr["allowed"])
+        self.assertIn("pr_number_mismatch", wrong_pr["reasons"])
+        # Stale epoch on verify_merge_gate fails closed
+        with self.assertRaises(ValueError):
+            group_commands.verify_merge_gate(
+                self.repo, group_id=gid, command_id="cmd-pr-num", dispatcher_thread="D1", epoch=99,
+                pr_observation=obs77,
+            )
+
+        # C5: Grouped cards direct worker to sidecar + group wake + freshContext
+        from communication import cards
+        sample_cmd = {"v": 1, "task": "t-card", "op": "task.start", "stage": 1, "channel": "message",
+                      "request": "req-card-1", "head": self.base_sha, "tier": "standard"}
+        rcpt_txt = cards.receipt(sample_cmd, group_id=gid)
+        self.assertIn(f"group wake --group {gid}", rcpt_txt)
+        self.assertIn("freshContext=wake.freshContext", rcpt_txt)
+
+        # C8: Same-run duplicate correlationMarker counts as 1 unique run; mismatched worktreePath rejected
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-cl-c8", "op": "task.settle", "authSource": "user-confirmed",
+            "evidenceRef": "u", "taskId": "t-c8",
+        })
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-cl-c8")
+        fr8 = group_commands.freeze_cleanup_intent(
+            self.repo, group_id=gid, command_id="cmd-cl-c8", task_id="t-c8",
+            worker_thread="w-c8", expected_worktree="/tmp/wt-c8", dispatcher_thread="D1", epoch=1,
+        )["cleanupIntent"]
+        b8 = group_commands.bind_cleanup_run(
+            self.repo, group_id=gid, command_id="cmd-cl-c8", task_id="t-c8",
+            dispatcher_thread="D1", epoch=1,
+            observed_messages=[
+                {"runId": "same-run-1", "text": fr8["correlationMarker"] + " request"},
+                {"runId": "same-run-1", "text": fr8["correlationMarker"] + " receipt"},
+            ],
+        )
+        self.assertTrue(b8["bound"])
+        self.assertEqual(b8["cleanupRunId"], "same-run-1")
+        with self.assertRaisesRegex(ValueError, "worktreePath"):
+            group_commands.write_cleanup_receipt(
+                self.repo, group_id=gid, command_id="cmd-cl-c8", worker_thread="w-c8",
+                receipt_data={"worktreePath": "/tmp/OTHER-WT", "gitStatusClean": True,
+                              "removedWorktrees": [], "deletedBranches": [], "diskFreeSummary": "ok"},
+            )
+
+        # C12: local-direct-legacy persists worker/run/worktree binding & appears in excludedWorkerThreadIds
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-ld-1", "op": "task.launch", "authSource": "user-confirmed",
+            "evidenceRef": "u", "taskId": "t-ld", "transportMode": "local-direct-legacy",
+        })
+        group_commands.set_remote_task_state(
+            self.repo, group_id=gid, task_id="t-ld", dispatcher_thread="D1", epoch=1,
+            environment_id="local", remote_thread_id="w-direct-1", active_remote_run_id="run-ld-1",
+            worktree_path="/tmp/wt-ld", launch_client_request_id="crid-ld-1",
+        )
+        bd_ld = groups.board(self.repo, group_id=gid)["group"]
+        self.assertEqual(bd_ld["tasks"]["t-ld"]["workerThreadId"], "w-direct-1")
+        self.assertIn("w-direct-1", bd_ld["excludedWorkerThreadIds"])
+
+        # C19: group close refuses with open tasks unless --force --reason, then frees lead for another branch
+        with self.assertRaisesRegex(ValueError, "open commands"):
+            groups.close_group(self.repo, group_id=gid, lead_thread="W2")
+        closed = groups.close_group(self.repo, group_id=gid, lead_thread="W2", force=True, reason="retiring branch")
+        self.assertTrue(closed["closed"])
+        self.assertEqual(closed["status"], "closed")
+        # Lead W2 can now bootstrap a brand new group on release/next!
+        self._git(self.repo, "branch", "release/next")
+        b_next = groups.bootstrap(self.repo, target_ref="release/next", lead_thread="W2", project="proj-1")
+        self.assertEqual(b_next["action"], "created")
 
 
 if __name__ == "__main__":

@@ -33,6 +33,19 @@ def _scope(args, repo=None):
     card_task = route.get("task")
     if route and (not route.get("thread") or not route.get("task") or route.get("version") != 1):
         raise ValueError("任务卡的模型范围无效。")
+
+    # Explicit cards supply their own scope. An inherited card may be stale
+    # after the coordinator has moved on to a different task/repo in the same shell.
+    if args.workflow:
+        thread = args.thread or card_thread or thread
+        task = args.task or card_task or (task if thread == env_thread else "")
+    if ((card_thread and thread and thread != card_thread)
+            or (card_task and task and task != card_task)):
+        if args.workflow or not (args.thread and args.task):
+            raise ValueError("任务标识与任务卡不匹配，请核对 --workflow、--thread 和 --task。")
+        # Discard all of the old card, including its pins and receipt identity.
+        return args.thread, args.task, {}
+
     if route and meta.get("coordinatorThreadId"):
         if route.get("groupId"):
             # Grouped tasks bind _routing.thread to immutable groupScopeId while
@@ -46,17 +59,6 @@ def _scope(args, repo=None):
         elif meta["coordinatorThreadId"] != card_thread:
             raise ValueError("任务卡与统筹线程不匹配。")
 
-    # Explicit cards supply their own scope. An inherited card may be stale
-    # after the coordinator has moved on to a different task in the same shell.
-    if args.workflow:
-        thread = args.thread or card_thread or thread
-        task = args.task or card_task or (task if thread == env_thread else "")
-    if ((card_thread and thread and thread != card_thread)
-            or (card_task and task and task != card_task)):
-        if args.workflow or not (args.thread and args.task):
-            raise ValueError("任务标识与任务卡不匹配，请核对 --workflow、--thread 和 --task。")
-        # Discard all of the old card, including its pins and receipt identity.
-        return args.thread, args.task, {}
     return card_thread or thread, card_task or task or meta.get("taskThreadId", ""), route
 
 

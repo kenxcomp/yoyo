@@ -258,7 +258,7 @@ discover_session_target() {
   # Auto-discover without creating any files.
   _disc=$(perl -MJSON::PP -e '
     use strict; use warnings;
-    my ($sdir, $adir, $want_sess, $hint_coord) = @ARGV;
+    my ($sdir, $gdir, $adir, $want_sess, $hint_coord) = @ARGV;
     my @files = -d $sdir ? sort glob("$sdir/*.json") : ();
     my (@active, @all, $sess_match, $hint_match);
     for my $f (@files) {
@@ -272,7 +272,7 @@ discover_session_target() {
       my $sid = $d->{sessionId} // "";
       my $en = $d->{enabled} ? 1 : 0;
       my $upd = $d->{updatedAt} // "";
-      my $rec = { file => $f, ck => $ck, cid => $cid, sid => $sid, en => $en, upd => $upd };
+      my $rec = { file => $f, ck => $ck, cid => $cid, sid => $sid, en => $en, upd => $upd, lock => "$sdir/$ck.lock", gid => "", tref => "" };
       push @all, $rec;
       push @active, $rec if $en;
       if (length($want_sess) && $sid eq $want_sess) {
@@ -282,10 +282,34 @@ discover_session_target() {
         $hint_match = $rec;
       }
     }
+    # C9: Explicit --session without --group also resolves grouped sessions in groups/*.json
+    # (never fallback when --session is omitted, preserving I-8 zero cross-branch inheritance).
+    if (length($want_sess) && !$sess_match && -d $gdir) {
+      for my $gf (sort glob("$gdir/*.json")) {
+        next if -l $gf || !-f $gf;
+        open(my $fh, "<:raw", $gf) or next;
+        local $/; my $raw = <$fh>; close $fh;
+        my $d = eval { JSON::PP->new->utf8->decode($raw) };
+        next unless ref($d) eq "HASH";
+        next unless ($d->{sessionId} // "") eq $want_sess;
+        (my $lf = $gf) =~ s/\.json\z/.lock/;
+        $sess_match = {
+          file => $gf,
+          ck => ($d->{coordinatorKey} // ""),
+          lock => $lf,
+          gid => ($d->{groupId} // ""),
+          tref => ($d->{targetRef} // ""),
+        };
+        last;
+      }
+    }
     if (length($want_sess)) {
       if ($sess_match) {
         print "CK=$sess_match->{ck}\n";
         print "SF=$sess_match->{file}\n";
+        print "LF=$sess_match->{lock}\n";
+        print "GID=$sess_match->{gid}\n" if length($sess_match->{gid});
+        print "TREF=$sess_match->{tref}\n" if length($sess_match->{tref});
         exit 0;
       }
       my $af = "$adir/$want_sess.json";
@@ -293,15 +317,15 @@ discover_session_target() {
         print "AF=$af\n";
         exit 0;
       }
-      print "CK=default\nSF=$sdir/default.json\n";
+      print "CK=default\nSF=$sdir/default.json\nLF=$sdir/default.lock\n";
       exit 0;
     }
     if ($hint_match) {
-      print "CK=$hint_match->{ck}\nSF=$hint_match->{file}\n";
+      print "CK=$hint_match->{ck}\nSF=$hint_match->{file}\nLF=$hint_match->{lock}\n";
       exit 0;
     }
     if (@active == 1) {
-      print "CK=$active[0]{ck}\nSF=$active[0]{file}\n";
+      print "CK=$active[0]{ck}\nSF=$active[0]{file}\nLF=$active[0]{lock}\n";
       exit 0;
     }
     if (@active > 1) {
@@ -311,11 +335,11 @@ discover_session_target() {
     }
     if (@all > 0) {
       @all = sort { $b->{upd} cmp $a->{upd} } @all;
-      print "CK=$all[0]{ck}\nSF=$all[0]{file}\n";
+      print "CK=$all[0]{ck}\nSF=$all[0]{file}\nLF=$all[0]{lock}\n";
       exit 0;
     }
-    print "CK=default\nSF=$sdir/default.json\n";
-  ' -- "$SESSIONS_DIR" "$ARCHIVE_DIR" "$_dst_sess" "$WORKTREE_COORD_HINT")
+    print "CK=default\nSF=$sdir/default.json\nLF=$sdir/default.lock\n";
+  ' -- "$SESSIONS_DIR" "$GROUPS_SESSIONS_DIR" "$ARCHIVE_DIR" "$_dst_sess" "$WORKTREE_COORD_HINT")
 
   _amb=$(printf '%s\n' "$_disc" | sed -n 's/^AMBIG=//p' | head -n 1)
   if [ "$_amb" = "1" ]; then
@@ -325,8 +349,11 @@ discover_session_target() {
   fi
   RESOLVED_COORD_KEY=$(printf '%s\n' "$_disc" | sed -n 's/^CK=//p' | head -n 1)
   RESOLVED_STATE_FILE=$(printf '%s\n' "$_disc" | sed -n 's/^SF=//p' | head -n 1)
+  RESOLVED_LOCK_FILE=$(printf '%s\n' "$_disc" | sed -n 's/^LF=//p' | head -n 1)
   RESOLVED_ARCHIVE_FILE=$(printf '%s\n' "$_disc" | sed -n 's/^AF=//p' | head -n 1)
-  if [ -n "$RESOLVED_COORD_KEY" ]; then
+  RESOLVED_GROUP_ID=$(printf '%s\n' "$_disc" | sed -n 's/^GID=//p' | head -n 1)
+  RESOLVED_TARGET_REF=$(printf '%s\n' "$_disc" | sed -n 's/^TREF=//p' | head -n 1)
+  if [ -z "$RESOLVED_LOCK_FILE" ] && [ -n "$RESOLVED_COORD_KEY" ]; then
     RESOLVED_LOCK_FILE="$SESSIONS_DIR/$RESOLVED_COORD_KEY.lock"
   fi
 }
@@ -1556,9 +1583,30 @@ run_auto_perl() {
     }
 
     if ($op eq "report") {
-      my ($st_file, $reports_dir, $out_file_raw, $to_stdout) = @ARGV;
-      fail2("no autonomous mode session found to report ($st_file)") unless -f $st_file;
-      my $cur = $load_state_plain->($st_file);
+      my ($st_file, $arch_file, $reports_dir, $out_file_raw, $to_stdout, $want_group, $want_tref, $want_sess) = @ARGV;
+      my $check_identity = sub {
+        my ($d) = @_;
+        return 0 if length($want_group) && ($d->{groupId} // "") ne $want_group;
+        return 0 if length($want_tref) && ($d->{targetRef} // "") ne $want_tref;
+        return 0 if length($want_sess) && ($d->{sessionId} // "") ne $want_sess;
+        return 1;
+      };
+      my $cur;
+      if (length($arch_file) && -f $arch_file && !-l $arch_file) {
+        my $cand = $load_state_plain->($arch_file);
+        if ($check_identity->($cand)) {
+          $cur = $cand;
+        }
+      }
+      if (!$cur && -f $st_file && !-l $st_file) {
+        my $cand = $load_state_plain->($st_file);
+        if ($check_identity->($cand)) {
+          $cur = $cand;
+        }
+      }
+      if (!$cur) {
+        fail2("no matching autonomous mode session found to report (group=$want_group targetRef=$want_tref session=$want_sess)");
+      }
       my ($md_str, $stats) = $render_report_md->($cur);
       if ($to_stdout) {
         print STDOUT Encode::encode("UTF-8", $md_str);
@@ -1665,7 +1713,9 @@ case "$CMD" in
     _ex=0; [ -f "$RESOLVED_STATE_FILE" ] && _ex=1
     printf 'PROJECT_KEY=%s\nCOORD_KEY=%s\nSTATE_FILE=%s\nLOCK_FILE=%s\nEXISTS=%s\n' \
       "$PROJECT_KEY" "$RESOLVED_COORD_KEY" "$RESOLVED_STATE_FILE" "$RESOLVED_LOCK_FILE" "$_ex"
-    [ -n "$RESOLVED_GROUP_ID" ] && printf 'GROUP_ID=%s\nTARGET_REF=%s\n' "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF"
+    if [ -n "$RESOLVED_GROUP_ID" ]; then
+      printf 'GROUP_ID=%s\nTARGET_REF=%s\n' "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF"
+    fi
     ;;
 
   status)
@@ -1698,11 +1748,8 @@ case "$CMD" in
     if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
       die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
     fi
-    _target="$RESOLVED_STATE_FILE"
-    if [ -n "$RESOLVED_ARCHIVE_FILE" ]; then
-      _target="$RESOLVED_ARCHIVE_FILE"
-    fi
-    run_auto_perl report "$_target" "$REPORTS_DIR" "$OUTPUT_FILE_ARG" "$STDOUT_REPORT_ARG"
+    run_auto_perl report "$RESOLVED_STATE_FILE" "$RESOLVED_ARCHIVE_FILE" "$REPORTS_DIR" \
+      "$OUTPUT_FILE_ARG" "$STDOUT_REPORT_ARG" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" "$SESS_ARG"
     ;;
 
   evaluate-risk)

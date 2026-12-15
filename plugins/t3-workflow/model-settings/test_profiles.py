@@ -420,3 +420,70 @@ class ProfileTests(NativeFixture):
                                      args=[], script=None, complex=False)
         self.assertEqual(batch(args_host2, self.settings, {})["targets"][0]["model"], self.a["id"])
         self.change("save", scope="project", roles=raw2["projects"][pkey])
+
+        # Scenario C (C2): repeat downgrade WITHOUT deleting downgrade-state.json scrubs newly re-added DISPATCHER
+        # and creates a fresh backup directory!
+        raw_re = self.settings.load()
+        raw_re["projects"][pkey]["DISPATCHER"] = dict(raw_re["projects"][pkey]["HOST"])
+        self.settings.write(raw_re)
+        res_repeat = downgrade.downgrade_role("DISPATCHER", repo=self.repo)
+        self.assertTrue(res_repeat["readyForLegacyRestore"])
+        self.assertNotEqual(res_repeat["backupDir"], res_unlinked["backupDir"])
+        self.assertNotIn("DISPATCHER", self.settings.load()["projects"][pkey])
+
+        # Scenario D (C11): partial 14-role snapshot covers HOST only under 'debugging' while user follows 'routine'
+        # -> downgrade converts routine HOST follow to custom so HOST batch succeeds cleanly!
+        def _case_prob(role, prob):
+            c = _case(role)
+            c["problem"] = prob
+            return c
+        v14_dbg = rec_cache.activate(
+            {"schema": 1, "asOf": today_str, "cases": [_case_prob("RED", "routine"), _case_prob("HOST", "debugging")]},
+            models, "none",
+        )
+        v15_rt = rec_cache.activate(
+            {"schema": 1, "asOf": today_str,
+             "cases": [_case_prob("RED", "routine"), _case_prob("HOST", "routine"), _case_prob("DISPATCHER", "routine")]},
+            models, v14_dbg,
+        )
+        preview_rt = self.settings.change({"action": "preview", "version": v15_rt, "problem": "routine"})
+        self.change("profile", scope="project", mode="best", follow=True,
+                    version=v15_rt, problem="routine", comparison=preview_rt["comparison"])
+        res_prob = downgrade.downgrade_role("DISPATCHER", repo=self.repo)
+        self.assertEqual(res_prob["targetVersion"], v14_dbg)
+        raw_prob = self.settings.load()
+        self.assertNotIn("HOST", raw_prob["profiles"][pkey]["roles"])
+        self.assertIn("RED", raw_prob["profiles"][pkey]["roles"])
+        args_host3 = SimpleNamespace(roles="HOST", capabilities=str(self.caps), id="post-dg-prob",
+                                     args=[], script=None, complex=False)
+        self.assertEqual(batch(args_host3, self.settings, {})["targets"][0]["model"], self.a["id"])
+
+        # Scenario E (C17): inherited T3_MODEL_WORKFLOW grouped card from another repo is discarded when explicit
+        # --repo/--thread/--task identify a new batch!
+        import os
+        from batches import context as batch_context
+        stale_card = self.caps.parent / "other-repo-card.json"
+        stale_card.write_text(json.dumps({
+            "taskMeta": {
+                "coordinatorThreadId": "D-other",
+                "modelConfig": {
+                    "_routing": {
+                        "version": 1, "project": "other-proj-key",
+                        "thread": "group-g-other", "task": "task-other", "groupId": "g-other",
+                    }
+                }
+            }
+        }), encoding="utf-8")
+        old_env = os.environ.get("T3_MODEL_WORKFLOW")
+        os.environ["T3_MODEL_WORKFLOW"] = str(stale_card)
+        try:
+            b_args = SimpleNamespace(repo=str(self.repo), thread="new-thread", task="new-task",
+                                     workflow=None, scope="global", group=None, override=None)
+            ctx_settings, _pins = batch_context(b_args)
+            self.assertEqual(ctx_settings.keys["thread"], Settings(self.repo, "new-thread", "new-task").keys["thread"])
+            self.assertIsNone(ctx_settings.group_id)
+        finally:
+            if old_env is None:
+                os.environ.pop("T3_MODEL_WORKFLOW", None)
+            else:
+                os.environ["T3_MODEL_WORKFLOW"] = old_env

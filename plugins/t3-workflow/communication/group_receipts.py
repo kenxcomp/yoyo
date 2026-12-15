@@ -8,6 +8,8 @@ from .group_store import (
     file_lock,
     find_group,
     group_transaction,
+    load_frozen_command,
+    normalize_worktree_path,
     now_iso,
     read_private_json,
     receipts_dir,
@@ -94,21 +96,47 @@ def read_result_sidecar(repo, *, group_id, task_id, request_id):
 def freeze_cleanup_intent(repo, *, group_id, command_id, task_id, worker_thread,
                           expected_worktree, dispatcher_thread, epoch,
                           environment_id=None):
-    """Persist immutable cleanupIntent BEFORE calling t3_thread_send (I-12, I-15)."""
+    """Persist immutable cleanupIntent BEFORE calling t3_thread_send (I-12, I-15, C3/C4)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
+    norm_wt = normalize_worktree_path(expected_worktree)
     with group_transaction(repo, existing["targetRef"], write=True) as group:
         require(group.get("activeDispatcherThreadId") == dispatcher_thread and group["epoch"] == epoch,
                 "stale or unauthorized dispatcher epoch")
+        cmd = (group.get("commands") or {}).get(command_id)
+        require(cmd is not None and cmd.get("op") == "task.settle" and cmd.get("claimedEpoch") == epoch,
+                "cleanup requires a claimed task.settle command in current epoch")
+        if cmd.get("authSource") == "autonomous-policy":
+            require(cmd.get("status") == "permit_committed" and cmd.get("permitEpoch") == epoch,
+                    "autonomous task.settle requires committed permit in current epoch")
+        else:
+            require(cmd.get("status") in ("claimed", "permit_committed"),
+                    "task.settle command must be claimed before freezing cleanupIntent")
+        if cmd.get("taskId") is not None:
+            require(cmd["taskId"] == task_id, "task.settle command taskId mismatch")
+        frozen = load_frozen_command(repo, group_id, command_id)
+        if frozen:
+            fcmd = frozen.get("command") or {}
+            fpay = frozen.get("payload") or {}
+            if fcmd.get("taskId"):
+                require(fcmd["taskId"] == task_id, "frozen task.settle taskId mismatch")
+            if fcmd.get("workerThreadId"):
+                require(fcmd["workerThreadId"] == worker_thread, "frozen task.settle workerThreadId mismatch")
+            if isinstance(fpay, dict) and fpay.get("worktreePath"):
+                require(normalize_worktree_path(fpay["worktreePath"]) == norm_wt,
+                        "frozen task.settle worktreePath mismatch")
         task = group.setdefault("tasks", {}).setdefault(task_id, {"taskId": task_id, "transportMode": "local-v2"})
         intent = task.get("cleanupIntent")
         if intent and intent["commandId"] == command_id:
+            require(intent["taskId"] == task_id and intent["workerThreadId"] == worker_thread
+                    and normalize_worktree_path(intent["expectedWorktree"]) == norm_wt,
+                    "conflicting cleanupIntent parameters")
             return {"frozen": True, "idempotent": True, "cleanupIntent": intent}
         marker = f"[t3-cleanup:{group_id}:{command_id}]"
         body = (
             f"{marker}\n"
             f"Run /t3-task-cleanup for task {task_id} (group {group_id}, command {command_id}).\n"
-            f"Worktree: {expected_worktree}. Transport: {task['transportMode']}."
+            f"Worktree: {norm_wt}. Transport: {task['transportMode']}."
         )
         intent = {
             "commandId": command_id,
@@ -119,8 +147,10 @@ def freeze_cleanup_intent(repo, *, group_id, command_id, task_id, worker_thread,
             "correlationMarker": marker,
             "frozenMessageBody": body,
             "cleanupRunId": None,
-            "expectedWorktree": expected_worktree,
+            "expectedWorktree": norm_wt,
             "transportMode": task["transportMode"],
+            "organizePending": False,
+            "organizeClientRequestId": None,
             "settled": False,
             "frozenAt": now_iso(),
         }
@@ -130,7 +160,7 @@ def freeze_cleanup_intent(repo, *, group_id, command_id, task_id, worker_thread,
 
 def bind_cleanup_run(repo, *, group_id, command_id, task_id, dispatcher_thread, epoch,
                      cleanup_run_id=None, observed_messages=None):
-    """Bind cleanupRunId directly or via unique correlationMarker scan on t3_thread_read (I-12)."""
+    """Bind cleanupRunId directly or via unique-runId correlationMarker scan (I-12, C8)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
     with group_transaction(repo, existing["targetRef"], write=True) as group:
@@ -144,17 +174,20 @@ def bind_cleanup_run(repo, *, group_id, command_id, task_id, dispatcher_thread, 
         if resolved_run is None:
             require(isinstance(observed_messages, list), "provide cleanup_run_id or observed_messages")
             marker = intent["correlationMarker"]
-            matches = [
-                m for m in observed_messages
-                if isinstance(m, dict) and marker in (m.get("text") or m.get("message") or "")
-                and m.get("runId")
-            ]
-            if len(matches) != 1:
+            # Deduplicate by unique runId so request + receipt echoing the marker in one run count as 1 (C8).
+            unique_runs = []
+            for m in observed_messages:
+                if (isinstance(m, dict) and marker in (m.get("text") or m.get("message") or "")
+                        and isinstance(m.get("runId"), str) and m["runId"].strip()):
+                    rid = m["runId"].strip()
+                    if rid not in unique_runs:
+                        unique_runs.append(rid)
+            if len(unique_runs) != 1:
                 cmd = (group.get("commands") or {}).get(command_id)
                 if cmd is not None:
                     cmd["status"] = "reconcile_required"
-                return {"bound": False, "status": "reconcile_required", "matchCount": len(matches)}
-            resolved_run = matches[0]["runId"]
+                return {"bound": False, "status": "reconcile_required", "matchCount": len(unique_runs)}
+            resolved_run = unique_runs[0]
         if intent.get("cleanupRunId") is not None:
             require(intent["cleanupRunId"] == resolved_run, "conflicting cleanupRunId")
         else:
@@ -165,25 +198,31 @@ def bind_cleanup_run(repo, *, group_id, command_id, task_id, dispatcher_thread, 
 
 def write_cleanup_receipt(repo, *, group_id, command_id, worker_thread, receipt_data,
                           from_dispatcher=False, dispatcher_thread=None, epoch=None):
-    """Publish single-owner cleanup sidecar receipt. Local worker path is strictly read-only on group (I-12)."""
+    """Publish single-owner cleanup sidecar receipt bound to frozen worktreePath (I-12, C8)."""
     group = find_group(repo, group_id=group_id, strict=True)
     require(group is not None, "unknown project group")
+    matched_intent = None
+    for t in (group.get("tasks") or {}).values():
+        ci = t.get("cleanupIntent") or {}
+        if ci.get("commandId") == command_id and ci.get("workerThreadId") == worker_thread:
+            matched_intent = ci
+            break
     if from_dispatcher:
         require(group.get("activeDispatcherThreadId") == dispatcher_thread and group["epoch"] == epoch,
                 "stale or unauthorized dispatcher epoch")
     else:
-        matched = any(
-            (t.get("cleanupIntent") or {}).get("commandId") == command_id
-            and (t.get("cleanupIntent") or {}).get("workerThreadId") == worker_thread
-            for t in (group.get("tasks") or {}).values()
-        )
-        require(matched, "worker cleanup-receipt does not match any frozen cleanupIntent")
+        require(matched_intent is not None, "worker cleanup-receipt does not match any frozen cleanupIntent")
+    if matched_intent is not None:
+        require(normalize_worktree_path(receipt_data.get("worktreePath", "")) ==
+                normalize_worktree_path(matched_intent["expectedWorktree"]),
+                "cleanup receipt worktreePath does not match frozen cleanupIntent")
     receipt = dict(receipt_data)
     receipt.update({
         "version": 1,
         "groupId": group_id,
         "commandId": command_id,
         "workerThreadId": worker_thread,
+        "worktreePath": normalize_worktree_path(receipt["worktreePath"]),
         "status": "verified" if from_dispatcher else "pending_run_verification",
         "source": "dispatcher" if from_dispatcher else "worker",
         "correlationMarker": f"[t3-cleanup:{group_id}:{command_id}]",
@@ -197,8 +236,8 @@ def write_cleanup_receipt(repo, *, group_id, command_id, worker_thread, receipt_
 
 
 def settle_cleanup(repo, *, group_id, command_id, task_id, dispatcher_thread, epoch,
-                   run_id, run_status, run_idle):
-    """Verify exact terminal cleanupRunId + Step 5 sidecar before single t3_thread_organize (I-12)."""
+                   run_id, run_status, run_idle, confirm_organized=False):
+    """Two-step cleanup settlement: persist organizePending first, finalize settled only after host confirm (I-12, C7/C8)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
     with group_transaction(repo, existing["targetRef"], write=True) as group:
@@ -221,32 +260,52 @@ def settle_cleanup(repo, *, group_id, command_id, task_id, dispatcher_thread, ep
         validate("group-cleanup-receipt", receipt)
         require(receipt["groupId"] == group_id and receipt["commandId"] == command_id
                 and receipt["workerThreadId"] == intent["workerThreadId"]
+                and normalize_worktree_path(receipt["worktreePath"]) == normalize_worktree_path(intent["expectedWorktree"])
                 and receipt["gitStatusClean"] is True,
                 "cleanup receipt verification failed")
+        if receipt.get("cleanupRunId"):
+            require(receipt["cleanupRunId"] == run_id, "cleanup receipt runId mismatch")
+        if not confirm_organized:
+            intent["organizePending"] = True
+            if not intent.get("organizeClientRequestId"):
+                intent["organizeClientRequestId"] = str(uuid4())
+            return {
+                "action": "organize_once", "organizeRequired": True,
+                "organizeClientRequestId": intent["organizeClientRequestId"],
+                "workerThreadId": intent["workerThreadId"], "receipt": receipt,
+            }
+        intent["organizePending"] = False
         intent["settled"] = True
         intent["settledAt"] = now_iso()
         task["status"] = "settled"
-        return {"action": "organize_once", "organizeRequired": True,
+        return {"action": "settled", "organizeRequired": False,
                 "workerThreadId": intent["workerThreadId"], "receipt": receipt}
 
 
 def set_remote_task_state(repo, *, group_id, task_id, dispatcher_thread, epoch,
                           environment_id, remote_thread_id, active_remote_run_id=None,
-                          awaiting_remote_recheck=False, status=None):
-    """Persist remote-legacy run bindings & honest degraded wait state (I-15)."""
+                          awaiting_remote_recheck=False, status=None,
+                          worktree_path=None, launch_client_request_id=None):
+    """Persist runtime bindings for remote-legacy & local-direct-legacy tasks (I-15, C12)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
     with group_transaction(repo, existing["targetRef"], write=True) as group:
         require(group.get("activeDispatcherThreadId") == dispatcher_thread and group["epoch"] == epoch,
                 "stale or unauthorized dispatcher epoch")
         task = (group.get("tasks") or {}).get(task_id)
-        require(task is not None and task.get("transportMode") == "remote-legacy",
-                "remote state applies only to remote-legacy tasks")
-        task.update({
+        require(task is not None and task.get("transportMode") in ("remote-legacy", "local-direct-legacy"),
+                "task runtime state applies only to remote-legacy or local-direct-legacy tasks")
+        update = {
             "environmentId": environment_id,
+            "workerThreadId": remote_thread_id,
             "remoteThreadId": remote_thread_id,
             "activeRemoteRunId": active_remote_run_id,
             "awaitingRemoteRecheck": bool(awaiting_remote_recheck),
             "status": status or ("awaiting_remote_recheck" if awaiting_remote_recheck else task.get("status", "running")),
-        })
+        }
+        if worktree_path:
+            update["worktreePath"] = normalize_worktree_path(worktree_path)
+        if launch_client_request_id:
+            update["launchClientRequestId"] = launch_client_request_id
+        task.update(update)
         return {"task": task}

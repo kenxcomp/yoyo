@@ -57,9 +57,23 @@ If `schedule_task` / `list_scheduled_tasks` / `delete_scheduled_task` are absent
 ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} \
   acp-mcp-call <schedule_task|list_scheduled_tasks|delete_scheduled_task> '<JSON>'
 ```
-Bind the returned ID immediately via `bash "$AUTO_STATE" bind-schedule --session "$SESSION_ID" --scheduled-task-id "$SCHEDULED_TASK_ID" --client-request-id "autonomous-patrol-$SESSION_ID" [--next-run-at "$NEXT_RUN_AT"]`.
+Bind the returned ID immediately via `bash "$AUTO_STATE" bind-schedule [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID" --scheduled-task-id "$SCHEDULED_TASK_ID" --client-request-id "autonomous-patrol-$SESSION_ID" [--next-run-at "$NEXT_RUN_AT"]`.
 
 ### 3B. Concise Hourly Patrol Prompt Template
+
+**Project Group mode (use when `GROUP_ID` is set — NEVER run direct `consume` or `pull_request_merge` from Main Window):**
+```text
+[Autonomous Mode Hourly Patrol · Project Group] GROUP_ID=<GROUP_ID> | TARGET_REF=<TARGET_REF> | SESSION_ID=<SESSION_ID> | ALLOW_MERGE_TARGETS=<ALLOW_MERGE_TARGETS>
+
+1. Self-heal check: run `bash "<AUTO_STATE>" status --group "<GROUP_ID>" --target-ref "<TARGET_REF>" --session "<SESSION_ID>"`. If ACTIVE=0, immediately delete bound SCHEDULED_TASK_ID via `delete_scheduled_task` (or ACP fallback) and STOP.
+2. Read-only inspection via `python3 -B "<FLOW_PY>" group board --group "<GROUP_ID>" --json`, `pending-deliveries`, and linked open PRs (`list_thread_pull_requests` + `pull_request_read(include: ["checks","threads","comments"])`):
+   - Unblock pending group decisions (`decision.required` / CR `4d`/`4r`/`4c`/`4h`/`5a`/`downgrade-p1` / plan approvals / stage handoffs / verified whitelisted Codex-clean + CI-green PR merges) WITHOUT stopping for risk: run `evaluate-risk --group "<GROUP_ID>" --target-ref "<TARGET_REF>" --session "<SESSION_ID>"`, log `record-decision` with **all `availableOptions[]`**, `recommendedChoice`, `rationale`, and `evidence`, and submit the corresponding closed group command via `t3-flow.py group submit` (`authSource: "autonomous-policy"`, `autonomousSessionId: "<SESSION_ID>"`, `decisionAuditId: "<DECISION_ID>"`).
+   - Wake the active Dispatcher via `t3-flow.py group wake --group "<GROUP_ID>"` (forwarding `freshContext: true` when requested). The Dispatcher alone executes `group permit`, `group verify-merge`, and host mutations.
+   - Only use `queue-pending` for physically unresolvable external blockers (`external-blocker-requires-human`).
+3. Log heartbeat: `bash "<AUTO_STATE>" record-patrol --group "<GROUP_ID>" --target-ref "<TARGET_REF>" --session "<SESSION_ID>" --file <patrol.json>`.
+```
+
+**Legacy standalone coordinator mode (ungrouped only):**
 ```text
 [Autonomous Mode Hourly Patrol] SESSION_ID=<SESSION_ID> | COORDINATOR=<COORDINATOR_THREAD_ID> | ALLOW_MERGE_TARGETS=<ALLOW_MERGE_TARGETS>
 
@@ -76,5 +90,5 @@ Bind the returned ID immediately via `bash "$AUTO_STATE" bind-schedule --session
 ## 4. Disable & File-Based Audit Report (Context-Safe)
 
 1. Delete bound `SCHEDULED_TASK_ID` first (`deleted` / `not-found` / `failed` with exact error; even on `failed`, still disable autonomous mode immediately to halt auto-decisions and surface the warning + ID).
-2. Snapshot `t3_thread_list(settled: false)` to `$THREADS_JSON` and run `disable --session "$SESSION_ID" --schedule-cleanup-status ... --active-threads-file "$THREADS_JSON"`. `disable` automatically writes the full Markdown audit report to `REPORT_FILE` (`.../reports/<SESSION_ID>.md`, outside the git repo) and returns compact summary counts (`AUTO_DECISIONS_COUNT`, `HIGH_RISK_COUNT`, `MEDIUM_RISK_COUNT`, `LOW_RISK_COUNT`, `PENDING_DECISIONS_COUNT`, `PATROL_COUNT`, `REPORT_FILE`).
-3. **Do NOT paste the full report into chat**: reply with a concise summary + clickable Markdown link `[查看完整自主模式审计报告 (<SESSION_ID>.md)](<REPORT_FILE>)` (contains **清单 A 含风险分级、当时全部可选项、采纳的推荐方案与凭证 + 清单 B 物理阻塞事项 + 巡检与清理回执**). Use `report --session "$SESSION_ID" [--output <path>]` to refresh a mid-run snapshot file, or `report --stdout` only for CLI/debug printing.
+2. Snapshot `t3_thread_list(settled: false)` to `$THREADS_JSON` and run `disable [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID" --schedule-cleanup-status ... --active-threads-file "$THREADS_JSON"`. `disable` automatically writes the full Markdown audit report to `REPORT_FILE` (`.../reports/<SESSION_ID>.md`, outside the git repo) and returns compact summary counts (`AUTO_DECISIONS_COUNT`, `HIGH_RISK_COUNT`, `MEDIUM_RISK_COUNT`, `LOW_RISK_COUNT`, `PENDING_DECISIONS_COUNT`, `PATROL_COUNT`, `REPORT_FILE`).
+3. **Do NOT paste the full report into chat**: reply with a concise summary + clickable Markdown link `[查看完整自主模式审计报告 (<SESSION_ID>.md)](<REPORT_FILE>)` (contains **清单 A 含风险分级、当时全部可选项、采纳的推荐方案与凭证 + 清单 B 物理阻塞事项 + 巡检与清理回执**). Use `report [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID" [--output <path>]` to refresh a mid-run snapshot file, or `report --stdout` only for CLI/debug printing.
