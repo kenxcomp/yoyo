@@ -93,8 +93,10 @@ Missing effort is an empty string. Version and unknown rates use null.
   and per-severe ratios require complete measurement and a positive denominator.
   Check `cost_gaps` for incomplete results, skipped attempts and Standard
   checkpoint-only coverage. `measured_usage` retains observed subtotals.
-  A missing start or a usage receipt without its slot can contribute measured
-  usage to the team subtotal only. Ambiguous attempts, missing slots and
+  A missing start, a missing slot or a disputed attempt with a single verified
+  usage receipt can contribute to the team subtotal only. If multiple attempts
+  claim completion for one slot, its findings cannot be attributed or annotated.
+  Ambiguous attempts, missing slots and
   incomplete rounds suppress unit costs for every group the evidence could
   match. Unknown dimensions cannot rule out a match. Compare effort only
   when both values are known and both are requested or both verified.

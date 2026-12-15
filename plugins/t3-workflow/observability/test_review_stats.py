@@ -262,18 +262,18 @@ class ReviewStats(unittest.TestCase):
 
     def test_cost_accounting_has_one_entry_for_attempts_and_ratios(self):
         tree = ast.parse(Path(__file__).with_name("review_stats.py").read_text())
-        charges, ratios, matching = set(), set(), set()
+        charges, ratios, matching = [], set(), set()
         for function in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
             for node in ast.walk(function):
                 if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "attempt":
-                    charges.add(function.name)
+                    charges.append((function.name, node.func.value.id))
                 if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "could_match":
                     matching.add(function.name)
                 if isinstance(node, ast.Attribute):
                     self.assertNotEqual(node.attr, "cost_gaps", "do not mutate individual cost buckets")
                 if isinstance(node, ast.Constant) and node.value in ("_per_case", "_per_severe"):
                     ratios.add(function.name)
-        self.assertEqual(charges, {"_account"})
+        self.assertCountEqual(charges, [("_account", "team"), ("_account", "target")])
         self.assertEqual(matching, {"result"})
         self.assertEqual(ratios, {"_costs"})
 
@@ -285,6 +285,8 @@ class ReviewStats(unittest.TestCase):
         del usage["status"]
         variants = {
             "ambiguous terminal": [start, slot, dict(slot, status="failed"), end],
+            "ambiguous terminal with usage": [start, slot, dict(slot, status="failed"), usage, end],
+            "ambiguous route with usage": [start, slot, dict(slot, model="b"), usage, end],
             "ambiguous model": [start, slot, dict(slot, model="b"), end],
             "undeclared slot": [dict(start, slots=["b"]), slot, end],
             "missing slot": [start, end],
@@ -307,6 +309,7 @@ class ReviewStats(unittest.TestCase):
                 self.assertTrue(verified["cost_gaps"])
                 if usage in events:
                     self.assertEqual(data["team"]["measured_usage"]["tokens"], 1000)
+                    self.assertEqual(verified["measured_usage"]["tokens"], 100)
                 unrelated = [dict(e, scope="bound") for e in events]
                 control, = [m for m in summarize([good, unrelated])["models"] if m["verified"]]
                 self.assertEqual(control["tokens_per_case"], 100)

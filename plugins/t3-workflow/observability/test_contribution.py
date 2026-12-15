@@ -275,6 +275,22 @@ with patch('os.fsync', lambda _: os._exit(42)):
             self.feedback(kind="cr_miss", finding="late", status="confirmed", severity="P1", revision=1,
                           source="feedback", existed=True, in_scope=True, unreported=True, **BASE)
 
+    def test_conflicting_completion_cannot_credit_another_attempt(self):
+        hit = dict(kind="cr_finding", finding="C1", severity="P1", outcome="confirmed",
+                   slot="reviewer", evidence="static")
+        self.capture(START, SLOT, dict(SLOT, attempt=2), dict(SLOT, attempt=2, status="failed"),
+                     hit, dict(kind="cr_end", status="completed", findings=1,
+                               closed_ms=time.time_ns() // 1_000_000))
+        result = report(self.key, 30)["reviews"]
+        self.assertEqual(result["coverage"]["ambiguous_slots"], 1)
+        self.assertEqual(result["coverage"]["unknown_results"], 1)
+        self.assertEqual(result["team"]["confirmed"], 0)
+        self.assertIsNone(result["team"]["round_wall_ms"])
+        for annotation in (dict(kind="cr_check", slot="reviewer", result="verified"),
+                           dict(kind="cr_impact", action="fix")):
+            with self.assertRaisesRegex(ValueError, "incomplete findings"):
+                self.feedback(**annotation, finding="C1", evidence="test", **BASE)
+
     def test_followup_distinguishes_old_unclosed_and_older_orphan(self):
         with patch("time.time_ns", return_value=time.time_ns() - 10 * DAY * 1_000_000):
             self.capture(START, dict(SLOT, status="dispatched"))

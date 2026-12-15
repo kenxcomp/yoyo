@@ -39,10 +39,19 @@ class Attempt(NamedTuple):
     candidates: set
     state: str
     dispatched: bool
+    has_completion: bool
 
     @property
     def route(self):
         return next(iter(self.candidates))
+
+    @property
+    def team_receipts(self):
+        if self.state != "ambiguous":
+            return self.receipts
+        # A single verified usage record still establishes team expenditure.
+        usage = [e for e in self.receipts if e["kind"] == "cr_usage"]
+        return usage if len(usage) == 1 else []
 
 
 class Review:
@@ -61,12 +70,15 @@ class Review:
         self.attempts = [self._attempt(*key, rows) for key, rows in sorted(groups.items())]
         completed = defaultdict(list)
         for attempt in self.attempts:
-            if attempt.state == "completed":
-                route = attempt.route
+            if attempt.has_completion and attempt.slot in self.slots:
+                completed[attempt.slot].append(attempt)
+        # A finding names a slot. Even a disputed completion competes for attribution.
+        self.valid = {}
+        for slot, results in completed.items():
+            if len(results) == 1 and results[0].state == "completed":
+                route = results[0].route
                 # Anonymous reporters still represent independent slots.
-                completed[attempt.slot].append(route if route.provider and route.model else ("", attempt.slot))
-        # A finding names a slot, not an attempt. Multiple results are ambiguous.
-        self.valid = {slot: routes[0] for slot, routes in completed.items() if len(routes) == 1}
+                self.valid[slot] = route if route.provider and route.model else ("", slot)
         self.ambiguous_slots = len(completed) - len(self.valid)
         self.closed = bool(self.end and self.end["status"] in ("completed", "partial"))
         findings = self.rows["cr_finding"]
@@ -97,4 +109,5 @@ class Review:
             state = "orphan_usage"
         else:
             state = next(iter(terminal), "incomplete")
-        return Attempt(slot, number, receipts, candidates, state, "dispatched" in statuses)
+        return Attempt(slot, number, receipts, candidates, state, "dispatched" in statuses,
+                       "completed" in terminal)

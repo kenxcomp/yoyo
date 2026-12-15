@@ -65,11 +65,13 @@ def _account(review, models, team, coverage, gaps):
         if attempt.dispatched:
             coverage["dispatched_attempts"] += 1
         state = attempt.state
+        receipts = attempt.team_receipts
+        if receipts:
+            team.attempt(receipts)
         if state == "ambiguous":
             coverage["ambiguous_attempts"] += 1
             gaps.update(("ambiguous_attempt", r) for r in attempt.candidates)
             continue
-        team.attempt(attempt.receipts)
         route = attempt.route
         if state == "orphan_usage":
             coverage["orphan_usage"] += 1
