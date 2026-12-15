@@ -53,10 +53,23 @@ def import_events(target):
     return dict(accepted=accepted, rejected=rejected)
 
 
+def parse_route(spec):
+    """Parse provider/model[@effort] into a comparison route dict."""
+    parts = spec.split("@", 1)
+    head = parts[0]
+    require("/" in head, "route must be provider/model[@effort]")
+    provider, model = head.split("/", 1)
+    route = dict(provider=provider, model=model)
+    if len(parts) == 2 and parts[1]:
+        route["effort"] = parts[1]
+    return route
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     commands = cli.add_subparsers(dest="action", required=True)
-    for name in ("import", "feedback", "prune"):
+    comp_props = contracts()["comparison"][1]
+    for name in ("import", "feedback", "comparison", "prune"):
         cmd = commands.add_parser(name)
         cmd.add_argument("--repo", type=Path, required=True)
         if name == "prune":
@@ -70,6 +83,23 @@ def main():
         if name == "feedback":
             cmd.add_argument("--event-id", required=True)
             cmd.add_argument("--outcome", choices=contracts()["feedback"][1]["outcome"]["enum"], required=True)
+        elif name == "comparison":
+            cmd.add_argument("--event-id", required=True)
+            cmd.add_argument("--source", choices=comp_props["source"]["enum"], required=True)
+            cmd.add_argument("--role", choices=comp_props["role"]["enum"], required=True)
+            cmd.add_argument("--outcome", choices=comp_props["outcome"]["enum"], required=True)
+            cmd.add_argument("--candidate", action="append", required=True,
+                             help="candidate route provider/model[@effort], repeatable")
+            cmd.add_argument("--origin", help="origin route provider/model[@effort] for retry_fork")
+            cmd.add_argument("--winner", help="winner route provider/model[@effort]")
+            cmd.add_argument("--problem", choices=comp_props["problem"]["enum"])
+            cmd.add_argument("--reason", choices=comp_props["reason"]["enum"])
+            cmd.add_argument("--stage", type=int, choices=(0, 1, 2, 3))
+            cmd.add_argument("--blind", action="store_true")
+            cmd.add_argument("--attempt-round", type=int)
+            cmd.add_argument("--prior-turns", type=int)
+            cmd.add_argument("--elapsed-ms", type=int)
+            cmd.add_argument("--eval-candidate", action="store_true")
     args = cli.parse_args()
     project = project_key(args.repo.expanduser().resolve(strict=True))
     if args.action == "prune":
@@ -81,6 +111,32 @@ def main():
     target = scope(args, project)
     if args.action == "feedback":
         event = dict(v=1, event_id=args.event_id, kind="feedback", outcome=args.outcome)
+        saved = record_quality(**target, event=event)
+        result = dict(accepted=int(saved), rejected=int(not saved))
+    elif args.action == "comparison":
+        event = dict(v=1, event_id=args.event_id, kind="comparison", source=args.source,
+                     role=args.role, outcome=args.outcome,
+                     candidates=[parse_route(c) for c in args.candidate])
+        if args.origin:
+            event["origin"] = parse_route(args.origin)
+        if args.winner:
+            event["winner"] = parse_route(args.winner)
+        if args.problem:
+            event["problem"] = args.problem
+        if args.reason:
+            event["reason"] = args.reason
+        if args.stage is not None:
+            event["stage"] = args.stage
+        if args.blind:
+            event["blind"] = True
+        if args.attempt_round is not None:
+            event["attempt_round"] = args.attempt_round
+        if args.prior_turns is not None:
+            event["prior_turns"] = args.prior_turns
+        if args.elapsed_ms is not None:
+            event["elapsed_ms"] = args.elapsed_ms
+        if args.eval_candidate:
+            event["eval_candidate"] = True
         saved = record_quality(**target, event=event)
         result = dict(accepted=int(saved), rejected=int(not saved))
     else:

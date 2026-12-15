@@ -69,9 +69,14 @@ def markdown(result):
             "full_duration_ms": tg.get("full_duration_ms", 0),
             "failure_causes": tg.get("failure_causes", {}),
         })
+    comp = result.get("comparisons") or {}
+    comp_routes = comp.get("routes")
+    comp_trans = comp.get("transitions")
     for title, group in (("Observed outcomes", {"groups": rows}),
                          ("Test gate", {"groups": tg_rows}),
                          ("Reviewer contributions", quality["reviewers"]),
+                         ("Subjective comparisons", comp_routes),
+                         ("Model replacement flows", comp_trans),
                          ("Policy comparisons", shadow["comparisons"]),
                          ("Reviewers omitted in shadow", shadow["omitted_reviewers"]),
                          ("Usage", result.get("usage"))):
@@ -91,7 +96,7 @@ def markdown(result):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     modes = cli.add_subparsers(dest="mode", required=True)
-    for mode in ("project", "overview", "optimize", "models", "quality", "contributions"):
+    for mode in ("project", "overview", "optimize", "models", "quality", "comparisons", "contributions"):
         command = modes.add_parser(mode)
         command.add_argument("--days", type=int, default=30, help="task starts in trailing days (default 30)")
         command.add_argument("--format", choices=("json", "markdown"), default="json")

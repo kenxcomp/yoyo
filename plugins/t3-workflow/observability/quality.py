@@ -13,7 +13,9 @@ def contracts():
 
     def expand(spec):
         if spec.get("$ref", "").startswith("#/$defs/"):
-            return schema["$defs"][spec["$ref"].split("/")[-1]]
+            spec = schema["$defs"][spec["$ref"].split("/")[-1]]
+        if spec.get("type") == "object" and "properties" in spec:
+            return dict(spec, properties={k: expand(v) for k, v in spec["properties"].items()})
         if "items" in spec:
             return dict(spec, items=expand(spec["items"]))
         return spec
@@ -23,21 +25,52 @@ def contracts():
             for branch in schema["oneOf"]}
 
 
+def _validate_value(value, spec, name):
+    if spec.get("$ref") == "risk.schema.json":
+        validate_contract("risk", value)
+        return
+    if spec.get("type") == "object" and "properties" in spec:
+        require(type(value) is dict, "invalid type for " + name)
+        props = spec["properties"]
+        required = set(spec.get("required", ()))
+        require(required <= value.keys() <= props.keys(), "unexpected fields in " + name)
+        for key, item in value.items():
+            _validate_value(item, props[key], f"{name}.{key}")
+        return
+    if spec.get("type") == "array" and spec.get("items", {}).get("type") == "object":
+        require(type(value) is list, "invalid type for " + name)
+        require(spec["minItems"] <= len(value) <= spec["maxItems"], "invalid " + name)
+        for item in value:
+            _validate_value(item, spec["items"], name)
+        return
+    field(value, spec, name)
+    if "minimum" in spec:
+        require(spec["minimum"] <= value <= spec["maximum"], "value out of range for " + name)
+
+
+def _route_key(route):
+    return route["provider"], route["model"], route.get("effort", "")
+
+
 def validate(event):
     require(type(event) is dict and type(event.get("kind")) is str and
             event["kind"] in contracts(), "unknown quality event")
     required, props = contracts()[event["kind"]]
     require(required <= event.keys() <= props.keys(), "unexpected quality fields")
     for name, value in event.items():
-        spec = props[name]
-        if spec.get("$ref") == "risk.schema.json":
-            validate_contract("risk", value)
-            continue
-        field(value, spec, name)
-        if "minimum" in spec:
-            require(spec["minimum"] <= value <= spec["maximum"], "value out of range for " + name)
+        _validate_value(value, props[name], name)
     if "assessment" in event and "risk" in event:
         require(event["risk"] == event["assessment"]["impact"], "inconsistent risk assessment")
+    if event["kind"] == "comparison":
+        outcome = event["outcome"]
+        if outcome in ("selected", "merged"):
+            require("winner" in event, "winner required for selected or merged comparison")
+        if outcome in ("all_rejected", "cancelled"):
+            require("winner" not in event, "winner disallowed for rejected or cancelled comparison")
+        if "winner" in event:
+            candidate_routes = {_route_key(c) for c in event["candidates"]}
+            require(_route_key(event["winner"]) in candidate_routes,
+                    "winner route (provider, model, effort) must match one of candidates")
 
 
 def normalize(event, *, stored=False):
@@ -49,6 +82,12 @@ def normalize(event, *, stored=False):
             return value
         return digest(value)
 
+    def hash_route(route):
+        item = route.copy()
+        item["provider"] = identifier(item["provider"])
+        item["model"] = identifier(item["model"])
+        return item
+
     data = event.copy()
     for key in ("event_id", "reviewer", "finding"):
         if key in data:
@@ -58,6 +97,12 @@ def normalize(event, *, stored=False):
         data["reviewers"] = list(map(identifier, data["reviewers"]))
     if "omitted_reviewers" in data:
         data["omitted_reviewers"] = sorted(map(identifier, data["omitted_reviewers"]))
+    if data["kind"] == "comparison":
+        data["candidates"] = [hash_route(item) for item in data["candidates"]]
+        if "origin" in data:
+            data["origin"] = hash_route(data["origin"])
+        if "winner" in data:
+            data["winner"] = hash_route(data["winner"])
     return data
 
 

@@ -9,15 +9,25 @@ Read the relevant section of this file **ONLY** when:
 
 ## Section A — Step 2a Dual-Model UI Design Gate (UI Modifications Only)
 
-> **External Pre-Approved Handoff Bypass (`UI_SIGN_OFF=completed`)**: when the incoming message is a `/t3-handoff` payload (or explicit user handoff) with **`UI_SIGN_OFF=completed`** and absolute path(s) to externally finalized UI design files (HTML/Markdown/images), **first read and verify those files exist and are readable** — if valid, summarize the key visual/interaction constraints, **skip Steps 1–3 below (do NOT launch dual-model designers)**, proceed directly to Step 2 risk routing & Step 3 task-card launch, and pass the verified absolute paths and constraints in taskMeta.uiMockupRef/uiConstraints (legacy B1 and B2 UI fields). If any referenced file is missing/unreadable or `UI_SIGN_OFF != completed`, fall through to Steps 1–4 normally.
+> **External Pre-Approved Handoff Bypass (`UI_SIGN_OFF=completed`)**: when the incoming message is a `/t3-handoff` payload (or explicit user handoff) with **`UI_SIGN_OFF=completed`** and absolute path(s) to externally finalized UI design files (HTML/Markdown/images), **first read and verify those files exist and are readable** — if valid, summarize the key visual/interaction constraints, **skip Steps 1–4 below (do NOT launch dual-model designers or record a UI comparison)**, proceed directly to Step 2 risk routing & Step 3 task-card launch, and pass the verified absolute paths and constraints in taskMeta.uiMockupRef/uiConstraints (legacy B1 and B2 UI fields). If any referenced file is missing/unreadable or `UI_SIGN_OFF != completed`, fall through to Steps 1–5 normally.
 
 1. Resolve one new `UI_A,UI_B` batch via the coordinator command. Use its two targets in order. Assign a unique `clientRequestId` per slot and launch 2 parallel read-only delegates via `delegate_task` (`role: "design"`, `isolation: "shared"`, `mode: "async"`; **omit `runtimeMode`** — NEVER pass `approval-required`; under ACP fallback ALWAYS invoke `bash "$WORKFLOW_DISPATCH" --provider ... --model ... --options-json ... --role design --isolation shared --mode async --client-request-id ... --task-file ...`):
    - Use `targets[0]` for Designer A and `targets[1]` for Designer B, including their resolved options.
    - Record each slot's `clientRequestId`, `taskId`, and verbatim `link`.
    - **Async recovery**: follow `next` (never poll); retry unconfirmed transport error with exact original `clientRequestId`; never re-launch a slot with a `taskId`; handle `hasPendingQuestion` via `t3_pending_request`, surface `pendingApproval` to user, cancel unneeded slots via `task_cancel`.
 2. Brief both with existing UI files/design system, requirements, and platform constraints; ask for a self-contained HTML visual mockup (≤2000px or cleanly split sections) + trade-off notes without editing source files.
-3. Run `html_preview`, then `html_render` inline (`height = min(max(contentHeight, 80), 2000)`, label each option with its actual model and effort). Let user pick or merge.
-4. Pass key visual/interaction constraints + approved HTML mockup (inline or worktree-readable path) into the task card.
+3. Run `html_preview`, then `html_render` inline (`height = min(max(contentHeight, 80), 2000)`). Prefer **randomized blind labels** (`Option A` / `Option B` — flip which of `UI_A` / `UI_B` gets `Option A` randomly per task so position never reveals the model, unless the user asks to show model names upfront), then reveal each option's actual provider, model, and effort once the user picks, merges, or rejects both.
+4. **Record UI selection metrics (best-effort, non-blocking)**: once the user decides, if local workflow metrics are enabled, log one `comparison` event so `$t3-insights` and `$t3-model-settings` can track personal UI preferences (`UI_A` / `UI_B` win rates). Skip silently if collection is disabled:
+   ```bash
+   python3 -B "$PLUGIN_ROOT/scripts/t3-quality.py" comparison --repo "$REPO_ROOT" \
+     --coordinator "$COORDINATOR_THREAD_ID" --task "$MODEL_TASK_ID" \
+     --event-id "ui-gate:${BATCH_ID}" --source ui_gate --role UI --problem ui --reason exploratory_ab \
+     --blind --candidate "${UI_A_PROVIDER}/${UI_A_MODEL}@${UI_A_EFFORT}" \
+     --candidate "${UI_B_PROVIDER}/${UI_B_MODEL}@${UI_B_EFFORT}" \
+     --winner "${WINNER_PROVIDER}/${WINNER_MODEL}@${WINNER_EFFORT}" --outcome selected
+   ```
+   (Use each slot's exact `providerInstanceId` from the resolved batch target; omit `--blind` if model names were shown upfront; omit `--winner` when `--outcome all_rejected`; use `--outcome merged` with the primary winner when merging both designs; omit `@effort` when a model has no effort option.)
+5. Pass key visual/interaction constraints + approved HTML mockup (inline or worktree-readable path) into the task card.
 
 ---
 

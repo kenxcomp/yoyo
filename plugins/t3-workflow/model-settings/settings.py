@@ -1,5 +1,6 @@
 """Local model preferences. Existing plan/CR settings remain owned by their plugins."""
 from contextlib import contextmanager
+import copy
 import fcntl
 import hashlib
 import json
@@ -227,20 +228,33 @@ class Settings:
             layers[scope] = data[scope + "s"].get(key, {}) if key else {}
         return layers
 
-    def overrides(self, ignore_project=False, kind=None, data=None, pins=(), wanted=None):
+    def overrides(self, ignore_project=False, kind=None, data=None, pins=(), wanted=None, validator=None):
         import profiles
         data = self.load() if data is None else data
         if wanted is not None and any(p.get("follow") for p in profiles.active(data, self.keys).values()):
             # Serialize a newly followed choice with UI writes and competing
-            # batches. Further dispatches on this version revalidate that choice.
+            # batches. Validate final dispatch invariants BEFORE freezing updates to disk.
             with self.locked():
                 data = self.load()
                 result = self._resolve(ignore_project, kind, data, pins, wanted)
+                if validator is not None:
+                    validator(result)
                 if self.profile_info["updates"]:
+                    ui_scopes = [sc for sc, ch in self.profile_info["updates"].items()
+                                 if "UI_A" in ch or "UI_B" in ch]
+                    if ui_scopes:
+                        proposed = copy.deepcopy(data)
+                        profiles.freeze_updates(self, proposed, self.profile_info)
+                        lowest = min(ui_scopes, key=SCOPES.index)
+                        if profiles._ui_pair_collides_for_data(self, proposed, lowest):
+                            raise ValueError("UI_A 和 UI_B 的跟随更新会在持久化范围产生重复模型，已暂停落盘。请调整模型设置后再重试。")
                     profiles.freeze_updates(self, data, self.profile_info)
                     self.write(data)
                 return result
-        return self._resolve(ignore_project, kind, data, pins, wanted)
+        result = self._resolve(ignore_project, kind, data, pins, wanted)
+        if validator is not None:
+            validator(result)
+        return result
 
     def _resolve(self, ignore_project, kind, data, pins, wanted):
         import profiles
@@ -264,13 +278,15 @@ class Settings:
             result.update(layers[level])
         return normalize(result)
 
-    def state(self, data=None):
+    def state(self, data=None, *, include_personal=True, refresh_personal=True):
         if data is None:
             data = self.load()
         import profiles
         base = legacy(self.repo)
         layers = self.layers(data)
-        metadata = profiles.panel_state(self, data, layers)
+        metadata = profiles.panel_state(self, data, layers,
+                                        include_personal=include_personal,
+                                        refresh_personal=refresh_personal)
         return dict(revision=digest([data, base]), project=str(self.repo), thread=self.thread,
                     task=self.task, scope=self.scope, models=list(self.models.values()),
                     layers=layers, base=base, presets=data["presets"], **metadata)
@@ -290,12 +306,20 @@ class Settings:
             return result
         if action == "policy":
             return profiles.set_preferences(self.keys, request)
+        if action == "personalPreview":
+            data = self.load()
+            models = profiles.checked_catalog(self.models, data)
+            try:
+                return dict(personal=profiles.personal(self, data, models, refresh=True, strict=True))
+            except Exception as exc:
+                raise SettingsError("无法读取本机观测库，请检查目录权限后重试。",
+                                    "Could not read local observation store. Check permissions and retry.") from exc
         with self.locked():
             data = self.load()
             if digest([data, legacy(self.repo)]) != request.get("revision"):
                 raise Conflict("设置已在别处更改，请刷新后重试。",
                                "Settings changed elsewhere. Reload and try again.")
-            if action in ("save", "profile", "rollback", "autoCheck", "confirm"):
+            if action in ("save", "profile", "personal", "rollback", "autoCheck", "confirm"):
                 profiles.modify(self, data, request)
             elif action in ("preset", "delete"):
                 name = request["name"]
@@ -310,9 +334,9 @@ class Settings:
                     data["presets"].pop(name, None)
             else:
                 raise SettingsError("未知操作。", "Unknown action.")
-            result = self.state(data)
             self.write(data)
-            return result
+        # Recompute response state outside the settings write lock without rescanning observation logs.
+        return self.state(data, include_personal=bool(getattr(self, "_personal_raw", None)), refresh_personal=False)
 
     @contextmanager
     def locked(self):

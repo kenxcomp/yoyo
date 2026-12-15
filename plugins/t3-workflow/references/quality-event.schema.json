@@ -5,7 +5,18 @@
     "id": {"type":"string","pattern":"^[A-Za-z0-9_][A-Za-z0-9_./:@+-]{0,255}$"},
     "version": {"type":"integer","enum":[1]},
     "stage": {"type":"integer","enum":[0,1,2,3]},
-    "tier": {"type":"string","enum":["direct","standard","deep","critical"]}
+    "tier": {"type":"string","enum":["direct","standard","deep","critical"]},
+    "effort": {"type":"string","enum":["none","minimal","low","medium","high","xhigh","max","ultra","persistent","ultrathink","auto"]},
+    "route": {
+      "type":"object", "additionalProperties":false,
+      "required":["provider","model"],
+      "properties":{
+        "provider":{"$ref":"#/$defs/id"},
+        "model":{"$ref":"#/$defs/id"},
+        "effort":{"$ref":"#/$defs/effort"},
+        "elapsed_ms":{"type":"integer","minimum":0,"maximum":86400000}
+      }
+    }
   },
   "oneOf": [
     {
@@ -75,6 +86,29 @@
         "stage":{"$ref":"#/$defs/stage"},
         "kind":{"type":"string","enum":["feedback"]},
         "outcome":{"type":"string","enum":["regression","reopen","rollback","clean"]}
+      }
+    },
+    {
+      "type":"object", "additionalProperties":false,
+      "required":["v","event_id","kind","source","role","candidates","outcome"],
+      "properties":{
+        "v":{"$ref":"#/$defs/version"},
+        "event_id":{"$ref":"#/$defs/id"},
+        "stage":{"$ref":"#/$defs/stage"},
+        "kind":{"type":"string","enum":["comparison"]},
+        "source":{"type":"string","enum":["retry_fork","ui_gate","plan_judge"]},
+        "role":{"type":"string","enum":["COORDINATOR","HANDOFF","HOST","UI_A","UI_B","UI","DESIGNERS","JUDGE","PLAN_REVIEWER","PLAN_COUNCIL","BLUE","RED","RED_LOGIC","ARBITER","CR_REVIEWER","CR_COUNCIL","GENERAL"]},
+        "problem":{"type":"string","enum":["routine","design","implementation","debugging","concurrency","testing","review","ui"]},
+        "reason":{"type":"string","enum":["buggy_code","wrong_approach","hallucination","poor_quality","poor_ui_taste","incomplete","slow_or_stuck","exploratory_ab","other"]},
+        "blind":{"type":"boolean"},
+        "attempt_round":{"type":"integer","minimum":1,"maximum":99},
+        "prior_turns":{"type":"integer","minimum":0,"maximum":999},
+        "origin":{"$ref":"#/$defs/route"},
+        "candidates":{"type":"array","minItems":1,"maxItems":12,"items":{"$ref":"#/$defs/route"}},
+        "winner":{"$ref":"#/$defs/route"},
+        "outcome":{"type":"string","enum":["selected","merged","all_rejected","cancelled"]},
+        "elapsed_ms":{"type":"integer","minimum":0,"maximum":86400000},
+        "eval_candidate":{"type":"boolean"}
       }
     }
   ]
