@@ -134,35 +134,48 @@ lookup_group_status_readonly() {
     # Single authoritative slot check: a grouped session is active ONLY if the canonical slot file for
     # (targetRef, optional stream) STILL belongs to this exact groupId with status=active (never
     # reactivated after close + recreate on same slot, C19; supports multi-stream groups, whitespace
-    # repo paths via opendir, and non-ASCII refs via explicit UTF-8 byte encoding).
-    opendir my $dh, $gdir or do { print "closed\n"; exit 0; };
-    my @files = sort grep { /\.json\z/ } readdir($dh);
-    closedir $dh;
-    for my $name (@files) {
+    # repo paths via opendir, non-ASCII refs via explicit UTF-8 byte encoding, and O(1) default-slot fast path).
+    my $check_slot_file = sub {
+      my ($name) = @_;
       my $f = "$gdir/$name";
-      next if -l $f || !-f $f;
-      open my $fh, "<:raw", $f or next;
+      return undef if -l $f || !-f $f;
+      open my $fh, "<:raw", $f or return undef;
       local $/; my $raw = <$fh>; close $fh;
       my $d = eval { JSON::PP->new->utf8->decode($raw) };
-      next unless ref($d) eq "HASH";
-      next unless ($d->{groupId} // "") eq $gid;
+      return undef unless ref($d) eq "HASH";
+      return undef unless ($d->{groupId} // "") eq $gid;
       my $gtref = (defined $d->{targetRef} && !ref($d->{targetRef})) ? $d->{targetRef} : "";
       my $gtref_bytes = Encode::encode("UTF-8", $gtref);
       if (defined $tref_bytes && length $tref_bytes && $gtref_bytes ne $tref_bytes) {
-        print "closed\n";
-        exit 0;
+        return "closed";
       }
       my $stream = (defined $d->{stream} && !ref($d->{stream})) ? $d->{stream} : "";
       my $stream_bytes = Encode::encode("UTF-8", lc($stream));
       my $want = length($stream_bytes)
         ? sha256_hex($gtref_bytes . "\0" . $stream_bytes) . ".json"
         : sha256_hex($gtref_bytes) . ".json";
-      if ($name ne $want) {
-        print "closed\n";
+      return "closed" if $name ne $want;
+      return (($d->{status} // "active") eq "active") ? "active" : "closed";
+    };
+    my $def_name = "";
+    if (defined $tref_bytes && length $tref_bytes) {
+      $def_name = sha256_hex($tref_bytes) . ".json";
+      my $fast = $check_slot_file->($def_name);
+      if (defined $fast) {
+        print "$fast\n";
         exit 0;
       }
-      print((($d->{status} // "active") eq "active") ? "active\n" : "closed\n");
-      exit 0;
+    }
+    opendir my $dh, $gdir or do { print "closed\n"; exit 0; };
+    my @files = sort grep { /\.json\z/ } readdir($dh);
+    closedir $dh;
+    for my $name (@files) {
+      next if length($def_name) && $name eq $def_name;
+      my $res = $check_slot_file->($name);
+      if (defined $res) {
+        print "$res\n";
+        exit 0;
+      }
     }
     print "closed\n";
   ' -- "$_lgs_common/t3-project-groups-v1/groups" "$_lgs_gid" "$_lgs_tref"

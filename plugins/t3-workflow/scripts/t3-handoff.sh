@@ -219,7 +219,9 @@ esac
 
 PROJECT_ARG=""
 TARGET_BRANCH_ARG=""
+TARGET_REF_CANON=""
 TARGET_STREAM_ARG=""
+STREAM_MARKER=""
 THREAD_ID_ARG=""
 NEW_THREAD_ARG=0
 TITLE_ARG=""
@@ -282,20 +284,55 @@ case "$UI_SIGN_OFF_ARG" in
   *) die "invalid --ui-sign-off '$UI_SIGN_OFF_ARG' (must be completed|pending|none)" ;;
 esac
 
-if [ -n "$TARGET_STREAM_ARG" ]; then
+if [ -n "$TARGET_BRANCH_ARG" ] || [ -n "$TARGET_STREAM_ARG" ]; then
+  _raw_branch="$TARGET_BRANCH_ARG"
   _raw_stream="$TARGET_STREAM_ARG"
-  _norm_stream=$(perl -MEncode -e '
+  _canon_args=(group canonicalize)
+  [ -n "$_raw_branch" ] && _canon_args+=(--target "$_raw_branch")
+  [ -n "$_raw_stream" ] && _canon_args+=(--stream "$_raw_stream")
+  _canon_err=$(mktemp "${TMPDIR:-/tmp}/t3-handoff-canon-err.XXXXXX") || die "cannot create temp file"
+  if ! _canon_json=$(python3 -B "$PLUGIN_ROOT/scripts/t3-flow.py" "${_canon_args[@]}" 2>"$_canon_err"); then
+    _cmsg=$(cat "$_canon_err" 2>/dev/null | tr '\r\n' ' ')
+    rm -f "$_canon_err"
+    die "invalid target/stream (target='$_raw_branch', stream='$_raw_stream'): $_cmsg"
+  fi
+  rm -f "$_canon_err"
+  _canon_kv=$(perl -MJSON::PP -MEncode -e '
     use strict; use warnings;
-    my $s = Encode::decode("UTF-8", $ARGV[0] // "");
-    $s =~ s/\A\s+|\s+\z//gu;
-    if (!length($s)) {
-      exit 0;
+    my $d = JSON::PP->new->utf8->decode($ARGV[0]);
+    for my $k (["TARGET_REF_CANON","targetRef"], ["TARGET_STREAM_ARG","stream"], ["STREAM_MARKER","marker"]) {
+      print Encode::encode("UTF-8", $k->[0] . "=" . ($d->{$k->[1]} // "") . "\n");
     }
-    exit 1 if $s =~ /\.\./ || $s !~ /\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z/;
-    print Encode::encode("UTF-8", $s);
-  ' -- "$_raw_stream") || die "invalid --stream '$_raw_stream' (must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ without '..')"
-  TARGET_STREAM_ARG="$_norm_stream"
+  ' -- "$_canon_json") || die "cannot parse canonicalize output"
+  TARGET_REF_CANON=$(printf '%s\n' "$_canon_kv" | sed -n 's/^TARGET_REF_CANON=//p' | head -n 1)
+  TARGET_STREAM_ARG=$(printf '%s\n' "$_canon_kv" | sed -n 's/^TARGET_STREAM_ARG=//p' | head -n 1)
+  STREAM_MARKER=$(printf '%s\n' "$_canon_kv" | sed -n 's/^STREAM_MARKER=//p' | head -n 1)
+  if [ -n "$TARGET_REF_CANON" ]; then
+    case "$_raw_branch" in
+      *refs/*) TARGET_BRANCH_ARG="$TARGET_REF_CANON" ;;
+      *)       TARGET_BRANCH_ARG="${TARGET_REF_CANON#refs/heads/}" ;;
+    esac
+  fi
 fi
+
+emit_dispatch_result() {
+  _ed_mode="$1"
+  _ed_dry="$2"
+  _ed_tid="$3"
+  _ed_link="$4"
+  _ed_app="$5"
+  printf 'MODE=%s\n' "$_ed_mode"
+  printf 'DRY_RUN=%s\n' "$_ed_dry"
+  printf 'THREAD_ID=%s\n' "$_ed_tid"
+  printf 'THREAD_LINK=%s\n' "$_ed_link"
+  printf 'PROJECT=%s\n' "$PROJECT_ARG"
+  printf 'TARGET_BRANCH=%s\n' "$TARGET_BRANCH_ARG"
+  printf 'TARGET_STREAM=%s\n' "$TARGET_STREAM_ARG"
+  printf 'UI_SIGN_OFF=%s\n' "$UI_SIGN_OFF_ARG"
+  printf 'HANDOFF_DIR=%s\n' "$_handoff_dir"
+  printf 'ARTIFACTS_COUNT=%s\n' "$_art_count"
+  printf 'APP_OPENED=%s\n' "$_ed_app"
+}
 
 case "$CMD" in
   probe)
@@ -437,46 +474,25 @@ case "$CMD" in
       CMD_ARR+=("start")
       [ -n "$BASE_DIR_ARG" ] && CMD_ARR+=("--base-dir" "$BASE_DIR_ARG")
       _eff_title="$TITLE_ARG"
-      _stream_marker=""
-      if [ -n "$TARGET_STREAM_ARG" ]; then
-        _norm_ref=""
-        if [ -n "$TARGET_BRANCH_ARG" ]; then
-          case "$TARGET_BRANCH_ARG" in
-            refs/*) _norm_ref="$TARGET_BRANCH_ARG" ;;
-            *)      _norm_ref="refs/heads/$TARGET_BRANCH_ARG" ;;
-          esac
-          _stream_marker="[stream:${_norm_ref}#${TARGET_STREAM_ARG}]"
-        else
-          _stream_marker="[stream:${TARGET_STREAM_ARG}]"
-        fi
-      fi
       if [ -z "$_eff_title" ]; then
-        if [ -n "$TARGET_BRANCH_ARG" ] && [ -n "$_stream_marker" ]; then
-          _eff_title="[Handoff] $TARGET_BRANCH_ARG $_stream_marker"
+        if [ -n "$TARGET_BRANCH_ARG" ] && [ -n "$STREAM_MARKER" ]; then
+          _eff_title="[Handoff] $TARGET_BRANCH_ARG $STREAM_MARKER"
         elif [ -n "$TARGET_BRANCH_ARG" ]; then
           _eff_title="[Handoff] $TARGET_BRANCH_ARG"
-        elif [ -n "$_stream_marker" ]; then
-          _eff_title="[Handoff] $_stream_marker"
         elif [ -n "$SLUG_ARG" ]; then
           _eff_title="[Handoff] $SLUG_ARG"
         else
           _eff_title="[Handoff] 外部设计交接"
         fi
-      elif [ -n "$_stream_marker" ]; then
+      elif [ -n "$STREAM_MARKER" ]; then
         _eff_title=$(perl -MEncode -e '
           use strict; use warnings;
-          my ($t, $nref, $st, $mk) = map { Encode::decode("UTF-8", $_ // "") } @ARGV;
-          my $found = 0;
-          if (length($nref)) {
-            while ($t =~ /\[stream:\Q$nref\E#([^\]]+)\]/g) {
-              $found = 1 if lc($1) eq lc($st);
-            }
-          } else {
-            $found = 1 if $t =~ /\[stream:\Q$st\E\]/i;
-          }
-          $t .= " $mk" unless $found;
+          my ($t, $mk) = map { Encode::decode("UTF-8", $_ // "") } @ARGV;
+          $t =~ s/(?:\s*\[stream:[^\]]+\])+\s*\z//g;
+          $t =~ s/\s+\z//;
+          $t = length($t) ? "$t $mk" : $mk;
           print Encode::encode("UTF-8", $t);
-        ' -- "$_eff_title" "${_norm_ref:-}" "$TARGET_STREAM_ARG" "$_stream_marker")
+        ' -- "$_eff_title" "$STREAM_MARKER")
       fi
       CMD_ARR+=("--title" "$_eff_title")
       append_start_model_args
@@ -486,17 +502,7 @@ case "$CMD" in
     fi
 
     if [ "$DRY_RUN_ARG" -eq 1 ]; then
-      printf 'MODE=%s\n' "$_mode"
-      printf 'DRY_RUN=1\n'
-      printf 'THREAD_ID=%s\n' "$_dest_tid"
-      printf 'THREAD_LINK=%s\n' "$_dest_link"
-      printf 'PROJECT=%s\n' "$PROJECT_ARG"
-      printf 'TARGET_BRANCH=%s\n' "$TARGET_BRANCH_ARG"
-      printf 'TARGET_STREAM=%s\n' "$TARGET_STREAM_ARG"
-      printf 'UI_SIGN_OFF=%s\n' "$UI_SIGN_OFF_ARG"
-      printf 'HANDOFF_DIR=%s\n' "$_handoff_dir"
-      printf 'ARTIFACTS_COUNT=%s\n' "$_art_count"
-      printf 'APP_OPENED=0\n'
+      emit_dispatch_result "$_mode" "1" "$_dest_tid" "$_dest_link" "0"
       printf 'COMMAND='
       printf '%q ' "${CMD_ARR[@]}"
       printf '\n'
@@ -528,17 +534,7 @@ case "$CMD" in
       fi
     fi
 
-    printf 'MODE=%s\n' "$_mode"
-    printf 'DRY_RUN=0\n'
-    printf 'THREAD_ID=%s\n' "$_out_tid"
-    printf 'THREAD_LINK=%s\n' "$_out_link"
-    printf 'PROJECT=%s\n' "$PROJECT_ARG"
-    printf 'TARGET_BRANCH=%s\n' "$TARGET_BRANCH_ARG"
-    printf 'TARGET_STREAM=%s\n' "$TARGET_STREAM_ARG"
-    printf 'UI_SIGN_OFF=%s\n' "$UI_SIGN_OFF_ARG"
-    printf 'HANDOFF_DIR=%s\n' "$_handoff_dir"
-    printf 'ARTIFACTS_COUNT=%s\n' "$_art_count"
-    printf 'APP_OPENED=%s\n' "$_app_opened"
+    emit_dispatch_result "$_mode" "0" "$_out_tid" "$_out_link" "$_app_opened"
     ;;
 
   *)

@@ -2,7 +2,7 @@
 from pathlib import Path
 import sys
 
-from . import group_commands, groups
+from . import group_commands, group_store, groups
 from .contracts import decode, require, validate
 
 
@@ -165,12 +165,18 @@ def register_group_parser(commands):
     c.add_argument("kind", choices=("group-command", "group-notification", "group-cleanup-receipt"))
     c.add_argument("file")
 
+    c = sub.add_parser("canonicalize")
+    c.add_argument("--target", help="optional target branch or refs/heads/...")
+    c.add_argument("--stream", help="optional logical stream/version slug on --target")
+
 
 def dispatch_group(root, args):
     op = args.group_op
     if op == "validate":
         validate(args.kind, _read_json(args.file))
         return {"valid": True}
+    if op == "canonicalize":
+        return group_store.canonicalize_slot(target_ref=args.target, stream=args.stream)
     if op == "bootstrap":
         return groups.bootstrap(
             root, target_ref=args.target, lead_thread=args.lead, project=args.project,

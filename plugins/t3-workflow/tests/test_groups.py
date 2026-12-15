@@ -1840,6 +1840,23 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
         self.assertEqual(groups.board(self.repo, group_id=b160["groupId"])["group"]["status"], "active")
         self.assertEqual(groups.board(self.repo, group_id=bdef["groupId"])["group"]["status"], "active")
 
+        # C7/C4: Single-source-of-truth `group canonicalize` CLI & delivery.md live prPrefix contract (C5)
+        canon = self._flow(self.repo, "group", "canonicalize", "--target", " main ", "--stream", "\u00a0v1.6.1\u00a0")
+        self.assertEqual(canon, {
+            "targetRef": "refs/heads/main", "stream": "v1.6.1", "marker": "[stream:refs/heads/main#v1.6.1]",
+        })
+        canon_ws = self._flow(self.repo, "group", "canonicalize", "--target", "main", "--stream", "   ")
+        self.assertEqual(canon_ws, {"targetRef": "refs/heads/main", "stream": "", "marker": ""})
+        self.assertNotEqual(self._flow(self.repo, "group", "canonicalize", "--stream", "v1.6.1", ok=False).returncode, 0)
+        self.assertNotEqual(
+            self._flow(self.repo, "group", "canonicalize", "--target", "refs/tags/v1.6.1", "--stream", "v1.6.1", ok=False).returncode,
+            0,
+        )
+        delivery_doc = (ROOT / "references/delivery.md").read_text(encoding="utf-8")
+        self.assertIn("group board --group", delivery_doc)
+        self.assertIn("live group `prPrefix`", delivery_doc)
+        self.assertIn("re-check live group prPrefix", prep["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

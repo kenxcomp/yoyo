@@ -114,6 +114,22 @@ def group_slot_key(target_ref, stream=None):
     return ref_digest(norm)
 
 
+def slot_marker(target_ref, stream=None):
+    norm = normalize_target_ref(target_ref)
+    norm_stream = normalize_stream(stream)
+    return f"[stream:{norm}#{norm_stream}]" if norm_stream else ""
+
+
+def canonicalize_slot(*, target_ref=None, stream=None):
+    """Single source of truth for (targetRef, stream, marker) canonicalization across Python & shell callers."""
+    norm_stream = normalize_stream(stream)
+    if norm_stream:
+        require(isinstance(target_ref, str) and target_ref.strip(), "--stream requires --target")
+    norm_ref = normalize_target_ref(target_ref) if (isinstance(target_ref, str) and target_ref.strip()) else ""
+    marker = slot_marker(norm_ref, norm_stream) if (norm_ref and norm_stream) else ""
+    return {"targetRef": norm_ref, "stream": norm_stream, "marker": marker}
+
+
 def groups_root(repo):
     return common(repo) / GROUPS_DIR_NAME
 

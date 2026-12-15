@@ -269,6 +269,7 @@ analyze_coordinators() {
     my @matches;
     my $norm_ref = "";
     if (length $tb) {
+      $tb =~ s/\A\s+|\s+\z//gu;
       $norm_ref = ($tb =~ m{\Arefs/}) ? $tb : "refs/heads/$tb";
     }
     my $push_group_lead = sub {
@@ -296,68 +297,59 @@ analyze_coordinators() {
         };
       }
     };
-    my $match_unbound_stream = sub {
-      return unless length($stream);
-      my $st_lc = lc($stream);
-      my $pat = length($norm_ref)
-        ? qr/\[stream:\Q$norm_ref\E#\Q$st_lc\E\]/i
-        : qr/\[stream:(?:[^\]#]+#)?\Q$st_lc\E\]/i;
-      for my $t (@active_coords) {
-        next if exists $lead_group{$t->{threadId} // ""};
-        my $title = $t->{title} // "";
-        if (length($norm_ref)) {
-          # Match targetRef case-sensitively and stream slug case-insensitively (matching group_slot_key).
-          my $ok = 0;
-          while ($title =~ /\[stream:\Q$norm_ref\E#([^\]]+)\]/g) {
-            $ok = 1 if lc($1) eq $st_lc;
-          }
-          next unless $ok;
-        } else {
-          next unless $title =~ $pat;
-        }
-        push @matches, $t;
-      }
+    # Parse ONLY the single suffix-anchored canonical marker `[stream:<norm_ref>#<stream>]` at title end (C4).
+    my $trailing_stream_slot = sub {
+      my ($title) = @_;
+      return () unless defined $title && $title =~ /\s*\[stream:([^\]#]+)#([^\]]+)\]\s*\z/;
+      return ($1, lc($2));
     };
-    if (length($norm_ref) && exists $groups_by_ref{$norm_ref}) {
-      my @cands = @{$groups_by_ref{$norm_ref}};
-      if (length($stream)) {
-        @cands = grep { lc($_->{stream} // "") eq lc($stream) } @cands;
-      }
-      for my $g (@cands) {
+    my $has_trailing_stream_marker = sub {
+      my ($title) = @_;
+      return (defined $title && $title =~ /\s*\[stream:[^\]]+\]\s*\z/) ? 1 : 0;
+    };
+    # Unified slot semantics across board, bootstrap, and handoff (C3/C4):
+    # - Omitted --stream selects ONLY the unnamed default slot (stream == "").
+    # - Named --stream selects ONLY the exact (targetRef, lc(stream)) slot.
+    # - Within any slot, a bound active group on disk is authoritative; otherwise match unbound pending windows.
+    if (length($norm_ref)) {
+      my $want_st_lc = lc($stream);
+      my @bound = grep { lc($_->{stream} // "") eq $want_st_lc } @{$groups_by_ref{$norm_ref} || []};
+      for my $g (@bound) {
         $push_group_lead->($g);
       }
-      $match_unbound_stream->() if !@matches && length($stream);
-    } elsif (length($stream)) {
-      my @cands = grep {
-        lc($_->{stream} // "") eq lc($stream)
-        && (!length($norm_ref) || ($_->{targetRef} // "") eq $norm_ref)
-      } @active_groups;
-      for my $g (@cands) {
-        $push_group_lead->($g);
-      }
-      $match_unbound_stream->() if !@matches;
-    } elsif (length $tb) {
-      my $tb_lc = lc($tb);
-      (my $tail = $tb_lc) =~ s{\A.*/}{};
-      # Only use suffix token when it is specific enough (e.g. version like 1.6.0 or >= 4 chars and not generic main/master/dev)
-      my %generic = map { $_ => 1 } qw(main master dev develop staging prod release beta alpha feat fix perf chore);
-      my $use_tail = (length($tail) >= 4 && !$generic{$tail}) ? 1 : 0;
+      if (!@matches) {
+        if (length($stream)) {
+          for my $t (@active_coords) {
+            next if exists $lead_group{$t->{threadId} // ""};
+            my ($mref, $mst_lc) = $trailing_stream_slot->($t->{title} // "");
+            next unless defined($mref) && $mref eq $norm_ref && $mst_lc eq $want_st_lc;
+            push @matches, $t;
+          }
+        } else {
+          my $tb_lc = lc($tb);
+          (my $tail = $tb_lc) =~ s{\A.*/}{};
+          # Only use suffix token when it is specific enough (e.g. version like 1.6.0 or >= 4 chars and not generic main/master/dev)
+          my %generic = map { $_ => 1 } qw(main master dev develop staging prod release beta alpha feat fix perf chore);
+          my $use_tail = (length($tail) >= 4 && !$generic{$tail}) ? 1 : 0;
 
-      for my $t (@active_coords) {
-        # C6: never route an ungrouped target branch via title fallback to a lead window already bound to another active group.
-        next if exists $lead_group{$t->{threadId} // ""};
-        my $title_lc = lc($t->{title} // "");
-        my $matched = 0;
-        if (index($title_lc, $tb_lc) >= 0) {
-          $matched = 1;
-        } elsif ($use_tail) {
-          # Word/boundary-safe match so "1.5" does not match "1.5.2", while "1.6.0" matches "创建 1.6.0 功能分支"
-          my $q = quotemeta($tail);
-          if ($title_lc =~ /(?:^|[^A-Za-z0-9._-])$q(?:$|[^A-Za-z0-9._-])/) {
-            $matched = 1;
+          for my $t (@active_coords) {
+            # C6/C3: never route a default-slot target branch to a lead bound to another active group OR a pending named-stream window.
+            next if exists $lead_group{$t->{threadId} // ""};
+            next if $has_trailing_stream_marker->($t->{title} // "");
+            my $title_lc = lc($t->{title} // "");
+            my $matched = 0;
+            if (index($title_lc, $tb_lc) >= 0) {
+              $matched = 1;
+            } elsif ($use_tail) {
+              # Word/boundary-safe match so "1.5" does not match "1.5.2", while "1.6.0" matches "创建 1.6.0 功能分支"
+              my $q = quotemeta($tail);
+              if ($title_lc =~ /(?:^|[^A-Za-z0-9._-])$q(?:$|[^A-Za-z0-9._-])/) {
+                $matched = 1;
+              }
+            }
+            push @matches, $t if $matched;
           }
         }
-        push @matches, $t if $matched;
       }
     }
 
