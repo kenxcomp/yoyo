@@ -5,6 +5,7 @@ final-gate failure diagnosis and observability.
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1091,6 +1092,119 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         st_int = json.loads(self.tg("status").stdout)
         self.assertIsNone(st_int["activeRun"])
         self.assertIsNotNone(st_int["pendingFailureDiagnosis"])
+
+    def test_false_positive_guards_and_missing_hook_fail_open(self):
+        # 1. Installed hook command fails open (exit 0, no deny) when script path is deleted!
+        temp_script = self.tmp / "ephemeral" / "t3-test-gate.py"
+        temp_script.parent.mkdir(parents=True)
+        temp_script.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        res = test_gate.manage_hooks(
+            harnesses=["claude", "antigravity", "codex"],
+            mode="install",
+            home_dir=self.home,
+            script_path=temp_script,
+        )
+        self.assertTrue(res["ok"])
+        claude_cfg = json.loads((self.home / ".claude/settings.json").read_text(encoding="utf-8"))
+        installed_cmd = claude_cfg["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        self.assertIn("|| exit 0;", installed_cmd)
+        temp_script.unlink()
+        proc_missing = subprocess.run(
+            ["/bin/sh", "-c", installed_cmd],
+            input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "pytest"}, "cwd": str(self.host_wt)}),
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(proc_missing.returncode, 0, proc_missing.stderr)
+        self.assertEqual(proc_missing.stdout.strip(), "")
+
+        # Installing from a linked worktree emits an advisory warning without failing
+        wt_script = self.host_wt / "t3-test-gate.py"
+        wt_script.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        try:
+            res_wt = test_gate.manage_hooks(
+                harnesses=["claude"],
+                mode="install",
+                home_dir=self.home,
+                script_path=wt_script,
+            )
+            self.assertTrue(res_wt["ok"])
+            self.assertIn("linked worktree", res_wt.get("warning", ""))
+        finally:
+            wt_script.unlink(missing_ok=True)
+
+        # 2. Heredoc bodies containing test commands are ignored; commands AFTER EOF still checked!
+        heredoc_safe = [
+            "git commit -m \"$(cat <<'EOF'\nfeat: docs\n\ngo test ./...\nEOF\n)\"",
+            "cat > ci.sh <<'EOF'\nnpm test\nEOF",
+            "cat <<-EOF\n\tpytest\n\tEOF",
+            "python3 - <<EOF\npytest\nEOF",
+        ]
+        for cmd in heredoc_safe:
+            r = self.tg("check", "--json", "--command", cmd)
+            self.assertEqual(r.returncode, 0, f"heredoc falsely blocked: {cmd} -> {r.stdout}")
+            self.assertEqual(json.loads(r.stdout)["tier"], "non-test")
+        # Real test command after heredoc closing delimiter MUST still be caught!
+        r_after = self.tg("check", "--json", "--command", "cat > ci.sh <<'EOF'\nnpm test\nEOF\npytest")
+        self.assertEqual(r_after.returncode, 42)
+        self.assertEqual(json.loads(r_after.stdout)["code"], "REPO_WIDE_FORBIDDEN_IN_STAGE")
+
+        # 3. Test-runner dry/info/compile-only modes classify as non-test!
+        info_cmds = [
+            "cargo test --no-run",
+            "cargo test --list",
+            "cargo test --help",
+            "pytest --collect-only",
+            "pytest --co",
+            "pytest --version",
+            "python3 -m pytest --help",
+            "python3 -m unittest --help",
+            "swift test --list-tests",
+            "jest --listTests",
+            "npx vitest --version",
+            "vitest list",
+            "npm test --version",
+            "pnpm -r test --help",
+            "go test -list .",
+            "go test -c",
+            "xcodebuild -list",
+            "node --test --help",
+        ]
+        for cmd in info_cmds:
+            r = self.tg("check", "--json", "--command", cmd)
+            self.assertEqual(r.returncode, 0, f"info/no-run falsely blocked: {cmd} -> {r.stdout}")
+            self.assertEqual(json.loads(r.stdout)["tier"], "non-test", f"expected non-test for {cmd}")
+
+        # 4. Read-only inspection of t3-workflow-state.json is allowed; real writes remain blocked!
+        readonly_cmds = [
+            "cat .git/t3-workflow-state.json 2>/dev/null",
+            "ls -la .git/t3-workflow-state.json > /dev/null",
+            "jq .testGate .git/t3-workflow-state.json",
+            "python3 -c \"import json; print(json.load(open('.git/t3-workflow-state.json'))['stage'])\"",
+        ]
+        for cmd in readonly_cmds:
+            r = self.tg("check", "--json", "--command", cmd)
+            self.assertEqual(r.returncode, 0, f"read-only inspection falsely blocked: {cmd} -> {r.stdout}")
+
+        write_cmds = [
+            "echo '{}' > .git/t3-workflow-state.json",
+            "echo '{}' >>.git/t3-workflow-state.json",
+            "tee .git/t3-workflow-state.json",
+            "sed -i '' 's/a/b/' .git/t3-workflow-state.json",
+            "python3 -c \"open('.git/t3-workflow-state.json', 'w').write('{}')\"",
+            "dd if=/dev/zero of=.git/t3-workflow-state.json",
+            "cp /tmp/fake .git/t3-workflow-state.json",
+        ]
+        for cmd in write_cmds:
+            r = self.tg("check", "--json", "--command", cmd)
+            self.assertEqual(r.returncode, 42, f"state write not blocked: {cmd} -> {r.stdout}")
+            self.assertEqual(json.loads(r.stdout)["code"], "STATE_TAMPERING_FORBIDDEN", f"wrong code for {cmd}")
+
+        # 5. Managed `run --command` executes bash syntax cleanly ([[ ]] + source)
+        helper_sh = self.tmp / "bash_helper.sh"
+        helper_sh.write_text("GREETING=hello_bash\n", encoding="utf-8")
+        r_bash = self.tg("run", "--command", f"source {shlex.quote(str(helper_sh))} && [[ \"$GREETING\" == \"hello_bash\" ]]")
+        self.assertEqual(r_bash.returncode, 0, r_bash.stderr)
 
 
 if __name__ == "__main__":
