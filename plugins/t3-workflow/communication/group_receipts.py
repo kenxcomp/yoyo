@@ -144,16 +144,20 @@ def freeze_cleanup_intent(repo, *, group_id, command_id, task_id, worker_thread,
         if isinstance(fpay, dict) and fpay.get("worktreePath"):
             require(normalize_worktree_path(fpay["worktreePath"]) == norm_wt,
                     "frozen task.settle worktreePath mismatch")
-        # Bind strictly to authoritative task runtime record (or frozen command workerThreadId, C4).
+        # Bind strictly to authoritative task runtime record OR frozen command/payload (C4).
         bound_worker, bound_wt = _authoritative_task_binding(repo, group, task_id)
         if bound_worker:
             require(worker_thread == bound_worker, "cleanup workerThreadId does not match bound task worker")
         else:
             require(bool(fcmd.get("workerThreadId")),
                     "task.settle requires a bound task worker or explicit workerThreadId on frozen command")
+        frozen_wt = fpay.get("worktreePath") if isinstance(fpay, dict) else None
         if bound_wt:
             require(norm_wt == normalize_worktree_path(bound_wt),
                     "cleanup worktreePath does not match bound task worktree")
+        else:
+            require(bool(frozen_wt),
+                    "task.settle requires a bound task worktreePath or explicit worktreePath in frozen payload")
         task = group.setdefault("tasks", {}).setdefault(task_id, {"taskId": task_id, "transportMode": "local-v2"})
         intent = task.get("cleanupIntent")
         if intent and intent["commandId"] == command_id:
@@ -226,41 +230,47 @@ def bind_cleanup_run(repo, *, group_id, command_id, task_id, dispatcher_thread, 
 
 def write_cleanup_receipt(repo, *, group_id, command_id, worker_thread, receipt_data,
                           from_dispatcher=False, dispatcher_thread=None, epoch=None):
-    """Publish single-owner cleanup sidecar receipt bound strictly to frozen intent, worktree, and known runId (I-12, C8/C19)."""
-    group = find_group(repo, group_id=group_id, strict=True)
-    require(group is not None and group.get("status", "active") == "active", "unknown or closed project group")
-    if from_dispatcher:
-        require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
-    matched_intent = None
-    for t in (group.get("tasks") or {}).values():
-        ci = t.get("cleanupIntent") or {}
-        if ci.get("commandId") == command_id and ci.get("workerThreadId") == worker_thread:
-            matched_intent = ci
-            break
-    require(matched_intent is not None, "cleanup-receipt does not match any frozen cleanupIntent/workerThreadId")
-    require(normalize_worktree_path(receipt_data.get("worktreePath", "")) ==
-            normalize_worktree_path(matched_intent["expectedWorktree"]),
-            "cleanup receipt worktreePath does not match frozen cleanupIntent")
-    # If cleanupRunId is already bound on the frozen intent, reject any mismatched cleanupRunId BEFORE writing sidecar (C8).
-    bound_run = matched_intent.get("cleanupRunId")
-    rcpt_run = receipt_data.get("cleanupRunId")
-    if bound_run and rcpt_run is not None:
-        require(rcpt_run == bound_run, "cleanup receipt cleanupRunId does not match bound cleanupRunId")
-    receipt = dict(receipt_data)
-    receipt.update({
-        "version": 1,
-        "groupId": group_id,
-        "commandId": command_id,
-        "workerThreadId": worker_thread,
-        "worktreePath": normalize_worktree_path(receipt["worktreePath"]),
-        "status": "verified" if from_dispatcher else "pending_run_verification",
-        "source": "dispatcher" if from_dispatcher else "worker",
-        "correlationMarker": f"[t3-cleanup:{group_id}:{command_id}]",
-        "recordedAt": now_iso(),
-    })
-    validate("group-cleanup-receipt", receipt)
-    path = _cleanup_sidecar_path(repo, group_id, command_id)
-    atomic_write_json(path, receipt)
+    """Publish single-owner cleanup sidecar receipt under group lock; verified requires bound runId match (I-12, C8/C19)."""
+    existing = find_group(repo, group_id=group_id, strict=True)
+    require(existing is not None, "unknown project group")
+    with group_transaction(repo, existing["targetRef"], write=False) as group:
+        require(group and group.get("groupId") == group_id and group.get("status", "active") == "active",
+                "unknown or closed project group")
+        if from_dispatcher:
+            require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
+        matched_intent = None
+        for t in (group.get("tasks") or {}).values():
+            ci = t.get("cleanupIntent") or {}
+            if ci.get("commandId") == command_id and ci.get("workerThreadId") == worker_thread:
+                matched_intent = ci
+                break
+        require(matched_intent is not None, "cleanup-receipt does not match any frozen cleanupIntent/workerThreadId")
+        require(normalize_worktree_path(receipt_data.get("worktreePath", "")) ==
+                normalize_worktree_path(matched_intent["expectedWorktree"]),
+                "cleanup receipt worktreePath does not match frozen cleanupIntent")
+        bound_run = matched_intent.get("cleanupRunId")
+        rcpt_run = receipt_data.get("cleanupRunId")
+        if from_dispatcher:
+            # C8: Dispatcher may publish 'verified' ONLY when cleanupRunId is already bound and matches receipt!
+            require(bool(bound_run) and rcpt_run == bound_run,
+                    "dispatcher verified cleanup-receipt requires bound cleanupRunId matching receipt")
+        elif bound_run and rcpt_run is not None:
+            require(rcpt_run == bound_run, "cleanup receipt cleanupRunId does not match bound cleanupRunId")
+        receipt = dict(receipt_data)
+        receipt.update({
+            "version": 1,
+            "groupId": group_id,
+            "commandId": command_id,
+            "workerThreadId": worker_thread,
+            "worktreePath": normalize_worktree_path(receipt["worktreePath"]),
+            "status": "verified" if from_dispatcher else "pending_run_verification",
+            "source": "dispatcher" if from_dispatcher else "worker",
+            "correlationMarker": f"[t3-cleanup:{group_id}:{command_id}]",
+            "recordedAt": now_iso(),
+        })
+        validate("group-cleanup-receipt", receipt)
+        path = _cleanup_sidecar_path(repo, group_id, command_id)
+        atomic_write_json(path, receipt)
     wake_args = None if from_dispatcher else wake(repo, group_id=group_id, kind="cleanup", command_id=command_id)
     return {"receiptPath": str(path), "receipt": receipt, "wake": wake_args}
 
@@ -292,8 +302,8 @@ def settle_cleanup(repo, *, group_id, command_id, task_id, dispatcher_thread, ep
                 and normalize_worktree_path(receipt["worktreePath"]) == normalize_worktree_path(intent["expectedWorktree"])
                 and receipt["gitStatusClean"] is True,
                 "cleanup receipt verification failed")
-        if receipt.get("cleanupRunId"):
-            require(receipt["cleanupRunId"] == run_id, "cleanup receipt runId mismatch")
+        if receipt.get("status") == "verified" or receipt.get("cleanupRunId"):
+            require(receipt.get("cleanupRunId") == run_id, "cleanup receipt cleanupRunId mismatch")
         if not confirm_organized:
             intent["organizePending"] = True
             intent["organizePendingRunId"] = run_id
@@ -399,8 +409,8 @@ def check_flow_write_fence(group, record, *, op, dispatcher_thread, epoch,
                 fcmd = (frozen or {}).get("command") or {}
                 expected_txt = fcmd.get("choice") if cmd["op"] == "task.resolve" else fcmd.get("summary")
                 if expected_txt:
-                    require(isinstance(resolution_text, str) and expected_txt.strip() in resolution_text,
-                            f"resolution text does not match frozen {cmd['op']} content")
+                    require(isinstance(resolution_text, str) and resolution_text.strip() == expected_txt.strip(),
+                            f"resolution text must exactly match frozen {cmd['op']} content")
             return "command-track"
         if retry:
             require(record and not record.get("run"), "retry fence requires an unbound in-flight record")

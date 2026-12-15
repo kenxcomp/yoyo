@@ -336,7 +336,9 @@ with tempfile.TemporaryDirectory() as td:
         "commandId": "c-cl-30", "op": "task.settle", "authSource": "user-confirmed",
         "evidenceRef": "u", "taskId": "t-30", "workerThreadId": "worker-30",
     }))
-    run("submit", "--file", str(sf))
+    sp = td / "settle-payload.json"
+    sp.write_text(json.dumps({"worktreePath": "/tmp/wt30"}))
+    run("submit", "--file", str(sf), "--payload", str(sp))
     run("claim", "--group", gid, "--dispatcher", "disp-active-30", "--epoch", "2", "--command", "c-cl-30")
     run("freeze-cleanup", "--group", gid, "--command", "c-cl-30", "--task", "t-30",
         "--worker-thread", "worker-30", "--worktree", "/tmp/wt30", "--dispatcher", "disp-active-30", "--epoch", "2")

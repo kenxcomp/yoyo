@@ -1,7 +1,7 @@
 """Project-group command gate, outbox reconciliation, Autonomous permit/merge gates, and dual-track write fence."""
 from uuid import uuid4
 
-from .contracts import digest, require, validate
+from .contracts import digest, encode, require, validate
 from .group_receipts import (
     bind_cleanup_run,
     check_flow_write_fence,
@@ -16,11 +16,11 @@ from .group_receipts import (
     write_result_sidecar,
 )
 from .group_store import (
-    VALID_TRANSPORT_MODES, autonomous_group_paths, autonomous_project_key,
-    command_file_path, file_lock, find_group, group_transaction,
-    is_pending_outbox, load_frozen_command, normalize_target_ref, now_iso,
-    publish_immutable_json, read_private_json, rebind_lead_outbox,
-    refresh_threshold, require_active_dispatcher,
+    OPEN_COMMAND_STATUSES, VALID_TRANSPORT_MODES, autonomous_group_paths,
+    autonomous_project_key, command_file_path, file_lock, find_group,
+    group_transaction, is_pending_outbox, load_frozen_command,
+    normalize_target_ref, now_iso, publish_immutable_json, read_private_json,
+    rebind_lead_outbox, refresh_threshold, require_active_dispatcher,
 )
 
 __all__ = [
@@ -78,10 +78,11 @@ def submit(repo, command, *, payload=None):
         if cmd_id in commands:
             existing = commands[cmd_id]
             require(existing["digest"] == body_digest, "commandId conflict with different payload digest")
+            # Return ONLY a live pending outbox entry; never return an acked or superseded entry (C9).
             outbox = next((o for o in group.get("outbox", [])
                            if o.get("commandId") == cmd_id and is_pending_outbox(o)), None)
-            if outbox is None:
-                outbox = next((o for o in group.get("outbox", []) if o.get("commandId") == cmd_id), None)
+            if outbox is not None and "serializedMessage" not in outbox:
+                outbox = {**outbox, "serializedMessage": encode(outbox["frozenPayload"])}
             return {"submitted": True, "idempotent": True, "command": existing, "outbox": outbox}
         op = command["op"]
         if op == "task.resolve":
@@ -134,7 +135,8 @@ def submit(repo, command, *, payload=None):
                 "acked": False, "createdAt": now_iso(),
             }
             group.setdefault("outbox", []).append(outbox_item)
-        return {"submitted": True, "idempotent": False, "command": entry, "outbox": outbox_item}
+        outbox_view = {**outbox_item, "serializedMessage": encode(outbox_item["frozenPayload"])}
+        return {"submitted": True, "idempotent": False, "command": entry, "outbox": outbox_view}
 
 
 def _finalize_command_completion(group, cmd, *, status="completed", result_ref=None, error=None):
@@ -165,11 +167,11 @@ def _finalize_command_completion(group, cmd, *, status="completed", result_ref=N
 
 
 def _transfer_claim_and_permit(cmd, dispatcher_thread, epoch):
-    """Claim queued or take over open/already-permitted commands onto the newly active epoch (C3)."""
+    """Claim queued or take over open/already-permitted/reconcile_required commands onto active epoch (C3)."""
     if cmd["status"] == "queued":
         cmd.update(status="claimed", claimedEpoch=epoch, claimedBy=dispatcher_thread, claimedAt=now_iso())
         return
-    if cmd["status"] in ("claimed", "permit_committed", "held") and (cmd.get("claimedEpoch") or 0) <= epoch:
+    if cmd["status"] in ("claimed", "permit_committed", "held", "reconcile_required") and (cmd.get("claimedEpoch") or 0) <= epoch:
         cmd["claimedEpoch"] = epoch
         cmd["claimedBy"] = dispatcher_thread
         # Only transfer permitEpoch when an irreversible permit was ALREADY committed (never mint new permit!).
@@ -213,11 +215,10 @@ def claim(repo, *, group_id, dispatcher_thread, epoch, command_id=None, claim_re
                 if cmd["status"] == "queued":
                     _transfer_claim_and_permit(cmd, dispatcher_thread, epoch)
                     claimed.append(cmd)
-                elif cmd["status"] in ("claimed", "permit_committed", "held") and (cmd.get("claimedEpoch") or 0) < epoch:
+                elif cmd["status"] in ("claimed", "permit_committed", "held", "reconcile_required") and (cmd.get("claimedEpoch") or 0) < epoch:
                     _transfer_claim_and_permit(cmd, dispatcher_thread, epoch)
                     claimed.append(cmd)
-        open_cmds = [c for c in commands.values()
-                     if c["status"] in ("claimed", "permit_committed", "held", "dispatched", "reconcile_required")]
+        open_cmds = [c for c in commands.values() if c.get("status") in OPEN_COMMAND_STATUSES and c.get("status") != "queued"]
         return {
             "groupId": group_id, "epoch": epoch, "claimedRefresh": claimed_refresh,
             "claimed": claimed, "openCommands": open_cmds, "tasks": group.get("tasks") or {},
@@ -245,7 +246,8 @@ def permit(repo, *, group_id, command_id, dispatcher_thread, epoch, session_id=N
                 require(session_id == cmd_session, "explicit --session does not match command autonomousSessionId")
             want_session = cmd_session
             # Already-committed permit replays cleanly and binds permitEpoch to the active epoch after rotation (C3).
-            if cmd.get("permitCommittedAt") and cmd.get("permitSessionId") == want_session and cmd["status"] in ("permit_committed", "held"):
+            if (cmd.get("permitCommittedAt") and cmd.get("permitSessionId") == want_session
+                    and cmd["status"] in ("permit_committed", "held", "reconcile_required")):
                 require(cmd.get("claimedEpoch") == epoch, "re-claim command in current epoch before permit recovery")
                 cmd["permitEpoch"] = epoch
                 return {"permitted": True, "idempotent": True, "status": cmd["status"],
@@ -276,7 +278,7 @@ def permit(repo, *, group_id, command_id, dispatcher_thread, epoch, session_id=N
 
 def verify_merge_gate(repo, *, group_id, command_id, pr_observation,
                       dispatcher_thread=None, epoch=None):
-    """Just-in-time live PR/CI/Codex/PR-identity verification fenced by active Dispatcher epoch (I-16, C3/C4/C15/C19)."""
+    """Just-in-time live PR/CI/Codex/full-PR-identity verification fenced by active Dispatcher epoch (I-16, C3/C4/C15/C19)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
     with group_transaction(repo, existing["targetRef"], write=True) as group:
@@ -287,7 +289,7 @@ def verify_merge_gate(repo, *, group_id, command_id, pr_observation,
         if cmd["status"] == "completed" and cmd.get("reconciledMergedAt"):
             return {"allowed": False, "action": "reconciled_merged",
                     "expectedHeadSha": expected_head, "commandId": command_id}
-        if cmd["status"] not in ("claimed", "permit_committed", "held") or cmd.get("claimedEpoch") != epoch:
+        if cmd["status"] not in ("claimed", "permit_committed", "held", "reconcile_required") or cmd.get("claimedEpoch") != epoch:
             return {"allowed": False, "action": "hold",
                     "reasons": [f"command_not_executable_in_status:{cmd['status']}"],
                     "expectedHeadSha": expected_head, "decisionAuditId": cmd.get("decisionAuditId")}
@@ -296,15 +298,16 @@ def verify_merge_gate(repo, *, group_id, command_id, pr_observation,
             return {"allowed": False, "action": "hold",
                     "reasons": ["autonomous_permit_not_committed"],
                     "expectedHeadSha": expected_head, "decisionAuditId": cmd.get("decisionAuditId")}
-        # Require explicit PR identity (prNumber or prUrl) bound to the frozen command/payload (C4).
+        # Require full cross-repo PR identity: prUrl OR (repository + prNumber) bound to frozen command/payload (C4).
         frozen = load_frozen_command(repo, group_id, command_id)
         fcmd = (frozen.get("command") or {}) if frozen else {}
         fpay = (frozen.get("payload") or {}) if frozen else {}
         want_pr_num = fcmd.get("prNumber") if fcmd.get("prNumber") is not None else (fpay.get("prNumber") if isinstance(fpay, dict) else None)
         want_pr_url = fcmd.get("prUrl") or (fpay.get("prUrl") if isinstance(fpay, dict) else None)
         want_repo = fpay.get("repository") if isinstance(fpay, dict) else None
-        if want_pr_num is None and not want_pr_url:
-            return {"allowed": False, "action": "hold", "reasons": ["missing_pr_identity_on_command"],
+        has_full_id = bool(want_pr_url) or (want_pr_num is not None and bool(want_repo))
+        if not has_full_id:
+            return {"allowed": False, "action": "hold", "reasons": ["missing_full_pr_identity_on_command"],
                     "expectedHeadSha": expected_head, "decisionAuditId": cmd.get("decisionAuditId")}
         if want_pr_num is not None and pr_observation.get("prNumber") != want_pr_num:
             return {"allowed": False, "action": "hold", "reasons": ["pr_number_mismatch"],
@@ -404,7 +407,8 @@ def pending_deliveries(repo, *, group_id, ack_outbox_id=None, rebind_for_current
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
     if ack_outbox_id is None and not rebind_for_current:
-        pending = [o for o in (existing.get("outbox") or []) if is_pending_outbox(o)]
+        pending = [{**o, "serializedMessage": encode(o["frozenPayload"])}
+                   for o in (existing.get("outbox") or []) if is_pending_outbox(o)]
         return {"groupId": group_id, "epoch": existing["epoch"], "pending": pending}
     with group_transaction(repo, existing["targetRef"], write=True) as group:
         outbox = group.setdefault("outbox", [])
@@ -437,5 +441,6 @@ def pending_deliveries(repo, *, group_id, ack_outbox_id=None, rebind_for_current
                             },
                             "acked": False, "createdAt": now_iso(),
                         })
-        pending = [o for o in outbox if is_pending_outbox(o)]
+        pending = [{**o, "serializedMessage": encode(o["frozenPayload"])}
+                   for o in outbox if is_pending_outbox(o)]
         return {"groupId": group_id, "epoch": group["epoch"], "pending": pending}

@@ -7,6 +7,7 @@ from .group_store import (
     DEFAULT_REFRESH_THRESHOLD,
     GROUPS_DIR_NAME,
     LOCK_RANKS,
+    OPEN_COMMAND_STATUSES,
     VALID_TRANSPORT_MODES,
     atomic_write_json,
     autonomous_group_paths,
@@ -261,7 +262,7 @@ def close_group(repo, *, group_id, lead_thread, force=False, reason=""):
                         "targetRef": group["targetRef"], "status": "closed"}
             open_cmds = [
                 cid for cid, c in (group.get("commands") or {}).items()
-                if c.get("status") in ("queued", "claimed", "permit_committed", "dispatched", "reconcile_required")
+                if c.get("status") in OPEN_COMMAND_STATUSES
             ]
             open_tasks = [
                 tid for tid, t in (group.get("tasks") or {}).items()
@@ -378,8 +379,7 @@ def board(repo, *, target_ref=None, group_id=None, lead_thread=None, task_id=Non
             start = (page - 1) * page_size
             task_entries = {k: _project_v2_task(repo, scope_id, k, tasks[k]) for k in keys[start:start + page_size]}
         commands = g.get("commands") or {}
-        pending_cmds = [c for c in commands.values()
-                        if c.get("status") in ("queued", "claimed", "permit_committed", "dispatched", "reconcile_required")]
+        pending_cmds = [c for c in commands.values() if c.get("status") in OPEN_COMMAND_STATUSES]
         open_decisions = [d for d in (g.get("decisions") or {}).values() if d.get("status") == "open"]
         pending_outbox = [o for o in (g.get("outbox") or []) if is_pending_outbox(o)]
         excluded_workers = _collect_excluded_workers(repo, g)

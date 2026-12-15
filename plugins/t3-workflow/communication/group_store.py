@@ -339,6 +339,9 @@ def load_frozen_command(repo, group_id, command_id):
     return read_private_json(path)
 
 
+OPEN_COMMAND_STATUSES = ("queued", "claimed", "permit_committed", "held", "dispatched", "reconcile_required")
+
+
 def require_active_dispatcher(group, group_id, dispatcher_thread, epoch):
     """Single authoritative active-group + active-dispatcher + epoch guard (C19 / I-10)."""
     require(group and group.get("groupId") == group_id, "project group not found or mismatched")
@@ -349,17 +352,17 @@ def require_active_dispatcher(group, group_id, dispatcher_thread, epoch):
             "stale or unauthorized dispatcher epoch")
 
 
+def _strip_model_config(obj):
+    import copy
+    cleaned = copy.deepcopy(obj)
+    if isinstance(cleaned, dict) and isinstance(cleaned.get("meta"), dict):
+        cleaned["meta"].pop("modelConfig", None)
+    return cleaned
+
+
 def verify_frozen_launch_payload(frozen_payload, launch_obj):
-    """Verify submitted launch brief matches frozen task.launch payload on all bound fields (C4)."""
+    """Verify full submitted launch brief equals frozen task.launch payload (ignoring injected modelConfig, C4)."""
     require(isinstance(frozen_payload, dict) and isinstance(launch_obj, dict),
             "task.launch requires a frozen launch payload matching --launch")
-    for key in ("goal", "branch", "dirty", "workspace", "routine", "critical", "standard"):
-        if key in frozen_payload:
-            require(launch_obj.get(key) == frozen_payload[key], f"launch {key} differs from frozen task.launch payload")
-    fmeta = frozen_payload.get("meta")
-    if isinstance(fmeta, dict):
-        lmeta = launch_obj.get("meta") or {}
-        for k, v in fmeta.items():
-            if k == "modelConfig":
-                continue
-            require(lmeta.get(k) == v, f"launch meta.{k} differs from frozen task.launch payload")
+    require(_strip_model_config(launch_obj) == _strip_model_config(frozen_payload),
+            "launch brief differs from frozen task.launch payload")

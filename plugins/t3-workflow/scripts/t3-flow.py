@@ -199,7 +199,7 @@ def read_result(args, r):
     return event
 
 
-def coordinator(root, args, r, event, *, group=None):
+def coordinator(root, args, r, event, *, group=None, launch_obj=None, resolution_text=None):
     if args.op == "status":
         require(r, "no request")
         out = {k: r[k] for k in ("version", "groupId", "groupScopeId", "targetRef", "command", "host",
@@ -214,7 +214,8 @@ def coordinator(root, args, r, event, *, group=None):
     host = [args.environment, args.project]
     if args.op == "prepare":
         config, selection = host_batch(root, args)
-        launch = read(args.launch) if args.launch else None
+        launch = launch_obj if launch_obj is not None else (read(args.launch) if args.launch else None)
+        res_txt = resolution_text if resolution_text is not None else (Path(args.resolution).read_text() if args.resolution else None)
         route = None
         if launch is not None:
             if args.retry:
@@ -230,8 +231,7 @@ def coordinator(root, args, r, event, *, group=None):
                                    batch=args.batch, stage=args.stage, tier=args.tier,
                                    launch=launch, fresh_context=args.fresh_context,
                                    retry=args.retry, approve=args.approve_plan, channel=args.channel,
-                                   resolution=Path(args.resolution).read_text() if args.resolution else None,
-                                   group=group)
+                                   resolution=res_txt, group=group)
         if route:
             r.update(route)
         r["attempt"] = r.get("attempt", 0) + 1 if args.retry else 1
@@ -321,7 +321,8 @@ def _run_fenced_flow(root, args):
                 resolution_text=resolution_text, repo=root,
                 event=event, channel=getattr(args, "channel", None),
             )
-            result = coordinator(root, args, r, event, group=live_group)
+            result = coordinator(root, args, r, event, group=live_group,
+                                 launch_obj=launch_obj, resolution_text=resolution_text)
     observe(args, r, result, event)
     return result
 

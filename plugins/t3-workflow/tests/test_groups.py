@@ -622,7 +622,7 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
             "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
             "commandId": "cmd-clean-1", "op": "task.settle", "authSource": "user-confirmed",
             "evidenceRef": "u", "taskId": "t-clean", "workerThreadId": "w-clean",
-        })
+        }, payload={"worktreePath": "/tmp/wt-clean"})
         group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-clean-1")
         frozen = group_commands.freeze_cleanup_intent(
             self.repo, group_id=gid, command_id="cmd-clean-1", task_id="t-clean",
@@ -743,13 +743,23 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
             "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
             "commandId": "c-rem-clean", "op": "task.settle", "authSource": "user-confirmed",
             "evidenceRef": "u", "taskId": "t-rem",
-        })
+        }, payload={"worktreePath": "/remote/wt"})
         group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D2", epoch=2, command_id="c-rem-clean")
         group_commands.freeze_cleanup_intent(
             self.repo, group_id=gid, command_id="c-rem-clean", task_id="t-rem",
             worker_thread="rem-th-1", expected_worktree="/remote/wt", dispatcher_thread="D2", epoch=2,
             environment_id="ssh-mac-2",
         )
+        # C8: Dispatcher CANNOT write verified receipt BEFORE cleanupRunId is bound!
+        with self.assertRaisesRegex(ValueError, "bound cleanupRunId"):
+            group_commands.write_cleanup_receipt(
+                self.repo, group_id=gid, command_id="c-rem-clean", worker_thread="rem-th-1",
+                from_dispatcher=True, dispatcher_thread="D2", epoch=2,
+                receipt_data={
+                    "worktreePath": "/remote/wt", "gitStatusClean": True,
+                    "removedWorktrees": [], "deletedBranches": [], "diskFreeSummary": "80Gi free",
+                },
+            )
         group_commands.bind_cleanup_run(
             self.repo, group_id=gid, command_id="c-rem-clean", task_id="t-rem",
             dispatcher_thread="D2", epoch=2, cleanup_run_id="rem-clean-run-1",
@@ -758,7 +768,7 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
             self.repo, group_id=gid, command_id="c-rem-clean", worker_thread="rem-th-1",
             from_dispatcher=True, dispatcher_thread="D2", epoch=2,
             receipt_data={
-                "worktreePath": "/remote/wt", "gitStatusClean": True,
+                "worktreePath": "/remote/wt", "cleanupRunId": "rem-clean-run-1", "gitStatusClean": True,
                 "removedWorktrees": [], "deletedBranches": [], "diskFreeSummary": "80Gi free",
             },
         )
@@ -785,7 +795,8 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
                 "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
                 "commandId": cid, "op": "pr.merge", "authSource": "autonomous-policy",
                 "evidenceRef": "auto:AD-001", "taskId": "t-pr", "expectedHeadSha": self.base_sha,
-                "autonomousSessionId": sid, "decisionAuditId": "AD-001", "prNumber": 42,
+                "autonomousSessionId": sid, "decisionAuditId": "AD-001",
+                "prNumber": 42, "prUrl": "https://github.com/org/repo/pull/42",
             })
             group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id=cid)
 
@@ -809,7 +820,8 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
             "prState": "open", "isDraft": False, "hasMergeConflicts": False,
             "targetBranchAllowed": True, "headSha": self.base_sha,
             "codexReviewClean": True, "unresolvedThreads": 0,
-            "blockingCommentsCount": 0, "ciAllRequiredPassed": True, "prNumber": 42,
+            "blockingCommentsCount": 0, "ciAllRequiredPassed": True,
+            "prNumber": 42, "prUrl": "https://github.com/org/repo/pull/42",
         }
         for mutation, expected_reason in (
             ({"ciAllRequiredPassed": False}, "required_ci_not_passed"),
@@ -918,13 +930,15 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
             "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
             "commandId": "cmd-auto-pr", "op": "pr.merge", "authSource": "autonomous-policy",
             "evidenceRef": "auto:AD-002", "taskId": "t-pr", "expectedHeadSha": self.base_sha,
-            "autonomousSessionId": sid1, "decisionAuditId": "AD-002", "prNumber": 77,
+            "autonomousSessionId": sid1, "decisionAuditId": "AD-002",
+            "prNumber": 77, "prUrl": "https://github.com/org/repo/pull/77",
         })
         group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-auto-pr")
         # Unpermitted autonomous pr.merge MUST be held
         obs77 = {"prState": "open", "isDraft": False, "hasMergeConflicts": False,
                  "targetBranchAllowed": True, "headSha": self.base_sha, "codexReviewClean": True,
-                 "unresolvedThreads": 0, "blockingCommentsCount": 0, "ciAllRequiredPassed": True, "prNumber": 77}
+                 "unresolvedThreads": 0, "blockingCommentsCount": 0, "ciAllRequiredPassed": True,
+                 "prNumber": 77, "prUrl": "https://github.com/org/repo/pull/77"}
         unperm = group_commands.verify_merge_gate(
             self.repo, group_id=gid, command_id="cmd-auto-pr", dispatcher_thread="D1", epoch=1, pr_observation=obs77
         )
@@ -941,19 +955,43 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "autonomousSessionId"):
             group_commands.permit(self.repo, group_id=gid, command_id="cmd-auto-pr",
                                   dispatcher_thread="D1", epoch=1, session_id=sid2)
-        # Wrong prNumber on a user-confirmed pr.merge MUST hold (C4)
-        group_commands.submit(self.repo, {
+        # Wrong prNumber or cross-repo same prNumber MUST hold (C4)
+        sub_pr = group_commands.submit(self.repo, {
             "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
             "commandId": "cmd-pr-num", "op": "pr.merge", "authSource": "user-confirmed",
-            "evidenceRef": "u", "taskId": "t-pr", "expectedHeadSha": self.base_sha, "prNumber": 77,
+            "evidenceRef": "u", "taskId": "t-pr", "expectedHeadSha": self.base_sha,
+            "prNumber": 77, "prUrl": "https://github.com/org/repo/pull/77",
         })
+        # C9: submit outbox includes JSON-string serializedMessage; after ack, idempotent submit returns outbox=None!
+        self.assertIsInstance(sub_pr["outbox"]["serializedMessage"], str)
+        group_commands.pending_deliveries(self.repo, group_id=gid, ack_outbox_id=sub_pr["outbox"]["outboxId"])
+        sub_pr_idem = group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-pr-num", "op": "pr.merge", "authSource": "user-confirmed",
+            "evidenceRef": "u", "taskId": "t-pr", "expectedHeadSha": self.base_sha,
+            "prNumber": 77, "prUrl": "https://github.com/org/repo/pull/77",
+        })
+        self.assertTrue(sub_pr_idem["idempotent"])
+        self.assertIsNone(sub_pr_idem["outbox"])
         group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-pr-num")
         wrong_pr = group_commands.verify_merge_gate(
             self.repo, group_id=gid, command_id="cmd-pr-num", dispatcher_thread="D1", epoch=1,
-            pr_observation={**obs77, "prNumber": 88},
+            pr_observation={**obs77, "prNumber": 88, "prUrl": "https://github.com/org/repo/pull/88"},
         )
         self.assertFalse(wrong_pr["allowed"])
         self.assertIn("pr_number_mismatch", wrong_pr["reasons"])
+        wrong_repo_pr = group_commands.verify_merge_gate(
+            self.repo, group_id=gid, command_id="cmd-pr-num", dispatcher_thread="D1", epoch=1,
+            pr_observation={**obs77, "prUrl": "https://github.com/OTHER/repo/pull/77"},
+        )
+        self.assertFalse(wrong_repo_pr["allowed"])
+        self.assertIn("pr_url_mismatch", wrong_repo_pr["reasons"])
+        # C19: held command MUST be visible in board.pendingCommands and block non-forced close_group!
+        group_commands.verify_merge_gate(
+            self.repo, group_id=gid, command_id="cmd-pr-num", dispatcher_thread="D1", epoch=1,
+            pr_observation={**obs77, "ciAllRequiredPassed": False},
+        )
+        self.assertIn("cmd-pr-num", [c["commandId"] for c in groups.board(self.repo, group_id=gid)["group"]["pendingCommands"]])
         # Stale epoch on verify_merge_gate fails closed
         with self.assertRaises(ValueError):
             group_commands.verify_merge_gate(
@@ -974,7 +1012,7 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
             "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
             "commandId": "cmd-cl-c8", "op": "task.settle", "authSource": "user-confirmed",
             "evidenceRef": "u", "taskId": "t-c8", "workerThreadId": "w-c8",
-        })
+        }, payload={"worktreePath": "/tmp/wt-c8"})
         group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-cl-c8")
         fr8 = group_commands.freeze_cleanup_intent(
             self.repo, group_id=gid, command_id="cmd-cl-c8", task_id="t-c8",
@@ -1007,7 +1045,7 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
             group_commands.write_cleanup_receipt(
                 self.repo, group_id=gid, command_id="cmd-cl-c8", worker_thread="wrong-worker",
                 from_dispatcher=True, dispatcher_thread="D1", epoch=1,
-                receipt_data={"worktreePath": "/tmp/wt-c8", "gitStatusClean": True,
+                receipt_data={"worktreePath": "/tmp/wt-c8", "cleanupRunId": "same-run-1", "gitStatusClean": True,
                               "removedWorktrees": [], "deletedBranches": [], "diskFreeSummary": "ok"},
             )
         # C7: Premature --confirm-organized before organizePending MUST fail closed!
@@ -1023,41 +1061,43 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
                 run_idle=True, confirm_organized=True,
             )
 
-        # C4: SHA-only pr.merge (missing prNumber & prUrl) MUST hold!
+        # C4: prNumber-only pr.merge (without prUrl or repository) MUST hold against cross-repo confusion!
         group_commands.submit(self.repo, {
             "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
             "commandId": "cmd-pr-noid", "op": "pr.merge", "authSource": "user-confirmed",
-            "evidenceRef": "u", "taskId": "t-pr", "expectedHeadSha": self.base_sha,
+            "evidenceRef": "u", "taskId": "t-pr", "expectedHeadSha": self.base_sha, "prNumber": 77,
         })
         group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-pr-noid")
         v_noid = group_commands.verify_merge_gate(
             self.repo, group_id=gid, command_id="cmd-pr-noid", dispatcher_thread="D1", epoch=1, pr_observation=obs77
         )
         self.assertFalse(v_noid["allowed"])
-        self.assertIn("missing_pr_identity_on_command", v_noid["reasons"])
+        self.assertIn("missing_full_pr_identity_on_command", v_noid["reasons"])
 
-        # C3 + C15: Already-permitted command survives Dispatcher rotation D1 -> D2, executes verify-merge,
-        # and reconciled_merged counts ONCE toward completedOpsSinceRefresh!
+        # C3 + C15: Already-permitted command entering reconcile_required survives Dispatcher rotation D1 -> D2,
+        # gets taken over by bulk claim, and reconciles cleanly counting ONCE toward completedOpsSinceRefresh!
         group_commands.submit(self.repo, {
             "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
             "commandId": "cmd-rot-perm", "op": "pr.merge", "authSource": "autonomous-policy",
             "evidenceRef": "auto:AD-003", "taskId": "t-pr", "expectedHeadSha": self.base_sha,
-            "autonomousSessionId": sid2, "decisionAuditId": "AD-003", "prNumber": 77,
+            "autonomousSessionId": sid2, "decisionAuditId": "AD-003",
+            "prNumber": 77, "prUrl": "https://github.com/org/repo/pull/77",
         })
         group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-rot-perm")
         self.assertTrue(group_commands.permit(
             self.repo, group_id=gid, command_id="cmd-rot-perm", dispatcher_thread="D1", epoch=1, session_id=sid2
         )["permitted"])
-        # Rotate D1 -> D2; D2 re-claims and executes verify-merge cleanly!
-        groups.bind_dispatcher(self.repo, group_id=gid, dispatcher_thread="D2",
-                               rotate=True, old_dispatcher_dead_evidence="D1 crashed after permit")
-        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D2", epoch=2, command_id="cmd-rot-perm")
-        v_rot = group_commands.verify_merge_gate(
-            self.repo, group_id=gid, command_id="cmd-rot-perm", dispatcher_thread="D2", epoch=2, pr_observation=obs77
+        # Mark reconcile_required after lost host reply, then rotate D1 -> D2!
+        group_commands.complete(
+            self.repo, group_id=gid, command_id="cmd-rot-perm", dispatcher_thread="D1", epoch=1,
+            status="reconcile_required",
         )
-        self.assertTrue(v_rot["allowed"])
-        self.assertEqual(v_rot["action"], "merge")
-        # Lost-reply reconcile counts ONCE toward completedOpsSinceRefresh, and follow-up complete() is idempotent (C15)
+        groups.bind_dispatcher(self.repo, group_id=gid, dispatcher_thread="D2",
+                               rotate=True, old_dispatcher_dead_evidence="D1 crashed after lost reply")
+        # Bulk claim on D2 takes over reconcile_required & transfers permitEpoch!
+        bulk = group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D2", epoch=2)
+        self.assertIn("cmd-rot-perm", [c["commandId"] for c in bulk["claimed"]])
+        # D2 reconciles already-merged PR cleanly (counts ONCE) and follow-up complete() is idempotent (C15)
         v_rec = group_commands.verify_merge_gate(
             self.repo, group_id=gid, command_id="cmd-rot-perm", dispatcher_thread="D2", epoch=2,
             pr_observation={**obs77, "prState": "merged", "mergedHeadSha": self.base_sha},
