@@ -130,8 +130,7 @@ def worker(root, args, head, current):
                 require(g is not None and g.get("status", "active") == "active"
                         and g.get("activeDispatcherThreadId"), "missing active group dispatcher")
                 wake_target = g["activeDispatcherThreadId"]
-                if g.get("prPrefix"):
-                    pr_prefix = g["prPrefix"]
+                pr_prefix = g.get("prPrefix", "")
             card = cards.context_card(cmd, state.project(checked, "stage" + str(stage), wake=wake_target),
                                       critical=r.get("strategy") == "critical", recovery=r.get("recoveryTest"),
                                       routine=r.get("routine", False), group_id=r.get("groupId"),

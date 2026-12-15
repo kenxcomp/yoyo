@@ -527,5 +527,42 @@ st_ms160_closed=$(bash "$AUTO_STATE" status --group "$G160_ID" --target-ref "ref
 expect "closing stream v1.6.0 group flips its autonomous status to ACTIVE=0" "0:0" \
   "$?:$(printf '%s\n' "$st_ms160_closed" | kv ACTIVE)"
 
+# C1 & C2: Repo path containing spaces AND non-ASCII targetRef (both default and streamed groups)
+REPO_SP="$TMP/repo with spaces"
+mkdir -p "$REPO_SP"
+git -C "$REPO_SP" init -q -b main
+git -C "$REPO_SP" config user.email test@example.invalid
+git -C "$REPO_SP" config user.name Test
+printf 'ok\n' > "$REPO_SP/f.txt"
+git -C "$REPO_SP" add f.txt
+git -C "$REPO_SP" commit -qm init
+git -C "$REPO_SP" branch "发布"
+
+SP_DEF_ID=$(cd "$REPO_SP" && python3 -B "$HERE/t3-flow.py" group bootstrap --target main --lead "lead-sp-def" --project "proj-sp" | python3 -c 'import json,sys; print(json.load(sys.stdin)["groupId"])')
+en_sp=$(cd "$REPO_SP" && bash "$AUTO_STATE" enable --group "$SP_DEF_ID" --target-ref "refs/heads/main" --coordinator "group-$SP_DEF_ID" --target-branch "main")
+expect "whitespace repo path default group enable succeeds" "0:1:$SP_DEF_ID" \
+  "$?:$(printf '%s\n' "$en_sp" | kv ACTIVE):$(printf '%s\n' "$en_sp" | kv GROUP_ID)"
+st_sp=$(cd "$REPO_SP" && bash "$AUTO_STATE" status --group "$SP_DEF_ID" --target-ref "refs/heads/main")
+expect "whitespace repo path default group status stays ACTIVE=1 (not GROUP_CLOSED)" "0:1:" \
+  "$?:$(printf '%s\n' "$st_sp" | kv ACTIVE):$(printf '%s\n' "$st_sp" | kv GROUP_CLOSED)"
+(cd "$REPO_SP" && python3 -B "$HERE/t3-flow.py" group close --group "$SP_DEF_ID" --lead "lead-sp-def" >/dev/null)
+st_sp_cl=$(cd "$REPO_SP" && bash "$AUTO_STATE" status --group "$SP_DEF_ID" --target-ref "refs/heads/main")
+expect "whitespace repo path closed group reports ACTIVE=0 GROUP_CLOSED=1" "0:0:1" \
+  "$?:$(printf '%s\n' "$st_sp_cl" | kv ACTIVE):$(printf '%s\n' "$st_sp_cl" | kv GROUP_CLOSED)"
+
+SP_UNI_ID=$(cd "$REPO_SP" && python3 -B "$HERE/t3-flow.py" group bootstrap --target "发布" --stream "v1.6.0" --lead "lead-sp-uni" --project "proj-sp" | python3 -c 'import json,sys; print(json.load(sys.stdin)["groupId"])')
+en_uni=$(cd "$REPO_SP" && bash "$AUTO_STATE" enable --group "$SP_UNI_ID" --target-ref "refs/heads/发布" --coordinator "group-$SP_UNI_ID" --target-branch "发布")
+expect "non-ASCII targetRef streamed group enable succeeds without wide-char crash" "0:1:$SP_UNI_ID" \
+  "$?:$(printf '%s\n' "$en_uni" | kv ACTIVE):$(printf '%s\n' "$en_uni" | kv GROUP_ID)"
+st_uni_open=$(cd "$REPO_SP" && bash "$AUTO_STATE" status --group "$SP_UNI_ID" --target-ref "refs/heads/发布")
+expect "non-ASCII targetRef active group does not report GROUP_CLOSED=1" "0:" \
+  "$?:$(printf '%s\n' "$st_uni_open" | kv GROUP_CLOSED)"
+(cd "$REPO_SP" && python3 -B "$HERE/t3-flow.py" group close --group "$SP_UNI_ID" --lead "lead-sp-uni" >/dev/null)
+st_uni_cl=$(cd "$REPO_SP" && bash "$AUTO_STATE" status --group "$SP_UNI_ID" --target-ref "refs/heads/发布")
+expect "non-ASCII targetRef closed group reports GROUP_CLOSED=1" "0:1" \
+  "$?:$(printf '%s\n' "$st_uni_cl" | kv GROUP_CLOSED)"
+(cd "$REPO_SP" && bash "$AUTO_STATE" enable --group "$SP_UNI_ID" --target-ref "refs/heads/发布" --coordinator "group-$SP_UNI_ID" --target-branch "发布" >/dev/null 2>&1)
+expect "re-enabling closed non-ASCII targetRef group fails closed" "2" "$?"
+
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

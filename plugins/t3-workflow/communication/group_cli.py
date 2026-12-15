@@ -39,6 +39,7 @@ def register_group_parser(commands):
     c = sub.add_parser("board")
     c.add_argument("--target")
     c.add_argument("--stream", help="optional logical stream/version slug on --target")
+    c.add_argument("--all-streams", action="store_true", help="list all streams on --target (or repo)")
     c.add_argument("--group")
     c.add_argument("--lead")
     c.add_argument("--task")
@@ -189,8 +190,9 @@ def dispatch_group(root, args):
         )
     if op == "board":
         return groups.board(
-            root, target_ref=args.target, stream=args.stream, group_id=args.group,
-            lead_thread=args.lead, task_id=args.task, page=args.page, page_size=args.page_size,
+            root, target_ref=args.target, stream=args.stream, all_streams=args.all_streams,
+            group_id=args.group, lead_thread=args.lead, task_id=args.task,
+            page=args.page, page_size=args.page_size,
         )
     if op == "submit":
         return group_commands.submit(

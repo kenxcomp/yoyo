@@ -282,6 +282,15 @@ case "$UI_SIGN_OFF_ARG" in
   *) die "invalid --ui-sign-off '$UI_SIGN_OFF_ARG' (must be completed|pending|none)" ;;
 esac
 
+if [ -n "$TARGET_STREAM_ARG" ]; then
+  TARGET_STREAM_ARG=$(perl -e '
+    my $s = $ARGV[0] // "";
+    $s =~ s/^\s+|\s+$//g;
+    exit 1 if !length($s) || $s =~ /\.\./ || $s !~ /\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z/;
+    print $s;
+  ' -- "$TARGET_STREAM_ARG") || die "invalid --stream '$TARGET_STREAM_ARG' (must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ without '..')"
+fi
+
 case "$CMD" in
   probe)
     T3=$(resolve_t3_bin)
@@ -428,12 +437,28 @@ case "$CMD" in
         elif [ -n "$TARGET_BRANCH_ARG" ]; then
           _eff_title="[Handoff] $TARGET_BRANCH_ARG"
         elif [ -n "$TARGET_STREAM_ARG" ]; then
-          _eff_title="[Handoff] $TARGET_STREAM_ARG"
+          _eff_title="[Handoff] ($TARGET_STREAM_ARG)"
         elif [ -n "$SLUG_ARG" ]; then
           _eff_title="[Handoff] $SLUG_ARG"
         else
           _eff_title="[Handoff] 外部设计交接"
         fi
+      elif [ -n "$TARGET_STREAM_ARG" ]; then
+        _eff_title=$(perl -MEncode -e '
+          my ($t, $b, $s) = map { Encode::decode("UTF-8", $_ // "") } @ARGV;
+          my $qs = quotemeta(lc($s));
+          my $has_s = (lc($t) =~ /(?:^|[^A-Za-z0-9._-])$qs(?:$|[^A-Za-z0-9._-])/);
+          my $qb = quotemeta(lc($b));
+          my $has_b = !length($b) || (lc($t) =~ /(?:^|[^A-Za-z0-9._\/-])$qb(?:$|[^A-Za-z0-9._\/-])/);
+          if (!$has_s && !$has_b) {
+            $t .= " [$b ($s)]";
+          } elsif (!$has_s) {
+            $t .= " ($s)";
+          } elsif (!$has_b) {
+            $t .= " [$b]";
+          }
+          print Encode::encode("UTF-8", $t);
+        ' -- "$_eff_title" "$TARGET_BRANCH_ARG" "$TARGET_STREAM_ARG")
       fi
       CMD_ARR+=("--title" "$_eff_title")
       append_start_model_args
@@ -491,6 +516,7 @@ case "$CMD" in
     printf 'THREAD_LINK=%s\n' "$_out_link"
     printf 'PROJECT=%s\n' "$PROJECT_ARG"
     printf 'TARGET_BRANCH=%s\n' "$TARGET_BRANCH_ARG"
+    printf 'TARGET_STREAM=%s\n' "$TARGET_STREAM_ARG"
     printf 'UI_SIGN_OFF=%s\n' "$UI_SIGN_OFF_ARG"
     printf 'HANDOFF_DIR=%s\n' "$_handoff_dir"
     printf 'ARTIFACTS_COUNT=%s\n' "$_art_count"

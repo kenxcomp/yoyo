@@ -34,6 +34,8 @@ Act as the **sole user-facing branch manager & product coordinator (自由主窗
 3. Inspect existing group state read-only first:
    ```bash
    python3 -B "$FLOW" group board --target "$TARGET_BRANCH" [--stream "$STREAM"] --json
+   # Or list all concurrent streams sharing a branch:
+   python3 -B "$FLOW" group board --target "$TARGET_BRANCH" --all-streams --json
    ```
    - **Multi-Stream Trunk Mode (`--stream` + `--pr-prefix`)**: multiple independent Main Windows may share the same base branch (e.g. `origin/main`) concurrently by passing distinct `--stream` slugs (e.g. `--target main --stream v1.6.0 --pr-prefix "[v1.6.0]"` and `--target main --stream v1.6.1 --pr-prefix "[v1.6.1]"`). Each `(targetRef, stream)` slot owns its own `groupId`, `groupScopeId`, Dispatcher, model settings, Autonomous session, and automatic PR title prefix propagated into worker launch/Stage-3 cards. Omitting `--stream` uses the default single-group slot for `<TARGET_BRANCH>`.
    - If this thread already owns an in-flight legacy `version: 1` task on `<TARGET_BRANCH>` with no Project Group, load `references/legacy-coordinator.md` to drain it cleanly.

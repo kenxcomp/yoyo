@@ -1670,21 +1670,46 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
             groups.bootstrap(self.repo, target_ref="main", stream="v1.6.9", pr_prefix="bad\nline",
                              lead_thread="W998", project="p1")
 
-        # Lookup & board disambiguation
+        # Lookup & board disambiguation (C3: default-group contract preserved + explicit --all-streams + selector intersection)
         with self.assertRaises(ValueError):
             groups.find_group(self.repo, target_ref="main")
         self.assertEqual(groups.find_group(self.repo, target_ref="main", stream="v1.6.1")["groupId"], b161["groupId"])
         self.assertEqual(groups.find_group(self.repo, target_ref="main", stream="")["groupId"], bdef["groupId"])
 
-        multi_bd = groups.board(self.repo, target_ref="main")
-        self.assertTrue(multi_bd["found"] and multi_bd["multiple"])
+        # Conflicting combined selectors MUST intersect (never silently drop --group / --lead!)
+        self.assertIsNone(groups.find_group(self.repo, target_ref="main", stream="v1.6.1", group_id=bdef["groupId"]))
+        self.assertIsNone(groups.find_group(self.repo, target_ref="main", stream="v1.6.0", lead_thread="W161"))
+        conflict_bd = groups.board(self.repo, target_ref="main", stream="v1.6.1", group_id=bdef["groupId"])
+        self.assertFalse(conflict_bd["found"])
+        self.assertIsNone(conflict_bd["group"])
+        with self.assertRaises(ValueError):
+            groups.board(self.repo, target_ref="main", all_streams=True, group_id=b160["groupId"])
+
+        # Backward-compatible default-group contract: board(target_ref="main") ALWAYS returns default unnamed slot!
+        def_bd = groups.board(self.repo, target_ref="main")
+        self.assertTrue(def_bd["found"])
+        self.assertEqual(def_bd["group"]["groupId"], bdef["groupId"])
+        self.assertEqual(def_bd["group"]["stream"], "")
+
+        # Explicit --all-streams lists every stream on main
+        multi_bd = groups.board(self.repo, target_ref="main", all_streams=True)
         self.assertEqual(multi_bd["count"], 3)
+        self.assertEqual(multi_bd["targetRef"], "refs/heads/main")
         self.assertEqual({g["stream"] for g in multi_bd["groups"]}, {"", "v1.6.0", "v1.6.1"})
 
         single_bd = groups.board(self.repo, target_ref="main", stream="v1.6.0")
         self.assertTrue(single_bd["found"])
         self.assertEqual(single_bd["group"]["groupId"], b160["groupId"])
         self.assertEqual(single_bd["group"]["prPrefix"], "[v1.6.0]")
+
+        # Branch with ONLY a named stream (no default slot): board(target_ref=...) returns found=False (never misroutes named stream as default!)
+        bonly = groups.bootstrap(
+            self.repo, target_ref="release/b", stream="v2.0.0", pr_prefix="[v2.0.0]",
+            lead_thread="W200", project="p1",
+        )
+        self.assertFalse(groups.board(self.repo, target_ref="release/b")["found"])
+        self.assertEqual(groups.board(self.repo, target_ref="release/b", stream="v2.0.0")["group"]["groupId"], bonly["groupId"])
+        self.assertEqual(groups.board(self.repo, target_ref="release/b", all_streams=True)["count"], 1)
 
         # Bind independent Dispatchers; dispatcher.init carries stream & prPrefix
         bd160 = groups.bind_dispatcher(self.repo, group_id=b160["groupId"], dispatcher_thread="D160")
@@ -1694,22 +1719,26 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
         self.assertEqual(bd161["initOutbox"]["frozenPayload"]["stream"], "v1.6.1")
 
         # Submit, claim, complete & flow prepare propagate prPrefix into launch card and Stage 3 context card
+        wt = self.tmp / "wt-ms-160"
+        self._git(self.repo, "worktree", "add", "-q", "-b", "feat/ms-160-demo", str(wt), "main")
         meta_launch = {
             "branch": "feat/ms-160-demo",
             "goal": "Implement multi-stream test feature",
             "dirty": "clean only",
-            "workspace": "worktree",
+            "workspace": {"type": "existing_worktree", "worktreePath": str(wt)},
             "meta": {
                 "taskTitle": "Demo task",
                 "baseRef": "main",
                 "targetBranch": "main",
                 "expectedBaseSha": self.base_sha,
                 "completionEvidence": ["unit tests"],
-                "workflowTier": "tdd",
+                "workflowTier": "single-track",
+                "tddExemptReason": "focused multi-stream test",
                 "coordinatorThreadId": "D160",
                 "publishAuthorized": True,
                 "implementationAuthorized": True,
                 "hasTrellis": False,
+                "planDocRef": "plan.md",
             },
         }
         sub = group_commands.submit(self.repo, {
@@ -1723,7 +1752,7 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
         # Legacy ungrouped v1 prepare on main fails closed cleanly when multiple active streams exist!
         launch_file = self.tmp / "ms-launch.json"
         launch_file.write_text(json.dumps(meta_launch), encoding="utf-8")
-        self._panel_batch(b160["groupScopeId"], "ms-task-1", "ms-b1", "HOST", group=b160["groupId"])
+        b_host = self._panel_batch(b160["groupScopeId"], "ms-task-1", "ms-b1", "HOST", group=b160["groupId"])
         ungrouped = self._flow(
             self.repo, "prepare", "--coordinator", "W_OLD", "--task", "ms-task-1", "--project", "p1",
             "--launch", str(launch_file), "--batch", "ms-b1", "--stage", "1", "--tier", "standard",
@@ -1732,7 +1761,7 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
         self.assertNotEqual(ungrouped.returncode, 0)
         self.assertIn("active project group(s)", ungrouped.stderr)
 
-        # Grouped v2 prepare succeeds for v1.6.0 and injects PR title prefix into launch card & Stage 3 card!
+        # Grouped v2 prepare succeeds for v1.6.0 and injects PR title prefix into launch card & Stage 3 context!
         prep = self._flow(
             self.repo, "prepare", "--coordinator", b160["groupScopeId"], "--task", "ms-task-1", "--project", "p1",
             "--group", b160["groupId"], "--dispatcher-thread", "D160", "--epoch", "1", "--command-id", "cmd-ms-1",
@@ -1740,13 +1769,61 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
         )
         self.assertIn("PR title prefix required: [v1.6.0]", prep["message"])
 
-        from communication import cards
-        st3_card = cards.context_card(
-            {"v": 1, "task": "ms-task-1", "op": "stage.resume", "stage": 3, "channel": "message",
-             "request": "req-3", "head": self.base_sha, "tier": "standard"},
-            {"task": "ms-task-1"}, group_id=b160["groupId"], pr_prefix="[v1.6.0]",
+        # Launch retry stays deterministic even after group prPrefix changes (snapshot preserved in record)
+        groups.bootstrap(
+            self.repo, target_ref="main", stream="v1.6.0", pr_prefix="[v1.6.0-beta]",
+            lead_thread="W160", project="p1",
         )
-        self.assertIn('PR title prefix required: [v1.6.0]', st3_card)
+        prep_retry = self._flow(
+            self.repo, "prepare", "--coordinator", b160["groupScopeId"], "--task", "ms-task-1", "--project", "p1",
+            "--group", b160["groupId"], "--dispatcher-thread", "D160", "--epoch", "1", "--command-id", "cmd-ms-1",
+            "--launch", str(launch_file), "--batch", "ms-b1", "--stage", "1", "--tier", "standard",
+            "--retry", prep["clientRequestId"],
+        )
+        self.assertEqual(prep_retry["message"], prep["message"])
+
+        # C5: Verify worker `t3-flow.py context` for Stage 3 picks up BOTH updated prPrefix AND cleared prPrefix=""!
+        (wt / "plan.md").write_text("# Plan\n", encoding="utf-8")
+        self._git(wt, "add", "plan.md")
+        self._git(wt, "commit", "-qm", "chore: plan")
+        impl_sha = self._git(wt, "rev-parse", "HEAD")
+        wt_meta = dict(meta_launch["meta"], taskThreadId="w-ms-1", modelConfig=b_host["modelConfig"],
+                       planCommitSha=impl_sha)
+        wf_init = self.tmp / "ms-wf-init.json"
+        wf_init.write_text(json.dumps({"stage": "stage2-implementing", "taskMeta": wt_meta}), encoding="utf-8")
+        run_cmd(["bash", str(WF_STATE), "init", "--file", str(wf_init)], wt, env=self.env)
+        cal_file = self.tmp / "ms-cal.json"
+        cal_file.write_text(json.dumps({
+            "status": "passed", "alignmentSummary": "aligned", "verifiedTests": ["unit tests"],
+        }), encoding="utf-8")
+        run_cmd(["bash", str(WF_STATE), "record-calibration", "--file", str(cal_file)], wt, env=self.env)
+        _, cur_st = state.snapshot(wt, "stage3")
+        with store.transaction(self.repo, b160["groupScopeId"], "ms-task-1", write=True) as rec:
+            rec["thread"] = "w-ms-1"
+            rec["worker"] = str(wt.resolve())
+            rec["run"] = "run-stage3"
+            rec["readyHead"] = impl_sha
+            rec["guard"] = state.fingerprint(cur_st)
+            rec["command"] = {
+                "v": 1, "task": "ms-task-1", "op": "stage.resume", "stage": 3,
+                "channel": "message", "request": "req-ms-3", "head": impl_sha, "tier": "standard",
+            }
+        ctx_updated = run_cmd(
+            [sys.executable, "-B", str(FLOW), "context", "--request", "req-ms-3", "--thread", "w-ms-1"],
+            wt, env=self.env,
+        ).stdout
+        self.assertIn("PR title prefix required: [v1.6.0-beta]", ctx_updated)
+
+        groups.bootstrap(
+            self.repo, target_ref="main", stream="v1.6.0", pr_prefix="",
+            lead_thread="W160", project="p1",
+        )
+        self.assertEqual(groups.board(self.repo, group_id=b160["groupId"])["group"]["prPrefix"], "")
+        ctx_cleared = run_cmd(
+            [sys.executable, "-B", str(FLOW), "context", "--request", "req-ms-3", "--thread", "w-ms-1"],
+            wt, env=self.env,
+        ).stdout
+        self.assertNotIn("PR title prefix required:", ctx_cleared)
 
         # Takeover on v1.6.1 preserves groupScopeId and allows updating prPrefix
         tk = groups.bootstrap(

@@ -25,7 +25,7 @@ Never pause or stall a thread because of risk tier when `ACTIVE=1`. Every decisi
 ## Operations
 
 ### 1. Enable (`开启自主模式`)
-1. **Project Group scope resolution (`I-8`)**: first check `python3 -B "$PLUGIN_ROOT/scripts/t3-flow.py" group board --lead "$CURRENT_THREAD_ID" --json` (or `--target "$TARGET_BRANCH" --json`).
+1. **Project Group scope resolution (`I-8`)**: first check `python3 -B "$PLUGIN_ROOT/scripts/t3-flow.py" group board --lead "$CURRENT_THREAD_ID" --json` (or `--target "$TARGET_BRANCH" [--stream "$STREAM"] --json`).
    - If invoked from a background Dispatcher thread, **refuse writes** and redirect to the Main Window link (`leadLink`).
    - For a Project Group, resolve `GROUP_ID`, immutable `GROUP_SCOPE_ID`, and exact `TARGET_REF` (`refs/heads/<TARGET_BRANCH>`), and pass `--group "$GROUP_ID" --target-ref "$TARGET_REF" --coordinator "$GROUP_SCOPE_ID"` on EVERY `t3-autonomous-state.sh` call (`enable`/`status`/`show`/`bind-schedule`/`evaluate-risk`/`record-decision`/`queue-pending`/`record-patrol`/`disable`/`report`). Grouped sessions are stored independently at `<autonomous-root>/<projectKey>/groups/<groupId>-<refDigest8>.{json,lock}` with ZERO cross-branch fallback (`ACTIVE=0` on mismatch).
    - Confirm `<TARGET_BRANCH>` and PR auto-merge target whitelist (`--allow-merge-targets <b1,b2>`, default `[<TARGET_BRANCH>]`, or `--disable-pr-auto-merge`).

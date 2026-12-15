@@ -296,6 +296,27 @@ analyze_coordinators() {
         };
       }
     };
+    my $match_unbound_stream = sub {
+      return unless length($stream);
+      my $qs = quotemeta(lc($stream));
+      my $tb_lc = lc($tb);
+      (my $tail = $tb_lc) =~ s{\A.*/}{};
+      my %generic = map { $_ => 1 } qw(main master dev develop staging prod release beta alpha feat fix perf chore);
+      my $use_tail = (length($tail) >= 4 && !$generic{$tail}) ? 1 : 0;
+      my $qtb = quotemeta($tb_lc);
+      my $qtail = quotemeta($tail);
+      for my $t (@active_coords) {
+        next if exists $lead_group{$t->{threadId} // ""};
+        my $title_lc = lc($t->{title} // "");
+        next unless $title_lc =~ /(?:^|[^A-Za-z0-9._-])$qs(?:$|[^A-Za-z0-9._-])/;
+        if (length($tb_lc)) {
+          my $branch_ok = ($title_lc =~ /(?:^|[^A-Za-z0-9._\/-])$qtb(?:$|[^A-Za-z0-9._\/-])/)
+            || ($use_tail && $title_lc =~ /(?:^|[^A-Za-z0-9._-])$qtail(?:$|[^A-Za-z0-9._-])/);
+          next unless $branch_ok;
+        }
+        push @matches, $t;
+      }
+    };
     if (length($norm_ref) && exists $groups_by_ref{$norm_ref}) {
       my @cands = @{$groups_by_ref{$norm_ref}};
       if (length($stream)) {
@@ -304,6 +325,7 @@ analyze_coordinators() {
       for my $g (@cands) {
         $push_group_lead->($g);
       }
+      $match_unbound_stream->() if !@matches && length($stream);
     } elsif (length($stream)) {
       my @cands = grep {
         lc($_->{stream} // "") eq lc($stream)
@@ -312,6 +334,7 @@ analyze_coordinators() {
       for my $g (@cands) {
         $push_group_lead->($g);
       }
+      $match_unbound_stream->() if !@matches;
     } elsif (length $tb) {
       my $tb_lc = lc($tb);
       (my $tail = $tb_lc) =~ s{\A.*/}{};

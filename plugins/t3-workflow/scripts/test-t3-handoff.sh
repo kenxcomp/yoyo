@@ -422,5 +422,41 @@ ms_162=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --str
 expect "uncreated stream v1.6.2 on main starts a fresh thread with stream hint" "start:v1.6.2:1" \
   "$(printf '%s\n' "$ms_162" | sed -n 's/^MODE=//p'):$(printf '%s\n' "$ms_162" | sed -n 's/^TARGET_STREAM=//p'):$(printf '%s\n' "$ms_162" | grep -c -- '--stream v1.6.2')"
 
+# C6: Live (non-dry-run) dispatch emits TARGET_STREAM= matching --dry-run
+ms_live=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "v1.6.1" --summary "live stream check")
+expect "live dispatch outputs TARGET_STREAM=v1.6.1 and routes to lead-main-161" "send:0:lead-main-161:v1.6.1" \
+  "$(printf '%s\n' "$ms_live" | kv MODE):$(printf '%s\n' "$ms_live" | kv DRY_RUN):$(printf '%s\n' "$ms_live" | kv THREAD_ID):$(printf '%s\n' "$ms_live" | kv TARGET_STREAM)"
+
+# C4: Pending unbound thread matching [Handoff] main (v1.6.2) prevents duplicate start on repeated handoff
+cat > "$MOCK_THREADS" <<EOF
+[
+  {"threadId":"lead-main-160","title":"Main 协调器 v1.6.0","link":"[1.6.0 Main](t3://lead-main-160)","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"},
+  {"threadId":"lead-main-161","title":"Main 协调器 v1.6.1","link":"[1.6.1 Main](t3://lead-main-161)","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"},
+  {"threadId":"pending-main-162","title":"[Handoff] main (v1.6.2)","link":"[Pending 1.6.2](t3://pending-162)","status":"running","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"}
+]
+EOF
+ms_162_dup=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "v1.6.2" --dry-run)
+expect "repeated handoff for unbound stream v1.6.2 routes to existing pending window" "send:pending-main-162:v1.6.2" \
+  "$(printf '%s\n' "$ms_162_dup" | kv MODE):$(printf '%s\n' "$ms_162_dup" | kv THREAD_ID):$(printf '%s\n' "$ms_162_dup" | kv TARGET_STREAM)"
+ms_163=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "v1.6.3" --dry-run)
+expect "sibling uncreated stream v1.6.3 still starts independently" "start:v1.6.3" \
+  "$(printf '%s\n' "$ms_163" | kv MODE):$(printf '%s\n' "$ms_163" | kv TARGET_STREAM)"
+
+# Ambiguous pending unbound windows for same stream fail closed
+cat > "$MOCK_THREADS" <<EOF
+[
+  {"threadId":"pending-162-a","title":"[Handoff] main (v1.6.2)","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"},
+  {"threadId":"pending-162-b","title":"main 协调器 (v1.6.2)","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"}
+]
+EOF
+bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "v1.6.2" --dry-run >/dev/null 2>&1
+expect "multiple pending unbound windows for same stream fail closed" "2" "$?"
+
+# C7: Invalid --stream slugs rejected fail-closed BEFORE routing or --new-thread start
+bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "v1.6/RC" --dry-run >/dev/null 2>&1
+expect "invalid --stream with slash rejected on auto-route" "2" "$?"
+bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "../bad" --new-thread --dry-run >/dev/null 2>&1
+expect "invalid --stream with .. rejected on --new-thread" "2" "$?"
+
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

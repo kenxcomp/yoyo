@@ -398,25 +398,30 @@ def _scan_receipts(repo, group_id):
     return {"results": results, "cleanups": cleanups, "standards": standards}
 
 
-def board(repo, *, target_ref=None, stream=None, group_id=None, lead_thread=None, task_id=None,
-          page=1, page_size=20):
+def board(repo, *, target_ref=None, stream=None, all_streams=False, group_id=None, lead_thread=None,
+          task_id=None, page=1, page_size=20):
     """Strictly read-only group board projection (I-14)."""
     require(page >= 1 and 1 <= page_size <= 100, "invalid pagination")
-    single_selector = (
-        group_id is not None
-        or lead_thread is not None
-        or (target_ref is not None and stream is not None)
-    )
-    if single_selector:
+    if all_streams:
+        require(group_id is None and lead_thread is None and stream is None,
+                "cannot combine --all-streams with --group, --lead, or --stream")
+        selected = find_groups(repo, target_ref=target_ref, strict=True) if target_ref is not None else scan_groups(repo, strict=True)
+        single_mode = False
+    elif group_id is not None or lead_thread is not None or target_ref is not None or stream is not None:
+        # Backward-compatible default-group contract: `--target <branch>` alone selects the unnamed default slot
+        # (stream="") so adding/closing named streams on that branch never breaks single-group callers.
+        eff_stream = stream
+        if target_ref is not None and stream is None and group_id is None and lead_thread is None:
+            eff_stream = ""
         g = find_group(
-            repo, group_id=group_id, target_ref=target_ref, stream=stream,
+            repo, group_id=group_id, target_ref=target_ref, stream=eff_stream,
             lead_thread=lead_thread, strict=True,
         )
         selected = [g] if g is not None else []
-    elif target_ref is not None or stream is not None:
-        selected = find_groups(repo, target_ref=target_ref, stream=stream, strict=True)
+        single_mode = True
     else:
         selected = scan_groups(repo, strict=True)
+        single_mode = False
     items = []
     for g in selected:
         tasks = g.get("tasks") or {}
@@ -446,18 +451,12 @@ def board(repo, *, target_ref=None, stream=None, group_id=None, lead_thread=None
             "pendingCommands": pending_cmds, "openDecisions": open_decisions, "pendingOutbox": pending_outbox,
             "receipts": _scan_receipts(repo, g["groupId"]), "consensus": g.get("consensus") or [],
         })
-    if single_selector:
+    if single_mode:
         return {"found": bool(items), "group": items[0] if items else None}
-    if target_ref is not None or stream is not None:
-        if len(items) <= 1:
-            return {"found": bool(items), "group": items[0] if items else None}
-        out = {"found": True, "multiple": True, "groups": items, "count": len(items)}
-        if target_ref is not None:
-            out["targetRef"] = normalize_target_ref(target_ref)
-        if stream is not None:
-            out["stream"] = normalize_stream(stream)
-        return out
-    return {"groups": items, "count": len(items)}
+    out = {"groups": items, "count": len(items)}
+    if target_ref is not None:
+        out["targetRef"] = normalize_target_ref(target_ref)
+    return out
 
 
 def wake(repo, *, group_id, task_id=None, request_id=None, kind="result", command_id=None):

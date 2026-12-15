@@ -292,28 +292,27 @@ def find_groups(repo, *, target_ref=None, stream=None, active_only=False, strict
 
 def find_group(repo, *, group_id=None, target_ref=None, stream=None, lead_thread=None,
                dispatcher_thread=None, strict=True):
-    """Pure read-only group lookup without acquiring write locks or creating directories."""
-    all_groups = scan_groups(repo, strict=strict)
-    if target_ref is not None or stream is not None:
-        matches = all_groups
-        if target_ref is not None:
-            norm = normalize_target_ref(target_ref)
-            matches = [g for g in matches if g["targetRef"] == norm]
-        if stream is not None:
-            s_norm = normalize_stream(stream).lower()
-            matches = [g for g in matches if normalize_stream(g.get("stream")).lower() == s_norm]
-    elif group_id is not None:
-        matches = [g for g in all_groups if g["groupId"] == group_id]
-    elif lead_thread is not None:
-        matches = [g for g in all_groups if g.get("status", "active") == "active" and g["leadThreadId"] == lead_thread]
-    elif dispatcher_thread is not None:
+    """Pure read-only group lookup intersecting ALL supplied selectors without creating directories."""
+    if (group_id is None and target_ref is None and stream is None
+            and lead_thread is None and dispatcher_thread is None):
+        return None
+    matches = scan_groups(repo, strict=strict)
+    if group_id is not None:
+        matches = [g for g in matches if g["groupId"] == group_id]
+    if target_ref is not None:
+        norm = normalize_target_ref(target_ref)
+        matches = [g for g in matches if g["targetRef"] == norm]
+    if stream is not None:
+        s_norm = normalize_stream(stream).lower()
+        matches = [g for g in matches if normalize_stream(g.get("stream")).lower() == s_norm]
+    if lead_thread is not None:
+        matches = [g for g in matches if g.get("status", "active") == "active" and g["leadThreadId"] == lead_thread]
+    if dispatcher_thread is not None:
         matches = [
-            g for g in all_groups
+            g for g in matches
             if g.get("activeDispatcherThreadId") == dispatcher_thread
             or dispatcher_thread in (g.get("retiredDispatchers") or [])
         ]
-    else:
-        return None
     if len(matches) > 1:
         raise ValueError("ambiguous project group match; specify --group or --stream")
     return matches[0] if matches else None
