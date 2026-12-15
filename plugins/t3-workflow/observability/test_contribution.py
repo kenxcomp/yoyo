@@ -30,7 +30,20 @@ PLAN = dict(kind="plan_result", candidates=[dict(ROUTE, model="private-" + m, pi
             judge=ROUTE, winner=0)
 
 
+def revealed_task(repo):
+    task = ".trellis/tasks/private-plan"
+    path = repo / task / "research/plans/planning-state.json"
+    path.parent.mkdir(parents=True)
+    run = "run-p1-123-456-7"
+    path.write_text(json.dumps({"phases": {"1": {"design_run_id": run},
+                                           "2": {"status": "completed", "phase2a_locked": True,
+                                                 "receipt_scope": "standalone"}}}))
+    return dict(case=digest("plan\0" + task), round=run)
+
+
 class Contributions(unittest.TestCase):
+    ids = IDS
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -46,7 +59,7 @@ class Contributions(unittest.TestCase):
 
     def cli(self, action, *args, rows=(), ok=True):
         script = "t3-insights.py" if action == "contributions" else "t3-contribution.py"
-        data = "".join(json.dumps(dict(IDS, **r)) + "\n" for r in rows)
+        data = "".join(json.dumps(dict(self.ids, **r)) + "\n" for r in rows)
         process = subprocess.run([sys.executable, "-B", ROOT / "scripts" / script,
                                   action, "--repo", self.repo, *args], input=data,
                                  text=True, capture_output=True, timeout=10)
@@ -55,12 +68,13 @@ class Contributions(unittest.TestCase):
 
     def capture(self, *rows):
         for row in rows:
-            self.assertTrue(record(self.key, "standalone", dict(IDS, **row)))
+            self.assertTrue(record(self.key, "standalone", dict(self.ids, **row)))
 
     def feedback(self, **row):
-        self.assertTrue(annotate(self.key, dict(IDS, **PROOF, **row)))
+        self.assertTrue(annotate(self.key, dict(self.ids, **PROOF, **row), repo=self.repo))
 
     def test_reveal_replay_matchups_and_adoption(self):
+        self.ids = revealed_task(self.repo)
         self.cli("capture", rows=[dict(kind="plan_start")])
         self.assertEqual(report(self.key, 30)["plans"]["models"], [])
         self.cli("capture", rows=[PLAN, PLAN])
@@ -97,6 +111,43 @@ class Contributions(unittest.TestCase):
         self.assertEqual(newer["coverage"]["current"], 0)
         self.assertEqual(sum(g.get("superseded_wins", 0) for g in newer["models"]), 1)
         self.assertEqual(sum(g.get("discarded", 0) for g in newer["models"]), 0)
+
+    def test_adoption_requires_a_live_matching_reveal(self):
+        self.ids = revealed_task(self.repo)
+        self.capture(PLAN)
+        self.feedback(kind="plan_adoption", revision=1, status="implemented")
+        state = next(self.repo.rglob("planning-state.json"))
+        saved = state.read_bytes()
+        for change in ({"1": {"design_run_id": "run-p1-123-456-8"}},
+                       {"2": {"status": "completed", "phase2a_locked": True, "receipt_scope": "bound"}},
+                       {"2": {"status": "phase2a_locked", "phase2a_locked": True}}):
+            data = json.loads(saved)
+            data["phases"].update(change)
+            state.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "cannot confirm"):
+                self.feedback(kind="plan_adoption", revision=2, status="delivered")
+            results = report(self.key, 30, repo=self.repo)["plans"]
+            self.assertEqual(results["coverage"]["unknown_current"], 1)
+            self.assertEqual(sum(m["implemented"] for m in results["models"]), 0)
+        state.write_bytes(saved)
+        self.assertEqual(report(self.key, 30, repo=self.repo)["plans"]["coverage"]["current"], 1)
+        self.assertEqual(report(self.key, 30)["plans"]["coverage"]["unknown_current"], 1)
+        pending = state.with_name(".pending.tx.json")
+        pending.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "cannot confirm"):
+            self.feedback(kind="plan_adoption", revision=2, status="delivered")
+        pending.unlink()
+        state.symlink_to(state.rename(self.home / "other-state"))
+        self.assertEqual(report(self.key, 30, repo=self.repo)["plans"]["coverage"]["unknown_current"], 1)
+
+    def test_adoption_and_reporting_share_native_reveal_check(self):
+        import ast
+        for name, entry in (("contribution.py", "annotate"), ("contribution_report.py", "plans")):
+            source = Path(__file__).with_name(name).read_text()
+            self.assertNotIn("planning-state.json", source)
+            function = next(f for f in ast.parse(source).body if isinstance(f, ast.FunctionDef) and f.name == entry)
+            self.assertTrue(any(isinstance(n, ast.Call) and getattr(n.func, "id", "") == "current_reveals"
+                                for n in ast.walk(function)))
 
     def test_failed_round_unmatched_and_duplicate_candidates(self):
         self.capture(dict(kind="plan_start"), dict(kind="plan_void", reason="failed"),

@@ -10,7 +10,7 @@ Retries of CR transitions and Standard checkpoints require both original and
 current collection consent in the same scope. Turning metrics on later cannot
 recover opted-out results. An interrupted collector followed by a retry, scope
 change, opt-out or plan replacement can lose historical attempts or leave
-a superseded plan marked current. Check native records before relying on those cases.
+an invalidation missing. Check native records before relying on those cases.
 
 ```bash
 python3 -B "$PLUGIN_ROOT/scripts/t3-insights.py" contributions --repo "$REPO" --days 14
@@ -62,6 +62,12 @@ Missing effort is an empty string. Version and unknown rates use null.
 - `plans.models` counts participations with valid verdicts, primary wins,
   win rate, rounds with local picks and number of picks. `matchups` separates
   judge and candidate combinations. A replaced verdict stays historical.
+  Current adoption requires a matching completed reveal in the checkout
+  passed to `--repo`. The native lookup checks active `.trellis/tasks/<task>`
+  directories and returns only matches for already recorded cases, runs and
+  scopes. Historical wins include linked worktrees. An archived, unavailable
+  or replaced task without an invalidation receipt contributes to
+  `plans.coverage.unknown_current` and cannot contribute to delivered counts.
   Only confirmed follow-ups describe whether its primary design was retained,
   implemented, delivered or discarded. No adoption is inferred from a win.
   Failed and cancelled designs cannot be assigned to models before reveal.
@@ -166,5 +172,8 @@ only after checking the original review and subsequent evidence.
   rejected. Superseded designs retain historical execution evidence and
   reject new adoption annotations, including replays. `plan_adoption` uses a contiguous `revision` from 1 and the current
   primary design `status` of `retained|discarded|implemented|delivered`.
+  Run it from the original checkout before archiving the task. If Tri-Plan
+  cannot verify the current reveal, adoption is rejected. If a replacement
+  races with annotation, a previously accepted entry may later be ignored.
 - `context` for either protocol requires `risk` of `low|medium|high|critical|unknown`
   and `problem` of `routine|design|implementation|debugging|concurrency|testing|review`.

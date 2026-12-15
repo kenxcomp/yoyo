@@ -36,7 +36,8 @@ def main():
     if not collection_enabled():
         print('{"disabled":true}')
         return int(args.action == "annotate")
-    project = project_key(args.repo.expanduser().resolve(strict=True))
+    repo = args.repo.expanduser().resolve(strict=True)
+    project = project_key(repo)
     scope = binding(project) if args.action == "capture" else None
     accepted = rejected = 0
     stream = sys.stdin.buffer
@@ -55,7 +56,7 @@ def main():
                 require(event["kind"] not in ANNOTATIONS, "use annotate")
                 saved = record(project, scope, event)
             else:
-                saved = annotate(project, event)
+                saved = annotate(project, event, repo=repo)
             if saved:
                 accepted += 1
             else:

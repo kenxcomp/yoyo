@@ -4,7 +4,7 @@ import json
 import time
 
 from . import review_stats
-from .contribution import OWNER
+from .contribution import OWNER, current_reveals
 from .review_evidence import close_time
 from .insights import DAY, GROUP_LIMIT, folders
 from .store import digest, read_existing
@@ -93,8 +93,11 @@ def labels(route):
                 verified=route.get("verified", False))
 
 
-def plans(cohorts):
-    totals = Counter(attempts=0, valid=0, incomplete=0, void=0, unknown_identity=0)
+def plans(cohorts, repo):
+    totals = Counter(attempts=0, valid=0, incomplete=0, void=0, unknown_identity=0, current=0, unknown_current=0)
+    live = current_reveals(repo, ((e["case"], e["round"], e["scope"]) for events in cohorts
+                                  if not any(e["kind"] == "plan_void" for e in events)
+                                  for e in events if e["kind"] == "plan_result"))
     groups = defaultdict(Counter)
     for events in cohorts:
         totals["attempts"] += 1
@@ -115,7 +118,9 @@ def plans(cohorts):
             totals["inconsistent"] += 1
             continue
         totals["valid"] += 1
-        totals["current"] += not void
+        current = (result["case"], result["round"], result["scope"]) in live
+        if not void:
+            totals["current" if current else "unknown_current"] += 1
         judge = result["judge"]
         candidates = result["candidates"]
         for receipt in events:
@@ -140,7 +145,7 @@ def plans(cohorts):
                 if void:
                     group["superseded_wins"] += 1
                 else:
-                    group[adoption["status"] if adoption else "unknown_adoption"] += 1
+                    group[adoption["status"] if current and adoption else "unknown_adoption"] += 1
             if candidate["picks"] is None:
                 group["unknown_picks"] += 1
             else:
@@ -168,7 +173,7 @@ def plans(cohorts):
                 omitted_groups=len(overall) - len(by_model), omitted_matchups=len(groups) - len(models))
 
 
-def report(project, days, identify=(), min_followup_days=0):
+def report(project, days, identify=(), min_followup_days=0, *, repo=None):
     if not project or days < 1 or min_followup_days < 0:
         raise ValueError("invalid project or window")
     now = time.time_ns() // 1_000_000
@@ -181,7 +186,7 @@ def report(project, days, identify=(), min_followup_days=0):
             reviews.append(enrich_review(events))
     result = dict(mode="contributions", schema=1, days=days, min_followup_days=min_followup_days,
                   scope="one_project", scan=dict(health),
-                  reviews=review_stats.summarize(reviews), plans=plans(designs))
+                  reviews=review_stats.summarize(reviews), plans=plans(designs, repo))
     if identify:
         keys = {group["model"] for section in ("reviews", "plans") for group in result[section]["models"]}
         keys.update(m["judge"]["model"] for m in result["plans"]["matchups"] if m["judge"])

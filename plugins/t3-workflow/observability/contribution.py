@@ -1,6 +1,8 @@
 """Closed, pseudonymous native receipts. No chat, prompts, source or model output."""
 import json
+from pathlib import Path
 import re
+import subprocess
 import time
 
 from communication.contracts import require
@@ -163,7 +165,25 @@ def _closed_findings(rows, *, full_roster):
     return review.rows["cr_finding"]
 
 
-def annotate(project, raw):
+def current_reveals(repo, requests):
+    """Check known (case, round, scope) keys in one read-only native lookup."""
+    wanted = {" ".join(key): key for key in requests}
+    if not wanted or repo is None:
+        return set()
+    lib = Path(__file__).resolve().parents[2] / "t3-tri-plan/scripts/lib"
+    if not (lib / "TriContribution.pm").is_file():
+        return set()
+    try:
+        result = subprocess.run(
+            ["perl", "-I", lib, "-MTriContribution", "-e", "TriContribution::current_reveals($ARGV[0])", "--", repo],
+            input="\n".join(wanted), text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=5, check=True)
+        return {wanted[line] for line in result.stdout.splitlines() if line in wanted}
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return set()
+
+
+def annotate(project, raw, *, repo=None):
     """A human-attested outcome must match a specific observed review or revealed plan."""
     require(isinstance(raw, dict) and raw.get("verified") is True, "verification required")
     entry = raw.copy()
@@ -178,6 +198,9 @@ def annotate(project, raw):
         data = _validate_annotation(entry, rows)
         if not collection_enabled():
             return False
+        if data["kind"] == "plan_adoption":
+            key = data["case"], data["round"], scope
+            require(key in current_reveals(repo, [key]), "cannot confirm current revealed plan")
         return publish_locked(folder, _row(project, scope, data))
 
 

@@ -211,6 +211,11 @@ its round. Restarting creates a new design run. Degraded or unidentifiable
 lineups are ineligible for winner statistics. Never send prompts, answers, mappings or
 thread IDs to the collector manually.
 
+For adoption and reporting, Tri-Plan checks the recorded run against the
+completed reveal in the original checkout. A missing invalidation alone
+cannot establish that the design is current. The check runs read-only,
+without replaying pending transactions or sending new run IDs to Insights.
+
 After reveal, obtain the two local lookup keys for a verified follow-up from
 the original worktree. Candidate indexes 0, 1 and 2 follow slots a, b and c.
 Index 3 denotes the judge. The command prints no model or task text.

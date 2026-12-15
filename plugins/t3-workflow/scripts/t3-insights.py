@@ -109,12 +109,13 @@ def main():
     args = cli.parse_args()
     if args.days < 1:
         cli.error("--days must be positive")
-    project = None if args.mode == "overview" else project_key(args.repo.expanduser().resolve(strict=True))
+    repo = None if args.mode == "overview" else args.repo.expanduser().resolve(strict=True)
+    project = project_key(repo) if repo else None
     if args.mode == "contributions":
         from observability.contribution_report import report as contributions
         if args.export and args.identify:
             cli.error("local model names cannot be exported")
-        result = contributions(project, args.days, args.identify, args.min_followup_days)
+        result = contributions(project, args.days, args.identify, args.min_followup_days, repo=repo)
     else:
         result = report(project, args.mode, args.days, role=getattr(args, "role", None),
                         model=getattr(args, "model", None))

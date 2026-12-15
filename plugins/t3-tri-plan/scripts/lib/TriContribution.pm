@@ -212,6 +212,45 @@ sub result {
   };
 }
 
+sub _case_id {
+  my ($task, $repo) = @_;
+  return sha256_hex("plan\0" . File::Spec->abs2rel($task, $repo));
+}
+
+# Read-only membership check for previously observed reveals. Only echo
+# matching pseudonyms. Never send planning state or a new run to Insights.
+sub current_reveals {
+  my ($repo) = @_;
+  my %wanted;
+  while (<STDIN>) {
+    chomp;
+    $wanted{$1}{$_} = 1 if /\A([a-f0-9]{64}) [a-f0-9]{64} (?:bound|standalone)\z/;
+  }
+  my $tasks = "$repo/.trellis/tasks";
+  TriTx::ensure_no_symlink_components($repo, $tasks);
+  opendir(my $dh, $tasks) or return;
+  while (defined(my $name = readdir($dh))) {
+    next if $name eq '.' || $name eq '..';
+    my $task = "$tasks/$name";
+    my $case = sha256_hex(_case_id($task, $repo));
+    next unless $wanted{$case};
+    my $dir = "$task/research/plans";
+    my $file = "$dir/planning-state.json";
+    eval {
+      TriTx::ensure_no_symlink_components($repo, $file);
+      return unless -f $file && !-e "$dir/.pending.tx.json";
+      my $phases = load_json_file($file)->{phases};
+      my $id = $phases->{1}{design_run_id} // '';
+      my $p2 = $phases->{2};
+      return unless $id =~ /\A$run\z/ && $p2 && $p2->{phase2a_locked}
+          && ($p2->{status} // '') eq 'completed';
+      my $key = join(' ', $case, sha256_hex($id), $p2->{receipt_scope} // '');
+      print "$key\n" if $wanted{$case}{$key};
+    };
+  }
+  closedir($dh);
+}
+
 # Run *after* the state engine releases the task lock. Collector output,
 # timeout and exit status have no bearing on the native phase receipt.
 sub flush {
@@ -228,7 +267,7 @@ sub flush {
       chomp($repo);
     }
     $repo = abs_path($repo) or return;
-    my $case = sha256_hex("plan\0" . File::Spec->abs2rel($task, $repo));
+    my $case = _case_id($task, $repo);
     my $bytes = join('', map { encode_compact({%$_, case => $case}) . "\n" } @events);
     my $pid = open(my $pipe, '|-');
     return unless defined $pid;

@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 from communication.state import git, project_key
 from observability.contribution import annotate, record
 from observability.contribution_report import report
-from observability.test_contribution import IDS, PLAN, PROOF
+from observability.test_contribution import PLAN, PROOF, revealed_task
 
 
 class CaseWrites(unittest.TestCase):
@@ -30,10 +30,12 @@ class CaseWrites(unittest.TestCase):
         self.addCleanup(env.stop)
         git(self.repo, "init", "-q")
         self.key = project_key(self.repo)
-        self.assertTrue(record(self.key, "standalone", dict(IDS, **PLAN)))
+        self.ids = revealed_task(self.repo)
+        self.assertTrue(record(self.key, "standalone", dict(self.ids, **PLAN)))
 
     def adopt(self, status):
-        return annotate(self.key, dict(IDS, **PROOF, kind="plan_adoption", status=status, revision=1))
+        return annotate(self.key, dict(self.ids, **PROOF, kind="plan_adoption", status=status, revision=1),
+                        repo=self.repo)
 
     def test_competing_revision_rejected_without_conflict_marker(self):
         ready = Barrier(2, timeout=5)
@@ -56,7 +58,7 @@ class CaseWrites(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "conflicting annotation"):
             self.adopt((statuses - {winner}).pop())
         self.assertTrue(self.adopt(winner))
-        results = report(self.key, 30)
+        results = report(self.key, 30, repo=self.repo)
         self.assertEqual(results["scan"].get("excluded_cases", 0), 0)
         self.assertEqual(sum(m.get(winner, 0) for m in results["plans"]["models"]), 1)
 
@@ -64,7 +66,7 @@ class CaseWrites(unittest.TestCase):
         def supersede():
             return subprocess.run(
                 [sys.executable, "-B", ROOT / "scripts/t3-contribution.py", "capture", "--repo", self.repo],
-                input=json.dumps(dict(IDS, kind="plan_void", reason="superseded")) + "\n",
+                input=json.dumps(dict(self.ids, kind="plan_void", reason="superseded")) + "\n",
                 text=True, capture_output=True, timeout=10)
 
         link = os.link
@@ -81,4 +83,4 @@ class CaseWrites(unittest.TestCase):
         self.assertEqual(supersede().returncode, 0)
         with self.assertRaisesRegex(ValueError, "no longer current"):
             self.adopt("implemented")
-        self.assertEqual(report(self.key, 30)["plans"]["coverage"]["current"], 0)
+        self.assertEqual(report(self.key, 30, repo=self.repo)["plans"]["coverage"]["current"], 0)

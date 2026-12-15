@@ -39,8 +39,8 @@ class Blind(unittest.TestCase):
                     'T3_TRI_PLAN_CONFIG': str(self.tmp / 'empty-config.json')}
         self.env.pop('T3_MODEL_WORKFLOW', None)
 
-    def command(self, *args, ok=True):
-        result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    def command(self, *args, ok=True, stdin=None):
+        result = subprocess.run(args, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 env=self.env, cwd=self.tmp, timeout=20)
         self.assertEqual(result.returncode == 0, ok, (args, result.stdout, result.stderr))
         return result.stdout
@@ -412,6 +412,46 @@ print('BAD_STDOUT=1')
         self.assertEqual(len(plans['models']), 3)
         self.assertEqual(sum(r['wins'] for r in plans['models']), 1)
         self.assertEqual(sum(r['picks'] for r in plans['models']), 1)
+
+    @unittest.skipUnless(COLLECTOR.is_file(), 'optional workflow sibling absent')
+    def test_opted_out_replacement_invalidates_adoption(self):
+        self.env['T3_WORKFLOW_METRICS'] = '1'
+        self.claim(self.prepare(), 'judge')
+        self.obj['candidate_set'] = self.project()['candidate_set']
+        self.submit(dump(self.obj))
+        self.state('commit-phase2a')
+        self.state('commit-phase2b', '--assemble')
+        phases = json.loads((self.plans / 'planning-state.json').read_bytes())['phases']
+        case = sha(b'plan\0' + os.fsencode(self.task.relative_to(self.repo)))
+        adoption = dict(kind='plan_adoption', case=case, round=phases['1']['design_run_id'],
+                        verified=True, proof='private-evidence')
+        root = self.tmp / '.t3-workflow-observations'
+
+        def annotate(revision, status, ok):
+            line = json.dumps(dict(adoption, revision=revision, status=status)) + '\n'
+            out = self.command('python3', '-B', COLLECTOR, 'annotate', '--repo', self.repo,
+                               stdin=line.encode(), ok=ok)
+            self.assertEqual(json.loads(out), dict(accepted=int(ok), rejected=int(not ok)))
+
+        def snapshot():
+            return {p: p.read_bytes() for p in root.rglob('*') if p.is_file()}
+
+        annotate(1, 'implemented', True)
+        before = snapshot()
+        self.env['T3_WORKFLOW_METRICS'] = '0'
+        self.prd.write_text('replacement scope')
+        self.state('commit-phase0', '--change-kind', 'material', '--reason', 'changed')
+        self.assertEqual(snapshot(), before)
+        self.env['T3_WORKFLOW_METRICS'] = '1'
+        annotate(2, 'delivered', False)
+        out = self.command('python3', '-B', COLLECTOR.with_name('t3-insights.py'),
+                           'contributions', '--repo', self.repo)
+        plans = json.loads(out)['plans']
+        self.assertEqual(plans['coverage']['current'], 0)
+        self.assertEqual(plans['coverage']['unknown_current'], 1)
+        self.assertEqual(sum(r['wins'] for r in plans['models']), 1)
+        self.assertEqual(sum(r['implemented'] + r['delivered'] for r in plans['models']), 0)
+        self.assertEqual(snapshot(), before)
 
     def test_unknown_dispatch_is_not_a_loss(self):
         self.capture()
