@@ -136,3 +136,10 @@ preserving the original event timestamp. Busy, malformed and interrupted tasks
 are skipped. Both task clear and project prune validate scope, record names and
 audit flag contents before removal. Clear stops if inspection is required. The scan reports
 coverage gaps. Empty hashed directories remain. Exports have independent lifetimes.
+
+## Native receipts
+
+[Contribution metrics](contributions.md) use the same opt-in, project boundary,
+private immutable store and explicit retention command. Their v1 owner namespace
+is separate from task and Host observations. Never import the same event into
+both streams or combine their denominators.

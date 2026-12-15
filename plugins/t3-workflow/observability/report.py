@@ -58,7 +58,7 @@ def _tokens(rows):
 
 def summarize(rows):
     # Quality reports are separate from protocol, byte and provider counters.
-    rows = sorted((row for row in rows if row["kind"] != "quality"),
+    rows = sorted((row for row in rows if row["kind"] not in ("quality", "contribution")),
                   key=lambda r: (r["timestamp_ms"], r["event_id"]))
     usage, covered, rejected = _tokens(rows)
     runs = {r["run"] for r in rows if r["run"]}

@@ -16,6 +16,24 @@ from observability.store import ROLES, collection_enabled
 
 def markdown(result):
     # Only report data, never CLI arguments, paths or raw events.
+    if result["mode"] == "contributions":
+        lines = [f"# Yoyo contributions · {result['days']} days", "",
+                 "Revealed verdicts do not establish adoption. Unverified routes describe requests. "
+                 "Missing follow-up is unknown. No ranking or automatic policy changes.", ""]
+        for section, columns in (
+                ("plans", ("participations", "wins", "win_rate", "picked_rounds", "picks", "delivered")),
+                ("reviews", ("purpose", "completed", "zero_findings", "p0", "p1", "shared_p0_p1",
+                             "unique_p0_p1", "known_misses", "false_positive_rate"))):
+            data = result[section]
+            keys = ("model", "version", "effort", "verified", "scope", "risk", "problem") + columns
+            lines.extend(["## " + section, "", json.dumps(data["coverage"], sort_keys=True), "",
+                          "| " + " | ".join(keys) + " |", "| --- " * len(keys) + "|"])
+            for group in data["models"]:
+                row = [str(group[k]) if group.get(k) not in (None, "") else "unknown" for k in keys]
+                lines.append("| " + " | ".join(row) + " |")
+            lines.append("")
+        lines.extend(["## Report data", "", "```json", json.dumps(result, sort_keys=True, indent=2), "```"])
+        return "\n".join(lines)
     quality = result["quality"]
     coverage, shadow = quality["coverage"], quality["shadow"]
     def omitted(key):
@@ -73,22 +91,34 @@ def markdown(result):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     modes = cli.add_subparsers(dest="mode", required=True)
-    for mode in ("project", "overview", "optimize", "models", "quality"):
+    for mode in ("project", "overview", "optimize", "models", "quality", "contributions"):
         command = modes.add_parser(mode)
         command.add_argument("--days", type=int, default=30, help="task starts in trailing days (default 30)")
         command.add_argument("--format", choices=("json", "markdown"), default="json")
         command.add_argument("--export", type=Path, help="write a new private report instead of stdout")
         if mode != "overview":
             command.add_argument("--repo", type=Path, required=True, help="target project checkout")
+        if mode == "contributions":
+            command.add_argument("--min-followup-days", type=int, default=0,
+                                 help="exclude CR rounds closed less than this many days ago")
+            command.add_argument("--identify", action="append", default=[], metavar="MODEL",
+                                 help="label a known model ID locally (repeatable, no export)")
         if mode == "models":
             command.add_argument("--role", choices=sorted(ROLES))
             command.add_argument("--model", help="exact local model ID to match by hash")
     args = cli.parse_args()
     if args.days < 1:
         cli.error("--days must be positive")
-    project = None if args.mode == "overview" else project_key(args.repo.expanduser().resolve(strict=True))
-    result = report(project, args.mode, args.days, role=getattr(args, "role", None),
-                    model=getattr(args, "model", None))
+    repo = None if args.mode == "overview" else args.repo.expanduser().resolve(strict=True)
+    project = project_key(repo) if repo else None
+    if args.mode == "contributions":
+        from observability.contribution_report import report as contributions
+        if args.export and args.identify:
+            cli.error("local model names cannot be exported")
+        result = contributions(project, args.days, args.identify, args.min_followup_days, repo=repo)
+    else:
+        result = report(project, args.mode, args.days, role=getattr(args, "role", None),
+                        model=getattr(args, "model", None))
     result["collection_in_this_process"] = collection_enabled()
     content = (markdown(result) if args.format == "markdown" else
                json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":")))

@@ -3,6 +3,7 @@
 # Usage: bash plugins/t3-cr-loop/scripts/test-t3-cr-state.sh   (exit 0 = all pass)
 
 set -u
+export T3_WORKFLOW_METRICS=0  # Never publish fixture rounds to local Insights.
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 ST="$HERE/t3-cr-state.sh"
 INSTALL="$HERE/install-skills.sh"

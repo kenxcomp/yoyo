@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -12,6 +13,7 @@ import unittest
 HERE = Path(__file__).resolve().parent
 REFS = HERE.parent / 'references'
 FIXTURE = HERE / 'fixtures' / 'blind-v2.json'
+COLLECTOR = HERE.parents[1] / 't3-workflow/scripts/t3-contribution.py'
 
 
 def dump(data):
@@ -32,11 +34,14 @@ class Blind(unittest.TestCase):
         self.manifest.write_bytes(dump({c['slot']: c['sha256'] for c in self.obj['candidate_set']}))
         self.raw = self.tmp / 'reply.json'
         self.out = self.tmp / 'out.json'
+        self.scripts = HERE
+        self.env = {**os.environ, 'HOME': str(self.tmp), 'T3_WORKFLOW_METRICS': '0',
+                    'T3_TRI_PLAN_CONFIG': str(self.tmp / 'empty-config.json')}
+        self.env.pop('T3_MODEL_WORKFLOW', None)
 
-    def command(self, *args, ok=True):
-        env = {**os.environ, 'T3_TRI_PLAN_CONFIG': str(self.tmp / 'empty-config.json')}
-        result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                env=env, cwd=self.tmp, timeout=20)
+    def command(self, *args, ok=True, stdin=None):
+        result = subprocess.run(args, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=self.env, cwd=self.tmp, timeout=20)
         self.assertEqual(result.returncode == 0, ok, (args, result.stdout, result.stderr))
         return result.stdout
 
@@ -131,7 +136,7 @@ class Blind(unittest.TestCase):
         self.validate(self.obj)
 
     def state(self, action, *args, ok=True):
-        stdout = self.command('bash', HERE / 't3-tri-plan-state.sh', action, '--task',
+        stdout = self.command('bash', self.scripts / 't3-tri-plan-state.sh', action, '--task',
                               self.task, '--repo', self.repo, *args, ok=ok)
         return dict(line.split('=', 1) for line in stdout.decode().splitlines() if '=' in line)
 
@@ -172,10 +177,31 @@ class Blind(unittest.TestCase):
         self.project(ok=False)
         return recorded
 
-    def prepare(self):
+    def capture(self):
+        self.scripts = self.tmp / 'plugins/t3-tri-plan/scripts'
+        shutil.copytree(HERE, self.scripts)
+        self.env['T3_WORKFLOW_METRICS'] = '1'
+        self.log = self.tmp / 'events.jsonl'
+        self.collector = self.tmp / 'plugins/t3-workflow/scripts/t3-contribution.py'
+        self.collector.parent.mkdir(parents=True)
+        self.collector.write_text('''import os, sys
+from pathlib import Path
+home = Path.home()
+assert sys.argv[1:] == ['capture', '--repo', str(home / 'repo')]
+if os.environ.get('TEST_COLLECTOR_FAILURE'):
+    sys.exit(5)  # A failed launch consumes no events.
+with (home / 'events.jsonl').open('ab') as dest:
+    dest.write(sys.stdin.buffer.read())
+print('BAD_STDOUT=1')
+''')
+
+    def events(self):
+        return [json.loads(line) for line in self.log.read_bytes().splitlines()]
+
+    def begin(self, unknown=False, effort="high"):
         self.repo = self.tmp / 'repo'
         self.task = self.repo / '.trellis/tasks/任务 多语言'
-        self.task.mkdir(parents=True)
+        self.task.mkdir(parents=True, exist_ok=True)
         self.plans = self.task / 'research/plans'
         self.command('git', 'init', '-q', self.repo)
         (self.task / 'task.json').write_text('{"status":"planning","id":"task"}')
@@ -184,9 +210,16 @@ class Blind(unittest.TestCase):
         self.state('commit-phase0')
         targets = [dict(providerInstanceId=f'private-{i}', model=f'private-model-{i}')
                    for i in range(3)]
+        targets[0]['effort'] = effort
+        if unknown:
+            targets[1]['model'] = ''
         target = self.tmp / 'target.json'
         target.write_bytes(dump(targets))
-        run = self.state('prepare-design', '--slots-json', target, '--owner', 'private-owner')
+        return self.state('prepare-design', '--slots-json', target, '--owner', 'private-owner')
+
+    def prepare(self, unknown=False, effort="high"):
+        run = self.begin(unknown, effort)
+        target = self.tmp / 'target.json'
         for slot in run['SLOTS'].split(','):
             self.claim(run['RUN_ID'], slot)
             self.assertEqual(self.project(), {'prd': self.prd.relative_to(self.repo).as_posix(),
@@ -200,10 +233,240 @@ class Blind(unittest.TestCase):
                                 for h in headings if h.startswith('## '))
             self.submit(candidate.encode())
         self.state('commit-phase1')
-        target.write_bytes(dump(targets[0]))
+        target.write_bytes(dump(json.loads(target.read_bytes())[0]))
         return self.state('prepare-judge', '--target-json', target, '--owner', 'private-owner')['RUN_ID']
 
+    def crash_after_marker(self, *args):
+        self.env['T3_TRI_PLAN_TEST_CRASH_TX'] = 'after_commit_marker'
+        try:
+            self.state(*args, ok=False)
+        finally:
+            del self.env['T3_TRI_PLAN_TEST_CRASH_TX']
+        pending = json.loads((self.plans / '.pending.tx.json').read_bytes())
+        self.assertEqual(pending['commit_marker'], 'committed')
+        return pending
+
+    def test_recovered_lifecycle(self):
+        self.capture()
+        run = self.begin()
+        args = ('abort-run', '--reason', 'private abort')
+        self.crash_after_marker(*args)
+        self.assertEqual(len(self.events()), 1)
+        self.assertEqual(self.state(*args)['ABORTED'], '0')
+        start, void = self.events()
+        self.assertEqual(void, dict(start, kind='plan_void', reason='cancelled'))
+        # A retry after a recovered prepare finds an existing active run.
+        args = ('prepare-design', '--slots-json', self.tmp / 'target.json', '--owner', 'private-owner')
+        self.crash_after_marker(*args)
+        self.state(*args, ok=False)
+        self.assertEqual(len(self.events()), 3)
+        self.assertEqual(self.events()[-1]['kind'], 'plan_start')
+        self.assertNotEqual(self.events()[-1]['round'], run['RUN_ID'])
+        self.env['T3_WORKFLOW_METRICS'] = '0'
+        pending = self.crash_after_marker('abort-run', '--reason', 'opt out')
+        self.assertNotIn('notices', pending)
+        self.env['T3_WORKFLOW_METRICS'] = '1'
+        self.state('inspect-task')
+        self.assertEqual(len(self.events()), 3)
+
+    def test_recovered_reveal_and_replacement(self):
+        self.capture()
+        self.claim(self.prepare(effort='provider-custom'), 'judge')
+        self.obj['candidate_set'] = self.project()['candidate_set']
+        self.submit(dump(self.obj))
+        self.state('commit-phase2a')
+        pending = self.crash_after_marker('commit-phase2b', '--assemble')
+        start, = self.events()
+        self.assertEqual(pending['notices'], dict(scope='standalone', items=[[start['round'], 'result']]))
+        self.assertEqual(self.state('inspect-task')['TX_RECOVERED'], '2')
+        _, result = self.events()
+        self.assertEqual(result['kind'], 'plan_result')
+        self.assertEqual(result['judge']['effort'], '')
+        self.assertEqual({c['effort'] for c in result['candidates']}, {''})
+        self.prd.write_text('changed scope')
+        args = ('commit-phase0', '--change-kind', 'material', '--reason', 'changed')
+        self.crash_after_marker(*args)
+        self.assertEqual(len(self.events()), 2)
+        self.state(*args)
+        self.state('inspect-task')
+        self.assertEqual(self.events(), [start, result, dict(start, kind='plan_void', reason='superseded')])
+
+    def test_replay_after_transaction_cleanup(self):
+        self.capture()
+        self.claim(self.prepare(), 'judge')
+        self.obj['candidate_set'] = self.project()['candidate_set']
+        self.submit(dump(self.obj))
+        self.state('commit-phase2a')
+        self.state('commit-phase2b', '--assemble')
+        start, result = self.events()
+        self.prd.write_text('replacement scope')
+        args = ('commit-phase0', '--change-kind', 'material', '--reason', 'new scope')
+        # Kill the test engine after native cleanup, with the shutdown hook unrun.
+        engine = self.scripts / 't3-tri-plan-state.pl'
+        original = engine.read_text()
+        engine.write_text(original + '\nPOSIX::_exit(75);\n')
+        self.state(*args, ok=False)
+        engine.write_text(original)
+        self.assertFalse((self.plans / '.pending.tx.json').exists())
+        root, = (self.repo / '.git').glob('tri-plan-notices-*')
+        notice, = root.iterdir()
+        self.assertEqual(notice.name, 'standalone-' + start['round'] + '-superseded')
+        self.assertEqual(notice.read_bytes(), b'')
+        self.env['T3_WORKFLOW_METRICS'] = '0'
+        self.state(*args)
+        self.env['T3_WORKFLOW_METRICS'] = '1'
+        self.env['T3_MODEL_WORKFLOW'] = 'different'
+        self.state(*args)
+        del self.env['T3_MODEL_WORKFLOW']
+        self.env['TEST_COLLECTOR_FAILURE'] = '1'
+        self.assertEqual(self.state(*args)['CHANGE_KIND'], 'unchanged')
+        del self.env['TEST_COLLECTOR_FAILURE']
+        self.assertTrue(notice.exists())
+        self.assertEqual(self.events(), [start, result])
+        for index in range(20):
+            (root / f'standalone-run-p1-1-2-{index}-result').touch(mode=0o600)
+        bad = root / 'standalone-run-p1-1-2-3-start'
+        bad.write_text('unexpected')
+        (root / 'standalone-run-p1-1-2-4-start').symlink_to(notice)
+        (root / 'standalone-run-p1-1-2-5-start').mkdir()
+        self.state(*args)
+        self.assertFalse(notice.exists())
+        self.state(*args)
+        self.assertEqual(self.events(), [start, result, dict(start, kind='plan_void', reason='superseded')])
+
+    def test_no_retroactive_reveal(self):
+        self.capture()
+        self.claim(self.prepare(), 'judge')
+        self.obj['candidate_set'] = self.project()['candidate_set']
+        self.submit(dump(self.obj))
+        self.state('commit-phase2a')
+        del self.env['T3_WORKFLOW_METRICS']
+        pref = self.tmp / '.config/t3-workflow/strategy.json'
+        pref.parent.mkdir(parents=True)
+        pref.write_bytes(dump(dict(v=1, metrics=False, global_layer={}, project={}, thread={}, task={})))
+        pending = self.crash_after_marker('commit-phase2b', '--assemble')
+        self.assertNotIn('notices', pending)
+        self.env['T3_WORKFLOW_METRICS'] = '1'
+        self.state('commit-phase2b', '--assemble')
+        self.state('commit-phase2b', '--assemble')
+        self.assertEqual([e['kind'] for e in self.events()], ['plan_start'])
+
+    def test_observation_lifecycle(self):
+        self.capture()
+        run = self.begin()
+        self.assertNotIn('BAD_STDOUT', run)
+        self.state('abort-run', '--reason', 'private-reason')
+        start, void = self.events()
+        self.assertEqual(start, dict(kind='plan_start', round=run['RUN_ID'],
+                                     case=sha(b'plan\0' + os.fsencode(self.task.relative_to(self.repo)))))
+        self.assertEqual(void, dict(start, kind='plan_void', reason='cancelled'))
+        again = self.begin()
+        self.assertNotEqual(run['RUN_ID'], again['RUN_ID'])
+        self.claim(again['RUN_ID'], 'candidate-a')
+        self.state('reconcile-terminal-error', *self.slot, '--child-thread-id', 'private-thread',
+                   '--child-run-id', 'private-child-run', '--state', 'failed')
+        self.state('abort-run', '--reason', 'private-reason')
+        self.assertEqual(self.events()[-1], dict(void, round=again['RUN_ID'], reason='failed'))
+        self.env['T3_WORKFLOW_METRICS'] = '0'
+        self.begin()
+        self.env['T3_WORKFLOW_METRICS'] = '1'
+        self.collector.unlink()
+        self.state('abort-run', '--reason', 'private-reason')
+        self.assertEqual(len(self.events()), 4)
+
+    @unittest.skipUnless(COLLECTOR.is_file(), 'optional workflow sibling absent')
+    def test_native_collector(self):
+        del self.env['T3_WORKFLOW_METRICS']
+        pref = self.tmp / '.config/t3-workflow/strategy.json'
+        pref.parent.mkdir(parents=True)
+        pref.write_bytes(dump(dict(v=1, metrics=True, global_layer={}, project={}, thread={}, task={})))
+        root = self.tmp / '.t3-workflow-observations'
+        self.begin()
+        self.state('abort-run', '--reason', 'standalone cancellation')
+        binding = self.tmp / 'binding.json'
+        route = dict(project=sha(json.dumps(str(self.repo / '.git')).encode()), version=1,
+                     task='private-task', thread='private-parent')
+        binding.write_bytes(dump(dict(taskMeta=dict(modelConfig=dict(_routing=route),
+                                                   coordinatorThreadId=route['thread']))))
+        self.env['T3_MODEL_WORKFLOW'] = str(binding)
+        self.claim(self.prepare(), 'judge')
+        self.obj['candidate_set'] = self.project()['candidate_set']
+        self.submit(dump(self.obj))
+        self.state('commit-phase2a')
+        self.state('reveal-blind-map')
+        for _ in range(2):
+            self.command('bash', HERE / 't3-tri-plan-state.sh', 'commit-phase2b',
+                         '--task', self.task, '--assemble')  # --repo inferred in native protocol
+        rows = [json.loads(path.read_bytes()) for path in root.rglob('*.json')]
+        self.assertCountEqual([(row['scope'], row['data']['kind']) for row in rows],
+                              [('standalone', 'plan_start'), ('standalone', 'plan_void'),
+                               ('bound', 'plan_start'), ('bound', 'plan_result')])
+        self.assertNotIn('private-', json.dumps(rows))
+        self.assertEqual(len(list(root.rglob('*.replay'))), 1)
+        self.assertFalse(list(root.rglob('*.conflict')))
+        out = self.command('python3', '-B', COLLECTOR.with_name('t3-insights.py'),
+                           'contributions', '--repo', self.repo)
+        plans = json.loads(out)['plans']
+        self.assertEqual(plans['coverage']['valid'], 1)
+        self.assertEqual(plans['coverage']['cancelled'], 1)
+        self.assertEqual(len(plans['models']), 3)
+        self.assertEqual(sum(r['wins'] for r in plans['models']), 1)
+        self.assertEqual(sum(r['picks'] for r in plans['models']), 1)
+
+    @unittest.skipUnless(COLLECTOR.is_file(), 'optional workflow sibling absent')
+    def test_opted_out_replacement_invalidates_adoption(self):
+        self.env['T3_WORKFLOW_METRICS'] = '1'
+        self.claim(self.prepare(), 'judge')
+        self.obj['candidate_set'] = self.project()['candidate_set']
+        self.submit(dump(self.obj))
+        self.state('commit-phase2a')
+        self.state('commit-phase2b', '--assemble')
+        phases = json.loads((self.plans / 'planning-state.json').read_bytes())['phases']
+        case = sha(b'plan\0' + os.fsencode(self.task.relative_to(self.repo)))
+        adoption = dict(kind='plan_adoption', case=case, round=phases['1']['design_run_id'],
+                        verified=True, proof='private-evidence')
+        root = self.tmp / '.t3-workflow-observations'
+
+        def annotate(revision, status, ok):
+            line = json.dumps(dict(adoption, revision=revision, status=status)) + '\n'
+            out = self.command('python3', '-B', COLLECTOR, 'annotate', '--repo', self.repo,
+                               stdin=line.encode(), ok=ok)
+            self.assertEqual(json.loads(out), dict(accepted=int(ok), rejected=int(not ok)))
+
+        def snapshot():
+            return {p: p.read_bytes() for p in root.rglob('*') if p.is_file()}
+
+        annotate(1, 'implemented', True)
+        before = snapshot()
+        self.env['T3_WORKFLOW_METRICS'] = '0'
+        self.prd.write_text('replacement scope')
+        self.state('commit-phase0', '--change-kind', 'material', '--reason', 'changed')
+        self.assertEqual(snapshot(), before)
+        self.env['T3_WORKFLOW_METRICS'] = '1'
+        annotate(2, 'delivered', False)
+        out = self.command('python3', '-B', COLLECTOR.with_name('t3-insights.py'),
+                           'contributions', '--repo', self.repo)
+        plans = json.loads(out)['plans']
+        self.assertEqual(plans['coverage']['current'], 0)
+        self.assertEqual(plans['coverage']['unknown_current'], 1)
+        self.assertEqual(sum(r['wins'] for r in plans['models']), 1)
+        self.assertEqual(sum(r['implemented'] + r['delivered'] for r in plans['models']), 0)
+        self.assertEqual(snapshot(), before)
+
+    def test_unknown_dispatch_is_not_a_loss(self):
+        self.capture()
+        self.claim(self.prepare(unknown=True), 'judge')
+        self.obj['candidate_set'] = self.project()['candidate_set']
+        self.submit(dump(self.obj))
+        self.state('commit-phase2a')
+        self.state('commit-phase2b', '--assemble')
+        self.prd.write_text('new scope')
+        self.state('commit-phase0', '--change-kind', 'material', '--reason', 'changed')
+        start, void = self.events()
+        self.assertEqual(void, dict(start, kind='plan_void', reason='unknown'))
+
     def test_real_transaction_forks_lock_and_reveal(self):
+        self.capture()
         run_id = self.prepare()
         self.claim(run_id, 'judge')
         header = self.project()
@@ -302,11 +565,35 @@ class Blind(unittest.TestCase):
         locked.write_bytes(prefix + b'!')
         self.state('commit-phase2b', '--assemble', ok=False)
         locked.write_bytes(prefix)
+        start, = self.events()
+        self.assertEqual(set(start), {'kind', 'case', 'round'})
+        self.assertEqual(start['kind'], 'plan_start')
         self.state('commit-phase2b', '--assemble')
+        self.state('commit-phase2b', '--assemble')
+        _, event, replay = self.events()
+        self.assertEqual(event, replay)
+        self.env['T3_MODEL_WORKFLOW'] = str(self.tmp / 'other-workflow')
+        self.state('commit-phase2b', '--assemble')
+        self.assertEqual(len(self.events()), 3)
+        del self.env['T3_MODEL_WORKFLOW']
+        state = json.loads((self.plans / 'planning-state.json').read_bytes())
+        self.assertEqual(state['phases']['1']['design_run_id'], start['round'])
+        slots = sorted(state['blind_map'])
+        picks = [pick['source_slot'] for pick in self.obj['cherry_picks']]
+        candidates = [dict(provider=m['providerInstanceId'], model=m['model'],
+                           effort=m['effort'], picks=picks.count(slot))
+                      for slot, m in sorted(state['blind_map'].items())]
+        self.assertEqual(event, dict(start, kind='plan_result', candidates=candidates,
+                                     winner=slots.index(self.obj['primary_winner']),
+                                     judge=dict(provider='private-0', model='private-model-0',
+                                                effort='high')))
         final = (self.plans / 'synthesis.md').read_bytes()
         self.assertTrue(final.startswith(prefix))
         self.assertIn(b'## Attribution Reveal', final[len(prefix):])
         self.assertEqual((self.task / 'design.md').read_text(), self.obj['initial_design_markdown'])
+        self.prd.write_text('changed scope')
+        self.state('commit-phase0', '--change-kind', 'material', '--reason', 'new scope')
+        self.assertEqual(self.events()[-1], dict(start, kind='plan_void', reason='superseded'))
 
 
 if __name__ == '__main__':

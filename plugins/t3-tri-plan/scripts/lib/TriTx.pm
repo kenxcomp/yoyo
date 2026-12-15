@@ -481,9 +481,18 @@ sub _replay_op {
   }
 }
 
+# Keep the committed manifest until the observer can preserve its replay key.
+# A failure in optional observation must never invalidate a native transaction.
+sub _finalize_committed {
+  my ($plans_dir, $tx, $tx_file, $staged_dir, $on_commit) = @_;
+  eval { $on_commit->($plans_dir, $tx->{notices}) } if $on_commit && $tx->{notices};
+  remove_tree($staged_dir) if -d $staged_dir && !-l $staged_dir;
+  unlink($tx_file) or die "cannot finalize $tx_file: $!\n";
+}
+
 # Recover any uncommitted or committed .pending.tx.json under flock.
 sub recover_tx {
-  my ($task_dir, $plans_dir) = @_;
+  my ($task_dir, $plans_dir, $on_commit) = @_;
   my $tx_file = "$plans_dir/.pending.tx.json";
   return 0 unless -e $tx_file;
   die "EXTERNAL_CONFLICT: non-regular file or symlink at $tx_file\n" if -l $tx_file || !-f $tx_file;
@@ -521,8 +530,7 @@ sub recover_tx {
     die "tx verification failed: op did not reach done state\n" unless $st eq 'done';
   }
 
-  remove_tree($staged_dir) if -d $staged_dir && !-l $staged_dir;
-  unlink($tx_file) or die "cannot finalize $tx_file: $!\n";
+  _finalize_committed($plans_dir, $tx, $tx_file, $staged_dir, $on_commit);
   return 2;
 }
 
@@ -535,8 +543,8 @@ sub recover_tx {
 #   removes => [ rel_to_task ],
 # }
 sub execute_tx {
-  my ($task_dir, $plans_dir, $spec) = @_;
-  recover_tx($task_dir, $plans_dir);
+  my ($task_dir, $plans_dir, $spec, $on_commit) = @_;
+  recover_tx($task_dir, $plans_dir, $on_commit);
 
   my $tx_id = $spec->{tx_id} || ("tx-" . time() . "-$$-" . int(rand(100000)));
   my $staged_dir = _fs_cat($plans_dir, '.tx-staging', $tx_id);
@@ -640,6 +648,7 @@ sub execute_tx {
     commit_marker       => 'staged',
     ops                 => \@ops,
   };
+  $tx->{notices} = $spec->{notices} if $spec->{notices};
   $tx->{next_owner_generation} = $spec->{next_owner_generation} if defined $spec->{next_owner_generation};
   $tx->{closes_run_id}         = $spec->{closes_run_id}         if defined $spec->{closes_run_id};
 
@@ -664,8 +673,7 @@ sub execute_tx {
     }
   }
 
-  remove_tree($staged_dir) if -d $staged_dir;
-  unlink($tx_file) or die "cannot finalize $tx_file: $!\n";
+  _finalize_committed($plans_dir, $tx, $tx_file, $staged_dir, $on_commit);
   return $tx_id;
 }
 

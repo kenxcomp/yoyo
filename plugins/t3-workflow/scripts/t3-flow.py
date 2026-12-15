@@ -95,8 +95,9 @@ def worker(root, args, head, current):
             state.check_owner(root, r, current)
             require(state.snapshot(root, "stage3") == (head, current), "state changed during checkpoint")
             settings = Settings(root, r["coordinator"], task)
-            return standard.checkpoint(r, current, args.proof, head,
-                                       lambda batch, role: delegate_selection(settings, batch, role))
+            result = standard.checkpoint(r, current, args.proof, head,
+                                         lambda batch, role: delegate_selection(settings, batch, role))
+            return result, r
         if args.op == "context":
             stage = cmd["stage"]
             require(stage in (2, 3), "not a fresh handoff")
@@ -242,10 +243,8 @@ def main(args):
             return evidence.render(result) if args.markdown else result
         if args.op == "checkpoint":
             args.proof = read(args.file)
-            result = worker(root, args, head, current)
-            meta = current["taskMeta"]["modelConfig"]["_routing"]
-            standard.quality(dict(project=meta["project"], coordinator=meta["thread"], task=meta["task"]),
-                             args.proof)
+            result, committed = worker(root, args, head, current)
+            standard.quality(committed, args.proof)
             return result
         return worker(root, args, head, current)
     with transaction(root, args.coordinator, args.task, write=args.op != "status") as r:

@@ -68,6 +68,7 @@ recover_pending_tx() {
   tx_branch=$(tx_get "$ptx" tx_branch)
   tx_kind=$(tx_get "$ptx" tx_kind)
   tx_round=$(tx_get "$ptx" tx_round_dir)
+  tx_decision=$(tx_get "$ptx" tx_decision)
   [ "$tx_branch" = "$BRANCH" ] || die "pending transaction belongs to branch '$tx_branch', not '$BRANCH' — refusing recovery"
   tx_dir=$(_tx_assert_within_state_dir "$tx_dir" "pending transaction directory")
   [ -f "$tx_dir/ledger.full" ] && [ ! -L "$tx_dir/ledger.full" ] || die "pending transaction missing ledger.full: $tx_dir (pending.tx preserved)"
@@ -104,6 +105,16 @@ recover_pending_tx() {
     [ -f "$fin" ] && [ ! -L "$fin" ] || die "tx replay post-verify failed for finished marker (pending.tx preserved)"
   fi
 
+  # Committed native files are authoritative. Keep recovery available if
+  # interrupted during best-effort publication of their idempotent receipts.
+  case "$tx_kind" in
+    finish) observe_cr finish "$tx_round" ;;
+    downgrade-p1|adjudicate-scope|accept-risk)
+      tx_scope=$(tx_get "$ptx" tx_scope)
+      if [ -n "$tx_decision" ] && [ -n "$tx_scope" ] && [ "$tx_scope" = "$(cr_receipt_scope)" ]; then
+        observe_cr revision "$tx_dir" "$tx_decision"
+      fi ;;
+  esac
   rm -f "$ptx" || die "tx replay failed removing pending.tx"
   REPLAYED_TX_KIND="$tx_kind"
   REPLAYED_TX_ROUND="$tx_round"
@@ -122,6 +133,15 @@ commit_tx() {
     printf 'tx_branch=%s\n' "$BRANCH"
     printf 'tx_kind=%s\n' "$tx_kind"
     printf 'tx_round_dir=%s\n' "$tx_round"
+    case "$tx_kind" in
+      downgrade-p1|adjudicate-scope|accept-risk) printf 'tx_scope=%s\n' "$(cr_receipt_scope)" ;;
+    esac
+    # Preserve only validated class IDs and disposition across a crash.
+    case "$tx_kind" in
+      downgrade-p1) printf 'tx_decision=%s:lower:%s\n' "$pround" "$downgraded_csv" ;;
+      accept-risk) printf 'tx_decision=%s:accept:%s\n' "$rround" "$accepted_csv" ;;
+      adjudicate-scope) printf 'tx_decision=%s:%s:%s\n' "$dround" "$decision_arg" "$adj_csv" ;;
+    esac
   } > "$ptmp" || { rm -f "$ptmp"; die "cannot write pending.tx temp file"; }
   mv "$ptmp" "$STATE_DIR/pending.tx" || { rm -f "$ptmp"; die "cannot publish pending.tx"; }
   recover_pending_tx
