@@ -18,13 +18,13 @@ from .group_receipts import (
 )
 from .group_store import (
     OPEN_COMMAND_STATUSES, RECOVERABLE_COMMAND_STATUSES, TERMINAL_COMMAND_STATUSES,
-    VALID_TRANSPORT_MODES, autonomous_group_paths, autonomous_project_key,
-    command_file_path, enqueue_refresh_outbox, ensure_queued_command_wakes,
-    file_lock, find_group, format_delivery, group_transaction, is_pending_outbox,
-    load_verified_frozen_command, make_command_wake_outbox, normalize_target_ref,
-    normalize_worktree_path, now_iso, publish_immutable_json, read_private_json,
-    rebind_lead_outbox, refresh_threshold, require_active_dispatcher,
-    require_active_group,
+    VALID_TRANSPORT_MODES, authorize_command, autonomous_group_paths,
+    autonomous_project_key, command_file_path, enqueue_refresh_outbox,
+    ensure_queued_command_wakes, file_lock, find_group, format_delivery,
+    group_transaction, is_pending_outbox, load_verified_frozen_command,
+    make_command_wake_outbox, normalize_target_ref, normalize_worktree_path,
+    now_iso, publish_immutable_json, read_private_json, rebind_lead_outbox,
+    refresh_threshold, require_active_dispatcher, require_active_group,
 )
 
 __all__ = [
@@ -372,6 +372,18 @@ def complete(repo, *, group_id, command_id, dispatcher_thread, epoch,
         require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
         cmd = (group.get("commands") or {}).get(command_id)
         require(cmd is not None, "unknown commandId")
+        if cmd.get("status") not in TERMINAL_COMMAND_STATUSES:
+            if status in ("completed", "dispatched"):
+                authorize_command(
+                    repo, group, group_id, command_id, allowed_ops=(cmd["op"],),
+                    dispatcher_thread=dispatcher_thread, epoch=epoch,
+                )
+            elif status in ("held", "reconcile_required"):
+                require(cmd.get("status") in RECOVERABLE_COMMAND_STATUSES and cmd.get("claimedEpoch") == epoch,
+                        "command must be claimed in current epoch before holding or reconciling")
+            elif status == "rejected":
+                require(cmd.get("status") == "queued" or cmd.get("claimedEpoch") == epoch,
+                        "re-claim command in current epoch before rejecting")
         idem, refresh_item = _finalize_command_completion(
             group, cmd, status=status, result_ref=result_ref, error=error,
         )

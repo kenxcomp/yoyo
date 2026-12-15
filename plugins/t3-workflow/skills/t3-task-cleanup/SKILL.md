@@ -15,7 +15,7 @@ Execute the **Task Wrap-Up Protocol (任务收尾协议)** once — as the **sol
 >   python3 -B "$PLUGIN_ROOT/scripts/t3-flow.py" group cleanup-receipt \
 >     --group "$GROUP_ID" --command "$COMMAND_ID" --thread "$TASK_THREAD_ID" --file "$RECEIPT_JSON"
 >   ```
->   Then send ONLY the returned minimal wake payload (`{kind: "cleanup.receipt", groupId, commandId}`) via `t3_thread_send(mode: "queue")` to the returned live `activeDispatcherThreadId` so the Dispatcher can verify the terminal cleanup run and call `t3_thread_organize(action: "settle")` once.
+>   Then forward the returned `wake` object directly to `t3_thread_send(threadId=wake.threadId, mode=wake.mode, clientRequestId=wake.clientRequestId, message=wake.message, freshContext=wake.freshContext)` so the live active Dispatcher can verify the terminal cleanup run and call `t3_thread_organize(action: "settle")` once.
 > - **Remote grouped tasks (`remote-legacy`)**: include the exact correlation marker `[t3-cleanup:<groupId>:<commandId>]` plus the complete Step 5 cleanliness, worktree/branch/simulator/DerivedData audit, and `df -h .` summary in the final message of the cleanup run so the Dispatcher can verify and record `group cleanup-receipt --from-dispatcher` before `settle`.
 > - **Legacy standalone coordinator tasks**: report the Step 5 receipt back via `t3_thread_send(..., mode: "queue")` to the coordinator.
 

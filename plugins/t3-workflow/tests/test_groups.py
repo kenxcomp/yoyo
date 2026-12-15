@@ -1538,6 +1538,92 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
         kv_new = dict(ln.split("=", 1) for ln in en_new.splitlines() if "=" in ln)
         self.assertEqual(kv_new["ACTIVE"], "1")
 
+    # ---- CR R7 Regressions: C3 (complete auth gate) & C9 (cleanup wake contract) ----
+    def test_cr_r7_complete_auth_gate_and_cleanup_wake_contract(self):
+        boot, _ = self._setup_group(target="main", lead="W1", dispatcher="D1")
+        gid, scope = boot["groupId"], boot["groupScopeId"]
+        en_out = run_cmd([
+            "bash", str(AUTO_STATE), "enable", "--group", gid, "--target-ref", "refs/heads/main",
+            "--coordinator", scope, "--target-branch", "main",
+        ], self.repo, env=self.env).stdout
+        sid = [ln.split("=", 1)[1] for ln in en_out.splitlines() if ln.startswith("SESSION_ID=")][0]
+
+        # Submit autonomous command: unclaimed complete/dispatched MUST fail with zero state/counter mutation!
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-r7-auto", "op": "task.steer", "authSource": "autonomous-policy",
+            "evidenceRef": "auto:AD-701", "taskId": "t-r7", "summary": "steer",
+            "autonomousSessionId": sid, "decisionAuditId": "AD-701",
+        })
+        for bad_st in ("completed", "dispatched", "held"):
+            with self.assertRaises(ValueError):
+                group_commands.complete(self.repo, group_id=gid, command_id="cmd-r7-auto",
+                                        dispatcher_thread="D1", epoch=1, status=bad_st)
+        bd0 = groups.board(self.repo, group_id=gid)["group"]
+        self.assertEqual(bd0["completedOpsSinceRefresh"], 0)
+        self.assertEqual(bd0["pendingCommands"][0]["status"], "queued")
+
+        # Claimed WITHOUT permit -> complete/dispatched MUST still fail with zero counter increment!
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-r7-auto")
+        for bad_st in ("completed", "dispatched"):
+            with self.assertRaisesRegex(ValueError, "permit"):
+                group_commands.complete(self.repo, group_id=gid, command_id="cmd-r7-auto",
+                                        dispatcher_thread="D1", epoch=1, status=bad_st)
+        self.assertEqual(groups.board(self.repo, group_id=gid)["group"]["completedOpsSinceRefresh"], 0)
+
+        # Commit permit, then rotate D1 -> D2: BEFORE D2 re-claims, complete/dispatched MUST fail!
+        self.assertTrue(group_commands.permit(
+            self.repo, group_id=gid, command_id="cmd-r7-auto", dispatcher_thread="D1", epoch=1, session_id=sid
+        )["permitted"])
+        groups.bind_dispatcher(self.repo, group_id=gid, dispatcher_thread="D2",
+                               rotate=True, old_dispatcher_dead_evidence="D1 crashed")
+        for bad_st in ("completed", "dispatched"):
+            with self.assertRaises(ValueError):
+                group_commands.complete(self.repo, group_id=gid, command_id="cmd-r7-auto",
+                                        dispatcher_thread="D2", epoch=2, status=bad_st)
+        self.assertEqual(groups.board(self.repo, group_id=gid)["group"]["completedOpsSinceRefresh"], 0)
+
+        # After D2 re-claims -> dispatched & completed succeed, count ONCE, and terminal replay stays idempotent!
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D2", epoch=2, command_id="cmd-r7-auto")
+        group_commands.complete(self.repo, group_id=gid, command_id="cmd-r7-auto",
+                                dispatcher_thread="D2", epoch=2, status="dispatched")
+        c_ok = group_commands.complete(self.repo, group_id=gid, command_id="cmd-r7-auto",
+                                       dispatcher_thread="D2", epoch=2, status="completed")
+        self.assertFalse(c_ok["idempotent"])
+        self.assertEqual(c_ok["completedOpsSinceRefresh"], 1)
+        c_rep = group_commands.complete(self.repo, group_id=gid, command_id="cmd-r7-auto",
+                                        dispatcher_thread="D2", epoch=2, status="completed")
+        self.assertTrue(c_rep["idempotent"])
+        self.assertEqual(c_rep["completedOpsSinceRefresh"], 1)
+
+        # C9: Cleanup receipt wake object fields match t3-task-cleanup/SKILL.md contract (threadId/mode/clientRequestId/message/freshContext)
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-r7-clean", "op": "task.settle", "authSource": "user-confirmed",
+            "evidenceRef": "u", "taskId": "t-r7-cl", "workerThreadId": "w-r7",
+        }, payload={"worktreePath": "/tmp/wt-r7"})
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D2", epoch=2, command_id="cmd-r7-clean")
+        group_commands.freeze_cleanup_intent(
+            self.repo, group_id=gid, command_id="cmd-r7-clean", task_id="t-r7-cl",
+            worker_thread="w-r7", expected_worktree="/tmp/wt-r7", dispatcher_thread="D2", epoch=2,
+        )
+        rcpt = group_commands.write_cleanup_receipt(
+            self.repo, group_id=gid, command_id="cmd-r7-clean", worker_thread="w-r7",
+            receipt_data={"worktreePath": "/tmp/wt-r7", "gitStatusClean": True,
+                          "removedWorktrees": [], "deletedBranches": [], "diskFreeSummary": "ok"},
+        )
+        w = rcpt["wake"]
+        self.assertEqual(w["threadId"], "D2")
+        self.assertEqual(w["mode"], "queue")
+        self.assertIsInstance(w["clientRequestId"], str)
+        self.assertIsInstance(w["message"], str)
+        self.assertIsInstance(w["freshContext"], bool)
+        self.assertNotIn("activeDispatcherThreadId", w)
+        skill_txt = (ROOT / "skills/t3-task-cleanup/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("threadId=wake.threadId", skill_txt)
+        self.assertIn("message=wake.message", skill_txt)
+        self.assertNotIn("activeDispatcherThreadId", skill_txt)
+
 
 if __name__ == "__main__":
     unittest.main()
