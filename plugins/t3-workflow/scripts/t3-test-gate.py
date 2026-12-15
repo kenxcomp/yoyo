@@ -289,6 +289,9 @@ def cmd_run(args):
             final_check=bool(args.final_check),
         )
         if settled.get("planningBaseline"):
+            if tier in ("focused", "task-full", "repo-wide"):
+                _emit_quality(ctx, event_id=_safe_event_id("baseline", result["head"], tier, run_id),
+                              outcome="failed" if exec_rc else "ran", scope=tier, duration_ms=duration_ms)
             sys.stderr.write(
                 f"\n[T3_TEST_GATE_PLANNING_BASELINE] HEAD {result['head'][:12]} "
                 f"(exit={exec_rc}, duration={duration_ms}ms). Diagnostic only, no final verification recorded.\n"

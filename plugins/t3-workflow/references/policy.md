@@ -25,7 +25,8 @@ For a new bound TDD launch the coordinator normally includes top-level
 when the change is reversible, its impact understood and no strict requirement
 applies. This explicit request is independent of shadow recommendations.
 `full-design` and `full-tdd` still require Deep but alone need no extra review.
-Other Deep or Critical reasons preclude routine. Omit the flag on missing
+An explicit `user-required-review` signal or any other Deep or Critical reason
+precludes routine. Omit the flag on missing
 evidence, strict requests or significant unresolved choices. The original
 review path then applies. A routine Trellis task needs three complete,
 independent designs and a locked judge decision to close without Phase 3.

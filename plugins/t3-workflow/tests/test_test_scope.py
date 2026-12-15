@@ -68,17 +68,21 @@ class ScopeTests(unittest.TestCase):
             git("add", ".")
             git("commit", "-qm", "base")
             git("mv", "Card/old", "Capture")
+            (root / "Store").write_text("staged")
+            git("add", "Store")
+            (root / "Store").unlink()
             (root / "CardExtra").write_text("untracked")
             from policy.test_scope import changed_files
             files = changed_files(work, "HEAD")
-            self.assertEqual(files, {"Card/old", "Capture", "CardExtra"})
+            self.assertEqual(files, {"Card/old", "Capture", "CardExtra", "Store"})
+            self.modules["store"]["paths"] = ["Store"]
             self.modules["card"]["paths"] = ["Card"]
             self.modules["capture"]["paths"] = ["Capture"]
             with self.assertRaisesRegex(ValueError, "unmapped changed"):
                 select(self.scope, "focused", files=files)
             self.modules["calendar"]["paths"] = ["CardExtra"]
             result = select(self.scope, "focused", files=files)
-            self.assertEqual(result["affected"], ["calendar", "capture", "card", "editor"])
+            self.assertEqual(result["affected"], ["calendar", "capture", "card", "editor", "store"])
 
     def test_cycles_and_shared_cases_do_not_duplicate_runs(self):
         self.modules["card"]["dependsOn"].append("editor")

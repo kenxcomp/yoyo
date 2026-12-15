@@ -43,6 +43,8 @@ def configure(launch, prefs, *, retry=None):
         require(actual == "deep" and meta["workflowTier"] == "tdd",
                 "routine review requires a full TDD task")
         floor, reasons = assess(risk)
+        require("user-required-review" not in risk["signals"],
+                "explicit review requirements preclude routine review")
         require(floor != "critical" and not (
             floor == "deep" and set(reasons) - {"full-design", "full-tdd"}
         ), "routine review cannot weaken high-risk safeguards")

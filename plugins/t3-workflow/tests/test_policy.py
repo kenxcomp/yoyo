@@ -62,6 +62,8 @@ class Policy(unittest.TestCase):
             self.assertTrue(route["routine"])
             self.assertFalse(route.get("highRisk"))
             for risk in (None, dict(LOW, impact="high"), dict(LOW, uncertainty="high"),
+                         dict(LOW, signals=["full-design", "user-required-review"]),
+                         dict(LOW, signals=["user-required-review"]),
                          dict(LOW, signals=["full-design", "concurrency"]),
                          dict(LOW, signals=["data-loss"]), dict(LOW, recoverability="low"),
                          dict(LOW, signals=["persistent-state", "cross-device"])):

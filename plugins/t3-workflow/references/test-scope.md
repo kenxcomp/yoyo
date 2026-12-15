@@ -57,7 +57,8 @@ python3 -B "$scope" release --input "$INVENTORY"
 For projects with path ownership, include e.g. `"paths":["src/Card","tests/Card"]`
 on a module. Supply `--base "$BEFORE_SHA"` for a patch or the task's reviewed
 base for cumulative scope. The helper maps both sides of moves and includes
-unstaged and non-ignored untracked files. Use exact repo-relative paths, including
+staged, unstaged and non-ignored untracked files. Staged changes still count
+even if an unstaged edit reverses them. Use exact repo-relative paths, including
 all impacted owners of shared paths. Unmapped files stop automatic selection.
 Add semantic impact with `--changed`. Without a reliable map assess the full
 diff manually and supply the affected modules explicitly.
@@ -115,7 +116,8 @@ On large replacements, migrations or uncertain previous behavior, verify only th
 relevant old behavior on a working pre-change version. Prefer existing trusted
 evidence. For a necessary authorized broad planning diagnostic use the existing
 `grant-override --allow-planning-baseline --reason ...` in planning, before
-replacing the implementation. Record old failures and owners separately. Never
+replacing the implementation. When local metrics are enabled, each actual test
+run records its scope, outcome and duration. Record old failures and owners separately. Never
 promote a planning diagnostic to a final receipt.
 
 Stage 2 defaults to focused verification. Reserve `unlock-final --purpose stage2-final`

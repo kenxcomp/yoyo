@@ -26,7 +26,9 @@ def changed_files(root, base):
     git(top, "merge-base", "--is-ancestor", before, "HEAD")
     tracked = git(top, "diff", "--name-only", "--no-renames", "-z", before, "--")
     extra = git(top, "ls-files", "--others", "--exclude-standard", "-z")
-    return set((tracked + extra).split("\0")) - {""}
+    # An unstaged reversal can hide an edit that would still be committed.
+    staged = git(top, "diff", "--cached", "--name-only", "--no-renames", "-z", before, "--")
+    return set((tracked + staged + extra).split("\0")) - {""}
 
 
 def select(inventory, mode, changed=(), failed=(), *, files=()):

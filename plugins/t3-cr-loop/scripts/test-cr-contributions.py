@@ -107,6 +107,16 @@ class ReviewCapture(unittest.TestCase):
         self.reject("mark-converged", "--base", "main")
         self.reject("verify-final-gate", "--base", "main")
 
+    def test_routine_escalation_survives_original_stage_environment(self):
+        self.env["CR_LOOP_TIER"] = "standard"
+        self.cr("init", "--tier", "standard", "--routine")
+        self.cr("init", "--tier", "high-risk")
+        status = self.cr("init")
+        self.assertEqual(status["CR_LOOP_TIER"], "high-risk")
+        self.assertEqual(status["RISK_PROMPT_ROUND"], "4")
+        self.assertEqual(status["ROUTINE_REVIEW"], "0")
+        self.reject("init", "--tier", "standard")
+
     def test_routine_partial_cannot_close(self):
         self.cr("init", "--tier", "ui-light", "--routine")
         self.prepare()

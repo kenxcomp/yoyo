@@ -592,6 +592,26 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         self.assertEqual(self.tg("run", "--command", "echo suite-red").returncode, 0)
         self.assertEqual(len(json.loads(self.tg("status").stdout)["verifiedFullRuns"]), 2)
 
+    def test_planning_runs_are_observed_separately_from_verification(self):
+        p = run_cmd(["bash", str(WF_STATE), "patch", "--json", '{"stage":"stage1-planning"}'],
+                    self.host_wt, env=self.env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        grant = ("grant-override", "--allow-planning-baseline", "--runs", "3", "--reason", "old behavior")
+        self.assertEqual(self.tg(*grant).returncode, 0)
+        for command, code in [("echo suite-red", 0), ("echo suite-red", 0), ("false # task-full", 1)]:
+            run = self.tg("run", "--command", command)
+            self.assertEqual(run.returncode, code, run.stderr)
+        status = json.loads(self.tg("status").stdout)
+        self.assertEqual(status["verifiedFullRuns"], [])
+        self.assertIsNone(status["pendingFailureDiagnosis"])
+        events = [json.loads(p.read_text())["data"] for p in
+                  (self.home / ".t3-workflow-observations").rglob("*.json")]
+        runs = [e for e in events if e["kind"] == "test" and e["outcome"] in ("ran", "failed")]
+        self.assertCountEqual([e["outcome"] for e in runs], ["ran", "ran", "failed"])
+        for event in runs:
+            self.assertEqual((event["stage"], event["scope"]), (1, "task-full"))
+            self.assertGreaterEqual(event["duration_ms"], 0)
+
     def test_planning_failure_keeps_exit_status_and_does_not_trigger_final_diagnosis(self):
         p = run_cmd(["bash", str(WF_STATE), "patch", "--json", '{"stage":"stage1-planning"}'],
                     self.host_wt, env=self.env)

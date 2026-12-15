@@ -356,7 +356,10 @@ resolve_knobs() {
     st_tier=$(sget cr_loop_tier)
   fi
   tier_explicit=0
-  if [ -n "${CR_LOOP_TIER:-}" ]; then
+  # A stale Stage 3 environment must not undo a recorded risk escalation.
+  if [ "$st_tier" = high-risk ] && [ "$(sget routine_escalated)" = 1 ]; then
+    CR_TIER=high-risk; tier_explicit=1
+  elif [ -n "${CR_LOOP_TIER:-}" ]; then
     CR_TIER="$CR_LOOP_TIER"; tier_explicit=1
   elif [ -n "$st_tier" ]; then
     CR_TIER="$st_tier"; tier_explicit=1
@@ -1681,6 +1684,9 @@ cmd_init() {
     fi
   fi
   ensure_state
+  if [ -n "$tier_set" ] && [ "$tier_set" != high-risk ] && [ "$(sget routine_escalated)" = 1 ]; then
+    die "init: cannot downgrade an escalated review"
+  fi
   if [ "$sb_text_set" -eq 1 ] && [ "$sb_file_set" -eq 1 ]; then
     die "init: pass either --scope-brief or --scope-brief-file, not both"
   fi
@@ -1695,7 +1701,11 @@ cmd_init() {
     set --
     if [ -n "$ign_set" ]; then set -- "$@" "ignore_project_config=$ign_set"; fi
     if [ -n "$tier_set" ]; then set -- "$@" "cr_loop_tier=$tier_set"; fi
-    if [ "$routine" = 1 ] || [ "$tier_set" = high-risk ]; then set -- "$@" "routine_review=$routine"; fi
+    if [ "$tier_set" = high-risk ] && [ "$(sget routine_review)" = 1 ]; then
+      set -- "$@" "routine_review=0" "routine_escalated=1"
+    elif [ "$routine" = 1 ]; then
+      set -- "$@" "routine_review=1"
+    fi
     build_state_file "$stmp" "$@"
     mv "$stmp" "$STATE" || { rm -f "$stmp"; die "init: failed saving branch settings"; }
   fi
