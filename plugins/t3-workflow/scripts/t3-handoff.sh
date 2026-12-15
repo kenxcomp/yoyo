@@ -219,6 +219,7 @@ esac
 
 PROJECT_ARG=""
 TARGET_BRANCH_ARG=""
+TARGET_BRANCH_EXPLICIT=0
 TARGET_REF_CANON=""
 TARGET_STREAM_ARG=""
 STREAM_MARKER=""
@@ -250,7 +251,7 @@ OPTIONS_RAW=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --project)        [ $# -ge 2 ] || die "--project requires a value"; PROJECT_ARG="$2"; shift 2 ;;
-    --target-branch)  [ $# -ge 2 ] || die "--target-branch requires a value"; TARGET_BRANCH_ARG="$2"; shift 2 ;;
+    --target-branch)  [ $# -ge 2 ] || die "--target-branch requires a value"; TARGET_BRANCH_ARG="$2"; TARGET_BRANCH_EXPLICIT=1; shift 2 ;;
     --stream)         [ $# -ge 2 ] || die "--stream requires a value"; TARGET_STREAM_ARG="$2"; shift 2 ;;
     --thread-id)      [ $# -ge 2 ] || die "--thread-id requires a value"; THREAD_ID_ARG="$2"; shift 2 ;;
     --new-thread)     NEW_THREAD_ARG=1; shift ;;
@@ -284,11 +285,11 @@ case "$UI_SIGN_OFF_ARG" in
   *) die "invalid --ui-sign-off '$UI_SIGN_OFF_ARG' (must be completed|pending|none)" ;;
 esac
 
-if [ -n "$TARGET_BRANCH_ARG" ] || [ -n "$TARGET_STREAM_ARG" ]; then
+if [ "$TARGET_BRANCH_EXPLICIT" -eq 1 ] || [ -n "$TARGET_STREAM_ARG" ]; then
   _raw_branch="$TARGET_BRANCH_ARG"
   _raw_stream="$TARGET_STREAM_ARG"
   _canon_args=(group canonicalize)
-  [ -n "$_raw_branch" ] && _canon_args+=(--target "$_raw_branch")
+  [ "$TARGET_BRANCH_EXPLICIT" -eq 1 ] && _canon_args+=(--target "$_raw_branch")
   [ -n "$_raw_stream" ] && _canon_args+=(--stream "$_raw_stream")
   _canon_err=$(mktemp "${TMPDIR:-/tmp}/t3-handoff-canon-err.XXXXXX") || die "cannot create temp file"
   if ! _canon_json=$(python3 -B "$PLUGIN_ROOT/scripts/t3-flow.py" "${_canon_args[@]}" 2>"$_canon_err"); then
@@ -308,9 +309,14 @@ if [ -n "$TARGET_BRANCH_ARG" ] || [ -n "$TARGET_STREAM_ARG" ]; then
   TARGET_STREAM_ARG=$(printf '%s\n' "$_canon_kv" | sed -n 's/^TARGET_STREAM_ARG=//p' | head -n 1)
   STREAM_MARKER=$(printf '%s\n' "$_canon_kv" | sed -n 's/^STREAM_MARKER=//p' | head -n 1)
   if [ -n "$TARGET_REF_CANON" ]; then
-    case "$_raw_branch" in
-      *refs/*) TARGET_BRANCH_ARG="$TARGET_REF_CANON" ;;
-      *)       TARGET_BRANCH_ARG="${TARGET_REF_CANON#refs/heads/}" ;;
+    _trimmed_branch=$(perl -MEncode -e '
+      my $s = Encode::decode("UTF-8", $ARGV[0] // "");
+      $s =~ s/\A\s+|\s+\z//gu;
+      print Encode::encode("UTF-8", $s);
+    ' -- "$_raw_branch")
+    case "$_trimmed_branch" in
+      refs/*) TARGET_BRANCH_ARG="$TARGET_REF_CANON" ;;
+      *)      TARGET_BRANCH_ARG="${TARGET_REF_CANON#refs/heads/}" ;;
     esac
   fi
 fi
@@ -484,15 +490,19 @@ case "$CMD" in
         else
           _eff_title="[Handoff] 外部设计交接"
         fi
-      elif [ -n "$STREAM_MARKER" ]; then
+      else
         _eff_title=$(perl -MEncode -e '
           use strict; use warnings;
-          my ($t, $mk) = map { Encode::decode("UTF-8", $_ // "") } @ARGV;
+          my ($t, $mk, $tb) = map { Encode::decode("UTF-8", $_ // "") } @ARGV;
           $t =~ s/(?:\s*\[stream:[^\]]+\])+\s*\z//g;
           $t =~ s/\s+\z//;
-          $t = length($t) ? "$t $mk" : $mk;
+          if (length($mk)) {
+            $t = length($t) ? "$t $mk" : $mk;
+          } elsif (!length($t)) {
+            $t = length($tb) ? "[Handoff] $tb" : "[Handoff] 外部设计交接";
+          }
           print Encode::encode("UTF-8", $t);
-        ' -- "$_eff_title" "$STREAM_MARKER")
+        ' -- "$_eff_title" "$STREAM_MARKER" "$TARGET_BRANCH_ARG")
       fi
       CMD_ARR+=("--title" "$_eff_title")
       append_start_model_args

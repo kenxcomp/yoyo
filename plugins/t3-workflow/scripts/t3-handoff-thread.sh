@@ -197,7 +197,7 @@ analyze_coordinators() {
     fi
     printf '{"groups":[],"count":0}\n' > "$_grp_json"
   fi
-  perl -MJSON::PP -MEncode -e '
+  perl -MJSON::PP -MEncode -MDigest::SHA=sha256_hex -e '
     use strict; use warnings;
     my ($jf, $tb_raw, $gf, $common, $stream_raw) = @ARGV;
     my $tb = Encode::decode("UTF-8", $tb_raw // "");
@@ -297,10 +297,12 @@ analyze_coordinators() {
         };
       }
     };
-    # Parse ONLY the single suffix-anchored canonical marker `[stream:<norm_ref>#<stream>]` at title end (C4).
+    # Parse ONLY the single suffix-anchored canonical marker `[stream:<refDigest12>#<stream>]` at title end (C4).
+    # Using sha256(targetRef)[:12] guarantees marker parsing is immune to `#`, `]`, or non-ASCII chars in valid Git branch names.
+    my $norm_ref_dig12 = length($norm_ref) ? substr(sha256_hex(Encode::encode("UTF-8", $norm_ref)), 0, 12) : "";
     my $trailing_stream_slot = sub {
       my ($title) = @_;
-      return () unless defined $title && $title =~ /\s*\[stream:([^\]#]+)#([^\]]+)\]\s*\z/;
+      return () unless defined $title && $title =~ /\s*\[stream:([0-9a-f]{12})#([A-Za-z0-9][A-Za-z0-9._-]{0,63})\]\s*\z/;
       return ($1, lc($2));
     };
     my $has_trailing_stream_marker = sub {
@@ -321,8 +323,8 @@ analyze_coordinators() {
         if (length($stream)) {
           for my $t (@active_coords) {
             next if exists $lead_group{$t->{threadId} // ""};
-            my ($mref, $mst_lc) = $trailing_stream_slot->($t->{title} // "");
-            next unless defined($mref) && $mref eq $norm_ref && $mst_lc eq $want_st_lc;
+            my ($mdig12, $mst_lc) = $trailing_stream_slot->($t->{title} // "");
+            next unless defined($mdig12) && $mdig12 eq $norm_ref_dig12 && $mst_lc eq $want_st_lc;
             push @matches, $t;
           }
         } else {

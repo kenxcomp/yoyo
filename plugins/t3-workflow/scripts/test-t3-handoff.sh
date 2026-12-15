@@ -447,13 +447,16 @@ dry_keys=$(printf '%s\n' "$ms_161" | sed -n '/^COMMAND=/q; s/=.*//p' | tr '\n' '
 live_keys=$(printf '%s\n' "$ms_live" | sed -n 's/=.*//p' | tr '\n' ',')
 expect "dry-run and live dispatch emit identical metadata key sets" "$dry_keys" "$live_keys"
 
-# C4/C3: Pending unbound thread uses suffix-anchored exact marker `[stream:refs/heads/main#v1.6.2]`
+# C4/C3: Pending unbound thread uses suffix-anchored hex marker `[stream:<refDigest12>#<stream>]`
+MAIN_M160=$(python3 -B "$HERE/t3-flow.py" group canonicalize --target main --stream v1.6.0 | python3 -c 'import json,sys; print(json.load(sys.stdin)["marker"])')
+MAIN_M162=$(python3 -B "$HERE/t3-flow.py" group canonicalize --target main --stream v1.6.2 | python3 -c 'import json,sys; print(json.load(sys.stdin)["marker"])')
+MAIN_M163=$(python3 -B "$HERE/t3-flow.py" group canonicalize --target main --stream v1.6.3 | python3 -c 'import json,sys; print(json.load(sys.stdin)["marker"])')
 cat > "$MOCK_THREADS" <<EOF
 [
   {"threadId":"lead-main-160","title":"Main 协调器 v1.6.0","link":"[1.6.0 Main](t3://lead-main-160)","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"},
   {"threadId":"lead-main-161","title":"Main 协调器 v1.6.1","link":"[1.6.1 Main](t3://lead-main-161)","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"},
-  {"threadId":"pending-main-160-prose","title":"main v1.6.0 (backport from [stream:refs/heads/main#v1.6.2]) [stream:refs/heads/main#v1.6.0]","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"},
-  {"threadId":"pending-main-162","title":"[Handoff] main [stream:refs/heads/main#v1.6.2]","link":"[Pending 1.6.2](t3://pending-162)","status":"running","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"}
+  {"threadId":"pending-main-160-prose","title":"main v1.6.0 (backport from $MAIN_M162) $MAIN_M160","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"},
+  {"threadId":"pending-main-162","title":"[Handoff] main $MAIN_M162","link":"[Pending 1.6.2](t3://pending-162)","status":"running","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"}
 ]
 EOF
 ms_def_pending=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --dry-run)
@@ -465,9 +468,28 @@ expect "repeated handoff for unbound stream v1.6.2 matches trailing marker only 
 ms_162_fullref=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "refs/heads/main" --stream "v1.6.2" --dry-run)
 expect "retrying with refs/heads/main still matches the same unbound pending window" "send:pending-main-162:v1.6.2" \
   "$(printf '%s\n' "$ms_162_fullref" | kv MODE):$(printf '%s\n' "$ms_162_fullref" | kv THREAD_ID):$(printf '%s\n' "$ms_162_fullref" | kv TARGET_STREAM)"
-ms_163=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "v1.6.3" --title "Copied [stream:refs/heads/main#v1.6.0]" --dry-run)
+ms_163=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "v1.6.3" --title "Copied $MAIN_M160" --dry-run)
+M163_HEX=$(printf '%s' "$MAIN_M163" | sed 's/^\[stream://; s/#.*//')
 expect "copied sibling marker in --title is stripped and replaced by single trailing target marker" "start:v1.6.3:1:0" \
-  "$(printf '%s\n' "$ms_163" | kv MODE):$(printf '%s\n' "$ms_163" | kv TARGET_STREAM):$(printf '%s\n' "$ms_163" | grep -c 'stream:refs/heads/main\\*#v1\.6\.3'):$(printf '%s\n' "$ms_163" | grep -c 'stream:refs/heads/main\\*#v1\.6\.0')"
+  "$(printf '%s\n' "$ms_163" | kv MODE):$(printf '%s\n' "$ms_163" | kv TARGET_STREAM):$(printf '%s\n' "$ms_163" | grep -c "stream:${M163_HEX}\\\\*#v1\\.6\\.3"):$(printf '%s\n' "$ms_163" | grep -c "stream:${M163_HEX}\\\\*#v1\\.6\\.0")"
+
+# Default-slot start with copied named marker strips the marker so it never steals named-stream handoffs
+ms_def_copied=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --title "Copied $MAIN_M162" --dry-run)
+expect "default-slot start strips copied trailing stream marker from --title" "start:0" \
+  "$(printf '%s\n' "$ms_def_copied" | kv MODE):$(printf '%s\n' "$ms_def_copied" | grep -c "stream:${M163_HEX}")"
+
+# Branches with `#` and `]` generate parse-safe hex markers that round-trip cleanly on retry!
+for special_br in "release/1.6#rc" "release/1.6]rc"; do
+  SP_MK=$(python3 -B "$HERE/t3-flow.py" group canonicalize --target "$special_br" --stream "v1.6.1" | python3 -c 'import json,sys; print(json.load(sys.stdin)["marker"])')
+  cat > "$MOCK_THREADS" <<EOF
+[
+  {"threadId":"pending-special","title":"[Handoff] $special_br $SP_MK","status":"running","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"}
+]
+EOF
+  sp_res=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "$special_br" --stream "v1.6.1" --dry-run)
+  expect "special-char branch ($special_br) marker round-trips cleanly via MODE=send" "send:pending-special:v1.6.1" \
+    "$(printf '%s\n' "$sp_res" | kv MODE):$(printf '%s\n' "$sp_res" | kv THREAD_ID):$(printf '%s\n' "$sp_res" | kv TARGET_STREAM)"
+done
 
 # --stream without --target-branch fails closed (no stream-only marker drift!)
 bash "$HANDOFF" dispatch --project "$REPO" --stream "v1.6.3" --dry-run >/dev/null 2>&1
@@ -476,14 +498,24 @@ expect "--stream without --target-branch fails closed" "2" "$?"
 # Ambiguous pending unbound windows with same canonical marker fail closed
 cat > "$MOCK_THREADS" <<EOF
 [
-  {"threadId":"pending-162-a","title":"[Handoff] main [stream:refs/heads/main#v1.6.2]","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"},
-  {"threadId":"pending-162-b","title":"Custom [stream:refs/heads/main#v1.6.2]","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"}
+  {"threadId":"pending-162-a","title":"[Handoff] main $MAIN_M162","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"},
+  {"threadId":"pending-162-b","title":"Custom $MAIN_M162","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"}
 ]
 EOF
 bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "v1.6.2" --dry-run >/dev/null 2>&1
 expect "multiple pending unbound windows with same canonical marker fail closed" "2" "$?"
 
-# C7: Canonicalization delegates to group_store (whitespace branch, invalid refs/tags, invalid stream, Unicode trim)
+# C7: Canonicalization delegates to group_store (whitespace-only target rejected, teams/refs/main stays short branch)
+bash "$HANDOFF" dispatch --project "$REPO" --target-branch "   " --dry-run >/dev/null 2>&1
+expect "whitespace-only --target-branch fails closed before start" "2" "$?"
+cat > "$MOCK_THREADS" <<EOF
+[
+  {"threadId":"pending-teams-refs","title":"[Handoff] teams/refs/main","status":"idle","settled":false,"relationshipToParent":null,"worktreePath":"$REPO"}
+]
+EOF
+ms_teams=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "teams/refs/main" --dry-run)
+expect "short branch containing refs/ mid-name preserves short display and matches pending window" "send:pending-teams-refs:teams/refs/main" \
+  "$(printf '%s\n' "$ms_teams" | kv MODE):$(printf '%s\n' "$ms_teams" | kv THREAD_ID):$(printf '%s\n' "$ms_teams" | kv TARGET_BRANCH)"
 err_slash=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --stream "v1.6/RC" --dry-run 2>&1)
 expect "invalid --stream with slash rejected with original value in error" "2:1" \
   "$?:$(printf '%s' "$err_slash" | grep -c "v1.6/RC")"

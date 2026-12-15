@@ -20,14 +20,10 @@ recheck freshness and patch implementationAuthorized=true plus plan refs. Verify
 Return stage.completed. STOP before implementation."""
 
 
-def _pr_prefix_note(pr_prefix, *, group_id=None):
+def _pr_prefix_note(pr_prefix):
     if not pr_prefix:
         return ""
-    live_hint = (
-        f" (re-check live group prPrefix via group board --group {group_id} before PR creation per references/delivery.md)"
-        if group_id else ""
-    )
-    return f'PR title prefix required: {pr_prefix} (format PR title as "{pr_prefix} <title>"){live_hint}.'
+    return f'PR title prefix required: {pr_prefix} (format PR title as "{pr_prefix} <title>").'
 
 
 def message(command, launch=None, resolution=None, *, group_id=None, pr_prefix=""):
@@ -36,7 +32,7 @@ def message(command, launch=None, resolution=None, *, group_id=None, pr_prefix="
                 'python3 -B ../../scripts/t3-flow.py context --request <request> --thread <your-id> '
                 "using the absolute script path in your task worktree. Stop on error. Follow its instructions.")
     if launch is not None:
-        pr_note = _pr_prefix_note(pr_prefix, group_id=group_id)
+        pr_note = _pr_prefix_note(pr_prefix)
         if "standard" in launch:
             instruction = ("Standard only. Initialize stage2-implementing. Follow references/standard.md "
                            "through independent review and checkpoint before delivery. No stage switch.")
@@ -99,5 +95,5 @@ def context_card(command, projection, *, critical=False, recovery=False, routine
     if recovery:
         text += "\nRequire a passed recovery test in verifiedTests as recovery:<test and evidence>."
     if pr_prefix and stage == 3:
-        text += "\n" + _pr_prefix_note(pr_prefix, group_id=group_id)
+        text += "\n" + _pr_prefix_note(pr_prefix)
     return "\n".join([encode(projection), f'CR_LOOP_TIER={command["tier"]}', text, receipt(command, group_id=group_id)])

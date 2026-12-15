@@ -117,15 +117,17 @@ def group_slot_key(target_ref, stream=None):
 def slot_marker(target_ref, stream=None):
     norm = normalize_target_ref(target_ref)
     norm_stream = normalize_stream(stream)
-    return f"[stream:{norm}#{norm_stream}]" if norm_stream else ""
+    return f"[stream:{ref_digest(norm)[:12]}#{norm_stream}]" if norm_stream else ""
 
 
 def canonicalize_slot(*, target_ref=None, stream=None):
     """Single source of truth for (targetRef, stream, marker) canonicalization across Python & shell callers."""
     norm_stream = normalize_stream(stream)
-    if norm_stream:
-        require(isinstance(target_ref, str) and target_ref.strip(), "--stream requires --target")
-    norm_ref = normalize_target_ref(target_ref) if (isinstance(target_ref, str) and target_ref.strip()) else ""
+    if target_ref is not None:
+        norm_ref = normalize_target_ref(target_ref)
+    else:
+        require(not norm_stream, "--stream requires --target")
+        norm_ref = ""
     marker = slot_marker(norm_ref, norm_stream) if (norm_ref and norm_stream) else ""
     return {"targetRef": norm_ref, "stream": norm_stream, "marker": marker}
 
