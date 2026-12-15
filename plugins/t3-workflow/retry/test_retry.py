@@ -1351,6 +1351,7 @@ class RetryEngine(unittest.TestCase):
 
     def test_cycle2_round2_dir_to_file_mode_full_preimage_uncertain_pending_and_legacy_dispatch(self):
         from retry import snapshots as snap_mod
+        from retry import store as store_mod
 
         # 1) C11: Directory-to-file replacement AND group-exec-only (0o650, Git 100644) file both adopt cleanly.
         (self.repo / "x").mkdir()
@@ -1399,19 +1400,22 @@ class RetryEngine(unittest.TestCase):
         (wt_c5 / "dup_race.py").write_text(dup_text.replace("x = 1", "x = 10", 1), encoding="utf-8")
         self.store.bind_candidate(sess_c5["id"], "c1", status="completed")
 
-        real_verify = snap_mod._verify_live_paths_unchanged
+        real_git_bytes = snap_mod._git_bytes
         for mode_label, pre_live_text in (
             ("direct", dup_text),
             ("three-way", dup_text.replace("return 0", "return 42")),
         ):
             (self.repo / "dup_race.py").write_text(pre_live_text, encoding="utf-8")
             ext_saved = pre_live_text.replace("x = 1", "x = 99", 1)
+            injected = [False]
 
-            def verify_then_editor_save(top, live_sha, target_paths, backup_ref):
-                real_verify(top, live_sha, target_paths, backup_ref)
-                (self.repo / "dup_race.py").write_text(ext_saved, encoding="utf-8")
+            def save_right_before_apply(cwd, *args, **kwargs):
+                if not injected[0] and "apply" in args and "--index" in args:
+                    injected[0] = True
+                    (self.repo / "dup_race.py").write_text(ext_saved, encoding="utf-8")
+                return real_git_bytes(cwd, *args, **kwargs)
 
-            with patch.object(snap_mod, "_verify_live_paths_unchanged", side_effect=verify_then_editor_save):
+            with patch.object(snap_mod, "_git_bytes", side_effect=save_right_before_apply):
                 with self.assertRaises(snap_mod.AdoptPreMutationError, msg=mode_label):
                     self.store.resolve_session(sess_c5["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=False)
             # Block 2 MUST stay `x = 1` (never shifted into block 2), editor edit on block 1 preserved, index clean.
@@ -1472,16 +1476,18 @@ class RetryEngine(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.resolve_session(sess_c7["id"], outcome="cancelled", cleanup=True)
         self.assertTrue(wt_c7.exists())
-        # Resume attempt that fails pre-mutation (e.g. lock busy or merge conflict on f1.txt) MUST keep pendingResolution intact!
-        with self.assertRaises(snap_mod.AdoptPreMutationError):
-            self.store.resolve_session(sess_c7["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        # Unconfirmed resume on 'uncertain' state MUST pause (RuntimeError) without calling adopt_worktree or clearing pendingResolution!
+        with patch.object(store_mod, "adopt_worktree", side_effect=AssertionError("must not auto-apply on uncertain")):
+            with self.assertRaises(RuntimeError):
+                self.store.resolve_session(sess_c7["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
         st_unc2 = next(s for s in self.store.load()["sessions"] if s["id"] == sess_c7["id"])
         self.assertIn("pendingResolution", st_unc2)
         self.assertEqual(st_unc2["pendingResolution"]["backupId"], st_unc["pendingResolution"]["backupId"])
         self.assertTrue(snap_mod.commit_exists(self.repo, orig_backup_ref))
-        # Restoring f1.txt to adopted content returns state to 'landed' and resume finalizes cleanly!
+        # Restoring f1.txt to adopted content returns state to 'landed' and resume finalizes cleanly WITHOUT calling adopt_worktree!
         (self.repo / "f1.txt").write_text("one-cand\n", encoding="utf-8")
-        fin_c7 = self.store.resolve_session(sess_c7["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        with patch.object(store_mod, "adopt_worktree", side_effect=AssertionError("landed resume must fast-path")):
+            fin_c7 = self.store.resolve_session(sess_c7["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
         self.assertEqual(fin_c7["session"]["outcome"], "selected")
         self.assertEqual(fin_c7["session"]["preAdoptRef"], orig_backup_ref)
 
@@ -1503,6 +1509,271 @@ class RetryEngine(unittest.TestCase):
         self.assertIn("Edit f1 and f2", receipt["dispatchPrompt"])
         self.store.bind_candidate(sess_old["id"], "c1", status="cancelled")
         self.store.resolve_session(sess_old["id"], outcome="cancelled")
+
+    def test_cycle2_round3_step_back_matrix(self):
+        import shutil
+        import subprocess
+        from retry import snapshots as snap_mod
+        from retry import store as store_mod
+
+        def preadopt_refs():
+            return sorted(
+                r for r in _git(self.repo, "for-each-ref", "--format=%(refname)", f"{REF_PREFIX}preadopt-*").stdout.splitlines()
+                if r.strip()
+            )
+
+        # 1) C12 (P0): Mid-write failure (2nd target in read-only dir 0o555) rolls back 1st file cleanly on BOTH direct & 3-way paths!
+        (self.repo / "a_file.txt").write_text("a1\na2\na3\na4\na5\n", encoding="utf-8")
+        ro_dir = self.repo / "ro_dir"
+        ro_dir.mkdir()
+        (ro_dir / "b_file.txt").write_text("b1\n", encoding="utf-8")
+        _git(self.repo, "add", "a_file.txt", "ro_dir/b_file.txt")
+        _git(self.repo, "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "add a_file and ro_dir/b_file")
+
+        snap_p0 = self.store.create_snapshot(label="p0", source_point=dict(type="run", runId="r90"), prompt="Edit a and b")
+        sess_p0 = self.store.plan_session(
+            snapshot_id=snap_p0["id"], mode="worktree", role="HOST",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        wt_p0 = Path(sess_p0["candidates"][0]["worktreePath"])
+        (wt_p0 / "a_file.txt").write_text("A1-cand\na2\na3\na4\na5\n", encoding="utf-8")
+        (wt_p0 / "ro_dir" / "b_file.txt").write_text("b2-cand\n", encoding="utf-8")
+        self.store.bind_candidate(sess_p0["id"], "c1", status="completed")
+
+        for mode_label, live_a in (
+            ("direct", "a1\na2\na3\na4\na5\n"),
+            ("three-way", "a1\na2\na3\na4\nA5-live\n"),
+        ):
+            (self.repo / "a_file.txt").write_text(live_a, encoding="utf-8")
+            index_before = (self.repo / ".git" / "index").read_bytes()
+            refs_before = preadopt_refs()
+            ro_dir.chmod(0o555)
+            try:
+                with self.assertRaises(snap_mod.AdoptPreMutationError, msg=mode_label):
+                    self.store.resolve_session(sess_p0["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=False)
+            finally:
+                ro_dir.chmod(0o755)
+            self.assertEqual((self.repo / "a_file.txt").read_text(encoding="utf-8"), live_a, msg=mode_label)
+            self.assertEqual((ro_dir / "b_file.txt").read_text(encoding="utf-8"), "b1\n", msg=mode_label)
+            self.assertEqual((self.repo / ".git" / "index").read_bytes(), index_before, msg=mode_label)
+            self.assertEqual(preadopt_refs(), refs_before, msg=mode_label)
+            st_p0 = next(s for s in self.store.load()["sessions"] if s["id"] == sess_p0["id"])
+            self.assertNotIn("pendingResolution", st_p0, msg=mode_label)
+        (self.repo / "a_file.txt").write_text("a1\na2\na3\na4\na5\n", encoding="utf-8")
+        self.store.resolve_session(sess_p0["id"], outcome="cancelled", cleanup=True)
+
+        # 2) C11 (P1): Global core.autocrlf=true, repo core.filemode=false (100755 with 0o644 on disk), and macOS case-only rename!
+        (self.repo / "crlf_f.txt").write_bytes(b"k = 1\r\nv = 2\r\n")
+        (self.repo / "exec_fm.sh").write_text("echo v1\n", encoding="utf-8")
+        os.chmod(self.repo / "exec_fm.sh", 0o755)
+        (self.repo / "readme_case.md").write_text("lower\n", encoding="utf-8")
+        _git(self.repo, "add", "crlf_f.txt", "exec_fm.sh", "readme_case.md")
+        _git(self.repo, "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "add c11 matrix files")
+
+        gcfg = self.home / "c11.gitconfig"
+        gcfg.write_text("[core]\n\tautocrlf = true\n[apply]\n\tignoreWhitespace = change\n", encoding="utf-8")
+        _git(self.repo, "config", "core.filemode", "false")
+        os.chmod(self.repo / "exec_fm.sh", 0o644)
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(gcfg)}):
+            snap_m = self.store.create_snapshot(label="c11m", source_point=dict(type="run", runId="r91"), prompt="C11 matrix")
+            sess_m = self.store.plan_session(
+                snapshot_id=snap_m["id"], mode="worktree", role="HOST",
+                candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+            )
+            wt_m = Path(sess_m["candidates"][0]["worktreePath"])
+            (wt_m / "crlf_f.txt").write_bytes(b"k = 99\r\nv = 2\r\n")
+            (wt_m / "exec_fm.sh").write_text("echo v2\n", encoding="utf-8")
+            _git(wt_m, "mv", "readme_case.md", "README_CASE.md")
+            (wt_m / "README_CASE.md").write_text("UPPER\n", encoding="utf-8")
+            self.store.bind_candidate(sess_m["id"], "c1", status="completed")
+
+            idx_before = (self.repo / ".git" / "index").read_bytes()
+            res_m = self.store.resolve_session(sess_m["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+            self.assertTrue(res_m["adopted"]["applied"] and not res_m["adopted"]["empty"])
+            self.assertEqual((self.repo / "crlf_f.txt").read_bytes(), b"k = 99\r\nv = 2\r\n")
+            self.assertEqual((self.repo / "exec_fm.sh").read_text(encoding="utf-8"), "echo v2\n")
+            self.assertIn("README_CASE.md", os.listdir(self.repo))
+            self.assertEqual((self.repo / "README_CASE.md").read_text(encoding="utf-8"), "UPPER\n")
+            self.assertEqual((self.repo / ".git" / "index").read_bytes(), idx_before)
+        _git(self.repo, "config", "--unset", "core.filemode")
+
+        # 3) C5 (P2): Mode-only patch + racy external content edit, AND whitespace-only edit under apply.ignoreWhitespace=change!
+        (self.repo / "mode_only.sh").write_text("echo 1\n", encoding="utf-8")
+        (self.repo / "ws_file.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+        _git(self.repo, "add", "mode_only.sh", "ws_file.py")
+        _git(self.repo, "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "add mode_only and ws_file")
+        snap_c5b = self.store.create_snapshot(label="c5b", source_point=dict(type="run", runId="r92"), prompt="Mode and ws")
+        sess_c5b = self.store.plan_session(
+            snapshot_id=snap_c5b["id"], mode="worktree", role="HOST",
+            candidates=[
+                dict(provider="codex", model="gpt-6.2-sol", effort="high"),
+                dict(provider="claudeAgent", model="claude-opus-5-5", effort="high"),
+            ],
+        )
+        wt_mo = Path(sess_c5b["candidates"][0]["worktreePath"])
+        wt_ws = Path(sess_c5b["candidates"][1]["worktreePath"])
+        os.chmod(wt_mo / "mode_only.sh", 0o755)
+        (wt_ws / "ws_file.py").write_text("a = 10\nb = 2\n", encoding="utf-8")
+        self.store.bind_candidate(sess_c5b["id"], "c1", status="completed")
+        self.store.bind_candidate(sess_c5b["id"], "c2", status="completed")
+
+        real_gb = snap_mod._git_bytes
+        fired_mo = [False]
+        def edit_mode_only_before_apply(cwd, *args, **kwargs):
+            if not fired_mo[0] and "apply" in args and "--index" in args:
+                fired_mo[0] = True
+                (self.repo / "mode_only.sh").write_text("echo 9\n", encoding="utf-8")
+            return real_gb(cwd, *args, **kwargs)
+        with patch.object(snap_mod, "_git_bytes", side_effect=edit_mode_only_before_apply):
+            with self.assertRaises(snap_mod.AdoptPreMutationError):
+                self.store.resolve_session(sess_c5b["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=False)
+        self.assertEqual((self.repo / "mode_only.sh").read_text(encoding="utf-8"), "echo 9\n")
+        self.assertFalse(bool(os.stat(self.repo / "mode_only.sh").st_mode & 0o100))
+
+        fired_ws = [False]
+        def edit_ws_before_apply(cwd, *args, **kwargs):
+            if not fired_ws[0] and "apply" in args and "--index" in args:
+                fired_ws[0] = True
+                (self.repo / "ws_file.py").write_text("a  =  1\nb = 2\n", encoding="utf-8")
+            return real_gb(cwd, *args, **kwargs)
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(gcfg)}), \
+                patch.object(snap_mod, "_git_bytes", side_effect=edit_ws_before_apply):
+            with self.assertRaises(snap_mod.AdoptPreMutationError):
+                self.store.resolve_session(sess_c5b["id"], outcome="selected", winner_id="c2", adopt=True, cleanup=False)
+        self.assertEqual((self.repo / "ws_file.py").read_text(encoding="utf-8"), "a  =  1\nb = 2\n")
+        self.store.resolve_session(sess_c5b["id"], outcome="cancelled", cleanup=True)
+
+        # 3b) C5 (P2): Simulated mid-write ENOENT ('unable to create file ... No such file or directory') is NOT AdoptPreMutationError!
+        self.assertFalse(snap_mod._is_git_apply_check_phase_error("error: unable to create file a/b: No such file or directory"))
+        self.assertTrue(snap_mod._is_git_apply_check_phase_error("error: foo.py: does not match index"))
+
+        # 4) C7 (P2): Post-adopt crash + user REVERTS one adopted file -> uncertain pauses auto-write; confirm_pending='finalize' & 'abandon'!
+        (self.repo / "u1.txt").write_text("u1-base\n", encoding="utf-8")
+        (self.repo / "u2.txt").write_text("u2-base\n", encoding="utf-8")
+        _git(self.repo, "add", "u1.txt", "u2.txt")
+        _git(self.repo, "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "add u1 u2")
+        snap_u = self.store.create_snapshot(label="u", source_point=dict(type="run", runId="r93"), prompt="Edit u1 u2")
+        for action in ("finalize", "abandon"):
+            (self.repo / "u1.txt").write_text("u1-base\n", encoding="utf-8")
+            (self.repo / "u2.txt").write_text("u2-base\n", encoding="utf-8")
+            sess_u = self.store.plan_session(
+                snapshot_id=snap_u["id"], mode="worktree", role="HOST",
+                candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+            )
+            wt_u = Path(sess_u["candidates"][0]["worktreePath"])
+            (wt_u / "u1.txt").write_text("u1-cand\n", encoding="utf-8")
+            (wt_u / "u2.txt").write_text("u2-cand\n", encoding="utf-8")
+            self.store.bind_candidate(sess_u["id"], "c1", status="completed")
+            real_write = self.store._write
+            cnt = [0]
+            def crash_2nd(payload):
+                cnt[0] += 1
+                if cnt[0] == 2:
+                    raise OSError("disk full")
+                return real_write(payload)
+            with patch.object(self.store, "_write", side_effect=crash_2nd):
+                with self.assertRaises(OSError):
+                    self.store.resolve_session(sess_u["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+            # User manually reverts u1.txt back to base while keeping u2.txt!
+            (self.repo / "u1.txt").write_text("u1-base\n", encoding="utf-8")
+            st_u = next(s for s in self.store.load()["sessions"] if s["id"] == sess_u["id"])
+            bref = REF_PREFIX + st_u["pendingResolution"]["backupId"]
+            # Normal retry MUST refuse AND MUST NOT overwrite user's reverted u1.txt!
+            with self.assertRaises(RuntimeError):
+                self.store.resolve_session(sess_u["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+            self.assertEqual((self.repo / "u1.txt").read_text(encoding="utf-8"), "u1-base\n")
+            self.assertEqual((self.repo / "u2.txt").read_text(encoding="utf-8"), "u2-cand\n")
+            if action == "finalize":
+                fin_u = self.store.resolve_session(
+                    sess_u["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True, confirm_pending="finalize",
+                )
+                self.assertEqual(fin_u["session"]["outcome"], "selected")
+                self.assertEqual(fin_u["session"]["preAdoptRef"], bref)
+                self.assertEqual((self.repo / "u1.txt").read_text(encoding="utf-8"), "u1-base\n")
+            else:
+                ab_u = self.store.resolve_session(
+                    sess_u["id"], outcome="cancelled", cleanup=True, confirm_pending="abandon",
+                )
+                self.assertEqual(ab_u["session"]["outcome"], "cancelled")
+                self.assertEqual(ab_u["session"]["preAdoptRef"], bref)
+                self.assertTrue(snap_mod.commit_exists(self.repo, bref))
+
+        # 4b) C7 (P2): Unwritten rollback after transient snapshotError never persists stale snapshotError!
+        sess_se = self.store.plan_session(
+            snapshot_id=snap_u["id"], mode="worktree", role="HOST",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        wt_se = Path(sess_se["candidates"][0]["worktreePath"])
+        (wt_se / "u1.txt").write_text("u1-pinned\n", encoding="utf-8")
+        self.store.bind_candidate(sess_se["id"], "c1", status="completed")
+        # Pin resultSha first via snapshot, then simulate unwritten pendingResolution + nested git repo appearing.
+        data_se = self.store.load()
+        for s in data_se["sessions"]:
+            if s["id"] == sess_se["id"]:
+                self.store._snapshot_candidate_worktree(s["id"], s["candidates"][0], base_sha=snap_u["gitSha"])
+                s["pendingResolution"] = dict(
+                    outcome="selected", winnerId="c1", adopt=True,
+                    resultSha=s["candidates"][0]["resultSha"], backupId="preadopt-none", recordMetrics=True,
+                )
+        self.store._write(data_se)
+        snk = wt_se / "tmp-nested"
+        snk.mkdir(); _git(snk, "init", "-q", "-b", "main")
+        with self.assertRaises(RuntimeError):
+            self.store.resolve_session(sess_se["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=False)
+        reloaded_se = next(s for s in self.store.load()["sessions"] if s["id"] == sess_se["id"])
+        self.assertNotIn("pendingResolution", reloaded_se)
+        self.assertNotIn("snapshotError", reloaded_se["candidates"][0])
+        shutil.rmtree(wt_se)
+        res_se = self.store.resolve_session(sess_se["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        self.assertTrue(res_se["adopted"]["applied"])
+
+        # 5) C6 (P2): Unified remove_worktree guard protects nested Git repos on post-checkout failure AND batch rollback!
+        hook = self.repo / ".git" / "hooks" / "post-checkout"
+        hook.write_text("#!/bin/sh\nmkdir -p nested_hook\ngit -C nested_hook init -q -b main\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        try:
+            with self.assertRaises(RuntimeError) as ctx_h:
+                self.store.plan_session(
+                    snapshot_id=snap_u["id"], mode="worktree", role="HOST",
+                    candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+                )
+        finally:
+            hook.unlink(missing_ok=True)
+        self.assertIn("nested git repo", str(ctx_h.exception).lower())
+        wt_root = self.repo / ".git" / "t3-retry-worktrees"
+        retained_dirs = list(wt_root.glob("*/c1/nested_hook/.git"))
+        self.assertEqual(len(retained_dirs), 1)
+        # Clean up test's retained nested worktree explicitly with allow_nested_git=True.
+        snap_mod.remove_worktree(self.repo, str(retained_dirs[0].parent.parent), allow_nested_git=True)
+
+        # Batch rollback: candidate 1 created with nested repo, candidate 2 fails -> candidate 1 retained & reported!
+        real_create_wt = store_mod.create_candidate_worktree
+        calls = [0]
+        def c1_nested_c2_fail(repo, sha, sid, cid):
+            calls[0] += 1
+            if calls[0] == 1:
+                wt = Path(real_create_wt(repo, sha, sid, cid))
+                n = wt / "batch_nested"
+                n.mkdir(); _git(n, "init", "-q", "-b", "main")
+                return str(wt)
+            raise RuntimeError("boom on c2")
+        with patch.object(store_mod, "create_candidate_worktree", side_effect=c1_nested_c2_fail):
+            with self.assertRaises(RuntimeError) as ctx_b:
+                self.store.plan_session(
+                    snapshot_id=snap_u["id"], mode="worktree", role="HOST",
+                    candidates=[
+                        dict(provider="codex", model="gpt-6.2-sol", effort="high"),
+                        dict(provider="claudeAgent", model="claude-opus-5-5", effort="high"),
+                    ],
+                )
+        self.assertIn("retained worktree(s) with nested git repo(s)", str(ctx_b.exception))
+        retained_b = list(wt_root.glob("*/c1/batch_nested/.git"))
+        self.assertEqual(len(retained_b), 1)
+        snap_mod.remove_worktree(self.repo, str(retained_b[0].parent.parent), allow_nested_git=True)
 
     def test_refuses_removing_user_worktree_outside_retry_root(self):
         with self.assertRaises(ValueError):

@@ -106,6 +106,8 @@ def parse_args():
     res.add_argument("--keep-worktrees", action="store_true")
     res.add_argument("--no-metrics", action="store_true")
     res.add_argument("--eval-candidate", action="store_true")
+    res.add_argument("--confirm-pending", choices=("", "finalize", "abandon"), default="",
+                     help="Explicitly recover an uncertain pendingResolution ('finalize' or 'abandon')")
 
     clean = sub.add_parser("cleanup-worktrees", help="Snapshot and remove retained temporary worktrees for a resolved session")
     add_common(clean)
@@ -212,6 +214,7 @@ def main():
             cleanup=cleanup,
             eval_candidate=True if args.eval_candidate else None,
             record_metrics=not args.no_metrics,
+            confirm_pending=args.confirm_pending,
         )
     elif args.command == "cleanup-worktrees":
         out = store.cleanup_session_worktrees(args.session_id)

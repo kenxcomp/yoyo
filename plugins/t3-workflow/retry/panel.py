@@ -225,6 +225,7 @@ class RetryPanelApp:
                 cleanup=bool(body.get("cleanup", body["outcome"] != "merged")),
                 eval_candidate=body.get("evalCandidate"),
                 record_metrics=bool(body.get("recordMetrics", True)),
+                confirm_pending=str(body.get("confirmPending") or ""),
             )
             return dict(resolved=res, state=self.state())
         if action == "cleanupWorktrees":

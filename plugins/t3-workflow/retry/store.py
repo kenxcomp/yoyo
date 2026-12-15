@@ -15,6 +15,7 @@ from observability.quality import contracts as quality_contracts
 from .snapshots import (
     REF_PREFIX,
     AdoptPreMutationError,
+    NestedGitRetainedError,
     adopt_worktree,
     candidate_diff,
     capture_tree_commit,
@@ -427,10 +428,13 @@ class RetryStore:
                 )
                 data["sessions"].insert(0, session)
                 self._write(data)
-            except Exception:
+            except Exception as orig_exc:
+                retained_nested = []
                 for wt in created_worktrees:
                     try:
                         remove_worktree(self.repo, wt)
+                    except NestedGitRetainedError as nexc:
+                        retained_nested.append(nexc.worktree_path or wt)
                     except (OSError, RuntimeError, subprocess.TimeoutExpired):
                         pass
                 if session_ref:
@@ -443,6 +447,10 @@ class RetryStore:
                         delete_snapshot(self.repo, auto_snap_ref)
                     except (OSError, RuntimeError, subprocess.TimeoutExpired):
                         pass
+                if retained_nested:
+                    raise RuntimeError(
+                        f"{orig_exc}; retained worktree(s) with nested git repo(s): {', '.join(retained_nested)}"
+                    ) from orig_exc
                 raise
             return session
 
@@ -532,6 +540,8 @@ class RetryStore:
         """Best-effort snapshot of a candidate worktree; deduplicates post-cleanup captures by tree SHA."""
         wt = cand.get("worktreePath")
         if not wt or not Path(wt).is_dir():
+            if cand.get("resultSha"):
+                cand.pop("snapshotError", None)
             return True
         try:
             info = capture_tree_commit(
@@ -612,10 +622,40 @@ class RetryStore:
             self._write(data)
             return dict(session=session, cleanedWorktrees=cleaned, retainedWorktrees=retained)
 
+    def _clear_pending_resolution(self, session_id, delete_backup_ref=""):
+        """Clear pendingResolution from persisted state without saving transient in-memory candidate mutations."""
+        clean_data = self.load()
+        target = next((s for s in clean_data["sessions"] if s["id"] == session_id), None)
+        if target and "pendingResolution" in target:
+            target.pop("pendingResolution", None)
+            self._write(clean_data)
+        if delete_backup_ref and commit_exists(self.repo, delete_backup_ref):
+            try:
+                delete_snapshot(self.repo, delete_backup_ref)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                pass
+
+    def _build_recovered_adopt_info(self, orig_backup_ref):
+        orig_sha = commit_sha_of(self.repo, orig_backup_ref)
+        orig_idx_commit = index_commit_sha_of(self.repo, orig_backup_ref)
+        orig_idx_tree = index_tree_sha_of(self.repo, orig_backup_ref)
+        return dict(
+            applied=True,
+            empty=True,
+            preAdoptRef=orig_backup_ref,
+            preAdoptSha=orig_sha,
+            preAdoptIndexTreeSha=orig_idx_tree,
+            preAdoptIndexCommitSha=orig_idx_commit,
+            changedCount=0,
+        )
+
     def resolve_session(self, session_id, *, outcome, winner_id="", adopt=False, cleanup=True,
-                        eval_candidate=None, record_metrics=True, coordinator_id=None, task_id=None):
+                        eval_candidate=None, record_metrics=True, coordinator_id=None, task_id=None,
+                        confirm_pending=""):
         if outcome not in VALID_OUTCOMES:
             raise ValueError(f"invalid outcome: {outcome}")
+        if confirm_pending not in ("", "finalize", "abandon"):
+            raise ValueError(f"invalid confirm_pending action: {confirm_pending}")
         with self.locked():
             data = self.load()
             session = next((s for s in data["sessions"] if s["id"] == session_id), None)
@@ -649,25 +689,34 @@ class RetryStore:
             abandoning_pending = False
             pending_state = None
             pending_backup_ref = ""
+            has_pending_backup = False
+            if not pending and confirm_pending:
+                raise ValueError("confirm_pending is only valid when recovering an unfinished pendingResolution")
             if pending:
                 orig_bid = pending.get("backupId", "")
                 pending_backup_ref = (REF_PREFIX + orig_bid) if orig_bid else ""
+                has_pending_backup = bool(pending_backup_ref) and commit_exists(self.repo, pending_backup_ref)
                 pending_state = pending_adoption_state(
                     self.repo, pending.get("resultSha", ""), session.get("snapshotSha", ""), pending_backup_ref,
                 )
                 if outcome == "cancelled" and not winner_id and not adopt:
-                    # Allow abandoning a pending resolution ONLY when confirmed unwritten (never landed and never uncertain).
+                    if confirm_pending == "finalize":
+                        raise ValueError("confirm_pending='finalize' cannot be used with outcome='cancelled'")
                     if pending_state == "landed":
                         raise ValueError(
                             f"session {session_id} pending adoption for {pending.get('winnerId')} has already landed "
                             f"in the checkout; retry the original resolution to finalize it"
                         )
-                    if pending_state != "unwritten":
+                    if pending_state == "unwritten":
+                        abandoning_pending = True
+                    elif confirm_pending == "abandon":
+                        abandoning_pending = True
+                    else:
                         raise ValueError(
                             f"cannot cancel pending adoption for {pending.get('winnerId')}: checkout state is uncertain "
-                            f"relative to pre-adopt backup {pending_backup_ref or '(missing)'}; inspect backup or retry original resolution"
+                            f"relative to pre-adopt backup {pending_backup_ref or '(missing)'}; inspect backup, "
+                            f"retry with confirm_pending='finalize', or cancel explicitly with confirm_pending='abandon'"
                         )
-                    abandoning_pending = True
                 elif (pending.get("outcome") != outcome
                         or pending.get("winnerId", "") != (winner_id or "")
                         or bool(pending.get("adopt")) != bool(adopt)):
@@ -676,6 +725,18 @@ class RetryStore:
                         f"(winner={pending.get('winnerId') or 'none'}); retry the same resolution to finish, "
                         f"or cancel if the adoption is confirmed unwritten"
                     )
+                else:
+                    if confirm_pending == "abandon":
+                        raise ValueError("confirm_pending='abandon' requires outcome='cancelled' without winner_id or adopt")
+                    if pending_state == "uncertain" and confirm_pending != "finalize":
+                        raise RuntimeError(
+                            f"cannot auto-resume pending adoption for {pending.get('winnerId')}: checkout state is uncertain "
+                            f"relative to pre-adopt backup {pending_backup_ref or '(missing)'}; refusing automatic re-apply "
+                            f"to avoid overwriting manual edits/reverts. Inspect backup, or pass confirm_pending='finalize' "
+                            f"(keep checkout & mark resolved) or outcome='cancelled' with confirm_pending='abandon'"
+                        )
+                    if confirm_pending == "finalize" and not has_pending_backup:
+                        raise ValueError("confirm_pending='finalize' requires an existing pre-adopt backup ref")
 
             winner = None
             if outcome in ("selected", "merged"):
@@ -710,8 +771,7 @@ class RetryStore:
                 else:
                     snap_ok[cand["id"]] = False
 
-            # Phase 2: Persist resolution intent BEFORE mutating checkout so post-adopt write failure cannot switch winners.
-            # Retry/resume publishes metrics ONLY when BOTH the original resolution requested metrics AND this call allows it.
+            # Phase 2: Explicit pending state machine before checkout mutation.
             effective_record_metrics = (
                 bool(record_metrics) and bool(pending.get("recordMetrics", False))
             ) if (pending and not abandoning_pending) else bool(record_metrics)
@@ -729,31 +789,17 @@ class RetryStore:
                 orig_backup_ref = REF_PREFIX + orig_backup_id
                 has_orig_backup = bool(pending) and commit_exists(self.repo, orig_backup_ref)
 
-                # C6: Nested-git / snapshot errors MUST still block resuming unless adoption is confirmed already landed.
-                if winner.get("snapshotError"):
-                    if pending and has_orig_backup and pending_state == "landed":
-                        orig_sha = commit_sha_of(self.repo, orig_backup_ref)
-                        orig_idx_commit = index_commit_sha_of(self.repo, orig_backup_ref)
-                        orig_idx_tree = index_tree_sha_of(self.repo, orig_backup_ref)
-                        adopt_info = dict(
-                            applied=True,
-                            empty=True,
-                            preAdoptRef=orig_backup_ref,
-                            preAdoptSha=orig_sha,
-                            preAdoptIndexTreeSha=orig_idx_tree,
-                            preAdoptIndexCommitSha=orig_idx_commit,
-                            changedCount=0,
-                        )
-                        session["adoptedAt"] = _now_ms()
-                        session["preAdoptRef"] = orig_backup_ref
-                        session["preAdoptIndexCommitSha"] = orig_idx_commit
-                    else:
-                        if pending and pending_state == "unwritten":
-                            session.pop("pendingResolution", None)
-                            self._write(data)
-                        raise RuntimeError(f"cannot adopt winner: {winner['snapshotError']}")
+                # Fast-path: confirmed landed resume OR explicit operator confirm_pending='finalize' never re-runs adopt_worktree.
+                if pending and has_orig_backup and (pending_state == "landed" or confirm_pending == "finalize"):
+                    adopt_info = self._build_recovered_adopt_info(orig_backup_ref)
+                    session["adoptedAt"] = _now_ms()
+                    session["preAdoptRef"] = orig_backup_ref
+                    session["preAdoptIndexCommitSha"] = adopt_info["preAdoptIndexCommitSha"]
+                elif winner.get("snapshotError"):
+                    if pending and pending_state == "unwritten":
+                        self._clear_pending_resolution(session_id, delete_backup_ref=orig_backup_ref)
+                    raise RuntimeError(f"cannot adopt winner: {winner['snapshotError']}")
                 else:
-                    run_backup_id = _short_id("preadopt") if has_orig_backup else orig_backup_id
                     if not pending:
                         session["pendingResolution"] = dict(
                             outcome=outcome,
@@ -765,34 +811,28 @@ class RetryStore:
                         )
                         self._write(data)
                     try:
-                        adopt_info = adopt_worktree(self.repo, target_sha, session["snapshotSha"], run_backup_id)
+                        adopt_info = adopt_worktree(self.repo, target_sha, session["snapshotSha"], orig_backup_id)
                     except AdoptPreMutationError:
-                        # Clear pendingResolution ONLY when no prior attempt wrote (first attempt or confirmed unwritten).
-                        if (not pending) or pending_state == "unwritten":
-                            session.pop("pendingResolution", None)
-                            self._write(data)
+                        # Checkout guaranteed untouched: clear pendingResolution without saving transient mutations and drop unused backup ref.
+                        self._clear_pending_resolution(session_id, delete_backup_ref=orig_backup_ref)
                         raise
                     except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
                         if not pending and not commit_exists(self.repo, orig_backup_ref):
-                            session.pop("pendingResolution", None)
-                            self._write(data)
+                            self._clear_pending_resolution(session_id)
                         raise
                     session["adoptedAt"] = _now_ms()
-                    if has_orig_backup:
-                        orig_sha = commit_sha_of(self.repo, orig_backup_ref)
-                        orig_idx_commit = index_commit_sha_of(self.repo, orig_backup_ref)
-                        orig_idx_tree = index_tree_sha_of(self.repo, orig_backup_ref)
-                        if adopt_info.get("preAdoptRef") and adopt_info["preAdoptRef"] != orig_backup_ref:
-                            delete_snapshot(self.repo, adopt_info["preAdoptRef"])
-                        adopt_info["preAdoptRef"] = orig_backup_ref
-                        adopt_info["preAdoptSha"] = orig_sha
-                        adopt_info["preAdoptIndexCommitSha"] = orig_idx_commit
-                        adopt_info["preAdoptIndexTreeSha"] = orig_idx_tree
-                        session["preAdoptRef"] = orig_backup_ref
-                        session["preAdoptIndexCommitSha"] = orig_idx_commit
-                    else:
-                        session["preAdoptRef"] = adopt_info["preAdoptRef"]
-                        session["preAdoptIndexCommitSha"] = adopt_info["preAdoptIndexCommitSha"]
+                    session["preAdoptRef"] = adopt_info["preAdoptRef"]
+                    session["preAdoptIndexCommitSha"] = adopt_info["preAdoptIndexCommitSha"]
+            elif abandoning_pending and has_pending_backup:
+                if pending_state == "uncertain":
+                    # Explicit abandon on uncertain state preserves and tracks the pre-adopt backup ref on the session.
+                    session["preAdoptRef"] = pending_backup_ref
+                    session["preAdoptIndexCommitSha"] = index_commit_sha_of(self.repo, pending_backup_ref)
+                else:
+                    try:
+                        delete_snapshot(self.repo, pending_backup_ref)
+                    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                        pass
 
             # Phase 3: Persist final resolution FIRST before publishing comparison metrics or deleting worktrees.
             session["outcome"] = outcome
