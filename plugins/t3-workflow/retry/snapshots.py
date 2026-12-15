@@ -356,11 +356,7 @@ def capture_tree_commit(repo, message="t3-retry snapshot", *, base_sha="", check
     if check_nested_git:
         dirty_set.update(_find_nested_git_repos(top))
     if base_sha:
-        base_gitlinks = _gitlinks_in_tree(top, base_sha)
-        captured_gitlinks = _gitlinks_in_tree(top, tree_sha)
-        for path in set(base_gitlinks) | set(captured_gitlinks):
-            if base_gitlinks.get(path) != captured_gitlinks.get(path):
-                dirty_set.add(path)
+        dirty_set.update(_gitlink_changes(top, top, base_sha, captured_tree_sha=tree_sha))
     dirty_submodules = sorted(dirty_set)
 
     # Commit the staged index tree as a parent (like `git stash create`) so pinning
@@ -629,79 +625,150 @@ def _run_temp_index_apply(top, from_sha, to_tree, delta_raw):
         return True, "", []
 
 
-def _build_partial_restore_tree(top, after_sha, live_sha, restore_paths):
-    """Build a tree identical to after_sha except restore_paths are reset to their exact live_sha entries."""
-    live_entries = {}
-    raw_ls = _git_bytes(top, "--no-optional-locks", "ls-tree", "-r", "-z", live_sha, isolate_config=True).stdout
-    for rec in raw_ls.split(b"\x00"):
-        if b"\t" in rec:
-            meta, pb = rec.split(b"\t", 1)
-            parts = meta.decode("ascii", errors="replace").split()
-            if len(parts) >= 3:
-                live_entries[pb] = (parts[0], parts[2])
-    with tempfile.TemporaryDirectory(prefix="t3-rb-") as tmp:
-        env = {"GIT_INDEX_FILE": str(Path(tmp) / "rb.idx")}
-        _git(top, "-c", "core.ignorecase=false", "read-tree", after_sha, extra_env=env, isolate_config=True)
-        to_remove = [p for p in restore_paths if p not in live_entries]
-        if to_remove:
-            _git_bytes(
-                top, "-c", "core.ignorecase=false", "update-index", "--force-remove", "-z", "--stdin",
-                extra_env=env, input_bytes=b"\x00".join(to_remove) + b"\x00", isolate_config=True,
-            )
-        for p in restore_paths:
-            if p in live_entries:
-                mode, oid = live_entries[p]
-                rel = p.decode("utf-8", errors="surrogateescape")
-                _git(
-                    top, "-c", "core.ignorecase=false", "update-index", "--add", "--cacheinfo",
-                    f"{mode},{oid},{rel}", extra_env=env, isolate_config=True,
-                )
-        return _git(top, "-c", "core.ignorecase=false", "write-tree", extra_env=env, isolate_config=True).stdout.strip()
+def _capture_disk_entry(full):
+    """Capture exact on-disk kind, raw bytes/symlink target, and POSIX mode for faithful mid-write rollback."""
+    try:
+        st = os.lstat(full)
+    except FileNotFoundError:
+        return ("missing", None, None)
+    if stat.S_ISLNK(st.st_mode):
+        return ("symlink", os.readlink(full), None)
+    if stat.S_ISREG(st.st_mode):
+        return ("file", full.read_bytes(), stat.S_IMODE(st.st_mode))
+    if stat.S_ISDIR(st.st_mode):
+        return ("dir", None, stat.S_IMODE(st.st_mode))
+    return ("other", None, stat.S_IMODE(st.st_mode))
 
 
-def _changed_gitlinks(top, wt_target, base_sha):
-    """Return sorted gitlink paths added, changed, or removed in wt_target (HEAD or index) relative to base_sha."""
-    if not base_sha or not commit_exists(top, base_sha):
+def _restore_disk_entry(top, rel, entry):
+    """Restore a single path to its exact captured on-disk pre-state (raw bytes, symlink, or removal)."""
+    full = top / rel
+    kind, data, mode = entry
+    if kind == "missing":
+        if os.path.lexists(full):
+            if os.path.isdir(full) and not os.path.islink(full):
+                shutil.rmtree(full)
+            else:
+                full.unlink()
+        # Prune newly created empty parent directories up to top.
+        parent = full.parent
+        while parent != top and top in parent.parents:
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+        return
+    if kind == "symlink":
+        full.parent.mkdir(parents=True, exist_ok=True)
+        if os.path.lexists(full):
+            if os.path.isdir(full) and not os.path.islink(full):
+                shutil.rmtree(full)
+            else:
+                full.unlink()
+        os.symlink(data, full)
+        return
+    if kind == "file":
+        full.parent.mkdir(parents=True, exist_ok=True)
+        if os.path.lexists(full):
+            if os.path.isdir(full) and not os.path.islink(full):
+                shutil.rmtree(full)
+            elif os.path.islink(full):
+                full.unlink()
+        full.write_bytes(data)
+        if mode is not None:
+            os.chmod(full, mode)
+
+
+def _disk_entry_matches_target(top, rel, cur, target_mode, target_oid):
+    """Return True iff on-disk entry matches git apply's planned target blob/symlink (accounting for clean filters/autocrlf)."""
+    kind, data, _mode = cur
+    if target_mode == "000000":
+        return kind == "missing"
+    if target_mode == "120000":
+        if kind != "symlink":
+            return False
+        oid = _git_bytes(top, "hash-object", "--stdin", input_bytes=os.fsencode(data),
+                         isolate_config=True).stdout.decode("ascii", errors="replace").strip()
+        return oid == target_oid
+    if kind != "file":
+        return False
+    # Check both filtered hash (--path, honors clean filters/autocrlf) and raw blob hash (exact bytes written by git apply).
+    oid = _git_bytes(top, "hash-object", "--stdin", "--path", rel, input_bytes=data).stdout.decode("ascii", errors="replace").strip()
+    if oid == target_oid:
+        return True
+    raw_oid = _git_bytes(top, "hash-object", "--stdin", input_bytes=data, isolate_config=True).stdout.decode("ascii", errors="replace").strip()
+    return raw_oid == target_oid
+
+
+def _gitlink_changes(top, wt_target, base_sha, *, captured_tree_sha=""):
+    """Unified gitlink change detector across HEAD, ALL index stages (incl. conflicts), captured tree, and working tree."""
+    if not base_sha:
         return []
+    if not commit_exists(top, base_sha):
+        return ["<unverified-base>"]
     base_gl = _gitlinks_in_tree(top, base_sha)
     changed = set()
-    # Check HEAD gitlinks inside wt_target (catches hooks that committed a gitlink without initializing nested .git).
+    # 1. HEAD tree gitlinks
     head_proc = _git(wt_target, "--no-optional-locks", "rev-parse", "--verify", "HEAD", check=False, isolate_config=True)
     if head_proc.returncode == 0 and head_proc.stdout.strip():
         head_gl = _gitlinks_in_tree(wt_target, head_proc.stdout.strip())
         for p in set(base_gl) | set(head_gl):
             if base_gl.get(p) != head_gl.get(p):
                 changed.add(p)
-    # Also check staged index gitlinks inside wt_target.
+    # 2. ALL index stages (preserve multi-stage conflict entries instead of overwriting last stage)
     idx_proc = _git_bytes(wt_target, "--no-optional-locks", "ls-files", "--stage", "-z", check=False, isolate_config=True)
-    if idx_proc.returncode == 0:
-        idx_gl = {}
-        for rec in idx_proc.stdout.split(b"\x00"):
-            if b"\t" not in rec:
-                continue
-            meta, path_b = rec.split(b"\t", 1)
-            parts = meta.decode("ascii", errors="replace").split()
-            if len(parts) >= 2 and parts[0] == "160000":
-                idx_gl[path_b.decode("utf-8", errors="replace")] = parts[1]
-        for p in set(base_gl) | set(idx_gl):
-            if base_gl.get(p) != idx_gl.get(p):
+    if idx_proc.returncode != 0:
+        return ["<unreadable-index>"]
+    stages_by_path = {}
+    for rec in idx_proc.stdout.split(b"\x00"):
+        if b"\t" not in rec:
+            continue
+        meta, path_b = rec.split(b"\t", 1)
+        parts = meta.decode("ascii", errors="replace").split()
+        if len(parts) >= 3:
+            p_str = path_b.decode("utf-8", errors="replace")
+            stages_by_path.setdefault(p_str, []).append((parts[0], parts[1], parts[2]))
+    for p, entries in stages_by_path.items():
+        has_gl = any(m == "160000" for m, _o, _s in entries)
+        if has_gl or p in base_gl:
+            if len(entries) != 1 or entries[0][2] != "0" or entries[0][0] != "160000" or entries[0][1] != base_gl.get(p):
+                changed.add(p)
+    for p in base_gl:
+        if p not in stages_by_path:
+            changed.add(p)
+    # 3. Captured tree gitlinks (when called from capture_tree_commit) OR working-tree type checks on base_gl paths
+    if captured_tree_sha:
+        cap_gl = _gitlinks_in_tree(top, captured_tree_sha)
+        for p in set(base_gl) | set(cap_gl):
+            if base_gl.get(p) != cap_gl.get(p):
+                changed.add(p)
+    else:
+        for p in base_gl:
+            full = Path(wt_target) / p
+            # Unstaged replacement of a gitlink directory with a regular file or symlink
+            if os.path.lexists(full) and (os.path.islink(full) or not os.path.isdir(full)):
                 changed.add(p)
     return sorted(changed)
 
 
-def pending_adoption_state(repo, result_sha, base_sha, orig_backup_ref="", *, write_started=False):
-    """Classify an unfinished adoption as 'unwritten', 'landed', or 'uncertain' without mutating checkout."""
+def pending_adoption_state(repo, result_sha, base_sha, orig_backup_ref="", *, write_started=None):
+    """Classify an unfinished adoption as 'unwritten', 'landed', or 'uncertain' without mutating checkout.
+    write_started is tri-state: False (explicitly pre-write), True (entered write phase), None (legacy unknown)."""
     try:
+        if write_started is False:
+            return "unwritten"
         top, common = repo_paths(repo)
         if not orig_backup_ref or not commit_exists(top, orig_backup_ref):
-            return "uncertain" if write_started else "unwritten"
+            return "uncertain" if write_started is True else "unwritten"
         if not commit_exists(top, result_sha) or not commit_exists(top, base_sha):
             return "uncertain"
         with _checkout_adopt_lock(common, top):
             live_sha = capture_tree_commit(top, message="t3-retry pending state check")["snapshotSha"]
             if _trees_equal(top, live_sha, orig_backup_ref):
-                # Once the write phase started, tree == backup cannot distinguish 'unwritten' from 'wrote then user reverted all'.
-                return "uncertain" if write_started else "unwritten"
+                # When write_started is True or unknown (legacy record with existing backup), tree == backup
+                # cannot distinguish 'never wrote' from 'wrote then user reverted all'; pause as uncertain.
+                return "uncertain"
             if _trees_equal(top, base_sha, result_sha):
                 return "landed"
             patch_bytes = _diff_patch(top, base_sha, result_sha)
@@ -775,72 +842,62 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=Non
                     f"(checkout and index untouched; backup at {backup['gitRef']})"
                 )
 
-            # Record original POSIX permissions (e.g. 0o600) of existing target files so rollback restores exact modes.
-            saved_modes = {}
-            for path_b in final_raw:
-                full = top / path_b.decode("utf-8", errors="surrogateescape")
-                try:
-                    st = os.lstat(full)
-                    if stat.S_ISREG(st.st_mode):
-                        saved_modes[path_b] = stat.S_IMODE(st.st_mode)
-                except OSError:
-                    pass
+            # Capture exact raw disk bytes/modes/symlinks of target paths so mid-write rollback is byte- & mode-exact
+            # even for force-staged ignored files, core.filemode=false, core.autocrlf=input, and 0o600 files.
+            pre_disk = {
+                p: _capture_disk_entry(top / p.decode("utf-8", errors="surrogateescape"))
+                for p in final_raw
+            }
 
             if on_before_apply is not None:
                 on_before_apply()
             applying = True
             ok, err, phase1_deletes = _run_temp_index_apply(top, live_sha, final_tree, final_raw)
             if not ok:
-                # Observe target paths under the adopt lock; ignore unrelated concurrent saves outside target_paths.
-                after_sha = capture_tree_commit(top, message="t3-retry post-apply check")["snapshotSha"]
-                diff_after = _diff_tree_raw(top, live_sha, after_sha)
-                phase1_set = set(phase1_deletes)
-                target_paths = set(final_raw.keys()) | phase1_set
-                target_diff = {p: v for p, v in diff_after.items() if p in target_paths}
-                if not target_diff:
-                    raise AdoptPreMutationError(
-                        f"adoption aborted before modifying checkout (checkout and index untouched): {err}"
-                    )
                 if not phase1_deletes and _is_git_apply_check_phase_error(err):
                     raise AdoptPreMutationError(
                         f"working tree changed externally before apply (checkout and index untouched): {err}"
                     )
-                # Partition target changes into owned partial writes vs unexpected/foreign target edits; roll back owned paths only.
+                # Inspect actual on-disk state of every target path (raw bytes + POSIX mode); ignore unrelated files.
+                changed_targets = {}
+                for p, pre in pre_disk.items():
+                    rel = p.decode("utf-8", errors="surrogateescape")
+                    cur = _capture_disk_entry(top / rel)
+                    if cur != pre:
+                        changed_targets[p] = (rel, pre, cur)
+                if not changed_targets:
+                    raise AdoptPreMutationError(
+                        f"adoption aborted before modifying checkout (checkout and index untouched): {err}"
+                    )
                 owned_paths = []
                 foreign_targets = []
-                for p, (_am1, am2, _as1, as2, _ast) in target_diff.items():
-                    # During write-phase abort, git apply may have already written final_raw[p] OR unlinked p before recreating it.
+                for p, (rel, _pre, cur) in changed_targets.items():
+                    _fm1, fm2, _fs1, fs2, _fst = final_raw[p]
                     is_owned = (
-                        (p in final_raw and ((am2, as2) == (final_raw[p][1], final_raw[p][3]) or am2 == "000000"))
-                        or (p in phase1_set and am2 == "000000")
+                        cur[0] == "missing"
+                        or _disk_entry_matches_target(top, rel, cur, fm2, fs2)
                     )
                     if is_owned:
                         owned_paths.append(p)
                     else:
                         foreign_targets.append(p)
-                if owned_paths:
-                    rb_tree = _build_partial_restore_tree(top, after_sha, live_sha, owned_paths)
-                    rb_ok, _rb_err, _ = _run_temp_index_apply(
-                        top, after_sha, rb_tree, _diff_tree_raw(top, after_sha, rb_tree),
-                    )
-                    if rb_ok:
-                        modes_ok = True
-                        for p in owned_paths:
-                            if p in saved_modes:
-                                full = top / p.decode("utf-8", errors="surrogateescape")
-                                try:
-                                    os.chmod(full, saved_modes[p])
-                                    if stat.S_IMODE(os.lstat(full).st_mode) != saved_modes[p]:
-                                        modes_ok = False
-                                except OSError:
-                                    modes_ok = False
-                        post_rb = capture_tree_commit(top, message="t3-retry rollback verify")["snapshotSha"]
-                        post_diff = _diff_tree_raw(top, live_sha, post_rb)
-                        owned_restored = all(p not in post_diff for p in owned_paths)
-                        if modes_ok and owned_restored and not foreign_targets:
-                            raise AdoptPreMutationError(
-                                f"adoption failed mid-write and rolled back cleanly (checkout and index untouched): {err}"
-                            )
+                if owned_paths and not foreign_targets:
+                    restore_ok = True
+                    for p in owned_paths:
+                        rel = p.decode("utf-8", errors="surrogateescape")
+                        try:
+                            _restore_disk_entry(top, rel, pre_disk[p])
+                            if _capture_disk_entry(top / rel) != pre_disk[p]:
+                                restore_ok = False
+                        except OSError:
+                            restore_ok = False
+                    if restore_ok and all(
+                        _capture_disk_entry(top / p.decode("utf-8", errors="surrogateescape")) == pre_disk[p]
+                        for p in final_raw
+                    ):
+                        raise AdoptPreMutationError(
+                            f"adoption failed mid-write and rolled back cleanly (checkout and index untouched): {err}"
+                        )
                 raise RuntimeError(f"git apply failed mid-write (backup at {backup['gitRef']}): {err}")
     except AdoptPreMutationError:
         if top and created_backup_ref:
@@ -883,7 +940,7 @@ def remove_worktree(repo, wt_path, *, allow_nested_git=False, base_sha=""):
     if target.exists():
         if not allow_nested_git:
             nested = _find_nested_git_repos(target)
-            changed_gl = _changed_gitlinks(top, target, base_sha)
+            changed_gl = _gitlink_changes(top, target, base_sha)
             protected = sorted(set(nested) | set(changed_gl))
             if protected:
                 raise NestedGitRetainedError(

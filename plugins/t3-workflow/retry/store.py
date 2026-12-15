@@ -698,7 +698,7 @@ class RetryStore:
                 has_pending_backup = bool(pending_backup_ref) and commit_exists(self.repo, pending_backup_ref)
                 pending_state = pending_adoption_state(
                     self.repo, pending.get("resultSha", ""), session.get("snapshotSha", ""), pending_backup_ref,
-                    write_started=bool(pending.get("writeStarted")),
+                    write_started=pending.get("writeStarted"),
                 )
                 if outcome == "cancelled" and not winner_id and not adopt:
                     if confirm_pending == "finalize":

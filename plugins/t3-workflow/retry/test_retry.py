@@ -1961,6 +1961,110 @@ class RetryEngine(unittest.TestCase):
         self.assertEqual(len(retained_bgl), 1)
         snap_mod.remove_worktree(self.repo, str(retained_bgl[0]), allow_nested_git=True)
 
+    def test_cycle2_round5_raw_rollback_tristate_pending_and_unified_gitlink(self):
+        import stat
+        from retry import snapshots as snap_mod
+
+        # 1) C12: Raw disk rollback preserves force-staged ignored file, core.filemode=false mode, and CRLF under core.autocrlf=input!
+        (self.repo / ".gitignore").write_text("ignored_tracked.txt\n", encoding="utf-8")
+        (self.repo / "ignored_tracked.txt").write_text("ign-v1\n", encoding="utf-8")
+        (self.repo / "fm_mode.sh").write_text("echo 1\n", encoding="utf-8")
+        (self.repo / "crlf_in.txt").write_bytes(b"line1\r\nline2\r\n")
+        ro5 = self.repo / "z_ro5"
+        ro5.mkdir()
+        (ro5 / "blocked.txt").write_text("b0\n", encoding="utf-8")
+        _git(self.repo, "add", ".gitignore", "fm_mode.sh", "crlf_in.txt", "z_ro5/blocked.txt")
+        _git(self.repo, "add", "-f", "ignored_tracked.txt")
+        _git(self.repo, "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "add r5 files")
+        _git(self.repo, "config", "core.filemode", "false")
+        _git(self.repo, "config", "core.autocrlf", "input")
+        # Ensure disk file retains CRLF bytes even under core.autocrlf=input.
+        (self.repo / "crlf_in.txt").write_bytes(b"line1\r\nline2\r\n")
+        os.chmod(self.repo / "fm_mode.sh", 0o644)
+
+        snap_r5 = self.store.create_snapshot(label="r5", source_point=dict(type="run", runId="r110"), prompt="R5 rollback")
+        sess_r5 = self.store.plan_session(
+            snapshot_id=snap_r5["id"], mode="worktree", role="HOST",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        wt_r5 = Path(sess_r5["candidates"][0]["worktreePath"])
+        (wt_r5 / "ignored_tracked.txt").write_text("ign-cand\n", encoding="utf-8")
+        (wt_r5 / "fm_mode.sh").write_text("echo 2\n", encoding="utf-8")
+        os.chmod(wt_r5 / "fm_mode.sh", 0o755)
+        _git(wt_r5, "update-index", "--chmod=+x", "fm_mode.sh")
+        (wt_r5 / "crlf_in.txt").write_bytes(b"line1-cand\r\nline2\r\n")
+        (wt_r5 / "z_ro5" / "blocked.txt").write_text("b1-cand\n", encoding="utf-8")
+        self.store.bind_candidate(sess_r5["id"], "c1", status="completed")
+
+        idx_before = (self.repo / ".git" / "index").read_bytes()
+        ro5.chmod(0o555)
+        try:
+            with self.assertRaises(snap_mod.AdoptPreMutationError):
+                self.store.resolve_session(sess_r5["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=False)
+        finally:
+            ro5.chmod(0o755)
+        self.assertEqual((self.repo / "ignored_tracked.txt").read_text(encoding="utf-8"), "ign-v1\n")
+        self.assertEqual((self.repo / "fm_mode.sh").read_text(encoding="utf-8"), "echo 1\n")
+        self.assertEqual(stat.S_IMODE(os.lstat(self.repo / "fm_mode.sh").st_mode), 0o644)
+        self.assertEqual((self.repo / "crlf_in.txt").read_bytes(), b"line1\r\nline2\r\n")
+        self.assertEqual((self.repo / ".git" / "index").read_bytes(), idx_before)
+        _git(self.repo, "config", "--unset", "core.filemode")
+        _git(self.repo, "config", "--unset", "core.autocrlf")
+        self.store.resolve_session(sess_r5["id"], outcome="cancelled", cleanup=True)
+
+        # 2) C7: (a) writeStarted=False + unrelated edit STILL refuses finalize; (b) legacy missing writeStarted + backup + tree==backup is 'uncertain'.
+        sess_t = self.store.plan_session(
+            snapshot_id=snap_r5["id"], mode="worktree", role="HOST",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        wt_t = Path(sess_t["candidates"][0]["worktreePath"])
+        (wt_t / "fm_mode.sh").write_text("echo cand\n", encoding="utf-8")
+        self.store.bind_candidate(sess_t["id"], "c1", status="completed")
+        b_id = "preadopt-r5tristate"
+        snap_mod.create_snapshot(self.repo, b_id, message="r5 pre-write")
+        d_t = self.store.load()
+        for s in d_t["sessions"]:
+            if s["id"] == sess_t["id"]:
+                self.store._snapshot_candidate_worktree(s["id"], s["candidates"][0], base_sha=snap_r5["gitSha"])
+                s["pendingResolution"] = dict(
+                    outcome="selected", winnerId="c1", adopt=True,
+                    resultSha=s["candidates"][0]["resultSha"], backupId=b_id,
+                    recordMetrics=True, writeStarted=False,
+                )
+        self.store._write(d_t)
+        # Save an unrelated file -> writeStarted=False MUST still classify as unwritten and refuse finalize!
+        (self.repo / "unrelated_r5.txt").write_text("unrelated\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.store.resolve_session(sess_t["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True, confirm_pending="finalize")
+        (self.repo / "unrelated_r5.txt").unlink()
+        # Now drop writeStarted key to simulate legacy pendingResolution with existing backup and tree == backup -> 'uncertain'!
+        d_leg = self.store.load()
+        for s in d_leg["sessions"]:
+            if s["id"] == sess_t["id"]:
+                s["pendingResolution"].pop("writeStarted", None)
+        self.store._write(d_leg)
+        with self.assertRaises(RuntimeError):
+            self.store.resolve_session(sess_t["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        self.store.resolve_session(sess_t["id"], outcome="cancelled", cleanup=True, confirm_pending="abandon")
+
+        # 3) C6: Candidate committing a new gitlink then staging its removal (HEAD vs index cancel) is caught by unified _gitlink_changes!
+        dummy_sha = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        sess_gl = self.store.plan_session(
+            snapshot_id=snap_r5["id"], mode="worktree", role="HOST",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        wt_gl = Path(sess_gl["candidates"][0]["worktreePath"])
+        (wt_gl / "fm_mode.sh").write_text("echo src-edit\n", encoding="utf-8")
+        _git(wt_gl, "update-index", "--add", "--cacheinfo", f"160000,{dummy_sha},cancel_sub")
+        _git(wt_gl, "-c", "user.name=d", "-c", "user.email=d@local.invalid", "commit", "--no-gpg-sign", "-qm", "add cancel_sub")
+        _git(wt_gl, "rm", "--cached", "-q", "cancel_sub")
+        self.store.bind_candidate(sess_gl["id"], "c1", status="completed")
+        with self.assertRaises(RuntimeError):
+            self.store.resolve_session(sess_gl["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        self.assertTrue(wt_gl.exists())
+        snap_mod.remove_worktree(self.repo, str(wt_gl), allow_nested_git=True)
+
     def test_refuses_removing_user_worktree_outside_retry_root(self):
         with self.assertRaises(ValueError):
             remove_worktree(self.repo, str(self.repo))
