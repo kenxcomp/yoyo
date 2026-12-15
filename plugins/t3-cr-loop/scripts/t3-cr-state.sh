@@ -2383,6 +2383,8 @@ seal_aborted_round() {
     open(my $fh, "<:raw", $af) or die "cannot read $af\n"; local $/; my $obj = $J->decode(<$fh>); close $fh;
     if ($status eq "cancelled") {
       die "owner mismatch\n" unless ($obj->{ownerThreadId} // "") eq $owner;
+      die "cannot cancel a closed round: $obj->{status}\n"
+        unless $obj->{status} eq "active" || $obj->{status} eq "cancelled";
     }
     if ($obj->{status} eq "active") {
       $obj->{status} = $status;

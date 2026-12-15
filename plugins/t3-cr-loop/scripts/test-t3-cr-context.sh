@@ -122,7 +122,10 @@ grep -Fq 'test\|model a2 failed' "$TMP/first.md"
 grep -q 'C1' "$TMP/first.md"
 reject perl "$REPORT" wrong "$first"
 cp "$first/active_round.json" "$TMP/finished"
-state cancel-round "$first" --owner owner >/dev/null
+reject state cancel-round "$first" --owner owner
+cmp "$TMP/finished" "$first/active_round.json"
+# Simulate a contradictory seal without relying on cancellation to corrupt it.
+sed '/"status" *:/s/"finished"/"cancelled"/' "$TMP/finished" > "$first/active_round.json"
 reject perl "$REPORT" owner "$first"
 cp "$TMP/finished" "$first/active_round.json"
 git -C "$TMP/main repo" commit --allow-empty -qm move-base
