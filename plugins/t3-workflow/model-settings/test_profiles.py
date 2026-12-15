@@ -364,10 +364,10 @@ class ProfileTests(NativeFixture):
                 raise RuntimeError("injected crash after settingsCleanedTarget")
 
         with self.assertRaisesRegex(RuntimeError, "injected crash"):
-            downgrade.downgrade_role("DISPATCHER", repo=self.repo, _after_settings_hook=_boom)
+            downgrade.downgrade_role("DISPATCHER", repo=self.repo, models=models, _after_settings_hook=_boom)
 
-        # Resume cleanly under partial compatible snapshot
-        res_partial = downgrade.downgrade_role("DISPATCHER", repo=self.repo)
+        # Resume cleanly under partial compatible snapshot with live models
+        res_partial = downgrade.downgrade_role("DISPATCHER", repo=self.repo, models=models)
         self.assertTrue(res_partial["cacheRestored"])
         self.assertEqual(res_partial["targetVersion"], v14_partial)
         # <cache_dir>/active strictly has 2 keys and filtered versions (v15 excluded!)
@@ -449,7 +449,7 @@ class ProfileTests(NativeFixture):
         preview_rt = self.settings.change({"action": "preview", "version": v15_rt, "problem": "routine"})
         self.change("profile", scope="project", mode="best", follow=True,
                     version=v15_rt, problem="routine", comparison=preview_rt["comparison"])
-        res_prob = downgrade.downgrade_role("DISPATCHER", repo=self.repo)
+        res_prob = downgrade.downgrade_role("DISPATCHER", repo=self.repo, models=models)
         self.assertEqual(res_prob["targetVersion"], v14_dbg)
         raw_prob = self.settings.load()
         self.assertNotIn("HOST", raw_prob["profiles"][pkey]["roles"])
@@ -459,7 +459,7 @@ class ProfileTests(NativeFixture):
         self.assertEqual(batch(args_host3, self.settings, {})["targets"][0]["model"], self.a["id"])
 
         # Scenario D2 (C11): 14-role snapshot has a HOST case whose candidates all fail minAccepted ->
-        # downgrade converts unselectable HOST to custom while keeping genuinely selectable RED tracked!
+        # downgrade with live models converts unselectable HOST to custom while keeping selectable RED tracked!
         low_host = _case("HOST")
         low_host["minAccepted"] = 8
         for t in low_host["candidates"][0]["trials"]:
@@ -476,7 +476,7 @@ class ProfileTests(NativeFixture):
         preview_in = self.settings.change({"action": "preview", "version": v15_insuff, "problem": "routine"})
         self.change("profile", scope="project", mode="best", follow=True,
                     version=v15_insuff, problem="routine", comparison=preview_in["comparison"])
-        res_insuff = downgrade.downgrade_role("DISPATCHER", repo=self.repo)
+        res_insuff = downgrade.downgrade_role("DISPATCHER", repo=self.repo, models=models)
         self.assertEqual(res_insuff["targetVersion"], v14_insuff)
         raw_insuff = self.settings.load()
         self.assertNotIn("HOST", raw_insuff["profiles"][pkey]["roles"])
@@ -484,6 +484,40 @@ class ProfileTests(NativeFixture):
         args_host4 = SimpleNamespace(roles="HOST", capabilities=str(self.caps), id="post-dg-insuff",
                                      args=[], script=None, complex=False)
         self.assertEqual(batch(args_host4, self.settings, {})["targets"][0]["model"], self.a["id"])
+
+        # Scenario D4 (C11): README default CLI (NO --capabilities) on a 1-trial provisional non-default effort candidate
+        # converts unverified followed roles & undo tracking to custom while preserving saved models -> subsequent batch succeeds!
+        import subprocess
+        prov_host = _case("HOST")
+        prov_host["candidates"][0]["trials"] = [
+            {"effort": "high", "firstPass": 10, "accepted": 10, "retries": 0,
+             "workMicros": 200, "retryMicros": 0, "elapsedSeconds": 6},
+        ]
+        v14_prov = rec_cache.activate(
+            {"schema": 1, "asOf": today_str, "cases": [_case("RED"), prov_host]},
+            models, rec_cache.active(),
+        )
+        v15_prov = rec_cache.activate(
+            {"schema": 1, "asOf": today_str, "cases": [_case("RED"), _case("HOST"), _case("DISPATCHER")]},
+            models, v14_prov,
+        )
+        preview_pv = self.settings.change({"action": "preview", "version": v15_prov, "problem": "routine"})
+        self.change("profile", scope="project", mode="best", follow=True,
+                    version=v15_prov, problem="routine", comparison=preview_pv["comparison"])
+        cli_proc = subprocess.run(
+            ["python3", "-B", str(Path(__file__).resolve().parent / "panel.py"),
+             "downgrade-role", "DISPATCHER", "--repo", str(self.repo)],
+            check=True, capture_output=True, text=True,
+        )
+        cli_res = json.loads(cli_proc.stdout)
+        self.assertTrue(cli_res["readyForLegacyRestore"])
+        self.assertEqual(cli_res["targetVersion"], v14_prov)
+        raw_prov = self.settings.load()
+        self.assertNotIn(pkey, raw_prov.get("profiles", {}))
+        self.assertEqual(raw_prov["projects"][pkey]["HOST"]["model"], self.a["id"])
+        args_host_pv = SimpleNamespace(roles="HOST", capabilities=str(self.caps), id="post-dg-prov",
+                                       args=[], script=None, complex=False)
+        self.assertEqual(batch(args_host_pv, self.settings, {})["targets"][0]["model"], self.a["id"])
 
         # Scenario D3 (C11): 14-role snapshot has catalog drift vs active 15-role snapshot (or live models) ->
         # downgrade detects catalogDrifted=True and converts all followed roles to custom so batch never blocks on drift!

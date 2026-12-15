@@ -53,26 +53,31 @@ def check_plan(record):
     return head
 
 
-def start(repo, coordinator, task, launch, tier, record, *, group=None):
-    meta = launch["meta"]
-    state.identity(repo, meta, task, coordinator)
-    require(all(isinstance(meta[k], str) and meta[k].strip()
-                for k in ("taskTitle", "baseRef", "targetBranch")), "missing task or branch")
+def validate_launch_payload(repo, launch, *, expected_target_ref=None):
+    """Single source of truth for local-v2 launch payload validation shared by submit() and start() (C4)."""
+    require(isinstance(launch, dict), "launch payload must be a JSON object")
+    meta = launch.get("meta")
+    require(isinstance(meta, dict), "missing launch meta object")
+    require(all(isinstance(meta.get(k), str) and meta[k].strip()
+                for k in ("taskTitle", "baseRef", "targetBranch", "expectedBaseSha")),
+            "missing task or branch")
     require(state.git(repo, "check-ref-format", "--branch", meta["targetBranch"]) == meta["targetBranch"],
             "invalid target branch")
-    require(launch["goal"].strip() and launch["dirty"].strip() and
-            launch["branch"] and launch["branch"] != meta["targetBranch"],
+    require(isinstance(launch.get("goal"), str) and launch["goal"].strip()
+            and isinstance(launch.get("dirty"), str) and launch["dirty"].strip()
+            and isinstance(launch.get("branch"), str) and launch["branch"]
+            and launch["branch"] != meta["targetBranch"],
             "missing launch constraints or unsafe branch")
-    evidence = meta["completionEvidence"]
+    evidence = meta.get("completionEvidence")
     require(meta["baseRef"] and isinstance(evidence, list) and evidence and
             all(isinstance(x, str) and x.strip() for x in evidence), "missing evidence or baseline")
     require(state.git(repo, "rev-parse", "--verify", "--end-of-options",
                       meta["baseRef"] + "^{commit}") == meta["expectedBaseSha"], "base moved")
     require(state.git(repo, "check-ref-format", "--branch", launch["branch"]) == launch["branch"],
             "invalid task branch")
-    require(meta["workflowTier"] in ("tdd", "single-track", "small-direct"), "invalid workflow")
-    require(meta["workflowTier"] != "single-track" or meta.get("tddExemptReason", "").strip(),
-            "missing TDD exemption")
+    require(meta.get("workflowTier") in ("tdd", "single-track", "small-direct"), "invalid workflow")
+    require(meta["workflowTier"] != "single-track" or (isinstance(meta.get("tddExemptReason"), str)
+            and meta.get("tddExemptReason", "").strip()), "missing TDD exemption")
     require("taskThreadId" not in meta, "task thread is assigned only after launch")
     for key in ("uiMockupRef", "uiConstraints", "testCommand", "tddExemptReason"):
         require(isinstance(meta.get(key, ""), str), "invalid " + key)
@@ -80,17 +85,27 @@ def start(repo, coordinator, task, launch, tier, record, *, group=None):
     require(isinstance(ids, list) and all(isinstance(i, str) and i.strip() for i in ids),
             "invalid test IDs")
     for key in ("publishAuthorized", "implementationAuthorized", "hasTrellis"):
-        require(type(meta[key]) is bool, "expected boolean " + key)
+        require(type(meta.get(key)) is bool, "expected boolean " + key)
     direct = meta["workflowTier"] == "small-direct"
     require(not direct or meta["implementationAuthorized"], "direct requires authorization")
+    require("workspace" in launch, "missing workspace")
+    expected_root(repo, launch["workspace"])
+    if expected_target_ref is not None:
+        from .group_store import normalize_target_ref
+        require(normalize_target_ref(meta["targetBranch"]) == expected_target_ref,
+                "task targetBranch does not match project group targetRef")
+    return meta
+
+
+def start(repo, coordinator, task, launch, tier, record, *, group=None):
+    meta = validate_launch_payload(repo, launch, expected_target_ref=group["targetRef"] if group is not None else None)
+    state.identity(repo, meta, task, coordinator)
+    direct = meta["workflowTier"] == "small-direct"
     record.update(version=2 if group is not None else 1, task=task, coordinator=coordinator, branch=launch["branch"],
                   scope=state.scope_hash(meta), authorized=meta["implementationAuthorized"],
                   base=meta["expectedBaseSha"], expectedRoot=expected_root(repo, launch["workspace"]),
                   keepContext=True, direct=direct, workflowTier=meta["workflowTier"], tier=tier, history=[], project=state.project_key(repo))
     if group is not None:
-        from .group_store import normalize_target_ref
-        require(normalize_target_ref(meta["targetBranch"]) == group["targetRef"],
-                "task targetBranch does not match project group targetRef")
         record.update(groupId=group["groupId"], groupScopeId=group["groupScopeId"],
                       targetRef=group["targetRef"], writerRole="dispatcher")
     return meta["expectedBaseSha"]

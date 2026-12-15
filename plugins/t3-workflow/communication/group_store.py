@@ -281,118 +281,14 @@ def group_transaction(repo, target_ref, *, write=True):
             atomic_write_json(path, record)
 
 
-def is_pending_outbox(item):
-    """Single authoritative predicate for live undelivered outbox entries (C1 / I-11)."""
-    return (
-        isinstance(item, dict)
-        and not item.get("acked")
-        and item.get("state") != "superseded"
-        and "supersededByEpoch" not in item
-        and "supersededByLead" not in item
-    )
-
-
-def format_delivery(item):
-    """Single authoritative outbox wire view with serializedMessage, freshContext, and hostCall (C9)."""
-    if item is None:
-        return None
-    msg = encode(item["frozenPayload"])
-    fresh = bool(item.get("freshContext", False))
-    return {
-        **item,
-        "freshContext": fresh,
-        "serializedMessage": msg,
-        "hostCall": {
-            "tool": "t3_thread_send",
-            "args": {
-                "threadId": item.get("targetThreadId"),
-                "mode": "queue",
-                "clientRequestId": item["deliveryClientRequestId"],
-                "message": msg,
-                "freshContext": fresh,
-            },
-            "ackOutboxId": item["outboxId"],
-        },
-    }
-
-
-def make_command_wake_outbox(group, command_id, op):
-    """Build a single canonical command.wake outbox entry for the current active Dispatcher & epoch (C9)."""
-    from uuid import uuid4
-
-    return {
-        "outboxId": "ob-" + uuid4().hex[:12],
-        "kind": "command.wake",
-        "businessKey": f"command.wake:{group['groupId']}:{command_id}:e{group['epoch']}",
-        "targetThreadId": group["activeDispatcherThreadId"],
-        "epoch": group["epoch"],
-        "commandId": command_id,
-        "deliveryClientRequestId": str(uuid4()),
-        "frozenPayload": {
-            "kind": "command.wake",
-            "groupId": group["groupId"],
-            "commandId": command_id,
-            "op": op,
-            "epoch": group["epoch"],
-        },
-        "acked": False,
-        "createdAt": now_iso(),
-    }
-
-
-def ensure_queued_command_wakes(group, *, enqueue_refresh=None):
-    """Ensure every still-queued command has a live pending outbox item for the active Dispatcher (C9)."""
-    dispatcher = group.get("activeDispatcherThreadId")
-    if not dispatcher:
-        return []
-    outbox = group.setdefault("outbox", [])
-    created = []
-    for cid, cmd in sorted((group.get("commands") or {}).items(), key=lambda kv: kv[1].get("createdAt", "")):
-        if cmd.get("status") != "queued":
-            continue
-        if cmd.get("op") == "dispatcher.refresh":
-            if enqueue_refresh is not None:
-                enqueue_refresh(group, reason="explicit-command", command_id=cid)
-            continue
-        has_live = any(
-            is_pending_outbox(o) and o.get("kind") == "command.wake"
-            and o.get("commandId") == cid and o.get("targetThreadId") == dispatcher
-            and o.get("epoch") == group["epoch"]
-            for o in outbox
-        )
-        if not has_live:
-            item = make_command_wake_outbox(group, cid, cmd["op"])
-            outbox.append(item)
-            created.append(item)
-    return created
-
-
-def rebind_lead_outbox(group):
-    """Atomically supersede and rebind pending lead-window notifications to current leadThreadId (C1)."""
-    from uuid import uuid4
-
-    outbox = group.setdefault("outbox", [])
-    lead = group["leadThreadId"]
-    rebound = []
-    for o in list(outbox):
-        if not is_pending_outbox(o):
-            continue
-        if o.get("kind") == "notification.deliver" and o.get("targetThreadId") != lead:
-            o["supersededByLead"] = lead
-            new_item = {
-                "outboxId": "ob-" + uuid4().hex[:12],
-                "kind": "notification.deliver",
-                "businessKey": o["businessKey"] + f":lead:{lead[:8]}",
-                "targetThreadId": lead,
-                "epoch": group["epoch"],
-                "deliveryClientRequestId": str(uuid4()),
-                "frozenPayload": o["frozenPayload"],
-                "acked": False,
-                "createdAt": now_iso(),
-            }
-            outbox.append(new_item)
-            rebound.append(new_item)
-    return rebound
+from .group_outbox import (  # noqa: F401
+    enqueue_refresh_outbox,
+    ensure_queued_command_wakes,
+    format_delivery,
+    is_pending_outbox,
+    make_command_wake_outbox,
+    rebind_lead_outbox,
+)
 
 
 def normalize_worktree_path(path_str):

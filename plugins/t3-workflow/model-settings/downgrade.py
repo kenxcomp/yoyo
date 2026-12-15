@@ -71,9 +71,9 @@ def _create_backup(settings_path, cache_root):
 
 
 def _runtime_covered_by_problem_mode(data, target_version, models):
-    """Exact runtime resolvability check matching profiles.resolve() when live models are available (C11)."""
+    """Exact runtime resolvability check matching profiles.resolve(); without live models, return {} (safe custom conversion, C11)."""
     if not target_version or models is None:
-        return None
+        return {}
     import profiles as prof_mod
     from recommendations import panel as rec_panel
 
@@ -92,11 +92,10 @@ def _runtime_covered_by_problem_mode(data, target_version, models):
 
 
 def _effective_covered(problem, mode, covered_roles, covered_by_problem, runtime_by_pm):
+    # Only roles verified resolvable against a live catalog stay tracked; offline downgrade converts followed roles to custom (C11).
     if runtime_by_pm is not None:
         return set(runtime_by_pm.get((problem or "routine", mode or "best")) or ())
-    if problem and isinstance(covered_by_problem, dict):
-        return set(covered_by_problem.get(problem) or ())
-    return set(covered_roles)
+    return set()
 
 
 def _strip_role_from_profile(profile, role, target_version, covered_roles, covered_by_problem,

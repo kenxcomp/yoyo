@@ -82,7 +82,7 @@ if [ "$MODE" != uninstall ]; then
            retry/web/{index.html,style.css,app.js} \
            recommendations/{__init__,cache,evidence,panel}.py \
            policy/{__init__,preferences,routing,dispatch,standard,test_gate,test_scope,tdd}.py \
-           communication/{__init__,contracts,delivery,state,cards,store,evidence,group_store,groups,group_receipts,group_commands,group_cli}.py \
+           communication/{__init__,contracts,delivery,state,cards,store,evidence,group_outbox,group_store,groups,group_receipts,group_commands,group_cli}.py \
            observability/{__init__,__main__,report,store,insights,quality,quality_report,comparisons,retention,contribution,contribution_report,review_evidence,review_stats}.py \
            references/{communication,legacy-coordinator,test-scope,stage2,stage3,delivery,incident,insights,contributions,observability,model-calibration,policy,standard}.md \
            references/recommend-example.json references/{command,event,risk,strategy,quality-event,disposition,test-policy,group-command,group-notification,group-cleanup-receipt}.schema.json; do

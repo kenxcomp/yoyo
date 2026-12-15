@@ -325,13 +325,14 @@ def _project_v2_task(repo, scope_id, task_id, entry):
                     out["flowEvent"] = rec["event"]
                 if rec.get("command") and rec["command"].get("stage"):
                     out["stage"] = rec["command"]["stage"]
-                if out.get("status") == "queued":
-                    if rec.get("event") == "task.completed":
+                if rec.get("event") == "task.completed":
+                    if out.get("status") not in ("settled", "closed"):
                         out["status"] = "completed"
-                    elif rec.get("run"):
+                elif rec.get("run"):
+                    if out.get("status") not in ("settled", "closed"):
                         out["status"] = "running"
-                    elif rec.get("command"):
-                        out["status"] = "prepared"
+                elif rec.get("command") and out.get("status") == "queued":
+                    out["status"] = "prepared"
     except Exception:
         pass
     return out

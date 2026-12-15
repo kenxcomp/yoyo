@@ -122,10 +122,29 @@ lookup_group_target_ref_readonly() {
 lookup_group_status_readonly() {
   _lgs_common="$1"
   _lgs_gid="$2"
+  _lgs_tref="${3:-}"
   [ -n "$_lgs_common" ] && [ -n "$_lgs_gid" ] && [ -d "$_lgs_common/t3-project-groups-v1/groups" ] || return 0
-  perl -MJSON::PP -e '
+  perl -MJSON::PP -MDigest::SHA=sha256_hex -e '
     use strict; use warnings;
-    my ($gdir, $gid) = @ARGV;
+    my ($gdir, $gid, $tref) = @ARGV;
+    # Single authoritative branch-ref check: a grouped session is active ONLY if targetRef is STILL owned
+    # by this exact groupId with status=active (never reactivated after close + recreate on same branch, C19).
+    if (defined $tref && length $tref) {
+      my $f = "$gdir/" . sha256_hex($tref) . ".json";
+      if (!-f $f || -l $f) {
+        print "closed\n";
+        exit 0;
+      }
+      open my $fh, "<:raw", $f or do { print "closed\n"; exit 0; };
+      local $/; my $raw = <$fh>; close $fh;
+      my $d = eval { JSON::PP->new->utf8->decode($raw) };
+      if (ref($d) ne "HASH" || ($d->{groupId} // "") ne $gid || ($d->{status} // "active") ne "active") {
+        print "closed\n";
+        exit 0;
+      }
+      print "active\n";
+      exit 0;
+    }
     for my $f (sort glob("$gdir/*.json")) {
       next if -l $f || !-f $f;
       open my $fh, "<:raw", $f or next;
@@ -137,7 +156,8 @@ lookup_group_status_readonly() {
         exit 0;
       }
     }
-  ' -- "$_lgs_common/t3-project-groups-v1/groups" "$_lgs_gid"
+    print "closed\n";
+  ' -- "$_lgs_common/t3-project-groups-v1/groups" "$_lgs_gid" "$_lgs_tref"
 }
 
 # Resolve project root directory under base_state_dir() WITHOUT creating any files.
@@ -1790,7 +1810,7 @@ case "$CMD" in
     fi
     _gclosed=0
     if [ -n "$RESOLVED_GROUP_ID" ] && [ -n "$GIT_COMMON_DIR" ]; then
-      _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" 2>/dev/null || true)
+      _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" 2>/dev/null || true)
       [ "$_gst" = "closed" ] && _gclosed=1
     fi
     run_auto_perl status "$_target" "$PROJECT_KEY" "$RESOLVED_COORD_KEY" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" "$SESS_ARG" "$_gclosed"
@@ -1807,7 +1827,7 @@ case "$CMD" in
     fi
     _gclosed=0
     if [ -n "$RESOLVED_GROUP_ID" ] && [ -n "$GIT_COMMON_DIR" ]; then
-      _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" 2>/dev/null || true)
+      _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" 2>/dev/null || true)
       [ "$_gst" = "closed" ] && _gclosed=1
     fi
     run_auto_perl show "$_target" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" "$SESS_ARG" "$_gclosed"
@@ -1837,9 +1857,9 @@ case "$CMD" in
   enable)
     discover_session_target "$COORD_ARG" "" "enable" "$GROUP_ARG" "$TARGET_REF_ARG"
     if [ -n "$RESOLVED_GROUP_ID" ] && [ -n "$GIT_COMMON_DIR" ]; then
-      _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" 2>/dev/null || true)
+      _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" 2>/dev/null || true)
       if [ "$_gst" = "closed" ]; then
-        die "cannot enable autonomous mode for closed project group $RESOLVED_GROUP_ID"
+        die "cannot enable autonomous mode for closed or replaced project group $RESOLVED_GROUP_ID"
       fi
     fi
     if [ "${T3_AUTO_LOCK_HELD:-0}" != "1" ]; then
