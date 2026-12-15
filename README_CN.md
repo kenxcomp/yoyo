@@ -28,7 +28,7 @@
 )
 ```
 
-检查结果应有 11 行 `OK`，每行对应一个技能。安装脚本会在 `~/.agents/skills/` 下创建符号链接，请保留克隆的仓库目录。如需开启 Claude Code / Antigravity / Codex 进程级分层测试硬护栏（仅对活跃 Yoyo 任务生效，防长上下文失忆误跑全量、同提交不重复全量、最终异常强制记录根因，不影响普通开发），在安装 `t3-workflow` 时附加 `--with-hooks`（或单独运行 `python3 -B plugins/t3-workflow/scripts/t3-test-gate.py install-hooks --all`；自定义测试脚本可在仓库放 `.t3-test-policy.json` 或在 `~/.config/t3-workflow/test-policy.json` 按项目覆盖）。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
+检查结果应有 12 行 `OK`，每行对应一个技能。安装脚本会在 `~/.agents/skills/` 下创建符号链接，请保留克隆的仓库目录。如需开启 Claude Code / Antigravity / Codex 进程级分层测试硬护栏（仅对活跃 Yoyo 任务生效，防长上下文失忆误跑全量、同提交不重复全量、最终异常强制记录根因，不影响普通开发），在安装 `t3-workflow` 时附加 `--with-hooks`（或单独运行 `python3 -B plugins/t3-workflow/scripts/t3-test-gate.py install-hooks --all`；自定义测试脚本可在仓库放 `.t3-test-policy.json` 或在 `~/.config/t3-workflow/test-policy.json` 按项目覆盖）。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
 
 > 用 `/t3-model-settings` 打开当前项目的模型设置。
 
@@ -87,7 +87,8 @@
 | 统筹一个功能的交付 | [`/t3-branch-coordinator`](plugins/t3-workflow) | 明确目标分支和验收条件。较大的任务在同一工作树中依次完成规划、开发和审查。 |
 | 让测试独立于实现 | [`/t3-tdd-adversarial`](plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md) | Blue 写实现，Red 在独立工作树中写测试，验证测试能在修复前失败、修复后通过。 |
 | 审查分支并修复问题 | [`/t3-cr-loop`](plugins/t3-cr-loop) | 首轮由多个模型联合审查，后续由单个模型复查改动并做最终确认。默认在本地结束。 |
-| 排查通信开销 | [`/t3-insights`](plugins/t3-workflow/references/insights.md) | 查看项目在本机记录的统计数据和优化建议，不会修改设置。 |
+| 对结果不满意，打断点换多模型重试 | [`/t3-retry`](plugins/t3-workflow/skills/t3-retry/SKILL.md) | 冻结对话锚点与隐藏 Git 树快照，批量勾选多个模型并发 Fork（改代码自动隔离临时工作树），对比 Diff 采纳胜出结果，并将胜率与换模流向反哺 `/t3-insights` 和 `/t3-model-settings`。 |
+| 排查通信开销与对比模型实测 | [`/t3-insights`](plugins/t3-workflow/references/insights.md) | 查看项目在本机记录的统计数据、UI/重试胜率与优化建议，不会修改设置。 |
 
 第一次体验可以在有提交的功能分支上运行 `/t3-cr-loop`。规划和代码审查在首次运行时会分别引导你配置模型并授权服务商。要在本地合并，使用 `/t3-cr-loop-merge`。要推送并创建或更新 PR，使用 `/t3-cr-loop-pr`。
 

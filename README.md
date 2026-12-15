@@ -28,7 +28,7 @@ Open a terminal in the directory where you want to keep Yoyo. Run the following 
 )
 ```
 
-Look for 11 `OK` lines, one per skill. The installers create symlinks in `~/.agents/skills/`, so keep the cloned directory in place. To enable process-level tiered test-gate hooks across Claude Code, Antigravity and Codex (an engineering guardrail that blocks mid-task full suites, deduplicates same-HEAD final runs, and requires root-cause diagnosis on unexpected final failures inside active Yoyo workflows, while leaving normal work untouched), install `t3-workflow` with `--with-hooks` (or run `python3 -B plugins/t3-workflow/scripts/t3-test-gate.py install-hooks --all`; optionally add `.t3-test-policy.json` in a repo or `~/.config/t3-workflow/test-policy.json` for custom test runners). In T3 Code, select **Restart agent session**, then try this prompt in your project.
+Look for 12 `OK` lines, one per skill. The installers create symlinks in `~/.agents/skills/`, so keep the cloned directory in place. To enable process-level tiered test-gate hooks across Claude Code, Antigravity and Codex (an engineering guardrail that blocks mid-task full suites, deduplicates same-HEAD final runs, and requires root-cause diagnosis on unexpected final failures inside active Yoyo workflows, while leaving normal work untouched), install `t3-workflow` with `--with-hooks` (or run `python3 -B plugins/t3-workflow/scripts/t3-test-gate.py install-hooks --all`; optionally add `.t3-test-policy.json` in a repo or `~/.config/t3-workflow/test-policy.json` for custom test runners). In T3 Code, select **Restart agent session**, then try this prompt in your project.
 
 > Open `/t3-model-settings` for this project.
 
@@ -87,7 +87,8 @@ The [Yoyo marketplace](.agents/plugins/marketplace.json) includes [T3 Workflow](
 | Coordinate a feature | [`/t3-branch-coordinator`](plugins/t3-workflow) | Define the target branch and acceptance criteria. Larger tasks move through planning, implementation and review in the same worktree. |
 | Test an implementation independently | [`/t3-tdd-adversarial`](plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md) | Blue writes the implementation and Red writes tests in separate worktrees. Verify that the tests fail before the fix and pass afterwards. |
 | Review a branch and fix findings | [`/t3-cr-loop`](plugins/t3-cr-loop) | Multiple models review the first diff. A single reviewer checks fixes and confirms the final result. The default command stops locally. |
-| Find communication overhead | [`/t3-insights`](plugins/t3-workflow/references/insights.md) | Inspect local measurements for a project and review suggestions without changing settings. |
+| Retry from a breakpoint across models | [`/t3-retry`](plugins/t3-workflow/skills/t3-retry/SKILL.md) | Freeze a conversation anchor plus hidden Git tree snapshot, batch-fork multiple models (with isolated worktrees for code edits), adopt the winner and feed win-rate metrics back into `/t3-insights` and `/t3-model-settings`. |
+| Find communication overhead | [`/t3-insights`](plugins/t3-workflow/references/insights.md) | Inspect local measurements, UI/retry comparison win rates and replacement flows without changing settings. |
 
 For a first run, try `/t3-cr-loop` on a branch with committed changes. Planning and review each have a first-run setup for models and provider access. Use `/t3-cr-loop-merge` for a local merge or `/t3-cr-loop-pr` to push and open or update a pull request.
 

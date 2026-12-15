@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>T3 Retry Studio</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <div class="brand">
+      <div class="mark" aria-hidden="true">R</div>
+      <div>
+        <span class="eyebrow">T3 Workflow</span>
+        <h1 id="title">多模型断点快照与批量重试</h1>
+      </div>
+      <span id="meta" class="pill"></span>
+    </div>
+    <div class="bar-actions">
+      <span id="personalBadge" class="pill accent" hidden></span>
+      <button id="reload" class="ghost" type="button">刷新</button>
+    </div>
+  </header>
+
+  <div id="loading" class="loading" role="status">正在加载本地重试面板…</div>
+
+  <main id="app" class="grid" hidden>
+    <section class="card" id="snapshotCard">
+      <div class="card-head">
+        <h2 id="snapHeading">1. 断点快照与回退锚点</h2>
+        <span class="hint" id="snapHint">同时锁定对话锚点（runId / checkpoint）与 Git 隐藏树快照，不改动暂存区。</span>
+      </div>
+      <div class="form-row">
+        <label class="field">
+          <span id="anchorLabel">回退锚点</span>
+          <select id="anchorSelect"></select>
+        </label>
+        <label class="field" id="customCpWrap" hidden>
+          <span id="cpLabel">Checkpoint ID</span>
+          <input id="customCp" type="text" placeholder="checkpoint-id">
+        </label>
+        <label class="field">
+          <span id="snapLabelTitle">断点名称</span>
+          <input id="snapLabel" type="text" maxlength="64" placeholder="例如：重构前 / 第 3 轮回答前">
+        </label>
+        <label class="field grow">
+          <span id="snapNoteTitle">备注（可选）</span>
+          <input id="snapNote" type="text" maxlength="160" placeholder="记录不满意的点或上下文背景">
+        </label>
+      </div>
+      <label class="field full">
+        <span id="snapPromptTitle">原始需求（可选；标记评测候选时必填，便于后续回放导出）</span>
+        <textarea id="snapPrompt" rows="2" placeholder="粘贴触发本轮的原始用户请求…"></textarea>
+      </label>
+      <div class="form-row align-center">
+        <label class="check"><input id="snapEval" type="checkbox"><span id="snapEvalText">标记为二期评测题候选</span></label>
+        <button id="createSnap" class="primary" type="button">打断点快照</button>
+      </div>
+      <div id="snapshotList" class="list"></div>
+    </section>
+
+    <section class="card" id="composerCard">
+      <div class="card-head">
+        <h2 id="composerHeading">2. 手动批量选择重试模型</h2>
+        <span class="hint" id="composerHint">基于所选断点并发 Fork，改代码模式自动为每个候选分配独立临时 Worktree。</span>
+      </div>
+      <div class="form-row">
+        <label class="field">
+          <span id="targetSnapLabel">基于断点</span>
+          <select id="targetSnap"></select>
+        </label>
+        <label class="field">
+          <span id="modeLabel">隔离模式</span>
+          <select id="modeSelect">
+            <option value="worktree">改代码全隔离（独立临时 Worktree）</option>
+            <option value="readonly">纯对话 / 方案对比（零 Worktree）</option>
+          </select>
+        </label>
+        <label class="field">
+          <span id="roleLabel">归属角色</span>
+          <select id="roleSelect"></select>
+        </label>
+        <label class="field">
+          <span id="problemLabel">问题类型</span>
+          <select id="problemSelect"></select>
+        </label>
+        <label class="field">
+          <span id="reasonLabel">触发原因</span>
+          <select id="reasonSelect"></select>
+        </label>
+      </div>
+      <div class="form-row align-center">
+        <label class="field">
+          <span id="comboLabel">常用救场组合</span>
+          <div class="inline">
+            <select id="comboSelect"></select>
+            <button id="saveCombo" class="ghost" type="button">存为组合</button>
+            <button id="deleteCombo" class="ghost danger" type="button">删除</button>
+          </div>
+        </label>
+        <label class="check"><input id="blindMode" type="checkbox"><span id="blindText">盲测模式（揭晓前隐藏模型名）</span></label>
+        <label class="check"><input id="sessionEval" type="checkbox"><span id="sessionEvalText">沉淀为评测候选</span></label>
+      </div>
+      <label class="field full">
+        <span id="originPromptLabel">原始需求（未选含原始需求的断点且无补充约束时必填；标为评测候选时同样必填）</span>
+        <textarea id="sessionOriginPrompt" rows="2" placeholder="输入本轮要回放的原始用户需求（已选含原始需求的断点时可留空）…"></textarea>
+      </label>
+      <label class="field full">
+        <span id="promptLabel">补充重试约束（可选，会附加在原始需求后）</span>
+        <textarea id="retryPrompt" rows="2" placeholder="可选：补充额外约束（如“使用 TDD”）…"></textarea>
+      </label>
+      <div id="modelMatrix" class="matrix"></div>
+      <div class="form-row align-center space-between">
+        <span id="selectedCount" class="hint"></span>
+        <button id="planBtn" class="primary" type="button">创建批量重试计划</button>
+      </div>
+      <div id="dispatchBox" class="dispatch-box" hidden>
+        <div class="dispatch-head">
+          <strong id="dispatchTitle">批量重试计划已就绪</strong>
+          <button id="copyDispatch" class="ghost" type="button">复制派发指令</button>
+        </div>
+        <pre id="dispatchCmd"></pre>
+      </div>
+    </section>
+
+    <section class="card full-span" id="sessionsCard">
+      <div class="card-head">
+        <h2 id="sessionsHeading">3. 重试对比、采纳与评测导出</h2>
+        <span class="hint" id="sessionsHint">对比结果与 Diff，选出主观满意的胜出分支并自动记录对比指标反哺模型设置。</span>
+      </div>
+      <div id="sessionList" class="sessions"></div>
+    </section>
+  </main>
+
+  <dialog id="evalDialog">
+    <h3 id="evalTitle">二期私有评测题导出 JSON（Eval Case v1）</h3>
+    <pre id="evalJson"></pre>
+    <div class="dialog-actions">
+      <button id="copyEval" class="primary" type="button">复制 JSON</button>
+      <button id="closeEval" class="ghost" type="button">关闭</button>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

@@ -96,8 +96,9 @@ Disabling the mode removes the patrol and produces a Chinese audit report with t
 
 | Skill | Role |
 | --- | --- |
-| `t3-model-settings` | Local model, effort and preset editor across the workflow. |
-| [`t3-insights`](references/insights.md) | Reads local workflow measurements and suggests improvements. |
+| `t3-model-settings` | Local model, effort, preset and personal comparison calibration editor across the workflow. |
+| [`t3-retry`](skills/t3-retry/SKILL.md) | Dual-dimensional breakpoints (context anchor + Git snapshot), isolated multi-model batch fork retries, adoption and comparison metrics. |
+| [`t3-insights`](references/insights.md) | Reads local workflow measurements, UI/retry comparisons and suggests improvements. |
 | `t3-handoff` | Sends a finalized design or plan to a coordinator, optionally starting a new thread. |
 | `t3-branch-coordinator` | Defines acceptance criteria and routes tasks through design, implementation and review. |
 | `t3-tdd-adversarial` | Separates implementation and testing across worktrees and verifies each red-to-green result. |
@@ -106,7 +107,7 @@ Disabling the mode removes the patrol and produces a Chinese audit report with t
 
 ## Installation
 
-Run these commands from the Yoyo checkout to link the seven skills into `~/.agents/skills/`.
+Run these commands from the Yoyo checkout to link the eight skills into `~/.agents/skills/`.
 
 ```bash
 bash plugins/t3-workflow/scripts/install-skills.sh
