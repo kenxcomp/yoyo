@@ -16,7 +16,6 @@ from .snapshots import (
     REF_PREFIX,
     AdoptPreMutationError,
     adopt_worktree,
-    adoption_already_landed,
     candidate_diff,
     capture_tree_commit,
     commit_exists,
@@ -27,6 +26,7 @@ from .snapshots import (
     delete_snapshot,
     index_commit_sha_of,
     index_tree_sha_of,
+    pending_adoption_state,
     pin_snapshot_ref,
     remove_worktree,
     repo_paths,
@@ -191,6 +191,11 @@ class RetryStore:
         data = json.loads(self.path.read_text(encoding="utf-8"))
         if data.get("version") != 1:
             raise ValueError("unsupported retry state version")
+        # Hydrate dispatchPrompt for pre-upgrade sessions so readonly forks always carry the read-only guardrail.
+        for sess in data.get("sessions", []):
+            raw_prompt = (sess.get("prompt") or "").strip()
+            if not (sess.get("dispatchPrompt") or "").strip() and raw_prompt:
+                sess["dispatchPrompt"] = _build_dispatch_prompt(sess.get("mode", "readonly"), raw_prompt)
         return data
 
     def _write(self, data):
@@ -468,7 +473,7 @@ class RetryStore:
                 if status == "running":
                     if outcome:
                         raise ValueError(f"cannot claim candidate after session resolved as {outcome}")
-                    if not (session.get("prompt") or "").strip():
+                    if not (session.get("prompt") or "").strip() or not (session.get("dispatchPrompt") or "").strip():
                         raise ValueError("session has an empty prompt; recreate the retry session with a non-empty request")
                 if status not in VALID_CANDIDATE_TRANSITIONS[cur]:
                     raise ValueError(f"illegal candidate status transition: {cur} -> {status}")
@@ -502,6 +507,7 @@ class RetryStore:
                 "sessionOutcome": outcome,
                 "sessionStatus": session.get("status", ""),
                 "sessionCancelled": outcome == "cancelled",
+                "dispatchPrompt": session.get("dispatchPrompt", ""),
             }
 
     def session_diffs(self, session_id):
@@ -641,14 +647,25 @@ class RetryStore:
 
             pending = session.get("pendingResolution")
             abandoning_pending = False
+            pending_state = None
+            pending_backup_ref = ""
             if pending:
+                orig_bid = pending.get("backupId", "")
+                pending_backup_ref = (REF_PREFIX + orig_bid) if orig_bid else ""
+                pending_state = pending_adoption_state(
+                    self.repo, pending.get("resultSha", ""), session.get("snapshotSha", ""), pending_backup_ref,
+                )
                 if outcome == "cancelled" and not winner_id and not adopt:
-                    # Allow abandoning a pending resolution ONLY after confirming the adoption never landed on disk.
-                    pending_sha = pending.get("resultSha", "")
-                    if pending_sha and adoption_already_landed(self.repo, pending_sha, session.get("snapshotSha", "")):
+                    # Allow abandoning a pending resolution ONLY when confirmed unwritten (never landed and never uncertain).
+                    if pending_state == "landed":
                         raise ValueError(
                             f"session {session_id} pending adoption for {pending.get('winnerId')} has already landed "
                             f"in the checkout; retry the original resolution to finalize it"
+                        )
+                    if pending_state != "unwritten":
+                        raise ValueError(
+                            f"cannot cancel pending adoption for {pending.get('winnerId')}: checkout state is uncertain "
+                            f"relative to pre-adopt backup {pending_backup_ref or '(missing)'}; inspect backup or retry original resolution"
                         )
                     abandoning_pending = True
                 elif (pending.get("outcome") != outcome
@@ -657,7 +674,7 @@ class RetryStore:
                     raise ValueError(
                         f"session {session_id} has an unfinished resolution for {pending.get('outcome')} "
                         f"(winner={pending.get('winnerId') or 'none'}); retry the same resolution to finish, "
-                        f"or cancel if the adoption has not landed"
+                        f"or cancel if the adoption is confirmed unwritten"
                     )
 
             winner = None
@@ -712,9 +729,9 @@ class RetryStore:
                 orig_backup_ref = REF_PREFIX + orig_backup_id
                 has_orig_backup = bool(pending) and commit_exists(self.repo, orig_backup_ref)
 
-                # C6: Nested-git / snapshot errors MUST still block resuming if adoption has NOT already landed.
+                # C6: Nested-git / snapshot errors MUST still block resuming unless adoption is confirmed already landed.
                 if winner.get("snapshotError"):
-                    if pending and has_orig_backup and adoption_already_landed(self.repo, target_sha, session["snapshotSha"]):
+                    if pending and has_orig_backup and pending_state == "landed":
                         orig_sha = commit_sha_of(self.repo, orig_backup_ref)
                         orig_idx_commit = index_commit_sha_of(self.repo, orig_backup_ref)
                         orig_idx_tree = index_tree_sha_of(self.repo, orig_backup_ref)
@@ -731,7 +748,7 @@ class RetryStore:
                         session["preAdoptRef"] = orig_backup_ref
                         session["preAdoptIndexCommitSha"] = orig_idx_commit
                     else:
-                        if pending:
+                        if pending and pending_state == "unwritten":
                             session.pop("pendingResolution", None)
                             self._write(data)
                         raise RuntimeError(f"cannot adopt winner: {winner['snapshotError']}")
@@ -750,12 +767,13 @@ class RetryStore:
                     try:
                         adopt_info = adopt_worktree(self.repo, target_sha, session["snapshotSha"], run_backup_id)
                     except AdoptPreMutationError:
-                        # Checkout was strictly untouched: clear pending intent on BOTH first and resumed attempts.
-                        session.pop("pendingResolution", None)
-                        self._write(data)
+                        # Clear pendingResolution ONLY when no prior attempt wrote (first attempt or confirmed unwritten).
+                        if (not pending) or pending_state == "unwritten":
+                            session.pop("pendingResolution", None)
+                            self._write(data)
                         raise
                     except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
-                        if not has_orig_backup and not adoption_already_landed(self.repo, target_sha, session["snapshotSha"]):
+                        if not pending and not commit_exists(self.repo, orig_backup_ref):
                             session.pop("pendingResolution", None)
                             self._write(data)
                         raise

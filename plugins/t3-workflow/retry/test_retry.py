@@ -1349,6 +1349,161 @@ class RetryEngine(unittest.TestCase):
         self.assertEqual(res_rm2["cleanedWorktrees"], ["c1"])
         self.assertFalse(wt_rm.exists())
 
+    def test_cycle2_round2_dir_to_file_mode_full_preimage_uncertain_pending_and_legacy_dispatch(self):
+        from retry import snapshots as snap_mod
+
+        # 1) C11: Directory-to-file replacement AND group-exec-only (0o650, Git 100644) file both adopt cleanly.
+        (self.repo / "x").mkdir()
+        (self.repo / "x" / "a.txt").write_text("inside dir\n", encoding="utf-8")
+        (self.repo / "gexec.txt").write_text("v1\n", encoding="utf-8")
+        _git(self.repo, "add", "x/a.txt", "gexec.txt")
+        _git(self.repo, "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "add dir x and gexec")
+        os.chmod(self.repo / "gexec.txt", 0o650)
+
+        snap_c11 = self.store.create_snapshot(label="c11", source_point=dict(type="run", runId="r80"), prompt="Replace dir x and edit gexec")
+        sess_c11 = self.store.plan_session(
+            snapshot_id=snap_c11["id"], mode="worktree", role="HOST",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        wt_c11 = Path(sess_c11["candidates"][0]["worktreePath"])
+        (wt_c11 / "x" / "a.txt").unlink()
+        (wt_c11 / "x").rmdir()
+        (wt_c11 / "x").write_text("now a regular file\n", encoding="utf-8")
+        (wt_c11 / "gexec.txt").write_text("v2\n", encoding="utf-8")
+        self.store.bind_candidate(sess_c11["id"], "c1", status="completed")
+
+        res_c11 = self.store.resolve_session(sess_c11["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        self.assertTrue(res_c11["adopted"]["applied"] and not res_c11["adopted"]["empty"])
+        self.assertTrue((self.repo / "x").is_file() and not (self.repo / "x").is_dir())
+        self.assertEqual((self.repo / "x").read_text(encoding="utf-8"), "now a regular file\n")
+        self.assertEqual((self.repo / "gexec.txt").read_text(encoding="utf-8"), "v2\n")
+
+        # 2) C5: External editor save to duplicate block 1 AFTER _verify_live_paths_unchanged fails atomically
+        #    on BOTH direct apply and 3-way merged apply without hunk-shifting into block 2.
+        dup_text = (
+            "def first():\n    x = 1\n    y = 2\n    return x + y\n\n"
+            "def second():\n    x = 1\n    y = 2\n    return x + y\n\n"
+            "def tail():\n    return 0\n"
+        )
+        (self.repo / "dup_race.py").write_text(dup_text, encoding="utf-8")
+        _git(self.repo, "add", "dup_race.py")
+        _git(self.repo, "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "add dup_race")
+        snap_c5 = self.store.create_snapshot(label="c5", source_point=dict(type="run", runId="r81"), prompt="Edit first block")
+        sess_c5 = self.store.plan_session(
+            snapshot_id=snap_c5["id"], mode="worktree", role="HOST",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        wt_c5 = Path(sess_c5["candidates"][0]["worktreePath"])
+        (wt_c5 / "dup_race.py").write_text(dup_text.replace("x = 1", "x = 10", 1), encoding="utf-8")
+        self.store.bind_candidate(sess_c5["id"], "c1", status="completed")
+
+        real_verify = snap_mod._verify_live_paths_unchanged
+        for mode_label, pre_live_text in (
+            ("direct", dup_text),
+            ("three-way", dup_text.replace("return 0", "return 42")),
+        ):
+            (self.repo / "dup_race.py").write_text(pre_live_text, encoding="utf-8")
+            ext_saved = pre_live_text.replace("x = 1", "x = 99", 1)
+
+            def verify_then_editor_save(top, live_sha, target_paths, backup_ref):
+                real_verify(top, live_sha, target_paths, backup_ref)
+                (self.repo / "dup_race.py").write_text(ext_saved, encoding="utf-8")
+
+            with patch.object(snap_mod, "_verify_live_paths_unchanged", side_effect=verify_then_editor_save):
+                with self.assertRaises(snap_mod.AdoptPreMutationError, msg=mode_label):
+                    self.store.resolve_session(sess_c5["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=False)
+            # Block 2 MUST stay `x = 1` (never shifted into block 2), editor edit on block 1 preserved, index clean.
+            actual = (self.repo / "dup_race.py").read_text(encoding="utf-8")
+            self.assertEqual(actual, ext_saved, msg=mode_label)
+            self.assertEqual(actual.count("x = 1\n"), 1, msg=mode_label)
+            self.assertEqual(_git(self.repo, "diff", "--cached", "--name-only").stdout.strip(), "")
+            st_c5 = next(s for s in self.store.load()["sessions"] if s["id"] == sess_c5["id"])
+            self.assertNotIn("pendingResolution", st_c5, msg=mode_label)
+        (self.repo / "dup_race.py").write_text(dup_text, encoding="utf-8")
+        self.store.resolve_session(sess_c5["id"], outcome="cancelled", cleanup=True)
+
+        # 3) C7: (a) Lock acquisition OSError clears pendingResolution on first attempt.
+        (self.repo / "f1.txt").write_text("one\n", encoding="utf-8")
+        (self.repo / "f2.txt").write_text("two\n", encoding="utf-8")
+        _git(self.repo, "add", "f1.txt", "f2.txt")
+        _git(self.repo, "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "add f1 f2")
+        snap_c7 = self.store.create_snapshot(label="c7", source_point=dict(type="run", runId="r82"), prompt="Edit f1 and f2")
+        sess_c7 = self.store.plan_session(
+            snapshot_id=snap_c7["id"], mode="worktree", role="HOST",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        wt_c7 = Path(sess_c7["candidates"][0]["worktreePath"])
+        (wt_c7 / "f1.txt").write_text("one-cand\n", encoding="utf-8")
+        (wt_c7 / "f2.txt").write_text("two-cand\n", encoding="utf-8")
+        self.store.bind_candidate(sess_c7["id"], "c1", status="completed")
+
+        with patch.object(snap_mod, "_checkout_adopt_lock", side_effect=OSError("lock busy")):
+            with self.assertRaises(snap_mod.AdoptPreMutationError):
+                self.store.resolve_session(sess_c7["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=False)
+        st_lock = next(s for s in self.store.load()["sessions"] if s["id"] == sess_c7["id"])
+        self.assertNotIn("pendingResolution", st_lock)
+
+        # 3) C7: (b) Post-adopt _write crash + user edits ONE of two adopted files -> state is 'uncertain':
+        #    cancel MUST be rejected, and resume hitting AdoptPreMutationError MUST preserve pendingResolution & backup ref.
+        real_write = self.store._write
+        writes = [0]
+        def fail_second(payload):
+            writes[0] += 1
+            if writes[0] == 2:
+                raise OSError("disk full after adopt")
+            return real_write(payload)
+        with patch.object(self.store, "_write", side_effect=fail_second):
+            with self.assertRaises(OSError):
+                self.store.resolve_session(sess_c7["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        # Checkout now has both candidate edits; user edits f1.txt before resuming.
+        self.assertEqual((self.repo / "f1.txt").read_text(encoding="utf-8"), "one-cand\n")
+        self.assertEqual((self.repo / "f2.txt").read_text(encoding="utf-8"), "two-cand\n")
+        (self.repo / "f1.txt").write_text("one-user-followup\n", encoding="utf-8")
+
+        st_unc = next(s for s in self.store.load()["sessions"] if s["id"] == sess_c7["id"])
+        orig_backup_ref = REF_PREFIX + st_unc["pendingResolution"]["backupId"]
+        self.assertEqual(
+            snap_mod.pending_adoption_state(self.repo, st_unc["pendingResolution"]["resultSha"], snap_c7["gitSha"], orig_backup_ref),
+            "uncertain",
+        )
+        with self.assertRaises(ValueError):
+            self.store.resolve_session(sess_c7["id"], outcome="cancelled", cleanup=True)
+        self.assertTrue(wt_c7.exists())
+        # Resume attempt that fails pre-mutation (e.g. lock busy or merge conflict on f1.txt) MUST keep pendingResolution intact!
+        with self.assertRaises(snap_mod.AdoptPreMutationError):
+            self.store.resolve_session(sess_c7["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        st_unc2 = next(s for s in self.store.load()["sessions"] if s["id"] == sess_c7["id"])
+        self.assertIn("pendingResolution", st_unc2)
+        self.assertEqual(st_unc2["pendingResolution"]["backupId"], st_unc["pendingResolution"]["backupId"])
+        self.assertTrue(snap_mod.commit_exists(self.repo, orig_backup_ref))
+        # Restoring f1.txt to adopted content returns state to 'landed' and resume finalizes cleanly!
+        (self.repo / "f1.txt").write_text("one-cand\n", encoding="utf-8")
+        fin_c7 = self.store.resolve_session(sess_c7["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        self.assertEqual(fin_c7["session"]["outcome"], "selected")
+        self.assertEqual(fin_c7["session"]["preAdoptRef"], orig_backup_ref)
+
+        # 4) C1: Pre-upgrade persisted readonly session missing dispatchPrompt is hydrated on load() and bind_candidate().
+        sess_old = self.store.plan_session(
+            snapshot_id=snap_c7["id"], mode="readonly", role="HOST",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        raw_old = self.store.load()
+        for item in raw_old["sessions"]:
+            if item["id"] == sess_old["id"]:
+                item.pop("dispatchPrompt", None)
+        self.store._write(raw_old)
+        hydrated = next(s for s in self.store.load()["sessions"] if s["id"] == sess_old["id"])
+        self.assertIn("READ-ONLY RETRY ON SHARED CHECKOUT", hydrated["dispatchPrompt"])
+        self.assertIn("Edit f1 and f2", hydrated["dispatchPrompt"])
+        receipt = self.store.bind_candidate(sess_old["id"], "c1", status="running")
+        self.assertIn("READ-ONLY RETRY ON SHARED CHECKOUT", receipt["dispatchPrompt"])
+        self.assertIn("Edit f1 and f2", receipt["dispatchPrompt"])
+        self.store.bind_candidate(sess_old["id"], "c1", status="cancelled")
+        self.store.resolve_session(sess_old["id"], outcome="cancelled")
+
     def test_refuses_removing_user_worktree_outside_retry_root(self):
         with self.assertRaises(ValueError):
             remove_worktree(self.repo, str(self.repo))

@@ -28,6 +28,8 @@ _DIFF_CONFIG = (
 )
 _SAFE_DIFF_FLAGS = ("--no-ext-diff", "--no-color", "--no-textconv", "--ignore-submodules=none")
 _SAFE_PATCH_FLAGS = ("-p", "--binary", "--full-index", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/", *_SAFE_DIFF_FLAGS)
+# Full-file context for machine-applied patches so `git apply` verifies the entire preimage atomically (zero hunk shift).
+_APPLY_PATCH_FLAGS = ("-p", "--binary", "--full-index", "--unified=1000000", "--src-prefix=a/", "--dst-prefix=b/", *_SAFE_DIFF_FLAGS)
 
 
 _PRESERVED_GIT_CONFIG_VARS = frozenset({
@@ -173,6 +175,12 @@ def index_tree_sha_of(repo, sha):
 def _diff_patch(cwd, a, b):
     """Generate a binary unified-3 patch via plumbing diff-tree immune to user/repo Git diff config."""
     return _git_bytes(cwd, "--no-optional-locks", *_DIFF_CONFIG, "diff-tree", "-r", *_SAFE_PATCH_FLAGS, a, b,
+                      isolate_config=True).stdout
+
+
+def _diff_apply_patch(cwd, a, b):
+    """Generate a full-context binary patch so `git apply` checks the complete file preimage without hunk shifting."""
+    return _git_bytes(cwd, "--no-optional-locks", *_DIFF_CONFIG, "diff-tree", "-r", *_APPLY_PATCH_FLAGS, a, b,
                       isolate_config=True).stdout
 
 
@@ -453,7 +461,7 @@ def _isolated_worktree_three_way_delta(top, live_sha, patch_bytes):
                 err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
                 raise RuntimeError(err or "3-way merge conflict")
             merged = capture_tree_commit(wt, message="t3-retry 3way merged")
-            return merged["treeSha"], _diff_patch(wt, live_sha, merged["snapshotSha"])
+            return merged["treeSha"], _diff_apply_patch(wt, live_sha, merged["snapshotSha"])
         finally:
             _git(top, "worktree", "remove", "--force", str(wt), check=False)
             _git(top, "worktree", "prune", check=False)
@@ -492,7 +500,7 @@ def _object_db_three_way_delta(top, base_sha, live_sha, result_sha, patch_bytes)
     merged_tree = proc.stdout.decode("utf-8", errors="replace").splitlines()[0].strip()
     if not merged_tree:
         raise RuntimeError("git merge-tree returned empty tree")
-    return merged_tree, _diff_patch(top, live_sha, merged_tree)
+    return merged_tree, _diff_apply_patch(top, live_sha, merged_tree)
 
 
 def _ls_tree_blobs(top, rev):
@@ -514,12 +522,18 @@ def _verify_live_paths_unchanged(top, live_sha, target_paths, backup_ref):
     if not target_paths:
         return
     live_blobs = _ls_tree_blobs(top, live_sha)
+    target_set = set(target_paths)
     for path_b in target_paths:
         rel = path_b.decode("utf-8", errors="surrogateescape")
         full = top / rel
         expected = live_blobs.get(path_b)
         if expected is None:
             if os.path.lexists(full):
+                # Allow directory-to-file replacement when `full` is a known directory whose tracked children are being removed.
+                prefix = path_b + b"/"
+                live_children = [p for p in live_blobs if p.startswith(prefix)]
+                if os.path.isdir(full) and not os.path.islink(full) and live_children and all(p in target_set for p in live_children):
+                    continue
                 raise AdoptPreMutationError(
                     f"working tree changed externally before apply ({rel} appeared); retry adoption "
                     f"(checkout and index untouched; backup at {backup_ref})"
@@ -547,7 +561,8 @@ def _verify_live_paths_unchanged(top, live_sha, target_paths, backup_ref):
                     f"working tree changed externally before apply ({rel} type changed); retry adoption "
                     f"(checkout and index untouched; backup at {backup_ref})"
                 )
-            is_exec = bool(os.stat(full).st_mode & 0o111)
+            # Git tracks only owner-execute (S_IXUSR / 0o100) for 100755 vs 100644.
+            is_exec = bool(os.stat(full).st_mode & 0o100)
             if is_exec != (exp_mode == "100755"):
                 raise AdoptPreMutationError(
                     f"working tree changed externally before apply ({rel} mode changed); retry adoption "
@@ -561,34 +576,40 @@ def _verify_live_paths_unchanged(top, live_sha, target_paths, backup_ref):
             )
 
 
-def adoption_already_landed(repo, result_sha, base_sha):
-    """Read-only check: True iff result_sha's delta relative to base_sha is already identically present in repo."""
-    top, common = repo_paths(repo)
-    if not commit_exists(top, result_sha) or not commit_exists(top, base_sha):
-        return False
-    with _checkout_adopt_lock(common, top):
-        if _trees_equal(top, base_sha, result_sha):
-            return True
-        live = capture_tree_commit(top, message="t3-retry landed check")
-        live_sha = live["snapshotSha"]
-        patch_bytes = _diff_patch(top, base_sha, result_sha)
-        try:
-            merged_tree, _ = _object_db_three_way_delta(top, base_sha, live_sha, result_sha, patch_bytes)
-        except (RuntimeError, OSError, subprocess.TimeoutExpired):
-            return False
-        return _trees_equal(top, live_sha, merged_tree)
+def pending_adoption_state(repo, result_sha, base_sha, orig_backup_ref=""):
+    """Classify an unfinished adoption as 'unwritten', 'landed', or 'uncertain' without mutating checkout."""
+    try:
+        top, common = repo_paths(repo)
+        if not orig_backup_ref or not commit_exists(top, orig_backup_ref):
+            return "unwritten"
+        if not commit_exists(top, result_sha) or not commit_exists(top, base_sha):
+            return "uncertain"
+        with _checkout_adopt_lock(common, top):
+            live_sha = capture_tree_commit(top, message="t3-retry pending state check")["snapshotSha"]
+            if _trees_equal(top, live_sha, orig_backup_ref):
+                return "unwritten"
+            if _trees_equal(top, base_sha, result_sha):
+                return "landed"
+            patch_bytes = _diff_apply_patch(top, base_sha, result_sha)
+            try:
+                merged_tree, _ = _object_db_three_way_delta(top, base_sha, live_sha, result_sha, patch_bytes)
+            except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                return "uncertain"
+            return "landed" if _trees_equal(top, live_sha, merged_tree) else "uncertain"
+    except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
+        return "uncertain"
 
 
 def adopt_worktree(repo, result_sha, base_sha, backup_id):
     """Atomically apply a pinned result commit onto repo without touching the staging index (serialized per checkout)."""
     _check_id(backup_id, "backup_id")
-    top, common = repo_paths(repo)
-    if not commit_exists(top, result_sha):
-        raise AdoptPreMutationError(f"pinned candidate commit {result_sha} is missing")
+    applying = False
+    try:
+        top, common = repo_paths(repo)
+        if not commit_exists(top, result_sha):
+            raise AdoptPreMutationError(f"pinned candidate commit {result_sha} is missing")
 
-    with _checkout_adopt_lock(common, top):
-        applying = False
-        try:
+        with _checkout_adopt_lock(common, top):
             backup = create_snapshot(top, backup_id, message="t3-retry pre-adopt backup")
             live_sha = backup["snapshotSha"]
 
@@ -605,7 +626,7 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id):
                     f"(checkout and index untouched; backup at {backup['gitRef']})"
                 )
 
-            patch_bytes = _diff_patch(top, base_sha, result_sha)
+            patch_bytes = _diff_apply_patch(top, base_sha, result_sha)
             # Allow direct atomic `git apply` ONLY when every path touched by the candidate is byte- and mode-identical
             # between base_sha and live_sha; otherwise always run base-anchored 3-way merge so hunks never shift into duplicate blocks.
             live_raw = _diff_tree_raw(top, base_sha, live_sha)
@@ -652,27 +673,39 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id):
                     )
                 affected_paths = set(merged_raw.keys())
 
-            # Precondition check right before writing: abort if an external editor modified any target path since live_sha.
+            # Precondition check right before writing + full-file preimage patch in git apply.
             _verify_live_paths_unchanged(top, live_sha, affected_paths, backup["gitRef"])
             applying = True
-            # Never kill the final working-tree write mid-apply with a short timeout.
-            _git_bytes(top, "apply", "-p1", "--whitespace=nowarn", "-", input_bytes=to_apply, timeout=None)
-        except AdoptPreMutationError:
-            raise
-        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
-            if not applying:
-                raise AdoptPreMutationError(str(exc)) from exc
-            raise
-        return dict(
-            applied=True,
-            empty=False,
-            preAdoptRef=backup["gitRef"],
-            preAdoptSha=live_sha,
-            preAdoptIndexTreeSha=backup["indexTreeSha"],
-            preAdoptIndexCommitSha=backup["indexCommitSha"],
-            changedCount=len(changed_files),
-            stat=stat_text,
-        )
+            # Without --reject, `git apply` validates every file's full preimage before writing any file.
+            proc = _git_bytes(top, "apply", "-p1", "--whitespace=nowarn", "-",
+                              check=False, input_bytes=to_apply, timeout=None)
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+                err_l = err.lower()
+                if any(tok in err_l for tok in (
+                    "patch failed:", "patch does not apply", "already exists in working directory",
+                    "no such file or directory", "does not match", "wrong type",
+                )):
+                    raise AdoptPreMutationError(
+                        f"working tree changed externally during apply (checkout and index untouched; backup at {backup['gitRef']}): {err}"
+                    )
+                raise RuntimeError(f"git apply failed during write (backup at {backup['gitRef']}): {err}")
+    except AdoptPreMutationError:
+        raise
+    except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        if not applying:
+            raise AdoptPreMutationError(str(exc)) from exc
+        raise
+    return dict(
+        applied=True,
+        empty=False,
+        preAdoptRef=backup["gitRef"],
+        preAdoptSha=live_sha,
+        preAdoptIndexTreeSha=backup["indexTreeSha"],
+        preAdoptIndexCommitSha=backup["indexCommitSha"],
+        changedCount=len(changed_files),
+        stat=stat_text,
+    )
 
 
 def remove_worktree(repo, wt_path):
