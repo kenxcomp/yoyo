@@ -10,22 +10,23 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from communication.contracts import decode, require
+from communication.groups import verify_task_identity
 from communication.state import project_key
 from observability.quality import contracts, record_quality
 from observability.retention import prune
 from observability.store import collection_enabled
 
 
-def scope(args, project):
+def scope(args, project, repo):
     coordinator, task = args.coordinator, args.task
     if args.workflow:
         require(task is None, "do not combine task and workflow")
         meta = decode(args.workflow.read_bytes())["taskMeta"]
         route = meta["modelConfig"]["_routing"]
-        coordinator, task = route["thread"], route["task"]
-        require(type(route["version"]) is int and route["version"] == 1
-                and route["project"] == project and meta["coordinatorThreadId"] == coordinator,
-                "wrong workflow scope")
+        task = route["task"]
+        info = verify_task_identity(repo, meta, task, require_host=False)
+        coordinator = info["scopeThread"]
+        require(route["project"] == project, "wrong workflow scope")
     require(all(type(x) is str and x.strip() for x in (coordinator, task)), "missing scope")
     return dict(project=project, coordinator=coordinator, task=task)
 
@@ -101,14 +102,15 @@ def main():
             cmd.add_argument("--elapsed-ms", type=int)
             cmd.add_argument("--eval-candidate", action="store_true")
     args = cli.parse_args()
-    project = project_key(args.repo.expanduser().resolve(strict=True))
+    repo = args.repo.expanduser().resolve(strict=True)
+    project = project_key(repo)
     if args.action == "prune":
         result = prune(project, args.keep_days, apply=args.apply)
         print(json.dumps(result, sort_keys=True))
         return int(bool(result["scan"].get("unreadable_or_busy_tasks")))
     if not collection_enabled():
         cli.error("collection disabled")
-    target = scope(args, project)
+    target = scope(args, project, repo)
     if args.action == "feedback":
         event = dict(v=1, event_id=args.event_id, kind="feedback", outcome=args.outcome)
         saved = record_quality(**target, event=event)

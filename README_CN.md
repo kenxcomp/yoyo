@@ -28,7 +28,7 @@
 )
 ```
 
-检查结果应有 12 行 `OK`，每行对应一个技能。安装脚本会在 `~/.agents/skills/` 下创建符号链接，请保留克隆的仓库目录。如需开启 Claude Code / Antigravity / Codex 进程级分层测试硬护栏（仅对活跃 Yoyo 任务生效，防长上下文失忆误跑全量、同提交不重复全量、最终异常强制记录根因，不影响普通开发），在安装 `t3-workflow` 时附加 `--with-hooks`（或单独运行 `python3 -B plugins/t3-workflow/scripts/t3-test-gate.py install-hooks --all`；自定义测试脚本可在仓库放 `.t3-test-policy.json` 或在 `~/.config/t3-workflow/test-policy.json` 按项目覆盖）。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
+检查结果应有 13 行 `OK`，每行对应一个技能。安装脚本会在 `~/.agents/skills/` 下创建符号链接，请保留克隆的仓库目录。如需开启 Claude Code / Antigravity / Codex 进程级分层测试硬护栏（仅对活跃 Yoyo 任务生效，防长上下文失忆误跑全量、同提交不重复全量、最终异常强制记录根因，不影响普通开发），在安装 `t3-workflow` 时附加 `--with-hooks`（或单独运行 `python3 -B plugins/t3-workflow/scripts/t3-test-gate.py install-hooks --all`；自定义测试脚本可在仓库放 `.t3-test-policy.json` 或在 `~/.config/t3-workflow/test-policy.json` 按项目覆盖）。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
 
 > 用 `/t3-model-settings` 打开当前项目的模型设置。
 
@@ -65,8 +65,8 @@
 
 ### 复用常用配置
 
-- **14 个角色**。从统筹、界面设计、方案评审到开发、测试和代码审查，每个角色都能单独选择模型和推理强度。
-- **4 种范围**。先设全局默认值，再按项目、统筹线程或单次任务覆盖个别角色。同一项目的工作树共享项目配置。派发时明确指定的模型优先。
+- **15 个角色**。从统筹调度（`DISPATCHER`、`HOST`、`HANDOFF`）、界面设计、方案评审到开发、测试和代码审查，每个角色都能单独选择模型和推理强度。
+- **4 种范围**。先设全局默认值，再按项目、项目组/统筹作用域（`groupScopeId`）或单次任务覆盖个别角色。同一项目的工作树共享项目配置。派发时明确指定的模型优先。
 - **命名预设**。把整套配置存为「日常开发」或「发布前审查」，在其他项目里预览后再应用。单个角色也能随时恢复继承。
 
 面板只监听本机回环地址，空闲 30 分钟后自动关闭。偏好和预设保存在本机，模型请求仍会发给你在 T3 Code 中授权的服务商。更换服务商后，重新打开面板即可刷新模型列表。
@@ -77,14 +77,14 @@
 
 [Yoyo 插件市场](.agents/plugins/marketplace.json)收录了 [T3 Workflow](plugins/t3-workflow)、[T3 Tri-Plan](plugins/t3-tri-plan) 和 [T3 CR Loop](plugins/t3-cr-loop)。可以单独用一个技能，也可以交给统筹线程串起各个阶段。
 
-![Yoyo 工作流路由图。模型设置和设计交接进入分支统筹，统筹按任务档位把任务分到单线程通道，或依次经过 Tri-Plan、红蓝对抗 TDD 和 CR Loop 三个阶段。CR Loop 可在本地结束、本地合并或创建 PR。收尾清理、自主模式和工作流报告位于流程外围。](docs/images/yoyo-workflow-routing.svg)
+![Yoyo 工作流路由图。模型设置和设计交接进入分支统筹（自由主窗口），主窗口经强契约门禁将结构化命令提交给后台纯净调度器 t3-branch-dispatcher，再按任务档位路由到单线程通道或 Tri-Plan、红蓝对抗 TDD、CR Loop 三阶段流水线，并将决策与里程碑回传主窗口。收尾清理、自主模式和工作流报告位于流程外围。](docs/images/yoyo-workflow-routing.svg)
 
 *实线是统筹编排的路径。点线表示单独启动某个技能，以及可选的本机观测记录。琥珀色菱形是决策门，开启 `/t3-autonomous-mode` 后可自动处理。*
 
 | 想做什么 | 从这里开始 | 工作方式 |
 | --- | --- | --- |
 | 写代码前先比较方案 | [`/t3-tri-plan`](plugins/t3-tri-plan) | 三个不同模型独立提案，裁判在不知道作者的情况下评选，定稿后再揭晓来源。需要已初始化 `.trellis/` 的项目。 |
-| 统筹一个功能的交付 | [`/t3-branch-coordinator`](plugins/t3-workflow) | 明确目标分支和验收条件。较大的任务在同一工作树中依次完成规划、开发和审查。 |
+| 统筹一个功能的交付 | [`/t3-branch-coordinator`](plugins/t3-workflow) | 自由主窗口：在任意分支建立或绑定项目组，负责需求访谈、UI 签收与确认卡片；通过强契约门禁将派发与阶段推进交给后台纯净调度器 `t3-branch-dispatcher` 在同一工作树中完成规划、开发与审查。 |
 | 让测试独立于实现 | [`/t3-tdd-adversarial`](plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md) | Blue 负责实现与单测，Red 在独立工作树中验证新旧业务行为。新增和修复用例验证先红后绿，保留场景验证前后均通过。 |
 | 审查分支并修复问题 | [`/t3-cr-loop`](plugins/t3-cr-loop) | 首轮由多个模型独立完整审查，后续按实际改动和风险复核。默认在本地结束。 |
 | 对结果不满意，打断点换多模型重试 | [`/t3-retry`](plugins/t3-workflow/skills/t3-retry/SKILL.md) | 冻结对话锚点与隐藏 Git 树快照，批量勾选多个模型并发 Fork（改代码自动隔离临时工作树），对比 Diff 采纳胜出结果，并将胜率与换模流向反哺 `/t3-insights` 和 `/t3-model-settings`。 |

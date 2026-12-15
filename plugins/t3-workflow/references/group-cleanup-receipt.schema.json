@@ -1,0 +1,46 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "groupId",
+    "commandId",
+    "workerThreadId",
+    "status",
+    "worktreePath",
+    "gitStatusClean",
+    "removedWorktrees",
+    "deletedBranches",
+    "diskFreeSummary"
+  ],
+  "properties": {
+    "version": {"type": "integer", "enum": [1]},
+    "groupId": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$"},
+    "commandId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+    "workerThreadId": {"type": "string", "minLength": 1, "maxLength": 256},
+    "status": {"type": "string", "enum": ["pending_run_verification", "verified", "blocked"]},
+    "worktreePath": {"type": "string", "minLength": 1, "maxLength": 1024},
+    "gitStatusClean": {"type": "boolean"},
+    "removedWorktrees": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {"type": "string", "minLength": 1, "maxLength": 1024}
+    },
+    "deletedBranches": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {"type": "string", "minLength": 1, "maxLength": 256}
+    },
+    "diskFreeSummary": {"type": "string", "minLength": 1, "maxLength": 512},
+    "taskId": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_./:+-]{0,127}$"},
+    "correlationMarker": {"type": "string", "minLength": 1, "maxLength": 256},
+    "cleanupRunId": {"type": "string", "minLength": 1, "maxLength": 256},
+    "source": {"type": "string", "enum": ["worker", "dispatcher"]},
+    "summary": {"type": "string", "minLength": 1, "maxLength": 2000},
+    "recordedAt": {"type": "string", "minLength": 1, "maxLength": 64}
+  }
+}

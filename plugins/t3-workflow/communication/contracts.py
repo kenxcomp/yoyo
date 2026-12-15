@@ -35,7 +35,9 @@ def digest(obj):
 
 
 def schema(kind):
-    require(kind in ("command", "event", "risk", "strategy", "disposition"), "unknown contract")
+    require(kind in ("command", "event", "risk", "strategy", "disposition",
+                     "group-command", "group-notification", "group-cleanup-receipt"),
+            "unknown contract")
     return decode((ROOT / "references" / (kind + ".schema.json")).read_bytes())
 
 
@@ -44,6 +46,8 @@ def field(value, spec, name):
     require(type(value) is expected, "invalid type for " + name)
     if "enum" in spec:
         require(value in spec["enum"], "invalid " + name)
+    if expected is int and "minimum" in spec:
+        require(value >= spec["minimum"], "invalid " + name)
     if expected is str:
         require(spec.get("minLength", 1) <= len(value.strip()) and
                 len(value) <= spec.get("maxLength", 2048), "invalid length for " + name)
@@ -51,11 +55,49 @@ def field(value, spec, name):
         if "pattern" in spec:
             require(re.fullmatch(spec["pattern"], value), "invalid " + name)
     if expected is list:
-        require(spec["minItems"] <= len(value) <= spec["maxItems"], "invalid " + name)
+        require(spec.get("minItems", 0) <= len(value) <= spec["maxItems"], "invalid " + name)
         for item in value:
             field(item, spec["items"], name)
         if spec.get("uniqueItems"):
             require(len(value) == len(set(value)), "duplicate " + name)
+
+
+def _validate_group_command(data):
+    op = data["op"]
+    require(".." not in data["targetRef"], "invalid targetRef")
+    if data["authSource"] == "autonomous-policy":
+        require("autonomousSessionId" in data and "decisionAuditId" in data,
+                "autonomous command requires session and audit ID")
+    required_by_op = {
+        "task.launch": ("taskId", "transportMode"),
+        "plan.approve": ("taskId", "expectedHeadSha"),
+        "stage.advance": ("taskId", "stage"),
+        "task.resolve": ("taskId", "decisionId", "choice"),
+        "task.steer": ("taskId", "summary"),
+        "task.settle": ("taskId",),
+        "pr.merge": ("taskId", "expectedHeadSha", "prUrl"),
+        "dispatcher.refresh": ("freshContext",),
+    }
+    for req in required_by_op[op]:
+        require(req in data, f"{op} requires {req}")
+    if op == "stage.advance":
+        require(data["stage"] in (2, 3), "stage.advance requires stage 2 or 3")
+    if op == "dispatcher.refresh":
+        require(data["freshContext"] is True, "dispatcher.refresh requires freshContext=true")
+    return data
+
+
+def _validate_group_notification(data):
+    kind = data["kind"]
+    if kind in ("ack", "milestone"):
+        require(data["terminal"] is True, f"{kind} notification must be terminal")
+        for forbidden in ("decisionId", "options", "recommendation"):
+            require(forbidden not in data, f"{kind} notification cannot include {forbidden}")
+    else:
+        require(data["terminal"] is False, "decision.required notification must be non-terminal")
+        for req in ("decisionId", "options", "recommendation"):
+            require(req in data, f"decision.required notification requires {req}")
+    return data
 
 
 def validate(kind, data):
@@ -67,8 +109,12 @@ def validate(kind, data):
         require(name in data, "missing " + name)
     for k, v in data.items():
         field(v, props[k], k)
-    if kind in ("risk", "strategy", "disposition"):
+    if kind in ("risk", "strategy", "disposition", "group-cleanup-receipt"):
         return data
+    if kind == "group-command":
+        return _validate_group_command(data)
+    if kind == "group-notification":
+        return _validate_group_notification(data)
     if kind == "command":
         require(data["op"] == "decision.resolved" or (data["op"] == "stage.resume") == (data["stage"] != 1),
                 "incompatible command and stage")

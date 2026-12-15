@@ -10,7 +10,7 @@ import profiles
 from settings import WORKFLOW, Settings, catalog, digest, normalize, read, supported
 
 
-def _scope(args):
+def _scope(args, repo=None):
     """Resolve scope and pins together so they always come from the same card."""
     env_thread = os.getenv("T3_MODEL_THREAD", "")
     thread = args.thread if args.thread is not None else env_thread
@@ -33,11 +33,9 @@ def _scope(args):
     card_task = route.get("task")
     if route and (not route.get("thread") or not route.get("task") or route.get("version") != 1):
         raise ValueError("任务卡的模型范围无效。")
-    if route and meta.get("coordinatorThreadId") and meta["coordinatorThreadId"] != card_thread:
-        raise ValueError("任务卡与统筹线程不匹配。")
 
     # Explicit cards supply their own scope. An inherited card may be stale
-    # after the coordinator has moved on to a different task in the same shell.
+    # after the coordinator has moved on to a different task/repo in the same shell.
     if args.workflow:
         thread = args.thread or card_thread or thread
         task = args.task or card_task or (task if thread == env_thread else "")
@@ -47,15 +45,37 @@ def _scope(args):
             raise ValueError("任务标识与任务卡不匹配，请核对 --workflow、--thread 和 --task。")
         # Discard all of the old card, including its pins and receipt identity.
         return args.thread, args.task, {}
+
+    if route and meta.get("coordinatorThreadId"):
+        if route.get("groupId"):
+            # Grouped tasks bind _routing.thread to immutable groupScopeId while
+            # coordinatorThreadId stays frozen to the launching Dispatcher (I-2).
+            import sys
+            plugin_root = str(Path(__file__).resolve().parent.parent)
+            if plugin_root not in sys.path:
+                sys.path.insert(0, plugin_root)
+            from communication.groups import verify_task_identity
+            verify_task_identity(repo or bridge.repo_root(args.repo), meta, card_task)
+        elif meta["coordinatorThreadId"] != card_thread:
+            raise ValueError("任务卡与统筹线程不匹配。")
+
     return card_thread or thread, card_task or task or meta.get("taskThreadId", ""), route
 
 
 def context(args):
     repo = bridge.repo_root(args.repo)
-    thread, task, route = _scope(args)
+    thread, task, route = _scope(args, repo=repo)
     settings = Settings(repo, thread, task, getattr(args, "scope", "global"))
     if route and route.get("project") != settings.keys["project"]:
         raise ValueError("模型配置属于另一个项目。")
+    # Propagate groupId from --workflow when --group was not explicitly passed (I-2).
+    if route and route.get("groupId"):
+        explicit_group = getattr(args, "group", None)
+        if explicit_group and explicit_group != route["groupId"]:
+            raise ValueError("项目组标识与任务卡不匹配，请核对 --group 和 --workflow。")
+        settings.group_id = route["groupId"]
+    else:
+        settings.group_id = getattr(args, "group", None) or None
     pins = normalize(route.get("pins", {}))
     if getattr(args, "override", None):
         pins.update(normalize(read(Path(args.override))))
@@ -176,10 +196,15 @@ def receipt_path(settings, batch_id):
     return root / (digest([settings.keys["task"], batch_id]) + ".json")
 
 
+def role_selection(receipt, role):
+    """Translate a single-slot panel target (HOST or DISPATCHER) into T3's launch/configure shape."""
+    slot = receipt["targets"][receipt["roles"].index(role)]
+    return dict(instanceId=slot["providerInstanceId"], model=slot["model"], options=slot["options"])
+
+
 def host_selection(receipt):
     """Translate the panel target into T3's launch/configure shape."""
-    host = receipt["targets"][receipt["roles"].index("HOST")]
-    return dict(instanceId=host["providerInstanceId"], model=host["model"], options=host["options"])
+    return role_selection(receipt, "HOST")
 
 
 def recommended_routes(receipt, available, settings):
@@ -238,11 +263,15 @@ def batch(args, settings, pins):
             receipt["recommendationRoutes"] = recommended_routes(receipt, settings.models, settings)
         if "HOST" in roles:
             host = targets[roles.index("HOST")]
+            routing_meta = dict(version=1, project=settings.keys["project"], thread=settings.thread,
+                                task=settings.task, pins=pins)
+            group_id = getattr(settings, "group_id", None) or getattr(args, "group", None)
+            if group_id:
+                routing_meta["groupId"] = group_id
             receipt["modelConfig"] = {
                 "HOST": dict(provider=host["providerInstanceId"], model=host["model"],
                              effort=host["effort"], effortKey=host["effortKey"]),
-                "_routing": dict(version=1, project=settings.keys["project"], thread=settings.thread,
-                                 task=settings.task, pins=pins),
+                "_routing": routing_meta,
             }
         # Competing launches of the same batch must both return the first complete record.
         with tempfile.NamedTemporaryFile(mode="w", dir=root, encoding="utf-8") as tmp:
@@ -265,4 +294,6 @@ def batch(args, settings, pins):
     result = {**saved, "receipt": str(path)}
     if "HOST" in roles:
         result["modelSelection"] = host_selection(saved)
+    elif "DISPATCHER" in roles:
+        result["modelSelection"] = role_selection(saved, "DISPATCHER")
     return result

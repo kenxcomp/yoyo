@@ -7,10 +7,11 @@ Read this file **ONLY** when explicitly operating `/t3-autonomous-mode`. Normal 
 ## 1. State Isolation & Guarantees
 
 - **Storage (outside repo — zero `git status` / `tree-clean` impact)**:
-  `${T3_AUTONOMOUS_STATE_DIR:-$HOME/.config/t3-workflow/autonomous}/<project-key>/{sessions/<coord-key>.{json,lock},archive/<session-id>.json,reports/<session-id>.md}`
+  - **Project Group sessions (`I-8`)**: `${T3_AUTONOMOUS_STATE_DIR:-$HOME/.config/t3-workflow/autonomous}/<project-key>/groups/<groupId>-<refDigest8>.{json,lock}` (where `<refDigest8>` is the first 8 hex chars of `sha256(targetRef)`). All grouped CLI calls (`--group`, `--target-ref`) and grouped worker auto-discovery (`taskMeta.modelConfig._routing.groupId`) strictly address this exact path with **zero cross-branch fallback** (`ACTIVE=0` when missing, disabled, or mismatched).
+  - **Legacy standalone sessions**: `${T3_AUTONOMOUS_STATE_DIR:-$HOME/.config/t3-workflow/autonomous}/<project-key>/{sessions/<coord-key>.{json,lock},archive/<session-id>.json,reports/<session-id>.md}`.
   - `<project-key>` hashes canonical `git-common-dir` (shared across main checkout + linked worktrees, isolated per repo).
-  - Omitting `--coordinator` checks worktree-private `t3-workflow-state.json` (`taskMeta.coordinatorThreadId`) first, then succeeds iff exactly 1 active session exists for the project (else `ACTIVE=0 AMBIGUOUS=1`).
-- **Read-only & idempotency**: `path`/`status`/`show`/`evaluate-risk`/`report --stdout` create zero files; `report` (default) writes/refreshes `reports/<session-id>.md` (or `--output <path>`) and outputs only compact metadata (`REPORT_FILE=` + counts) to protect conversation context; repeated `enable` returns `ALREADY_ACTIVE=1`; repeated `disable` returns `IDEMPOTENT_NOOP=1`.
+  - **Disable / Execution-Permit Serialization (`I-6`, `I-16`)**: `disable` and `t3-flow.py group permit` lock the exact same `groups/<groupId>-<refDigest8>.lock` (`autonomous_session -> group`), guaranteeing zero first host call after `disable`; every `pr.merge` (including post-crash recovery after `permit_committed`) re-runs the full live PR/Codex/CI/blocking-comment technical gate via `group verify-merge`.
+- **Read-only & idempotency**: `path`/`status`/`show`/`evaluate-risk`/`report --stdout` create zero files; `show --group <groupId> --target-ref <targetRef> --session <sessionId>` returns JSON with `ACTIVE: 0` on disabled/mismatched/missing grouped sessions; `report` (default) writes/refreshes `reports/<session-id>.md` (or `--output <path>`) and outputs only compact metadata (`REPORT_FILE=` + counts) to protect conversation context; repeated `enable` returns `ALREADY_ACTIVE=1`; repeated `disable` returns `IDEMPOTENT_NOOP=1`.
 
 ---
 
@@ -56,9 +57,23 @@ If `schedule_task` / `list_scheduled_tasks` / `delete_scheduled_task` are absent
 ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} \
   acp-mcp-call <schedule_task|list_scheduled_tasks|delete_scheduled_task> '<JSON>'
 ```
-Bind the returned ID immediately via `bash "$AUTO_STATE" bind-schedule --session "$SESSION_ID" --scheduled-task-id "$SCHEDULED_TASK_ID" --client-request-id "autonomous-patrol-$SESSION_ID" [--next-run-at "$NEXT_RUN_AT"]`.
+Bind the returned ID immediately via `bash "$AUTO_STATE" bind-schedule [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID" --scheduled-task-id "$SCHEDULED_TASK_ID" --client-request-id "autonomous-patrol-$SESSION_ID" [--next-run-at "$NEXT_RUN_AT"]`.
 
 ### 3B. Concise Hourly Patrol Prompt Template
+
+**Project Group mode (use when `GROUP_ID` is set — NEVER run direct `consume` or `pull_request_merge` from Main Window):**
+```text
+[Autonomous Mode Hourly Patrol · Project Group] GROUP_ID=<GROUP_ID> | TARGET_REF=<TARGET_REF> | SESSION_ID=<SESSION_ID> | ALLOW_MERGE_TARGETS=<ALLOW_MERGE_TARGETS>
+
+1. Self-heal check: run `bash "<AUTO_STATE>" status --group "<GROUP_ID>" --target-ref "<TARGET_REF>" --session "<SESSION_ID>"`. If ACTIVE=0, immediately delete bound SCHEDULED_TASK_ID via `delete_scheduled_task` (or ACP fallback) and STOP.
+2. Read-only inspection via `python3 -B "<FLOW_PY>" group board --group "<GROUP_ID>" --json`, `pending-deliveries`, and linked open PRs (`list_thread_pull_requests` + `pull_request_read(include: ["checks","threads","comments"])`):
+   - Unblock pending group decisions (`decision.required` / CR `4d`/`4r`/`4c`/`4h`/`5a`/`downgrade-p1` / plan approvals / stage handoffs / verified whitelisted Codex-clean + CI-green PR merges) WITHOUT stopping for risk: run `evaluate-risk --group "<GROUP_ID>" --target-ref "<TARGET_REF>" --session "<SESSION_ID>"`, log `record-decision` with **all `availableOptions[]`**, `recommendedChoice`, `rationale`, and `evidence`, and submit the corresponding closed group command via `t3-flow.py group submit` (`authSource: "autonomous-policy"`, `autonomousSessionId: "<SESSION_ID>"`, `decisionAuditId: "<DECISION_ID>"`).
+   - When `group submit` returns a live pending `outbox` (non-null), deliver its JSON-serialized string `outbox.serializedMessage` (NEVER a raw object) to `outbox.targetThreadId` via `t3_thread_send(mode: "queue", clientRequestId: outbox.deliveryClientRequestId, message: outbox.serializedMessage, freshContext: outbox.freshContext || false)`, then acknowledge via `python3 -B "<FLOW_PY>" group pending-deliveries --group "<GROUP_ID>" --ack "<OUTBOX_ID>"`. On retry or after Dispatcher rotation when `outbox` is null, recover live pending items via `python3 -B "<FLOW_PY>" group pending-deliveries --group "<GROUP_ID>" --rebind` and deliver those `serializedMessage` strings instead. The Dispatcher alone executes `group permit`, `group verify-merge`, and host mutations.
+   - Only use `queue-pending` for physically unresolvable external blockers (`external-blocker-requires-human`).
+3. Log heartbeat: `bash "<AUTO_STATE>" record-patrol --group "<GROUP_ID>" --target-ref "<TARGET_REF>" --session "<SESSION_ID>" --file <patrol.json>`.
+```
+
+**Legacy standalone coordinator mode (ungrouped only):**
 ```text
 [Autonomous Mode Hourly Patrol] SESSION_ID=<SESSION_ID> | COORDINATOR=<COORDINATOR_THREAD_ID> | ALLOW_MERGE_TARGETS=<ALLOW_MERGE_TARGETS>
 
@@ -75,5 +90,5 @@ Bind the returned ID immediately via `bash "$AUTO_STATE" bind-schedule --session
 ## 4. Disable & File-Based Audit Report (Context-Safe)
 
 1. Delete bound `SCHEDULED_TASK_ID` first (`deleted` / `not-found` / `failed` with exact error; even on `failed`, still disable autonomous mode immediately to halt auto-decisions and surface the warning + ID).
-2. Snapshot `t3_thread_list(settled: false)` to `$THREADS_JSON` and run `disable --session "$SESSION_ID" --schedule-cleanup-status ... --active-threads-file "$THREADS_JSON"`. `disable` automatically writes the full Markdown audit report to `REPORT_FILE` (`.../reports/<SESSION_ID>.md`, outside the git repo) and returns compact summary counts (`AUTO_DECISIONS_COUNT`, `HIGH_RISK_COUNT`, `MEDIUM_RISK_COUNT`, `LOW_RISK_COUNT`, `PENDING_DECISIONS_COUNT`, `PATROL_COUNT`, `REPORT_FILE`).
-3. **Do NOT paste the full report into chat**: reply with a concise summary + clickable Markdown link `[查看完整自主模式审计报告 (<SESSION_ID>.md)](<REPORT_FILE>)` (contains **清单 A 含风险分级、当时全部可选项、采纳的推荐方案与凭证 + 清单 B 物理阻塞事项 + 巡检与清理回执**). Use `report --session "$SESSION_ID" [--output <path>]` to refresh a mid-run snapshot file, or `report --stdout` only for CLI/debug printing.
+2. Snapshot `t3_thread_list(settled: false)` to `$THREADS_JSON` and run `disable [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID" --schedule-cleanup-status ... --active-threads-file "$THREADS_JSON"`. `disable` automatically writes the full Markdown audit report to `REPORT_FILE` (`.../reports/<SESSION_ID>.md`, outside the git repo) and returns compact summary counts (`AUTO_DECISIONS_COUNT`, `HIGH_RISK_COUNT`, `MEDIUM_RISK_COUNT`, `LOW_RISK_COUNT`, `PENDING_DECISIONS_COUNT`, `PATROL_COUNT`, `REPORT_FILE`).
+3. **Do NOT paste the full report into chat**: reply with a concise summary + clickable Markdown link `[查看完整自主模式审计报告 (<SESSION_ID>.md)](<REPORT_FILE>)` (contains **清单 A 含风险分级、当时全部可选项、采纳的推荐方案与凭证 + 清单 B 物理阻塞事项 + 巡检与清理回执**). Use `report [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID" [--output <path>]` to refresh a mid-run snapshot file, or `report --stdout` only for CLI/debug printing.

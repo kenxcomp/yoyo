@@ -7,9 +7,17 @@ description: Run a safe, task-scoped post-merge wrap-up protocol in T3 Code afte
 
 Execute the **Task Wrap-Up Protocol (任务收尾协议)** once — as the **sole host wrap-up step** — **ONLY when explicitly triggered** by:
 1. The user directly invoking `/t3-task-cleanup` in this task session, OR
-2. The coordinator (`$t3-branch-coordinator`) sending a wrap-up / pre-`settle` cleanup instruction after the user approves wrapping up or settling the task.
+2. The coordinator (`$t3-branch-coordinator`) or active Project Group Dispatcher (`$t3-branch-dispatcher`) sending an authorized wrap-up / pre-`settle` cleanup instruction (carrying `[t3-cleanup:<groupId>:<commandId>]` for grouped tasks) after the user approves wrapping up or settling the task.
 
-> **Never auto-run immediately after PR creation**: keeping warm `DerivedData`, session simulators, and worktrees intact until manual testing passes avoids expensive rebuilds when bugs are found during manual testing. Applies to PR-published, local-only, and `publish-held` modes once wrap-up is explicitly requested. Always save any Step 5.2 replay evidence into the task report BEFORE removing replay helpers; when triggered by a coordinator before `settle`, report the Step 5 receipt back via `t3_thread_send(..., mode: "queue")` so the coordinator can safely `t3_thread_organize(action: "settle")` this thread.
+> **Never auto-run immediately after PR creation**: keeping warm `DerivedData`, session simulators, and worktrees intact until manual testing passes avoids expensive rebuilds when bugs are found during manual testing. Applies to PR-published, local-only, and `publish-held` modes once wrap-up is explicitly requested. Always save any Step 5.2 replay evidence into the task report BEFORE removing replay helpers.
+> - **Grouped local tasks (`local-v2` / `local-direct-legacy`)**: after Step 5 cleanliness & disk verification, publish the single-owner sidecar receipt via read-only group lookup (NEVER write to `groups/<refDigest>.json` or self-report a host `runId`):
+>   ```bash
+>   python3 -B "$PLUGIN_ROOT/scripts/t3-flow.py" group cleanup-receipt \
+>     --group "$GROUP_ID" --command "$COMMAND_ID" --thread "$TASK_THREAD_ID" --file "$RECEIPT_JSON"
+>   ```
+>   Then forward the returned `wake` object directly to `t3_thread_send(threadId=wake.threadId, mode=wake.mode, clientRequestId=wake.clientRequestId, message=wake.message, freshContext=wake.freshContext)` so the live active Dispatcher can verify the terminal cleanup run and call `t3_thread_organize(action: "settle")` once.
+> - **Remote grouped tasks (`remote-legacy`)**: include the exact correlation marker `[t3-cleanup:<groupId>:<commandId>]` plus the complete Step 5 cleanliness, worktree/branch/simulator/DerivedData audit, and `df -h .` summary in the final message of the cleanup run so the Dispatcher can verify and record `group cleanup-receipt --from-dispatcher` before `settle`.
+> - **Legacy standalone coordinator tasks**: report the Step 5 receipt back via `t3_thread_send(..., mode: "queue")` to the coordinator.
 
 ## Step 0 — Restore Authoritative Ownership Manifest (`t3-workflow-state.sh`)
 

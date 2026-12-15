@@ -288,7 +288,7 @@ case "$CMD" in
       trap 'rm -f "$_tmp_j"' EXIT
       fetch_threads_json "$T3" "$PROJECT_ARG" "$BASE_DIR_ARG" "$_tmp_j"
       printf 'REACHABLE=1\n'
-      analyze_coordinators "$_tmp_j" "$TARGET_BRANCH_ARG"
+      analyze_coordinators "$_tmp_j" "$TARGET_BRANCH_ARG" "$PROJECT_ARG"
     else
       if ! "$T3" status >/dev/null 2>&1; then
         die "t3 status failed — start /Applications/T3 Code (Beta).app or run 't3 up' on the Mac host"
@@ -303,7 +303,7 @@ case "$CMD" in
     _tmp_j=$(mktemp "${TMPDIR:-/tmp}/t3-handoff-list.XXXXXX") || die "cannot create temp file"
     trap 'rm -f "$_tmp_j"' EXIT
     fetch_threads_json "$T3" "$PROJECT_ARG" "$BASE_DIR_ARG" "$_tmp_j"
-    analyze_coordinators "$_tmp_j" "$TARGET_BRANCH_ARG"
+    analyze_coordinators "$_tmp_j" "$TARGET_BRANCH_ARG" "$PROJECT_ARG"
     ;;
 
   package)
@@ -363,9 +363,9 @@ case "$CMD" in
     fi
     _art_count=$(grep -c . "$_art_list" 2>/dev/null || printf '0')
 
-    # Resolve T3 CLI (unless pure dry-run without auto-routing query)
+    # Resolve T3 CLI (unless pure dry-run without auto-routing or opaque-project verification)
     T3=""
-    if [ "$DRY_RUN_ARG" -eq 0 ] || { [ -z "$THREAD_ID_ARG" ] && [ "$NEW_THREAD_ARG" -eq 0 ] && [ -n "$TARGET_BRANCH_ARG" ]; }; then
+    if [ "$DRY_RUN_ARG" -eq 0 ] || { [ -z "$THREAD_ID_ARG" ] && [ "$NEW_THREAD_ARG" -eq 0 ] && [ -n "$TARGET_BRANCH_ARG" ]; } || { [ -n "$THREAD_ID_ARG" ] && [ ! -d "$PROJECT_ARG" ]; }; then
       T3=$(resolve_t3_bin)
     else
       T3=$(resolve_t3_bin 2>/dev/null || printf 't3')
@@ -376,13 +376,19 @@ case "$CMD" in
     _dest_tid="$THREAD_ID_ARG"
     _dest_link=""
     if [ -n "$_dest_tid" ]; then
+      _threads_json=""
+      if [ ! -d "$PROJECT_ARG" ] && [ -n "$T3" ] && [ -x "$T3" ]; then
+        _threads_json="$_tmp_dir/threads.json"
+        fetch_threads_json "$T3" "$PROJECT_ARG" "$BASE_DIR_ARG" "$_threads_json" 2>/dev/null || _threads_json=""
+      fi
+      verify_explicit_thread_target "$PROJECT_ARG" "$_dest_tid" "$_threads_json"
       _mode="send"
     elif [ "$NEW_THREAD_ARG" -eq 1 ]; then
       _mode="start"
     elif [ -n "$TARGET_BRANCH_ARG" ]; then
       _threads_json="$_tmp_dir/threads.json"
       fetch_threads_json "$T3" "$PROJECT_ARG" "$BASE_DIR_ARG" "$_threads_json"
-      _coord_info=$(analyze_coordinators "$_threads_json" "$TARGET_BRANCH_ARG")
+      _coord_info=$(analyze_coordinators "$_threads_json" "$TARGET_BRANCH_ARG" "$PROJECT_ARG") || exit $?
       _mcount=$(printf '%s\n' "$_coord_info" | sed -n 's/^MATCH_COUNT=//p' | head -n 1)
       if [ "${_mcount:-0}" -eq 1 ]; then
         _mode="send"

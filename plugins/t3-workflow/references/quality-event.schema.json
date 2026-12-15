@@ -97,7 +97,7 @@
         "stage":{"$ref":"#/$defs/stage"},
         "kind":{"type":"string","enum":["comparison"]},
         "source":{"type":"string","enum":["retry_fork","ui_gate","plan_judge"]},
-        "role":{"type":"string","enum":["COORDINATOR","HANDOFF","HOST","UI_A","UI_B","UI","DESIGNERS","JUDGE","PLAN_REVIEWER","PLAN_COUNCIL","BLUE","RED","RED_LOGIC","ARBITER","CR_REVIEWER","CR_COUNCIL","GENERAL"]},
+        "role":{"type":"string","enum":["COORDINATOR","DISPATCHER","HANDOFF","HOST","UI_A","UI_B","UI","DESIGNERS","JUDGE","PLAN_REVIEWER","PLAN_COUNCIL","BLUE","RED","RED_LOGIC","ARBITER","CR_REVIEWER","CR_COUNCIL","GENERAL"]},
         "problem":{"type":"string","enum":["routine","design","implementation","debugging","concurrency","testing","review","ui"]},
         "reason":{"type":"string","enum":["buggy_code","wrong_approach","hallucination","poor_quality","poor_ui_taste","incomplete","slow_or_stuck","exploratory_ab","other"]},
         "blind":{"type":"boolean"},

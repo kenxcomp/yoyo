@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "model-settings"))
 from batches import host_selection, receipt_path
 from settings import Settings
-from communication import cards, delivery, evidence, state
+from communication import cards, delivery, evidence, group_cli, group_commands, groups, state
 from communication.contracts import decode, encode, require, validate
 from communication.store import transaction
 from observability import record
@@ -33,6 +33,10 @@ def parser():
             continue
         c.add_argument("--project", required=True, help="T3 project ID")
         c.add_argument("--environment", default="local")
+        c.add_argument("--group", help="project group ID (required for grouped v2 writes)")
+        c.add_argument("--dispatcher-thread", help="active Dispatcher thread ID for grouped v2 fence")
+        c.add_argument("--epoch", type=int, help="active Dispatcher epoch for grouped v2 fence")
+        c.add_argument("--command-id", help="claimed Main-Window commandId for command-driven v2 writes")
         if name == "prepare":
             c.add_argument("--launch", help="initial brief JSON file")
             c.add_argument("--batch", required=True)
@@ -82,6 +86,7 @@ def parser():
     c = commands.add_parser("validate")
     c.add_argument("kind", choices=("command", "event"))
     c.add_argument("file")
+    group_cli.register_group_parser(commands)
     return p
 
 
@@ -94,8 +99,13 @@ def measure(r, kind, direction, payload, *, role="coordinator", outcome="ok"):
 
 def worker(root, args, head, current):
     meta = current["taskMeta"]
-    task = meta["modelConfig"]["_routing"]["task"]
-    with transaction(root, meta["coordinatorThreadId"], task, write=args.op == "checkpoint") as r:
+    route = meta["modelConfig"]["_routing"]
+    task = route["task"]
+    group_id = route.get("groupId")
+    scope_coord = route["thread"] if group_id else meta["coordinatorThreadId"]
+    # I-3 & I-9: grouped worker checkpoint NEVER writes to t3-flow-v1 (uses LOCK_SH + sidecar LOCK_EX).
+    write_flow = (args.op == "checkpoint") and not group_id
+    with transaction(root, scope_coord, task, write=write_flow) as r:
         cmd = r["command"]
         require(args.request == cmd["request"] and args.thread == r["thread"] == meta["taskThreadId"]
                 and str(root) == r["worker"] and not r.get("event"), "unbound or closed request")
@@ -106,15 +116,22 @@ def worker(root, args, head, current):
             require(state.snapshot(root, "stage3") == (head, current), "state changed during checkpoint")
             settings = Settings(root, r["coordinator"], task)
             result = standard.checkpoint(r, current, args.proof, head,
-                                         lambda batch, role: delegate_selection(settings, batch, role))
+                                         lambda batch, role: delegate_selection(settings, batch, role),
+                                         repo=root)
             return result, r
         if args.op == "context":
             stage = cmd["stage"]
             require(stage in (2, 3), "not a fresh handoff")
             checked = state.check_transition(r, stage)
-            card = cards.context_card(cmd, state.project(checked, "stage" + str(stage)),
+            wake_target = None
+            if group_id:
+                g = groups.find_group(root, group_id=group_id, strict=True)
+                require(g is not None and g.get("status", "active") == "active"
+                        and g.get("activeDispatcherThreadId"), "missing active group dispatcher")
+                wake_target = g["activeDispatcherThreadId"]
+            card = cards.context_card(cmd, state.project(checked, "stage" + str(stage), wake=wake_target),
                                       critical=r.get("strategy") == "critical", recovery=r.get("recoveryTest"),
-                                      routine=r.get("routine", False))
+                                      routine=r.get("routine", False), group_id=r.get("groupId"))
             measure(r, "script", "in", card, role="host")
             return card
         event = {k: cmd[k] for k in ("v", "stage", "task", "request")}
@@ -130,6 +147,11 @@ def worker(root, args, head, current):
             event.update(event="task.completed" if final else "stage.completed", evidenceRef=ref)
             state.verify_success(r, event)
         validate("event", event)
+        if group_id:
+            group_commands.write_result_sidecar(
+                root, group_id=group_id, task_id=task, request_id=cmd["request"],
+                event=event, worker_thread=args.thread,
+            )
         measure(r, "result", "out", event, role="host")
         return event
 
@@ -178,16 +200,23 @@ def read_result(args, r):
     return event
 
 
-def coordinator(root, args, r, event):
+def coordinator(root, args, r, event, *, group=None, launch_obj=None, resolution_text=None):
     if args.op == "status":
         require(r, "no request")
-        return {k: r[k] for k in ("command", "host", "batch", "attempt", "thread", "run",
-                                  "worker", "event", "receivedHead", "strategy", "assessmentStatus",
-                                  "standard", "review", "routine", "freshContext") if k in r}
+        out = {k: r[k] for k in ("version", "groupId", "groupScopeId", "targetRef", "command", "host",
+                                 "batch", "attempt", "thread", "run", "worker", "event", "receivedHead",
+                                 "strategy", "assessmentStatus", "standard", "review", "routine",
+                                 "freshContext") if k in r}
+        if r.get("version") == 2 and "standard" in r:
+            ev = group_commands.load_standard_evidence(root, r)
+            if ev.get("review"):
+                out["review"] = ev["review"]
+        return out
     host = [args.environment, args.project]
     if args.op == "prepare":
         config, selection = host_batch(root, args)
-        launch = read(args.launch) if args.launch else None
+        launch = launch_obj if launch_obj is not None else (read(args.launch) if args.launch else None)
+        res_txt = resolution_text if resolution_text is not None else (Path(args.resolution).read_text() if args.resolution else None)
         route = None
         if launch is not None:
             if args.retry:
@@ -203,7 +232,7 @@ def coordinator(root, args, r, event):
                                    batch=args.batch, stage=args.stage, tier=args.tier,
                                    launch=launch, fresh_context=args.fresh_context,
                                    retry=args.retry, approve=args.approve_plan, channel=args.channel,
-                                   resolution=Path(args.resolution).read_text() if args.resolution else None)
+                                   resolution=res_txt, group=group)
         if route:
             r.update(route)
         r["attempt"] = r.get("attempt", 0) + 1 if args.retry else 1
@@ -240,11 +269,73 @@ def observe(args, r, result, event):
         measure(r, "result", "in", event, outcome=outcome)
 
 
+def _run_fenced_flow(root, args):
+    """Enforce global lock order group.lock -> task.lock and dual-track write fence (I-1, I-10)."""
+    if args.op == "status":
+        with transaction(root, args.coordinator, args.task, write=False) as r:
+            return coordinator(root, args, r, None)
+    group_id = getattr(args, "group", None)
+    # Check if an existing active group governs a new prepare launch (fail closed, never fall back to v1).
+    if args.op == "prepare" and args.launch and not args.retry and not group_id:
+        launch_preview = read(args.launch)
+        target_branch = (launch_preview.get("meta") or {}).get("targetBranch")
+        if target_branch:
+            active_group = groups.find_group(root, target_ref=target_branch, strict=True)
+            require(active_group is None or active_group.get("status") != "active",
+                    f"active project group {active_group['groupId'] if active_group else ''} governs "
+                    f"{target_branch}; pass --group, --dispatcher-thread, --epoch, and --command-id")
+    if not group_id:
+        with transaction(root, args.coordinator, args.task, write=True) as r:
+            require(r.get("version") != 2,
+                    "grouped v2 task requires --group, --dispatcher-thread, and --epoch")
+            event = read_result(args, r) if args.op == "consume" else None
+            result = coordinator(root, args, r, event)
+        observe(args, r, result, event)
+        return result
+    # Grouped v2 write path: strictly acquire group.lock (rank 2) BEFORE task.lock (rank 3).
+    require(args.dispatcher_thread and args.epoch is not None,
+            "grouped flow write requires --dispatcher-thread and --epoch")
+    meta_group = groups.find_group(root, group_id=group_id, strict=True)
+    require(meta_group is not None, "unknown project group")
+    require(args.coordinator == meta_group["groupScopeId"],
+            "grouped flow --coordinator must equal immutable groupScopeId")
+    launch_obj = read(args.launch) if (args.op == "prepare" and getattr(args, "launch", None)) else None
+    resolution_text = Path(args.resolution).read_text() if (args.op == "prepare" and getattr(args, "resolution", None)) else None
+    with groups.group_transaction(root, meta_group["targetRef"], write=False) as live_group:
+        with transaction(root, args.coordinator, args.task, write=True) as r:
+            if r:
+                require(r.get("version") == 2 and r.get("groupId") == group_id,
+                        "cannot mix legacy v1 record with grouped v2 write")
+            event = read_result(args, r) if args.op == "consume" else None
+            group_commands.check_flow_write_fence(
+                live_group, r, op=args.op, group_id=group_id,
+                dispatcher_thread=args.dispatcher_thread,
+                epoch=args.epoch, command_id=args.command_id,
+                stage=getattr(args, "stage", None),
+                launch=True if launch_obj is not None else None,
+                retry=getattr(args, "retry", None),
+                approve=getattr(args, "approve_plan", False),
+                resolution=getattr(args, "resolution", None),
+                request_id=getattr(args, "request", None),
+                worker_thread=getattr(args, "thread", None),
+                run_id=getattr(args, "run", None),
+                task_id=args.task, launch_obj=launch_obj,
+                resolution_text=resolution_text, repo=root,
+                event=event, channel=getattr(args, "channel", None),
+            )
+            result = coordinator(root, args, r, event, group=live_group,
+                                 launch_obj=launch_obj, resolution_text=resolution_text)
+    observe(args, r, result, event)
+    return result
+
+
 def main(args):
     if args.op == "validate":
         validate(args.kind, read(args.file))
         return {"valid": True}
     root = Path.cwd().resolve()
+    if args.op == "group":
+        return group_cli.dispatch_group(root, args)
     if args.op in ("audit-patch", "reuse-red"):
         head, current = state.snapshot(root)
         meta, merge = current["taskMeta"], current["mergeState"]
@@ -273,14 +364,10 @@ def main(args):
         if args.op == "checkpoint":
             args.proof = read(args.file)
             result, committed = worker(root, args, head, current)
-            standard.quality(committed, args.proof)
+            standard.quality(committed, args.proof, repo=root)
             return result
         return worker(root, args, head, current)
-    with transaction(root, args.coordinator, args.task, write=args.op != "status") as r:
-        event = read_result(args, r) if args.op == "consume" else None
-        result = coordinator(root, args, r, event)
-    observe(args, r, result, event)
-    return result
+    return _run_fenced_flow(root, args)
 
 
 if __name__ == "__main__":

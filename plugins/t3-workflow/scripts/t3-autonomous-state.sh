@@ -87,12 +87,87 @@ validate_session_id_token() {
   ' -- "${1:-}"
 }
 
+sanitize_group_ref_digest8() {
+  perl -MDigest::SHA=sha256_hex -e '
+    my ($raw) = @ARGV;
+    exit 1 unless defined $raw && length $raw;
+    my $ref = ($raw =~ m{\Arefs/}) ? $raw : "refs/heads/$raw";
+    exit 1 unless $ref =~ m{\Arefs/heads/[^\x00\s~^:?*\[]+\z} && $ref !~ /\.\./;
+    print "$ref\t" . substr(sha256_hex($ref), 0, 8) . "\n";
+  ' -- "${1:-}"
+}
+
+lookup_group_target_ref_readonly() {
+  _lgt_common="$1"
+  _lgt_gid="$2"
+  [ -n "$_lgt_common" ] && [ -d "$_lgt_common/t3-project-groups-v1/groups" ] || return 1
+  perl -MJSON::PP -e '
+    use strict; use warnings;
+    my ($gdir, $gid) = @ARGV;
+    for my $f (sort glob("$gdir/*.json")) {
+      next if -l $f || !-f $f;
+      open my $fh, "<:raw", $f or next;
+      local $/; my $raw = <$fh>; close $fh;
+      my $d = eval { JSON::PP->new->utf8->decode($raw) };
+      next unless ref($d) eq "HASH";
+      if (($d->{groupId} // "") eq $gid && defined $d->{targetRef} && length $d->{targetRef}) {
+        print $d->{targetRef}, "\n";
+        exit 0;
+      }
+    }
+    exit 1;
+  ' -- "$_lgt_common/t3-project-groups-v1/groups" "$_lgt_gid"
+}
+
+lookup_group_status_readonly() {
+  _lgs_common="$1"
+  _lgs_gid="$2"
+  _lgs_tref="${3:-}"
+  [ -n "$_lgs_common" ] && [ -n "$_lgs_gid" ] && [ -d "$_lgs_common/t3-project-groups-v1/groups" ] || return 0
+  perl -MJSON::PP -MDigest::SHA=sha256_hex -e '
+    use strict; use warnings;
+    my ($gdir, $gid, $tref) = @ARGV;
+    # Single authoritative branch-ref check: a grouped session is active ONLY if targetRef is STILL owned
+    # by this exact groupId with status=active (never reactivated after close + recreate on same branch, C19).
+    if (defined $tref && length $tref) {
+      my $f = "$gdir/" . sha256_hex($tref) . ".json";
+      if (!-f $f || -l $f) {
+        print "closed\n";
+        exit 0;
+      }
+      open my $fh, "<:raw", $f or do { print "closed\n"; exit 0; };
+      local $/; my $raw = <$fh>; close $fh;
+      my $d = eval { JSON::PP->new->utf8->decode($raw) };
+      if (ref($d) ne "HASH" || ($d->{groupId} // "") ne $gid || ($d->{status} // "active") ne "active") {
+        print "closed\n";
+        exit 0;
+      }
+      print "active\n";
+      exit 0;
+    }
+    for my $f (sort glob("$gdir/*.json")) {
+      next if -l $f || !-f $f;
+      open my $fh, "<:raw", $f or next;
+      local $/; my $raw = <$fh>; close $fh;
+      my $d = eval { JSON::PP->new->utf8->decode($raw) };
+      next unless ref($d) eq "HASH";
+      if (($d->{groupId} // "") eq $gid) {
+        print(($d->{status} // "active") . "\n");
+        exit 0;
+      }
+    }
+    print "closed\n";
+  ' -- "$_lgs_common/t3-project-groups-v1/groups" "$_lgs_gid" "$_lgs_tref"
+}
+
 # Resolve project root directory under base_state_dir() WITHOUT creating any files.
 resolve_project_context() {
   _rpc_scope="${1:-}"
   BASE_DIR=$(base_state_dir)
   GIT_COMMON_DIR=""
   WORKTREE_COORD_HINT=""
+  WORKTREE_GROUP_HINT=""
+  WORKTREE_TARGET_REF_HINT=""
   if [ -n "$_rpc_scope" ]; then
     SCOPE_LABEL="$_rpc_scope"
     PROJECT_KEY=$(sanitize_key_with_hash "scope:$_rpc_scope" "scope")
@@ -107,20 +182,29 @@ resolve_project_context() {
     if [ -z "$_parent" ] || [ "$_parent" = "/" ]; then _parent="repo"; fi
     SCOPE_LABEL="$_parent"
     PROJECT_KEY=$(sanitize_key_with_hash "$GIT_COMMON_DIR" "repo")
-    # Read-only hint: check if worktree-private t3-workflow-state.json names coordinatorThreadId
+    # Read-only hint: check worktree-private t3-workflow-state.json for coordinatorThreadId and grouped _routing.groupId
     _gdir=$(git rev-parse --git-dir 2>/dev/null) || _gdir=""
     if [ -n "$_gdir" ]; then
       case "$_gdir" in /*) ;; *) _gdir="$(pwd -P)/$_gdir" ;; esac
       if [ -f "$_gdir/t3-workflow-state.json" ] && [ ! -L "$_gdir/t3-workflow-state.json" ]; then
-        WORKTREE_COORD_HINT=$(perl -MJSON::PP -e '
+        _wt_hints=$(perl -MJSON::PP -e '
           my ($f) = @ARGV;
           open(my $fh, "<:raw", $f) or exit 0;
           local $/; my $raw = <$fh>; close $fh;
           my $d = eval { JSON::PP->new->utf8->decode($raw) };
           exit 0 unless ref($d) eq "HASH" && ref($d->{taskMeta}) eq "HASH";
-          my $c = $d->{taskMeta}{coordinatorThreadId};
-          print $c if defined $c && !ref($c) && length($c);
+          my $m = $d->{taskMeta};
+          my $c = $m->{coordinatorThreadId};
+          my $r = (ref($m->{modelConfig}) eq "HASH" && ref($m->{modelConfig}{_routing}) eq "HASH") ? $m->{modelConfig}{_routing} : {};
+          my $g = $r->{groupId};
+          my $tb = $m->{targetBranch};
+          print "C=$c\n" if defined $c && !ref($c) && length($c);
+          print "G=$g\n" if defined $g && !ref($g) && length($g);
+          print "T=$tb\n" if defined $tb && !ref($tb) && length($tb);
         ' -- "$_gdir/t3-workflow-state.json" 2>/dev/null || true)
+        WORKTREE_COORD_HINT=$(printf '%s\n' "$_wt_hints" | sed -n 's/^C=//p' | head -n 1)
+        WORKTREE_GROUP_HINT=$(printf '%s\n' "$_wt_hints" | sed -n 's/^G=//p' | head -n 1)
+        WORKTREE_TARGET_REF_HINT=$(printf '%s\n' "$_wt_hints" | sed -n 's/^T=//p' | head -n 1)
       fi
     fi
   else
@@ -131,24 +215,74 @@ resolve_project_context() {
   fi
   PROJECT_DIR="$BASE_DIR/$PROJECT_KEY"
   SESSIONS_DIR="$PROJECT_DIR/sessions"
+  GROUPS_SESSIONS_DIR="$PROJECT_DIR/groups"
   ARCHIVE_DIR="$PROJECT_DIR/archive"
   REPORTS_DIR="$PROJECT_DIR/reports"
 }
 
-# Read-only discovery of target session file given optional coordinator & session id.
+# Read-only discovery of target session file given optional coordinator, session id, group id, and target ref.
 # Sets: RESOLVED_COORD_KEY, RESOLVED_STATE_FILE, RESOLVED_LOCK_FILE, RESOLVED_ARCHIVE_FILE,
-#       DISCOVERY_AMBIGUOUS (0|1), DISCOVERY_ACTIVE_LIST
+#       RESOLVED_GROUP_ID, RESOLVED_TARGET_REF, DISCOVERY_AMBIGUOUS (0|1), DISCOVERY_ACTIVE_LIST
 discover_session_target() {
   _dst_coord="${1:-}"
   _dst_sess="${2:-}"
   _dst_mode="${3:-read}" # read | write-existing | enable
+  _dst_group="${4:-}"
+  _dst_tref="${5:-}"
 
   RESOLVED_COORD_KEY=""
   RESOLVED_STATE_FILE=""
   RESOLVED_LOCK_FILE=""
   RESOLVED_ARCHIVE_FILE=""
+  RESOLVED_GROUP_ID=""
+  RESOLVED_TARGET_REF=""
   DISCOVERY_AMBIGUOUS=0
   DISCOVERY_ACTIVE_LIST=""
+
+  # I-8 / C10: Explicit-selector-first precedence!
+  # 1) Explicit --group -> strict grouped path (never repo-wide fallback)
+  # 2) Explicit --coordinator (without --group) -> legacy coordinator path (never hijacked by worktree hint)
+  # 3) Explicit --session (without --group) -> exact scan of sessions/*.json + groups/*.json + archive/
+  # 4) Worktree group hint (ONLY when no explicit --group / --coordinator / --session was supplied)
+  # 5) Legacy auto-discover
+  _eff_group="$_dst_group"
+  if [ -z "$_eff_group" ] && [ -z "$_dst_coord" ] && [ -z "$_dst_sess" ] && [ -n "$WORKTREE_GROUP_HINT" ]; then
+    _eff_group="$WORKTREE_GROUP_HINT"
+  fi
+  if [ -n "$_eff_group" ]; then
+    _raw_ref="$_dst_tref"
+    [ -n "$_raw_ref" ] || _raw_ref="$TARGET_BRANCH_ARG"
+    if [ -z "$_raw_ref" ] && [ -z "$_dst_group" ]; then
+      _raw_ref="$WORKTREE_TARGET_REF_HINT"
+    fi
+    if [ -z "$_raw_ref" ] && [ -n "$GIT_COMMON_DIR" ]; then
+      _raw_ref=$(lookup_group_target_ref_readonly "$GIT_COMMON_DIR" "$_eff_group" 2>/dev/null || true)
+    fi
+    if [ -z "$_raw_ref" ] && [ -n "$WORKTREE_TARGET_REF_HINT" ] && [ "$_eff_group" = "$WORKTREE_GROUP_HINT" ]; then
+      _raw_ref="$WORKTREE_TARGET_REF_HINT"
+    fi
+    if [ -z "$_raw_ref" ]; then
+      if [ "$_dst_mode" = "enable" ] || [ "$_dst_mode" = "write-existing" ]; then
+        die "grouped autonomous operation requires --target-ref or --target-branch for group $_eff_group"
+      fi
+      RESOLVED_GROUP_ID="$_eff_group"
+      RESOLVED_COORD_KEY="${_eff_group}-missingref"
+      RESOLVED_STATE_FILE="$GROUPS_SESSIONS_DIR/${RESOLVED_COORD_KEY}.json"
+      RESOLVED_LOCK_FILE="$GROUPS_SESSIONS_DIR/${RESOLVED_COORD_KEY}.lock"
+      return 0
+    fi
+    _norm_pair=$(sanitize_group_ref_digest8 "$_raw_ref") || die "invalid --target-ref '$_raw_ref'"
+    RESOLVED_TARGET_REF=$(printf '%s' "$_norm_pair" | cut -f1)
+    _ref_dig8=$(printf '%s' "$_norm_pair" | cut -f2)
+    RESOLVED_GROUP_ID="$_eff_group"
+    RESOLVED_COORD_KEY="${_eff_group}-${_ref_dig8}"
+    RESOLVED_STATE_FILE="$GROUPS_SESSIONS_DIR/${RESOLVED_COORD_KEY}.json"
+    RESOLVED_LOCK_FILE="$GROUPS_SESSIONS_DIR/${RESOLVED_COORD_KEY}.lock"
+    if [ -n "$_dst_sess" ] && [ -f "$ARCHIVE_DIR/$_dst_sess.json" ] && [ ! -L "$ARCHIVE_DIR/$_dst_sess.json" ]; then
+      RESOLVED_ARCHIVE_FILE="$ARCHIVE_DIR/$_dst_sess.json"
+    fi
+    return 0
+  fi
 
   if [ -n "$_dst_coord" ]; then
     RESOLVED_COORD_KEY=$(sanitize_coord_key "$_dst_coord")
@@ -171,10 +305,19 @@ discover_session_target() {
     return 0
   fi
 
+  # Normalize any explicit --target-ref / --target-branch even when --group is omitted (C10).
+  _explicit_ref_raw="$_dst_tref"
+  [ -n "$_explicit_ref_raw" ] || _explicit_ref_raw="$TARGET_BRANCH_ARG"
+  _explicit_norm_ref=""
+  if [ -n "$_explicit_ref_raw" ]; then
+    _norm_pair=$(sanitize_group_ref_digest8 "$_explicit_ref_raw") || die "invalid --target-ref '$_explicit_ref_raw'"
+    _explicit_norm_ref=$(printf '%s' "$_norm_pair" | cut -f1)
+  fi
+
   # Auto-discover without creating any files.
   _disc=$(perl -MJSON::PP -e '
     use strict; use warnings;
-    my ($sdir, $adir, $want_sess, $hint_coord) = @ARGV;
+    my ($sdir, $gdir, $adir, $want_sess, $hint_coord, $want_tref) = @ARGV;
     my @files = -d $sdir ? sort glob("$sdir/*.json") : ();
     my (@active, @all, $sess_match, $hint_match);
     for my $f (@files) {
@@ -188,7 +331,7 @@ discover_session_target() {
       my $sid = $d->{sessionId} // "";
       my $en = $d->{enabled} ? 1 : 0;
       my $upd = $d->{updatedAt} // "";
-      my $rec = { file => $f, ck => $ck, cid => $cid, sid => $sid, en => $en, upd => $upd };
+      my $rec = { file => $f, ck => $ck, cid => $cid, sid => $sid, en => $en, upd => $upd, lock => "$sdir/$ck.lock", gid => "", tref => "" };
       push @all, $rec;
       push @active, $rec if $en;
       if (length($want_sess) && $sid eq $want_sess) {
@@ -198,26 +341,63 @@ discover_session_target() {
         $hint_match = $rec;
       }
     }
+    # C9 + C10: Explicit --session without --group also resolves grouped sessions in groups/*.json
+    # while enforcing any caller-supplied --target-ref / --target-branch constraint.
+    if (length($want_sess) && !$sess_match && -d $gdir) {
+      for my $gf (sort glob("$gdir/*.json")) {
+        next if -l $gf || !-f $gf;
+        open(my $fh, "<:raw", $gf) or next;
+        local $/; my $raw = <$fh>; close $fh;
+        my $d = eval { JSON::PP->new->utf8->decode($raw) };
+        next unless ref($d) eq "HASH";
+        next unless ($d->{sessionId} // "") eq $want_sess;
+        (my $lf = $gf) =~ s/\.json\z/.lock/;
+        my $stored_tref = $d->{targetRef} // "";
+        if (length($want_tref) && $stored_tref ne $want_tref) {
+          print "MISMATCH=1\n";
+          print "CK=" . ($d->{coordinatorKey} // "") . "\n";
+          print "SF=$gdir/target-mismatch.json\n";
+          print "LF=$gdir/target-mismatch.lock\n";
+          print "GID=" . ($d->{groupId} // "") . "\n";
+          print "TREF=$want_tref\n";
+          exit 0;
+        }
+        $sess_match = {
+          file => $gf,
+          ck => ($d->{coordinatorKey} // ""),
+          lock => $lf,
+          gid => ($d->{groupId} // ""),
+          tref => $stored_tref,
+        };
+        last;
+      }
+    }
     if (length($want_sess)) {
       if ($sess_match) {
         print "CK=$sess_match->{ck}\n";
         print "SF=$sess_match->{file}\n";
+        print "LF=$sess_match->{lock}\n";
+        print "GID=$sess_match->{gid}\n" if length($sess_match->{gid});
+        print "TREF=" . (length($want_tref) ? $want_tref : $sess_match->{tref}) . "\n"
+          if length($want_tref) || length($sess_match->{tref});
         exit 0;
       }
       my $af = "$adir/$want_sess.json";
       if (-f $af && !-l $af) {
         print "AF=$af\n";
+        print "TREF=$want_tref\n" if length($want_tref);
         exit 0;
       }
-      print "CK=default\nSF=$sdir/default.json\n";
+      print "CK=default\nSF=$sdir/default.json\nLF=$sdir/default.lock\n";
+      print "TREF=$want_tref\n" if length($want_tref);
       exit 0;
     }
     if ($hint_match) {
-      print "CK=$hint_match->{ck}\nSF=$hint_match->{file}\n";
+      print "CK=$hint_match->{ck}\nSF=$hint_match->{file}\nLF=$hint_match->{lock}\n";
       exit 0;
     }
     if (@active == 1) {
-      print "CK=$active[0]{ck}\nSF=$active[0]{file}\n";
+      print "CK=$active[0]{ck}\nSF=$active[0]{file}\nLF=$active[0]{lock}\n";
       exit 0;
     }
     if (@active > 1) {
@@ -227,11 +407,11 @@ discover_session_target() {
     }
     if (@all > 0) {
       @all = sort { $b->{upd} cmp $a->{upd} } @all;
-      print "CK=$all[0]{ck}\nSF=$all[0]{file}\n";
+      print "CK=$all[0]{ck}\nSF=$all[0]{file}\nLF=$all[0]{lock}\n";
       exit 0;
     }
-    print "CK=default\nSF=$sdir/default.json\n";
-  ' -- "$SESSIONS_DIR" "$ARCHIVE_DIR" "$_dst_sess" "$WORKTREE_COORD_HINT")
+    print "CK=default\nSF=$sdir/default.json\nLF=$sdir/default.lock\n";
+  ' -- "$SESSIONS_DIR" "$GROUPS_SESSIONS_DIR" "$ARCHIVE_DIR" "$_dst_sess" "$WORKTREE_COORD_HINT" "$_explicit_norm_ref")
 
   _amb=$(printf '%s\n' "$_disc" | sed -n 's/^AMBIG=//p' | head -n 1)
   if [ "$_amb" = "1" ]; then
@@ -239,10 +419,17 @@ discover_session_target() {
     DISCOVERY_ACTIVE_LIST=$(printf '%s\n' "$_disc" | sed -n 's/^LIST=//p' | head -n 1)
     return 0
   fi
+  _mis=$(printf '%s\n' "$_disc" | sed -n 's/^MISMATCH=//p' | head -n 1)
+  if [ "$_mis" = "1" ] && [ "$_dst_mode" = "write-existing" ]; then
+    die "targetRef mismatch for session $_dst_sess (requested $_explicit_norm_ref)"
+  fi
   RESOLVED_COORD_KEY=$(printf '%s\n' "$_disc" | sed -n 's/^CK=//p' | head -n 1)
   RESOLVED_STATE_FILE=$(printf '%s\n' "$_disc" | sed -n 's/^SF=//p' | head -n 1)
+  RESOLVED_LOCK_FILE=$(printf '%s\n' "$_disc" | sed -n 's/^LF=//p' | head -n 1)
   RESOLVED_ARCHIVE_FILE=$(printf '%s\n' "$_disc" | sed -n 's/^AF=//p' | head -n 1)
-  if [ -n "$RESOLVED_COORD_KEY" ]; then
+  RESOLVED_GROUP_ID=$(printf '%s\n' "$_disc" | sed -n 's/^GID=//p' | head -n 1)
+  RESOLVED_TARGET_REF=$(printf '%s\n' "$_disc" | sed -n 's/^TREF=//p' | head -n 1)
+  if [ -z "$RESOLVED_LOCK_FILE" ] && [ -n "$RESOLVED_COORD_KEY" ]; then
     RESOLVED_LOCK_FILE="$SESSIONS_DIR/$RESOLVED_COORD_KEY.lock"
   fi
 }
@@ -250,7 +437,8 @@ discover_session_target() {
 with_session_lock() {
   _wsl_lock="$1"; shift
   _wsl_dir=$(dirname "$_wsl_lock")
-  mkdir -p "$_wsl_dir" || die "cannot create $_wsl_dir"
+  mkdir -p -m 0700 "$_wsl_dir" || die "cannot create $_wsl_dir"
+  chmod 0700 "$_wsl_dir" 2>/dev/null || true
   [ ! -L "$_wsl_lock" ] || die "refusing symlink lockfile: $_wsl_lock"
   [ ! -d "$_wsl_lock" ] || die "refusing directory lockfile: $_wsl_lock"
   exec perl -MFcntl=:flock,O_RDWR,O_CREAT,F_SETFD -MPOSIX=dup2 -e '
@@ -784,9 +972,9 @@ run_auto_perl() {
     };
 
     if ($op eq "enable") {
-      my ($st_file, $proj_key, $git_common_raw, $scope_raw, $coord_key, $coord_id_raw, $coord_link_raw, $target_br_raw, $allow_targets_raw, $disable_pr_merge, $interval_ms, $note_raw, $now) = @ARGV;
-      my ($git_common, $scope_lbl, $coord_id, $coord_link, $target_br, $allow_targets_str, $note) = map { $dec_utf8->($_) }
-        ($git_common_raw, $scope_raw, $coord_id_raw, $coord_link_raw, $target_br_raw, $allow_targets_raw, $note_raw);
+      my ($st_file, $proj_key, $git_common_raw, $scope_raw, $coord_key, $coord_id_raw, $coord_link_raw, $target_br_raw, $allow_targets_raw, $disable_pr_merge, $interval_ms, $note_raw, $now, $group_id_raw, $target_ref_raw) = @ARGV;
+      my ($git_common, $scope_lbl, $coord_id, $coord_link, $target_br, $allow_targets_str, $note, $group_id, $target_ref) = map { $dec_utf8->($_) }
+        ($git_common_raw, $scope_raw, $coord_id_raw, $coord_link_raw, $target_br_raw, $allow_targets_raw, $note_raw, $group_id_raw // "", $target_ref_raw // "");
       fail2("interval-ms must be an integer >= 60000") unless defined($interval_ms) && $interval_ms =~ /\A[0-9]+\z/ && int($interval_ms) >= 60000;
 
       my @allow_targets;
@@ -802,18 +990,26 @@ run_auto_perl() {
           }
         } elsif (length($target_br)) {
           push @allow_targets, $target_br;
+        } elsif (length($target_ref)) {
+          (my $tb_from_ref = $target_ref) =~ s{\Arefs/heads/}{};
+          push @allow_targets, $tb_from_ref if length($tb_from_ref);
         }
       }
 
       if (-f $st_file && !-l $st_file) {
         my $cur = $load_state_plain->($st_file);
         if ($cur->{enabled}) {
+          if (length($group_id) && (($cur->{groupId} // "") ne $group_id || ($cur->{targetRef} // "") ne $target_ref)) {
+            fail2("existing grouped autonomous session identity mismatch");
+          }
           my $wl = join(",", @{$cur->{allowMergeTargets} || []});
           out_line("ALREADY_ACTIVE=1");
           out_line("ACTIVE=1");
           out_line("SESSION_ID=" . ($cur->{sessionId} // ""));
           out_line("PROJECT_KEY=" . ($cur->{projectKey} // $proj_key));
           out_line("COORD_KEY=" . ($cur->{coordinatorKey} // $coord_key));
+          out_line("GROUP_ID=" . ($cur->{groupId} // "")) if length($cur->{groupId} // "");
+          out_line("TARGET_REF=" . ($cur->{targetRef} // "")) if length($cur->{targetRef} // "");
           out_line("ALLOW_MERGE_TARGETS=$wl");
           out_line("SCHEDULED_TASK_ID=" . ($cur->{schedule}{scheduledTaskId} // ""));
           out_line("PATROL_INTERVAL_MS=" . ($cur->{schedule}{intervalMs} // 3600000));
@@ -825,6 +1021,10 @@ run_auto_perl() {
       my $ts_compact = $now; $ts_compact =~ s/[-:]//g;
       my $rnd = sprintf("%08x", int(rand(0xFFFFFFFF)));
       my $sid = "auto-${ts_compact}-${rnd}";
+      my $eff_target_br = $target_br;
+      if (!length($eff_target_br) && length($target_ref)) {
+        ($eff_target_br = $target_ref) =~ s{\Arefs/heads/}{};
+      }
       my $state = {
         schemaVersion       => 1,
         projectKey          => $proj_key,
@@ -833,7 +1033,7 @@ run_auto_perl() {
         coordinatorKey      => $coord_key,
         coordinatorThreadId => $coord_id,
         coordinatorLink     => $coord_link,
-        targetBranch        => $target_br,
+        targetBranch        => $eff_target_br,
         allowMergeTargets   => \@allow_targets,
         enabled             => JSON::PP::true,
         status              => "active",
@@ -857,12 +1057,18 @@ run_auto_perl() {
         patrols            => [],
         finalActiveThreads => [],
       };
+      if (length($group_id)) {
+        $state->{groupId} = $group_id;
+        $state->{targetRef} = $target_ref;
+      }
       $commit_plain_atomically->($st_file, $state);
       out_line("ALREADY_ACTIVE=0");
       out_line("ACTIVE=1");
       out_line("SESSION_ID=$sid");
       out_line("PROJECT_KEY=$proj_key");
       out_line("COORD_KEY=$coord_key");
+      out_line("GROUP_ID=$group_id") if length($group_id);
+      out_line("TARGET_REF=$target_ref") if length($target_ref);
       out_line("ALLOW_MERGE_TARGETS=" . join(",", @allow_targets));
       out_line("PATROL_CLIENT_REQUEST_ID=autonomous-patrol-$sid");
       out_line("PATROL_INTERVAL_MS=" . int($interval_ms));
@@ -1379,12 +1585,16 @@ run_auto_perl() {
     }
 
     if ($op eq "status") {
-      my ($st_file, $proj_key, $coord_key) = @ARGV;
+      my ($st_file, $proj_key, $coord_key, $want_group, $want_tref, $want_sess, $group_closed) = @ARGV;
+      $want_group //= ""; $want_tref //= ""; $want_sess //= ""; $group_closed //= "0";
       if (!-f $st_file) {
         out_line("ACTIVE=0");
         out_line("EXISTS=0");
         out_line("PROJECT_KEY=$proj_key");
         out_line("COORD_KEY=$coord_key");
+        out_line("GROUP_ID=$want_group") if length($want_group);
+        out_line("TARGET_REF=$want_tref") if length($want_tref);
+        out_line("GROUP_CLOSED=1") if $group_closed eq "1";
         out_line("SESSION_ID=");
         out_line("SCHEDULED_TASK_ID=");
         out_line("AUTO_DECISIONS_COUNT=0");
@@ -1394,11 +1604,21 @@ run_auto_perl() {
         exit 0;
       }
       my $cur = $load_state_plain->($st_file);
-      out_line("ACTIVE=" . ($cur->{enabled} ? 1 : 0));
+      my $mismatch = 0;
+      $mismatch = 1 if length($want_group) && ($cur->{groupId} // "") ne $want_group;
+      $mismatch = 1 if length($want_tref) && ($cur->{targetRef} // "") ne $want_tref;
+      $mismatch = 1 if length($want_sess) && ($cur->{sessionId} // "") ne $want_sess;
+      my $is_closed = ($group_closed eq "1") ? 1 : 0;
+      my $is_active = (!$mismatch && !$is_closed && $cur->{enabled}) ? 1 : 0;
+      out_line("ACTIVE=$is_active");
+      out_line("MISMATCH=1") if $mismatch;
+      out_line("GROUP_CLOSED=1") if $is_closed;
       out_line("EXISTS=1");
-      out_line("STATUS=" . ($cur->{status} // ""));
+      out_line("STATUS=" . ($is_closed ? "group_closed" : ($cur->{status} // "")));
       out_line("PROJECT_KEY=" . ($cur->{projectKey} // $proj_key));
       out_line("COORD_KEY=" . ($cur->{coordinatorKey} // $coord_key));
+      out_line("GROUP_ID=" . ($cur->{groupId} // "")) if length($cur->{groupId} // "");
+      out_line("TARGET_REF=" . ($cur->{targetRef} // "")) if length($cur->{targetRef} // "");
       out_line("SESSION_ID=" . ($cur->{sessionId} // ""));
       out_line("COORDINATOR_THREAD_ID=" . ($cur->{coordinatorThreadId} // ""));
       out_line("TARGET_BRANCH=" . ($cur->{targetBranch} // ""));
@@ -1416,17 +1636,57 @@ run_auto_perl() {
     }
 
     if ($op eq "show") {
-      my ($st_file) = @ARGV;
-      fail2("session state file not found ($st_file)") unless -f $st_file;
+      my ($st_file, $want_group, $want_tref, $want_sess, $group_closed) = @ARGV;
+      $want_group //= ""; $want_tref //= ""; $want_sess //= ""; $group_closed //= "0";
+      if (!-f $st_file) {
+        if (length($want_group)) {
+          print STDOUT $J->encode({ ACTIVE => 0, enabled => JSON::PP::false, groupId => $want_group, targetRef => $want_tref, reason => ($group_closed eq "1" ? "group_closed" : "session_missing") });
+          exit 0;
+        }
+        fail2("session state file not found ($st_file)");
+      }
       my $cur = $load_state_plain->($st_file);
+      if (length($want_group)) {
+        my $mismatch = 0;
+        $mismatch = 1 if ($cur->{groupId} // "") ne $want_group;
+        $mismatch = 1 if length($want_tref) && ($cur->{targetRef} // "") ne $want_tref;
+        $mismatch = 1 if length($want_sess) && ($cur->{sessionId} // "") ne $want_sess;
+        if ($mismatch || $group_closed eq "1" || !$cur->{enabled}) {
+          my $rsn = $mismatch ? "identity_mismatch" : ($group_closed eq "1" ? "group_closed" : "disabled");
+          print STDOUT $J->encode({ ACTIVE => 0, enabled => JSON::PP::false, groupClosed => ($group_closed eq "1" ? JSON::PP::true : JSON::PP::false), groupId => ($cur->{groupId} // ""), targetRef => ($cur->{targetRef} // ""), sessionId => ($cur->{sessionId} // ""), scheduledTaskId => ($cur->{schedule}{scheduledTaskId} // ""), reason => $rsn });
+          exit 0;
+        }
+        $cur = { %$cur, ACTIVE => 1 };
+      }
       print STDOUT $J->encode($cur);
       exit 0;
     }
 
     if ($op eq "report") {
-      my ($st_file, $reports_dir, $out_file_raw, $to_stdout) = @ARGV;
-      fail2("no autonomous mode session found to report ($st_file)") unless -f $st_file;
-      my $cur = $load_state_plain->($st_file);
+      my ($st_file, $arch_file, $reports_dir, $out_file_raw, $to_stdout, $want_group, $want_tref, $want_sess) = @ARGV;
+      my $check_identity = sub {
+        my ($d) = @_;
+        return 0 if length($want_group) && ($d->{groupId} // "") ne $want_group;
+        return 0 if length($want_tref) && ($d->{targetRef} // "") ne $want_tref;
+        return 0 if length($want_sess) && ($d->{sessionId} // "") ne $want_sess;
+        return 1;
+      };
+      my $cur;
+      if (length($arch_file) && -f $arch_file && !-l $arch_file) {
+        my $cand = $load_state_plain->($arch_file);
+        if ($check_identity->($cand)) {
+          $cur = $cand;
+        }
+      }
+      if (!$cur && -f $st_file && !-l $st_file) {
+        my $cand = $load_state_plain->($st_file);
+        if ($check_identity->($cand)) {
+          $cur = $cand;
+        }
+      }
+      if (!$cur) {
+        fail2("no matching autonomous mode session found to report (group=$want_group targetRef=$want_tref session=$want_sess)");
+      }
       my ($md_str, $stats) = $render_report_md->($cur);
       if ($to_stdout) {
         print STDOUT Encode::encode("UTF-8", $md_str);
@@ -1462,6 +1722,8 @@ CMD="$1"; shift
 SCOPE_ARG=""
 COORD_ARG=""
 COORD_LINK_ARG=""
+GROUP_ARG=""
+TARGET_REF_ARG=""
 SESS_ARG=""
 TARGET_BRANCH_ARG=""
 ALLOW_MERGE_TARGETS_ARG=""
@@ -1491,6 +1753,8 @@ while [ $# -gt 0 ]; do
     --scope)                   [ $# -ge 2 ] || die "--scope requires a value"; SCOPE_ARG="$2"; shift 2 ;;
     --coordinator)             [ $# -ge 2 ] || die "--coordinator requires a value"; COORD_ARG="$2"; shift 2 ;;
     --coordinator-link)        [ $# -ge 2 ] || die "--coordinator-link requires a value"; COORD_LINK_ARG="$2"; shift 2 ;;
+    --group)                   [ $# -ge 2 ] || die "--group requires a value"; GROUP_ARG="$2"; shift 2 ;;
+    --target-ref)              [ $# -ge 2 ] || die "--target-ref requires a value"; TARGET_REF_ARG="$2"; shift 2 ;;
     --session)                 [ $# -ge 2 ] || die "--session requires a value"; SESS_ARG="$2"; shift 2 ;;
     --target-branch)           [ $# -ge 2 ] || die "--target-branch requires a value"; TARGET_BRANCH_ARG="$2"; shift 2 ;;
     --allow-merge-targets)     [ $# -ge 2 ] || die "--allow-merge-targets requires a value"; ALLOW_MERGE_TARGETS_ARG="$2"; shift 2 ;;
@@ -1521,7 +1785,7 @@ resolve_project_context "$SCOPE_ARG"
 
 case "$CMD" in
   path)
-    discover_session_target "$COORD_ARG" "$SESS_ARG" "read"
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "read" "$GROUP_ARG" "$TARGET_REF_ARG"
     if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
       printf 'AMBIGUOUS=1\nACTIVE_SESSIONS=%s\nPROJECT_KEY=%s\n' "$DISCOVERY_ACTIVE_LIST" "$PROJECT_KEY"
       exit 0
@@ -1529,10 +1793,13 @@ case "$CMD" in
     _ex=0; [ -f "$RESOLVED_STATE_FILE" ] && _ex=1
     printf 'PROJECT_KEY=%s\nCOORD_KEY=%s\nSTATE_FILE=%s\nLOCK_FILE=%s\nEXISTS=%s\n' \
       "$PROJECT_KEY" "$RESOLVED_COORD_KEY" "$RESOLVED_STATE_FILE" "$RESOLVED_LOCK_FILE" "$_ex"
+    if [ -n "$RESOLVED_GROUP_ID" ]; then
+      printf 'GROUP_ID=%s\nTARGET_REF=%s\n' "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF"
+    fi
     ;;
 
   status)
-    discover_session_target "$COORD_ARG" "$SESS_ARG" "read"
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "read" "$GROUP_ARG" "$TARGET_REF_ARG"
     if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
       printf 'ACTIVE=0\nAMBIGUOUS=1\nACTIVE_SESSIONS=%s\nPROJECT_KEY=%s\n' "$DISCOVERY_ACTIVE_LIST" "$PROJECT_KEY"
       exit 0
@@ -1541,35 +1808,42 @@ case "$CMD" in
     if [ -n "$RESOLVED_ARCHIVE_FILE" ] && [ ! -f "$_target" ]; then
       _target="$RESOLVED_ARCHIVE_FILE"
     fi
-    run_auto_perl status "$_target" "$PROJECT_KEY" "$RESOLVED_COORD_KEY"
+    _gclosed=0
+    if [ -n "$RESOLVED_GROUP_ID" ] && [ -n "$GIT_COMMON_DIR" ]; then
+      _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" 2>/dev/null || true)
+      [ "$_gst" = "closed" ] && _gclosed=1
+    fi
+    run_auto_perl status "$_target" "$PROJECT_KEY" "$RESOLVED_COORD_KEY" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" "$SESS_ARG" "$_gclosed"
     ;;
 
   show)
-    discover_session_target "$COORD_ARG" "$SESS_ARG" "read"
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "read" "$GROUP_ARG" "$TARGET_REF_ARG"
     if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
       die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
     fi
     _target="$RESOLVED_STATE_FILE"
-    if [ -n "$RESOLVED_ARCHIVE_FILE" ]; then
+    if [ -n "$RESOLVED_ARCHIVE_FILE" ] && [ -z "$RESOLVED_GROUP_ID" ]; then
       _target="$RESOLVED_ARCHIVE_FILE"
     fi
-    run_auto_perl show "$_target"
+    _gclosed=0
+    if [ -n "$RESOLVED_GROUP_ID" ] && [ -n "$GIT_COMMON_DIR" ]; then
+      _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" 2>/dev/null || true)
+      [ "$_gst" = "closed" ] && _gclosed=1
+    fi
+    run_auto_perl show "$_target" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" "$SESS_ARG" "$_gclosed"
     ;;
 
   report)
-    discover_session_target "$COORD_ARG" "$SESS_ARG" "read"
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "read" "$GROUP_ARG" "$TARGET_REF_ARG"
     if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
       die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
     fi
-    _target="$RESOLVED_STATE_FILE"
-    if [ -n "$RESOLVED_ARCHIVE_FILE" ]; then
-      _target="$RESOLVED_ARCHIVE_FILE"
-    fi
-    run_auto_perl report "$_target" "$REPORTS_DIR" "$OUTPUT_FILE_ARG" "$STDOUT_REPORT_ARG"
+    run_auto_perl report "$RESOLVED_STATE_FILE" "$RESOLVED_ARCHIVE_FILE" "$REPORTS_DIR" \
+      "$OUTPUT_FILE_ARG" "$STDOUT_REPORT_ARG" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" "$SESS_ARG"
     ;;
 
   evaluate-risk)
-    discover_session_target "$COORD_ARG" "$SESS_ARG" "read"
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "read" "$GROUP_ARG" "$TARGET_REF_ARG"
     if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
       printf 'ACTIVE=0\nAMBIGUOUS=1\nALLOWED=0\nRISK_LEVEL=high\nDECISION=manual-required\nREASON=multiple active autonomous sessions (%s) — pass --coordinator or --session\n' "$DISCOVERY_ACTIVE_LIST"
       exit 1
@@ -1581,7 +1855,13 @@ case "$CMD" in
     ;;
 
   enable)
-    discover_session_target "$COORD_ARG" "" "enable"
+    discover_session_target "$COORD_ARG" "" "enable" "$GROUP_ARG" "$TARGET_REF_ARG"
+    if [ -n "$RESOLVED_GROUP_ID" ] && [ -n "$GIT_COMMON_DIR" ]; then
+      _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" 2>/dev/null || true)
+      if [ "$_gst" = "closed" ]; then
+        die "cannot enable autonomous mode for closed or replaced project group $RESOLVED_GROUP_ID"
+      fi
+    fi
     if [ "${T3_AUTO_LOCK_HELD:-0}" != "1" ]; then
       with_session_lock "$RESOLVED_LOCK_FILE" "${ORIG_ARGS[@]}"
     fi
@@ -1590,13 +1870,14 @@ case "$CMD" in
     [ -n "$_cid" ] || _cid="$WORKTREE_COORD_HINT"
     run_auto_perl enable "$RESOLVED_STATE_FILE" "$PROJECT_KEY" "$GIT_COMMON_DIR" "$SCOPE_LABEL" \
       "$RESOLVED_COORD_KEY" "$_cid" "$COORD_LINK_ARG" "$TARGET_BRANCH_ARG" \
-      "$ALLOW_MERGE_TARGETS_ARG" "$DISABLE_PR_MERGE_ARG" "$_iv" "$NOTE_ARG" "$(now_utc)"
+      "$ALLOW_MERGE_TARGETS_ARG" "$DISABLE_PR_MERGE_ARG" "$_iv" "$NOTE_ARG" "$(now_utc)" \
+      "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF"
     ;;
 
   bind-schedule)
     [ -n "$SESS_ARG" ] || die "bind-schedule requires --session ID"
     [ -n "$SCHED_TID_ARG" ] || die "bind-schedule requires --scheduled-task-id TID"
-    discover_session_target "$COORD_ARG" "$SESS_ARG" "write-existing"
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "write-existing" "$GROUP_ARG" "$TARGET_REF_ARG"
     if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
       die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
     fi
@@ -1610,7 +1891,7 @@ case "$CMD" in
 
   record-decision)
     [ -n "$SESS_ARG" ] || die "record-decision requires --session ID"
-    discover_session_target "$COORD_ARG" "$SESS_ARG" "write-existing"
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "write-existing" "$GROUP_ARG" "$TARGET_REF_ARG"
     if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
       die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
     fi
@@ -1626,7 +1907,7 @@ case "$CMD" in
 
   queue-pending)
     [ -n "$SESS_ARG" ] || die "queue-pending requires --session ID"
-    discover_session_target "$COORD_ARG" "$SESS_ARG" "write-existing"
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "write-existing" "$GROUP_ARG" "$TARGET_REF_ARG"
     if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
       die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
     fi
@@ -1642,7 +1923,7 @@ case "$CMD" in
 
   record-patrol)
     [ -n "$SESS_ARG" ] || die "record-patrol requires --session ID"
-    discover_session_target "$COORD_ARG" "$SESS_ARG" "write-existing"
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "write-existing" "$GROUP_ARG" "$TARGET_REF_ARG"
     if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
       die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
     fi
@@ -1657,7 +1938,7 @@ case "$CMD" in
     ;;
 
   disable)
-    discover_session_target "$COORD_ARG" "$SESS_ARG" "write-existing"
+    discover_session_target "$COORD_ARG" "$SESS_ARG" "write-existing" "$GROUP_ARG" "$TARGET_REF_ARG"
     if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
       die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
     fi

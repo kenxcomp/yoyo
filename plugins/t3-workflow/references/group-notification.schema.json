@@ -1,0 +1,29 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "groupId", "notificationId", "kind", "terminal", "epoch", "summary"],
+  "properties": {
+    "version": {"type": "integer", "enum": [1]},
+    "groupId": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$"},
+    "notificationId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+    "kind": {"type": "string", "enum": ["ack", "milestone", "decision.required"]},
+    "terminal": {"type": "boolean"},
+    "epoch": {"type": "integer", "minimum": 1},
+    "summary": {"type": "string", "minLength": 1, "maxLength": 2000},
+    "commandId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+    "taskId": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_./:+-]{0,127}$"},
+    "decisionId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+    "options": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 8,
+      "uniqueItems": true,
+      "items": {"type": "string", "minLength": 1, "maxLength": 600}
+    },
+    "recommendation": {"type": "string", "minLength": 1, "maxLength": 600},
+    "expectedHeadSha": {"type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"},
+    "stage": {"type": "integer", "enum": [1, 2, 3]},
+    "prUrl": {"type": "string", "minLength": 1, "maxLength": 1024},
+    "state": {"type": "string", "minLength": 1, "maxLength": 128}
+  }
+}

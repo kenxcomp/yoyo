@@ -28,7 +28,7 @@ Open a terminal in the directory where you want to keep Yoyo. Run the following 
 )
 ```
 
-Look for 12 `OK` lines, one per skill. The installers create symlinks in `~/.agents/skills/`, so keep the cloned directory in place. To enable process-level tiered test-gate hooks across Claude Code, Antigravity and Codex (an engineering guardrail that blocks mid-task full suites, deduplicates same-HEAD final runs, and requires root-cause diagnosis on unexpected final failures inside active Yoyo workflows, while leaving normal work untouched), install `t3-workflow` with `--with-hooks` (or run `python3 -B plugins/t3-workflow/scripts/t3-test-gate.py install-hooks --all`; optionally add `.t3-test-policy.json` in a repo or `~/.config/t3-workflow/test-policy.json` for custom test runners). In T3 Code, select **Restart agent session**, then try this prompt in your project.
+Look for 13 `OK` lines, one per skill. The installers create symlinks in `~/.agents/skills/`, so keep the cloned directory in place. To enable process-level tiered test-gate hooks across Claude Code, Antigravity and Codex (an engineering guardrail that blocks mid-task full suites, deduplicates same-HEAD final runs, and requires root-cause diagnosis on unexpected final failures inside active Yoyo workflows, while leaving normal work untouched), install `t3-workflow` with `--with-hooks` (or run `python3 -B plugins/t3-workflow/scripts/t3-test-gate.py install-hooks --all`; optionally add `.t3-test-policy.json` in a repo or `~/.config/t3-workflow/test-policy.json` for custom test runners). In T3 Code, select **Restart agent session**, then try this prompt in your project.
 
 > Open `/t3-model-settings` for this project.
 
@@ -65,8 +65,8 @@ For a checkout redesign, you want two independent UI proposals. The example abov
 
 ### Reuse a setup
 
-- **14 roles.** Set the model and reasoning effort separately for coordination, UI design, planning, implementation, testing and review.
-- **Four scopes.** Set defaults for all projects, then override individual roles for a project and its worktrees, a coordinator thread or a single task. Explicit choices at dispatch take priority.
+- **15 roles.** Set the model and reasoning effort separately for coordination (`DISPATCHER`, `HOST`, `HANDOFF`), UI design, planning, implementation, testing and review.
+- **Four scopes.** Set defaults for all projects, then override individual roles for a project and its worktrees, a project group / coordinator scope (`groupScopeId`) or a single task. Explicit choices at dispatch take priority.
 - **Named presets.** Save the full set of roles, preview it in another project and apply it when ready. Reset any role to inherit its settings again.
 
 The panel listens on loopback and closes after 30 idle minutes. Preferences stay on your machine. Model calls still go to the providers you authorize in T3 Code. Reopen the panel after changing providers to refresh the model list.
@@ -77,14 +77,14 @@ Read the [multi-agent architecture decision](docs/agent-architecture.md) for sta
 
 The [Yoyo marketplace](.agents/plugins/marketplace.json) includes [T3 Workflow](plugins/t3-workflow), [T3 Tri-Plan](plugins/t3-tri-plan) and [T3 CR Loop](plugins/t3-cr-loop). Start with one skill or have the coordinator run the stages together.
 
-![Yoyo workflow routing map. Model settings and handoff feed the branch coordinator, which routes each task by execution tier to a single-thread lane or the three-stage pipeline of Tri-Plan, Red/Blue TDD and CR Loop. CR Loop ends locally, with a local merge or with a pull request. Cleanup, autonomous mode and insights sit around the pipeline.](docs/images/yoyo-workflow-routing-en.svg)
+![Yoyo workflow routing map. Model settings and handoff feed the branch coordinator (free main window), which submits closed contract commands to the dedicated background branch dispatcher. The dispatcher routes each task by execution tier to a single-thread lane or the three-stage pipeline of Tri-Plan, Red/Blue TDD and CR Loop, and returns structured decisions/milestones to the main window. Cleanup, autonomous mode and insights sit around the pipeline.](docs/images/yoyo-workflow-routing-en.svg)
 
 *Solid lines show the coordinated route. Dotted lines show standalone starts and opt-in local observations. Amber diamonds mark decision gates that `/t3-autonomous-mode` can decide when enabled.*
 
 | Goal | Start with | What happens |
 | --- | --- | --- |
 | Compare designs before coding | [`/t3-tri-plan`](plugins/t3-tri-plan) | Three different models propose solutions independently. A judge evaluates anonymous proposals before seeing who wrote them. Requires a Trellis project with `.trellis/`. |
-| Coordinate a feature | [`/t3-branch-coordinator`](plugins/t3-workflow) | Define the target branch and acceptance criteria. Larger tasks move through planning, implementation and review in the same worktree. |
+| Coordinate a feature | [`/t3-branch-coordinator`](plugins/t3-workflow) | Free main window: bootstrap or bind a Project Group on any branch, clarify requirements and acceptance criteria, then submit closed contract commands to the paired background `t3-branch-dispatcher` which runs planning, implementation and review in the same worktree. |
 | Test an implementation independently | [`/t3-tdd-adversarial`](plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md) | Blue implements and unit-tests. Red independently checks business behavior. Verify new or fixed behavior goes red to green and retained behavior stays green. |
 | Review a branch and fix findings | [`/t3-cr-loop`](plugins/t3-cr-loop) | Multiple models independently review the full initial diff. Follow-up depends on impact and risk. The default command stops locally. |
 | Retry from a breakpoint across models | [`/t3-retry`](plugins/t3-workflow/skills/t3-retry/SKILL.md) | Freeze a conversation anchor plus hidden Git tree snapshot, batch-fork multiple models (with isolated worktrees for code edits), adopt the winner and feed win-rate metrics back into `/t3-insights` and `/t3-model-settings`. |

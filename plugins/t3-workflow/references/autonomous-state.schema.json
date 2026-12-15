@@ -34,6 +34,8 @@
     "coordinatorKey": { "type": "string", "minLength": 1 },
     "coordinatorThreadId": { "type": "string" },
     "coordinatorLink": { "type": "string" },
+    "groupId": { "type": "string", "minLength": 1 },
+    "targetRef": { "type": "string", "minLength": 1 },
     "targetBranch": { "type": "string" },
     "allowMergeTargets": {
       "type": "array",
@@ -195,6 +197,10 @@
       "type": "array",
       "items": { "$ref": "#/$defs/threadSnapshot" }
     }
+  },
+  "dependentRequired": {
+    "groupId": ["targetRef"],
+    "targetRef": ["groupId"]
   },
   "$defs": {
     "threadSnapshot": {

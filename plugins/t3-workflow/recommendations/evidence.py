@@ -6,8 +6,9 @@ from urllib.parse import urlsplit
 
 
 GROUPS = {"DESIGNERS", "PLAN_COUNCIL", "CR_COUNCIL"}
-ROLES = GROUPS | {"HANDOFF", "HOST", "UI_A", "UI_B", "BLUE", "RED", "RED_LOGIC",
-                  "ARBITER", "JUDGE", "PLAN_REVIEWER", "CR_REVIEWER", "COORDINATOR"}
+LEGACY_14_ROLES = GROUPS | {"HANDOFF", "HOST", "UI_A", "UI_B", "BLUE", "RED", "RED_LOGIC",
+                            "ARBITER", "JUDGE", "PLAN_REVIEWER", "CR_REVIEWER", "COORDINATOR"}
+ROLES = LEGACY_14_ROLES | {"DISPATCHER"}
 PROBLEMS = ("routine", "design", "implementation", "debugging", "concurrency", "testing", "review")
 OPTIONS = ("effort", "reasoningEffort", "thought_level")
 LIMIT = 4 * 1024 * 1024

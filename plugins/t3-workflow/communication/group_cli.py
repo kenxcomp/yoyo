@@ -1,0 +1,278 @@
+"""Thin CLI parser & dispatcher for `t3-flow.py group <subcommand>`."""
+from pathlib import Path
+import sys
+
+from . import group_commands, groups
+from .contracts import decode, require, validate
+
+
+def _read_json(path):
+    return decode(Path(path).read_bytes() if path != "-" else sys.stdin.buffer.read())
+
+
+def register_group_parser(commands):
+    g = commands.add_parser("group", help="Project Group control plane & read-only projections")
+    sub = g.add_subparsers(dest="group_op", required=True)
+
+    c = sub.add_parser("bootstrap")
+    c.add_argument("--target", required=True, help="target branch or refs/heads/...")
+    c.add_argument("--lead", required=True, help="main window threadId")
+    c.add_argument("--project", required=True)
+    c.add_argument("--environment", default="local")
+    c.add_argument("--lead-link", default="")
+    c.add_argument("--no-inherit-prefs", action="store_true")
+    c.add_argument("--refresh-threshold", type=int)
+    c.add_argument("--takeover", action="store_true")
+    c.add_argument("--dispatcher-batch")
+    c.add_argument("--expected-dispatcher-model")
+
+    c = sub.add_parser("bind-dispatcher")
+    c.add_argument("--group", required=True)
+    c.add_argument("--dispatcher", required=True)
+    c.add_argument("--dispatcher-link", default="")
+    c.add_argument("--rotate", action="store_true")
+    c.add_argument("--dead-evidence")
+    c.add_argument("--selection", help="observed modelSelection JSON file")
+
+    c = sub.add_parser("board")
+    c.add_argument("--target")
+    c.add_argument("--group")
+    c.add_argument("--lead")
+    c.add_argument("--task")
+    c.add_argument("--page", type=int, default=1)
+    c.add_argument("--page-size", type=int, default=20)
+    c.add_argument("--json", action="store_true")
+
+    c = sub.add_parser("submit")
+    c.add_argument("--file", required=True, help="group-command JSON file or -")
+    c.add_argument("--payload", help="optional auxiliary payload JSON file")
+
+    c = sub.add_parser("claim")
+    c.add_argument("--group", required=True)
+    c.add_argument("--dispatcher", required=True)
+    c.add_argument("--epoch", required=True, type=int)
+    c.add_argument("--command")
+    c.add_argument("--claim-refresh-seq", type=int)
+
+    c = sub.add_parser("permit")
+    c.add_argument("--group", required=True)
+    c.add_argument("--command", required=True)
+    c.add_argument("--dispatcher", required=True)
+    c.add_argument("--epoch", required=True, type=int)
+    c.add_argument("--session")
+
+    c = sub.add_parser("close")
+    c.add_argument("--group", required=True)
+    c.add_argument("--lead", required=True)
+    c.add_argument("--force", action="store_true")
+    c.add_argument("--reason", default="")
+
+    c = sub.add_parser("verify-merge")
+    c.add_argument("--group", required=True)
+    c.add_argument("--command", required=True)
+    c.add_argument("--dispatcher", required=True)
+    c.add_argument("--epoch", required=True, type=int)
+    c.add_argument("--pr-observation", required=True, help="live PR/CI/Codex observation JSON")
+
+    c = sub.add_parser("complete")
+    c.add_argument("--group", required=True)
+    c.add_argument("--command", required=True)
+    c.add_argument("--dispatcher", required=True)
+    c.add_argument("--epoch", required=True, type=int)
+    c.add_argument("--status", default="completed",
+                   choices=("completed", "rejected", "held", "reconcile_required", "dispatched"))
+    c.add_argument("--result-ref")
+    c.add_argument("--error")
+
+    c = sub.add_parser("notify")
+    c.add_argument("--file", required=True, help="group-notification JSON file or -")
+    c.add_argument("--dispatcher", required=True)
+
+    c = sub.add_parser("pending-deliveries")
+    c.add_argument("--group", required=True)
+    c.add_argument("--ack", help="mark outboxId acknowledged")
+    c.add_argument("--rebind", action="store_true")
+
+    c = sub.add_parser("freeze-cleanup")
+    c.add_argument("--group", required=True)
+    c.add_argument("--command", required=True)
+    c.add_argument("--task", required=True)
+    c.add_argument("--worker-thread", required=True)
+    c.add_argument("--worktree", required=True)
+    c.add_argument("--dispatcher", required=True)
+    c.add_argument("--epoch", required=True, type=int)
+    c.add_argument("--environment")
+
+    c = sub.add_parser("bind-cleanup")
+    c.add_argument("--group", required=True)
+    c.add_argument("--command", required=True)
+    c.add_argument("--task", required=True)
+    c.add_argument("--dispatcher", required=True)
+    c.add_argument("--epoch", required=True, type=int)
+    c.add_argument("--run")
+    c.add_argument("--messages", help="t3_thread_read messages JSON array for correlationMarker recovery")
+
+    c = sub.add_parser("cleanup-receipt")
+    c.add_argument("--group", required=True)
+    c.add_argument("--command", required=True)
+    c.add_argument("--thread", required=True)
+    c.add_argument("--file", required=True, help="cleanup receipt JSON payload or -")
+    c.add_argument("--from-dispatcher", action="store_true")
+    c.add_argument("--dispatcher")
+    c.add_argument("--epoch", type=int)
+
+    c = sub.add_parser("settle-cleanup")
+    c.add_argument("--group", required=True)
+    c.add_argument("--command", required=True)
+    c.add_argument("--task", required=True)
+    c.add_argument("--dispatcher", required=True)
+    c.add_argument("--epoch", required=True, type=int)
+    c.add_argument("--run", required=True)
+    c.add_argument("--status", required=True)
+    c.add_argument("--idle", action="store_true")
+    c.add_argument("--confirm-organized", action="store_true")
+
+    for _sub_name in ("remote-state", "task-state"):
+        c = sub.add_parser(_sub_name)
+        c.add_argument("--group", required=True)
+        c.add_argument("--task", required=True)
+        c.add_argument("--dispatcher", required=True)
+        c.add_argument("--epoch", required=True, type=int)
+        c.add_argument("--environment", required=True)
+        c.add_argument("--remote-thread", required=True)
+        c.add_argument("--remote-run")
+        c.add_argument("--awaiting-recheck", action="store_true")
+        c.add_argument("--status")
+        c.add_argument("--worktree")
+        c.add_argument("--launch-request-id")
+
+    c = sub.add_parser("verify-task")
+    c.add_argument("--workflow", required=True, help="workflow state JSON file")
+    c.add_argument("--coordinator")
+
+    c = sub.add_parser("wake")
+    c.add_argument("--group", required=True)
+    c.add_argument("--kind", choices=("result", "cleanup"), default="result")
+    c.add_argument("--task")
+    c.add_argument("--request")
+    c.add_argument("--command")
+
+    c = sub.add_parser("validate")
+    c.add_argument("kind", choices=("group-command", "group-notification", "group-cleanup-receipt"))
+    c.add_argument("file")
+
+
+def dispatch_group(root, args):
+    op = args.group_op
+    if op == "validate":
+        validate(args.kind, _read_json(args.file))
+        return {"valid": True}
+    if op == "bootstrap":
+        return groups.bootstrap(
+            root, target_ref=args.target, lead_thread=args.lead, project=args.project,
+            environment=args.environment, lead_link=args.lead_link,
+            inherit_prefs=not args.no_inherit_prefs,
+            refresh_threshold_val=args.refresh_threshold, takeover=args.takeover,
+            dispatcher_batch=args.dispatcher_batch,
+            expected_dispatcher_model=args.expected_dispatcher_model,
+        )
+    if op == "bind-dispatcher":
+        return groups.bind_dispatcher(
+            root, group_id=args.group, dispatcher_thread=args.dispatcher,
+            dispatcher_link=args.dispatcher_link, rotate=args.rotate,
+            old_dispatcher_dead_evidence=args.dead_evidence,
+            model_selection=_read_json(args.selection) if args.selection else None,
+        )
+    if op == "board":
+        return groups.board(
+            root, target_ref=args.target, group_id=args.group, lead_thread=args.lead,
+            task_id=args.task, page=args.page, page_size=args.page_size,
+        )
+    if op == "submit":
+        return group_commands.submit(
+            root, _read_json(args.file),
+            payload=_read_json(args.payload) if args.payload else None,
+        )
+    if op == "claim":
+        return group_commands.claim(
+            root, group_id=args.group, dispatcher_thread=args.dispatcher,
+            epoch=args.epoch, command_id=args.command,
+            claim_refresh_seq=args.claim_refresh_seq,
+        )
+    if op == "permit":
+        return group_commands.permit(
+            root, group_id=args.group, command_id=args.command,
+            dispatcher_thread=args.dispatcher, epoch=args.epoch, session_id=args.session,
+        )
+    if op == "close":
+        return groups.close_group(
+            root, group_id=args.group, lead_thread=args.lead,
+            force=args.force, reason=args.reason,
+        )
+    if op == "verify-merge":
+        return group_commands.verify_merge_gate(
+            root, group_id=args.group, command_id=args.command,
+            dispatcher_thread=args.dispatcher, epoch=args.epoch,
+            pr_observation=_read_json(args.pr_observation),
+        )
+    if op == "complete":
+        return group_commands.complete(
+            root, group_id=args.group, command_id=args.command,
+            dispatcher_thread=args.dispatcher, epoch=args.epoch,
+            status=args.status, result_ref=args.result_ref, error=args.error,
+        )
+    if op == "notify":
+        return group_commands.notify(
+            root, _read_json(args.file), dispatcher_thread=args.dispatcher,
+        )
+    if op == "pending-deliveries":
+        return group_commands.pending_deliveries(
+            root, group_id=args.group, ack_outbox_id=args.ack, rebind_for_current=args.rebind,
+        )
+    if op == "freeze-cleanup":
+        return group_commands.freeze_cleanup_intent(
+            root, group_id=args.group, command_id=args.command, task_id=args.task,
+            worker_thread=args.worker_thread, expected_worktree=args.worktree,
+            dispatcher_thread=args.dispatcher, epoch=args.epoch,
+            environment_id=args.environment,
+        )
+    if op == "bind-cleanup":
+        return group_commands.bind_cleanup_run(
+            root, group_id=args.group, command_id=args.command, task_id=args.task,
+            dispatcher_thread=args.dispatcher, epoch=args.epoch,
+            cleanup_run_id=args.run,
+            observed_messages=_read_json(args.messages) if args.messages else None,
+        )
+    if op == "cleanup-receipt":
+        return group_commands.write_cleanup_receipt(
+            root, group_id=args.group, command_id=args.command, worker_thread=args.thread,
+            receipt_data=_read_json(args.file), from_dispatcher=args.from_dispatcher,
+            dispatcher_thread=args.dispatcher, epoch=args.epoch,
+        )
+    if op == "settle-cleanup":
+        return group_commands.settle_cleanup(
+            root, group_id=args.group, command_id=args.command, task_id=args.task,
+            dispatcher_thread=args.dispatcher, epoch=args.epoch,
+            run_id=args.run, run_status=args.status, run_idle=args.idle,
+            confirm_organized=args.confirm_organized,
+        )
+    if op in ("remote-state", "task-state"):
+        return group_commands.set_remote_task_state(
+            root, group_id=args.group, task_id=args.task,
+            dispatcher_thread=args.dispatcher, epoch=args.epoch,
+            environment_id=args.environment, remote_thread_id=args.remote_thread,
+            active_remote_run_id=args.remote_run, awaiting_remote_recheck=args.awaiting_recheck,
+            status=args.status, worktree_path=args.worktree,
+            launch_client_request_id=args.launch_request_id,
+        )
+    if op == "verify-task":
+        wf = _read_json(args.workflow)
+        meta = wf["taskMeta"]
+        task = meta["modelConfig"]["_routing"]["task"]
+        return groups.verify_task_identity(root, meta, task, args.coordinator)
+    if op == "wake":
+        return groups.wake(
+            root, group_id=args.group, task_id=args.task, request_id=args.request,
+            kind=args.kind, command_id=args.command,
+        )
+    require(False, f"unknown group op: {op}")

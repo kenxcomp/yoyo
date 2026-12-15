@@ -1,15 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1150" viewBox="0 0 1280 1150" role="img" aria-labelledby="yoyo-title yoyo-desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1280" viewBox="0 0 1280 1280" role="img" aria-labelledby="yoyo-title yoyo-desc">
 <title id="yoyo-title">How a task moves through Yoyo</title>
-<desc id="yoyo-desc">11 skills in 3 plugins. Start with any skill, or let the coordinator route the stages.</desc>
+<desc id="yoyo-desc">13 skills in 3 plugins. Start directly or let a Project Group (Main Window + Background Dispatcher) route stages.</desc>
 <style>.s{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif}.m{font-family:ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', monospace}</style>
 <defs><pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="8" cy="8" r="1.05" fill="#2a2c34"/></pattern><pattern id="grid2" width="8" height="8" patternUnits="userSpaceOnUse"><circle cx="4" cy="4" r="0.9" fill="#26272e"/></pattern><radialGradient id="glow" cx="0.85" cy="0.1" r="0.6"><stop offset="0" stop-color="#c9ff5c" stop-opacity="0.07"/><stop offset="1" stop-color="#c9ff5c" stop-opacity="0"/></radialGradient>
 <marker id="ar-lime" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L10,5 L0,10 L2.6,5 Z" fill="#c9ff5c"/></marker>
 <marker id="ar-indigo" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L10,5 L0,10 L2.6,5 Z" fill="#8f82ff"/></marker>
 <marker id="ar-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L10,5 L0,10 L2.6,5 Z" fill="#ffd27a"/></marker>
 </defs>
-<rect x="0.5" y="0.5" width="1279" height="1149" rx="26" fill="#16171d" stroke="#34363f"/>
-<rect x="0.5" y="0.5" width="1279" height="1149" rx="26" fill="url(#grid)"/>
-<rect x="0.5" y="0.5" width="1279" height="1149" rx="26" fill="url(#glow)"/>
+<rect x="0.5" y="0.5" width="1279" height="1279" rx="26" fill="#16171d" stroke="#34363f"/>
+<rect x="0.5" y="0.5" width="1279" height="1279" rx="26" fill="url(#grid)"/>
+<rect x="0.5" y="0.5" width="1279" height="1279" rx="26" fill="url(#glow)"/>
 <circle cx="60" cy="44" r="2.1" fill="#c9ff5c" opacity="0.95"/>
 <circle cx="66" cy="44" r="2.1" fill="#41434e"/>
 <circle cx="72" cy="44" r="2.1" fill="#c9ff5c" opacity="0.95"/>
@@ -21,7 +21,7 @@
 <circle cx="72" cy="56" r="2.1" fill="#c9ff5c" opacity="0.95"/>
 <text x="86" y="57" class="m" font-size="13" fill="#c9ff5c" font-weight="600" text-anchor="start" letter-spacing="2.4">YOYO · WORKFLOW ROUTING MAP</text>
 <text x="60" y="100" class="s" font-size="32" fill="#f3f3ef" font-weight="700" text-anchor="start">How a task moves through Yoyo</text>
-<text x="60" y="132" class="s" font-size="15.5" fill="#a5a7b2" font-weight="400" text-anchor="start">11 skills in 3 plugins. Start with any skill, or let the coordinator route the stages.</text>
+<text x="60" y="132" class="s" font-size="15.5" fill="#a5a7b2" font-weight="400" text-anchor="start">13 skills in 3 plugins. Start directly or let a Project Group (Main Window + Background Dispatcher) route stages.</text>
 <line x1="856" y1="92" x2="882" y2="92" stroke="#c9ff5c" stroke-width="2.4" marker-end="url(#ar-lime)"/>
 <text x="896" y="97" class="s" font-size="13.5" fill="#f3f3ef" font-weight="400" text-anchor="start">Routed path</text>
 <line x1="1078" y1="92" x2="1102" y2="92" stroke="#8f82ff" stroke-width="3.4" stroke-dasharray="0.01 8" stroke-linecap="round" marker-end="url(#ar-indigo)"/>
@@ -195,9 +195,9 @@
 <text x="106" y="232" class="m" font-size="19" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-model-settings</text>
 <rect x="337.1" y="216" width="76.9" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
 <text x="347.1" y="229.78" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">WORKFLOW</text>
-<text x="82" y="264" class="s" font-size="15" fill="#a5a7b2" font-weight="400" text-anchor="start">14 roles · 4 scopes · named presets</text>
+<text x="82" y="264" class="s" font-size="15" fill="#a5a7b2" font-weight="400" text-anchor="start">15 roles · 4 scopes · named presets</text>
 <text x="82" y="287" class="s" font-size="15" fill="#a5a7b2" font-weight="400" text-anchor="start">Execution tier + model profile per batch</text>
-<text x="82" y="309" class="m" font-size="12" fill="#7c7f8b" font-weight="400" text-anchor="start">Global → Project → Thread → Task</text>
+<text x="82" y="309" class="m" font-size="12" fill="#7c7f8b" font-weight="400" text-anchor="start">Global → Project → Group/Thread → Task</text>
 <circle cx="476" cy="220" r="2.1" fill="#41434e"/>
 <circle cx="482" cy="220" r="2.1" fill="#c9ff5c" opacity="0.95"/>
 <circle cx="488" cy="220" r="2.1" fill="#41434e"/>
@@ -233,9 +233,9 @@
 <text x="1008.2" y="301.5" class="m" font-size="12.5" fill="#f3f3ef" font-weight="600" text-anchor="start" letter-spacing="0.6">/t3-insights</text>
 <rect x="60" y="351" width="26" height="18" rx="4" fill="#22232a" stroke="#41434e"/>
 <text x="73" y="365" class="m" font-size="11.5" fill="#c9ff5c" font-weight="700" text-anchor="middle">02</text>
-<text x="96" y="365" class="m" font-size="12.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="2.2">COORDINATE &amp; ROUTE</text>
-<rect x="60" y="380" width="912" height="138" rx="14" fill="#1d1e24" stroke="#41434e" stroke-width="1"/>
-<rect x="60" y="380" width="5" height="138" rx="2.5" fill="#c9ff5c"/>
+<text x="96" y="365" class="m" font-size="12.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="2.2">PROJECT GROUP · LEAD + DISPATCHER</text>
+<rect x="60" y="380" width="912" height="122" rx="14" fill="#1d1e24" stroke="#41434e" stroke-width="1"/>
+<rect x="60" y="380" width="5" height="122" rx="2.5" fill="#c9ff5c"/>
 <circle cx="84" cy="402" r="2.1" fill="#c9ff5c" opacity="0.95"/>
 <circle cx="90" cy="402" r="2.1" fill="#c9ff5c" opacity="0.95"/>
 <circle cx="96" cy="402" r="2.1" fill="#c9ff5c" opacity="0.95"/>
@@ -245,199 +245,223 @@
 <circle cx="84" cy="414" r="2.1" fill="#c9ff5c" opacity="0.95"/>
 <circle cx="90" cy="414" r="2.1" fill="#c9ff5c" opacity="0.95"/>
 <circle cx="96" cy="414" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<text x="108" y="414" class="m" font-size="20" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-branch-coordinator</text>
-<rect x="394.8" y="398" width="76.9" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
-<text x="404.8" y="411.78" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">WORKFLOW</text>
-<text x="84" y="444" class="s" font-size="15" fill="#a5a7b2" font-weight="400" text-anchor="start">Binds the target branch, agrees on scope and evidence,</text>
-<text x="84" y="466" class="s" font-size="15" fill="#a5a7b2" font-weight="400" text-anchor="start">then launches task threads with central dispatch.</text>
-<path d="M91,486.5 L97.5,493 L91,499.5 L84.5,493 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
-<text x="106" y="498" class="s" font-size="13.5" fill="#ffd27a" font-weight="400" text-anchor="start">UI change → dual-model mockups, unless already handed off</text>
-<line x1="556" y1="398" x2="556" y2="500" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 6" stroke-linecap="round"/>
-<text x="578" y="412" class="m" font-size="12" fill="#c9ff5c" font-weight="600" text-anchor="start" letter-spacing="2">EXECUTION TIER</text>
-<rect x="578.0" y="426" width="87.0" height="30" rx="8" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.8"/>
-<circle cx="592.0" cy="441" r="3" fill="#8f82ff"/>
-<text x="601.0" y="446" class="s" font-size="13.5" fill="#f3f3ef" font-weight="600" text-anchor="start">Direct</text>
-<rect x="673.0" y="426" width="87.0" height="30" rx="8" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.8"/>
-<circle cx="687.0" cy="441" r="3" fill="#8f82ff"/>
-<text x="696.0" y="446" class="s" font-size="13.5" fill="#f3f3ef" font-weight="600" text-anchor="start">Standard</text>
-<rect x="768.0" y="426" width="87.0" height="30" rx="8" fill="#c9ff5c1a" stroke="#c9ff5c" stroke-opacity="0.8"/>
-<circle cx="782.0" cy="441" r="3" fill="#c9ff5c"/>
-<text x="791.0" y="446" class="s" font-size="13.5" fill="#f3f3ef" font-weight="600" text-anchor="start">Deep</text>
-<rect x="863.0" y="426" width="87.0" height="30" rx="8" fill="#c9ff5c1a" stroke="#c9ff5c" stroke-opacity="0.8"/>
-<circle cx="877.0" cy="441" r="3" fill="#c9ff5c"/>
-<text x="886.0" y="446" class="s" font-size="13.5" fill="#f3f3ef" font-weight="600" text-anchor="start">Critical</text>
-<rect x="578" y="468" width="372" height="30" rx="8" fill="none" stroke="#7c7f8b" stroke-dasharray="4 4"/>
-<circle cx="592" cy="483" r="3" fill="none" stroke="#7c7f8b" stroke-width="1.5"/>
-<text x="604" y="488" class="s" font-size="13.5" fill="#a5a7b2" font-weight="400" text-anchor="start">Auto · shadow suggestion, route unchanged</text>
-<text x="1020" y="436" class="s" font-size="14" fill="#8f82ff" font-weight="400" text-anchor="start">Run one stage on its own,</text>
-<text x="1020" y="457" class="s" font-size="14" fill="#8f82ff" font-weight="400" text-anchor="start">without the coordinator</text>
+<text x="108" y="414" class="m" font-size="19.5" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-branch-coordinator</text>
+<rect x="386" y="398" width="94" height="20" rx="10.0" fill="#c9ff5c14" stroke="#c9ff5c" stroke-opacity="0.75"/>
+<text x="433" y="411.78" class="m" font-size="10.5" fill="#c9ff5c" font-weight="600" text-anchor="middle" letter-spacing="0.5">MAIN WINDOW</text>
+<text x="84" y="440" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Bootstrap/bind Project Group on any branch, interview &amp; confirm</text>
+<text x="84" y="460" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Owns model-settings, Autonomous policy &amp; audit; never writes flow</text>
+<path d="M91,477.5 L97.5,484 L91,490.5 L84.5,484 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
+<text x="106" y="489" class="s" font-size="13" fill="#ffd27a" font-weight="400" text-anchor="start">UI change → dual-model mockups, unless already handed off</text>
+<line x1="556" y1="396" x2="556" y2="488" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 6" stroke-linecap="round"/>
+<text x="578" y="410" class="m" font-size="11.5" fill="#c9ff5c" font-weight="600" text-anchor="start" letter-spacing="1.4">EXECUTION TIER</text>
+<rect x="578.0" y="422" width="87.0" height="28" rx="8" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.8"/>
+<circle cx="592.0" cy="436" r="3" fill="#8f82ff"/>
+<text x="601.0" y="441" class="s" font-size="13" fill="#f3f3ef" font-weight="600" text-anchor="start">Direct</text>
+<rect x="673.0" y="422" width="87.0" height="28" rx="8" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.8"/>
+<circle cx="687.0" cy="436" r="3" fill="#8f82ff"/>
+<text x="696.0" y="441" class="s" font-size="13" fill="#f3f3ef" font-weight="600" text-anchor="start">Standard</text>
+<rect x="768.0" y="422" width="87.0" height="28" rx="8" fill="#c9ff5c1a" stroke="#c9ff5c" stroke-opacity="0.8"/>
+<circle cx="782.0" cy="436" r="3" fill="#c9ff5c"/>
+<text x="791.0" y="441" class="s" font-size="13" fill="#f3f3ef" font-weight="600" text-anchor="start">Deep</text>
+<rect x="863.0" y="422" width="87.0" height="28" rx="8" fill="#c9ff5c1a" stroke="#c9ff5c" stroke-opacity="0.8"/>
+<circle cx="877.0" cy="436" r="3" fill="#c9ff5c"/>
+<text x="886.0" y="441" class="s" font-size="13" fill="#f3f3ef" font-weight="600" text-anchor="start">Critical</text>
+<rect x="578" y="460" width="372" height="28" rx="8" fill="none" stroke="#7c7f8b" stroke-dasharray="4 4"/>
+<circle cx="592" cy="474" r="3" fill="none" stroke="#7c7f8b" stroke-width="1.5"/>
+<text x="604" y="479" class="s" font-size="13" fill="#a5a7b2" font-weight="400" text-anchor="start">Auto · shadow suggestion, route unchanged</text>
+<path d="M270,502 L270,548" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<circle cx="270" cy="502" r="4.2" fill="#16171d" stroke="#c9ff5c" stroke-width="2"/>
+<text x="284" y="530" class="m" font-size="12" fill="#c9ff5c" font-weight="500" text-anchor="start">Closed contract · group-command / outbox[]</text>
+<path d="M620,548 L620,502" fill="none" stroke="#ffd27a" stroke-width="2.4" stroke-dasharray="4 4" stroke-linejoin="round" marker-end="url(#ar-amber)"/>
+<path d="M620,518.5 L625.5,524 L620,529.5 L614.5,524 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
+<text x="634" y="530" class="s" font-size="12" fill="#ffd27a" font-weight="400" text-anchor="start">Decision gate return · terminal ack/milestone no-reply</text>
+<rect x="60" y="548" width="912" height="100" rx="14" fill="#1d1e24" stroke="#8f82ff" stroke-opacity="0.7" stroke-width="1.2"/>
+<rect x="60" y="548" width="5" height="100" rx="2.5" fill="#8f82ff"/>
+<circle cx="84" cy="570" r="2.1" fill="#8f82ff" opacity="0.95"/>
+<circle cx="90" cy="570" r="2.1" fill="#41434e"/>
+<circle cx="96" cy="570" r="2.1" fill="#8f82ff" opacity="0.95"/>
+<circle cx="84" cy="576" r="2.1" fill="#41434e"/>
+<circle cx="90" cy="576" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<circle cx="96" cy="576" r="2.1" fill="#41434e"/>
+<circle cx="84" cy="582" r="2.1" fill="#8f82ff" opacity="0.95"/>
+<circle cx="90" cy="582" r="2.1" fill="#41434e"/>
+<circle cx="96" cy="582" r="2.1" fill="#8f82ff" opacity="0.95"/>
+<text x="108" y="582" class="m" font-size="19" fill="#f3f3ef" font-weight="700" text-anchor="start">t3-branch-dispatcher</text>
+<rect x="356" y="566" width="94" height="20" rx="10.0" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.75"/>
+<text x="403" y="579.78" class="m" font-size="10.5" fill="#8f82ff" font-weight="600" text-anchor="middle" letter-spacing="0.5">DISPATCHER</text>
+<rect x="462" y="566" width="138" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
+<text x="531" y="579.78" class="m" font-size="10.5" fill="#a5a7b2" font-weight="600" text-anchor="middle">SINGLE WRITER · V2</text>
+<text x="84" y="610" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Single Writer for grouped t3-flow-v1 v2 · HOST batches &amp; silent stage advances</text>
+<text x="84" y="632" class="s" font-size="13.5" fill="#7c7f8b" font-weight="400" text-anchor="start">Disk-only dual-track fence · receipts/ sidecars · live pr.merge gate &amp; settle</text>
+<text x="1020" y="490" class="s" font-size="14" fill="#8f82ff" font-weight="400" text-anchor="start">Run one stage on its own,</text>
+<text x="1020" y="511" class="s" font-size="14" fill="#8f82ff" font-weight="400" text-anchor="start">without a Project Group</text>
 <path d="M340,322 L340,380" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
 <circle cx="340" cy="322" r="4.2" fill="#16171d" stroke="#c9ff5c" stroke-width="2"/>
 <text x="352" y="352" class="m" font-size="12.5" fill="#c9ff5c" font-weight="400" text-anchor="start">tier · models</text>
 <path d="M640,322 L640,380" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
 <circle cx="640" cy="322" r="4.2" fill="#16171d" stroke="#c9ff5c" stroke-width="2"/>
 <text x="652" y="352" class="m" font-size="12.5" fill="#c9ff5c" font-weight="400" text-anchor="start">skip mockups</text>
-<rect x="60" y="561" width="26" height="18" rx="4" fill="#22232a" stroke="#41434e"/>
-<text x="73" y="575" class="m" font-size="11.5" fill="#c9ff5c" font-weight="700" text-anchor="middle">03</text>
-<text x="96" y="575" class="m" font-size="12.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="2.2">EXECUTE</text>
-<path d="M516,518 L516,548 L200,548 L200,588" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
-<circle cx="516" cy="518" r="4.2" fill="#16171d" stroke="#c9ff5c" stroke-width="2"/>
-<circle cx="516" cy="548" r="3.2" fill="#c9ff5c"/>
-<circle cx="200" cy="548" r="3.2" fill="#c9ff5c"/>
-<path d="M516,548 L790,548 L790,588" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
-<circle cx="790" cy="548" r="3.2" fill="#c9ff5c"/>
-<circle cx="516" cy="548" r="4.6" fill="#c9ff5c" stroke="#16171d" stroke-width="2"/>
-<path d="M1004,322 L1004,588" fill="none" stroke="#8f82ff" stroke-width="3.4" stroke-dasharray="0.01 8.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#ar-indigo)"/>
+<rect x="60" y="691" width="26" height="18" rx="4" fill="#22232a" stroke="#41434e"/>
+<text x="73" y="705" class="m" font-size="11.5" fill="#c9ff5c" font-weight="700" text-anchor="middle">03</text>
+<text x="96" y="705" class="m" font-size="12.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="2.2">EXECUTE</text>
+<path d="M516,648 L516,678 L200,678 L200,718" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<circle cx="516" cy="648" r="4.2" fill="#16171d" stroke="#c9ff5c" stroke-width="2"/>
+<circle cx="516" cy="678" r="3.2" fill="#c9ff5c"/>
+<circle cx="200" cy="678" r="3.2" fill="#c9ff5c"/>
+<path d="M516,678 L790,678 L790,718" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<circle cx="790" cy="678" r="3.2" fill="#c9ff5c"/>
+<circle cx="516" cy="678" r="4.6" fill="#c9ff5c" stroke="#16171d" stroke-width="2"/>
+<path d="M1004,322 L1004,718" fill="none" stroke="#8f82ff" stroke-width="3.4" stroke-dasharray="0.01 8.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#ar-indigo)"/>
 <circle cx="1004" cy="322" r="4.2" fill="#16171d" stroke="#8f82ff" stroke-width="2"/>
-<rect x="60" y="588" width="276" height="234" rx="14" fill="#1d1e24" stroke="#2e3038" stroke-width="1"/>
-<text x="80" y="614" class="m" font-size="12" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="2">SINGLE THREAD</text>
-<rect x="243.1" y="600" width="76.9" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
-<text x="253.1" y="613.78" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">WORKFLOW</text>
-<rect x="80.0" y="628" width="66.4" height="24" rx="12.0" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.75"/>
-<text x="90" y="644.14" class="m" font-size="11.5" fill="#8f82ff" font-weight="600" text-anchor="start" letter-spacing="0.6">DIRECT</text>
-<text x="80" y="674" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Bounded low-risk change</text>
-<text x="80" y="694" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Host implements and verifies</text>
-<line x1="80" y1="709" x2="316" y2="709" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 6" stroke-linecap="round"/>
-<rect x="80.0" y="722" width="81.8" height="24" rx="12.0" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.75"/>
-<text x="90" y="738.14" class="m" font-size="11.5" fill="#8f82ff" font-weight="600" text-anchor="start" letter-spacing="0.6">STANDARD</text>
-<text x="80" y="766" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Short plan → build → test</text>
-<text x="80" y="787" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Independent review</text>
-<text x="80" y="808" class="s" font-size="14" fill="#7c7f8b" font-weight="400" text-anchor="start">+ Red tests on risk signals</text>
-<rect x="360" y="588" width="860" height="234" rx="16" fill="url(#grid2)" stroke="#41434e" stroke-width="1" stroke-dasharray="2 5"/>
-<text x="378" y="614" class="m" font-size="12.5" fill="#c9ff5c" font-weight="700" text-anchor="start" letter-spacing="1.6">DEEP · CRITICAL</text>
-<text x="532.25" y="614" class="s" font-size="13.5" fill="#a5a7b2" font-weight="400" text-anchor="start">3 stages · one worktree</text>
-<text x="1202" y="614" class="s" font-size="13" fill="#7c7f8b" font-weight="400" text-anchor="end">Critical: strict review + recovery evidence</text>
-<rect x="376.0" y="630" width="261.3" height="176" rx="12" fill="#1d1e24" stroke="#41434e" stroke-width="1"/>
-<rect x="376.0" y="630" width="261.3" height="4" rx="2" fill="#c9ff5c" opacity="0.85"/>
-<text x="392.0" y="658" class="m" font-size="12" fill="#c9ff5c" font-weight="700" text-anchor="start" letter-spacing="1.4">STAGE 1 · PLAN</text>
-<rect x="546.5" y="644" width="76.9" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
-<text x="556.5" y="657.78" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">TRI-PLAN</text>
-<text x="392.0" y="686" class="m" font-size="17" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-tri-plan</text>
-<line x1="396.0" y1="708" x2="396.0" y2="777" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 5" stroke-linecap="round"/>
-<rect x="392.5" y="704.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
-<text x="410.0" y="713" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">3 blind proposals</text>
-<rect x="392.5" y="727.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
-<text x="410.0" y="736" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Anonymous judge</text>
-<rect x="392.5" y="750.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
-<text x="410.0" y="759" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Design review loop</text>
-<rect x="392.5" y="773.5" width="7" height="7" rx="1.5" fill="#c9ff5c"/>
-<text x="410.0" y="782" class="s" font-size="14" fill="#f3f3ef" font-weight="400" text-anchor="start">Trellis activation</text>
-<circle cx="615.3333333333333" cy="630" r="5" fill="#16171d" stroke="#8f82ff" stroke-width="2.2"/><circle cx="615.3333333333333" cy="630" r="1.8" fill="#8f82ff"/>
-<path d="M638.3333333333333,718.0 L658.3333333333333,718.0" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
-<path d="M648.3333333333333,696.5 L653.8333333333333,702.0 L648.3333333333333,707.5 L642.8333333333333,702.0 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
-<rect x="659.3" y="630" width="261.3" height="176" rx="12" fill="#1d1e24" stroke="#41434e" stroke-width="1"/>
-<rect x="659.3" y="630" width="261.3" height="4" rx="2" fill="#c9ff5c" opacity="0.85"/>
-<text x="675.3" y="658" class="m" font-size="12" fill="#c9ff5c" font-weight="700" text-anchor="start" letter-spacing="1.4">STAGE 2 · BUILD</text>
-<rect x="829.8" y="644" width="76.9" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
-<text x="839.8" y="657.78" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">WORKFLOW</text>
-<text x="675.3" y="686" class="m" font-size="17" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-tdd-adversarial</text>
-<line x1="679.3" y1="708" x2="679.3" y2="777" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 5" stroke-linecap="round"/>
-<rect x="675.8" y="704.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
-<text x="693.3" y="713" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Contract first</text>
-<rect x="675.8" y="727.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
-<text x="693.3" y="736" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Blue code + Red tests</text>
-<rect x="675.8" y="750.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
-<text x="693.3" y="759" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Separate worktrees</text>
-<rect x="675.8" y="773.5" width="7" height="7" rx="1.5" fill="#c9ff5c"/>
-<text x="693.3" y="782" class="s" font-size="14" fill="#f3f3ef" font-weight="400" text-anchor="start">Red → green proof</text>
-<circle cx="898.6333333333332" cy="630" r="5" fill="#16171d" stroke="#8f82ff" stroke-width="2.2"/><circle cx="898.6333333333332" cy="630" r="1.8" fill="#8f82ff"/>
-<path d="M921.6333333333332,718.0 L941.6333333333332,718.0" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
-<path d="M931.6333333333332,696.5 L937.1333333333332,702.0 L931.6333333333332,707.5 L926.1333333333332,702.0 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
-<rect x="942.7" y="630" width="261.3" height="176" rx="12" fill="#1d1e24" stroke="#41434e" stroke-width="1"/>
-<rect x="942.7" y="630" width="261.3" height="4" rx="2" fill="#c9ff5c" opacity="0.85"/>
-<text x="958.7" y="658" class="m" font-size="12" fill="#c9ff5c" font-weight="700" text-anchor="start" letter-spacing="1.4">STAGE 3 · REVIEW</text>
-<rect x="1120.3" y="644" width="69.8" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
-<text x="1130.3" y="657.78" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">CR LOOP</text>
-<text x="958.7" y="686" class="m" font-size="17" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-cr-loop</text>
-<line x1="962.7" y1="708" x2="962.7" y2="754" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 5" stroke-linecap="round"/>
-<rect x="959.2" y="704.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
-<text x="976.7" y="713" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Council review, round 1</text>
-<rect x="959.2" y="727.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
-<text x="976.7" y="736" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Single-model follow-ups</text>
-<rect x="959.2" y="750.5" width="7" height="7" rx="1.5" fill="#c9ff5c"/>
-<text x="976.7" y="759" class="s" font-size="14" fill="#f3f3ef" font-weight="400" text-anchor="start">2 clean rounds, same HEAD</text>
-<circle cx="1182.0333333333333" cy="630" r="5" fill="#16171d" stroke="#8f82ff" stroke-width="2.2"/><circle cx="1182.0333333333333" cy="630" r="1.8" fill="#8f82ff"/>
-<path d="M1073.4,806 L1073.4,840 L506.7,840 L506.7,852" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
-<circle cx="1073.4" cy="840" r="3.2" fill="#c9ff5c"/>
-<circle cx="506.7" cy="840" r="3.2" fill="#c9ff5c"/>
-<path d="M790.0,840 L790.0,852" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
-<path d="M1073.4,840 L1073.4,852" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
-<path d="M1073.4,819.5 L1078.9,825.0 L1073.4,830.5 L1067.9,825.0 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
-<text x="516.7" y="834" class="m" font-size="11.5" fill="#7c7f8b" font-weight="700" text-anchor="start" letter-spacing="1.6">3 EXITS</text>
-<rect x="376.0" y="852" width="261.3" height="58" rx="12" fill="#22232a" stroke="#41434e" stroke-width="1"/>
-<text x="392.0" y="876" class="m" font-size="14.5" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-cr-loop</text>
-<text x="392.0" y="897" class="s" font-size="13.5" fill="#a5a7b2" font-weight="400" text-anchor="start">Stop locally</text>
-<rect x="659.3" y="852" width="261.3" height="58" rx="12" fill="#22232a" stroke="#41434e" stroke-width="1"/>
-<text x="675.3" y="876" class="m" font-size="14.5" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-cr-loop-merge</text>
-<text x="675.3" y="897" class="s" font-size="13.5" fill="#a5a7b2" font-weight="400" text-anchor="start">Merge into local default branch</text>
-<rect x="942.7" y="852" width="261.3" height="58" rx="12" fill="#22232a" stroke="#41434e" stroke-width="1"/>
-<text x="958.7" y="876" class="m" font-size="14.5" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-cr-loop-pr</text>
-<text x="958.7" y="897" class="s" font-size="13.5" fill="#a5a7b2" font-weight="400" text-anchor="start">Rebase, push, open/update PR</text>
-<rect x="60" y="935" width="26" height="18" rx="4" fill="#22232a" stroke="#41434e"/>
-<text x="73" y="949" class="m" font-size="11.5" fill="#c9ff5c" font-weight="700" text-anchor="middle">04</text>
-<text x="96" y="949" class="m" font-size="12.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="2.2">DELIVER &amp; OBSERVE</text>
-<rect x="60" y="968" width="372" height="124" rx="14" fill="#1d1e24" stroke="#2e3038" stroke-width="1"/>
-<rect x="454" y="968" width="372" height="124" rx="14" fill="#1d1e24" stroke="#2e3038" stroke-width="1"/>
-<rect x="848" y="968" width="372" height="124" rx="14" fill="#1d1e24" stroke="#2e3038" stroke-width="1"/>
-<circle cx="82" cy="990" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="88" cy="990" r="2.1" fill="#41434e"/>
-<circle cx="94" cy="990" r="2.1" fill="#41434e"/>
-<circle cx="82" cy="996" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="88" cy="996" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="94" cy="996" r="2.1" fill="#41434e"/>
-<circle cx="82" cy="1002" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="88" cy="1002" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="94" cy="1002" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<text x="106" y="1002" class="m" font-size="19" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-insights</text>
-<rect x="330.0" y="986" width="84.0" height="20" rx="10.0" fill="none" stroke="#ffd27a" stroke-opacity="0.75"/>
-<text x="340.0" y="999.78" class="m" font-size="10.5" fill="#ffd27a" font-weight="600" text-anchor="start" letter-spacing="0.6">READ-ONLY</text>
-<text x="82" y="1032" class="m" font-size="13.5" fill="#f3f3ef" font-weight="400" text-anchor="start">project · optimize · models</text>
-<text x="82" y="1054" class="m" font-size="13.5" fill="#f3f3ef" font-weight="400" text-anchor="start">quality · overview</text>
-<text x="82" y="1077" class="s" font-size="13" fill="#7c7f8b" font-weight="400" text-anchor="start">Opt-in: T3_WORKFLOW_METRICS=1</text>
-<circle cx="406" cy="968" r="5" fill="#16171d" stroke="#8f82ff" stroke-width="2.2"/><circle cx="406" cy="968" r="1.8" fill="#8f82ff"/>
-<circle cx="476" cy="990" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<circle cx="482" cy="990" r="2.1" fill="#41434e"/>
-<circle cx="488" cy="990" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<circle cx="476" cy="996" r="2.1" fill="#41434e"/>
-<circle cx="482" cy="996" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<circle cx="488" cy="996" r="2.1" fill="#41434e"/>
-<circle cx="476" cy="1002" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<circle cx="482" cy="1002" r="2.1" fill="#41434e"/>
-<circle cx="488" cy="1002" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<text x="500" y="1002" class="m" font-size="19" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-task-cleanup</text>
-<rect x="738.2" y="986" width="69.8" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
-<text x="748.2" y="999.78" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">WRAP-UP</text>
-<text x="476" y="1034" class="s" font-size="14.5" fill="#a5a7b2" font-weight="400" text-anchor="start">On request after merge, never on PR open</text>
-<text x="476" y="1058" class="s" font-size="14.5" fill="#a5a7b2" font-weight="400" text-anchor="start">Task worktrees · temp branches · builds</text>
-<rect x="848" y="968" width="372" height="124" rx="14" fill="#ffd27a0a" stroke="#ffd27a" stroke-width="1" stroke-dasharray="5 5"/>
-<circle cx="870" cy="990" r="2.1" fill="#41434e"/>
-<circle cx="876" cy="990" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="882" cy="990" r="2.1" fill="#41434e"/>
-<circle cx="870" cy="996" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="876" cy="996" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="882" cy="996" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="870" cy="1002" r="2.1" fill="#41434e"/>
-<circle cx="876" cy="1002" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="882" cy="1002" r="2.1" fill="#41434e"/>
-<text x="894" y="1002" class="m" font-size="19" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-autonomous-mode</text>
-<rect x="870.0" y="1062" width="119.5" height="20" rx="10.0" fill="#ffd27a14" stroke="#ffd27a" stroke-opacity="0.75"/>
-<text x="880" y="1075.78" class="m" font-size="10.5" fill="#ffd27a" font-weight="600" text-anchor="start" letter-spacing="0.6">OFF BY DEFAULT</text>
-<text x="870" y="1030" class="s" font-size="14.5" fill="#a5a7b2" font-weight="400" text-anchor="start">Opt-in overlay that decides ◆ gates</text>
-<text x="870" y="1052" class="s" font-size="14.5" fill="#a5a7b2" font-weight="400" text-anchor="start">Hourly patrol · decision audit</text>
-<path d="M1073.4,910 L1073.4,930 L790.0,930 L790.0,968" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
-<circle cx="1073.4" cy="930" r="3.2" fill="#c9ff5c"/>
-<circle cx="790.0" cy="930" r="3.2" fill="#c9ff5c"/>
-<path d="M790.0,910 L790.0,930" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round"/>
-<text x="778.0" y="950" class="m" font-size="12" fill="#c9ff5c" font-weight="400" text-anchor="end">on request</text>
-<path d="M308,822 L308,968" fill="none" stroke="#ffd27a" stroke-width="3.4" stroke-dasharray="0.01 8.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#ar-amber)"/>
-<circle cx="308" cy="822" r="4.2" fill="#16171d" stroke="#ffd27a" stroke-width="2"/>
-<text x="296" y="878" class="s" font-size="12.5" fill="#ffd27a" font-weight="400" text-anchor="end">opt-in</text>
-<text x="296" y="896" class="s" font-size="12.5" fill="#ffd27a" font-weight="400" text-anchor="end">observations</text>
-<path d="M60,1050.0 L30,1050.0 L30,290 L60,290" fill="none" stroke="#ffd27a" stroke-width="3.4" stroke-dasharray="0.01 8.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#ar-amber)"/>
-<circle cx="60" cy="1050.0" r="4.2" fill="#16171d" stroke="#ffd27a" stroke-width="2"/>
-<circle cx="30" cy="1050.0" r="3.2" fill="#ffd27a"/>
+<rect x="60" y="718" width="276" height="234" rx="14" fill="#1d1e24" stroke="#2e3038" stroke-width="1"/>
+<text x="80" y="744" class="m" font-size="12" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="2">SINGLE THREAD</text>
+<rect x="243.1" y="730" width="76.9" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
+<text x="253.1" y="743.8" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">WORKFLOW</text>
+<rect x="80.0" y="758" width="66.4" height="24" rx="12.0" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.75"/>
+<text x="90" y="774.1" class="m" font-size="11.5" fill="#8f82ff" font-weight="600" text-anchor="start" letter-spacing="0.6">DIRECT</text>
+<text x="80" y="804" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Bounded low-risk change</text>
+<text x="80" y="824" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Host implements and verifies</text>
+<line x1="80" y1="839" x2="316" y2="839" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 6" stroke-linecap="round"/>
+<rect x="80.0" y="852" width="81.8" height="24" rx="12.0" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.75"/>
+<text x="90" y="868.1" class="m" font-size="11.5" fill="#8f82ff" font-weight="600" text-anchor="start" letter-spacing="0.6">STANDARD</text>
+<text x="80" y="896" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Short plan → build → test</text>
+<text x="80" y="917" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Independent review</text>
+<text x="80" y="938" class="s" font-size="14" fill="#7c7f8b" font-weight="400" text-anchor="start">+ Red tests on risk signals</text>
+<rect x="360" y="718" width="860" height="234" rx="16" fill="url(#grid2)" stroke="#41434e" stroke-width="1" stroke-dasharray="2 5"/>
+<text x="378" y="744" class="m" font-size="12.5" fill="#c9ff5c" font-weight="700" text-anchor="start" letter-spacing="1.6">DEEP · CRITICAL</text>
+<text x="532.25" y="744" class="s" font-size="13.5" fill="#a5a7b2" font-weight="400" text-anchor="start">3 stages · one worktree</text>
+<text x="1202" y="744" class="s" font-size="13" fill="#7c7f8b" font-weight="400" text-anchor="end">Critical: strict review + recovery evidence</text>
+<rect x="376.0" y="760" width="261.3" height="176" rx="12" fill="#1d1e24" stroke="#41434e" stroke-width="1"/>
+<rect x="376.0" y="760" width="261.3" height="4" rx="2" fill="#c9ff5c" opacity="0.85"/>
+<text x="392.0" y="788" class="m" font-size="12" fill="#c9ff5c" font-weight="700" text-anchor="start" letter-spacing="1.4">STAGE 1 · PLAN</text>
+<rect x="546.5" y="774" width="76.9" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
+<text x="556.5" y="787.8" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">TRI-PLAN</text>
+<text x="392.0" y="816" class="m" font-size="17" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-tri-plan</text>
+<line x1="396.0" y1="838" x2="396.0" y2="907" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 5" stroke-linecap="round"/>
+<rect x="392.5" y="834.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
+<text x="410.0" y="843" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">3 blind proposals</text>
+<rect x="392.5" y="857.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
+<text x="410.0" y="866" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Anonymous judge</text>
+<rect x="392.5" y="880.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
+<text x="410.0" y="889" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Design review loop</text>
+<rect x="392.5" y="903.5" width="7" height="7" rx="1.5" fill="#c9ff5c"/>
+<text x="410.0" y="912" class="s" font-size="14" fill="#f3f3ef" font-weight="400" text-anchor="start">Trellis activation</text>
+<circle cx="615.3333333333333" cy="760" r="5" fill="#16171d" stroke="#8f82ff" stroke-width="2.2"/><circle cx="615.3333333333333" cy="760" r="1.8" fill="#8f82ff"/>
+<path d="M638.3333333333333,848 L658.3333333333333,848" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<path d="M648.3333333333333,826.5 L653.8333333333333,832 L648.3333333333333,837.5 L642.8333333333333,832 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
+<rect x="659.3" y="760" width="261.3" height="176" rx="12" fill="#1d1e24" stroke="#41434e" stroke-width="1"/>
+<rect x="659.3" y="760" width="261.3" height="4" rx="2" fill="#c9ff5c" opacity="0.85"/>
+<text x="675.3" y="788" class="m" font-size="12" fill="#c9ff5c" font-weight="700" text-anchor="start" letter-spacing="1.4">STAGE 2 · BUILD</text>
+<rect x="829.8" y="774" width="76.9" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
+<text x="839.8" y="787.8" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">WORKFLOW</text>
+<text x="675.3" y="816" class="m" font-size="17" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-tdd-adversarial</text>
+<line x1="679.3" y1="838" x2="679.3" y2="907" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 5" stroke-linecap="round"/>
+<rect x="675.8" y="834.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
+<text x="693.3" y="843" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Contract first</text>
+<rect x="675.8" y="857.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
+<text x="693.3" y="866" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Blue code + Red tests</text>
+<rect x="675.8" y="880.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
+<text x="693.3" y="889" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Separate worktrees</text>
+<rect x="675.8" y="903.5" width="7" height="7" rx="1.5" fill="#c9ff5c"/>
+<text x="693.3" y="912" class="s" font-size="14" fill="#f3f3ef" font-weight="400" text-anchor="start">Red → green proof</text>
+<circle cx="898.6333333333332" cy="760" r="5" fill="#16171d" stroke="#8f82ff" stroke-width="2.2"/><circle cx="898.6333333333332" cy="760" r="1.8" fill="#8f82ff"/>
+<path d="M921.6333333333332,848 L941.6333333333332,848" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<path d="M931.6333333333332,826.5 L937.1333333333332,832 L931.6333333333332,837.5 L926.1333333333332,832 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
+<rect x="942.7" y="760" width="261.3" height="176" rx="12" fill="#1d1e24" stroke="#41434e" stroke-width="1"/>
+<rect x="942.7" y="760" width="261.3" height="4" rx="2" fill="#c9ff5c" opacity="0.85"/>
+<text x="958.7" y="788" class="m" font-size="12" fill="#c9ff5c" font-weight="700" text-anchor="start" letter-spacing="1.4">STAGE 3 · REVIEW</text>
+<rect x="1120.3" y="774" width="69.8" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
+<text x="1130.3" y="787.8" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">CR LOOP</text>
+<text x="958.7" y="816" class="m" font-size="17" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-cr-loop</text>
+<line x1="962.7" y1="838" x2="962.7" y2="884" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 5" stroke-linecap="round"/>
+<rect x="959.2" y="834.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
+<text x="976.7" y="843" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Council review, round 1</text>
+<rect x="959.2" y="857.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
+<text x="976.7" y="866" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Single-model follow-ups</text>
+<rect x="959.2" y="880.5" width="7" height="7" rx="1.5" fill="#c9ff5c"/>
+<text x="976.7" y="889" class="s" font-size="14" fill="#f3f3ef" font-weight="400" text-anchor="start">2 clean rounds, same HEAD</text>
+<circle cx="1182.0333333333333" cy="760" r="5" fill="#16171d" stroke="#8f82ff" stroke-width="2.2"/><circle cx="1182.0333333333333" cy="760" r="1.8" fill="#8f82ff"/>
+<path d="M1073.4,936 L1073.4,970 L506.7,970 L506.7,982" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<circle cx="1073.4" cy="970" r="3.2" fill="#c9ff5c"/>
+<circle cx="506.7" cy="970" r="3.2" fill="#c9ff5c"/>
+<path d="M790.0,970 L790.0,982" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<path d="M1073.4,970 L1073.4,982" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<path d="M1073.4,949.5 L1078.9,955 L1073.4,960.5 L1067.9,955 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
+<text x="516.7" y="964" class="m" font-size="11.5" fill="#7c7f8b" font-weight="700" text-anchor="start" letter-spacing="1.6">3 EXITS</text>
+<rect x="376.0" y="982" width="261.3" height="58" rx="12" fill="#22232a" stroke="#41434e" stroke-width="1"/>
+<text x="392.0" y="1006" class="m" font-size="14.5" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-cr-loop</text>
+<text x="392.0" y="1027" class="s" font-size="13.5" fill="#a5a7b2" font-weight="400" text-anchor="start">Stop locally</text>
+<rect x="659.3" y="982" width="261.3" height="58" rx="12" fill="#22232a" stroke="#41434e" stroke-width="1"/>
+<text x="675.3" y="1006" class="m" font-size="14.5" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-cr-loop-merge</text>
+<text x="675.3" y="1027" class="s" font-size="13.5" fill="#a5a7b2" font-weight="400" text-anchor="start">Merge into local default branch</text>
+<rect x="942.7" y="982" width="261.3" height="58" rx="12" fill="#22232a" stroke="#41434e" stroke-width="1"/>
+<text x="958.7" y="1006" class="m" font-size="14.5" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-cr-loop-pr</text>
+<text x="958.7" y="1027" class="s" font-size="13.5" fill="#a5a7b2" font-weight="400" text-anchor="start">Rebase, push, open/update PR</text>
+<rect x="60" y="1065" width="26" height="18" rx="4" fill="#22232a" stroke="#41434e"/>
+<text x="73" y="1079" class="m" font-size="11.5" fill="#c9ff5c" font-weight="700" text-anchor="middle">04</text>
+<text x="96" y="1079" class="m" font-size="12.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="2.2">DELIVER &amp; OBSERVE</text>
+<rect x="60" y="1098" width="372" height="124" rx="14" fill="#1d1e24" stroke="#2e3038" stroke-width="1"/>
+<rect x="454" y="1098" width="372" height="124" rx="14" fill="#1d1e24" stroke="#2e3038" stroke-width="1"/>
+<rect x="848" y="1098" width="372" height="124" rx="14" fill="#1d1e24" stroke="#2e3038" stroke-width="1"/>
+<circle cx="82" cy="1120" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="88" cy="1120" r="2.1" fill="#41434e"/>
+<circle cx="94" cy="1120" r="2.1" fill="#41434e"/>
+<circle cx="82" cy="1126" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="88" cy="1126" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="94" cy="1126" r="2.1" fill="#41434e"/>
+<circle cx="82" cy="1132" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="88" cy="1132" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="94" cy="1132" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<text x="106" y="1132" class="m" font-size="19" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-insights</text>
+<rect x="330.0" y="1116" width="84.0" height="20" rx="10.0" fill="none" stroke="#ffd27a" stroke-opacity="0.75"/>
+<text x="340.0" y="1129.8" class="m" font-size="10.5" fill="#ffd27a" font-weight="600" text-anchor="start" letter-spacing="0.6">READ-ONLY</text>
+<text x="82" y="1162" class="m" font-size="13.5" fill="#f3f3ef" font-weight="400" text-anchor="start">project · optimize · models</text>
+<text x="82" y="1184" class="m" font-size="13.5" fill="#f3f3ef" font-weight="400" text-anchor="start">quality · overview</text>
+<text x="82" y="1207" class="s" font-size="13" fill="#7c7f8b" font-weight="400" text-anchor="start">Opt-in: T3_WORKFLOW_METRICS=1</text>
+<circle cx="406" cy="1098" r="5" fill="#16171d" stroke="#8f82ff" stroke-width="2.2"/><circle cx="406" cy="1098" r="1.8" fill="#8f82ff"/>
+<circle cx="476" cy="1120" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<circle cx="482" cy="1120" r="2.1" fill="#41434e"/>
+<circle cx="488" cy="1120" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<circle cx="476" cy="1126" r="2.1" fill="#41434e"/>
+<circle cx="482" cy="1126" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<circle cx="488" cy="1126" r="2.1" fill="#41434e"/>
+<circle cx="476" cy="1132" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<circle cx="482" cy="1132" r="2.1" fill="#41434e"/>
+<circle cx="488" cy="1132" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<text x="500" y="1132" class="m" font-size="19" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-task-cleanup</text>
+<rect x="738.2" y="1116" width="69.8" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
+<text x="748.2" y="1129.8" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">WRAP-UP</text>
+<text x="476" y="1164" class="s" font-size="14.5" fill="#a5a7b2" font-weight="400" text-anchor="start">On request after merge, never on PR open</text>
+<text x="476" y="1188" class="s" font-size="14.5" fill="#a5a7b2" font-weight="400" text-anchor="start">Task worktrees · temp branches · builds</text>
+<rect x="848" y="1098" width="372" height="124" rx="14" fill="#ffd27a0a" stroke="#ffd27a" stroke-width="1" stroke-dasharray="5 5"/>
+<circle cx="870" cy="1120" r="2.1" fill="#41434e"/>
+<circle cx="876" cy="1120" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="882" cy="1120" r="2.1" fill="#41434e"/>
+<circle cx="870" cy="1126" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="876" cy="1126" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="882" cy="1126" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="870" cy="1132" r="2.1" fill="#41434e"/>
+<circle cx="876" cy="1132" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="882" cy="1132" r="2.1" fill="#41434e"/>
+<text x="894" y="1132" class="m" font-size="19" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-autonomous-mode</text>
+<rect x="870.0" y="1192" width="119.5" height="20" rx="10.0" fill="#ffd27a14" stroke="#ffd27a" stroke-opacity="0.75"/>
+<text x="880" y="1205.8" class="m" font-size="10.5" fill="#ffd27a" font-weight="600" text-anchor="start" letter-spacing="0.6">OFF BY DEFAULT</text>
+<text x="870" y="1160" class="s" font-size="14.5" fill="#a5a7b2" font-weight="400" text-anchor="start">Opt-in overlay that decides ◆ gates</text>
+<text x="870" y="1182" class="s" font-size="14.5" fill="#a5a7b2" font-weight="400" text-anchor="start">Hourly patrol · decision audit</text>
+<path d="M1073.4,1040 L1073.4,1060 L790.0,1060 L790.0,1098" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<circle cx="1073.4" cy="1060" r="3.2" fill="#c9ff5c"/>
+<circle cx="790.0" cy="1060" r="3.2" fill="#c9ff5c"/>
+<path d="M790.0,1040 L790.0,1060" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round"/>
+<text x="778.0" y="1080" class="m" font-size="12" fill="#c9ff5c" font-weight="400" text-anchor="end">on request</text>
+<path d="M308,952 L308,1098" fill="none" stroke="#ffd27a" stroke-width="3.4" stroke-dasharray="0.01 8.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#ar-amber)"/>
+<circle cx="308" cy="952" r="4.2" fill="#16171d" stroke="#ffd27a" stroke-width="2"/>
+<text x="296" y="1008" class="s" font-size="12.5" fill="#ffd27a" font-weight="400" text-anchor="end">opt-in</text>
+<text x="296" y="1026" class="s" font-size="12.5" fill="#ffd27a" font-weight="400" text-anchor="end">observations</text>
+<path d="M60,1180 L30,1180 L30,290 L60,290" fill="none" stroke="#ffd27a" stroke-width="3.4" stroke-dasharray="0.01 8.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#ar-amber)"/>
+<circle cx="60" cy="1180" r="4.2" fill="#16171d" stroke="#ffd27a" stroke-width="2"/>
+<circle cx="30" cy="1180" r="3.2" fill="#ffd27a"/>
 <circle cx="30" cy="290" r="3.2" fill="#ffd27a"/>
-<text x="46" y="700" class="s" font-size="12" fill="#ffd27a" text-anchor="middle" transform="rotate(-90 46 700)">advisory feedback · settings unchanged</text>
-<text x="60" y="1128" class="m" font-size="12" fill="#7c7f8b" font-weight="400" text-anchor="start">Tier rules: plugins/t3-workflow/policy/routing.py · Execution policy v1</text>
-<text x="1220" y="1128" class="m" font-size="12" fill="#7c7f8b" font-weight="400" text-anchor="end">T3 Workflow · T3 Tri-Plan · T3 CR Loop</text>
+<text x="46" y="830" class="s" font-size="12" fill="#ffd27a" text-anchor="middle" transform="rotate(-90 46 830)">advisory feedback · settings unchanged</text>
+<text x="60" y="1258" class="m" font-size="12" fill="#7c7f8b" font-weight="400" text-anchor="start">Tier rules: plugins/t3-workflow/policy/routing.py · Execution policy v1</text>
+<text x="1220" y="1258" class="m" font-size="12" fill="#7c7f8b" font-weight="400" text-anchor="end">T3 Workflow · T3 Tri-Plan · T3 CR Loop</text>
 </svg>

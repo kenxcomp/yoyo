@@ -10,21 +10,22 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from communication.contracts import require
+from communication.groups import verify_task_identity
 from communication.state import project_key
 from observability.contribution import ANNOTATIONS, annotate, record
 from observability.store import collection_enabled, decode
 
 
-def binding(project):
+def binding(repo, project):
     path = os.environ.get("T3_MODEL_WORKFLOW")
     if not path:
         return "standalone"
     with Path(path).open("rb") as stream:
         meta = decode(stream.read(4 * 1024 * 1024))["taskMeta"]
     route = meta["modelConfig"]["_routing"]
-    require(route["project"] == project and type(route["version"]) is int and route["version"] == 1
-            and all(isinstance(route[k], str) and route[k].strip() for k in ("thread", "task"))
-            and route["thread"] == meta["coordinatorThreadId"], "wrong binding")
+    require(isinstance(route.get("task"), str) and route["task"].strip(), "wrong binding")
+    verify_task_identity(repo, meta, route["task"], require_host=False)
+    require(route["project"] == project, "wrong binding")
     return "bound"
 
 
@@ -38,7 +39,7 @@ def main():
         return int(args.action == "annotate")
     repo = args.repo.expanduser().resolve(strict=True)
     project = project_key(repo)
-    scope = binding(project) if args.action == "capture" else None
+    scope = binding(repo, project) if args.action == "capture" else None
     accepted = rejected = 0
     stream = sys.stdin.buffer
     while True:

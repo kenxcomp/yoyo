@@ -297,5 +297,105 @@ bash "$HANDOFF" dispatch --project "$REPO" --thread-id coord-160 >/dev/null
 expect "existing-thread send ignores even malformed model settings" "0" "$?"
 grep -q 'CALL:thread send --json coord-160 -' "$MOCK_LOG" && ok || bad "send must keep its original model"
 
+# ==============================================================================
+# 9. Project Group projection (I-14 / D16): exclude renamed/retired Dispatchers &
+#    workers across probe/list/dispatch/--thread-id, support project-ID-only fixtures,
+#    and fail closed on corrupt group files.
+# ==============================================================================
+rm -f "$settings"
+FLOW_PY="$HERE/t3-flow.py"
+grp_boot=$(cd "$REPO" && python3 -B "$FLOW_PY" group bootstrap --target "release/3.0" --lead "lead-30" --project "proj-opaque-30" --lead-link "https://app.t3.codes/threads/env1/lead-30")
+GID30=$(printf '%s' "$grp_boot" | perl -MJSON::PP -e 'print JSON::PP->new->decode(<STDIN>)->{groupId}')
+(cd "$REPO" && python3 -B "$FLOW_PY" group bind-dispatcher --group "$GID30" --dispatcher "disp-old-30" >/dev/null)
+(cd "$REPO" && python3 -B "$FLOW_PY" group bind-dispatcher --group "$GID30" --dispatcher "disp-active-30" --rotate --dead-evidence "dead" >/dev/null)
+# Register >20 workers (C14 pagination test + C3 submitted/claimed task.settle command)
+python3 - "$REPO" "$FLOW_PY" "$GID30" <<'PY'
+import json, subprocess, sys, tempfile
+from pathlib import Path
+repo, flow_py, gid = sys.argv[1], sys.argv[2], sys.argv[3]
+def run(*args):
+    subprocess.run([sys.executable, "-B", flow_py, "group", *args], cwd=repo, check=True, stdout=subprocess.DEVNULL)
+with tempfile.TemporaryDirectory() as td:
+    td = Path(td)
+    # Register 22 local-direct-legacy workers (worker-01..worker-22) plus worker-30 via task.settle
+    for idx in range(1, 23):
+        tid = f"t-{idx:02d}"
+        cid = f"c-ld-{idx:02d}"
+        cf = td / f"{cid}.json"
+        cf.write_text(json.dumps({
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/release/3.0",
+            "commandId": cid, "op": "task.launch", "authSource": "user-confirmed",
+            "evidenceRef": "u", "taskId": tid, "transportMode": "local-direct-legacy",
+        }))
+        run("submit", "--file", str(cf))
+        run("task-state", "--group", gid, "--task", tid, "--dispatcher", "disp-active-30", "--epoch", "2",
+            "--environment", "local", "--remote-thread", f"worker-pg-{idx:02d}", "--worktree", f"/tmp/wt-pg-{idx:02d}")
+    sf = td / "settle.json"
+    sf.write_text(json.dumps({
+        "version": 1, "groupId": gid, "targetRef": "refs/heads/release/3.0",
+        "commandId": "c-cl-30", "op": "task.settle", "authSource": "user-confirmed",
+        "evidenceRef": "u", "taskId": "t-30", "workerThreadId": "worker-30",
+    }))
+    sp = td / "settle-payload.json"
+    sp.write_text(json.dumps({"worktreePath": "/tmp/wt30"}))
+    run("submit", "--file", str(sf), "--payload", str(sp))
+    run("claim", "--group", gid, "--dispatcher", "disp-active-30", "--epoch", "2", "--command", "c-cl-30")
+    run("freeze-cleanup", "--group", gid, "--command", "c-cl-30", "--task", "t-30",
+        "--worker-thread", "worker-30", "--worktree", "/tmp/wt30", "--dispatcher", "disp-active-30", "--epoch", "2")
+PY
+
+cat > "$MOCK_THREADS" <<EOF
+[
+  {"threadId":"lead-30","title":"自由讨论窗口 release/3.1","projectPath":"$REPO","link":"https://app.t3.codes/threads/env1/lead-30","status":"idle","settled":false,"relationshipToParent":null},
+  {"threadId":"disp-active-30","title":"release/3.0 改名后的后台调度","projectPath":"$REPO","link":"https://app.t3.codes/threads/env1/disp-active-30","status":"idle","settled":false,"relationshipToParent":null},
+  {"threadId":"disp-old-30","title":"release/3.0 退役调度器","projectPath":"$REPO","link":"https://app.t3.codes/threads/env1/disp-old-30","status":"idle","settled":false,"relationshipToParent":null},
+  {"threadId":"worker-30","title":"release/3.0 任务执行器","projectPath":"$REPO","link":"https://app.t3.codes/threads/env1/worker-30","status":"running","settled":false,"relationshipToParent":null},
+  {"threadId":"worker-pg-22","title":"release/3.0 分页外执行器","projectPath":"$REPO","link":"https://app.t3.codes/threads/env1/worker-pg-22","status":"running","settled":false,"relationshipToParent":null}
+]
+EOF
+
+# Project-ID-only fixture resolves repo via thread metadata and routes strictly to lead-30!
+lc_grp=$(bash "$HANDOFF" list-coordinators --project "proj-opaque-30" --target-branch "release/3.0")
+expect "group projection routes strictly to lead-30 even when Dispatcher was renamed" "0:1:lead-30" \
+  "$?:$(printf '%s\n' "$lc_grp" | kv MATCH_COUNT):$(printf '%s\n' "$lc_grp" | kv MATCH_THREAD_ID)"
+expect "group projection excludes active/retired Dispatchers and >20 workers from active coordinators" "1" \
+  "$(printf '%s\n' "$lc_grp" | kv ACTIVE_COORDINATORS_COUNT)"
+
+# C6: Ungrouped target branch release/3.1 MUST NOT match lead-30 (already bound to release/3.0 group) even if title mentions release/3.1!
+lc_other=$(bash "$HANDOFF" list-coordinators --project "$REPO" --target-branch "release/3.1")
+expect "ungrouped branch never falls back to another active group's lead window by title" "0:0" \
+  "$?:$(printf '%s\n' "$lc_other" | kv MATCH_COUNT)"
+
+# Explicit --thread-id CANNOT bypass Dispatcher or worker (including #22 beyond pagination!) exclusion!
+bash "$HANDOFF" dispatch --project "proj-opaque-30" --thread-id "disp-active-30" >/dev/null 2>&1
+expect "--thread-id refuses active Dispatcher" "2" "$?"
+bash "$HANDOFF" dispatch --project "proj-opaque-30" --thread-id "disp-old-30" >/dev/null 2>&1
+expect "--thread-id refuses retired Dispatcher" "2" "$?"
+bash "$HANDOFF" dispatch --project "proj-opaque-30" --thread-id "worker-30" >/dev/null 2>&1
+expect "--thread-id refuses registered worker" "2" "$?"
+bash "$HANDOFF" dispatch --project "proj-opaque-30" --thread-id "worker-pg-22" >/dev/null 2>&1
+expect "--thread-id refuses worker #22 beyond default 20-task page size" "2" "$?"
+
+# C6: Opaque --project ID with no local path in thread metadata fails closed (cannot bypass group exclusions!)
+cat > "$MOCK_THREADS" <<'EOF'
+[
+  {"threadId":"disp-active-30","title":"opaque thread without path","status":"idle","settled":false,"relationshipToParent":null}
+]
+EOF
+bash "$HANDOFF" dispatch --project "proj-opaque-nopath" --thread-id "disp-active-30" --dry-run >/dev/null 2>&1
+expect "opaque --project without resolvable repo path fails closed on --thread-id" "2" "$?"
+bash "$HANDOFF" list-coordinators --project "proj-opaque-nopath" --target-branch "release/3.0" >/dev/null 2>&1
+expect "opaque --project without resolvable repo path fails closed on list-coordinators" "2" "$?"
+
+# Corrupt group file MUST fail closed (no auto-dispatch or legacy title fallback!)
+CORRUPT_G="$REPO/.git/t3-project-groups-v1/groups/deadbeef.json"
+printf '{not-valid-json\n' > "$CORRUPT_G"
+chmod 600 "$CORRUPT_G"
+bash "$HANDOFF" probe --project "$REPO" --target-branch "release/3.0" >/dev/null 2>&1
+expect "corrupt group file fails closed on probe" "2" "$?"
+bash "$HANDOFF" dispatch --project "$REPO" --target-branch "release/3.0" --dry-run >/dev/null 2>&1
+expect "corrupt group file fails closed on auto-dispatch" "2" "$?"
+rm -f "$CORRUPT_G"
+
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

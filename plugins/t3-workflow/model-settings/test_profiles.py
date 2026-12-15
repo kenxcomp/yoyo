@@ -308,3 +308,266 @@ class ProfileTests(NativeFixture):
         self.a.pop("version")
         self.update()
         self.assertEqual(self.dispatch("frozen"), first)
+
+    def test_downgrade_role_dispatcher_crash_expiry_and_partial_snapshot(self):
+        """I-13 / D12: resumable downgrade after crash + snapshot expiry, and partial 14-role snapshot."""
+        import downgrade
+        from recommendations import cache as rec_cache
+
+        # Activate a partial 14-role compatible snapshot (RED only, missing HOST/BLUE), then a 15-role snapshot with DISPATCHER + HOST + RED.
+        today_str = rec_cache.today().isoformat()
+        ver_a = self.a.get("version") or self.a["id"]
+        def _case(role):
+            return {
+                "role": role, "problem": "routine", "criteria": "accuracy", "harness": "bench",
+                "runs": 10, "minAccepted": 8,
+                "candidates": [{
+                    "provider": "demo", "model": self.a["id"], "version": ver_a, "family": "famA",
+                    "effortKey": "reasoningEffort",
+                    "sources": [
+                        {"kind": "official", "url": "https://example.com/model", "date": today_str},
+                        {"kind": "price", "url": "https://example.com/price", "date": today_str},
+                        {"kind": "benchmark", "url": "https://example.com/bench", "date": today_str},
+                    ],
+                    "trials": [
+                        {"effort": "medium", "firstPass": 9, "accepted": 9, "retries": 0, "workMicros": 100, "retryMicros": 0, "elapsedSeconds": 5},
+                        {"effort": "high", "firstPass": 10, "accepted": 10, "retries": 0, "workMicros": 200, "retryMicros": 0, "elapsedSeconds": 6},
+                    ],
+                }],
+            }
+        self.confirm()
+        models = self.settings.models
+        v14_partial = rec_cache.activate({"schema": 1, "asOf": today_str, "cases": [_case("RED")]},
+                                         models, rec_cache.active() or "none")
+        v15 = rec_cache.activate({"schema": 1, "asOf": today_str, "cases": [_case("RED"), _case("HOST"), _case("DISPATCHER")]},
+                                 models, v14_partial)
+        self.assertEqual(rec_cache.read_compat_rollback()["lastCompatibleVersion"], v14_partial)
+        # Active index remains strictly 2 keys (never polluted with extra keys!)
+        self.assertEqual(set(rec_cache.read("active").keys()), {"active", "versions"})
+
+        # Apply 15-role recommendation with follow=True (creates DISPATCHER + HOST + RED in project layer, profile, and previous undo)
+        preview = self.settings.change({"action": "preview", "version": v15, "problem": "routine"})
+        self.change("profile", scope="project", mode="best", follow=True,
+                    version=v15, problem="routine", comparison=preview["comparison"])
+        # Save a preset containing DISPATCHER
+        st = self.settings.state()
+        self.change("preset", name="with-disp", roles={**st["layers"]["project"], "DISPATCHER": st["layers"]["project"]["DISPATCHER"]})
+
+        # Scenario A: partial 14-role snapshot (RED only, missing HOST).
+        # Inject crash after settingsCleanedTarget write, then resume!
+        crashed = {"hit": False}
+        def _boom(mid_state):
+            if not crashed["hit"]:
+                crashed["hit"] = True
+                self.assertFalse(mid_state["cacheRestored"])
+                self.assertEqual(mid_state["settingsCleanedTarget"], f"version:{v14_partial}")
+                raise RuntimeError("injected crash after settingsCleanedTarget")
+
+        with self.assertRaisesRegex(RuntimeError, "injected crash"):
+            downgrade.downgrade_role("DISPATCHER", repo=self.repo, models=models, _after_settings_hook=_boom)
+
+        # Resume cleanly under partial compatible snapshot with live models
+        res_partial = downgrade.downgrade_role("DISPATCHER", repo=self.repo, models=models)
+        self.assertTrue(res_partial["cacheRestored"])
+        self.assertEqual(res_partial["targetVersion"], v14_partial)
+        # <cache_dir>/active strictly has 2 keys and filtered versions (v15 excluded!)
+        active_idx = rec_cache.read("active")
+        self.assertEqual(set(active_idx.keys()), {"active", "versions"})
+        self.assertEqual(active_idx["active"], v14_partial)
+        self.assertNotIn(v15, active_idx["versions"])
+        # DISPATCHER stripped from layer, preset, profile, previous; HOST saved model preserved as custom (untracked)!
+        raw = self.settings.load()
+        pkey = self.settings.keys["project"]
+        self.assertNotIn("DISPATCHER", raw["projects"][pkey])
+        self.assertNotIn("DISPATCHER", raw["presets"]["with-disp"])
+        self.assertEqual(raw["projects"][pkey]["HOST"]["model"], self.a["id"])
+        self.assertNotIn("HOST", raw["profiles"][pkey]["roles"])
+        self.assertIn("RED", raw["profiles"][pkey]["roles"])
+        # HOST batch and panel save succeed cleanly!
+        args_host = SimpleNamespace(roles="HOST", capabilities=str(self.caps), id="post-dg-host",
+                                    args=[], script=None, complex=False)
+        self.assertEqual(batch(args_host, self.settings, {})["targets"][0]["model"], self.a["id"])
+
+        # Scenario B: inject crash after settingsCleanedTarget write AND expire compatible snapshot before resume (D12)!
+        v15_b = rec_cache.activate({"schema": 1, "asOf": today_str, "cases": [_case("RED"), _case("HOST"), _case("DISPATCHER")]},
+                                   models, rec_cache.active())
+        preview_b = self.settings.change({"action": "preview", "version": v15_b, "problem": "routine"})
+        self.change("profile", scope="project", mode="best", follow=True,
+                    version=v15_b, problem="routine", comparison=preview_b["comparison"])
+        downgrade.state_path().unlink(missing_ok=True)
+        # Re-inject crash after settingsCleanedTarget write targeting v14_partial, then expire ALL compatible snapshots before resume!
+        orig_today = rec_cache.today
+        def _boom_then_expire(_mid):
+            raise RuntimeError("injected crash before expiry")
+        with self.assertRaisesRegex(RuntimeError, "injected crash before expiry"):
+            downgrade.downgrade_role("DISPATCHER", repo=self.repo, _after_settings_hook=_boom_then_expire)
+        # Advance clock by 30 days so compatible snapshot is expired on resume!
+        from datetime import timedelta
+        rec_cache.today = lambda: orig_today() + timedelta(days=30)
+        try:
+            res_unlinked = downgrade.downgrade_role("DISPATCHER", repo=self.repo)
+        finally:
+            rec_cache.today = orig_today
+        self.assertTrue(res_unlinked["cacheRestored"])
+        self.assertTrue(res_unlinked["activeUnlinked"])
+        self.assertEqual(res_unlinked["settingsCleanedTarget"], "unlinked")
+        self.assertFalse((rec_cache.directory() / "active").exists())
+        # Verify HOST batch & panel save succeed with saved model preserved!
+        raw2 = self.settings.load()
+        self.assertEqual(raw2["projects"][pkey]["HOST"]["model"], self.a["id"])
+        self.assertNotIn(pkey, raw2.get("profiles", {}))
+        args_host2 = SimpleNamespace(roles="HOST", capabilities=str(self.caps), id="post-dg-unlinked",
+                                     args=[], script=None, complex=False)
+        self.assertEqual(batch(args_host2, self.settings, {})["targets"][0]["model"], self.a["id"])
+        self.change("save", scope="project", roles=raw2["projects"][pkey])
+
+        # Scenario C (C2): repeat downgrade WITHOUT deleting downgrade-state.json scrubs newly re-added DISPATCHER
+        # and creates a fresh backup directory!
+        raw_re = self.settings.load()
+        raw_re["projects"][pkey]["DISPATCHER"] = dict(raw_re["projects"][pkey]["HOST"])
+        self.settings.write(raw_re)
+        res_repeat = downgrade.downgrade_role("DISPATCHER", repo=self.repo)
+        self.assertTrue(res_repeat["readyForLegacyRestore"])
+        self.assertNotEqual(res_repeat["backupDir"], res_unlinked["backupDir"])
+        self.assertNotIn("DISPATCHER", self.settings.load()["projects"][pkey])
+
+        # Scenario D (C11): partial 14-role snapshot covers HOST only under 'debugging' while user follows 'routine'
+        # -> downgrade converts routine HOST follow to custom so HOST batch succeeds cleanly!
+        def _case_prob(role, prob):
+            c = _case(role)
+            c["problem"] = prob
+            return c
+        v14_dbg = rec_cache.activate(
+            {"schema": 1, "asOf": today_str, "cases": [_case_prob("RED", "routine"), _case_prob("HOST", "debugging")]},
+            models, "none",
+        )
+        v15_rt = rec_cache.activate(
+            {"schema": 1, "asOf": today_str,
+             "cases": [_case_prob("RED", "routine"), _case_prob("HOST", "routine"), _case_prob("DISPATCHER", "routine")]},
+            models, v14_dbg,
+        )
+        preview_rt = self.settings.change({"action": "preview", "version": v15_rt, "problem": "routine"})
+        self.change("profile", scope="project", mode="best", follow=True,
+                    version=v15_rt, problem="routine", comparison=preview_rt["comparison"])
+        res_prob = downgrade.downgrade_role("DISPATCHER", repo=self.repo, models=models)
+        self.assertEqual(res_prob["targetVersion"], v14_dbg)
+        raw_prob = self.settings.load()
+        self.assertNotIn("HOST", raw_prob["profiles"][pkey]["roles"])
+        self.assertIn("RED", raw_prob["profiles"][pkey]["roles"])
+        args_host3 = SimpleNamespace(roles="HOST", capabilities=str(self.caps), id="post-dg-prob",
+                                     args=[], script=None, complex=False)
+        self.assertEqual(batch(args_host3, self.settings, {})["targets"][0]["model"], self.a["id"])
+
+        # Scenario D2 (C11): 14-role snapshot has a HOST case whose candidates all fail minAccepted ->
+        # downgrade with live models converts unselectable HOST to custom while keeping selectable RED tracked!
+        low_host = _case("HOST")
+        low_host["minAccepted"] = 8
+        for t in low_host["candidates"][0]["trials"]:
+            t["accepted"] = 1
+            t["firstPass"] = 1
+        v14_insuff = rec_cache.activate(
+            {"schema": 1, "asOf": today_str, "cases": [_case("RED"), low_host]},
+            models, rec_cache.active(),
+        )
+        v15_insuff = rec_cache.activate(
+            {"schema": 1, "asOf": today_str, "cases": [_case("RED"), _case("HOST"), _case("DISPATCHER")]},
+            models, v14_insuff,
+        )
+        preview_in = self.settings.change({"action": "preview", "version": v15_insuff, "problem": "routine"})
+        self.change("profile", scope="project", mode="best", follow=True,
+                    version=v15_insuff, problem="routine", comparison=preview_in["comparison"])
+        res_insuff = downgrade.downgrade_role("DISPATCHER", repo=self.repo, models=models)
+        self.assertEqual(res_insuff["targetVersion"], v14_insuff)
+        raw_insuff = self.settings.load()
+        self.assertNotIn("HOST", raw_insuff["profiles"][pkey]["roles"])
+        self.assertIn("RED", raw_insuff["profiles"][pkey]["roles"])
+        args_host4 = SimpleNamespace(roles="HOST", capabilities=str(self.caps), id="post-dg-insuff",
+                                     args=[], script=None, complex=False)
+        self.assertEqual(batch(args_host4, self.settings, {})["targets"][0]["model"], self.a["id"])
+
+        # Scenario D4 (C11): README default CLI (NO --capabilities) on a 1-trial provisional non-default effort candidate
+        # converts unverified followed roles & undo tracking to custom while preserving saved models -> subsequent batch succeeds!
+        import subprocess
+        prov_host = _case("HOST")
+        prov_host["candidates"][0]["trials"] = [
+            {"effort": "high", "firstPass": 10, "accepted": 10, "retries": 0,
+             "workMicros": 200, "retryMicros": 0, "elapsedSeconds": 6},
+        ]
+        v14_prov = rec_cache.activate(
+            {"schema": 1, "asOf": today_str, "cases": [_case("RED"), prov_host]},
+            models, rec_cache.active(),
+        )
+        v15_prov = rec_cache.activate(
+            {"schema": 1, "asOf": today_str, "cases": [_case("RED"), _case("HOST"), _case("DISPATCHER")]},
+            models, v14_prov,
+        )
+        preview_pv = self.settings.change({"action": "preview", "version": v15_prov, "problem": "routine"})
+        self.change("profile", scope="project", mode="best", follow=True,
+                    version=v15_prov, problem="routine", comparison=preview_pv["comparison"])
+        cli_proc = subprocess.run(
+            ["python3", "-B", str(Path(__file__).resolve().parent / "panel.py"),
+             "downgrade-role", "DISPATCHER", "--repo", str(self.repo)],
+            check=True, capture_output=True, text=True,
+        )
+        cli_res = json.loads(cli_proc.stdout)
+        self.assertTrue(cli_res["readyForLegacyRestore"])
+        self.assertEqual(cli_res["targetVersion"], v14_prov)
+        raw_prov = self.settings.load()
+        self.assertNotIn(pkey, raw_prov.get("profiles", {}))
+        self.assertEqual(raw_prov["projects"][pkey]["HOST"]["model"], self.a["id"])
+        args_host_pv = SimpleNamespace(roles="HOST", capabilities=str(self.caps), id="post-dg-prov",
+                                       args=[], script=None, complex=False)
+        self.assertEqual(batch(args_host_pv, self.settings, {})["targets"][0]["model"], self.a["id"])
+
+        # Scenario D3 (C11): 14-role snapshot has catalog drift vs active 15-role snapshot (or live models) ->
+        # downgrade detects catalogDrifted=True and converts all followed roles to custom so batch never blocks on drift!
+        drifted_models = dict(models)
+        first_key = next(iter(drifted_models))
+        drifted_models[first_key] = dict(drifted_models[first_key], efforts=["low"])
+        v14_drift = rec_cache.activate(
+            {"schema": 1, "asOf": today_str, "cases": [_case("RED"), _case("HOST")]},
+            drifted_models, rec_cache.active(),
+        )
+        v15_live = rec_cache.activate(
+            {"schema": 1, "asOf": today_str, "cases": [_case("RED"), _case("HOST"), _case("DISPATCHER")]},
+            models, v14_drift,
+        )
+        preview_dr = self.settings.change({"action": "preview", "version": v15_live, "problem": "routine"})
+        self.change("profile", scope="project", mode="best", follow=True,
+                    version=v15_live, problem="routine", comparison=preview_dr["comparison"])
+        res_drift = downgrade.downgrade_role("DISPATCHER", repo=self.repo, models=models)
+        self.assertTrue(res_drift["catalogDrifted"])
+        self.assertNotIn(pkey, self.settings.load().get("profiles", {}))
+        args_host5 = SimpleNamespace(roles="HOST", capabilities=str(self.caps), id="post-dg-drift",
+                                     args=[], script=None, complex=False)
+        self.assertEqual(batch(args_host5, self.settings, {})["targets"][0]["model"], self.a["id"])
+
+        # Scenario E (C17): inherited T3_MODEL_WORKFLOW grouped card from another repo is discarded when explicit
+        # --repo/--thread/--task identify a new batch!
+        import os
+        from batches import context as batch_context
+        stale_card = self.caps.parent / "other-repo-card.json"
+        stale_card.write_text(json.dumps({
+            "taskMeta": {
+                "coordinatorThreadId": "D-other",
+                "modelConfig": {
+                    "_routing": {
+                        "version": 1, "project": "other-proj-key",
+                        "thread": "group-g-other", "task": "task-other", "groupId": "g-other",
+                    }
+                }
+            }
+        }), encoding="utf-8")
+        old_env = os.environ.get("T3_MODEL_WORKFLOW")
+        os.environ["T3_MODEL_WORKFLOW"] = str(stale_card)
+        try:
+            b_args = SimpleNamespace(repo=str(self.repo), thread="new-thread", task="new-task",
+                                     workflow=None, scope="global", group=None, override=None)
+            ctx_settings, _pins = batch_context(b_args)
+            self.assertEqual(ctx_settings.keys["thread"], Settings(self.repo, "new-thread", "new-task").keys["thread"])
+            self.assertIsNone(ctx_settings.group_id)
+        finally:
+            if old_env is None:
+                os.environ.pop("T3_MODEL_WORKFLOW", None)
+            else:
+                os.environ["T3_MODEL_WORKFLOW"] = old_env
