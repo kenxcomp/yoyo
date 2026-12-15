@@ -106,6 +106,8 @@ Existing routes and role selections remain in place after upgrading. In `/t3-mod
 
 Collection defaults to off. Before starting a task, enable local metrics under Global in the panel or set `T3_WORKFLOW_METRICS=1` wherever the coordinator and workers run `t3-flow.py`. This records handoffs locally. Direct tasks may leave no records, and earlier runs cannot be recovered. Diagnostics have no minimum sample size. Actual token counts require a [provider usage import](plugins/t3-workflow/references/observability.md#optional-local-collection).
 
+Run [`/t3-insights contributions --repo /path/to/project --days 14`](plugins/t3-workflow/references/contributions.md) to inspect Tri-Plan wins and picks, shared or unique CR findings, and verified P0/P1 misses. The existing metrics switch covers standalone and bound runs when the plugins are installed together. Evidence for actual usage, adoption and later misses requires a verified follow-up. No automatic model changes.
+
 Under the same local account, try `/t3-insights project --repo /path/to/project --days 30`. Replace `project` with `optimize` to investigate retries and failures or `models` to inspect imported usage by model. Use `quality` for unique discoveries, rework, feedback and shadow comparisons. In a fresh Yoyo thread point `--repo` at the project where tasks actually ran. Check one delivery for coverage, look for patterns after 5–10 comparable tasks and consider a pilot after 20–30 per alternative. These [sample guidelines](plugins/t3-workflow/references/insights.md) provide no statistical guarantee. Use `/t3-insights overview` only when you want all projects included.
 
 ## Earlier plugins

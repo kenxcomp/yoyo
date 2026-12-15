@@ -20,6 +20,12 @@ a different identity. There is no need to reopen a coordinator thread.
 - Repeat after a workflow or model change, or when retries or user-reported defects
   recur. Use independent samples. Overlapping trailing windows share tasks.
 
+## Independent review and design contributions
+
+For `/t3-insights contributions --repo /path/to/project --days 14`, see
+[verified follow-ups and metric definitions](contributions.md). Compare revealed
+plans and independently confirmed roots separately from Host summaries.
+
 ## Getting data
 
 Collection is off by default. An explicit global metrics preference applies when

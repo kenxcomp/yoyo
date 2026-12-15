@@ -2065,6 +2065,26 @@ class RetryEngine(unittest.TestCase):
         self.assertTrue(wt_gl.exists())
         snap_mod.remove_worktree(self.repo, str(wt_gl), allow_nested_git=True)
 
+        # 4) File-to-directory replacement (foo -> foo/bar.txt) handles NotADirectoryError in _capture_disk_entry!
+        (self.repo / "f2d").write_text("was-a-file\n", encoding="utf-8")
+        _git(self.repo, "add", "f2d")
+        _git(self.repo, "-c", "user.name=demo", "-c", "user.email=demo@local.invalid",
+             "commit", "--no-gpg-sign", "-qm", "add f2d file")
+        snap_f2d = self.store.create_snapshot(label="f2d", source_point=dict(type="run", runId="r111"), prompt="File to dir")
+        sess_f2d = self.store.plan_session(
+            snapshot_id=snap_f2d["id"], mode="worktree", role="HOST",
+            candidates=[dict(provider="codex", model="gpt-6.2-sol", effort="high")],
+        )
+        wt_f2d = Path(sess_f2d["candidates"][0]["worktreePath"])
+        (wt_f2d / "f2d").unlink()
+        (wt_f2d / "f2d").mkdir()
+        (wt_f2d / "f2d" / "bar.txt").write_text("inside-new-dir\n", encoding="utf-8")
+        self.store.bind_candidate(sess_f2d["id"], "c1", status="completed")
+        res_f2d = self.store.resolve_session(sess_f2d["id"], outcome="selected", winner_id="c1", adopt=True, cleanup=True)
+        self.assertTrue(res_f2d["adopted"]["applied"] and not res_f2d["adopted"]["empty"])
+        self.assertTrue((self.repo / "f2d").is_dir())
+        self.assertEqual((self.repo / "f2d" / "bar.txt").read_text(encoding="utf-8"), "inside-new-dir\n")
+
     def test_refuses_removing_user_worktree_outside_retry_root(self):
         with self.assertRaises(ValueError):
             remove_worktree(self.repo, str(self.repo))

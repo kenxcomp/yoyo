@@ -3,6 +3,7 @@
 # Covers all state machine invariants, crash recovery paths, and Round 1–4 review counterexamples.
 
 set -u
+export T3_WORKFLOW_METRICS=0  # Never publish fixture generations to local Insights.
 
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 PLUGIN_ROOT=$(cd "$HERE/.." && pwd -P)

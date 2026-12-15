@@ -629,7 +629,7 @@ def _capture_disk_entry(full):
     """Capture exact on-disk kind, raw bytes/symlink target, and POSIX mode for faithful mid-write rollback."""
     try:
         st = os.lstat(full)
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return ("missing", None, None)
     if stat.S_ISLNK(st.st_mode):
         return ("symlink", os.readlink(full), None)

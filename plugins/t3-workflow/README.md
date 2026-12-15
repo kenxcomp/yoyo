@@ -71,6 +71,8 @@ Enable local metrics under Global or set `T3_WORKFLOW_METRICS=1` wherever the co
 
 Diagnostics have no minimum sample size. To see actual token counts, [import provider usage](references/observability.md#optional-local-collection). Local byte counts alone cannot establish token usage.
 
+Use [`contributions`](references/contributions.md) to compare revealed Tri-Plan wins, partial adoption, shared CR discoveries and verified omissions. The same metrics preference covers standalone and bound runs with sibling plugins installed.
+
 Use `quality` to inspect [findings, rework, feedback and shadow evidence](references/observability.md#quality-events). Replace `project` with `optimize` to investigate retries and failures or `models` to inspect imported usage by model. Keep `--repo` for both. Add `--role reviewer` to `models` to focus on reviewer usage. Use `/t3-insights overview` only when you want all local projects included.
 
 You can also give the agent an existing report to read offline. Reports leave model settings and workflow policies unchanged.
