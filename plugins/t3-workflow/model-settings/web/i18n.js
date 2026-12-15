@@ -15,6 +15,7 @@ export function messages(language) {
   return {
     stages: [
       ['coord', pick('统筹与交接', 'Coordination'), [
+        ['DISPATCHER', pick('后台调度器', 'Background dispatcher'), pick('后台纯净执行与状态机调度', 'Background workflow dispatcher')],
         ['HOST', pick('任务主持', 'Task host'), pick('统筹派发的任务卡', 'Runs assigned tasks')],
         ['HANDOFF', pick('外部交接', 'Handoff'), pick('仅用于新建主线程', 'New threads only')]
       ]],
@@ -86,8 +87,8 @@ export function messages(language) {
     repo: pick('仓库配置', 'Repository'),
     base: pick('默认配置', 'Default'),
     unsaved: pick('未保存', 'Unsaved'),
-    presetDetails: pick('将当前显示的全部 14 个角色及其推理强度保存为一套本机预设，包含尚未保存的更改。',
-      'Save all 14 roles and their reasoning effort settings as a local preset, including unsaved changes.'),
+    presetDetails: pick('将当前显示的全部 15 个角色及其推理强度保存为一套本机预设，包含尚未保存的更改。',
+      'Save all 15 roles and their reasoning effort settings as a local preset, including unsaved changes.'),
     presetName: pick('预设名称', 'Preset name'),
     example: pick('例如：日常开发', 'Daily development'),
     cancel: pick('取消', 'Cancel'),

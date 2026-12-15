@@ -7,7 +7,7 @@ from .store import digest
 
 GROUP_LIMIT = 40
 ASSIGNABLE_GROUPS = {"DESIGNERS": 3, "PLAN_COUNCIL": 3, "CR_COUNCIL": 3}
-ASSIGNABLE_SINGLES = ("HOST", "UI_A", "UI_B", "JUDGE", "PLAN_REVIEWER",
+ASSIGNABLE_SINGLES = ("DISPATCHER", "HOST", "UI_A", "UI_B", "JUDGE", "PLAN_REVIEWER",
                       "BLUE", "RED", "RED_LOGIC", "ARBITER", "CR_REVIEWER")
 UI_ROLES = {"UI", "UI_A", "UI_B"}
 EFFORT_KEYS = {"codex": "reasoningEffort", "claudeAgent": "effort", "antigravity": "thought_level"}

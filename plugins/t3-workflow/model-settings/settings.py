@@ -36,7 +36,7 @@ def member(provider, model, effort="high"):
 NEON = member("antigravity", "gemini-4-neon")
 OPUS = member("claudeAgent", "claude-opus-5-5")
 SOL = member("codex", "gpt-6.2-sol")
-WORKFLOW = dict(HANDOFF=NEON, HOST=NEON, UI_A=NEON, UI_B=OPUS,
+WORKFLOW = dict(DISPATCHER=NEON, HANDOFF=NEON, HOST=NEON, UI_A=NEON, UI_B=OPUS,
                 BLUE=OPUS, RED=member("antigravity", "gemini-4-hydrogen"),
                 RED_LOGIC=SOL, ARBITER=SOL)
 DEFAULTS = dict(WORKFLOW, DESIGNERS=[NEON, OPUS, SOL], JUDGE=SOL,
@@ -345,6 +345,26 @@ class Settings:
         with os.fdopen(fd, "r+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
+
+    def copy_scope_layer_if_absent(self, scope, src_key, dst_key):
+        """One-time copy of unbound thread overrides into a new Project Group scope (I-2)."""
+        if scope not in ("thread", "task") or not src_key or not dst_key or src_key == dst_key:
+            return False
+        bucket = scope + "s"
+        with self.locked():
+            data = self.load()
+            if dst_key in data[bucket] or dst_key in data.get("profiles", {}):
+                return False
+            src_roles = data[bucket].get(src_key)
+            src_profile = data.get("profiles", {}).get(src_key)
+            if not src_roles and not src_profile:
+                return False
+            if src_roles:
+                data[bucket][dst_key] = copy.deepcopy(src_roles)
+            if src_profile:
+                data.setdefault("profiles", {})[dst_key] = copy.deepcopy(src_profile)
+            self.write(data)
+            return True
 
     def write(self, data):
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,

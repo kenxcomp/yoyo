@@ -35,12 +35,14 @@ Best Performance ranks by peak measured acceptance for each role. Best Value min
 For larger tasks the coordinator reuses one worktree and keeps the Host context unless the coordinator requests recovery or Host selection changes. Small, low-risk changes can go straight to implementation and verification.
 
 ```text
-t3-branch-coordinator (interview, PR scope budget, UI mockups, 3 stages in the same thread)
-  └── medium/large/high-risk task session (same threadId, same worktree, worktree-private t3-workflow-state.json)
-        ├── Stage 1: /t3-tri-plan       (triple-blind design + risk-based review + Phase 6 activation -> PLAN_COMMIT_SHA)
-        ├── Stage 2: /t3-tdd-adversarial (Steps 1–5.2) + Plan Calibration Gate (Step 5.2.5) -> IMPLEMENTED_SHA
-        ├── Stage 3: /t3-cr-loop + exact PR-diff & SHA pre-push gate (loads Plan + t3-workflow-state.json)
-        └── [on-demand / pre-settle] /t3-task-cleanup (restores full ownership manifest from t3-workflow-state.json)
+t3-branch-coordinator (Free Main Window: interview, UI sign-off, confirmation cards, read-only board, Autonomous policy & audit)
+  └── Closed Contract Gate (t3-flow.py group submit + outbox[] + immutable groupScopeId)
+        └── t3-branch-dispatcher (Pure Background State Machine: Single Writer for grouped t3-flow-v1 v2 & HOST batches)
+              └── medium/large/high-risk task session (same threadId, same worktree, worktree-private t3-workflow-state.json)
+                    ├── Stage 1: /t3-tri-plan       (triple-blind design + risk-based review + Phase 6 activation -> PLAN_COMMIT_SHA)
+                    ├── Stage 2: /t3-tdd-adversarial (Steps 1–5.2) + Plan Calibration Gate (Step 5.2.5) -> IMPLEMENTED_SHA
+                    ├── Stage 3: /t3-cr-loop + exact PR-diff & SHA pre-push gate (loads Plan + t3-workflow-state.json)
+                    └── [on-demand / pre-settle] /t3-task-cleanup (publishes sidecar cleanup receipt -> single settle)
 ```
 
 Blue owns implementation and unit tests. Red owns independent business scenarios, including preserved behavior. Select a focused, task or release set from the [project inventory](references/test-scope.md). The coordinator [requests routine review](references/policy.md) on ordinary full TDD tasks with sufficient evidence. Existing and high-risk reviews remain strict.
@@ -102,18 +104,19 @@ Disabling the mode removes the patrol and produces a Chinese audit report with t
 | [`t3-retry`](skills/t3-retry/SKILL.md) | Dual-dimensional breakpoints (context anchor + Git snapshot), isolated multi-model batch fork retries, adoption and comparison metrics. |
 | [`t3-insights`](references/insights.md) | Reads local workflow measurements, UI/retry comparisons and suggests improvements. |
 | `t3-handoff` | Sends a finalized design or plan to a coordinator, optionally starting a new thread. |
-| `t3-branch-coordinator` | Defines acceptance criteria and routes tasks through design, implementation and review. |
+| `t3-branch-coordinator` | Free main window: bootstraps/binds Project Groups on any branch, clarifies scope, submits contract commands, and reports milestones/decisions. |
+| `t3-branch-dispatcher` | Dedicated background state-machine dispatcher: Single Writer for grouped `t3-flow-v1` v2 records, HOST batches, silent stage advances, delivery verification and cleanup/settle. |
 | `t3-tdd-adversarial` | Separates implementation and testing across worktrees and verifies each red-to-green result. |
 | `t3-task-cleanup` | Checks ownership before removing task worktrees, temporary branches and build outputs at wrap-up. |
 | `t3-autonomous-mode` | Makes decisions unattended and records the alternatives and risks for review. |
 
 ## Installation
 
-Run these commands from the Yoyo checkout to link the eight skills into `~/.agents/skills/`.
+Run these commands from the Yoyo checkout to link the nine skills into `~/.agents/skills/`.
 
 ```bash
 bash plugins/t3-workflow/scripts/install-skills.sh
 bash plugins/t3-workflow/scripts/install-skills.sh --check
 ```
 
-Select **Restart agent session** in T3 Code. To install for a single project or another agent, add `--project /path/to/repo` or `--target "$HOME/.claude/skills"` to both commands. Use `--uninstall` with the same target to remove the links.
+Select **Restart agent session** in T3 Code. To install for a single project or another agent, add `--project /path/to/repo` or `--target "$HOME/.claude/skills"` to both commands. Use `--uninstall` with the same target to remove the links. To roll back a 15-role settings file to a 14-role legacy version cleanly, run `python3 -B plugins/t3-workflow/model-settings/panel.py downgrade-role DISPATCHER` after draining in-flight grouped tasks.

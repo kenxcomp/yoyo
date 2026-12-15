@@ -7,10 +7,11 @@ Read this file **ONLY** when explicitly operating `/t3-autonomous-mode`. Normal 
 ## 1. State Isolation & Guarantees
 
 - **Storage (outside repo — zero `git status` / `tree-clean` impact)**:
-  `${T3_AUTONOMOUS_STATE_DIR:-$HOME/.config/t3-workflow/autonomous}/<project-key>/{sessions/<coord-key>.{json,lock},archive/<session-id>.json,reports/<session-id>.md}`
+  - **Project Group sessions (`I-8`)**: `${T3_AUTONOMOUS_STATE_DIR:-$HOME/.config/t3-workflow/autonomous}/<project-key>/groups/<groupId>-<refDigest8>.{json,lock}` (where `<refDigest8>` is the first 8 hex chars of `sha256(targetRef)`). All grouped CLI calls (`--group`, `--target-ref`) and grouped worker auto-discovery (`taskMeta.modelConfig._routing.groupId`) strictly address this exact path with **zero cross-branch fallback** (`ACTIVE=0` when missing, disabled, or mismatched).
+  - **Legacy standalone sessions**: `${T3_AUTONOMOUS_STATE_DIR:-$HOME/.config/t3-workflow/autonomous}/<project-key>/{sessions/<coord-key>.{json,lock},archive/<session-id>.json,reports/<session-id>.md}`.
   - `<project-key>` hashes canonical `git-common-dir` (shared across main checkout + linked worktrees, isolated per repo).
-  - Omitting `--coordinator` checks worktree-private `t3-workflow-state.json` (`taskMeta.coordinatorThreadId`) first, then succeeds iff exactly 1 active session exists for the project (else `ACTIVE=0 AMBIGUOUS=1`).
-- **Read-only & idempotency**: `path`/`status`/`show`/`evaluate-risk`/`report --stdout` create zero files; `report` (default) writes/refreshes `reports/<session-id>.md` (or `--output <path>`) and outputs only compact metadata (`REPORT_FILE=` + counts) to protect conversation context; repeated `enable` returns `ALREADY_ACTIVE=1`; repeated `disable` returns `IDEMPOTENT_NOOP=1`.
+  - **Disable / Execution-Permit Serialization (`I-6`, `I-16`)**: `disable` and `t3-flow.py group permit` lock the exact same `groups/<groupId>-<refDigest8>.lock` (`autonomous_session -> group`), guaranteeing zero first host call after `disable`; every `pr.merge` (including post-crash recovery after `permit_committed`) re-runs the full live PR/Codex/CI/blocking-comment technical gate via `group verify-merge`.
+- **Read-only & idempotency**: `path`/`status`/`show`/`evaluate-risk`/`report --stdout` create zero files; `show --group <groupId> --target-ref <targetRef> --session <sessionId>` returns JSON with `ACTIVE: 0` on disabled/mismatched/missing grouped sessions; `report` (default) writes/refreshes `reports/<session-id>.md` (or `--output <path>`) and outputs only compact metadata (`REPORT_FILE=` + counts) to protect conversation context; repeated `enable` returns `ALREADY_ACTIVE=1`; repeated `disable` returns `IDEMPOTENT_NOOP=1`.
 
 ---
 

@@ -25,10 +25,14 @@ Never pause or stall a thread because of risk tier when `ACTIVE=1`. Every decisi
 ## Operations
 
 ### 1. Enable (`开启自主模式`)
-1. Confirm `<COORDINATOR_THREAD_ID>`, `<TARGET_BRANCH>`, and PR auto-merge target whitelist (`--allow-merge-targets <b1,b2>`, default `[<TARGET_BRANCH>]`, or `--disable-pr-auto-merge`).
+1. **Project Group scope resolution (`I-8`)**: first check `python3 -B "$PLUGIN_ROOT/scripts/t3-flow.py" group board --lead "$CURRENT_THREAD_ID" --json` (or `--target "$TARGET_BRANCH" --json`).
+   - If invoked from a background Dispatcher thread, **refuse writes** and redirect to the Main Window link (`leadLink`).
+   - For a Project Group, resolve `GROUP_ID`, immutable `GROUP_SCOPE_ID`, and exact `TARGET_REF` (`refs/heads/<TARGET_BRANCH>`), and pass `--group "$GROUP_ID" --target-ref "$TARGET_REF" --coordinator "$GROUP_SCOPE_ID"` on EVERY `t3-autonomous-state.sh` call (`enable`/`status`/`show`/`bind-schedule`/`evaluate-risk`/`record-decision`/`queue-pending`/`record-patrol`/`disable`/`report`). Grouped sessions are stored independently at `<autonomous-root>/<projectKey>/groups/<groupId>-<refDigest8>.{json,lock}` with ZERO cross-branch fallback (`ACTIVE=0` on mismatch).
+   - Confirm `<TARGET_BRANCH>` and PR auto-merge target whitelist (`--allow-merge-targets <b1,b2>`, default `[<TARGET_BRANCH>]`, or `--disable-pr-auto-merge`).
 2. Activate state (persisted outside business repo under `~/.config/t3-workflow/autonomous/`):
    ```bash
-   bash "$AUTO_STATE" enable --coordinator "$COORDINATOR_THREAD_ID" --coordinator-link "$COORDINATOR_LINK" \
+   bash "$AUTO_STATE" enable [--group "$GROUP_ID" --target-ref "$TARGET_REF"] \
+     --coordinator "${GROUP_SCOPE_ID:-$COORDINATOR_THREAD_ID}" --coordinator-link "$COORDINATOR_LINK" \
      --target-branch "$TARGET_BRANCH" [--allow-merge-targets "$ALLOW_TARGETS" | --disable-pr-auto-merge] --interval-ms 3600000
    ```
 3. If `ALREADY_ACTIVE=0` (or `SCHEDULED_TASK_ID` empty), register the 1-hour patrol via `schedule_task` (or ACP fallback per `autonomous-mode-protocol.md` Section 3) using `clientRequestId: "$PATROL_CLIENT_REQUEST_ID"`, then bind:
@@ -42,7 +46,7 @@ Run `bash "$AUTO_STATE" report [--coordinator "$COORDINATOR_THREAD_ID" | --sessi
 
 ### 3. Hourly Patrol Tick (`定时巡检`)
 1. Verify `bash "$AUTO_STATE" status --session "$SESSION_ID"` reports `ACTIVE=1` (if `ACTIVE=0`, immediately delete the stale `SCHEDULED_TASK_ID` and stop).
-2. Inspect unsettled threads (`t3_thread_list(settled: false)` + `t3_thread_read`) and linked open PRs (`pull_request_read(include: ["checks","threads","comments"])`): recover forgotten reports, unblock ALL pending decision gates by executing the most appropriate recommended option and logging `record-decision` with **all `availableOptions[]`**, advance verified `READY=1` stages, merge verified whitelisted Codex-clean PRs (defer if pending; route fixes if CI/Codex failed), and queue ONLY physically unresolvable external blockers to Checklist B.
+2. Inspect `group board` (for Project Groups) or unsettled threads (`t3_thread_list(settled: false)` + `t3_thread_read`) and linked open PRs (`pull_request_read(include: ["checks","threads","comments"])`): recover forgotten reports, unblock ALL pending decision gates by executing the most appropriate recommended option and logging `record-decision` with **all `availableOptions[]`**, submit authorized grouped actions through `t3-flow.py group submit` (`authSource: "autonomous-policy"`, `autonomousSessionId`, `decisionAuditId` — Dispatcher commits `permit_committed` under `autonomous_session -> group` and re-verifies the live `pr.merge` technical gate before every merge, `I-6`/`I-16`), and queue ONLY physically unresolvable external blockers to Checklist B.
 3. Log heartbeat: `bash "$AUTO_STATE" record-patrol --session "$SESSION_ID" --file "$PATROL_JSON"`.
 
 ### 4. Disable & Audit Report (`关闭自主模式`)

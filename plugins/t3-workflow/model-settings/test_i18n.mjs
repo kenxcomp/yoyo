@@ -25,7 +25,7 @@ test('changing languages preserves scope precedence, role IDs and group sizes', 
   const en = structure('en');
   assert.deepEqual(en, structure('zh-CN'));
   assert.deepEqual(en.scopes, ['global', 'project', 'thread', 'task']);
-  assert.equal(new Set(en.roles.map(([, role]) => role)).size, 14);
+  assert.equal(new Set(en.roles.map(([, role]) => role)).size, 15);
   assert.equal(en.roles.find(([, role]) => role === 'DESIGNERS')[2], 3);
 });
 

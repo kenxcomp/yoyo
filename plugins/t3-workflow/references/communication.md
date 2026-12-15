@@ -107,3 +107,22 @@ Before initialization, retain the original brief and verify the original baselin
 rerun context for stages 2–3 only. Standard resumes the same context and checkpoint. On interrupted approval finish activation before marking
 implementation authorized in workflow state. If the HEAD no longer matches, stop automatic recovery. An interrupted host with no
 valid terminal output requires reconciliation of the original run, not a synthetic success.
+
+---
+
+## Project Group Mode (`t3-flow.py group`, `version: 2`, `I-1`–`I-17`)
+
+When operating under a Project Group (`t3-branch-coordinator` Main Window + `t3-branch-dispatcher` Background Dispatcher):
+
+- **Authoritative Storage**: `<git-common-dir>/t3-project-groups-v1/groups/<sha256(targetRef)>.json` + `.lock` and repo-wide `groups.lock` (NO `registry.json`). Every group owns an immutable `groupScopeId = group-<groupId>`.
+- **Closed Group Contracts**: `group-command.schema.json`, `group-notification.schema.json`, and `group-cleanup-receipt.schema.json`. Existing worker `command.schema.json` / `event.schema.json` remain untouched (`t3-flow.py validate command` rejects group ops).
+- **Grouped `v2` Isolation & Dual-Track Fencing (`I-3`, `I-10`)**:
+  - Grouped `t3-flow-v1` records use `version: 2` (`groupId`, `groupScopeId`, `targetRef`, `writerRole: "dispatcher"`), causing frozen `v1` CLI to fail closed.
+  - All grouped `prepare|bind|consume` calls require `--coordinator "$GROUP_SCOPE_ID" --group "$GROUP_ID" --dispatcher-thread "$DISPATCHER_THREAD_ID" --epoch "$EPOCH"`. Command-driven writes (`task.launch`, `--approve-plan`, `--resolution`) additionally require `--command-id "$COMMAND_ID"`; event/silent-stage writes (`bind`, `consume`, authorized silent Stage 2/3 `prepare`) do NOT require a Main-Window command.
+  - Global lock order enforced at runtime: `autonomous_session -> repo_groups -> group -> task -> standard_evidence`.
+- **Single-Owner Worker Sidecars (`receipts/`)**:
+  - `receipts/result-<groupId>-<taskDigest>-<request>.json`: written atomically by `t3-flow.py result` (stdout stays strict `event.schema.json`).
+  - `receipts/standard-<groupId>-<taskDigest>.json` (+ `.lock`): sole mutable evidence path for grouped Standard checkpoints (shared by `worker result`, `standard.quality()`, `t3-flow status`, and `Dispatcher consume`).
+  - `receipts/cleanup-<groupId>-<commandId>.json`: written by `t3-flow.py group cleanup-receipt` (strictly read-only on `groups/*.json`).
+- **Live Wake & Pre-Frozen Refresh (`I-11`, `I-17`)**: workers resolve the current live Dispatcher right before sending via read-only `t3-flow.py group wake --group "$GROUP_ID" --task "$TASK_ID" --request "$REQUEST_ID"`. A pre-frozen `dispatcher.refresh` (`state == "pending"`, `freshContext: true`) is carried only while pending; once the refreshed context atomically claims `refreshSeq` (`state == "claimed"`) before scanning receipts, subsequent concurrent workers immediately fall back to independent per-result wake keys.
+- **Control Plane Subcommands**: `t3-flow.py group <bootstrap|bind-dispatcher|board|submit|claim|permit|verify-merge|complete|notify|pending-deliveries|freeze-cleanup|bind-cleanup|cleanup-receipt|settle-cleanup|remote-state|verify-task|wake|validate>`.

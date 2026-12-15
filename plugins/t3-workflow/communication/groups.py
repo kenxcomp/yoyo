@@ -1,0 +1,321 @@
+"""Project Group lifecycle (bootstrap, takeover, bind/rotate Dispatcher), identity verification, board, and wake."""
+from pathlib import Path
+from uuid import uuid4
+
+from .contracts import digest, encode, require
+from .group_store import (
+    DEFAULT_REFRESH_THRESHOLD,
+    GROUPS_DIR_NAME,
+    LOCK_RANKS,
+    VALID_TRANSPORT_MODES,
+    atomic_write_json,
+    autonomous_group_paths,
+    autonomous_project_key,
+    commands_dir,
+    ensure_private_dir,
+    file_lock,
+    find_group,
+    group_path,
+    group_transaction,
+    groups_dir,
+    groups_root,
+    lock_rank_guard,
+    normalize_target_ref,
+    now_iso,
+    publish_immutable_json,
+    read_private_json,
+    receipts_dir,
+    ref_digest,
+    refresh_threshold,
+    repo_groups_lock,
+    scan_groups,
+)
+from .state import project_key
+
+__all__ = [
+    "DEFAULT_REFRESH_THRESHOLD", "GROUPS_DIR_NAME", "LOCK_RANKS", "VALID_TRANSPORT_MODES",
+    "atomic_write_json", "autonomous_group_paths", "autonomous_project_key",
+    "bind_dispatcher", "board", "bootstrap", "commands_dir", "ensure_private_dir",
+    "file_lock", "find_group", "group_path", "group_transaction", "groups_dir", "groups_root",
+    "lock_rank_guard", "normalize_target_ref", "now_iso", "publish_immutable_json",
+    "read_private_json", "receipts_dir", "ref_digest", "refresh_threshold",
+    "repo_groups_lock", "scan_groups", "verify_task_identity", "wake",
+]
+
+
+def _inherit_unbound_thread_prefs(repo, lead_thread, group_scope_id):
+    """One-time copy of unbound founding-window thread overrides into groupScopeId (I-2)."""
+    try:
+        from settings import Settings
+    except ImportError:
+        import sys
+        ms_dir = str(Path(__file__).resolve().parents[1] / "model-settings")
+        if ms_dir not in sys.path:
+            sys.path.insert(0, ms_dir)
+        from settings import Settings
+    src = Settings(repo, lead_thread)
+    dst = Settings(repo, group_scope_id)
+    src_key, dst_key = src.keys["thread"], dst.keys["thread"]
+    return False if src_key == dst_key else dst.copy_scope_layer_if_absent("thread", src_key, dst_key)
+
+
+def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
+              lead_link="", inherit_prefs=True, refresh_threshold_val=None,
+              takeover=False, dispatcher_batch=None, expected_dispatcher_model=None):
+    """Create, re-enter, or explicitly take over a Project Group (I-1, I-2, I-14)."""
+    require(isinstance(lead_thread, str) and lead_thread.strip(), "missing lead thread")
+    require(isinstance(project, str) and project.strip(), "missing project ID")
+    norm = normalize_target_ref(target_ref)
+    repo_project = project_key(repo)
+    with repo_groups_lock(repo, write=True):
+        ensure_private_dir(groups_dir(repo), create=True)
+        ensure_private_dir(receipts_dir(repo), create=True)
+        ensure_private_dir(commands_dir(repo), create=True)
+        for other in scan_groups(repo, strict=True):
+            if other.get("status", "active") == "active" and other["leadThreadId"] == lead_thread and other["targetRef"] != norm:
+                raise ValueError(
+                    f"main window {lead_thread} is already bound to active group {other['groupId']} "
+                    f"({other['targetRef']}); switch window/branch or close that group first"
+                )
+        with group_transaction(repo, norm, write=True) as group:
+            if group:
+                if group["leadThreadId"] == lead_thread:
+                    if lead_link:
+                        group["leadLink"] = lead_link
+                    action = "reentered"
+                else:
+                    if not takeover:
+                        raise ValueError(
+                            f"active group {group['groupId']} for {norm} is owned by main window "
+                            f"{group['leadThreadId']}; pass --takeover to transfer ownership"
+                        )
+                    group.setdefault("previousLeads", []).append({"threadId": group["leadThreadId"], "replacedAt": now_iso()})
+                    group["leadThreadId"] = lead_thread
+                    group["leadLink"] = lead_link or group.get("leadLink", "")
+                    action = "taken_over"
+                if refresh_threshold_val is not None:
+                    require(isinstance(refresh_threshold_val, int) and refresh_threshold_val >= 1, "invalid refresh threshold")
+                    group["refreshThreshold"] = refresh_threshold_val
+                if dispatcher_batch is not None:
+                    group["pendingDispatcherBatch"] = dispatcher_batch
+                if expected_dispatcher_model is not None:
+                    group["expectedDispatcherModel"] = expected_dispatcher_model
+            else:
+                gid = "g-" + uuid4().hex[:12]
+                scope_id = f"group-{gid}"
+                inherited = _inherit_unbound_thread_prefs(repo, lead_thread, scope_id) if inherit_prefs else False
+                group.update({
+                    "version": 1, "status": "active", "groupId": gid, "groupScopeId": scope_id,
+                    "repo": str(Path(repo).resolve(strict=True)), "projectKey": repo_project,
+                    "project": project, "environment": environment, "targetRef": norm,
+                    "leadThreadId": lead_thread, "leadLink": lead_link, "previousLeads": [],
+                    "activeDispatcherThreadId": None, "dispatcherLink": "", "retiredDispatchers": [],
+                    "epoch": 1, "launchClientRequestId": str(uuid4()),
+                    "pendingDispatcherBatch": dispatcher_batch,
+                    "expectedDispatcherModel": expected_dispatcher_model,
+                    "refreshThreshold": refresh_threshold_val or DEFAULT_REFRESH_THRESHOLD,
+                    "completedOpsSinceRefresh": 0, "refreshSeq": 0, "inheritedThreadPrefs": inherited,
+                    "tasks": {}, "commands": {}, "decisions": {}, "notifications": {},
+                    "outbox": [], "consensus": [], "createdAt": now_iso(), "updatedAt": now_iso(),
+                })
+                action = "created"
+            return {
+                "action": action, "groupId": group["groupId"], "groupScopeId": group["groupScopeId"],
+                "targetRef": group["targetRef"], "leadThreadId": group["leadThreadId"],
+                "activeDispatcherThreadId": group.get("activeDispatcherThreadId"),
+                "epoch": group["epoch"], "launchClientRequestId": group["launchClientRequestId"],
+                "inheritedThreadPrefs": group.get("inheritedThreadPrefs", False),
+            }
+
+
+def bind_dispatcher(repo, *, group_id, dispatcher_thread, dispatcher_link="",
+                    rotate=False, old_dispatcher_dead_evidence=None, model_selection=None):
+    """Bind initial or rotated Dispatcher thread and enqueue dispatcher.init outbox entry (I-1, I-11)."""
+    require(isinstance(dispatcher_thread, str) and dispatcher_thread.strip(), "missing dispatcher thread")
+    with repo_groups_lock(repo, write=True):
+        existing = find_group(repo, group_id=group_id, strict=True)
+        require(existing is not None, "unknown project group")
+        require(dispatcher_thread != existing["leadThreadId"],
+                "dispatcher thread cannot be the same as main window lead thread")
+        with group_transaction(repo, existing["targetRef"], write=True) as group:
+            current = group.get("activeDispatcherThreadId")
+            if current is None:
+                group["activeDispatcherThreadId"] = dispatcher_thread
+                group["dispatcherLink"] = dispatcher_link
+            elif current == dispatcher_thread and not rotate:
+                if dispatcher_link:
+                    group["dispatcherLink"] = dispatcher_link
+                if model_selection is not None:
+                    group["dispatcherModelSelection"] = model_selection
+                return {
+                    "bound": True, "rotated": False, "groupId": group["groupId"],
+                    "groupScopeId": group["groupScopeId"], "activeDispatcherThreadId": current,
+                    "epoch": group["epoch"],
+                }
+            else:
+                require(rotate, "active dispatcher already bound; pass --rotate with dead evidence")
+                require(isinstance(old_dispatcher_dead_evidence, str) and old_dispatcher_dead_evidence.strip(),
+                        "rotation requires confirmed dead evidence for previous dispatcher")
+                require(dispatcher_thread != current and
+                        dispatcher_thread not in (group.get("retiredDispatchers") or []),
+                        "cannot rebind an existing or retired dispatcher thread")
+                group.setdefault("retiredDispatchers", []).append(current)
+                group["epoch"] += 1
+                group["activeDispatcherThreadId"] = dispatcher_thread
+                group["dispatcherLink"] = dispatcher_link
+                group["lastRotationEvidence"] = old_dispatcher_dead_evidence.strip()
+                group["launchClientRequestId"] = str(uuid4())
+                group["completedOpsSinceRefresh"] = 0
+                for item in group.get("outbox", []):
+                    if not item.get("acked") and item.get("targetThreadId") == current:
+                        item["supersededByEpoch"] = group["epoch"]
+                        if item.get("kind") == "dispatcher.refresh" and item.get("state") == "pending":
+                            item["state"] = "superseded"
+            if model_selection is not None:
+                group["dispatcherModelSelection"] = model_selection
+            init_key = f"dispatcher.init:{group['groupId']}:e{group['epoch']}"
+            outbox = group.setdefault("outbox", [])
+            init_item = next((x for x in outbox if x["businessKey"] == init_key), None)
+            if init_item is None:
+                init_item = {
+                    "outboxId": "ob-" + uuid4().hex[:12], "kind": "dispatcher.init",
+                    "businessKey": init_key, "targetThreadId": dispatcher_thread,
+                    "epoch": group["epoch"], "deliveryClientRequestId": str(uuid4()),
+                    "frozenPayload": {
+                        "kind": "dispatcher.init", "groupId": group["groupId"],
+                        "groupScopeId": group["groupScopeId"], "targetRef": group["targetRef"],
+                        "epoch": group["epoch"],
+                    },
+                    "acked": False, "createdAt": now_iso(),
+                }
+                outbox.append(init_item)
+            return {
+                "bound": True, "rotated": bool(rotate), "groupId": group["groupId"],
+                "groupScopeId": group["groupScopeId"], "activeDispatcherThreadId": dispatcher_thread,
+                "epoch": group["epoch"], "initOutbox": init_item,
+            }
+
+
+def verify_task_identity(repo, meta, task, coordinator_or_scope=None, *, require_host=True):
+    """Unified read-only identity verifier for legacy v1 and grouped v2 tasks (I-2)."""
+    route = meta["modelConfig"]["_routing"]
+    require(type(route["version"]) is int and route["version"] == 1
+            and route["task"] == task
+            and route["project"] == project_key(repo), "model routing scope mismatch")
+    if require_host:
+        require(meta["modelConfig"].get("HOST"), "missing HOST")
+    group_id = route.get("groupId")
+    if group_id is None:
+        expected = coordinator_or_scope if coordinator_or_scope is not None else meta["coordinatorThreadId"]
+        require(route["thread"] == expected == meta["coordinatorThreadId"], "model routing scope mismatch")
+        return {"grouped": False, "scopeThread": route["thread"], "groupId": None}
+    require(isinstance(group_id, str) and group_id.strip(), "invalid routing groupId")
+    group = find_group(repo, group_id=group_id, strict=True)
+    require(group is not None, "unknown project group for task")
+    require(route["thread"] == group["groupScopeId"], "grouped task scope mismatch")
+    valid_dispatchers = set(group.get("retiredDispatchers") or [])
+    if group.get("activeDispatcherThreadId"):
+        valid_dispatchers.add(group["activeDispatcherThreadId"])
+    require(meta["coordinatorThreadId"] in valid_dispatchers,
+            "grouped task coordinatorThreadId is not a dispatcher of this group")
+    if coordinator_or_scope is not None:
+        require(coordinator_or_scope in (group["groupScopeId"], meta["coordinatorThreadId"]),
+                "wrong grouped coordinator scope")
+    return {
+        "grouped": True, "groupId": group_id, "groupScopeId": group["groupScopeId"],
+        "scopeThread": group["groupScopeId"], "activeDispatcherThreadId": group.get("activeDispatcherThreadId"),
+        "epoch": group["epoch"], "targetRef": group["targetRef"],
+    }
+
+
+def _scan_receipts(repo, group_id):
+    rdir = receipts_dir(repo)
+    if not rdir.exists():
+        return {"results": [], "cleanups": [], "standards": []}
+    ensure_private_dir(rdir, create=False)
+    results, cleanups, standards = [], [], []
+    for entry in sorted(rdir.iterdir(), key=lambda p: p.name):
+        if not entry.name.endswith(".json"):
+            continue
+        if entry.name.startswith(f"result-{group_id}-"):
+            results.append(read_private_json(entry))
+        elif entry.name.startswith(f"cleanup-{group_id}-"):
+            cleanups.append(read_private_json(entry))
+        elif entry.name.startswith(f"standard-{group_id}-"):
+            standards.append(read_private_json(entry))
+    return {"results": results, "cleanups": cleanups, "standards": standards}
+
+
+def board(repo, *, target_ref=None, group_id=None, lead_thread=None, task_id=None,
+          page=1, page_size=20):
+    """Strictly read-only group board projection (I-14)."""
+    require(page >= 1 and 1 <= page_size <= 100, "invalid pagination")
+    if target_ref is not None or group_id is not None or lead_thread is not None:
+        g = find_group(repo, group_id=group_id, target_ref=target_ref, lead_thread=lead_thread, strict=True)
+        selected = [g] if g is not None else []
+    else:
+        selected = scan_groups(repo, strict=True)
+    items = []
+    for g in selected:
+        tasks = g.get("tasks") or {}
+        if task_id is not None:
+            task_entries = {task_id: tasks[task_id]} if task_id in tasks else {}
+        else:
+            keys = sorted(tasks.keys())
+            start = (page - 1) * page_size
+            task_entries = {k: tasks[k] for k in keys[start:start + page_size]}
+        commands = g.get("commands") or {}
+        pending_cmds = [c for c in commands.values()
+                        if c.get("status") in ("queued", "claimed", "permit_committed", "dispatched", "reconcile_required")]
+        open_decisions = [d for d in (g.get("decisions") or {}).values() if d.get("status") == "open"]
+        pending_outbox = [o for o in (g.get("outbox") or [])
+                          if not o.get("acked") and o.get("state") != "superseded" and "supersededByEpoch" not in o]
+        items.append({
+            "groupId": g["groupId"], "groupScopeId": g["groupScopeId"], "status": g.get("status", "active"),
+            "repo": g.get("repo"), "project": g.get("project"), "environment": g.get("environment"),
+            "targetRef": g["targetRef"], "leadThreadId": g["leadThreadId"], "leadLink": g.get("leadLink", ""),
+            "activeDispatcherThreadId": g.get("activeDispatcherThreadId"),
+            "dispatcherLink": g.get("dispatcherLink", ""), "retiredDispatchers": g.get("retiredDispatchers") or [],
+            "epoch": g["epoch"], "completedOpsSinceRefresh": g.get("completedOpsSinceRefresh", 0),
+            "refreshThreshold": refresh_threshold(g), "tasks": task_entries, "totalTasks": len(tasks),
+            "pendingCommands": pending_cmds, "openDecisions": open_decisions, "pendingOutbox": pending_outbox,
+            "receipts": _scan_receipts(repo, g["groupId"]), "consensus": g.get("consensus") or [],
+        })
+    if target_ref is not None or group_id is not None or lead_thread is not None:
+        return {"found": bool(items), "group": items[0] if items else None}
+    return {"groups": items, "count": len(items)}
+
+
+def wake(repo, *, group_id, task_id=None, request_id=None, kind="result", command_id=None):
+    """Strictly read-only active-Dispatcher wake resolver (I-2, I-12, I-17)."""
+    g = find_group(repo, group_id=group_id, strict=True)
+    require(g is not None, "unknown project group")
+    dispatcher = g.get("activeDispatcherThreadId")
+    require(dispatcher, "no active dispatcher bound for group")
+    epoch = g["epoch"]
+    if kind == "result":
+        require(task_id and request_id, "result wake requires taskId and request")
+        for item in g.get("outbox") or []:
+            if (item.get("kind") == "dispatcher.refresh" and item.get("epoch") == epoch
+                    and item.get("targetThreadId") == dispatcher and item.get("state") == "pending"):
+                return {
+                    "threadId": dispatcher, "mode": "queue", "freshContext": True,
+                    "clientRequestId": item["deliveryClientRequestId"],
+                    "message": encode(item["frozenPayload"]), "carriedRefresh": True,
+                    "refreshSeq": item["refreshSeq"], "outboxId": item["outboxId"], "epoch": epoch,
+                }
+        payload = {"kind": "worker.result", "groupId": group_id, "taskId": task_id, "request": request_id}
+        return {
+            "threadId": dispatcher, "mode": "queue", "freshContext": False,
+            "clientRequestId": f"wake-result-{group_id}-{digest([task_id, request_id])[:16]}-e{epoch}",
+            "message": encode(payload), "carriedRefresh": False, "epoch": epoch,
+        }
+    if kind == "cleanup":
+        require(command_id, "cleanup wake requires commandId")
+        payload = {"kind": "cleanup.receipt", "groupId": group_id, "commandId": command_id}
+        return {
+            "threadId": dispatcher, "mode": "queue", "freshContext": False,
+            "clientRequestId": f"wake-cleanup-{group_id}-{command_id}-e{epoch}",
+            "message": encode(payload), "carriedRefresh": False, "epoch": epoch,
+        }
+    raise ValueError("unsupported wake kind")

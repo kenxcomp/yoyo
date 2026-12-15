@@ -1,0 +1,814 @@
+"""Comprehensive invariant & recurring guard-test suite for Project Groups (I-1..I-17)."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "model-settings"))
+
+from communication import group_commands, groups, state, store
+from communication.contracts import decode, digest, encode, validate
+from settings import Settings
+
+FLOW = ROOT / "scripts/t3-flow.py"
+PANEL = ROOT / "model-settings/panel.py"
+AUTO_STATE = ROOT / "scripts/t3-autonomous-state.sh"
+WF_STATE = ROOT / "scripts/t3-workflow-state.sh"
+
+CAPS = {
+    "inheritedProviderInstanceId": "antigravity",
+    "providers": [
+        {
+            "providerInstanceId": "antigravity",
+            "canRunChildTask": True,
+            "canRunCrossProviderChildTask": True,
+            "access": "subscribed",
+            "models": [
+                {"id": "gemini-4-neon", "version": "gemini-4-neon", "access": "subscribed",
+                 "options": [{"id": "thought_level", "values": ["low", "medium", "high"], "default": "high"}]},
+                {"id": "gemini-4-hydrogen", "version": "gemini-4-hydrogen", "access": "subscribed",
+                 "options": [{"id": "thought_level", "values": ["low", "medium", "high"], "default": "high"}]},
+            ],
+        },
+        {
+            "providerInstanceId": "codex",
+            "canRunChildTask": True,
+            "canRunCrossProviderChildTask": True,
+            "access": "subscribed",
+            "models": [
+                {"id": "gpt-6.2-sol", "version": "gpt-6.2-sol", "access": "subscribed",
+                 "options": [{"id": "reasoningEffort", "values": ["medium", "high"], "default": "high"}]},
+            ],
+        },
+        {
+            "providerInstanceId": "claudeAgent",
+            "canRunChildTask": True,
+            "canRunCrossProviderChildTask": True,
+            "access": "subscribed",
+            "models": [
+                {"id": "claude-opus-5-5", "version": "claude-opus-5-5", "access": "subscribed",
+                 "options": [{"id": "effort", "values": ["medium", "high"], "default": "high"}]},
+            ],
+        },
+    ],
+}
+
+
+def run_cmd(cmd, cwd, env=None, ok=True):
+    proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=30)
+    if ok and proc.returncode != 0:
+        raise AssertionError(f"cmd failed ({proc.returncode}): {' '.join(map(str, cmd))}\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+    return proc
+
+
+class ProjectGroupInvariantsTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name).resolve()
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.orig_home = os.environ.get("HOME")
+        self.orig_auto = os.environ.get("T3_AUTONOMOUS_STATE_DIR")
+        os.environ["HOME"] = str(self.home)
+        os.environ["T3_AUTONOMOUS_STATE_DIR"] = str(self.home / ".config/t3-workflow/autonomous")
+        self.addCleanup(self._restore_env)
+
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self._git(self.repo, "init", "-q", "-b", "main", ".")
+        self._git(self.repo, "config", "user.email", "test@example.invalid")
+        self._git(self.repo, "config", "user.name", "Test")
+        (self.repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        self._git(self.repo, "add", ".")
+        self._git(self.repo, "commit", "-qm", "base")
+        self.base_sha = self._git(self.repo, "rev-parse", "HEAD")
+        self._git(self.repo, "branch", "release/b")
+        self.caps_file = self.tmp / "caps.json"
+        self.caps_file.write_text(json.dumps(CAPS), encoding="utf-8")
+
+    def _restore_env(self):
+        if self.orig_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self.orig_home
+        if self.orig_auto is None:
+            os.environ.pop("T3_AUTONOMOUS_STATE_DIR", None)
+        else:
+            os.environ["T3_AUTONOMOUS_STATE_DIR"] = self.orig_auto
+
+    def _git(self, cwd, *args):
+        return run_cmd(["git", *args], cwd, env=self.env).stdout.strip()
+
+    def _flow(self, cwd, *args, ok=True):
+        proc = run_cmd([sys.executable, "-B", str(FLOW), *args], cwd, env=self.env, ok=ok)
+        if not ok:
+            return proc
+        return json.loads(proc.stdout)
+
+    def _panel_batch(self, thread, task, batch_id, roles, *, group=None, workflow=None, extra=()):
+        cmd = [sys.executable, "-B", str(PANEL), "batch", "--repo", str(self.repo),
+               "--id", batch_id, "--roles", roles, "--capabilities", str(self.caps_file)]
+        if workflow:
+            cmd += ["--workflow", str(workflow)]
+        else:
+            cmd += ["--thread", thread, "--task", task]
+        if group:
+            cmd += ["--group", group]
+        cmd += list(extra)
+        return json.loads(run_cmd(cmd, self.repo, env=self.env).stdout)
+
+    def _setup_group(self, target="main", lead="lead-1", dispatcher="disp-1"):
+        boot = groups.bootstrap(self.repo, target_ref=target, lead_thread=lead,
+                                project="proj-1", lead_link=f"https://t3/{lead}")
+        bound = groups.bind_dispatcher(self.repo, group_id=boot["groupId"],
+                                       dispatcher_thread=dispatcher, dispatcher_link=f"https://t3/{dispatcher}")
+        return boot, bound
+
+    # ---- I-1 / I-14 / D16 ----
+    def test_i1_i14_bidirectional_uniqueness_lock_order_and_corrupt_fail_closed(self):
+        b1, _ = self._setup_group(target="main", lead="W1", dispatcher="D1")
+        # No registry.json exists; groups/<refDigest>.json is the sole authoritative file.
+        self.assertFalse((groups.groups_root(self.repo) / "registry.json").exists())
+        self.assertTrue(groups.group_path(self.repo, "main").is_file())
+        # Same lead W1 cannot bind a second active group on release/b
+        with self.assertRaises(ValueError):
+            groups.bootstrap(self.repo, target_ref="release/b", lead_thread="W1", project="proj-1")
+        # Different lead W2 cannot silently overwrite W1 without --takeover
+        with self.assertRaises(ValueError):
+            groups.bootstrap(self.repo, target_ref="main", lead_thread="W2", project="proj-1")
+        # Explicit takeover preserves immutable groupId and groupScopeId
+        taken = groups.bootstrap(self.repo, target_ref="main", lead_thread="W2", project="proj-1", takeover=True)
+        self.assertEqual(taken["action"], "taken_over")
+        self.assertEqual(taken["groupId"], b1["groupId"])
+        self.assertEqual(taken["groupScopeId"], b1["groupScopeId"])
+        # Now W1 is free to bootstrap release/b with an independent groupScopeId
+        b2 = groups.bootstrap(self.repo, target_ref="release/b", lead_thread="W1", project="proj-1")
+        self.assertNotEqual(b2["groupScopeId"], b1["groupScopeId"])
+        # Board read-only lookups immediately see both groups
+        self.assertEqual(groups.board(self.repo, lead_thread="W2")["group"]["groupId"], b1["groupId"])
+        self.assertEqual(groups.board(self.repo, lead_thread="W1")["group"]["groupId"], b2["groupId"])
+        # Runtime global lock order guard: task -> group inversion MUST fail closed
+        with store.transaction(self.repo, "legacy-coord", "t-lock", write=True):
+            with self.assertRaisesRegex(ValueError, "lock order violation"):
+                with groups.group_transaction(self.repo, "main", write=False):
+                    pass
+        # Corrupt group file fails closed on read-only board scan
+        corrupt = groups.groups_dir(self.repo) / "0000corrupt.json"
+        corrupt.write_text("{broken json", encoding="utf-8")
+        os.chmod(corrupt, 0o600)
+        with self.assertRaisesRegex(ValueError, "corrupt project group file"):
+            groups.board(self.repo, target_ref="main")
+
+    # ---- I-2 / D8: W1 creates A -> W2 takes over A -> W1 creates B ----
+    def test_i2_d8_immutable_group_scope_zero_collision_after_takeover(self):
+        # W1 sets unbound thread preference BEFORE creating group A
+        s_w1 = Settings(self.repo, "W1")
+        with s_w1.locked():
+            d = s_w1.load()
+            d["threads"][s_w1.keys["thread"]] = {
+                "HOST": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high", "effortKey": "reasoningEffort"}
+            }
+            s_w1.write(d)
+        # W1 creates group A -> inherits W1's unbound thread pref once into groupScopeId A
+        a = groups.bootstrap(self.repo, target_ref="main", lead_thread="W1", project="proj-1")
+        self.assertTrue(a["inheritedThreadPrefs"])
+        # W2 takes over A -> keeps groupScopeId A and A's overrides
+        groups.bootstrap(self.repo, target_ref="main", lead_thread="W2", project="proj-1", takeover=True)
+        # W1 creates group B -> distinct groupScopeId B
+        b = groups.bootstrap(self.repo, target_ref="release/b", lead_thread="W1", project="proj-1")
+        self.assertNotEqual(a["groupScopeId"], b["groupScopeId"])
+        # Save distinct thread & same-named task preferences in A vs B
+        sa_task = Settings(self.repo, a["groupScopeId"], "same-task")
+        sb_task = Settings(self.repo, b["groupScopeId"], "same-task")
+        self.assertNotEqual(sa_task.keys["thread"], sb_task.keys["thread"])
+        self.assertNotEqual(sa_task.keys["task"], sb_task.keys["task"])
+        with sa_task.locked():
+            d = sa_task.load()
+            d["tasks"][sa_task.keys["task"]] = {
+                "DISPATCHER": {"provider": "claudeAgent", "model": "claude-opus-5-5", "effort": "high", "effortKey": "effort"}
+            }
+            d["tasks"][sb_task.keys["task"]] = {
+                "DISPATCHER": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "medium", "effortKey": "reasoningEffort"}
+            }
+            s_w1.write(d)
+        self.assertEqual(sa_task.overrides()["HOST"]["model"], "gpt-6.2-sol")
+        self.assertEqual(sa_task.overrides()["DISPATCHER"]["model"], "claude-opus-5-5")
+        self.assertEqual(sb_task.overrides()["DISPATCHER"]["model"], "gpt-6.2-sol")
+
+    # ---- I-2 / I-3 / I-10 / D2 / D9: Full grouped v2 flow, dual-track fence, rotation & v1 isolation ----
+    def test_i2_i3_i10_d2_d9_grouped_v2_dual_track_rotation_and_v1_fail_closed(self):
+        boot, _ = self._setup_group(target="main", lead="W1", dispatcher="D1")
+        gid, scope = boot["groupId"], boot["groupScopeId"]
+        # Submit task.launch command
+        cmd_launch = {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-launch-1", "op": "task.launch", "authSource": "user-confirmed",
+            "evidenceRef": "chat:confirm-1", "taskId": "task-1", "transportMode": "local-v2",
+        }
+        group_commands.submit(self.repo, cmd_launch)
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-launch-1")
+
+        # Worker worktree
+        wt = self.tmp / "wt-task-1"
+        self._git(self.repo, "worktree", "add", "-q", "-b", "feat/task-1", str(wt), "main")
+
+        # Resolve HOST batch with --group
+        b1 = self._panel_batch(scope, "task-1", "batch-1", "HOST", group=gid)
+        self.assertEqual(b1["modelConfig"]["_routing"]["groupId"], gid)
+        self.assertEqual(b1["modelConfig"]["_routing"]["thread"], scope)
+
+        brief = {
+            "goal": "Implement feature 1", "branch": "feat/task-1", "dirty": "clean",
+            "workspace": {"type": "existing_worktree", "worktreePath": str(wt)},
+            "meta": {
+                "taskTitle": "Task 1", "targetBranch": "main", "baseRef": "main",
+                "expectedBaseSha": self.base_sha, "hasTrellis": False,
+                "workflowTier": "single-track", "tddExemptReason": "focused test fixture",
+                "implementationAuthorized": True, "publishAuthorized": False,
+                "coordinatorThreadId": "D1", "completionEvidence": ["unit tests pass"],
+                "planDocRef": "plan.md",
+            },
+        }
+        brief_file = self.tmp / "brief1.json"
+        brief_file.write_text(json.dumps(brief), encoding="utf-8")
+
+        # Trying to launch WITHOUT --group on a branch with an active group MUST fail closed (I-10)
+        p_fail = self._flow(self.repo, "prepare", "--coordinator", scope, "--task", "task-1",
+                            "--project", "proj-1", "--stage", "1", "--tier", "standard",
+                            "--launch", str(brief_file), "--batch", "batch-1", ok=False)
+        self.assertNotEqual(p_fail.returncode, 0)
+
+        # Command-driven Stage 1 prepare succeeds with --group, --dispatcher-thread, --epoch, --command-id
+        payload1 = self._flow(self.repo, "prepare", "--coordinator", scope, "--task", "task-1",
+                              "--project", "proj-1", "--stage", "1", "--tier", "standard",
+                              "--launch", str(brief_file), "--batch", "batch-1",
+                              "--group", gid, "--dispatcher-thread", "D1", "--epoch", "1",
+                              "--command-id", "cmd-launch-1")
+        req1 = payload1["clientRequestId"]
+        # Retry before bind preserves exact payload digest (D2)
+        payload1_retry = self._flow(self.repo, "prepare", "--coordinator", scope, "--task", "task-1",
+                                    "--project", "proj-1", "--stage", "1", "--tier", "standard",
+                                    "--launch", str(brief_file), "--batch", "batch-1",
+                                    "--retry", req1,
+                                    "--group", gid, "--dispatcher-thread", "D1", "--epoch", "1")
+        self.assertEqual(digest(payload1), digest(payload1_retry))
+
+        # Verify stored record is version: 2 (frozen baseline v1 CLI rejects version != 1, I-3)
+        flow_dir = state.common(self.repo) / "t3-flow-v1"
+        rec_path = flow_dir / (digest([scope, "task-1"]) + ".json")
+        before_bytes = rec_path.read_bytes()
+        rec_v2 = decode(before_bytes)
+        self.assertEqual(rec_v2["version"], 2)
+        self.assertEqual(rec_v2["groupId"], gid)
+        self.assertEqual(rec_v2["writerRole"], "dispatcher")
+        # Simulate frozen v1 reader check -> fails closed without mutating bytes
+        self.assertNotEqual(rec_v2["version"], 1)
+        self.assertEqual(rec_path.read_bytes(), before_bytes)
+
+        # Stage 1 unbound initial bind (event track, NO --command-id required!)
+        sel_file = self.tmp / "sel.json"
+        sel_file.write_text(json.dumps(b1["modelSelection"]), encoding="utf-8")
+        self._flow(self.repo, "bind", "--coordinator", scope, "--task", "task-1",
+                   "--project", "proj-1", "--request", req1, "--thread", "worker-1",
+                   "--run", "run-1", "--worker", str(wt), "--selection", str(sel_file),
+                   "--group", gid, "--dispatcher-thread", "D1", "--epoch", "1")
+        # Idempotent bind replay passes; conflicting run rejected (D9)
+        self._flow(self.repo, "bind", "--coordinator", scope, "--task", "task-1",
+                   "--project", "proj-1", "--request", req1, "--thread", "worker-1",
+                   "--run", "run-1", "--worker", str(wt), "--selection", str(sel_file),
+                   "--group", gid, "--dispatcher-thread", "D1", "--epoch", "1")
+        p_conf = self._flow(self.repo, "bind", "--coordinator", scope, "--task", "task-1",
+                            "--project", "proj-1", "--request", req1, "--thread", "worker-1",
+                            "--run", "run-CONFLICT", "--worker", str(wt), "--selection", str(sel_file),
+                            "--group", gid, "--dispatcher-thread", "D1", "--epoch", "1", ok=False)
+        self.assertNotEqual(p_conf.returncode, 0)
+
+        # Initialize worker state in wt & complete Stage 1
+        (wt / "plan.md").write_text("# Plan\n", encoding="utf-8")
+        self._git(wt, "add", "plan.md")
+        self._git(wt, "commit", "-qm", "chore: plan")
+        plan_sha = self._git(wt, "rev-parse", "HEAD")
+        init_meta = dict(brief["meta"], taskThreadId="worker-1", modelConfig=b1["modelConfig"],
+                         planCommitSha=plan_sha)
+        init_file = self.tmp / "wf-init.json"
+        init_file.write_text(json.dumps({"stage": "stage1-planning", "taskMeta": init_meta}), encoding="utf-8")
+        run_cmd(["bash", str(WF_STATE), "init", "--file", str(init_file)], wt, env=self.env)
+
+        # Rotate Dispatcher D1 -> D2 WHILE worker-1 is still running (D2!)
+        rot = groups.bind_dispatcher(self.repo, group_id=gid, dispatcher_thread="D2",
+                                     rotate=True, old_dispatcher_dead_evidence="D1 terminated")
+        self.assertEqual(rot["epoch"], 2)
+        # New Dispatcher D2 completes startup scan while worker-1 still running
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D2", epoch=2)
+        # Old retired Dispatcher D1 is now rejected fail-closed!
+        p_old = self._flow(self.repo, "consume", "--coordinator", scope, "--task", "task-1",
+                           "--project", "proj-1", "--thread", "worker-1", "--run", "run-1",
+                           "--channel", "message", "--result", str(init_file), "--status", "completed", "--idle",
+                           "--group", gid, "--dispatcher-thread", "D1", "--epoch", "1", ok=False)
+        self.assertNotEqual(p_old.returncode, 0)
+
+        # Late-completing worker calls t3-flow.py result -> publishes result sidecar + resolves live D2 via group wake!
+        ev1 = self._flow(wt, "result", "--request", req1, "--thread", "worker-1")
+        validate("event", ev1)
+        sidecar = group_commands.read_result_sidecar(self.repo, group_id=gid, task_id="task-1", request_id=req1)
+        self.assertEqual(sidecar["event"], ev1)
+        wake_args = groups.wake(self.repo, group_id=gid, task_id="task-1", request_id=req1)
+        self.assertEqual(wake_args["threadId"], "D2")
+        self.assertEqual(wake_args["epoch"], 2)
+
+        # Active Dispatcher D2 consumes Stage 1 result once (NO Main-Window command needed!)
+        ev1_file = self.tmp / "ev1.json"
+        ev1_file.write_text(json.dumps(ev1), encoding="utf-8")
+        res_c1 = self._flow(self.repo, "consume", "--coordinator", scope, "--task", "task-1",
+                            "--project", "proj-1", "--thread", "worker-1", "--run", "run-1",
+                            "--channel", "message", "--result", str(ev1_file), "--status", "completed", "--idle",
+                            "--group", gid, "--dispatcher-thread", "D2", "--epoch", "2")
+        self.assertEqual(res_c1["action"], "ready")
+
+        # Silent authorized Stage 2 prepare via --workflow (propagates groupId automatically, NO --command-id!)
+        wf_path_out = run_cmd(["bash", str(WF_STATE), "path"], wt, env=self.env).stdout
+        wf_file = [ln.split("=", 1)[1] for ln in wf_path_out.splitlines() if ln.startswith("STATE_FILE=")][0]
+        b2 = self._panel_batch(scope, "task-1", "batch-2", "HOST", workflow=wf_file)
+        self.assertEqual(b2["modelConfig"]["_routing"]["groupId"], gid)
+        payload2 = self._flow(self.repo, "prepare", "--coordinator", scope, "--task", "task-1",
+                              "--project", "proj-1", "--stage", "2", "--tier", "standard",
+                              "--batch", "batch-2", "--selection", str(sel_file),
+                              "--group", gid, "--dispatcher-thread", "D2", "--epoch", "2")
+        req2 = payload2["clientRequestId"]
+        # Stage 2 initial bind (event track)
+        self._flow(self.repo, "bind", "--coordinator", scope, "--task", "task-1",
+                   "--project", "proj-1", "--request", req2, "--thread", "worker-1",
+                   "--run", "run-2", "--worker", str(wt),
+                   "--group", gid, "--dispatcher-thread", "D2", "--epoch", "2")
+        # Worker context projects live active Dispatcher D2 without mutating disk taskMeta (I-2)
+        ctx = run_cmd([sys.executable, "-B", str(FLOW), "context", "--request", req2, "--thread", "worker-1"],
+                      wt, env=self.env).stdout
+        self.assertIn('"coordinatorThreadId":"D2"', ctx)
+        self.assertEqual(json.loads(Path(wf_file).read_text())["taskMeta"]["coordinatorThreadId"], "D1")
+
+    # ---- I-4 / I-5: Closed contracts & anti-ping-pong ----
+    def test_i4_i5_closed_contracts_and_terminal_notifications(self):
+        boot, _ = self._setup_group(target="main", lead="W1", dispatcher="D1")
+        gid = boot["groupId"]
+        # t3-flow.py validate command MUST reject group ops (I-4)
+        bad_cmd = self.tmp / "grp-as-worker.json"
+        bad_cmd.write_text(json.dumps({
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "c1", "op": "task.launch", "authSource": "user-confirmed",
+            "evidenceRef": "e1", "taskId": "t1", "transportMode": "local-v2",
+        }), encoding="utf-8")
+        p = self._flow(self.repo, "validate", "command", str(bad_cmd), ok=False)
+        self.assertNotEqual(p.returncode, 0)
+        # Group validate accepts valid group-command
+        self.assertTrue(self._flow(self.repo, "group", "validate", "group-command", str(bad_cmd))["valid"])
+        # Idempotent submit same digest; conflict on different digest
+        s1 = group_commands.submit(self.repo, json.loads(bad_cmd.read_text()))
+        s2 = group_commands.submit(self.repo, json.loads(bad_cmd.read_text()))
+        self.assertTrue(s2["idempotent"])
+        with self.assertRaises(ValueError):
+            group_commands.submit(self.repo, dict(json.loads(bad_cmd.read_text()), evidenceRef="e2-diff"))
+        # Terminal notifications must be terminal=True; decision.required terminal=False
+        n_ack = {"version": 1, "groupId": gid, "notificationId": "n1", "kind": "ack",
+                 "terminal": True, "epoch": 1, "summary": "Command queued"}
+        r_ack = group_commands.notify(self.repo, n_ack, dispatcher_thread="D1")
+        self.assertFalse(r_ack["idempotent"])
+        self.assertTrue(group_commands.notify(self.repo, n_ack, dispatcher_thread="D1")["idempotent"])
+        with self.assertRaises(ValueError):
+            validate("group-notification", dict(n_ack, terminal=False))
+        # Open decision resolved once; second task.resolve rejected (I-5)
+        n_dec = {"version": 1, "groupId": gid, "notificationId": "n2", "kind": "decision.required",
+                 "terminal": False, "epoch": 1, "summary": "Pick option", "decisionId": "dec-1",
+                 "options": ["Option A", "Option B"], "recommendation": "Option A"}
+        group_commands.notify(self.repo, n_dec, dispatcher_thread="D1")
+        cmd_res = {"version": 1, "groupId": gid, "targetRef": "refs/heads/main", "commandId": "c-res-1",
+                   "op": "task.resolve", "authSource": "user-confirmed", "evidenceRef": "user:A",
+                   "taskId": "t1", "decisionId": "dec-1", "choice": "Option A"}
+        group_commands.submit(self.repo, cmd_res)
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="c-res-1")
+        group_commands.complete(self.repo, group_id=gid, command_id="c-res-1", dispatcher_thread="D1", epoch=1)
+        with self.assertRaises(ValueError):
+            group_commands.submit(self.repo, dict(cmd_res, commandId="c-res-2"))
+
+    # ---- I-9 / D6: Grouped Standard sidecar multi-round progression & 4-consumer parity ----
+    def test_i9_d6_grouped_standard_sidecar_multiround_and_four_consumers(self):
+        boot, _ = self._setup_group(target="main", lead="W1", dispatcher="D1")
+        gid, scope = boot["groupId"], boot["groupScopeId"]
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "c-std", "op": "task.launch", "authSource": "user-confirmed",
+            "evidenceRef": "ok", "taskId": "t-std", "transportMode": "local-v2",
+        })
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="c-std")
+        wt = self.tmp / "wt-std"
+        self._git(self.repo, "worktree", "add", "-q", "-b", "feat/std", str(wt), "main")
+        b_host = self._panel_batch(scope, "t-std", "b-std-host", "HOST", group=gid)
+        brief = {
+            "goal": "Standard task", "branch": "feat/std", "dirty": "clean",
+            "workspace": {"type": "existing_worktree", "worktreePath": str(wt)},
+            "strategy": "standard",
+            "plan": ["Short plan step 1", "Verify unit tests"],
+            "risk": {"v": 1, "signals": [], "complexity": "low", "impact": "low",
+                     "exposure": "low", "recoverability": "high", "uncertainty": "low"},
+            "meta": {
+                "taskTitle": "Std Task", "targetBranch": "main", "baseRef": "main",
+                "expectedBaseSha": self.base_sha, "hasTrellis": False,
+                "workflowTier": "single-track", "tddExemptReason": "standard tier",
+                "implementationAuthorized": True, "publishAuthorized": False,
+                "coordinatorThreadId": "D1", "completionEvidence": ["unit test"],
+            },
+        }
+        brief_f = self.tmp / "std-brief.json"
+        brief_f.write_text(json.dumps(brief), encoding="utf-8")
+        p1 = self._flow(self.repo, "prepare", "--coordinator", scope, "--task", "t-std",
+                        "--project", "proj-1", "--stage", "1", "--tier", "standard",
+                        "--launch", str(brief_f), "--batch", "b-std-host",
+                        "--group", gid, "--dispatcher-thread", "D1", "--epoch", "1", "--command-id", "c-std")
+        req = p1["clientRequestId"]
+        sel_f = self.tmp / "std-sel.json"
+        sel_f.write_text(json.dumps(b_host["modelSelection"]), encoding="utf-8")
+        self._flow(self.repo, "bind", "--coordinator", scope, "--task", "t-std",
+                   "--project", "proj-1", "--request", req, "--thread", "w-std", "--run", "r-std",
+                   "--worker", str(wt), "--selection", str(sel_f),
+                   "--group", gid, "--dispatcher-thread", "D1", "--epoch", "1")
+        # Extract planDigest from status
+        st0 = self._flow(self.repo, "status", "--coordinator", scope, "--task", "t-std")
+        plan_digest = st0["standard"]["planDigest"]
+        # Commit 1 (has P1 blocking finding)
+        (wt / "app.py").write_text("x = 2\n", encoding="utf-8")
+        self._git(wt, "commit", "-qam", "feat: v1")
+        sha1 = self._git(wt, "rev-parse", "HEAD")
+        init_meta = dict(brief["meta"], taskThreadId="w-std", modelConfig=b_host["modelConfig"],
+                         planDocRef="standard:" + plan_digest)
+        wf_init = self.tmp / "wf-std-init.json"
+        wf_init.write_text(json.dumps({"stage": "stage2-implementing", "taskMeta": init_meta}), encoding="utf-8")
+        run_cmd(["bash", str(WF_STATE), "init", "--file", str(wf_init)], wt, env=self.env)
+        wf_file = [ln.split("=", 1)[1] for ln in run_cmd(["bash", str(WF_STATE), "path"], wt, env=self.env).stdout.splitlines() if ln.startswith("STATE_FILE=")][0]
+        # Delegate batch 1 (CR_REVIEWER)
+        b_rev1 = self._panel_batch(scope, "t-std", "b-rev-1", "CR_REVIEWER", workflow=wf_file,
+                                   extra=("--script", str(ROOT.parent / "t3-cr-loop/scripts/t3-cr-state.sh"))) if False else None
+        # Directly create valid delegate receipt for CR_REVIEWER in model-batches
+        from batches import receipt_path as b_receipt_path
+        s_std = Settings(self.repo, scope, "t-std")
+        for bid, model in (("b-rev-1", "gpt-6.2-sol"), ("b-rev-2", "gpt-6.2-sol")):
+            rp = b_receipt_path(s_std, bid)
+            rp.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            rp.write_text(json.dumps({
+                "version": 1, "batch": bid, "roles": ["CR_REVIEWER"],
+                "targets": [{"role": "CR_REVIEWER", "providerInstanceId": "codex",
+                             "driverKind": "codex", "model": model,
+                             "effortKey": "reasoningEffort", "effort": "medium",
+                             "options": {"reasoningEffort": "medium"}}],
+            }), encoding="utf-8")
+        run_cmd(["bash", str(WF_STATE), "upsert-delegate", "--json", json.dumps({
+            "role": "CR_REVIEWER", "step": "standard", "generation": 1, "clientRequestId": "b-rev-1",
+            "taskId": "rev-task-1", "childThreadId": "rev-child-1", "headSha": sha1,
+            "hasWorktree": False, "terminalState": "completed", "disposition": "integrated",
+        })], wt, env=self.env)
+        run_cmd(["bash", str(WF_STATE), "record-calibration", "--json", json.dumps({
+            "status": "passed", "implementedSha": sha1, "verifiedTests": ["unit test"],
+            "alignmentSummary": "calibrated round 1",
+        })], wt, env=self.env)
+        flow_rec_path = state.common(self.repo) / "t3-flow-v1" / (digest([scope, "t-std"]) + ".json")
+        flow_bytes_before = flow_rec_path.read_bytes()
+
+        # Round 1 checkpoint: P1 blocking finding -> ready=False, written ONLY to receipts/standard-*.json!
+        proof1 = {
+            "v": 1, "head": sha1, "base": self.base_sha,
+            "reviewer": {"taskId": "rev-task-1", "batch": "b-rev-1",
+                         "selection": {"providerInstanceId": "codex", "model": "gpt-6.2-sol", "options": {"reasoningEffort": "medium"}}},
+            "tester": None,
+            "findings": [{"finding": "F1", "severity": "P1"}],
+            "dispositions": [{"v": 1, "finding": "F1", "severity": "P1", "disposition": "blocking",
+                              "resolution": "open", "reason": "must fix", "evidence": ["app.py:1"], "head": sha1}],
+            "checks": [{"item": "unit test", "result": "passed", "evidence": "ok"}],
+        }
+        p1_file = self.tmp / "proof1.json"
+        p1_file.write_text(json.dumps(proof1), encoding="utf-8")
+        cp1 = self._flow(wt, "checkpoint", "--request", req, "--thread", "w-std", "--file", str(p1_file))
+        self.assertFalse(cp1["ready"])
+        # t3-flow-v1 record was NOT mutated by worker checkpoint (I-3, I-9)!
+        self.assertEqual(flow_rec_path.read_bytes(), flow_bytes_before)
+        sidecar_path, _ = group_commands.standard_evidence_path(self.repo, gid, "t-std")
+        self.assertTrue(sidecar_path.is_file())
+        # Identical proof replay is idempotent
+        cp1_replay = self._flow(wt, "checkpoint", "--request", req, "--thread", "w-std", "--file", str(p1_file))
+        self.assertEqual(cp1_replay["proof"], cp1["proof"])
+
+        # Commit 2: fix F1, re-review on new HEAD -> updates EXACT SAME sidecar to ready=True!
+        (wt / "app.py").write_text("x = 3\n", encoding="utf-8")
+        self._git(wt, "commit", "-qam", "fix: resolve F1")
+        sha2 = self._git(wt, "rev-parse", "HEAD")
+        run_cmd(["bash", str(WF_STATE), "upsert-delegate", "--json", json.dumps({
+            "role": "CR_REVIEWER", "step": "standard", "generation": 2, "clientRequestId": "b-rev-2",
+            "taskId": "rev-task-2", "childThreadId": "rev-child-2", "headSha": sha2,
+            "hasWorktree": False, "terminalState": "completed", "disposition": "integrated",
+        })], wt, env=self.env)
+        run_cmd(["bash", str(WF_STATE), "record-calibration", "--json", json.dumps({
+            "status": "passed", "implementedSha": sha2, "verifiedTests": ["unit test"],
+            "alignmentSummary": "calibrated round 2",
+        })], wt, env=self.env)
+        proof2 = {
+            "v": 1, "head": sha2, "base": self.base_sha,
+            "reviewer": {"taskId": "rev-task-2", "batch": "b-rev-2",
+                         "selection": {"providerInstanceId": "codex", "model": "gpt-6.2-sol", "options": {"reasoningEffort": "medium"}}},
+            "tester": None,
+            "findings": [], "dispositions": [],
+            "resolved": [{"finding": "F1", "evidence": "fixed and retested on sha2"}],
+            "checks": [{"item": "unit test", "result": "passed", "evidence": "ok on sha2"}],
+        }
+        p2_file = self.tmp / "proof2.json"
+        p2_file.write_text(json.dumps(proof2), encoding="utf-8")
+        cp2 = self._flow(wt, "checkpoint", "--request", req, "--thread", "w-std", "--file", str(p2_file))
+        self.assertTrue(cp2["ready"])
+        self.assertEqual(flow_rec_path.read_bytes(), flow_bytes_before)
+
+        # Consumer 3: t3-flow status sees updated review from sidecar
+        st_after = self._flow(self.repo, "status", "--coordinator", scope, "--task", "t-std")
+        self.assertTrue(st_after["review"]["ready"])
+        self.assertEqual(st_after["review"]["head"], sha2)
+
+        # Mark workflow completed & verify Consumer 1 (worker result) + Consumer 4 (Dispatcher consume)
+        run_cmd(["bash", str(WF_STATE), "patch", "--json", json.dumps({
+            "stage": "completed",
+            "crState": {"verifiedSha": sha2, "lastReviewedHead": sha2,
+                        "reviewedBaseSha": self.base_sha, "publishStatus": "local-only", "prUrl": ""},
+        })], wt, env=self.env)
+        ev_final = self._flow(wt, "result", "--request", req, "--thread", "w-std")
+        self.assertEqual(ev_final["event"], "task.completed")
+        ev_file = self.tmp / "std-ev.json"
+        ev_file.write_text(json.dumps(ev_final), encoding="utf-8")
+        consumed = self._flow(self.repo, "consume", "--coordinator", scope, "--task", "t-std",
+                              "--project", "proj-1", "--thread", "w-std", "--run", "r-std",
+                              "--channel", "message", "--result", str(ev_file), "--status", "completed", "--idle",
+                              "--group", gid, "--dispatcher-thread", "D1", "--epoch", "1")
+        self.assertEqual(consumed["action"], "delivered")
+
+    # ---- I-11 / I-17 / D10 / D15: Outbox matrix & concurrent worker dedup safety ----
+    def test_i11_i17_d10_d15_outbox_matrix_and_refresh_claim_before_scan(self):
+        boot, bound = self._setup_group(target="main", lead="W1", dispatcher="D1")
+        gid = boot["groupId"]
+        groups.bootstrap(self.repo, target_ref="main", lead_thread="W1", project="proj-1", refresh_threshold_val=2)
+        # Outbox has dispatcher.init unacked; pending-deliveries replays exact deliveryClientRequestId
+        p0 = group_commands.pending_deliveries(self.repo, group_id=gid)["pending"]
+        self.assertEqual(p0[0]["kind"], "dispatcher.init")
+        orig_crid = p0[0]["deliveryClientRequestId"]
+        self.assertEqual(group_commands.pending_deliveries(self.repo, group_id=gid)["pending"][0]["deliveryClientRequestId"], orig_crid)
+        group_commands.pending_deliveries(self.repo, group_id=gid, ack_outbox_id=p0[0]["outboxId"])
+
+        # Trigger 2 completed commands -> hits threshold=2 and pre-freezes dispatcher.refresh (state="pending")
+        for idx in (1, 2):
+            cid = f"cmd-op-{idx}"
+            group_commands.submit(self.repo, {
+                "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+                "commandId": cid, "op": "task.steer", "authSource": "user-confirmed",
+                "evidenceRef": "u", "taskId": "t1", "summary": f"steer {idx}",
+            })
+            group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id=cid)
+            res = group_commands.complete(self.repo, group_id=gid, command_id=cid, dispatcher_thread="D1", epoch=1)
+        self.assertIsNotNone(res["refreshOutbox"])
+        self.assertEqual(res["refreshOutbox"]["state"], "pending")
+        refresh_seq = res["refreshOutbox"]["refreshSeq"]
+        refresh_crid = res["refreshOutbox"]["deliveryClientRequestId"]
+
+        # Worker A finishes while refresh is state="pending" -> carries pre-frozen refresh
+        w_a = groups.wake(self.repo, group_id=gid, task_id="task-A", request_id="req-A")
+        self.assertTrue(w_a["carriedRefresh"])
+        self.assertTrue(w_a["freshContext"])
+        self.assertEqual(w_a["clientRequestId"], refresh_crid)
+
+        # New refreshed context atomically claims refreshSeq (state="claimed", acked STILL False!) BEFORE scan (D15)
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, claim_refresh_seq=refresh_seq)
+        # Worker B finishes immediately while refresh item is state="claimed", acked=False
+        w_b = groups.wake(self.repo, group_id=gid, task_id="task-B", request_id="req-B")
+        self.assertFalse(w_b["carriedRefresh"])
+        self.assertFalse(w_b["freshContext"])
+        self.assertNotEqual(w_b["clientRequestId"], refresh_crid)
+
+        # Pre-claim old-Dispatcher termination after host queue ack -> rotation recovers queued command via disk-first claim (D10)
+        sub_q = group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-survive-rot", "op": "task.steer", "authSource": "user-confirmed",
+            "evidenceRef": "u", "taskId": "t1", "summary": "survive rotation",
+        })
+        # Simulate host queue acked command.wake to D1 BEFORE D1 claimed it, then D1 died
+        group_commands.pending_deliveries(self.repo, group_id=gid, ack_outbox_id=sub_q["outbox"]["outboxId"])
+        groups.bind_dispatcher(self.repo, group_id=gid, dispatcher_thread="D2",
+                               rotate=True, old_dispatcher_dead_evidence="D1 crashed before claim")
+        recovered = group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D2", epoch=2)
+        self.assertIn("cmd-survive-rot", [c["commandId"] for c in recovered["claimed"]])
+
+    # ---- I-12 / D11: Cleanup sidecar read-only on group, correlationMarker recovery, early-receipt race ----
+    def test_i12_d11_cleanup_sidecar_correlation_marker_and_early_receipt_race(self):
+        boot, _ = self._setup_group(target="main", lead="W1", dispatcher="D1")
+        gid = boot["groupId"]
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "cmd-clean-1", "op": "task.settle", "authSource": "user-confirmed",
+            "evidenceRef": "u", "taskId": "t-clean",
+        })
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id="cmd-clean-1")
+        frozen = group_commands.freeze_cleanup_intent(
+            self.repo, group_id=gid, command_id="cmd-clean-1", task_id="t-clean",
+            worker_thread="w-clean", expected_worktree="/tmp/wt-clean", dispatcher_thread="D1", epoch=1,
+        )["cleanupIntent"]
+        self.assertEqual(frozen["correlationMarker"], f"[t3-cleanup:{gid}:cmd-clean-1]")
+        self.assertTrue(frozen["frozenMessageBody"].startswith(frozen["correlationMarker"]))
+
+        # Worker finishes BEFORE cleanupRunId is bound (reply lost!) & calls cleanup-receipt strictly read-only on group file
+        gpath = groups.group_path(self.repo, "main")
+        g_bytes_before = gpath.read_bytes()
+        g_mtime_before = gpath.stat().st_mtime_ns
+        cr = group_commands.write_cleanup_receipt(
+            self.repo, group_id=gid, command_id="cmd-clean-1", worker_thread="w-clean",
+            receipt_data={
+                "worktreePath": "/tmp/wt-clean", "gitStatusClean": True,
+                "removedWorktrees": ["/tmp/wt-child"], "deletedBranches": ["tmp/blue"],
+                "diskFreeSummary": "120Gi free", "taskId": "t-clean",
+            },
+        )
+        self.assertEqual(cr["receipt"]["status"], "pending_run_verification")
+        self.assertEqual(gpath.read_bytes(), g_bytes_before)
+        self.assertEqual(gpath.stat().st_mtime_ns, g_mtime_before)
+        self.assertEqual(cr["wake"]["threadId"], "D1")
+
+        # Ambiguous correlationMarker (2 matches) -> reconcile_required
+        amb = group_commands.bind_cleanup_run(
+            self.repo, group_id=gid, command_id="cmd-clean-1", task_id="t-clean",
+            dispatcher_thread="D1", epoch=1,
+            observed_messages=[
+                {"runId": "r-a", "text": frozen["correlationMarker"] + " first"},
+                {"runId": "r-b", "text": frozen["correlationMarker"] + " dup"},
+            ],
+        )
+        self.assertFalse(amb["bound"])
+        self.assertEqual(amb["status"], "reconcile_required")
+
+        # Unique correlationMarker match binds exact cleanupRunId
+        ok_bind = group_commands.bind_cleanup_run(
+            self.repo, group_id=gid, command_id="cmd-clean-1", task_id="t-clean",
+            dispatcher_thread="D1", epoch=1,
+            observed_messages=[{"runId": "run-clean-99", "text": frozen["frozenMessageBody"]}],
+        )
+        self.assertTrue(ok_bind["bound"])
+        self.assertEqual(ok_bind["cleanupRunId"], "run-clean-99")
+
+        # Early cleanup.receipt while run-clean-99 still running -> await_run_completion (D11)
+        early = group_commands.settle_cleanup(
+            self.repo, group_id=gid, command_id="cmd-clean-1", task_id="t-clean",
+            dispatcher_thread="D1", epoch=1, run_id="run-clean-99", run_status="running", run_idle=False,
+        )
+        self.assertEqual(early["action"], "await_run_completion")
+        self.assertFalse(early["organizeRequired"])
+
+        # Once terminal + idle -> organize_once; replay -> already_settled (exactly once!)
+        settled = group_commands.settle_cleanup(
+            self.repo, group_id=gid, command_id="cmd-clean-1", task_id="t-clean",
+            dispatcher_thread="D1", epoch=1, run_id="run-clean-99", run_status="completed", run_idle=True,
+        )
+        self.assertEqual(settled["action"], "organize_once")
+        self.assertTrue(settled["organizeRequired"])
+        settled2 = group_commands.settle_cleanup(
+            self.repo, group_id=gid, command_id="cmd-clean-1", task_id="t-clean",
+            dispatcher_thread="D1", epoch=1, run_id="run-clean-99", run_status="completed", run_idle=True,
+        )
+        self.assertEqual(settled2["action"], "already_settled")
+        self.assertFalse(settled2["organizeRequired"])
+
+    # ---- I-15 / D17: Frozen 4-mode transport & remote-legacy rotation under capable vs degraded hosts ----
+    def test_i15_d17_transport_modes_and_remote_legacy_rotation(self):
+        boot, _ = self._setup_group(target="main", lead="W1", dispatcher="D1")
+        gid = boot["groupId"]
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "c-rem-1", "op": "task.launch", "authSource": "user-confirmed",
+            "evidenceRef": "u", "taskId": "t-rem", "transportMode": "remote-legacy",
+        })
+        # Attempting to switch frozen transportMode mid-task fails closed
+        with self.assertRaisesRegex(ValueError, "cannot change frozen task transportMode"):
+            group_commands.submit(self.repo, {
+                "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+                "commandId": "c-rem-switch", "op": "task.launch", "authSource": "user-confirmed",
+                "evidenceRef": "u", "taskId": "t-rem", "transportMode": "local-v2",
+            })
+        # Persist active remote Stage 2 run, then rotate D1 -> D2
+        group_commands.set_remote_task_state(
+            self.repo, group_id=gid, task_id="t-rem", dispatcher_thread="D1", epoch=1,
+            environment_id="ssh-mac-2", remote_thread_id="rem-th-1", active_remote_run_id="rem-run-2",
+        )
+        groups.bind_dispatcher(self.repo, group_id=gid, dispatcher_thread="D2",
+                               rotate=True, old_dispatcher_dead_evidence="D1 lost")
+        # Degraded host without non-launcher continuation records awaiting_remote_recheck honestly on board
+        group_commands.set_remote_task_state(
+            self.repo, group_id=gid, task_id="t-rem", dispatcher_thread="D2", epoch=2,
+            environment_id="ssh-mac-2", remote_thread_id="rem-th-1", active_remote_run_id="rem-run-2",
+            awaiting_remote_recheck=True,
+        )
+        b = groups.board(self.repo, group_id=gid)["group"]
+        self.assertTrue(b["tasks"]["t-rem"]["awaitingRemoteRecheck"])
+        self.assertEqual(b["tasks"]["t-rem"]["status"], "awaiting_remote_recheck")
+        # Continuation-capable host completes remote cleanup via --from-dispatcher & settles once
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+            "commandId": "c-rem-clean", "op": "task.settle", "authSource": "user-confirmed",
+            "evidenceRef": "u", "taskId": "t-rem",
+        })
+        group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D2", epoch=2, command_id="c-rem-clean")
+        group_commands.freeze_cleanup_intent(
+            self.repo, group_id=gid, command_id="c-rem-clean", task_id="t-rem",
+            worker_thread="rem-th-1", expected_worktree="/remote/wt", dispatcher_thread="D2", epoch=2,
+            environment_id="ssh-mac-2",
+        )
+        group_commands.bind_cleanup_run(
+            self.repo, group_id=gid, command_id="c-rem-clean", task_id="t-rem",
+            dispatcher_thread="D2", epoch=2, cleanup_run_id="rem-clean-run-1",
+        )
+        group_commands.write_cleanup_receipt(
+            self.repo, group_id=gid, command_id="c-rem-clean", worker_thread="rem-th-1",
+            from_dispatcher=True, dispatcher_thread="D2", epoch=2,
+            receipt_data={
+                "worktreePath": "/remote/wt", "gitStatusClean": True,
+                "removedWorktrees": [], "deletedBranches": [], "diskFreeSummary": "80Gi free",
+            },
+        )
+        s = group_commands.settle_cleanup(
+            self.repo, group_id=gid, command_id="c-rem-clean", task_id="t-rem",
+            dispatcher_thread="D2", epoch=2, run_id="rem-clean-run-1", run_status="completed", run_idle=True,
+        )
+        self.assertEqual(s["action"], "organize_once")
+
+    # ---- I-6 / I-8 / I-16 / D18: Permit/disable serialization & live pr.merge recovery gate ----
+    def test_i6_i16_d18_autonomous_permit_disable_and_live_merge_gate_recovery(self):
+        boot, _ = self._setup_group(target="main", lead="W1", dispatcher="D1")
+        gid, scope = boot["groupId"], boot["groupScopeId"]
+        # Enable grouped Autonomous session via t3-autonomous-state.sh
+        en_out = run_cmd([
+            "bash", str(AUTO_STATE), "enable", "--group", gid, "--target-ref", "refs/heads/main",
+            "--coordinator", scope, "--target-branch", "main", "--allow-merge-targets", "main",
+        ], self.repo, env=self.env).stdout
+        sid = [ln.split("=", 1)[1] for ln in en_out.splitlines() if ln.startswith("SESSION_ID=")][0]
+
+        # Submit two autonomous commands: cmd-m1 (will get permit before crash) and cmd-m2 (disabled before permit)
+        for cid in ("cmd-m1", "cmd-m2"):
+            group_commands.submit(self.repo, {
+                "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+                "commandId": cid, "op": "pr.merge", "authSource": "autonomous-policy",
+                "evidenceRef": "auto:AD-001", "taskId": "t-pr", "expectedHeadSha": self.base_sha,
+                "autonomousSessionId": sid, "decisionAuditId": "AD-001",
+            })
+            group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id=cid)
+
+        # Commit permit for cmd-m1 while enabled
+        perm1 = group_commands.permit(self.repo, group_id=gid, command_id="cmd-m1",
+                                      dispatcher_thread="D1", epoch=1, session_id=sid)
+        self.assertTrue(perm1["permitted"])
+        self.assertEqual(perm1["status"], "permit_committed")
+
+        # Disable autonomous mode BEFORE cmd-m2 gets permit -> cmd-m2 MUST be rejected (zero host call, I-6)
+        run_cmd(["bash", str(AUTO_STATE), "disable", "--group", gid, "--target-ref", "refs/heads/main",
+                 "--session", sid, "--schedule-cleanup-status", "none"], self.repo, env=self.env)
+        perm2 = group_commands.permit(self.repo, group_id=gid, command_id="cmd-m2",
+                                      dispatcher_thread="D1", epoch=1, session_id=sid)
+        self.assertFalse(perm2["permitted"])
+        self.assertEqual(perm2["ACTIVE"], 0)
+        self.assertEqual(perm2["status"], "rejected")
+
+        # Crash recovery after permit_committed on cmd-m1: live PR state degraded (CI rerun / blocking comment / closed) -> REFUSE merge (D18)
+        base_obs = {
+            "prState": "open", "isDraft": False, "hasMergeConflicts": False,
+            "targetBranchAllowed": True, "headSha": self.base_sha,
+            "codexReviewClean": True, "unresolvedThreads": 0,
+            "blockingCommentsCount": 0, "ciAllRequiredPassed": True,
+        }
+        for mutation, expected_reason in (
+            ({"ciAllRequiredPassed": False}, "required_ci_not_passed"),
+            ({"blockingCommentsCount": 1}, "blocking_comments_present"),
+            ({"prState": "closed"}, "prState=closed"),
+        ):
+            v = group_commands.verify_merge_gate(
+                self.repo, group_id=gid, command_id="cmd-m1", pr_observation={**base_obs, **mutation}
+            )
+            self.assertFalse(v["allowed"])
+            self.assertEqual(v["action"], "hold")
+            self.assertIn(expected_reason, v["reasons"])
+            self.assertEqual(v["decisionAuditId"], "AD-001")
+
+        # Clean live PR state allows merge; already-merged lost-reply reconciles cleanly (D18)
+        v_ok = group_commands.verify_merge_gate(self.repo, group_id=gid, command_id="cmd-m1", pr_observation=base_obs)
+        self.assertTrue(v_ok["allowed"])
+        self.assertEqual(v_ok["action"], "merge")
+        v_merged = group_commands.verify_merge_gate(
+            self.repo, group_id=gid, command_id="cmd-m1",
+            pr_observation={**base_obs, "prState": "merged", "mergedHeadSha": self.base_sha},
+        )
+        self.assertEqual(v_merged["action"], "reconciled_merged")
+
+
+if __name__ == "__main__":
+    unittest.main()

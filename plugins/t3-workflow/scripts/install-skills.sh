@@ -17,7 +17,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 PLUGIN_ROOT=$(cd "$HERE/.." && pwd -P)
 SKILLS_SRC="$PLUGIN_ROOT/skills"
-SKILLS="t3-branch-coordinator t3-tdd-adversarial t3-task-cleanup t3-autonomous-mode t3-handoff t3-model-settings t3-retry t3-insights"
+SKILLS="t3-branch-coordinator t3-branch-dispatcher t3-tdd-adversarial t3-task-cleanup t3-autonomous-mode t3-handoff t3-model-settings t3-retry t3-insights"
 
 die() { printf 'install-skills: %s\n' "$*" >&2; exit 2; }
 
@@ -76,16 +76,16 @@ done
 
 if [ "$MODE" != uninstall ]; then
   for f in scripts/{t3-flow.py,t3-contribution.py,t3-insights.py,t3-policy.py,t3-quality.py,t3-recommend.py,t3-retry.py,t3-test-gate.py,t3-test-scope.py,t3-workflow-state.sh} scripts/{t3-autonomous-state,t3-handoff,t3-handoff-thread,t3-delegate-dispatch}.sh \
-           model-settings/{panel,settings,batches,bridge,profiles}.py \
+           model-settings/{panel,settings,batches,bridge,profiles,downgrade}.py \
            model-settings/web/{index.html,app.js,elements.js,i18n.js,style.css,profile-copy.js,profiles.js,profiles.css} \
            retry/{__init__,snapshots,store,panel}.py \
            retry/web/{index.html,style.css,app.js} \
            recommendations/{__init__,cache,evidence,panel}.py \
            policy/{__init__,preferences,routing,dispatch,standard,test_gate,test_scope,tdd}.py \
-           communication/{__init__,contracts,delivery,state,cards,store,evidence}.py \
+           communication/{__init__,contracts,delivery,state,cards,store,evidence,group_store,groups,group_receipts,group_commands,group_cli}.py \
            observability/{__init__,__main__,report,store,insights,quality,quality_report,comparisons,retention,contribution,contribution_report,review_evidence,review_stats}.py \
-           references/{communication,test-scope,stage2,stage3,delivery,incident,insights,contributions,observability,model-calibration,policy,standard}.md \
-           references/recommend-example.json references/{command,event,risk,strategy,quality-event,disposition,test-policy}.schema.json; do
+           references/{communication,legacy-coordinator,test-scope,stage2,stage3,delivery,incident,insights,contributions,observability,model-calibration,policy,standard}.md \
+           references/recommend-example.json references/{command,event,risk,strategy,quality-event,disposition,test-policy,group-command,group-notification,group-cleanup-receipt}.schema.json; do
     [ -r "$PLUGIN_ROOT/$f" ] || die "missing workflow resource: $f"
   done
 fi

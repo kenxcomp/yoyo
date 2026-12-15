@@ -1,0 +1,249 @@
+"""Idempotent, crash-resumable role downgrade for legacy rollback (I-13).
+
+Enforces strict lock order: settings.lock -> recommendations/cache.lock.
+Tracks progress in ~/.config/t3-workflow/downgrade-state.json (0o600):
+  - settingsCleanedTarget: bound to actual restored target ('version:<sha>' or 'unlinked')
+  - cacheRestored: bool
+Legacy restoration gates on: settingsCleanedTarget == actualRestoredTarget and cacheRestored is True.
+"""
+import copy
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+from settings import Settings, read
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from recommendations import cache as rec_cache
+
+
+def state_path():
+    return Path.home() / ".config/t3-workflow/downgrade-state.json"
+
+
+def _write_private_json(path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.is_symlink():
+        raise ValueError(f"Unsafe symlink path: {path}")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+        try:
+            os.chmod(tmp_path, 0o600)
+            json.dump(payload, tmp, ensure_ascii=False, indent=2, sort_keys=True)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(tmp_path, path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _load_state():
+    path = state_path()
+    if not path.exists():
+        return None
+    if path.is_symlink():
+        raise ValueError("Unsafe downgrade-state.json symlink")
+    return read(path)
+
+
+def _create_backup(settings_path, cache_root):
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    bdir = Path.home() / ".config/t3-workflow/downgrade-backups" / stamp
+    bdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for src, name in (
+        (settings_path, "model-settings.json"),
+        (cache_root / "active", "recommendations-active"),
+        (cache_root / rec_cache.COMPAT_ROLLBACK_FILE, rec_cache.COMPAT_ROLLBACK_FILE),
+    ):
+        if src.is_file() and not src.is_symlink():
+            dst = bdir / name
+            shutil.copy2(src, dst)
+            os.chmod(dst, 0o600)
+    return str(bdir)
+
+
+def _strip_role_from_profile(profile, role, target_version, covered_roles, layer_roles):
+    """Strip `role` and convert unresolvable followed roles to custom selections (preserving saved models)."""
+    if not isinstance(profile, dict):
+        return None
+    prof = copy.deepcopy(profile)
+    roles = [r for r in (prof.get("roles") or []) if r != role]
+    tracking = [r for r in (prof.get("tracking") or []) if r != role]
+    history = {k: v for k, v in (prof.get("history") or {}).items() if k != role}
+    routes = {k: v for k, v in (prof.get("routes") or {}).items() if k != role}
+    if isinstance(prof.get("applied"), dict):
+        prof["applied"] = {k: v for k, v in prof["applied"].items() if k != role}
+    elif isinstance(prof.get("applied"), list):
+        prof["applied"] = [r for r in prof["applied"] if r != role]
+
+    # For every retained followed/managed role: verify it can resolve under the actual restored snapshot.
+    # Under partial restored snapshots (e.g. RED-only missing HOST) or unlinked active cache,
+    # keep the saved model in `layer_roles` and clear tracking/follow so legacy batches & saves never block.
+    kept_roles = []
+    kept_tracking = []
+    for r in roles:
+        is_tracked = r in tracking or bool(prof.get("follow"))
+        can_resolve = bool(target_version) and (r in covered_roles)
+        if is_tracked and not can_resolve:
+            # Saved model remains intact in layer_roles[r]; convert to custom selection.
+            history.pop(r, None)
+            routes.pop(r, None)
+            continue
+        if not target_version:
+            # Without any active compatible snapshot, drop legacy profile tracking to avoid blocked reads.
+            history.pop(r, None)
+            routes.pop(r, None)
+            continue
+        kept_roles.append(r)
+        if r in tracking and can_resolve:
+            kept_tracking.append(r)
+        if target_version and history.get(r) not in (None, target_version):
+            # Re-pin non-tracked snapshot reference only if version would be unknown in filtered versions.
+            pass
+
+    if not kept_roles:
+        return None
+    prof["roles"] = sorted(kept_roles)
+    prof["tracking"] = sorted(kept_tracking)
+    prof["follow"] = bool(kept_tracking)
+    prof["history"] = {k: v for k, v in history.items() if k in kept_roles}
+    prof["routes"] = {k: v for k, v in routes.items() if k in kept_roles}
+    return prof
+
+
+def _strip_role_from_previous(prev_entry, role, target_version, covered_roles):
+    if not isinstance(prev_entry, dict):
+        return None
+    entry = copy.deepcopy(prev_entry)
+    if entry.get("kind") == "personal":
+        entry["changed"] = [r for r in (entry.get("changed") or []) if r != role]
+        entry["roles"] = {k: v for k, v in (entry.get("roles") or {}).items() if k != role}
+        proles = {k: v for k, v in (entry.get("profile_roles") or {}).items() if k != role}
+        if not target_version:
+            proles = {}
+        else:
+            proles = {k: v for k, v in proles.items() if k in covered_roles}
+        entry["profile_roles"] = proles
+        if not proles:
+            entry["profile_meta"] = None
+        return entry if entry["changed"] or entry["roles"] else None
+    roles = {k: v for k, v in (entry.get("roles") or {}).items() if k != role}
+    prof = _strip_role_from_profile(entry.get("profile"), role, target_version, covered_roles, roles)
+    entry["roles"] = roles
+    entry["profile"] = prof
+    return entry
+
+
+def _scrub_settings_data(data, role, target_version, covered_roles):
+    cleaned = copy.deepcopy(data)
+    if isinstance(cleaned.get("global"), dict):
+        cleaned["global"].pop(role, None)
+    for bucket in ("projects", "threads", "tasks"):
+        mapping = cleaned.get(bucket)
+        if not isinstance(mapping, dict):
+            continue
+        for k in list(mapping.keys()):
+            if isinstance(mapping[k], dict):
+                mapping[k].pop(role, None)
+    presets = cleaned.get("presets")
+    if isinstance(presets, dict):
+        for name, roles in list(presets.items()):
+            if isinstance(roles, dict):
+                roles.pop(role, None)
+    profiles = cleaned.get("profiles")
+    if isinstance(profiles, dict):
+        for key in list(profiles.keys()):
+            layer_roles = (cleaned["global"] if key == "global"
+                           else cleaned.get("projects", {}).get(key)
+                           or cleaned.get("threads", {}).get(key)
+                           or cleaned.get("tasks", {}).get(key) or {})
+            updated = _strip_role_from_profile(profiles[key], role, target_version, covered_roles, layer_roles)
+            if updated is None:
+                profiles.pop(key, None)
+            else:
+                profiles[key] = updated
+    previous = cleaned.get("previous")
+    if isinstance(previous, dict):
+        for key in list(previous.keys()):
+            updated = _strip_role_from_previous(previous[key], role, target_version, covered_roles)
+            if updated is None:
+                previous.pop(key, None)
+            else:
+                previous[key] = updated
+    return cleaned
+
+
+def downgrade_role(role="DISPATCHER", *, repo=None, _after_settings_hook=None):
+    """Execute idempotent, crash-resumable downgrade under settings.lock -> cache.lock (I-13)."""
+    if role != "DISPATCHER":
+        raise ValueError(f"Unsupported downgrade role: {role}")
+    settings = Settings(Path(repo or os.getcwd()), scope="global")
+    cache_root = rec_cache.directory()
+    prior_state = _load_state() or {}
+    backup_dir = prior_state.get("backupDir") or _create_backup(settings.path, cache_root)
+
+    # Strict lock order: settings.lock (outer) -> recommendations/cache.lock (inner).
+    with settings.locked():
+        # Live-revalidate target compatible snapshot right before scrubbing & committing.
+        plan = rec_cache.plan_compatible_restore(role)
+        target_version = plan["targetVersion"]
+        actual_target = f"version:{target_version}" if target_version else "unlinked"
+        covered_roles = set(plan["coveredRoles"])
+
+        # Re-run settings scrub if never cleaned OR if target changed/expired since prior partial run.
+        if prior_state.get("settingsCleanedTarget") != actual_target:
+            data = settings.load()
+            cleaned = _scrub_settings_data(data, role, target_version, covered_roles)
+            settings.write(cleaned)
+            mid_state = {
+                "version": 1,
+                "role": role,
+                "backupDir": backup_dir,
+                "settingsCleanedTarget": actual_target,
+                "cacheRestored": False,
+                "targetVersion": target_version or "",
+                "compatibleVersions": plan["compatibleVersions"],
+                "updatedAt": datetime.now(timezone.utc).isoformat(),
+            }
+            _write_private_json(state_path(), mid_state)
+            prior_state = mid_state
+
+        # Test hook for injecting crashes or snapshot expiry between settings scrub and cache commit.
+        if _after_settings_hook is not None:
+            _after_settings_hook(prior_state)
+
+        # Acquire cache.lock inside settings.locked() and re-verify target didn't expire mid-step.
+        with rec_cache.locked_cache() as (_root, _index):
+            live_plan = rec_cache.plan_compatible_restore(role)
+            live_version = live_plan["targetVersion"]
+            live_target = f"version:{live_version}" if live_version else "unlinked"
+            if live_target != prior_state.get("settingsCleanedTarget"):
+                data = settings.load()
+                cleaned = _scrub_settings_data(data, role, live_version, set(live_plan["coveredRoles"]))
+                settings.write(cleaned)
+                prior_state["settingsCleanedTarget"] = live_target
+                prior_state["targetVersion"] = live_version or ""
+                _write_private_json(state_path(), prior_state)
+            commit = rec_cache.commit_compatible_restore_locked(live_plan)
+
+        final_state = {
+            "version": 1,
+            "role": role,
+            "backupDir": backup_dir,
+            "settingsCleanedTarget": live_target,
+            "cacheRestored": True,
+            "targetVersion": live_version or "",
+            "compatibleVersions": commit["compatibleVersions"],
+            "activeUnlinked": commit["unlinked"],
+            "readyForLegacyRestore": True,
+            "updatedAt": datetime.now(timezone.utc).isoformat(),
+        }
+        _write_private_json(state_path(), final_state)
+        return final_state

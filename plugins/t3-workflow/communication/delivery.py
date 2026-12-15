@@ -53,7 +53,7 @@ def check_plan(record):
     return head
 
 
-def start(repo, coordinator, task, launch, tier, record):
+def start(repo, coordinator, task, launch, tier, record, *, group=None):
     meta = launch["meta"]
     state.identity(repo, meta, task, coordinator)
     require(all(isinstance(meta[k], str) and meta[k].strip()
@@ -83,10 +83,13 @@ def start(repo, coordinator, task, launch, tier, record):
         require(type(meta[key]) is bool, "expected boolean " + key)
     direct = meta["workflowTier"] == "small-direct"
     require(not direct or meta["implementationAuthorized"], "direct requires authorization")
-    record.update(version=1, task=task, coordinator=coordinator, branch=launch["branch"],
+    record.update(version=2 if group is not None else 1, task=task, coordinator=coordinator, branch=launch["branch"],
                   scope=state.scope_hash(meta), authorized=meta["implementationAuthorized"],
                   base=meta["expectedBaseSha"], expectedRoot=expected_root(repo, launch["workspace"]),
                   keepContext=True, direct=direct, workflowTier=meta["workflowTier"], tier=tier, history=[], project=state.project_key(repo))
+    if group is not None:
+        record.update(groupId=group["groupId"], groupScopeId=group["groupScopeId"],
+                      targetRef=group["targetRef"], writerRole="dispatcher")
     return meta["expectedBaseSha"]
 
 
@@ -106,7 +109,7 @@ def selection_hash(actual):
 
 def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
             config, selection, observed=None, tier=None,
-            launch=None, retry=None, approve=False, resolution=None, fresh_context=False):
+            launch=None, retry=None, approve=False, resolution=None, fresh_context=False, group=None):
     require(not fresh_context or (stage in (2, 3) and resolution is None and not approve),
             "fresh context requires a stage handoff")
     require(all(host) and batch, "missing environment, project or batch")
@@ -142,7 +145,7 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
                     previous["channel"] == channel, "not an outstanding transport retry")
             cmd = previous
             if cmd["op"] == "task.start":
-                require(launch and start(repo, coordinator, task, launch, record["tier"], {}) == cmd["head"],
+                require(launch and start(repo, coordinator, task, launch, record["tier"], {}, group=group) == cmd["head"],
                         "launch baseline changed")
             elif cmd["op"] == "stage.resume":
                 state.check_transition(record, stage)
@@ -177,7 +180,7 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
                 del record[key]
     else:
         require(stage == 1 and launch and not approve and not retry and not resolving, "missing initial task")
-        head = start(repo, coordinator, task, launch, tier, record)
+        head = start(repo, coordinator, task, launch, tier, record, group=group)
         record["host"] = host
         record["routing"] = digest(config["_routing"])
     if not retry:

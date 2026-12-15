@@ -44,14 +44,147 @@ fetch_threads_json() {
   rm -f "$_err_file"
 }
 
-# Filter active top-level coordinator threads from t3 thread list JSON.
+# Resolve local git repo root (if any) from --project, T3_HANDOFF_REPO, or thread list metadata.
+resolve_handoff_repo_root() {
+  _proj="$1"
+  _json_file="${2:-}"
+  if [ -n "$_proj" ] && [ -d "$_proj" ]; then
+    if git -C "$_proj" rev-parse --git-common-dir >/dev/null 2>&1; then
+      (cd "$_proj" && pwd -P)
+      return 0
+    fi
+  fi
+  if [ -n "${T3_HANDOFF_REPO:-}" ] && [ -d "$T3_HANDOFF_REPO" ]; then
+    if git -C "$T3_HANDOFF_REPO" rev-parse --git-common-dir >/dev/null 2>&1; then
+      (cd "$T3_HANDOFF_REPO" && pwd -P)
+      return 0
+    fi
+  fi
+  if [ -n "$_json_file" ] && [ -f "$_json_file" ]; then
+    _from_json=$(perl -MJSON::PP -e '
+      use strict; use warnings;
+      open my $fh, "<:raw", $ARGV[0] or exit 0;
+      local $/; my $raw = <$fh>; close $fh;
+      my $arr = eval { JSON::PP->new->utf8->decode($raw) };
+      exit 0 if $@ || ref($arr) ne "ARRAY";
+      for my $t (@$arr) {
+        next unless ref($t) eq "HASH";
+        for my $k (qw(projectPath workspacePath cwd worktreePath repoPath)) {
+          my $p = $t->{$k};
+          if (defined $p && !ref($p) && length($p) && -d $p) {
+            print "$p\n";
+            exit 0;
+          }
+        }
+      }
+    ' -- "$_json_file" 2>/dev/null || true)
+    if [ -n "$_from_json" ] && git -C "$_from_json" rev-parse --git-common-dir >/dev/null 2>&1; then
+      (cd "$_from_json" && pwd -P)
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# Read-only projection of single-authoritative groups/*.json via t3-flow.py group board (I-14).
+# Fails closed (exit 2) if any group file is corrupt or unreadable.
+load_group_projection_json() {
+  _repo_root="$1"
+  _out_json="$2"
+  _common=$(git -C "$_repo_root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+  if [ -z "$_common" ]; then
+    _common=$(git -C "$_repo_root" rev-parse --git-common-dir 2>/dev/null || true)
+    case "$_common" in /*) ;; *) [ -n "$_common" ] && _common="$_repo_root/$_common" ;; esac
+  fi
+  if [ -z "$_common" ] || [ ! -d "$_common/t3-project-groups-v1/groups" ]; then
+    printf '{"groups":[],"count":0,"excludedWorkers":[]}\n' > "$_out_json"
+    return 0
+  fi
+  _err_f=$(mktemp "${TMPDIR:-/tmp}/t3-handoff-grp-err.XXXXXX") || die "cannot create temp file"
+  if ! (cd "$_repo_root" && python3 -B "$PLUGIN_ROOT/scripts/t3-flow.py" group board --json) > "$_out_json" 2>"$_err_f"; then
+    _emsg=$(cat "$_err_f" 2>/dev/null | tr '\r\n' ' ')
+    rm -f "$_err_f"
+    die "corrupt or unreadable project group state in $_common/t3-project-groups-v1/groups (failing closed, refusing auto-dispatch/legacy fallback): $_emsg"
+  fi
+  rm -f "$_err_f"
+}
+
+# Validate an explicit --thread-id against group projection (cannot bypass Dispatcher/worker exclusions, I-14).
+verify_explicit_thread_target() {
+  _proj="$1"
+  _tid="$2"
+  _threads_json="${3:-}"
+  _repo_root=$(resolve_handoff_repo_root "$_proj" "$_threads_json" 2>/dev/null || true)
+  [ -n "$_repo_root" ] || return 0
+  _grp_json=$(mktemp "${TMPDIR:-/tmp}/t3-handoff-grp-exp.XXXXXX") || die "cannot create temp file"
+  load_group_projection_json "$_repo_root" "$_grp_json"
+  _common=$(git -C "$_repo_root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || git -C "$_repo_root" rev-parse --git-common-dir 2>/dev/null || true)
+  case "$_common" in /*) ;; *) [ -n "$_common" ] && _common="$_repo_root/$_common" ;; esac
+  perl -MJSON::PP -e '
+    use strict; use warnings;
+    my ($gf, $tid, $common) = @ARGV;
+    open my $fh, "<:raw", $gf or die "read $gf: $!\n";
+    local $/; my $raw = <$fh>; close $fh;
+    my $doc = JSON::PP->new->utf8->decode($raw);
+    for my $g (@{$doc->{groups} || []}) {
+      my $gid = $g->{groupId} // "";
+      my $lead = $g->{leadThreadId} // "";
+      if (($g->{activeDispatcherThreadId} // "") eq $tid) {
+        die "refusing --thread-id $tid: thread is active Dispatcher for group $gid (use main window lead $lead)\n";
+      }
+      for my $rd (@{$g->{retiredDispatchers} || []}) {
+        if ($rd eq $tid) {
+          die "refusing --thread-id $tid: thread is retired Dispatcher for group $gid (use main window lead $lead)\n";
+        }
+      }
+      for my $t (values %{$g->{tasks} || {}}) {
+        next unless ref($t) eq "HASH";
+        for my $wk ($t->{workerThreadId}, $t->{remoteThreadId}, ($t->{cleanupIntent} && ref($t->{cleanupIntent}) eq "HASH" ? $t->{cleanupIntent}{workerThreadId} : undef)) {
+          if (defined $wk && $wk eq $tid) {
+            die "refusing --thread-id $tid: thread is registered worker for group $gid (use main window lead $lead)\n";
+          }
+        }
+      }
+    }
+    if (length($common) && -d "$common/t3-flow-v1") {
+      for my $ff (glob("$common/t3-flow-v1/*.json")) {
+        next if -l $ff || !-f $ff;
+        open my $ffh, "<:raw", $ff or next;
+        local $/; my $fraw = <$ffh>; close $ffh;
+        my $fd = eval { JSON::PP->new->utf8->decode($fraw) };
+        next unless ref($fd) eq "HASH" && ($fd->{version} // 0) == 2;
+        if (($fd->{thread} // "") eq $tid) {
+          die "refusing --thread-id $tid: thread is bound grouped worker in t3-flow-v1\n";
+        }
+      }
+    }
+  ' -- "$_grp_json" "$_tid" "$_common" || {
+    _rc=$?
+    rm -f "$_grp_json"
+    exit 2
+  }
+  rm -f "$_grp_json"
+}
+
+# Filter active top-level coordinator threads from t3 thread list JSON + single-authoritative groups/*.json (I-14).
 # Outputs key=value summary + CANDIDATE| lines.
 analyze_coordinators() {
   _json_file="$1"
   _target_branch="$2"
+  _proj_arg="${3:-${PROJECT_ARG:-}}"
+  _repo_root=$(resolve_handoff_repo_root "$_proj_arg" "$_json_file" 2>/dev/null || true)
+  _grp_json=$(mktemp "${TMPDIR:-/tmp}/t3-handoff-grp.XXXXXX") || die "cannot create temp file"
+  _common=""
+  if [ -n "$_repo_root" ]; then
+    load_group_projection_json "$_repo_root" "$_grp_json"
+    _common=$(git -C "$_repo_root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || git -C "$_repo_root" rev-parse --git-common-dir 2>/dev/null || true)
+    case "$_common" in /*) ;; *) [ -n "$_common" ] && _common="$_repo_root/$_common" ;; esac
+  else
+    printf '{"groups":[],"count":0}\n' > "$_grp_json"
+  fi
   perl -MJSON::PP -MEncode -e '
     use strict; use warnings;
-    my ($jf, $tb_raw) = @ARGV;
+    my ($jf, $tb_raw, $gf, $common) = @ARGV;
     my $tb = Encode::decode("UTF-8", $tb_raw // "");
     open my $fh, "<:raw", $jf or die "cannot read $jf: $!\n";
     local $/; my $raw = <$fh>;
@@ -59,12 +192,53 @@ analyze_coordinators() {
     my $arr = eval { JSON::PP->new->utf8->decode($raw) };
     die "invalid JSON from t3 thread list: $@\n" if $@ || ref($arr) ne "ARRAY";
 
-    my @active_coords;
+    open my $gfh, "<:raw", $gf or die "cannot read $gf: $!\n";
+    local $/; my $graw = <$gfh>;
+    close $gfh;
+    my $gdoc = eval { JSON::PP->new->utf8->decode($graw) };
+    die "invalid group projection JSON: $@\n" if $@ || ref($gdoc) ne "HASH";
+
+    my (%excluded, %group_by_ref, %lead_group);
+    for my $g (@{$gdoc->{groups} || []}) {
+      next unless ref($g) eq "HASH";
+      my $disp = $g->{activeDispatcherThreadId} // "";
+      $excluded{$disp} = 1 if length($disp);
+      for my $rd (@{$g->{retiredDispatchers} || []}) {
+        $excluded{$rd} = 1 if defined $rd && length($rd);
+      }
+      for my $t (values %{$g->{tasks} || {}}) {
+        next unless ref($t) eq "HASH";
+        for my $wk ($t->{workerThreadId}, $t->{remoteThreadId}, ($t->{cleanupIntent} && ref($t->{cleanupIntent}) eq "HASH" ? $t->{cleanupIntent}{workerThreadId} : undef)) {
+          $excluded{$wk} = 1 if defined $wk && length($wk);
+        }
+      }
+      if (($g->{status} // "active") eq "active") {
+        my $tref = $g->{targetRef} // "";
+        my $lead = $g->{leadThreadId} // "";
+        $group_by_ref{$tref} = $g if length($tref);
+        $lead_group{$lead} = $g if length($lead);
+      }
+    }
+    if (length($common) && -d "$common/t3-flow-v1") {
+      for my $ff (glob("$common/t3-flow-v1/*.json")) {
+        next if -l $ff || !-f $ff;
+        open my $ffh, "<:raw", $ff or next;
+        local $/; my $fraw = <$ffh>; close $ffh;
+        my $fd = eval { JSON::PP->new->utf8->decode($fraw) };
+        next unless ref($fd) eq "HASH" && ($fd->{version} // 0) == 2;
+        my $wt = $fd->{thread} // "";
+        $excluded{$wt} = 1 if length($wt);
+      }
+    }
+
+    my (%by_tid, @active_coords);
     for my $t (@$arr) {
       next unless ref($t) eq "HASH";
-      next if $t->{settled};
       my $tid = $t->{threadId} // "";
       next unless length $tid;
+      $by_tid{$tid} = $t;
+      next if $t->{settled};
+      next if $excluded{$tid};
       # Skip launched task cards (mcp:launch:*) and subagent threads
       next if $tid =~ /\Amcp:launch:/;
       next if defined($t->{relationshipToParent}) && $t->{relationshipToParent} ne "" && $t->{relationshipToParent} ne "fork";
@@ -72,7 +246,26 @@ analyze_coordinators() {
     }
 
     my @matches;
+    my $norm_ref = "";
     if (length $tb) {
+      $norm_ref = ($tb =~ m{\Arefs/}) ? $tb : "refs/heads/$tb";
+    }
+    if (length($norm_ref) && exists $group_by_ref{$norm_ref}) {
+      my $g = $group_by_ref{$norm_ref};
+      my $lead = $g->{leadThreadId} // "";
+      if (length($lead) && !$excluded{$lead}) {
+        if (exists $by_tid{$lead}) {
+          push @matches, $by_tid{$lead} unless $by_tid{$lead}{settled};
+        } else {
+          push @matches, {
+            threadId => $lead,
+            title    => "[Group " . ($g->{groupId} // "") . "] " . $norm_ref,
+            link     => ($g->{leadLink} // ""),
+            status   => "idle",
+          };
+        }
+      }
+    } elsif (length $tb) {
       my $tb_lc = lc($tb);
       (my $tail = $tb_lc) =~ s{\A.*/}{};
       # Only use suffix token when it is specific enough (e.g. version like 1.6.0 or >= 4 chars and not generic main/master/dev)
@@ -114,7 +307,11 @@ analyze_coordinators() {
         $t->{link} // "",
       ));
     }
-  ' -- "$_json_file" "$_target_branch" || die "failed to parse t3 thread list output"
+  ' -- "$_json_file" "$_target_branch" "$_grp_json" "$_common" || {
+    rm -f "$_grp_json"
+    die "failed to parse t3 thread list or group projection output"
+  }
+  rm -f "$_grp_json"
 }
 
 # Build standardized handoff Markdown payload into a file.

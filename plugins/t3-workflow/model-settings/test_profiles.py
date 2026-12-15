@@ -308,3 +308,115 @@ class ProfileTests(NativeFixture):
         self.a.pop("version")
         self.update()
         self.assertEqual(self.dispatch("frozen"), first)
+
+    def test_downgrade_role_dispatcher_crash_expiry_and_partial_snapshot(self):
+        """I-13 / D12: resumable downgrade after crash + snapshot expiry, and partial 14-role snapshot."""
+        import downgrade
+        from recommendations import cache as rec_cache
+
+        # Activate a partial 14-role compatible snapshot (RED only, missing HOST/BLUE), then a 15-role snapshot with DISPATCHER + HOST + RED.
+        today_str = rec_cache.today().isoformat()
+        ver_a = self.a.get("version") or self.a["id"]
+        def _case(role):
+            return {
+                "role": role, "problem": "routine", "criteria": "accuracy", "harness": "bench",
+                "runs": 10, "minAccepted": 8,
+                "candidates": [{
+                    "provider": "demo", "model": self.a["id"], "version": ver_a, "family": "famA",
+                    "effortKey": "reasoningEffort",
+                    "sources": [
+                        {"kind": "official", "url": "https://example.com/model", "date": today_str},
+                        {"kind": "price", "url": "https://example.com/price", "date": today_str},
+                        {"kind": "benchmark", "url": "https://example.com/bench", "date": today_str},
+                    ],
+                    "trials": [
+                        {"effort": "medium", "firstPass": 9, "accepted": 9, "retries": 0, "workMicros": 100, "retryMicros": 0, "elapsedSeconds": 5},
+                        {"effort": "high", "firstPass": 10, "accepted": 10, "retries": 0, "workMicros": 200, "retryMicros": 0, "elapsedSeconds": 6},
+                    ],
+                }],
+            }
+        self.confirm()
+        models = self.settings.models
+        v14_partial = rec_cache.activate({"schema": 1, "asOf": today_str, "cases": [_case("RED")]},
+                                         models, rec_cache.active() or "none")
+        v15 = rec_cache.activate({"schema": 1, "asOf": today_str, "cases": [_case("RED"), _case("HOST"), _case("DISPATCHER")]},
+                                 models, v14_partial)
+        self.assertEqual(rec_cache.read_compat_rollback()["lastCompatibleVersion"], v14_partial)
+        # Active index remains strictly 2 keys (never polluted with extra keys!)
+        self.assertEqual(set(rec_cache.read("active").keys()), {"active", "versions"})
+
+        # Apply 15-role recommendation with follow=True (creates DISPATCHER + HOST + RED in project layer, profile, and previous undo)
+        preview = self.settings.change({"action": "preview", "version": v15, "problem": "routine"})
+        self.change("profile", scope="project", mode="best", follow=True,
+                    version=v15, problem="routine", comparison=preview["comparison"])
+        # Save a preset containing DISPATCHER
+        st = self.settings.state()
+        self.change("preset", name="with-disp", roles={**st["layers"]["project"], "DISPATCHER": st["layers"]["project"]["DISPATCHER"]})
+
+        # Scenario A: partial 14-role snapshot (RED only, missing HOST).
+        # Inject crash after settingsCleanedTarget write, then resume!
+        crashed = {"hit": False}
+        def _boom(mid_state):
+            if not crashed["hit"]:
+                crashed["hit"] = True
+                self.assertFalse(mid_state["cacheRestored"])
+                self.assertEqual(mid_state["settingsCleanedTarget"], f"version:{v14_partial}")
+                raise RuntimeError("injected crash after settingsCleanedTarget")
+
+        with self.assertRaisesRegex(RuntimeError, "injected crash"):
+            downgrade.downgrade_role("DISPATCHER", repo=self.repo, _after_settings_hook=_boom)
+
+        # Resume cleanly under partial compatible snapshot
+        res_partial = downgrade.downgrade_role("DISPATCHER", repo=self.repo)
+        self.assertTrue(res_partial["cacheRestored"])
+        self.assertEqual(res_partial["targetVersion"], v14_partial)
+        # <cache_dir>/active strictly has 2 keys and filtered versions (v15 excluded!)
+        active_idx = rec_cache.read("active")
+        self.assertEqual(set(active_idx.keys()), {"active", "versions"})
+        self.assertEqual(active_idx["active"], v14_partial)
+        self.assertNotIn(v15, active_idx["versions"])
+        # DISPATCHER stripped from layer, preset, profile, previous; HOST saved model preserved as custom (untracked)!
+        raw = self.settings.load()
+        pkey = self.settings.keys["project"]
+        self.assertNotIn("DISPATCHER", raw["projects"][pkey])
+        self.assertNotIn("DISPATCHER", raw["presets"]["with-disp"])
+        self.assertEqual(raw["projects"][pkey]["HOST"]["model"], self.a["id"])
+        self.assertNotIn("HOST", raw["profiles"][pkey]["roles"])
+        self.assertIn("RED", raw["profiles"][pkey]["roles"])
+        # HOST batch and panel save succeed cleanly!
+        args_host = SimpleNamespace(roles="HOST", capabilities=str(self.caps), id="post-dg-host",
+                                    args=[], script=None, complex=False)
+        self.assertEqual(batch(args_host, self.settings, {})["targets"][0]["model"], self.a["id"])
+
+        # Scenario B: inject crash after settingsCleanedTarget write AND expire compatible snapshot before resume (D12)!
+        v15_b = rec_cache.activate({"schema": 1, "asOf": today_str, "cases": [_case("RED"), _case("HOST"), _case("DISPATCHER")]},
+                                   models, rec_cache.active())
+        preview_b = self.settings.change({"action": "preview", "version": v15_b, "problem": "routine"})
+        self.change("profile", scope="project", mode="best", follow=True,
+                    version=v15_b, problem="routine", comparison=preview_b["comparison"])
+        downgrade.state_path().unlink(missing_ok=True)
+        # Re-inject crash after settingsCleanedTarget write targeting v14_partial, then expire ALL compatible snapshots before resume!
+        orig_today = rec_cache.today
+        def _boom_then_expire(_mid):
+            raise RuntimeError("injected crash before expiry")
+        with self.assertRaisesRegex(RuntimeError, "injected crash before expiry"):
+            downgrade.downgrade_role("DISPATCHER", repo=self.repo, _after_settings_hook=_boom_then_expire)
+        # Advance clock by 30 days so compatible snapshot is expired on resume!
+        from datetime import timedelta
+        rec_cache.today = lambda: orig_today() + timedelta(days=30)
+        try:
+            res_unlinked = downgrade.downgrade_role("DISPATCHER", repo=self.repo)
+        finally:
+            rec_cache.today = orig_today
+        self.assertTrue(res_unlinked["cacheRestored"])
+        self.assertTrue(res_unlinked["activeUnlinked"])
+        self.assertEqual(res_unlinked["settingsCleanedTarget"], "unlinked")
+        self.assertFalse((rec_cache.directory() / "active").exists())
+        # Verify HOST batch & panel save succeed with saved model preserved!
+        raw2 = self.settings.load()
+        self.assertEqual(raw2["projects"][pkey]["HOST"]["model"], self.a["id"])
+        self.assertNotIn(pkey, raw2.get("profiles", {}))
+        args_host2 = SimpleNamespace(roles="HOST", capabilities=str(self.caps), id="post-dg-unlinked",
+                                     args=[], script=None, complex=False)
+        self.assertEqual(batch(args_host2, self.settings, {})["targets"][0]["model"], self.a["id"])
+        self.change("save", scope="project", roles=raw2["projects"][pkey])

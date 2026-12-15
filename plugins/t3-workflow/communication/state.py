@@ -84,11 +84,8 @@ def snapshot(root, gate=None):
 
 
 def identity(root, meta, task, coordinator):
-    route = meta["modelConfig"]["_routing"]
-    require(type(route["version"]) is int and route["version"] == 1 and route["task"] == task and
-            route["thread"] == coordinator == meta["coordinatorThreadId"] and
-            route["project"] == project_key(root), "model routing scope mismatch")
-    require(meta["modelConfig"]["HOST"], "missing HOST")
+    from .groups import verify_task_identity
+    verify_task_identity(root, meta, task, coordinator)
 
 
 def scope_hash(meta):
@@ -206,7 +203,7 @@ def verify_success(record, event):
             git(root, "merge-base", "--is-ancestor", cr["reviewedBaseSha"], head)
         if "standard" in record:
             from policy.standard import verify
-            verify(record, state, head)
+            verify(record, state, head, repo=root)
         if state["taskMeta"]["publishAuthorized"]:
             require(cr["publishStatus"] == "published" and cr["prUrl"].startswith("https://"),
                     "publication not verified")
@@ -223,7 +220,7 @@ def verify_success(record, event):
     return state
 
 
-def project(state, role):
+def project(state, role, *, wake=None):
     meta = state["taskMeta"]
     if role == "coordinator":
         return dict(stage=state["stage"], branch=state["taskBranch"],
@@ -244,6 +241,8 @@ def project(state, role):
             "workflowTier", "coordinatorThreadId", "testCommand", "expectedTestIds",
             "completionEvidence", "uiMockupRef", "uiConstraints"]
     data = {key: meta[key] for key in keys if meta[key] != ""}
+    if wake is not None:
+        data["coordinatorThreadId"] = wake
     data["buildOutputs"] = [b["path"] for b in state["ownership"]["buildOutputs"]
                             if b["disposition"] != "cleaned"]
     data["testScope"] = (state.get("testGate") or {}).get("scope", "focused-only")

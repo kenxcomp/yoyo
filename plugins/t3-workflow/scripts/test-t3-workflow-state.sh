@@ -369,12 +369,20 @@ for f in \
   "$REPO_ROOT/plugins/t3-tri-plan/references/plan-protocol.md" \
   "$REPO_ROOT/plugins/t3-tri-plan/skills/t3-tri-plan/SKILL.md" \
   "$REPO_ROOT/plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md" \
-  "$REPO_ROOT/plugins/t3-workflow/skills/t3-branch-coordinator/SKILL.md"
+  "$REPO_ROOT/plugins/t3-workflow/skills/t3-branch-coordinator/SKILL.md" \
+  "$REPO_ROOT/plugins/t3-workflow/skills/t3-branch-dispatcher/SKILL.md"
 do
   grep -q "T3_ACP_MCP_NODE" "$f" && grep -q "t3-delegate-dispatch.sh" "$f" && grep -q "approval-required" "$f" && ok || bad "missing ACP/t3-delegate-dispatch.sh/approval-required guardrail in $f"
 done
+# I-10 static skill-surface guardrail: Main Window skill MUST NOT contain direct t3-flow.py prepare|bind|consume instructions.
+if grep -Eq 't3-flow\.py[[:space:]]+(prepare|bind|consume)\b|"\$FLOW"[[:space:]]+(prepare|bind|consume)\b' "$REPO_ROOT/plugins/t3-workflow/skills/t3-branch-coordinator/SKILL.md"; then
+  bad "t3-branch-coordinator/SKILL.md must not invoke t3-flow.py prepare|bind|consume directly (I-10)"
+else
+  ok
+fi
 for ref in \
   "$REPO_ROOT/plugins/t3-workflow/references/coordinator-templates.md" \
+  "$REPO_ROOT/plugins/t3-workflow/references/legacy-coordinator.md" \
   "$REPO_ROOT/plugins/t3-workflow/references/tdd-recovery-and-edge-cases.md" \
   "$REPO_ROOT/plugins/t3-cr-loop/references/edge-cases.md" \
   "$REPO_ROOT/plugins/t3-cr-loop/references/pr-fallback-and-recovery.md"
@@ -461,7 +469,7 @@ mkdir -p "$OTHER_REPO" && (cd "$OTHER_REPO" && git init -q -b main .)
 bash "$WF_INSTALL" --project "$OTHER_REPO" >/dev/null
 expect "t3-workflow install-skills into separate repo" "0" "$?"
 out_chk=$(bash "$WF_INSTALL" --project "$OTHER_REPO" --check)
-expect "t3-workflow install-skills --check passes (8 skills)" "0:8" "$?:$(printf '%s\n' "$out_chk" | grep -c '^OK ')"
+expect "t3-workflow install-skills --check passes (9 skills)" "0:9" "$?:$(printf '%s\n' "$out_chk" | grep -c '^OK ')"
 bash "$WF_INSTALL" --project "$OTHER_REPO" --uninstall >/dev/null
 expect "t3-workflow install-skills --uninstall clean" "0" "$?"
 

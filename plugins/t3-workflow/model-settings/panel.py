@@ -168,6 +168,9 @@ def parse_args():
     commands.add_parser("open-external", help="Open an existing T3 panel from its private launch JSON on stdin")
     refresh = commands.add_parser("refresh-status", help="Check whether to request fresh evidence")
     refresh.add_argument("--capabilities", required=True)
+    dg = commands.add_parser("downgrade-role", help="Idempotently strip a newer role for safe legacy rollback")
+    dg.add_argument("role", choices=("DISPATCHER",))
+    dg.add_argument("--repo", default=os.getcwd())
     for name in ("open", "serve", "resolve", "batch", "config-show", "handoff"):
         cmd = commands.add_parser(name)
         cmd.add_argument("--repo", default=os.getcwd())
@@ -193,6 +196,7 @@ def parse_args():
         if name == "batch":
             cmd.add_argument("--id", required=True)
             cmd.add_argument("--roles", required=True)
+            cmd.add_argument("--group", help="optional Project Group ID to embed in _routing.groupId")
             cmd.add_argument("--complex", action="store_true")
             cmd.add_argument("--script")
         if name in ("batch", "config-show"):
@@ -202,6 +206,10 @@ def parse_args():
 
 def main():
     args = parse_args()
+    if args.command == "downgrade-role":
+        import downgrade
+        print(json.dumps(downgrade.downgrade_role(args.role, repo=args.repo), ensure_ascii=False))
+        return
     if args.command == "refresh-status":
         import profiles
         from settings import Settings

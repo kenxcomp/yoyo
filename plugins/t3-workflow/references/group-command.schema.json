@@ -1,0 +1,45 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "groupId", "targetRef", "commandId", "op", "authSource", "evidenceRef"],
+  "properties": {
+    "version": {"type": "integer", "enum": [1]},
+    "groupId": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$"},
+    "targetRef": {"type": "string", "pattern": "^refs/heads/[^\\x00\\s~^:?*\\[]+$", "maxLength": 512},
+    "commandId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+    "op": {
+      "type": "string",
+      "enum": [
+        "task.launch",
+        "plan.approve",
+        "stage.advance",
+        "task.resolve",
+        "task.steer",
+        "task.settle",
+        "pr.merge",
+        "dispatcher.refresh"
+      ]
+    },
+    "authSource": {"type": "string", "enum": ["user-confirmed", "autonomous-policy", "system-refresh"]},
+    "evidenceRef": {"type": "string", "minLength": 1, "maxLength": 512},
+    "taskId": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_./:+-]{0,127}$"},
+    "stage": {"type": "integer", "enum": [1, 2, 3]},
+    "request": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+    "decisionId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+    "expectedHeadSha": {"type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"},
+    "transportMode": {
+      "type": "string",
+      "enum": ["local-v2", "local-direct-legacy", "remote-legacy", "non-shared-legacy"]
+    },
+    "autonomousSessionId": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$"},
+    "decisionAuditId": {"type": "string", "pattern": "^AD-[0-9]{3,6}$"},
+    "choice": {"type": "string", "minLength": 1, "maxLength": 2000},
+    "summary": {"type": "string", "minLength": 1, "maxLength": 2000},
+    "payloadRef": {"type": "string", "minLength": 1, "maxLength": 512},
+    "freshContext": {"type": "boolean"},
+    "refreshSeq": {"type": "integer", "minimum": 1},
+    "workerThreadId": {"type": "string", "minLength": 1, "maxLength": 256},
+    "prNumber": {"type": "integer", "minimum": 1},
+    "prUrl": {"type": "string", "minLength": 1, "maxLength": 1024}
+  }
+}

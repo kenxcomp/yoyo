@@ -103,7 +103,29 @@ def verify_fixes(last, proof, head, tree, open_ids):
     require(not pending, "missing fix verification")
 
 
-def checkpoint(record, current, proof, head, lookup):
+def _apply_checkpoint(target, record, current, proof, head, base, open_ids, passed):
+    identity = digest(proof["reviewer"]["taskId"])
+    history = target.setdefault("reviews", {})
+    previous = history.get(identity)
+    token = digest(proof)
+    if previous:
+        require(previous == token and target["review"]["proof"] == token, "review receipt conflict")
+        require(target["review"]["guard"] == guard(current), "state changed since review")
+    else:
+        tree = git(record["worker"], "rev-parse", head + "^{tree}")
+        verify_fixes(target.get("review", {}), proof, head, tree, open_ids)
+        history[identity] = token
+        target["review"] = dict(head=head, base=base, tree=tree, guard=guard(current), proof=token,
+                                ready=passed and not open_ids, unresolved=len(open_ids),
+                                pending=[digest(key) for key in open_ids])
+        # Bind consent to this exact proof. A legacy writer can replace a
+        # review without clearing private fields it doesn't know about.
+        target["reviewObservation"] = {token: time.time_ns() // 1_000_000} if collection_enabled() else {}
+    return dict(ready=target["review"]["ready"], head=head, unresolved=open_ids,
+                checksPassed=passed, proof=token)
+
+
+def checkpoint(record, current, proof, head, lookup, *, repo=None):
     require("standard" in record and current["stage"] == "stage2-calibrated",
             "Standard checkpoint requires calibration")
     meta = current["taskMeta"]
@@ -139,39 +161,30 @@ def checkpoint(record, current, proof, head, lookup):
     require(not required, "missing checklist evidence")
     passed = (all(c["result"] == "passed" for c in proof["checks"])
               and (proof["tester"] is None or proof["tester"]["result"] == "passed"))
-    identity = digest(proof["reviewer"]["taskId"])
-    history = record.setdefault("reviews", {})
-    previous = history.get(identity)
-    token = digest(proof)
-    if previous:
-        require(previous == token and record["review"]["proof"] == token, "review receipt conflict")
-        require(record["review"]["guard"] == guard(current), "state changed since review")
-    else:
-        tree = git(record["worker"], "rev-parse", head + "^{tree}")
-        verify_fixes(record.get("review", {}), proof, head, tree, open_ids)
-        history[identity] = token
-        record["review"] = dict(head=head, base=base, tree=tree, guard=guard(current), proof=token,
-                                ready=passed and not open_ids, unresolved=len(open_ids),
-                                pending=[digest(key) for key in open_ids])
-        # Bind consent to this exact proof. A legacy writer can replace a
-        # review without clearing private fields it doesn't know about.
-        record["reviewObservation"] = {token: time.time_ns() // 1_000_000} if collection_enabled() else {}
-    return dict(ready=record["review"]["ready"], head=head, unresolved=open_ids,
-                checksPassed=passed, proof=token)
+    if record.get("version") == 2 and record.get("groupId"):
+        from communication.group_commands import standard_evidence_transaction
+        with standard_evidence_transaction(repo or record["worker"], record["groupId"],
+                                           record["task"], write=True) as ev:
+            return _apply_checkpoint(ev, record, current, proof, head, base, open_ids, passed)
+    return _apply_checkpoint(record, record, current, proof, head, base, open_ids, passed)
 
 
-def verify(record, current, head):
-    ready = record.get("review", {})
+def verify(record, current, head, *, repo=None):
+    from communication.group_commands import load_standard_evidence
+    source = load_standard_evidence(repo or record["worker"], record)
+    ready = source.get("review", {})
     require(ready.get("ready") and ready["head"] == head and ready["guard"] == guard(current)
             and current["crState"]["reviewedBaseSha"] == ready["base"],
             "Standard review missing, blocked or stale")
 
 
-def quality(record, proof):
-    receipt = record.get("reviewObservation")
+def quality(record, proof, *, repo=None):
+    from communication.group_commands import load_standard_evidence
+    source = load_standard_evidence(repo or record["worker"], record)
+    receipt = source.get("reviewObservation")
     if not isinstance(receipt, dict):
         return
-    closed_ms = receipt.get(record["review"]["proof"])
+    closed_ms = receipt.get((source.get("review") or {}).get("proof"))
     if type(closed_ms) is not int or closed_ms <= 0 or not collection_enabled():
         return
     from observability.contribution import standard_review
