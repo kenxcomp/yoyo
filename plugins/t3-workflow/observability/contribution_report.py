@@ -4,7 +4,7 @@ import json
 import time
 
 from . import review_stats
-from .contribution import OWNER, current_reveals
+from .contribution import OWNER, current_reveals, grouped_events
 from .review_evidence import close_time
 from .insights import DAY, GROUP_LIMIT, folders
 from .store import digest, read_existing
@@ -28,12 +28,7 @@ def rounds(project, since, now, health, min_followup_days):
             if health["excluded_cases"] <= 10:
                 health.setdefault("excluded_case_refs", []).append(folder.name[:16])
             continue
-        grouped = defaultdict(list)
-        for row in rows:
-            if row["kind"] == "contribution" and row["timestamp_ms"] <= now:
-                data = row["data"]
-                grouped[data["round"]].append(dict(data, at=row["timestamp_ms"], scope=row["scope"]))
-        for events in grouped.values():
+        for events in grouped_events(rows, now).values():
             groups = {e["kind"].split("_")[0] for e in events} - {"context"}
             if len(groups) != 1 or len({e["scope"] for e in events}) != 1:
                 health["ambiguous_rounds"] += 1
@@ -55,9 +50,7 @@ def rounds(project, since, now, health, min_followup_days):
                     context_only = True
             if context_only:
                 # A window excludes participation, never prior knowledge or a later adjudication.
-                events = [e for e in events if e["kind"] in ("cr_start", "cr_revision", "cr_impact", "cr_finding")]
-                if not events:
-                    continue
+                # Keep the original order anchor even when the start receipt was lost.
                 for event in events:
                     event["context_only"] = True
             context = next((e for e in events if e["kind"] == "context"), {})

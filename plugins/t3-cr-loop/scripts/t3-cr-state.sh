@@ -1703,7 +1703,7 @@ cmd_next() {
 
   # Priority 1: pending active_round exists
   ar=$(sget active_round_dir)
-  if [ -n "$ar" ] && [ -d "$ar" ] && [ ! -f "$ar/finished" ]; then
+  if round_still_open "$ar"; then
     printf 'PURPOSE=resume\nROUND_DIR=%s\nREASON=active round in progress — resume or cancel before starting another\n' "$ar"
     return 0
   fi
@@ -1948,7 +1948,7 @@ cmd_prepare() {
   [ -n "$owner" ] || die "prepare: --owner <parent-thread-id> is required"
 
   ar=$(sget active_round_dir)
-  if [ -n "$ar" ] && [ -d "$ar" ] && [ ! -f "$ar/finished" ]; then
+  if round_still_open "$ar"; then
     die "prepare: an active round is already open: $ar (resume or cancel-round first)"
   fi
 
@@ -2373,6 +2373,31 @@ cmd_round_summary() {
   ' -- "$af"
 }
 
+release_aborted_round() {
+  if [ "$(sget active_round_dir)" = "$1" ]; then
+    stmp="$STATE.tmp.$$"
+    build_state_file "$stmp" "active_round_dir="
+    mv "$stmp" "$STATE" || { rm -f "$stmp"; die "cannot release aborted round"; }
+  fi
+  observe_cr cancel "$1"
+}
+
+# A crash after the seal rename can leave the branch pointing at a closed
+# round. Under the branch lock, finish releasing it without rewriting the seal.
+round_still_open() {
+  [ -n "$1" ] && [ -d "$1" ] && [ ! -f "$1/finished" ] || return 1
+  [ "$(validate_round_dir "$1")" = "$1" ] || die "invalid active round"
+  if perl -MJSON::PP -e '
+    open(my $fh, "<:raw", $ARGV[0]) or die "cannot read active round\n";
+    local $/; my $round = decode_json(<$fh>);
+    exit (($round->{status} // "") =~ /\A(?:drifted|cancelled)\z/ ? 0 : 1);
+  ' -- "$1/active_round.json"; then
+    release_aborted_round "$1"
+    return 1
+  fi
+  return 0
+}
+
 # Both explicit cancellation and HEAD drift close the round. Only a new
 # transition can assign eligibility or time, including for each slot.
 seal_aborted_round() {
@@ -2424,12 +2449,7 @@ cmd_cancel_round() {
   atmp="$af.tmp.$$"
   seal_aborted_round "$af" "$atmp" cancelled "$owner" "$reason" || { rm -f "$atmp"; die "cancel-round failed"; }
   mv "$atmp" "$af" || { rm -f "$atmp"; die "cancel-round: failed replacing $af"; }
-  if [ "$(sget active_round_dir)" = "$d" ]; then
-    stmp="$STATE.tmp.$$"
-    build_state_file "$stmp" "active_round_dir="
-    mv "$stmp" "$STATE" || { rm -f "$stmp"; die "cancel-round: failed updating state"; }
-  fi
-  observe_cr cancel "$d"
+  release_aborted_round "$d"
   printf 'CANCELLED_ROUND=%s\n' "$d"
 }
 
@@ -2538,13 +2558,10 @@ cmd_finish() {
   if [ -n "$drift" ]; then
     # Mark round drifted and clear active_round_dir so next run does not loop in PURPOSE=resume!
     atmp="$af.tmp.$$"
-    seal_aborted_round "$af" "$atmp" drifted "" "$drift" && mv "$atmp" "$af" || rm -f "$atmp"
-    if [ "$(sget active_round_dir)" = "$d" ]; then
-      stmp="$STATE.tmp.$$"
-      build_state_file "$stmp" "active_round_dir="
-      mv "$stmp" "$STATE" || rm -f "$stmp"
-    fi
-    observe_cr cancel "$d"
+    seal_aborted_round "$af" "$atmp" drifted "" "$drift" && mv "$atmp" "$af" || {
+      rm -f "$atmp"; die "finish: could not seal drifted round"
+    }
+    release_aborted_round "$d"
     printf 'VERDICT=head-drift\nREASON=%s\nREVIEWED_HEAD=%s\nHEAD=%s\n' "$drift" "$reviewed" "$head"
     exit 3
   fi
@@ -4722,7 +4739,7 @@ cmd_reset() {
   validate_branch_ownership
   recover_pending_tx
   ar=$(sget active_round_dir)
-  if [ -n "$ar" ] && [ -d "$ar" ] && [ ! -f "$ar/finished" ]; then
+  if round_still_open "$ar"; then
     die "an active round is open ($ar) — cancel-round first"
   fi
   dest="$STATE_DIR.archived-$(date -u +%Y%m%dT%H%M%SZ)"

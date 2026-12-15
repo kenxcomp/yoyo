@@ -177,6 +177,27 @@ class Contributions(unittest.TestCase):
         self.cli("annotate", rows=[dict(miss, revision=3, existed=False, status="new_change")])
         self.assertEqual(report(self.key, 30)["reviews"]["coverage"]["new_change"], 1)
 
+    def test_confirmed_miss_checks_case_history_through_target_round(self):
+        now = time.time_ns()
+        for number, root in (("1", "C1"), ("2", None), ("3", "C2")):
+            self.ids = dict(IDS, round=number)
+            finding = dict(kind="cr_finding", finding=root, severity="P1", outcome="confirmed",
+                           slot="reviewer", evidence="location")
+            with patch("time.time_ns", return_value=now - (4 - int(number)) * 1_000_000):
+                self.capture(START, SLOT, *([finding] if root else []),
+                             dict(kind="cr_end", status="completed", findings=int(bool(root))))
+        self.ids = dict(IDS, round="2")
+        miss = dict(kind="cr_miss", status="confirmed", severity="P1", revision=1, source="review",
+                    existed=True, in_scope=True, unreported=True, **PROOF, **BASE)
+        before = set(self.store.rglob("*.json"))
+        rejected = self.cli("annotate", rows=[dict(miss, finding="C1")], ok=False)
+        self.assertEqual(json.loads(rejected), {"accepted": 0, "rejected": 1})
+        self.assertEqual(set(self.store.rglob("*.json")), before)
+        self.cli("annotate", rows=[dict(miss, finding="C2")])
+        reviews = report(self.key, 30)["reviews"]
+        self.assertEqual(reviews["team"]["known_misses"], 1)
+        self.assertEqual(reviews["coverage"].get("unverifiable_misses", 0), 0)
+
     def test_partial_review_allows_verified_claims_but_not_team_misses(self):
         self.capture(dict(START, slots=["reviewer", "other"]), SLOT,
                      dict(SLOT, slot="other", status="failed"),

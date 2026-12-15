@@ -1,7 +1,7 @@
 """CR attribution from frozen round receipts. No model ranking or dispatch decisions."""
 from collections import Counter, defaultdict
 
-from .review_evidence import Review, close_time
+from .review_evidence import Review, close_time, review_order
 
 LIMIT = 40
 USAGE = ("cost_micros", "tokens", "elapsed_ms")
@@ -240,14 +240,12 @@ def summarize(rounds):
         if not events or not events[0].get("context_only"):
             _account(review, models, team, coverage, gaps)
         if events:
-            # A lost start cannot establish participation but preserves prior knowledge.
-            first = review.start or min(events, key=lambda e: e["at"])
-            ordered.append((first, review))
+            ordered.append((review_order(events), review.start or events[0], review))
 
     seen = set()
     wall_ms = 0
     rework = []
-    for start, review in sorted(ordered, key=lambda pair: (pair[0]["at"], pair[0]["round"])):
+    for _, start, review in sorted(ordered, key=lambda item: item[0]):
         case = start["case"]
         kinds = review.rows
         if not review.start or start.get("context_only"):

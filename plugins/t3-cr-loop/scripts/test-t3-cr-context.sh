@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Exercise the native dispatch card and report against real standalone CR state.
 set -euo pipefail
+export T3_WORKFLOW_METRICS=0  # Never publish fixture rounds to local Insights.
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 CTX="$HERE/t3-cr-context.pl"
 REPORT="$HERE/t3-cr-report.pl"

@@ -148,7 +148,9 @@ only after checking the original review and subsequent evidence.
 - `cr_miss` requires a completed full roster, a stable root ID, severity P0/P1,
   source `test|review|feedback|rollback`, and contiguous revisions from 1.
   Confirm the issue existed on this baseline, was in scope and was unreported.
-  A known class cannot be relabeled a miss. Use `withdrawn` to retract,
+  A class reported in this or an earlier round of the same case cannot be
+  relabeled a miss. A later discovery can document an earlier omission.
+  Use `withdrawn` to retract,
   `new_change` or `out_of_scope` for unrelated regressions, and the original
   class ID for `unfixed` or `accepted_risk`.
 - Approved partial rounds permit checks and impacts for intact, reported

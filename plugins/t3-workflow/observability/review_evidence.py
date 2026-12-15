@@ -3,6 +3,13 @@ from collections import defaultdict
 from typing import NamedTuple
 
 
+def review_order(events):
+    """A lost start preserves prior knowledge from the earliest surviving receipt."""
+    starts = [e for e in events if e["kind"] == "cr_start"]
+    first = starts[0] if len(starts) == 1 else min(events, key=lambda e: e["at"])
+    return first["at"], first["round"]
+
+
 def close_time(end):
     """A publication timestamp is only an upper bound on native closure."""
     closed = end.get("closed_ms")

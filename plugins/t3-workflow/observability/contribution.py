@@ -6,7 +6,7 @@ import subprocess
 import time
 
 from communication.contracts import require
-from .review_evidence import Review
+from .review_evidence import Review, review_order
 from .store import (choice, collection_enabled, digest, EFFORTS, integer, PROBLEMS,
                     directory, publish, publish_locked, _records)
 
@@ -148,13 +148,32 @@ def record(project, scope, raw):
     return publish(project, OWNER, raw["case"], row)
 
 
+def grouped_events(rows, now):
+    grouped = {}
+    for row in rows:
+        if row["kind"] == "contribution" and row["timestamp_ms"] <= now:
+            data = row["data"]
+            grouped.setdefault(data["round"], []).append(dict(data, at=row["timestamp_ms"], scope=row["scope"]))
+    return grouped
+
+
 def _prior_locked(folder, number):
     rows, health = _records(folder)
     # Unpublished .pending files never participate in the original round.
     require(not health["malformed"] and not health["conflicts"], "unreliable case")
     matches = [x for x in rows if x["kind"] == "contribution" and x["data"]["round"] == number]
     require(matches and len({x["scope"] for x in matches}) == 1, "missing or inconsistent round")
-    return matches[0]["scope"], [x["data"] for x in matches]
+    return matches[0]["scope"], [x["data"] for x in matches], rows
+
+
+def _check_prior_reports(rows, miss):
+    groups = grouped_events(rows, time.time_ns() // 1_000_000)
+    require(miss["round"] in groups, "missing review")
+    target = review_order(groups[miss["round"]])
+    for events in groups.values():
+        if review_order(events) < target:
+            require(not any(e["kind"] == "cr_finding" and e["finding"] == miss["finding"]
+                            for e in events), "already reported in earlier review")
 
 
 def _closed_findings(rows, *, full_roster):
@@ -194,8 +213,10 @@ def annotate(project, raw, *, repo=None):
     # Exclude native appends and competing revisions until the validated
     # annotation is visible. Do not recursively lock via record() or load().
     with directory(project, OWNER, entry["case"], exclusive=True, create=False) as folder:
-        scope, rows = _prior_locked(folder, number)
+        scope, rows, case_rows = _prior_locked(folder, number)
         data = _validate_annotation(entry, rows)
+        if data["kind"] == "cr_miss" and data["status"] == "confirmed":
+            _check_prior_reports(case_rows, data)
         if not collection_enabled():
             return False
         if data["kind"] == "plan_adoption":

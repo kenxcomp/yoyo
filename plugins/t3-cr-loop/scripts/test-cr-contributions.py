@@ -302,6 +302,8 @@ class ReviewCapture(unittest.TestCase):
     def test_drift_discards_completed_reports(self):
         self.prepare("A")
         self.dispatch("A", report())
+        state = Path(self.cr("paths")["STATE"])
+        active = state.read_bytes()
         self.run_ok("git", "commit", "-qm", "next", "--allow-empty")
         proc = subprocess.run(["bash", SCRIPTS / "t3-cr-state.sh", "finish", self.directory],
                               capture_output=True, text=True, cwd=self.repo, env=self.env)
@@ -310,6 +312,17 @@ class ReviewCapture(unittest.TestCase):
         end, = self.rows("cr_end")
         self.assertEqual(end["status"], "cancelled")
         self.assertNotIn("findings", end)
+
+        # Crash between sealing drift and releasing the active branch pointer.
+        seal = self.directory / "active_round.json"
+        sealed = seal.read_bytes()
+        self.assertEqual(json.loads(sealed)["status"], "drifted")
+        state.write_bytes(active)
+        self.assertNotEqual(self.cr("next", "--base", "main")["PURPOSE"], "resume")
+        self.assertNotIn(str(self.directory), state.read_text())
+        self.prepare("A")
+        self.assertEqual(seal.read_bytes(), sealed)
+        self.assertEqual(self.rows("cr_end"), [end])
 
     def test_optional_observer_does_not_gate(self):
         self.scripts = self.home / "plugins/t3-cr-loop/scripts"
