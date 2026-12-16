@@ -113,7 +113,9 @@ class ReviewCapture(unittest.TestCase):
         self.cr("init", "--tier", "high-risk")
         status = self.cr("init")
         self.assertEqual(status["CR_LOOP_TIER"], "high-risk")
-        self.assertEqual(status["RISK_PROMPT_ROUND"], "4")
+        self.assertEqual(status["ROUND_CAP"], "3")
+        self.assertEqual(status["MAX_ROUNDS"], "8")
+        self.assertEqual(status["RISK_PROMPT_ROUND"], "2")
         self.assertEqual(status["ROUTINE_REVIEW"], "0")
         self.reject("init", "--tier", "standard")
 

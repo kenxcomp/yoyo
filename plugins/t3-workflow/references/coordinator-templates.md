@@ -109,7 +109,7 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 ## 本阶段步骤
 1. 以 `EXPLICIT_BASE=<BASE_REF>` 与指定 `CR_LOOP_TIER=<high-risk|standard|ui-light>` 执行 `/t3-cr-loop`（严禁 `create_threads`/`t3_thread_launch` 替代 `delegate_task`；缺失工具走 ACP）：
    - **PR 风险分级预设**：
-     - **高风险数据 / 同步 / 并发事务 PR**（默认 `CR_LOOP_TIER=high-risk`）：按配置组建 Council + 完整收敛（`ROUND_CAP=3`、`MAX_ROUNDS=8`、`RISK_PROMPT_ROUND=4`）。
+     - **高风险数据 / 同步 / 并发事务 PR**（默认 `CR_LOOP_TIER=high-risk`）：按配置组建 Council + 完整收敛（`ROUND_CAP=3`、`MAX_ROUNDS=8`、`RISK_PROMPT_ROUND=2`、`MAX_CYCLES=2`，第 2 轮起若 `P0=0 && P1=0 && P2>0` 强制进 Step `4r` 显式签收并保留 `confirmation-full`）。
      - **常规产品功能 PR**（`CR_LOOP_TIER=standard` 或 `t3-cr-state.sh init --tier standard`）：均衡档（`ROUND_CAP=2`、`MAX_ROUNDS=6`、`RISK_PROMPT_ROUND=2`，保留 Council 与安全底线，非崩溃 P2 从第 2 轮起提前收口至 Step `4r`）。
      - **纯 UI / 动画 / 文案 / 局部交互调整 PR**（`CR_LOOP_TIER=ui-light` 或 `t3-cr-state.sh init --tier ui-light`）：轻量档（`ROUND_CAP=2`、`MAX_ROUNDS=4`、`RISK_PROMPT_ROUND=2`，非崩溃 P2 从第 2 轮起提前收口至 Step `4r`）。
    - **边界注入与争议裁决**：启动 `init`/`prepare` 时通过 `--scope-brief` 注入需求范围、Non-Goals 与信任边界；若任意轮次出现明显超纲或过度工程化的阻断项，严禁硬写重型补丁或静默忽略，走 Step `4d` 提请用户通过 `adjudicate-scope --user-confirmed` 显式裁决。

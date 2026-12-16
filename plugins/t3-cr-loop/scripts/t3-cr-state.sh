@@ -31,7 +31,7 @@
 #   diagnose [--base REF] [--ignore-project-config]
 #   note TEXT...
 #   add SEVERITY TITLE [DETAIL]
-#   reset | paths | tree-clean
+#   reset [--ack-split-or-redesign --reason TEXT] | paths | tree-clean
 #
 # State lives outside the working tree under:
 #   $(git rev-parse --git-common-dir)/t3-cr-loop/<branch-key>/{state,ledger.md,rounds/}
@@ -243,21 +243,162 @@ resolve_paths() {
 
 sget() { [ -f "$STATE" ] || return 0; sed -n "s/^$1=//p" "$STATE" | tail -n 1; }
 snum() { v=$(sget "$1"); is_uint "$v" && printf '%s\n' "$v" || printf '0\n'; }
+has_state_key() { [ -f "$STATE" ] && grep -q "^$1=" "$STATE" 2>/dev/null; }
+
+recover_staged_reset() {
+  _rs_staged="$STATE_DIR.reset-staged"
+  if [ -d "$_rs_staged" ] && [ ! -L "$_rs_staged" ]; then
+    if [ ! -e "$STATE_DIR" ]; then
+      mv "$_rs_staged" "$STATE_DIR" || die "cannot recover staged reset dir $_rs_staged"
+    else
+      rm -rf "$_rs_staged" || die "cannot clean stale staged reset dir $_rs_staged"
+    fi
+  fi
+}
+
+BRANCH_SCOPED_KEYS="cycles_started cycles_completed cycle_resets_acked routine_review routine_escalated cr_loop_tier reset_pending_init"
+
+write_fresh_state_template() {
+  _wfs_dst="$1"; _wfs_ts="$2"; _wfs_cs="${3:-0}"; _wfs_cc="${4:-0}"; _wfs_ack="${5:-0}"
+  {
+    printf 'branch=%s\n' "$BRANCH"
+    printf 'created_at=%s\n' "$_wfs_ts"
+    printf 'review_nonce=%s-%s-%s\n' "$$" "$RANDOM" "$RANDOM"
+    printf 'rounds_started=0\nrounds_total=0\nlatest_finished_round=0\nrounds_in_cycle=0\ncycle_open=0\n'
+    printf 'cycles_started=%s\ncycles_completed=%s\ncycle_resets_acked=%s\n' "$_wfs_cs" "$_wfs_cc" "$_wfs_ack"
+    printf 'dirty_since_step_back=0\nstep_backs_done=0\nnext_class_id=1\nclean_streak=0\n'
+  } > "$_wfs_dst"
+}
+
+parse_legacy_ledger_cycles() {
+  _plc_led="$1"; _plc_st="$2"
+  perl -e '
+    use strict; use warnings;
+    my ($led, $st) = @ARGV;
+    my %seen_conv;
+    my ($extra_conv, $open_ord, $had_rounds_after_conv, $had_ack_reset) = (0, 0, 0, 0);
+    if (length($led) && -f $led && !-l $led && open(my $lf, "<:encoding(UTF-8)", $led)) {
+      while (my $l = <$lf>) {
+        if ($l =~ /^- note .*?: cycle-budget-reset \(/) {
+          $had_ack_reset = 1;
+          %seen_conv = (); $extra_conv = 0; $open_ord = 0; $had_rounds_after_conv = 0;
+        } elsif ($l =~ /^## Converged at /) {
+          if ($l =~ /\(rounds so far:\s*(\d+)\b/) {
+            $seen_conv{"r:$1"} = 1;
+          } else {
+            $extra_conv++;
+          }
+          $open_ord = 0;
+          $had_rounds_after_conv = 0;
+        } elsif ($l =~ /^## Round \d+ (?:\x{2014}|--?) [a-z-]+ \(([^)]+)\)/) {
+          my $purp = $1;
+          $had_rounds_after_conv = 1;
+          $open_ord = 1 if $purp ne "post-rebase-confirmation";
+        }
+      }
+      close $lf;
+    }
+    my $completed = scalar(keys %seen_conv) + $extra_conv;
+    my %st_kv;
+    if (length($st) && -f $st && !-l $st && open(my $sf, "<:raw", $st)) {
+      while (my $l = <$sf>) {
+        chomp $l;
+        if ($l =~ /^([A-Za-z0-9_]+)=(.*)$/) { $st_kv{$1} = $2; }
+      }
+      close $sf;
+    }
+    if ($completed == 0 && length($st_kv{base_converged_head} // "")) {
+      $completed = 1;
+    }
+    if (!$had_rounds_after_conv) {
+      my $ric = $st_kv{rounds_in_cycle} // "0";
+      my $lrp = $st_kv{last_reviewed_purpose} // "";
+      if ($ric =~ /^\d+$/ && int($ric) > 0 && $lrp ne "post-rebase-confirmation") {
+        $open_ord = 1;
+      }
+    }
+    print "COMPLETED=$completed\nOPEN=$open_ord\nHAD_ACK_RESET=$had_ack_reset\n";
+  ' -- "$_plc_led" "$_plc_st" 2>/dev/null
+}
+
+infer_legacy_cycle_counts() {
+  _ilc_arch_cs=0; _ilc_arch_cc=0
+  _ilc_parent=$(dirname "$STATE_DIR")
+  _ilc_base=$(basename "$STATE_DIR")
+  if [ -d "$_ilc_parent" ]; then
+    for _ilc_arch in "$_ilc_parent/$_ilc_base".archived-*; do
+      [ -d "$_ilc_arch" ] && [ ! -L "$_ilc_arch" ] || continue
+      _ilc_ast="$_ilc_arch/state"
+      _ilc_aled="$_ilc_arch/ledger.md"
+      [ -f "$_ilc_ast" ] && [ ! -L "$_ilc_ast" ] || continue
+      _ilc_abr=$(sed -n 's/^branch=//p' "$_ilc_ast" | tail -n 1)
+      [ "$_ilc_abr" = "$BRANCH" ] || continue
+      _ilc_ahas_cs=0; grep -q '^cycles_started=' "$_ilc_ast" 2>/dev/null && _ilc_ahas_cs=1
+      _ilc_ahas_cc=0; grep -q '^cycles_completed=' "$_ilc_ast" 2>/dev/null && _ilc_ahas_cc=1
+      if [ "$_ilc_ahas_cs" -eq 1 ] || [ "$_ilc_ahas_cc" -eq 1 ]; then
+        _ilc_acs=$(sed -n 's/^cycles_started=//p' "$_ilc_ast" | tail -n 1)
+        _ilc_acc=$(sed -n 's/^cycles_completed=//p' "$_ilc_ast" | tail -n 1)
+        is_uint "$_ilc_acs" || _ilc_acs=0
+        is_uint "$_ilc_acc" || _ilc_acc=0
+        _ilc_arch_cs="$_ilc_acs"
+        _ilc_arch_cc="$_ilc_acc"
+      else
+        _ilc_out=$(parse_legacy_ledger_cycles "$_ilc_aled" "$_ilc_ast")
+        _ilc_c=$(printf '%s\n' "$_ilc_out" | sed -n 's/^COMPLETED=//p' | head -n 1); is_uint "$_ilc_c" || _ilc_c=0
+        _ilc_o=$(printf '%s\n' "$_ilc_out" | sed -n 's/^OPEN=//p' | head -n 1); is_uint "$_ilc_o" || _ilc_o=0
+        _ilc_r=$(printf '%s\n' "$_ilc_out" | sed -n 's/^HAD_ACK_RESET=//p' | head -n 1); is_uint "$_ilc_r" || _ilc_r=0
+        if [ "$_ilc_r" -eq 1 ]; then
+          _ilc_arch_cs=$(( _ilc_c + _ilc_o ))
+          _ilc_arch_cc="$_ilc_c"
+        else
+          _ilc_arch_cs=$(( _ilc_arch_cs + _ilc_c + _ilc_o ))
+          _ilc_arch_cc=$(( _ilc_arch_cc + _ilc_c ))
+        fi
+      fi
+    done
+  fi
+  C_OPEN=0
+  if [ -f "$STATE" ] && [ ! -L "$STATE" ]; then
+    _ilc_lout=$(parse_legacy_ledger_cycles "$LEDGER" "$STATE")
+    _ilc_lc=$(printf '%s\n' "$_ilc_lout" | sed -n 's/^COMPLETED=//p' | head -n 1); is_uint "$_ilc_lc" || _ilc_lc=0
+    _ilc_lo=$(printf '%s\n' "$_ilc_lout" | sed -n 's/^OPEN=//p' | head -n 1); is_uint "$_ilc_lo" || _ilc_lo=0
+    _ilc_lr=$(printf '%s\n' "$_ilc_lout" | sed -n 's/^HAD_ACK_RESET=//p' | head -n 1); is_uint "$_ilc_lr" || _ilc_lr=0
+    if [ "$_ilc_lr" -eq 1 ]; then
+      _ilc_arch_cs=0; _ilc_arch_cc=0
+    fi
+    C_COMPLETED=$(( _ilc_arch_cc + _ilc_lc ))
+    C_STARTED=$(( _ilc_arch_cs + _ilc_lc + _ilc_lo ))
+    C_OPEN="$_ilc_lo"
+  else
+    C_COMPLETED="$_ilc_arch_cc"
+    C_STARTED="$_ilc_arch_cs"
+  fi
+  if [ "$C_STARTED" -lt "$C_COMPLETED" ]; then
+    C_STARTED="$C_COMPLETED"
+  fi
+}
 
 ensure_state() {
+  recover_staged_reset
   mkdir -p "$STATE_DIR/rounds" || die "cannot create $STATE_DIR"
   validate_branch_ownership
   recover_pending_tx
   inspect_active_round recover
   if [ ! -f "$STATE" ]; then
+    infer_legacy_cycle_counts
     tmp="$STATE.tmp.$$"
-    {
-      printf 'branch=%s\n' "$BRANCH"
-      printf 'created_at=%s\n' "$(now_utc)"
-      printf 'review_nonce=%s-%s-%s\n' "$$" "$RANDOM" "$RANDOM"
-      printf 'rounds_started=0\nrounds_total=0\nlatest_finished_round=0\nrounds_in_cycle=0\n'
-      printf 'dirty_since_step_back=0\nstep_backs_done=0\nnext_class_id=1\nclean_streak=0\n'
-    } > "$tmp" && mv "$tmp" "$STATE" || { rm -f "$tmp"; die "cannot initialize $STATE"; }
+    write_fresh_state_template "$tmp" "$(now_utc)" "$C_STARTED" "$C_COMPLETED" 0 && mv "$tmp" "$STATE" \
+      || { rm -f "$tmp"; die "cannot initialize $STATE"; }
+  elif ! has_state_key cycles_started && ! has_state_key cycles_completed; then
+    infer_legacy_cycle_counts
+    _mig_tmp="$STATE.mig.$$"
+    if [ "$C_OPEN" -eq 0 ]; then
+      build_state_file "$_mig_tmp" "cycles_started=$C_STARTED" "cycles_completed=$C_COMPLETED" "cycle_open=0" "rounds_in_cycle=0" \
+        && mv "$_mig_tmp" "$STATE" || { rm -f "$_mig_tmp"; die "cannot migrate legacy cycle counters in $STATE"; }
+    else
+      build_state_file "$_mig_tmp" "cycles_started=$C_STARTED" "cycles_completed=$C_COMPLETED" "cycle_open=$C_OPEN" \
+        && mv "$_mig_tmp" "$STATE" || { rm -f "$_mig_tmp"; die "cannot migrate legacy cycle counters in $STATE"; }
+    fi
   fi
   if [ ! -f "$LEDGER" ]; then
     ltmp="$LEDGER.tmp.$$"
@@ -267,6 +408,106 @@ ensure_state() {
       printf 're-report a class listed here; a reopened class cites its id ("[C3] ...").\n'
       printf 'Author notes mark classes fixed / deferred / accepted / wontfix / codified.\n'
     } > "$ltmp" && mv "$ltmp" "$LEDGER" || { rm -f "$ltmp"; die "cannot initialize $LEDGER"; }
+  fi
+}
+
+is_cycle_open() {
+  if has_state_key cycle_open; then
+    _ico_v=$(snum cycle_open)
+    [ "$_ico_v" -eq 1 ] && printf '1\n' || printf '0\n'
+    return 0
+  fi
+  if ! has_state_key cycles_started && ! has_state_key cycles_completed; then
+    infer_legacy_cycle_counts
+    printf '%s\n' "$C_OPEN"
+    return 0
+  fi
+  _ico_ric=$(snum rounds_in_cycle)
+  if [ "$_ico_ric" -gt 0 ] && [ "$(sget last_reviewed_purpose)" != "post-rebase-confirmation" ]; then
+    printf '1\n'
+  else
+    printf '0\n'
+  fi
+}
+
+branch_cycle_counts() {
+  _bcc_has_cs=0; has_state_key cycles_started && _bcc_has_cs=1
+  _bcc_has_cc=0; has_state_key cycles_completed && _bcc_has_cc=1
+  if [ "$_bcc_has_cs" -eq 0 ] && [ "$_bcc_has_cc" -eq 0 ]; then
+    infer_legacy_cycle_counts
+  else
+    C_STARTED=$(snum cycles_started)
+    C_COMPLETED=$(snum cycles_completed)
+    if [ "$C_STARTED" -lt "$C_COMPLETED" ]; then
+      C_STARTED="$C_COMPLETED"
+    fi
+    if [ "$(is_cycle_open)" -eq 1 ] && [ "$C_STARTED" -eq 0 ]; then
+      C_STARTED=1
+    fi
+  fi
+  CYCLES_USED="$C_STARTED"
+  if [ "$C_COMPLETED" -gt "$CYCLES_USED" ]; then
+    CYCLES_USED="$C_COMPLETED"
+  fi
+}
+
+# Single authority for cross-cycle budget, convergence hold, post-rebase resume,
+# and same-HEAD routine->strict escalation upgrade across next/prepare/mark-converged/diagnose.
+eval_cycle_budget() {
+  _ecb_head="$1"; _ecb_base="${2:-}"; _ecb_cs="${3:-0}"; _ecb_purp="${4:-}"
+  read_convergence
+  branch_cycle_counts
+  CB_CONV_RECORDED=0
+  if [ -n "$bch" ] && [ "$bch" = "$_ecb_head" ] && { [ -z "$_ecb_base" ] || [ "$bcb" = "$_ecb_base" ]; }; then
+    CB_CONV_RECORDED=1
+  elif [ -n "$bch" ] && [ -n "$prh" ] && [ "$prh" = "$_ecb_head" ] && { [ -z "$_ecb_base" ] || [ "$prb" = "$_ecb_base" ]; }; then
+    CB_CONV_RECORDED=1
+  fi
+  _ecb_lcp=$(sget last_clean_purpose)
+  _ecb_is_pr_clean=0
+  if [ "$_ecb_lcp" = "post-rebase-confirmation" ]; then
+    _ecb_is_pr_clean=1
+  elif [ -z "$_ecb_lcp" ] && [ "$(sget last_reviewed_purpose)" = "post-rebase-confirmation" ] && [ "$(sget last_reviewed_head)" = "$_ecb_head" ]; then
+    _ecb_is_pr_clean=1
+  fi
+  CB_POST_REBASE_READY=0
+  if [ "$CB_CONV_RECORDED" -eq 0 ] && [ "$_ecb_cs" -ge 1 ] && [ "$(sget last_clean_mode)" = "full" ] && [ "$_ecb_is_pr_clean" -eq 1 ] && [ -n "$bch" ]; then
+    CB_POST_REBASE_READY=1
+  fi
+  CB_CYCLE_OPEN=$(is_cycle_open)
+  CB_ESC_UPGRADE=0
+  if [ "$CB_CONV_RECORDED" -eq 0 ] && [ "$CB_POST_REBASE_READY" -eq 0 ] && [ "$CB_CYCLE_OPEN" -eq 0 ] && [ "$_ecb_cs" -ge 1 ] && [ "$_ecb_is_pr_clean" -eq 0 ] && ! routine_enabled; then
+    _ecb_rbch=$(sget base_converged_head)
+    _ecb_rbcb=$(sget base_converged_base_sha)
+    _ecb_rbcp=$(sget base_converged_skip_p3)
+    if [ -n "$_ecb_rbch" ] && [ "$_ecb_rbch" = "$_ecb_head" ] && [ "$_ecb_rbcp" = "routine-v1:$SKIP_P3" ] && { [ -z "$_ecb_base" ] || [ "$_ecb_rbcb" = "$_ecb_base" ]; }; then
+      if [ -z "$_ecb_purp" ] || [ "$_ecb_purp" = "confirmation-full" ]; then
+        CB_ESC_UPGRADE=1
+      fi
+    fi
+  fi
+  CB_OVER_BUDGET=0
+  CB_CAP_NEW_BLOCKED=0
+  if [ "$MAX_CYCLES" -gt 0 ]; then
+    if [ "$CYCLES_USED" -gt "$MAX_CYCLES" ]; then
+      CB_OVER_BUDGET=1
+    elif [ "$CYCLES_USED" -ge "$MAX_CYCLES" ] && [ "$CB_CYCLE_OPEN" -eq 0 ] && [ "$CB_ESC_UPGRADE" -eq 0 ]; then
+      CB_CAP_NEW_BLOCKED=1
+    fi
+  fi
+  CB_BLOCKS_ORDINARY=0
+  if [ "$_ecb_purp" != "post-rebase-confirmation" ] && [ "$CB_CONV_RECORDED" -eq 0 ] && [ "$CB_POST_REBASE_READY" -eq 0 ]; then
+    if [ "$CB_OVER_BUDGET" -eq 1 ] || [ "$CB_CAP_NEW_BLOCKED" -eq 1 ]; then
+      CB_BLOCKS_ORDINARY=1
+    fi
+  fi
+}
+
+emit_pending_mandatory_4r() {
+  _epm_head="$1"; _epm_base="${2:-}"
+  if [ "$(sget risk_pending_mandatory)" = "1" ] && validate_risk_pending_state "$_epm_head" "$_epm_base"; then
+    printf 'RISK_ACCEPTABLE=1\nRISK_PROMPT_MANDATORY=1\nRISK_FP=%s\nRISK_CLASSES=%s\n' \
+      "$(sget risk_pending_fp)" "$(sget risk_pending_classes)"
   fi
 }
 
@@ -307,7 +548,7 @@ resolve_knobs() {
     PROJECT_CONFIG_IGNORED_ACTIVE=1
   fi
 
-  cfg_rc=""; cfg_sb=""; cfg_mr=""; cfg_mcr=""; cfg_p3=""; cfg_rr=""; cfg_prar=""; cfg_tier=""
+  cfg_rc=""; cfg_sb=""; cfg_mr=""; cfg_mcr=""; cfg_mc=""; cfg_p3=""; cfg_rr=""; cfg_prar=""; cfg_tier=""
   ucfg=$(user_config_path)
   pcfg=""
   if [ "$PROJECT_CONFIG_IGNORED_ACTIVE" -eq 0 ]; then
@@ -334,7 +575,7 @@ resolve_knobs() {
         next if $is_proj && exists $j->{authorizedProviders};
         next unless ref($j->{knobs}) eq "HASH";
         my $kh = $j->{knobs};
-        for my $ik (qw(roundCap maxStepBacks maxRounds maxClassReopens)) {
+        for my $ik (qw(roundCap maxStepBacks maxRounds maxClassReopens maxCycles)) {
           if (defined $kh->{$ik} && !ref $kh->{$ik} && $kh->{$ik} =~ /\A[0-9]+\z/) {
             $k{$ik} = $kh->{$ik};
           }
@@ -353,6 +594,7 @@ resolve_knobs() {
       print "SB=$k{maxStepBacks}\n" if defined $k{maxStepBacks};
       print "MR=$k{maxRounds}\n" if defined $k{maxRounds};
       print "MCR=$k{maxClassReopens}\n" if defined $k{maxClassReopens};
+      print "MC=$k{maxCycles}\n" if defined $k{maxCycles};
       print "P3=$k{skipP3}\n" if defined $k{skipP3};
       print "RR=$k{requireRebased}\n" if defined $k{requireRebased};
       print "PRAR=$k{prAutoRebase}\n" if defined $k{prAutoRebase};
@@ -362,6 +604,7 @@ resolve_knobs() {
     cfg_sb=$(printf '%s\n' "$kv_out" | sed -n 's/^SB=//p' | tail -n 1)
     cfg_mr=$(printf '%s\n' "$kv_out" | sed -n 's/^MR=//p' | tail -n 1)
     cfg_mcr=$(printf '%s\n' "$kv_out" | sed -n 's/^MCR=//p' | tail -n 1)
+    cfg_mc=$(printf '%s\n' "$kv_out" | sed -n 's/^MC=//p' | tail -n 1)
     cfg_p3=$(printf '%s\n' "$kv_out" | sed -n 's/^P3=//p' | tail -n 1)
     cfg_rr=$(printf '%s\n' "$kv_out" | sed -n 's/^RR=//p' | tail -n 1)
     cfg_prar=$(printf '%s\n' "$kv_out" | sed -n 's/^PRAR=//p' | tail -n 1)
@@ -386,7 +629,7 @@ resolve_knobs() {
     CR_TIER="high-risk"
   fi
   case "$CR_TIER" in
-    high-risk) tier_rc=3; tier_mr=8; RISK_PROMPT_ROUND=4 ;;
+    high-risk) tier_rc=3; tier_mr=8; RISK_PROMPT_ROUND=2 ;;
     standard)  tier_rc=2; tier_mr=6; RISK_PROMPT_ROUND=2 ;;
     ui-light)  tier_rc=2; tier_mr=4; RISK_PROMPT_ROUND=2 ;;
     *) die "CR_LOOP_TIER must be high-risk, standard, or ui-light (got '$CR_TIER')" ;;
@@ -401,6 +644,7 @@ resolve_knobs() {
   fi
   MAX_STEP_BACKS="${CR_LOOP_MAX_STEP_BACKS:-${cfg_sb:-1}}"
   MAX_CLASS_REOPENS="${CR_LOOP_MAX_CLASS_REOPENS:-${cfg_mcr:-2}}"
+  MAX_CYCLES="${CR_LOOP_MAX_CYCLES:-${cfg_mc:-2}}"
   SKIP_P3="${CR_LOOP_SKIP_P3:-${cfg_p3:-1}}"
   REQUIRE_REBASED="${CR_LOOP_REQUIRE_REBASED:-${cfg_rr:-1}}"
   PR_AUTO_REBASE="${CR_PR_AUTO_REBASE:-${cfg_prar:-1}}"
@@ -408,6 +652,7 @@ resolve_knobs() {
   is_uint "$MAX_STEP_BACKS" || die "CR_LOOP_MAX_STEP_BACKS must be a non-negative integer (got '$MAX_STEP_BACKS')"
   is_uint "$MAX_ROUNDS" || die "CR_LOOP_MAX_ROUNDS must be a non-negative integer (got '$MAX_ROUNDS')"
   is_uint "$MAX_CLASS_REOPENS" || die "CR_LOOP_MAX_CLASS_REOPENS must be a non-negative integer (got '$MAX_CLASS_REOPENS')"
+  is_uint "$MAX_CYCLES" || die "CR_LOOP_MAX_CYCLES must be a non-negative integer (got '$MAX_CYCLES')"
   case "$SKIP_P3" in 0|1) ;; *) die "CR_LOOP_SKIP_P3 must be 0 or 1 (got '$SKIP_P3')" ;; esac
   case "$REQUIRE_REBASED" in 0|1) ;; *) die "CR_LOOP_REQUIRE_REBASED must be 0 or 1 (got '$REQUIRE_REBASED')" ;; esac
   case "$PR_AUTO_REBASE" in 0|1) ;; *) die "CR_PR_AUTO_REBASE must be 0 or 1 (got '$PR_AUTO_REBASE')" ;; esac
@@ -597,7 +842,7 @@ cmd_config_set() {
       die "knobs must be object\n" unless $h->{knobs}[0] eq "obj";
       my $kh = $h->{knobs}[1];
       for my $k (sort keys %$kh) {
-        if ($k eq "roundCap" || $k eq "maxStepBacks" || $k eq "maxRounds" || $k eq "maxClassReopens") {
+        if ($k eq "roundCap" || $k eq "maxStepBacks" || $k eq "maxRounds" || $k eq "maxClassReopens" || $k eq "maxCycles") {
           die "knobs.$k must be non-negative integer\n" unless $kh->{$k}[0] eq "num" && $kh->{$k}[2] && $kh->{$k}[1] >= 0;
         } elsif ($k eq "skipP3" || $k eq "requireRebased" || $k eq "prAutoRebase") {
           my $n = $kh->{$k};
@@ -902,7 +1147,7 @@ cmd_config_show() {
         else {
           my $kh = $h->{knobs}[1];
           for my $k (sort keys %$kh) {
-            if ($k eq "roundCap" || $k eq "maxStepBacks" || $k eq "maxRounds" || $k eq "maxClassReopens") {
+            if ($k eq "roundCap" || $k eq "maxStepBacks" || $k eq "maxRounds" || $k eq "maxClassReopens" || $k eq "maxCycles") {
               push @errors, "$prefix knobs.$k must be non-negative integer" unless $kh->{$k}[0] eq "num" && $kh->{$k}[2] && $kh->{$k}[1] >= 0;
             } elsif ($k eq "skipP3" || $k eq "requireRebased" || $k eq "prAutoRebase") {
               my $n = $kh->{$k};
@@ -1677,6 +1922,7 @@ routine_ready() {
 
 cmd_init() {
   resolve_paths
+  recover_staged_reset
   routine=0
   ign_set=""; tier_set=""; sb_text=""; sb_file=""; sb_text_set=0; sb_file_set=0
   while [ $# -gt 0 ]; do
@@ -1696,7 +1942,7 @@ cmd_init() {
   if [ "$routine" = 1 ]; then
     case "$tier_set" in standard|ui-light) ;; *) die "init: --routine requires --tier standard or ui-light" ;; esac
     [ "${CR_LOOP_TIER:-}" != high-risk ] || die "init: high-risk cannot opt into --routine"
-    if [ -f "$STATE" ] && [ "$(sget routine_review)" != 1 ]; then
+    if [ -f "$STATE" ] && [ "$(sget routine_review)" != 1 ] && [ "$(sget reset_pending_init)" != 1 ]; then
       die "init: cannot weaken an existing review with --routine"
     fi
   fi
@@ -1712,7 +1958,8 @@ cmd_init() {
   elif [ "$sb_file_set" -eq 1 ]; then
     save_scope_brief file "$sb_file"
   fi
-  if [ -n "$ign_set" ] || [ -n "$tier_set" ]; then
+  _init_clear_rpi=0; [ "$(sget reset_pending_init)" = "1" ] && _init_clear_rpi=1
+  if [ -n "$ign_set" ] || [ -n "$tier_set" ] || [ "$_init_clear_rpi" -eq 1 ]; then
     [ ! -L "$STATE" ] && [ ! -d "$STATE" ] || die "init: invalid state target $STATE"
     stmp="$STATE.tmp.$$"
     set --
@@ -1723,20 +1970,22 @@ cmd_init() {
     elif [ "$routine" = 1 ]; then
       set -- "$@" "routine_review=1"
     fi
+    if [ "$_init_clear_rpi" -eq 1 ]; then set -- "$@" "reset_pending_init="; fi
     build_state_file "$stmp" "$@"
     mv "$stmp" "$STATE" || { rm -f "$stmp"; die "init: failed saving branch settings"; }
   fi
   resolve_knobs "$ign_set"
   read_convergence
+  branch_cycle_counts
   printf 'ROUTINE_REVIEW=%s\n' "$(snum routine_review)"
   ucfg=$(user_config_path)
   sb_set=0; [ -f "$STATE_DIR/scope-brief.md" ] && [ ! -L "$STATE_DIR/scope-brief.md" ] && [ -s "$STATE_DIR/scope-brief.md" ] && sb_set=1
   printf 'T3_CR_VERSION=%s\nBRANCH=%s\nSTATE_DIR=%s\nLEDGER=%s\n' "$SELF_VERSION" "$BRANCH" "$STATE_DIR" "$LEDGER"
   printf 'USER_CONFIG=%s\nCONFIGURED=%s\nPROJECT_CONFIG_IGNORED=%s\nSCOPE_BRIEF_SET=%s\n' "$ucfg" "$([ -f "$ucfg" ] && echo 1 || echo 0)" "$PROJECT_CONFIG_IGNORED_ACTIVE" "$sb_set"
-  printf 'CR_LOOP_TIER=%s\nRISK_PROMPT_ROUND=%s\nROUND_CAP=%s\nMAX_STEP_BACKS=%s\nMAX_ROUNDS=%s\nMAX_CLASS_REOPENS=%s\nSKIP_P3=%s\nREQUIRE_REBASED=%s\nPR_AUTO_REBASE=%s\n' \
-    "$CR_TIER" "$RISK_PROMPT_ROUND" "$ROUND_CAP" "$MAX_STEP_BACKS" "$MAX_ROUNDS" "$MAX_CLASS_REOPENS" "$SKIP_P3" "$REQUIRE_REBASED" "$PR_AUTO_REBASE"
-  printf 'ROUNDS_TOTAL=%s\nROUNDS_IN_CYCLE=%s\nDIRTY_SINCE_STEP_BACK=%s\nSTEP_BACKS_DONE=%s\n' \
-    "$(snum rounds_total)" "$(snum rounds_in_cycle)" "$(snum dirty_since_step_back)" "$(snum step_backs_done)"
+  printf 'CR_LOOP_TIER=%s\nRISK_PROMPT_ROUND=%s\nROUND_CAP=%s\nMAX_STEP_BACKS=%s\nMAX_ROUNDS=%s\nMAX_CLASS_REOPENS=%s\nMAX_CYCLES=%s\nSKIP_P3=%s\nREQUIRE_REBASED=%s\nPR_AUTO_REBASE=%s\n' \
+    "$CR_TIER" "$RISK_PROMPT_ROUND" "$ROUND_CAP" "$MAX_STEP_BACKS" "$MAX_ROUNDS" "$MAX_CLASS_REOPENS" "$MAX_CYCLES" "$SKIP_P3" "$REQUIRE_REBASED" "$PR_AUTO_REBASE"
+  printf 'ROUNDS_TOTAL=%s\nROUNDS_IN_CYCLE=%s\nCYCLES_STARTED=%s\nCYCLES_COMPLETED=%s\nCYCLES_IN_BRANCH=%s/%s\nDIRTY_SINCE_STEP_BACK=%s\nSTEP_BACKS_DONE=%s\n' \
+    "$(snum rounds_total)" "$(snum rounds_in_cycle)" "$C_STARTED" "$C_COMPLETED" "$CYCLES_USED" "$MAX_CYCLES" "$(snum dirty_since_step_back)" "$(snum step_backs_done)"
   printf 'CLEAN_STREAK=%s\nLAST_CLEAN_HEAD=%s\nLAST_CLEAN_MODE=%s\nLAST_REVIEWED_HEAD=%s\nCONVERGED_HEAD=%s\nCONVERGED_BASE_SHA=%s\nCLASSES=%s\n' \
     "$(snum clean_streak)" "$(sget last_clean_head)" "$(sget last_clean_mode)" "$(sget last_reviewed_head)" "$conv_head" "$conv_base" "$(( $(snum next_class_id) - 1 ))"
   ar="$ACTIVE_ROUND"
@@ -1810,9 +2059,9 @@ cmd_next() {
   ric=$(snum rounds_in_cycle)
   last=$(sget last_reviewed_head); lrb=$(sget last_reviewed_base_sha)
   lcm=$(sget last_clean_mode)
-  read_convergence
+  eval_cycle_budget "$head" "$base_sha" "$cs" ""
 
-  # Priority 3: already converged on this exact HEAD/base/policy
+  # Priority 3a: already recorded convergence on this exact HEAD/base/policy
   if [ "$cs_explicit" -eq 0 ]; then
     if [ -n "$bch" ] && [ "$bch" = "$head" ] && { [ -z "$base_sha" ] || [ "$bcb" = "$base_sha" ]; }; then
       printf 'PURPOSE=converged\nMODE=converged\nCONVERGENCE_RECORDED=1\nCLEAN_STREAK=%s\nCONVERGED_HEAD=%s\nCONVERGED_BASE_SHA=%s\nREASON=recorded convergence already holds for this HEAD/base/policy\n' \
@@ -1826,6 +2075,36 @@ cmd_next() {
         "$cs" "$prh" "$prb"
       return 0
     fi
+    # Priority 3a2: unrecorded post-rebase confirmation ready -> direct mark-converged --post-rebase
+    if [ "$CB_POST_REBASE_READY" -eq 1 ]; then
+      printf 'PURPOSE=converged\nMODE=converged\nCONVERGENCE_RECORDED=0\nPOST_REBASE_READY=1\nCLEAN_STREAK=%s\nCONVERGED_HEAD=%s\nCONVERGED_BASE_SHA=%s\nREASON=post-rebase confirmation passed on this HEAD/base/policy — run mark-converged --post-rebase before step 8\n' \
+        "$cs" "$head" "$(sget last_clean_base_sha)"
+      return 0
+    fi
+  fi
+
+  # Priority 3b: pending 4h rule-file human approval on this exact HEAD/base/policy
+  rp_v=$(sget rules_pending_verdict); rp_r=$(sget rules_pending_round)
+  rp_h=$(sget rules_pending_head); rp_b=$(sget rules_pending_base_sha); rp_p=$(sget rules_pending_skip_p3)
+  rp_purp=$(sget rules_pending_purpose)
+  if [ "$cs_explicit" -eq 0 ] && [ "$CB_OVER_BUDGET" -eq 0 ] && { [ "$rp_purp" = "post-rebase-confirmation" ] || [ "$CB_CAP_NEW_BLOCKED" -eq 0 ]; } && \
+     [ "$rp_v" = "needs-human" ] && [ -n "$rp_r" ] && [ "$rp_r" = "$(snum latest_finished_round)" ] && [ "$rp_h" = "$head" ] && [ "$rp_p" = "$SKIP_P3" ] && { [ -z "$base_sha" ] || [ "$rp_b" = "$base_sha" ]; }; then
+    printf 'PURPOSE=needs-human\nMODE=needs-human\nRULES_FP=%s\nREASON=rule-file edits awaiting human ack-rules before continuing\n' "$(sget rules_pending_fp)"
+    return 0
+  fi
+
+  # Priority 3c2: branch-level cross-cycle hard cap -> stop (forbid starting or continuing an over-budget ordinary cycle)
+  if [ "$CB_BLOCKS_ORDINARY" -eq 1 ]; then
+    printf 'PURPOSE=stop\nMODE=stop\nSTOP_REQUIRED=1\nSTOP_REASON=max-cycles-reached\nCYCLES_IN_BRANCH=%s/%s\nCYCLES_STARTED=%s\nCYCLES_COMPLETED=%s\n' \
+      "$CYCLES_USED" "$MAX_CYCLES" "$C_STARTED" "$C_COMPLETED"
+    [ "$cs_explicit" -eq 0 ] && emit_pending_mandatory_4r "$head" "$base_sha"
+    printf 'REASON=branch reached hard cross-cycle budget (%s/%s) — run diagnose --base for executable exits (no new cycle)\n' \
+      "$CYCLES_USED" "$MAX_CYCLES"
+    return 0
+  fi
+
+  # Priority 3a3: unrecorded ordinary convergence ready (within budget)
+  if [ "$cs_explicit" -eq 0 ]; then
     if routine_ready "$cs" "$base_sha"; then
       printf 'PURPOSE=converged\nMODE=converged\nCONVERGENCE_RECORDED=0\nCLEAN_STREAK=1\nCONVERGED_HEAD=%s\nCONVERGED_BASE_SHA=%s\nROUTINE_BASIS=%s\n' \
         "$head" "$base_sha" "$(sget routine_basis)"
@@ -1838,14 +2117,6 @@ cmd_next() {
     fi
   fi
 
-  # Priority 3b: pending 4h rule-file human approval on this exact HEAD/base/policy
-  rp_v=$(sget rules_pending_verdict); rp_r=$(sget rules_pending_round)
-  rp_h=$(sget rules_pending_head); rp_b=$(sget rules_pending_base_sha); rp_p=$(sget rules_pending_skip_p3)
-  if [ "$cs_explicit" -eq 0 ] && [ "$rp_v" = "needs-human" ] && [ -n "$rp_r" ] && [ "$rp_r" = "$(snum latest_finished_round)" ] && [ "$rp_h" = "$head" ] && [ "$rp_p" = "$SKIP_P3" ] && { [ -z "$base_sha" ] || [ "$rp_b" = "$base_sha" ]; }; then
-    printf 'PURPOSE=needs-human\nMODE=needs-human\nRULES_FP=%s\nREASON=rule-file edits awaiting human ack-rules before continuing\n' "$(sget rules_pending_fp)"
-    return 0
-  fi
-
   # Priority 3c: 4r post-accept-risk confirmation round on this exact HEAD/base/policy (must not be preempted by ROUND_CAP)
   rc_h=$(sget risk_confirm_head); rc_b=$(sget risk_confirm_base_sha); rc_p=$(sget risk_confirm_skip_p3)
   if [ "$cs_explicit" -eq 0 ] && [ "$cs" -ge 1 ] && [ -n "$rc_h" ] && [ "$rc_h" = "$head" ] && [ "$rc_p" = "$SKIP_P3" ] && { [ -z "$base_sha" ] || [ "$rc_b" = "$base_sha" ]; }; then
@@ -1855,8 +2126,19 @@ cmd_next() {
 
   # Priority 3d: hard total-round budget per cycle -> stop (allow a single confirmation-full if cs >= 1)
   if [ "$MAX_ROUNDS" -gt 0 ] && [ "$cs" -eq 0 ] && [ "$ric" -ge "$MAX_ROUNDS" ]; then
-    printf 'PURPOSE=stop\nMODE=stop\nSTOP_REASON=max-rounds-reached\nROUNDS_IN_CYCLE=%s/%s\nREASON=cycle reached hard round budget (%s/%s) — run diagnose and choose a root-cause exit (no inertial +1)\n' \
-      "$ric" "$MAX_ROUNDS" "$ric" "$MAX_ROUNDS"
+    if [ "$MAX_CYCLES" -gt 0 ] && [ "$CYCLES_USED" -ge "$MAX_CYCLES" ]; then
+      printf 'PURPOSE=stop\nMODE=stop\nSTOP_REQUIRED=1\nSTOP_REASON=max-cycles-reached\nUNDERLYING_STOP_REASON=max-rounds-reached\nCYCLES_IN_BRANCH=%s/%s\nCYCLES_STARTED=%s\nCYCLES_COMPLETED=%s\nROUNDS_IN_CYCLE=%s/%s\n' \
+        "$CYCLES_USED" "$MAX_CYCLES" "$C_STARTED" "$C_COMPLETED" "$ric" "$MAX_ROUNDS"
+      [ "$cs_explicit" -eq 0 ] && emit_pending_mandatory_4r "$head" "$base_sha"
+      printf 'REASON=final allowed cycle (%s/%s) reached hard round budget (%s/%s) — run diagnose --base for executable exits (no new cycle)\n' \
+        "$CYCLES_USED" "$MAX_CYCLES" "$ric" "$MAX_ROUNDS"
+    else
+      printf 'PURPOSE=stop\nMODE=stop\nSTOP_REQUIRED=1\nSTOP_REASON=max-rounds-reached\nCYCLES_IN_BRANCH=%s/%s\nROUNDS_IN_CYCLE=%s/%s\n' \
+        "$CYCLES_USED" "$MAX_CYCLES" "$ric" "$MAX_ROUNDS"
+      [ "$cs_explicit" -eq 0 ] && emit_pending_mandatory_4r "$head" "$base_sha"
+      printf 'REASON=cycle reached hard round budget (%s/%s) — run diagnose and choose a root-cause exit (no inertial +1)\n' \
+        "$ric" "$MAX_ROUNDS"
+    fi
     return 0
   fi
 
@@ -1868,9 +2150,16 @@ cmd_next() {
   if [ "$ROUND_CAP" -gt 0 ] && { [ "$dsb" -ge "$ROUND_CAP" ] || [ -n "$rb" ]; }; then
     if [ "$sbd" -lt "$MAX_STEP_BACKS" ]; then
       if [ "$MAX_ROUNDS" -gt 0 ] && [ "$(( ric + 1 ))" -ge "$MAX_ROUNDS" ]; then
-        printf 'PURPOSE=stop\nMODE=stop\nSTOP_REASON=max-rounds-reached\nROUNDS_IN_CYCLE=%s/%s\n' "$ric" "$MAX_ROUNDS"
+        if [ "$MAX_CYCLES" -gt 0 ] && [ "$CYCLES_USED" -ge "$MAX_CYCLES" ]; then
+          printf 'PURPOSE=stop\nMODE=stop\nSTOP_REQUIRED=1\nSTOP_REASON=max-cycles-reached\nUNDERLYING_STOP_REASON=max-rounds-reached\nCYCLES_IN_BRANCH=%s/%s\nCYCLES_STARTED=%s\nCYCLES_COMPLETED=%s\nROUNDS_IN_CYCLE=%s/%s\n' \
+            "$CYCLES_USED" "$MAX_CYCLES" "$C_STARTED" "$C_COMPLETED" "$ric" "$MAX_ROUNDS"
+        else
+          printf 'PURPOSE=stop\nMODE=stop\nSTOP_REQUIRED=1\nSTOP_REASON=max-rounds-reached\nCYCLES_IN_BRANCH=%s/%s\nROUNDS_IN_CYCLE=%s/%s\n' \
+            "$CYCLES_USED" "$MAX_CYCLES" "$ric" "$MAX_ROUNDS"
+        fi
         [ -n "$rb" ] && printf 'REOPEN_BREACHED=%s\n' "$rb"
-        printf 'REASON=only 1 round left in cycle budget (%s/%s) — insufficient for step-back plus verification; run diagnose --base and choose a root-cause exit\n' "$ric" "$MAX_ROUNDS"
+        [ "$cs_explicit" -eq 0 ] && emit_pending_mandatory_4r "$head" "$base_sha"
+        printf 'REASON=only 1 round left in cycle budget (%s/%s) — insufficient for step-back plus verification; run diagnose --base for executable exits\n' "$ric" "$MAX_ROUNDS"
       elif [ -n "$rb" ] && [ "$dsb" -lt "$ROUND_CAP" ]; then
         printf 'PURPOSE=step-back\nMODE=step-back\nPROFILE=council\nREOPEN_BREACHED=%s\nREASON=per-class reopen breaker triggered (%s >= %s reopens since last step-back)\n' \
           "$rb" "$rb" "$MAX_CLASS_REOPENS"
@@ -1880,12 +2169,27 @@ cmd_next() {
         printf 'REASON=%s dirty rounds since last step-back (cap %s)\n' "$dsb" "$ROUND_CAP"
       fi
     else
+      _p4_reason="step-back-exhausted"
       if [ -n "$rb" ] && [ "$dsb" -lt "$ROUND_CAP" ]; then
-        printf 'PURPOSE=stop\nMODE=stop\nSTOP_REASON=class-reopen-exhausted\nREOPEN_BREACHED=%s\nREASON=class-reopen-exhausted (%s >= %s reopens; %s/%s step-backs used)\n' \
-          "$rb" "$rb" "$MAX_CLASS_REOPENS" "$sbd" "$MAX_STEP_BACKS"
-      else
-        printf 'PURPOSE=stop\nMODE=stop\nSTOP_REASON=step-back-exhausted\n'
+        _p4_reason="class-reopen-exhausted"
+      fi
+      if [ "$MAX_CYCLES" -gt 0 ] && [ "$CYCLES_USED" -ge "$MAX_CYCLES" ]; then
+        printf 'PURPOSE=stop\nMODE=stop\nSTOP_REQUIRED=1\nSTOP_REASON=max-cycles-reached\nUNDERLYING_STOP_REASON=%s\nCYCLES_IN_BRANCH=%s/%s\nCYCLES_STARTED=%s\nCYCLES_COMPLETED=%s\n' \
+          "$_p4_reason" "$CYCLES_USED" "$MAX_CYCLES" "$C_STARTED" "$C_COMPLETED"
         [ -n "$rb" ] && printf 'REOPEN_BREACHED=%s\n' "$rb"
+        [ "$cs_explicit" -eq 0 ] && emit_pending_mandatory_4r "$head" "$base_sha"
+        printf 'REASON=final allowed cycle (%s/%s) exhausted (%s; %s/%s step-backs used) — run diagnose --base for executable exits (no new cycle)\n' \
+          "$CYCLES_USED" "$MAX_CYCLES" "$_p4_reason" "$sbd" "$MAX_STEP_BACKS"
+      elif [ "$_p4_reason" = "class-reopen-exhausted" ]; then
+        printf 'PURPOSE=stop\nMODE=stop\nSTOP_REQUIRED=1\nSTOP_REASON=class-reopen-exhausted\nCYCLES_IN_BRANCH=%s/%s\nREOPEN_BREACHED=%s\n' \
+          "$CYCLES_USED" "$MAX_CYCLES" "$rb"
+        [ "$cs_explicit" -eq 0 ] && emit_pending_mandatory_4r "$head" "$base_sha"
+        printf 'REASON=class-reopen-exhausted (%s >= %s reopens; %s/%s step-backs used)\n' "$rb" "$MAX_CLASS_REOPENS" "$sbd" "$MAX_STEP_BACKS"
+      else
+        printf 'PURPOSE=stop\nMODE=stop\nSTOP_REQUIRED=1\nSTOP_REASON=step-back-exhausted\nCYCLES_IN_BRANCH=%s/%s\n' \
+          "$CYCLES_USED" "$MAX_CYCLES"
+        [ -n "$rb" ] && printf 'REOPEN_BREACHED=%s\n' "$rb"
+        [ "$cs_explicit" -eq 0 ] && emit_pending_mandatory_4r "$head" "$base_sha"
         printf 'REASON=step-back-exhausted (%s/%s step-backs used, %s dirty rounds since)\n' "$sbd" "$MAX_STEP_BACKS" "$dsb"
       fi
     fi
@@ -1899,14 +2203,18 @@ cmd_next() {
   fi
 
   # Priority 6: new convergence cycle, material base switch, or last_reviewed_head lost ancestry -> initial-full (council)
-  if [ "$ric" -eq 0 ] || [ -z "$last" ] || { [ -n "$base_sha" ] && [ -n "$lrb" ] && [ "$lrb" != "$base_sha" ]; } || ! git merge-base --is-ancestor "$last" "$head" 2>/dev/null; then
-    printf 'PURPOSE=initial-full\nMODE=full\nPROFILE=council\nREASON=new convergence cycle, base switch, or rewritten history\n'
+  if [ "$CB_CYCLE_OPEN" -eq 0 ] || [ "$ric" -eq 0 ] || [ -z "$last" ] || { [ -n "$base_sha" ] && [ -n "$lrb" ] && [ "$lrb" != "$base_sha" ]; } || ! git merge-base --is-ancestor "$last" "$head" 2>/dev/null; then
+    printf 'PURPOSE=initial-full\nMODE=full\nPROFILE=council\n'
+    [ "$cs_explicit" -eq 0 ] && emit_pending_mandatory_4r "$head" "$base_sha"
+    printf 'REASON=new convergence cycle, base switch, or rewritten history\n'
     return 0
   fi
 
   # Priority 7: same HEAD after a dirty/unacked round with no new commit
   if [ "$last" = "$head" ]; then
-    printf 'PURPOSE=full\nMODE=full\nPROFILE=default\nREASON=HEAD unchanged since last dirty/unacked round\n'
+    printf 'PURPOSE=full\nMODE=full\nPROFILE=default\n'
+    [ "$cs_explicit" -eq 0 ] && emit_pending_mandatory_4r "$head" "$base_sha"
+    printf 'REASON=HEAD unchanged since last dirty/unacked round\n'
     return 0
   fi
 
@@ -2047,10 +2355,18 @@ cmd_prepare() {
 
   base_sha=$(git rev-parse --verify --quiet "$base^{commit}") || die "prepare: --base '$base' does not resolve"
   head=$(git rev-parse HEAD) || die "prepare: cannot resolve HEAD"
-  if [ "$purpose" = "post-rebase-confirmation" ] && [ "$(sget rel_rebased_in_8_0)" = "1" ]; then
-    _p_rel_tb=$(sget rel_target_base_sha)
-    if [ -n "$_p_rel_tb" ] && [ "$base_sha" != "$_p_rel_tb" ]; then
-      die "prepare: post-rebase-confirmation --base ($base_sha) does not match Step 8.0 target ($_p_rel_tb) — resolve release-state before running confirmation"
+  if [ "$purpose" = "post-rebase-confirmation" ]; then
+    if [ "$(sget rel_rebased_in_8_0)" = "1" ]; then
+      _p_rel_tb=$(sget rel_target_base_sha)
+      if [ -n "$_p_rel_tb" ] && [ "$base_sha" != "$_p_rel_tb" ]; then
+        die "prepare: post-rebase-confirmation --base ($base_sha) does not match Step 8.0 target ($_p_rel_tb) — resolve release-state before running confirmation"
+      fi
+    fi
+  else
+    _prep_cs=$(effective_persisted_streak "$head" "$base_sha")
+    eval_cycle_budget "$head" "$base_sha" "$_prep_cs" "$purpose"
+    if [ "$CB_OVER_BUDGET" -eq 1 ] || [ "$CB_CAP_NEW_BLOCKED" -eq 1 ]; then
+      die "prepare: branch reached hard cross-cycle budget ($CYCLES_USED/$MAX_CYCLES; STOP_REASON=max-cycles-reached) — run diagnose --base for executable exits"
     fi
   fi
   if [ "$mode" = "incremental" ]; then
@@ -2117,9 +2433,9 @@ cmd_prepare() {
 
   stmp="$STATE.tmp.$$"
   if [ -n "$ign_arg" ]; then
-    build_state_file "$stmp" "rounds_started=$n" "active_round_dir=$d" "ignore_project_config=$ign_arg"
+    build_state_file "$stmp" "rounds_started=$n" "active_round_dir=$d" "ignore_project_config=$ign_arg" "reset_pending_init="
   else
-    build_state_file "$stmp" "rounds_started=$n" "active_round_dir=$d"
+    build_state_file "$stmp" "rounds_started=$n" "active_round_dir=$d" "reset_pending_init="
   fi
   mv "$stmp" "$STATE" || { rm -f "$stmp"; die "prepare: cannot update state"; }
   observe_cr prepare "$d"
@@ -3305,22 +3621,60 @@ cmd_finish() {
     fi
   fi
 
-  new_rounds_total=$(( $(snum rounds_total) + 1 ))
-  new_ric=$(( $(snum rounds_in_cycle) + 1 ))
-  new_dsb=$(snum dirty_since_step_back); new_sbd=$(snum step_backs_done)
-  if [ "$mode" = "step-back" ]; then
-    new_sbd=$(( new_sbd + 1 )); new_dsb=0
-  elif [ "$verdict" = "dirty" ]; then
-    new_dsb=$(( new_dsb + 1 ))
+  prev_ric=$(snum rounds_in_cycle)
+  prev_copen=$(is_cycle_open)
+  is_cycle_round=1
+  [ "$purpose" = "post-rebase-confirmation" ] && is_cycle_round=0
+  esc_upgrade_finish=0
+  if [ "$purpose" = "confirmation-full" ] && [ "$prev_copen" -eq 0 ] && [ "$(snum clean_streak)" -ge 1 ] && \
+     [ "$(sget last_clean_head)" = "$reviewed" ] && [ "$(sget last_clean_base_sha)" = "$rbase" ] && [ "$(sget last_clean_skip_p3)" = "$SKIP_P3" ] && \
+     [ "$(sget base_converged_head)" = "$reviewed" ] && [ "$(sget base_converged_base_sha)" = "$rbase" ] && \
+     [ "$(sget base_converged_skip_p3)" = "routine-v1:$SKIP_P3" ] && ! routine_enabled; then
+    esc_upgrade_finish=1
   fi
+  branch_cycle_counts
+  new_c_started="$C_STARTED"
+  new_c_completed="$C_COMPLETED"
+  new_copen="$prev_copen"
+  new_ric="$prev_ric"
+  new_dsb=$(snum dirty_since_step_back); new_sbd=$(snum step_backs_done)
+  if [ "$is_cycle_round" -eq 1 ]; then
+    if [ "$esc_upgrade_finish" -eq 1 ]; then
+      if [ "$verdict" = "dirty" ]; then
+        new_copen=1
+        new_ric=$(( prev_ric + 1 ))
+        new_dsb=$(( new_dsb + 1 ))
+        if [ "$new_c_completed" -gt 0 ]; then
+          new_c_completed=$(( new_c_completed - 1 ))
+        fi
+      fi
+    else
+      if [ "$prev_copen" -eq 0 ]; then
+        new_c_started=$(( C_STARTED + 1 ))
+      fi
+      new_copen=1
+      new_ric=$(( prev_ric + 1 ))
+      if [ "$mode" = "step-back" ]; then
+        new_sbd=$(( new_sbd + 1 )); new_dsb=0
+      elif [ "$verdict" = "dirty" ]; then
+        new_dsb=$(( new_dsb + 1 ))
+      fi
+    fi
+  fi
+  new_cycles_used="$new_c_started"
+  if [ "$new_c_completed" -gt "$new_cycles_used" ]; then
+    new_cycles_used="$new_c_completed"
+  fi
+  new_rounds_total=$(( $(snum rounds_total) + 1 ))
 
   new_cs=$(snum clean_streak)
   new_lch=$(sget last_clean_head); new_lcb=$(sget last_clean_base_sha)
   new_lcp=$(sget last_clean_skip_p3); new_lcm=$(sget last_clean_mode)
+  new_lcpurp=$(sget last_clean_purpose)
   new_bch=$(sget base_converged_head); new_bcb=$(sget base_converged_base_sha)
   new_bcp=$(sget base_converged_skip_p3); new_bcr=$(sget base_converged_round)
   new_prh=$(sget post_rebase_confirmed_head); new_prb=$(sget post_rebase_confirmed_base_sha); new_prp=$(sget post_rebase_confirmed_skip_p3); new_prr=$(sget post_rebase_confirmed_round)
-  rp_fp=""; rp_verdict=""; rp_round=""; rp_head=""; rp_base=""; rp_p3=""; rp_mode=""; rp_tf=""; rp_hm=""; rp_raf=""
+  rp_fp=""; rp_verdict=""; rp_round=""; rp_head=""; rp_base=""; rp_p3=""; rp_mode=""; rp_purpose=""; rp_tf=""; rp_hm=""; rp_raf=""
   rk_fp=""; rk_round=""; rk_head=""; rk_base=""; rk_p3=""; rk_mode=""; rk_purpose=""; rk_tf=""; rk_hm=""; rk_classes=""; rk_ro=""; rk_rfp=""
   rk_pbch=""; rk_pbcb=""; rk_pbcp=""; rk_pbcr=""
   p1_appeal_eligible=0; p1_appeal_classes=""
@@ -3342,11 +3696,11 @@ cmd_finish() {
       else
         new_cs=1
       fi
-      new_lch="$reviewed"; new_lcb="$rbase"; new_lcp="$SKIP_P3"; new_lcm="$mode"
+      new_lch="$reviewed"; new_lcb="$rbase"; new_lcp="$SKIP_P3"; new_lcm="$mode"; new_lcpurp="$purpose"
       ;;
     needs-human)
       rp_fp="$rules_fp"; rp_verdict="needs-human"; rp_round="$n"
-      rp_head="$reviewed"; rp_base="$rbase"; rp_p3="$SKIP_P3"; rp_mode="$mode"
+      rp_head="$reviewed"; rp_base="$rbase"; rp_p3="$SKIP_P3"; rp_mode="$mode"; rp_purpose="$purpose"
       rp_tf="$cur_tf"; rp_hm="$cur_hm"
       ;;
     dirty)
@@ -3359,7 +3713,7 @@ cmd_finish() {
       if [ -n "$dispute_classes" ] && [ "$purpose" = "post-rebase-confirmation" ]; then
         disp_pbch="$new_bch"; disp_pbcb="$new_bcb"; disp_pbcp="$new_bcp"; disp_pbcr="$new_bcr"
       fi
-      new_cs=0; new_lch=""; new_lcb=""; new_lcp=""; new_lcm=""
+      new_cs=0; new_lch=""; new_lcb=""; new_lcp=""; new_lcm=""; new_lcpurp=""
       new_bch=""; new_bcb=""; new_bcp=""; new_bcr=""
       new_prh=""; new_prb=""; new_prp=""; new_prr=""
       if [ -n "$dispute_classes" ]; then
@@ -3444,18 +3798,26 @@ cmd_finish() {
     print join(",", @ids);
   ' -- "$frag" "$SKIP_P3")
   conf_new_p2_only=0
+  conf_p2_only=0
   case "$purpose" in
     confirmation-full|post-rebase-confirmation)
-      if [ "$verdict" = "dirty" ] && [ "$c0" -eq 0 ] && [ "$c1" -eq 0 ] && [ "$c2" -gt 0 ] && [ -z "$blocking_reopened" ]; then
-        conf_new_p2_only=1
+      if [ "$verdict" = "dirty" ] && [ "$c0" -eq 0 ] && [ "$c1" -eq 0 ] && [ "$c2" -gt 0 ]; then
+        conf_p2_only=1
+        if [ -z "$blocking_reopened" ]; then
+          conf_new_p2_only=1
+        fi
       fi
       ;;
   esac
   risk_prompt_mandatory=0
-  if [ "$risk_acceptable" = "1" ] && { [ "$conf_new_p2_only" = "1" ] || [ "$new_ric" -ge "$RISK_PROMPT_ROUND" ]; }; then
+  if [ "$risk_acceptable" = "1" ] && { [ "$conf_p2_only" = "1" ] || [ "$new_ric" -ge "$RISK_PROMPT_ROUND" ]; }; then
     risk_prompt_mandatory=1
   fi
-  stop_required=0; stop_reason=""
+  rk_mand=""
+  if [ "$risk_acceptable" = "1" ]; then
+    rk_mand="$risk_prompt_mandatory"
+  fi
+  stop_required=0; stop_reason=""; underlying_stop_reason=""
   if [ "$verdict" = "dirty" ]; then
     if [ "$MAX_ROUNDS" -gt 0 ] && [ "$new_ric" -ge "$MAX_ROUNDS" ]; then
       stop_required=1; stop_reason=max-rounds-reached
@@ -3471,6 +3833,21 @@ cmd_finish() {
         stop_required=1; stop_reason=max-rounds-reached
       fi
     fi
+    if [ "$MAX_CYCLES" -gt 0 ]; then
+      if [ "$new_cycles_used" -gt "$MAX_CYCLES" ]; then
+        if [ "$stop_required" = "1" ] && [ "$stop_reason" != "max-cycles-reached" ]; then
+          underlying_stop_reason="$stop_reason"
+        fi
+        stop_required=1; stop_reason=max-cycles-reached
+      elif [ "$stop_required" = "1" ] && [ "$new_cycles_used" -ge "$MAX_CYCLES" ]; then
+        underlying_stop_reason="$stop_reason"
+        stop_reason=max-cycles-reached
+      elif [ "$purpose" = "post-rebase-confirmation" ] && [ "$new_cycles_used" -ge "$MAX_CYCLES" ]; then
+        stop_required=1; stop_reason=max-cycles-reached
+      fi
+    fi
+  elif [ "$is_cycle_round" -eq 1 ] && [ "$MAX_CYCLES" -gt 0 ] && [ "$new_cycles_used" -gt "$MAX_CYCLES" ]; then
+    stop_required=1; stop_reason=max-cycles-reached
   fi
 
   cur_diff_lines=$(count_diff_lines "$rbase" "$reviewed")
@@ -3499,6 +3876,9 @@ cmd_finish() {
     "next_class_id=$new_next_id" \
     "rounds_total=$new_rounds_total" \
     "rounds_in_cycle=$new_ric" \
+    "cycle_open=$new_copen" \
+    "cycles_started=$new_c_started" \
+    "cycles_completed=$new_c_completed" \
     "latest_finished_round=$n" \
     "last_reviewed_head=$reviewed" \
     "last_reviewed_base_sha=$rbase" \
@@ -3516,6 +3896,7 @@ cmd_finish() {
     "last_clean_base_sha=$new_lcb" \
     "last_clean_skip_p3=$new_lcp" \
     "last_clean_mode=$new_lcm" \
+    "last_clean_purpose=$new_lcpurp" \
     "base_converged_head=$new_bch" \
     "base_converged_base_sha=$new_bcb" \
     "base_converged_skip_p3=$new_bcp" \
@@ -3531,6 +3912,7 @@ cmd_finish() {
     "rules_pending_base_sha=$rp_base" \
     "rules_pending_skip_p3=$rp_p3" \
     "rules_pending_mode=$rp_mode" \
+    "rules_pending_purpose=$rp_purpose" \
     "rules_pending_tree_fp=$rp_tf" \
     "rules_pending_head_moves=$rp_hm" \
     "rules_pending_risk_accepted_full=$rp_raf" \
@@ -3541,6 +3923,7 @@ cmd_finish() {
     "risk_pending_skip_p3=$rk_p3" \
     "risk_pending_mode=$rk_mode" \
     "risk_pending_purpose=$rk_purpose" \
+    "risk_pending_mandatory=$rk_mand" \
     "risk_pending_tree_fp=$rk_tf" \
     "risk_pending_head_moves=$rk_hm" \
     "risk_pending_classes=$rk_classes" \
@@ -3613,8 +3996,9 @@ cmd_finish() {
     printf 'BASELINE_DIFF_LINES=%s\nCURRENT_DIFF_LINES=%s\nDIFF_BLOAT_RATIO=%s\nDIFF_BLOAT_WARNING=%s\n' \
       "$base_diff_lines" "$cur_diff_lines" "$diff_bloat_ratio" "$diff_bloat_warning"
     printf 'STOP_REQUIRED=%s\nSTOP_REASON=%s\n' "$stop_required" "$stop_reason"
-    printf 'ROUNDS_IN_CYCLE=%s/%s\nDIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nCLEAN_STREAK=%s\n' \
-      "$new_ric" "$MAX_ROUNDS" "$new_dsb" "$ROUND_CAP" "$new_sbd" "$MAX_STEP_BACKS" "$new_cs"
+    [ -n "$underlying_stop_reason" ] && printf 'UNDERLYING_STOP_REASON=%s\n' "$underlying_stop_reason"
+    printf 'ROUNDS_IN_CYCLE=%s/%s\nCYCLES_IN_BRANCH=%s/%s\nCYCLES_STARTED=%s\nCYCLES_COMPLETED=%s\nDIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nCLEAN_STREAK=%s\n' \
+      "$new_ric" "$MAX_ROUNDS" "$new_cycles_used" "$MAX_CYCLES" "$new_c_started" "$new_c_completed" "$new_dsb" "$ROUND_CAP" "$new_sbd" "$MAX_STEP_BACKS" "$new_cs"
     printf 'REVIEWED_HEAD=%s\nBASE_SHA=%s\nRESULT=%s\nRESULT_JSON=%s\nLEDGER=%s\n' \
       "$reviewed" "$rbase" "$md" "$res" "$LEDGER"
     if [ -n "$slot_chk" ]; then printf 'ABSENT_SLOTS=%s\n' "$slot_chk"; fi
@@ -3659,6 +4043,7 @@ cmd_ack_rules() {
 
   phead=$(sget rules_pending_head); pbase=$(sget rules_pending_base_sha)
   pp3=$(sget rules_pending_skip_p3); pmode=$(sget rules_pending_mode)
+  ppurpose=$(sget rules_pending_purpose)
   ptf=$(sget rules_pending_tree_fp); phm=$(sget rules_pending_head_moves)
 
   head=$(git rev-parse HEAD) || die "ack-rules: cannot resolve HEAD"
@@ -3706,12 +4091,12 @@ cmd_ack_rules() {
     "rules_ack_fp=$fp" \
     "rules_pending_fp=" "rules_pending_verdict=" "rules_pending_round=" \
     "rules_pending_head=" "rules_pending_base_sha=" "rules_pending_skip_p3=" \
-    "rules_pending_mode=" "rules_pending_tree_fp=" "rules_pending_head_moves=" \
+    "rules_pending_mode=" "rules_pending_purpose=" "rules_pending_tree_fp=" "rules_pending_head_moves=" \
     "rules_pending_risk_accepted_full=" \
     "risk_confirm_head=$rc_h" "risk_confirm_base_sha=$rc_b" "risk_confirm_skip_p3=$rc_p" \
     "clean_streak=$new_cs" \
     "last_clean_head=$phead" "last_clean_base_sha=$pbase" \
-    "last_clean_skip_p3=$pp3" "last_clean_mode=$pmode"
+    "last_clean_skip_p3=$pp3" "last_clean_mode=$pmode" "last_clean_purpose=$ppurpose"
 
   commit_tx "$tx_dir" ack-rules
   rm -rf "$tx_dir"
@@ -3903,6 +4288,7 @@ cmd_downgrade_p1() {
     "risk_pending_skip_p3=$pp3" \
     "risk_pending_mode=$pmode" \
     "risk_pending_purpose=$ppurpose" \
+    "risk_pending_mandatory=1" \
     "risk_pending_tree_fp=$ptf" \
     "risk_pending_head_moves=$phm" \
     "risk_pending_classes=$combined_csv" \
@@ -4112,7 +4498,7 @@ cmd_accept_risk() {
   # All blocking low-ROI findings in this round have been accepted by the user.
   cur_dsb=$(snum dirty_since_step_back)
   new_dsb="$cur_dsb"
-  [ "$new_dsb" -gt 0 ] && new_dsb=$(( new_dsb - 1 ))
+  [ "$rpurpose" != "post-rebase-confirmation" ] && [ "$new_dsb" -gt 0 ] && new_dsb=$(( new_dsb - 1 ))
 
   eff_mode="$rmode"
   [ "$eff_mode" = "step-back" ] && eff_mode="full"
@@ -4130,7 +4516,7 @@ cmd_accept_risk() {
       "base_converged_head=$restore_bch" "base_converged_base_sha=$restore_bcb" \
       "base_converged_skip_p3=$restore_bcp" "base_converged_round=$restore_bcr" \
       "risk_pending_fp=" "risk_pending_round=" "risk_pending_head=" "risk_pending_base_sha=" \
-      "risk_pending_skip_p3=" "risk_pending_mode=" "risk_pending_purpose=" \
+      "risk_pending_skip_p3=" "risk_pending_mode=" "risk_pending_purpose=" "risk_pending_mandatory=" \
       "risk_pending_tree_fp=" "risk_pending_head_moves=" "risk_pending_classes=" \
       "risk_pending_rules_open=" "risk_pending_rules_fp=" \
       "risk_pending_prev_bch=" "risk_pending_prev_bcb=" "risk_pending_prev_bcp=" "risk_pending_prev_bcr=" \
@@ -4152,7 +4538,7 @@ cmd_accept_risk() {
       "risk_last_accepted_autonomous_session=$auto_sess_clean" \
       "rules_pending_fp=$rrfp" "rules_pending_verdict=needs-human" "rules_pending_round=$rround" \
       "rules_pending_head=$rhead" "rules_pending_base_sha=$rbase" "rules_pending_skip_p3=$rp3" \
-      "rules_pending_mode=$eff_mode" "rules_pending_tree_fp=$rtf" "rules_pending_head_moves=$rhm" \
+      "rules_pending_mode=$eff_mode" "rules_pending_purpose=$rpurpose" "rules_pending_tree_fp=$rtf" "rules_pending_head_moves=$rhm" \
       "rules_pending_risk_accepted_full=$raf"
     commit_tx "$tx_dir" accept-risk
     rm -rf "$tx_dir"
@@ -4182,12 +4568,12 @@ cmd_accept_risk() {
     "dirty_since_step_back=$new_dsb" \
     "clean_streak=$new_cs" \
     "last_clean_head=$rhead" "last_clean_base_sha=$rbase" \
-    "last_clean_skip_p3=$rp3" "last_clean_mode=$eff_mode" \
+    "last_clean_skip_p3=$rp3" "last_clean_mode=$eff_mode" "last_clean_purpose=$rpurpose" \
     "base_converged_head=$restore_bch" "base_converged_base_sha=$restore_bcb" \
     "base_converged_skip_p3=$restore_bcp" "base_converged_round=$restore_bcr" \
     "risk_confirm_head=$rc_h" "risk_confirm_base_sha=$rc_b" "risk_confirm_skip_p3=$rc_p" \
     "risk_pending_fp=" "risk_pending_round=" "risk_pending_head=" "risk_pending_base_sha=" \
-    "risk_pending_skip_p3=" "risk_pending_mode=" "risk_pending_purpose=" \
+    "risk_pending_skip_p3=" "risk_pending_mode=" "risk_pending_purpose=" "risk_pending_mandatory=" \
     "risk_pending_tree_fp=" "risk_pending_head_moves=" "risk_pending_classes=" \
     "risk_pending_rules_open=" "risk_pending_rules_fp=" \
     "risk_pending_prev_bch=" "risk_pending_prev_bcb=" "risk_pending_prev_bcp=" "risk_pending_prev_bcr=" \
@@ -4372,7 +4758,7 @@ cmd_adjudicate_scope() {
 
   if [ -n "$rem_all" ]; then
     next_dfp=$(compute_risk_fp "dispute:$dround" "$rem_all" "$dhead" "$dbase" "$dp3")
-    nrk_fp=""; nrk_round=""; nrk_head=""; nrk_base=""; nrk_p3=""; nrk_mode=""; nrk_purpose=""; nrk_tf=""; nrk_hm=""
+    nrk_fp=""; nrk_round=""; nrk_head=""; nrk_base=""; nrk_p3=""; nrk_mode=""; nrk_purpose=""; nrk_mand=""; nrk_tf=""; nrk_hm=""
     nrk_classes=""; nrk_ro=""; nrk_rfp=""; nrk_pbch=""; nrk_pbcb=""; nrk_pbcp=""; nrk_pbcr=""
     np1_fp=""; np1_round=""; np1_head=""; np1_base=""; np1_p3=""; np1_mode=""; np1_purpose=""; np1_tf=""; np1_hm=""
     np1_classes=""; np1_other=""; np1_ro=""; np1_rfp=""; np1_pbch=""; np1_pbcb=""; np1_pbcp=""; np1_pbcr=""
@@ -4383,6 +4769,10 @@ cmd_adjudicate_scope() {
       nrk_mode="$dmode"; nrk_purpose="$dpurpose"; nrk_tf="$dtf"; nrk_hm="$dhm"
       nrk_classes="$rem_oth"; nrk_ro="$dro"; nrk_rfp="$drfp"
       nrk_pbch="$dpbch"; nrk_pbcb="$dpbcb"; nrk_pbcp="$dpbcp"; nrk_pbcr="$dpbcr"
+      nrk_mand=0
+      if [ "$cur_ric" -ge "$RISK_PROMPT_ROUND" ] || [ "$dpurpose" = "confirmation-full" ] || [ "$dpurpose" = "post-rebase-confirmation" ]; then
+        nrk_mand=1
+      fi
     elif [ -z "$rem_p0" ] && [ -n "$rem_p1" ] && [ "$cur_ric" -ge 3 ]; then
       np1_fp=$(compute_risk_fp "p1-appeal:$dround" "$rem_p1" "$dhead" "$dbase" "$dp3")
       np1_round="$dround"; np1_head="$dhead"; np1_base="$dbase"; np1_p3="$dp3"
@@ -4397,7 +4787,7 @@ cmd_adjudicate_scope() {
       "dispute_pending_p1=$rem_p1" \
       "dispute_pending_other=$rem_oth" \
       "risk_pending_fp=$nrk_fp" "risk_pending_round=$nrk_round" "risk_pending_head=$nrk_head" "risk_pending_base_sha=$nrk_base" \
-      "risk_pending_skip_p3=$nrk_p3" "risk_pending_mode=$nrk_mode" "risk_pending_purpose=$nrk_purpose" \
+      "risk_pending_skip_p3=$nrk_p3" "risk_pending_mode=$nrk_mode" "risk_pending_purpose=$nrk_purpose" "risk_pending_mandatory=$nrk_mand" \
       "risk_pending_tree_fp=$nrk_tf" "risk_pending_head_moves=$nrk_hm" "risk_pending_classes=$nrk_classes" \
       "risk_pending_rules_open=$nrk_ro" "risk_pending_rules_fp=$nrk_rfp" \
       "risk_pending_prev_bch=$nrk_pbch" "risk_pending_prev_bcb=$nrk_pbcb" "risk_pending_prev_bcp=$nrk_pbcp" "risk_pending_prev_bcr=$nrk_pbcr" \
@@ -4420,7 +4810,7 @@ cmd_adjudicate_scope() {
   # Zero blocking findings remain for this round -> transition cleanly.
   cur_dsb=$(snum dirty_since_step_back)
   new_dsb="$cur_dsb"
-  [ "$new_dsb" -gt 0 ] && new_dsb=$(( new_dsb - 1 ))
+  [ "$dpurpose" != "post-rebase-confirmation" ] && [ "$new_dsb" -gt 0 ] && new_dsb=$(( new_dsb - 1 ))
   eff_mode="$dmode"
   [ "$eff_mode" = "step-back" ] && eff_mode="full"
 
@@ -4444,7 +4834,7 @@ cmd_adjudicate_scope() {
       "dispute_pending_rules_open=" "dispute_pending_rules_fp=" \
       "dispute_pending_prev_bch=" "dispute_pending_prev_bcb=" "dispute_pending_prev_bcp=" "dispute_pending_prev_bcr=" \
       "risk_pending_fp=" "risk_pending_round=" "risk_pending_head=" "risk_pending_base_sha=" \
-      "risk_pending_skip_p3=" "risk_pending_mode=" "risk_pending_purpose=" \
+      "risk_pending_skip_p3=" "risk_pending_mode=" "risk_pending_purpose=" "risk_pending_mandatory=" \
       "risk_pending_tree_fp=" "risk_pending_head_moves=" "risk_pending_classes=" \
       "risk_pending_rules_open=" "risk_pending_rules_fp=" \
       "risk_pending_prev_bch=" "risk_pending_prev_bcb=" "risk_pending_prev_bcp=" "risk_pending_prev_bcr=" \
@@ -4456,7 +4846,7 @@ cmd_adjudicate_scope() {
       "risk_confirm_head=" "risk_confirm_base_sha=" "risk_confirm_skip_p3=" \
       "rules_pending_fp=$drfp" "rules_pending_verdict=needs-human" "rules_pending_round=$dround" \
       "rules_pending_head=$dhead" "rules_pending_base_sha=$dbase" "rules_pending_skip_p3=$dp3" \
-      "rules_pending_mode=$eff_mode" "rules_pending_tree_fp=$dtf" "rules_pending_head_moves=$dhm" \
+      "rules_pending_mode=$eff_mode" "rules_pending_purpose=$dpurpose" "rules_pending_tree_fp=$dtf" "rules_pending_head_moves=$dhm" \
       "rules_pending_risk_accepted_full=$raf"
     commit_tx "$tx_dir" adjudicate-scope
     rm -rf "$tx_dir"
@@ -4480,7 +4870,7 @@ cmd_adjudicate_scope() {
     "dirty_since_step_back=$new_dsb" \
     "clean_streak=$new_cs" \
     "last_clean_head=$dhead" "last_clean_base_sha=$dbase" \
-    "last_clean_skip_p3=$dp3" "last_clean_mode=$eff_mode" \
+    "last_clean_skip_p3=$dp3" "last_clean_mode=$eff_mode" "last_clean_purpose=$dpurpose" \
     "base_converged_head=$restore_bch" "base_converged_base_sha=$restore_bcb" \
     "base_converged_skip_p3=$restore_bcp" "base_converged_round=$restore_bcr" \
     "risk_confirm_head=$rc_h" "risk_confirm_base_sha=$rc_b" "risk_confirm_skip_p3=$rc_p" \
@@ -4491,7 +4881,7 @@ cmd_adjudicate_scope() {
     "dispute_pending_rules_open=" "dispute_pending_rules_fp=" \
     "dispute_pending_prev_bch=" "dispute_pending_prev_bcb=" "dispute_pending_prev_bcp=" "dispute_pending_prev_bcr=" \
     "risk_pending_fp=" "risk_pending_round=" "risk_pending_head=" "risk_pending_base_sha=" \
-    "risk_pending_skip_p3=" "risk_pending_mode=" "risk_pending_purpose=" \
+    "risk_pending_skip_p3=" "risk_pending_mode=" "risk_pending_purpose=" "risk_pending_mandatory=" \
     "risk_pending_tree_fp=" "risk_pending_head_moves=" "risk_pending_classes=" \
     "risk_pending_rules_open=" "risk_pending_rules_fp=" \
     "risk_pending_prev_bch=" "risk_pending_prev_bcb=" "risk_pending_prev_bcp=" "risk_pending_prev_bcr=" \
@@ -4965,7 +5355,7 @@ cmd_mark_converged() {
     } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare converged ledger"; }
     build_state_file "$tx_dir/state.full" \
       "post_rebase_confirmed_head=$head" "post_rebase_confirmed_base_sha=$base_sha" "post_rebase_confirmed_skip_p3=$bcp" "post_rebase_confirmed_round=fast-pass" \
-      "dirty_since_step_back=0" "step_backs_done=0" "rounds_in_cycle=0" "reopen_breached=" \
+      "cycle_open=0" "dirty_since_step_back=0" "step_backs_done=0" "rounds_in_cycle=0" "reopen_breached=" \
       "baseline_diff_lines=" "baseline_diff_base_sha=" \
       "dispute_pending_fp=" "dispute_pending_classes="
   elif [ "$post_rebase" -eq 1 ]; then
@@ -4993,6 +5383,13 @@ cmd_mark_converged() {
     [ "$(sget last_clean_base_sha)" = "$base_sha" ] || die "mark-converged --post-rebase: base mismatch"
     [ "$(sget last_clean_skip_p3)" = "$SKIP_P3" ] || die "mark-converged --post-rebase: SKIP_P3 mismatch"
     [ "$(sget last_clean_mode)" = "full" ] || die "mark-converged --post-rebase: confirmation round must be full"
+    # Idempotent replay if this exact post-rebase confirmation was already recorded.
+    if [ -n "$prh" ] && [ "$prh" = "$head" ] && [ "$prb" = "$base_sha" ] && [ "$prr" = "$rn" ] && policy_matches "$prp"; then
+      branch_cycle_counts
+      printf 'IDEMPOTENT_REPLAY=1\nPOST_REBASE_CONFIRMED=1\nCONVERGED=%s\nBASE_SHA=%s\nCYCLES_IN_BRANCH=%s/%s\nCYCLES_STARTED=%s\nCYCLES_COMPLETED=%s\n' \
+        "$head" "$base_sha" "$CYCLES_USED" "$MAX_CYCLES" "$C_STARTED" "$C_COMPLETED"
+      return 0
+    fi
     tx_dir="$STATE_DIR/tx-conv.$$"
     mkdir -p "$tx_dir" || die "cannot create $tx_dir"
     bch_short=$(git rev-parse --short "$bch" 2>/dev/null || printf '%s' "$bch")
@@ -5003,11 +5400,20 @@ cmd_mark_converged() {
     } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare converged ledger"; }
     build_state_file "$tx_dir/state.full" \
       "post_rebase_confirmed_head=$head" "post_rebase_confirmed_base_sha=$base_sha" "post_rebase_confirmed_skip_p3=$bcp" "post_rebase_confirmed_round=$rn" \
-      "dirty_since_step_back=0" "step_backs_done=0" "rounds_in_cycle=0" "reopen_breached=" \
+      "cycle_open=0" "dirty_since_step_back=0" "step_backs_done=0" "rounds_in_cycle=0" "reopen_breached=" \
       "baseline_diff_lines=" "baseline_diff_base_sha=" \
       "dispute_pending_fp=" "dispute_pending_classes="
   else
     cs=$(snum clean_streak)
+    read_convergence
+    # Unified idempotent replay: if post-rebase confirmation already holds for this HEAD/base/policy,
+    # return idempotently without clearing post_rebase_confirmed_* or double-counting cycles.
+    if [ -n "$bch" ] && [ -n "$prh" ] && [ "$prh" = "$head" ] && { [ -z "$base_sha" ] || [ "$prb" = "$base_sha" ]; }; then
+      branch_cycle_counts
+      printf 'IDEMPOTENT_REPLAY=1\nPOST_REBASE_CONFIRMED=1\nCONVERGED=%s\nBASE_SHA=%s\nCYCLES_IN_BRANCH=%s/%s\nCYCLES_STARTED=%s\nCYCLES_COMPLETED=%s\n' \
+        "$head" "$prb" "$CYCLES_USED" "$MAX_CYCLES" "$C_STARTED" "$C_COMPLETED"
+      return 0
+    fi
     closure_policy="$SKIP_P3"; closure_note=""
     if routine_ready "$cs" "$base_sha"; then
       closure_policy="routine-v1:$SKIP_P3"
@@ -5020,24 +5426,60 @@ cmd_mark_converged() {
     [ "$(sget last_clean_skip_p3)" = "$SKIP_P3" ] || die "mark-converged: SKIP_P3 mismatch"
     lcb=$(sget last_clean_base_sha)
     if [ -n "$base_sha" ]; then [ "$lcb" = "$base_sha" ] || die "mark-converged: --base mismatch"; fi
+    # Idempotent replay if this exact base convergence was already recorded (never double-count cycles).
+    if [ "$(sget base_converged_head)" = "$head" ] && \
+       [ "$(sget base_converged_base_sha)" = "$lcb" ] && \
+       [ "$(sget base_converged_skip_p3)" = "$closure_policy" ] && \
+       [ "$(sget base_converged_round)" = "$lfr" ] && \
+       [ -z "$(sget post_rebase_confirmed_head)" ]; then
+      branch_cycle_counts
+      printf 'IDEMPOTENT_REPLAY=1\nCONVERGED=%s\nBASE_SHA=%s\nCYCLES_IN_BRANCH=%s/%s\nCYCLES_STARTED=%s\nCYCLES_COMPLETED=%s\n' \
+        "$head" "$lcb" "$CYCLES_USED" "$MAX_CYCLES" "$C_STARTED" "$C_COMPLETED"
+      return 0
+    fi
+    # Reject recording unrecorded post-rebase confirmation evidence as an ordinary cycle.
+    if [ "$(sget last_clean_purpose)" = "post-rebase-confirmation" ] || \
+       { [ -z "$(sget last_clean_purpose)" ] && [ "$(sget last_reviewed_purpose)" = "post-rebase-confirmation" ] && [ "$(sget last_reviewed_head)" = "$head" ]; }; then
+      die "mark-converged: latest clean round is post-rebase-confirmation — use mark-converged --post-rebase --base <ref>"
+    fi
+    eval_cycle_budget "$head" "$lcb" "$cs" ""
+    if [ "$CB_OVER_BUDGET" -eq 1 ]; then
+      die "mark-converged: branch reached hard cross-cycle budget ($CYCLES_USED/$MAX_CYCLES; STOP_REASON=max-cycles-reached)"
+    fi
+    if [ "$CB_ESC_UPGRADE" -eq 1 ]; then
+      new_c_completed="$C_COMPLETED"
+      new_c_started="$C_STARTED"
+    else
+      new_c_completed=$(( C_COMPLETED + 1 ))
+      new_c_started="$C_STARTED"
+      if [ "$new_c_started" -lt "$new_c_completed" ]; then
+        new_c_started="$new_c_completed"
+      fi
+      if [ "$MAX_CYCLES" -gt 0 ] && { [ "$new_c_started" -gt "$MAX_CYCLES" ] || [ "$new_c_completed" -gt "$MAX_CYCLES" ]; }; then
+        die "mark-converged: branch reached hard cross-cycle budget ($new_c_started/$MAX_CYCLES; STOP_REASON=max-cycles-reached)"
+      fi
+    fi
     tx_dir="$STATE_DIR/tx-conv.$$"
     mkdir -p "$tx_dir" || die "cannot create $tx_dir"
     {
       cat "$LEDGER"
-      printf '\n## Converged at %s — %s (rounds so far: %s, step-backs: %s%s)\n' \
-        "$short_head" "$(now_utc)" "$(snum rounds_total)" "$(snum step_backs_done)" "$closure_note"
+      printf '\n## Converged at %s — %s (rounds so far: %s, step-backs: %s, cycles completed: %s%s)\n' \
+        "$short_head" "$(now_utc)" "$(snum rounds_total)" "$(snum step_backs_done)" "$new_c_completed" "$closure_note"
     } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare converged ledger"; }
     build_state_file "$tx_dir/state.full" \
       "base_converged_head=$head" "base_converged_base_sha=$lcb" "base_converged_skip_p3=$closure_policy" "base_converged_round=$lfr" \
       "post_rebase_confirmed_head=" "post_rebase_confirmed_base_sha=" "post_rebase_confirmed_skip_p3=" "post_rebase_confirmed_round=" \
+      "cycle_open=0" "cycles_started=$new_c_started" "cycles_completed=$new_c_completed" \
       "dirty_since_step_back=0" "step_backs_done=0" "rounds_in_cycle=0" "reopen_breached=" \
       "baseline_diff_lines=" "baseline_diff_base_sha=" \
       "dispute_pending_fp=" "dispute_pending_classes="
   fi
   commit_tx "$tx_dir" mark-converged
   rm -rf "$tx_dir"
+  branch_cycle_counts
   if [ "$post_rebase" -eq 1 ] || [ "$post_rebase_fp" -eq 1 ]; then conv_base="$base_sha"; else conv_base="$lcb"; fi
-  printf 'CONVERGED=%s\nBASE_SHA=%s\n' "$head" "$conv_base"
+  printf 'CONVERGED=%s\nBASE_SHA=%s\nCYCLES_IN_BRANCH=%s/%s\nCYCLES_STARTED=%s\nCYCLES_COMPLETED=%s\n' \
+    "$head" "$conv_base" "$CYCLES_USED" "$MAX_CYCLES" "$C_STARTED" "$C_COMPLETED"
   if [ "$post_rebase_fp" -eq 1 ]; then
     printf 'POST_REBASE_FAST_PASS=1\nBASE_FILES_COUNT=%s\n' "$PRFP_BASE_COUNT"
   fi
@@ -5061,16 +5503,23 @@ cmd_diagnose() {
   fi
 
   # Strictly read-only: never create $STATE_DIR, state, ledger, lock, or replay pending.tx!
+  if [ ! -d "$STATE_DIR" ] && [ -d "$STATE_DIR.reset-staged" ] && [ ! -L "$STATE_DIR.reset-staged" ]; then
+    printf 'BRANCH=%s\nCR_LOOP_TIER=%s\nRISK_PROMPT_ROUND=%s\nSTATE_STATUS=pending-tx-recovery-needed\nPENDING_TX=1\nROUNDS_IN_CYCLE=0/%s\nCYCLES_IN_BRANCH=0/%s\nCYCLES_STARTED=0\nCYCLES_COMPLETED=0\nMAX_CYCLES=%s\nMAX_CYCLES_REACHED=0\nDIRTY_SINCE_STEP_BACK=0/%s\nSTEP_BACKS_DONE=0/%s\nMAX_CLASS_REOPENS=%s\n' \
+      "$BRANCH" "$CR_TIER" "$RISK_PROMPT_ROUND" "$MAX_ROUNDS" "$MAX_CYCLES" "$MAX_CYCLES" "$ROUND_CAP" "$MAX_STEP_BACKS" "$MAX_CLASS_REOPENS"
+    printf 'RISK_ACCEPTABLE=0\nRISK_CLASSES=\nRISK_FP=\nRISK_STALE_REASON=staged reset recovery needed — run a locked state command (e.g. init/next) first\nP1_APPEAL_ELIGIBLE=0\nP1_APPEAL_CLASSES=\nP1_APPEAL_FP=\nDIAGNOSIS=pending-tx-recovery-needed\nRECOMMENDED_EXITS=recover-pending-tx-via-init | human-takeover\n'
+    return 0
+  fi
   if [ ! -d "$STATE_DIR" ] || [ ! -f "$STATE" ]; then
-    printf 'BRANCH=%s\nCR_LOOP_TIER=%s\nRISK_PROMPT_ROUND=%s\nSTATE_STATUS=uninitialized\nPENDING_TX=0\nROUNDS_IN_CYCLE=0/%s\nDIRTY_SINCE_STEP_BACK=0/%s\nSTEP_BACKS_DONE=0/%s\nMAX_CLASS_REOPENS=%s\n' \
-      "$BRANCH" "$CR_TIER" "$RISK_PROMPT_ROUND" "$MAX_ROUNDS" "$ROUND_CAP" "$MAX_STEP_BACKS" "$MAX_CLASS_REOPENS"
+    printf 'BRANCH=%s\nCR_LOOP_TIER=%s\nRISK_PROMPT_ROUND=%s\nSTATE_STATUS=uninitialized\nPENDING_TX=0\nROUNDS_IN_CYCLE=0/%s\nCYCLES_IN_BRANCH=0/%s\nCYCLES_STARTED=0\nCYCLES_COMPLETED=0\nMAX_CYCLES=%s\nMAX_CYCLES_REACHED=0\nDIRTY_SINCE_STEP_BACK=0/%s\nSTEP_BACKS_DONE=0/%s\nMAX_CLASS_REOPENS=%s\n' \
+      "$BRANCH" "$CR_TIER" "$RISK_PROMPT_ROUND" "$MAX_ROUNDS" "$MAX_CYCLES" "$MAX_CYCLES" "$ROUND_CAP" "$MAX_STEP_BACKS" "$MAX_CLASS_REOPENS"
     printf 'RISK_ACCEPTABLE=0\nRISK_CLASSES=\nRISK_FP=\nRISK_STALE_REASON=no state initialized for branch\nP1_APPEAL_ELIGIBLE=0\nP1_APPEAL_CLASSES=\nP1_APPEAL_FP=\nDIAGNOSIS=uninitialized\nRECOMMENDED_EXITS=run-init-and-review\n'
     return 0
   fi
   validate_branch_ownership
   if [ -e "$STATE_DIR/pending.tx" ] || [ -L "$STATE_DIR/pending.tx" ]; then
-    printf 'BRANCH=%s\nCR_LOOP_TIER=%s\nRISK_PROMPT_ROUND=%s\nSTATE_STATUS=pending-tx-recovery-needed\nPENDING_TX=1\nROUNDS_IN_CYCLE=%s/%s\nDIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nMAX_CLASS_REOPENS=%s\n' \
-      "$BRANCH" "$CR_TIER" "$RISK_PROMPT_ROUND" "$(snum rounds_in_cycle)" "$MAX_ROUNDS" "$(snum dirty_since_step_back)" "$ROUND_CAP" "$(snum step_backs_done)" "$MAX_STEP_BACKS" "$MAX_CLASS_REOPENS"
+    branch_cycle_counts
+    printf 'BRANCH=%s\nCR_LOOP_TIER=%s\nRISK_PROMPT_ROUND=%s\nSTATE_STATUS=pending-tx-recovery-needed\nPENDING_TX=1\nROUNDS_IN_CYCLE=%s/%s\nCYCLES_IN_BRANCH=%s/%s\nCYCLES_STARTED=%s\nCYCLES_COMPLETED=%s\nMAX_CYCLES=%s\nMAX_CYCLES_REACHED=0\nDIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nMAX_CLASS_REOPENS=%s\n' \
+      "$BRANCH" "$CR_TIER" "$RISK_PROMPT_ROUND" "$(snum rounds_in_cycle)" "$MAX_ROUNDS" "$CYCLES_USED" "$MAX_CYCLES" "$C_STARTED" "$C_COMPLETED" "$MAX_CYCLES" "$(snum dirty_since_step_back)" "$ROUND_CAP" "$(snum step_backs_done)" "$MAX_STEP_BACKS" "$MAX_CLASS_REOPENS"
     printf 'RISK_ACCEPTABLE=0\nRISK_CLASSES=\nRISK_FP=\nRISK_STALE_REASON=pending.tx exists — run a locked state command (e.g. init/next) to recover before accept-risk\nP1_APPEAL_ELIGIBLE=0\nP1_APPEAL_CLASSES=\nP1_APPEAL_FP=\nDIAGNOSIS=pending-tx-recovery-needed\nRECOMMENDED_EXITS=recover-pending-tx-via-init | human-takeover\n'
     return 0
   fi
@@ -5078,9 +5527,27 @@ cmd_diagnose() {
   inspect_active_round
   head=$(git rev-parse HEAD) || die "diagnose: cannot resolve HEAD"
   ric=$(snum rounds_in_cycle); dsb=$(snum dirty_since_step_back); sbd=$(snum step_backs_done)
+  cs_diag=$(effective_persisted_streak "$head" "$base_sha")
+  eval_cycle_budget "$head" "$base_sha" "$cs_diag" ""
   rb=""
   if [ "$MAX_CLASS_REOPENS" -gt 0 ]; then
     rb=$(compute_reopen_breached "$LEDGER" "$MAX_CLASS_REOPENS" "$SKIP_P3")
+  fi
+  cycle_breaker_hit=0
+  if [ "$cs_diag" -eq 0 ]; then
+    if [ "$MAX_ROUNDS" -gt 0 ] && [ "$ric" -ge "$MAX_ROUNDS" ]; then
+      cycle_breaker_hit=1
+    elif [ "$ROUND_CAP" -gt 0 ] && { [ "$dsb" -ge "$ROUND_CAP" ] || [ -n "$rb" ]; }; then
+      if [ "$sbd" -ge "$MAX_STEP_BACKS" ] || { [ "$MAX_ROUNDS" -gt 0 ] && [ "$(( ric + 1 ))" -ge "$MAX_ROUNDS" ]; }; then
+        cycle_breaker_hit=1
+      fi
+    fi
+  fi
+  max_cycles_hit=0
+  if [ "$CB_BLOCKS_ORDINARY" -eq 1 ]; then
+    max_cycles_hit=1
+  elif [ "$MAX_CYCLES" -gt 0 ] && [ "$CB_CONV_RECORDED" -eq 0 ] && [ "$CB_POST_REBASE_READY" -eq 0 ] && [ "$CYCLES_USED" -ge "$MAX_CYCLES" ] && [ "$cycle_breaker_hit" -eq 1 ]; then
+    max_cycles_hit=1
   fi
   risk_ok=0; risk_fp=""; risk_cls=""; risk_stale=""
   if validate_risk_pending_state "$head" "$base_sha"; then
@@ -5103,12 +5570,12 @@ cmd_diagnose() {
     disp_fp=$(sget dispute_pending_fp)
     disp_cls=$(sget dispute_pending_classes)
   fi
-  printf 'BRANCH=%s\nCR_LOOP_TIER=%s\nRISK_PROMPT_ROUND=%s\nSTATE_STATUS=ok\nPENDING_TX=0\nROUNDS_IN_CYCLE=%s/%s\nDIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nMAX_CLASS_REOPENS=%s\n' \
-    "$BRANCH" "$CR_TIER" "$RISK_PROMPT_ROUND" "$ric" "$MAX_ROUNDS" "$dsb" "$ROUND_CAP" "$sbd" "$MAX_STEP_BACKS" "$MAX_CLASS_REOPENS"
+  printf 'BRANCH=%s\nCR_LOOP_TIER=%s\nRISK_PROMPT_ROUND=%s\nSTATE_STATUS=ok\nPENDING_TX=0\nROUNDS_IN_CYCLE=%s/%s\nCYCLES_IN_BRANCH=%s/%s\nCYCLES_STARTED=%s\nCYCLES_COMPLETED=%s\nMAX_CYCLES=%s\nMAX_CYCLES_REACHED=%s\nDIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nMAX_CLASS_REOPENS=%s\n' \
+    "$BRANCH" "$CR_TIER" "$RISK_PROMPT_ROUND" "$ric" "$MAX_ROUNDS" "$CYCLES_USED" "$MAX_CYCLES" "$C_STARTED" "$C_COMPLETED" "$MAX_CYCLES" "$max_cycles_hit" "$dsb" "$ROUND_CAP" "$sbd" "$MAX_STEP_BACKS" "$MAX_CLASS_REOPENS"
   [ -n "$disp_fp" ] && printf 'DISPUTE_FP=%s\nDISPUTE_CLASSES=%s\n' "$disp_fp" "$disp_cls"
   perl -e '
     use strict; use warnings;
-    my ($ledger, $max_reopens, $skip_p3, $rb, $risk_ok, $risk_fp, $risk_cls, $risk_stale, $p1a_ok, $p1a_fp, $p1a_cls, $p1a_stale) = @ARGV;
+    my ($ledger, $max_reopens, $skip_p3, $rb, $risk_ok, $risk_fp, $risk_cls, $risk_stale, $p1a_ok, $p1a_fp, $p1a_cls, $p1a_stale, $max_cycles_hit) = @ARGV;
     my @lines;
     if (open(my $fh, "<:encoding(UTF-8)", $ledger)) {
       @lines = <$fh>;
@@ -5201,6 +5668,19 @@ cmd_diagnose() {
           ? "p1-downgrade-appeal-4r (P0=0, rounds_in_cycle>=3, user-confirmed only) | structural-redesign-or-split-pr | human-takeover"
           : "structural-redesign-or-split-pr | human-takeover");
 
+    my $underlying_diag = "";
+    if ($max_cycles_hit) {
+      $underlying_diag = $diag;
+      $diag = "max-cycles-reached";
+      if ($risk_ok) {
+        $exits = "accept-risk-4r (P0=0, P1=0) | split-pr | human-takeover (no 3rd cycle)";
+      } elsif ($p1a_ok) {
+        $exits = "p1-downgrade-appeal-4r (P0=0, rounds_in_cycle>=3, user-confirmed only) | split-pr | human-takeover (no 3rd cycle)";
+      } else {
+        $exits = "split-pr | human-takeover (no 3rd cycle)";
+      }
+    }
+
     print "CYCLE_ROUNDS_LOGGED=$logged\n";
     print "CLEAN_ROUNDS=$clean\n";
     print "PENDING_HUMAN_ROUNDS=$pending_human\n";
@@ -5222,9 +5702,10 @@ cmd_diagnose() {
     print "P1_APPEAL_CLASSES=$p1a_cls\n";
     print "P1_APPEAL_FP=$p1a_fp\n";
     print "P1_APPEAL_STALE_REASON=$p1a_stale\n" if !$p1a_ok && length($p1a_stale);
+    print "UNDERLYING_DIAGNOSIS=$underlying_diag\n" if length($underlying_diag);
     print "DIAGNOSIS=$diag\n";
     print "RECOMMENDED_EXITS=$exits\n";
-  ' -- "$LEDGER" "$MAX_CLASS_REOPENS" "$SKIP_P3" "$rb" "$risk_ok" "$risk_fp" "$risk_cls" "$risk_stale" "$p1a_ok" "$p1a_fp" "$p1a_cls" "$p1a_stale"
+  ' -- "$LEDGER" "$MAX_CLASS_REOPENS" "$SKIP_P3" "$rb" "$risk_ok" "$risk_fp" "$risk_cls" "$risk_stale" "$p1a_ok" "$p1a_fp" "$p1a_cls" "$p1a_stale" "$max_cycles_hit"
 }
 
 cmd_release_state() {
@@ -5296,6 +5777,23 @@ cmd_add() {
 
 cmd_reset() {
   resolve_paths
+  ack_split=0; reason_arg=""; reason_passed=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --ack-split-or-redesign) ack_split=1; shift ;;
+      --reason) [ $# -ge 2 ] || die "reset: --reason requires a value"; reason_arg="$2"; reason_passed=1; shift 2 ;;
+      *) die "reset: unknown arg '$1'" ;;
+    esac
+  done
+  if [ "$reason_passed" -eq 1 ] && [ "$ack_split" -eq 0 ]; then
+    die "reset: --reason requires --ack-split-or-redesign"
+  fi
+  reason_clean=""
+  if [ "$ack_split" -eq 1 ]; then
+    reason_clean=$(printf '%s' "$reason_arg" | tr '\r\n' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    [ -n "$reason_clean" ] || die "reset: --ack-split-or-redesign requires a non-empty --reason describing the PR split or structural redesign"
+  fi
+  recover_staged_reset
   [ -d "$STATE_DIR" ] || { printf 'NOTHING_TO_RESET\n'; return 0; }
   validate_branch_ownership
   recover_pending_tx
@@ -5304,9 +5802,92 @@ cmd_reset() {
   if [ -n "$ar" ]; then
     die "an active round is open ($ar) — cancel-round first"
   fi
-  dest="$STATE_DIR.archived-$(date -u +%Y%m%dT%H%M%SZ)"
-  mv "$STATE_DIR" "$dest" || die "cannot archive $STATE_DIR"
-  printf 'ARCHIVED=%s\n' "$dest"
+  branch_cycle_counts
+  prev_cs="$C_STARTED"
+  prev_cc="$C_COMPLETED"
+  prev_resets=$(snum cycle_resets_acked)
+  need_seed=0
+  if [ "$ack_split" -eq 1 ] || [ "$prev_cs" -gt 0 ] || [ "$prev_cc" -gt 0 ] || [ "$prev_resets" -gt 0 ]; then
+    need_seed=1
+  else
+    for _bsk in $BRANCH_SCOPED_KEYS; do
+      case "$_bsk" in cycles_started|cycles_completed|cycle_resets_acked) continue ;; esac
+      _bsv=$(sget "$_bsk")
+      if [ -n "$_bsv" ] && [ "$_bsv" != "0" ]; then
+        need_seed=1
+        break
+      fi
+    done
+  fi
+
+  dest_base="$STATE_DIR.archived-$(date -u +%Y%m%dT%H%M%SZ)"
+  dest="$dest_base"
+  _ri=1
+  while [ -e "$dest" ]; do
+    dest="${dest_base}-${_ri}"
+    _ri=$(( _ri + 1 ))
+  done
+  dest_name=$(basename "$dest")
+  short_h=$(git rev-parse --short HEAD 2>/dev/null || printf 'unknown')
+  ts_now=$(now_utc)
+
+  if [ "$need_seed" -eq 1 ]; then
+    staged="$STATE_DIR.reset-staged"
+    rm -rf "$staged" || die "reset: cannot clear stale staging dir $staged"
+    mkdir -p "$staged/rounds" || { rm -rf "$staged"; die "reset: cannot create staging dir $staged"; }
+    if [ "$ack_split" -eq 1 ]; then
+      write_fresh_state_template "$staged/state" "$ts_now" 0 0 "$(( prev_resets + 1 ))" \
+        || { rm -rf "$staged"; die "reset: failed staging state file"; }
+      printf 'reset_pending_init=1\n' >> "$staged/state" \
+        || { rm -rf "$staged"; die "reset: failed staging state file"; }
+    else
+      write_fresh_state_template "$staged/state" "$ts_now" "$prev_cs" "$prev_cc" "$prev_resets" \
+        || { rm -rf "$staged"; die "reset: failed staging state file"; }
+      _prev_esc=$(snum routine_escalated)
+      for _bsk in $BRANCH_SCOPED_KEYS; do
+        case "$_bsk" in cycles_started|cycles_completed|cycle_resets_acked) continue ;; esac
+        _bsv=$(sget "$_bsk")
+        if [ "$_prev_esc" -eq 1 ]; then
+          case "$_bsk" in
+            routine_review) _bsv=0 ;;
+            routine_escalated) _bsv=1 ;;
+            cr_loop_tier) _bsv=high-risk ;;
+          esac
+        fi
+        if [ -n "$_bsv" ]; then
+          printf '%s=%s\n' "$_bsk" "$_bsv" >> "$staged/state" \
+            || { rm -rf "$staged"; die "reset: failed staging state key $_bsk"; }
+        fi
+      done
+    fi
+    {
+      printf '# t3-cr-loop findings ledger — %s\n\n' "$BRANCH"
+      printf 'Append-only. Class ids (C1, C2, ...) are stable for this branch. Reviewers must not\n'
+      printf 're-report a class listed here; a reopened class cites its id ("[C3] ...").\n'
+      printf 'Author notes mark classes fixed / deferred / accepted / wontfix / codified.\n'
+      if [ "$ack_split" -eq 1 ]; then
+        printf -- '- note %s @%s: cycle-budget-reset (--ack-split-or-redesign; prior cycles_started=%s, cycles_completed=%s; archived %s) — %s\n' \
+          "$ts_now" "$short_h" "$prev_cs" "$prev_cc" "$dest_name" "$reason_clean"
+      else
+        printf -- '- note %s @%s: state-reset (archived %s; branch cycle history preserved: cycles_started=%s, cycles_completed=%s)\n' \
+          "$ts_now" "$short_h" "$dest_name" "$prev_cs" "$prev_cc"
+      fi
+    } > "$staged/ledger.md" || { rm -rf "$staged"; die "reset: failed staging ledger file"; }
+
+    mv "$STATE_DIR" "$dest" || { rm -rf "$staged"; die "cannot archive $STATE_DIR"; }
+    mv "$staged" "$STATE_DIR" || die "reset: archived to $dest; staged state at $staged will auto-recover on next command"
+
+    if [ "$ack_split" -eq 1 ]; then
+      printf 'ARCHIVED=%s\nCYCLES_RESET_ACKED=1\nPRIOR_CYCLES_STARTED=%s\nPRIOR_CYCLES_COMPLETED=%s\nCYCLES_STARTED=0\nCYCLES_COMPLETED=0\n' \
+        "$dest" "$prev_cs" "$prev_cc"
+    else
+      printf 'ARCHIVED=%s\nCYCLE_HISTORY_PRESERVED=1\nCYCLES_STARTED=%s\nCYCLES_COMPLETED=%s\n' \
+        "$dest" "$prev_cs" "$prev_cc"
+    fi
+  else
+    mv "$STATE_DIR" "$dest" || die "cannot archive $STATE_DIR"
+    printf 'ARCHIVED=%s\n' "$dest"
+  fi
 }
 
 cmd_tree_clean() {
@@ -5360,6 +5941,10 @@ cmd_verify_final_gate() {
 
   # 3. Recorded convergence proof for exact HEAD + base_sha + SKIP_P3 (pure read-only)
   if [ "${T3_CR_UNINIT_FAST_PATH:-0}" = "1" ] || [ ! -f "$STATE" ]; then
+    if [ -d "$STATE_DIR.reset-staged" ] && [ ! -L "$STATE_DIR.reset-staged" ]; then
+      printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=0\nREASON=pending staged reset recovery needed (run next/init first)\n' "$head" "$base_sha"
+      exit 1
+    fi
     printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=0\nREASON=branch review state not initialized\n' "$head" "$base_sha"
     exit 1
   fi

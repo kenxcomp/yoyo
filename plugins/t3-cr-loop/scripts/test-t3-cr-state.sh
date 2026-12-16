@@ -17,7 +17,9 @@ expect() { if [ "$2" = "$3" ]; then ok; else bad "$1: expected '$2', got '$3'"; 
 kv()     { sed -n "s/^$1=//p" | head -n 1; }
 
 export T3_CR_LOOP_CONFIG="$TMP/user-config/config.json"
-unset CR_LOOP_TIER CR_LOOP_ROUND_CAP CR_LOOP_MAX_STEP_BACKS CR_LOOP_MAX_ROUNDS CR_LOOP_MAX_CLASS_REOPENS CR_LOOP_SKIP_P3
+for _cr_env in $(env | sed -n 's/^\(CR_LOOP_[A-Za-z0-9_]*\)=.*/\1/p'); do
+  unset "$_cr_env"
+done
 
 # Build mock orchestrator_capabilities JSON matching real T3 Code structure
 CAPS="$TMP/caps.json"
@@ -718,8 +720,13 @@ bash "$ST" init --use-project-config >/dev/null
 rm -f "$R/.t3-cr-loop.json"
 
 # 8b. record-result rejects symlink input and finish single-snapshot keeps verdict & archived JSON identical!
+# Reset feat/demo fixture cycle budget explicitly after Section 3 + Section 7f convergences (2/2).
+bash "$ST" reset --ack-split-or-redesign --reason "Section 8 fresh test fixture" >/dev/null
+expect "section 8 fixture ack-reset exits 0" "0" "$?"
 po_toctou=$(bash "$ST" prepare --purpose full --mode full --base main --slots s1 --owner "$OWNER")
+rc_toctou=$?
 RDT=$(printf '%s\n' "$po_toctou" | kv ROUND_DIR)
+expect "section 8b prepare succeeds with non-empty ROUND_DIR" "0:1" "$rc_toctou:$([ -n "$RDT" ] && echo 1 || echo 0)"
 bash "$ST" claim-slot "$RDT" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null
 bash "$ST" record-dispatch "$RDT" --slot s1 --attempt 1 --owner "$OWNER" --task-id ttoc --child-thread-id cttoc >/dev/null
 ln -sf "$F_CLEAN" "$TMP/sym-input.json"
@@ -1773,8 +1780,8 @@ JSON
   nx_leg_ok=$(bash "$ST" next --base main) || exit 39
   [ "$(printf '%s\n' "$nx_leg_ok" | kv PURPOSE)" = "converged" ] || exit 40
   # After running ONE clean round with SKIP_P3=0 (advancing latest_finished_round), SKIP_P3=0 MUST NOT become converged!
-  CR_LOOP_SKIP_P3=0 run_r11 initial-full full "$F_CLEAN11" >/dev/null || exit 41
-  nx_leg_p3=$(CR_LOOP_SKIP_P3=0 bash "$ST" next --base main) || exit 42
+  CR_LOOP_MAX_CYCLES=0 CR_LOOP_SKIP_P3=0 run_r11 initial-full full "$F_CLEAN11" >/dev/null || exit 41
+  nx_leg_p3=$(CR_LOOP_MAX_CYCLES=0 CR_LOOP_SKIP_P3=0 bash "$ST" next --base main) || exit 42
   [ "$(printf '%s\n' "$nx_leg_p3" | kv PURPOSE)" != "converged" ] || exit 43
   [ "$(printf '%s\n' "$nx_leg_p3" | kv PURPOSE)" = "confirmation-full" ] || exit 44
   # Release-state lease remains intact across resume
@@ -1783,10 +1790,10 @@ JSON
   [ "$(printf '%s\n' "$rs11" | kv PINNED_REMOTE_HEAD_SHA)" = "cafebabe" ] || exit 36
   # Fixing a Step 8.1 defect on top of post-rebase HEAD invalidates convergence!
   printf 'post_rebase_fix\n' >> app.txt && git commit -qam "fix: step8 post-rebase fix"
-  nx_pr_fix=$(bash "$ST" next --base main) || exit 37
+  nx_pr_fix=$(CR_LOOP_MAX_CYCLES=0 bash "$ST" next --base main) || exit 37
   [ "$(printf '%s\n' "$nx_pr_fix" | kv PURPOSE)" != "converged" ] || exit 38
   # Spoof guard: a single clean initial-full round after a Step 8 fix MUST NOT pass mark-converged --post-rebase!
-  run_r11 initial-full full "$F_CLEAN11" >/dev/null || exit 67
+  CR_LOOP_MAX_CYCLES=0 run_r11 initial-full full "$F_CLEAN11" >/dev/null || exit 67
   if bash "$ST" mark-converged --post-rebase --base main >/dev/null 2>&1; then exit 68; fi
 
   # 11d. Range-scoped diff-check inside verify-final-gate catches committed trailing whitespace on a clean tree
@@ -1870,7 +1877,8 @@ JSON
   [ "$(printf '%s\n' "$in_def" | kv CR_LOOP_TIER)" = "high-risk" ] || exit 11
   [ "$(printf '%s\n' "$in_def" | kv ROUND_CAP)" = "3" ] || exit 12
   [ "$(printf '%s\n' "$in_def" | kv MAX_ROUNDS)" = "8" ] || exit 13
-  [ "$(printf '%s\n' "$in_def" | kv RISK_PROMPT_ROUND)" = "4" ] || exit 14
+  [ "$(printf '%s\n' "$in_def" | kv RISK_PROMPT_ROUND)" = "2" ] || exit 14
+  [ "$(printf '%s\n' "$in_def" | kv MAX_CYCLES)" = "2" ] || exit 141
   po12=$(bash "$ST" prepare --purpose initial-full --mode full --base main --slots s1 --owner "$OWNER") || exit 15
   rd12=$(printf '%s\n' "$po12" | kv ROUND_DIR)
   grep -q "if a finding fails ANY requirement of a level, downgrade it" "$rd12/prompt.md" || exit 16
@@ -2767,6 +2775,591 @@ EOF
   [ "$ptx_rc" -eq 1 ] && [ "$(printf '%s\n' "$ptx_old_git" | kv REASON)" = "pending-tx-recovery-needed" ] || exit 112
 )
 expect "section 15 Step 8.0 deterministic non-rule doc post-rebase fast-pass and fail-closed rule/blacklist/overlap/drift guards" "0" "$?"
+
+# Section 16: Branch-level cross-cycle hard cap (CR_LOOP_MAX_CYCLES) & high-risk early 4r (RISK_PROMPT_ROUND=2)
+(
+  export T3_CR_LOOP_CONFIG="$TMP/u16-default.json"
+  R15="$TMP/repo16-max-cycles"
+  mkdir -p "$R15"
+  cd "$R15" || exit 1
+  git init -q -b main .
+  git config user.email test@example.com
+  git config user.name Tester
+  printf 'v0\n' > app.txt
+  git add app.txt && git commit -qm base
+
+  F15_CLEAN="$TMP/s16m-clean.json"
+  F15_P2="$TMP/s16m-p2.json"
+  F15_P2_REO_C1="$TMP/s16m-p2-reo-c1.json"
+  F15_P1_P2="$TMP/s16m-p1-p2.json"
+  cat > "$F15_CLEAN" <<'JSON'
+{"summary":"clean","verdict":"clean","findings":[],"step_back":[],"out_of_scope":[]}
+JSON
+  cat > "$F15_P2" <<'JSON'
+{"summary":"single p2","verdict":"findings","findings":[{"severity":"P2","reopens":"","title":"Narrow P2 edge case","location":"app.txt:2","pattern":"narrow edge","still_wrong":"","instances":["app.txt:2"],"fix":"guard","prevent":"test"}],"step_back":[],"out_of_scope":[]}
+JSON
+  cat > "$F15_P2_REO_C1" <<'JSON'
+{"summary":"reopened p2","verdict":"findings","findings":[{"severity":"P2","reopens":"C1","title":"Narrow P2 edge case","location":"app.txt:2","pattern":"narrow edge","still_wrong":"still open","instances":["app.txt:2"],"fix":"guard","prevent":"test"}],"step_back":[],"out_of_scope":[]}
+JSON
+  cat > "$F15_P1_P2" <<'JSON'
+{"summary":"p1 and p2","verdict":"findings","findings":[{"severity":"P1","reopens":"","title":"Core regression","location":"app.txt:1","pattern":"broken contract","still_wrong":"","instances":["app.txt:1"],"fix":"fix","prevent":"test"},{"severity":"P2","reopens":"","title":"Narrow P2 edge","location":"app.txt:2","pattern":"narrow edge","still_wrong":"","instances":["app.txt:2"],"fix":"guard","prevent":"test"}],"step_back":[],"out_of_scope":[]}
+JSON
+
+  run_r15() {
+    _p="$1"; _m="$2"; _f="$3"; _tag="$4"; _s="${5:-}"
+    _po=$(bash "$ST" prepare --purpose "$_p" --mode "$_m" --base main ${_s:+--since "$_s"} --slots s1 --owner "$OWNER") || return 1
+    _rd=$(printf '%s\n' "$_po" | kv ROUND_DIR)
+    bash "$ST" claim-slot "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null || return 1
+    bash "$ST" record-dispatch "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t15-$_tag" --child-thread-id "ct15-$_tag" >/dev/null || return 1
+    bash "$ST" record-result "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t15-$_tag" --input "$_f" >/dev/null || return 1
+    bash "$ST" finish "$_rd" --merged "$_f"
+  }
+
+  # 15a. high-risk Round 2 P0=0, P1=0, P2>0 triggers RISK_PROMPT_MANDATORY=1; accept-risk still requires confirmation-full
+  git checkout -q -b feat/s15-high-risk-4r main
+  printf 'hr1\n' >> app.txt && git commit -qam hr1
+  in15=$(bash "$ST" init --tier high-risk) || exit 10
+  [ "$(printf '%s\n' "$in15" | kv CR_LOOP_TIER)" = "high-risk" ] || exit 11
+  [ "$(printf '%s\n' "$in15" | kv RISK_PROMPT_ROUND)" = "2" ] || exit 12
+  [ "$(printf '%s\n' "$in15" | kv MAX_CYCLES)" = "2" ] || exit 13
+  [ "$(printf '%s\n' "$in15" | kv CYCLES_IN_BRANCH)" = "0/2" ] || exit 14
+  hr_r1=$(run_r15 initial-full full "$F15_P2" hr1) || exit 15
+  [ "$(printf '%s\n' "$hr_r1" | kv RISK_ACCEPTABLE)" = "1" ] || exit 16
+  [ "$(printf '%s\n' "$hr_r1" | kv RISK_PROMPT_MANDATORY)" = "0" ] || exit 17
+  [ "$(printf '%s\n' "$hr_r1" | kv CYCLES_IN_BRANCH)" = "1/2" ] || exit 18
+  h_hr1=$(git rev-parse HEAD)
+  printf 'hr2\n' >> app.txt && git commit -qam hr2
+  hr_r2=$(run_r15 incremental incremental "$F15_P2" hr2 "$h_hr1") || exit 19
+  [ "$(printf '%s\n' "$hr_r2" | kv RISK_ACCEPTABLE)" = "1" ] || exit 20
+  [ "$(printf '%s\n' "$hr_r2" | kv RISK_PROMPT_MANDATORY)" = "1" ] || exit 21
+  rfp_hr2=$(printf '%s\n' "$hr_r2" | kv RISK_FP)
+  ar_hr2=$(bash "$ST" accept-risk "$rfp_hr2" --all --base main --reason "user accepted narrow P2") || exit 22
+  [ "$(printf '%s\n' "$ar_hr2" | kv NEXT_ACTION)" = "confirmation-full" ] || exit 23
+  [ "$(printf '%s\n' "$ar_hr2" | kv CLEAN_STREAK)" = "1" ] || exit 24
+  nx_hr_cf=$(bash "$ST" next --base main) || exit 25
+  [ "$(printf '%s\n' "$nx_hr_cf" | kv PURPOSE)" = "confirmation-full" ] || exit 26
+  # mark-converged MUST fail before confirmation-full passes!
+  if bash "$ST" mark-converged --base main >/dev/null 2>&1; then exit 27; fi
+  run_r15 confirmation-full full "$F15_CLEAN" hr3 >/dev/null || exit 28
+  mc_hr=$(bash "$ST" mark-converged --base main) || exit 29
+  [ "$(printf '%s\n' "$mc_hr" | kv CYCLES_COMPLETED)" = "1" ] || exit 30
+
+  # 15a2. P1 present on high-risk Round 2 MUST NEVER open RISK_ACCEPTABLE or RISK_PROMPT_MANDATORY
+  git checkout -q -b feat/s15-p1-guard main
+  printf 'pg1\n' >> app.txt && git commit -qam pg1
+  bash "$ST" init --tier high-risk >/dev/null || exit 31
+  pg_r1=$(run_r15 initial-full full "$F15_P1_P2" pg1) || exit 32
+  [ "$(printf '%s\n' "$pg_r1" | kv RISK_ACCEPTABLE)" = "0" ] || exit 33
+  [ "$(printf '%s\n' "$pg_r1" | kv RISK_PROMPT_MANDATORY)" = "0" ] || exit 34
+  h_pg1=$(git rev-parse HEAD)
+  printf 'pg2\n' >> app.txt && git commit -qam pg2
+  pg_r2=$(run_r15 incremental incremental "$F15_P1_P2" pg2 "$h_pg1") || exit 35
+  [ "$(printf '%s\n' "$pg_r2" | kv RISK_ACCEPTABLE)" = "0" ] || exit 36
+  [ "$(printf '%s\n' "$pg_r2" | kv RISK_PROMPT_MANDATORY)" = "0" ] || exit 37
+
+  # 15b. confirmation-full & post-rebase-confirmation with reopened old P2 still trigger RISK_PROMPT_MANDATORY=1 and accept-risk -> converged
+  git checkout -q -b feat/s15-confirm-reopen-p2 main
+  printf 'cr1\n' >> app.txt && git commit -qam cr1
+  bash "$ST" init --tier high-risk >/dev/null || exit 38
+  run_r15 initial-full full "$F15_P2" cr1 >/dev/null || exit 39
+  h_cr1=$(git rev-parse HEAD)
+  printf 'cr2\n' >> app.txt && git commit -qam cr2
+  run_r15 incremental incremental "$F15_CLEAN" cr2 "$h_cr1" >/dev/null || exit 40
+  # confirmation-full reopens old P2 C1 -> CONFIRMATION_NEW_P2_ONLY=0 but RISK_PROMPT_MANDATORY=1!
+  cf_reo=$(run_r15 confirmation-full full "$F15_P2_REO_C1" cr3) || exit 41
+  [ "$(printf '%s\n' "$cf_reo" | kv CONFIRMATION_NEW_P2_ONLY)" = "0" ] || exit 42
+  [ "$(printf '%s\n' "$cf_reo" | kv RISK_ACCEPTABLE)" = "1" ] || exit 43
+  [ "$(printf '%s\n' "$cf_reo" | kv RISK_PROMPT_MANDATORY)" = "1" ] || exit 44
+  rfp_cf=$(printf '%s\n' "$cf_reo" | kv RISK_FP)
+  ar_cf=$(bash "$ST" accept-risk "$rfp_cf" --all --base main --reason "user accepted reopened P2 on confirmation-full") || exit 45
+  [ "$(printf '%s\n' "$ar_cf" | kv NEXT_ACTION)" = "converged" ] || exit 46
+  bash "$ST" mark-converged --base main >/dev/null || exit 47
+  # Advance main, rebase, and run post-rebase-confirmation (rounds_in_cycle=0->1) reopening old P2 C1!
+  git checkout -q main
+  printf 'main_s15\n' > main_s15.txt && git add main_s15.txt && git commit -qm main_s15
+  git checkout -q feat/s15-confirm-reopen-p2
+  git rebase -q main || exit 48
+  pr_reo=$(run_r15 post-rebase-confirmation full "$F15_P2_REO_C1" cr4) || exit 49
+  [ "$(printf '%s\n' "$pr_reo" | kv CONFIRMATION_NEW_P2_ONLY)" = "0" ] || exit 50
+  [ "$(printf '%s\n' "$pr_reo" | kv RISK_ACCEPTABLE)" = "1" ] || exit 51
+  [ "$(printf '%s\n' "$pr_reo" | kv RISK_PROMPT_MANDATORY)" = "1" ] || exit 52
+  [ "$(printf '%s\n' "$pr_reo" | kv CYCLES_STARTED)" = "1" ] || exit 53
+  rfp_pr=$(printf '%s\n' "$pr_reo" | kv RISK_FP)
+  ar_pr=$(bash "$ST" accept-risk "$rfp_pr" --all --base main --reason "user accepted reopened P2 after rebase") || exit 54
+  [ "$(printf '%s\n' "$ar_pr" | kv NEXT_ACTION)" = "converged" ] || exit 55
+  mc_pr=$(bash "$ST" mark-converged --post-rebase --base main) || exit 56
+  [ "$(printf '%s\n' "$mc_pr" | kv CYCLES_COMPLETED)" = "1" ] || exit 57
+
+  # 15c. Cross-cycle hard cap (CR_LOOP_MAX_CYCLES=2), idempotent mark-converged, prepare gate & post-rebase dirty P1
+  git checkout -q -b feat/s15-max-cycles main
+  printf 'mc1\n' >> app.txt && git commit -qam mc1
+  bash "$ST" init >/dev/null || exit 58
+  # Cycle 1 converges; retrying mark-converged on the SAME converged HEAD/round MUST be idempotent (never double-count!)
+  run_r15 initial-full full "$F15_CLEAN" mc1a >/dev/null || exit 59
+  run_r15 confirmation-full full "$F15_CLEAN" mc1b >/dev/null || exit 60
+  mc_c1=$(bash "$ST" mark-converged --base main) || exit 61
+  [ "$(printf '%s\n' "$mc_c1" | kv CYCLES_IN_BRANCH)" = "1/2" ] || exit 62
+  mc_c1_rep=$(bash "$ST" mark-converged --base main) || exit 195
+  [ "$(printf '%s\n' "$mc_c1_rep" | kv IDEMPOTENT_REPLAY)" = "1" ] || exit 196
+  [ "$(printf '%s\n' "$mc_c1_rep" | kv CYCLES_STARTED)" = "1" ] || exit 197
+  [ "$(printf '%s\n' "$mc_c1_rep" | kv CYCLES_COMPLETED)" = "1" ] || exit 198
+  [ "$(printf '%s\n' "$mc_c1_rep" | kv CYCLES_IN_BRANCH)" = "1/2" ] || exit 199
+  # New commit starts Cycle 2 -> allowed
+  printf 'mc2\n' >> app.txt && git commit -qam mc2
+  [ "$(bash "$ST" next --base main | kv PURPOSE)" = "initial-full" ] || exit 63
+  run_r15 initial-full full "$F15_CLEAN" mc2a >/dev/null || exit 64
+  run_r15 confirmation-full full "$F15_CLEAN" mc2b >/dev/null || exit 65
+  mc_c2=$(bash "$ST" mark-converged --base main) || exit 66
+  [ "$(printf '%s\n' "$mc_c2" | kv CYCLES_IN_BRANCH)" = "2/2" ] || exit 67
+  # Converged HEAD still reports PURPOSE=converged and diagnose MAX_CYCLES_REACHED=0
+  [ "$(bash "$ST" next --base main | kv PURPOSE)" = "converged" ] || exit 68
+  [ "$(bash "$ST" diagnose --base main | kv MAX_CYCLES_REACHED)" = "0" ] || exit 69
+  # Even with clean_streak=2 still on converged HEAD, ordinary prepare MUST fail closed at 2/2 (cannot admit a 3rd cycle!)
+  if bash "$ST" prepare --purpose initial-full --mode full --base main --slots s1 --owner "$OWNER" >/dev/null 2>&1; then exit 188; fi
+  # Step 8.0 post-rebase-confirmation IS allowed after Cycle 2 converged; if it finishes dirty P1,
+  # finish emits STOP_REQUIRED=1 + max-cycles-reached, and fixing + returning to Step 3 MUST NOT sneak into incremental!
+  git checkout -q main
+  printf 'main_s15c\n' > main_s15c.txt && git add main_s15c.txt && git commit -qm main_s15c
+  git checkout -q feat/s15-max-cycles
+  git rebase -q main || exit 189
+  pr_p1=$(run_r15 post-rebase-confirmation full "$F15_P1_P2" mc2pr) || exit 190
+  [ "$(printf '%s\n' "$pr_p1" | kv STOP_REQUIRED)" = "1" ] || exit 191
+  [ "$(printf '%s\n' "$pr_p1" | kv STOP_REASON)" = "max-cycles-reached" ] || exit 192
+  [ "$(printf '%s\n' "$pr_p1" | kv CYCLES_IN_BRANCH)" = "2/2" ] || exit 193
+  printf 'mc3\n' >> app.txt && git commit -qam mc3
+  nx_mc3=$(bash "$ST" next --base main) || exit 70
+  [ "$(printf '%s\n' "$nx_mc3" | kv PURPOSE)" = "stop" ] || exit 71
+  [ "$(printf '%s\n' "$nx_mc3" | kv STOP_REQUIRED)" = "1" ] || exit 72
+  [ "$(printf '%s\n' "$nx_mc3" | kv STOP_REASON)" = "max-cycles-reached" ] || exit 73
+  [ "$(printf '%s\n' "$nx_mc3" | kv CYCLES_IN_BRANCH)" = "2/2" ] || exit 74
+  if printf '%s\n' "$nx_mc3" | grep -qi 'downgrade tier'; then exit 194; fi
+  dg_mc3=$(bash "$ST" diagnose --base main) || exit 75
+  [ "$(printf '%s\n' "$dg_mc3" | kv MAX_CYCLES_REACHED)" = "1" ] || exit 76
+  [ "$(printf '%s\n' "$dg_mc3" | kv DIAGNOSIS)" = "max-cycles-reached" ] || exit 77
+  [ "$(printf '%s\n' "$dg_mc3" | kv CYCLES_IN_BRANCH)" = "2/2" ] || exit 78
+  printf '%s\n' "$dg_mc3" | kv RECOMMENDED_EXITS | grep -q 'split-pr' || exit 79
+  printf '%s\n' "$dg_mc3" | kv RECOMMENDED_EXITS | grep -q 'human-takeover' || exit 81
+  if printf '%s\n' "$dg_mc3" | kv RECOMMENDED_EXITS | grep -q 'downgrade-tier-and-close'; then exit 80; fi
+  # Direct prepare MUST fail closed when MAX_CYCLES=2 is exhausted (zero new round created!)
+  sdir_mc3=$(bash "$ST" paths | kv STATE_DIR)
+  rcnt_before=$(ls -1 "$sdir_mc3/rounds" | wc -l | tr -d ' ')
+  if bash "$ST" prepare --purpose initial-full --mode full --base main --slots s1 --owner "$OWNER" >/dev/null 2>&1; then exit 83; fi
+  rcnt_after=$(ls -1 "$sdir_mc3/rounds" | wc -l | tr -d ' ')
+  [ "$rcnt_before" = "$rcnt_after" ] || exit 84
+  # CR_LOOP_MAX_CYCLES=0 disables cross-cycle cap; lowering CR_LOOP_MAX_CYCLES=2 at finish still emits STOP_REQUIRED=1 + max-cycles-reached (even on clean!)
+  [ "$(CR_LOOP_MAX_CYCLES=0 bash "$ST" next --base main | kv PURPOSE)" = "initial-full" ] || exit 82
+  po_mc3=$(CR_LOOP_MAX_CYCLES=0 bash "$ST" prepare --purpose initial-full --mode full --base main --slots s1 --owner "$OWNER") || exit 85
+  rd_mc3=$(printf '%s\n' "$po_mc3" | kv ROUND_DIR)
+  bash "$ST" claim-slot "$rd_mc3" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null || exit 200
+  bash "$ST" record-dispatch "$rd_mc3" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t15-mc3" --child-thread-id "ct15-mc3" >/dev/null || exit 201
+  bash "$ST" record-result "$rd_mc3" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t15-mc3" --input "$F15_CLEAN" >/dev/null || exit 202
+  fin_mc3=$(bash "$ST" finish "$rd_mc3" --merged "$F15_CLEAN") || exit 203
+  [ "$(printf '%s\n' "$fin_mc3" | kv STOP_REQUIRED)" = "1" ] || exit 204
+  [ "$(printf '%s\n' "$fin_mc3" | kv STOP_REASON)" = "max-cycles-reached" ] || exit 205
+  [ "$(printf '%s\n' "$fin_mc3" | kv CYCLES_IN_BRANCH)" = "3/2" ] || exit 86
+  # Over-budget Cycle 3 MUST NOT be allowed to proceed to confirmation-full or mark-converged even with clean_streak=1/2!
+  # And diagnose MUST agree with next/prepare (MAX_CYCLES_REACHED=1, DIAGNOSIS=max-cycles-reached, NOT healthy)!
+  [ "$(bash "$ST" next --base main | kv STOP_REASON)" = "max-cycles-reached" ] || exit 206
+  dg_mc3_ov=$(bash "$ST" diagnose --base main) || exit 228
+  [ "$(printf '%s\n' "$dg_mc3_ov" | kv MAX_CYCLES_REACHED)" = "1" ] || exit 229
+  [ "$(printf '%s\n' "$dg_mc3_ov" | kv DIAGNOSIS)" = "max-cycles-reached" ] || exit 230
+  if bash "$ST" prepare --purpose confirmation-full --mode full --base main --slots s1 --owner "$OWNER" >/dev/null 2>&1; then exit 207; fi
+  # Abandon Cycle 1 via plain reset, converge Cycle 2 -> clean_streak=2 on same HEAD still blocks ordinary prepare and mark-converged on Cycle 3!
+  git checkout -q -b feat/s15-abandoned-c1 main
+  printf 'ab1\n' >> app.txt && git commit -qam ab1
+  bash "$ST" init >/dev/null || exit 208
+  run_r15 initial-full full "$F15_P2" ab1 >/dev/null || exit 209
+  bash "$ST" reset >/dev/null || exit 210
+  run_r15 initial-full full "$F15_CLEAN" ab2a >/dev/null || exit 211
+  run_r15 confirmation-full full "$F15_CLEAN" ab2b >/dev/null || exit 212
+  bash "$ST" mark-converged --base main >/dev/null || exit 213
+  if bash "$ST" prepare --purpose initial-full --mode full --base main --slots s1 --owner "$OWNER" >/dev/null 2>&1; then exit 214; fi
+  CR_LOOP_MAX_CYCLES=0 run_r15 initial-full full "$F15_CLEAN" ab3a >/dev/null || exit 215
+  CR_LOOP_MAX_CYCLES=0 run_r15 confirmation-full full "$F15_CLEAN" ab3b >/dev/null || exit 216
+  if bash "$ST" mark-converged --base main >/dev/null 2>&1; then exit 217; fi
+
+  # 15d. Breaker restart via plain reset preserves cycle history; Cycle 2 breaker escalates to max-cycles-reached; --ack-split-or-redesign gate
+  git checkout -q -b feat/s15-reset-cycles main
+  printf 'rs1\n' >> app.txt && git commit -qam rs1
+  bash "$ST" init >/dev/null || exit 87
+  CR_LOOP_MAX_ROUNDS=2 CR_LOOP_ROUND_CAP=10 run_r15 initial-full full "$F15_P2" rs1a >/dev/null || exit 88
+  h_rs1=$(git rev-parse HEAD)
+  printf 'rs2\n' >> app.txt && git commit -qam rs2
+  out_rs_c1=$(CR_LOOP_MAX_ROUNDS=2 CR_LOOP_ROUND_CAP=10 run_r15 incremental incremental "$F15_P2" rs1b "$h_rs1") || exit 89
+  [ "$(printf '%s\n' "$out_rs_c1" | kv STOP_REQUIRED)" = "1" ] || exit 90
+  [ "$(printf '%s\n' "$out_rs_c1" | kv STOP_REASON)" = "max-rounds-reached" ] || exit 91
+  [ "$(printf '%s\n' "$out_rs_c1" | kv CYCLES_IN_BRANCH)" = "1/2" ] || exit 92
+  # Plain reset preserves cycles_started=1 (does not silently erase history)
+  rst1=$(bash "$ST" reset) || exit 93
+  [ "$(printf '%s\n' "$rst1" | kv CYCLE_HISTORY_PRESERVED)" = "1" ] || exit 94
+  [ "$(printf '%s\n' "$rst1" | kv CYCLES_STARTED)" = "1" ] || exit 95
+  [ "$(bash "$ST" next --base main | kv PURPOSE)" = "initial-full" ] || exit 96
+  # Cycle 2 starts and hits max-rounds -> escalates to max-cycles-reached in finish, next, and diagnose!
+  CR_LOOP_MAX_ROUNDS=2 CR_LOOP_ROUND_CAP=10 run_r15 initial-full full "$F15_P2" rs2a >/dev/null || exit 97
+  h_rs2=$(git rev-parse HEAD)
+  printf 'rs3\n' >> app.txt && git commit -qam rs3
+  out_rs_c2=$(CR_LOOP_MAX_ROUNDS=2 CR_LOOP_ROUND_CAP=10 run_r15 incremental incremental "$F15_P2" rs2b "$h_rs2") || exit 98
+  [ "$(printf '%s\n' "$out_rs_c2" | kv STOP_REQUIRED)" = "1" ] || exit 99
+  [ "$(printf '%s\n' "$out_rs_c2" | kv STOP_REASON)" = "max-cycles-reached" ] || exit 100
+  [ "$(printf '%s\n' "$out_rs_c2" | kv UNDERLYING_STOP_REASON)" = "max-rounds-reached" ] || exit 101
+  [ "$(printf '%s\n' "$out_rs_c2" | kv CYCLES_IN_BRANCH)" = "2/2" ] || exit 102
+  nx_rs_c2=$(CR_LOOP_MAX_ROUNDS=2 CR_LOOP_ROUND_CAP=10 bash "$ST" next --base main) || exit 103
+  [ "$(printf '%s\n' "$nx_rs_c2" | kv PURPOSE)" = "stop" ] || exit 104
+  [ "$(printf '%s\n' "$nx_rs_c2" | kv STOP_REQUIRED)" = "1" ] || exit 105
+  [ "$(printf '%s\n' "$nx_rs_c2" | kv STOP_REASON)" = "max-cycles-reached" ] || exit 106
+  [ "$(printf '%s\n' "$nx_rs_c2" | kv CYCLES_IN_BRANCH)" = "2/2" ] || exit 107
+  dg_rs_c2=$(CR_LOOP_MAX_ROUNDS=2 CR_LOOP_ROUND_CAP=10 bash "$ST" diagnose --base main) || exit 108
+  [ "$(printf '%s\n' "$dg_rs_c2" | kv MAX_CYCLES_REACHED)" = "1" ] || exit 109
+  [ "$(printf '%s\n' "$dg_rs_c2" | kv DIAGNOSIS)" = "max-cycles-reached" ] || exit 110
+  printf '%s\n' "$dg_rs_c2" | kv RECOMMENDED_EXITS | grep -q 'accept-risk-4r' || exit 111
+  # Plain reset after Cycle 2 STILL cannot bypass MAX_CYCLES=2!
+  rst2=$(bash "$ST" reset) || exit 112
+  [ "$(printf '%s\n' "$rst2" | kv CYCLES_STARTED)" = "2" ] || exit 113
+  nx_after_rst2=$(bash "$ST" next --base main) || exit 114
+  [ "$(printf '%s\n' "$nx_after_rst2" | kv PURPOSE)" = "stop" ] || exit 115
+  [ "$(printf '%s\n' "$nx_after_rst2" | kv STOP_REQUIRED)" = "1" ] || exit 116
+  [ "$(printf '%s\n' "$nx_after_rst2" | kv STOP_REASON)" = "max-cycles-reached" ] || exit 117
+  [ "$(printf '%s\n' "$nx_after_rst2" | kv CYCLES_IN_BRANCH)" = "2/2" ] || exit 118
+  # Fail-closed validation on reset --ack-split-or-redesign
+  if bash "$ST" reset --ack-split-or-redesign >/dev/null 2>&1; then exit 119; fi
+  if bash "$ST" reset --ack-split-or-redesign --reason "   " >/dev/null 2>&1; then exit 120; fi
+  if bash "$ST" reset --reason "missing ack flag" >/dev/null 2>&1; then exit 121; fi
+  # Explicit --ack-split-or-redesign with --reason clears cycle counters and writes ledger audit note
+  rst_ack=$(bash "$ST" reset --ack-split-or-redesign --reason "Split PR into core API and UI follow-up") || exit 122
+  [ "$(printf '%s\n' "$rst_ack" | kv CYCLES_RESET_ACKED)" = "1" ] || exit 123
+  [ "$(printf '%s\n' "$rst_ack" | kv PRIOR_CYCLES_STARTED)" = "2" ] || exit 124
+  [ "$(printf '%s\n' "$rst_ack" | kv CYCLES_STARTED)" = "0" ] || exit 125
+  led_rst=$(bash "$ST" paths | kv LEDGER)
+  grep -q 'cycle-budget-reset (--ack-split-or-redesign; prior cycles_started=2, cycles_completed=0' "$led_rst" || exit 126
+  grep -q 'Split PR into core API and UI follow-up' "$led_rst" || exit 127
+  [ "$(bash "$ST" next --base main | kv PURPOSE)" = "initial-full" ] || exit 128
+
+  # 15e. Config knobs.maxCycles persistence & env override
+  CFG15="$TMP/cfg15.json"
+  cat > "$CFG15" <<'JSON'
+{"version":1,"authorizedProviders":["codex"],"defaultReviewer":{"providerInstanceId":"codex","model":"gpt-6.2-sol","effortKey":"reasoningEffort","effort":"medium"},"council":{"effortMode":"per-model","reviewers":[{"providerInstanceId":"codex","model":"gpt-6.2-sol","effortKey":"reasoningEffort","effort":"high"}]},"knobs":{"maxCycles":3}}
+JSON
+  T3_CR_LOOP_CONFIG="$TMP/u15.json" bash "$ST" config-set --file "$CFG15" >/dev/null || exit 129
+  cs15=$(T3_CR_LOOP_CONFIG="$TMP/u15.json" bash "$ST" config-show) || exit 130
+  [ "$(printf '%s\n' "$cs15" | kv KNOB_maxCycles)" = "3" ] || exit 131
+  in15_cfg=$(T3_CR_LOOP_CONFIG="$TMP/u15.json" bash "$ST" init) || exit 132
+  [ "$(printf '%s\n' "$in15_cfg" | kv MAX_CYCLES)" = "3" ] || exit 133
+  in15_env=$(CR_LOOP_MAX_CYCLES=1 T3_CR_LOOP_CONFIG="$TMP/u15.json" bash "$ST" init) || exit 134
+  [ "$(printf '%s\n' "$in15_env" | kv MAX_CYCLES)" = "1" ] || exit 135
+
+  # 15f. Legacy state upgrade (missing cycles_* keys) recovers completed cycles from ledger & survives plain reset
+  git checkout -q -b feat/s15-legacy-upgrade main
+  printf 'lg1\n' >> app.txt && git commit -qam lg1
+  bash "$ST" init >/dev/null || exit 136
+  run_r15 initial-full full "$F15_CLEAN" lg1a >/dev/null || exit 137
+  run_r15 confirmation-full full "$F15_CLEAN" lg1b >/dev/null || exit 138
+  bash "$ST" mark-converged --base main >/dev/null || exit 139
+  printf 'lg2\n' >> app.txt && git commit -qam lg2
+  run_r15 initial-full full "$F15_CLEAN" lg2a >/dev/null || exit 140
+  run_r15 confirmation-full full "$F15_CLEAN" lg2b >/dev/null || exit 141
+  bash "$ST" mark-converged --base main >/dev/null || exit 142
+  printf 'lg3\n' >> app.txt && git commit -qam lg3
+  # Strip cycles_* keys to simulate pre-upgrade state file
+  sf_lg=$(bash "$ST" paths | kv STATE)
+  grep -vE '^(cycles_started|cycles_completed|cycle_resets_acked)=' "$sf_lg" > "$sf_lg.tmp" && mv "$sf_lg.tmp" "$sf_lg"
+  nx_lg=$(bash "$ST" next --base main) || exit 143
+  [ "$(printf '%s\n' "$nx_lg" | kv STOP_REASON)" = "max-cycles-reached" ] || exit 144
+  [ "$(printf '%s\n' "$nx_lg" | kv CYCLES_IN_BRANCH)" = "2/2" ] || exit 145
+  # Plain reset on legacy state preserves recovered 2/2 history!
+  rst_lg=$(bash "$ST" reset) || exit 146
+  [ "$(printf '%s\n' "$rst_lg" | kv CYCLES_STARTED)" = "2" ] || exit 147
+  [ "$(printf '%s\n' "$rst_lg" | kv CYCLES_COMPLETED)" = "2" ] || exit 148
+  [ "$(bash "$ST" next --base main | kv STOP_REASON)" = "max-cycles-reached" ] || exit 149
+  # Legacy duplicate Converged retries from the SAME round (identical "rounds so far: 2") count as 1 cycle, not 2!
+  git checkout -q -b feat/s15-legacy-dup-conv main
+  printf 'ld1\n' >> app.txt && git commit -qam ld1
+  bash "$ST" init >/dev/null || exit 218
+  run_r15 initial-full full "$F15_CLEAN" ld1a >/dev/null || exit 219
+  run_r15 confirmation-full full "$F15_CLEAN" ld1b >/dev/null || exit 220
+  bash "$ST" mark-converged --base main >/dev/null || exit 221
+  led_ld=$(bash "$ST" paths | kv LEDGER)
+  sf_ld=$(bash "$ST" paths | kv STATE)
+  printf '\n## Converged at deadbeef — 2026-01-01T00:00:00Z (rounds so far: 2, step-backs: 0)\n' >> "$led_ld"
+  grep -vE '^(cycles_started|cycles_completed|cycle_resets_acked)=' "$sf_ld" > "$sf_ld.tmp" && mv "$sf_ld.tmp" "$sf_ld"
+  printf 'ld2\n' >> app.txt && git commit -qam ld2
+  [ "$(bash "$ST" next --base main | kv PURPOSE)" = "initial-full" ] || exit 222
+  rst_ld=$(bash "$ST" reset) || exit 223
+  [ "$(printf '%s\n' "$rst_ld" | kv CYCLES_COMPLETED)" = "1" ] || exit 224
+  [ "$(bash "$ST" next --base main | kv PURPOSE)" = "initial-full" ] || exit 225
+
+  # 15g. cmd_reset preserves routine_review / routine_escalated and allows first init --routine after --ack-split-or-redesign
+  git checkout -q -b feat/s15-routine-reset main
+  printf 'rt1\n' >> app.txt && git commit -qam rt1
+  bash "$ST" init --routine --tier standard >/dev/null || exit 150
+  run_r15 initial-full full "$F15_P2" rt1 >/dev/null || exit 151
+  bash "$ST" reset >/dev/null || exit 152
+  in_rt_after=$(bash "$ST" init --routine --tier standard) || exit 153
+  [ "$(printf '%s\n' "$in_rt_after" | kv ROUTINE_REVIEW)" = "1" ] || exit 154
+  # Escalate to high-risk -> plain reset MUST preserve routine_escalated=1 and block downgrade!
+  bash "$ST" init --tier high-risk >/dev/null || exit 155
+  bash "$ST" reset >/dev/null || exit 156
+  if bash "$ST" init --tier standard >/dev/null 2>&1; then exit 157; fi
+  if bash "$ST" init --routine --tier standard >/dev/null 2>&1; then exit 158; fi
+  # Explicit --ack-split-or-redesign allows fresh first init --routine (even after an intervening plain reset!), while a strict init closes that window!
+  bash "$ST" reset --ack-split-or-redesign --reason "Split PR into fresh routine slice" >/dev/null || exit 159
+  bash "$ST" reset >/dev/null || exit 226
+  in_rt_ack=$(bash "$ST" init --routine --tier standard) || exit 160
+  [ "$(printf '%s\n' "$in_rt_ack" | kv ROUTINE_REVIEW)" = "1" ] || exit 161
+  bash "$ST" reset --ack-split-or-redesign --reason "Second split for strict review" >/dev/null || exit 162
+  bash "$ST" init --tier standard >/dev/null || exit 163
+  bash "$ST" reset >/dev/null || exit 227
+  if bash "$ST" init --routine --tier standard >/dev/null 2>&1; then exit 164; fi
+
+  # 15h. Interrupted reset (.reset-staged exists while STATE_DIR absent) fails closed in diagnose/verify-final-gate and auto-recovers!
+  sdir_rt=$(bash "$ST" paths | kv STATE_DIR)
+  run_r15 initial-full full "$F15_P2" rt2 >/dev/null || exit 165
+  bash "$ST" reset >/dev/null || exit 166
+  # Simulate crash right after archiving old STATE_DIR and before moving .reset-staged into place
+  mv "$sdir_rt" "$sdir_rt.reset-staged" || exit 167
+  dg_rec=$(bash "$ST" diagnose --base main) || exit 168
+  [ "$(printf '%s\n' "$dg_rec" | kv STATE_STATUS)" = "pending-tx-recovery-needed" ] || exit 169
+  if bash "$ST" verify-final-gate --base main >/dev/null 2>&1; then exit 170; fi
+  in_rec=$(bash "$ST" init) || exit 171
+  [ "$(printf '%s\n' "$in_rec" | kv CYCLES_STARTED)" = "1" ] || exit 172
+  [ ! -e "$sdir_rt.reset-staged" ] || exit 173
+
+  # 15i. diagnose preserves p1-downgrade-appeal-4r when Cycle 2 stops at rounds_in_cycle>=3 with P0=0, P1>0
+  git checkout -q -b feat/s15-p1-appeal-max-cycles main
+  printf 'pa1\n' >> app.txt && git commit -qam pa1
+  bash "$ST" init >/dev/null || exit 174
+  run_r15 initial-full full "$F15_CLEAN" pa1a >/dev/null || exit 175
+  run_r15 confirmation-full full "$F15_CLEAN" pa1b >/dev/null || exit 176
+  bash "$ST" mark-converged --base main >/dev/null || exit 177
+  printf 'pa2\n' >> app.txt && git commit -qam pa2
+  CR_LOOP_MAX_ROUNDS=3 CR_LOOP_ROUND_CAP=10 run_r15 initial-full full "$F15_P1_P2" pa2a >/dev/null || exit 178
+  h_pa2a=$(git rev-parse HEAD); printf 'pa3\n' >> app.txt && git commit -qam pa3
+  CR_LOOP_MAX_ROUNDS=3 CR_LOOP_ROUND_CAP=10 run_r15 incremental incremental "$F15_P1_P2" pa2b "$h_pa2a" >/dev/null || exit 179
+  h_pa2b=$(git rev-parse HEAD); printf 'pa4\n' >> app.txt && git commit -qam pa4
+  out_pa2c=$(CR_LOOP_MAX_ROUNDS=3 CR_LOOP_ROUND_CAP=10 run_r15 incremental incremental "$F15_P1_P2" pa2c "$h_pa2b") || exit 180
+  [ "$(printf '%s\n' "$out_pa2c" | kv STOP_REASON)" = "max-cycles-reached" ] || exit 181
+  [ "$(printf '%s\n' "$out_pa2c" | kv P1_APPEAL_ELIGIBLE)" = "1" ] || exit 182
+  dg_pa=$(CR_LOOP_MAX_ROUNDS=3 CR_LOOP_ROUND_CAP=10 bash "$ST" diagnose --base main) || exit 183
+  [ "$(printf '%s\n' "$dg_pa" | kv MAX_CYCLES_REACHED)" = "1" ] || exit 184
+  [ "$(printf '%s\n' "$dg_pa" | kv P1_APPEAL_ELIGIBLE)" = "1" ] || exit 185
+  printf '%s\n' "$dg_pa" | kv RECOMMENDED_EXITS | grep -q 'p1-downgrade-appeal-4r' || exit 186
+
+  # 15j. Doc-lint: all 4r routing docs reference RISK_PROMPT_MANDATORY=1 (not stale CONFIRMATION_NEW_P2_ONLY heading)
+  grep -q 'RISK_PROMPT_MANDATORY=1' "$PLUGIN_DIR/references/pr-fallback-and-recovery.md" || exit 187
+  grep -q 'RISK_PROMPT_MANDATORY=1' "$PLUGIN_DIR/README.md" || exit 231
+  grep -q 'POST_REBASE_READY=1' "$PLUGIN_DIR/references/review-protocol.md" || exit 232
+  if grep -q 'CONFIRMATION_NEW_P2_ONLY=1` escalation' "$PLUGIN_DIR/README.md"; then exit 233; fi
+)
+expect "section 15 cross-cycle hard cap (CR_LOOP_MAX_CYCLES), reset history preservation + --ack-split-or-redesign, and high-risk early 4r (RISK_PROMPT_ROUND=2)" "0" "$?"
+
+# Section 16: Unified cycle authority, post-rebase resume/idempotency, pending 4r recovery, legacy migration, and routine escalation
+(
+  R16="$TMP/repo16"
+  mkdir -p "$R16" && cd "$R16"
+  git init -q -b main .
+  git config user.email t@t.com && git config user.name T
+  printf 'init\n' > app.txt && git add app.txt && git commit -qm init
+  F16_CLEAN="$TMP/s16-clean.json"
+  F16_P2="$TMP/s16-p2.json"
+  F16_P1_P2="$TMP/s16-p1-p2.json"
+  cat > "$F16_CLEAN" <<'JSON'
+{"summary":"clean","verdict":"clean","findings":[],"step_back":[],"out_of_scope":[]}
+JSON
+  cat > "$F16_P2" <<'JSON'
+{"summary":"p2","verdict":"findings","findings":[{"severity":"P2","reopens":"","title":"Minor edge case","location":"app.txt:1","pattern":"edge","still_wrong":"","instances":["app.txt:1"],"fix":"f","prevent":"t"}],"step_back":[],"out_of_scope":[]}
+JSON
+  cat > "$F16_P1_P2" <<'JSON'
+{"summary":"p1+p2","verdict":"findings","findings":[{"severity":"P1","reopens":"","title":"Broken contract","location":"app.txt:1","pattern":"p1","still_wrong":"","instances":["app.txt:1"],"fix":"f","prevent":"t"},{"severity":"P2","reopens":"","title":"Minor edge case","location":"app.txt:1","pattern":"edge","still_wrong":"","instances":["app.txt:1"],"fix":"f","prevent":"t"}],"step_back":[],"out_of_scope":[]}
+JSON
+  run_r16() {
+    _p="$1"; _m="$2"; _f="$3"; _id="$4"; _s="${5:-}"
+    if [ -n "$_s" ]; then
+      _po=$(bash "$ST" prepare --purpose "$_p" --mode "$_m" --base main --since "$_s" --slots s1 --owner "$OWNER") || return 1
+    else
+      _po=$(bash "$ST" prepare --purpose "$_p" --mode "$_m" --base main --slots s1 --owner "$OWNER") || return 1
+    fi
+    _rd=$(printf '%s\n' "$_po" | kv ROUND_DIR)
+    bash "$ST" claim-slot "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null || return 1
+    bash "$ST" record-dispatch "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t16-$_id" --child-thread-id "ct16-$_id" >/dev/null || return 1
+    bash "$ST" record-result "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t16-$_id" --input "$_f" >/dev/null || return 1
+    bash "$ST" finish "$_rd" --merged "$_f"
+  }
+
+  # 16a. Post-rebase resume & unified mark-converged idempotency at 2/2 cap (C1, C3, C4)
+  git checkout -q -b feat/s16-pr-resume main
+  printf 'prr1\n' >> app.txt && git commit -qam prr1
+  bash "$ST" init >/dev/null || exit 1
+  run_r16 initial-full full "$F16_CLEAN" prr1a >/dev/null || exit 2
+  run_r16 confirmation-full full "$F16_CLEAN" prr1b >/dev/null || exit 3
+  bash "$ST" mark-converged --base main >/dev/null || exit 4
+  printf 'prr2\n' >> app.txt && git commit -qam prr2
+  run_r16 initial-full full "$F16_CLEAN" prr2a >/dev/null || exit 5
+  run_r16 confirmation-full full "$F16_CLEAN" prr2b >/dev/null || exit 6
+  bash "$ST" mark-converged --base main >/dev/null || exit 7
+  git checkout -q main
+  printf 'main_s16a\n' > main_s16a.txt && git add main_s16a.txt && git commit -qm main_s16a
+  git checkout -q feat/s16-pr-resume
+  git rebase -q main || exit 8
+  run_r16 post-rebase-confirmation full "$F16_CLEAN" prr_c >/dev/null || exit 9
+  nx_prr=$(bash "$ST" next --base main) || exit 10
+  [ "$(printf '%s\n' "$nx_prr" | kv PURPOSE)" = "converged" ] || exit 11
+  [ "$(printf '%s\n' "$nx_prr" | kv CONVERGENCE_RECORDED)" = "0" ] || exit 12
+  [ "$(printf '%s\n' "$nx_prr" | kv POST_REBASE_READY)" = "1" ] || exit 13
+  [ "$(bash "$ST" diagnose --base main | kv MAX_CYCLES_REACHED)" = "0" ] || exit 14
+  if bash "$ST" mark-converged --base main >/dev/null 2>&1; then exit 15; fi
+  bash "$ST" mark-converged --post-rebase --base main >/dev/null || exit 16
+  mc_pr_rep=$(bash "$ST" mark-converged --post-rebase --base main) || exit 17
+  [ "$(printf '%s\n' "$mc_pr_rep" | kv IDEMPOTENT_REPLAY)" = "1" ] || exit 18
+  [ "$(printf '%s\n' "$mc_pr_rep" | kv POST_REBASE_CONFIRMED)" = "1" ] || exit 19
+  mc_pl_rep=$(bash "$ST" mark-converged --base main) || exit 20
+  [ "$(printf '%s\n' "$mc_pl_rep" | kv IDEMPOTENT_REPLAY)" = "1" ] || exit 21
+  [ "$(printf '%s\n' "$mc_pl_rep" | kv POST_REBASE_CONFIRMED)" = "1" ] || exit 22
+  [ "$(printf '%s\n' "$mc_pl_rep" | kv CYCLES_IN_BRANCH)" = "2/2" ] || exit 23
+  [ "$(bash "$ST" next --base main | kv POST_REBASE_CONFIRMED)" = "1" ] || exit 24
+
+  # Abandoned Cycle 1 + Converged Cycle 2 -> dirty P2-only post-rebase-confirmation emits BOTH RISK_PROMPT_MANDATORY=1 & STOP_REQUIRED=1
+  git checkout -q -b feat/s16-pr-p2-cap main
+  printf 'prp1\n' >> app.txt && git commit -qam prp1
+  bash "$ST" init >/dev/null || exit 25
+  run_r16 initial-full full "$F16_P2" prp1a >/dev/null || exit 26
+  bash "$ST" reset >/dev/null || exit 27
+  run_r16 initial-full full "$F16_CLEAN" prp2a >/dev/null || exit 28
+  run_r16 confirmation-full full "$F16_CLEAN" prp2b >/dev/null || exit 29
+  bash "$ST" mark-converged --base main >/dev/null || exit 30
+  git checkout -q main
+  printf 'main_s16a2\n' > main_s16a2.txt && git add main_s16a2.txt && git commit -qm main_s16a2
+  git checkout -q feat/s16-pr-p2-cap
+  git rebase -q main || exit 31
+  out_prp=$(run_r16 post-rebase-confirmation full "$F16_P2" prp_d) || exit 32
+  [ "$(printf '%s\n' "$out_prp" | kv RISK_PROMPT_MANDATORY)" = "1" ] || exit 33
+  [ "$(printf '%s\n' "$out_prp" | kv STOP_REQUIRED)" = "1" ] || exit 34
+  [ "$(printf '%s\n' "$out_prp" | kv STOP_REASON)" = "max-cycles-reached" ] || exit 35
+  nx_prp=$(bash "$ST" next --base main) || exit 36
+  [ "$(printf '%s\n' "$nx_prp" | kv PURPOSE)" = "stop" ] || exit 37
+  [ "$(printf '%s\n' "$nx_prp" | kv RISK_PROMPT_MANDATORY)" = "1" ] || exit 38
+  rfp_prp=$(printf '%s\n' "$nx_prp" | kv RISK_FP)
+  [ -n "$rfp_prp" ] || exit 39
+  acc_prp=$(bash "$ST" accept-risk "$rfp_prp" --all --base main --reason "用户确认接受 post-rebase 边缘 P2") || exit 40
+  [ "$(printf '%s\n' "$acc_prp" | kv NEXT_ACTION)" = "converged" ] || exit 41
+  nx_prp2=$(bash "$ST" next --base main) || exit 42
+  [ "$(printf '%s\n' "$nx_prp2" | kv POST_REBASE_READY)" = "1" ] || exit 43
+  if bash "$ST" mark-converged --base main >/dev/null 2>&1; then exit 44; fi
+  bash "$ST" mark-converged --post-rebase --base main >/dev/null || exit 45
+  mc_prp_pl=$(bash "$ST" mark-converged --base main) || exit 46
+  [ "$(printf '%s\n' "$mc_prp_pl" | kv IDEMPOTENT_REPLAY)" = "1" ] || exit 47
+  [ "$(printf '%s\n' "$mc_prp_pl" | kv CYCLES_COMPLETED)" = "1" ] || exit 48
+
+  # 16b. next surfaces pending RISK_PROMPT_MANDATORY=1 on untouched high-risk R2 HEAD and clears on commit (C2)
+  git checkout -q -b feat/s16-next-4r main
+  printf 'n4r1\n' >> app.txt && git commit -qam n4r1
+  bash "$ST" init --tier high-risk >/dev/null || exit 49
+  run_r16 initial-full full "$F16_P2" n4r1 >/dev/null || exit 50
+  h_n4r1=$(git rev-parse HEAD); printf 'n4r2\n' >> app.txt && git commit -qam n4r2
+  run_r16 incremental incremental "$F16_P2" n4r2 "$h_n4r1" >/dev/null || exit 51
+  nx_n4r=$(bash "$ST" next --base main) || exit 52
+  [ "$(printf '%s\n' "$nx_n4r" | kv PURPOSE)" = "full" ] || exit 53
+  [ "$(printf '%s\n' "$nx_n4r" | kv RISK_PROMPT_MANDATORY)" = "1" ] || exit 54
+  [ -n "$(printf '%s\n' "$nx_n4r" | kv RISK_FP)" ] || exit 55
+  printf 'n4r3\n' >> app.txt && git commit -qam n4r3
+  nx_n4r_moved=$(bash "$ST" next --base main) || exit 56
+  [ "$(printf '%s\n' "$nx_n4r_moved" | kv PURPOSE)" = "incremental" ] || exit 57
+  [ -z "$(printf '%s\n' "$nx_n4r_moved" | kv RISK_PROMPT_MANDATORY)" ] || exit 58
+
+  # 16c. Legacy upgrade: baseline post-rebase-confirmation ric=1 NOT counted as Cycle 2; legacy archived reset IS counted (C5)
+  git checkout -q -b feat/s16-legacy-pr main
+  printf 'lpr1\n' >> app.txt && git commit -qam lpr1
+  bash "$ST" init >/dev/null || exit 59
+  run_r16 initial-full full "$F16_CLEAN" lpr1a >/dev/null || exit 60
+  run_r16 confirmation-full full "$F16_CLEAN" lpr1b >/dev/null || exit 61
+  bash "$ST" mark-converged --base main >/dev/null || exit 62
+  git checkout -q main
+  printf 'main_s16c\n' > main_s16c.txt && git add main_s16c.txt && git commit -qm main_s16c
+  git checkout -q feat/s16-legacy-pr
+  git rebase -q main || exit 63
+  run_r16 post-rebase-confirmation full "$F16_P1_P2" lpr_pr >/dev/null || exit 64
+  sf_lpr=$(bash "$ST" paths | kv STATE)
+  grep -vE '^(cycles_started|cycles_completed|cycle_resets_acked|cycle_open|rounds_in_cycle)=' "$sf_lpr" > "$sf_lpr.tmp" && mv "$sf_lpr.tmp" "$sf_lpr"
+  printf 'rounds_in_cycle=1\n' >> "$sf_lpr"
+  printf 'lpr2\n' >> app.txt && git commit -qam lpr2
+  [ "$(bash "$ST" next --base main | kv PURPOSE)" = "initial-full" ] || exit 65
+  grep -q '^cycles_started=1$' "$sf_lpr" || exit 66
+  grep -q '^cycles_completed=1$' "$sf_lpr" || exit 67
+  grep -q '^rounds_in_cycle=0$' "$sf_lpr" || exit 68
+  rst_lpr=$(bash "$ST" reset) || exit 69
+  [ "$(printf '%s\n' "$rst_lpr" | kv CYCLES_STARTED)" = "1" ] || exit 70
+  [ "$(bash "$ST" next --base main | kv PURPOSE)" = "initial-full" ] || exit 71
+  git checkout -q -b feat/s16-legacy-arch main
+  printf 'la1\n' >> app.txt && git commit -qam la1
+  bash "$ST" init >/dev/null || exit 72
+  run_r16 initial-full full "$F16_CLEAN" la1a >/dev/null || exit 73
+  run_r16 confirmation-full full "$F16_CLEAN" la1b >/dev/null || exit 74
+  bash "$ST" mark-converged --base main >/dev/null || exit 75
+  printf 'la2\n' >> app.txt && git commit -qam la2
+  run_r16 initial-full full "$F16_CLEAN" la2a >/dev/null || exit 76
+  run_r16 confirmation-full full "$F16_CLEAN" la2b >/dev/null || exit 77
+  bash "$ST" mark-converged --base main >/dev/null || exit 78
+  sdir_la=$(bash "$ST" paths | kv STATE_DIR)
+  grep -vE '^(cycles_started|cycles_completed|cycle_resets_acked|cycle_open)=' "$sdir_la/state" > "$sdir_la/state.tmp" && mv "$sdir_la/state.tmp" "$sdir_la/state"
+  mv "$sdir_la" "$sdir_la.archived-20260101T000000Z" || exit 79
+  printf 'la3\n' >> app.txt && git commit -qam la3
+  nx_la=$(bash "$ST" next --base main) || exit 80
+  [ "$(printf '%s\n' "$nx_la" | kv STOP_REASON)" = "max-cycles-reached" ] || exit 81
+  [ "$(printf '%s\n' "$nx_la" | kv CYCLES_IN_BRANCH)" = "2/2" ] || exit 82
+
+  # 16d. Routine->high-risk same-HEAD confirmation-full does not burn a cycle (at 1/2 and 2/2, C10) + dirty post-rebase keeps dsb=0 (C11)
+  git checkout -q -b feat/s16-esc-confirm main
+  printf 'ec1\n' >> app.txt && git commit -qam ec1
+  bash "$ST" init --routine --tier standard >/dev/null || exit 83
+  po_ec1=$(bash "$ST" prepare --purpose initial-full --mode full --base main --slots s1,s2 --owner "$OWNER") || exit 84
+  rd_ec1=$(printf '%s\n' "$po_ec1" | kv ROUND_DIR)
+  bash "$ST" claim-slot "$rd_ec1" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null || exit 85
+  bash "$ST" record-dispatch "$rd_ec1" --slot s1 --attempt 1 --owner "$OWNER" --task-id t_ec1a --child-thread-id ct_ec1a >/dev/null || exit 86
+  bash "$ST" record-result "$rd_ec1" --slot s1 --attempt 1 --owner "$OWNER" --task-id t_ec1a --input "$F16_CLEAN" >/dev/null || exit 87
+  bash "$ST" claim-slot "$rd_ec1" --slot s2 --attempt 1 --owner "$OWNER" --provider antigravity --model gemini-4-neon --options-json '{}' >/dev/null || exit 88
+  bash "$ST" record-dispatch "$rd_ec1" --slot s2 --attempt 1 --owner "$OWNER" --task-id t_ec1b --child-thread-id ct_ec1b >/dev/null || exit 89
+  bash "$ST" record-result "$rd_ec1" --slot s2 --attempt 1 --owner "$OWNER" --task-id t_ec1b --input "$F16_CLEAN" >/dev/null || exit 90
+  bash "$ST" finish "$rd_ec1" --merged "$F16_CLEAN" >/dev/null || exit 91
+  bash "$ST" mark-converged --base main >/dev/null || exit 92
+  bash "$ST" init --tier high-risk >/dev/null || exit 93
+  [ "$(bash "$ST" next --base main | kv PURPOSE)" = "confirmation-full" ] || exit 94
+  [ "$(bash "$ST" diagnose --base main | kv MAX_CYCLES_REACHED)" = "0" ] || exit 95
+  fin_ec2=$(run_r16 confirmation-full full "$F16_CLEAN" ec2) || exit 96
+  [ "$(printf '%s\n' "$fin_ec2" | kv CYCLES_STARTED)" = "1" ] || exit 97
+  mc_ec2=$(bash "$ST" mark-converged --base main) || exit 98
+  [ "$(printf '%s\n' "$mc_ec2" | kv CYCLES_IN_BRANCH)" = "1/2" ] || exit 99
+  git checkout -q main
+  printf 'main_s16d\n' > main_s16d.txt && git add main_s16d.txt && git commit -qm main_s16d
+  git checkout -q feat/s16-esc-confirm
+  git rebase -q main || exit 100
+  out_c11=$(run_r16 post-rebase-confirmation full "$F16_P1_P2" c11pr) || exit 101
+  [ "$(printf '%s\n' "$out_c11" | kv DIRTY_SINCE_STEP_BACK)" = "0/3" ] || exit 102
+  printf 'ec2\n' >> app.txt && git commit -qam ec2
+  [ "$(bash "$ST" next --base main | kv PURPOSE)" = "initial-full" ] || exit 103
+  git checkout -q -b feat/s16-esc-cap main
+  printf 'ecc1\n' >> app.txt && git commit -qam ecc1
+  bash "$ST" init --routine --tier standard >/dev/null || exit 104
+  run_r16 initial-full full "$F16_P2" ecc1 >/dev/null || exit 105
+  bash "$ST" reset >/dev/null || exit 106
+  po_ecc2=$(bash "$ST" prepare --purpose initial-full --mode full --base main --slots s1,s2 --owner "$OWNER") || exit 107
+  rd_ecc2=$(printf '%s\n' "$po_ecc2" | kv ROUND_DIR)
+  bash "$ST" claim-slot "$rd_ecc2" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null || exit 108
+  bash "$ST" record-dispatch "$rd_ecc2" --slot s1 --attempt 1 --owner "$OWNER" --task-id t_ecc2a --child-thread-id ct_ecc2a >/dev/null || exit 109
+  bash "$ST" record-result "$rd_ecc2" --slot s1 --attempt 1 --owner "$OWNER" --task-id t_ecc2a --input "$F16_CLEAN" >/dev/null || exit 110
+  bash "$ST" claim-slot "$rd_ecc2" --slot s2 --attempt 1 --owner "$OWNER" --provider antigravity --model gemini-4-neon --options-json '{}' >/dev/null || exit 111
+  bash "$ST" record-dispatch "$rd_ecc2" --slot s2 --attempt 1 --owner "$OWNER" --task-id t_ecc2b --child-thread-id ct_ecc2b >/dev/null || exit 112
+  bash "$ST" record-result "$rd_ecc2" --slot s2 --attempt 1 --owner "$OWNER" --task-id t_ecc2b --input "$F16_CLEAN" >/dev/null || exit 113
+  bash "$ST" finish "$rd_ecc2" --merged "$F16_CLEAN" >/dev/null || exit 114
+  bash "$ST" mark-converged --base main >/dev/null || exit 115
+  bash "$ST" init --tier high-risk >/dev/null || exit 116
+  [ "$(bash "$ST" next --base main | kv PURPOSE)" = "confirmation-full" ] || exit 117
+  [ "$(bash "$ST" diagnose --base main | kv MAX_CYCLES_REACHED)" = "0" ] || exit 118
+  if bash "$ST" prepare --purpose initial-full --mode full --base main --slots s1 --owner "$OWNER" >/dev/null 2>&1; then exit 119; fi
+  run_r16 confirmation-full full "$F16_CLEAN" ecc2c >/dev/null || exit 120
+  mc_ecc=$(bash "$ST" mark-converged --base main) || exit 121
+  [ "$(printf '%s\n' "$mc_ecc" | kv CYCLES_IN_BRANCH)" = "2/2" ] || exit 122
+  printf 'ecc2\n' >> app.txt && git commit -qam ecc2
+  [ "$(bash "$ST" next --base main | kv STOP_REASON)" = "max-cycles-reached" ] || exit 123
+)
+expect "section 17 unified cycle authority, post-rebase resume/idempotency, pending 4r recovery, legacy migration, and routine escalation" "0" "$?"
 
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
