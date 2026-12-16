@@ -120,6 +120,8 @@ sub prepare_blind_input {
   die "expected integer schema_version 2 or 3\n";
 }
 
+my $ANON_NAME = qr/(?:claude(?:agent)?|codex|gpt-?\d+|gemini|openai|anthropic|deepseek|antigravity)(?![a-z])/i;
+
 # Check decoded strings, including multiline bylines. Subject matter may itself
 # be a provider SDK, a model setting or the blind-map implementation.
 sub check_anonymous {
@@ -127,7 +129,14 @@ sub check_anonymous {
   if (ref($text) eq 'ARRAY') {
     check_anonymous($_) for @$text;
     my @strs = grep { defined($_) && !ref($_) } @$text;
-    check_anonymous(join("\n", @strs)) if @strs > 1;
+    if (@strs > 1) {
+      my $joined = join("\n", @strs);
+      die "explicit attribution in blind material\n" if $joined =~ /
+        \bcandidate-[a-z][ \t]*(?:[:：=]|->|→|\bis\b|\bby\b|来自|由)\s*["']?$ANON_NAME |
+        (?:^|\n)[ \t\#>*_-]*(?:model|provider|模型|供应商|author|作者|authored[ \t]+by|generated[ \t]+by)["']?[ \t]*[:：=]?\s*["']?$ANON_NAME |
+        (?:^|\n)[ \t\#>*_-]*(?:I(?:[ \t]+am|['’]m)|我是|作者是|作者为)\s*["']?$ANON_NAME
+      /ix;
+    }
     return;
   }
   if (ref($text) eq 'HASH') {
@@ -135,15 +144,14 @@ sub check_anonymous {
     return;
   }
   return if ref $text;
-  my $name = qr/(?:claude(?:agent)?|codex|gpt-?\d+|gemini|openai|anthropic|deepseek|antigravity)(?![a-z])/i;
   die "explicit attribution in blind material\n" if $text =~ /
-    attribution\s+reveal |
-    \b(?:blind[_-]?map|providerInstanceId|author|authored\s+by|generated\s+by)["']?\s*[:：=] |
-    ^[\s\#>*_-]*(?:model|provider|模型|作者|供应商)\s*[:：=] |
-    \b(?:authored|submitted)\s+by\s+\S |
-    (?:\bI(?:\s+am|['’]m)|\bby|我是|作者是|作者为|由|(?:model|provider|模型|供应商)["']?\s*[:：=])\s*["']?$name |
-    \bcandidate-[a-z]\s*(?:[:：=]|->|→|\bis\b|\bby\b|来自|由)\s*["']?$name |
-    ^[\s\#>*_-]*(?:by\s+)?$name(?:[-.]\w+)*\s*$
+    attribution[ \t]+reveal |
+    \b(?:blind[_-]?map|providerInstanceId|author|authored[ \t]+by|generated[ \t]+by)["']?[ \t]*[:：=] |
+    ^[\s\#>*_-]*(?:model|provider|模型|供应商|作者)\s*[:：=] |
+    \b(?:authored|submitted)[ \t]+by[ \t]+\S |
+    (?:\bI(?:\s+am|['’]m)|\bby|我是|作者是|作者为|由|(?:model|provider|模型|供应商)["']?\s*[:：=])\s*["']?$ANON_NAME |
+    \bcandidate-[a-z]\s*(?:[:：=]|->|→|\bis\b|\bby\b|来自|由)\s*["']?$ANON_NAME |
+    ^[\s\#>*_-]*(?:by\s+)?$ANON_NAME(?:[-.]\w+)*\s*$
   /imx;
 }
 

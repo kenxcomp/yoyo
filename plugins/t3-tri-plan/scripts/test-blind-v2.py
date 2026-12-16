@@ -687,10 +687,20 @@ print('BAD_STDOUT=1')
                 bad = copy.deepcopy(forked)
                 bad['product_forks'][0]['trade_offs'] = bad_trade_offs
                 self.validate(bad, '--allow-forks', ok=False)
+        # Legitimate adjacent fork options must NOT false-positive on cross-item attribution_reveal check.
+        legit_opts = copy.deepcopy(forked)
+        legit_opts['product_forks'][0]['options'] = ['Always display attribution', 'Reveal sources on request']
+        legit_opts['product_forks'][0]['trade_offs'] = ['Always display attribution', 'Reveal sources on request']
+        self.validate(legit_opts, '--allow-forks')
+        legit_v3_meta, legit_v3_md = self.make_v3(legit_opts)
+        self.validate(dump_v3(legit_v3_meta, legit_v3_md), '--allow-forks')
+
         # Anonymity leak inside trade_offs array (single element AND split across elements) must fail closed.
         for bad_arr in [
             ['正常取舍', 'Author: Claude'],
             ['candidate-b →', 'Claude Sonnet recommends two steps'],
+            ['Authored by', 'Claude'],
+            ['我是', 'Gemini'],
         ]:
             with self.subTest(leak_arr=bad_arr):
                 leak = copy.deepcopy(forked)
@@ -707,20 +717,28 @@ print('BAD_STDOUT=1')
         v1_arr['product_forks'][0]['trade_offs'] = '纯字符串取舍'
         self.validate(v1_arr, '--allow-forks')
 
-        # Accepted file_line_evidence variants (shared table across v2 and v3, incl. sentence-ending periods).
-        for valid_ev in [
+        # Shared v2/v3 contract table: (1) legacy colon, (2) explicit line markers (:L, #L, L, line, lines, -L<N>),
+        # and (3) directory-qualified space/comma citations with shared range & sentence punctuation rules.
+        valid_ev_cases = [
             'IOSCardReadOnlyCell.swift:519',
-            'IOSCardReadOnlyCell.swift 519',
-            'IOSCardReadOnlyCell.swift 519.',
-            'IOSCardReadOnlyCell.swift 519 (readOnlyCell)',
+            'Makefile:12',
+            'IOSCardReadOnlyCell.swift:L519',
+            'IOSCardReadOnlyCell.swift#L519',
             'IOSCardReadOnlyCell.swift L519',
             'IOSCardReadOnlyCell.swift line 519',
+            'IOSCardReadOnlyCell.swift 10-L20',
+            'server.ts 10-L20',
+            'Sources/App/IOSCardReadOnlyCell.swift 519',
+            'Sources/App/IOSCardReadOnlyCell.swift 519 (readOnlyCell)',
             'Sources/App/IOSCardReadOnlyCell.swift Line 519-530',
-            'Makefile:12',
+            'src/server.ts 10-L20',
+            'src/server.ts 10-20',
+            'src/server.ts 10–20.',
             'src/my.file_v2.ts 42 (helper)',
             'See src/server.ts line 42.',
             'See src/server.ts line 42. Next check.',
             'src/server.ts#L42.',
+            '位置：src/server.ts 42',
             '`a/b.pl` line 12',
             '`a/b.pl` L12',
             '`a/b.pl`, line 12',
@@ -729,7 +747,18 @@ print('BAD_STDOUT=1')
             'a/b.pl#L10-L20.',
             'a/b.pl lines 10-20.',
             'a/b.pl 10–20.',
-        ]:
+        ]
+        # Cross-product check across path kind x explicit separator x range x trailing punctuation.
+        for path in ['src/server.ts', 'server.ts']:
+            for sep in [':L', '#L', ' L', ' line ', ' lines ', ', line ']:
+                for rng in ['42', '10-20', '10-L20', '10–20']:
+                    for tail in ['', '.', '. Next', ')', ', ok']:
+                        valid_ev_cases.append(f'{path}{sep}{rng}{tail}')
+        for rng in ['42', '10-20', '10-L20', '10–20']:
+            for tail in ['', '.', '. Next', ')', ', ok']:
+                valid_ev_cases.append(f'src/server.ts {rng}{tail}')
+
+        for valid_ev in valid_ev_cases:
             with self.subTest(valid_ev=valid_ev):
                 ok_obj = copy.deepcopy(self.obj)
                 ok_obj['fact_checks'][0]['file_line_evidence'] = valid_ev
@@ -737,8 +766,8 @@ print('BAD_STDOUT=1')
                 ok_v3_meta, ok_v3_md = self.make_v3(ok_obj)
                 self.validate(dump_v3(ok_v3_meta, ok_v3_md))
 
-        # Bare numbers, software version phrases, non-extension words, zero lines, and cross-line splits must fail
-        # in both v2 and v3 (including when referenced by a cherry_pick).
+        # Unmarked bare filenames, dotted product version phrases, URLs, bare numbers, zero lines, and
+        # cross-line splits must fail closed in both v2 and v3 (including behind cherry_picks).
         for invalid_ev in [
             '519',
             'line 519',
@@ -747,19 +776,38 @@ print('BAD_STDOUT=1')
             'foo bar 519',
             'HTTP/1.1 200',
             'v1.2 519',
+            'IOSCardReadOnlyCell.swift 519',
+            'IOSCardReadOnlyCell.swift 519.',
+            'IOSCardReadOnlyCell.swift 519 (readOnlyCell)',
+            'See README.md 42 for details',
+            'README.md 2 times',
+            'i.e 3 items',
+            'Node.js 22',
+            'Node.js 22.',
+            'Node.js 22 (LTS)',
+            'Node.js 22 版本文档',
+            'Node.js 22, LTS',
+            'Node.js 22; see docs',
+            'Node.js 22/24',
+            'Node.js 22。',
             'Node.js 22.x documentation',
             'Node.js 22 LTS documentation',
             'Node.js 20-22 are supported',
+            'Node.js 20-22 (LTS)',
             'Vue.js 3.4',
+            'Vue.js 3 官方文档',
+            'Next.js 14',
+            'Next.js 14.',
             'Next.js 15.1.0',
+            'Next.js 15, React 19',
+            'ASP.NET 8 (preview)',
             'Node.js 22-rc1',
-            'README.md 2 times',
-            'i.e 3 items',
-            'Foo.swift 519-530-999',
-            'IOSCardReadOnlyCell.swift 0',
+            'https://example.com/node.js 22',
+            'src/Foo.swift 519-530-999',
+            'src/IOSCardReadOnlyCell.swift 0',
             'IOSCardReadOnlyCell.swift L0',
             'IOSCardReadOnlyCell.swift line 0',
-            'See Foo.swift\n2. next item',
+            'See src/Foo.swift\n2. next item',
         ]:
             with self.subTest(invalid_ev=invalid_ev):
                 bad_obj = copy.deepcopy(self.obj)
@@ -802,7 +850,7 @@ print('BAD_STDOUT=1')
             '## 不变量\n'
             'I-1 所有写入经 src/store.py 12 的同一事务。\n'
         )
-        meta['fact_checks'][0]['file_line_evidence'] = 'IOSCardReadOnlyCell.swift 519'
+        meta['fact_checks'][0]['file_line_evidence'] = 'Sources/App/IOSCardReadOnlyCell.swift 519'
         raw_lf = dump_v3(meta, rich_md, newline=b'\n')
         frozen = self.validate(raw_lf, '--allow-forks')
         self.assertEqual(self.validate(raw_lf), frozen)
@@ -813,7 +861,7 @@ print('BAD_STDOUT=1')
         self.assertEqual(canonical['schema_version'], 3)
         self.assertEqual(canonical['initial_design_markdown'], rich_md)
         self.assertEqual(canonical['receipt'], {'raw_payload': raw_lf.decode(), 'sha256': sha(raw_lf)})
-        self.assertIn('IOSCardReadOnlyCell.swift 519', canonical['synthesis_body_markdown'])
+        self.assertIn('Sources/App/IOSCardReadOnlyCell.swift 519', canonical['synthesis_body_markdown'])
 
         # CRLF raw v3 payload also freezes and replays deterministically.
         raw_crlf = dump_v3(meta, rich_md, newline=b'\r\n')
@@ -886,7 +934,7 @@ print('BAD_STDOUT=1')
         header = self.project()
         meta1, design1 = self.make_v3()
         meta1['candidate_set'] = header['candidate_set']
-        meta1['fact_checks'][0]['file_line_evidence'] = 'IOSCardReadOnlyCell.swift 519'
+        meta1['fact_checks'][0]['file_line_evidence'] = 'Sources/App/IOSCardReadOnlyCell.swift 519'
         meta1['product_forks'] = [dict(
             id='P1',
             question='旧条目怎么办？',
@@ -949,8 +997,12 @@ print('BAD_STDOUT=1')
         header = self.project('--judge-protocol', 'v2')
         first = copy.deepcopy(self.obj)
         first['candidate_set'] = header['candidate_set']
-        first['product_forks'] = [dict(id='P1', question='旧条目怎么办？',
-                                       options=['保留', '移除'], trade_offs=['兼容旧版', '简化逻辑'])]
+        first['product_forks'] = [dict(
+            id='P1',
+            question='归属展示策略？',
+            options=['Always display attribution', 'Reveal sources on request'],
+            trade_offs=['兼容旧版', '简化逻辑'],
+        )]
         first['product_decisions'] = []
         self.submit(dump(first))
         self.assertEqual(self.project('--forks', '--judge-protocol', 'v2'), first['product_forks'])
