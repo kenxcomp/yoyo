@@ -499,13 +499,16 @@ def _strip_heredocs(command):
                 while j < n and command[j] in (" ", "\t"):
                     j += 1
                 delim_chars = []
+                was_quoted = False
                 k = j
                 while k < n and command[k] not in (" ", "\t", "\n", ";", "|", "&", ")", "(", "<", ">"):
                     c = command[k]
                     if c == "\\" and k + 1 < n:
+                        was_quoted = True
                         delim_chars.append(command[k + 1])
                         k += 2
                     elif c in ("'", '"'):
+                        was_quoted = True
                         q = c
                         k += 1
                         while k < n and command[k] != q:
@@ -522,14 +525,15 @@ def _strip_heredocs(command):
                         k += 1
                 delim = "".join(delim_chars)
                 if delim:
-                    pending.append((delim, strip_tabs))
+                    pending.append((delim, strip_tabs, was_quoted))
                 out.append(command[i:k])
                 i = k
                 continue
             if ch == "\n" and pending:
                 out.append("\n")
                 i += 1
-                for delim, strip_tabs in pending:
+                for delim, strip_tabs, was_quoted in pending:
+                    body_lines = []
                     while i < n:
                         nl = command.find("\n", i)
                         if nl == -1:
@@ -541,6 +545,11 @@ def _strip_heredocs(command):
                         cmp_line = line.lstrip("\t") if strip_tabs else line
                         if cmp_line.rstrip("\r") == delim:
                             break
+                        if not was_quoted:
+                            body_lines.append(line)
+                    if not was_quoted and body_lines:
+                        for sub in _extract_command_substitutions("\n".join(body_lines)):
+                            out.append(sub + "\n")
                 pending = []
                 continue
         out.append(ch)
@@ -1368,7 +1377,7 @@ def _classify_cargo_test(args, policy):
 
 
 def _classify_jvm_test(name, tokens, policy):
-    if _has_any_flag(tokens[1:], {"--help", "-h", "--version", "-v", "-V"}):
+    if _has_any_flag(tokens[1:], {"--help", "-h", "--version", "-v"}):
         return "non-test", name, 0, ""
     if name == "gradle":
         # Collect explicitly excluded tasks (-x <task> / --exclude-task <task>) and requested tasks separately!
@@ -2058,8 +2067,13 @@ def record_dispatch_marker(host_cwd, role, client_request_id=""):
 
 def _segment_mutates_state_file(raw_seg, tokens):
     """Return True iff raw_seg/tokens performs an output redirection or mutating operation targeting t3-workflow-state.json."""
-    raw_toks = _safe_split_tokens(raw_seg)
-    redir_ops = {">", ">>", ">|", "1>", "1>>", "2>", "2>>", "&>", "&>>", "<>"}
+    try:
+        lexer = shlex.shlex(raw_seg, posix=True, punctuation_chars="><|&")
+        lexer.whitespace_split = True
+        raw_toks = list(lexer)
+    except ValueError:
+        raw_toks = _safe_split_tokens(raw_seg)
+    redir_ops = {">", ">>", ">|", "&>", "&>>", "<>"}
     attached_redir_re = re.compile(r"^(?:[0-9]*>>?\|?|&>>?|<>)(.+)$")
     for idx, tok in enumerate(raw_toks):
         if tok in redir_ops and idx + 1 < len(raw_toks):

@@ -1148,6 +1148,14 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         r_after = self.tg("check", "--json", "--command", "cat > ci.sh <<'EOF'\nnpm test\nEOF\npytest")
         self.assertEqual(r_after.returncode, 42)
         self.assertEqual(json.loads(r_after.stdout)["code"], "REPO_WIDE_FORBIDDEN_IN_STAGE")
+        # Unquoted heredoc executes $(...) command substitutions in bash -> MUST still be caught!
+        r_unq_sub = self.tg("check", "--json", "--command", "cat <<EOF\n$(pytest)\nEOF")
+        self.assertEqual(r_unq_sub.returncode, 42)
+        self.assertEqual(json.loads(r_unq_sub.stdout)["code"], "REPO_WIDE_FORBIDDEN_IN_STAGE")
+        # Quoted heredoc treats $(...) as literal text -> allowed!
+        r_q_sub = self.tg("check", "--json", "--command", "cat <<'EOF'\n$(pytest)\nEOF")
+        self.assertEqual(r_q_sub.returncode, 0)
+        self.assertEqual(json.loads(r_q_sub.stdout)["tier"], "non-test")
 
         # 3. Test-runner dry/info/compile-only modes classify as non-test!
         info_cmds = [
@@ -1174,6 +1182,11 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
             r = self.tg("check", "--json", "--command", cmd)
             self.assertEqual(r.returncode, 0, f"info/no-run falsely blocked: {cmd} -> {r.stdout}")
             self.assertEqual(json.loads(r.stdout)["tier"], "non-test", f"expected non-test for {cmd}")
+        # Maven/Gradle -V prints version and STILL runs tests -> must remain blocked!
+        for jvm_v in ("mvn -V test", "gradle -V test"):
+            r_jv = self.tg("check", "--json", "--command", jvm_v)
+            self.assertEqual(r_jv.returncode, 42, f"{jvm_v} must stay blocked")
+            self.assertEqual(json.loads(r_jv.stdout)["code"], "REPO_WIDE_FORBIDDEN_IN_STAGE")
 
         # 4. Read-only inspection of t3-workflow-state.json is allowed; real writes remain blocked!
         readonly_cmds = [
@@ -1188,6 +1201,9 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
 
         write_cmds = [
             "echo '{}' > .git/t3-workflow-state.json",
+            "echo '{}'>.git/t3-workflow-state.json",
+            "echo '{}'>>.git/t3-workflow-state.json",
+            "echo '{}' &>.git/t3-workflow-state.json",
             "echo '{}' >>.git/t3-workflow-state.json",
             "tee .git/t3-workflow-state.json",
             "sed -i '' 's/a/b/' .git/t3-workflow-state.json",
