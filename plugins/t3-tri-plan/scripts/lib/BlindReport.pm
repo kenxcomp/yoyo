@@ -121,6 +121,14 @@ sub prepare_blind_input {
 }
 
 my $ANON_NAME = qr/(?:claude(?:agent)?|codex|gpt-?\d+|gemini|openai|anthropic|deepseek|antigravity)(?![a-z])/i;
+my $ANON_EXPLICIT = qr/
+  \b(?:blind[_-]?map|providerInstanceId|author|authored\s+by|generated\s+by)["']?\s*[:：=] |
+  ^[\s\#>*_-]*(?:model|provider|模型|供应商|作者)\s*[:：=] |
+  \b(?:authored|submitted)\s+by\s+\S |
+  (?:\bI(?:\s+am|['’]m)|\bby|我是|作者是|作者为|由|(?:model|provider|模型|供应商)["']?\s*[:：=])\s*["']?$ANON_NAME |
+  \bcandidate-[a-z]\s*(?:[:：=]|->|→|\bis\b|\bby\b|来自|由)\s*["']?$ANON_NAME |
+  ^[\s\#>*_-]*(?:by\s+)?$ANON_NAME(?:[-.]\w+)*\s*$
+/imx;
 
 # Check decoded strings, including multiline bylines. Subject matter may itself
 # be a provider SDK, a model setting or the blind-map implementation.
@@ -131,11 +139,7 @@ sub check_anonymous {
     my @strs = grep { defined($_) && !ref($_) } @$text;
     if (@strs > 1) {
       my $joined = join("\n", @strs);
-      die "explicit attribution in blind material\n" if $joined =~ /
-        \bcandidate-[a-z][ \t]*(?:[:：=]|->|→|\bis\b|\bby\b|来自|由)\s*["']?$ANON_NAME |
-        (?:^|\n)[ \t\#>*_-]*(?:model|provider|模型|供应商|author|作者|authored[ \t]+by|generated[ \t]+by)["']?[ \t]*[:：=]?\s*["']?$ANON_NAME |
-        (?:^|\n)[ \t\#>*_-]*(?:I(?:[ \t]+am|['’]m)|我是|作者是|作者为)\s*["']?$ANON_NAME
-      /ix;
+      die "explicit attribution in blind material\n" if $joined =~ $ANON_EXPLICIT;
     }
     return;
   }
@@ -144,15 +148,8 @@ sub check_anonymous {
     return;
   }
   return if ref $text;
-  die "explicit attribution in blind material\n" if $text =~ /
-    attribution[ \t]+reveal |
-    \b(?:blind[_-]?map|providerInstanceId|author|authored[ \t]+by|generated[ \t]+by)["']?[ \t]*[:：=] |
-    ^[\s\#>*_-]*(?:model|provider|模型|供应商|作者)\s*[:：=] |
-    \b(?:authored|submitted)[ \t]+by[ \t]+\S |
-    (?:\bI(?:\s+am|['’]m)|\bby|我是|作者是|作者为|由|(?:model|provider|模型|供应商)["']?\s*[:：=])\s*["']?$ANON_NAME |
-    \bcandidate-[a-z]\s*(?:[:：=]|->|→|\bis\b|\bby\b|来自|由)\s*["']?$ANON_NAME |
-    ^[\s\#>*_-]*(?:by\s+)?$ANON_NAME(?:[-.]\w+)*\s*$
-  /imx;
+  die "explicit attribution in blind material\n"
+    if $text =~ /attribution[ \t]+reveal/i || $text =~ $ANON_EXPLICIT;
 }
 
 # Escape untrusted cells before introducing the renderer's own line breaks.

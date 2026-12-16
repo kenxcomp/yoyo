@@ -150,7 +150,7 @@ my $fc_arr = req_arr($top->{fact_checks}, 'fact_checks', 1);
 my (%fc_by_id, %checked_slots);
 my %VALID_FC_STATUS = map { $_ => 1 } qw(CONFIRMED REFUTED UNVERIFIED);
 my $PATH_START = qr/(?:(?<=^)|(?<=[\s`(\["',;（【：]))/;
-my $DIR_PFX    = qr/(?:[^\s:\/`(\["',;]+\/)+/;
+my $DIR_PFX    = qr/(?:\/(?:[^\s:\/`(\["',;]+\/)*|(?:[^\s:\/`(\["',;]+\/)+)/;
 my $EXT_FILE   = qr/[^\s:\/.`(\["',;][^\s:\/`(\["',;]*\.[A-Za-z][A-Za-z0-9_]*/;
 my $LINE_RANGE = qr/[1-9][0-9]*(?:[-\x{2013}]L?[1-9][0-9]*)?/;
 my $EXPLICIT_R = qr/[1-9][0-9]*[-\x{2013}]L[1-9][0-9]*/;

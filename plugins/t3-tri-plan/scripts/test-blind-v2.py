@@ -695,10 +695,12 @@ print('BAD_STDOUT=1')
         legit_v3_meta, legit_v3_md = self.make_v3(legit_opts)
         self.validate(dump_v3(legit_v3_meta, legit_v3_md), '--allow-forks')
 
-        # Anonymity leak inside trade_offs array (single element AND split across elements) must fail closed.
+        # Anonymity leak inside trade_offs/options arrays (single element, split before/after arrow, multiline scalar) must fail closed.
         for bad_arr in [
             ['正常取舍', 'Author: Claude'],
             ['candidate-b →', 'Claude Sonnet recommends two steps'],
+            ['candidate-b', '→ Claude Sonnet recommends two steps'],
+            ['Submitted by', 'Architecture team'],
             ['Authored by', 'Claude'],
             ['我是', 'Gemini'],
         ]:
@@ -708,6 +710,18 @@ print('BAD_STDOUT=1')
                 self.validate(leak, '--allow-forks', ok=False)
                 v3_leak_meta, v3_leak_md = self.make_v3(leak)
                 self.validate(dump_v3(v3_leak_meta, v3_leak_md), '--allow-forks', ok=False)
+                leak_opt = copy.deepcopy(forked)
+                leak_opt['product_forks'][0]['options'] = bad_arr
+                self.validate(leak_opt, '--allow-forks', ok=False)
+                v3_opt_meta, v3_opt_md = self.make_v3(leak_opt)
+                self.validate(dump_v3(v3_opt_meta, v3_opt_md), '--allow-forks', ok=False)
+        for bad_multiline in ['Authored by\nAlice', 'Submitted by\nArchitecture team']:
+            with self.subTest(bad_multiline=bad_multiline):
+                ml = copy.deepcopy(self.obj)
+                ml['initial_design_markdown'] = f'# Design\n\n{bad_multiline}\n'
+                self.validate(ml, ok=False)
+                v3_ml_meta, v3_ml_md = self.make_v3(ml)
+                self.validate(dump_v3(v3_ml_meta, v3_ml_md), ok=False)
 
         # Legacy v1 keeps trade_offs strictly string-only (rejects array, accepts string).
         v1_arr = copy.deepcopy(forked)
@@ -747,6 +761,11 @@ print('BAD_STDOUT=1')
             'a/b.pl#L10-L20.',
             'a/b.pl lines 10-20.',
             'a/b.pl 10–20.',
+            '/Users/dev/project/src/server.ts#L42',
+            '/Users/dev/project/src/server.ts line 42',
+            '/Users/dev/project/src/server.ts 42',
+            '/Users/dev/project/src/server.ts 10-L20.',
+            '/server.ts 42',
         ]
         # Cross-product check across path kind x explicit separator x range x trailing punctuation.
         for path in ['src/server.ts', 'server.ts']:
@@ -803,6 +822,7 @@ print('BAD_STDOUT=1')
             'ASP.NET 8 (preview)',
             'Node.js 22-rc1',
             'https://example.com/node.js 22',
+            '//example.com/node.js 22',
             'src/Foo.swift 519-530-999',
             'src/IOSCardReadOnlyCell.swift 0',
             'IOSCardReadOnlyCell.swift L0',
