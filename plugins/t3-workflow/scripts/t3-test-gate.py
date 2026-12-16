@@ -5,6 +5,7 @@ import hashlib
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -270,7 +271,11 @@ def cmd_run(args):
             proc = subprocess.run(argv, cwd=args.cwd, shell=False)
             exec_rc = proc.returncode
         else:
-            proc = subprocess.run(cmd_str, cwd=args.cwd, shell=True)
+            bash_bin = shutil.which("bash")
+            if bash_bin:
+                proc = subprocess.run([bash_bin, "-c", cmd_str], cwd=args.cwd, shell=False)
+            else:
+                proc = subprocess.run(cmd_str, cwd=args.cwd, shell=True)
             exec_rc = proc.returncode
     except OSError as exc:
         sys.stderr.write(f"t3-test-gate: failed to execute command: {exc}\n")
@@ -482,6 +487,8 @@ def cmd_install_hooks(args):
         home_dir=args.home,
         script_path=Path(__file__).resolve(),
     )
+    if res.get("warning"):
+        sys.stderr.write("t3-test-gate: warning: " + res["warning"] + "\n")
     print(encode(res))
     return 0 if res["ok"] else 1
 

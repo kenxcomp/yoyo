@@ -433,8 +433,211 @@ def _prefix_allows_subshell(prefix_text):
     return all(t in SHELL_GRAMMAR_PREFIXES or t in TRANSPARENT_WRAPPERS for t in toks)
 
 
-def split_shell_segments_with_ops(command):
+def _skip_balanced_parens(command, start_idx):
+    """Given command[start_idx] == '(', return index right after its matching ')' (respecting quotes/escapes)."""
+    n = len(command)
+    depth = 1
+    i = start_idx + 1
+    sq = False
+    dq = False
+    while i < n and depth > 0:
+        c = command[i]
+        if c == "\\" and not sq and i + 1 < n:
+            i += 2
+            continue
+        if c == "'" and not dq:
+            sq = not sq
+        elif c == '"' and not sq:
+            dq = not dq
+        elif not sq and not dq:
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+        i += 1
+    return i
+
+
+def _strip_heredocs_with_bodies(command):
+    """Strip top-level heredoc bodies (<<EOF, <<-EOF, <<'EOF', <<"EOF", <<\\EOF) outside quotes/parens.
+
+    Returns (stripped_command, bodies_list). Skips $((...)), ((...)), $(...), and (...) subshells
+    so arithmetic bit-shifts `<<` are never misread as heredocs and subshell heredocs are parsed
+    when expand_commands recurses into the subshell.
+    """
+    if "<<" not in command:
+        return command, []
+    out = []
+    bodies = []
+    n = len(command)
+    i = 0
+    in_single = False
+    in_double = False
+    pending = []
+
+    while i < n:
+        ch = command[i]
+        if ch == "\\" and not in_single and i + 1 < n:
+            out.append(ch)
+            out.append(command[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            out.append(ch)
+            i += 1
+            continue
+        if not in_single and not in_double:
+            if ch == "#" and (i == 0 or command[i - 1] in (" ", "\t", "\n", ";", "|", "&", "(")):
+                nl = command.find("\n", i)
+                if nl == -1:
+                    out.append(command[i:])
+                    i = n
+                else:
+                    out.append(command[i:nl])
+                    i = nl
+                continue
+            if ch == "$" and i + 1 < n and command[i + 1] == "(":
+                end = _skip_balanced_parens(command, i + 1)
+                out.append(command[i:end])
+                i = end
+                continue
+            if ch == "(":
+                end = _skip_balanced_parens(command, i)
+                out.append(command[i:end])
+                i = end
+                continue
+            if ch == "<" and i + 1 < n and command[i + 1] == "<":
+                if i + 2 < n and command[i + 2] == "<":
+                    out.append("<<<")
+                    i += 3
+                    continue
+                j = i + 2
+                strip_tabs = False
+                if j < n and command[j] == "-":
+                    strip_tabs = True
+                    j += 1
+                while j < n and command[j] in (" ", "\t"):
+                    j += 1
+                delim_chars = []
+                was_quoted = False
+                k = j
+                while k < n and command[k] not in (" ", "\t", "\n", ";", "|", "&", ")", "(", "<", ">"):
+                    c = command[k]
+                    if c == "\\" and k + 1 < n:
+                        was_quoted = True
+                        delim_chars.append(command[k + 1])
+                        k += 2
+                    elif c in ("'", '"'):
+                        was_quoted = True
+                        q = c
+                        k += 1
+                        while k < n and command[k] != q:
+                            if q == '"' and command[k] == "\\" and k + 1 < n:
+                                delim_chars.append(command[k + 1])
+                                k += 2
+                            else:
+                                delim_chars.append(command[k])
+                                k += 1
+                        if k < n and command[k] == q:
+                            k += 1
+                    else:
+                        delim_chars.append(c)
+                        k += 1
+                delim = "".join(delim_chars)
+                if delim:
+                    pending.append((delim, strip_tabs, was_quoted))
+                out.append(command[i:k])
+                i = k
+                continue
+            if ch == "\n" and pending:
+                out.append("\n")
+                i += 1
+                for delim, strip_tabs, was_quoted in pending:
+                    body_lines = []
+                    while i < n:
+                        nl = command.find("\n", i)
+                        if nl == -1:
+                            line = command[i:]
+                            i = n
+                        else:
+                            line = command[i:nl]
+                            i = nl + 1
+                        cmp_line = line.lstrip("\t") if strip_tabs else line
+                        if cmp_line.rstrip("\r") == delim:
+                            break
+                        body_lines.append(line)
+                    body_text = "\n".join(body_lines)
+                    bodies.append(body_text)
+                    if not was_quoted and body_lines:
+                        for sub in _extract_command_substitutions(body_text):
+                            out.append(sub + "\n")
+                pending = []
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out), bodies
+
+
+def _strip_heredocs(command):
+    return _strip_heredocs_with_bodies(command)[0]
+
+
+def _count_top_level_heredocs(segment):
+    """Count top-level unquoted heredoc operators (`<<` / `<<-`, excluding `<<<`) in one segment."""
+    if "<<" not in segment:
+        return 0
+    cnt = 0
+    n = len(segment)
+    i = 0
+    sq = False
+    dq = False
+    while i < n:
+        ch = segment[i]
+        if ch == "\\" and not sq and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'" and not dq:
+            sq = not sq
+            i += 1
+            continue
+        if ch == '"' and not sq:
+            dq = not dq
+            i += 1
+            continue
+        if not sq and not dq:
+            if ch == "#" and (i == 0 or segment[i - 1] in (" ", "\t", "\n", ";", "|", "&", "(")):
+                nl = segment.find("\n", i)
+                if nl == -1:
+                    break
+                i = nl + 1
+                continue
+            if ch == "$" and i + 1 < n and segment[i + 1] == "(":
+                i = _skip_balanced_parens(segment, i + 1)
+                continue
+            if ch == "(":
+                i = _skip_balanced_parens(segment, i)
+                continue
+            if ch == "<" and i + 1 < n and segment[i + 1] == "<":
+                if i + 2 < n and segment[i + 2] == "<":
+                    i += 3
+                    continue
+                cnt += 1
+                i += 2
+                continue
+        i += 1
+    return cnt
+
+
+def split_shell_segments_with_ops(command, *, _heredocs_stripped=False):
     """Split shell command into [(text, is_subshell, sep_before, sep_after)] preserving subshells cleanly."""
+    if not _heredocs_stripped:
+        command = _strip_heredocs(command)
     segments = []
     buf = []
     n = len(command)
@@ -765,7 +968,7 @@ def _strip_shell_grammar(tokens):
 
 
 def expand_commands(command, base_cwd, depth=0):
-    """Expand shell command into [(candidate_cwds_tuple, raw_segment, unwrapped_tokens, env_overrides)] recursively."""
+    """Expand shell command into [(candidate_cwds_tuple, raw_segment, unwrapped_tokens, env_overrides, heredoc_body)] recursively."""
     if depth > 6 or not command or not command.strip():
         return []
     results = []
@@ -775,12 +978,21 @@ def expand_commands(command, base_cwd, depth=0):
     possible_cwds = [cur_cwd]
     prev_was_cd = False
 
-    for seg, is_sub, sep_before, _, _ in split_shell_segments_with_ops(command):
+    stripped_cmd, hd_bodies = _strip_heredocs_with_bodies(command)
+    hd_idx = 0
+
+    for seg, is_sub, sep_before, _, _ in split_shell_segments_with_ops(stripped_cmd, _heredocs_stripped=True):
         if is_sub:
             for cand_cwd in possible_cwds:
                 results.extend(expand_commands(seg, cand_cwd, depth + 1))
             prev_was_cd = False
             continue
+
+        seg_hd_cnt = _count_top_level_heredocs(seg)
+        seg_hd_body = ""
+        if seg_hd_cnt > 0 and hd_idx < len(hd_bodies):
+            seg_hd_body = "\n".join(hd_bodies[hd_idx : hd_idx + seg_hd_cnt])
+            hd_idx += seg_hd_cnt
 
         for sub in _extract_command_substitutions(seg):
             for cand_cwd in possible_cwds:
@@ -808,7 +1020,7 @@ def expand_commands(command, base_cwd, depth=0):
                     old_cwd = prev_cwd
                     cur_cwd = (cand if cand.is_absolute() else (prev_cwd / cand)).resolve()
             possible_cwds = list(dict.fromkeys([cur_cwd, prev_cwd]))
-            results.append((tuple(possible_cwds), seg, tokens, {}))
+            results.append((tuple(possible_cwds), seg, tokens, {}, ""))
             prev_was_cd = True
             continue
 
@@ -818,7 +1030,7 @@ def expand_commands(command, base_cwd, depth=0):
                 old_cwd = prev_cwd
                 cur_cwd = dir_stack.pop()
             possible_cwds = list(dict.fromkeys([cur_cwd, prev_cwd]))
-            results.append((tuple(possible_cwds), seg, tokens, {}))
+            results.append((tuple(possible_cwds), seg, tokens, {}, ""))
             prev_was_cd = True
             continue
 
@@ -848,7 +1060,7 @@ def expand_commands(command, base_cwd, depth=0):
                     seg_cwds = [(cand if cand.is_absolute() else (c / cand)).resolve() for c in seg_cwds]
                     break
 
-        # Recursively expand sh/bash/zsh -c "..." and eval "..."
+        # Recursively expand sh/bash/zsh -c "..." (or stdin heredoc) and eval "..."
         if first_base in SHELL_BINARIES:
             c_idx = None
             for k in range(1, len(unwrapped)):
@@ -862,6 +1074,14 @@ def expand_commands(command, base_cwd, depth=0):
                 inner = unwrapped[c_idx + 1]
                 for c in seg_cwds:
                     results.extend(expand_commands(inner, c, depth + 1))
+                if "t3-workflow-state.json" in seg:
+                    results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, ""))
+                continue
+            if seg_hd_body:
+                for c in seg_cwds:
+                    results.extend(expand_commands(seg_hd_body, c, depth + 1))
+                if "t3-workflow-state.json" in seg:
+                    results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, ""))
                 continue
         if first_base == "eval" and len(unwrapped) > 1:
             inner = " ".join(unwrapped[1:])
@@ -869,7 +1089,7 @@ def expand_commands(command, base_cwd, depth=0):
                 results.extend(expand_commands(inner, c, depth + 1))
             continue
 
-        results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides))
+        results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, seg_hd_body))
     return results
 
 
@@ -880,7 +1100,25 @@ def _is_wildcard_filter(val):
     return False
 
 
+def _flags_before_double_dash(args):
+    out = []
+    for tok in args:
+        if tok == "--":
+            break
+        out.append(tok)
+    return out
+
+
+def _has_any_flag(args, flag_set):
+    for tok in _flags_before_double_dash(args):
+        if tok in flag_set:
+            return True
+    return False
+
+
 def _classify_xcodebuild(tokens, policy):
+    if _has_any_flag(tokens[1:], {"-help", "--help", "-h", "-version", "--version", "-list", "-showdestinations", "-showBuildSettings", "-showsdks"}):
+        return "non-test", "xcodebuild", 0, ""
     actions = {"test", "test-without-building", "build", "build-for-testing", "clean", "analyze", "archive"}
     present_actions = [t for t in tokens[1:] if t in actions]
     if not any(a in ("test", "test-without-building") for a in present_actions):
@@ -931,6 +1169,8 @@ def _classify_xcodebuild(tokens, policy):
 def _classify_swift(tokens, policy):
     if len(tokens) < 2 or tokens[1] != "test":
         return "non-test", "swift", 0, ""
+    if _has_any_flag(tokens[2:], {"--help", "-h", "--version", "--list-tests"}):
+        return "non-test", "swift-test", 0, ""
     filters = []
     i = 2
     while i < len(tokens):
@@ -950,6 +1190,8 @@ def _classify_swift(tokens, policy):
 
 
 def _classify_pytest(args, policy):
+    if _has_any_flag(args, {"--help", "-h", "--version", "-V", "--collect-only", "--co", "--fixtures", "--markers"}):
+        return "non-test", "pytest", 0, ""
     has_k = False
     file_targets = []
     dir_targets = []
@@ -995,6 +1237,8 @@ def _classify_pytest(args, policy):
 
 
 def _classify_unittest(args, policy):
+    if _has_any_flag(args, {"--help", "-h"}):
+        return "non-test", "unittest", 0, ""
     has_k = False
     rest = []
     i = 0
@@ -1065,11 +1309,19 @@ def _classify_unittest(args, policy):
 
 
 def _classify_js_runner(name, args, policy):
-    has_filter = False
-    has_select_projects = False
-    concrete_files = []
-    broad_paths = []
-    skip_next = False
+    info_flags_by_runner = {
+        "jest": {"--help", "-h", "--version", "-v", "--listTests", "--showConfig"},
+        "vitest": {"--help", "-h", "--version", "-v"},
+        "mocha": {"--help", "-h", "--version", "-V"},
+        "playwright": {"--help", "-h", "--version", "--list"},
+        "bun-test": {"--help", "-h"},
+        "deno-test": {"--help", "-h"},
+    }
+    info_flags = info_flags_by_runner.get(
+        name, {"--help", "-h", "--version", "-v", "-V", "--listTests", "--list-tests", "--list", "--showConfig"}
+    )
+    if _has_any_flag(args, info_flags):
+        return "non-test", name, 0, ""
     filter_flags = {"-t", "--testNamePattern", "--filter", "-g", "--grep"}
     val_flags = {
         "-c", "--config", "--project", "--reporter", "--reporters", "--pool",
@@ -1078,6 +1330,27 @@ def _classify_js_runner(name, args, policy):
         "--shard", "--testPathIgnorePatterns", "--testRunner", "--env",
         "--mode", "--root", "--dir", "--browser", "--retries",
     }
+    if name == "vitest":
+        first_pos = None
+        pre_dd = _flags_before_double_dash(args)
+        k = 0
+        while k < len(pre_dd):
+            tok = pre_dd[k]
+            if tok in val_flags or tok in filter_flags:
+                k += 2
+                continue
+            if tok.startswith("-"):
+                k += 1
+                continue
+            first_pos = tok
+            break
+        if first_pos == "list":
+            return "non-test", name, 0, ""
+    has_filter = False
+    has_select_projects = False
+    concrete_files = []
+    broad_paths = []
+    skip_next = False
     i = 0
     while i < len(args):
         tok = args[i]
@@ -1140,11 +1413,19 @@ def _classify_js_runner(name, args, policy):
 
 
 def _classify_go_test(args, policy):
+    pre = _flags_before_double_dash(args)
+    if any(t in ("-h", "-help", "--help", "-c") for t in pre):
+        return "non-test", "go-test", 0, ""
+    for idx, t in enumerate(pre):
+        if t in ("-list", "--list") and idx + 1 < len(pre) and pre[idx + 1] != "":
+            return "non-test", "go-test", 0, ""
+        if (t.startswith("-list=") or t.startswith("--list=")) and t.split("=", 1)[1] != "":
+            return "non-test", "go-test", 0, ""
     has_run = False
     pkgs = []
     skip_next = False
     value_flags = {
-        "-count", "-timeout", "-parallel", "-tags", "-bench", "-cpu", "-o",
+        "-count", "-timeout", "-parallel", "-tags", "-bench", "-cpu", "-o", "-list", "--list",
         "-coverprofile", "-coverpkg", "-covermode", "-mod", "-p", "-gcflags", "-ldflags",
     }
     for i, tok in enumerate(args):
@@ -1178,6 +1459,8 @@ def _classify_go_test(args, policy):
 
 
 def _classify_cargo_test(args, policy):
+    if _has_any_flag(args, {"--help", "-h", "--version", "-V", "--no-run", "--list"}):
+        return "non-test", "cargo-test", 0, ""
     is_workspace = "--workspace" in args or "--all" in args or "--all-targets" in args
     named_tests = []
     positional = []
@@ -1219,6 +1502,8 @@ def _classify_cargo_test(args, policy):
 
 
 def _classify_jvm_test(name, tokens, policy):
+    if _has_any_flag(tokens[1:], {"--help", "-h", "--version", "-v"}):
+        return "non-test", name, 0, ""
     if name == "gradle":
         # Collect explicitly excluded tasks (-x <task> / --exclude-task <task>) and requested tasks separately!
         excluded = set()
@@ -1458,6 +1743,8 @@ def classify_segment(raw_segment, tokens, policy):
         pm_val_flags = {"--filter", "-F", "-C", "--dir", "--prefix", "--workspace", "-w", "--cwd"}
         while k < len(tokens):
             t = tokens[k]
+            if t in ("--help", "-h", "--version", "-v"):
+                return "non-test", cmd0, 0, ""
             if t in ("-r", "--recursive", "--workspaces", "-ws"):
                 is_recursive = True
                 k += 1
@@ -1508,8 +1795,21 @@ def classify_segment(raw_segment, tokens, policy):
             sub = sub[1:]
         if sub:
             script_name = sub[0]
+            script_args = sub[1:]
+            if cmd0 == "npm":
+                # npm consumes flags before `--` rather than forwarding them to the underlying test runner!
+                if "--" in script_args:
+                    dd_i = script_args.index("--")
+                    pre_dd, post_dd = script_args[:dd_i], script_args[dd_i + 1 :]
+                else:
+                    pre_dd, post_dd = script_args, []
+                if _has_any_flag(pre_dd, {"--help", "-h", "--version", "-v"}):
+                    return "non-test", f"npm-{script_name}", 0, ""
+                script_args = [t for t in pre_dd if not t.startswith("-")] + post_dd
             if script_name in ("test", "t"):
-                tier, fw, cnt, hint = _classify_js_runner(f"{cmd0}-test", sub[1:], policy)
+                tier, fw, cnt, hint = _classify_js_runner(f"{cmd0}-test", script_args, policy)
+                if tier == "non-test":
+                    return tier, fw, cnt, hint
                 if is_recursive:
                     if tier == "focused":
                         return "task-full", f"{cmd0}-recursive-test", cnt, f"Recursive {cmd0} test runs across multiple workspace packages."
@@ -1518,7 +1818,9 @@ def classify_segment(raw_segment, tokens, policy):
                     return "task-full", f"{cmd0}-scoped-test", 1, f"Package-scoped {cmd0} test runs a whole workspace package."
                 return tier, fw, cnt, hint
             if script_name.startswith("test:") or script_name in ("test-all", "test:all", "test:full", "test:e2e", "test:integration", "test:unit"):
-                tier, _, cnt, hint = _classify_js_runner(f"{cmd0}-{script_name}", sub[1:], policy)
+                tier, _, cnt, hint = _classify_js_runner(f"{cmd0}-{script_name}", script_args, policy)
+                if tier == "non-test":
+                    return tier, f"{cmd0}-{script_name}", cnt, hint
                 if is_recursive:
                     if tier == "focused":
                         return "task-full", f"{cmd0}-{script_name}", cnt, f"Recursive '{script_name}' runs across multiple workspace packages."
@@ -1532,6 +1834,8 @@ def classify_segment(raw_segment, tokens, policy):
         return _classify_js_runner(f"{cmd0}-test", tokens[2:], policy)
 
     if cmd0 == "node" and "--test" in tokens[1:]:
+        if _has_any_flag(tokens[1:], {"--help", "-h", "--version", "-v"}):
+            return "non-test", "node-test", 0, ""
         idx = tokens.index("--test", 1)
         node_val_flags = {
             "--test-reporter", "--test-reporter-destination", "--test-concurrency",
@@ -1653,7 +1957,7 @@ def classify_command(command, cwd, policy):
     """Classify a full shell command string across all segments and nested subshells."""
     expanded = expand_commands(command, cwd)
     best = ("non-test", "none", 0, "", "", Path(cwd), [])
-    for seg_cwds, raw_seg, tokens, _ in expanded:
+    for seg_cwds, raw_seg, tokens, _, _ in expanded:
         tier, fw, cnt, hint = classify_segment(raw_seg, tokens, policy)
         if TIER_RANK[tier] > TIER_RANK[best[0]]:
             best = (tier, fw, cnt, hint, raw_seg, seg_cwds[0], tokens)
@@ -1899,24 +2203,166 @@ def record_dispatch_marker(host_cwd, role, client_request_id=""):
 
 # -------------------------------------------------------- Gate Evaluation ----
 
-def _detect_segment_tampering(raw_seg, tokens, ctx):
+def _strip_unquoted_shell_comments(text):
+    """Strip shell `#` comments only at word boundaries outside quotes, preserving mid-word `#`."""
+    out = []
+    i = 0
+    n = len(text)
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and not in_single and i + 1 < n:
+            out.append(ch)
+            out.append(text[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            out.append(ch)
+            i += 1
+            continue
+        if not in_single and not in_double and ch == "#" and (i == 0 or text[i - 1] in (" ", "\t", "\n", ";", "|", "&", "(")):
+            nl = text.find("\n", i)
+            if nl == -1:
+                break
+            i = nl
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _segment_mutates_state_file(raw_seg, tokens, *, heredoc_body="", seg_cwd=None, state_file=None):
+    """Return True iff raw_seg/tokens performs an output redirection or mutating operation targeting t3-workflow-state.json."""
+    try:
+        lexer = shlex.shlex(_strip_unquoted_shell_comments(raw_seg), posix=True, punctuation_chars="><|&")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        raw_toks = list(lexer)
+    except ValueError:
+        raw_toks = _safe_split_tokens(raw_seg)
+    redir_ops = {">", ">>", ">|", "&>", "&>>", ">&", ">>&", "<>"}
+    attached_redir_re = re.compile(r"^(?:[0-9]*>>?\|?|[0-9]*>&|&>>?|>>&|<>)(.+)$")
+    for idx, tok in enumerate(raw_toks):
+        if tok in redir_ops and idx + 1 < len(raw_toks):
+            if "t3-workflow-state.json" in raw_toks[idx + 1]:
+                return True
+        else:
+            m = attached_redir_re.match(tok)
+            if m and "t3-workflow-state.json" in m.group(1):
+                return True
+
+    cmd0 = Path(tokens[0]).name if tokens else ""
+    args = tokens[1:]
+    if cmd0 in ("rm", "unlink", "truncate", "tee", "chmod", "chown", "mv"):
+        return any("t3-workflow-state.json" in t for t in args)
+    if cmd0 in ("cp", "ln", "install"):
+        target_dir = None
+        pos = []
+        i = 0
+        while i < len(args):
+            t = args[i]
+            if t == "--":
+                pos.extend(args[i + 1 :])
+                break
+            if t in ("-t", "--target-directory") and i + 1 < len(args):
+                target_dir = args[i + 1]
+                i += 2
+                continue
+            if t.startswith("--target-directory="):
+                target_dir = t.split("=", 1)[1]
+                i += 1
+                continue
+            if t.startswith("-t") and len(t) > 2:
+                target_dir = t[2:]
+                i += 1
+                continue
+            if t.startswith("-"):
+                i += 1
+                continue
+            pos.append(t)
+            i += 1
+        dest = target_dir if target_dir is not None else (pos[-1] if pos else "")
+        sources = pos if target_dir is not None else pos[:-1]
+        if "t3-workflow-state.json" in dest:
+            return True
+        if dest and any(Path(s).name == "t3-workflow-state.json" for s in sources):
+            base_dir = Path(seg_cwd) if seg_cwd is not None else Path.cwd()
+            cand = Path(dest).expanduser()
+            resolved_dest = (cand if cand.is_absolute() else (base_dir / cand)).resolve()
+            if state_file is not None:
+                sf_resolved = Path(state_file).resolve()
+                if resolved_dest == sf_resolved or resolved_dest == sf_resolved.parent:
+                    return True
+                if "$" in dest or "`" in dest:
+                    return True
+                return False
+            if target_dir is not None or dest.endswith("/") or resolved_dest.is_dir():
+                return True
+        return False
+    if cmd0 == "dd":
+        return any(t.startswith("of=") and "t3-workflow-state.json" in t for t in args)
+    if cmd0 == "sed":
+        return any(t == "-i" or t.startswith("-i") or t == "--in-place" or t.startswith("--in-place=") for t in args)
+    code_text = raw_seg if not heredoc_body else (raw_seg + "\n" + heredoc_body)
+    if cmd0 == "perl":
+        if any(t == "-i" or (t.startswith("-") and not t.startswith("--") and "i" in t[1:]) for t in args):
+            return True
+        perl_code = "\n".join(args) + ("\n" + heredoc_body if heredoc_body else "")
+        if "t3-workflow-state.json" in perl_code and re.search(
+            r"\b(?:unlink|rename|truncate|sysopen|chmod|chown|link|symlink|spew|spew_utf8|spew_raw|write_file|append_file)\b"
+            r"|\bopen\b[^;\n]*(?:'[^';\n]*(?:>|\+<)[^';\n]*'|\"[^\";\n]*(?:>|\+<)[^\";\n]*\"|q[qx]?\s*[^\w\s][^;\n]*(?:>|\+<))",
+            perl_code,
+        ):
+            return True
+        return False
+    if cmd0 in ("python", "python3", "node", "ruby") or re.match(r"^python3\.\d+$", cmd0):
+        if "t3-workflow-state.json" not in code_text:
+            return False
+        write_code_re = re.compile(
+            r"\b(?:write_text|write_bytes|json\.dump|os\.replace|os\.rename|os\.remove|os\.unlink|"
+            r"os\.truncate|os\.open|os\.chmod|os\.chown|shutil\.|"
+            r"writeFile|writeFileSync|appendFile|appendFileSync|truncateSync|unlinkSync|rmSync|renameSync|openSync|"
+            r"fs\.(?:promises\.)?(?:open|writeFile|appendFile|truncate|unlink|rm|rename)|"
+            r"File\.write|File\.delete|File\.unlink|File\.truncate|FileUtils\.|"
+            r"O_WRONLY|O_RDWR|O_TRUNC|O_CREAT|O_APPEND)\b"
+            r"|\.(?:unlink|truncate)\s*\("
+            r"|open\s*\([^,)]+,\s*(?:0[xXoObB][0-9a-fA-F]+|[1-9][0-9]*)\b"
+            r"|open\s*\([^)]*['\"][rbtU]*[wax+][rwaxbtU+]*['\"]"
+            r"|\b(?:File|IO)\.open\b[^;\n]*['\"][rbtU]*[wax+][rwaxbtU+]*['\"]"
+            r"|mode\s*=\s*['\"][rbtU]*[wax+][rwaxbtU+]*['\"]"
+        )
+        return bool(write_code_re.search(code_text))
+    if cmd0 in SHELL_BINARIES and heredoc_body and "t3-workflow-state.json" in heredoc_body:
+        for line in heredoc_body.splitlines():
+            line_s = line.strip()
+            if line_s and "t3-workflow-state.json" in line_s:
+                ltoks = _strip_shell_grammar(_strip_redirections(_safe_split_tokens(line_s)))
+                if _segment_mutates_state_file(line_s, ltoks):
+                    return True
+    return False
+
+
+def _detect_segment_tampering(raw_seg, tokens, ctx, *, heredoc_body="", seg_cwd=None):
     """Detect direct state-file writes or child-worktree state-mutation commands on one segment."""
-    if "t3-workflow-state.json" in raw_seg:
-        cmd0 = Path(tokens[0]).name if tokens else ""
+    if "t3-workflow-state.json" in raw_seg or (heredoc_body and "t3-workflow-state.json" in heredoc_body):
         is_official = any(
             Path(t).name in ("t3-workflow-state.sh", "t3-test-gate.py", "panel.py", "t3-quality.py")
             for t in tokens
         )
-        if not is_official:
-            write_indicators = (
-                ">", ">>", "rm ", "mv ", "cp ", "tee ", "sed -i", "truncate", "dd ",
-                "write_text", "write_bytes", "open(", "json.dump", "jq ", "perl ",
+        if not is_official and _segment_mutates_state_file(
+            raw_seg, tokens, heredoc_body=heredoc_body, seg_cwd=seg_cwd, state_file=ctx.get("stateFile")
+        ):
+            return (
+                "STATE_TAMPERING_FORBIDDEN",
+                "Direct modification of t3-workflow-state.json is forbidden; use t3-workflow-state.sh or t3-test-gate.py.",
             )
-            if any(ind in raw_seg for ind in write_indicators) or cmd0 in ("rm", "mv", "cp", "tee", "truncate", "dd"):
-                return (
-                    "STATE_TAMPERING_FORBIDDEN",
-                    "Direct modification of t3-workflow-state.json is forbidden; use t3-workflow-state.sh or t3-test-gate.py.",
-                )
 
     if ctx["role"] == "child-delegate":
         if any(Path(t).name == "t3-test-gate.py" for t in tokens):
@@ -1967,8 +2413,8 @@ def _already_verified(tg, head_sha, tier, suite_key=None):
     return None
 
 
-def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None):
-    tamper = _detect_segment_tampering(raw_seg, tokens, ctx)
+def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, heredoc_body=""):
+    tamper = _detect_segment_tampering(raw_seg, tokens, ctx, heredoc_body=heredoc_body, seg_cwd=seg_cwd)
     state = ctx["state"]
     tg = state["testGate"]
     head = ctx["info"]["head"]
@@ -2106,7 +2552,7 @@ def evaluate_command(command, cwd):
     governed_worktrees = []
     full_invocation_count = 0
     any_governed = False
-    for seg_cwds, raw_seg, tokens, env_overrides in expanded:
+    for seg_cwds, raw_seg, tokens, env_overrides, heredoc_body in expanded:
         seg_had_full = False
         for seg_cwd in seg_cwds:
             ctx = ctx_for(seg_cwd)
@@ -2116,7 +2562,7 @@ def evaluate_command(command, cwd):
             wt_str = str(ctx["info"]["worktreeRoot"])
             if wt_str not in governed_worktrees:
                 governed_worktrees.append(wt_str)
-            res = _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=env_overrides)
+            res = _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=env_overrides, heredoc_body=heredoc_body)
             if not res["allowed"]:
                 res["governedWorktrees"] = governed_worktrees
                 res["fullSuiteCount"] = full_invocation_count
@@ -2785,7 +3231,8 @@ def _atomic_write_json(path, data):
 
 
 def _hook_command_for(harness, script_path):
-    return f'python3 -B "{script_path}" hook --harness {harness}'
+    q = shlex.quote(str(script_path))
+    return f"[ -f {q} ] || exit 0; exec python3 -B {q} hook --harness {harness}"
 
 
 def _is_yoyo_hook_entry(entry):
@@ -2946,4 +3393,13 @@ def manage_hooks(*, harnesses, mode="install", project_root=None, home_dir=None,
         else:
             results.append(_install_claude_or_codex(path, h, script, mode))
     ok = all(r["status"] in ("OK", "INSTALLED", "REMOVED", "UNCHANGED", "SKIPPED") for r in results)
-    return {"ok": ok, "mode": mode, "results": results}
+    payload = {"ok": ok, "mode": mode, "results": results}
+    if mode == "install":
+        ginfo = _git_info(script.parent)
+        if ginfo and ginfo["gitDir"] != ginfo["gitCommonDir"]:
+            payload["warning"] = (
+                f"Installed hooks from linked worktree '{ginfo['worktreeRoot']}'. "
+                "Removing this worktree will silently disable the hook (fail-open); "
+                "prefer installing from a persistent clone or versioned snapshot."
+            )
+    return payload
