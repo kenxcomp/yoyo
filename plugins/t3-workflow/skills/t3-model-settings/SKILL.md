@@ -10,7 +10,7 @@ Use the real directory of this SKILL.md (resolve symlinks) and set `PANEL=<real-
 ## Prepare the panel
 
 1. Use this thread's live `orchestrator_capabilities` result (once per thread). If the host supports search and omits a requested model, merge its live listing by provider and model ID. Use the structured object with `providers`, including exact IDs, option enums and capability flags. Never invent entries. If unavailable, explain that the panel needs T3 Code's model catalogue. For ACP use the coordinator's normal ACP tool transport.
-2. **Project Group immutable scope resolution (`I-2`)**: before building `--thread` for a Project Group session, run read-only `python3 -B "$PLUGIN_ROOT/scripts/t3-flow.py" group board --lead "$CURRENT_THREAD_ID" --json` (or `--target "$TARGET_BRANCH" --json`):
+2. **Project Group immutable scope resolution (`I-2`)**: before building `--thread` for a Project Group session, run read-only `python3 -B "$PLUGIN_ROOT/scripts/t3-flow.py" group board --lead "$CURRENT_THREAD_ID" --json` (or `--target "$TARGET_BRANCH" [--stream "$STREAM"] --json`):
    - If the current thread is a background Dispatcher (`activeDispatcherThreadId` or `retiredDispatchers[]`), **refuse all settings writes** and reply with the Main Window link (`leadLink`).
    - If a Project Group is found, pass its immutable **`groupScopeId` (`group-<groupId>`)** as `--thread` (this keeps thread-scope and task-scope preferences stable even after Main Window takeover). Fail closed if group lookup errors on a corrupt group file.
    - Only for ungrouped/legacy sessions use the actual coordinator ID (otherwise current thread ID).

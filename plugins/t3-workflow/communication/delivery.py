@@ -108,6 +108,10 @@ def start(repo, coordinator, task, launch, tier, record, *, group=None):
     if group is not None:
         record.update(groupId=group["groupId"], groupScopeId=group["groupScopeId"],
                       targetRef=group["targetRef"], writerRole="dispatcher")
+        if group.get("stream"):
+            record["stream"] = group["stream"]
+        if group.get("prPrefix"):
+            record["prPrefix"] = group["prPrefix"]
     return meta["expectedBaseSha"]
 
 
@@ -208,7 +212,8 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
     validate("command", cmd)
     require((launch is not None) == (cmd["op"] == "task.start"), "wrong launch card")
     payload = dict(clientRequestId=cmd["request"],
-                   message=message(cmd, launch, resolution, group_id=record.get("groupId")))
+                   message=message(cmd, launch, resolution, group_id=record.get("groupId"),
+                                   pr_prefix=record.get("prPrefix", "")))
     if cmd["channel"] == "output":
         payload["outputSchema"] = schema("event")
     if cmd["op"] != "task.start":

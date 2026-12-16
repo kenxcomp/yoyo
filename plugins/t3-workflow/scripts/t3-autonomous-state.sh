@@ -101,17 +101,21 @@ lookup_group_target_ref_readonly() {
   _lgt_common="$1"
   _lgt_gid="$2"
   [ -n "$_lgt_common" ] && [ -d "$_lgt_common/t3-project-groups-v1/groups" ] || return 1
-  perl -MJSON::PP -e '
+  perl -MJSON::PP -MEncode -e '
     use strict; use warnings;
     my ($gdir, $gid) = @ARGV;
-    for my $f (sort glob("$gdir/*.json")) {
+    opendir my $dh, $gdir or exit 1;
+    my @files = sort grep { /\.json\z/ } readdir($dh);
+    closedir $dh;
+    for my $name (@files) {
+      my $f = "$gdir/$name";
       next if -l $f || !-f $f;
       open my $fh, "<:raw", $f or next;
       local $/; my $raw = <$fh>; close $fh;
       my $d = eval { JSON::PP->new->utf8->decode($raw) };
       next unless ref($d) eq "HASH";
       if (($d->{groupId} // "") eq $gid && defined $d->{targetRef} && length $d->{targetRef}) {
-        print $d->{targetRef}, "\n";
+        print Encode::encode("UTF-8", $d->{targetRef}), "\n";
         exit 0;
       }
     }
@@ -124,35 +128,52 @@ lookup_group_status_readonly() {
   _lgs_gid="$2"
   _lgs_tref="${3:-}"
   [ -n "$_lgs_common" ] && [ -n "$_lgs_gid" ] && [ -d "$_lgs_common/t3-project-groups-v1/groups" ] || return 0
-  perl -MJSON::PP -MDigest::SHA=sha256_hex -e '
+  perl -MJSON::PP -MDigest::SHA=sha256_hex -MEncode -e '
     use strict; use warnings;
-    my ($gdir, $gid, $tref) = @ARGV;
-    # Single authoritative branch-ref check: a grouped session is active ONLY if targetRef is STILL owned
-    # by this exact groupId with status=active (never reactivated after close + recreate on same branch, C19).
-    if (defined $tref && length $tref) {
-      my $f = "$gdir/" . sha256_hex($tref) . ".json";
-      if (!-f $f || -l $f) {
-        print "closed\n";
-        exit 0;
-      }
-      open my $fh, "<:raw", $f or do { print "closed\n"; exit 0; };
+    my ($gdir, $gid, $tref_bytes) = @ARGV;
+    # Single authoritative slot check: a grouped session is active ONLY if the canonical slot file for
+    # (targetRef, optional stream) STILL belongs to this exact groupId with status=active (never
+    # reactivated after close + recreate on same slot, C19; supports multi-stream groups, whitespace
+    # repo paths via opendir, non-ASCII refs via explicit UTF-8 byte encoding, and O(1) default-slot fast path).
+    my $check_slot_file = sub {
+      my ($name) = @_;
+      my $f = "$gdir/$name";
+      return undef if -l $f || !-f $f;
+      open my $fh, "<:raw", $f or return undef;
       local $/; my $raw = <$fh>; close $fh;
       my $d = eval { JSON::PP->new->utf8->decode($raw) };
-      if (ref($d) ne "HASH" || ($d->{groupId} // "") ne $gid || ($d->{status} // "active") ne "active") {
-        print "closed\n";
+      return undef unless ref($d) eq "HASH";
+      return undef unless ($d->{groupId} // "") eq $gid;
+      my $gtref = (defined $d->{targetRef} && !ref($d->{targetRef})) ? $d->{targetRef} : "";
+      my $gtref_bytes = Encode::encode("UTF-8", $gtref);
+      if (defined $tref_bytes && length $tref_bytes && $gtref_bytes ne $tref_bytes) {
+        return "closed";
+      }
+      my $stream = (defined $d->{stream} && !ref($d->{stream})) ? $d->{stream} : "";
+      my $stream_bytes = Encode::encode("UTF-8", lc($stream));
+      my $want = length($stream_bytes)
+        ? sha256_hex($gtref_bytes . "\0" . $stream_bytes) . ".json"
+        : sha256_hex($gtref_bytes) . ".json";
+      return "closed" if $name ne $want;
+      return (($d->{status} // "active") eq "active") ? "active" : "closed";
+    };
+    my $def_name = "";
+    if (defined $tref_bytes && length $tref_bytes) {
+      $def_name = sha256_hex($tref_bytes) . ".json";
+      my $fast = $check_slot_file->($def_name);
+      if (defined $fast) {
+        print "$fast\n";
         exit 0;
       }
-      print "active\n";
-      exit 0;
     }
-    for my $f (sort glob("$gdir/*.json")) {
-      next if -l $f || !-f $f;
-      open my $fh, "<:raw", $f or next;
-      local $/; my $raw = <$fh>; close $fh;
-      my $d = eval { JSON::PP->new->utf8->decode($raw) };
-      next unless ref($d) eq "HASH";
-      if (($d->{groupId} // "") eq $gid) {
-        print(($d->{status} // "active") . "\n");
+    opendir my $dh, $gdir or do { print "closed\n"; exit 0; };
+    my @files = sort grep { /\.json\z/ } readdir($dh);
+    closedir $dh;
+    for my $name (@files) {
+      next if length($def_name) && $name eq $def_name;
+      my $res = $check_slot_file->($name);
+      if (defined $res) {
+        print "$res\n";
         exit 0;
       }
     }
@@ -1586,7 +1607,10 @@ run_auto_perl() {
 
     if ($op eq "status") {
       my ($st_file, $proj_key, $coord_key, $want_group, $want_tref, $want_sess, $group_closed) = @ARGV;
-      $want_group //= ""; $want_tref //= ""; $want_sess //= ""; $group_closed //= "0";
+      $want_group = $dec_utf8->($want_group);
+      $want_tref  = $dec_utf8->($want_tref);
+      $want_sess  = $dec_utf8->($want_sess);
+      $group_closed //= "0";
       if (!-f $st_file) {
         out_line("ACTIVE=0");
         out_line("EXISTS=0");
@@ -1637,7 +1661,10 @@ run_auto_perl() {
 
     if ($op eq "show") {
       my ($st_file, $want_group, $want_tref, $want_sess, $group_closed) = @ARGV;
-      $want_group //= ""; $want_tref //= ""; $want_sess //= ""; $group_closed //= "0";
+      $want_group = $dec_utf8->($want_group);
+      $want_tref  = $dec_utf8->($want_tref);
+      $want_sess  = $dec_utf8->($want_sess);
+      $group_closed //= "0";
       if (!-f $st_file) {
         if (length($want_group)) {
           print STDOUT $J->encode({ ACTIVE => 0, enabled => JSON::PP::false, groupId => $want_group, targetRef => $want_tref, reason => ($group_closed eq "1" ? "group_closed" : "session_missing") });
@@ -1664,6 +1691,9 @@ run_auto_perl() {
 
     if ($op eq "report") {
       my ($st_file, $arch_file, $reports_dir, $out_file_raw, $to_stdout, $want_group, $want_tref, $want_sess) = @ARGV;
+      $want_group = $dec_utf8->($want_group);
+      $want_tref  = $dec_utf8->($want_tref);
+      $want_sess  = $dec_utf8->($want_sess);
       my $check_identity = sub {
         my ($d) = @_;
         return 0 if length($want_group) && ($d->{groupId} // "") ne $want_group;
@@ -1809,9 +1839,10 @@ case "$CMD" in
       _target="$RESOLVED_ARCHIVE_FILE"
     fi
     _gclosed=0
-    if [ -n "$RESOLVED_GROUP_ID" ] && [ -n "$GIT_COMMON_DIR" ]; then
-      _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" 2>/dev/null || true)
-      [ "$_gst" = "closed" ] && _gclosed=1
+    if [ -n "$RESOLVED_GROUP_ID" ] && [ -n "$GIT_COMMON_DIR" ] && [ -d "$GIT_COMMON_DIR/t3-project-groups-v1/groups" ]; then
+      if ! _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" 2>/dev/null) || [ "$_gst" != "active" ]; then
+        _gclosed=1
+      fi
     fi
     run_auto_perl status "$_target" "$PROJECT_KEY" "$RESOLVED_COORD_KEY" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" "$SESS_ARG" "$_gclosed"
     ;;
@@ -1826,9 +1857,10 @@ case "$CMD" in
       _target="$RESOLVED_ARCHIVE_FILE"
     fi
     _gclosed=0
-    if [ -n "$RESOLVED_GROUP_ID" ] && [ -n "$GIT_COMMON_DIR" ]; then
-      _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" 2>/dev/null || true)
-      [ "$_gst" = "closed" ] && _gclosed=1
+    if [ -n "$RESOLVED_GROUP_ID" ] && [ -n "$GIT_COMMON_DIR" ] && [ -d "$GIT_COMMON_DIR/t3-project-groups-v1/groups" ]; then
+      if ! _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" 2>/dev/null) || [ "$_gst" != "active" ]; then
+        _gclosed=1
+      fi
     fi
     run_auto_perl show "$_target" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" "$SESS_ARG" "$_gclosed"
     ;;
@@ -1856,9 +1888,8 @@ case "$CMD" in
 
   enable)
     discover_session_target "$COORD_ARG" "" "enable" "$GROUP_ARG" "$TARGET_REF_ARG"
-    if [ -n "$RESOLVED_GROUP_ID" ] && [ -n "$GIT_COMMON_DIR" ]; then
-      _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" 2>/dev/null || true)
-      if [ "$_gst" = "closed" ]; then
+    if [ -n "$RESOLVED_GROUP_ID" ] && [ -n "$GIT_COMMON_DIR" ] && [ -d "$GIT_COMMON_DIR/t3-project-groups-v1/groups" ]; then
+      if ! _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" 2>/dev/null) || [ "$_gst" != "active" ]; then
         die "cannot enable autonomous mode for closed or replaced project group $RESOLVED_GROUP_ID"
       fi
     fi

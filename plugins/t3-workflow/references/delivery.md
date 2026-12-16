@@ -12,6 +12,7 @@ If stale, rebase with authorization, repeat the Stage 3 remapping/review gates o
 clean tree, coverage and exact HEAD immediately before publication. Push only the verified task ref via
 `git push -u origin "${VERIFIED_SHA}:refs/heads/<task-branch>"`. Never rewrite remote history implicitly.
 Use pull_request_list/read first, including recovery after a lost response. Verify repo, base and head.
+For grouped tasks (`_routing.groupId` set — Stage 3, Standard, and Small Direct), check the live group `prPrefix` via read-only `python3 -B "$PLUGIN_ROOT/scripts/t3-flow.py" group board --group "$GROUP_ID" --json` immediately before creating or updating a PR and apply that live prefix (if empty `""`, omit any prefix; live group `prPrefix` supersedes launch-card snapshots).
 If absent, use pull_request_create only from an exclusive checkout with local/upstream/remote refs equal
 to VERIFIED_SHA, otherwise gh pr create with explicit base and head. Hold on conflicts. Read back exact
 base, head and URL. Follow host PR linking rules. Local-only skips all remote writes.

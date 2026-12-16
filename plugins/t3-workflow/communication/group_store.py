@@ -16,6 +16,8 @@ GROUPS_DIR_NAME = "t3-project-groups-v1"
 DEFAULT_REFRESH_THRESHOLD = 12
 VALID_TRANSPORT_MODES = ("local-v2", "local-direct-legacy", "remote-legacy", "non-shared-legacy")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
+STREAM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+PR_PREFIX_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,64}$")
 TARGET_REF_RE = re.compile(r"^refs/heads/[^\x00\s~^:?*\[]+$")
 
 # Strict global lock order (I-1): autonomous_session -> repo_groups -> group -> task -> standard_evidence/cleanup_receipt
@@ -78,8 +80,56 @@ def normalize_target_ref(branch_or_ref):
     return ref
 
 
+def normalize_stream(stream):
+    if stream is None:
+        return ""
+    require(isinstance(stream, str), "invalid stream")
+    value = stream.strip()
+    if not value:
+        return ""
+    require(STREAM_RE.fullmatch(value) and ".." not in value, "invalid stream")
+    return value
+
+
+def normalize_pr_prefix(pr_prefix):
+    if pr_prefix is None:
+        return ""
+    require(isinstance(pr_prefix, str), "invalid prPrefix")
+    value = pr_prefix.strip()
+    if not value:
+        return ""
+    require(PR_PREFIX_RE.fullmatch(value), "invalid prPrefix")
+    return value
+
+
 def ref_digest(target_ref):
     return hashlib.sha256(normalize_target_ref(target_ref).encode("utf-8")).hexdigest()
+
+
+def group_slot_key(target_ref, stream=None):
+    norm = normalize_target_ref(target_ref)
+    norm_stream = normalize_stream(stream)
+    if norm_stream:
+        return hashlib.sha256(f"{norm}\0{norm_stream.lower()}".encode("utf-8")).hexdigest()
+    return ref_digest(norm)
+
+
+def slot_marker(target_ref, stream=None):
+    norm = normalize_target_ref(target_ref)
+    norm_stream = normalize_stream(stream)
+    return f"[stream:{ref_digest(norm)[:12]}#{norm_stream}]" if norm_stream else ""
+
+
+def canonicalize_slot(*, target_ref=None, stream=None):
+    """Single source of truth for (targetRef, stream, marker) canonicalization across Python & shell callers."""
+    norm_stream = normalize_stream(stream)
+    if target_ref is not None:
+        norm_ref = normalize_target_ref(target_ref)
+    else:
+        require(not norm_stream, "--stream requires --target")
+        norm_ref = ""
+    marker = slot_marker(norm_ref, norm_stream) if (norm_ref and norm_stream) else ""
+    return {"targetRef": norm_ref, "stream": norm_stream, "marker": marker}
 
 
 def groups_root(repo):
@@ -98,8 +148,8 @@ def commands_dir(repo):
     return groups_root(repo) / "commands"
 
 
-def group_path(repo, target_ref):
-    return groups_dir(repo) / (ref_digest(target_ref) + ".json")
+def group_path(repo, target_ref, stream=None):
+    return groups_dir(repo) / (group_slot_key(target_ref, stream) + ".json")
 
 
 def autonomous_project_key(repo):
@@ -207,9 +257,16 @@ def validate_group_record(data, expected_path=None):
     require(SAFE_ID_RE.fullmatch(data["groupScopeId"]), "unsafe groupScopeId")
     norm = normalize_target_ref(data["targetRef"])
     require(norm == data["targetRef"], "unnormalized targetRef")
+    stream_val = normalize_stream(data.get("stream"))
+    if "stream" in data and data["stream"] is not None:
+        require(data["stream"] == stream_val, "unnormalized stream")
+    pr_prefix_val = normalize_pr_prefix(data.get("prPrefix"))
+    if "prPrefix" in data and data["prPrefix"] is not None:
+        require(data["prPrefix"] == pr_prefix_val, "unnormalized prPrefix")
     require(isinstance(data.get("epoch"), int) and data["epoch"] >= 1, "invalid group epoch")
     if expected_path is not None:
-        require(expected_path.name == ref_digest(norm) + ".json", "group filename/targetRef mismatch")
+        require(expected_path.name == group_slot_key(norm, stream_val) + ".json",
+                "group filename/targetRef mismatch")
     return data
 
 
@@ -236,35 +293,54 @@ def scan_groups(repo, *, strict=True):
     return results
 
 
-def find_group(repo, *, group_id=None, target_ref=None, lead_thread=None,
-               dispatcher_thread=None, strict=True):
-    """Pure read-only group lookup without acquiring write locks or creating directories."""
+def find_groups(repo, *, target_ref=None, stream=None, active_only=False, strict=True):
+    """Pure read-only multi-group lookup filtered by optional targetRef and/or stream."""
     all_groups = scan_groups(repo, strict=strict)
+    matches = all_groups
+    if active_only:
+        matches = [g for g in matches if g.get("status", "active") == "active"]
     if target_ref is not None:
         norm = normalize_target_ref(target_ref)
-        matches = [g for g in all_groups if g["targetRef"] == norm]
-    elif group_id is not None:
-        matches = [g for g in all_groups if g["groupId"] == group_id]
-    elif lead_thread is not None:
-        matches = [g for g in all_groups if g.get("status", "active") == "active" and g["leadThreadId"] == lead_thread]
-    elif dispatcher_thread is not None:
+        matches = [g for g in matches if g["targetRef"] == norm]
+    if stream is not None:
+        s_norm = normalize_stream(stream).lower()
+        matches = [g for g in matches if normalize_stream(g.get("stream")).lower() == s_norm]
+    return matches
+
+
+def find_group(repo, *, group_id=None, target_ref=None, stream=None, lead_thread=None,
+               dispatcher_thread=None, strict=True):
+    """Pure read-only group lookup intersecting ALL supplied selectors without creating directories."""
+    if (group_id is None and target_ref is None and stream is None
+            and lead_thread is None and dispatcher_thread is None):
+        return None
+    matches = scan_groups(repo, strict=strict)
+    if group_id is not None:
+        matches = [g for g in matches if g["groupId"] == group_id]
+    if target_ref is not None:
+        norm = normalize_target_ref(target_ref)
+        matches = [g for g in matches if g["targetRef"] == norm]
+    if stream is not None:
+        s_norm = normalize_stream(stream).lower()
+        matches = [g for g in matches if normalize_stream(g.get("stream")).lower() == s_norm]
+    if lead_thread is not None:
+        matches = [g for g in matches if g.get("status", "active") == "active" and g["leadThreadId"] == lead_thread]
+    if dispatcher_thread is not None:
         matches = [
-            g for g in all_groups
+            g for g in matches
             if g.get("activeDispatcherThreadId") == dispatcher_thread
             or dispatcher_thread in (g.get("retiredDispatchers") or [])
         ]
-    else:
-        return None
     if len(matches) > 1:
-        raise ValueError("ambiguous project group match")
+        raise ValueError("ambiguous project group match; specify --group or --stream")
     return matches[0] if matches else None
 
 
 @contextmanager
-def group_transaction(repo, target_ref, *, write=True):
+def group_transaction(repo, target_ref, *, stream=None, write=True):
     norm = normalize_target_ref(target_ref)
     gdir = ensure_private_dir(groups_dir(repo), create=write)
-    key = ref_digest(norm)
+    key = group_slot_key(norm, stream)
     path = gdir / (key + ".json")
     lock_path = gdir / (key + ".lock")
     with file_lock(lock_path, "group", write=write):

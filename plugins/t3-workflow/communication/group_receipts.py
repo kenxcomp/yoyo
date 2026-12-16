@@ -129,7 +129,7 @@ def freeze_cleanup_intent(repo, *, group_id, command_id, task_id, worker_thread,
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
     norm_wt = normalize_worktree_path(expected_worktree)
-    with group_transaction(repo, existing["targetRef"], write=True) as group:
+    with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         _cmd, frozen = authorize_command(
             repo, group, group_id, command_id, allowed_ops=("task.settle",),
             dispatcher_thread=dispatcher_thread, epoch=epoch, expected_task=task_id,
@@ -202,7 +202,7 @@ def bind_cleanup_run(repo, *, group_id, command_id, task_id, dispatcher_thread, 
     """Bind cleanupRunId directly or via unique-runId correlationMarker scan (I-12, C8/C19)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
-    with group_transaction(repo, existing["targetRef"], write=True) as group:
+    with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
         task = (group.get("tasks") or {}).get(task_id)
         require(task and task.get("cleanupIntent") and task["cleanupIntent"]["commandId"] == command_id,
@@ -245,7 +245,7 @@ def write_cleanup_receipt(repo, *, group_id, command_id, worker_thread, receipt_
     require(existing is not None, "unknown project group")
     path = _cleanup_sidecar_path(repo, group_id, command_id)
     lock_path = _cleanup_sidecar_lock(repo, group_id, command_id)
-    with group_transaction(repo, existing["targetRef"], write=False) as group:
+    with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=False) as group:
         require_active_group(group, group_id)
         if from_dispatcher:
             require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
@@ -304,7 +304,7 @@ def settle_cleanup(repo, *, group_id, command_id, task_id, dispatcher_thread, ep
     """Two-step cleanup settlement: persist organizePending first, finalize settled only after host confirm (I-12, C7/C8/C19)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
-    with group_transaction(repo, existing["targetRef"], write=True) as group:
+    with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
         task = (group.get("tasks") or {}).get(task_id)
         require(task and task.get("cleanupIntent") and task["cleanupIntent"]["commandId"] == command_id,
@@ -360,7 +360,7 @@ def set_remote_task_state(repo, *, group_id, task_id, dispatcher_thread, epoch,
     """Persist runtime bindings for remote-legacy & local-direct-legacy tasks (I-15, C12/C19)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
-    with group_transaction(repo, existing["targetRef"], write=True) as group:
+    with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
         task = (group.get("tasks") or {}).get(task_id)
         require(task is not None and task.get("transportMode") in ("remote-legacy", "local-direct-legacy"),

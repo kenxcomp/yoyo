@@ -57,7 +57,10 @@ def submit(repo, command, *, payload=None):
     cmd_id = command["commandId"]
     envelope = {"command": command, "payload": payload}
     body_digest = digest(envelope)
-    with group_transaction(repo, target_ref, write=True) as group:
+    existing_group = find_group(repo, group_id=group_id, strict=True)
+    require(existing_group is not None, "unknown project group")
+    require(existing_group["targetRef"] == target_ref, "command targetRef does not match project group")
+    with group_transaction(repo, target_ref, stream=existing_group.get("stream"), write=True) as group:
         require_active_group(group, group_id)
         commands = group.setdefault("commands", {})
         if cmd_id in commands:
@@ -193,7 +196,7 @@ def claim(repo, *, group_id, dispatcher_thread, epoch, command_id=None, claim_re
     """Disk-first Dispatcher claim & refresh-claim before scanning receipts (I-11, I-17, C3/C19)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
-    with group_transaction(repo, existing["targetRef"], write=True) as group:
+    with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
         claimed_refresh = None
         if claim_refresh_seq is not None:
@@ -242,7 +245,7 @@ def permit(repo, *, group_id, command_id, dispatcher_thread, epoch, session_id=N
     if not sess_lock.parent.exists():
         sess_lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with file_lock(sess_lock, "autonomous_session", write=True):
-        with group_transaction(repo, target_ref, write=True) as group:
+        with group_transaction(repo, target_ref, stream=existing.get("stream"), write=True) as group:
             require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
             cmd = (group.get("commands") or {}).get(command_id)
             require(cmd is not None, "unknown commandId")
@@ -290,7 +293,7 @@ def verify_merge_gate(repo, *, group_id, command_id, pr_observation,
     """Just-in-time live PR/CI/Codex/full-PR-identity verification fenced by active Dispatcher epoch (I-16, C3/C4/C15/C19)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
-    with group_transaction(repo, existing["targetRef"], write=True) as group:
+    with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
         cmd = (group.get("commands") or {}).get(command_id)
         require(cmd is not None and cmd["op"] == "pr.merge", "unknown pr.merge command")
@@ -368,7 +371,7 @@ def complete(repo, *, group_id, command_id, dispatcher_thread, epoch,
             "invalid command status")
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
-    with group_transaction(repo, existing["targetRef"], write=True) as group:
+    with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
         cmd = (group.get("commands") or {}).get(command_id)
         require(cmd is not None, "unknown commandId")
@@ -398,7 +401,7 @@ def notify(repo, notification, *, dispatcher_thread):
     validate("group-notification", notification)
     existing = find_group(repo, group_id=notification["groupId"], strict=True)
     require(existing is not None, "unknown project group")
-    with group_transaction(repo, existing["targetRef"], write=True) as group:
+    with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         require_active_dispatcher(group, notification["groupId"], dispatcher_thread, notification["epoch"])
         nid = notification["notificationId"]
         notes = group.setdefault("notifications", {})
@@ -439,7 +442,7 @@ def pending_deliveries(repo, *, group_id, ack_outbox_id=None, rebind_for_current
     if ack_outbox_id is None and not rebind_for_current:
         pending = [format_delivery(o) for o in (existing.get("outbox") or []) if is_pending_outbox(o)]
         return {"groupId": group_id, "epoch": existing["epoch"], "pending": pending}
-    with group_transaction(repo, existing["targetRef"], write=True) as group:
+    with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         require_active_group(group, group_id)
         outbox = group.setdefault("outbox", [])
         if ack_outbox_id is not None:

@@ -182,6 +182,7 @@ analyze_coordinators() {
   _json_file="$1"
   _target_branch="$2"
   _proj_arg="${3:-${PROJECT_ARG:-}}"
+  _target_stream="${4:-${TARGET_STREAM_ARG:-}}"
   _repo_root=$(resolve_handoff_repo_root "$_proj_arg" "$_json_file" 2>/dev/null || true)
   _grp_json=$(mktemp "${TMPDIR:-/tmp}/t3-handoff-grp.XXXXXX") || die "cannot create temp file"
   _common=""
@@ -196,10 +197,12 @@ analyze_coordinators() {
     fi
     printf '{"groups":[],"count":0}\n' > "$_grp_json"
   fi
-  perl -MJSON::PP -MEncode -e '
+  perl -MJSON::PP -MEncode -MDigest::SHA=sha256_hex -e '
     use strict; use warnings;
-    my ($jf, $tb_raw, $gf, $common) = @ARGV;
+    my ($jf, $tb_raw, $gf, $common, $stream_raw) = @ARGV;
     my $tb = Encode::decode("UTF-8", $tb_raw // "");
+    my $stream = Encode::decode("UTF-8", $stream_raw // "");
+    $stream =~ s/^\s+|\s+$//g;
     open my $fh, "<:raw", $jf or die "cannot read $jf: $!\n";
     local $/; my $raw = <$fh>;
     close $fh;
@@ -212,7 +215,7 @@ analyze_coordinators() {
     my $gdoc = eval { JSON::PP->new->utf8->decode($graw) };
     die "invalid group projection JSON: $@\n" if $@ || ref($gdoc) ne "HASH";
 
-    my (%excluded, %group_by_ref, %lead_group);
+    my (%excluded, %groups_by_ref, @active_groups, %lead_group);
     for my $g (@{$gdoc->{groups} || []}) {
       next unless ref($g) eq "HASH";
       my $disp = $g->{activeDispatcherThreadId} // "";
@@ -232,7 +235,8 @@ analyze_coordinators() {
       if (($g->{status} // "active") eq "active") {
         my $tref = $g->{targetRef} // "";
         my $lead = $g->{leadThreadId} // "";
-        $group_by_ref{$tref} = $g if length($tref);
+        push @{$groups_by_ref{$tref}}, $g if length($tref);
+        push @active_groups, $g;
         $lead_group{$lead} = $g if length($lead);
       }
     }
@@ -265,45 +269,89 @@ analyze_coordinators() {
     my @matches;
     my $norm_ref = "";
     if (length $tb) {
+      $tb =~ s/\A\s+|\s+\z//gu;
       $norm_ref = ($tb =~ m{\Arefs/}) ? $tb : "refs/heads/$tb";
     }
-    if (length($norm_ref) && exists $group_by_ref{$norm_ref}) {
-      my $g = $group_by_ref{$norm_ref};
+    my $push_group_lead = sub {
+      my ($g) = @_;
       my $lead = $g->{leadThreadId} // "";
-      if (length($lead) && !$excluded{$lead}) {
-        if (exists $by_tid{$lead}) {
-          push @matches, $by_tid{$lead} unless $by_tid{$lead}{settled};
-        } else {
-          push @matches, {
-            threadId => $lead,
-            title    => "[Group " . ($g->{groupId} // "") . "] " . $norm_ref,
-            link     => ($g->{leadLink} // ""),
-            status   => "idle",
-          };
+      return unless length($lead) && !$excluded{$lead};
+      my $gst = $g->{stream} // "";
+      my $gref = $g->{targetRef} // $norm_ref;
+      my $label = length($gst)
+        ? "[Group " . ($g->{groupId} // "") . " · $gst] $gref"
+        : "[Group " . ($g->{groupId} // "") . "] $gref";
+      if (exists $by_tid{$lead}) {
+        return if $by_tid{$lead}{settled};
+        my %copy = %{$by_tid{$lead}};
+        if (length($gst) && index(lc($copy{title} // ""), lc($gst)) < 0) {
+          $copy{title} = ($copy{title} // "") . " [stream:$gst]";
         }
+        push @matches, \%copy;
+      } else {
+        push @matches, {
+          threadId => $lead,
+          title    => $label,
+          link     => ($g->{leadLink} // ""),
+          status   => "idle",
+        };
       }
-    } elsif (length $tb) {
-      my $tb_lc = lc($tb);
-      (my $tail = $tb_lc) =~ s{\A.*/}{};
-      # Only use suffix token when it is specific enough (e.g. version like 1.6.0 or >= 4 chars and not generic main/master/dev)
-      my %generic = map { $_ => 1 } qw(main master dev develop staging prod release beta alpha feat fix perf chore);
-      my $use_tail = (length($tail) >= 4 && !$generic{$tail}) ? 1 : 0;
+    };
+    # Parse ONLY the single suffix-anchored canonical marker `[stream:<refDigest12>#<stream>]` at title end (C4).
+    # Using sha256(targetRef)[:12] guarantees marker parsing is immune to `#`, `]`, or non-ASCII chars in valid Git branch names.
+    my $norm_ref_dig12 = length($norm_ref) ? substr(sha256_hex(Encode::encode("UTF-8", $norm_ref)), 0, 12) : "";
+    my $trailing_stream_slot = sub {
+      my ($title) = @_;
+      return () unless defined $title && $title =~ /\s*\[stream:([0-9a-f]{12})#([A-Za-z0-9][A-Za-z0-9._-]{0,63})\]\s*\z/;
+      return ($1, lc($2));
+    };
+    my $has_trailing_stream_marker = sub {
+      my ($title) = @_;
+      return (defined $title && $title =~ /\s*\[stream:[^\]]+\]\s*\z/) ? 1 : 0;
+    };
+    # Unified slot semantics across board, bootstrap, and handoff (C3/C4):
+    # - Omitted --stream selects ONLY the unnamed default slot (stream == "").
+    # - Named --stream selects ONLY the exact (targetRef, lc(stream)) slot.
+    # - Within any slot, a bound active group on disk is authoritative; otherwise match unbound pending windows.
+    if (length($norm_ref)) {
+      my $want_st_lc = lc($stream);
+      my @bound = grep { lc($_->{stream} // "") eq $want_st_lc } @{$groups_by_ref{$norm_ref} || []};
+      for my $g (@bound) {
+        $push_group_lead->($g);
+      }
+      if (!@matches) {
+        if (length($stream)) {
+          for my $t (@active_coords) {
+            next if exists $lead_group{$t->{threadId} // ""};
+            my ($mdig12, $mst_lc) = $trailing_stream_slot->($t->{title} // "");
+            next unless defined($mdig12) && $mdig12 eq $norm_ref_dig12 && $mst_lc eq $want_st_lc;
+            push @matches, $t;
+          }
+        } else {
+          my $tb_lc = lc($tb);
+          (my $tail = $tb_lc) =~ s{\A.*/}{};
+          # Only use suffix token when it is specific enough (e.g. version like 1.6.0 or >= 4 chars and not generic main/master/dev)
+          my %generic = map { $_ => 1 } qw(main master dev develop staging prod release beta alpha feat fix perf chore);
+          my $use_tail = (length($tail) >= 4 && !$generic{$tail}) ? 1 : 0;
 
-      for my $t (@active_coords) {
-        # C6: never route an ungrouped target branch via title fallback to a lead window already bound to another active group.
-        next if exists $lead_group{$t->{threadId} // ""};
-        my $title_lc = lc($t->{title} // "");
-        my $matched = 0;
-        if (index($title_lc, $tb_lc) >= 0) {
-          $matched = 1;
-        } elsif ($use_tail) {
-          # Word/boundary-safe match so "1.5" does not match "1.5.2", while "1.6.0" matches "创建 1.6.0 功能分支"
-          my $q = quotemeta($tail);
-          if ($title_lc =~ /(?:^|[^A-Za-z0-9._-])$q(?:$|[^A-Za-z0-9._-])/) {
-            $matched = 1;
+          for my $t (@active_coords) {
+            # C6/C3: never route a default-slot target branch to a lead bound to another active group OR a pending named-stream window.
+            next if exists $lead_group{$t->{threadId} // ""};
+            next if $has_trailing_stream_marker->($t->{title} // "");
+            my $title_lc = lc($t->{title} // "");
+            my $matched = 0;
+            if (index($title_lc, $tb_lc) >= 0) {
+              $matched = 1;
+            } elsif ($use_tail) {
+              # Word/boundary-safe match so "1.5" does not match "1.5.2", while "1.6.0" matches "创建 1.6.0 功能分支"
+              my $q = quotemeta($tail);
+              if ($title_lc =~ /(?:^|[^A-Za-z0-9._-])$q(?:$|[^A-Za-z0-9._-])/) {
+                $matched = 1;
+              }
+            }
+            push @matches, $t if $matched;
           }
         }
-        push @matches, $t if $matched;
       }
     }
 
@@ -316,7 +364,7 @@ analyze_coordinators() {
       $out->("MATCH_THREAD_TITLE=" . ($matches[0]{title} // ""));
       $out->("MATCH_THREAD_LINK=" . ($matches[0]{link} // ""));
     }
-    my $show = length($tb) ? \@matches : \@active_coords;
+    my $show = (length($tb) || length($stream)) ? \@matches : \@active_coords;
     for my $t (@$show) {
       my $title = $t->{title} // ""; $title =~ s/[\r\n\t]+/ /g;
       $out->(sprintf("CANDIDATE|%s|%s|%s|%s",
@@ -326,7 +374,7 @@ analyze_coordinators() {
         $t->{link} // "",
       ));
     }
-  ' -- "$_json_file" "$_target_branch" "$_grp_json" "$_common" || {
+  ' -- "$_json_file" "$_target_branch" "$_grp_json" "$_common" "$_target_stream" || {
     rm -f "$_grp_json"
     die "failed to parse t3 thread list or group projection output"
   }
@@ -346,6 +394,7 @@ build_handoff_payload() {
   _summary_file="$9"
   _decisions="${10}"
   _non_goals="${11}"
+  _target_stream="${12:-}"
 
   {
     if [ "$_mode" = "start" ]; then
@@ -356,6 +405,9 @@ build_handoff_payload() {
     printf -- '- **HANDOFF_SOURCE**: `%s`\n' "$_source"
     printf -- '- **TARGET_PROJECT**: `%s`\n' "$_project"
     printf -- '- **TARGET_BRANCH**: `%s`\n' "${_target_branch:-待确认}"
+    if [ -n "$_target_stream" ]; then
+      printf -- '- **TARGET_STREAM**: `%s`\n' "$_target_stream"
+    fi
     printf -- '- **UI_SIGN_OFF**: `%s`\n' "$_ui_sign_off"
     if [ -n "$_handoff_dir" ]; then
       printf -- '- **HANDOFF_DIR**: `%s`\n' "$_handoff_dir"
@@ -394,7 +446,11 @@ build_handoff_payload() {
       printf -- '- 本次交接不涉及外部 UI 拍板跳过项，请按 `$t3-branch-coordinator` 标准流程核验后推进。\n'
     fi
     if [ "$_mode" = "start" ]; then
-      printf -- '- 请按 `$t3-branch-coordinator` Step 0 绑定/确认目标分支 `%s`，完成代码核查与简短业务确认后派发任务卡。\n' "${_target_branch:-<TARGET_BRANCH>}"
+      if [ -n "$_target_stream" ]; then
+        printf -- '- 请按 `$t3-branch-coordinator` Step 0 绑定/确认目标分支 `%s` 与独立逻辑组 `--stream %s`（可配 `--pr-prefix "[%s]"`），完成代码核查与简短业务确认后派发任务卡。\n' "${_target_branch:-<TARGET_BRANCH>}" "$_target_stream" "$_target_stream"
+      else
+        printf -- '- 请按 `$t3-branch-coordinator` Step 0 绑定/确认目标分支 `%s`，完成代码核查与简短业务确认后派发任务卡。\n' "${_target_branch:-<TARGET_BRANCH>}"
+      fi
     else
       printf -- '- 本消息已投递至当前活跃统筹线程，请结合既有分支绑定与账本直接接手评估并安排任务卡。\n'
     fi

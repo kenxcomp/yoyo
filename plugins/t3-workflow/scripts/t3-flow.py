@@ -124,14 +124,17 @@ def worker(root, args, head, current):
             require(stage in (2, 3), "not a fresh handoff")
             checked = state.check_transition(r, stage)
             wake_target = None
+            pr_prefix = r.get("prPrefix", "")
             if group_id:
                 g = groups.find_group(root, group_id=group_id, strict=True)
                 require(g is not None and g.get("status", "active") == "active"
                         and g.get("activeDispatcherThreadId"), "missing active group dispatcher")
                 wake_target = g["activeDispatcherThreadId"]
+                pr_prefix = g.get("prPrefix", "")
             card = cards.context_card(cmd, state.project(checked, "stage" + str(stage), wake=wake_target),
                                       critical=r.get("strategy") == "critical", recovery=r.get("recoveryTest"),
-                                      routine=r.get("routine", False), group_id=r.get("groupId"))
+                                      routine=r.get("routine", False), group_id=r.get("groupId"),
+                                      pr_prefix=pr_prefix)
             measure(r, "script", "in", card, role="host")
             return card
         event = {k: cmd[k] for k in ("v", "stage", "task", "request")}
@@ -203,10 +206,10 @@ def read_result(args, r):
 def coordinator(root, args, r, event, *, group=None, launch_obj=None, resolution_text=None):
     if args.op == "status":
         require(r, "no request")
-        out = {k: r[k] for k in ("version", "groupId", "groupScopeId", "targetRef", "command", "host",
-                                 "batch", "attempt", "thread", "run", "worker", "event", "receivedHead",
-                                 "strategy", "assessmentStatus", "standard", "review", "routine",
-                                 "freshContext") if k in r}
+        out = {k: r[k] for k in ("version", "groupId", "groupScopeId", "targetRef", "stream", "prPrefix",
+                                 "command", "host", "batch", "attempt", "thread", "run", "worker", "event",
+                                 "receivedHead", "strategy", "assessmentStatus", "standard", "review",
+                                 "routine", "freshContext") if k in r}
         if r.get("version") == 2 and "standard" in r:
             ev = group_commands.load_standard_evidence(root, r)
             if ev.get("review"):
@@ -280,10 +283,15 @@ def _run_fenced_flow(root, args):
         launch_preview = read(args.launch)
         target_branch = (launch_preview.get("meta") or {}).get("targetBranch")
         if target_branch:
-            active_group = groups.find_group(root, target_ref=target_branch, strict=True)
-            require(active_group is None or active_group.get("status") != "active",
-                    f"active project group {active_group['groupId'] if active_group else ''} governs "
-                    f"{target_branch}; pass --group, --dispatcher-thread, --epoch, and --command-id")
+            active_groups = groups.find_groups(root, target_ref=target_branch, active_only=True, strict=True)
+            if active_groups:
+                ids = ", ".join(
+                    f"{g['groupId']}({g['stream']})" if g.get("stream") else g["groupId"]
+                    for g in active_groups
+                )
+                require(False,
+                        f"active project group(s) {ids} govern {target_branch}; "
+                        "pass --group, --dispatcher-thread, --epoch, and --command-id")
     if not group_id:
         with transaction(root, args.coordinator, args.task, write=True) as r:
             require(r.get("version") != 2,
@@ -301,7 +309,7 @@ def _run_fenced_flow(root, args):
             "grouped flow --coordinator must equal immutable groupScopeId")
     launch_obj = read(args.launch) if (args.op == "prepare" and getattr(args, "launch", None)) else None
     resolution_text = Path(args.resolution).read_text() if (args.op == "prepare" and getattr(args, "resolution", None)) else None
-    with groups.group_transaction(root, meta_group["targetRef"], write=False) as live_group:
+    with groups.group_transaction(root, meta_group["targetRef"], stream=meta_group.get("stream"), write=False) as live_group:
         with transaction(root, args.coordinator, args.task, write=True) as r:
             if r:
                 require(r.get("version") == 2 and r.get("groupId") == group_id,
