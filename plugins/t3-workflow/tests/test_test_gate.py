@@ -1156,6 +1156,10 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         r_q_sub = self.tg("check", "--json", "--command", "cat <<'EOF'\n$(pytest)\nEOF")
         self.assertEqual(r_q_sub.returncode, 0)
         self.assertEqual(json.loads(r_q_sub.stdout)["tier"], "non-test")
+        # Arithmetic shift `<<` inside `(( 1 << 2 ))` MUST NOT be treated as a heredoc opener!
+        r_arith = self.tg("check", "--json", "--command", "(( 1 << 2 ))\npytest")
+        self.assertEqual(r_arith.returncode, 42)
+        self.assertEqual(json.loads(r_arith.stdout)["code"], "REPO_WIDE_FORBIDDEN_IN_STAGE")
 
         # 3. Test-runner dry/info/compile-only modes classify as non-test!
         info_cmds = [
@@ -1172,6 +1176,7 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
             "npx vitest --version",
             "vitest list",
             "npm test --version",
+            "npm test -- --listTests",
             "pnpm -r test --help",
             "go test -list .",
             "go test -c",
@@ -1187,6 +1192,10 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
             r_jv = self.tg("check", "--json", "--command", jvm_v)
             self.assertEqual(r_jv.returncode, 42, f"{jvm_v} must stay blocked")
             self.assertEqual(json.loads(r_jv.stdout)["code"], "REPO_WIDE_FORBIDDEN_IN_STAGE")
+        # npm consumes runner flags before `--`, so `npm test --listTests` STILL runs full suite!
+        r_npm_unfwd = self.tg("check", "--json", "--command", "npm test --listTests")
+        self.assertEqual(r_npm_unfwd.returncode, 42)
+        self.assertEqual(json.loads(r_npm_unfwd.stdout)["code"], "REPO_WIDE_FORBIDDEN_IN_STAGE")
 
         # 4. Read-only inspection of t3-workflow-state.json is allowed; real writes remain blocked!
         readonly_cmds = [
@@ -1194,6 +1203,8 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
             "ls -la .git/t3-workflow-state.json > /dev/null",
             "jq .testGate .git/t3-workflow-state.json",
             "python3 -c \"import json; print(json.load(open('.git/t3-workflow-state.json'))['stage'])\"",
+            "python3 - <<'PY'\nimport json\nprint(json.load(open('.git/t3-workflow-state.json'))['stage'])\nPY",
+            "cat > notes.md <<'EOF'\nPath('.git/t3-workflow-state.json').write_text('{}')\nEOF",
         ]
         for cmd in readonly_cmds:
             r = self.tg("check", "--json", "--command", cmd)
@@ -1208,6 +1219,8 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
             "tee .git/t3-workflow-state.json",
             "sed -i '' 's/a/b/' .git/t3-workflow-state.json",
             "python3 -c \"open('.git/t3-workflow-state.json', 'w').write('{}')\"",
+            "python3 - <<'PY'\nfrom pathlib import Path\nPath('.git/t3-workflow-state.json').write_text('{}')\nPY",
+            f"(cd {self.host_wt} && python3 - <<'PY'\nfrom pathlib import Path\nPath('.git/t3-workflow-state.json').write_text('{{}}')\nPY)",
             "dd if=/dev/zero of=.git/t3-workflow-state.json",
             "cp /tmp/fake .git/t3-workflow-state.json",
         ]
