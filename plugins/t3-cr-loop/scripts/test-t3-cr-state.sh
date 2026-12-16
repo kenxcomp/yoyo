@@ -3149,10 +3149,11 @@ JSON
   grep -q 'POST_REBASE_READY=1' "$PLUGIN_DIR/references/review-protocol.md" || exit 232
   if grep -q 'CONFIRMATION_NEW_P2_ONLY=1` escalation' "$PLUGIN_DIR/README.md"; then exit 233; fi
 )
-expect "section 15 cross-cycle hard cap (CR_LOOP_MAX_CYCLES), reset history preservation + --ack-split-or-redesign, and high-risk early 4r (RISK_PROMPT_ROUND=2)" "0" "$?"
+expect "section 16 cross-cycle hard cap (CR_LOOP_MAX_CYCLES), reset history preservation + --ack-split-or-redesign, and high-risk early 4r (RISK_PROMPT_ROUND=2)" "0" "$?"
 
-# Section 16: Unified cycle authority, post-rebase resume/idempotency, pending 4r recovery, legacy migration, and routine escalation
+# Section 17: Unified cycle authority, post-rebase resume/idempotency, pending 4r recovery, legacy migration, and routine escalation
 (
+  export T3_CR_LOOP_CONFIG="$TMP/u17-default.json"
   R16="$TMP/repo16"
   mkdir -p "$R16" && cd "$R16"
   git init -q -b main .
