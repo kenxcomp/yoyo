@@ -2492,7 +2492,8 @@ expect "section 14 review boundary injection, anti-over-engineering & DIFF_BLOAT
   git checkout -- app.txt
   bash "$ST" release-state set rel_pre_rebase_head="$PRE_HEAD" rel_target_base_sha="$OLD_BASE" rel_rebased_in_8_0=1 >/dev/null || exit 22
   if bash "$ST" mark-converged --post-rebase-fast-pass --base "$NEW_BASE" >/dev/null 2>&1; then exit 23; fi
-  # Refused fast-pass write must NOT satisfy verify-final-gate (cannot enter Step 8.1 without convergence receipt)
+  # Shared target-base mismatch must block Step 5b post-rebase-confirmation prepare AND Step 8.1 verify-final-gate until restored
+  if bash "$ST" prepare --purpose post-rebase-confirmation --mode full --base "$NEW_BASE" --slots s1 --owner "$OWNER" >/dev/null 2>&1; then exit 113; fi
   if bash "$ST" verify-final-gate --base "$NEW_BASE" --head "$POST_HEAD" >/dev/null 2>&1; then exit 98; fi
   bash "$ST" release-state set rel_pre_rebase_head="$PRE_HEAD" rel_target_base_sha="$NEW_BASE" rel_rebased_in_8_0=1 >/dev/null || exit 24
 

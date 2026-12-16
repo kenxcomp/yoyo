@@ -2047,6 +2047,12 @@ cmd_prepare() {
 
   base_sha=$(git rev-parse --verify --quiet "$base^{commit}") || die "prepare: --base '$base' does not resolve"
   head=$(git rev-parse HEAD) || die "prepare: cannot resolve HEAD"
+  if [ "$purpose" = "post-rebase-confirmation" ] && [ "$(sget rel_rebased_in_8_0)" = "1" ]; then
+    _p_rel_tb=$(sget rel_target_base_sha)
+    if [ -n "$_p_rel_tb" ] && [ "$base_sha" != "$_p_rel_tb" ]; then
+      die "prepare: post-rebase-confirmation --base ($base_sha) does not match Step 8.0 target ($_p_rel_tb) — resolve release-state before running confirmation"
+    fi
+  fi
   if [ "$mode" = "incremental" ]; then
     [ -n "$since" ] || die "prepare: incremental mode needs --since <sha>"
     since=$(git rev-parse --verify --quiet "$since^{commit}") || die "prepare: --since does not resolve"
