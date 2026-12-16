@@ -566,6 +566,7 @@ expect "non-ASCII targetRef default group close reports ACTIVE=0 GROUP_CLOSED=1"
 
 SP_UNI_ID=$(cd "$REPO_SP" && python3 -B "$HERE/t3-flow.py" group bootstrap --target "发布" --stream "v1.6.0" --lead "lead-sp-uni" --project "proj-sp" | python3 -c 'import json,sys; print(json.load(sys.stdin)["groupId"])')
 en_uni=$(cd "$REPO_SP" && bash "$AUTO_STATE" enable --group "$SP_UNI_ID" --target-ref "refs/heads/发布" --coordinator "group-$SP_UNI_ID" --target-branch "发布")
+SID_UNI=$(printf '%s\n' "$en_uni" | kv SESSION_ID)
 expect "non-ASCII targetRef streamed group enable succeeds without wide-char crash" "0:1:$SP_UNI_ID" \
   "$?:$(printf '%s\n' "$en_uni" | kv ACTIVE):$(printf '%s\n' "$en_uni" | kv GROUP_ID)"
 st_uni_open=$(cd "$REPO_SP" && bash "$AUTO_STATE" status --group "$SP_UNI_ID" --target-ref "refs/heads/发布")
@@ -573,6 +574,32 @@ expect "non-ASCII targetRef streamed group status returns ACTIVE=1 without misma
   "$?:$(printf '%s\n' "$st_uni_open" | kv ACTIVE):$(printf '%s\n' "$st_uni_open" | kv MISMATCH):$(printf '%s\n' "$st_uni_open" | kv GROUP_CLOSED)"
 sh_uni_open=$(cd "$REPO_SP" && bash "$AUTO_STATE" show --group "$SP_UNI_ID" --target-ref "refs/heads/发布" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("ACTIVE", 0))')
 expect "non-ASCII targetRef streamed group show returns ACTIVE=1" "1" "$sh_uni_open"
+
+# #23 & #24: --session discovery without --group in space-containing repo path + non-ASCII targetRef
+st_uni_sess_ref=$(cd "$REPO_SP" && bash "$AUTO_STATE" status --session "$SID_UNI" --target-ref "refs/heads/发布")
+expect "#23/#24: --session + non-ASCII --target-ref without --group in space path returns ACTIVE=1" "0:1::$SID_UNI" \
+  "$?:$(printf '%s\n' "$st_uni_sess_ref" | kv ACTIVE):$(printf '%s\n' "$st_uni_sess_ref" | kv MISMATCH):$(printf '%s\n' "$st_uni_sess_ref" | kv SESSION_ID)"
+st_uni_sess_err="$TMP/st_uni_sess.err"
+st_uni_sess_only=$(cd "$REPO_SP" && bash "$AUTO_STATE" status --session "$SID_UNI" 2>"$st_uni_sess_err")
+expect "#23/#24: --session alone on non-ASCII grouped session returns ACTIVE=1 with clean stderr" "0:1:$SID_UNI:0" \
+  "$?:$(printf '%s\n' "$st_uni_sess_only" | kv ACTIVE):$(printf '%s\n' "$st_uni_sess_only" | kv SESSION_ID):$(wc -c < "$st_uni_sess_err" | tr -d ' ')"
+sh_uni_sess_ref=$(cd "$REPO_SP" && bash "$AUTO_STATE" show --session "$SID_UNI" --target-ref "refs/heads/发布" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("ACTIVE", 0))')
+expect "#23/#24: show --session + non-ASCII --target-ref without --group returns ACTIVE=1" "1" "$sh_uni_sess_ref"
+st_uni_sess_wrong=$(cd "$REPO_SP" && bash "$AUTO_STATE" status --session "$SID_UNI" --target-ref "refs/heads/main")
+expect "#23/#24: --session with mismatched --target-ref fails closed as inactive target-mismatch" "0:0:0:1" \
+  "$?:$(printf '%s\n' "$st_uni_sess_wrong" | kv ACTIVE):$(printf '%s\n' "$st_uni_sess_wrong" | kv EXISTS):$(printf '%s\n' "$st_uni_sess_wrong" | kv STATE_FILE | grep -c 'target-mismatch\.json$')"
+
+# #24: ungrouped sessions/*.json auto-discovery inside repo path containing spaces
+en_sp_leg=$(cd "$REPO_SP" && bash "$AUTO_STATE" enable --coordinator "sp-legacy-coord" --target-branch "main")
+SID_SP_LEG=$(printf '%s\n' "$en_sp_leg" | kv SESSION_ID)
+st_sp_leg_auto=$(cd "$REPO_SP" && bash "$AUTO_STATE" status)
+expect "#24: ungrouped auto-discovery in space-containing repo path finds active session" "0:1:$SID_SP_LEG" \
+  "$?:$(printf '%s\n' "$st_sp_leg_auto" | kv ACTIVE):$(printf '%s\n' "$st_sp_leg_auto" | kv SESSION_ID)"
+st_sp_leg_sess=$(cd "$REPO_SP" && bash "$AUTO_STATE" status --session "$SID_SP_LEG")
+expect "#24: ungrouped --session lookup in space-containing repo path finds active session" "0:1:$SID_SP_LEG" \
+  "$?:$(printf '%s\n' "$st_sp_leg_sess" | kv ACTIVE):$(printf '%s\n' "$st_sp_leg_sess" | kv SESSION_ID)"
+(cd "$REPO_SP" && bash "$AUTO_STATE" disable --session "$SID_SP_LEG" >/dev/null)
+
 (cd "$REPO_SP" && python3 -B "$HERE/t3-flow.py" group close --group "$SP_UNI_ID" --lead "lead-sp-uni" >/dev/null)
 st_uni_cl=$(cd "$REPO_SP" && bash "$AUTO_STATE" status --group "$SP_UNI_ID" --target-ref "refs/heads/发布")
 expect "non-ASCII targetRef closed group reports ACTIVE=0 GROUP_CLOSED=1" "0:0:1" \
