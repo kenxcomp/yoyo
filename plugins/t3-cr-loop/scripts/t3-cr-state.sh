@@ -24,7 +24,8 @@
 #   downgrade-p1 P1_APPEAL_FP (--all | --classes C1,C2) [--base REF] [--autonomous-session SESSION_ID] [--ignore-project-config] --reason TEXT
 #   accept-risk RISK_FP (--all | --classes C1,C2) [--base REF] [--ignore-project-config] [--scope-boundary TEXT] [--autonomous-session SESSION_ID] --reason TEXT
 #   adjudicate-scope DISPUTE_FP --classes C1[,C2] --decision out-of-scope|downgrade-to-risk|must-fix (--user-confirmed | --autonomous-session SESSION_ID) --reason TEXT --evidence TEXT [--scope-boundary TEXT] [--base REF] [--ignore-project-config]
-#   mark-converged [--post-rebase] [--base REF] [--round ROUND_DIR] [--ignore-project-config]
+#   post-rebase-check --old-base REF --new-base REF --pre-head REF [--head REF] [--ignore-project-config]
+#   mark-converged [--post-rebase | --post-rebase-fast-pass] [--base REF] [--round ROUND_DIR] [--ignore-project-config]
 #   verify-final-gate --base REF [--head SHA] [--ignore-project-config]
 #   release-state get | set KEY=VAL... | clear
 #   diagnose [--base REF] [--ignore-project-config]
@@ -1803,7 +1804,9 @@ cmd_next() {
       return 0
     fi
     if [ -n "$bch" ] && [ -n "$prh" ] && [ "$prh" = "$head" ] && { [ -z "$base_sha" ] || [ "$prb" = "$base_sha" ]; }; then
-      printf 'PURPOSE=converged\nMODE=converged\nCONVERGENCE_RECORDED=1\nPOST_REBASE_CONFIRMED=1\nCLEAN_STREAK=%s\nCONVERGED_HEAD=%s\nCONVERGED_BASE_SHA=%s\nREASON=recorded post-rebase confirmation already holds for this HEAD/base/policy\n' \
+      printf 'PURPOSE=converged\nMODE=converged\nCONVERGENCE_RECORDED=1\nPOST_REBASE_CONFIRMED=1\n'
+      [ "$prr" = "fast-pass" ] && printf 'POST_REBASE_FAST_PASS=1\n'
+      printf 'CLEAN_STREAK=%s\nCONVERGED_HEAD=%s\nCONVERGED_BASE_SHA=%s\nREASON=recorded post-rebase confirmation already holds for this HEAD/base/policy\n' \
         "$cs" "$prh" "$prb"
       return 0
     fi
@@ -4483,12 +4486,412 @@ cmd_adjudicate_scope() {
   printf 'CLEAN_STREAK=%s\nNEXT_ACTION=%s\n' "$new_cs" "$next_act"
 }
 
+eval_post_rebase_fast_pass() {
+  _pr_old="$1"; _pr_new="$2"; _pr_pre="$3"; _pr_head="$4"
+  _pr_ack_fp="${5:-}"; _pr_pending_rv="${6:-}"
+
+  PRFP_OK=0
+  PRFP_REASON="eval-error"
+  PRFP_RULE_ONLY=0
+  PRFP_RULES_NEED_HUMAN=0
+  PRFP_BASE_COUNT=0
+  PRFP_DETAIL=""
+  PRFP_FILES=""
+
+  # Condition 1: monotonic base advancement (old != new, old ancestor of new, new ancestor of head, old ancestor of pre)
+  if [ "$_pr_old" = "$_pr_new" ]; then
+    PRFP_REASON="empty-base-diff"
+    PRFP_DETAIL="old-base and new-base resolve to the same commit ($_pr_old)"
+    return 0
+  fi
+  if ! git -C "$ROOT" merge-base --is-ancestor "$_pr_old" "$_pr_new" 2>/dev/null; then
+    PRFP_REASON="non-ancestor-base"
+    PRFP_DETAIL="old-base ($_pr_old) is not an ancestor of new-base ($_pr_new)"
+    return 0
+  fi
+  if ! git -C "$ROOT" merge-base --is-ancestor "$_pr_new" "$_pr_head" 2>/dev/null; then
+    PRFP_REASON="non-ancestor-base"
+    PRFP_DETAIL="new-base ($_pr_new) is not an ancestor of head ($_pr_head)"
+    return 0
+  fi
+  if ! git -C "$ROOT" merge-base --is-ancestor "$_pr_old" "$_pr_pre" 2>/dev/null; then
+    PRFP_REASON="non-ancestor-base"
+    PRFP_DETAIL="old-base ($_pr_old) is not an ancestor of pre-head ($_pr_pre)"
+    return 0
+  fi
+
+  # Condition 4 (pre-scan via review-rules.sh) + authoritative rule-file scan on old..new
+  _pr_scan_pre=$(mktemp "${TMPDIR:-/tmp}/t3-cr-prfp-pre.XXXXXX") || { PRFP_REASON="eval-error"; PRFP_DETAIL="mktemp failed"; return 0; }
+  _pr_scan_post=$(mktemp "${TMPDIR:-/tmp}/t3-cr-prfp-post.XXXXXX") || { rm -f "$_pr_scan_pre"; PRFP_REASON="eval-error"; PRFP_DETAIL="mktemp failed"; return 0; }
+  _pr_scan_base=$(mktemp "${TMPDIR:-/tmp}/t3-cr-prfp-base.XXXXXX") || { rm -f "$_pr_scan_pre" "$_pr_scan_post"; PRFP_REASON="eval-error"; PRFP_DETAIL="mktemp failed"; return 0; }
+
+  _pr_pre_rfp=""
+  _pr_post_rfp=""
+  if ! (cd "$ROOT" && bash "$RULES" scan "$_pr_old" "$_pr_pre" > "$_pr_scan_pre") \
+    || ! _pr_pre_rfp=$(cd "$ROOT" && bash "$RULES" fp "$_pr_old" "$_pr_pre" --from-scan "$_pr_scan_pre") \
+    || ! (cd "$ROOT" && bash "$RULES" scan "$_pr_new" "$_pr_head" > "$_pr_scan_post") \
+    || ! _pr_post_rfp=$(cd "$ROOT" && bash "$RULES" fp "$_pr_new" "$_pr_head" --from-scan "$_pr_scan_post") \
+    || ! (cd "$ROOT" && bash "$RULES" scan "$_pr_old" "$_pr_new" > "$_pr_scan_base"); then
+    rm -f "$_pr_scan_pre" "$_pr_scan_post" "$_pr_scan_base"
+    PRFP_REASON="rule-scan-failed"
+    PRFP_DETAIL="review-rules.sh scan failed"
+    return 0
+  fi
+
+  if [ "$_pr_pending_rv" = "needs-human" ]; then
+    PRFP_RULES_NEED_HUMAN=1
+  elif [ -n "$_pr_pre_rfp" ] && [ "$_pr_pre_rfp" != "$_pr_ack_fp" ]; then
+    PRFP_RULES_NEED_HUMAN=1
+  elif [ -n "$_pr_post_rfp" ] && [ "$_pr_post_rfp" != "$_pr_ack_fp" ]; then
+    PRFP_RULES_NEED_HUMAN=1
+  fi
+
+  # Conditions 2, 3, 5, 6: deterministic raw+binary diff inspection via Perl
+  _pr_out=$(perl -MDigest::SHA -e '
+    use strict;
+    use warnings;
+
+    my ($root, $old, $new, $pre, $head, $scan_base_file, $rules_need_human) = @ARGV;
+
+    sub esc_line {
+      my ($s) = @_;
+      $s =~ s/\\/\\\\/g;
+      $s =~ s/\n/\\n/g;
+      $s =~ s/\r/\\r/g;
+      $s =~ s/\t/\\t/g;
+      return $s;
+    }
+
+    sub is_rule_path {
+      my ($p) = @_;
+      my $base = $p;
+      $base =~ s{\A.*/}{}s;
+      my $lb = lc($base);
+      return ($lb eq "review.md" || $lb eq "agents.md" || $lb eq "agents.override.md" || $lb eq "claude.md") ? 1 : 0;
+    }
+
+    sub is_hard_blacklisted {
+      my ($p) = @_;
+      my $base = $p;
+      $base =~ s{\A.*/}{}s;
+      my $lb = lc($base);
+      return 1 if $lb eq ".t3-cr-loop.json" || $lb eq ".t3-test-policy.json"
+               || $lb eq ".gitattributes" || $lb eq ".gitignore" || $lb eq ".gitmodules";
+      my $lp = lc($p);
+      return 1 if $lp =~ m{(?:\A|/)\.github(?:/|\z)};
+      return 1 if $lp =~ m{(?:\A|/)scripts(?:/|\z)};
+      return 0;
+    }
+
+    sub is_whitelisted_doc {
+      my ($p) = @_;
+      return 0 if !defined($p) || $p eq "";
+      return 0 if $p =~ /[\x00-\x1f\x7f\\]/;
+      return 0 if $p =~ m{\A/};
+      return 0 if $p =~ m{(?:\A|/)\.\.(?:/|\z)};
+      if ($p =~ m{\A\.trellis/tasks/(.+)\z}) {
+        my $rem = $1;
+        return 0 if $rem =~ m{(?:\A|/)\.};
+        return ($rem =~ m{\.(?:md|txt|json|jsonl|png|jpe?g|gif|webp|svg)\z}i) ? 1 : 0;
+      }
+      if ($p =~ m{\Adocs/(.+)\z}) {
+        my $rem = $1;
+        return 0 if $rem =~ m{(?:\A|/)\.};
+        return ($rem =~ m{\.(?:md|mdx|txt|rst|adoc|png|jpe?g|gif|webp|svg|pdf|mmd)\z}i) ? 1 : 0;
+      }
+      return 1 if $p =~ m{\AREADME[^/]*\.md\z};
+      return 1 if $p =~ m{\ACHANGELOG(?:[._-][^/]+)?\.md\z};
+      return 0;
+    }
+
+    sub git_stream_sha256 {
+      my ($r, @args) = @_;
+      open(my $fh, "-|", "git", "-C", $r, @args) or die "cannot spawn git @args: $!\n";
+      binmode($fh, ":raw");
+      my $sha = Digest::SHA->new(256);
+      $sha->addfile($fh);
+      close($fh) or die "git @args failed (exit $?)\n";
+      return $sha->hexdigest;
+    }
+
+    sub git_name_only_z {
+      my ($r, $a, $b) = @_;
+      open(my $fh, "-|", "git", "-C", $r, "diff", "--name-only", "-z",
+           "--no-relative", "--no-renames", "--no-ext-diff", "--no-textconv",
+           "--ignore-submodules=none", $a, $b, "--")
+        or die "cannot spawn git diff --name-only: $!\n";
+      binmode($fh, ":raw");
+      local $/ = "\0";
+      my @paths;
+      while (defined(my $p = <$fh>)) {
+        chomp $p;
+        push @paths, $p if length($p);
+      }
+      close($fh) or die "git diff --name-only failed (exit $?)\n";
+      return @paths;
+    }
+
+    # 1. Enumerate old..new with -M rename detection and raw modes
+    open(my $rfh, "-|", "git", "-C", $root, "diff", "--raw", "-z", "-M",
+         "--no-relative", "--no-ext-diff", "--no-textconv",
+         "--ignore-submodules=none", "--no-abbrev", $old, $new, "--")
+      or die "cannot spawn git diff --raw: $!\n";
+    binmode($rfh, ":raw");
+    local $/ = "\0";
+
+    my (@file_lines, @rule_files, @blacklisted_files, @bad_mode_files, @nondoc_files);
+    my (%base_paths, %base_paths_lc, %seen_rule);
+    my ($entry_cnt, $doc_hits, $rule_hits, $blacklist_hits, $mode_hits, $nondoc_hits) = (0, 0, 0, 0, 0, 0);
+
+    while (defined(my $hdr = <$rfh>)) {
+      chomp $hdr;
+      next if $hdr eq "";
+      $hdr =~ /\A:([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40,64}) ([0-9a-f]{40,64}) ([A-Z][0-9]*)\z/
+        or die "unexpected git diff --raw header: $hdr\n";
+      my ($om, $nm, $oo, $no, $st) = ($1, $2, $3, $4, $5);
+      my $p1 = <$rfh>;
+      defined $p1 or die "truncated path in git diff --raw\n";
+      chomp $p1;
+      my @endpoints = ($p1);
+      my $disp;
+      if ($st =~ /\A[RC]/) {
+        my $p2 = <$rfh>;
+        defined $p2 or die "truncated rename dst in git diff --raw\n";
+        chomp $p2;
+        push @endpoints, $p2;
+        $disp = "$st " . esc_line($p1) . " -> " . esc_line($p2);
+      } else {
+        $disp = "$st " . esc_line($p1);
+      }
+      $entry_cnt++;
+      push @file_lines, $disp;
+
+      my $mode_ok = (($st =~ /\A(?:A|M|D|R[0-9]+)\z/)
+                     && ($om eq "000000" || $om eq "100644")
+                     && ($nm eq "000000" || $nm eq "100644")) ? 1 : 0;
+      if (!$mode_ok) {
+        $mode_hits++;
+        push @bad_mode_files, "$disp ($om->$nm)";
+      }
+
+      my $entry_all_doc = $mode_ok;
+      for my $ep (@endpoints) {
+        $base_paths{$ep} = 1;
+        $base_paths_lc{lc($ep)} = 1;
+        if (is_rule_path($ep)) {
+          $rule_hits++;
+          $entry_all_doc = 0;
+          my $e = esc_line($ep);
+          push @rule_files, $e unless $seen_rule{$e}++;
+        } elsif (is_hard_blacklisted($ep)) {
+          $blacklist_hits++;
+          $entry_all_doc = 0;
+          push @blacklisted_files, esc_line($ep);
+        } elsif (!is_whitelisted_doc($ep)) {
+          $nondoc_hits++;
+          $entry_all_doc = 0;
+          push @nondoc_files, esc_line($ep);
+        }
+      }
+      $doc_hits++ if $entry_all_doc;
+    }
+    close($rfh) or die "git diff --raw failed (exit $?)\n";
+
+    # 2. Cross-check against review-rules.sh scan output on old..new (single source of truth)
+    if (open(my $sfh, "<:raw", $scan_base_file)) {
+      local $/ = "\n";
+      while (my $line = <$sfh>) {
+        chomp $line;
+        next unless length($line);
+        my @cols = split(/\t/, $line, 8);
+        my $rp = defined($cols[7]) ? $cols[7] : $line;
+        if (!$seen_rule{$rp}++) {
+          $rule_hits++;
+          push @rule_files, $rp;
+        } elsif ($rule_hits == 0) {
+          $rule_hits++;
+        }
+      }
+      close($sfh);
+    } else {
+      die "cannot read review-rules scan file: $!\n";
+    }
+
+    # 3. Condition 5: Path disjointness between old..new and branch diff (old..pre and new..head)
+    my (@overlap_files, %seen_ov);
+    for my $bp (git_name_only_z($root, $old, $pre), git_name_only_z($root, $new, $head)) {
+      if (exists $base_paths{$bp} || exists $base_paths_lc{lc($bp)}) {
+        my $e = esc_line($bp);
+        push @overlap_files, $e unless $seen_ov{$e}++;
+      }
+    }
+
+    # 4. Condition 6: Branch net semantic zero drift (exact --raw tree diff + normalized --binary diff)
+    my $raw_pre  = git_stream_sha256($root, "diff", "--raw", "-z", "--no-relative", "--no-renames",
+                                     "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+                                     "--no-abbrev", $old, $pre, "--");
+    my $raw_post = git_stream_sha256($root, "diff", "--raw", "-z", "--no-relative", "--no-renames",
+                                     "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+                                     "--no-abbrev", $new, $head, "--");
+    my $bin_pre  = git_stream_sha256($root, "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+                                     "diff", "--binary", "--full-index", "--no-color", "--no-relative",
+                                     "--no-renames", "--no-ext-diff", "--no-textconv",
+                                     "--ignore-submodules=none", "--src-prefix=a/", "--dst-prefix=b/",
+                                     $old, $pre, "--");
+    my $bin_post = git_stream_sha256($root, "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+                                     "diff", "--binary", "--full-index", "--no-color", "--no-relative",
+                                     "--no-renames", "--no-ext-diff", "--no-textconv",
+                                     "--ignore-submodules=none", "--src-prefix=a/", "--dst-prefix=b/",
+                                     $new, $head, "--");
+    my $patch_equal = ($raw_pre eq $raw_post && $bin_pre eq $bin_post) ? 1 : 0;
+
+    # Optional informational hint: rule-only + non-rule doc rebase with clean disjoint patch
+    my $rule_only = ($rule_hits > 0 && $blacklist_hits == 0 && $mode_hits == 0 && $nondoc_hits == 0
+                     && @overlap_files == 0 && $patch_equal == 1) ? 1 : 0;
+
+    my ($fast_pass, $reason, $detail) = (0, "empty-base-diff", "");
+    my $sample = sub {
+      my ($arr) = @_;
+      my @s = @$arr > 5 ? (@{$arr}[0..4], "...(+" . (@$arr - 5) . " more)") : @$arr;
+      return join(", ", @s);
+    };
+
+    if ($entry_cnt == 0) {
+      $reason = "empty-base-diff";
+      $detail = "no file changes between old-base and new-base";
+    } elsif ($rule_hits > 0) {
+      $reason = "rule-file-changed";
+      $detail = "authoritative rule file changed in old..new: " . $sample->(\@rule_files);
+    } elsif ($blacklist_hits > 0) {
+      $reason = "blacklisted-path";
+      $detail = "hard-blacklisted path changed in old..new: " . $sample->(\@blacklisted_files);
+    } elsif ($mode_hits > 0) {
+      $reason = "non-regular-file-mode";
+      $detail = "non-regular or executable file mode in old..new: " . $sample->(\@bad_mode_files);
+    } elsif ($nondoc_hits > 0) {
+      $reason = "non-doc-path";
+      $detail = "non-whitelisted path changed in old..new: " . $sample->(\@nondoc_files);
+    } elsif ($rules_need_human eq "1") {
+      $reason = "branch-rules-need-human";
+      $detail = "branch has unconfirmed rule-file edits (RULES_NEED_HUMAN=1)";
+    } elsif (@overlap_files > 0) {
+      $reason = "path-overlap";
+      $detail = "changed paths overlap between base and branch: " . $sample->(\@overlap_files);
+    } elsif (!$patch_equal) {
+      $reason = "patch-drift";
+      $detail = "branch net binary diff changed after rebase";
+    } elsif ($doc_hits > 0) {
+      $fast_pass = 1;
+      $reason = "ok";
+      $detail = "";
+    }
+
+    print "FAST_PASS=$fast_pass\n";
+    print "REASON=$reason\n";
+    print "RULE_ONLY_REBASE=$rule_only\n";
+    print "BASE_FILES_COUNT=$entry_cnt\n";
+    print "DETAIL=$detail\n" if length($detail);
+    my $max_disp = 200;
+    my $shown = 0;
+    for my $fl (@file_lines) {
+      last if $shown >= $max_disp;
+      print "BASE_FILE| $fl\n";
+      $shown++;
+    }
+    if (@file_lines > $max_disp) {
+      print "BASE_FILE| ... (+" . (@file_lines - $max_disp) . " more)\n";
+    }
+  ' -- "$ROOT" "$_pr_old" "$_pr_new" "$_pr_pre" "$_pr_head" "$_pr_scan_base" "$PRFP_RULES_NEED_HUMAN" 2>/dev/null)
+  _pr_rc=$?
+  rm -f "$_pr_scan_pre" "$_pr_scan_post" "$_pr_scan_base"
+  if [ "$_pr_rc" -ne 0 ] || [ -z "$_pr_out" ]; then
+    PRFP_OK=0
+    PRFP_REASON="eval-error"
+    PRFP_DETAIL="post-rebase fast-pass evaluator failed"
+    return 0
+  fi
+
+  PRFP_OK=$(printf '%s\n' "$_pr_out" | sed -n 's/^FAST_PASS=//p' | head -n 1)
+  PRFP_REASON=$(printf '%s\n' "$_pr_out" | sed -n 's/^REASON=//p' | head -n 1)
+  PRFP_RULE_ONLY=$(printf '%s\n' "$_pr_out" | sed -n 's/^RULE_ONLY_REBASE=//p' | head -n 1)
+  PRFP_BASE_COUNT=$(printf '%s\n' "$_pr_out" | sed -n 's/^BASE_FILES_COUNT=//p' | head -n 1)
+  PRFP_DETAIL=$(printf '%s\n' "$_pr_out" | sed -n 's/^DETAIL=//p' | head -n 1)
+  PRFP_FILES=$(printf '%s\n' "$_pr_out" | sed -n 's/^BASE_FILE| //p')
+  [ "$PRFP_OK" = "1" ] || PRFP_OK=0
+  [ -n "$PRFP_REASON" ] || PRFP_REASON="eval-error"
+  [ "$PRFP_RULE_ONLY" = "1" ] || PRFP_RULE_ONLY=0
+  is_uint "$PRFP_BASE_COUNT" || PRFP_BASE_COUNT=0
+}
+
+cmd_post_rebase_check() {
+  old_arg=""; new_arg=""; pre_arg=""; head_arg="HEAD"; ign_arg=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --old-base) [ $# -ge 2 ] || die "post-rebase-check: --old-base requires a ref"; old_arg="$2"; shift 2 ;;
+      --new-base) [ $# -ge 2 ] || die "post-rebase-check: --new-base requires a ref"; new_arg="$2"; shift 2 ;;
+      --pre-head) [ $# -ge 2 ] || die "post-rebase-check: --pre-head requires a ref"; pre_arg="$2"; shift 2 ;;
+      --head) [ $# -ge 2 ] || die "post-rebase-check: --head requires a ref"; head_arg="$2"; shift 2 ;;
+      --ignore-project-config) ign_arg=1; shift ;;
+      --use-project-config) ign_arg=0; shift ;;
+      *) die "post-rebase-check: unknown arg $1" ;;
+    esac
+  done
+  [ -n "$old_arg" ] || die "post-rebase-check: --old-base <ref> is required"
+  [ -n "$new_arg" ] || die "post-rebase-check: --new-base <ref> is required"
+  [ -n "$pre_arg" ] || die "post-rebase-check: --pre-head <ref> is required"
+
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "not inside a git work tree"
+  ROOT=$(git rev-parse --show-toplevel) || die "cannot resolve repository root"
+  old_sha=$(git -C "$ROOT" rev-parse --verify --quiet "$old_arg^{commit}") || die "post-rebase-check: --old-base '$old_arg' does not resolve to a commit"
+  new_sha=$(git -C "$ROOT" rev-parse --verify --quiet "$new_arg^{commit}") || die "post-rebase-check: --new-base '$new_arg' does not resolve to a commit"
+  pre_sha=$(git -C "$ROOT" rev-parse --verify --quiet "$pre_arg^{commit}") || die "post-rebase-check: --pre-head '$pre_arg' does not resolve to a commit"
+  head_sha=$(git -C "$ROOT" rev-parse --verify --quiet "$head_arg^{commit}") || die "post-rebase-check: --head '$head_arg' does not resolve to a commit"
+
+  # Pure read-only lookup of branch rule-ack state (never creates STATE_DIR or locks)
+  ack_fp=""; pending_rv=""
+  BRANCH=$(git -C "$ROOT" branch --show-current 2>/dev/null || true)
+  if [ -n "$BRANCH" ]; then
+    common=$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=""
+    case "$common" in
+      /*) ;;
+      '') ;;
+      *) common=$(git -C "$ROOT" rev-parse --git-common-dir 2>/dev/null); case "$common" in /*) ;; '') ;; *) common="$ROOT/$common" ;; esac ;;
+    esac
+    if [ -n "$common" ] && [ -d "$common" ]; then
+      common=$(cd "$common" && pwd -P)
+      KEY=$(branch_state_key "$BRANCH")
+      STATE_DIR="$common/t3-cr-loop/$KEY"
+      STATE="$STATE_DIR/state"
+      if [ -e "$STATE_DIR/pending.tx" ] || [ -L "$STATE_DIR/pending.tx" ]; then
+        printf 'FAST_PASS=0\nREASON=pending-tx-recovery-needed\nRULE_ONLY_REBASE=0\nOLD_BASE=%s\nNEW_BASE=%s\nPRE_HEAD=%s\nHEAD=%s\nRULES_NEED_HUMAN=0\nBASE_FILES_COUNT=0\nDETAIL=pending transaction recovery needed (run next/init first)\n' \
+          "$old_sha" "$new_sha" "$pre_sha" "$head_sha"
+        exit 1
+      fi
+      if [ -f "$STATE" ] && [ ! -L "$STATE" ] && [ "$(sget branch)" = "$BRANCH" ]; then
+        ack_fp=$(sget rules_ack_fp)
+        pending_rv=$(sget rules_pending_verdict)
+      fi
+    fi
+  fi
+
+  eval_post_rebase_fast_pass "$old_sha" "$new_sha" "$pre_sha" "$head_sha" "$ack_fp" "$pending_rv"
+
+  printf 'FAST_PASS=%s\nREASON=%s\nRULE_ONLY_REBASE=%s\nOLD_BASE=%s\nNEW_BASE=%s\nPRE_HEAD=%s\nHEAD=%s\nRULES_NEED_HUMAN=%s\nBASE_FILES_COUNT=%s\n' \
+    "$PRFP_OK" "$PRFP_REASON" "$PRFP_RULE_ONLY" "$old_sha" "$new_sha" "$pre_sha" "$head_sha" "$PRFP_RULES_NEED_HUMAN" "$PRFP_BASE_COUNT"
+  [ -n "$PRFP_DETAIL" ] && printf 'DETAIL=%s\n' "$PRFP_DETAIL"
+  if [ -n "$PRFP_FILES" ]; then
+    printf '%s\n' "$PRFP_FILES" | sed 's/^/BASE_FILE| /'
+  fi
+  [ "$PRFP_OK" = "1" ] && return 0 || exit 1
+}
+
 cmd_mark_converged() {
   resolve_paths; ensure_state
-  post_rebase=0; base_arg=""; round_arg=""; ign_arg=""
+  post_rebase=0; post_rebase_fp=0; base_arg=""; round_arg=""; ign_arg=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --post-rebase) post_rebase=1; shift ;;
+      --post-rebase-fast-pass) post_rebase_fp=1; shift ;;
       --base) [ $# -ge 2 ] || die "mark-converged: --base requires a ref"; base_arg="$2"; shift 2 ;;
       --round) [ $# -ge 2 ] || die "mark-converged: --round requires a round dir"; round_arg="$2"; shift 2 ;;
       --ignore-project-config) ign_arg=1; shift ;;
@@ -4496,6 +4899,12 @@ cmd_mark_converged() {
       *) die "mark-converged: unknown arg $1" ;;
     esac
   done
+  if [ "$post_rebase" -eq 1 ] && [ "$post_rebase_fp" -eq 1 ]; then
+    die "mark-converged: cannot pass both --post-rebase and --post-rebase-fast-pass"
+  fi
+  if [ "$post_rebase_fp" -eq 1 ] && [ -n "$round_arg" ]; then
+    die "mark-converged --post-rebase-fast-pass: --round is not valid with fast-pass"
+  fi
   resolve_knobs "$ign_arg"
   head=$(git rev-parse HEAD) || die "mark-converged: cannot resolve HEAD"
   short_head=$(git rev-parse --short HEAD)
@@ -4505,7 +4914,45 @@ cmd_mark_converged() {
   fi
   lfr=$(snum latest_finished_round)
 
-  if [ "$post_rebase" -eq 1 ]; then
+  if [ "$post_rebase_fp" -eq 1 ]; then
+    [ -z "$ACTIVE_ROUND" ] || die "mark-converged --post-rebase-fast-pass: active round is open ($ACTIVE_ROUND) — finish or cancel it first"
+    _mc_all=$(git --no-optional-locks status --porcelain --untracked-files=all --ignore-submodules=none 2>/dev/null) || die "mark-converged --post-rebase-fast-pass: git status failed"
+    _mc_rest=$(printf '%s\n' "$_mc_all" | grep -vE '^\?\? \.cr-loop-handoff-round-[0-9]+\.md$' | grep -v '^$')
+    [ -z "$_mc_rest" ] || die "mark-converged --post-rebase-fast-pass: working tree is not clean"
+    read_convergence
+    [ -n "$bch" ] && [ -n "$conv_head" ] && [ -n "$conv_base" ] || die "mark-converged --post-rebase-fast-pass: no valid prior convergence record exists"
+    [ -n "$base_sha" ] || die "mark-converged --post-rebase-fast-pass: --base <ref> is required"
+    if [ "$(sget rel_rebased_in_8_0)" = "1" ]; then
+      rel_tb=$(sget rel_target_base_sha)
+      if [ -n "$rel_tb" ]; then
+        [ "$base_sha" = "$rel_tb" ] || die "mark-converged --post-rebase-fast-pass: base ($base_sha) does not match Step 8.0 target ($rel_tb)"
+      fi
+    fi
+    # Independently re-verify all 6 deterministic fast-pass invariants against recorded convergence state
+    eval_post_rebase_fast_pass "$conv_base" "$base_sha" "$conv_head" "$head" "$(sget rules_ack_fp)" "$(sget rules_pending_verdict)"
+    if [ "$PRFP_OK" != "1" ]; then
+      die "mark-converged --post-rebase-fast-pass: refused ($PRFP_REASON${PRFP_DETAIL:+ — $PRFP_DETAIL}); run 1 full post-rebase-confirmation round"
+    fi
+    tx_dir="$STATE_DIR/tx-conv.$$"
+    mkdir -p "$tx_dir" || die "cannot create $tx_dir"
+    pre_short=$(git rev-parse --short "$conv_head" 2>/dev/null || printf '%s' "$conv_head")
+    old_short=$(git rev-parse --short "$conv_base" 2>/dev/null || printf '%s' "$conv_base")
+    new_short=$(git rev-parse --short "$base_sha" 2>/dev/null || printf '%s' "$base_sha")
+    {
+      cat "$LEDGER"
+      printf '\n## Converged (post-rebase fast-pass; deterministic non-rule doc rebase, no full model round) at %s — %s (prior convergence: %s, old_base: %s, new_base: %s)\n' \
+        "$short_head" "$(now_utc)" "$pre_short" "$old_short" "$new_short"
+      printf -- '- oldBase..newBase files (%s):\n' "$PRFP_BASE_COUNT"
+      if [ -n "$PRFP_FILES" ]; then
+        printf '%s\n' "$PRFP_FILES" | sed 's/^/  - /'
+      fi
+    } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare converged ledger"; }
+    build_state_file "$tx_dir/state.full" \
+      "post_rebase_confirmed_head=$head" "post_rebase_confirmed_base_sha=$base_sha" "post_rebase_confirmed_skip_p3=$bcp" "post_rebase_confirmed_round=fast-pass" \
+      "dirty_since_step_back=0" "step_backs_done=0" "rounds_in_cycle=0" "reopen_breached=" \
+      "baseline_diff_lines=" "baseline_diff_base_sha=" \
+      "dispute_pending_fp=" "dispute_pending_classes="
+  elif [ "$post_rebase" -eq 1 ]; then
     read_convergence
     [ -n "$bch" ] || die "mark-converged --post-rebase: no valid prior convergence record exists"
     [ -n "$base_sha" ] || die "mark-converged --post-rebase: --base <ref> is required"
@@ -4573,8 +5020,11 @@ cmd_mark_converged() {
   fi
   commit_tx "$tx_dir" mark-converged
   rm -rf "$tx_dir"
-  if [ "$post_rebase" -eq 1 ]; then conv_base="$base_sha"; else conv_base="$lcb"; fi
+  if [ "$post_rebase" -eq 1 ] || [ "$post_rebase_fp" -eq 1 ]; then conv_base="$base_sha"; else conv_base="$lcb"; fi
   printf 'CONVERGED=%s\nBASE_SHA=%s\n' "$head" "$conv_base"
+  if [ "$post_rebase_fp" -eq 1 ]; then
+    printf 'POST_REBASE_FAST_PASS=1\nBASE_FILES_COUNT=%s\n' "$PRFP_BASE_COUNT"
+  fi
 }
 
 cmd_diagnose() {
@@ -4999,6 +5449,9 @@ cmd_verify_final_gate() {
 
   printf 'FINAL_GATE_OK=1\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nDIFF_CHECK=clean\nCONVERGENCE_RECORDED=1\nPOST_REBASE_CONFIRMED=%s\n' \
     "$head" "$base_sha" "$post_reb"
+  if [ "$post_reb" -eq 1 ] && [ "$prr" = "fast-pass" ]; then
+    printf 'POST_REBASE_FAST_PASS=1\n'
+  fi
 }
 
 cmd_paths() { resolve_paths; validate_branch_ownership; printf 'STATE_DIR=%s\nLEDGER=%s\nSTATE=%s\n' "$STATE_DIR" "$LEDGER" "$STATE"; }
@@ -5047,6 +5500,7 @@ case "$sub" in
   downgrade-p1)              cmd_downgrade_p1 "$@" ;;
   accept-risk)               cmd_accept_risk "$@" ;;
   adjudicate-scope)          cmd_adjudicate_scope "$@" ;;
+  post-rebase-check)         cmd_post_rebase_check "$@" ;;
   mark-converged)            cmd_mark_converged "$@" ;;
   verify-final-gate)         cmd_verify_final_gate "$@" ;;
   diagnose)                  cmd_diagnose "$@" ;;
@@ -5056,6 +5510,6 @@ case "$sub" in
   reset)                     cmd_reset "$@" ;;
   paths)                     cmd_paths "$@" ;;
   tree-clean)                cmd_tree_clean "$@" ;;
-  ''|-h|--help|help)         sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//' ;;
+  ''|-h|--help|help)         sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//' ;;
   *)                         die "unknown subcommand '$sub' (try --help)" ;;
 esac

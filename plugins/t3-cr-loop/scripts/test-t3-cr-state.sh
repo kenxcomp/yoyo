@@ -2408,5 +2408,313 @@ JSON
 )
 expect "section 14 review boundary injection, anti-over-engineering & DIFF_BLOAT_WARNING, adjudicate-scope, and standard tier" "0" "$?"
 
+# --- 15. Step 8.0 deterministic non-rule doc post-rebase fast-pass ---
+(
+  export T3_CR_LOOP_CONFIG="$TMP/u15-default.json"
+  R15="$TMP/repo15"
+  mkdir -p "$R15/docs" "$R15/src"
+  cd "$R15" || exit 1
+  git init -q -b main .
+  git config user.email test@example.com
+  git config user.name Tester
+  printf 'v0\n' > app.txt
+  printf '# REVIEW\n\n## rule-1\nKeep invariants.\n' > REVIEW.md
+  printf '# Existing doc\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\n' > docs/shared.md
+  printf '# Old doc\nhello\n' > docs/old-doc.md
+  printf '# Plain\nplain\n' > docs/plain.md
+  printf 'export const x = 1;\n' > src/old.ts
+  git add . && git commit -qm base
+
+  F15_CLEAN="$TMP/s15-clean.json"
+  printf '{"summary":"Clean.","verdict":"clean","findings":[],"step_back":[],"out_of_scope":[]}\n' > "$F15_CLEAN"
+  OWNER="owner-s15"
+
+  run_r15() {
+    _p="$1"; _m="$2"; _f="$3"; _tag="$4"
+    _po=$(bash "$ST" prepare --purpose "$_p" --mode "$_m" --base main --slots s1 --owner "$OWNER") || return 1
+    _rd=$(printf '%s\n' "$_po" | kv ROUND_DIR)
+    bash "$ST" claim-slot "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null || return 1
+    bash "$ST" record-dispatch "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t15-$_tag" --child-thread-id "ct15-$_tag" >/dev/null || return 1
+    bash "$ST" record-result "$_rd" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t15-$_tag" --input "$_f" >/dev/null || return 1
+    bash "$ST" finish "$_rd" --merged "$_f"
+  }
+
+  converge_branch15() {
+    _tag="$1"
+    bash "$ST" init >/dev/null || return 1
+    run_r15 initial-full full "$F15_CLEAN" "${_tag}-1" >/dev/null || return 1
+    run_r15 confirmation-full full "$F15_CLEAN" "${_tag}-2" >/dev/null || return 1
+    bash "$ST" mark-converged --base main >/dev/null || return 1
+  }
+
+  # 15a. Pure .trellis/tasks/ + docs/ + README_CN.md + CHANGELOG.md + doc-to-doc rename -> FAST_PASS=1, mark-converged --post-rebase-fast-pass & verify-final-gate pass!
+  OLD_BASE=$(git rev-parse main)
+  git checkout -q -b feat/s15-happy main
+  printf 'feat_line_1\n' >> app.txt
+  git commit -qam "feat: app change"
+  PRE_HEAD=$(git rev-parse HEAD)
+  converge_branch15 happy || exit 10
+
+  git checkout -q main
+  mkdir -p .trellis/tasks/archive/2026-12/01-task docs/images
+  printf '# PRD\n' > .trellis/tasks/archive/2026-12/01-task/prd.md
+  printf '{"id":"01"}\n' > .trellis/tasks/archive/2026-12/01-task/task.json
+  printf '{"file":"a"}\n' > .trellis/tasks/archive/2026-12/01-task/implement.jsonl
+  printf '# Guide\n' > "docs/my spaced guide.md"
+  printf '<svg/>\n' > docs/images/flow.svg
+  printf '# README CN\n' > README_CN.md
+  printf '# CHANGELOG\n' > CHANGELOG.md
+  git mv docs/old-doc.md docs/new-doc.md
+  git add . && git commit -qm "docs: archive task and update docs"
+  NEW_BASE=$(git rev-parse main)
+
+  git checkout -q feat/s15-happy
+  git rebase -q main || exit 11
+  POST_HEAD=$(git rev-parse HEAD)
+
+  # Must succeed even from a subdirectory with diff.relative=true
+  git config diff.relative true
+  prc_ok=$( (cd src && bash "$ST" post-rebase-check --old-base "$OLD_BASE" --new-base "$NEW_BASE" --pre-head "$PRE_HEAD" --head "$POST_HEAD") ); rc_ok=$?
+  git config --unset diff.relative
+  [ "$rc_ok" -eq 0 ] || exit 12
+  [ "$(printf '%s\n' "$prc_ok" | kv FAST_PASS)" = "1" ] || exit 13
+  [ "$(printf '%s\n' "$prc_ok" | kv REASON)" = "ok" ] || exit 14
+  [ "$(printf '%s\n' "$prc_ok" | kv RULE_ONLY_REBASE)" = "0" ] || exit 15
+  [ "$(printf '%s\n' "$prc_ok" | kv RULES_NEED_HUMAN)" = "0" ] || exit 16
+  [ "$(printf '%s\n' "$prc_ok" | kv BASE_FILES_COUNT)" = "8" ] || exit 17
+  printf '%s\n' "$prc_ok" | grep -q 'BASE_FILE| .*docs/old-doc.md -> docs/new-doc.md' || exit 18
+
+  # Flag conflict / dirty tree / target-base mismatch guards on mark-converged --post-rebase-fast-pass
+  if bash "$ST" mark-converged --post-rebase --post-rebase-fast-pass --base "$NEW_BASE" >/dev/null 2>&1; then exit 19; fi
+  if bash "$ST" mark-converged --post-rebase-fast-pass --base "$NEW_BASE" --round r1 >/dev/null 2>&1; then exit 20; fi
+  printf 'dirty\n' >> app.txt
+  if bash "$ST" mark-converged --post-rebase-fast-pass --base "$NEW_BASE" >/dev/null 2>&1; then exit 21; fi
+  git checkout -- app.txt
+  bash "$ST" release-state set rel_pre_rebase_head="$PRE_HEAD" rel_target_base_sha="$OLD_BASE" rel_rebased_in_8_0=1 >/dev/null || exit 22
+  if bash "$ST" mark-converged --post-rebase-fast-pass --base "$NEW_BASE" >/dev/null 2>&1; then exit 23; fi
+  bash "$ST" release-state set rel_pre_rebase_head="$PRE_HEAD" rel_target_base_sha="$NEW_BASE" rel_rebased_in_8_0=1 >/dev/null || exit 24
+
+  # Execute mark-converged --post-rebase-fast-pass and verify ledger audit + next + verify-final-gate
+  mc_fp=$(bash "$ST" mark-converged --post-rebase-fast-pass --base "$NEW_BASE") || exit 25
+  [ "$(printf '%s\n' "$mc_fp" | kv CONVERGED)" = "$POST_HEAD" ] || exit 26
+  [ "$(printf '%s\n' "$mc_fp" | kv BASE_SHA)" = "$NEW_BASE" ] || exit 27
+  [ "$(printf '%s\n' "$mc_fp" | kv POST_REBASE_FAST_PASS)" = "1" ] || exit 28
+  led15=$(bash "$ST" paths | kv LEDGER)
+  grep -q 'post-rebase fast-pass' "$led15" || exit 29
+  grep -q 'no full model round' "$led15" || exit 30
+  grep -q 'docs/my spaced guide.md' "$led15" || exit 31
+  grep -q '.trellis/tasks/archive/2026-12/01-task/prd.md' "$led15" || exit 32
+  if grep -q '1-round full confirmation' "$led15"; then exit 33; fi
+
+  nx15=$(bash "$ST" next --base "$NEW_BASE") || exit 34
+  [ "$(printf '%s\n' "$nx15" | kv PURPOSE)" = "converged" ] || exit 35
+  [ "$(printf '%s\n' "$nx15" | kv POST_REBASE_CONFIRMED)" = "1" ] || exit 36
+  [ "$(printf '%s\n' "$nx15" | kv POST_REBASE_FAST_PASS)" = "1" ] || exit 37
+
+  vfg15=$(bash "$ST" verify-final-gate --base "$NEW_BASE" --head "$POST_HEAD") || exit 38
+  [ "$(printf '%s\n' "$vfg15" | kv FINAL_GATE_OK)" = "1" ] || exit 39
+  [ "$(printf '%s\n' "$vfg15" | kv POST_REBASE_CONFIRMED)" = "1" ] || exit 40
+  [ "$(printf '%s\n' "$vfg15" | kv POST_REBASE_FAST_PASS)" = "1" ] || exit 41
+
+  # Policy change (SKIP_P3=0) must invalidate fast-pass convergence
+  if CR_LOOP_SKIP_P3=0 bash "$ST" verify-final-gate --base "$NEW_BASE" --head "$POST_HEAD" >/dev/null 2>&1; then exit 42; fi
+
+  # Second consecutive pure-doc rebase chains cleanly from post_rebase_confirmed_*!
+  git checkout -q main
+  printf 'more docs\n' >> docs/new-doc.md && git commit -qam "docs: second doc commit"
+  NEW_BASE2=$(git rev-parse main)
+  git checkout -q feat/s15-happy
+  git rebase -q main || exit 43
+  POST_HEAD2=$(git rev-parse HEAD)
+  bash "$ST" release-state set rel_target_base_sha="$NEW_BASE2" rel_rebased_in_8_0=1 >/dev/null || exit 44
+  bash "$ST" mark-converged --post-rebase-fast-pass --base "$NEW_BASE2" >/dev/null || exit 45
+  bash "$ST" verify-final-gate --base "$NEW_BASE2" --head "$POST_HEAD2" >/dev/null || exit 46
+
+  # Advancing HEAD with a code fix after fast-pass invalidates convergence and refuses fast-pass
+  printf 'fix_after_fp\n' >> app.txt && git commit -qam "fix: step8 fix"
+  if bash "$ST" verify-final-gate --base "$NEW_BASE2" >/dev/null 2>&1; then exit 47; fi
+  if bash "$ST" mark-converged --post-rebase-fast-pass --base "$NEW_BASE2" >/dev/null 2>&1; then exit 48; fi
+
+  # Converge one shared branch for the fail-closed rejection matrix (each rejected
+  # mark-converged --post-rebase-fast-pass must refuse cleanly without mutating state)
+  git checkout -q -b feat/s15-reject-matrix main || exit 49
+  REJ_OLD=$(git rev-parse main)
+  printf 'branch_reject_matrix\n' >> app.txt && git commit -qam "feat: reject matrix" || exit 49
+  REJ_PRE=$(git rev-parse HEAD)
+  converge_branch15 rej-matrix || exit 49
+
+  assert_reject_case() {
+    _cname="$1"; _exp_reason="$2"; _exp_rule_only="$3"; _setup_main_cmd="$4"; _post_rebase_cmd="${5:-}"
+    git checkout -q -b "base/s15-$_cname" "$REJ_OLD" || return 1
+    eval "$_setup_main_cmd" || return 1
+    _new=$(git rev-parse HEAD)
+    git checkout -q feat/s15-reject-matrix || return 1
+    git reset -q --hard "$REJ_PRE" || return 1
+    git rebase -q "$_new" || return 1
+    if [ -n "$_post_rebase_cmd" ]; then
+      eval "$_post_rebase_cmd" || return 1
+    fi
+    _hd=$(git rev-parse HEAD)
+    _out=$(bash "$ST" post-rebase-check --old-base "$REJ_OLD" --new-base "$_new" --pre-head "$REJ_PRE" --head "$_hd"); _rc=$?
+    [ "$_rc" -eq 1 ] || { printf 'case %s: expected rc=1 got %s\n' "$_cname" "$_rc" >&2; return 1; }
+    [ "$(printf '%s\n' "$_out" | kv FAST_PASS)" = "0" ] || { printf 'case %s: expected FAST_PASS=0\n' "$_cname" >&2; return 1; }
+    [ "$(printf '%s\n' "$_out" | kv REASON)" = "$_exp_reason" ] || { printf 'case %s: expected REASON=%s got %s\n' "$_cname" "$_exp_reason" "$(printf '%s\n' "$_out" | kv REASON)" >&2; return 1; }
+    [ "$(printf '%s\n' "$_out" | kv RULE_ONLY_REBASE)" = "$_exp_rule_only" ] || { printf 'case %s: expected RULE_ONLY_REBASE=%s got %s\n' "$_cname" "$_exp_rule_only" "$(printf '%s\n' "$_out" | kv RULE_ONLY_REBASE)" >&2; return 1; }
+    # mark-converged --post-rebase-fast-pass MUST also refuse independently and preserve prior convergence!
+    if bash "$ST" mark-converged --post-rebase-fast-pass --base "$_new" >/dev/null 2>&1; then
+      printf 'case %s: mark-converged --post-rebase-fast-pass unexpectedly succeeded\n' "$_cname" >&2
+      return 1
+    fi
+    _rs_chk=$(CR_LOOP_SKIP_P3=1 bash "$ST" release-state get) || return 1
+    [ "$(printf '%s\n' "$_rs_chk" | kv CONVERGED_HEAD)" = "$REJ_PRE" ] || { printf 'case %s: state mutated on reject\n' "$_cname" >&2; return 1; }
+    return 0
+  }
+
+  # 15b. Authoritative rule files MUST ALWAYS fail closed (root, docs/, .trellis/tasks/, case-variant, renames)
+  assert_reject_case "rule-root" "rule-file-changed" "1" \
+    'printf "new rule\n" >> REVIEW.md && git commit -qam "rules: update root REVIEW.md"' || exit 49
+  assert_reject_case "rule-in-docs" "rule-file-changed" "1" \
+    'printf "# Sub Review\n" > docs/REVIEW.md && git add docs/REVIEW.md && git commit -qm "rules: docs/REVIEW.md"' || exit 50
+  assert_reject_case "rule-agents-trellis" "rule-file-changed" "1" \
+    'mkdir -p .trellis/tasks/02-t && printf "# Agents\n" > .trellis/tasks/02-t/AGENTS.md && git add . && git commit -qm "rules: AGENTS.md in trellis"' || exit 51
+  assert_reject_case "rule-claude-sub" "rule-file-changed" "1" \
+    'mkdir -p sub && printf "# Claude\n" > sub/CLAUDE.md && git add . && git commit -qm "rules: sub/CLAUDE.md"' || exit 52
+  assert_reject_case "rule-override" "rule-file-changed" "1" \
+    'printf "# Override\n" > docs/AGENTS.override.md && git add . && git commit -qm "rules: AGENTS.override.md"' || exit 53
+  assert_reject_case "rule-mixedcase" "rule-file-changed" "1" \
+    'printf "# Case\n" > docs/Review.md && git add . && git commit -qm "rules: docs/Review.md"' || exit 54
+  assert_reject_case "rule-rename-to" "rule-file-changed" "1" \
+    'git mv docs/plain.md docs/REVIEW.md && git commit -qm "rules: rename doc to REVIEW.md"' || exit 55
+  assert_reject_case "rule-rename-from" "rule-file-changed" "1" \
+    'git mv REVIEW.md docs/archived-review.md && git commit -qm "rules: rename REVIEW.md to docs"' || exit 56
+
+  # 15c. Policy / CI / scripts / source / non-doc extension / symlink / executable MUST fail closed
+  assert_reject_case "cr-config" "blacklisted-path" "0" \
+    'printf "{\"knobs\":{\"skipP3\":0}}\n" > .t3-cr-loop.json && git add . && git commit -qm "cfg: cr-loop"' || exit 57
+  assert_reject_case "test-policy" "blacklisted-path" "0" \
+    'printf "{}\n" > .t3-test-policy.json && git add . && git commit -qm "cfg: test-policy"' || exit 58
+  assert_reject_case "github-wf" "blacklisted-path" "0" \
+    'mkdir -p .github/workflows && printf "name: ci\n" > .github/workflows/ci.yml && git add . && git commit -qm "ci: workflow"' || exit 59
+  assert_reject_case "scripts-dir" "blacklisted-path" "0" \
+    'mkdir -p scripts && printf "echo hi\n" > scripts/run.sh && git add . && git commit -qm "scripts: add"' || exit 60
+  assert_reject_case "docs-scripts" "blacklisted-path" "0" \
+    'mkdir -p docs/scripts && printf "# hi\n" > docs/scripts/gen.md && git add . && git commit -qm "docs/scripts"' || exit 61
+  assert_reject_case "src-file" "non-doc-path" "0" \
+    'printf "export const y = 2;\n" > src/other.ts && git add . && git commit -qm "feat: src file"' || exit 62
+  assert_reject_case "trellis-spec" "non-doc-path" "0" \
+    'mkdir -p .trellis/spec && printf "# Spec\n" > .trellis/spec/backend.md && git add . && git commit -qm "spec: trellis spec"' || exit 63
+  assert_reject_case "docs-script-ext" "non-doc-path" "0" \
+    'printf "#!/bin/sh\necho hi\n" > docs/helper.sh && git add . && git commit -qm "docs: shell script"' || exit 64
+  assert_reject_case "docs-symlink" "non-regular-file-mode" "0" \
+    'ln -s ../REVIEW.md docs/link.md && git add docs/link.md && git commit -qm "docs: symlink"' || exit 65
+  assert_reject_case "docs-exec" "non-regular-file-mode" "0" \
+    'printf "# exec\n" > docs/exec.md && chmod +x docs/exec.md && git add docs/exec.md && git commit -qm "docs: exec mode"' || exit 66
+
+  # 15d. Renames involving non-whitelisted paths MUST fail closed
+  assert_reject_case "rename-out" "non-doc-path" "0" \
+    'git mv docs/plain.md src/plain.md && git commit -qm "rename: docs to src"' || exit 67
+  assert_reject_case "rename-in" "non-doc-path" "0" \
+    'git mv src/old.ts docs/old.md && git commit -qm "rename: src to docs"' || exit 68
+
+  # 15e. Path overlap (direct + rename endpoint) & 1-byte patch drift (content AND whitespace-only!)
+  git checkout -q -b feat/s15-overlap main
+  OV_OLD=$(git rev-parse main)
+  printf 'branch_tail\n' >> docs/shared.md && git commit -qam "docs: branch tail"
+  OV_PRE=$(git rev-parse HEAD)
+  converge_branch15 overlap || exit 69
+  git checkout -q -b base/s15-overlap main
+  perl -i -pe 's/^# Existing doc$/# Updated doc title/' docs/shared.md
+  git commit -qam "docs: base header"
+  OV_NEW=$(git rev-parse HEAD)
+  git checkout -q feat/s15-overlap
+  git rebase -q "$OV_NEW" || exit 70
+  OV_HD=$(git rev-parse HEAD)
+  ov_out=$(bash "$ST" post-rebase-check --old-base "$OV_OLD" --new-base "$OV_NEW" --pre-head "$OV_PRE" --head "$OV_HD"); ov_rc=$?
+  [ "$ov_rc" -eq 1 ] && [ "$(printf '%s\n' "$ov_out" | kv REASON)" = "path-overlap" ] || exit 71
+  if bash "$ST" mark-converged --post-rebase-fast-pass --base "$OV_NEW" >/dev/null 2>&1; then exit 72; fi
+
+  # Rename-endpoint overlap: base renames docs/plain.md -> docs/renamed-plain.md while branch edited docs/plain.md (checked directly via post-rebase-check!)
+  git checkout -q -b feat/s15-ren-ov main
+  ROV_OLD=$(git rev-parse main)
+  printf 'branch edit\n' >> docs/plain.md && git commit -qam "docs: edit plain"
+  ROV_PRE=$(git rev-parse HEAD)
+  git checkout -q -b base/s15-ren-ov main
+  git mv docs/plain.md docs/renamed-plain.md && git commit -qm "docs: rename plain"
+  ROV_NEW=$(git rev-parse HEAD)
+  git checkout -q feat/s15-ren-ov
+  git rebase -q "$ROV_NEW" || exit 84
+  ROV_HD=$(git rev-parse HEAD)
+  rov_out=$(bash "$ST" post-rebase-check --old-base "$ROV_OLD" --new-base "$ROV_NEW" --pre-head "$ROV_PRE" --head "$ROV_HD"); rov_rc=$?
+  [ "$rov_rc" -eq 1 ] && [ "$(printf '%s\n' "$rov_out" | kv REASON)" = "path-overlap" ] || exit 85
+
+  # 1-byte content drift & 1-byte whitespace-only drift after clean doc rebase
+  assert_reject_case "drift-byte" "patch-drift" "0" \
+    'printf "# Doc\n" > docs/drift1.md && git add . && git commit -qm "docs: drift1"' \
+    'printf "X" >> app.txt && git commit -qa --amend --no-edit' || exit 73
+  assert_reject_case "drift-ws" "patch-drift" "0" \
+    'printf "# Doc\n" > docs/drift2.md && git add . && git commit -qm "docs: drift2"' \
+    'perl -i -pe "s/branch_reject_matrix/branch_reject_matrix /" app.txt && git commit -qa --amend --no-edit' || exit 74
+
+  # 15f. Non-ancestor / target rewind / same base / branch unconfirmed rules / pure read-only on uninit branch
+  git checkout -q -b feat/s15-rewind main
+  RW_OLD=$(git rev-parse main)
+  printf 'rw\n' >> app.txt && git commit -qam "feat: rw"
+  RW_PRE=$(git rev-parse HEAD)
+  converge_branch15 rewind || exit 75
+  RW_PARENT=$(git rev-parse "${RW_OLD}~1")
+  rw_out=$(bash "$ST" post-rebase-check --old-base "$RW_OLD" --new-base "$RW_PARENT" --pre-head "$RW_PRE" --head "$RW_PRE"); rw_rc=$?
+  [ "$rw_rc" -eq 1 ] && [ "$(printf '%s\n' "$rw_out" | kv REASON)" = "non-ancestor-base" ] || exit 76
+  if bash "$ST" mark-converged --post-rebase-fast-pass --base "$RW_PARENT" >/dev/null 2>&1; then exit 77; fi
+
+  same_out=$(bash "$ST" post-rebase-check --old-base "$RW_OLD" --new-base "$RW_OLD" --pre-head "$RW_PRE" --head "$RW_PRE"); same_rc=$?
+  [ "$same_rc" -eq 1 ] && [ "$(printf '%s\n' "$same_out" | kv REASON)" = "empty-base-diff" ] || exit 78
+
+  # Branch with unconfirmed rule edit (RULES_NEED_HUMAN=1) -> rejected
+  git checkout -q -b feat/s15-unacked-rules main
+  UR_OLD=$(git rev-parse main)
+  printf '# Rewritten review rules\n' > REVIEW.md
+  git commit -qam "rules: rewrite REVIEW.md on branch"
+  UR_PRE=$(git rev-parse HEAD)
+  git checkout -q -b base/s15-unacked-rules main
+  printf '# Doc\n' > docs/unacked.md && git add . && git commit -qm "docs: unacked"
+  UR_NEW=$(git rev-parse HEAD)
+  git checkout -q feat/s15-unacked-rules
+  git rebase -q "$UR_NEW" || exit 79
+  UR_HD=$(git rev-parse HEAD)
+  sdir_ur="$(git rev-parse --git-common-dir)/t3-cr-loop/feat__s15-unacked-rules"
+  ur_out=$(bash "$ST" post-rebase-check --old-base "$UR_OLD" --new-base "$UR_NEW" --pre-head "$UR_PRE" --head "$UR_HD"); ur_rc=$?
+  [ "$ur_rc" -eq 1 ] || exit 80
+  [ "$(printf '%s\n' "$ur_out" | kv REASON)" = "branch-rules-need-human" ] || exit 81
+  [ "$(printf '%s\n' "$ur_out" | kv RULES_NEED_HUMAN)" = "1" ] || exit 82
+  # Pure read-only: post-rebase-check on uninitialized branch creates ZERO state/lock files!
+  [ ! -e "$sdir_ur" ] && [ ! -e "$sdir_ur.lock" ] || exit 83
+
+  # Once the branch rule edit is explicitly acked via ack-rules and converged, a pure-doc rebase passes!
+  git checkout -q -b feat/s15-acked-rules main
+  AR_OLD=$(git rev-parse main)
+  printf '# Rewritten review rules\n' > REVIEW.md
+  git commit -qam "rules: rewrite REVIEW.md on branch"
+  AR_PRE=$(git rev-parse HEAD)
+  bash "$ST" init >/dev/null || exit 86
+  ar_r1=$(run_r15 initial-full full "$F15_CLEAN" ack1) || exit 87
+  ar_fp=$(printf '%s\n' "$ar_r1" | kv RULES_FP)
+  [ -n "$ar_fp" ] || exit 88
+  bash "$ST" ack-rules "$ar_fp" --base main "approved rewrite" >/dev/null || exit 89
+  run_r15 confirmation-full full "$F15_CLEAN" ack2 >/dev/null || exit 90
+  bash "$ST" mark-converged --base main >/dev/null || exit 91
+  git checkout -q -b base/s15-acked-rules main
+  printf '# Doc\n' > docs/acked-ok.md && git add . && git commit -qm "docs: acked ok"
+  AR_NEW=$(git rev-parse HEAD)
+  git checkout -q feat/s15-acked-rules
+  git rebase -q "$AR_NEW" || exit 92
+  AR_HD=$(git rev-parse HEAD)
+  ar_out=$(bash "$ST" post-rebase-check --old-base "$AR_OLD" --new-base "$AR_NEW" --pre-head "$AR_PRE" --head "$AR_HD") || exit 93
+  [ "$(printf '%s\n' "$ar_out" | kv FAST_PASS)" = "1" ] || exit 94
+  [ "$(printf '%s\n' "$ar_out" | kv RULES_NEED_HUMAN)" = "0" ] || exit 95
+  bash "$ST" mark-converged --post-rebase-fast-pass --base "$AR_NEW" >/dev/null || exit 96
+  bash "$ST" verify-final-gate --base "$AR_NEW" --head "$AR_HD" >/dev/null || exit 97
+)
+expect "section 15 Step 8.0 deterministic non-rule doc post-rebase fast-pass and fail-closed rule/blacklist/overlap/drift guards" "0" "$?"
+
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
