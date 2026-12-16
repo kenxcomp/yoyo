@@ -89,6 +89,8 @@ Use this gate at **any** dirty round (Round 1+, single-reviewer or council, `P0`
    - `converged` (`full` / `step-back` with zero blocking findings left): run `mark-converged` (or `mark-converged --post-rebase` inside PR 8.0) → Step 8.
    - `confirmation-full` (`incremental` with zero blocking findings left): return to Step 3 for 1 `confirmation-full` round (carrying the updated ledger + `scope-whitelist.md`).
    - `needs-human`: proceed to **4h** (`ack-rules`).
+   - `accept-risk-4r` (`RISK_PROMPT_MANDATORY=1` for remaining P2-only findings, incl. `post-rebase-confirmation` at branch cycle cap where `STOP_REQUIRED=1` + `STOP_REASON=max-cycles-reached` are also emitted): immediately enter **4r** on untouched `HEAD` (at branch cycle cap, only `(A) accept-risk --all` closes via `--post-rebase`; otherwise route to **4c**).
+   - `stop` (`STOP_REQUIRED=1`): enter **4c** on untouched `HEAD`.
    - `fix-remaining` / `fix-must-fix`: fix remaining blocking classes in Step 5 (or enter **4r** if `RISK_ACCEPTABLE=1` is emitted for remaining P2s).
 
 ---
@@ -96,7 +98,7 @@ Use this gate at **any** dirty round (Round 1+, single-reviewer or council, `P0`
 ## Step 4r — Low-ROI Edge-Case Known-Risk Gate & Late-Round P1 Appeal (`RISK_ACCEPTABLE=1` or `P1_APPEAL_ELIGIBLE=1`)
 
 - **Hard guard**: NEVER enter `accept-risk` when `P0 > 0` or `P1 > 0` (`accept-risk` enforces fail-closed). For out-of-scope or disproportionate `P0`/`P1` findings at any round, use Step **4d** (`adjudicate-scope --user-confirmed`) instead of silent dropping or over-engineering.
-- **Mandatory trigger (anti-Zeno rule)**: whenever `RISK_PROMPT_MANDATORY=1` (i.e. `CONFIRMATION_NEW_P2_ONLY=1` OR `rounds_in_cycle >= RISK_PROMPT_ROUND`, where `RISK_PROMPT_ROUND=4` for `high-risk`, `2` for `standard`, and `2` for `ui-light`), MUST immediately pause and present 4r instead of silently fixing. Earlier rounds may enter 4r for verified low-ROI edge cases.
+- **Mandatory trigger (anti-Zeno rule)**: whenever `RISK_PROMPT_MANDATORY=1` (i.e. `confirmation-full` / `post-rebase-confirmation` finishes dirty with `P0=0 && P1=0 && P2>0` — whether brand-new or reopened old P2 — OR `rounds_in_cycle >= RISK_PROMPT_ROUND`, where `RISK_PROMPT_ROUND=2` across all tiers: `high-risk`, `standard`, and `ui-light`), MUST immediately pause and present 4r instead of silently fixing. Earlier rounds (e.g. Round 1) may still enter 4r for verified low-ROI edge cases; accepting risk on an `incremental` round still requires 1 `confirmation-full` round (never skipped).
 - **Late-Round P1 Downgrade Appeal (`P1_APPEAL_ELIGIBLE=1`, strictly `P0=0 && rounds_in_cycle >= 3`, NEVER agent self-approval)**:
   - Only when remaining `P1` finding(s) fail the strict P1 dual bar (e.g. non-breaking display/copy imprecision, platform/OS API limits, or fail-closed zero-wrong-write narrow races), present direct code evidence, realistic trigger probability, and Chinese business impact, and ask the user explicitly whether to downgrade `P1 → P2` ("no response" is never consent).
   - Upon explicit user confirmation, run:
@@ -110,8 +112,8 @@ Use this gate at **any** dirty round (Round 1+, single-reviewer or council, `P0`
     - `converged` (`full` / `step-back`): run `mark-converged` (or `mark-converged --post-rebase` inside PR 8.0) → Step 8.
     - `confirmation-full` (`incremental`): return to Step 3 for 1 `confirmation-full` round (skipping accepted classes within confirmed scope/policy-boundary; MUST reopen `Cn` if new write/corruption paths appear or severity escalates to P0/P1).
     - `needs-human`: proceed to **4h** (`ack-rules`).
-  - **(B) 部分标记，其余修复**: `accept-risk "<RISK_FP>" --classes <C...> --base "$BASE" [--scope-boundary "<policy>"] --reason "..."` (`NEXT_ACTION=fix-remaining`), then fix ONLY `REMAINING_RISK_CLASSES=`.
-  - **(C) 全部修复**: proceed to **4b**.
+  - **(B) 部分标记，其余修复**: `accept-risk "<RISK_FP>" --classes <C...> --base "$BASE" [--scope-boundary "<policy>"] --reason "..."` (`NEXT_ACTION=fix-remaining`), then fix ONLY `REMAINING_RISK_CLASSES=`. *(Unavailable when `STOP_REQUIRED=1` + `STOP_REASON=max-cycles-reached` on a `post-rebase-confirmation` round at branch cap — editing in place cannot start a 3rd cycle; choose `(A) --all` on untouched `HEAD` to close via `--post-rebase`, or route to Step 4c for Split PR / human takeover.)*
+  - **(C) 全部修复**: proceed to **4b** *(unless `STOP_REQUIRED=1` + `STOP_REASON=max-cycles-reached`, in which case route to Step 4c — no 3rd cycle)*.
 
 ---
 
@@ -119,10 +121,13 @@ Use this gate at **any** dirty round (Round 1+, single-reviewer or council, `P0`
 
 **CRITICAL**: stay on the untouched reviewed `HEAD` and clean tree — do NOT edit/commit in Step 5 / 4s first.
 1. Run `bash "$T3_STATE" diagnose --base "$BASE"` and include its full root-cause health table in the handoff and prompt.
-2. **HARD BAN on inertial "+1" recommendations**: NEVER recommend "+1 `CR_LOOP_MAX_STEP_BACKS`" or "+1 `CR_LOOP_MAX_ROUNDS`" as a default option.
-3. Write handoff with `Stop reason: <STOP_REASON>` and ask for a root-cause exit — **leading with 1–2 plain Chinese business sentences per blocking item/option** (什么真实操作会触发、用户侧最坏表现是什么、各退出方案的业务取舍与推荐)，then listing `Cn` class IDs, `file:line`, and `diagnose` technical details as reference:
-   - **(A) Structural redesign / Split PR**
-   - **(B) Accept remaining P2s via Step 4r & converge** *(ONLY when `diagnose --base "$BASE"` prints `RISK_ACCEPTABLE=1`; under opt-in `/t3-autonomous-mode` with `ACTIVE=1`, do NOT stop on `4c` risk — choose the most appropriate recommended exit `(A)`/`(B)`/`(B2)` per `diagnose` and log all `availableOptions[]` via `t3-autonomous-state.sh record-decision`)*
+2. **HARD BAN on inertial "+1" recommendations**: NEVER recommend "+1 `CR_LOOP_MAX_STEP_BACKS`", "+1 `CR_LOOP_MAX_ROUNDS`", or "+1 `CR_LOOP_MAX_CYCLES`" / starting a 3rd cycle as a default option.
+3. **Cross-cycle hard cap (`STOP_REASON=max-cycles-reached`, `CYCLES_IN_BRANCH=<cur>/<max>`)**:
+   - Plain `t3-cr-state.sh reset` preserves `cycles_started`/`cycles_completed` and CANNOT bypass `CR_LOOP_MAX_CYCLES`.
+   - Even under opt-in `/t3-autonomous-mode` (`ACTIVE=1`), NEVER inertially restart a 3rd review cycle or invoke `reset --ack-split-or-redesign` (which is human-only after an actual PR split or structural redesign, with `--reason "..."` audited in `ledger.md`). Choose only from executable exits reported by `diagnose` (**Split PR / Step 4r close when `RISK_ACCEPTABLE=1` / late-round P1 appeal when `P1_APPEAL_ELIGIBLE=1` / human-takeover handoff**; changing tier never bypasses convergence gates) and log all `availableOptions[]`.
+4. Write handoff with `Stop reason: <STOP_REASON>` and ask for a root-cause exit — **leading with 1–2 plain Chinese business sentences per blocking item/option** (什么真实操作会触发、用户侧最坏表现是什么、各退出方案的业务取舍与推荐)，then listing `Cn` class IDs, `file:line`, and `diagnose` technical details as reference:
+   - **(A) Structural redesign / Split PR** (split into smaller PRs with appropriate review tier; human-only `reset --ack-split-or-redesign --reason "..."` if continuing on the same branch after splitting/redesigning)
+   - **(B) Accept remaining P2s via Step 4r & converge** *(ONLY when `diagnose --base "$BASE"` prints `RISK_ACCEPTABLE=1`; under opt-in `/t3-autonomous-mode` with `ACTIVE=1`, choose the most appropriate executable exit `(A)`/`(B)`/`(B2)`/`(C)` per `diagnose` without starting a 3rd cycle, and log all `availableOptions[]` via `t3-autonomous-state.sh record-decision`)*
    - **(B2) Downgrade over-graded late-round P1 → P2 & enter Step 4r** *(ONLY when `diagnose --base "$BASE"` prints `P1_APPEAL_ELIGIBLE=1`, strictly `P0=0 && rounds_in_cycle >= 3` with explicit user confirmation via `downgrade-p1`)*
    - **(C) Human takeover / Stop**
 
@@ -137,5 +142,5 @@ Any change to gestures/hit targets, modal/dialog/menu/sheet type, keyboard short
 ## Step 9a — Handoff File Schema (Non-Converged Exit)
 
 Write `.cr-loop-handoff-round-<N>.md` at repo root (ignored by `tree-clean`, deleted only on successful Step 8 completion).
-- **Shared stop reasons**: `head-drift-during-review`, `reviewer-error`, `reviewer-partial-failure`, `rule-edits-declined`, `step-back-exhausted`, `class-reopen-exhausted`, `max-rounds-reached`, `step-back-scope-declined`, `final-verification-failed`, `user-stopped`.
+- **Shared stop reasons**: `head-drift-during-review`, `reviewer-error`, `reviewer-partial-failure`, `rule-edits-declined`, `step-back-exhausted`, `class-reopen-exhausted`, `max-rounds-reached`, `max-cycles-reached`, `step-back-scope-declined`, `final-verification-failed`, `user-stopped`.
 - Include: stop reason, `HEAD`, `START`, counters, `diagnose` summary (on breaker stops), ledger table, active/absent models, and exact resume instructions.

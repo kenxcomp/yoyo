@@ -14,7 +14,7 @@ For a follow-up, run `bash "$T3_STATE" contribution-id "$ROUND_DIR"` before rese
 
 1. **Council on high-leverage rounds, single model on fast rounds**: `initial-full` & `step-back` run parallel multi-model council via `delegate_task`; `incremental`, `confirmation-full`, and `post-rebase-confirmation` run the default single reviewer.
 2. **Strict JSON class ledger**: findings (`Pattern / Instances / Fix / Prevent`) live in `<git-common-dir>/t3-cr-loop/<branch-key>/ledger.md` (`C1`, `C2`, …).
-3. **Anti-loop breakers**: `CR_LOOP_ROUND_CAP=3` dirty rounds or `CR_LOOP_MAX_CLASS_REOPENS=2` reopens of one class → council `step-back` (`CR_LOOP_MAX_STEP_BACKS=1`), hard cycle cap `CR_LOOP_MAX_ROUNDS=8`.
+3. **Anti-loop breakers**: `CR_LOOP_ROUND_CAP=3` dirty rounds or `CR_LOOP_MAX_CLASS_REOPENS=2` reopens of one class → council `step-back` (`CR_LOOP_MAX_STEP_BACKS=1`), hard cycle cap `CR_LOOP_MAX_ROUNDS=8`, and branch-level cross-cycle hard cap `CR_LOOP_MAX_CYCLES=2` (`STOP_REASON=max-cycles-reached`; forbids inertial 3rd-cycle restarts, even under autonomous mode).
 4. **Tiered testing (single authoritative policy, hard-enforced by `t3-test-gate.py`)**: `5b` runs minimal focused tests (single primary platform for shared logic), `4s` runs module-boundary tests, and **Step 8 Final Full Verification Gate** unlocks `final-gate` once on converged `HEAD` to run **task-scoped full suites** (Red-team tests + change-affected suites + cross-platform/lint — not unfiltered whole-repo suites unless explicitly configured). Same-SHA duplicate full runs are blocked; unexpected Step 8 failures require explicit root-cause diagnosis (`record-failure-cause`). *Scope boundary*: this is a fail-closed structural engineering guardrail against long-context agent forgetfulness and accidental full-suite runs within T3's `isolation: "shared"` model, not an OS-level security sandbox against an adversarial process with host shell write privileges.
 5. **Security boundary (`isolation: "shared"`)**: T3 `delegate_task` is not OS-sandboxed; mitigated by base-pinned rules (`git show <BASE_SHA>:<path>`), host raw-blob rule scan (`4h`), strict JSON validation, and `tree_fp` v2 drift checks (gitignored files, edit-and-revert, git metadata outside `HEAD` reflog, and startup-loaded worktree rules are outside `tree_fp` visibility).
 
@@ -60,7 +60,7 @@ bash "$T3_STATE" init [--tier high-risk|standard|ui-light] [--routine] [--scope-
 ```
 Only for **new coordinator tasks explicitly classified as routine**, pass `--routine --tier standard` or `--routine --tier ui-light` at first init. Resume the recorded policy. An existing strict review cannot opt in. High-risk, Critical, standalone and other unqualified work retain the strict path. If a new risk requires escalation, stop and re-evaluate before writing or publishing, then persist `init --tier high-risk` for a required upgrade. Once recorded, an upgrade from routine stays in force even if the original stage environment still specifies a lower tier. Never reset a ledger to change the policy.
 
-Knobs: `CR_LOOP_TIER=high-risk|standard|ui-light` (`high-risk`: `ROUND_CAP=3, MAX_ROUNDS=8`, 4r≥4; `standard`: `2, 6`, 4r≥2; `ui-light`: `2, 4`, 4r≥2), `CR_LOOP_MAX_STEP_BACKS=1`, `CR_LOOP_MAX_CLASS_REOPENS=2`, `CR_LOOP_SKIP_P3=1`, `CR_LOOP_REQUIRE_REBASED=1`, `CR_PR_AUTO_REBASE=1`. To update or clear the persisted review boundary later, run `bash "$T3_STATE" set-scope-brief (--text "..." | --file <path> | --clear)` (or pass `--scope-brief`/`--scope-brief-file` to `prepare`). Any non-empty `scope-brief.md` and user-confirmed `scope-whitelist.md` are automatically injected near the top of every round's `prompt.md`. If `ACTIVE_ROUND=` is printed, resume it in Step 3c first.
+Knobs: `CR_LOOP_TIER=high-risk|standard|ui-light` (`high-risk`: `ROUND_CAP=3, MAX_ROUNDS=8`, 4r≥2; `standard`: `2, 6`, 4r≥2; `ui-light`: `2, 4`, 4r≥2), `CR_LOOP_MAX_STEP_BACKS=1`, `CR_LOOP_MAX_CLASS_REOPENS=2`, `CR_LOOP_MAX_CYCLES=2` (`0` disables; plain `reset` preserves branch cycle history; `reset --ack-split-or-redesign --reason "..."` explicitly clears cycle counters with a ledger audit note after PR split or redesign), `CR_LOOP_SKIP_P3=1`, `CR_LOOP_REQUIRE_REBASED=1`, `CR_PR_AUTO_REBASE=1`. To update or clear the persisted review boundary later, run `bash "$T3_STATE" set-scope-brief (--text "..." | --file <path> | --clear)` (or pass `--scope-brief`/`--scope-brief-file` to `prepare`). Any non-empty `scope-brief.md` and user-confirmed `scope-whitelist.md` are automatically injected near the top of every round's `prompt.md`. If `ACTIVE_ROUND=` is printed, resume it in Step 3c first.
 
 ---
 
@@ -73,14 +73,14 @@ bash "$T3_STATE" next --base "$BASE"
 | Priority | Condition | `PURPOSE` | `PROFILE` / Action |
 |---|---|---|---|
 | 1 | Open `active_round_dir` | `resume` | Recover active slots (`3c`) |
-| 2 | `--purpose post-rebase-confirmation` | `post-rebase-confirmation` | `default` (`full`) |
-| 3 | Converged (`CONVERGENCE_RECORDED=1` or an eligible routine/strict result with `CONVERGENCE_RECORDED=0`) | `converged` | If `CONVERGENCE_RECORDED=0`, run `mark-converged --base "$BASE"`; if `CONVERGENCE_RECORDED=1` (incl. `POST_REBASE_CONFIRMED=1`), reuse `CONVERGED_HEAD`/`CONVERGED_BASE_SHA` directly without calling plain `mark-converged`; go to Step 8 |
+| 2 | `--purpose post-rebase-confirmation` | `post-rebase-confirmation` | `default` (`full`; if `next` also emits `RISK_PROMPT_MANDATORY=1` on untouched `HEAD`, run Step 4r first) |
+| 3 | Converged (`CONVERGENCE_RECORDED=1`, `POST_REBASE_READY=1`, or an eligible routine/strict result with `CONVERGENCE_RECORDED=0`) | `converged` | If `POST_REBASE_READY=1`, run `mark-converged --post-rebase --base "$BASE"`; if `CONVERGENCE_RECORDED=0` (ordinary), run `mark-converged --base "$BASE"`; if `CONVERGENCE_RECORDED=1` (incl. `POST_REBASE_CONFIRMED=1`), reuse `CONVERGED_HEAD`/`CONVERGED_BASE_SHA` directly without calling plain `mark-converged`; go to Step 8 |
 | 3b | Pending `4h` rule edits | `needs-human` | Read `edge-cases.md` Step 4h |
 | 3c | Pending `4r` confirm | `confirmation-full` | `default` (`full`) |
-| 3d / 4 | `MAX_ROUNDS` / `ROUND_CAP` / `MAX_CLASS_REOPENS` hit | `step-back` or `stop` | `council` (`step-back`) or read `edge-cases.md` Step 4c (`stop`) |
+| 3c2 / 3d / 4 | `MAX_CYCLES` / `MAX_ROUNDS` / `ROUND_CAP` / `MAX_CLASS_REOPENS` hit | `step-back` or `stop` | `council` (`step-back`) or read `edge-cases.md` Step 4c (`stop`, incl. `max-cycles-reached`); whenever `next` emits `RISK_PROMPT_MANDATORY=1` on untouched `HEAD` (on either `step-back` or `stop`), run Step 4r first |
 | 5 | `clean_streak == 1` | `confirmation-full` | `default` (`full`, convergence check only) |
-| 6 | New cycle / base switch / rewritten history | `initial-full` | `council` (`full`) |
-| 7 | `last_reviewed_head == HEAD` | `full` | `default` (`full`) |
+| 6 | New cycle / base switch / rewritten history | `initial-full` | `council` (`full`; if `next` also emits `RISK_PROMPT_MANDATORY=1` on untouched `HEAD`, run Step 4r first) |
+| 7 | `last_reviewed_head == HEAD` | `full` | `default` (`full`; if `next` also emits `RISK_PROMPT_MANDATORY=1` on untouched `HEAD`, run Step 4r first) |
 | 8 | `last_reviewed_head` ancestor of `HEAD` | `incremental` | `default` (`SINCE=last_reviewed_head`) |
 
 ### 3b. Prepare & dispatch parallel `delegate_task` reviewers
