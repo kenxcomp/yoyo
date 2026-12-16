@@ -149,21 +149,35 @@ for my $gslot (sort keys %got_cands) {
 my $fc_arr = req_arr($top->{fact_checks}, 'fact_checks', 1);
 my (%fc_by_id, %checked_slots);
 my %VALID_FC_STATUS = map { $_ => 1 } qw(CONFIRMED REFUTED UNVERIFIED);
-my $PATH_START = qr/(?:(?<=^)|(?<=[\s`(\["',;（【：]))/;
-my $DIR_PFX    = qr/(?:\/(?:[^\s:\/`(\["',;]+\/)*|(?:[^\s:\/`(\["',;]+\/)+)/;
-my $EXT_FILE   = qr/[^\s:\/.`(\["',;][^\s:\/`(\["',;]*\.[A-Za-z][A-Za-z0-9_]*/;
-my $LINE_RANGE = qr/[1-9][0-9]*(?:[-\x{2013}]L?[1-9][0-9]*)?/;
-my $EXPLICIT_R = qr/[1-9][0-9]*[-\x{2013}]L[1-9][0-9]*/;
-my $LINE_END   = qr/(?!(?:[0-9A-Za-z_\-\x{2013}]|\.[0-9A-Za-z_]))/;
+my $PATH_START    = qr/(?:(?<=^)|(?<=[\s`(\["',;（【：]))/;
+my $DIR_PFX       = qr/(?:\/(?:[^\s:\/`(\["',;]+\/)*|(?:[^\s:\/`(\["',;]+\/)+)/;
+my $EXT_FILE      = qr/[^\s:\/.`(\["',;][^\s:\/`(\["',;]*\.[A-Za-z][A-Za-z0-9_]*/;
+my $NOEXT_FILE    = qr/\.?[A-Za-z0-9_][A-Za-z0-9_.\-]*/;
+my $BARE_NOEXT    = qr/(?:
+  \.[A-Za-z0-9][A-Za-z0-9_.\-]*
+  |
+  [A-Z][A-Za-z0-9_\-]*file
+  |
+  (?:README|LICENSE|COPYING|NOTICE|CHANGELOG|CONTRIBUTING|CODEOWNERS|AUTHORS|INSTALL|BUILD|WORKSPACE|OWNERS|MODULE|SECURITY|PATENTS|Kconfig|Kbuild|SConstruct|SConscript|CMakeLists|gradlew|mvnw)
+)/x;
+my $EXPLICIT_SEP  = qr/(?::L|\#L|,?[ \t]+(?:[Ll]ines?[ \t]+|L))/;
+my $LINE_RANGE    = qr/[1-9][0-9]*(?:[-\x{2013}]L?[1-9][0-9]*)?/;
+my $EXPLICIT_R    = qr/[1-9][0-9]*[-\x{2013}]L[1-9][0-9]*/;
+my $LINE_END      = qr/(?!(?:[0-9A-Za-z_\-\x{2013}]|\.[0-9A-Za-z_]))/;
+my $EXPLICIT_TAIL = qr/(?:$EXPLICIT_SEP$LINE_RANGE|,?[ \t]+$EXPLICIT_R)$LINE_END/;
 my $STRICT_FILE_LINE_RE = qr/
   (?:
     [^\s:]+:[1-9][0-9]*(?![0-9])
     |
-    $PATH_START(?:$DIR_PFX)?$EXT_FILE`?(?:
-      (?::L|\#L|,?[ \t]+(?:[Ll]ines?[ \t]+|L))$LINE_RANGE
+    $PATH_START(?:
+      (?:$DIR_PFX)?$EXT_FILE`?
       |
-      ,?[ \t]+$EXPLICIT_R
-    )$LINE_END
+      $DIR_PFX$NOEXT_FILE`?
+      |
+      $BARE_NOEXT`?
+      |
+      (?<=`)$NOEXT_FILE`
+    )$EXPLICIT_TAIL
     |
     $PATH_START$DIR_PFX$EXT_FILE`?,?[ \t]+$LINE_RANGE$LINE_END
   )
