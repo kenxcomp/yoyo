@@ -1183,6 +1183,7 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
             "jest --listTests",
             "npx vitest --version",
             "vitest list",
+            "vitest --config vitest.config.ts list",
             "npm test --version",
             "npm test -- --listTests",
             "pnpm -r test --help",
@@ -1210,6 +1211,10 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
             r_bun = self.tg("check", "--json", "--command", bun_exec)
             self.assertEqual(r_bun.returncode, 42, f"{bun_exec} must stay blocked")
             self.assertEqual(json.loads(r_bun.stdout)["code"], "REPO_WIDE_FORBIDDEN_IN_STAGE")
+        # `vitest run list` uses `list` as a file filter, NOT the `vitest list` subcommand!
+        r_vitest_run_list = self.tg("check", "--json", "--command", "vitest run list")
+        self.assertEqual(r_vitest_run_list.returncode, 42)
+        self.assertEqual(json.loads(r_vitest_run_list.stdout)["tier"], "task-full")
 
         # 4. Read-only inspection of t3-workflow-state.json is allowed; real writes remain blocked!
         readonly_cmds = [
@@ -1230,6 +1235,7 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
             git_dir = (self.host_wt / git_dir).resolve()
         write_cmds = [
             "echo '{}' > .git/t3-workflow-state.json",
+            "echo foo#bar > .git/t3-workflow-state.json",
             "echo '{}'>.git/t3-workflow-state.json",
             "echo '{}'>>.git/t3-workflow-state.json",
             "echo '{}' &>.git/t3-workflow-state.json",
@@ -1237,6 +1243,8 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
             "tee .git/t3-workflow-state.json",
             "sed -i '' 's/a/b/' .git/t3-workflow-state.json",
             "python3 -c \"open('.git/t3-workflow-state.json', 'w').write('{}')\"",
+            "python3 -c \"import os; os.open('.git/t3-workflow-state.json', os.O_WRONLY | os.O_TRUNC)\"",
+            "python3 -c \"from os import open; open('.git/t3-workflow-state.json', 577)\"",
             "python3 - <<'PY'\nfrom pathlib import Path\nPath('.git/t3-workflow-state.json').write_text('{}')\nPY",
             f"(cd {self.host_wt} && python3 - <<'PY'\nfrom pathlib import Path\nPath('.git/t3-workflow-state.json').write_text('{{}}')\nPY)",
             "dd if=/dev/zero of=.git/t3-workflow-state.json",

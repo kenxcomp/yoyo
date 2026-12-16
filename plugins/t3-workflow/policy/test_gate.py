@@ -1322,13 +1322,6 @@ def _classify_js_runner(name, args, policy):
     )
     if _has_any_flag(args, info_flags):
         return "non-test", name, 0, ""
-    if name == "vitest" and any(t == "list" for t in _flags_before_double_dash(args)[:2]):
-        return "non-test", name, 0, ""
-    has_filter = False
-    has_select_projects = False
-    concrete_files = []
-    broad_paths = []
-    skip_next = False
     filter_flags = {"-t", "--testNamePattern", "--filter", "-g", "--grep"}
     val_flags = {
         "-c", "--config", "--project", "--reporter", "--reporters", "--pool",
@@ -1337,6 +1330,27 @@ def _classify_js_runner(name, args, policy):
         "--shard", "--testPathIgnorePatterns", "--testRunner", "--env",
         "--mode", "--root", "--dir", "--browser", "--retries",
     }
+    if name == "vitest":
+        first_pos = None
+        pre_dd = _flags_before_double_dash(args)
+        k = 0
+        while k < len(pre_dd):
+            tok = pre_dd[k]
+            if tok in val_flags or tok in filter_flags:
+                k += 2
+                continue
+            if tok.startswith("-"):
+                k += 1
+                continue
+            first_pos = tok
+            break
+        if first_pos == "list":
+            return "non-test", name, 0, ""
+    has_filter = False
+    has_select_projects = False
+    concrete_files = []
+    broad_paths = []
+    skip_next = False
     i = 0
     while i < len(args):
         tok = args[i]
@@ -2184,11 +2198,47 @@ def record_dispatch_marker(host_cwd, role, client_request_id=""):
 
 # -------------------------------------------------------- Gate Evaluation ----
 
+def _strip_unquoted_shell_comments(text):
+    """Strip shell `#` comments only at word boundaries outside quotes, preserving mid-word `#`."""
+    out = []
+    i = 0
+    n = len(text)
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and not in_single and i + 1 < n:
+            out.append(ch)
+            out.append(text[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            out.append(ch)
+            i += 1
+            continue
+        if not in_single and not in_double and ch == "#" and (i == 0 or text[i - 1] in (" ", "\t", "\n", ";", "|", "&", "(")):
+            nl = text.find("\n", i)
+            if nl == -1:
+                break
+            i = nl
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _segment_mutates_state_file(raw_seg, tokens, *, heredoc_body="", seg_cwd=None, state_file=None):
     """Return True iff raw_seg/tokens performs an output redirection or mutating operation targeting t3-workflow-state.json."""
     try:
-        lexer = shlex.shlex(raw_seg, posix=True, punctuation_chars="><|&")
+        lexer = shlex.shlex(_strip_unquoted_shell_comments(raw_seg), posix=True, punctuation_chars="><|&")
         lexer.whitespace_split = True
+        lexer.commenters = ""
         raw_toks = list(lexer)
     except ValueError:
         raw_toks = _safe_split_tokens(raw_seg)
@@ -2266,9 +2316,14 @@ def _segment_mutates_state_file(raw_seg, tokens, *, heredoc_body="", seg_cwd=Non
         if "t3-workflow-state.json" not in code_text:
             return False
         write_code_re = re.compile(
-            r"\b(?:write_text|write_bytes|json\.dump|os\.replace|os\.remove|os\.unlink|shutil\.|"
-            r"writeFile|writeFileSync|appendFile|unlinkSync|rmSync)\b"
-            r"|\.unlink\s*\("
+            r"\b(?:write_text|write_bytes|json\.dump|os\.replace|os\.rename|os\.remove|os\.unlink|"
+            r"os\.truncate|os\.open|os\.chmod|os\.chown|shutil\.|"
+            r"writeFile|writeFileSync|appendFile|appendFileSync|truncateSync|unlinkSync|rmSync|renameSync|openSync|"
+            r"fs\.(?:promises\.)?(?:open|writeFile|appendFile|truncate|unlink|rm|rename)|"
+            r"File\.write|File\.delete|File\.unlink|File\.truncate|FileUtils\.|"
+            r"O_WRONLY|O_RDWR|O_TRUNC|O_CREAT|O_APPEND)\b"
+            r"|\.(?:unlink|truncate)\s*\("
+            r"|open\s*\([^,)]+,\s*(?:0[xXoObB][0-9a-fA-F]+|[1-9][0-9]*)\b"
             r"|open\s*\([^)]*['\"](?:[wax]|r\+|w\+|a\+)[bt]?['\"]"
             r"|mode\s*=\s*['\"](?:[wax]|r\+|w\+|a\+)"
         )
