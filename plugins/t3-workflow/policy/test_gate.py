@@ -2247,8 +2247,8 @@ def _segment_mutates_state_file(raw_seg, tokens, *, heredoc_body="", seg_cwd=Non
         raw_toks = list(lexer)
     except ValueError:
         raw_toks = _safe_split_tokens(raw_seg)
-    redir_ops = {">", ">>", ">|", "&>", "&>>", "<>"}
-    attached_redir_re = re.compile(r"^(?:[0-9]*>>?\|?|&>>?|<>)(.+)$")
+    redir_ops = {">", ">>", ">|", "&>", "&>>", ">&", ">>&", "<>"}
+    attached_redir_re = re.compile(r"^(?:[0-9]*>>?\|?|[0-9]*>&|&>>?|>>&|<>)(.+)$")
     for idx, tok in enumerate(raw_toks):
         if tok in redir_ops and idx + 1 < len(raw_toks):
             if "t3-workflow-state.json" in raw_toks[idx + 1]:

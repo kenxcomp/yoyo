@@ -1224,6 +1224,7 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         # 4. Read-only inspection of t3-workflow-state.json is allowed; real writes remain blocked!
         readonly_cmds = [
             "cat .git/t3-workflow-state.json 2>/dev/null",
+            "cat .git/t3-workflow-state.json 2>&1",
             "ls -la .git/t3-workflow-state.json > /dev/null",
             "jq .testGate .git/t3-workflow-state.json",
             "cp .git/t3-workflow-state.json /tmp",
@@ -1245,6 +1246,8 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
             "echo '{}'>.git/t3-workflow-state.json",
             "echo '{}'>>.git/t3-workflow-state.json",
             "echo '{}' &>.git/t3-workflow-state.json",
+            "echo '{}' >& .git/t3-workflow-state.json",
+            "echo '{}' >&.git/t3-workflow-state.json",
             "echo '{}' >>.git/t3-workflow-state.json",
             "tee .git/t3-workflow-state.json",
             "sed -i '' 's/a/b/' .git/t3-workflow-state.json",
