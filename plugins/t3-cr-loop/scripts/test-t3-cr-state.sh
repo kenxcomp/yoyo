@@ -2492,6 +2492,8 @@ expect "section 14 review boundary injection, anti-over-engineering & DIFF_BLOAT
   git checkout -- app.txt
   bash "$ST" release-state set rel_pre_rebase_head="$PRE_HEAD" rel_target_base_sha="$OLD_BASE" rel_rebased_in_8_0=1 >/dev/null || exit 22
   if bash "$ST" mark-converged --post-rebase-fast-pass --base "$NEW_BASE" >/dev/null 2>&1; then exit 23; fi
+  # Refused fast-pass write must NOT satisfy verify-final-gate (cannot enter Step 8.1 without convergence receipt)
+  if bash "$ST" verify-final-gate --base "$NEW_BASE" --head "$POST_HEAD" >/dev/null 2>&1; then exit 98; fi
   bash "$ST" release-state set rel_pre_rebase_head="$PRE_HEAD" rel_target_base_sha="$NEW_BASE" rel_rebased_in_8_0=1 >/dev/null || exit 24
 
   # Execute mark-converged --post-rebase-fast-pass and verify ledger audit + next + verify-final-gate
@@ -2713,6 +2715,55 @@ expect "section 14 review boundary injection, anti-over-engineering & DIFF_BLOAT
   [ "$(printf '%s\n' "$ar_out" | kv RULES_NEED_HUMAN)" = "0" ] || exit 95
   bash "$ST" mark-converged --post-rebase-fast-pass --base "$AR_NEW" >/dev/null || exit 96
   bash "$ST" verify-final-gate --base "$AR_NEW" --head "$AR_HD" >/dev/null || exit 97
+
+  # 15g. >200 compliant doc files: post-rebase-check summarizes (200 cap) while ledger.md records COMPLETE file list (no truncation!)
+  git checkout -q -b feat/s15-bulk-docs main
+  BK_OLD=$(git rev-parse main)
+  printf 'bulk_feat\n' >> app.txt && git commit -qam "feat: bulk"
+  BK_PRE=$(git rev-parse HEAD)
+  converge_branch15 bulk || exit 99
+  git checkout -q -b base/s15-bulk-docs main
+  mkdir -p docs/bulk
+  perl -e 'for my $i (1..205) { my $f = sprintf("docs/bulk/doc-%03d.md", $i); open my $fh, ">", $f or die; print $fh "# Doc $i\n"; close $fh; }'
+  git add docs/bulk && git commit -qm "docs: 205 bulk docs"
+  BK_NEW=$(git rev-parse HEAD)
+  git checkout -q feat/s15-bulk-docs
+  git rebase -q "$BK_NEW" || exit 100
+  BK_HD=$(git rev-parse HEAD)
+  bk_chk=$(bash "$ST" post-rebase-check --old-base "$BK_OLD" --new-base "$BK_NEW" --pre-head "$BK_PRE" --head "$BK_HD") || exit 101
+  [ "$(printf '%s\n' "$bk_chk" | kv FAST_PASS)" = "1" ] || exit 102
+  [ "$(printf '%s\n' "$bk_chk" | kv BASE_FILES_COUNT)" = "205" ] || exit 103
+  printf '%s\n' "$bk_chk" | grep -q 'BASE_FILE| \.\.\. (+5 more)' || exit 104
+  bash "$ST" mark-converged --post-rebase-fast-pass --base "$BK_NEW" >/dev/null || exit 105
+  led_bk=$(bash "$ST" paths | kv LEDGER)
+  grep -q 'docs/bulk/doc-001.md' "$led_bk" || exit 106
+  grep -q 'docs/bulk/doc-205.md' "$led_bk" || exit 107
+  if grep -q '(+5 more)' "$led_bk"; then exit 108; fi
+
+  # 15h. Git < 2.31 fallback: cmd_post_rebase_check still resolves STATE_DIR and reads rules_ack_fp / pending.tx when --path-format=absolute fails
+  REAL_GIT=$(command -v git)
+  SHIM_BIN="$TMP/git-old-shim"
+  mkdir -p "$SHIM_BIN"
+  cat > "$SHIM_BIN/git" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = "--path-format=absolute" ]; then
+    exit 129
+  fi
+done
+exec "$REAL_GIT" "\$@"
+EOF
+  chmod +x "$SHIM_BIN/git"
+  git checkout -q feat/s15-acked-rules
+  ar_old_git=$(PATH="$SHIM_BIN:$PATH" bash "$ST" post-rebase-check --old-base "$AR_OLD" --new-base "$AR_NEW" --pre-head "$AR_PRE" --head "$AR_HD") || exit 109
+  [ "$(printf '%s\n' "$ar_old_git" | kv FAST_PASS)" = "1" ] || exit 110
+  [ "$(printf '%s\n' "$ar_old_git" | kv RULES_NEED_HUMAN)" = "0" ] || exit 111
+  # Verify pending.tx is also detected through the Git < 2.31 fallback
+  sdir_ar=$(bash "$ST" paths | kv STATE_DIR)
+  : > "$sdir_ar/pending.tx"
+  ptx_old_git=$(PATH="$SHIM_BIN:$PATH" bash "$ST" post-rebase-check --old-base "$AR_OLD" --new-base "$AR_NEW" --pre-head "$AR_PRE" --head "$AR_HD"); ptx_rc=$?
+  rm -f "$sdir_ar/pending.tx"
+  [ "$ptx_rc" -eq 1 ] && [ "$(printf '%s\n' "$ptx_old_git" | kv REASON)" = "pending-tx-recovery-needed" ] || exit 112
 )
 expect "section 15 Step 8.0 deterministic non-rule doc post-rebase fast-pass and fail-closed rule/blacklist/overlap/drift guards" "0" "$?"
 

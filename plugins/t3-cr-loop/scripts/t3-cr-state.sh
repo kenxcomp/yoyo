@@ -208,17 +208,33 @@ snapshot_regular_file() {
   ' -- "$_srf_src" "$_srf_dir" "$_srf_pfx"
 }
 
+resolve_git_common_dir() {
+  _rgc_root="${1:-}"
+  if [ -n "$_rgc_root" ]; then
+    _rgc_cd=$(git -C "$_rgc_root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || _rgc_cd=""
+    case "$_rgc_cd" in
+      /*) ;;
+      *) _rgc_cd=$(git -C "$_rgc_root" rev-parse --git-common-dir 2>/dev/null) || _rgc_cd=""
+         case "$_rgc_cd" in /*) ;; '') ;; *) _rgc_cd="$_rgc_root/$_rgc_cd" ;; esac ;;
+    esac
+  else
+    _rgc_cd=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || _rgc_cd=""
+    case "$_rgc_cd" in
+      /*) ;;
+      *) _rgc_cd=$(git rev-parse --git-common-dir 2>/dev/null) || _rgc_cd=""
+         case "$_rgc_cd" in /*) ;; '') ;; *) _rgc_cd="$(pwd -P)/$_rgc_cd" ;; esac ;;
+    esac
+  fi
+  [ -n "$_rgc_cd" ] && [ -d "$_rgc_cd" ] || return 1
+  (cd "$_rgc_cd" && pwd -P)
+}
+
 resolve_paths() {
   git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "not inside a git work tree"
   BRANCH=$(git branch --show-current 2>/dev/null)
   [ -n "$BRANCH" ] || die "detached HEAD — check out a branch first"
   ROOT=$(git rev-parse --show-toplevel) || die "cannot resolve repository root"
-  common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=""
-  case "$common" in
-    /*) ;;
-    *) common=$(git rev-parse --git-common-dir); case "$common" in /*) ;; *) common="$(pwd -P)/$common" ;; esac ;;
-  esac
-  common=$(cd "$common" && pwd -P) || die "cannot resolve git common dir"
+  common=$(resolve_git_common_dir "$ROOT") || die "cannot resolve git common dir"
   KEY=$(branch_state_key "$BRANCH")
   STATE_DIR="$common/t3-cr-loop/$KEY"
   STATE="$STATE_DIR/state"
@@ -4488,7 +4504,7 @@ cmd_adjudicate_scope() {
 
 eval_post_rebase_fast_pass() {
   _pr_old="$1"; _pr_new="$2"; _pr_pre="$3"; _pr_head="$4"
-  _pr_ack_fp="${5:-}"; _pr_pending_rv="${6:-}"
+  _pr_ack_fp="${5:-}"; _pr_pending_rv="${6:-}"; _pr_max_disp="${7:-200}"
 
   PRFP_OK=0
   PRFP_REASON="eval-error"
@@ -4551,7 +4567,7 @@ eval_post_rebase_fast_pass() {
     use strict;
     use warnings;
 
-    my ($root, $old, $new, $pre, $head, $scan_base_file, $rules_need_human) = @ARGV;
+    my ($root, $old, $new, $pre, $head, $scan_base_file, $rules_need_human, $max_disp_arg) = @ARGV;
 
     sub esc_line {
       my ($s) = @_;
@@ -4791,17 +4807,17 @@ eval_post_rebase_fast_pass() {
     print "RULE_ONLY_REBASE=$rule_only\n";
     print "BASE_FILES_COUNT=$entry_cnt\n";
     print "DETAIL=$detail\n" if length($detail);
-    my $max_disp = 200;
+    my $max_disp = (defined($max_disp_arg) && $max_disp_arg =~ /\A[0-9]+\z/) ? int($max_disp_arg) : 200;
     my $shown = 0;
     for my $fl (@file_lines) {
-      last if $shown >= $max_disp;
+      last if $max_disp > 0 && $shown >= $max_disp;
       print "BASE_FILE| $fl\n";
       $shown++;
     }
-    if (@file_lines > $max_disp) {
+    if ($max_disp > 0 && @file_lines > $max_disp) {
       print "BASE_FILE| ... (+" . (@file_lines - $max_disp) . " more)\n";
     }
-  ' -- "$ROOT" "$_pr_old" "$_pr_new" "$_pr_pre" "$_pr_head" "$_pr_scan_base" "$PRFP_RULES_NEED_HUMAN" 2>/dev/null)
+  ' -- "$ROOT" "$_pr_old" "$_pr_new" "$_pr_pre" "$_pr_head" "$_pr_scan_base" "$PRFP_RULES_NEED_HUMAN" "$_pr_max_disp" 2>/dev/null)
   _pr_rc=$?
   rm -f "$_pr_scan_pre" "$_pr_scan_post" "$_pr_scan_base"
   if [ "$_pr_rc" -ne 0 ] || [ -z "$_pr_out" ]; then
@@ -4851,14 +4867,8 @@ cmd_post_rebase_check() {
   ack_fp=""; pending_rv=""
   BRANCH=$(git -C "$ROOT" branch --show-current 2>/dev/null || true)
   if [ -n "$BRANCH" ]; then
-    common=$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=""
-    case "$common" in
-      /*) ;;
-      '') ;;
-      *) common=$(git -C "$ROOT" rev-parse --git-common-dir 2>/dev/null); case "$common" in /*) ;; '') ;; *) common="$ROOT/$common" ;; esac ;;
-    esac
+    common=$(resolve_git_common_dir "$ROOT" 2>/dev/null || true)
     if [ -n "$common" ] && [ -d "$common" ]; then
-      common=$(cd "$common" && pwd -P)
       KEY=$(branch_state_key "$BRANCH")
       STATE_DIR="$common/t3-cr-loop/$KEY"
       STATE="$STATE_DIR/state"
@@ -4874,7 +4884,7 @@ cmd_post_rebase_check() {
     fi
   fi
 
-  eval_post_rebase_fast_pass "$old_sha" "$new_sha" "$pre_sha" "$head_sha" "$ack_fp" "$pending_rv"
+  eval_post_rebase_fast_pass "$old_sha" "$new_sha" "$pre_sha" "$head_sha" "$ack_fp" "$pending_rv" 200
 
   printf 'FAST_PASS=%s\nREASON=%s\nRULE_ONLY_REBASE=%s\nOLD_BASE=%s\nNEW_BASE=%s\nPRE_HEAD=%s\nHEAD=%s\nRULES_NEED_HUMAN=%s\nBASE_FILES_COUNT=%s\n' \
     "$PRFP_OK" "$PRFP_REASON" "$PRFP_RULE_ONLY" "$old_sha" "$new_sha" "$pre_sha" "$head_sha" "$PRFP_RULES_NEED_HUMAN" "$PRFP_BASE_COUNT"
@@ -4928,8 +4938,8 @@ cmd_mark_converged() {
         [ "$base_sha" = "$rel_tb" ] || die "mark-converged --post-rebase-fast-pass: base ($base_sha) does not match Step 8.0 target ($rel_tb)"
       fi
     fi
-    # Independently re-verify all 6 deterministic fast-pass invariants against recorded convergence state
-    eval_post_rebase_fast_pass "$conv_base" "$base_sha" "$conv_head" "$head" "$(sget rules_ack_fp)" "$(sget rules_pending_verdict)"
+    # Independently re-verify all 6 deterministic fast-pass invariants against recorded convergence state (0 = full file list for ledger audit)
+    eval_post_rebase_fast_pass "$conv_base" "$base_sha" "$conv_head" "$head" "$(sget rules_ack_fp)" "$(sget rules_pending_verdict)" 0
     if [ "$PRFP_OK" != "1" ]; then
       die "mark-converged --post-rebase-fast-pass: refused ($PRFP_REASON${PRFP_DETAIL:+ — $PRFP_DETAIL}); run 1 full post-rebase-confirmation round"
     fi
