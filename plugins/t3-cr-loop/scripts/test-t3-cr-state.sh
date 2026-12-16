@@ -3358,6 +3358,111 @@ JSON
   [ "$(printf '%s\n' "$mc_ecc" | kv CYCLES_IN_BRANCH)" = "2/2" ] || exit 122
   printf 'ecc2\n' >> app.txt && git commit -qam ecc2
   [ "$(bash "$ST" next --base main | kv STOP_REASON)" = "max-cycles-reached" ] || exit 123
+
+  # 16e. C2: next emits pending RISK_PROMPT_MANDATORY=1 on step-back (ROUND_CAP and reopen-triggered) and explicit --purpose post-rebase-confirmation
+  git checkout -q -b feat/s16-sb-4r main
+  printf 'sb1\n' >> app.txt && git commit -qam sb1
+  bash "$ST" init --tier standard >/dev/null || exit 124
+  run_r16 initial-full full "$F16_P2" sb1 >/dev/null || exit 125
+  h_sb1=$(git rev-parse HEAD); printf 'sb2\n' >> app.txt && git commit -qam sb2
+  out_sb2=$(run_r16 incremental incremental "$F16_P2" sb2 "$h_sb1") || exit 126
+  [ "$(printf '%s\n' "$out_sb2" | kv RISK_PROMPT_MANDATORY)" = "1" ] || exit 127
+  [ "$(printf '%s\n' "$out_sb2" | kv DIRTY_SINCE_STEP_BACK)" = "2/2" ] || exit 128
+  nx_sb2=$(bash "$ST" next --base main) || exit 129
+  [ "$(printf '%s\n' "$nx_sb2" | kv PURPOSE)" = "step-back" ] || exit 130
+  [ "$(printf '%s\n' "$nx_sb2" | kv RISK_PROMPT_MANDATORY)" = "1" ] || exit 131
+  [ -n "$(printf '%s\n' "$nx_sb2" | kv RISK_FP)" ] || exit 132
+  # Explicit --purpose post-rebase-confirmation on untouched HEAD also surfaces pending RISK_PROMPT_MANDATORY=1
+  nx_pr_exp=$(bash "$ST" next --base main --purpose post-rebase-confirmation) || exit 133
+  [ "$(printf '%s\n' "$nx_pr_exp" | kv PURPOSE)" = "post-rebase-confirmation" ] || exit 134
+  [ "$(printf '%s\n' "$nx_pr_exp" | kv RISK_PROMPT_MANDATORY)" = "1" ] || exit 135
+  # Reopen-triggered step-back (dsb < ROUND_CAP, MAX_CLASS_REOPENS=1) also surfaces RISK_PROMPT_MANDATORY=1
+  F16_P2_REO="$TMP/s16-p2-reo.json"
+  cat > "$F16_P2_REO" <<'JSON'
+{"summary":"reopen c1 p2","verdict":"findings","findings":[{"severity":"P2","reopens":"C1","title":"Minor edge case","location":"app.txt:1","pattern":"edge","still_wrong":"still","instances":["app.txt:1"],"fix":"f","prevent":"t"}],"step_back":[],"out_of_scope":[]}
+JSON
+  git checkout -q -b feat/s16-reo-4r main
+  printf 'reo1\n' >> app.txt && git commit -qam reo1
+  bash "$ST" init --tier high-risk >/dev/null || exit 136
+  run_r16 initial-full full "$F16_P2" reo1 >/dev/null || exit 137
+  h_reo1=$(git rev-parse HEAD); printf 'reo2\n' >> app.txt && git commit -qam reo2
+  CR_LOOP_MAX_CLASS_REOPENS=1 run_r16 incremental incremental "$F16_P2_REO" reo2 "$h_reo1" >/dev/null || exit 138
+  nx_reo=$(CR_LOOP_MAX_CLASS_REOPENS=1 bash "$ST" next --base main) || exit 139
+  [ "$(printf '%s\n' "$nx_reo" | kv PURPOSE)" = "step-back" ] || exit 140
+  [ "$(printf '%s\n' "$nx_reo" | kv RISK_PROMPT_MANDATORY)" = "1" ] || exit 141
+
+  # 16f. C5: legacy ledger with routine convergence -> same-HEAD confirmation-full -> strict convergence migrates as 1/2 (not 2/2)
+  git checkout -q -b feat/s16-legacy-esc main
+  printf 'le1\n' >> app.txt && git commit -qam le1
+  bash "$ST" init --routine --tier standard >/dev/null || exit 142
+  po_le1=$(bash "$ST" prepare --purpose initial-full --mode full --base main --slots s1,s2 --owner "$OWNER") || exit 143
+  rd_le1=$(printf '%s\n' "$po_le1" | kv ROUND_DIR)
+  bash "$ST" claim-slot "$rd_le1" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null || exit 144
+  bash "$ST" record-dispatch "$rd_le1" --slot s1 --attempt 1 --owner "$OWNER" --task-id t_le1a --child-thread-id ct_le1a >/dev/null || exit 145
+  bash "$ST" record-result "$rd_le1" --slot s1 --attempt 1 --owner "$OWNER" --task-id t_le1a --input "$F16_CLEAN" >/dev/null || exit 146
+  bash "$ST" claim-slot "$rd_le1" --slot s2 --attempt 1 --owner "$OWNER" --provider antigravity --model gemini-4-neon --options-json '{}' >/dev/null || exit 147
+  bash "$ST" record-dispatch "$rd_le1" --slot s2 --attempt 1 --owner "$OWNER" --task-id t_le1b --child-thread-id ct_le1b >/dev/null || exit 148
+  bash "$ST" record-result "$rd_le1" --slot s2 --attempt 1 --owner "$OWNER" --task-id t_le1b --input "$F16_CLEAN" >/dev/null || exit 149
+  bash "$ST" finish "$rd_le1" --merged "$F16_CLEAN" >/dev/null || exit 150
+  bash "$ST" mark-converged --base main >/dev/null || exit 151
+  bash "$ST" init --tier high-risk >/dev/null || exit 152
+  run_r16 confirmation-full full "$F16_CLEAN" le2 >/dev/null || exit 153
+  bash "$ST" mark-converged --base main >/dev/null || exit 154
+  sf_le=$(bash "$ST" paths | kv STATE)
+  grep -vE '^(cycles_started|cycles_completed|cycle_resets_acked|cycle_open)=' "$sf_le" > "$sf_le.tmp" && mv "$sf_le.tmp" "$sf_le"
+  printf 'le2\n' >> app.txt && git commit -qam le2
+  [ "$(bash "$ST" next --base main | kv PURPOSE)" = "initial-full" ] || exit 155
+  grep -q '^cycles_completed=1$' "$sf_le" || exit 156
+  rst_le=$(bash "$ST" reset) || exit 157
+  [ "$(printf '%s\n' "$rst_le" | kv CYCLES_COMPLETED)" = "1" ] || exit 158
+
+  # 16g. C3: over-budget (3/2) ordinary cycle diagnose omits accept-risk-4r & p1-downgrade-appeal-4r (while 2/2 post-rebase keeps accept-risk-4r)
+  git checkout -q -b feat/s16-ov-diag main
+  printf 'ov1\n' >> app.txt && git commit -qam ov1
+  bash "$ST" init >/dev/null || exit 159
+  run_r16 initial-full full "$F16_CLEAN" ov1a >/dev/null || exit 160
+  run_r16 confirmation-full full "$F16_CLEAN" ov1b >/dev/null || exit 161
+  bash "$ST" mark-converged --base main >/dev/null || exit 162
+  printf 'ov2\n' >> app.txt && git commit -qam ov2
+  run_r16 initial-full full "$F16_CLEAN" ov2a >/dev/null || exit 163
+  run_r16 confirmation-full full "$F16_CLEAN" ov2b >/dev/null || exit 164
+  bash "$ST" mark-converged --base main >/dev/null || exit 165
+  printf 'ov3\n' >> app.txt && git commit -qam ov3
+  CR_LOOP_MAX_CYCLES=0 run_r16 initial-full full "$F16_P2" ov3a >/dev/null || exit 166
+  dg_ov_p2=$(bash "$ST" diagnose --base main) || exit 167
+  [ "$(printf '%s\n' "$dg_ov_p2" | kv MAX_CYCLES_REACHED)" = "1" ] || exit 168
+  if printf '%s\n' "$dg_ov_p2" | kv RECOMMENDED_EXITS | grep -q 'accept-risk-4r'; then exit 169; fi
+  # Also check 3/2 P1 appeal (ric=3) omits p1-downgrade-appeal-4r
+  h_ov3a=$(git rev-parse HEAD); printf 'ov4\n' >> app.txt && git commit -qam ov4
+  CR_LOOP_MAX_CYCLES=0 CR_LOOP_ROUND_CAP=10 run_r16 incremental incremental "$F16_P1_P2" ov3b "$h_ov3a" >/dev/null || exit 170
+  h_ov3b=$(git rev-parse HEAD); printf 'ov5\n' >> app.txt && git commit -qam ov5
+  CR_LOOP_MAX_CYCLES=0 CR_LOOP_ROUND_CAP=10 run_r16 incremental incremental "$F16_P1_P2" ov3c "$h_ov3b" >/dev/null || exit 171
+  dg_ov_p1=$(bash "$ST" diagnose --base main) || exit 172
+  [ "$(printf '%s\n' "$dg_ov_p1" | kv MAX_CYCLES_REACHED)" = "1" ] || exit 173
+  if printf '%s\n' "$dg_ov_p1" | kv RECOMMENDED_EXITS | grep -q 'p1-downgrade-appeal-4r'; then exit 174; fi
+
+  # 16h. C11: legacy dirty post-rebase-confirmation with dirty_since_step_back=1 resets dsb=0 on migration so standard R1 dirty stays within ROUND_CAP=2
+  git checkout -q -b feat/s16-legacy-dsb main
+  printf 'ldsb1\n' >> app.txt && git commit -qam ldsb1
+  bash "$ST" init --tier standard >/dev/null || exit 175
+  run_r16 initial-full full "$F16_CLEAN" ldsb1a >/dev/null || exit 176
+  run_r16 confirmation-full full "$F16_CLEAN" ldsb1b >/dev/null || exit 177
+  bash "$ST" mark-converged --base main >/dev/null || exit 178
+  git checkout -q main
+  printf 'main_s16h\n' > main_s16h.txt && git add main_s16h.txt && git commit -qm main_s16h
+  git checkout -q feat/s16-legacy-dsb
+  git rebase -q main || exit 179
+  run_r16 post-rebase-confirmation full "$F16_P1_P2" ldsb_pr >/dev/null || exit 180
+  sf_ldsb=$(bash "$ST" paths | kv STATE)
+  grep -vE '^(cycles_started|cycles_completed|cycle_resets_acked|cycle_open|rounds_in_cycle|dirty_since_step_back)=' "$sf_ldsb" > "$sf_ldsb.tmp" && mv "$sf_ldsb.tmp" "$sf_ldsb"
+  printf 'rounds_in_cycle=1\ndirty_since_step_back=1\n' >> "$sf_ldsb"
+  printf 'ldsb2\n' >> app.txt && git commit -qam ldsb2
+  [ "$(bash "$ST" next --base main | kv PURPOSE)" = "initial-full" ] || exit 181
+  grep -q '^dirty_since_step_back=0$' "$sf_ldsb" || exit 182
+  out_ldsb_c2=$(run_r16 initial-full full "$F16_P2" ldsb2a) || exit 183
+  [ "$(printf '%s\n' "$out_ldsb_c2" | kv DIRTY_SINCE_STEP_BACK)" = "1/2" ] || exit 184
+  printf 'ldsb3\n' >> app.txt && git commit -qam ldsb3
+  [ "$(bash "$ST" next --base main | kv PURPOSE)" = "incremental" ] || exit 185
 )
 expect "section 17 unified cycle authority, post-rebase resume/idempotency, pending 4r recovery, legacy migration, and routine escalation" "0" "$?"
 

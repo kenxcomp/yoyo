@@ -277,23 +277,49 @@ parse_legacy_ledger_cycles() {
     my ($led, $st) = @ARGV;
     my %seen_conv;
     my ($extra_conv, $open_ord, $had_rounds_after_conv, $had_ack_reset) = (0, 0, 0, 0);
+    my ($last_routine_head, $only_same_head_confirm) = ("", 0);
     if (length($led) && -f $led && !-l $led && open(my $lf, "<:encoding(UTF-8)", $led)) {
       while (my $l = <$lf>) {
         if ($l =~ /^- note .*?: cycle-budget-reset \(/) {
           $had_ack_reset = 1;
           %seen_conv = (); $extra_conv = 0; $open_ord = 0; $had_rounds_after_conv = 0;
-        } elsif ($l =~ /^## Converged at /) {
-          if ($l =~ /\(rounds so far:\s*(\d+)\b/) {
-            $seen_conv{"r:$1"} = 1;
+          $last_routine_head = ""; $only_same_head_confirm = 0;
+        } elsif ($l =~ /^## Converged at ([0-9a-f]+)\b/) {
+          my $conv_head = $1;
+          my $is_routine = ($l =~ /\broutine:/) ? 1 : 0;
+          if (!$is_routine && length($last_routine_head) && $conv_head eq $last_routine_head && $only_same_head_confirm) {
+            # Same-HEAD routine->strict policy upgrade continues the same cycle (do not double-count).
+            $last_routine_head = "";
+            $only_same_head_confirm = 0;
           } else {
-            $extra_conv++;
+            if ($l =~ /\(rounds so far:\s*(\d+)\b/) {
+              $seen_conv{"r:$1"} = 1;
+            } else {
+              $extra_conv++;
+            }
+            if ($is_routine) {
+              $last_routine_head = $conv_head;
+              $only_same_head_confirm = 1;
+            } else {
+              $last_routine_head = "";
+              $only_same_head_confirm = 0;
+            }
           }
           $open_ord = 0;
           $had_rounds_after_conv = 0;
-        } elsif ($l =~ /^## Round \d+ (?:\x{2014}|--?) [a-z-]+ \(([^)]+)\)/) {
+        } elsif ($l =~ /^## Round \d+ (?:\x{2014}|--?) [a-z-]+ \(([^)]+)\)(?: (?:\x{2014}|--?) ([0-9a-f]+))?/) {
           my $purp = $1;
+          my $rhead = $2 // "";
           $had_rounds_after_conv = 1;
-          $open_ord = 1 if $purp ne "post-rebase-confirmation";
+          if ($purp ne "post-rebase-confirmation") {
+            if (length($last_routine_head) && $purp eq "confirmation-full" && $rhead eq $last_routine_head
+                && $only_same_head_confirm && $l !~ / (?:\x{2014}|--?) dirty \(/) {
+              # Clean/needs-human confirmation-full on same HEAD during routine->strict upgrade
+            } else {
+              $open_ord = 1;
+              $only_same_head_confirm = 0;
+            }
+          }
         }
       }
       close $lf;
@@ -393,7 +419,7 @@ ensure_state() {
     infer_legacy_cycle_counts
     _mig_tmp="$STATE.mig.$$"
     if [ "$C_OPEN" -eq 0 ]; then
-      build_state_file "$_mig_tmp" "cycles_started=$C_STARTED" "cycles_completed=$C_COMPLETED" "cycle_open=0" "rounds_in_cycle=0" \
+      build_state_file "$_mig_tmp" "cycles_started=$C_STARTED" "cycles_completed=$C_COMPLETED" "cycle_open=0" "rounds_in_cycle=0" "dirty_since_step_back=0" "step_backs_done=0" \
         && mv "$_mig_tmp" "$STATE" || { rm -f "$_mig_tmp"; die "cannot migrate legacy cycle counters in $STATE"; }
     else
       build_state_file "$_mig_tmp" "cycles_started=$C_STARTED" "cycles_completed=$C_COMPLETED" "cycle_open=$C_OPEN" \
@@ -2048,7 +2074,9 @@ cmd_next() {
 
   # Priority 2: explicit post-rebase confirmation
   if [ "$purpose_arg" = "post-rebase-confirmation" ]; then
-    printf 'PURPOSE=post-rebase-confirmation\nMODE=full\nPROFILE=default\nREASON=single full confirmation round after PR 8.0 rebase\n'
+    printf 'PURPOSE=post-rebase-confirmation\nMODE=full\nPROFILE=default\n'
+    [ "$cs_explicit" -eq 0 ] && emit_pending_mandatory_4r "$head" "$base_sha"
+    printf 'REASON=single full confirmation round after PR 8.0 rebase\n'
     return 0
   fi
 
@@ -2097,7 +2125,9 @@ cmd_next() {
   if [ "$CB_BLOCKS_ORDINARY" -eq 1 ]; then
     printf 'PURPOSE=stop\nMODE=stop\nSTOP_REQUIRED=1\nSTOP_REASON=max-cycles-reached\nCYCLES_IN_BRANCH=%s/%s\nCYCLES_STARTED=%s\nCYCLES_COMPLETED=%s\n' \
       "$CYCLES_USED" "$MAX_CYCLES" "$C_STARTED" "$C_COMPLETED"
-    [ "$cs_explicit" -eq 0 ] && emit_pending_mandatory_4r "$head" "$base_sha"
+    if [ "$cs_explicit" -eq 0 ] && { [ "$CB_OVER_BUDGET" -eq 0 ] || { [ "$(sget risk_pending_purpose)" = "post-rebase-confirmation" ] && [ -n "$(sget risk_pending_prev_bch)" ]; }; }; then
+      emit_pending_mandatory_4r "$head" "$base_sha"
+    fi
     printf 'REASON=branch reached hard cross-cycle budget (%s/%s) — run diagnose --base for executable exits (no new cycle)\n' \
       "$CYCLES_USED" "$MAX_CYCLES"
     return 0
@@ -2161,11 +2191,13 @@ cmd_next() {
         [ "$cs_explicit" -eq 0 ] && emit_pending_mandatory_4r "$head" "$base_sha"
         printf 'REASON=only 1 round left in cycle budget (%s/%s) — insufficient for step-back plus verification; run diagnose --base for executable exits\n' "$ric" "$MAX_ROUNDS"
       elif [ -n "$rb" ] && [ "$dsb" -lt "$ROUND_CAP" ]; then
-        printf 'PURPOSE=step-back\nMODE=step-back\nPROFILE=council\nREOPEN_BREACHED=%s\nREASON=per-class reopen breaker triggered (%s >= %s reopens since last step-back)\n' \
-          "$rb" "$rb" "$MAX_CLASS_REOPENS"
+        printf 'PURPOSE=step-back\nMODE=step-back\nPROFILE=council\nREOPEN_BREACHED=%s\n' "$rb"
+        [ "$cs_explicit" -eq 0 ] && emit_pending_mandatory_4r "$head" "$base_sha"
+        printf 'REASON=per-class reopen breaker triggered (%s >= %s reopens since last step-back)\n' "$rb" "$MAX_CLASS_REOPENS"
       else
         printf 'PURPOSE=step-back\nMODE=step-back\nPROFILE=council\n'
         [ -n "$rb" ] && printf 'REOPEN_BREACHED=%s\n' "$rb"
+        [ "$cs_explicit" -eq 0 ] && emit_pending_mandatory_4r "$head" "$base_sha"
         printf 'REASON=%s dirty rounds since last step-back (cap %s)\n' "$dsb" "$ROUND_CAP"
       fi
     else
@@ -5565,6 +5597,16 @@ cmd_diagnose() {
   elif [ -n "$(sget p1_appeal_pending_fp)" ]; then
     p1a_stale="$P1_APPEAL_VALID_ERR"
   fi
+  risk_exit_ok=0
+  if [ "$risk_ok" -eq 1 ]; then
+    if [ "$CB_OVER_BUDGET" -eq 0 ] || { [ "$(sget risk_pending_purpose)" = "post-rebase-confirmation" ] && [ -n "$(sget risk_pending_prev_bch)" ]; }; then
+      risk_exit_ok=1
+    fi
+  fi
+  p1a_exit_ok=0
+  if [ "$p1a_ok" -eq 1 ] && [ "$CB_OVER_BUDGET" -eq 0 ]; then
+    p1a_exit_ok=1
+  fi
   disp_fp=""; disp_cls=""
   if validate_dispute_pending_state "$head" "$base_sha"; then
     disp_fp=$(sget dispute_pending_fp)
@@ -5575,7 +5617,7 @@ cmd_diagnose() {
   [ -n "$disp_fp" ] && printf 'DISPUTE_FP=%s\nDISPUTE_CLASSES=%s\n' "$disp_fp" "$disp_cls"
   perl -e '
     use strict; use warnings;
-    my ($ledger, $max_reopens, $skip_p3, $rb, $risk_ok, $risk_fp, $risk_cls, $risk_stale, $p1a_ok, $p1a_fp, $p1a_cls, $p1a_stale, $max_cycles_hit) = @ARGV;
+    my ($ledger, $max_reopens, $skip_p3, $rb, $risk_ok, $risk_fp, $risk_cls, $risk_stale, $p1a_ok, $p1a_fp, $p1a_cls, $p1a_stale, $max_cycles_hit, $risk_exit_ok, $p1a_exit_ok) = @ARGV;
     my @lines;
     if (open(my $fh, "<:encoding(UTF-8)", $ledger)) {
       @lines = <$fh>;
@@ -5662,9 +5704,9 @@ cmd_diagnose() {
       $diag = "oversized-diff-p1-churn";
     }
 
-    my $exits = $risk_ok
+    my $exits = $risk_exit_ok
       ? "accept-risk-4r (P0=0, P1=0) | structural-redesign-or-split-pr | human-takeover"
-      : ($p1a_ok
+      : ($p1a_exit_ok
           ? "p1-downgrade-appeal-4r (P0=0, rounds_in_cycle>=3, user-confirmed only) | structural-redesign-or-split-pr | human-takeover"
           : "structural-redesign-or-split-pr | human-takeover");
 
@@ -5672,9 +5714,9 @@ cmd_diagnose() {
     if ($max_cycles_hit) {
       $underlying_diag = $diag;
       $diag = "max-cycles-reached";
-      if ($risk_ok) {
+      if ($risk_exit_ok) {
         $exits = "accept-risk-4r (P0=0, P1=0) | split-pr | human-takeover (no 3rd cycle)";
-      } elsif ($p1a_ok) {
+      } elsif ($p1a_exit_ok) {
         $exits = "p1-downgrade-appeal-4r (P0=0, rounds_in_cycle>=3, user-confirmed only) | split-pr | human-takeover (no 3rd cycle)";
       } else {
         $exits = "split-pr | human-takeover (no 3rd cycle)";
@@ -5705,7 +5747,7 @@ cmd_diagnose() {
     print "UNDERLYING_DIAGNOSIS=$underlying_diag\n" if length($underlying_diag);
     print "DIAGNOSIS=$diag\n";
     print "RECOMMENDED_EXITS=$exits\n";
-  ' -- "$LEDGER" "$MAX_CLASS_REOPENS" "$SKIP_P3" "$rb" "$risk_ok" "$risk_fp" "$risk_cls" "$risk_stale" "$p1a_ok" "$p1a_fp" "$p1a_cls" "$p1a_stale" "$max_cycles_hit"
+  ' -- "$LEDGER" "$MAX_CLASS_REOPENS" "$SKIP_P3" "$rb" "$risk_ok" "$risk_fp" "$risk_cls" "$risk_stale" "$p1a_ok" "$p1a_fp" "$p1a_cls" "$p1a_stale" "$max_cycles_hit" "$risk_exit_ok" "$p1a_exit_ok"
 }
 
 cmd_release_state() {

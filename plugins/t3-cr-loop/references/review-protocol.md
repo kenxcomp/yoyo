@@ -73,11 +73,11 @@ bash "$T3_STATE" next --base "$BASE"
 | Priority | Condition | `PURPOSE` | `PROFILE` / Action |
 |---|---|---|---|
 | 1 | Open `active_round_dir` | `resume` | Recover active slots (`3c`) |
-| 2 | `--purpose post-rebase-confirmation` | `post-rebase-confirmation` | `default` (`full`) |
+| 2 | `--purpose post-rebase-confirmation` | `post-rebase-confirmation` | `default` (`full`; if `next` also emits `RISK_PROMPT_MANDATORY=1` on untouched `HEAD`, run Step 4r first) |
 | 3 | Converged (`CONVERGENCE_RECORDED=1`, `POST_REBASE_READY=1`, or an eligible routine/strict result with `CONVERGENCE_RECORDED=0`) | `converged` | If `POST_REBASE_READY=1`, run `mark-converged --post-rebase --base "$BASE"`; if `CONVERGENCE_RECORDED=0` (ordinary), run `mark-converged --base "$BASE"`; if `CONVERGENCE_RECORDED=1` (incl. `POST_REBASE_CONFIRMED=1`), reuse `CONVERGED_HEAD`/`CONVERGED_BASE_SHA` directly without calling plain `mark-converged`; go to Step 8 |
 | 3b | Pending `4h` rule edits | `needs-human` | Read `edge-cases.md` Step 4h |
 | 3c | Pending `4r` confirm | `confirmation-full` | `default` (`full`) |
-| 3c2 / 3d / 4 | `MAX_CYCLES` / `MAX_ROUNDS` / `ROUND_CAP` / `MAX_CLASS_REOPENS` hit | `step-back` or `stop` | `council` (`step-back`) or read `edge-cases.md` Step 4c (`stop`, incl. `max-cycles-reached`; if `next` also emits `RISK_PROMPT_MANDATORY=1`, run Step 4r first on untouched `HEAD`) |
+| 3c2 / 3d / 4 | `MAX_CYCLES` / `MAX_ROUNDS` / `ROUND_CAP` / `MAX_CLASS_REOPENS` hit | `step-back` or `stop` | `council` (`step-back`) or read `edge-cases.md` Step 4c (`stop`, incl. `max-cycles-reached`); whenever `next` emits `RISK_PROMPT_MANDATORY=1` on untouched `HEAD` (on either `step-back` or `stop`), run Step 4r first |
 | 5 | `clean_streak == 1` | `confirmation-full` | `default` (`full`, convergence check only) |
 | 6 | New cycle / base switch / rewritten history | `initial-full` | `council` (`full`; if `next` also emits `RISK_PROMPT_MANDATORY=1` on untouched `HEAD`, run Step 4r first) |
 | 7 | `last_reviewed_head == HEAD` | `full` | `default` (`full`; if `next` also emits `RISK_PROMPT_MANDATORY=1` on untouched `HEAD`, run Step 4r first) |
