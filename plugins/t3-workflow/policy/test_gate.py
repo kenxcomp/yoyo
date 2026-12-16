@@ -2314,7 +2314,12 @@ def _segment_mutates_state_file(raw_seg, tokens, *, heredoc_body="", seg_cwd=Non
     if cmd0 == "perl":
         if any(t == "-i" or (t.startswith("-") and not t.startswith("--") and "i" in t[1:]) for t in args):
             return True
-        if "t3-workflow-state.json" in code_text and re.search(r"\b(?:unlink|rename|truncate|sysopen)\b|open\s*\([^)]*>", code_text):
+        perl_code = "\n".join(args) + ("\n" + heredoc_body if heredoc_body else "")
+        if "t3-workflow-state.json" in perl_code and re.search(
+            r"\b(?:unlink|rename|truncate|sysopen|chmod|chown|link|symlink|spew|spew_utf8|spew_raw|write_file|append_file)\b"
+            r"|\bopen\b[^;\n]*(?:'[^';\n]*(?:>|\+<)[^';\n]*'|\"[^\";\n]*(?:>|\+<)[^\";\n]*\"|q[qx]?\s*[^\w\s][^;\n]*(?:>|\+<))",
+            perl_code,
+        ):
             return True
         return False
     if cmd0 in ("python", "python3", "node", "ruby") or re.match(r"^python3\.\d+$", cmd0):
@@ -2330,6 +2335,7 @@ def _segment_mutates_state_file(raw_seg, tokens, *, heredoc_body="", seg_cwd=Non
             r"|\.(?:unlink|truncate)\s*\("
             r"|open\s*\([^,)]+,\s*(?:0[xXoObB][0-9a-fA-F]+|[1-9][0-9]*)\b"
             r"|open\s*\([^)]*['\"][rbtU]*[wax+][rwaxbtU+]*['\"]"
+            r"|\b(?:File|IO)\.open\b[^;\n]*['\"][rbtU]*[wax+][rwaxbtU+]*['\"]"
             r"|mode\s*=\s*['\"][rbtU]*[wax+][rwaxbtU+]*['\"]"
         )
         return bool(write_code_re.search(code_text))
