@@ -64,7 +64,7 @@ my $s = $run->{slots}{$slot};
 my $judge = $slot eq 'judge';
 my $mode = $arg{mode} // 'dispatch';
 if (exists $arg{'judge-protocol'}) {
-  die "judge-protocol only for judge dispatch\n" unless $judge && $mode eq 'dispatch';
+  die "judge-protocol only for judge\n" unless $judge;
   die "invalid judge-protocol\n" unless $arg{'judge-protocol'} =~ /\Av[23]\z/;
 }
 my $expected = { forks => 'completed_forks_pending', verify => 'completed_valid',
@@ -184,6 +184,7 @@ sub previous_forks {
   my @attempts = sort { $a <=> $b } keys %results;
   my %answered;
   my @context;
+  my $prior_proto;
   for my $n (@attempts) {
     my $entry = $results{$n};
     next if $entry->{invalid} && $n != $attempts[-1];
@@ -196,6 +197,7 @@ sub previous_forks {
       next;
     }
     my $prior = verified_reply($bytes, $expected);
+    $prior_proto = 'v' . $prior->{schema_version};
     die "expected pending v2/v3 judgment\n" unless ref($prior->{product_forks}) eq 'ARRAY' && @{$prior->{product_forks}}
       && ref($prior->{product_decisions}) eq 'ARRAY';
     my %echo = map { $_->{fork_id} => $_ } @{$prior->{product_decisions}};
@@ -214,14 +216,16 @@ sub previous_forks {
     }
   }
   check_anonymous(\@context);
-  return \@context;
+  return (\@context, $prior_proto);
 }
 
+my $inherited_proto;
 if ($judge && $att > 1) {
   my %answers = map { $_->{fork_id} => $_ } @{$header->{product_decisions} // []};
-  my $context = previous_forks(\%answers);
+  my ($context, $prior_proto) = previous_forks(\%answers);
   die "unknown product decision\n" if keys %answers;
   $header->{decision_context} = $context if $context && @$context;
+  $inherited_proto = $prior_proto if defined $prior_proto;
 }
 my $drift = compare_worktree_fp($run->{worktree_fp_start}, compute_worktree_fp($repo, $rel), {});
 die "worktree changed since prepare\n" if @$drift;
@@ -249,7 +253,7 @@ if ($mode ne 'dispatch') {
   print encode_compact($forks), "\n" or die "cannot write forks\n";
   exit;
 }
-my $judge_proto = $arg{'judge-protocol'} // 'v3';
+my $judge_proto = $arg{'judge-protocol'} // $inherited_proto // 'v3';
 my $prompt = $judge
   ? ($judge_proto eq 'v2' ? 'blind-judge-v2-prompt.md' : 'blind-judge-v3-prompt.md')
   : 'blind-design-prompt.md';

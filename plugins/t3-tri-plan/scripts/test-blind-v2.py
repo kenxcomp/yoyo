@@ -687,12 +687,27 @@ print('BAD_STDOUT=1')
                 bad = copy.deepcopy(forked)
                 bad['product_forks'][0]['trade_offs'] = bad_trade_offs
                 self.validate(bad, '--allow-forks', ok=False)
-        # Anonymity leak inside trade_offs array must fail closed.
-        leak = copy.deepcopy(forked)
-        leak['product_forks'][0]['trade_offs'] = ['正常取舍', 'Author: Claude']
-        self.validate(leak, '--allow-forks', ok=False)
+        # Anonymity leak inside trade_offs array (single element AND split across elements) must fail closed.
+        for bad_arr in [
+            ['正常取舍', 'Author: Claude'],
+            ['candidate-b →', 'Claude Sonnet recommends two steps'],
+        ]:
+            with self.subTest(leak_arr=bad_arr):
+                leak = copy.deepcopy(forked)
+                leak['product_forks'][0]['trade_offs'] = bad_arr
+                self.validate(leak, '--allow-forks', ok=False)
+                v3_leak_meta, v3_leak_md = self.make_v3(leak)
+                self.validate(dump_v3(v3_leak_meta, v3_leak_md), '--allow-forks', ok=False)
 
-        # Accepted file_line_evidence variants (colon, space, L, line, ranges, legacy colon without ext).
+        # Legacy v1 keeps trade_offs strictly string-only (rejects array, accepts string).
+        v1_arr = copy.deepcopy(forked)
+        del v1_arr['schema_version']
+        v1_arr['synthesis_body_markdown'] = 'Legacy'
+        self.validate(v1_arr, '--allow-forks', ok=False)
+        v1_arr['product_forks'][0]['trade_offs'] = '纯字符串取舍'
+        self.validate(v1_arr, '--allow-forks')
+
+        # Accepted file_line_evidence variants (shared across v2 and v3).
         for valid_ev in [
             'IOSCardReadOnlyCell.swift:519',
             'IOSCardReadOnlyCell.swift 519',
@@ -701,13 +716,22 @@ print('BAD_STDOUT=1')
             'Sources/App/IOSCardReadOnlyCell.swift Line 519-530',
             'Makefile:12',
             'src/my.file_v2.ts 42 (helper)',
+            '`a/b.pl` line 12',
+            '`a/b.pl` L12',
+            'a/b.pl, line 12',
+            'a/b.pl#L12',
+            'a/b.pl#L10-L20',
+            'a/b.pl lines 10-20',
+            'a/b.pl 10–20',
         ]:
             with self.subTest(valid_ev=valid_ev):
                 ok_obj = copy.deepcopy(self.obj)
                 ok_obj['fact_checks'][0]['file_line_evidence'] = valid_ev
                 self.validate(ok_obj)
+                ok_v3_meta, ok_v3_md = self.make_v3(ok_obj)
+                self.validate(dump_v3(ok_v3_meta, ok_v3_md))
 
-        # Bare numbers, non-extension words, numeric pseudo-extensions, zero lines, and cross-line splits must fail.
+        # Bare numbers, software versions, non-extension words, zero lines, and cross-line splits must fail in v2 & v3.
         for invalid_ev in [
             '519',
             'line 519',
@@ -716,6 +740,11 @@ print('BAD_STDOUT=1')
             'foo bar 519',
             'HTTP/1.1 200',
             'v1.2 519',
+            'Node.js 22.x documentation',
+            'Vue.js 3.4',
+            'Next.js 15.1.0',
+            'Node.js 22-rc1',
+            'Foo.swift 519-530-999',
             'IOSCardReadOnlyCell.swift 0',
             'IOSCardReadOnlyCell.swift L0',
             'IOSCardReadOnlyCell.swift line 0',
@@ -725,6 +754,8 @@ print('BAD_STDOUT=1')
                 bad_obj = copy.deepcopy(self.obj)
                 bad_obj['fact_checks'][0]['file_line_evidence'] = invalid_ev
                 self.validate(bad_obj, ok=False)
+                bad_v3_meta, bad_v3_md = self.make_v3(bad_obj)
+                self.validate(dump_v3(bad_v3_meta, bad_v3_md), ok=False)
 
     def test_strict_json_still_rejects_malformed_inputs(self):
         # Unescaped quote, trailing comma, markdown fence, BOM, invalid UTF-8 must all fail closed.
@@ -820,6 +851,13 @@ print('BAD_STDOUT=1')
             with self.subTest(bad_v3=name):
                 self.validate(payload, '--allow-forks', ok=False)
 
+        # Whitespace-padded delimiter line gives a specific delimiter diagnostic instead of a JSON error.
+        padded_delim = json.dumps(meta).encode() + b'\n' + V3_DELIMITER.encode() + b' \n' + rich_md.encode()
+        self.raw.write_bytes(padded_delim)
+        pad_out = self.command('perl', HERE / 'validate-blind-eval.pl', '--input', self.raw,
+                               '--candidates-manifest', self.manifest, '--allow-forks', ok=False)
+        self.assertIn(b'malformed v3 delimiter line', pad_out)
+
     def test_v3_real_transaction_forks_verify_lock_and_reveal(self):
         run_id = self.prepare()
         self.claim(run_id, 'judge')
@@ -847,7 +885,7 @@ print('BAD_STDOUT=1')
         res1 = self.submit(dump_v3(meta1, design1))
         self.assertEqual(res1['SLOT_STATE'], 'completed_forks_pending')
         self.assertEqual(self.project('--forks'), meta1['product_forks'])
-        self.project('--forks', '--judge-protocol', 'v2', ok=False)
+        self.assertEqual(self.project('--forks', '--judge-protocol', 'v3'), meta1['product_forks'])
         self.state('commit-phase2a', ok=False)
 
         # Attempt 2 with user decision and rich unescaped Markdown in v3 split payload.
@@ -867,6 +905,7 @@ print('BAD_STDOUT=1')
         self.assertEqual(res2['SLOT_STATE'], 'completed_valid')
         self.project('--verify', ok=False)
         self.project('--verify', '--decisions', decisions)
+        self.project('--verify', '--decisions', decisions, '--judge-protocol', 'v3')
 
         slot_file = Path(res2['RESULT_FILE'])
         frozen = slot_file.read_bytes()
@@ -888,6 +927,29 @@ print('BAD_STDOUT=1')
         final_synth = (self.plans / 'synthesis.md').read_bytes()
         self.assertTrue(final_synth.startswith(locked_prefix))
         self.assertIn(b'## Attribution Reveal', final_synth[len(locked_prefix):])
+
+    def test_v2_fallback_retained_across_fork_retry(self):
+        run_id = self.prepare()
+        self.claim(run_id, 'judge')
+        out_v2 = self.command('perl', HERE / 'blind-role.pl', '--repo', self.repo, '--task',
+                              self.task, '--marker', self.marker, '--judge-protocol', 'v2')
+        self.assertNotIn(V3_DELIMITER.encode(), out_v2)
+        header = self.project('--judge-protocol', 'v2')
+        first = copy.deepcopy(self.obj)
+        first['candidate_set'] = header['candidate_set']
+        first['product_forks'] = [dict(id='P1', question='旧条目怎么办？',
+                                       options=['保留', '移除'], trade_offs=['兼容旧版', '简化逻辑'])]
+        first['product_decisions'] = []
+        self.submit(dump(first))
+        self.assertEqual(self.project('--forks', '--judge-protocol', 'v2'), first['product_forks'])
+        # Next attempt without --judge-protocol automatically inherits v2 from attempt 1's receipt.
+        self.claim(run_id, 'judge')
+        decisions = self.tmp / 'decisions-v2-fallback.json'
+        decisions.write_bytes(dump(self.obj['product_decisions']))
+        out_next = self.command('perl', HERE / 'blind-role.pl', '--repo', self.repo, '--task',
+                                self.task, '--marker', self.marker, '--decisions', decisions)
+        self.assertNotIn(V3_DELIMITER.encode(), out_next)
+        self.assertIn(b'schema_version = integer 2', out_next)
 
 
 if __name__ == '__main__':

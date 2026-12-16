@@ -91,6 +91,8 @@ sub prepare_blind_input {
     my ($meta, $design_text) = split_v3_raw($input_bytes);
     return (3, $meta, $input_bytes, 0, $design_text);
   }
+  die "malformed v3 delimiter line (surrounding whitespace)\n"
+    if $text =~ /(?:^|\n)[ \t]*\Q$V3_DELIMITER\E[ \t]*\r?(?=\n|\z)/;
 
   my $root = decode_strict_typed($input_bytes);
   return (1, $root, $input_bytes, 0, undef)
@@ -124,6 +126,8 @@ sub check_anonymous {
   my ($text) = @_;
   if (ref($text) eq 'ARRAY') {
     check_anonymous($_) for @$text;
+    my @strs = grep { defined($_) && !ref($_) } @$text;
+    check_anonymous(join("\n", @strs)) if @strs > 1;
     return;
   }
   if (ref($text) eq 'HASH') {

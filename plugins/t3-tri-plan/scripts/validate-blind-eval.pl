@@ -153,9 +153,9 @@ my $STRICT_FILE_LINE_RE = qr/
   (?:
     [^\s:]+:[1-9][0-9]*(?![0-9])
     |
-    (?:[^\s:\/`(\["',;]+\/)*[^\s:\/.`(\["',;][^\s:\/`(\["',;]*\.[A-Za-z][A-Za-z0-9_]*
-    (?::L?|[ \t]+(?:[Ll]ine[ \t]+|L)?)
-    [1-9][0-9]*(?![0-9])
+    (?:[^\s:\/`(\["',;]+\/)*[^\s:\/.`(\["',;][^\s:\/`(\["',;]*\.[A-Za-z][A-Za-z0-9_]*`?
+    (?::L?|\#L|,?[ \t]+(?:[Ll]ines?[ \t]+|L)?)
+    [1-9][0-9]*(?:[-\x{2013}]L?[1-9][0-9]*)?(?![0-9A-Za-z_.\-\x{2013}])
   )
 /x;
 
@@ -293,7 +293,11 @@ for my $i (0 .. $#$pf_arr) {
     my $option = req_str($opts->[$j], "product_forks[$i].options[$j]", 1);
     fail("duplicate product option") if $strict_v && $options{$option}++;
   }
-  req_str_or_str_arr($pf->{trade_offs}, "product_forks[$i].trade_offs");
+  if ($strict_v) {
+    req_str_or_str_arr($pf->{trade_offs}, "product_forks[$i].trade_offs");
+  } else {
+    req_str($pf->{trade_offs}, "product_forks[$i].trade_offs", 1);
+  }
 }
 if (!$allow_forks && @$pf_arr > 0) {
   fail("product_forks must be resolved and empty before locking Phase 2a (" . scalar(@$pf_arr) . " unresolved)");
