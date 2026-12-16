@@ -3464,6 +3464,90 @@ JSON
   [ "$(printf '%s\n' "$out_ldsb_c2" | kv DIRTY_SINCE_STEP_BACK)" = "1/2" ] || exit 184
   printf 'ldsb3\n' >> app.txt && git commit -qam ldsb3
   [ "$(bash "$ST" next --base main | kv PURPOSE)" = "incremental" ] || exit 185
+
+  # 16i. C2/C3: 2/2 explicit post-rebase next & 4d adjudicate-scope P1->P2 both emit RISK_PROMPT_MANDATORY=1 + STOP_REQUIRED=1; 3/2 explicit next suppresses ordinary 4r
+  git checkout -q -b feat/s16-pr-4d-cap main
+  printf 'p4d1\n' >> app.txt && git commit -qam p4d1
+  bash "$ST" init >/dev/null || exit 186
+  run_r16 initial-full full "$F16_CLEAN" p4d1a >/dev/null || exit 187
+  run_r16 confirmation-full full "$F16_CLEAN" p4d1b >/dev/null || exit 188
+  bash "$ST" mark-converged --base main >/dev/null || exit 189
+  printf 'p4d2\n' >> app.txt && git commit -qam p4d2
+  run_r16 initial-full full "$F16_CLEAN" p4d2a >/dev/null || exit 190
+  run_r16 confirmation-full full "$F16_CLEAN" p4d2b >/dev/null || exit 191
+  bash "$ST" mark-converged --base main >/dev/null || exit 192
+  git checkout -q main
+  printf 'main_s16i\n' > main_s16i.txt && git add main_s16i.txt && git commit -qm main_s16i
+  git checkout -q feat/s16-pr-4d-cap
+  git rebase -q main || exit 193
+  out_p4d=$(run_r16 post-rebase-confirmation full "$F16_P1_P2" p4d_pr) || exit 194
+  dfp_p4d=$(printf '%s\n' "$out_p4d" | kv DISPUTE_FP)
+  adj_p4d=$(bash "$ST" adjudicate-scope "$dfp_p4d" --classes C1 --decision out-of-scope --user-confirmed \
+    --reason "outside threat model" --evidence "app.txt:1" --scope-boundary "local CLI" --base main) || exit 195
+  [ "$(printf '%s\n' "$adj_p4d" | kv RISK_PROMPT_MANDATORY)" = "1" ] || exit 196
+  [ "$(printf '%s\n' "$adj_p4d" | kv STOP_REQUIRED)" = "1" ] || exit 197
+  [ "$(printf '%s\n' "$adj_p4d" | kv STOP_REASON)" = "max-cycles-reached" ] || exit 198
+  [ "$(printf '%s\n' "$adj_p4d" | kv NEXT_ACTION)" = "accept-risk-4r" ] || exit 199
+  nx_p4d_exp=$(bash "$ST" next --base main --purpose post-rebase-confirmation) || exit 200
+  [ "$(printf '%s\n' "$nx_p4d_exp" | kv RISK_PROMPT_MANDATORY)" = "1" ] || exit 201
+  [ "$(printf '%s\n' "$nx_p4d_exp" | kv STOP_REQUIRED)" = "1" ] || exit 202
+  [ "$(printf '%s\n' "$nx_p4d_exp" | kv STOP_REASON)" = "max-cycles-reached" ] || exit 203
+  # 3/2 over-budget ordinary cycle with pending mandatory 4r: explicit post-rebase next ALSO hides un-convergeable ordinary 4r
+  git checkout -q feat/s16-ov-diag
+  h_ov3c=$(git rev-parse HEAD); printf 'ov6\n' >> app.txt && git commit -qam ov6
+  CR_LOOP_MAX_CYCLES=0 CR_LOOP_ROUND_CAP=10 run_r16 incremental incremental "$F16_P2" ov3d "$h_ov3c" >/dev/null || exit 204
+  [ -z "$(bash "$ST" next --base main | kv RISK_PROMPT_MANDATORY)" ] || exit 205
+  [ -z "$(bash "$ST" next --base main --purpose post-rebase-confirmation | kv RISK_PROMPT_MANDATORY)" ] || exit 206
+
+  # 16j. C5: legacy routine convergence -> same-HEAD dirty confirmation-full P2 + accept-risk -> strict convergence (+ duplicate retry) migrates as 1/2
+  git checkout -q -b feat/s16-legacy-esc-4r main
+  printf 'le4r1\n' >> app.txt && git commit -qam le4r1
+  bash "$ST" init --routine --tier standard >/dev/null || exit 207
+  po_le4r=$(bash "$ST" prepare --purpose initial-full --mode full --base main --slots s1,s2 --owner "$OWNER") || exit 208
+  rd_le4r=$(printf '%s\n' "$po_le4r" | kv ROUND_DIR)
+  bash "$ST" claim-slot "$rd_le4r" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null || exit 209
+  bash "$ST" record-dispatch "$rd_le4r" --slot s1 --attempt 1 --owner "$OWNER" --task-id t_le4ra --child-thread-id ct_le4ra >/dev/null || exit 210
+  bash "$ST" record-result "$rd_le4r" --slot s1 --attempt 1 --owner "$OWNER" --task-id t_le4ra --input "$F16_CLEAN" >/dev/null || exit 211
+  bash "$ST" claim-slot "$rd_le4r" --slot s2 --attempt 1 --owner "$OWNER" --provider antigravity --model gemini-4-neon --options-json '{}' >/dev/null || exit 212
+  bash "$ST" record-dispatch "$rd_le4r" --slot s2 --attempt 1 --owner "$OWNER" --task-id t_le4rb --child-thread-id ct_le4rb >/dev/null || exit 213
+  bash "$ST" record-result "$rd_le4r" --slot s2 --attempt 1 --owner "$OWNER" --task-id t_le4rb --input "$F16_CLEAN" >/dev/null || exit 214
+  bash "$ST" finish "$rd_le4r" --merged "$F16_CLEAN" >/dev/null || exit 215
+  bash "$ST" mark-converged --base main >/dev/null || exit 216
+  bash "$ST" init --tier high-risk >/dev/null || exit 217
+  out_le4r_d=$(run_r16 confirmation-full full "$F16_P2" le4r2) || exit 218
+  rfp_le4r=$(printf '%s\n' "$out_le4r_d" | kv RISK_FP)
+  bash "$ST" accept-risk "$rfp_le4r" --all --base main --reason "user accepted narrow P2 on escalation" >/dev/null || exit 219
+  bash "$ST" mark-converged --base main >/dev/null || exit 220
+  led_le4r=$(bash "$ST" paths | kv LEDGER)
+  sf_le4r=$(bash "$ST" paths | kv STATE)
+  # Also append a duplicate legacy strict convergence retry from the same cumulative round (rounds so far: 2)
+  sh_le4r=$(git rev-parse --short HEAD)
+  printf '\n## Converged at %s — 2026-01-01T00:00:00Z (rounds so far: 2, step-backs: 0)\n' "$sh_le4r" >> "$led_le4r"
+  grep -vE '^(cycles_started|cycles_completed|cycle_resets_acked|cycle_open)=' "$sf_le4r" > "$sf_le4r.tmp" && mv "$sf_le4r.tmp" "$sf_le4r"
+  printf 'le4r2\n' >> app.txt && git commit -qam le4r2
+  [ "$(bash "$ST" next --base main | kv PURPOSE)" = "initial-full" ] || exit 221
+  grep -q '^cycles_completed=1$' "$sf_le4r" || exit 222
+
+  # 16k. C11: post-rebase-confirmation reopen does NOT count toward next ordinary cycle's MAX_CLASS_REOPENS breaker
+  git checkout -q -b feat/s16-pr-reopen main
+  printf 'prro1\n' >> app.txt && git commit -qam prro1
+  bash "$ST" init --tier high-risk >/dev/null || exit 223
+  run_r16 initial-full full "$F16_P2" prro1a >/dev/null || exit 224
+  h_prro1=$(git rev-parse HEAD); printf 'prro2\n' >> app.txt && git commit -qam prro2
+  run_r16 incremental incremental "$F16_CLEAN" prro1b "$h_prro1" >/dev/null || exit 225
+  run_r16 confirmation-full full "$F16_CLEAN" prro1c >/dev/null || exit 226
+  bash "$ST" mark-converged --base main >/dev/null || exit 227
+  git checkout -q main
+  printf 'main_s16k\n' > main_s16k.txt && git add main_s16k.txt && git commit -qm main_s16k
+  git checkout -q feat/s16-pr-reopen
+  git rebase -q main || exit 228
+  run_r16 post-rebase-confirmation full "$F16_P2_REO" prro_pr >/dev/null || exit 229
+  printf 'prro3\n' >> app.txt && git commit -qam prro3
+  out_prro_c2=$(run_r16 initial-full full "$F16_P2_REO" prro2a) || exit 230
+  [ -z "$(printf '%s\n' "$out_prro_c2" | kv REOPEN_BREACHED)" ] || exit 231
+  printf 'prro4\n' >> app.txt && git commit -qam prro4
+  [ "$(bash "$ST" next --base main | kv PURPOSE)" = "incremental" ] || exit 232
+  [ "$(bash "$ST" diagnose --base main | kv TOP_REOPENED_CLASSES)" = "C1(1)" ] || exit 233
 )
 expect "section 17 unified cycle authority, post-rebase resume/idempotency, pending 4r recovery, legacy migration, and routine escalation" "0" "$?"
 

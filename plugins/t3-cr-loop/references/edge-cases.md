@@ -89,6 +89,8 @@ Use this gate at **any** dirty round (Round 1+, single-reviewer or council, `P0`
    - `converged` (`full` / `step-back` with zero blocking findings left): run `mark-converged` (or `mark-converged --post-rebase` inside PR 8.0) → Step 8.
    - `confirmation-full` (`incremental` with zero blocking findings left): return to Step 3 for 1 `confirmation-full` round (carrying the updated ledger + `scope-whitelist.md`).
    - `needs-human`: proceed to **4h** (`ack-rules`).
+   - `accept-risk-4r` (`RISK_PROMPT_MANDATORY=1` for remaining P2-only findings, incl. `post-rebase-confirmation` at branch cycle cap where `STOP_REQUIRED=1` + `STOP_REASON=max-cycles-reached` are also emitted): immediately enter **4r** on untouched `HEAD` (at branch cycle cap, only `(A) accept-risk --all` closes via `--post-rebase`; otherwise route to **4c**).
+   - `stop` (`STOP_REQUIRED=1`): enter **4c** on untouched `HEAD`.
    - `fix-remaining` / `fix-must-fix`: fix remaining blocking classes in Step 5 (or enter **4r** if `RISK_ACCEPTABLE=1` is emitted for remaining P2s).
 
 ---

@@ -275,34 +275,39 @@ parse_legacy_ledger_cycles() {
   perl -e '
     use strict; use warnings;
     my ($led, $st) = @ARGV;
-    my %seen_conv;
-    my ($extra_conv, $open_ord, $had_rounds_after_conv, $had_ack_reset) = (0, 0, 0, 0);
-    my ($last_routine_head, $only_same_head_confirm) = ("", 0);
+    my %seen_rounds;
+    my ($completed, $open_ord, $had_rounds_after_conv, $had_ack_reset) = (0, 0, 0, 0);
+    my ($last_routine_head, $only_same_head_confirm, $confirm_dirty_pending_accept) = ("", 0, 0);
     if (length($led) && -f $led && !-l $led && open(my $lf, "<:encoding(UTF-8)", $led)) {
       while (my $l = <$lf>) {
         if ($l =~ /^- note .*?: cycle-budget-reset \(/) {
           $had_ack_reset = 1;
-          %seen_conv = (); $extra_conv = 0; $open_ord = 0; $had_rounds_after_conv = 0;
-          $last_routine_head = ""; $only_same_head_confirm = 0;
+          %seen_rounds = (); $completed = 0; $open_ord = 0; $had_rounds_after_conv = 0;
+          $last_routine_head = ""; $only_same_head_confirm = 0; $confirm_dirty_pending_accept = 0;
         } elsif ($l =~ /^## Converged at ([0-9a-f]+)\b/) {
           my $conv_head = $1;
           my $is_routine = ($l =~ /\broutine:/) ? 1 : 0;
-          if (!$is_routine && length($last_routine_head) && $conv_head eq $last_routine_head && $only_same_head_confirm) {
+          my $rsf = ($l =~ /\(rounds so far:\s*(\d+)\b/) ? "r:$1" : "";
+          if (length($rsf) && $seen_rounds{$rsf}) {
+            # Duplicate retry of mark-converged on the same cumulative round — already counted or merged.
+          } elsif (!$is_routine && length($last_routine_head) && $conv_head eq $last_routine_head
+                   && $only_same_head_confirm && !$confirm_dirty_pending_accept) {
             # Same-HEAD routine->strict policy upgrade continues the same cycle (do not double-count).
+            $seen_rounds{$rsf} = 1 if length($rsf);
             $last_routine_head = "";
             $only_same_head_confirm = 0;
+            $confirm_dirty_pending_accept = 0;
           } else {
-            if ($l =~ /\(rounds so far:\s*(\d+)\b/) {
-              $seen_conv{"r:$1"} = 1;
-            } else {
-              $extra_conv++;
-            }
+            $seen_rounds{$rsf} = 1 if length($rsf);
+            $completed++;
             if ($is_routine) {
               $last_routine_head = $conv_head;
               $only_same_head_confirm = 1;
+              $confirm_dirty_pending_accept = 0;
             } else {
               $last_routine_head = "";
               $only_same_head_confirm = 0;
+              $confirm_dirty_pending_accept = 0;
             }
           }
           $open_ord = 0;
@@ -313,18 +318,26 @@ parse_legacy_ledger_cycles() {
           $had_rounds_after_conv = 1;
           if ($purp ne "post-rebase-confirmation") {
             if (length($last_routine_head) && $purp eq "confirmation-full" && $rhead eq $last_routine_head
-                && $only_same_head_confirm && $l !~ / (?:\x{2014}|--?) dirty \(/) {
-              # Clean/needs-human confirmation-full on same HEAD during routine->strict upgrade
+                && $only_same_head_confirm) {
+              if ($l =~ / (?:\x{2014}|--?) dirty \(/) {
+                $confirm_dirty_pending_accept = 1;
+                $open_ord = 1;
+              } else {
+                $confirm_dirty_pending_accept = 0;
+              }
             } else {
               $open_ord = 1;
               $only_same_head_confirm = 0;
+              $confirm_dirty_pending_accept = 0;
             }
           }
+        } elsif ($confirm_dirty_pending_accept && $l =~ /^- note .*?: (?:accepted-risk|scope-excluded) \(/) {
+          $confirm_dirty_pending_accept = 0;
+          $open_ord = 0;
         }
       }
       close $lf;
     }
-    my $completed = scalar(keys %seen_conv) + $extra_conv;
     my %st_kv;
     if (length($st) && -f $st && !-l $st && open(my $sf, "<:raw", $st)) {
       while (my $l = <$sf>) {
@@ -532,9 +545,14 @@ eval_cycle_budget() {
 emit_pending_mandatory_4r() {
   _epm_head="$1"; _epm_base="${2:-}"
   if [ "$(sget risk_pending_mandatory)" = "1" ] && validate_risk_pending_state "$_epm_head" "$_epm_base"; then
-    printf 'RISK_ACCEPTABLE=1\nRISK_PROMPT_MANDATORY=1\nRISK_FP=%s\nRISK_CLASSES=%s\n' \
-      "$(sget risk_pending_fp)" "$(sget risk_pending_classes)"
+    _epm_rpurp=$(sget risk_pending_purpose)
+    if [ "${CB_OVER_BUDGET:-0}" -eq 0 ] || { [ "$_epm_rpurp" = "post-rebase-confirmation" ] && [ -n "$(sget risk_pending_prev_bch)" ]; }; then
+      printf 'RISK_ACCEPTABLE=1\nRISK_PROMPT_MANDATORY=1\nRISK_FP=%s\nRISK_CLASSES=%s\n' \
+        "$(sget risk_pending_fp)" "$(sget risk_pending_classes)"
+      return 0
+    fi
   fi
+  return 1
 }
 
 with_branch_lock() {
@@ -1709,6 +1727,9 @@ compute_reopen_breached() {
       if ($l =~ /^## Round \d+ (?:\x{2014}|--?) step-back\b/) {
         # Step-back resets the per-class reopen window and does not count its own pre-fix listing.
         %reopens = (); %round_seen = (); $in_round = 0;
+      } elsif ($l =~ /^## Round \d+ (?:\x{2014}|--?) [a-z-]+ \(([^)]+)\)/) {
+        $in_round = ($1 eq "post-rebase-confirmation") ? 0 : 1;
+        %round_seen = ();
       } elsif ($l =~ /^## Round /) {
         $in_round = 1; %round_seen = ();
       } elsif ($l =~ /^## /) {
@@ -2075,7 +2096,16 @@ cmd_next() {
   # Priority 2: explicit post-rebase confirmation
   if [ "$purpose_arg" = "post-rebase-confirmation" ]; then
     printf 'PURPOSE=post-rebase-confirmation\nMODE=full\nPROFILE=default\n'
-    [ "$cs_explicit" -eq 0 ] && emit_pending_mandatory_4r "$head" "$base_sha"
+    if [ "$cs_explicit" -eq 0 ]; then
+      _p2_cs=$(effective_persisted_streak "$head" "$base_sha")
+      eval_cycle_budget "$head" "$base_sha" "$_p2_cs" "post-rebase-confirmation"
+      if emit_pending_mandatory_4r "$head" "$base_sha"; then
+        if [ "$MAX_CYCLES" -gt 0 ] && [ "$CYCLES_USED" -ge "$MAX_CYCLES" ] && [ "$(sget risk_pending_purpose)" = "post-rebase-confirmation" ]; then
+          printf 'STOP_REQUIRED=1\nSTOP_REASON=max-cycles-reached\nCYCLES_IN_BRANCH=%s/%s\nCYCLES_STARTED=%s\nCYCLES_COMPLETED=%s\n' \
+            "$CYCLES_USED" "$MAX_CYCLES" "$C_STARTED" "$C_COMPLETED"
+        fi
+      fi
+    fi
     printf 'REASON=single full confirmation round after PR 8.0 rebase\n'
     return 0
   fi
@@ -4834,8 +4864,32 @@ cmd_adjudicate_scope() {
       "$adj_csv" "$decision_arg" "$rem_all" "$next_dfp"
     [ "$wl_updated" -eq 1 ] && printf 'SCOPE_WHITELIST_UPDATED=1\nSCOPE_BOUNDARY=%s\n' "$scope_clean"
     [ -n "$auto_sess_clean" ] && printf 'AUTONOMOUS_SESSION=%s\n' "$auto_sess_clean"
-    [ -n "$nrk_fp" ] && printf 'RISK_ACCEPTABLE=1\nRISK_CLASSES=%s\nRISK_FP=%s\n' "$nrk_classes" "$nrk_fp"
-    printf 'NEXT_ACTION=fix-remaining\n'
+    _adj_next="fix-remaining"
+    _adj_stop=0
+    branch_cycle_counts
+    if [ -n "$nrk_fp" ]; then
+      printf 'RISK_ACCEPTABLE=1\nRISK_CLASSES=%s\nRISK_FP=%s\n' "$nrk_classes" "$nrk_fp"
+      if [ "$nrk_mand" = "1" ]; then
+        if [ "$MAX_CYCLES" -gt 0 ] && [ "$CYCLES_USED" -gt "$MAX_CYCLES" ] && ! { [ "$dpurpose" = "post-rebase-confirmation" ] && [ -n "$nrk_pbch" ]; }; then
+          _adj_stop=1
+          _adj_next="stop"
+        else
+          printf 'RISK_PROMPT_MANDATORY=1\n'
+          _adj_next="accept-risk-4r"
+          if [ "$MAX_CYCLES" -gt 0 ] && [ "$CYCLES_USED" -ge "$MAX_CYCLES" ] && [ "$dpurpose" = "post-rebase-confirmation" ]; then
+            _adj_stop=1
+          fi
+        fi
+      fi
+    elif [ "$MAX_CYCLES" -gt 0 ] && { [ "$CYCLES_USED" -gt "$MAX_CYCLES" ] || { [ "$dpurpose" = "post-rebase-confirmation" ] && [ "$CYCLES_USED" -ge "$MAX_CYCLES" ]; }; }; then
+      _adj_stop=1
+      _adj_next="stop"
+    fi
+    if [ "$_adj_stop" -eq 1 ]; then
+      printf 'STOP_REQUIRED=1\nSTOP_REASON=max-cycles-reached\nCYCLES_IN_BRANCH=%s/%s\nCYCLES_STARTED=%s\nCYCLES_COMPLETED=%s\n' \
+        "$CYCLES_USED" "$MAX_CYCLES" "$C_STARTED" "$C_COMPLETED"
+    fi
+    printf 'NEXT_ACTION=%s\n' "$_adj_next"
     return 0
   fi
 
@@ -5666,7 +5720,7 @@ cmd_diagnose() {
       } elsif ($in_round && $l =~ /^### (C\d+)\s+\(reopened\)\s+\[(P[0-3])\]/) {
         next if $skip_p3 eq "1" && $2 eq "P3";
         $cur_has_blocking_reopen = 1;
-        $reopens_cycle{$1}++ unless $round_seen{$1}++;
+        $reopens_cycle{$1}++ if $cur_purpose ne "post-rebase-confirmation" && !$round_seen{$1}++;
       } elsif ($in_round && $l =~ /^#### Rule-file edits awaiting a person \(fingerprint ([0-9a-f]+)\)/) {
         $cur_nh_fp = $1;
       } elsif ($l =~ /^- note .*?: rule-file edits approved by a person \(fingerprint ([0-9a-f]+)\)/) {
