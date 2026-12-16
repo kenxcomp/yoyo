@@ -20,7 +20,7 @@ use lib "$Bin/lib";
 use Digest::SHA qw(sha256_hex);
 use Fcntl qw(O_WRONLY O_CREAT O_EXCL);
 use StrictJson qw(decode_strict_typed load_json_file unwrap_typed encode_canonical);
-use BlindReport qw(prepare_v2 freeze_v2);
+use BlindReport qw(prepare_blind_input freeze_v2 freeze_v3);
 binmode STDOUT, ':encoding(UTF-8)';
 binmode STDERR, ':encoding(UTF-8)';
 
@@ -42,15 +42,15 @@ fail("--candidates-manifest is required") unless defined $cand_manifest_path && 
 my $expected_cands = eval { load_json_file($cand_manifest_path) };
 fail("invalid candidates-manifest: $@") if $@ || ref $expected_cands ne 'HASH' || !keys %$expected_cands;
 
-my $input_bytes;
-my $root = eval {
+my ($input_bytes, $ver, $root, $raw, $replay, $design_text);
+eval {
   open(my $fh, '<:raw', $input_path) or die "cannot open input: $!";
   local $/;
   $input_bytes = <$fh>;
   close $fh or die "cannot close input: $!";
-  decode_strict_typed($input_bytes);
+  ($ver, $root, $raw, $replay, $design_text) = prepare_blind_input($input_bytes, $allow_forks);
 };
-fail("JSON parse error: $@") if $@;
+fail("invalid blind-eval payload: $@") if $@;
 
 sub fail {
   my ($msg) = @_;
@@ -96,18 +96,32 @@ sub req_bool_true {
   return 1;
 }
 
-my $v2 = $root->[0] eq 'obj' && exists $root->[1]{schema_version};
-my ($raw, $replay);
-if ($v2) {
-  ($root, $raw, $replay) = eval { prepare_v2($root, $input_bytes, $allow_forks) };
-  fail("invalid v2 receipt: $@") if $@;
+sub req_str_or_str_arr {
+  my ($node, $ctx) = @_;
+  fail("$ctx must be a string or non-empty array of strings")
+    unless $node && ($node->[0] eq 'str' || $node->[0] eq 'arr');
+  if ($node->[0] eq 'str') {
+    return req_str($node, $ctx, 1);
+  }
+  my $a = req_arr($node, $ctx, 1);
+  for my $k (0 .. $#$a) {
+    req_str($a->[$k], "${ctx}[$k]", 1);
+  }
+  return $a;
 }
+
+my $strict_v = $ver >= 2;
 my @TOP_REQ = qw(
   candidate_set fact_checks axis_matrix primary_winner winner_rationale
   eliminated cherry_picks rejected_ideas product_forks product_decisions
-  initial_design_markdown
 );
-push @TOP_REQ, $v2 ? 'schema_version' : 'synthesis_body_markdown';
+if ($ver == 1) {
+  push @TOP_REQ, qw(synthesis_body_markdown initial_design_markdown);
+} elsif ($ver == 2) {
+  push @TOP_REQ, qw(schema_version initial_design_markdown);
+} else {
+  push @TOP_REQ, 'schema_version';
+}
 my $top = req_obj($root, 'root', \@TOP_REQ, []);
 
 # 1. Validate candidate_set against manifest 1-to-1.
@@ -116,7 +130,7 @@ my %got_cands;
 for my $i (0 .. $#$cset_arr) {
   my $c = req_obj($cset_arr->[$i], "candidate_set[$i]", [qw(slot sha256)], []);
   my $slot = req_str($c->{slot}, "candidate_set[$i].slot", 1);
-  fail("invalid anonymous candidate slot") if $v2 && $slot !~ /\Acandidate-[a-z]\z/;
+  fail("invalid anonymous candidate slot") if $strict_v && $slot !~ /\Acandidate-[a-z]\z/;
   my $sha  = req_str($c->{sha256}, "candidate_set[$i].sha256", 1);
   fail("candidate_set[$i].sha256 must be 64-char lowercase hex") unless $sha =~ /\A[0-9a-f]{64}\z/;
   fail("duplicate slot '$slot' in candidate_set") if exists $got_cands{$slot};
@@ -135,6 +149,16 @@ for my $gslot (sort keys %got_cands) {
 my $fc_arr = req_arr($top->{fact_checks}, 'fact_checks', 1);
 my (%fc_by_id, %checked_slots);
 my %VALID_FC_STATUS = map { $_ => 1 } qw(CONFIRMED REFUTED UNVERIFIED);
+my $STRICT_FILE_LINE_RE = qr/
+  (?:
+    [^\s:]+:[1-9][0-9]*(?![0-9])
+    |
+    (?:[^\s:\/`(\["',;]+\/)*[^\s:\/.`(\["',;][^\s:\/`(\["',;]*\.[A-Za-z][A-Za-z0-9_]*
+    (?::L?|[ \t]+(?:[Ll]ine[ \t]+|L)?)
+    [1-9][0-9]*(?![0-9])
+  )
+/x;
+
 for my $i (0 .. $#$fc_arr) {
   my $fc = req_obj($fc_arr->[$i], "fact_checks[$i]", [qw(id candidate_slot claim status file_line_evidence)], []);
   my $id   = req_str($fc->{id}, "fact_checks[$i].id", 1);
@@ -147,15 +171,15 @@ for my $i (0 .. $#$fc_arr) {
   fail("fact_checks[$i].status '$st' invalid") unless $VALID_FC_STATUS{$st};
   if ($st eq 'CONFIRMED' || $st eq 'REFUTED') {
     fail("fact_checks[$i] must cite file:line")
-      if $v2 && $ev !~ /[^\s:]+:[1-9][0-9]*(?![0-9])/;
+      if $strict_v && $ev !~ $STRICT_FILE_LINE_RE;
     fail("fact_checks[$i] ($id) with status $st must provide non-empty file_line_evidence") unless $ev =~ /\S/;
     fail("fact_checks[$i] ($id) file_line_evidence must cite a concrete file/line or path")
-      unless $v2 || $ev =~ /(?:[A-Za-z0-9_.\-\/]+\.[A-Za-z0-9_]+(?::\d+)?|:[0-9]+)/;
+      unless $strict_v || $ev =~ /(?:[A-Za-z0-9_.\-\/]+\.[A-Za-z0-9_]+(?::\d+)?|:[0-9]+)/;
   }
   $checked_slots{$slot} = 1;
   $fc_by_id{$id} = { id => $id, candidate_slot => $slot, claim => $clm, status => $st, file_line_evidence => $ev };
 }
-fail("fact_checks must cover every candidate") if $v2 && keys(%checked_slots) != keys(%got_cands);
+fail("fact_checks must cover every candidate") if $strict_v && keys(%checked_slots) != keys(%got_cands);
 
 # 3. Validate 12-axis matrix.
 my @AXES = qw(
@@ -220,7 +244,7 @@ for my $i (0 .. $#$cp_arr) {
   fail("cherry_picks[$i] references fact_check '$fcid' with status '$fc->{status}' (must be CONFIRMED)")
     unless $fc->{status} eq 'CONFIRMED';
 
-  if ($v2) {
+  if ($strict_v) {
     fail("cherry_picks[$i].evidence_quote must be an exact excerpt from '$fcid'")
       unless index($fc->{claim}, $quote) >= 0 || index($fc->{file_line_evidence}, $quote) >= 0;
     next;
@@ -261,15 +285,15 @@ my $pf_arr = req_arr($top->{product_forks}, 'product_forks', 0);
 for my $i (0 .. $#$pf_arr) {
   my $pf = req_obj($pf_arr->[$i], "product_forks[$i]", [qw(id question options trade_offs)], []);
   my $id = req_str($pf->{id}, "product_forks[$i].id", 1);
-  fail("duplicate product fork ID") if $v2 && $fork_ids{$id}++;
+  fail("duplicate product fork ID") if $strict_v && $fork_ids{$id}++;
   req_str($pf->{question}, "product_forks[$i].question", 1);
   my $opts = req_arr($pf->{options}, "product_forks[$i].options", 2);
   my %options;
   for my $j (0 .. $#$opts) {
     my $option = req_str($opts->[$j], "product_forks[$i].options[$j]", 1);
-    fail("duplicate product option") if $v2 && $options{$option}++;
+    fail("duplicate product option") if $strict_v && $options{$option}++;
   }
-  req_str($pf->{trade_offs}, "product_forks[$i].trade_offs", 1);
+  req_str_or_str_arr($pf->{trade_offs}, "product_forks[$i].trade_offs");
 }
 if (!$allow_forks && @$pf_arr > 0) {
   fail("product_forks must be resolved and empty before locking Phase 2a (" . scalar(@$pf_arr) . " unresolved)");
@@ -279,22 +303,29 @@ my $pd_arr = req_arr($top->{product_decisions}, 'product_decisions', 0);
 for my $i (0 .. $#$pd_arr) {
   my $pd = req_obj($pd_arr->[$i], "product_decisions[$i]", [qw(fork_id chosen_option user_answer)], []);
   my $id = req_str($pd->{fork_id}, "product_decisions[$i].fork_id", 1);
-  fail("duplicate or unresolved decision ID") if $v2 && $fork_ids{$id}++;
+  fail("duplicate or unresolved decision ID") if $strict_v && $fork_ids{$id}++;
   req_str($pd->{chosen_option}, "product_decisions[$i].chosen_option", 1);
   req_str($pd->{user_answer}, "product_decisions[$i].user_answer", 1);
 }
 
 # 8. Validate frozen anonymous Markdown deliverables.
-req_str($top->{synthesis_body_markdown}, 'synthesis_body_markdown', 1) unless $v2;
-req_str($top->{initial_design_markdown}, 'initial_design_markdown', 1);
+req_str($top->{synthesis_body_markdown}, 'synthesis_body_markdown', 1) if $ver == 1;
+if ($ver == 3) {
+  fail("initial_design_markdown must be non-empty") unless defined $design_text && $design_text =~ /\S/;
+} else {
+  req_str($top->{initial_design_markdown}, 'initial_design_markdown', 1);
+}
 
 my $unwrapped = unwrap_typed($root);
-if ($v2) {
+if ($ver == 2) {
   eval { freeze_v2($unwrapped, $raw, \@AXES) };
   fail("v2 freeze failed: $@") if $@;
+} elsif ($ver == 3) {
+  eval { freeze_v3($unwrapped, $design_text, $raw, \@AXES) };
+  fail("v3 freeze failed: $@") if $@;
 }
 my $canon = encode_canonical($unwrapped);
-fail("v2 canonical replay mismatch") if $replay && $input_bytes ne $canon;
+fail("v$ver canonical replay mismatch") if $replay && $input_bytes ne $canon;
 my $sha = sha256_hex($canon);
 
 if (defined $write_canon) {

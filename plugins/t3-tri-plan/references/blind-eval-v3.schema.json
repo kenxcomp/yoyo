@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Segment 1 strict JSON metadata of a raw judge v3 split reply. Do NOT include initial_design_markdown, synthesis_body_markdown, or receipt here; emit raw Markdown after the standalone delimiter line <<<TRI_PLAN_INITIAL_DESIGN_MARKDOWN>>>.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "candidate_set",
+    "fact_checks",
+    "axis_matrix",
+    "primary_winner",
+    "winner_rationale",
+    "eliminated",
+    "cherry_picks",
+    "rejected_ideas",
+    "product_forks",
+    "product_decisions"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 3
+    },
+    "candidate_set": {
+      "$ref": "blind-eval.schema.json#/properties/candidate_set"
+    },
+    "fact_checks": {
+      "$ref": "blind-eval.schema.json#/properties/fact_checks"
+    },
+    "axis_matrix": {
+      "$ref": "blind-eval.schema.json#/properties/axis_matrix"
+    },
+    "primary_winner": {
+      "$ref": "blind-eval.schema.json#/properties/primary_winner"
+    },
+    "winner_rationale": {
+      "$ref": "blind-eval.schema.json#/properties/winner_rationale"
+    },
+    "eliminated": {
+      "$ref": "blind-eval.schema.json#/properties/eliminated"
+    },
+    "cherry_picks": {
+      "$ref": "blind-eval.schema.json#/properties/cherry_picks"
+    },
+    "rejected_ideas": {
+      "$ref": "blind-eval.schema.json#/properties/rejected_ideas"
+    },
+    "product_forks": {
+      "$ref": "blind-eval.schema.json#/properties/product_forks"
+    },
+    "product_decisions": {
+      "$ref": "blind-eval.schema.json#/properties/product_decisions"
+    }
+  }
+}

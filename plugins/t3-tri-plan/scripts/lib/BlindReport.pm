@@ -7,7 +7,55 @@ use Digest::SHA qw(sha256_hex);
 use Encode qw(encode decode FB_CROAK LEAVE_SRC);
 use StrictJson qw(decode_strict_typed);
 
-our @EXPORT_OK = qw(prepare_v2 freeze_v2 check_anonymous);
+our $V3_DELIMITER = '<<<TRI_PLAN_INITIAL_DESIGN_MARKDOWN>>>';
+our @EXPORT_OK = qw(
+  $V3_DELIMITER
+  split_v3_raw
+  prepare_v2
+  prepare_blind_input
+  freeze_v2
+  freeze_v3
+  check_anonymous
+);
+
+sub _find_v3_delimiters {
+  my ($text) = @_;
+  my @hits;
+  while ($text =~ /(?:\A|\r?\n)\Q$V3_DELIMITER\E(?:\r?(?=\n)|\z)/g) {
+    push @hits, [$-[0], $+[0]];
+  }
+  return @hits;
+}
+
+# Parse a raw v3 split payload: strict RFC 8259 JSON metadata (schema_version=3,
+# without initial_design_markdown/synthesis_body_markdown/receipt), followed by
+# exactly one standalone delimiter line and non-empty raw Markdown design body.
+sub split_v3_raw {
+  my ($raw) = @_;
+  die "empty v3 input\n" unless defined $raw && length $raw;
+  my $text = eval { decode('UTF-8', $raw, FB_CROAK | LEAVE_SRC) };
+  die "invalid UTF-8 in v3 payload: $@\n" if $@;
+  die "UTF-8 BOM is not allowed in v3 payload\n" if $text =~ /\A\x{FEFF}/;
+  my @hits = _find_v3_delimiters($text);
+  die "missing v3 delimiter '$V3_DELIMITER'\n" if @hits == 0;
+  die "duplicate v3 delimiter '$V3_DELIMITER'\n" if @hits > 1;
+  my $meta_text   = substr($text, 0, $hits[0][0]);
+  my $design_text = substr($text, $hits[0][1]);
+  $design_text =~ s/\A\n//;
+  my $meta_bytes = encode('UTF-8', $meta_text, FB_CROAK | LEAVE_SRC);
+  my $meta = decode_strict_typed($meta_bytes);
+  die "v3 metadata must be a JSON object\n" unless $meta && $meta->[0] eq 'obj';
+  my $version = $meta->[1]{schema_version};
+  die "expected integer schema_version 3\n"
+    unless $version && $version->[0] eq 'num' && $version->[2] && $version->[3] eq '3';
+  die "v3 metadata must not include receipt\n" if exists $meta->[1]{receipt};
+  die "v3 metadata must not include initial_design_markdown\n"
+    if exists $meta->[1]{initial_design_markdown};
+  die "v3 metadata must not include synthesis_body_markdown\n"
+    if exists $meta->[1]{synthesis_body_markdown};
+  die "v3 initial_design_markdown must be non-empty\n" unless $design_text =~ /\S/;
+  return ($meta, $design_text);
+}
 
 # V2 is received as raw JSON on record-result, then the resulting canonical
 # envelope is validated a second time on commit-phase2a. Always derive the
@@ -27,6 +75,47 @@ sub prepare_v2 {
   die "expected integer schema_version 2\n"
     unless $version && $version->[0] eq 'num' && $version->[3] eq '2';
   return ($root, $raw, $replay);
+}
+
+# Dispatch raw v1/v2/v3 inputs and canonical v2/v3 replays without mutating
+# original raw bytes. Returns ($version, $typed_root, $raw_bytes, $replay, $design_text).
+sub prepare_blind_input {
+  my ($input_bytes, $ingest) = @_;
+  die "empty JSON input\n" unless defined $input_bytes && length $input_bytes;
+  my $text = eval { decode('UTF-8', $input_bytes, FB_CROAK | LEAVE_SRC) };
+  die "invalid UTF-8 in input: $@\n" if $@;
+  die "UTF-8 BOM is not allowed in strict JSON\n" if $text =~ /\A\x{FEFF}/;
+
+  my @hits = _find_v3_delimiters($text);
+  if (@hits > 0) {
+    my ($meta, $design_text) = split_v3_raw($input_bytes);
+    return (3, $meta, $input_bytes, 0, $design_text);
+  }
+
+  my $root = decode_strict_typed($input_bytes);
+  return (1, $root, $input_bytes, 0, undef)
+    unless $root->[0] eq 'obj' && exists $root->[1]{schema_version};
+
+  my $ver = $root->[1]{schema_version};
+  die "expected integer schema_version 2 or 3\n"
+    unless $ver && $ver->[0] eq 'num' && $ver->[2];
+
+  if ($ver->[3] eq '2') {
+    my ($v2_root, $raw, $replay) = prepare_v2($root, $input_bytes, $ingest);
+    return (2, $v2_root, $raw, $replay, undef);
+  }
+  if ($ver->[3] eq '3') {
+    die "raw v3 payload requires delimiter '$V3_DELIMITER' and initial_design_markdown section\n"
+      unless exists $root->[1]{receipt};
+    die "receipt is reserved for canonical replay\n" if $ingest;
+    my $receipt = $root->[1]{receipt};
+    die "missing raw v3 receipt\n"
+      unless $receipt->[0] eq 'obj' && ($receipt->[1]{raw_payload} // [])->[0] eq 'str';
+    my $raw = encode('UTF-8', $receipt->[1]{raw_payload}[1], FB_CROAK | LEAVE_SRC);
+    my ($meta, $design_text) = split_v3_raw($raw);
+    return (3, $meta, $raw, 1, $design_text);
+  }
+  die "expected integer schema_version 2 or 3\n";
 }
 
 # Check decoded strings, including multiline bylines. Subject matter may itself
@@ -75,10 +164,8 @@ sub table {
   return "$out\n";
 }
 
-sub freeze_v2 {
-  my ($data, $raw, $axes) = @_;
-  my $text = decode('UTF-8', $raw, FB_CROAK | LEAVE_SRC);
-  check_anonymous($data);
+sub _render_synthesis_body {
+  my ($data, $axes) = @_;
   my @slots = sort map { $_->{slot} } @{$data->{candidate_set}};
   my $out = "# 盲审综合报告\n\n";
   $out .= table('胜出方案', [qw(候选 理由)], [[@$data{qw(primary_winner winner_rationale)}]]);
@@ -105,14 +192,32 @@ sub freeze_v2 {
     map { [@$_{qw(source_slot idea reason)}] } @{$data->{rejected_ideas}}
   ]);
   $out .= table('待决问题', [qw(ID 问题 选项 取舍)], [
-    map { [$_->{id}, $_->{question}, join("\n", @{$_->{options}}), $_->{trade_offs}] }
-      @{$data->{product_forks}}
+    map {
+      my $to = ref($_->{trade_offs}) eq 'ARRAY' ? join("\n", @{$_->{trade_offs}}) : $_->{trade_offs};
+      [$_->{id}, $_->{question}, join("\n", @{$_->{options}}), $to]
+    } @{$data->{product_forks}}
   ]);
   $out .= table('产品决策', [qw(ID 选择 用户原答)], [
     map { [@$_{qw(fork_id chosen_option user_answer)}] } @{$data->{product_decisions}}
   ]);
-  $data->{synthesis_body_markdown} = $out;
+  return $out;
+}
+
+sub freeze_v2 {
+  my ($data, $raw, $axes) = @_;
+  my $text = decode('UTF-8', $raw, FB_CROAK | LEAVE_SRC);
+  check_anonymous($data);
+  $data->{synthesis_body_markdown} = _render_synthesis_body($data, $axes);
   $data->{receipt} = { raw_json => $text, sha256 => sha256_hex($raw) };
+}
+
+sub freeze_v3 {
+  my ($data, $design_text, $raw, $axes) = @_;
+  my $text = decode('UTF-8', $raw, FB_CROAK | LEAVE_SRC);
+  $data->{initial_design_markdown} = $design_text;
+  check_anonymous($data);
+  $data->{synthesis_body_markdown} = _render_synthesis_body($data, $axes);
+  $data->{receipt} = { raw_payload => $text, sha256 => sha256_hex($raw) };
 }
 
 1;
