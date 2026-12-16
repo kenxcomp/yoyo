@@ -1414,13 +1414,18 @@ def _classify_js_runner(name, args, policy):
 
 def _classify_go_test(args, policy):
     pre = _flags_before_double_dash(args)
-    if any(t in ("-h", "-help", "--help", "-c", "-list") or t.startswith("-list=") for t in pre):
+    if any(t in ("-h", "-help", "--help", "-c") for t in pre):
         return "non-test", "go-test", 0, ""
+    for idx, t in enumerate(pre):
+        if t in ("-list", "--list") and idx + 1 < len(pre) and pre[idx + 1] != "":
+            return "non-test", "go-test", 0, ""
+        if (t.startswith("-list=") or t.startswith("--list=")) and t.split("=", 1)[1] != "":
+            return "non-test", "go-test", 0, ""
     has_run = False
     pkgs = []
     skip_next = False
     value_flags = {
-        "-count", "-timeout", "-parallel", "-tags", "-bench", "-cpu", "-o",
+        "-count", "-timeout", "-parallel", "-tags", "-bench", "-cpu", "-o", "-list", "--list",
         "-coverprofile", "-coverpkg", "-covermode", "-mod", "-p", "-gcflags", "-ldflags",
     }
     for i, tok in enumerate(args):
@@ -2324,8 +2329,8 @@ def _segment_mutates_state_file(raw_seg, tokens, *, heredoc_body="", seg_cwd=Non
             r"O_WRONLY|O_RDWR|O_TRUNC|O_CREAT|O_APPEND)\b"
             r"|\.(?:unlink|truncate)\s*\("
             r"|open\s*\([^,)]+,\s*(?:0[xXoObB][0-9a-fA-F]+|[1-9][0-9]*)\b"
-            r"|open\s*\([^)]*['\"](?:[wax]|r\+|w\+|a\+)[bt]?['\"]"
-            r"|mode\s*=\s*['\"](?:[wax]|r\+|w\+|a\+)"
+            r"|open\s*\([^)]*['\"][rbtU]*[wax+][rwaxbtU+]*['\"]"
+            r"|mode\s*=\s*['\"][rbtU]*[wax+][rwaxbtU+]*['\"]"
         )
         return bool(write_code_re.search(code_text))
     if cmd0 in SHELL_BINARIES and heredoc_body and "t3-workflow-state.json" in heredoc_body:

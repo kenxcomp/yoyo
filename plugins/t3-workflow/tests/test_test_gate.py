@@ -1215,6 +1215,11 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         r_vitest_run_list = self.tg("check", "--json", "--command", "vitest run list")
         self.assertEqual(r_vitest_run_list.returncode, 42)
         self.assertEqual(json.loads(r_vitest_run_list.stdout)["tier"], "task-full")
+        # Empty `go test -list=` / `-list ""` executes tests rather than listing them!
+        for go_empty_list in ("go test -list= ./...", 'go test -list "" ./...'):
+            r_go_el = self.tg("check", "--json", "--command", go_empty_list)
+            self.assertEqual(r_go_el.returncode, 42, f"{go_empty_list} must stay blocked")
+            self.assertEqual(json.loads(r_go_el.stdout)["code"], "REPO_WIDE_FORBIDDEN_IN_STAGE")
 
         # 4. Read-only inspection of t3-workflow-state.json is allowed; real writes remain blocked!
         readonly_cmds = [
@@ -1243,6 +1248,8 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
             "tee .git/t3-workflow-state.json",
             "sed -i '' 's/a/b/' .git/t3-workflow-state.json",
             "python3 -c \"open('.git/t3-workflow-state.json', 'w').write('{}')\"",
+            "python3 -c \"open('.git/t3-workflow-state.json', 'rb+').write(b'{}')\"",
+            "python3 -c \"open('.git/t3-workflow-state.json', mode='wb+')\"",
             "python3 -c \"import os; os.open('.git/t3-workflow-state.json', os.O_WRONLY | os.O_TRUNC)\"",
             "python3 -c \"from os import open; open('.git/t3-workflow-state.json', 577)\"",
             "python3 - <<'PY'\nfrom pathlib import Path\nPath('.git/t3-workflow-state.json').write_text('{}')\nPY",
