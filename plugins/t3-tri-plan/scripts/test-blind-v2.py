@@ -707,22 +707,28 @@ print('BAD_STDOUT=1')
         v1_arr['product_forks'][0]['trade_offs'] = '纯字符串取舍'
         self.validate(v1_arr, '--allow-forks')
 
-        # Accepted file_line_evidence variants (shared across v2 and v3).
+        # Accepted file_line_evidence variants (shared table across v2 and v3, incl. sentence-ending periods).
         for valid_ev in [
             'IOSCardReadOnlyCell.swift:519',
             'IOSCardReadOnlyCell.swift 519',
+            'IOSCardReadOnlyCell.swift 519.',
+            'IOSCardReadOnlyCell.swift 519 (readOnlyCell)',
             'IOSCardReadOnlyCell.swift L519',
             'IOSCardReadOnlyCell.swift line 519',
             'Sources/App/IOSCardReadOnlyCell.swift Line 519-530',
             'Makefile:12',
             'src/my.file_v2.ts 42 (helper)',
+            'See src/server.ts line 42.',
+            'See src/server.ts line 42. Next check.',
+            'src/server.ts#L42.',
             '`a/b.pl` line 12',
             '`a/b.pl` L12',
+            '`a/b.pl`, line 12',
             'a/b.pl, line 12',
             'a/b.pl#L12',
-            'a/b.pl#L10-L20',
-            'a/b.pl lines 10-20',
-            'a/b.pl 10–20',
+            'a/b.pl#L10-L20.',
+            'a/b.pl lines 10-20.',
+            'a/b.pl 10–20.',
         ]:
             with self.subTest(valid_ev=valid_ev):
                 ok_obj = copy.deepcopy(self.obj)
@@ -731,7 +737,8 @@ print('BAD_STDOUT=1')
                 ok_v3_meta, ok_v3_md = self.make_v3(ok_obj)
                 self.validate(dump_v3(ok_v3_meta, ok_v3_md))
 
-        # Bare numbers, software versions, non-extension words, zero lines, and cross-line splits must fail in v2 & v3.
+        # Bare numbers, software version phrases, non-extension words, zero lines, and cross-line splits must fail
+        # in both v2 and v3 (including when referenced by a cherry_pick).
         for invalid_ev in [
             '519',
             'line 519',
@@ -741,9 +748,13 @@ print('BAD_STDOUT=1')
             'HTTP/1.1 200',
             'v1.2 519',
             'Node.js 22.x documentation',
+            'Node.js 22 LTS documentation',
+            'Node.js 20-22 are supported',
             'Vue.js 3.4',
             'Next.js 15.1.0',
             'Node.js 22-rc1',
+            'README.md 2 times',
+            'i.e 3 items',
             'Foo.swift 519-530-999',
             'IOSCardReadOnlyCell.swift 0',
             'IOSCardReadOnlyCell.swift L0',
@@ -752,7 +763,8 @@ print('BAD_STDOUT=1')
         ]:
             with self.subTest(invalid_ev=invalid_ev):
                 bad_obj = copy.deepcopy(self.obj)
-                bad_obj['fact_checks'][0]['file_line_evidence'] = invalid_ev
+                bad_obj['fact_checks'][1]['file_line_evidence'] = invalid_ev
+                bad_obj['cherry_picks'][0]['evidence_quote'] = invalid_ev
                 self.validate(bad_obj, ok=False)
                 bad_v3_meta, bad_v3_md = self.make_v3(bad_obj)
                 self.validate(dump_v3(bad_v3_meta, bad_v3_md), ok=False)

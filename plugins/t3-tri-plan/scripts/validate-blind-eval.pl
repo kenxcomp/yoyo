@@ -149,13 +149,18 @@ for my $gslot (sort keys %got_cands) {
 my $fc_arr = req_arr($top->{fact_checks}, 'fact_checks', 1);
 my (%fc_by_id, %checked_slots);
 my %VALID_FC_STATUS = map { $_ => 1 } qw(CONFIRMED REFUTED UNVERIFIED);
+my $EXT_FILE = qr/[^\s:\/.`(\["',;][^\s:\/`(\["',;]*\.[A-Za-z][A-Za-z0-9_]*/;
+my $DIR_PFX  = qr/(?:[^\s:\/`(\["',;]+\/)+/;
+my $LINE_END = qr/(?!(?:[0-9A-Za-z_\-\x{2013}]|\.[0-9A-Za-z_]))/;
 my $STRICT_FILE_LINE_RE = qr/
   (?:
     [^\s:]+:[1-9][0-9]*(?![0-9])
     |
-    (?:[^\s:\/`(\["',;]+\/)*[^\s:\/.`(\["',;][^\s:\/`(\["',;]*\.[A-Za-z][A-Za-z0-9_]*`?
-    (?::L?|\#L|,?[ \t]+(?:[Ll]ines?[ \t]+|L)?)
-    [1-9][0-9]*(?:[-\x{2013}]L?[1-9][0-9]*)?(?![0-9A-Za-z_.\-\x{2013}])
+    (?:$DIR_PFX)?$EXT_FILE`?(?::L|\#L|,?[ \t]+(?:[Ll]ines?[ \t]+|L))[1-9][0-9]*(?:[-\x{2013}]L?[1-9][0-9]*)?$LINE_END
+    |
+    $DIR_PFX$EXT_FILE`?,?[ \t]+[1-9][0-9]*(?:[-\x{2013}][1-9][0-9]*)?$LINE_END
+    |
+    (?<!\/)$EXT_FILE`?,?[ \t]+[1-9][0-9]*(?:[-\x{2013}][1-9][0-9]*)?(?!(?:[0-9A-Za-z_\-\x{2013}]|\.[0-9A-Za-z_]|[ \t]+[A-Za-z]))
   )
 /x;
 
