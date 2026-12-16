@@ -13,11 +13,22 @@ import unittest
 HERE = Path(__file__).resolve().parent
 REFS = HERE.parent / 'references'
 FIXTURE = HERE / 'fixtures' / 'blind-v2.json'
+V3_DELIMITER = '<<<TRI_PLAN_INITIAL_DESIGN_MARKDOWN>>>'
 COLLECTOR = HERE.parents[1] / 't3-workflow/scripts/t3-contribution.py'
 
 
 def dump(data):
     return json.dumps(data, ensure_ascii=False, indent=2).encode() + b'\n'
+
+
+def dump_v3(meta, design_md, newline=b'\n'):
+    raw_meta = json.dumps(meta, ensure_ascii=False, indent=2).encode()
+    if newline != b'\n':
+        raw_meta = raw_meta.replace(b'\n', newline)
+        design_bytes = design_md.encode().replace(b'\n', newline)
+    else:
+        design_bytes = design_md.encode()
+    return raw_meta + newline + V3_DELIMITER.encode() + newline + design_bytes
 
 
 def sha(data):
@@ -645,6 +656,414 @@ print('BAD_STDOUT=1')
         self.prd.write_text('changed scope')
         self.state('commit-phase0', '--change-kind', 'material', '--reason', 'new scope')
         self.assertEqual(self.events()[-1], dict(start, kind='plan_void', reason='superseded'))
+
+    def make_v3(self, obj=None, design_md=None):
+        src = copy.deepcopy(self.obj if obj is None else obj)
+        md = src.pop('initial_design_markdown') if design_md is None else design_md
+        src.pop('initial_design_markdown', None)
+        src['schema_version'] = 3
+        return src, md
+
+    def test_trade_offs_array_and_file_line_formats(self):
+        # trade_offs as array of non-empty strings: allowed, rendered with <br>, raw_json untouched.
+        forked = copy.deepcopy(self.obj)
+        forked['product_forks'] = [dict(
+            id='P2',
+            question='缓存策略？',
+            options=['本地优先', '远端优先'],
+            trade_offs=['本地优先降低延迟', '远端优先保证强一致 | <strict>'],
+        )]
+        raw_forked = dump(forked)
+        frozen = self.validate(raw_forked, '--allow-forks')
+        canonical = json.loads(frozen)
+        self.assertEqual(canonical['product_forks'][0]['trade_offs'],
+                         ['本地优先降低延迟', '远端优先保证强一致 | <strict>'])
+        self.assertEqual(canonical['receipt'], {'raw_json': raw_forked.decode(), 'sha256': sha(raw_forked)})
+        self.assertIn('本地优先降低延迟<br>远端优先保证强一致 &#124; &#60;strict&#62;',
+                      canonical['synthesis_body_markdown'])
+        # Invalid trade_offs values must fail closed.
+        for bad_trade_offs in ['', '   ', [], ['ok', ''], ['ok', '   '], [123], 42, True, {'a': 'b'}]:
+            with self.subTest(bad_trade_offs=bad_trade_offs):
+                bad = copy.deepcopy(forked)
+                bad['product_forks'][0]['trade_offs'] = bad_trade_offs
+                self.validate(bad, '--allow-forks', ok=False)
+        # Legitimate adjacent fork options must NOT false-positive on cross-item attribution_reveal check.
+        legit_opts = copy.deepcopy(forked)
+        legit_opts['product_forks'][0]['options'] = ['Always display attribution', 'Reveal sources on request']
+        legit_opts['product_forks'][0]['trade_offs'] = ['Always display attribution', 'Reveal sources on request']
+        self.validate(legit_opts, '--allow-forks')
+        legit_v3_meta, legit_v3_md = self.make_v3(legit_opts)
+        self.validate(dump_v3(legit_v3_meta, legit_v3_md), '--allow-forks')
+
+        # Anonymity leak inside trade_offs/options arrays (single element, split before/after arrow, multiline scalar) must fail closed.
+        for bad_arr in [
+            ['正常取舍', 'Author: Claude'],
+            ['candidate-b →', 'Claude Sonnet recommends two steps'],
+            ['candidate-b', '→ Claude Sonnet recommends two steps'],
+            ['Submitted by', 'Architecture team'],
+            ['Authored by', 'Claude'],
+            ['我是', 'Gemini'],
+        ]:
+            with self.subTest(leak_arr=bad_arr):
+                leak = copy.deepcopy(forked)
+                leak['product_forks'][0]['trade_offs'] = bad_arr
+                self.validate(leak, '--allow-forks', ok=False)
+                v3_leak_meta, v3_leak_md = self.make_v3(leak)
+                self.validate(dump_v3(v3_leak_meta, v3_leak_md), '--allow-forks', ok=False)
+                leak_opt = copy.deepcopy(forked)
+                leak_opt['product_forks'][0]['options'] = bad_arr
+                self.validate(leak_opt, '--allow-forks', ok=False)
+                v3_opt_meta, v3_opt_md = self.make_v3(leak_opt)
+                self.validate(dump_v3(v3_opt_meta, v3_opt_md), '--allow-forks', ok=False)
+        for bad_multiline in ['Authored by\nAlice', 'Submitted by\nArchitecture team']:
+            with self.subTest(bad_multiline=bad_multiline):
+                ml = copy.deepcopy(self.obj)
+                ml['initial_design_markdown'] = f'# Design\n\n{bad_multiline}\n'
+                self.validate(ml, ok=False)
+                v3_ml_meta, v3_ml_md = self.make_v3(ml)
+                self.validate(dump_v3(v3_ml_meta, v3_ml_md), ok=False)
+
+        # Legacy v1 keeps trade_offs strictly string-only (rejects array, accepts string).
+        v1_arr = copy.deepcopy(forked)
+        del v1_arr['schema_version']
+        v1_arr['synthesis_body_markdown'] = 'Legacy'
+        self.validate(v1_arr, '--allow-forks', ok=False)
+        v1_arr['product_forks'][0]['trade_offs'] = '纯字符串取舍'
+        self.validate(v1_arr, '--allow-forks')
+
+        # Shared v2/v3 contract table: (1) legacy colon, (2) explicit line markers (:L, #L, L, line, lines, -L<N>),
+        # and (3) directory-qualified space/comma citations with shared range & sentence punctuation rules.
+        valid_ev_cases = [
+            'IOSCardReadOnlyCell.swift:519',
+            'Makefile:12',
+            'IOSCardReadOnlyCell.swift:L519',
+            'IOSCardReadOnlyCell.swift#L519',
+            'IOSCardReadOnlyCell.swift L519',
+            'IOSCardReadOnlyCell.swift line 519',
+            'IOSCardReadOnlyCell.swift 10-L20',
+            'server.ts 10-L20',
+            'Sources/App/IOSCardReadOnlyCell.swift 519',
+            'Sources/App/IOSCardReadOnlyCell.swift 519 (readOnlyCell)',
+            'Sources/App/IOSCardReadOnlyCell.swift Line 519-530',
+            'src/server.ts 10-L20',
+            'src/server.ts 10-20',
+            'src/server.ts 10–20.',
+            'src/my.file_v2.ts 42 (helper)',
+            'See src/server.ts line 42.',
+            'See src/server.ts line 42. Next check.',
+            'src/server.ts#L42.',
+            '位置：src/server.ts 42',
+            '`a/b.pl` line 12',
+            '`a/b.pl` L12',
+            '`a/b.pl`, line 12',
+            'a/b.pl, line 12',
+            'a/b.pl#L12',
+            'a/b.pl#L10-L20.',
+            'a/b.pl lines 10-20.',
+            'a/b.pl 10–20.',
+            '/Users/dev/project/src/server.ts#L42',
+            '/Users/dev/project/src/server.ts line 42',
+            '/Users/dev/project/src/server.ts 42',
+            '/Users/dev/project/src/server.ts 10-L20.',
+            '/server.ts 42',
+            'Makefile#L12',
+            'Makefile:L12',
+            'Makefile L12',
+            'Makefile line 12',
+            'Dockerfile line 12',
+            'Dockerfile L12',
+            'Dockerfile#L12',
+            'Dockerfile 10-L20',
+            'src/Makefile:L12',
+            'src/Makefile#L12',
+            'src/Makefile line 12',
+            'scripts/build lines 10-20.',
+            '/app/Dockerfile line 12',
+            'README#L5',
+            'CODEOWNERS L3',
+            '.gitignore line 4',
+            '`gradlew` line 12',
+        ]
+        # Cross-product check across path kind x explicit separator x range x trailing punctuation.
+        for path in ['src/server.ts', 'server.ts']:
+            for sep in [':L', '#L', ' L', ' line ', ' lines ', ', line ']:
+                for rng in ['42', '10-20', '10-L20', '10–20']:
+                    for tail in ['', '.', '. Next', ')', ', ok']:
+                        valid_ev_cases.append(f'{path}{sep}{rng}{tail}')
+        for rng in ['42', '10-20', '10-L20', '10–20']:
+            for tail in ['', '.', '. Next', ')', ', ok']:
+                valid_ev_cases.append(f'src/server.ts {rng}{tail}')
+
+        for valid_ev in valid_ev_cases:
+            with self.subTest(valid_ev=valid_ev):
+                ok_obj = copy.deepcopy(self.obj)
+                ok_obj['fact_checks'][0]['file_line_evidence'] = valid_ev
+                self.validate(ok_obj)
+                ok_v3_meta, ok_v3_md = self.make_v3(ok_obj)
+                self.validate(dump_v3(ok_v3_meta, ok_v3_md))
+
+        # Unmarked bare filenames, dotted product version phrases, URLs, bare numbers, zero lines, and
+        # cross-line splits must fail closed in both v2 and v3 (including behind cherry_picks).
+        for invalid_ev in [
+            '519',
+            'line 519',
+            'L519',
+            'see line 519',
+            'foo bar 519',
+            'HTTP/1.1 200',
+            'v1.2 519',
+            'IOSCardReadOnlyCell.swift 519',
+            'IOSCardReadOnlyCell.swift 519.',
+            'IOSCardReadOnlyCell.swift 519 (readOnlyCell)',
+            'See README.md 42 for details',
+            'README.md 2 times',
+            'i.e 3 items',
+            'Node.js 22',
+            'Node.js 22.',
+            'Node.js 22 (LTS)',
+            'Node.js 22 版本文档',
+            'Node.js 22, LTS',
+            'Node.js 22; see docs',
+            'Node.js 22/24',
+            'Node.js 22。',
+            'Node.js 22.x documentation',
+            'Node.js 22 LTS documentation',
+            'Node.js 20-22 are supported',
+            'Node.js 20-22 (LTS)',
+            'Vue.js 3.4',
+            'Vue.js 3 官方文档',
+            'Next.js 14',
+            'Next.js 14.',
+            'Next.js 15.1.0',
+            'Next.js 15, React 19',
+            'ASP.NET 8 (preview)',
+            'Node.js 22-rc1',
+            'https://example.com/node.js 22',
+            'https://example.com#L12',
+            'https://example.com/Makefile#L12',
+            '//example.com/node.js 22',
+            '//example.com/Makefile#L12',
+            'line 12',
+            'version L12',
+            'Version L12',
+            'version line 12',
+            'version#L12',
+            'ERROR line 12',
+            'WARN L12',
+            'Makefile 12',
+            'Dockerfile 12',
+            'src/Makefile 12',
+            'src/Foo.swift 519-530-999',
+            'src/IOSCardReadOnlyCell.swift 0',
+            'IOSCardReadOnlyCell.swift L0',
+            'IOSCardReadOnlyCell.swift line 0',
+            'See src/Foo.swift\n2. next item',
+        ]:
+            with self.subTest(invalid_ev=invalid_ev):
+                bad_obj = copy.deepcopy(self.obj)
+                bad_obj['fact_checks'][1]['file_line_evidence'] = invalid_ev
+                bad_obj['cherry_picks'][0]['evidence_quote'] = invalid_ev
+                self.validate(bad_obj, ok=False)
+                bad_v3_meta, bad_v3_md = self.make_v3(bad_obj)
+                self.validate(dump_v3(bad_v3_meta, bad_v3_md), ok=False)
+
+    def test_strict_json_still_rejects_malformed_inputs(self):
+        # Unescaped quote, trailing comma, markdown fence, BOM, invalid UTF-8 must all fail closed.
+        raw_v2 = dump(self.obj)
+        self.validate(raw_v2.replace('"共享事务"'.encode(), '"共享"事务"'.encode(), 1), ok=False)
+        self.validate(raw_v2.replace(b'"schema_version": 2,', b'"schema_version": 2,,', 1), ok=False)
+        self.validate(b'```json\n' + raw_v2 + b'```\n', ok=False)
+        self.validate(b'\xef\xbb\xbf' + raw_v2, ok=False)
+        self.validate(raw_v2 + b'\xff', ok=False)
+
+    def test_v3_split_payload_freeze_replay_and_fail_closed(self):
+        schema_v3 = json.loads((REFS / 'blind-eval-v3.schema.json').read_bytes())
+        prompt_v3 = (REFS / 'blind-judge-v3-prompt.md').read_text()
+        meta, _ = self.make_v3()
+        self.assertEqual(set(schema_v3['required']), set(meta))
+        self.assertNotIn('initial_design_markdown', schema_v3['required'])
+        self.assertIn(V3_DELIMITER, prompt_v3)
+        for key in [*meta, *meta['axis_matrix']]:
+            self.assertIn(key, prompt_v3)
+        for forbidden in ['private-', 'blind_map', 'providerInstanceId', 'receipt',
+                          'planning-state', 'active-run', 'child_thread_id']:
+            self.assertNotIn(forbidden, prompt_v3)
+
+        # Unescaped quotes, backticks, Swift/JSON blocks in Markdown section succeed without JSON escaping.
+        rich_md = (
+            '# 批量导入设计\n\n'
+            '```swift\n'
+            'let msg = "Hello \\"World\\" and unescaped quotes!"\n'
+            'let json = """{"key": "value", "line": 519}"""\n'
+            '```\n\n'
+            'Inline `foo("bar")` and mention `' + V3_DELIMITER + '` inline is fine.\n\n'
+            '## 不变量\n'
+            'I-1 所有写入经 src/store.py 12 的同一事务。\n'
+        )
+        meta['fact_checks'][0]['file_line_evidence'] = 'Sources/App/IOSCardReadOnlyCell.swift 519'
+        raw_lf = dump_v3(meta, rich_md, newline=b'\n')
+        frozen = self.validate(raw_lf, '--allow-forks')
+        self.assertEqual(self.validate(raw_lf), frozen)
+        self.assertEqual(self.validate(frozen), frozen)
+        self.validate(frozen, '--allow-forks', ok=False)
+
+        canonical = json.loads(frozen)
+        self.assertEqual(canonical['schema_version'], 3)
+        self.assertEqual(canonical['initial_design_markdown'], rich_md)
+        self.assertEqual(canonical['receipt'], {'raw_payload': raw_lf.decode(), 'sha256': sha(raw_lf)})
+        self.assertIn('Sources/App/IOSCardReadOnlyCell.swift 519', canonical['synthesis_body_markdown'])
+
+        # CRLF raw v3 payload also freezes and replays deterministically.
+        raw_crlf = dump_v3(meta, rich_md, newline=b'\r\n')
+        frozen_crlf = self.validate(raw_crlf)
+        self.assertEqual(self.validate(frozen_crlf), frozen_crlf)
+        self.assertEqual(json.loads(frozen_crlf)['receipt']['sha256'], sha(raw_crlf))
+
+        # Tampered canonical v3 envelope fields must fail replay.
+        for key in ['raw_payload', 'sha256', 'initial_design_markdown', 'synthesis_body_markdown', 'winner_rationale']:
+            with self.subTest(tampered=key):
+                forged = json.loads(frozen)
+                (forged['receipt'] if key in forged['receipt'] else forged)[key] += '!'
+                self.validate(forged, ok=False)
+        wrong_receipt_key = json.loads(frozen)
+        wrong_receipt_key['receipt'] = {'raw_json': wrong_receipt_key['receipt']['raw_payload'],
+                                        'sha256': wrong_receipt_key['receipt']['sha256']}
+        self.validate(wrong_receipt_key, ok=False)
+
+        # Fail-closed v3 wire errors: missing/tampered/duplicate delimiter, empty design,
+        # fenced JSON, BOM, extra keys in JSON, wrong schema_version, anonymity leak in MD or meta.
+        bad_cases = [
+            ('missing_delimiter_json_only', dump(meta)),
+            ('missing_delimiter_with_md_field', dump({**meta, 'initial_design_markdown': rich_md})),
+            ('tampered_delimiter_short', dump(meta) + b'<<<TRI_PLAN_INITIAL_DESIGN>>>\n' + rich_md.encode()),
+            ('tampered_delimiter_trailing_space',
+             json.dumps(meta).encode() + b'\n' + V3_DELIMITER.encode() + b' \n' + rich_md.encode()),
+            ('duplicate_delimiter_consecutive',
+             json.dumps(meta).encode() + b'\n' + V3_DELIMITER.encode() + b'\n' + V3_DELIMITER.encode() + b'\n# ok\n'),
+            ('duplicate_delimiter_in_body',
+             raw_lf + b'\n' + V3_DELIMITER.encode() + b'\n# extra\n'),
+            ('empty_design_eof', json.dumps(meta).encode() + b'\n' + V3_DELIMITER.encode()),
+            ('whitespace_design', dump_v3(meta, '   \n\t\n')),
+            ('fenced_json_meta', b'```json\n' + raw_lf),
+            ('bom_v3', b'\xef\xbb\xbf' + raw_lf),
+            ('invalid_utf8_v3', raw_lf + b'\xff'),
+            ('initial_design_inside_meta', dump_v3({**meta, 'initial_design_markdown': 'dup'}, rich_md)),
+            ('synthesis_inside_meta', dump_v3({**meta, 'synthesis_body_markdown': 'manual'}, rich_md)),
+            ('receipt_inside_meta', dump_v3({**meta, 'receipt': {'raw_payload': 'x', 'sha256': '0' * 64}}, rich_md)),
+            ('v2_version_with_v3_delim', dump_v3({**meta, 'schema_version': 2}, rich_md)),
+            ('v4_version_with_v3_delim', dump_v3({**meta, 'schema_version': 4}, rich_md)),
+            ('leak_in_markdown', dump_v3(meta, rich_md + '\n## Attribution Reveal\n')),
+            ('leak_author_in_markdown', dump_v3(meta, rich_md + '\ncandidate-b → Claude\n')),
+            ('leak_in_meta', dump_v3({**meta, 'winner_rationale': 'Author: Claude'}, rich_md)),
+            ('dup_key_in_meta', raw_lf.replace(b'"id":', b'"id": "X", "id":', 1)),
+        ]
+        for name, payload in bad_cases:
+            with self.subTest(bad_v3=name):
+                self.validate(payload, '--allow-forks', ok=False)
+
+        # Whitespace-padded delimiter line gives a specific delimiter diagnostic instead of a JSON error.
+        padded_delim = json.dumps(meta).encode() + b'\n' + V3_DELIMITER.encode() + b' \n' + rich_md.encode()
+        self.raw.write_bytes(padded_delim)
+        pad_out = self.command('perl', HERE / 'validate-blind-eval.pl', '--input', self.raw,
+                               '--candidates-manifest', self.manifest, '--allow-forks', ok=False)
+        self.assertIn(b'malformed v3 delimiter line', pad_out)
+
+    def test_v3_real_transaction_forks_verify_lock_and_reveal(self):
+        run_id = self.prepare()
+        self.claim(run_id, 'judge')
+        # Default judge dispatch emits v3 prompt; --judge-protocol v2 falls back to v2; invalid flag rejected.
+        out_v3 = self.command('perl', HERE / 'blind-role.pl', '--repo', self.repo, '--task',
+                              self.task, '--marker', self.marker)
+        self.assertIn(V3_DELIMITER.encode(), out_v3)
+        out_v2 = self.command('perl', HERE / 'blind-role.pl', '--repo', self.repo, '--task',
+                              self.task, '--marker', self.marker, '--judge-protocol', 'v2')
+        self.assertNotIn(V3_DELIMITER.encode(), out_v2)
+        self.command('perl', HERE / 'blind-role.pl', '--repo', self.repo, '--task',
+                     self.task, '--marker', self.marker, '--judge-protocol', 'v1', ok=False)
+
+        header = self.project()
+        meta1, design1 = self.make_v3()
+        meta1['candidate_set'] = header['candidate_set']
+        meta1['fact_checks'][0]['file_line_evidence'] = 'Sources/App/IOSCardReadOnlyCell.swift 519'
+        meta1['product_forks'] = [dict(
+            id='P1',
+            question='旧条目怎么办？',
+            options=['保留', '移除'],
+            trade_offs=['保留保证兼容', '移除简化逻辑'],
+        )]
+        meta1['product_decisions'] = []
+        res1 = self.submit(dump_v3(meta1, design1))
+        self.assertEqual(res1['SLOT_STATE'], 'completed_forks_pending')
+        self.assertEqual(self.project('--forks'), meta1['product_forks'])
+        self.assertEqual(self.project('--forks', '--judge-protocol', 'v3'), meta1['product_forks'])
+        self.state('commit-phase2a', ok=False)
+
+        # Attempt 2 with user decision and rich unescaped Markdown in v3 split payload.
+        self.claim(run_id, 'judge')
+        decisions = self.tmp / 'decisions-v3.json'
+        decisions.write_bytes(dump(self.obj['product_decisions']))
+        header2 = self.project('--decisions', decisions)
+        self.assertEqual(header2['decision_context'],
+                         [dict(fork_id='P1', question='旧条目怎么办？', selected='保留')])
+
+        rich_md = '# 最终设计\n\n```swift\nlet s = "unescaped \\"quotes\\" ok"\n```\n'
+        meta2, _ = self.make_v3()
+        meta2['candidate_set'] = header['candidate_set']
+        meta2['fact_checks'][0]['file_line_evidence'] = 'IOSCardReadOnlyCell.swift line 519'
+        raw2 = dump_v3(meta2, rich_md)
+        res2 = self.submit(raw2)
+        self.assertEqual(res2['SLOT_STATE'], 'completed_valid')
+        self.project('--verify', ok=False)
+        self.project('--verify', '--decisions', decisions)
+        self.project('--verify', '--decisions', decisions, '--judge-protocol', 'v3')
+
+        slot_file = Path(res2['RESULT_FILE'])
+        frozen = slot_file.read_bytes()
+        self.assertEqual(json.loads(frozen)['receipt']['sha256'], sha(raw2))
+        self.assertEqual(json.loads(frozen)['receipt']['raw_payload'], raw2.decode())
+
+        # Tampering the frozen slot file blocks both --verify and commit-phase2a.
+        slot_file.write_bytes(frozen + b' ')
+        self.project('--verify', '--decisions', decisions, ok=False)
+        self.state('commit-phase2a', ok=False)
+        slot_file.write_bytes(frozen)
+
+        self.state('commit-phase2a')
+        self.assertEqual((self.plans / 'blind-eval.json').read_bytes(), frozen)
+        self.state('reveal-blind-map')
+        self.state('commit-phase2b', '--assemble')
+        self.assertEqual((self.task / 'design.md').read_text(), rich_md)
+        locked_prefix = (self.plans / 'synthesis-body-locked.md').read_bytes()
+        final_synth = (self.plans / 'synthesis.md').read_bytes()
+        self.assertTrue(final_synth.startswith(locked_prefix))
+        self.assertIn(b'## Attribution Reveal', final_synth[len(locked_prefix):])
+
+    def test_v2_fallback_retained_across_fork_retry(self):
+        run_id = self.prepare()
+        self.claim(run_id, 'judge')
+        out_v2 = self.command('perl', HERE / 'blind-role.pl', '--repo', self.repo, '--task',
+                              self.task, '--marker', self.marker, '--judge-protocol', 'v2')
+        self.assertNotIn(V3_DELIMITER.encode(), out_v2)
+        header = self.project('--judge-protocol', 'v2')
+        first = copy.deepcopy(self.obj)
+        first['candidate_set'] = header['candidate_set']
+        first['product_forks'] = [dict(
+            id='P1',
+            question='归属展示策略？',
+            options=['Always display attribution', 'Reveal sources on request'],
+            trade_offs=['兼容旧版', '简化逻辑'],
+        )]
+        first['product_decisions'] = []
+        self.submit(dump(first))
+        self.assertEqual(self.project('--forks', '--judge-protocol', 'v2'), first['product_forks'])
+        # Next attempt without --judge-protocol automatically inherits v2 from attempt 1's receipt.
+        self.claim(run_id, 'judge')
+        decisions = self.tmp / 'decisions-v2-fallback.json'
+        decisions.write_bytes(dump(self.obj['product_decisions']))
+        out_next = self.command('perl', HERE / 'blind-role.pl', '--repo', self.repo, '--task',
+                                self.task, '--marker', self.marker, '--decisions', decisions)
+        self.assertNotIn(V3_DELIMITER.encode(), out_next)
+        self.assertIn(b'schema_version = integer 2', out_next)
 
 
 if __name__ == '__main__':

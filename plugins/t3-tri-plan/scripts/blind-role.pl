@@ -11,7 +11,7 @@ use Encode qw(encode decode FB_CROAK LEAVE_SRC);
 use Fcntl qw(:flock O_RDONLY O_NOFOLLOW);
 use StrictJson qw(load_json_file load_json_file_typed decode_strict unwrap_typed encode_compact);
 use TriTx qw(ensure_no_symlink_components read_raw_file sha256_bytes compute_worktree_fp compare_worktree_fp);
-use BlindReport qw(check_anonymous);
+use BlindReport qw(check_anonymous split_v3_raw);
 
 my %arg;
 while (@ARGV) {
@@ -21,10 +21,10 @@ while (@ARGV) {
     next;
   }
   die "invalid or repeated flag\n"
-    unless $name =~ /^--(repo|task|marker|decisions)\z/ && @ARGV && !exists $arg{$1};
+    unless $name =~ /^--(repo|task|marker|decisions|judge-protocol)\z/ && @ARGV && !exists $arg{$1};
   $arg{$1} = shift;
 }
-die "usage: blind-role.pl --repo ROOT --task TASK --marker CLAIM [--decisions FILE] [--forks | --verify]\n"
+die "usage: blind-role.pl --repo ROOT --task TASK --marker CLAIM [--decisions FILE] [--judge-protocol v2|v3] [--forks | --verify]\n"
   unless $arg{repo} && $arg{task} && $arg{marker};
 my $marker = $arg{marker};
 my ($rid, $gen, $og, $slot, $att, $cid) = $marker =~
@@ -63,6 +63,10 @@ my $run = load_json_file(checked("$plans/active-run.json"));
 my $s = $run->{slots}{$slot};
 my $judge = $slot eq 'judge';
 my $mode = $arg{mode} // 'dispatch';
+if (exists $arg{'judge-protocol'}) {
+  die "judge-protocol only for judge\n" unless $judge;
+  die "invalid judge-protocol\n" unless $arg{'judge-protocol'} =~ /\Av[23]\z/;
+}
 my $expected = { forks => 'completed_forks_pending', verify => 'completed_valid',
                  dispatch => 'dispatching' }->{$mode};
 die "stale or mismatched slot\n"
@@ -126,14 +130,31 @@ sub verified_reply {
   my ($bytes, $expected_sha) = @_;
   my $result = decode_strict($bytes);
   my $receipt = delete $result->{receipt};
-  die "expected v2 receipt\n" unless ($result->{schema_version} // '') eq '2'
-    && ref($receipt) eq 'HASH' && defined $receipt->{raw_json};
-  my $raw = encode('UTF-8', $receipt->{raw_json}, FB_CROAK | LEAVE_SRC);
-  my $sha = sha256_bytes($raw);
-  die "unexpected raw receipt\n" unless $sha eq $receipt->{sha256}
-    && (!defined $expected_sha || $sha eq $expected_sha);
-  delete $result->{synthesis_body_markdown};
-  die "receipt mirror mismatch\n" unless encode_compact($result) eq encode_compact(decode_strict($raw));
+  my $ver = $result->{schema_version} // '';
+  die "expected v2 or v3 receipt\n"
+    unless ($ver eq '2' || $ver eq '3') && ref($receipt) eq 'HASH';
+  if ($ver eq '2') {
+    die "expected v2 receipt\n"
+      unless keys(%$receipt) == 2 && defined $receipt->{raw_json} && defined $receipt->{sha256};
+    my $raw = encode('UTF-8', $receipt->{raw_json}, FB_CROAK | LEAVE_SRC);
+    my $sha = sha256_bytes($raw);
+    die "unexpected raw receipt\n" unless $sha eq $receipt->{sha256}
+      && (!defined $expected_sha || $sha eq $expected_sha);
+    delete $result->{synthesis_body_markdown};
+    die "receipt mirror mismatch\n" unless encode_compact($result) eq encode_compact(decode_strict($raw));
+  } else {
+    die "expected v3 receipt\n"
+      unless keys(%$receipt) == 2 && defined $receipt->{raw_payload} && defined $receipt->{sha256};
+    my $raw = encode('UTF-8', $receipt->{raw_payload}, FB_CROAK | LEAVE_SRC);
+    my $sha = sha256_bytes($raw);
+    die "unexpected raw receipt\n" unless $sha eq $receipt->{sha256}
+      && (!defined $expected_sha || $sha eq $expected_sha);
+    delete $result->{synthesis_body_markdown};
+    my ($meta_typed, $design_text) = split_v3_raw($raw);
+    my $reconstructed = unwrap_typed($meta_typed);
+    $reconstructed->{initial_design_markdown} = $design_text;
+    die "receipt mirror mismatch\n" unless encode_compact($result) eq encode_compact($reconstructed);
+  }
   my %pins = map { $_->{slot} => $_->{sha256} } @{$result->{candidate_set}};
   die "unrelated judge receipt\n" unless encode_compact(\%pins) eq encode_compact($inputs->{candidates});
   return $result;
@@ -163,6 +184,7 @@ sub previous_forks {
   my @attempts = sort { $a <=> $b } keys %results;
   my %answered;
   my @context;
+  my $prior_proto;
   for my $n (@attempts) {
     my $entry = $results{$n};
     next if $entry->{invalid} && $n != $attempts[-1];
@@ -175,7 +197,8 @@ sub previous_forks {
       next;
     }
     my $prior = verified_reply($bytes, $expected);
-    die "expected pending v2 judgment\n" unless ref($prior->{product_forks}) eq 'ARRAY' && @{$prior->{product_forks}}
+    $prior_proto = 'v' . $prior->{schema_version};
+    die "expected pending v2/v3 judgment\n" unless ref($prior->{product_forks}) eq 'ARRAY' && @{$prior->{product_forks}}
       && ref($prior->{product_decisions}) eq 'ARRAY';
     my %echo = map { $_->{fork_id} => $_ } @{$prior->{product_decisions}};
     die "changed prior decisions\n" unless encode_compact(\%answered) eq encode_compact(\%echo);
@@ -193,14 +216,16 @@ sub previous_forks {
     }
   }
   check_anonymous(\@context);
-  return \@context;
+  return (\@context, $prior_proto);
 }
 
+my $inherited_proto;
 if ($judge && $att > 1) {
   my %answers = map { $_->{fork_id} => $_ } @{$header->{product_decisions} // []};
-  my $context = previous_forks(\%answers);
+  my ($context, $prior_proto) = previous_forks(\%answers);
   die "unknown product decision\n" if keys %answers;
   $header->{decision_context} = $context if $context && @$context;
+  $inherited_proto = $prior_proto if defined $prior_proto;
 }
 my $drift = compare_worktree_fp($run->{worktree_fp_start}, compute_worktree_fp($repo, $rel), {});
 die "worktree changed since prepare\n" if @$drift;
@@ -228,7 +253,10 @@ if ($mode ne 'dispatch') {
   print encode_compact($forks), "\n" or die "cannot write forks\n";
   exit;
 }
-my $prompt = $judge ? 'blind-judge-v2-prompt.md' : 'blind-design-prompt.md';
+my $judge_proto = $arg{'judge-protocol'} // $inherited_proto // 'v3';
+my $prompt = $judge
+  ? ($judge_proto eq 'v2' ? 'blind-judge-v2-prompt.md' : 'blind-judge-v3-prompt.md')
+  : 'blind-design-prompt.md';
 my $body = read_raw_file("$Bin/../references/$prompt");
 die "missing role prompt\n" unless length $body;
 print "$marker\n", encode_compact($header), "\n", $body or die "cannot write prompt\n";

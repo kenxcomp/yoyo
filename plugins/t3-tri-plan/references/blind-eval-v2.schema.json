@@ -47,7 +47,7 @@
       "$ref": "blind-eval.schema.json#/properties/rejected_ideas"
     },
     "product_forks": {
-      "$ref": "blind-eval.schema.json#/properties/product_forks"
+      "$ref": "blind-eval.schema.json#/$defs/productForksStrict"
     },
     "product_decisions": {
       "$ref": "blind-eval.schema.json#/properties/product_decisions"
