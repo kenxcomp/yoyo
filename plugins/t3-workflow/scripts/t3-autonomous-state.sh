@@ -336,10 +336,19 @@ discover_session_target() {
   fi
 
   # Auto-discover without creating any files.
-  _disc=$(perl -MJSON::PP -e '
+  _disc=$(perl -MJSON::PP -MEncode -e '
     use strict; use warnings;
     my ($sdir, $gdir, $adir, $want_sess, $hint_coord, $want_tref) = @ARGV;
-    my @files = -d $sdir ? sort glob("$sdir/*.json") : ();
+    my $want_tref_u = length($want_tref) ? Encode::decode("UTF-8", $want_tref) : "";
+    my $list_json = sub {
+      my ($dir) = @_;
+      return () unless defined $dir && length($dir) && -d $dir;
+      opendir(my $dh, $dir) or return ();
+      my @names = sort grep { /\.json\z/ && $_ ne "." && $_ ne ".." } readdir($dh);
+      closedir($dh);
+      return map { "$dir/$_" } @names;
+    };
+    my @files = $list_json->($sdir);
     my (@active, @all, $sess_match, $hint_match);
     for my $f (@files) {
       next if -l $f || !-f $f;
@@ -365,7 +374,7 @@ discover_session_target() {
     # C9 + C10: Explicit --session without --group also resolves grouped sessions in groups/*.json
     # while enforcing any caller-supplied --target-ref / --target-branch constraint.
     if (length($want_sess) && !$sess_match && -d $gdir) {
-      for my $gf (sort glob("$gdir/*.json")) {
+      for my $gf ($list_json->($gdir)) {
         next if -l $gf || !-f $gf;
         open(my $fh, "<:raw", $gf) or next;
         local $/; my $raw = <$fh>; close $fh;
@@ -374,7 +383,7 @@ discover_session_target() {
         next unless ($d->{sessionId} // "") eq $want_sess;
         (my $lf = $gf) =~ s/\.json\z/.lock/;
         my $stored_tref = $d->{targetRef} // "";
-        if (length($want_tref) && $stored_tref ne $want_tref) {
+        if (length($want_tref_u) && $stored_tref ne $want_tref_u) {
           print "MISMATCH=1\n";
           print "CK=" . ($d->{coordinatorKey} // "") . "\n";
           print "SF=$gdir/target-mismatch.json\n";
@@ -388,7 +397,7 @@ discover_session_target() {
           ck => ($d->{coordinatorKey} // ""),
           lock => $lf,
           gid => ($d->{groupId} // ""),
-          tref => $stored_tref,
+          tref => Encode::encode("UTF-8", $stored_tref),
         };
         last;
       }

@@ -156,8 +156,11 @@ verify_explicit_thread_target() {
         }
       }
     }
-    if (length($common) && -d "$common/t3-flow-v1") {
-      for my $ff (glob("$common/t3-flow-v1/*.json")) {
+    if (length($common) && -d "$common/t3-flow-v1" && opendir(my $fdh, "$common/t3-flow-v1")) {
+      my @fnames = sort grep { /\.json\z/ && $_ ne "." && $_ ne ".." } readdir($fdh);
+      closedir($fdh);
+      for my $fname (@fnames) {
+        my $ff = "$common/t3-flow-v1/$fname";
         next if -l $ff || !-f $ff;
         open my $ffh, "<:raw", $ff or next;
         local $/; my $fraw = <$ffh>; close $ffh;
@@ -240,8 +243,11 @@ analyze_coordinators() {
         $lead_group{$lead} = $g if length($lead);
       }
     }
-    if (length($common) && -d "$common/t3-flow-v1") {
-      for my $ff (glob("$common/t3-flow-v1/*.json")) {
+    if (length($common) && -d "$common/t3-flow-v1" && opendir(my $fdh, "$common/t3-flow-v1")) {
+      my @fnames = sort grep { /\.json\z/ && $_ ne "." && $_ ne ".." } readdir($fdh);
+      closedir($fdh);
+      for my $fname (@fnames) {
+        my $ff = "$common/t3-flow-v1/$fname";
         next if -l $ff || !-f $ff;
         open my $ffh, "<:raw", $ff or next;
         local $/; my $fraw = <$ffh>; close $ffh;

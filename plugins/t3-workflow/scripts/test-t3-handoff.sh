@@ -534,5 +534,31 @@ ms_nbsp=$(bash "$HANDOFF" dispatch --project "$REPO" --target-branch "main" --st
 expect "Unicode-whitespace-trimmed --stream resolves cleanly to v1.6.1" "send:lead-main-161:v1.6.1" \
   "$(printf '%s\n' "$ms_nbsp" | kv MODE):$(printf '%s\n' "$ms_nbsp" | kv THREAD_ID):$(printf '%s\n' "$ms_nbsp" | kv TARGET_STREAM)"
 
+# #24: Repo path containing spaces excludes bound grouped workers in t3-flow-v1/*.json
+REPO_SP="$TMP/handoff repo with spaces"
+mkdir -p "$REPO_SP"
+git -C "$REPO_SP" init -q -b main
+git -C "$REPO_SP" config user.email test@example.invalid
+git -C "$REPO_SP" config user.name Test
+printf 'ok\n' > "$REPO_SP/f.txt"
+git -C "$REPO_SP" add f.txt
+git -C "$REPO_SP" commit -qm init
+SP_COMMON=$(git -C "$REPO_SP" rev-parse --path-format=absolute --git-common-dir)
+mkdir -p "$SP_COMMON/t3-flow-v1"
+cat > "$SP_COMMON/t3-flow-v1/task-space-worker.json" <<'EOF'
+{"version":2,"thread":"worker-space-1"}
+EOF
+cat > "$MOCK_THREADS" <<EOF
+[
+  {"threadId":"worker-space-1","title":"[Handoff] main","status":"running","settled":false,"relationshipToParent":null,"worktreePath":"$REPO_SP"}
+]
+EOF
+sp_auto=$(bash "$HANDOFF" dispatch --project "$REPO_SP" --target-branch "main" --dry-run)
+expect "#24: space-containing repo path excludes t3-flow-v1 grouped worker from auto-routing" "0:start" \
+  "$?:$(printf '%s\n' "$sp_auto" | kv MODE)"
+sp_direct_err=$(bash "$HANDOFF" dispatch --project "$REPO_SP" --thread-id "worker-space-1" --dry-run 2>&1)
+expect "#24: space-containing repo path refuses explicit --thread-id targeting t3-flow-v1 grouped worker" "2:1" \
+  "$?:$(printf '%s' "$sp_direct_err" | grep -c "bound grouped worker")"
+
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
