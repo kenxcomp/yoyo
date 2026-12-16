@@ -493,6 +493,15 @@ def _strip_heredocs_with_bodies(command):
             i += 1
             continue
         if not in_single and not in_double:
+            if ch == "#" and (i == 0 or command[i - 1] in (" ", "\t", "\n", ";", "|", "&", "(")):
+                nl = command.find("\n", i)
+                if nl == -1:
+                    out.append(command[i:])
+                    i = n
+                else:
+                    out.append(command[i:nl])
+                    i = nl
+                continue
             if ch == "$" and i + 1 < n and command[i + 1] == "(":
                 end = _skip_balanced_parens(command, i + 1)
                 out.append(command[i:end])
@@ -602,6 +611,12 @@ def _count_top_level_heredocs(segment):
             i += 1
             continue
         if not sq and not dq:
+            if ch == "#" and (i == 0 or segment[i - 1] in (" ", "\t", "\n", ";", "|", "&", "(")):
+                nl = segment.find("\n", i)
+                if nl == -1:
+                    break
+                i = nl + 1
+                continue
             if ch == "$" and i + 1 < n and segment[i + 1] == "(":
                 i = _skip_balanced_parens(segment, i + 1)
                 continue
@@ -1045,7 +1060,7 @@ def expand_commands(command, base_cwd, depth=0):
                     seg_cwds = [(cand if cand.is_absolute() else (c / cand)).resolve() for c in seg_cwds]
                     break
 
-        # Recursively expand sh/bash/zsh -c "..." and eval "..."
+        # Recursively expand sh/bash/zsh -c "..." (or stdin heredoc) and eval "..."
         if first_base in SHELL_BINARIES:
             c_idx = None
             for k in range(1, len(unwrapped)):
@@ -1059,6 +1074,14 @@ def expand_commands(command, base_cwd, depth=0):
                 inner = unwrapped[c_idx + 1]
                 for c in seg_cwds:
                     results.extend(expand_commands(inner, c, depth + 1))
+                if "t3-workflow-state.json" in seg:
+                    results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, ""))
+                continue
+            if seg_hd_body:
+                for c in seg_cwds:
+                    results.extend(expand_commands(seg_hd_body, c, depth + 1))
+                if "t3-workflow-state.json" in seg:
+                    results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, ""))
                 continue
         if first_base == "eval" and len(unwrapped) > 1:
             inner = " ".join(unwrapped[1:])
@@ -1286,7 +1309,18 @@ def _classify_unittest(args, policy):
 
 
 def _classify_js_runner(name, args, policy):
-    if _has_any_flag(args, {"--help", "-h", "--version", "-v", "-V", "--listTests", "--list-tests", "--list", "--showConfig"}):
+    info_flags_by_runner = {
+        "jest": {"--help", "-h", "--version", "-v", "--listTests", "--showConfig"},
+        "vitest": {"--help", "-h", "--version", "-v"},
+        "mocha": {"--help", "-h", "--version", "-V"},
+        "playwright": {"--help", "-h", "--version", "--list"},
+        "bun-test": {"--help", "-h"},
+        "deno-test": {"--help", "-h"},
+    }
+    info_flags = info_flags_by_runner.get(
+        name, {"--help", "-h", "--version", "-v", "-V", "--listTests", "--list-tests", "--list", "--showConfig"}
+    )
+    if _has_any_flag(args, info_flags):
         return "non-test", name, 0, ""
     if name == "vitest" and any(t == "list" for t in _flags_before_double_dash(args)[:2]):
         return "non-test", name, 0, ""
@@ -2150,7 +2184,7 @@ def record_dispatch_marker(host_cwd, role, client_request_id=""):
 
 # -------------------------------------------------------- Gate Evaluation ----
 
-def _segment_mutates_state_file(raw_seg, tokens, *, heredoc_body=""):
+def _segment_mutates_state_file(raw_seg, tokens, *, heredoc_body="", seg_cwd=None, state_file=None):
     """Return True iff raw_seg/tokens performs an output redirection or mutating operation targeting t3-workflow-state.json."""
     try:
         lexer = shlex.shlex(raw_seg, posix=True, punctuation_chars="><|&")
@@ -2174,8 +2208,49 @@ def _segment_mutates_state_file(raw_seg, tokens, *, heredoc_body=""):
     if cmd0 in ("rm", "unlink", "truncate", "tee", "chmod", "chown", "mv"):
         return any("t3-workflow-state.json" in t for t in args)
     if cmd0 in ("cp", "ln", "install"):
-        pos = [t for t in args if not t.startswith("-")]
-        return bool(pos and "t3-workflow-state.json" in pos[-1])
+        target_dir = None
+        pos = []
+        i = 0
+        while i < len(args):
+            t = args[i]
+            if t == "--":
+                pos.extend(args[i + 1 :])
+                break
+            if t in ("-t", "--target-directory") and i + 1 < len(args):
+                target_dir = args[i + 1]
+                i += 2
+                continue
+            if t.startswith("--target-directory="):
+                target_dir = t.split("=", 1)[1]
+                i += 1
+                continue
+            if t.startswith("-t") and len(t) > 2:
+                target_dir = t[2:]
+                i += 1
+                continue
+            if t.startswith("-"):
+                i += 1
+                continue
+            pos.append(t)
+            i += 1
+        dest = target_dir if target_dir is not None else (pos[-1] if pos else "")
+        sources = pos if target_dir is not None else pos[:-1]
+        if "t3-workflow-state.json" in dest:
+            return True
+        if dest and any(Path(s).name == "t3-workflow-state.json" for s in sources):
+            base_dir = Path(seg_cwd) if seg_cwd is not None else Path.cwd()
+            cand = Path(dest).expanduser()
+            resolved_dest = (cand if cand.is_absolute() else (base_dir / cand)).resolve()
+            if state_file is not None:
+                sf_resolved = Path(state_file).resolve()
+                if resolved_dest == sf_resolved or resolved_dest == sf_resolved.parent:
+                    return True
+                if "$" in dest or "`" in dest:
+                    return True
+                return False
+            if target_dir is not None or dest.endswith("/") or resolved_dest.is_dir():
+                return True
+        return False
     if cmd0 == "dd":
         return any(t.startswith("of=") and "t3-workflow-state.json" in t for t in args)
     if cmd0 == "sed":
@@ -2208,14 +2283,16 @@ def _segment_mutates_state_file(raw_seg, tokens, *, heredoc_body=""):
     return False
 
 
-def _detect_segment_tampering(raw_seg, tokens, ctx, *, heredoc_body=""):
+def _detect_segment_tampering(raw_seg, tokens, ctx, *, heredoc_body="", seg_cwd=None):
     """Detect direct state-file writes or child-worktree state-mutation commands on one segment."""
     if "t3-workflow-state.json" in raw_seg or (heredoc_body and "t3-workflow-state.json" in heredoc_body):
         is_official = any(
             Path(t).name in ("t3-workflow-state.sh", "t3-test-gate.py", "panel.py", "t3-quality.py")
             for t in tokens
         )
-        if not is_official and _segment_mutates_state_file(raw_seg, tokens, heredoc_body=heredoc_body):
+        if not is_official and _segment_mutates_state_file(
+            raw_seg, tokens, heredoc_body=heredoc_body, seg_cwd=seg_cwd, state_file=ctx.get("stateFile")
+        ):
             return (
                 "STATE_TAMPERING_FORBIDDEN",
                 "Direct modification of t3-workflow-state.json is forbidden; use t3-workflow-state.sh or t3-test-gate.py.",
@@ -2271,7 +2348,7 @@ def _already_verified(tg, head_sha, tier, suite_key=None):
 
 
 def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, heredoc_body=""):
-    tamper = _detect_segment_tampering(raw_seg, tokens, ctx, heredoc_body=heredoc_body)
+    tamper = _detect_segment_tampering(raw_seg, tokens, ctx, heredoc_body=heredoc_body, seg_cwd=seg_cwd)
     state = ctx["state"]
     tg = state["testGate"]
     head = ctx["info"]["head"]

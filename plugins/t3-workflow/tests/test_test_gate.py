@@ -1160,6 +1160,14 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         r_arith = self.tg("check", "--json", "--command", "(( 1 << 2 ))\npytest")
         self.assertEqual(r_arith.returncode, 42)
         self.assertEqual(json.loads(r_arith.stdout)["code"], "REPO_WIDE_FORBIDDEN_IN_STAGE")
+        # Shell comment mentioning `<<EOF` MUST NOT consume subsequent commands!
+        r_comment = self.tg("check", "--json", "--command", "# Example: cat <<EOF\npytest")
+        self.assertEqual(r_comment.returncode, 42)
+        self.assertEqual(json.loads(r_comment.stdout)["code"], "REPO_WIDE_FORBIDDEN_IN_STAGE")
+        # Executable shell heredoc (`bash <<'EOF'\npytest\nEOF`) MUST still be expanded and blocked!
+        r_sh_hd = self.tg("check", "--json", "--command", "bash <<'EOF'\npytest\nEOF")
+        self.assertEqual(r_sh_hd.returncode, 42)
+        self.assertEqual(json.loads(r_sh_hd.stdout)["code"], "REPO_WIDE_FORBIDDEN_IN_STAGE")
 
         # 3. Test-runner dry/info/compile-only modes classify as non-test!
         info_cmds = [
@@ -1196,12 +1204,19 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         r_npm_unfwd = self.tg("check", "--json", "--command", "npm test --listTests")
         self.assertEqual(r_npm_unfwd.returncode, 42)
         self.assertEqual(json.loads(r_npm_unfwd.stdout)["code"], "REPO_WIDE_FORBIDDEN_IN_STAGE")
+        # Bun 1.x executes tests on --list/--listTests/--showConfig/--version -> only --help/-h is non-test!
+        self.assertEqual(self.tg("check", "--json", "--command", "bun test --help").returncode, 0)
+        for bun_exec in ("bun test --list", "bun test --listTests", "bun test --showConfig", "bun test --version"):
+            r_bun = self.tg("check", "--json", "--command", bun_exec)
+            self.assertEqual(r_bun.returncode, 42, f"{bun_exec} must stay blocked")
+            self.assertEqual(json.loads(r_bun.stdout)["code"], "REPO_WIDE_FORBIDDEN_IN_STAGE")
 
         # 4. Read-only inspection of t3-workflow-state.json is allowed; real writes remain blocked!
         readonly_cmds = [
             "cat .git/t3-workflow-state.json 2>/dev/null",
             "ls -la .git/t3-workflow-state.json > /dev/null",
             "jq .testGate .git/t3-workflow-state.json",
+            "cp .git/t3-workflow-state.json /tmp",
             "python3 -c \"import json; print(json.load(open('.git/t3-workflow-state.json'))['stage'])\"",
             "python3 - <<'PY'\nimport json\nprint(json.load(open('.git/t3-workflow-state.json'))['stage'])\nPY",
             "cat > notes.md <<'EOF'\nPath('.git/t3-workflow-state.json').write_text('{}')\nEOF",
@@ -1210,6 +1225,9 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
             r = self.tg("check", "--json", "--command", cmd)
             self.assertEqual(r.returncode, 0, f"read-only inspection falsely blocked: {cmd} -> {r.stdout}")
 
+        git_dir = Path(run_cmd(["git", "rev-parse", "--git-dir"], self.host_wt).stdout.strip())
+        if not git_dir.is_absolute():
+            git_dir = (self.host_wt / git_dir).resolve()
         write_cmds = [
             "echo '{}' > .git/t3-workflow-state.json",
             "echo '{}'>.git/t3-workflow-state.json",
@@ -1223,6 +1241,8 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
             f"(cd {self.host_wt} && python3 - <<'PY'\nfrom pathlib import Path\nPath('.git/t3-workflow-state.json').write_text('{{}}')\nPY)",
             "dd if=/dev/zero of=.git/t3-workflow-state.json",
             "cp /tmp/fake .git/t3-workflow-state.json",
+            f"cp /tmp/t3-workflow-state.json {shlex.quote(str(git_dir))}",
+            f"cp -t {shlex.quote(str(git_dir))} /tmp/t3-workflow-state.json",
         ]
         for cmd in write_cmds:
             r = self.tg("check", "--json", "--command", cmd)
