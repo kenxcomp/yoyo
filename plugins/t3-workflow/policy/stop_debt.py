@@ -62,6 +62,31 @@ def _scan_task_worker_receipts(repo, group_id, task_id):
     return out
 
 
+def build_worker_binding(group, task_id, *, rec=None, thread_id=None, worktree_path=None, command_id=None):
+    """Single SSOT worker role-binding builder shared by stop_debt, stop_guard, and drift (C3)."""
+    gid = group["groupId"]
+    t_entry = (group.get("tasks") or {}).get(task_id) or {}
+    rec_d = rec if isinstance(rec, dict) else {}
+    resolved_tid = thread_id or rec_d.get("thread") or t_entry.get("workerThreadId")
+    resolved_wt = worktree_path or rec_d.get("worker") or t_entry.get("worktreePath")
+    resolved_cid = command_id
+    if not resolved_cid:
+        ci = t_entry.get("cleanupIntent")
+        if (isinstance(ci, dict) and not ci.get("settled") and ci.get("commandId")
+                and (not ci.get("workerThreadId") or ci.get("workerThreadId") == resolved_tid)):
+            resolved_cid = ci["commandId"]
+    out = {
+        "role": "worker",
+        "groupId": gid,
+        "taskId": task_id,
+        "threadId": resolved_tid,
+        "worktreePath": resolved_wt,
+    }
+    if resolved_cid:
+        out["commandId"] = resolved_cid
+    return out
+
+
 def _eval_worker_milestone_unreported(repo, group, binding):
     gid = group["groupId"]
     tid = binding.get("taskId")
@@ -111,8 +136,10 @@ def _eval_worker_milestone_unreported(repo, group, binding):
             needs_report = True
     if not needs_report:
         return None
-    # Discharged strictly by Worker's own published receipt matching BOTH current milestone stage/event AND HEAD (C25).
-    for _rid, data in receipts["events"]:
+    # Discharged strictly by Worker's own non-rejected published receipt matching BOTH milestone stage/event AND HEAD (C25, C6).
+    for rid, data in receipts["events"]:
+        if continuation.is_receipt_rejected(rec, receipt_id=rid):
+            continue
         ev = data.get("event") or {}
         if not (head and ev.get("head") == head):
             continue
@@ -127,7 +154,9 @@ def _eval_worker_milestone_unreported(repo, group, binding):
         elif stage == "stage1-planning":
             if ev_stage == 1 and ev_type in ("stage.completed", "decision.required", "blocked", "failed"):
                 return None
-    hd_flag = " --human-direct --op-key '<op-key>'" if rec.get("event") else ""
+    npath = continuation.normal_result_path(repo, gid, tid, str(req)) if req and req != "<request>" else None
+    normal_rejected = bool(npath and continuation.is_receipt_rejected(rec, receipt_id=npath.stem))
+    hd_flag = " --human-direct --op-key '<op-key>'" if (rec.get("event") or normal_rejected) else ""
     if stage == "stage1-planning" and not rec.get("authorized"):
         remedy = (
             f"{_flow_cmd()} result --request {shlex.quote(str(req))} "
@@ -164,17 +193,20 @@ def _eval_worker_pr_published_unreported(repo, group, binding):
     wf_state, err = drift._read_worktree_state_readonly(wt)
     if err or not wf_state:
         return None
-    cr = wf_state.get("crState") or {}
-    pr_url = cr.get("prUrl") or ""
-    if cr.get("publishStatus") != "published" or not continuation.is_valid_pr_url(pr_url):
+    pr_url = continuation.published_pr_url(wf_state)
+    if not pr_url:
         return None
     head = _git_head_readonly(wt)
     receipts = _scan_task_worker_receipts(repo, gid, tid)
-    # Discharged strictly by Worker's own pub-* or task.completed receipt for (prUrl, HEAD)
-    for _rid, data in receipts["pubs"]:
+    # Discharged strictly by Worker's own non-rejected pub-* or task.completed receipt for (prUrl, HEAD) (C6, C1).
+    for rid, data in receipts["pubs"]:
+        if continuation.is_receipt_rejected(rec, receipt_id=rid):
+            continue
         if data.get("prUrl") == pr_url and (not head or data.get("head") == head):
             return None
-    for _rid, data in receipts["events"]:
+    for rid, data in receipts["events"]:
+        if continuation.is_receipt_rejected(rec, receipt_id=rid):
+            continue
         ev = data.get("event") or {}
         if ev.get("event") == "task.completed" and (not head or ev.get("head") == head):
             return None
@@ -204,6 +236,12 @@ def _eval_worker_wake_unacked(repo, group, binding):
     rec, _ = drift._read_flow_readonly(repo, group["groupScopeId"], tid)
     req = (rec.get("command") or {}).get("request") or "<request>"
     w_tid = binding.get("threadId") or rec.get("thread") or t_entry.get("workerThreadId") or "<workerThreadId>"
+    wt = binding.get("worktreePath") or rec.get("worker") or t_entry.get("worktreePath")
+    cur_pr_url, cur_head = None, None
+    if wt:
+        wf_st, _err = drift._read_worktree_state_readonly(wt)
+        cur_pr_url = continuation.published_pr_url(wf_st)
+        cur_head = _git_head_readonly(wt)
     receipts = _scan_task_worker_receipts(repo, gid, tid)
     unacked_keys = []
     primary = None
@@ -218,7 +256,7 @@ def _eval_worker_wake_unacked(repo, group, binding):
             receipt_digest=expected["receiptDigest"], task_id=tid,
             client_request_id=expected["clientRequestId"],
         ):
-            unacked_keys.append(f"wake:{rid}")
+            unacked_keys.append(f"wake:{rid}:{epoch}:{dispatcher}:{expected['receiptDigest'][:12]}")
             if primary is None:
                 hd_flag = " --human-direct" if data.get("kind") == "continuation" or data.get("humanDirect") else ""
                 primary = {
@@ -231,7 +269,9 @@ def _eval_worker_wake_unacked(repo, group, binding):
                     ),
                 }
     for rid, data in receipts["pubs"]:
-        if continuation.classify_receipt_state(data, rec, receipt_id=rid) != "actionable":
+        if continuation.classify_receipt_state(
+            data, rec, receipt_id=rid, current_pr_url=cur_pr_url, current_head=cur_head,
+        ) != "actionable":
             continue
         expected = transport.canonical_wake_tuple(
             group, task_id=tid, receipt_id=rid, receipt_data=data, is_cleanup=False,
@@ -241,7 +281,7 @@ def _eval_worker_wake_unacked(repo, group, binding):
             receipt_digest=expected["receiptDigest"], task_id=tid,
             client_request_id=expected["clientRequestId"],
         ):
-            unacked_keys.append(f"wake:{rid}")
+            unacked_keys.append(f"wake:{rid}:{epoch}:{dispatcher}:{expected['receiptDigest'][:12]}")
             if primary is None:
                 hd_flag = " --human-direct" if data.get("humanDirect") else ""
                 primary = {
@@ -264,7 +304,7 @@ def _eval_worker_wake_unacked(repo, group, binding):
                 receipt_digest=expected["receiptDigest"], task_id=tid,
                 client_request_id=expected["clientRequestId"],
             ):
-                unacked_keys.append(f"wake:{rid}")
+                unacked_keys.append(f"wake:{rid}:{epoch}:{dispatcher}:{expected['receiptDigest'][:12]}")
                 if primary is None:
                     cid = data.get("commandId") or "<commandId>"
                     cln_path = receipts_dir(repo) / f"{rid}.json"
@@ -347,9 +387,9 @@ def _eval_lead_outbox_unacked(repo, group, binding):
 def breaker_marker_matches_live_debts(recorded_debts, live_debts):
     """Single SSOT liveness match between a Stop breaker drift marker and live role debts (C3).
 
-    Matches specific debt instance keys (`debtKeys`, e.g. receiptId/outboxId/convergenceId/HEAD) so that
-    discharging an old debt never lets a brand-new debt of the same debtCode resurrect a stale breaker alarm.
-    Falls back to debtCode matching ONLY for legacy pre-fix markers that lack `debtKeys`.
+    Matches specific canonical debt instance keys (`debtKeys`, e.g. wake:<rid>:<epoch>:<disp>:<dig>,
+    outbox:<id>, conv:<tid>:<cid>, milestone:<stage>:<head>, pr:<url>:<head>, cleanup:<cid>).
+    Legacy markers lacking `debtKeys` are retired to audit-only so they never resurrect on new debts.
     """
     if not live_debts:
         return False
@@ -362,17 +402,13 @@ def breaker_marker_matches_live_debts(recorded_debts, live_debts):
         live_by_code.setdefault(code, set()).update(keys)
     rec_list = [d for d in (recorded_debts or []) if isinstance(d, dict) and d.get("debtCode")]
     if not rec_list:
-        return True
+        return False
     for rd in rec_list:
         code = rd["debtCode"]
         if code not in live_by_code:
             continue
         rec_keys = [k for k in (rd.get("debtKeys") or []) if isinstance(k, str) and k]
-        if rec_keys:
-            if set(rec_keys) & live_by_code[code]:
-                return True
-        else:
-            # Legacy marker written before debtKeys existed
+        if rec_keys and (set(rec_keys) & live_by_code[code]):
             return True
     return False
 

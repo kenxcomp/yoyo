@@ -139,6 +139,17 @@ def is_valid_pr_url(pr_url):
         return False
 
 
+def published_pr_url(wf_state):
+    """Single SSOT reader for a valid published crState.prUrl across publish, stop_debt, and drift (C1)."""
+    if not isinstance(wf_state, dict):
+        return None
+    cr = wf_state.get("crState") or {}
+    if cr.get("publishStatus") != "published":
+        return None
+    pr_url = cr.get("prUrl")
+    return pr_url if is_valid_pr_url(pr_url) else None
+
+
 def is_receipt_rejected(record, *, receipt_id=None, payload_digest=None):
     """Single SSOT check for receipts explicitly rejected via reconcile.confirm(decision='reject') (C6)."""
     if not isinstance(record, dict):
@@ -146,15 +157,22 @@ def is_receipt_rejected(record, *, receipt_id=None, payload_digest=None):
     for rr in (record.get("rejectedReceipts") or []):
         if not isinstance(rr, dict):
             continue
-        if receipt_id and rr.get("receiptId") == receipt_id:
+        if receipt_id and payload_digest:
+            if rr.get("receiptId") == receipt_id and rr.get("payloadDigest") in (None, payload_digest):
+                return True
+        elif receipt_id and rr.get("receiptId") == receipt_id:
             return True
-        if payload_digest and rr.get("payloadDigest") == payload_digest and not receipt_id:
+        elif payload_digest and rr.get("payloadDigest") == payload_digest and not receipt_id:
             return True
     return False
 
 
-def is_conflict_marker_live(marker_data, record):
-    """Single SSOT conflict-marker liveness check: audit-only once either recorded side is rejected (C6)."""
+def is_conflict_marker_live(marker_data, record, *, repo=None):
+    """Single SSOT conflict-marker liveness check unified with classify_receipt_state (C6).
+
+    Retires a historical conflict marker to audit-only once EITHER recorded side is no longer actionable
+    (rejected, consumed, or superseded_stale). Keeps fail-soft live semantics for malformed markers.
+    """
     if not isinstance(marker_data, dict) or not isinstance(record, dict):
         return True
     ex_rid = marker_data.get("existingReceiptId")
@@ -163,6 +181,21 @@ def is_conflict_marker_live(marker_data, record):
         return True
     if is_receipt_rejected(record, receipt_id=ex_rid) or is_receipt_rejected(record, receipt_id=in_rid):
         return False
+    gid = marker_data.get("groupId") or record.get("groupId")
+    active_rids = {record.get("receipt"), record.get("sidecarReceiptId")} - {None, ""}
+    if ex_rid in active_rids or in_rid in active_rids:
+        return False
+    for h in (record.get("history") or []):
+        if isinstance(h, dict):
+            h_rids = {h.get("receipt"), h.get("sidecarReceiptId")} - {None, ""}
+            if ex_rid in h_rids or in_rid in h_rids:
+                return False
+    if repo is not None and gid:
+        for rid in (ex_rid, in_rid):
+            _p, rdata = find_receipt_by_id(repo, gid, rid)
+            if isinstance(rdata, dict):
+                if classify_receipt_state(rdata, record, receipt_id=rid) != "actionable":
+                    return False
     return True
 
 
@@ -308,8 +341,8 @@ def _receipt_belongs_to_record_or_history(data, record):
     return False
 
 
-def classify_receipt_state(data, record, *, receipt_id=None):
-    """Single SSOT receipt lifecycle classifier: 'consumed' | 'superseded_stale' | 'actionable' (C24, C6)."""
+def classify_receipt_state(data, record, *, receipt_id=None, current_pr_url=None, current_head=None):
+    """Single SSOT receipt lifecycle classifier: 'consumed' | 'superseded_stale' | 'actionable' (C24, C6, C1)."""
     if not isinstance(data, dict) or not isinstance(record, dict):
         return "actionable"
     rid = data.get("receiptId") or receipt_id
@@ -323,6 +356,14 @@ def classify_receipt_state(data, record, *, receipt_id=None):
     if kind == "pr.published":
         if active_req and req and req != active_req:
             return "superseded_stale"
+        pub_head = data.get("head")
+        pub_url = data.get("prUrl")
+        if pub_head:
+            for sp in (record.get("settledPublications") or []):
+                if isinstance(sp, dict) and sp.get("head") == pub_head and sp.get("receiptId") != rid:
+                    return "superseded_stale"
+            if current_pr_url and current_head and pub_head == current_head and pub_url and pub_url != current_pr_url:
+                return "superseded_stale"
         return "actionable"
     if kind == "result":
         if active_req and req and req != active_req:
@@ -419,10 +460,12 @@ def publish_normal_result(repo, *, group_id, group_scope_id, task_id, request_id
                 and _receipt_belongs_to_record_or_history(existing, record),
                 "unknown receiptId for task",
             )
+            r_id = existing.get("receiptId") or p.stem
             return {
-                "path": str(p), "receiptId": existing.get("receiptId") or p.stem,
+                "path": str(p), "receiptId": r_id,
                 "payloadDigest": existing.get("payloadDigest") or canonical_payload_digest(existing.get("event") or existing),
                 "replayed": True, "alreadyConsumed": _already_consumed_for_receipt(existing, record),
+                "receiptState": classify_receipt_state(existing, record, receipt_id=r_id),
                 "record": existing, "event": existing.get("event") or event,
             }
 
@@ -435,6 +478,7 @@ def publish_normal_result(repo, *, group_id, group_scope_id, task_id, request_id
             return {
                 "path": str(path), "receiptId": existing.get("receiptId") or path.stem,
                 "payloadDigest": pdig, "replayed": True, "alreadyConsumed": True,
+                "receiptState": "consumed",
                 "record": existing, "event": existing_event,
             }
         validate("event", event)
@@ -451,25 +495,47 @@ def publish_normal_result(repo, *, group_id, group_scope_id, task_id, request_id
             existing = read_private_json(path)
             existing_event = existing.get("event") or {}
             existing_dig = existing.get("payloadDigest") or canonical_payload_digest(existing_event)
-            if existing_dig == pdig:
-                return {
-                    "path": str(path), "receiptId": existing.get("receiptId") or rid,
-                    "payloadDigest": existing_dig, "replayed": True,
-                    "alreadyConsumed": bool(record.get("event") and record.get("receipt")),
-                    "record": existing, "event": existing_event,
-                }
-            if record.get("receipt"):
-                record_late_conflict(
-                    repo, group_id=group_id, task_id=task_id, logical_key=lkey,
-                    receipt_id=rid, payload_digest=pdig, reason="conflicting normal result after commit",
-                )
+            existing_rid = existing.get("receiptId") or rid
+            if is_receipt_rejected(record, receipt_id=existing_rid):
+                # Rejected normal slot stays immutable for audit; exact rejected payload fails closed,
+                # while a corrected payload writes an independent content-addressed revision file (C6).
+                require(existing_dig != pdig, f"receipt {existing_rid} was rejected; publish a corrected payload")
+                path = receipts_dir(repo) / f"result-{group_id}-{_task_dig(task_id)}-{request_id}-{pdig[:8]}.json"
+                rid = path.stem
+                if path.is_file() and not path.is_symlink():
+                    rev_existing = read_private_json(path)
+                    rev_dig = rev_existing.get("payloadDigest") or canonical_payload_digest(rev_existing.get("event") or {})
+                    require(not is_receipt_rejected(record, receipt_id=rev_existing.get("receiptId") or rid),
+                            f"receipt {rid} was rejected; publish a corrected payload")
+                    require(rev_dig == pdig, "conflicting result sidecar already published for request")
+                    return {
+                        "path": str(path), "receiptId": rev_existing.get("receiptId") or rid,
+                        "payloadDigest": rev_dig, "replayed": True,
+                        "alreadyConsumed": _already_consumed_for_receipt(rev_existing, record),
+                        "receiptState": classify_receipt_state(rev_existing, record, receipt_id=rev_existing.get("receiptId") or rid),
+                        "record": rev_existing, "event": rev_existing.get("event") or existing_event,
+                    }
             else:
-                record_conflict_marker(
-                    repo, group_id=group_id, task_id=task_id, logical_key=lkey,
-                    existing_receipt_id=existing.get("receiptId") or rid, existing_digest=existing_dig,
-                    incoming_receipt_id=rid, incoming_digest=pdig, reason="conflicting normal result payload",
-                )
-            raise ValueError("conflicting result sidecar already published for request")
+                if existing_dig == pdig:
+                    return {
+                        "path": str(path), "receiptId": existing_rid,
+                        "payloadDigest": existing_dig, "replayed": True,
+                        "alreadyConsumed": bool(record.get("event") and record.get("receipt")),
+                        "receiptState": classify_receipt_state(existing, record, receipt_id=existing_rid),
+                        "record": existing, "event": existing_event,
+                    }
+                if record.get("receipt"):
+                    record_late_conflict(
+                        repo, group_id=group_id, task_id=task_id, logical_key=lkey,
+                        receipt_id=rid, payload_digest=pdig, reason="conflicting normal result after commit",
+                    )
+                else:
+                    record_conflict_marker(
+                        repo, group_id=group_id, task_id=task_id, logical_key=lkey,
+                        existing_receipt_id=existing_rid, existing_digest=existing_dig,
+                        incoming_receipt_id=rid, incoming_digest=pdig, reason="conflicting normal result payload",
+                    )
+                raise ValueError("conflicting result sidecar already published for request")
 
         # Cross-path check against active (non-rejected) unconsumed cont-* on same logicalKey (C6)
         rdir = receipts_dir(repo)
@@ -502,7 +568,8 @@ def publish_normal_result(repo, *, group_id, group_scope_id, task_id, request_id
         atomic_write_json(path, payload)
         return {
             "path": str(path), "receiptId": rid, "payloadDigest": pdig,
-            "replayed": False, "alreadyConsumed": False, "record": payload, "event": event,
+            "replayed": False, "alreadyConsumed": False, "receiptState": "actionable",
+            "record": payload, "event": event,
         }
 
 
@@ -520,10 +587,12 @@ def publish_human_direct_event(repo, *, group_id, group_scope_id, task_id, reque
                 "unknown receiptId for task",
             )
             pdig = existing.get("payloadDigest") or canonical_payload_digest(existing.get("event") or {})
+            r_id = existing.get("receiptId") or p.stem
             return {
-                "path": str(p), "receiptId": existing.get("receiptId") or p.stem,
+                "path": str(p), "receiptId": r_id,
                 "payloadDigest": pdig, "replayed": True,
                 "alreadyConsumed": _already_consumed_for_receipt(existing, record),
+                "receiptState": classify_receipt_state(existing, record, receipt_id=r_id),
                 "record": existing, "event": existing.get("event") or event,
             }
         validate("event", event)
@@ -539,10 +608,12 @@ def publish_human_direct_event(repo, *, group_id, group_scope_id, task_id, reque
             existing = read_private_json(path)
             existing_dig = existing.get("payloadDigest") or canonical_payload_digest(existing.get("event") or {})
             require(existing_dig == pdig, f"conflicting payload for existing --op-key {op_key}")
+            r_id = existing.get("receiptId") or rid
             return {
-                "path": str(path), "receiptId": existing.get("receiptId") or rid,
+                "path": str(path), "receiptId": r_id,
                 "payloadDigest": existing_dig, "replayed": True,
                 "alreadyConsumed": _already_consumed_for_receipt(existing, record),
+                "receiptState": classify_receipt_state(existing, record, receipt_id=r_id),
                 "record": existing, "event": existing.get("event") or event,
             }
 
@@ -598,9 +669,11 @@ def publish_pr_milestone(repo, *, group_id, group_scope_id, task_id, request_id,
                 and existing.get("kind") == "pr.published",
                 "unknown pr.published receiptId",
             )
+            r_id = existing["receiptId"]
             return {
-                "path": str(p), "receiptId": existing["receiptId"], "payloadDigest": existing["payloadDigest"],
+                "path": str(p), "receiptId": r_id, "payloadDigest": existing["payloadDigest"],
                 "replayed": True, "alreadyConsumed": _already_consumed_for_receipt(existing, record),
+                "receiptState": classify_receipt_state(existing, record, receipt_id=r_id),
                 "record": existing, "stdout": existing["stdoutPayload"],
             }
 
@@ -616,7 +689,9 @@ def publish_pr_milestone(repo, *, group_id, group_scope_id, task_id, request_id,
             op_key = op_key.strip()
             key16 = op_key_hash(request_id, op_key)
         else:
-            key16 = lkey[:16]
+            # Include pr_url in normal pub-* slot identity so correcting a PR URL on the same HEAD
+            # writes an independent candidate without colliding with an outdated/rejected slot (C1).
+            key16 = digest([lkey, pr_url])[:16]
 
         path = pub_receipt_path(repo, group_id, task_id, key16)
         rid = path.stem
@@ -631,9 +706,11 @@ def publish_pr_milestone(repo, *, group_id, group_scope_id, task_id, request_id,
         if path.is_file() and not path.is_symlink():
             existing = read_private_json(path)
             require(existing.get("payloadDigest") == pdig, "conflicting pr.published payload for receipt slot")
+            r_id = existing["receiptId"]
             return {
-                "path": str(path), "receiptId": existing["receiptId"], "payloadDigest": existing["payloadDigest"],
+                "path": str(path), "receiptId": r_id, "payloadDigest": existing["payloadDigest"],
                 "replayed": True, "alreadyConsumed": _already_consumed_for_receipt(existing, record),
+                "receiptState": classify_receipt_state(existing, record, receipt_id=r_id),
                 "record": existing, "stdout": existing["stdoutPayload"],
             }
 
@@ -649,7 +726,8 @@ def publish_pr_milestone(repo, *, group_id, group_scope_id, task_id, request_id,
         atomic_write_json(path, payload)
         return {
             "path": str(path), "receiptId": rid, "payloadDigest": pdig,
-            "replayed": False, "alreadyConsumed": False, "record": payload, "stdout": stdout_payload,
+            "replayed": False, "alreadyConsumed": False, "receiptState": "actionable",
+            "record": payload, "stdout": stdout_payload,
         }
 
 
@@ -703,7 +781,7 @@ def assert_no_receipt_conflict(repo, *, group_id, task_id, request_id, logical_k
                 cdata = read_private_json(cpath)
             except Exception:
                 cdata = None
-            if is_conflict_marker_live(cdata, record):
+            if is_conflict_marker_live(cdata, record, repo=repo):
                 raise ValueError(f"receipt conflict marker present: {cpath.name}")
         rdir = receipts_dir(repo)
         if not rdir.is_dir():

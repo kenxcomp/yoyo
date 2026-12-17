@@ -515,3 +515,67 @@ def verify_frozen_launch_payload(frozen_payload, launch_obj):
             "task.launch requires a frozen launch payload matching --launch")
     require(_strip_model_config(launch_obj) == _strip_model_config(frozen_payload),
             "launch brief differs from frozen task.launch payload")
+
+
+def extract_convergence_targets(conv, task_id):
+    """Single SSOT extractor for decisions and commands owned/closed by a pendingGroupConvergence (C8)."""
+    reject_cmds = set()
+    closing_worker_dids = set()
+    closing_confirm_dids = set()
+    closing_plan_tasks = set()
+    active_confirm_cmds = set()
+    if not isinstance(conv, dict):
+        return {
+            "rejectCmds": reject_cmds, "closingWorkerDids": closing_worker_dids,
+            "closingConfirmDids": closing_confirm_dids, "closingPlanTasks": closing_plan_tasks,
+            "activeConfirmCmds": active_confirm_cmds,
+        }
+    ga = conv.get("groupActions") or {}
+    for rcid in (ga.get("rejectQueuedCommands") or []):
+        if isinstance(rcid, str) and rcid:
+            reject_cmds.add(rcid)
+    task_closing = False
+    for cd in (ga.get("closeDecisions") or []):
+        if isinstance(cd, dict) and isinstance(cd.get("decisionId"), str) and cd["decisionId"]:
+            closing_worker_dids.add(cd["decisionId"])
+            task_closing = True
+    cs = conv.get("confirmSettlement") or {}
+    if isinstance(cs, dict):
+        ac = cs.get("confirmCommandId")
+        if isinstance(ac, str) and ac:
+            active_confirm_cmds.add(ac)
+        cdid = cs.get("confirmDecisionId")
+        if isinstance(cdid, str) and cdid:
+            closing_confirm_dids.add(cdid)
+        sup_did = cs.get("supersededWorkerDecisionId")
+        if isinstance(sup_did, str) and sup_did:
+            closing_worker_dids.add(sup_did)
+            task_closing = True
+    if (task_closing or conv.get("closesTaskPause") is True) and conv.get("kind") != "reject_receipt":
+        if isinstance(task_id, str) and task_id:
+            closing_plan_tasks.add(task_id)
+    return {
+        "rejectCmds": reject_cmds,
+        "closingWorkerDids": closing_worker_dids,
+        "closingConfirmDids": closing_confirm_dids,
+        "closingPlanTasks": closing_plan_tasks,
+        "activeConfirmCmds": active_confirm_cmds,
+    }
+
+
+def command_matches_convergence_targets(cid, cmd, targets):
+    """Single SSOT matcher for commands blocked/superseded by pendingGroupConvergence (C8)."""
+    if not isinstance(cmd, dict) or not isinstance(targets, dict):
+        return False
+    if cid and cid in targets.get("activeConfirmCmds", set()):
+        return False
+    if cid and cid in targets.get("rejectCmds", set()):
+        return True
+    op = cmd.get("op")
+    if op in ("task.resolve", "plan.approve") and cmd.get("decisionId") in targets.get("closingWorkerDids", set()):
+        return True
+    if op == "plan.approve" and not cmd.get("decisionId") and cmd.get("taskId") in targets.get("closingPlanTasks", set()):
+        return True
+    if op == "reconcile.confirm" and cmd.get("confirmDecisionId") in targets.get("closingConfirmDids", set()):
+        return True
+    return False

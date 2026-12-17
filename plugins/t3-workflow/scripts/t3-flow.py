@@ -106,21 +106,28 @@ def measure(r, kind, direction, payload, *, role="coordinator", outcome="ok"):
 def _emit_worker_delivery_meta(root, *, group_id, task_id, res, wake_kind, args):
     rid = res["receiptId"]
     pdig = res["payloadDigest"]
+    rstate = res.get("receiptState") or ("consumed" if res.get("alreadyConsumed") else "actionable")
     meta = {
         "receiptId": rid,
         "payloadDigest": pdig,
         "replayed": bool(res.get("replayed")),
         "alreadyConsumed": bool(res.get("alreadyConsumed")),
+        "receiptState": rstate,
         "reportAttestation": continuation.format_report_attestation(group_id, rid, pdig),
     }
     if getattr(args, "deliver", False) or getattr(args, "no_send", False):
-        from communication import transport
-        meta["delivery"] = transport.deliver_worker_wake(
-            root, group_id=group_id, task_id=task_id, receipt_id=rid,
-            receipt_digest=pdig, wake_kind=wake_kind,
-            request_id=(res.get("record") or {}).get("request") or getattr(args, "request", None),
-            no_send=bool(getattr(args, "no_send", False)),
-        )
+        if res.get("alreadyConsumed") or rstate == "consumed":
+            meta["delivery"] = {"status": "already_acked", "reason": "already_consumed", "receiptId": rid}
+        elif rstate != "actionable":
+            meta["delivery"] = {"status": "skipped", "reason": f"receipt_{rstate}", "receiptId": rid}
+        else:
+            from communication import transport
+            meta["delivery"] = transport.deliver_worker_wake(
+                root, group_id=group_id, task_id=task_id, receipt_id=rid,
+                receipt_digest=pdig, wake_kind=wake_kind,
+                request_id=(res.get("record") or {}).get("request") or getattr(args, "request", None),
+                no_send=bool(getattr(args, "no_send", False)),
+            )
     sys.stderr.write("T3_FLOW_DELIVERY_JSON=" + encode(meta) + "\n")
 
 
@@ -345,6 +352,14 @@ def worker(root, args, head, current):
                 event = res["event"]
             measure(r, "result", "out", event, role="host")
             out_val = event
+        if pending_delivery is not None:
+            p_res, _p_wkind = pending_delivery
+            if "receiptState" not in p_res and isinstance(p_res.get("record"), dict):
+                p_res["receiptState"] = continuation.classify_receipt_state(
+                    p_res["record"], r, receipt_id=p_res.get("receiptId"),
+                    current_pr_url=continuation.published_pr_url(current),
+                    current_head=head,
+                )
     # Run outbound wake delivery & stderr attestation strictly OUTSIDE flow_store lock (I-20).
     if pending_delivery is not None:
         res_obj, wkind = pending_delivery

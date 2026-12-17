@@ -253,7 +253,7 @@ def cmd_run(args):
                 cwd=final_spec["exec_cwd"],
                 env=run_env,
                 start_new_session=True,
-                runner=invocation_error.detect_runner(exec_argv=final_spec["exec_argv"]),
+                runner=invocation_error.detect_runner(exec_argv=final_spec["argv"]),
                 on_started=lambda pgid: test_gate.update_active_run_pgid(target_wt, run_id=run_id, pgid=pgid),
             )
             exec_rc = run_res["exitCode"]

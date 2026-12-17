@@ -120,6 +120,19 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
     settled_pubs = {s.get("receiptId") for s in (rec.get("settledPublications") or []) if isinstance(s, dict) and s.get("receiptId")}
     active_req = (rec.get("command") or {}).get("request")
 
+    wt_path = rec.get("worker") or entry.get("worktreePath")
+    wf_state, wt_error = (None, None)
+    wt_head, wt_pr_url = None, None
+    is_closed_task = bool((entry.get("cleanupIntent") or {}).get("settled") or entry.get("status") in ("settled", "closed"))
+    if wt_path and not is_closed_task:
+        wf_state, wt_error = _read_worktree_state_readonly(wt_path)
+        if wf_state:
+            wt_pr_url = continuation.published_pr_url(wf_state)
+            try:
+                wt_head = state.git(wt_path, "rev-parse", "HEAD")
+            except Exception:
+                wt_head = None
+
     unconsumed_wake_targets = []
     for _fn, stem, data in sidecars["continuations"]:
         if data.get("taskId") != task_id:
@@ -133,7 +146,9 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
         if data.get("taskId") != task_id:
             continue
         rid = data.get("receiptId") or stem
-        if continuation.classify_receipt_state(data, rec, receipt_id=rid) == "actionable":
+        if continuation.classify_receipt_state(
+            data, rec, receipt_id=rid, current_pr_url=wt_pr_url, current_head=wt_head,
+        ) == "actionable":
             drifts.append({"code": "unconsumed_publication_receipt", "receiptId": rid})
             unconsumed_wake_targets.append((rid, data, False))
 
@@ -151,10 +166,9 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
         if not (entry.get("cleanupIntent") or {}).get("settled") and continuation.cleanup_needs_worker_wake(data):
             unconsumed_wake_targets.append((stem, data, True))
 
-    is_closed_task = bool((entry.get("cleanupIntent") or {}).get("settled") or entry.get("status") in ("settled", "closed"))
     if not is_closed_task:
         for _fn, _stem, data in sidecars["conflicts"]:
-            if data.get("taskId") == task_id and continuation.is_conflict_marker_live(data, rec):
+            if data.get("taskId") == task_id and continuation.is_conflict_marker_live(data, rec, repo=repo):
                 drifts.append({"code": "receipt_conflict", "logicalKey": data.get("logicalKey")})
 
         for _fn, _stem, data in sidecars["late_conflicts"]:
@@ -173,38 +187,36 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
             ):
                 drifts.append({"code": "worker_wake_unacked", "receiptId": rid})
 
-    wt_path = rec.get("worker") or entry.get("worktreePath")
     if wt_path and not is_closed_task:
-        wf_state, wt_error = _read_worktree_state_readonly(wt_path)
         if wt_error:
             drifts.append({"code": "worktree_probe_error", "detail": wt_error})
         elif wf_state:
             st = wf_state.get("stage")
-            cr = wf_state.get("crState") or {}
             if st == "completed" and rec.get("event") != "task.completed":
                 drifts.append({"code": "worktree_milestone_unreported", "stage": st})
-            if cr.get("publishStatus") == "published" and cr.get("prUrl"):
-                pr_url = cr["prUrl"]
-                has_pub = any(isinstance(s, dict) and s.get("prUrl") == pr_url
+            if wt_pr_url:
+                has_pub = any(isinstance(s, dict) and s.get("prUrl") == wt_pr_url
                               for s in (rec.get("settledPublications") or []))
                 if not has_pub and rec.get("event") != "task.completed":
-                    drifts.append({"code": "worktree_pr_published_unreported", "prUrl": pr_url})
+                    drifts.append({"code": "worktree_pr_published_unreported", "prUrl": wt_pr_url})
 
     # Liveness-check worker Stop breaker markers strictly against Worker's OWN live debt instances (C3).
     hdir = hook_state_dir(repo)
     if not is_closed_task and hdir.is_dir() and not hdir.is_symlink():
-        from policy.stop_debt import breaker_marker_matches_live_debts, evaluate_role_debt
+        from policy.stop_debt import breaker_marker_matches_live_debts, build_worker_binding, evaluate_role_debt
         for dp in sorted(hdir.glob(f"drift-{gid}-worker-*.json")):
             if dp.is_symlink():
                 continue
             try:
                 ddata = read_private_json(dp)
                 if isinstance(ddata, dict) and ddata.get("taskId") == task_id:
-                    live_debts = evaluate_role_debt(repo, {
-                        "role": "worker", "groupId": gid, "taskId": task_id,
-                        "threadId": ddata.get("threadId") or rec.get("thread") or entry.get("workerThreadId"),
-                        "worktreePath": wt_path,
-                    })
+                    wb = build_worker_binding(
+                        group, task_id, rec=rec,
+                        thread_id=ddata.get("threadId"),
+                        worktree_path=wt_path,
+                        command_id=ddata.get("commandId"),
+                    )
+                    live_debts = evaluate_role_debt(repo, wb)
                     if breaker_marker_matches_live_debts(ddata.get("debts"), live_debts):
                         drifts.append({"code": "stop_breaker_tripped", "file": dp.name, "debts": ddata.get("debts")})
             except Exception:

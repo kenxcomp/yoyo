@@ -568,28 +568,82 @@ class TestInvocationErrorAC8(unittest.TestCase):
         )
         self.assertEqual(res_py_w["exitCode"], 2)
         self.assertTrue(res_py_w["preExecUsageRejected"])
-        # Cycle 2 Round 2 + Step-Back C5: shared SSOT env -S & Python parser across test_gate AND invocation_error!
-        for py_cmd in (
-            "env -S 'python3 -B -m unittest discover -s .'",
-            "python3 -Bm unittest discover -s .",
-            "python3 -munittest discover -s .",
-            "python3 --check-hash-based-pycs default -m unittest discover -s .",
-            "python3 -BW ignore -m unittest discover -s .",
+        # Cycle 2 Step-Back C5: shared SSOT wrapper-peeling & Python/npx parity matrix across test_gate AND invocation_error!
+        parity_cases = (
+            ("env -- python3 -m unittest discover -s .", "unittest", "repo-wide"),
+            ("env -S 'python3 -B -m unittest discover -s .'", "unittest", "repo-wide"),
+            ("setsid python3 -m unittest discover -s .", "unittest", "repo-wide"),
+            ("python3 -Bm unittest discover -s .", "unittest", "repo-wide"),
+            ("python3 -munittest discover -s .", "unittest", "repo-wide"),
+            ("python3 --check-hash-based-pycs default -m unittest discover -s .", "unittest", "repo-wide"),
+            ("python3 -BW ignore -m unittest discover -s .", "unittest", "repo-wide"),
+            ("python3 -W '' -m unittest discover -s .", "unittest", "repo-wide"),
+            ("python3.11.2 -m unittest discover -s .", "unittest", "repo-wide"),
+            ("gtimeout 30 pytest", "pytest", "repo-wide"),
+            ("stdbuf -oL pytest", "pytest", "repo-wide"),
+            ("npx -y --no-install vitest run", "vitest", "repo-wide"),
+        )
+        for cmd_item, exp_runner, exp_tier in parity_cases:
+            self.assertEqual(invocation_error.detect_runner(command=cmd_item), exp_runner, cmd_item)
+            cls_info = test_gate.classify_command(cmd_item, self.repo, test_gate.DEFAULT_POLICY)
+            self.assertEqual(cls_info["tier"], exp_tier, cmd_item)
+            self.assertEqual(cls_info["framework"], exp_runner, cmd_item)
+        # Negative parity: query flags, case-sensitive module names, ambiguous macOS env -S comments/escapes!
+        for neg_cmd in (
+            "python3 -Bc 'import unittest'",
+            "python3 -B -V -munittest discover -s .",
+            "python3 -h -m unittest discover -s .",
+            "python3 -m PyTest",
+            "env -S 'python3 -m unittest # comment'",
+            r"env -S 'python3 \$VAR -m unittest'",
         ):
-            self.assertEqual(invocation_error.detect_runner(command=py_cmd), "unittest", py_cmd)
-            cls_info = test_gate.classify_command(py_cmd, self.repo, test_gate.DEFAULT_POLICY)
-            self.assertEqual(cls_info["tier"], "repo-wide", py_cmd)
-            self.assertEqual(cls_info["framework"], "unittest", py_cmd)
-        self.assertEqual(invocation_error.detect_runner(command="python3 -Bc 'import unittest'"), "wrapper")
+            self.assertEqual(invocation_error.detect_runner(command=neg_cmd), "wrapper", neg_cmd)
+            self.assertEqual(
+                test_gate.classify_command(neg_cmd, self.repo, test_gate.DEFAULT_POLICY)["tier"],
+                "non-test", neg_cmd,
+            )
         for live_argv in (
             [sys.executable, "-B", "-W", "ignore", "-Bm", "unittest", "--bogus-c5b-flag"],
             [sys.executable, "-BW", "ignore", "-m", "unittest", "--bogus-c5-stepback"],
+            [sys.executable, "-W", "", "-m", "unittest", "--bogus-empty-arg"],
         ):
             res_py_live = invocation_error.run_managed_with_tee(
                 live_argv, cwd=self.repo, env=os.environ.copy(),
             )
             self.assertEqual(res_py_live["exitCode"], 2, live_argv)
             self.assertTrue(res_py_live["preExecUsageRejected"], live_argv)
+        # Baseline archive hash compat for pre-expansion `env -S` failure records!
+        orig_env_s = "env -S 'python3 -B -m unittest --bogus-arch'"
+        orig_spec_s = test_gate.parse_final_gate_invocation(orig_env_s, None, self.repo)
+        leg_cwd, leg_env, leg_argv = test_gate._peel_env_and_wrappers(
+            orig_spec_s["exec_argv"], orig_spec_s["exec_cwd"], expand_env_split=False,
+        )
+        leg_hash_s = test_gate.suite_identity_hash(leg_cwd, self.repo, leg_argv, leg_env)
+        cur_hash_s = test_gate.suite_identity_hash(orig_spec_s["cwd"], self.repo, orig_spec_s["argv"], orig_spec_s["env_overrides"])
+        self.assertNotEqual(leg_hash_s, cur_hash_s)
+        self.assertEqual(
+            _cli(self.repo, "record-full-failure", "--command", orig_env_s,
+                 "--tier", "task-full", "--exit-code", "2").returncode, 0,
+        )
+        self.assertEqual(
+            _cli(self.repo, "record-failure-cause", "--category", "flaky-or-env",
+                 "--summary", "archived env-S", "--prevention", "check flags").returncode, 0,
+        )
+        st_es = Path(self.repo) / ".git" / "t3-workflow-state.json"
+        st_es_data = json.loads(st_es.read_text(encoding="utf-8"))
+        st_es_data["testGate"]["failureHistory"][-1].pop("commandSummary", None)
+        st_es_data["testGate"]["failureHistory"][-1]["commandHash"] = leg_hash_s
+        st_es.write_text(json.dumps(st_es_data), encoding="utf-8")
+        ev_es = Path(self.tmp) / "env-s-ev.log"
+        ev_es.write_text("python3 -m unittest: error: unrecognized arguments: --bogus-arch\n", encoding="utf-8")
+        p_re_es = _cli(
+            self.repo, "record-failure-cause", "--category", "invocation-error",
+            "--reclassify-legacy", "--evidence-file", str(ev_es),
+            "--original-command", orig_env_s,
+            "--corrected-command", "python3 -B -m unittest discover -s .",
+            "--summary", "env-S legacy", "--prevention", "fix flag",
+        )
+        self.assertEqual(p_re_es.returncode, 0, p_re_es.stderr)
         self.assertEqual(invocation_error.detect_runner(command="timeout 30 pytest --bad"), "pytest")
         self.assertEqual(invocation_error.detect_runner(command="cd sub && pytest --bad"), "pytest")
         # Round 7 C30: xcrun query modes MUST NOT extract inner runner or classify as test suite;

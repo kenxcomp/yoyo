@@ -128,33 +128,215 @@ _RUNNER_PROFILES = {
 
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _LEADING_CD_RE = re.compile(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|\S+)\s*(?:&&|;)\s*")
+_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+_UNSAFE_ENV_SPLIT_RE = re.compile(r"[#\\$;|&\n\r`]")
+_MAX_ENV_SPLIT_EXPANSIONS = 4
+
+
+def is_python_executable(prog_name):
+    """Single SSOT Python interpreter filename predicate shared by test_gate and invocation_error (C5)."""
+    return bool(isinstance(prog_name, str) and _PYTHON_BIN_RE.match(os.path.basename(prog_name).lower()))
 
 
 def expand_env_split_string(token, next_token=None):
-    """Single SSOT expander for `env -S` / `--split-string` shared by test_gate and invocation_error (C5)."""
+    """Single SSOT bounded safe expander for `env -S` / `--split-string` (C5).
+
+    Returns `(expanded_tokens, consumed_count, ambiguous)`.
+    Rejects macOS/GNU `env -S` syntax containing comments/escapes/variable expansion/shell metachars
+    (`#`, `\\`, `$`, `;`, `|`, `&`, newlines, backticks) as `ambiguous=True` so neither test_gate nor
+    invocation_error mis-parses platform-specific `-S` behavior.
+    """
     if token in ("-S", "--split-string"):
         if next_token is None:
-            return None, 0
-        try:
-            expanded = shlex.split(next_token)
-        except ValueError:
-            expanded = next_token.split()
-        return expanded, 2
-    if token.startswith("--split-string=") or (token.startswith("-S") and len(token) > 2):
+            return None, 0, True
+        raw_s = next_token
+        consumed = 2
+    elif token.startswith("--split-string=") or (token.startswith("-S") and len(token) > 2):
         raw_s = token.split("=", 1)[1] if token.startswith("--split-string=") else token[2:]
-        try:
-            expanded = shlex.split(raw_s)
-        except ValueError:
-            expanded = raw_s.split()
-        return expanded, 1
-    return None, 0
+        consumed = 1
+    else:
+        return None, 0, False
+    if _UNSAFE_ENV_SPLIT_RE.search(raw_s):
+        return None, 0, True
+    try:
+        expanded = shlex.split(raw_s)
+    except ValueError:
+        return None, 0, True
+    return expanded, consumed, False
+
+
+def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, expand_env_split=True):
+    """Single canonical wrapper/env peeler shared by test_gate and invocation_error (C5, C30).
+
+    Returns `(cwd, env_overrides, remaining_tokens, aborted)` preserving empty-string tokens.
+    """
+    toks = [str(x) for x in tokens]
+    env_overrides = {}
+    cwd = Path(cur_cwd).resolve() if cur_cwd is not None else None
+    idx = 0
+    env_splits = 0
+    while idx < len(toks):
+        tok = toks[idx]
+        if _ENV_ASSIGN_RE.match(tok):
+            k, v = tok.split("=", 1)
+            env_overrides[k] = v
+            idx += 1
+            continue
+        base = os.path.basename(tok).lower() if tok else ""
+        if base == "env":
+            env_start = idx
+            idx += 1
+            while idx < len(toks):
+                t = toks[idx]
+                if t == "--":
+                    idx += 1
+                    break
+                if t in ("-C", "--chdir") and idx + 1 < len(toks):
+                    if cwd is not None:
+                        cand = Path(toks[idx + 1]).expanduser()
+                        cwd = (cand if cand.is_absolute() else (cwd / cand)).resolve()
+                    idx += 2
+                    continue
+                if t.startswith("--chdir=") and len(t) > 8:
+                    if cwd is not None:
+                        cand = Path(t.split("=", 1)[1]).expanduser()
+                        cwd = (cand if cand.is_absolute() else (cwd / cand)).resolve()
+                    idx += 1
+                    continue
+                if t.startswith("-C") and len(t) > 2:
+                    if cwd is not None:
+                        cand = Path(t[2:]).expanduser()
+                        cwd = (cand if cand.is_absolute() else (cwd / cand)).resolve()
+                    idx += 1
+                    continue
+                if t in ("-i", "-", "--ignore-environment"):
+                    env_overrides = {"*": None}
+                    idx += 1
+                    continue
+                if t in ("-S", "--split-string") or t.startswith("--split-string=") or (t.startswith("-S") and len(t) > 2):
+                    if not expand_env_split:
+                        # Legacy baseline mode: treat unknown `-S` flag as single token (for archive hash compat).
+                        idx += 1
+                        continue
+                    expanded, consumed, ambiguous = expand_env_split_string(
+                        t, toks[idx + 1] if idx + 1 < len(toks) else None
+                    )
+                    if ambiguous or expanded is None or env_splits >= _MAX_ENV_SPLIT_EXPANSIONS:
+                        return cwd, env_overrides, toks[env_start:], True
+                    env_splits += 1
+                    toks = toks[:idx] + expanded + toks[idx + consumed:]
+                    continue
+                if t in ("-u", "--unset") and idx + 1 < len(toks):
+                    env_overrides[toks[idx + 1]] = None
+                    idx += 2
+                    continue
+                if t.startswith("--unset=") and len(t) > 8:
+                    env_overrides[t.split("=", 1)[1]] = None
+                    idx += 1
+                    continue
+                if t.startswith("-u") and len(t) > 2:
+                    env_overrides[t[2:]] = None
+                    idx += 1
+                    continue
+                if _ENV_ASSIGN_RE.match(t):
+                    k, v = t.split("=", 1)
+                    env_overrides[k] = v
+                    idx += 1
+                    continue
+                if t.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+        if base == "xcrun":
+            idx += 1
+            if peel_xcrun_exec_flags:
+                while idx < len(toks) and toks[idx].startswith("-"):
+                    flag = toks[idx]
+                    if flag in ("--sdk", "-sdk", "--toolchain", "-toolchain"):
+                        if idx + 1 >= len(toks):
+                            return cwd, env_overrides, toks[idx:], True
+                        idx += 2
+                    elif flag.startswith(("--sdk=", "-sdk=", "--toolchain=", "-toolchain=")):
+                        idx += 1
+                    elif flag in ("-v", "--verbose", "-l", "--log", "-n", "--no-cache", "-k", "--kill-cache", "-r", "--run"):
+                        idx += 1
+                    else:
+                        return cwd, env_overrides, toks[idx:], True
+            continue
+        if base in ("nohup", "command", "time", "exec", "setsid"):
+            idx += 1
+            if base == "time":
+                while idx < len(toks) and toks[idx].startswith("-"):
+                    idx += 1
+            continue
+        if base in ("timeout", "gtimeout"):
+            idx += 1
+            while idx < len(toks) and toks[idx].startswith("-"):
+                flag = toks[idx]
+                idx += 1
+                if flag in ("-k", "--kill-after", "-s", "--signal") and idx < len(toks):
+                    idx += 1
+            if idx < len(toks):
+                idx += 1  # duration argument
+            continue
+        if base == "nice":
+            idx += 1
+            while idx < len(toks) and toks[idx].startswith("-"):
+                flag = toks[idx]
+                idx += 1
+                if flag == "-n" and idx < len(toks):
+                    idx += 1
+            continue
+        if base == "caffeinate":
+            idx += 1
+            while idx < len(toks) and toks[idx].startswith("-"):
+                flag = toks[idx]
+                idx += 1
+                if flag in ("-t", "-w") and idx < len(toks):
+                    idx += 1
+            continue
+        if base == "stdbuf":
+            idx += 1
+            while idx < len(toks) and toks[idx].startswith("-"):
+                flag = toks[idx]
+                idx += 1
+                if flag in ("-i", "-o", "-e") and idx < len(toks):
+                    idx += 1
+            continue
+        if base == "arch":
+            idx += 1
+            while idx < len(toks) and toks[idx].startswith("-"):
+                idx += 1
+            continue
+        break
+    return cwd, env_overrides, toks[idx:], False
+
+
+def peel_npx_flags(rest):
+    """Single SSOT npx/bunx leading-flag peeler shared by test_gate and invocation_error (C5)."""
+    k = 0
+    while k < len(rest):
+        t = rest[k]
+        if t == "--":
+            k += 1
+            break
+        if t in ("-p", "--package", "-c", "--call") and k + 1 < len(rest):
+            k += 2
+            continue
+        if t.startswith("-"):
+            k += 1
+            continue
+        break
+    return list(rest[k:])
 
 
 def parse_python_invocation(rest):
     """Single SSOT Python CLI option parser shared by test_gate and invocation_error (C5).
 
     Returns `(kind, target, args)` where:
-      - `kind == "module"`: `target` is the module name, `args` is the remaining argv passed to the module.
+      - `kind == "query"`: `-V`/`--version`/`-h`/`--help`/`-?` exits without running tests.
+      - `kind == "module"`: `target` is the exact case-sensitive module name, `args` is remaining argv.
       - `kind == "code"`: `-c` inline code execution (`target=None`).
       - `kind == "script"`: positional script path `target`, `args` is remaining argv.
       - `kind == "interactive"`: no module/code/script found (`target=None`).
@@ -168,6 +350,8 @@ def parse_python_invocation(rest):
             return "interactive", None, []
         if opt == "-" or not opt.startswith("-"):
             return "script", opt, list(rest[j + 1:])
+        if opt in ("-V", "--version", "-h", "--help", "--help-env", "--help-xoptions", "--help-all", "-?"):
+            return "query", opt, []
         if opt == "-c":
             return "code", None, []
         if opt == "-m":
@@ -181,10 +365,12 @@ def parse_python_invocation(rest):
             j += 1
             continue
         if len(opt) > 2:
-            # Combined short flags (e.g. `-Bm unittest`, `-munittest`, `-BW ignore`, `-BWignore`, `-Bc '...'`).
+            # Combined short flags (e.g. `-Bm unittest`, `-munittest`, `-BW ignore`, `-BWignore`, `-BV`, `-Bc '...'`).
             flags = opt[1:]
             consumed_next = False
             for k_idx, ch in enumerate(flags):
+                if ch in ("V", "h", "?"):
+                    return "query", opt, []
                 if ch == "c":
                     return "code", None, []
                 if ch in ("W", "X", "Q"):
@@ -205,10 +391,10 @@ def parse_python_invocation(rest):
 
 
 def detect_runner(exec_argv=None, command=None):
-    """Identify the top-level CLI runner from exec_argv or command string; wrapper/script runners return 'wrapper' (C11)."""
+    """Identify the top-level CLI runner from exec_argv or command string via shared SSOT wrapper peeler (C5, C11)."""
     tokens = []
     if isinstance(exec_argv, (list, tuple)) and exec_argv:
-        tokens = [str(x) for x in exec_argv if str(x)]
+        tokens = [str(x) for x in exec_argv]
     elif isinstance(command, str) and command.strip():
         cleaned = command.strip()
         while True:
@@ -220,99 +406,11 @@ def detect_runner(exec_argv=None, command=None):
             tokens = shlex.split(cleaned)
         except ValueError:
             tokens = cleaned.split()
-    idx = 0
-    while idx < len(tokens):
-        tok = tokens[idx]
-        base = os.path.basename(tok).lower()
-        if base == "env":
-            idx += 1
-            while idx < len(tokens):
-                t = tokens[idx]
-                if t == "--":
-                    idx += 1
-                    break
-                expanded, consumed = expand_env_split_string(t, tokens[idx + 1] if idx + 1 < len(tokens) else None)
-                if expanded is not None:
-                    tokens = tokens[:idx] + expanded + tokens[idx + consumed:]
-                    continue
-                if t in ("-u", "--unset", "-C", "--chdir"):
-                    idx += 2
-                    continue
-                if t.startswith("-") or _ENV_ASSIGN_RE.match(t):
-                    idx += 1
-                    continue
-                break
-            continue
-        if base == "xcrun":
-            idx += 1
-            while idx < len(tokens) and tokens[idx].startswith("-"):
-                flag = tokens[idx]
-                if flag in ("--sdk", "-sdk", "--toolchain", "-toolchain"):
-                    if idx + 1 >= len(tokens):
-                        return "wrapper"
-                    idx += 2
-                elif flag.startswith(("--sdk=", "-sdk=", "--toolchain=", "-toolchain=")):
-                    idx += 1
-                elif flag in ("-v", "--verbose", "-l", "--log", "-n", "--no-cache", "-k", "--kill-cache", "-r", "--run"):
-                    idx += 1
-                else:
-                    # Query modes (--help, -h, --version, -f, --find, --show-sdk-*, etc.) or unknown flags:
-                    # never extract an inner runner (C30).
-                    return "wrapper"
-            continue
-        if base in ("timeout", "gtimeout"):
-            idx += 1
-            while idx < len(tokens) and tokens[idx].startswith("-"):
-                flag = tokens[idx]
-                idx += 1
-                if flag in ("-k", "--kill-after", "-s", "--signal") and idx < len(tokens):
-                    idx += 1
-            if idx < len(tokens):
-                idx += 1  # duration argument
-            continue
-        if base == "nice":
-            idx += 1
-            while idx < len(tokens) and tokens[idx].startswith("-"):
-                flag = tokens[idx]
-                idx += 1
-                if flag == "-n" and idx < len(tokens):
-                    idx += 1
-            continue
-        if base in ("nohup", "command", "time"):
-            idx += 1
-            if base == "time":
-                while idx < len(tokens) and tokens[idx].startswith("-"):
-                    idx += 1
-            continue
-        if base == "caffeinate":
-            idx += 1
-            while idx < len(tokens) and tokens[idx].startswith("-"):
-                flag = tokens[idx]
-                idx += 1
-                if flag in ("-t", "-w") and idx < len(tokens):
-                    idx += 1
-            continue
-        if base == "stdbuf":
-            idx += 1
-            while idx < len(tokens) and tokens[idx].startswith("-"):
-                flag = tokens[idx]
-                idx += 1
-                if flag in ("-i", "-o", "-e") and idx < len(tokens):
-                    idx += 1
-            continue
-        if base == "arch":
-            idx += 1
-            while idx < len(tokens) and tokens[idx].startswith("-"):
-                idx += 1
-            continue
-        if _ENV_ASSIGN_RE.match(tok):
-            idx += 1
-            continue
-        break
-    if idx >= len(tokens):
+    _cwd, _env, rem, aborted = peel_command_wrappers(tokens, peel_xcrun_exec_flags=True, expand_env_split=True)
+    if aborted or not rem or not rem[0]:
         return "wrapper"
-    prog = os.path.basename(tokens[idx]).lower()
-    rest = tokens[idx + 1:]
+    prog = os.path.basename(rem[0]).lower()
+    rest = rem[1:]
     if prog in ("pytest", "py.test"):
         return "pytest"
     if prog == "cargo":
@@ -329,19 +427,19 @@ def detect_runner(exec_argv=None, command=None):
         return "vitest"
     if prog == "ctest":
         return "ctest"
-    if prog == "npx" and rest:
-        sub = os.path.basename(rest[0]).lower()
-        if sub in ("jest", "vitest"):
-            return sub
+    if prog in ("npx", "bunx") and rest:
+        sub_tokens = peel_npx_flags(rest)
+        if sub_tokens:
+            sub = os.path.basename(sub_tokens[0]).lower()
+            if sub in ("jest", "vitest"):
+                return sub
         return "wrapper"
-    if re.match(r"^python(?:\d+(?:\.\d+)*)?$", prog):
-        # Single SSOT Python parser shared with test_gate.classify_segment (C5, C11).
+    if is_python_executable(prog):
         py_kind, py_target, _py_args = parse_python_invocation(rest)
         if py_kind == "module" and isinstance(py_target, str):
-            mod = py_target.lower()
-            if mod in ("pytest", "py.test"):
+            if py_target in ("pytest", "py.test"):
                 return "pytest"
-            if mod == "unittest":
+            if py_target == "unittest":
                 return "unittest"
         return "wrapper"
     # bash, sh, zsh, make, just, npm, pnpm, yarn, bun, custom scripts -> wrapper (spawn failure proof ONLY)

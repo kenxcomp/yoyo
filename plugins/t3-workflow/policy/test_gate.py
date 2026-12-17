@@ -758,98 +758,12 @@ def split_shell_segments(command):
     return [seg for seg, _, _, _, _ in split_shell_segments_with_ops(command)]
 
 
-def _peel_env_and_wrappers(tokens, cur_cwd):
-    """Peel leading KEY=VAL and transparent wrappers (env/time/nohup/xcrun/command) into (cwd, env_overrides, argv)."""
-    env_overrides = {}
-    cwd = Path(cur_cwd).resolve()
-    idx = 0
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if ENV_ASSIGN_RE.match(tok):
-            k, v = tok.split("=", 1)
-            env_overrides[k] = v
-            idx += 1
-            continue
-        base = Path(tok).name
-        if base == "env":
-            idx += 1
-            while idx < len(tokens):
-                t = tokens[idx]
-                if t in ("-C", "--chdir") and idx + 1 < len(tokens):
-                    cand = Path(tokens[idx + 1]).expanduser()
-                    cwd = (cand if cand.is_absolute() else (cwd / cand)).resolve()
-                    idx += 2
-                elif t.startswith("-C") and len(t) > 2:
-                    cand = Path(t[2:]).expanduser()
-                    cwd = (cand if cand.is_absolute() else (cwd / cand)).resolve()
-                    idx += 1
-                elif t in ("-i", "-", "--ignore-environment"):
-                    env_overrides = {"*": None}
-                    idx += 1
-                elif t in ("-S", "--split-string") or t.startswith("--split-string=") or (t.startswith("-S") and len(t) > 2):
-                    expanded, consumed = invocation_error.expand_env_split_string(
-                        t, tokens[idx + 1] if idx + 1 < len(tokens) else None
-                    )
-                    if expanded is not None:
-                        tokens = list(tokens[:idx]) + expanded + list(tokens[idx + consumed:])
-                        continue
-                    idx += 1
-                elif t in ("-u", "--unset") and idx + 1 < len(tokens):
-                    env_overrides[tokens[idx + 1]] = None
-                    idx += 2
-                elif t.startswith("--unset=") and len(t) > 8:
-                    env_overrides[t.split("=", 1)[1]] = None
-                    idx += 1
-                elif t.startswith("-u") and len(t) > 2:
-                    env_overrides[t[2:]] = None
-                    idx += 1
-                elif ENV_ASSIGN_RE.match(t):
-                    k, v = t.split("=", 1)
-                    env_overrides[k] = v
-                    idx += 1
-                elif t.startswith("-"):
-                    idx += 1
-                else:
-                    break
-            continue
-        if base in TRANSPARENT_WRAPPERS:
-            idx += 1
-            if base == "time":
-                while idx < len(tokens) and tokens[idx].startswith("-"):
-                    idx += 1
-            continue
-        if base == "nice":
-            idx += 1
-            if idx < len(tokens) and tokens[idx] == "-n" and idx + 1 < len(tokens):
-                idx += 2
-            elif idx < len(tokens) and tokens[idx].startswith("-"):
-                idx += 1
-            continue
-        if base == "timeout":
-            idx += 1
-            while idx < len(tokens) and tokens[idx].startswith("-"):
-                if tokens[idx] in ("-s", "-k", "--signal", "--kill-after") and idx + 1 < len(tokens):
-                    idx += 2
-                else:
-                    idx += 1
-            if idx < len(tokens):
-                idx += 1
-            continue
-        if base == "caffeinate":
-            idx += 1
-            while idx < len(tokens) and tokens[idx].startswith("-"):
-                if tokens[idx] in ("-t", "-w") and idx + 1 < len(tokens):
-                    idx += 2
-                else:
-                    idx += 1
-            continue
-        if base == "arch":
-            idx += 1
-            while idx < len(tokens) and tokens[idx].startswith("-"):
-                idx += 1
-            continue
-        break
-    return cwd, env_overrides, tokens[idx:]
+def _peel_env_and_wrappers(tokens, cur_cwd, *, expand_env_split=True):
+    """Peel leading KEY=VAL and transparent wrappers via shared SSOT in invocation_error (C5, C30)."""
+    cwd, env_overrides, rem, _aborted = invocation_error.peel_command_wrappers(
+        tokens, cur_cwd=cur_cwd, peel_xcrun_exec_flags=False, expand_env_split=expand_env_split,
+    )
+    return cwd, env_overrides, rem
 
 
 def parse_final_gate_invocation(cmd_str, argv, base_cwd):
@@ -1662,7 +1576,7 @@ def classify_segment(raw_segment, tokens, policy):
     # Never classify Yoyo's own test-gate wrapper invocation as a raw test (exact script position only).
     if cmd0 == "t3-test-gate.py":
         return "non-test", "t3-test-gate", 0, ""
-    if cmd0 in ("python", "python3") or re.match(r"^python3\.\d+$", cmd0):
+    if invocation_error.is_python_executable(cmd0):
         py_kind, py_target, py_args = invocation_error.parse_python_invocation(tokens[1:])
         if py_kind == "script" and py_target and Path(py_target).name == "t3-test-gate.py":
             return "non-test", "t3-test-gate", 0, ""
@@ -1676,13 +1590,12 @@ def classify_segment(raw_segment, tokens, policy):
     if cmd0 in ("pytest", "py.test"):
         return _classify_pytest(tokens[1:], policy)
 
-    if cmd0 in ("python", "python3") or re.match(r"^python3\.\d+$", cmd0):
+    if invocation_error.is_python_executable(cmd0):
         py_kind, py_target, py_args = invocation_error.parse_python_invocation(tokens[1:])
         if py_kind == "module" and isinstance(py_target, str):
-            mod = py_target.lower()
-            if mod in ("pytest", "py.test"):
+            if py_target in ("pytest", "py.test"):
                 return _classify_pytest(py_args, policy)
-            if mod == "unittest":
+            if py_target == "unittest":
                 return _classify_unittest(py_args, policy)
 
     if cmd0 in ("uv", "poetry", "pipenv") and "run" in tokens[1:4]:
@@ -1692,20 +1605,9 @@ def classify_segment(raw_segment, tokens, policy):
             return classify_segment(" ".join(sub_tokens), sub_tokens, policy)
 
     if cmd0 in ("npx", "bunx") and len(tokens) > 1:
-        k = 1
-        while k < len(tokens):
-            t = tokens[k]
-            if t in ("-p", "--package", "-c", "--call") and k + 1 < len(tokens):
-                k += 2
-                continue
-            if t.startswith("-"):
-                k += 1
-                continue
-            break
-        if k < len(tokens):
-            sub_tokens = tokens[k:]
-            if Path(sub_tokens[0]).name in ("vitest", "jest", "playwright", "mocha"):
-                return classify_segment(" ".join(sub_tokens), sub_tokens, policy)
+        sub_tokens = invocation_error.peel_npx_flags(tokens[1:])
+        if sub_tokens and Path(sub_tokens[0]).name in ("vitest", "jest", "playwright", "mocha"):
+            return classify_segment(" ".join(sub_tokens), sub_tokens, policy)
 
     if cmd0 in ("vitest", "jest", "mocha"):
         return _classify_js_runner(cmd0, tokens[1:], policy)
@@ -3261,6 +3163,18 @@ def record_failure_cause(
                                 orig_spec["argv"], orig_spec["env_overrides"],
                             )
                         )
+                        # Baseline archive hash compat for pre-expansion `env -S` records (C5).
+                        leg_cwd, leg_env, leg_argv = _peel_env_and_wrappers(
+                            orig_spec["exec_argv"], orig_spec["exec_cwd"], expand_env_split=False,
+                        )
+                        if leg_argv:
+                            merged_leg_env = dict(orig_spec["exec_env"])
+                            merged_leg_env.update(leg_env)
+                            cand_hashes.add(
+                                suite_identity_hash(
+                                    leg_cwd, ctx["info"]["worktreeRoot"], leg_argv, merged_leg_env,
+                                )
+                            )
                     except ValueError:
                         pass
                     require(

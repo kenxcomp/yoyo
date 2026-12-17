@@ -1338,12 +1338,139 @@ class ReconcileSuiteTest(unittest.TestCase):
                 if d.get("code") == "receipt_conflict"
             ],
         )
+        # C6 Step-Back: apply-resolved earlier conflict marker (mx vs my) is ALSO retired in drift!
+        self.assertNotIn(
+            "receipt_conflict",
+            [d["code"] for d in drift.compute_task_drift(self.repo, g_cm, "task-1", g_cm["tasks"]["task-1"])["drifts"]],
+        )
         continuation.assert_no_receipt_conflict(
             self.repo, group_id=self.gid, task_id="task-1", request_id=req_c6b,
             logical_key=lkey_c6b, payload_digest=pub_after_norm_rej["payloadDigest"],
             receipt_id=pub_after_norm_rej["receiptId"], prior_receipt="",
             observed_run_id="R-C6B-FIXED", confirmed=False, record=_load_rec(),
         )
+        # C6 Step-Back: exact rejected normal payload fails closed, while corrected normal payload on a clean rejected slot writes independent revision!
+        with self.assertRaises(ValueError):
+            continuation.publish_normal_result(
+                self.repo, group_id=self.gid, group_scope_id=self.scope, task_id="task-1",
+                request_id=req_c6b, worker_thread="W1", event=norm_ev, record=_load_rec(),
+            )
+        # Reject pub_after_norm_rej so no active competing cont-* exists on req_c6b, then corrected normal result succeeds!
+        with flow_store.transaction(self.repo, self.scope, "task-1", write=True) as f_rej_sib:
+            f_rej_sib.setdefault("rejectedReceipts", []).append({
+                "receiptId": pub_after_norm_rej["receiptId"], "payloadDigest": pub_after_norm_rej["payloadDigest"],
+                "observedRunId": "R-C6B-FIXED", "confirmCommandId": "c-rej-sib", "rejectedAt": group_store.now_iso(),
+            })
+        corr_norm_ev = dict(norm_ev, summary="Corrected normal payload after reject")
+        pub_corr_norm = continuation.publish_normal_result(
+            self.repo, group_id=self.gid, group_scope_id=self.scope, task_id="task-1",
+            request_id=req_c6b, worker_thread="W1", event=corr_norm_ev, record=_load_rec(),
+        )
+        self.assertFalse(pub_corr_norm["replayed"])
+        self.assertNotEqual(pub_corr_norm["receiptId"], norm_rid)
+        # C6 Step-Back: replaying rejected receiptId via CLI with --no-send skips wake delivery (ZERO wake)!
+        p_rej_rep = self._flow(self.worker, "result", "--request", req_c6b, "--thread", "W1",
+                               "--receipt-id", norm_rid, "--no-send")
+        m_rej_rep = self._parse_delivery_stderr(p_rej_rep.stderr)
+        self.assertEqual(m_rej_rep["delivery"]["status"], "skipped")
+        # C6 Step-Back: rejecting an open confirmDecisionId AFTER predecessor advances succeeds with ZERO late-conflict!
+        inc_stale_rej = self._wjson("inc-stale-rej", {"event": "decision.required", "summary": "Stale reject?", "options": ["1", "2"], "recommendation": "1"})
+        p_sr = self._flow(self.worker, "result", "--request", req_c6b, "--thread", "W1", "--human-direct", "--op-key", "op-stale-rej", "--incident", str(inc_stale_rej))
+        m_sr = self._parse_delivery_stderr(p_sr.stderr)
+        conf_sr = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=m_sr["receiptId"],
+            run_observation={"runId": "R-SR-1", "status": "completed", "idle": True,
+                             "triggerSource": "user", "assistantMessages": ["no att"]},
+        )
+        self.assertEqual(conf_sr["action"], "confirm_required")
+        # Advance flow generation BEFORE rejecting conf_sr!
+        with flow_store.transaction(self.repo, self.scope, "task-1", write=True) as f_adv:
+            f_adv["run"] = "R-ADVANCED-GEN"
+            f_adv["receipt"] = "rcpt-advanced-gen"
+            f_adv["event"] = "decision.required"
+        late_before = sorted(p.name for p in rdir.glob(f"late-conflict-{self.gid}-*.json"))
+        cid_sr = "c-conf-reject-stale"
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+            "commandId": cid_sr, "op": "reconcile.confirm", "taskId": "task-1",
+            "confirmDecisionId": conf_sr["confirmDecisionId"],
+            "receiptId": m_sr["receiptId"], "payloadDigest": m_sr["payloadDigest"],
+            "observedRunId": "R-SR-1", "expectedHeadSha": c25_head,
+            "decision": "reject", "authSource": "user-confirmed", "evidenceRef": "u:sr",
+        }, lead_thread="L1")
+        group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1, command_id=cid_sr)
+        res_sr = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=m_sr["receiptId"], confirm_command_id=cid_sr,
+            run_observation={"runId": "R-SR-1", "status": "completed", "idle": True,
+                             "triggerSource": "user", "assistantMessages": ["no att"]},
+        )
+        self.assertEqual(res_sr["action"], "rejected_receipt")
+        self.assertEqual(sorted(p.name for p in rdir.glob(f"late-conflict-{self.gid}-*.json")), late_before)
+        self.assertEqual(
+            groups.find_group(self.repo, group_id=self.gid, strict=True)["decisions"][conf_sr["confirmDecisionId"]]["status"],
+            "resolved",
+        )
+        # C1 + C6 Step-Back: same-HEAD PR URL correction creates independent slot, old pub-* retires,
+        # invalid prUrl stays silent in BOTH drift & stop_debt, and rejecting pub-* after URL/HEAD change succeeds!
+        _run(["bash", str(WORKFLOW_SH), "patch", "--file", str(self._wjson("bad-pr-drift", {
+            "taskMeta": {"publishAuthorized": True},
+            "crState": {"publishStatus": "published", "prUrl": "https://git hub.com/o/r/pull/42"},
+        }))], self.worker, env=self.env)
+        g_bpr = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        self.assertNotIn(
+            "worktree_pr_published_unreported",
+            [d["code"] for d in drift.compute_task_drift(self.repo, g_bpr, "task-1", g_bpr["tasks"]["task-1"])["drifts"]],
+        )
+        self.assertNotIn(
+            "worker_pr_published_unreported",
+            [d["debtCode"] for d in stop_debt.evaluate_role_debt(
+                self.repo, {"role": "worker", "groupId": self.gid, "taskId": "task-1", "threadId": "W1", "worktreePath": str(self.worker)}
+            )],
+        )
+        _run(["bash", str(WORKFLOW_SH), "patch", "--file", str(self._wjson("frag-pr", {
+            "taskMeta": {"publishAuthorized": True},
+            "crState": {"publishStatus": "published", "prUrl": "https://github.com/o/r/pull/42#issuecomment-1"},
+        }))], self.worker, env=self.env)
+        p_pub1 = self._flow(self.worker, "result", "--request", req_c6b, "--thread", "W1", "--pr-published")
+        m_pub1 = self._parse_delivery_stderr(p_pub1.stderr)
+        conf_pub1 = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=m_pub1["receiptId"],
+            run_observation={"runId": "R-PUB-1", "status": "completed", "idle": True,
+                             "triggerSource": "user", "assistantMessages": ["no att"]},
+        )
+        self.assertEqual(conf_pub1["action"], "confirm_required")
+        # Now correct prUrl to canonical URL on the SAME HEAD!
+        _run(["bash", str(WORKFLOW_SH), "patch", "--file", str(self._wjson("canon-pr", {
+            "taskMeta": {"publishAuthorized": True},
+            "crState": {"publishStatus": "published", "prUrl": "https://github.com/o/r/pull/42"},
+        }))], self.worker, env=self.env)
+        p_pub2 = self._flow(self.worker, "result", "--request", req_c6b, "--thread", "W1", "--pr-published")
+        m_pub2 = self._parse_delivery_stderr(p_pub2.stderr)
+        self.assertNotEqual(m_pub2["receiptId"], m_pub1["receiptId"])
+        cand_pub_ids = [c["receiptId"] for c in reconcile.list_candidates(self.repo, group_id=self.gid)["candidates"]]
+        self.assertIn(m_pub2["receiptId"], cand_pub_ids)
+        self.assertNotIn(m_pub1["receiptId"], cand_pub_ids)
+        # Rejecting old pub1 confirmDecisionId STILL succeeds even after crState.prUrl changed!
+        cid_pub_rej = "c-conf-reject-pub1"
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+            "commandId": cid_pub_rej, "op": "reconcile.confirm", "taskId": "task-1",
+            "confirmDecisionId": conf_pub1["confirmDecisionId"],
+            "receiptId": m_pub1["receiptId"], "payloadDigest": m_pub1["payloadDigest"],
+            "observedRunId": "R-PUB-1", "expectedHeadSha": c25_head,
+            "decision": "reject", "authSource": "user-confirmed", "evidenceRef": "u:pubrej",
+        }, lead_thread="L1")
+        group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1, command_id=cid_pub_rej)
+        res_pub_rej = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=m_pub1["receiptId"], confirm_command_id=cid_pub_rej,
+            run_observation={"runId": "R-PUB-1", "status": "completed", "idle": True,
+                             "triggerSource": "user", "assistantMessages": ["no att"]},
+        )
+        self.assertEqual(res_pub_rej["action"], "rejected_receipt")
         # Direction B: cont-* rejected on an unconsumed slot -> Worker publishes normal result-* on same logicalKey!
         req_c6c = "req-c6c-rev"
         with flow_store.transaction(self.repo, self.scope, "task-1", write=True) as f_c6c:
@@ -1371,8 +1498,8 @@ class ReconcileSuiteTest(unittest.TestCase):
         )
         self.assertFalse(pub_c6c_norm["replayed"])
 
-        # Cycle 2 C8 (Round 1 + Round 2): submit/claim/resume guard covers closeDecisions, supersededWorkerDecisionId,
-        # AND implicit task-bound plan.approve (NO decisionId)!
+        # Cycle 2 C8 (Round 1 + Round 2 + Step-Back): submit/claim/resume guard covers closeDecisions,
+        # supersededWorkerDecisionId, implicit plan.approve (NO decisionId), AND confirmDecisionId!
         with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g_c8:
             g_c8["decisions"]["dec-closing-c8"] = {
                 "decisionId": "dec-closing-c8", "notificationId": "n-c8", "taskId": "task-1",
@@ -1382,7 +1509,13 @@ class ReconcileSuiteTest(unittest.TestCase):
                 "decisionId": "dec-sup-c8", "notificationId": "n-c8-sup", "taskId": "task-1",
                 "status": "open", "options": ["1", "2"], "recommendation": "1", "originKind": "worker-pause",
             }
-            # Pre-existing queued commands BEFORE convergence crash: implicit plan.approve + task.resolve on sup_did
+            g_c8["decisions"]["dec-conf-c8"] = {
+                "decisionId": "dec-conf-c8", "notificationId": "n-c8-conf", "taskId": "task-1",
+                "status": "open", "options": ["Confirm", "Reject"], "recommendation": "Confirm",
+                "originKind": "dispatcher-gate", "originReceiptId": "rcpt-c8", "originRunId": "R-C8",
+                "expectedHeadSha": c25_head,
+            }
+            # Pre-existing queued commands BEFORE convergence crash: implicit plan.approve, task.resolve, & duplicate reconcile.confirm
             g_c8["commands"]["c-pre-implicit-plan"] = {
                 "commandId": "c-pre-implicit-plan", "op": "plan.approve", "taskId": "task-1",
                 "decisionId": None, "status": "queued", "createdAt": group_store.now_iso(),
@@ -1391,11 +1524,24 @@ class ReconcileSuiteTest(unittest.TestCase):
                 "commandId": "c-pre-sup-resolve", "op": "task.resolve", "taskId": "task-1",
                 "decisionId": "dec-sup-c8", "status": "queued", "createdAt": group_store.now_iso(),
             }
+            g_c8["commands"]["c-active-conf-c8"] = {
+                "commandId": "c-active-conf-c8", "op": "reconcile.confirm", "taskId": "task-1",
+                "confirmDecisionId": "dec-conf-c8", "status": "claimed", "claimedEpoch": 1,
+                "createdAt": group_store.now_iso(),
+            }
+            g_c8["commands"]["c-pre-dup-conf"] = {
+                "commandId": "c-pre-dup-conf", "op": "reconcile.confirm", "taskId": "task-1",
+                "confirmDecisionId": "dec-conf-c8", "status": "queued", "createdAt": group_store.now_iso(),
+            }
         with flow_store.transaction(self.repo, self.scope, "task-1", write=True) as f_c8:
             f_c8["pendingGroupConvergence"] = {
                 "convergenceId": "conv-c8",
                 "closesTaskPause": True,
-                "confirmSettlement": {"supersededWorkerDecisionId": "dec-sup-c8"},
+                "confirmSettlement": {
+                    "confirmCommandId": "c-active-conf-c8",
+                    "confirmDecisionId": "dec-conf-c8",
+                    "supersededWorkerDecisionId": "dec-sup-c8",
+                },
                 "groupActions": {"closeDecisions": [{"decisionId": "dec-closing-c8", "action": "superseded"}],
                                  "rejectQueuedCommands": [], "notification": None},
             }
@@ -1409,7 +1555,7 @@ class ReconcileSuiteTest(unittest.TestCase):
                     "authSource": "user-confirmed", "evidenceRef": "u:c8",
                 }, lead_thread="L1")
             self.assertIn("pendingGroupConvergence", str(ctx_c8.exception))
-        # 2) Implicit plan.approve (NO decisionId) fails closed on submit!
+        # 2) Implicit plan.approve (NO decisionId) AND duplicate reconcile.confirm targeting confirmDecisionId fail closed!
         with self.assertRaises(ValueError) as ctx_c8_imp:
             group_commands.submit(self.repo, {
                 "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
@@ -1417,19 +1563,28 @@ class ReconcileSuiteTest(unittest.TestCase):
                 "expectedHeadSha": c25_head, "authSource": "user-confirmed", "evidenceRef": "u:c8-imp",
             }, lead_thread="L1")
         self.assertIn("pendingGroupConvergence", str(ctx_c8_imp.exception))
-        # 3) Pre-existing queued implicit plan.approve & sup-did task.resolve are skipped/blocked by claim(),
-        #    and rejected cleanly on resume_convergence!
+        with self.assertRaises(ValueError) as ctx_c8_conf:
+            group_commands.submit(self.repo, {
+                "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+                "commandId": "c-c8-dup-conf", "op": "reconcile.confirm", "taskId": "task-1",
+                "confirmDecisionId": "dec-conf-c8", "receiptId": "rcpt-c8", "payloadDigest": "a" * 64,
+                "observedRunId": "R-C8", "expectedHeadSha": c25_head,
+                "authSource": "user-confirmed", "evidenceRef": "u:c8-conf",
+            }, lead_thread="L1")
+        self.assertIn("pendingGroupConvergence", str(ctx_c8_conf.exception))
+        # 3) Pre-existing queued commands are skipped/blocked by claim(), and rejected cleanly on resume_convergence!
         bulk_c8 = group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1)
         claimed_c8_ids = [c["commandId"] for c in bulk_c8["claimed"]]
-        self.assertNotIn("c-pre-implicit-plan", claimed_c8_ids)
-        self.assertNotIn("c-pre-sup-resolve", claimed_c8_ids)
-        for pre_cid in ("c-pre-implicit-plan", "c-pre-sup-resolve"):
+        for pre_cid in ("c-pre-implicit-plan", "c-pre-sup-resolve", "c-pre-dup-conf"):
+            self.assertNotIn(pre_cid, claimed_c8_ids)
             with self.assertRaises(ValueError):
                 group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1, command_id=pre_cid)
         reconcile.resume_convergence(self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1)
         g_post_c8 = groups.find_group(self.repo, group_id=self.gid, strict=True)
         self.assertEqual(g_post_c8["commands"]["c-pre-implicit-plan"]["status"], "rejected")
         self.assertEqual(g_post_c8["commands"]["c-pre-sup-resolve"]["status"], "rejected")
+        self.assertEqual(g_post_c8["commands"]["c-pre-dup-conf"]["status"], "rejected")
+        self.assertEqual(g_post_c8["commands"]["c-active-conf-c8"]["status"], "completed")
 
 
 if __name__ == "__main__":

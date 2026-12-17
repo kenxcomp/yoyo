@@ -19,8 +19,9 @@ from .group_receipts import (
 from .group_store import (
     OPEN_COMMAND_STATUSES, RECOVERABLE_COMMAND_STATUSES, TERMINAL_COMMAND_STATUSES,
     VALID_TRANSPORT_MODES, authorize_command, autonomous_group_paths,
-    autonomous_project_key, command_file_path, enqueue_refresh_outbox,
-    ensure_queued_command_wakes, file_lock, find_group, format_delivery,
+    autonomous_project_key, command_file_path, command_matches_convergence_targets,
+    enqueue_refresh_outbox, ensure_queued_command_wakes, extract_convergence_targets,
+    file_lock, find_group, format_delivery,
     group_transaction, is_pending_outbox, load_verified_frozen_command,
     make_command_wake_outbox, normalize_target_ref, normalize_worktree_path,
     now_iso, publish_immutable_json, read_private_json, rebind_lead_outbox,
@@ -81,17 +82,12 @@ def submit(repo, command, *, payload=None, lead_thread=None):
             return {"submitted": True, "idempotent": True, "command": existing,
                     "outbox": format_delivery(outbox)}
         op = command["op"]
-        if op in ("task.resolve", "plan.approve"):
-            _res_cmds, closing_dids, closing_plan_tasks = _collect_convergence_reserved(repo, group)
-            if command.get("decisionId"):
-                require(
-                    command["decisionId"] not in closing_dids,
-                    f"reconcile_required: decision {command['decisionId']} is scheduled to close by unfinished pendingGroupConvergence; run resume-convergence first",
-                )
-            elif op == "plan.approve" and command.get("taskId") in closing_plan_tasks:
+        if op in ("task.resolve", "plan.approve", "reconcile.confirm"):
+            conv_targets = _collect_convergence_targets(repo, group)
+            if command_matches_convergence_targets(cmd_id, command, conv_targets):
                 require(
                     False,
-                    f"reconcile_required: task {command['taskId']} pause is scheduled to close by unfinished pendingGroupConvergence; run resume-convergence first",
+                    f"reconcile_required: {op} target is scheduled to close by unfinished pendingGroupConvergence; run resume-convergence first",
                 )
         if op == "task.resolve":
             dec = (group.get("decisions") or {}).get(command["decisionId"])
@@ -268,14 +264,16 @@ def _transfer_claim_and_permit(cmd, dispatcher_thread, epoch):
     raise ValueError(f"command {cmd.get('commandId')} cannot be claimed in status {cmd['status']}")
 
 
-def _collect_convergence_reserved(repo, group):
-    """Collect (commandIds, closingDecisionIds, closingPlanTasks) owned by any unfinished pendingGroupConvergence (C1, C8)."""
-    reserved_cmds = set()
-    closing_dids = set()
-    closing_plan_tasks = set()
+def _collect_convergence_targets(repo, group):
+    """Aggregate convergence targets across all active local-v2 tasks via group_store SSOT (C1, C8)."""
+    merged = {
+        "rejectCmds": set(), "closingWorkerDids": set(),
+        "closingConfirmDids": set(), "closingPlanTasks": set(),
+        "activeConfirmCmds": set(),
+    }
     scope_id = group.get("groupScopeId")
     if not scope_id:
-        return reserved_cmds, closing_dids, closing_plan_tasks
+        return merged
     from . import store as flow_store
     for tid, t_entry in (group.get("tasks") or {}).items():
         if not isinstance(t_entry, dict) or t_entry.get("transportMode") != "local-v2":
@@ -284,35 +282,12 @@ def _collect_convergence_reserved(repo, group):
             with flow_store.transaction(repo, scope_id, tid, write=False) as rec:
                 conv = rec.get("pendingGroupConvergence") if rec else None
                 if isinstance(conv, dict):
-                    ga = conv.get("groupActions") or {}
-                    for rcid in (ga.get("rejectQueuedCommands") or []):
-                        if isinstance(rcid, str) and rcid:
-                            reserved_cmds.add(rcid)
-                    task_closing = False
-                    for cd in (ga.get("closeDecisions") or []):
-                        if isinstance(cd, dict) and isinstance(cd.get("decisionId"), str) and cd["decisionId"]:
-                            closing_dids.add(cd["decisionId"])
-                            task_closing = True
-                    cs = conv.get("confirmSettlement") or {}
-                    sup_did = cs.get("supersededWorkerDecisionId")
-                    if isinstance(sup_did, str) and sup_did:
-                        closing_dids.add(sup_did)
-                        task_closing = True
-                    if (task_closing or conv.get("closesTaskPause") is True) and conv.get("kind") != "reject_receipt":
-                        closing_plan_tasks.add(tid)
+                    sub = extract_convergence_targets(conv, tid)
+                    for k in merged:
+                        merged[k].update(sub[k])
         except Exception:
             continue
-    return reserved_cmds, closing_dids, closing_plan_tasks
-
-
-def _is_command_reserved_by_convergence(cid, cmd, reserved_cmds, closing_dids, closing_plan_tasks):
-    if cid in reserved_cmds:
-        return True
-    if cmd.get("op") in ("task.resolve", "plan.approve") and cmd.get("decisionId") in closing_dids:
-        return True
-    if cmd.get("op") == "plan.approve" and not cmd.get("decisionId") and cmd.get("taskId") in closing_plan_tasks:
-        return True
-    return False
+    return merged
 
 
 def claim(repo, *, group_id, dispatcher_thread, epoch, command_id=None, claim_refresh_seq=None):
@@ -336,14 +311,14 @@ def claim(repo, *, group_id, dispatcher_thread, epoch, command_id=None, claim_re
                 item["claimedAt"] = now_iso()
                 group["completedOpsSinceRefresh"] = 0
             claimed_refresh = item
-        reserved_reject, closing_dids, closing_plan_tasks = _collect_convergence_reserved(repo, group)
+        conv_targets = _collect_convergence_targets(repo, group)
         commands = group.get("commands") or {}
         claimed = []
         if command_id is not None:
             cmd = commands.get(command_id)
             require(cmd is not None, "unknown commandId")
             require(
-                not _is_command_reserved_by_convergence(command_id, cmd, reserved_reject, closing_dids, closing_plan_tasks),
+                not command_matches_convergence_targets(command_id, cmd, conv_targets),
                 f"command {command_id} is reserved for cancellation by unfinished pendingGroupConvergence; run resume-convergence first",
             )
             _transfer_claim_and_permit(cmd, dispatcher_thread, epoch)
@@ -351,7 +326,7 @@ def claim(repo, *, group_id, dispatcher_thread, epoch, command_id=None, claim_re
         else:
             for cid in sorted(commands.keys(), key=lambda k: commands[k].get("createdAt", "")):
                 cmd = commands[cid]
-                if _is_command_reserved_by_convergence(cid, cmd, reserved_reject, closing_dids, closing_plan_tasks):
+                if command_matches_convergence_targets(cid, cmd, conv_targets):
                     continue
                 if cmd["status"] == "queued":
                     _transfer_claim_and_permit(cmd, dispatcher_thread, epoch)

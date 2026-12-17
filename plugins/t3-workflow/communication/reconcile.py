@@ -10,6 +10,8 @@ from .group_store import (
     RECOVERABLE_COMMAND_STATUSES,
     TERMINAL_COMMAND_STATUSES,
     authorize_command,
+    command_matches_convergence_targets,
+    extract_convergence_targets,
     find_group,
     group_transaction,
     now_iso,
@@ -67,6 +69,7 @@ def list_candidates(repo, *, group_id):
     tasks = group.get("tasks") or {}
     scope_id = group["groupScopeId"]
     flows = {}
+    wt_pr_info = {}
     for tid, t_entry in tasks.items():
         if isinstance(t_entry, dict) and t_entry.get("transportMode") == "local-v2":
             try:
@@ -74,6 +77,13 @@ def list_candidates(repo, *, group_id):
                     flows[tid] = dict(rec) if rec else {}
                     if rec and rec.get("pendingGroupConvergence") is not None:
                         pending_convs.append({"taskId": tid, "convergence": rec["pendingGroupConvergence"]})
+                    wt = (rec or {}).get("worker") or t_entry.get("worktreePath")
+                    if wt:
+                        try:
+                            cur_head, cur_state = state.snapshot(wt)
+                            wt_pr_info[tid] = (continuation.published_pr_url(cur_state), cur_head)
+                        except Exception:
+                            pass
             except Exception as exc:
                 errors.append({"taskId": tid, "error": str(exc)})
     if rdir.exists():
@@ -94,8 +104,11 @@ def list_candidates(repo, *, group_id):
             tid = data.get("taskId")
             rec = flows.get(tid) or {}
             rid = data.get("receiptId") or entry.stem
+            cur_pr, cur_hd = wt_pr_info.get(tid, (None, None))
             if data.get("kind") == "pr.published" or entry.name.startswith(f"pub-{group_id}-"):
-                if continuation.classify_receipt_state(data, rec, receipt_id=rid) != "actionable":
+                if continuation.classify_receipt_state(
+                    data, rec, receipt_id=rid, current_pr_url=cur_pr, current_head=cur_hd,
+                ) != "actionable":
                     continue
                 candidates.append({"kind": "publication", "taskId": tid, "receiptId": rid, "file": entry.name, "receipt": data})
             else:
@@ -160,12 +173,11 @@ def _classify_reconcile_entry(rec, *, receipt, p_dig, observed_run_id, is_pub, c
                 "reconcile.confirm commandId does not match frozen pendingGroupConvergence",
             )
         return "resume", pending_conv
-    for rr in (rec.get("rejectedReceipts") or []):
-        if isinstance(rr, dict) and rr.get("receiptId") == receipt["receiptId"]:
-            return "duplicate", {
-                "action": "duplicate", "kind": "rejected_receipt",
-                "receiptId": receipt["receiptId"], "rejected": True, "outbox": None,
-            }
+    if continuation.is_receipt_rejected(rec, receipt_id=receipt["receiptId"]):
+        return "duplicate", {
+            "action": "duplicate", "kind": "rejected_receipt",
+            "receiptId": receipt["receiptId"], "rejected": True, "outbox": None,
+        }
     if is_pub:
         dup_kind, dup_item = _is_already_settled_pub(rec, receipt["receiptId"], p_dig, observed_run_id)
         if dup_kind == "exact":
@@ -422,25 +434,11 @@ def apply_group_convergence_actions(group, task_id, conv, *, epoch):
     if sup_did:
         upsert_or_transition_decision(group, decision_id=sup_did, action="resolved-externally",
                                       reason=f"confirmed-reconcile:{conv['convergenceId']}")
-    closing_dids = {item.get("decisionId") for item in (actions.get("closeDecisions") or []) if item.get("decisionId")}
-    if sup_did:
-        closing_dids.add(sup_did)
-    closes_task_pause = (bool(closing_dids) or conv.get("closesTaskPause") is True) and conv.get("kind") != "reject_receipt"
+    targets = extract_convergence_targets(conv, task_id)
     for cid, cmd in (group.get("commands") or {}).items():
         if not isinstance(cmd, dict):
             continue
-        planned_reject = cid in (actions.get("rejectQueuedCommands") or [])
-        targets_closing_dec = (
-            cmd.get("op") in ("task.resolve", "plan.approve")
-            and cmd.get("decisionId") in closing_dids
-        )
-        targets_implicit_plan = (
-            closes_task_pause
-            and cmd.get("op") == "plan.approve"
-            and not cmd.get("decisionId")
-            and cmd.get("taskId") == task_id
-        )
-        if (planned_reject or targets_closing_dec or targets_implicit_plan) and cmd.get("status") in ("queued", "claimed"):
+        if command_matches_convergence_targets(cid, cmd, targets) and cmd.get("status") in ("queued", "claimed"):
             cmd.update(status="rejected", rejectedReason="superseded_by_reconcile", rejectedAt=now_iso())
             for o in group.get("outbox") or []:
                 if o.get("commandId") == cid and is_pending_outbox(o):
@@ -547,7 +545,12 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
     require(isinstance(observed_run_id, str) and observed_run_id.strip(), "runObservation.runId required")
     observed_run_id = observed_run_id.strip()
 
-    # Phase 0 (strictly read-only): single disposition check + pub-* Gate 1 zero-write pre-check (I-30, C1).
+    # Phase 0 (strictly read-only): single disposition check + pub-* Gate 1 zero-write pre-check for apply path (I-30, C1, C6).
+    is_reject_confirm_hint = bool(
+        confirm_command_id
+        and ((existing.get("commands") or {}).get(confirm_command_id) or {}).get("op") == "reconcile.confirm"
+        and ((existing.get("commands") or {}).get(confirm_command_id) or {}).get("decision") == "reject"
+    )
     with flow_store.transaction(repo, scope_id, task_id, write=False) as ro_rec:
         require(ro_rec and ro_rec.get("version") == 2 and ro_rec.get("groupId") == group_id,
                 "reconcile applies only to local-v2 grouped tasks")
@@ -557,7 +560,7 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
         )
         if disp0 == "duplicate":
             return payload0
-        if disp0 == "proceed" and is_pub:
+        if disp0 == "proceed" and is_pub and not is_reject_confirm_hint:
             _check_pub_gate1_local(ro_rec, receipt, publication)
 
     # Lock order: group(EX) -> task(EX) -> rank-4 slot_lock (acquired & released per check).
@@ -577,24 +580,8 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
             notif, ob = apply_group_convergence_actions(group, task_id, conv, epoch=epoch)
             action_out = "resumed_convergence"
         else:
-            # Check predecessor staleness BEFORE sibling conflict arbitration so superseded siblings always record late-conflict (C1, C14).
-            conflicting_siblings = []
-            if not is_pub:
-                gen0 = _assess_generation(pre_snap, receipt, run_observation, scope_id=scope_id, task_id=task_id)
-                if gen0["stale"]:
-                    lp, _ = continuation.record_late_conflict(
-                        repo, group_id=group_id, task_id=task_id, logical_key=gen0["logicalKey"],
-                        receipt_id=receipt["receiptId"], payload_digest=p_dig,
-                        reason="stale_predecessor_or_non_monotonic_ordinal",
-                        observed_run_id=observed_run_id,
-                    )
-                    raise ValueError(f"late receipt rejected against current generation (audit: {lp.name})")
-                conflicting_siblings = continuation.list_conflicting_siblings(
-                    repo, group_id=group_id, task_id=task_id,
-                    logical_key=gen0["logicalKey"], payload_digest=p_dig, receipt_id=receipt["receiptId"],
-                    record=pre_snap,
-                )
-
+            # Authorize reconcile.confirm BEFORE apply-only fences (Gate 1 & generation staleness) so explicit
+            # user rejection always closes open confirmDecisionId even after HEAD/prUrl or predecessor advances (C6).
             confirm_cmd, confirm_settlement = None, None
             confirm_decision_action = "apply"
             confirm_reject_conv = None
@@ -678,7 +665,7 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
                         action_out = "resumed_convergence"
                     else:
                         rejs = rec.setdefault("rejectedReceipts", [])
-                        if not any(isinstance(rr, dict) and rr.get("receiptId") == receipt["receiptId"] for rr in rejs):
+                        if not continuation.is_receipt_rejected(rec, receipt_id=receipt["receiptId"]):
                             rejs.append({
                                 "receiptId": receipt["receiptId"], "payloadDigest": p_dig,
                                 "observedRunId": observed_run_id, "confirmCommandId": confirm_command_id,
@@ -689,6 +676,25 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
                     raise RuntimeError("simulated crash after flow commit before group convergence")
                 notif, ob = apply_group_convergence_actions(group, task_id, conv, epoch=epoch)
             else:
+                # Apply path fences: Gate 1 for pub-* (if skipped by hint), generation staleness BEFORE sibling check (C1, C14).
+                if is_pub and is_reject_confirm_hint:
+                    _check_pub_gate1_local(pre_snap, receipt, publication)
+                conflicting_siblings = []
+                if not is_pub:
+                    gen0 = _assess_generation(pre_snap, receipt, run_observation, scope_id=scope_id, task_id=task_id)
+                    if gen0["stale"]:
+                        lp, _ = continuation.record_late_conflict(
+                            repo, group_id=group_id, task_id=task_id, logical_key=gen0["logicalKey"],
+                            receipt_id=receipt["receiptId"], payload_digest=p_dig,
+                            reason="stale_predecessor_or_non_monotonic_ordinal",
+                            observed_run_id=observed_run_id,
+                        )
+                        raise ValueError(f"late receipt rejected against current generation (audit: {lp.name})")
+                    conflicting_siblings = continuation.list_conflicting_siblings(
+                        repo, group_id=group_id, task_id=task_id,
+                        logical_key=gen0["logicalKey"], payload_digest=p_dig, receipt_id=receipt["receiptId"],
+                        record=pre_snap,
+                    )
                 obs_state, obs_meta = _evaluate_run_observation(
                     group_id, pre_snap, receipt, run_observation,
                     confirm_cmd=confirm_cmd, conflicting_siblings=conflicting_siblings, repo=repo,

@@ -536,6 +536,8 @@ def _persist_session_binding(repo, harness, session_id, binding):
     with file_lock(slock, "hook_state", write=True):
         existing = read_private_json(spath) if spath.exists() and not spath.is_symlink() else {}
         rec = dict(existing) if isinstance(existing, dict) else {}
+        for stale_k in ("taskId", "requestId", "commandId", "outboxId", "epoch", "worktreePath"):
+            rec.pop(stale_k, None)
         rec.update(binding)
         rec.update(harness=harness, sessionId=session_id, boundAt=rec.get("boundAt") or now_iso(),
                    updatedAt=now_iso())
@@ -544,18 +546,19 @@ def _persist_session_binding(repo, harness, session_id, binding):
 
 
 def handle_prompt_bind(repo, *, harness, payload):
-    """Handle UserPromptSubmit (Claude/Codex) or PreInvocation(invocationNum==0) (Antigravity)."""
+    """Handle UserPromptSubmit (Claude/Codex) or PreInvocation (Antigravity, incl. cleanup rebinds on invocationNum > 0) (C2)."""
     session_id = _extract_session_id(harness, payload)
     if not session_id:
         return {}
-    if harness == "antigravity" and payload.get("invocationNum") not in (None, 0):
-        return {}
-    cwd = payload.get("cwd") or str(repo)
     texts = []
     for k in ("prompt", "user_prompt", "lastUserInput", "message", "text"):
         v = payload.get(k)
         if isinstance(v, str) and v:
             texts.append(v)
+    if harness == "antigravity" and payload.get("invocationNum") not in (None, 0):
+        if not any("[t3-bind:" in t for t in texts):
+            return {}
+    cwd = payload.get("cwd") or str(repo)
     for text in texts:
         for claim in reversed(parse_bind_headers(text)):
             verified = verify_bind_claim(repo, claim, cwd=cwd)
@@ -642,7 +645,8 @@ def handle_stop(repo, *, harness, payload):
                     if candidate is not None:
                         break
                 if candidate is None:
-                    for claim in inbound_claims:
+                    # Iterate newest-first so later verified cleanup/re-dispatch headers supersede initial bind (C2).
+                    for claim in reversed(inbound_claims):
                         candidate = verify_bind_claim(repo, claim, cwd=cwd)
                         if candidate is not None:
                             break
@@ -680,7 +684,7 @@ def handle_stop(repo, *, harness, payload):
             if cont_active or blocked_count >= 1:
                 role_key = f"{rec['role']}-{rec.get('taskId') or rec.get('threadId') or 'group'}"
                 dpath = _drift_marker_path(repo, rec["groupId"], role_key)
-                atomic_write_json(dpath, {
+                drift_payload = {
                     "version": 1,
                     "groupId": rec["groupId"],
                     "role": rec["role"],
@@ -689,7 +693,10 @@ def handle_stop(repo, *, harness, payload):
                     "turnKey": turn_key,
                     "debts": debts,
                     "recordedAt": now_iso(),
-                })
+                }
+                if rec.get("commandId"):
+                    drift_payload["commandId"] = rec["commandId"]
+                atomic_write_json(dpath, drift_payload)
                 rec["lastBreakerAt"] = now_iso()
                 rec["updatedAt"] = now_iso()
                 atomic_write_json(spath, rec)

@@ -603,13 +603,93 @@ class StopGuardSuiteTest(unittest.TestCase):
         stale_w_old_rcpt = stop_guard._drift_marker_path(self.repo, self.gid, "worker-t1")
         group_store.atomic_write_json(stale_w_old_rcpt, {
             "version": 1, "groupId": self.gid, "role": "worker", "taskId": "t1", "threadId": "W1",
-            "debts": [{"debtCode": "worker_wake_unacked", "debtKeys": [f"wake:{c3_rid}"]}],
+            "debts": [{"debtCode": "worker_wake_unacked", "debtKeys": [f"wake:{c3_rid}:1:D1:{c3_dig[:12]}"]}],
         })
         td_c3_b = drift.compute_task_drift(self.repo, g_d2_now, "t1", g_d2_now["tasks"]["t1"])
         td_c3_b_codes = [d["code"] for d in td_c3_b["drifts"]]
         self.assertIn("worker_wake_unacked", td_c3_b_codes)
         self.assertNotIn("stop_breaker_tripped", td_c3_b_codes)
+        # C3 Step-Back: (1) Same receipt under ROTATED epoch 2 MUST NOT resurrect old epoch 1 wake marker!
+        group_store.atomic_write_json(stale_w_old_rcpt, {
+            "version": 1, "groupId": self.gid, "role": "worker", "taskId": "t1", "threadId": "W1",
+            "debts": [{"debtCode": "worker_wake_unacked", "debtKeys": [f"wake:{c3_rid_b}:1:D1:000000000000"]}],
+        })
+        self.assertNotIn("stop_breaker_tripped", [d["code"] for d in drift.compute_task_drift(self.repo, g_d2_now, "t1", g_d2_now["tasks"]["t1"])["drifts"]])
+        # (2) Legacy debtKey-less marker MUST stay audit-only (never resurrect)!
+        group_store.atomic_write_json(stale_w_old_rcpt, {
+            "version": 1, "groupId": self.gid, "role": "worker", "taskId": "t1", "threadId": "W1",
+            "debts": [{"debtCode": "worker_wake_unacked"}],
+        })
+        self.assertNotIn("stop_breaker_tripped", [d["code"] for d in drift.compute_task_drift(self.repo, g_d2_now, "t1", g_d2_now["tasks"]["t1"])["drifts"]])
         stale_w_old_rcpt.unlink()
+
+        # C2 + C3 Step-Back: Antigravity worker->cleanup rebind at invocationNum=1, cold transcript newest-first,
+        # AND cleanup Stop breaker marker preserving commandId so drift.py surfaces stop_breaker_tripped!
+        with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g_cln2:
+            g_cln2["tasks"]["t1"]["cleanupIntent"] = {
+                "commandId": "c-cln-rebind", "workerThreadId": "W1",
+                "expectedWorktree": str(self.worker), "settled": False,
+            }
+        w_hdr_ag = stop_guard.format_worker_bind_header(self.repo, group_id=self.gid, task_id="t1", request_id="req-c3-worker")
+        cln_hdr_ag = stop_guard.format_cleanup_bind_header(self.repo, group_id=self.gid, task_id="t1", command_id="c-cln-rebind")
+        stop_guard.handle_prompt_bind(
+            self.repo, harness="antigravity",
+            payload={"sessionId": "ag-w-cln", "invocationNum": 0, "cwd": str(self.worker), "prompt": w_hdr_ag},
+        )
+        stop_guard.handle_prompt_bind(
+            self.repo, harness="antigravity",
+            payload={"sessionId": "ag-w-cln", "invocationNum": 1, "cwd": str(self.worker), "prompt": cln_hdr_ag},
+        )
+        sp_ag_cln, _ = stop_guard._session_paths(self.repo, "antigravity", "ag-w-cln")
+        self.assertEqual(json.loads(sp_ag_cln.read_text()).get("commandId"), "c-cln-rebind")
+        # 1st stop blocks with cleanup-receipt remedy; 2nd stop trips breaker persisting commandId -> drift shows stop_breaker_tripped!
+        s1_cln = stop_guard.handle_stop(
+            self.repo, harness="antigravity",
+            payload={"sessionId": "ag-w-cln", "cwd": str(self.worker), "turnId": "T-cln-1"},
+        )
+        self.assertEqual(s1_cln.get("decision"), "continue")
+        self.assertIn("cleanup-receipt", s1_cln.get("reason", ""))
+        s2_cln = stop_guard.handle_stop(
+            self.repo, harness="antigravity",
+            payload={"sessionId": "ag-w-cln", "cwd": str(self.worker), "turnId": "T-cln-1"},
+        )
+        self.assertEqual(s2_cln, {})
+        g_cln_now = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        td_cln = drift.compute_task_drift(self.repo, g_cln_now, "t1", g_cln_now["tasks"]["t1"])
+        self.assertIn("stop_breaker_tripped", [d["code"] for d in td_cln["drifts"]])
+        # Cold Stop transcript fallback with earlier worker bind + newer cleanup bind picks newest cleanup bind!
+        cln_tp = self.tmp / "ag-cln-transcript.jsonl"
+        cln_tp.write_text(
+            "\n".join([
+                json.dumps({"role": "user", "content": w_hdr_ag}),
+                json.dumps({"role": "user", "content": cln_hdr_ag}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        s_cold = stop_guard.handle_stop(
+            self.repo, harness="antigravity",
+            payload={"sessionId": "ag-w-cln-cold", "cwd": str(self.worker), "turnId": "T-cold",
+                     "transcriptPath": str(cln_tp)},
+        )
+        self.assertEqual(s_cold.get("decision"), "continue")
+        self.assertIn("cleanup-receipt", s_cold.get("reason", ""))
+        # C6 Step-Back: rejected receipt MUST NOT discharge worker_milestone_unreported in stop_debt!
+        with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g_cln_done:
+            g_cln_done["tasks"]["t1"]["cleanupIntent"]["settled"] = True
+        with flow_store.transaction(self.repo, self.scope, "t1", write=True) as f_rej_sd:
+            f_rej_sd.setdefault("rejectedReceipts", []).append({
+                "receiptId": c3_rid, "payloadDigest": c3_dig, "observedRunId": "R-REJ",
+                "confirmCommandId": "c-rej-sd", "rejectedAt": group_store.now_iso(),
+            })
+            f_rej_sd.setdefault("rejectedReceipts", []).append({
+                "receiptId": c3_rid_b, "payloadDigest": continuation.canonical_payload_digest(c3_ev_b),
+                "observedRunId": "R-REJ", "confirmCommandId": "c-rej-sd2", "rejectedAt": group_store.now_iso(),
+            })
+        debts_rej = stop_debt.evaluate_role_debt(self.repo, w_bind)
+        self.assertIn("worker_milestone_unreported", [d["debtCode"] for d in debts_rej])
+        # Every debt returned by stop_debt MUST carry non-empty debtKeys!
+        for d in debts_rej:
+            self.assertTrue(d.get("debtKeys"), d)
 
 
 if __name__ == "__main__":
