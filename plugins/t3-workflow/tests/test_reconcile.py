@@ -1,4 +1,5 @@
 """Phase B integration & guard tests: D1(I-23), D5(I-27), D6(I-21), D7(I-28), D8(I-29), D9(I-30), D14(I-32)."""
+import copy
 import json
 import os
 from pathlib import Path
@@ -1072,6 +1073,63 @@ class ReconcileSuiteTest(unittest.TestCase):
             "authSource": "user-confirmed", "evidenceRef": "u:c25-ok",
         }, lead_thread="L1")
         self.assertTrue(ok_c25["submitted"])
+
+        # Round 7 C25: pre-fix ALREADY-PERSISTED mislabeled card (pauseKind='product-decision' + expectedPlanGuard)
+        # AND pre-fix FROZEN convergence plan both recover cleanly for legacy pause, while explicit product-decision stays rejected!
+        with flow_store.transaction(self.repo, self.scope, "task-1", write=True) as f_c25:
+            f_c25.pop("pauseKind", None)
+            f_c25["planGuard"] = legacy_rec["planGuard"]
+            f_c25["receipt"] = "rcpt-legacy-c25"
+            f_c25["receivedHead"] = c25_head
+        with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g_pre:
+            # 1) Pre-fix frozen convergence notification with mislabeled pauseKind='product-decision' + expectedPlanGuard
+            frozen_conv = copy.deepcopy(conv_c25)
+            frozen_conv["convergenceId"] = "conv-pre-fix-c25"
+            frozen_conv["groupActions"]["notification"]["notificationId"] = "notif-pre-fix-c25"
+            frozen_conv["groupActions"]["notification"]["decisionId"] = "dec-pre-fix-frozen"
+            frozen_conv["groupActions"]["notification"]["pauseKind"] = "product-decision"
+            reconcile.apply_group_convergence_actions(g_pre, "task-1", frozen_conv, epoch=1)
+            # 2) Pre-fix already-persisted decision card on disk with mislabeled pauseKind='product-decision' + expectedPlanGuard
+            g_pre["decisions"]["dec-pre-fix-disk"] = dict(
+                g_pre["decisions"][dec_c25_id],
+                decisionId="dec-pre-fix-disk",
+                pauseKind="product-decision",
+            )
+        self.assertNotIn(
+            "pauseKind",
+            groups.find_group(self.repo, group_id=self.gid, strict=True)["decisions"]["dec-pre-fix-frozen"],
+        )
+        # Pre-fix persisted card approves cleanly with matching expectedPlanGuard!
+        ok_pre = group_commands.submit(self.repo, {
+            "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+            "commandId": "c-c25-pre-ok", "op": "plan.approve", "taskId": "task-1",
+            "decisionId": "dec-pre-fix-disk", "originReceiptId": "rcpt-legacy-c25",
+            "expectedHeadSha": c25_head, "expectedPlanGuard": legacy_rec["planGuard"],
+            "authSource": "user-confirmed", "evidenceRef": "u:c25-pre-ok",
+        }, lead_thread="L1")
+        self.assertTrue(ok_pre["submitted"])
+        group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1, command_id="c-c25-pre-ok")
+        from communication import group_receipts
+        g_live_c25 = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        self.assertEqual(
+            group_receipts.check_flow_write_fence(
+                g_live_c25, _load_rec(), op="prepare", approve=True, command_id="c-c25-pre-ok",
+                dispatcher_thread="D1", epoch=1, group_id=self.gid, task_id="task-1", repo=self.repo,
+            ),
+            "command-track",
+        )
+        # Explicit product-decision flow record (pauseKind='product-decision') MUST STILL be rejected!
+        with flow_store.transaction(self.repo, self.scope, "task-1", write=True) as f_prod:
+            f_prod["pauseKind"] = "product-decision"
+            f_prod.pop("planGuard", None)
+        with self.assertRaises(ValueError):
+            group_commands.submit(self.repo, {
+                "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+                "commandId": "c-c25-prod-rej", "op": "plan.approve", "taskId": "task-1",
+                "decisionId": "dec-pre-fix-disk", "originReceiptId": "rcpt-legacy-c25",
+                "expectedHeadSha": c25_head, "expectedPlanGuard": legacy_rec["planGuard"],
+                "authSource": "user-confirmed", "evidenceRef": "u:c25-prod-rej",
+            }, lead_thread="L1")
         # Contrast: v2 dispatch (dispatchRenderVersion=2) without decisionKind STILL maps to product-decision!
         v2_rec = dict(legacy_rec, dispatchRenderVersion=2)
         v2_rec.pop("planGuard", None)

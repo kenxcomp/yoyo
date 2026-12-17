@@ -159,9 +159,18 @@ def detect_runner(exec_argv=None, command=None):
             idx += 1
             while idx < len(tokens) and tokens[idx].startswith("-"):
                 flag = tokens[idx]
-                idx += 1
-                if flag in ("--sdk", "-sdk", "--toolchain", "-toolchain") and idx < len(tokens):
+                if flag in ("--sdk", "-sdk", "--toolchain", "-toolchain"):
+                    if idx + 1 >= len(tokens):
+                        return "wrapper"
+                    idx += 2
+                elif flag.startswith(("--sdk=", "-sdk=", "--toolchain=", "-toolchain=")):
                     idx += 1
+                elif flag in ("-v", "--verbose", "-l", "--log", "-n", "--no-cache", "-k", "--kill-cache", "-r", "--run"):
+                    idx += 1
+                else:
+                    # Query modes (--help, -h, --version, -f, --find, --show-sdk-*, etc.) or unknown flags:
+                    # never extract an inner runner (C30).
+                    return "wrapper"
             continue
         if base in ("timeout", "gtimeout"):
             idx += 1

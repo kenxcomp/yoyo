@@ -101,8 +101,16 @@ def submit(repo, command, *, payload=None, lead_thread=None):
                         "dispatcher-gate confirmation decision cannot be approved via plan.approve; use reconcile.confirm")
                 if dec.get("taskId") and command.get("taskId"):
                     require(dec["taskId"] == command["taskId"], "plan.approve decisionId does not belong to taskId")
-                if dec.get("pauseKind"):
-                    require(dec["pauseKind"] == "plan-approval", "decision is not a plan-approval pause")
+                if dec.get("pauseKind") and dec["pauseKind"] != "plan-approval":
+                    from .group_receipts import is_legacy_plan_approval_decision
+                    require(
+                        is_legacy_plan_approval_decision(repo, group, dec),
+                        "decision is not a plan-approval pause",
+                    )
+                    require(
+                        command.get("expectedPlanGuard") == dec.get("expectedPlanGuard"),
+                        "plan.approve expectedPlanGuard does not match legacy planning decision",
+                    )
                 if command.get("originReceiptId") and dec.get("originReceiptId"):
                     require(command["originReceiptId"] == dec["originReceiptId"],
                             "plan.approve originReceiptId does not match decision")

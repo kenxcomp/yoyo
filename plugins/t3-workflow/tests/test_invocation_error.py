@@ -555,10 +555,57 @@ class TestInvocationErrorAC8(unittest.TestCase):
         self.assertEqual(invocation_error.detect_runner(command="nohup python3 -B -m unittest --bad"), "unittest")
         self.assertEqual(invocation_error.detect_runner(command="timeout 30 pytest --bad"), "pytest")
         self.assertEqual(invocation_error.detect_runner(command="cd sub && pytest --bad"), "pytest")
-        # Shared wrapper unwrapping in test_gate.parse_final_gate_invocation handles xcrun --sdk macosx!
-        xc_spec = test_gate.parse_final_gate_invocation("xcrun --sdk macosx swift test --bad", None, self.repo)
-        self.assertEqual(xc_spec["argv"][:2], ["swift", "test"])
-        self.assertEqual(invocation_error.detect_runner(exec_argv=xc_spec["argv"]), "swift")
+        # Round 7 C30: xcrun query modes MUST NOT extract inner runner or classify as test suite;
+        # and distinct SDKs / bare swift test MUST preserve distinct suite identities!
+        for qcmd in ("xcrun --help swift test", "xcrun --version swift test",
+                     "xcrun --find swift", "xcrun --show-sdk-path swift test"):
+            self.assertEqual(invocation_error.detect_runner(command=qcmd), "wrapper", qcmd)
+        help_spec = test_gate.parse_final_gate_invocation("xcrun --help swift test", None, self.repo)
+        help_tier, _, _, _ = test_gate.classify_segment("xcrun --help swift test", help_spec["argv"], test_gate.DEFAULT_POLICY)
+        self.assertEqual(help_tier, "non-test")
+        xc_mac = test_gate.parse_final_gate_invocation("xcrun --sdk macosx swift test --bad", None, self.repo)
+        xc_ios = test_gate.parse_final_gate_invocation("xcrun --sdk iphoneos swift test --bad", None, self.repo)
+        xc_bare = test_gate.parse_final_gate_invocation("swift test --bad", None, self.repo)
+        h_mac = test_gate.suite_identity_hash(xc_mac["cwd"], self.repo, xc_mac["argv"], xc_mac["env_overrides"])
+        h_ios = test_gate.suite_identity_hash(xc_ios["cwd"], self.repo, xc_ios["argv"], xc_ios["env_overrides"])
+        h_bare = test_gate.suite_identity_hash(xc_bare["cwd"], self.repo, xc_bare["argv"], xc_bare["env_overrides"])
+        self.assertEqual(len({h_mac, h_ios, h_bare}), 3)
+        self.assertEqual(invocation_error.detect_runner(exec_argv=xc_mac["exec_argv"]), "swift")
+        self.assertEqual(invocation_error.detect_runner(exec_argv=xc_ios["exec_argv"]), "swift")
+        # Round 7 C11: baseline-archived xcrun --sdk macosx failure accepts exact --original-command & rejects wrong SDK!
+        orig_xc = "xcrun --sdk macosx swift test --bad-opt"
+        self.assertEqual(
+            _cli(self.repo, "record-full-failure", "--command", orig_xc,
+                 "--tier", "task-full", "--exit-code", "64").returncode, 0,
+        )
+        self.assertEqual(
+            _cli(self.repo, "record-failure-cause", "--category", "flaky-or-env",
+                 "--summary", "archived xcrun", "--prevention", "check flags").returncode, 0,
+        )
+        st_xc = Path(self.repo) / ".git" / "t3-workflow-state.json"
+        st_xc_d = json.loads(st_xc.read_text(encoding="utf-8"))
+        st_xc_d["testGate"]["failureHistory"][-1].pop("commandSummary", None)
+        st_xc.write_text(json.dumps(st_xc_d), encoding="utf-8")
+        ev_sw = Path(self.tmp) / "swift-legacy-xc.log"
+        ev_sw.write_text("error: Unknown option '--bad-opt'\nUsage: swift test <options>\n", encoding="utf-8")
+        p_xc_wrong_sdk = _cli(
+            self.repo, "record-failure-cause", "--category", "invocation-error",
+            "--reclassify-legacy", "--evidence-file", str(ev_sw),
+            "--original-command", "xcrun --sdk iphoneos swift test --bad-opt",
+            "--corrected-command", "python3 -B -m unittest discover -s .",
+            "--summary", "wrong sdk", "--prevention", "check sdk",
+        )
+        self.assertNotEqual(p_xc_wrong_sdk.returncode, 0)
+        self.assertIn("LEGACY_ORIGINAL_COMMAND_MISMATCH", p_xc_wrong_sdk.stderr)
+        p_xc_ok = _cli(
+            self.repo, "record-failure-cause", "--category", "invocation-error",
+            "--reclassify-legacy", "--evidence-file", str(ev_sw),
+            "--original-command", orig_xc,
+            "--corrected-command", "python3 -B -m unittest discover -s .",
+            "--summary", "bad swift flag", "--prevention", "check flags",
+        )
+        self.assertEqual(p_xc_ok.returncode, 0, p_xc_ok.stderr)
+        self.assertTrue(json.loads(p_xc_ok.stdout)["reclassifiedLegacy"])
 
         # Archived baseline failureHistory[] record (schema omits commandSummary):
         # requires --original-command matching recorded commandHash, prevents cross-runner make->unittest bypass!

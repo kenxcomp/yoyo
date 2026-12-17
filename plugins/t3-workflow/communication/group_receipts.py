@@ -391,6 +391,43 @@ def set_remote_task_state(repo, *, group_id, task_id, dispatcher_thread, epoch,
         return {"task": task}
 
 
+def is_legacy_plan_approval_decision(repo, group, dec, *, record=None):
+    """Recognize a legacy Stage 1 planning decision card (including pre-fix frozen/persisted mislabeled cards) (C25)."""
+    if not isinstance(dec, dict):
+        return False
+    if dec.get("originKind", "worker-pause") != "worker-pause":
+        return False
+    dec_pg = dec.get("expectedPlanGuard")
+    if not (isinstance(dec_pg, str) and dec_pg.strip()):
+        return False
+    tid = dec.get("taskId")
+    if not (isinstance(tid, str) and tid.strip()):
+        return False
+    if record is None:
+        if repo is None or not isinstance(group, dict) or not group.get("groupScopeId"):
+            return False
+        from . import store as flow_store
+        try:
+            with flow_store.transaction(repo, group["groupScopeId"], tid, write=False) as rec:
+                record = dict(rec) if rec else None
+        except Exception:
+            return False
+    if not isinstance(record, dict):
+        return False
+    # Explicit product-decision ALWAYS has pauseKind == "product-decision" and no planGuard;
+    # legacy Stage 1 planning pause has pauseKind is None + matching planGuard + matching receipt.
+    if record.get("pauseKind") is not None:
+        return False
+    if record.get("planGuard") != dec_pg:
+        return False
+    origin_rcpt = dec.get("originReceiptId")
+    if origin_rcpt:
+        from .continuation import matches_flow_receipt
+        if not matches_flow_receipt(repo, record, origin_rcpt):
+            return False
+    return True
+
+
 def check_flow_write_fence(group, record, *, op, dispatcher_thread, epoch,
                            group_id=None, command_id=None, stage=None, launch=None, retry=None,
                            approve=False, resolution=None, request_id=None,
@@ -485,8 +522,11 @@ def check_flow_write_fence(group, record, *, op, dispatcher_thread, epoch,
                     from .continuation import matches_flow_receipt
                     require(matches_flow_receipt(repo, record, dec["originReceiptId"]),
                             "plan.approve decision originReceiptId does not match active paused receipt")
-                if dec.get("pauseKind"):
-                    require(dec["pauseKind"] == "plan-approval", "decision is not a plan-approval pause")
+                if dec.get("pauseKind") and dec["pauseKind"] != "plan-approval":
+                    require(
+                        is_legacy_plan_approval_decision(repo, group, dec, record=record),
+                        "decision is not a plan-approval pause",
+                    )
             if fcmd.get("originReceiptId"):
                 from .continuation import matches_flow_receipt
                 require(matches_flow_receipt(repo, record, fcmd["originReceiptId"]),

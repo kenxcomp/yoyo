@@ -429,6 +429,11 @@ def apply_group_convergence_actions(group, task_id, conv, *, epoch):
                    and is_pending_outbox(o)), None)
     else:
         notif["epoch"] = epoch
+        # Heal pre-fix frozen legacy Stage 1 planning notifications carrying both expectedPlanGuard and mislabeled pauseKind (C25).
+        if (notif.get("kind") == "decision.required"
+                and notif.get("pauseKind") == "product-decision"
+                and notif.get("expectedPlanGuard")):
+            notif.pop("pauseKind", None)
         validate("group-notification", notif)
         if notif["kind"] == "decision.required":
             upsert_or_transition_decision(group, decision_id=notif["decisionId"],

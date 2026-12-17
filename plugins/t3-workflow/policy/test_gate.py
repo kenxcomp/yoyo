@@ -803,14 +803,6 @@ def _peel_env_and_wrappers(tokens, cur_cwd):
                 else:
                     break
             continue
-        if base == "xcrun":
-            idx += 1
-            while idx < len(tokens) and tokens[idx].startswith("-"):
-                if tokens[idx] in ("--sdk", "-sdk", "--toolchain", "-toolchain") and idx + 1 < len(tokens):
-                    idx += 2
-                else:
-                    idx += 1
-            continue
         if base in TRANSPARENT_WRAPPERS:
             idx += 1
             if base == "time":
@@ -3233,18 +3225,11 @@ def record_failure_cause(
                     "LEGACY_RECLASSIFY_NOT_ELIGIBLE: pending failure already has modern managed capture evidence",
                 )
                 orig_cmd = pending.get("commandSummary")
-                orig_argv = None
-                if isinstance(orig_cmd, str) and orig_cmd.strip():
-                    try:
-                        orig_argv = parse_final_gate_invocation(orig_cmd, None, cwd)["argv"]
-                    except ValueError:
-                        orig_argv = None
                 ev_sha = verify_legacy_evidence_file(
                     evidence_file,
                     exit_code=pending["exitCode"],
                     duration_ms=pending["durationMs"],
                     command=orig_cmd,
-                    exec_argv=orig_argv,
                 )
                 src_tier = pending.get("actualTier") or pending.get("tier") or "task-full"
                 c_hash, c_tier = _classify_corrected(
@@ -3282,7 +3267,6 @@ def record_failure_cause(
                 require(bool(candidates), "no eligible legacy non-code-defect failure on current HEAD to reclassify")
                 idx, old_rec = candidates[-1]
                 orig_cmd = old_rec.get("commandSummary")
-                orig_argv = None
                 if not (isinstance(orig_cmd, str) and orig_cmd.strip()):
                     require(
                         isinstance(original_command, str) and original_command.strip(),
@@ -3292,7 +3276,6 @@ def record_failure_cause(
                     cand_hashes = {command_hash(orig_cmd)}
                     try:
                         orig_spec = parse_final_gate_invocation(orig_cmd, None, cwd)
-                        orig_argv = orig_spec["argv"]
                         cand_hashes.add(
                             suite_identity_hash(
                                 orig_spec["cwd"], ctx["info"]["worktreeRoot"],
@@ -3300,22 +3283,16 @@ def record_failure_cause(
                             )
                         )
                     except ValueError:
-                        orig_argv = None
+                        pass
                     require(
                         old_rec["commandHash"] in cand_hashes,
                         "LEGACY_ORIGINAL_COMMAND_MISMATCH: --original-command does not match archived record commandHash",
                     )
-                else:
-                    try:
-                        orig_argv = parse_final_gate_invocation(orig_cmd, None, cwd)["argv"]
-                    except ValueError:
-                        orig_argv = None
                 ev_sha = verify_legacy_evidence_file(
                     evidence_file,
                     exit_code=old_rec["exitCode"],
                     duration_ms=old_rec["durationMs"],
                     command=orig_cmd,
-                    exec_argv=orig_argv,
                 )
                 src_tier = old_rec.get("actualTier") or old_rec.get("tier") or "task-full"
                 c_hash, c_tier = _classify_corrected(
