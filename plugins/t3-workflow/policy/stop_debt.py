@@ -202,13 +202,17 @@ def _eval_worker_pr_published_unreported(repo, group, binding):
     for rid, data in receipts["pubs"]:
         if continuation.is_receipt_rejected(rec, receipt_id=rid):
             continue
-        if data.get("prUrl") == pr_url and (not head or data.get("head") == head):
+        if continuation.publication_matches_identity(data, pr_url, head):
             return None
     for rid, data in receipts["events"]:
         if continuation.is_receipt_rejected(rec, receipt_id=rid):
             continue
         ev = data.get("event") or {}
-        if ev.get("event") == "task.completed" and (not head or ev.get("head") == head):
+        if (
+            ev.get("event") == "task.completed"
+            and data.get("prUrl") == pr_url
+            and (not head or ev.get("head") == head)
+        ):
             return None
     req = (rec.get("command") or {}).get("request") or "<request>"
     w_tid = binding.get("threadId") or rec.get("thread") or t_entry.get("workerThreadId") or "<workerThreadId>"

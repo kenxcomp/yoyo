@@ -208,6 +208,31 @@ def published_pr_url(wf_state):
     return pr_url if is_valid_pr_url(pr_url) else None
 
 
+def publication_matches_identity(entry, pr_url, head=None, *, head_field="head"):
+    """True when a publication receipt or settled flow record matches (prUrl, head)."""
+    if not isinstance(entry, dict) or not pr_url:
+        return False
+    if entry.get("prUrl") != pr_url:
+        return False
+    if head and entry.get(head_field) != head:
+        return False
+    return True
+
+
+def flow_has_settled_publication(record, pr_url, head=None):
+    """True when flow record settled (prUrl, head) via pub-* or a matching task.completed publication."""
+    if not isinstance(record, dict) or not pr_url:
+        return False
+    for sp in (record.get("settledPublications") or []):
+        if publication_matches_identity(sp, pr_url, head):
+            return True
+    if record.get("event") == "task.completed":
+        comp = record.get("completedPublication")
+        if publication_matches_identity(comp, pr_url, head):
+            return True
+    return False
+
+
 def is_receipt_rejected(record, *, receipt_id=None, payload_digest=None):
     """Single SSOT check for receipts explicitly rejected via reconcile.confirm(decision='reject') (C6)."""
     if not isinstance(record, dict):
@@ -509,7 +534,7 @@ def record_conflict_marker(repo, *, group_id, task_id, logical_key, existing_rec
 
 
 def publish_normal_result(repo, *, group_id, group_scope_id, task_id, request_id, worker_thread,
-                          event, record, receipt_id=None):
+                          event, record, receipt_id=None, pr_url=None):
     """Normal bound-run result sidecar writer with I-19/I-28/I-33 post-consume & archived history replay."""
     with slot_lock(repo, group_id, task_id, request_id):
         if receipt_id:
@@ -626,6 +651,9 @@ def publish_normal_result(repo, *, group_id, group_scope_id, task_id, request_id
             "logicalKey": lkey, "payloadDigest": pdig, "workerThreadId": worker_thread,
             "event": event, "recordedAt": now_iso(),
         }
+        if pr_url:
+            validate_pr_url(pr_url)
+            payload["prUrl"] = pr_url
         atomic_write_json(path, payload)
         return {
             "path": str(path), "receiptId": rid, "payloadDigest": pdig,
@@ -635,7 +663,7 @@ def publish_normal_result(repo, *, group_id, group_scope_id, task_id, request_id
 
 
 def publish_human_direct_event(repo, *, group_id, group_scope_id, task_id, request_id, worker_thread,
-                               op_key, event, record, receipt_id=None):
+                               op_key, event, record, receipt_id=None, pr_url=None):
     """Explicit --human-direct candidate writer with opKey storage identity (I-18/I-19/I-23/I-28)."""
     with slot_lock(repo, group_id, task_id, request_id):
         if receipt_id:
@@ -709,6 +737,9 @@ def publish_human_direct_event(repo, *, group_id, group_scope_id, task_id, reque
             "priorReceipt": prior_receipt, "logicalKey": lkey, "payloadDigest": pdig,
             "workerThreadId": worker_thread, "event": event, "recordedAt": now_iso(),
         }
+        if pr_url:
+            validate_pr_url(pr_url)
+            payload["prUrl"] = pr_url
         atomic_write_json(path, payload)
         return {
             "path": str(path), "receiptId": rid, "payloadDigest": pdig,

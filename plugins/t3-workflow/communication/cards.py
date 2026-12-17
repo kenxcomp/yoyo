@@ -107,7 +107,7 @@ def receipt(command, *, group_id=None, render_version=1):
             "For decisions/blockers/failures see references/incident.md. End turn.")
 
 
-def context_card(command, projection, *, critical=False, recovery=False, routine=False, group_id=None, pr_prefix=""):
+def context_card(command, projection, *, critical=False, recovery=False, routine=False, group_id=None, pr_prefix="", render_version=1):
     stage = command["stage"]
     text = (ROOT / "references" / f"stage{stage}.md").read_text(encoding="utf-8")
     if routine and stage == 3:
@@ -119,4 +119,7 @@ def context_card(command, projection, *, critical=False, recovery=False, routine
         text += "\nRequire a passed recovery test in verifiedTests as recovery:<test and evidence>."
     if pr_prefix and stage == 3:
         text += "\n" + _pr_prefix_note(pr_prefix)
-    return "\n".join([encode(projection), f'CR_LOOP_TIER={command["tier"]}', text, receipt(command, group_id=group_id)])
+    return "\n".join([
+        encode(projection), f'CR_LOOP_TIER={command["tier"]}', text,
+        receipt(command, group_id=group_id, render_version=render_version),
+    ])

@@ -194,11 +194,8 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
             st = wf_state.get("stage")
             if st == "completed" and rec.get("event") != "task.completed":
                 drifts.append({"code": "worktree_milestone_unreported", "stage": st})
-            if wt_pr_url:
-                has_pub = any(isinstance(s, dict) and s.get("prUrl") == wt_pr_url
-                              for s in (rec.get("settledPublications") or []))
-                if not has_pub and rec.get("event") != "task.completed":
-                    drifts.append({"code": "worktree_pr_published_unreported", "prUrl": wt_pr_url})
+            if wt_pr_url and not continuation.flow_has_settled_publication(rec, wt_pr_url, wt_head):
+                drifts.append({"code": "worktree_pr_published_unreported", "prUrl": wt_pr_url})
 
     # Liveness-check worker Stop breaker markers strictly against Worker's OWN live debt instances (C3).
     hdir = hook_state_dir(repo)

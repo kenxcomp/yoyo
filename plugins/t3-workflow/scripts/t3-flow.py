@@ -183,7 +183,8 @@ def worker(root, args, head, current):
             card = cards.context_card(cmd, state.project(checked, "stage" + str(stage), wake=wake_target),
                                       critical=r.get("strategy") == "critical", recovery=r.get("recoveryTest"),
                                       routine=r.get("routine", False), group_id=r.get("groupId"),
-                                      pr_prefix=pr_prefix)
+                                      pr_prefix=pr_prefix,
+                                      render_version=int(r.get("dispatchRenderVersion") or 1))
             measure(r, "script", "in", card, role="host")
             return card
         if group_id and args.op == "result":
@@ -335,11 +336,13 @@ def worker(root, args, head, current):
                 state.verify_success(r, event)
             validate("event", event)
             if group_id:
+                pub_pr = continuation.published_pr_url(current) if event["event"] == "task.completed" else None
                 if args.human_direct:
                     res = continuation.publish_human_direct_event(
                         root, group_id=group_id, group_scope_id=scope_coord, task_id=task,
                         request_id=cmd["request"], worker_thread=args.thread,
                         op_key=args.op_key, event=event, record=r, receipt_id=args.receipt_id,
+                        pr_url=pub_pr,
                     )
                     wkind = "continuation"
                 else:
@@ -347,6 +350,7 @@ def worker(root, args, head, current):
                         root, group_id=group_id, group_scope_id=scope_coord, task_id=task,
                         request_id=cmd["request"], worker_thread=args.thread,
                         event=event, record=r, receipt_id=args.receipt_id,
+                        pr_url=pub_pr,
                     )
                     wkind = "result"
                 pending_delivery = (res, wkind)

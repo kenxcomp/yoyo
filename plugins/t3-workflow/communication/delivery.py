@@ -317,8 +317,10 @@ def apply_event_transition(record, event, *, publication=None):
                 if not record["direct"]:
                     require(state_obj["crState"]["reviewedBaseSha"] == tip, "stale review base")
                 require(publication == dict(expected, targetHead=tip), "mismatched remote PR observation")
+                record["completedPublication"] = {"prUrl": expected["url"], "head": event["head"]}
             else:
                 require(publication is None, "unexpected remote delivery")
+                record.pop("completedPublication", None)
             action = "delivered"
     elif event["event"] == "decision.required":
         if record.get("version") == 2:

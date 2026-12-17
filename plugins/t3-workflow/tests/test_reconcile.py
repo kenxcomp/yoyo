@@ -1649,6 +1649,136 @@ class ReconcileSuiteTest(unittest.TestCase):
         self.assertEqual(g_post_c8["commands"]["c-pre-dup-conf"]["status"], "rejected")
         self.assertEqual(g_post_c8["commands"]["c-active-conf-c8"]["status"], "completed")
 
+    def test_task_completed_pr_url_replacement_on_same_head_redetects_debt_and_drift(self):
+        """PR URL replacement on the same HEAD after task.completed MUST re-trigger stop_debt and drift."""
+        from communication import drift
+        from policy import stop_debt
+
+        b = self._batch("task-direct-pr", "b-direct-1")
+        launch = {
+            "goal": "Direct feature with PR",
+            "dirty": "clean worktree",
+            "branch": "feat/task-1",
+            "workspace": {"type": "existing_worktree", "worktreePath": str(self.worker)},
+            "meta": {
+                "taskTitle": "Task direct PR", "baseRef": "main", "targetBranch": "main",
+                "expectedBaseSha": self.base_sha, "completionEvidence": ["unit tests"],
+                "workflowTier": "small-direct",
+                "publishAuthorized": True, "implementationAuthorized": True,
+                "hasTrellis": False, "coordinatorThreadId": "D1", "modelConfig": b["modelConfig"],
+            },
+        }
+        cmd = {
+            "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+            "commandId": "c-launch-direct", "op": "task.launch", "taskId": "task-direct-pr",
+            "transportMode": "local-v2", "authSource": "user-confirmed", "evidenceRef": "u:direct",
+        }
+        group_commands.submit(self.repo, cmd, payload=launch)
+        group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1, command_id="c-launch-direct")
+        prep = json.loads(self._flow(
+            self.repo, "prepare", "--coordinator", self.scope, "--task", "task-direct-pr",
+            "--project", "proj-1", "--stage", "1", "--tier", "ui-light",
+            "--launch", str(self._wjson("launch-direct", launch)), "--batch", "b-direct-1",
+            "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1", "--command-id", "c-launch-direct",
+        ).stdout)
+        req = prep["clientRequestId"]
+        self._flow(
+            self.repo, "bind", "--coordinator", self.scope, "--task", "task-direct-pr",
+            "--project", "proj-1", "--thread", "W1", "--run", "R-DIR-1", "--worker", str(self.worker),
+            "--request", req, "--selection", str(self._wjson("sel-direct", b["modelSelection"])),
+            "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1",
+        )
+        init_payload = dict(launch["meta"], taskThreadId="W1")
+        p_init = subprocess.run(
+            ["bash", str(WORKFLOW_SH), "init"],
+            cwd=self.worker, env=self.env, input=json.dumps({"taskMeta": init_payload}), text=True, capture_output=True,
+        )
+        self.assertEqual(p_init.returncode, 0, p_init.stderr)
+        group_commands.complete(self.repo, group_id=self.gid, command_id="c-launch-direct", dispatcher_thread="D1", epoch=1)
+
+        (self.worker / "direct.txt").write_text("done\n")
+        _run(["git", "add", "."], self.worker, env=self.env)
+        _run(["git", "commit", "-m", "direct impl"], self.worker, env=self.env)
+        head_sha = _run(["git", "rev-parse", "HEAD"], self.worker, env=self.env).stdout.strip()
+        pr_a = "https://github.com/o/r/pull/101"
+        pr_b = "https://github.com/o/r/pull/202"
+        _run(["bash", str(WORKFLOW_SH), "patch", "--file", str(self._wjson("patch-direct-s2", {
+            "stage": "stage2-implementing",
+        }))], self.worker, env=self.env)
+        _run(["bash", str(WORKFLOW_SH), "patch", "--file", str(self._wjson("patch-direct-a", {
+            "stage": "completed",
+            "crState": {"verifiedSha": head_sha, "publishStatus": "published", "prUrl": pr_a},
+        }))], self.worker, env=self.env)
+
+        # 1) Worker publishes task.completed -> sidecar records prUrl == pr_a and discharges PR debt for (pr_a, head_sha)
+        p_res = self._flow(self.worker, "result", "--request", req, "--thread", "W1")
+        ev_done = json.loads(p_res.stdout)
+        self.assertEqual(ev_done["event"], "task.completed")
+        meta_done = self._parse_delivery_stderr(p_res.stderr)
+        _rp, rdata = continuation.find_receipt_by_id(self.repo, self.gid, meta_done["receiptId"])
+        self.assertEqual(rdata.get("prUrl"), pr_a)
+
+        w_bind = {"role": "worker", "groupId": self.gid, "taskId": "task-direct-pr",
+                  "threadId": "W1", "worktreePath": str(self.worker)}
+        self.assertNotIn("worker_pr_published_unreported",
+                         [d["debtCode"] for d in stop_debt.evaluate_role_debt(self.repo, w_bind)])
+
+        # 2) Dispatcher consumes task.completed -> flow record persists completedPublication == (pr_a, head_sha)
+        pub_a_obs = {
+            "url": pr_a, "head": head_sha, "remoteHead": head_sha,
+            "branch": "feat/task-1", "base": "main", "targetHead": self.base_sha,
+        }
+        self._flow(
+            self.repo, "consume", "--coordinator", self.scope, "--task", "task-direct-pr",
+            "--project", "proj-1", "--thread", "W1", "--run", "R-DIR-1", "--channel", "message",
+            "--result", str(self._wjson("ev-done", ev_done)),
+            "--publication", str(self._wjson("pub-a", pub_a_obs)),
+            "--status", "completed", "--idle",
+            "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1",
+        )
+        with flow_store.transaction(self.repo, self.scope, "task-direct-pr", write=False) as f_done:
+            self.assertEqual(f_done.get("completedPublication"), {"prUrl": pr_a, "head": head_sha})
+        g_now = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        self.assertNotIn(
+            "worktree_pr_published_unreported",
+            [d["code"] for d in drift.compute_task_drift(self.repo, g_now, "task-direct-pr", g_now["tasks"]["task-direct-pr"])["drifts"]],
+        )
+
+        # 3) Replace crState.prUrl to pr_b on the SAME HEAD -> BOTH stop_debt and drift MUST flag pr_b!
+        _run(["bash", str(WORKFLOW_SH), "patch", "--file", str(self._wjson("patch-direct-b", {
+            "crState": {"publishStatus": "published", "prUrl": pr_b},
+        }))], self.worker, env=self.env)
+        debts_b = stop_debt.evaluate_role_debt(self.repo, w_bind)
+        pr_debts_b = [d for d in debts_b if d["debtCode"] == "worker_pr_published_unreported"]
+        self.assertEqual(len(pr_debts_b), 1)
+        self.assertEqual(pr_debts_b[0]["debtKeys"], [f"pr:{pr_b}:{head_sha}"])
+        g_b = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        self.assertIn(
+            "worktree_pr_published_unreported",
+            [d["code"] for d in drift.compute_task_drift(self.repo, g_b, "task-direct-pr", g_b["tasks"]["task-direct-pr"])["drifts"]],
+        )
+
+        # 4) Worker emits --pr-published for pr_b -> stop_debt discharges; Dispatcher reconciles -> drift clears!
+        p_pub_b = self._flow(self.worker, "result", "--request", req, "--thread", "W1",
+                             "--pr-published", "--human-direct", "--op-key", "op-pr-b")
+        m_pub_b = self._parse_delivery_stderr(p_pub_b.stderr)
+        self.assertNotIn("worker_pr_published_unreported",
+                         [d["debtCode"] for d in stop_debt.evaluate_role_debt(self.repo, w_bind)])
+        pub_b_obs = dict(pub_a_obs, url=pr_b)
+        att_b = continuation.format_report_attestation(self.gid, m_pub_b["receiptId"], m_pub_b["payloadDigest"])
+        res_b = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-direct-pr", dispatcher_thread="D1", epoch=1,
+            receipt_id=m_pub_b["receiptId"], publication=pub_b_obs,
+            run_observation={"runId": "R-DIR-2", "status": "completed", "idle": True,
+                             "triggerSource": "user", "assistantMessages": [att_b]},
+        )
+        self.assertEqual(res_b["action"], "published")
+        g_after = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        self.assertNotIn(
+            "worktree_pr_published_unreported",
+            [d["code"] for d in drift.compute_task_drift(self.repo, g_after, "task-direct-pr", g_after["tasks"]["task-direct-pr"])["drifts"]],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
