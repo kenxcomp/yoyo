@@ -673,6 +673,14 @@ class StopGuardSuiteTest(unittest.TestCase):
         )
         self.assertEqual(s_cold.get("decision"), "continue")
         self.assertIn("cleanup-receipt", s_cold.get("reason", ""))
+        # Cycle 2 R5 C2: unpersisted Stop receiving BOTH trusted threadId AND cleanup transcript enriches binding!
+        s_trusted_cln = stop_guard.handle_stop(
+            self.repo, harness="antigravity",
+            payload={"sessionId": "ag-w-cln-trusted", "threadId": "W1", "cwd": str(self.worker),
+                     "turnId": "T-tcln", "transcriptPath": str(cln_tp)},
+        )
+        self.assertEqual(s_trusted_cln.get("decision"), "continue")
+        self.assertIn("cleanup-receipt", s_trusted_cln.get("reason", ""))
         # C6 Step-Back: rejected receipt MUST NOT discharge worker_milestone_unreported in stop_debt!
         with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g_cln_done:
             g_cln_done["tasks"]["t1"]["cleanupIntent"]["settled"] = True

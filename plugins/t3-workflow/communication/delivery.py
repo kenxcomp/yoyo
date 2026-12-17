@@ -370,9 +370,11 @@ def consume(record, event, *, host, thread, run, channel, idle, status, publicat
     p_dig = None
     sidecar_rid = None
     if repo is not None and record.get("groupId"):
-        from .continuation import canonical_payload_digest, normal_result_path
+        from .continuation import canonical_payload_digest, resolve_normal_result_receipt_id
         p_dig = canonical_payload_digest(event)
-        sidecar_rid = normal_result_path(repo, record["groupId"], record["task"], event["request"]).stem
+        sidecar_rid = resolve_normal_result_receipt_id(
+            repo, record["groupId"], record["task"], event["request"], p_dig, record,
+        )
     if any(
         h.get("run") == run and (
             h.get("receipt") == token
@@ -400,16 +402,10 @@ def consume(record, event, *, host, thread, run, channel, idle, status, publicat
         return {"action": "duplicate"}
     if repo is not None and record.get("groupId"):
         from .continuation import assert_no_receipt_conflict, compute_logical_key, is_receipt_rejected
-        if is_receipt_rejected(record, receipt_id=sidecar_rid, payload_digest=p_dig):
-            raise ValueError(f"receipt {sidecar_rid} was explicitly rejected via reconcile.confirm")
-        if is_receipt_rejected(record, receipt_id=sidecar_rid):
-            # Normal slot was rejected under a DIFFERENT digest; check if a content-addressed revision slot exists!
-            rev_rid = f"{sidecar_rid}-{p_dig[:8]}"
-            require(
-                not is_receipt_rejected(record, receipt_id=rev_rid, payload_digest=p_dig),
-                f"receipt {rev_rid} was explicitly rejected via reconcile.confirm",
-            )
-            sidecar_rid = rev_rid
+        require(
+            not is_receipt_rejected(record, receipt_id=sidecar_rid, payload_digest=p_dig),
+            f"receipt {sidecar_rid} was explicitly rejected via reconcile.confirm",
+        )
         lkey = compute_logical_key(
             record.get("groupScopeId", ""), record["task"], cmd["request"],
             record.get("run") or "", "", event["event"], event["head"],

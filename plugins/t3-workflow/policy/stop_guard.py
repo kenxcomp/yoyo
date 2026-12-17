@@ -634,12 +634,12 @@ def handle_stop(repo, *, harness, payload):
             # Try trusted threadId mapping or private transcript_path HMAC claim.
             trusted_tid = payload.get("threadId") or payload.get("thread_id")
             candidate = _resolve_trusted_thread_binding(repo, trusted_tid, cwd=cwd) if trusted_tid else None
+            tp = payload.get("transcript_path") or payload.get("transcriptPath")
             if candidate is None:
-                tp = payload.get("transcript_path") or payload.get("transcriptPath")
                 t_text = _read_private_transcript_text(tp)
                 lead_claims, inbound_claims = _collect_transcript_bind_claims(t_text)
                 # Explicit T3_FLOW_BIND_TOKEN lead claims take priority over any echoed outbound headers;
-                # worker/cleanup/dispatcher claims are accepted ONLY from inbound user prompt entries (earliest first) (C2).
+                # worker/cleanup/dispatcher claims are accepted ONLY from inbound user prompt entries (C2).
                 for claim in reversed(lead_claims):
                     candidate = verify_bind_claim(repo, claim, cwd=cwd)
                     if candidate is not None:
@@ -650,6 +650,19 @@ def handle_stop(repo, *, harness, payload):
                         candidate = verify_bind_claim(repo, claim, cwd=cwd)
                         if candidate is not None:
                             break
+            elif candidate.get("role") == "worker" and not candidate.get("commandId") and tp:
+                # Enrich generic trusted-thread worker binding with a matching verified cleanup bind from transcript (C2).
+                t_text = _read_private_transcript_text(tp)
+                _lead_claims, inbound_claims = _collect_transcript_bind_claims(t_text)
+                for claim in reversed(inbound_claims):
+                    if claim.get("role") != "cleanup":
+                        continue
+                    verified_cln = verify_bind_claim(repo, claim, cwd=cwd)
+                    if (verified_cln is not None
+                            and verified_cln.get("groupId") == candidate.get("groupId")
+                            and verified_cln.get("taskId") == candidate.get("taskId")):
+                        candidate = verified_cln
+                        break
             if candidate is None:
                 return _format_stop_response(harness, block=False)
             existing_binding = _persist_session_binding(repo, harness, session_id, candidate)

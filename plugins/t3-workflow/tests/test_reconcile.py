@@ -1368,6 +1368,45 @@ class ReconcileSuiteTest(unittest.TestCase):
         )
         self.assertFalse(pub_corr_norm["replayed"])
         self.assertNotEqual(pub_corr_norm["receiptId"], norm_rid)
+        # Cycle 2 R5 C6: active revised normal result blocks a 2nd conflicting revision AND conflicting human-direct,
+        # resolves in build_wake & archived lookup, AND duplicate delivery.consume() after reconcile returns duplicate!
+        with self.assertRaises(ValueError):
+            continuation.publish_normal_result(
+                self.repo, group_id=self.gid, group_scope_id=self.scope, task_id="task-1",
+                request_id=req_c6b, worker_thread="W1",
+                event=dict(norm_ev, summary="Second conflicting normal revision"), record=_load_rec(),
+            )
+        with self.assertRaises(ValueError):
+            continuation.publish_human_direct_event(
+                self.repo, group_id=self.gid, group_scope_id=self.scope, task_id="task-1",
+                request_id=req_c6b, worker_thread="W1", op_key="op-c6-conflict-rev",
+                event=dict(norm_ev, summary="Conflicting hd against active normal rev"), record=_load_rec(),
+            )
+        wake_rev = groups.wake(
+            self.repo, group_id=self.gid, kind="result", task_id="task-1", request_id=req_c6b,
+        )
+        self.assertEqual(wake_rev["receiptId"], pub_corr_norm["receiptId"])
+        # Simulate reconciling pub_corr_norm into flow, then verify duplicate delivery.consume() succeeds cleanly!
+        rec_dup_test = copy.deepcopy(_load_rec())
+        rec_dup_test["receipt"] = pub_corr_norm["receiptId"]
+        rec_dup_test["sidecarReceiptId"] = pub_corr_norm["receiptId"]
+        rec_dup_test["receiptPayloadDigest"] = pub_corr_norm["payloadDigest"]
+        rec_dup_test["event"] = corr_norm_ev["event"]
+        dup_cons = delivery.consume(
+            rec_dup_test, corr_norm_ev, host=rec_dup_test["host"], thread="W1", run="R-C6B-INIT",
+            channel="message", idle=True, status="completed", repo=self.repo,
+        )
+        self.assertEqual(dup_cons["action"], "duplicate")
+        found_arch_p, _ = continuation.find_active_normal_result(
+            self.repo, self.gid, "task-1", req_c6b, rec_dup_test,
+        )
+        self.assertEqual(found_arch_p.stem, pub_corr_norm["receiptId"])
+        # Commit pub_corr_norm on flow so subsequent human-direct continuations on req_c6b advance from it cleanly!
+        with flow_store.transaction(self.repo, self.scope, "task-1", write=True) as f_commit_rev:
+            f_commit_rev["receipt"] = pub_corr_norm["receiptId"]
+            f_commit_rev["sidecarReceiptId"] = pub_corr_norm["receiptId"]
+            f_commit_rev["receiptPayloadDigest"] = pub_corr_norm["payloadDigest"]
+            f_commit_rev["event"] = corr_norm_ev["event"]
         # C6 Step-Back: replaying rejected receiptId via CLI with --no-send skips wake delivery (ZERO wake)!
         p_rej_rep = self._flow(self.worker, "result", "--request", req_c6b, "--thread", "W1",
                                "--receipt-id", norm_rid, "--no-send")
@@ -1471,6 +1510,30 @@ class ReconcileSuiteTest(unittest.TestCase):
                              "triggerSource": "user", "assistantMessages": ["no att"]},
         )
         self.assertEqual(res_pub_rej["action"], "rejected_receipt")
+        # Cycle 2 R5 C1: after PR A is settled at c25_head, updating crState.prUrl to PR B on the SAME HEAD
+        # keeps PR B actionable in list_candidates, drift, and stop_debt!
+        with flow_store.transaction(self.repo, self.scope, "task-1", write=True) as f_pub_a:
+            f_pub_a.setdefault("settledPublications", []).append({
+                "receiptId": m_pub2["receiptId"], "payloadDigest": m_pub2["payloadDigest"],
+                "observedRunId": "R-PUB-2", "notificationId": "n-pub-2",
+                "prUrl": "https://github.com/o/r/pull/42", "head": c25_head,
+                "recordedAt": group_store.now_iso(),
+            })
+        _run(["bash", str(WORKFLOW_SH), "patch", "--file", str(self._wjson("pr-b-same-head", {
+            "taskMeta": {"publishAuthorized": True},
+            "crState": {"publishStatus": "published", "prUrl": "https://github.com/o/r/pull/99"},
+        }))], self.worker, env=self.env)
+        p_pub_b = self._flow(self.worker, "result", "--request", req_c6b, "--thread", "W1", "--pr-published")
+        m_pub_b = self._parse_delivery_stderr(p_pub_b.stderr)
+        self.assertIn(
+            m_pub_b["receiptId"],
+            [c["receiptId"] for c in reconcile.list_candidates(self.repo, group_id=self.gid)["candidates"]],
+        )
+        g_pub_b = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        self.assertIn(
+            "unconsumed_publication_receipt",
+            [d["code"] for d in drift.compute_task_drift(self.repo, g_pub_b, "task-1", g_pub_b["tasks"]["task-1"])["drifts"]],
+        )
         # Direction B: cont-* rejected on an unconsumed slot -> Worker publishes normal result-* on same logicalKey!
         req_c6c = "req-c6c-rev"
         with flow_store.transaction(self.repo, self.scope, "task-1", write=True) as f_c6c:

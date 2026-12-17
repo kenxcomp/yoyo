@@ -60,6 +60,64 @@ def normal_result_path(repo, group_id, task_id, request_id):
     return receipts_dir(repo) / f"result-{group_id}-{digest([task_id])[:12]}-{request_id}.json"
 
 
+def normal_result_revision_path(repo, group_id, task_id, request_id, payload_digest):
+    base = normal_result_path(repo, group_id, task_id, request_id)
+    return base.parent / f"{base.stem}-{payload_digest[:8]}.json"
+
+
+def list_normal_result_paths(repo, group_id, task_id, request_id):
+    """Return base normal result path plus any content-addressed post-reject revision paths for request_id (C6)."""
+    rdir = receipts_dir(repo)
+    base = normal_result_path(repo, group_id, task_id, request_id)
+    out = []
+    if base.is_file() and not base.is_symlink():
+        out.append(base)
+    if rdir.is_dir() and not rdir.is_symlink():
+        prefix = f"{base.stem}-"
+        for p in sorted(rdir.glob(f"{prefix}*.json")):
+            if p.is_file() and not p.is_symlink() and p != base:
+                out.append(p)
+    return out
+
+
+def find_active_normal_result(repo, group_id, task_id, request_id, record=None):
+    """Single SSOT resolver for the active (non-rejected) normal/revised result sidecar for request_id (C6)."""
+    candidates = []
+    for p in list_normal_result_paths(repo, group_id, task_id, request_id):
+        try:
+            data = read_private_json(p)
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        rid = data.get("receiptId") or p.stem
+        if record is not None and is_receipt_rejected(record, receipt_id=rid):
+            continue
+        candidates.append((p, data, rid))
+    if not candidates:
+        return None, None
+    if isinstance(record, dict):
+        # Prefer the exact receipt already recorded in active flow or history[] when replaying consumed/archived slots.
+        recorded_rids = {record.get("receipt"), record.get("sidecarReceiptId")} - {None, ""}
+        for h in (record.get("history") or []):
+            if isinstance(h, dict) and h.get("request") == request_id:
+                recorded_rids.update({h.get("receipt"), h.get("sidecarReceiptId")} - {None, ""})
+        for p, data, rid in candidates:
+            if rid in recorded_rids:
+                return p, data
+    return candidates[-1][0], candidates[-1][1]
+
+
+def resolve_normal_result_receipt_id(repo, group_id, task_id, request_id, payload_digest, record=None):
+    """Resolve the canonical normal/revised sidecar receiptId for (request_id, payload_digest) (C6)."""
+    base_rid = normal_result_path(repo, group_id, task_id, request_id).stem
+    if record is None or not is_receipt_rejected(record, receipt_id=base_rid):
+        return base_rid
+    if is_receipt_rejected(record, receipt_id=base_rid, payload_digest=payload_digest):
+        return base_rid
+    return f"{base_rid}-{payload_digest[:8]}"
+
+
 def cont_receipt_path(repo, group_id, task_id, request_id, op_key):
     return receipts_dir(repo) / f"cont-{group_id}-{_task_dig(task_id)}-{op_key_hash(request_id, op_key)}.json"
 
@@ -359,11 +417,12 @@ def classify_receipt_state(data, record, *, receipt_id=None, current_pr_url=None
         pub_head = data.get("head")
         pub_url = data.get("prUrl")
         if pub_head:
-            for sp in (record.get("settledPublications") or []):
-                if isinstance(sp, dict) and sp.get("head") == pub_head and sp.get("receiptId") != rid:
-                    return "superseded_stale"
             if current_pr_url and current_head and pub_head == current_head and pub_url and pub_url != current_pr_url:
                 return "superseded_stale"
+            for sp in (record.get("settledPublications") or []):
+                if (isinstance(sp, dict) and sp.get("head") == pub_head
+                        and sp.get("prUrl") == pub_url and sp.get("receiptId") != rid):
+                    return "superseded_stale"
         return "actionable"
     if kind == "result":
         if active_req and req and req != active_req:
@@ -393,10 +452,12 @@ def classify_receipt_state(data, record, *, receipt_id=None, current_pr_url=None
     return "actionable"
 
 
-def _already_consumed_for_receipt(data, record):
+def _already_consumed_for_receipt(data, record, *, receipt_id=None):
     if not isinstance(data, dict) or not isinstance(record, dict):
         return False
-    rid = data.get("receiptId")
+    rid = data.get("receiptId") or receipt_id
+    if rid and is_receipt_rejected(record, receipt_id=rid):
+        return False
     req = data.get("priorRequest") or data.get("request")
     active_req = (record.get("command") or {}).get("request")
     if data.get("kind") == "pr.published":
@@ -471,16 +532,17 @@ def publish_normal_result(repo, *, group_id, group_scope_id, task_id, request_id
 
         path = normal_result_path(repo, group_id, task_id, request_id)
         archived = _is_archived_request(record, request_id)
-        if archived is not None and path.is_file() and not path.is_symlink():
-            existing = read_private_json(path)
-            existing_event = existing.get("event") or {}
-            pdig = existing.get("payloadDigest") or canonical_payload_digest(existing_event)
-            return {
-                "path": str(path), "receiptId": existing.get("receiptId") or path.stem,
-                "payloadDigest": pdig, "replayed": True, "alreadyConsumed": True,
-                "receiptState": "consumed",
-                "record": existing, "event": existing_event,
-            }
+        if archived is not None:
+            ap, existing = find_active_normal_result(repo, group_id, task_id, request_id, record)
+            if ap is not None and existing is not None:
+                existing_event = existing.get("event") or {}
+                pdig = existing.get("payloadDigest") or canonical_payload_digest(existing_event)
+                return {
+                    "path": str(ap), "receiptId": existing.get("receiptId") or ap.stem,
+                    "payloadDigest": pdig, "replayed": True, "alreadyConsumed": True,
+                    "receiptState": "consumed",
+                    "record": existing, "event": existing_event,
+                }
         validate("event", event)
 
         pdig = canonical_payload_digest(event)
@@ -491,51 +553,50 @@ def publish_normal_result(repo, *, group_id, group_scope_id, task_id, request_id
         )
         rid = path.stem
 
-        if path.is_file() and not path.is_symlink():
-            existing = read_private_json(path)
+        # Inspect ALL existing normal + revision files under slot_lock so rejected slots stay immutable,
+        # exact rejected payloads fail closed, and conflicting active revisions are rejected cleanly (C6).
+        existing_files = list_normal_result_paths(repo, group_id, task_id, request_id)
+        active_existing = None
+        for ep in existing_files:
+            existing = read_private_json(ep)
+            if not isinstance(existing, dict):
+                continue
             existing_event = existing.get("event") or {}
             existing_dig = existing.get("payloadDigest") or canonical_payload_digest(existing_event)
-            existing_rid = existing.get("receiptId") or rid
-            if is_receipt_rejected(record, receipt_id=existing_rid):
-                # Rejected normal slot stays immutable for audit; exact rejected payload fails closed,
-                # while a corrected payload writes an independent content-addressed revision file (C6).
-                require(existing_dig != pdig, f"receipt {existing_rid} was rejected; publish a corrected payload")
-                path = receipts_dir(repo) / f"result-{group_id}-{_task_dig(task_id)}-{request_id}-{pdig[:8]}.json"
-                rid = path.stem
-                if path.is_file() and not path.is_symlink():
-                    rev_existing = read_private_json(path)
-                    rev_dig = rev_existing.get("payloadDigest") or canonical_payload_digest(rev_existing.get("event") or {})
-                    require(not is_receipt_rejected(record, receipt_id=rev_existing.get("receiptId") or rid),
-                            f"receipt {rid} was rejected; publish a corrected payload")
-                    require(rev_dig == pdig, "conflicting result sidecar already published for request")
-                    return {
-                        "path": str(path), "receiptId": rev_existing.get("receiptId") or rid,
-                        "payloadDigest": rev_dig, "replayed": True,
-                        "alreadyConsumed": _already_consumed_for_receipt(rev_existing, record),
-                        "receiptState": classify_receipt_state(rev_existing, record, receipt_id=rev_existing.get("receiptId") or rid),
-                        "record": rev_existing, "event": rev_existing.get("event") or existing_event,
-                    }
+            existing_rid = existing.get("receiptId") or ep.stem
+            if existing_dig == pdig:
+                require(
+                    not is_receipt_rejected(record, receipt_id=existing_rid),
+                    f"receipt {existing_rid} was rejected; publish a corrected payload",
+                )
+                return {
+                    "path": str(ep), "receiptId": existing_rid,
+                    "payloadDigest": existing_dig, "replayed": True,
+                    "alreadyConsumed": _already_consumed_for_receipt(existing, record) or bool(record.get("event") and record.get("receipt")),
+                    "receiptState": classify_receipt_state(existing, record, receipt_id=existing_rid),
+                    "record": existing, "event": existing_event,
+                }
+            if not is_receipt_rejected(record, receipt_id=existing_rid):
+                active_existing = (ep, existing, existing_rid, existing_dig)
+        if active_existing is not None:
+            _ep, _existing, existing_rid, existing_dig = active_existing
+            if record.get("receipt"):
+                record_late_conflict(
+                    repo, group_id=group_id, task_id=task_id, logical_key=lkey,
+                    receipt_id=rid, payload_digest=pdig, reason="conflicting normal result after commit",
+                )
             else:
-                if existing_dig == pdig:
-                    return {
-                        "path": str(path), "receiptId": existing_rid,
-                        "payloadDigest": existing_dig, "replayed": True,
-                        "alreadyConsumed": bool(record.get("event") and record.get("receipt")),
-                        "receiptState": classify_receipt_state(existing, record, receipt_id=existing_rid),
-                        "record": existing, "event": existing_event,
-                    }
-                if record.get("receipt"):
-                    record_late_conflict(
-                        repo, group_id=group_id, task_id=task_id, logical_key=lkey,
-                        receipt_id=rid, payload_digest=pdig, reason="conflicting normal result after commit",
-                    )
-                else:
-                    record_conflict_marker(
-                        repo, group_id=group_id, task_id=task_id, logical_key=lkey,
-                        existing_receipt_id=existing_rid, existing_digest=existing_dig,
-                        incoming_receipt_id=rid, incoming_digest=pdig, reason="conflicting normal result payload",
-                    )
-                raise ValueError("conflicting result sidecar already published for request")
+                record_conflict_marker(
+                    repo, group_id=group_id, task_id=task_id, logical_key=lkey,
+                    existing_receipt_id=existing_rid, existing_digest=existing_dig,
+                    incoming_receipt_id=f"{rid}-{pdig[:8]}" if existing_files else rid,
+                    incoming_digest=pdig, reason="conflicting normal result payload",
+                )
+            raise ValueError("conflicting result sidecar already published for request")
+        if existing_files:
+            # All existing files for request_id are explicitly rejected; allocate independent revision path.
+            path = normal_result_revision_path(repo, group_id, task_id, request_id, pdig)
+            rid = path.stem
 
         # Cross-path check against active (non-rejected) unconsumed cont-* on same logicalKey (C6)
         rdir = receipts_dir(repo)
@@ -624,10 +685,11 @@ def publish_human_direct_event(repo, *, group_id, group_scope_id, task_id, reque
             group_scope_id, task_id, prior_req, prior_bound_run, prior_receipt, event["event"], event["head"]
         )
 
-        # Unconsumed initial/AC-2 slot cross-path conflict check against active (non-rejected) normal result-* (C6)
+        # Unconsumed initial/AC-2 slot cross-path conflict check against active (non-rejected) normal/revised result-* (C6)
         if prior_receipt == "":
-            npath = normal_result_path(repo, group_id, task_id, request_id)
-            if npath.is_file() and not npath.is_symlink() and not is_receipt_rejected(record, receipt_id=npath.stem):
+            for npath in list_normal_result_paths(repo, group_id, task_id, request_id):
+                if is_receipt_rejected(record, receipt_id=npath.stem):
+                    continue
                 ndata = read_private_json(npath)
                 if isinstance(ndata, dict) and not is_receipt_rejected(record, receipt_id=ndata.get("receiptId") or npath.stem):
                     ndig = ndata.get("payloadDigest") or canonical_payload_digest(ndata.get("event") or {})
@@ -787,11 +849,14 @@ def assert_no_receipt_conflict(repo, *, group_id, task_id, request_id, logical_k
         if not rdir.is_dir():
             return
         if prior_receipt == "":
-            npath = normal_result_path(repo, group_id, task_id, request_id)
-            if (npath.is_file() and not npath.is_symlink() and npath.stem != receipt_id
-                    and not (record is not None and is_receipt_rejected(record, receipt_id=npath.stem))):
+            for npath in list_normal_result_paths(repo, group_id, task_id, request_id):
+                if npath.stem == receipt_id or (record is not None and is_receipt_rejected(record, receipt_id=npath.stem)):
+                    continue
                 ndata = read_private_json(npath)
                 if isinstance(ndata, dict):
+                    nrid = ndata.get("receiptId") or npath.stem
+                    if nrid == receipt_id or (record is not None and is_receipt_rejected(record, receipt_id=nrid)):
+                        continue
                     ndig = ndata.get("payloadDigest") or canonical_payload_digest(ndata.get("event") or {})
                     nlkey = ndata.get("logicalKey")
                     if (nlkey == logical_key or nlkey is None) and ndig != payload_digest and not confirmed:

@@ -519,7 +519,15 @@ def wake(repo, *, group_id, task_id=None, request_id=None, kind="result", comman
                     "message": encode(item["frozenPayload"]), "carriedRefresh": True,
                     "refreshSeq": item["refreshSeq"], "outboxId": item["outboxId"], "epoch": epoch,
                 }
-        npath = continuation.normal_result_path(repo, group_id, task_id, request_id)
+        flow_rec = None
+        try:
+            from . import store as flow_store
+            with flow_store.transaction(repo, g["groupScopeId"], task_id, write=False) as frec:
+                flow_rec = dict(frec) if frec else None
+        except Exception:
+            flow_rec = None
+        active_p, _active_d = continuation.find_active_normal_result(repo, group_id, task_id, request_id, flow_rec)
+        npath = active_p if active_p is not None else continuation.normal_result_path(repo, group_id, task_id, request_id)
         rid = npath.stem
         resolved = None
         try:

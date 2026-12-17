@@ -663,6 +663,10 @@ class TestInvocationErrorAC8(unittest.TestCase):
         self.assertEqual(len({h_mac, h_ios, h_bare}), 3)
         self.assertEqual(invocation_error.detect_runner(exec_argv=xc_mac["exec_argv"]), "swift")
         self.assertEqual(invocation_error.detect_runner(exec_argv=xc_ios["exec_argv"]), "swift")
+        # Cycle 2 R5 C5: xcrun --sdk macosx xcodebuild test keeps xcodebuild runner on exec_argv!
+        xc_xb = test_gate.parse_final_gate_invocation("xcrun --sdk macosx xcodebuild test --bogus", None, self.repo)
+        self.assertEqual(invocation_error.detect_runner(exec_argv=xc_xb["exec_argv"]), "xcodebuild")
+        self.assertEqual(invocation_error.detect_runner(command="xcrun --find xcodebuild"), "wrapper")
         # Round 7 C11: baseline-archived xcrun --sdk macosx failure accepts exact --original-command & rejects wrong SDK!
         orig_xc = "xcrun --sdk macosx swift test --bad-opt"
         self.assertEqual(

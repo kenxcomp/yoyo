@@ -116,10 +116,12 @@ def _emit_worker_delivery_meta(root, *, group_id, task_id, res, wake_kind, args)
         "reportAttestation": continuation.format_report_attestation(group_id, rid, pdig),
     }
     if getattr(args, "deliver", False) or getattr(args, "no_send", False):
-        if res.get("alreadyConsumed") or rstate == "consumed":
+        if rstate == "consumed":
             meta["delivery"] = {"status": "already_acked", "reason": "already_consumed", "receiptId": rid}
         elif rstate != "actionable":
             meta["delivery"] = {"status": "skipped", "reason": f"receipt_{rstate}", "receiptId": rid}
+        elif res.get("alreadyConsumed"):
+            meta["delivery"] = {"status": "already_acked", "reason": "already_consumed", "receiptId": rid}
         else:
             from communication import transport
             meta["delivery"] = transport.deliver_worker_wake(
@@ -292,10 +294,9 @@ def worker(root, args, head, current):
                 pending_delivery = (res, "continuation")
                 out_val = res["event"]
             else:
-                np = continuation.normal_result_path(root, group_id, task, args.request)
-                require(np.is_file() and not np.is_symlink(), "archived result sidecar not found")
-                existing = continuation.read_private_json(np)
-                require(isinstance(existing, dict) and existing.get("taskId") == task and existing.get("groupId") == group_id,
+                np, existing = continuation.find_active_normal_result(root, group_id, task, args.request, r)
+                require(np is not None and isinstance(existing, dict), "archived result sidecar not found")
+                require(existing.get("taskId") == task and existing.get("groupId") == group_id,
                         "invalid archived result sidecar")
                 pdig = existing.get("payloadDigest") or continuation.canonical_payload_digest(existing.get("event") or {})
                 res = {
