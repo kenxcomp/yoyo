@@ -26,6 +26,7 @@ binmode STDOUT, ':encoding(UTF-8)';
 binmode STDERR, ':encoding(UTF-8)';
 use TriContribution ();
 use TriReviewBudget ();
+use TriVerification ();
 use TriTx qw(
   sha256_file sha256_bytes with_task_lock
   check_stale_readonly
@@ -268,6 +269,7 @@ sub _init_fresh_review {
   my $sbm  = (ref($knobs) eq 'HASH' && defined $knobs->{maxStepBacks}) ? int($knobs->{maxStepBacks}) : 1;
   return {
     rounds                        => [],
+    review_contract               => 2,
     automatic_round_limit         => TriReviewBudget::DEFAULT_LIMIT,
     classes                       => {},
     next_class_num                => 1,
@@ -1843,12 +1845,13 @@ sub cmd_prepare_review {
     # Re-check under the preparation lock. A stale next-review result or a
     # direct prepare-review call must not spend an unapproved round.
     my $budget = TriReviewBudget::assess($rev_cur);
-    if ($budget && (@{$budget->{stops}} || $rev_cur->{dirty_since_step_back})) {
+    if (($rev_cur->{review_contract} // 1) == 2 ||
+        ($budget && (@{$budget->{stops}} || $rev_cur->{dirty_since_step_back}))) {
       my $route = _compute_next_review($real_task, $plans_dir, $repo, $trel, $st,
         _effective_ignore_project_config($st, \%opt), $baseline_sha);
       die_err("review paused: $route->{purpose} — run next-review", 3)
         if $route->{profile} eq 'none';
-      if (@{$budget->{stops}} || $route->{purpose} eq 'step-back') {
+      if (($budget && @{$budget->{stops}}) || $route->{purpose} eq 'step-back') {
         die_err("approved round requires $route->{purpose} / $route->{mode}", 3)
           unless $opt{purpose} eq $route->{purpose} && $opt{mode} eq $route->{mode};
       }
@@ -1896,6 +1899,7 @@ sub cmd_prepare_review {
     my $round_input_sha = sha256_bytes(encode_compact(\%round_inputs));
 
     my $ledger_manifest = {
+      (exists $rev_cur->{review_contract} ? (review_contract => $rev_cur->{review_contract}) : ()),
       known_classes => $st->{review}{classes} || {},
       rule_files    => $rules->{rule_files}   || {},
       rules_index   => $rules->{rules_index}  || {},
@@ -3186,6 +3190,10 @@ sub _render_ledger_md {
     my $rec = $c->{recurring} ? " **[RECURRING]**" : "";
     push @lines, "### $cid [$c->{severity}]$rec — $c->{title}";
     push @lines, "- **Status**: `$c->{status}` | **Disposition**: `" . ($c->{disposition} // 'none') . "`";
+    if ($c->{resolution_stage}) {
+      push @lines, "- **Resolution stage**: `$c->{resolution_stage}`";
+      push @lines, "- **Reopened**: `$c->{reopen_kind}` — $c->{still_wrong}" if $c->{reopen_kind};
+    }
     push @lines, "- **Rounds Seen**: " . join(', ', @{$c->{rounds_seen} || []});
     push @lines, "- **Pattern**: $c->{pattern}";
     push @lines, "- **Violates REVIEW.md rule**: `$c->{violates_review_md_rule}`" if length($c->{violates_review_md_rule} // '');
@@ -3197,11 +3205,14 @@ sub _render_ledger_md {
     }
     push @lines, "";
   }
-  return join("\n", @lines) . "\n";
+  my $ledger = join("\n", @lines) . "\n";
+  $ledger .= TriVerification::ledger_section($rev->{classes}) if ($rev->{review_contract} // 1) == 2;
+  return $ledger;
 }
 
 sub _verify_review_slot_binding {
-  my ($real_task, $run, $valid_slots_ref, $merged_obj, $dismissed_path) = @_;
+  my ($real_task, $run, $valid_slots_ref, $merged_obj, $dismissed_path, $staged) = @_;
+  my @source_groups;
   my %rank = (BLOCKER => 3, SHOULD_FIX => 2, OPTIONAL => 1);
   my $is_blocking = sub { my ($s) = @_; return ($s eq 'BLOCKER' || $s eq 'SHOULD_FIX') ? 1 : 0; };
   my $run_dir_real = abs_path(_fs_join($real_task, 'research', 'plans', 'runs', $run->{run_id}));
@@ -3273,7 +3284,7 @@ sub _verify_review_slot_binding {
     if ($strip_merged_meta->($merged_obj) ne $strip_merged_meta->($so->{obj})) {
       die_err("single-reviewer merged JSON diverges from recorded canonical slot result ($so->{slot})", 3);
     }
-    return;
+    return [map { [$_] } @{$so->{obj}{findings}}];
   }
 
   # Map valid recorded slots by slot name and unique model tag BEFORE parsing dismissals so ambiguous tags fail closed.
@@ -3576,6 +3587,7 @@ sub _verify_review_slot_binding {
       die_err("slot $sn findings[$idx] is claimed by more than one merged finding (duplicate substitution forbidden)", 3)
         if $claimed_f{$ckey}++;
       my $orig = $s_findings->[$idx];
+      push @{$source_groups[$mi]}, $orig;
       my $ork  = $rank{$orig->{severity}} // 0;
       die_err("findings[$mi] severity ($mf->{severity}) downgrades slot $sn findings[$idx] ($orig->{severity})", 3)
         if $mrk < $ork;
@@ -3599,6 +3611,10 @@ sub _verify_review_slot_binding {
           unless $evidence_preserved->($orig->{evidence}, $mf->{evidence});
       }
       $claimed_blocking_f{$ckey} = 1 if $is_blocking->($mf->{severity});
+    }
+    if ($staged) {
+      my $error = TriVerification::council_error($mf, $source_groups[$mi]);
+      die_err("findings[$mi] $error", 3) if length $error;
     }
     if (@$mfrom >= 2) {
       die_err("findings[$mi] merges " . scalar(@$mfrom) . " slots and requires non-empty merge_rationale", 3)
@@ -3710,6 +3726,7 @@ sub _verify_review_slot_binding {
   if (@unaccounted) {
     die_err("council blocking finding traceability failed: " . join('; ', @unaccounted), 3);
   }
+  return \@source_groups;
 }
 
 sub cmd_finish_review_round {
@@ -3838,7 +3855,8 @@ sub cmd_finish_review_round {
       my $m = decode_strict($m_bytes);
 
       # Enforce strict slot-to-merged binding (single reviewer exact match; council 1-to-1 finding/step_back/dispute binding)!
-      _verify_review_slot_binding($real_task, $run, \@valid_slots, $m, $dism_snap);
+      my $staged = ($st->{review}{review_contract} // 1) == 2;
+      my $sources = _verify_review_slot_binding($real_task, $run, \@valid_slots, $m, $dism_snap, $staged);
 
     my $eff_verdict = $vkv->{EFFECTIVE_VERDICT}; # clean | dirty
     my $rev = $st->{review};
@@ -3847,7 +3865,9 @@ sub cmd_finish_review_round {
     my %current_severity;
     my %round_seen_class; # Guarantee 1 occurrence per council round!
 
-    for my $f (@{$m->{findings}}) {
+    my @induced;
+    for my $index (0 .. $#{$m->{findings}}) {
+      my $f = $m->{findings}[$index];
       my $cid;
       if (length($f->{reopens} // '')) {
         $cid = $f->{reopens};
@@ -3882,6 +3902,10 @@ sub cmd_finish_review_round {
       }
       $current_severity{$cid} = $f->{severity};
       my $c = $rev->{classes}{$cid};
+      if ($staged) {
+        TriVerification::record($c, $f, $sources->[$index]);
+        push @induced, $cid if $f->{reopen_kind} eq 'revision_induced';
+      }
       if (scalar(@{$c->{rounds_seen}}) >= 2 || length($c->{violates_review_md_rule} // '')) {
         $c->{recurring} = JSON::PP::true;
         push @recurring_ids, $cid;
@@ -3901,6 +3925,7 @@ sub cmd_finish_review_round {
     # Unresolved council disputes keep target class open / force dirty.
     for my $d (@{$m->{disputes} || []}) {
       if (($d->{resolution} // '') eq 'unresolved' && exists $rev->{classes}{$d->{class_id}}) {
+        $rev->{classes}{$d->{class_id}}{resolution_stage} = 'design' if $staged;
         $rev->{classes}{$d->{class_id}}{status} = 'open';
         $rev->{classes}{$d->{class_id}}{disposition} = 'unresolved-dispute';
       }
@@ -3948,6 +3973,7 @@ sub cmd_finish_review_round {
 
     my @blocking = _count_open_blocking($rev);
     push @{$rev->{rounds}}, {
+      ($staged ? (revision_induced => \@induced) : ()),
       (exists $rev->{automatic_round_limit} ? (
         design_bytes            => -s _fs_join($real_task, $run->{design_snapshot_rel}),
         blocking_ids            => \@blocking,
@@ -4054,10 +4080,23 @@ sub cmd_commit_phase4_revision {
             $note = $ih->{note}[1];
           }
           my $c = $rev->{classes}{$cid};
+          if (($rev->{review_contract} // 1) == 2) {
+            die_err("$cid: moved-to-implement requires a reviewed implementation contract", 3)
+              if $kind eq 'moved-to-implement' && ($c->{resolution_stage} // '') ne 'implementation';
+            if ($kind eq 'out-of-scope' && $c->{verification_checks}) {
+              die_err("$cid: record the scope decision before retiring verification checks", 3)
+                unless $note =~ /\S/;
+              delete $c->{verification_checks};
+            } elsif (($c->{resolution_stage} // '') eq 'implementation') {
+              die_err("$cid: implementation checks are already recorded", 3)
+                unless $kind eq 'moved-to-implement' && $c->{verification_checks};
+              next;
+            }
+          }
           $c->{disposition}      = $kind;
           $c->{disposition_note} = $note;
           $c->{status}           = 'disposed';
-          if ($c->{recurring}) {
+          if ($c->{recurring} && (($rev->{review_contract} // 1) != 2 || $c->{resolution_stage} eq 'design')) {
             die_err("recurring class $cid MUST provide codified.{invariant_id, guard_test} (non-blank strings)")
               unless exists $ih->{codified} && $ih->{codified}[0] eq 'obj';
             my $coh = $ih->{codified}[1];
@@ -4337,13 +4376,25 @@ sub _validate_implement_codification {
   }
 
   my @missing;
+  my $staged = ($st->{review}{review_contract} // 1) == 2;
+  if ($staged) {
+    my $ledger;
+    if (@{$st->{review}{rounds}}) {
+      my $path = "$real_task/research/plans/review-ledger.md";
+      return (0, 'missing review ledger') unless -f $path && !-l $path;
+      $ledger = decode('UTF-8', read_raw_file($path), FB_CROAK | LEAVE_SRC);
+    }
+    push @missing, TriVerification::check_plan($st->{review}{classes}, $typed_classes, $imp_txt, $ledger);
+  }
   for my $cid (sort keys %{$st->{review}{classes} || {}}) {
     my $c = $st->{review}{classes}{$cid};
-    if (($c->{disposition} // '') eq 'moved-to-implement') {
+    if (!$staged && ($c->{disposition} // '') eq 'moved-to-implement') {
       push @missing, "moved-to-implement class $cid not referenced in implement.md"
         unless index($imp_txt, $cid) >= 0;
     }
-    if ($c->{recurring}) {
+    # Runtime-only recurrences are codified by their exact checks. Preserve
+    # previous design guards if the same class later moves to runtime proof.
+    if ($c->{recurring} && (!$staged || $c->{codified} || $c->{resolution_stage} eq 'design')) {
       my $tc = ($typed_classes && exists $typed_classes->{$cid} && $typed_classes->{$cid}[0] eq 'obj')
         ? $typed_classes->{$cid}[1] : undef;
       my $tco = ($tc && exists $tc->{codified} && $tc->{codified}[0] eq 'obj')

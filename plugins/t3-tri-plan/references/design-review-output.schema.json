@@ -28,7 +28,7 @@
     "verdict": {
       "type": "string",
       "enum": ["clean", "findings"],
-      "description": "clean ONLY when complete and zero BLOCKER/SHOULD_FIX findings and zero unresolved disputes exist. OPTIONAL-only still uses findings (treated as clean by orchestrator)."
+      "description": "Use findings for any finding or unresolved dispute. Only a completed review with neither may report clean. The coordinator computes design convergence separately."
     },
     "findings": {
       "type": "array",
@@ -37,7 +37,9 @@
         "additionalProperties": false,
         "required": [
           "severity",
+          "resolution_stage",
           "reopens",
+          "reopen_kind",
           "title",
           "location",
           "pattern",
@@ -48,8 +50,41 @@
           "evidence",
           "violates_review_md_rule"
         ],
+        "allOf": [
+          {
+            "if": { "properties": { "severity": { "const": "OPTIONAL" } } },
+            "then": { "properties": { "resolution_stage": { "const": "advisory" } } },
+            "else": { "properties": { "resolution_stage": { "enum": ["design", "implementation"] } } }
+          },
+          {
+            "if": { "properties": { "resolution_stage": { "const": "implementation" } } },
+            "then": { "required": ["verification"] },
+            "else": { "not": { "required": ["verification"] } }
+          },
+          {
+            "if": { "properties": { "reopens": { "const": "" } } },
+            "then": { "properties": { "reopen_kind": { "const": "" } } },
+            "else": { "properties": { "reopen_kind": { "minLength": 1 } } }
+          }
+        ],
         "properties": {
           "severity": { "type": "string", "enum": ["BLOCKER", "SHOULD_FIX", "OPTIONAL"] },
+          "resolution_stage": { "type": "string", "enum": ["design", "implementation", "advisory"] },
+          "verification": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["invariant", "entrypoint", "scenario", "expected"],
+            "properties": {
+              "invariant": { "type": "string", "pattern": "\\S" },
+              "entrypoint": { "type": "string", "pattern": "\\S" },
+              "scenario": { "type": "string", "pattern": "\\S" },
+              "expected": { "type": "string", "pattern": "\\S" }
+            }
+          },
+          "reopen_kind": {
+            "type": "string",
+            "enum": ["", "unresolved", "regression", "revision_induced", "new_evidence"]
+          },
           "reopens": {
             "type": "string",
             "description": "Existing frozen ledger class id (e.g. D3) if incomplete or regressed; empty string for a new class."

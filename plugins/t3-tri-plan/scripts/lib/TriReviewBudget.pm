@@ -23,6 +23,8 @@ sub assess {
   my @repeated = grep { $prior{$_} } @blocking;
   my @warnings;
   my @stops;
+  my %induced = map { $_ => 1 } @{$prev->{revision_induced} || []};
+  push @warnings, 'revision-induced' if grep { $induced{$_} } @{$last->{revision_induced} || []};
   push @stops, 'round-budget' if $n >= $limit;
 
   # Compare committed snapshots, never the mutable class table. A smaller

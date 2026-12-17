@@ -619,7 +619,8 @@ cat > "$TMP/rev-bad-rule.json" <<EOF
   "reviewed_design_sha256": "$D1_SHA",
   "verdict": "findings",
   "findings": [{
-    "severity": "BLOCKER", "reopens": "", "title": "Raw SQL", "location": "design.md:1",
+    "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+    "title": "Raw SQL", "location": "design.md:1",
     "pattern": "unsanitized query", "still_wrong": "", "instances": ["design.md:1 -> src/app.py:1"],
     "fix": "use bound params", "prevent": "lint", "evidence": "src/app.py:1",
     "violates_review_md_rule": "REVIEW.md#nonexistent-anchor"
@@ -653,7 +654,8 @@ cat > "$TMP/rev-contra.json" <<EOF
 {
   "summary": "Contradiction", "mode": "full", "reviewed_design_sha256": "$D1_SHA", "verdict": "findings",
   "findings": [{
-    "severity": "BLOCKER", "reopens": "D1", "title": "Raw SQL", "location": "design.md:1",
+    "severity": "BLOCKER", "resolution_stage": "design", "reopens": "D1", "reopen_kind": "unresolved",
+    "title": "Raw SQL", "location": "design.md:1",
     "pattern": "x", "still_wrong": "still broken", "instances": ["design.md:1"],
     "fix": "fix", "prevent": "test", "evidence": "src/app.py:1", "violates_review_md_rule": ""
   }],
@@ -722,7 +724,8 @@ cat > "$TMP/tpl-dirty-inc.json" <<'EOF'
 {
   "summary": "Dirty incremental", "mode": "incremental", "reviewed_design_sha256": "__DESIGN_SHA__", "verdict": "findings",
   "findings": [{
-    "severity": "SHOULD_FIX", "reopens": "", "title": "Edge case", "location": "design.md:3",
+    "severity": "SHOULD_FIX", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+    "title": "Edge case", "location": "design.md:3",
     "pattern": "missing check", "still_wrong": "", "instances": ["design.md:3"],
     "fix": "add check", "prevent": "test", "evidence": "src/app.py:1", "violates_review_md_rule": ""
   }],
@@ -1367,7 +1370,8 @@ cat > "$TMP/rev-zh.json" <<EOF
 {
   "summary": "中文规则锚点命中", "mode": "full", "reviewed_design_sha256": "$PR_DSHA", "verdict": "findings",
   "findings": [{
-    "severity": "BLOCKER", "reopens": "", "title": "违反中文规则", "location": "design.md:1",
+    "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+    "title": "违反中文规则", "location": "design.md:1",
     "pattern": "裸写 SQL", "still_wrong": "", "instances": ["design.md:1"],
     "fix": "使用参数化查询", "prevent": "单测保护", "evidence": "src/app.py:1",
     "violates_review_md_rule": "REVIEW.md#禁止裸写sql"
@@ -1727,7 +1731,8 @@ cat > "$TMP/rev-j1-blocker.json" <<EOF
 {
   "summary": "命中中文路径规则", "mode": "full", "reviewed_design_sha256": "$PRJ1_DSHA", "verdict": "findings",
   "findings": [{
-    "severity": "BLOCKER", "reopens": "", "title": "中文规则冲突", "location": "design.md:1",
+    "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+    "title": "中文规则冲突", "location": "design.md:1",
     "pattern": "裸写 SQL", "still_wrong": "", "instances": ["design.md:1"],
     "fix": "使用参数化", "prevent": "并发锁测试", "evidence": "src/app.py:1",
     "violates_review_md_rule": "中文/REVIEW.md#禁止裸写sql"
@@ -1814,7 +1819,8 @@ cat > "$TMP/rev-jc-blk.json" <<EOF
 {
   "summary": "Blocker", "mode": "full", "reviewed_design_sha256": "$PRJC_DSHA", "verdict": "findings",
   "findings": [{
-    "severity": "BLOCKER", "reopens": "", "title": "Council blocker", "location": "design.md:1",
+    "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+    "title": "Council blocker", "location": "design.md:1",
     "pattern": "p", "still_wrong": "", "instances": ["design.md:1"],
     "fix": "f", "prevent": "t", "evidence": "src/app.py:1", "violates_review_md_rule": ""
   }],
@@ -2087,12 +2093,14 @@ cat > "$TMP/rev-k1-two-blk.json" <<EOF
   "summary": "Two independent blockers", "mode": "full", "reviewed_design_sha256": "$PRK1_DSHA", "verdict": "findings",
   "findings": [
     {
-      "severity": "BLOCKER", "reopens": "", "title": "Blocker One", "location": "design.md:1",
+      "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+      "title": "Blocker One", "location": "design.md:1",
       "pattern": "p1", "still_wrong": "", "instances": ["design.md:1"],
       "fix": "f1", "prevent": "t1", "evidence": "src/app.py:1", "violates_review_md_rule": "REVIEW.md#no-raw-sql"
     },
     {
-      "severity": "BLOCKER", "reopens": "", "title": "Blocker Two", "location": "design.md:2",
+      "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+      "title": "Blocker Two", "location": "design.md:2",
       "pattern": "p2", "still_wrong": "", "instances": ["design.md:2"],
       "fix": "f2", "prevent": "t2", "evidence": "src/app.py:1", "violates_review_md_rule": ""
     }
@@ -2111,7 +2119,8 @@ cat > "$TMP/rev-k1-collapsed.json" <<EOF
   "summary": "Dropped Blocker Two", "mode": "full", "reviewed_design_sha256": "$PRK1_DSHA", "verdict": "findings",
   "findings": [
     {
-      "severity": "BLOCKER", "reopens": "", "title": "Blocker One", "location": "design.md:1",
+      "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+      "title": "Blocker One", "location": "design.md:1",
       "pattern": "p1", "still_wrong": "", "instances": ["design.md:1"],
       "fix": "f1", "prevent": "t1", "evidence": "src/app.py:1", "violates_review_md_rule": "REVIEW.md#no-raw-sql",
       "sources": ["slot1", "codex/gpt-6.2-sol"]
@@ -2125,13 +2134,15 @@ cat > "$TMP/rev-k1-both.json" <<EOF
   "summary": "Both blockers preserved", "mode": "full", "reviewed_design_sha256": "$PRK1_DSHA", "verdict": "findings",
   "findings": [
     {
-      "severity": "BLOCKER", "reopens": "", "title": "Blocker One", "location": "design.md:1",
+      "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+      "title": "Blocker One", "location": "design.md:1",
       "pattern": "p1", "still_wrong": "", "instances": ["design.md:1"],
       "fix": "f1", "prevent": "t1", "evidence": "src/app.py:1", "violates_review_md_rule": "REVIEW.md#no-raw-sql",
       "sources": ["slot1"], "merged_from": [{ "slot": "slot1", "index": 0 }]
     },
     {
-      "severity": "BLOCKER", "reopens": "", "title": "Blocker Two", "location": "design.md:2",
+      "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+      "title": "Blocker Two", "location": "design.md:2",
       "pattern": "p2", "still_wrong": "", "instances": ["design.md:2"],
       "fix": "f2", "prevent": "t2", "evidence": "src/app.py:1", "violates_review_md_rule": "",
       "sources": ["slot1"], "merged_from": [{ "slot": "slot1", "index": 1 }]
@@ -2155,13 +2166,15 @@ cat > "$TMP/rev-k1-dup.json" <<EOF
   "summary": "Duplicated Blocker One twice", "mode": "full", "reviewed_design_sha256": "$PRK1_DSHA", "verdict": "findings",
   "findings": [
     {
-      "severity": "BLOCKER", "reopens": "", "title": "Blocker One", "location": "design.md:1",
+      "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+      "title": "Blocker One", "location": "design.md:1",
       "pattern": "p1", "still_wrong": "", "instances": ["design.md:1"],
       "fix": "f1", "prevent": "t1", "evidence": "src/app.py:1", "violates_review_md_rule": "REVIEW.md#no-raw-sql",
       "sources": ["slot1"]
     },
     {
-      "severity": "BLOCKER", "reopens": "", "title": "Blocker One", "location": "design.md:1",
+      "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+      "title": "Blocker One", "location": "design.md:1",
       "pattern": "p1", "still_wrong": "", "instances": ["design.md:1"],
       "fix": "f1", "prevent": "t1", "evidence": "src/app.py:1", "violates_review_md_rule": "REVIEW.md#no-raw-sql",
       "sources": ["slot1"]
@@ -2175,13 +2188,15 @@ cat > "$TMP/rev-k1-dup-tweak.json" <<EOF
   "summary": "Tweaked duplicate of Blocker One", "mode": "full", "reviewed_design_sha256": "$PRK1_DSHA", "verdict": "findings",
   "findings": [
     {
-      "severity": "BLOCKER", "reopens": "", "title": "Blocker One", "location": "design.md:1",
+      "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+      "title": "Blocker One", "location": "design.md:1",
       "pattern": "p1", "still_wrong": "", "instances": ["design.md:1"],
       "fix": "f1", "prevent": "t1", "evidence": "src/app.py:1", "violates_review_md_rule": "REVIEW.md#no-raw-sql",
       "sources": ["slot1"]
     },
     {
-      "severity": "BLOCKER", "reopens": "", "title": "Blocker One copy", "location": "design.md:1",
+      "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+      "title": "Blocker One copy", "location": "design.md:1",
       "pattern": "p1 copy", "still_wrong": "", "instances": ["design.md:1"],
       "fix": "f1 copy", "prevent": "t1", "evidence": "src/app.py:1", "violates_review_md_rule": "REVIEW.md#no-raw-sql",
       "sources": ["slot1"]
@@ -2194,6 +2209,20 @@ out=$(bash "$STATE" finish-review-round --task "$TASK_K" --repo "$REPO_K" --merg
 assert_rc "t3-tri-plan council rejects substituting 2 exact copies of Blocker One for [Blocker One, Blocker Two] (exit 3)" "$rc" 3
 out=$(bash "$STATE" finish-review-round --task "$TASK_K" --repo "$REPO_K" --merged-input "$TMP/rev-k1-dup-tweak.json" 2>&1); rc=$?
 assert_rc "t3-tri-plan council rejects substituting tweaked copy of Blocker One for [Blocker One, Blocker Two] (exit 3)" "$rc" 3
+# A complete verification plan still cannot defer a reviewer's design blocker.
+perl -MJSON::PP -0777 -e '
+  my $merged = decode_json(<>);
+  my $f = $merged->{findings}[1];
+  $f->{resolution_stage} = "implementation";
+  $f->{verification} = {
+    invariant => "Only the owner writes", entrypoint => "src/app.py",
+    scenario => "Submit as another user", expected => "Denied before write"
+  };
+  print encode_json($merged);
+' "$TMP/rev-k1-both.json" > "$TMP/rev-k1-deferred.json"
+out=$(bash "$STATE" finish-review-round --task "$TASK_K" --repo "$REPO_K" --merged-input "$TMP/rev-k1-deferred.json" 2>&1); rc=$?
+assert_rc "council cannot silently defer a design blocker" "$rc" 3
+assert_contains "council identifies stage downgrade" "$out" "resolution_stage"
 out=$(bash "$STATE" finish-review-round --task "$TASK_K" --repo "$REPO_K" --merged-input "$TMP/rev-k1-both.json" 2>&1); rc=$?
 assert_rc "t3-tri-plan council accepts preserving both BLOCKERs 1-to-1" "$rc" 0
 
@@ -2236,7 +2265,8 @@ cat > "$TMP/rev-k2-reopen.json" <<EOF
 {
   "summary": "Reopen D1", "mode": "full", "reviewed_design_sha256": "$PRK2_DSHA", "verdict": "findings",
   "findings": [{
-    "severity": "BLOCKER", "reopens": "D1", "title": "D1 still broken", "location": "design.md:1",
+    "severity": "BLOCKER", "resolution_stage": "design", "reopens": "D1", "reopen_kind": "unresolved",
+    "title": "D1 still broken", "location": "design.md:1",
     "pattern": "p1", "still_wrong": "still raw", "instances": ["design.md:1"],
     "fix": "f1", "prevent": "t1", "evidence": "src/app.py:1", "violates_review_md_rule": ""
   }],
@@ -2279,7 +2309,8 @@ cat > "$TMP/rev-k2-reopen-downgrade.json" <<EOF
 {
   "summary": "Downgraded reopen", "mode": "full", "reviewed_design_sha256": "$PRK2_DSHA", "verdict": "findings",
   "findings": [{
-    "severity": "OPTIONAL", "reopens": "D1", "title": "D1 downgraded", "location": "design.md:1",
+    "severity": "OPTIONAL", "resolution_stage": "advisory", "reopens": "D1", "reopen_kind": "unresolved",
+    "title": "D1 downgraded", "location": "design.md:1",
     "pattern": "p1", "still_wrong": "minor", "instances": ["design.md:1"],
     "fix": "f1", "prevent": "t1", "evidence": "src/app.py:1", "violates_review_md_rule": "",
     "sources": ["slot1"], "merged_from": [{ "slot": "slot1", "index": 0 }]
@@ -2312,6 +2343,20 @@ cat > "$TMP/disp-k2-contradict.json" <<'EOF'
 EOF
 out=$(bash "$STATE" finish-review-round --task "$TASK_K" --repo "$REPO_K" --merged-input "$TMP/rev-k2-reopen-downgrade.json" --dismissed-findings "$TMP/disp-k2-contradict.json" 2>&1); rc=$?
 assert_rc "disputes[] resolution=reopen + contradictory --dismissed-findings rejected (exit 3, never clean)" "$rc" 3
+
+# Keep the exact slot finding and genuine dispute, changing only the reopen cause.
+perl -MJSON::PP -0777 -e '
+  my ($merged, $source) = map { decode_json($_) } <>;
+  my $f = $source->{findings}[0];
+  $f->{reopen_kind} = "regression";
+  $f->{sources} = ["slot1"];
+  $f->{merged_from} = [{ slot => "slot1", index => 0 }];
+  $merged->{findings} = [$f];
+  print encode_json($merged);
+' "$TMP/rev-k2-reopen-downgrade.json" "$TMP/rev-k2-reopen.json" > "$TMP/rev-k2-relabel.json"
+out=$(bash "$STATE" finish-review-round --task "$TASK_K" --repo "$REPO_K" --merged-input "$TMP/rev-k2-relabel.json" 2>&1); rc=$?
+assert_rc "council cannot relabel an unresolved finding as a regression" "$rc" 3
+assert_contains "council identifies changed reopen cause" "$out" "reopen_kind"
 
 # (iii) Valid slots with genuine reopen-vs-verified disagreement resolved 'verified' -> PASSES!
 cat > "$TMP/rev-k2-valid-dispute.json" <<EOF
@@ -2398,6 +2443,11 @@ assert_rc "t3-tri-plan council rejects substituting 2 copies of Prop 1 (superset
 out=$(bash "$STATE" finish-review-round --task "$TASK_K" --repo "$REPO_K" --merged-input "$TMP/rev-ksb-both.json" 2>&1); rc=$?
 assert_rc "t3-tri-plan council accepts preserving both step_back[] proposals 1-to-1" "$rc" 0
 
+out=$(bash "$STATE" prepare-review --task "$TASK_K" --repo "$REPO_K" --purpose full --mode full --slots-json "$TMP/two-rev.json" --owner "owner-k1" 2>&1); rc=$?
+assert_rc "direct preparation respects pending structural assessment even with zero dirty rounds" "$rc" 3
+assert_contains "structural assessment must precede dispatch" "$out" "disposition-required"
+bash "$STATE" commit-phase4-revision --task "$TASK_K" --repo "$REPO_K" --step-back-assessment-done >/dev/null
+
 # K4d. Round 5 High #3 + Round 6 High #2: different root causes on SAME line (even with IDENTICAL title!) CANNOT collapse into 1 merged finding!
 pr_kh3=$(bash "$STATE" prepare-review --task "$TASK_K" --repo "$REPO_K" --purpose full --mode full --slots-json "$TMP/two-rev.json" --owner "owner-k1")
 PRKH3_RUN=$(printf '%s\n' "$pr_kh3" | sed -n 's/^RUN_ID=//p')
@@ -2406,7 +2456,8 @@ cat > "$TMP/rev-kh3-s1.json" <<EOF
 {
   "summary": "Auth check missing", "mode": "full", "reviewed_design_sha256": "$PRKH3_DSHA", "verdict": "findings",
   "findings": [{
-    "severity": "BLOCKER", "reopens": "", "title": "Input handling bug", "location": "design.md:1",
+    "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+    "title": "Input handling bug", "location": "design.md:1",
     "pattern": "handler accepts unauthenticated request without authz guard", "still_wrong": "", "instances": ["design.md:1"],
     "fix": "verify session token before handler", "prevent": "add authz test", "evidence": "src/app.py:1", "violates_review_md_rule": ""
   }],
@@ -2417,7 +2468,8 @@ cat > "$TMP/rev-kh3-s2.json" <<EOF
 {
   "summary": "Stream not closed", "mode": "full", "reviewed_design_sha256": "$PRKH3_DSHA", "verdict": "findings",
   "findings": [{
-    "severity": "BLOCKER", "reopens": "", "title": "Input handling bug", "location": "design.md:1",
+    "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+    "title": "Input handling bug", "location": "design.md:1",
     "pattern": "file stream leaks descriptor on error return path", "still_wrong": "", "instances": ["design.md:1"],
     "fix": "close stream handle in finally block", "prevent": "add leak test", "evidence": "src/app.py:1", "violates_review_md_rule": ""
   }],
@@ -2428,7 +2480,8 @@ cat > "$TMP/rev-kh3-bad-merge.json" <<EOF
 {
   "summary": "Collapsed distinct root causes despite same title", "mode": "full", "reviewed_design_sha256": "$PRKH3_DSHA", "verdict": "findings",
   "findings": [{
-    "severity": "BLOCKER", "reopens": "", "title": "Input handling bug", "location": "design.md:1",
+    "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+    "title": "Input handling bug", "location": "design.md:1",
     "pattern": "handler accepts unauthenticated request without authz guard", "still_wrong": "", "instances": ["design.md:1"],
     "fix": "verify session token before handler", "prevent": "add authz test", "evidence": "src/app.py:1", "violates_review_md_rule": "",
     "sources": ["slot1", "slot2"],
@@ -2443,13 +2496,15 @@ cat > "$TMP/rev-kh3-good-sep.json" <<EOF
   "summary": "Preserved both distinct same-line root causes", "mode": "full", "reviewed_design_sha256": "$PRKH3_DSHA", "verdict": "findings",
   "findings": [
     {
-      "severity": "BLOCKER", "reopens": "", "title": "Input handling bug", "location": "design.md:1",
+      "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+      "title": "Input handling bug", "location": "design.md:1",
       "pattern": "handler accepts unauthenticated request without authz guard", "still_wrong": "", "instances": ["design.md:1"],
       "fix": "verify session token before handler", "prevent": "add authz test", "evidence": "src/app.py:1", "violates_review_md_rule": "",
       "sources": ["slot1"], "merged_from": [{ "slot": "slot1", "index": 0 }]
     },
     {
-      "severity": "BLOCKER", "reopens": "", "title": "Input handling bug", "location": "design.md:1",
+      "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+      "title": "Input handling bug", "location": "design.md:1",
       "pattern": "file stream leaks descriptor on error return path", "still_wrong": "", "instances": ["design.md:1"],
       "fix": "close stream handle in finally block", "prevent": "add leak test", "evidence": "src/app.py:1", "violates_review_md_rule": "",
       "sources": ["slot2"], "merged_from": [{ "slot": "slot2", "index": 0 }]
@@ -2479,7 +2534,7 @@ cat > "$TMP/disp-k-sb.json" <<'EOF'
   { "id": "D4", "disposition": "adopted", "note": "fixed stream close" }
 ]
 EOF
-bash "$STATE" commit-phase4-revision --task "$TASK_K" --repo "$REPO_K" --step-back-assessment-done --dispositions-json "$TMP/disp-k-sb.json" >/dev/null
+bash "$STATE" commit-phase4-revision --task "$TASK_K" --repo "$REPO_K" --dispositions-json "$TMP/disp-k-sb.json" >/dev/null
 for _c in 1 2; do
   kc_purpose=full
   if [ "$_c" = 2 ]; then
@@ -2625,7 +2680,8 @@ cat > "$TMP/rev-amb-s1.json" <<EOF
 {
   "summary": "Auth check missing", "mode": "full", "reviewed_design_sha256": "$PRAMB_DSHA", "verdict": "findings",
   "findings": [{
-    "severity": "BLOCKER", "reopens": "", "title": "Input handling bug", "location": "design.md:1",
+    "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+    "title": "Input handling bug", "location": "design.md:1",
     "pattern": "handler accepts unauthenticated request without authz guard", "still_wrong": "", "instances": ["design.md:1"],
     "fix": "verify session token before handler", "prevent": "add authz test", "evidence": "src/app.py:1", "violates_review_md_rule": ""
   }],
@@ -2636,7 +2692,8 @@ cat > "$TMP/rev-amb-s2.json" <<EOF
 {
   "summary": "Stream not closed", "mode": "full", "reviewed_design_sha256": "$PRAMB_DSHA", "verdict": "findings",
   "findings": [{
-    "severity": "BLOCKER", "reopens": "", "title": "Input handling bug", "location": "design.md:1",
+    "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+    "title": "Input handling bug", "location": "design.md:1",
     "pattern": "file stream leaks descriptor on error return path", "still_wrong": "", "instances": ["design.md:1"],
     "fix": "close stream handle in finally block", "prevent": "add leak test", "evidence": "src/app.py:1", "violates_review_md_rule": ""
   }],
@@ -2647,7 +2704,8 @@ cat > "$TMP/rev-amb-m.json" <<EOF
 {
   "summary": "Claimed only slot1[0]", "mode": "full", "reviewed_design_sha256": "$PRAMB_DSHA", "verdict": "findings",
   "findings": [{
-    "severity": "BLOCKER", "reopens": "", "title": "Input handling bug", "location": "design.md:1",
+    "severity": "BLOCKER", "resolution_stage": "design", "reopens": "", "reopen_kind": "",
+    "title": "Input handling bug", "location": "design.md:1",
     "pattern": "handler accepts unauthenticated request without authz guard", "still_wrong": "", "instances": ["design.md:1"],
     "fix": "verify session token before handler", "prevent": "add authz test", "evidence": "src/app.py:1", "violates_review_md_rule": "",
     "sources": ["slot1"], "merged_from": [{ "slot": "slot1", "index": 0 }]

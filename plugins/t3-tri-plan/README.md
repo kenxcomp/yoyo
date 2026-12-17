@@ -26,6 +26,14 @@ Design review should distinguish risks that must be resolved before coding from 
    - Independent Phase 5 non-seed JSONL & codification validation (closing `task.py validate`'s missing/seed-only gap).
    - Process-lifetime `.activation.lock`, dual-source fail-closed `after_start` hook probing, zero-exit hook warning detection, and shared `verify_activation_postconditions` across normal completion, crash recovery, and manual resolution.
 
+## Design decisions and implementation checks
+
+For new reviews, give each finding a severity and a `resolution_stage`. A `design` finding blocks design convergence until its contract is resolved. An `implementation` finding keeps its severity and creates a mandatory test scenario for an agreed contract. An `advisory` finding is optional. Reopen reasons distinguish an unresolved issue, a regression, a failure introduced by a revision and new evidence.
+
+The coordinator copies the ledger's generated implementation checks into `implement.md`. Phase 5 checks the exact class ID, severity, invariant, entrypoint, scenario and expected result. Passing this gate confirms that the plan carries the checks forward. Running the tests and collecting evidence remain implementation responsibilities.
+
+Existing review histories and open batches without `review_contract: 2` retain their previous gates. Resume through `/t3-tri-plan` and leave historical state intact.
+
 ## Required Host Tools (T3 Code)
 
 `t3-tri-plan` requires T3 Code's orchestration MCP tools:

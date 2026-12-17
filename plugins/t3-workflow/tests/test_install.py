@@ -104,6 +104,7 @@ class Installation(unittest.TestCase):
             ("t3-cr-loop", "scripts/t3-cr-observe.py"),
             ("t3-tri-plan", "scripts/lib/TriContribution.pm"),
             ("t3-tri-plan", "scripts/lib/TriReviewBudget.pm"),
+            ("t3-tri-plan", "scripts/lib/TriVerification.pm"),
             ("t3-workflow", "scripts/t3-contribution.py"),
         ):
             with self.subTest(plugin=name, file=file):
