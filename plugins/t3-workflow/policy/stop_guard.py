@@ -361,10 +361,107 @@ def _read_private_transcript_text(transcript_path):
     try:
         fd = os.open(p, flags)
         with os.fdopen(fd, "rb") as fh:
-            data = fh.read(MAX_TRANSCRIPT_BYTES)
+            st = os.fstat(fh.fileno())
+            if st.st_size <= MAX_TRANSCRIPT_BYTES:
+                data = fh.read(MAX_TRANSCRIPT_BYTES)
+            else:
+                half = MAX_TRANSCRIPT_BYTES // 2
+                head = fh.read(half)
+                fh.seek(max(half, st.st_size - half))
+                tail = fh.read(half)
+                data = head + b"\n" + tail
         return data.decode("utf-8", errors="replace")
     except OSError:
         return ""
+
+
+_LEAD_TOKEN_RE = re.compile(
+    r"T3_FLOW_BIND_TOKEN=(\[t3-bind:lead:[A-Za-z0-9._-]+:[A-Za-z0-9._:+/-]+:[0-9a-f]{32}\])"
+)
+
+
+def _extract_strings_from_obj(obj, *, skip_keys=()):
+    out = []
+    if isinstance(obj, str):
+        if obj:
+            out.append(obj)
+    elif isinstance(obj, list):
+        for item in obj:
+            out.extend(_extract_strings_from_obj(item, skip_keys=skip_keys))
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in skip_keys:
+                continue
+            out.extend(_extract_strings_from_obj(v, skip_keys=skip_keys))
+    return out
+
+
+def _collect_transcript_bind_claims(t_text):
+    """Extract role-scoped transcript claims without letting outbound tool stdout misbind Lead/Dispatcher (C2)."""
+    if not isinstance(t_text, str) or "[t3-bind:" not in t_text:
+        return [], []
+    lead_claims = []
+    for m in _LEAD_TOKEN_RE.finditer(t_text):
+        lead_claims.extend(parse_bind_headers(m.group(1)))
+
+    # Parse JSONL transcripts by entry role so outbound tool stdout/hostCall JSON never impersonates inbound prompts.
+    inbound_claims = []
+    parsed_jsonl_rows = 0
+    for line in t_text.splitlines():
+        s = line.strip()
+        if not (s.startswith("{") and s.endswith("}")):
+            continue
+        try:
+            row = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        parsed_jsonl_rows += 1
+        row_type = str(row.get("type") or row.get("role") or "").lower()
+        msg = row.get("message") if isinstance(row.get("message"), dict) else None
+        msg_role = str((msg or {}).get("role") or "").lower()
+        # Skip tool_result / assistant / tool_output rows for non-lead claims!
+        is_user_prompt = False
+        prompt_texts = []
+        if row_type in ("user", "user_prompt", "human", "input") or msg_role == "user":
+            content = (msg or {}).get("content", row.get("content"))
+            # Claude JSONL wraps tool_result blocks inside role=='user' messages; exclude tool_result blocks!
+            if isinstance(content, list):
+                for blk in content:
+                    if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                        continue
+                    if isinstance(blk, dict) and blk.get("type") in ("text", "input_text"):
+                        txt = blk.get("text")
+                        if isinstance(txt, str) and txt:
+                            is_user_prompt = True
+                            prompt_texts.append(txt)
+                    elif isinstance(blk, str) and blk:
+                        is_user_prompt = True
+                        prompt_texts.append(blk)
+            elif isinstance(content, str) and content:
+                is_user_prompt = True
+                prompt_texts.append(content)
+        for pk in ("prompt", "user_prompt", "lastUserInput"):
+            pv = row.get(pk)
+            if isinstance(pv, str) and pv:
+                is_user_prompt = True
+                prompt_texts.append(pv)
+        if is_user_prompt:
+            for pt in prompt_texts:
+                for cl in parse_bind_headers(pt):
+                    if cl.get("role") in ("worker", "cleanup", "dispatcher"):
+                        inbound_claims.append(cl)
+    if parsed_jsonl_rows == 0:
+        # Plain-text transcript fallback: ignore lines that look like JSON tool output / hostCall envelopes.
+        for line in t_text.splitlines():
+            ls = line.strip()
+            if '"hostCall"' in ls or '"serializedMessage"' in ls or "T3_FLOW_DELIVERY_JSON=" in ls:
+                continue
+            for cl in parse_bind_headers(ls):
+                if cl.get("role") in ("worker", "cleanup", "dispatcher"):
+                    inbound_claims.append(cl)
+    return lead_claims, inbound_claims
 
 
 def _extract_session_id(harness, payload):
@@ -444,7 +541,7 @@ def handle_prompt_bind(repo, *, harness, payload):
 
 
 def handle_lead_bind(repo, *, harness, payload):
-    """Handle Lead PostToolUse observing T3_FLOW_BIND_TOKEN from group bootstrap/takeover."""
+    """Handle Lead PostToolUse observing T3_FLOW_BIND_TOKEN from group bootstrap/takeover (incl. Antigravity transcript fallback)."""
     session_id = _extract_session_id(harness, payload)
     if not session_id:
         return {}
@@ -460,6 +557,16 @@ def handle_lead_bind(repo, *, harness, payload):
         for claim in reversed(parse_bind_headers(chunk)):
             if claim.get("role") != "lead":
                 continue
+            verified = verify_bind_claim(repo, claim, cwd=cwd)
+            if verified is not None:
+                _persist_session_binding(repo, harness, session_id, verified)
+                return {}
+    # Antigravity PostToolUse omits inline tool output; fall back to bounded transcript head+tail for T3_FLOW_BIND_TOKEN (C2).
+    tp = payload.get("transcript_path") or payload.get("transcriptPath")
+    t_text = _read_private_transcript_text(tp)
+    if t_text:
+        lead_claims, _ = _collect_transcript_bind_claims(t_text)
+        for claim in reversed(lead_claims):
             verified = verify_bind_claim(repo, claim, cwd=cwd)
             if verified is not None:
                 _persist_session_binding(repo, harness, session_id, verified)
@@ -502,10 +609,18 @@ def handle_stop(repo, *, harness, payload):
             if candidate is None:
                 tp = payload.get("transcript_path") or payload.get("transcriptPath")
                 t_text = _read_private_transcript_text(tp)
-                for claim in reversed(parse_bind_headers(t_text)):
+                lead_claims, inbound_claims = _collect_transcript_bind_claims(t_text)
+                # Explicit T3_FLOW_BIND_TOKEN lead claims take priority over any echoed outbound headers;
+                # worker/cleanup/dispatcher claims are accepted ONLY from inbound user prompt entries (earliest first) (C2).
+                for claim in reversed(lead_claims):
                     candidate = verify_bind_claim(repo, claim, cwd=cwd)
                     if candidate is not None:
                         break
+                if candidate is None:
+                    for claim in inbound_claims:
+                        candidate = verify_bind_claim(repo, claim, cwd=cwd)
+                        if candidate is not None:
+                            break
             if candidate is None:
                 return _format_stop_response(harness, block=False)
             existing_binding = _persist_session_binding(repo, harness, session_id, candidate)
@@ -524,6 +639,13 @@ def handle_stop(repo, *, harness, payload):
                 rec["turnKey"] = turn_key
                 rec["blockedCount"] = 0
             if not debts:
+                role_key = f"{rec['role']}-{rec.get('taskId') or rec.get('threadId') or 'group'}"
+                dpath = _drift_marker_path(repo, rec["groupId"], role_key)
+                try:
+                    if dpath.exists() and not dpath.is_symlink():
+                        dpath.unlink()
+                except OSError:
+                    pass
                 if rec.get("blockedCount", 0) != 0:
                     rec["blockedCount"] = 0
                     rec["updatedAt"] = now_iso()

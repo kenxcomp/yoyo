@@ -340,5 +340,5 @@ class KenotexCommandContext:
             "subtaskId": sub_id,
             "todoCompleted": todo_completed,
             "subtaskCompleted": subtask_completed,
-            "signalCompleted": subtask_completed if subtask_completed is not None else todo_completed,
+            "signalCompleted": bool(subtask_completed is True) if sub_id else todo_completed,
         }

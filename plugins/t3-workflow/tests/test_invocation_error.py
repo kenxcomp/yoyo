@@ -553,6 +553,21 @@ class TestInvocationErrorAC8(unittest.TestCase):
         self.assertEqual(invocation_error.detect_runner(command="xcrun swift test --bad"), "swift")
         self.assertEqual(invocation_error.detect_runner(command="xcrun --sdk macosx swift test --bad"), "swift")
         self.assertEqual(invocation_error.detect_runner(command="nohup python3 -B -m unittest --bad"), "unittest")
+        self.assertEqual(invocation_error.detect_runner(command="env -u PYTHONWARNINGS python3 -B -m unittest --bad"), "unittest")
+        self.assertEqual(invocation_error.detect_runner(command="python3 -B -W ignore -m unittest --bad"), "unittest")
+        # Cycle 2 C5: live managed execution with value-taking env/Python flags proves preExecUsageRejected=True!
+        res_env_u = invocation_error.run_managed_with_tee(
+            ["env", "-u", "PYTHONWARNINGS", sys.executable, "-B", "-m", "unittest", "--bogus-c5-flag"],
+            cwd=self.repo, env=os.environ.copy(),
+        )
+        self.assertEqual(res_env_u["exitCode"], 2)
+        self.assertTrue(res_env_u["preExecUsageRejected"])
+        res_py_w = invocation_error.run_managed_with_tee(
+            [sys.executable, "-B", "-W", "ignore", "-m", "unittest", "--bogus-c5-flag"],
+            cwd=self.repo, env=os.environ.copy(),
+        )
+        self.assertEqual(res_py_w["exitCode"], 2)
+        self.assertTrue(res_py_w["preExecUsageRejected"])
         self.assertEqual(invocation_error.detect_runner(command="timeout 30 pytest --bad"), "pytest")
         self.assertEqual(invocation_error.detect_runner(command="cd sub && pytest --bad"), "pytest")
         # Round 7 C30: xcrun query modes MUST NOT extract inner runner or classify as test suite;

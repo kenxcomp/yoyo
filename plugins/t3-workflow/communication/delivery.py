@@ -187,8 +187,11 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
                 else:
                     require(approve, "retry must repeat --approve-plan")
                     auth_guard = (record.get("authorizedBy") or {}).get("expectedPlanGuard")
-                    check_plan(record, expected_plan_guard=auth_guard,
-                               legacy_confirmed=bool((record.get("authorizedBy") or {}).get("legacyConfirmed")))
+                    eff_legacy = (
+                        bool((record.get("authorizedBy") or {}).get("legacyConfirmed"))
+                        or bool(legacy_plan_confirmed)
+                    )
+                    check_plan(record, expected_plan_guard=auth_guard, legacy_confirmed=eff_legacy)
         else:
             require(record.get("event"), "request in flight, reconcile before retry")
             if resolving:

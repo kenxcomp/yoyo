@@ -410,6 +410,74 @@ class StopGuardSuiteTest(unittest.TestCase):
         self.assertEqual(v_c["taskId"], special_tid)
         self.assertEqual(v_c["commandId"], "c-cln-sp")
 
+        # Cycle 2 C2: Antigravity PostToolUse (no inline output) + Stop transcript fallback MUST bind Lead as 'lead',
+        # NEVER as 'dispatcher' from bind-dispatcher --deliver hostCall stdout!
+        lead_tok = stop_guard.format_lead_bind_token(self.repo, group_id=self.gid, lead_thread="L1", nonce="n-ag-1")
+        g_ag = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        disp_ob = [o for o in g_ag.get("outbox", []) if o.get("kind") == "dispatcher.init"][-1]
+        disp_hdr = stop_guard.format_dispatcher_bind_header(
+            self.repo, group_id=self.gid, epoch=g_ag["epoch"], outbox_id=disp_ob["outboxId"],
+        )
+        ag_transcript = self.tmp / "ag-lead-transcript.jsonl"
+        ag_transcript.write_text(
+            "\n".join([
+                json.dumps({"role": "user", "content": "Bootstrap group"}),
+                json.dumps({"role": "assistant", "content": [{"type": "tool_result", "text": f"T3_FLOW_BIND_TOKEN={lead_tok}"}]}),
+                json.dumps({"role": "user", "content": [{"type": "tool_result", "content": json.dumps({
+                    "hostCall": {"tool": "t3_thread_send", "args": {"message": f"{disp_hdr}\n{{\"kind\":\"dispatcher.init\"}}"}}
+                })}]}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        stop_guard.handle_lead_bind(
+            self.repo, harness="antigravity",
+            payload={"sessionId": "ag-lead-1", "cwd": str(self.repo), "transcriptPath": str(ag_transcript)},
+        )
+        sp_ag, _ = stop_guard._session_paths(self.repo, "antigravity", "ag-lead-1")
+        self.assertEqual(json.loads(sp_ag.read_text())["role"], "lead")
+        # Even if hooks were installed AFTER bootstrap (unbound session), handle_stop MUST bind as 'lead', NEVER 'dispatcher'!
+        stop_guard.handle_stop(
+            self.repo, harness="antigravity",
+            payload={"sessionId": "ag-lead-late", "cwd": str(self.repo), "turnId": "T-late",
+                     "transcriptPath": str(ag_transcript)},
+        )
+        sp_late, _ = stop_guard._session_paths(self.repo, "antigravity", "ag-lead-late")
+        self.assertEqual(json.loads(sp_late.read_text())["role"], "lead")
+
+        # Cycle 2 C3: Stop breaker drift markers clear in drift.py once live debt discharges, AND handle_stop unlinks them!
+        # Acknowledge all Lead outbox items so Lead has zero live debt; write a stale lead drift marker and verify hasDrift==False!
+        from communication import group_commands
+        for ob_item in transport.select_deliverable_outbox(groups.find_group(self.repo, group_id=self.gid, strict=True), role="lead"):
+            group_commands.pending_deliveries(self.repo, group_id=self.gid, ack_outbox_id=ob_item["outboxId"])
+        stale_lead_drift = stop_guard._drift_marker_path(self.repo, self.gid, "lead-L1")
+        group_store.atomic_write_json(stale_lead_drift, {
+            "version": 1, "groupId": self.gid, "role": "lead", "threadId": "L1", "debts": [{"debtCode": "lead_outbox_unacked"}],
+        })
+        g_clean = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        gd_after_ack = drift.compute_group_drift(self.repo, g_clean)
+        self.assertNotIn("stop_breaker_tripped_group", [d["code"] for d in gd_after_ack["groupDrifts"]])
+        # Next handle_stop with zero debts unlinks the stale drift marker!
+        stop_guard.handle_stop(
+            self.repo, harness="antigravity",
+            payload={"sessionId": "ag-lead-1", "cwd": str(self.repo), "turnId": "T-clear"},
+        )
+        self.assertFalse(stale_lead_drift.exists())
+
+        # Cycle 2 C7: unauthorized stage1-planning Stop remedy guides --incident plan-approval & quotes placeholders safely!
+        with flow_store.transaction(self.repo, self.scope, "t1", write=True) as f_unauth:
+            f_unauth["authorized"] = False
+            f_unauth["event"] = "decision.required"
+        cur_state["stage"] = "stage1-planning"
+        wf_path.write_text(json.dumps(cur_state))
+        # Use a fresh commit HEAD so no existing receipt matches
+        (self.worker / "plan-c7.md").write_text("# Plan C7\n")
+        _run(["git", "add", "plan-c7.md"], self.worker, env=self.env)
+        _run(["git", "commit", "-m", "plan c7"], self.worker, env=self.env)
+        c7_debts = [d for d in stop_debt.evaluate_role_debt(self.repo, w_bind) if d["debtCode"] == "worker_milestone_unreported"]
+        self.assertEqual(len(c7_debts), 1)
+        self.assertIn("--incident '<path-to-plan-approval-incident.json>'", c7_debts[0]["remedyCommand"])
+        self.assertIn("'--op-key'" if False else "--op-key '<op-key>'", c7_debts[0]["remedyCommand"])
+
 
 if __name__ == "__main__":
     unittest.main()

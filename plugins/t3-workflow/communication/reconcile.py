@@ -160,6 +160,12 @@ def _classify_reconcile_entry(rec, *, receipt, p_dig, observed_run_id, is_pub, c
                 "reconcile.confirm commandId does not match frozen pendingGroupConvergence",
             )
         return "resume", pending_conv
+    for rr in (rec.get("rejectedReceipts") or []):
+        if isinstance(rr, dict) and rr.get("receiptId") == receipt["receiptId"]:
+            return "duplicate", {
+                "action": "duplicate", "kind": "rejected_receipt",
+                "receiptId": receipt["receiptId"], "rejected": True, "outbox": None,
+            }
     if is_pub:
         dup_kind, dup_item = _is_already_settled_pub(rec, receipt["receiptId"], p_dig, observed_run_id)
         if dup_kind == "exact":
@@ -413,9 +419,16 @@ def apply_group_convergence_actions(group, task_id, conv, *, epoch):
         if sup_did:
             upsert_or_transition_decision(group, decision_id=sup_did, action="resolved-externally",
                                           reason=f"confirmed-reconcile:{conv['convergenceId']}")
-    for cid in actions.get("rejectQueuedCommands") or []:
-        cmd = (group.get("commands") or {}).get(cid)
-        if cmd is not None and cmd.get("status") in ("queued", "claimed"):
+    closing_dids = {item.get("decisionId") for item in (actions.get("closeDecisions") or []) if item.get("decisionId")}
+    for cid, cmd in (group.get("commands") or {}).items():
+        if not isinstance(cmd, dict):
+            continue
+        planned_reject = cid in (actions.get("rejectQueuedCommands") or [])
+        targets_closing_dec = (
+            cmd.get("op") in ("task.resolve", "plan.approve")
+            and cmd.get("decisionId") in closing_dids
+        )
+        if (planned_reject or targets_closing_dec) and cmd.get("status") in ("queued", "claimed"):
             cmd.update(status="rejected", rejectedReason="superseded_by_reconcile", rejectedAt=now_iso())
             for o in group.get("outbox") or []:
                 if o.get("commandId") == cid and is_pending_outbox(o):
@@ -594,6 +607,31 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
                         "supersededWorkerDecisionId must reference a worker-pause decision for this task",
                     )
                 confirm_cmd = ccmd
+                confirm_decision_action = fcmd.get("decision") or "apply"
+                if confirm_decision_action == "reject":
+                    # Explicit user rejection of the confirmation card: record rejectedReceipts on flow (zero event written),
+                    # close confirmDecisionId, complete confirm_command_id, and clear candidate from rescan/drift/stop_debt (C6).
+                    with flow_store.transaction(repo, scope_id, task_id, write=True) as rec:
+                        rejs = rec.setdefault("rejectedReceipts", [])
+                        if not any(isinstance(rr, dict) and rr.get("receiptId") == receipt["receiptId"] for rr in rejs):
+                            rejs.append({
+                                "receiptId": receipt["receiptId"], "payloadDigest": p_dig,
+                                "observedRunId": observed_run_id, "confirmCommandId": confirm_command_id,
+                                "rejectedAt": now_iso(),
+                            })
+                    ccmd.update(status="completed", completedAt=now_iso(), resultRef=f"rejected:{receipt['receiptId']}")
+                    upsert_or_transition_decision(
+                        group, decision_id=fcmd["confirmDecisionId"], action="resolved",
+                        command_id=confirm_command_id, command_op="reconcile.confirm",
+                        reason=f"user-rejected-receipt:{receipt['receiptId']}",
+                    )
+                    task_entry = (group.get("tasks") or {}).get(task_id)
+                    if isinstance(task_entry, dict):
+                        task_entry.pop("pendingContinuationCheck", None)
+                    return {
+                        "action": "rejected_receipt", "receiptId": receipt["receiptId"],
+                        "confirmDecisionId": fcmd["confirmDecisionId"], "outbox": None,
+                    }
                 confirm_settlement = {
                     "confirmCommandId": confirm_command_id,
                     "confirmCommandDigest": ccmd["digest"],

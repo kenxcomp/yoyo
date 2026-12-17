@@ -152,8 +152,18 @@ def detect_runner(exec_argv=None, command=None):
         base = os.path.basename(tok).lower()
         if base == "env":
             idx += 1
-            while idx < len(tokens) and (tokens[idx].startswith("-") or _ENV_ASSIGN_RE.match(tokens[idx])):
-                idx += 1
+            while idx < len(tokens):
+                t = tokens[idx]
+                if t == "--":
+                    idx += 1
+                    break
+                if t in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                    idx += 2
+                    continue
+                if t.startswith("-") or _ENV_ASSIGN_RE.match(t):
+                    idx += 1
+                    continue
+                break
             continue
         if base == "xcrun":
             idx += 1
@@ -251,7 +261,11 @@ def detect_runner(exec_argv=None, command=None):
         # `python -c ...` and `python script.py` execute user/test code and count as wrapper!
         j = 0
         while j < len(rest) and rest[j].startswith("-") and rest[j] not in ("-m", "-c"):
-            j += 1
+            opt = rest[j]
+            if opt in ("-W", "-X", "-Q", "--check-hash-based-pycs") and j + 1 < len(rest):
+                j += 2
+            else:
+                j += 1
         if j + 1 < len(rest) and rest[j] == "-m":
             mod = rest[j + 1].lower()
             if mod == "pytest":

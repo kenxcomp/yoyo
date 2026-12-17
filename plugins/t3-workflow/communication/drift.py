@@ -151,15 +151,17 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
         if not (entry.get("cleanupIntent") or {}).get("settled") and continuation.cleanup_needs_worker_wake(data):
             unconsumed_wake_targets.append((stem, data, True))
 
-    for _fn, _stem, data in sidecars["conflicts"]:
-        if data.get("taskId") == task_id:
-            drifts.append({"code": "receipt_conflict", "logicalKey": data.get("logicalKey")})
+    is_closed_task = bool((entry.get("cleanupIntent") or {}).get("settled") or entry.get("status") in ("settled", "closed"))
+    if not is_closed_task:
+        for _fn, _stem, data in sidecars["conflicts"]:
+            if data.get("taskId") == task_id:
+                drifts.append({"code": "receipt_conflict", "logicalKey": data.get("logicalKey")})
 
-    for _fn, _stem, data in sidecars["late_conflicts"]:
-        if data.get("taskId") == task_id:
-            drifts.append({"code": "late_receipt_conflict", "receiptId": data.get("receiptId")})
+        for _fn, _stem, data in sidecars["late_conflicts"]:
+            if data.get("taskId") == task_id:
+                drifts.append({"code": "late_receipt_conflict", "receiptId": data.get("receiptId")})
 
-    if dispatcher and epoch:
+    if dispatcher and epoch and not is_closed_task:
         for rid, rdata, is_cln in unconsumed_wake_targets:
             expected = transport.canonical_wake_tuple(
                 group, task_id=task_id, receipt_id=rid, receipt_data=rdata, is_cleanup=is_cln,
@@ -171,20 +173,8 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
             ):
                 drifts.append({"code": "worker_wake_unacked", "receiptId": rid})
 
-    hdir = hook_state_dir(repo)
-    if hdir.is_dir() and not hdir.is_symlink():
-        for dp in sorted(hdir.glob(f"drift-{gid}-worker-*.json")):
-            if dp.is_symlink():
-                continue
-            try:
-                ddata = read_private_json(dp)
-                if isinstance(ddata, dict) and ddata.get("taskId") == task_id:
-                    drifts.append({"code": "stop_breaker_tripped", "file": dp.name, "debts": ddata.get("debts")})
-            except Exception:
-                continue
-
     wt_path = rec.get("worker") or entry.get("worktreePath")
-    if wt_path and not (entry.get("cleanupIntent") or {}).get("settled") and entry.get("status") not in ("settled", "closed"):
+    if wt_path and not is_closed_task:
         wf_state, wt_error = _read_worktree_state_readonly(wt_path)
         if wt_error:
             drifts.append({"code": "worktree_probe_error", "detail": wt_error})
@@ -199,6 +189,28 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
                               for s in (rec.get("settledPublications") or []))
                 if not has_pub and rec.get("event") != "task.completed":
                     drifts.append({"code": "worktree_pr_published_unreported", "prUrl": pr_url})
+
+    # Liveness-check worker Stop breaker markers so CLI remediation or task settlement clears alarms immediately (C3).
+    hdir = hook_state_dir(repo)
+    if not is_closed_task and hdir.is_dir() and not hdir.is_symlink():
+        for dp in sorted(hdir.glob(f"drift-{gid}-worker-*.json")):
+            if dp.is_symlink():
+                continue
+            try:
+                ddata = read_private_json(dp)
+                if isinstance(ddata, dict) and ddata.get("taskId") == task_id:
+                    live_debt = bool(drifts)
+                    if not live_debt:
+                        from policy.stop_debt import evaluate_role_debt
+                        live_debt = bool(evaluate_role_debt(repo, {
+                            "role": "worker", "groupId": gid, "taskId": task_id,
+                            "threadId": ddata.get("threadId") or rec.get("thread") or entry.get("workerThreadId"),
+                            "worktreePath": wt_path,
+                        }))
+                    if live_debt:
+                        drifts.append({"code": "stop_breaker_tripped", "file": dp.name, "debts": ddata.get("debts")})
+            except Exception:
+                continue
 
     k_hint = None
     if kenotex_ctx is not None:
@@ -229,20 +241,27 @@ def compute_group_drift(repo, group, *, kenotex_ctx=None):
                              "outboxIds": [o["outboxId"] for o in disp_ob]})
     if sidecars["errors"]:
         group_drifts.append({"code": "corrupt_sidecar", "count": len(sidecars["errors"])})
+    tasks = group.get("tasks") or {}
+    task_drifts = {}
+    has_pending_conv = False
+    for tid in sorted(tasks.keys()):
+        res = compute_task_drift(repo, group, tid, tasks[tid], sidecars=sidecars, kenotex_ctx=kenotex_ctx)
+        if any(d.get("code") == "pending_group_convergence" for d in res["drifts"]):
+            has_pending_conv = True
+        if res["drifts"] or res["worktreeProbeError"] or res["kenotexHint"]:
+            task_drifts[tid] = res
+
+    # Liveness-check group Stop breaker markers against active role debts (C3).
     hdir = hook_state_dir(repo)
     if hdir.is_dir() and not hdir.is_symlink():
         for role in ("lead", "dispatcher"):
+            role_has_live_debt = bool(lead_ob) if role == "lead" else bool(disp_ob or has_pending_conv)
+            if not role_has_live_debt:
+                continue
             for dp in sorted(hdir.glob(f"drift-{gid}-{role}-*.json")):
                 if dp.is_symlink():
                     continue
                 group_drifts.append({"code": "stop_breaker_tripped_group", "role": role, "file": dp.name})
-
-    tasks = group.get("tasks") or {}
-    task_drifts = {}
-    for tid in sorted(tasks.keys()):
-        res = compute_task_drift(repo, group, tid, tasks[tid], sidecars=sidecars, kenotex_ctx=kenotex_ctx)
-        if res["drifts"] or res["worktreeProbeError"] or res["kenotexHint"]:
-            task_drifts[tid] = res
     has_drift = bool(group_drifts) or any(bool(v["drifts"]) for v in task_drifts.values())
     return {
         "groupId": gid, "hasDrift": has_drift, "groupDrifts": group_drifts,

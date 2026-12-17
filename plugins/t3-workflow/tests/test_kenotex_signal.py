@@ -158,6 +158,26 @@ class KenotexSignalTest(unittest.TestCase):
                 expected_identity="other-instance", total_budget_sec=2.0,
             )
             self.assertFalse(kctx_bad.is_available())
+
+            # Cycle 2 C9: explicit subtaskId binding with completed parent todo & MISSING subtask MUST NOT report signalCompleted!
+            kenotex_signal.bind_kenotex(
+                self.repo, group_id=self.gid, task_id="t1", todo_id="todo-1", subtask_id="sub-deleted-999",
+            )
+            kctx_sub = kenotex_signal.KenotexCommandContext(
+                base_url=f"http://127.0.0.1:{srv.server_port}", token=secret_tok,
+                expected_identity="production", total_budget_sec=2.0,
+            )
+            sig_sub = kctx_sub.query_task_signal(self.repo, self.gid, "t1")
+            self.assertIsNotNone(sig_sub)
+            self.assertTrue(sig_sub["todoCompleted"])
+            self.assertIsNone(sig_sub["subtaskCompleted"])
+            self.assertFalse(sig_sub["signalCompleted"])
+            g_sub = groups.find_group(self.repo, group_id=self.gid, strict=True)
+            d_sub = drift.compute_group_drift(self.repo, g_sub, kenotex_ctx=kctx_sub)
+            self.assertNotIn(
+                "kenotex_completed_without_report",
+                [d["code"] for d in (d_sub["taskDrifts"].get("t1") or {}).get("drifts", [])],
+            )
         finally:
             srv.shutdown()
             srv.server_close()

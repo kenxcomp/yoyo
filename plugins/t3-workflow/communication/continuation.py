@@ -245,9 +245,15 @@ def _receipt_belongs_to_record_or_history(data, record):
 
 
 def classify_receipt_state(data, record):
-    """Single SSOT receipt lifecycle classifier: 'consumed' | 'superseded_stale' | 'actionable' (C24)."""
+    """Single SSOT receipt lifecycle classifier: 'consumed' | 'superseded_stale' | 'actionable' (C24, C6)."""
     if not isinstance(data, dict) or not isinstance(record, dict):
         return "actionable"
+    rid = data.get("receiptId")
+    if rid and any(
+        isinstance(rr, dict) and rr.get("receiptId") == rid
+        for rr in (record.get("rejectedReceipts") or [])
+    ):
+        return "superseded_stale"
     if _already_consumed_for_receipt(data, record):
         return "consumed"
     active_req = (record.get("command") or {}).get("request")

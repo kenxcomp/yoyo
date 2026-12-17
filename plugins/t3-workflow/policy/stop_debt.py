@@ -81,11 +81,11 @@ def _eval_worker_milestone_unreported(repo, group, binding):
             return {
                 "debtCode": "worker_milestone_unreported",
                 "ownerRole": "worker",
-                "summary": f"Cleanup receipt missing for task {tid} command {cid}",
+                "summary": f"Cleanup receipt missing for task {tid} command {cid} (write cleanup receipt JSON first, then run cleanup-receipt)",
                 "remedyCommand": (
                     f"{_flow_cmd()} group cleanup-receipt --group {shlex.quote(str(gid))} "
                     f"--command {shlex.quote(str(cid))} --thread {shlex.quote(str(w_tid))} "
-                    f"--file <cleanup.json> --deliver"
+                    f"--file '<path-to-cleanup-receipt.json>' --deliver"
                 ),
             }
         return None
@@ -126,15 +126,28 @@ def _eval_worker_milestone_unreported(repo, group, binding):
         elif stage == "stage1-planning":
             if ev_stage == 1 and ev_type in ("stage.completed", "decision.required", "blocked", "failed"):
                 return None
-    hd_flag = " --human-direct --op-key <op-key>" if rec.get("event") else ""
+    hd_flag = " --human-direct --op-key '<op-key>'" if rec.get("event") else ""
+    if stage == "stage1-planning" and not rec.get("authorized"):
+        remedy = (
+            f"{_flow_cmd()} result --request {shlex.quote(str(req))} "
+            f"--thread {shlex.quote(str(w_tid))}{hd_flag} "
+            f"--incident '<path-to-plan-approval-incident.json>' --deliver"
+        )
+        summary = (
+            f"Worktree stage 'stage1-planning' at HEAD {(head or '')[:10]} awaits plan-approval report "
+            "(provide an incident JSON with event='decision.required', decisionKind='plan-approval', summary, options, recommendation)"
+        )
+    else:
+        remedy = (
+            f"{_flow_cmd()} result --request {shlex.quote(str(req))} "
+            f"--thread {shlex.quote(str(w_tid))}{hd_flag} --deliver"
+        )
+        summary = f"Worktree stage '{stage}' at HEAD {(head or '')[:10]} has no published worker receipt"
     return {
         "debtCode": "worker_milestone_unreported",
         "ownerRole": "worker",
-        "summary": f"Worktree stage '{stage}' at HEAD {(head or '')[:10]} has no published worker receipt",
-        "remedyCommand": (
-            f"{_flow_cmd()} result --request {shlex.quote(str(req))} "
-            f"--thread {shlex.quote(str(w_tid))}{hd_flag} --deliver"
-        ),
+        "summary": summary,
+        "remedyCommand": remedy,
     }
 
 
@@ -165,7 +178,7 @@ def _eval_worker_pr_published_unreported(repo, group, binding):
             return None
     req = (rec.get("command") or {}).get("request") or "<request>"
     w_tid = binding.get("threadId") or rec.get("thread") or t_entry.get("workerThreadId") or "<workerThreadId>"
-    hd_flag = " --human-direct --op-key <op-key>" if rec.get("event") else ""
+    hd_flag = " --human-direct --op-key '<op-key>'" if rec.get("event") else ""
     return {
         "debtCode": "worker_pr_published_unreported",
         "ownerRole": "worker",

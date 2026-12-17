@@ -485,6 +485,8 @@ def check_flow_write_fence(group, record, *, op, dispatcher_thread, epoch,
                 cmd, _frozen = _auth(("plan.approve",), expected_task=record.get("task"))
                 require(cmd.get("expectedHeadSha") == record.get("receivedHead"),
                         "plan.approve expectedHeadSha does not match paused receivedHead")
+                if out_meta is not None and record.get("pauseKind") is None and record.get("planGuard"):
+                    out_meta["legacyPlanConfirmed"] = True
                 return "command-track"
             if resolution is not None:
                 cmd, frozen = _auth(("task.resolve", "task.steer"), expected_task=record.get("task"))
