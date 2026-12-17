@@ -127,13 +127,14 @@ def validate_receipt_shape(data, *, kind_hint=None):
         ev = data.get("event")
         if not (isinstance(data.get("taskId"), str) and data["taskId"].strip()):
             raise ValueError("continuation receipt requires non-empty taskId")
-        if not (isinstance(ev, dict) and isinstance(ev.get("event"), str) and ev["event"].strip()
-                and isinstance(ev.get("head"), str) and ev["head"].strip()):
-            raise ValueError("continuation receipt requires event object with event and head")
+        if not isinstance(ev, dict):
+            raise ValueError("continuation receipt requires event object")
+        validate("event", ev)
     elif eff_kind == "result":
         ev = data.get("event")
-        if not (isinstance(ev, dict) and isinstance(ev.get("event"), str) and ev["event"].strip()):
-            raise ValueError("result receipt requires event object with event")
+        if not isinstance(ev, dict):
+            raise ValueError("result receipt requires event object")
+        validate("event", ev)
     elif eff_kind == "pr.published":
         if not (isinstance(data.get("taskId"), str) and data["taskId"].strip()):
             raise ValueError("publication receipt requires non-empty taskId")
@@ -146,6 +147,15 @@ def validate_receipt_shape(data, *, kind_hint=None):
                 and isinstance(data.get("commandId"), str) and data["commandId"].strip()):
             raise ValueError("cleanup receipt requires non-empty taskId and commandId")
     return data
+
+
+def cleanup_needs_worker_wake(receipt_data):
+    """True only while cleanup receipt is still a Worker-authored unverified receipt awaiting Dispatcher wake (C16)."""
+    if not isinstance(receipt_data, dict):
+        return False
+    if receipt_data.get("source") == "dispatcher" or receipt_data.get("status") == "verified":
+        return False
+    return True
 
 
 def matches_flow_receipt(repo, record, receipt_id):

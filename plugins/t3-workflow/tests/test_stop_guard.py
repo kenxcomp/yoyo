@@ -345,6 +345,71 @@ class StopGuardSuiteTest(unittest.TestCase):
         self.assertIn(str(cln_path), cln_debts[0]["remedyCommand"])
         self.assertNotIn("<cleanup.json>", cln_debts[0]["remedyCommand"])
 
+        # Round 5 C16: once Dispatcher writes verified cleanup receipt, Worker Stop debt & drift MUST NOT fire worker_wake_unacked!
+        group_store.atomic_write_json(cln_path, {
+            "version": 1, "groupId": self.gid, "commandId": "c-cln-stop", "taskId": "t1",
+            "status": "verified", "source": "dispatcher",
+        })
+        self.assertEqual(
+            [d for d in stop_debt.evaluate_role_debt(self.repo, w_bind) if d["debtCode"] == "worker_wake_unacked"],
+            [],
+        )
+        from communication import drift
+        g_ver = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        td_ver = drift.compute_task_drift(self.repo, g_ver, "t1", g_ver["tasks"]["t1"])
+        self.assertNotIn("worker_wake_unacked", [d["code"] for d in td_ver["drifts"]])
+
+        # Round 5 C27: stage2-calibrated incident receipt (decision.required/blocked/failed) at matching HEAD discharges debt!
+        cur_state["stage"] = "stage2-calibrated"
+        wf_path.write_text(json.dumps(cur_state))
+        w_head = _run(["git", "rev-parse", "HEAD"], self.worker, env=self.env).stdout.strip()
+        inc_s2_rid = f"cont-{self.gid}-s2-inc"
+        group_store.atomic_write_json(group_store.receipts_dir(self.repo) / f"{inc_s2_rid}.json", {
+            "version": 1, "kind": "continuation", "groupId": self.gid, "taskId": "t1",
+            "receiptId": inc_s2_rid, "request": req,
+            "event": {
+                "v": 1, "stage": 2, "task": "t1", "request": req, "head": w_head,
+                "event": "blocked", "evidenceRef": "incident", "summary": "waiting for dependency",
+            },
+        })
+        self.assertNotIn(
+            "worker_milestone_unreported",
+            [d["debtCode"] for d in stop_debt.evaluate_role_debt(self.repo, w_bind)],
+        )
+
+        # Round 5 C26: valid taskIds containing ':' and '+' bind and HMAC-verify cleanly for worker & cleanup!
+        special_tid = "ui:sync+v2"
+        with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g_sp:
+            g_sp["tasks"][special_tid] = {
+                "taskId": special_tid, "transportMode": "local-v2", "status": "running",
+                "worktreePath": str(self.worker),
+                "cleanupIntent": {
+                    "commandId": "c-cln-sp", "workerThreadId": "W-SP",
+                    "expectedWorktree": str(self.worker), "settled": False,
+                },
+            }
+        from communication import store as flow_store
+        with flow_store.transaction(self.repo, self.scope, special_tid, write=True) as frec:
+            frec.update({
+                "version": 2, "coordinator": self.scope, "groupScopeId": self.scope,
+                "writerRole": "dispatcher", "groupId": self.gid, "task": special_tid,
+                "thread": "W-SP", "worker": str(self.worker),
+                "command": {"request": "req-sp-1", "stage": 1}, "history": [],
+            })
+        w_hdr = stop_guard.format_worker_bind_header(self.repo, group_id=self.gid, task_id=special_tid, request_id="req-sp-1")
+        parsed_w = stop_guard.parse_bind_headers(w_hdr)
+        self.assertEqual(len(parsed_w), 1)
+        v_w = stop_guard.verify_bind_claim(self.repo, parsed_w[0], cwd=str(self.worker))
+        self.assertIsNotNone(v_w)
+        self.assertEqual(v_w["taskId"], special_tid)
+        c_hdr = stop_guard.format_cleanup_bind_header(self.repo, group_id=self.gid, task_id=special_tid, command_id="c-cln-sp")
+        parsed_c = stop_guard.parse_bind_headers(c_hdr)
+        self.assertEqual(len(parsed_c), 1)
+        v_c = stop_guard.verify_bind_claim(self.repo, parsed_c[0], cwd=str(self.worker))
+        self.assertIsNotNone(v_c)
+        self.assertEqual(v_c["taskId"], special_tid)
+        self.assertEqual(v_c["commandId"], "c-cln-sp")
+
 
 if __name__ == "__main__":
     unittest.main()

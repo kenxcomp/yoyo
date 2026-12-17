@@ -220,28 +220,44 @@ def build_worker_wake(group, *, task_id, receipt_id, receipt_digest, wake_kind,
     }
 
 
+def _derive_wake_fields(group, *, task_id, receipt_id, receipt_data, is_cleanup=False):
+    """Single shared derivation of (wake_kind, receipt_digest, request_id, command_id) for disk receipts (C16)."""
+    gid = group["groupId"]
+    rid_str = receipt_id if isinstance(receipt_id, str) else ""
+    if is_cleanup or rid_str.startswith(f"cleanup-{gid}-"):
+        return (
+            "cleanup",
+            continuation.canonical_payload_digest(receipt_data),
+            None,
+            receipt_data.get("commandId"),
+        )
+    if receipt_data.get("kind") == "pr.published" or rid_str.startswith(f"pub-{gid}-"):
+        return (
+            "publication",
+            receipt_data.get("payloadDigest") or continuation.canonical_payload_digest(receipt_data),
+            receipt_data.get("request"),
+            None,
+        )
+    if receipt_data.get("kind") == "continuation" or rid_str.startswith(f"cont-{gid}-"):
+        return (
+            "continuation",
+            receipt_data.get("payloadDigest") or continuation.canonical_payload_digest(receipt_data.get("event") or receipt_data),
+            receipt_data.get("request"),
+            None,
+        )
+    return (
+        "result",
+        receipt_data.get("payloadDigest") or continuation.canonical_payload_digest(receipt_data.get("event") or receipt_data),
+        receipt_data.get("request"),
+        None,
+    )
+
+
 def canonical_wake_tuple(group, *, task_id, receipt_id, receipt_data, is_cleanup=False):
     """Derive canonical wake delivery identity (wakeKind, receiptDigest, clientRequestId, threadId, epoch) from disk receipt (C16)."""
-    if is_cleanup or (isinstance(receipt_id, str) and receipt_id.startswith(f"cleanup-{group['groupId']}-")):
-        wake_kind = "cleanup"
-        pdig = continuation.canonical_payload_digest(receipt_data)
-        cmd_id = receipt_data.get("commandId")
-        req_id = None
-    elif receipt_data.get("kind") == "pr.published":
-        wake_kind = "publication"
-        pdig = receipt_data.get("payloadDigest") or continuation.canonical_payload_digest(receipt_data)
-        cmd_id = None
-        req_id = receipt_data.get("request")
-    elif receipt_data.get("kind") == "continuation":
-        wake_kind = "continuation"
-        pdig = receipt_data.get("payloadDigest") or continuation.canonical_payload_digest(receipt_data.get("event") or receipt_data)
-        cmd_id = None
-        req_id = receipt_data.get("request")
-    else:
-        wake_kind = "result"
-        pdig = receipt_data.get("payloadDigest") or continuation.canonical_payload_digest(receipt_data.get("event") or receipt_data)
-        cmd_id = None
-        req_id = receipt_data.get("request")
+    wake_kind, pdig, req_id, cmd_id = _derive_wake_fields(
+        group, task_id=task_id, receipt_id=receipt_id, receipt_data=receipt_data, is_cleanup=is_cleanup,
+    )
     wake_obj = build_worker_wake(
         group, task_id=task_id, receipt_id=receipt_id, receipt_digest=pdig,
         wake_kind=wake_kind, request_id=req_id, command_id=cmd_id,
@@ -274,26 +290,9 @@ def resolve_receipt_wake(repo, group, receipt_id, *, expected_task_id=None):
     if expected_task_id is not None:
         require(tid == expected_task_id, "receipt taskId mismatch")
     rid = path.stem if is_cleanup else (data.get("receiptId") or path.stem)
-    if is_cleanup:
-        wake_kind = "cleanup"
-        pdig = continuation.canonical_payload_digest(data)
-        cmd_id = data.get("commandId")
-        req_id = None
-    elif data.get("kind") == "pr.published" or kind_hint == "pr.published":
-        wake_kind = "publication"
-        pdig = data.get("payloadDigest") or continuation.canonical_payload_digest(data)
-        cmd_id = None
-        req_id = data.get("request")
-    elif data.get("kind") == "continuation" or kind_hint == "continuation":
-        wake_kind = "continuation"
-        pdig = data.get("payloadDigest") or continuation.canonical_payload_digest(data.get("event") or data)
-        cmd_id = None
-        req_id = data.get("request")
-    else:
-        wake_kind = "result"
-        pdig = data.get("payloadDigest") or continuation.canonical_payload_digest(data.get("event") or data)
-        cmd_id = None
-        req_id = data.get("request")
+    wake_kind, pdig, req_id, cmd_id = _derive_wake_fields(
+        group, task_id=tid, receipt_id=rid, receipt_data=data, is_cleanup=is_cleanup,
+    )
     wake_obj = build_worker_wake(
         group, task_id=tid, receipt_id=rid, receipt_digest=pdig,
         wake_kind=wake_kind, request_id=req_id, command_id=cmd_id,

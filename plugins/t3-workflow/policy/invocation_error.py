@@ -74,7 +74,7 @@ _RUNNER_PROFILES = {
         ),
     },
     "cargo": {
-        "exit_codes": frozenset({2}),
+        "exit_codes": frozenset({1, 2, 101}),
         "patterns": (
             re.compile(r"^error:\s+unexpected argument\s+'[^']+'", re.MULTILINE),
             re.compile(r"^error:\s+no such command:\s+", re.MULTILINE),
@@ -92,7 +92,7 @@ _RUNNER_PROFILES = {
     "swift": {
         "exit_codes": frozenset({64}),
         "patterns": (
-            re.compile(r"^Error:\s+(?:Unknown option|Unexpected argument|Missing expected argument|Missing value for)\b", re.MULTILINE),
+            re.compile(r"^Error:\s+(?:Unknown option|Unexpected argument|Missing expected argument|Missing value for)\b", re.MULTILINE | re.IGNORECASE),
             re.compile(r"^Usage:\s+swift(?:\s+\S+)?\b", re.MULTILINE),
         ),
     },
@@ -127,6 +127,7 @@ _RUNNER_PROFILES = {
 }
 
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_LEADING_CD_RE = re.compile(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|\S+)\s*(?:&&|;)\s*")
 
 
 def detect_runner(exec_argv=None, command=None):
@@ -135,17 +136,54 @@ def detect_runner(exec_argv=None, command=None):
     if isinstance(exec_argv, (list, tuple)) and exec_argv:
         tokens = [str(x) for x in exec_argv if str(x)]
     elif isinstance(command, str) and command.strip():
+        cleaned = command.strip()
+        while True:
+            nxt = _LEADING_CD_RE.sub("", cleaned, count=1)
+            if nxt == cleaned:
+                break
+            cleaned = nxt.strip()
         try:
-            tokens = shlex.split(command.strip())
+            tokens = shlex.split(cleaned)
         except ValueError:
-            tokens = command.strip().split()
+            tokens = cleaned.split()
     idx = 0
     while idx < len(tokens):
         tok = tokens[idx]
-        base = os.path.basename(tok)
+        base = os.path.basename(tok).lower()
         if base == "env":
             idx += 1
             while idx < len(tokens) and (tokens[idx].startswith("-") or _ENV_ASSIGN_RE.match(tokens[idx])):
+                idx += 1
+            continue
+        if base == "xcrun":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                flag = tokens[idx]
+                idx += 1
+                if flag in ("--sdk", "-sdk", "--toolchain", "-toolchain") and idx < len(tokens):
+                    idx += 1
+            continue
+        if base in ("timeout", "gtimeout"):
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                flag = tokens[idx]
+                idx += 1
+                if flag in ("-k", "--kill-after", "-s", "--signal") and idx < len(tokens):
+                    idx += 1
+            if idx < len(tokens):
+                idx += 1  # duration argument
+            continue
+        if base == "nice":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                flag = tokens[idx]
+                idx += 1
+                if flag == "-n" and idx < len(tokens):
+                    idx += 1
+            continue
+        if base == "arch":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
                 idx += 1
             continue
         if _ENV_ASSIGN_RE.match(tok):
@@ -248,6 +286,7 @@ def analyze_pre_exec_evidence(
     runner=None,
     exec_argv=None,
     command=None,
+    allow_any_runner_profile=False,
 ):
     """Positive runner-scoped pre-execution invocation-error proof over dual-stream output (I-26, C11)."""
     combined = (stdout_text or "") + ("\n" if stdout_text and stderr_text else "") + (stderr_text or "")
@@ -261,13 +300,26 @@ def analyze_pre_exec_evidence(
     if exit_code == 0:
         return {"preExecUsageRejected": False, "outputEvidenceDigest": digest, "spawnFailureKind": None}
 
+    started = any(p.search(combined) for p in _TEST_STARTED_PATTERNS)
+    compile_or_runtime = any(p.search(combined) for p in _COMPILE_OR_RUNTIME_ERROR_PATTERNS)
+
+    if runner is None and exec_argv is None and command is None and allow_any_runner_profile:
+        # Pre-upgrade archived failureHistory[] entries omit commandSummary in baseline schema (C11):
+        # accept ONLY when output strictly matches a concrete runner profile's (exit_codes, patterns)
+        # with zero started-test and zero compile/runtime signals.
+        ok = False
+        if not started and not compile_or_runtime and isinstance(duration_ms, int) and 0 <= duration_ms < MAX_PRE_EXEC_DURATION_MS:
+            for _rname, prof in _RUNNER_PROFILES.items():
+                if exit_code in prof["exit_codes"] and any(p.search(combined) for p in prof["patterns"]):
+                    ok = True
+                    break
+        return {"preExecUsageRejected": ok, "outputEvidenceDigest": digest, "spawnFailureKind": None}
+
     eff_runner = runner if isinstance(runner, str) and runner else detect_runner(exec_argv=exec_argv, command=command)
     profile = _RUNNER_PROFILES.get(eff_runner)
     if profile is None:
         return {"preExecUsageRejected": False, "outputEvidenceDigest": digest, "spawnFailureKind": None}
 
-    started = any(p.search(combined) for p in _TEST_STARTED_PATTERNS)
-    compile_or_runtime = any(p.search(combined) for p in _COMPILE_OR_RUNTIME_ERROR_PATTERNS)
     rejected = any(p.search(combined) for p in profile["patterns"])
     ok = _evaluate_runner_pre_exec(
         eff_runner,
@@ -354,7 +406,9 @@ class _StreamCollector:
         return _redact_bounded_text(h) + "\n...[truncated]...\n" + _redact_bounded_text(t)
 
 
-def verify_legacy_evidence_file(evidence_path, *, exit_code, duration_ms, command=None, runner=None):
+def verify_legacy_evidence_file(
+    evidence_path, *, exit_code, duration_ms, command=None, runner=None, allow_any_runner_profile=False,
+):
     """Verify explicit runner-scoped pre-execution proof file for --reclassify-legacy (I-26, C11)."""
     p = Path(evidence_path)
     if not p.exists() or p.is_symlink() or not p.is_file():
@@ -366,6 +420,7 @@ def verify_legacy_evidence_file(evidence_path, *, exit_code, duration_ms, comman
     ev = analyze_pre_exec_evidence(
         text, "", exit_code=exit_code, duration_ms=duration_ms,
         spawn_failure_kind=None, runner=runner, command=command,
+        allow_any_runner_profile=allow_any_runner_profile,
     )
     if not ev["preExecUsageRejected"]:
         raise ValueError(
@@ -374,10 +429,10 @@ def verify_legacy_evidence_file(evidence_path, *, exit_code, duration_ms, comman
     return hashlib.sha256(raw_bytes).hexdigest()
 
 
-def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_session=True):
+def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_session=True, runner=None):
     """Run managed command with shell=False, live unbuffered terminal streaming (C27), and runner-scoped O(1)-memory analysis (C11, C20)."""
     started = time.monotonic()
-    runner = detect_runner(exec_argv=exec_argv)
+    runner = runner or detect_runner(exec_argv=exec_argv)
     out_collector = _StreamCollector(runner=runner)
     err_collector = _StreamCollector(runner=runner)
     spawn_kind = None

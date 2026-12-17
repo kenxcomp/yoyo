@@ -200,6 +200,40 @@ class KenotexSignalTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+        # Round 5 C28: slow trickling HTTP response headers MUST also abort strictly within total_budget_sec!
+        class SlowHeadersHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                raw_hdr = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Slow: "
+                try:
+                    self.connection.sendall(raw_hdr)
+                    for _ in range(30):
+                        self.connection.sendall(b"a")
+                        time.sleep(0.12)
+                    self.connection.sendall(b"\r\nContent-Length: 2\r\n\r\n{}")
+                except OSError:
+                    return
+
+            def log_message(self, fmt, *args):
+                pass
+
+        srv_h = HTTPServer(("127.0.0.1", 0), SlowHeadersHandler)
+        th = threading.Thread(target=srv_h.serve_forever, daemon=True)
+        th.start()
+        try:
+            kctx_h = kenotex_signal.KenotexCommandContext(
+                base_url=f"http://127.0.0.1:{srv_h.server_port}",
+                token="tok", expected_identity="production",
+                total_budget_sec=0.45,
+            )
+            t0 = time.monotonic()
+            avail_h = kctx_h.is_available()
+            elapsed_h = time.monotonic() - t0
+            self.assertFalse(avail_h)
+            self.assertLess(elapsed_h, 1.2, f"trickling headers exceeded budget: {elapsed_h:.2f}s")
+        finally:
+            srv_h.shutdown()
+            srv_h.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

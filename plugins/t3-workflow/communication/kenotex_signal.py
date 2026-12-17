@@ -1,11 +1,13 @@
 """Optional read-only Kenotex cross-signal adapter with single /health probe & <=2.0s command budget (I-31)."""
+import http.client
 import json
 import os
 from pathlib import Path
+import socket
 import sys
+import threading
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 
 from .contracts import digest, require
 from .group_store import (
@@ -173,40 +175,73 @@ class KenotexCommandContext:
         rem = self._remaining()
         if rem <= 0.03:
             return None
-        url = self.base_url + path
+        parsed = urllib.parse.urlsplit(self.base_url)
+        scheme = (parsed.scheme or "http").lower()
+        host = parsed.hostname
+        if scheme not in ("http", "https") or not host:
+            return None
+        port = parsed.port
+        base_path = parsed.path.rstrip("/")
+        full_path = f"{base_path}{path}" if path.startswith("/") else f"{base_path}/{path}"
         headers = {"Accept": "application/json"}
         # Never transmit Bearer token until /health confirmed identity (C18).
         if authenticated and self.healthy and self.token:
             headers["Authorization"] = f"Bearer {self.token}"
-        req = urllib.request.Request(url, method="GET", headers=headers)
         self.http_calls += 1
+        conn_cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        conn = conn_cls(host, port=port, timeout=max(0.05, min(rem, 0.8)))
+        aborted = threading.Event()
+
+        def _abort():
+            aborted.set()
+            try:
+                sock = getattr(conn, "sock", None)
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+        # Absolute deadline timer covers connect, headers, chunk headers, and body (C26/C28).
+        timer = threading.Timer(max(0.01, rem), _abort)
+        timer.daemon = True
+        timer.start()
         try:
-            with urllib.request.urlopen(req, timeout=min(rem, 0.8)) as resp:
-                if getattr(resp, "status", 200) != 200:
+            conn.request("GET", full_path, headers=headers)
+            resp = conn.getresponse()
+            if aborted.is_set() or resp.status != 200 or self._remaining() <= 0:
+                return None
+            buf = bytearray()
+            read_once = getattr(resp, "read1", resp.read)
+            while len(buf) < 256 * 1024:
+                rem_now = self._remaining()
+                if aborted.is_set() or rem_now <= 0.01:
                     return None
-                # Enforce absolute shared deadline across chunked/trickling body reads (C26).
-                buf = bytearray()
-                raw_fp = getattr(resp, "fp", None)
-                raw_sock = getattr(getattr(raw_fp, "raw", None), "_sock", None)
-                read_once = getattr(resp, "read1", resp.read)
-                while len(buf) < 256 * 1024:
-                    rem_now = self._remaining()
-                    if rem_now <= 0.01:
-                        return None
-                    if raw_sock is not None:
-                        try:
-                            raw_sock.settimeout(max(0.01, rem_now))
-                        except OSError:
-                            pass
-                    chunk = read_once(4096)
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-                if self._remaining() <= 0:
-                    return None
-                return json.loads(buf.decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+                chunk = read_once(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            if aborted.is_set() or self._remaining() <= 0:
+                return None
+            return json.loads(buf.decode("utf-8"))
+        except Exception:
             return None
+        finally:
+            timer.cancel()
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def is_available(self):
         if not self.base_url:

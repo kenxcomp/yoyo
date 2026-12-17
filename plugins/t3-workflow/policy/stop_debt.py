@@ -121,10 +121,10 @@ def _eval_worker_milestone_unreported(repo, group, binding):
             if ev_type == "task.completed":
                 return None
         elif stage == "stage2-calibrated":
-            if ev_stage == 2 and ev_type in ("stage.completed", "task.completed"):
+            if ev_stage == 2 and ev_type in ("stage.completed", "task.completed", "decision.required", "blocked", "failed"):
                 return None
         elif stage == "stage1-planning":
-            if ev_stage == 1 and ev_type in ("stage.completed", "decision.required"):
+            if ev_stage == 1 and ev_type in ("stage.completed", "decision.required", "blocked", "failed"):
                 return None
     hd_flag = " --human-direct --op-key <op-key>" if rec.get("event") else ""
     return {
@@ -237,7 +237,7 @@ def _eval_worker_wake_unacked(repo, group, binding):
                 ),
             }
     for rid, data in receipts["cleanups"]:
-        if not (t_entry.get("cleanupIntent") or {}).get("settled"):
+        if not (t_entry.get("cleanupIntent") or {}).get("settled") and continuation.cleanup_needs_worker_wake(data):
             expected = transport.canonical_wake_tuple(
                 group, task_id=tid, receipt_id=rid, receipt_data=data, is_cleanup=True,
             )

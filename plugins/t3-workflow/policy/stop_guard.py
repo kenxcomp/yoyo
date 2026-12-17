@@ -20,7 +20,7 @@ from communication.group_store import (
 )
 
 BIND_HEADER_RE = re.compile(
-    r"\[t3-bind:(worker|cleanup|dispatcher|lead):([A-Za-z0-9._-]+):([A-Za-z0-9._:/-]+):([0-9a-f]{32})\]"
+    r"\[t3-bind:(worker|cleanup|dispatcher|lead):([A-Za-z0-9._-]+):([A-Za-z0-9._:+/-]+):([0-9a-f]{32})\]"
 )
 UNCONDITIONAL_ALLOW_REASONS = frozenset({
     "USER_CANCELED", "USER_CANCELLED", "CANCELED", "CANCELLED",
@@ -174,7 +174,7 @@ def verify_bind_claim(repo, claim, *, cwd=None):
     if not hmac.compare_digest(expected, token):
         return None
     if role == "worker":
-        parts = dispatch_key.split(":", 1)
+        parts = dispatch_key.rsplit(":", 1)
         if len(parts) != 2:
             return None
         task_id, req_id = parts
@@ -212,7 +212,7 @@ def verify_bind_claim(repo, claim, *, cwd=None):
         except Exception:
             return None
     if role == "cleanup":
-        parts = dispatch_key.split(":", 1)
+        parts = dispatch_key.rsplit(":", 1)
         if len(parts) != 2:
             return None
         task_id, cmd_id = parts

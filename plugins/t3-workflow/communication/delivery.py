@@ -320,7 +320,9 @@ def apply_event_transition(record, event, *, publication=None):
     elif event["event"] == "decision.required":
         if record.get("version") == 2:
             record.pop("planGuard", None)
-            if cmd["stage"] == 1 and not record["authorized"] and event.get("decisionKind") == "plan-approval":
+            ev_dk = event.get("decisionKind")
+            is_legacy_dispatch = int(record.get("dispatchRenderVersion", 1)) < 2
+            if cmd["stage"] == 1 and not record["authorized"] and ev_dk == "plan-approval":
                 root = record["worker"]
                 require("EXISTS=1" in state.workflow(root, "path").splitlines(),
                         "plan-approval decision requires initialized workflow state")
@@ -330,6 +332,17 @@ def apply_event_transition(record, event, *, publication=None):
                 require(bool(guard), "plan-approval decision requires non-empty planGuard")
                 record["planGuard"] = guard
                 record["pauseKind"] = "plan-approval"
+            elif cmd["stage"] == 1 and not record["authorized"] and ev_dk is None and is_legacy_dispatch:
+                # Pre-upgrade grouped Stage 1 dispatch (dispatchRenderVersion < 2) predates decisionKind (C25):
+                # preserve legacy planGuard with pauseKind=None so plan.approve requires matching expectedPlanGuard.
+                record.pop("pauseKind", None)
+                root = record["worker"]
+                if "EXISTS=1" in state.workflow(root, "path").splitlines():
+                    head, current = state.snapshot(root)
+                    require(head == event["head"], "decision does not match HEAD")
+                    guard = state.plan_guard(root, current)
+                    if guard:
+                        record["planGuard"] = guard
             else:
                 record["pauseKind"] = "product-decision"
         elif cmd["stage"] == 1 and not record["authorized"]:

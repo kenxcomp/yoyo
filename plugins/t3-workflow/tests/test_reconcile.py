@@ -894,6 +894,42 @@ class ReconcileSuiteTest(unittest.TestCase):
                              "assistantMessages": ["no attestation"]},
         )
         self.assertEqual(r_conf["action"], "confirm_required")
+        # Round 5 C12: generic task.resolve & plan.approve MUST NOT submit against or close a dispatcher-gate confirm card!
+        with self.assertRaises(ValueError) as ctx_tr:
+            group_commands.submit(self.repo, {
+                "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+                "commandId": "c-bad-tr", "op": "task.resolve", "taskId": "task-1",
+                "decisionId": r_conf["confirmDecisionId"], "choice": "Confirm and apply receipt",
+                "authSource": "user-confirmed", "evidenceRef": "u:bad-tr",
+            }, lead_thread="L1")
+        self.assertIn("reconcile.confirm", str(ctx_tr.exception))
+        with self.assertRaises(ValueError) as ctx_pa:
+            group_commands.submit(self.repo, {
+                "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+                "commandId": "c-bad-pa", "op": "plan.approve", "taskId": "task-1",
+                "decisionId": r_conf["confirmDecisionId"], "expectedHeadSha": self.base_sha,
+                "authSource": "user-confirmed", "evidenceRef": "u:bad-pa",
+            }, lead_thread="L1")
+        self.assertIn("reconcile.confirm", str(ctx_pa.exception))
+        # Confirmation decision MUST remain open so reconcile.confirm succeeds cleanly!
+        self.assertEqual(
+            groups.find_group(self.repo, group_id=self.gid, strict=True)["decisions"][r_conf["confirmDecisionId"]]["status"],
+            "open",
+        )
+        # Queue a stale task.resolve for the prior open worker-pause decision BEFORE crash-after-flow to verify C1 claim guard!
+        open_w_decs = [
+            did for did, d in (groups.find_group(self.repo, group_id=self.gid, strict=True).get("decisions") or {}).items()
+            if d.get("status") == "open" and d.get("originKind", "worker-pause") != "dispatcher-gate"
+        ]
+        stale_tr_cid = None
+        if open_w_decs:
+            stale_tr_cid = "c-stale-tr-before-crash"
+            group_commands.submit(self.repo, {
+                "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+                "commandId": stale_tr_cid, "op": "task.resolve", "taskId": "task-1",
+                "decisionId": open_w_decs[0], "choice": "1",
+                "authSource": "user-confirmed", "evidenceRef": "u:stale-tr",
+            }, lead_thread="L1")
         cid_z = "c-conf-z"
         group_commands.submit(self.repo, {
             "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
@@ -928,6 +964,14 @@ class ReconcileSuiteTest(unittest.TestCase):
                 dispatcher_thread="D1", epoch=1, group_id=self.gid, task_id="task-1",
             )
         self.assertIn("pendingGroupConvergence", str(ctx_fence.exception))
+        # Round 5 C1: while pendingGroupConvergence reserves stale_tr_cid for rejection,
+        # bulk claim skips it and explicit claim rejects it!
+        if stale_tr_cid:
+            bulk_res = group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1)
+            self.assertNotIn(stale_tr_cid, [c["commandId"] for c in bulk_res["claimed"]])
+            with self.assertRaises(ValueError) as ctx_claim_res:
+                group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1, command_id=stale_tr_cid)
+            self.assertIn("pendingGroupConvergence", str(ctx_claim_res.exception))
         # Apply group actions manually (simulating crash AFTER group commit, BEFORE clearing flow pendingGroupConvergence)
         with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g_tx:
             conv_z = _load_rec()["pendingGroupConvergence"]
@@ -953,6 +997,57 @@ class ReconcileSuiteTest(unittest.TestCase):
                              "assistantMessages": ["no attestation"]},
         )
         self.assertEqual(r_dup["action"], "duplicate")
+        if stale_tr_cid:
+            self.assertEqual(
+                groups.find_group(self.repo, group_id=self.gid, strict=True)["commands"][stale_tr_cid]["status"],
+                "rejected",
+            )
+
+        # Round 5 C22: corrupt cont-* missing event.summary raises clean ValueError (NOT KeyError) on direct reconcile!
+        bad_cont_rid = f"cont-{self.gid}-corrupt-nosum"
+        group_store.atomic_write_json(rdir / f"{bad_cont_rid}.json", {
+            "version": 1, "kind": "continuation", "groupId": self.gid, "taskId": "task-1",
+            "receiptId": bad_cont_rid, "request": req,
+            "event": {"v": 1, "stage": 1, "task": "task-1", "request": req, "head": self.base_sha,
+                      "event": "decision.required", "evidenceRef": "incident",
+                      "options": ["A", "B"], "recommendation": "A"},
+        })
+        with self.assertRaises(ValueError):
+            reconcile.reconcile_receipt(
+                self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+                receipt_id=bad_cont_rid,
+                run_observation={"runId": "R99", "status": "completed", "idle": True,
+                                 "triggerSource": "user", "assistantMessages": ["x"]},
+            )
+
+        # Round 5 C25: pre-upgrade grouped Stage 1 dispatch (dispatchRenderVersion < 2) consuming decision.required
+        # WITHOUT decisionKind preserves legacy planGuard (pauseKind=None) instead of coercing to product-decision!
+        (self.worker / "plan-c25.md").write_text("# Legacy Plan\n")
+        _run(["git", "add", "plan-c25.md"], self.worker, env=self.env)
+        _run(["git", "commit", "-m", "legacy plan"], self.worker, env=self.env)
+        c25_head = _run(["git", "rev-parse", "HEAD"], self.worker, env=self.env).stdout.strip()
+        _run(["bash", str(WORKFLOW_SH), "patch", "--file",
+              str(self._wjson("c25-patch", {"taskMeta": {"planDocRef": "plan-c25.md"}}))],
+             self.worker, env=self.env)
+        from communication import delivery
+        legacy_rec = {
+            "version": 2, "groupId": self.gid, "task": "task-1", "worker": str(self.worker),
+            "authorized": False, "direct": False, "command": {"stage": 1, "request": req},
+        }
+        ev_legacy = {
+            "v": 1, "stage": 1, "task": "task-1", "request": req, "head": c25_head,
+            "event": "decision.required", "evidenceRef": "incident",
+            "summary": "Review legacy plan", "options": ["Approve", "Revise"], "recommendation": "Approve",
+        }
+        delivery.apply_event_transition(legacy_rec, ev_legacy)
+        self.assertIsNone(legacy_rec.get("pauseKind"))
+        self.assertTrue(legacy_rec.get("planGuard"))
+        # Contrast: v2 dispatch (dispatchRenderVersion=2) without decisionKind STILL maps to product-decision!
+        v2_rec = dict(legacy_rec, dispatchRenderVersion=2)
+        v2_rec.pop("planGuard", None)
+        delivery.apply_event_transition(v2_rec, ev_legacy)
+        self.assertEqual(v2_rec.get("pauseKind"), "product-decision")
+        self.assertIsNone(v2_rec.get("planGuard"))
 
 
 if __name__ == "__main__":

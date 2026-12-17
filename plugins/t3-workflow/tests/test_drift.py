@@ -148,14 +148,23 @@ class DriftAndWatchdogTest(unittest.TestCase):
             json.dumps({"version": 1, "kind": "pr.published", "groupId": self.gid, "taskId": "t1", "head": "a" * 40}),
             encoding="utf-8",
         )
+        # Round 5 C22: decision.required receipt missing required event.summary / options fails full event validation!
+        (rdir / f"cont-{self.gid}-missing-summary.json").write_text(
+            json.dumps({
+                "version": 1, "kind": "continuation", "groupId": self.gid, "taskId": "t1",
+                "event": {"v": 1, "stage": 1, "task": "t1", "request": "r1", "head": "a" * 40,
+                          "event": "decision.required", "evidenceRef": "incident"},
+            }),
+            encoding="utf-8",
+        )
 
         b = groups.board(self.repo, group_id=self.gid)
-        self.assertGreaterEqual(len(b["group"]["receipts"]["errors"]), 8)
-        self.assertGreaterEqual(len(b["group"]["drift"]["receiptErrors"]), 8)
+        self.assertGreaterEqual(len(b["group"]["receipts"]["errors"]), 9)
+        self.assertGreaterEqual(len(b["group"]["drift"]["receiptErrors"]), 9)
         self.assertEqual(b["group"]["receipts"]["continuations"], [])
         self.assertEqual(b["group"]["receipts"]["publications"], [])
         cands = reconcile.list_candidates(self.repo, group_id=self.gid)
-        self.assertGreaterEqual(len(cands["errors"]), 8)
+        self.assertGreaterEqual(len(cands["errors"]), 9)
         self.assertEqual(cands["candidates"], [])
         debts = stop_debt.evaluate_role_debt(
             self.repo, {"role": "worker", "groupId": self.gid, "taskId": "t1", "threadId": "W1"}

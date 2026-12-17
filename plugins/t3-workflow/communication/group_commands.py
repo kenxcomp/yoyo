@@ -85,6 +85,8 @@ def submit(repo, command, *, payload=None, lead_thread=None):
             dec = (group.get("decisions") or {}).get(command["decisionId"])
             require(dec is not None and dec.get("status") == "open",
                     "decision missing, expired or already resolved")
+            require(dec.get("originKind", "worker-pause") != "dispatcher-gate",
+                    "dispatcher-gate confirmation decision cannot be resolved via task.resolve; use reconcile.confirm")
             if dec.get("taskId") and command.get("taskId"):
                 require(dec["taskId"] == command["taskId"], "decisionId does not belong to taskId")
             if command.get("originReceiptId") and dec.get("originReceiptId"):
@@ -95,6 +97,8 @@ def submit(repo, command, *, payload=None, lead_thread=None):
                 dec = (group.get("decisions") or {}).get(command["decisionId"])
                 require(dec is not None and dec.get("status") == "open",
                         "plan.approve decision missing or not open")
+                require(dec.get("originKind", "worker-pause") != "dispatcher-gate",
+                        "dispatcher-gate confirmation decision cannot be approved via plan.approve; use reconcile.confirm")
                 if dec.get("taskId") and command.get("taskId"):
                     require(dec["taskId"] == command["taskId"], "plan.approve decisionId does not belong to taskId")
                 if dec.get("pauseKind"):
@@ -216,10 +220,10 @@ def _finalize_command_completion(group, cmd, *, status="completed", result_ref=N
         _mark_rejected_launch_task(group, cmd)
     if cmd["op"] in ("task.resolve", "plan.approve") and status == "completed" and cmd.get("decisionId"):
         upsert_or_transition_decision(group, decision_id=cmd["decisionId"], action="resolved",
-                                      command_id=cmd["commandId"])
+                                      command_id=cmd["commandId"], command_op=cmd["op"])
     if cmd["op"] == "reconcile.confirm" and status == "completed" and cmd.get("confirmDecisionId"):
         upsert_or_transition_decision(group, decision_id=cmd["confirmDecisionId"], action="resolved",
-                                      command_id=cmd["commandId"])
+                                      command_id=cmd["commandId"], command_op=cmd["op"])
     refresh_item = None
     if status == "completed" and not cmd.get("completionCounted") and cmd["op"] != "dispatcher.refresh":
         cmd["completionCounted"] = True
@@ -244,8 +248,31 @@ def _transfer_claim_and_permit(cmd, dispatcher_thread, epoch):
     raise ValueError(f"command {cmd.get('commandId')} cannot be claimed in status {cmd['status']}")
 
 
+def _collect_convergence_reserved_reject_commands(repo, group):
+    """Collect queued/recoverable commandIds owned for cancellation by any unfinished pendingGroupConvergence (C1)."""
+    reserved = set()
+    scope_id = group.get("groupScopeId")
+    if not scope_id:
+        return reserved
+    from . import store as flow_store
+    for tid, t_entry in (group.get("tasks") or {}).items():
+        if not isinstance(t_entry, dict) or t_entry.get("transportMode") != "local-v2":
+            continue
+        try:
+            with flow_store.transaction(repo, scope_id, tid, write=False) as rec:
+                conv = rec.get("pendingGroupConvergence") if rec else None
+                if isinstance(conv, dict):
+                    ga = conv.get("groupActions") or {}
+                    for rcid in (ga.get("rejectQueuedCommands") or []):
+                        if isinstance(rcid, str) and rcid:
+                            reserved.add(rcid)
+        except Exception:
+            continue
+    return reserved
+
+
 def claim(repo, *, group_id, dispatcher_thread, epoch, command_id=None, claim_refresh_seq=None):
-    """Disk-first Dispatcher claim & refresh-claim before scanning receipts (I-11, I-17, C3/C19)."""
+    """Disk-first Dispatcher claim & refresh-claim before scanning receipts (I-11, I-17, C1/C3/C19)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
     with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
@@ -265,15 +292,20 @@ def claim(repo, *, group_id, dispatcher_thread, epoch, command_id=None, claim_re
                 item["claimedAt"] = now_iso()
                 group["completedOpsSinceRefresh"] = 0
             claimed_refresh = item
+        reserved_reject = _collect_convergence_reserved_reject_commands(repo, group)
         commands = group.get("commands") or {}
         claimed = []
         if command_id is not None:
             cmd = commands.get(command_id)
             require(cmd is not None, "unknown commandId")
+            require(command_id not in reserved_reject,
+                    f"command {command_id} is reserved for cancellation by unfinished pendingGroupConvergence; run resume-convergence first")
             _transfer_claim_and_permit(cmd, dispatcher_thread, epoch)
             claimed.append(cmd)
         else:
             for cid in sorted(commands.keys(), key=lambda k: commands[k].get("createdAt", "")):
+                if cid in reserved_reject:
+                    continue
                 cmd = commands[cid]
                 if cmd["status"] == "queued":
                     _transfer_claim_and_permit(cmd, dispatcher_thread, epoch)

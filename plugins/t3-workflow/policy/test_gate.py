@@ -3269,6 +3269,7 @@ def record_failure_cause(
                     exit_code=old_rec["exitCode"],
                     duration_ms=old_rec["durationMs"],
                     command=old_rec.get("commandSummary"),
+                    allow_any_runner_profile=(old_rec.get("commandSummary") is None),
                 )
                 src_tier = old_rec.get("actualTier") or old_rec.get("tier") or "task-full"
                 c_hash, c_tier = _classify_corrected(

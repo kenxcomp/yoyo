@@ -148,7 +148,7 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
     for _fn, stem, data in sidecars["cleanups"]:
         if data.get("taskId") != task_id:
             continue
-        if not (entry.get("cleanupIntent") or {}).get("settled"):
+        if not (entry.get("cleanupIntent") or {}).get("settled") and continuation.cleanup_needs_worker_wake(data):
             unconsumed_wake_targets.append((stem, data, True))
 
     for _fn, _stem, data in sidecars["conflicts"]:

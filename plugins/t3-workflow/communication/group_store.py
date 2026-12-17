@@ -403,8 +403,9 @@ CLOSED_TASK_STATUSES = ("settled", "completed", "closed", "rejected")
 
 
 def upsert_or_transition_decision(group, *, decision_id, action, notification=None,
-                                  reason=None, command_id=None, receipt_id=None, run_id=None):
-    """Single decision-lifecycle writer keyed by decisionId + frozen provenance (I-29)."""
+                                  reason=None, command_id=None, receipt_id=None, run_id=None,
+                                  command_op=None):
+    """Single decision-lifecycle writer keyed by decisionId + frozen provenance & originKind ownership (I-29, C12)."""
     decisions = group.setdefault("decisions", {})
     existing = decisions.get(decision_id)
     if action == "open":
@@ -439,6 +440,13 @@ def upsert_or_transition_decision(group, *, decision_id, action, notification=No
         return {"changed": False, "terminal": False, "decision": None}
     if existing.get("status") in TERMINAL_DECISION_STATUSES:
         return {"changed": False, "terminal": True, "decision": existing}
+    if action == "resolved" and command_op is not None:
+        origin = existing.get("originKind", "worker-pause")
+        if origin == "dispatcher-gate":
+            require(command_op == "reconcile.confirm",
+                    f"dispatcher-gate confirmation decision {decision_id} cannot be resolved by {command_op}; use reconcile.confirm")
+        elif command_op == "reconcile.confirm":
+            require(False, f"reconcile.confirm cannot resolve non-dispatcher-gate decision {decision_id}")
     existing["status"] = action
     existing["resolvedAt"] = now_iso()
     for field, val in (("resolutionReason", reason), ("resolvedByCommandId", command_id),

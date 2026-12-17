@@ -532,6 +532,51 @@ class TestInvocationErrorAC8(unittest.TestCase):
         self.assertEqual(res["exitCode"], 0, "short stdout line did not stream live before subprocess exit")
         self.assertIn("LIVE_TICK_1", "".join(chunks))
 
+        # 5. Round 5 C11: real Cargo exit 1 (bad flag) and 101 (bad subcommand), negative build.rs (101),
+        # lowercase Swift error, wrapped/cd runner detection, and archived baseline failureHistory[] reclassification!
+        self.assertTrue(invocation_error.analyze_pre_exec_evidence(
+            "", "error: unexpected argument '--bogus-flag' found\n\nUsage: cargo test [OPTIONS]\n",
+            exit_code=1, duration_ms=40, runner="cargo",
+        )["preExecUsageRejected"])
+        self.assertTrue(invocation_error.analyze_pre_exec_evidence(
+            "", "error: no such command: `bogus-cmd`\n",
+            exit_code=101, duration_ms=40, runner="cargo",
+        )["preExecUsageRejected"])
+        self.assertFalse(invocation_error.analyze_pre_exec_evidence(
+            "", "error: failed to run custom build command for `pkg v0.1.0`\nclang: error: unknown argument: '-fbad'\n",
+            exit_code=101, duration_ms=200, runner="cargo",
+        )["preExecUsageRejected"])
+        self.assertTrue(invocation_error.analyze_pre_exec_evidence(
+            "", "error: Unknown option '--bogus'\nUsage: swift test <options>\n",
+            exit_code=64, duration_ms=50, runner="swift",
+        )["preExecUsageRejected"])
+        self.assertEqual(invocation_error.detect_runner(command="xcrun swift test --bad"), "swift")
+        self.assertEqual(invocation_error.detect_runner(command="timeout 30 pytest --bad"), "pytest")
+        self.assertEqual(invocation_error.detect_runner(command="cd sub && pytest --bad"), "pytest")
+
+        # Archived baseline failureHistory[] record (schema omits commandSummary) -> --reclassify-legacy succeeds!
+        p_f = _cli(self.repo, "record-full-failure", "--command", "python3 -B -m unittest --bogus-hist",
+                   "--tier", "task-full", "--exit-code", "2")
+        self.assertEqual(p_f.returncode, 0, p_f.stderr)
+        p_arch = _cli(self.repo, "record-failure-cause", "--category", "flaky-or-env",
+                      "--summary", "archived legacy", "--prevention", "check flags")
+        self.assertEqual(p_arch.returncode, 0, p_arch.stderr)
+        # Ensure archived record has NO commandSummary (matching baseline schema)
+        st_p = Path(self.repo) / ".git" / "t3-workflow-state.json"
+        st_d = json.loads(st_p.read_text(encoding="utf-8"))
+        st_d["testGate"]["failureHistory"][-1].pop("commandSummary", None)
+        st_p.write_text(json.dumps(st_d), encoding="utf-8")
+        ev_u = Path(self.tmp) / "unittest-legacy-hist.log"
+        ev_u.write_text("option --bogus-hist not recognized\nusage: python3 -m unittest\n", encoding="utf-8")
+        p_recl = _cli(
+            self.repo, "record-failure-cause", "--category", "invocation-error",
+            "--reclassify-legacy", "--evidence-file", str(ev_u),
+            "--corrected-command", "python3 -B -m unittest discover -s .",
+            "--summary", "bad unittest flag", "--prevention", "copy cmd",
+        )
+        self.assertEqual(p_recl.returncode, 0, p_recl.stderr)
+        self.assertTrue(json.loads(p_recl.stdout)["reclassifiedLegacy"])
+
 
 if __name__ == "__main__":
     unittest.main()

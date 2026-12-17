@@ -411,7 +411,7 @@ def apply_group_convergence_actions(group, task_id, conv, *, epoch):
                                           reason=f"confirmed-reconcile:{conv['convergenceId']}")
     for cid in actions.get("rejectQueuedCommands") or []:
         cmd = (group.get("commands") or {}).get(cid)
-        if cmd is not None and cmd.get("status") == "queued":
+        if cmd is not None and cmd.get("status") in ("queued", "claimed"):
             cmd.update(status="rejected", rejectedReason="superseded_by_reconcile", rejectedAt=now_iso())
             for o in group.get("outbox") or []:
                 if o.get("commandId") == cid and is_pending_outbox(o):
@@ -464,6 +464,30 @@ def resume_convergence(repo, *, group_id, task_id, dispatcher_thread, epoch):
             "outbox": format_delivery(ob)}
 
 
+def _assess_generation(rec, receipt, run_observation, *, scope_id, task_id):
+    """Single pure generation-staleness & ordinal assessment shared by pre-auth and write-tx (C1, C14)."""
+    ev = receipt["event"]
+    prior_req, prior_run, prior_rcpt = continuation.resolve_legacy_predecessor(receipt, rec)
+    lkey = receipt.get("logicalKey") or continuation.compute_logical_key(
+        scope_id, task_id, prior_req, prior_run, prior_rcpt, ev["event"], ev["head"]
+    )
+    cur_req = (rec.get("command") or {}).get("request")
+    cur_run = rec.get("run") or ""
+    cur_rcpt = rec.get("receipt") or ""
+    obs_ord = run_observation.get("runOrdinal")
+    cur_ord = run_observation.get("currentRecordRunOrdinal")
+    if cur_ord is None:
+        cur_ord = rec.get("lastRunOrdinal")
+    stale = (prior_req != cur_req or prior_run != cur_run or prior_rcpt != cur_rcpt)
+    if not stale and obs_ord is not None and cur_ord is not None and obs_ord <= cur_ord:
+        stale = True
+    return {
+        "stale": stale, "logicalKey": lkey,
+        "priorReq": prior_req, "priorRun": prior_run, "priorRcpt": prior_rcpt,
+        "curReq": cur_req, "obsOrd": obs_ord, "curOrd": cur_ord,
+    }
+
+
 def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
                       receipt_id, run_observation, publication=None,
                       confirm_command_id=None, _simulate_crash_after_flow=False):
@@ -473,8 +497,11 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
     scope_id = existing["groupScopeId"]
     rpath, receipt = continuation.find_receipt_by_id(repo, group_id, receipt_id)
     require(receipt is not None and rpath is not None, f"unknown receiptId: {receipt_id}")
-    require(receipt.get("taskId") == task_id, "receiptId does not belong to taskId")
     is_pub = receipt.get("kind") == "pr.published" or rpath.name.startswith(f"pub-{group_id}-")
+    is_cont = receipt.get("kind") == "continuation" or rpath.name.startswith(f"cont-{group_id}-")
+    khint = "pr.published" if is_pub else ("continuation" if is_cont else "result")
+    receipt = continuation.validate_receipt_shape(receipt, kind_hint=khint)
+    require(receipt.get("taskId") == task_id, "receiptId does not belong to taskId")
     p_dig = receipt.get("payloadDigest") or continuation.canonical_payload_digest(receipt.get("event") or receipt)
     receipt = dict(receipt, receiptId=receipt.get("receiptId") or receipt_id, payloadDigest=p_dig)
     observed_run_id = (run_observation or {}).get("runId")
@@ -511,27 +538,13 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
             notif, ob = apply_group_convergence_actions(group, task_id, conv, epoch=epoch)
             action_out = "resumed_convergence"
         else:
-            # Check predecessor staleness BEFORE sibling conflict arbitration so superseded siblings always record late-conflict (C14).
+            # Check predecessor staleness BEFORE sibling conflict arbitration so superseded siblings always record late-conflict (C1, C14).
             conflicting_siblings = []
             if not is_pub:
-                ev0 = receipt["event"]
-                p_req0, p_run0, p_rcpt0 = continuation.resolve_legacy_predecessor(receipt, pre_snap)
-                lkey0 = receipt.get("logicalKey") or continuation.compute_logical_key(
-                    scope_id, task_id, p_req0, p_run0, p_rcpt0, ev0["event"], ev0["head"]
-                )
-                cur_req0 = (pre_snap.get("command") or {}).get("request")
-                cur_run0 = pre_snap.get("run") or ""
-                cur_rcpt0 = pre_snap.get("receipt") or ""
-                obs_ord0 = run_observation.get("runOrdinal")
-                cur_ord0 = run_observation.get("currentRecordRunOrdinal")
-                if cur_ord0 is None:
-                    cur_ord0 = pre_snap.get("lastRunOrdinal")
-                stale0 = (p_req0 != cur_req0 or p_run0 != cur_run0 or p_rcpt0 != cur_rcpt0)
-                if not stale0 and obs_ord0 is not None and cur_ord0 is not None and obs_ord0 <= cur_ord0:
-                    stale0 = True
-                if stale0:
+                gen0 = _assess_generation(pre_snap, receipt, run_observation, scope_id=scope_id, task_id=task_id)
+                if gen0["stale"]:
                     lp, _ = continuation.record_late_conflict(
-                        repo, group_id=group_id, task_id=task_id, logical_key=lkey0,
+                        repo, group_id=group_id, task_id=task_id, logical_key=gen0["logicalKey"],
                         receipt_id=receipt["receiptId"], payload_digest=p_dig,
                         reason="stale_predecessor_or_non_monotonic_ordinal",
                         observed_run_id=observed_run_id,
@@ -539,7 +552,7 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
                     raise ValueError(f"late receipt rejected against current generation (audit: {lp.name})")
                 conflicting_siblings = continuation.list_conflicting_siblings(
                     repo, group_id=group_id, task_id=task_id,
-                    logical_key=lkey0, payload_digest=p_dig, receipt_id=receipt["receiptId"],
+                    logical_key=gen0["logicalKey"], payload_digest=p_dig, receipt_id=receipt["receiptId"],
                 )
 
             confirm_cmd, confirm_settlement = None, None
@@ -656,23 +669,15 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
                             rec["pendingGroupConvergence"] = conv
                             action_out = "published"
                         else:
-                            # Branch B generation fence FIRST, then sibling conflict check (I-28, C14).
+                            # Branch B generation fence FIRST, then sibling conflict check (I-28, C1, C14).
                             ev = receipt["event"]
-                            prior_req, prior_run, prior_rcpt = continuation.resolve_legacy_predecessor(receipt, rec)
-                            lkey = receipt.get("logicalKey") or continuation.compute_logical_key(
-                                scope_id, task_id, prior_req, prior_run, prior_rcpt, ev["event"], ev["head"]
-                            )
-                            cur_req = (rec.get("command") or {}).get("request")
-                            cur_run = rec.get("run") or ""
-                            cur_rcpt = rec.get("receipt") or ""
-                            obs_ord = run_observation.get("runOrdinal")
-                            cur_ord = run_observation.get("currentRecordRunOrdinal")
-                            if cur_ord is None:
-                                cur_ord = rec.get("lastRunOrdinal")
-                            stale = (prior_req != cur_req or prior_run != cur_run or prior_rcpt != cur_rcpt)
-                            if not stale and obs_ord is not None and cur_ord is not None and obs_ord <= cur_ord:
-                                stale = True
-                            if stale:
+                            gen = _assess_generation(rec, receipt, run_observation, scope_id=scope_id, task_id=task_id)
+                            lkey = gen["logicalKey"]
+                            cur_req = gen["curReq"]
+                            prior_rcpt = gen["priorRcpt"]
+                            obs_ord = gen["obsOrd"]
+                            cur_ord = gen["curOrd"]
+                            if gen["stale"]:
                                 lp, _ = continuation.record_late_conflict(
                                     repo, group_id=group_id, task_id=task_id, logical_key=lkey,
                                     receipt_id=receipt["receiptId"], payload_digest=p_dig,
