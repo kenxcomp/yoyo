@@ -478,6 +478,107 @@ class StopGuardSuiteTest(unittest.TestCase):
         self.assertIn("--incident '<path-to-plan-approval-incident.json>'", c7_debts[0]["remedyCommand"])
         self.assertIn("'--op-key'" if False else "--op-key '<op-key>'", c7_debts[0]["remedyCommand"])
 
+        # Cycle 2 Round 2 C2: structured JSONL attribution for Codex response_item.payload & spoof isolation!
+        codex_disp_transcript = self.tmp / "codex-disp-transcript.jsonl"
+        codex_disp_transcript.write_text(
+            json.dumps({
+                "type": "response_item",
+                "payload": {
+                    "type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": f"{disp_hdr}\n{{\"kind\":\"dispatcher.init\"}}"}],
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+        stop_guard.handle_stop(
+            self.repo, harness="codex",
+            payload={"session_id": "codex-disp-1", "cwd": str(self.repo), "turn_id": "T-cd",
+                     "transcript_path": str(codex_disp_transcript)},
+        )
+        sp_cd, _ = stop_guard._session_paths(self.repo, "codex", "codex-disp-1")
+        self.assertEqual(json.loads(sp_cd.read_text())["role"], "dispatcher")
+        # Outbound tool output containing [t3-bind:dispatcher:...] or plain unattributed text MUST NOT bind!
+        spoof_transcript = self.tmp / "spoof-outbound.jsonl"
+        spoof_transcript.write_text(
+            "\n".join([
+                json.dumps({"role": "user", "content": f"Here is a copied T3_FLOW_BIND_TOKEN={lead_tok}"}),
+                json.dumps({"type": "response_item", "payload": {
+                    "type": "function_call_output", "output": f"hostCall {disp_hdr}",
+                }}),
+                f"raw unattributed line {disp_hdr}",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        stop_guard.handle_stop(
+            self.repo, harness="codex",
+            payload={"session_id": "codex-spoof-1", "cwd": str(self.repo), "turn_id": "T-sp",
+                     "transcript_path": str(spoof_transcript)},
+        )
+        sp_spoof, _ = stop_guard._session_paths(self.repo, "codex", "codex-spoof-1")
+        self.assertFalse(sp_spoof.exists())
+
+        # Cycle 2 Round 2 C3: (a) worker drift marker does NOT stay alive on Dispatcher-side unconsumed_result_receipt;
+        # (b) rotated old Dispatcher D1 marker does NOT re-fire when D2 has live outbox debt!
+        # Give t1 a fresh unconsumed result-* receipt AND an acked wake so Worker has ZERO live debt while task has unconsumed_result_receipt!
+        c3_head = _run(["git", "rev-parse", "HEAD"], self.worker, env=self.env).stdout.strip()
+        cur_state["stage"] = "stage1-planning"
+        wf_path.write_text(json.dumps(cur_state))
+        with flow_store.transaction(self.repo, self.scope, "t1", write=True) as f_c3:
+            f_c3["authorized"] = True
+            f_c3.pop("event", None)
+            f_c3.pop("receipt", None)
+            f_c3.pop("sidecarReceiptId", None)
+            f_c3["command"] = {"v": 1, "task": "t1", "op": "task.start", "stage": 1,
+                               "channel": "message", "request": "req-c3-worker", "head": c3_head, "tier": "standard"}
+        c3_ev = {"v": 1, "stage": 1, "task": "t1", "request": "req-c3-worker", "head": c3_head,
+                 "event": "stage.completed", "evidenceRef": "plan"}
+        c3_dig = continuation.canonical_payload_digest(c3_ev)
+        c3_rid = f"result-{self.gid}-t1-req-c3-worker"
+        group_store.atomic_write_json(group_store.receipts_dir(self.repo) / f"{c3_rid}.json", {
+            "version": 1, "groupId": self.gid, "taskId": "t1", "receiptId": c3_rid,
+            "request": "req-c3-worker", "workerThreadId": "W1", "payloadDigest": c3_dig, "event": c3_ev,
+        })
+        g_c3 = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        w_wake_c3 = transport.build_worker_wake(
+            g_c3, task_id="t1", receipt_id=c3_rid, receipt_digest=c3_dig,
+            wake_kind="result", request_id="req-c3-worker",
+        )
+        continuation.write_wake_ack(
+            self.repo, group_id=self.gid, task_id="t1", receipt_id=c3_rid,
+            receipt_digest=c3_dig, target_thread=g_c3["activeDispatcherThreadId"],
+            epoch=g_c3["epoch"], client_request_id=w_wake_c3["clientRequestId"], via="host",
+        )
+        # Worker has ZERO live debt, while compute_task_drift reports unconsumed_result_receipt for Dispatcher!
+        self.assertEqual(stop_debt.evaluate_role_debt(self.repo, w_bind), [])
+        stale_w_drift = stop_guard._drift_marker_path(self.repo, self.gid, "worker-t1")
+        group_store.atomic_write_json(stale_w_drift, {
+            "version": 1, "groupId": self.gid, "role": "worker", "taskId": "t1", "threadId": "W1",
+            "debts": [{"debtCode": "worker_wake_unacked"}],
+        })
+        td_c3 = drift.compute_task_drift(self.repo, g_c3, "t1", g_c3["tasks"]["t1"])
+        td_c3_codes = [d["code"] for d in td_c3["drifts"]]
+        self.assertIn("unconsumed_result_receipt", td_c3_codes)
+        self.assertNotIn("stop_breaker_tripped", td_c3_codes)
+        stale_w_drift.unlink()
+        # Old Dispatcher D1 marker MUST NOT fire after rotation to D2 even when D2 has live outbox debt!
+        with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g_d2:
+            g_d2.setdefault("outbox", []).append({
+                "outboxId": "ob-d2-live", "kind": "notification.deliver", "businessKey": "n:d2",
+                "targetThreadId": "L1", "epoch": g_d2["epoch"], "ownerRole": "dispatcher",
+                "deliveryClientRequestId": "cid-d2-live", "frozenPayload": {"kind": "milestone"},
+                "acked": False, "createdAt": group_store.now_iso(),
+            })
+        stale_d1_drift = stop_guard._drift_marker_path(self.repo, self.gid, "dispatcher-D1")
+        group_store.atomic_write_json(stale_d1_drift, {
+            "version": 1, "groupId": self.gid, "role": "dispatcher", "threadId": "D1",
+            "debts": [{"debtCode": "dispatcher_outbox_unacked"}],
+        })
+        g_d2_now = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        self.assertEqual(g_d2_now["activeDispatcherThreadId"], "D2")
+        gd_d2 = drift.compute_group_drift(self.repo, g_d2_now)
+        self.assertNotIn("stop_breaker_tripped_group", [d["code"] for d in gd_d2["groupDrifts"]])
+        stale_d1_drift.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -399,7 +399,11 @@ def consume(record, event, *, host, thread, run, channel, idle, status, publicat
             record["receiptPayloadDigest"] = p_dig
         return {"action": "duplicate"}
     if repo is not None and record.get("groupId"):
-        from .continuation import assert_no_receipt_conflict, compute_logical_key
+        from .continuation import assert_no_receipt_conflict, compute_logical_key, is_receipt_rejected
+        require(
+            not is_receipt_rejected(record, receipt_id=sidecar_rid),
+            f"receipt {sidecar_rid} was explicitly rejected via reconcile.confirm",
+        )
         lkey = compute_logical_key(
             record.get("groupScopeId", ""), record["task"], cmd["request"],
             record.get("run") or "", "", event["event"], event["head"],
@@ -407,7 +411,7 @@ def consume(record, event, *, host, thread, run, channel, idle, status, publicat
         assert_no_receipt_conflict(
             repo, group_id=record["groupId"], task_id=record["task"], request_id=cmd["request"],
             logical_key=lkey, payload_digest=p_dig,
-            prior_receipt="", observed_run_id=run,
+            prior_receipt="", observed_run_id=run, record=record,
         )
     action = apply_event_transition(record, event, publication=publication)
     record.update(event=event["event"], receivedHead=event["head"], receipt=token)

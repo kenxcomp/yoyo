@@ -207,7 +207,7 @@ def _eval_worker_wake_unacked(repo, group, binding):
         if isinstance(s, dict) and s.get("receiptId")
     }
     for rid, data in receipts["events"]:
-        if continuation.classify_receipt_state(data, rec) != "actionable":
+        if continuation.classify_receipt_state(data, rec, receipt_id=rid) != "actionable":
             continue
         expected = transport.canonical_wake_tuple(
             group, task_id=tid, receipt_id=rid, receipt_data=data, is_cleanup=False,
@@ -228,7 +228,7 @@ def _eval_worker_wake_unacked(repo, group, binding):
                 ),
             }
     for rid, data in receipts["pubs"]:
-        if continuation.classify_receipt_state(data, rec) != "actionable":
+        if continuation.classify_receipt_state(data, rec, receipt_id=rid) != "actionable":
             continue
         expected = transport.canonical_wake_tuple(
             group, task_id=tid, receipt_id=rid, receipt_data=data, is_cleanup=False,

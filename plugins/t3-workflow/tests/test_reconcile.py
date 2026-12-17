@@ -1137,16 +1137,17 @@ class ReconcileSuiteTest(unittest.TestCase):
         self.assertEqual(v2_rec.get("pauseKind"), "product-decision")
         self.assertIsNone(v2_rec.get("planGuard"))
 
-        # Cycle 2 C1: `result --pr-published` with publishStatus=='published' and EMPTY prUrl MUST fail with zero pub-* created!
-        _run(["bash", str(WORKFLOW_SH), "patch", "--file", str(self._wjson("empty-pr", {
-            "taskMeta": {"publishAuthorized": True},
-            "crState": {"publishStatus": "published", "prUrl": ""},
-        }))], self.worker, env=self.env)
-        pubs_before = sorted(p.name for p in rdir.glob(f"pub-{self.gid}-*.json"))
-        p_empty_pr = self._flow(self.worker, "result", "--request", req, "--thread", "W1", "--pr-published", ok=False)
-        self.assertNotEqual(p_empty_pr.returncode, 0)
-        self.assertIn("https://", p_empty_pr.stderr)
-        self.assertEqual(sorted(p.name for p in rdir.glob(f"pub-{self.gid}-*.json")), pubs_before)
+        # Cycle 2 C1: `result --pr-published` with empty, hostless, or whitespace-padded prUrl MUST fail with zero pub-* created!
+        for bad_pr_url in ("", "https://", " https://github.com/o/r/pull/1 "):
+            _run(["bash", str(WORKFLOW_SH), "patch", "--file", str(self._wjson("bad-pr", {
+                "taskMeta": {"publishAuthorized": True},
+                "crState": {"publishStatus": "published", "prUrl": bad_pr_url},
+            }))], self.worker, env=self.env)
+            pubs_before = sorted(p.name for p in rdir.glob(f"pub-{self.gid}-*.json"))
+            p_empty_pr = self._flow(self.worker, "result", "--request", req, "--thread", "W1", "--pr-published", ok=False)
+            self.assertNotEqual(p_empty_pr.returncode, 0, bad_pr_url)
+            self.assertIn("https://", p_empty_pr.stderr, bad_pr_url)
+            self.assertEqual(sorted(p.name for p in rdir.glob(f"pub-{self.gid}-*.json")), pubs_before)
 
         # Cycle 2 C4: legacy baseline unbound plan.approve retry (pauseKind=None, planGuard set, no authorizedBy) succeeds!
         with flow_store.transaction(self.repo, self.scope, "task-1", write=True) as f_c4:
@@ -1216,26 +1217,156 @@ class ReconcileSuiteTest(unittest.TestCase):
             [c["receiptId"] for c in reconcile.list_candidates(self.repo, group_id=self.gid)["candidates"]],
         )
 
-        # Cycle 2 C8: submit targeting a decision scheduled in pendingGroupConvergence.closeDecisions fails closed!
+        # Cycle 2 Round 2 C6: (a) crash-safe two-phase reject on a legacy normal result-* (no internal receiptId),
+        # blocks delivery.consume(), clears list_candidates/drift/stop_debt, and does NOT block sibling candidates!
+        req_c6b = "req-c6b-norm"
+        with flow_store.transaction(self.repo, self.scope, "task-1", write=True) as f_c6b:
+            f_c6b["run"] = "R-C6B-INIT"
+            f_c6b.pop("receipt", None)
+            f_c6b.pop("sidecarReceiptId", None)
+            f_c6b.pop("event", None)
+            f_c6b["command"] = {"v": 1, "task": "task-1", "op": "task.start", "stage": 1,
+                                "channel": "message", "request": req_c6b, "head": c25_head, "tier": "standard"}
+        norm_ev = {
+            "v": 1, "stage": 1, "task": "task-1", "request": req_c6b, "head": c25_head,
+            "event": "decision.required", "evidenceRef": "incident",
+            "summary": "Legacy result reject?", "options": ["X", "Y"], "recommendation": "X",
+        }
+        norm_path = continuation.normal_result_path(self.repo, self.gid, "task-1", req_c6b)
+        norm_rid = norm_path.stem
+        # Deliberately omit internal "receiptId" key to simulate baseline result-* sidecar!
+        group_store.atomic_write_json(norm_path, {
+            "version": 1, "groupId": self.gid, "taskId": "task-1", "request": req_c6b,
+            "workerThreadId": "W1", "payloadDigest": continuation.canonical_payload_digest(norm_ev),
+            "event": norm_ev,
+        })
+        conf_n = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=norm_rid,
+            run_observation={"runId": "R-C6B-NORM", "status": "completed", "idle": True,
+                             "triggerSource": "user", "assistantMessages": ["no att"]},
+        )
+        self.assertEqual(conf_n["action"], "confirm_required")
+        cid_rejn = "c-conf-reject-norm"
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+            "commandId": cid_rejn, "op": "reconcile.confirm", "taskId": "task-1",
+            "confirmDecisionId": conf_n["confirmDecisionId"],
+            "receiptId": norm_rid, "payloadDigest": continuation.canonical_payload_digest(norm_ev),
+            "observedRunId": "R-C6B-NORM", "expectedHeadSha": c25_head,
+            "decision": "reject", "authSource": "user-confirmed", "evidenceRef": "u:rejn",
+        }, lead_thread="L1")
+        group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1, command_id=cid_rejn)
+        # Crash after flow commit on reject MUST leave pendingGroupConvergence and open confirmDecisionId!
+        with self.assertRaises(RuntimeError):
+            reconcile.reconcile_receipt(
+                self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+                receipt_id=norm_rid, confirm_command_id=cid_rejn, _simulate_crash_after_flow=True,
+                run_observation={"runId": "R-C6B-NORM", "status": "completed", "idle": True,
+                                 "triggerSource": "user", "assistantMessages": ["no att"]},
+            )
+        self.assertIsNotNone(_load_rec().get("pendingGroupConvergence"))
+        self.assertEqual(
+            groups.find_group(self.repo, group_id=self.gid, strict=True)["decisions"][conf_n["confirmDecisionId"]]["status"],
+            "open",
+        )
+        # Retrying reconcile_receipt resumes convergence cleanly and closes confirmDecisionId + confirmCommandId!
+        res_rejn = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=norm_rid, confirm_command_id=cid_rejn,
+            run_observation={"runId": "R-C6B-NORM", "status": "completed", "idle": True,
+                             "triggerSource": "user", "assistantMessages": ["no att"]},
+        )
+        self.assertEqual(res_rejn["action"], "resumed_convergence")
+        self.assertIsNone(_load_rec().get("pendingGroupConvergence"))
+        g_after_rejn = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        self.assertEqual(g_after_rejn["decisions"][conf_n["confirmDecisionId"]]["status"], "resolved")
+        self.assertEqual(g_after_rejn["commands"][cid_rejn]["status"], "completed")
+        # Legacy result-* without internal receiptId MUST be excluded from list_candidates, drift, and delivery.consume()!
+        self.assertNotIn(norm_rid, [c["receiptId"] for c in reconcile.list_candidates(self.repo, group_id=self.gid)["candidates"]])
+        td_rejn = drift.compute_task_drift(self.repo, g_after_rejn, "task-1", g_after_rejn["tasks"]["task-1"])
+        self.assertNotIn("unconsumed_result_receipt", [d["code"] for d in td_rejn["drifts"]])
+        with self.assertRaises(ValueError) as ctx_cons_rej:
+            rec_c6b = _load_rec()
+            delivery.consume(
+                rec_c6b, norm_ev, host=rec_c6b["host"], thread="W1", run="R-C6B-INIT",
+                channel="message", idle=True, status="completed", repo=self.repo,
+            )
+        self.assertIn("rejected", str(ctx_cons_rej.exception))
+        # Rejected normal result-* MUST NOT block a sibling candidate under the same logicalKey!
+        lkey_c6b = continuation.compute_logical_key(
+            self.scope, "task-1", req_c6b, "R-C6B-INIT", "", "decision.required", c25_head,
+        )
+        sib_ev = dict(norm_ev, summary="Alternative sibling after reject")
+        sib_dig = continuation.canonical_payload_digest(sib_ev)
+        self.assertEqual(
+            continuation.list_conflicting_siblings(
+                self.repo, group_id=self.gid, task_id="task-1",
+                logical_key=lkey_c6b, payload_digest=sib_dig, receipt_id="cont-other",
+                record=_load_rec(),
+            ),
+            [],
+        )
+
+        # Cycle 2 C8 (Round 1 + Round 2): submit/claim/resume guard covers closeDecisions, supersededWorkerDecisionId,
+        # AND implicit task-bound plan.approve (NO decisionId)!
         with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g_c8:
             g_c8["decisions"]["dec-closing-c8"] = {
                 "decisionId": "dec-closing-c8", "notificationId": "n-c8", "taskId": "task-1",
                 "status": "open", "options": ["1", "2"], "recommendation": "1", "originKind": "worker-pause",
             }
+            g_c8["decisions"]["dec-sup-c8"] = {
+                "decisionId": "dec-sup-c8", "notificationId": "n-c8-sup", "taskId": "task-1",
+                "status": "open", "options": ["1", "2"], "recommendation": "1", "originKind": "worker-pause",
+            }
+            # Pre-existing queued commands BEFORE convergence crash: implicit plan.approve + task.resolve on sup_did
+            g_c8["commands"]["c-pre-implicit-plan"] = {
+                "commandId": "c-pre-implicit-plan", "op": "plan.approve", "taskId": "task-1",
+                "decisionId": None, "status": "queued", "createdAt": group_store.now_iso(),
+            }
+            g_c8["commands"]["c-pre-sup-resolve"] = {
+                "commandId": "c-pre-sup-resolve", "op": "task.resolve", "taskId": "task-1",
+                "decisionId": "dec-sup-c8", "status": "queued", "createdAt": group_store.now_iso(),
+            }
         with flow_store.transaction(self.repo, self.scope, "task-1", write=True) as f_c8:
             f_c8["pendingGroupConvergence"] = {
                 "convergenceId": "conv-c8",
+                "closesTaskPause": True,
+                "confirmSettlement": {"supersededWorkerDecisionId": "dec-sup-c8"},
                 "groupActions": {"closeDecisions": [{"decisionId": "dec-closing-c8", "action": "superseded"}],
-                                 "rejectQueuedCommands": []},
+                                 "rejectQueuedCommands": [], "notification": None},
             }
-        with self.assertRaises(ValueError) as ctx_c8:
+        # 1) Explicit task.resolve targeting closeDecisions OR supersededWorkerDecisionId fails closed on submit
+        for bad_did, cid_bad in (("dec-closing-c8", "c-c8-closing"), ("dec-sup-c8", "c-c8-sup")):
+            with self.assertRaises(ValueError) as ctx_c8:
+                group_commands.submit(self.repo, {
+                    "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+                    "commandId": cid_bad, "op": "task.resolve", "taskId": "task-1",
+                    "decisionId": bad_did, "choice": "1",
+                    "authSource": "user-confirmed", "evidenceRef": "u:c8",
+                }, lead_thread="L1")
+            self.assertIn("pendingGroupConvergence", str(ctx_c8.exception))
+        # 2) Implicit plan.approve (NO decisionId) fails closed on submit!
+        with self.assertRaises(ValueError) as ctx_c8_imp:
             group_commands.submit(self.repo, {
                 "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
-                "commandId": "c-c8-closing", "op": "task.resolve", "taskId": "task-1",
-                "decisionId": "dec-closing-c8", "choice": "1",
-                "authSource": "user-confirmed", "evidenceRef": "u:c8",
+                "commandId": "c-c8-implicit-plan", "op": "plan.approve", "taskId": "task-1",
+                "expectedHeadSha": c25_head, "authSource": "user-confirmed", "evidenceRef": "u:c8-imp",
             }, lead_thread="L1")
-        self.assertIn("pendingGroupConvergence", str(ctx_c8.exception))
+        self.assertIn("pendingGroupConvergence", str(ctx_c8_imp.exception))
+        # 3) Pre-existing queued implicit plan.approve & sup-did task.resolve are skipped/blocked by claim(),
+        #    and rejected cleanly on resume_convergence!
+        bulk_c8 = group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1)
+        claimed_c8_ids = [c["commandId"] for c in bulk_c8["claimed"]]
+        self.assertNotIn("c-pre-implicit-plan", claimed_c8_ids)
+        self.assertNotIn("c-pre-sup-resolve", claimed_c8_ids)
+        for pre_cid in ("c-pre-implicit-plan", "c-pre-sup-resolve"):
+            with self.assertRaises(ValueError):
+                group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1, command_id=pre_cid)
+        reconcile.resume_convergence(self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1)
+        g_post_c8 = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        self.assertEqual(g_post_c8["commands"]["c-pre-implicit-plan"]["status"], "rejected")
+        self.assertEqual(g_post_c8["commands"]["c-pre-sup-resolve"]["status"], "rejected")
 
 
 if __name__ == "__main__":

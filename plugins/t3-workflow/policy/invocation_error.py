@@ -157,7 +157,22 @@ def detect_runner(exec_argv=None, command=None):
                 if t == "--":
                     idx += 1
                     break
-                if t in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                if t in ("-S", "--split-string") and idx + 1 < len(tokens):
+                    try:
+                        expanded = shlex.split(tokens[idx + 1])
+                    except ValueError:
+                        expanded = tokens[idx + 1].split()
+                    tokens = tokens[:idx] + expanded + tokens[idx + 2:]
+                    continue
+                if t.startswith("--split-string=") or (t.startswith("-S") and len(t) > 2):
+                    raw_s = t.split("=", 1)[1] if t.startswith("--split-string=") else t[2:]
+                    try:
+                        expanded = shlex.split(raw_s)
+                    except ValueError:
+                        expanded = raw_s.split()
+                    tokens = tokens[:idx] + expanded + tokens[idx + 1:]
+                    continue
+                if t in ("-u", "--unset", "-C", "--chdir"):
                     idx += 2
                     continue
                 if t.startswith("-") or _ENV_ASSIGN_RE.match(t):
@@ -257,21 +272,52 @@ def detect_runner(exec_argv=None, command=None):
             return sub
         return "wrapper"
     if re.match(r"^python(?:\d+(?:\.\d+)*)?$", prog):
-        # Only direct `python -m unittest` or `python -m pytest` have runner-owned CLI parsing;
-        # `python -c ...` and `python script.py` execute user/test code and count as wrapper!
+        # Only direct `python -m unittest` or `python -m pytest` (including combined short flags like `-Bm`)
+        # have runner-owned CLI parsing; `python -c ...` and `python script.py` count as wrapper (C5, C11)!
         j = 0
-        while j < len(rest) and rest[j].startswith("-") and rest[j] not in ("-m", "-c"):
+        while j < len(rest) and rest[j].startswith("-"):
             opt = rest[j]
+            if opt == "--":
+                break
+            if opt == "-c":
+                return "wrapper"
+            if opt == "-m":
+                if j + 1 < len(rest):
+                    mod = rest[j + 1].lower()
+                    if mod == "pytest":
+                        return "pytest"
+                    if mod == "unittest":
+                        return "unittest"
+                return "wrapper"
             if opt in ("-W", "-X", "-Q", "--check-hash-based-pycs") and j + 1 < len(rest):
                 j += 2
-            else:
-                j += 1
-        if j + 1 < len(rest) and rest[j] == "-m":
-            mod = rest[j + 1].lower()
-            if mod == "pytest":
-                return "pytest"
-            if mod == "unittest":
-                return "unittest"
+                continue
+            if not opt.startswith("--") and len(opt) > 2:
+                # Inspect combined short flags (e.g. `-Bm unittest`, `-IBm pytest`, `-Bc '...'`).
+                flags = opt[1:]
+                found_mod = None
+                for k_idx, ch in enumerate(flags):
+                    if ch == "c":
+                        return "wrapper"
+                    if ch in ("W", "X", "Q"):
+                        # Remainder of token is option argument (e.g. -BWignore)
+                        break
+                    if ch == "m":
+                        tail = flags[k_idx + 1:]
+                        if tail:
+                            found_mod = tail.lower()
+                        elif j + 1 < len(rest):
+                            found_mod = rest[j + 1].lower()
+                        else:
+                            return "wrapper"
+                        break
+                if found_mod is not None:
+                    if found_mod == "pytest":
+                        return "pytest"
+                    if found_mod == "unittest":
+                        return "unittest"
+                    return "wrapper"
+            j += 1
         return "wrapper"
     # bash, sh, zsh, make, just, npm, pnpm, yarn, bun, custom scripts -> wrapper (spawn failure proof ONLY)
     return "wrapper"

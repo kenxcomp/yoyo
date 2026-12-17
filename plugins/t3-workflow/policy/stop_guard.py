@@ -397,16 +397,49 @@ def _extract_strings_from_obj(obj, *, skip_keys=()):
 
 
 def _collect_transcript_bind_claims(t_text):
-    """Extract role-scoped transcript claims without letting outbound tool stdout misbind Lead/Dispatcher (C2)."""
+    """Extract harness-attributed transcript claims from structured JSONL only (Claude/Codex/Antigravity) (C2).
+
+    - Lead claims: ONLY `T3_FLOW_BIND_TOKEN=[t3-bind:lead:...]` from tool-result / function_call_output entries.
+    - Inbound role claims (worker/cleanup/dispatcher): ONLY from inbound user/prompt entries (incl. Codex
+      `response_item.payload` user messages); never from tool outputs, assistant messages, or unattributed plain text.
+    """
     if not isinstance(t_text, str) or "[t3-bind:" not in t_text:
         return [], []
     lead_claims = []
-    for m in _LEAD_TOKEN_RE.finditer(t_text):
-        lead_claims.extend(parse_bind_headers(m.group(1)))
-
-    # Parse JSONL transcripts by entry role so outbound tool stdout/hostCall JSON never impersonates inbound prompts.
     inbound_claims = []
-    parsed_jsonl_rows = 0
+
+    def _collect_lead_from_text(txt):
+        if isinstance(txt, str) and "T3_FLOW_BIND_TOKEN=" in txt:
+            for m in _LEAD_TOKEN_RE.finditer(txt):
+                lead_claims.extend(parse_bind_headers(m.group(1)))
+
+    def _collect_inbound_from_text(txt):
+        if isinstance(txt, str) and "[t3-bind:" in txt:
+            for cl in parse_bind_headers(txt):
+                if cl.get("role") in ("worker", "cleanup", "dispatcher"):
+                    inbound_claims.append(cl)
+
+    def _scan_content_blocks(content, *, is_user_container=False):
+        if isinstance(content, str):
+            if is_user_container:
+                _collect_inbound_from_text(content)
+            return
+        if not isinstance(content, list):
+            return
+        for blk in content:
+            if isinstance(blk, str):
+                if is_user_container:
+                    _collect_inbound_from_text(blk)
+                continue
+            if not isinstance(blk, dict):
+                continue
+            btype = str(blk.get("type") or "").lower()
+            if btype in ("tool_result", "tool_response", "function_response", "function_call_output"):
+                for s in _extract_strings_from_obj(blk):
+                    _collect_lead_from_text(s)
+            elif is_user_container and btype in ("text", "input_text"):
+                _collect_inbound_from_text(blk.get("text"))
+
     for line in t_text.splitlines():
         s = line.strip()
         if not (s.startswith("{") and s.endswith("}")):
@@ -417,50 +450,42 @@ def _collect_transcript_bind_claims(t_text):
             continue
         if not isinstance(row, dict):
             continue
-        parsed_jsonl_rows += 1
         row_type = str(row.get("type") or row.get("role") or "").lower()
         msg = row.get("message") if isinstance(row.get("message"), dict) else None
         msg_role = str((msg or {}).get("role") or "").lower()
-        # Skip tool_result / assistant / tool_output rows for non-lead claims!
-        is_user_prompt = False
-        prompt_texts = []
-        if row_type in ("user", "user_prompt", "human", "input") or msg_role == "user":
-            content = (msg or {}).get("content", row.get("content"))
-            # Claude JSONL wraps tool_result blocks inside role=='user' messages; exclude tool_result blocks!
-            if isinstance(content, list):
-                for blk in content:
-                    if isinstance(blk, dict) and blk.get("type") == "tool_result":
-                        continue
-                    if isinstance(blk, dict) and blk.get("type") in ("text", "input_text"):
-                        txt = blk.get("text")
-                        if isinstance(txt, str) and txt:
-                            is_user_prompt = True
-                            prompt_texts.append(txt)
-                    elif isinstance(blk, str) and blk:
-                        is_user_prompt = True
-                        prompt_texts.append(blk)
-            elif isinstance(content, str) and content:
-                is_user_prompt = True
-                prompt_texts.append(content)
+        payload_obj = row.get("payload") if isinstance(row.get("payload"), dict) else None
+
+        # 1. Tool-result / function_call_output entries -> Lead token extraction ONLY
+        if row_type in ("tool_result", "tool_response", "tool", "function_call_output") or msg_role == "tool":
+            for t in _extract_strings_from_obj(row):
+                _collect_lead_from_text(t)
+        for tk in ("tool_response", "toolResponse", "output", "stderr", "stdout"):
+            tv = row.get(tk)
+            if tv is not None:
+                for t in _extract_strings_from_obj(tv):
+                    _collect_lead_from_text(t)
+
+        # 2. Codex JSONL: `{"type": "response_item", "payload": {"type": "message"|"function_call_output", ...}}`
+        if row_type == "response_item" and payload_obj is not None:
+            ptype = str(payload_obj.get("type") or "").lower()
+            prole = str(payload_obj.get("role") or "").lower()
+            if ptype == "function_call_output":
+                for t in _extract_strings_from_obj(payload_obj.get("output")):
+                    _collect_lead_from_text(t)
+            elif ptype == "message" and prole == "user":
+                _scan_content_blocks(payload_obj.get("content"), is_user_container=True)
+            continue
+
+        # 3. Claude / Antigravity user & assistant messages (excluding tool_result blocks from inbound prompts)
+        is_user_msg = (row_type in ("user", "user_prompt", "human", "input") or msg_role == "user")
+        content = (msg or {}).get("content", row.get("content"))
+        _scan_content_blocks(content, is_user_container=is_user_msg)
+
         for pk in ("prompt", "user_prompt", "lastUserInput"):
             pv = row.get(pk)
             if isinstance(pv, str) and pv:
-                is_user_prompt = True
-                prompt_texts.append(pv)
-        if is_user_prompt:
-            for pt in prompt_texts:
-                for cl in parse_bind_headers(pt):
-                    if cl.get("role") in ("worker", "cleanup", "dispatcher"):
-                        inbound_claims.append(cl)
-    if parsed_jsonl_rows == 0:
-        # Plain-text transcript fallback: ignore lines that look like JSON tool output / hostCall envelopes.
-        for line in t_text.splitlines():
-            ls = line.strip()
-            if '"hostCall"' in ls or '"serializedMessage"' in ls or "T3_FLOW_DELIVERY_JSON=" in ls:
-                continue
-            for cl in parse_bind_headers(ls):
-                if cl.get("role") in ("worker", "cleanup", "dispatcher"):
-                    inbound_claims.append(cl)
+                _collect_inbound_from_text(pv)
+
     return lead_claims, inbound_claims
 
 

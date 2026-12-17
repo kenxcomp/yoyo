@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import hashlib
 from pathlib import Path
 import re
+import urllib.parse
 
 from .contracts import digest, require, validate
 
@@ -101,6 +102,31 @@ def _is_safe_receipt_id(receipt_id):
     )
 
 
+def validate_pr_url(pr_url):
+    """Require exact non-whitespace https:// URL with valid hostname (matching Gate 1 exact comparison) (C1)."""
+    require(
+        isinstance(pr_url, str) and bool(pr_url) and pr_url == pr_url.strip(),
+        "prUrl must be a non-empty https:// URL without leading or trailing whitespace",
+    )
+    parsed = urllib.parse.urlsplit(pr_url)
+    require(parsed.scheme == "https" and bool(parsed.hostname), "valid https:// prUrl with hostname required")
+    return pr_url
+
+
+def is_receipt_rejected(record, *, receipt_id=None, payload_digest=None):
+    """Single SSOT check for receipts explicitly rejected via reconcile.confirm(decision='reject') (C6)."""
+    if not isinstance(record, dict):
+        return False
+    for rr in (record.get("rejectedReceipts") or []):
+        if not isinstance(rr, dict):
+            continue
+        if receipt_id and rr.get("receiptId") == receipt_id:
+            return True
+        if payload_digest and rr.get("payloadDigest") == payload_digest and not receipt_id:
+            return True
+    return False
+
+
 def validate_receipt_shape(data, *, kind_hint=None):
     """Fail-soft structural validator for receipt sidecars enforcing kind-specific required fields (C22)."""
     if not isinstance(data, dict):
@@ -138,8 +164,7 @@ def validate_receipt_shape(data, *, kind_hint=None):
     elif eff_kind == "pr.published":
         if not (isinstance(data.get("taskId"), str) and data["taskId"].strip()):
             raise ValueError("publication receipt requires non-empty taskId")
-        if not (isinstance(data.get("prUrl"), str) and data["prUrl"].startswith("https://")):
-            raise ValueError("publication receipt requires https:// prUrl")
+        validate_pr_url(data.get("prUrl"))
         if not (isinstance(data.get("head"), str) and data["head"].strip()):
             raise ValueError("publication receipt requires non-empty head")
     elif eff_kind == "cleanup":
@@ -244,15 +269,12 @@ def _receipt_belongs_to_record_or_history(data, record):
     return False
 
 
-def classify_receipt_state(data, record):
+def classify_receipt_state(data, record, *, receipt_id=None):
     """Single SSOT receipt lifecycle classifier: 'consumed' | 'superseded_stale' | 'actionable' (C24, C6)."""
     if not isinstance(data, dict) or not isinstance(record, dict):
         return "actionable"
-    rid = data.get("receiptId")
-    if rid and any(
-        isinstance(rr, dict) and rr.get("receiptId") == rid
-        for rr in (record.get("rejectedReceipts") or [])
-    ):
+    rid = data.get("receiptId") or receipt_id
+    if rid and is_receipt_rejected(record, receipt_id=rid):
         return "superseded_stale"
     if _already_consumed_for_receipt(data, record):
         return "consumed"
@@ -522,8 +544,8 @@ def publish_human_direct_event(repo, *, group_id, group_scope_id, task_id, reque
 def publish_pr_milestone(repo, *, group_id, group_scope_id, task_id, request_id, worker_thread,
                          stage, head, pr_url, branch, target_branch, record,
                          human_direct=False, op_key=None, receipt_id=None):
-    """Independent PR-published receipt with closed stdout contract (I-30)."""
-    require(isinstance(pr_url, str) and pr_url.startswith("https://"), "valid https:// prUrl required")
+    """Independent PR-published receipt with closed stdout contract (I-30, C1)."""
+    validate_pr_url(pr_url)
     with slot_lock(repo, group_id, task_id, request_id):
         if receipt_id:
             p, existing = find_receipt_by_id(repo, group_id, receipt_id)
@@ -604,8 +626,8 @@ def resolve_legacy_predecessor(receipt, record):
     return req, record.get("run") or "", ""
 
 
-def list_conflicting_siblings(repo, *, group_id, task_id, logical_key, payload_digest, receipt_id=None):
-    """Enumerate sibling cont-* candidates sharing logical_key with a different payloadDigest (C14)."""
+def list_conflicting_siblings(repo, *, group_id, task_id, logical_key, payload_digest, receipt_id=None, record=None):
+    """Enumerate active (non-rejected) sibling cont-* candidates sharing logical_key with a different payloadDigest (C14, C6)."""
     rdir = receipts_dir(repo)
     if not rdir.is_dir():
         return []
@@ -613,9 +635,13 @@ def list_conflicting_siblings(repo, *, group_id, task_id, logical_key, payload_d
     for cp in sorted(rdir.glob(f"cont-{group_id}-{_task_dig(task_id)}-*.json")):
         if cp.is_symlink() or cp.stem == receipt_id:
             continue
+        if record is not None and is_receipt_rejected(record, receipt_id=cp.stem):
+            continue
         try:
             cdata = validate_receipt_shape(read_private_json(cp), kind_hint="continuation")
         except Exception:
+            continue
+        if record is not None and is_receipt_rejected(record, receipt_id=cdata.get("receiptId") or cp.stem):
             continue
         if cdata.get("logicalKey") == logical_key and cdata.get("payloadDigest") != payload_digest:
             siblings.append((cp.stem, cdata))
@@ -624,8 +650,8 @@ def list_conflicting_siblings(repo, *, group_id, task_id, logical_key, payload_d
 
 def assert_no_receipt_conflict(repo, *, group_id, task_id, request_id, logical_key, payload_digest,
                                receipt_id=None, prior_receipt="", observed_run_id=None,
-                               assistant_messages=None, confirmed=False, locked=False):
-    """Shared pre-commit conflict arbitration used by BOTH normal delivery.consume and reconcile.py (I-28, C14)."""
+                               assistant_messages=None, confirmed=False, locked=False, record=None):
+    """Shared pre-commit conflict arbitration used by BOTH normal delivery.consume and reconcile.py (I-28, C14, C6)."""
     from contextlib import nullcontext
     ctx = nullcontext() if locked else slot_lock(repo, group_id, task_id, request_id)
     with ctx:
@@ -637,7 +663,8 @@ def assert_no_receipt_conflict(repo, *, group_id, task_id, request_id, logical_k
             return
         if prior_receipt == "":
             npath = normal_result_path(repo, group_id, task_id, request_id)
-            if npath.is_file() and not npath.is_symlink() and npath.stem != receipt_id:
+            if (npath.is_file() and not npath.is_symlink() and npath.stem != receipt_id
+                    and not (record is not None and is_receipt_rejected(record, receipt_id=npath.stem))):
                 ndata = read_private_json(npath)
                 if isinstance(ndata, dict):
                     ndig = ndata.get("payloadDigest") or canonical_payload_digest(ndata.get("event") or {})
@@ -646,7 +673,7 @@ def assert_no_receipt_conflict(repo, *, group_id, task_id, request_id, logical_k
                         raise ValueError("cross-path conflicting normal result sidecar exists")
         siblings = list_conflicting_siblings(
             repo, group_id=group_id, task_id=task_id,
-            logical_key=logical_key, payload_digest=payload_digest, receipt_id=receipt_id,
+            logical_key=logical_key, payload_digest=payload_digest, receipt_id=receipt_id, record=record,
         )
         if not siblings:
             return

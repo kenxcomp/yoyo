@@ -95,11 +95,11 @@ def list_candidates(repo, *, group_id):
             rec = flows.get(tid) or {}
             rid = data.get("receiptId") or entry.stem
             if data.get("kind") == "pr.published" or entry.name.startswith(f"pub-{group_id}-"):
-                if continuation.classify_receipt_state(data, rec) != "actionable":
+                if continuation.classify_receipt_state(data, rec, receipt_id=rid) != "actionable":
                     continue
                 candidates.append({"kind": "publication", "taskId": tid, "receiptId": rid, "file": entry.name, "receipt": data})
             else:
-                if continuation.classify_receipt_state(data, rec) != "actionable":
+                if continuation.classify_receipt_state(data, rec, receipt_id=rid) != "actionable":
                     continue
                 candidates.append({"kind": data.get("kind") or "result", "taskId": tid, "receiptId": rid, "file": entry.name, "receipt": data})
     return {"groupId": group_id, "epoch": group["epoch"], "candidates": candidates,
@@ -391,6 +391,7 @@ def _build_convergence_plan(group, rec, *, receipt, observed_run_id, is_pub, epo
         "receiptId": rid,
         "observedRunId": observed_run_id,
         "payloadDigest": p_dig,
+        "closesTaskPause": not is_pub,
         "confirmSettlement": confirm_settlement,
         "groupActions": {
             "closeDecisions": [{"decisionId": d, "action": close_action} for d in close_dids],
@@ -408,18 +409,23 @@ def apply_group_convergence_actions(group, task_id, conv, *, epoch):
         upsert_or_transition_decision(group, decision_id=item["decisionId"], action=item["action"],
                                       reason=f"reconcile:{conv['convergenceId']}")
     cs = conv.get("confirmSettlement")
+    sup_did = cs.get("supersededWorkerDecisionId") if isinstance(cs, dict) else None
     if isinstance(cs, dict) and cs.get("confirmCommandId"):
         ccmd = (group.get("commands") or {}).get(cs["confirmCommandId"])
         if ccmd is not None and ccmd.get("status") not in TERMINAL_COMMAND_STATUSES:
-            ccmd.update(status="completed", completedAt=now_iso(), resultRef=conv["convergenceId"])
+            ccmd.update(status="completed", completedAt=now_iso(),
+                        resultRef=cs.get("resultRef") or conv["convergenceId"])
         if cs.get("confirmDecisionId"):
             upsert_or_transition_decision(group, decision_id=cs["confirmDecisionId"],
-                                          action="resolved", command_id=cs["confirmCommandId"])
-        sup_did = cs.get("supersededWorkerDecisionId")
-        if sup_did:
-            upsert_or_transition_decision(group, decision_id=sup_did, action="resolved-externally",
-                                          reason=f"confirmed-reconcile:{conv['convergenceId']}")
+                                          action="resolved", command_id=cs["confirmCommandId"],
+                                          command_op="reconcile.confirm", reason=cs.get("reason"))
+    if sup_did:
+        upsert_or_transition_decision(group, decision_id=sup_did, action="resolved-externally",
+                                      reason=f"confirmed-reconcile:{conv['convergenceId']}")
     closing_dids = {item.get("decisionId") for item in (actions.get("closeDecisions") or []) if item.get("decisionId")}
+    if sup_did:
+        closing_dids.add(sup_did)
+    closes_task_pause = (bool(closing_dids) or conv.get("closesTaskPause") is True) and conv.get("kind") != "reject_receipt"
     for cid, cmd in (group.get("commands") or {}).items():
         if not isinstance(cmd, dict):
             continue
@@ -428,11 +434,22 @@ def apply_group_convergence_actions(group, task_id, conv, *, epoch):
             cmd.get("op") in ("task.resolve", "plan.approve")
             and cmd.get("decisionId") in closing_dids
         )
-        if (planned_reject or targets_closing_dec) and cmd.get("status") in ("queued", "claimed"):
+        targets_implicit_plan = (
+            closes_task_pause
+            and cmd.get("op") == "plan.approve"
+            and not cmd.get("decisionId")
+            and cmd.get("taskId") == task_id
+        )
+        if (planned_reject or targets_closing_dec or targets_implicit_plan) and cmd.get("status") in ("queued", "claimed"):
             cmd.update(status="rejected", rejectedReason="superseded_by_reconcile", rejectedAt=now_iso())
             for o in group.get("outbox") or []:
                 if o.get("commandId") == cid and is_pending_outbox(o):
                     o["state"] = "superseded"
+    if actions.get("notification") is None:
+        task = (group.get("tasks") or {}).get(task_id)
+        if isinstance(task, dict):
+            task.pop("pendingContinuationCheck", None)
+        return None, None
     notif = dict(actions["notification"])
     nid = notif["notificationId"]
     notes = group.setdefault("notifications", {})
@@ -575,9 +592,12 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
                 conflicting_siblings = continuation.list_conflicting_siblings(
                     repo, group_id=group_id, task_id=task_id,
                     logical_key=gen0["logicalKey"], payload_digest=p_dig, receipt_id=receipt["receiptId"],
+                    record=pre_snap,
                 )
 
             confirm_cmd, confirm_settlement = None, None
+            confirm_decision_action = "apply"
+            confirm_reject_conv = None
             if confirm_command_id:
                 ccmd, cfrozen = authorize_command(
                     repo, group, group_id, confirm_command_id, allowed_ops=("reconcile.confirm",),
@@ -609,9 +629,54 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
                 confirm_cmd = ccmd
                 confirm_decision_action = fcmd.get("decision") or "apply"
                 if confirm_decision_action == "reject":
-                    # Explicit user rejection of the confirmation card: record rejectedReceipts on flow (zero event written),
-                    # close confirmDecisionId, complete confirm_command_id, and clear candidate from rescan/drift/stop_debt (C6).
-                    with flow_store.transaction(repo, scope_id, task_id, write=True) as rec:
+                    # Explicit user rejection routed through crash-safe two-phase pendingGroupConvergence (C6):
+                    # flow transaction records rejectedReceipts + pendingGroupConvergence; group phase completes
+                    # confirmCommandId + closes confirmDecisionId; final phase clears pendingGroupConvergence.
+                    conv_id = digest([group_id, task_id, receipt["receiptId"], observed_run_id, p_dig, "reject"])[:16]
+                    confirm_reject_conv = {
+                        "convergenceId": conv_id,
+                        "kind": "reject_receipt",
+                        "notificationId": None,
+                        "receiptId": receipt["receiptId"],
+                        "observedRunId": observed_run_id,
+                        "payloadDigest": p_dig,
+                        "closesTaskPause": False,
+                        "confirmSettlement": {
+                            "confirmCommandId": confirm_command_id,
+                            "confirmCommandDigest": ccmd["digest"],
+                            "confirmDecisionId": fcmd["confirmDecisionId"],
+                            "resultRef": f"rejected:{receipt['receiptId']}",
+                            "reason": f"user-rejected-receipt:{receipt['receiptId']}",
+                        },
+                        "groupActions": {
+                            "closeDecisions": [],
+                            "rejectQueuedCommands": [],
+                            "notification": None,
+                        },
+                        "recordedAt": now_iso(),
+                    }
+                else:
+                    confirm_settlement = {
+                        "confirmCommandId": confirm_command_id,
+                        "confirmCommandDigest": ccmd["digest"],
+                        "confirmDecisionId": fcmd["confirmDecisionId"],
+                        "supersededWorkerDecisionId": fcmd.get("supersededWorkerDecisionId"),
+                    }
+
+            if confirm_reject_conv is not None:
+                conv = confirm_reject_conv
+                action_out = "rejected_receipt"
+                with flow_store.transaction(repo, scope_id, task_id, write=True) as rec:
+                    disp_r, payload_r = _classify_reconcile_entry(
+                        rec, receipt=receipt, p_dig=p_dig, observed_run_id=observed_run_id,
+                        is_pub=is_pub, confirm_command_id=confirm_command_id,
+                    )
+                    if disp_r == "duplicate":
+                        return payload_r
+                    if disp_r == "resume":
+                        conv = payload_r
+                        action_out = "resumed_convergence"
+                    else:
                         rejs = rec.setdefault("rejectedReceipts", [])
                         if not any(isinstance(rr, dict) and rr.get("receiptId") == receipt["receiptId"] for rr in rejs):
                             rejs.append({
@@ -619,173 +684,162 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
                                 "observedRunId": observed_run_id, "confirmCommandId": confirm_command_id,
                                 "rejectedAt": now_iso(),
                             })
-                    ccmd.update(status="completed", completedAt=now_iso(), resultRef=f"rejected:{receipt['receiptId']}")
-                    upsert_or_transition_decision(
-                        group, decision_id=fcmd["confirmDecisionId"], action="resolved",
-                        command_id=confirm_command_id, command_op="reconcile.confirm",
-                        reason=f"user-rejected-receipt:{receipt['receiptId']}",
-                    )
-                    task_entry = (group.get("tasks") or {}).get(task_id)
-                    if isinstance(task_entry, dict):
-                        task_entry.pop("pendingContinuationCheck", None)
-                    return {
-                        "action": "rejected_receipt", "receiptId": receipt["receiptId"],
-                        "confirmDecisionId": fcmd["confirmDecisionId"], "outbox": None,
+                        rec["pendingGroupConvergence"] = conv
+                if _simulate_crash_after_flow:
+                    raise RuntimeError("simulated crash after flow commit before group convergence")
+                notif, ob = apply_group_convergence_actions(group, task_id, conv, epoch=epoch)
+            else:
+                obs_state, obs_meta = _evaluate_run_observation(
+                    group_id, pre_snap, receipt, run_observation,
+                    confirm_cmd=confirm_cmd, conflicting_siblings=conflicting_siblings, repo=repo,
+                )
+                task_entry = group.setdefault("tasks", {}).setdefault(task_id, {"taskId": task_id, "transportMode": "local-v2"})
+                if obs_state == "await_run_completion":
+                    task_entry["pendingContinuationCheck"] = {
+                        "state": "waiting", "receiptId": receipt["receiptId"], "runId": observed_run_id,
+                        "epoch": epoch, "updatedAt": now_iso(),
                     }
-                confirm_settlement = {
-                    "confirmCommandId": confirm_command_id,
-                    "confirmCommandDigest": ccmd["digest"],
-                    "confirmDecisionId": fcmd["confirmDecisionId"],
-                    "supersededWorkerDecisionId": fcmd.get("supersededWorkerDecisionId"),
-                }
+                    return {"action": "await_run_completion", "pendingContinuationCheck": task_entry["pendingContinuationCheck"], "outbox": None}
+                if obs_state in ("terminal_error", "wait_timeout_no_next", "host_wait_unsupported"):
+                    task_entry["pendingContinuationCheck"] = {
+                        "state": obs_state, "receiptId": receipt["receiptId"], "runId": observed_run_id,
+                        "epoch": epoch, "updatedAt": now_iso(),
+                    }
+                    nid = f"alert-{digest([group_id, task_id, receipt['receiptId'], observed_run_id, obs_state])[:14]}"
+                    notif, ob = _emit_group_alert_or_confirm(
+                        group, kind="milestone", task_id=task_id, epoch=epoch, notification_id=nid,
+                        summary=f"Task {task_id} continuation {obs_state} on run {observed_run_id} ({obs_meta.get('status', '')})",
+                        extra={"state": obs_state, "originKind": "dispatcher-gate",
+                               "originRunId": observed_run_id, "originReceiptId": receipt["receiptId"]},
+                    )
+                    return {"action": obs_state, "notification": notif, "outbox": format_delivery(ob)}
+                if obs_state == "confirm_required":
+                    did = f"confirm-{digest([group_id, task_id, receipt['receiptId'], observed_run_id])[:12]}"
+                    nid = f"confn-{digest([group_id, task_id, receipt['receiptId'], observed_run_id])[:12]}"
+                    exp_head = receipt.get("head") if is_pub else (receipt.get("event") or {}).get("head")
+                    notif, ob = _emit_group_alert_or_confirm(
+                        group, kind="decision.required", task_id=task_id, epoch=epoch, notification_id=nid,
+                        decision_id=did, options=["Confirm and apply receipt", "Reject receipt"],
+                        recommendation="Confirm and apply receipt", expected_head=exp_head,
+                        summary=f"Confirm human-direct receipt {receipt['receiptId']} on run {observed_run_id} ({obs_meta.get('reason')})",
+                        extra={"originKind": "dispatcher-gate", "originRunId": observed_run_id, "originReceiptId": receipt["receiptId"]},
+                    )
+                    return {"action": "confirm_required", "confirmDecisionId": did, "reason": obs_meta.get("reason"),
+                            "notification": notif, "outbox": format_delivery(ob)}
 
-            obs_state, obs_meta = _evaluate_run_observation(
-                group_id, pre_snap, receipt, run_observation,
-                confirm_cmd=confirm_cmd, conflicting_siblings=conflicting_siblings, repo=repo,
-            )
-            task_entry = group.setdefault("tasks", {}).setdefault(task_id, {"taskId": task_id, "transportMode": "local-v2"})
-            if obs_state == "await_run_completion":
-                task_entry["pendingContinuationCheck"] = {
-                    "state": "waiting", "receiptId": receipt["receiptId"], "runId": observed_run_id,
-                    "epoch": epoch, "updatedAt": now_iso(),
-                }
-                return {"action": "await_run_completion", "pendingContinuationCheck": task_entry["pendingContinuationCheck"], "outbox": None}
-            if obs_state in ("terminal_error", "wait_timeout_no_next", "host_wait_unsupported"):
-                task_entry["pendingContinuationCheck"] = {
-                    "state": obs_state, "receiptId": receipt["receiptId"], "runId": observed_run_id,
-                    "epoch": epoch, "updatedAt": now_iso(),
-                }
-                nid = f"alert-{digest([group_id, task_id, receipt['receiptId'], observed_run_id, obs_state])[:14]}"
-                notif, ob = _emit_group_alert_or_confirm(
-                    group, kind="milestone", task_id=task_id, epoch=epoch, notification_id=nid,
-                    summary=f"Task {task_id} continuation {obs_state} on run {observed_run_id} ({obs_meta.get('status', '')})",
-                    extra={"state": obs_state, "originKind": "dispatcher-gate",
-                           "originRunId": observed_run_id, "originReceiptId": receipt["receiptId"]},
-                )
-                return {"action": obs_state, "notification": notif, "outbox": format_delivery(ob)}
-            if obs_state == "confirm_required":
-                did = f"confirm-{digest([group_id, task_id, receipt['receiptId'], observed_run_id])[:12]}"
-                nid = f"confn-{digest([group_id, task_id, receipt['receiptId'], observed_run_id])[:12]}"
-                exp_head = receipt.get("head") if is_pub else (receipt.get("event") or {}).get("head")
-                notif, ob = _emit_group_alert_or_confirm(
-                    group, kind="decision.required", task_id=task_id, epoch=epoch, notification_id=nid,
-                    decision_id=did, options=["Confirm and apply receipt", "Reject receipt"],
-                    recommendation="Confirm and apply receipt", expected_head=exp_head,
-                    summary=f"Confirm human-direct receipt {receipt['receiptId']} on run {observed_run_id} ({obs_meta.get('reason')})",
-                    extra={"originKind": "dispatcher-gate", "originRunId": observed_run_id, "originReceiptId": receipt["receiptId"]},
-                )
-                return {"action": "confirm_required", "confirmDecisionId": did, "reason": obs_meta.get("reason"),
-                        "notification": notif, "outbox": format_delivery(ob)}
+                # Verified provenance — enter flow write transaction with slot lock & generation fence (I-28, I-30, I-32).
+                conv = None
+                action_out = None
+                with flow_store.transaction(repo, scope_id, task_id, write=True) as rec:
+                    # Re-assert identical disposition helper inside write locks (C1).
+                    disp_w, payload_w = _classify_reconcile_entry(
+                        rec, receipt=receipt, p_dig=p_dig, observed_run_id=observed_run_id,
+                        is_pub=is_pub, confirm_command_id=confirm_command_id,
+                    )
+                    if disp_w == "duplicate":
+                        return payload_w
+                    if disp_w == "resume":
+                        conv = payload_w
+                        action_out = "resumed_convergence"
 
-            # Verified provenance — enter flow write transaction with slot lock & generation fence (I-28, I-30, I-32).
-            conv = None
-            action_out = None
-            with flow_store.transaction(repo, scope_id, task_id, write=True) as rec:
-                # Re-assert identical disposition helper inside write locks (C1).
-                disp_w, payload_w = _classify_reconcile_entry(
-                    rec, receipt=receipt, p_dig=p_dig, observed_run_id=observed_run_id,
-                    is_pub=is_pub, confirm_command_id=confirm_command_id,
-                )
-                if disp_w == "duplicate":
-                    return payload_w
-                if disp_w == "resume":
-                    conv = payload_w
-                    action_out = "resumed_convergence"
-
-                if conv is None:
-                    req_id = receipt.get("priorRequest") or receipt.get("request") or (rec.get("command") or {}).get("request")
-                    with continuation.slot_lock(repo, group_id, task_id, req_id):
-                        if is_pub:
-                            require((rec.get("command") or {}).get("request") == req_id,
-                                    "publication receipt request does not match active command request")
-                            ok_g2, g2_reason = _check_pub_gate2_remote(rec, receipt, publication)
-                            if not ok_g2:
-                                return {"action": g2_reason, "receiptId": receipt["receiptId"], "outbox": None}
-                            conv = _build_convergence_plan(
-                                group, rec, receipt=receipt, observed_run_id=observed_run_id,
-                                is_pub=True, epoch=epoch, confirm_settlement=confirm_settlement,
-                            )
-                            settled_entry = {
-                                "receiptId": receipt["receiptId"], "payloadDigest": p_dig,
-                                "observedRunId": observed_run_id, "notificationId": conv["notificationId"],
-                                "prUrl": receipt["prUrl"], "head": receipt["head"],
-                                "recordedAt": now_iso(),
-                            }
-                            rec.setdefault("settledPublications", []).append(settled_entry)
-                            rec["reportedPublication"] = dict(settled_entry)
-                            rec["pendingGroupConvergence"] = conv
-                            action_out = "published"
-                        else:
-                            # Branch B generation fence FIRST, then sibling conflict check (I-28, C1, C14).
-                            ev = receipt["event"]
-                            gen = _assess_generation(rec, receipt, run_observation, scope_id=scope_id, task_id=task_id)
-                            lkey = gen["logicalKey"]
-                            cur_req = gen["curReq"]
-                            prior_rcpt = gen["priorRcpt"]
-                            obs_ord = gen["obsOrd"]
-                            cur_ord = gen["curOrd"]
-                            if gen["stale"]:
-                                lp, _ = continuation.record_late_conflict(
-                                    repo, group_id=group_id, task_id=task_id, logical_key=lkey,
-                                    receipt_id=receipt["receiptId"], payload_digest=p_dig,
-                                    reason="stale_predecessor_or_non_monotonic_ordinal",
-                                    observed_run_id=observed_run_id,
+                    if conv is None:
+                        req_id = receipt.get("priorRequest") or receipt.get("request") or (rec.get("command") or {}).get("request")
+                        with continuation.slot_lock(repo, group_id, task_id, req_id):
+                            if is_pub:
+                                require((rec.get("command") or {}).get("request") == req_id,
+                                        "publication receipt request does not match active command request")
+                                ok_g2, g2_reason = _check_pub_gate2_remote(rec, receipt, publication)
+                                if not ok_g2:
+                                    return {"action": g2_reason, "receiptId": receipt["receiptId"], "outbox": None}
+                                conv = _build_convergence_plan(
+                                    group, rec, receipt=receipt, observed_run_id=observed_run_id,
+                                    is_pub=True, epoch=epoch, confirm_settlement=confirm_settlement,
                                 )
-                                raise ValueError(f"late receipt rejected against current generation (audit: {lp.name})")
-                            if obs_ord is not None and cur_ord is not None:
-                                require(obs_ord > cur_ord, "observedRunOrdinal must be strictly greater than currentRecordRunOrdinal")
-                            continuation.assert_no_receipt_conflict(
-                                repo, group_id=group_id, task_id=task_id, request_id=req_id,
-                                logical_key=lkey, payload_digest=p_dig,
-                                receipt_id=receipt["receiptId"], prior_receipt=prior_rcpt,
-                                observed_run_id=observed_run_id,
-                                assistant_messages=run_observation.get("assistantMessages"),
-                                confirmed=(confirm_cmd is not None),
-                                locked=True,
-                            )
-                            # Preview transition on a shallow copy to extract pauseKind/planGuard & validate notification BEFORE committing!
-                            preview = dict(rec)
-                            action_out = delivery.apply_event_transition(preview, ev, publication=publication)
-                            conv = _build_convergence_plan(
-                                group, preview, receipt=receipt, observed_run_id=observed_run_id,
-                                is_pub=False, epoch=epoch, confirm_settlement=confirm_settlement,
-                                pause_kind=preview.get("pauseKind"), plan_guard=preview.get("planGuard"),
-                            )
-                            # Archive superseded bound run/receipt into history[] if already had a receipt.
-                            if rec.get("run") and rec.get("receipt"):
-                                hist_sup = {
-                                    "request": cur_req, "run": rec["run"], "receipt": rec["receipt"],
-                                    "batch": rec.get("batch"), "payloadDigest": rec.get("receiptPayloadDigest"),
-                                    "supersededByContinuation": receipt["receiptId"],
+                                settled_entry = {
+                                    "receiptId": receipt["receiptId"], "payloadDigest": p_dig,
+                                    "observedRunId": observed_run_id, "notificationId": conv["notificationId"],
+                                    "prUrl": receipt["prUrl"], "head": receipt["head"],
+                                    "recordedAt": now_iso(),
                                 }
-                                if rec.get("sidecarReceiptId"):
-                                    hist_sup["sidecarReceiptId"] = rec["sidecarReceiptId"]
-                                rec.setdefault("history", []).append(hist_sup)
-                            action_out = delivery.apply_event_transition(rec, ev, publication=publication)
-                            rec["event"] = ev["event"]
-                            rec["receivedHead"] = ev["head"]
-                            rec["run"] = observed_run_id
-                            rec["receipt"] = receipt["receiptId"]
-                            rec["sidecarReceiptId"] = receipt["receiptId"]
-                            rec["receiptPayloadDigest"] = p_dig
-                            if obs_ord is not None:
-                                rec["lastRunOrdinal"] = obs_ord
-                            rec.setdefault("continuationAudit", []).append({
-                                "receiptId": receipt["receiptId"], "observedRunId": observed_run_id,
-                                "provenance": obs_meta.get("provenance"), "recordedAt": now_iso(),
-                            })
-                            rec["pendingGroupConvergence"] = conv
-            if _simulate_crash_after_flow:
-                raise RuntimeError("simulated crash after flow commit before group convergence")
-            notif, ob = apply_group_convergence_actions(group, task_id, conv, epoch=epoch)
+                                rec.setdefault("settledPublications", []).append(settled_entry)
+                                rec["reportedPublication"] = dict(settled_entry)
+                                rec["pendingGroupConvergence"] = conv
+                                action_out = "published"
+                            else:
+                                # Branch B generation fence FIRST, then sibling conflict check (I-28, C1, C14).
+                                ev = receipt["event"]
+                                gen = _assess_generation(rec, receipt, run_observation, scope_id=scope_id, task_id=task_id)
+                                lkey = gen["logicalKey"]
+                                cur_req = gen["curReq"]
+                                prior_rcpt = gen["priorRcpt"]
+                                obs_ord = gen["obsOrd"]
+                                cur_ord = gen["curOrd"]
+                                if gen["stale"]:
+                                    lp, _ = continuation.record_late_conflict(
+                                        repo, group_id=group_id, task_id=task_id, logical_key=lkey,
+                                        receipt_id=receipt["receiptId"], payload_digest=p_dig,
+                                        reason="stale_predecessor_or_non_monotonic_ordinal",
+                                        observed_run_id=observed_run_id,
+                                    )
+                                    raise ValueError(f"late receipt rejected against current generation (audit: {lp.name})")
+                                if obs_ord is not None and cur_ord is not None:
+                                    require(obs_ord > cur_ord, "observedRunOrdinal must be strictly greater than currentRecordRunOrdinal")
+                                continuation.assert_no_receipt_conflict(
+                                    repo, group_id=group_id, task_id=task_id, request_id=req_id,
+                                    logical_key=lkey, payload_digest=p_dig,
+                                    receipt_id=receipt["receiptId"], prior_receipt=prior_rcpt,
+                                    observed_run_id=observed_run_id,
+                                    assistant_messages=run_observation.get("assistantMessages"),
+                                    confirmed=(confirm_cmd is not None),
+                                    locked=True,
+                                    record=rec,
+                                )
+                                # Preview transition on a shallow copy to extract pauseKind/planGuard & validate notification BEFORE committing!
+                                preview = dict(rec)
+                                action_out = delivery.apply_event_transition(preview, ev, publication=publication)
+                                conv = _build_convergence_plan(
+                                    group, preview, receipt=receipt, observed_run_id=observed_run_id,
+                                    is_pub=False, epoch=epoch, confirm_settlement=confirm_settlement,
+                                    pause_kind=preview.get("pauseKind"), plan_guard=preview.get("planGuard"),
+                                )
+                                # Archive superseded bound run/receipt into history[] if already had a receipt.
+                                if rec.get("run") and rec.get("receipt"):
+                                    hist_sup = {
+                                        "request": cur_req, "run": rec["run"], "receipt": rec["receipt"],
+                                        "batch": rec.get("batch"), "payloadDigest": rec.get("receiptPayloadDigest"),
+                                        "supersededByContinuation": receipt["receiptId"],
+                                    }
+                                    if rec.get("sidecarReceiptId"):
+                                        hist_sup["sidecarReceiptId"] = rec["sidecarReceiptId"]
+                                    rec.setdefault("history", []).append(hist_sup)
+                                action_out = delivery.apply_event_transition(rec, ev, publication=publication)
+                                rec["event"] = ev["event"]
+                                rec["receivedHead"] = ev["head"]
+                                rec["run"] = observed_run_id
+                                rec["receipt"] = receipt["receiptId"]
+                                rec["sidecarReceiptId"] = receipt["receiptId"]
+                                rec["receiptPayloadDigest"] = p_dig
+                                if obs_ord is not None:
+                                    rec["lastRunOrdinal"] = obs_ord
+                                rec.setdefault("continuationAudit", []).append({
+                                    "receiptId": receipt["receiptId"], "observedRunId": observed_run_id,
+                                    "provenance": obs_meta.get("provenance"), "recordedAt": now_iso(),
+                                })
+                                rec["pendingGroupConvergence"] = conv
+                if _simulate_crash_after_flow:
+                    raise RuntimeError("simulated crash after flow commit before group convergence")
+                notif, ob = apply_group_convergence_actions(group, task_id, conv, epoch=epoch)
 
     # Clear pendingGroupConvergence after group commit succeeded.
     with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=False):
         with flow_store.transaction(repo, scope_id, task_id, write=True) as rec:
             if rec and (rec.get("pendingGroupConvergence") or {}).get("convergenceId") == conv["convergenceId"]:
                 rec.pop("pendingGroupConvergence", None)
-    return {
+    res = {
         "action": action_out, "convergenceId": conv["convergenceId"],
         "receiptId": receipt["receiptId"], "observedRunId": observed_run_id,
         "notification": notif, "outbox": format_delivery(ob),
     }
+    if isinstance(conv.get("confirmSettlement"), dict) and conv["confirmSettlement"].get("confirmDecisionId"):
+        res["confirmDecisionId"] = conv["confirmSettlement"]["confirmDecisionId"]
+    return res

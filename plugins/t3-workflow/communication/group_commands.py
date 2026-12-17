@@ -81,12 +81,18 @@ def submit(repo, command, *, payload=None, lead_thread=None):
             return {"submitted": True, "idempotent": True, "command": existing,
                     "outbox": format_delivery(outbox)}
         op = command["op"]
-        if op in ("task.resolve", "plan.approve") and command.get("decisionId"):
-            _res_cmds, closing_dids = _collect_convergence_reserved(repo, group)
-            require(
-                command["decisionId"] not in closing_dids,
-                f"reconcile_required: decision {command['decisionId']} is scheduled to close by unfinished pendingGroupConvergence; run resume-convergence first",
-            )
+        if op in ("task.resolve", "plan.approve"):
+            _res_cmds, closing_dids, closing_plan_tasks = _collect_convergence_reserved(repo, group)
+            if command.get("decisionId"):
+                require(
+                    command["decisionId"] not in closing_dids,
+                    f"reconcile_required: decision {command['decisionId']} is scheduled to close by unfinished pendingGroupConvergence; run resume-convergence first",
+                )
+            elif op == "plan.approve" and command.get("taskId") in closing_plan_tasks:
+                require(
+                    False,
+                    f"reconcile_required: task {command['taskId']} pause is scheduled to close by unfinished pendingGroupConvergence; run resume-convergence first",
+                )
         if op == "task.resolve":
             dec = (group.get("decisions") or {}).get(command["decisionId"])
             require(dec is not None and dec.get("status") == "open",
@@ -263,12 +269,13 @@ def _transfer_claim_and_permit(cmd, dispatcher_thread, epoch):
 
 
 def _collect_convergence_reserved(repo, group):
-    """Collect (commandIds, closingDecisionIds) owned by any unfinished pendingGroupConvergence (C1, C8)."""
+    """Collect (commandIds, closingDecisionIds, closingPlanTasks) owned by any unfinished pendingGroupConvergence (C1, C8)."""
     reserved_cmds = set()
     closing_dids = set()
+    closing_plan_tasks = set()
     scope_id = group.get("groupScopeId")
     if not scope_id:
-        return reserved_cmds, closing_dids
+        return reserved_cmds, closing_dids, closing_plan_tasks
     from . import store as flow_store
     for tid, t_entry in (group.get("tasks") or {}).items():
         if not isinstance(t_entry, dict) or t_entry.get("transportMode") != "local-v2":
@@ -281,12 +288,31 @@ def _collect_convergence_reserved(repo, group):
                     for rcid in (ga.get("rejectQueuedCommands") or []):
                         if isinstance(rcid, str) and rcid:
                             reserved_cmds.add(rcid)
+                    task_closing = False
                     for cd in (ga.get("closeDecisions") or []):
                         if isinstance(cd, dict) and isinstance(cd.get("decisionId"), str) and cd["decisionId"]:
                             closing_dids.add(cd["decisionId"])
+                            task_closing = True
+                    cs = conv.get("confirmSettlement") or {}
+                    sup_did = cs.get("supersededWorkerDecisionId")
+                    if isinstance(sup_did, str) and sup_did:
+                        closing_dids.add(sup_did)
+                        task_closing = True
+                    if (task_closing or conv.get("closesTaskPause") is True) and conv.get("kind") != "reject_receipt":
+                        closing_plan_tasks.add(tid)
         except Exception:
             continue
-    return reserved_cmds, closing_dids
+    return reserved_cmds, closing_dids, closing_plan_tasks
+
+
+def _is_command_reserved_by_convergence(cid, cmd, reserved_cmds, closing_dids, closing_plan_tasks):
+    if cid in reserved_cmds:
+        return True
+    if cmd.get("op") in ("task.resolve", "plan.approve") and cmd.get("decisionId") in closing_dids:
+        return True
+    if cmd.get("op") == "plan.approve" and not cmd.get("decisionId") and cmd.get("taskId") in closing_plan_tasks:
+        return True
+    return False
 
 
 def claim(repo, *, group_id, dispatcher_thread, epoch, command_id=None, claim_refresh_seq=None):
@@ -310,24 +336,22 @@ def claim(repo, *, group_id, dispatcher_thread, epoch, command_id=None, claim_re
                 item["claimedAt"] = now_iso()
                 group["completedOpsSinceRefresh"] = 0
             claimed_refresh = item
-        reserved_reject, closing_dids = _collect_convergence_reserved(repo, group)
+        reserved_reject, closing_dids, closing_plan_tasks = _collect_convergence_reserved(repo, group)
         commands = group.get("commands") or {}
         claimed = []
         if command_id is not None:
             cmd = commands.get(command_id)
             require(cmd is not None, "unknown commandId")
-            is_reserved = (
-                command_id in reserved_reject
-                or (cmd.get("op") in ("task.resolve", "plan.approve") and cmd.get("decisionId") in closing_dids)
+            require(
+                not _is_command_reserved_by_convergence(command_id, cmd, reserved_reject, closing_dids, closing_plan_tasks),
+                f"command {command_id} is reserved for cancellation by unfinished pendingGroupConvergence; run resume-convergence first",
             )
-            require(not is_reserved,
-                    f"command {command_id} is reserved for cancellation by unfinished pendingGroupConvergence; run resume-convergence first")
             _transfer_claim_and_permit(cmd, dispatcher_thread, epoch)
             claimed.append(cmd)
         else:
             for cid in sorted(commands.keys(), key=lambda k: commands[k].get("createdAt", "")):
                 cmd = commands[cid]
-                if cid in reserved_reject or (cmd.get("op") in ("task.resolve", "plan.approve") and cmd.get("decisionId") in closing_dids):
+                if _is_command_reserved_by_convergence(cid, cmd, reserved_reject, closing_dids, closing_plan_tasks):
                     continue
                 if cmd["status"] == "queued":
                     _transfer_claim_and_permit(cmd, dispatcher_thread, epoch)
