@@ -28,6 +28,21 @@ def _read_flow_readonly(repo, scope_id, task_id):
         return {}, str(exc)
 
 
+def _read_worktree_head_readonly(worktree_path):
+    """Read worktree HEAD SHA strictly read-only with bounded timeout."""
+    wt = Path(worktree_path)
+    if not wt.is_dir():
+        return None
+    try:
+        p = subprocess.run(
+            ["git", "-C", str(wt), "rev-parse", "HEAD"],
+            text=True, capture_output=True, timeout=3,
+        )
+        return p.stdout.strip() or None if p.returncode == 0 else None
+    except Exception:
+        return None
+
+
 def _read_worktree_state_readonly(worktree_path):
     """Read worktree t3-workflow-state.json strictly read-only without creating locks or mutating Git."""
     wt = Path(worktree_path)
@@ -126,12 +141,9 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
     is_closed_task = bool((entry.get("cleanupIntent") or {}).get("settled") or entry.get("status") in ("settled", "closed"))
     if wt_path and not is_closed_task:
         wf_state, wt_error = _read_worktree_state_readonly(wt_path)
+        wt_head = _read_worktree_head_readonly(wt_path)
         if wf_state:
             wt_pr_url = continuation.published_pr_url(wf_state)
-            try:
-                wt_head = state.git(wt_path, "rev-parse", "HEAD")
-            except Exception:
-                wt_head = None
 
     unconsumed_wake_targets = []
     for _fn, stem, data in sidecars["continuations"]:

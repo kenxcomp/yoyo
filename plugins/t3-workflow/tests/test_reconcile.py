@@ -461,6 +461,52 @@ class ReconcileSuiteTest(unittest.TestCase):
         )
         self.assertEqual(r_old_dup["action"], "duplicate")
         self.assertEqual(r_old_dup["notificationId"], nid1)
+        # Already-consumed H1 pub-* stays 'consumed' even after worktree HEAD advanced to head2
+        with flow_store.transaction(self.repo, self.scope, "task-1", write=False) as f_after_h2:
+            _p1, d1 = continuation.find_receipt_by_id(self.repo, self.gid, rid)
+            self.assertEqual(
+                continuation.classify_receipt_state(
+                    d1, f_after_h2, receipt_id=rid,
+                    current_pr_url="https://github.com/org/repo/pull/990", current_head=head2,
+                ),
+                "consumed",
+            )
+        # Unconsumed pub-* at H3 MUST retire to 'superseded_stale' once worktree advances to H4 (same request & PR URL)
+        from communication import drift
+        from policy import stop_debt
+        (self.worker / "f3.txt").write_text("v3\n")
+        _run(["git", "add", "."], self.worker, env=self.env)
+        _run(["git", "commit", "-m", "c3"], self.worker, env=self.env)
+        p_pub3 = self._flow(self.worker, "result", "--request", req, "--thread", "W1", "--pr-published")
+        rid3 = json.loads(p_pub3.stdout)["receiptId"]
+        self.assertIn(rid3, [c["receiptId"] for c in reconcile.list_candidates(self.repo, group_id=self.gid)["candidates"]])
+        (self.worker / "f4.txt").write_text("v4\n")
+        _run(["git", "add", "."], self.worker, env=self.env)
+        _run(["git", "commit", "-m", "c4"], self.worker, env=self.env)
+        head4 = _run(["git", "rev-parse", "HEAD"], self.worker, env=self.env).stdout.strip()
+        p_pub4 = self._flow(self.worker, "result", "--request", req, "--thread", "W1", "--pr-published")
+        rid4 = json.loads(p_pub4.stdout)["receiptId"]
+        cands_h4 = [c["receiptId"] for c in reconcile.list_candidates(self.repo, group_id=self.gid)["candidates"]]
+        self.assertNotIn(rid3, cands_h4)
+        self.assertIn(rid4, cands_h4)
+        g_h4 = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        drifts_h4 = drift.compute_task_drift(self.repo, g_h4, "task-1", g_h4["tasks"]["task-1"])["drifts"]
+        self.assertFalse(any(d.get("receiptId") == rid3 for d in drifts_h4))
+        self.assertTrue(any(d.get("code") == "unconsumed_publication_receipt" and d.get("receiptId") == rid4 for d in drifts_h4))
+        w_debts_h4 = stop_debt.evaluate_role_debt(
+            self.repo, {"role": "worker", "groupId": self.gid, "taskId": "task-1",
+                        "threadId": "W1", "worktreePath": str(self.worker)},
+        )
+        wake_h4 = [d for d in w_debts_h4 if d["debtCode"] == "worker_wake_unacked"]
+        self.assertEqual(len(wake_h4), 1)
+        self.assertTrue(all(f"wake:{rid3}:" not in k for k in wake_h4[0]["debtKeys"]))
+        self.assertTrue(any(f"wake:{rid4}:" in k for k in wake_h4[0]["debtKeys"]))
+        # Replaying retired rid3 with --receipt-id reports receiptState == superseded_stale (no wake delivered)
+        p_rep3 = self._flow(self.worker, "result", "--request", req, "--thread", "W1", "--receipt-id", rid3, "--deliver")
+        m_rep3 = self._parse_delivery_stderr(p_rep3.stderr)
+        self.assertEqual(m_rep3["receiptState"], "superseded_stale")
+        self.assertEqual(m_rep3["delivery"]["status"], "skipped")
+        self.assertEqual(head4, json.loads(p_pub4.stdout)["head"])
 
     def test_decision_kind_worker_production_legacy_grouped_and_v1_compat_vs_product_pause_rejection(self):
         """D14 -> I-32: product-decision rejects plan.approve even with plan file; duplicate options zero-write reject."""

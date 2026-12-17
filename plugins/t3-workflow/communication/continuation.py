@@ -442,6 +442,8 @@ def classify_receipt_state(data, record, *, receipt_id=None, current_pr_url=None
         pub_head = data.get("head")
         pub_url = data.get("prUrl")
         if pub_head:
+            if current_head and pub_head != current_head:
+                return "superseded_stale"
             if current_pr_url and current_head and pub_head == current_head and pub_url and pub_url != current_pr_url:
                 return "superseded_stale"
             for sp in (record.get("settledPublications") or []):
@@ -766,7 +768,9 @@ def publish_pr_milestone(repo, *, group_id, group_scope_id, task_id, request_id,
             return {
                 "path": str(p), "receiptId": r_id, "payloadDigest": existing["payloadDigest"],
                 "replayed": True, "alreadyConsumed": _already_consumed_for_receipt(existing, record),
-                "receiptState": classify_receipt_state(existing, record, receipt_id=r_id),
+                "receiptState": classify_receipt_state(
+                    existing, record, receipt_id=r_id, current_pr_url=pr_url, current_head=head,
+                ),
                 "record": existing, "stdout": existing["stdoutPayload"],
             }
 
@@ -803,7 +807,9 @@ def publish_pr_milestone(repo, *, group_id, group_scope_id, task_id, request_id,
             return {
                 "path": str(path), "receiptId": r_id, "payloadDigest": existing["payloadDigest"],
                 "replayed": True, "alreadyConsumed": _already_consumed_for_receipt(existing, record),
-                "receiptState": classify_receipt_state(existing, record, receipt_id=r_id),
+                "receiptState": classify_receipt_state(
+                    existing, record, receipt_id=r_id, current_pr_url=pr_url, current_head=head,
+                ),
                 "record": existing, "stdout": existing["stdoutPayload"],
             }
 
