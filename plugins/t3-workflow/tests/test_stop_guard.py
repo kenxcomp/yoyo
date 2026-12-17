@@ -283,11 +283,17 @@ class StopGuardSuiteTest(unittest.TestCase):
         debts_after_pub = [d["debtCode"] for d in stop_debt.evaluate_role_debt(self.repo, w_bind)]
         self.assertNotIn("worker_milestone_unreported", debts_after_pub)
         self.assertIn("worker_wake_unacked", debts_after_pub)
-        # Worker acks wake -> worker_wake_unacked discharges!
+        # Worker acks wake with canonical clientRequestId -> worker_wake_unacked discharges!
+        from communication import transport
+        g_live = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        w_wake = transport.build_worker_wake(
+            g_live, task_id="t1", receipt_id=meta["receiptId"],
+            receipt_digest=meta["payloadDigest"], wake_kind="result", request_id=req,
+        )
         continuation.write_wake_ack(
             self.repo, group_id=self.gid, task_id="t1", receipt_id=meta["receiptId"],
             receipt_digest=meta["payloadDigest"], target_thread="D1", epoch=1,
-            client_request_id="wake-1", via="host",
+            client_request_id=w_wake["clientRequestId"], via="host",
         )
         self.assertEqual(stop_debt.evaluate_role_debt(self.repo, w_bind), [])
 

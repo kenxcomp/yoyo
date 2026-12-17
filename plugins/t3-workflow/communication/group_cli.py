@@ -449,7 +449,9 @@ def dispatch_group(root, args):
             )
         return res
     if op == "ack-wake":
-        from . import continuation
+        from . import continuation, transport
+        group = groups.find_group(root, group_id=args.group, strict=True)
+        require(group is not None and group.get("status", "active") == "active", f"unknown or closed group {args.group}")
         rpath, rcpt = continuation.find_receipt_by_id(root, args.group, args.receipt_id, include_cleanup=True)
         require(
             isinstance(rcpt, dict)
@@ -458,16 +460,22 @@ def dispatch_group(root, args):
             f"unknown receiptId {args.receipt_id} for group {args.group} task {args.task}",
         )
         is_cleanup = rpath.name.startswith(f"cleanup-{args.group}-")
-        if is_cleanup:
-            expected_dig = continuation.canonical_payload_digest(rcpt)
-        else:
-            expected_dig = rcpt.get("payloadDigest") or continuation.canonical_payload_digest(rcpt.get("event") or rcpt)
-        require(args.receipt_digest == expected_dig, "receipt-digest does not match receipt on disk")
+        expected = transport.canonical_wake_tuple(
+            group, task_id=args.task, receipt_id=args.receipt_id, receipt_data=rcpt, is_cleanup=is_cleanup,
+        )
+        require(args.epoch == expected["epoch"],
+                f"ack-wake epoch {args.epoch} does not match active group epoch {expected['epoch']}")
+        require(args.target_thread == expected["threadId"],
+                "ack-wake target-thread does not match active group dispatcher")
+        require(args.receipt_digest == expected["receiptDigest"],
+                "receipt-digest does not match receipt on disk")
+        require(args.client_request_id == expected["clientRequestId"],
+                "client-request-id does not match canonical wake idempotency key")
         return continuation.write_wake_ack(
             root, group_id=args.group, task_id=args.task, receipt_id=args.receipt_id,
             receipt_digest=args.receipt_digest, target_thread=args.target_thread,
             epoch=args.epoch, client_request_id=args.client_request_id, via=args.via,
-            allow_digest_update=is_cleanup,
+            allow_digest_update=is_cleanup, allow_same_epoch_repair=True,
         )
     if op == "bind-kenotex":
         from . import kenotex_signal

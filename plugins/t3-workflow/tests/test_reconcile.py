@@ -738,6 +738,137 @@ class ReconcileSuiteTest(unittest.TestCase):
         td = drift.compute_task_drift(self.repo, g_live, "task-1", g_live["tasks"]["task-1"])
         self.assertNotIn("unconsumed_result_receipt", [d["code"] for d in td["drifts"]])
 
+    def test_r2_c24_c5_legacy_c14_same_run_and_c1_confirm_crash_regressions(self):
+        """CR Round 2 regressions: C24 (2nd continuation same request), C5 (pre-upgrade sidecar), C14 (same-run dual attestation), C1 (completed confirm retry)."""
+        from communication import drift
+        from policy import stop_debt
+
+        req, _ = self._launch_task(authorized=True)
+        # 1. Normal pause R1 consumed, then simulate PRE-UPGRADE flow record (delete sidecarReceiptId & receiptPayloadDigest)!
+        inc1 = self._wjson("r2-inc1", {"event": "decision.required", "summary": "Initial?", "options": ["A", "B"], "recommendation": "A"})
+        p1 = self._flow(self.worker, "result", "--request", req, "--thread", "W1", "--incident", str(inc1))
+        ev1 = json.loads(p1.stdout)
+        m1 = self._parse_delivery_stderr(p1.stderr)
+        self._flow(self.repo, "consume", "--coordinator", self.scope, "--task", "task-1",
+                   "--project", "proj-1", "--thread", "W1", "--run", "R1", "--channel", "message",
+                   "--result", str(self._wjson("r2-ev1", ev1)), "--status", "completed", "--idle",
+                   "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1")
+        with flow_store.transaction(self.repo, self.scope, "task-1", write=True) as rec:
+            rec.pop("sidecarReceiptId", None)
+            rec.pop("receiptPayloadDigest", None)
+
+        # C5: pre-upgrade record matches baseline result sidecar in reconcile (duplicate, NOT conflict) & fence & consume backfill!
+        rep_r1 = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=m1["receiptId"],
+            run_observation={"runId": "R1", "status": "completed", "idle": True,
+                             "triggerSource": "user", "assistantMessages": [m1["reportAttestation"]]},
+        )
+        self.assertEqual(rep_r1["action"], "duplicate")
+        def _load_rec():
+            with flow_store.transaction(self.repo, self.scope, "task-1", write=False) as _r:
+                return dict(_r) if _r else {}
+
+        self.assertTrue(continuation.matches_flow_receipt(self.repo, _load_rec(), m1["receiptId"]))
+        # Re-running consume() backfills sidecarReceiptId cleanly
+        cons_dup = json.loads(self._flow(
+            self.repo, "consume", "--coordinator", self.scope, "--task", "task-1",
+            "--project", "proj-1", "--thread", "W1", "--run", "R1", "--channel", "message",
+            "--result", str(self._wjson("r2-ev1b", ev1)), "--status", "completed", "--idle",
+            "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1",
+        ).stdout)
+        self.assertEqual(cons_dup["action"], "duplicate")
+        self.assertEqual(_load_rec().get("sidecarReceiptId"), m1["receiptId"])
+
+        # C14: single run emitting TWO conflicting candidates with BOTH attestations in assistantMessages MUST fail!
+        inc_x = self._wjson("r2-inc-x", {"event": "decision.required", "summary": "X?", "options": ["1", "2"], "recommendation": "1"})
+        inc_y = self._wjson("r2-inc-y", {"event": "decision.required", "summary": "Y?", "options": ["3", "4"], "recommendation": "3"})
+        px = self._flow(self.worker, "result", "--request", req, "--thread", "W1", "--human-direct", "--op-key", "op-x", "--incident", str(inc_x))
+        py = self._flow(self.worker, "result", "--request", req, "--thread", "W1", "--human-direct", "--op-key", "op-y", "--incident", str(inc_y))
+        mx = self._parse_delivery_stderr(px.stderr)
+        my = self._parse_delivery_stderr(py.stderr)
+        with self.assertRaises(ValueError) as ctx_same:
+            reconcile.reconcile_receipt(
+                self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+                receipt_id=mx["receiptId"],
+                run_observation={"runId": "R2", "status": "completed", "idle": True, "runOrdinal": 2,
+                                 "currentRecordRunOrdinal": 1, "triggerSource": "user",
+                                 "assistantMessages": [mx["reportAttestation"] + " " + my["reportAttestation"]]},
+            )
+        self.assertIn("conflicting continuation candidate", str(ctx_same.exception))
+
+        # Now reconcile mx as an independent run (only mx attestation) -> succeeds!
+        res_x = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=mx["receiptId"],
+            run_observation={"runId": "R2", "status": "completed", "idle": True, "runOrdinal": 2,
+                             "currentRecordRunOrdinal": 1, "triggerSource": "user",
+                             "assistantMessages": [mx["reportAttestation"]]},
+        )
+        self.assertEqual(res_x["action"], "hold")
+
+        # C24: publish a SECOND human-direct continuation under the SAME active request `req`!
+        # Even though `req` is in history[] (from R1 being superseded), this new `cont-*` MUST still be
+        # listed by list_candidates, drift, and stop_debt!
+        inc_z = self._wjson("r2-inc-z", {"event": "decision.required", "summary": "Z?", "options": ["5", "6"], "recommendation": "5"})
+        pz = self._flow(self.worker, "result", "--request", req, "--thread", "W1", "--human-direct", "--op-key", "op-z", "--incident", str(inc_z))
+        mz = self._parse_delivery_stderr(pz.stderr)
+        cand_ids = [c["receiptId"] for c in reconcile.list_candidates(self.repo, group_id=self.gid)["candidates"]]
+        self.assertIn(mz["receiptId"], cand_ids)
+        self.assertNotIn(mx["receiptId"], cand_ids)
+        g_live = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        td = drift.compute_task_drift(self.repo, g_live, "task-1", g_live["tasks"]["task-1"])
+        self.assertIn("unconsumed_continuation_receipt", [d["code"] for d in td["drifts"]])
+        self.assertIn("worker_wake_unacked", [d["code"] for d in td["drifts"]])
+        w_debts = stop_debt.evaluate_role_debt(
+            self.repo, {"role": "worker", "groupId": self.gid, "taskId": "task-1", "threadId": "W1", "worktreePath": str(self.worker)}
+        )
+        self.assertIn("worker_wake_unacked", [d["debtCode"] for d in w_debts])
+
+        # C1: reconcile mz via reconcile.confirm, simulate post-group-commit crash leaving confirm command COMPLETED
+        # and pendingGroupConvergence still set on flow -> retrying with the SAME confirm_command_id clears the marker!
+        r_conf = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=mz["receiptId"],
+            run_observation={"runId": "R3", "status": "completed", "idle": True, "runOrdinal": 3,
+                             "currentRecordRunOrdinal": 2, "triggerSource": "user",
+                             "assistantMessages": ["no attestation"]},
+        )
+        self.assertEqual(r_conf["action"], "confirm_required")
+        cid_z = "c-conf-z"
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+            "commandId": cid_z, "op": "reconcile.confirm", "taskId": "task-1",
+            "confirmDecisionId": r_conf["confirmDecisionId"],
+            "receiptId": mz["receiptId"], "payloadDigest": mz["payloadDigest"],
+            "observedRunId": "R3", "expectedHeadSha": self.base_sha,
+            "authSource": "user-confirmed", "evidenceRef": "u:z",
+        }, lead_thread="L1")
+        group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1, command_id=cid_z)
+        with self.assertRaises(RuntimeError):
+            reconcile.reconcile_receipt(
+                self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+                receipt_id=mz["receiptId"], confirm_command_id=cid_z, _simulate_crash_after_flow=True,
+                run_observation={"runId": "R3", "status": "completed", "idle": True, "runOrdinal": 3,
+                                 "currentRecordRunOrdinal": 2, "triggerSource": "user",
+                                 "assistantMessages": ["no attestation"]},
+            )
+        # Apply group actions manually (simulating crash AFTER group commit, BEFORE clearing flow pendingGroupConvergence)
+        with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g_tx:
+            conv_z = _load_rec()["pendingGroupConvergence"]
+            reconcile.apply_group_convergence_actions(g_tx, "task-1", conv_z, epoch=1)
+        self.assertEqual(groups.find_group(self.repo, group_id=self.gid, strict=True)["commands"][cid_z]["status"], "completed")
+        # Retrying original reconcile_receipt with ALREADY-COMPLETED confirm_command_id MUST succeed and clear marker!
+        r_retry = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=mz["receiptId"], confirm_command_id=cid_z,
+            run_observation={"runId": "R3", "status": "completed", "idle": True, "runOrdinal": 3,
+                             "currentRecordRunOrdinal": 2, "triggerSource": "user",
+                             "assistantMessages": ["no attestation"]},
+        )
+        self.assertEqual(r_retry["action"], "resumed_convergence")
+        self.assertIsNone(_load_rec().get("pendingGroupConvergence"))
+
 
 if __name__ == "__main__":
     unittest.main()

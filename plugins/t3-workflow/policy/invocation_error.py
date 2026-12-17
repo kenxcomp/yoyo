@@ -37,7 +37,14 @@ _TEST_STARTED_PATTERNS = (
 )
 
 _COMPILE_OR_RUNTIME_ERROR_PATTERNS = (
-    re.compile(r"\b(?:swiftc|clang|clang\+\+|gcc|g\+\+|ld|rustc|javac|tsc)\b[^\n]*:\s*error:", re.IGNORECASE),
+    re.compile(r"\b(?:swiftc|swift-frontend|swift-driver|clang|clang\+\+|gcc|g\+\+|ld|ld64|lld|rustc|javac|tsc)\b[^\n]*:\s*error:", re.IGNORECASE),
+    re.compile(r"\bBuilding for (?:debugging|release)\.\.\.", re.IGNORECASE),
+    re.compile(r"\bPlanning build\b", re.IGNORECASE),
+    re.compile(r"^\[\d+/\d+\]\s+(?:Compiling|Linking|Emitting|Merging|Planning|Building|Applying)\b", re.MULTILINE),
+    re.compile(r"^\s*(?:Compiling|Linking)\s+\S+", re.MULTILINE),
+    re.compile(r"\berror:\s*fatalError\b", re.IGNORECASE),
+    re.compile(r"\b(?:Command CompileSwift|Command SwiftCompile|CompileSwiftSources)\b"),
+    re.compile(r"\berror\[E\d+\]:"),
     re.compile(r"Traceback \(most recent call last\):"),
     re.compile(r"\b(?:AssertionError|SyntaxError|NameError|TypeError|ValueError|ImportError|ModuleNotFoundError|AttributeError|RuntimeError)\b:"),
     re.compile(r"\berror:\s*compile\b|\bBUILD FAILED\b|\berror TS\d+:", re.IGNORECASE),

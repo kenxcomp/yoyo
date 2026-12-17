@@ -49,8 +49,10 @@ class TransportSuiteTest(unittest.TestCase):
         self.acp_bin.write_text(
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
+            "assert sys.argv[2] == '-', f'expected stdin dash, got {sys.argv}'\n"
+            "payload = json.loads(sys.stdin.read())\n"
             f"with open({str(self.acp_log)!r}, 'a', encoding='utf-8') as fh:\n"
-            "    fh.write(json.dumps({'tool': sys.argv[1], 'args': json.loads(sys.argv[2])}) + '\\n')\n"
+            "    fh.write(json.dumps({'tool': sys.argv[1], 'args': payload}) + '\\n')\n"
             "print('{\"ok\": true}')\n"
         )
         self.acp_bin.chmod(0o755)
@@ -279,12 +281,21 @@ class TransportSuiteTest(unittest.TestCase):
         self.assertTrue(meta_rep["alreadyConsumed"])
         self.assertEqual(meta_rep["delivery"]["status"], "already_acked")
 
-        # Test manual `group ack-wake` CLI for rotated epoch 2
+        # Test manual `group ack-wake` CLI for rotated epoch 2 (canonical tuple validated against live group!)
+        groups.bind_dispatcher(
+            self.repo, group_id=self.gid, dispatcher_thread="D2",
+            rotate=True, old_dispatcher_dead_evidence="D1 closed",
+        )
+        g_e2 = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        w_e2 = transport.build_worker_wake(
+            g_e2, task_id="t1", receipt_id=meta1["receiptId"], receipt_digest=meta1["payloadDigest"],
+            wake_kind="result", request_id=req1,
+        )
         ack_out = json.loads(self._flow(
             self.repo, "group", "ack-wake", "--group", self.gid, "--task", "t1",
             "--receipt-id", meta1["receiptId"], "--receipt-digest", meta1["payloadDigest"],
             "--target-thread", "D2", "--epoch", "2",
-            "--client-request-id", f"wake-result-{self.gid}-manual-e2", "--via", "host",
+            "--client-request-id", w_e2["clientRequestId"], "--via", "host",
         ).stdout)
         self.assertTrue(ack_out["acked"])
         self.assertFalse(ack_out["idempotent"])
@@ -337,30 +348,55 @@ class TransportSuiteTest(unittest.TestCase):
         self.assertFalse(ok_os)
         self.assertIn("transport_error:", reason_os)
 
-        # C16: has_valid_wake_ack verifies receiptDigest, taskId, and clientRequestId, and cleanup digest update works!
+        # C16: manual `group ack-wake` rejects wrong digest, wrong clientRequestId, wrong targetThread, wrong epoch;
+        # canonical ack succeeds, and verified auto-delivery repairs any stale/mismatched same-epoch ack!
         rdir = group_store.ensure_private_dir(group_store.receipts_dir(self.repo), create=True)
         cln_rid = f"cleanup-{self.gid}-c-cln-1"
         cln_path = rdir / f"{cln_rid}.json"
         cln_v1 = {"version": 1, "groupId": self.gid, "commandId": "c-cln-1", "taskId": "t1", "status": "ok"}
         group_store.atomic_write_json(cln_path, cln_v1)
         dig1 = continuation.canonical_payload_digest(cln_v1)
-        # Wrong digest rejected by CLI `group ack-wake`
-        bad_ack = self._flow(
+        g_cur = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        canon1 = transport.canonical_wake_tuple(
+            g_cur, task_id="t1", receipt_id=cln_rid, receipt_data=cln_v1, is_cleanup=True,
+        )
+        # Wrong digest rejected
+        self.assertNotEqual(self._flow(
             self.repo, "group", "ack-wake", "--group", self.gid, "--task", "t1",
             "--receipt-id", cln_rid, "--receipt-digest", "0" * 64,
-            "--target-thread", "D1", "--epoch", "1", "--client-request-id", "crid-1", "--via", "host",
+            "--target-thread", "D1", "--epoch", "1", "--client-request-id", canon1["clientRequestId"], "--via", "host",
             ok=False,
-        )
-        self.assertNotEqual(bad_ack.returncode, 0)
-        # Valid digest accepted; mismatched receipt_digest/task_id returns False on has_valid_wake_ack
+        ).returncode, 0)
+        # Wrong clientRequestId rejected
+        self.assertNotEqual(self._flow(
+            self.repo, "group", "ack-wake", "--group", self.gid, "--task", "t1",
+            "--receipt-id", cln_rid, "--receipt-digest", dig1,
+            "--target-thread", "D1", "--epoch", "1", "--client-request-id", "wrong-crid", "--via", "host",
+            ok=False,
+        ).returncode, 0)
+        # Wrong target-thread rejected
+        self.assertNotEqual(self._flow(
+            self.repo, "group", "ack-wake", "--group", self.gid, "--task", "t1",
+            "--receipt-id", cln_rid, "--receipt-digest", dig1,
+            "--target-thread", "D-WRONG", "--epoch", "1", "--client-request-id", canon1["clientRequestId"], "--via", "host",
+            ok=False,
+        ).returncode, 0)
+        # Wrong epoch rejected
+        self.assertNotEqual(self._flow(
+            self.repo, "group", "ack-wake", "--group", self.gid, "--task", "t1",
+            "--receipt-id", cln_rid, "--receipt-digest", dig1,
+            "--target-thread", "D1", "--epoch", "99", "--client-request-id", canon1["clientRequestId"], "--via", "host",
+            ok=False,
+        ).returncode, 0)
+        # Valid canonical tuple accepted!
         self._flow(
             self.repo, "group", "ack-wake", "--group", self.gid, "--task", "t1",
             "--receipt-id", cln_rid, "--receipt-digest", dig1,
-            "--target-thread", "D1", "--epoch", "1", "--client-request-id", "crid-1", "--via", "host",
+            "--target-thread", "D1", "--epoch", "1", "--client-request-id", canon1["clientRequestId"], "--via", "host",
         )
         self.assertTrue(continuation.has_valid_wake_ack(
             self.repo, self.gid, cln_rid, active_epoch=1, active_dispatcher="D1",
-            receipt_digest=dig1, task_id="t1", client_request_id="crid-1",
+            receipt_digest=dig1, task_id="t1", client_request_id=canon1["clientRequestId"],
         ))
         self.assertFalse(continuation.has_valid_wake_ack(
             self.repo, self.gid, cln_rid, active_epoch=1, active_dispatcher="D1",
@@ -382,7 +418,8 @@ class TransportSuiteTest(unittest.TestCase):
         self.assertEqual(deliv2["status"], "delivered")
         self.assertIn(dig2[:12], deliv2["clientRequestId"])
         self.assertTrue(continuation.has_valid_wake_ack(
-            self.repo, self.gid, cln_rid, active_epoch=1, active_dispatcher="D1", receipt_digest=dig2, task_id="t1",
+            self.repo, self.gid, cln_rid, active_epoch=1, active_dispatcher="D1",
+            receipt_digest=dig2, task_id="t1", client_request_id=deliv2["clientRequestId"],
         ))
 
 

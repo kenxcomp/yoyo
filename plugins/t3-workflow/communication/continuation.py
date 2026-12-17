@@ -101,6 +101,59 @@ def _is_safe_receipt_id(receipt_id):
     )
 
 
+def validate_receipt_shape(data, *, kind_hint=None):
+    """Fail-soft structural validator for receipt sidecars so corrupt object shapes never crash scanners (C22)."""
+    if not isinstance(data, dict):
+        raise ValueError("receipt JSON root must be an object")
+    for str_key in ("taskId", "receiptId", "kind", "groupId"):
+        val = data.get(str_key)
+        if val is not None and (not isinstance(val, str) or not val.strip()):
+            raise ValueError(f"invalid {str_key} type in receipt")
+    for opt_str in ("request", "priorRequest", "priorBoundRun", "priorReceipt",
+                    "payloadDigest", "prUrl", "head", "commandId", "logicalKey"):
+        val = data.get(opt_str)
+        if val is not None and not isinstance(val, str):
+            raise ValueError(f"invalid {opt_str} type in receipt")
+    if "event" in data and data["event"] is not None:
+        ev = data["event"]
+        if not isinstance(ev, dict):
+            raise ValueError("invalid event field in receipt (must be object)")
+        for ev_k in ("event", "head", "request", "task"):
+            ev_v = ev.get(ev_k)
+            if ev_v is not None and not isinstance(ev_v, str):
+                raise ValueError(f"invalid event.{ev_k} type in receipt")
+    return data
+
+
+def matches_flow_receipt(repo, record, receipt_id):
+    """Match an originReceiptId against active flow receipt, sidecarReceiptId, or pre-upgrade baseline sidecar (C5)."""
+    if not isinstance(receipt_id, str) or not receipt_id or not isinstance(record, dict):
+        return False
+    active_rids = {record.get("receipt"), record.get("sidecarReceiptId")} - {None, ""}
+    if receipt_id in active_rids:
+        return True
+    # Pre-upgrade baseline compat: flow record has consume() digest token but lacks sidecarReceiptId.
+    if (
+        repo is not None
+        and record.get("groupId")
+        and record.get("run")
+        and record.get("receipt")
+        and not record.get("sidecarReceiptId")
+    ):
+        _p, rdata = find_receipt_by_id(repo, record["groupId"], receipt_id)
+        if isinstance(rdata, dict) and isinstance(rdata.get("event"), dict):
+            cmd = record.get("command") or {}
+            if (
+                rdata.get("kind", "result") == "result"
+                and rdata.get("taskId") == record.get("task")
+                and (rdata.get("request") or rdata["event"].get("request")) == cmd.get("request")
+            ):
+                tok = digest([record["run"], cmd.get("channel", "message"), rdata["event"]])
+                if tok == record["receipt"]:
+                    return True
+    return False
+
+
 def find_receipt_by_id(repo, group_id, receipt_id, *, include_cleanup=False):
     """Find any receipt sidecar (result-*/cont-*/pub-*, optional cleanup-*) matching receiptId for group_id."""
     if not _is_safe_receipt_id(receipt_id):
@@ -163,9 +216,11 @@ def _already_consumed_for_receipt(data, record):
         return False
     rid = data.get("receiptId")
     req = data.get("priorRequest") or data.get("request")
+    active_req = (record.get("command") or {}).get("request")
     if data.get("kind") == "pr.published":
         return any(isinstance(sp, dict) and sp.get("receiptId") == rid for sp in (record.get("settledPublications") or []))
-    if _is_archived_request(record, req) is not None:
+    # Only treat as archived when the request is NO LONGER the current active command request (C24).
+    if req and req != active_req and _is_archived_request(record, req) is not None:
         return True
     for h in (record.get("history") or []):
         if isinstance(h, dict) and rid and (h.get("receipt") == rid or h.get("sidecarReceiptId") == rid):
@@ -178,7 +233,7 @@ def _already_consumed_for_receipt(data, record):
             return True
         if isinstance(aud, dict) and aud.get("receiptId") == rid:
             return True
-        if (record.get("command") or {}).get("request") == req and data.get("kind") == "result":
+        if active_req and active_req == req and data.get("kind", "result") == "result":
             return bool(record.get("event"))
     return False
 
@@ -470,10 +525,12 @@ def resolve_legacy_predecessor(receipt, record):
 
 
 def assert_no_receipt_conflict(repo, *, group_id, task_id, request_id, logical_key, payload_digest,
-                               receipt_id=None, prior_receipt="", observed_run_id=None, locked=False):
-    """Shared pre-commit conflict arbitration used by BOTH normal delivery.consume and reconcile.py (I-28)."""
+                               receipt_id=None, prior_receipt="", observed_run_id=None,
+                               assistant_messages=None, locked=False):
+    """Shared pre-commit conflict arbitration used by BOTH normal delivery.consume and reconcile.py (I-28, C14)."""
     from contextlib import nullcontext
     ctx = nullcontext() if locked else slot_lock(repo, group_id, task_id, request_id)
+    msgs = [m for m in (assistant_messages or []) if isinstance(m, str)]
     with ctx:
         cpath = conflict_marker_path(repo, group_id, task_id, logical_key)
         if cpath.is_file() and not cpath.is_symlink():
@@ -485,10 +542,11 @@ def assert_no_receipt_conflict(repo, *, group_id, task_id, request_id, logical_k
             npath = normal_result_path(repo, group_id, task_id, request_id)
             if npath.is_file() and not npath.is_symlink() and npath.stem != receipt_id:
                 ndata = read_private_json(npath)
-                ndig = ndata.get("payloadDigest") or canonical_payload_digest(ndata.get("event") or {})
-                nlkey = ndata.get("logicalKey")
-                if (nlkey == logical_key or nlkey is None) and ndig != payload_digest:
-                    raise ValueError("cross-path conflicting normal result sidecar exists")
+                if isinstance(ndata, dict):
+                    ndig = ndata.get("payloadDigest") or canonical_payload_digest(ndata.get("event") or {})
+                    nlkey = ndata.get("logicalKey")
+                    if (nlkey == logical_key or nlkey is None) and ndig != payload_digest:
+                        raise ValueError("cross-path conflicting normal result sidecar exists")
         for cp in sorted(rdir.glob(f"cont-{group_id}-{_task_dig(task_id)}-*.json")):
             if cp.is_symlink() or cp.stem == receipt_id:
                 continue
@@ -503,14 +561,21 @@ def assert_no_receipt_conflict(repo, *, group_id, task_id, request_id, logical_k
                     # Normal delivery.consume() cross-path check against unconsumed cont-* on initial/AC-2 slot.
                     if cdata.get("priorReceipt", "") == "":
                         raise ValueError(f"conflicting continuation candidate {cp.stem} for same logicalKey")
-                elif observed_run_id is not None and cdata.get("observedRunId") == observed_run_id:
-                    # Two distinct candidates emitted for the SAME observed run conflict.
-                    raise ValueError(f"conflicting continuation candidate {cp.stem} for same logicalKey")
+                else:
+                    same_run = (observed_run_id is not None and cdata.get("observedRunId") == observed_run_id)
+                    if not same_run and msgs:
+                        sib_rid = cdata.get("receiptId") or cp.stem
+                        sib_dig = cdata.get("payloadDigest") or ""
+                        if isinstance(sib_rid, str) and isinstance(sib_dig, str) and sib_dig:
+                            sib_att = format_report_attestation(group_id, sib_rid, sib_dig)
+                            same_run = any(sib_att in m for m in msgs)
+                    if same_run:
+                        raise ValueError(f"conflicting continuation candidate {cp.stem} attested in same run for same logicalKey")
 
 
 def write_wake_ack(repo, *, group_id, task_id, receipt_id, receipt_digest, target_thread, epoch, client_request_id,
-                   via="auto", allow_digest_update=False):
-    """Persist wakeAck under rank-4 wake_ack lock, rejecting mismatched tuples (I-19/I-33)."""
+                   via="auto", allow_digest_update=False, allow_same_epoch_repair=False):
+    """Persist wakeAck under rank-4 wake_ack lock, rejecting mismatched tuples (I-19/I-33, C16)."""
     require(bool(group_id and task_id and receipt_id and receipt_digest and target_thread and client_request_id),
             "incomplete wake-ack tuple")
     require(_is_safe_receipt_id(receipt_id), "invalid wake-ack receiptId")
@@ -534,8 +599,13 @@ def write_wake_ack(repo, *, group_id, task_id, receipt_id, receipt_digest, targe
                     and existing.get("taskId") == task_id
                     and existing.get("receiptDigest") != receipt_digest
                 )
+                same_epoch_repair = (
+                    allow_same_epoch_repair
+                    and existing.get("epoch") == epoch
+                    and existing.get("taskId") == task_id
+                )
                 require(
-                    epoch > int(existing.get("epoch", 0)) or same_epoch_cleanup_update,
+                    epoch > int(existing.get("epoch", 0)) or same_epoch_cleanup_update or same_epoch_repair,
                     "stale or conflicting wake-ack tuple for receipt",
                 )
         rec = {

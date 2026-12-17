@@ -149,11 +149,12 @@ def send_via_transport(transport_info, args):
                 return False, (p.stderr or p.stdout or f"acp exit {p.returncode}").strip()[:300]
             return True, "acp_delivered"
         if kind in ("acp-call", "acp"):
-            cmd = [transport_info["bin"], "t3_thread_send", encode(args)]
+            # Windows explicit helper contract: `T3_ACP_MCP_CALL <tool> -` with JSON payload on stdin (C2).
+            cmd = [transport_info["bin"], "t3_thread_send", "-"]
             env = dict(os.environ)
             if transport_info.get("node"):
                 env["T3_ACP_MCP_NODE"] = transport_info["node"]
-            p = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=15)
+            p = subprocess.run(cmd, env=env, input=encode(args), text=True, capture_output=True, timeout=15)
             if p.returncode != 0:
                 return False, (p.stderr or p.stdout or f"acp exit {p.returncode}").strip()[:300]
             return True, "acp_delivered"
@@ -219,6 +220,41 @@ def build_worker_wake(group, *, task_id, receipt_id, receipt_digest, wake_kind,
     }
 
 
+def canonical_wake_tuple(group, *, task_id, receipt_id, receipt_data, is_cleanup=False):
+    """Derive canonical wake delivery identity (wakeKind, receiptDigest, clientRequestId, threadId, epoch) from disk receipt (C16)."""
+    if is_cleanup or (isinstance(receipt_id, str) and receipt_id.startswith(f"cleanup-{group['groupId']}-")):
+        wake_kind = "cleanup"
+        pdig = continuation.canonical_payload_digest(receipt_data)
+        cmd_id = receipt_data.get("commandId")
+        req_id = None
+    elif receipt_data.get("kind") == "pr.published":
+        wake_kind = "publication"
+        pdig = receipt_data.get("payloadDigest") or continuation.canonical_payload_digest(receipt_data)
+        cmd_id = None
+        req_id = receipt_data.get("request")
+    elif receipt_data.get("kind") == "continuation":
+        wake_kind = "continuation"
+        pdig = receipt_data.get("payloadDigest") or continuation.canonical_payload_digest(receipt_data.get("event") or receipt_data)
+        cmd_id = None
+        req_id = receipt_data.get("request")
+    else:
+        wake_kind = "result"
+        pdig = receipt_data.get("payloadDigest") or continuation.canonical_payload_digest(receipt_data.get("event") or receipt_data)
+        cmd_id = None
+        req_id = receipt_data.get("request")
+    wake_obj = build_worker_wake(
+        group, task_id=task_id, receipt_id=receipt_id, receipt_digest=pdig,
+        wake_kind=wake_kind, request_id=req_id, command_id=cmd_id,
+    )
+    return {
+        "wakeKind": wake_kind,
+        "receiptDigest": pdig,
+        "clientRequestId": wake_obj["clientRequestId"],
+        "threadId": wake_obj["threadId"],
+        "epoch": wake_obj["epoch"],
+    }
+
+
 def deliver_worker_wake(repo, *, group_id, task_id, receipt_id, receipt_digest, wake_kind,
                         request_id=None, command_id=None, no_send=False, sender=None):
     """Attempt atomic receipt-bound Worker wake delivery outside protocol locks; always fail safe to hostCall."""
@@ -265,6 +301,7 @@ def deliver_worker_wake(repo, *, group_id, task_id, receipt_id, receipt_digest, 
             receipt_digest=receipt_digest, target_thread=dispatcher, epoch=epoch,
             client_request_id=wake_obj["clientRequestId"], via="auto",
             allow_digest_update=(wake_kind == "cleanup"),
+            allow_same_epoch_repair=True,
         )
         return {
             "status": "delivered", "delivered": True, "detail": detail, "epoch": epoch,

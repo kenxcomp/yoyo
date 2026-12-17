@@ -128,6 +128,9 @@ class DriftAndWatchdogTest(unittest.TestCase):
             (f"result-{self.gid}-null.json", "null\n"),
             (f"cont-{self.gid}-list.json", "[1, 2, 3]\n"),
             (f"pub-{self.gid}-str.json", '"oops"\n'),
+            (f"result-{self.gid}-bad-tid.json", '{"taskId": ["t1"]}\n'),
+            (f"cont-{self.gid}-bad-rid.json", '{"taskId": "t1", "receiptId": ["r"]}\n'),
+            (f"result-{self.gid}-bad-ev.json", '{"taskId": "t1", "event": []}\n'),
         ):
             p = rdir / name
             p.write_text(body)
@@ -136,10 +139,10 @@ class DriftAndWatchdogTest(unittest.TestCase):
             g["tasks"]["t1"] = {"taskId": "t1", "transportMode": "local-v2", "status": "running"}
 
         b = groups.board(self.repo, group_id=self.gid)
-        self.assertGreaterEqual(len(b["group"]["receipts"]["errors"]), 3)
-        self.assertGreaterEqual(len(b["group"]["drift"]["receiptErrors"]), 3)
+        self.assertGreaterEqual(len(b["group"]["receipts"]["errors"]), 6)
+        self.assertGreaterEqual(len(b["group"]["drift"]["receiptErrors"]), 6)
         cands = reconcile.list_candidates(self.repo, group_id=self.gid)
-        self.assertGreaterEqual(len(cands["errors"]), 3)
+        self.assertGreaterEqual(len(cands["errors"]), 6)
         debts = stop_debt.evaluate_role_debt(
             self.repo, {"role": "worker", "groupId": self.gid, "taskId": "t1", "threadId": "W1"}
         )

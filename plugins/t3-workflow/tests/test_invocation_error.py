@@ -311,11 +311,24 @@ class TestInvocationErrorAC8(unittest.TestCase):
 
     def test_c10_c11_c20_tier_downgrade_cycle_scoped_usage_modern_reclassify_and_streaming_memory(self):
         """C10, C11, C20: reject tier downgrade & cycle before write, scope usage patterns, refuse modern legacy reclassify, O(1) streaming."""
-        # C11a: compiler error & bare Usage: must NOT pass analyze_pre_exec_evidence
+        # C11a: compiler / SwiftPM build-stage errors & bare Usage: must NOT pass analyze_pre_exec_evidence or _StreamCollector
         ev_swiftc = invocation_error.analyze_pre_exec_evidence(
             "", "swiftc: error: unknown argument: '-Xbad'\n", exit_code=1, duration_ms=100,
         )
         self.assertFalse(ev_swiftc["preExecUsageRejected"])
+        swiftpm_build_out = (
+            "Building for debugging...\n"
+            "[1/3] Compiling MyPkg Foo.swift\n"
+            "error: unknown argument: '-bad-swift-flag'\n"
+            "error: fatalError\n"
+        )
+        self.assertFalse(invocation_error.analyze_pre_exec_evidence(
+            swiftpm_build_out, "", exit_code=1, duration_ms=400,
+        )["preExecUsageRejected"])
+        sc_swift = invocation_error._StreamCollector()
+        sc_swift.feed(swiftpm_build_out.encode("utf-8"))
+        sc_swift.finish()
+        self.assertTrue(sc_swift.saw_compile_or_runtime)
         ev_bare_usage = invocation_error.analyze_pre_exec_evidence(
             "Usage: my-app-helper --flag\n", "", exit_code=1, duration_ms=50,
         )

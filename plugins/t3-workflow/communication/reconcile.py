@@ -31,12 +31,16 @@ def _is_already_settled_pub(rec, receipt_id, payload_digest, observed_run_id):
     return None, None
 
 
-def _is_already_consumed_event(rec, receipt_id, payload_digest, observed_run_id):
+def _is_already_consumed_event(rec, receipt_id, payload_digest, observed_run_id, *, event=None):
     if receipt_id and (rec.get("receipt") == receipt_id or rec.get("sidecarReceiptId") == receipt_id):
         if rec.get("run") == observed_run_id and rec.get("receiptPayloadDigest") in (None, payload_digest):
             return "exact", rec
         return "conflict", rec
     if rec.get("run") == observed_run_id and rec.get("receipt"):
+        if isinstance(event, dict) and not rec.get("sidecarReceiptId"):
+            cmd = rec.get("command") or {}
+            if digest([observed_run_id, cmd.get("channel", "message"), event]) == rec["receipt"]:
+                return "exact", rec
         return "conflict", rec
     for h in rec.get("history") or []:
         if not isinstance(h, dict):
@@ -46,6 +50,10 @@ def _is_already_consumed_event(rec, receipt_id, payload_digest, observed_run_id)
                 return "exact", h
             return "conflict", h
         if h.get("run") == observed_run_id and h.get("receipt"):
+            if isinstance(event, dict) and not h.get("sidecarReceiptId"):
+                for ch in ("message", "output"):
+                    if digest([observed_run_id, ch, event]) == h["receipt"]:
+                        return "exact", h
             return "conflict", h
     return None, None
 
@@ -75,9 +83,7 @@ def list_candidates(repo, *, group_id):
             if not any(entry.name.startswith(f"{p}-{group_id}-") for p in ("cont", "pub", "result")):
                 continue
             try:
-                data = read_private_json(entry)
-                if not isinstance(data, dict):
-                    raise ValueError("receipt JSON root must be an object")
+                data = continuation.validate_receipt_shape(read_private_json(entry))
             except Exception as exc:
                 errors.append({"file": entry.name, "error": str(exc)})
                 continue
@@ -424,7 +430,9 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
             require(dup_kind != "conflict", "publication receipt already settled under different runId or digest")
             _check_pub_gate1_local(ro_rec, receipt, publication)
         else:
-            dup_kind, dup_item = _is_already_consumed_event(ro_rec, receipt["receiptId"], p_dig, observed_run_id)
+            dup_kind, dup_item = _is_already_consumed_event(
+                ro_rec, receipt["receiptId"], p_dig, observed_run_id, event=receipt.get("event"),
+            )
             if dup_kind == "exact":
                 return {"action": "duplicate", "kind": "event", "receiptId": receipt["receiptId"],
                         "observedRunId": observed_run_id, "outbox": None}
@@ -433,65 +441,71 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
     # Lock order: group(EX) -> task(EX) -> rank-4 slot_lock (acquired & released per check).
     with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
-        confirm_cmd, confirm_settlement = None, None
-        if confirm_command_id:
-            ccmd, cfrozen = authorize_command(
-                repo, group, group_id, confirm_command_id, allowed_ops=("reconcile.confirm",),
-                dispatcher_thread=dispatcher_thread, epoch=epoch, expected_task=task_id,
-            )
-            fcmd = cfrozen["command"]
-            require(fcmd.get("receiptId") == receipt["receiptId"]
-                    and fcmd.get("payloadDigest") == p_dig
-                    and fcmd.get("observedRunId") == observed_run_id,
-                    "reconcile.confirm command does not match receiptId/payloadDigest/observedRunId")
-            exp_head = receipt.get("head") if is_pub else (receipt.get("event") or {}).get("head")
-            require(fcmd.get("expectedHeadSha") == exp_head, "reconcile.confirm expectedHeadSha mismatch")
-            cdec = (group.get("decisions") or {}).get(fcmd["confirmDecisionId"])
-            require(
-                isinstance(cdec, dict)
-                and cdec.get("originKind") == "dispatcher-gate"
-                and cdec.get("originReceiptId") == receipt["receiptId"]
-                and cdec.get("originRunId") == observed_run_id,
-                "reconcile.confirm decision does not match dispatcher-gate receipt/run",
-            )
-            if fcmd.get("supersededWorkerDecisionId"):
-                sdec = (group.get("decisions") or {}).get(fcmd["supersededWorkerDecisionId"])
-                require(
-                    isinstance(sdec, dict)
-                    and sdec.get("taskId") == task_id
-                    and sdec.get("originKind", "worker-pause") == "worker-pause",
-                    "supersededWorkerDecisionId must reference a worker-pause decision for this task",
-                )
-            confirm_cmd = ccmd
-            confirm_settlement = {
-                "confirmCommandId": confirm_command_id,
-                "confirmCommandDigest": ccmd["digest"],
-                "confirmDecisionId": fcmd["confirmDecisionId"],
-                "supersededWorkerDecisionId": fcmd.get("supersededWorkerDecisionId"),
-            }
-
+        # Check unfinished pendingGroupConvergence BEFORE authorize_command so retrying with an
+        # already-completed confirm_command_id after a post-group-commit crash cleanly clears the marker (C1).
         with flow_store.transaction(repo, scope_id, task_id, write=False) as pre_rec:
             pre_conv = pre_rec.get("pendingGroupConvergence") if pre_rec else None
-            if isinstance(pre_conv, dict):
-                same_pending = (
-                    pre_conv.get("receiptId") == receipt["receiptId"]
-                    and pre_conv.get("payloadDigest") == p_dig
-                    and pre_conv.get("observedRunId") == observed_run_id
-                )
+        if isinstance(pre_conv, dict):
+            same_pending = (
+                pre_conv.get("receiptId") == receipt["receiptId"]
+                and pre_conv.get("payloadDigest") == p_dig
+                and pre_conv.get("observedRunId") == observed_run_id
+            )
+            require(
+                same_pending,
+                "reconcile_required: unfinished pendingGroupConvergence for another receipt must be resumed first",
+            )
+            if confirm_command_id:
+                cs = pre_conv.get("confirmSettlement") or {}
                 require(
-                    same_pending,
-                    "reconcile_required: unfinished pendingGroupConvergence for another receipt must be resumed first",
+                    cs.get("confirmCommandId") == confirm_command_id,
+                    "reconcile.confirm commandId does not match frozen pendingGroupConvergence",
                 )
-                obs_state, obs_meta = "resume_pending", {"convergence": pre_conv}
-            else:
-                obs_state, obs_meta = _evaluate_run_observation(
-                    group_id, pre_rec, receipt, run_observation, confirm_cmd=confirm_cmd
-                )
-        if obs_state == "resume_pending":
-            conv = obs_meta["convergence"]
+            conv = pre_conv
             notif, ob = apply_group_convergence_actions(group, task_id, conv, epoch=epoch)
             action_out = "resumed_convergence"
         else:
+            confirm_cmd, confirm_settlement = None, None
+            if confirm_command_id:
+                ccmd, cfrozen = authorize_command(
+                    repo, group, group_id, confirm_command_id, allowed_ops=("reconcile.confirm",),
+                    dispatcher_thread=dispatcher_thread, epoch=epoch, expected_task=task_id,
+                )
+                fcmd = cfrozen["command"]
+                require(fcmd.get("receiptId") == receipt["receiptId"]
+                        and fcmd.get("payloadDigest") == p_dig
+                        and fcmd.get("observedRunId") == observed_run_id,
+                        "reconcile.confirm command does not match receiptId/payloadDigest/observedRunId")
+                exp_head = receipt.get("head") if is_pub else (receipt.get("event") or {}).get("head")
+                require(fcmd.get("expectedHeadSha") == exp_head, "reconcile.confirm expectedHeadSha mismatch")
+                cdec = (group.get("decisions") or {}).get(fcmd["confirmDecisionId"])
+                require(
+                    isinstance(cdec, dict)
+                    and cdec.get("originKind") == "dispatcher-gate"
+                    and cdec.get("originReceiptId") == receipt["receiptId"]
+                    and cdec.get("originRunId") == observed_run_id,
+                    "reconcile.confirm decision does not match dispatcher-gate receipt/run",
+                )
+                if fcmd.get("supersededWorkerDecisionId"):
+                    sdec = (group.get("decisions") or {}).get(fcmd["supersededWorkerDecisionId"])
+                    require(
+                        isinstance(sdec, dict)
+                        and sdec.get("taskId") == task_id
+                        and sdec.get("originKind", "worker-pause") == "worker-pause",
+                        "supersededWorkerDecisionId must reference a worker-pause decision for this task",
+                    )
+                confirm_cmd = ccmd
+                confirm_settlement = {
+                    "confirmCommandId": confirm_command_id,
+                    "confirmCommandDigest": ccmd["digest"],
+                    "confirmDecisionId": fcmd["confirmDecisionId"],
+                    "supersededWorkerDecisionId": fcmd.get("supersededWorkerDecisionId"),
+                }
+
+            with flow_store.transaction(repo, scope_id, task_id, write=False) as pre_rec:
+                obs_state, obs_meta = _evaluate_run_observation(
+                    group_id, pre_rec, receipt, run_observation, confirm_cmd=confirm_cmd
+                )
             task_entry = group.setdefault("tasks", {}).setdefault(task_id, {"taskId": task_id, "transportMode": "local-v2"})
             if obs_state == "await_run_completion":
                 task_entry["pendingContinuationCheck"] = {
@@ -550,7 +564,9 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
                                 "notificationId": dup_item.get("notificationId"), "outbox": None}
                     require(dup_kind != "conflict", "publication receipt already settled under different runId or digest")
                 else:
-                    dup_kind, dup_item = _is_already_consumed_event(rec, receipt["receiptId"], p_dig, observed_run_id)
+                    dup_kind, dup_item = _is_already_consumed_event(
+                        rec, receipt["receiptId"], p_dig, observed_run_id, event=receipt.get("event"),
+                    )
                     if dup_kind == "exact":
                         return {"action": "duplicate", "kind": "event", "receiptId": receipt["receiptId"],
                                 "observedRunId": observed_run_id, "outbox": None}
@@ -590,7 +606,9 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
                                 repo, group_id=group_id, task_id=task_id, request_id=req_id,
                                 logical_key=lkey, payload_digest=p_dig,
                                 receipt_id=receipt["receiptId"], prior_receipt=prior_rcpt,
-                                observed_run_id=observed_run_id, locked=True,
+                                observed_run_id=observed_run_id,
+                                assistant_messages=run_observation.get("assistantMessages"),
+                                locked=True,
                             )
                             cur_req = (rec.get("command") or {}).get("request")
                             cur_run = rec.get("run") or ""

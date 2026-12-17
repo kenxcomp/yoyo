@@ -44,10 +44,10 @@ def _scan_task_worker_receipts(repo, group_id, task_id):
         if not (is_ev or is_pub or is_cln):
             continue
         try:
-            data = read_private_json(p)
+            data = continuation.validate_receipt_shape(read_private_json(p))
         except Exception:
             continue
-        if not isinstance(data, dict) or data.get("taskId") != task_id:
+        if data.get("taskId") != task_id:
             continue
         rid = data.get("receiptId") or p.stem
         if is_ev:
@@ -182,10 +182,13 @@ def _eval_worker_wake_unacked(repo, group, binding):
     for rid, data in receipts["events"]:
         if continuation._already_consumed_for_receipt(data, rec):
             continue
-        pdig = data.get("payloadDigest") or continuation.canonical_payload_digest(data.get("event") or data)
+        expected = transport.canonical_wake_tuple(
+            group, task_id=tid, receipt_id=rid, receipt_data=data, is_cleanup=False,
+        )
         if not continuation.has_valid_wake_ack(
             repo, gid, rid, active_epoch=epoch, active_dispatcher=dispatcher,
-            receipt_digest=pdig, task_id=tid,
+            receipt_digest=expected["receiptDigest"], task_id=tid,
+            client_request_id=expected["clientRequestId"],
         ):
             hd_flag = " --human-direct" if data.get("kind") == "continuation" or data.get("humanDirect") else ""
             return {
@@ -200,10 +203,13 @@ def _eval_worker_wake_unacked(repo, group, binding):
     for rid, data in receipts["pubs"]:
         if rid in settled_pubs:
             continue
-        pdig = data.get("payloadDigest") or continuation.canonical_payload_digest(data)
+        expected = transport.canonical_wake_tuple(
+            group, task_id=tid, receipt_id=rid, receipt_data=data, is_cleanup=False,
+        )
         if not continuation.has_valid_wake_ack(
             repo, gid, rid, active_epoch=epoch, active_dispatcher=dispatcher,
-            receipt_digest=pdig, task_id=tid,
+            receipt_digest=expected["receiptDigest"], task_id=tid,
+            client_request_id=expected["clientRequestId"],
         ):
             hd_flag = " --human-direct" if data.get("humanDirect") else ""
             return {
@@ -218,10 +224,13 @@ def _eval_worker_wake_unacked(repo, group, binding):
             }
     for rid, data in receipts["cleanups"]:
         if not (t_entry.get("cleanupIntent") or {}).get("settled"):
-            pdig = continuation.canonical_payload_digest(data)
+            expected = transport.canonical_wake_tuple(
+                group, task_id=tid, receipt_id=rid, receipt_data=data, is_cleanup=True,
+            )
             if not continuation.has_valid_wake_ack(
                 repo, gid, rid, active_epoch=epoch, active_dispatcher=dispatcher,
-                receipt_digest=pdig, task_id=tid,
+                receipt_digest=expected["receiptDigest"], task_id=tid,
+                client_request_id=expected["clientRequestId"],
             ):
                 cid = data.get("commandId") or "<commandId>"
                 return {

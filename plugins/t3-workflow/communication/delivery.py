@@ -376,6 +376,11 @@ def consume(record, event, *, host, thread, run, channel, idle, status, publicat
             and (record.get("receipt") == sidecar_rid or record.get("sidecarReceiptId") == sidecar_rid)
         )
         require(token == record["receipt"] or same_via_reconcile, "conflicting receipt")
+        # Backfill sidecarReceiptId & receiptPayloadDigest on pre-upgrade duplicate replay (C5).
+        if sidecar_rid is not None and not record.get("sidecarReceiptId"):
+            record["sidecarReceiptId"] = sidecar_rid
+        if p_dig is not None and not record.get("receiptPayloadDigest"):
+            record["receiptPayloadDigest"] = p_dig
         return {"action": "duplicate"}
     if repo is not None and record.get("groupId"):
         from .continuation import assert_no_receipt_conflict, compute_logical_key
