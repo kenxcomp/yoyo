@@ -175,12 +175,17 @@ class KenotexCommandContext:
         rem = self._remaining()
         if rem <= 0.03:
             return None
-        parsed = urllib.parse.urlsplit(self.base_url)
-        scheme = (parsed.scheme or "http").lower()
-        host = parsed.hostname
+        try:
+            parsed = urllib.parse.urlsplit(self.base_url)
+            scheme = (parsed.scheme or "http").lower()
+            host = parsed.hostname
+            port = parsed.port
+        except ValueError:
+            return None
         if scheme not in ("http", "https") or not host:
             return None
-        port = parsed.port
+        if port is not None and not (1 <= port <= 65535):
+            return None
         base_path = parsed.path.rstrip("/")
         full_path = f"{base_path}{path}" if path.startswith("/") else f"{base_path}/{path}"
         headers = {"Accept": "application/json"}
@@ -191,34 +196,66 @@ class KenotexCommandContext:
         conn_cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
         conn = conn_cls(host, port=port, timeout=max(0.05, min(rem, 0.8)))
         aborted = threading.Event()
+        sock_lock = threading.Lock()
+        tracked_socks = []
+        resp_ref = [None]
+
+        def _track_sock(s):
+            if s is not None:
+                with sock_lock:
+                    if s not in tracked_socks:
+                        tracked_socks.append(s)
+
+        def _close_sock(s):
+            if s is None:
+                return
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
 
         def _abort():
             aborted.set()
-            try:
-                sock = getattr(conn, "sock", None)
-                if sock is not None:
-                    try:
-                        sock.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
-                    try:
-                        sock.close()
-                    except OSError:
-                        pass
-            except Exception:
-                pass
+            with sock_lock:
+                socks = list(tracked_socks)
+            cur_sock = getattr(conn, "sock", None)
+            if cur_sock is not None and cur_sock not in socks:
+                socks.append(cur_sock)
+            resp = resp_ref[0]
+            if resp is not None:
+                rfp = getattr(resp, "fp", None)
+                rsock = getattr(getattr(rfp, "raw", None), "_sock", None)
+                if rsock is not None and rsock not in socks:
+                    socks.append(rsock)
+            for s in socks:
+                _close_sock(s)
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
             try:
                 conn.close()
             except Exception:
                 pass
 
-        # Absolute deadline timer covers connect, headers, chunk headers, and body (C26/C28).
+        # Absolute deadline timer covers connect, headers, chunk headers (incl. Connection: close), and body (C26/C28).
         timer = threading.Timer(max(0.01, rem), _abort)
         timer.daemon = True
         timer.start()
         try:
+            conn.connect()
+            _track_sock(getattr(conn, "sock", None))
+            if aborted.is_set() or self._remaining() <= 0.01:
+                return None
             conn.request("GET", full_path, headers=headers)
             resp = conn.getresponse()
+            resp_ref[0] = resp
+            _track_sock(getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None))
             if aborted.is_set() or resp.status != 200 or self._remaining() <= 0:
                 return None
             buf = bytearray()
@@ -238,6 +275,16 @@ class KenotexCommandContext:
             return None
         finally:
             timer.cancel()
+            resp = resp_ref[0]
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            with sock_lock:
+                socks = list(tracked_socks)
+            for s in socks:
+                _close_sock(s)
             try:
                 conn.close()
             except Exception:

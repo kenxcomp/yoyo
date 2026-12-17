@@ -803,6 +803,14 @@ def _peel_env_and_wrappers(tokens, cur_cwd):
                 else:
                     break
             continue
+        if base == "xcrun":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                if tokens[idx] in ("--sdk", "-sdk", "--toolchain", "-toolchain") and idx + 1 < len(tokens):
+                    idx += 2
+                else:
+                    idx += 1
+            continue
         if base in TRANSPARENT_WRAPPERS:
             idx += 1
             if base == "time":
@@ -3150,6 +3158,7 @@ def record_failure_cause(
     corrected_command=None,
     reclassify_legacy=False,
     evidence_file=None,
+    original_command=None,
 ):
     require(category in FAILURE_CAUSES, f"category must be one of: {', '.join(FAILURE_CAUSES)}")
     require(isinstance(summary, str) and summary.strip(), "non-empty --summary is required")
@@ -3223,11 +3232,19 @@ def record_failure_cause(
                     not _has_modern_capture(pending),
                     "LEGACY_RECLASSIFY_NOT_ELIGIBLE: pending failure already has modern managed capture evidence",
                 )
+                orig_cmd = pending.get("commandSummary")
+                orig_argv = None
+                if isinstance(orig_cmd, str) and orig_cmd.strip():
+                    try:
+                        orig_argv = parse_final_gate_invocation(orig_cmd, None, cwd)["argv"]
+                    except ValueError:
+                        orig_argv = None
                 ev_sha = verify_legacy_evidence_file(
                     evidence_file,
                     exit_code=pending["exitCode"],
                     duration_ms=pending["durationMs"],
-                    command=pending.get("commandSummary"),
+                    command=orig_cmd,
+                    exec_argv=orig_argv,
                 )
                 src_tier = pending.get("actualTier") or pending.get("tier") or "task-full"
                 c_hash, c_tier = _classify_corrected(
@@ -3264,12 +3281,41 @@ def record_failure_cause(
                 ]
                 require(bool(candidates), "no eligible legacy non-code-defect failure on current HEAD to reclassify")
                 idx, old_rec = candidates[-1]
+                orig_cmd = old_rec.get("commandSummary")
+                orig_argv = None
+                if not (isinstance(orig_cmd, str) and orig_cmd.strip()):
+                    require(
+                        isinstance(original_command, str) and original_command.strip(),
+                        "LEGACY_ORIGINAL_COMMAND_REQUIRED: archived failureHistory record lacks commandSummary; pass --original-command matching its recorded commandHash",
+                    )
+                    orig_cmd = original_command.strip()
+                    cand_hashes = {command_hash(orig_cmd)}
+                    try:
+                        orig_spec = parse_final_gate_invocation(orig_cmd, None, cwd)
+                        orig_argv = orig_spec["argv"]
+                        cand_hashes.add(
+                            suite_identity_hash(
+                                orig_spec["cwd"], ctx["info"]["worktreeRoot"],
+                                orig_spec["argv"], orig_spec["env_overrides"],
+                            )
+                        )
+                    except ValueError:
+                        orig_argv = None
+                    require(
+                        old_rec["commandHash"] in cand_hashes,
+                        "LEGACY_ORIGINAL_COMMAND_MISMATCH: --original-command does not match archived record commandHash",
+                    )
+                else:
+                    try:
+                        orig_argv = parse_final_gate_invocation(orig_cmd, None, cwd)["argv"]
+                    except ValueError:
+                        orig_argv = None
                 ev_sha = verify_legacy_evidence_file(
                     evidence_file,
                     exit_code=old_rec["exitCode"],
                     duration_ms=old_rec["durationMs"],
-                    command=old_rec.get("commandSummary"),
-                    allow_any_runner_profile=(old_rec.get("commandSummary") is None),
+                    command=orig_cmd,
+                    exec_argv=orig_argv,
                 )
                 src_tier = old_rec.get("actualTier") or old_rec.get("tier") or "task-full"
                 c_hash, c_tier = _classify_corrected(

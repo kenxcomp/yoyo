@@ -181,6 +181,28 @@ def detect_runner(exec_argv=None, command=None):
                 if flag == "-n" and idx < len(tokens):
                     idx += 1
             continue
+        if base in ("nohup", "command", "time"):
+            idx += 1
+            if base == "time":
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    idx += 1
+            continue
+        if base == "caffeinate":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                flag = tokens[idx]
+                idx += 1
+                if flag in ("-t", "-w") and idx < len(tokens):
+                    idx += 1
+            continue
+        if base == "stdbuf":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                flag = tokens[idx]
+                idx += 1
+                if flag in ("-i", "-o", "-e") and idx < len(tokens):
+                    idx += 1
+            continue
         if base == "arch":
             idx += 1
             while idx < len(tokens) and tokens[idx].startswith("-"):
@@ -286,7 +308,6 @@ def analyze_pre_exec_evidence(
     runner=None,
     exec_argv=None,
     command=None,
-    allow_any_runner_profile=False,
 ):
     """Positive runner-scoped pre-execution invocation-error proof over dual-stream output (I-26, C11)."""
     combined = (stdout_text or "") + ("\n" if stdout_text and stderr_text else "") + (stderr_text or "")
@@ -302,19 +323,6 @@ def analyze_pre_exec_evidence(
 
     started = any(p.search(combined) for p in _TEST_STARTED_PATTERNS)
     compile_or_runtime = any(p.search(combined) for p in _COMPILE_OR_RUNTIME_ERROR_PATTERNS)
-
-    if runner is None and exec_argv is None and command is None and allow_any_runner_profile:
-        # Pre-upgrade archived failureHistory[] entries omit commandSummary in baseline schema (C11):
-        # accept ONLY when output strictly matches a concrete runner profile's (exit_codes, patterns)
-        # with zero started-test and zero compile/runtime signals.
-        ok = False
-        if not started and not compile_or_runtime and isinstance(duration_ms, int) and 0 <= duration_ms < MAX_PRE_EXEC_DURATION_MS:
-            for _rname, prof in _RUNNER_PROFILES.items():
-                if exit_code in prof["exit_codes"] and any(p.search(combined) for p in prof["patterns"]):
-                    ok = True
-                    break
-        return {"preExecUsageRejected": ok, "outputEvidenceDigest": digest, "spawnFailureKind": None}
-
     eff_runner = runner if isinstance(runner, str) and runner else detect_runner(exec_argv=exec_argv, command=command)
     profile = _RUNNER_PROFILES.get(eff_runner)
     if profile is None:
@@ -407,7 +415,7 @@ class _StreamCollector:
 
 
 def verify_legacy_evidence_file(
-    evidence_path, *, exit_code, duration_ms, command=None, runner=None, allow_any_runner_profile=False,
+    evidence_path, *, exit_code, duration_ms, command=None, runner=None, exec_argv=None,
 ):
     """Verify explicit runner-scoped pre-execution proof file for --reclassify-legacy (I-26, C11)."""
     p = Path(evidence_path)
@@ -419,8 +427,7 @@ def verify_legacy_evidence_file(
     text = raw_bytes.decode("utf-8", errors="replace")
     ev = analyze_pre_exec_evidence(
         text, "", exit_code=exit_code, duration_ms=duration_ms,
-        spawn_failure_kind=None, runner=runner, command=command,
-        allow_any_runner_profile=allow_any_runner_profile,
+        spawn_failure_kind=None, runner=runner, exec_argv=exec_argv, command=command,
     )
     if not ev["preExecUsageRejected"]:
         raise ValueError(

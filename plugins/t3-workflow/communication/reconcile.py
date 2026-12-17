@@ -352,8 +352,12 @@ def _build_convergence_plan(group, rec, *, receipt, observed_run_id, is_pub, epo
                 "recommendation": ev["recommendation"], "expectedHeadSha": ev["head"],
                 "originKind": "worker-pause", "originRequest": ev["request"],
                 "originEvent": ev_type, "originRunId": observed_run_id,
-                "originReceiptId": rid, "pauseKind": pause_kind or "product-decision",
+                "originReceiptId": rid,
             }
+            if pause_kind is not None:
+                notif["pauseKind"] = pause_kind
+            elif not plan_guard:
+                notif["pauseKind"] = "product-decision"
             if plan_guard:
                 notif["expectedPlanGuard"] = plan_guard
         elif advancing:

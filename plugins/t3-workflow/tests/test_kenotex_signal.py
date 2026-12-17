@@ -234,6 +234,57 @@ class KenotexSignalTest(unittest.TestCase):
             srv_h.shutdown()
             srv_h.server_close()
 
+        # Round 6 C28: Connection: close + Transfer-Encoding: chunked with slow chunk header aborts within budget!
+        class SlowChunkCloseHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                try:
+                    self.connection.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Transfer-Encoding: chunked\r\n"
+                        b"Connection: close\r\n\r\n"
+                        b"2;ext="
+                    )
+                    for _ in range(30):
+                        self.connection.sendall(b"x")
+                        time.sleep(0.12)
+                    self.connection.sendall(b"\r\n{}\r\n0\r\n\r\n")
+                except OSError:
+                    return
+
+            def log_message(self, fmt, *args):
+                pass
+
+        srv_c = HTTPServer(("127.0.0.1", 0), SlowChunkCloseHandler)
+        tc = threading.Thread(target=srv_c.serve_forever, daemon=True)
+        tc.start()
+        try:
+            kctx_c = kenotex_signal.KenotexCommandContext(
+                base_url=f"http://127.0.0.1:{srv_c.server_port}",
+                token="tok", expected_identity="production",
+                total_budget_sec=0.45,
+            )
+            t0 = time.monotonic()
+            avail_c = kctx_c.is_available()
+            elapsed_c = time.monotonic() - t0
+            self.assertFalse(avail_c)
+            self.assertLess(elapsed_c, 1.2, f"Connection: close slow chunk exceeded budget: {elapsed_c:.2f}s")
+        finally:
+            srv_c.shutdown()
+            srv_c.server_close()
+
+        # Round 6 C29: out-of-range Kenotex port degrades gracefully to unavailable without breaking board/drift!
+        kenotex_signal.bind_kenotex(self.repo, group_id=self.gid, task_id="t1", todo_id="todo-oob")
+        kctx_oob = kenotex_signal.KenotexCommandContext(
+            base_url="http://127.0.0.1:99999",
+            token="tok", expected_identity="production",
+            total_budget_sec=0.5,
+        )
+        self.assertFalse(kctx_oob.is_available())
+        g_oob = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        d_oob = drift.compute_group_drift(self.repo, g_oob, kenotex_ctx=kctx_oob)
+        self.assertEqual(d_oob["groupId"], self.gid)
+
 
 if __name__ == "__main__":
     unittest.main()

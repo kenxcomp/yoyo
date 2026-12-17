@@ -450,6 +450,7 @@ def cmd_record_failure_cause(args):
         corrected_command=args.corrected_command,
         reclassify_legacy=bool(args.reclassify_legacy),
         evidence_file=args.evidence_file,
+        original_command=args.original_command,
     )
     if ctx:
         _emit_quality(
@@ -558,6 +559,7 @@ def build_parser():
     c.add_argument("--corrected-command", help="Required corrected command for category=invocation-error")
     c.add_argument("--reclassify-legacy", action="store_true", help="Reclassify legacy failure lacking captured evidence")
     c.add_argument("--evidence-file", help="Path to pre-execution rejection proof file for --reclassify-legacy")
+    c.add_argument("--original-command", help="Original failed command matching archived commandHash when commandSummary is absent")
 
     c = sub.add_parser("mark-delegate", help="Write short-lived dispatch marker for immediate worktree delegate inheritance")
     c.add_argument("--cwd", default=os.getcwd())

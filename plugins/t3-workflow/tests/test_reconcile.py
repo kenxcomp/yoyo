@@ -1042,6 +1042,36 @@ class ReconcileSuiteTest(unittest.TestCase):
         delivery.apply_event_transition(legacy_rec, ev_legacy)
         self.assertIsNone(legacy_rec.get("pauseKind"))
         self.assertTrue(legacy_rec.get("planGuard"))
+        # Round 6 C25: convergence notification for legacy planning pause omits pauseKind (keeps expectedPlanGuard)
+        # so plan.approve with matching expectedPlanGuard succeeds (and mismatched guard is rejected)!
+        with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g_c25:
+            conv_c25 = reconcile._build_convergence_plan(
+                g_c25, legacy_rec,
+                receipt={"receiptId": "rcpt-legacy-c25", "payloadDigest": "d" * 64, "event": ev_legacy},
+                observed_run_id="R-C25", is_pub=False, epoch=1,
+                pause_kind=legacy_rec.get("pauseKind"), plan_guard=legacy_rec.get("planGuard"),
+            )
+            reconcile.apply_group_convergence_actions(g_c25, "task-1", conv_c25, epoch=1)
+        dec_c25_id = conv_c25["groupActions"]["notification"]["decisionId"]
+        dec_c25 = groups.find_group(self.repo, group_id=self.gid, strict=True)["decisions"][dec_c25_id]
+        self.assertNotIn("pauseKind", dec_c25)
+        self.assertEqual(dec_c25["expectedPlanGuard"], legacy_rec["planGuard"])
+        with self.assertRaises(ValueError):
+            group_commands.submit(self.repo, {
+                "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+                "commandId": "c-c25-bad-pg", "op": "plan.approve", "taskId": "task-1",
+                "decisionId": dec_c25_id, "originReceiptId": "rcpt-legacy-c25",
+                "expectedHeadSha": c25_head, "expectedPlanGuard": "wrong-guard",
+                "authSource": "user-confirmed", "evidenceRef": "u:c25-bad",
+            }, lead_thread="L1")
+        ok_c25 = group_commands.submit(self.repo, {
+            "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+            "commandId": "c-c25-ok-pg", "op": "plan.approve", "taskId": "task-1",
+            "decisionId": dec_c25_id, "originReceiptId": "rcpt-legacy-c25",
+            "expectedHeadSha": c25_head, "expectedPlanGuard": legacy_rec["planGuard"],
+            "authSource": "user-confirmed", "evidenceRef": "u:c25-ok",
+        }, lead_thread="L1")
+        self.assertTrue(ok_c25["submitted"])
         # Contrast: v2 dispatch (dispatchRenderVersion=2) without decisionKind STILL maps to product-decision!
         v2_rec = dict(legacy_rec, dispatchRenderVersion=2)
         v2_rec.pop("planGuard", None)

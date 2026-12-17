@@ -551,31 +551,80 @@ class TestInvocationErrorAC8(unittest.TestCase):
             exit_code=64, duration_ms=50, runner="swift",
         )["preExecUsageRejected"])
         self.assertEqual(invocation_error.detect_runner(command="xcrun swift test --bad"), "swift")
+        self.assertEqual(invocation_error.detect_runner(command="xcrun --sdk macosx swift test --bad"), "swift")
+        self.assertEqual(invocation_error.detect_runner(command="nohup python3 -B -m unittest --bad"), "unittest")
         self.assertEqual(invocation_error.detect_runner(command="timeout 30 pytest --bad"), "pytest")
         self.assertEqual(invocation_error.detect_runner(command="cd sub && pytest --bad"), "pytest")
+        # Shared wrapper unwrapping in test_gate.parse_final_gate_invocation handles xcrun --sdk macosx!
+        xc_spec = test_gate.parse_final_gate_invocation("xcrun --sdk macosx swift test --bad", None, self.repo)
+        self.assertEqual(xc_spec["argv"][:2], ["swift", "test"])
+        self.assertEqual(invocation_error.detect_runner(exec_argv=xc_spec["argv"]), "swift")
 
-        # Archived baseline failureHistory[] record (schema omits commandSummary) -> --reclassify-legacy succeeds!
-        p_f = _cli(self.repo, "record-full-failure", "--command", "python3 -B -m unittest --bogus-hist",
+        # Archived baseline failureHistory[] record (schema omits commandSummary):
+        # requires --original-command matching recorded commandHash, prevents cross-runner make->unittest bypass!
+        orig_u_cmd = "python3 -B -m unittest --bogus-hist"
+        p_f = _cli(self.repo, "record-full-failure", "--command", orig_u_cmd,
                    "--tier", "task-full", "--exit-code", "2")
         self.assertEqual(p_f.returncode, 0, p_f.stderr)
         p_arch = _cli(self.repo, "record-failure-cause", "--category", "flaky-or-env",
                       "--summary", "archived legacy", "--prevention", "check flags")
         self.assertEqual(p_arch.returncode, 0, p_arch.stderr)
-        # Ensure archived record has NO commandSummary (matching baseline schema)
         st_p = Path(self.repo) / ".git" / "t3-workflow-state.json"
         st_d = json.loads(st_p.read_text(encoding="utf-8"))
         st_d["testGate"]["failureHistory"][-1].pop("commandSummary", None)
         st_p.write_text(json.dumps(st_d), encoding="utf-8")
         ev_u = Path(self.tmp) / "unittest-legacy-hist.log"
         ev_u.write_text("option --bogus-hist not recognized\nusage: python3 -m unittest\n", encoding="utf-8")
+        # Missing --original-command -> rejected
+        p_no_orig = _cli(
+            self.repo, "record-failure-cause", "--category", "invocation-error",
+            "--reclassify-legacy", "--evidence-file", str(ev_u),
+            "--corrected-command", "python3 -B -m unittest discover -s .",
+            "--summary", "missing orig", "--prevention", "copy cmd",
+        )
+        self.assertNotEqual(p_no_orig.returncode, 0)
+        self.assertIn("LEGACY_ORIGINAL_COMMAND_REQUIRED", p_no_orig.stderr)
+        # Wrong --original-command -> rejected
+        p_bad_orig = _cli(
+            self.repo, "record-failure-cause", "--category", "invocation-error",
+            "--reclassify-legacy", "--evidence-file", str(ev_u),
+            "--original-command", "make test",
+            "--corrected-command", "python3 -B -m unittest discover -s .",
+            "--summary", "wrong orig", "--prevention", "copy cmd",
+        )
+        self.assertNotEqual(p_bad_orig.returncode, 0)
+        self.assertIn("LEGACY_ORIGINAL_COMMAND_MISMATCH", p_bad_orig.stderr)
+        # Matching --original-command -> succeeds!
         p_recl = _cli(
             self.repo, "record-failure-cause", "--category", "invocation-error",
             "--reclassify-legacy", "--evidence-file", str(ev_u),
+            "--original-command", orig_u_cmd,
             "--corrected-command", "python3 -B -m unittest discover -s .",
             "--summary", "bad unittest flag", "--prevention", "copy cmd",
         )
         self.assertEqual(p_recl.returncode, 0, p_recl.stderr)
         self.assertTrue(json.loads(p_recl.stdout)["reclassifiedLegacy"])
+        # Archived wrapper (`make test`) failure CANNOT be reclassified using a unittest log even with matching --original-command!
+        self.assertEqual(
+            _cli(self.repo, "record-full-failure", "--command", "make test",
+                 "--tier", "task-full", "--exit-code", "2").returncode, 0,
+        )
+        self.assertEqual(
+            _cli(self.repo, "record-failure-cause", "--category", "flaky-or-env",
+                 "--summary", "make fail", "--prevention", "fix").returncode, 0,
+        )
+        st_d2 = json.loads(st_p.read_text(encoding="utf-8"))
+        st_d2["testGate"]["failureHistory"][-1].pop("commandSummary", None)
+        st_p.write_text(json.dumps(st_d2), encoding="utf-8")
+        p_wrap_rej = _cli(
+            self.repo, "record-failure-cause", "--category", "invocation-error",
+            "--reclassify-legacy", "--evidence-file", str(ev_u),
+            "--original-command", "make test",
+            "--corrected-command", "python3 -B -m unittest discover -s .",
+            "--summary", "attempt wrapper bypass", "--prevention", "none",
+        )
+        self.assertNotEqual(p_wrap_rej.returncode, 0)
+        self.assertIn("INVOCATION_ERROR_EVIDENCE_REJECTED", p_wrap_rej.stderr)
 
 
 if __name__ == "__main__":
