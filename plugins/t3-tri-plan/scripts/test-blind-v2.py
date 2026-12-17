@@ -277,6 +277,133 @@ print('BAD_STDOUT=1')
         self.assertEqual(self.state('check-freshness', ok=False)['NEXT_STAGE'], 'phase3')
         self.state('commit-phase6-ready', ok=False)
 
+    def review_round(self, findings, second=None):
+        route = self.state('next-review')
+        target = self.tmp / 'reviewers.json'
+        target.write_bytes(dump([dict(providerInstanceId=f'provider{i}', model=f'model{i}')
+                                 for i in range(1 if second is None else 2)]))
+        run = self.state('prepare-review', '--purpose', route['PURPOSE'], '--mode', route['MODE'],
+                         '--slots-json', target, '--owner', 'private-owner')
+        result = dict(summary='Review', mode=route['MODE'], verdict='findings' if findings else 'clean',
+                      reviewed_design_sha256=run['REVIEWED_DESIGN_SHA256'], findings=findings,
+                      verified=[], step_back=[], out_of_scope=[])
+        for index, slot in enumerate(run['SLOTS'].split(',')):
+            self.claim(run['RUN_ID'], slot)
+            self.raw.write_bytes(dump(dict(result, findings=second if index else findings)))
+            self.state('reconcile-and-record-result', *self.slot, '--child-thread-id', f'thread{index}',
+                       '--child-run-id', f'run{index}', '--input', self.raw)
+        args = []
+        if second is not None:
+            merged = dict(findings[0], sources=['slot1', 'slot2'], merge_rationale='same commit path',
+                          merged_from=[dict(slot=slot, index=0) for slot in ['slot1', 'slot2']])
+            self.raw.write_bytes(dump(dict(result, findings=[merged])))
+            args = ['--merged-input', self.raw]
+        return self.state('finish-review-round', *args)
+
+    @staticmethod
+    def finding(stage='implementation'):
+        finding = dict(severity='BLOCKER', resolution_stage=stage, reopens='', reopen_kind='',
+                       title='Replay', location='design.md:1', pattern='lost ack', still_wrong='',
+                       instances=['design.md:1'], fix='retain identity', prevent='test replay',
+                       evidence='src/app.py:1', violates_review_md_rule='')
+        if stage == 'implementation':
+            finding['verification'] = dict(invariant='最多提交一次', entrypoint='cli consume',
+                                           scenario='lost ack', expected='one commit')
+        return finding
+
+    def test_implementation_obligations_survive_council_and_confirmation(self):
+        self.lock_routine()
+        self.state('commit-phase0', '--strict')
+        first, second = self.finding(), self.finding()
+        second['verification']['scenario'] = 'parallel replay'
+        self.assertEqual(self.review_round([first], [second])['VERDICT'], 'clean')
+        self.assertEqual(self.state('next-review')['PURPOSE'], 'confirmation-full')
+        reopened = dict(first, reopens='D1', reopen_kind='new_evidence', still_wrong='another caller')
+        self.assertEqual(self.review_round([reopened])['CONVERGED'], '1')
+        ledger = (self.plans / 'review-ledger.md').read_text()
+        self.assertIn('moved-to-implement', ledger)
+        self.assertIn('new_evidence', ledger)
+        rows = [line for line in ledger.splitlines() if line.startswith('- [ ] D1 [BLOCKER]')]
+        self.assertEqual(len(rows), 2)
+        for filename in ('implement.jsonl', 'check.jsonl'):
+            entry = dict(file=self.prd.relative_to(self.repo).as_posix(), reason='Contract')
+            (self.task / filename).write_text(json.dumps(entry) + '\n')
+        path = self.task / 'implement.md'
+        text = '\n'.join(rows)
+        for wrong in ('D1', rows[0], text.replace('D1 ', 'D10 '), text.replace('one commit', 'two')):
+            path.write_text(wrong)
+            self.state('commit-phase5', ok=False)
+        state_file = self.plans / 'planning-state.json'
+        original = state_file.read_bytes()
+        partial = json.loads(original)
+        partial['review']['classes']['D1']['verification_checks'].pop()
+        state_file.write_bytes(dump(partial))
+        path.write_text(rows[0])
+        self.state('commit-phase5', ok=False)
+        state_file.write_bytes(original)
+        path.write_text(text)
+        self.state('commit-phase5')
+        self.state('commit-phase6-ready')
+        self.assertEqual(self.state('check-freshness')['PHASE6_STATE'], 'ready')
+
+    def test_design_cannot_be_deferred_by_disposition(self):
+        self.lock_routine()
+        self.state('commit-phase0', '--strict')
+        self.assertEqual(self.review_round([self.finding('design')])['VERDICT'], 'dirty')
+        self.raw.write_bytes(dump([dict(id='D1', disposition='moved-to-implement')]))
+        self.state('commit-phase4-revision', '--dispositions-json', self.raw, ok=False)
+        self.assertEqual(self.state('next-review')['PURPOSE'], 'disposition-required')
+
+    def test_old_history_still_uses_severity_gate(self):
+        self.lock_routine()
+        self.state('commit-phase0', '--strict')
+        state_file = self.plans / 'planning-state.json'
+        old = json.loads(state_file.read_bytes())
+        del old['review']['review_contract']
+        state_file.write_bytes(dump(old))
+        self.assertEqual(self.review_round([self.finding()])['VERDICT'], 'dirty')
+        self.assertEqual(self.state('next-review')['PURPOSE'], 'disposition-required')
+        self.raw.write_bytes(dump([dict(id='D1', disposition='moved-to-implement')]))
+        self.state('commit-phase4-revision', '--dispositions-json', self.raw)
+        self.assertNotIn('## Implementation checks', (self.plans / 'review-ledger.md').read_text())
+
+    def test_retiring_an_obligation_requires_scope_decision(self):
+        self.lock_routine()
+        self.state('commit-phase0', '--strict')
+        self.review_round([self.finding()])
+        for kind in ('adopted', 'out-of-scope'):
+            self.raw.write_bytes(dump([dict(id='D1', disposition=kind)]))
+            self.state('commit-phase4-revision', '--dispositions-json', self.raw, ok=False)
+        self.raw.write_bytes(dump([dict(id='D1', disposition='out-of-scope',
+                                        note='User split replay into a follow-up')]))
+        self.state('commit-phase4-revision', '--dispositions-json', self.raw)
+        ledger = (self.plans / 'review-ledger.md').read_text()
+        self.assertNotIn('- [ ] D1 ', ledger)
+        self.assertIn('User split replay', ledger)
+
+    def test_review_contract_and_legacy_replay(self):
+        review = dict(summary='Review', mode='full', reviewed_design_sha256='a'*64,
+                      verdict='findings', verified=[], step_back=[], out_of_scope=[])
+        def parse(finding, contract, ok=True):
+            self.raw.write_bytes(dump(dict(review, findings=[finding])))
+            self.manifest.write_bytes(dump(contract))
+            return self.command('perl', HERE / 'parse-design-review.pl', '--input', self.raw,
+                                '--ledger-manifest', self.manifest, ok=ok)
+        current = dict(review_contract=2)
+        legacy = self.finding('design')
+        del legacy['resolution_stage'], legacy['reopen_kind']
+        self.assertIn(b'EFFECTIVE_VERDICT=dirty', parse(legacy, {}))
+        self.assertIn(b'EFFECTIVE_VERDICT=dirty', parse(self.finding(), {}))
+        parse(legacy, current, ok=False)
+        parse(self.finding(), dict(review_contract='2'), ok=False)
+        parse(dict(self.finding(), reopen_kind='regression'), current, ok=False)
+        parse(dict(self.finding(), resolution_stage='advisory'), current, ok=False)
+        parse(dict(self.finding(), resolution_stage='design'), current, ok=False)
+        for invalid in (None, ' ', 12, True, []):
+            f = self.finding()
+            f['verification']['entrypoint'] = invalid
+            parse(f, current, ok=False)
+
     def test_routine_can_only_escalate(self):
         self.lock_routine()
         self.state('commit-phase0', '--routine')

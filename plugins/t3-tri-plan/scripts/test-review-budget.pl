@@ -48,4 +48,9 @@ for my $change (
   my $progress = { %$short, rounds => [$rounds->[3], {%{$rounds->[4]}, %$change}] };
   is_deeply(TriReviewBudget::assess($progress)->{stops}, [], 'progress, clean or new evidence avoids early stop');
 }
+my $induced = { %$short, rounds => [
+  map { +{ %$_, revision_induced => ['D3'] } } @{$short->{rounds}}
+]};
+is_deeply(TriReviewBudget::assess($induced)->{warnings}, ['revision-induced'],
+  'successive repairs introducing new failures trigger a warning');
 done_testing();

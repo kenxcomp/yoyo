@@ -66,7 +66,7 @@ done
 
 if [ "$MODE" != uninstall ]; then
   for f in scripts/{t3-tri-plan-state.sh,t3-tri-plan-state.pl,t3-delegate-dispatch.sh,validate-blind-eval.pl,blind-role.pl,validate-candidate.pl,parse-design-review.pl} \
-           scripts/lib/{StrictJson,TriTx,TriContribution,TriReviewBudget,BlindReport}.pm \
+           scripts/lib/{StrictJson,TriTx,TriContribution,TriReviewBudget,TriVerification,BlindReport}.pm \
            references/{blind-design-prompt,blind-judge-prompt,blind-judge-v2-prompt,blind-judge-v3-prompt,blind-receipts,plan-protocol,design-review-prompt}.md \
            references/{blind-eval,blind-eval-v2,blind-eval-v3,design-review-output}.schema.json; do
     [ -r "$PLUGIN_ROOT/$f" ] || die "missing planning resource: $f"

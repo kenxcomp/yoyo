@@ -9,7 +9,8 @@ use FindBin qw($Bin);
 use lib "$Bin/lib";
 use Digest::SHA qw(sha256_hex);
 use Fcntl qw(O_WRONLY O_CREAT O_EXCL);
-use StrictJson qw(load_json_file_typed load_json_file unwrap_typed encode_canonical);
+use StrictJson qw(load_json_file_typed unwrap_typed encode_canonical);
+use TriVerification ();
 binmode STDOUT, ':encoding(UTF-8)';
 binmode STDERR, ':encoding(UTF-8)';
 
@@ -33,10 +34,17 @@ fail("--input is required") unless defined $input_path && -f $input_path;
 my $known_classes = {};
 my $rule_files    = {};
 my $rules_index   = {};
+my $staged_review = 0;
 if (defined $ledger_manifest_path) {
   fail("ledger-manifest not found: $ledger_manifest_path") unless -f $ledger_manifest_path;
-  my $lm = eval { load_json_file($ledger_manifest_path) };
-  fail("invalid ledger-manifest: $@") if $@ || ref $lm ne 'HASH';
+  my $manifest = eval { load_json_file_typed($ledger_manifest_path) };
+  fail("invalid ledger-manifest: $@") if $@ || $manifest->[0] ne 'obj';
+  if (my $contract = $manifest->[1]{review_contract}) {
+    fail("unsupported ledger-manifest review_contract")
+      unless $contract->[0] eq 'num' && $contract->[2] && $contract->[1] == 2;
+    $staged_review = 1;
+  }
+  my $lm = unwrap_typed($manifest);
   $known_classes = $lm->{known_classes} if ref($lm->{known_classes}) eq 'HASH';
   $rule_files    = $lm->{rule_files}    if ref($lm->{rule_files})    eq 'HASH';
   $rules_index   = $lm->{rules_index}   if ref($lm->{rules_index})   eq 'HASH';
@@ -128,10 +136,15 @@ sub validate_merged_provenance {
 my %VALID_SEV = map { $_ => 1 } qw(BLOCKER SHOULD_FIX OPTIONAL);
 my @F_REQ = qw(severity reopens title location pattern still_wrong instances fix prevent evidence violates_review_md_rule);
 my @F_OPT = $is_merged ? qw(sources merged_from merge_rationale dispute_note) : ();
+push @F_OPT, 'verification';
+my @stage_keys = qw(resolution_stage reopen_kind);
+if ($staged_review) { push @F_REQ, @stage_keys; }
+else                { push @F_OPT, @stage_keys; }
 
 my $findings_arr = req_arr($top->{findings}, 'findings', 0);
 my %reopened_seen;
 my ($blocker_cnt, $should_fix_cnt, $optional_cnt) = (0, 0, 0);
+my $blocking_findings = 0;
 
 for my $i (0 .. $#$findings_arr) {
   my $f = req_obj($findings_arr->[$i], "findings[$i]", \@F_REQ, \@F_OPT);
@@ -165,6 +178,27 @@ for my $i (0 .. $#$findings_arr) {
   } else {
     fail("findings[$i].still_wrong must be empty when reopens is empty") if $sw =~ /\S/;
   }
+
+  if (exists $f->{reopen_kind}) {
+    my $kind = req_str($f->{reopen_kind}, "findings[$i].reopen_kind", 0);
+    fail("findings[$i].reopen_kind must be empty for a new finding or classify a reopen")
+      unless length($reopens) ? $kind =~ /\A(?:unresolved|regression|revision_induced|new_evidence)\z/ : $kind eq '';
+  }
+  my $stage = exists $f->{resolution_stage}
+    ? req_str($f->{resolution_stage}, "findings[$i].resolution_stage", 1)
+    : ($sev eq 'OPTIONAL' ? 'advisory' : 'design');
+  fail("findings[$i].resolution_stage '$stage' invalid")
+    unless $stage =~ /\A(?:design|implementation|advisory)\z/;
+  fail("findings[$i].resolution_stage advisory requires OPTIONAL and vice versa")
+    if ($stage eq 'advisory') != ($sev eq 'OPTIONAL');
+  if ($stage eq 'implementation') {
+    my $error = TriVerification::validate_spec($f->{verification});
+    fail("findings[$i].verification: $error") if length $error;
+  } elsif (exists $f->{verification}) {
+    fail("findings[$i].verification is only valid for the implementation stage");
+  }
+  # Old histories retain their severity-based gate even with updated reviewer prompts.
+  $blocking_findings++ if $sev ne 'OPTIONAL' && (!$staged_review || $stage eq 'design');
 
   my $vrule = req_str($f->{violates_review_md_rule}, "findings[$i].violates_review_md_rule", 0);
   if (length $vrule) {
@@ -289,9 +323,9 @@ if ($is_merged && exists $top->{disputes}) {
 }
 
 # Verdict consistency.
-my $has_blocking = ($blocker_cnt + $should_fix_cnt + $unresolved_disputes) > 0 ? 1 : 0;
-if ($verdict eq 'clean' && $has_blocking) {
-  fail("verdict is 'clean' despite BLOCKER/SHOULD_FIX findings or unresolved council disputes");
+my $has_blocking = $blocking_findings || $unresolved_disputes;
+if ($verdict eq 'clean' && ($has_blocking || ($staged_review && @$findings_arr))) {
+  fail("verdict is 'clean' despite findings or unresolved council disputes");
 }
 if ($verdict eq 'findings' && @$findings_arr == 0 && $unresolved_disputes == 0) {
   fail("verdict is 'findings' but findings and unresolved disputes are both empty");
@@ -331,6 +365,12 @@ if (defined $render_md) {
       my $re = length($f->{reopens}) ? " [reopens $f->{reopens}]" : "";
       my $srcs = ($f->{sources} && @{$f->{sources}}) ? " (sources: " . join(', ', @{$f->{sources}}) . ")" : "";
       push @md, "### $idx. [$f->{severity}]$re $f->{title}$srcs";
+      push @md, "- **Resolution stage**: $f->{resolution_stage}" if exists $f->{resolution_stage};
+      push @md, "- **Reopen kind**: $f->{reopen_kind}" if length($f->{reopen_kind} // '');
+      if (my $spec = $f->{verification}) {
+        push @md, "- **Implementation verification**";
+        push @md, "  - **" . ucfirst($_) . "**: $spec->{$_}" for qw(invariant entrypoint scenario expected);
+      }
       push @md, "- **Location**: $f->{location}";
       push @md, "- **Pattern**: $f->{pattern}";
       push @md, "- **Still wrong**: $f->{still_wrong}" if length($f->{still_wrong});
