@@ -571,13 +571,45 @@ class StopGuardSuiteTest(unittest.TestCase):
         stale_d1_drift = stop_guard._drift_marker_path(self.repo, self.gid, "dispatcher-D1")
         group_store.atomic_write_json(stale_d1_drift, {
             "version": 1, "groupId": self.gid, "role": "dispatcher", "threadId": "D1",
-            "debts": [{"debtCode": "dispatcher_outbox_unacked"}],
+            "debts": [{"debtCode": "dispatcher_outbox_unacked", "debtKeys": ["outbox:ob-d1-old"]}],
         })
         g_d2_now = groups.find_group(self.repo, group_id=self.gid, strict=True)
         self.assertEqual(g_d2_now["activeDispatcherThreadId"], "D2")
         gd_d2 = drift.compute_group_drift(self.repo, g_d2_now)
         self.assertNotIn("stop_breaker_tripped_group", [d["code"] for d in gd_d2["groupDrifts"]])
         stale_d1_drift.unlink()
+        # Cycle 2 Step-Back C3: SAME thread/role with a NEW debt instance of the SAME debtCode MUST NOT resurrect
+        # an old discharged breaker marker (neither for dispatcher outbox nor for worker wake)!
+        stale_d2_old_ob = stop_guard._drift_marker_path(self.repo, self.gid, "dispatcher-D2")
+        group_store.atomic_write_json(stale_d2_old_ob, {
+            "version": 1, "groupId": self.gid, "role": "dispatcher", "threadId": "D2",
+            "debts": [{"debtCode": "dispatcher_outbox_unacked", "debtKeys": ["outbox:ob-d2-discharged"]}],
+        })
+        gd_d2_new = drift.compute_group_drift(self.repo, g_d2_now)
+        self.assertNotIn("stop_breaker_tripped_group", [d["code"] for d in gd_d2_new["groupDrifts"]])
+        stale_d2_old_ob.unlink()
+        # Worker: old marker for discharged receipt A MUST NOT fire when new unacked receipt B exists!
+        with flow_store.transaction(self.repo, self.scope, "t1", write=False) as f_c3_ro:
+            cur_c3_run = (f_c3_ro or {}).get("run") or ""
+        c3_rid_b = f"cont-{self.gid}-c3-receipt-b"
+        c3_ev_b = {"v": 1, "stage": 1, "task": "t1", "request": "req-c3-worker", "head": c3_head,
+                   "event": "blocked", "evidenceRef": "incident", "summary": "New receipt B"}
+        group_store.atomic_write_json(group_store.receipts_dir(self.repo) / f"{c3_rid_b}.json", {
+            "version": 1, "kind": "continuation", "groupId": self.gid, "taskId": "t1",
+            "receiptId": c3_rid_b, "request": "req-c3-worker", "priorRequest": "req-c3-worker",
+            "priorBoundRun": cur_c3_run, "priorReceipt": "", "workerThreadId": "W1",
+            "payloadDigest": continuation.canonical_payload_digest(c3_ev_b), "event": c3_ev_b,
+        })
+        stale_w_old_rcpt = stop_guard._drift_marker_path(self.repo, self.gid, "worker-t1")
+        group_store.atomic_write_json(stale_w_old_rcpt, {
+            "version": 1, "groupId": self.gid, "role": "worker", "taskId": "t1", "threadId": "W1",
+            "debts": [{"debtCode": "worker_wake_unacked", "debtKeys": [f"wake:{c3_rid}"]}],
+        })
+        td_c3_b = drift.compute_task_drift(self.repo, g_d2_now, "t1", g_d2_now["tasks"]["t1"])
+        td_c3_b_codes = [d["code"] for d in td_c3_b["drifts"]]
+        self.assertIn("worker_wake_unacked", td_c3_b_codes)
+        self.assertNotIn("stop_breaker_tripped", td_c3_b_codes)
+        stale_w_old_rcpt.unlink()
 
 
 if __name__ == "__main__":

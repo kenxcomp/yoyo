@@ -103,14 +103,40 @@ def _is_safe_receipt_id(receipt_id):
 
 
 def validate_pr_url(pr_url):
-    """Require exact non-whitespace https:// URL with valid hostname (matching Gate 1 exact comparison) (C1)."""
+    """Require exact control/whitespace-free https:// URL with valid hostname & port (matching Gate 1) (C1)."""
     require(
-        isinstance(pr_url, str) and bool(pr_url) and pr_url == pr_url.strip(),
-        "prUrl must be a non-empty https:// URL without leading or trailing whitespace",
+        isinstance(pr_url, str) and bool(pr_url)
+        and not any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in pr_url),
+        "prUrl must be a non-empty https:// URL without whitespace or control characters",
     )
     parsed = urllib.parse.urlsplit(pr_url)
-    require(parsed.scheme == "https" and bool(parsed.hostname), "valid https:// prUrl with hostname required")
+    require(
+        parsed.scheme == "https" and bool(parsed.netloc) and bool(parsed.hostname),
+        "valid https:// prUrl with hostname required",
+    )
+    hostport = parsed.netloc.rsplit("@", 1)[-1]
+    require(
+        not (hostport.endswith(":") or hostport.endswith("]:")),
+        "valid https:// prUrl cannot have an empty port",
+    )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("valid https:// prUrl has invalid port") from exc
+    if port is not None:
+        require(1 <= port <= 65535, "valid https:// prUrl port must be between 1 and 65535")
+    host = parsed.hostname
+    if ":" not in host:
+        require(all(bool(lbl) for lbl in host.split(".")), "valid https:// prUrl has malformed hostname")
     return pr_url
+
+
+def is_valid_pr_url(pr_url):
+    try:
+        validate_pr_url(pr_url)
+        return True
+    except ValueError:
+        return False
 
 
 def is_receipt_rejected(record, *, receipt_id=None, payload_digest=None):
@@ -125,6 +151,19 @@ def is_receipt_rejected(record, *, receipt_id=None, payload_digest=None):
         if payload_digest and rr.get("payloadDigest") == payload_digest and not receipt_id:
             return True
     return False
+
+
+def is_conflict_marker_live(marker_data, record):
+    """Single SSOT conflict-marker liveness check: audit-only once either recorded side is rejected (C6)."""
+    if not isinstance(marker_data, dict) or not isinstance(record, dict):
+        return True
+    ex_rid = marker_data.get("existingReceiptId")
+    in_rid = marker_data.get("incomingReceiptId")
+    if not (isinstance(ex_rid, str) and ex_rid and isinstance(in_rid, str) and in_rid):
+        return True
+    if is_receipt_rejected(record, receipt_id=ex_rid) or is_receipt_rejected(record, receipt_id=in_rid):
+        return False
+    return True
 
 
 def validate_receipt_shape(data, *, kind_hint=None):
@@ -432,14 +471,16 @@ def publish_normal_result(repo, *, group_id, group_scope_id, task_id, request_id
                 )
             raise ValueError("conflicting result sidecar already published for request")
 
-        # Cross-path check against unconsumed cont-* on same logicalKey
+        # Cross-path check against active (non-rejected) unconsumed cont-* on same logicalKey (C6)
         rdir = receipts_dir(repo)
         for cp in sorted(rdir.glob(f"cont-{group_id}-{_task_dig(task_id)}-*.json")):
-            if cp.is_symlink():
+            if cp.is_symlink() or is_receipt_rejected(record, receipt_id=cp.stem):
                 continue
             try:
                 cdata = read_private_json(cp)
             except Exception:
+                continue
+            if not isinstance(cdata, dict) or is_receipt_rejected(record, receipt_id=cdata.get("receiptId") or cp.stem):
                 continue
             if cdata.get("logicalKey") == lkey and cdata.get("priorReceipt", "") == "":
                 cdig = cdata.get("payloadDigest") or canonical_payload_digest(cdata.get("event") or {})
@@ -512,20 +553,21 @@ def publish_human_direct_event(repo, *, group_id, group_scope_id, task_id, reque
             group_scope_id, task_id, prior_req, prior_bound_run, prior_receipt, event["event"], event["head"]
         )
 
-        # Unconsumed initial/AC-2 slot cross-path conflict check against existing normal result-*
+        # Unconsumed initial/AC-2 slot cross-path conflict check against active (non-rejected) normal result-* (C6)
         if prior_receipt == "":
             npath = normal_result_path(repo, group_id, task_id, request_id)
-            if npath.is_file() and not npath.is_symlink():
+            if npath.is_file() and not npath.is_symlink() and not is_receipt_rejected(record, receipt_id=npath.stem):
                 ndata = read_private_json(npath)
-                ndig = ndata.get("payloadDigest") or canonical_payload_digest(ndata.get("event") or {})
-                n_evt = ndata.get("event") or {}
-                if n_evt.get("event") == event["event"] and n_evt.get("head") == event["head"] and ndig != pdig:
-                    record_conflict_marker(
-                        repo, group_id=group_id, task_id=task_id, logical_key=lkey,
-                        existing_receipt_id=ndata.get("receiptId") or npath.stem, existing_digest=ndig,
-                        incoming_receipt_id=rid, incoming_digest=pdig, reason="cross-path cont vs result conflict",
-                    )
-                    raise ValueError("conflicting normal result already published for same logicalKey")
+                if isinstance(ndata, dict) and not is_receipt_rejected(record, receipt_id=ndata.get("receiptId") or npath.stem):
+                    ndig = ndata.get("payloadDigest") or canonical_payload_digest(ndata.get("event") or {})
+                    n_evt = ndata.get("event") or {}
+                    if n_evt.get("event") == event["event"] and n_evt.get("head") == event["head"] and ndig != pdig:
+                        record_conflict_marker(
+                            repo, group_id=group_id, task_id=task_id, logical_key=lkey,
+                            existing_receipt_id=ndata.get("receiptId") or npath.stem, existing_digest=ndig,
+                            incoming_receipt_id=rid, incoming_digest=pdig, reason="cross-path cont vs result conflict",
+                        )
+                        raise ValueError("conflicting normal result already published for same logicalKey")
 
         payload = {
             "version": 2, "kind": "continuation", "receiptId": rid, "opKey": op_key,
@@ -657,7 +699,12 @@ def assert_no_receipt_conflict(repo, *, group_id, task_id, request_id, logical_k
     with ctx:
         cpath = conflict_marker_path(repo, group_id, task_id, logical_key)
         if cpath.is_file() and not cpath.is_symlink() and not confirmed:
-            raise ValueError(f"receipt conflict marker present: {cpath.name}")
+            try:
+                cdata = read_private_json(cpath)
+            except Exception:
+                cdata = None
+            if is_conflict_marker_live(cdata, record):
+                raise ValueError(f"receipt conflict marker present: {cpath.name}")
         rdir = receipts_dir(repo)
         if not rdir.is_dir():
             return

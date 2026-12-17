@@ -81,6 +81,7 @@ def _eval_worker_milestone_unreported(repo, group, binding):
             return {
                 "debtCode": "worker_milestone_unreported",
                 "ownerRole": "worker",
+                "debtKeys": [f"cleanup:{cid}"],
                 "summary": f"Cleanup receipt missing for task {tid} command {cid} (write cleanup receipt JSON first, then run cleanup-receipt)",
                 "remedyCommand": (
                     f"{_flow_cmd()} group cleanup-receipt --group {shlex.quote(str(gid))} "
@@ -146,6 +147,7 @@ def _eval_worker_milestone_unreported(repo, group, binding):
     return {
         "debtCode": "worker_milestone_unreported",
         "ownerRole": "worker",
+        "debtKeys": [f"milestone:{stage}:{head or ''}"],
         "summary": summary,
         "remedyCommand": remedy,
     }
@@ -164,7 +166,7 @@ def _eval_worker_pr_published_unreported(repo, group, binding):
         return None
     cr = wf_state.get("crState") or {}
     pr_url = cr.get("prUrl") or ""
-    if cr.get("publishStatus") != "published" or not pr_url.startswith("https://"):
+    if cr.get("publishStatus") != "published" or not continuation.is_valid_pr_url(pr_url):
         return None
     head = _git_head_readonly(wt)
     receipts = _scan_task_worker_receipts(repo, gid, tid)
@@ -182,6 +184,7 @@ def _eval_worker_pr_published_unreported(repo, group, binding):
     return {
         "debtCode": "worker_pr_published_unreported",
         "ownerRole": "worker",
+        "debtKeys": [f"pr:{pr_url}:{head or ''}"],
         "summary": f"Published PR {pr_url} at HEAD {(head or '')[:10]} has no worker publication receipt",
         "remedyCommand": (
             f"{_flow_cmd()} result --request {shlex.quote(str(req))} "
@@ -202,10 +205,8 @@ def _eval_worker_wake_unacked(repo, group, binding):
     req = (rec.get("command") or {}).get("request") or "<request>"
     w_tid = binding.get("threadId") or rec.get("thread") or t_entry.get("workerThreadId") or "<workerThreadId>"
     receipts = _scan_task_worker_receipts(repo, gid, tid)
-    settled_pubs = {
-        s.get("receiptId") for s in (rec.get("settledPublications") or [])
-        if isinstance(s, dict) and s.get("receiptId")
-    }
+    unacked_keys = []
+    primary = None
     for rid, data in receipts["events"]:
         if continuation.classify_receipt_state(data, rec, receipt_id=rid) != "actionable":
             continue
@@ -217,16 +218,18 @@ def _eval_worker_wake_unacked(repo, group, binding):
             receipt_digest=expected["receiptDigest"], task_id=tid,
             client_request_id=expected["clientRequestId"],
         ):
-            hd_flag = " --human-direct" if data.get("kind") == "continuation" or data.get("humanDirect") else ""
-            return {
-                "debtCode": "worker_wake_unacked",
-                "ownerRole": "worker",
-                "summary": f"Published receipt {rid} lacks wakeAck for active dispatcher epoch {epoch}",
-                "remedyCommand": (
-                    f"{_flow_cmd()} result --request {shlex.quote(str(data.get('request') or req))} "
-                    f"--thread {shlex.quote(str(w_tid))} --receipt-id {shlex.quote(str(rid))}{hd_flag} --deliver"
-                ),
-            }
+            unacked_keys.append(f"wake:{rid}")
+            if primary is None:
+                hd_flag = " --human-direct" if data.get("kind") == "continuation" or data.get("humanDirect") else ""
+                primary = {
+                    "debtCode": "worker_wake_unacked",
+                    "ownerRole": "worker",
+                    "summary": f"Published receipt {rid} lacks wakeAck for active dispatcher epoch {epoch}",
+                    "remedyCommand": (
+                        f"{_flow_cmd()} result --request {shlex.quote(str(data.get('request') or req))} "
+                        f"--thread {shlex.quote(str(w_tid))} --receipt-id {shlex.quote(str(rid))}{hd_flag} --deliver"
+                    ),
+                }
     for rid, data in receipts["pubs"]:
         if continuation.classify_receipt_state(data, rec, receipt_id=rid) != "actionable":
             continue
@@ -238,17 +241,19 @@ def _eval_worker_wake_unacked(repo, group, binding):
             receipt_digest=expected["receiptDigest"], task_id=tid,
             client_request_id=expected["clientRequestId"],
         ):
-            hd_flag = " --human-direct" if data.get("humanDirect") else ""
-            return {
-                "debtCode": "worker_wake_unacked",
-                "ownerRole": "worker",
-                "summary": f"Published receipt {rid} lacks wakeAck for active dispatcher epoch {epoch}",
-                "remedyCommand": (
-                    f"{_flow_cmd()} result --request {shlex.quote(str(data.get('request') or req))} "
-                    f"--thread {shlex.quote(str(w_tid))} --receipt-id {shlex.quote(str(rid))} "
-                    f"--pr-published{hd_flag} --deliver"
-                ),
-            }
+            unacked_keys.append(f"wake:{rid}")
+            if primary is None:
+                hd_flag = " --human-direct" if data.get("humanDirect") else ""
+                primary = {
+                    "debtCode": "worker_wake_unacked",
+                    "ownerRole": "worker",
+                    "summary": f"Published receipt {rid} lacks wakeAck for active dispatcher epoch {epoch}",
+                    "remedyCommand": (
+                        f"{_flow_cmd()} result --request {shlex.quote(str(data.get('request') or req))} "
+                        f"--thread {shlex.quote(str(w_tid))} --receipt-id {shlex.quote(str(rid))} "
+                        f"--pr-published{hd_flag} --deliver"
+                    ),
+                }
     for rid, data in receipts["cleanups"]:
         if not (t_entry.get("cleanupIntent") or {}).get("settled") and continuation.cleanup_needs_worker_wake(data):
             expected = transport.canonical_wake_tuple(
@@ -259,18 +264,23 @@ def _eval_worker_wake_unacked(repo, group, binding):
                 receipt_digest=expected["receiptDigest"], task_id=tid,
                 client_request_id=expected["clientRequestId"],
             ):
-                cid = data.get("commandId") or "<commandId>"
-                cln_path = receipts_dir(repo) / f"{rid}.json"
-                return {
-                    "debtCode": "worker_wake_unacked",
-                    "ownerRole": "worker",
-                    "summary": f"Cleanup receipt {rid} lacks wakeAck for active dispatcher epoch {epoch}",
-                    "remedyCommand": (
-                        f"{_flow_cmd()} group cleanup-receipt --group {shlex.quote(str(gid))} "
-                        f"--command {shlex.quote(str(cid))} --thread {shlex.quote(str(w_tid))} "
-                        f"--file {shlex.quote(str(cln_path))} --deliver"
-                    ),
-                }
+                unacked_keys.append(f"wake:{rid}")
+                if primary is None:
+                    cid = data.get("commandId") or "<commandId>"
+                    cln_path = receipts_dir(repo) / f"{rid}.json"
+                    primary = {
+                        "debtCode": "worker_wake_unacked",
+                        "ownerRole": "worker",
+                        "summary": f"Cleanup receipt {rid} lacks wakeAck for active dispatcher epoch {epoch}",
+                        "remedyCommand": (
+                            f"{_flow_cmd()} group cleanup-receipt --group {shlex.quote(str(gid))} "
+                            f"--command {shlex.quote(str(cid))} --thread {shlex.quote(str(w_tid))} "
+                            f"--file {shlex.quote(str(cln_path))} --deliver"
+                        ),
+                    }
+    if primary is not None:
+        primary["debtKeys"] = unacked_keys
+        return primary
     return None
 
 
@@ -282,6 +292,7 @@ def _eval_dispatcher_outbox_unacked(repo, group, binding):
     return {
         "debtCode": "dispatcher_outbox_unacked",
         "ownerRole": "dispatcher",
+        "debtKeys": [f"outbox:{o['outboxId']}" for o in items if isinstance(o, dict) and o.get("outboxId")],
         "summary": f"{len(items)} unacked dispatcher outbox item(s) pending delivery",
         "remedyCommand": f"{_flow_cmd()} group pending-deliveries --group {shlex.quote(str(gid))} --flush --role dispatcher",
     }
@@ -292,21 +303,30 @@ def _eval_dispatcher_convergence_pending(repo, group, binding):
     scope = group["groupScopeId"]
     disp = group.get("activeDispatcherThreadId") or binding.get("threadId") or "<dispatcher>"
     epoch = group.get("epoch") or 1
+    conv_keys = []
+    primary = None
     for tid in sorted((group.get("tasks") or {}).keys()):
         t_entry = group["tasks"][tid]
         if not isinstance(t_entry, dict) or t_entry.get("transportMode") != "local-v2":
             continue
         rec, _ = drift._read_flow_readonly(repo, scope, tid)
-        if rec.get("pendingGroupConvergence") is not None:
-            return {
-                "debtCode": "dispatcher_convergence_pending",
-                "ownerRole": "dispatcher",
-                "summary": f"Task {tid} has unfinished pendingGroupConvergence",
-                "remedyCommand": (
-                    f"{_flow_cmd()} group reconcile --group {shlex.quote(str(gid))} --task {shlex.quote(str(tid))} "
-                    f"--dispatcher {shlex.quote(str(disp))} --epoch {epoch} --resume-convergence --deliver"
-                ),
-            }
+        conv = rec.get("pendingGroupConvergence")
+        if conv is not None:
+            cid = conv.get("convergenceId") if isinstance(conv, dict) else ""
+            conv_keys.append(f"conv:{tid}:{cid or ''}")
+            if primary is None:
+                primary = {
+                    "debtCode": "dispatcher_convergence_pending",
+                    "ownerRole": "dispatcher",
+                    "summary": f"Task {tid} has unfinished pendingGroupConvergence",
+                    "remedyCommand": (
+                        f"{_flow_cmd()} group reconcile --group {shlex.quote(str(gid))} --task {shlex.quote(str(tid))} "
+                        f"--dispatcher {shlex.quote(str(disp))} --epoch {epoch} --resume-convergence --deliver"
+                    ),
+                }
+    if primary is not None:
+        primary["debtKeys"] = conv_keys
+        return primary
     return None
 
 
@@ -318,9 +338,43 @@ def _eval_lead_outbox_unacked(repo, group, binding):
     return {
         "debtCode": "lead_outbox_unacked",
         "ownerRole": "lead",
+        "debtKeys": [f"outbox:{o['outboxId']}" for o in items if isinstance(o, dict) and o.get("outboxId")],
         "summary": f"{len(items)} unacked lead outbox item(s) pending delivery",
         "remedyCommand": f"{_flow_cmd()} group pending-deliveries --group {shlex.quote(str(gid))} --flush --role lead",
     }
+
+
+def breaker_marker_matches_live_debts(recorded_debts, live_debts):
+    """Single SSOT liveness match between a Stop breaker drift marker and live role debts (C3).
+
+    Matches specific debt instance keys (`debtKeys`, e.g. receiptId/outboxId/convergenceId/HEAD) so that
+    discharging an old debt never lets a brand-new debt of the same debtCode resurrect a stale breaker alarm.
+    Falls back to debtCode matching ONLY for legacy pre-fix markers that lack `debtKeys`.
+    """
+    if not live_debts:
+        return False
+    live_by_code = {}
+    for ld in live_debts:
+        if not isinstance(ld, dict) or not ld.get("debtCode"):
+            continue
+        code = ld["debtCode"]
+        keys = {k for k in (ld.get("debtKeys") or []) if isinstance(k, str) and k}
+        live_by_code.setdefault(code, set()).update(keys)
+    rec_list = [d for d in (recorded_debts or []) if isinstance(d, dict) and d.get("debtCode")]
+    if not rec_list:
+        return True
+    for rd in rec_list:
+        code = rd["debtCode"]
+        if code not in live_by_code:
+            continue
+        rec_keys = [k for k in (rd.get("debtKeys") or []) if isinstance(k, str) and k]
+        if rec_keys:
+            if set(rec_keys) & live_by_code[code]:
+                return True
+        else:
+            # Legacy marker written before debtKeys existed
+            return True
+    return False
 
 
 DEBT_REGISTRY = (

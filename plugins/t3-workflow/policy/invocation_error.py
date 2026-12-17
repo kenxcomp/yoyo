@@ -130,6 +130,80 @@ _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _LEADING_CD_RE = re.compile(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|\S+)\s*(?:&&|;)\s*")
 
 
+def expand_env_split_string(token, next_token=None):
+    """Single SSOT expander for `env -S` / `--split-string` shared by test_gate and invocation_error (C5)."""
+    if token in ("-S", "--split-string"):
+        if next_token is None:
+            return None, 0
+        try:
+            expanded = shlex.split(next_token)
+        except ValueError:
+            expanded = next_token.split()
+        return expanded, 2
+    if token.startswith("--split-string=") or (token.startswith("-S") and len(token) > 2):
+        raw_s = token.split("=", 1)[1] if token.startswith("--split-string=") else token[2:]
+        try:
+            expanded = shlex.split(raw_s)
+        except ValueError:
+            expanded = raw_s.split()
+        return expanded, 1
+    return None, 0
+
+
+def parse_python_invocation(rest):
+    """Single SSOT Python CLI option parser shared by test_gate and invocation_error (C5).
+
+    Returns `(kind, target, args)` where:
+      - `kind == "module"`: `target` is the module name, `args` is the remaining argv passed to the module.
+      - `kind == "code"`: `-c` inline code execution (`target=None`).
+      - `kind == "script"`: positional script path `target`, `args` is remaining argv.
+      - `kind == "interactive"`: no module/code/script found (`target=None`).
+    """
+    j = 0
+    while j < len(rest):
+        opt = rest[j]
+        if opt == "--":
+            if j + 1 < len(rest):
+                return "script", rest[j + 1], list(rest[j + 2:])
+            return "interactive", None, []
+        if opt == "-" or not opt.startswith("-"):
+            return "script", opt, list(rest[j + 1:])
+        if opt == "-c":
+            return "code", None, []
+        if opt == "-m":
+            if j + 1 < len(rest):
+                return "module", rest[j + 1], list(rest[j + 2:])
+            return "interactive", None, []
+        if opt in ("-W", "-X", "-Q", "--check-hash-based-pycs"):
+            j += 2 if j + 1 < len(rest) else 1
+            continue
+        if opt.startswith("--"):
+            j += 1
+            continue
+        if len(opt) > 2:
+            # Combined short flags (e.g. `-Bm unittest`, `-munittest`, `-BW ignore`, `-BWignore`, `-Bc '...'`).
+            flags = opt[1:]
+            consumed_next = False
+            for k_idx, ch in enumerate(flags):
+                if ch == "c":
+                    return "code", None, []
+                if ch in ("W", "X", "Q"):
+                    if k_idx == len(flags) - 1 and j + 1 < len(rest):
+                        consumed_next = True
+                    break
+                if ch == "m":
+                    tail = flags[k_idx + 1:]
+                    if tail:
+                        return "module", tail, list(rest[j + 1:])
+                    if j + 1 < len(rest):
+                        return "module", rest[j + 1], list(rest[j + 2:])
+                    return "interactive", None, []
+            j += 2 if consumed_next else 1
+            continue
+        j += 1
+    return "interactive", None, []
+
+
 def detect_runner(exec_argv=None, command=None):
     """Identify the top-level CLI runner from exec_argv or command string; wrapper/script runners return 'wrapper' (C11)."""
     tokens = []
@@ -157,20 +231,9 @@ def detect_runner(exec_argv=None, command=None):
                 if t == "--":
                     idx += 1
                     break
-                if t in ("-S", "--split-string") and idx + 1 < len(tokens):
-                    try:
-                        expanded = shlex.split(tokens[idx + 1])
-                    except ValueError:
-                        expanded = tokens[idx + 1].split()
-                    tokens = tokens[:idx] + expanded + tokens[idx + 2:]
-                    continue
-                if t.startswith("--split-string=") or (t.startswith("-S") and len(t) > 2):
-                    raw_s = t.split("=", 1)[1] if t.startswith("--split-string=") else t[2:]
-                    try:
-                        expanded = shlex.split(raw_s)
-                    except ValueError:
-                        expanded = raw_s.split()
-                    tokens = tokens[:idx] + expanded + tokens[idx + 1:]
+                expanded, consumed = expand_env_split_string(t, tokens[idx + 1] if idx + 1 < len(tokens) else None)
+                if expanded is not None:
+                    tokens = tokens[:idx] + expanded + tokens[idx + consumed:]
                     continue
                 if t in ("-u", "--unset", "-C", "--chdir"):
                     idx += 2
@@ -272,52 +335,14 @@ def detect_runner(exec_argv=None, command=None):
             return sub
         return "wrapper"
     if re.match(r"^python(?:\d+(?:\.\d+)*)?$", prog):
-        # Only direct `python -m unittest` or `python -m pytest` (including combined short flags like `-Bm`)
-        # have runner-owned CLI parsing; `python -c ...` and `python script.py` count as wrapper (C5, C11)!
-        j = 0
-        while j < len(rest) and rest[j].startswith("-"):
-            opt = rest[j]
-            if opt == "--":
-                break
-            if opt == "-c":
-                return "wrapper"
-            if opt == "-m":
-                if j + 1 < len(rest):
-                    mod = rest[j + 1].lower()
-                    if mod == "pytest":
-                        return "pytest"
-                    if mod == "unittest":
-                        return "unittest"
-                return "wrapper"
-            if opt in ("-W", "-X", "-Q", "--check-hash-based-pycs") and j + 1 < len(rest):
-                j += 2
-                continue
-            if not opt.startswith("--") and len(opt) > 2:
-                # Inspect combined short flags (e.g. `-Bm unittest`, `-IBm pytest`, `-Bc '...'`).
-                flags = opt[1:]
-                found_mod = None
-                for k_idx, ch in enumerate(flags):
-                    if ch == "c":
-                        return "wrapper"
-                    if ch in ("W", "X", "Q"):
-                        # Remainder of token is option argument (e.g. -BWignore)
-                        break
-                    if ch == "m":
-                        tail = flags[k_idx + 1:]
-                        if tail:
-                            found_mod = tail.lower()
-                        elif j + 1 < len(rest):
-                            found_mod = rest[j + 1].lower()
-                        else:
-                            return "wrapper"
-                        break
-                if found_mod is not None:
-                    if found_mod == "pytest":
-                        return "pytest"
-                    if found_mod == "unittest":
-                        return "unittest"
-                    return "wrapper"
-            j += 1
+        # Single SSOT Python parser shared with test_gate.classify_segment (C5, C11).
+        py_kind, py_target, _py_args = parse_python_invocation(rest)
+        if py_kind == "module" and isinstance(py_target, str):
+            mod = py_target.lower()
+            if mod in ("pytest", "py.test"):
+                return "pytest"
+            if mod == "unittest":
+                return "unittest"
         return "wrapper"
     # bash, sh, zsh, make, just, npm, pnpm, yarn, bun, custom scripts -> wrapper (spawn failure proof ONLY)
     return "wrapper"

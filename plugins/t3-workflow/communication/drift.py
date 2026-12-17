@@ -154,7 +154,7 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
     is_closed_task = bool((entry.get("cleanupIntent") or {}).get("settled") or entry.get("status") in ("settled", "closed"))
     if not is_closed_task:
         for _fn, _stem, data in sidecars["conflicts"]:
-            if data.get("taskId") == task_id:
+            if data.get("taskId") == task_id and continuation.is_conflict_marker_live(data, rec):
                 drifts.append({"code": "receipt_conflict", "logicalKey": data.get("logicalKey")})
 
         for _fn, _stem, data in sidecars["late_conflicts"]:
@@ -190,27 +190,22 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
                 if not has_pub and rec.get("event") != "task.completed":
                     drifts.append({"code": "worktree_pr_published_unreported", "prUrl": pr_url})
 
-    # Liveness-check worker Stop breaker markers strictly against Worker's OWN live Stop debt (C3).
+    # Liveness-check worker Stop breaker markers strictly against Worker's OWN live debt instances (C3).
     hdir = hook_state_dir(repo)
     if not is_closed_task and hdir.is_dir() and not hdir.is_symlink():
-        from policy.stop_debt import evaluate_role_debt
+        from policy.stop_debt import breaker_marker_matches_live_debts, evaluate_role_debt
         for dp in sorted(hdir.glob(f"drift-{gid}-worker-*.json")):
             if dp.is_symlink():
                 continue
             try:
                 ddata = read_private_json(dp)
                 if isinstance(ddata, dict) and ddata.get("taskId") == task_id:
-                    recorded_codes = {
-                        d.get("debtCode") for d in (ddata.get("debts") or [])
-                        if isinstance(d, dict) and d.get("debtCode")
-                    }
                     live_debts = evaluate_role_debt(repo, {
                         "role": "worker", "groupId": gid, "taskId": task_id,
                         "threadId": ddata.get("threadId") or rec.get("thread") or entry.get("workerThreadId"),
                         "worktreePath": wt_path,
                     })
-                    live_codes = {d.get("debtCode") for d in live_debts}
-                    if live_debts and (not recorded_codes or bool(live_codes & recorded_codes)):
+                    if breaker_marker_matches_live_debts(ddata.get("debts"), live_debts):
                         drifts.append({"code": "stop_breaker_tripped", "file": dp.name, "debts": ddata.get("debts")})
             except Exception:
                 continue
@@ -254,10 +249,10 @@ def compute_group_drift(repo, group, *, kenotex_ctx=None):
         if res["drifts"] or res["worktreeProbeError"] or res["kenotexHint"]:
             task_drifts[tid] = res
 
-    # Liveness-check group Stop breaker markers against active role binding AND recorded debt codes (C3).
+    # Liveness-check group Stop breaker markers against active role binding AND live debt instances (C3).
     hdir = hook_state_dir(repo)
     if hdir.is_dir() and not hdir.is_symlink():
-        from policy.stop_debt import evaluate_role_debt
+        from policy.stop_debt import breaker_marker_matches_live_debts, evaluate_role_debt
         for role in ("lead", "dispatcher"):
             active_tid = group.get("leadThreadId") if role == "lead" else group.get("activeDispatcherThreadId")
             if not active_tid:
@@ -265,7 +260,6 @@ def compute_group_drift(repo, group, *, kenotex_ctx=None):
             live_debts = evaluate_role_debt(repo, {"role": role, "groupId": gid, "threadId": active_tid})
             if not live_debts:
                 continue
-            live_codes = {d.get("debtCode") for d in live_debts}
             for dp in sorted(hdir.glob(f"drift-{gid}-{role}-*.json")):
                 if dp.is_symlink():
                     continue
@@ -277,11 +271,7 @@ def compute_group_drift(repo, group, *, kenotex_ctx=None):
                     continue
                 if ddata.get("threadId") and ddata.get("threadId") != active_tid:
                     continue
-                recorded_codes = {
-                    d.get("debtCode") for d in (ddata.get("debts") or [])
-                    if isinstance(d, dict) and d.get("debtCode")
-                }
-                if recorded_codes and not (live_codes & recorded_codes):
+                if not breaker_marker_matches_live_debts(ddata.get("debts"), live_debts):
                     continue
                 group_drifts.append({"code": "stop_breaker_tripped_group", "role": role, "file": dp.name})
     has_drift = bool(group_drifts) or any(bool(v["drifts"]) for v in task_drifts.values())

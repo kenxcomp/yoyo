@@ -1137,8 +1137,13 @@ class ReconcileSuiteTest(unittest.TestCase):
         self.assertEqual(v2_rec.get("pauseKind"), "product-decision")
         self.assertIsNone(v2_rec.get("planGuard"))
 
-        # Cycle 2 C1: `result --pr-published` with empty, hostless, or whitespace-padded prUrl MUST fail with zero pub-* created!
-        for bad_pr_url in ("", "https://", " https://github.com/o/r/pull/1 "):
+        # Cycle 2 C1 (Step-Back): empty, hostless, whitespace/control-char, or invalid-port prUrl MUST fail with zero pub-*!
+        for bad_pr_url in (
+            "", "https://", " https://github.com/o/r/pull/1 ",
+            "https://git hub.com/o/r/pull/1", "https://github.com/o/r\n/pull/1",
+            "https://github.com:abc/o/r/pull/1", "https://github.com:99999/o/r/pull/1",
+            "https://github.com:/o/r/pull/1",
+        ):
             _run(["bash", str(WORKFLOW_SH), "patch", "--file", str(self._wjson("bad-pr", {
                 "taskMeta": {"publishAuthorized": True},
                 "crState": {"publishStatus": "published", "prUrl": bad_pr_url},
@@ -1293,7 +1298,7 @@ class ReconcileSuiteTest(unittest.TestCase):
                 channel="message", idle=True, status="completed", repo=self.repo,
             )
         self.assertIn("rejected", str(ctx_cons_rej.exception))
-        # Rejected normal result-* MUST NOT block a sibling candidate under the same logicalKey!
+        # Rejected normal result-* MUST NOT block a sibling candidate OR publishing corrected --human-direct --op-key (C6 Step-Back)!
         lkey_c6b = continuation.compute_logical_key(
             self.scope, "task-1", req_c6b, "R-C6B-INIT", "", "decision.required", c25_head,
         )
@@ -1307,6 +1312,64 @@ class ReconcileSuiteTest(unittest.TestCase):
             ),
             [],
         )
+        # Direction A: normal result-* was rejected -> Worker publishes corrected --human-direct --op-key on same logicalKey!
+        pub_after_norm_rej = continuation.publish_human_direct_event(
+            self.repo, group_id=self.gid, group_scope_id=self.scope, task_id="task-1",
+            request_id=req_c6b, worker_thread="W1", op_key="op-c6-corrected",
+            event=sib_ev, record=_load_rec(),
+        )
+        self.assertFalse(pub_after_norm_rej["replayed"])
+        # Record a historical conflict marker between rejected norm_rid and pub_after_norm_rej -> marker stays for audit
+        # but is_conflict_marker_live==False, drift clears receipt_conflict, and assert_no_receipt_conflict succeeds unconfirmed!
+        cm_path, _ = continuation.record_conflict_marker(
+            self.repo, group_id=self.gid, task_id="task-1", logical_key=lkey_c6b,
+            existing_receipt_id=norm_rid, existing_digest=continuation.canonical_payload_digest(norm_ev),
+            incoming_receipt_id=pub_after_norm_rej["receiptId"], incoming_digest=pub_after_norm_rej["payloadDigest"],
+            reason="historical-conflict-before-reject",
+        )
+        self.assertTrue(cm_path.is_file())
+        self.assertFalse(continuation.is_conflict_marker_live(group_store.read_private_json(cm_path), _load_rec()))
+        g_cm = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        self.assertNotIn(
+            lkey_c6b,
+            [
+                d.get("logicalKey")
+                for d in drift.compute_task_drift(self.repo, g_cm, "task-1", g_cm["tasks"]["task-1"])["drifts"]
+                if d.get("code") == "receipt_conflict"
+            ],
+        )
+        continuation.assert_no_receipt_conflict(
+            self.repo, group_id=self.gid, task_id="task-1", request_id=req_c6b,
+            logical_key=lkey_c6b, payload_digest=pub_after_norm_rej["payloadDigest"],
+            receipt_id=pub_after_norm_rej["receiptId"], prior_receipt="",
+            observed_run_id="R-C6B-FIXED", confirmed=False, record=_load_rec(),
+        )
+        # Direction B: cont-* rejected on an unconsumed slot -> Worker publishes normal result-* on same logicalKey!
+        req_c6c = "req-c6c-rev"
+        with flow_store.transaction(self.repo, self.scope, "task-1", write=True) as f_c6c:
+            f_c6c["run"] = "R-C6C-INIT"
+            f_c6c.pop("receipt", None)
+            f_c6c.pop("sidecarReceiptId", None)
+            f_c6c.pop("event", None)
+            f_c6c["command"] = {"v": 1, "task": "task-1", "op": "task.start", "stage": 1,
+                                "channel": "message", "request": req_c6c, "head": c25_head, "tier": "standard"}
+        ev_c6c_hd = dict(norm_ev, request=req_c6c, summary="Bad human-direct cont")
+        pub_c6c_hd = continuation.publish_human_direct_event(
+            self.repo, group_id=self.gid, group_scope_id=self.scope, task_id="task-1",
+            request_id=req_c6c, worker_thread="W1", op_key="op-c6c-bad",
+            event=ev_c6c_hd, record=_load_rec(),
+        )
+        with flow_store.transaction(self.repo, self.scope, "task-1", write=True) as f_c6c_rej:
+            f_c6c_rej.setdefault("rejectedReceipts", []).append({
+                "receiptId": pub_c6c_hd["receiptId"], "payloadDigest": pub_c6c_hd["payloadDigest"],
+                "observedRunId": "R-C6C-BAD", "confirmCommandId": "c-c6c-rej", "rejectedAt": group_store.now_iso(),
+            })
+        ev_c6c_norm = dict(norm_ev, request=req_c6c, summary="Clean normal result after cont reject")
+        pub_c6c_norm = continuation.publish_normal_result(
+            self.repo, group_id=self.gid, group_scope_id=self.scope, task_id="task-1",
+            request_id=req_c6c, worker_thread="W1", event=ev_c6c_norm, record=_load_rec(),
+        )
+        self.assertFalse(pub_c6c_norm["replayed"])
 
         # Cycle 2 C8 (Round 1 + Round 2): submit/claim/resume guard covers closeDecisions, supersededWorkerDecisionId,
         # AND implicit task-bound plan.approve (NO decisionId)!

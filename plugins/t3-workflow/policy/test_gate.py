@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from communication.contracts import ROOT, decode, encode, require
 from communication.state import common, git, project_key
+from policy import invocation_error
 
 TIERS = ("non-test", "focused", "task-full", "repo-wide")
 TIER_RANK = {name: idx for idx, name in enumerate(TIERS)}
@@ -784,6 +785,14 @@ def _peel_env_and_wrappers(tokens, cur_cwd):
                     idx += 1
                 elif t in ("-i", "-", "--ignore-environment"):
                     env_overrides = {"*": None}
+                    idx += 1
+                elif t in ("-S", "--split-string") or t.startswith("--split-string=") or (t.startswith("-S") and len(t) > 2):
+                    expanded, consumed = invocation_error.expand_env_split_string(
+                        t, tokens[idx + 1] if idx + 1 < len(tokens) else None
+                    )
+                    if expanded is not None:
+                        tokens = list(tokens[:idx]) + expanded + list(tokens[idx + consumed:])
+                        continue
                     idx += 1
                 elif t in ("-u", "--unset") and idx + 1 < len(tokens):
                     env_overrides[tokens[idx + 1]] = None
@@ -1654,21 +1663,8 @@ def classify_segment(raw_segment, tokens, policy):
     if cmd0 == "t3-test-gate.py":
         return "non-test", "t3-test-gate", 0, ""
     if cmd0 in ("python", "python3") or re.match(r"^python3\.\d+$", cmd0):
-        py_script = None
-        k = 1
-        while k < len(tokens):
-            tok = tokens[k]
-            if tok in ("-m", "-c") or re.match(r"^-[A-Za-z]+[mc]$", tok):
-                break
-            if tok in ("-W", "-X") and k + 1 < len(tokens):
-                k += 2
-                continue
-            if tok.startswith("-"):
-                k += 1
-                continue
-            py_script = tok
-            break
-        if py_script and Path(py_script).name == "t3-test-gate.py":
+        py_kind, py_target, py_args = invocation_error.parse_python_invocation(tokens[1:])
+        if py_kind == "script" and py_target and Path(py_target).name == "t3-test-gate.py":
             return "non-test", "t3-test-gate", 0, ""
 
     if cmd0 == "xcodebuild":
@@ -1681,30 +1677,13 @@ def classify_segment(raw_segment, tokens, policy):
         return _classify_pytest(tokens[1:], policy)
 
     if cmd0 in ("python", "python3") or re.match(r"^python3\.\d+$", cmd0):
-        m_idx = None
-        k = 1
-        while k < len(tokens):
-            tok = tokens[k]
-            if tok == "-m" and k + 1 < len(tokens):
-                m_idx = k
-                break
-            if re.match(r"^-[A-Za-z]+m$", tok) and k + 1 < len(tokens):
-                m_idx = k
-                break
-            if tok == "-c" or re.match(r"^-[A-Za-z]+c$", tok):
-                break
-            if tok in ("-W", "-X") and k + 1 < len(tokens):
-                k += 2
-                continue
-            if not tok.startswith("-"):
-                break
-            k += 1
-        if m_idx is not None:
-            mod = tokens[m_idx + 1]
+        py_kind, py_target, py_args = invocation_error.parse_python_invocation(tokens[1:])
+        if py_kind == "module" and isinstance(py_target, str):
+            mod = py_target.lower()
             if mod in ("pytest", "py.test"):
-                return _classify_pytest(tokens[m_idx + 2 :], policy)
+                return _classify_pytest(py_args, policy)
             if mod == "unittest":
-                return _classify_unittest(tokens[m_idx + 2 :], policy)
+                return _classify_unittest(py_args, policy)
 
     if cmd0 in ("uv", "poetry", "pipenv") and "run" in tokens[1:4]:
         run_i = tokens.index("run", 1)

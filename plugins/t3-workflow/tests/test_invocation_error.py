@@ -568,16 +568,28 @@ class TestInvocationErrorAC8(unittest.TestCase):
         )
         self.assertEqual(res_py_w["exitCode"], 2)
         self.assertTrue(res_py_w["preExecUsageRejected"])
-        # Cycle 2 Round 2 C5: env -S split-string and combined Python short flags (-Bm unittest, while rejecting -Bc)!
-        self.assertEqual(invocation_error.detect_runner(command="env -S 'python3 -B -m unittest --bad'"), "unittest")
-        self.assertEqual(invocation_error.detect_runner(command="python3 -Bm unittest --bad"), "unittest")
+        # Cycle 2 Round 2 + Step-Back C5: shared SSOT env -S & Python parser across test_gate AND invocation_error!
+        for py_cmd in (
+            "env -S 'python3 -B -m unittest discover -s .'",
+            "python3 -Bm unittest discover -s .",
+            "python3 -munittest discover -s .",
+            "python3 --check-hash-based-pycs default -m unittest discover -s .",
+            "python3 -BW ignore -m unittest discover -s .",
+        ):
+            self.assertEqual(invocation_error.detect_runner(command=py_cmd), "unittest", py_cmd)
+            cls_info = test_gate.classify_command(py_cmd, self.repo, test_gate.DEFAULT_POLICY)
+            self.assertEqual(cls_info["tier"], "repo-wide", py_cmd)
+            self.assertEqual(cls_info["framework"], "unittest", py_cmd)
         self.assertEqual(invocation_error.detect_runner(command="python3 -Bc 'import unittest'"), "wrapper")
-        res_py_bm = invocation_error.run_managed_with_tee(
+        for live_argv in (
             [sys.executable, "-B", "-W", "ignore", "-Bm", "unittest", "--bogus-c5b-flag"],
-            cwd=self.repo, env=os.environ.copy(),
-        )
-        self.assertEqual(res_py_bm["exitCode"], 2)
-        self.assertTrue(res_py_bm["preExecUsageRejected"])
+            [sys.executable, "-BW", "ignore", "-m", "unittest", "--bogus-c5-stepback"],
+        ):
+            res_py_live = invocation_error.run_managed_with_tee(
+                live_argv, cwd=self.repo, env=os.environ.copy(),
+            )
+            self.assertEqual(res_py_live["exitCode"], 2, live_argv)
+            self.assertTrue(res_py_live["preExecUsageRejected"], live_argv)
         self.assertEqual(invocation_error.detect_runner(command="timeout 30 pytest --bad"), "pytest")
         self.assertEqual(invocation_error.detect_runner(command="cd sub && pytest --bad"), "pytest")
         # Round 7 C30: xcrun query modes MUST NOT extract inner runner or classify as test suite;
