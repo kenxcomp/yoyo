@@ -34,11 +34,13 @@ You are an independent read-only design reviewer auditing a frozen snapshot of `
 
 ## Report By Defect CLASS (Not Paragraph)
 
+- Show the affected path and violated requirement or repository rule. For behavioral defects, trace a reachable scenario from a real entrypoint. Keep unresolved ownership, authorization, data integrity and compatibility decisions in design review.
+- When the contract and safe outcome are clear, leave runtime proof to implementation unless explicitly required earlier. For example, decide who may commit a result now and test crash recovery later. For a concrete gap in planned verification, recommend `moved-to-implement` in `fix` and name the entrypoint, scenario and expected outcome in `prevent`. The coordinator owns disposition.
 - Each entry in `findings[]` represents one root defect **class**:
-  - `severity`: `BLOCKER` (must resolve before `implement.md`), `SHOULD_FIX` (strongly recommended), `OPTIONAL` (nice-to-have / style).
+  - `severity`: `BLOCKER` (critical), `SHOULD_FIX` (strongly recommended), `OPTIONAL` (nonblocking). The first two require explicit disposition before `implement.md`. Preserve severity when recommending implementation verification.
   - `pattern`: the root mechanism and why it fails.
   - `instances`: **every** affected instance in scope (design section/line + broken code path `file:line`), non-empty array.
-  - `fix`: single systematic design change (owner / SSOT / invariant) removing all instances at once.
+  - `fix`: smallest change covering all instances. Prefer deleting unnecessary mechanisms or reusing existing state and contracts before adding new ones.
   - `prevent`: concrete implementation guard (invariant `I-n` + guard test / source-contract test / `implement.md` check / `REVIEW.md` entry).
   - `evidence`: concrete repo/test/doc proof.
   - `violates_review_md_rule`: `""` if none; if the design violates a rule from the frozen baseline `REVIEW.md` files listed in the dispatch header, provide the exact `<path>#<anchor>` from the frozen rule index (e.g., `REVIEW.md#no-raw-sql`).
@@ -48,7 +50,7 @@ You are an independent read-only design reviewer auditing a frozen snapshot of `
 
 - **Never re-report** an existing ledger class UNLESS its disposition is incomplete or regressed in this snapshot. When reopening:
   - Set `reopens` to the exact existing class ID (e.g. `"D3"` — MUST exist in the frozen ledger).
-  - Provide non-empty `still_wrong` explaining what the prior disposition missed, plus non-empty `instances` and `evidence`.
+  - In `still_wrong`, explain what the prior disposition missed or which revision introduced the failure. Identify the new evidence and affected path in `evidence` and `instances`.
   - Do NOT list the same `Dn` more than once in `findings[].reopens`.
 - Classes marked `rejected`, `moved-to-implement`, `adopted`, or `out-of-scope` MUST NOT be reopened unless you provide **new** codebase evidence not already present in the ledger.
 - **No contradiction**: NEVER put the same `Dn` in both `verified[].id` and `findings[].reopens`.
@@ -58,4 +60,5 @@ You are an independent read-only design reviewer auditing a frozen snapshot of `
 ## Step-Back Rules (`mode == "step-back"` ONLY)
 
 - When `mode != "step-back"`, `step_back` MUST be `[]`.
-- When `mode == "step-back"`, read the entire frozen ledger and identify every recurring class or group sharing one structural root mechanism. For each, emit a `step_back[]` entry citing existing ledger `classes[]` (all MUST exist in the frozen ledger), explaining `invites_because`, `approach_change` (SSOT / ownership / invariant / API shape making the bad state unrepresentable), and `prevent`. Also list any still-present instances in `findings[]` using `reopens`.
+- When `mode == "step-back"`, read the entire frozen ledger. For each recurring class or group sharing a root mechanism, emit a `step_back[]` entry citing existing ledger `classes[]`. In `invites_because`, distinguish PRD constraints from complexity introduced by revisions. Also list any still-present defects in `findings[]` using `reopens` under the rules above.
+- In `approach_change`, recommend the least disruptive effective response. **Simplify** redundant state, **split** independently verifiable work, **implement-to-verify** a settled contract, or **redesign** ownership or interfaces when the contract cannot hold. Flag scope or external-contract changes for user approval. In `prevent`, specify what evidence would settle the risk and whether another design review can supply it.

@@ -25,6 +25,7 @@ use StrictJson qw(
 binmode STDOUT, ':encoding(UTF-8)';
 binmode STDERR, ':encoding(UTF-8)';
 use TriContribution ();
+use TriReviewBudget ();
 use TriTx qw(
   sha256_file sha256_bytes with_task_lock
   check_stale_readonly
@@ -267,6 +268,7 @@ sub _init_fresh_review {
   my $sbm  = (ref($knobs) eq 'HASH' && defined $knobs->{maxStepBacks}) ? int($knobs->{maxStepBacks}) : 1;
   return {
     rounds                        => [],
+    automatic_round_limit         => TriReviewBudget::DEFAULT_LIMIT,
     classes                       => {},
     next_class_num                => 1,
     dirty_since_step_back         => 0,
@@ -1838,6 +1840,20 @@ sub cmd_prepare_review {
     my ($non_prd_sha, $non_prd_payload, $rules) = compute_non_prd_baseline($repo, $real_task, $trel, $st, $bv);
     my $baseline_sha = compute_review_baseline($eff_prd, $non_prd_sha);
 
+    # Re-check under the preparation lock. A stale next-review result or a
+    # direct prepare-review call must not spend an unapproved round.
+    my $budget = TriReviewBudget::assess($rev_cur);
+    if ($budget && (@{$budget->{stops}} || $rev_cur->{dirty_since_step_back})) {
+      my $route = _compute_next_review($real_task, $plans_dir, $repo, $trel, $st,
+        _effective_ignore_project_config($st, \%opt), $baseline_sha);
+      die_err("review paused: $route->{purpose} — run next-review", 3)
+        if $route->{profile} eq 'none';
+      if (@{$budget->{stops}} || $route->{purpose} eq 'step-back') {
+        die_err("approved round requires $route->{purpose} / $route->{mode}", 3)
+          unless $opt{purpose} eq $route->{purpose} && $opt{mode} eq $route->{mode};
+      }
+    }
+
     my $round_num = scalar(@{$st->{review}{rounds} || []}) + 1;
     my $round_dir_rel = sprintf("research/plans/review-rounds/%02d-%s", $round_num, $opt{mode});
     my $snap_rel      = "$round_dir_rel/design.md";
@@ -2988,7 +3004,7 @@ sub _count_open_blocking {
 }
 
 sub _compute_next_review {
-  my ($real_task, $plans_dir, $repo, $trel, $st, $ignore_proj) = @_;
+  my ($real_task, $plans_dir, $repo, $trel, $st, $ignore_proj, $live_baseline) = @_;
   $ignore_proj = _effective_ignore_project_config($st, {}) unless defined $ignore_proj;
   my $rev = $st->{review};
 
@@ -3026,8 +3042,10 @@ sub _compute_next_review {
 
   my $live_design_sha = (-f "$real_task/design.md" && !-l "$real_task/design.md") ? sha256_file("$real_task/design.md") : '';
   my $live_ledger_sha = (-f "$plans_dir/review-ledger.md" && !-l "$plans_dir/review-ledger.md") ? sha256_file("$plans_dir/review-ledger.md") : '';
-  my ($live_non_prd) = compute_non_prd_baseline($repo, $real_task, $trel, $st);
-  my $live_baseline  = compute_review_baseline($eff_prd, $live_non_prd);
+  unless (defined $live_baseline) {
+    my ($live_non_prd) = compute_non_prd_baseline($repo, $real_task, $trel, $st);
+    $live_baseline = compute_review_baseline($eff_prd, $live_non_prd);
+  }
 
   # A locked design is its own closure kind. It must never count as an
   # executed review, or hide an active run, prior review or pending decision.
@@ -3072,11 +3090,30 @@ sub _compute_next_review {
     ? int($rev->{extra_step_backs_granted})
     : scalar(@{$rev->{extra_step_back_authorizations} || []});
   my $sb_max     = $live_knobs->{maxStepBacks} + $extra_sb;
-  if ($cap > 0 && $dirty >= $cap) {
-    if ($sb_done < $sb_max) {
-      return { purpose => 'step-back', mode => 'step-back', profile => 'council', baseline => $live_baseline };
+  my $needs_step_back = $cap > 0 && $dirty >= $cap;
+  if ($needs_step_back && $sb_done >= $sb_max) {
+    return { purpose => 'stop', mode => 'stop', profile => 'none', baseline => $live_baseline,
+      reason => 'step-back-limit' };
+  }
+
+  # A one-round grant is bound to the same inputs as a closure, but can
+  # never close review. Changed evidence or another commit expires it.
+  my $budget = TriReviewBudget::assess($rev);
+  if ($budget && @{$budget->{stops}}) {
+    my $grant = $rev->{user_decision} || {};
+    unless ((($grant->{choice} // '') eq 'authorize_extra_review' ||
+             ($needs_step_back && ($grant->{choice} // '') eq 'authorize_extra_step_back')) &&
+            ($grant->{after_round} // -1) == $budget->{rounds} &&
+            $grant->{review_baseline_sha256} eq $live_baseline &&
+            $grant->{design_sha256} eq $live_design_sha &&
+            $grant->{ledger_sha256} eq $live_ledger_sha) {
+      return { purpose => 'stop', mode => 'stop', profile => 'none', baseline => $live_baseline,
+        reason => join(',', @{$budget->{stops}}), review_budget_stop => 1 };
     }
-    return { purpose => 'stop', mode => 'stop', profile => 'none', baseline => $live_baseline };
+  }
+
+  if ($needs_step_back) {
+    return { purpose => 'step-back', mode => 'step-back', profile => 'council', baseline => $live_baseline };
   }
 
   # 7. clean_streak == 1 on SAME live review_baseline_sha256 -> confirmation-full
@@ -3116,6 +3153,7 @@ sub cmd_next_review {
     my $trel = task_rel_path($repo, $real_task);
     my $r = _compute_next_review($real_task, $plans_dir, $repo, $trel, $st, _effective_ignore_project_config($st, \%opt));
     print "PURPOSE=$r->{purpose}\nMODE=$r->{mode}\nPROFILE=$r->{profile}\n";
+    print TriReviewBudget::report($st->{review});
     print "REASON=$r->{reason}\n" if defined $r->{reason} && length $r->{reason};
     print "WARN=$r->{warn}\n" if defined $r->{warn} && length $r->{warn};
     print "PREV_SNAPSHOT=" . _display_path($real_task) . "/$r->{prev_snapshot}\n" if defined $r->{prev_snapshot} && length $r->{prev_snapshot};
@@ -3806,6 +3844,7 @@ sub cmd_finish_review_round {
     my $rev = $st->{review};
     my $rn  = $run->{round_num};
     my (@new_ids, @reopened_ids, @recurring_ids);
+    my %current_severity;
     my %round_seen_class; # Guarantee 1 occurrence per council round!
 
     for my $f (@{$m->{findings}}) {
@@ -3841,6 +3880,7 @@ sub cmd_finish_review_round {
         $round_seen_class{$cid} = 1;
         push @new_ids, $cid;
       }
+      $current_severity{$cid} = $f->{severity};
       my $c = $rev->{classes}{$cid};
       if (scalar(@{$c->{rounds_seen}}) >= 2 || length($c->{violates_review_md_rule} // '')) {
         $c->{recurring} = JSON::PP::true;
@@ -3906,7 +3946,15 @@ sub cmd_finish_review_round {
       $rev->{last_clean_non_prd_sha256}  = $run->{non_prd_baseline_sha256};
     }
 
+    my @blocking = _count_open_blocking($rev);
     push @{$rev->{rounds}}, {
+      (exists $rev->{automatic_round_limit} ? (
+        design_bytes            => -s _fs_join($real_task, $run->{design_snapshot_rel}),
+        blocking_ids            => \@blocking,
+        blocker_count           => scalar(grep {
+          ($current_severity{$_} // $rev->{classes}{$_}{severity}) eq 'BLOCKER'
+        } @blocking),
+      ) : ()),
       n                       => $rn,
       mode                    => $run->{mode},
       purpose                 => $run->{purpose},
@@ -3964,6 +4012,7 @@ sub cmd_finish_review_round {
         writes              => \@fin_writes,
       });
 
+      print TriReviewBudget::report($rev);
       print "ROUND_COMMITTED=1\nROUND_NUM=$rn\nVERDICT=$eff_verdict\n";
       print "CLEAN_STREAK=$rev->{clean_streak}\nDIRTY_SINCE_STEP_BACK=$rev->{dirty_since_step_back}\n";
       print "STEP_BACKS_DONE=$rev->{step_backs_done}\n";
@@ -4112,7 +4161,7 @@ sub cmd_record_user_decision {
   my %opt = @_;
   die_err("record-user-decision requires --task, --choice, --reason")
     unless defined $opt{task} && defined $opt{choice} && defined $opt{reason};
-  my %valid = map { $_ => 1 } qw(authorize_extra_step_back narrow_scope_and_proceed manual_redesign dispose_and_close_review);
+  my %valid = map { $_ => 1 } qw(authorize_extra_review authorize_extra_step_back narrow_scope_and_proceed manual_redesign dispose_and_close_review);
   die_err("invalid --choice '$opt{choice}'") unless $valid{$opt{choice}};
 
   with_task_lock($opt{task}, sub {
@@ -4135,7 +4184,19 @@ sub cmd_record_user_decision {
       die_err("prd.md modified since Phase 0 commit — run commit-phase0 first", 3)
         unless sha256_file($prd_path) eq $eff_prd;
 
-      if ($opt{choice} eq 'authorize_extra_step_back') {
+      my $extra_review = $opt{choice} eq 'authorize_extra_review';
+      my $extra_step_back = $opt{choice} eq 'authorize_extra_step_back';
+      my $budget = TriReviewBudget::assess($rev);
+      my $grant_round = $extra_review || ($extra_step_back && $budget && @{$budget->{stops}});
+      if ($grant_round) {
+        die_err("an additional round requires a non-blank reason", 3) unless $opt{reason} =~ /\S/;
+        my $route = _compute_next_review($real_task, $plans_dir, $repo, $trel, $st);
+        die_err("authorize_extra_review requires a review budget stop", 3)
+          if $extra_review && !$route->{review_budget_stop};
+        die_err("extra step-back requires a step-back limit stop", 3)
+          if $extra_step_back && ($route->{reason} // '') ne 'step-back-limit';
+      }
+      if ($extra_step_back) {
         $rev->{max_step_backs_allowed}   = ($rev->{max_step_backs_allowed} // 1) + 1;
         $rev->{extra_step_backs_granted} = ($rev->{extra_step_backs_granted} // 0) + 1;
         push @{$rev->{extra_step_back_authorizations}}, { reason => $opt{reason}, at => now_iso() };
@@ -4155,6 +4216,7 @@ sub cmd_record_user_decision {
 
       $rev->{user_decision} = {
         choice                  => $opt{choice},
+        ($grant_round ? (after_round => scalar @{$rev->{rounds}}) : ()),
         reason                  => $opt{reason},
         effective_prd_sha256    => $eff_prd,
         non_prd_baseline_sha256 => $non_prd,
