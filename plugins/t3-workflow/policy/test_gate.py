@@ -3224,7 +3224,10 @@ def record_failure_cause(
                     "LEGACY_RECLASSIFY_NOT_ELIGIBLE: pending failure already has modern managed capture evidence",
                 )
                 ev_sha = verify_legacy_evidence_file(
-                    evidence_file, exit_code=pending["exitCode"], duration_ms=pending["durationMs"]
+                    evidence_file,
+                    exit_code=pending["exitCode"],
+                    duration_ms=pending["durationMs"],
+                    command=pending.get("commandSummary"),
                 )
                 src_tier = pending.get("actualTier") or pending.get("tier") or "task-full"
                 c_hash, c_tier = _classify_corrected(
@@ -3262,7 +3265,10 @@ def record_failure_cause(
                 require(bool(candidates), "no eligible legacy non-code-defect failure on current HEAD to reclassify")
                 idx, old_rec = candidates[-1]
                 ev_sha = verify_legacy_evidence_file(
-                    evidence_file, exit_code=old_rec["exitCode"], duration_ms=old_rec["durationMs"]
+                    evidence_file,
+                    exit_code=old_rec["exitCode"],
+                    duration_ms=old_rec["durationMs"],
+                    command=old_rec.get("commandSummary"),
                 )
                 src_tier = old_rec.get("actualTier") or old_rec.get("tier") or "task-full"
                 c_hash, c_tier = _classify_corrected(

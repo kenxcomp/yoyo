@@ -780,43 +780,76 @@ class ReconcileSuiteTest(unittest.TestCase):
         self.assertEqual(cons_dup["action"], "duplicate")
         self.assertEqual(_load_rec().get("sidecarReceiptId"), m1["receiptId"])
 
-        # C14: single run emitting TWO conflicting candidates with BOTH attestations in assistantMessages MUST fail!
+        # C14: single run emitting TWO conflicting candidates with BOTH attestations in assistantMessages
+        # records conflict marker and returns confirm_required so reconcile.confirm can settle the chosen winner!
         inc_x = self._wjson("r2-inc-x", {"event": "decision.required", "summary": "X?", "options": ["1", "2"], "recommendation": "1"})
         inc_y = self._wjson("r2-inc-y", {"event": "decision.required", "summary": "Y?", "options": ["3", "4"], "recommendation": "3"})
         px = self._flow(self.worker, "result", "--request", req, "--thread", "W1", "--human-direct", "--op-key", "op-x", "--incident", str(inc_x))
         py = self._flow(self.worker, "result", "--request", req, "--thread", "W1", "--human-direct", "--op-key", "op-y", "--incident", str(inc_y))
         mx = self._parse_delivery_stderr(px.stderr)
         my = self._parse_delivery_stderr(py.stderr)
-        with self.assertRaises(ValueError) as ctx_same:
-            reconcile.reconcile_receipt(
-                self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
-                receipt_id=mx["receiptId"],
-                run_observation={"runId": "R2", "status": "completed", "idle": True, "runOrdinal": 2,
-                                 "currentRecordRunOrdinal": 1, "triggerSource": "user",
-                                 "assistantMessages": [mx["reportAttestation"] + " " + my["reportAttestation"]]},
-            )
-        self.assertIn("conflicting continuation candidate", str(ctx_same.exception))
-
-        # C14 (Round 3): omitting assistantMessages with reportAttestationFound=True MUST fail closed when a conflicting sibling exists!
-        with self.assertRaises(ValueError) as ctx_bool:
-            reconcile.reconcile_receipt(
-                self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
-                receipt_id=mx["receiptId"],
-                run_observation={"runId": "R2", "status": "completed", "idle": True, "runOrdinal": 2,
-                                 "currentRecordRunOrdinal": 1, "triggerSource": "user",
-                                 "reportAttestationFound": True},
-            )
-        self.assertIn("assistantMessages", str(ctx_bool.exception))
-
-        # Now reconcile mx as an independent run (only mx attestation) -> succeeds!
-        res_x = reconcile.reconcile_receipt(
+        res_same = reconcile.reconcile_receipt(
             self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
             receipt_id=mx["receiptId"],
             run_observation={"runId": "R2", "status": "completed", "idle": True, "runOrdinal": 2,
                              "currentRecordRunOrdinal": 1, "triggerSource": "user",
-                             "assistantMessages": [mx["reportAttestation"]]},
+                             "assistantMessages": [mx["reportAttestation"] + " " + my["reportAttestation"]]},
+        )
+        self.assertEqual(res_same["action"], "confirm_required")
+        self.assertEqual(res_same["reason"], "same_run_conflicting_candidates")
+        # Conflict marker is persisted on disk!
+        rdir = group_store.receipts_dir(self.repo)
+        self.assertTrue(any(rdir.glob(f"conflict-{self.gid}-*.json")))
+
+        # C14 (Step-Back): omitting assistantMessages with reportAttestationFound=True MUST NOT auto-promote
+        # when a conflicting sibling exists (returns confirm_required instead of blind boolean trust)!
+        res_bool = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=mx["receiptId"],
+            run_observation={"runId": "R2", "status": "completed", "idle": True, "runOrdinal": 2,
+                             "currentRecordRunOrdinal": 1, "triggerSource": "user",
+                             "reportAttestationFound": True},
+        )
+        self.assertEqual(res_bool["action"], "confirm_required")
+        self.assertEqual(res_bool["reason"], "sibling_conflict_requires_messages_or_confirm")
+
+        # Now settle mx cleanly via reconcile.confirm despite the recorded conflict marker (full C14 recovery)!
+        cid_x = "c-conf-x"
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+            "commandId": cid_x, "op": "reconcile.confirm", "taskId": "task-1",
+            "confirmDecisionId": res_same["confirmDecisionId"],
+            "receiptId": mx["receiptId"], "payloadDigest": mx["payloadDigest"],
+            "observedRunId": "R2", "expectedHeadSha": self.base_sha,
+            "authSource": "user-confirmed", "evidenceRef": "u:x",
+        }, lead_thread="L1")
+        group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1, command_id=cid_x)
+        res_x = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=mx["receiptId"], confirm_command_id=cid_x,
+            run_observation={"runId": "R2", "status": "completed", "idle": True, "runOrdinal": 2,
+                             "currentRecordRunOrdinal": 1, "triggerSource": "user",
+                             "assistantMessages": [mx["reportAttestation"] + " " + my["reportAttestation"]]},
         )
         self.assertEqual(res_x["action"], "hold")
+
+        # C14 (Step-Back): attempting to reconcile superseded sibling `my` after `mx` committed records late-conflict
+        # and fails with stale_predecessor (predecessor staleness checked BEFORE sibling conflict arbitration)!
+        with self.assertRaises(ValueError) as ctx_stale:
+            reconcile.reconcile_receipt(
+                self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+                receipt_id=my["receiptId"],
+                run_observation={"runId": "R2B", "status": "completed", "idle": True, "runOrdinal": 3,
+                                 "currentRecordRunOrdinal": 2, "triggerSource": "user",
+                                 "assistantMessages": [my["reportAttestation"]]},
+            )
+        self.assertIn("late receipt rejected", str(ctx_stale.exception))
+        late_files = list(rdir.glob(f"late-conflict-{self.gid}-*.json"))
+        self.assertTrue(late_files)
+        self.assertTrue(any(
+            json.loads(p.read_text()).get("reason") == "stale_predecessor_or_non_monotonic_ordinal"
+            for p in late_files
+        ))
 
         # C24 (Round 3): superseded sibling `my` (frozen predecessor R1 != current R2) MUST NOT be listed as actionable
         # in list_candidates, drift, or stop_debt!
@@ -879,6 +912,22 @@ class ReconcileSuiteTest(unittest.TestCase):
                                  "currentRecordRunOrdinal": 2, "triggerSource": "user",
                                  "assistantMessages": ["no attestation"]},
             )
+        # C1 (Step-Back): while pendingGroupConvergence is present, BOTH rejecting the confirm command
+        # via group_commands.complete AND running any grouped flow write (check_flow_write_fence) MUST fail closed!
+        with self.assertRaises(ValueError) as ctx_rej_cmd:
+            group_commands.complete(
+                self.repo, group_id=self.gid, command_id=cid_z,
+                dispatcher_thread="D1", epoch=1, status="rejected",
+            )
+        self.assertIn("pendingGroupConvergence", str(ctx_rej_cmd.exception))
+        with self.assertRaises(ValueError) as ctx_fence:
+            from communication import group_receipts
+            g_cur = groups.find_group(self.repo, group_id=self.gid, strict=True)
+            group_receipts.check_flow_write_fence(
+                g_cur, _load_rec(), op="prepare",
+                dispatcher_thread="D1", epoch=1, group_id=self.gid, task_id="task-1",
+            )
+        self.assertIn("pendingGroupConvergence", str(ctx_fence.exception))
         # Apply group actions manually (simulating crash AFTER group commit, BEFORE clearing flow pendingGroupConvergence)
         with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g_tx:
             conv_z = _load_rec()["pendingGroupConvergence"]

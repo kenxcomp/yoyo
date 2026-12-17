@@ -63,20 +63,20 @@ def _scan_group_sidecars_failsoft(repo, group_id):
     if not rdir.is_dir() or rdir.is_symlink():
         return out
     prefixes = (
-        (f"result-{group_id}-", "results"),
-        (f"cont-{group_id}-", "continuations"),
-        (f"pub-{group_id}-", "publications"),
-        (f"cleanup-{group_id}-", "cleanups"),
-        (f"conflict-{group_id}-", "conflicts"),
-        (f"late-conflict-{group_id}-", "late_conflicts"),
+        (f"result-{group_id}-", "results", "result"),
+        (f"cont-{group_id}-", "continuations", "continuation"),
+        (f"pub-{group_id}-", "publications", "pr.published"),
+        (f"cleanup-{group_id}-", "cleanups", "cleanup"),
+        (f"conflict-{group_id}-", "conflicts", None),
+        (f"late-conflict-{group_id}-", "late_conflicts", None),
     )
     for entry in sorted(rdir.iterdir(), key=lambda p: p.name):
         if not entry.name.endswith(".json"):
             continue
-        for pref, key in prefixes:
+        for pref, key, khint in prefixes:
             if entry.name.startswith(pref):
                 try:
-                    data = continuation.validate_receipt_shape(read_private_json(entry))
+                    data = continuation.validate_receipt_shape(read_private_json(entry), kind_hint=khint)
                     out[key].append((entry.name, entry.stem, data))
                 except Exception as exc:
                     out["errors"].append({"file": entry.name, "error": str(exc)})

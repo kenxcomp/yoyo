@@ -150,17 +150,25 @@ class Installation(unittest.TestCase):
         self.install(self.new, "t3-workflow", "--with-hooks")
         self.install(self.new, "t3-workflow", "--check", "--with-hooks")
 
-        # C3 & C4: Antigravity uses named top-level object coexisting with yoyo-t3-test-gate,
+        # C3 & C4: Antigravity uses named top-level object coexisting with yoyo-t3-test-gate;
+        # PreInvocation & Stop use flat handler arrays (no "hooks" wrapper), PostToolUse uses grouped matcher+hooks;
         # and every installed reporting hook command has timeout:10 + fail-open [ -f ... ] || exit 0 guard!
         ag_data = json.loads(configs["antigravity"].read_text())
         self.assertIn("yoyo-t3-test-gate", ag_data)
         self.assertIn("yoyo-t3-reporting-guard", ag_data)
         ag_rep = ag_data["yoyo-t3-reporting-guard"]
         self.assertTrue(ag_rep["enabled"])
-        for ev_k in ("PreInvocation", "PostToolUse", "Stop"):
-            h_item = ag_rep[ev_k][0]["hooks"][0]
+        for ev_k in ("PreInvocation", "Stop"):
+            h_item = ag_rep[ev_k][0]
+            self.assertNotIn("hooks", h_item)
+            self.assertEqual(h_item["type"], "command")
             self.assertEqual(h_item["timeout"], 10)
             self.assertIn("|| exit 0;", h_item["command"])
+        pt_grp = ag_rep["PostToolUse"][0]
+        self.assertEqual(pt_grp["matcher"], "run_command")
+        self.assertEqual(pt_grp["hooks"][0]["type"], "command")
+        self.assertEqual(pt_grp["hooks"][0]["timeout"], 10)
+        self.assertIn("|| exit 0;", pt_grp["hooks"][0]["command"])
         # Verify installed command actually fails open (exit 0) if the script path is deleted!
         claude_data = json.loads(configs["claude"].read_text())
         stop_cmd = [

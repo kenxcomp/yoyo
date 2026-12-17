@@ -70,18 +70,19 @@ def _hook_command(harness, event, script_path):
 
 
 def _desired_antigravity_entry(script_path):
+    # Antigravity hooks.json contract: PreInvocation & Stop are flat handler arrays; PostToolUse is grouped with matcher (C3).
     return {
         "enabled": True,
-        "PreInvocation": [{
-            "hooks": [{"type": "command", "command": _hook_command("antigravity", "prompt-bind", script_path), "timeout": 10}],
-        }],
+        "PreInvocation": [
+            {"type": "command", "command": _hook_command("antigravity", "prompt-bind", script_path), "timeout": 10},
+        ],
         "PostToolUse": [{
             "matcher": "run_command",
             "hooks": [{"type": "command", "command": _hook_command("antigravity", "lead-bind", script_path), "timeout": 10}],
         }],
-        "Stop": [{
-            "hooks": [{"type": "command", "command": _hook_command("antigravity", "stop", script_path), "timeout": 10}],
-        }],
+        "Stop": [
+            {"type": "command", "command": _hook_command("antigravity", "stop", script_path), "timeout": 10},
+        ],
     }
 
 

@@ -411,20 +411,20 @@ def _scan_receipts(repo, group_id, *, active=True):
         empty["errors"].append({"file": str(rdir.name), "error": str(exc)})
         return empty
     prefixes = (
-        (f"result-{group_id}-", empty["results"]),
-        (f"cleanup-{group_id}-", empty["cleanups"]),
-        (f"standard-{group_id}-", empty["standards"]),
-        (f"cont-{group_id}-", empty["continuations"]),
-        (f"pub-{group_id}-", empty["publications"]),
+        (f"result-{group_id}-", empty["results"], "result"),
+        (f"cleanup-{group_id}-", empty["cleanups"], "cleanup"),
+        (f"standard-{group_id}-", empty["standards"], None),
+        (f"cont-{group_id}-", empty["continuations"], "continuation"),
+        (f"pub-{group_id}-", empty["publications"], "pr.published"),
     )
     for entry in sorted(rdir.iterdir(), key=lambda p: p.name):
         if not entry.name.endswith(".json"):
             continue
-        for pref, bucket in prefixes:
+        for pref, bucket, khint in prefixes:
             if entry.name.startswith(pref):
                 try:
                     from . import continuation
-                    data = continuation.validate_receipt_shape(read_private_json(entry))
+                    data = continuation.validate_receipt_shape(read_private_json(entry), kind_hint=khint)
                     bucket.append(data)
                 except Exception as exc:
                     empty["errors"].append({"file": entry.name, "error": str(exc)})
@@ -521,58 +521,50 @@ def wake(repo, *, group_id, task_id=None, request_id=None, kind="result", comman
                 }
         npath = continuation.normal_result_path(repo, group_id, task_id, request_id)
         rid = npath.stem
-        pdig = ""
-        if npath.is_file() and not npath.is_symlink():
-            try:
-                rdata = continuation.validate_receipt_shape(read_private_json(npath))
-                rid = rdata.get("receiptId") or rid
-                pdig = rdata.get("payloadDigest") or continuation.canonical_payload_digest(rdata.get("event") or rdata)
-            except Exception:
-                pdig = ""
-        if pdig:
-            wobj = transport.build_worker_wake(
-                g, task_id=task_id, receipt_id=rid, receipt_digest=pdig,
-                wake_kind="result", request_id=request_id,
-            )
+        resolved = None
+        try:
+            resolved = transport.resolve_receipt_wake(repo, g, rid, expected_task_id=task_id)
+        except Exception:
+            resolved = None
+        if resolved is not None:
+            wobj = resolved["wakeObj"]
             return {
                 "threadId": wobj["threadId"], "mode": "queue", "freshContext": False,
                 "clientRequestId": wobj["clientRequestId"],
                 "message": wobj["serializedMessage"], "carriedRefresh": False, "epoch": epoch,
-                "receiptId": rid, "receiptDigest": pdig, "ackCommand": wobj["ackCommand"],
+                "receiptId": resolved["receiptId"], "receiptDigest": resolved["receiptDigest"],
+                "ackCommand": wobj["ackCommand"],
             }
+        # Distinct pre-sidecar legacy key so pre- and post-sidecar wakes never collide (C16).
         payload = {"kind": "worker.result", "groupId": group_id, "taskId": task_id, "request": request_id}
         return {
             "threadId": dispatcher, "mode": "queue", "freshContext": False,
-            "clientRequestId": f"wake-result-{group_id}-{digest([task_id, rid])[:16]}-e{epoch}",
+            "clientRequestId": f"wake-legacy-result-{group_id}-{digest([task_id, rid])[:16]}-e{epoch}",
             "message": encode(payload), "carriedRefresh": False, "epoch": epoch,
             "receiptId": rid,
         }
     if kind == "cleanup":
         require(command_id, "cleanup wake requires commandId")
         cln_rid = f"cleanup-{group_id}-{command_id}"
-        cpath = receipts_dir(repo) / f"{cln_rid}.json"
-        if cpath.is_file() and not cpath.is_symlink():
-            try:
-                cdata = continuation.validate_receipt_shape(read_private_json(cpath))
-                ctid = cdata.get("taskId") or task_id
-                if ctid:
-                    pdig = continuation.canonical_payload_digest(cdata)
-                    wobj = transport.build_worker_wake(
-                        g, task_id=ctid, receipt_id=cln_rid, receipt_digest=pdig,
-                        wake_kind="cleanup", command_id=command_id,
-                    )
-                    return {
-                        "threadId": wobj["threadId"], "mode": "queue", "freshContext": False,
-                        "clientRequestId": wobj["clientRequestId"],
-                        "message": wobj["serializedMessage"], "carriedRefresh": False, "epoch": epoch,
-                        "receiptId": cln_rid, "receiptDigest": pdig, "ackCommand": wobj["ackCommand"],
-                    }
-            except Exception:
-                pass
+        resolved = None
+        try:
+            resolved = transport.resolve_receipt_wake(repo, g, cln_rid, expected_task_id=task_id)
+        except Exception:
+            resolved = None
+        if resolved is not None:
+            wobj = resolved["wakeObj"]
+            return {
+                "threadId": wobj["threadId"], "mode": "queue", "freshContext": False,
+                "clientRequestId": wobj["clientRequestId"],
+                "message": wobj["serializedMessage"], "carriedRefresh": False, "epoch": epoch,
+                "receiptId": resolved["receiptId"], "receiptDigest": resolved["receiptDigest"],
+                "ackCommand": wobj["ackCommand"],
+            }
+        # Distinct pre-sidecar legacy key so pre- and post-sidecar wakes never collide (C16).
         payload = {"kind": "cleanup.receipt", "groupId": group_id, "commandId": command_id}
         return {
             "threadId": dispatcher, "mode": "queue", "freshContext": False,
-            "clientRequestId": f"wake-cleanup-{group_id}-{command_id}-e{epoch}",
+            "clientRequestId": f"wake-legacy-cleanup-{group_id}-{command_id}-e{epoch}",
             "message": encode(payload), "carriedRefresh": False, "epoch": epoch,
         }
     raise ValueError("unsupported wake kind")

@@ -183,7 +183,58 @@ def worker(root, args, head, current):
             )
         else:
             is_archived = False
-        if group_id and is_archived and not args.receipt_id:
+        if group_id and args.receipt_id:
+            # Disk-kind-driven --receipt-id replay: NEVER infer wake_kind or output shape from CLI flags (C16).
+            rpath, existing = continuation.find_receipt_by_id(root, group_id, args.receipt_id)
+            require(rpath is not None and isinstance(existing, dict), "unknown receiptId for task")
+            is_pub = rpath.stem.startswith(f"pub-{group_id}-") or existing.get("kind") == "pr.published"
+            is_cont = rpath.stem.startswith(f"cont-{group_id}-") or existing.get("kind") == "continuation"
+            kind_hint = "pr.published" if is_pub else ("continuation" if is_cont else "result")
+            existing = continuation.validate_receipt_shape(existing, kind_hint=kind_hint)
+            require(
+                existing.get("groupId") == group_id
+                and existing.get("taskId") == task
+                and continuation._receipt_belongs_to_record_or_history(existing, r),
+                "unknown receiptId for task",
+            )
+            rid = existing.get("receiptId") or rpath.stem
+            if is_pub:
+                pdig = existing.get("payloadDigest") or continuation.canonical_payload_digest(existing)
+                stdout_payload = existing.get("stdoutPayload") or {
+                    "kind": "pr.published", "groupId": group_id, "taskId": task,
+                    "request": existing.get("request") or args.request,
+                    "stage": existing.get("stage", cmd["stage"]),
+                    "head": existing["head"], "prUrl": existing["prUrl"],
+                    "branch": existing.get("branch") or r["branch"],
+                    "targetBranch": existing.get("targetBranch") or meta["targetBranch"],
+                    "receiptId": rid, "payloadDigest": pdig,
+                }
+                res = {
+                    "path": str(rpath), "receiptId": rid, "payloadDigest": pdig,
+                    "replayed": True, "alreadyConsumed": continuation._already_consumed_for_receipt(existing, r),
+                    "record": existing, "stdout": stdout_payload,
+                }
+                pending_delivery = (res, "publication")
+                out_val = res["stdout"]
+            elif is_cont:
+                pdig = existing.get("payloadDigest") or continuation.canonical_payload_digest(existing.get("event") or existing)
+                res = {
+                    "path": str(rpath), "receiptId": rid, "payloadDigest": pdig,
+                    "replayed": True, "alreadyConsumed": continuation._already_consumed_for_receipt(existing, r),
+                    "record": existing, "event": existing["event"],
+                }
+                pending_delivery = (res, "continuation")
+                out_val = res["event"]
+            else:
+                pdig = existing.get("payloadDigest") or continuation.canonical_payload_digest(existing.get("event") or existing)
+                res = {
+                    "path": str(rpath), "receiptId": rid, "payloadDigest": pdig,
+                    "replayed": True, "alreadyConsumed": continuation._already_consumed_for_receipt(existing, r),
+                    "record": existing, "event": existing["event"],
+                }
+                pending_delivery = (res, "result")
+                out_val = res["event"]
+        elif group_id and is_archived:
             # Strict read-only replay for archived requests — NEVER fall through and write under cmd["request"] (C15).
             if args.pr_published:
                 if args.human_direct:
@@ -249,28 +300,18 @@ def worker(root, args, head, current):
                 out_val = res["event"]
         elif group_id and args.pr_published:
             cr = current.get("crState") or {}
-            if not args.receipt_id:
-                require(meta.get("publishAuthorized") is True, "task is not publishAuthorized")
-                require(cr.get("publishStatus") == "published", "crState.publishStatus is not published")
+            require(meta.get("publishAuthorized") is True, "task is not publishAuthorized")
+            require(cr.get("publishStatus") == "published", "crState.publishStatus is not published")
             pr_url = cr.get("prUrl") or "https://replay.local/pr"
             pub_res = continuation.publish_pr_milestone(
                 root, group_id=group_id, group_scope_id=scope_coord, task_id=task,
                 request_id=args.request, worker_thread=args.thread, stage=cmd["stage"],
                 head=head, pr_url=pr_url, branch=r["branch"], target_branch=meta["targetBranch"],
                 record=r, human_direct=bool(args.human_direct), op_key=args.op_key,
-                receipt_id=args.receipt_id,
+                receipt_id=None,
             )
             pending_delivery = (pub_res, "publication")
             out_val = pub_res["stdout"]
-        elif group_id and args.receipt_id:
-            pub_fn = continuation.publish_human_direct_event if args.human_direct else continuation.publish_normal_result
-            kw = {"op_key": args.op_key} if args.human_direct else {}
-            res = pub_fn(root, group_id=group_id, group_scope_id=scope_coord, task_id=task,
-                         request_id=args.request, worker_thread=args.thread, event=None,
-                         record=r, receipt_id=args.receipt_id, **kw)
-            wkind = "continuation" if args.human_direct or (res["record"].get("kind") == "continuation") else "result"
-            pending_delivery = (res, wkind)
-            out_val = res["event"]
         else:
             event = {k: cmd[k] for k in ("v", "stage", "task", "request")}
             event["head"] = head

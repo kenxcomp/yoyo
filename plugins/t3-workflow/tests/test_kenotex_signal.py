@@ -162,6 +162,44 @@ class KenotexSignalTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_step_back_c26_slow_trickling_body_bounded_by_total_budget(self):
+        """Step-Back C26: trickling HTTP response body MUST abort within total_budget_sec (no unbounded read)."""
+        class SlowHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b'{"status":"ok","identity":"production"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                for b in body:
+                    try:
+                        self.wfile.write(bytes([b]))
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    time.sleep(0.15)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), SlowHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            kctx = kenotex_signal.KenotexCommandContext(
+                base_url=f"http://127.0.0.1:{srv.server_port}",
+                token="tok", expected_identity="production",
+                total_budget_sec=0.45,
+            )
+            t0 = time.monotonic()
+            avail = kctx.is_available()
+            elapsed = time.monotonic() - t0
+            self.assertFalse(avail)
+            self.assertLess(elapsed, 1.5, f"trickling read exceeded budget: {elapsed:.2f}s")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

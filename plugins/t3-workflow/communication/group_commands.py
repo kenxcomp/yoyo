@@ -428,11 +428,24 @@ def complete(repo, *, group_id, command_id, dispatcher_thread, epoch,
         cmd = (group.get("commands") or {}).get(command_id)
         require(cmd is not None, "unknown commandId")
         if cmd.get("status") not in TERMINAL_COMMAND_STATUSES:
-            if cmd["op"] == "reconcile.confirm" and status == "completed":
-                require(
-                    False,
-                    "reconcile.confirm must be completed via group reconcile --confirm-command, not direct group complete",
-                )
+            if cmd["op"] == "reconcile.confirm":
+                # Exclusive convergence ownership: if an unfinished pendingGroupConvergence references this confirm
+                # command, forbid ANY generic complete() transition (rejected/held/completed/etc.) until resumed (C1).
+                tid = cmd.get("taskId")
+                if tid:
+                    from . import store as flow_store
+                    with flow_store.transaction(repo, group["groupScopeId"], tid, write=False) as frec:
+                        pconv = frec.get("pendingGroupConvergence") if isinstance(frec, dict) else None
+                        if isinstance(pconv, dict) and (pconv.get("confirmSettlement") or {}).get("confirmCommandId") == command_id:
+                            raise ValueError(
+                                "reconcile_required: reconcile.confirm command is owned by unfinished pendingGroupConvergence; "
+                                "resume convergence via group reconcile --resume-convergence"
+                            )
+                if status == "completed":
+                    require(
+                        False,
+                        "reconcile.confirm must be completed via group reconcile --confirm-command, not direct group complete",
+                    )
             if status in ("completed", "dispatched"):
                 authorize_command(
                     repo, group, group_id, command_id, allowed_ops=(cmd["op"],),

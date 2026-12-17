@@ -397,9 +397,13 @@ def check_flow_write_fence(group, record, *, op, dispatcher_thread, epoch,
                            worker_thread=None, run_id=None, task_id=None,
                            launch_obj=None, resolution_text=None, repo=None,
                            event=None, channel=None, out_meta=None):
-    """Pure disk dual-track write fence for grouped t3-flow-v1 v2 writes (I-10, I-29, I-32)."""
+    """Pure disk dual-track write fence for grouped t3-flow-v1 v2 writes (I-10, I-29, I-32, C1)."""
     expected_gid = group_id if group_id is not None else (group["groupId"] if group else None)
     require_active_dispatcher(group, expected_gid, dispatcher_thread, epoch)
+    if isinstance(record, dict) and record.get("pendingGroupConvergence") is not None:
+        raise ValueError(
+            "reconcile_required: unfinished pendingGroupConvergence must be resumed before advancing flow state"
+        )
 
     def _auth(allowed_ops, expected_task=None, cid=None):
         eff_cid = cid or command_id

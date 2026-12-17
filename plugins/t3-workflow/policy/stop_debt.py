@@ -38,13 +38,16 @@ def _scan_task_worker_receipts(repo, group_id, task_id):
     for p in sorted(rdir.iterdir(), key=lambda x: x.name):
         if not p.name.endswith(".json") or p.is_symlink():
             continue
-        is_ev = p.name.startswith(f"result-{group_id}-") or p.name.startswith(f"cont-{group_id}-")
+        is_res = p.name.startswith(f"result-{group_id}-")
+        is_cont = p.name.startswith(f"cont-{group_id}-")
+        is_ev = is_res or is_cont
         is_pub = p.name.startswith(f"pub-{group_id}-")
         is_cln = p.name.startswith(f"cleanup-{group_id}-")
         if not (is_ev or is_pub or is_cln):
             continue
+        kind_hint = "result" if is_res else ("continuation" if is_cont else ("pr.published" if is_pub else "cleanup"))
         try:
-            data = continuation.validate_receipt_shape(read_private_json(p))
+            data = continuation.validate_receipt_shape(read_private_json(p), kind_hint=kind_hint)
         except Exception:
             continue
         if data.get("taskId") != task_id:
@@ -107,11 +110,22 @@ def _eval_worker_milestone_unreported(repo, group, binding):
             needs_report = True
     if not needs_report:
         return None
-    # Discharged strictly by Worker's own published receipt for current HEAD (NEVER depends on Dispatcher consume!)
+    # Discharged strictly by Worker's own published receipt matching BOTH current milestone stage/event AND HEAD (C25).
     for _rid, data in receipts["events"]:
         ev = data.get("event") or {}
-        if head and ev.get("head") == head:
-            return None
+        if not (head and ev.get("head") == head):
+            continue
+        ev_type = ev.get("event")
+        ev_stage = ev.get("stage")
+        if stage == "completed":
+            if ev_type == "task.completed":
+                return None
+        elif stage == "stage2-calibrated":
+            if ev_stage == 2 and ev_type in ("stage.completed", "task.completed"):
+                return None
+        elif stage == "stage1-planning":
+            if ev_stage == 1 and ev_type in ("stage.completed", "decision.required"):
+                return None
     hd_flag = " --human-direct --op-key <op-key>" if rec.get("event") else ""
     return {
         "debtCode": "worker_milestone_unreported",
@@ -233,6 +247,7 @@ def _eval_worker_wake_unacked(repo, group, binding):
                 client_request_id=expected["clientRequestId"],
             ):
                 cid = data.get("commandId") or "<commandId>"
+                cln_path = receipts_dir(repo) / f"{rid}.json"
                 return {
                     "debtCode": "worker_wake_unacked",
                     "ownerRole": "worker",
@@ -240,7 +255,7 @@ def _eval_worker_wake_unacked(repo, group, binding):
                     "remedyCommand": (
                         f"{_flow_cmd()} group cleanup-receipt --group {shlex.quote(str(gid))} "
                         f"--command {shlex.quote(str(cid))} --thread {shlex.quote(str(w_tid))} "
-                        f"--file <cleanup.json> --deliver"
+                        f"--file {shlex.quote(str(cln_path))} --deliver"
                     ),
                 }
     return None

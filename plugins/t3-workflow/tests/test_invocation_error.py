@@ -135,9 +135,10 @@ class TestInvocationErrorAC8(unittest.TestCase):
         )
         self.assertFalse(ev_started["preExecUsageRejected"])
 
-        # 4. Pre-exec unrecognized arguments with zero test start -> accepted
+        # 4. Pre-exec unrecognized arguments with zero test start -> accepted for matching runner
         ev_cli = invocation_error.analyze_pre_exec_evidence(
-            "", "pytest: error: unrecognized arguments: --bogus-flag", exit_code=2, duration_ms=120
+            "", "pytest: error: unrecognized arguments: --bogus-flag", exit_code=2, duration_ms=120,
+            runner="pytest",
         )
         self.assertTrue(ev_cli["preExecUsageRejected"])
 
@@ -167,15 +168,16 @@ class TestInvocationErrorAC8(unittest.TestCase):
         p_unlock2 = _cli(self.repo, "unlock-final", "--purpose", "direct-final", "--reason", "check-a")
         self.assertEqual(p_unlock2.returncode, 0, p_unlock2.stderr)
 
-        # Focused/non-test typo that exits 2 with unrecognized arguments
+        # Focused/non-test typo that fails at spawn (exec-not-found, exit 127)
         p_a = _cli(
             self.repo, "run", "--final-check", "--",
-            sys.executable, "-c", "import sys; sys.stderr.write('usage: runner\\nerror: unrecognized arguments: --typo\\n'); sys.exit(2)"
+            "nonexistent-lint-tool-xyz-99999", "--check",
         )
-        self.assertEqual(p_a.returncode, 2)
+        self.assertEqual(p_a.returncode, 127)
         tg = self._load_tg()
         self.assertIsNotNone(tg["pendingFailureDiagnosis"])
         self.assertTrue(tg["pendingFailureDiagnosis"].get("preExecUsageRejected"))
+        self.assertEqual(tg["pendingFailureDiagnosis"].get("spawnFailureKind"), "exec-not-found")
         self.assertEqual(tg["pendingFailureDiagnosis"].get("actualTier"), "non-test")
 
         # 3. Diagnose A as invocation-error pointing to repo-wide suite C (distinct from D via env override)
@@ -350,18 +352,20 @@ class TestInvocationErrorAC8(unittest.TestCase):
             "Usage: cargo test [OPTIONS] [TESTNAME] [-- [ARGS]...]\n"
         )
         self.assertTrue(invocation_error.analyze_pre_exec_evidence(
-            "", cargo_cli_reject, exit_code=2, duration_ms=40,
+            "", cargo_cli_reject, exit_code=2, duration_ms=40, runner="cargo",
         )["preExecUsageRejected"])
         ev_bare_usage = invocation_error.analyze_pre_exec_evidence(
-            "Usage: my-app-helper --flag\n", "", exit_code=1, duration_ms=50,
+            "Usage: my-app-helper --flag\n", "", exit_code=1, duration_ms=50, runner="cargo",
         )
         self.assertFalse(ev_bare_usage["preExecUsageRejected"])
         ev_py_tb = invocation_error.analyze_pre_exec_evidence(
             "", "Traceback (most recent call last):\nAssertionError: unknown option\n", exit_code=1, duration_ms=50,
+            runner="pytest",
         )
         self.assertFalse(ev_py_tb["preExecUsageRejected"])
         ev_real = invocation_error.analyze_pre_exec_evidence(
             "", "pytest: error: unrecognized arguments: --bogus\n", exit_code=2, duration_ms=50,
+            runner="pytest",
         )
         self.assertTrue(ev_real["preExecUsageRejected"])
 
@@ -451,6 +455,82 @@ class TestInvocationErrorAC8(unittest.TestCase):
         self.assertIn("INVOCATION_CHAIN_CYCLE", p_cyc.stderr)
         st_after = json.loads(st_path.read_text(encoding="utf-8"))
         self.assertIsNotNone(st_after["testGate"]["pendingFailureDiagnosis"])
+
+    def test_step_back_c11_runner_scoped_matrix_and_c27_unbuffered_live_streaming(self):
+        """Step-Back C11 & C27: runner-scoped pre-exec grammar (zero wrapper text proof) and unbuffered live streaming."""
+        # 1. Runner detection SSOT
+        self.assertEqual(invocation_error.detect_runner(command="pytest -q --bad"), "pytest")
+        self.assertEqual(invocation_error.detect_runner(command="python3 -B -m unittest discover -s ."), "unittest")
+        self.assertEqual(invocation_error.detect_runner(command="cargo test --bad"), "cargo")
+        self.assertEqual(invocation_error.detect_runner(command="go test -bad"), "go")
+        self.assertEqual(invocation_error.detect_runner(command="swift test --bad"), "swift")
+        self.assertEqual(invocation_error.detect_runner(command="npx vitest run --bad"), "vitest")
+        for wrapper_cmd in ("bash test-cli.sh", "sh -c 'pytest --bad'", "npm test", "make test",
+                            "python3 -c 'print(1)'", "python3 scripts/run_smoke.py"):
+            self.assertEqual(invocation_error.detect_runner(command=wrapper_cmd), "wrapper", wrapper_cmd)
+
+        # 2. Wrapper / script inner CLI rejections MUST NEVER be treated as pre-exec invocation errors
+        self.assertFalse(invocation_error.analyze_pre_exec_evidence(
+            "", "pytest: error: unrecognized arguments: --inner-flag\n",
+            exit_code=2, duration_ms=30, command="bash test-cli.sh",
+        )["preExecUsageRejected"])
+        self.assertFalse(invocation_error.analyze_pre_exec_evidence(
+            "", "error: unexpected argument '--inner-flag' found\nUsage: tool [OPTIONS]\n",
+            exit_code=2, duration_ms=30, command="npm test",
+        )["preExecUsageRejected"])
+        # 3. Cross-runner mismatch in legacy evidence file MUST fail closed
+        ev_cross = Path(self.tmp) / "cross-runner.log"
+        ev_cross.write_text("pytest: error: unrecognized arguments: --bad-opt\n", encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx_cross:
+            invocation_error.verify_legacy_evidence_file(
+                ev_cross, exit_code=2, duration_ms=40, command="cargo test --bad-opt",
+            )
+        self.assertIn("INVOCATION_ERROR_EVIDENCE_REJECTED", str(ctx_cross.exception))
+        match_sha = invocation_error.verify_legacy_evidence_file(
+            ev_cross, exit_code=2, duration_ms=40, command="pytest --bad-opt",
+        )
+        self.assertEqual(len(match_sha), 64)
+
+        # 4. C27: Unbuffered live streaming forwards short lines BEFORE subprocess exits
+        gate_file = Path(self.tmp) / "c27-live-gate.flag"
+        child_script = (
+            "import pathlib, sys, time\n"
+            "sys.stdout.write('LIVE_TICK_1\\n')\n"
+            "sys.stdout.flush()\n"
+            "gate = pathlib.Path(sys.argv[1])\n"
+            "deadline = time.monotonic() + 4.0\n"
+            "while not gate.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            "sys.exit(0 if gate.exists() else 99)\n"
+        )
+        chunks = []
+
+        class _LiveObserver:
+            def __init__(self):
+                self.buffer = self
+
+            def write(self, data):
+                text = data.decode("utf-8", errors="replace") if isinstance(data, (bytes, bytearray)) else data
+                chunks.append(text)
+                if "LIVE_TICK_1" in text:
+                    gate_file.write_text("go", encoding="utf-8")
+                return len(data)
+
+            def flush(self):
+                pass
+
+        old_stdout = sys.stdout
+        sys.stdout = _LiveObserver()
+        try:
+            res = invocation_error.run_managed_with_tee(
+                exec_argv=[sys.executable, "-u", "-c", child_script, str(gate_file)],
+                cwd=self.repo,
+                env=os.environ.copy(),
+            )
+        finally:
+            sys.stdout = old_stdout
+        self.assertEqual(res["exitCode"], 0, "short stdout line did not stream live before subprocess exit")
+        self.assertIn("LIVE_TICK_1", "".join(chunks))
 
 
 if __name__ == "__main__":

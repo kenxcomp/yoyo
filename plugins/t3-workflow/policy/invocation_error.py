@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -55,34 +56,160 @@ _COMPILE_OR_RUNTIME_ERROR_PATTERNS = (
     re.compile(r"\berror:\s*compile\b|\bBUILD FAILED\b|\berror TS\d+:", re.IGNORECASE),
 )
 
-_USAGE_REJECT_PATTERNS = (
-    # Python argparse / pytest / unittest
-    re.compile(r"\bunrecognized arguments?\b", re.IGNORECASE),
-    re.compile(r"\boption\s+\S+\s+not recognized\b", re.IGNORECASE),
-    re.compile(r"\bno such option\b", re.IGNORECASE),
-    # Go test / flag package
-    re.compile(r"\bflag provided but not defined\b", re.IGNORECASE),
-    re.compile(r"^\s*go(?:\s+\S+)?:\s+(?:unknown flag|unknown subcommand)\b", re.MULTILINE | re.IGNORECASE),
-    # Cargo / clap top-level CLI errors
-    re.compile(r"\berror:\s+unexpected argument\s+'[^']+'", re.IGNORECASE),
-    re.compile(r"\berror:\s+no such command:\s+", re.IGNORECASE),
-    # Swift ArgumentParser (capital "Error: Unknown option / Unexpected argument / Missing expected argument")
-    re.compile(r"^\s*Error:\s+(?:Unknown option|Unexpected argument|Missing expected argument|Missing value for)\b", re.MULTILINE),
-    # xcodebuild / jest / vitest / npm / pnpm / yarn / bun / make / ctest / shell runners
-    re.compile(
-        r"^\s*(?:pytest|python3?(?:\.\d+)?|cargo|go|npm|pnpm|yarn|bun|jest|vitest|xcodebuild|swift|ctest|make|bash|sh|zsh|t3-\S+)\b[^\n]*:\s*"
-        r"(?:error:\s*)?(?:unknown|invalid|illegal|unrecognized|missing|unexpected)\s+(?:option|flag|argument|command|subcommand|choice|operand|value)\b",
-        re.MULTILINE | re.IGNORECASE,
-    ),
-    re.compile(r"\bUnrecognized CLI Options\b"),
-    re.compile(r"\boption requires an argument\b", re.IGNORECASE),
-    re.compile(r"\billegal option\s+--?\S+", re.IGNORECASE),
-    # Runner-scoped usage banner (strictly known CLI test runners)
-    re.compile(
-        r"^(?:usage|Usage):\s+(?:python3?|pytest|cargo|go|npm|pnpm|yarn|bun|xcodebuild|swift|jest|vitest|ctest|make|bash|sh|t3-\S+)\b",
-        re.MULTILINE,
-    ),
-)
+_RUNNER_PROFILES = {
+    "pytest": {
+        "exit_codes": frozenset({2, 4}),
+        "patterns": (
+            re.compile(r"^ERROR:\s+usage:", re.MULTILINE),
+            re.compile(r"^(?:pytest|py\.test):\s+error:\s+(?:unrecognized arguments|argument |no such option)", re.MULTILINE | re.IGNORECASE),
+            re.compile(r"^usage:\s+(?:pytest|py\.test)\b", re.MULTILINE | re.IGNORECASE),
+        ),
+    },
+    "unittest": {
+        "exit_codes": frozenset({2}),
+        "patterns": (
+            re.compile(r"^option\s+--?\S+\s+not recognized\b", re.MULTILINE | re.IGNORECASE),
+            re.compile(r"^usage:\s+(?:python3?(?:\.\d+)?(?:\s+-\S+)*\s+-m\s+unittest|unittest)\b", re.MULTILINE | re.IGNORECASE),
+            re.compile(r"^python3?(?:\.\d+)?(?:\s+-m\s+unittest)?:\s+error:\s+(?:unrecognized arguments|argument )", re.MULTILINE | re.IGNORECASE),
+        ),
+    },
+    "cargo": {
+        "exit_codes": frozenset({2}),
+        "patterns": (
+            re.compile(r"^error:\s+unexpected argument\s+'[^']+'", re.MULTILINE),
+            re.compile(r"^error:\s+no such command:\s+", re.MULTILINE),
+            re.compile(r"^Usage:\s+cargo\b", re.MULTILINE),
+        ),
+    },
+    "go": {
+        "exit_codes": frozenset({2}),
+        "patterns": (
+            re.compile(r"^flag provided but not defined:\s+", re.MULTILINE),
+            re.compile(r"^go(?:\s+\S+)?:\s+(?:unknown flag|unknown subcommand)\b", re.MULTILINE),
+            re.compile(r"^usage:\s+go\b", re.MULTILINE),
+        ),
+    },
+    "swift": {
+        "exit_codes": frozenset({64}),
+        "patterns": (
+            re.compile(r"^Error:\s+(?:Unknown option|Unexpected argument|Missing expected argument|Missing value for)\b", re.MULTILINE),
+            re.compile(r"^Usage:\s+swift(?:\s+\S+)?\b", re.MULTILINE),
+        ),
+    },
+    "xcodebuild": {
+        "exit_codes": frozenset({64}),
+        "patterns": (
+            re.compile(r"^xcodebuild:\s+error:\s+(?:invalid option|unknown option|The flag|Missing)", re.MULTILINE | re.IGNORECASE),
+        ),
+    },
+    "jest": {
+        "exit_codes": frozenset({1}),
+        "patterns": (
+            re.compile(r"\bUnrecognized CLI Options\b"),
+            re.compile(r"^Unknown argument:\s+", re.MULTILINE),
+            re.compile(r"^Usage:\s+jest\b", re.MULTILINE),
+        ),
+    },
+    "vitest": {
+        "exit_codes": frozenset({1}),
+        "patterns": (
+            re.compile(r"^CACError:\s+Unknown option\b", re.MULTILINE),
+            re.compile(r"^Unknown option\s+--?\S+", re.MULTILINE),
+        ),
+    },
+    "ctest": {
+        "exit_codes": frozenset({1}),
+        "patterns": (
+            re.compile(r"^CMake Error:\s+Unknown argument\b", re.MULTILINE),
+            re.compile(r"^ctest:\s+.*(?:unknown|invalid)\s+(?:option|argument)\b", re.MULTILINE | re.IGNORECASE),
+        ),
+    },
+}
+
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def detect_runner(exec_argv=None, command=None):
+    """Identify the top-level CLI runner from exec_argv or command string; wrapper/script runners return 'wrapper' (C11)."""
+    tokens = []
+    if isinstance(exec_argv, (list, tuple)) and exec_argv:
+        tokens = [str(x) for x in exec_argv if str(x)]
+    elif isinstance(command, str) and command.strip():
+        try:
+            tokens = shlex.split(command.strip())
+        except ValueError:
+            tokens = command.strip().split()
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        base = os.path.basename(tok)
+        if base == "env":
+            idx += 1
+            while idx < len(tokens) and (tokens[idx].startswith("-") or _ENV_ASSIGN_RE.match(tokens[idx])):
+                idx += 1
+            continue
+        if _ENV_ASSIGN_RE.match(tok):
+            idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return "wrapper"
+    prog = os.path.basename(tokens[idx]).lower()
+    rest = tokens[idx + 1:]
+    if prog in ("pytest", "py.test"):
+        return "pytest"
+    if prog == "cargo":
+        return "cargo"
+    if prog == "go":
+        return "go"
+    if prog == "swift":
+        return "swift"
+    if prog == "xcodebuild":
+        return "xcodebuild"
+    if prog == "jest":
+        return "jest"
+    if prog == "vitest":
+        return "vitest"
+    if prog == "ctest":
+        return "ctest"
+    if prog == "npx" and rest:
+        sub = os.path.basename(rest[0]).lower()
+        if sub in ("jest", "vitest"):
+            return sub
+        return "wrapper"
+    if re.match(r"^python(?:\d+(?:\.\d+)*)?$", prog):
+        # Only direct `python -m unittest` or `python -m pytest` have runner-owned CLI parsing;
+        # `python -c ...` and `python script.py` execute user/test code and count as wrapper!
+        j = 0
+        while j < len(rest) and rest[j].startswith("-") and rest[j] not in ("-m", "-c"):
+            j += 1
+        if j + 1 < len(rest) and rest[j] == "-m":
+            mod = rest[j + 1].lower()
+            if mod == "pytest":
+                return "pytest"
+            if mod == "unittest":
+                return "unittest"
+        return "wrapper"
+    # bash, sh, zsh, make, just, npm, pnpm, yarn, bun, custom scripts -> wrapper (spawn failure proof ONLY)
+    return "wrapper"
+
+
+def _evaluate_runner_pre_exec(runner, *, exit_code, duration_ms, started, compile_or_runtime, runner_rejected, spawn_failure_kind=None):
+    if spawn_failure_kind == "exec-not-found":
+        return True
+    if spawn_failure_kind in ("exec-permission", "exec-os-error"):
+        return False
+    profile = _RUNNER_PROFILES.get(runner)
+    if profile is None:
+        return False
+    return bool(
+        exit_code in profile["exit_codes"]
+        and isinstance(duration_ms, int)
+        and 0 <= duration_ms < MAX_PRE_EXEC_DURATION_MS
+        and not started
+        and not compile_or_runtime
+        and runner_rejected
+    )
 
 
 def _redact_bounded_text(text):
@@ -111,8 +238,18 @@ def redact_and_bound(text, *, chunk_bytes=MAX_CAPTURE_CHUNK):
     return _redact_bounded_text(head) + "\n...[truncated]...\n" + _redact_bounded_text(tail)
 
 
-def analyze_pre_exec_evidence(stdout_text, stderr_text, *, exit_code, duration_ms, spawn_failure_kind=None):
-    """Positive pre-execution invocation-error proof over dual-stream output (I-26, C11)."""
+def analyze_pre_exec_evidence(
+    stdout_text,
+    stderr_text,
+    *,
+    exit_code,
+    duration_ms,
+    spawn_failure_kind=None,
+    runner=None,
+    exec_argv=None,
+    command=None,
+):
+    """Positive runner-scoped pre-execution invocation-error proof over dual-stream output (I-26, C11)."""
     combined = (stdout_text or "") + ("\n" if stdout_text and stderr_text else "") + (stderr_text or "")
     bounded = redact_and_bound(combined)
     digest = hashlib.sha256(bounded.encode("utf-8")).hexdigest()
@@ -124,26 +261,36 @@ def analyze_pre_exec_evidence(stdout_text, stderr_text, *, exit_code, duration_m
     if exit_code == 0:
         return {"preExecUsageRejected": False, "outputEvidenceDigest": digest, "spawnFailureKind": None}
 
+    eff_runner = runner if isinstance(runner, str) and runner else detect_runner(exec_argv=exec_argv, command=command)
+    profile = _RUNNER_PROFILES.get(eff_runner)
+    if profile is None:
+        return {"preExecUsageRejected": False, "outputEvidenceDigest": digest, "spawnFailureKind": None}
+
     started = any(p.search(combined) for p in _TEST_STARTED_PATTERNS)
     compile_or_runtime = any(p.search(combined) for p in _COMPILE_OR_RUNTIME_ERROR_PATTERNS)
-    rejected = any(p.search(combined) for p in _USAGE_REJECT_PATTERNS)
-    ok = bool(
-        isinstance(duration_ms, int)
-        and 0 <= duration_ms < MAX_PRE_EXEC_DURATION_MS
-        and not started
-        and not compile_or_runtime
-        and rejected
+    rejected = any(p.search(combined) for p in profile["patterns"])
+    ok = _evaluate_runner_pre_exec(
+        eff_runner,
+        exit_code=exit_code,
+        duration_ms=duration_ms,
+        started=started,
+        compile_or_runtime=compile_or_runtime,
+        runner_rejected=rejected,
+        spawn_failure_kind=None,
     )
     return {"preExecUsageRejected": ok, "outputEvidenceDigest": digest, "spawnFailureKind": None}
 
 
 class _StreamCollector:
-    """O(1)-memory bounded head/tail capture and streaming line matcher for run_managed_with_tee (C20)."""
+    """O(1)-memory bounded head/tail capture and runner-scoped streaming line matcher (C11, C20)."""
 
     MAX_LINE_BYTES = 8192
 
-    def __init__(self, chunk_bytes=MAX_CAPTURE_CHUNK):
+    def __init__(self, chunk_bytes=MAX_CAPTURE_CHUNK, *, runner="wrapper"):
         self.chunk_bytes = chunk_bytes
+        self.runner = runner
+        profile = _RUNNER_PROFILES.get(runner)
+        self._runner_patterns = profile["patterns"] if profile is not None else ()
         self.head = bytearray()
         self.tail = bytearray()
         self.total_bytes = 0
@@ -160,7 +307,7 @@ class _StreamCollector:
             self.saw_test_started = True
         if not self.saw_compile_or_runtime and any(p.search(line) for p in _COMPILE_OR_RUNTIME_ERROR_PATTERNS):
             self.saw_compile_or_runtime = True
-        if not self.saw_usage_reject and any(p.search(line) for p in _USAGE_REJECT_PATTERNS):
+        if self._runner_patterns and not self.saw_usage_reject and any(p.search(line) for p in self._runner_patterns):
             self.saw_usage_reject = True
 
     def feed(self, chunk):
@@ -207,8 +354,8 @@ class _StreamCollector:
         return _redact_bounded_text(h) + "\n...[truncated]...\n" + _redact_bounded_text(t)
 
 
-def verify_legacy_evidence_file(evidence_path, *, exit_code, duration_ms):
-    """Verify explicit pre-execution proof file for --reclassify-legacy (I-26)."""
+def verify_legacy_evidence_file(evidence_path, *, exit_code, duration_ms, command=None, runner=None):
+    """Verify explicit runner-scoped pre-execution proof file for --reclassify-legacy (I-26, C11)."""
     p = Path(evidence_path)
     if not p.exists() or p.is_symlink() or not p.is_file():
         raise ValueError("LEGACY_EVIDENCE_INVALID: --evidence-file must be an existing regular non-symlink file")
@@ -216,7 +363,10 @@ def verify_legacy_evidence_file(evidence_path, *, exit_code, duration_ms):
     if not raw_bytes.strip():
         raise ValueError("LEGACY_EVIDENCE_INVALID: --evidence-file is empty")
     text = raw_bytes.decode("utf-8", errors="replace")
-    ev = analyze_pre_exec_evidence(text, "", exit_code=exit_code, duration_ms=duration_ms, spawn_failure_kind=None)
+    ev = analyze_pre_exec_evidence(
+        text, "", exit_code=exit_code, duration_ms=duration_ms,
+        spawn_failure_kind=None, runner=runner, command=command,
+    )
     if not ev["preExecUsageRejected"]:
         raise ValueError(
             "INVOCATION_ERROR_EVIDENCE_REJECTED: legacy evidence file does not prove pre-execution argument rejection"
@@ -225,10 +375,11 @@ def verify_legacy_evidence_file(evidence_path, *, exit_code, duration_ms):
 
 
 def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_session=True):
-    """Run managed command with shell=False, live terminal streaming, and O(1)-memory dual-stream analysis (C20)."""
+    """Run managed command with shell=False, live unbuffered terminal streaming (C27), and runner-scoped O(1)-memory analysis (C11, C20)."""
     started = time.monotonic()
-    out_collector = _StreamCollector()
-    err_collector = _StreamCollector()
+    runner = detect_runner(exec_argv=exec_argv)
+    out_collector = _StreamCollector(runner=runner)
+    err_collector = _StreamCollector(runner=runner)
     spawn_kind = None
     exec_rc = 127
 
@@ -246,19 +397,19 @@ def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_sess
         sys.stderr.write(f"t3-test-gate: failed to execute command: {exc}\n")
         spawn_kind = "exec-not-found"
         duration_ms = max(0, int((time.monotonic() - started) * 1000))
-        ev = analyze_pre_exec_evidence("", str(exc), exit_code=127, duration_ms=duration_ms, spawn_failure_kind=spawn_kind)
+        ev = analyze_pre_exec_evidence("", str(exc), exit_code=127, duration_ms=duration_ms, spawn_failure_kind=spawn_kind, runner=runner)
         return {"exitCode": 127, "durationMs": duration_ms, **ev}
     except PermissionError as exc:
         sys.stderr.write(f"t3-test-gate: failed to execute command: {exc}\n")
         spawn_kind = "exec-permission"
         duration_ms = max(0, int((time.monotonic() - started) * 1000))
-        ev = analyze_pre_exec_evidence("", str(exc), exit_code=126, duration_ms=duration_ms, spawn_failure_kind=spawn_kind)
+        ev = analyze_pre_exec_evidence("", str(exc), exit_code=126, duration_ms=duration_ms, spawn_failure_kind=spawn_kind, runner=runner)
         return {"exitCode": 126, "durationMs": duration_ms, **ev}
     except OSError as exc:
         sys.stderr.write(f"t3-test-gate: failed to execute command: {exc}\n")
         spawn_kind = "exec-os-error"
         duration_ms = max(0, int((time.monotonic() - started) * 1000))
-        ev = analyze_pre_exec_evidence("", str(exc), exit_code=127, duration_ms=duration_ms, spawn_failure_kind=spawn_kind)
+        ev = analyze_pre_exec_evidence("", str(exc), exit_code=127, duration_ms=duration_ms, spawn_failure_kind=spawn_kind, runner=runner)
         return {"exitCode": 127, "durationMs": duration_ms, **ev}
 
     child_pgid = proc.pid
@@ -266,9 +417,14 @@ def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_sess
         on_started(child_pgid)
 
     def _pump(pipe, dest, collector):
+        fd = pipe.fileno()
         try:
             while True:
-                chunk = pipe.read(4096)
+                # Use unbuffered os.read() so flushed progress lines stream immediately without waiting for 4KB/EOF (C27).
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
                 if not chunk:
                     break
                 collector.feed(chunk)
@@ -313,15 +469,14 @@ def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_sess
     if exec_rc == 0:
         pre_exec = False
     else:
-        started_any = out_collector.saw_test_started or err_collector.saw_test_started
-        compile_or_rt = out_collector.saw_compile_or_runtime or err_collector.saw_compile_or_runtime
-        usage_any = out_collector.saw_usage_reject or err_collector.saw_usage_reject
-        pre_exec = bool(
-            isinstance(duration_ms, int)
-            and 0 <= duration_ms < MAX_PRE_EXEC_DURATION_MS
-            and not started_any
-            and not compile_or_rt
-            and usage_any
+        pre_exec = _evaluate_runner_pre_exec(
+            runner,
+            exit_code=exec_rc,
+            duration_ms=duration_ms,
+            started=(out_collector.saw_test_started or err_collector.saw_test_started),
+            compile_or_runtime=(out_collector.saw_compile_or_runtime or err_collector.saw_compile_or_runtime),
+            runner_rejected=(out_collector.saw_usage_reject or err_collector.saw_usage_reject),
+            spawn_failure_kind=None,
         )
     return {
         "exitCode": exec_rc,

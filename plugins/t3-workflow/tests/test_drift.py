@@ -138,11 +138,25 @@ class DriftAndWatchdogTest(unittest.TestCase):
         with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g:
             g["tasks"]["t1"] = {"taskId": "t1", "transportMode": "local-v2", "status": "running"}
 
+        # C22 (Step-Back): structurally incomplete cont-* (missing event) and pub-* (missing https:// prUrl)
+        # MUST fail shape validation into errors[] across board, drift, reconcile, and stop_debt without crashing!
+        (rdir / f"cont-{self.gid}-missing-event.json").write_text(
+            json.dumps({"version": 1, "kind": "continuation", "groupId": self.gid, "taskId": "t1"}),
+            encoding="utf-8",
+        )
+        (rdir / f"pub-{self.gid}-missing-prurl.json").write_text(
+            json.dumps({"version": 1, "kind": "pr.published", "groupId": self.gid, "taskId": "t1", "head": "a" * 40}),
+            encoding="utf-8",
+        )
+
         b = groups.board(self.repo, group_id=self.gid)
-        self.assertGreaterEqual(len(b["group"]["receipts"]["errors"]), 6)
-        self.assertGreaterEqual(len(b["group"]["drift"]["receiptErrors"]), 6)
+        self.assertGreaterEqual(len(b["group"]["receipts"]["errors"]), 8)
+        self.assertGreaterEqual(len(b["group"]["drift"]["receiptErrors"]), 8)
+        self.assertEqual(b["group"]["receipts"]["continuations"], [])
+        self.assertEqual(b["group"]["receipts"]["publications"], [])
         cands = reconcile.list_candidates(self.repo, group_id=self.gid)
-        self.assertGreaterEqual(len(cands["errors"]), 6)
+        self.assertGreaterEqual(len(cands["errors"]), 8)
+        self.assertEqual(cands["candidates"], [])
         debts = stop_debt.evaluate_role_debt(
             self.repo, {"role": "worker", "groupId": self.gid, "taskId": "t1", "threadId": "W1"}
         )

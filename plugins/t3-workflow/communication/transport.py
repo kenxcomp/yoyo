@@ -255,6 +255,62 @@ def canonical_wake_tuple(group, *, task_id, receipt_id, receipt_data, is_cleanup
     }
 
 
+def resolve_receipt_wake(repo, group, receipt_id, *, expected_task_id=None):
+    """Resolve authoritative wake identity & wake object from an on-disk receipt sidecar (C16)."""
+    gid = group["groupId"]
+    path, data = continuation.find_receipt_by_id(repo, gid, receipt_id, include_cleanup=True)
+    if path is None or not isinstance(data, dict):
+        return None
+    is_cleanup = path.stem.startswith(f"cleanup-{gid}-")
+    kind_hint = (
+        "cleanup" if is_cleanup else
+        "pr.published" if path.stem.startswith(f"pub-{gid}-") else
+        "continuation" if path.stem.startswith(f"cont-{gid}-") else
+        "result"
+    )
+    data = continuation.validate_receipt_shape(data, kind_hint=kind_hint)
+    tid = data.get("taskId") or expected_task_id
+    require(bool(tid), "receipt missing taskId")
+    if expected_task_id is not None:
+        require(tid == expected_task_id, "receipt taskId mismatch")
+    rid = path.stem if is_cleanup else (data.get("receiptId") or path.stem)
+    if is_cleanup:
+        wake_kind = "cleanup"
+        pdig = continuation.canonical_payload_digest(data)
+        cmd_id = data.get("commandId")
+        req_id = None
+    elif data.get("kind") == "pr.published" or kind_hint == "pr.published":
+        wake_kind = "publication"
+        pdig = data.get("payloadDigest") or continuation.canonical_payload_digest(data)
+        cmd_id = None
+        req_id = data.get("request")
+    elif data.get("kind") == "continuation" or kind_hint == "continuation":
+        wake_kind = "continuation"
+        pdig = data.get("payloadDigest") or continuation.canonical_payload_digest(data.get("event") or data)
+        cmd_id = None
+        req_id = data.get("request")
+    else:
+        wake_kind = "result"
+        pdig = data.get("payloadDigest") or continuation.canonical_payload_digest(data.get("event") or data)
+        cmd_id = None
+        req_id = data.get("request")
+    wake_obj = build_worker_wake(
+        group, task_id=tid, receipt_id=rid, receipt_digest=pdig,
+        wake_kind=wake_kind, request_id=req_id, command_id=cmd_id,
+    )
+    return {
+        "path": str(path),
+        "data": data,
+        "taskId": tid,
+        "receiptId": rid,
+        "wakeKind": wake_kind,
+        "receiptDigest": pdig,
+        "requestId": req_id,
+        "commandId": cmd_id,
+        "wakeObj": wake_obj,
+    }
+
+
 def deliver_worker_wake(repo, *, group_id, task_id, receipt_id, receipt_digest, wake_kind,
                         request_id=None, command_id=None, no_send=False, sender=None):
     """Attempt atomic receipt-bound Worker wake delivery outside protocol locks; always fail safe to hostCall."""
@@ -264,10 +320,19 @@ def deliver_worker_wake(repo, *, group_id, task_id, receipt_id, receipt_digest, 
     if not dispatcher:
         return {"status": "awaiting_dispatcher_bind", "delivered": False, "hostCall": None, "ackCommand": None}
     epoch = group["epoch"]
-    wake_obj = build_worker_wake(
-        group, task_id=task_id, receipt_id=receipt_id, receipt_digest=receipt_digest,
-        wake_kind=wake_kind, request_id=request_id, command_id=command_id,
-    )
+    resolved = resolve_receipt_wake(repo, group, receipt_id, expected_task_id=task_id)
+    if resolved is not None:
+        receipt_id = resolved["receiptId"]
+        wake_kind = resolved["wakeKind"]
+        receipt_digest = resolved["receiptDigest"]
+        request_id = resolved["requestId"]
+        command_id = resolved["commandId"]
+        wake_obj = resolved["wakeObj"]
+    else:
+        wake_obj = build_worker_wake(
+            group, task_id=task_id, receipt_id=receipt_id, receipt_digest=receipt_digest,
+            wake_kind=wake_kind, request_id=request_id, command_id=command_id,
+        )
     if continuation.has_valid_wake_ack(
         repo, group_id, receipt_id, active_epoch=epoch, active_dispatcher=dispatcher,
         receipt_digest=receipt_digest, task_id=task_id, client_request_id=wake_obj["clientRequestId"],

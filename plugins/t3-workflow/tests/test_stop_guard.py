@@ -317,6 +317,34 @@ class StopGuardSuiteTest(unittest.TestCase):
         )
         self.assertEqual(stop_debt.evaluate_role_debt(self.repo, w_bind), [])
 
+        # C25 (Step-Back): Stage 1 reported at HEAD H1 -> worktree advances to stage2-calibrated at SAME HEAD H1
+        # MUST still report worker_milestone_unreported (event+stage+head all checked)!
+        wf_path = Path(_run(["git", "rev-parse", "--git-path", "t3-workflow-state.json"], self.worker, env=self.env).stdout.strip())
+        if not wf_path.is_absolute():
+            wf_path = self.worker / wf_path
+        cur_state = json.loads(wf_path.read_text())
+        cur_state["stage"] = "stage2-calibrated"
+        wf_path.write_text(json.dumps(cur_state))
+        debts_s2_same_head = stop_debt.evaluate_role_debt(self.repo, w_bind)
+        self.assertIn("worker_milestone_unreported", [d["debtCode"] for d in debts_s2_same_head])
+        cur_state["stage"] = "completed"
+        wf_path.write_text(json.dumps(cur_state))
+        debts_done_same_head = stop_debt.evaluate_role_debt(self.repo, w_bind)
+        self.assertIn("worker_milestone_unreported", [d["debtCode"] for d in debts_done_same_head])
+        cur_state["stage"] = "stage1-planning"
+        wf_path.write_text(json.dumps(cur_state))
+
+        # C16 (Step-Back): unacked cleanup receipt emits concrete on-disk file path in remedyCommand (NOT <cleanup.json>)!
+        cln_rid = f"cleanup-{self.gid}-c-cln-stop"
+        cln_path = group_store.receipts_dir(self.repo) / f"{cln_rid}.json"
+        group_store.atomic_write_json(cln_path, {
+            "version": 1, "groupId": self.gid, "commandId": "c-cln-stop", "taskId": "t1", "status": "ok",
+        })
+        cln_debts = [d for d in stop_debt.evaluate_role_debt(self.repo, w_bind) if d["debtCode"] == "worker_wake_unacked"]
+        self.assertEqual(len(cln_debts), 1)
+        self.assertIn(str(cln_path), cln_debts[0]["remedyCommand"])
+        self.assertNotIn("<cleanup.json>", cln_debts[0]["remedyCommand"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -184,8 +184,27 @@ class KenotexCommandContext:
             with urllib.request.urlopen(req, timeout=min(rem, 0.8)) as resp:
                 if getattr(resp, "status", 200) != 200:
                     return None
-                raw = resp.read(256 * 1024)
-                return json.loads(raw.decode("utf-8"))
+                # Enforce absolute shared deadline across chunked/trickling body reads (C26).
+                buf = bytearray()
+                raw_fp = getattr(resp, "fp", None)
+                raw_sock = getattr(getattr(raw_fp, "raw", None), "_sock", None)
+                read_once = getattr(resp, "read1", resp.read)
+                while len(buf) < 256 * 1024:
+                    rem_now = self._remaining()
+                    if rem_now <= 0.01:
+                        return None
+                    if raw_sock is not None:
+                        try:
+                            raw_sock.settimeout(max(0.01, rem_now))
+                        except OSError:
+                            pass
+                    chunk = read_once(4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                if self._remaining() <= 0:
+                    return None
+                return json.loads(buf.decode("utf-8"))
         except (urllib.error.URLError, TimeoutError, OSError, ValueError):
             return None
 

@@ -435,6 +435,53 @@ class TransportSuiteTest(unittest.TestCase):
         ).stdout)
         self.assertTrue(ack_from_wake["acked"])
 
+        # C16 (Step-Back): late stale cleanup ack (v1 digest) MUST NOT overwrite current v2 ack!
+        continuation.write_wake_ack(
+            self.repo, group_id=self.gid, task_id="t1", receipt_id=cln_rid,
+            receipt_digest=dig1, target_thread="D1", epoch=1,
+            client_request_id=canon1["clientRequestId"], via="auto",
+            allow_digest_update=True, allow_same_epoch_repair=True,
+        )
+        self.assertTrue(continuation.has_valid_wake_ack(
+            self.repo, self.gid, cln_rid, active_epoch=1, active_dispatcher="D1",
+            receipt_digest=dig2, task_id="t1", client_request_id=deliv2["clientRequestId"],
+        ))
+
+        # C16 (Step-Back): pre-sidecar vs post-sidecar groups.wake produce DISTINCT clientRequestIds (zero collision)!
+        w_pre_res = groups.wake(self.repo, group_id=self.gid, kind="result", task_id="t-pre", request_id="req-pre")
+        self.assertTrue(w_pre_res["clientRequestId"].startswith("wake-legacy-result-"))
+        w_pre_cln = groups.wake(self.repo, group_id=self.gid, kind="cleanup", command_id="c-pre-none")
+        self.assertTrue(w_pre_cln["clientRequestId"].startswith("wake-legacy-cleanup-"))
+
+        # C16 (Step-Back): `t3-flow.py result --receipt-id` dispatches strictly by DISK receipt kind
+        # (even if caller omits `--pr-published` or passes mismatched `--human-direct`)!
+        pub_rid = f"pub-{self.gid}-demo-replay"
+        pub_rec = {
+            "version": 1, "kind": "pr.published", "groupId": self.gid, "taskId": "t1",
+            "request": "req-pub-replay", "stage": 3, "head": "a" * 40,
+            "prUrl": "https://github.com/example/repo/pull/999",
+            "branch": "feat/t1", "targetBranch": "main",
+            "receiptId": pub_rid,
+            "payloadDigest": continuation.canonical_payload_digest({"prUrl": "https://github.com/example/repo/pull/999", "head": "a" * 40}),
+            "stdoutPayload": {
+                "kind": "pr.published", "groupId": self.gid, "taskId": "t1",
+                "prUrl": "https://github.com/example/repo/pull/999", "head": "a" * 40, "receiptId": pub_rid,
+            },
+        }
+        group_store.atomic_write_json(rdir / f"{pub_rid}.json", pub_rec)
+        resolved_pub = transport.resolve_receipt_wake(
+            self.repo, groups.find_group(self.repo, group_id=self.gid, strict=True), pub_rid, expected_task_id="t1",
+        )
+        self.assertEqual(resolved_pub["wakeKind"], "publication")
+        self.assertTrue(resolved_pub["wakeObj"]["clientRequestId"].startswith("wake-pub-"))
+        # deliver_worker_wake called with WRONG wake_kind="result" still derives "publication" from disk!
+        deliv_pub = transport.deliver_worker_wake(
+            self.repo, group_id=self.gid, task_id="t1", receipt_id=pub_rid,
+            receipt_digest="0" * 64, wake_kind="result", sender=lambda _a: (True, "mock"),
+        )
+        self.assertEqual(deliv_pub["status"], "delivered")
+        self.assertTrue(deliv_pub["clientRequestId"].startswith("wake-pub-"))
+
 
 if __name__ == "__main__":
     unittest.main()
