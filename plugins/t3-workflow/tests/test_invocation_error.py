@@ -329,6 +329,29 @@ class TestInvocationErrorAC8(unittest.TestCase):
         sc_swift.feed(swiftpm_build_out.encode("utf-8"))
         sc_swift.finish()
         self.assertTrue(sc_swift.saw_compile_or_runtime)
+        # C11 (Round 3): Cargo build.rs native C/Clang build failure under `cargo test --quiet` MUST be False,
+        # while genuine Cargo top-level CLI error MUST be True!
+        cargo_build_rs_fail = (
+            "error: failed to run custom build command for `foo v0.1.0`\n\n"
+            "Caused by:\n"
+            "  process didn't exit successfully: `target/debug/build/foo-123/build-script-build` (exit status: 1)\n"
+            "  --- stderr\n"
+            "  clang: error: unknown argument: '-fbad-flag'\n"
+        )
+        self.assertFalse(invocation_error.analyze_pre_exec_evidence(
+            "", cargo_build_rs_fail, exit_code=101, duration_ms=300,
+        )["preExecUsageRejected"])
+        sc_cargo = invocation_error._StreamCollector()
+        sc_cargo.feed(cargo_build_rs_fail.encode("utf-8"))
+        sc_cargo.finish()
+        self.assertTrue(sc_cargo.saw_compile_or_runtime)
+        cargo_cli_reject = (
+            "error: unexpected argument '--bogus-cargo-flag' found\n\n"
+            "Usage: cargo test [OPTIONS] [TESTNAME] [-- [ARGS]...]\n"
+        )
+        self.assertTrue(invocation_error.analyze_pre_exec_evidence(
+            "", cargo_cli_reject, exit_code=2, duration_ms=40,
+        )["preExecUsageRejected"])
         ev_bare_usage = invocation_error.analyze_pre_exec_evidence(
             "Usage: my-app-helper --flag\n", "", exit_code=1, duration_ms=50,
         )

@@ -499,7 +499,9 @@ def board(repo, *, target_ref=None, stream=None, all_streams=False, group_id=Non
 
 
 def wake(repo, *, group_id, task_id=None, request_id=None, kind="result", command_id=None):
-    """Strictly read-only active-Dispatcher wake resolver (I-2, I-12, I-17, C19)."""
+    """Strictly read-only active-Dispatcher wake resolver aligned with canonical transport wake tuples (I-2, I-12, I-17, C16, C19)."""
+    from . import continuation, transport
+
     g = find_group(repo, group_id=group_id, strict=True)
     require_active_group(g, group_id)
     dispatcher = g.get("activeDispatcherThreadId")
@@ -517,14 +519,56 @@ def wake(repo, *, group_id, task_id=None, request_id=None, kind="result", comman
                     "message": encode(item["frozenPayload"]), "carriedRefresh": True,
                     "refreshSeq": item["refreshSeq"], "outboxId": item["outboxId"], "epoch": epoch,
                 }
+        npath = continuation.normal_result_path(repo, group_id, task_id, request_id)
+        rid = npath.stem
+        pdig = ""
+        if npath.is_file() and not npath.is_symlink():
+            try:
+                rdata = continuation.validate_receipt_shape(read_private_json(npath))
+                rid = rdata.get("receiptId") or rid
+                pdig = rdata.get("payloadDigest") or continuation.canonical_payload_digest(rdata.get("event") or rdata)
+            except Exception:
+                pdig = ""
+        if pdig:
+            wobj = transport.build_worker_wake(
+                g, task_id=task_id, receipt_id=rid, receipt_digest=pdig,
+                wake_kind="result", request_id=request_id,
+            )
+            return {
+                "threadId": wobj["threadId"], "mode": "queue", "freshContext": False,
+                "clientRequestId": wobj["clientRequestId"],
+                "message": wobj["serializedMessage"], "carriedRefresh": False, "epoch": epoch,
+                "receiptId": rid, "receiptDigest": pdig, "ackCommand": wobj["ackCommand"],
+            }
         payload = {"kind": "worker.result", "groupId": group_id, "taskId": task_id, "request": request_id}
         return {
             "threadId": dispatcher, "mode": "queue", "freshContext": False,
-            "clientRequestId": f"wake-result-{group_id}-{digest([task_id, request_id])[:16]}-e{epoch}",
+            "clientRequestId": f"wake-result-{group_id}-{digest([task_id, rid])[:16]}-e{epoch}",
             "message": encode(payload), "carriedRefresh": False, "epoch": epoch,
+            "receiptId": rid,
         }
     if kind == "cleanup":
         require(command_id, "cleanup wake requires commandId")
+        cln_rid = f"cleanup-{group_id}-{command_id}"
+        cpath = receipts_dir(repo) / f"{cln_rid}.json"
+        if cpath.is_file() and not cpath.is_symlink():
+            try:
+                cdata = continuation.validate_receipt_shape(read_private_json(cpath))
+                ctid = cdata.get("taskId") or task_id
+                if ctid:
+                    pdig = continuation.canonical_payload_digest(cdata)
+                    wobj = transport.build_worker_wake(
+                        g, task_id=ctid, receipt_id=cln_rid, receipt_digest=pdig,
+                        wake_kind="cleanup", command_id=command_id,
+                    )
+                    return {
+                        "threadId": wobj["threadId"], "mode": "queue", "freshContext": False,
+                        "clientRequestId": wobj["clientRequestId"],
+                        "message": wobj["serializedMessage"], "carriedRefresh": False, "epoch": epoch,
+                        "receiptId": cln_rid, "receiptDigest": pdig, "ackCommand": wobj["ackCommand"],
+                    }
+            except Exception:
+                pass
         payload = {"kind": "cleanup.receipt", "groupId": group_id, "commandId": command_id}
         return {
             "threadId": dispatcher, "mode": "queue", "freshContext": False,

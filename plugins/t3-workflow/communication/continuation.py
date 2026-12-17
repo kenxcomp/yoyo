@@ -211,6 +211,47 @@ def _receipt_belongs_to_record_or_history(data, record):
     return False
 
 
+def classify_receipt_state(data, record):
+    """Single SSOT receipt lifecycle classifier: 'consumed' | 'superseded_stale' | 'actionable' (C24)."""
+    if not isinstance(data, dict) or not isinstance(record, dict):
+        return "actionable"
+    if _already_consumed_for_receipt(data, record):
+        return "consumed"
+    active_req = (record.get("command") or {}).get("request")
+    kind = data.get("kind") or "result"
+    req = data.get("priorRequest") or data.get("request")
+    if kind == "pr.published":
+        if active_req and req and req != active_req:
+            return "superseded_stale"
+        return "actionable"
+    if kind == "result":
+        if active_req and req and req != active_req:
+            return "superseded_stale"
+        if record.get("event") is not None:
+            return "superseded_stale"
+        return "actionable"
+    if kind == "continuation":
+        if active_req and req and req != active_req:
+            return "superseded_stale"
+        if "priorRequest" in data and "priorBoundRun" in data:
+            cur_req = active_req or ""
+            cur_run = record.get("run") or ""
+            cur_rcpt = record.get("receipt") or ""
+            cur_sidecar = record.get("sidecarReceiptId") or ""
+            prior_req = data.get("priorRequest") or ""
+            prior_run = data.get("priorBoundRun") or ""
+            prior_rcpt = data.get("priorReceipt") or ""
+            rcpt_matches = (
+                prior_rcpt == cur_rcpt
+                or (bool(prior_rcpt) and prior_rcpt == cur_sidecar)
+                or (prior_rcpt == "" and not record.get("event"))
+            )
+            if prior_req != cur_req or prior_run != cur_run or not rcpt_matches:
+                return "superseded_stale"
+        return "actionable"
+    return "actionable"
+
+
 def _already_consumed_for_receipt(data, record):
     if not isinstance(data, dict) or not isinstance(record, dict):
         return False
@@ -530,7 +571,6 @@ def assert_no_receipt_conflict(repo, *, group_id, task_id, request_id, logical_k
     """Shared pre-commit conflict arbitration used by BOTH normal delivery.consume and reconcile.py (I-28, C14)."""
     from contextlib import nullcontext
     ctx = nullcontext() if locked else slot_lock(repo, group_id, task_id, request_id)
-    msgs = [m for m in (assistant_messages or []) if isinstance(m, str)]
     with ctx:
         cpath = conflict_marker_path(repo, group_id, task_id, logical_key)
         if cpath.is_file() and not cpath.is_symlink():
@@ -562,8 +602,14 @@ def assert_no_receipt_conflict(repo, *, group_id, task_id, request_id, logical_k
                     if cdata.get("priorReceipt", "") == "":
                         raise ValueError(f"conflicting continuation candidate {cp.stem} for same logicalKey")
                 else:
+                    if assistant_messages is None:
+                        raise ValueError(
+                            f"conflicting continuation candidate {cp.stem} for same logicalKey; "
+                            "provide assistantMessages in runObservation to verify sibling run ownership"
+                        )
+                    msgs = [m for m in assistant_messages if isinstance(m, str)]
                     same_run = (observed_run_id is not None and cdata.get("observedRunId") == observed_run_id)
-                    if not same_run and msgs:
+                    if not same_run:
                         sib_rid = cdata.get("receiptId") or cp.stem
                         sib_dig = cdata.get("payloadDigest") or ""
                         if isinstance(sib_rid, str) and isinstance(sib_dig, str) and sib_dig:

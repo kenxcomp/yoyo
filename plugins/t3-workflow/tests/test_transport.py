@@ -421,6 +421,19 @@ class TransportSuiteTest(unittest.TestCase):
             self.repo, self.gid, cln_rid, active_epoch=1, active_dispatcher="D1",
             receipt_digest=dig2, task_id="t1", client_request_id=deliv2["clientRequestId"],
         ))
+        # C16 (Round 3): `groups.wake(kind="cleanup")` returns the EXACT canonical clientRequestId/receiptDigest
+        # that passes `group ack-wake` and satisfies Stop debt!
+        w_cln = groups.wake(self.repo, group_id=self.gid, kind="cleanup", command_id="c-cln-1")
+        self.assertEqual(w_cln["clientRequestId"], deliv2["clientRequestId"])
+        self.assertEqual(w_cln["receiptDigest"], dig2)
+        self.assertEqual(w_cln["receiptId"], cln_rid)
+        ack_from_wake = json.loads(self._flow(
+            self.repo, "group", "ack-wake", "--group", self.gid, "--task", "t1",
+            "--receipt-id", w_cln["receiptId"], "--receipt-digest", w_cln["receiptDigest"],
+            "--target-thread", w_cln["threadId"], "--epoch", str(w_cln["epoch"]),
+            "--client-request-id", w_cln["clientRequestId"], "--via", "host",
+        ).stdout)
+        self.assertTrue(ack_from_wake["acked"])
 
 
 if __name__ == "__main__":

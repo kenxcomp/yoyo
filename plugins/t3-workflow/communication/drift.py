@@ -125,7 +125,7 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
         if data.get("taskId") != task_id:
             continue
         rid = data.get("receiptId") or stem
-        if not continuation._already_consumed_for_receipt(data, rec):
+        if continuation.classify_receipt_state(data, rec) == "actionable":
             drifts.append({"code": "unconsumed_continuation_receipt", "receiptId": rid})
             unconsumed_wake_targets.append((rid, data, False))
 
@@ -133,7 +133,7 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
         if data.get("taskId") != task_id:
             continue
         rid = data.get("receiptId") or stem
-        if rid not in settled_pubs:
+        if continuation.classify_receipt_state(data, rec) == "actionable":
             drifts.append({"code": "unconsumed_publication_receipt", "receiptId": rid})
             unconsumed_wake_targets.append((rid, data, False))
 
@@ -141,8 +141,7 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
         if data.get("taskId") != task_id:
             continue
         rid = data.get("receiptId") or stem
-        already = (rid in consumed_rids) or continuation._already_consumed_for_receipt(data, rec)
-        if not already and data.get("request") == active_req and rec.get("event") is None:
+        if continuation.classify_receipt_state(data, rec) == "actionable" and data.get("request") == active_req:
             drifts.append({"code": "unconsumed_result_receipt", "receiptId": rid})
             unconsumed_wake_targets.append((rid, data, False))
 

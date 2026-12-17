@@ -37,7 +37,7 @@ _TEST_STARTED_PATTERNS = (
 )
 
 _COMPILE_OR_RUNTIME_ERROR_PATTERNS = (
-    re.compile(r"\b(?:swiftc|swift-frontend|swift-driver|clang|clang\+\+|gcc|g\+\+|ld|ld64|lld|rustc|javac|tsc)\b[^\n]*:\s*error:", re.IGNORECASE),
+    re.compile(r"\b(?:swiftc|swift-frontend|swift-driver|clang|clang\+\+|gcc|g\+\+|cc|ld|ld64|lld|rustc|javac|tsc)\b[^\n]*:\s*error:", re.IGNORECASE),
     re.compile(r"\bBuilding for (?:debugging|release)\.\.\.", re.IGNORECASE),
     re.compile(r"\bPlanning build\b", re.IGNORECASE),
     re.compile(r"^\[\d+/\d+\]\s+(?:Compiling|Linking|Emitting|Merging|Planning|Building|Applying)\b", re.MULTILINE),
@@ -45,21 +45,39 @@ _COMPILE_OR_RUNTIME_ERROR_PATTERNS = (
     re.compile(r"\berror:\s*fatalError\b", re.IGNORECASE),
     re.compile(r"\b(?:Command CompileSwift|Command SwiftCompile|CompileSwiftSources)\b"),
     re.compile(r"\berror\[E\d+\]:"),
+    re.compile(r"\bfailed to run custom build command\b", re.IGNORECASE),
+    re.compile(r"\berror:\s*could not compile\b", re.IGNORECASE),
+    re.compile(r"\bprocess didn't exit successfully\b", re.IGNORECASE),
+    re.compile(r"^\s*---\s+(?:stdout|stderr)\s*$", re.MULTILINE),
+    re.compile(r"\bcargo:rerun-if-", re.IGNORECASE),
     re.compile(r"Traceback \(most recent call last\):"),
     re.compile(r"\b(?:AssertionError|SyntaxError|NameError|TypeError|ValueError|ImportError|ModuleNotFoundError|AttributeError|RuntimeError)\b:"),
     re.compile(r"\berror:\s*compile\b|\bBUILD FAILED\b|\berror TS\d+:", re.IGNORECASE),
 )
 
 _USAGE_REJECT_PATTERNS = (
+    # Python argparse / pytest / unittest
     re.compile(r"\bunrecognized arguments?\b", re.IGNORECASE),
-    re.compile(r"\bunknown (?:option|flag|argument|command|subcommand)\b", re.IGNORECASE),
-    re.compile(r"\bmissing (?:required )?(?:argument|option|operand|value)\b", re.IGNORECASE),
-    re.compile(r"\binvalid (?:option|flag|argument|choice)\b", re.IGNORECASE),
-    re.compile(r"\bflag provided but not defined\b", re.IGNORECASE),
-    re.compile(r"\bunexpected argument\b", re.IGNORECASE),
-    re.compile(r"\boption requires an argument\b", re.IGNORECASE),
-    re.compile(r"\billegal option\b", re.IGNORECASE),
+    re.compile(r"\boption\s+\S+\s+not recognized\b", re.IGNORECASE),
     re.compile(r"\bno such option\b", re.IGNORECASE),
+    # Go test / flag package
+    re.compile(r"\bflag provided but not defined\b", re.IGNORECASE),
+    re.compile(r"^\s*go(?:\s+\S+)?:\s+(?:unknown flag|unknown subcommand)\b", re.MULTILINE | re.IGNORECASE),
+    # Cargo / clap top-level CLI errors
+    re.compile(r"\berror:\s+unexpected argument\s+'[^']+'", re.IGNORECASE),
+    re.compile(r"\berror:\s+no such command:\s+", re.IGNORECASE),
+    # Swift ArgumentParser (capital "Error: Unknown option / Unexpected argument / Missing expected argument")
+    re.compile(r"^\s*Error:\s+(?:Unknown option|Unexpected argument|Missing expected argument|Missing value for)\b", re.MULTILINE),
+    # xcodebuild / jest / vitest / npm / pnpm / yarn / bun / make / ctest / shell runners
+    re.compile(
+        r"^\s*(?:pytest|python3?(?:\.\d+)?|cargo|go|npm|pnpm|yarn|bun|jest|vitest|xcodebuild|swift|ctest|make|bash|sh|zsh|t3-\S+)\b[^\n]*:\s*"
+        r"(?:error:\s*)?(?:unknown|invalid|illegal|unrecognized|missing|unexpected)\s+(?:option|flag|argument|command|subcommand|choice|operand|value)\b",
+        re.MULTILINE | re.IGNORECASE,
+    ),
+    re.compile(r"\bUnrecognized CLI Options\b"),
+    re.compile(r"\boption requires an argument\b", re.IGNORECASE),
+    re.compile(r"\billegal option\s+--?\S+", re.IGNORECASE),
+    # Runner-scoped usage banner (strictly known CLI test runners)
     re.compile(
         r"^(?:usage|Usage):\s+(?:python3?|pytest|cargo|go|npm|pnpm|yarn|bun|xcodebuild|swift|jest|vitest|ctest|make|bash|sh|t3-\S+)\b",
         re.MULTILINE,

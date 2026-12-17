@@ -797,6 +797,17 @@ class ReconcileSuiteTest(unittest.TestCase):
             )
         self.assertIn("conflicting continuation candidate", str(ctx_same.exception))
 
+        # C14 (Round 3): omitting assistantMessages with reportAttestationFound=True MUST fail closed when a conflicting sibling exists!
+        with self.assertRaises(ValueError) as ctx_bool:
+            reconcile.reconcile_receipt(
+                self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+                receipt_id=mx["receiptId"],
+                run_observation={"runId": "R2", "status": "completed", "idle": True, "runOrdinal": 2,
+                                 "currentRecordRunOrdinal": 1, "triggerSource": "user",
+                                 "reportAttestationFound": True},
+            )
+        self.assertIn("assistantMessages", str(ctx_bool.exception))
+
         # Now reconcile mx as an independent run (only mx attestation) -> succeeds!
         res_x = reconcile.reconcile_receipt(
             self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
@@ -806,6 +817,21 @@ class ReconcileSuiteTest(unittest.TestCase):
                              "assistantMessages": [mx["reportAttestation"]]},
         )
         self.assertEqual(res_x["action"], "hold")
+
+        # C24 (Round 3): superseded sibling `my` (frozen predecessor R1 != current R2) MUST NOT be listed as actionable
+        # in list_candidates, drift, or stop_debt!
+        self.assertEqual(continuation.classify_receipt_state(
+            continuation.find_receipt_by_id(self.repo, self.gid, my["receiptId"])[1], _load_rec()
+        ), "superseded_stale")
+        self.assertNotIn(my["receiptId"], [c["receiptId"] for c in reconcile.list_candidates(self.repo, group_id=self.gid)["candidates"]])
+        g_after_x = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        td_after_x = drift.compute_task_drift(self.repo, g_after_x, "task-1", g_after_x["tasks"]["task-1"])
+        self.assertNotIn("unconsumed_continuation_receipt", [d["code"] for d in td_after_x["drifts"]])
+        self.assertNotIn("worker_wake_unacked", [d["code"] for d in td_after_x["drifts"]])
+        w_debts_after_x = stop_debt.evaluate_role_debt(
+            self.repo, {"role": "worker", "groupId": self.gid, "taskId": "task-1", "threadId": "W1", "worktreePath": str(self.worker)}
+        )
+        self.assertEqual(w_debts_after_x, [])
 
         # C24: publish a SECOND human-direct continuation under the SAME active request `req`!
         # Even though `req` is in history[] (from R1 being superseded), this new `cont-*` MUST still be
@@ -868,6 +894,16 @@ class ReconcileSuiteTest(unittest.TestCase):
         )
         self.assertEqual(r_retry["action"], "resumed_convergence")
         self.assertIsNone(_load_rec().get("pendingGroupConvergence"))
+        # C1 (Round 3): retrying AGAIN after marker cleared (concurrent duplicate with already-completed confirm_command_id)
+        # MUST return duplicate cleanly!
+        r_dup = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=mz["receiptId"], confirm_command_id=cid_z,
+            run_observation={"runId": "R3", "status": "completed", "idle": True, "runOrdinal": 3,
+                             "currentRecordRunOrdinal": 2, "triggerSource": "user",
+                             "assistantMessages": ["no attestation"]},
+        )
+        self.assertEqual(r_dup["action"], "duplicate")
 
 
 if __name__ == "__main__":

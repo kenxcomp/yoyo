@@ -91,11 +91,11 @@ def list_candidates(repo, *, group_id):
             rec = flows.get(tid) or {}
             rid = data.get("receiptId") or entry.stem
             if data.get("kind") == "pr.published" or entry.name.startswith(f"pub-{group_id}-"):
-                if any(isinstance(s, dict) and s.get("receiptId") == rid for s in (rec.get("settledPublications") or [])):
+                if continuation.classify_receipt_state(data, rec) != "actionable":
                     continue
                 candidates.append({"kind": "publication", "taskId": tid, "receiptId": rid, "file": entry.name, "receipt": data})
             else:
-                if continuation._already_consumed_for_receipt(data, rec):
+                if continuation.classify_receipt_state(data, rec) != "actionable":
                     continue
                 candidates.append({"kind": data.get("kind") or "result", "taskId": tid, "receiptId": rid, "file": entry.name, "receipt": data})
     return {"groupId": group_id, "epoch": group["epoch"], "candidates": candidates,
@@ -441,10 +441,30 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
     # Lock order: group(EX) -> task(EX) -> rank-4 slot_lock (acquired & released per check).
     with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
-        # Check unfinished pendingGroupConvergence BEFORE authorize_command so retrying with an
-        # already-completed confirm_command_id after a post-group-commit crash cleanly clears the marker (C1).
+        # Under group lock, check BOTH unfinished pendingGroupConvergence AND already-committed exact duplicate
+        # BEFORE authorize_command so crash recovery AND concurrent retries with a completed confirm_command_id succeed cleanly (C1).
         with flow_store.transaction(repo, scope_id, task_id, write=False) as pre_rec:
             pre_conv = pre_rec.get("pendingGroupConvergence") if pre_rec else None
+            pre_dup_resp = None
+            if pre_conv is None and pre_rec:
+                if is_pub:
+                    dk, di = _is_already_settled_pub(pre_rec, receipt["receiptId"], p_dig, observed_run_id)
+                    if dk == "exact":
+                        pre_dup_resp = {"action": "duplicate", "kind": "publication", "settled": di,
+                                        "notificationId": di.get("notificationId"), "outbox": None}
+                    else:
+                        require(dk != "conflict", "publication receipt already settled under different runId or digest")
+                else:
+                    dk, _di = _is_already_consumed_event(
+                        pre_rec, receipt["receiptId"], p_dig, observed_run_id, event=receipt.get("event"),
+                    )
+                    if dk == "exact":
+                        pre_dup_resp = {"action": "duplicate", "kind": "event", "receiptId": receipt["receiptId"],
+                                        "observedRunId": observed_run_id, "outbox": None}
+                    else:
+                        require(dk != "conflict", "event receipt already consumed under different runId or digest")
+        if pre_dup_resp is not None:
+            return pre_dup_resp
         if isinstance(pre_conv, dict):
             same_pending = (
                 pre_conv.get("receiptId") == receipt["receiptId"]
