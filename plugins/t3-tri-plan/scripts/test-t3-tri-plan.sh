@@ -37,6 +37,9 @@ assert_rc() {
   else fail "$desc (rc=$got, want=$want)"; fi
 }
 
+perl "$HERE/test-review-budget.pl"
+assert_rc "sanitized review history and progress signals" "$?" 0
+
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/t3-tri-plan-test.XXXXXX")
 trap 'chmod -R u+rwX "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
 
@@ -746,6 +749,26 @@ bash "$STATE" commit-phase4-revision --task "$TASK" --repo "$REPO" --disposition
 out=$(bash "$STATE" next-review --task "$TASK" --repo "$REPO" 2>&1)
 assert_contains "3 dirty rounds trigger step-back" "$out" "PURPOSE=step-back"
 
+# Isolate an overlapping limit on this disposable fixture without spending
+# another council round. Restore the original state before the normal R4.
+review_state="$TASK/research/plans/planning-state.json"
+cp "$review_state" "$TMP/r3-state.json"
+perl -MJSON::PP -0777 -e '
+  my $s = decode_json(<>);
+  $s->{review}{automatic_round_limit} = 3;
+  print encode_json($s);
+' "$TMP/r3-state.json" > "$review_state"
+printf '%s\n' '{"version":1,"knobs":{"roundCap":3,"maxStepBacks":0}}' > "$REPO/.t3-tri-plan.json"
+out=$(bash "$STATE" next-review --task "$TASK" --repo "$REPO")
+assert_contains "both limits request structural approval first" "$out" "REASON=step-back-limit"
+out=$(bash "$STATE" record-user-decision --task "$TASK" --repo "$REPO" --choice authorize_extra_review --reason "ordinary round" 2>&1); rc=$?
+assert_rc "ordinary approval cannot replace structural approval" "$rc" 3
+bash "$STATE" record-user-decision --task "$TASK" --repo "$REPO" --choice authorize_extra_step_back --reason "one structural review" >/dev/null
+out=$(bash "$STATE" next-review --task "$TASK" --repo "$REPO")
+assert_contains "single structural approval satisfies both limits" "$out" "PURPOSE=step-back"
+rm "$REPO/.t3-tri-plan.json"
+cp "$TMP/r3-state.json" "$review_state"
+
 # Step-back round with EMPTY findings[] but structural step_back[] item:
 # MUST reset dirty_since_step_back=0, increment step_backs_done=1, AND still require Phase 4c assessment!
 cat > "$TMP/tpl-sb-empty.json" <<'EOF'
@@ -786,9 +809,25 @@ out=$(run_review_round "incremental" "incremental" "$TMP/tpl-clean-inc.json" 2>&
 assert_rc "clean round 1 (incremental)" "$rc" 0
 assert_contains "clean_streak=1" "$out" "CLEAN_STREAK=1"
 
+# R5 includes the structural round. Neither a direct dispatch nor the first
+# clean result may bypass the cumulative stop.
+assert_contains "five committed rounds including step-back" "$out" "REVIEW_ROUNDS=5"
+out=$(bash "$STATE" next-review --task "$TASK" --repo "$REPO")
+assert_contains "automatic budget exhausted before confirmation" "$out" "PURPOSE=stop"
+assert_contains "budget stop reason" "$out" "REASON=round-budget"
+out=$(bash "$STATE" prepare-review --task "$TASK" --repo "$REPO" --purpose confirmation-full --mode full --slots-json "$TMP/single-rev.json" --owner "thread-parent-2" 2>&1); rc=$?
+assert_rc "direct prepare cannot bypass the stop" "$rc" 3
+out=$(bash "$STATE" record-user-decision --task "$TASK" --repo "$REPO" --choice authorize_extra_review --reason "confirm first clean after redesign" 2>&1); rc=$?
+assert_rc "one extra round authorized" "$rc" 0
+out=$(bash "$STATE" record-user-decision --task "$TASK" --repo "$REPO" --choice authorize_extra_review --reason "duplicate" 2>&1); rc=$?
+assert_rc "grants cannot be stacked" "$rc" 3
+out=$(bash "$STATE" next-review --task "$TASK" --repo "$REPO")
+assert_contains "grant does not close review" "$out" "PURPOSE=confirmation-full"
+
 # Counterexample: source code changes between Clean Round 1 and Clean Round 2 while design.md is UNCHANGED!
 printf '\n# source changed between clean rounds\n' >> "$REPO/src/app.py"
 out=$(bash "$STATE" next-review --task "$TASK" --repo "$REPO" 2>&1)
+assert_contains "review grant does not survive baseline drift" "$out" "PURPOSE=stop"
 if printf '%s\n' "$out" | grep -Fq "PURPOSE=confirmation-full"; then
   fail "source change between clean rounds MUST invalidate confirmation-full!"
 else
@@ -834,7 +873,11 @@ assert_contains "NEXT_STAGE=blocked-manual-redesign" "$out" "NEXT_STAGE=blocked-
 
 # Clear manual_redesign, re-run 2 clean rounds to re-converge cleanly for Phase 5/6!
 bash "$STATE" clear-manual-redesign --task "$TASK" --reason "human handed back design" >/dev/null
+out=$(bash "$STATE" next-review --task "$TASK" --repo "$REPO")
+assert_contains "old authorization cannot fund a later round" "$out" "PURPOSE=stop"
+bash "$STATE" record-user-decision --task "$TASK" --repo "$REPO" --choice authorize_extra_review --reason "review after manual redesign" >/dev/null
 run_review_round "full" "full" "$TMP/tpl-clean-full.json" >/dev/null
+bash "$STATE" record-user-decision --task "$TASK" --repo "$REPO" --choice authorize_extra_review --reason "confirm revised design" >/dev/null
 run_review_round "confirmation-full" "full" "$TMP/tpl-clean-full.json" >/dev/null
 
 # =============================================================================
@@ -1347,6 +1390,8 @@ bash "$STATE" commit-phase4-revision --task "$TASK_I" --repo "$REPO_I" --disposi
 # Configured project knobs (roundCap=1, maxStepBacks=0) MUST cause 1 dirty round -> stop!
 out=$(bash "$STATE" next-review --task "$TASK_I" --repo "$REPO_I" 2>&1)
 assert_contains "configured knobs (roundCap=1, maxStepBacks=0) take effect -> PURPOSE=stop" "$out" "PURPOSE=stop"
+out=$(bash "$STATE" prepare-review --task "$TASK_I" --repo "$REPO_I" --purpose full --mode full --slots-json "$TMP/single-rev.json" --owner "owner-1" 2>&1); rc=$?
+assert_rc "direct preparation honors configured stop" "$rc" 3
 
 # Remove project knobs override so we can verify takeover-run + design_revisions[] + convergence cleanly
 rm -f "$REPO_I/.t3-tri-plan.json"
@@ -2436,7 +2481,12 @@ cat > "$TMP/disp-k-sb.json" <<'EOF'
 EOF
 bash "$STATE" commit-phase4-revision --task "$TASK_K" --repo "$REPO_K" --step-back-assessment-done --dispositions-json "$TMP/disp-k-sb.json" >/dev/null
 for _c in 1 2; do
-  pr_kc=$(bash "$STATE" prepare-review --task "$TASK_K" --repo "$REPO_K" --purpose full --mode full --slots-json "$TMP/single-rev.json" --owner "owner-k1")
+  kc_purpose=full
+  if [ "$_c" = 2 ]; then
+    bash "$STATE" record-user-decision --task "$TASK_K" --repo "$REPO_K" --choice authorize_extra_review --reason "confirm council fixes" >/dev/null
+    kc_purpose=confirmation-full
+  fi
+  pr_kc=$(bash "$STATE" prepare-review --task "$TASK_K" --repo "$REPO_K" --purpose "$kc_purpose" --mode full --slots-json "$TMP/single-rev.json" --owner "owner-k1")
   PRKC_RUN=$(printf '%s\n' "$pr_kc" | sed -n 's/^RUN_ID=//p')
   PRKC_DSHA=$(printf '%s\n' "$pr_kc" | sed -n 's/^REVIEWED_DESIGN_SHA256=//p')
   cat > "$TMP/rev-kc.json" <<EOF
