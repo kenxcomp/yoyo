@@ -1,11 +1,16 @@
 """Declarative role-local self-dischargeable Stop debt SSOT table (I-25b)."""
 from dataclasses import dataclass
 from pathlib import Path
+import shlex
 import subprocess
 from typing import Callable
 
 from communication import continuation, drift, transport
 from communication.group_store import find_group, read_private_json, receipts_dir
+
+
+def _flow_cmd():
+    return transport.flow_cli_prefix()
 
 
 @dataclass(frozen=True)
@@ -42,7 +47,7 @@ def _scan_task_worker_receipts(repo, group_id, task_id):
             data = read_private_json(p)
         except Exception:
             continue
-        if data.get("taskId") != task_id:
+        if not isinstance(data, dict) or data.get("taskId") != task_id:
             continue
         rid = data.get("receiptId") or p.stem
         if is_ev:
@@ -75,8 +80,9 @@ def _eval_worker_milestone_unreported(repo, group, binding):
                 "ownerRole": "worker",
                 "summary": f"Cleanup receipt missing for task {tid} command {cid}",
                 "remedyCommand": (
-                    f"python3 -B t3-flow.py group cleanup-receipt --group {gid} "
-                    f"--command {cid} --thread {w_tid} --file <cleanup.json> --deliver"
+                    f"{_flow_cmd()} group cleanup-receipt --group {shlex.quote(str(gid))} "
+                    f"--command {shlex.quote(str(cid))} --thread {shlex.quote(str(w_tid))} "
+                    f"--file <cleanup.json> --deliver"
                 ),
             }
         return None
@@ -111,7 +117,10 @@ def _eval_worker_milestone_unreported(repo, group, binding):
         "debtCode": "worker_milestone_unreported",
         "ownerRole": "worker",
         "summary": f"Worktree stage '{stage}' at HEAD {(head or '')[:10]} has no published worker receipt",
-        "remedyCommand": f"python3 -B t3-flow.py result --request {req} --thread {w_tid}{hd_flag} --deliver",
+        "remedyCommand": (
+            f"{_flow_cmd()} result --request {shlex.quote(str(req))} "
+            f"--thread {shlex.quote(str(w_tid))}{hd_flag} --deliver"
+        ),
     }
 
 
@@ -147,7 +156,10 @@ def _eval_worker_pr_published_unreported(repo, group, binding):
         "debtCode": "worker_pr_published_unreported",
         "ownerRole": "worker",
         "summary": f"Published PR {pr_url} at HEAD {(head or '')[:10]} has no worker publication receipt",
-        "remedyCommand": f"python3 -B t3-flow.py result --request {req} --thread {w_tid} --pr-published{hd_flag} --deliver",
+        "remedyCommand": (
+            f"{_flow_cmd()} result --request {shlex.quote(str(req))} "
+            f"--thread {shlex.quote(str(w_tid))} --pr-published{hd_flag} --deliver"
+        ),
     }
 
 
@@ -163,30 +175,63 @@ def _eval_worker_wake_unacked(repo, group, binding):
     req = (rec.get("command") or {}).get("request") or "<request>"
     w_tid = binding.get("threadId") or rec.get("thread") or t_entry.get("workerThreadId") or "<workerThreadId>"
     receipts = _scan_task_worker_receipts(repo, gid, tid)
-    for rid, data in receipts["events"] + receipts["pubs"]:
-        if not continuation.has_valid_wake_ack(repo, gid, rid, active_epoch=epoch, active_dispatcher=dispatcher):
-            pub_flag = " --pr-published" if data.get("kind") == "pr.published" else ""
+    settled_pubs = {
+        s.get("receiptId") for s in (rec.get("settledPublications") or [])
+        if isinstance(s, dict) and s.get("receiptId")
+    }
+    for rid, data in receipts["events"]:
+        if continuation._already_consumed_for_receipt(data, rec):
+            continue
+        pdig = data.get("payloadDigest") or continuation.canonical_payload_digest(data.get("event") or data)
+        if not continuation.has_valid_wake_ack(
+            repo, gid, rid, active_epoch=epoch, active_dispatcher=dispatcher,
+            receipt_digest=pdig, task_id=tid,
+        ):
             hd_flag = " --human-direct" if data.get("kind") == "continuation" or data.get("humanDirect") else ""
             return {
                 "debtCode": "worker_wake_unacked",
                 "ownerRole": "worker",
                 "summary": f"Published receipt {rid} lacks wakeAck for active dispatcher epoch {epoch}",
                 "remedyCommand": (
-                    f"python3 -B t3-flow.py result --request {data.get('request') or req} "
-                    f"--thread {w_tid} --receipt-id {rid}{pub_flag}{hd_flag} --deliver"
+                    f"{_flow_cmd()} result --request {shlex.quote(str(data.get('request') or req))} "
+                    f"--thread {shlex.quote(str(w_tid))} --receipt-id {shlex.quote(str(rid))}{hd_flag} --deliver"
+                ),
+            }
+    for rid, data in receipts["pubs"]:
+        if rid in settled_pubs:
+            continue
+        pdig = data.get("payloadDigest") or continuation.canonical_payload_digest(data)
+        if not continuation.has_valid_wake_ack(
+            repo, gid, rid, active_epoch=epoch, active_dispatcher=dispatcher,
+            receipt_digest=pdig, task_id=tid,
+        ):
+            hd_flag = " --human-direct" if data.get("humanDirect") else ""
+            return {
+                "debtCode": "worker_wake_unacked",
+                "ownerRole": "worker",
+                "summary": f"Published receipt {rid} lacks wakeAck for active dispatcher epoch {epoch}",
+                "remedyCommand": (
+                    f"{_flow_cmd()} result --request {shlex.quote(str(data.get('request') or req))} "
+                    f"--thread {shlex.quote(str(w_tid))} --receipt-id {shlex.quote(str(rid))} "
+                    f"--pr-published{hd_flag} --deliver"
                 ),
             }
     for rid, data in receipts["cleanups"]:
         if not (t_entry.get("cleanupIntent") or {}).get("settled"):
-            if not continuation.has_valid_wake_ack(repo, gid, rid, active_epoch=epoch, active_dispatcher=dispatcher):
+            pdig = continuation.canonical_payload_digest(data)
+            if not continuation.has_valid_wake_ack(
+                repo, gid, rid, active_epoch=epoch, active_dispatcher=dispatcher,
+                receipt_digest=pdig, task_id=tid,
+            ):
                 cid = data.get("commandId") or "<commandId>"
                 return {
                     "debtCode": "worker_wake_unacked",
                     "ownerRole": "worker",
                     "summary": f"Cleanup receipt {rid} lacks wakeAck for active dispatcher epoch {epoch}",
                     "remedyCommand": (
-                        f"python3 -B t3-flow.py group cleanup-receipt --group {gid} "
-                        f"--command {cid} --thread {w_tid} --file <cleanup.json> --deliver"
+                        f"{_flow_cmd()} group cleanup-receipt --group {shlex.quote(str(gid))} "
+                        f"--command {shlex.quote(str(cid))} --thread {shlex.quote(str(w_tid))} "
+                        f"--file <cleanup.json> --deliver"
                     ),
                 }
     return None
@@ -201,7 +246,7 @@ def _eval_dispatcher_outbox_unacked(repo, group, binding):
         "debtCode": "dispatcher_outbox_unacked",
         "ownerRole": "dispatcher",
         "summary": f"{len(items)} unacked dispatcher outbox item(s) pending delivery",
-        "remedyCommand": f"python3 -B t3-flow.py group pending-deliveries --group {gid} --flush --role dispatcher",
+        "remedyCommand": f"{_flow_cmd()} group pending-deliveries --group {shlex.quote(str(gid))} --flush --role dispatcher",
     }
 
 
@@ -221,8 +266,8 @@ def _eval_dispatcher_convergence_pending(repo, group, binding):
                 "ownerRole": "dispatcher",
                 "summary": f"Task {tid} has unfinished pendingGroupConvergence",
                 "remedyCommand": (
-                    f"python3 -B t3-flow.py group reconcile --group {gid} --task {tid} "
-                    f"--dispatcher {disp} --epoch {epoch} --resume-convergence --deliver"
+                    f"{_flow_cmd()} group reconcile --group {shlex.quote(str(gid))} --task {shlex.quote(str(tid))} "
+                    f"--dispatcher {shlex.quote(str(disp))} --epoch {epoch} --resume-convergence --deliver"
                 ),
             }
     return None
@@ -237,7 +282,7 @@ def _eval_lead_outbox_unacked(repo, group, binding):
         "debtCode": "lead_outbox_unacked",
         "ownerRole": "lead",
         "summary": f"{len(items)} unacked lead outbox item(s) pending delivery",
-        "remedyCommand": f"python3 -B t3-flow.py group pending-deliveries --group {gid} --flush --role lead",
+        "remedyCommand": f"{_flow_cmd()} group pending-deliveries --group {shlex.quote(str(gid))} --flush --role lead",
     }
 
 

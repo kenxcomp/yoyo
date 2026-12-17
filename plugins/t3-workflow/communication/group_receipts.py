@@ -478,12 +478,14 @@ def check_flow_write_fence(group, record, *, op, dispatcher_thread, epoch,
                 if dec.get("taskId"):
                     require(dec["taskId"] == record.get("task"), "plan.approve decision belongs to another task")
                 if dec.get("originReceiptId"):
-                    require(dec["originReceiptId"] == record.get("receipt"),
+                    active_rids = {record.get("receipt"), record.get("sidecarReceiptId")} - {None, ""}
+                    require(dec["originReceiptId"] in active_rids,
                             "plan.approve decision originReceiptId does not match active paused receipt")
                 if dec.get("pauseKind"):
                     require(dec["pauseKind"] == "plan-approval", "decision is not a plan-approval pause")
             if fcmd.get("originReceiptId"):
-                require(fcmd["originReceiptId"] == record.get("receipt"),
+                active_rids = {record.get("receipt"), record.get("sidecarReceiptId")} - {None, ""}
+                require(fcmd["originReceiptId"] in active_rids,
                         "plan.approve originReceiptId does not match active paused receipt")
             exp_pg = fcmd.get("expectedPlanGuard") or (dec.get("expectedPlanGuard") if dec else None)
             legacy_confirmed = bool(record.get("pauseKind") is None and exp_pg and exp_pg == record.get("planGuard"))
@@ -506,7 +508,8 @@ def check_flow_write_fence(group, record, *, op, dispatcher_thread, epoch,
                 if dec.get("taskId"):
                     require(dec["taskId"] == record.get("task"), "resolved decision belongs to another task")
                 if dec.get("originReceiptId") and record.get("receipt"):
-                    require(dec["originReceiptId"] == record.get("receipt"),
+                    active_rids = {record.get("receipt"), record.get("sidecarReceiptId")} - {None, ""}
+                    require(dec["originReceiptId"] in active_rids,
                             "resolved decision originReceiptId does not match active paused receipt")
             _check_res_text(cmd, frozen)
             if out_meta is not None:

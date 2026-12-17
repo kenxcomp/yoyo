@@ -3155,7 +3155,9 @@ def record_failure_cause(
     require(isinstance(summary, str) and summary.strip(), "non-empty --summary is required")
     require(isinstance(prevention_hint, str) and prevention_hint.strip(), "non-empty --prevention is required")
 
-    def _classify_corrected(ctx, raw_cmd, source_hash):
+    def _classify_corrected(ctx, raw_cmd, source_hash, source_tier, tg, head, *, replace_idx=None, candidate_base=None):
+        from policy.invocation_error import TIER_RANK, resolve_unsatisfied_obligations
+
         require(
             isinstance(raw_cmd, str) and raw_cmd.strip(),
             "INVOCATION_ERROR_MISSING_CORRECTED_COMMAND: --corrected-command is required for category=invocation-error",
@@ -3164,7 +3166,45 @@ def record_failure_cause(
         c_hash = suite_identity_hash(spec["cwd"], ctx["info"]["worktreeRoot"], spec["argv"], env_overrides=spec["env_overrides"])
         require(c_hash != source_hash, "INVOCATION_CHAIN_CYCLE: --corrected-command resolves to the same suite as the failed command")
         c_tier, _, _, _ = classify_segment(raw_cmd, spec["argv"], ctx["policy"])
+        eff_source_tier = source_tier if source_tier in TIER_RANK else "task-full"
+        require(
+            TIER_RANK.get(c_tier, 0) >= TIER_RANK.get(eff_source_tier, 2),
+            f"INVOCATION_ERROR_TIER_DOWNGRADE: --corrected-command tier '{c_tier}' cannot be lower than failed command tier '{eff_source_tier}'",
+        )
+        # Dry-run cycle check against current HEAD failureHistory BEFORE mutating persisted state (C10).
+        preview_hist = list(tg.get("failureHistory") or [])
+        preview_rec = dict(candidate_base or {})
+        preview_rec.update(
+            headSha=head,
+            tier=eff_source_tier if eff_source_tier in ("task-full", "repo-wide") else "task-full",
+            actualTier=eff_source_tier,
+            commandHash=source_hash,
+            causeCategory="invocation-error",
+            correctedCommandHash=c_hash,
+            correctedTier=c_tier,
+            gateRevision=int(tg.get("revision", 0)) + 1,
+            diagnosedAt=now_utc(),
+        )
+        if replace_idx is not None:
+            preview_hist[replace_idx] = preview_rec
+        else:
+            preview_hist.append(preview_rec)
+        resolved = resolve_unsatisfied_obligations({"failureHistory": preview_hist, "verifiedFullRuns": []}, head)
+        require(
+            not resolved.get("cycleError"),
+            f"{resolved.get('cycleError')}: --corrected-command introduces an invocation-error chain cycle on current HEAD",
+        )
         return c_hash, c_tier
+
+    def _has_modern_capture(rec):
+        return (
+            isinstance(rec, dict)
+            and (
+                bool(rec.get("runId"))
+                or "preExecUsageRejected" in rec
+                or "outputEvidenceDigest" in rec
+            )
+        )
 
     def _apply(ctx, tg):
         from policy.invocation_error import verify_legacy_evidence_file
@@ -3179,10 +3219,18 @@ def record_failure_cause(
             head = ctx["info"]["head"]
             pending = tg.get("pendingFailureDiagnosis")
             if isinstance(pending, dict):
+                require(
+                    not _has_modern_capture(pending),
+                    "LEGACY_RECLASSIFY_NOT_ELIGIBLE: pending failure already has modern managed capture evidence",
+                )
                 ev_sha = verify_legacy_evidence_file(
                     evidence_file, exit_code=pending["exitCode"], duration_ms=pending["durationMs"]
                 )
-                c_hash, c_tier = _classify_corrected(ctx, corrected_command, pending["commandHash"])
+                src_tier = pending.get("actualTier") or pending.get("tier") or "task-full"
+                c_hash, c_tier = _classify_corrected(
+                    ctx, corrected_command, pending["commandHash"], src_tier, tg, pending["headSha"],
+                    candidate_base=pending,
+                )
                 record_item = {
                     "headSha": pending["headSha"],
                     "tier": pending["tier"],
@@ -3209,13 +3257,18 @@ def record_failure_cause(
                     if f.get("headSha") == head
                     and f.get("causeCategory") not in CODE_DEFECT_CAUSES
                     and f.get("causeCategory") != "invocation-error"
+                    and not _has_modern_capture(f)
                 ]
-                require(bool(candidates), "no eligible non-code-defect failure on current HEAD to reclassify")
+                require(bool(candidates), "no eligible legacy non-code-defect failure on current HEAD to reclassify")
                 idx, old_rec = candidates[-1]
                 ev_sha = verify_legacy_evidence_file(
                     evidence_file, exit_code=old_rec["exitCode"], duration_ms=old_rec["durationMs"]
                 )
-                c_hash, c_tier = _classify_corrected(ctx, corrected_command, old_rec["commandHash"])
+                src_tier = old_rec.get("actualTier") or old_rec.get("tier") or "task-full"
+                c_hash, c_tier = _classify_corrected(
+                    ctx, corrected_command, old_rec["commandHash"], src_tier, tg, old_rec["headSha"],
+                    replace_idx=idx, candidate_base=old_rec,
+                )
                 record_item = dict(old_rec)
                 record_item["causeCategory"] = "invocation-error"
                 record_item["correctedCommandHash"] = c_hash
@@ -3257,7 +3310,11 @@ def record_failure_cause(
                 bool(pending.get("runId")) and pending.get("preExecUsageRejected") is True,
                 "INVOCATION_ERROR_EVIDENCE_REQUIRED: category=invocation-error requires a managed activeRun with positive preExecUsageRejected proof (use --reclassify-legacy --evidence-file for legacy records)",
             )
-            c_hash, c_tier = _classify_corrected(ctx, corrected_command, pending["commandHash"])
+            src_tier = pending.get("actualTier") or pending.get("tier") or "task-full"
+            c_hash, c_tier = _classify_corrected(
+                ctx, corrected_command, pending["commandHash"], src_tier, tg, pending["headSha"],
+                candidate_base=pending,
+            )
             record_item["correctedCommandHash"] = c_hash
             record_item["correctedTier"] = c_tier
         tg["failureHistory"].append(record_item)

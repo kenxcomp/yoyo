@@ -7,6 +7,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MARKER = "t3-reporting-guard.py"
+ANTIGRAVITY_HOOK_KEY = "yoyo-t3-reporting-guard"
 
 
 def _config_path(harness, *, project_root=None, home_dir=None):
@@ -63,30 +64,113 @@ def _is_ours(entry):
     return False
 
 
-def _desired_entries(harness, script_path):
+def _hook_command(harness, event, script_path):
     q = shlex.quote(str(script_path))
-    if harness == "antigravity":
-        return {
-            "PreInvocation": [{"command": f"python3 -B {q} hook --event prompt-bind --harness antigravity"}],
-            "PostToolUse": [{"matcher": "run_command",
-                             "command": f"python3 -B {q} hook --event lead-bind --harness antigravity"}],
-            "Stop": [{"command": f"python3 -B {q} hook --event stop --harness antigravity"}],
-        }
+    return f"[ -f {q} ] || exit 0; exec python3 -B {q} hook --event {event} --harness {harness}"
+
+
+def _desired_antigravity_entry(script_path):
     return {
-        "UserPromptSubmit": [{
-            "hooks": [{"type": "command", "command": f"python3 -B {q} hook --event prompt-bind --harness {harness}"}],
+        "enabled": True,
+        "PreInvocation": [{
+            "hooks": [{"type": "command", "command": _hook_command("antigravity", "prompt-bind", script_path), "timeout": 10}],
         }],
         "PostToolUse": [{
-            "matcher": "Bash",
-            "hooks": [{"type": "command", "command": f"python3 -B {q} hook --event lead-bind --harness {harness}"}],
+            "matcher": "run_command",
+            "hooks": [{"type": "command", "command": _hook_command("antigravity", "lead-bind", script_path), "timeout": 10}],
         }],
         "Stop": [{
-            "hooks": [{"type": "command", "command": f"python3 -B {q} hook --event stop --harness {harness}"}],
+            "hooks": [{"type": "command", "command": _hook_command("antigravity", "stop", script_path), "timeout": 10}],
         }],
     }
 
 
+def _desired_entries(harness, script_path):
+    return {
+        "UserPromptSubmit": [{
+            "hooks": [{"type": "command", "command": _hook_command(harness, "prompt-bind", script_path), "timeout": 10}],
+        }],
+        "PostToolUse": [{
+            "matcher": "Bash",
+            "hooks": [{"type": "command", "command": _hook_command(harness, "lead-bind", script_path), "timeout": 10}],
+        }],
+        "Stop": [{
+            "hooks": [{"type": "command", "command": _hook_command(harness, "stop", script_path), "timeout": 10}],
+        }],
+    }
+
+
+def _apply_antigravity(path, script_path, mode):
+    desired = _desired_antigravity_entry(script_path)
+    if mode == "check":
+        if not path.exists():
+            return {"harness": "antigravity", "path": str(path), "status": "MISSING"}
+        try:
+            data = _load_json(path)
+        except Exception as exc:
+            return {"harness": "antigravity", "path": str(path), "status": "CORRUPT", "error": str(exc)}
+        cur = data.get(ANTIGRAVITY_HOOK_KEY)
+        if cur is None:
+            return {"harness": "antigravity", "path": str(path), "status": "MISSING"}
+        if cur != desired:
+            return {"harness": "antigravity", "path": str(path), "status": "MISMATCH"}
+        return {"harness": "antigravity", "path": str(path), "status": "OK"}
+
+    if mode == "uninstall":
+        if not path.exists():
+            return {"harness": "antigravity", "path": str(path), "status": "SKIPPED"}
+        data = _load_json(path)
+        removed = 0
+        if ANTIGRAVITY_HOOK_KEY in data:
+            data.pop(ANTIGRAVITY_HOOK_KEY, None)
+            removed += 1
+        # Also clean any legacy hooks.* entries written by older versions without touching third-party/test-gate keys.
+        hooks = data.get("hooks")
+        if isinstance(hooks, dict):
+            for ev_name in list(hooks.keys()):
+                if not isinstance(hooks[ev_name], list):
+                    continue
+                kept = [item for item in hooks[ev_name] if not _is_ours(item)]
+                removed += len(hooks[ev_name]) - len(kept)
+                if kept:
+                    hooks[ev_name] = kept
+                else:
+                    del hooks[ev_name]
+            if not hooks:
+                data.pop("hooks", None)
+        if removed == 0:
+            return {"harness": "antigravity", "path": str(path), "status": "SKIPPED"}
+        _atomic_write_json(path, data)
+        return {"harness": "antigravity", "path": str(path), "status": "REMOVED", "removed": removed}
+
+    # install (idempotent atomic merge preserving yoyo-t3-test-gate and all third-party top-level entries)
+    data = _load_json(path) if path.exists() else {}
+    changed = data.get(ANTIGRAVITY_HOOK_KEY) != desired
+    data[ANTIGRAVITY_HOOK_KEY] = desired
+    # Migrate away any legacy reporting-guard entries under data["hooks"] if present.
+    hooks = data.get("hooks")
+    if isinstance(hooks, dict):
+        for ev_name in list(hooks.keys()):
+            if not isinstance(hooks[ev_name], list):
+                continue
+            kept = [item for item in hooks[ev_name] if not _is_ours(item)]
+            if len(kept) != len(hooks[ev_name]):
+                changed = True
+                if kept:
+                    hooks[ev_name] = kept
+                else:
+                    del hooks[ev_name]
+        if not hooks:
+            data.pop("hooks", None)
+    if not changed and path.exists():
+        return {"harness": "antigravity", "path": str(path), "status": "UNCHANGED"}
+    _atomic_write_json(path, data)
+    return {"harness": "antigravity", "path": str(path), "status": "INSTALLED"}
+
+
 def _apply_one(harness, path, script_path, mode):
+    if harness == "antigravity":
+        return _apply_antigravity(path, script_path, mode)
     desired = _desired_entries(harness, script_path)
     if mode == "check":
         if not path.exists():

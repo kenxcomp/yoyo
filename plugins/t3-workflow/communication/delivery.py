@@ -211,11 +211,15 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
                     "new stage needs a new batch")
             hist_entry = dict(request=previous["request"], run=record["run"],
                               receipt=record["receipt"], batch=record["batch"])
+            if record.get("sidecarReceiptId"):
+                hist_entry["sidecarReceiptId"] = record["sidecarReceiptId"]
+            if record.get("receiptPayloadDigest"):
+                hist_entry["payloadDigest"] = record["receiptPayloadDigest"]
             if isinstance(record.get("authorizedBy"), dict) and record["authorizedBy"].get("commandId"):
                 hist_entry["authorizedCommandId"] = record["authorizedBy"]["commandId"]
             record["history"].append(hist_entry)
-            for key in ("event", "run", "receipt"):
-                del record[key]
+            for key in ("event", "run", "receipt", "sidecarReceiptId", "receiptPayloadDigest"):
+                record.pop(key, None)
             if authorized_by is not None:
                 record["authorizedBy"] = dict(authorized_by, legacyConfirmed=bool(legacy_plan_confirmed))
             else:
@@ -347,25 +351,55 @@ def consume(record, event, *, host, thread, run, channel, idle, status, publicat
     require(host == record["host"] and thread == record.get("thread") and run and idle
             and status == "completed", "unbound, busy or non-completed run")
     token = digest([run, channel, event])
-    if any(h["run"] == run and h["receipt"] == token for h in record["history"]):
+    p_dig = None
+    sidecar_rid = None
+    if repo is not None and record.get("groupId"):
+        from .continuation import canonical_payload_digest, normal_result_path
+        p_dig = canonical_payload_digest(event)
+        sidecar_rid = normal_result_path(repo, record["groupId"], record["task"], event["request"]).stem
+    if any(
+        h.get("run") == run and (
+            h.get("receipt") == token
+            or (sidecar_rid and h.get("sidecarReceiptId") == sidecar_rid and h.get("payloadDigest") in (None, p_dig))
+            or (p_dig and h.get("payloadDigest") == p_dig and h.get("request") == event.get("request"))
+        )
+        for h in record["history"]
+    ):
         return {"action": "duplicate"}
     cmd = record["command"]
     require(run == record.get("run") and channel == cmd["channel"] and
             all(event[k] == cmd[k] for k in ("task", "request", "stage")), "stale result")
     if record.get("receipt"):
-        require(token == record["receipt"], "conflicting receipt")
+        same_via_reconcile = (
+            p_dig is not None
+            and record.get("receiptPayloadDigest") == p_dig
+            and (record.get("receipt") == sidecar_rid or record.get("sidecarReceiptId") == sidecar_rid)
+        )
+        require(token == record["receipt"] or same_via_reconcile, "conflicting receipt")
         return {"action": "duplicate"}
     if repo is not None and record.get("groupId"):
-        from .continuation import assert_no_receipt_conflict, canonical_payload_digest, compute_logical_key
+        from .continuation import assert_no_receipt_conflict, compute_logical_key
         lkey = compute_logical_key(
             record.get("groupScopeId", ""), record["task"], cmd["request"],
             record.get("run") or "", "", event["event"], event["head"],
         )
         assert_no_receipt_conflict(
             repo, group_id=record["groupId"], task_id=record["task"], request_id=cmd["request"],
-            logical_key=lkey, payload_digest=canonical_payload_digest(event),
+            logical_key=lkey, payload_digest=p_dig,
             prior_receipt="", observed_run_id=run,
         )
     action = apply_event_transition(record, event, publication=publication)
     record.update(event=event["event"], receivedHead=event["head"], receipt=token)
-    return dict(action=action, stage=cmd["stage"], head=event["head"])
+    if sidecar_rid is not None:
+        record["sidecarReceiptId"] = sidecar_rid
+    if p_dig is not None:
+        record["receiptPayloadDigest"] = p_dig
+    res = dict(action=action, stage=cmd["stage"], head=event["head"])
+    if record.get("version") == 2:
+        res["receiptId"] = sidecar_rid or token
+        res["receiptToken"] = token
+        if record.get("pauseKind"):
+            res["pauseKind"] = record["pauseKind"]
+        if record.get("planGuard"):
+            res["planGuard"] = record["planGuard"]
+    return res

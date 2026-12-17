@@ -6172,7 +6172,23 @@ cmd_verify_final_gate() {
             ts    => $fts_of->($f),
           };
         }
+        my %merged_obs;
         for my $ob (@obs) {
+          my $sk = $ob->{suite} // "";
+          if (!exists $merged_obs{$sk}) {
+            $merged_obs{$sk} = { %$ob };
+          } else {
+            my $cur = $merged_obs{$sk};
+            $cur->{tier} = $max_tier->($cur->{tier}, $ob->{tier});
+            if (defined($ob->{rev}) && (!defined($cur->{rev}) || $ob->{rev} > $cur->{rev})) {
+              $cur->{rev} = $ob->{rev};
+            }
+            if (($ob->{ts} // "") gt ($cur->{ts} // "")) {
+              $cur->{ts} = $ob->{ts};
+            }
+          }
+        }
+        for my $ob (values %merged_obs) {
           my $ok = 0;
           for my $pr (@passes) {
             next unless ($pr->{commandHash} // "") eq $ob->{suite};

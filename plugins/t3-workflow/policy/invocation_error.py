@@ -36,6 +36,13 @@ _TEST_STARTED_PATTERNS = (
     re.compile(r"\bTests:\s+\d+\s+(?:passed|failed|total)\b", re.IGNORECASE),
 )
 
+_COMPILE_OR_RUNTIME_ERROR_PATTERNS = (
+    re.compile(r"\b(?:swiftc|clang|clang\+\+|gcc|g\+\+|ld|rustc|javac|tsc)\b[^\n]*:\s*error:", re.IGNORECASE),
+    re.compile(r"Traceback \(most recent call last\):"),
+    re.compile(r"\b(?:AssertionError|SyntaxError|NameError|TypeError|ValueError|ImportError|ModuleNotFoundError|AttributeError|RuntimeError)\b:"),
+    re.compile(r"\berror:\s*compile\b|\bBUILD FAILED\b|\berror TS\d+:", re.IGNORECASE),
+)
+
 _USAGE_REJECT_PATTERNS = (
     re.compile(r"\bunrecognized arguments?\b", re.IGNORECASE),
     re.compile(r"\bunknown (?:option|flag|argument|command|subcommand)\b", re.IGNORECASE),
@@ -45,8 +52,19 @@ _USAGE_REJECT_PATTERNS = (
     re.compile(r"\bunexpected argument\b", re.IGNORECASE),
     re.compile(r"\boption requires an argument\b", re.IGNORECASE),
     re.compile(r"\billegal option\b", re.IGNORECASE),
-    re.compile(r"\b(?:usage|Usage):\s+\S+"),
+    re.compile(r"\bno such option\b", re.IGNORECASE),
+    re.compile(
+        r"^(?:usage|Usage):\s+(?:python3?|pytest|cargo|go|npm|pnpm|yarn|bun|xcodebuild|swift|jest|vitest|ctest|make|bash|sh|t3-\S+)\b",
+        re.MULTILINE,
+    ),
 )
+
+
+def _redact_bounded_text(text):
+    raw = text or ""
+    for pat in _SECRET_PATTERNS:
+        raw = pat.sub(lambda m: (m.group(1) + "[REDACTED]") if m.lastindex else "[REDACTED]", raw)
+    return raw
 
 
 def max_tier_enum(*tiers):
@@ -60,19 +78,16 @@ def max_tier_enum(*tiers):
 
 
 def redact_and_bound(text, *, chunk_bytes=MAX_CAPTURE_CHUNK):
-    raw = text or ""
-    for pat in _SECRET_PATTERNS:
-        raw = pat.sub(lambda m: (m.group(1) + "[REDACTED]") if m.lastindex else "[REDACTED]", raw)
-    data = raw.encode("utf-8", errors="replace")
+    data = (text or "").encode("utf-8", errors="replace")
     if len(data) <= chunk_bytes * 2:
-        return data.decode("utf-8", errors="replace")
+        return _redact_bounded_text(data.decode("utf-8", errors="replace"))
     head = data[:chunk_bytes].decode("utf-8", errors="ignore")
     tail = data[-chunk_bytes:].decode("utf-8", errors="ignore")
-    return head + "\n...[truncated]...\n" + tail
+    return _redact_bounded_text(head) + "\n...[truncated]...\n" + _redact_bounded_text(tail)
 
 
 def analyze_pre_exec_evidence(stdout_text, stderr_text, *, exit_code, duration_ms, spawn_failure_kind=None):
-    """Positive pre-execution invocation-error proof over full dual-stream output (I-26)."""
+    """Positive pre-execution invocation-error proof over dual-stream output (I-26, C11)."""
     combined = (stdout_text or "") + ("\n" if stdout_text and stderr_text else "") + (stderr_text or "")
     bounded = redact_and_bound(combined)
     digest = hashlib.sha256(bounded.encode("utf-8")).hexdigest()
@@ -81,17 +96,90 @@ def analyze_pre_exec_evidence(stdout_text, stderr_text, *, exit_code, duration_m
         return {"preExecUsageRejected": True, "outputEvidenceDigest": digest, "spawnFailureKind": spawn_failure_kind}
     if spawn_failure_kind in ("exec-permission", "exec-os-error"):
         return {"preExecUsageRejected": False, "outputEvidenceDigest": digest, "spawnFailureKind": spawn_failure_kind}
+    if exit_code == 0:
+        return {"preExecUsageRejected": False, "outputEvidenceDigest": digest, "spawnFailureKind": None}
 
     started = any(p.search(combined) for p in _TEST_STARTED_PATTERNS)
+    compile_or_runtime = any(p.search(combined) for p in _COMPILE_OR_RUNTIME_ERROR_PATTERNS)
     rejected = any(p.search(combined) for p in _USAGE_REJECT_PATTERNS)
     ok = bool(
-        exit_code != 0
-        and isinstance(duration_ms, int)
+        isinstance(duration_ms, int)
         and 0 <= duration_ms < MAX_PRE_EXEC_DURATION_MS
         and not started
+        and not compile_or_runtime
         and rejected
     )
     return {"preExecUsageRejected": ok, "outputEvidenceDigest": digest, "spawnFailureKind": None}
+
+
+class _StreamCollector:
+    """O(1)-memory bounded head/tail capture and streaming line matcher for run_managed_with_tee (C20)."""
+
+    MAX_LINE_BYTES = 8192
+
+    def __init__(self, chunk_bytes=MAX_CAPTURE_CHUNK):
+        self.chunk_bytes = chunk_bytes
+        self.head = bytearray()
+        self.tail = bytearray()
+        self.total_bytes = 0
+        self._line_buf = bytearray()
+        self.saw_test_started = False
+        self.saw_usage_reject = False
+        self.saw_compile_or_runtime = False
+
+    def _scan_line(self, raw_line):
+        if not raw_line:
+            return
+        line = raw_line.decode("utf-8", errors="replace")
+        if not self.saw_test_started and any(p.search(line) for p in _TEST_STARTED_PATTERNS):
+            self.saw_test_started = True
+        if not self.saw_compile_or_runtime and any(p.search(line) for p in _COMPILE_OR_RUNTIME_ERROR_PATTERNS):
+            self.saw_compile_or_runtime = True
+        if not self.saw_usage_reject and any(p.search(line) for p in _USAGE_REJECT_PATTERNS):
+            self.saw_usage_reject = True
+
+    def feed(self, chunk):
+        if not chunk:
+            return
+        self.total_bytes += len(chunk)
+        rem_head = self.chunk_bytes - len(self.head)
+        if rem_head > 0:
+            self.head.extend(chunk[:rem_head])
+        if len(chunk) >= self.chunk_bytes:
+            self.tail = bytearray(chunk[-self.chunk_bytes:])
+        else:
+            self.tail.extend(chunk)
+            if len(self.tail) > self.chunk_bytes:
+                del self.tail[:-self.chunk_bytes]
+        # Incremental line-level scanning with bounded partial line buffer
+        self._line_buf.extend(chunk)
+        while True:
+            nl = self._line_buf.find(b"\n")
+            if nl == -1:
+                if len(self._line_buf) > self.MAX_LINE_BYTES:
+                    self._scan_line(bytes(self._line_buf[:self.MAX_LINE_BYTES]))
+                    del self._line_buf[:self.MAX_LINE_BYTES]
+                break
+            line_bytes = bytes(self._line_buf[:nl])
+            del self._line_buf[:nl + 1]
+            self._scan_line(line_bytes)
+
+    def finish(self):
+        if self._line_buf:
+            self._scan_line(bytes(self._line_buf))
+            self._line_buf.clear()
+
+    def bounded_text(self):
+        if self.total_bytes <= self.chunk_bytes:
+            return _redact_bounded_text(self.head.decode("utf-8", errors="replace"))
+        if self.total_bytes <= self.chunk_bytes * 2:
+            overlap = self.chunk_bytes * 2 - self.total_bytes
+            non_overlap_tail = bytes(self.tail[overlap:])
+            full = bytes(self.head) + non_overlap_tail
+            return _redact_bounded_text(full.decode("utf-8", errors="replace"))
+        h = self.head.decode("utf-8", errors="ignore")
+        t = self.tail.decode("utf-8", errors="ignore")
+        return _redact_bounded_text(h) + "\n...[truncated]...\n" + _redact_bounded_text(t)
 
 
 def verify_legacy_evidence_file(evidence_path, *, exit_code, duration_ms):
@@ -112,10 +200,10 @@ def verify_legacy_evidence_file(evidence_path, *, exit_code, duration_ms):
 
 
 def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_session=True):
-    """Run managed command with shell=False, live terminal streaming, and full dual-stream analysis."""
+    """Run managed command with shell=False, live terminal streaming, and O(1)-memory dual-stream analysis (C20)."""
     started = time.monotonic()
-    stdout_chunks = []
-    stderr_chunks = []
+    out_collector = _StreamCollector()
+    err_collector = _StreamCollector()
     spawn_kind = None
     exec_rc = 127
 
@@ -152,26 +240,27 @@ def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_sess
     if on_started is not None:
         on_started(child_pgid)
 
-    def _pump(pipe, dest, sink):
+    def _pump(pipe, dest, collector):
         try:
             while True:
                 chunk = pipe.read(4096)
                 if not chunk:
                     break
-                sink.append(chunk)
+                collector.feed(chunk)
                 try:
                     dest.write(chunk)
                     dest.flush()
                 except OSError:
                     pass
         finally:
+            collector.finish()
             try:
                 pipe.close()
             except OSError:
                 pass
 
-    t_out = threading.Thread(target=_pump, args=(proc.stdout, sys.stdout.buffer, stdout_chunks), daemon=True)
-    t_err = threading.Thread(target=_pump, args=(proc.stderr, sys.stderr.buffer, stderr_chunks), daemon=True)
+    t_out = threading.Thread(target=_pump, args=(proc.stdout, sys.stdout.buffer, out_collector), daemon=True)
+    t_err = threading.Thread(target=_pump, args=(proc.stderr, sys.stderr.buffer, err_collector), daemon=True)
     t_out.start()
     t_err.start()
 
@@ -192,10 +281,30 @@ def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_sess
         t_err.join(timeout=2.0)
 
     duration_ms = max(0, int((time.monotonic() - started) * 1000))
-    out_text = b"".join(stdout_chunks).decode("utf-8", errors="replace")
-    err_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
-    ev = analyze_pre_exec_evidence(out_text, err_text, exit_code=exec_rc, duration_ms=duration_ms, spawn_failure_kind=None)
-    return {"exitCode": exec_rc, "durationMs": duration_ms, **ev}
+    out_b = out_collector.bounded_text()
+    err_b = err_collector.bounded_text()
+    combined_bounded = out_b + ("\n" if out_b and err_b else "") + err_b
+    digest = hashlib.sha256(combined_bounded.encode("utf-8")).hexdigest()
+    if exec_rc == 0:
+        pre_exec = False
+    else:
+        started_any = out_collector.saw_test_started or err_collector.saw_test_started
+        compile_or_rt = out_collector.saw_compile_or_runtime or err_collector.saw_compile_or_runtime
+        usage_any = out_collector.saw_usage_reject or err_collector.saw_usage_reject
+        pre_exec = bool(
+            isinstance(duration_ms, int)
+            and 0 <= duration_ms < MAX_PRE_EXEC_DURATION_MS
+            and not started_any
+            and not compile_or_rt
+            and usage_any
+        )
+    return {
+        "exitCode": exec_rc,
+        "durationMs": duration_ms,
+        "preExecUsageRejected": pre_exec,
+        "outputEvidenceDigest": digest,
+        "spawnFailureKind": None,
+    }
 
 
 def _rev_int(rec):

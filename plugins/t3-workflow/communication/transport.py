@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 
@@ -96,12 +97,21 @@ def resolve_auto_deliver(group=None, *, no_send=False):
     return True, "enabled"
 
 
+def flow_cli_prefix():
+    """Resolved absolute invocation prefix for scripts/t3-flow.py so emitted commands work from any CWD (C17)."""
+    script = (Path(__file__).resolve().parents[1] / "scripts" / "t3-flow.py").resolve()
+    return f"python3 -B {shlex.quote(str(script))}"
+
+
 def probe_transport():
-    """Runtime capability probe: ACP t3_thread_send primary; bare t3 CLI without idempotency flags fails safe (D11)."""
+    """Runtime capability probe: ACP t3_thread_send primary; bare t3 CLI without idempotency flags fails safe (D11, C2)."""
     acp_node = os.environ.get("T3_ACP_MCP_NODE", "").strip()
+    if acp_node and Path(acp_node).is_file() and os.access(acp_node, os.X_OK):
+        acp_ep = os.environ.get("T3_ACP_MCP_ENTRYPOINT", "").strip()
+        return {"available": True, "kind": "acp-node", "node": acp_node, "entrypoint": acp_ep}
     acp_bin = os.environ.get("T3_ACP_MCP_CALL", "").strip() or shutil.which("acp-mcp-call")
-    if acp_node and acp_bin and Path(acp_bin).is_file():
-        return {"available": True, "kind": "acp", "bin": str(acp_bin), "node": acp_node}
+    if acp_bin and Path(acp_bin).is_file() and os.access(acp_bin, os.X_OK):
+        return {"available": True, "kind": "acp-call", "bin": str(acp_bin), "node": acp_node}
     cli_bin = os.environ.get("T3_FLOW_T3_CLI", "").strip() or shutil.which("t3")
     if cli_bin and Path(cli_bin).is_file():
         cached = _CLI_PROBE_CACHE.get(cli_bin)
@@ -123,29 +133,46 @@ def probe_transport():
 
 
 def send_via_transport(transport_info, args):
-    """Execute one idempotent t3_thread_send IPC call strictly OUTSIDE protocol locks (I-20, D11)."""
+    """Execute one idempotent t3_thread_send IPC call strictly OUTSIDE protocol locks (I-20, D11, C2, C21)."""
     kind = transport_info.get("kind")
-    if kind == "acp":
-        cmd = [transport_info["bin"], "t3_thread_send", encode(args)]
-        env = {**os.environ, "T3_ACP_MCP_NODE": transport_info["node"]}
-        p = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=15)
-        if p.returncode != 0:
-            return False, (p.stderr or p.stdout or f"acp exit {p.returncode}").strip()[:300]
-        return True, "acp_delivered"
-    if kind == "t3-cli":
-        cmd = [
-            transport_info["bin"], "thread", "send",
-            "--thread-id", str(args["threadId"]),
-            "--mode", str(args.get("mode", "queue")),
-            "--client-request-id", str(args["clientRequestId"]),
-            "--message", str(args["message"]),
-        ]
-        if args.get("freshContext"):
-            cmd.append("--fresh-context")
-        p = subprocess.run(cmd, text=True, capture_output=True, timeout=15)
-        if p.returncode != 0:
-            return False, (p.stderr or p.stdout or f"t3 cli exit {p.returncode}").strip()[:300]
-        return True, "t3_cli_delivered"
+    try:
+        if kind == "acp-node":
+            ep = transport_info.get("entrypoint") or ""
+            cmd = (
+                [transport_info["node"], ep, "acp-mcp-call", "t3_thread_send", encode(args)]
+                if ep
+                else [transport_info["node"], "acp-mcp-call", "t3_thread_send", encode(args)]
+            )
+            env = {**os.environ, "ELECTRON_RUN_AS_NODE": "1"}
+            p = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=15)
+            if p.returncode != 0:
+                return False, (p.stderr or p.stdout or f"acp exit {p.returncode}").strip()[:300]
+            return True, "acp_delivered"
+        if kind in ("acp-call", "acp"):
+            cmd = [transport_info["bin"], "t3_thread_send", encode(args)]
+            env = dict(os.environ)
+            if transport_info.get("node"):
+                env["T3_ACP_MCP_NODE"] = transport_info["node"]
+            p = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=15)
+            if p.returncode != 0:
+                return False, (p.stderr or p.stdout or f"acp exit {p.returncode}").strip()[:300]
+            return True, "acp_delivered"
+        if kind == "t3-cli":
+            cmd = [
+                transport_info["bin"], "thread", "send",
+                "--thread-id", str(args["threadId"]),
+                "--mode", str(args.get("mode", "queue")),
+                "--client-request-id", str(args["clientRequestId"]),
+                "--message", str(args["message"]),
+            ]
+            if args.get("freshContext"):
+                cmd.append("--fresh-context")
+            p = subprocess.run(cmd, text=True, capture_output=True, timeout=15)
+            if p.returncode != 0:
+                return False, (p.stderr or p.stdout or f"t3 cli exit {p.returncode}").strip()[:300]
+            return True, "t3_cli_delivered"
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, f"transport_error:{type(exc).__name__}"
     return False, "unsupported_transport"
 
 
@@ -160,7 +187,7 @@ def build_worker_wake(group, *, task_id, receipt_id, receipt_digest, wake_kind,
         "result": ("worker.result", f"wake-result-{gid}-{digest([task_id, receipt_id])[:16]}-e{epoch}"),
         "continuation": ("worker.continuation", f"wake-cont-{gid}-{digest([task_id, receipt_id])[:16]}-e{epoch}"),
         "publication": ("worker.publication", f"wake-pub-{gid}-{digest([task_id, receipt_id])[:16]}-e{epoch}"),
-        "cleanup": ("cleanup.receipt", f"wake-cleanup-{gid}-{command_id or receipt_id}-e{epoch}"),
+        "cleanup": ("cleanup.receipt", f"wake-cleanup-{gid}-{command_id or receipt_id}-{receipt_digest[:12]}-e{epoch}"),
     }
     require(wake_kind in prefix_map, f"unsupported wake_kind: {wake_kind}")
     msg_kind, crid = prefix_map[wake_kind]
@@ -178,9 +205,11 @@ def build_worker_wake(group, *, task_id, receipt_id, receipt_digest, wake_kind,
         "clientRequestId": crid, "message": msg, "freshContext": False,
     }
     ack_cmd = (
-        f"python3 -B t3-flow.py group ack-wake --group {gid} --task {task_id} "
-        f"--receipt-id {receipt_id} --receipt-digest {receipt_digest} "
-        f"--target-thread {dispatcher} --epoch {epoch} --client-request-id {crid} --via host"
+        f"{flow_cli_prefix()} group ack-wake --group {shlex.quote(str(gid))} "
+        f"--task {shlex.quote(str(task_id))} --receipt-id {shlex.quote(str(receipt_id))} "
+        f"--receipt-digest {shlex.quote(str(receipt_digest))} "
+        f"--target-thread {shlex.quote(str(dispatcher))} --epoch {epoch} "
+        f"--client-request-id {shlex.quote(str(crid))} --via host"
     )
     return {
         "threadId": dispatcher, "epoch": epoch, "clientRequestId": crid,
@@ -203,7 +232,10 @@ def deliver_worker_wake(repo, *, group_id, task_id, receipt_id, receipt_digest, 
         group, task_id=task_id, receipt_id=receipt_id, receipt_digest=receipt_digest,
         wake_kind=wake_kind, request_id=request_id, command_id=command_id,
     )
-    if continuation.has_valid_wake_ack(repo, group_id, receipt_id, active_epoch=epoch, active_dispatcher=dispatcher):
+    if continuation.has_valid_wake_ack(
+        repo, group_id, receipt_id, active_epoch=epoch, active_dispatcher=dispatcher,
+        receipt_digest=receipt_digest, task_id=task_id, client_request_id=wake_obj["clientRequestId"],
+    ):
         return {
             "status": "already_acked", "delivered": True, "epoch": epoch,
             "clientRequestId": wake_obj["clientRequestId"],
@@ -232,6 +264,7 @@ def deliver_worker_wake(repo, *, group_id, task_id, receipt_id, receipt_digest, 
             repo, group_id=group_id, task_id=task_id, receipt_id=receipt_id,
             receipt_digest=receipt_digest, target_thread=dispatcher, epoch=epoch,
             client_request_id=wake_obj["clientRequestId"], via="auto",
+            allow_digest_update=(wake_kind == "cleanup"),
         )
         return {
             "status": "delivered", "delivered": True, "detail": detail, "epoch": epoch,
@@ -257,7 +290,10 @@ def deliver_group_outbox(repo, *, group_id, role=None, outbox_ids=None, no_send=
     for item in items:
         rendered = render_authorized_dispatch(repo, group, item)
         ob_id = item["outboxId"]
-        ack_cmd = f"python3 -B t3-flow.py group pending-deliveries --group {group_id} --ack {ob_id}"
+        ack_cmd = (
+            f"{flow_cli_prefix()} group pending-deliveries "
+            f"--group {shlex.quote(str(group_id))} --ack {shlex.quote(str(ob_id))}"
+        )
         entry = {
             "outboxId": ob_id, "kind": item.get("kind"),
             "ownerRole": derive_outbox_owner_role(group, item),

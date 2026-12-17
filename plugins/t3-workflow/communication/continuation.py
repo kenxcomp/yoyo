@@ -2,8 +2,11 @@
 from contextlib import contextmanager
 import hashlib
 from pathlib import Path
+import re
 
 from .contracts import digest, require, validate
+
+_SAFE_RECEIPT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,180}$")
 from .group_store import (
     atomic_write_json,
     ensure_private_dir,
@@ -88,21 +91,45 @@ def _receipt_id_from_path(path):
     return Path(path).stem
 
 
-def find_receipt_by_id(repo, group_id, receipt_id):
-    """Find any receipt sidecar (result-*/cont-*/pub-*) matching receiptId (stem or embedded receiptId)."""
-    rdir = receipts_dir(repo)
-    if not rdir.is_dir():
+def _is_safe_receipt_id(receipt_id):
+    return (
+        isinstance(receipt_id, str)
+        and bool(_SAFE_RECEIPT_ID_RE.match(receipt_id))
+        and ".." not in receipt_id
+        and "/" not in receipt_id
+        and "\\" not in receipt_id
+    )
+
+
+def find_receipt_by_id(repo, group_id, receipt_id, *, include_cleanup=False):
+    """Find any receipt sidecar (result-*/cont-*/pub-*, optional cleanup-*) matching receiptId for group_id."""
+    if not _is_safe_receipt_id(receipt_id):
         return None, None
+    rdir = receipts_dir(repo)
+    if not rdir.is_dir() or rdir.is_symlink():
+        return None, None
+    prefixes = ("cont-", "pub-", "result-", "cleanup-") if include_cleanup else ("cont-", "pub-", "result-")
     direct = rdir / f"{receipt_id}.json"
-    if direct.is_file() and not direct.is_symlink():
-        return direct, read_private_json(direct)
-    for prefix in ("cont-", "pub-", "result-"):
+    if (
+        any(receipt_id.startswith(f"{pref}{group_id}-") for pref in prefixes)
+        and direct.is_file()
+        and not direct.is_symlink()
+    ):
+        try:
+            data = read_private_json(direct)
+        except Exception:
+            data = None
+        if isinstance(data, dict) and data.get("groupId") == group_id:
+            return direct, data
+    for prefix in prefixes:
         for p in sorted(rdir.glob(f"{prefix}{group_id}-*.json")):
             if p.is_symlink():
                 continue
             try:
                 data = read_private_json(p)
             except Exception:
+                continue
+            if not isinstance(data, dict) or data.get("groupId") != group_id:
                 continue
             if data.get("receiptId") == receipt_id or p.stem == receipt_id:
                 return p, data
@@ -132,14 +159,19 @@ def _receipt_belongs_to_record_or_history(data, record):
 
 
 def _already_consumed_for_receipt(data, record):
+    if not isinstance(data, dict) or not isinstance(record, dict):
+        return False
     rid = data.get("receiptId")
     req = data.get("priorRequest") or data.get("request")
     if data.get("kind") == "pr.published":
-        return any(sp.get("receiptId") == rid for sp in (record.get("settledPublications") or []))
+        return any(isinstance(sp, dict) and sp.get("receiptId") == rid for sp in (record.get("settledPublications") or []))
     if _is_archived_request(record, req) is not None:
         return True
+    for h in (record.get("history") or []):
+        if isinstance(h, dict) and rid and (h.get("receipt") == rid or h.get("sidecarReceiptId") == rid):
+            return True
     if record.get("receipt") and data.get("kind") != "pr.published":
-        if record.get("receipt") == rid:
+        if rid and (record.get("receipt") == rid or record.get("sidecarReceiptId") == rid):
             return True
         aud = record.get("continuationAudit")
         if isinstance(aud, list) and any(isinstance(a, dict) and a.get("receiptId") == rid for a in aud):
@@ -184,8 +216,13 @@ def publish_normal_result(repo, *, group_id, group_scope_id, task_id, request_id
     with slot_lock(repo, group_id, task_id, request_id):
         if receipt_id:
             p, existing = find_receipt_by_id(repo, group_id, receipt_id)
-            require(existing is not None and _receipt_belongs_to_record_or_history(existing, record),
-                    "unknown receiptId for task")
+            require(
+                isinstance(existing, dict)
+                and existing.get("groupId") == group_id
+                and existing.get("taskId") == task_id
+                and _receipt_belongs_to_record_or_history(existing, record),
+                "unknown receiptId for task",
+            )
             return {
                 "path": str(p), "receiptId": existing.get("receiptId") or p.stem,
                 "payloadDigest": existing.get("payloadDigest") or canonical_payload_digest(existing.get("event") or existing),
@@ -277,8 +314,13 @@ def publish_human_direct_event(repo, *, group_id, group_scope_id, task_id, reque
     with slot_lock(repo, group_id, task_id, request_id):
         if receipt_id:
             p, existing = find_receipt_by_id(repo, group_id, receipt_id)
-            require(existing is not None and _receipt_belongs_to_record_or_history(existing, record),
-                    "unknown receiptId for task")
+            require(
+                isinstance(existing, dict)
+                and existing.get("groupId") == group_id
+                and existing.get("taskId") == task_id
+                and _receipt_belongs_to_record_or_history(existing, record),
+                "unknown receiptId for task",
+            )
             pdig = existing.get("payloadDigest") or canonical_payload_digest(existing.get("event") or {})
             return {
                 "path": str(p), "receiptId": existing.get("receiptId") or p.stem,
@@ -350,7 +392,13 @@ def publish_pr_milestone(repo, *, group_id, group_scope_id, task_id, request_id,
     with slot_lock(repo, group_id, task_id, request_id):
         if receipt_id:
             p, existing = find_receipt_by_id(repo, group_id, receipt_id)
-            require(existing is not None and existing.get("kind") == "pr.published", "unknown pr.published receiptId")
+            require(
+                isinstance(existing, dict)
+                and existing.get("groupId") == group_id
+                and existing.get("taskId") == task_id
+                and existing.get("kind") == "pr.published",
+                "unknown pr.published receiptId",
+            )
             return {
                 "path": str(p), "receiptId": existing["receiptId"], "payloadDigest": existing["payloadDigest"],
                 "replayed": True, "alreadyConsumed": _already_consumed_for_receipt(existing, record),
@@ -448,16 +496,24 @@ def assert_no_receipt_conflict(repo, *, group_id, task_id, request_id, logical_k
                 cdata = read_private_json(cp)
             except Exception:
                 continue
+            if not isinstance(cdata, dict):
+                continue
             if cdata.get("logicalKey") == logical_key and cdata.get("payloadDigest") != payload_digest:
-                if observed_run_id is None or cdata.get("observedRunId") in (None, observed_run_id):
+                if receipt_id is None:
+                    # Normal delivery.consume() cross-path check against unconsumed cont-* on initial/AC-2 slot.
+                    if cdata.get("priorReceipt", "") == "":
+                        raise ValueError(f"conflicting continuation candidate {cp.stem} for same logicalKey")
+                elif observed_run_id is not None and cdata.get("observedRunId") == observed_run_id:
+                    # Two distinct candidates emitted for the SAME observed run conflict.
                     raise ValueError(f"conflicting continuation candidate {cp.stem} for same logicalKey")
 
 
 def write_wake_ack(repo, *, group_id, task_id, receipt_id, receipt_digest, target_thread, epoch, client_request_id,
-                   via="auto"):
+                   via="auto", allow_digest_update=False):
     """Persist wakeAck under rank-4 wake_ack lock, rejecting mismatched tuples (I-19/I-33)."""
     require(bool(group_id and task_id and receipt_id and receipt_digest and target_thread and client_request_id),
             "incomplete wake-ack tuple")
+    require(_is_safe_receipt_id(receipt_id), "invalid wake-ack receiptId")
     require(isinstance(epoch, int) and epoch >= 1, "invalid wake-ack epoch")
     rdir = ensure_private_dir(receipts_dir(repo), create=True)
     lpath = rdir / f"wake-ack-{group_id}-{receipt_id}.lock"
@@ -465,12 +521,23 @@ def write_wake_ack(repo, *, group_id, task_id, receipt_id, receipt_digest, targe
     with file_lock(lpath, "wake_ack", write=True):
         if path.is_file() and not path.is_symlink():
             existing = read_private_json(path)
-            if (existing.get("epoch") == epoch and existing.get("targetThreadId") == target_thread
-                    and existing.get("receiptDigest") == receipt_digest
-                    and existing.get("clientRequestId") == client_request_id):
-                return {"acked": True, "idempotent": True, "path": str(path), "wakeAck": existing}
-            require(epoch > int(existing.get("epoch", 0)),
-                    "stale or conflicting wake-ack tuple for receipt")
+            if isinstance(existing, dict):
+                if (existing.get("epoch") == epoch and existing.get("targetThreadId") == target_thread
+                        and existing.get("taskId") == task_id
+                        and existing.get("receiptDigest") == receipt_digest
+                        and existing.get("clientRequestId") == client_request_id):
+                    return {"acked": True, "idempotent": True, "path": str(path), "wakeAck": existing}
+                same_epoch_cleanup_update = (
+                    allow_digest_update
+                    and existing.get("epoch") == epoch
+                    and existing.get("targetThreadId") == target_thread
+                    and existing.get("taskId") == task_id
+                    and existing.get("receiptDigest") != receipt_digest
+                )
+                require(
+                    epoch > int(existing.get("epoch", 0)) or same_epoch_cleanup_update,
+                    "stale or conflicting wake-ack tuple for receipt",
+                )
         rec = {
             "version": 1, "groupId": group_id, "taskId": task_id, "receiptId": receipt_id,
             "receiptDigest": receipt_digest, "targetThreadId": target_thread, "epoch": epoch,
@@ -481,21 +548,33 @@ def write_wake_ack(repo, *, group_id, task_id, receipt_id, receipt_digest, targe
 
 
 def read_wake_ack(repo, group_id, receipt_id):
+    if not _is_safe_receipt_id(receipt_id):
+        return None
     path = wake_ack_path(repo, group_id, receipt_id)
     if not path.is_file() or path.is_symlink():
         return None
     try:
-        return read_private_json(path)
+        data = read_private_json(path)
+        return data if isinstance(data, dict) else None
     except Exception:
         return None
 
 
-def has_valid_wake_ack(repo, group_id, receipt_id, *, active_epoch, active_dispatcher=None):
+def has_valid_wake_ack(repo, group_id, receipt_id, *, active_epoch, active_dispatcher=None,
+                       receipt_digest=None, task_id=None, client_request_id=None):
     ack = read_wake_ack(repo, group_id, receipt_id)
     if not isinstance(ack, dict):
+        return False
+    if ack.get("groupId") != group_id or ack.get("receiptId") != receipt_id:
         return False
     if ack.get("epoch") != active_epoch:
         return False
     if active_dispatcher and ack.get("targetThreadId") != active_dispatcher:
+        return False
+    if receipt_digest is not None and ack.get("receiptDigest") != receipt_digest:
+        return False
+    if task_id is not None and ack.get("taskId") != task_id:
+        return False
+    if client_request_id is not None and ack.get("clientRequestId") != client_request_id:
         return False
     return True

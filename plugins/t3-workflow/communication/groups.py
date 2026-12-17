@@ -423,7 +423,10 @@ def _scan_receipts(repo, group_id, *, active=True):
         for pref, bucket in prefixes:
             if entry.name.startswith(pref):
                 try:
-                    bucket.append(read_private_json(entry))
+                    data = read_private_json(entry)
+                    if not isinstance(data, dict):
+                        raise ValueError("receipt JSON root must be an object")
+                    bucket.append(data)
                 except Exception as exc:
                     empty["errors"].append({"file": entry.name, "error": str(exc)})
                 break

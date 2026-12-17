@@ -86,12 +86,22 @@ class KenotexSignalTest(unittest.TestCase):
             srv.server_close()
 
     def test_healthy_kenotex_emits_completion_hint(self):
-        """AC-6: healthy Kenotex todo completion surfaces read-only hint in drift."""
-        class HealthyHandler(BaseHTTPRequestHandler):
+        """AC-6 & C18: real Kenotex /health status=='ok' + instance file discovery + Bearer auth enforcement."""
+        secret_tok = "tok-test-kenotex-123456"
+        seen_auth = {"health": None, "todo": None}
+
+        class AuthenticKenotexHandler(BaseHTTPRequestHandler):
             def do_GET(self):
+                auth = self.headers.get("Authorization")
                 if self.path == "/health":
-                    body = json.dumps({"ok": True, "service": "kenotex"}).encode()
+                    seen_auth["health"] = auth
+                    body = json.dumps({"status": "ok", "apiVersion": 7, "identity": "production"}).encode()
                 elif self.path == "/v1/todos/todo-1":
+                    seen_auth["todo"] = auth
+                    if auth != f"Bearer {secret_tok}":
+                        self.send_response(401)
+                        self.end_headers()
+                        return
                     body = json.dumps({"ok": True, "data": {"id": "todo-1", "completed": True}}).encode()
                 else:
                     self.send_response(404)
@@ -105,18 +115,49 @@ class KenotexSignalTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        srv = HTTPServer(("127.0.0.1", 0), HealthyHandler)
+        srv = HTTPServer(("127.0.0.1", 0), AuthenticKenotexHandler)
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         try:
+            kdir = self.tmp / "kenotex-app-support"
+            kdir.mkdir()
+            inst_file = kdir / "local-http-instance.json"
+            inst_file.write_text(json.dumps({
+                "apiVersion": 7, "identity": "production", "pid": os.getpid(), "port": srv.server_port,
+            }))
+            (kdir / "local-http-token").write_text(secret_tok + "\n")
+
             b = kenotex_signal.bind_kenotex(self.repo, group_id=self.gid, task_id="t1", todo_id="todo-1")
             self.assertEqual(Path(b["path"]).stat().st_mode & 0o777, 0o600)
-            kctx = kenotex_signal.KenotexCommandContext(base_url=f"http://127.0.0.1:{srv.server_port}", total_budget_sec=2.0)
-            g = groups.find_group(self.repo, group_id=self.gid, strict=True)
-            summary = drift.compute_group_drift(self.repo, g, kenotex_ctx=kctx)
+
+            old_env = {k: os.environ.get(k) for k in ("T3_KENOTEX_TEST_URL", "T3_KENOTEX_API_URL", "T3_KENOTEX_INSTANCE_FILE")}
+            try:
+                os.environ.pop("T3_KENOTEX_TEST_URL", None)
+                os.environ.pop("T3_KENOTEX_API_URL", None)
+                os.environ["T3_KENOTEX_INSTANCE_FILE"] = str(inst_file)
+                kctx = kenotex_signal.KenotexCommandContext(total_budget_sec=2.0)
+                g = groups.find_group(self.repo, group_id=self.gid, strict=True)
+                summary = drift.compute_group_drift(self.repo, g, kenotex_ctx=kctx)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
             codes = [d["code"] for d in summary["taskDrifts"]["t1"]["drifts"]]
             self.assertIn("kenotex_completed_without_report", codes)
             self.assertEqual(kctx.health_calls, 1)
+            # /health MUST be unauthenticated; /v1/todos/* MUST send Bearer token!
+            self.assertIsNone(seen_auth["health"])
+            self.assertEqual(seen_auth["todo"], f"Bearer {secret_tok}")
+
+            # Identity mismatch must refuse without sending Bearer token!
+            kctx_bad = kenotex_signal.KenotexCommandContext(
+                base_url=f"http://127.0.0.1:{srv.server_port}", token=secret_tok,
+                expected_identity="other-instance", total_budget_sec=2.0,
+            )
+            self.assertFalse(kctx_bad.is_available())
         finally:
             srv.shutdown()
             srv.server_close()

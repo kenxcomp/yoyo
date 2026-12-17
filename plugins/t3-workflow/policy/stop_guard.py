@@ -376,7 +376,10 @@ def _extract_session_id(harness, payload):
 
 
 def _extract_stop_reason(payload):
-    for key in ("stop_reason", "stopReason", "finish_reason", "finishReason", "end_reason", "status"):
+    for key in (
+        "terminationReason", "termination_reason",
+        "stop_reason", "stopReason", "finish_reason", "finishReason", "end_reason", "status",
+    ):
         v = payload.get(key)
         if isinstance(v, str) and v.strip():
             return v.strip().upper()
@@ -466,9 +469,10 @@ def handle_lead_bind(repo, *, harness, payload):
 
 def _format_stop_response(harness, *, block, reason=""):
     if not block:
-        return {"continue": False} if harness == "antigravity" else {}
+        return {}
     if harness == "antigravity":
-        return {"continue": True, "systemMessage": reason, "decision": "block", "reason": reason}
+        # Strict protojson Stop response for Antigravity: decision="continue" keeps the agent turning with reason.
+        return {"decision": "continue", "reason": reason}
     return {"decision": "block", "reason": reason}
 
 

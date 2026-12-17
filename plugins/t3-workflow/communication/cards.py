@@ -8,6 +8,12 @@ For every model batch export T3_MODEL_WORKFLOW to its absolute STATE_FILE from t
 Reuse registered build outputs and repo test runner. Only the coordinator advances stages."""
 PLAN = """Set stage1-planning. Trellis: /t3-tri-plan. Activate only when authorized. Otherwise obtain approved written
 design and acceptance plan. Record taskDir or planDocRef. Planning-only: pause before activation
+with decision.required.
+When authorized, activate, commit the plan separately, recheck Trellis freshness (activated/done),
+patch taskDir/planDocRef and planCommitSha. Require clean tree and check-stage-ready --for stage2.
+Return stage.completed. STOP before implementation."""
+PLAN_V2 = """Set stage1-planning. Trellis: /t3-tri-plan. Activate only when authorized. Otherwise obtain approved written
+design and acceptance plan. Record taskDir or planDocRef. Planning-only: pause before activation
 with decision.required (set "decisionKind": "plan-approval" in the incident JSON when requesting plan approval).
 When authorized, activate, commit the plan separately, recheck Trellis freshness (activated/done),
 patch taskDir/planDocRef and planCommitSha. Require clean tree and check-stage-ready --for stage2.
@@ -41,7 +47,8 @@ def message(command, launch=None, resolution=None, *, group_id=None, pr_prefix="
                 parts.append(pr_note)
             parts.append(receipt(command, group_id=group_id, render_version=render_version))
             return "\n".join(parts)
-        procedure = DIRECT if launch["meta"]["workflowTier"] == "small-direct" else PLAN
+        plan_card = PLAN_V2 if render_version >= 2 else PLAN
+        procedure = DIRECT if launch["meta"]["workflowTier"] == "small-direct" else plan_card
         if launch.get("routine") and launch["meta"]["hasTrellis"]:
             procedure += (" For a new Trellis task use commit-phase0 --routine. "
                           "After canonical assembly follow next-review. If risk rises, "

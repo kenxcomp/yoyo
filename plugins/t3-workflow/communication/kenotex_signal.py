@@ -59,22 +59,103 @@ def read_kenotex_binding(repo, group_id, task_id):
     return None
 
 
-def _resolve_base_url():
+def _read_private_text_nofollow(path, *, max_bytes=65536):
+    p = Path(path)
+    if not p.is_file() or p.is_symlink():
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(p, flags)
+        with os.fdopen(fd, "rb") as fh:
+            return fh.read(max_bytes).decode("utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def _pid_is_alive(pid):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _default_kenotex_dir():
+    return (
+        Path.home() / "Library" / "Containers" / "com.kenxcomp.kenotex"
+        / "Data" / "Library" / "Application Support" / "Kenotex"
+    )
+
+
+def _resolve_connection_config():
+    """Resolve Kenotex Local API base URL, expected identity, and optional Bearer token (I-31, C18)."""
+    env_token = (
+        os.environ.get("T3_KENOTEX_API_TOKEN", "").strip()
+        or os.environ.get("KENOTEX_API_TOKEN", "").strip()
+        or None
+    )
+    tok_override = os.environ.get("T3_KENOTEX_TOKEN_FILE", "").strip()
+    if not env_token and tok_override:
+        env_token = _read_private_text_nofollow(tok_override) or None
+
     for key in ("T3_KENOTEX_TEST_URL", "T3_KENOTEX_API_URL"):
         val = os.environ.get(key, "").strip().rstrip("/")
         if val:
-            return val
-    if sys.platform != "darwin":
-        return None
-    port = os.environ.get("KENOTEX_PORT", "47321").strip()
-    return f"http://127.0.0.1:{port}"
+            return {"base_url": val, "token": env_token, "expected_identity": None}
+
+    inst_override = os.environ.get("T3_KENOTEX_INSTANCE_FILE", "").strip()
+    if not inst_override and sys.platform != "darwin":
+        return {"base_url": None, "token": None, "expected_identity": None}
+
+    inst_path = Path(inst_override) if inst_override else (_default_kenotex_dir() / "local-http-instance.json")
+    raw_inst = _read_private_text_nofollow(inst_path)
+    if raw_inst:
+        try:
+            inst = json.loads(raw_inst)
+        except ValueError:
+            inst = None
+        if isinstance(inst, dict):
+            pid = inst.get("pid")
+            port = inst.get("port")
+            if _pid_is_alive(pid) and isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535:
+                token = env_token or _read_private_text_nofollow(inst_path.parent / "local-http-token")
+                return {
+                    "base_url": f"http://127.0.0.1:{port}",
+                    "token": token,
+                    "expected_identity": inst.get("identity") if isinstance(inst.get("identity"), str) else None,
+                }
+        return {"base_url": None, "token": None, "expected_identity": None}
+
+    if os.environ.get("KENOTEX_PORT", "").strip():
+        port = os.environ["KENOTEX_PORT"].strip()
+        token = env_token or _read_private_text_nofollow(_default_kenotex_dir() / "local-http-token")
+        return {"base_url": f"http://127.0.0.1:{port}", "token": token, "expected_identity": None}
+    return {"base_url": None, "token": None, "expected_identity": None}
+
+
+def _resolve_base_url():
+    return _resolve_connection_config()["base_url"]
 
 
 class KenotexCommandContext:
     """Per-command read-only Kenotex client: at most 1 /health probe & shared <=2.0s HTTP budget (I-31)."""
 
-    def __init__(self, *, base_url=None, total_budget_sec=2.0):
-        self.base_url = base_url if base_url is not None else _resolve_base_url()
+    def __init__(self, *, base_url=None, token=None, expected_identity=None, total_budget_sec=2.0):
+        if base_url is not None:
+            self.base_url = base_url.rstrip("/") if isinstance(base_url, str) else base_url
+            self.token = token
+            self.expected_identity = expected_identity
+        else:
+            cfg = _resolve_connection_config()
+            self.base_url = cfg["base_url"]
+            self.token = token if token is not None else cfg["token"]
+            self.expected_identity = expected_identity if expected_identity is not None else cfg["expected_identity"]
         self.total_budget_sec = max(0.05, min(float(total_budget_sec), 2.0))
         self.started_at = time.monotonic()
         self.deadline = self.started_at + self.total_budget_sec
@@ -86,14 +167,18 @@ class KenotexCommandContext:
     def _remaining(self):
         return self.deadline - time.monotonic()
 
-    def _get_json(self, path):
+    def _get_json(self, path, *, authenticated=False):
         if not self.base_url:
             return None
         rem = self._remaining()
         if rem <= 0.03:
             return None
         url = self.base_url + path
-        req = urllib.request.Request(url, method="GET", headers={"Accept": "application/json"})
+        headers = {"Accept": "application/json"}
+        # Never transmit Bearer token until /health confirmed identity (C18).
+        if authenticated and self.healthy and self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = urllib.request.Request(url, method="GET", headers=headers)
         self.http_calls += 1
         try:
             with urllib.request.urlopen(req, timeout=min(rem, 0.8)) as resp:
@@ -111,10 +196,13 @@ class KenotexCommandContext:
             return self.healthy and self._remaining() > 0.03
         self.health_checked = True
         self.health_calls += 1
-        data = self._get_json("/health")
+        data = self._get_json("/health", authenticated=False)
         if isinstance(data, dict):
             svc = str(data.get("service") or data.get("app") or data.get("name") or "").lower()
-            if data.get("ok") is True and (not svc or "kenotex" in svc):
+            status_ok = (data.get("status") == "ok") or (data.get("ok") is True)
+            svc_ok = (not svc) or ("kenotex" in svc)
+            id_ok = (self.expected_identity is None) or (data.get("identity") == self.expected_identity)
+            if status_ok and svc_ok and id_ok:
                 self.healthy = True
                 return True
         self.healthy = False
@@ -129,7 +217,7 @@ class KenotexCommandContext:
             return None
         todo_id = binding["todoId"]
         sub_id = binding.get("subtaskId")
-        todo_resp = self._get_json(f"/v1/todos/{todo_id}")
+        todo_resp = self._get_json(f"/v1/todos/{todo_id}", authenticated=True)
         if not isinstance(todo_resp, dict):
             return None
         todo = todo_resp.get("data") if isinstance(todo_resp.get("data"), dict) else todo_resp
@@ -138,7 +226,7 @@ class KenotexCommandContext:
         if sub_id:
             subs = todo.get("subtasks")
             if not isinstance(subs, list):
-                s_resp = self._get_json(f"/v1/todos/{todo_id}/subtasks")
+                s_resp = self._get_json(f"/v1/todos/{todo_id}/subtasks", authenticated=True)
                 if isinstance(s_resp, dict):
                     subs = s_resp.get("data") if isinstance(s_resp.get("data"), list) else s_resp.get("subtasks")
             if isinstance(subs, list):

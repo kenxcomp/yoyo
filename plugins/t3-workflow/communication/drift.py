@@ -77,6 +77,8 @@ def _scan_group_sidecars_failsoft(repo, group_id):
             if entry.name.startswith(pref):
                 try:
                     data = read_private_json(entry)
+                    if not isinstance(data, dict):
+                        raise ValueError("receipt JSON root must be an object")
                     out[key].append((entry.name, entry.stem, data))
                 except Exception as exc:
                     out["errors"].append({"file": entry.name, "error": str(exc)})
@@ -110,41 +112,50 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
     if isinstance(pcc, dict) and pcc.get("state") in ("waiting", "wait_timeout_no_next", "host_wait_unsupported", "terminal_error"):
         drifts.append({"code": "pending_continuation_check", "state": pcc.get("state"), "runId": pcc.get("runId")})
 
-    consumed_rids = {rec.get("receipt")} if rec.get("receipt") else set()
-    consumed_rids.update(h.get("receipt") for h in (rec.get("history") or []) if isinstance(h, dict) and h.get("receipt"))
+    consumed_rids = {rec.get("receipt"), rec.get("sidecarReceiptId")} - {None, ""}
+    for h in (rec.get("history") or []):
+        if isinstance(h, dict):
+            if h.get("receipt"):
+                consumed_rids.add(h["receipt"])
+            if h.get("sidecarReceiptId"):
+                consumed_rids.add(h["sidecarReceiptId"])
     settled_pubs = {s.get("receiptId") for s in (rec.get("settledPublications") or []) if isinstance(s, dict) and s.get("receiptId")}
     active_req = (rec.get("command") or {}).get("request")
 
-    published_rids = []
+    unconsumed_wake_targets = []
     for _fn, stem, data in sidecars["continuations"]:
         if data.get("taskId") != task_id:
             continue
         rid = data.get("receiptId") or stem
-        published_rids.append(rid)
-        if rid not in consumed_rids:
+        if rid not in consumed_rids and not continuation._already_consumed_for_receipt(data, rec):
             drifts.append({"code": "unconsumed_continuation_receipt", "receiptId": rid})
+            pdig = data.get("payloadDigest") or continuation.canonical_payload_digest(data.get("event") or data)
+            unconsumed_wake_targets.append((rid, pdig))
 
     for _fn, stem, data in sidecars["publications"]:
         if data.get("taskId") != task_id:
             continue
         rid = data.get("receiptId") or stem
-        published_rids.append(rid)
         if rid not in settled_pubs:
             drifts.append({"code": "unconsumed_publication_receipt", "receiptId": rid})
+            pdig = data.get("payloadDigest") or continuation.canonical_payload_digest(data)
+            unconsumed_wake_targets.append((rid, pdig))
 
     for _fn, stem, data in sidecars["results"]:
         if data.get("taskId") != task_id:
             continue
         rid = data.get("receiptId") or stem
-        published_rids.append(rid)
-        if data.get("request") == active_req and rec.get("event") is None:
+        already = (rid in consumed_rids) or continuation._already_consumed_for_receipt(data, rec)
+        if not already and data.get("request") == active_req and rec.get("event") is None:
             drifts.append({"code": "unconsumed_result_receipt", "receiptId": rid})
+            pdig = data.get("payloadDigest") or continuation.canonical_payload_digest(data.get("event") or data)
+            unconsumed_wake_targets.append((rid, pdig))
 
     for _fn, stem, data in sidecars["cleanups"]:
         if data.get("taskId") != task_id:
             continue
         if not (entry.get("cleanupIntent") or {}).get("settled"):
-            published_rids.append(stem)
+            unconsumed_wake_targets.append((stem, continuation.canonical_payload_digest(data)))
 
     for _fn, _stem, data in sidecars["conflicts"]:
         if data.get("taskId") == task_id:
@@ -155,8 +166,11 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
             drifts.append({"code": "late_receipt_conflict", "receiptId": data.get("receiptId")})
 
     if dispatcher and epoch:
-        for rid in published_rids:
-            if not continuation.has_valid_wake_ack(repo, gid, rid, active_epoch=epoch, active_dispatcher=dispatcher):
+        for rid, pdig in unconsumed_wake_targets:
+            if not continuation.has_valid_wake_ack(
+                repo, gid, rid, active_epoch=epoch, active_dispatcher=dispatcher,
+                receipt_digest=pdig, task_id=task_id,
+            ):
                 drifts.append({"code": "worker_wake_unacked", "receiptId": rid})
 
     hdir = hook_state_dir(repo)
@@ -166,7 +180,7 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
                 continue
             try:
                 ddata = read_private_json(dp)
-                if ddata.get("taskId") == task_id:
+                if isinstance(ddata, dict) and ddata.get("taskId") == task_id:
                     drifts.append({"code": "stop_breaker_tripped", "file": dp.name, "debts": ddata.get("debts")})
             except Exception:
                 continue

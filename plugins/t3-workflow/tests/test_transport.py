@@ -289,6 +289,102 @@ class TransportSuiteTest(unittest.TestCase):
         self.assertTrue(ack_out["acked"])
         self.assertFalse(ack_out["idempotent"])
 
+    def test_c2_c7_c16_c17_c21_transport_regressions(self):
+        """C2 (acp-node runtime), C7 (submit stdin --no-send), C16 (wakeAck digest/task), C17 (abs ackCommand), C21 (Timeout/OSError fallback)."""
+        # C2: real macOS/Linux T3_ACP_MCP_NODE + T3_ACP_MCP_ENTRYPOINT with ELECTRON_RUN_AS_NODE=1 and NO T3_ACP_MCP_CALL!
+        node_log = self.tmp / "acp_node.jsonl"
+        fake_node = self.tmp / "fake-node"
+        fake_node.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            f"with open({str(node_log)!r}, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'argv': sys.argv[1:], 'electron': os.environ.get('ELECTRON_RUN_AS_NODE')}) + '\\n')\n"
+            "print('{\"ok\": true}')\n"
+        )
+        fake_node.chmod(0o755)
+        env_node = {**self.env, "T3_ACP_MCP_NODE": str(fake_node), "T3_ACP_MCP_ENTRYPOINT": "/fake/cli.mjs"}
+        env_node.pop("T3_ACP_MCP_CALL", None)
+        res_node = json.loads(self._flow(
+            self.repo, "group", "pending-deliveries", "--group", self.gid, "--flush", "--role", "lead",
+            env=env_node,
+        ).stdout)
+        self.assertEqual(res_node["delivery"]["deliveredCount"], 1)
+        node_calls = [json.loads(l) for l in node_log.read_text().splitlines() if l.strip()]
+        self.assertEqual(len(node_calls), 1)
+        self.assertEqual(node_calls[0]["electron"], "1")
+        self.assertEqual(node_calls[0]["argv"][:3], ["/fake/cli.mjs", "acp-mcp-call", "t3_thread_send"])
+
+        # C7 & C17: `group submit --file - --no-send` reads stdin ONCE and emits absolute t3-flow.py ackCommand!
+        cmd_stdin = {
+            "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+            "commandId": "c-stdin-1", "op": "dispatcher.refresh", "freshContext": True,
+            "authSource": "user-confirmed", "evidenceRef": "u:stdin",
+        }
+        p_stdin = subprocess.run(
+            [sys.executable, "-B", str(FLOW), "group", "submit", "--file", "-", "--lead", "L1", "--no-send"],
+            cwd=self.repo, env=self.env, input=json.dumps(cmd_stdin), text=True, capture_output=True,
+        )
+        self.assertEqual(p_stdin.returncode, 0, p_stdin.stderr)
+        sub_out = json.loads(p_stdin.stdout)
+        self.assertEqual(sub_out["delivery"]["fallbackCount"], 1)
+        self.assertIn(str(FLOW.resolve()), sub_out["delivery"]["fallback"][0]["ackCommand"])
+
+        # C21: OSError/TimeoutExpired in send_via_transport degrades cleanly to fallback_host_call instead of raising!
+        ok_os, reason_os = transport.send_via_transport(
+            {"available": True, "kind": "acp-node", "node": str(self.tmp / "missing-node"), "entrypoint": ""},
+            {"threadId": "D1", "mode": "queue", "clientRequestId": "c1", "message": "hi"},
+        )
+        self.assertFalse(ok_os)
+        self.assertIn("transport_error:", reason_os)
+
+        # C16: has_valid_wake_ack verifies receiptDigest, taskId, and clientRequestId, and cleanup digest update works!
+        rdir = group_store.ensure_private_dir(group_store.receipts_dir(self.repo), create=True)
+        cln_rid = f"cleanup-{self.gid}-c-cln-1"
+        cln_path = rdir / f"{cln_rid}.json"
+        cln_v1 = {"version": 1, "groupId": self.gid, "commandId": "c-cln-1", "taskId": "t1", "status": "ok"}
+        group_store.atomic_write_json(cln_path, cln_v1)
+        dig1 = continuation.canonical_payload_digest(cln_v1)
+        # Wrong digest rejected by CLI `group ack-wake`
+        bad_ack = self._flow(
+            self.repo, "group", "ack-wake", "--group", self.gid, "--task", "t1",
+            "--receipt-id", cln_rid, "--receipt-digest", "0" * 64,
+            "--target-thread", "D1", "--epoch", "1", "--client-request-id", "crid-1", "--via", "host",
+            ok=False,
+        )
+        self.assertNotEqual(bad_ack.returncode, 0)
+        # Valid digest accepted; mismatched receipt_digest/task_id returns False on has_valid_wake_ack
+        self._flow(
+            self.repo, "group", "ack-wake", "--group", self.gid, "--task", "t1",
+            "--receipt-id", cln_rid, "--receipt-digest", dig1,
+            "--target-thread", "D1", "--epoch", "1", "--client-request-id", "crid-1", "--via", "host",
+        )
+        self.assertTrue(continuation.has_valid_wake_ack(
+            self.repo, self.gid, cln_rid, active_epoch=1, active_dispatcher="D1",
+            receipt_digest=dig1, task_id="t1", client_request_id="crid-1",
+        ))
+        self.assertFalse(continuation.has_valid_wake_ack(
+            self.repo, self.gid, cln_rid, active_epoch=1, active_dispatcher="D1",
+            receipt_digest="f" * 64, task_id="t1",
+        ))
+        self.assertFalse(continuation.has_valid_wake_ack(
+            self.repo, self.gid, cln_rid, active_epoch=1, active_dispatcher="D1",
+            receipt_digest=dig1, task_id="other-task",
+        ))
+        # Updated cleanup receipt in SAME epoch gets fresh clientRequestId and updates wakeAck cleanly!
+        cln_v2 = {"version": 1, "groupId": self.gid, "commandId": "c-cln-1", "taskId": "t1", "status": "ok", "cleaned": True}
+        group_store.atomic_write_json(cln_path, cln_v2)
+        dig2 = continuation.canonical_payload_digest(cln_v2)
+        deliv2 = transport.deliver_worker_wake(
+            self.repo, group_id=self.gid, task_id="t1", receipt_id=cln_rid,
+            receipt_digest=dig2, wake_kind="cleanup", command_id="c-cln-1",
+            sender=lambda _args: (True, "mock"),
+        )
+        self.assertEqual(deliv2["status"], "delivered")
+        self.assertIn(dig2[:12], deliv2["clientRequestId"])
+        self.assertTrue(continuation.has_valid_wake_ack(
+            self.repo, self.gid, cln_rid, active_epoch=1, active_dispatcher="D1", receipt_digest=dig2, task_id="t1",
+        ))
+
 
 if __name__ == "__main__":
     unittest.main()

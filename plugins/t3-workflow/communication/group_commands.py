@@ -111,6 +111,25 @@ def submit(repo, command, *, payload=None, lead_thread=None):
                     "confirmDecisionId missing, expired or already resolved")
             if dec.get("taskId") and command.get("taskId"):
                 require(dec["taskId"] == command["taskId"], "confirmDecisionId does not belong to taskId")
+            require(dec.get("originKind") == "dispatcher-gate",
+                    "confirmDecisionId must reference a dispatcher-gate confirmation decision")
+            require(dec.get("originReceiptId") == command.get("receiptId"),
+                    "confirmDecisionId originReceiptId does not match command receiptId")
+            require(dec.get("originRunId") == command.get("observedRunId"),
+                    "confirmDecisionId originRunId does not match command observedRunId")
+            if dec.get("expectedHeadSha") and command.get("expectedHeadSha"):
+                require(dec["expectedHeadSha"] == command["expectedHeadSha"],
+                        "confirmDecisionId expectedHeadSha does not match command expectedHeadSha")
+            sup_did = command.get("supersededWorkerDecisionId")
+            if sup_did:
+                sup_dec = (group.get("decisions") or {}).get(sup_did)
+                require(
+                    isinstance(sup_dec, dict)
+                    and sup_dec.get("status") == "open"
+                    and sup_dec.get("taskId") == command.get("taskId")
+                    and sup_dec.get("originKind", "worker-pause") == "worker-pause",
+                    "supersededWorkerDecisionId must reference an open worker-pause decision for the same taskId",
+                )
         elif op == "task.launch":
             mode = command["transportMode"]
             require(mode in VALID_TRANSPORT_MODES, "invalid transportMode")
@@ -409,6 +428,11 @@ def complete(repo, *, group_id, command_id, dispatcher_thread, epoch,
         cmd = (group.get("commands") or {}).get(command_id)
         require(cmd is not None, "unknown commandId")
         if cmd.get("status") not in TERMINAL_COMMAND_STATUSES:
+            if cmd["op"] == "reconcile.confirm" and status == "completed":
+                require(
+                    False,
+                    "reconcile.confirm must be completed via group reconcile --confirm-command, not direct group complete",
+                )
             if status in ("completed", "dispatched"):
                 authorize_command(
                     repo, group, group_id, command_id, allowed_ops=(cmd["op"],),

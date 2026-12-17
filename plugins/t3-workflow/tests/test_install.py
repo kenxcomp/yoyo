@@ -150,6 +150,34 @@ class Installation(unittest.TestCase):
         self.install(self.new, "t3-workflow", "--with-hooks")
         self.install(self.new, "t3-workflow", "--check", "--with-hooks")
 
+        # C3 & C4: Antigravity uses named top-level object coexisting with yoyo-t3-test-gate,
+        # and every installed reporting hook command has timeout:10 + fail-open [ -f ... ] || exit 0 guard!
+        ag_data = json.loads(configs["antigravity"].read_text())
+        self.assertIn("yoyo-t3-test-gate", ag_data)
+        self.assertIn("yoyo-t3-reporting-guard", ag_data)
+        ag_rep = ag_data["yoyo-t3-reporting-guard"]
+        self.assertTrue(ag_rep["enabled"])
+        for ev_k in ("PreInvocation", "PostToolUse", "Stop"):
+            h_item = ag_rep[ev_k][0]["hooks"][0]
+            self.assertEqual(h_item["timeout"], 10)
+            self.assertIn("|| exit 0;", h_item["command"])
+        # Verify installed command actually fails open (exit 0) if the script path is deleted!
+        claude_data = json.loads(configs["claude"].read_text())
+        stop_cmd = [
+            h["command"]
+            for grp in claude_data["hooks"]["Stop"]
+            for h in grp.get("hooks", [])
+            if "t3-reporting-guard.py" in h.get("command", "")
+        ][0]
+        guard_script = self.new / "t3-workflow/scripts/t3-reporting-guard.py"
+        guard_bak = self.home / "guard.bak"
+        guard_script.rename(guard_bak)
+        try:
+            res_missing = subprocess.run(["sh", "-c", stop_cmd], input="{}", text=True, capture_output=True, timeout=5)
+            self.assertEqual(res_missing.returncode, 0, res_missing.stderr)
+        finally:
+            guard_bak.rename(guard_script)
+
         # Uninstall ONLY reporting hooks (--hooks-only --reporting-hooks): skills & test-gate & 3rd-party MUST stay!
         self.install(self.new, "t3-workflow", "--uninstall", "--hooks-only", "--reporting-hooks")
         self.install(self.new, "t3-workflow", "--check", "--test-gate-hooks")
@@ -159,3 +187,5 @@ class Installation(unittest.TestCase):
             self.assertIn("echo third-party", txt)
             self.assertIn("t3-test-gate.py", txt)
             self.assertNotIn("t3-reporting-guard.py", txt)
+            if h == "antigravity":
+                self.assertNotIn("yoyo-t3-reporting-guard", json.loads(txt))

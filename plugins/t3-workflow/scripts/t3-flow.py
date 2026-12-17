@@ -177,11 +177,82 @@ def worker(root, args, head, current):
                                       pr_prefix=pr_prefix)
             measure(r, "script", "in", card, role="host")
             return card
-        if group_id and args.pr_published:
+        if group_id and args.op == "result":
+            is_archived = (args.request != cmd["request"]) and any(
+                h.get("request") == args.request for h in (r.get("history") or [])
+            )
+        else:
+            is_archived = False
+        if group_id and is_archived and not args.receipt_id:
+            # Strict read-only replay for archived requests — NEVER fall through and write under cmd["request"] (C15).
+            if args.pr_published:
+                if args.human_direct:
+                    require(isinstance(args.op_key, str) and args.op_key.strip(),
+                            "archived --pr-published --human-direct replay requires --op-key or --receipt-id")
+                    pp = continuation.pub_receipt_path(root, group_id, task, continuation.op_key_hash(args.request, args.op_key.strip()))
+                    require(pp.is_file() and not pp.is_symlink(), "archived publication receipt not found")
+                    existing = continuation.read_private_json(pp)
+                    require(isinstance(existing, dict) and existing.get("taskId") == task and existing.get("groupId") == group_id,
+                            "invalid archived publication receipt")
+                else:
+                    rdir = continuation.receipts_dir(root)
+                    matches = []
+                    if rdir.is_dir():
+                        for pp in sorted(rdir.glob(f"pub-{group_id}-{continuation._task_dig(task)}-*.json")):
+                            if pp.is_symlink():
+                                continue
+                            try:
+                                d = continuation.read_private_json(pp)
+                            except Exception:
+                                continue
+                            if isinstance(d, dict) and d.get("request") == args.request and not d.get("humanDirect"):
+                                matches.append((pp, d))
+                    require(len(matches) == 1, "archived publication receipt not found; pass --receipt-id")
+                    pp, existing = matches[0]
+                pub_res = {
+                    "path": str(pp), "receiptId": existing.get("receiptId") or pp.stem,
+                    "payloadDigest": existing["payloadDigest"], "replayed": True,
+                    "alreadyConsumed": continuation._already_consumed_for_receipt(existing, r),
+                    "record": existing, "stdout": existing["stdoutPayload"],
+                }
+                pending_delivery = (pub_res, "publication")
+                out_val = pub_res["stdout"]
+            elif args.human_direct:
+                require(isinstance(args.op_key, str) and args.op_key.strip(),
+                        "archived --human-direct replay requires --op-key or --receipt-id")
+                cp = continuation.cont_receipt_path(root, group_id, task, args.request, args.op_key.strip())
+                require(cp.is_file() and not cp.is_symlink(), "archived continuation receipt not found")
+                existing = continuation.read_private_json(cp)
+                require(isinstance(existing, dict) and existing.get("taskId") == task and existing.get("groupId") == group_id,
+                        "invalid archived continuation receipt")
+                pdig = existing.get("payloadDigest") or continuation.canonical_payload_digest(existing.get("event") or {})
+                res = {
+                    "path": str(cp), "receiptId": existing.get("receiptId") or cp.stem,
+                    "payloadDigest": pdig, "replayed": True, "alreadyConsumed": True,
+                    "record": existing, "event": existing["event"],
+                }
+                pending_delivery = (res, "continuation")
+                out_val = res["event"]
+            else:
+                np = continuation.normal_result_path(root, group_id, task, args.request)
+                require(np.is_file() and not np.is_symlink(), "archived result sidecar not found")
+                existing = continuation.read_private_json(np)
+                require(isinstance(existing, dict) and existing.get("taskId") == task and existing.get("groupId") == group_id,
+                        "invalid archived result sidecar")
+                pdig = existing.get("payloadDigest") or continuation.canonical_payload_digest(existing.get("event") or {})
+                res = {
+                    "path": str(np), "receiptId": existing.get("receiptId") or np.stem,
+                    "payloadDigest": pdig, "replayed": True, "alreadyConsumed": True,
+                    "record": existing, "event": existing["event"],
+                }
+                pending_delivery = (res, "result")
+                out_val = res["event"]
+        elif group_id and args.pr_published:
             cr = current.get("crState") or {}
-            require(meta.get("publishAuthorized") is True, "task is not publishAuthorized")
-            require(cr.get("publishStatus") == "published", "crState.publishStatus is not published")
-            pr_url = cr.get("prUrl") or ""
+            if not args.receipt_id:
+                require(meta.get("publishAuthorized") is True, "task is not publishAuthorized")
+                require(cr.get("publishStatus") == "published", "crState.publishStatus is not published")
+            pr_url = cr.get("prUrl") or "https://replay.local/pr"
             pub_res = continuation.publish_pr_milestone(
                 root, group_id=group_id, group_scope_id=scope_coord, task_id=task,
                 request_id=args.request, worker_thread=args.thread, stage=cmd["stage"],
@@ -191,7 +262,7 @@ def worker(root, args, head, current):
             )
             pending_delivery = (pub_res, "publication")
             out_val = pub_res["stdout"]
-        elif group_id and (args.receipt_id or (any(h.get("request") == args.request for h in (r.get("history") or [])) and not args.human_direct)):
+        elif group_id and args.receipt_id:
             pub_fn = continuation.publish_human_direct_event if args.human_direct else continuation.publish_normal_result
             kw = {"op_key": args.op_key} if args.human_direct else {}
             res = pub_fn(root, group_id=group_id, group_scope_id=scope_coord, task_id=task,
@@ -291,6 +362,7 @@ def coordinator(root, args, r, event, *, group=None, launch_obj=None, resolution
         require(r, "no request")
         out = {k: r[k] for k in ("version", "groupId", "groupScopeId", "targetRef", "stream", "prPrefix",
                                  "command", "host", "batch", "attempt", "thread", "run", "worker", "event",
+                                 "receipt", "sidecarReceiptId", "pauseKind", "planGuard",
                                  "receivedHead", "strategy", "assessmentStatus", "standard", "review",
                                  "routine", "freshContext") if k in r}
         if r.get("version") == 2 and "standard" in r:

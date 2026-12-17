@@ -270,8 +270,9 @@ def dispatch_group(root, args):
             page=args.page, page_size=args.page_size,
         )
     if op == "submit":
+        cmd_obj = _read_json(args.file)
         res = group_commands.submit(
-            root, _read_json(args.file),
+            root, cmd_obj,
             payload=_read_json(args.payload) if args.payload else None,
             lead_thread=args.lead,
         )
@@ -279,7 +280,7 @@ def dispatch_group(root, args):
             from . import transport
             ob = res.get("outbox")
             res["delivery"] = transport.deliver_group_outbox(
-                root, group_id=res["command"]["groupId"] if "groupId" in res["command"] else _read_json(args.file)["groupId"],
+                root, group_id=cmd_obj["groupId"],
                 outbox_ids=[ob["outboxId"]] if ob else None, role="lead",
                 no_send=bool(args.no_send),
             )
@@ -449,10 +450,24 @@ def dispatch_group(root, args):
         return res
     if op == "ack-wake":
         from . import continuation
+        rpath, rcpt = continuation.find_receipt_by_id(root, args.group, args.receipt_id, include_cleanup=True)
+        require(
+            isinstance(rcpt, dict)
+            and rcpt.get("groupId") == args.group
+            and rcpt.get("taskId") == args.task,
+            f"unknown receiptId {args.receipt_id} for group {args.group} task {args.task}",
+        )
+        is_cleanup = rpath.name.startswith(f"cleanup-{args.group}-")
+        if is_cleanup:
+            expected_dig = continuation.canonical_payload_digest(rcpt)
+        else:
+            expected_dig = rcpt.get("payloadDigest") or continuation.canonical_payload_digest(rcpt.get("event") or rcpt)
+        require(args.receipt_digest == expected_dig, "receipt-digest does not match receipt on disk")
         return continuation.write_wake_ack(
             root, group_id=args.group, task_id=args.task, receipt_id=args.receipt_id,
             receipt_digest=args.receipt_digest, target_thread=args.target_thread,
             epoch=args.epoch, client_request_id=args.client_request_id, via=args.via,
+            allow_digest_update=is_cleanup,
         )
     if op == "bind-kenotex":
         from . import kenotex_signal

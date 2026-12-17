@@ -309,6 +309,113 @@ class TestInvocationErrorAC8(unittest.TestCase):
         self.assertTrue(out["reclassifiedLegacy"])
         self.assertTrue(out["record"].get("reclassificationEvidenceSha256"))
 
+    def test_c10_c11_c20_tier_downgrade_cycle_scoped_usage_modern_reclassify_and_streaming_memory(self):
+        """C10, C11, C20: reject tier downgrade & cycle before write, scope usage patterns, refuse modern legacy reclassify, O(1) streaming."""
+        # C11a: compiler error & bare Usage: must NOT pass analyze_pre_exec_evidence
+        ev_swiftc = invocation_error.analyze_pre_exec_evidence(
+            "", "swiftc: error: unknown argument: '-Xbad'\n", exit_code=1, duration_ms=100,
+        )
+        self.assertFalse(ev_swiftc["preExecUsageRejected"])
+        ev_bare_usage = invocation_error.analyze_pre_exec_evidence(
+            "Usage: my-app-helper --flag\n", "", exit_code=1, duration_ms=50,
+        )
+        self.assertFalse(ev_bare_usage["preExecUsageRejected"])
+        ev_py_tb = invocation_error.analyze_pre_exec_evidence(
+            "", "Traceback (most recent call last):\nAssertionError: unknown option\n", exit_code=1, duration_ms=50,
+        )
+        self.assertFalse(ev_py_tb["preExecUsageRejected"])
+        ev_real = invocation_error.analyze_pre_exec_evidence(
+            "", "pytest: error: unrecognized arguments: --bogus\n", exit_code=2, duration_ms=50,
+        )
+        self.assertTrue(ev_real["preExecUsageRejected"])
+
+        # C20: >50 MB streaming output stays bounded in memory and skips pre-exec on exit 0
+        c = invocation_error._StreamCollector()
+        block = b"x" * 65536 + b"\n"
+        for _ in range(800):  # ~52 MB
+            c.feed(block)
+        c.finish()
+        self.assertLessEqual(len(c.head), invocation_error.MAX_CAPTURE_CHUNK)
+        self.assertLessEqual(len(c.tail), invocation_error.MAX_CAPTURE_CHUNK)
+        self.assertIn("...[truncated]...", c.bounded_text())
+
+        # C10 & C11b: modern managed failure with preExecUsageRejected=False cannot be reclassified with --reclassify-legacy;
+        # and tier downgrade / indirect cycle are rejected BEFORE clearing pendingFailureDiagnosis!
+        p_u = _cli(self.repo, "unlock-final", "--purpose", "direct-final", "--reason", "c10 test", "--allow-repo-wide")
+        self.assertEqual(p_u.returncode, 0, p_u.stderr)
+        p_real_fail = _cli(
+            self.repo, "run", "--final-check", "--",
+            sys.executable, "-c", "import sys; sys.stderr.write('Traceback (most recent call last):\\nAssertionError: boom\\n'); sys.exit(1)",
+        )
+        self.assertNotEqual(p_real_fail.returncode, 0)
+        good_ev = Path(self.tmp) / "good2.log"
+        good_ev.write_text("pytest: error: unrecognized arguments: --x\n", encoding="utf-8")
+        p_modern_reclass = _cli(
+            self.repo, "record-failure-cause", "--category", "invocation-error",
+            "--reclassify-legacy", "--evidence-file", str(good_ev),
+            "--corrected-command", "python3 -B -m unittest discover -s .",
+            "--summary", "attempt bypass", "--prevention", "none",
+        )
+        self.assertNotEqual(p_modern_reclass.returncode, 0)
+        self.assertIn("LEGACY_RECLASSIFY_NOT_ELIGIBLE", p_modern_reclass.stderr)
+
+        # Clear modern failure as flaky-or-env, then test tier downgrade rejection on real invocation-error (repo-wide -> focused)
+        self.assertEqual(
+            _cli(self.repo, "record-failure-cause", "--category", "flaky-or-env",
+                 "--summary", "transient", "--prevention", "retry").returncode,
+            0,
+        )
+        self.assertEqual(
+            _cli(self.repo, "unlock-final", "--purpose", "direct-final", "--reason", "inv", "--allow-repo-wide").returncode,
+            0,
+        )
+        p_inv = _cli(
+            self.repo, "run", "--",
+            "python3", "-B", "-m", "unittest", "discover", "-s", ".", "--bogus-c10-flag",
+        )
+        self.assertNotEqual(p_inv.returncode, 0)
+        # Corrected command downgraded to focused (single test file) -> REJECTED with INVOCATION_ERROR_TIER_DOWNGRADE!
+        p_down = _cli(
+            self.repo, "record-failure-cause", "--category", "invocation-error",
+            "--corrected-command", "python3 -B -m unittest test_sample.py",
+            "--summary", "bad flag", "--prevention", "fix flag",
+        )
+        self.assertNotEqual(p_down.returncode, 0)
+        self.assertIn("INVOCATION_ERROR_TIER_DOWNGRADE", p_down.stderr)
+        # Pending diagnosis MUST still be intact so user can supply a valid repo-wide corrected command!
+        p_ok2 = _cli(
+            self.repo, "record-failure-cause", "--category", "invocation-error",
+            "--corrected-command", "python3 -B -m unittest discover -s .",
+            "--summary", "bad flag", "--prevention", "fix flag",
+        )
+        self.assertEqual(p_ok2.returncode, 0, p_ok2.stderr)
+
+        # Indirect 2-step cycle A -> B -> A rejected BEFORE mutating state!
+        self.assertEqual(
+            _cli(self.repo, "unlock-final", "--purpose", "direct-final", "--reason", "cyc", "--allow-repo-wide").returncode,
+            0,
+        )
+        p_inv_b = _cli(
+            self.repo, "run", "--",
+            "python3", "-B", "-m", "unittest", "discover", "-s", ".", "--bogus-b",
+        )
+        self.assertNotEqual(p_inv_b.returncode, 0)
+        # Force commandHash of pending to match correctedCommandHash of first failure (B) and point back to A
+        st_path = Path(self.repo) / ".git" / "t3-workflow-state.json"
+        st_data = json.loads(st_path.read_text(encoding="utf-8"))
+        inv_prev = [f for f in st_data["testGate"]["failureHistory"] if f.get("causeCategory") == "invocation-error"][-1]
+        st_data["testGate"]["pendingFailureDiagnosis"]["commandHash"] = inv_prev["correctedCommandHash"]
+        st_path.write_text(json.dumps(st_data), encoding="utf-8")
+        p_cyc = _cli(
+            self.repo, "record-failure-cause", "--category", "invocation-error",
+            "--corrected-command", "python3 -B -m unittest discover -s . --bogus-c10-flag",
+            "--summary", "cycle", "--prevention", "avoid",
+        )
+        self.assertNotEqual(p_cyc.returncode, 0)
+        self.assertIn("INVOCATION_CHAIN_CYCLE", p_cyc.stderr)
+        st_after = json.loads(st_path.read_text(encoding="utf-8"))
+        self.assertIsNotNone(st_after["testGate"]["pendingFailureDiagnosis"])
+
 
 if __name__ == "__main__":
     unittest.main()

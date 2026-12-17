@@ -118,6 +118,33 @@ class DriftAndWatchdogTest(unittest.TestCase):
         self.assertIn("group watchdog --json", tpl_txt)
         self.assertIn("read-only", tpl_txt.lower())
 
+    def test_c22_non_dict_json_sidecars_fail_soft_across_all_scanners(self):
+        """C22: valid JSON with non-dict root (null / []) never crashes board, drift, reconcile, or stop_debt."""
+        from communication import reconcile
+        from policy import stop_debt
+
+        rdir = group_store.ensure_private_dir(group_store.receipts_dir(self.repo), create=True)
+        for name, body in (
+            (f"result-{self.gid}-null.json", "null\n"),
+            (f"cont-{self.gid}-list.json", "[1, 2, 3]\n"),
+            (f"pub-{self.gid}-str.json", '"oops"\n'),
+        ):
+            p = rdir / name
+            p.write_text(body)
+            p.chmod(0o600)
+        with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g:
+            g["tasks"]["t1"] = {"taskId": "t1", "transportMode": "local-v2", "status": "running"}
+
+        b = groups.board(self.repo, group_id=self.gid)
+        self.assertGreaterEqual(len(b["group"]["receipts"]["errors"]), 3)
+        self.assertGreaterEqual(len(b["group"]["drift"]["receiptErrors"]), 3)
+        cands = reconcile.list_candidates(self.repo, group_id=self.gid)
+        self.assertGreaterEqual(len(cands["errors"]), 3)
+        debts = stop_debt.evaluate_role_debt(
+            self.repo, {"role": "worker", "groupId": self.gid, "taskId": "t1", "threadId": "W1"}
+        )
+        self.assertEqual(debts, [])
+
 
 if __name__ == "__main__":
     unittest.main()

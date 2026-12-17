@@ -211,14 +211,19 @@ class StopGuardSuiteTest(unittest.TestCase):
                 _run([sys.executable, "-B", str(GUARD), "hook", "--event", "prompt-bind", "--harness", harness],
                      self.worker, env=self.env, input_text=json.dumps(bind_payload))
 
+                expected_block_dec = "continue" if harness == "antigravity" else "block"
                 # 1st Stop in turn T1 -> BLOCKED with worker_milestone_unreported!
                 stop1 = json.loads(_run(
                     [sys.executable, "-B", str(GUARD), "hook", "--event", "stop", "--harness", harness],
                     self.worker, env=self.env,
                     input_text=json.dumps({"sessionId": sid, "cwd": str(self.worker), "turnId": "T1"}),
                 ).stdout)
-                self.assertEqual(stop1.get("decision"), "block")
+                self.assertEqual(stop1.get("decision"), expected_block_dec)
                 self.assertIn("worker_milestone_unreported", stop1.get("reason", ""))
+                self.assertIn(str(FLOW.resolve()), stop1.get("reason", ""))
+                if harness == "antigravity":
+                    # Strict protojson: ONLY decision & reason (no continue / systemMessage)!
+                    self.assertEqual(set(stop1.keys()), {"decision", "reason"})
 
                 # 2nd Stop in SAME turn T1 (circuit breaker) -> ALLOWS & writes drift marker!
                 stop2 = json.loads(_run(
@@ -227,7 +232,7 @@ class StopGuardSuiteTest(unittest.TestCase):
                     input_text=json.dumps({"sessionId": sid, "cwd": str(self.worker), "turnId": "T1",
                                            stop_active_field: True}),
                 ).stdout)
-                self.assertNotEqual(stop2.get("decision"), "block")
+                self.assertEqual(stop2, {})
 
                 # New turn T2 resets budget -> BLOCKS again!
                 stop3 = json.loads(_run(
@@ -235,16 +240,17 @@ class StopGuardSuiteTest(unittest.TestCase):
                     self.worker, env=self.env,
                     input_text=json.dumps({"sessionId": sid, "cwd": str(self.worker), "turnId": "T2"}),
                 ).stdout)
-                self.assertEqual(stop3.get("decision"), "block")
+                self.assertEqual(stop3.get("decision"), expected_block_dec)
 
-                # USER_CANCELED unconditionally allows!
+                # USER_CANCELED via stopReason OR Antigravity terminationReason unconditionally allows!
+                reason_key = "terminationReason" if harness == "antigravity" else "stopReason"
                 stop_cancel = json.loads(_run(
                     [sys.executable, "-B", str(GUARD), "hook", "--event", "stop", "--harness", harness],
                     self.worker, env=self.env,
                     input_text=json.dumps({"sessionId": sid, "cwd": str(self.worker), "turnId": "T3",
-                                           "stopReason": "USER_CANCELED"}),
+                                           reason_key: "USER_CANCELED"}),
                 ).stdout)
-                self.assertNotEqual(stop_cancel.get("decision"), "block")
+                self.assertEqual(stop_cancel, {})
 
         # Anti-spoof: second ordinary session with NO token or FORGED token -> zero writes, immediate allow!
         hdir = group_store.hook_state_dir(self.repo)
@@ -287,7 +293,23 @@ class StopGuardSuiteTest(unittest.TestCase):
 
         # Lead outbox debt -> lead_outbox_unacked present, discharges when acked!
         l_bind = {"role": "lead", "groupId": self.gid, "threadId": "L1"}
-        self.assertEqual([d["debtCode"] for d in stop_debt.evaluate_role_debt(self.repo, l_bind)], ["lead_outbox_unacked"])
+        l_debts = stop_debt.evaluate_role_debt(self.repo, l_bind)
+        self.assertEqual([d["debtCode"] for d in l_debts], ["lead_outbox_unacked"])
+        self.assertIn(str(FLOW.resolve()), l_debts[0]["remedyCommand"])
+
+        # C6: once result is consumed and Dispatcher rotates to epoch 2, historical consumed receipt MUST NOT fire worker_wake_unacked!
+        ev_s1 = json.loads(p_res.stdout)
+        _run([
+            sys.executable, "-B", str(FLOW), "consume", "--coordinator", self.scope, "--task", "t1",
+            "--project", "p1", "--thread", "W1", "--run", "R1", "--channel", "message",
+            "--result", str(self._wjson("ev-s1", ev_s1)), "--status", "completed", "--idle",
+            "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1",
+        ], self.repo, env=self.env)
+        groups.bind_dispatcher(
+            self.repo, group_id=self.gid, dispatcher_thread="D2",
+            rotate=True, old_dispatcher_dead_evidence="D1 closed",
+        )
+        self.assertEqual(stop_debt.evaluate_role_debt(self.repo, w_bind), [])
 
 
 if __name__ == "__main__":
