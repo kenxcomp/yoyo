@@ -18,5 +18,6 @@ to VERIFIED_SHA, otherwise gh pr create with explicit base and head. Hold on con
 base, head and URL. Follow host PR linking rules. Local-only skips all remote writes.
 
 Recheck clean tree and SHA. Patch crState (verifiedSha, publishStatus published/local-only, prUrl or empty,
-and Stage 3 reviewedBaseSha and lastReviewedHead), then completed. Keep full evidence available locally,
-return task.completed, never auto-clean.
+and Stage 3 reviewedBaseSha and lastReviewedHead), then completed. For grouped `local-v2` tasks, immediately
+publish the PR milestone receipt (`t3-flow.py result --request <req> --thread <tid> --pr-published [--human-direct --op-key <k>] --deliver`)
+or final `task.completed` receipt (`--deliver`), and echo the verbatim `[t3-report:...]` token from `T3_FLOW_DELIVERY_JSON=` in your final reply. Keep full evidence available locally, never auto-clean.

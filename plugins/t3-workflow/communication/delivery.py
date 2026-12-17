@@ -42,13 +42,22 @@ def recover(record, stage):
     return head
 
 
-def check_plan(record):
+def check_plan(record, *, expected_plan_guard=None, legacy_confirmed=False):
     root = record["worker"]
     head, current = state.snapshot(root)
     state.check_checkout(root, record, head)
     state.check_owner(root, record, current, recovering=True)
+    guard = record.get("planGuard")
+    live_guard = state.plan_guard(root, current)
+    if record.get("version") == 2:
+        require(bool(guard) and bool(live_guard), "missing persisted or live planGuard")
+        pk = record.get("pauseKind")
+        require(pk == "plan-approval" or (pk is None and legacy_confirmed),
+                "paused decision is not a plan-approval pause")
+        if expected_plan_guard is not None:
+            require(expected_plan_guard == guard, "expectedPlanGuard does not match paused planGuard")
     require(current["stage"] == "stage1-planning" and head == record["receivedHead"]
-            and record.get("planGuard") == state.plan_guard(root, current),
+            and guard == live_guard,
             "plan changed while paused or no recorded plan")
     return head
 
@@ -131,7 +140,8 @@ def selection_hash(actual):
 
 def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
             config, selection, observed=None, tier=None,
-            launch=None, retry=None, approve=False, resolution=None, fresh_context=False, group=None):
+            launch=None, retry=None, approve=False, resolution=None, fresh_context=False,
+            group=None, authorized_by=None, legacy_plan_confirmed=False):
     require(not fresh_context or (stage in (2, 3) and resolution is None and not approve),
             "fresh context requires a stage handoff")
     require(all(host) and batch, "missing environment, project or batch")
@@ -176,7 +186,12 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
                     recover(record, stage)
                 else:
                     require(approve, "retry must repeat --approve-plan")
-                    check_plan(record)
+                    auth_guard = (record.get("authorizedBy") or {}).get("expectedPlanGuard")
+                    eff_legacy = (
+                        bool((record.get("authorizedBy") or {}).get("legacyConfirmed"))
+                        or bool(legacy_plan_confirmed)
+                    )
+                    check_plan(record, expected_plan_guard=auth_guard, legacy_confirmed=eff_legacy)
         else:
             require(record.get("event"), "request in flight, reconcile before retry")
             if resolving:
@@ -187,7 +202,8 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
             elif approve:
                 require(stage == previous["stage"] == 1 and not record["authorized"] and
                         record["event"] == "decision.required", "not awaiting planning approval")
-                head = check_plan(record)
+                exp_pg = (authorized_by or {}).get("expectedPlanGuard")
+                head = check_plan(record, expected_plan_guard=exp_pg, legacy_confirmed=legacy_plan_confirmed)
                 record.update(authorized=True, activating=True)
             else:
                 require(record["event"] == "stage.completed" and stage == previous["stage"] + 1,
@@ -196,10 +212,21 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
                 head = record["readyHead"]
             require(batch != record["batch"] and all(h["batch"] != batch for h in record["history"]),
                     "new stage needs a new batch")
-            record["history"].append(dict(request=previous["request"], run=record["run"],
-                                          receipt=record["receipt"], batch=record["batch"]))
-            for key in ("event", "run", "receipt"):
-                del record[key]
+            hist_entry = dict(request=previous["request"], run=record["run"],
+                              receipt=record["receipt"], batch=record["batch"])
+            if record.get("sidecarReceiptId"):
+                hist_entry["sidecarReceiptId"] = record["sidecarReceiptId"]
+            if record.get("receiptPayloadDigest"):
+                hist_entry["payloadDigest"] = record["receiptPayloadDigest"]
+            if isinstance(record.get("authorizedBy"), dict) and record["authorizedBy"].get("commandId"):
+                hist_entry["authorizedCommandId"] = record["authorizedBy"]["commandId"]
+            record["history"].append(hist_entry)
+            for key in ("event", "run", "receipt", "sidecarReceiptId", "receiptPayloadDigest"):
+                record.pop(key, None)
+            if authorized_by is not None:
+                record["authorizedBy"] = dict(authorized_by, legacyConfirmed=bool(legacy_plan_confirmed))
+            else:
+                record.pop("authorizedBy", None)
     else:
         require(stage == 1 and launch and not approve and not retry and not resolving, "missing initial task")
         head = start(repo, coordinator, task, launch, tier, record, group=group)
@@ -211,11 +238,23 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
                    head=head, tier=record["tier"])
     validate("command", cmd)
     require((launch is not None) == (cmd["op"] == "task.start"), "wrong launch card")
-    payload = dict(clientRequestId=cmd["request"],
-                   message=message(cmd, launch, resolution, group_id=record.get("groupId"),
-                                   pr_prefix=record.get("prPrefix", "")))
+    render_ver = record.get("dispatchRenderVersion", 1) if retry else (2 if record.get("version") == 2 else 1)
+    bind_header = ""
+    if render_ver >= 2 and record.get("groupId"):
+        from policy.stop_guard import format_worker_bind_header
+        bind_header = format_worker_bind_header(
+            repo, group_id=record["groupId"], task_id=task, request_id=cmd["request"]
+        )
+    msg_text = message(cmd, launch, resolution, group_id=record.get("groupId"),
+                       pr_prefix=record.get("prPrefix", ""), render_version=render_ver)
+    if bind_header:
+        msg_text = bind_header + "\n" + msg_text
+    payload = dict(clientRequestId=cmd["request"], message=msg_text)
     if cmd["channel"] == "output":
-        payload["outputSchema"] = schema("event")
+        ev_schema = schema("event")
+        if render_ver < 2 and isinstance(ev_schema.get("properties"), dict):
+            ev_schema = dict(ev_schema, properties={k: v for k, v in ev_schema["properties"].items() if k != "decisionKind"})
+        payload["outputSchema"] = ev_schema
     if cmd["op"] != "task.start":
         # Older dispatches always reset. Freeze the decision before sending so a
         # transport retry cannot silently alter which conversation is resumed.
@@ -234,7 +273,8 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
         require(digest(selection) == record["selection"], "batch selection changed on retry")
         require(digest(payload) == record["payload"], "payload changed on retry")
     else:
-        record.update(command=cmd, batch=batch, payload=digest(payload), selection=digest(selection))
+        record.update(command=cmd, batch=batch, payload=digest(payload),
+                      selection=digest(selection), dispatchRenderVersion=render_ver)
     return payload
 
 
@@ -253,22 +293,14 @@ def bind(repo, record, *, host, request, thread, run, worker, observed):
     return {"bound": True}
 
 
-def consume(record, event, *, host, thread, run, channel, idle, status, publication=None):
-    require(host == record["host"] and thread == record.get("thread") and run and idle
-            and status == "completed", "unbound, busy or non-completed run")
-    token = digest([run, channel, event])
-    if any(h["run"] == run and h["receipt"] == token for h in record["history"]):
-        return {"action": "duplicate"}
+def apply_event_transition(record, event, *, publication=None):
+    """Shared state transition & validation used by BOTH normal consume() and reconcile.py (I-32)."""
     cmd = record["command"]
-    require(run == record.get("run") and channel == cmd["channel"] and
-            all(event[k] == cmd[k] for k in ("task", "request", "stage")), "stale result")
-    if record.get("receipt"):
-        require(token == record["receipt"], "conflicting receipt")
-        return {"action": "duplicate"}
     action = "hold"
     if event["event"] in ("stage.completed", "task.completed"):
         state_obj = state.verify_success(record, event)
         record.pop("activating", None)
+        record.pop("pauseKind", None)
         if event["event"] == "stage.completed":
             record.update(guard=state.fingerprint(state_obj), readyHead=event["head"])
             action = "ready"
@@ -285,18 +317,118 @@ def consume(record, event, *, host, thread, run, channel, idle, status, publicat
                 if not record["direct"]:
                     require(state_obj["crState"]["reviewedBaseSha"] == tip, "stale review base")
                 require(publication == dict(expected, targetHead=tip), "mismatched remote PR observation")
+                record["completedPublication"] = {"prUrl": expected["url"], "head": event["head"]}
             else:
                 require(publication is None, "unexpected remote delivery")
+                record.pop("completedPublication", None)
             action = "delivered"
-    elif event["event"] == "decision.required" and cmd["stage"] == 1 and not record["authorized"]:
-        # A product decision can precede a plan. It may be resolved, never auto-approved.
-        record.pop("planGuard", None)
-        root = record["worker"]
-        if "EXISTS=1" in state.workflow(root, "path").splitlines():
-            head, current = state.snapshot(root)
-            require(head == event["head"], "decision does not match HEAD")
-            guard = state.plan_guard(root, current)
-            if guard:
+    elif event["event"] == "decision.required":
+        if record.get("version") == 2:
+            record.pop("planGuard", None)
+            ev_dk = event.get("decisionKind")
+            is_legacy_dispatch = int(record.get("dispatchRenderVersion", 1)) < 2
+            if cmd["stage"] == 1 and not record["authorized"] and ev_dk == "plan-approval":
+                root = record["worker"]
+                require("EXISTS=1" in state.workflow(root, "path").splitlines(),
+                        "plan-approval decision requires initialized workflow state")
+                head, current = state.snapshot(root)
+                require(head == event["head"], "decision does not match HEAD")
+                guard = state.plan_guard(root, current)
+                require(bool(guard), "plan-approval decision requires non-empty planGuard")
                 record["planGuard"] = guard
+                record["pauseKind"] = "plan-approval"
+            elif cmd["stage"] == 1 and not record["authorized"] and ev_dk is None and is_legacy_dispatch:
+                # Pre-upgrade grouped Stage 1 dispatch (dispatchRenderVersion < 2) predates decisionKind (C25):
+                # preserve legacy planGuard with pauseKind=None so plan.approve requires matching expectedPlanGuard.
+                record.pop("pauseKind", None)
+                root = record["worker"]
+                if "EXISTS=1" in state.workflow(root, "path").splitlines():
+                    head, current = state.snapshot(root)
+                    require(head == event["head"], "decision does not match HEAD")
+                    guard = state.plan_guard(root, current)
+                    if guard:
+                        record["planGuard"] = guard
+            else:
+                record["pauseKind"] = "product-decision"
+        elif cmd["stage"] == 1 and not record["authorized"]:
+            # Preserved non-group v1 behavior (test_flow.py:304-329).
+            record.pop("planGuard", None)
+            root = record["worker"]
+            if "EXISTS=1" in state.workflow(root, "path").splitlines():
+                head, current = state.snapshot(root)
+                require(head == event["head"], "decision does not match HEAD")
+                guard = state.plan_guard(root, current)
+                if guard:
+                    record["planGuard"] = guard
+    elif event["event"] in ("blocked", "failed"):
+        record.pop("pauseKind", None)
+    return action
+
+
+def consume(record, event, *, host, thread, run, channel, idle, status, publication=None, repo=None):
+    require(host == record["host"] and thread == record.get("thread") and run and idle
+            and status == "completed", "unbound, busy or non-completed run")
+    token = digest([run, channel, event])
+    p_dig = None
+    sidecar_rid = None
+    if repo is not None and record.get("groupId"):
+        from .continuation import canonical_payload_digest, resolve_normal_result_receipt_id
+        p_dig = canonical_payload_digest(event)
+        sidecar_rid = resolve_normal_result_receipt_id(
+            repo, record["groupId"], record["task"], event["request"], p_dig, record,
+        )
+    if any(
+        h.get("run") == run and (
+            h.get("receipt") == token
+            or (sidecar_rid and h.get("sidecarReceiptId") == sidecar_rid and h.get("payloadDigest") in (None, p_dig))
+            or (p_dig and h.get("payloadDigest") == p_dig and h.get("request") == event.get("request"))
+        )
+        for h in record["history"]
+    ):
+        return {"action": "duplicate"}
+    cmd = record["command"]
+    require(run == record.get("run") and channel == cmd["channel"] and
+            all(event[k] == cmd[k] for k in ("task", "request", "stage")), "stale result")
+    if record.get("receipt"):
+        same_via_reconcile = (
+            p_dig is not None
+            and record.get("receiptPayloadDigest") == p_dig
+            and (record.get("receipt") == sidecar_rid or record.get("sidecarReceiptId") == sidecar_rid)
+        )
+        require(token == record["receipt"] or same_via_reconcile, "conflicting receipt")
+        # Backfill sidecarReceiptId & receiptPayloadDigest on pre-upgrade duplicate replay (C5).
+        if sidecar_rid is not None and not record.get("sidecarReceiptId"):
+            record["sidecarReceiptId"] = sidecar_rid
+        if p_dig is not None and not record.get("receiptPayloadDigest"):
+            record["receiptPayloadDigest"] = p_dig
+        return {"action": "duplicate"}
+    if repo is not None and record.get("groupId"):
+        from .continuation import assert_no_receipt_conflict, compute_logical_key, is_receipt_rejected
+        require(
+            not is_receipt_rejected(record, receipt_id=sidecar_rid, payload_digest=p_dig),
+            f"receipt {sidecar_rid} was explicitly rejected via reconcile.confirm",
+        )
+        lkey = compute_logical_key(
+            record.get("groupScopeId", ""), record["task"], cmd["request"],
+            record.get("run") or "", "", event["event"], event["head"],
+        )
+        assert_no_receipt_conflict(
+            repo, group_id=record["groupId"], task_id=record["task"], request_id=cmd["request"],
+            logical_key=lkey, payload_digest=p_dig,
+            prior_receipt="", observed_run_id=run, record=record,
+        )
+    action = apply_event_transition(record, event, publication=publication)
     record.update(event=event["event"], receivedHead=event["head"], receipt=token)
-    return dict(action=action, stage=cmd["stage"], head=event["head"])
+    if sidecar_rid is not None:
+        record["sidecarReceiptId"] = sidecar_rid
+    if p_dig is not None:
+        record["receiptPayloadDigest"] = p_dig
+    res = dict(action=action, stage=cmd["stage"], head=event["head"])
+    if record.get("version") == 2:
+        res["receiptId"] = sidecar_rid or token
+        res["receiptToken"] = token
+        if record.get("pauseKind"):
+            res["pauseKind"] = record["pauseKind"]
+        if record.get("planGuard"):
+            res["planGuard"] = record["planGuard"]
+    return res

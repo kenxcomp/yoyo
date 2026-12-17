@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from communication.contracts import ROOT, decode, encode, require
 from communication.state import common, git, project_key
+from policy import invocation_error
 
 TIERS = ("non-test", "focused", "task-full", "repo-wide")
 TIER_RANK = {name: idx for idx, name in enumerate(TIERS)}
@@ -29,6 +30,7 @@ FAILURE_CAUSES = (
     "red-spec-mismatch",
     "flaky-or-env",
     "stale-fixture-or-state",
+    "invocation-error",
 )
 CODE_DEFECT_CAUSES = frozenset({"focused-scope-gap", "cross-module-regression", "red-spec-mismatch"})
 ENV_CAUSES = frozenset({"flaky-or-env", "stale-fixture-or-state"})
@@ -756,90 +758,12 @@ def split_shell_segments(command):
     return [seg for seg, _, _, _, _ in split_shell_segments_with_ops(command)]
 
 
-def _peel_env_and_wrappers(tokens, cur_cwd):
-    """Peel leading KEY=VAL and transparent wrappers (env/time/nohup/xcrun/command) into (cwd, env_overrides, argv)."""
-    env_overrides = {}
-    cwd = Path(cur_cwd).resolve()
-    idx = 0
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if ENV_ASSIGN_RE.match(tok):
-            k, v = tok.split("=", 1)
-            env_overrides[k] = v
-            idx += 1
-            continue
-        base = Path(tok).name
-        if base == "env":
-            idx += 1
-            while idx < len(tokens):
-                t = tokens[idx]
-                if t in ("-C", "--chdir") and idx + 1 < len(tokens):
-                    cand = Path(tokens[idx + 1]).expanduser()
-                    cwd = (cand if cand.is_absolute() else (cwd / cand)).resolve()
-                    idx += 2
-                elif t.startswith("-C") and len(t) > 2:
-                    cand = Path(t[2:]).expanduser()
-                    cwd = (cand if cand.is_absolute() else (cwd / cand)).resolve()
-                    idx += 1
-                elif t in ("-i", "-", "--ignore-environment"):
-                    env_overrides = {"*": None}
-                    idx += 1
-                elif t in ("-u", "--unset") and idx + 1 < len(tokens):
-                    env_overrides[tokens[idx + 1]] = None
-                    idx += 2
-                elif t.startswith("--unset=") and len(t) > 8:
-                    env_overrides[t.split("=", 1)[1]] = None
-                    idx += 1
-                elif t.startswith("-u") and len(t) > 2:
-                    env_overrides[t[2:]] = None
-                    idx += 1
-                elif ENV_ASSIGN_RE.match(t):
-                    k, v = t.split("=", 1)
-                    env_overrides[k] = v
-                    idx += 1
-                elif t.startswith("-"):
-                    idx += 1
-                else:
-                    break
-            continue
-        if base in TRANSPARENT_WRAPPERS:
-            idx += 1
-            if base == "time":
-                while idx < len(tokens) and tokens[idx].startswith("-"):
-                    idx += 1
-            continue
-        if base == "nice":
-            idx += 1
-            if idx < len(tokens) and tokens[idx] == "-n" and idx + 1 < len(tokens):
-                idx += 2
-            elif idx < len(tokens) and tokens[idx].startswith("-"):
-                idx += 1
-            continue
-        if base == "timeout":
-            idx += 1
-            while idx < len(tokens) and tokens[idx].startswith("-"):
-                if tokens[idx] in ("-s", "-k", "--signal", "--kill-after") and idx + 1 < len(tokens):
-                    idx += 2
-                else:
-                    idx += 1
-            if idx < len(tokens):
-                idx += 1
-            continue
-        if base == "caffeinate":
-            idx += 1
-            while idx < len(tokens) and tokens[idx].startswith("-"):
-                if tokens[idx] in ("-t", "-w") and idx + 1 < len(tokens):
-                    idx += 2
-                else:
-                    idx += 1
-            continue
-        if base == "arch":
-            idx += 1
-            while idx < len(tokens) and tokens[idx].startswith("-"):
-                idx += 1
-            continue
-        break
-    return cwd, env_overrides, tokens[idx:]
+def _peel_env_and_wrappers(tokens, cur_cwd, *, expand_env_split=True):
+    """Peel leading KEY=VAL and transparent wrappers via shared SSOT in invocation_error (C5, C30)."""
+    cwd, env_overrides, rem, _aborted = invocation_error.peel_command_wrappers(
+        tokens, cur_cwd=cur_cwd, peel_xcrun_exec_flags=False, expand_env_split=expand_env_split,
+    )
+    return cwd, env_overrides, rem
 
 
 def parse_final_gate_invocation(cmd_str, argv, base_cwd):
@@ -1652,22 +1576,9 @@ def classify_segment(raw_segment, tokens, policy):
     # Never classify Yoyo's own test-gate wrapper invocation as a raw test (exact script position only).
     if cmd0 == "t3-test-gate.py":
         return "non-test", "t3-test-gate", 0, ""
-    if cmd0 in ("python", "python3") or re.match(r"^python3\.\d+$", cmd0):
-        py_script = None
-        k = 1
-        while k < len(tokens):
-            tok = tokens[k]
-            if tok in ("-m", "-c") or re.match(r"^-[A-Za-z]+[mc]$", tok):
-                break
-            if tok in ("-W", "-X") and k + 1 < len(tokens):
-                k += 2
-                continue
-            if tok.startswith("-"):
-                k += 1
-                continue
-            py_script = tok
-            break
-        if py_script and Path(py_script).name == "t3-test-gate.py":
+    if invocation_error.is_python_executable(cmd0):
+        py_kind, py_target, py_args = invocation_error.parse_python_invocation(tokens[1:])
+        if py_kind == "script" and py_target and Path(py_target).name == "t3-test-gate.py":
             return "non-test", "t3-test-gate", 0, ""
 
     if cmd0 == "xcodebuild":
@@ -1679,31 +1590,13 @@ def classify_segment(raw_segment, tokens, policy):
     if cmd0 in ("pytest", "py.test"):
         return _classify_pytest(tokens[1:], policy)
 
-    if cmd0 in ("python", "python3") or re.match(r"^python3\.\d+$", cmd0):
-        m_idx = None
-        k = 1
-        while k < len(tokens):
-            tok = tokens[k]
-            if tok == "-m" and k + 1 < len(tokens):
-                m_idx = k
-                break
-            if re.match(r"^-[A-Za-z]+m$", tok) and k + 1 < len(tokens):
-                m_idx = k
-                break
-            if tok == "-c" or re.match(r"^-[A-Za-z]+c$", tok):
-                break
-            if tok in ("-W", "-X") and k + 1 < len(tokens):
-                k += 2
-                continue
-            if not tok.startswith("-"):
-                break
-            k += 1
-        if m_idx is not None:
-            mod = tokens[m_idx + 1]
-            if mod in ("pytest", "py.test"):
-                return _classify_pytest(tokens[m_idx + 2 :], policy)
-            if mod == "unittest":
-                return _classify_unittest(tokens[m_idx + 2 :], policy)
+    if invocation_error.is_python_executable(cmd0):
+        py_kind, py_target, py_args = invocation_error.parse_python_invocation(tokens[1:])
+        if py_kind == "module" and isinstance(py_target, str):
+            if py_target in ("pytest", "py.test"):
+                return _classify_pytest(py_args, policy)
+            if py_target == "unittest":
+                return _classify_unittest(py_args, policy)
 
     if cmd0 in ("uv", "poetry", "pipenv") and "run" in tokens[1:4]:
         run_i = tokens.index("run", 1)
@@ -1712,20 +1605,9 @@ def classify_segment(raw_segment, tokens, policy):
             return classify_segment(" ".join(sub_tokens), sub_tokens, policy)
 
     if cmd0 in ("npx", "bunx") and len(tokens) > 1:
-        k = 1
-        while k < len(tokens):
-            t = tokens[k]
-            if t in ("-p", "--package", "-c", "--call") and k + 1 < len(tokens):
-                k += 2
-                continue
-            if t.startswith("-"):
-                k += 1
-                continue
-            break
-        if k < len(tokens):
-            sub_tokens = tokens[k:]
-            if Path(sub_tokens[0]).name in ("vitest", "jest", "playwright", "mocha"):
-                return classify_segment(" ".join(sub_tokens), sub_tokens, policy)
+        sub_tokens = invocation_error.peel_npx_flags(tokens[1:])
+        if sub_tokens and Path(sub_tokens[0]).name in ("vitest", "jest", "playwright", "mocha"):
+            return classify_segment(" ".join(sub_tokens), sub_tokens, policy)
 
     if cmd0 in ("vitest", "jest", "mocha"):
         return _classify_js_runner(cmd0, tokens[1:], policy)
@@ -2399,10 +2281,20 @@ def _lease_valid(tg, head_sha):
     return True, lease
 
 
-def _already_verified(tg, head_sha, tier, suite_key=None):
-    """Per-(HEAD, canonical suiteKey) dedup: blocks re-running the exact same suite (same relative cwd + unwrapped argv)
-    on the same HEAD, or re-running repo-wide after a repo-wide pass on the same HEAD.
+def _already_verified(tg, head_sha, tier, suite_key=None, *, target_command_suite_key=None, target_command_tier=None):
+    """Per-(HEAD, canonical suiteKey) dedup with I-26 unified failure-obligation bypass.
+    Delegates directly to resolve_unsatisfied_obligations so unrelated repo-wide passes never block
+    re-running a suite that satisfies an unsatisfied failure obligation on current HEAD.
     """
+    from policy.invocation_error import needs_repo_wide_unlock, suite_satisfies_unsatisfied_obligation
+
+    if suite_key and suite_satisfies_unsatisfied_obligation(tg, head_sha, suite_key):
+        return None
+    if not suite_key and tier == "repo-wide" and needs_repo_wide_unlock(
+        tg, head_sha, target_suite_key=target_command_suite_key, target_tier=target_command_tier
+    ):
+        return None
+
     for rec in reversed(tg.get("verifiedFullRuns") or []):
         if rec.get("headSha") != head_sha:
             continue
@@ -2723,7 +2615,7 @@ def _verify_cr_final_gate(ctx, *, cr_base=None):
     )
 
 
-def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl_seconds=0, cr_base=None):
+def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl_seconds=0, cr_base=None, target_command=None):
     require(purpose in ("stage3-final", "stage2-final", "direct-final", "standard-final"), "invalid unlock purpose")
     require(isinstance(reason, str) and reason.strip(), "non-empty --reason is required")
     require(type(max_runs) is int and 1 <= max_runs <= 10, "--max-runs must be 1..10")
@@ -2758,7 +2650,15 @@ def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl
                 bool(ctx["policy"].get("allowRepoWideInFinalGate")),
                 "REPO_WIDE_UNAUTHORIZED: --allow-repo-wide requires trusted policy allowRepoWideInFinalGate=true (or explicit grant-override)",
             )
-            prev_rw = _already_verified(tg, head, "repo-wide")
+            tgt_skey = None
+            tgt_tier = None
+            if isinstance(target_command, str) and target_command.strip():
+                tspec = parse_final_gate_invocation(target_command, None, cwd)
+                tgt_skey = suite_identity_hash(tspec["cwd"], wt, tspec["argv"], env_overrides=tspec["env_overrides"])
+                tgt_tier, _, _, _ = classify_segment(target_command, tspec["argv"], ctx["policy"])
+            prev_rw = _already_verified(
+                tg, head, "repo-wide", target_command_suite_key=tgt_skey, target_command_tier=tgt_tier
+            )
             if prev_rw is not None:
                 raise ValueError(
                     f"ALREADY_VERIFIED_FOR_HEAD: HEAD {head[:12]} already passed repo-wide at {prev_rw['recordedAt']}"
@@ -2968,7 +2868,20 @@ def abort_active_run(cwd, *, run_id=None, kill_alive=False):
     return res
 
 
-def settle_active_run(cwd, *, run_id, command, tier, suite_key, exit_code, duration_ms, final_check=False):
+def settle_active_run(
+    cwd,
+    *,
+    run_id,
+    command,
+    tier,
+    suite_key,
+    exit_code,
+    duration_ms,
+    final_check=False,
+    spawn_failure_kind=None,
+    pre_exec_usage_rejected=None,
+    output_evidence_digest=None,
+):
     """Atomically settle a claimed final-gate run verifying runId, tier, suiteKey, commandHash, and zero drift.
 
     Stage 1 uses managed execution for diagnostics only. Final verification failures
@@ -3016,12 +2929,17 @@ def settle_active_run(cwd, *, run_id, command, tier, suite_key, exit_code, durat
         if planning:
             return {"planningBaseline": True, "drifted": drifted, "recorded": False}
 
+        next_rev = int(tg.get("revision", 0)) + 1
         if exit_code != 0:
             record_tier = tier if tier in ("task-full", "repo-wide") else "task-full"
             suffix = " [drifted]" if drifted else ""
             pending = {
                 "headSha": expected_head,
                 "tier": record_tier,
+                "actualTier": tier,
+                "gateRevision": next_rev,
+                "runId": run_id,
+                "spawnFailureKind": spawn_failure_kind,
                 "commandHash": suite_key,
                 "commandSummary": command_summary(command + suffix),
                 "exitCode": max(1, exit_code),
@@ -3029,6 +2947,10 @@ def settle_active_run(cwd, *, run_id, command, tier, suite_key, exit_code, durat
                 "failedAt": now_utc(),
                 "diagnosisRequired": True,
             }
+            if pre_exec_usage_rejected is not None:
+                pending["preExecUsageRejected"] = bool(pre_exec_usage_rejected)
+            if isinstance(output_evidence_digest, str) and output_evidence_digest:
+                pending["outputEvidenceDigest"] = output_evidence_digest
             tg["pendingFailureDiagnosis"] = pending
             return {"drifted": drifted, "failureRecorded": True, "pendingFailureDiagnosis": pending}
 
@@ -3045,6 +2967,8 @@ def settle_active_run(cwd, *, run_id, command, tier, suite_key, exit_code, durat
         entry = {
             "headSha": expected_head,
             "tier": record_tier,
+            "actualTier": tier,
+            "gateRevision": next_rev,
             "commandHash": suite_key,
             "commandSummary": command_summary(command),
             "durationMs": duration_ms,
@@ -3098,12 +3022,194 @@ def record_full_failure(cwd, *, command, tier, exit_code, duration_ms):
     return res
 
 
-def record_failure_cause(cwd, *, category, summary, prevention_hint):
+def record_failure_cause(
+    cwd,
+    *,
+    category,
+    summary,
+    prevention_hint,
+    corrected_command=None,
+    reclassify_legacy=False,
+    evidence_file=None,
+    original_command=None,
+):
     require(category in FAILURE_CAUSES, f"category must be one of: {', '.join(FAILURE_CAUSES)}")
     require(isinstance(summary, str) and summary.strip(), "non-empty --summary is required")
     require(isinstance(prevention_hint, str) and prevention_hint.strip(), "non-empty --prevention is required")
 
+    def _classify_corrected(ctx, raw_cmd, source_hash, source_tier, tg, head, *, replace_idx=None, candidate_base=None):
+        from policy.invocation_error import TIER_RANK, resolve_unsatisfied_obligations
+
+        require(
+            isinstance(raw_cmd, str) and raw_cmd.strip(),
+            "INVOCATION_ERROR_MISSING_CORRECTED_COMMAND: --corrected-command is required for category=invocation-error",
+        )
+        spec = parse_final_gate_invocation(raw_cmd, None, cwd)
+        c_hash = suite_identity_hash(spec["cwd"], ctx["info"]["worktreeRoot"], spec["argv"], env_overrides=spec["env_overrides"])
+        require(c_hash != source_hash, "INVOCATION_CHAIN_CYCLE: --corrected-command resolves to the same suite as the failed command")
+        c_tier, _, _, _ = classify_segment(raw_cmd, spec["argv"], ctx["policy"])
+        eff_source_tier = source_tier if source_tier in TIER_RANK else "task-full"
+        require(
+            TIER_RANK.get(c_tier, 0) >= TIER_RANK.get(eff_source_tier, 2),
+            f"INVOCATION_ERROR_TIER_DOWNGRADE: --corrected-command tier '{c_tier}' cannot be lower than failed command tier '{eff_source_tier}'",
+        )
+        # Dry-run cycle check against current HEAD failureHistory BEFORE mutating persisted state (C10).
+        preview_hist = list(tg.get("failureHistory") or [])
+        preview_rec = dict(candidate_base or {})
+        preview_rec.update(
+            headSha=head,
+            tier=eff_source_tier if eff_source_tier in ("task-full", "repo-wide") else "task-full",
+            actualTier=eff_source_tier,
+            commandHash=source_hash,
+            causeCategory="invocation-error",
+            correctedCommandHash=c_hash,
+            correctedTier=c_tier,
+            gateRevision=int(tg.get("revision", 0)) + 1,
+            diagnosedAt=now_utc(),
+        )
+        if replace_idx is not None:
+            preview_hist[replace_idx] = preview_rec
+        else:
+            preview_hist.append(preview_rec)
+        resolved = resolve_unsatisfied_obligations({"failureHistory": preview_hist, "verifiedFullRuns": []}, head)
+        require(
+            not resolved.get("cycleError"),
+            f"{resolved.get('cycleError')}: --corrected-command introduces an invocation-error chain cycle on current HEAD",
+        )
+        return c_hash, c_tier
+
+    def _has_modern_capture(rec):
+        return (
+            isinstance(rec, dict)
+            and (
+                bool(rec.get("runId"))
+                or "preExecUsageRejected" in rec
+                or "outputEvidenceDigest" in rec
+            )
+        )
+
     def _apply(ctx, tg):
+        from policy.invocation_error import verify_legacy_evidence_file
+
+        next_rev = int(tg.get("revision", 0)) + 1
+        if reclassify_legacy:
+            require(category == "invocation-error", "--reclassify-legacy is only supported for category=invocation-error")
+            require(
+                isinstance(evidence_file, str) and evidence_file.strip(),
+                "LEGACY_EVIDENCE_REQUIRED: --reclassify-legacy requires --evidence-file proving pre-execution argument rejection",
+            )
+            head = ctx["info"]["head"]
+            pending = tg.get("pendingFailureDiagnosis")
+            if isinstance(pending, dict):
+                require(
+                    not _has_modern_capture(pending),
+                    "LEGACY_RECLASSIFY_NOT_ELIGIBLE: pending failure already has modern managed capture evidence",
+                )
+                orig_cmd = pending.get("commandSummary")
+                ev_sha = verify_legacy_evidence_file(
+                    evidence_file,
+                    exit_code=pending["exitCode"],
+                    duration_ms=pending["durationMs"],
+                    command=orig_cmd,
+                )
+                src_tier = pending.get("actualTier") or pending.get("tier") or "task-full"
+                c_hash, c_tier = _classify_corrected(
+                    ctx, corrected_command, pending["commandHash"], src_tier, tg, pending["headSha"],
+                    candidate_base=pending,
+                )
+                record_item = {
+                    "headSha": pending["headSha"],
+                    "tier": pending["tier"],
+                    "commandHash": pending["commandHash"],
+                    "exitCode": pending["exitCode"],
+                    "durationMs": pending["durationMs"],
+                    "failedAt": pending["failedAt"],
+                    "causeCategory": "invocation-error",
+                    "correctedCommandHash": c_hash,
+                    "correctedTier": c_tier,
+                    "reclassificationEvidenceSha256": ev_sha,
+                    "gateRevision": next_rev,
+                    "summary": summary.strip(),
+                    "preventionHint": prevention_hint.strip(),
+                    "diagnosedAt": now_utc(),
+                }
+                if pending.get("actualTier"):
+                    record_item["actualTier"] = pending["actualTier"]
+                tg["failureHistory"].append(record_item)
+                tg["pendingFailureDiagnosis"] = None
+            else:
+                candidates = [
+                    (i, f) for i, f in enumerate(tg.get("failureHistory") or [])
+                    if f.get("headSha") == head
+                    and f.get("causeCategory") not in CODE_DEFECT_CAUSES
+                    and f.get("causeCategory") != "invocation-error"
+                    and not _has_modern_capture(f)
+                ]
+                require(bool(candidates), "no eligible legacy non-code-defect failure on current HEAD to reclassify")
+                idx, old_rec = candidates[-1]
+                orig_cmd = old_rec.get("commandSummary")
+                if not (isinstance(orig_cmd, str) and orig_cmd.strip()):
+                    require(
+                        isinstance(original_command, str) and original_command.strip(),
+                        "LEGACY_ORIGINAL_COMMAND_REQUIRED: archived failureHistory record lacks commandSummary; pass --original-command matching its recorded commandHash",
+                    )
+                    orig_cmd = original_command.strip()
+                    cand_hashes = {command_hash(orig_cmd)}
+                    try:
+                        orig_spec = parse_final_gate_invocation(orig_cmd, None, cwd)
+                        cand_hashes.add(
+                            suite_identity_hash(
+                                orig_spec["cwd"], ctx["info"]["worktreeRoot"],
+                                orig_spec["argv"], orig_spec["env_overrides"],
+                            )
+                        )
+                        # Baseline archive hash compat for pre-expansion `env -S` records (C5).
+                        leg_cwd, leg_env, leg_argv = _peel_env_and_wrappers(
+                            orig_spec["exec_argv"], orig_spec["exec_cwd"], expand_env_split=False,
+                        )
+                        if leg_argv:
+                            merged_leg_env = dict(orig_spec["exec_env"])
+                            merged_leg_env.update(leg_env)
+                            cand_hashes.add(
+                                suite_identity_hash(
+                                    leg_cwd, ctx["info"]["worktreeRoot"], leg_argv, merged_leg_env,
+                                )
+                            )
+                    except ValueError:
+                        pass
+                    require(
+                        old_rec["commandHash"] in cand_hashes,
+                        "LEGACY_ORIGINAL_COMMAND_MISMATCH: --original-command does not match archived record commandHash",
+                    )
+                ev_sha = verify_legacy_evidence_file(
+                    evidence_file,
+                    exit_code=old_rec["exitCode"],
+                    duration_ms=old_rec["durationMs"],
+                    command=orig_cmd,
+                )
+                src_tier = old_rec.get("actualTier") or old_rec.get("tier") or "task-full"
+                c_hash, c_tier = _classify_corrected(
+                    ctx, corrected_command, old_rec["commandHash"], src_tier, tg, old_rec["headSha"],
+                    replace_idx=idx, candidate_base=old_rec,
+                )
+                record_item = dict(old_rec)
+                record_item["causeCategory"] = "invocation-error"
+                record_item["correctedCommandHash"] = c_hash
+                record_item["correctedTier"] = c_tier
+                record_item["reclassificationEvidenceSha256"] = ev_sha
+                record_item["gateRevision"] = next_rev
+                record_item["summary"] = summary.strip()
+                record_item["preventionHint"] = prevention_hint.strip()
+                record_item["diagnosedAt"] = now_utc()
+                tg["failureHistory"][idx] = record_item
+            return {
+                "diagnosed": True,
+                "reclassifiedLegacy": True,
+                "record": record_item,
+                "requiresNewHead": _has_head_code_defect(tg, record_item["headSha"]) is not None,
+                "nextAction": "Re-unlock final-gate and run the corrected command to verify recovery on current HEAD.",
+            }
+
         pending = tg.get("pendingFailureDiagnosis")
         require(isinstance(pending, dict), "no pending final-gate failure diagnosis to resolve")
         record_item = {
@@ -3113,11 +3219,27 @@ def record_failure_cause(cwd, *, category, summary, prevention_hint):
             "exitCode": pending["exitCode"],
             "durationMs": pending["durationMs"],
             "failedAt": pending["failedAt"],
+            "gateRevision": next_rev,
             "causeCategory": category,
             "summary": summary.strip(),
             "preventionHint": prevention_hint.strip(),
             "diagnosedAt": now_utc(),
         }
+        for opt_k in ("actualTier", "runId", "spawnFailureKind", "preExecUsageRejected", "outputEvidenceDigest"):
+            if opt_k in pending:
+                record_item[opt_k] = pending[opt_k]
+        if category == "invocation-error":
+            require(
+                bool(pending.get("runId")) and pending.get("preExecUsageRejected") is True,
+                "INVOCATION_ERROR_EVIDENCE_REQUIRED: category=invocation-error requires a managed activeRun with positive preExecUsageRejected proof (use --reclassify-legacy --evidence-file for legacy records)",
+            )
+            src_tier = pending.get("actualTier") or pending.get("tier") or "task-full"
+            c_hash, c_tier = _classify_corrected(
+                ctx, corrected_command, pending["commandHash"], src_tier, tg, pending["headSha"],
+                candidate_base=pending,
+            )
+            record_item["correctedCommandHash"] = c_hash
+            record_item["correctedTier"] = c_tier
         tg["failureHistory"].append(record_item)
         tg["pendingFailureDiagnosis"] = None
         requires_new_head = category in CODE_DEFECT_CAUSES or _has_head_code_defect(tg, pending["headSha"]) is not None
@@ -3128,7 +3250,11 @@ def record_failure_cause(cwd, *, category, summary, prevention_hint):
             "nextAction": (
                 "Fix the root cause, verify with focused tests, commit a new HEAD (and re-converge in CR if Stage 3), then unlock-final."
                 if requires_new_head
-                else "Environment/flaky issue recorded; stabilize environment then unlock-final to retry."
+                else (
+                    "Invocation error recorded; unlock-final and run the corrected command on current HEAD."
+                    if category == "invocation-error"
+                    else "Environment/flaky issue recorded; stabilize environment then unlock-final to retry."
+                )
             ),
         }
 

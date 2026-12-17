@@ -20,8 +20,8 @@ def is_pending_outbox(item):
     )
 
 
-def format_delivery(item):
-    """Single authoritative outbox wire view with serializedMessage, freshContext, and hostCall (C9)."""
+def format_delivery_projection(item):
+    """Strictly read-only outbox wire projection; NEVER derives or injects HMAC bind tokens (I-25a)."""
     if item is None:
         return None
     msg = encode(item["frozenPayload"])
@@ -44,6 +44,29 @@ def format_delivery(item):
     }
 
 
+format_delivery = format_delivery_projection
+
+
+def render_authorized_dispatch(repo, group, item):
+    """Authorized outbound dispatch renderer; derives HMAC header ONLY for dispatchRenderVersion >= 2 (I-25a)."""
+    if item is None:
+        return None
+    proj = format_delivery_projection(item)
+    msg = proj["serializedMessage"]
+    if item.get("kind") in ("dispatcher.init", "dispatcher.refresh") and item.get("dispatchRenderVersion", 1) >= 2:
+        from policy.stop_guard import format_dispatcher_bind_header
+        hdr = format_dispatcher_bind_header(
+            repo, group_id=group["groupId"], epoch=item["epoch"], outbox_id=item["outboxId"]
+        )
+        msg = hdr + "\n" + msg
+    proj["serializedMessage"] = msg
+    proj["hostCall"] = {
+        **proj["hostCall"],
+        "args": {**proj["hostCall"]["args"], "message": msg},
+    }
+    return proj
+
+
 def make_command_wake_outbox(group, command_id, op):
     """Build a single canonical command.wake outbox entry for the current active Dispatcher & epoch (C9)."""
     return {
@@ -53,6 +76,7 @@ def make_command_wake_outbox(group, command_id, op):
         "targetThreadId": group["activeDispatcherThreadId"],
         "epoch": group["epoch"],
         "commandId": command_id,
+        "ownerRole": "lead",
         "deliveryClientRequestId": str(uuid4()),
         "frozenPayload": {
             "kind": "command.wake",
@@ -80,6 +104,11 @@ def enqueue_refresh_outbox(group, *, reason="threshold", command_id=None):
         None,
     )
     if existing is not None:
+        if command_id is not None:
+            coalesced = existing.setdefault("coalescedCommandIds", [])
+            if command_id not in coalesced:
+                coalesced.append(command_id)
+            existing["ownerRole"] = "lead"
         return existing
     seq = int(group.get("refreshSeq", 0)) + 1
     group["refreshSeq"] = seq
@@ -87,7 +116,10 @@ def enqueue_refresh_outbox(group, *, reason="threshold", command_id=None):
         "outboxId": "ob-" + uuid4().hex[:12], "kind": "dispatcher.refresh",
         "businessKey": f"dispatcher.refresh:{group['groupId']}:e{epoch}:s{seq}",
         "targetThreadId": dispatcher, "epoch": epoch, "refreshSeq": seq,
-        "state": "pending", "freshContext": True, "deliveryClientRequestId": str(uuid4()),
+        "state": "pending", "freshContext": True, "dispatchRenderVersion": 2,
+        "ownerRole": "lead" if command_id is not None else "dispatcher",
+        "coalescedCommandIds": [command_id] if command_id is not None else [],
+        "deliveryClientRequestId": str(uuid4()),
         "frozenPayload": {
             "kind": "dispatcher.refresh", "groupId": group["groupId"],
             "epoch": epoch, "refreshSeq": seq, "reason": reason,
@@ -157,6 +189,7 @@ def rebind_lead_outbox(group):
                 "businessKey": o["businessKey"] + f":lead:{lead[:8]}",
                 "targetThreadId": lead,
                 "epoch": group["epoch"],
+                "ownerRole": "dispatcher",
                 "deliveryClientRequestId": str(uuid4()),
                 "frozenPayload": o["frozenPayload"],
                 "acked": False,

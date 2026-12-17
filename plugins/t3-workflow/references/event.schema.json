@@ -12,6 +12,7 @@
     "summary": {"type":"string","minLength":1,"maxLength":1500},
     "options": {"type":"array","minItems":2,"maxItems":8,"items":{"type":"string","minLength":1,"maxLength":600}},
     "recommendation": {"type":"string","minLength":1,"maxLength":600},
-    "retryable": {"type":"boolean"}
+    "retryable": {"type":"boolean"},
+    "decisionKind": {"type":"string","enum":["plan-approval","product-decision"]}
   }
 }

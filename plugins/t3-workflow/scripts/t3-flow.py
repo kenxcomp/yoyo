@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "model-settings"))
 from batches import host_selection, receipt_path
 from settings import Settings
-from communication import cards, delivery, evidence, group_cli, group_commands, groups, state
+from communication import cards, continuation, delivery, evidence, group_cli, group_commands, groups, state
 from communication.contracts import decode, encode, require, validate
 from communication.store import transaction
 from observability import record
@@ -70,6 +70,12 @@ def parser():
             c.add_argument("--file", required=True)
         if name == "result":
             c.add_argument("--incident", help="exception-specific JSON fields")
+            c.add_argument("--human-direct", action="store_true", help="publish human-direct continuation candidate")
+            c.add_argument("--op-key", help="caller-retained unique operation key for --human-direct")
+            c.add_argument("--receipt-id", help="explicit receiptId for read-only frozen replay")
+            c.add_argument("--pr-published", action="store_true", help="publish independent PR milestone receipt")
+            c.add_argument("--deliver", action="store_true", help="attempt atomic wake delivery after writing receipt")
+            c.add_argument("--no-send", action="store_true", help="disable external wake delivery (hostCall fallback)")
     c = commands.add_parser("audit-patch", help="check a frozen TDD role path list against a delegate commit")
     c.add_argument("--role", choices=("blue", "red"), required=True)
     c.add_argument("--candidate", required=True)
@@ -97,6 +103,36 @@ def measure(r, kind, direction, payload, *, role="coordinator", outcome="ok"):
            role=role, run=r.get("run"), batch=r["batch"], attempt=r.get("attempt", 1))
 
 
+def _emit_worker_delivery_meta(root, *, group_id, task_id, res, wake_kind, args):
+    rid = res["receiptId"]
+    pdig = res["payloadDigest"]
+    rstate = res.get("receiptState") or ("consumed" if res.get("alreadyConsumed") else "actionable")
+    meta = {
+        "receiptId": rid,
+        "payloadDigest": pdig,
+        "replayed": bool(res.get("replayed")),
+        "alreadyConsumed": bool(res.get("alreadyConsumed")),
+        "receiptState": rstate,
+        "reportAttestation": continuation.format_report_attestation(group_id, rid, pdig),
+    }
+    if getattr(args, "deliver", False) or getattr(args, "no_send", False):
+        if rstate == "consumed":
+            meta["delivery"] = {"status": "already_acked", "reason": "already_consumed", "receiptId": rid}
+        elif rstate != "actionable":
+            meta["delivery"] = {"status": "skipped", "reason": f"receipt_{rstate}", "receiptId": rid}
+        elif res.get("alreadyConsumed"):
+            meta["delivery"] = {"status": "already_acked", "reason": "already_consumed", "receiptId": rid}
+        else:
+            from communication import transport
+            meta["delivery"] = transport.deliver_worker_wake(
+                root, group_id=group_id, task_id=task_id, receipt_id=rid,
+                receipt_digest=pdig, wake_kind=wake_kind,
+                request_id=(res.get("record") or {}).get("request") or getattr(args, "request", None),
+                no_send=bool(getattr(args, "no_send", False)),
+            )
+    sys.stderr.write("T3_FLOW_DELIVERY_JSON=" + encode(meta) + "\n")
+
+
 def worker(root, args, head, current):
     meta = current["taskMeta"]
     route = meta["modelConfig"]["_routing"]
@@ -105,10 +141,23 @@ def worker(root, args, head, current):
     scope_coord = route["thread"] if group_id else meta["coordinatorThreadId"]
     # I-3 & I-9: grouped worker checkpoint NEVER writes to t3-flow-v1 (uses LOCK_SH + sidecar LOCK_EX).
     write_flow = (args.op == "checkpoint") and not group_id
+    pending_delivery = None
+    out_val = None
     with transaction(root, scope_coord, task, write=write_flow) as r:
         cmd = r["command"]
-        require(args.request == cmd["request"] and args.thread == r["thread"] == meta["taskThreadId"]
-                and str(root) == r["worker"] and not r.get("event"), "unbound or closed request")
+        if args.op != "result" or not group_id:
+            require(args.request == cmd["request"] and args.thread == r["thread"] == meta["taskThreadId"]
+                    and str(root) == r["worker"] and not r.get("event"), "unbound or closed request")
+        else:
+            require(args.thread == r["thread"] == meta["taskThreadId"] and str(root) == r["worker"],
+                    "unbound worker thread or worktree")
+            in_history = any(h.get("request") == args.request for h in (r.get("history") or []))
+            require(args.request == cmd["request"] or in_history or bool(args.receipt_id),
+                    "unknown request for task")
+            if not (args.human_direct or args.pr_published or args.receipt_id or in_history):
+                existing_normal = continuation.normal_result_path(root, group_id, task, args.request)
+                if r.get("event") and not existing_normal.is_file():
+                    require(False, "unbound or closed request")
         if args.op == "checkpoint":
             require(r.get("run") and r.get("authorized"), "unbound or unauthorized checkpoint")
             state.check_checkout(root, r, head)
@@ -134,29 +183,194 @@ def worker(root, args, head, current):
             card = cards.context_card(cmd, state.project(checked, "stage" + str(stage), wake=wake_target),
                                       critical=r.get("strategy") == "critical", recovery=r.get("recoveryTest"),
                                       routine=r.get("routine", False), group_id=r.get("groupId"),
-                                      pr_prefix=pr_prefix)
+                                      pr_prefix=pr_prefix,
+                                      render_version=int(r.get("dispatchRenderVersion") or 1))
             measure(r, "script", "in", card, role="host")
             return card
-        event = {k: cmd[k] for k in ("v", "stage", "task", "request")}
-        event["head"] = head
-        if args.incident:
-            extra = read(args.incident)
-            require(set(extra) <= {"event", "summary", "options", "recommendation", "retryable"},
-                    "invalid incident fields")
-            event.update(extra, evidenceRef="incident")
-        else:
-            final = r["direct"] or "standard" in r or cmd["stage"] == 3
-            ref = "delivery" if final else ("plan" if cmd["stage"] == 1 else "calibration")
-            event.update(event="task.completed" if final else "stage.completed", evidenceRef=ref)
-            state.verify_success(r, event)
-        validate("event", event)
-        if group_id:
-            group_commands.write_result_sidecar(
-                root, group_id=group_id, task_id=task, request_id=cmd["request"],
-                event=event, worker_thread=args.thread,
+        if group_id and args.op == "result":
+            is_archived = (args.request != cmd["request"]) and any(
+                h.get("request") == args.request for h in (r.get("history") or [])
             )
-        measure(r, "result", "out", event, role="host")
-        return event
+        else:
+            is_archived = False
+        if group_id and args.receipt_id:
+            # Disk-kind-driven --receipt-id replay: NEVER infer wake_kind or output shape from CLI flags (C16).
+            rpath, existing = continuation.find_receipt_by_id(root, group_id, args.receipt_id)
+            require(rpath is not None and isinstance(existing, dict), "unknown receiptId for task")
+            is_pub = rpath.stem.startswith(f"pub-{group_id}-") or existing.get("kind") == "pr.published"
+            is_cont = rpath.stem.startswith(f"cont-{group_id}-") or existing.get("kind") == "continuation"
+            kind_hint = "pr.published" if is_pub else ("continuation" if is_cont else "result")
+            existing = continuation.validate_receipt_shape(existing, kind_hint=kind_hint)
+            require(
+                existing.get("groupId") == group_id
+                and existing.get("taskId") == task
+                and continuation._receipt_belongs_to_record_or_history(existing, r),
+                "unknown receiptId for task",
+            )
+            rid = existing.get("receiptId") or rpath.stem
+            if is_pub:
+                pdig = existing.get("payloadDigest") or continuation.canonical_payload_digest(existing)
+                stdout_payload = existing.get("stdoutPayload") or {
+                    "kind": "pr.published", "groupId": group_id, "taskId": task,
+                    "request": existing.get("request") or args.request,
+                    "stage": existing.get("stage", cmd["stage"]),
+                    "head": existing["head"], "prUrl": existing["prUrl"],
+                    "branch": existing.get("branch") or r["branch"],
+                    "targetBranch": existing.get("targetBranch") or meta["targetBranch"],
+                    "receiptId": rid, "payloadDigest": pdig,
+                }
+                res = {
+                    "path": str(rpath), "receiptId": rid, "payloadDigest": pdig,
+                    "replayed": True, "alreadyConsumed": continuation._already_consumed_for_receipt(existing, r),
+                    "record": existing, "stdout": stdout_payload,
+                }
+                pending_delivery = (res, "publication")
+                out_val = res["stdout"]
+            elif is_cont:
+                pdig = existing.get("payloadDigest") or continuation.canonical_payload_digest(existing.get("event") or existing)
+                res = {
+                    "path": str(rpath), "receiptId": rid, "payloadDigest": pdig,
+                    "replayed": True, "alreadyConsumed": continuation._already_consumed_for_receipt(existing, r),
+                    "record": existing, "event": existing["event"],
+                }
+                pending_delivery = (res, "continuation")
+                out_val = res["event"]
+            else:
+                pdig = existing.get("payloadDigest") or continuation.canonical_payload_digest(existing.get("event") or existing)
+                res = {
+                    "path": str(rpath), "receiptId": rid, "payloadDigest": pdig,
+                    "replayed": True, "alreadyConsumed": continuation._already_consumed_for_receipt(existing, r),
+                    "record": existing, "event": existing["event"],
+                }
+                pending_delivery = (res, "result")
+                out_val = res["event"]
+        elif group_id and is_archived:
+            # Strict read-only replay for archived requests — NEVER fall through and write under cmd["request"] (C15).
+            if args.pr_published:
+                if args.human_direct:
+                    require(isinstance(args.op_key, str) and args.op_key.strip(),
+                            "archived --pr-published --human-direct replay requires --op-key or --receipt-id")
+                    pp = continuation.pub_receipt_path(root, group_id, task, continuation.op_key_hash(args.request, args.op_key.strip()))
+                    require(pp.is_file() and not pp.is_symlink(), "archived publication receipt not found")
+                    existing = continuation.read_private_json(pp)
+                    require(isinstance(existing, dict) and existing.get("taskId") == task and existing.get("groupId") == group_id,
+                            "invalid archived publication receipt")
+                else:
+                    rdir = continuation.receipts_dir(root)
+                    matches = []
+                    if rdir.is_dir():
+                        for pp in sorted(rdir.glob(f"pub-{group_id}-{continuation._task_dig(task)}-*.json")):
+                            if pp.is_symlink():
+                                continue
+                            try:
+                                d = continuation.read_private_json(pp)
+                            except Exception:
+                                continue
+                            if isinstance(d, dict) and d.get("request") == args.request and not d.get("humanDirect"):
+                                matches.append((pp, d))
+                    require(len(matches) == 1, "archived publication receipt not found; pass --receipt-id")
+                    pp, existing = matches[0]
+                pub_res = {
+                    "path": str(pp), "receiptId": existing.get("receiptId") or pp.stem,
+                    "payloadDigest": existing["payloadDigest"], "replayed": True,
+                    "alreadyConsumed": continuation._already_consumed_for_receipt(existing, r),
+                    "record": existing, "stdout": existing["stdoutPayload"],
+                }
+                pending_delivery = (pub_res, "publication")
+                out_val = pub_res["stdout"]
+            elif args.human_direct:
+                require(isinstance(args.op_key, str) and args.op_key.strip(),
+                        "archived --human-direct replay requires --op-key or --receipt-id")
+                cp = continuation.cont_receipt_path(root, group_id, task, args.request, args.op_key.strip())
+                require(cp.is_file() and not cp.is_symlink(), "archived continuation receipt not found")
+                existing = continuation.read_private_json(cp)
+                require(isinstance(existing, dict) and existing.get("taskId") == task and existing.get("groupId") == group_id,
+                        "invalid archived continuation receipt")
+                pdig = existing.get("payloadDigest") or continuation.canonical_payload_digest(existing.get("event") or {})
+                res = {
+                    "path": str(cp), "receiptId": existing.get("receiptId") or cp.stem,
+                    "payloadDigest": pdig, "replayed": True, "alreadyConsumed": True,
+                    "record": existing, "event": existing["event"],
+                }
+                pending_delivery = (res, "continuation")
+                out_val = res["event"]
+            else:
+                np, existing = continuation.find_active_normal_result(root, group_id, task, args.request, r)
+                require(np is not None and isinstance(existing, dict), "archived result sidecar not found")
+                require(existing.get("taskId") == task and existing.get("groupId") == group_id,
+                        "invalid archived result sidecar")
+                pdig = existing.get("payloadDigest") or continuation.canonical_payload_digest(existing.get("event") or {})
+                res = {
+                    "path": str(np), "receiptId": existing.get("receiptId") or np.stem,
+                    "payloadDigest": pdig, "replayed": True, "alreadyConsumed": True,
+                    "record": existing, "event": existing["event"],
+                }
+                pending_delivery = (res, "result")
+                out_val = res["event"]
+        elif group_id and args.pr_published:
+            cr = current.get("crState") or {}
+            require(meta.get("publishAuthorized") is True, "task is not publishAuthorized")
+            require(cr.get("publishStatus") == "published", "crState.publishStatus is not published")
+            pr_url = continuation.validate_pr_url(cr.get("prUrl"))
+            pub_res = continuation.publish_pr_milestone(
+                root, group_id=group_id, group_scope_id=scope_coord, task_id=task,
+                request_id=args.request, worker_thread=args.thread, stage=cmd["stage"],
+                head=head, pr_url=pr_url, branch=r["branch"], target_branch=meta["targetBranch"],
+                record=r, human_direct=bool(args.human_direct), op_key=args.op_key,
+                receipt_id=None,
+            )
+            pending_delivery = (pub_res, "publication")
+            out_val = pub_res["stdout"]
+        else:
+            event = {k: cmd[k] for k in ("v", "stage", "task", "request")}
+            event["head"] = head
+            if args.incident:
+                extra = read(args.incident)
+                require(set(extra) <= {"event", "summary", "options", "recommendation", "retryable", "decisionKind"},
+                        "invalid incident fields")
+                event.update(extra, evidenceRef="incident")
+            else:
+                final = r["direct"] or "standard" in r or cmd["stage"] == 3
+                ref = "delivery" if final else ("plan" if cmd["stage"] == 1 else "calibration")
+                event.update(event="task.completed" if final else "stage.completed", evidenceRef=ref)
+                state.verify_success(r, event)
+            validate("event", event)
+            if group_id:
+                pub_pr = continuation.published_pr_url(current) if event["event"] == "task.completed" else None
+                if args.human_direct:
+                    res = continuation.publish_human_direct_event(
+                        root, group_id=group_id, group_scope_id=scope_coord, task_id=task,
+                        request_id=cmd["request"], worker_thread=args.thread,
+                        op_key=args.op_key, event=event, record=r, receipt_id=args.receipt_id,
+                        pr_url=pub_pr,
+                    )
+                    wkind = "continuation"
+                else:
+                    res = continuation.publish_normal_result(
+                        root, group_id=group_id, group_scope_id=scope_coord, task_id=task,
+                        request_id=cmd["request"], worker_thread=args.thread,
+                        event=event, record=r, receipt_id=args.receipt_id,
+                        pr_url=pub_pr,
+                    )
+                    wkind = "result"
+                pending_delivery = (res, wkind)
+                event = res["event"]
+            measure(r, "result", "out", event, role="host")
+            out_val = event
+        if pending_delivery is not None:
+            p_res, _p_wkind = pending_delivery
+            if "receiptState" not in p_res and isinstance(p_res.get("record"), dict):
+                p_res["receiptState"] = continuation.classify_receipt_state(
+                    p_res["record"], r, receipt_id=p_res.get("receiptId"),
+                    current_pr_url=continuation.published_pr_url(current),
+                    current_head=head,
+                )
+    # Run outbound wake delivery & stderr attestation strictly OUTSIDE flow_store lock (I-20).
+    if pending_delivery is not None:
+        res_obj, wkind = pending_delivery
+        _emit_worker_delivery_meta(root, group_id=group_id, task_id=task, res=res_obj,
+                                   wake_kind=wkind, args=args)
+    return out_val
 
 
 def delegate_selection(settings, batch, role):
@@ -203,11 +417,13 @@ def read_result(args, r):
     return event
 
 
-def coordinator(root, args, r, event, *, group=None, launch_obj=None, resolution_text=None):
+def coordinator(root, args, r, event, *, group=None, launch_obj=None, resolution_text=None,
+                authorized_by=None, legacy_plan_confirmed=False):
     if args.op == "status":
         require(r, "no request")
         out = {k: r[k] for k in ("version", "groupId", "groupScopeId", "targetRef", "stream", "prPrefix",
                                  "command", "host", "batch", "attempt", "thread", "run", "worker", "event",
+                                 "receipt", "sidecarReceiptId", "pauseKind", "planGuard",
                                  "receivedHead", "strategy", "assessmentStatus", "standard", "review",
                                  "routine", "freshContext") if k in r}
         if r.get("version") == 2 and "standard" in r:
@@ -235,7 +451,8 @@ def coordinator(root, args, r, event, *, group=None, launch_obj=None, resolution
                                    batch=args.batch, stage=args.stage, tier=args.tier,
                                    launch=launch, fresh_context=args.fresh_context,
                                    retry=args.retry, approve=args.approve_plan, channel=args.channel,
-                                   resolution=res_txt, group=group)
+                                   resolution=res_txt, group=group, authorized_by=authorized_by,
+                                   legacy_plan_confirmed=legacy_plan_confirmed)
         if route:
             r.update(route)
         r["attempt"] = r.get("attempt", 0) + 1 if args.retry else 1
@@ -247,7 +464,8 @@ def coordinator(root, args, r, event, *, group=None, launch_obj=None, resolution
                              observed=read(args.selection) if args.selection else None)
     return delivery.consume(r, event, host=host, thread=args.thread, run=args.run,
                             channel=args.channel, idle=args.idle, status=args.status,
-                            publication=read(args.publication) if args.publication else None)
+                            publication=read(args.publication) if args.publication else None,
+                            repo=root)
 
 
 def observe(args, r, result, event):
@@ -315,6 +533,7 @@ def _run_fenced_flow(root, args):
                 require(r.get("version") == 2 and r.get("groupId") == group_id,
                         "cannot mix legacy v1 record with grouped v2 write")
             event = read_result(args, r) if args.op == "consume" else None
+            fence_meta = {}
             group_commands.check_flow_write_fence(
                 live_group, r, op=args.op, group_id=group_id,
                 dispatcher_thread=args.dispatcher_thread,
@@ -330,9 +549,12 @@ def _run_fenced_flow(root, args):
                 task_id=args.task, launch_obj=launch_obj,
                 resolution_text=resolution_text, repo=root,
                 event=event, channel=getattr(args, "channel", None),
+                out_meta=fence_meta,
             )
             result = coordinator(root, args, r, event, group=live_group,
-                                 launch_obj=launch_obj, resolution_text=resolution_text)
+                                 launch_obj=launch_obj, resolution_text=resolution_text,
+                                 authorized_by=fence_meta.get("authorizedBy"),
+                                 legacy_plan_confirmed=fence_meta.get("legacyPlanConfirmed", False))
     observe(args, r, result, event)
     return result
 

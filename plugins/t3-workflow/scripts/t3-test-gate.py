@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 
 from communication.contracts import encode
 from observability.quality import record_quality
-from policy import test_gate
+from policy import invocation_error, test_gate
 
 BLOCK_EXIT_CODE = 42
 
@@ -240,36 +240,31 @@ def cmd_run(args):
 
     started = time.monotonic()
     exec_rc = 127
+    spawn_failure_kind = None
+    pre_exec_usage_rejected = None
+    output_evidence_digest = None
+    duration_ms = 0
     try:
         if managed_final and final_spec is not None:
             run_env = dict(os.environ)
             run_env.update(final_spec["exec_env"])
-            proc = subprocess.Popen(
+            run_res = invocation_error.run_managed_with_tee(
                 final_spec["exec_argv"],
                 cwd=final_spec["exec_cwd"],
                 env=run_env,
-                shell=False,
                 start_new_session=True,
+                runner=invocation_error.detect_runner(exec_argv=final_spec["exec_argv"]),
+                on_started=lambda pgid: test_gate.update_active_run_pgid(target_wt, run_id=run_id, pgid=pgid),
             )
-            child_pgid = proc.pid
-            test_gate.update_active_run_pgid(target_wt, run_id=run_id, pgid=child_pgid)
-
-            def _forward_signal(signum, _frame):
-                try:
-                    os.killpg(child_pgid, signum)
-                except OSError:
-                    pass
-
-            prev_term = signal.signal(signal.SIGTERM, _forward_signal)
-            prev_int = signal.signal(signal.SIGINT, _forward_signal)
-            try:
-                exec_rc = proc.wait()
-            finally:
-                signal.signal(signal.SIGTERM, prev_term)
-                signal.signal(signal.SIGINT, prev_int)
+            exec_rc = run_res["exitCode"]
+            duration_ms = run_res["durationMs"]
+            spawn_failure_kind = run_res["spawnFailureKind"]
+            pre_exec_usage_rejected = run_res["preExecUsageRejected"]
+            output_evidence_digest = run_res["outputEvidenceDigest"]
         elif argv is not None:
             proc = subprocess.run(argv, cwd=args.cwd, shell=False)
             exec_rc = proc.returncode
+            duration_ms = max(0, int((time.monotonic() - started) * 1000))
         else:
             bash_bin = shutil.which("bash")
             if bash_bin:
@@ -277,10 +272,11 @@ def cmd_run(args):
             else:
                 proc = subprocess.run(cmd_str, cwd=args.cwd, shell=True)
             exec_rc = proc.returncode
+            duration_ms = max(0, int((time.monotonic() - started) * 1000))
     except OSError as exc:
         sys.stderr.write(f"t3-test-gate: failed to execute command: {exc}\n")
         exec_rc = 127
-    duration_ms = max(0, int((time.monotonic() - started) * 1000))
+        duration_ms = max(0, int((time.monotonic() - started) * 1000))
 
     if managed_final and run_id is not None:
         settled = test_gate.settle_active_run(
@@ -292,6 +288,9 @@ def cmd_run(args):
             exit_code=exec_rc,
             duration_ms=duration_ms,
             final_check=bool(args.final_check),
+            spawn_failure_kind=spawn_failure_kind,
+            pre_exec_usage_rejected=pre_exec_usage_rejected,
+            output_evidence_digest=output_evidence_digest,
         )
         if settled.get("planningBaseline"):
             if tier in ("focused", "task-full", "repo-wide"):
@@ -321,7 +320,7 @@ def cmd_run(args):
                 "Because prior focused tests passed, final-gate lease has been revoked and root-cause diagnosis is REQUIRED.\n"
                 "Record cause before re-unlocking or delivering:\n"
                 f"  python3 -B \"{Path(__file__).resolve()}\" record-failure-cause "
-                "--category focused-scope-gap|cross-module-regression|red-spec-mismatch|flaky-or-env|stale-fixture-or-state "
+                "--category focused-scope-gap|cross-module-regression|red-spec-mismatch|flaky-or-env|stale-fixture-or-state|invocation-error "
                 "--summary \"<why focused tests missed this>\" --prevention \"<how to prevent>\"\n"
             )
             return exec_rc
@@ -387,6 +386,7 @@ def cmd_unlock_final(args):
         max_runs=args.max_runs,
         ttl_seconds=args.ttl,
         cr_base=args.base,
+        target_command=args.target_command,
     )
     print(encode(res))
     return 0
@@ -447,6 +447,10 @@ def cmd_record_failure_cause(args):
         category=args.category,
         summary=args.summary,
         prevention_hint=args.prevention,
+        corrected_command=args.corrected_command,
+        reclassify_legacy=bool(args.reclassify_legacy),
+        evidence_file=args.evidence_file,
+        original_command=args.original_command,
     )
     if ctx:
         _emit_quality(
@@ -524,6 +528,7 @@ def build_parser():
     c.add_argument("--max-runs", type=int, default=4)
     c.add_argument("--ttl", type=int, default=0)
     c.add_argument("--base", help="CR base ref override when verifying stage3-final")
+    c.add_argument("--target-command", help="Optional target command when unlocking repo-wide recovery")
 
     c = sub.add_parser("grant-override", help="Explicit audited override lease for current HEAD")
     c.add_argument("--cwd", default=os.getcwd())
@@ -551,6 +556,10 @@ def build_parser():
     c.add_argument("--category", choices=test_gate.FAILURE_CAUSES, required=True)
     c.add_argument("--summary", required=True)
     c.add_argument("--prevention", required=True)
+    c.add_argument("--corrected-command", help="Required corrected command for category=invocation-error")
+    c.add_argument("--reclassify-legacy", action="store_true", help="Reclassify legacy failure lacking captured evidence")
+    c.add_argument("--evidence-file", help="Path to pre-execution rejection proof file for --reclassify-legacy")
+    c.add_argument("--original-command", help="Original failed command matching archived commandHash when commandSummary is absent")
 
     c = sub.add_parser("mark-delegate", help="Write short-lived dispatch marker for immediate worktree delegate inheritance")
     c.add_argument("--cwd", default=os.getcwd())

@@ -12,6 +12,12 @@ with decision.required.
 When authorized, activate, commit the plan separately, recheck Trellis freshness (activated/done),
 patch taskDir/planDocRef and planCommitSha. Require clean tree and check-stage-ready --for stage2.
 Return stage.completed. STOP before implementation."""
+PLAN_V2 = """Set stage1-planning. Trellis: /t3-tri-plan. Activate only when authorized. Otherwise obtain approved written
+design and acceptance plan. Record taskDir or planDocRef. Planning-only: pause before activation
+with decision.required (set "decisionKind": "plan-approval" in the incident JSON when requesting plan approval).
+When authorized, activate, commit the plan separately, recheck Trellis freshness (activated/done),
+patch taskDir/planDocRef and planCommitSha. Require clean tree and check-stage-ready --for stage2.
+Return stage.completed. STOP before implementation."""
 DIRECT = """Small direct only. Set stage2-implementing. Implement and verify all required evidence
 on clean HEAD, no plan/TDD/CR loop. Follow references/delivery.md for final checks, authorized
 publication and task.completed. Never auto-clean."""
@@ -26,7 +32,7 @@ def _pr_prefix_note(pr_prefix):
     return f'PR title prefix required: {pr_prefix} (format PR title as "{pr_prefix} <title>").'
 
 
-def message(command, launch=None, resolution=None, *, group_id=None, pr_prefix=""):
+def message(command, launch=None, resolution=None, *, group_id=None, pr_prefix="", render_version=1):
     if command["op"] == "stage.resume":
         return (encode(command) + "\nFrom installed t3-branch-coordinator's real skill root, run "
                 'python3 -B ../../scripts/t3-flow.py context --request <request> --thread <your-id> '
@@ -39,9 +45,10 @@ def message(command, launch=None, resolution=None, *, group_id=None, pr_prefix="
             parts = [encode(command), BOOT, encode(launch), instruction]
             if pr_note:
                 parts.append(pr_note)
-            parts.append(receipt(command, group_id=group_id))
+            parts.append(receipt(command, group_id=group_id, render_version=render_version))
             return "\n".join(parts)
-        procedure = DIRECT if launch["meta"]["workflowTier"] == "small-direct" else PLAN
+        plan_card = PLAN_V2 if render_version >= 2 else PLAN
+        procedure = DIRECT if launch["meta"]["workflowTier"] == "small-direct" else plan_card
         if launch.get("routine") and launch["meta"]["hasTrellis"]:
             procedure += (" For a new Trellis task use commit-phase0 --routine. "
                           "After canonical assembly follow next-review. If risk rises, "
@@ -51,16 +58,32 @@ def message(command, launch=None, resolution=None, *, group_id=None, pr_prefix="
         parts = [encode(command), BOOT, encode(launch), procedure]
         if pr_note:
             parts.append(pr_note)
-        parts.append(receipt(command, group_id=group_id))
+        parts.append(receipt(command, group_id=group_id, render_version=render_version))
         return "\n".join(parts)
     if resolution:
         return "\n".join((encode(command), "Continue this stage only. Recheck side effects first. "
-                          "No expansion of authority.", resolution, receipt(command, group_id=group_id)))
-    return "\n".join((encode(command), APPROVAL, receipt(command, group_id=group_id)))
+                          "No expansion of authority.", resolution,
+                          receipt(command, group_id=group_id, render_version=render_version)))
+    return "\n".join((encode(command), APPROVAL, receipt(command, group_id=group_id, render_version=render_version)))
 
 
-def receipt(command, *, group_id=None):
+def receipt(command, *, group_id=None, render_version=1):
     if group_id:
+        if render_version >= 2:
+            wake_step = (
+                "pass --deliver to auto-wake the live active Dispatcher (if it emits a hostCall fallback, "
+                "execute hostCall and run its ackCommand) — NEVER send raw results to a stale coordinator ID. "
+                "Echo the emitted [t3-report:...] token verbatim in your final assistant reply. "
+            )
+            if command["channel"] == "output":
+                return (f'Generate JSON and sidecar with scripts/t3-flow.py result '
+                        f'--request {command["request"]} --thread <your-id> --deliver, return via t3_submit_output(json), '
+                        f'{wake_step}'
+                        "For decisions/blockers/failures see references/incident.md. End turn.")
+            return (f'Write and deliver the result sidecar with scripts/t3-flow.py result '
+                    f'--request {command["request"]} --thread <your-id> --deliver, '
+                    f'{wake_step}'
+                    "For decisions/blockers/failures see references/incident.md. End turn.")
         wake_step = (
             f'then resolve the live active Dispatcher with scripts/t3-flow.py group wake '
             f'--group {group_id} --kind result --task {command["task"]} --request {command["request"]} '
@@ -84,7 +107,7 @@ def receipt(command, *, group_id=None):
             "For decisions/blockers/failures see references/incident.md. End turn.")
 
 
-def context_card(command, projection, *, critical=False, recovery=False, routine=False, group_id=None, pr_prefix=""):
+def context_card(command, projection, *, critical=False, recovery=False, routine=False, group_id=None, pr_prefix="", render_version=1):
     stage = command["stage"]
     text = (ROOT / "references" / f"stage{stage}.md").read_text(encoding="utf-8")
     if routine and stage == 3:
@@ -96,4 +119,7 @@ def context_card(command, projection, *, critical=False, recovery=False, routine
         text += "\nRequire a passed recovery test in verifiedTests as recovery:<test and evidence>."
     if pr_prefix and stage == 3:
         text += "\n" + _pr_prefix_note(pr_prefix)
-    return "\n".join([encode(projection), f'CR_LOOP_TIER={command["tier"]}', text, receipt(command, group_id=group_id)])
+    return "\n".join([
+        encode(projection), f'CR_LOOP_TIER={command["tier"]}', text,
+        receipt(command, group_id=group_id, render_version=render_version),
+    ])

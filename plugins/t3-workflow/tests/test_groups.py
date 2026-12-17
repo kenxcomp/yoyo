@@ -358,9 +358,14 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
                    "--run", "run-2", "--worker", str(wt),
                    "--group", gid, "--dispatcher-thread", "D2", "--epoch", "2")
         # Worker context projects live active Dispatcher D2 without mutating disk taskMeta (I-2)
+        # AND propagates persisted dispatchRenderVersion=2 into Stage 2/3 context cards.
         ctx = run_cmd([sys.executable, "-B", str(FLOW), "context", "--request", req2, "--thread", "worker-1"],
                       wt, env=self.env).stdout
         self.assertIn('"coordinatorThreadId":"D2"', ctx)
+        self.assertIn("--deliver", ctx)
+        self.assertIn("ackCommand", ctx)
+        self.assertIn("[t3-report:...]", ctx)
+        self.assertNotIn("group wake", ctx)
         self.assertEqual(json.loads(Path(wf_file).read_text())["taskMeta"]["coordinatorThreadId"], "D1")
 
     # ---- I-4 / I-5: Closed contracts & anti-ping-pong ----
@@ -598,7 +603,15 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
         refresh_seq = res["refreshOutbox"]["refreshSeq"]
         refresh_crid = res["refreshOutbox"]["deliveryClientRequestId"]
 
-        # Worker A finishes while refresh is state="pending" -> carries pre-frozen refresh
+        # v2 dispatcher.refresh (dispatchRenderVersion >= 2) is intentionally skipped by legacy read-only wake() (I-25a/D3)
+        w_v2 = groups.wake(self.repo, group_id=gid, task_id="task-A", request_id="req-A")
+        self.assertFalse(w_v2["carriedRefresh"])
+        self.assertNotEqual(w_v2["clientRequestId"], refresh_crid)
+        # Legacy v1 pre-upgrade refresh (dispatchRenderVersion omitted / 1) still carries while state="pending" (I-17)
+        with groups.group_transaction(self.repo, "refs/heads/main", write=True) as g_mut:
+            for ob in g_mut.get("outbox") or []:
+                if ob.get("refreshSeq") == refresh_seq:
+                    ob.pop("dispatchRenderVersion", None)
         w_a = groups.wake(self.repo, group_id=gid, task_id="task-A", request_id="req-A")
         self.assertTrue(w_a["carriedRefresh"])
         self.assertTrue(w_a["freshContext"])
@@ -1813,6 +1826,19 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
             wt, env=self.env,
         ).stdout
         self.assertIn("PR title prefix required: [v1.6.0-beta]", ctx_updated)
+        # Active v2 dispatch propagates dispatchRenderVersion=2 into Stage 3 context card.
+        self.assertIn("--deliver", ctx_updated)
+        self.assertIn("[t3-report:...]", ctx_updated)
+        self.assertNotIn("group wake", ctx_updated)
+        # Legacy dispatch without dispatchRenderVersion (or version 1) retains v1 receipt instructions.
+        with store.transaction(self.repo, b160["groupScopeId"], "ms-task-1", write=True) as rec_leg:
+            rec_leg.pop("dispatchRenderVersion", None)
+        ctx_legacy = run_cmd(
+            [sys.executable, "-B", str(FLOW), "context", "--request", "req-ms-3", "--thread", "w-ms-1"],
+            wt, env=self.env,
+        ).stdout
+        self.assertIn("group wake", ctx_legacy)
+        self.assertNotIn("[t3-report:...]", ctx_legacy)
 
         groups.bootstrap(
             self.repo, target_ref="main", stream="v1.6.0", pr_prefix="",

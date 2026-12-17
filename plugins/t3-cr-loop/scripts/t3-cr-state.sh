@@ -6090,36 +6090,120 @@ cmd_verify_final_gate() {
       if (defined $tg->{activeRun}) { print "ACTIVE_RUN\n"; exit 0; }
       if (defined $tg->{pendingFailureDiagnosis}) { print "PENDING\n"; exit 0; }
       my $fh_list = ref($tg->{failureHistory}) eq "ARRAY" ? $tg->{failureHistory} : [];
-      my %fail_by_suite;
-      for my $item (@$fh_list) {
+      my %TRANK = ("non-test" => 0, "focused" => 1, "task-full" => 2, "repo-wide" => 3);
+      my $max_tier = sub {
+        my ($a, $b) = @_;
+        return (($TRANK{$b // ""} // 0) > ($TRANK{$a // ""} // 0)) ? $b : $a;
+      };
+      my $rev_of = sub {
+        my ($r) = @_;
+        return (defined $r->{gateRevision} && $r->{gateRevision} =~ /\A[0-9]+\z/) ? int($r->{gateRevision}) : undef;
+      };
+      my $fts_of = sub { my ($r) = @_; return $r->{diagnosedAt} // $r->{failedAt} // ""; };
+      my $cmp_ord = sub {
+        my ($r1, $i1, $r2, $i2) = @_;
+        my ($v1, $v2) = ($rev_of->($r1), $rev_of->($r2));
+        my ($h1, $h2) = (defined($v1) ? 1 : 0, defined($v2) ? 1 : 0);
+        return ($h1 <=> $h2) || (($v1 // -1) <=> ($v2 // -1)) || ($fts_of->($r1) cmp $fts_of->($r2)) || ($i1 <=> $i2);
+      };
+      my (@inv, @real);
+      for my $i (0 .. $#$fh_list) {
+        my $item = $fh_list->[$i];
         next unless ref($item) eq "HASH" && ($item->{headSha} // "") eq $ARGV[1];
         my $cat = $item->{causeCategory} // "";
         if ($cat eq "focused-scope-gap" || $cat eq "cross-module-regression" || $cat eq "red-spec-mismatch") {
           print "CODE_DEFECT:$cat\n";
           exit 0;
         }
-        my $ch = $item->{commandHash} // "";
-        my $ts = $item->{diagnosedAt} // $item->{failedAt} // "";
-        $fail_by_suite{$ch} = $ts if !exists($fail_by_suite{$ch}) || $ts gt $fail_by_suite{$ch};
+        if ($cat eq "invocation-error") { push @inv, [$i, $item]; }
+        else { push @real, [$i, $item]; }
       }
       if ($ARGV[2] eq "1") {
         my $vr = ref($tg->{verifiedFullRuns}) eq "ARRAY" ? $tg->{verifiedFullRuns} : [];
-        my %pass_by_suite;
-        my $pass_cnt = 0;
-        for my $r (@$vr) {
-          next unless ref($r) eq "HASH" && ($r->{headSha} // "") eq $ARGV[1];
-          $pass_cnt++;
-          my $ch = $r->{commandHash} // "";
-          my $ts = $r->{recordedAt} // "";
-          $pass_by_suite{$ch} = $ts if !exists($pass_by_suite{$ch}) || $ts gt $pass_by_suite{$ch};
-        }
-        if ($pass_cnt == 0) {
+        my @passes = grep { ref($_) eq "HASH" && ($_->{headSha} // "") eq $ARGV[1] } @$vr;
+        if (!@passes) {
           print "MISSING_VERIFIED_RUN\n";
           exit 0;
         }
-        for my $ch (keys %fail_by_suite) {
-          my $pts = $pass_by_suite{$ch} // "";
-          if (!length($pts) || $pts lt $fail_by_suite{$ch}) {
+        my %edges;
+        for my $p (@inv) {
+          my $src = $p->[1]{commandHash} // "";
+          push @{$edges{$src}}, $p;
+        }
+        for my $src (keys %edges) {
+          @{$edges{$src}} = sort { $cmp_ord->($a->[1], $a->[0], $b->[1], $b->[0]) } @{$edges{$src}};
+        }
+        my @obs;
+        for my $p (@inv) {
+          my ($cur_i, $cur) = @$p;
+          my %vis;
+          my $req_tier = $cur->{actualTier} // $cur->{tier} // "task-full";
+          my $max_rev  = $rev_of->($cur);
+          my $max_ts   = $fts_of->($cur);
+          my $depth    = 0;
+          while (1) {
+            my $src = $cur->{commandHash} // "";
+            my $tgt = $cur->{correctedCommandHash} // "";
+            if (!length($tgt)) { print "INVOCATION_CHAIN_CYCLE\n"; exit 0; }
+            if ($vis{$src} || $tgt eq $src) { print "INVOCATION_CHAIN_CYCLE\n"; exit 0; }
+            $vis{$src} = 1;
+            $depth++;
+            if ($depth > 8) { print "INVOCATION_CHAIN_CYCLE\n"; exit 0; }
+            $req_tier = $max_tier->($req_tier, $cur->{actualTier} // $cur->{tier} // "task-full");
+            my $cr = $rev_of->($cur);
+            $max_rev = $cr if defined($cr) && (!defined($max_rev) || $cr > $max_rev);
+            my $ct = $fts_of->($cur);
+            $max_ts = $ct if $ct gt $max_ts;
+            my @nexts = grep { $cmp_ord->($_->[1], $_->[0], $cur, $cur_i) > 0 } @{$edges{$tgt} || []};
+            if (!@nexts) {
+              if ($vis{$tgt}) { print "INVOCATION_CHAIN_CYCLE\n"; exit 0; }
+              push @obs, { suite => $tgt, tier => $req_tier, rev => $max_rev, ts => $max_ts };
+              last;
+            }
+            ($cur_i, $cur) = @{$nexts[-1]};
+          }
+        }
+        for my $p (@real) {
+          my $f = $p->[1];
+          push @obs, {
+            suite => ($f->{commandHash} // ""),
+            tier  => ($f->{actualTier} // $f->{tier} // "task-full"),
+            rev   => $rev_of->($f),
+            ts    => $fts_of->($f),
+          };
+        }
+        my %merged_obs;
+        for my $ob (@obs) {
+          my $sk = $ob->{suite} // "";
+          if (!exists $merged_obs{$sk}) {
+            $merged_obs{$sk} = { %$ob };
+          } else {
+            my $cur = $merged_obs{$sk};
+            $cur->{tier} = $max_tier->($cur->{tier}, $ob->{tier});
+            if (defined($ob->{rev}) && (!defined($cur->{rev}) || $ob->{rev} > $cur->{rev})) {
+              $cur->{rev} = $ob->{rev};
+            }
+            if (($ob->{ts} // "") gt ($cur->{ts} // "")) {
+              $cur->{ts} = $ob->{ts};
+            }
+          }
+        }
+        for my $ob (values %merged_obs) {
+          my $ok = 0;
+          for my $pr (@passes) {
+            next unless ($pr->{commandHash} // "") eq $ob->{suite};
+            my $pt = $pr->{actualTier} // $pr->{tier} // "task-full";
+            next if ($TRANK{$pt} // 2) < ($TRANK{$ob->{tier}} // 2);
+            my $prev = $rev_of->($pr);
+            if (defined($prev) && defined($ob->{rev})) {
+              $ok = 1 if $prev > $ob->{rev};
+            } else {
+              my $pts = $pr->{recordedAt} // "";
+              $ok = 1 if length($pts) && $pts ge $ob->{ts};
+            }
+            last if $ok;
+          }
+          if (!$ok) {
             print "UNREVERIFIED_AFTER_FAILURE\n";
             exit 0;
           }
@@ -6134,6 +6218,9 @@ cmd_verify_final_gate() {
       exit 1
     elif [ "$wf_tg_block" = "MISSING_VERIFIED_RUN" ]; then
       printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=1\nREASON=no verified final-gate run recorded for current HEAD\n' "$head" "$base_sha"
+      exit 1
+    elif [ "$wf_tg_block" = "INVOCATION_CHAIN_CYCLE" ]; then
+      printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=1\nREASON=INVOCATION_CHAIN_CYCLE in failureHistory on current HEAD\n' "$head" "$base_sha"
       exit 1
     elif [ "$wf_tg_block" = "UNREVERIFIED_AFTER_FAILURE" ]; then
       printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=1\nREASON=final-gate failure on current HEAD has not been re-verified after diagnosis\n' "$head" "$base_sha"

@@ -28,7 +28,7 @@
 )
 ```
 
-检查结果应有 13 行 `OK`，每行对应一个技能。安装脚本会在 `~/.agents/skills/` 下创建符号链接，请保留克隆的仓库目录。如需开启 Claude Code / Antigravity / Codex 进程级分层测试硬护栏（仅对活跃 Yoyo 任务生效，防长上下文失忆误跑全量、同提交不重复全量、最终异常强制记录根因，不影响普通开发），在安装 `t3-workflow` 时附加 `--with-hooks`（或单独运行 `python3 -B plugins/t3-workflow/scripts/t3-test-gate.py install-hooks --all`；自定义测试脚本可在仓库放 `.t3-test-policy.json` 或在 `~/.config/t3-workflow/test-policy.json` 按项目覆盖）。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
+检查结果应有 13 行 `OK`，每行对应一个技能。安装脚本会在 `~/.agents/skills/` 下创建符号链接，请保留克隆的仓库目录。如需开启 Claude Code / Antigravity / Codex 进程级硬护栏——包含 `PreToolUse` 分层测试门禁（防误跑全量、同提交去重、异常含 `invocation-error` 错参自愈）与三端 `Stop` 流程汇报守卫（经 HMAC 任务绑定与单回合熔断拦截未汇报里程碑/PR/未确认唤醒与 outbox，不影响普通开发）——可在安装 `t3-workflow` 时附加 `--with-hooks`，或使用 `--hooks-only --test-gate-hooks` / `--hooks-only --reporting-hooks`（搭配 `--check`/`--uninstall`）独立装检卸且保留技能软链与第三方 hook（设置 `T3_FLOW_AUTO_DELIVER=0` 可随时关闭自动 `--deliver` 投递；自定义测试脚本可在仓库放 `.t3-test-policy.json` 或 `~/.config/t3-workflow/test-policy.json`）。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
 
 > 用 `/t3-model-settings` 打开当前项目的模型设置。
 
