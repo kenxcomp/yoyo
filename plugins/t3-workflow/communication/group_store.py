@@ -28,6 +28,10 @@ LOCK_RANKS = {
     "task": 3,
     "standard_evidence": 4,
     "cleanup_receipt": 4,
+    "continuation_receipt": 4,
+    "wake_ack": 4,
+    "hook_state": 4,
+    "kenotex_binding": 4,
 }
 _LOCK_STATE = threading.local()
 
@@ -146,6 +150,10 @@ def receipts_dir(repo):
 
 def commands_dir(repo):
     return groups_root(repo) / "commands"
+
+
+def hook_state_dir(repo):
+    return groups_root(repo) / "hook-state"
 
 
 def group_path(repo, target_ref, stream=None):
@@ -390,7 +398,54 @@ def load_frozen_command(repo, group_id, command_id):
 OPEN_COMMAND_STATUSES = ("queued", "claimed", "permit_committed", "held", "dispatched", "reconcile_required")
 RECOVERABLE_COMMAND_STATUSES = ("claimed", "permit_committed", "held", "dispatched", "reconcile_required")
 TERMINAL_COMMAND_STATUSES = ("completed", "rejected")
+TERMINAL_DECISION_STATUSES = ("resolved", "resolved-externally", "superseded")
 CLOSED_TASK_STATUSES = ("settled", "completed", "closed", "rejected")
+
+
+def upsert_or_transition_decision(group, *, decision_id, action, notification=None,
+                                  reason=None, command_id=None, receipt_id=None, run_id=None):
+    """Single decision-lifecycle writer keyed by decisionId + frozen provenance (I-29)."""
+    decisions = group.setdefault("decisions", {})
+    existing = decisions.get(decision_id)
+    if action == "open":
+        require(isinstance(notification, dict), "open decision requires notification payload")
+        if existing is not None:
+            if existing.get("status") in TERMINAL_DECISION_STATUSES:
+                require(existing.get("notificationId") == notification.get("notificationId"),
+                        f"cannot reopen terminal decision {decision_id} ({existing['status']}) with new notificationId")
+                return {"changed": False, "terminal": True, "decision": existing}
+            same = (
+                existing.get("taskId") == notification.get("taskId")
+                and existing.get("options") == notification.get("options")
+                and existing.get("recommendation") == notification.get("recommendation")
+                and existing.get("originReceiptId") == notification.get("originReceiptId")
+            )
+            require(same, f"conflicting decision payload reusing open decisionId {decision_id}")
+            return {"changed": False, "terminal": False, "decision": existing}
+        rec = {
+            "decisionId": decision_id, "notificationId": notification["notificationId"],
+            "taskId": notification.get("taskId"), "status": "open",
+            "options": notification["options"], "recommendation": notification["recommendation"],
+            "expectedHeadSha": notification.get("expectedHeadSha"), "createdAt": now_iso(),
+        }
+        for key in ("stage", "commandId", "originKind", "originRequest", "originEvent",
+                    "originRunId", "originReceiptId", "pauseKind", "expectedPlanGuard"):
+            if key in notification:
+                rec[key] = notification[key]
+        decisions[decision_id] = rec
+        return {"changed": True, "terminal": False, "decision": rec}
+    require(action in TERMINAL_DECISION_STATUSES, f"invalid decision transition: {action}")
+    if existing is None:
+        return {"changed": False, "terminal": False, "decision": None}
+    if existing.get("status") in TERMINAL_DECISION_STATUSES:
+        return {"changed": False, "terminal": True, "decision": existing}
+    existing["status"] = action
+    existing["resolvedAt"] = now_iso()
+    for field, val in (("resolutionReason", reason), ("resolvedByCommandId", command_id),
+                       ("supersededByReceiptId", receipt_id), ("supersededByRunId", run_id)):
+        if val:
+            existing[field] = val
+    return {"changed": True, "terminal": True, "decision": existing}
 
 
 def require_active_group(group, group_id=None):

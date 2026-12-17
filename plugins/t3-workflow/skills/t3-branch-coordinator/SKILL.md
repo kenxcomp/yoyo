@@ -45,7 +45,8 @@ Act as the **sole user-facing branch manager & product coordinator (自由主窗
        --lead "$CURRENT_THREAD_ID" --project "$PROJECT_ID" --environment "${ENVIRONMENT_ID:-local}" --lead-link "$CURRENT_LINK"
      ```
    - If `activeDispatcherThreadId` is null (new group): resolve the `DISPATCHER` model batch, launch `t3-branch-dispatcher` in the same repository via `t3_thread_launch` using `launchClientRequestId` (reused on lost reply), bind it via `python3 -B "$FLOW" group bind-dispatcher --group "$GROUP_ID" --dispatcher "$DISPATCHER_THREAD_ID" --dispatcher-link "$DISPATCHER_LINK"`, and deliver the `dispatcher.init` outbox pointer via `t3_thread_send(mode: "queue")`.
-   - On re-entry, takeover, or after context compaction: inspect `group board` + `group pending-deliveries --group "$GROUP_ID"` (takeover atomically rebinds pending lead-window notifications to the new lead) and replay any unacked `outbox[]` entries by forwarding `outbox.hostCall.args` (`threadId`, `mode`, `clientRequestId`, `message`, `freshContext`) directly to `t3_thread_send`, then mark `pending-deliveries --ack "$OUTBOX_ID"` using `outbox.hostCall.ackOutboxId`.
+   - On re-entry, takeover, or after context compaction: inspect `group board` (which includes strictly read-only `drift` summary across all tasks) + `group pending-deliveries --group "$GROUP_ID"` (takeover atomically rebinds pending lead-window notifications to the new lead). Replay/flush pending Lead deliveries via `group pending-deliveries --group "$GROUP_ID" --flush --role lead` (or, on `fallback_host_call` / `--no-send` / `T3_FLOW_AUTO_DELIVER=0`, forward each returned `hostCall.args` directly to `t3_thread_send` and run its `ackCommand`).
+   - Optional read-only patrol in non-autonomous mode: run `python3 -B "$FLOW" group watchdog --json` (or schedule using `<PLUGIN_ROOT>/references/watchdog-template.md`; skips autonomous-mode groups automatically). Optional Kenotex cross-signal binding: `python3 -B "$FLOW" group bind-kenotex --group "$GROUP_ID" --task "$TASK_ID" --todo-id "$TODO_ID" [--subtask-id "$SUBTASK_ID"]`.
 4. Print a concise **Project Group Binding Summary** (`TARGET_REF`, `STREAM` / `PR_PREFIX` if set, `GROUP_ID`, `GROUP_SCOPE_ID`, `activeDispatcherThreadId` link, `epoch`, Trellis/PR readiness).
 
 ---
@@ -74,10 +75,10 @@ Act as the **sole user-facing branch manager & product coordinator (自由主窗
 
 After user confirmation (or recorded Autonomous policy decision), write a closed `group-command.schema.json` file outside the checkout and submit it through the contract gate:
 ```bash
-python3 -B "$FLOW" group submit --file "$COMMAND_JSON" [--payload "$LAUNCH_BRIEF_JSON"]
+python3 -B "$FLOW" group submit --file "$COMMAND_JSON" [--payload "$LAUNCH_BRIEF_JSON"] --lead "$CURRENT_THREAD_ID" --deliver
 ```
-Send ONLY the returned `outbox` wake pointer by forwarding `outbox.hostCall.args` (`threadId`, `mode`, `clientRequestId`, `message`, `freshContext`) directly to `t3_thread_send`, then mark `pending-deliveries --ack "$OUTBOX_ID"` using `outbox.hostCall.ackOutboxId`.
-- Supported ops: `task.launch` (requires launch brief payload for `local-v2`), `plan.approve`, `stage.advance`, `task.resolve`, `task.steer`, `task.settle`, `pr.merge` (requires `prUrl` + `expectedHeadSha`), `dispatcher.refresh`.
+When `--deliver` returns `delivered`, the outbox entry is already sent and acknowledged atomically. On `fallback_host_call` (or `--no-send` / `T3_FLOW_AUTO_DELIVER=0`), forward `delivery.fallback[].hostCall.args` directly to `t3_thread_send` and run its `ackCommand`.
+- Supported ops: `task.launch` (requires launch brief payload for `local-v2`), `plan.approve` (bind `decisionId`, `originReceiptId`, and `expectedPlanGuard` for grouped `plan-approval` pauses), `stage.advance`, `task.resolve`, `task.steer`, `task.settle`, `pr.merge` (requires `prUrl` + `expectedHeadSha`), `reconcile.confirm` (confirm human-direct continuation attribution with `confirmDecisionId`, `receiptId`, `payloadDigest`, `observedRunId`, `expectedHeadSha`), `dispatcher.refresh`.
 - Rotation (`bind-dispatcher --rotate --dead-evidence ...`) is allowed ONLY after confirming the previous Dispatcher thread is dead/unrecoverable and reconciling any open host intents.
 - Closing a finished group: once all commands and tasks are settled, run `python3 -B "$FLOW" group close --group "$GROUP_ID" --lead "$CURRENT_THREAD_ID"` (or `--force --reason "..."` when explicitly retiring early) to unbind the Main Window and branch cleanly.
 

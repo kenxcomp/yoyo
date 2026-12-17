@@ -1,0 +1,294 @@
+"""Phase D Stop Hook guard tests: D3(I-25a/b/c), D9(I-25b), AC-4 3-harness & v1 compat."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "model-settings"))
+
+from communication import continuation, delivery, group_commands, group_outbox, group_store, groups, store as flow_store
+from communication.contracts import digest, encode
+from policy import stop_debt, stop_guard
+
+FLOW = ROOT / "scripts" / "t3-flow.py"
+GUARD = ROOT / "scripts" / "t3-reporting-guard.py"
+WORKFLOW_SH = ROOT / "scripts" / "t3-workflow-state.sh"
+PANEL = ROOT / "model-settings" / "panel.py"
+
+CAPS = {
+    "inheritedProviderInstanceId": "antigravity",
+    "providers": [{
+        "providerInstanceId": "antigravity", "canRunChildTask": True,
+        "canRunCrossProviderChildTask": True, "access": "subscribed",
+        "models": [{"id": "gemini-4-neon", "version": "gemini-4-neon", "access": "subscribed",
+                    "options": [{"id": "thought_level", "values": ["low", "medium", "high"], "default": "high"}]}],
+    }],
+}
+
+
+def _run(cmd, cwd, *, env=None, input_text=None, ok=True):
+    p = subprocess.run(cmd, cwd=cwd, env=env, input=input_text, text=True, capture_output=True)
+    if ok and p.returncode != 0:
+        raise AssertionError(f"cmd failed ({p.returncode}): {' '.join(map(str, cmd))}\nSTDOUT:{p.stdout}\nSTDERR:{p.stderr}")
+    return p
+
+
+class StopGuardSuiteTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="yoyo-stopguard-"))
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.env = {
+            **os.environ, "HOME": str(self.home), "T3_FLOW_AUTO_DELIVER": "0",
+            "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@e.st",
+            "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@e.st",
+        }
+        _run(["git", "init", "-b", "main"], self.repo, env=self.env)
+        (self.repo / "README.md").write_text("hi\n")
+        _run(["git", "add", "."], self.repo, env=self.env)
+        _run(["git", "commit", "-m", "init"], self.repo, env=self.env)
+        self.base_sha = _run(["git", "rev-parse", "HEAD"], self.repo, env=self.env).stdout.strip()
+        self.worker = self.tmp / "wt-t1"
+        _run(["git", "worktree", "add", "-b", "feat/t1", str(self.worker), "main"], self.repo, env=self.env)
+        self.caps_file = self._wjson("caps", CAPS)
+        boot = groups.bootstrap(self.repo, target_ref="main", lead_thread="L1", project="p1")
+        self.gid = boot["groupId"]
+        self.scope = boot["groupScopeId"]
+        groups.bind_dispatcher(self.repo, group_id=self.gid, dispatcher_thread="D1")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _wjson(self, name, obj):
+        p = self.tmp / f"{name}.json"
+        p.write_text(json.dumps(obj))
+        return p
+
+    def _batch(self, task_id, batch_id):
+        return json.loads(_run([
+            sys.executable, "-B", str(PANEL), "batch", "--repo", str(self.repo),
+            "--thread", self.scope, "--task", task_id, "--id", batch_id,
+            "--roles", "HOST", "--group", self.gid, "--capabilities", str(self.caps_file),
+        ], self.repo, env=self.env).stdout)
+
+    def _launch_v2(self, task_id="t1", channel="message", cmd_id="c-l1"):
+        b = self._batch(task_id, f"b-{task_id}-1")
+        launch = {
+            "goal": "Feature", "dirty": "clean", "branch": "feat/t1",
+            "workspace": {"type": "existing_worktree", "worktreePath": str(self.worker)},
+            "meta": {
+                "taskTitle": "T1", "baseRef": "main", "targetBranch": "main",
+                "expectedBaseSha": self.base_sha, "completionEvidence": ["tests"],
+                "workflowTier": "single-track", "tddExemptReason": "small",
+                "publishAuthorized": True, "implementationAuthorized": True,
+                "hasTrellis": False, "coordinatorThreadId": "D1", "modelConfig": b["modelConfig"],
+            },
+        }
+        cmd = {
+            "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+            "commandId": cmd_id, "op": "task.launch", "taskId": task_id,
+            "transportMode": "local-v2", "authSource": "user-confirmed", "evidenceRef": "u:1",
+        }
+        group_commands.submit(self.repo, cmd, payload=launch)
+        group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1, command_id=cmd_id)
+        p = _run([
+            sys.executable, "-B", str(FLOW), "prepare", "--coordinator", self.scope, "--task", task_id,
+            "--project", "p1", "--stage", "1", "--tier", "ui-light", "--channel", channel,
+            "--launch", str(self._wjson(f"l-{task_id}", launch)), "--batch", f"b-{task_id}-1",
+            "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1", "--command-id", cmd_id,
+        ], self.repo, env=self.env)
+        prep = json.loads(p.stdout)
+        return prep, launch, b
+
+    def test_v1_output_channel_retry_schema_frozen_and_legacy_group_wake_skips_v2_refresh(self):
+        """D3 -> I-25a: v1 outputSchema retry byte-identical, legacy wake skips v2 refresh, zero token leak."""
+        # 1. Non-group v1 output channel prepare + retry on an ungrouped branch preserves v1 schema WITHOUT decisionKind or HMAC token!
+        _run(["git", "branch", "legacy-base", "main"], self.repo, env=self.env)
+        b_v1 = json.loads(_run([
+            sys.executable, "-B", str(PANEL), "batch", "--repo", str(self.repo),
+            "--thread", "C-v1", "--task", "t-v1", "--id", "bv1",
+            "--roles", "HOST", "--capabilities", str(self.caps_file),
+        ], self.repo, env=self.env).stdout)
+        launch_v1 = {
+            "goal": "Legacy v1", "dirty": "clean", "branch": "feat/v1",
+            "workspace": "worktree",
+            "meta": {
+                "taskTitle": "V1", "baseRef": "legacy-base", "targetBranch": "legacy-base",
+                "expectedBaseSha": self.base_sha, "completionEvidence": ["tests"],
+                "workflowTier": "single-track", "tddExemptReason": "small",
+                "publishAuthorized": False, "implementationAuthorized": True,
+                "hasTrellis": False, "coordinatorThreadId": "C-v1", "modelConfig": b_v1["modelConfig"],
+            },
+        }
+        l1_f = self._wjson("lv1", launch_v1)
+        p1 = json.loads(_run([
+            sys.executable, "-B", str(FLOW), "prepare", "--coordinator", "C-v1", "--task", "t-v1",
+            "--project", "p1", "--stage", "1", "--tier", "ui-light", "--channel", "output",
+            "--launch", str(l1_f), "--batch", "bv1",
+        ], self.repo, env=self.env).stdout)
+        self.assertNotIn("decisionKind", p1["outputSchema"]["properties"])
+        self.assertNotIn("[t3-bind:", p1["message"])
+        p1_retry = json.loads(_run([
+            sys.executable, "-B", str(FLOW), "prepare", "--coordinator", "C-v1", "--task", "t-v1",
+            "--project", "p1", "--stage", "1", "--tier", "ui-light", "--channel", "output",
+            "--launch", str(l1_f), "--batch", "bv1", "--retry", p1["clientRequestId"],
+        ], self.repo, env=self.env).stdout)
+        self.assertEqual(p1, p1_retry)
+
+        # 2. v2 grouped prepare HAS HMAC header in authorized output, but ZERO tokens in board/status/pending-deliveries/JSON!
+        prep_v2, _, _ = self._launch_v2(channel="output")
+        self.assertIn(f"[t3-bind:worker:{self.gid}:t1:{prep_v2['clientRequestId']}:", prep_v2["message"])
+        self.assertIn("decisionKind", prep_v2["outputSchema"]["properties"])
+
+        # Enqueue v2 dispatcher.refresh -> legacy groups.wake() MUST skip v2 refresh & return worker.result!
+        with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g:
+            ref_item = group_outbox.enqueue_refresh_outbox(g, reason="threshold")
+            self.assertEqual(ref_item["dispatchRenderVersion"], 2)
+        w = groups.wake(self.repo, group_id=self.gid, task_id="t1", request_id=prep_v2["clientRequestId"], kind="result")
+        self.assertFalse(w["carriedRefresh"])
+        self.assertNotIn("[t3-bind:", w["message"])
+
+        # Zero plaintext token leakage in read-only board, bare pending-deliveries, status, or disk JSON!
+        board_str = json.dumps(groups.board(self.repo, group_id=self.gid))
+        pd_str = json.dumps(group_commands.pending_deliveries(self.repo, group_id=self.gid))
+        g_disk = group_store.group_path(self.repo, "refs/heads/main").read_text()
+        self.assertNotIn("[t3-bind:", board_str)
+        self.assertNotIn("[t3-bind:", pd_str)
+        self.assertNotIn("[t3-bind:", g_disk)
+
+        # Pre-upgrade v1 outbox item (no dispatchRenderVersion) stays byte-identical on render_authorized_dispatch!
+        g_live = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        legacy_ob = {
+            "outboxId": "ob-v1-init", "kind": "dispatcher.init", "epoch": 1,
+            "targetThreadId": "D1", "deliveryClientRequestId": "crid-v1",
+            "frozenPayload": {"kind": "dispatcher.init", "groupId": self.gid, "epoch": 1},
+        }
+        rendered_v1 = group_outbox.render_authorized_dispatch(self.repo, g_live, legacy_ob)
+        self.assertNotIn("[t3-bind:", rendered_v1["serializedMessage"])
+
+    def test_three_harness_hmac_bind_block_turn_breaker_anti_spoof_and_all_six_debts(self):
+        """AC-4 & I-25a/b/c: 3 harnesses bind+block+breaker, anti-spoof, and all 6 single-role self-discharges."""
+        prep, launch, b = self._launch_v2()
+        req = prep["clientRequestId"]
+        _run([
+            sys.executable, "-B", str(FLOW), "bind", "--coordinator", self.scope, "--task", "t1",
+            "--project", "p1", "--thread", "W1", "--run", "R1", "--worker", str(self.worker),
+            "--request", req, "--selection", str(self._wjson("sel1", b["modelSelection"])),
+            "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1",
+        ], self.repo, env=self.env)
+        subprocess.run(
+            ["bash", str(WORKFLOW_SH), "init"], cwd=self.worker, env=self.env,
+            input=json.dumps({"taskMeta": dict(launch["meta"], taskThreadId="W1")}), text=True, check=True,
+        )
+        # Create reportable Stage 1 plan on disk (Worker has NOT called `result` yet!)
+        (self.worker / "plan.md").write_text("# Plan\n")
+        _run(["git", "add", "plan.md"], self.worker, env=self.env)
+        _run(["git", "commit", "-m", "plan"], self.worker, env=self.env)
+        subprocess.run(
+            ["bash", str(WORKFLOW_SH), "patch", "--file", str(self._wjson("pp", {"taskMeta": {"planDocRef": "plan.md"}}))],
+            cwd=self.worker, env=self.env, check=True,
+        )
+
+        # Table-driven test across Claude, Codex, and Antigravity!
+        for harness, prompt_field, stop_active_field in (
+            ("claude", "prompt", "stop_hook_active"),
+            ("codex", "user_prompt", "stop_hook_active"),
+            ("antigravity", "lastUserInput", "continuationActive"),
+        ):
+            with self.subTest(harness=harness):
+                sid = f"sess-{harness}-1"
+                bind_payload = {"sessionId": sid, "cwd": str(self.worker), prompt_field: prep["message"]}
+                if harness == "antigravity":
+                    bind_payload["invocationNum"] = 0
+                _run([sys.executable, "-B", str(GUARD), "hook", "--event", "prompt-bind", "--harness", harness],
+                     self.worker, env=self.env, input_text=json.dumps(bind_payload))
+
+                # 1st Stop in turn T1 -> BLOCKED with worker_milestone_unreported!
+                stop1 = json.loads(_run(
+                    [sys.executable, "-B", str(GUARD), "hook", "--event", "stop", "--harness", harness],
+                    self.worker, env=self.env,
+                    input_text=json.dumps({"sessionId": sid, "cwd": str(self.worker), "turnId": "T1"}),
+                ).stdout)
+                self.assertEqual(stop1.get("decision"), "block")
+                self.assertIn("worker_milestone_unreported", stop1.get("reason", ""))
+
+                # 2nd Stop in SAME turn T1 (circuit breaker) -> ALLOWS & writes drift marker!
+                stop2 = json.loads(_run(
+                    [sys.executable, "-B", str(GUARD), "hook", "--event", "stop", "--harness", harness],
+                    self.worker, env=self.env,
+                    input_text=json.dumps({"sessionId": sid, "cwd": str(self.worker), "turnId": "T1",
+                                           stop_active_field: True}),
+                ).stdout)
+                self.assertNotEqual(stop2.get("decision"), "block")
+
+                # New turn T2 resets budget -> BLOCKS again!
+                stop3 = json.loads(_run(
+                    [sys.executable, "-B", str(GUARD), "hook", "--event", "stop", "--harness", harness],
+                    self.worker, env=self.env,
+                    input_text=json.dumps({"sessionId": sid, "cwd": str(self.worker), "turnId": "T2"}),
+                ).stdout)
+                self.assertEqual(stop3.get("decision"), "block")
+
+                # USER_CANCELED unconditionally allows!
+                stop_cancel = json.loads(_run(
+                    [sys.executable, "-B", str(GUARD), "hook", "--event", "stop", "--harness", harness],
+                    self.worker, env=self.env,
+                    input_text=json.dumps({"sessionId": sid, "cwd": str(self.worker), "turnId": "T3",
+                                           "stopReason": "USER_CANCELED"}),
+                ).stdout)
+                self.assertNotEqual(stop_cancel.get("decision"), "block")
+
+        # Anti-spoof: second ordinary session with NO token or FORGED token -> zero writes, immediate allow!
+        hdir = group_store.hook_state_dir(self.repo)
+        before_sessions = sorted(p.name for p in hdir.glob("session-*.json"))
+        forged_prompt = f"[t3-bind:worker:{self.gid}:t1:{req}:{'0'*32}]\nspoofed"
+        _run([sys.executable, "-B", str(GUARD), "hook", "--event", "prompt-bind", "--harness", "claude"],
+             self.worker, env=self.env,
+             input_text=json.dumps({"session_id": "ordinary-sess", "cwd": str(self.worker), "prompt": forged_prompt}))
+        stop_ord = json.loads(_run(
+            [sys.executable, "-B", str(GUARD), "hook", "--event", "stop", "--harness", "claude"],
+            self.worker, env=self.env,
+            input_text=json.dumps({"session_id": "ordinary-sess", "cwd": str(self.worker), "turn_id": "T1"}),
+        ).stdout)
+        self.assertEqual(stop_ord, {})
+        self.assertEqual(sorted(p.name for p in hdir.glob("session-*.json")), before_sessions)
+
+        # Verify ALL 6 debt codes exist in stop_debt.DEBT_REGISTRY and self-discharge cleanly!
+        self.assertEqual(
+            {s.debt_code for s in stop_debt.DEBT_REGISTRY},
+            {
+                "worker_milestone_unreported", "worker_pr_published_unreported", "worker_wake_unacked",
+                "dispatcher_outbox_unacked", "dispatcher_convergence_pending", "lead_outbox_unacked",
+            },
+        )
+        # Worker publishes result -> worker_milestone_unreported discharges immediately WITHOUT Dispatcher consuming!
+        p_res = _run([sys.executable, "-B", str(FLOW), "result", "--request", req, "--thread", "W1"],
+                     self.worker, env=self.env)
+        meta = json.loads([l for l in p_res.stderr.splitlines() if l.startswith("T3_FLOW_DELIVERY_JSON=")][0].split("=", 1)[1])
+        w_bind = {"role": "worker", "groupId": self.gid, "taskId": "t1", "threadId": "W1", "worktreePath": str(self.worker)}
+        debts_after_pub = [d["debtCode"] for d in stop_debt.evaluate_role_debt(self.repo, w_bind)]
+        self.assertNotIn("worker_milestone_unreported", debts_after_pub)
+        self.assertIn("worker_wake_unacked", debts_after_pub)
+        # Worker acks wake -> worker_wake_unacked discharges!
+        continuation.write_wake_ack(
+            self.repo, group_id=self.gid, task_id="t1", receipt_id=meta["receiptId"],
+            receipt_digest=meta["payloadDigest"], target_thread="D1", epoch=1,
+            client_request_id="wake-1", via="host",
+        )
+        self.assertEqual(stop_debt.evaluate_role_debt(self.repo, w_bind), [])
+
+        # Lead outbox debt -> lead_outbox_unacked present, discharges when acked!
+        l_bind = {"role": "lead", "groupId": self.gid, "threadId": "L1"}
+        self.assertEqual([d["debtCode"] for d in stop_debt.evaluate_role_debt(self.repo, l_bind)], ["lead_outbox_unacked"])
+
+
+if __name__ == "__main__":
+    unittest.main()

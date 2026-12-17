@@ -2,7 +2,7 @@
 from pathlib import Path
 import sys
 
-from . import group_commands, group_store, groups
+from . import group_commands, group_store, groups, reconcile
 from .contracts import decode, require, validate
 
 
@@ -27,6 +27,8 @@ def register_group_parser(commands):
     c.add_argument("--takeover", action="store_true")
     c.add_argument("--dispatcher-batch")
     c.add_argument("--expected-dispatcher-model")
+    c.add_argument("--deliver", action="store_true")
+    c.add_argument("--no-send", action="store_true")
 
     c = sub.add_parser("bind-dispatcher")
     c.add_argument("--group", required=True)
@@ -35,6 +37,8 @@ def register_group_parser(commands):
     c.add_argument("--rotate", action="store_true")
     c.add_argument("--dead-evidence")
     c.add_argument("--selection", help="observed modelSelection JSON file")
+    c.add_argument("--deliver", action="store_true")
+    c.add_argument("--no-send", action="store_true")
 
     c = sub.add_parser("board")
     c.add_argument("--target")
@@ -50,6 +54,9 @@ def register_group_parser(commands):
     c = sub.add_parser("submit")
     c.add_argument("--file", required=True, help="group-command JSON file or -")
     c.add_argument("--payload", help="optional auxiliary payload JSON file")
+    c.add_argument("--lead", help="optional leadThreadId ownership verification")
+    c.add_argument("--deliver", action="store_true")
+    c.add_argument("--no-send", action="store_true")
 
     c = sub.add_parser("claim")
     c.add_argument("--group", required=True)
@@ -77,6 +84,8 @@ def register_group_parser(commands):
     c.add_argument("--dispatcher", required=True)
     c.add_argument("--epoch", required=True, type=int)
     c.add_argument("--pr-observation", required=True, help="live PR/CI/Codex observation JSON")
+    c.add_argument("--deliver", action="store_true")
+    c.add_argument("--no-send", action="store_true")
 
     c = sub.add_parser("complete")
     c.add_argument("--group", required=True)
@@ -87,15 +96,23 @@ def register_group_parser(commands):
                    choices=("completed", "rejected", "held", "reconcile_required", "dispatched"))
     c.add_argument("--result-ref")
     c.add_argument("--error")
+    c.add_argument("--deliver", action="store_true")
+    c.add_argument("--no-send", action="store_true")
 
     c = sub.add_parser("notify")
     c.add_argument("--file", required=True, help="group-notification JSON file or -")
     c.add_argument("--dispatcher", required=True)
+    c.add_argument("--deliver", action="store_true")
+    c.add_argument("--no-send", action="store_true")
 
     c = sub.add_parser("pending-deliveries")
     c.add_argument("--group", required=True)
     c.add_argument("--ack", help="mark outboxId acknowledged")
     c.add_argument("--rebind", action="store_true")
+    c.add_argument("--flush", action="store_true")
+    c.add_argument("--role", choices=("lead", "dispatcher"))
+    c.add_argument("--deliver", action="store_true")
+    c.add_argument("--no-send", action="store_true")
 
     c = sub.add_parser("freeze-cleanup")
     c.add_argument("--group", required=True)
@@ -124,6 +141,8 @@ def register_group_parser(commands):
     c.add_argument("--from-dispatcher", action="store_true")
     c.add_argument("--dispatcher")
     c.add_argument("--epoch", type=int)
+    c.add_argument("--deliver", action="store_true")
+    c.add_argument("--no-send", action="store_true")
 
     c = sub.add_parser("settle-cleanup")
     c.add_argument("--group", required=True)
@@ -169,6 +188,40 @@ def register_group_parser(commands):
     c.add_argument("--target", help="optional target branch or refs/heads/...")
     c.add_argument("--stream", help="optional logical stream/version slug on --target")
 
+    c = sub.add_parser("reconcile")
+    c.add_argument("--group", required=True)
+    c.add_argument("--task")
+    c.add_argument("--dispatcher")
+    c.add_argument("--epoch", type=int)
+    c.add_argument("--receipt-id")
+    c.add_argument("--run-observation", help="runObservation JSON file")
+    c.add_argument("--publication", help="authoritative remote PR observation JSON file")
+    c.add_argument("--confirm-command-id")
+    c.add_argument("--resume-convergence", action="store_true")
+    c.add_argument("--json", action="store_true")
+    c.add_argument("--deliver", action="store_true")
+    c.add_argument("--no-send", action="store_true")
+
+    c = sub.add_parser("ack-wake")
+    c.add_argument("--group", required=True)
+    c.add_argument("--task", required=True)
+    c.add_argument("--receipt-id", required=True)
+    c.add_argument("--receipt-digest", required=True)
+    c.add_argument("--target-thread", required=True)
+    c.add_argument("--epoch", required=True, type=int)
+    c.add_argument("--client-request-id", required=True)
+    c.add_argument("--via", default="manual")
+
+    c = sub.add_parser("bind-kenotex")
+    c.add_argument("--group", required=True)
+    c.add_argument("--task", required=True)
+    c.add_argument("--todo-id", required=True)
+    c.add_argument("--subtask-id")
+
+    c = sub.add_parser("watchdog")
+    c.add_argument("--json", action="store_true")
+    c.add_argument("--include-autonomous", action="store_true")
+
 
 def dispatch_group(root, args):
     op = args.group_op
@@ -178,7 +231,7 @@ def dispatch_group(root, args):
     if op == "canonicalize":
         return group_store.canonicalize_slot(target_ref=args.target, stream=args.stream)
     if op == "bootstrap":
-        return groups.bootstrap(
+        res = groups.bootstrap(
             root, target_ref=args.target, lead_thread=args.lead, project=args.project,
             environment=args.environment, lead_link=args.lead_link,
             inherit_prefs=not args.no_inherit_prefs,
@@ -187,13 +240,29 @@ def dispatch_group(root, args):
             expected_dispatcher_model=args.expected_dispatcher_model,
             stream=args.stream, pr_prefix=args.pr_prefix,
         )
+        from uuid import uuid4
+        from policy.stop_guard import format_lead_bind_token
+        hdr = format_lead_bind_token(root, group_id=res["groupId"], lead_thread=args.lead, nonce=uuid4().hex[:12])
+        sys.stderr.write("T3_FLOW_BIND_TOKEN=" + hdr + "\n")
+        if args.deliver or args.no_send:
+            from . import transport
+            res["delivery"] = transport.deliver_group_outbox(
+                root, group_id=res["groupId"], no_send=bool(args.no_send),
+            )
+        return res
     if op == "bind-dispatcher":
-        return groups.bind_dispatcher(
+        res = groups.bind_dispatcher(
             root, group_id=args.group, dispatcher_thread=args.dispatcher,
             dispatcher_link=args.dispatcher_link, rotate=args.rotate,
             old_dispatcher_dead_evidence=args.dead_evidence,
             model_selection=_read_json(args.selection) if args.selection else None,
         )
+        if args.deliver or args.no_send:
+            from . import transport
+            res["delivery"] = transport.deliver_group_outbox(
+                root, group_id=args.group, role="lead", no_send=bool(args.no_send),
+            )
+        return res
     if op == "board":
         return groups.board(
             root, target_ref=args.target, stream=args.stream, all_streams=args.all_streams,
@@ -201,10 +270,20 @@ def dispatch_group(root, args):
             page=args.page, page_size=args.page_size,
         )
     if op == "submit":
-        return group_commands.submit(
+        res = group_commands.submit(
             root, _read_json(args.file),
             payload=_read_json(args.payload) if args.payload else None,
+            lead_thread=args.lead,
         )
+        if args.deliver or args.no_send:
+            from . import transport
+            ob = res.get("outbox")
+            res["delivery"] = transport.deliver_group_outbox(
+                root, group_id=res["command"]["groupId"] if "groupId" in res["command"] else _read_json(args.file)["groupId"],
+                outbox_ids=[ob["outboxId"]] if ob else None, role="lead",
+                no_send=bool(args.no_send),
+            )
+        return res
     if op == "claim":
         return group_commands.claim(
             root, group_id=args.group, dispatcher_thread=args.dispatcher,
@@ -222,25 +301,60 @@ def dispatch_group(root, args):
             force=args.force, reason=args.reason,
         )
     if op == "verify-merge":
-        return group_commands.verify_merge_gate(
+        res = group_commands.verify_merge_gate(
             root, group_id=args.group, command_id=args.command,
             dispatcher_thread=args.dispatcher, epoch=args.epoch,
             pr_observation=_read_json(args.pr_observation),
         )
+        if args.deliver or args.no_send:
+            from . import transport
+            ref_ob = res.get("refreshOutbox")
+            res["delivery"] = transport.deliver_group_outbox(
+                root, group_id=args.group,
+                outbox_ids=[ref_ob["outboxId"]] if ref_ob else None,
+                role="dispatcher", no_send=bool(args.no_send),
+            )
+        return res
     if op == "complete":
-        return group_commands.complete(
+        res = group_commands.complete(
             root, group_id=args.group, command_id=args.command,
             dispatcher_thread=args.dispatcher, epoch=args.epoch,
             status=args.status, result_ref=args.result_ref, error=args.error,
         )
+        if args.deliver or args.no_send:
+            from . import transport
+            ref_ob = res.get("refreshOutbox")
+            res["delivery"] = transport.deliver_group_outbox(
+                root, group_id=args.group,
+                outbox_ids=[ref_ob["outboxId"]] if ref_ob else None,
+                role="dispatcher", no_send=bool(args.no_send),
+            )
+        return res
     if op == "notify":
-        return group_commands.notify(
-            root, _read_json(args.file), dispatcher_thread=args.dispatcher,
+        n_obj = _read_json(args.file)
+        res = group_commands.notify(
+            root, n_obj, dispatcher_thread=args.dispatcher,
         )
+        if args.deliver or args.no_send:
+            from . import transport
+            ob = res.get("outbox")
+            res["delivery"] = transport.deliver_group_outbox(
+                root, group_id=n_obj["groupId"],
+                outbox_ids=[ob["outboxId"]] if ob else None,
+                role="dispatcher", no_send=bool(args.no_send),
+            )
+        return res
     if op == "pending-deliveries":
-        return group_commands.pending_deliveries(
+        res = group_commands.pending_deliveries(
             root, group_id=args.group, ack_outbox_id=args.ack, rebind_for_current=args.rebind,
         )
+        if args.flush or (args.rebind and (args.deliver or args.no_send)):
+            from . import transport
+            res["flushed"] = bool(args.flush)
+            res["delivery"] = transport.deliver_group_outbox(
+                root, group_id=args.group, role=args.role, no_send=bool(args.no_send),
+            )
+        return res
     if op == "freeze-cleanup":
         return group_commands.freeze_cleanup_intent(
             root, group_id=args.group, command_id=args.command, task_id=args.task,
@@ -256,11 +370,28 @@ def dispatch_group(root, args):
             observed_messages=_read_json(args.messages) if args.messages else None,
         )
     if op == "cleanup-receipt":
-        return group_commands.write_cleanup_receipt(
+        res = group_commands.write_cleanup_receipt(
             root, group_id=args.group, command_id=args.command, worker_thread=args.thread,
             receipt_data=_read_json(args.file), from_dispatcher=args.from_dispatcher,
             dispatcher_thread=args.dispatcher, epoch=args.epoch,
         )
+        if (args.deliver or args.no_send) and not args.from_dispatcher:
+            from . import continuation, transport
+            from .contracts import encode
+            rcpt = res["receipt"]
+            rid = f"cleanup-{args.group}-{args.command}"
+            pdig = continuation.canonical_payload_digest(rcpt)
+            deliv = transport.deliver_worker_wake(
+                root, group_id=args.group, task_id=rcpt["taskId"], receipt_id=rid,
+                receipt_digest=pdig, wake_kind="cleanup", command_id=args.command,
+                no_send=bool(args.no_send),
+            )
+            res["delivery"] = deliv
+            sys.stderr.write("T3_FLOW_DELIVERY_JSON=" + encode({
+                "receiptId": rid, "payloadDigest": pdig,
+                "replayed": bool(res.get("idempotent")), "delivery": deliv,
+            }) + "\n")
+        return res
     if op == "settle-cleanup":
         return group_commands.settle_cleanup(
             root, group_id=args.group, command_id=args.command, task_id=args.task,
@@ -287,4 +418,49 @@ def dispatch_group(root, args):
             root, group_id=args.group, task_id=args.task, request_id=args.request,
             kind=args.kind, command_id=args.command,
         )
+    if op == "reconcile":
+        if not args.task and not args.resume_convergence and not args.receipt_id:
+            return reconcile.list_candidates(root, group_id=args.group)
+        require(args.task and args.dispatcher and args.epoch is not None,
+                "reconcile write requires --task, --dispatcher, and --epoch")
+        if args.resume_convergence:
+            res = reconcile.resume_convergence(
+                root, group_id=args.group, task_id=args.task,
+                dispatcher_thread=args.dispatcher, epoch=args.epoch,
+            )
+        else:
+            require(args.receipt_id and args.run_observation,
+                    "reconcile requires --receipt-id and --run-observation (or --resume-convergence)")
+            res = reconcile.reconcile_receipt(
+                root, group_id=args.group, task_id=args.task,
+                dispatcher_thread=args.dispatcher, epoch=args.epoch,
+                receipt_id=args.receipt_id, run_observation=_read_json(args.run_observation),
+                publication=_read_json(args.publication) if args.publication else None,
+                confirm_command_id=args.confirm_command_id,
+            )
+        if args.deliver or args.no_send:
+            from . import transport
+            ob = res.get("outbox")
+            res["delivery"] = transport.deliver_group_outbox(
+                root, group_id=args.group,
+                outbox_ids=[ob["outboxId"]] if ob else None, role="dispatcher",
+                no_send=bool(args.no_send),
+            )
+        return res
+    if op == "ack-wake":
+        from . import continuation
+        return continuation.write_wake_ack(
+            root, group_id=args.group, task_id=args.task, receipt_id=args.receipt_id,
+            receipt_digest=args.receipt_digest, target_thread=args.target_thread,
+            epoch=args.epoch, client_request_id=args.client_request_id, via=args.via,
+        )
+    if op == "bind-kenotex":
+        from . import kenotex_signal
+        return kenotex_signal.bind_kenotex(
+            root, group_id=args.group, task_id=args.task,
+            todo_id=args.todo_id, subtask_id=args.subtask_id,
+        )
+    if op == "watchdog":
+        from . import watchdog
+        return watchdog.run_watchdog(root, include_autonomous=bool(args.include_autonomous))
     require(False, f"unknown group op: {op}")

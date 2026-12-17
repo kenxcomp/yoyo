@@ -359,6 +359,8 @@
             "properties": {
               "headSha": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
               "tier": { "type": "string", "enum": ["task-full", "repo-wide"] },
+              "actualTier": { "type": "string", "enum": ["non-test", "focused", "task-full", "repo-wide"] },
+              "gateRevision": { "type": "integer", "minimum": 0 },
               "commandHash": { "type": "string", "minLength": 1 },
               "commandSummary": { "type": "string" },
               "durationMs": { "type": "integer", "minimum": 0 },
@@ -373,6 +375,12 @@
           "properties": {
             "headSha": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
             "tier": { "type": "string", "enum": ["task-full", "repo-wide"] },
+            "actualTier": { "type": "string", "enum": ["non-test", "focused", "task-full", "repo-wide"] },
+            "gateRevision": { "type": "integer", "minimum": 0 },
+            "runId": { "type": "string", "minLength": 1 },
+            "spawnFailureKind": { "type": ["string", "null"], "enum": ["exec-not-found", "exec-permission", "exec-os-error", null] },
+            "preExecUsageRejected": { "type": "boolean" },
+            "outputEvidenceDigest": { "type": "string" },
             "commandHash": { "type": "string", "minLength": 1 },
             "commandSummary": { "type": "string" },
             "exitCode": { "type": "integer", "minimum": 1 },
@@ -390,6 +398,15 @@
             "properties": {
               "headSha": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
               "tier": { "type": "string", "enum": ["task-full", "repo-wide"] },
+              "actualTier": { "type": "string", "enum": ["non-test", "focused", "task-full", "repo-wide"] },
+              "gateRevision": { "type": "integer", "minimum": 0 },
+              "runId": { "type": "string", "minLength": 1 },
+              "spawnFailureKind": { "type": ["string", "null"], "enum": ["exec-not-found", "exec-permission", "exec-os-error", null] },
+              "preExecUsageRejected": { "type": "boolean" },
+              "outputEvidenceDigest": { "type": "string" },
+              "correctedCommandHash": { "type": "string", "minLength": 1 },
+              "correctedTier": { "type": "string", "enum": ["non-test", "focused", "task-full", "repo-wide"] },
+              "reclassificationEvidenceSha256": { "type": "string", "minLength": 1 },
               "commandHash": { "type": "string", "minLength": 1 },
               "exitCode": { "type": "integer", "minimum": 1 },
               "durationMs": { "type": "integer", "minimum": 0 },
@@ -401,7 +418,8 @@
                   "cross-module-regression",
                   "red-spec-mismatch",
                   "flaky-or-env",
-                  "stale-fixture-or-state"
+                  "stale-fixture-or-state",
+                  "invocation-error"
                 ]
               },
               "summary": { "type": "string", "minLength": 1 },

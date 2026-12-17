@@ -298,7 +298,8 @@ run_state_perl() {
     my %VALID_TG_PURPOSE = map { $_ => 1 } qw(stage3-final stage2-final direct-final standard-final override);
     my %VALID_TG_TIER    = map { $_ => 1 } qw(task-full repo-wide);
     my %VALID_TG_RUN_TIER = map { $_ => 1 } qw(focused task-full repo-wide non-test);
-    my %VALID_TG_CAUSE   = map { $_ => 1 } qw(focused-scope-gap cross-module-regression red-spec-mismatch flaky-or-env stale-fixture-or-state);
+    my %VALID_TG_CAUSE   = map { $_ => 1 } qw(focused-scope-gap cross-module-regression red-spec-mismatch flaky-or-env stale-fixture-or-state invocation-error);
+    my %VALID_TG_SPAWN   = map { $_ => 1 } qw(exec-not-found exec-permission exec-os-error);
     my %CODE_DEFECT_CAUSE = map { $_ => 1 } qw(focused-scope-gap cross-module-regression red-spec-mismatch);
 
     my $req_str = sub {
@@ -374,10 +375,10 @@ run_state_perl() {
       return $s;
     };
     my $req_obj_keys = sub {
-      my ($n, $w, $req_list) = @_;
+      my ($n, $w, $req_list, $opt_list) = @_;
       fail2("$w must be a JSON object") unless defined($n) && $n->[0] eq "obj";
       my $h = $n->[1];
-      my %allowed = map { $_ => 1 } @$req_list;
+      my %allowed = map { $_ => 1 } (@$req_list, @{$opt_list || []});
       for my $k (@$req_list) { fail2("$w.$k is required") unless exists $h->{$k}; }
       for my $k (keys %$h) { fail2("unknown key $w.$k") unless $allowed{$k}; }
       return $h;
@@ -587,20 +588,41 @@ run_state_perl() {
       }
       fail2("$w.verifiedFullRuns must be array") unless $h->{verifiedFullRuns}[0] eq "arr";
       for my $i (0 .. $#{$h->{verifiedFullRuns}[1]}) {
-        my $vh = $req_obj_keys->($h->{verifiedFullRuns}[1][$i], "$w.verifiedFullRuns[$i]", [qw(headSha tier commandHash commandSummary durationMs recordedAt)]);
+        my $vh = $req_obj_keys->($h->{verifiedFullRuns}[1][$i], "$w.verifiedFullRuns[$i]",
+          [qw(headSha tier commandHash commandSummary durationMs recordedAt)],
+          [qw(actualTier gateRevision)]);
         $req_sha->($vh->{headSha}, "$w.verifiedFullRuns[$i].headSha");
         my $tr = $req_str->($vh->{tier}, "$w.verifiedFullRuns[$i].tier");
         fail2("invalid $w.verifiedFullRuns[$i].tier '\''$tr'\''") unless $VALID_TG_TIER{$tr};
+        if (exists $vh->{actualTier}) {
+          my $at = $req_str->($vh->{actualTier}, "$w.verifiedFullRuns[$i].actualTier");
+          fail2("invalid $w.verifiedFullRuns[$i].actualTier '\''$at'\''") unless $VALID_TG_RUN_TIER{$at};
+        }
+        $req_nonneg_int->($vh->{gateRevision}, "$w.verifiedFullRuns[$i].gateRevision") if exists $vh->{gateRevision};
         $req_nonempty_str->($vh->{commandHash}, "$w.verifiedFullRuns[$i].commandHash");
         $req_str->($vh->{commandSummary}, "$w.verifiedFullRuns[$i].commandSummary");
         $req_nonneg_int->($vh->{durationMs}, "$w.verifiedFullRuns[$i].durationMs");
         $req_nonempty_str->($vh->{recordedAt}, "$w.verifiedFullRuns[$i].recordedAt");
       }
       if ($h->{pendingFailureDiagnosis}[0] ne "null") {
-        my $pf = $req_obj_keys->($h->{pendingFailureDiagnosis}, "$w.pendingFailureDiagnosis", [qw(headSha tier commandHash commandSummary exitCode durationMs failedAt diagnosisRequired)]);
+        my $pf = $req_obj_keys->($h->{pendingFailureDiagnosis}, "$w.pendingFailureDiagnosis",
+          [qw(headSha tier commandHash commandSummary exitCode durationMs failedAt diagnosisRequired)],
+          [qw(actualTier gateRevision runId spawnFailureKind preExecUsageRejected outputEvidenceDigest)]);
         $req_sha->($pf->{headSha}, "$w.pendingFailureDiagnosis.headSha");
         my $tr = $req_str->($pf->{tier}, "$w.pendingFailureDiagnosis.tier");
         fail2("invalid $w.pendingFailureDiagnosis.tier '\''$tr'\''") unless $VALID_TG_TIER{$tr};
+        if (exists $pf->{actualTier}) {
+          my $at = $req_str->($pf->{actualTier}, "$w.pendingFailureDiagnosis.actualTier");
+          fail2("invalid $w.pendingFailureDiagnosis.actualTier '\''$at'\''") unless $VALID_TG_RUN_TIER{$at};
+        }
+        $req_nonneg_int->($pf->{gateRevision}, "$w.pendingFailureDiagnosis.gateRevision") if exists $pf->{gateRevision};
+        $req_nonempty_str->($pf->{runId}, "$w.pendingFailureDiagnosis.runId") if exists $pf->{runId};
+        if (exists $pf->{spawnFailureKind} && $pf->{spawnFailureKind}[0] ne "null") {
+          my $sfk = $req_str->($pf->{spawnFailureKind}, "$w.pendingFailureDiagnosis.spawnFailureKind");
+          fail2("invalid $w.pendingFailureDiagnosis.spawnFailureKind '\''$sfk'\''") unless $VALID_TG_SPAWN{$sfk};
+        }
+        $req_bool->($pf->{preExecUsageRejected}, "$w.pendingFailureDiagnosis.preExecUsageRejected") if exists $pf->{preExecUsageRejected};
+        $req_str->($pf->{outputEvidenceDigest}, "$w.pendingFailureDiagnosis.outputEvidenceDigest") if exists $pf->{outputEvidenceDigest};
         $req_nonempty_str->($pf->{commandHash}, "$w.pendingFailureDiagnosis.commandHash");
         $req_str->($pf->{commandSummary}, "$w.pendingFailureDiagnosis.commandSummary");
         $req_pos_int->($pf->{exitCode}, "$w.pendingFailureDiagnosis.exitCode");
@@ -610,10 +632,30 @@ run_state_perl() {
       }
       fail2("$w.failureHistory must be array") unless $h->{failureHistory}[0] eq "arr";
       for my $i (0 .. $#{$h->{failureHistory}[1]}) {
-        my $fh = $req_obj_keys->($h->{failureHistory}[1][$i], "$w.failureHistory[$i]", [qw(headSha tier commandHash exitCode durationMs failedAt causeCategory summary preventionHint diagnosedAt)]);
+        my $fh = $req_obj_keys->($h->{failureHistory}[1][$i], "$w.failureHistory[$i]",
+          [qw(headSha tier commandHash exitCode durationMs failedAt causeCategory summary preventionHint diagnosedAt)],
+          [qw(actualTier gateRevision runId spawnFailureKind preExecUsageRejected outputEvidenceDigest correctedCommandHash correctedTier reclassificationEvidenceSha256)]);
         $req_sha->($fh->{headSha}, "$w.failureHistory[$i].headSha");
         my $tr = $req_str->($fh->{tier}, "$w.failureHistory[$i].tier");
         fail2("invalid $w.failureHistory[$i].tier '\''$tr'\''") unless $VALID_TG_TIER{$tr};
+        if (exists $fh->{actualTier}) {
+          my $at = $req_str->($fh->{actualTier}, "$w.failureHistory[$i].actualTier");
+          fail2("invalid $w.failureHistory[$i].actualTier '\''$at'\''") unless $VALID_TG_RUN_TIER{$at};
+        }
+        $req_nonneg_int->($fh->{gateRevision}, "$w.failureHistory[$i].gateRevision") if exists $fh->{gateRevision};
+        $req_nonempty_str->($fh->{runId}, "$w.failureHistory[$i].runId") if exists $fh->{runId};
+        if (exists $fh->{spawnFailureKind} && $fh->{spawnFailureKind}[0] ne "null") {
+          my $sfk = $req_str->($fh->{spawnFailureKind}, "$w.failureHistory[$i].spawnFailureKind");
+          fail2("invalid $w.failureHistory[$i].spawnFailureKind '\''$sfk'\''") unless $VALID_TG_SPAWN{$sfk};
+        }
+        $req_bool->($fh->{preExecUsageRejected}, "$w.failureHistory[$i].preExecUsageRejected") if exists $fh->{preExecUsageRejected};
+        $req_str->($fh->{outputEvidenceDigest}, "$w.failureHistory[$i].outputEvidenceDigest") if exists $fh->{outputEvidenceDigest};
+        $req_nonempty_str->($fh->{correctedCommandHash}, "$w.failureHistory[$i].correctedCommandHash") if exists $fh->{correctedCommandHash};
+        if (exists $fh->{correctedTier}) {
+          my $ct = $req_str->($fh->{correctedTier}, "$w.failureHistory[$i].correctedTier");
+          fail2("invalid $w.failureHistory[$i].correctedTier '\''$ct'\''") unless $VALID_TG_RUN_TIER{$ct};
+        }
+        $req_nonempty_str->($fh->{reclassificationEvidenceSha256}, "$w.failureHistory[$i].reclassificationEvidenceSha256") if exists $fh->{reclassificationEvidenceSha256};
         $req_nonempty_str->($fh->{commandHash}, "$w.failureHistory[$i].commandHash");
         $req_pos_int->($fh->{exitCode}, "$w.failureHistory[$i].exitCode");
         $req_nonneg_int->($fh->{durationMs}, "$w.failureHistory[$i].durationMs");

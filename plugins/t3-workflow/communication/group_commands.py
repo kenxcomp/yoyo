@@ -25,6 +25,7 @@ from .group_store import (
     make_command_wake_outbox, normalize_target_ref, normalize_worktree_path,
     now_iso, publish_immutable_json, read_private_json, rebind_lead_outbox,
     refresh_threshold, require_active_dispatcher, require_active_group,
+    upsert_or_transition_decision,
 )
 
 __all__ = [
@@ -48,8 +49,8 @@ def _mark_rejected_launch_task(group, cmd):
         task["rejectedAt"] = now_iso()
 
 
-def submit(repo, command, *, payload=None):
-    """Validate and submit a closed group command; publish immutable file only after admission (I-4, I-5, C4/C9/C13)."""
+def submit(repo, command, *, payload=None, lead_thread=None):
+    """Validate and submit a closed group command; publish immutable file only after admission (I-4, I-5, I-29)."""
     validate("group-command", command)
     group_id = command["groupId"]
     target_ref = normalize_target_ref(command["targetRef"])
@@ -62,6 +63,8 @@ def submit(repo, command, *, payload=None):
     require(existing_group["targetRef"] == target_ref, "command targetRef does not match project group")
     with group_transaction(repo, target_ref, stream=existing_group.get("stream"), write=True) as group:
         require_active_group(group, group_id)
+        if lead_thread is not None:
+            require(group.get("leadThreadId") == lead_thread, "submit --lead does not match active leadThreadId")
         commands = group.setdefault("commands", {})
         if cmd_id in commands:
             existing = commands[cmd_id]
@@ -84,6 +87,30 @@ def submit(repo, command, *, payload=None):
                     "decision missing, expired or already resolved")
             if dec.get("taskId") and command.get("taskId"):
                 require(dec["taskId"] == command["taskId"], "decisionId does not belong to taskId")
+            if command.get("originReceiptId") and dec.get("originReceiptId"):
+                require(command["originReceiptId"] == dec["originReceiptId"],
+                        "task.resolve originReceiptId does not match decision")
+        elif op == "plan.approve":
+            if command.get("decisionId"):
+                dec = (group.get("decisions") or {}).get(command["decisionId"])
+                require(dec is not None and dec.get("status") == "open",
+                        "plan.approve decision missing or not open")
+                if dec.get("taskId") and command.get("taskId"):
+                    require(dec["taskId"] == command["taskId"], "plan.approve decisionId does not belong to taskId")
+                if dec.get("pauseKind"):
+                    require(dec["pauseKind"] == "plan-approval", "decision is not a plan-approval pause")
+                if command.get("originReceiptId") and dec.get("originReceiptId"):
+                    require(command["originReceiptId"] == dec["originReceiptId"],
+                            "plan.approve originReceiptId does not match decision")
+                if command.get("expectedPlanGuard") and dec.get("expectedPlanGuard"):
+                    require(command["expectedPlanGuard"] == dec["expectedPlanGuard"],
+                            "plan.approve expectedPlanGuard does not match decision")
+        elif op == "reconcile.confirm":
+            dec = (group.get("decisions") or {}).get(command["confirmDecisionId"])
+            require(dec is not None and dec.get("status") == "open",
+                    "confirmDecisionId missing, expired or already resolved")
+            if dec.get("taskId") and command.get("taskId"):
+                require(dec["taskId"] == command["taskId"], "confirmDecisionId does not belong to taskId")
         elif op == "task.launch":
             mode = command["transportMode"]
             require(mode in VALID_TRANSPORT_MODES, "invalid transportMode")
@@ -134,6 +161,10 @@ def submit(repo, command, *, payload=None):
             "status": "queued", "claimedEpoch": None, "permitCommittedAt": None,
             "createdAt": now_iso(),
         }
+        for opt_k in ("confirmDecisionId", "supersededWorkerDecisionId", "receiptId",
+                      "payloadDigest", "observedRunId", "originReceiptId", "expectedPlanGuard"):
+            if opt_k in command:
+                entry[opt_k] = command[opt_k]
         commands[cmd_id] = entry
         dispatcher = group.get("activeDispatcherThreadId")
         if not dispatcher:
@@ -164,10 +195,12 @@ def _finalize_command_completion(group, cmd, *, status="completed", result_ref=N
         cmd["error"] = error
     if status == "rejected":
         _mark_rejected_launch_task(group, cmd)
-    if cmd["op"] == "task.resolve" and status == "completed" and cmd.get("decisionId"):
-        dec = (group.get("decisions") or {}).get(cmd["decisionId"])
-        if dec is not None:
-            dec.update(status="resolved", resolvedByCommandId=cmd["commandId"], resolvedAt=now_iso())
+    if cmd["op"] in ("task.resolve", "plan.approve") and status == "completed" and cmd.get("decisionId"):
+        upsert_or_transition_decision(group, decision_id=cmd["decisionId"], action="resolved",
+                                      command_id=cmd["commandId"])
+    if cmd["op"] == "reconcile.confirm" and status == "completed" and cmd.get("confirmDecisionId"):
+        upsert_or_transition_decision(group, decision_id=cmd["confirmDecisionId"], action="resolved",
+                                      command_id=cmd["commandId"])
     refresh_item = None
     if status == "completed" and not cmd.get("completionCounted") and cmd["op"] != "dispatcher.refresh":
         cmd["completionCounted"] = True
@@ -414,19 +447,15 @@ def notify(repo, notification, *, dispatcher_thread):
                        and is_pending_outbox(o)), None)
             return {"notified": True, "idempotent": True, "notification": notes[nid],
                     "outbox": format_delivery(ob)}
-        notes[nid] = notification
         if notification["kind"] == "decision.required":
-            did = notification["decisionId"]
-            group.setdefault("decisions", {})[did] = {
-                "decisionId": did, "notificationId": nid, "taskId": notification.get("taskId"),
-                "status": "open", "options": notification["options"],
-                "recommendation": notification["recommendation"],
-                "expectedHeadSha": notification.get("expectedHeadSha"), "createdAt": now_iso(),
-            }
+            upsert_or_transition_decision(group, decision_id=notification["decisionId"],
+                                          action="open", notification=notification)
+        notes[nid] = notification
         ob = {
             "outboxId": "ob-" + uuid4().hex[:12], "kind": "notification.deliver",
             "businessKey": f"notification:{group['groupId']}:{nid}",
             "targetThreadId": group["leadThreadId"], "epoch": group["epoch"],
+            "ownerRole": "dispatcher",
             "deliveryClientRequestId": str(uuid4()), "frozenPayload": notification,
             "acked": False, "createdAt": now_iso(),
         }

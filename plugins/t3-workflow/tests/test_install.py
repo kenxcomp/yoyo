@@ -106,6 +106,18 @@ class Installation(unittest.TestCase):
             ("t3-tri-plan", "scripts/lib/TriReviewBudget.pm"),
             ("t3-tri-plan", "scripts/lib/TriVerification.pm"),
             ("t3-workflow", "scripts/t3-contribution.py"),
+            ("t3-workflow", "scripts/t3-reporting-guard.py"),
+            ("t3-workflow", "policy/invocation_error.py"),
+            ("t3-workflow", "policy/stop_debt.py"),
+            ("t3-workflow", "policy/stop_guard.py"),
+            ("t3-workflow", "policy/hook_installer.py"),
+            ("t3-workflow", "communication/continuation.py"),
+            ("t3-workflow", "communication/reconcile.py"),
+            ("t3-workflow", "communication/transport.py"),
+            ("t3-workflow", "communication/drift.py"),
+            ("t3-workflow", "communication/kenotex_signal.py"),
+            ("t3-workflow", "communication/watchdog.py"),
+            ("t3-workflow", "references/watchdog-template.md"),
         ):
             with self.subTest(plugin=name, file=file):
                 self.install(self.new, name)
@@ -118,3 +130,32 @@ class Installation(unittest.TestCase):
                     self.assertEqual(list((self.home / ".agents/skills").iterdir()), [])
                 finally:
                     backup.rename(resource)
+
+    def test_independent_reporting_hooks_install_check_uninstall_preserves_skills_and_third_party(self):
+        import json
+        # Seed a third-party hook in all 3 harnesses
+        configs = {
+            "claude": self.home / ".claude/settings.json",
+            "codex": self.home / ".codex/hooks.json",
+            "antigravity": self.home / ".gemini/config/hooks.json",
+        }
+        for h, path in configs.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            entry = {"command": "echo third-party"} if h == "antigravity" else {
+                "hooks": [{"type": "command", "command": "echo third-party"}]
+            }
+            path.write_text(json.dumps({"hooks": {"Stop": [entry]}}))
+
+        # Install skills + test-gate hooks + reporting hooks
+        self.install(self.new, "t3-workflow", "--with-hooks")
+        self.install(self.new, "t3-workflow", "--check", "--with-hooks")
+
+        # Uninstall ONLY reporting hooks (--hooks-only --reporting-hooks): skills & test-gate & 3rd-party MUST stay!
+        self.install(self.new, "t3-workflow", "--uninstall", "--hooks-only", "--reporting-hooks")
+        self.install(self.new, "t3-workflow", "--check", "--test-gate-hooks")
+        self.install(self.new, "t3-workflow", "--check", "--hooks-only", "--reporting-hooks", ok=False)
+        for h, path in configs.items():
+            txt = path.read_text()
+            self.assertIn("echo third-party", txt)
+            self.assertIn("t3-test-gate.py", txt)
+            self.assertNotIn("t3-reporting-guard.py", txt)

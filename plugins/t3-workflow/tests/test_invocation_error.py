@@ -1,0 +1,314 @@
+"""Tests for AC-8 invocation-error evidence capture, legacy reclassification, and I-26 unified obligations."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+WORKFLOW_ROOT = Path(__file__).resolve().parents[1]
+CR_SCRIPT = WORKFLOW_ROOT.parent / "t3-cr-loop/scripts/t3-cr-state.sh"
+TEST_GATE_CLI = WORKFLOW_ROOT / "scripts/t3-test-gate.py"
+STATE_SH = WORKFLOW_ROOT / "scripts/t3-workflow-state.sh"
+sys.path.insert(0, str(WORKFLOW_ROOT))
+
+from observability import quality
+from policy import invocation_error, test_gate
+
+
+def _git(cwd, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=env, check=True)
+    return proc.stdout.strip()
+
+
+def _init_repo(tmp):
+    repo = Path(tmp) / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "test_dummy.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n", encoding="utf-8")
+    (repo / ".t3-test-policy.json").write_text(
+        json.dumps({"v": 1, "allowRepoWideInFinalGate": True}), encoding="utf-8"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+    base = _git(repo, "rev-parse", "main")
+    _git(repo, "checkout", "-b", "feat/ac8")
+    (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "feat")
+    head = _git(repo, "rev-parse", "HEAD")
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    init_payload = {
+        "stage": "stage2-implementing",
+        "taskMeta": {
+            "taskTitle": "AC8 task",
+            "targetBranch": "main",
+            "baseRef": "main",
+            "expectedBaseSha": base,
+            "planDocRef": "",
+            "hasTrellis": False,
+            "workflowTier": "small-direct",
+            "implementationAuthorized": True,
+            "publishAuthorized": False,
+            "coordinatorThreadId": "t-coord",
+            "taskThreadId": "t-worker",
+        },
+    }
+    subprocess.run(
+        ["bash", str(STATE_SH), "init"],
+        cwd=repo, input=json.dumps(init_payload), capture_output=True, text=True, env=env, check=True,
+    )
+    gdir = Path(_git(repo, "rev-parse", "--git-dir"))
+    if not gdir.is_absolute():
+        gdir = (repo / gdir).resolve()
+    state_path = gdir / "t3-workflow-state.json"
+    return repo, state_path, base, head
+
+
+def _cli(cwd, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return subprocess.run(
+        [sys.executable, "-B", str(TEST_GATE_CLI), *args],
+        cwd=cwd, capture_output=True, text=True, env=env,
+    )
+
+
+class TestInvocationErrorAC8(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="yoyo-ac8-")
+        self.repo, self.state_path, self.base, self.head = _init_repo(self.tmp)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _load_tg(self):
+        return json.loads(self.state_path.read_text(encoding="utf-8"))["testGate"]
+
+    def _run_cr_gate(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        cr_dir = self.state_path.parent / "t3-cr-loop" / "feat__ac8"
+        if not (cr_dir / "state").is_file():
+            subprocess.run(
+                ["bash", str(CR_SCRIPT), "init"],
+                cwd=self.repo, capture_output=True, text=True, env=env, check=True,
+            )
+            st_file = cr_dir / "state"
+            txt = st_file.read_text(encoding="utf-8")
+            lines = [
+                ln for ln in txt.splitlines()
+                if not ln.startswith(("base_converged_head=", "base_converged_base_sha=", "base_converged_skip_p3="))
+            ]
+            lines.extend([
+                f"base_converged_head={self.head}",
+                f"base_converged_base_sha={self.base}",
+                "base_converged_skip_p3=1",
+            ])
+            st_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return subprocess.run(
+            ["bash", str(CR_SCRIPT), "verify-final-gate", "--base", "main", "--head", self.head, "--require-verified"],
+            cwd=self.repo, capture_output=True, text=True, env=env,
+        )
+
+    def test_pre_exec_evidence_analyzer_distinguishes_spawn_and_started_tests(self):
+        # 1. ENOENT -> positive preExecUsageRejected
+        ev_enoent = invocation_error.analyze_pre_exec_evidence(
+            "", "No such file", exit_code=127, duration_ms=5, spawn_failure_kind="exec-not-found"
+        )
+        self.assertTrue(ev_enoent["preExecUsageRejected"])
+
+        # 2. PermissionError / OSError -> rejected
+        ev_perm = invocation_error.analyze_pre_exec_evidence(
+            "", "Permission denied", exit_code=126, duration_ms=5, spawn_failure_kind="exec-permission"
+        )
+        self.assertFalse(ev_perm["preExecUsageRejected"])
+
+        # 3. Started tests + usage text in stderr -> rejected!
+        ev_started = invocation_error.analyze_pre_exec_evidence(
+            "collected 42 items\ntest_a.py FAILED", "usage: pytest --bad-flag", exit_code=2, duration_ms=500
+        )
+        self.assertFalse(ev_started["preExecUsageRejected"])
+
+        # 4. Pre-exec unrecognized arguments with zero test start -> accepted
+        ev_cli = invocation_error.analyze_pre_exec_evidence(
+            "", "pytest: error: unrecognized arguments: --bogus-flag", exit_code=2, duration_ms=120
+        )
+        self.assertTrue(ev_cli["preExecUsageRejected"])
+
+    def test_record_failure_cause_invocation_error_persists_valid_quality_event(self):
+        # Validate quality-event schema accepts invocation-error
+        ev = {
+            "v": 1,
+            "event_id": "tg:diag:test123",
+            "stage": 2,
+            "kind": "test",
+            "outcome": "diagnosed",
+            "scope": "task-full",
+            "failure_cause": "invocation-error",
+        }
+        quality.validate(ev)
+
+    def test_policy_classified_corrected_tier_enum_unlocks_and_runs_repo_wide_c_despite_d(self):
+        # 1. Unlock final-gate with repo-wide and pass unrelated repo-wide suite D first
+        p_unlock = _cli(self.repo, "unlock-final", "--purpose", "direct-final", "--reason", "initial", "--allow-repo-wide")
+        self.assertEqual(p_unlock.returncode, 0, p_unlock.stderr)
+
+        cmd_d = "python3 -B -m unittest discover -s ."
+        p_d = _cli(self.repo, "run", "--", "python3", "-B", "-m", "unittest", "discover", "-s", ".")
+        self.assertEqual(p_d.returncode, 0, p_d.stderr)
+
+        # 2. Re-unlock for task-full and run a failing low-tier (--final-check focused/non-test) typo A
+        p_unlock2 = _cli(self.repo, "unlock-final", "--purpose", "direct-final", "--reason", "check-a")
+        self.assertEqual(p_unlock2.returncode, 0, p_unlock2.stderr)
+
+        # Focused/non-test typo that exits 2 with unrecognized arguments
+        p_a = _cli(
+            self.repo, "run", "--final-check", "--",
+            sys.executable, "-c", "import sys; sys.stderr.write('usage: runner\\nerror: unrecognized arguments: --typo\\n'); sys.exit(2)"
+        )
+        self.assertEqual(p_a.returncode, 2)
+        tg = self._load_tg()
+        self.assertIsNotNone(tg["pendingFailureDiagnosis"])
+        self.assertTrue(tg["pendingFailureDiagnosis"].get("preExecUsageRejected"))
+        self.assertEqual(tg["pendingFailureDiagnosis"].get("actualTier"), "non-test")
+
+        # 3. Diagnose A as invocation-error pointing to repo-wide suite C (distinct from D via env override)
+        cmd_c = "RUN_TARGET=c python3 -B -m unittest discover -s ."
+        p_diag = _cli(
+            self.repo, "record-failure-cause",
+            "--category", "invocation-error",
+            "--corrected-command", cmd_c,
+            "--summary", "typo flag before test execution",
+            "--prevention", "copy command from CLAUDE.md",
+        )
+        self.assertEqual(p_diag.returncode, 0, p_diag.stderr)
+        diag_out = json.loads(p_diag.stdout)
+        self.assertEqual(diag_out["record"]["correctedTier"], "repo-wide")
+
+        # 4. Both Python resolver & Perl CR verify-final-gate must block before C runs!
+        obl = invocation_error.resolve_unsatisfied_obligations(self._load_tg(), self.head)
+        self.assertEqual(len(obl["obligations"]), 1)
+        self.assertEqual(obl["obligations"][0]["targetTier"], "repo-wide")
+        cr_before = self._run_cr_gate()
+        self.assertNotEqual(cr_before.returncode, 0)
+        self.assertIn("has not been re-verified after diagnosis", cr_before.stdout + cr_before.stderr)
+
+        # 5. Even though unrelated repo-wide D already passed on HEAD, unlock-final --allow-repo-wide MUST succeed for C!
+        p_unlock_c = _cli(self.repo, "unlock-final", "--purpose", "direct-final", "--reason", "recover-c", "--allow-repo-wide")
+        self.assertEqual(p_unlock_c.returncode, 0, p_unlock_c.stderr)
+
+        # 6. Running C via managed runner succeeds (bypasses D's repo-wide pass dedupe in evaluate & claim)
+        p_c = _cli(self.repo, "run", "--command", cmd_c)
+        self.assertEqual(p_c.returncode, 0, p_c.stderr)
+
+        # 7. After C passes, BOTH Python resolver and Perl verify-final-gate pass!
+        obl_after = invocation_error.resolve_unsatisfied_obligations(self._load_tg(), self.head)
+        self.assertEqual(obl_after["obligations"], [])
+        cr_after = self._run_cr_gate()
+        self.assertEqual(cr_after.returncode, 0, cr_after.stdout + cr_after.stderr)
+        self.assertIn("FINAL_GATE_OK=1", cr_after.stdout)
+
+        # 8. Dedupe automatically restored after obligation cleared!
+        p_unlock_again = _cli(self.repo, "unlock-final", "--purpose", "direct-final", "--reason", "dup", "--allow-repo-wide")
+        self.assertNotEqual(p_unlock_again.returncode, 0)
+        self.assertIn("ALREADY_VERIFIED_FOR_HEAD", p_unlock_again.stderr)
+
+    def test_intermediate_real_failure_and_cycle_in_invocation_chain(self):
+        # Stale B pass on HEAD (rev 1) -> A->B (rev 2) -> genuine B failure (rev 3) -> B->C (rev 4) -> C pass (rev 5)
+        # B must remain unsatisfied even after C passes!
+        tg = {
+            "verifiedFullRuns": [
+                {"headSha": self.head, "tier": "task-full", "actualTier": "task-full", "gateRevision": 1,
+                 "commandHash": "hashB", "commandSummary": "B", "durationMs": 10, "recordedAt": "2026-12-17T01:00:00Z"},
+                {"headSha": self.head, "tier": "task-full", "actualTier": "task-full", "gateRevision": 5,
+                 "commandHash": "hashC", "commandSummary": "C", "durationMs": 10, "recordedAt": "2026-12-17T01:05:00Z"},
+            ],
+            "failureHistory": [
+                {"headSha": self.head, "tier": "task-full", "actualTier": "task-full", "gateRevision": 2,
+                 "commandHash": "hashA", "correctedCommandHash": "hashB", "correctedTier": "task-full",
+                 "causeCategory": "invocation-error", "failedAt": "2026-12-17T01:01:00Z", "diagnosedAt": "2026-12-17T01:02:00Z"},
+                {"headSha": self.head, "tier": "task-full", "actualTier": "task-full", "gateRevision": 3,
+                 "commandHash": "hashB", "causeCategory": "flaky-or-env",
+                 "failedAt": "2026-12-17T01:03:00Z", "diagnosedAt": "2026-12-17T01:03:30Z"},
+                {"headSha": self.head, "tier": "task-full", "actualTier": "task-full", "gateRevision": 4,
+                 "commandHash": "hashB", "correctedCommandHash": "hashC", "correctedTier": "task-full",
+                 "causeCategory": "invocation-error", "failedAt": "2026-12-17T01:04:00Z", "diagnosedAt": "2026-12-17T01:04:30Z"},
+            ],
+        }
+        res = invocation_error.resolve_unsatisfied_obligations(tg, self.head)
+        self.assertIsNone(res["cycleError"])
+        self.assertEqual([o["suiteKey"] for o in res["obligations"]], ["hashB"])
+        # _already_verified must allow re-running B despite stale rev 1 pass!
+        self.assertIsNone(test_gate._already_verified(tg, self.head, "task-full", "hashB"))
+
+        # Once B passes at rev 6, obligations clear!
+        tg["verifiedFullRuns"].append(
+            {"headSha": self.head, "tier": "task-full", "actualTier": "task-full", "gateRevision": 6,
+             "commandHash": "hashB", "commandSummary": "B", "durationMs": 10, "recordedAt": "2026-12-17T01:06:00Z"}
+        )
+        res2 = invocation_error.resolve_unsatisfied_obligations(tg, self.head)
+        self.assertEqual(res2["obligations"], [])
+
+        # Cycle A -> B -> A fails closed with INVOCATION_CHAIN_CYCLE
+        tg_cycle = {
+            "verifiedFullRuns": [],
+            "failureHistory": [
+                {"headSha": self.head, "tier": "task-full", "gateRevision": 1,
+                 "commandHash": "hashA", "correctedCommandHash": "hashB", "causeCategory": "invocation-error",
+                 "failedAt": "2026-12-17T01:01:00Z", "diagnosedAt": "2026-12-17T01:01:00Z"},
+                {"headSha": self.head, "tier": "task-full", "gateRevision": 2,
+                 "commandHash": "hashB", "correctedCommandHash": "hashA", "causeCategory": "invocation-error",
+                 "failedAt": "2026-12-17T01:02:00Z", "diagnosedAt": "2026-12-17T01:02:00Z"},
+            ],
+        }
+        res_cycle = invocation_error.resolve_unsatisfied_obligations(tg_cycle, self.head)
+        self.assertEqual(res_cycle["cycleError"], "INVOCATION_CHAIN_CYCLE")
+
+    def test_reclassify_legacy_requires_verified_evidence_file(self):
+        # Record a legacy failure without preExecUsageRejected
+        p_fail = _cli(self.repo, "record-full-failure", "--command", "pytest --bad-opt", "--tier", "task-full", "--exit-code", "2")
+        self.assertEqual(p_fail.returncode, 0, p_fail.stderr)
+
+        # Direct invocation-error without captured preExecUsageRejected must fail
+        p_rej = _cli(
+            self.repo, "record-failure-cause", "--category", "invocation-error",
+            "--corrected-command", "python3 -B -m unittest discover -s .",
+            "--summary", "typo", "--prevention", "check flags",
+        )
+        self.assertNotEqual(p_rej.returncode, 0)
+        self.assertIn("INVOCATION_ERROR_EVIDENCE_REQUIRED", p_rej.stderr)
+
+        # --reclassify-legacy with invalid evidence file (shows tests started) must fail
+        bad_ev = Path(self.tmp) / "bad.log"
+        bad_ev.write_text("collected 10 items\nFAIL test_x\nusage: pytest\n", encoding="utf-8")
+        p_bad = _cli(
+            self.repo, "record-failure-cause", "--category", "invocation-error",
+            "--reclassify-legacy", "--evidence-file", str(bad_ev),
+            "--corrected-command", "python3 -B -m unittest discover -s .",
+            "--summary", "typo", "--prevention", "check flags",
+        )
+        self.assertNotEqual(p_bad.returncode, 0)
+
+        # Valid pre-exec evidence file succeeds and persists reclassificationEvidenceSha256
+        good_ev = Path(self.tmp) / "good.log"
+        good_ev.write_text("pytest: error: unrecognized arguments: --bad-opt\n", encoding="utf-8")
+        p_ok = _cli(
+            self.repo, "record-failure-cause", "--category", "invocation-error",
+            "--reclassify-legacy", "--evidence-file", str(good_ev),
+            "--corrected-command", "python3 -B -m unittest discover -s .",
+            "--summary", "typo", "--prevention", "check flags",
+        )
+        self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+        out = json.loads(p_ok.stdout)
+        self.assertTrue(out["reclassifiedLegacy"])
+        self.assertTrue(out["record"].get("reclassificationEvidenceSha256"))
+
+
+if __name__ == "__main__":
+    unittest.main()

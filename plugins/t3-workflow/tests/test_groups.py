@@ -598,7 +598,15 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
         refresh_seq = res["refreshOutbox"]["refreshSeq"]
         refresh_crid = res["refreshOutbox"]["deliveryClientRequestId"]
 
-        # Worker A finishes while refresh is state="pending" -> carries pre-frozen refresh
+        # v2 dispatcher.refresh (dispatchRenderVersion >= 2) is intentionally skipped by legacy read-only wake() (I-25a/D3)
+        w_v2 = groups.wake(self.repo, group_id=gid, task_id="task-A", request_id="req-A")
+        self.assertFalse(w_v2["carriedRefresh"])
+        self.assertNotEqual(w_v2["clientRequestId"], refresh_crid)
+        # Legacy v1 pre-upgrade refresh (dispatchRenderVersion omitted / 1) still carries while state="pending" (I-17)
+        with groups.group_transaction(self.repo, "refs/heads/main", write=True) as g_mut:
+            for ob in g_mut.get("outbox") or []:
+                if ob.get("refreshSeq") == refresh_seq:
+                    ob.pop("dispatchRenderVersion", None)
         w_a = groups.wake(self.repo, group_id=gid, task_id="task-A", request_id="req-A")
         self.assertTrue(w_a["carriedRefresh"])
         self.assertTrue(w_a["freshContext"])

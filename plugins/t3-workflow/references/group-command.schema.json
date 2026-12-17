@@ -17,7 +17,8 @@
         "task.steer",
         "task.settle",
         "pr.merge",
-        "dispatcher.refresh"
+        "dispatcher.refresh",
+        "reconcile.confirm"
       ]
     },
     "authSource": {"type": "string", "enum": ["user-confirmed", "autonomous-policy", "system-refresh"]},
@@ -40,6 +41,13 @@
     "refreshSeq": {"type": "integer", "minimum": 1},
     "workerThreadId": {"type": "string", "minLength": 1, "maxLength": 256},
     "prNumber": {"type": "integer", "minimum": 1},
-    "prUrl": {"type": "string", "minLength": 1, "maxLength": 1024}
+    "prUrl": {"type": "string", "minLength": 1, "maxLength": 1024},
+    "confirmDecisionId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+    "supersededWorkerDecisionId": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+    "receiptId": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,160}$"},
+    "payloadDigest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "observedRunId": {"type": "string", "minLength": 1, "maxLength": 256},
+    "originReceiptId": {"type": "string", "minLength": 1, "maxLength": 160},
+    "expectedPlanGuard": {"type": "string", "minLength": 1, "maxLength": 128}
   }
 }

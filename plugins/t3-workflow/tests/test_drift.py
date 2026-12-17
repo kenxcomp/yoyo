@@ -1,0 +1,123 @@
+"""Phase C drift & watchdog tests: D10(I-31), AC-5, AC-7."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from communication import drift, group_store, groups, watchdog
+
+FLOW = ROOT / "scripts" / "t3-flow.py"
+TEMPLATE = ROOT / "references" / "watchdog-template.md"
+
+
+def _run(cmd, cwd, *, env=None):
+    p = subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True)
+    if p.returncode != 0:
+        raise AssertionError(f"cmd failed ({p.returncode}): {p.stderr}")
+    return p
+
+
+class DriftAndWatchdogTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="yoyo-drift-"))
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.env = {
+            **os.environ, "HOME": str(self.tmp / "home"),
+            "T3_KENOTEX_TEST_URL": "",
+            "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@e.st",
+            "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@e.st",
+        }
+        (self.tmp / "home").mkdir()
+        _run(["git", "init", "-b", "main"], self.repo, env=self.env)
+        (self.repo / "a.txt").write_text("hi\n")
+        _run(["git", "add", "."], self.repo, env=self.env)
+        _run(["git", "commit", "-m", "init"], self.repo, env=self.env)
+        boot = groups.bootstrap(self.repo, target_ref="main", lead_thread="L1", project="p1")
+        self.gid = boot["groupId"]
+        groups.bind_dispatcher(self.repo, group_id=self.gid, dispatcher_thread="D1")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_board_scan_receipts_fail_soft_and_unpaginated_watchdog_over_20_tasks(self):
+        """D10 -> I-31 & AC-5/AC-7: corrupt sidecar fail-soft, >20 tasks task #21 detected, autonomous skipped."""
+        rdir = group_store.ensure_private_dir(group_store.receipts_dir(self.repo), create=True)
+        # Plant a corrupt receipt sidecar
+        bad_file = rdir / f"result-{self.gid}-corrupt.json"
+        bad_file.write_text("{not valid json")
+        bad_file.chmod(0o600)
+
+        # Register 21 local-v2 tasks; task-21 has a missing worktree path so drift triggers on item #21!
+        with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g:
+            for i in range(1, 22):
+                tid = f"task-{i:02d}"
+                g["tasks"][tid] = {
+                    "taskId": tid, "transportMode": "local-v2", "status": "running",
+                    "worktreePath": str(self.tmp / f"missing-wt-{i}") if i == 21 else None,
+                }
+        # Snapshot files/mtimes before strictly read-only board & watchdog
+        git_dir = Path(_run(["git", "rev-parse", "--git-common-dir"], self.repo, env=self.env).stdout.strip())
+        if not git_dir.is_absolute():
+            git_dir = (self.repo / git_dir).resolve()
+        before_files = sorted(str(p.relative_to(git_dir)) for p in git_dir.rglob("*") if p.is_file())
+
+        board_out = json.loads(_run(
+            [sys.executable, "-B", str(FLOW), "group", "board", "--group", self.gid, "--page-size", "20", "--json"],
+            self.repo, env=self.env,
+        ).stdout)
+        self.assertTrue(board_out["found"])
+        grp = board_out["group"]
+        self.assertEqual(len(grp["tasks"]), 20)
+        self.assertTrue(grp["receipts"]["errors"])
+        self.assertTrue(grp["drift"]["hasDrift"])
+        self.assertEqual(grp["drift"]["totalTasksScanned"], 21)
+        self.assertIn("task-21", grp["drift"]["taskDrifts"])
+        codes_21 = [d["code"] for d in grp["drift"]["taskDrifts"]["task-21"]["drifts"]]
+        self.assertIn("worktree_probe_error", codes_21)
+
+        # Watchdog scans all 21 tasks unpaginated & catches task-21!
+        wd = json.loads(_run(
+            [sys.executable, "-B", str(FLOW), "group", "watchdog", "--json"],
+            self.repo, env=self.env,
+        ).stdout)
+        self.assertTrue(wd["readOnly"])
+        self.assertEqual(wd["checkedGroupsCount"], 1)
+        self.assertIn("task-21", wd["groupsWithDrift"][0]["taskDrifts"])
+
+        # Strict zero writes to git dir (no lock files, no state mutations)
+        after_files = sorted(str(p.relative_to(git_dir)) for p in git_dir.rglob("*") if p.is_file())
+        self.assertEqual(before_files, after_files)
+
+        # Enable autonomous mode on this group -> watchdog skips it!
+        sess_file, _ = group_store.autonomous_group_paths(self.repo, self.gid, "refs/heads/main")
+        sess_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        group_store.atomic_write_json(sess_file, {
+            "enabled": True, "groupId": self.gid, "targetRef": "refs/heads/main", "sessionId": "auto-1",
+        })
+        wd_skip = watchdog.run_watchdog(self.repo)
+        self.assertEqual(wd_skip["checkedGroupsCount"], 0)
+        self.assertEqual(len(wd_skip["skippedAutonomousGroups"]), 1)
+
+        # Closed group skips receipt scanning & drift probing
+        groups.close_group(self.repo, group_id=self.gid, lead_thread="L1", force=True, reason="done")
+        b_closed = groups.board(self.repo, group_id=self.gid)
+        self.assertEqual(b_closed["group"]["receipts"]["errors"], [])
+        self.assertFalse(b_closed["group"]["drift"]["hasDrift"])
+
+        # Watchdog template exists and is strictly read-only
+        self.assertTrue(TEMPLATE.is_file())
+        tpl_txt = TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn("group watchdog --json", tpl_txt)
+        self.assertIn("read-only", tpl_txt.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

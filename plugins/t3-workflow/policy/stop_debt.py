@@ -1,0 +1,272 @@
+"""Declarative role-local self-dischargeable Stop debt SSOT table (I-25b)."""
+from dataclasses import dataclass
+from pathlib import Path
+import subprocess
+from typing import Callable
+
+from communication import continuation, drift, transport
+from communication.group_store import find_group, read_private_json, receipts_dir
+
+
+@dataclass(frozen=True)
+class DebtSpec:
+    debt_code: str
+    owner_role: str
+    evaluator: Callable
+
+
+def _git_head_readonly(wt_path):
+    try:
+        p = subprocess.run(["git", "-C", str(wt_path), "rev-parse", "--verify", "HEAD"],
+                           text=True, capture_output=True, timeout=3)
+        return p.stdout.strip() if p.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def _scan_task_worker_receipts(repo, group_id, task_id):
+    """Read-only scan of receipts published by this Worker for (group_id, task_id)."""
+    out = {"events": [], "pubs": [], "cleanups": []}
+    rdir = receipts_dir(repo)
+    if not rdir.is_dir() or rdir.is_symlink():
+        return out
+    for p in sorted(rdir.iterdir(), key=lambda x: x.name):
+        if not p.name.endswith(".json") or p.is_symlink():
+            continue
+        is_ev = p.name.startswith(f"result-{group_id}-") or p.name.startswith(f"cont-{group_id}-")
+        is_pub = p.name.startswith(f"pub-{group_id}-")
+        is_cln = p.name.startswith(f"cleanup-{group_id}-")
+        if not (is_ev or is_pub or is_cln):
+            continue
+        try:
+            data = read_private_json(p)
+        except Exception:
+            continue
+        if data.get("taskId") != task_id:
+            continue
+        rid = data.get("receiptId") or p.stem
+        if is_ev:
+            out["events"].append((rid, data))
+        elif is_pub:
+            out["pubs"].append((rid, data))
+        elif is_cln:
+            out["cleanups"].append((rid, data))
+    return out
+
+
+def _eval_worker_milestone_unreported(repo, group, binding):
+    gid = group["groupId"]
+    tid = binding.get("taskId")
+    t_entry = (group.get("tasks") or {}).get(tid) or {}
+    rec, _ = drift._read_flow_readonly(repo, group["groupScopeId"], tid)
+    wt = binding.get("worktreePath") or rec.get("worker") or t_entry.get("worktreePath")
+    req = (rec.get("command") or {}).get("request") or "<request>"
+    w_tid = binding.get("threadId") or rec.get("thread") or t_entry.get("workerThreadId") or "<workerThreadId>"
+    receipts = _scan_task_worker_receipts(repo, gid, tid)
+
+    # Check frozen cleanupIntent if cleanup was requested
+    ci = t_entry.get("cleanupIntent")
+    if isinstance(ci, dict) and not ci.get("settled") and binding.get("commandId") == ci.get("commandId"):
+        cid = ci["commandId"]
+        has_cln = any(d.get("commandId") == cid for _, d in receipts["cleanups"])
+        if not has_cln:
+            return {
+                "debtCode": "worker_milestone_unreported",
+                "ownerRole": "worker",
+                "summary": f"Cleanup receipt missing for task {tid} command {cid}",
+                "remedyCommand": (
+                    f"python3 -B t3-flow.py group cleanup-receipt --group {gid} "
+                    f"--command {cid} --thread {w_tid} --file <cleanup.json> --deliver"
+                ),
+            }
+        return None
+
+    if not wt:
+        return None
+    wf_state, err = drift._read_worktree_state_readonly(wt)
+    if err or not wf_state:
+        return None
+    head = _git_head_readonly(wt)
+    stage = wf_state.get("stage")
+    meta = wf_state.get("taskMeta") or {}
+    needs_report = False
+    if stage == "completed":
+        needs_report = True
+    elif stage == "stage2-calibrated":
+        needs_report = True
+    elif stage == "stage1-planning" and (meta.get("planDocRef") or meta.get("taskDir")):
+        # Stage 1 ready only if plan file actually exists on disk
+        plan_ref = meta.get("planDocRef") or meta.get("taskDir")
+        if plan_ref and (Path(wt) / plan_ref).exists():
+            needs_report = True
+    if not needs_report:
+        return None
+    # Discharged strictly by Worker's own published receipt for current HEAD (NEVER depends on Dispatcher consume!)
+    for _rid, data in receipts["events"]:
+        ev = data.get("event") or {}
+        if head and ev.get("head") == head:
+            return None
+    hd_flag = " --human-direct --op-key <op-key>" if rec.get("event") else ""
+    return {
+        "debtCode": "worker_milestone_unreported",
+        "ownerRole": "worker",
+        "summary": f"Worktree stage '{stage}' at HEAD {(head or '')[:10]} has no published worker receipt",
+        "remedyCommand": f"python3 -B t3-flow.py result --request {req} --thread {w_tid}{hd_flag} --deliver",
+    }
+
+
+def _eval_worker_pr_published_unreported(repo, group, binding):
+    gid = group["groupId"]
+    tid = binding.get("taskId")
+    t_entry = (group.get("tasks") or {}).get(tid) or {}
+    rec, _ = drift._read_flow_readonly(repo, group["groupScopeId"], tid)
+    wt = binding.get("worktreePath") or rec.get("worker") or t_entry.get("worktreePath")
+    if not wt:
+        return None
+    wf_state, err = drift._read_worktree_state_readonly(wt)
+    if err or not wf_state:
+        return None
+    cr = wf_state.get("crState") or {}
+    pr_url = cr.get("prUrl") or ""
+    if cr.get("publishStatus") != "published" or not pr_url.startswith("https://"):
+        return None
+    head = _git_head_readonly(wt)
+    receipts = _scan_task_worker_receipts(repo, gid, tid)
+    # Discharged strictly by Worker's own pub-* or task.completed receipt for (prUrl, HEAD)
+    for _rid, data in receipts["pubs"]:
+        if data.get("prUrl") == pr_url and (not head or data.get("head") == head):
+            return None
+    for _rid, data in receipts["events"]:
+        ev = data.get("event") or {}
+        if ev.get("event") == "task.completed" and (not head or ev.get("head") == head):
+            return None
+    req = (rec.get("command") or {}).get("request") or "<request>"
+    w_tid = binding.get("threadId") or rec.get("thread") or t_entry.get("workerThreadId") or "<workerThreadId>"
+    hd_flag = " --human-direct --op-key <op-key>" if rec.get("event") else ""
+    return {
+        "debtCode": "worker_pr_published_unreported",
+        "ownerRole": "worker",
+        "summary": f"Published PR {pr_url} at HEAD {(head or '')[:10]} has no worker publication receipt",
+        "remedyCommand": f"python3 -B t3-flow.py result --request {req} --thread {w_tid} --pr-published{hd_flag} --deliver",
+    }
+
+
+def _eval_worker_wake_unacked(repo, group, binding):
+    gid = group["groupId"]
+    tid = binding.get("taskId")
+    epoch = group.get("epoch")
+    dispatcher = group.get("activeDispatcherThreadId")
+    if not (epoch and dispatcher):
+        return None
+    t_entry = (group.get("tasks") or {}).get(tid) or {}
+    rec, _ = drift._read_flow_readonly(repo, group["groupScopeId"], tid)
+    req = (rec.get("command") or {}).get("request") or "<request>"
+    w_tid = binding.get("threadId") or rec.get("thread") or t_entry.get("workerThreadId") or "<workerThreadId>"
+    receipts = _scan_task_worker_receipts(repo, gid, tid)
+    for rid, data in receipts["events"] + receipts["pubs"]:
+        if not continuation.has_valid_wake_ack(repo, gid, rid, active_epoch=epoch, active_dispatcher=dispatcher):
+            pub_flag = " --pr-published" if data.get("kind") == "pr.published" else ""
+            hd_flag = " --human-direct" if data.get("kind") == "continuation" or data.get("humanDirect") else ""
+            return {
+                "debtCode": "worker_wake_unacked",
+                "ownerRole": "worker",
+                "summary": f"Published receipt {rid} lacks wakeAck for active dispatcher epoch {epoch}",
+                "remedyCommand": (
+                    f"python3 -B t3-flow.py result --request {data.get('request') or req} "
+                    f"--thread {w_tid} --receipt-id {rid}{pub_flag}{hd_flag} --deliver"
+                ),
+            }
+    for rid, data in receipts["cleanups"]:
+        if not (t_entry.get("cleanupIntent") or {}).get("settled"):
+            if not continuation.has_valid_wake_ack(repo, gid, rid, active_epoch=epoch, active_dispatcher=dispatcher):
+                cid = data.get("commandId") or "<commandId>"
+                return {
+                    "debtCode": "worker_wake_unacked",
+                    "ownerRole": "worker",
+                    "summary": f"Cleanup receipt {rid} lacks wakeAck for active dispatcher epoch {epoch}",
+                    "remedyCommand": (
+                        f"python3 -B t3-flow.py group cleanup-receipt --group {gid} "
+                        f"--command {cid} --thread {w_tid} --file <cleanup.json> --deliver"
+                    ),
+                }
+    return None
+
+
+def _eval_dispatcher_outbox_unacked(repo, group, binding):
+    gid = group["groupId"]
+    items = transport.select_deliverable_outbox(group, role="dispatcher")
+    if not items:
+        return None
+    return {
+        "debtCode": "dispatcher_outbox_unacked",
+        "ownerRole": "dispatcher",
+        "summary": f"{len(items)} unacked dispatcher outbox item(s) pending delivery",
+        "remedyCommand": f"python3 -B t3-flow.py group pending-deliveries --group {gid} --flush --role dispatcher",
+    }
+
+
+def _eval_dispatcher_convergence_pending(repo, group, binding):
+    gid = group["groupId"]
+    scope = group["groupScopeId"]
+    disp = group.get("activeDispatcherThreadId") or binding.get("threadId") or "<dispatcher>"
+    epoch = group.get("epoch") or 1
+    for tid in sorted((group.get("tasks") or {}).keys()):
+        t_entry = group["tasks"][tid]
+        if not isinstance(t_entry, dict) or t_entry.get("transportMode") != "local-v2":
+            continue
+        rec, _ = drift._read_flow_readonly(repo, scope, tid)
+        if rec.get("pendingGroupConvergence") is not None:
+            return {
+                "debtCode": "dispatcher_convergence_pending",
+                "ownerRole": "dispatcher",
+                "summary": f"Task {tid} has unfinished pendingGroupConvergence",
+                "remedyCommand": (
+                    f"python3 -B t3-flow.py group reconcile --group {gid} --task {tid} "
+                    f"--dispatcher {disp} --epoch {epoch} --resume-convergence --deliver"
+                ),
+            }
+    return None
+
+
+def _eval_lead_outbox_unacked(repo, group, binding):
+    gid = group["groupId"]
+    items = transport.select_deliverable_outbox(group, role="lead")
+    if not items:
+        return None
+    return {
+        "debtCode": "lead_outbox_unacked",
+        "ownerRole": "lead",
+        "summary": f"{len(items)} unacked lead outbox item(s) pending delivery",
+        "remedyCommand": f"python3 -B t3-flow.py group pending-deliveries --group {gid} --flush --role lead",
+    }
+
+
+DEBT_REGISTRY = (
+    DebtSpec("worker_milestone_unreported", "worker", _eval_worker_milestone_unreported),
+    DebtSpec("worker_pr_published_unreported", "worker", _eval_worker_pr_published_unreported),
+    DebtSpec("worker_wake_unacked", "worker", _eval_worker_wake_unacked),
+    DebtSpec("dispatcher_outbox_unacked", "dispatcher", _eval_dispatcher_outbox_unacked),
+    DebtSpec("dispatcher_convergence_pending", "dispatcher", _eval_dispatcher_convergence_pending),
+    DebtSpec("lead_outbox_unacked", "lead", _eval_lead_outbox_unacked),
+)
+
+
+def evaluate_role_debt(repo, binding):
+    """Evaluate strictly role-local self-dischargeable Stop debts for a verified binding (I-25b)."""
+    if not isinstance(binding, dict):
+        return []
+    role = binding.get("role")
+    gid = binding.get("groupId")
+    if role not in ("worker", "dispatcher", "lead") or not gid:
+        return []
+    group = find_group(repo, group_id=gid, strict=False)
+    if not group or group.get("status", "active") != "active":
+        return []
+    debts = []
+    for spec in DEBT_REGISTRY:
+        if spec.owner_role != role:
+            continue
+        item = spec.evaluator(repo, group, binding)
+        if item is not None:
+            debts.append(item)
+    return debts

@@ -10,12 +10,12 @@ Execute the **Task Wrap-Up Protocol (任务收尾协议)** once — as the **sol
 2. The coordinator (`$t3-branch-coordinator`) or active Project Group Dispatcher (`$t3-branch-dispatcher`) sending an authorized wrap-up / pre-`settle` cleanup instruction (carrying `[t3-cleanup:<groupId>:<commandId>]` for grouped tasks) after the user approves wrapping up or settling the task.
 
 > **Never auto-run immediately after PR creation**: keeping warm `DerivedData`, session simulators, and worktrees intact until manual testing passes avoids expensive rebuilds when bugs are found during manual testing. Applies to PR-published, local-only, and `publish-held` modes once wrap-up is explicitly requested. Always save any Step 5.2 replay evidence into the task report BEFORE removing replay helpers.
-> - **Grouped local tasks (`local-v2` / `local-direct-legacy`)**: after Step 5 cleanliness & disk verification, publish the single-owner sidecar receipt via read-only group lookup (NEVER write to `groups/<refDigest>.json` or self-report a host `runId`):
+> - **Grouped local tasks (`local-v2` / `local-direct-legacy`)**: after Step 5 cleanliness & disk verification, publish the single-owner sidecar receipt and attempt atomic wake delivery via read-only group lookup (NEVER write to `groups/<refDigest>.json` or self-report a host `runId`):
 >   ```bash
 >   python3 -B "$PLUGIN_ROOT/scripts/t3-flow.py" group cleanup-receipt \
->     --group "$GROUP_ID" --command "$COMMAND_ID" --thread "$TASK_THREAD_ID" --file "$RECEIPT_JSON"
+>     --group "$GROUP_ID" --command "$COMMAND_ID" --thread "$TASK_THREAD_ID" --file "$RECEIPT_JSON" --deliver
 >   ```
->   Then forward the returned `wake` object directly to `t3_thread_send(threadId=wake.threadId, mode=wake.mode, clientRequestId=wake.clientRequestId, message=wake.message, freshContext=wake.freshContext)` so the live active Dispatcher can verify the terminal cleanup run and call `t3_thread_organize(action: "settle")` once.
+>   If `delivery.status` is `fallback_host_call` (or without `--deliver`), forward `delivery.hostCall.args` (or the returned `wake` object via `t3_thread_send(threadId=wake.threadId, mode=wake.mode, clientRequestId=wake.clientRequestId, message=wake.message, freshContext=wake.freshContext)`) and then run `delivery.ackCommand` (`group ack-wake`) so the wake is recorded for the active Dispatcher epoch. Replaying with identical payload is idempotent (preserves original `recordedAt`).
 > - **Remote grouped tasks (`remote-legacy`)**: include the exact correlation marker `[t3-cleanup:<groupId>:<commandId>]` plus the complete Step 5 cleanliness, worktree/branch/simulator/DerivedData audit, and `df -h .` summary in the final message of the cleanup run so the Dispatcher can verify and record `group cleanup-receipt --from-dispatcher` before `settle`.
 > - **Legacy standalone coordinator tasks**: report the Step 5 receipt back via `t3_thread_send(..., mode: "queue")` to the coordinator.
 

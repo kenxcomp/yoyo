@@ -1,0 +1,551 @@
+"""Phase B integration & guard tests: D1(I-23), D5(I-27), D6(I-21), D7(I-28), D8(I-29), D9(I-30), D14(I-32)."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "model-settings"))
+
+from communication import continuation, group_commands, group_store, groups, reconcile, store as flow_store
+
+FLOW = ROOT / "scripts" / "t3-flow.py"
+WORKFLOW_SH = ROOT / "scripts" / "t3-workflow-state.sh"
+PANEL = ROOT / "model-settings" / "panel.py"
+
+
+def _run(cmd, cwd, *, env=None, ok=True):
+    p = subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True)
+    if ok and p.returncode != 0:
+        raise AssertionError(f"cmd failed ({p.returncode}): {' '.join(map(str, cmd))}\nSTDOUT:{p.stdout}\nSTDERR:{p.stderr}")
+    return p
+
+
+CAPS = {
+    "inheritedProviderInstanceId": "antigravity",
+    "providers": [{
+        "providerInstanceId": "antigravity", "canRunChildTask": True,
+        "canRunCrossProviderChildTask": True, "access": "subscribed",
+        "models": [{"id": "gemini-4-neon", "version": "gemini-4-neon", "access": "subscribed",
+                    "options": [{"id": "thought_level", "values": ["low", "medium", "high"], "default": "high"}]}],
+    }],
+}
+
+
+class ReconcileSuiteTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="yoyo-reconcile-"))
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.env = {
+            **os.environ, "HOME": str(self.home), "T3_FLOW_AUTO_DELIVER": "0",
+            "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@e.st",
+            "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@e.st",
+        }
+        _run(["git", "init", "-b", "main"], self.repo, env=self.env)
+        (self.repo / "README.md").write_text("hi\n")
+        _run(["git", "add", "."], self.repo, env=self.env)
+        _run(["git", "commit", "-m", "init"], self.repo, env=self.env)
+        self.base_sha = _run(["git", "rev-parse", "HEAD"], self.repo, env=self.env).stdout.strip()
+        self.worker = self.tmp / "wt-task1"
+        _run(["git", "worktree", "add", "-b", "feat/task-1", str(self.worker), "main"], self.repo, env=self.env)
+        self.caps_file = self._wjson("caps", CAPS)
+        boot = groups.bootstrap(self.repo, target_ref="main", lead_thread="L1", project="proj-1", environment="local")
+        self.gid = boot["groupId"]
+        self.scope = boot["groupScopeId"]
+        groups.bind_dispatcher(self.repo, group_id=self.gid, dispatcher_thread="D1")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _wjson(self, name, obj):
+        p = self.tmp / f"{name}.json"
+        p.write_text(json.dumps(obj))
+        return p
+
+    def _flow(self, cwd, *args, ok=True):
+        return _run([sys.executable, "-B", str(FLOW), *args], cwd, env=self.env, ok=ok)
+
+    def _batch(self, task_id, batch_id):
+        out = _run([
+            sys.executable, "-B", str(PANEL), "batch", "--repo", str(self.repo),
+            "--thread", self.scope, "--task", task_id, "--id", batch_id,
+            "--roles", "HOST", "--group", self.gid, "--capabilities", str(self.caps_file),
+        ], self.repo, env=self.env)
+        return json.loads(out.stdout)
+
+    def _launch_task(self, task_id="task-1", *, authorized=False, publish_auth=True, cmd_id="c-launch"):
+        b = self._batch(task_id, f"b-{task_id}-1")
+        launch = {
+            "goal": "Implement feature",
+            "dirty": "clean worktree",
+            "branch": "feat/task-1",
+            "workspace": {"type": "existing_worktree", "worktreePath": str(self.worker)},
+            "meta": {
+                "taskTitle": f"Task {task_id}", "baseRef": "main", "targetBranch": "main",
+                "expectedBaseSha": self.base_sha, "completionEvidence": ["unit tests"],
+                "workflowTier": "single-track", "tddExemptReason": "focused module",
+                "publishAuthorized": publish_auth, "implementationAuthorized": authorized,
+                "hasTrellis": False, "coordinatorThreadId": "D1", "modelConfig": b["modelConfig"],
+            },
+        }
+        cmd = {
+            "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+            "commandId": cmd_id, "op": "task.launch", "taskId": task_id,
+            "transportMode": "local-v2", "authSource": "user-confirmed", "evidenceRef": "u:1",
+        }
+        group_commands.submit(self.repo, cmd, payload=launch)
+        group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1, command_id=cmd_id)
+        p = self._flow(
+            self.repo, "prepare", "--coordinator", self.scope, "--task", task_id,
+            "--project", "proj-1", "--stage", "1", "--tier", "ui-light",
+            "--launch", str(self._wjson(f"launch-{task_id}", launch)), "--batch", f"b-{task_id}-1",
+            "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1", "--command-id", cmd_id,
+        )
+        prep = json.loads(p.stdout)
+        req = prep["clientRequestId"]
+        self._flow(
+            self.repo, "bind", "--coordinator", self.scope, "--task", task_id,
+            "--project", "proj-1", "--thread", "W1", "--run", "R1", "--worker", str(self.worker),
+            "--request", req, "--selection", str(self._wjson(f"sel-{task_id}", b["modelSelection"])),
+            "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1",
+        )
+        init_payload = {
+            "taskTitle": f"Task {task_id}", "baseRef": "main", "targetBranch": "main",
+            "expectedBaseSha": self.base_sha, "completionEvidence": ["unit tests"],
+            "workflowTier": "single-track", "tddExemptReason": "focused module",
+            "publishAuthorized": publish_auth, "implementationAuthorized": authorized,
+            "hasTrellis": False, "coordinatorThreadId": "D1", "taskThreadId": "W1",
+            "modelConfig": b["modelConfig"],
+        }
+        p_init = subprocess.run(
+            ["bash", str(WORKFLOW_SH), "init"],
+            cwd=self.worker, env=self.env, input=json.dumps({"taskMeta": init_payload}), text=True, capture_output=True,
+        )
+        self.assertEqual(p_init.returncode, 0, p_init.stderr)
+        group_commands.complete(self.repo, group_id=self.gid, command_id=cmd_id, dispatcher_thread="D1", epoch=1)
+        return req, b["modelSelection"]
+
+    def _parse_delivery_stderr(self, stderr):
+        for line in stderr.splitlines():
+            if line.startswith("T3_FLOW_DELIVERY_JSON="):
+                return json.loads(line.split("=", 1)[1])
+        raise AssertionError(f"missing T3_FLOW_DELIVERY_JSON in stderr:\n{stderr}")
+
+    def test_two_unconsumed_human_direct_op_keys_same_head_identical_bytes_get_distinct_receipts_and_retries(self):
+        """D1 -> I-23 & I-28: identical bytes on two opKeys, out-of-order R3 before R2, and reconcile.confirm."""
+        req, _ = self._launch_task(authorized=True)
+        inc1 = {"event": "decision.required", "summary": "Need input", "options": ["A", "B"], "recommendation": "A"}
+        r1 = self._flow(self.worker, "result", "--request", req, "--thread", "W1",
+                        "--incident", str(self._wjson("inc1", inc1)))
+        ev1 = json.loads(r1.stdout)
+        self._flow(self.repo, "consume", "--coordinator", self.scope, "--task", "task-1",
+                   "--project", "proj-1", "--thread", "W1", "--run", "R1", "--channel", "message",
+                   "--result", str(self._wjson("ev1", ev1)), "--status", "completed", "--idle",
+                   "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1")
+        # Open worker-pause notification for R1
+        with flow_store.transaction(self.repo, self.scope, "task-1", write=False) as rec:
+            r1_rcpt = rec["receipt"]
+        group_commands.notify(self.repo, {
+            "version": 1, "groupId": self.gid, "notificationId": "n-pause-1", "kind": "decision.required",
+            "terminal": False, "epoch": 1, "taskId": "task-1", "decisionId": "dec-w1",
+            "summary": "Need input", "options": ["A", "B"], "recommendation": "A",
+            "originKind": "worker-pause", "originReceiptId": r1_rcpt,
+        }, dispatcher_thread="D1")
+
+        # Two unconsumed human-direct runs R2 & R3 with IDENTICAL incident bytes on same request & same HEAD
+        inc_same = {"event": "decision.required", "summary": "Still need detail", "options": ["X", "Y"], "recommendation": "X"}
+        inc_same_f = self._wjson("inc-same", inc_same)
+        p_r2 = self._flow(self.worker, "result", "--request", req, "--thread", "W1",
+                          "--human-direct", "--op-key", "op-r2", "--incident", str(inc_same_f))
+        m_r2 = self._parse_delivery_stderr(p_r2.stderr)
+        p_r3 = self._flow(self.worker, "result", "--request", req, "--thread", "W1",
+                          "--human-direct", "--op-key", "op-r3", "--incident", str(inc_same_f))
+        m_r3 = self._parse_delivery_stderr(p_r3.stderr)
+        self.assertNotEqual(m_r2["receiptId"], m_r3["receiptId"])
+        # Lost-response retry with same op-key replays exact receiptId & recordedAt
+        p_r2_retry = self._flow(self.worker, "result", "--request", req, "--thread", "W1",
+                                "--human-direct", "--op-key", "op-r2", "--incident", str(inc_same_f))
+        m_r2_retry = self._parse_delivery_stderr(p_r2_retry.stderr)
+        self.assertEqual(m_r2_retry["receiptId"], m_r2["receiptId"])
+        self.assertTrue(m_r2_retry["replayed"])
+        # Conflicting payload on same op-key fails closed
+        inc_diff = self._wjson("inc-diff", dict(inc_same, summary="Different"))
+        bad_retry = self._flow(self.worker, "result", "--request", req, "--thread", "W1",
+                               "--human-direct", "--op-key", "op-r2", "--incident", str(inc_diff), ok=False)
+        self.assertNotEqual(bad_retry.returncode, 0)
+
+        # Reconcile R3 FIRST without attestation -> confirm_required -> reconcile.confirm settles cleanly
+        res_conf = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=m_r3["receiptId"],
+            run_observation={"runId": "R3", "status": "completed", "idle": True, "runOrdinal": 3,
+                             "currentRecordRunOrdinal": 1, "triggerSource": "user", "assistantMessages": ["no marker"]},
+        )
+        self.assertEqual(res_conf["action"], "confirm_required")
+        conf_did = res_conf["confirmDecisionId"]
+        ccmd = {
+            "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+            "commandId": "c-conf-1", "op": "reconcile.confirm", "taskId": "task-1",
+            "confirmDecisionId": conf_did, "supersededWorkerDecisionId": "dec-w1",
+            "receiptId": m_r3["receiptId"], "payloadDigest": m_r3["payloadDigest"],
+            "observedRunId": "R3", "expectedHeadSha": self.base_sha,
+            "authSource": "user-confirmed", "evidenceRef": "user:confirm",
+        }
+        group_commands.submit(self.repo, ccmd, lead_thread="L1")
+        group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1, command_id="c-conf-1")
+        res_r3 = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=m_r3["receiptId"], confirm_command_id="c-conf-1",
+            run_observation={"runId": "R3", "status": "completed", "idle": True, "runOrdinal": 3,
+                             "currentRecordRunOrdinal": 1, "triggerSource": "user", "assistantMessages": ["no marker"]},
+        )
+        self.assertEqual(res_r3["action"], "hold")
+        g = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        self.assertEqual(g["commands"]["c-conf-1"]["status"], "completed")
+        self.assertEqual(g["decisions"][conf_did]["status"], "resolved")
+        self.assertEqual(g["decisions"]["dec-w1"]["status"], "superseded")
+
+        # Late R2 (runOrdinal=2 after R3=3) MUST be rejected and write late-conflict-* audit
+        with self.assertRaises(ValueError) as ctx:
+            reconcile.reconcile_receipt(
+                self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+                receipt_id=m_r2["receiptId"],
+                run_observation={"runId": "R2", "status": "completed", "idle": True, "runOrdinal": 2,
+                                 "currentRecordRunOrdinal": 3, "triggerSource": "user",
+                                 "assistantMessages": [m_r2["reportAttestation"]]},
+            )
+        self.assertIn("late receipt rejected", str(ctx.exception))
+        late_files = list(group_store.receipts_dir(self.repo).glob(f"late-conflict-{self.gid}-*.json"))
+        self.assertTrue(late_files)
+
+    def test_early_wake_wait_next_timeout_terminal_error_and_unsupported_host(self):
+        """D5 -> I-27: all 4 branches of early-wake continuation handling."""
+        req, _ = self._launch_task(authorized=True)
+        inc = self._wjson("inc", {"event": "blocked", "summary": "waiting"})
+        p = self._flow(self.worker, "result", "--request", req, "--thread", "W1",
+                       "--human-direct", "--op-key", "op-ew", "--incident", str(inc))
+        meta = self._parse_delivery_stderr(p.stderr)
+        rid = meta["receiptId"]
+
+        r_wait = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=rid, run_observation={"runId": "R2", "status": "running", "idle": False, "hostSupportsWait": True},
+        )
+        self.assertEqual(r_wait["action"], "await_run_completion")
+        r_to = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=rid, run_observation={"runId": "R2", "status": "running", "idle": False, "waitOutcome": "timeout_no_next"},
+        )
+        self.assertEqual(r_to["action"], "wait_timeout_no_next")
+        self.assertIsNotNone(r_to["outbox"])
+        r_unsup = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=rid, run_observation={"runId": "R2", "status": "running", "idle": False, "hostSupportsWait": False},
+        )
+        self.assertEqual(r_unsup["action"], "host_wait_unsupported")
+        self.assertIsNotNone(r_unsup["outbox"])
+        r_err = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=rid, run_observation={"runId": "R2", "status": "failed", "idle": True},
+        )
+        self.assertEqual(r_err["action"], "terminal_error")
+        self.assertIsNotNone(r_err["outbox"])
+
+    def test_legacy_baseline_result_sidecar_ac2_recovery_vs_advanced_generation_rejection(self):
+        """D7 -> I-28: baseline v1 result-* sidecar allowed on unconsumed slot, rejected after flow advances."""
+        req, _ = self._launch_task(authorized=True)
+        ev = {"v": 1, "stage": 1, "task": "task-1", "request": req, "head": self.base_sha,
+              "event": "blocked", "summary": "legacy sidecar", "evidenceRef": "incident"}
+        spath = Path(group_commands.write_result_sidecar(
+            self.repo, group_id=self.gid, task_id="task-1", request_id=req, event=ev, worker_thread="W1"
+        ))
+        rid = spath.stem
+        pdig = continuation.canonical_payload_digest(ev)
+        att = continuation.format_report_attestation(self.gid, rid, pdig)
+        # Initial unconsumed slot -> AC-2 recovery succeeds!
+        res = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=rid,
+            run_observation={"runId": "R2", "status": "completed", "idle": True, "runOrdinal": 2,
+                             "currentRecordRunOrdinal": 1, "triggerSource": "user", "assistantMessages": [att]},
+        )
+        self.assertEqual(res["action"], "hold")
+        # Now write a SECOND baseline legacy sidecar on a fresh run while flow is already advanced -> MUST fail closed!
+        ev2 = dict(ev, summary="stale legacy")
+        legacy_path = group_store.receipts_dir(self.repo) / f"result-{self.gid}-legacy-stale.json"
+        group_store.atomic_write_json(legacy_path, {
+            "version": 1, "groupId": self.gid, "taskId": "task-1", "request": req,
+            "workerThreadId": "W1", "event": ev2, "recordedAt": group_store.now_iso(),
+        })
+        att2 = continuation.format_report_attestation(self.gid, legacy_path.stem, continuation.canonical_payload_digest(ev2))
+        with self.assertRaises(ValueError) as ctx:
+            reconcile.reconcile_receipt(
+                self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+                receipt_id=legacy_path.stem,
+                run_observation={"runId": "R3", "status": "completed", "idle": True, "runOrdinal": 3,
+                                 "currentRecordRunOrdinal": 2, "triggerSource": "user", "assistantMessages": [att2]},
+            )
+        self.assertIn("legacy baseline result sidecar", str(ctx.exception))
+        self.assertTrue(legacy_path.exists())
+
+    def test_prepare_approve_and_resolution_retry_after_crash_same_and_rotated_epoch(self):
+        """D8 -> I-29: authorizedBy retry across same & rotated epoch, late notify rejection, held guard."""
+        req, sel = self._launch_task(authorized=False)
+        plan_file = self.worker / "plan.md"
+        plan_file.write_text("# Plan v1\n")
+        _run(["bash", str(WORKFLOW_SH), "patch", "--file",
+              str(self._wjson("patch-plan", {"taskMeta": {"planDocRef": "plan.md"}}))],
+             self.worker, env=self.env)
+        inc = {"event": "decision.required", "decisionKind": "plan-approval", "summary": "Approve plan",
+               "options": ["Approve", "Revise"], "recommendation": "Approve"}
+        r1 = self._flow(self.worker, "result", "--request", req, "--thread", "W1",
+                        "--incident", str(self._wjson("inc-plan", inc)))
+        ev1 = json.loads(r1.stdout)
+        self._flow(self.repo, "consume", "--coordinator", self.scope, "--task", "task-1",
+                   "--project", "proj-1", "--thread", "W1", "--run", "R1", "--channel", "message",
+                   "--result", str(self._wjson("ev-plan", ev1)), "--status", "completed", "--idle",
+                   "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1")
+        with flow_store.transaction(self.repo, self.scope, "task-1", write=False) as rec:
+            rcpt1 = rec["receipt"]
+            pg1 = rec["planGuard"]
+            self.assertEqual(rec["pauseKind"], "plan-approval")
+            self.assertTrue(pg1)
+        group_commands.notify(self.repo, {
+            "version": 1, "groupId": self.gid, "notificationId": "n-plan-1", "kind": "decision.required",
+            "terminal": False, "epoch": 1, "taskId": "task-1", "decisionId": "dec-plan-1",
+            "summary": "Approve plan", "options": ["Approve", "Revise"], "recommendation": "Approve",
+            "originKind": "worker-pause", "originReceiptId": rcpt1, "pauseKind": "plan-approval",
+            "expectedPlanGuard": pg1,
+        }, dispatcher_thread="D1")
+        approve_cmd = {
+            "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+            "commandId": "c-app-1", "op": "plan.approve", "taskId": "task-1",
+            "decisionId": "dec-plan-1", "originReceiptId": rcpt1, "expectedPlanGuard": pg1,
+            "expectedHeadSha": self.base_sha, "authSource": "user-confirmed", "evidenceRef": "u:ok",
+        }
+        group_commands.submit(self.repo, approve_cmd)
+        group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1, command_id="c-app-1")
+        b2 = self._batch("task-1", "b-app-2")
+        sel_f = self._wjson("sel-app", b2["modelSelection"])
+        first_prep = json.loads(self._flow(
+            self.repo, "prepare", "--coordinator", self.scope, "--task", "task-1",
+            "--project", "proj-1", "--stage", "1", "--batch", "b-app-2", "--selection", str(sel_f),
+            "--approve-plan", "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1",
+            "--command-id", "c-app-1",
+        ).stdout)
+        app_req = first_prep["clientRequestId"]
+        # Same-epoch retry after crash before send -> byte-identical!
+        retry_same = json.loads(self._flow(
+            self.repo, "prepare", "--coordinator", self.scope, "--task", "task-1",
+            "--project", "proj-1", "--stage", "1", "--batch", "b-app-2", "--selection", str(sel_f),
+            "--approve-plan", "--retry", app_req, "--group", self.gid,
+            "--dispatcher-thread", "D1", "--epoch", "1", "--command-id", "c-app-1",
+        ).stdout)
+        self.assertEqual(first_prep, retry_same)
+        # Rotate dispatcher to D2 (epoch 2), re-claim c-app-1, retry -> STILL byte-identical!
+        groups.bind_dispatcher(self.repo, group_id=self.gid, dispatcher_thread="D2", rotate=True,
+                               old_dispatcher_dead_evidence="crashed")
+        group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D2", epoch=2, command_id="c-app-1")
+        retry_rot = json.loads(self._flow(
+            self.repo, "prepare", "--coordinator", self.scope, "--task", "task-1",
+            "--project", "proj-1", "--stage", "1", "--batch", "b-app-2", "--selection", str(sel_f),
+            "--approve-plan", "--retry", app_req, "--group", self.gid,
+            "--dispatcher-thread", "D2", "--epoch", "2", "--command-id", "c-app-1",
+        ).stdout)
+        self.assertEqual(first_prep, retry_rot)
+        # Plan drift breaks retry!
+        plan_file.write_text("# Plan v2 tampered\n")
+        bad_drift = self._flow(
+            self.repo, "prepare", "--coordinator", self.scope, "--task", "task-1",
+            "--project", "proj-1", "--stage", "1", "--batch", "b-app-2", "--selection", str(sel_f),
+            "--approve-plan", "--retry", app_req, "--group", self.gid,
+            "--dispatcher-thread", "D2", "--epoch", "2", "--command-id", "c-app-1", ok=False,
+        )
+        self.assertNotEqual(bad_drift.returncode, 0)
+        # Complete c-app-1 closes dec-plan-1 as resolved; late notify with NEW notificationId MUST NOT reopen it!
+        group_commands.complete(self.repo, group_id=self.gid, command_id="c-app-1", dispatcher_thread="D2", epoch=2)
+        g = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        self.assertEqual(g["decisions"]["dec-plan-1"]["status"], "resolved")
+        with self.assertRaises(ValueError):
+            group_commands.notify(self.repo, {
+                "version": 1, "groupId": self.gid, "notificationId": "n-plan-late", "kind": "decision.required",
+                "terminal": False, "epoch": 2, "taskId": "task-1", "decisionId": "dec-plan-1",
+                "summary": "Late dup", "options": ["Approve", "Revise"], "recommendation": "Approve",
+            }, dispatcher_thread="D2")
+
+    def test_settled_publications_exact_replay_after_convergence_and_subsequent_pr_head_update(self):
+        """D9 -> I-30: pub-* Gate 1 zero-write, Gate 2 mandatory remote, settledPublications[] exact replay."""
+        req, _ = self._launch_task(authorized=True, publish_auth=True)
+        _run(["bash", str(WORKFLOW_SH), "patch", "--file",
+              str(self._wjson("patch-pub", {
+                  "crState": {"publishStatus": "published", "prUrl": "https://github.com/org/repo/pull/990"},
+              }))], self.worker, env=self.env)
+        p_pub = self._flow(self.worker, "result", "--request", req, "--thread", "W1", "--pr-published")
+        out_pub = json.loads(p_pub.stdout)
+        self.assertEqual(out_pub["kind"], "pr.published")
+        rid = out_pub["receiptId"]
+
+        # Gate 1 mismatch -> strict zero writes!
+        gpath = group_store.group_path(self.repo, "refs/heads/main")
+        before_g = gpath.read_bytes()
+        with self.assertRaises(ValueError):
+            reconcile.reconcile_receipt(
+                self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+                receipt_id=rid,
+                run_observation={"runId": "R1", "status": "completed", "idle": True},
+                publication={"url": "https://github.com/org/repo/pull/999", "branch": "feat/task-1",
+                             "base": "main", "head": self.base_sha, "remoteHead": self.base_sha},
+            )
+        self.assertEqual(gpath.read_bytes(), before_g)
+
+        # Gate 2 missing --publication -> pending_remote_pr_verification, zero settledPublications writes!
+        r_pend = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=rid, run_observation={"runId": "R1", "status": "completed", "idle": True},
+            publication=None,
+        )
+        self.assertEqual(r_pend["action"], "pending_remote_pr_verification")
+        with flow_store.transaction(self.repo, self.scope, "task-1", write=False) as rec:
+            self.assertFalse(rec.get("settledPublications"))
+
+        # Valid Gate 2 -> commits settledPublications[] + single milestone notification
+        valid_pub = {"url": "https://github.com/org/repo/pull/990", "branch": "feat/task-1",
+                     "base": "main", "head": self.base_sha, "remoteHead": self.base_sha}
+        r_ok = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=rid, run_observation={"runId": "R1", "status": "completed", "idle": True},
+            publication=valid_pub,
+        )
+        self.assertEqual(r_ok["action"], "published")
+        nid1 = r_ok["notification"]["notificationId"]
+        # Exact duplicate replay after pendingGroupConvergence cleared -> returns original notificationId
+        r_dup = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=rid, run_observation={"runId": "R1", "status": "completed", "idle": True},
+            publication=valid_pub,
+        )
+        self.assertEqual(r_dup["action"], "duplicate")
+        self.assertEqual(r_dup["notificationId"], nid1)
+        # Mismatched observedRunId rejected!
+        with self.assertRaises(ValueError):
+            reconcile.reconcile_receipt(
+                self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+                receipt_id=rid, run_observation={"runId": "R99", "status": "completed", "idle": True},
+                publication=valid_pub,
+            )
+        # Subsequent new PR HEAD updates reportedPublication -> replaying old pub-* STILL returns exact duplicate!
+        (self.worker / "f2.txt").write_text("v2\n")
+        _run(["git", "add", "."], self.worker, env=self.env)
+        _run(["git", "commit", "-m", "c2"], self.worker, env=self.env)
+        head2 = _run(["git", "rev-parse", "HEAD"], self.worker, env=self.env).stdout.strip()
+        p_pub2 = self._flow(self.worker, "result", "--request", req, "--thread", "W1", "--pr-published")
+        rid2 = json.loads(p_pub2.stdout)["receiptId"]
+        reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=rid2, run_observation={"runId": "R1", "status": "completed", "idle": True},
+            publication=dict(valid_pub, head=head2, remoteHead=head2),
+        )
+        r_old_dup = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+            receipt_id=rid, run_observation={"runId": "R1", "status": "completed", "idle": True},
+            publication=valid_pub,
+        )
+        self.assertEqual(r_old_dup["action"], "duplicate")
+        self.assertEqual(r_old_dup["notificationId"], nid1)
+
+    def test_decision_kind_worker_production_legacy_grouped_and_v1_compat_vs_product_pause_rejection(self):
+        """D14 -> I-32: product-decision rejects plan.approve even with plan file; duplicate options zero-write reject."""
+        req, _ = self._launch_task(authorized=False)
+        (self.worker / "plan.md").write_text("# Plan exists\n")
+        _run(["bash", str(WORKFLOW_SH), "patch", "--file",
+              str(self._wjson("patch-prod-plan", {"taskMeta": {"planDocRef": "plan.md"}}))],
+             self.worker, env=self.env)
+        # Product pause WITHOUT decisionKind="plan-approval" -> pauseKind="product-decision", planGuard cleared!
+        inc_prod = {"event": "decision.required", "summary": "Which DB?", "options": ["PG", "SQLite"], "recommendation": "PG"}
+        r1 = self._flow(self.worker, "result", "--request", req, "--thread", "W1",
+                        "--incident", str(self._wjson("inc-prod", inc_prod)))
+        ev1 = json.loads(r1.stdout)
+        self._flow(self.repo, "consume", "--coordinator", self.scope, "--task", "task-1",
+                   "--project", "proj-1", "--thread", "W1", "--run", "R1", "--channel", "message",
+                   "--result", str(self._wjson("ev-prod", ev1)), "--status", "completed", "--idle",
+                   "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1")
+        with flow_store.transaction(self.repo, self.scope, "task-1", write=False) as rec:
+            self.assertEqual(rec["pauseKind"], "product-decision")
+            self.assertIsNone(rec.get("planGuard"))
+        # plan.approve MUST be rejected on product-decision pause!
+        app_cmd = {
+            "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+            "commandId": "c-bad-app", "op": "plan.approve", "taskId": "task-1",
+            "expectedHeadSha": self.base_sha, "authSource": "user-confirmed", "evidenceRef": "u:1",
+        }
+        group_commands.submit(self.repo, app_cmd)
+        group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1, command_id="c-bad-app")
+        b2 = self._batch("task-1", "b-bad-2")
+        bad_prep = self._flow(
+            self.repo, "prepare", "--coordinator", self.scope, "--task", "task-1",
+            "--project", "proj-1", "--stage", "1", "--batch", "b-bad-2",
+            "--selection", str(self._wjson("sel-bad", b2["modelSelection"])),
+            "--approve-plan", "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1",
+            "--command-id", "c-bad-app", ok=False,
+        )
+        self.assertNotEqual(bad_prep.returncode, 0)
+
+        # Duplicate options in decision.required -> pre-flow group-notification validation fails with ZERO writes!
+        inc_dup_opt = {"event": "decision.required", "summary": "Dup opts", "options": ["Same", "Same"], "recommendation": "Same"}
+        p_dup = self._flow(self.worker, "result", "--request", req, "--thread", "W1",
+                           "--human-direct", "--op-key", "op-dup", "--incident", str(self._wjson("inc-dup", inc_dup_opt)))
+        m_dup = self._parse_delivery_stderr(p_dup.stderr)
+        with flow_store.transaction(self.repo, self.scope, "task-1", write=False) as before_rec:
+            snap_before = json.dumps(before_rec, sort_keys=True)
+        with self.assertRaises(ValueError):
+            reconcile.reconcile_receipt(
+                self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+                receipt_id=m_dup["receiptId"],
+                run_observation={"runId": "R2", "status": "completed", "idle": True, "runOrdinal": 2,
+                                 "currentRecordRunOrdinal": 1, "triggerSource": "user",
+                                 "assistantMessages": [m_dup["reportAttestation"]]},
+            )
+        with flow_store.transaction(self.repo, self.scope, "task-1", write=False) as after_rec:
+            self.assertEqual(json.dumps(after_rec, sort_keys=True), snap_before)
+
+    def test_crash_after_flow_commit_blocks_normal_close_and_resumes_cleanly(self):
+        """D6 -> I-21: pendingGroupConvergence blocks normal group close, resume_convergence drains it."""
+        req, _ = self._launch_task(authorized=True)
+        inc = self._wjson("inc-c", {"event": "blocked", "summary": "crash test"})
+        p = self._flow(self.worker, "result", "--request", req, "--thread", "W1",
+                       "--human-direct", "--op-key", "op-crash", "--incident", str(inc))
+        m = self._parse_delivery_stderr(p.stderr)
+        with self.assertRaises(RuntimeError):
+            reconcile.reconcile_receipt(
+                self.repo, group_id=self.gid, task_id="task-1", dispatcher_thread="D1", epoch=1,
+                receipt_id=m["receiptId"], _simulate_crash_after_flow=True,
+                run_observation={"runId": "R2", "status": "completed", "idle": True, "runOrdinal": 2,
+                                 "currentRecordRunOrdinal": 1, "triggerSource": "user",
+                                 "assistantMessages": [m["reportAttestation"]]},
+            )
+        # Even if task were marked completed/settled, pendingGroupConvergence MUST keep is_open_task == True!
+        with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g:
+            g["tasks"]["task-1"]["status"] = "settled"
+        with self.assertRaises(ValueError) as ctx:
+            groups.close_group(self.repo, group_id=self.gid, lead_thread="L1")
+        self.assertIn("open", str(ctx.exception))
+        # Resume convergence clears pendingGroupConvergence and commits notification
+        res = reconcile.resume_convergence(self.repo, group_id=self.gid, task_id="task-1",
+                                           dispatcher_thread="D1", epoch=1)
+        self.assertTrue(res["resumed"])
+        self.assertIsNotNone(res["outbox"])
+        # Now normal close succeeds!
+        closed = groups.close_group(self.repo, group_id=self.gid, lead_thread="L1")
+        self.assertTrue(closed["closed"])
+
+
+if __name__ == "__main__":
+    unittest.main()

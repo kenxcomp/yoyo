@@ -24,6 +24,13 @@
     "expectedHeadSha": {"type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"},
     "stage": {"type": "integer", "enum": [1, 2, 3]},
     "prUrl": {"type": "string", "minLength": 1, "maxLength": 1024},
-    "state": {"type": "string", "minLength": 1, "maxLength": 128}
+    "state": {"type": "string", "minLength": 1, "maxLength": 128},
+    "originKind": {"type": "string", "enum": ["worker-pause", "dispatcher-gate"]},
+    "originRequest": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+    "originEvent": {"type": "string", "enum": ["decision.required", "blocked", "failed"]},
+    "originRunId": {"type": "string", "minLength": 1, "maxLength": 256},
+    "originReceiptId": {"type": "string", "minLength": 1, "maxLength": 160},
+    "pauseKind": {"type": "string", "enum": ["plan-approval", "product-decision"]},
+    "expectedPlanGuard": {"type": "string", "minLength": 1, "maxLength": 128}
   }
 }

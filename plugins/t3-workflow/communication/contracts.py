@@ -77,6 +77,7 @@ def _validate_group_command(data):
         "task.settle": ("taskId",),
         "pr.merge": ("taskId", "expectedHeadSha", "prUrl"),
         "dispatcher.refresh": ("freshContext",),
+        "reconcile.confirm": ("taskId", "confirmDecisionId", "receiptId", "payloadDigest", "observedRunId", "expectedHeadSha"),
     }
     for req in required_by_op[op]:
         require(req in data, f"{op} requires {req}")
@@ -124,7 +125,11 @@ def validate(kind, data):
     extras = set(data).difference(spec["required"])
     expected = {"blocked": {"summary"}, "failed": {"summary", "retryable"},
                 "decision.required": {"summary", "options", "recommendation"}}
-    require(extras == expected.get(event, set()), "wrong fields for " + event)
+    if event == "decision.required":
+        allowed_opt = {"decisionKind"}
+        require(expected[event] <= extras <= (expected[event] | allowed_opt), "wrong fields for " + event)
+    else:
+        require(extras == expected.get(event, set()), "wrong fields for " + event)
     ref = "incident"
     if event == "stage.completed":
         require(data["stage"] in (1, 2), "invalid stage completion")

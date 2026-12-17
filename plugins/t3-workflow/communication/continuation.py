@@ -1,0 +1,501 @@
+"""Request-slot locking, opKey candidate storage, frozen replay, conflict arbitration, and wakeAck (I-18/19/23/28/30/33)."""
+from contextlib import contextmanager
+import hashlib
+from pathlib import Path
+
+from .contracts import digest, require, validate
+from .group_store import (
+    atomic_write_json,
+    ensure_private_dir,
+    file_lock,
+    now_iso,
+    read_private_json,
+    receipts_dir,
+)
+
+
+def _task_dig(task_id):
+    return digest(task_id)[:16]
+
+
+def op_key_hash(request_id, op_key):
+    return hashlib.sha256(f"{request_id}\0{op_key}".encode("utf-8")).hexdigest()[:16]
+
+
+def strip_recorded_at(payload):
+    if not isinstance(payload, dict):
+        return payload
+    return {k: v for k, v in payload.items() if k != "recordedAt"}
+
+
+def canonical_payload_digest(payload):
+    return digest(strip_recorded_at(payload))
+
+
+def compute_logical_key(group_scope_id, task_id, prior_request, prior_bound_run, prior_receipt, milestone, head):
+    return digest([
+        group_scope_id or "",
+        task_id or "",
+        prior_request or "",
+        prior_bound_run or "",
+        prior_receipt or "",
+        milestone or "",
+        head or "",
+    ])
+
+
+def format_report_attestation(group_id, receipt_id, payload_digest):
+    return f"[t3-report:{group_id}:{receipt_id}:{payload_digest[:12]}]"
+
+
+def slot_lock_path(repo, group_id, task_id, request_id):
+    return receipts_dir(repo) / f"slot-{group_id}-{_task_dig(task_id)}-{request_id}.lock"
+
+
+def normal_result_path(repo, group_id, task_id, request_id):
+    return receipts_dir(repo) / f"result-{group_id}-{digest([task_id])[:12]}-{request_id}.json"
+
+
+def cont_receipt_path(repo, group_id, task_id, request_id, op_key):
+    return receipts_dir(repo) / f"cont-{group_id}-{_task_dig(task_id)}-{op_key_hash(request_id, op_key)}.json"
+
+
+def pub_receipt_path(repo, group_id, task_id, key_hex16):
+    return receipts_dir(repo) / f"pub-{group_id}-{_task_dig(task_id)}-{key_hex16}.json"
+
+
+def conflict_marker_path(repo, group_id, task_id, logical_key):
+    return receipts_dir(repo) / f"conflict-{group_id}-{_task_dig(task_id)}-{logical_key[:16]}.json"
+
+
+def late_conflict_path(repo, group_id, task_id, logical_key, payload_digest):
+    return receipts_dir(repo) / f"late-conflict-{group_id}-{_task_dig(task_id)}-{logical_key[:16]}-{payload_digest[:8]}.json"
+
+
+def wake_ack_path(repo, group_id, receipt_id):
+    return receipts_dir(repo) / f"wake-ack-{group_id}-{receipt_id}.json"
+
+
+@contextmanager
+def slot_lock(repo, group_id, task_id, request_id):
+    rdir = ensure_private_dir(receipts_dir(repo), create=True)
+    lpath = rdir / f"slot-{group_id}-{_task_dig(task_id)}-{request_id}.lock"
+    with file_lock(lpath, "continuation_receipt", write=True):
+        yield
+
+
+def _receipt_id_from_path(path):
+    return Path(path).stem
+
+
+def find_receipt_by_id(repo, group_id, receipt_id):
+    """Find any receipt sidecar (result-*/cont-*/pub-*) matching receiptId (stem or embedded receiptId)."""
+    rdir = receipts_dir(repo)
+    if not rdir.is_dir():
+        return None, None
+    direct = rdir / f"{receipt_id}.json"
+    if direct.is_file() and not direct.is_symlink():
+        return direct, read_private_json(direct)
+    for prefix in ("cont-", "pub-", "result-"):
+        for p in sorted(rdir.glob(f"{prefix}{group_id}-*.json")):
+            if p.is_symlink():
+                continue
+            try:
+                data = read_private_json(p)
+            except Exception:
+                continue
+            if data.get("receiptId") == receipt_id or p.stem == receipt_id:
+                return p, data
+    return None, None
+
+
+def _is_archived_request(record, request_id):
+    for h in (record.get("history") or []):
+        if h.get("request") == request_id:
+            return h
+    return None
+
+
+def _receipt_belongs_to_record_or_history(data, record):
+    req = data.get("priorRequest") or data.get("request")
+    if not req:
+        return False
+    cmd = record.get("command") or {}
+    if cmd.get("request") == req:
+        return True
+    if _is_archived_request(record, req) is not None:
+        return True
+    for sp in (record.get("settledPublications") or []):
+        if sp.get("receiptId") == data.get("receiptId"):
+            return True
+    return False
+
+
+def _already_consumed_for_receipt(data, record):
+    rid = data.get("receiptId")
+    req = data.get("priorRequest") or data.get("request")
+    if data.get("kind") == "pr.published":
+        return any(sp.get("receiptId") == rid for sp in (record.get("settledPublications") or []))
+    if _is_archived_request(record, req) is not None:
+        return True
+    if record.get("receipt") and data.get("kind") != "pr.published":
+        if record.get("receipt") == rid:
+            return True
+        aud = record.get("continuationAudit")
+        if isinstance(aud, list) and any(isinstance(a, dict) and a.get("receiptId") == rid for a in aud):
+            return True
+        if isinstance(aud, dict) and aud.get("receiptId") == rid:
+            return True
+        if (record.get("command") or {}).get("request") == req and data.get("kind") == "result":
+            return bool(record.get("event"))
+    return False
+
+
+def record_late_conflict(repo, *, group_id, task_id, logical_key, receipt_id, payload_digest, reason, observed_run_id=None):
+    ensure_private_dir(receipts_dir(repo), create=True)
+    path = late_conflict_path(repo, group_id, task_id, logical_key, payload_digest)
+    entry = {
+        "version": 1, "kind": "late-conflict", "groupId": group_id, "taskId": task_id,
+        "logicalKey": logical_key, "receiptId": receipt_id, "payloadDigest": payload_digest,
+        "reason": reason, "observedRunId": observed_run_id, "recordedAt": now_iso(),
+    }
+    if not path.exists():
+        atomic_write_json(path, entry)
+    return path, entry
+
+
+def record_conflict_marker(repo, *, group_id, task_id, logical_key, existing_receipt_id, existing_digest,
+                           incoming_receipt_id, incoming_digest, reason):
+    ensure_private_dir(receipts_dir(repo), create=True)
+    path = conflict_marker_path(repo, group_id, task_id, logical_key)
+    entry = {
+        "version": 1, "kind": "receipt-conflict", "groupId": group_id, "taskId": task_id,
+        "logicalKey": logical_key, "existingReceiptId": existing_receipt_id,
+        "existingDigest": existing_digest, "incomingReceiptId": incoming_receipt_id,
+        "incomingDigest": incoming_digest, "reason": reason, "recordedAt": now_iso(),
+    }
+    atomic_write_json(path, entry)
+    return path, entry
+
+
+def publish_normal_result(repo, *, group_id, group_scope_id, task_id, request_id, worker_thread,
+                          event, record, receipt_id=None):
+    """Normal bound-run result sidecar writer with I-19/I-28/I-33 post-consume & archived history replay."""
+    with slot_lock(repo, group_id, task_id, request_id):
+        if receipt_id:
+            p, existing = find_receipt_by_id(repo, group_id, receipt_id)
+            require(existing is not None and _receipt_belongs_to_record_or_history(existing, record),
+                    "unknown receiptId for task")
+            return {
+                "path": str(p), "receiptId": existing.get("receiptId") or p.stem,
+                "payloadDigest": existing.get("payloadDigest") or canonical_payload_digest(existing.get("event") or existing),
+                "replayed": True, "alreadyConsumed": _already_consumed_for_receipt(existing, record),
+                "record": existing, "event": existing.get("event") or event,
+            }
+
+        path = normal_result_path(repo, group_id, task_id, request_id)
+        archived = _is_archived_request(record, request_id)
+        if archived is not None and path.is_file() and not path.is_symlink():
+            existing = read_private_json(path)
+            existing_event = existing.get("event") or {}
+            pdig = existing.get("payloadDigest") or canonical_payload_digest(existing_event)
+            return {
+                "path": str(path), "receiptId": existing.get("receiptId") or path.stem,
+                "payloadDigest": pdig, "replayed": True, "alreadyConsumed": True,
+                "record": existing, "event": existing_event,
+            }
+        validate("event", event)
+
+        pdig = canonical_payload_digest(event)
+        prior_bound_run = record.get("run") or ""
+        prior_receipt = ""
+        lkey = compute_logical_key(
+            group_scope_id, task_id, request_id, prior_bound_run, prior_receipt, event["event"], event["head"]
+        )
+        rid = path.stem
+
+        if path.is_file() and not path.is_symlink():
+            existing = read_private_json(path)
+            existing_event = existing.get("event") or {}
+            existing_dig = existing.get("payloadDigest") or canonical_payload_digest(existing_event)
+            if existing_dig == pdig:
+                return {
+                    "path": str(path), "receiptId": existing.get("receiptId") or rid,
+                    "payloadDigest": existing_dig, "replayed": True,
+                    "alreadyConsumed": bool(record.get("event") and record.get("receipt")),
+                    "record": existing, "event": existing_event,
+                }
+            if record.get("receipt"):
+                record_late_conflict(
+                    repo, group_id=group_id, task_id=task_id, logical_key=lkey,
+                    receipt_id=rid, payload_digest=pdig, reason="conflicting normal result after commit",
+                )
+            else:
+                record_conflict_marker(
+                    repo, group_id=group_id, task_id=task_id, logical_key=lkey,
+                    existing_receipt_id=existing.get("receiptId") or rid, existing_digest=existing_dig,
+                    incoming_receipt_id=rid, incoming_digest=pdig, reason="conflicting normal result payload",
+                )
+            raise ValueError("conflicting result sidecar already published for request")
+
+        # Cross-path check against unconsumed cont-* on same logicalKey
+        rdir = receipts_dir(repo)
+        for cp in sorted(rdir.glob(f"cont-{group_id}-{_task_dig(task_id)}-*.json")):
+            if cp.is_symlink():
+                continue
+            try:
+                cdata = read_private_json(cp)
+            except Exception:
+                continue
+            if cdata.get("logicalKey") == lkey and cdata.get("priorReceipt", "") == "":
+                cdig = cdata.get("payloadDigest") or canonical_payload_digest(cdata.get("event") or {})
+                if cdig != pdig:
+                    record_conflict_marker(
+                        repo, group_id=group_id, task_id=task_id, logical_key=lkey,
+                        existing_receipt_id=cdata.get("receiptId") or cp.stem, existing_digest=cdig,
+                        incoming_receipt_id=rid, incoming_digest=pdig, reason="cross-path result vs cont conflict",
+                    )
+                    raise ValueError("conflicting continuation candidate exists for same logicalKey")
+
+        payload = {
+            "version": 2, "kind": "result", "receiptId": rid, "groupId": group_id,
+            "groupScopeId": group_scope_id, "taskId": task_id, "request": request_id,
+            "priorRequest": request_id, "priorBoundRun": prior_bound_run, "priorReceipt": prior_receipt,
+            "logicalKey": lkey, "payloadDigest": pdig, "workerThreadId": worker_thread,
+            "event": event, "recordedAt": now_iso(),
+        }
+        atomic_write_json(path, payload)
+        return {
+            "path": str(path), "receiptId": rid, "payloadDigest": pdig,
+            "replayed": False, "alreadyConsumed": False, "record": payload, "event": event,
+        }
+
+
+def publish_human_direct_event(repo, *, group_id, group_scope_id, task_id, request_id, worker_thread,
+                               op_key, event, record, receipt_id=None):
+    """Explicit --human-direct candidate writer with opKey storage identity (I-18/I-19/I-23/I-28)."""
+    with slot_lock(repo, group_id, task_id, request_id):
+        if receipt_id:
+            p, existing = find_receipt_by_id(repo, group_id, receipt_id)
+            require(existing is not None and _receipt_belongs_to_record_or_history(existing, record),
+                    "unknown receiptId for task")
+            pdig = existing.get("payloadDigest") or canonical_payload_digest(existing.get("event") or {})
+            return {
+                "path": str(p), "receiptId": existing.get("receiptId") or p.stem,
+                "payloadDigest": pdig, "replayed": True,
+                "alreadyConsumed": _already_consumed_for_receipt(existing, record),
+                "record": existing, "event": existing.get("event") or event,
+            }
+        validate("event", event)
+
+        require(isinstance(op_key, str) and op_key.strip(),
+                "--human-direct requires caller-retained --op-key (or explicit --receipt-id replay)")
+        op_key = op_key.strip()
+        pdig = canonical_payload_digest(event)
+        path = cont_receipt_path(repo, group_id, task_id, request_id, op_key)
+        rid = path.stem
+
+        if path.is_file() and not path.is_symlink():
+            existing = read_private_json(path)
+            existing_dig = existing.get("payloadDigest") or canonical_payload_digest(existing.get("event") or {})
+            require(existing_dig == pdig, f"conflicting payload for existing --op-key {op_key}")
+            return {
+                "path": str(path), "receiptId": existing.get("receiptId") or rid,
+                "payloadDigest": existing_dig, "replayed": True,
+                "alreadyConsumed": _already_consumed_for_receipt(existing, record),
+                "record": existing, "event": existing.get("event") or event,
+            }
+
+        prior_req = (record.get("command") or {}).get("request") or request_id
+        prior_bound_run = record.get("run") or ""
+        prior_receipt = record.get("receipt") or "" if record.get("event") else ""
+        lkey = compute_logical_key(
+            group_scope_id, task_id, prior_req, prior_bound_run, prior_receipt, event["event"], event["head"]
+        )
+
+        # Unconsumed initial/AC-2 slot cross-path conflict check against existing normal result-*
+        if prior_receipt == "":
+            npath = normal_result_path(repo, group_id, task_id, request_id)
+            if npath.is_file() and not npath.is_symlink():
+                ndata = read_private_json(npath)
+                ndig = ndata.get("payloadDigest") or canonical_payload_digest(ndata.get("event") or {})
+                n_evt = ndata.get("event") or {}
+                if n_evt.get("event") == event["event"] and n_evt.get("head") == event["head"] and ndig != pdig:
+                    record_conflict_marker(
+                        repo, group_id=group_id, task_id=task_id, logical_key=lkey,
+                        existing_receipt_id=ndata.get("receiptId") or npath.stem, existing_digest=ndig,
+                        incoming_receipt_id=rid, incoming_digest=pdig, reason="cross-path cont vs result conflict",
+                    )
+                    raise ValueError("conflicting normal result already published for same logicalKey")
+
+        payload = {
+            "version": 2, "kind": "continuation", "receiptId": rid, "opKey": op_key,
+            "groupId": group_id, "groupScopeId": group_scope_id, "taskId": task_id,
+            "request": request_id, "priorRequest": prior_req, "priorBoundRun": prior_bound_run,
+            "priorReceipt": prior_receipt, "logicalKey": lkey, "payloadDigest": pdig,
+            "workerThreadId": worker_thread, "event": event, "recordedAt": now_iso(),
+        }
+        atomic_write_json(path, payload)
+        return {
+            "path": str(path), "receiptId": rid, "payloadDigest": pdig,
+            "replayed": False, "alreadyConsumed": False, "record": payload, "event": event,
+        }
+
+
+def publish_pr_milestone(repo, *, group_id, group_scope_id, task_id, request_id, worker_thread,
+                         stage, head, pr_url, branch, target_branch, record,
+                         human_direct=False, op_key=None, receipt_id=None):
+    """Independent PR-published receipt with closed stdout contract (I-30)."""
+    require(isinstance(pr_url, str) and pr_url.startswith("https://"), "valid https:// prUrl required")
+    with slot_lock(repo, group_id, task_id, request_id):
+        if receipt_id:
+            p, existing = find_receipt_by_id(repo, group_id, receipt_id)
+            require(existing is not None and existing.get("kind") == "pr.published", "unknown pr.published receiptId")
+            return {
+                "path": str(p), "receiptId": existing["receiptId"], "payloadDigest": existing["payloadDigest"],
+                "replayed": True, "alreadyConsumed": _already_consumed_for_receipt(existing, record),
+                "record": existing, "stdout": existing["stdoutPayload"],
+            }
+
+        prior_req = (record.get("command") or {}).get("request") or request_id
+        prior_bound_run = record.get("run") or ""
+        prior_receipt = record.get("receipt") or "" if record.get("event") else ""
+        lkey = compute_logical_key(
+            group_scope_id, task_id, prior_req, prior_bound_run, prior_receipt, "pr.published", head
+        )
+        if human_direct:
+            require(isinstance(op_key, str) and op_key.strip(),
+                    "--pr-published --human-direct requires caller-retained --op-key (or --receipt-id)")
+            op_key = op_key.strip()
+            key16 = op_key_hash(request_id, op_key)
+        else:
+            key16 = lkey[:16]
+
+        path = pub_receipt_path(repo, group_id, task_id, key16)
+        rid = path.stem
+        core = {
+            "v": 1, "kind": "pr.published", "groupId": group_id, "task": task_id,
+            "request": request_id, "stage": stage, "head": head,
+            "prUrl": pr_url, "branch": branch, "targetBranch": target_branch,
+        }
+        pdig = canonical_payload_digest(core)
+        stdout_payload = dict(core, receiptId=rid, payloadDigest=pdig)
+
+        if path.is_file() and not path.is_symlink():
+            existing = read_private_json(path)
+            require(existing.get("payloadDigest") == pdig, "conflicting pr.published payload for receipt slot")
+            return {
+                "path": str(path), "receiptId": existing["receiptId"], "payloadDigest": existing["payloadDigest"],
+                "replayed": True, "alreadyConsumed": _already_consumed_for_receipt(existing, record),
+                "record": existing, "stdout": existing["stdoutPayload"],
+            }
+
+        payload = {
+            "version": 2, "kind": "pr.published", "receiptId": rid, "humanDirect": bool(human_direct),
+            "opKey": op_key, "groupId": group_id, "groupScopeId": group_scope_id, "taskId": task_id,
+            "request": request_id, "priorRequest": prior_req, "priorBoundRun": prior_bound_run,
+            "priorReceipt": prior_receipt, "logicalKey": lkey, "payloadDigest": pdig,
+            "workerThreadId": worker_thread, "prUrl": pr_url, "head": head, "stage": stage,
+            "branch": branch, "targetBranch": target_branch, "stdoutPayload": stdout_payload,
+            "recordedAt": now_iso(),
+        }
+        atomic_write_json(path, payload)
+        return {
+            "path": str(path), "receiptId": rid, "payloadDigest": pdig,
+            "replayed": False, "alreadyConsumed": False, "record": payload, "stdout": stdout_payload,
+        }
+
+
+def resolve_legacy_predecessor(receipt, record):
+    """Version-aware adapter for pre-upgrade baseline result-* sidecars lacking prior* fields (I-28)."""
+    if "priorRequest" in receipt and "priorBoundRun" in receipt:
+        return receipt["priorRequest"], receipt.get("priorBoundRun") or "", receipt.get("priorReceipt") or ""
+    req = receipt.get("request") or (receipt.get("event") or {}).get("request")
+    cmd_req = (record.get("command") or {}).get("request")
+    archived = _is_archived_request(record, req) if req else None
+    require(
+        bool(req) and req == cmd_req and record.get("event") is None
+        and not record.get("receipt") and archived is None,
+        "legacy baseline result sidecar cannot be reconciled after flow advanced; republish with --human-direct --op-key",
+    )
+    return req, record.get("run") or "", ""
+
+
+def assert_no_receipt_conflict(repo, *, group_id, task_id, request_id, logical_key, payload_digest,
+                               receipt_id=None, prior_receipt="", observed_run_id=None, locked=False):
+    """Shared pre-commit conflict arbitration used by BOTH normal delivery.consume and reconcile.py (I-28)."""
+    from contextlib import nullcontext
+    ctx = nullcontext() if locked else slot_lock(repo, group_id, task_id, request_id)
+    with ctx:
+        cpath = conflict_marker_path(repo, group_id, task_id, logical_key)
+        if cpath.is_file() and not cpath.is_symlink():
+            raise ValueError(f"receipt conflict marker present: {cpath.name}")
+        rdir = receipts_dir(repo)
+        if not rdir.is_dir():
+            return
+        if prior_receipt == "":
+            npath = normal_result_path(repo, group_id, task_id, request_id)
+            if npath.is_file() and not npath.is_symlink() and npath.stem != receipt_id:
+                ndata = read_private_json(npath)
+                ndig = ndata.get("payloadDigest") or canonical_payload_digest(ndata.get("event") or {})
+                nlkey = ndata.get("logicalKey")
+                if (nlkey == logical_key or nlkey is None) and ndig != payload_digest:
+                    raise ValueError("cross-path conflicting normal result sidecar exists")
+        for cp in sorted(rdir.glob(f"cont-{group_id}-{_task_dig(task_id)}-*.json")):
+            if cp.is_symlink() or cp.stem == receipt_id:
+                continue
+            try:
+                cdata = read_private_json(cp)
+            except Exception:
+                continue
+            if cdata.get("logicalKey") == logical_key and cdata.get("payloadDigest") != payload_digest:
+                if observed_run_id is None or cdata.get("observedRunId") in (None, observed_run_id):
+                    raise ValueError(f"conflicting continuation candidate {cp.stem} for same logicalKey")
+
+
+def write_wake_ack(repo, *, group_id, task_id, receipt_id, receipt_digest, target_thread, epoch, client_request_id,
+                   via="auto"):
+    """Persist wakeAck under rank-4 wake_ack lock, rejecting mismatched tuples (I-19/I-33)."""
+    require(bool(group_id and task_id and receipt_id and receipt_digest and target_thread and client_request_id),
+            "incomplete wake-ack tuple")
+    require(isinstance(epoch, int) and epoch >= 1, "invalid wake-ack epoch")
+    rdir = ensure_private_dir(receipts_dir(repo), create=True)
+    lpath = rdir / f"wake-ack-{group_id}-{receipt_id}.lock"
+    path = wake_ack_path(repo, group_id, receipt_id)
+    with file_lock(lpath, "wake_ack", write=True):
+        if path.is_file() and not path.is_symlink():
+            existing = read_private_json(path)
+            if (existing.get("epoch") == epoch and existing.get("targetThreadId") == target_thread
+                    and existing.get("receiptDigest") == receipt_digest
+                    and existing.get("clientRequestId") == client_request_id):
+                return {"acked": True, "idempotent": True, "path": str(path), "wakeAck": existing}
+            require(epoch > int(existing.get("epoch", 0)),
+                    "stale or conflicting wake-ack tuple for receipt")
+        rec = {
+            "version": 1, "groupId": group_id, "taskId": task_id, "receiptId": receipt_id,
+            "receiptDigest": receipt_digest, "targetThreadId": target_thread, "epoch": epoch,
+            "clientRequestId": client_request_id, "via": via, "ackedAt": now_iso(),
+        }
+        atomic_write_json(path, rec)
+        return {"acked": True, "idempotent": False, "path": str(path), "wakeAck": rec}
+
+
+def read_wake_ack(repo, group_id, receipt_id):
+    path = wake_ack_path(repo, group_id, receipt_id)
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        return read_private_json(path)
+    except Exception:
+        return None
+
+
+def has_valid_wake_ack(repo, group_id, receipt_id, *, active_epoch, active_dispatcher=None):
+    ack = read_wake_ack(repo, group_id, receipt_id)
+    if not isinstance(ack, dict):
+        return False
+    if ack.get("epoch") != active_epoch:
+        return False
+    if active_dispatcher and ack.get("targetThreadId") != active_dispatcher:
+        return False
+    return True

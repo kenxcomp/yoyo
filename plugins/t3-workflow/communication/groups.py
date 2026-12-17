@@ -226,7 +226,8 @@ def bind_dispatcher(repo, *, group_id, dispatcher_thread, dispatcher_link="",
                 init_item = {
                     "outboxId": "ob-" + uuid4().hex[:12], "kind": "dispatcher.init",
                     "businessKey": init_key, "targetThreadId": dispatcher_thread,
-                    "epoch": group["epoch"], "deliveryClientRequestId": str(uuid4()),
+                    "epoch": group["epoch"], "ownerRole": "lead", "dispatchRenderVersion": 2,
+                    "deliveryClientRequestId": str(uuid4()),
                     "frozenPayload": {
                         "kind": "dispatcher.init", "groupId": group["groupId"],
                         "groupScopeId": group["groupScopeId"], "targetRef": group["targetRef"],
@@ -279,8 +280,10 @@ def verify_task_identity(repo, meta, task, coordinator_or_scope=None, *, require
 
 
 def is_open_task(repo, group, task_id, entry):
-    """Single authoritative open-task predicate shared by close_group and board (C19)."""
+    """Single authoritative open-task predicate shared by close_group and board (I-21, C19)."""
     proj = _project_v2_task(repo, group["groupScopeId"], task_id, entry)
+    if proj.get("pendingGroupConvergence") is not None:
+        return True
     if proj.get("status") in CLOSED_TASK_STATUSES:
         return False
     if (proj.get("cleanupIntent") or {}).get("settled"):
@@ -315,6 +318,13 @@ def close_group(repo, *, group_id, lead_thread, force=False, reason=""):
                 )
             if force:
                 require(isinstance(reason, str) and reason.strip(), "--force requires a non-empty --reason")
+                unfinished = []
+                for tid, t in (group.get("tasks") or {}).items():
+                    proj = _project_v2_task(repo, group["groupScopeId"], tid, t)
+                    if proj.get("pendingGroupConvergence") is not None:
+                        unfinished.append({"taskId": tid, "convergence": proj["pendingGroupConvergence"]})
+                if unfinished:
+                    group["unfinishedConvergences"] = unfinished
             for o in group.get("outbox") or []:
                 if is_pending_outbox(o):
                     o["state"] = "superseded"
@@ -323,6 +333,8 @@ def close_group(repo, *, group_id, lead_thread, force=False, reason=""):
             group["closedAt"] = now_iso()
             if reason and reason.strip():
                 group["closeReason"] = reason.strip()
+            from policy.stop_guard import delete_group_bind_key
+            delete_group_bind_key(repo, group["groupId"])
             return {"closed": True, "idempotent": False, "groupId": group["groupId"],
                     "targetRef": group["targetRef"], "status": "closed"}
 
@@ -344,6 +356,12 @@ def _project_v2_task(repo, scope_id, task_id, entry):
                     out["worktreePath"] = rec["worker"]
                 if rec.get("event"):
                     out["flowEvent"] = rec["event"]
+                if rec.get("pauseKind"):
+                    out["pauseKind"] = rec["pauseKind"]
+                if rec.get("pendingGroupConvergence") is not None:
+                    out["pendingGroupConvergence"] = rec["pendingGroupConvergence"]
+                if rec.get("reportedPublication") is not None:
+                    out["reportedPublication"] = rec["reportedPublication"]
                 if rec.get("command") and rec["command"].get("stage"):
                     out["stage"] = rec["command"]["stage"]
                 if rec.get("event") == "task.completed":
@@ -380,22 +398,36 @@ def _collect_excluded_workers(repo, group):
     return sorted(workers)
 
 
-def _scan_receipts(repo, group_id):
+def _scan_receipts(repo, group_id, *, active=True):
+    empty = {"results": [], "cleanups": [], "standards": [], "continuations": [], "publications": [], "errors": []}
+    if not active:
+        return empty
     rdir = receipts_dir(repo)
     if not rdir.exists():
-        return {"results": [], "cleanups": [], "standards": []}
-    ensure_private_dir(rdir, create=False)
-    results, cleanups, standards = [], [], []
+        return empty
+    try:
+        ensure_private_dir(rdir, create=False)
+    except Exception as exc:
+        empty["errors"].append({"file": str(rdir.name), "error": str(exc)})
+        return empty
+    prefixes = (
+        (f"result-{group_id}-", empty["results"]),
+        (f"cleanup-{group_id}-", empty["cleanups"]),
+        (f"standard-{group_id}-", empty["standards"]),
+        (f"cont-{group_id}-", empty["continuations"]),
+        (f"pub-{group_id}-", empty["publications"]),
+    )
     for entry in sorted(rdir.iterdir(), key=lambda p: p.name):
         if not entry.name.endswith(".json"):
             continue
-        if entry.name.startswith(f"result-{group_id}-"):
-            results.append(read_private_json(entry))
-        elif entry.name.startswith(f"cleanup-{group_id}-"):
-            cleanups.append(read_private_json(entry))
-        elif entry.name.startswith(f"standard-{group_id}-"):
-            standards.append(read_private_json(entry))
-    return {"results": results, "cleanups": cleanups, "standards": standards}
+        for pref, bucket in prefixes:
+            if entry.name.startswith(pref):
+                try:
+                    bucket.append(read_private_json(entry))
+                except Exception as exc:
+                    empty["errors"].append({"file": entry.name, "error": str(exc)})
+                break
+    return empty
 
 
 def board(repo, *, target_ref=None, stream=None, all_streams=False, group_id=None, lead_thread=None,
@@ -422,6 +454,8 @@ def board(repo, *, target_ref=None, stream=None, all_streams=False, group_id=Non
     else:
         selected = scan_groups(repo, strict=True)
         single_mode = False
+    from . import drift, kenotex_signal
+    kctx = kenotex_signal.KenotexCommandContext(total_budget_sec=2.0)
     items = []
     for g in selected:
         tasks = g.get("tasks") or {}
@@ -438,6 +472,7 @@ def board(repo, *, target_ref=None, stream=None, all_streams=False, group_id=Non
         open_decisions = [d for d in (g.get("decisions") or {}).values() if d.get("status") == "open"]
         pending_outbox = [format_delivery(o) for o in (g.get("outbox") or []) if is_pending_outbox(o)]
         excluded_workers = _collect_excluded_workers(repo, g)
+        is_active = g.get("status", "active") == "active"
         items.append({
             "groupId": g["groupId"], "groupScopeId": scope_id, "status": g.get("status", "active"),
             "repo": g.get("repo"), "project": g.get("project"), "environment": g.get("environment"),
@@ -449,7 +484,9 @@ def board(repo, *, target_ref=None, stream=None, all_streams=False, group_id=Non
             "epoch": g["epoch"], "completedOpsSinceRefresh": g.get("completedOpsSinceRefresh", 0),
             "refreshThreshold": refresh_threshold(g), "tasks": task_entries, "totalTasks": len(tasks),
             "pendingCommands": pending_cmds, "openDecisions": open_decisions, "pendingOutbox": pending_outbox,
-            "receipts": _scan_receipts(repo, g["groupId"]), "consensus": g.get("consensus") or [],
+            "receipts": _scan_receipts(repo, g["groupId"], active=is_active),
+            "drift": drift.compute_group_drift(repo, g, kenotex_ctx=kctx if is_active else None),
+            "consensus": g.get("consensus") or [],
         })
     if single_mode:
         return {"found": bool(items), "group": items[0] if items else None}
@@ -470,7 +507,8 @@ def wake(repo, *, group_id, task_id=None, request_id=None, kind="result", comman
         require(task_id and request_id, "result wake requires taskId and request")
         for item in g.get("outbox") or []:
             if (item.get("kind") == "dispatcher.refresh" and item.get("epoch") == epoch
-                    and item.get("targetThreadId") == dispatcher and item.get("state") == "pending"):
+                    and item.get("targetThreadId") == dispatcher and item.get("state") == "pending"
+                    and item.get("dispatchRenderVersion", 1) < 2):
                 return {
                     "threadId": dispatcher, "mode": "queue", "freshContext": True,
                     "clientRequestId": item["deliveryClientRequestId"],

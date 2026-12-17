@@ -1,0 +1,294 @@
+"""Phase C transport tests: D2(I-24), D11, D13(I-22), D15(I-33) & AC-3 full producer coverage."""
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "model-settings"))
+
+from communication import continuation, group_commands, group_outbox, group_store, groups, transport
+
+FLOW = ROOT / "scripts" / "t3-flow.py"
+WORKFLOW_SH = ROOT / "scripts" / "t3-workflow-state.sh"
+PANEL = ROOT / "model-settings" / "panel.py"
+
+CAPS = {
+    "inheritedProviderInstanceId": "antigravity",
+    "providers": [{
+        "providerInstanceId": "antigravity", "canRunChildTask": True,
+        "canRunCrossProviderChildTask": True, "access": "subscribed",
+        "models": [{"id": "gemini-4-neon", "version": "gemini-4-neon", "access": "subscribed",
+                    "options": [{"id": "thought_level", "values": ["low", "medium", "high"], "default": "high"}]}],
+    }],
+}
+
+
+def _run(cmd, cwd, *, env=None, ok=True):
+    p = subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True)
+    if ok and p.returncode != 0:
+        raise AssertionError(f"cmd failed ({p.returncode}): {' '.join(map(str, cmd))}\nSTDOUT:{p.stdout}\nSTDERR:{p.stderr}")
+    return p
+
+
+class TransportSuiteTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="yoyo-transport-"))
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.acp_log = self.tmp / "acp_calls.jsonl"
+        self.acp_bin = self.tmp / "acp-mcp-call"
+        self.acp_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            f"with open({str(self.acp_log)!r}, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'tool': sys.argv[1], 'args': json.loads(sys.argv[2])}) + '\\n')\n"
+            "print('{\"ok\": true}')\n"
+        )
+        self.acp_bin.chmod(0o755)
+        self.env = {
+            **os.environ, "HOME": str(self.home),
+            "T3_ACP_MCP_NODE": "node-test", "T3_ACP_MCP_CALL": str(self.acp_bin),
+            "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@e.st",
+            "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@e.st",
+        }
+        self.env.pop("T3_FLOW_AUTO_DELIVER", None)
+        _run(["git", "init", "-b", "main"], self.repo, env=self.env)
+        (self.repo / "README.md").write_text("hi\n")
+        _run(["git", "add", "."], self.repo, env=self.env)
+        _run(["git", "commit", "-m", "init"], self.repo, env=self.env)
+        self.base_sha = _run(["git", "rev-parse", "HEAD"], self.repo, env=self.env).stdout.strip()
+        self.worker = self.tmp / "wt-t1"
+        _run(["git", "worktree", "add", "-b", "feat/t1", str(self.worker), "main"], self.repo, env=self.env)
+        self.caps_file = self._wjson("caps", CAPS)
+        boot = groups.bootstrap(self.repo, target_ref="main", lead_thread="L1", project="proj-1")
+        self.gid = boot["groupId"]
+        self.scope = boot["groupScopeId"]
+        groups.bind_dispatcher(self.repo, group_id=self.gid, dispatcher_thread="D1")
+
+    def tearDown(self):
+        transport._CLI_PROBE_CACHE.clear()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _wjson(self, name, obj):
+        p = self.tmp / f"{name}.json"
+        p.write_text(json.dumps(obj))
+        return p
+
+    def _flow(self, cwd, *args, env=None, ok=True):
+        return _run([sys.executable, "-B", str(FLOW), *args], cwd, env=env or self.env, ok=ok)
+
+    def _read_acp_calls(self):
+        if not self.acp_log.exists():
+            return []
+        return [json.loads(line) for line in self.acp_log.read_text().splitlines() if line.strip()]
+
+    def test_legacy_pre_upgrade_coalesced_refresh_attributed_to_lead_stop_debt(self):
+        """D2 -> I-24: pre-upgrade & post-upgrade coalesced dispatcher.refresh attributed to Lead."""
+        # Simulate pre-upgrade threshold refresh (no ownerRole, commandId=None, no coalescedCommandIds)
+        with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g:
+            g["outbox"].append({
+                "outboxId": "ob-legacy-ref", "kind": "dispatcher.refresh",
+                "businessKey": f"dispatcher.refresh:{self.gid}:e1:s1",
+                "targetThreadId": "D1", "epoch": 1, "refreshSeq": 1,
+                "state": "pending", "freshContext": True,
+                "deliveryClientRequestId": "crid-leg-1",
+                "frozenPayload": {"kind": "dispatcher.refresh", "groupId": self.gid, "epoch": 1, "refreshSeq": 1, "reason": "threshold"},
+                "commandId": None, "acked": False, "createdAt": group_store.now_iso(),
+            })
+            # Queued explicit Lead dispatcher.refresh command coalesced before upgrade
+            g["commands"]["c-ref-leg"] = {
+                "commandId": "c-ref-leg", "op": "dispatcher.refresh", "status": "queued",
+                "authSource": "user-confirmed", "evidenceRef": "u:1", "digest": "d1",
+                "createdAt": group_store.now_iso(),
+            }
+        g_live = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        lead_items = transport.select_deliverable_outbox(g_live, role="lead")
+        disp_items = transport.select_deliverable_outbox(g_live, role="dispatcher")
+        self.assertIn("ob-legacy-ref", [i["outboxId"] for i in lead_items])
+        self.assertNotIn("ob-legacy-ref", [i["outboxId"] for i in disp_items])
+
+        # Post-upgrade coalescing sets coalescedCommandIds & ownerRole="lead"
+        with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g:
+            g["outbox"] = []
+            g["commands"] = {}
+            t_item = group_outbox.enqueue_refresh_outbox(g, reason="threshold")
+            self.assertEqual(t_item["ownerRole"], "dispatcher")
+            c_item = group_outbox.enqueue_refresh_outbox(g, reason="explicit-command", command_id="c-ref-2")
+            self.assertEqual(c_item["outboxId"], t_item["outboxId"])
+            self.assertEqual(c_item["ownerRole"], "lead")
+            self.assertIn("c-ref-2", c_item["coalescedCommandIds"])
+
+    def test_kill_switch_precedence_and_bare_t3_cli_zero_external_calls(self):
+        """D11 & D13 -> I-22: kill-switch precedence + bare t3 CLI without idempotency flags never invoked."""
+        # 1. ACP works & acks outbox on --flush --role lead
+        res = json.loads(self._flow(
+            self.repo, "group", "pending-deliveries", "--group", self.gid, "--flush", "--role", "lead",
+        ).stdout)
+        self.assertEqual(res["delivery"]["deliveredCount"], 1)
+        self.assertEqual(len(self._read_acp_calls()), 1)
+        # Dispatched v2 dispatcher.init MUST include HMAC bind header!
+        sent_msg = self._read_acp_calls()[0]["args"]["message"]
+        self.assertIn(f"[t3-bind:dispatcher:{self.gid}:e1:", sent_msg)
+
+        # 2. Submit a notification with --no-send -> ZERO new ACP calls, fallback_host_call returned!
+        n_f = self._wjson("notif1", {
+            "version": 1, "groupId": self.gid, "notificationId": "n-ks-1",
+            "kind": "ack", "terminal": True, "epoch": 1, "summary": "Ack test",
+        })
+        out_ns = json.loads(self._flow(
+            self.repo, "group", "notify", "--file", str(n_f), "--dispatcher", "D1", "--deliver", "--no-send",
+        ).stdout)
+        self.assertEqual(out_ns["delivery"]["fallbackCount"], 1)
+        self.assertEqual(out_ns["delivery"]["fallback"][0]["reason"], "disabled_by_cli_no_send")
+        self.assertEqual(len(self._read_acp_calls()), 1)
+
+        # 3. T3_FLOW_AUTO_DELIVER=0 disables auto-deliver
+        env_off = {**self.env, "T3_FLOW_AUTO_DELIVER": "0"}
+        out_env = json.loads(self._flow(
+            self.repo, "group", "pending-deliveries", "--group", self.gid, "--flush", "--role", "dispatcher",
+            env=env_off,
+        ).stdout)
+        self.assertEqual(out_env["delivery"]["fallback"][0]["reason"], "disabled_by_env")
+        self.assertEqual(len(self._read_acp_calls()), 1)
+
+        # 4. User reporting.json autoDeliver=false disables auto-deliver
+        cfg_dir = self.home / ".config" / "t3-workflow"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "reporting.json").write_text(json.dumps({"autoDeliver": False}))
+        out_cfg = json.loads(self._flow(
+            self.repo, "group", "pending-deliveries", "--group", self.gid, "--flush", "--role", "dispatcher",
+        ).stdout)
+        self.assertEqual(out_cfg["delivery"]["fallback"][0]["reason"], "disabled_by_user_config")
+        (cfg_dir / "reporting.json").unlink()
+
+        # 5. Bare t3 CLI lacking --client-request-id fails safe with ZERO send calls!
+        bare_log = self.tmp / "bare_t3.log"
+        bare_t3 = self.tmp / "t3"
+        bare_t3.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "if '--help' in sys.argv:\n"
+            "    print('usage: t3 thread send --thread-id ID --message MSG')\n"
+            "    sys.exit(0)\n"
+            f"open({str(bare_log)!r}, 'a').write('CALLED\\n')\n"
+        )
+        bare_t3.chmod(0o755)
+        env_bare = {**self.env, "T3_FLOW_T3_CLI": str(bare_t3)}
+        env_bare.pop("T3_ACP_MCP_NODE", None)
+        env_bare.pop("T3_ACP_MCP_CALL", None)
+        out_bare = json.loads(self._flow(
+            self.repo, "group", "pending-deliveries", "--group", self.gid, "--flush", "--role", "dispatcher",
+            env=env_bare,
+        ).stdout)
+        self.assertEqual(out_bare["delivery"]["fallback"][0]["reason"], "t3_cli_lacks_idempotent_flags")
+        self.assertFalse(bare_log.exists())
+
+    def test_stage1_lost_response_replay_after_silent_stage2_prepare_and_independent_wake_ack(self):
+        """D15 -> I-33: Stage 1 replay after silent Stage 2 prepare & independent receipt wake key + ack-wake."""
+        b1 = json.loads(_run([
+            sys.executable, "-B", str(PANEL), "batch", "--repo", str(self.repo),
+            "--thread", self.scope, "--task", "t1", "--id", "b1",
+            "--roles", "HOST", "--group", self.gid, "--capabilities", str(self.caps_file),
+        ], self.repo, env=self.env).stdout)
+        launch = {
+            "goal": "Feature", "dirty": "clean", "branch": "feat/t1",
+            "workspace": {"type": "existing_worktree", "worktreePath": str(self.worker)},
+            "meta": {
+                "taskTitle": "T1", "baseRef": "main", "targetBranch": "main",
+                "expectedBaseSha": self.base_sha, "completionEvidence": ["tests"],
+                "workflowTier": "single-track", "tddExemptReason": "small",
+                "publishAuthorized": False, "implementationAuthorized": True,
+                "hasTrellis": False, "coordinatorThreadId": "D1", "modelConfig": b1["modelConfig"],
+            },
+        }
+        cmd = {
+            "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+            "commandId": "c-l1", "op": "task.launch", "taskId": "t1",
+            "transportMode": "local-v2", "authSource": "user-confirmed", "evidenceRef": "u:1",
+        }
+        group_commands.submit(self.repo, cmd, payload=launch)
+        group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1, command_id="c-l1")
+        p1 = json.loads(self._flow(
+            self.repo, "prepare", "--coordinator", self.scope, "--task", "t1",
+            "--project", "proj-1", "--stage", "1", "--tier", "ui-light",
+            "--launch", str(self._wjson("l1", launch)), "--batch", "b1",
+            "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1", "--command-id", "c-l1",
+        ).stdout)
+        req1 = p1["clientRequestId"]
+        self._flow(
+            self.repo, "bind", "--coordinator", self.scope, "--task", "t1",
+            "--project", "proj-1", "--thread", "W1", "--run", "R1", "--worker", str(self.worker),
+            "--request", req1, "--selection", str(self._wjson("sel1", b1["modelSelection"])),
+            "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1",
+        )
+        init_meta = dict(launch["meta"], taskThreadId="W1")
+        subprocess.run(["bash", str(WORKFLOW_SH), "init"], cwd=self.worker, env=self.env,
+                       input=json.dumps({"taskMeta": init_meta}), text=True, check=True)
+        # Commit planDocRef while in stage1-planning so Stage 1 passes check-stage-ready --for stage2
+        (self.worker / "plan.md").write_text("# Plan\n")
+        _run(["git", "add", "plan.md"], self.worker, env=self.env)
+        _run(["git", "commit", "-m", "add plan"], self.worker, env=self.env)
+        subprocess.run(["bash", str(WORKFLOW_SH), "patch", "--file",
+                        str(self._wjson("p-s1", {"taskMeta": {"planDocRef": "plan.md"}}))],
+                       cwd=self.worker, env=self.env, check=True)
+        # Enqueue a pending v2 dispatcher.refresh to prove Worker wake is independent of refresh!
+        with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g:
+            group_outbox.enqueue_refresh_outbox(g, reason="threshold")
+
+        r1_proc = self._flow(self.worker, "result", "--request", req1, "--thread", "W1", "--deliver")
+        ev1 = json.loads(r1_proc.stdout)
+        meta1 = json.loads([l for l in r1_proc.stderr.splitlines() if l.startswith("T3_FLOW_DELIVERY_JSON=")][0].split("=", 1)[1])
+        self.assertEqual(meta1["delivery"]["status"], "delivered")
+        self.assertTrue(meta1["delivery"]["clientRequestId"].startswith(f"wake-result-{self.gid}-"))
+        self.assertTrue(continuation.has_valid_wake_ack(
+            self.repo, self.gid, meta1["receiptId"], active_epoch=1, active_dispatcher="D1"
+        ))
+
+        # Dispatcher consumes Stage 1 AND immediately runs silent Stage 2 prepare (changing active command.request)
+        self._flow(self.repo, "consume", "--coordinator", self.scope, "--task", "t1",
+                   "--project", "proj-1", "--thread", "W1", "--run", "R1", "--channel", "message",
+                   "--result", str(self._wjson("ev1", ev1)), "--status", "completed", "--idle",
+                   "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1")
+        b2 = json.loads(_run([
+            sys.executable, "-B", str(PANEL), "batch", "--repo", str(self.repo),
+            "--thread", self.scope, "--task", "t1", "--id", "b2",
+            "--roles", "HOST", "--group", self.gid, "--capabilities", str(self.caps_file),
+        ], self.repo, env=self.env).stdout)
+        p2 = json.loads(self._flow(
+            self.repo, "prepare", "--coordinator", self.scope, "--task", "t1",
+            "--project", "proj-1", "--stage", "2", "--batch", "b2",
+            "--selection", str(self._wjson("sel2", b2["modelSelection"])),
+            "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1",
+        ).stdout)
+        self.assertNotEqual(p2["clientRequestId"], req1)
+
+        # Worker replays OLD Stage 1 request after lost response -> read-only frozen replay from history[]!
+        r1_replay = self._flow(self.worker, "result", "--request", req1, "--thread", "W1", "--deliver")
+        self.assertEqual(json.loads(r1_replay.stdout), ev1)
+        meta_rep = json.loads([l for l in r1_replay.stderr.splitlines() if l.startswith("T3_FLOW_DELIVERY_JSON=")][0].split("=", 1)[1])
+        self.assertTrue(meta_rep["replayed"])
+        self.assertTrue(meta_rep["alreadyConsumed"])
+        self.assertEqual(meta_rep["delivery"]["status"], "already_acked")
+
+        # Test manual `group ack-wake` CLI for rotated epoch 2
+        ack_out = json.loads(self._flow(
+            self.repo, "group", "ack-wake", "--group", self.gid, "--task", "t1",
+            "--receipt-id", meta1["receiptId"], "--receipt-digest", meta1["payloadDigest"],
+            "--target-thread", "D2", "--epoch", "2",
+            "--client-request-id", f"wake-result-{self.gid}-manual-e2", "--via", "host",
+        ).stdout)
+        self.assertTrue(ack_out["acked"])
+        self.assertFalse(ack_out["idempotent"])
+
+
+if __name__ == "__main__":
+    unittest.main()
