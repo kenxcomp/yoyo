@@ -44,7 +44,10 @@ def checked_catalog(models, data, roles=ASSIGNABLE):
             if excluded:
                 result[key]["access"] = "unsubscribed"
         else:
-            verified = spec.get("access") == "unknown" and (identity(spec) in confirmed or key[0] in confirmed_providers)
+            # A saved provider exclusion suspends provider-level confirmation until the user restores it;
+            # per-model confirmations stay bound to the exact model identity.
+            provider_ok = key[0] in confirmed_providers and key[0] not in excluded_providers
+            verified = spec.get("access") == "unknown" and (identity(spec) in confirmed or provider_ok)
             result[key] = dict(spec, unauthorizedRoles=denied, confirmed=verified, excluded=False)
             if verified:
                 result[key]["access"] = "subscribed"
@@ -409,19 +412,13 @@ def panel_state(settings, data, layers, *, include_personal=True, refresh_person
     models = checked_catalog(settings.models, data)
     current = ranking(models)
     demoted_scopes = _stale_profile_scopes(result["profiles"], current)
-    confirmed_ids = set(data.get("confirmed", []))
     confirmed_providers = set(data.get("confirmedProviders", []))
     excluded_providers = set(data.get("excludedProviders", []))
-
-    def _is_confirmed(spec):
-        if spec.get("accessSource") == "t3-provider" and spec.get("access") == "subscribed":
-            return spec["provider"] not in excluded_providers
-        return identity(spec) in confirmed_ids or spec["provider"] in confirmed_providers
-
     result.update(recommendation=current, refresh=refresh_status(current, data),
                   research=research.read_research(data),
                   demotedScopes=demoted_scopes,
-                  confirmed=[_is_confirmed(spec) for spec in settings.models.values()],
+                  # Same verdict dispatch uses, so the panel never shows a confirmation dispatch ignores.
+                  confirmed=[models[key]["confirmed"] for key in settings.models],
                   confirmedProviders=sorted(confirmed_providers),
                   excludedProviders=sorted(excluded_providers),
                   rollback=[s for s, key in {"global": "global", **settings.keys}.items()

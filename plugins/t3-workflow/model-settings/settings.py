@@ -45,6 +45,9 @@ DEFAULTS = dict(WORKFLOW, DESIGNERS=[NEON, OPUS, SOL], JUDGE=SOL,
                 CR_COUNCIL=[NEON, OPUS, SOL])
 
 
+ACCESS_STATES = ("subscribed", "unsubscribed", "unauthorized", "temporary", "unknown")
+
+
 def catalog(caps):
     models = {}
     for provider in caps["providers"]:
@@ -62,18 +65,20 @@ def catalog(caps):
             default = option.get("default")
             raw_provider_access = provider.get("access")
             raw_model_access = model.get("access")
-            states = raw_provider_access, raw_model_access
-            explicit = next((v for v in ("unauthorized", "unsubscribed", "temporary") if v in states),
-                            raw_model_access if raw_model_access is not None else raw_provider_access)
-            if raw_provider_access is None and raw_model_access is None:
+            states = [v for v in (raw_provider_access, raw_model_access) if v is not None]
+            denial = next((v for v in ("unauthorized", "unsubscribed", "temporary") if v in states), None)
+            if not states:
                 # Enabled runnable T3 Code provider with access omitted -> auto-detected;
                 # users can still exclude pay-as-you-go providers locally as fallback.
                 access, access_source = "subscribed", "t3-provider"
-            elif explicit in ("subscribed", "unsubscribed", "unauthorized", "temporary", "unknown"):
-                access, access_source = explicit, "explicit"
-            else:
-                # Any unrecognized non-null access label fails closed to unknown.
+            elif denial:
+                access, access_source = denial, "explicit"
+            elif any(v not in ACCESS_STATES for v in states):
+                # An unrecognized label at either level fails closed, even beside "subscribed".
                 access, access_source = "unknown", "explicit"
+            else:
+                access = raw_model_access if raw_model_access is not None else raw_provider_access
+                access_source = "explicit"
             restricted = [item["roles"] for item in (provider, model) if "roles" in item]
             models[pid, mid] = dict(provider=pid, providerLabel=provider.get("displayName") or pid,
                                     model=mid, label=model.get("label") or mid,

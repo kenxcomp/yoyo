@@ -102,7 +102,7 @@ export function profileCopy(locale) {
     removeFromGroup:p('移出组', 'Remove'),
     replaceSlot:p('替入组内', 'Swap in'),
     uiCollision:p('与另一 UI 槽位模型相同', 'Matches the other UI slot'),
-    demotedNotice:p('推荐证据已更新，原方案已自动转为自定义并保留你原有模型；可点击上方按钮或在下方各角色中按需采用新推荐。', 'Evidence updated — your previous profile was converted to Custom keeping all saved models. Pick a profile above or per role below.'),
+    demotedNotice:p('推荐证据已更新，本范围现显示为「自定义」。已保存的模型不变，派发前仍按原推荐做订阅校验；可点击上方按钮或在下方各角色中采用新推荐。', 'Evidence updated — this scope now shows as Custom. Saved models are unchanged and dispatch still runs the original recommendation\'s access checks. Pick a profile above or per role below to adopt the new picks.'),
     inlineHint:p('下方每个工作流角色卡片内已直接附带「最佳表现」和「最佳性价比」一键按钮，可逐项对比和微调。', 'Each role card in Workflow stages below includes side-by-side Best Performance and Best Value buttons for quick comparison.'),
     shortBest:p('最佳表现', 'Best Perf'),
     shortValue:p('最佳性价比', 'Best Value'),

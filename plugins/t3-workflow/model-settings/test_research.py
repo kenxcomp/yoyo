@@ -327,5 +327,44 @@ class ResearchPreferencesTest(unittest.TestCase):
         self.assertEqual(st3["confirmed"], [True, True])
 
 
+    def test_unrecognized_access_beats_positive_claim_at_other_level(self):
+        def caps(provider_access, model_access):
+            provider = {"providerInstanceId": "p", "canRunChildTask": True, "canRunCrossProviderChildTask": True,
+                        "models": [{"id": "m", "options": [{"id": "effort", "values": ["high"], "default": "high"}]}]}
+            if provider_access is not None:
+                provider["access"] = provider_access
+            if model_access is not None:
+                provider["models"][0]["access"] = model_access
+            return {"inheritedProviderInstanceId": "p", "providers": [provider]}
+        self.assertEqual(catalog(caps("paid", "subscribed"))[("p", "m")]["access"], "unknown")
+        self.assertEqual(catalog(caps("subscribed", "paid"))[("p", "m")]["access"], "unknown")
+        self.assertEqual(catalog(caps("paid", "unsubscribed"))[("p", "m")]["access"], "unsubscribed")
+        self.assertEqual(catalog(caps("unknown", "subscribed"))[("p", "m")]["access"], "subscribed")
+
+    def test_provider_exclusion_suspends_provider_level_confirmation(self):
+        def caps(paid_access):
+            model = {"id": "flip", "options": [{"id": "effort", "values": ["high"], "default": "high"}]}
+            if paid_access is not None:
+                model["access"] = paid_access
+            return {"inheritedProviderInstanceId": "mixed", "providers": [{
+                "providerInstanceId": "mixed", "canRunChildTask": True, "canRunCrossProviderChildTask": True,
+                "models": [model, {"id": "manual", "access": "unknown",
+                                   "options": [{"id": "effort", "values": ["high"], "default": "high"}]}]}]}
+        s = Settings(self.repo, scope="global", models=catalog(caps(None)))
+        st = s.state()
+        st = s.change({"revision": st["revision"], "action": "confirm", "provider": "mixed",
+                       "all": True, "confirmMode": "manual", "subscribed": True})
+        st = s.change({"revision": st["revision"], "action": "confirm", "provider": "mixed",
+                       "all": True, "confirmMode": "exclude", "subscribed": False})
+        self.assertEqual(st["excludedProviders"], ["mixed"])
+        # The excluded model later reports an unrecognized label: the earlier provider-level
+        # confirmation must not re-admit it while the exclusion stands.
+        s2 = Settings(self.repo, scope="global", models=catalog(caps("paid")))
+        self.assertEqual(s2.state()["confirmed"], [False, True])
+        st = s2.state()
+        st = s2.change({"revision": st["revision"], "action": "confirm", "provider": "mixed",
+                        "all": True, "confirmMode": "manual", "subscribed": True})
+        self.assertEqual(st["confirmed"], [True, True])
+
 if __name__ == "__main__":
     unittest.main()

@@ -87,8 +87,9 @@ python3 "$TOOL" preview --capabilities "$CAPS_JSON" --evidence "$EVIDENCE" --pro
 
 Unless the user explicitly asked for a report-only preview, directly activate the validated
 candidate into the local cache using the same catalogue and file as the preview (set
-REVIEWED to the preview version hash), then notify the user with the new active version
-hash, changes, and full references. Recheck the comparison after any conflict. Reload the
+REVIEWED to the preview version hash). Then notify the user with the new active version
+hash, changes, and full references under the same `notifyOnRefresh` condition as step 5:
+skip the proactive notice on silent on-open checks when it is `false`. Recheck the comparison after any conflict. Reload the
 panel to inspect the result and clean up temporary files after use. Activation binds the
 evidence and catalogue capabilities; it never changes `Custom` choices or freezes access or
 permissions, and previous versions remain available via `rollback`.
