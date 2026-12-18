@@ -82,7 +82,7 @@ test('profile copy excludes coordinator, handoff, empty selections and stale evi
   assert.deepEqual(assignments({...result, status:'expired'}, 'best'), {});
 });
 
-import {canChangeConfirmation, supportsRole} from './web/profiles.js';
+import {canChangeConfirmation, manualActions, supportsRole} from './web/profiles.js';
 
 test('manual confirmation stays revocable and explicit route denials disable Custom', () => {
   const denied = {access:'unauthorized'};
@@ -249,4 +249,11 @@ test('roleRecommendations returns #1 best and value picks with distinct UI_A/UI_
   const uiBRec = roleRecommendations(result, 'UI_B');
   assert.equal(uiARec.best.selection.model, 'gpt-6.3-astra');
   assert.equal(uiBRec.best.selection.model, 'claude-opus-5-5');
+});
+
+test('manual provider controls offer confirm and revoke independently', () => {
+  assert.deepEqual(manualActions({hasManual:true, manualPending:1, manualSaved:2}), {confirm:true, revoke:true});
+  assert.deepEqual(manualActions({hasManual:true, manualPending:0, manualSaved:1}), {confirm:false, revoke:true});
+  assert.deepEqual(manualActions({hasManual:true, manualPending:2, manualSaved:0}), {confirm:true, revoke:false});
+  assert.deepEqual(manualActions({hasManual:false, manualPending:0, manualSaved:0}), {confirm:false, revoke:false});
 });

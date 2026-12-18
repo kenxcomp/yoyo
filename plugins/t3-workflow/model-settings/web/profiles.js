@@ -206,6 +206,12 @@ export function canChangeConfirmation(spec, confirmed) {
   return confirmed || spec.access === 'unknown' || spec.accessSource === 't3-provider';
 }
 
+// Pending unknown models and stored confirmations are independent: a provider can need both
+// "confirm" (a new unknown model) and "revoke" (an older confirmation) at the same time.
+export function manualActions(group) {
+  return {confirm: group.hasManual && group.manualPending > 0, revoke: group.hasManual && group.manualSaved > 0};
+}
+
 function accessPanel(state, text, submit) {
   const excludedSet = new Set(state.excludedProviders || []);
   const groups = new Map();
@@ -219,8 +225,8 @@ function accessPanel(state, text, submit) {
         label: spec.providerLabel || spec.provider,
         hasAuto: false,
         hasManual: false,
-        manualTotal: 0,
-        manualConfirmed: 0,
+        manualPending: 0,
+        manualSaved: 0,
         models: [],
         confirmed: 0,
       });
@@ -230,8 +236,8 @@ function accessPanel(state, text, submit) {
       entry.hasAuto = true;
     } else {
       entry.hasManual = true;
-      entry.manualTotal++;
-      if (current || saved) entry.manualConfirmed++;
+      if (spec.access === 'unknown' && !current) entry.manualPending++;
+      if (current || saved) entry.manualSaved++;
     }
     entry.models.push(spec.label || spec.model);
     if (current) entry.confirmed++;
@@ -245,7 +251,7 @@ function accessPanel(state, text, submit) {
   const list = element('div', 'access-list');
   for (const g of groups.values()) {
     const isExcluded = excludedSet.has(g.provider);
-    const manualAllConfirmed = g.hasManual && g.manualConfirmed === g.manualTotal;
+    const manual = manualActions(g);
     const info = element('div', 'access-provider-info');
     const title = g.label !== g.provider ? `${g.label} (${g.provider})` : g.provider;
     const tags = [text.providerModels(g.models.length)];
@@ -261,10 +267,13 @@ function accessPanel(state, text, submit) {
         submit({action:'confirm', provider:g.provider, all:true, confirmMode:'exclude', subscribed:isExcluded}),
         isExcluded ? 'primary' : 'outline'));
     }
-    if (g.hasManual) {
-      controls.append(button(manualAllConfirmed ? text.revokeAll : text.confirmAll, () =>
-        submit({action:'confirm', provider:g.provider, all:true, confirmMode:'manual', subscribed:!manualAllConfirmed}),
-        manualAllConfirmed ? 'outline' : 'primary'));
+    if (manual.confirm) {
+      controls.append(button(text.confirmAll, () =>
+        submit({action:'confirm', provider:g.provider, all:true, confirmMode:'manual', subscribed:true}), 'primary'));
+    }
+    if (manual.revoke) {
+      controls.append(button(text.revokeAll, () =>
+        submit({action:'confirm', provider:g.provider, all:true, confirmMode:'manual', subscribed:false}), 'outline'));
     }
     const item = row(info, controls);
     item.classList.add('access-provider-row');
