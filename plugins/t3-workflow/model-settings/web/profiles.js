@@ -211,7 +211,8 @@ function accessPanel(state, text, submit) {
   const groups = new Map();
   state.models.forEach((spec, index) => {
     const current = state.confirmed[index];
-    if (!canChangeConfirmation(spec, current)) return;
+    const saved = !!state.savedConfirmed?.[index];
+    if (!canChangeConfirmation(spec, current || saved)) return;
     if (!groups.has(spec.provider)) {
       groups.set(spec.provider, {
         provider: spec.provider,
@@ -230,7 +231,7 @@ function accessPanel(state, text, submit) {
     } else {
       entry.hasManual = true;
       entry.manualTotal++;
-      if (current) entry.manualConfirmed++;
+      if (current || saved) entry.manualConfirmed++;
     }
     entry.models.push(spec.label || spec.model);
     if (current) entry.confirmed++;

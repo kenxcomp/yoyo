@@ -412,6 +412,7 @@ def panel_state(settings, data, layers, *, include_personal=True, refresh_person
     models = checked_catalog(settings.models, data)
     current = ranking(models)
     demoted_scopes = _stale_profile_scopes(result["profiles"], current)
+    saved_ids = set(data.get("confirmed", []))
     confirmed_providers = set(data.get("confirmedProviders", []))
     excluded_providers = set(data.get("excludedProviders", []))
     result.update(recommendation=current, refresh=refresh_status(current, data),
@@ -419,6 +420,9 @@ def panel_state(settings, data, layers, *, include_personal=True, refresh_person
                   demotedScopes=demoted_scopes,
                   # Same verdict dispatch uses, so the panel never shows a confirmation dispatch ignores.
                   confirmed=[models[key]["confirmed"] for key in settings.models],
+                  # Stored manual confirmations, effective or not, so the panel can always offer revocation.
+                  savedConfirmed=[identity(spec) in saved_ids or spec["provider"] in confirmed_providers
+                                  for spec in settings.models.values()],
                   confirmedProviders=sorted(confirmed_providers),
                   excludedProviders=sorted(excluded_providers),
                   rollback=[s for s, key in {"global": "global", **settings.keys}.items()
@@ -511,8 +515,11 @@ def modify(settings, data, request):
             confirmations.add(identity(spec))
         else:
             if spec["provider"] in providers:
+                # Backfill siblings only when the provider confirmation was in effect; an
+                # exclusion suspends it, so copying it would re-admit excluded models.
+                was_effective = spec["provider"] not in excluded
                 providers.discard(spec["provider"])
-                for (pid, _), other in settings.models.items():
+                for (pid, _), other in (settings.models.items() if was_effective else ()):
                     if pid == spec["provider"] and other is not spec and other["access"] == "unknown":
                         confirmations.add(identity(other))
             confirmations.discard(identity(spec))

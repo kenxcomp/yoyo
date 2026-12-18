@@ -366,5 +366,47 @@ class ResearchPreferencesTest(unittest.TestCase):
                         "all": True, "confirmMode": "manual", "subscribed": True})
         self.assertEqual(st["confirmed"], [True, True])
 
+    def test_single_model_revoke_does_not_backfill_suspended_provider_confirmation(self):
+        def caps(flip_access):
+            flip = {"id": "flip", "options": [{"id": "effort", "values": ["high"], "default": "high"}]}
+            if flip_access is not None:
+                flip["access"] = flip_access
+            return {"inheritedProviderInstanceId": "mixed", "providers": [{
+                "providerInstanceId": "mixed", "canRunChildTask": True, "canRunCrossProviderChildTask": True,
+                "models": [flip, {"id": "manual", "access": "unknown",
+                                  "options": [{"id": "effort", "values": ["high"], "default": "high"}]}]}]}
+        s = Settings(self.repo, scope="global", models=catalog(caps(None)))
+        st = s.state()
+        st = s.change({"revision": st["revision"], "action": "confirm", "provider": "mixed",
+                       "all": True, "confirmMode": "manual", "subscribed": True})
+        st = s.change({"revision": st["revision"], "action": "confirm", "provider": "mixed",
+                       "all": True, "confirmMode": "exclude", "subscribed": False})
+        s2 = Settings(self.repo, scope="global", models=catalog(caps("paid")))
+        st = s2.state()
+        st = s2.change({"revision": st["revision"], "action": "confirm", "provider": "mixed",
+                        "model": "manual", "subscribed": False})
+        self.assertEqual(st["confirmed"], [False, False])
+        self.assertEqual(st["savedConfirmed"], [False, False])
+
+    def test_saved_confirmation_stays_revocable_while_catalogue_denies(self):
+        def caps(access):
+            return {"inheritedProviderInstanceId": "solo", "providers": [{
+                "providerInstanceId": "solo", "canRunChildTask": True, "canRunCrossProviderChildTask": True,
+                "models": [{"id": "only", "access": access,
+                            "options": [{"id": "effort", "values": ["high"], "default": "high"}]}]}]}
+        s = Settings(self.repo, scope="global", models=catalog(caps("unknown")))
+        st = s.state()
+        s.change({"revision": st["revision"], "action": "confirm", "provider": "solo",
+                  "all": True, "confirmMode": "manual", "subscribed": True})
+        s2 = Settings(self.repo, scope="global", models=catalog(caps("unsubscribed")))
+        st = s2.state()
+        self.assertEqual(st["confirmed"], [False])
+        self.assertEqual(st["savedConfirmed"], [True])
+        st = s2.change({"revision": st["revision"], "action": "confirm", "provider": "solo",
+                        "all": True, "confirmMode": "manual", "subscribed": False})
+        self.assertEqual(st["savedConfirmed"], [False])
+        s3 = Settings(self.repo, scope="global", models=catalog(caps("unknown")))
+        self.assertEqual(s3.state()["confirmed"], [False])
+
 if __name__ == "__main__":
     unittest.main()
