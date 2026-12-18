@@ -408,5 +408,17 @@ class ResearchPreferencesTest(unittest.TestCase):
         s3 = Settings(self.repo, scope="global", models=catalog(caps("unknown")))
         self.assertEqual(s3.state()["confirmed"], [False])
 
+    def test_assigned_ui_b_fallback_uses_local_rank(self):
+        from profiles import assigned
+        def item(model, rank, local, reason=None):
+            return {"provider": "p", "model": model, "effortKey": "effort", "effort": "high",
+                    "rank": rank, "localRank": local, "reason": reason}
+        shared = item("shared", 1, 1)
+        ranking = [shared, item("globalSecond", 2, 3), item("blocked", 3, None, "unsubscribed"), item("localSecond", 4, 2)]
+        sel = {k: shared[k] for k in ("model", "provider", "effortKey", "effort")}
+        entry = {"best": {"selection": sel, "ranking": ranking}, "value": {"selection": None, "ranking": []}}
+        picks = assigned({"status": "ok", "roles": {"UI_A": entry, "UI_B": entry}}, "best")
+        self.assertEqual(picks["UI_B"]["model"], "localSecond")
+
 if __name__ == "__main__":
     unittest.main()

@@ -118,7 +118,10 @@ export function assignments(result, mode) {
   const entries = Object.entries(result.roles).filter(([id, role]) => !advisory(id) && role[mode]?.selection);
   const picks = Object.fromEntries(entries.map(([id, role]) => [id, role[mode].selection]));
   if (picks.UI_A && picks.UI_B && route(picks.UI_A) === route(picks.UI_B)) {
-    const alt = (result.roles.UI_B?.[mode]?.ranking || []).find(item => !item.reason && route(item) !== route(picks.UI_A));
+    // Best locally usable alternative (localRank), matching the backend's assigned().
+    const alt = (result.roles.UI_B?.[mode]?.ranking || [])
+      .filter(item => !item.reason && item.localRank && route(item) !== route(picks.UI_A))
+      .sort((a, b) => a.localRank - b.localRank)[0];
     if (alt) {
       picks.UI_B = {model: alt.model, provider: alt.provider, effortKey: alt.effortKey, effort: alt.effort};
     } else {
@@ -209,7 +212,7 @@ export function canChangeConfirmation(spec, confirmed) {
 // Pending unknown models and stored confirmations are independent: a provider can need both
 // "confirm" (a new unknown model) and "revoke" (an older confirmation) at the same time.
 export function manualActions(group) {
-  return {confirm: group.hasManual && group.manualPending > 0, revoke: group.hasManual && group.manualSaved > 0};
+  return {confirm: group.hasManual && group.manualPending > 0, revoke: group.manualSaved > 0};
 }
 
 function accessPanel(state, text, submit) {
@@ -234,6 +237,8 @@ function accessPanel(state, text, submit) {
     const entry = groups.get(spec.provider);
     if (spec.accessSource === 't3-provider') {
       entry.hasAuto = true;
+      // A stored manual approval outlives auto-detection; keep it revocable.
+      if (saved) entry.manualSaved++;
     } else {
       entry.hasManual = true;
       if (spec.access === 'unknown' && !current) entry.manualPending++;

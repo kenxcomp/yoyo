@@ -102,11 +102,11 @@ def assigned(result, mode):
              if role in ASSIGNABLE and entry[mode]["selection"]}
     if _same_pair(picks.get("UI_A"), picks.get("UI_B")):
         ranking_b = result["roles"].get("UI_B", {}).get(mode, {}).get("ranking", [])
-        alt = next((
-            {k: item[k] for k in ("model", "provider", "effortKey", "effort")}
-            for item in ranking_b
-            if not item.get("reason") and not _same_pair(item, picks["UI_A"])
-        ), None)
+        # Pick the best locally usable alternative (localRank), matching the primary selection order.
+        eligible = [item for item in ranking_b
+                    if not item.get("reason") and item.get("localRank") and not _same_pair(item, picks["UI_A"])]
+        best = min(eligible, key=lambda item: item["localRank"], default=None)
+        alt = best and {k: best[k] for k in ("model", "provider", "effortKey", "effort")}
         if alt:
             picks["UI_B"] = alt
         else:

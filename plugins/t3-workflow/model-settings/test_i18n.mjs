@@ -234,8 +234,8 @@ test('roleRecommendations returns #1 best and value picks with distinct UI_A/UI_
         value: {selection: c, ranking: [c, b]},
       },
       UI_B: {
-        best: {selection: a, ranking: [a, b]},
-        value: {selection: c, ranking: [c, b]},
+        best: {selection: a, ranking: [{...a, localRank: 1}, {...b, localRank: 2}]},
+        value: {selection: c, ranking: [{...c, localRank: 1}, {...b, localRank: 2}]},
       },
     }
   };
@@ -256,4 +256,13 @@ test('manual provider controls offer confirm and revoke independently', () => {
   assert.deepEqual(manualActions({hasManual:true, manualPending:0, manualSaved:1}), {confirm:false, revoke:true});
   assert.deepEqual(manualActions({hasManual:true, manualPending:2, manualSaved:0}), {confirm:true, revoke:false});
   assert.deepEqual(manualActions({hasManual:false, manualPending:0, manualSaved:0}), {confirm:false, revoke:false});
+  assert.deepEqual(manualActions({hasManual:false, manualPending:0, manualSaved:1}), {confirm:false, revoke:true});
+});
+
+test('UI_B fallback picks the best locally usable alternative', () => {
+  const pick = (model, rank, localRank, reason) => ({provider:'p', model, effortKey:'effort', effort:'high', rank, localRank, reason});
+  const shared = pick('shared', 1, 1);
+  const ui = sel => ({best:{selection:sel, ranking:[shared, pick('globalSecond', 2, 3), pick('blocked', 3, null, 'unsubscribed'), pick('localSecond', 4, 2)]}});
+  const result = {status:'ok', roles:{UI_A:ui(shared), UI_B:ui(shared)}};
+  assert.equal(assignments(result, 'best').UI_B.model, 'localSecond');
 });
