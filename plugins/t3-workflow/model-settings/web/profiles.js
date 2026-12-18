@@ -32,12 +32,13 @@ function summarizePick(entry, mode, selection) {
   let metric = '';
   if (first) {
     const fmtNum = v => Number(Number(v).toFixed(2));
+    const shownQuality = first.selectedQuality ?? first.quality;
     if (first.metricKind === 'leaderboard') {
-      const parts = [`${fmtNum(first.quality)} ${first.unit || 'Elo'}`];
+      const parts = [`${fmtNum(shownQuality)} ${first.unit || 'Elo'}`];
       if (first.cost != null) parts.push(`$${fmtNum(first.cost)}`);
       metric = parts.join(' · ');
-    } else if (first.quality != null) {
-      const parts = [`${fmtNum(first.quality)}%`];
+    } else if (shownQuality != null) {
+      const parts = [`${fmtNum(shownQuality)}%`];
       if (first.cost != null) parts.push(`$${fmtNum(first.cost)}`);
       metric = parts.join(' · ');
     }
@@ -206,6 +207,7 @@ export function canChangeConfirmation(spec, confirmed) {
 }
 
 function accessPanel(state, text, submit) {
+  const excludedSet = new Set(state.excludedProviders || []);
   const groups = new Map();
   state.models.forEach((spec, index) => {
     const current = state.confirmed[index];
@@ -214,41 +216,56 @@ function accessPanel(state, text, submit) {
       groups.set(spec.provider, {
         provider: spec.provider,
         label: spec.providerLabel || spec.provider,
-        auto: spec.accessSource === 't3-provider',
+        hasAuto: false,
+        hasManual: false,
+        manualTotal: 0,
+        manualConfirmed: 0,
         models: [],
         confirmed: 0,
       });
     }
     const entry = groups.get(spec.provider);
-    if (spec.accessSource === 't3-provider') entry.auto = true;
+    if (spec.accessSource === 't3-provider') {
+      entry.hasAuto = true;
+    } else {
+      entry.hasManual = true;
+      entry.manualTotal++;
+      if (current) entry.manualConfirmed++;
+    }
     entry.models.push(spec.label || spec.model);
     if (current) entry.confirmed++;
   });
   const totalProviders = groups.size;
-  let confirmedProviders = 0;
+  let availableProviders = 0;
   for (const g of groups.values()) {
-    if (g.confirmed === g.models.length && g.models.length > 0) confirmedProviders++;
+    if (g.confirmed > 0) availableProviders++;
   }
-  const box = details(text.accessSummary(confirmedProviders, totalProviders), accessOpen, open => { accessOpen = open; });
+  const box = details(text.accessSummary(availableProviders, totalProviders), accessOpen, open => { accessOpen = open; });
   const list = element('div', 'access-list');
   for (const g of groups.values()) {
-    const allConfirmed = g.confirmed === g.models.length && g.models.length > 0;
+    const isExcluded = excludedSet.has(g.provider);
+    const manualAllConfirmed = g.hasManual && g.manualConfirmed === g.manualTotal;
     const info = element('div', 'access-provider-info');
     const title = g.label !== g.provider ? `${g.label} (${g.provider})` : g.provider;
-    const badge = g.auto
-      ? (allConfirmed ? text.providerAuto : text.providerExcluded)
-      : text.providerManual;
+    const tags = [text.providerModels(g.models.length)];
+    if (g.hasAuto) tags.push(isExcluded ? text.providerExcluded : text.providerAuto);
+    if (g.hasManual) tags.push(text.providerManual);
     info.append(
-      element('strong', '', `${title} · ${text.providerModels(g.models.length)} · ${badge}`),
+      element('strong', '', `${title} · ${tags.join(' · ')}`),
       element('span', 'hint', g.models.join(' · '))
     );
-    const btnLabel = g.auto
-      ? (allConfirmed ? text.excludeProvider : text.restoreProvider)
-      : (allConfirmed ? text.revokeAll : text.confirmAll);
-    const btn = button(btnLabel, () =>
-      submit({action:'confirm', provider:g.provider, all:true, subscribed:!allConfirmed}),
-      allConfirmed ? 'outline' : 'primary');
-    const item = row(info, btn);
+    const controls = element('div', 'profile-row');
+    if (g.hasAuto) {
+      controls.append(button(isExcluded ? text.restoreProvider : text.excludeProvider, () =>
+        submit({action:'confirm', provider:g.provider, all:true, confirmMode:'exclude', subscribed:isExcluded}),
+        isExcluded ? 'primary' : 'outline'));
+    }
+    if (g.hasManual) {
+      controls.append(button(manualAllConfirmed ? text.revokeAll : text.confirmAll, () =>
+        submit({action:'confirm', provider:g.provider, all:true, confirmMode:'manual', subscribed:!manualAllConfirmed}),
+        manualAllConfirmed ? 'outline' : 'primary'));
+    }
+    const item = row(info, controls);
     item.classList.add('access-provider-row');
     list.append(item);
   }
@@ -535,14 +552,16 @@ export function renderProfiles({state, scope, roles, current, request, discard, 
   const submit = body => { if (discard()) request(body); };
   const panel = element('section');
   const saved = state.profiles[scope];
-  const mode = view.mode || (saved?.mode || 'custom');
+  const isDemoted = !!state.demotedScopes?.includes(scope);
+  const displaySaved = isDemoted ? null : saved;
+  const mode = view.mode || (displaySaved?.mode || 'custom');
   const result = view.result || state.recommendation;
   const active = state.recommendation;
   const versions = Object.values(state.versions[scope] || {});
-  const badges = saved?.mode ? [text.modes[saved.mode], saved.follow ? text.following : text.frozen,
-    text.problems[saved.problem], ...new Set(versions.map(short))] : [text.modes.custom];
+  const badges = displaySaved?.mode ? [text.modes[displaySaved.mode], displaySaved.follow ? text.following : text.frozen,
+    text.problems[displaySaved.problem], ...new Set(versions.map(short))] : [text.modes.custom];
   panel.append(row(element('h2', '', text.title), hint(text.current + ' · ' + badges.join(' · '))));
-  if (state.demotedScopes?.includes(scope)) panel.append(hint(text.demotedNotice));
+  if (isDemoted) panel.append(hint(text.demotedNotice));
   if (state.blocked[scope]) panel.append(element('p', 'notice', text.warning + ' · ' + state.blocked[scope].join(', ')));
 
   const modes = Object.entries(text.modes).map(([key, label]) => {

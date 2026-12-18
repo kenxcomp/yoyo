@@ -312,6 +312,11 @@ function change(meta, values, focus) {
   if (values) draft[id] = max ? values : values[0];
   else delete draft[id];
   document.getElementById(id).replaceWith(renderRole(meta));
+  if (id === 'UI_A' || id === 'UI_B') {
+    const siblingId = id === 'UI_A' ? 'UI_B' : 'UI_A';
+    const siblingMeta = roles.find(([r]) => r === siblingId);
+    if (siblingMeta) document.getElementById(siblingId)?.replaceWith(renderRole(siblingMeta));
+  }
   updateSummary();
   profilePanel();
   document.getElementById(focus)?.focus({preventScroll:true});

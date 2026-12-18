@@ -96,7 +96,7 @@ hook 的具体作用、`T3_FLOW_AUTO_DELIVER=0`，以及 `.t3-test-policy.json` 
 Best Performance（最佳性能）按每个角色实测的峰值采纳率排序；Best Value（最佳性价比）以含重试在内的单次采纳成本最低为目标。两者都会按问题类型优化所支持的推理强度。首次使用前请[用公开证据刷新](references/model-calibration.md)。先预览版本、资格、订阅和推理强度差异，再应用到所选范围，或复制为 Custom。
 
 - **首次联网授权、直接写入缓存与后续静默查询。** 首次联网查询前（`webConsent: "unasked"`），Agent 会先征询你的授权；授权后，后续手动或自动刷新均可静默联网，校验通过后直接写入本机推荐缓存（不改动你的 `Custom` 或固定配置，是否选用推荐完全由你在面板决定），且随时可撤销或改回离线。
-- **查后主动通知。** 每次联网查询结束后（含静默刷新），Agent 都会主动向你汇报最新内容、相对旧版的变化以及完整公开参考链接与核验日期。
+- **查后主动通知（`notifyOnRefresh`，默认开启）。** 每次联网查询结束后（含静默刷新），Agent 会主动向你汇报最新内容、相对旧版的变化以及完整公开参考链接与核验日期；关闭该开关后仅跳过后台静默检查的主动通知（手动刷新仍汇报结果）。
 - **自定义优先 / 排除参考来源。** 可在面板 UI 或通过 `python3 -B plugins/t3-workflow/model-settings/panel.py research {show|set-consent|set-notify|add-ref|remove-ref|exclude-ref|unexclude-ref|set}` 自由配置你信任的排行榜或个人基准（支持公开 HTTPS 链接或名称，如 `https://arena.ai/leaderboard`、`https://agentduel.com/leaderboard` 等），并排除你不采信的基准。
 - **按厂家自动识别与手动兜底。** 已在 T3 Code 启用的服务商会自动识别为可用，无需逐一勾选；若某厂家仅用按量 API 可在面板一键排除，未上报状态的厂家也可按厂家手动确认兜底。
 

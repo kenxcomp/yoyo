@@ -214,10 +214,10 @@ test('preferredLanguage honors saved manual language toggle and falls back to br
   }
 });
 
-test('roleRecommendations returns #1 best and value picks with distinct UI_A/UI_B pairs', () => {
-  const a = {provider: 'codex', model: 'gpt-6.3-astra', effort: 'high', effortKey: 'reasoningEffort', metricKind: 'leaderboard', unit: 'Elo', quality: 1219, cost: 1.47, reason: ''};
-  const b = {provider: 'claudeAgent', model: 'claude-opus-5-5', effort: 'high', effortKey: 'effort', metricKind: 'leaderboard', unit: 'Elo', quality: 1052, cost: 1.97, reason: ''};
-  const c = {provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium', effortKey: 'reasoningEffort', metricKind: 'leaderboard', unit: 'Elo', quality: 974, cost: 0.62, reason: ''};
+test('roleRecommendations returns #1 best and value picks with distinct UI_A/UI_B pairs and selectedQuality', () => {
+  const a = {provider: 'codex', model: 'gpt-6.3-astra', effort: 'high', effortKey: 'reasoningEffort', metricKind: 'leaderboard', unit: 'Elo', quality: 1219, selectedQuality: 1219, cost: 1.47, reason: ''};
+  const b = {provider: 'claudeAgent', model: 'claude-opus-5-5', effort: 'high', effortKey: 'effort', metricKind: 'leaderboard', unit: 'Elo', quality: 1052, selectedQuality: 1052, cost: 1.97, reason: ''};
+  const c = {provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium', effortKey: 'reasoningEffort', metricKind: 'leaderboard', unit: 'Elo', quality: 1100, selectedQuality: 974, cost: 0.62, reason: ''};
   assert.equal(sameChoice(a, {...a}), true);
   assert.equal(sameChoice(a, {...a, effort: 'medium'}), false);
   assert.equal(sameChoice([a, b, c], [c, a, b]), true);

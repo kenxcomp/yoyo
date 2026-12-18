@@ -343,3 +343,6 @@ class Recommendations(unittest.TestCase):
         ver = cache.activate(lb, models, "none", rep["version"])
         self.assertEqual(ver, rep["version"])
         self.assertEqual(preview(models, ver, "routine")["roles"]["HOST"]["best"]["selection"]["model"], "a")
+        # Leaderboard snapshots (with case.kind) must not be chosen as legacy 14-role rollback targets.
+        self.assertFalse(cache.is_compatible_without(rec, "DISPATCHER"))
+        self.assertIsNone(cache.plan_compatible_restore("DISPATCHER", models=models)["targetVersion"])

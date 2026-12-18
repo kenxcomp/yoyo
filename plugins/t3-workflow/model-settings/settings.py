@@ -65,12 +65,15 @@ def catalog(caps):
             states = raw_provider_access, raw_model_access
             explicit = next((v for v in ("unauthorized", "unsubscribed", "temporary") if v in states),
                             raw_model_access if raw_model_access is not None else raw_provider_access)
-            if explicit in ("subscribed", "unsubscribed", "unauthorized", "temporary", "unknown"):
-                access, access_source = explicit, "explicit"
-            else:
-                # Enabled runnable T3 Code provider with no explicit denial -> auto-detected;
+            if raw_provider_access is None and raw_model_access is None:
+                # Enabled runnable T3 Code provider with access omitted -> auto-detected;
                 # users can still exclude pay-as-you-go providers locally as fallback.
                 access, access_source = "subscribed", "t3-provider"
+            elif explicit in ("subscribed", "unsubscribed", "unauthorized", "temporary", "unknown"):
+                access, access_source = explicit, "explicit"
+            else:
+                # Any unrecognized non-null access label fails closed to unknown.
+                access, access_source = "unknown", "explicit"
             restricted = [item["roles"] for item in (provider, model) if "roles" in item]
             models[pid, mid] = dict(provider=pid, providerLabel=provider.get("displayName") or pid,
                                     model=mid, label=model.get("label") or mid,

@@ -67,17 +67,18 @@ python3 "$TOOL" preview --capabilities "$CAPS_JSON" --problem routine
    validation and cannot be activated. Keep old evidence intact when research is
    incomplete. A refresh replaces a whole snapshot. Do not silently drop cases or
    advance the date on unverified old claims.
-5. Validate and preview every covered problem. **Post-refresh notification**: whenever
-   online research runs (including silent refreshes after `webConsent == "granted"`),
-   proactively notify the user with (a) a concise summary of the latest content and
-   deltas from the active version (new models, pricing/effort changes, ranking updates, or
-   "no material change"), (b) all cited public references (title/label, HTTPS URL,
+5. Validate and preview every covered problem. **Post-refresh notification (`notifyOnRefresh`)**:
+   when `research.notifyOnRefresh` is `true` (default) — or on an explicit manual refresh
+   request — proactively notify the user with (a) a concise summary of the latest content
+   and deltas from the active version (new models, pricing/effort changes, ranking updates,
+   or "no material change"), (b) all cited public references (title/label, HTTPS URL,
    publication or checked date), explicitly reporting findings from each configured
    `research.references[]` entry (and flagging any configured reference that was
    unreachable or lacked coverage), and (c) confirmation that `excludedReferences[]` were
-   not used as primary evidence. Include missing roles, applicability limits, effort
-   differences, and what following profiles could change on their next batch. Keep the
-   candidate file private until approval or discard it.
+   not used as primary evidence. When `notifyOnRefresh` is `false`, silent on-open checks
+   update the cache without emitting a proactive notification. Include missing roles,
+   applicability limits, effort differences, and what following profiles could change on
+   their next batch. Keep the candidate file private until approval or discard it.
 
 ~~~bash
 python3 "$TOOL" validate "$EVIDENCE"

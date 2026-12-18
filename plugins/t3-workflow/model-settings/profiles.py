@@ -388,28 +388,19 @@ def personal(settings, data, models, *, refresh=True, strict=False):
         return None
 
 
-def demote_stale_profiles(settings, new_version):
-    """When newer evidence activates, convert stale Best Performance / Best Value profiles to Custom without changing saved models."""
-    if not new_version or not settings.path.exists():
+def _stale_profile_scopes(profiles_map, current):
+    """Return scopes whose saved non-following profile predates the active evidence version."""
+    if not current or current.get("status") != "ok" or not current.get("version"):
         return []
-    demoted = []
-    with settings.locked():
-        data = settings.load()
-        profs = data.get("profiles")
-        if not isinstance(profs, dict) or not profs:
-            return []
-        for key in list(profs):
-            prof = profs.get(key)
-            if not isinstance(prof, dict) or prof.get("mode") not in ("best", "value"):
-                continue
-            history = prof.get("history") or {}
-            if not history or any(ver != new_version for ver in history.values()):
-                profs.pop(key, None)
-                demoted.append(key)
-        if demoted:
-            data["demotedProfileKeys"] = sorted(set(data.get("demotedProfileKeys", [])) | set(demoted))
-            settings.write(data)
-    return demoted
+    active_ver = current["version"]
+    stale = []
+    for scope, prof in profiles_map.items():
+        if not prof or prof.get("mode") not in ("best", "value") or prof.get("follow"):
+            continue
+        history = prof.get("history") or {}
+        if not history or any(ver != active_ver for ver in history.values()):
+            stale.append(scope)
+    return stale
 
 
 def panel_state(settings, data, layers, *, include_personal=True, refresh_personal=True):
@@ -417,9 +408,7 @@ def panel_state(settings, data, layers, *, include_personal=True, refresh_person
     result = resolve(settings, data, layers, display=True)
     models = checked_catalog(settings.models, data)
     current = ranking(models)
-    demoted_keys = set(data.get("demotedProfileKeys", []))
-    scope_keys = {"global": "global", **settings.keys}
-    demoted_scopes = [sc for sc, key in scope_keys.items() if key and key in demoted_keys and not result["profiles"].get(sc)]
+    demoted_scopes = _stale_profile_scopes(result["profiles"], current)
     confirmed_ids = set(data.get("confirmed", []))
     confirmed_providers = set(data.get("confirmedProviders", []))
     excluded_providers = set(data.get("excludedProviders", []))
@@ -465,25 +454,47 @@ def modify(settings, data, request):
             targets = [spec for (pid, _), spec in settings.models.items() if pid == provider]
             if not targets:
                 raise SettingsError("未找到该服务商的模型。", "No models found for this provider.")
+            mode = request.get("confirmMode", "auto")
             has_auto = any(spec.get("accessSource") == "t3-provider" and spec.get("access") == "subscribed"
                            for spec in targets)
-            if request["subscribed"]:
-                excluded.discard(provider)
-                changed = 0
-                for spec in targets:
-                    if spec["access"] == "unknown":
-                        confirmations.add(identity(spec))
-                        changed += 1
-                if not changed and not has_auto and provider not in providers:
-                    raise SettingsError("只能确认未知的订阅状态。", "Only unknown access can be confirmed.")
-                if changed:
-                    providers.add(provider)
-            else:
-                providers.discard(provider)
-                if has_auto:
+            has_unknown = any(spec["access"] == "unknown" for spec in targets)
+            if mode == "exclude":
+                if not has_auto:
+                    raise SettingsError("该服务商未启用自动识别。", "Provider is not auto-detected.")
+                if request["subscribed"]:
+                    excluded.discard(provider)
+                else:
                     excluded.add(provider)
-                for spec in targets:
-                    confirmations.discard(identity(spec))
+            elif mode == "manual":
+                if request["subscribed"]:
+                    if not has_unknown and provider not in providers:
+                        raise SettingsError("只能确认未知的订阅状态。", "Only unknown access can be confirmed.")
+                    for spec in targets:
+                        if spec["access"] == "unknown":
+                            confirmations.add(identity(spec))
+                    providers.add(provider)
+                else:
+                    providers.discard(provider)
+                    for spec in targets:
+                        confirmations.discard(identity(spec))
+            else:
+                if request["subscribed"]:
+                    excluded.discard(provider)
+                    changed = 0
+                    for spec in targets:
+                        if spec["access"] == "unknown":
+                            confirmations.add(identity(spec))
+                            changed += 1
+                    if not changed and not has_auto and provider not in providers:
+                        raise SettingsError("只能确认未知的订阅状态。", "Only unknown access can be confirmed.")
+                    if changed:
+                        providers.add(provider)
+                else:
+                    providers.discard(provider)
+                    if has_auto:
+                        excluded.add(provider)
+                    for spec in targets:
+                        confirmations.discard(identity(spec))
             data["confirmed"] = sorted(confirmations)
             if providers:
                 data["confirmedProviders"] = sorted(providers)
@@ -652,12 +663,6 @@ def modify(settings, data, request):
         data.setdefault("profiles", {})[key] = profile
     else:
         data.get("profiles", {}).pop(key, None)
-    if key in data.get("demotedProfileKeys", []):
-        remaining = [k for k in data["demotedProfileKeys"] if k != key]
-        if remaining:
-            data["demotedProfileKeys"] = remaining
-        else:
-            data.pop("demotedProfileKeys", None)
     if scope == "global":
         data["global"] = roles
     elif roles:

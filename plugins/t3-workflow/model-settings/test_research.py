@@ -217,9 +217,8 @@ class ResearchPreferencesTest(unittest.TestCase):
         s2 = Settings(self.repo, scope="global", models=catalog(multi_caps))
         self.assertEqual(s2.state()["confirmed"], [True, True, True, True])
 
-    def test_activating_newer_evidence_demotes_saved_profile_to_custom(self):
+    def test_activating_newer_evidence_marks_stale_profile_demoted_without_dropping_guards(self):
         from recommendations import cache
-        import profiles
 
         day = "2026-12-18"
         ev1 = {
@@ -262,20 +261,70 @@ class ResearchPreferencesTest(unittest.TestCase):
             "comparison": rec["comparison"],
         })
         self.assertEqual(st1["profiles"]["global"]["mode"], "best")
-        self.assertEqual(st1["layers"]["global"]["HOST"]["model"], "gpt-6.3-astra")
+        self.assertEqual(st1["demotedScopes"], [])
 
         ev2 = json.loads(json.dumps(ev1))
         ev2["cases"][0]["criteria"] = "AgentDuel Elo v2"
         ev2["cases"][0]["candidates"][0]["ratings"][0]["score"] = 1230
-        v2 = cache.activate(ev2, self.settings.models, v1)
-        demoted = profiles.demote_stale_profiles(self.settings, v2)
-        self.assertEqual(demoted, ["global"])
+        cache.activate(ev2, self.settings.models, v1)
 
         st2 = self.settings.state()
-        self.assertEqual(st2["profiles"]["global"], {})
-        # Saved model choice remains intact as Custom.
+        self.assertIn("global", st2["demotedScopes"])
         self.assertEqual(st2["layers"]["global"]["HOST"]["model"], "gpt-6.3-astra")
-        self.assertEqual(st2["layers"]["global"]["HOST"]["effort"], "high")
+        # Excluding provider still blocks dispatch on the stale profile (guards preserved).
+        st3 = self.settings.change({
+            "revision": st2["revision"],
+            "action": "confirm",
+            "provider": "codex",
+            "all": True,
+            "confirmMode": "exclude",
+            "subscribed": False,
+        })
+        self.assertIn("HOST", st3["blocked"]["global"])
+        with self.assertRaises(SettingsError):
+            self.settings.overrides(wanted={"HOST"})
+
+    def test_unrecognized_access_fails_closed_and_mixed_provider_controls_stay_isolated(self):
+        mixed_caps = {
+            "inheritedProviderInstanceId": "mixed",
+            "providers": [{
+                "providerInstanceId": "mixed",
+                "displayName": "Mixed Provider",
+                "canRunChildTask": True,
+                "canRunCrossProviderChildTask": True,
+                "models": [
+                    {"id": "auto-model", "options": [{"id": "effort", "values": ["high"], "default": "high"}]},
+                    {"id": "paid-model", "access": "paid", "options": [{"id": "effort", "values": ["high"], "default": "high"}]},
+                ],
+            }],
+        }
+        models = catalog(mixed_caps)
+        self.assertEqual(models[("mixed", "auto-model")]["access"], "subscribed")
+        self.assertEqual(models[("mixed", "auto-model")]["accessSource"], "t3-provider")
+        # Unrecognized access ("paid") MUST fail closed to unknown, never subscribed.
+        self.assertEqual(models[("mixed", "paid-model")]["access"], "unknown")
+        self.assertEqual(models[("mixed", "paid-model")]["accessSource"], "explicit")
+
+        s = Settings(self.repo, scope="global", models=models)
+        st0 = s.state()
+        self.assertEqual(st0["confirmed"], [True, False])
+
+        # Exclude auto-detected models without touching explicit unknown model
+        st1 = s.change({"revision": st0["revision"], "action": "confirm", "provider": "mixed",
+                        "all": True, "confirmMode": "exclude", "subscribed": False})
+        self.assertEqual(st1["excludedProviders"], ["mixed"])
+        self.assertEqual(st1["confirmed"], [False, False])
+
+        # Re-enabling exclude mode restores auto-model only, never auto-confirms paid-model
+        st2 = s.change({"revision": st1["revision"], "action": "confirm", "provider": "mixed",
+                        "all": True, "confirmMode": "exclude", "subscribed": True})
+        self.assertEqual(st2["excludedProviders"], [])
+        self.assertEqual(st2["confirmed"], [True, False])
+
+        # Manual mode explicitly confirms paid-model
+        st3 = s.change({"revision": st2["revision"], "action": "confirm", "provider": "mixed",
+                        "all": True, "confirmMode": "manual", "subscribed": True})
+        self.assertEqual(st3["confirmed"], [True, True])
 
 
 if __name__ == "__main__":

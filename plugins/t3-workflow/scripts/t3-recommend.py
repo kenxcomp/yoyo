@@ -11,8 +11,8 @@ sys.path[:0] = [str(ROOT), str(ROOT / "model-settings")]
 
 from recommendations import cache, panel
 from recommendations.evidence import PROBLEMS, decode, validate
-from profiles import checked_catalog, demote_stale_profiles
-from settings import Settings, catalog, read as read_settings
+from profiles import checked_catalog
+from settings import catalog, read as read_settings
 
 
 def read(path):
@@ -49,9 +49,7 @@ def main():
         return dict(active=cache.rollback(args.version, args.expected))
     models = catalog(read(args.capabilities))
     if args.action == "activate":
-        version = cache.activate(read(args.file), models, args.expected, args.reviewed)
-        demoted = demote_stale_profiles(Settings(Path.cwd(), scope="global"), version)
-        return dict(active=version, demotedProfiles=len(demoted))
+        return dict(active=cache.activate(read(args.file), models, args.expected, args.reviewed))
     data = read_settings(Path.home() / ".config/t3-workflow/model-settings.json", {})
     models = checked_catalog(models, data)
     if args.evidence:

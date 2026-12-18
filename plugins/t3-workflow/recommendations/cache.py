@@ -178,7 +178,11 @@ def _is_expired(record):
 
 
 def is_compatible_without(record, removed_role):
-    return removed_role not in _record_roles(record)
+    """True only if record has neither removed_role nor newer schema fields (like case.kind) rejected by legacy parsers."""
+    if removed_role in _record_roles(record):
+        return False
+    cases = record.get("evidence", {}).get("cases") or []
+    return all(isinstance(case, dict) and "kind" not in case for case in cases)
 
 
 def read_compat_rollback():
