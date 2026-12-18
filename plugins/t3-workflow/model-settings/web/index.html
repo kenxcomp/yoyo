@@ -24,13 +24,19 @@
       <span id="catalog" class="catalog"></span>
       <button class="icon-btn" id="reload" data-icon-label="reload"></button>
     </div>
-    <div class="commit" id="commit" hidden>
-      <div class="commit-text" aria-live="polite">
-        <strong id="summary"></strong>
-        <span id="notice"></span>
+    <div class="bar-right">
+      <div class="commit" id="commit" hidden>
+        <div class="commit-text" aria-live="polite">
+          <strong id="summary"></strong>
+          <span id="notice"></span>
+        </div>
+        <button id="reset" class="ghost" data-text="discard"></button>
+        <button id="save" class="primary" data-text="save"></button>
       </div>
-      <button id="reset" class="ghost" data-text="discard"></button>
-      <button id="save" class="primary" data-text="save"></button>
+      <div class="lang-switch" id="langSwitch" role="group" aria-label="Language">
+        <button type="button" data-lang="zh-CN">中文</button>
+        <button type="button" data-lang="en">EN</button>
+      </div>
     </div>
   </header>
   <div id="loading" class="loading" role="status"><span class="pulse" aria-hidden="true"></span><span id="loadMessage" data-text="loading"></span></div>

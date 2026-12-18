@@ -19,13 +19,42 @@
   border-top: 1px solid var(--line); padding-block: 10px; font-size: 14px; margin-top: 10px;
 }
 #profiles .ranking { padding: 8px 10px; background: var(--surface-2); border-radius: 10px; margin-top: 6px }
+#profiles .ranking-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap }
+#profiles .ranking-head button { padding: 5px 12px; font-size: 13px }
+#profiles .coord-bar {
+  display: grid; gap: 6px; padding: 10px 12px; border-radius: 12px;
+  background: var(--surface-2); border: 1px solid var(--line); font-size: 13px;
+}
+#profiles .coord-pill {
+  padding: 4px 10px; border-radius: 999px; background: var(--surface);
+  border: 1px solid var(--line-strong); font-family: var(--mono); font-size: 12px;
+}
 #profiles .selected { color: var(--accent-ink); background: var(--accent-soft) }
 #profiles .ineligible { color: var(--muted); filter: grayscale(1) }
 #profiles .evidence { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-block: 4px; font-size: 13px }
 #profiles a { color: inherit; text-underline-offset: 2px }
 #profiles .notice { color: var(--amber); background: var(--amber-soft); border-radius: 8px; padding: 8px 12px }
-#profiles .access-list { max-height: 260px; overflow: auto }
-#profiles .access-list > div { justify-content: space-between; border-bottom: 1px solid var(--line); padding-block: 8px }
+#profiles .access-list { display: grid; gap: 10px }
+#profiles .access-provider-row {
+  justify-content: space-between; align-items: center; gap: 12px;
+  padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2);
+}
+#profiles .access-provider-info { display: grid; gap: 3px; min-width: 0; flex: 1 1 260px }
 #profiles .ineligible button:disabled {
   text-align: start; color: var(--muted); border: 0; background: transparent; opacity: 1; padding: 0;
 }
+#profiles input[type=text] {
+  border-radius: 10px; padding: 8px 10px; background: var(--surface-2); border: 1px solid var(--line-strong);
+  color: inherit; font: inherit; font-size: 14px; min-width: 180px; flex: 1 1 180px;
+}
+#profiles .research-list { display: grid; gap: 6px }
+#profiles .research-item {
+  justify-content: space-between; padding: 8px 10px; background: var(--surface-2); border-radius: 10px;
+}
+#profiles .research-info { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-width: 0 }
+#profiles .research-chips { display: flex; flex-wrap: wrap; gap: 8px }
+#profiles .research-chip {
+  display: inline-flex; align-items: center; gap: 8px; padding: 4px 10px;
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: 999px; font-size: 13px;
+}
+#profiles .research-chip button { padding: 2px 8px; font-size: 12px }

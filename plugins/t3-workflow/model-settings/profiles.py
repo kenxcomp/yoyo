@@ -33,12 +33,24 @@ def checked_catalog(models, data, roles=ASSIGNABLE):
         allowed.update({role: providers if isinstance(providers, list) else [] for role in owned})
     result = {}
     confirmed = set(data.get("confirmed", []))
+    confirmed_providers = set(data.get("confirmedProviders", []))
+    excluded_providers = set(data.get("excludedProviders", []))
     for key, spec in models.items():
         denied = [role for role, providers in allowed.items() if key[0] not in providers]
-        verified = spec.get("access") == "unknown" and identity(spec) in confirmed
-        result[key] = dict(spec, unauthorizedRoles=denied, confirmed=verified)
-        if verified:
-            result[key]["access"] = "subscribed"
+        auto_detected = spec.get("accessSource") == "t3-provider" and spec.get("access") == "subscribed"
+        if auto_detected:
+            excluded = key[0] in excluded_providers
+            result[key] = dict(spec, unauthorizedRoles=denied, confirmed=not excluded, excluded=excluded)
+            if excluded:
+                result[key]["access"] = "unsubscribed"
+        else:
+            # A saved provider exclusion suspends provider-level confirmation until the user restores it;
+            # per-model confirmations stay bound to the exact model identity.
+            provider_ok = key[0] in confirmed_providers and key[0] not in excluded_providers
+            verified = spec.get("access") == "unknown" and (identity(spec) in confirmed or provider_ok)
+            result[key] = dict(spec, unauthorizedRoles=denied, confirmed=verified, excluded=False)
+            if verified:
+                result[key]["access"] = "subscribed"
     return result
 
 
@@ -86,8 +98,20 @@ def set_preferences(keys, request):
 def assigned(result, mode):
     if mode not in ("best", "value") or result["status"] != "ok":
         return {}
-    return {role: entry[mode]["selection"] for role, entry in result["roles"].items()
-            if role in ASSIGNABLE and entry[mode]["selection"]}
+    picks = {role: entry[mode]["selection"] for role, entry in result["roles"].items()
+             if role in ASSIGNABLE and entry[mode]["selection"]}
+    if _same_pair(picks.get("UI_A"), picks.get("UI_B")):
+        ranking_b = result["roles"].get("UI_B", {}).get(mode, {}).get("ranking", [])
+        # Pick the best locally usable alternative (localRank), matching the primary selection order.
+        eligible = [item for item in ranking_b
+                    if not item.get("reason") and item.get("localRank") and not _same_pair(item, picks["UI_A"])]
+        best = min(eligible, key=lambda item: item["localRank"], default=None)
+        alt = best and {k: best[k] for k in ("model", "provider", "effortKey", "effort")}
+        if alt:
+            picks["UI_B"] = alt
+        else:
+            picks.pop("UI_B", None)
+    return picks
 
 
 def routes(value, models):
@@ -367,12 +391,40 @@ def personal(settings, data, models, *, refresh=True, strict=False):
         return None
 
 
+def _stale_profile_scopes(profiles_map, current):
+    """Return scopes whose saved non-following profile predates the active evidence version."""
+    if not current or current.get("status") != "ok" or not current.get("version"):
+        return []
+    active_ver = current["version"]
+    stale = []
+    for scope, prof in profiles_map.items():
+        if not prof or prof.get("mode") not in ("best", "value") or prof.get("follow"):
+            continue
+        history = prof.get("history") or {}
+        if not history or any(ver != active_ver for ver in history.values()):
+            stale.append(scope)
+    return stale
+
+
 def panel_state(settings, data, layers, *, include_personal=True, refresh_personal=True):
+    import research
     result = resolve(settings, data, layers, display=True)
     models = checked_catalog(settings.models, data)
     current = ranking(models)
+    demoted_scopes = _stale_profile_scopes(result["profiles"], current)
+    saved_ids = set(data.get("confirmed", []))
+    confirmed_providers = set(data.get("confirmedProviders", []))
+    excluded_providers = set(data.get("excludedProviders", []))
     result.update(recommendation=current, refresh=refresh_status(current, data),
-                  confirmed=[identity(spec) in data.get("confirmed", []) for spec in settings.models.values()],
+                  research=research.read_research(data),
+                  demotedScopes=demoted_scopes,
+                  # Same verdict dispatch uses, so the panel never shows a confirmation dispatch ignores.
+                  confirmed=[models[key]["confirmed"] for key in settings.models],
+                  # Stored manual confirmations, effective or not, so the panel can always offer revocation.
+                  savedConfirmed=[identity(spec) in saved_ids or spec["provider"] in confirmed_providers
+                                  for spec in settings.models.values()],
+                  confirmedProviders=sorted(confirmed_providers),
+                  excludedProviders=sorted(excluded_providers),
                   rollback=[s for s, key in {"global": "global", **settings.keys}.items()
                             if key and key in data.get("previous", {})],
                   policy=preferences(settings.keys),
@@ -387,19 +439,95 @@ def modify(settings, data, request):
             raise ValueError("Invalid automatic check preference")
         data["autoCheck"] = request["enabled"]
         return
+    if action == "research":
+        import research
+        patch = {k: v for k, v in request.items() if k not in ("action", "revision")}
+        research.apply_research(data, patch)
+        return
     if action == "confirm":
+        if not isinstance(request.get("subscribed"), bool):
+            raise SettingsError("只能确认未知的订阅状态。", "Only unknown access can be confirmed.")
+        confirmations = set(data.get("confirmed", []))
+        providers = set(data.get("confirmedProviders", []))
+        excluded = set(data.get("excludedProviders", []))
+        if request.get("all") is True or not request.get("model"):
+            provider = request.get("provider")
+            targets = [spec for (pid, _), spec in settings.models.items() if pid == provider]
+            if not targets:
+                raise SettingsError("未找到该服务商的模型。", "No models found for this provider.")
+            mode = request.get("confirmMode", "auto")
+            has_auto = any(spec.get("accessSource") == "t3-provider" and spec.get("access") == "subscribed"
+                           for spec in targets)
+            has_unknown = any(spec["access"] == "unknown" for spec in targets)
+            if mode == "exclude":
+                if not has_auto:
+                    raise SettingsError("该服务商未启用自动识别。", "Provider is not auto-detected.")
+                if request["subscribed"]:
+                    excluded.discard(provider)
+                else:
+                    excluded.add(provider)
+            elif mode == "manual":
+                if request["subscribed"]:
+                    if not has_unknown and provider not in providers:
+                        raise SettingsError("只能确认未知的订阅状态。", "Only unknown access can be confirmed.")
+                    for spec in targets:
+                        if spec["access"] == "unknown":
+                            confirmations.add(identity(spec))
+                    providers.add(provider)
+                else:
+                    providers.discard(provider)
+                    for spec in targets:
+                        confirmations.discard(identity(spec))
+            else:
+                if request["subscribed"]:
+                    excluded.discard(provider)
+                    changed = 0
+                    for spec in targets:
+                        if spec["access"] == "unknown":
+                            confirmations.add(identity(spec))
+                            changed += 1
+                    if not changed and not has_auto and provider not in providers:
+                        raise SettingsError("只能确认未知的订阅状态。", "Only unknown access can be confirmed.")
+                    if changed:
+                        providers.add(provider)
+                else:
+                    providers.discard(provider)
+                    if has_auto:
+                        excluded.add(provider)
+                    for spec in targets:
+                        confirmations.discard(identity(spec))
+            data["confirmed"] = sorted(confirmations)
+            if providers:
+                data["confirmedProviders"] = sorted(providers)
+            else:
+                data.pop("confirmedProviders", None)
+            if excluded:
+                data["excludedProviders"] = sorted(excluded)
+            else:
+                data.pop("excludedProviders", None)
+            return
         spec = settings.models[request["provider"], request["model"]]
         # A fresh catalogue may know the status now. Still allow revocation
         # so that an old manual confirmation cannot resurface later.
-        if (not isinstance(request["subscribed"], bool)
-                or (request["subscribed"] and spec["access"] != "unknown")):
+        if request["subscribed"] and spec["access"] != "unknown":
             raise SettingsError("只能确认未知的订阅状态。", "Only unknown access can be confirmed.")
-        confirmations = set(data.get("confirmed", []))
         if request["subscribed"]:
             confirmations.add(identity(spec))
         else:
+            if spec["provider"] in providers:
+                # Backfill siblings only when the provider confirmation was in effect; an
+                # exclusion suspends it, so copying it would re-admit excluded models.
+                was_effective = spec["provider"] not in excluded
+                providers.discard(spec["provider"])
+                for (pid, _), other in (settings.models.items() if was_effective else ()):
+                    if pid == spec["provider"] and other is not spec and other["access"] == "unknown":
+                        confirmations.add(identity(other))
             confirmations.discard(identity(spec))
         data["confirmed"] = sorted(confirmations)
+        if providers:
+            data["confirmedProviders"] = sorted(providers)
+        else:
+            data.pop("confirmedProviders", None)
         return
 
     scope = request["scope"]

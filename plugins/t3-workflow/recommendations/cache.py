@@ -134,12 +134,19 @@ def publish(root, name, value, *, replace=False):
 
 
 def _case_selectable(case):
-    """Static resolvability floor: at least one eligible candidate (or valid distinct-family group) meets minAccepted (C11)."""
-    min_acc = case.get("minAccepted", 1)
-    eligible = [
-        c for c in (case.get("candidates") or [])
-        if any((t.get("accepted") or 0) >= min_acc for t in (c.get("trials") or []))
-    ]
+    """Static resolvability floor: at least one eligible candidate (or valid distinct-family group) meets threshold (C11)."""
+    if case.get("kind") == "leaderboard":
+        min_score = case.get("minScore", 0)
+        eligible = [
+            c for c in (case.get("candidates") or [])
+            if any((r.get("score") or 0) >= min_score for r in (c.get("ratings") or []))
+        ]
+    else:
+        min_acc = case.get("minAccepted", 1)
+        eligible = [
+            c for c in (case.get("candidates") or [])
+            if any((t.get("accepted") or 0) >= min_acc for t in (c.get("trials") or []))
+        ]
     role = case.get("role")
     if role not in GROUPS:
         return bool(eligible)
@@ -171,7 +178,11 @@ def _is_expired(record):
 
 
 def is_compatible_without(record, removed_role):
-    return removed_role not in _record_roles(record)
+    """True only if record has neither removed_role nor newer schema fields (like case.kind) rejected by legacy parsers."""
+    if removed_role in _record_roles(record):
+        return False
+    cases = record.get("evidence", {}).get("cases") or []
+    return all(isinstance(case, dict) and "kind" not in case for case in cases)
 
 
 def read_compat_rollback():

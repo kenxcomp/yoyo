@@ -168,6 +168,27 @@ def parse_args():
     commands.add_parser("open-external", help="Open an existing T3 panel from its private launch JSON on stdin")
     refresh = commands.add_parser("refresh-status", help="Check whether to request fresh evidence")
     refresh.add_argument("--capabilities", required=True)
+    res_cmd = commands.add_parser("research", help="Inspect or update web research consent, notifications and references")
+    res_actions = res_cmd.add_subparsers(dest="research_action", required=True)
+    res_actions.add_parser("show", help="Show saved web research preferences")
+    res_consent = res_actions.add_parser("set-consent", help="Set web research consent (unasked, granted, denied)")
+    res_consent.add_argument("status", choices=("unasked", "granted", "denied"))
+    res_notify = res_actions.add_parser("set-notify", help="Toggle post-refresh notification preference")
+    res_notify.add_argument("enabled", choices=("on", "off"))
+    res_add = res_actions.add_parser("add-ref", help="Add or update a preferred benchmark reference")
+    res_add.add_argument("--label", default="")
+    res_add.add_argument("--url", default="")
+    res_add.add_argument("--note", default="")
+    res_rm = res_actions.add_parser("remove-ref", help="Remove a preferred benchmark reference by label or URL")
+    res_rm.add_argument("match")
+    res_ex = res_actions.add_parser("exclude-ref", help="Exclude or deprioritize a benchmark reference")
+    res_ex.add_argument("name")
+    res_unex = res_actions.add_parser("unexclude-ref", help="Remove a benchmark from excluded references")
+    res_unex.add_argument("name")
+    res_set = res_actions.add_parser("set", help="Replace or patch research preferences from JSON")
+    res_src = res_set.add_mutually_exclusive_group(required=True)
+    res_src.add_argument("--json", dest="payload")
+    res_src.add_argument("--stdin", action="store_true")
     dg = commands.add_parser("downgrade-role", help="Idempotently strip a newer role for safe legacy rollback")
     dg.add_argument("role", choices=("DISPATCHER",))
     dg.add_argument("--repo", default=os.getcwd())
@@ -214,10 +235,41 @@ def main():
         return
     if args.command == "refresh-status":
         import profiles
+        import research
         from settings import Settings
         data = Settings(Path.cwd(), scope="global").load()
         result = profiles.ranking(catalog(load_caps(args.capabilities)))
-        print(json.dumps(profiles.refresh_status(result, data)))
+        payload = {**profiles.refresh_status(result, data), "research": research.refresh_meta(data)}
+        print(json.dumps(payload, ensure_ascii=False))
+        return
+    if args.command == "research":
+        import research
+        from settings import Settings
+        store = Settings(Path.cwd(), scope="global")
+        act = args.research_action
+        if act == "show":
+            print(json.dumps(research.refresh_meta(store.load()), ensure_ascii=False))
+            return
+        if act == "set-consent":
+            patch = {"webConsent": args.status}
+        elif act == "set-notify":
+            patch = {"notifyOnRefresh": args.enabled == "on"}
+        elif act == "add-ref":
+            patch = {"addRef": {"label": args.label, "url": args.url, "note": args.note}}
+        elif act == "remove-ref":
+            patch = {"removeRef": args.match}
+        elif act == "exclude-ref":
+            patch = {"addExcluded": args.name}
+        elif act == "unexclude-ref":
+            patch = {"removeExcluded": args.name}
+        else:
+            raw_json = sys.stdin.read() if args.stdin else args.payload
+            patch = json.loads(raw_json)
+        with store.locked():
+            data = store.load()
+            research.apply_research(data, patch)
+            store.write(data)
+        print(json.dumps(research.refresh_meta(data), ensure_ascii=False))
         return
     if args.command == "open-external":
         payload = json.load(sys.stdin)

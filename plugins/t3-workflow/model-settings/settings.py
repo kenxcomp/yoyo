@@ -45,6 +45,9 @@ DEFAULTS = dict(WORKFLOW, DESIGNERS=[NEON, OPUS, SOL], JUDGE=SOL,
                 CR_COUNCIL=[NEON, OPUS, SOL])
 
 
+ACCESS_STATES = ("subscribed", "unsubscribed", "unauthorized", "temporary", "unknown")
+
+
 def catalog(caps):
     models = {}
     for provider in caps["providers"]:
@@ -60,13 +63,26 @@ def catalog(caps):
             option = next((o for o in model.get("options") or [] if o["id"] in EFFORTS), {})
             values = [v for v in option.get("values", []) if isinstance(v, str)]
             default = option.get("default")
-            states = provider.get("access"), model.get("access")
-            access = next((v for v in ("unauthorized", "unsubscribed", "temporary") if v in states),
-                          model.get("access", provider.get("access")))
+            raw_provider_access = provider.get("access")
+            raw_model_access = model.get("access")
+            states = [v for v in (raw_provider_access, raw_model_access) if v is not None]
+            denial = next((v for v in ("unauthorized", "unsubscribed", "temporary") if v in states), None)
+            if not states:
+                # Enabled runnable T3 Code provider with access omitted -> auto-detected;
+                # users can still exclude pay-as-you-go providers locally as fallback.
+                access, access_source = "subscribed", "t3-provider"
+            elif denial:
+                access, access_source = denial, "explicit"
+            elif any(v not in ACCESS_STATES for v in states):
+                # An unrecognized label at either level fails closed, even beside "subscribed".
+                access, access_source = "unknown", "explicit"
+            else:
+                access = raw_model_access if raw_model_access is not None else raw_provider_access
+                access_source = "explicit"
             restricted = [item["roles"] for item in (provider, model) if "roles" in item]
-            models[pid, mid] = dict(provider=pid, model=mid, label=model.get("label") or mid,
-                                    access=access if access in ("subscribed", "unsubscribed", "unauthorized",
-                                                                 "temporary") else "unknown",
+            models[pid, mid] = dict(provider=pid, providerLabel=provider.get("displayName") or pid,
+                                    model=mid, label=model.get("label") or mid,
+                                    access=access, accessSource=access_source,
                                     version=model.get("version") or mid,
                                     verifiedDefault=default if default in values else "",
                                     efforts=values, effortKey=option.get("id", ""),
@@ -319,7 +335,7 @@ class Settings:
             if digest([data, legacy(self.repo)]) != request.get("revision"):
                 raise Conflict("设置已在别处更改，请刷新后重试。",
                                "Settings changed elsewhere. Reload and try again.")
-            if action in ("save", "profile", "personal", "rollback", "autoCheck", "confirm"):
+            if action in ("save", "profile", "personal", "rollback", "autoCheck", "confirm", "research"):
                 profiles.modify(self, data, request)
             elif action in ("preset", "delete"):
                 name = request["name"]

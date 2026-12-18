@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
 
-import {messages, panelLanguage} from './web/i18n.js';
+import {messages, panelLanguage, preferredLanguage} from './web/i18n.js';
 
 test('use the first supported preference across regions and scripts', () => {
   assert.equal(panelLanguage(['fr', 'zh-Hant-TW', 'en']), 'zh-CN');
@@ -82,7 +82,7 @@ test('profile copy excludes coordinator, handoff, empty selections and stale evi
   assert.deepEqual(assignments({...result, status:'expired'}, 'best'), {});
 });
 
-import {canChangeConfirmation, supportsRole} from './web/profiles.js';
+import {canChangeConfirmation, manualActions, supportsRole} from './web/profiles.js';
 
 test('manual confirmation stays revocable and explicit route denials disable Custom', () => {
   const denied = {access:'unauthorized'};
@@ -96,7 +96,7 @@ test('manual confirmation stays revocable and explicit route denials disable Cus
   assert.equal(supportsRole({}, 'HOST'), true);
 });
 
-import {policyDraft, consume, resetProfile, personalAssignments, loadPersonalState, personalStatus} from './web/profiles.js';
+import {policyDraft, consume, resetProfile, personalAssignments, loadPersonalState, personalStatus, refreshPrompt, sameChoice, roleRecommendations} from './web/profiles.js';
 
 test('personalAssignments includes only ready assignable roles', () => {
   const pick = {provider:'codex', model:'gpt-6.2-sol', effort:'xhigh', effortKey:'reasoningEffort'};
@@ -167,4 +167,102 @@ test('preview updates active version after a concurrent evidence refresh', () =>
   assert.equal(consume(result, 'preview', state), true);
   assert.equal(state.recommendation.version, 'new');
   resetProfile();
+});
+
+test('research preferences copy and refreshPrompt localize cleanly in both languages', () => {
+  const research = {
+    references: [
+      {label: 'Arena', url: 'https://arena.ai/leaderboard'},
+      {label: "Theo's benchmark", url: ''}
+    ],
+    excludedReferences: ['Terminal-Bench']
+  };
+  for (const locale of ['en', 'zh-CN']) {
+    const text = profileCopy(locale);
+    for (const key of ['researchTitle', 'researchHint', 'consentLabel', 'consentGrant',
+      'consentRevoke', 'consentDeny', 'notifyOnRefresh', 'preferredRefs', 'excludedRefs']) {
+      assert.equal(/\p{Script=Han}/u.test(text[key]), locale === 'zh-CN', `${locale}.${key}`);
+    }
+    for (const copy of Object.values(text.consents)) {
+      assert.equal(/\p{Script=Han}/u.test(copy), locale === 'zh-CN');
+    }
+    assert.equal(refreshPrompt({references: [], excludedReferences: []}, text), text.command);
+    const prompt = refreshPrompt(research, text);
+    assert.ok(prompt.includes('https://arena.ai/leaderboard'));
+    assert.ok(prompt.includes("Theo's benchmark"));
+    assert.ok(prompt.includes('Terminal-Bench'));
+  }
+});
+
+test('preferredLanguage honors saved manual language toggle and falls back to browser', () => {
+  assert.equal(preferredLanguage('zh-CN', ['en-US'], 'en'), 'zh-CN');
+  assert.equal(preferredLanguage('en', ['zh-CN'], 'zh'), 'en');
+  assert.equal(preferredLanguage(null, ['zh-Hans'], 'en'), 'zh-CN');
+  assert.equal(preferredLanguage('fr', ['en-GB'], 'en'), 'en');
+  for (const locale of ['en', 'zh-CN']) {
+    const text = profileCopy(locale);
+    assert.equal(/\p{Script=Han}/u.test(text.accessSummary(1, 3)), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.confirmAll), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.revokeAll), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.scoreLabel), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.costPerTask), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.minScore(980, 'Elo')), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.shortBest), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.shortValue), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.inlineHint), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.demotedNotice), locale === 'zh-CN');
+  }
+});
+
+test('roleRecommendations returns #1 best and value picks with distinct UI_A/UI_B pairs and selectedQuality', () => {
+  const a = {provider: 'codex', model: 'gpt-6.3-astra', effort: 'high', effortKey: 'reasoningEffort', metricKind: 'leaderboard', unit: 'Elo', quality: 1219, selectedQuality: 1219, cost: 1.47, reason: ''};
+  const b = {provider: 'claudeAgent', model: 'claude-opus-5-5', effort: 'high', effortKey: 'effort', metricKind: 'leaderboard', unit: 'Elo', quality: 1052, selectedQuality: 1052, cost: 1.97, reason: ''};
+  const c = {provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium', effortKey: 'reasoningEffort', metricKind: 'leaderboard', unit: 'Elo', quality: 1100, selectedQuality: 974, cost: 0.62, reason: ''};
+  assert.equal(sameChoice(a, {...a}), true);
+  assert.equal(sameChoice(a, {...a, effort: 'medium'}), false);
+  assert.equal(sameChoice([a, b, c], [c, a, b]), true);
+
+  const result = {
+    status: 'ok',
+    roles: {
+      HOST: {
+        best: {selection: a, ranking: [a, b, c]},
+        value: {selection: c, ranking: [c, a, b]},
+      },
+      UI_A: {
+        best: {selection: a, ranking: [a, b]},
+        value: {selection: c, ranking: [c, b]},
+      },
+      UI_B: {
+        best: {selection: a, ranking: [{...a, localRank: 1}, {...b, localRank: 2}]},
+        value: {selection: c, ranking: [{...c, localRank: 1}, {...b, localRank: 2}]},
+      },
+    }
+  };
+  const hostRec = roleRecommendations(result, 'HOST');
+  assert.equal(hostRec.best.shortLabel, 'gpt-6.3-astra · high');
+  assert.equal(hostRec.best.metric, '1219 Elo · $1.47');
+  assert.equal(hostRec.value.shortLabel, 'gpt-6.2-sol · medium');
+  assert.equal(hostRec.value.metric, '974 Elo · $0.62');
+
+  const uiARec = roleRecommendations(result, 'UI_A');
+  const uiBRec = roleRecommendations(result, 'UI_B');
+  assert.equal(uiARec.best.selection.model, 'gpt-6.3-astra');
+  assert.equal(uiBRec.best.selection.model, 'claude-opus-5-5');
+});
+
+test('manual provider controls offer confirm and revoke independently', () => {
+  assert.deepEqual(manualActions({hasManual:true, manualPending:1, manualSaved:2}), {confirm:true, revoke:true});
+  assert.deepEqual(manualActions({hasManual:true, manualPending:0, manualSaved:1}), {confirm:false, revoke:true});
+  assert.deepEqual(manualActions({hasManual:true, manualPending:2, manualSaved:0}), {confirm:true, revoke:false});
+  assert.deepEqual(manualActions({hasManual:false, manualPending:0, manualSaved:0}), {confirm:false, revoke:false});
+  assert.deepEqual(manualActions({hasManual:false, manualPending:0, manualSaved:1}), {confirm:false, revoke:true});
+});
+
+test('UI_B fallback picks the best locally usable alternative', () => {
+  const pick = (model, rank, localRank, reason) => ({provider:'p', model, effortKey:'effort', effort:'high', rank, localRank, reason});
+  const shared = pick('shared', 1, 1);
+  const ui = sel => ({best:{selection:sel, ranking:[shared, pick('globalSecond', 2, 3), pick('blocked', 3, null, 'unsubscribed'), pick('localSecond', 4, 2)]}});
+  const result = {status:'ok', roles:{UI_A:ui(shared), UI_B:ui(shared)}};
+  assert.equal(assignments(result, 'best').UI_B.model, 'localSecond');
 });
