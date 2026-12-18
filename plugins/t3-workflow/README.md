@@ -1,6 +1,61 @@
 # T3 Workflow
 
-Use `/t3-model-settings` to choose the model and reasoning effort for each role in T3 Code. The same settings carry into [T3 Tri-Plan](../t3-tri-plan) and [T3 CR Loop](../t3-cr-loop). [Install the suite](../../README.md#quick-start) or [install just this plugin](#installation).
+**Pick models by role in a local web UI and coordinate T3 Code tasks from design to review.**
+
+[![Version](https://img.shields.io/badge/version-1.8.0-c9ff5c?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
+[![Skills](https://img.shields.io/badge/skills-9-8f82ff?style=flat-square&labelColor=16171d)](#overview)
+[![T3 Code](https://img.shields.io/badge/T3%20Code-plugin-ffd27a?style=flat-square&labelColor=16171d)](../../README.md)
+[![Python](https://img.shields.io/badge/python-3.9%2B-a5a7b2?style=flat-square&labelColor=16171d)](#local-model-settings)
+[![License](https://img.shields.io/badge/license-MIT-a5a7b2?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
+
+**English** · [简体中文](README_CN.md)
+
+[Overview](#overview) · [Quick start](#quick-start--installation) · [Model settings](#local-model-settings) · [Coordination](#branch-coordination--execution-tiers) · [Observability](#observability-persistent-state--autonomous-mode) · [Verification](#verification--tests) · [Related plugins](#related-plugins)
+
+![T3 Workflow routing map: control and intake, the Project Group control plane, execution and recovery lanes, and governance and observability](docs/images/t3-workflow-routing-en.svg)
+
+<sub>Lime is the coordinated control path, indigo marks background and parallel work, amber marks observation, feedback and ◆ decision gates. The dispatcher alone writes grouped flow state, and the main window only submits closed contract commands.</sub>
+
+Use `/t3-model-settings` to choose the model and reasoning effort for each role in T3 Code. The same settings carry into [T3 Tri-Plan](../t3-tri-plan) and [T3 CR Loop](../t3-cr-loop). [Install the suite](../../README.md#quick-start) or [install just this plugin](#quick-start--installation).
+
+## Overview
+
+T3 Workflow is the control and delivery layer of Yoyo. It holds the model settings panel, branch coordination, design handoff, Red/Blue TDD, breakpoint retries, autonomous mode, task cleanup and read-only workflow reports.
+
+| Skill | Role | When to use |
+| --- | --- | --- |
+| [`t3-model-settings`](skills/t3-model-settings/SKILL.md) | Local model, effort, preset and personal comparison calibration editor across the workflow. | Choose providers, models and reasoning effort by role for a task, thread, project or all projects. |
+| [`t3-handoff`](skills/t3-handoff/SKILL.md) | Sends a finalized design or plan to a coordinator, optionally starting a new thread. | A UI design or spec was approved in another local agent and should become governed T3 work. |
+| [`t3-branch-coordinator`](skills/t3-branch-coordinator/SKILL.md) | Free main window: bootstraps/binds Project Groups on any branch, clarifies scope, submits contract commands, and reports milestones/decisions. | Coordinate a feature or release branch from interview through delivery. |
+| [`t3-branch-dispatcher`](skills/t3-branch-dispatcher/SKILL.md) | Dedicated background state-machine dispatcher: Single Writer for grouped `t3-flow-v1` v2 records, HOST batches, silent stage advances, delivery verification and cleanup/settle. | Paired 1:1 with a coordinator's Project Group. You do not start it by hand. |
+| [`t3-tdd-adversarial`](skills/t3-tdd-adversarial/SKILL.md) | Separates implementation and testing across worktrees and verifies each red-to-green result. | An activated task needs implementation that is checked independently. |
+| [`t3-retry`](skills/t3-retry/SKILL.md) | Dual-dimensional breakpoints (context anchor + Git snapshot), isolated multi-model batch fork retries, adoption and comparison metrics. | You are unhappy with a result and want to compare models from the same breakpoint. |
+| [`t3-insights`](skills/t3-insights/SKILL.md) | Reads local workflow measurements, UI/retry comparisons and suggests improvements. See the [workflow report](references/insights.md). | Review communication overhead, retries, reviewer contributions and model usage. |
+| [`t3-task-cleanup`](skills/t3-task-cleanup/SKILL.md) | Checks ownership before removing task worktrees, temporary branches and build outputs at wrap-up. | A task is merged and green, and its resources should go. |
+| [`t3-autonomous-mode`](skills/t3-autonomous-mode/SKILL.md) | Makes decisions unattended and records the alternatives and risks for review. | You want overnight or unattended execution. It is off by default. |
+
+## Quick start & installation
+
+Run these commands from the Yoyo checkout to link the nine skills into `~/.agents/skills/`.
+
+```bash
+bash plugins/t3-workflow/scripts/install-skills.sh
+bash plugins/t3-workflow/scripts/install-skills.sh --check
+```
+
+Select **Restart agent session** in T3 Code, then try `/t3-model-settings` in your project.
+
+| Need | Command or flag |
+| --- | --- |
+| Install for a single project | Add `--project /path/to/repo` to both commands. |
+| Install for another agent | Add `--target "$HOME/.claude/skills"` to both commands. |
+| Remove the links | Run `--uninstall` with the same target. |
+| Add process-level guardrails | Add `--with-hooks` to install the `PreToolUse` test-gate hooks and the `Stop` reporting hooks. |
+| Manage one hook family | `--hooks-only --test-gate-hooks` or `--hooks-only --reporting-hooks`, optionally with `--check` or `--uninstall`. |
+
+The [suite getting-started guide](../../README.md#quick-start) describes what the hooks do, `T3_FLOW_AUTO_DELIVER=0` and custom test runners in `.t3-test-policy.json` or `~/.config/t3-workflow/test-policy.json`.
+
+To roll back a 15-role settings file to a 14-role legacy version cleanly, run `python3 -B plugins/t3-workflow/model-settings/panel.py downgrade-role DISPATCHER` after draining in-flight grouped tasks. Optionally pass `--capabilities "$CAPS_JSON"` to keep live-verified followed roles. Without `--capabilities`, followed roles safely convert to custom while preserving saved models.
 
 ## Local model settings
 
@@ -8,15 +63,25 @@ On a local T3 Code host, `/t3-model-settings` opens a new tab in the current thr
 
 ![English view of the model settings for a checkout redesign, with two task-specific overrides](../../docs/images/t3-model-settings-en.png)
 
-The panel follows your browser’s preferred languages in order. The first English or Chinese entry wins. All Chinese variants use [Simplified Chinese](../../README_CN.md). Other languages fall back to English. Changing browser languages keeps your draft and preset preview intact. If your browser does not signal the change, save your edits before refreshing.
+- **15 roles, 4 scopes.** Choose a model and reasoning effort for each role in one task, a coordinator thread, a project or all projects, then select **Save changes**. The next batch picks up your choices, including later stages and review rounds on the same task. Active agents finish on their original models.
+- **Live catalogue.** The panel lists the models and reasoning options available in T3 Code when you open it. Reopen it after changing providers to refresh the list.
+- **Presets.** Use **Save as preset** to reuse a setup across projects. Preview a preset before applying it to the selected scope, or choose **Reset** on a role to inherit its settings again.
+- **Languages.** The panel follows your browser’s preferred languages in order. The first English or Chinese entry wins. All Chinese variants use [Simplified Chinese](../../README_CN.md). Other languages fall back to English. Changing browser languages keeps your draft and preset preview intact. If your browser does not signal the change, save your edits before refreshing.
+- **Local and private.** Requires Python 3.9+ (standard library). The launcher uses a random loopback port and a private browser link, and stops after 30 idle minutes. Preferences and presets live in `~/.config/t3-workflow/model-settings.json`.
 
-The panel lists the models and reasoning options available in T3 Code when you open it. Reopen it after changing providers to refresh the list. Choose a model and reasoning effort for each role, then select **Save changes**. The next batch picks up your choices, including later stages and review rounds on the same task. Active agents finish on their original models.
+<details>
+<summary><strong>Scope keys, precedence and selection receipts</strong></summary>
 
-Use **Save as preset** to reuse a setup across projects. Preview a preset before applying it to the selected scope, or choose **Reset** on a role to inherit its settings again.
+Project keys use the canonical Git common directory so linked worktrees share preferences. Thread and task keys additionally include the coordinator and unique task identifiers. Task settings require both a coordinator and task ID. A complete explicit ID pair supersedes an unrelated inherited workflow card and its pins. Conflicts with an explicitly supplied card or a partial ID pair stop dispatch. Clear the layer to remove them from local storage.
 
-Requires Python 3.9+ (standard library). The launcher uses a random loopback port and a private browser link, and stops after 30 idle minutes. Preferences and presets live in `~/.config/t3-workflow/model-settings.json`. Project keys use the canonical Git common directory so linked worktrees share preferences. Thread and task keys additionally include the coordinator and unique task identifiers. Task settings require both a coordinator and task ID. A complete explicit ID pair supersedes an unrelated inherited workflow card and its pins. Conflicts with an explicitly supplied card or a partial ID pair stop dispatch. Clear the layer to remove them from local storage.
+Per-role precedence is explicit invocation, task, thread, local project, native repository config, panel global, then native user config or built-in defaults. Plan and CR still require native onboarding and provider authorization. Their files are read-only inputs to the panel.
 
-Per-role precedence is explicit invocation, task, thread, local project, native repository config, panel global, then native user config or built-in defaults. Plan and CR still require native onboarding and provider authorization. Their files are read-only inputs to the panel. The task card preserves scope IDs and explicit pins. Each new batch resolves the latest inherited choices before launch. Parallel slots and retries share an immutable selection receipt under `~/.config/t3-workflow/model-batches/`, keyed by project, thread, task and batch. Receipts record selected provider, model, effort and time. A retry of a recommended assignment rechecks the original route, version, subscription and authorization. If eligibility changes the retry pauses and keeps its original selection. They do not prove that the provider executed a request. The next idle stage transition can change the child thread’s host.
+The task card preserves scope IDs and explicit pins. Each new batch resolves the latest inherited choices before launch. Parallel slots and retries share an immutable selection receipt under `~/.config/t3-workflow/model-batches/`, keyed by project, thread, task and batch. Receipts record selected provider, model, effort and time. A retry of a recommended assignment rechecks the original route, version, subscription and authorization. If eligibility changes the retry pauses and keeps its original selection. They do not prove that the provider executed a request. The next idle stage transition can change the child thread’s host.
+
+</details>
+
+<details>
+<summary><strong>Legacy state, shell usage and panel tests</strong></summary>
 
 Old workflow state and `T3_MODEL_SNAPSHOT` are accepted as scope hints. Earlier versions did not distinguish pins from defaults. Carry over only explicitly confirmed selections with `--override` when resuming old tasks. Use the original panel task ID if known. T3 handoff consults the new-thread role only on start.
 
@@ -24,15 +89,33 @@ The [skill](skills/t3-model-settings/SKILL.md) calls T3’s browser tools. From 
 
 Run `python3 -B -m unittest discover -s plugins/t3-workflow/model-settings` to verify settings and the native adapters. Run `node --test plugins/t3-workflow/model-settings/test_i18n.mjs` with Node.js 22.7+ to check browser language selection and translated labels. The panel itself does not require Node.js.
 
-## Profiles and calibration
+</details>
 
-Best Performance ranks by peak measured acceptance for each role. Best Value minimizes cost per accepted result including retries. Both optimize supported effort by problem type. [Refresh with public evidence](references/model-calibration.md) before first use. Preview the version, eligibility, subscription and effort differences, then apply in the chosen scope or copy to Custom. Live catalogue listing alone does not establish subscription access. Coordinator and handoff remain advisory. Checks on open, following future active versions and local metrics are opt-in. An unavailable followed recommendation pauses new batches for that role. Restore the previous fixed choices in the panel or roll back the separate evidence version via the calibration CLI.
+### Profiles and calibration
 
-## Coordinating a branch
+Best Performance ranks by peak measured acceptance for each role. Best Value minimizes cost per accepted result including retries. Both optimize supported effort by problem type. [Refresh with public evidence](references/model-calibration.md) before first use. Preview the version, eligibility, subscription and effort differences, then apply in the chosen scope or copy to Custom.
 
-[Execution strategy](references/policy.md) inherits across the same four scopes, stored separately in `~/.config/t3-workflow/strategy.json`. Unconfigured tasks keep their route. Auto makes shadow comparisons only. Explicit [Standard](references/standard.md) uses one host context, a short plan, risk-based testing and an independent review checkpoint. Deep and Critical keep all three stages. Risk floors apply before launch.
+- **First-time web consent, direct cache write & silent refresh.** Before the first online search (`webConsent: "unasked"`), the agent asks for your authorization once. After you grant it, subsequent manual or on-open checks run silently, write validated evidence directly into the local recommendation cache (leaving `Custom` and fixed choices untouched—applying recommendations is always your choice), and can be revoked anytime.
+- **Post-refresh notification.** After every online search (including silent refreshes), the agent notifies you with a concise summary of the latest findings, deltas and cited public references.
+- **Custom preferred & excluded references.** Configure your own trusted leaderboards or benchmarks (by public HTTPS URL or name, e.g. `https://arena.ai/leaderboard`, `https://agentduel.com/leaderboard`, or a named community benchmark) and exclude benchmarks you consider unrepresentative — either in the panel UI or via `python3 -B plugins/t3-workflow/model-settings/panel.py research {show|set-consent|set-notify|add-ref|remove-ref|exclude-ref|unexclude-ref|set}`.
+- **Provider-level auto-detection with manual fallback.** Enabled T3 Code providers (`orchestrator_capabilities`) are auto-detected as available out of the box; you can exclude pay-as-you-go providers or manually confirm providers with unknown status per provider in the panel.
 
-For larger tasks the coordinator reuses one worktree and keeps the Host context unless the coordinator requests recovery or Host selection changes. Small, low-risk changes can go straight to implementation and verification.
+Live catalogue listing alone does not establish subscription access. Coordinator and handoff remain advisory. Checks on open, following future active versions and local metrics are opt-in. An unavailable followed recommendation pauses new batches for that role. Restore the previous fixed choices in the panel or roll back the separate evidence version via the calibration CLI.
+
+## Branch coordination & execution tiers
+
+`/t3-branch-coordinator` is the **Free Main Window**. It interviews you, runs UI sign-off and confirmation cards, keeps a read-only board and owns Autonomous policy and audit. It never writes flow state. Instead it submits closed contract commands to the paired background **`t3-branch-dispatcher`**, which is the single writer for grouped `t3-flow-v1` v2 records and HOST batches and advances authorized stages silently.
+
+[Execution strategy](references/policy.md) inherits across the same four scopes, stored separately in `~/.config/t3-workflow/strategy.json`. Risk floors apply before launch.
+
+| Tier | What runs |
+| --- | --- |
+| **Direct** | Small, low-risk changes go straight to implementation and verification. |
+| **[Standard](references/standard.md)** | One host context, a short plan, risk-based testing and an independent review checkpoint. |
+| **Deep** / **Critical** | All three stages: Tri-Plan, Red/Blue TDD and CR Loop. |
+| **Auto** | Shadow comparisons only. Unconfigured tasks keep their route. |
+
+For larger tasks the coordinator reuses one worktree and keeps the Host context unless the coordinator requests recovery or Host selection changes.
 
 ```text
 t3-branch-coordinator (Free Main Window: interview, UI sign-off, confirmation cards, read-only board, Autonomous policy & audit)
@@ -45,27 +128,24 @@ t3-branch-coordinator (Free Main Window: interview, UI sign-off, confirmation ca
                     └── [on-demand / pre-settle] /t3-task-cleanup (publishes sidecar cleanup receipt -> single settle)
 ```
 
-Blue owns implementation and unit tests. Red owns independent business scenarios, including preserved behavior. Select a focused, task or release set from the [project inventory](references/test-scope.md). The coordinator [requests routine review](references/policy.md) on ordinary full TDD tasks with sufficient evidence. Existing and high-risk reviews remain strict.
+**Red/Blue TDD.** Blue owns implementation and unit tests. Red owns independent business scenarios, including preserved behavior. Select a focused, task or release set from the [project inventory](references/test-scope.md). The coordinator [requests routine review](references/policy.md) on ordinary full TDD tasks with sufficient evidence. Existing and high-risk reviews remain strict.
 
-## Communication and evidence
+**Breakpoint retry.** [`/t3-retry`](skills/t3-retry/SKILL.md) freezes a conversation anchor plus a hidden Git tree snapshot, batch-forks several models (code-editing retries get isolated worktrees), compares diffs and adopts the winner. With local metrics enabled, resolved comparisons feed `/t3-insights` and `/t3-model-settings`. Retries run only at your request.
 
-New local, three-stage tasks use [short commands and typed receipts](references/communication.md).
-The coordinator prepares host arguments, binds the actual run, consumes a single result and
-rechecks the task worktree before dispatching again. Native output is conditional on working
-wakeups. The default message channel uses the same local validator. Small direct tasks retain
-the lightweight path. Existing unbound or remote tasks retain the original handoff.
+<details>
+<summary><strong>Communication and evidence</strong></summary>
 
-Run `python3 -B scripts/t3-flow.py --help` here. From a bound task's worktree, invoke that
-absolute script path with `project --role coordinator` for a summary or `evidence --markdown`
-for registered checks and their SHA alignment. Review the original test output before marking
-delivery complete. A current SHA alone cannot prove a pass.
+New local, three-stage tasks use [short commands and typed receipts](references/communication.md). The coordinator prepares host arguments, binds the actual run, consumes a single result and rechecks the task worktree before dispatching again. Native output is conditional on working wakeups. The default message channel uses the same local validator. Small direct tasks retain the lightweight path. Existing unbound or remote tasks retain the original handoff.
 
-The Git common directory holds a private `t3-flow-v1` dispatch ledger keyed by coordinator and
-task, including workspace bindings and receipt hashes. Retain it through recovery. No content
-is posted to a server by this helper. For measurement scope and cleanup see
-[observability](references/observability.md). See also the [architecture decision](../../docs/agent-architecture.md).
+Run `python3 -B scripts/t3-flow.py --help` here. From a bound task's worktree, invoke that absolute script path with `project --role coordinator` for a summary or `evidence --markdown` for registered checks and their SHA alignment. Review the original test output before marking delivery complete. A current SHA alone cannot prove a pass.
 
-## Workflow insights
+The Git common directory holds a private `t3-flow-v1` dispatch ledger keyed by coordinator and task, including workspace bindings and receipt hashes. Retain it through recovery. No content is posted to a server by this helper. For measurement scope and cleanup see [observability](references/observability.md). See also the [architecture decision](../../docs/agent-architecture.md).
+
+</details>
+
+## Observability, persistent state & autonomous mode
+
+### Workflow insights
 
 Enable local metrics under Global or set `T3_WORKFLOW_METRICS=1` wherever the coordinator and workers run `t3-flow.py` **before** dispatch. This records handoffs locally. Direct tasks may leave no records, and earlier runs cannot be recovered. Use the same local account to read the [workflow report](references/insights.md).
 
@@ -73,50 +153,64 @@ Enable local metrics under Global or set `T3_WORKFLOW_METRICS=1` wherever the co
 /t3-insights project --repo /path/to/project --days 30
 ```
 
+Reports leave model settings and workflow policies unchanged. You can also give the agent an existing report to read offline.
+
+<details>
+<summary><strong>Report modes, contributions and token counts</strong></summary>
+
 Diagnostics have no minimum sample size. To see actual token counts, [import provider usage](references/observability.md#optional-local-collection). Local byte counts alone cannot establish token usage.
 
 Use [`contributions`](references/contributions.md) to compare revealed Tri-Plan wins, partial adoption, shared CR discoveries and verified omissions. The same metrics preference covers standalone and bound runs with sibling plugins installed.
 
 Use `quality` to inspect [findings, rework, feedback and shadow evidence](references/observability.md#quality-events). Replace `project` with `optimize` to investigate retries and failures or `models` to inspect imported usage by model. Keep `--repo` for both. Add `--role reviewer` to `models` to focus on reviewer usage. Use `/t3-insights overview` only when you want all local projects included.
 
-You can also give the agent an existing report to read offline. Reports leave model settings and workflow policies unchanged.
+</details>
 
-## Persistent State (`scripts/t3-workflow-state.sh`)
+### Persistent state
 
-Long-running tasks persist `taskMeta`, `mergeState`, `planCalibration`, `crState`, and `ownership` (`allDelegates[]`, `replaySlots[]`, `simulators[]`, `buildOutputs[]`) outside the working tree at `$(git rev-parse --git-dir)/t3-workflow-state.json`. It is isolated per linked worktree, invisible to `git status` and `t3-cr-state.sh tree-clean`, and lets Stage 2, Stage 3, and `/t3-task-cleanup` resume losslessly after `freshContext: true` or `/clear`.
+Long-running tasks persist their state outside the working tree at `$(git rev-parse --git-dir)/t3-workflow-state.json`, managed by `scripts/t3-workflow-state.sh`. Stage 2, Stage 3 and `/t3-task-cleanup` resume losslessly after `freshContext: true` or `/clear`.
+
+<details>
+<summary><strong>State fields and isolation</strong></summary>
+
+The file holds `taskMeta`, `mergeState`, `planCalibration`, `crState` and `ownership` (`allDelegates[]`, `replaySlots[]`, `simulators[]`, `buildOutputs[]`). It is isolated per linked worktree and invisible to `git status` and `t3-cr-state.sh tree-clean`.
 
 ```bash
 bash plugins/t3-workflow/scripts/test-t3-workflow-state.sh
 bash plugins/t3-workflow/scripts/test-t3-autonomous-state.sh
 ```
 
-## Autonomous / Overnight Mode (`scripts/t3-autonomous-state.sh`)
+</details>
+
+### Autonomous / overnight mode
 
 [Autonomous mode](skills/t3-autonomous-mode/SKILL.md) is **off by default**. Once enabled, it checks progress hourly and makes decisions even at high risk, including UI approval and review exceptions. Only external blockers such as a required login need human intervention. Automatic PR merges require an allowed target, a mergeable PR, a clean GitHub Codex review and passing required checks on the expected commit.
 
-Disabling the mode removes the patrol and produces a Chinese audit report with the alternatives, decision rationale, risks and any outstanding blockers. Session state lives outside the checkout under `~/.config/t3-workflow/autonomous/` by default.
+Disabling the mode removes the patrol and produces a Chinese audit report with the alternatives, decision rationale, risks and any outstanding blockers. Session state lives outside the checkout under `~/.config/t3-workflow/autonomous/` by default, managed by `scripts/t3-autonomous-state.sh`.
 
-## Included Skills
+## Verification & tests
 
-| Skill | Role |
-| --- | --- |
-| `t3-model-settings` | Local model, effort, preset and personal comparison calibration editor across the workflow. |
-| [`t3-retry`](skills/t3-retry/SKILL.md) | Dual-dimensional breakpoints (context anchor + Git snapshot), isolated multi-model batch fork retries, adoption and comparison metrics. |
-| [`t3-insights`](references/insights.md) | Reads local workflow measurements, UI/retry comparisons and suggests improvements. |
-| `t3-handoff` | Sends a finalized design or plan to a coordinator, optionally starting a new thread. |
-| `t3-branch-coordinator` | Free main window: bootstraps/binds Project Groups on any branch, clarifies scope, submits contract commands, and reports milestones/decisions. |
-| `t3-branch-dispatcher` | Dedicated background state-machine dispatcher: Single Writer for grouped `t3-flow-v1` v2 records, HOST batches, silent stage advances, delivery verification and cleanup/settle. |
-| `t3-tdd-adversarial` | Separates implementation and testing across worktrees and verifies each red-to-green result. |
-| `t3-task-cleanup` | Checks ownership before removing task worktrees, temporary branches and build outputs at wrap-up. |
-| `t3-autonomous-mode` | Makes decisions unattended and records the alternatives and risks for review. |
-
-## Installation
-
-Run these commands from the Yoyo checkout to link the nine skills into `~/.agents/skills/`.
+Run the T3 Workflow suites from the repository root.
 
 ```bash
-bash plugins/t3-workflow/scripts/install-skills.sh
-bash plugins/t3-workflow/scripts/install-skills.sh --check
+python3 -B -m unittest discover -s plugins/t3-workflow/model-settings
+python3 -B -m unittest discover -s plugins/t3-workflow/recommendations
+node --test plugins/t3-workflow/model-settings/test_i18n.mjs
+python3 -B plugins/t3-workflow/benchmarks/replay.py verify-baseline
+bash plugins/t3-workflow/scripts/test-t3-workflow-state.sh
+bash plugins/t3-workflow/scripts/test-t3-autonomous-state.sh
+bash plugins/t3-workflow/scripts/test-t3-handoff.sh
+python3 -B -m unittest discover -s plugins/t3-workflow/tests
+python3 -B -m unittest discover -s plugins/t3-workflow/observability
+python3 -B -m unittest discover -s plugins/t3-workflow/retry
+python3 -B -m unittest discover -s plugins/t3-workflow/benchmarks
 ```
 
-Select **Restart agent session** in T3 Code. To install for a single project or another agent, add `--project /path/to/repo` or `--target "$HOME/.claude/skills"` to both commands. Use `--uninstall` with the same target to remove the links. To roll back a 15-role settings file to a 14-role legacy version cleanly, run `python3 -B plugins/t3-workflow/model-settings/panel.py downgrade-role DISPATCHER` (optionally pass `--capabilities "$CAPS_JSON"` to keep live-verified followed roles; without `--capabilities`, followed roles safely convert to custom while preserving saved models) after draining in-flight grouped tasks.
+To test installation without changing active skills, pass `--target` with a temporary directory to the installer, then use the same target with `--check` and `--uninstall`.
+
+## Related plugins
+
+- [T3 Tri-Plan](../t3-tri-plan) — Stage 1: independent proposals, blind judging, design review and Trellis activation.
+- [T3 CR Loop](../t3-cr-loop) — Stage 3: review rounds and the local stop, local merge and PR workflows.
+- [Yoyo](../../README.md) — suite overview and installation ([简体中文](../../README_CN.md)).
+- [ADR 001: agent architecture](../../docs/agent-architecture.md) and [ADR 002: execution policy](../../docs/execution-policy.md).
