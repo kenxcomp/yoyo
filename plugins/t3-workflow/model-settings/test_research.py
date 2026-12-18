@@ -1,0 +1,282 @@
+"""Tests for web research consent, post-refresh notifications and custom benchmark references."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent
+sys.path[:0] = [str(ROOT), str(ROOT.parent)]
+
+import research
+from settings import Conflict, Settings, SettingsError, catalog
+
+CAPS = {
+    "inheritedProviderInstanceId": "codex",
+    "providers": [
+        {
+            "providerInstanceId": "codex",
+            "canRunChildTask": True,
+            "canRunCrossProviderChildTask": True,
+            "models": [
+                {
+                    "id": "gpt-6.3-astra",
+                    "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high"], "default": "medium"}],
+                }
+            ],
+        }
+    ],
+}
+
+
+class ResearchPreferencesTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / "home"
+        self.repo = Path(self.tmp.name) / "repo"
+        self.home.mkdir()
+        self.repo.mkdir()
+        self.patcher = patch.object(Path, "home", return_value=self.home)
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+        self.settings = Settings(self.repo, scope="global", models=catalog(CAPS))
+
+    def _change(self, **payload):
+        rev = self.settings.state()["revision"]
+        return self.settings.change({"revision": rev, **payload})
+
+    def test_defaults_require_first_time_consent_and_notify_on_refresh(self):
+        state = self.settings.state()
+        self.assertEqual(
+            state["research"],
+            dict(webConsent="unasked", webConsentAt="", notifyOnRefresh=True, references=[], excludedReferences=[]),
+        )
+        meta = research.refresh_meta(self.settings.load())
+        self.assertTrue(meta["needsConsent"])
+        self.assertFalse(meta["silentAllowed"])
+        self.assertTrue(meta["notifyOnRefresh"])
+
+    def test_consent_lifecycle_and_notify_toggle(self):
+        s1 = self._change(action="research", webConsent="granted")
+        self.assertEqual(s1["research"]["webConsent"], "granted")
+        self.assertTrue(s1["research"]["webConsentAt"].endswith("Z"))
+        meta = research.refresh_meta(self.settings.load())
+        self.assertFalse(meta["needsConsent"])
+        self.assertTrue(meta["silentAllowed"])
+
+        s2 = self._change(action="research", notifyOnRefresh=False)
+        self.assertFalse(s2["research"]["notifyOnRefresh"])
+        self.assertEqual(s2["research"]["webConsent"], "granted")
+
+        s3 = self._change(action="research", webConsent="unasked")
+        self.assertEqual(s3["research"]["webConsent"], "unasked")
+        self.assertEqual(s3["research"]["webConsentAt"], "")
+
+        s4 = self._change(action="research", webConsent="denied")
+        self.assertEqual(s4["research"]["webConsent"], "denied")
+        meta_denied = research.refresh_meta(self.settings.load())
+        self.assertFalse(meta_denied["needsConsent"])
+        self.assertFalse(meta_denied["silentAllowed"])
+
+    def test_custom_references_and_exclusions_validation(self):
+        # Supports public HTTPS URLs (with auto-label fallback), named benchmarks without URL, and exclusions.
+        self._change(action="research", addRef={"url": "https://arena.ai/leaderboard"})
+        self._change(action="research", addRef={"label": "AgentDuel", "url": "https://agentduel.com/leaderboard"})
+        self._change(action="research", addRef={"label": "Theo's benchmark", "note": "Personal coding eval"})
+        state = self._change(action="research", addExcluded="Terminal-Bench")
+
+        refs = state["research"]["references"]
+        self.assertEqual(len(refs), 3)
+        self.assertEqual(refs[0], {"label": "arena.ai", "url": "https://arena.ai/leaderboard", "note": ""})
+        self.assertEqual(refs[1], {"label": "AgentDuel", "url": "https://agentduel.com/leaderboard", "note": ""})
+        self.assertEqual(refs[2], {"label": "Theo's benchmark", "url": "", "note": "Personal coding eval"})
+        self.assertEqual(state["research"]["excludedReferences"], ["Terminal-Bench"])
+
+        # Case-insensitive dedup on excluded references
+        state = self._change(action="research", addExcluded="terminal-bench")
+        self.assertEqual(state["research"]["excludedReferences"], ["Terminal-Bench"])
+
+        # Removal by URL and by label
+        state = self._change(action="research", removeRef="https://arena.ai/leaderboard")
+        self.assertEqual([r["label"] for r in state["research"]["references"]], ["AgentDuel", "Theo's benchmark"])
+        state = self._change(action="research", removeRef="theo's benchmark")
+        self.assertEqual([r["label"] for r in state["research"]["references"]], ["AgentDuel"])
+        state = self._change(action="research", removeExcluded="TERMINAL-BENCH")
+        self.assertEqual(state["research"]["excludedReferences"], [])
+
+    def test_rejects_unsafe_urls_and_stale_revisions(self):
+        for bad_url in (
+            "http://arena.ai/leaderboard",
+            "https://localhost/bench",
+            "https://internal.local/bench",
+            "https://vendor.invalid/bench",
+            "https://arena.ai/leaderboard?token=secret",
+            "https://user@arena.ai/leaderboard",
+            "javascript:alert(1)",
+        ):
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(SettingsError):
+                    self._change(action="research", addRef={"label": "Bad", "url": bad_url})
+
+        with self.assertRaises(SettingsError):
+            self._change(action="research", addRef={"label": "", "url": ""})
+
+        stale_rev = self.settings.state()["revision"]
+        self._change(action="research", webConsent="granted")
+        with self.assertRaises(Conflict):
+            self.settings.change({"revision": stale_rev, "action": "research", "webConsent": "denied"})
+
+    def test_cli_research_and_refresh_status(self):
+        caps_path = Path(self.tmp.name) / "caps.json"
+        caps_path.write_text(json.dumps(CAPS), encoding="utf-8")
+        env = {**os.environ, "HOME": str(self.home)}
+        panel = str(ROOT / "panel.py")
+
+        def run(*args):
+            res = subprocess.run([sys.executable, "-B", panel, *args], capture_output=True, text=True, env=env, check=True)
+            return json.loads(res.stdout)
+
+        status0 = run("refresh-status", "--capabilities", str(caps_path))
+        self.assertEqual(status0["status"], "missing")
+        self.assertEqual(status0["research"]["webConsent"], "unasked")
+        self.assertTrue(status0["research"]["needsConsent"])
+        self.assertFalse(status0["research"]["silentAllowed"])
+
+        granted = run("research", "set-consent", "granted")
+        self.assertEqual(granted["webConsent"], "granted")
+        self.assertTrue(granted["silentAllowed"])
+
+        run("research", "add-ref", "--label", "Arena", "--url", "https://arena.ai/leaderboard")
+        run("research", "add-ref", "--label", "AgentDuel", "--url", "https://agentduel.com/leaderboard")
+        run("research", "add-ref", "--label", "Theo's benchmark")
+        run("research", "exclude-ref", "Terminal-Bench")
+
+        shown = run("research", "show")
+        self.assertEqual(len(shown["references"]), 3)
+        self.assertEqual(shown["excludedReferences"], ["Terminal-Bench"])
+
+        status1 = run("refresh-status", "--capabilities", str(caps_path))
+        self.assertEqual(status1["research"]["webConsent"], "granted")
+        self.assertEqual(len(status1["research"]["references"]), 3)
+        self.assertEqual(status1["research"]["excludedReferences"], ["Terminal-Bench"])
+
+    def test_provider_auto_detection_exclude_and_manual_fallback(self):
+        multi_caps = {
+            "inheritedProviderInstanceId": "codex",
+            "providers": [
+                {
+                    "providerInstanceId": "codex",
+                    "displayName": "Codex",
+                    "canRunChildTask": True,
+                    "canRunCrossProviderChildTask": True,
+                    "models": [
+                        {"id": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "values": ["medium", "high"], "default": "medium"}]},
+                        {"id": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "values": ["low", "medium"], "default": "low"}]},
+                    ],
+                },
+                {
+                    "providerInstanceId": "kimi",
+                    "displayName": "Kimi Plan",
+                    "access": "unknown",
+                    "canRunChildTask": True,
+                    "canRunCrossProviderChildTask": True,
+                    "models": [
+                        {"id": "kimi-k3", "options": [{"id": "effort", "values": ["medium", "high"], "default": "medium"}]},
+                    ],
+                },
+            ],
+        }
+        s = Settings(self.repo, scope="global", models=catalog(multi_caps))
+        st0 = s.state()
+        # Codex (enabled in T3 Code, no explicit denial) auto-detected as available; Kimi (explicit unknown) needs manual fallback.
+        self.assertEqual(st0["confirmed"], [True, True, False])
+        self.assertEqual(st0["excludedProviders"], [])
+
+        # Manually exclude Codex (e.g. pay-as-you-go API key)
+        st1 = s.change({"revision": st0["revision"], "action": "confirm", "provider": "codex", "all": True, "subscribed": False})
+        self.assertEqual(st1["excludedProviders"], ["codex"])
+        self.assertEqual(st1["confirmed"], [False, False, False])
+
+        # Re-enable Codex and manually confirm Kimi Plan fallback
+        st2 = s.change({"revision": st1["revision"], "action": "confirm", "provider": "codex", "all": True, "subscribed": True})
+        self.assertEqual(st2["excludedProviders"], [])
+        self.assertEqual(st2["confirmed"], [True, True, False])
+
+        st3 = s.change({"revision": st2["revision"], "action": "confirm", "provider": "kimi", "all": True, "subscribed": True})
+        self.assertEqual(st3["confirmedProviders"], ["kimi"])
+        self.assertEqual(st3["confirmed"], [True, True, True])
+
+        # New model later added to Kimi Plan inherits provider confirmation automatically
+        multi_caps["providers"][1]["models"].append(
+            {"id": "kimi-k3.5", "options": [{"id": "effort", "values": ["medium"], "default": "medium"}]}
+        )
+        s2 = Settings(self.repo, scope="global", models=catalog(multi_caps))
+        self.assertEqual(s2.state()["confirmed"], [True, True, True, True])
+
+    def test_activating_newer_evidence_demotes_saved_profile_to_custom(self):
+        from recommendations import cache
+        import profiles
+
+        day = "2026-12-18"
+        ev1 = {
+            "schema": 1,
+            "asOf": day,
+            "cases": [{
+                "kind": "leaderboard",
+                "role": "HOST",
+                "problem": "routine",
+                "criteria": "AgentDuel Elo v1",
+                "harness": "AgentDuel",
+                "unit": "Elo",
+                "minScore": 950,
+                "candidates": [{
+                    "provider": "codex",
+                    "model": "gpt-6.3-astra",
+                    "version": "gpt-6.3-astra",
+                    "family": "openai-gpt-6",
+                    "effortKey": "reasoningEffort",
+                    "sources": [
+                        {"kind": "official", "url": "https://openai.com/news/", "date": day},
+                        {"kind": "price", "url": "https://openai.com/api/pricing/", "date": day},
+                        {"kind": "benchmark", "url": "https://agentduel.com/leaderboard", "date": day},
+                    ],
+                    "ratings": [{"effort": "high", "score": 1219, "costMicros": 1470000, "elapsedSeconds": 228}],
+                }],
+            }],
+        }
+        v1 = cache.activate(ev1, self.settings.models, "none")
+        st0 = self.settings.state()
+        rec = st0["recommendation"]
+        st1 = self.settings.change({
+            "revision": st0["revision"],
+            "action": "profile",
+            "scope": "global",
+            "mode": "best",
+            "follow": False,
+            "problem": "routine",
+            "version": v1,
+            "comparison": rec["comparison"],
+        })
+        self.assertEqual(st1["profiles"]["global"]["mode"], "best")
+        self.assertEqual(st1["layers"]["global"]["HOST"]["model"], "gpt-6.3-astra")
+
+        ev2 = json.loads(json.dumps(ev1))
+        ev2["cases"][0]["criteria"] = "AgentDuel Elo v2"
+        ev2["cases"][0]["candidates"][0]["ratings"][0]["score"] = 1230
+        v2 = cache.activate(ev2, self.settings.models, v1)
+        demoted = profiles.demote_stale_profiles(self.settings, v2)
+        self.assertEqual(demoted, ["global"])
+
+        st2 = self.settings.state()
+        self.assertEqual(st2["profiles"]["global"], {})
+        # Saved model choice remains intact as Custom.
+        self.assertEqual(st2["layers"]["global"]["HOST"]["model"], "gpt-6.3-astra")
+        self.assertEqual(st2["layers"]["global"]["HOST"]["effort"], "high")
+
+
+if __name__ == "__main__":
+    unittest.main()

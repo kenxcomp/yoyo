@@ -82,17 +82,62 @@ def select(role, usable):
     return None
 
 
+def preferred_rating(ratings, mode):
+    if mode == "best":
+        return min(ratings, key=lambda r: (-r["score"], r["costMicros"], r["elapsedSeconds"], r["effort"]))
+    return min(ratings, key=lambda r: (r["costMicros"], -r["score"], r["elapsedSeconds"], r["effort"]))
+
+
+def leaderboard_candidate(item, case, models, mode):
+    spec = models.get((item["provider"], item["model"]))
+    reason = access(spec, case["role"], item)
+    ratings = item["ratings"]
+    eligible = [r for r in ratings if r["score"] >= case["minScore"]]
+    supported = [r for r in eligible if spec and r["effort"] in (spec["efforts"] or [""])]
+    if not eligible:
+        reason = "insufficient"
+    elif not supported and not reason:
+        reason = "unsupported"
+    peak = max(r["score"] for r in ratings)
+    local_peak = max(r["score"] for r in supported) if not reason else peak
+    global_pick = preferred_rating(eligible, mode) if eligible else None
+    pick = preferred_rating(supported, mode) if not reason else global_pick
+    effort = pick["effort"] if pick else ""
+    default = (spec or {}).get("verifiedDefault", "")
+    return dict(
+        item,
+        metricKind="leaderboard",
+        unit=case.get("unit", "Elo"),
+        quality=float(local_peak),
+        globalQuality=float(peak),
+        selectedQuality=float(pick["score"]) if pick and not reason else None,
+        cost=Fraction(pick["costMicros"], 10**6) if pick else None,
+        globalCost=Fraction(global_pick["costMicros"], 10**6) if global_pick else None,
+        globalSelectedQuality=float(global_pick["score"]) if global_pick else None,
+        effort=effort,
+        reason=reason,
+        provisional=bool(item.get("provisional", False)),
+        defaultEffort=default,
+    )
+
+
 def rank(case, models, status):
-    items = [candidate(item, case, models) for item in case["candidates"]]
+    is_lb = case.get("kind") == "leaderboard"
+    base_items = None if is_lb else [candidate(item, case, models) for item in case["candidates"]]
     result = {}
     for mode in ("best", "value"):
+        items = [leaderboard_candidate(item, case, models, mode) for item in case["candidates"]] if is_lb else base_items
+
         def order(item, local=False):
             quality = -item["quality" if local else "globalQuality"]
             amount = item["cost" if local else "globalCost"]
             actual = item["selectedQuality" if local else "globalSelectedQuality"]
             # When costs tie, compare the outcome of buying that effort,
             # never a higher peak achievable at a different price.
-            metric = (quality,) if mode == "best" else (amount is None, amount, -(actual or 0))
+            if mode == "best":
+                metric = (quality, amount is None, amount or 0) if is_lb else (quality,)
+            else:
+                metric = (amount is None, amount, -(actual or 0))
             return (*metric, item["provider"], item["model"])
 
         ranking = [dict(item, rank=i, localRank=None)
@@ -117,9 +162,19 @@ def report(record, models, problem, version="", versions=None):
              for role in sorted(ROLES)}
     for case in evidence["cases"]:
         if case["problem"] == problem:
-            roles[case["role"]] = dict(rank(case, models, status), runs=case["runs"],
-                                       minAccepted=case["minAccepted"], criteria=case["criteria"],
-                                       harness=case["harness"])
+            if case.get("kind") == "leaderboard":
+                roles[case["role"]] = dict(
+                    rank(case, models, status),
+                    metricKind="leaderboard",
+                    unit=case.get("unit", "Elo"),
+                    minScore=case["minScore"],
+                    criteria=case["criteria"],
+                    harness=case["harness"],
+                )
+            else:
+                roles[case["role"]] = dict(rank(case, models, status), runs=case["runs"],
+                                           minAccepted=case["minAccepted"], criteria=case["criteria"],
+                                           harness=case["harness"])
     return dict(status=status, version=version, versions=versions or [], asOf=evidence["asOf"],
                 problems=list(PROBLEMS), problem=problem, roles=roles)
 

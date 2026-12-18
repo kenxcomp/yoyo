@@ -134,12 +134,19 @@ def publish(root, name, value, *, replace=False):
 
 
 def _case_selectable(case):
-    """Static resolvability floor: at least one eligible candidate (or valid distinct-family group) meets minAccepted (C11)."""
-    min_acc = case.get("minAccepted", 1)
-    eligible = [
-        c for c in (case.get("candidates") or [])
-        if any((t.get("accepted") or 0) >= min_acc for t in (c.get("trials") or []))
-    ]
+    """Static resolvability floor: at least one eligible candidate (or valid distinct-family group) meets threshold (C11)."""
+    if case.get("kind") == "leaderboard":
+        min_score = case.get("minScore", 0)
+        eligible = [
+            c for c in (case.get("candidates") or [])
+            if any((r.get("score") or 0) >= min_score for r in (c.get("ratings") or []))
+        ]
+    else:
+        min_acc = case.get("minAccepted", 1)
+        eligible = [
+            c for c in (case.get("candidates") or [])
+            if any((t.get("accepted") or 0) >= min_acc for t in (c.get("trials") or []))
+        ]
     role = case.get("role")
     if role not in GROUPS:
         return bool(eligible)

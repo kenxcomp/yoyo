@@ -15,7 +15,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from recommendations import cache, evidence
-from recommendations.panel import preview
+from recommendations.panel import preview, report
 
 EXAMPLE = ROOT / "references/recommend-example.json"
 SCRIPT = ROOT / "scripts/t3-recommend.py"
@@ -257,7 +257,9 @@ class Recommendations(unittest.TestCase):
 
         self.assertTrue(cli("validate", EXAMPLE)["valid"])
         output = cli("preview", "--capabilities", caps, "--evidence", source)
-        self.assertIsNone(output["roles"]["BLUE"]["best"]["selection"])
+        # Enabled T3 provider without explicit denial auto-detects as available.
+        self.assertEqual(output["roles"]["BLUE"]["best"]["selection"],
+                         dict(provider="demo", model="fake-b-2", effortKey="", effort=""))
         self.assertFalse(cache.directory().exists())
         with self.assertRaises(ValueError):
             cache.activate(self.payload, self.models, "none", output["version"])
@@ -267,3 +269,77 @@ class Recommendations(unittest.TestCase):
         self.assertEqual(cli("versions")["versions"], [current])
         self.assertEqual(cli("preview", "--capabilities", caps)["version"], current)
         self.assertEqual(cli("rollback", current, "--expected", current)["active"], current)
+
+    def test_leaderboard_evidence_ranking_and_activation(self):
+        day = str(evidence.today())
+        lb = {
+            "schema": 1,
+            "asOf": day,
+            "cases": [
+                {
+                    "kind": "leaderboard",
+                    "role": "HOST",
+                    "problem": "routine",
+                    "criteria": "Head-to-head blind coding battles (Elo)",
+                    "harness": "AgentDuel blind repository battles",
+                    "unit": "Elo",
+                    "minScore": 980,
+                    "candidates": [
+                        {
+                            "provider": "included",
+                            "model": "a",
+                            "version": "a-2026",
+                            "family": "alpha",
+                            "effortKey": "effort",
+                            "provisional": True,
+                            "sources": [
+                                {"kind": "official", "url": "https://example.org/a", "date": day},
+                                {"kind": "price", "url": "https://example.org/price", "date": day},
+                                {"kind": "benchmark", "url": "https://agentduel.com/leaderboard", "date": day},
+                            ],
+                            "ratings": [
+                                {"effort": "medium", "score": 1060, "costMicros": 1440000, "elapsedSeconds": 330},
+                                {"effort": "high", "score": 1219, "costMicros": 1970000, "elapsedSeconds": 240},
+                            ],
+                        },
+                        {
+                            "provider": "included",
+                            "model": "b",
+                            "version": "b-2026",
+                            "family": "beta",
+                            "effortKey": "effort",
+                            "sources": [
+                                {"kind": "official", "url": "https://example.org/b", "date": day},
+                                {"kind": "price", "url": "https://example.org/price", "date": day},
+                                {"kind": "benchmark", "url": "https://agentduel.com/leaderboard", "date": day},
+                            ],
+                            "ratings": [
+                                {"effort": "low", "score": 990, "costMicros": 620000, "elapsedSeconds": 168},
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+        models = {
+            ("included", "a"): dict(provider="included", model="a", version="a-2026", access="subscribed",
+                                    effortKey="effort", efforts=["medium", "high"], verifiedDefault="medium",
+                                    unauthorizedRoles=[]),
+            ("included", "b"): dict(provider="included", model="b", version="b-2026", access="subscribed",
+                                    effortKey="effort", efforts=["low", "medium"], verifiedDefault="low",
+                                    unauthorizedRoles=[]),
+        }
+        evidence.validate(lb)
+        rec = dict(catalog=cache.fingerprint(models), evidence=lb)
+        rep = report(rec, models, "routine", cache.digest(rec))
+        host = rep["roles"]["HOST"]
+        self.assertEqual(host["metricKind"], "leaderboard")
+        self.assertEqual(host["unit"], "Elo")
+        # Best Performance picks a at high (1219 Elo)
+        self.assertEqual(host["best"]["selection"], dict(provider="included", model="a", effortKey="effort", effort="high"))
+        self.assertTrue(host["best"]["ranking"][0]["provisional"])
+        # Best Value picks b at low ($0.62, >= 980 Elo floor)
+        self.assertEqual(host["value"]["selection"], dict(provider="included", model="b", effortKey="effort", effort="low"))
+        ver = cache.activate(lb, models, "none", rep["version"])
+        self.assertEqual(ver, rep["version"])
+        self.assertEqual(preview(models, ver, "routine")["roles"]["HOST"]["best"]["selection"]["model"], "a")

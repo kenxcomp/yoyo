@@ -8,6 +8,11 @@ export function panelLanguage(languages, fallback) {
   return 'en';
 }
 
+export function preferredLanguage(saved, languages, fallback) {
+  if (saved === 'zh-CN' || saved === 'en') return saved;
+  return panelLanguage(languages, fallback);
+}
+
 export function messages(language) {
   const pick = (zh, en) => language === 'zh-CN' ? zh : en;
   const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');

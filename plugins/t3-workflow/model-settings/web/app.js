@@ -1,6 +1,7 @@
-import {consume, pendingPolicy, renderProfiles, resetProfile, supportsRole} from './profiles.js';
+import {activeRecommendation, consume, pendingPolicy, renderProfiles, resetProfile, roleRecommendations, sameChoice, supportsRole} from './profiles.js';
+import {profileCopy} from './profile-copy.js';
 import {element, field, hue, icon} from './elements.js';
-import {localizeDocument, panelLanguage} from './i18n.js';
+import {localizeDocument, preferredLanguage} from './i18n.js';
 
 const $ = selector => document.querySelector(selector);
 let text, stages, scopes, keys, roles;
@@ -69,7 +70,10 @@ async function request(body) {
       const detail = language === document.documentElement.lang && data.error;
       throw new Error(detail || (conflict ? text.conflict : text.tryAgain));
     }
-    if (body && consume(data, body.action, state, notify)) return profilePanel();
+    if (body && consume(data, body.action, state, notify)) {
+      if (body.action === 'preview') renderGroups();
+      return profilePanel();
+    }
     state = data;
     $('#loading').hidden = true;
     $('#editor').hidden = false;
@@ -98,11 +102,11 @@ async function request(body) {
   }
 }
 
-function resolve(id) {
+function resolve(id, useDraft = true) {
   let value, source, kind = 'none';
   for (const key of keys) {
     const base = state.base[key]?.[id];
-    const layer = (key === scope ? draft : state.layers[key])?.[id];
+    const layer = (useDraft && key === scope ? draft : state.layers[key])?.[id];
     if (base) {
       value = base;
       const origin = state.base.nativeRoles?.includes(id) ? text.plugin : text.builtin;
@@ -165,7 +169,17 @@ function renderEditor() {
 }
 
 function profilePanel() {
-  renderProfiles({state, scope, roles, request, discard, current:id => resolve(id).value,
+  renderProfiles({
+    state, scope, roles, request, discard,
+    current: id => resolve(id, true).value,
+    savedCurrent: id => resolve(id, false).value,
+    selectChoice(choices) {
+      draft = {...draft, ...choices};
+      preview = '';
+      renderGroups();
+      updateSummary();
+      profilePanel();
+    },
     copy(choices) {
       draft = {...draft, ...choices};
       preview = '';
@@ -341,6 +355,33 @@ function renderRole(meta) {
   }
   if (max === 8) head.querySelector('.info p').textContent += text.current + values.length + '/8';
   card.append(head, box);
+  const recs = roleRecommendations(activeRecommendation(state), id);
+  if (recs) {
+    const pText = profileCopy(document.documentElement.lang);
+    const bar = element('div', 'role-recs');
+    const otherUi = id === 'UI_A' ? resolve('UI_B').value : id === 'UI_B' ? resolve('UI_A').value : null;
+    for (const [modeKey, labelText] of [['best', pText.shortBest], ['value', pText.shortValue]]) {
+      const pick = recs[modeKey];
+      if (!pick) continue;
+      const active = sameChoice(value, pick.selection);
+      const clash = !Array.isArray(pick.selection) && otherUi && match(otherUi, pick.selection);
+      const btn = element('button', 'rec-pill' + (active ? ' active' : ''));
+      btn.type = 'button';
+      btn.setAttribute('aria-pressed', String(active));
+      btn.disabled = !!clash;
+      btn.title = clash ? pText.uiCollision : `${labelText}: ${pick.fullLabel}${pick.metric ? ' (' + pick.metric + ')' : ''}`;
+      const top = element('span', 'rec-pill-head');
+      top.append(element('span', 'rec-pill-tag', labelText));
+      if (pick.metric) top.append(element('span', 'rec-pill-metric', pick.metric));
+      btn.append(top, element('span', 'rec-pill-model', pick.shortLabel));
+      btn.onclick = () => {
+        const nextValues = max ? pick.selection.map(s => ({...s})) : [{...pick.selection}];
+        change(meta, nextValues, id + '0');
+      };
+      bar.append(btn);
+    }
+    if (bar.childNodes.length) card.append(bar);
+  }
   return card;
 }
 
@@ -453,10 +494,25 @@ window.addEventListener('beforeunload', event => {
   if (dirty() || pendingPolicy()) { event.preventDefault(); event.returnValue = true; }
 });
 
-function localize() {
-  const language = panelLanguage(navigator.languages, navigator.language);
+const LANG_KEY = 't3-model-settings-lang';
+
+function savedLanguage() {
+  try { return localStorage.getItem(LANG_KEY); } catch { return null; }
+}
+
+function syncLangSwitch(language) {
+  document.querySelectorAll('#langSwitch button[data-lang]').forEach(btn => {
+    btn.setAttribute('aria-pressed', String(btn.dataset.lang === language));
+  });
+}
+
+function localize(override) {
+  const language = override === 'zh-CN' || override === 'en'
+    ? override
+    : preferredLanguage(savedLanguage(), navigator.languages, navigator.language);
+  syncLangSwitch(language);
   if (text && language === document.documentElement.lang) return;
-  const focused = document.activeElement.id;
+  const focused = document.activeElement?.id;
   const status = $('#status');
   if (!status.classList.contains('error')) status.hidden = true;
   text = localizeDocument(language);
@@ -479,6 +535,14 @@ function localize() {
   }
 }
 
+document.querySelectorAll('#langSwitch button[data-lang]').forEach(btn => {
+  btn.onclick = () => {
+    const lang = btn.dataset.lang;
+    try { localStorage.setItem(LANG_KEY, lang); } catch {}
+    localize(lang);
+  };
+});
+
 localize();
-window.addEventListener('languagechange', localize);
+window.addEventListener('languagechange', () => localize());
 request();

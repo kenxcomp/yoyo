@@ -11,6 +11,7 @@ LEGACY_14_ROLES = GROUPS | {"HANDOFF", "HOST", "UI_A", "UI_B", "BLUE", "RED", "R
 ROLES = LEGACY_14_ROLES | {"DISPATCHER"}
 PROBLEMS = ("routine", "design", "implementation", "debugging", "concurrency", "testing", "review")
 OPTIONS = ("effort", "reasoningEffort", "thought_level")
+CASE_KINDS = ("trials", "leaderboard")
 LIMIT = 4 * 1024 * 1024
 
 
@@ -60,6 +61,10 @@ def identifier(value, model=False):
 
 def integer(number, minimum=0, maximum=10**9):
     check(type(number) is int and minimum <= number <= maximum, "Invalid count, cost or threshold")
+
+
+def number(value, minimum=0, maximum=10**9):
+    check(type(value) in (int, float) and minimum <= value <= maximum, "Invalid score or threshold")
 
 
 def date_field(value, cutoff):
@@ -114,6 +119,22 @@ def trials(candidate, runs):
         integer(trial["elapsedSeconds"], 1)
 
 
+def ratings(candidate):
+    efforts = set()
+    for rating in rows(candidate["ratings"], 16):
+        fields(rating, "effort score costMicros elapsedSeconds")
+        effort = rating["effort"]
+        if candidate["effortKey"]:
+            identifier(effort)
+        else:
+            check(effort == "", "Effort without an option key")
+        check(effort not in efforts, "Duplicate effort")
+        efforts.add(effort)
+        number(rating["score"], 0.0001, 10**9)
+        integer(rating["costMicros"], 1, 10**15)
+        integer(rating["elapsedSeconds"], 1)
+
+
 def validate(evidence):
     fields(evidence, "schema asOf cases")
     integer(evidence["schema"], 1, 1)
@@ -121,18 +142,40 @@ def validate(evidence):
     cases = set()
     identities = {}
     for case in rows(evidence["cases"], len(ROLES) * len(PROBLEMS)):
-        fields(case, "role problem criteria harness runs minAccepted candidates")
+        check(isinstance(case, dict), "Expected case object")
+        kind = case.get("kind", "trials")
+        check(isinstance(kind, str) and kind in CASE_KINDS, "Unknown evidence case kind")
+        if kind == "leaderboard":
+            allowed = {"kind", "role", "problem", "criteria", "harness", "minScore", "candidates", "unit"}
+            required = allowed - {"unit"}
+            check(required <= set(case) <= allowed, "Expected leaderboard case fields")
+            if "unit" in case:
+                label(case["unit"])
+            number(case["minScore"], 0, 10**9)
+        else:
+            expected = "kind role problem criteria harness runs minAccepted candidates" if "kind" in case else (
+                "role problem criteria harness runs minAccepted candidates"
+            )
+            fields(case, expected)
+            integer(case["runs"], 1, 1000000)
+            integer(case["minAccepted"], 1, case["runs"])
         role, problem = case["role"], case["problem"]
         check(isinstance(role, str) and role in ROLES and problem in PROBLEMS, "Unknown role or problem")
         check((role, problem) not in cases, "Duplicate role and problem")
         cases.add((role, problem))
         label(case["criteria"])
         label(case["harness"])
-        integer(case["runs"], 1, 1000000)
-        integer(case["minAccepted"], 1, case["runs"])
         routes = set()
         for item in rows(case["candidates"], 64):
-            fields(item, "provider model version family effortKey sources trials")
+            check(isinstance(item, dict), "Expected candidate object")
+            if kind == "leaderboard":
+                cand_allowed = {"provider", "model", "version", "family", "effortKey", "sources", "ratings", "provisional"}
+                cand_req = cand_allowed - {"provisional"}
+                check(cand_req <= set(item) <= cand_allowed, "Expected leaderboard candidate fields")
+                if "provisional" in item:
+                    check(type(item["provisional"]) is bool, "Invalid provisional flag")
+            else:
+                fields(item, "provider model version family effortKey sources trials")
             for key in ("provider", "model", "version", "family"):
                 identifier(item[key], model=key in ("model", "version"))
             check(not re.search(r"(?:^|[-./])latest$", item["version"], re.I), "Expected an exact version")
@@ -143,5 +186,8 @@ def validate(evidence):
             identity = item["version"], item["family"], item["effortKey"]
             check(identities.setdefault(route, identity) == identity, "Inconsistent model identity")
             sources(item["sources"], as_of)
-            trials(item, case["runs"])
+            if kind == "leaderboard":
+                ratings(item)
+            else:
+                trials(item, case["runs"])
     return evidence
