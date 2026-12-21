@@ -19,7 +19,7 @@ python3 -B "$FLOW" prepare "${scope[@]}" "${host[@]}" --stage 1 --tier "$CR_LOOP
   --launch "$BRIEF" --batch "$BATCH_ID" --channel message
 ```
 
-BRIEF is a JSON object with goal (include decisions/non-goals), branch, dirty (clean or isolated paths),
+BRIEF is a JSON object with goal (include the Step 1 alignment summary: locked interview decisions, non-goals, remaining assumptions, and anti-re-interview lock; reusable by Stage 3 --scope-brief), branch, dirty (clean or isolated paths),
 workspace (string "worktree" or an object with type "root"/"existing_worktree" and absolute worktreePath),
 and meta. Supply taskTitle, targetBranch, baseRef,
 expectedBaseSha, hasTrellis, workflowTier (small-direct/tdd/single-track), implementationAuthorized,

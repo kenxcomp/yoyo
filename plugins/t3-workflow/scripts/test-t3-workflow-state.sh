@@ -383,12 +383,16 @@ fi
 for ref in \
   "$REPO_ROOT/plugins/t3-workflow/references/coordinator-templates.md" \
   "$REPO_ROOT/plugins/t3-workflow/references/legacy-coordinator.md" \
+  "$REPO_ROOT/plugins/t3-workflow/references/requirement-interview.md" \
   "$REPO_ROOT/plugins/t3-workflow/references/tdd-recovery-and-edge-cases.md" \
   "$REPO_ROOT/plugins/t3-cr-loop/references/edge-cases.md" \
   "$REPO_ROOT/plugins/t3-cr-loop/references/pr-fallback-and-recovery.md"
 do
   [ -f "$ref" ] && ok || bad "missing on-demand cold-path reference $ref"
 done
+grep -q "references/requirement-interview.md" "$REPO_ROOT/plugins/t3-workflow/skills/t3-branch-coordinator/SKILL.md" \
+  && grep -q "需求对齐摘要" "$REPO_ROOT/plugins/t3-workflow/references/requirement-interview.md" \
+  && ok || bad "t3-branch-coordinator requirement-interview contract missing"
 
 # 8b. Deterministic t3-delegate-dispatch.sh unit tests & cross-plugin byte-identity check
 WF_DISP="$HERE/t3-delegate-dispatch.sh"

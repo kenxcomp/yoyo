@@ -104,7 +104,7 @@ Live catalogue listing alone does not establish subscription access. Coordinator
 
 ## Branch coordination & execution tiers
 
-`/t3-branch-coordinator` is the **Free Main Window**. It interviews you, runs UI sign-off and confirmation cards, keeps a read-only board and owns Autonomous policy and audit. It never writes flow state. Instead it submits closed contract commands to the paired background **`t3-branch-dispatcher`**, which is the single writer for grouped `t3-flow-v1` v2 records and HOST batches and advances authorized stages silently.
+`/t3-branch-coordinator` is the **Free Main Window**. It inspects the codebase first, runs an adaptive [design-tree requirement interview](references/requirement-interview.md) for vague or multi-branch work (skipping or lightening clear single-point fixes and gap-checking `$t3-handoff` payloads), runs UI sign-off and confirmation cards, keeps a read-only board and owns Autonomous policy and audit. It never writes flow state. Instead it submits closed contract commands to the paired background **`t3-branch-dispatcher`**, which is the single writer for grouped `t3-flow-v1` v2 records and HOST batches and advances authorized stages silently.
 
 [Execution strategy](references/policy.md) inherits across the same four scopes, stored separately in `~/.config/t3-workflow/strategy.json`. Risk floors apply before launch.
 

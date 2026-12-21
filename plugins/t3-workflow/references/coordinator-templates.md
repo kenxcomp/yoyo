@@ -43,7 +43,7 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 
 ```markdown
 ## 任务目标
-<目标、背景、已确认需求决策与明确 Non-goals；若含 UI 改动附拍板约束与 HTML 设计稿路径/正文>
+<目标、背景、已拍板需求决策、明确 Non-Goals 与剩余假设（已拍板项默认锁定，Stage 1 仅在发现代码事实冲突时才回抛 decision.required，Stage 3 复用为 --scope-brief）；若含 UI 改动附拍板约束与 HTML 设计稿路径/正文>
 
 ## 授权与模型配置（优先于 skill 默认值）
 - 实施授权：<已授权直接实施 / 仅规划至审批暂停>

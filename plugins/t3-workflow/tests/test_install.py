@@ -88,6 +88,7 @@ class Installation(unittest.TestCase):
             ("t3-workflow", "communication/group_cli.py"),
             ("t3-workflow", "model-settings/downgrade.py"),
             ("t3-workflow", "references/legacy-coordinator.md"),
+            ("t3-workflow", "references/requirement-interview.md"),
             ("t3-workflow", "references/group-command.schema.json"),
             ("t3-workflow", "references/group-notification.schema.json"),
             ("t3-workflow", "references/group-cleanup-receipt.schema.json"),
