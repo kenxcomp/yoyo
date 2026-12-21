@@ -104,7 +104,7 @@ Best Performance（最佳性能）按每个角色实测的峰值采纳率排序�
 
 ## 分支统筹与执行档位
 
-`/t3-branch-coordinator` 是 **自由主窗口**：负责需求访谈、UI 签收与确认卡片，维护只读看板，并掌管自主模式策略与审计。它从不写入流程状态，而是向配对的后台 **`t3-branch-dispatcher`** 提交强契约命令；后者是分组 `t3-flow-v1` v2 记录和 HOST 批次的唯一写入者，并静默推进已授权的阶段。
+`/t3-branch-coordinator` 是 **自由主窗口**：先查代码再按需求清晰度与风险自适应开展[设计树需求访谈](references/requirement-interview.md)（仅明确且低风险的小修直接放行或极简追问，高风险小改仍收敛未决数据/兼容/回滚决策，`$t3-handoff` 外部定稿仅核验缺口与代码冲突），负责 UI 签收与确认卡片，维护只读看板，并掌管自主模式策略与审计。它从不写入流程状态，而是向配对的后台 **`t3-branch-dispatcher`** 提交强契约命令；后者是分组 `t3-flow-v1` v2 记录和 HOST 批次的唯一写入者，并静默推进已授权的阶段。
 
 [执行策略](references/policy.md)沿用同样的四级范围继承，单独保存在 `~/.config/t3-workflow/strategy.json`。风险下限在启动前生效。
 

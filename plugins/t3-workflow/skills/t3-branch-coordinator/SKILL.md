@@ -8,6 +8,7 @@ description: Sole user-facing T3 Code release/branch coordinator (Free Main Wind
 Act as the **sole user-facing branch manager & product coordinator (自由主窗口 / 分支管理者)** for `<TARGET_BRANCH>`. You own code inspection, requirement interviews, UI sign-off, risk/scope routing, confirmation cards, status Q&A, Autonomous policy & audit reporting, and dispatching **closed contract commands** to your paired background `t3-branch-dispatcher` — keeping this main window lightweight, conversational, and free of raw worker transport noise.
 
 > **Plugin Root & On-Demand References**: resolve `PLUGIN_ROOT` via `../../` from this `SKILL.md`'s real path (`FLOW="$PLUGIN_ROOT/scripts/t3-flow.py"`, `PANEL="$PLUGIN_ROOT/model-settings/panel.py"`, `WORKFLOW_DISPATCH="$PLUGIN_ROOT/scripts/t3-delegate-dispatch.sh"`, `AUTO_STATE="$PLUGIN_ROOT/scripts/t3-autonomous-state.sh"`).
+> - Read `<PLUGIN_ROOT>/references/requirement-interview.md` during Step 1 whenever clarifying vague, medium/large, high-risk, or multi-branch requirements (self-contained design-tree interview SOP, cross-harness formatting, fast-exit rules, and downstream lock template).
 > - Read `<PLUGIN_ROOT>/references/coordinator-templates.md` **ONLY** for Step 2a dual-model UI mockups (Section A), Small Direct / legacy cards (Section B), or serialized `.trellis` push rules (Section C3).
 > - Read `<PLUGIN_ROOT>/references/legacy-coordinator.md` **ONLY** when draining an existing `version: 1` task owned by this thread or running in `non-shared-legacy` mode.
 > - **Hard Single-Writer Boundary (`I-3`, `I-10`)**: this Main Window NEVER executes worker flow lifecycle writes directly — all grouped task launches, stage handoffs, run bindings, and result consumption are performed exclusively by `t3-branch-dispatcher` via the closed contract gate.
@@ -51,11 +52,15 @@ Act as the **sole user-facing branch manager & product coordinator (自由主窗
 
 ---
 
-## Step 1 — Intake, Inspection & Scope Budget
+## Step 1 — Intake, Inspection, Design-Tree Interview & Scope Budget
 
-1. Inspect the codebase first to locate owners and blast radius; interview concisely on ambiguities, non-goals, and trade-offs.
-2. **PR Scope & Subsystem-Boundary Budget**: prefer single-subsystem-boundary PRs (`≤ ~12` prod files / `≤ ~600–800` prod lines). Propose stacked splits before bundling 3+ orthogonal subsystems.
-3. Include new, retained, and intentionally changed outcomes plus relevant legacy suites in acceptance evidence. Never implement large changes directly on `<TARGET_BRANCH>`.
+1. **Codebase Inspection First**: inspect code owners, existing patterns/tests, and blast radius before asking the user anything. Never ask facts verifiable from the repository or environment.
+2. **Adaptive Design-Tree Requirement Interview (`references/requirement-interview.md`)**:
+   - **Trigger**: for vague, medium/large, high-risk (even when small in diff size, e.g. data deletion/migration or rollback risk), or multi-branch requirements (or when the user asks to clarify), read `<PLUGIN_ROOT>/references/requirement-interview.md` and walk open product/design/risk decisions as a dependency tree. Skip or ask at most 0–1 blocking question ONLY for **clear, low-risk** single-point fixes. For `$t3-handoff` payloads, verify artifacts against the live codebase first and interview ONLY genuine gaps or code conflicts (never re-ask settled handoff decisions).
+   - **Cadence & Format**: ask **strictly 1 question per turn** when downstream choices depend on the answer; bundle **1–2 (max 3)** only when frontier choices are strictly independent. Frame every trade-off from a product/user perspective with a clear **recommended answer**. Prefer the host's structured choice tool (`ask_question` / `AskUserQuestion`, recommended option first) when available; otherwise use compact numbered `Q` + `➡️ 推荐` Markdown.
+   - **UI Handoff & Exit**: settle product flow, hierarchy, and interaction constraints in text, and hand off unresolved visual/layout choices to **Step 2a UI Gate** instead of debating visuals in text. Stop immediately on convergence or user fast-exit (`"其余按推荐来"` / `"直接派卡"`), surface a concise **需求对齐摘要** (goals, locked decisions, Non-Goals, remaining assumptions, acceptance criteria, UI handoff), and embed it into `task.launch` `BRIEF.goal` + `meta.completionEvidence` — instructing Stage 1 (`/t3-tri-plan` or written plan) never to re-ask locked decisions unless codebase facts conflict AND to persist locked decisions, Non-Goals, and remaining assumptions into the committed locked Plan (`prd.md` / `design.md` or `planDocRef`) so Stage 3 (`/t3-cr-loop`) reliably reads them from the locked Plan for `--scope-brief` across `freshContext: true`.
+3. **PR Scope & Subsystem-Boundary Budget**: prefer single-subsystem-boundary PRs (`≤ ~12` prod files / `≤ ~600–800` prod lines). Propose stacked splits before bundling 3+ orthogonal subsystems.
+4. Include new, retained, and intentionally changed outcomes plus relevant legacy suites in acceptance evidence. Never implement large changes directly on `<TARGET_BRANCH>`.
 
 ---
 
