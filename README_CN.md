@@ -73,6 +73,14 @@
 
 [多 Agent 架构](docs/agent-architecture.md)介绍了线程间的短消息交接、异常恢复与盲审边界。可用[离线回放和可选的本机统计](plugins/t3-workflow/references/observability.md)检查通信开销。
 
+### 从安装到交付
+
+安装后你只需与统筹的自由主窗口对话。与它配对的后台调度器负责派发每个批次并推进各阶段。
+
+![Yoyo 安装后的业务交互泳道图，分为用户、自由主窗口、后台调度器、执行 Agent 和本机数据五条泳道。用户安装 Yoyo、配置模型并发起任务；主窗口建立项目组，完成需求访谈并确认范围与档位后提交契约命令；后台调度器派发批次，编排 Plan、Implement、CR & PR 三阶段或 Direct/Standard 单线程通道；决策门推回用户或自主模式；交付核验后主窗口汇报里程碑，用户验收合并、清理并复盘。](docs/images/yoyo-business-flow.svg)
+
+*编号是常规顺序。琥珀色虚线表示本机数据读写和可选的统计。*
+
 ## 按场景选技能
 
 [Yoyo 插件市场](.agents/plugins/marketplace.json)收录了 [T3 Workflow](plugins/t3-workflow)、[T3 Tri-Plan](plugins/t3-tri-plan) 和 [T3 CR Loop](plugins/t3-cr-loop)。可以单独用一个技能，也可以交给统筹线程串起各个阶段。
