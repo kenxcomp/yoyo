@@ -6,13 +6,13 @@ Read this file during **Step 1** when a user brings a vague, medium/large, high-
 
 ## 1. Adaptive Trigger & Bypass Matrix
 
-Evaluate clarity and blast radius **after** an initial read-only codebase inspection (never before):
+Evaluate clarity and blast radius **after** an initial read-only codebase inspection (never before). **Precedence**: verified `$t3-handoff` payloads take the gap/conflict check first; otherwise **high risk overrides small diff size** — only **clear, low-risk** changes may skip or lighten the interview.
 
 | Incoming Request Type | Interview Mode | What to Do |
 | --- | --- | --- |
-| **Vague / medium / large / multi-branch feature or refactor** (or user asks to clarify/grill) | **Deep Design-Tree Interview** | Run Sections 2–4 until blocking product/design decisions and acceptance criteria converge. |
-| **Clear, single-point bugfix or explicit small change** (unambiguous behavior & scope) | **Skip / Lightweight** | Inspect codebase, ask **0–1** genuinely blocking question (if any), and proceed directly to Step 2 confirmation card. |
-| **External `$t3-handoff` finalized spec / UI payload** | **Gap- & Conflict-Only Check** | Verify referenced artifact paths and cross-check against live code first. **Never re-ask already-settled decisions**; interview ONLY genuine gaps, missing acceptance criteria, or conflicts found in the codebase. |
+| **Vague / medium / large / high-risk / multi-branch change** — including small changes with data deletion/migration, compatibility, security, or rollback impact (or user asks to clarify/grill) | **Deep Design-Tree Interview** | Run Sections 2–4 to settle every open product, data-safety, compatibility, rollback, and acceptance decision (skip already-unambiguous facets). |
+| **Clear, low-risk single-point bugfix or explicit small change** (unambiguous behavior, scope & zero migration/rollback risk) | **Skip / Lightweight** | Inspect codebase, ask **0–1** genuinely blocking question (if any), and proceed directly to Step 2 confirmation card. |
+| **External `$t3-handoff` finalized spec / UI payload** | **Gap- & Conflict-Only Check** | Verify referenced artifact paths and cross-check against live code first. **Never re-ask already-settled decisions**; interview ONLY genuine gaps (e.g., missing acceptance/rollback criteria) or conflicts found in the codebase. |
 | **Autonomous Mode (`ACTIVE=1`)** | **Context-Aware** | Interactive requirement intake from the user still runs normally; unattended hourly patrols and background decision gates follow `/t3-autonomous-mode` instead of stalling for human interview replies. |
 
 ---
@@ -79,9 +79,10 @@ Before presenting the Step 2 confirmation card (or directly above it for compact
 - **UI 交棒**：<无 UI 变更 / 沿用已核验 handoff 定稿 / 交 Step 2a 双模型出图对比（列明待比较点）>
 ```
 
-### Zero-Schema-Break Downstream Handoff
-Propagate the confirmed summary into existing dispatch contracts without modifying `group-command.schema.json`:
+### Zero-Schema-Break Downstream Handoff (Surviving `freshContext: true`)
+Propagate the confirmed summary into existing dispatch contracts without modifying `group-command.schema.json`, and persist it into the committed locked Plan so boundaries survive `freshContext: true` and HOST model changes across stages:
 1. **`task.launch` Launch Brief (`BRIEF.goal`) & Legacy/Small-Direct Card (`B1 ## 任务目标`)**: embed the concise **目标与场景 / 已拍板决策 / Non-Goals / 剩余假设** verbatim, plus this explicit downstream lock line:
-   > `已拍板决策已与用户对齐锁定：Stage 1（/t3-tri-plan 或书面规划）不得重复向用户盘问上述已拍板产品决策，仅在发现代码/架构事实冲突或新出现的阻塞权衡时才通过 decision.required 回抛；Stage 3（/t3-cr-loop）复用本摘要中的已拍板决策与 Non-Goals 作为 --scope-brief 审查边界。`
-2. **Acceptance Evidence (`meta.completionEvidence`)**: translate the agreed **验收口径与证据** into concrete, verifiable checklist items (covering new, retained, and intentionally changed behavior).
-3. **UI Gate Output**: if Step 2a runs after the interview (or `$t3-handoff` supplies verified artifacts), forward the approved mockup paths and constraints via `uiMockupRef` / `uiConstraints` alongside the locked summary.
+   > `已拍板决策已与用户对齐锁定：Stage 1（/t3-tri-plan 或书面规划）不得重复向用户盘问上述已拍板产品决策（仅在发现代码/架构事实冲突或新出现的阻塞权衡时才通过 decision.required 回抛），且必须将本摘要中的「已拍板决策、Non-Goals 与剩余假设」原样持久化写入已提交的锁定计划（prd.md / design.md 或 planDocRef）；Stage 3（/t3-cr-loop）从锁定计划读取上述已拍板决策与 Non-Goals 传入 --scope-brief，确保跨 freshContext: true 审查边界不丢失。`
+2. **Stage 3 Durable Read-Back**: because `t3-workflow-state.json` and `t3-flow.py context` do not project `BRIEF.goal`, Stage 3 (`references/stage3.md` and `coordinator-templates.md` Section B3) ALWAYS reads locked decisions and Non-Goals from the committed locked Plan (`prd.md` / `design.md` or `planDocRef`) and passes them via `--scope-brief` when initializing/preparing `/t3-cr-loop`.
+3. **Acceptance Evidence (`meta.completionEvidence`)**: translate the agreed **验收口径与证据** into concrete, verifiable checklist items (covering new, retained, and intentionally changed behavior).
+4. **UI Gate Output**: if Step 2a runs after the interview (or `$t3-handoff` supplies verified artifacts), forward the approved mockup paths and constraints via `uiMockupRef` / `uiConstraints` alongside the locked summary.

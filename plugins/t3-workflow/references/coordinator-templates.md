@@ -43,7 +43,7 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 
 ```markdown
 ## 任务目标
-<目标、背景、已拍板需求决策、明确 Non-Goals 与剩余假设（已拍板项默认锁定，Stage 1 仅在发现代码事实冲突时才回抛 decision.required，Stage 3 复用为 --scope-brief）；若含 UI 改动附拍板约束与 HTML 设计稿路径/正文>
+<目标、背景、已拍板需求决策、明确 Non-Goals 与剩余假设（已拍板项默认锁定：Stage 1 仅在发现代码事实冲突时才回抛 decision.required，且必须将已拍板决策、Non-Goals 与剩余假设原样写入已提交的锁定计划 prd.md/design.md 或 planDocRef，供 Stage 3 跨 freshContext 读取并传入 --scope-brief）；若含 UI 改动附拍板约束与 HTML 设计稿路径/正文>
 
 ## 授权与模型配置（优先于 skill 默认值）
 - 实施授权：<已授权直接实施 / 仅规划至审批暂停>
@@ -112,7 +112,7 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
      - **高风险数据 / 同步 / 并发事务 PR**（默认 `CR_LOOP_TIER=high-risk`）：按配置组建 Council + 完整收敛（`ROUND_CAP=3`、`MAX_ROUNDS=8`、`RISK_PROMPT_ROUND=2`、`MAX_CYCLES=2`，第 2 轮起若 `P0=0 && P1=0 && P2>0` 强制进 Step `4r` 显式签收并保留 `confirmation-full`）。
      - **常规产品功能 PR**（`CR_LOOP_TIER=standard` 或 `t3-cr-state.sh init --tier standard`）：均衡档（`ROUND_CAP=2`、`MAX_ROUNDS=6`、`RISK_PROMPT_ROUND=2`，保留 Council 与安全底线，非崩溃 P2 从第 2 轮起提前收口至 Step `4r`）。
      - **纯 UI / 动画 / 文案 / 局部交互调整 PR**（`CR_LOOP_TIER=ui-light` 或 `t3-cr-state.sh init --tier ui-light`）：轻量档（`ROUND_CAP=2`、`MAX_ROUNDS=4`、`RISK_PROMPT_ROUND=2`，非崩溃 P2 从第 2 轮起提前收口至 Step `4r`）。
-   - **边界注入与争议裁决**：启动 `init`/`prepare` 时通过 `--scope-brief` 注入需求范围、Non-Goals 与信任边界；若任意轮次出现明显超纲或过度工程化的阻断项，严禁硬写重型补丁或静默忽略，走 Step `4d` 提请用户通过 `adjudicate-scope --user-confirmed` 显式裁决。
+   - **边界注入与争议裁决**：启动 `init`/`prepare` 时从已提交的锁定计划（`prd.md` / `design.md` 或 `planDocRef`）读取已拍板需求决策、Non-Goals 与信任边界并通过 `--scope-brief` 注入；若任意轮次出现明显超纲或过度工程化的阻断项，严禁硬写重型补丁或静默忽略，走 Step `4d` 提请用户通过 `adjudicate-scope --user-confirmed` 显式裁决。
    - **修复分流**：小修由 `HOST` 直接做；P0/P1 核心逻辑或 `step-back` 保留 5a 后按 TDD 协议重新解析并串行委派 `BLUE`（`isolation: "shared"`，登记 `upsert-delegate` 并审计终态/HEAD/树干净/范围）。
    - **分层测试与缓存复用（遵循 `t3-cr-loop` `review-protocol.md` 单一权威定义）**：中间修复轮（`5b`/`4s`）只跑最小 focused/模块边界测试；完整验证留到收敛后 Step 8 统一执行一次。所有构建/测试验证必须复用 `ownership.buildOutputs[]` 中已登记的固定路径（首次创建即 `upsert-build-output`，**严禁按 CR 轮次新建临时冷构建目录**），并优先走仓库级 test runner（禁止绕过 runner 裸跑）。
    - **任何 rebase 后**：通过 `t3-workflow-state.sh patch` 写回重映射的 `planCommitSha`、TDD `contractSha` 与 `postRedHead`/`postBlueHead`（`remapped` 或 `invalidated`），校验 `compute-red-tree`（变动则补 Step 5.2 replay），跑聚焦验证刷新 `record-calibration` 后回 `stage3-cr-pr`。

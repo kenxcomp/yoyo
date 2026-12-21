@@ -392,7 +392,10 @@ do
 done
 grep -q "references/requirement-interview.md" "$REPO_ROOT/plugins/t3-workflow/skills/t3-branch-coordinator/SKILL.md" \
   && grep -q "需求对齐摘要" "$REPO_ROOT/plugins/t3-workflow/references/requirement-interview.md" \
-  && ok || bad "t3-branch-coordinator requirement-interview contract missing"
+  && grep -q "low-risk" "$REPO_ROOT/plugins/t3-workflow/references/requirement-interview.md" \
+  && grep -q "planDocRef" "$REPO_ROOT/plugins/t3-workflow/references/requirement-interview.md" \
+  && grep -q -- "--scope-brief" "$REPO_ROOT/plugins/t3-workflow/references/stage3.md" \
+  && ok || bad "t3-branch-coordinator requirement-interview / stage3 scope-brief contract missing"
 
 # 8b. Deterministic t3-delegate-dispatch.sh unit tests & cross-plugin byte-identity check
 WF_DISP="$HERE/t3-delegate-dispatch.sh"
