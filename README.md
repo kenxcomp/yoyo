@@ -73,6 +73,14 @@ The panel listens on loopback and closes after 30 idle minutes. Preferences stay
 
 Read the [multi-agent architecture decision](docs/agent-architecture.md) for stage handoffs, recovery and blind review boundaries. Use [offline replay and optional local measurements](plugins/t3-workflow/references/observability.md) to check communication overhead.
 
+### From installation to delivery
+
+After installation you talk only to the coordinator's free main window. A paired background dispatcher launches each batch and advances the stages.
+
+![Yoyo business flow after installation, shown as swimlanes for you, the free main window, the background dispatcher, execution agents and local data. You install Yoyo, set models and start a task. The main window sets up a project group, interviews you and confirms scope and tier, then submits a contract command. The dispatcher launches batches and orchestrates Plan, Implement and CR & PR, or the single-thread Direct/Standard lane. Decision gates come back to you or to autonomous mode. After the delivery check, the main window reports milestones, and you accept, merge, clean up and review.](docs/images/yoyo-business-flow-en.svg)
+
+*Numbers show the usual order. Dashed amber lines show local data and the opt-in metrics.*
+
 ## Choose a workflow
 
 The [Yoyo marketplace](.agents/plugins/marketplace.json) includes [T3 Workflow](plugins/t3-workflow), [T3 Tri-Plan](plugins/t3-tri-plan) and [T3 CR Loop](plugins/t3-cr-loop). Start with one skill or have the coordinator run the stages together.
