@@ -13,7 +13,7 @@ Use this skill when the user has finalized a UI visual design (HTML mockup, spec
 
 1. **Zero Business-Repo Pollution**: finalized scratch artifacts (HTML/MD/images) MUST live outside the target Git working tree under `~/.t3/scratch/handoffs/<YYYYMMDD-HHMMSS>-<slug>/` (`--copy-artifact` copies them there automatically and writes `MANIFEST.json`). NEVER drop handoff files inside the project repo.
 2. **Never Block (`--wait` Forbidden)**: NEVER pass `--wait` to `t3 thread start` or `t3 thread send` — return immediately with the created/target `THREAD_ID` and `THREAD_LINK`.
-3. **Always Stdin (`-`)**: always deliver payloads via stdin (`-`) via `t3-handoff.sh` so long Markdown, Chinese text, and quotes never break shell escaping.
+3. **Always Stdin (`-`) & English Agent Handoff**: always deliver payloads via stdin (`-`) via `t3-handoff.sh` so long Markdown, UTF-8 text, and quotes never break shell escaping. Author the handoff payload (`--title`, `--summary`/`--summary-file`, `--decisions`, `--non-goals`) in **English** so agent-to-agent alignment into `$t3-branch-coordinator` stays consistent (keep exact product copy or verbatim user quotes if needed; report the Step 3 receipt back to the human user in the user's language).
 4. **Prevent Dual Coordinators**: when `--target-branch` (and optional `--stream`) is specified (and neither `--thread-id` nor `--new-thread` is given), `t3-handoff.sh` canonicalizes `(targetRef, stream)` via `t3-flow.py group canonicalize` (matching `group bootstrap` — omitted `--stream` targets ONLY the default unnamed slot, while `--stream <SLUG>` requires `--target-branch` and targets that exact named slot) and resolves active bound groups plus unbound pending windows carrying the trailing canonical marker `[stream:<refDigest12>#<stream>]`:
    - **1 matching active coordinator** → sends into that existing thread (`t3 thread send <threadId> --json -`, queued cleanly if busy).
    - **>1 matching active coordinators** (e.g. multiple unbound pending windows for the same slot) → fails closed and lists candidates; ask the user or pass `--thread-id <ID>` / `--new-thread`.
@@ -43,15 +43,15 @@ Write the concise handoff brief to a temp file (or pass `--summary`), copy final
 bash "$HANDOFF_SH" dispatch \
   --project "<PROJECT_PATH>" \
   --target-branch "<TARGET_BRANCH>" \
-  --title "<简洁任务标题>" \
+  --title "<Concise English task title>" \
   --source "Claude App" \
   --ui-sign-off completed \
   --slug "<short-slug>" \
   --copy-artifact "/abs/path/to/final-design.html" \
   --copy-artifact "/abs/path/to/design-spec.md" \
   --summary-file "/tmp/handoff-summary.md" \
-  --decisions "<已确认的核心产品与交互决策>" \
-  --non-goals "<明确不做项>" \
+  --decisions "<Confirmed core product & interaction decisions in English>" \
+  --non-goals "<Explicit non-goals in English>" \
   --open-app
 ```
 
@@ -64,8 +64,8 @@ Useful optional flags:
 - `--dry-run`: preview routing decision, exact `t3` command, and rendered payload without sending.
 
 ### Step 3 — Return Receipt to User
-Report the structured receipt returned by `t3-handoff.sh`:
-- **路由模式**：`start`（新建统筹主线程）或 `send`（投递至既有活跃统筹线程）
-- **T3 线程**：`THREAD_ID` 与可点击链接 `THREAD_LINK`（如有）
-- **交接包位置**：`HANDOFF_DIR` 与产物数量（零污染业务仓库）
-- **UI 拍板标记**：`UI_SIGN_OFF`（`completed` 时明确告知 T3 统筹将跳过 Step 2a 双模型出图，直接核验定稿后进入派卡）
+Report the structured receipt returned by `t3-handoff.sh` to the user in the **user's language**:
+- **Routing mode**: `start` (new coordinator thread) or `send` (delivered to existing active coordinator thread)
+- **T3 thread**: `THREAD_ID` and clickable `THREAD_LINK` (if present)
+- **Handoff bundle location**: `HANDOFF_DIR` and artifact count (zero business-repo pollution)
+- **UI sign-off flag**: `UI_SIGN_OFF` (when `completed`, note that the T3 coordinator will skip Step 2a dual-model UI mockups and proceed directly after verifying the finalized artifacts)

@@ -488,7 +488,7 @@ case "$CMD" in
         elif [ -n "$SLUG_ARG" ]; then
           _eff_title="[Handoff] $SLUG_ARG"
         else
-          _eff_title="[Handoff] 外部设计交接"
+          _eff_title="[Handoff] External Design Handoff"
         fi
       else
         _eff_title=$(perl -MEncode -e '
@@ -499,7 +499,7 @@ case "$CMD" in
           if (length($mk)) {
             $t = length($t) ? "$t $mk" : $mk;
           } elsif (!length($t)) {
-            $t = length($tb) ? "[Handoff] $tb" : "[Handoff] 外部设计交接";
+            $t = length($tb) ? "[Handoff] $tb" : "[Handoff] External Design Handoff";
           }
           print Encode::encode("UTF-8", $t);
         ' -- "$_eff_title" "$STREAM_MARKER" "$TARGET_BRANCH_ARG")

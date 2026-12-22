@@ -89,8 +89,9 @@ class Blind(unittest.TestCase):
         for row in self.obj['axis_matrix'].values():
             for cell in row.values():
                 self.assertIn(cell['evidence_note'], body)
+        self.assertIn('# Blind Synthesis Report\n\n', body)
         self.assertIn('P1 | Option 1 | 保留旧条目', body)
-        self.assertIn('## 待决问题\n\n—', body)
+        self.assertIn('## Open Product Forks\n\n—', body)
         self.assertNotIn('Attribution Reveal', body)
 
     def test_invalid_inputs_and_forged_replay(self):

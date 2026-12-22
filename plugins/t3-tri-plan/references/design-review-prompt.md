@@ -6,7 +6,8 @@ You are an independent read-only design reviewer auditing a frozen snapshot of `
 
 1. **DO NOT WRITE, CREATE, EDIT, OR DELETE ANY FILES.**
 2. Return **ONLY** a single strict JSON object matching `references/design-review-output.schema.json` (raw JSON, no duplicate keys, no extra properties, no surrounding prose or code fences).
-3. Echo the exact `mode` and `reviewed_design_sha256` given in the dispatch header.
+3. Write all JSON string values (`summary`, `title`, `pattern`, `still_wrong`, `fix`, `prevent`, `evidence`, `step_back[]`, `out_of_scope[]`) strictly in **English**.
+4. Echo the exact `mode` and `reviewed_design_sha256` given in the dispatch header.
 
 ## Required Reading (Frozen Inputs Given in Dispatch Header)
 

@@ -5,7 +5,7 @@ description: Explicitly enable, inspect, run hourly patrols for, or disable T3 C
 
 # T3 Autonomous / Overnight Mode (`t3-autonomous-mode`)
 
-Opt-in unattended governance mode for T3 Code branch orchestration. **NEVER enable silently or by default** — activate ONLY on explicit user request (e.g. "开启自主模式"). When `ACTIVE=0`, all workflows keep 100% existing manual fail-closed behavior.
+Opt-in unattended governance mode for T3 Code branch orchestration. **NEVER enable silently or by default** — activate ONLY on explicit user request (e.g. "enable autonomous mode" / "开启自主模式"). When `ACTIVE=0`, all workflows keep 100% existing manual fail-closed behavior. **Language boundary**: all inter-agent autonomous patrol prompts, `group submit` commands, and Dispatcher/worker interactions MUST stay in **English**; only the Coordinator's user-facing summaries and audit report (`REPORT_FILE`) communicate in the user's language.
 
 > **Plugin Root & Machine Contract Reference**: resolve `PLUGIN_ROOT` via `../../` from this `SKILL.md`'s real path (`AUTO_STATE="$PLUGIN_ROOT/scripts/t3-autonomous-state.sh"`). Read `<PLUGIN_ROOT>/references/autonomous-mode-protocol.md` for exact `evaluate-risk` / `record-decision` / `queue-pending` JSON schemas, `schedule_task` (and ACP fallback) payloads, and the hourly patrol prompt template.
 
@@ -17,14 +17,14 @@ Never pause or stall a thread because of risk tier when `ACTIVE=1`. Every decisi
    - Separate task creation always needs a user decision. Batch confirmed out-of-scope medium/high defects by cause, including other locations, and explicitly ask whether to create or link a follow-up. Never create, send or start a separate task automatically. Keep unrelated authorized work moving.
    - Applies to **all** workflow/engineering/product/design/CR/planning gates regardless of risk level (`low | medium | high`): Step `4d` (`adjudicate-scope --autonomous-session`) / `4r` / `4c` / `4h` (`ack-rules --autonomous-session`) / `downgrade-p1 --autonomous-session` / `5a` UX interaction, business-flow choices, UI mockup sign-off, `blocked-replan-required`, Phase 2a `product_forks[]`, `4a`/`4d` scope decisions, planning-only approvals, cross-contract `step-back`, stage handoffs, and any other choice.
    - Always choose the **most appropriate recommended option** based on engineering/product ROI and project safety boundaries (never blindly pick a fixed choice — e.g. on Step `4r` choose `--all`, `--classes <low-roi>` + fix remaining, or `4b` fix all per ROI; on destructive/prod-release prompts pick the safe non-destructive / defer-release recommendation).
-   - **Mandatory full-option logging (`record-decision` → Checklist A)**: every decision MUST pass **`availableOptions`** (non-empty array listing **ALL options available at decision time** in plain Chinese business language), `recommendedChoice`, `rationale`, `riskLevel` (tagged automatically as `low | medium | high`), and concrete `evidence`. The closure report displays every decision's full option list alongside the adopted recommendation.
+   - **Mandatory full-option logging (`record-decision` → Checklist A)**: every decision MUST pass **`availableOptions`** (non-empty array listing **ALL options available at decision time** in plain business language for the user-facing audit report), `recommendedChoice`, `rationale`, `riskLevel` (tagged automatically as `low | medium | high`), and concrete `evidence`. The closure report displays every decision's full option list alongside the adopted recommendation.
 2. **Objective technical gates & physical blockers only (NOT risk stops)**:
    - **`pr-auto-merge`**: still checks objective merge readiness + `allowMergeTargets` whitelist (open, non-draft, conflict-free, exact `expectedHeadSha` GitHub Codex Review clean, required CI green). If Codex Review or CI is `pending` → `defer-retry` until next patrol; if failing/conflicting/Codex-objected → route a fix rather than merging broken code.
    - **Checklist B (`queue-pending`)**: reserved ONLY for physically unresolvable external blockers that cannot proceed without human credentials/action (e.g. `external-blocker-requires-human`: missing user-only login/2FA/secret).
 
 ## Operations
 
-### 1. Enable (`开启自主模式`)
+### 1. Enable (`enable autonomous mode`)
 1. **Project Group scope resolution (`I-8`)**: first check `python3 -B "$PLUGIN_ROOT/scripts/t3-flow.py" group board --lead "$CURRENT_THREAD_ID" --json` (or `--target "$TARGET_BRANCH" [--stream "$STREAM"] --json`).
    - If invoked from a background Dispatcher thread, **refuse writes** and redirect to the Main Window link (`leadLink`).
    - For a Project Group, resolve `GROUP_ID`, immutable `GROUP_SCOPE_ID`, and exact `TARGET_REF` (`refs/heads/<TARGET_BRANCH>`), and pass `--group "$GROUP_ID" --target-ref "$TARGET_REF" --coordinator "$GROUP_SCOPE_ID"` on EVERY `t3-autonomous-state.sh` call (`enable`/`status`/`show`/`bind-schedule`/`evaluate-risk`/`record-decision`/`queue-pending`/`record-patrol`/`disable`/`report`). Grouped sessions are stored independently at `<autonomous-root>/<projectKey>/groups/<groupId>-<refDigest8>.{json,lock}` with ZERO cross-branch fallback (`ACTIVE=0` on mismatch).
@@ -42,21 +42,21 @@ Never pause or stall a thread because of risk tier when `ACTIVE=1`. Every decisi
    ```
 4. Confirm `SESSION_ID`, `GROUP_ID`/`TARGET_REF` (if grouped), `ALLOW_MERGE_TARGETS`, `SCHEDULED_TASK_ID`, and next patrol time to the user.
 
-### 2. Inspect Status (`查看自主模式状态`)
-Run `bash "$AUTO_STATE" report [--group "$GROUP_ID" --target-ref "$TARGET_REF"] [--coordinator "$COORDINATOR_THREAD_ID" | --session "$SESSION_ID"]`. It writes/refreshes the full Markdown snapshot outside the git repo (`REPORT_FILE=<abs_path>`) and prints only compact counts. Reply with a brief status summary + clickable link `[查看完整审计报告 (<SESSION_ID>.md)](<REPORT_FILE>)` (**NEVER paste the full report body into chat**).
+### 2. Inspect Status (`inspect autonomous status`)
+Run `bash "$AUTO_STATE" report [--group "$GROUP_ID" --target-ref "$TARGET_REF"] [--coordinator "$COORDINATOR_THREAD_ID" | --session "$SESSION_ID"]`. It writes/refreshes the full Markdown snapshot outside the git repo (`REPORT_FILE=<abs_path>`) and prints only compact counts. Reply to the user in the user's language with a brief status summary + clickable link `[Full Audit Report (<SESSION_ID>.md)](<REPORT_FILE>)` (**NEVER paste the full report body into chat**).
 
-### 3. Hourly Patrol Tick (`定时巡检`)
+### 3. Hourly Patrol Tick (`scheduled patrol`)
 1. Verify `bash "$AUTO_STATE" status [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID"` reports `ACTIVE=1` (if `ACTIVE=0`, immediately delete the stale `SCHEDULED_TASK_ID` and stop).
 2. Inspect `group board` (for Project Groups) or unsettled threads (`t3_thread_list(settled: false)` + `t3_thread_read`) and linked open PRs (`pull_request_read(include: ["checks","threads","comments"])`): recover forgotten reports, unblock ALL pending decision gates by executing the most appropriate recommended option and logging `record-decision` with **all `availableOptions[]`**, submit authorized grouped actions through `t3-flow.py group submit` (`authSource: "autonomous-policy"`, `autonomousSessionId`, `decisionAuditId` — Dispatcher commits `permit_committed` under `autonomous_session -> group` and re-verifies the live `pr.merge` technical gate before every merge, `I-6`/`I-16`), and queue ONLY physically unresolvable external blockers to Checklist B.
 3. Log heartbeat: `bash "$AUTO_STATE" record-patrol [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID" --file "$PATROL_JSON"`.
 
-### 4. Disable & Audit Report (`关闭自主模式`)
+### 4. Disable & Audit Report (`disable autonomous mode`)
 1. Read `SESSION_ID` and `SCHEDULED_TASK_ID` via `status`.
 2. **Mandatory schedule cleanup first**: delete `SCHEDULED_TASK_ID` via `delete_scheduled_task` (or ACP fallback) → record `deleted | not-found | failed`.
-3. Snapshot current unsettled threads into `$THREADS_JSON` and close atomically (fails closed if a bound schedule lacks cleanup status; automatically writes the full Chinese Markdown report to `REPORT_FILE` outside the git repo and outputs compact counts):
+3. Snapshot current unsettled threads into `$THREADS_JSON` and close atomically (fails closed if a bound schedule lacks cleanup status; automatically writes the full user-facing Markdown report to `REPORT_FILE` outside the git repo and outputs compact counts):
    ```bash
    bash "$AUTO_STATE" disable [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID" \
      --schedule-cleanup-status "<deleted|not-found|failed|none>" \
      --schedule-cleanup-note "<detail>" --active-threads-file "$THREADS_JSON"
    ```
-4. **Context-safe delivery (file link, NOT full paste)**: NEVER dump the full report body into chat! Reply with a concise 4–6 line summary (会话 ID、总决策数及高/中/低风险分布、清单 B 物理阻塞数、巡检次数与定时任务清理回执——若 `failed` 必须显著告警并附 `SCHEDULED_TASK_ID`) plus a clickable Markdown link `[查看完整自主模式审计报告 (<SESSION_ID>.md)](<REPORT_FILE>)` so the user clicks to inspect the full report (含每项决策的当时全部可选项与凭证) directly in T3 Code's file viewer.
+4. **Context-safe delivery (file link, NOT full paste)**: NEVER dump the full report body into chat! Reply to the user in the user's language with a concise 4–6 line summary (session ID, total decisions and high/medium/low risk counts, Checklist B physical blocker count, patrol count, and schedule cleanup receipt — prominently warning with `SCHEDULED_TASK_ID` if `failed`) plus a clickable Markdown link `[Full Autonomous Audit Report (<SESSION_ID>.md)](<REPORT_FILE>)` so the user clicks to inspect the full report (with every decision's full option list and evidence) directly in T3 Code's file viewer.

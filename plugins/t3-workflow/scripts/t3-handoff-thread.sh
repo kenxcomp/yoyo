@@ -407,10 +407,10 @@ build_handoff_payload() {
       printf '$t3-branch-coordinator\n\n'
     fi
     printf '<!-- T3_HANDOFF_V1 -->\n'
-    printf '## 外部设计 / 方案交接（Handoff）\n'
+    printf '## External Design / Plan Handoff\n'
     printf -- '- **HANDOFF_SOURCE**: `%s`\n' "$_source"
     printf -- '- **TARGET_PROJECT**: `%s`\n' "$_project"
-    printf -- '- **TARGET_BRANCH**: `%s`\n' "${_target_branch:-待确认}"
+    printf -- '- **TARGET_BRANCH**: `%s`\n' "${_target_branch:-TBD}"
     if [ -n "$_target_stream" ]; then
       printf -- '- **TARGET_STREAM**: `%s`\n' "$_target_stream"
     fi
@@ -421,7 +421,7 @@ build_handoff_payload() {
     printf '\n'
 
     if [ -s "$_artifacts_file" ]; then
-      printf '### 定稿产物清单（绝对路径）\n'
+      printf '### Finalized Artifacts (Absolute Paths)\n'
       while IFS= read -r _ap; do
         [ -n "$_ap" ] || continue
         printf -- '- `%s`\n' "$_ap"
@@ -430,36 +430,37 @@ build_handoff_payload() {
     fi
 
     if [ -s "$_summary_file" ]; then
-      printf '### 需求与设计定稿摘要\n'
+      printf '### Finalized Requirement & Design Summary\n'
       cat "$_summary_file"
       printf '\n\n'
     fi
 
     if [ -n "$_decisions" ]; then
-      printf '### 已确认的产品 / 交互决策\n%s\n\n' "$_decisions"
+      printf '### Confirmed Product / Interaction Decisions\n%s\n\n' "$_decisions"
     fi
 
     if [ -n "$_non_goals" ]; then
-      printf '### 明确 Non-goals\n%s\n\n' "$_non_goals"
+      printf '### Explicit Non-Goals\n%s\n\n' "$_non_goals"
     fi
 
-    printf '### 统筹接手指令\n'
+    printf '### Coordinator Intake Instructions\n'
     if [ "$_ui_sign_off" = "completed" ]; then
-      printf -- '- **UI 已在外部由用户拍板（`UI_SIGN_OFF=completed`）**：请直接读取并核验上述定稿产物绝对路径，**跳过 Step 2a 双模型 UI 出图**，进入 Step 2 风险路由确认与 Step 3 任务卡派发（并将上述定稿绝对路径原样透传进任务卡）。\n'
+      printf -- '- **External UI sign-off completed (`UI_SIGN_OFF=completed`)**: read and verify the finalized artifact paths above, **skip Step 2a dual-model UI mockups**, and proceed to Step 2 risk routing and Step 3 task-card dispatch (forwarding the verified artifact paths verbatim into the task card).\n'
     elif [ "$_ui_sign_off" = "pending" ]; then
-      printf -- '- **UI 尚待拍板（`UI_SIGN_OFF=pending`）**：请参考上述草稿继续执行 Step 2a UI 方案确认后再派发任务卡。\n'
+      printf -- '- **UI sign-off pending (`UI_SIGN_OFF=pending`)**: use the drafts above to complete Step 2a UI sign-off before dispatching task cards.\n'
     else
-      printf -- '- 本次交接不涉及外部 UI 拍板跳过项，请按 `$t3-branch-coordinator` 标准流程核验后推进。\n'
+      printf -- '- No external UI sign-off bypass applies; inspect and proceed per the standard `$t3-branch-coordinator` workflow.\n'
     fi
     if [ "$_mode" = "start" ]; then
       if [ -n "$_target_stream" ]; then
-        printf -- '- 请按 `$t3-branch-coordinator` Step 0 绑定/确认目标分支 `%s` 与独立逻辑组 `--stream %s`（可配 `--pr-prefix "[%s]"`），完成代码核查与简短业务确认后派发任务卡。\n' "${_target_branch:-<TARGET_BRANCH>}" "$_target_stream" "$_target_stream"
+        printf -- '- Follow `$t3-branch-coordinator` Step 0 to bind/confirm target branch `%s` with stream `--stream %s` (optional `--pr-prefix "[%s]"`), inspect the codebase, confirm concisely with the user, and dispatch task cards.\n' "${_target_branch:-<TARGET_BRANCH>}" "$_target_stream" "$_target_stream"
       else
-        printf -- '- 请按 `$t3-branch-coordinator` Step 0 绑定/确认目标分支 `%s`，完成代码核查与简短业务确认后派发任务卡。\n' "${_target_branch:-<TARGET_BRANCH>}"
+        printf -- '- Follow `$t3-branch-coordinator` Step 0 to bind/confirm target branch `%s`, inspect the codebase, confirm concisely with the user, and dispatch task cards.\n' "${_target_branch:-<TARGET_BRANCH>}"
       fi
     else
-      printf -- '- 本消息已投递至当前活跃统筹线程，请结合既有分支绑定与账本直接接手评估并安排任务卡。\n'
+      printf -- '- Delivered to the active coordinator thread; assess against existing branch binding and ledger and schedule task cards accordingly.\n'
     fi
+    printf -- '- Keep all downstream agent-to-agent payloads (task briefs, group commands, plans, reviews, receipts) in English; communicate with the user in the user'\''s language.\n'
   } > "$_out_file" || die "failed to write payload file $_out_file"
 }
 

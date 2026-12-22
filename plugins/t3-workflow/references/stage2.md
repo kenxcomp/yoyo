@@ -5,4 +5,4 @@ Recheck authorization, HEAD and clean tree before patching stage2-implementing. 
 Reuse registered outputs and repo test runner (default focused-only via scripts/t3-test-gate.py, see test-scope.md for explicit project acceptance). Run /t3-tdd-adversarial through Step 5.2.5,
 including contract and per-ID evidence. For an approved single-track exemption implement and verify
 directly, still applying Step 5.2.5. Stop and report material plan drift. Commit, record-calibration
-and check-stage-ready --for stage3. Return stage.completed and stop. No CR, publishing or cleanup.
+and check-stage-ready --for stage3. Use English for all delegate briefs, calibration notes, incidents, and receipts; only the coordinator communicates with the user. Return stage.completed and stop. No CR, publishing or cleanup.

@@ -176,12 +176,12 @@ sub table {
 sub _render_synthesis_body {
   my ($data, $axes) = @_;
   my @slots = sort map { $_->{slot} } @{$data->{candidate_set}};
-  my $out = "# 盲审综合报告\n\n";
-  $out .= table('胜出方案', [qw(候选 理由)], [[@$data{qw(primary_winner winner_rationale)}]]);
-  $out .= table('候选摘要', [qw(候选 SHA-256)], [
+  my $out = "# Blind Synthesis Report\n\n";
+  $out .= table('Primary Winner', [qw(Candidate Rationale)], [[@$data{qw(primary_winner winner_rationale)}]]);
+  $out .= table('Candidate Summary', [qw(Candidate SHA-256)], [
     map { [@$_{qw(slot sha256)}] } sort { $a->{slot} cmp $b->{slot} } @{$data->{candidate_set}}
   ]);
-  $out .= table('事实核验', [qw(ID 候选 主张 状态 证据)], [
+  $out .= table('Fact Checks', [qw(ID Candidate Claim Status Evidence)], [
     map { [@$_{qw(id candidate_slot claim status file_line_evidence)}] } @{$data->{fact_checks}}
   ]);
   my @matrix;
@@ -189,24 +189,24 @@ sub _render_synthesis_body {
     my $row = $data->{axis_matrix}{$axis};
     push @matrix, [$axis, map { "$row->{$_}{rating} — $row->{$_}{evidence_note}" } @slots];
   }
-  $out .= table('十二维比较', ['维度', @slots], \@matrix);
-  $out .= table('未选方案', [qw(候选 原因)], [
+  $out .= table('12-Axis Comparison', ['Axis', @slots], \@matrix);
+  $out .= table('Eliminated Candidates', [qw(Candidate Rationale)], [
     map { [@$_{qw(slot rationale)}] } @{$data->{eliminated}}
   ]);
-  $out .= table('采纳项', [qw(来源 补足缺口 证据ID 引文 与胜出架构兼容)], [
+  $out .= table('Surgical Cherry-Picks', ['Source', 'Gap Addressed', 'Evidence ID', 'Quote', 'Compatible'], [
     map { [@$_{qw(source_slot gap_description evidence_fact_check_id evidence_quote)}, 'true'] }
       @{$data->{cherry_picks}}
   ]);
-  $out .= table('未采纳项', [qw(来源 建议 原因)], [
+  $out .= table('Rejected Ideas', [qw(Source Idea Reason)], [
     map { [@$_{qw(source_slot idea reason)}] } @{$data->{rejected_ideas}}
   ]);
-  $out .= table('待决问题', [qw(ID 问题 选项 取舍)], [
+  $out .= table('Open Product Forks', [qw(ID Question Options Trade-offs)], [
     map {
       my $to = ref($_->{trade_offs}) eq 'ARRAY' ? join("\n", @{$_->{trade_offs}}) : $_->{trade_offs};
       [$_->{id}, $_->{question}, join("\n", @{$_->{options}}), $to]
     } @{$data->{product_forks}}
   ]);
-  $out .= table('产品决策', [qw(ID 选择 用户原答)], [
+  $out .= table('Product Decisions', ['ID', 'Selected', 'User Answer'], [
     map { [@$_{qw(fork_id chosen_option user_answer)}] } @{$data->{product_decisions}}
   ]);
   return $out;

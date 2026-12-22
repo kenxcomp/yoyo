@@ -5,7 +5,8 @@ BOOT = """Locate t3-workflow via the real path of installed t3-branch-coordinato
 Before writing verify workspace, branch, baseline and dirty scope. Never push target or launch threads.
 Initialize scripts/t3-workflow-state.sh with supplied meta as taskMeta plus actual taskThreadId.
 For every model batch export T3_MODEL_WORKFLOW to its absolute STATE_FILE from the path command.
-Reuse registered build outputs and repo test runner. Only the coordinator advances stages."""
+Reuse registered build outputs and repo test runner. Only the coordinator advances stages.
+Use English for all inter-agent messages, plans, reviews, incidents, and receipts; only the coordinator communicates with the user."""
 PLAN = """Set stage1-planning. Trellis: /t3-tri-plan. Activate only when authorized. Otherwise obtain approved written
 design and acceptance plan. Record taskDir or planDocRef. Planning-only: pause before activation
 with decision.required.
