@@ -8,5 +8,8 @@ fields (`summary`, `options`, `recommendation`) in English (the coordinator tran
 Include user-visible impact and trade-offs first, then the technical location and evidence in the summary. Do not include secrets.
 If startup failed before state initialization, use the current command's v, task, request, stage plus actual
 HEAD and evidenceRef "incident" and the fields above, validate with `validate event FILE`. Report through
-the selected result channel once. In-turn questions use existing interactive tools. Do not treat a submitted
-terminal incident as approval or start work unprompted.
+the selected result channel once. In orchestrated mode (`t3-branch-coordinator` / `t3-branch-dispatcher`),
+NEVER prompt the user directly via interactive tools — route every approval or clarification through
+`decision.required` (in English) and resume only after coordinator resolution (`decision.resolved`);
+direct interactive tools apply only to standalone human sessions. Do not treat a submitted terminal
+incident as approval or start work unprompted.

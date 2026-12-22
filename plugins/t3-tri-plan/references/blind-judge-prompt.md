@@ -39,5 +39,5 @@ You are an **independent, zero-history blind judge** evaluating anonymous archit
 
 ## Strict Output Rules
 - Output **ONLY** the valid JSON object with **no duplicate keys** and **no extra properties**.
-- Write all JSON string values and Markdown fields strictly in **English**.
+- Write all judge-authored JSON string values and Markdown fields strictly in **English**, EXCEPT supplied `product_decisions` objects (`fork_id`, `chosen_option`, `user_answer`), which MUST be echoed byte-for-byte verbatim (preserving any historical non-English values already supplied in the header).
 - Echo the exact `candidate_set` (`slot` + 64-char `sha256`) from the dispatch header.

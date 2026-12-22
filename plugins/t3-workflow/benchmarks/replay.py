@@ -60,7 +60,7 @@ class Trace:
                         for draft in plan[0][4]:
                             self.add("read", role, draft)
                     if role == "reviewer":
-                        self.add("read", role, synthesis())
+                        self.add("read", role, synthesis(baseline))
                     raw = reply[slot] if role == "designer" else reply
                     self.send("receipt", role, "host", raw)
                     self.add("tool", "host", raw, "out")

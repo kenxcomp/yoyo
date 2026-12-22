@@ -353,7 +353,27 @@ if ($ver == 2) {
   fail("v3 freeze failed: $@") if $@;
 }
 my $canon = encode_canonical($unwrapped);
-fail("v$ver canonical replay mismatch") if $replay && $input_bytes ne $canon;
+if ($replay && $input_bytes ne $canon) {
+  my $matched_legacy = 0;
+  if ($ver == 2 || $ver == 3) {
+    my $legacy_unwrapped = unwrap_typed($root);
+    eval {
+      if ($ver == 2) {
+        freeze_v2($legacy_unwrapped, $raw, \@AXES, 1);
+      } else {
+        freeze_v3($legacy_unwrapped, $design_text, $raw, \@AXES, 1);
+      }
+    };
+    if (!$@) {
+      my $legacy_canon = encode_canonical($legacy_unwrapped);
+      if ($input_bytes eq $legacy_canon) {
+        $canon = $legacy_canon;
+        $matched_legacy = 1;
+      }
+    }
+  }
+  fail("v$ver canonical replay mismatch") unless $matched_legacy;
+}
 my $sha = sha256_hex($canon);
 
 if (defined $write_canon) {

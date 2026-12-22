@@ -1193,6 +1193,119 @@ print('BAD_STDOUT=1')
         self.assertNotIn(V3_DELIMITER.encode(), out_next)
         self.assertIn(b'schema_version = integer 2', out_next)
 
+    def test_legacy_pre_upgrade_v2_and_v3_receipts_replay_and_lock(self):
+        """Pre-upgrade v2 and v3 canonical receipts (Chinese synthesis headings) replay & lock cleanly."""
+        # Build legacy Chinese synthesis canonical receipts via BlindReport::freeze_v2 / freeze_v3(..., 1)
+        for proto in ('v2', 'v3'):
+            with self.subTest(proto=proto):
+                self.tearDown()
+                self.setUp()
+                run_id = self.prepare()
+                self.claim(run_id, 'judge')
+                header = self.project('--judge-protocol', proto)
+                if proto == 'v2':
+                    obj = copy.deepcopy(self.obj)
+                    obj['candidate_set'] = header['candidate_set']
+                    obj['product_decisions'] = []
+                    raw = dump(obj)
+                else:
+                    meta, design = self.make_v3()
+                    meta['candidate_set'] = header['candidate_set']
+                    meta['product_decisions'] = []
+                    raw = dump_v3(meta, design)
+                # Submit raw first so slot exists cleanly, then replace canonical slot file with pre-upgrade legacy bytes
+                res = self.submit(raw)
+                self.assertEqual(res['SLOT_STATE'], 'completed_valid')
+                slot_file = Path(res['RESULT_FILE'])
+                raw_file = self.tmp / f'legacy-{proto}-raw.txt'
+                raw_file.write_bytes(raw)
+                legacy_canon = self.command(
+                    'perl', f'-I{HERE}/lib', '-e',
+                    'use strict; use warnings; use StrictJson qw(unwrap_typed encode_canonical); '
+                    'use BlindReport qw(prepare_blind_input freeze_v2 freeze_v3); '
+                    'my @AXES = qw(architecture_fit ssot_invariants hidden_callers migration_compat '
+                    'real_entrypoint_tests abstraction_restraint prd_scope_fidelity rollback_viability '
+                    'unique_risks key_assumptions dependency_order failure_recovery_acceptance); '
+                    'open my $fh, "<:raw", $ARGV[0] or die $!; local $/; my $b = <$fh>; close $fh; '
+                    'my ($ver, $root, $rb, $rep, $dt) = prepare_blind_input($b, 1); '
+                    'my $u = unwrap_typed($root); '
+                    'if ($ver == 2) { freeze_v2($u, $rb, \\@AXES, 1); } else { freeze_v3($u, $dt, $rb, \\@AXES, 1); } '
+                    'binmode STDOUT, ":raw"; print encode_canonical($u);',
+                    raw_file,
+                )
+                self.assertIn('# 盲审综合报告'.encode('utf-8'), legacy_canon)
+                self.assertNotEqual(legacy_canon, slot_file.read_bytes())
+
+                # Rebind active-run slot sha & filename to simulate pre-upgrade recorded canonical file
+                legacy_sha = sha(legacy_canon)
+                legacy_rel = f'research/plans/runs/{run_id}/results/judge-a1-{legacy_sha[:16]}.json'
+                slot_file.unlink()
+                legacy_slot_file = self.task / legacy_rel
+                legacy_slot_file.write_bytes(legacy_canon)
+                active_path = self.plans / 'active-run.json'
+                ar = json.loads(active_path.read_bytes())
+                ar['slots']['judge']['result_sha256'] = legacy_sha
+                ar['slots']['judge']['result_file'] = legacy_rel
+                active_path.write_bytes(dump(ar))
+
+                # Both --verify and commit-phase2a MUST accept the untouched pre-upgrade receipt
+                self.project('--verify', '--judge-protocol', proto)
+                self.state('commit-phase2a')
+                self.assertEqual((self.plans / 'blind-eval.json').read_bytes(), legacy_canon)
+                self.assertIn('# 盲审综合报告', (self.plans / 'synthesis-body-locked.md').read_text(encoding='utf-8'))
+
+                # Tampering 1 byte of a legacy receipt MUST still fail closed in validate-blind-eval.pl
+                tampered = self.tmp / f'legacy-{proto}-tampered.json'
+                tampered_obj = json.loads(legacy_canon)
+                tampered_obj['synthesis_body_markdown'] += '!'
+                tampered.write_bytes(dump(tampered_obj))
+                manifest = self.tmp / f'legacy-{proto}-manifest.json'
+                manifest.write_bytes(dump({c['slot']: c['sha256'] for c in header['candidate_set']}))
+                proc = subprocess.run(
+                    ['perl', HERE / 'validate-blind-eval.pl', '--input', tampered, '--candidates-manifest', manifest],
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+
+    def test_localized_historical_decision_survives_second_fork_retry(self):
+        """A localized user_answer bound in attempt 1 stays valid across a second fork retry and lock."""
+        run_id = self.prepare()
+        self.claim(run_id, 'judge')
+        header1 = self.project()
+        meta1, design1 = self.make_v3()
+        meta1['candidate_set'] = header1['candidate_set']
+        meta1['product_forks'] = [dict(id='P1', question='Keep legacy rows?', options=['Keep', 'Drop'], trade_offs='Compat vs simplicity')]
+        meta1['product_decisions'] = []
+        self.assertEqual(self.submit(dump_v3(meta1, design1))['SLOT_STATE'], 'completed_forks_pending')
+
+        # Attempt 2 carries a localized (Chinese) user_answer and introduces a second fork P2
+        self.claim(run_id, 'judge')
+        d1 = [dict(fork_id='P1', chosen_option='Option 1', user_answer='保留旧条目以确保兼容')]
+        d1_file = self.tmp / 'dec-r1.json'
+        d1_file.write_bytes(dump(d1))
+        header2 = self.project('--decisions', d1_file)
+        self.assertEqual(header2['product_decisions'], d1)
+        meta2, design2 = self.make_v3()
+        meta2['candidate_set'] = header1['candidate_set']
+        meta2['product_decisions'] = d1
+        meta2['product_forks'] = [dict(id='P2', question='Retry timeout?', options=['5s', '15s'], trade_offs='Latency vs reliability')]
+        self.assertEqual(self.submit(dump_v3(meta2, design2))['SLOT_STATE'], 'completed_forks_pending')
+
+        # Attempt 3 preserves historical localized P1 verbatim while adding English P2
+        self.claim(run_id, 'judge')
+        d2 = d1 + [dict(fork_id='P2', chosen_option='Option 2', user_answer='Use 15s for slow networks')]
+        d2_file = self.tmp / 'dec-r2.json'
+        d2_file.write_bytes(dump(d2))
+        header3 = self.project('--decisions', d2_file)
+        self.assertEqual(header3['product_decisions'], d2)
+        meta3, design3 = self.make_v3()
+        meta3['candidate_set'] = header1['candidate_set']
+        meta3['product_decisions'] = d2
+        meta3['product_forks'] = []
+        self.assertEqual(self.submit(dump_v3(meta3, design3))['SLOT_STATE'], 'completed_valid')
+        self.project('--verify', '--decisions', d2_file)
+        self.state('commit-phase2a')
+
 
 if __name__ == '__main__':
     unittest.main()

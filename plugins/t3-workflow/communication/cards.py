@@ -5,8 +5,9 @@ BOOT = """Locate t3-workflow via the real path of installed t3-branch-coordinato
 Before writing verify workspace, branch, baseline and dirty scope. Never push target or launch threads.
 Initialize scripts/t3-workflow-state.sh with supplied meta as taskMeta plus actual taskThreadId.
 For every model batch export T3_MODEL_WORKFLOW to its absolute STATE_FILE from the path command.
-Reuse registered build outputs and repo test runner. Only the coordinator advances stages.
-Use English for all inter-agent messages, plans, reviews, incidents, and receipts; only the coordinator communicates with the user."""
+Reuse registered build outputs and repo test runner. Only the coordinator advances stages."""
+BOOT_V3 = (BOOT + "\nUse English for all inter-agent messages, plans, reviews, incidents, and receipts; "
+           "only the coordinator communicates with the user.")
 PLAN = """Set stage1-planning. Trellis: /t3-tri-plan. Activate only when authorized. Otherwise obtain approved written
 design and acceptance plan. Record taskDir or planDocRef. Planning-only: pause before activation
 with decision.required.
@@ -40,10 +41,11 @@ def message(command, launch=None, resolution=None, *, group_id=None, pr_prefix="
                 "using the absolute script path in your task worktree. Stop on error. Follow its instructions.")
     if launch is not None:
         pr_note = _pr_prefix_note(pr_prefix)
+        boot_card = BOOT_V3 if render_version >= 3 else BOOT
         if "standard" in launch:
             instruction = ("Standard only. Initialize stage2-implementing. Follow references/standard.md "
                            "through independent review and checkpoint before delivery. No stage switch.")
-            parts = [encode(command), BOOT, encode(launch), instruction]
+            parts = [encode(command), boot_card, encode(launch), instruction]
             if pr_note:
                 parts.append(pr_note)
             parts.append(receipt(command, group_id=group_id, render_version=render_version))
@@ -56,7 +58,7 @@ def message(command, launch=None, resolution=None, *, group_id=None, pr_prefix="
                           "switch to --strict and report before proceeding.")
         if launch.get("critical"):
             procedure += " Critical. Enforce full TDD, strict high-risk review and applicable recovery tests."
-        parts = [encode(command), BOOT, encode(launch), procedure]
+        parts = [encode(command), boot_card, encode(launch), procedure]
         if pr_note:
             parts.append(pr_note)
         parts.append(receipt(command, group_id=group_id, render_version=render_version))

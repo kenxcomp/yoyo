@@ -173,6 +173,9 @@ sub table {
   return "$out\n";
 }
 
+# NOTE: `plugins/t3-workflow/benchmarks/synthesis-en.md` pins the exact English
+# output of this renderer for `fixtures/blind-v2.json` — keep it in sync and run
+# `python3 -B -m unittest discover -s plugins/t3-workflow/benchmarks` on changes.
 sub _render_synthesis_body {
   my ($data, $axes) = @_;
   my @slots = sort map { $_->{slot} } @{$data->{candidate_set}};
@@ -212,20 +215,63 @@ sub _render_synthesis_body {
   return $out;
 }
 
+sub _render_synthesis_body_legacy {
+  my ($data, $axes) = @_;
+  my @slots = sort map { $_->{slot} } @{$data->{candidate_set}};
+  my $out = "# 盲审综合报告\n\n";
+  $out .= table('胜出方案', [qw(候选 理由)], [[@$data{qw(primary_winner winner_rationale)}]]);
+  $out .= table('候选摘要', [qw(候选 SHA-256)], [
+    map { [@$_{qw(slot sha256)}] } sort { $a->{slot} cmp $b->{slot} } @{$data->{candidate_set}}
+  ]);
+  $out .= table('事实核验', [qw(ID 候选 主张 状态 证据)], [
+    map { [@$_{qw(id candidate_slot claim status file_line_evidence)}] } @{$data->{fact_checks}}
+  ]);
+  my @matrix;
+  for my $axis (@$axes) {
+    my $row = $data->{axis_matrix}{$axis};
+    push @matrix, [$axis, map { "$row->{$_}{rating} — $row->{$_}{evidence_note}" } @slots];
+  }
+  $out .= table('十二维比较', ['维度', @slots], \@matrix);
+  $out .= table('未选方案', [qw(候选 原因)], [
+    map { [@$_{qw(slot rationale)}] } @{$data->{eliminated}}
+  ]);
+  $out .= table('采纳项', [qw(来源 补足缺口 证据ID 引文 与胜出架构兼容)], [
+    map { [@$_{qw(source_slot gap_description evidence_fact_check_id evidence_quote)}, 'true'] }
+      @{$data->{cherry_picks}}
+  ]);
+  $out .= table('未采纳项', [qw(来源 建议 原因)], [
+    map { [@$_{qw(source_slot idea reason)}] } @{$data->{rejected_ideas}}
+  ]);
+  $out .= table('待决问题', [qw(ID 问题 选项 取舍)], [
+    map {
+      my $to = ref($_->{trade_offs}) eq 'ARRAY' ? join("\n", @{$_->{trade_offs}}) : $_->{trade_offs};
+      [$_->{id}, $_->{question}, join("\n", @{$_->{options}}), $to]
+    } @{$data->{product_forks}}
+  ]);
+  $out .= table('产品决策', [qw(ID 选择 用户原答)], [
+    map { [@$_{qw(fork_id chosen_option user_answer)}] } @{$data->{product_decisions}}
+  ]);
+  return $out;
+}
+
 sub freeze_v2 {
-  my ($data, $raw, $axes) = @_;
+  my ($data, $raw, $axes, $legacy) = @_;
   my $text = decode('UTF-8', $raw, FB_CROAK | LEAVE_SRC);
   check_anonymous($data);
-  $data->{synthesis_body_markdown} = _render_synthesis_body($data, $axes);
+  $data->{synthesis_body_markdown} = $legacy
+    ? _render_synthesis_body_legacy($data, $axes)
+    : _render_synthesis_body($data, $axes);
   $data->{receipt} = { raw_json => $text, sha256 => sha256_hex($raw) };
 }
 
 sub freeze_v3 {
-  my ($data, $design_text, $raw, $axes) = @_;
+  my ($data, $design_text, $raw, $axes, $legacy) = @_;
   my $text = decode('UTF-8', $raw, FB_CROAK | LEAVE_SRC);
   $data->{initial_design_markdown} = $design_text;
   check_anonymous($data);
-  $data->{synthesis_body_markdown} = _render_synthesis_body($data, $axes);
+  $data->{synthesis_body_markdown} = $legacy
+    ? _render_synthesis_body_legacy($data, $axes)
+    : _render_synthesis_body($data, $axes);
   $data->{receipt} = { raw_payload => $text, sha256 => sha256_hex($raw) };
 }
 

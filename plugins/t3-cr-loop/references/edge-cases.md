@@ -1,12 +1,12 @@
 # t3-cr-loop Edge Cases & Recovery Reference (On-Demand Only)
 
-Read this file **ONLY** when one of the following rare/cold-path branches triggers during a `t3-cr-loop` run. Normal happy-path rounds stay strictly in `review-protocol.md`.
+Read this file **ONLY** when one of the following rare/cold-path branches triggers during a `t3-cr-loop` run. Normal happy-path rounds stay strictly in `review-protocol.md`. **Orchestrated vs standalone approval routing**: inside a worker under `t3-branch-coordinator` / `t3-branch-dispatcher`, NEVER prompt the user directly via interactive tools — pause and escalate every approval gate below (`0b`, `3c`, `4h`, `4d`, `4r`, `4c`, `5a`) in **English** through the worker `decision.required` / `blocked` incident path (`references/incident.md`) and wait for coordinator resolution. Direct interactive prompts (`ask_question` / localized chat) apply ONLY to standalone human sessions.
 
 ---
 
 ## Step 0b — First-Run Setup & Project Provider Authorization (`CONFIGURED=0`, `reconfigure`, or `NEEDS_PROVIDER_AUTH=1`)
 
-Use the host interactive prompt tool when available. Otherwise, offer concise multiple-choice options in plain text. Never invent defaults without user confirmation or persist unconfirmed choices.
+In standalone mode, use the host interactive prompt tool when available (otherwise offer concise multiple-choice options in plain text in the user's language). In orchestrated mode, pause and escalate via `blocked` / `decision.required` in English to coordinator/dispatcher. Never invent defaults without user confirmation or persist unconfirmed choices.
 
 1. Show live available providers, models, and real effort option values from `orchestrator_capabilities`.
 2. **Default single reviewer + effort** (for `incremental`, `confirmation-full`, `post-rebase-confirmation`; pre-recommend available `codex/gpt-6.2-sol` at `reasoningEffort: "medium"`).
@@ -33,7 +33,7 @@ Use the host interactive prompt tool when available. Otherwise, offer concise mu
   - Record `update-slot --state <failed|cancelled|interrupted>` (non-`record-result` failures). `interrupted` is never `clean`.
   - **1 auto-retry per slot**: if `attempt == 1` and the round was not cancelled (`cancel-round`), claim `attempt=2`, dispatch ONE fresh `delegate_task` with the new `clientRequestId` (for `completed_invalid`, append a brief JSON-only schema reminder), and `record-dispatch`. Never reuse `t3_thread_send`.
 - **Whole-round cancel**: `task_cancel` all running tasks and run `bash "$T3_STATE" cancel-round "$ROUND_DIR" --owner "$PARENT_THREAD_ID"` (disables auto-retry).
-- **Partial council failure (`VALID_SLOTS >= 1 && FAILED_SLOTS >= 1` after retry)**: pause and ask the user ("no response" is never consent):
+- **Partial council failure (`VALID_SLOTS >= 1 && FAILED_SLOTS >= 1` after retry)**: pause for explicit decision (orchestrated: escalate via `decision.required` in English; standalone: ask user directly; "no response" is never consent):
   - **(A) Proceed with valid reviewer(s)**: pass `--partial-approved "<summary>"` to `finish` and list absent models in Step 9b.
   - **(B) Abort**: `cancel-round`, write handoff with `Stop reason: reviewer-partial-failure`, stop.
 - **`VALID_SLOTS == 0`**: close active round, write `reviewer-error` handoff (9a), stop.
@@ -60,7 +60,7 @@ Use the host interactive prompt tool when available. Otherwise, offer concise mu
 
 ## Step 4h — Rule-File Edits Need Human Approval (`VERDICT=needs-human`)
 
-Show `RULE|` lines, `review.md`'s rule-file section, and `git diff <BASE_SHA>...<REVIEWED_HEAD> -- <paths>`. Ask the user ("no response" is never consent; an agent never approves its own rule edits):
+Show `RULE|` lines, `review.md`'s rule-file section, and `git diff <BASE_SHA>...<REVIEWED_HEAD> -- <paths>`. Request explicit approval (orchestrated: escalate via `decision.required` in English; standalone: ask user directly; "no response" is never consent; an agent never approves its own rule edits):
 - **(A) Approve**: `bash "$T3_STATE" ack-rules <RULES_FP> --base "$BASE" "<who / why>"` (updates `CLEAN_STREAK=`), then continue with **4a**.
 - **(B) Restore rules**: revert removed/rewritten/type-changed rule lines, commit (Step 6), return to Step 3.
 - **(C) Stop**: handoff with `Stop reason: rule-edits-declined`.
@@ -135,7 +135,7 @@ Use this gate at **any** dirty round (Round 1+, single-reviewer or council, `P0`
 
 ## Step 5a — Interaction-Logic Guard (ALWAYS ON, No Override)
 
-Any change to gestures/hit targets, modal/dialog/menu/sheet type, keyboard shortcuts/accessibility actions, navigation flow, or default actions (Return / primary button / outside-tap) MUST block and ask the user: current behavior, proposed change, 2–3 UX-preserving alternatives, and explicit "skip / leave as-is" ("no response" is never consent; under opt-in `/t3-autonomous-mode` with `ACTIVE=1`, execute the most appropriate UX-preserving recommended option and log all `availableOptions[]` via `t3-autonomous-state.sh record-decision`). Record `Interaction decision:` + `Original finding:` trailers (or `User-deferred interaction finding:` + `t3-cr-state.sh note` on skip so it is never re-reported).
+Any change to gestures/hit targets, modal/dialog/menu/sheet type, keyboard shortcuts/accessibility actions, navigation flow, or default actions (Return / primary button / outside-tap) MUST block and request explicit approval (orchestrated: escalate via `decision.required` in English; standalone: ask user directly): current behavior, proposed change, 2–3 UX-preserving alternatives, and explicit "skip / leave as-is" ("no response" is never consent; under opt-in `/t3-autonomous-mode` with `ACTIVE=1`, execute the most appropriate UX-preserving recommended option and log all `availableOptions[]` via `t3-autonomous-state.sh record-decision`). Record `Interaction decision:` + `Original finding:` trailers (or `User-deferred interaction finding:` + `t3-cr-state.sh note` on skip so it is never re-reported).
 
 ---
 
