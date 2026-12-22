@@ -32,6 +32,8 @@ export function profileCopy(locale) {
     policySaved: p('策略已保存', 'Strategy saved'),
     tiers: {auto:p('自动（仅观察）', 'Auto (observe only)'), direct:p('直接', 'Direct'), standard:p('标准', 'Standard'), deep:p('深入', 'Deep'), critical:p('关键', 'Critical')},
     tier: p('策略', 'Strategy'),
+    uiMode: p('UI 设计', 'UI design'),
+    uiModes: {'dual-model': p('双模型对比', 'Dual-model'), 'external-handoff': p('外部 Harness + $t3-handoff', 'External harness + $t3-handoff')},
     inherit: p('继承', 'Inherit'),
     existing: p('原流程', 'Existing workflow'),
     shadow: p('观察建议', 'Shadow suggestions'),

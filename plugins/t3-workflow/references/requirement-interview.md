@@ -55,7 +55,7 @@ Use these dimensions as a **mental pruning checklist** (only ask about dimension
 5. **Acceptance Criteria**: concrete new, retained, and intentionally changed outcomes plus required test/runtime verification evidence.
 6. **UI Gate Handoff Boundary (No Text-Only Visual Bikeshedding)**:
    - Text interviews settle **product flow, information hierarchy, interaction rules, states, and constraints**.
-   - **Do NOT endlessly debate visual layout, spacing, or styling in text.** If genuine visual/layout choices remain unresolved, record them explicitly as **"Open UI comparison items"** and hand them off cleanly to **Step 2a Dual-Model UI Mockups** (`coordinator-templates.md` Section A) — unless bypassed by verified `$t3-handoff` `UI_SIGN_OFF=completed`.
+   - **Do NOT endlessly debate visual layout, spacing, or styling in text.** If genuine visual/layout choices remain unresolved, record them explicitly as **"Open UI comparison items"** and hand them off cleanly to **Step 2a UI Design Gate** (`coordinator-templates.md` Section A — either `dual-model` mockups or `external-handoff` copyable prompt + `$t3-handoff` return per `/t3-model-settings` `uiDesign`) — unless bypassed by verified `$t3-handoff` `UI_SIGN_OFF=completed`.
 
 ### Convergence & Fast-Exit Rules
 - **Natural Convergence**: stop immediately once no blocking product/design question remains and acceptance criteria are clear. Do not exhaust low-value hypothetical branches.
@@ -76,7 +76,7 @@ Before presenting the Step 2 confirmation card (or directly above it for compact
 - **Non-Goals**: <explicitly excluded boundaries>
 - **Remaining Assumptions**: <defaults adopted for unexpanded items; write "None" if none>
 - **Acceptance Criteria & Evidence**: <new / retained / intentionally changed outcomes + required test/runtime evidence>
-- **UI Handoff**: <No UI change / Reuse verified handoff artifacts / Hand off to Step 2a dual-model UI mockups (list comparison points)>
+- **UI Handoff**: <No UI change / Reuse verified handoff artifacts / Hand off to Step 2a `dual-model` mockups or `external-handoff` prompt per `uiDesign` config (list open visual/comparison points)>
 ```
 
 ### Zero-Schema-Break Downstream Handoff (English-Only Inter-Agent Propagation Surviving `freshContext: true`)

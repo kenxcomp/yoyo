@@ -9,13 +9,23 @@ from communication.contracts import decode, digest, encode, require
 
 SCOPES = ("global", "project", "thread", "task")
 TIERS = ("direct", "standard", "deep", "critical")
-KNOWN_LAYER_KEYS = frozenset({"tier", "shadow"})
+UI_DESIGN_MODES = ("dual-model", "external-handoff")
+MAX_UI_PROMPT_LEN = 1000
+KNOWN_LAYER_KEYS = frozenset({"tier", "shadow", "uiDesign", "uiDesignPrompt"})
 REQUIRED_TOP_KEYS = frozenset({"v", "metrics", "global_layer", "project", "thread", "task"})
 KEY = re.compile("[0-9a-f]{64}")
+_UNSET = object()
 
 
 def _path():
     return Path.home() / ".config/t3-workflow/strategy.json"
+
+
+def _validate_ui_prompt(value):
+    require(isinstance(value, str), "invalid ui design prompt")
+    require(len(value) <= MAX_UI_PROMPT_LEN, f"ui design prompt exceeds {MAX_UI_PROMPT_LEN} characters")
+    require(not any((ord(c) < 32 and c not in ("\n", "\t")) or ord(c) == 127 for c in value),
+            "invalid control character in ui design prompt")
 
 
 def _validate(layer):
@@ -26,6 +36,10 @@ def _validate(layer):
         require(layer["tier"] in ("auto", *TIERS), "invalid workflow strategy")
     if "shadow" in layer:
         require(type(layer["shadow"]) is bool, "invalid shadow toggle")
+    if "uiDesign" in layer:
+        require(layer["uiDesign"] in UI_DESIGN_MODES, "invalid ui design mode")
+    if "uiDesignPrompt" in layer:
+        _validate_ui_prompt(layer["uiDesignPrompt"])
 
 
 def _known_layer(layer):
@@ -62,7 +76,7 @@ def metrics_enabled():
 
 def _view(data, keys):
     layers = {"global": _known_layer(data["global_layer"])}
-    effective = dict(tier=None, shadow=False)
+    effective = dict(tier=None, shadow=False, uiDesign="dual-model", uiDesignPrompt="")
     for scope in SCOPES[1:]:
         layers[scope] = _known_layer(data[scope].get(keys.get(scope, ""), {}))
     for layer in layers.values():
@@ -76,12 +90,22 @@ def read_preferences(keys):
     return _view(_read(), keys)
 
 
-def save_preferences(keys, *, revision, scope, tier, shadow, metrics):
+def _write_atomic(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(encode(data).encode())
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def save_preferences(keys, *, revision, scope, tier=_UNSET, shadow=_UNSET, metrics=_UNSET,
+                     ui_design=_UNSET, ui_design_prompt=_UNSET):
     require(scope in SCOPES and (scope == "global" or KEY.fullmatch(keys.get(scope, ""))),
             "missing scope identity")
-    require(metrics is None or type(metrics) is bool, "invalid collection toggle")
-    updates = {k: v for k, v in dict(tier=tier, shadow=shadow).items() if v is not None}
-    _validate(updates)
+    require(metrics is _UNSET or metrics is None or type(metrics) is bool, "invalid collection toggle")
     path = _path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(not path.parent.is_symlink(), "unsafe strategy directory")
@@ -90,23 +114,72 @@ def save_preferences(keys, *, revision, scope, tier, shadow, metrics):
         fcntl.flock(lock, fcntl.LOCK_EX)
         data = _read()
         require(_view(data, keys)["revision"] == revision, "strategy changed, reload before saving")
-        if metrics is not None:
+        layer = dict(data["global_layer"] if scope == "global" else data[scope].get(keys[scope], {}))
+        if tier is not _UNSET:
+            if tier is None:
+                layer.pop("tier", None)
+            else:
+                layer["tier"] = tier
+        if shadow is not _UNSET:
+            if shadow is None:
+                layer.pop("shadow", None)
+            else:
+                layer["shadow"] = shadow
+        if ui_design is not _UNSET:
+            if ui_design is None:
+                layer.pop("uiDesign", None)
+            else:
+                layer["uiDesign"] = ui_design
+        if ui_design_prompt is not _UNSET:
+            if ui_design_prompt is None:
+                layer.pop("uiDesignPrompt", None)
+            else:
+                require(isinstance(ui_design_prompt, str), "invalid ui design prompt")
+                cleaned = ui_design_prompt.replace("\r\n", "\n").replace("\r", "\n").strip()
+                _validate_ui_prompt(cleaned)
+                if cleaned:
+                    layer["uiDesignPrompt"] = cleaned
+                else:
+                    ancestor_prompt = ""
+                    for level in SCOPES[:SCOPES.index(scope)]:
+                        src = data["global_layer"] if level == "global" else data[level].get(keys.get(level, ""), {})
+                        if "uiDesignPrompt" in src:
+                            ancestor_prompt = src["uiDesignPrompt"]
+                    if ancestor_prompt:
+                        layer["uiDesignPrompt"] = ""
+                    else:
+                        layer.pop("uiDesignPrompt", None)
+        _validate(layer)
+        if metrics is not _UNSET and metrics is not None:
             data["metrics"] = metrics
-        existing = data["global_layer"] if scope == "global" else data[scope].get(keys[scope], {})
-        preserved = {k: v for k, v in existing.items() if k not in KNOWN_LAYER_KEYS}
-        merged = {**preserved, **updates}
         if scope == "global":
-            data["global_layer"] = merged
-        elif merged:
-            data[scope][keys[scope]] = merged
+            data["global_layer"] = layer
+        elif layer:
+            data[scope][keys[scope]] = layer
         else:
             data[scope].pop(keys[scope], None)
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-            try:
-                tmp.write(encode(data).encode())
-                tmp.flush()
-                os.fsync(tmp.fileno())
-                os.replace(tmp.name, path)
-            finally:
-                Path(tmp.name).unlink(missing_ok=True)
+        _write_atomic(path, data)
     return _view(data, keys)
+
+
+def copy_scope_layer_if_absent(scope, src_key, dst_key):
+    """One-time copy of unbound thread strategy preferences into a new Project Group scope (I-2)."""
+    if scope not in ("thread", "task") or not src_key or not dst_key or src_key == dst_key:
+        return False
+    require(bool(KEY.fullmatch(src_key) and KEY.fullmatch(dst_key)), "invalid scope key")
+    path = _path()
+    if not path.exists():
+        return False
+    require(not path.parent.is_symlink() and not path.is_symlink(), "unsafe strategy path")
+    fd = os.open(path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = _read()
+        if dst_key in data[scope]:
+            return False
+        src_layer = data[scope].get(src_key)
+        if not src_layer:
+            return False
+        data[scope][dst_key] = dict(src_layer)
+        _write_atomic(path, data)
+        return True

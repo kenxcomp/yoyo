@@ -22,6 +22,7 @@ STATIC = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/cs
           "/profiles.js": ("profiles.js", "text/javascript"),
           "/profiles.css": ("profiles.css", "text/css"),
           "/profile-copy.js": ("profile-copy.js", "text/javascript"),
+          "/ui-mode.js": ("ui-mode.js", "text/javascript"),
           "/elements.js": ("elements.js", "text/javascript")}
 
 
@@ -189,6 +190,21 @@ def parse_args():
     res_src = res_set.add_mutually_exclusive_group(required=True)
     res_src.add_argument("--json", dest="payload")
     res_src.add_argument("--stdin", action="store_true")
+    ui_cmd = commands.add_parser("ui-design", help="Inspect or update UI design mode (dual-model or external-handoff)")
+    ui_actions = ui_cmd.add_subparsers(dest="ui_action", required=True)
+    for ui_act in ("show", "set"):
+        uc = ui_actions.add_parser(ui_act)
+        uc.add_argument("--repo", default=os.getcwd())
+        uc.add_argument("--thread")
+        uc.add_argument("--task")
+        uc.add_argument("--workflow", "--snapshot")
+        if ui_act == "set":
+            uc.add_argument("--scope", choices=SCOPES, default="project")
+            uc.add_argument("--mode", choices=("dual-model", "external-handoff", "inherit"))
+            prompt_grp = uc.add_mutually_exclusive_group()
+            prompt_grp.add_argument("--prompt", help="Optional extra instructions appended to external UI prompts")
+            prompt_grp.add_argument("--clear-prompt", action="store_true",
+                                    help="Remove prompt note override at this scope and inherit")
     dg = commands.add_parser("downgrade-role", help="Idempotently strip a newer role for safe legacy rollback")
     dg.add_argument("role", choices=("DISPATCHER",))
     dg.add_argument("--repo", default=os.getcwd())
@@ -270,6 +286,54 @@ def main():
             research.apply_research(data, patch)
             store.write(data)
         print(json.dumps(research.refresh_meta(data), ensure_ascii=False))
+        return
+    if args.command == "ui-design":
+        import profiles
+        from policy.preferences import _UNSET, read_preferences, save_preferences
+        if not Path(args.repo).is_dir():
+            raise ValueError("项目目录不存在。")
+        settings, _pins = batches.context(args)
+        prefs = read_preferences(settings.keys)
+        if args.ui_action == "show":
+            out = {
+                "effective": {
+                    "uiDesign": prefs["effective"]["uiDesign"],
+                    "uiDesignPrompt": prefs["effective"]["uiDesignPrompt"],
+                },
+                "layers": {
+                    s: {k: v for k, v in prefs["layers"][s].items() if k in ("uiDesign", "uiDesignPrompt")}
+                    for s in SCOPES
+                },
+            }
+            print(json.dumps(out, ensure_ascii=False))
+            return
+        if args.mode is None and args.prompt is None and not args.clear_prompt:
+            raise ValueError("请指定 --mode、--prompt 或 --clear-prompt。")
+        ui_design = _UNSET if args.mode is None else (None if args.mode == "inherit" else args.mode)
+        ui_prompt = _UNSET
+        if args.clear_prompt:
+            ui_prompt = None
+        elif args.prompt is not None:
+            ui_prompt = args.prompt
+        updated = save_preferences(
+            settings.keys,
+            revision=prefs["revision"],
+            scope=args.scope,
+            ui_design=ui_design,
+            ui_design_prompt=ui_prompt,
+        )
+        out = {
+            "scope": args.scope,
+            "effective": {
+                "uiDesign": updated["effective"]["uiDesign"],
+                "uiDesignPrompt": updated["effective"]["uiDesignPrompt"],
+            },
+            "layers": {
+                s: {k: v for k, v in updated["layers"][s].items() if k in ("uiDesign", "uiDesignPrompt")}
+                for s in SCOPES
+            },
+        }
+        print(json.dumps(out, ensure_ascii=False))
         return
     if args.command == "open-external":
         payload = json.load(sys.stdin)

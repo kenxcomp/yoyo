@@ -266,3 +266,65 @@ test('UI_B fallback picks the best locally usable alternative', () => {
   const result = {status:'ok', roles:{UI_A:ui(shared), UI_B:ui(shared)}};
   assert.equal(assignments(result, 'best').UI_B.model, 'localSecond');
 });
+
+import {resolveUiDesign} from './web/ui-mode.js';
+
+test('resolveUiDesign follows scope precedence and UI design mode copy localizes cleanly', () => {
+  for (const locale of ['en', 'zh-CN']) {
+    const text = messages(locale);
+    const pText = profileCopy(locale);
+    for (const key of [
+      'uiModeTitle', 'uiModeDesc', 'uiModeDualTitle', 'uiModeDualTag', 'uiModeDualDesc',
+      'uiModeExtTitle', 'uiModeExtTag', 'uiModeExtDesc', 'uiModeExtActiveNote',
+      'uiPromptLabel', 'uiPromptPlaceholder', 'uiPromptSave', 'uiPromptReset', 'uiFallbackTag'
+    ]) {
+      assert.equal(/\p{Script=Han}/u.test(text[key]), locale === 'zh-CN', `${locale}.${key}`);
+    }
+    assert.equal(/\p{Script=Han}/u.test(pText.uiMode), locale === 'zh-CN');
+    for (const copy of Object.values(pText.uiModes)) {
+      assert.equal(/\p{Script=Han}/u.test(copy), locale === 'zh-CN');
+    }
+    assert.equal(/\p{Script=Han}/u.test(text.uiModeSaved(text.scopes.project, text.uiModeExtTitle)), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.uiModeReset(text.scopes.project)), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.uiPromptSaved(text.scopes.project)), locale === 'zh-CN');
+    assert.equal(/\p{Script=Han}/u.test(text.uiPromptResetDone(text.scopes.project)), locale === 'zh-CN');
+  }
+
+  const en = messages('en');
+  const policy = {
+    layers: {
+      global: {uiDesign: 'external-handoff', uiDesignPrompt: 'Global HIG note'},
+      project: {uiDesignPrompt: ''},
+      thread: {uiDesign: 'dual-model'},
+      task: {}
+    }
+  };
+  const atGlobal = resolveUiDesign(policy, 'global', en.scopes, en);
+  assert.equal(atGlobal.mode, 'external-handoff');
+  assert.equal(atGlobal.modeKind, 'explicit');
+  assert.equal(atGlobal.modeExplicit, true);
+  assert.equal(atGlobal.prompt, 'Global HIG note');
+  assert.equal(atGlobal.promptExplicit, true);
+
+  const atProject = resolveUiDesign(policy, 'project', en.scopes, en);
+  assert.equal(atProject.mode, 'external-handoff');
+  assert.equal(atProject.modeKind, 'inherit');
+  assert.equal(atProject.modeExplicit, false);
+  assert.equal(atProject.prompt, '');
+  assert.equal(atProject.promptKind, 'explicit');
+  assert.equal(atProject.promptExplicit, true);
+
+  const atTask = resolveUiDesign(policy, 'task', en.scopes, en);
+  assert.equal(atTask.mode, 'dual-model');
+  assert.equal(atTask.modeKind, 'inherit');
+  assert.equal(atTask.modeSource, en.from(en.scopes.thread));
+  assert.equal(atTask.prompt, '');
+  assert.equal(atTask.promptKind, 'inherit');
+
+  const empty = resolveUiDesign({layers: {global: {}, project: {}, thread: {}, task: {}}}, 'project', en.scopes, en);
+  assert.equal(empty.mode, 'dual-model');
+  assert.equal(empty.modeKind, 'base');
+  assert.equal(empty.modeExplicit, false);
+  assert.equal(empty.prompt, '');
+  assert.equal(empty.promptKind, 'none');
+});

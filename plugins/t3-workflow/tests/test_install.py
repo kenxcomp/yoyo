@@ -79,6 +79,7 @@ class Installation(unittest.TestCase):
             ("t3-workflow", "references/test-policy.schema.json"),
             ("t3-workflow", "recommendations/evidence.py"),
             ("t3-workflow", "model-settings/web/profiles.js"),
+            ("t3-workflow", "model-settings/web/ui-mode.js"),
             ("t3-workflow", "references/quality-event.schema.json"),
             ("t3-workflow", "communication/cards.py"),
             ("t3-workflow", "communication/group_store.py"),

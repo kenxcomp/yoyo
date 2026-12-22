@@ -1,6 +1,6 @@
 ---
 name: t3-model-settings
-description: Open local model settings in T3 Code's built-in Browser. Choose providers, models and reasoning effort by role for one task, coordinator thread, project or all projects. Manage recommendations, subscription confirmations, reusable presets, routing and local metrics. 在 T3 内置浏览器打开模型设置、调整工作流策略、刷新模型推荐或保存模型预设。
+description: Open local model settings in T3 Code's built-in Browser. Choose providers, models and reasoning effort by role for one task, coordinator thread, project or all projects, and configure UI design mode (dual-model comparison vs external harness prompt + $t3-handoff). Manage recommendations, subscription confirmations, reusable presets, routing and local metrics. 在 T3 内置浏览器打开模型设置、切换 UI 设计方式（双模型对比或外部 Harness 提示词交接）、调整工作流策略、刷新模型推荐或保存模型预设。
 ---
 
 # T3 Workflow model settings
@@ -45,6 +45,11 @@ The user commits changes in the UI (15 configurable roles including `DISPATCHER`
 
 Best Performance and Best Value preview a problem type and evidence version. Both optimize effort for value within each model. A grey candidate includes a reason. Apply replaces only roles with usable recommendations in the selected scope. Coordinator and handoff recommendations are advisory. The current batch keeps its receipt. Before a transport retry rerun batch with the original ID and fresh capabilities. A recommended route must still match its model version, subscription and authorizations. If it fails validation, pause without substituting another model. Following newly activated versions is opt-in and limited to applied roles. Otherwise choices stay fixed. Use Copy to Custom to edit before saving or creating a preset. Scope undo restores the previous fixed choices. Clearing a layer removes its undo history. Evidence rollback uses the separate calibration procedure.
 
-Strategy saves are independent of model saves. Auto enables shadow suggestions only. Set global local metrics under Global. Explicit environment overrides still apply.
+Strategy saves (including **UI design mode** under Stage `02 UI design`: `dual-model` vs `external-handoff` + optional `uiDesignPrompt` extra instructions) are stored in `~/.config/t3-workflow/strategy.json` across the same four scopes (`global → project → thread → task`), independent of model saves. Users can toggle UI design mode directly in the Web UI or via CLI:
+```bash
+python3 -B "$PANEL" ui-design show --repo "$REPO_ROOT" [--thread "$GROUP_SCOPE_ID" --task "$MODEL_TASK_ID"]
+python3 -B "$PANEL" ui-design set --scope project --repo "$REPO_ROOT" --mode external-handoff [--prompt "..."]
+```
+Auto enables shadow suggestions only. Set global local metrics under Global. Explicit environment overrides still apply.
 
 The panel reads the catalogue captured at launch. Reopen with refreshed capabilities after a provider change. Native planning/review setup and provider approval still apply. The UI's reset arrow restores inheritance for a single role; saving an empty scope removes its selections.

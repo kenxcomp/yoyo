@@ -188,10 +188,10 @@ class Policy(unittest.TestCase):
                 "v": 1,
                 "metrics": True,
                 "futureTop": {"note": "keep"},
-                "global_layer": {"tier": "auto", "shadow": True, "uiDesign": "dual-model"},
+                "global_layer": {"tier": "auto", "shadow": True, "futureFlag": "enabled"},
                 "project": {
-                    keys["project"]: {"uiDesign": "external-handoff", "uiDesignPrompt": "custom prompt"},
-                    other_project: {"uiDesign": "external-handoff"},
+                    keys["project"]: {"futureFlag": "custom", "futureNote": "keep me"},
+                    other_project: {"futureFlag": "other"},
                 },
                 "thread": {},
                 "task": {},
@@ -200,46 +200,55 @@ class Policy(unittest.TestCase):
 
             # Read ignores unknown keys without failing and keeps effective/layers clean.
             view = preferences.read_preferences(keys)
-            self.assertEqual(view["effective"], {"tier": "auto", "shadow": True})
+            self.assertEqual(view["effective"], {
+                "tier": "auto", "shadow": True, "uiDesign": "dual-model", "uiDesignPrompt": ""
+            })
             self.assertEqual(view["layers"]["global"], {"tier": "auto", "shadow": True})
             self.assertEqual(view["layers"]["project"], {})
             self.assertTrue(preferences.metrics_enabled())
 
             # Saving known fields preserves unknown keys in the same layer, other scopes, and top level.
             updated = preferences.save_preferences(
-                keys, revision=view["revision"], scope="project", tier="deep", shadow=None, metrics=None
+                keys, revision=view["revision"], scope="project", tier="deep", shadow=None, metrics=None,
+                ui_design="external-handoff",
             )
-            self.assertEqual(updated["effective"], {"tier": "deep", "shadow": True})
-            self.assertEqual(updated["layers"]["project"], {"tier": "deep"})
+            self.assertEqual(updated["effective"], {
+                "tier": "deep", "shadow": True, "uiDesign": "external-handoff", "uiDesignPrompt": ""
+            })
+            self.assertEqual(updated["layers"]["project"], {"tier": "deep", "uiDesign": "external-handoff"})
             on_disk = json.loads(path.read_text())
             self.assertEqual(on_disk["futureTop"], {"note": "keep"})
-            self.assertEqual(on_disk["global_layer"]["uiDesign"], "dual-model")
+            self.assertEqual(on_disk["global_layer"]["futureFlag"], "enabled")
             self.assertEqual(on_disk["project"][keys["project"]], {
-                "uiDesign": "external-handoff",
-                "uiDesignPrompt": "custom prompt",
+                "futureFlag": "custom",
+                "futureNote": "keep me",
                 "tier": "deep",
+                "uiDesign": "external-handoff",
             })
-            self.assertEqual(on_disk["project"][other_project], {"uiDesign": "external-handoff"})
+            self.assertEqual(on_disk["project"][other_project], {"futureFlag": "other"})
 
             # Clearing known fields on a scoped layer keeps the entry when unknown keys remain.
             cleared = preferences.save_preferences(
-                keys, revision=updated["revision"], scope="project", tier=None, shadow=None, metrics=None
+                keys, revision=updated["revision"], scope="project",
+                tier=None, shadow=None, metrics=None, ui_design=None, ui_design_prompt=None,
             )
             self.assertEqual(cleared["layers"]["project"], {})
             on_disk = json.loads(path.read_text())
             self.assertEqual(on_disk["project"][keys["project"]], {
-                "uiDesign": "external-handoff",
-                "uiDesignPrompt": "custom prompt",
+                "futureFlag": "custom",
+                "futureNote": "keep me",
             })
 
             # Saving global_layer preserves its unknown keys too.
             g_saved = preferences.save_preferences(
                 keys, revision=cleared["revision"], scope="global", tier="standard", shadow=False, metrics=False
             )
-            self.assertEqual(g_saved["effective"], {"tier": "standard", "shadow": False})
+            self.assertEqual(g_saved["effective"], {
+                "tier": "standard", "shadow": False, "uiDesign": "dual-model", "uiDesignPrompt": ""
+            })
             on_disk = json.loads(path.read_text())
             self.assertEqual(on_disk["global_layer"], {
-                "uiDesign": "dual-model",
+                "futureFlag": "enabled",
                 "tier": "standard",
                 "shadow": False,
             })
@@ -255,7 +264,7 @@ class Policy(unittest.TestCase):
 
             # Concurrent external change to an unknown key still invalidates revision.
             mutated = json.loads(path.read_text())
-            mutated["project"][keys["project"]]["uiDesignPrompt"] = "edited elsewhere"
+            mutated["project"][keys["project"]]["futureNote"] = "edited elsewhere"
             path.write_text(json.dumps(mutated))
             with self.assertRaisesRegex(ValueError, "changed"):
                 preferences.save_preferences(
@@ -275,3 +284,74 @@ class Policy(unittest.TestCase):
             path.write_text(json.dumps(bad_shadow))
             with self.assertRaisesRegex(ValueError, "invalid shadow toggle"):
                 preferences.read_preferences(keys)
+
+    def test_ui_design_mode_and_prompt_inheritance_and_validation(self):
+        import json
+        import subprocess
+        keys = dict(project="e"*64, thread="a"*64, task="f"*64)
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}, clear=True):
+            read = preferences.read_preferences
+            save = preferences.save_preferences
+            initial = read(keys)
+            self.assertEqual(initial["effective"]["uiDesign"], "dual-model")
+            self.assertEqual(initial["effective"]["uiDesignPrompt"], "")
+
+            # Save tier first, then update uiDesign independently without clobbering tier/shadow.
+            s1 = save(keys, revision=initial["revision"], scope="global", tier="deep", shadow=True, metrics=True)
+            s2 = save(keys, revision=s1["revision"], scope="global",
+                      ui_design="external-handoff", ui_design_prompt="  Use Claude Desktop\r\nwith HIG  ")
+            self.assertEqual(s2["effective"]["tier"], "deep")
+            self.assertTrue(s2["effective"]["shadow"])
+            self.assertEqual(s2["effective"]["uiDesign"], "external-handoff")
+            self.assertEqual(s2["effective"]["uiDesignPrompt"], "Use Claude Desktop\nwith HIG")
+            self.assertTrue(s2["metrics"])
+
+            # Updating tier/shadow without passing ui_design preserves saved uiDesign & uiDesignPrompt.
+            s3 = save(keys, revision=s2["revision"], scope="global", tier="standard", shadow=False, metrics=None)
+            self.assertEqual(s3["effective"]["tier"], "standard")
+            self.assertEqual(s3["effective"]["uiDesign"], "external-handoff")
+            self.assertEqual(s3["effective"]["uiDesignPrompt"], "Use Claude Desktop\nwith HIG")
+
+            # Child scope overrides mode and can explicitly clear an inherited prompt or reset to inherit.
+            s4 = save(keys, revision=s3["revision"], scope="project", ui_design="dual-model", ui_design_prompt="")
+            self.assertEqual(s4["effective"]["uiDesign"], "dual-model")
+            self.assertEqual(s4["effective"]["uiDesignPrompt"], "")
+            self.assertIn("uiDesignPrompt", s4["layers"]["project"])
+            s5 = save(keys, revision=s4["revision"], scope="project", ui_design=None, ui_design_prompt=None)
+            self.assertEqual(s5["effective"]["uiDesign"], "external-handoff")
+            self.assertEqual(s5["effective"]["uiDesignPrompt"], "Use Claude Desktop\nwith HIG")
+            self.assertEqual(s5["layers"]["project"], {})
+
+            # Copy unbound thread layer into group thread key when absent.
+            s6 = save(keys, revision=s5["revision"], scope="thread",
+                      ui_design="dual-model", ui_design_prompt="Thread note")
+            new_thread = "b" * 64
+            self.assertTrue(preferences.copy_scope_layer_if_absent("thread", keys["thread"], new_thread))
+            self.assertFalse(preferences.copy_scope_layer_if_absent("thread", keys["thread"], new_thread))
+            copied = read(dict(keys, thread=new_thread, task=""))
+            self.assertEqual(copied["effective"]["uiDesign"], "dual-model")
+            self.assertEqual(copied["effective"]["uiDesignPrompt"], "Thread note")
+
+            # Validation rejects invalid mode, over-length prompt and control characters.
+            cur_rev = read(keys)["revision"]
+            with self.assertRaisesRegex(ValueError, "ui design mode"):
+                save(keys, revision=cur_rev, scope="project", ui_design="single-model")
+            with self.assertRaisesRegex(ValueError, "exceeds"):
+                save(keys, revision=cur_rev, scope="project", ui_design_prompt="x" * 1001)
+            with self.assertRaisesRegex(ValueError, "control character"):
+                save(keys, revision=cur_rev, scope="project", ui_design_prompt="bad\x07bell")
+
+            # CLI `t3-policy.py preferences` exposes uiDesign and uiDesignPrompt.
+            repo = Path(home) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True, capture_output=True)
+            policy_cli = Path(__file__).resolve().parents[1] / "scripts/t3-policy.py"
+            proc = subprocess.run(
+                [sys.executable, "-B", str(policy_cli), "preferences",
+                 "--repo", str(repo), "--coordinator", "group-g1", "--task", "t1"],
+                check=True, capture_output=True, text=True,
+                env={**os.environ, "HOME": home},
+            )
+            eff = json.loads(proc.stdout)
+            self.assertEqual(eff["uiDesign"], "external-handoff")
+            self.assertEqual(eff["uiDesignPrompt"], "Use Claude Desktop\nwith HIG")

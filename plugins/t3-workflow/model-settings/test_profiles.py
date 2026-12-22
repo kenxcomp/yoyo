@@ -172,6 +172,57 @@ class ProfileTests(NativeFixture):
         self.assertEqual(task["effective"]["tier"], "deep")
         self.assertTrue(task["metrics"])
 
+    def test_ui_design_policy_action_and_cli(self):
+        import subprocess
+        state = self.settings.state()
+        self.assertEqual(state["policy"]["effective"]["uiDesign"], "dual-model")
+        self.assertEqual(state["policy"]["effective"]["uiDesignPrompt"], "")
+
+        # Partial action="policy" sets uiDesign & uiDesignPrompt without overwriting tier/shadow.
+        p1 = self.change("policy", scope="project", policyRevision=state["policy"]["revision"],
+                         tier="standard", shadow=False, metrics=None)
+        p2 = self.change("policy", scope="project", policyRevision=p1["revision"],
+                         uiDesign="external-handoff", uiDesignPrompt="Design in Claude Desktop")
+        self.assertEqual(p2["effective"]["tier"], "standard")
+        self.assertEqual(p2["effective"]["uiDesign"], "external-handoff")
+        self.assertEqual(p2["effective"]["uiDesignPrompt"], "Design in Claude Desktop")
+
+        # Invalid mode and overlong prompt raise localized SettingsError.
+        with self.assertRaises(SettingsError):
+            self.change("policy", scope="project", policyRevision=p2["revision"], uiDesign="invalid")
+        with self.assertRaises(SettingsError):
+            self.change("policy", scope="project", policyRevision=p2["revision"], uiDesignPrompt="a" * 1001)
+        with self.assertRaises(Conflict):
+            self.change("policy", scope="project", policyRevision=p1["revision"], uiDesign="dual-model")
+
+        # CLI `panel.py ui-design show` / `set` round-trip.
+        panel_cli = str(Path(__file__).resolve().parent / "panel.py")
+        shown = json.loads(subprocess.run(
+            ["python3", "-B", panel_cli, "ui-design", "show", "--repo", str(self.repo),
+             "--thread", "coord", "--task", "job"],
+            check=True, capture_output=True, text=True,
+        ).stdout)
+        self.assertEqual(shown["effective"]["uiDesign"], "external-handoff")
+        self.assertEqual(shown["effective"]["uiDesignPrompt"], "Design in Claude Desktop")
+
+        updated = json.loads(subprocess.run(
+            ["python3", "-B", panel_cli, "ui-design", "set", "--scope", "thread",
+             "--repo", str(self.repo), "--thread", "coord", "--task", "job",
+             "--mode", "dual-model", "--prompt", "Thread override"],
+            check=True, capture_output=True, text=True,
+        ).stdout)
+        self.assertEqual(updated["effective"]["uiDesign"], "dual-model")
+        self.assertEqual(updated["effective"]["uiDesignPrompt"], "Thread override")
+
+        inherited = json.loads(subprocess.run(
+            ["python3", "-B", panel_cli, "ui-design", "set", "--scope", "thread",
+             "--repo", str(self.repo), "--thread", "coord", "--task", "job",
+             "--mode", "inherit", "--clear-prompt"],
+            check=True, capture_output=True, text=True,
+        ).stdout)
+        self.assertEqual(inherited["effective"]["uiDesign"], "external-handoff")
+        self.assertEqual(inherited["effective"]["uiDesignPrompt"], "Design in Claude Desktop")
+
     def test_partial_profile_preserves_validation_of_earlier_roles(self):
         self.confirm()
         self.apply()

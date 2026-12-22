@@ -1,17 +1,21 @@
 # T3 Branch Coordinator — Templates, UI Gate & Cold-Path Procedures (On-Demand Only)
 
 Read the relevant section of this file **ONLY** when:
-- **Section A**: unresolved visual or interaction choice (Step 2a dual-model UI mockups).
+- **Section A**: unresolved visual or interaction choice (Step 2a UI Design Gate: `dual-model` mockups or `external-handoff` prompt generation).
 - **Section B**: legacy or Small Direct cards (or standalone `/clear` fallback).
 - **Section C**: handling Case B (planning-only → later approval), on-demand wrap-up / `settle`, or authorized serialized `.trellis` pushes.
 
 ---
 
-## Section A — Step 2a Dual-Model UI Design Gate (Unresolved Choices Only)
+## Section A — Step 2a UI Design Gate (Unresolved Choices Only)
 
-Skip comparison for a specified fix or established pattern. Keep visual constraints and check real behavior. Never create a comparison event without an actual comparison.
+Skip Step 2a for a specified fix or established pattern. Keep visual constraints and check real behavior. Never create a comparison event without an actual comparison.
 
-> **External Pre-Approved Handoff Bypass (`UI_SIGN_OFF=completed`)**: when the incoming message is a `/t3-handoff` payload (or explicit user handoff) with **`UI_SIGN_OFF=completed`** and absolute path(s) to externally finalized UI design files (HTML/Markdown/images), **first read and verify those files exist and are readable** — if valid, summarize the key visual/interaction constraints, **skip Steps 1–4 below (do NOT launch dual-model designers or record a UI comparison)**, proceed directly to Step 2 risk routing & Step 3 task-card launch, and pass the verified absolute paths and constraints in taskMeta.uiMockupRef/uiConstraints (legacy B1 and B2 UI fields). If any referenced file is missing/unreadable or `UI_SIGN_OFF != completed`, fall through to Steps 1–5 normally.
+> **External Pre-Approved Handoff Bypass (`UI_SIGN_OFF=completed`)**: when the incoming message is a `/t3-handoff` payload (or explicit user handoff) with **`UI_SIGN_OFF=completed`** and absolute path(s) to externally finalized UI design files (HTML/Markdown/images), **first read and verify those files exist and are readable** — if valid, summarize the key visual/interaction constraints, **skip Sections A1 & A2 below (do NOT launch dual-model designers, emit another prompt, or record a UI comparison)**, proceed directly to Step 2 risk routing & Step 3 task-card launch, and pass the verified absolute paths and constraints in `taskMeta.uiMockupRef`/`uiConstraints` (legacy B1 and B2 UI fields). If any referenced file is missing/unreadable or `UI_SIGN_OFF != completed`, fall through to the configured mode below.
+
+**Mode Resolution**: inspect `uiDesign` (`dual-model` default vs `external-handoff`) and optional `uiDesignPrompt` returned by `python3 -B "$PLUGIN_ROOT/scripts/t3-policy.py" preferences --repo "$PWD" --coordinator "$GROUP_SCOPE_ID" --task "$MODEL_TASK_ID"`. An explicit user instruction in the current turn (e.g. `"用外部 Claude 设计"` or `"直接双模型出图"`) always overrides the saved preference for that turn.
+
+### A1. Mode `dual-model` (Default — Parallel `UI_A`/`UI_B` Comparison)
 
 1. Resolve one new `UI_A,UI_B` batch via the coordinator command. Use its two targets in order. Assign a unique `clientRequestId` per slot and launch 2 parallel read-only delegates via `delegate_task` (`role: "design"`, `isolation: "shared"`, `mode: "async"`; **omit `runtimeMode`** — NEVER pass `approval-required`; under ACP fallback ALWAYS invoke `bash "$WORKFLOW_DISPATCH" --provider ... --model ... --options-json ... --role design --isolation shared --mode async --client-request-id ... --task-file ...`):
    - Use `targets[0]` for Designer A and `targets[1]` for Designer B, including their resolved options.
@@ -30,6 +34,57 @@ Skip comparison for a specified fix or established pattern. Keep visual constrai
    ```
    (Use each slot's exact `providerInstanceId` from the resolved batch target; omit `--blind` if model names were shown upfront; omit `--winner` when `--outcome all_rejected`; use `--outcome merged` with the primary winner when merging both designs; omit `@effort` when a model has no effort option.)
 5. Pass key visual/interaction constraints + approved HTML mockup (inline or worktree-readable path) into the task card.
+
+### A2. Mode `external-handoff` (Prompt Generation → External Harness Design → `$t3-handoff` Return)
+
+1. **Zero internal UI delegates**: do **NOT** resolve a `UI_A,UI_B` batch, do **NOT** launch dual-model designers, and do **NOT** record a UI comparison event.
+2. **Generate a complete, ready-to-copy external UI design prompt** and pause BEFORE Step 2 confirmation card / Step 3 `task.launch`. Output ONE self-contained fenced Markdown block so the user can copy-paste it directly into another harness (Claude Desktop Code/Cowork, Claude Code CLI, Codex, etc.), dynamically filling every real value from Step 0 & Step 1:
+   ````markdown
+   请帮我为以下需求设计高保真 UI 视觉与交互方案，与我迭代确认直至我明确拍板，然后通过 `$t3-handoff` 把定稿交回 T3 Code 统筹线程。
+
+   ## 1. 项目与设计系统上下文
+   - **项目路径**：`<PROJECT_PATH>`
+   - **目标分支**：`<TARGET_BRANCH>`（若绑定逻辑组：`--stream <STREAM>`）
+   - **现有 UI / 设计令牌参考**：<列出 Step 1 已核查的相关页面、组件、设计令牌文件与平台/深浅色/无障碍约束>
+
+   ## 2. 需求目标与已拍板边界（请勿推翻，除非发现视觉冲突）
+   - **目标与用户场景**：<核心场景与预期结果>
+   - **已拍板产品 / 交互决策**：<逐条列出 Step 1 已拍板项>
+   - **明确 Non-Goals**：<逐条列出不做项>
+   - **剩余假设**：<如有则列出，无则写“无”>
+
+   ## 3. 本次待设计 / 待拍板的视觉与交互要点
+   <列出需要通过原型对比或探索确定的具体页面、布局层级、核心交互与加载/空态/错误态>
+
+   ## 4. 附加设计要求（仅当 `uiDesignPrompt` 非空时包含）
+   <原样附入 `/t3-model-settings` 中配置的 `uiDesignPrompt`>
+
+   ## 5. 产出规范与零仓库污染
+   - 请产出可直接预览的自包含 HTML 视觉原型（以及必要的简洁设计说明 Markdown / 截图），不要修改业务源码。
+   - **严禁在业务 Git 仓库工作树内遗留草稿文件**；请把临时产物放在仓库外目录，或在交接时通过 `--copy-artifact` 复制到 `~/.t3/scratch/handoffs/`。
+
+   ## 6. 定稿后回传给 T3 Code 统筹（必须等我明确拍板后再执行）
+   当我明确确认视觉方案定稿后，请使用 `$t3-handoff`（或在宿主机执行下方命令，**严禁传 `--wait`**）将定稿回传至当前统筹线程，并标记 `--ui-sign-off completed` 以便 T3 跳过双模型出图直接进入派卡：
+   ```bash
+   bash "<PLUGIN_ROOT>/scripts/t3-handoff.sh" dispatch \
+     --project "<PROJECT_PATH>" \
+     --target-branch "<TARGET_BRANCH>" \
+     [--stream "<STREAM>"] \
+     --source "<你的 Harness 名称，如 Claude Desktop / Codex>" \
+     --ui-sign-off completed \
+     --slug "<short-slug>" \
+     --copy-artifact "<定稿.html绝对路径>" \
+     [--copy-artifact "<设计说明.md绝对路径>"] \
+     --summary "<定稿视觉与交互要点摘要>" \
+     --decisions "<已拍板决策摘要>" \
+     --non-goals "<明确 Non-Goals>" \
+     --open-app
+   ```
+   - 路由说明：`t3-handoff.sh` 会按 `(--target-branch[, --stream])` 自动投递回当前活跃统筹线程，不会重复新建统筹（仅当未绑定分支或存在多候选时才追加 `--thread-id "<CURRENT_THREAD_ID>"`）。
+   - 若你在无宿主机 `t3` CLI 权限的沙箱环境（如 Claude Desktop Cowork VM），请把定稿保存到宿主机挂载目录，并输出上述可直接一键执行的宿主机命令给我。
+   ````
+3. **Pause & Resume Contract**: tell the user concisely that this coordinator thread is paused waiting for the returning `$t3-handoff` delivery (and remind them they can reply `"改用双模型出图"` to switch to Section A1 on the spot without changing saved settings). Once `$t3-handoff` lands in this thread with `UI_SIGN_OFF=completed`, the **External Pre-Approved Handoff Bypass** above verifies the artifact paths, summarizes constraints, skips Step 2a, and proceeds directly to the Step 2 confirmation card & Step 3 `task.launch`.
+4. **Autonomous Mode (`ACTIVE=1`) Guard**: during interactive user intake, `external-handoff` still outputs the prompt above normally (the user is actively conversing). If an **unattended** Autonomous Mode patrol/turn reaches Step 2a under `external-handoff`, do NOT stall overnight: if `UI_A`/`UI_B` can run, fall back to **Section A1 (`dual-model`)** and log `record-decision` with full `availableOptions[]` (`["保持 external-handoff 等待人工在外部 Harness 设计并回传", "在无人值守模式下回退至 T3 内双模型并行出图并选优"]`); only queue a Checklist B `external-blocker-requires-human` item if `dual-model` is also unavailable.
 
 ---
 

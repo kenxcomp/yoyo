@@ -90,7 +90,7 @@ fi
 if [ "$MODE" != uninstall ]; then
   for f in scripts/{t3-flow.py,t3-contribution.py,t3-insights.py,t3-policy.py,t3-quality.py,t3-recommend.py,t3-reporting-guard.py,t3-retry.py,t3-test-gate.py,t3-test-scope.py,t3-workflow-state.sh} scripts/{t3-autonomous-state,t3-handoff,t3-handoff-thread,t3-delegate-dispatch}.sh \
            model-settings/{panel,settings,batches,bridge,profiles,downgrade}.py \
-           model-settings/web/{index.html,app.js,elements.js,i18n.js,style.css,profile-copy.js,profiles.js,profiles.css} \
+           model-settings/web/{index.html,app.js,elements.js,i18n.js,style.css,profile-copy.js,profiles.js,profiles.css,ui-mode.js} \
            retry/{__init__,snapshots,store,panel}.py \
            retry/web/{index.html,style.css,app.js} \
            recommendations/{__init__,cache,evidence,panel}.py \

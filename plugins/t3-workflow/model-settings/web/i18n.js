@@ -162,7 +162,36 @@ export function messages(language) {
     deletePrompt: name => pick('删除预设「' + name + '」并退出预览？未保存的预览调整会丢失，已保存的配置保持不变。',
       'Delete “' + name + '” and exit preview? Unsaved edits will be lost. Saved settings will stay the same.'),
     enterName: pick('请输入预设名称。', 'Enter a preset name.'),
-    overwritePrompt: name => pick('覆盖已有预设「' + name + '」？', 'Replace the existing preset “' + name + '”?')
+    overwritePrompt: name => pick('覆盖已有预设「' + name + '」？', 'Replace the existing preset “' + name + '”?'),
+
+    uiModeTitle: pick('UI 设计方式', 'UI design mode'),
+    uiModeDesc: pick('需求存在待定视觉或交互方案时，统筹采用的出图方式（按范围继承，点击即保存）。',
+      'How the coordinator handles unresolved visual or interaction choices (scoped inheritance, saves immediately).'),
+    uiModeDualTitle: pick('双模型并行对比', 'Dual-model comparison'),
+    uiModeDualTag: pick('默认', 'Default'),
+    uiModeDualDesc: pick('在 T3 内并行派发设计师 A 和 B 生成两份 HTML 原型，盲选或融合定稿。',
+      'Launch Designer A and B in parallel inside T3 for two HTML mockups, then pick or merge.'),
+    uiModeExtTitle: pick('外部 Harness 设计 + $t3-handoff 交接', 'External harness + $t3-handoff'),
+    uiModeExtTag: pick('提示词交接', 'Prompt + handoff'),
+    uiModeExtDesc: pick('统筹不派发双模型，而是生成完整可复制的 UI 设计提示词（含代码上下文、已拍板决策与回传命令），在外部 Harness 定稿后经 $t3-handoff 交回统筹。',
+      'Coordinator skips dual models and outputs a copyable UI design prompt (code context, locked decisions & return command) to design in another harness and return via $t3-handoff.'),
+    uiModeExtActiveNote: pick('已启用外部 Harness 模式：遇到待定 UI 时统筹会暂停并输出可复制提示词，等待外部设计定稿后经 $t3-handoff（UI_SIGN_OFF=completed）回传，核验产物后直接跳过双模型进入派卡。下方设计师 A / B 保留作备用或无人值守回退。',
+      'External harness mode active: for unresolved UI choices, the coordinator pauses with a copyable design prompt and waits for $t3-handoff (UI_SIGN_OFF=completed), then verifies files and skips dual models. Designer A / B below stay available as fallback.'),
+    uiPromptLabel: pick('外部设计附加提示词（可选）', 'Extra instructions for external UI prompt (optional)'),
+    uiPromptPlaceholder: pick('例如：优先使用 Claude Desktop / Stitch，遵循项目现有设计令牌与深浅色模式，定稿后直接运行 $t3-handoff 回传…',
+      'e.g. Design in Claude Desktop / Stitch following our design tokens and light/dark themes, then return via $t3-handoff…'),
+    uiPromptSave: pick('保存提示词补充', 'Save prompt note'),
+    uiPromptReset: pick('恢复继承', 'Reset'),
+    uiPromptSaved: scope => pick('已保存「' + scope + '」的外部 UI 提示词补充。',
+      'Saved external UI prompt note for “' + scope + '”.'),
+    uiPromptResetDone: scope => pick('已清除「' + scope + '」的外部 UI 提示词补充，恢复继承。',
+      'Reset external UI prompt note for “' + scope + '” to inherited setting.'),
+    uiModeSaved: (scope, mode) => pick('已将「' + scope + '」的 UI 设计方式设为「' + mode + '」。',
+      'Set UI design mode for “' + scope + '” to “' + mode + '”.'),
+    uiModeReset: scope => pick('已清除「' + scope + '」的 UI 设计方式覆盖，恢复继承。',
+      'Reset UI design mode for “' + scope + '” to inherited setting.'),
+    uiFallbackTag: pick('备用（双模型 / 回退用）', 'Fallback (dual-model)'),
+    uiPromptCounter: (n, max) => `${n} / ${max}`
   };
 }
 
