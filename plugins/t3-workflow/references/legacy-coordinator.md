@@ -9,7 +9,7 @@ Read this file **ONLY** when operating in **`non-shared-legacy`** mode (`I-3`, `
 3. Workspace strategy:
    - Default `worktree`: `{ "type": "worktree", "baseRef": "<BASE_REF>", "branch": "<task-branch>", "startFromOrigin": true|false }`.
    - Override `existing_worktree` / `root`: inspect & pass `EXPECTED_WORKSPACE_PATH`, `EXPECTED_BRANCH`, `EXPECTED_BASE_SHA`, `PREEXISTING_DIRTY_STATE`.
-4. After `t3_thread_launch`, record `threadId` + verbatim `link`, call `t3_thread_read` once (bounded), bind the observed worktree, thread, run, and launch `modelSelection` on `v1` protocol tasks, and update the ledger (`标题 | 分支 | 链接 | 当前阶段 | 状态`).
+4. After `t3_thread_launch`, record `threadId` + verbatim `link`, call `t3_thread_read` once (bounded), bind the observed worktree, thread, run, and launch `modelSelection` on `v1` protocol tasks, and update the ledger (`Title | Branch | Link | Stage | Status`). Keep all inter-agent launch cards, handoffs, and receipts in English; only the coordinator communicates with the user in the user's language.
 
 ## Legacy Stage Handoffs & Wrap-Up
 

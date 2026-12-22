@@ -6,6 +6,12 @@ installed t3-workflow plugin, never a script from the task under review. Use pri
 the checkout for inputs. Never copy credentials or a panel URL. All IDs below come from observed
 T3 metadata, including a stable local environment ID (default local).
 
+**Language alignment**: all inter-agent payloads — launch briefs (`BRIEF.goal`, `meta.completionEvidence`,
+`uiConstraints`), group commands, stage handoffs, incident/decision summaries and options, sidecar
+receipts, and Dispatcher notifications — MUST be authored in **English**. Only `t3-branch-coordinator`
+communicates directly with the user (translating inbound user decisions to English and outbound
+English notifications into the user's language).
+
 ## Prepare and dispatch
 
 Use the coordinator skill's panel command with --roles HOST, the same scope, live capabilities,

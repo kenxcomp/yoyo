@@ -170,7 +170,7 @@ expect "dispatch auto-routes to existing 1.6.0 coordinator in send mode" \
   "0:send:0:coord-160:completed:2" \
   "$?:$(printf '%s\n' "$d_send" | kv MODE):$(printf '%s\n' "$d_send" | kv DRY_RUN):$(printf '%s\n' "$d_send" | kv THREAD_ID):$(printf '%s\n' "$d_send" | kv UI_SIGN_OFF):$(printf '%s\n' "$d_send" | kv ARTIFACTS_COUNT)"
 grep -q 'CALL:thread send --json coord-160 -' "$MOCK_LOG" && ok || bad "expected exact stdin send call"
-grep -q 'UI_SIGN_OFF.*completed' "$MOCK_PAYLOAD" && grep -q '跳过 Step 2a 双模型 UI 出图' "$MOCK_PAYLOAD" && grep -q 'design.html' "$MOCK_PAYLOAD" && grep -q '本期不改同步协议' "$MOCK_PAYLOAD" && ok || bad "send payload missing required handoff fields"
+grep -q 'UI_SIGN_OFF.*completed' "$MOCK_PAYLOAD" && grep -q 'skip Step 2a dual-model UI mockups' "$MOCK_PAYLOAD" && grep -q '## External Design / Plan Handoff' "$MOCK_PAYLOAD" && grep -q 'design.html' "$MOCK_PAYLOAD" && grep -q '本期不改同步协议' "$MOCK_PAYLOAD" && ok || bad "send payload missing required handoff fields"
 grep -q '^\$t3-branch-coordinator$' "$MOCK_PAYLOAD" && bad "send mode should not prepend duplicate \$t3-branch-coordinator trigger" || ok
 
 # Business repo git status MUST remain 100% clean!

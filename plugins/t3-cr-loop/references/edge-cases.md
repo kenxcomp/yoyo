@@ -1,12 +1,12 @@
 # t3-cr-loop Edge Cases & Recovery Reference (On-Demand Only)
 
-Read this file **ONLY** when one of the following rare/cold-path branches triggers during a `t3-cr-loop` run. Normal happy-path rounds stay strictly in `review-protocol.md`.
+Read this file **ONLY** when one of the following rare/cold-path branches triggers during a `t3-cr-loop` run. Normal happy-path rounds stay strictly in `review-protocol.md`. **Orchestrated vs standalone approval routing**: inside a worker under `t3-branch-coordinator` / `t3-branch-dispatcher`, NEVER prompt the user directly via interactive tools — pause and escalate every approval gate below (`0b`, `3c`, `4h`, `4d`, `4r`, `4c`, `5a`) in **English** through the worker `decision.required` / `blocked` incident path (`references/incident.md`) and wait for coordinator resolution. Direct interactive prompts (`ask_question` / localized chat) apply ONLY to standalone human sessions.
 
 ---
 
 ## Step 0b — First-Run Setup & Project Provider Authorization (`CONFIGURED=0`, `reconfigure`, or `NEEDS_PROVIDER_AUTH=1`)
 
-Use the host interactive prompt tool when available. Otherwise, offer concise multiple-choice options in plain text. Never invent defaults without user confirmation or persist unconfirmed choices.
+In standalone mode, use the host interactive prompt tool when available (otherwise offer concise multiple-choice options in plain text in the user's language). In orchestrated mode, pause and escalate via `blocked` / `decision.required` in English to coordinator/dispatcher. Never invent defaults without user confirmation or persist unconfirmed choices.
 
 1. Show live available providers, models, and real effort option values from `orchestrator_capabilities`.
 2. **Default single reviewer + effort** (for `incremental`, `confirmation-full`, `post-rebase-confirmation`; pre-recommend available `codex/gpt-6.2-sol` at `reasoningEffort: "medium"`).
@@ -33,7 +33,7 @@ Use the host interactive prompt tool when available. Otherwise, offer concise mu
   - Record `update-slot --state <failed|cancelled|interrupted>` (non-`record-result` failures). `interrupted` is never `clean`.
   - **1 auto-retry per slot**: if `attempt == 1` and the round was not cancelled (`cancel-round`), claim `attempt=2`, dispatch ONE fresh `delegate_task` with the new `clientRequestId` (for `completed_invalid`, append a brief JSON-only schema reminder), and `record-dispatch`. Never reuse `t3_thread_send`.
 - **Whole-round cancel**: `task_cancel` all running tasks and run `bash "$T3_STATE" cancel-round "$ROUND_DIR" --owner "$PARENT_THREAD_ID"` (disables auto-retry).
-- **Partial council failure (`VALID_SLOTS >= 1 && FAILED_SLOTS >= 1` after retry)**: pause and ask the user ("no response" is never consent):
+- **Partial council failure (`VALID_SLOTS >= 1 && FAILED_SLOTS >= 1` after retry)**: pause for explicit decision (orchestrated: escalate via `decision.required` in English; standalone: ask user directly; "no response" is never consent):
   - **(A) Proceed with valid reviewer(s)**: pass `--partial-approved "<summary>"` to `finish` and list absent models in Step 9b.
   - **(B) Abort**: `cancel-round`, write handoff with `Stop reason: reviewer-partial-failure`, stop.
 - **`VALID_SLOTS == 0`**: close active round, write `reviewer-error` handoff (9a), stop.
@@ -60,7 +60,7 @@ Use the host interactive prompt tool when available. Otherwise, offer concise mu
 
 ## Step 4h — Rule-File Edits Need Human Approval (`VERDICT=needs-human`)
 
-Show `RULE|` lines, `review.md`'s rule-file section, and `git diff <BASE_SHA>...<REVIEWED_HEAD> -- <paths>`. Ask the user ("no response" is never consent; an agent never approves its own rule edits):
+Show `RULE|` lines, `review.md`'s rule-file section, and `git diff <BASE_SHA>...<REVIEWED_HEAD> -- <paths>`. Request explicit approval (orchestrated: escalate via `decision.required` in English; standalone: ask user directly; "no response" is never consent; an agent never approves its own rule edits):
 - **(A) Approve**: `bash "$T3_STATE" ack-rules <RULES_FP> --base "$BASE" "<who / why>"` (updates `CLEAN_STREAK=`), then continue with **4a**.
 - **(B) Restore rules**: revert removed/rewritten/type-changed rule lines, commit (Step 6), return to Step 3.
 - **(C) Stop**: handoff with `Stop reason: rule-edits-declined`.
@@ -71,10 +71,10 @@ Show `RULE|` lines, `review.md`'s rule-file section, and `git diff <BASE_SHA>...
 
 Use this gate at **any** dirty round (Round 1+, single-reviewer or council, `P0`/`P1`/`P2`) when one or more blocking findings clearly fall outside the branch's stated Scope / Non-Goals / Threat Model or demand disproportionate defensive complexity relative to real business risk. **Security floor: in manual mode (`ACTIVE=0`), agents NEVER self-approve, silently drop, or silently downgrade findings — `--user-confirmed` requires an explicit human ruling ("no response" is never consent).** *(Opt-in `/t3-autonomous-mode` ONLY: when `ACTIVE=1`, do NOT stall on risk — run `t3-autonomous-state.sh evaluate-risk` with `category: "cr-4d-scope-adjudication"`, execute the best recommended option passing `--autonomous-session "<SESSION_ID>"` instead of `--user-confirmed`, and log all 3 `availableOptions[]` + `evidence` via `t3-autonomous-state.sh record-decision`.)*
 
-1. **Business-first presentation (mandatory)**: for each disputed `Cn`, explain in plain Chinese: (a) what real user/business scenario triggers it and realistic probability, (b) why it crosses the stated boundary/threat model or why fix complexity outweighs benefit (with direct `file:line` code evidence), and (c) the three explicit user choices:
-   - **(1) 确认超纲并写入边界白名单 (`out-of-scope`)**: records `scope-excluded` in `ledger.md` and atomically appends the confirmed boundary to `$STATE_DIR/scope-whitelist.md` (auto-injected into all subsequent round `prompt.md`s so reviewers stop repeating it).
-   - **(2) 降级为已知风险 (`downgrade-to-risk`)**: records `accepted-risk` (user-adjudicated downgrade) in `ledger.md` and reports it transparently in Step 9 / PR body.
-   - **(3) 确认必须修复 (`must-fix`)**: records `user-confirmed-must-fix` in `ledger.md` and keeps the finding blocking for Step 5.
+1. **Business-first presentation (mandatory)**: for each disputed `Cn`, explain in plain product/user language (in **English** when escalating to coordinator/dispatcher; in the user's language only when prompting a human user directly in standalone mode): (a) what real user/business scenario triggers it and realistic probability, (b) why it crosses the stated boundary/threat model or why fix complexity outweighs benefit (with direct `file:line` code evidence), and (c) the three explicit choices:
+   - **(1) Exclude as out-of-scope and append to boundary whitelist (`out-of-scope`)**: records `scope-excluded` in `ledger.md` and atomically appends the confirmed boundary (in English) to `$STATE_DIR/scope-whitelist.md` (auto-injected into all subsequent round `prompt.md`s so reviewers stop repeating it).
+   - **(2) Downgrade to accepted known risk (`downgrade-to-risk`)**: records `accepted-risk` (user-adjudicated downgrade) in `ledger.md` and reports it transparently in Step 9 / PR body.
+   - **(3) Confirm must-fix (`must-fix`)**: records `user-confirmed-must-fix` in `ledger.md` and keeps the finding blocking for Step 5.
 2. **Record the ruling** (bound strictly to exact `DISPUTE_FP=` / `NEXT_DISPUTE_FP=`, `HEAD`, `base`, working tree, and reflog; pass exactly one of `--user-confirmed` or `--autonomous-session "<SESSION_ID>"`):
    ```bash
    bash "$T3_STATE" adjudicate-scope "<DISPUTE_FP>" --classes <C1[,C2]> \
@@ -100,20 +100,20 @@ Use this gate at **any** dirty round (Round 1+, single-reviewer or council, `P0`
 - **Hard guard**: NEVER enter `accept-risk` when `P0 > 0` or `P1 > 0` (`accept-risk` enforces fail-closed). For out-of-scope or disproportionate `P0`/`P1` findings at any round, use Step **4d** (`adjudicate-scope --user-confirmed`) instead of silent dropping or over-engineering.
 - **Mandatory trigger (anti-Zeno rule)**: whenever `RISK_PROMPT_MANDATORY=1` (i.e. `confirmation-full` / `post-rebase-confirmation` finishes dirty with `P0=0 && P1=0 && P2>0` — whether brand-new or reopened old P2 — OR `rounds_in_cycle >= RISK_PROMPT_ROUND`, where `RISK_PROMPT_ROUND=2` across all tiers: `high-risk`, `standard`, and `ui-light`), MUST immediately pause and present 4r instead of silently fixing. Earlier rounds (e.g. Round 1) may still enter 4r for verified low-ROI edge cases; accepting risk on an `incremental` round still requires 1 `confirmation-full` round (never skipped).
 - **Late-Round P1 Downgrade Appeal (`P1_APPEAL_ELIGIBLE=1`, strictly `P0=0 && rounds_in_cycle >= 3`, NEVER agent self-approval)**:
-  - Only when remaining `P1` finding(s) fail the strict P1 dual bar (e.g. non-breaking display/copy imprecision, platform/OS API limits, or fail-closed zero-wrong-write narrow races), present direct code evidence, realistic trigger probability, and Chinese business impact, and ask the user explicitly whether to downgrade `P1 → P2` ("no response" is never consent).
+  - Only when remaining `P1` finding(s) fail the strict P1 dual bar (e.g. non-breaking display/copy imprecision, platform/OS API limits, or fail-closed zero-wrong-write narrow races), present direct code evidence, realistic trigger probability, and business impact (in English for coordinator/dispatcher escalations; in the user's language in direct standalone mode), and ask explicitly whether to downgrade `P1 → P2` ("no response" is never consent).
   - Upon explicit user confirmation, run:
-    `bash "$T3_STATE" downgrade-p1 "<P1_APPEAL_FP>" (--all | --classes <C...>) --base "$BASE" --reason "<code evidence & user confirmation>"`
+    `bash "$T3_STATE" downgrade-p1 "<P1_APPEAL_FP>" (--all | --classes <C...>) --base "$BASE" --reason "<code evidence & user confirmation in English>"`
   - If `NEXT_ACTION=accept-risk-4r` (all P1s downgraded), continue immediately below using the newly minted `RISK_FP=` and `RISK_CLASSES=` (which cover all downgraded P1s plus any original P2s). If `NEXT_ACTION=fix-or-downgrade-remaining-p1`, fix or appeal `REMAINING_P1_CLASSES=`.
-- **Business-first presentation (mandatory before asking the user)**: for EVERY item in `RISK_CLASSES=` (or `P1_APPEAL_CLASSES=`), lead with 1–2 plain Chinese business sentences explaining **(1) 什么真实用户操作会触发、(2) 用户侧最坏可见表现是什么、(3) 修与不修/各方案的业务取舍与 ROI 推荐** — NEVER dump raw `Cn` IDs or code symbols in place of business explanation — then list `Cn`, `file:line`, and optional **class-scope policy boundary** (`--scope-boundary "<policy>"`, e.g. `"redundant state-transition input returns 422 zero-write"` — prevents reviewers from reopening `Cn` for another sub-rule combination that stays inside that zero-bad-write boundary).
-- Ask the user explicitly ("no response" is never consent; bind strictly to exact `RISK_FP=` or `NEXT_RISK_FP=`; under opt-in `/t3-autonomous-mode` with `ACTIVE=1`, do NOT stop on risk — execute the most appropriate recommended option — `(A) --all`, `(B) --classes <low-roi>` + fix remaining, `(C) 4b` fix all, or `downgrade-p1` / `ack-rules` — passing `--autonomous-session <SESSION_ID>` and logging all `availableOptions[]` via `t3-autonomous-state.sh record-decision`):
-  - **(A) 全部标记为已知风险（Accepted Risk）**:
-    `bash "$T3_STATE" accept-risk "<RISK_FP>" --all --base "$BASE" [--scope-boundary "<policy>"] --reason "<business impact & user confirmation>"`
+- **Business-first presentation (mandatory before escalating/asking)**: for EVERY item in `RISK_CLASSES=` (or `P1_APPEAL_CLASSES=`), lead with 1–2 plain business sentences (in **English** when escalating to coordinator/dispatcher; in the user's language only in direct standalone mode) explaining **(1) what real user action triggers it, (2) the worst user-visible outcome, and (3) fix vs accept trade-offs and ROI recommendation** — NEVER dump raw `Cn` IDs or code symbols in place of business explanation — then list `Cn`, `file:line`, and optional **class-scope policy boundary** (`--scope-boundary "<policy>"`, e.g. `"redundant state-transition input returns 422 zero-write"` — prevents reviewers from reopening `Cn` for another sub-rule combination that stays inside that zero-bad-write boundary).
+- Ask explicitly ("no response" is never consent; bind strictly to exact `RISK_FP=` or `NEXT_RISK_FP=`; under opt-in `/t3-autonomous-mode` with `ACTIVE=1`, do NOT stop on risk — execute the most appropriate recommended option — `(A) --all`, `(B) --classes <low-roi>` + fix remaining, `(C) 4b` fix all, or `downgrade-p1` / `ack-rules` — passing `--autonomous-session <SESSION_ID>` and logging all `availableOptions[]` via `t3-autonomous-state.sh record-decision`):
+  - **(A) Accept all as Accepted Risk**:
+    `bash "$T3_STATE" accept-risk "<RISK_FP>" --all --base "$BASE" [--scope-boundary "<policy>"] --reason "<English business impact & user confirmation>"`
     Follow `NEXT_ACTION=`:
     - `converged` (`full` / `step-back`): run `mark-converged` (or `mark-converged --post-rebase` inside PR 8.0) → Step 8.
     - `confirmation-full` (`incremental`): return to Step 3 for 1 `confirmation-full` round (skipping accepted classes within confirmed scope/policy-boundary; MUST reopen `Cn` if new write/corruption paths appear or severity escalates to P0/P1).
     - `needs-human`: proceed to **4h** (`ack-rules`).
-  - **(B) 部分标记，其余修复**: `accept-risk "<RISK_FP>" --classes <C...> --base "$BASE" [--scope-boundary "<policy>"] --reason "..."` (`NEXT_ACTION=fix-remaining`), then fix ONLY `REMAINING_RISK_CLASSES=`. *(Unavailable when `STOP_REQUIRED=1` + `STOP_REASON=max-cycles-reached` on a `post-rebase-confirmation` round at branch cap — editing in place cannot start a 3rd cycle; choose `(A) --all` on untouched `HEAD` to close via `--post-rebase`, or route to Step 4c for Split PR / human takeover.)*
-  - **(C) 全部修复**: proceed to **4b** *(unless `STOP_REQUIRED=1` + `STOP_REASON=max-cycles-reached`, in which case route to Step 4c — no 3rd cycle)*.
+  - **(B) Accept selected low-ROI items, fix remaining**: `accept-risk "<RISK_FP>" --classes <C...> --base "$BASE" [--scope-boundary "<policy>"] --reason "..."` (`NEXT_ACTION=fix-remaining`), then fix ONLY `REMAINING_RISK_CLASSES=`. *(Unavailable when `STOP_REQUIRED=1` + `STOP_REASON=max-cycles-reached` on a `post-rebase-confirmation` round at branch cap — editing in place cannot start a 3rd cycle; choose `(A) --all` on untouched `HEAD` to close via `--post-rebase`, or route to Step 4c for Split PR / human takeover.)*
+  - **(C) Fix all**: proceed to **4b** *(unless `STOP_REQUIRED=1` + `STOP_REASON=max-cycles-reached`, in which case route to Step 4c — no 3rd cycle)*.
 
 ---
 
@@ -125,7 +125,7 @@ Use this gate at **any** dirty round (Round 1+, single-reviewer or council, `P0`
 3. **Cross-cycle hard cap (`STOP_REASON=max-cycles-reached`, `CYCLES_IN_BRANCH=<cur>/<max>`)**:
    - Plain `t3-cr-state.sh reset` preserves `cycles_started`/`cycles_completed` and CANNOT bypass `CR_LOOP_MAX_CYCLES`.
    - Even under opt-in `/t3-autonomous-mode` (`ACTIVE=1`), NEVER inertially restart a 3rd review cycle or invoke `reset --ack-split-or-redesign` (which is human-only after an actual PR split or structural redesign, with `--reason "..."` audited in `ledger.md`). Choose only from executable exits reported by `diagnose` (**Split PR / Step 4r close when `RISK_ACCEPTABLE=1` / late-round P1 appeal when `P1_APPEAL_ELIGIBLE=1` / human-takeover handoff**; changing tier never bypasses convergence gates) and log all `availableOptions[]`.
-4. Write handoff with `Stop reason: <STOP_REASON>` and ask for a root-cause exit — **leading with 1–2 plain Chinese business sentences per blocking item/option** (什么真实操作会触发、用户侧最坏表现是什么、各退出方案的业务取舍与推荐)，then listing `Cn` class IDs, `file:line`, and `diagnose` technical details as reference:
+4. Write handoff (in English) with `Stop reason: <STOP_REASON>` and ask for a root-cause exit — **leading with 1–2 plain business sentences per blocking item/option** (what real action triggers it, worst user-visible outcome, and exit trade-offs with recommendation — in **English** for coordinator/dispatcher escalations, or the user's language in direct standalone mode), then listing `Cn` class IDs, `file:line`, and `diagnose` technical details as reference:
    - **(A) Structural redesign / Split PR** (split into smaller PRs with appropriate review tier; human-only `reset --ack-split-or-redesign --reason "..."` if continuing on the same branch after splitting/redesigning)
    - **(B) Accept remaining P2s via Step 4r & converge** *(ONLY when `diagnose --base "$BASE"` prints `RISK_ACCEPTABLE=1`; under opt-in `/t3-autonomous-mode` with `ACTIVE=1`, choose the most appropriate executable exit `(A)`/`(B)`/`(B2)`/`(C)` per `diagnose` without starting a 3rd cycle, and log all `availableOptions[]` via `t3-autonomous-state.sh record-decision`)*
    - **(B2) Downgrade over-graded late-round P1 → P2 & enter Step 4r** *(ONLY when `diagnose --base "$BASE"` prints `P1_APPEAL_ELIGIBLE=1`, strictly `P0=0 && rounds_in_cycle >= 3` with explicit user confirmation via `downgrade-p1`)*
@@ -135,7 +135,7 @@ Use this gate at **any** dirty round (Round 1+, single-reviewer or council, `P0`
 
 ## Step 5a — Interaction-Logic Guard (ALWAYS ON, No Override)
 
-Any change to gestures/hit targets, modal/dialog/menu/sheet type, keyboard shortcuts/accessibility actions, navigation flow, or default actions (Return / primary button / outside-tap) MUST block and ask the user: current behavior, proposed change, 2–3 UX-preserving alternatives, and explicit "skip / leave as-is" ("no response" is never consent; under opt-in `/t3-autonomous-mode` with `ACTIVE=1`, execute the most appropriate UX-preserving recommended option and log all `availableOptions[]` via `t3-autonomous-state.sh record-decision`). Record `Interaction decision:` + `Original finding:` trailers (or `User-deferred interaction finding:` + `t3-cr-state.sh note` on skip so it is never re-reported).
+Any change to gestures/hit targets, modal/dialog/menu/sheet type, keyboard shortcuts/accessibility actions, navigation flow, or default actions (Return / primary button / outside-tap) MUST block and request explicit approval (orchestrated: escalate via `decision.required` in English; standalone: ask user directly): current behavior, proposed change, 2–3 UX-preserving alternatives, and explicit "skip / leave as-is" ("no response" is never consent; under opt-in `/t3-autonomous-mode` with `ACTIVE=1`, execute the most appropriate UX-preserving recommended option and log all `availableOptions[]` via `t3-autonomous-state.sh record-decision`). Record `Interaction decision:` + `Original finding:` trailers (or `User-deferred interaction finding:` + `t3-cr-state.sh note` on skip so it is never re-reported).
 
 ---
 

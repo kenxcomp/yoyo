@@ -2367,6 +2367,7 @@ write_prompt() {
     printf -- '- Return ONLY a single valid JSON object (bare or inside one ```json ... ``` fence) matching this exact schema — NO surrounding commentary, NO extra keys, NO duplicate keys:\n'
     printf '  {"summary":"<one concise paragraph>","verdict":"clean|findings","findings":[{"severity":"P0|P1|P2|P3","reopens":"|C3","title":"...","location":"file:line","pattern":"...","still_wrong":"","instances":["file:line"],"fix":"...","prevent":"..."}],"step_back":[],"out_of_scope":[{"location":"file:line","note":"..."}]}\n'
     printf -- '- verdict must be "clean" iff findings is empty, and "findings" iff findings is non-empty.\n'
+    printf -- '- Write all JSON string values (summary, title, pattern, still_wrong, fix, prevent, step_back[], out_of_scope[]) strictly in English.\n'
     printf -- '- Keep summary and descriptions concise to avoid output truncation.\n'
     if [ "$mode" = "step-back" ]; then
       printf -- '- Populate step_back[] with {"classes":["C1"],"name":"...","invites_because":"...","approach_change":"...","prevent":"..."}.\n'

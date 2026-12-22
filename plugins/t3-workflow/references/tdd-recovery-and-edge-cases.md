@@ -43,7 +43,7 @@ Classify every failure BEFORE delegating (1 logic round = 1 serial fix + host au
    - **Host-side audit BEFORE running tests**: confirm terminal state, verify `ACTUAL_HEAD=$(git rev-parse HEAD)` & branch `== TASK_BRANCH` & `is-ancestor "$BEFORE_SHA" "$ACTUAL_HEAD"`, run `git status --porcelain=v1 --untracked-files=all --ignored=traditional --ignore-submodules=none` (zero modified/staged/untracked/dirty submodule entries; all ignored files known build outputs), audit `git diff --name-status -z --no-renames "$BEFORE_SHA" "$ACTUAL_HEAD"` strictly against Blue allowlist.
 3. **Test bug / fixture error contradicting written contract**: fix via host or `RED` (`isolation: "shared"`, registered via `upsert-delegate`), run identical host-side audit strictly against Red allowlist, log why test violated contract. Never weaken valid contract assertions.
 4. **Clarification vs substantive spec change**: clarifying settled design ambiguity is allowed; substantive behavioral/scope changes MUST return to `/t3-tri-plan` or explicit user approval.
-5. **Arbiter & cap**: max 3 logic rounds; if deadlocked after Round 2, optionally invoke read-only `ARBITER` (`role: "review"`, `isolation: "shared"`, registered via `upsert-delegate`). If unresolved after Round 3, stop and report conflict + state + logs.
+5. **Arbiter & cap**: max 3 logic rounds; if deadlocked after Round 2, optionally invoke read-only `ARBITER` (`role: "review"`, `isolation: "shared"`, registered via `upsert-delegate`, briefed and replying in **English**). If unresolved after Round 3, stop and report conflict + state + logs in English to the coordinator/dispatcher (or in the user's language in standalone mode).
 
 ---
 

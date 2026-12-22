@@ -391,11 +391,15 @@ do
   [ -f "$ref" ] && ok || bad "missing on-demand cold-path reference $ref"
 done
 grep -q "references/requirement-interview.md" "$REPO_ROOT/plugins/t3-workflow/skills/t3-branch-coordinator/SKILL.md" \
-  && grep -q "需求对齐摘要" "$REPO_ROOT/plugins/t3-workflow/references/requirement-interview.md" \
+  && grep -q "Requirement Alignment Summary" "$REPO_ROOT/plugins/t3-workflow/references/requirement-interview.md" \
   && grep -q "low-risk" "$REPO_ROOT/plugins/t3-workflow/references/requirement-interview.md" \
   && grep -q "planDocRef" "$REPO_ROOT/plugins/t3-workflow/references/requirement-interview.md" \
   && grep -q -- "--scope-brief" "$REPO_ROOT/plugins/t3-workflow/references/stage3.md" \
   && ok || bad "t3-branch-coordinator requirement-interview / stage3 scope-brief contract missing"
+grep -q "All agent-to-agent interactions and internal artifacts MUST be in English" "$REPO_ROOT/plugins/t3-workflow/skills/t3-branch-coordinator/SKILL.md" \
+  && grep -q "English-only inter-agent communication" "$REPO_ROOT/plugins/t3-workflow/skills/t3-branch-dispatcher/SKILL.md" \
+  && grep -q "Use English for all inter-agent messages" "$REPO_ROOT/plugins/t3-workflow/communication/cards.py" \
+  && ok || bad "English inter-agent communication contract missing"
 
 # 8b. Deterministic t3-delegate-dispatch.sh unit tests & cross-plugin byte-identity check
 WF_DISP="$HERE/t3-delegate-dispatch.sh"

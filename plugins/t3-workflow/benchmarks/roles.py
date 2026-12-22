@@ -18,9 +18,10 @@ DEFECT = dict(summary="Empty input", verdict="findings", findings=[
 CLEAN = dict(summary="Verified", verdict="clean", findings=[], step_back=[], out_of_scope=[])
 
 
-def synthesis():
+def synthesis(baseline=True):
     # The renderer ends its final section with a blank line before the attribution appendix.
-    return (HERE / "synthesis.md").read_text(encoding="utf-8") + "\n"
+    name = "synthesis.md" if baseline else "synthesis-en.md"
+    return (HERE / name).read_text(encoding="utf-8") + "\n"
 
 
 def original(path):
@@ -124,7 +125,7 @@ def planning(baseline):
         candidates[slot] = "".join(f"{heading}\n{slot} src/store.py:12\n" for heading in headings)
         item["sha256"] = sha256(candidates[slot].encode()).hexdigest()
     pins = {item["slot"]: item["sha256"] for item in response["candidate_set"]}
-    report = synthesis()
+    report = synthesis(baseline)
     if baseline:
         del response["schema_version"]
         response["synthesis_body_markdown"] = report

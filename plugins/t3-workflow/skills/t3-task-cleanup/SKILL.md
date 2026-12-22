@@ -5,7 +5,7 @@ description: Run a safe, task-scoped post-merge wrap-up protocol in T3 Code afte
 
 # T3 Task Cleanup (`t3-task-cleanup`)
 
-Execute the **Task Wrap-Up Protocol (任务收尾协议)** once — as the **sole host wrap-up step** — **ONLY when explicitly triggered** by:
+Execute the **Task Wrap-Up Protocol** once — as the **sole host wrap-up step** — **ONLY when explicitly triggered** by:
 1. The user directly invoking `/t3-task-cleanup` in this task session, OR
 2. The coordinator (`$t3-branch-coordinator`) or active Project Group Dispatcher (`$t3-branch-dispatcher`) sending an authorized wrap-up / pre-`settle` cleanup instruction (carrying `[t3-cleanup:<groupId>:<commandId>]` for grouped tasks) after the user approves wrapping up or settling the task.
 
@@ -175,7 +175,7 @@ df -h .
 
 Also verify via `git worktree list --porcelain` that none of this task's removed child worktrees remain registered. If `t3-workflow-state.json` exists, update cleaned item dispositions and patch `stage: "cleaned-up"` via `bash "$WORKFLOW_STATE" patch` (the file lives inside Git metadata outside the working tree, so `git status` remains clean while preserving post-cleanup audit history).
 
-Report concisely to the user (or include in the completion message sent to the coordinator):
+Report concisely in **English** when returning the completion receipt/message to the coordinator or dispatcher (only direct standalone `/t3-task-cleanup` replies to a human user match the user's language):
 1. **Workspace cleanliness**: exact `git status --short --branch` output, active branch, and `FINAL_SHA`.
 2. **Disk space**: exact `df -h .` line (filesystem size, used, available, capacity).
 3. **Cleanup audit**:

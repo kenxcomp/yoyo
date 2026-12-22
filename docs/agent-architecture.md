@@ -12,9 +12,9 @@
 
 | 所有者 | 职责 | 保留的边界 |
 | --- | --- | --- |
-| 用户与自由主窗口（`t3-branch-coordinator`） | 确定目标、取舍、UI 签收、确认卡片、Autonomous 策略审计，并通过强契约提交组命令 | 不直接写分组 `t3-flow-v1`（由静态护栏禁止 `prepare\|bind\|consume`）；终态通知（`ack`/`milestone`）只展示不回复 |
-| 后台纯净调度器（`t3-branch-dispatcher`） | 项目组 `t3-flow-v1`（`version: 2`）唯一写入者；独占 HOST 批次、worker 启动、静默授权阶段推进、交付核验与收尾编排 | 仅接收落盘交接指针与已绑定回执；拒绝自由直聊（仅导向主窗口链接）；不改模型设置或自主模式 |
-| 设计者、红蓝双方、评委 | 独立核验原始材料，给出方案、代码、实验结果与裁决 | 按角色提供输入，保留盲审和证据核验；worker 只写自身工作树及 `receipts/` 旁路回执，绝不写组文件或 `t3-flow-v1` |
+| 用户与自由主窗口（`t3-branch-coordinator`） | 确定目标、取舍、UI 签收、确认卡片、Autonomous 策略审计，并通过强契约提交组命令；作为项目组唯一用户交互边界，对用户使用用户语言，向内部 Agent 派发前统一翻译整理为英文 | 不直接写分组 `t3-flow-v1`（由静态护栏禁止 `prepare\|bind\|consume`）；终态通知（`ack`/`milestone`）只展示不回复 |
+| 后台纯净调度器（`t3-branch-dispatcher`） | 项目组 `t3-flow-v1`（`version: 2`）唯一写入者；独占 HOST 批次、worker 启动、静默授权阶段推进、交付核验与收尾编排；所有 Agent 间指令、通知与回执均使用英文 | 仅接收落盘交接指针与已绑定回执；拒绝自由直聊（仅导向主窗口链接）；不改模型设置或自主模式 |
+| 设计者、红蓝双方、评委 | 独立核验原始材料，给出英文方案、代码、实验结果与裁决 | 按角色提供输入，保留盲审和证据核验；worker 只写自身工作树及 `receipts/` 旁路回执，绝不写组文件或 `t3-flow-v1`，编排模式下不直接与用户对话 |
 | 插件脚本 | 字段投影、格式校验、纯磁盘双轨围栏、幂等消费与人类直回受限收敛（`group reconcile`）、统一 `outbox[]` 原子投递（`--deliver`/`--flush`）、只读漂移/Watchdog、门禁检查（含 `invocation-error` 错参修复）与三端 `Stop` 汇报守卫 | 不替评委挑选获胜者或推断测试通过；强制全局锁序 `autonomous_session(0) -> repo_groups(1) -> group(2) -> task(3) -> standard_evidence/cleanup_receipt/continuation_receipt/wake_ack/hook_state/kenotex_binding(4)`；外部 IPC/远端读回/Kenotex 均在锁外执行 |
 | 任务工作树 | 保存原始设计、测试、Git 及校准证据 | 任务执行状态和资源归属继续由现有工作树私有状态引擎管理 |
 | 项目组目录与派发记录 | `t3-project-groups-v1/groups/*.json` 单一权威目录（无 `registry.json`）、不可变 `groupScopeId`、`t3-flow-v1` v2 记录与 `receipts/` 旁路回执 | 旧 `v1` CLI 对分组 `v2` 记录 fail-closed；只追踪投递、授权与恢复，不伪造宿主执行或 PR 就绪证明 |

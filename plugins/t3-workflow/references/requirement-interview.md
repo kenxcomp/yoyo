@@ -31,14 +31,14 @@ Evaluate clarity and blast radius **after** an initial read-only codebase inspec
    - **Every question MUST include a concrete recommended answer** and a 1–2 sentence rationale explaining the trade-off.
 4. **Cross-Harness Interaction Format**:
    - **When the host provides a structured choice tool** (`ask_question` in Antigravity/T3, `AskUserQuestion` in Claude Code, etc.): prefer it for clear single-choice or multi-choice product decisions, placing the recommended option **first** prefixed with `(Recommended)`. Avoid choice cards for trivial yes/no or inherently open-ended free-text answers.
-   - **Fallback / plain-chat hosts** (e.g., Codex or when free-text input is needed): render compact numbered Markdown:
+   - **Fallback / plain-chat hosts** (e.g., Codex or when free-text input is needed): render compact numbered Markdown in the **user's language**:
      ```markdown
-     ❓ **Q1 — <简短决策主题>**
-     <用产品/用户视角说明背景与核心分歧>
-     - A. <选项 A（业务效果与权衡）>
-     - B. <选项 B（业务效果与权衡）>
+     ❓ **Q1 — <Short decision topic>**
+     <Explain context and core trade-off from a product/user perspective>
+     - A. <Option A (user outcome and trade-off)>
+     - B. <Option B (user outcome and trade-off)>
 
-     ➡️ **推荐：A** — <1–2 句取舍理由>
+     ➡️ **Recommendation: A** — <1–2 sentence trade-off rationale>
      ```
    - Never reopen settled decisions or ask about routine engineering choices already dictated by repository conventions or accepted criteria.
 
@@ -55,34 +55,34 @@ Use these dimensions as a **mental pruning checklist** (only ask about dimension
 5. **Acceptance Criteria**: concrete new, retained, and intentionally changed outcomes plus required test/runtime verification evidence.
 6. **UI Gate Handoff Boundary (No Text-Only Visual Bikeshedding)**:
    - Text interviews settle **product flow, information hierarchy, interaction rules, states, and constraints**.
-   - **Do NOT endlessly debate visual layout, spacing, or styling in text.** If genuine visual/layout choices remain unresolved, record them explicitly as **"UI 待出图对比项"** and hand them off cleanly to **Step 2a Dual-Model UI Mockups** (`coordinator-templates.md` Section A) — unless bypassed by verified `$t3-handoff` `UI_SIGN_OFF=completed`.
+   - **Do NOT endlessly debate visual layout, spacing, or styling in text.** If genuine visual/layout choices remain unresolved, record them explicitly as **"Open UI comparison items"** and hand them off cleanly to **Step 2a Dual-Model UI Mockups** (`coordinator-templates.md` Section A) — unless bypassed by verified `$t3-handoff` `UI_SIGN_OFF=completed`.
 
 ### Convergence & Fast-Exit Rules
 - **Natural Convergence**: stop immediately once no blocking product/design question remains and acceptance criteria are clear. Do not exhaust low-value hypothetical branches.
-- **User Fast-Exit (Always Honored)**: at any round, if the user replies with a shortcut such as `"其余按推荐来"`, `"够了，直接派卡"`, or `"go with recommendations"`, stop interviewing immediately, adopt your stated recommendations for the remaining open items, and surface them transparently under **剩余假设（Assumptions）** in the alignment summary.
+- **User Fast-Exit (Always Honored)**: at any round, if the user replies with a fast-exit shortcut (e.g., "go with recommendations", "use defaults and dispatch", or the equivalent in the user's language), stop interviewing immediately, adopt your stated recommendations for the remaining open items, and surface them transparently under **Remaining Assumptions** in the alignment summary.
 
 ---
 
 ## 4. Requirement Alignment Summary & Downstream Propagation
 
-Before presenting the Step 2 confirmation card (or directly above it for compact tasks), output a concise **需求对齐摘要** for user sanity-check:
+Before presenting the Step 2 confirmation card (or directly above it for compact tasks), output a concise **Requirement Alignment Summary** in the **user's language** for user sanity-check:
 
 ```markdown
-### 需求对齐摘要
-- **目标与场景**：<核心用户问题与目标结果>
-- **已拍板决策（Locked）**：
-  1. <决策 1>
-  2. <决策 2>
-- **Non-Goals（明确不做）**：<逐项列出排除边界>
-- **剩余假设（Assumptions）**：<未展开项采用的默认方案；无则写“无”>
-- **验收口径与证据**：<新增/保持不变/有意变更的结果 + 必需测试/运行证据>
-- **UI 交棒**：<无 UI 变更 / 沿用已核验 handoff 定稿 / 交 Step 2a 双模型出图对比（列明待比较点）>
+### Requirement Alignment Summary (render in the user's language)
+- **Goal & User Scenario**: <core user problem and target outcome>
+- **Locked Decisions**:
+  1. <Decision 1>
+  2. <Decision 2>
+- **Non-Goals**: <explicitly excluded boundaries>
+- **Remaining Assumptions**: <defaults adopted for unexpanded items; write "None" if none>
+- **Acceptance Criteria & Evidence**: <new / retained / intentionally changed outcomes + required test/runtime evidence>
+- **UI Handoff**: <No UI change / Reuse verified handoff artifacts / Hand off to Step 2a dual-model UI mockups (list comparison points)>
 ```
 
-### Zero-Schema-Break Downstream Handoff (Surviving `freshContext: true`)
-Propagate the confirmed summary into existing dispatch contracts without modifying `group-command.schema.json`, and persist it into the committed locked Plan so boundaries survive `freshContext: true` and HOST model changes across stages:
-1. **`task.launch` Launch Brief (`BRIEF.goal`) & Legacy/Small-Direct Card (`B1 ## 任务目标`)**: embed the concise **目标与场景 / 已拍板决策 / Non-Goals / 剩余假设** verbatim, plus this explicit downstream lock line:
-   > `已拍板决策已与用户对齐锁定：Stage 1（/t3-tri-plan 或书面规划）不得重复向用户盘问上述已拍板产品决策（仅在发现代码/架构事实冲突或新出现的阻塞权衡时才通过 decision.required 回抛），且必须将本摘要中的「已拍板决策、Non-Goals 与剩余假设」原样持久化写入已提交的锁定计划（prd.md / design.md 或 planDocRef）；Stage 3（/t3-cr-loop）从锁定计划读取上述已拍板决策与 Non-Goals 传入 --scope-brief，确保跨 freshContext: true 审查边界不丢失。`
+### Zero-Schema-Break Downstream Handoff (English-Only Inter-Agent Propagation Surviving `freshContext: true`)
+Translate/normalize the confirmed summary into crisp **English** before propagating it into existing dispatch contracts (without modifying `group-command.schema.json`), and persist it into the committed locked Plan in English so boundaries survive `freshContext: true` and HOST model changes across stages:
+1. **`task.launch` Launch Brief (`BRIEF.goal`) & Legacy/Small-Direct Card (`B1 ## Task Goal`)**: embed the concise English **Goal & Scenario / Locked Decisions / Non-Goals / Remaining Assumptions** verbatim, plus this explicit English downstream lock line:
+   > `Locked decisions are already aligned with the user: Stage 1 (/t3-tri-plan or written plan) MUST NOT re-ask these locked product decisions (escalate via decision.required in English ONLY if codebase/architecture facts conflict or a new blocking trade-off emerges), and MUST persist the Locked Decisions, Non-Goals, and Remaining Assumptions verbatim in English inside the committed locked plan (prd.md / design.md or planDocRef); Stage 3 (/t3-cr-loop) reads them from the locked plan and passes them via --scope-brief so review boundaries survive freshContext: true.`
 2. **Stage 3 Durable Read-Back**: because `t3-workflow-state.json` and `t3-flow.py context` do not project `BRIEF.goal`, Stage 3 (`references/stage3.md` and `coordinator-templates.md` Section B3) ALWAYS reads locked decisions and Non-Goals from the committed locked Plan (`prd.md` / `design.md` or `planDocRef`) and passes them via `--scope-brief` when initializing/preparing `/t3-cr-loop`.
-3. **Acceptance Evidence (`meta.completionEvidence`)**: translate the agreed **验收口径与证据** into concrete, verifiable checklist items (covering new, retained, and intentionally changed behavior).
-4. **UI Gate Output**: if Step 2a runs after the interview (or `$t3-handoff` supplies verified artifacts), forward the approved mockup paths and constraints via `uiMockupRef` / `uiConstraints` alongside the locked summary.
+3. **Acceptance Evidence (`meta.completionEvidence`)**: translate the agreed **Acceptance Criteria & Evidence** into concrete, verifiable English checklist items (covering new, retained, and intentionally changed behavior).
+4. **UI Gate Output**: if Step 2a runs after the interview (or `$t3-handoff` supplies verified artifacts), forward the approved mockup paths and English constraints via `uiMockupRef` / `uiConstraints` alongside the locked summary.

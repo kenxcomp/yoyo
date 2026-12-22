@@ -1887,6 +1887,104 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
         self.assertIn("live group `prPrefix`", delivery_doc)
         self.assertIn('PR title prefix required: [v1.6.0] (format PR title as "[v1.6.0] <title>").', prep["message"])
 
+    def test_launch_card_render_versions_and_upgrade_retry_stability(self):
+        """Historical render_version 1 & 2 stay byte-identical on --retry; new v2 grouped dispatches use v3 BOOT."""
+        from communication import cards
+        boot, _ = self._setup_group(target="main", lead="W1", dispatcher="D1")
+        gid, scope = boot["groupId"], boot["groupScopeId"]
+        wt = self.tmp / "wt-rv"
+        self._git(self.repo, "worktree", "add", "-q", "-b", "feat/rv", str(wt), "main")
+
+        def _make_launch(task_id, batch_id, branch):
+            batch_data = self._panel_batch(scope, task_id, batch_id, "HOST", group=gid)
+            brief = {
+                "goal": f"Verify render versioning for {task_id}",
+                "branch": branch, "dirty": "clean",
+                "workspace": {"type": "existing_worktree", "worktreePath": str(wt)},
+                "meta": {
+                    "taskTitle": task_id, "targetBranch": "main", "baseRef": "main",
+                    "expectedBaseSha": self.base_sha, "hasTrellis": False,
+                    "workflowTier": "single-track", "tddExemptReason": "render version test",
+                    "implementationAuthorized": True, "publishAuthorized": False,
+                    "coordinatorThreadId": "D1", "completionEvidence": ["unit tests pass"],
+                    "planDocRef": "plan.md",
+                },
+            }
+            cid = f"cmd-{task_id}"
+            group_commands.submit(self.repo, {
+                "version": 1, "groupId": gid, "targetRef": "refs/heads/main",
+                "commandId": cid, "op": "task.launch", "authSource": "user-confirmed",
+                "evidenceRef": f"chat:{cid}", "taskId": task_id, "transportMode": "local-v2",
+            }, payload=brief)
+            group_commands.claim(self.repo, group_id=gid, dispatcher_thread="D1", epoch=1, command_id=cid)
+            bf = self.tmp / f"brief-{task_id}.json"
+            bf.write_text(json.dumps(brief), encoding="utf-8")
+            return cid, brief, bf, batch_data["modelConfig"]
+
+        # Fresh grouped launch records dispatchRenderVersion=3 and includes BOOT_V3 English-only line.
+        cid_v3, brief_v3, bf_v3, _ = _make_launch("task-rv3", "b-rv-3", "feat/rv")
+        prep_v3 = self._flow(
+            self.repo, "prepare", "--coordinator", scope, "--task", "task-rv3",
+            "--project", "p1", "--environment", "local", "--stage", "1", "--tier", "standard",
+            "--launch", str(bf_v3), "--batch", "b-rv-3", "--channel", "message",
+            "--group", gid, "--dispatcher-thread", "D1", "--epoch", "1", "--command-id", cid_v3,
+        )
+        self.assertIn("Use English for all inter-agent messages", prep_v3["message"])
+        self.assertIn("decisionKind", prep_v3["message"])
+        with store.transaction(self.repo, scope, "task-rv3", write=False) as rec3:
+            self.assertEqual(rec3["dispatchRenderVersion"], 3)
+
+        # Verify cards.message preserves original BOOT (without BOOT_V3 English line) for render_version 1 & 2.
+        sample_cmd = {"v": 1, "task": "t1", "op": "task.start", "stage": 1, "channel": "message",
+                      "request": "req-pin", "head": self.base_sha, "tier": "standard"}
+        m1 = cards.message(sample_cmd, brief_v3, group_id=gid, render_version=1)
+        m2 = cards.message(sample_cmd, brief_v3, group_id=gid, render_version=2)
+        m3 = cards.message(sample_cmd, brief_v3, group_id=gid, render_version=3)
+        self.assertNotIn("Use English for all inter-agent messages", m1)
+        self.assertNotIn("Use English for all inter-agent messages", m2)
+        self.assertIn("Use English for all inter-agent messages", m3)
+        self.assertNotIn("decisionKind", m1)
+        self.assertIn("decisionKind", m2)
+        self.assertIn("decisionKind", m3)
+
+        # Simulate pre-upgrade prepared launches persisted at dispatchRenderVersion=1 and dispatchRenderVersion=2,
+        # then verify `--retry ORIGINAL_REQUEST_ID` reproduces byte-identical payloads without "payload changed on retry".
+        for hist_ver in (1, 2):
+            task_id = f"task-hist-v{hist_ver}"
+            batch_id = f"b-hist-{hist_ver}"
+            cid, ldata, bf, mcfg = _make_launch(task_id, batch_id, "feat/rv")
+            p_first = self._flow(
+                self.repo, "prepare", "--coordinator", scope, "--task", task_id,
+                "--project", "p1", "--environment", "local", "--stage", "1", "--tier", "standard",
+                "--launch", str(bf), "--batch", batch_id, "--channel", "message",
+                "--group", gid, "--dispatcher-thread", "D1", "--epoch", "1", "--command-id", cid,
+            )
+            req_id = p_first["clientRequestId"]
+            # Rewrite stored record to exact pre-upgrade hist_ver + its pre-upgrade rendered payload digest.
+            with store.transaction(self.repo, scope, task_id, write=True) as rec:
+                rec["dispatchRenderVersion"] = hist_ver
+                cmd = rec["command"]
+                launch_with_cfg = dict(ldata, meta=dict(ldata["meta"], modelConfig=mcfg))
+                hist_msg = cards.message(cmd, launch_with_cfg, group_id=gid, pr_prefix=rec.get("prPrefix", ""),
+                                         render_version=hist_ver)
+                if hist_ver >= 2:
+                    from policy.stop_guard import format_worker_bind_header
+                    hist_msg = format_worker_bind_header(
+                        self.repo, group_id=gid, task_id=task_id, request_id=cmd["request"]
+                    ) + "\n" + hist_msg
+                hist_payload = {"clientRequestId": req_id, "message": hist_msg,
+                                "modelSelection": p_first["modelSelection"]}
+                rec["payload"] = digest(hist_payload)
+            # Retry MUST succeed and match hist_payload verbatim!
+            p_retry = self._flow(
+                self.repo, "prepare", "--coordinator", scope, "--task", task_id,
+                "--project", "p1", "--environment", "local", "--stage", "1", "--tier", "standard",
+                "--launch", str(bf), "--batch", batch_id, "--channel", "message",
+                "--retry", req_id, "--group", gid, "--dispatcher-thread", "D1", "--epoch", "1",
+            )
+            self.assertEqual(p_retry, hist_payload)
+            self.assertNotIn("Use English for all inter-agent messages", p_retry["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

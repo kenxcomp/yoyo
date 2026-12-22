@@ -238,7 +238,7 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
                    head=head, tier=record["tier"])
     validate("command", cmd)
     require((launch is not None) == (cmd["op"] == "task.start"), "wrong launch card")
-    render_ver = record.get("dispatchRenderVersion", 1) if retry else (2 if record.get("version") == 2 else 1)
+    render_ver = record.get("dispatchRenderVersion", 1) if retry else (3 if record.get("version") == 2 else 1)
     bind_header = ""
     if render_ver >= 2 and record.get("groupId"):
         from policy.stop_guard import format_worker_bind_header

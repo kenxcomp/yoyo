@@ -5,6 +5,7 @@ remains 1. Follow the supplied bootstrap checks, approved UI constraints, scope,
 checklist and authorization. Read the supplied short plan. If a decision would
 change the agreed scope or require full TDD or planning, pause via [incident](incident.md).
 Never activate a new execution tier, push or merge on the strength of a recommendation.
+Use English for all inter-agent briefs, review dispositions, incidents, and receipts; only the coordinator interacts with the user.
 
 1. Initialize the existing workflow state in stage2-implementing using the supplied
    single-track meta and actual taskThreadId. For non-Trellis set planDocRef to
