@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Check that shell, group and CR paths apply the same refusal rules"}
+{"file": "docs/agent-architecture.md", "reason": "Check authority, evidence and recovery boundaries"}
+{"file": "plugins/t3-workflow/references/autonomous-mode-protocol.md", "reason": "Check that active-session behavior and outputs are unchanged"}
+{"file": "plugins/t3-cr-loop/references/review-protocol.md", "reason": "Check CR gates, replay and ledger attribution"}
