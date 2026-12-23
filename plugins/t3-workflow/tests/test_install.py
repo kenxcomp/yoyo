@@ -72,7 +72,24 @@ class Installation(unittest.TestCase):
             self.install(self.new, name, "--project", project, "--uninstall")
 
     def test_missing_runtime_resource_fails_check(self):
+        # Whole packages, so a module added later cannot be left out of the installer list.
+        packages = [("t3-workflow", str(p.relative_to(PLUGINS / "t3-workflow")))
+                    for pattern in ("standing/*.py", "autonomous_audit/*.py", "autonomous_audit/web/*", "webpanel/*.py")
+                    for p in sorted((PLUGINS / "t3-workflow").glob(pattern))]
+        self.assertTrue(packages)
         for name, file in (
+            *packages,
+            ("t3-workflow", "scripts/t3-standing.py"),
+            ("t3-workflow", "scripts/t3-standing-lib.sh"),
+            ("t3-workflow", "scripts/t3-autonomous-panel.py"),
+            ("t3-workflow", "references/autonomous-mode-protocol.md"),
+            ("t3-workflow", "references/autonomous-state.schema.json"),
+            ("t3-workflow", "references/standing-rules.md"),
+            ("t3-workflow", "references/standing-dossier.schema.json"),
+            ("t3-workflow", "references/standing-rules.schema.json"),
+            ("t3-workflow", "references/standing-audit.schema.json"),
+            ("t3-workflow", "references/autonomous-confirmation.schema.json"),
+            ("t3-cr-loop", "scripts/cr-standing.sh"),
             ("t3-workflow", "policy/standard.py"),
             ("t3-workflow", "policy/test_gate.py"),
             ("t3-workflow", "scripts/t3-test-gate.py"),

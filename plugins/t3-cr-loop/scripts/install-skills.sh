@@ -65,7 +65,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$MODE" != uninstall ]; then
-  for f in scripts/{t3-cr-state.sh,t3-cr-observe.py,t3-cr-context.pl,t3-cr-report.pl,CRRound.pm,parse-review.pl,cr-tx.sh,review-rules.sh,t3-delegate-dispatch.sh} \
+  for f in scripts/{t3-cr-state.sh,t3-cr-observe.py,t3-cr-context.pl,t3-cr-report.pl,CRRound.pm,parse-review.pl,cr-tx.sh,cr-standing.sh,review-rules.sh,t3-delegate-dispatch.sh} \
            references/{review-protocol,edge-cases}.md; do
     [ -r "$PLUGIN_ROOT/$f" ] || die "missing CR resource: $f"
   done
