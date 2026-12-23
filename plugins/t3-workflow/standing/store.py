@@ -215,6 +215,15 @@ def load_receipt(directory, receipt_id):
     return data
 
 
+def check_audit_destination(ctx):
+    """Raise UnsafeLocation while nothing, not even the rules lock file, has been created (SR-I-17)."""
+    try:
+        with open_directory(ctx, ctx.project_key, AUDIT_DIR):
+            pass
+    except MissingLocation:
+        pass
+
+
 def publish_receipt(directory, receipt):
     """Create-only. The caller must still pass directory.sync_to_root() before it authorizes anything."""
     schema.validate(receipt, "standing-audit.schema.json", EXTERNAL)

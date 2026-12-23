@@ -119,7 +119,7 @@ def _flow_record_absent(repo, scope_id, task_id):
 def authoritative_task_binding(repo, group, task_id, *, strict=False):
     """Resolve authoritative bound (workerThreadId, worktreePath, environmentId) from group task or local-v2 flow (C4).
 
-    strict raises when an existing flow record cannot be read, and also reports a worktree reserved before binding.
+    strict raises when an existing flow record cannot be read.
     """
     task = (group.get("tasks") or {}).get(task_id) or {}
     bound_worker = task.get("workerThreadId") or task.get("remoteThreadId")
@@ -132,8 +132,6 @@ def authoritative_task_binding(repo, group, task_id, *, strict=False):
                 if rec:
                     bound_worker = bound_worker or rec.get("thread")
                     bound_wt = bound_wt or rec.get("worker")
-                    if strict:
-                        bound_wt = bound_wt or rec.get("expectedRoot")
                     if not bound_env and isinstance(rec.get("host"), list) and rec["host"]:
                         bound_env = rec["host"][0]
         except Exception as exc:

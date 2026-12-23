@@ -116,6 +116,7 @@ class ReleaseGuard:
         """
         action = select_action(dossier, kinds)
         _require_risk(dossier.category, risk_level)
+        store.check_audit_destination(self._ctx)
         if self._rules_dir is None:
             try:
                 self._rules_dir = self._held.enter_context(store.rules_lock(self._ctx))

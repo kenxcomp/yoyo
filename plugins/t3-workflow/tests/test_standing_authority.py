@@ -328,10 +328,10 @@ class OwnerTest(OwnerCase):
         flow = self.flow_task(group, "T1", thread="worker-1", worker=str(self.tmp / "else"))
         with self.subTest("bound thread"):
             self.refused(*approve, threadId="worker-1")
-        self.flow_task(group, "T2", expectedRoot=str(path))
-        with self.subTest("reserved worktree"):
+        self.flow_task(group, "T2", worker=str(path))
+        with self.subTest("bound worktree"):
             self.refused(*approve)
-        self.flow_task(group, "T2", expectedRoot=str(self.tmp / "else"))
+        self.flow_task(group, "T2", worker=str(self.tmp / "else"))
         good = flow.read_text()
         flow.write_text("{")
         with self.subTest("unreadable binding"):
