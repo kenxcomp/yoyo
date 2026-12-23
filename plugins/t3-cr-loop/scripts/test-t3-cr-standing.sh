@@ -416,6 +416,16 @@ class StandingCR(unittest.TestCase):
         self.revoke(command)
         self.replay(command, fp, audit, "must-fix")
 
+    def test_SR_I_16_manual_ruling_never_replays_as_standing(self):
+        for command in ("accept-risk", "downgrade-p1"):
+            with self.subTest(command=command):
+                self.setUp()
+                fp = self.pending(command, count=2)
+                self.check(self.legacy(command, fp), "manual ruling")
+                self.write_rules(command)
+                self.write_json(self.file, self.dossier(command, fp))
+                self.refuse(lambda: self.standing(command, fp))
+
     def ack_over_cap(self, manual):
         self.env["CR_LOOP_ROUND_CAP"] = "1"
         self.round()
@@ -578,7 +588,8 @@ class StandingCR(unittest.TestCase):
         self.authorize(command, fp, dossier)
         self.revoke(command)
         fp = self.fingerprint(command, self.round())
-        dossier = self.dossier(command, fp)
+        # The accepted C1 stays closed, so the next round opens its finding as C2.
+        dossier = self.dossier(command, fp, classes=("C2",))
         self.write_json(self.file, dossier)
         self.refuse(lambda: self.standing(command, fp))
         self.rules.write_bytes(raw)

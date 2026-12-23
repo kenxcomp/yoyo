@@ -61,7 +61,8 @@ class StandingConcurrency(GroupFixture):
         return subprocess.CompletedProcess(process.args, process.returncode, out, err)
 
     def wait_locked(self, path, process, description):
-        deadline = time.monotonic() + 4
+        # A CR command starts slowly on a loaded machine; only a failure waits this long.
+        deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
             if process.poll() is not None:
                 result = self.finish(process)
