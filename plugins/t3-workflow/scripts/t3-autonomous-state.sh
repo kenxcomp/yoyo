@@ -25,6 +25,7 @@
 #   disable [--session ID] [--schedule-cleanup-status deleted|not-found|failed|none]
 #          [--schedule-cleanup-note TEXT] [--active-threads-json STR | --active-threads-file FILE]
 #          [--scope KEY] [--coordinator ID]
+#          (also writes the offline page: HTML_REPORT_FILE, or HTML_REPORT_STATUS=failed without changing the exit code)
 #   report [--session ID] [--output FILE | --stdout] [--scope KEY] [--coordinator ID]
 #
 # Exit codes:
@@ -1801,6 +1802,21 @@ run_auto_perl() {
   ' -- "$@"
 }
 
+# The session is already disabled and saved, so nothing here may fail the command or delay another session:
+# the slot lock (fd 9) is released first, and the renderer limits its own running time.
+write_offline_page() {
+  _wop_sid=$(printf '%s\n' "$1" | sed -n 's/^SESSION_ID=//p; s/^LAST_SESSION_ID=//p' | head -n 1)
+  [ -n "$_wop_sid" ] || return 0
+  exec 9>&-
+  unset T3_AUTO_LOCK_HELD
+  _wop_line=$(python3 -I -B "$(dirname "$(self_path)")/t3-autonomous-panel.py" snapshot --repo="$(pwd -P)" \
+    --scope="$SCOPE_ARG" --session="$_wop_sid" 2>/dev/null </dev/null) || _wop_line=""
+  case "$_wop_line" in
+    HTML_REPORT_FILE=/*) printf '%s\n' "$_wop_line" ;;
+    *) printf 'HTML_REPORT_STATUS=failed\n' ;;
+  esac
+}
+
 # ---------------------------------------------------------------- CLI ----
 
 [ $# -ge 1 ] || die "usage: t3-autonomous-state.sh <path|status|show|enable|bind-schedule|evaluate-risk|record-decision|record-standing-decision|queue-pending|record-patrol|disable|report> [args...]"
@@ -1862,7 +1878,7 @@ while [ $# -gt 0 ]; do
     --active-threads-json)     [ $# -ge 2 ] || die "--active-threads-json requires a value"; THREADS_JSON_ARG="$2"; shift 2 ;;
     --output)                  [ $# -ge 2 ] || die "--output requires a value"; OUTPUT_FILE_ARG="$2"; shift 2 ;;
     --stdout)                  STDOUT_REPORT_ARG=1; shift ;;
-    -h|--help)                 sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)                 sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *)                         die "unknown argument: $1" ;;
   esac
 done
@@ -2075,8 +2091,12 @@ case "$CMD" in
       trap 'rm -f "$_ttmp"' EXIT
       read_json_input_to_file "$THREADS_FILE_ARG" "$THREADS_JSON_ARG" "$_ttmp"
     fi
-    run_auto_perl disable "$RESOLVED_STATE_FILE" "$ARCHIVE_DIR" "$REPORTS_DIR" "$SESS_ARG" \
-      "$CLEANUP_STATUS_ARG" "$CLEANUP_NOTE_ARG" "$_ttmp" "$(now_utc)"
+    _dis_out=$(run_auto_perl disable "$RESOLVED_STATE_FILE" "$ARCHIVE_DIR" "$REPORTS_DIR" "$SESS_ARG" \
+      "$CLEANUP_STATUS_ARG" "$CLEANUP_NOTE_ARG" "$_ttmp" "$(now_utc)")
+    _dis_rc=$?
+    [ -z "$_dis_out" ] || printf '%s\n' "$_dis_out"
+    [ "$_dis_rc" -ne 0 ] || write_offline_page "$_dis_out"
+    exit "$_dis_rc"
     ;;
 
   *)

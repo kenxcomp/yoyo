@@ -1,0 +1,45 @@
+/* Additions to retry/web/style.css, shared by the panel and the offline archive. */
+[hidden] { display: none !important; }
+:root { --warn: #8a4b00; --warn-soft: rgba(217, 119, 6, 0.12); }
+@media (prefers-color-scheme: dark) {
+  :root { --warn: #fbbf24; --warn-soft: rgba(251, 191, 36, 0.14); }
+}
+h3 { margin: 0; font-size: 14px; font-weight: 600; }
+p { margin: 0; }
+.grid { max-width: 960px; }
+.grid > *, .decision > * { min-width: 0; }
+
+/* Recorded text keeps its line breaks and cannot change the direction or width of anything around it. */
+.text { white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: isolate; }
+.quote {
+  margin-top: 8px; padding: 10px; border-radius: 8px; background: var(--code);
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.hint, .badge, .pill { overflow-wrap: anywhere; }
+
+.decision {
+  display: flex; flex-direction: column; gap: 8px; padding: 12px;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--bg);
+}
+.badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.badge { border: 1px solid var(--border); }
+.badge.risk-medium { color: var(--warn); }
+.badge.risk-high { color: var(--danger); font-weight: 600; }
+
+.facts { display: grid; gap: 6px; margin: 0; }
+.facts > div { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 10px; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; }
+.options { margin: 8px 0 0; padding-left: 20px; }
+details > summary { width: fit-content; cursor: pointer; color: var(--accent); }
+
+.empty { padding: 14px 0; color: var(--muted); }
+.notice { padding: 10px 12px; border-radius: 9px; background: var(--accent-soft); overflow-wrap: anywhere; }
+.notice.warn { color: var(--warn); background: var(--warn-soft); }
+
+@media (max-width: 560px) {
+  .bar { position: static; padding: 12px; }
+  .grid { padding: 12px 12px 40px; }
+  .card { padding: 12px; }
+  .facts > div { grid-template-columns: minmax(0, 1fr); gap: 0; }
+}
