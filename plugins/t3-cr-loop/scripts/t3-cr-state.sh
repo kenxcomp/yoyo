@@ -5724,7 +5724,7 @@ cmd_diagnose() {
         $reopens_cycle{$1}++ if $cur_purpose ne "post-rebase-confirmation" && !$round_seen{$1}++;
       } elsif ($in_round && $l =~ /^#### Rule-file edits awaiting a person \(fingerprint ([0-9a-f]+)\)/) {
         $cur_nh_fp = $1;
-      } elsif ($l =~ /^- note .*?: rule-file edits approved by a person \(fingerprint ([0-9a-f]+)\)/) {
+      } elsif ($l =~ /^- note .*?: rule-file edits approved by (?:a person|standing rule SR-[0-9a-f]+ audit SA-[0-9a-f]+) \(fingerprint ([0-9a-f]+)\)/) {
         my $ack_fp = $1;
         $flush_round->();
         for my $nr (@nh_rounds) {
