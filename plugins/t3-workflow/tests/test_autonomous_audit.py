@@ -15,12 +15,13 @@ import unicodedata
 import unittest
 from unittest import mock
 
-from fixtures.standing.support import HOSTILE, SCRIPTS, Sandbox, fields, tree
+from fixtures.standing.support import CATEGORY, HOSTILE, SCRIPTS, Sandbox, fields, rule, tree
 
 sys.path.insert(0, str(SCRIPTS.parent))
 
-from autonomous_audit import archive, sessions, view
+from autonomous_audit import archive, panel, sessions, view
 from standing import context
+from webpanel import loopback
 
 PANEL = SCRIPTS / "t3-autonomous-panel.py"
 MARKERS = ("<<<UNTRUSTED_DECISION_RECORD", "UNTRUSTED_DECISION_RECORD>>>")
@@ -133,7 +134,9 @@ class OfflinePage(unittest.TestCase):
         self.assertRegex(Page(archive.render(failed).decode()).text, "删除失败.*手动删除：job-7")
 
 
-class Sessions(Sandbox):
+class ProjectCase(Sandbox):
+    """A repository with session files written directly, in this process's environment."""
+
     def setUp(self):
         super().setUp()
         patcher = mock.patch.dict(os.environ, self.env, clear=True)
@@ -147,6 +150,8 @@ class Sessions(Sandbox):
         path.write_text(json.dumps(data))
         return path
 
+
+class Sessions(ProjectCase):
     def find(self, **selector):
         found = sessions.find(self.ctx, sessions.Selector(**selector))
         return found and found.session_id
@@ -201,6 +206,122 @@ class Sessions(Sandbox):
         self.assertEqual(archive.write(self.ctx, session()), reports / "auto-example-0001.html")
         self.assertEqual(reports.stat().st_mode & 0o777, 0o700)
         self.assertEqual((reports / "auto-example-0001.html").stat().st_mode & 0o777, 0o600)
+
+
+class PanelApp(ProjectCase):
+    """The app without its HTTP shell. tests/test_autonomous_panel.py covers the same actions through a real server."""
+
+    def app(self, *decisions, scope="", **changes):
+        folder = sessions.scope_context(self.ctx, scope)
+        path = folder.base / folder.project_key / "sessions/default.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(session(decisions=decisions, **changes)))
+        return panel.AuditPanelApp(self.ctx, sessions.find(folder, sessions.Selector()), scope)
+
+    def confirm(self, app, category=CATEGORY):
+        row = next(row for row in app.state()["categories"] if row["category"] == category)
+        return {"action": "confirm", "category": category,
+                "decisions": [{key: item[key] for key in ("id", "digest")} for item in row["decisions"]]}
+
+    def refused(self, app, body, error=ValueError):
+        before = tree(self.base)
+        with self.assertRaises(error) as caught:
+            app.handle_action(body)
+        self.assertEqual(tree(self.base), before)
+        return caught.exception
+
+    def test_A3_only_the_exact_current_decisions_can_be_confirmed(self):
+        app = self.app(decision(1), decision(2))
+        good = self.confirm(app)
+        one, two = good["decisions"]
+        for seen in ([one], [one, two, two], [one, {**two, "digest": "0" * 64}], [one, {**two, "id": "AD-009"}]):
+            conflict = self.refused(app, {**good, "decisions": seen}, loopback.Conflict)
+            self.assertEqual(conflict.state["progress"], {"confirmed": 0, "total": 1})
+        self.refused(app, {**good, "category": "ux-interaction-5a"}, loopback.Conflict)
+        for seen in ([], None, [{"id": "AD-001"}], [{**one, "extra": "x"}], [{"id": 1, "digest": "x"}]):
+            self.refused(app, {**good, "decisions": seen})
+        self.assertEqual(app.handle_action(good)["state"]["progress"], {"confirmed": 1, "total": 1})
+        # An edited decision needs a new review; the other session content does not matter.
+        self.assertEqual(self.app(decision(1), decision(2), enabled=False).state()["progress"]["confirmed"], 1)
+        self.assertEqual(self.app(decision(1), decision(2, stage="x")).state()["progress"]["confirmed"], 0)
+
+    def test_a_damaged_confirmation_file_is_never_replaced(self):
+        app = self.app(decision())
+        app.handle_action(self.confirm(app))
+        path = self.project / "confirmations/auto-example-0001.json"
+        path.write_text("{}")
+        self.assertEqual(app.state()["progress"]["confirmed"], 0)
+        self.assertRegex(str(self.refused(app, self.confirm(app))), "已损坏")
+
+    def test_requests_with_unknown_missing_or_mistyped_fields_are_refused(self):
+        app = self.app(decision())
+        create = {"action": "rule.create", "category": CATEGORY, "digest": "absent"}
+        for body in (None, [], {}, {"action": "enable"}, {"action": ["confirm"]}, {**create, "force": True},
+                     {"action": "rule.create", "category": CATEGORY}, {**create, "scope": "team"},
+                     {**create, "scope": None}, {**create, "category": [CATEGORY]},
+                     {"action": "rule.move", "category": CATEGORY, "from": "project", "digest": "absent"},
+                     {"action": "audits.page", "offset": -1, "limit": 1},
+                     {"action": "audits.page", "offset": 0, "limit": 101},
+                     {"action": "audits.page", "offset": False, "limit": 1}):
+            with self.subTest(body=body):
+                self.refused(app, body, (ValueError, TypeError))
+
+    def test_A5_a_rule_starts_only_from_a_displayed_eligible_category(self):
+        create = {"action": "rule.create", "category": CATEGORY, "digest": "absent"}
+        app = self.app(decision(1, "pr-auto-merge"), decision(2, "z-custom"))
+        rows = {row["category"]: row for row in app.state()["categories"]}
+        self.assertRegex(rows["pr-auto-merge"]["ineligibleReason"], "目标分支")
+        for category in (CATEGORY, "pr-auto-merge", "z-custom"):
+            self.refused(app, {**create, "category": category})
+        self.refused(panel.AuditPanelApp(self.ctx, None), create)
+        scoped = self.app(decision(), scope="fixture")
+        self.refused(scoped, create)
+        self.assertEqual(scoped.handle_action(self.confirm(scoped))["state"]["progress"]["confirmed"], 1)
+
+        state = self.app(decision()).handle_action(create)["state"]
+        self.assertEqual(state["categories"][0]["rule"]["scope"], "project")
+        self.assertEqual(state["rules"]["items"][0]["category"], CATEGORY)
+        # The rule belongs to the repository, so the scoped session lists it but does not show it as effective.
+        state = scoped.state()
+        self.assertEqual((state["categories"][0]["rule"], len(state["rules"]["items"])), (None, 1))
+
+    def test_SR_I_7_a_damaged_store_leaves_the_review_usable(self):
+        self.install_rules({CATEGORY: rule()}, version=2)
+        app = self.app(decision())
+        state = app.state()
+        self.assertEqual((state["rules"]["digest"], state["rules"]["items"]), (None, []))
+        self.assertRegex(state["rules"]["error"], "已损坏")
+        self.assertIsNone(state["categories"][0]["rule"])
+        self.refused(app, {"action": "rule.create", "category": CATEGORY, "digest": "absent"})
+        self.assertEqual(app.handle_action(self.confirm(app))["state"]["progress"]["confirmed"], 1)
+
+    def test_SR_I_17_a_checkout_added_later_is_still_protected(self):
+        app = self.app(decision())
+        body = self.confirm(app)
+        # The state root itself becomes a linked worktree while the panel is open.
+        aside = self.base.rename(self.tmp / "aside")
+        self.good(self.run_command("git", "worktree", "add", "-qb", "late", self.base))
+        (aside / self.project_key).rename(self.project)
+        before = tree(self.base)
+        for request in (body, {"action": "rule.create", "category": CATEGORY, "digest": "absent"}):
+            with self.assertRaisesRegex(ValueError, "不安全"):
+                app.handle_action(request)
+        self.assertEqual(tree(self.base), before)
+
+    def test_SR_I_4_audits_are_paged_and_damage_is_reported(self):
+        self.install_rules({CATEGORY: rule()})
+        for key in ("one", "two", "three"):
+            self.good(self.authorize(key=key))
+        app = panel.AuditPanelApp(self.ctx, None)
+        first = app.handle_action({"action": "audits.page", "offset": 0, "limit": 2})["audits"]
+        rest = app.handle_action({"action": "audits.page", "offset": 2, "limit": 2})["audits"]
+        self.assertEqual((first["total"], len(first["items"]), len(rest["items"])), (3, 2, 1))
+        self.assertEqual(len({item["auditId"] for item in first["items"] + rest["items"]}), 3)
+        self.assertEqual({item["statusLabel"] for item in first["items"]}, {"已授权"})
+        (self.project / "standing-audit" / f"{rest['items'][0]['auditId']}.json").write_text("{")
+        audits = app.state()["audits"]
+        self.assertEqual(audits["total"], 2)
+        self.assertRegex(audits["error"], "1 条")
 
 
 class AfterDisable(Sandbox):
@@ -273,6 +394,28 @@ class AfterDisable(Sandbox):
                 f"sys.exit(panel.main(['snapshot', '--session', {sid!r}]))")
         result = self.run_command(sys.executable, "-B", "-c", code, env=env)
         self.assertEqual(result.returncode, -signal.SIGALRM, result.stderr.decode())
+
+
+class PanelCommand(Sandbox):
+    def test_wrong_usage_and_refusals_start_no_panel(self):
+        for args in (("panel",), ("panel", "--rules-only", "--session", "auto-example-0001", "--t3-preview"),
+                     ("status", "--t3-preview"), ("enable", "--rules-only")):
+            with self.subTest(args=args):
+                result = self.auto(*args)
+                self.assertEqual((result.returncode, result.stdout), (2, b""))
+        self.assertFalse(self.base.exists())
+        found = {self.enable(), self.enable("--coordinator", "second")}
+        result = self.auto("panel", "--t3-preview")
+        self.assertEqual((result.returncode, result.stdout), (1, b""))
+        message = result.stderr.decode()
+        self.assertEqual(message.count("t3-autonomous-panel: "), 1)
+        self.assertTrue(all(sid in message for sid in found), message)
+
+    def test_open_external_accepts_only_a_panel_url(self):
+        result = self.run_command(sys.executable, "-B", str(PANEL), "open-external",
+                                  "--url", "https://example.invalid/")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("无效的本地自主决策审阅面板链接", result.stderr.decode())
 
 
 if __name__ == "__main__":

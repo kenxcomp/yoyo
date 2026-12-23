@@ -27,6 +27,8 @@
 #          [--scope KEY] [--coordinator ID]
 #          (also writes the offline page: HTML_REPORT_FILE, or HTML_REPORT_STATUS=failed without changing the exit code)
 #   report [--session ID] [--output FILE | --stdout] [--scope KEY] [--coordinator ID]
+#   panel [--session ID | --rules-only] [--group ID] [--target-ref REF] [--coordinator ID] [--scope KEY] --t3-preview
+#          (review the session and manage standing rules in a local page; prints its URL as JSON)
 #
 # Exit codes:
 #   0 = success (or ALLOWED=1)
@@ -1819,7 +1821,7 @@ write_offline_page() {
 
 # ---------------------------------------------------------------- CLI ----
 
-[ $# -ge 1 ] || die "usage: t3-autonomous-state.sh <path|status|show|enable|bind-schedule|evaluate-risk|record-decision|record-standing-decision|queue-pending|record-patrol|disable|report> [args...]"
+[ $# -ge 1 ] || die "usage: t3-autonomous-state.sh <path|status|show|enable|bind-schedule|evaluate-risk|record-decision|record-standing-decision|queue-pending|record-patrol|disable|report|panel> [args...]"
 CMD="$1"; shift
 
 # Parse common + command-specific flags cleanly
@@ -1846,6 +1848,8 @@ THREADS_FILE_ARG=""
 THREADS_JSON_ARG=""
 OUTPUT_FILE_ARG=""
 STDOUT_REPORT_ARG=0
+RULES_ONLY_ARG=0
+T3_PREVIEW_ARG=0
 
 # Save original args for lock re-exec
 ORIG_ARGS=("$CMD")
@@ -1878,7 +1882,11 @@ while [ $# -gt 0 ]; do
     --active-threads-json)     [ $# -ge 2 ] || die "--active-threads-json requires a value"; THREADS_JSON_ARG="$2"; shift 2 ;;
     --output)                  [ $# -ge 2 ] || die "--output requires a value"; OUTPUT_FILE_ARG="$2"; shift 2 ;;
     --stdout)                  STDOUT_REPORT_ARG=1; shift ;;
-    -h|--help)                 sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --rules-only|--t3-preview)
+      [ "$CMD" = panel ] || die "unknown argument: $1"
+      if [ "$1" = --rules-only ]; then RULES_ONLY_ARG=1; else T3_PREVIEW_ARG=1; fi
+      shift ;;
+    -h|--help)                 sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *)                         die "unknown argument: $1" ;;
   esac
 done
@@ -2097,6 +2105,17 @@ case "$CMD" in
     [ -z "$_dis_out" ] || printf '%s\n' "$_dis_out"
     [ "$_dis_rc" -ne 0 ] || write_offline_page "$_dis_out"
     exit "$_dis_rc"
+    ;;
+
+  panel)
+    [ "$T3_PREVIEW_ARG" -eq 1 ] || die "panel requires --t3-preview"
+    [ "$RULES_ONLY_ARG" -eq 0 ] || [ -z "$SESS_ARG" ] || die "pass either --session or --rules-only, not both"
+    # The panel finds its session itself: unlike status, it also looks at grouped sessions and lists several active ones.
+    set -- --repo="$(pwd -P)" --scope="$SCOPE_ARG" --group="$GROUP_ARG" --target-ref="$TARGET_REF_ARG" \
+      --coordinator="$COORD_ARG" --t3-preview
+    [ -z "$SESS_ARG" ] || set -- "$@" --session "$SESS_ARG"
+    [ "$RULES_ONLY_ARG" -eq 0 ] || set -- "$@" --rules-only
+    exec python3 -I -B "$(dirname "$(self_path)")/t3-autonomous-panel.py" open "$@"
     ;;
 
   *)

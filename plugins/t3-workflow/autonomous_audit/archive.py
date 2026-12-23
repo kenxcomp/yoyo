@@ -131,7 +131,9 @@ def render(data):
         body.append(_card("自主决策", _tag("p", "这次会话没有替你做任何决策。", cls="empty")))
     for category, items in groups.items():
         rows = view.decision_rows(data, category, items)
-        body.append(_card(registry.label(category), *map(_decision, rows), hint=f"{len(rows)} 项决策 · {category}"))
+        label = registry.label(category)
+        key = "" if label == category else f" · {category}"
+        body.append(_card(label, *map(_decision, rows), hint=f"{len(rows)} 项决策{key}"))
     empty = _tag("p", "没有记录。", cls="empty")
     pending, patrols = view.records(data, "pendingDecisions"), view.records(data, "patrols")
     body += [
