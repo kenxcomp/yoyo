@@ -100,6 +100,17 @@ def cmd_audit_show(args):
     return audit.show(context.resolve(args.repo), args.audit_id)
 
 
+def _shell_lines(args, result, code):
+    """KEY=VALUE form of match and ungrouped authorize for t3-standing-lib.sh."""
+    if args.name == "match":
+        return [] if code else ["STANDING_MATCH=1", f"STANDING_RULE_SCOPE={result['ruleScope']}"]
+    if code:
+        return ["ALLOWED=0", "DECISION=manual-required", "REASON=" + " ".join(result["reason"].split())]
+    return ["ACTIVE=0", "ALLOWED=1", "DECISION=standing-allow", f"RISK_LEVEL={result['riskLevel']}",
+            f"STANDING_AUDIT_ID={result['auditId']}", f"STANDING_RULE_SCOPE={result['ruleScope']}",
+            f"DEDUPLICATED={int(result['deduplicated'])}", f"STANDING_NOTE={result['note']}"]
+
+
 def _count(raw):
     value = int(raw)
     if value < 0:
@@ -120,6 +131,7 @@ def _parser():
     item = add(commands, "match", cmd_match, help="read-only rule lookup; a match is not permission")
     item.add_argument("--category", required=True)
     item.add_argument("--project-key", help=argparse.SUPPRESS)
+    item.add_argument("--shell", action="store_true", help=argparse.SUPPRESS)
 
     item = add(commands, "authorize", cmd_authorize, help="private to the engines")
     item.add_argument("--path", choices=("ungrouped", "cr"), required=True)
@@ -129,6 +141,7 @@ def _parser():
         item.add_argument(name)
     item.add_argument("--round", type=_count)
     item.add_argument("--inspect", action="store_true")
+    item.add_argument("--shell", action="store_true", help=argparse.SUPPRESS)
 
     item = add(commands, "advance-subject", cmd_advance_subject)
     item.add_argument("--transition", choices=tuple(TRANSITIONS), required=True)
@@ -160,6 +173,8 @@ _AUTHORIZE_ARGS = {
 
 def _check_authorize_args(parser, args):
     form = "inspect" if args.inspect else args.path
+    if args.shell and args.path != "ungrouped":
+        parser.error("--shell applies only to --path ungrouped")
     if args.inspect and args.path != "cr":
         parser.error("--inspect applies only to --path cr")
     required, optional = _AUTHORIZE_ARGS[form]
@@ -182,7 +197,10 @@ def main(argv=None):
         result, code = {**exc.fields, "reason": str(exc)}, 1
     except Exception as exc:  # Fail closed: whatever went wrong, the caller must fall back to asking the user.
         result, code = {"ok": False, "reason": str(exc) or type(exc).__name__}, 1
-    print(json.dumps(result, ensure_ascii=False))
+    if getattr(args, "shell", False):
+        print("\n".join(_shell_lines(args, result, code)))
+    else:
+        print(json.dumps(result, ensure_ascii=False))
     return code
 
 

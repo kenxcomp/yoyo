@@ -5,11 +5,12 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_standing_store import ROOT, SESSION, StandingCase
+from test_standing_store import AUTO_STATE, ROOT, StandingCase
 
 from communication import groups, state
 from communication import store as flow_store
@@ -549,6 +550,171 @@ class CommandLineTest(OwnerCase):
                          ("a b", dossier.action_digest(self.parsed("cr-4r-known-risk", cr_command(
                              "accept-risk", reason="a b")).action)))
         self.assertFalse(self.base.exists())
+
+
+class ShellTest(StandingCase):
+    """The real t3-autonomous-state.sh, including the evaluator."""
+
+    def record(self, *extra, key="key-1", code=0, value=None, cwd=None):
+        return self.auto("record-standing-decision", "--json", json.dumps(value or self.dossier()),
+                         "--dedupe-key", key, *extra, code=code, cwd=cwd)
+
+    def evaluate(self, category="product-fork", *extra, cwd=None):
+        return self.run_cmd("bash", AUTO_STATE, "evaluate-risk", "--json", json.dumps({"category": category}), *extra,
+                            cwd=cwd, code=1)
+
+    def shadow_python(self):
+        """Put a python3 first on PATH that only leaves a trace."""
+        folder, trace = self.tmp / "bin", self.tmp / "python-started"
+        folder.mkdir()
+        (folder / "python3").write_text(f"#!/bin/sh\ntouch '{trace}'\nexit 1\n")
+        (folder / "python3").chmod(0o755)
+        os.environ["PATH"] = f"{folder}{os.pathsep}{os.environ['PATH']}"
+        return trace
+
+    def test_sr_i_9_preview_never_allows(self):
+        plain = self.evaluate()
+        self.rule("ux-interaction-5a")
+        self.assertEqual(self.evaluate(), plain, "no matching rule")
+        self.rule(scope="global")
+        self.assertEqual(self.evaluate(), plain + "STANDING_MATCH=1\nSTANDING_RULE_SCOPE=global\nSTANDING_NEXT="
+                         "t3-autonomous-state.sh record-standing-decision --file DOSSIER --dedupe-key KEY\n")
+        self.assertIn("ALLOWED=0\n", plain)
+        for extra in (("--session", "auto-20261206T000000Z-12345678"), ("--scope", "s")):
+            self.assertNotIn("STANDING", self.evaluate("product-fork", *extra))
+        self.assertIn("group submit --decision", self.evaluate("product-fork", "--group", "g1", "--target-ref", "main"))
+        for body in ("{}", "[]", '{"category": ["product-fork"]}', '{"category": "product-fork\\n"}'):
+            out = self.run_cmd("bash", AUTO_STATE, "evaluate-risk", "--json", body, code=1)
+            self.assertEqual(out, plain, body)
+
+    def test_without_rules_nothing_starts_or_is_created(self):
+        trace = self.shadow_python()
+        self.evaluate()
+        self.assertEqual(self.record(code=1)["DECISION"], "manual-required")
+        self.assertFalse(trace.exists() or self.base.exists())
+
+    def test_missing_python_or_library_stays_manual(self):
+        plain = self.evaluate()
+        self.rule()
+        self.shadow_python()
+        self.assertEqual(self.evaluate(), plain)
+        self.assertEqual(self.record(code=1)["ALLOWED"], "0")
+        alone = self.tmp / "alone.sh"
+        alone.write_bytes(AUTO_STATE.read_bytes())
+        args = ("--json", json.dumps(self.dossier()))
+        self.assertEqual(self.run_cmd("bash", alone, "evaluate-risk", *args, code=1), plain)
+        self.assertIn("ALLOWED=0", self.run_cmd("bash", alone, "record-standing-decision", *args, "--dedupe-key", "k",
+                                                code=1))
+        self.assertEqual(self.receipts(), [])
+
+    def test_sr_i_4_record_prints_the_contract_lines_once(self):
+        self.rule()
+        out = self.record()
+        audit_id = self.receipts()[0][:-5]
+        self.assertEqual(list(out.items()), [
+            ("ACTIVE", "0"), ("ALLOWED", "1"), ("DECISION", "standing-allow"), ("RISK_LEVEL", "medium"),
+            ("STANDING_AUDIT_ID", audit_id), ("STANDING_RULE_SCOPE", "project"), ("DEDUPLICATED", "0"),
+            ("STANDING_NOTE", f"已按项目长期授权采用推荐方案（产品方案选择，记录 {audit_id}）")])
+        self.assertEqual(self.record(), {**out, "DEDUPLICATED": "1"})
+        for value in (self.dossier("ux-interaction-5a"), self.dossier(effects=["destructive"]), {"category": "x"}):
+            self.assertEqual(list(self.record(value=value, key="key-2", code=1)), ["ALLOWED", "DECISION", "REASON"])
+        self.assertEqual(len(self.receipts()), 1)
+
+    def test_wrong_usage_exits_2(self):
+        self.rule()
+        value = json.dumps(self.dossier())
+        for args in (("--json", value), ("--dedupe-key", "k"), ("--json", value, "--dedupe-key", "x" * 257),
+                     *(("--json", value, "--dedupe-key", "k", *extra) for extra in (
+                         ("--session", "auto-20261206T000000Z-12345678"), ("--scope", "s"), ("--coordinator", "c"),
+                         ("--target-ref", "main"), ("--audit-id", "SA-1")))):
+            with self.subTest(args[-2:]):
+                self.run_cmd("bash", AUTO_STATE, "record-standing-decision", *args, code=2)
+        self.assertEqual(self.receipts(), [])
+
+    def test_low_risk_needs_the_evaluator_to_agree(self):
+        self.rule("low-risk-tech-confirm")
+        facts = {"riskConfidence": "clear-low", "affectsBusinessFlow": False, "affectsUxInteraction": False,
+                 "touchesRulesOrAuth": False}
+        for change in ({"touchesRulesOrAuth": True}, {"riskConfidence": "unsure"}, {"riskLevel": "medium"}):
+            self.record(value=self.dossier("low-risk-tech-confirm", facts={**facts, **change}), code=1)
+        self.record(value=self.dossier("low-risk-tech-confirm"), code=1)
+        self.assertEqual(self.receipts(), [])
+        self.assertEqual(self.record(value=self.dossier("low-risk-tech-confirm", facts=facts))["RISK_LEVEL"], "low")
+        self.auto("evaluate-facts", "--json", '{"category": "pr-auto-merge"}', code=2)
+
+    def test_released_0755_project_directory_authorizes_and_enable_tightens(self):
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        project = self.base / self.ctx.project_key
+        self.auto("enable")
+        self.assertEqual(self.mode(project), 0o700)
+        self.auto("disable")
+        project.chmod(0o755)
+        self.rule()
+        self.record()
+        self.assertEqual((self.mode(project), len(self.receipts())), (0o700, 1))
+        target = self.tmp / "moved"
+        project.rename(target)
+        project.symlink_to(target)
+        self.record(key="key-2", code=1)
+        self.assertEqual(len(self.receipts()), 1)
+
+    def start(self, *args, cwd=None):
+        return subprocess.Popen(["bash", str(AUTO_STATE), *args], cwd=cwd or self.repo, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+
+    def wait_locked(self, path):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            finally:
+                os.close(fd)
+            time.sleep(0.01)
+        self.fail(f"{path} was never locked")
+
+    def test_sr_i_6_enable_and_authorization_are_serialized_both_ways(self):
+        plain = self.tmp / "plain"
+        plain.mkdir()
+        self.rule(scope="global")
+        for cwd in (self.repo, plain):
+            ctx = context.resolve(cwd)
+            decision = ("record-standing-decision", "--json", json.dumps(self.dossier()), "--dedupe-key")
+            slot = Path(self.auto("path", "--coordinator", "other", cwd=cwd)["LOCK_FILE"])
+            slot.parent.mkdir(mode=0o700, parents=True)
+            with self.subTest(cwd=cwd.name, first="enable"):
+                with file_lock(slot, "autonomous_session"):
+                    enable = self.start("enable", "--coordinator", "other", cwd=cwd)
+                    self.wait_locked(ctx.lock_dir)
+                    late = self.start(*decision, "late", cwd=cwd)
+                out, err = enable.communicate(timeout=30)
+                self.assertEqual(enable.returncode, 0, err)
+                self.assertIn("ALLOWED=0", late.communicate(timeout=30)[0])
+                self.assertEqual(store.list_receipts(ctx).total, 0)
+            self.auto("disable", "--coordinator", "other", cwd=cwd)
+            with self.subTest(cwd=cwd.name, first="authorization"):
+                with store.rules_lock(self.ctx):
+                    early = self.start(*decision, "early", cwd=cwd)
+                    self.wait_locked(ctx.lock_dir)
+                    enable = self.start("enable", "--coordinator", "third", cwd=cwd)
+                    self.assertFalse(Path(self.auto("path", "--coordinator", "third", cwd=cwd)["STATE_FILE"]).exists())
+                self.assertIn("ALLOWED=1", early.communicate(timeout=30)[0])
+                self.assertEqual(enable.communicate(timeout=30)[1], "")
+                self.assertEqual(store.list_receipts(ctx).total, 1)
+            self.record(key="after", code=1, cwd=cwd)
+
+    def test_sr_i_6_enable_without_the_project_lock_changes_nothing(self):
+        fd = os.open(self.ctx.lock_dir, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        lied = dict(os.environ, T3_PROJECT_ENABLE_HELD=str(self.ctx.lock_dir), T3_AUTO_LOCK_HELD="1")
+        self.run_cmd("bash", AUTO_STATE, "enable", code=2, env=lied)
+        self.run_cmd("bash", AUTO_STATE, "enable", code=2)
+        self.assertFalse(self.base.exists())
+        self.assertEqual(self.auto("enable", "--scope", "elsewhere")["ACTIVE"], "1")
 
 
 if __name__ == "__main__":
