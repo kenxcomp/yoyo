@@ -1,0 +1,56 @@
+{
+   "allowMergeTargets" : [
+      "main"
+   ],
+   "autoDecisions" : [
+      {
+         "availableOptions" : [
+            "CSV",
+            "JSON"
+         ],
+         "branch" : "",
+         "category" : "product-fork",
+         "decidedAt" : "2026-12-23T14:29:39Z",
+         "dedupeKey" : "",
+         "evidence" : {
+            "consumer" : "fixture"
+         },
+         "id" : "AD-001",
+         "rationale" : "Existing consumers use CSV.",
+         "recommendedChoice" : "CSV",
+         "riskLevel" : "medium",
+         "stage" : "",
+         "summary" : "Archive export decision",
+         "threadId" : "fixture-thread",
+         "threadLink" : "https://example.invalid/"
+      }
+   ],
+   "coordinatorKey" : "default",
+   "coordinatorLink" : "",
+   "coordinatorThreadId" : "",
+   "disabledAt" : "",
+   "enableNote" : "",
+   "enabled" : true,
+   "enabledAt" : "2026-12-23T14:29:38Z",
+   "finalActiveThreads" : [],
+   "gitCommonDir" : "",
+   "patrols" : [],
+   "pendingDecisions" : [],
+   "projectKey" : "scope-standing-archive-fixture-919a272ad300",
+   "schedule" : {
+      "boundAt" : "",
+      "cleanupAt" : "",
+      "cleanupNote" : "",
+      "cleanupStatus" : "unset",
+      "clientRequestId" : "autonomous-patrol-auto-20261223T142938Z-bc9e7dee",
+      "intervalMs" : 3600000,
+      "nextRunAt" : "",
+      "scheduledTaskId" : ""
+   },
+   "schemaVersion" : 1,
+   "scopeLabel" : "standing-archive-fixture",
+   "sessionId" : "auto-20261223T142938Z-bc9e7dee",
+   "status" : "active",
+   "targetBranch" : "main",
+   "updatedAt" : "2026-12-23T14:29:39Z"
+}
