@@ -192,7 +192,12 @@ function strategy(policy, scope, text, request, render) {
   }));
   save.disabled = !view.policy;
   box.append(hint(text.policyTip),
-    hint([text.effective, text.tiers[effective.tier] || text.existing, text.shadow + ' · ' + yesNo[effective.shadow]].join(' · ')),
+    hint([
+      text.effective,
+      text.tiers[effective.tier] || text.existing,
+      text.shadow + ' · ' + yesNo[effective.shadow],
+      text.uiMode + ' · ' + (text.uiModes[effective.uiDesign] || effective.uiDesign)
+    ].join(' · ')),
     row(dropdown(text.tier, {'':text.inherit, ...text.tiers}, draft.tier || '', change('tier')),
       dropdown(text.shadow, yesNo, String(draft.shadow ?? ''), next => change('shadow')(next ? next === 'true' : null))),
     row(scope === 'global' ? check(text.metrics, draft.metrics, change('metrics')) :
@@ -415,11 +420,11 @@ export function resetProfile(keepPolicy = false) {
 export function pendingPolicy() {
   return !!view.policy;
 }
-export function consume(data, action, state, notify) {
+export function consume(data, action, state, notify, customNotice) {
   if (action === 'policy') {
     state.policy = data;
     view.policy = null;
-    notify(profileCopy(document.documentElement.lang).policySaved);
+    notify(customNotice || profileCopy(document.documentElement.lang).policySaved);
     return true;
   }
   if (action === 'preview') {

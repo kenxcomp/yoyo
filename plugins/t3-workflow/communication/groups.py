@@ -67,10 +67,15 @@ def _inherit_unbound_thread_prefs(repo, lead_thread, group_scope_id):
         if ms_dir not in sys.path:
             sys.path.insert(0, ms_dir)
         from settings import Settings
+    from policy.preferences import copy_scope_layer_if_absent as copy_policy_layer
     src = Settings(repo, lead_thread)
     dst = Settings(repo, group_scope_id)
     src_key, dst_key = src.keys["thread"], dst.keys["thread"]
-    return False if src_key == dst_key else dst.copy_scope_layer_if_absent("thread", src_key, dst_key)
+    if src_key == dst_key:
+        return False
+    copied_models = dst.copy_scope_layer_if_absent("thread", src_key, dst_key)
+    copied_policy = copy_policy_layer("thread", src_key, dst_key)
+    return copied_models or copied_policy
 
 
 def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",

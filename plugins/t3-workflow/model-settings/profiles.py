@@ -83,15 +83,35 @@ def preferences(keys):
 
 
 def set_preferences(keys, request):
-    from policy.preferences import save_preferences
-    if request["metrics"] is not None and request["scope"] != "global":
+    from policy.preferences import _UNSET, save_preferences
+    metrics = request["metrics"] if "metrics" in request else _UNSET
+    if metrics is not _UNSET and metrics is not None and request["scope"] != "global":
         raise SettingsError("请在全局范围修改统计。", "Change metrics under Global.")
+    kwargs = {}
+    if "tier" in request:
+        kwargs["tier"] = request["tier"]
+    if "shadow" in request:
+        kwargs["shadow"] = request["shadow"]
+    if "metrics" in request:
+        kwargs["metrics"] = request["metrics"]
+    if "uiDesign" in request:
+        kwargs["ui_design"] = request["uiDesign"]
+    if "uiDesignPrompt" in request:
+        kwargs["ui_design_prompt"] = request["uiDesignPrompt"]
     try:
-        return save_preferences(keys, revision=request["policyRevision"], scope=request["scope"],
-                                tier=request["tier"], shadow=request["shadow"], metrics=request["metrics"])
+        return save_preferences(keys, revision=request["policyRevision"], scope=request["scope"], **kwargs)
     except ValueError as exc:
         if preferences(keys)["revision"] != request["policyRevision"]:
             raise Conflict("策略已更改，请刷新。", "Strategy changed. Reload and retry.") from exc
+        msg = str(exc)
+        if "ui design prompt exceeds" in msg:
+            raise SettingsError("UI 提示词补充过长（最多 1000 个字符）。",
+                                "UI prompt note is too long (at most 1000 characters).") from exc
+        if "ui design prompt" in msg:
+            raise SettingsError("UI 提示词补充包含无效字符。",
+                                "UI prompt note contains invalid characters.") from exc
+        if "ui design mode" in msg:
+            raise SettingsError("UI 设计方式无效。", "Invalid UI design mode.") from exc
         raise
 
 

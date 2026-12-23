@@ -203,6 +203,23 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(sorted(status for status, _ in results), [200, 409])
         self.assertIn("HOST", self.settings.overrides())
 
+    def test_static_ui_mode_script_served(self):
+        server = server_for(self.settings)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        client = HTTPConnection(server.host, timeout=4)
+        try:
+            client.request("GET", "/ui-mode.js", headers={"Host": server.host})
+            resp = client.getresponse()
+            body = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 200)
+            self.assertIn("resolveUiDesign", body)
+        finally:
+            client.close()
+
 
 if __name__ == "__main__":
     unittest.main()

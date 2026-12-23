@@ -1985,6 +1985,23 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
             self.assertEqual(p_retry, hist_payload)
             self.assertNotIn("Use English for all inter-agent messages", p_retry["message"])
 
+    def test_bootstrap_inherits_unbound_thread_ui_design_policy(self):
+        from policy.preferences import read_preferences, save_preferences
+        unbound = Settings(self.repo, "W_UI_LEAD")
+        rev = read_preferences(unbound.keys)["revision"]
+        save_preferences(
+            unbound.keys, revision=rev, scope="thread",
+            ui_design="external-handoff", ui_design_prompt="Use Claude Desktop for visual polish",
+        )
+        boot = groups.bootstrap(
+            self.repo, target_ref="release/b", lead_thread="W_UI_LEAD", project="p1",
+        )
+        self.assertTrue(boot["inheritedThreadPrefs"])
+        group_keys = Settings(self.repo, boot["groupScopeId"], "T_UI_1").keys
+        eff = read_preferences(group_keys)["effective"]
+        self.assertEqual(eff["uiDesign"], "external-handoff")
+        self.assertEqual(eff["uiDesignPrompt"], "Use Claude Desktop for visual polish")
+
 
 if __name__ == "__main__":
     unittest.main()

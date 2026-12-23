@@ -2,13 +2,19 @@ import {activeRecommendation, consume, pendingPolicy, renderProfiles, resetProfi
 import {profileCopy} from './profile-copy.js';
 import {element, field, hue, icon} from './elements.js';
 import {localizeDocument, preferredLanguage} from './i18n.js';
+import {renderUiDesignCard, resolveUiDesign} from './ui-mode.js';
 
 const $ = selector => document.querySelector(selector);
 let text, stages, scopes, keys, roles;
 let retryAvailable = false;
 
 const pad = n => String(n).padStart(2, '0');
-let state, scope, draft, busy = false, preview = '', timer;
+let state, scope, draft, busy = false, preview = '', timer, uiPromptDraft = null;
+function uiPromptDirty() {
+  if (!state?.policy || uiPromptDraft === null) return false;
+  const saved = resolveUiDesign(state.policy, scope, scopes, text).prompt;
+  return uiPromptDraft.trim() !== saved.trim();
+}
 function equal(a,b) {
   if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((v,i) => equal(v,b[i]));
   return a === b || (match(a,b) && a.effort === b.effort);
@@ -46,7 +52,7 @@ function lock(on) {
   document.body.classList.toggle('busy', on);
 }
 
-async function request(body) {
+async function request(body, notice) {
   if (busy) return;
   lock(true);
   $('#status').hidden = true;
@@ -70,8 +76,9 @@ async function request(body) {
       const detail = language === document.documentElement.lang && data.error;
       throw new Error(detail || (conflict ? text.conflict : text.tryAgain));
     }
-    if (body && consume(data, body.action, state, notify)) {
-      if (body.action === 'preview') renderGroups();
+    if (body && consume(data, body.action, state, notify, notice)) {
+      if (body.action === 'policy' && Object.hasOwn(body, 'uiDesignPrompt')) uiPromptDraft = null;
+      if (body.action === 'preview' || body.action === 'policy') renderGroups();
       return profilePanel();
     }
     state = data;
@@ -154,6 +161,7 @@ function selectScope(key) {
   scope = key;
   draft = {...state.layers[key]};
   preview = '';
+  uiPromptDraft = null;
   renderEditor();
 }
 
@@ -336,6 +344,9 @@ function renderRole(meta) {
   title.id = id + '-name';
   info.append(title, element('p', '', detail));
   const meta2 = element('div', 'role-meta');
+  if ((id === 'UI_A' || id === 'UI_B') && state.policy && resolveUiDesign(state.policy, scope, scopes, text).mode === 'external-handoff') {
+    meta2.append(element('span', 'src src-base', text.uiFallbackTag));
+  }
   const badge = element('span', 'src src-' + kind, source || text.unset);
   meta2.append(badge);
   if (changed(id)) meta2.append(element('span', 'src src-dirty', text.unsaved));
@@ -390,6 +401,18 @@ function renderRole(meta) {
   return card;
 }
 
+function saveUiPolicy(patch, notice) {
+  const losesPrompt = !Object.hasOwn(patch, 'uiDesignPrompt') && uiPromptDirty();
+  if ((pendingPolicy() || losesPrompt) && !confirm(text.discardPrompt)) return;
+  if (losesPrompt) uiPromptDraft = null;
+  request({
+    action: 'policy',
+    scope,
+    policyRevision: state.policy.revision,
+    ...patch
+  }, notice);
+}
+
 function renderGroups() {
   const groups = $('#groups');
   groups.replaceChildren();
@@ -404,9 +427,23 @@ function renderGroups() {
     h2.id = id + '-title';
     h2.prepend(icon(id));
     heading.append(index, h2, element('span', 'group-count'));
+    block.append(heading);
+    if (id === 'visual' && state.policy) {
+      const {card, resolved} = renderUiDesignCard({
+        state, scope, scopes, text,
+        draftPrompt: uiPromptDraft,
+        onPromptInput: val => { uiPromptDraft = val; },
+        onSaveMode: (mode, label) => saveUiPolicy({uiDesign: mode}, text.uiModeSaved(scopes[scope], label)),
+        onResetMode: () => saveUiPolicy({uiDesign: null}, text.uiModeReset(scopes[scope])),
+        onSavePrompt: val => saveUiPolicy({uiDesignPrompt: val}, text.uiPromptSaved(scopes[scope])),
+        onResetPrompt: () => saveUiPolicy({uiDesignPrompt: null}, text.uiPromptResetDone(scopes[scope]))
+      });
+      block.classList.toggle('ui-mode-external', resolved.mode === 'external-handoff');
+      block.append(card);
+    }
     const list = element('div', 'roles');
     list.append(...members.map(renderRole));
-    block.append(heading, list);
+    block.append(list);
     groups.append(block);
   });
   updateSummary();
@@ -428,7 +465,7 @@ function markStage() {
 }
 
 function discard() {
-  return !(dirty() || pendingPolicy()) || confirm(text.discardPrompt);
+  return !(dirty() || pendingPolicy() || uiPromptDirty()) || confirm(text.discardPrompt);
 }
 
 function renderNavigation() {
@@ -465,8 +502,8 @@ $('.skip').onclick = () => {
 $('#delete').replaceChildren(icon('trash'));
 $('#reload').replaceChildren(icon('reload'));
 $('#reload').onclick = () => { if (discard()) request(); };
-$('#reset').onclick = () => { if (!pendingPolicy() || discard()) selectScope(scope); };
-$('#save').onclick = () => { if (!pendingPolicy() || discard()) request({action:'save', scope, roles:draft}); };
+$('#reset').onclick = () => { if (!(pendingPolicy() || uiPromptDirty()) || discard()) selectScope(scope); };
+$('#save').onclick = () => { if (!(pendingPolicy() || uiPromptDirty()) || discard()) request({action:'save', scope, roles:draft}); };
 $('#presets').onchange = event => {
   if (!discard()) return renderPresets();
   resetProfile();
@@ -496,7 +533,7 @@ $('dialog').onclose = () => {
 window.addEventListener('scroll', markStage, {passive:true});
 window.addEventListener('resize', markStage, {passive:true});
 window.addEventListener('beforeunload', event => {
-  if (dirty() || pendingPolicy()) { event.preventDefault(); event.returnValue = true; }
+  if (dirty() || pendingPolicy() || uiPromptDirty()) { event.preventDefault(); event.returnValue = true; }
 });
 
 const LANG_KEY = 't3-model-settings-lang';
