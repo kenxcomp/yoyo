@@ -9,6 +9,8 @@ from communication.contracts import decode, digest, encode, require
 
 SCOPES = ("global", "project", "thread", "task")
 TIERS = ("direct", "standard", "deep", "critical")
+KNOWN_LAYER_KEYS = frozenset({"tier", "shadow"})
+REQUIRED_TOP_KEYS = frozenset({"v", "metrics", "global_layer", "project", "thread", "task"})
 KEY = re.compile("[0-9a-f]{64}")
 
 
@@ -17,11 +19,17 @@ def _path():
 
 
 def _validate(layer):
-    require(isinstance(layer, dict) and layer.keys() <= {"tier", "shadow"}, "invalid strategy layer")
+    # Tolerate unknown keys (e.g. written by newer versions or feature branches) while
+    # keeping strict validation on all known policy controls.
+    require(isinstance(layer, dict) and all(isinstance(k, str) for k in layer), "invalid strategy layer")
     if "tier" in layer:
         require(layer["tier"] in ("auto", *TIERS), "invalid workflow strategy")
     if "shadow" in layer:
         require(type(layer["shadow"]) is bool, "invalid shadow toggle")
+
+
+def _known_layer(layer):
+    return {k: v for k, v in layer.items() if k in KNOWN_LAYER_KEYS}
 
 
 def _read():
@@ -31,7 +39,7 @@ def _read():
         data = decode(path.read_bytes())
     except FileNotFoundError:
         return dict(v=1, metrics=False, global_layer={}, project={}, thread={}, task={})
-    require(isinstance(data, dict) and set(data) == {"v","metrics","global_layer","project","thread","task"}
+    require(isinstance(data, dict) and REQUIRED_TOP_KEYS <= set(data)
             and type(data["v"]) is int and data["v"] == 1 and type(data["metrics"]) is bool,
             "invalid strategy preferences")
     _validate(data["global_layer"])
@@ -53,10 +61,10 @@ def metrics_enabled():
 
 
 def _view(data, keys):
-    layers = {"global": data["global_layer"]}
+    layers = {"global": _known_layer(data["global_layer"])}
     effective = dict(tier=None, shadow=False)
     for scope in SCOPES[1:]:
-        layers[scope] = data[scope].get(keys.get(scope, ""), {})
+        layers[scope] = _known_layer(data[scope].get(keys.get(scope, ""), {}))
     for layer in layers.values():
         effective.update(layer)
     if effective["tier"] == "auto":
@@ -72,8 +80,8 @@ def save_preferences(keys, *, revision, scope, tier, shadow, metrics):
     require(scope in SCOPES and (scope == "global" or KEY.fullmatch(keys.get(scope, ""))),
             "missing scope identity")
     require(metrics is None or type(metrics) is bool, "invalid collection toggle")
-    layer = {k: v for k, v in dict(tier=tier, shadow=shadow).items() if v is not None}
-    _validate(layer)
+    updates = {k: v for k, v in dict(tier=tier, shadow=shadow).items() if v is not None}
+    _validate(updates)
     path = _path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(not path.parent.is_symlink(), "unsafe strategy directory")
@@ -84,10 +92,13 @@ def save_preferences(keys, *, revision, scope, tier, shadow, metrics):
         require(_view(data, keys)["revision"] == revision, "strategy changed, reload before saving")
         if metrics is not None:
             data["metrics"] = metrics
+        existing = data["global_layer"] if scope == "global" else data[scope].get(keys[scope], {})
+        preserved = {k: v for k, v in existing.items() if k not in KNOWN_LAYER_KEYS}
+        merged = {**preserved, **updates}
         if scope == "global":
-            data["global_layer"] = layer
-        elif layer:
-            data[scope][keys[scope]] = layer
+            data["global_layer"] = merged
+        elif merged:
+            data[scope][keys[scope]] = merged
         else:
             data[scope].pop(keys[scope], None)
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
