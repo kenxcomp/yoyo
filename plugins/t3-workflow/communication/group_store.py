@@ -492,6 +492,26 @@ def load_verified_frozen_command(repo, group_id, command_id, expected_digest):
     return frozen
 
 
+STANDING_BASIS = "standing-rule"
+
+
+def permit_is_current(cmd, epoch):
+    """Read a committed permit in either form. A standing one has its own field, which released code ignores (SR-I-13)."""
+    if cmd.get("authBasis") == STANDING_BASIS:
+        permit = cmd.get("standingPermit") or {}
+        return bool(permit.get("committedAt")) and permit.get("epoch") == epoch
+    return bool(cmd.get("permitCommittedAt")) and cmd.get("permitEpoch") == epoch
+
+
+def transfer_permit(cmd, epoch):
+    """Carry an already committed permit over to a later epoch. Never mints one."""
+    standing = cmd.get("authBasis") == STANDING_BASIS
+    form, key = (cmd.get("standingPermit") or {}, "epoch") if standing else (cmd, "permitEpoch")
+    old = form.get(key)
+    if (old or 0) <= epoch and permit_is_current(cmd, old):
+        form[key] = epoch
+
+
 def authorize_command(repo, group, group_id, command_id, *, allowed_ops,
                       dispatcher_thread, epoch, expected_task=None):
     """Single execution-gate authority shared across flow fence, cleanup freeze, and merge (C3/C4/C19)."""
@@ -502,8 +522,7 @@ def authorize_command(repo, group, group_id, command_id, *, allowed_ops,
     require(cmd.get("status") in RECOVERABLE_COMMAND_STATUSES and cmd.get("claimedEpoch") == epoch,
             "command must be claimed in current epoch before execution")
     if cmd.get("authSource") == "autonomous-policy":
-        require(bool(cmd.get("permitCommittedAt")) and cmd.get("permitEpoch") == epoch,
-                "autonomous command requires committed permit in current epoch")
+        require(permit_is_current(cmd, epoch), "autonomous command requires committed permit in current epoch")
     if expected_task is not None and cmd.get("taskId") is not None:
         require(cmd["taskId"] == expected_task, "command taskId mismatch")
     frozen = load_verified_frozen_command(repo, group_id, command_id, cmd["digest"]) if repo is not None else None

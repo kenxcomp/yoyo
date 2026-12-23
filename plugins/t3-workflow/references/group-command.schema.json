@@ -21,7 +21,7 @@
         "reconcile.confirm"
       ]
     },
-    "authSource": {"type": "string", "enum": ["user-confirmed", "autonomous-policy", "system-refresh"]},
+    "authSource": {"type": "string", "enum": ["user-confirmed", "autonomous-policy", "system-refresh", "standing-rule"]},
     "evidenceRef": {"type": "string", "minLength": 1, "maxLength": 512},
     "taskId": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_./:+-]{0,127}$"},
     "stage": {"type": "integer", "enum": [1, 2, 3]},

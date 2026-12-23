@@ -1,4 +1,5 @@
 """Project-group command gate, outbox reconciliation, Autonomous permit/merge gates, and dual-track write fence."""
+from contextlib import nullcontext
 from uuid import uuid4
 
 from .contracts import digest, encode, require, validate
@@ -17,7 +18,7 @@ from .group_receipts import (
     write_result_sidecar,
 )
 from .group_store import (
-    OPEN_COMMAND_STATUSES, RECOVERABLE_COMMAND_STATUSES, TERMINAL_COMMAND_STATUSES,
+    OPEN_COMMAND_STATUSES, RECOVERABLE_COMMAND_STATUSES, STANDING_BASIS, TERMINAL_COMMAND_STATUSES,
     VALID_TRANSPORT_MODES, authorize_command, autonomous_group_paths,
     autonomous_project_key, command_file_path, command_matches_convergence_targets,
     enqueue_refresh_outbox, ensure_queued_command_wakes, extract_convergence_targets,
@@ -26,7 +27,7 @@ from .group_store import (
     make_command_wake_outbox, normalize_target_ref, normalize_worktree_path,
     now_iso, publish_immutable_json, read_private_json, rebind_lead_outbox,
     refresh_threshold, require_active_dispatcher, require_active_group,
-    upsert_or_transition_decision,
+    transfer_permit, upsert_or_transition_decision,
 )
 
 __all__ = [
@@ -34,7 +35,7 @@ __all__ = [
     "check_flow_write_fence", "claim", "complete", "freeze_cleanup_intent",
     "load_standard_evidence", "notify", "pending_deliveries", "permit",
     "read_result_sidecar", "set_remote_task_state", "settle_cleanup",
-    "standard_evidence_path", "standard_evidence_transaction", "submit",
+    "standard_evidence_path", "standard_evidence_transaction", "submit", "submit_decision",
     "verify_merge_gate", "write_cleanup_receipt", "write_result_sidecar",
 ]
 
@@ -50,19 +51,34 @@ def _mark_rejected_launch_task(group, cmd):
         task["rejectedAt"] = now_iso()
 
 
-def submit(repo, command, *, payload=None, lead_thread=None):
+def submit_decision(repo, dossier, *, lead_thread=None):
+    """Submit the recommended action of a parsed standing dossier, the only standing form (SR-I-2)."""
+    from standing.dossier import select_action
+    action = select_action(dossier, ("group.command",))
+    return submit(repo, action["command"], payload=action["payload"], lead_thread=lead_thread, dossier=dossier)
+
+
+def submit(repo, command, *, payload=None, lead_thread=None, dossier=None):
     """Validate and submit a closed group command; publish immutable file only after admission (I-4, I-5, I-29)."""
     validate("group-command", command)
+    require((command["authSource"] == STANDING_BASIS) == (dossier is not None),
+            "a standing-rule command is submitted only with --decision")
     group_id = command["groupId"]
     target_ref = normalize_target_ref(command["targetRef"])
     require(target_ref == command["targetRef"], "unnormalized targetRef")
     cmd_id = command["commandId"]
     envelope = {"command": command, "payload": payload}
+    standing = nullcontext()
+    if dossier is not None:
+        from standing import group_engine
+        envelope["decision"] = dossier.data
+        standing = group_engine.submission(repo, envelope)
     body_digest = digest(envelope)
     existing_group = find_group(repo, group_id=group_id, strict=True)
     require(existing_group is not None, "unknown project group")
     require(existing_group["targetRef"] == target_ref, "command targetRef does not match project group")
-    with group_transaction(repo, target_ref, stream=existing_group.get("stream"), write=True) as group:
+    with standing as check_standing, \
+            group_transaction(repo, target_ref, stream=existing_group.get("stream"), write=True) as group:
         require_active_group(group, group_id)
         if lead_thread is not None:
             require(group.get("leadThreadId") == lead_thread, "submit --lead does not match active leadThreadId")
@@ -173,6 +189,8 @@ def submit(repo, command, *, payload=None, lead_thread=None):
             if bound_wt and pay_wt:
                 require(normalize_worktree_path(bound_wt) == normalize_worktree_path(pay_wt),
                         "task.settle worktreePath conflicts with bound task")
+        if check_standing:
+            check_standing(group)
         # All admission checks passed — publish immutable command file create-only before mutating group state (C13).
         published_digest = publish_immutable_json(command_file_path(repo, group_id, cmd_id), envelope)
         require(published_digest == body_digest, "command digest mismatch")
@@ -193,7 +211,7 @@ def submit(repo, command, *, payload=None, lead_thread=None):
             "stage": command.get("stage"), "decisionId": command.get("decisionId"),
             "expectedHeadSha": command.get("expectedHeadSha"),
             "transportMode": command.get("transportMode"),
-            "authSource": command["authSource"],
+            "authSource": "autonomous-policy" if dossier is not None else command["authSource"],
             "autonomousSessionId": command.get("autonomousSessionId"),
             "decisionAuditId": command.get("decisionAuditId"),
             "evidenceRef": command["evidenceRef"], "digest": body_digest,
@@ -204,6 +222,8 @@ def submit(repo, command, *, payload=None, lead_thread=None):
                       "payloadDigest", "observedRunId", "decision", "originReceiptId", "expectedPlanGuard"):
             if opt_k in command:
                 entry[opt_k] = command[opt_k]
+        if dossier is not None:
+            entry["authBasis"] = STANDING_BASIS
         commands[cmd_id] = entry
         dispatcher = group.get("activeDispatcherThreadId")
         if not dispatcher:
@@ -258,8 +278,7 @@ def _transfer_claim_and_permit(cmd, dispatcher_thread, epoch):
         cmd["claimedEpoch"] = epoch
         cmd["claimedBy"] = dispatcher_thread
         # Only transfer permitEpoch when an irreversible permit was ALREADY committed (never mint new permit!).
-        if cmd.get("permitCommittedAt") and (cmd.get("permitEpoch") or 0) <= epoch:
-            cmd["permitEpoch"] = epoch
+        transfer_permit(cmd, epoch)
         return
     raise ValueError(f"command {cmd.get('commandId')} cannot be claimed in status {cmd['status']}")
 
@@ -345,6 +364,10 @@ def permit(repo, *, group_id, command_id, dispatcher_thread, epoch, session_id=N
     """Serialize Autonomous execution permit with disable under autonomous_session -> group (I-6, I-8, C3/C19)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
+    if ((existing.get("commands") or {}).get(command_id) or {}).get("authBasis") == STANDING_BASIS:
+        from standing import group_engine
+        return group_engine.permit(repo, existing, command_id=command_id, dispatcher_thread=dispatcher_thread,
+                                   epoch=epoch, session_id=session_id)
     target_ref = existing["targetRef"]
     sess_file, sess_lock = autonomous_group_paths(repo, group_id, target_ref)
     if not sess_lock.parent.exists():

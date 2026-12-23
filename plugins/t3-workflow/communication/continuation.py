@@ -118,6 +118,18 @@ def resolve_normal_result_receipt_id(repo, group_id, task_id, request_id, payloa
     return f"{base_rid}-{payload_digest[:8]}"
 
 
+def event_receipt_prefixes(group_id, task_id):
+    """File name prefixes of every normal, revised and human-direct event receipt of a task, with their kind."""
+    return {f"result-{group_id}-{digest([task_id])[:12]}-": "result",
+            f"cont-{group_id}-{_task_dig(task_id)}-": "continuation"}
+
+
+def _require_same_facts(existing, standing_facts):
+    """The event digest does not cover the worker's decision facts, so a replay must repeat them too (SR-I-2)."""
+    require(existing.get("standingFacts") == standing_facts,
+            "conflicting payload: the event was already published with different decision facts")
+
+
 def cont_receipt_path(repo, group_id, task_id, request_id, op_key):
     return receipts_dir(repo) / f"cont-{group_id}-{_task_dig(task_id)}-{op_key_hash(request_id, op_key)}.json"
 
@@ -536,7 +548,7 @@ def record_conflict_marker(repo, *, group_id, task_id, logical_key, existing_rec
 
 
 def publish_normal_result(repo, *, group_id, group_scope_id, task_id, request_id, worker_thread,
-                          event, record, receipt_id=None, pr_url=None):
+                          event, record, receipt_id=None, pr_url=None, standing_facts=None):
     """Normal bound-run result sidecar writer with I-19/I-28/I-33 post-consume & archived history replay."""
     with slot_lock(repo, group_id, task_id, request_id):
         if receipt_id:
@@ -596,6 +608,7 @@ def publish_normal_result(repo, *, group_id, group_scope_id, task_id, request_id
                     not is_receipt_rejected(record, receipt_id=existing_rid),
                     f"receipt {existing_rid} was rejected; publish a corrected payload",
                 )
+                _require_same_facts(existing, standing_facts)
                 return {
                     "path": str(ep), "receiptId": existing_rid,
                     "payloadDigest": existing_dig, "replayed": True,
@@ -653,6 +666,8 @@ def publish_normal_result(repo, *, group_id, group_scope_id, task_id, request_id
             "logicalKey": lkey, "payloadDigest": pdig, "workerThreadId": worker_thread,
             "event": event, "recordedAt": now_iso(),
         }
+        if standing_facts is not None:
+            payload["standingFacts"] = standing_facts
         if pr_url:
             validate_pr_url(pr_url)
             payload["prUrl"] = pr_url
@@ -665,7 +680,7 @@ def publish_normal_result(repo, *, group_id, group_scope_id, task_id, request_id
 
 
 def publish_human_direct_event(repo, *, group_id, group_scope_id, task_id, request_id, worker_thread,
-                               op_key, event, record, receipt_id=None, pr_url=None):
+                               op_key, event, record, receipt_id=None, pr_url=None, standing_facts=None):
     """Explicit --human-direct candidate writer with opKey storage identity (I-18/I-19/I-23/I-28)."""
     with slot_lock(repo, group_id, task_id, request_id):
         if receipt_id:
@@ -699,6 +714,7 @@ def publish_human_direct_event(repo, *, group_id, group_scope_id, task_id, reque
             existing = read_private_json(path)
             existing_dig = existing.get("payloadDigest") or canonical_payload_digest(existing.get("event") or {})
             require(existing_dig == pdig, f"conflicting payload for existing --op-key {op_key}")
+            _require_same_facts(existing, standing_facts)
             r_id = existing.get("receiptId") or rid
             return {
                 "path": str(path), "receiptId": r_id,
@@ -739,6 +755,8 @@ def publish_human_direct_event(repo, *, group_id, group_scope_id, task_id, reque
             "priorReceipt": prior_receipt, "logicalKey": lkey, "payloadDigest": pdig,
             "workerThreadId": worker_thread, "event": event, "recordedAt": now_iso(),
         }
+        if standing_facts is not None:
+            payload["standingFacts"] = standing_facts
         if pr_url:
             validate_pr_url(pr_url)
             payload["prUrl"] = pr_url
