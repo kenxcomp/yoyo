@@ -176,3 +176,102 @@ class Policy(unittest.TestCase):
             self.assertFalse(preferences.metrics_enabled())
             with self.assertRaises(ValueError):
                 read(keys)
+
+    def test_preferences_tolerate_and_preserve_unknown_keys(self):
+        import json
+        keys = dict(project="e"*64, thread="a"*64, task="f"*64)
+        other_project = "b"*64
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}, clear=True):
+            path = preferences._path()
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            initial = {
+                "v": 1,
+                "metrics": True,
+                "futureTop": {"note": "keep"},
+                "global_layer": {"tier": "auto", "shadow": True, "uiDesign": "dual-model"},
+                "project": {
+                    keys["project"]: {"uiDesign": "external-handoff", "uiDesignPrompt": "custom prompt"},
+                    other_project: {"uiDesign": "external-handoff"},
+                },
+                "thread": {},
+                "task": {},
+            }
+            path.write_text(json.dumps(initial))
+
+            # Read ignores unknown keys without failing and keeps effective/layers clean.
+            view = preferences.read_preferences(keys)
+            self.assertEqual(view["effective"], {"tier": "auto", "shadow": True})
+            self.assertEqual(view["layers"]["global"], {"tier": "auto", "shadow": True})
+            self.assertEqual(view["layers"]["project"], {})
+            self.assertTrue(preferences.metrics_enabled())
+
+            # Saving known fields preserves unknown keys in the same layer, other scopes, and top level.
+            updated = preferences.save_preferences(
+                keys, revision=view["revision"], scope="project", tier="deep", shadow=None, metrics=None
+            )
+            self.assertEqual(updated["effective"], {"tier": "deep", "shadow": True})
+            self.assertEqual(updated["layers"]["project"], {"tier": "deep"})
+            on_disk = json.loads(path.read_text())
+            self.assertEqual(on_disk["futureTop"], {"note": "keep"})
+            self.assertEqual(on_disk["global_layer"]["uiDesign"], "dual-model")
+            self.assertEqual(on_disk["project"][keys["project"]], {
+                "uiDesign": "external-handoff",
+                "uiDesignPrompt": "custom prompt",
+                "tier": "deep",
+            })
+            self.assertEqual(on_disk["project"][other_project], {"uiDesign": "external-handoff"})
+
+            # Clearing known fields on a scoped layer keeps the entry when unknown keys remain.
+            cleared = preferences.save_preferences(
+                keys, revision=updated["revision"], scope="project", tier=None, shadow=None, metrics=None
+            )
+            self.assertEqual(cleared["layers"]["project"], {})
+            on_disk = json.loads(path.read_text())
+            self.assertEqual(on_disk["project"][keys["project"]], {
+                "uiDesign": "external-handoff",
+                "uiDesignPrompt": "custom prompt",
+            })
+
+            # Saving global_layer preserves its unknown keys too.
+            g_saved = preferences.save_preferences(
+                keys, revision=cleared["revision"], scope="global", tier="standard", shadow=False, metrics=False
+            )
+            self.assertEqual(g_saved["effective"], {"tier": "standard", "shadow": False})
+            on_disk = json.loads(path.read_text())
+            self.assertEqual(on_disk["global_layer"], {
+                "uiDesign": "dual-model",
+                "tier": "standard",
+                "shadow": False,
+            })
+
+            # Clearing a layer with NO unknown keys still removes the empty scope entry.
+            t_saved = preferences.save_preferences(
+                keys, revision=g_saved["revision"], scope="task", tier="deep", shadow=None, metrics=None
+            )
+            t_cleared = preferences.save_preferences(
+                keys, revision=t_saved["revision"], scope="task", tier=None, shadow=None, metrics=None
+            )
+            self.assertNotIn(keys["task"], json.loads(path.read_text())["task"])
+
+            # Concurrent external change to an unknown key still invalidates revision.
+            mutated = json.loads(path.read_text())
+            mutated["project"][keys["project"]]["uiDesignPrompt"] = "edited elsewhere"
+            path.write_text(json.dumps(mutated))
+            with self.assertRaisesRegex(ValueError, "changed"):
+                preferences.save_preferences(
+                    keys, revision=t_cleared["revision"], scope="project", tier="deep", shadow=None, metrics=None
+                )
+
+            # Known keys remain strictly validated even when unknown keys are present.
+            bad_tier = json.loads(path.read_text())
+            bad_tier["project"][keys["project"]]["tier"] = "bogus"
+            path.write_text(json.dumps(bad_tier))
+            with self.assertRaisesRegex(ValueError, "invalid workflow strategy"):
+                preferences.read_preferences(keys)
+
+            bad_shadow = json.loads(path.read_text())
+            bad_shadow["project"][keys["project"]]["tier"] = "deep"
+            bad_shadow["project"][keys["project"]]["shadow"] = "yes"
+            path.write_text(json.dumps(bad_shadow))
+            with self.assertRaisesRegex(ValueError, "invalid shadow toggle"):
+                preferences.read_preferences(keys)
