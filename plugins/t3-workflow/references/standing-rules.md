@@ -148,7 +148,7 @@ Exit codes: `0` success, `1` refused, so ask the user, `2` wrong usage. Refusal 
 
 | Command | Behavior |
 | --- | --- |
-| `evaluate-risk …` | Unchanged. When it reports `ACTIVE=0`, a rule matches and `--session` was not given, it appends `STANDING_MATCH=1`, `STANDING_RULE_SCOPE=project\|global` and `STANDING_NEXT=<command>`. `ALLOWED=0` and exit 1 stay. |
+| `evaluate-risk …` | Unchanged. When it reports `ACTIVE=0`, a rule matches and `--session` was not given, it appends `STANDING_MATCH=1`, `STANDING_RULE_SCOPE=project\|global` and `STANDING_NEXT=<command>`. For the four CR categories that is the CR command. `ALLOWED=0` and exit 1 stay. |
 | `record-standing-decision (--file F \| --json J) --dedupe-key KEY [--group G --target-ref R]` | Authorizes an ungrouped `choice` or `workflow.advance`. In a grouped context it accepts only `choice` for the four CR categories. `--session` and `--scope` are wrong usage. |
 | `panel [--session ID \| --rules-only] [--group ID] [--target-ref REF] [--coordinator ID] [--scope KEY] --t3-preview` | Starts the panel and prints one line `{"url": …, "open": true, "reuseExistingTab": false}`. |
 | `disable …` | Also writes the offline page and appends `HTML_REPORT_FILE=<path>`, or `HTML_REPORT_STATUS=failed`. Its exit code is unchanged. |
@@ -191,7 +191,9 @@ A projection contains `auditId`, `at`, `category`, `categoryLabel`, `path`, `kin
 `unconfirmed` (`已记录，授权未确认`). A grouped receipt is `authorized` only when its command has a committed
 `standingPermit` with the same audit ID.
 
-Run `advance-check` immediately before a handoff, and again in the receiving worker before its first change.
+Run `advance-check` immediately before a handoff, and again in the receiving worker before its first change, including
+plan activation, commits and state patches: the check needs the state that was approved. The worker also requires its own
+worktree and the expected transition in the reply.
 
 ### `t3-flow.py`
 

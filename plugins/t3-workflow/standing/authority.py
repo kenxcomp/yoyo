@@ -204,7 +204,7 @@ def authorize_cr(repo, dossier, *, command, fingerprint, branch, review_nonce, r
 
 def check_advance(ctx, audit_id):
     """Raise ValueError unless the task still is exactly what this workflow receipt approved."""
-    receipt = store.read_receipt(ctx, audit_id)
+    receipt = store.read_receipt(ctx, audit_id, durable=True)
     require(receipt is not None, "unknown audit ID")
     require(receipt["kind"] == "workflow.advance", "this receipt does not approve a workflow step")
     action = receipt["action"]

@@ -32,14 +32,16 @@ standing_match_keys() {
   ' -- "$1") || return 0
   _smk_out=$(standing_python match --category="$_smk_cat" 2>/dev/null) || return 0
   case "$_smk_out" in STANDING_MATCH=1*) ;; *) return 0 ;; esac
-  _smk_next="t3-autonomous-state.sh record-standing-decision --file DOSSIER --dedupe-key KEY"
-  if [ -n "$GROUP_ARG$WORKTREE_GROUP_HINT" ]; then
-    # Inside a group only the CR categories have an ungrouped form.
-    case "$_smk_cat" in
-      cr-4r-known-risk|cr-4d-scope-adjudication|rule-file-edit-4h|p1-dispute-or-downgrade) ;;
-      *) _smk_next="t3-flow.py group submit --decision DOSSIER" ;;
-    esac
-  fi
+  # The CR engine owns its rulings, inside a group too. A CR choice that runs no command uses record-standing-decision.
+  case "$_smk_cat" in
+    cr-4r-known-risk) _smk_next="t3-cr-state.sh accept-risk --standing-decision DOSSIER FP" ;;
+    cr-4d-scope-adjudication) _smk_next="t3-cr-state.sh adjudicate-scope --standing-decision DOSSIER FP" ;;
+    rule-file-edit-4h) _smk_next="t3-cr-state.sh ack-rules --standing-decision DOSSIER FP" ;;
+    p1-dispute-or-downgrade) _smk_next="t3-cr-state.sh downgrade-p1 --standing-decision DOSSIER FP" ;;
+    *)
+      _smk_next="t3-autonomous-state.sh record-standing-decision --file DOSSIER --dedupe-key KEY"
+      [ -z "$GROUP_ARG$WORKTREE_GROUP_HINT" ] || _smk_next="t3-flow.py group submit --decision DOSSIER" ;;
+  esac
   printf '%s\nSTANDING_NEXT=%s\n' "$_smk_out" "$_smk_next"
 }
 

@@ -12,7 +12,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_standing_store import AUTO_STATE, ROOT, StandingCase
 
-from communication import groups, state
+from communication import cards, groups, state
 from communication import store as flow_store
 from communication.contracts import digest
 from communication.group_store import file_lock, group_transaction, repo_groups_lock
@@ -273,7 +273,10 @@ class OwnerTest(OwnerCase):
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
             path = folder / "x.json"
             for text in ('{"schemaVersion": 1, "enabled": true}', "{", '{"schemaVersion": 2, "enabled": false}',
-                         '{"schemaVersion": 1}', '{"schemaVersion": 1, "enabled": 0}', "[]"):
+                         '{"schemaVersion": 1}', '{"schemaVersion": 1, "enabled": 0}', "[]",
+                         '{"schemaVersion": 1, "enabled": false}', self.disabled_session("x", schemaVersion=True),
+                         self.disabled_session("another-slot"), self.disabled_session("x", projectKey="other"),
+                         self.disabled_session("x", sessionId=""), self.disabled_session("x", status="active")):
                 path.write_text(text)
                 path.chmod(0o600)
                 with self.subTest(kind=kind, text=text):
@@ -282,9 +285,23 @@ class OwnerTest(OwnerCase):
             path.symlink_to(self.tmp / "missing")
             self.refused()
             path.unlink()
-            path.write_text('{"schemaVersion": 1, "enabled": false}')
+            path.write_text(self.disabled_session("x"))
             path.chmod(0o600)
         self.assertFalse(self.full().deduplicated)
+
+    def test_sr_i_6_a_session_written_and_disabled_by_the_engine_counts_as_inactive(self):
+        self.rule()
+        self.rule("cr-4r-known-risk")
+        group = self.group()
+        for extra in ((), ("--coordinator", "Lead window/1"), ("--group", group, "--target-ref", "main")):
+            with self.subTest(extra):
+                sid = self.auto("enable", "--target-branch", "main", *extra)["SESSION_ID"]
+                own = extra if "--group" in extra else ()
+                call = (("cr-4r-known-risk", {"kind": "choice", "outcome": "Fix all."}) if own else ())
+                scope = {"group": group, "target": "main"} if own else {}
+                self.refused(*call, key=f"key-{sid}", **scope)
+                self.auto("disable", "--session", sid, *extra, "--schedule-cleanup-status", "none")
+                self.full(*call, key=f"key-{sid}", **scope)
 
     def test_sr_i_6_group_context_accepts_only_local_cr_choices(self):
         for category in ("cr-4r-known-risk", "product-fork"):
@@ -306,7 +323,12 @@ class OwnerTest(OwnerCase):
         name.write_text('{"schemaVersion": 1, "enabled": true}')
         name.chmod(0o600)
         self.refused(*choice, group=group, key="key-3")
-        name.write_text('{"schemaVersion": 1, "enabled": false}')
+        slot_key = name.name[:-len(".json")]
+        for wrong in ({}, {"groupId": group, "targetRef": "refs/heads/other"},
+                      {"groupId": "g", "targetRef": "refs/heads/main"}):
+            name.write_text(self.disabled_session(slot_key, **wrong))
+            self.refused(*choice, group=group, key="key-3")
+        name.write_text(self.disabled_session(slot_key, groupId=group, targetRef="refs/heads/main"))
         self.full(*choice, group=group, key="key-3")
         with group_transaction(self.repo, "main") as record:
             record["status"] = "closed"
@@ -403,6 +425,36 @@ class WorkflowSubjectTest(OwnerCase):
         self.run_cmd("git", "commit", "-q", "--allow-empty", "-m", "next", cwd=path)
         self.cli("advance-check", "--audit-id", result.audit_id, code=1)
         self.cli("advance-check", "--audit-id", "SA-" + "0" * 32, code=1)
+
+    def test_sr_i_4_a_handoff_needs_a_durable_receipt(self):
+        self.rule("planning-only-approval")
+        path = self.worktree()
+        action = advance_subject(self.ctx, "plan-approval", path)
+        failing = mock.patch.object(location.Directory, "sync_to_root", side_effect=OSError("sync failed"))
+        with failing, self.assertRaises(OSError):
+            self.full("planning-only-approval", action)
+        (name,) = self.receipts()
+        audit_id = name[:-len(".json")]
+        with failing, self.assertRaises(OSError):
+            authority.check_advance(self.ctx, audit_id)
+        self.assertEqual(authority.check_advance(self.ctx, audit_id), action)
+
+    def test_sr_i_2_the_worker_checks_before_its_first_state_write(self):
+        for stage, transition, write in ((2, "stage-1-to-2", "patching stage2"), (3, "stage-2-to-3", "patch stage3")):
+            command = {"op": "stage.resume", "stage": stage, "tier": "high-risk", "request": "r", "channel": "message"}
+            card = cards.context_card(command, {})
+            with self.subTest(stage=stage):
+                self.assertLess(card.index("advance-check --audit-id"), card.index(write))
+                self.assertIn(f"transition {transition}", card)
+        skill = (ROOT / "skills/t3-tdd-adversarial/SKILL.md").read_text(encoding="utf-8")
+        self.assertLess(skill.index("advance-check --audit-id"), skill.index('"$WORKFLOW_STATE" init'))
+        # The check compares the approved stage, so a state patch that ran first makes it fail.
+        self.rule("stage-advance-1-to-2")
+        path = self.worktree()
+        result = self.full("stage-advance-1-to-2", advance_subject(self.ctx, "stage-1-to-2", path))
+        self.cli("advance-check", "--audit-id", result.audit_id, cwd=path)
+        state.workflow(path, "patch", "--json", '{"stage": "stage2-implementing"}')
+        self.assertFalse(self.cli("advance-check", "--audit-id", result.audit_id, cwd=path, code=1)["ok"])
 
     def test_sr_i_2_stage_advance_needs_readiness_and_a_readable_plan(self):
         path = self.worktree()
@@ -583,6 +635,12 @@ class ShellTest(StandingCase):
         for extra in (("--session", "auto-20261206T000000Z-12345678"), ("--scope", "s")):
             self.assertNotIn("STANDING", self.evaluate("product-fork", *extra))
         self.assertIn("group submit --decision", self.evaluate("product-fork", "--group", "g1", "--target-ref", "main"))
+        for category, command in (("cr-4r-known-risk", "accept-risk"), ("cr-4d-scope-adjudication", "adjudicate-scope"),
+                                  ("rule-file-edit-4h", "ack-rules"), ("p1-dispute-or-downgrade", "downgrade-p1")):
+            self.rule(category)
+            for extra in ((), ("--group", "g1", "--target-ref", "main")):
+                self.assertIn(f"STANDING_NEXT=t3-cr-state.sh {command} --standing-decision DOSSIER FP\n",
+                              self.evaluate(category, *extra))
         for body in ("{}", "[]", '{"category": ["product-fork"]}', '{"category": "product-fork\\n"}'):
             out = self.run_cmd("bash", AUTO_STATE, "evaluate-risk", "--json", body, code=1)
             self.assertEqual(out, plain, body)

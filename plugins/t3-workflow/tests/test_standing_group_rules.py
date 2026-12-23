@@ -502,7 +502,8 @@ class PermitTest(GroupCase):
         self.rule()
         self.pause()
         slot, _lock = group_store.autonomous_group_paths(self.repo, self.gid, MAIN)
-        for n, content in enumerate(('{"schemaVersion":1,"enabled":true}', "{", '{"schemaVersion":2,"enabled":false}')):
+        for n, content in enumerate(('{"schemaVersion":1,"enabled":true}', "{", '{"schemaVersion":2,"enabled":false}',
+                                     '{"schemaVersion":1,"enabled":false}')):
             cid = f"active-{n}"
             self.admit(cid=cid)
             slot.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -510,7 +511,7 @@ class PermitTest(GroupCase):
             slot.chmod(0o600)
             with self.subTest(content):
                 self.rejected(cid)
-        slot.write_text('{"schemaVersion":1,"enabled":false}')
+        slot.write_text(self.disabled_session(slot.stem, groupId=self.gid, targetRef=MAIN))
         self.assertEqual(self.receipts(), [])
         self.admit(cid="inactive")
         self.assertTrue(self.permit("inactive")["permitted"])

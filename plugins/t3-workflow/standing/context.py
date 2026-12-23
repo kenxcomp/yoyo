@@ -117,14 +117,22 @@ def session_slot_lock(ctx, group_id, target_ref):
             yield
 
 
-def _require_disabled(directory, name):
+def _require_disabled(ctx, directory, name, **owner):
+    """Accept a missing file, or a disabled session that names this project and this slot. Refuse all else."""
     try:
         raw = directory.read(name, STATE_LIMIT)
         if raw is None:
             return
         data = decode(raw.decode("utf-8"))
-        require(isinstance(data, dict) and data.get("schemaVersion") == 1
+        # Python treats true as 1, so the version type needs its own check.
+        require(isinstance(data, dict) and type(data.get("schemaVersion")) is int and data["schemaVersion"] == 1
                 and isinstance(data.get("enabled"), bool), "corrupt session state")
+        if not data["enabled"]:
+            # Every release has written these fields, so a file without them proves nothing about its slot.
+            expected = {"status": "disabled", "projectKey": ctx.project_key,
+                        "coordinatorKey": name.removesuffix(".json"), **owner}
+            require(all(data.get(key) == value for key, value in expected.items())
+                    and isinstance(data.get("sessionId"), str) and data["sessionId"], "unidentified session state")
     except (ValueError, OSError, RecursionError) as exc:
         raise OwnerActive("an autonomous session file cannot be verified as inactive") from exc
     if data["enabled"]:
@@ -134,7 +142,8 @@ def _require_disabled(directory, name):
 def require_group_slot_inactive(ctx, group_id, target_ref):
     try:
         with open_directory(ctx, ctx.project_key, "groups") as directory:
-            _require_disabled(directory, _group_slot(group_id, target_ref) + ".json")
+            _require_disabled(ctx, directory, _group_slot(group_id, target_ref) + ".json",
+                              groupId=group_id, targetRef=target_ref)
     except MissingLocation:
         pass
 
@@ -145,7 +154,7 @@ def _require_no_session(ctx):
             with open_directory(ctx, ctx.project_key, kind) as directory:
                 for name in directory.names():
                     if name.endswith(".json"):
-                        _require_disabled(directory, name)
+                        _require_disabled(ctx, directory, name)
         except MissingLocation:
             continue
 

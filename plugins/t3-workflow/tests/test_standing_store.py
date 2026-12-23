@@ -84,6 +84,11 @@ class StandingCase(unittest.TestCase):
             return guard.authorize(value or self.parsed(), path="ungrouped", identity=identity, risk_level=risk,
                                    kinds=("choice",))
 
+    def disabled_session(self, name="default", **fields):
+        """The identity fields that every release writes into a disabled session file."""
+        return json.dumps({"schemaVersion": 1, "enabled": False, "status": "disabled", "sessionId": SESSION,
+                           "projectKey": self.ctx.project_key, "coordinatorKey": name, **fields})
+
     def receipts(self):
         folder = self.base / self.ctx.project_key / "standing-audit"
         return sorted(item.name for item in folder.glob("SA-*")) if folder.is_dir() else []

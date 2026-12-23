@@ -27,13 +27,12 @@ When local collection is enabled, the host records actual test runs, reuse, skip
 
 Persist ALL runtime state (`taskMeta`, `mergeState`, `planCalibration`, `crState`, `ownership`: `allDelegates[]`, `replaySlots[]`, `simulators[]` keyed by `(hostId, udid)` with `"local"` for local simulators, `buildOutputs[]`) at `$(git rev-parse --git-dir)/t3-workflow-state.json` (outside working tree; invisible to `git status` & `tree-clean`).
 
-1. Run `bash "$WORKFLOW_STATE" path`.
+1. If the handoff names a standing audit ID that this stage has not checked yet, first run `python3 -B "$PLUGIN_ROOT/scripts/t3-standing.py" advance-check --audit-id <SA-ID>`, before any state write below. Require this worktree and transition `stage-1-to-2` in the reply. On failure stop and request a new decision. Then run `bash "$WORKFLOW_STATE" path`.
 2. If `EXISTS=0`: run `bash "$WORKFLOW_STATE" init` with `stage: "stage2-implementing"` and `taskMeta` (`targetBranch`, `baseRef`, `expectedBaseSha`, `hasTrellis`, `taskDir`/`planDocRef`, `planCommitSha`, `workflowTier`, `implementationAuthorized: true`, `publishAuthorized`, `modelConfig`, `testCommand`, `expectedTestIds`).
 3. If `EXISTS=1`: run `bash "$WORKFLOW_STATE" show --summary`, verify worktree/branch match:
    - If `IMPLEMENTATION_AUTHORIZED=0` (taking over planning-only state): ONLY after confirming explicit user authorization and plan freshness below, patch `implementationAuthorized: true`, `workflowTier: "tdd"`, plan refs, `testCommand`, `expectedTestIds`, and `stage: "stage2-implementing"`.
    - Else: patch `stage: "stage2-implementing"` (and `testCommand`/`expectedTestIds` when finalized).
    - Run `bash "$WORKFLOW_STATE" check-stage-ready --for stage2` and require `READY=1` before Step 1.
-   - If the handoff names a standing audit ID, run `python3 -B "$PLUGIN_ROOT/scripts/t3-standing.py" advance-check --audit-id <SA-ID>` before the first change, including the patches above. On failure stop and request a new decision.
 4. **Single-track (TDD-exempt) rule**: pure visual UI polish or tightly coupled exploratory refactoring with no contract seam may document `tddExemptReason` and use `workflowTier: "single-track"`, still persisting `planDocRef`/`taskDir`, `testCommand`, `expectedTestIds`, `simulators[]`, `buildOutputs[]`, and Step 5.2.5 `record-calibration`.
 
 ## Applicability & Authorization Gate (Mandatory Before Any Edit)

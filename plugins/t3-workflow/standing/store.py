@@ -232,10 +232,14 @@ def publish_receipt(directory, receipt):
     require(directory.publish(f"{receipt['auditId']}.json", raw), "audit receipt already exists")
 
 
-def read_receipt(ctx, receipt_id):
+def read_receipt(ctx, receipt_id, *, durable=False):
+    """durable adds the barrier: a visible receipt may come from a process that stopped before its own sync."""
     try:
         with open_directory(ctx, ctx.project_key, AUDIT_DIR) as directory:
-            return load_receipt(directory, receipt_id)
+            receipt = load_receipt(directory, receipt_id)
+            if durable and receipt is not None:
+                directory.sync_to_root()
+            return receipt
     except MissingLocation:
         return None
 
