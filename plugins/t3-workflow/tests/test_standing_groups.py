@@ -377,7 +377,8 @@ runpy.run_path(script, run_name="__main__")
         self.launch()
         _, meta = self.publish(INCIDENT, "interrupted")
         group_record = group_store.group_path(self.repo, "refs/heads/main")
-        flow_record = self.task_lock().with_suffix(".json")
+        # The engine resolves the Git directory, and macOS temp paths contain a symlink.
+        flow_record = self.task_lock().resolve().with_suffix(".json")
         wrapper = """
 import os, runpy, sys
 script, group_record, flow_record, *args = sys.argv[1:]
