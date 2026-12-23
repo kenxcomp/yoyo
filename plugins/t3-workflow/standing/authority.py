@@ -134,6 +134,9 @@ class ReleaseGuard:
                 raise Refused("this operation already has a receipt for a different decision or rule")
             # Reuse needs the barrier too: a receipt left by an interrupted process may not be durable (SR-I-4).
             directory.sync_to_root()
+            if action["kind"] == "workflow.advance":
+                # The approval is used later, by other processes. They must not act on an interrupted one (SR-I-4).
+                store.confirm_receipt(directory, receipt["auditId"])
         used = existing or receipt
         return Authorization(receipt["auditId"], dossier.category, rule.rule_id, rule.scope, rule.revision,
                              used["riskLevel"], existing is not None)
@@ -204,9 +207,10 @@ def authorize_cr(repo, dossier, *, command, fingerprint, branch, review_nonce, r
 
 def check_advance(ctx, audit_id):
     """Raise ValueError unless the task still is exactly what this workflow receipt approved."""
-    receipt = store.read_receipt(ctx, audit_id, durable=True)
+    receipt = store.read_receipt(ctx, audit_id)
     require(receipt is not None, "unknown audit ID")
     require(receipt["kind"] == "workflow.advance", "this receipt does not approve a workflow step")
+    require(store.is_confirmed(ctx, audit_id), "this authorization did not finish; run it again")
     action = receipt["action"]
     require(advance_subject(ctx, action["transition"], action["worktree"]) == action,
             "the task changed after it was approved")

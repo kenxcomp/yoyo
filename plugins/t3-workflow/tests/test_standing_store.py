@@ -91,7 +91,7 @@ class StandingCase(unittest.TestCase):
 
     def receipts(self):
         folder = self.base / self.ctx.project_key / "standing-audit"
-        return sorted(item.name for item in folder.glob("SA-*")) if folder.is_dir() else []
+        return sorted(item.name for item in folder.glob("SA-*.json")) if folder.is_dir() else []
 
     def mode(self, path):
         return stat.S_IMODE(path.stat().st_mode)

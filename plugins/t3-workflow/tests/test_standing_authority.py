@@ -276,7 +276,9 @@ class OwnerTest(OwnerCase):
                          '{"schemaVersion": 1}', '{"schemaVersion": 1, "enabled": 0}', "[]",
                          '{"schemaVersion": 1, "enabled": false}', self.disabled_session("x", schemaVersion=True),
                          self.disabled_session("another-slot"), self.disabled_session("x", projectKey="other"),
-                         self.disabled_session("x", sessionId=""), self.disabled_session("x", status="active")):
+                         self.disabled_session("x", sessionId="abc"), self.disabled_session("x", status="active"),
+                         *((self.disabled_session("x"), self.disabled_session("x", groupId="g", targetRef="main"))
+                           if kind == "groups" else ())):
                 path.write_text(text)
                 path.chmod(0o600)
                 with self.subTest(kind=kind, text=text):
@@ -285,7 +287,9 @@ class OwnerTest(OwnerCase):
             path.symlink_to(self.tmp / "missing")
             self.refused()
             path.unlink()
-            path.write_text(self.disabled_session("x"))
+            slot = context._group_slot("g", "main") if kind == "groups" else "x"
+            path = folder / f"{slot}.json"
+            path.write_text(self.disabled_session(slot, groupId="g", targetRef="refs/heads/main"))
             path.chmod(0o600)
         self.assertFalse(self.full().deduplicated)
 
@@ -389,6 +393,27 @@ class OwnerTest(OwnerCase):
         self.full(repo=plain)
         self.assertEqual(store.list_receipts(ctx).total, 1)
 
+    def test_sr_i_6_cr_authorization_needs_an_identified_group_session(self):
+        self.rule("cr-4r-known-risk")
+        slot = context._group_slot("g", "main")
+        folder = self.base / self.ctx.project_key / "groups"
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = folder / f"{slot}.json"
+
+        def run():
+            return authority.authorize_cr(self.repo, self.parsed("cr-4r-known-risk", cr_command("accept-risk")),
+                                          command="accept-risk", fingerprint=FP, branch="task", review_nonce="n",
+                                          round_number=1, head=SHA, base=SHA)
+        good = {"groupId": "g", "targetRef": "refs/heads/main"}
+        for fields in ({}, {**good, "groupId": "other"}, {**good, "sessionId": "abc"}):
+            path.write_text(self.disabled_session(slot, **fields))
+            path.chmod(0o600)
+            with self.subTest(fields), self.assertRaises(context.OwnerActive):
+                run()
+        self.assertEqual(self.receipts(), [])
+        path.write_text(self.disabled_session(slot, **good))
+        self.assertFalse(run().deduplicated)
+
     def test_cr_authorization_binds_the_round_and_the_whole_action(self):
         self.rule("cr-4r-known-risk")
         args = dict(command="accept-risk", fingerprint=FP, branch="task", review_nonce="n", round_number=2, head=SHA,
@@ -426,7 +451,7 @@ class WorkflowSubjectTest(OwnerCase):
         self.cli("advance-check", "--audit-id", result.audit_id, code=1)
         self.cli("advance-check", "--audit-id", "SA-" + "0" * 32, code=1)
 
-    def test_sr_i_4_a_handoff_needs_a_durable_receipt(self):
+    def test_sr_i_4_an_interrupted_authorization_cannot_be_handed_over(self):
         self.rule("planning-only-approval")
         path = self.worktree()
         action = advance_subject(self.ctx, "plan-approval", path)
@@ -434,10 +459,23 @@ class WorkflowSubjectTest(OwnerCase):
         with failing, self.assertRaises(OSError):
             self.full("planning-only-approval", action)
         (name,) = self.receipts()
-        audit_id = name[:-len(".json")]
-        with failing, self.assertRaises(OSError):
-            authority.check_advance(self.ctx, audit_id)
-        self.assertEqual(authority.check_advance(self.ctx, audit_id), action)
+        check = ("advance-check", "--audit-id", name[:-len(".json")])
+        self.assertIn("did not finish", self.cli(*check, code=1)["reason"])
+        store.revoke_rule(self.ctx, "planning-only-approval", "project", store.read_rules(self.ctx).digest)
+        self.refused("planning-only-approval", action)
+        self.assertFalse(self.cli(*check, code=1)["ok"])
+
+    def test_sr_i_4_a_retry_completes_an_interrupted_authorization(self):
+        self.rule("planning-only-approval")
+        action = advance_subject(self.ctx, "plan-approval", self.worktree())
+        with mock.patch.object(store, "confirm_receipt", side_effect=OSError("stopped")), self.assertRaises(OSError):
+            self.full("planning-only-approval", action)
+        (name,) = self.receipts()
+        check = ("advance-check", "--audit-id", name[:-len(".json")])
+        self.cli(*check, code=1)
+        self.assertTrue(self.full("planning-only-approval", action).deduplicated)
+        self.assertTrue(self.cli(*check)["ok"])
+        self.assertTrue(self.full("planning-only-approval", action).deduplicated)
 
     def test_sr_i_2_the_worker_checks_before_its_first_state_write(self):
         for stage, transition, write in ((2, "stage-1-to-2", "patching stage2"), (3, "stage-2-to-3", "patch stage3")):
@@ -639,8 +677,9 @@ class ShellTest(StandingCase):
                                   ("rule-file-edit-4h", "ack-rules"), ("p1-dispute-or-downgrade", "downgrade-p1")):
             self.rule(category)
             for extra in ((), ("--group", "g1", "--target-ref", "main")):
-                self.assertIn(f"STANDING_NEXT=t3-cr-state.sh {command} --standing-decision DOSSIER FP\n",
-                              self.evaluate(category, *extra))
+                self.assertIn(f"STANDING_NEXT=t3-cr-state.sh {command} --standing-decision DOSSIER FP\n"
+                              "STANDING_NEXT_CHOICE=t3-autonomous-state.sh record-standing-decision --file DOSSIER "
+                              "--dedupe-key KEY\n", self.evaluate(category, *extra))
         for body in ("{}", "[]", '{"category": ["product-fork"]}', '{"category": "product-fork\\n"}'):
             out = self.run_cmd("bash", AUTO_STATE, "evaluate-risk", "--json", body, code=1)
             self.assertEqual(out, plain, body)

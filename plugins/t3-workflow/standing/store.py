@@ -232,14 +232,23 @@ def publish_receipt(directory, receipt):
     require(directory.publish(f"{receipt['auditId']}.json", raw), "audit receipt already exists")
 
 
-def read_receipt(ctx, receipt_id, *, durable=False):
-    """durable adds the barrier: a visible receipt may come from a process that stopped before its own sync."""
+def confirm_receipt(directory, receipt_id):
+    """Record that an authorization finished. Call it after sync_to_root(), with the authorization locks held.
+
+    It needs no barrier of its own: a mark lost in a crash only means that the handoff is refused.
+    """
+    directory.publish(f"{receipt_id}.confirmed", b"")
+
+
+def is_confirmed(ctx, receipt_id):
+    with open_directory(ctx, ctx.project_key, AUDIT_DIR) as directory:
+        return directory.read(f"{receipt_id}.confirmed", 0) is not None
+
+
+def read_receipt(ctx, receipt_id):
     try:
         with open_directory(ctx, ctx.project_key, AUDIT_DIR) as directory:
-            receipt = load_receipt(directory, receipt_id)
-            if durable and receipt is not None:
-                directory.sync_to_root()
-            return receipt
+            return load_receipt(directory, receipt_id)
     except MissingLocation:
         return None
 

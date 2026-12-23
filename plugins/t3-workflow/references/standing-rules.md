@@ -148,7 +148,7 @@ Exit codes: `0` success, `1` refused, so ask the user, `2` wrong usage. Refusal 
 
 | Command | Behavior |
 | --- | --- |
-| `evaluate-risk …` | Unchanged. When it reports `ACTIVE=0`, a rule matches and `--session` was not given, it appends `STANDING_MATCH=1`, `STANDING_RULE_SCOPE=project\|global` and `STANDING_NEXT=<command>`. For the four CR categories that is the CR command. `ALLOWED=0` and exit 1 stay. |
+| `evaluate-risk …` | Unchanged. When it reports `ACTIVE=0`, a rule matches and `--session` was not given, it appends `STANDING_MATCH=1`, `STANDING_RULE_SCOPE=project\|global` and `STANDING_NEXT=<command>`. For the four CR categories that is the CR command, and `STANDING_NEXT_CHOICE=<command>` names the route for a recommended `choice`. `ALLOWED=0` and exit 1 stay. |
 | `record-standing-decision (--file F \| --json J) --dedupe-key KEY [--group G --target-ref R]` | Authorizes an ungrouped `choice` or `workflow.advance`. In a grouped context it accepts only `choice` for the four CR categories. `--session` and `--scope` are wrong usage. |
 | `panel [--session ID \| --rules-only] [--group ID] [--target-ref REF] [--coordinator ID] [--scope KEY] --t3-preview` | Starts the panel and prints one line `{"url": …, "open": true, "reuseExistingTab": false}`. |
 | `disable …` | Also writes the offline page and appends `HTML_REPORT_FILE=<path>`, or `HTML_REPORT_STATUS=failed`. Its exit code is unchanged. |
@@ -193,7 +193,9 @@ A projection contains `auditId`, `at`, `category`, `categoryLabel`, `path`, `kin
 
 Run `advance-check` immediately before a handoff, and again in the receiving worker before its first change, including
 plan activation, commits and state patches: the check needs the state that was approved. The worker also requires its own
-worktree and the expected transition in the reply.
+worktree and the expected transition in the reply. An authorization that was interrupted before it finished has no
+`SA-….confirmed` mark beside its receipt, so the check refuses it. Run `record-standing-decision` again; it re-checks the
+rule and the session owner.
 
 ### `t3-flow.py`
 
