@@ -143,6 +143,8 @@ commit_tx() {
       adjudicate-scope) printf 'tx_decision=%s:%s:%s\n' "$dround" "$decision_arg" "$adj_csv" ;;
     esac
   } > "$ptmp" || { rm -f "$ptmp"; die "cannot write pending.tx temp file"; }
+  # A standing ruling is authorized here, when nothing slow is left before the commit point.
+  [ -z "${STANDING_COMMAND:-}" ] || authorize_standing_tx "$tx_dir" || { rm -rf "$ptmp" "$tx_dir"; exit 1; }
   mv "$ptmp" "$STATE_DIR/pending.tx" || { rm -f "$ptmp"; die "cannot publish pending.tx"; }
   recover_pending_tx
 }
