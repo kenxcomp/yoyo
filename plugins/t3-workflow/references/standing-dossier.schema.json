@@ -1,0 +1,474 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Standing decision dossier (schemaVersion 1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "category",
+    "threadId",
+    "threadLink",
+    "summary",
+    "availableOptions",
+    "recommendedChoice",
+    "rationale",
+    "evidence",
+    "effects"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "category": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "threadId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "threadLink": {
+      "type": "string",
+      "minLength": 0,
+      "maxLength": 2048
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000
+    },
+    "availableOptions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "label",
+          "action"
+        ],
+        "properties": {
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "action": {
+            "$ref": "#/$defs/action"
+          }
+        }
+      }
+    },
+    "recommendedChoice": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000
+    },
+    "rationale": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 8000
+    },
+    "evidence": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 40,
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "string",
+            "minLength": 0,
+            "maxLength": 4000
+          },
+          {
+            "type": [
+              "integer",
+              "boolean"
+            ]
+          },
+          {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 4000
+            }
+          }
+        ]
+      }
+    },
+    "effects": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "human-credential",
+          "separate-task",
+          "pr-merge",
+          "destructive",
+          "production-release"
+        ]
+      }
+    },
+    "facts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "affectsBusinessFlow": {
+          "type": "boolean"
+        },
+        "affectsUxInteraction": {
+          "type": "boolean"
+        },
+        "touchesRulesOrAuth": {
+          "type": "boolean"
+        },
+        "crossesPublicContract": {
+          "type": "boolean"
+        },
+        "isP0": {
+          "type": "boolean"
+        },
+        "isP1": {
+          "type": "boolean"
+        },
+        "isRuleEdit4h": {
+          "type": "boolean"
+        },
+        "isP1Downgrade": {
+          "type": "boolean"
+        },
+        "isCircuitBreaker4c": {
+          "type": "boolean"
+        },
+        "riskAcceptable": {
+          "type": "boolean"
+        },
+        "rulesPending": {
+          "type": "boolean"
+        },
+        "stageReady": {
+          "type": "boolean"
+        },
+        "implementationAuthorized": {
+          "type": "boolean"
+        },
+        "p0Count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "p1Count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "riskConfidence": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "riskFp": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "stopReason": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "calibrationStatus": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "riskLevel": {
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ]
+        }
+      }
+    }
+  },
+  "$defs": {
+    "action": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "outcome"
+          ],
+          "properties": {
+            "kind": {
+              "const": "choice"
+            },
+            "outcome": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4000
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "command",
+            "payload"
+          ],
+          "properties": {
+            "kind": {
+              "const": "group.command"
+            },
+            "command": {
+              "$ref": "group-command.schema.json"
+            },
+            "payload": {
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "command",
+            "fingerprint",
+            "classes",
+            "reason"
+          ],
+          "properties": {
+            "kind": {
+              "const": "cr.command"
+            },
+            "command": {
+              "const": "accept-risk"
+            },
+            "fingerprint": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8,64}$"
+            },
+            "classes": {
+              "oneOf": [
+                {
+                  "const": "all"
+                },
+                {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "pattern": "^C[1-9][0-9]*$"
+                  }
+                }
+              ]
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4000
+            },
+            "scopeBoundary": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4000
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "command",
+            "fingerprint",
+            "classes",
+            "reason"
+          ],
+          "properties": {
+            "kind": {
+              "const": "cr.command"
+            },
+            "command": {
+              "const": "downgrade-p1"
+            },
+            "fingerprint": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8,64}$"
+            },
+            "classes": {
+              "oneOf": [
+                {
+                  "const": "all"
+                },
+                {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "pattern": "^C[1-9][0-9]*$"
+                  }
+                }
+              ]
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4000
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "command",
+            "fingerprint",
+            "classes",
+            "decision",
+            "reason",
+            "evidence"
+          ],
+          "properties": {
+            "kind": {
+              "const": "cr.command"
+            },
+            "command": {
+              "const": "adjudicate-scope"
+            },
+            "fingerprint": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8,64}$"
+            },
+            "classes": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^C[1-9][0-9]*$"
+              }
+            },
+            "decision": {
+              "enum": [
+                "out-of-scope",
+                "downgrade-to-risk",
+                "must-fix"
+              ]
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4000
+            },
+            "evidence": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4000
+            },
+            "scopeBoundary": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4000
+            }
+          },
+          "if": {
+            "properties": {
+              "decision": {
+                "const": "out-of-scope"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "scopeBoundary"
+            ]
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "command",
+            "fingerprint"
+          ],
+          "properties": {
+            "kind": {
+              "const": "cr.command"
+            },
+            "command": {
+              "const": "ack-rules"
+            },
+            "fingerprint": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8,64}$"
+            },
+            "note": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4000
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "transition",
+            "worktree",
+            "targetRef",
+            "headSha",
+            "subjectDigest"
+          ],
+          "properties": {
+            "kind": {
+              "const": "workflow.advance"
+            },
+            "transition": {
+              "enum": [
+                "plan-approval",
+                "stage-1-to-2",
+                "stage-2-to-3"
+              ]
+            },
+            "worktree": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "targetRef": {
+              "type": "string",
+              "pattern": "^refs/heads/[^\\x00\\s~^:?*\\[]+$"
+            },
+            "headSha": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"
+            },
+            "subjectDigest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        }
+      ]
+    }
+  }
+}
