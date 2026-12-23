@@ -20,18 +20,22 @@ STREAM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 PR_PREFIX_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,64}$")
 TARGET_REF_RE = re.compile(r"^refs/heads/[^\x00\s~^:?*\[]+$")
 
-# Strict global lock order (I-1): autonomous_session -> repo_groups -> group -> task -> standard_evidence/cleanup_receipt
+# Strict global lock order (I-1): project_enable -> autonomous_session -> repo_groups -> group -> task
+# -> standing_rules -> leaf receipts
 LOCK_RANKS = {
-    "autonomous_session": 0,
-    "repo_groups": 1,
-    "group": 2,
-    "task": 3,
-    "standard_evidence": 4,
-    "cleanup_receipt": 4,
-    "continuation_receipt": 4,
-    "wake_ack": 4,
-    "hook_state": 4,
-    "kenotex_binding": 4,
+    "project_enable": 0,
+    "autonomous_session": 1,
+    "repo_groups": 2,
+    "group": 3,
+    "task": 4,
+    "standing_rules": 5,
+    "standard_evidence": 6,
+    "cleanup_receipt": 6,
+    "continuation_receipt": 6,
+    "wake_ack": 6,
+    "hook_state": 6,
+    "kenotex_binding": 6,
+    "confirm_receipts": 6,
 }
 _LOCK_STATE = threading.local()
 
@@ -55,7 +59,20 @@ def lock_rank_guard(kind):
     try:
         yield
     finally:
-        stack.pop()
+        # A standing release guard keeps task and rules locks past the group lock, so exits need not nest.
+        stack.remove((rank, kind))
+
+
+def wait_flock(handle, kind, *, write=True, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(handle, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise ValueError(f"{kind} lock busy, reconcile after active operation") from None
+            time.sleep(0.05)
 
 
 def now_iso():
@@ -237,15 +254,7 @@ def file_lock(lock_path, kind, *, write=True, timeout=5.0):
         flags = (os.O_CREAT | os.O_RDWR) if write else os.O_RDONLY
         fd = os.open(lock_path, flags | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "r+" if write else "r") as handle:
-            deadline = time.monotonic() + timeout
-            while True:
-                try:
-                    fcntl.flock(handle, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise ValueError(f"{kind} lock busy, reconcile after active operation") from None
-                    time.sleep(0.05)
+            wait_flock(handle, kind, write=write, timeout=timeout)
             yield handle
 
 

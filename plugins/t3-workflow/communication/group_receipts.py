@@ -1,5 +1,6 @@
 """Single-owner worker sidecar receipts (Standard, result, cleanup) and remote-legacy state (I-2, I-9, I-12, I-15)."""
 from contextlib import contextmanager
+import stat
 from uuid import uuid4
 
 from .contracts import digest, require, validate
@@ -20,6 +21,7 @@ from .group_store import (
     verify_frozen_launch_payload,
 )
 from .groups import wake
+from .state import common
 
 
 def _result_sidecar_path(repo, group_id, task_id, request_id):
@@ -102,8 +104,23 @@ def read_result_sidecar(repo, *, group_id, task_id, request_id):
     return data
 
 
-def authoritative_task_binding(repo, group, task_id):
-    """Resolve authoritative bound (workerThreadId, worktreePath, environmentId) from group task or local-v2 flow (C4)."""
+def _flow_record_absent(repo, scope_id, task_id):
+    """True only when the task positively has no flow record yet; other lookup errors propagate."""
+    directory = common(repo) / "t3-flow-v1"
+    try:
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            return False
+        (directory / (digest([scope_id, task_id]) + ".json")).lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def authoritative_task_binding(repo, group, task_id, *, strict=False):
+    """Resolve authoritative bound (workerThreadId, worktreePath, environmentId) from group task or local-v2 flow (C4).
+
+    strict raises when an existing flow record cannot be read, and also reports a worktree reserved before binding.
+    """
     task = (group.get("tasks") or {}).get(task_id) or {}
     bound_worker = task.get("workerThreadId") or task.get("remoteThreadId")
     bound_wt = task.get("worktreePath")
@@ -115,10 +132,13 @@ def authoritative_task_binding(repo, group, task_id):
                 if rec:
                     bound_worker = bound_worker or rec.get("thread")
                     bound_wt = bound_wt or rec.get("worker")
+                    if strict:
+                        bound_wt = bound_wt or rec.get("expectedRoot")
                     if not bound_env and isinstance(rec.get("host"), list) and rec["host"]:
                         bound_env = rec["host"][0]
-        except Exception:
-            pass
+        except Exception as exc:
+            if strict and not _flow_record_absent(repo, group["groupScopeId"], task_id):
+                raise ValueError(f"unreadable task binding for {task_id}") from exc
     return bound_worker, bound_wt, bound_env
 
 
