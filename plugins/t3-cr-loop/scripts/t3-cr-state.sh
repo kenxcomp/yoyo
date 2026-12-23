@@ -4218,7 +4218,8 @@ cmd_downgrade_p1() {
 
   # Idempotent replay after pending.tx recovery or retried identical call
   la_fp=$(sget p1_appeal_last_fp)
-  if [ -n "$la_fp" ] && [ "$fp_arg" = "$la_fp" ] && [ "$(sget p1_appeal_last_round)" = "$lfr" ]; then
+  # Standing calls replay only through standing_replays, which names their audit.
+  if [ -z "$STANDING_ACTOR" ] && [ -n "$la_fp" ] && [ "$fp_arg" = "$la_fp" ] && [ "$(sget p1_appeal_last_round)" = "$lfr" ]; then
     la_head=$(sget p1_appeal_last_head); la_base=$(sget p1_appeal_last_base_sha)
     la_p3=$(sget p1_appeal_last_skip_p3); la_tf=$(sget p1_appeal_last_tree_fp); la_hm=$(sget p1_appeal_last_head_moves)
     [ "$head" = "$la_head" ] || die "downgrade-p1: replay HEAD mismatch"
@@ -4442,7 +4443,8 @@ cmd_accept_risk() {
 
   # Idempotent replay after pending.tx recovery or retried identical call
   la_fp=$(sget risk_last_accepted_fp)
-  if [ -n "$la_fp" ] && [ "$fp_arg" = "$la_fp" ] && [ "$(sget risk_last_accepted_round)" = "$lfr" ]; then
+  # Standing calls replay only through standing_replays, which names their audit.
+  if [ -z "$STANDING_ACTOR" ] && [ -n "$la_fp" ] && [ "$fp_arg" = "$la_fp" ] && [ "$(sget risk_last_accepted_round)" = "$lfr" ]; then
     la_head=$(sget risk_last_accepted_head); la_base=$(sget risk_last_accepted_base_sha)
     la_p3=$(sget risk_last_accepted_skip_p3); la_tf=$(sget risk_last_accepted_tree_fp); la_hm=$(sget risk_last_accepted_head_moves)
     [ "$head" = "$la_head" ] || die "accept-risk: replay HEAD mismatch"
