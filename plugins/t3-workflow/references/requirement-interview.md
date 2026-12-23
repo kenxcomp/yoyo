@@ -14,6 +14,7 @@ Evaluate clarity and blast radius **after** an initial read-only codebase inspec
 | **Clear, low-risk single-point bugfix or explicit small change** (unambiguous behavior, scope & zero migration/rollback risk) | **Skip / Lightweight** | Inspect codebase, ask **0–1** genuinely blocking question (if any), and proceed directly to Step 2 confirmation card. |
 | **External `$t3-handoff` finalized spec / UI payload** | **Gap- & Conflict-Only Check** | Verify referenced artifact paths and cross-check against live code first. **Never re-ask already-settled decisions**; interview ONLY genuine gaps (e.g., missing acceptance/rollback criteria) or conflicts found in the codebase. |
 | **Autonomous Mode (`ACTIVE=1`)** | **Context-Aware** | Interactive requirement intake from the user still runs normally; unattended hourly patrols and background decision gates follow `/t3-autonomous-mode` instead of stalling for human interview replies. |
+| **Standing rules (`ACTIVE=0`)** | **Never skip intake** | A rule can decide one listed decision category ([standing-rules.md](standing-rules.md)). It never answers the interview or the confirmation card. |
 
 ---
 

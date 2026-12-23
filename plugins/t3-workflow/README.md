@@ -32,7 +32,7 @@ T3 Workflow is the control and delivery layer of Yoyo. It holds the model settin
 | [`t3-retry`](skills/t3-retry/SKILL.md) | Dual-dimensional breakpoints (context anchor + Git snapshot), isolated multi-model batch fork retries, adoption and comparison metrics. | You are unhappy with a result and want to compare models from the same breakpoint. |
 | [`t3-insights`](skills/t3-insights/SKILL.md) | Reads local workflow measurements, UI/retry comparisons and suggests improvements. See the [workflow report](references/insights.md). | Review communication overhead, retries, reviewer contributions and model usage. |
 | [`t3-task-cleanup`](skills/t3-task-cleanup/SKILL.md) | Checks ownership before removing task worktrees, temporary branches and build outputs at wrap-up. | A task is merged and green, and its resources should go. |
-| [`t3-autonomous-mode`](skills/t3-autonomous-mode/SKILL.md) | Makes decisions unattended and records the alternatives and risks for review. | You want overnight or unattended execution. It is off by default. |
+| [`t3-autonomous-mode`](skills/t3-autonomous-mode/SKILL.md) | Makes decisions unattended and records the alternatives and risks. Opens a local audit panel to confirm decisions and manage revocable [standing rules](references/standing-rules.md). | You want overnight or unattended execution, or want to stop being asked about one kind of decision. It is off by default. |
 
 ## Quick start & installation
 

@@ -69,7 +69,7 @@ Show `RULE|` lines, `review.md`'s rule-file section, and `git diff <BASE_SHA>...
 
 ## Step 4d — Any-Round User Scope/Severity Dispute Adjudication (`DISPUTE_FP=`, User-Confirmed or Opt-in Autonomous Mode)
 
-Use this gate at **any** dirty round (Round 1+, single-reviewer or council, `P0`/`P1`/`P2`) when one or more blocking findings clearly fall outside the branch's stated Scope / Non-Goals / Threat Model or demand disproportionate defensive complexity relative to real business risk. **Security floor: in manual mode (`ACTIVE=0`), agents NEVER self-approve, silently drop, or silently downgrade findings — `--user-confirmed` requires an explicit human ruling ("no response" is never consent).** *(Opt-in `/t3-autonomous-mode` ONLY: when `ACTIVE=1`, do NOT stall on risk — run `t3-autonomous-state.sh evaluate-risk` with `category: "cr-4d-scope-adjudication"`, execute the best recommended option passing `--autonomous-session "<SESSION_ID>"` instead of `--user-confirmed`, and log all 3 `availableOptions[]` + `evidence` via `t3-autonomous-state.sh record-decision`.)*
+Use this gate at **any** dirty round (Round 1+, single-reviewer or council, `P0`/`P1`/`P2`) when one or more blocking findings clearly fall outside the branch's stated Scope / Non-Goals / Threat Model or demand disproportionate defensive complexity relative to real business risk. **Security floor: in manual mode (`ACTIVE=0`), agents NEVER self-approve, silently drop, or silently downgrade findings — `--user-confirmed` requires an explicit human ruling ("no response" is never consent).** *(Opt-in `/t3-autonomous-mode` ONLY: when `ACTIVE=1`, do NOT stall on risk — run `t3-autonomous-state.sh evaluate-risk` with `category: "cr-4d-scope-adjudication"`, execute the best recommended option passing `--autonomous-session "<SESSION_ID>"` instead of `--user-confirmed`, and log all 3 `availableOptions[]` + `evidence` via `t3-autonomous-state.sh record-decision`.)* With `ACTIVE=0`, a user's standing rule can supply the ruling ([Standing rules](#standing-rules-for-cr-gates)).
 
 1. **Business-first presentation (mandatory)**: for each disputed `Cn`, explain in plain product/user language (in **English** when escalating to coordinator/dispatcher; in the user's language only when prompting a human user directly in standalone mode): (a) what real user/business scenario triggers it and realistic probability, (b) why it crosses the stated boundary/threat model or why fix complexity outweighs benefit (with direct `file:line` code evidence), and (c) the three explicit choices:
    - **(1) Exclude as out-of-scope and append to boundary whitelist (`out-of-scope`)**: records `scope-excluded` in `ledger.md` and atomically appends the confirmed boundary (in English) to `$STATE_DIR/scope-whitelist.md` (auto-injected into all subsequent round `prompt.md`s so reviewers stop repeating it).
@@ -92,6 +92,26 @@ Use this gate at **any** dirty round (Round 1+, single-reviewer or council, `P0`
    - `accept-risk-4r` (`RISK_PROMPT_MANDATORY=1` for remaining P2-only findings, incl. `post-rebase-confirmation` at branch cycle cap where `STOP_REQUIRED=1` + `STOP_REASON=max-cycles-reached` are also emitted): immediately enter **4r** on untouched `HEAD` (at branch cycle cap, only `(A) accept-risk --all` closes via `--post-rebase`; otherwise route to **4c**).
    - `stop` (`STOP_REQUIRED=1`): enter **4c** on untouched `HEAD`.
    - `fix-remaining` / `fix-must-fix`: fix remaining blocking classes in Step 5 (or enter **4r** if `RISK_ACCEPTABLE=1` is emitted for remaining P2s).
+
+---
+
+## Standing Rules for CR Gates
+
+With `ACTIVE=0`, the user may have approved a CR category in advance. Try it once before escalating or asking:
+
+| Gate | Category | Command |
+| --- | --- | --- |
+| 4d | `cr-4d-scope-adjudication` | `adjudicate-scope` |
+| 4r | `cr-4r-known-risk` | `accept-risk` |
+| Late-round P1 appeal | `p1-dispute-or-downgrade` | `downgrade-p1` |
+| 4h | `rule-file-edit-4h` | `ack-rules` |
+
+1. Write a dossier with every real option (T3 Workflow `references/standing-rules.md`, sections 1 and 2). The recommended option's action holds the classes, decision, reason, evidence and boundary. State the facts for later reviewers. Do not claim that a person confirmed them.
+2. If the recommendation runs the command, call `bash "$T3_STATE" <command> --standing-decision "$DOSSIER_JSON" "<FP>" --base "$BASE"`. The flag comes before the fingerprint, and no other argument is allowed. Then follow `NEXT_ACTION=`.
+3. If the recommendation is to fix, keep the P1, restore the rule files or stop, use a `choice` action with `t3-autonomous-state.sh record-standing-decision`. Its receipt never replaces one of the commands above.
+4. On success, report `STANDING_AUDIT_ID` in the next English result, or print `STANDING_NOTE` when working directly with the user. On any refusal, continue with the normal gate. After a gate has been escalated, only the user resolves it.
+
+`4c` and `5a` have their own categories (`cr-circuit-breaker-4c`, `ux-interaction-5a`), decided by `choice`, or in a group by the normal pause. A `4c` exit that accepts risk or downgrades a P1 also needs that command under its own category. The cycle limits still apply.
 
 ---
 

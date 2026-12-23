@@ -32,7 +32,7 @@ T3 Workflow 是 Yoyo 的控制与交付层，包含模型设置面板、分支�
 | [`t3-retry`](skills/t3-retry/SKILL.md) | 双维断点（上下文锚点 + Git 快照）、隔离的多模型批量 Fork 重试、采纳与对比指标。 | 对结果不满意，想从同一断点换多个模型对比。 |
 | [`t3-insights`](skills/t3-insights/SKILL.md) | 读取本机工作流统计与 UI/重试对比，并给出改进建议。详见[工作流报告](references/insights.md)。 | 复盘通信开销、重试、审查者贡献和模型用量。 |
 | [`t3-task-cleanup`](skills/t3-task-cleanup/SKILL.md) | 收尾时先核验归属，再删除任务工作树、临时分支和构建产物。 | 任务已合并且测试全绿，需要清理任务资源。 |
-| [`t3-autonomous-mode`](skills/t3-autonomous-mode/SKILL.md) | 无人值守时代为决策，并记录备选项与风险供事后复核。 | 需要夜间或无人值守执行。默认关闭。 |
+| [`t3-autonomous-mode`](skills/t3-autonomous-mode/SKILL.md) | 无人值守时代为决策，并记录备选项与风险。打开本地审计面板，逐类确认决策，并管理可撤销的[长期授权](references/standing-rules.md)。 | 需要夜间或无人值守执行，或不想再被反复询问某类决策。默认关闭。 |
 
 ## 快速开始与安装
 

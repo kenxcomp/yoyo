@@ -1,11 +1,11 @@
 ---
 name: t3-autonomous-mode
-description: Explicitly enable, inspect, run hourly patrols for, or disable T3 Code Autonomous / Overnight Mode ("自主模式"). Never active by default; schedules a 1-hour anti-drop patrol, executes the most appropriate recommended option across ALL decision gates without stopping for risk (keeping objective PR readiness/whitelist checks), records ALL available options considered at decision time (`availableOptions[]`) with transparent risk tagging, and emits a structured Chinese audit report on disable.
+description: Explicitly enable, inspect, run hourly patrols for, or disable T3 Code Autonomous / Overnight Mode ("自主模式"). Never active by default; schedules a 1-hour anti-drop patrol, executes the most appropriate recommended option across ALL decision gates without stopping for risk (keeping objective PR readiness/whitelist checks), records ALL available options considered at decision time (`availableOptions[]`) with transparent risk tagging, and emits a structured Chinese audit report on disable. Also opens the local audit panel, where the user confirms decisions by category, copies correction prompts and manages standing auto-approve rules ("不再询问").
 ---
 
 # T3 Autonomous / Overnight Mode (`t3-autonomous-mode`)
 
-Opt-in unattended governance mode for T3 Code branch orchestration. **NEVER enable silently or by default** — activate ONLY on explicit user request (e.g. "enable autonomous mode" / "开启自主模式"). When `ACTIVE=0`, all workflows keep 100% existing manual fail-closed behavior. **Language boundary**: all inter-agent autonomous patrol prompts, `group submit` commands, and Dispatcher/worker interactions MUST stay in **English**; only the Coordinator's user-facing summaries and audit report (`REPORT_FILE`) communicate in the user's language.
+Opt-in unattended governance mode for T3 Code branch orchestration. **NEVER enable silently or by default** — activate ONLY on explicit user request (e.g. "enable autonomous mode" / "开启自主模式"). When `ACTIVE=0`, workflows ask the user, except for a decision category the user has approved in advance with a standing rule (Operation 5). **Language boundary**: all inter-agent autonomous patrol prompts, `group submit` commands, and Dispatcher/worker interactions MUST stay in **English**; only the Coordinator's user-facing summaries and audit report (`REPORT_FILE`) communicate in the user's language.
 
 > **Plugin Root & Machine Contract Reference**: resolve `PLUGIN_ROOT` via `../../` from this `SKILL.md`'s real path (`AUTO_STATE="$PLUGIN_ROOT/scripts/t3-autonomous-state.sh"`). Read `<PLUGIN_ROOT>/references/autonomous-mode-protocol.md` for exact `evaluate-risk` / `record-decision` / `queue-pending` JSON schemas, `schedule_task` (and ACP fallback) payloads, and the hourly patrol prompt template.
 
@@ -59,4 +59,16 @@ Run `bash "$AUTO_STATE" report [--group "$GROUP_ID" --target-ref "$TARGET_REF"] 
      --schedule-cleanup-status "<deleted|not-found|failed|none>" \
      --schedule-cleanup-note "<detail>" --active-threads-file "$THREADS_JSON"
    ```
-4. **Context-safe delivery (file link, NOT full paste)**: NEVER dump the full report body into chat! Reply to the user in the user's language with a concise 4–6 line summary (session ID, total decisions and high/medium/low risk counts, Checklist B physical blocker count, patrol count, and schedule cleanup receipt — prominently warning with `SCHEDULED_TASK_ID` if `failed`) plus a clickable Markdown link `[Full Autonomous Audit Report (<SESSION_ID>.md)](<REPORT_FILE>)` so the user clicks to inspect the full report (with every decision's full option list and evidence) directly in T3 Code's file viewer.
+4. **Context-safe delivery (file link, NOT full paste)**: NEVER dump the full report body into chat! Reply to the user in the user's language with a concise 4–6 line summary (session ID, total decisions and high/medium/low risk counts, Checklist B physical blocker count, patrol count, and schedule cleanup receipt — prominently warning with `SCHEDULED_TASK_ID` if `failed`) plus a clickable Markdown link `[Full Autonomous Audit Report (<SESSION_ID>.md)](<REPORT_FILE>)` so the user clicks to inspect the full report (with every decision's full option list and evidence) directly in T3 Code's file viewer. Link `HTML_REPORT_FILE` next to it. When `HTML_REPORT_STATUS=failed`, say that the offline page is missing and that autonomous mode is off.
+5. Then open the audit panel (Operation 5) so the user can review the decisions. `disable` never starts it.
+
+### 5. Audit Panel & Standing Rules (`open audit panel` / `manage standing rules`)
+1. Open the panel in T3's Browser. Use `--rules-only` when the user only wants to manage rules:
+   ```bash
+   bash "$AUTO_STATE" panel [--session "$SESSION_ID" | --rules-only] [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --t3-preview
+   ```
+   Pass the printed `url` to `preview_open`. If T3's Browser is unavailable, run `python3 -B "$PLUGIN_ROOT/scripts/t3-autonomous-panel.py" open-external --url "$URL"`. Never print the URL in a report, commit or PR: it carries an access token.
+2. **Only the user operates the panel.** Agents never click Confirm or a rule control, never call its write API and never edit `standing/rules.json`. The CLI can revoke a rule when the user asks for it, but cannot create one.
+3. With `ACTIVE=0`, a rule can decide one category. Read `<PLUGIN_ROOT>/references/standing-rules.md` before using it. `STANDING_MATCH=1` from `evaluate-risk` is not permission. A `choice` receipt covers no merge, CR, stage or plan gate.
+4. No rule covers a PR merge, destructive Git, a production release, human credentials, separate-task creation, or the categories `general-decision` and `uncertain-risk`. Ask the user.
+5. If you hold a session enabled with `--scope`, use that session. Never call a standing command.

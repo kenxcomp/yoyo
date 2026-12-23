@@ -1,7 +1,5 @@
 # Standing Auto-Approve Rules and Audit Panel: Machine Contract v1
 
-> **Not active yet.** The commands below refuse until the engines that implement them are installed.
-
 A standing rule lets the user approve one decision category in advance, for one project or for all projects.
 It applies only while no autonomous session is active. A rule stores no answer. Each decision is described by a
 *dossier*, and the engine runs exactly the typed action of the dossier's recommended option.
@@ -13,6 +11,18 @@ It applies only while no autonomous session is active. A rule stores no answer. 
 
 `<base>` is `${T3_AUTONOMOUS_STATE_DIR:-$HOME/.config/t3-workflow/autonomous}`. `<projectKey>` is the `PROJECT_KEY`
 printed by `t3-autonomous-state.sh path`.
+
+### At a decision gate
+
+1. While a session is active (`ACTIVE=1`), follow `/t3-autonomous-mode`. Standing rules do not apply.
+2. Otherwise write a dossier with every real option and pick the option you would recommend to the user.
+3. Submit it once through the engine that owns the gate:
+   - the four CR commands: `t3-cr-state.sh <command> --standing-decision FILE FP`
+   - a grouped decision, plan approval or stage advance: `t3-flow.py group submit --decision FILE`
+   - an ungrouped plan approval or stage advance: `advance-subject`, then `record-standing-decision`, then `advance-check`
+   - any other local choice, including a CR outcome that runs no command: `record-standing-decision`
+4. On success, do exactly the recommended action and pass on the note. On any refusal, ask the user as before. Do not
+   reword the dossier or change its category to obtain a match.
 
 ---
 
@@ -103,7 +113,7 @@ Each action is a closed object.
 
 ## 3. Files
 
-Directories are `0700` and files `0600`. An owned project directory with a wider mode is tightened. A symlink, a
+Directories are `0700` and files `0600`. An owned project or `reports/` directory with a wider mode is tightened. A symlink, a
 foreign owner or a location inside a checkout of the project is refused before anything is created.
 
 | Path under `<base>` | Schema |
@@ -123,7 +133,8 @@ foreign owner or a location inside a checkout of the project is refused before a
 
 - A project rule wins over a global rule for the same category.
 - A move between scopes keeps the rule ID and raises its revision by one. A rule created after a revocation has a new ID.
-- An entry for a category without permitted kinds never matches, even when it was written by hand.
+- An entry for a category without permitted kinds never matches. Written by hand, it makes the whole file invalid, so
+  no rule applies and the panel shows the error until the entry is removed.
 - `digest` below means the SHA-256 of the exact bytes of `rules.json`, or `absent` when the file does not exist.
 - `auditId` is `"SA-"` plus the first 32 hex digits of the SHA-256 of the canonical JSON
   `{"identity": …, "path": …}` (sorted keys, no spaces, UTF-8). `path` is `group`, `cr` or `ungrouped`. A repeated operation reuses its receipt.
@@ -233,6 +244,7 @@ lock of this order from another process.
 
 `scripts/t3-autonomous-panel.py serve [--repo DIR] [--session ID | --rules-only] [--group ID] [--target-ref REF]
 [--coordinator ID] [--scope KEY] [--idle SECONDS]` runs in the foreground and prints `http://127.0.0.1:PORT/#TOKEN`.
+`open` takes the same options, starts `serve` in the background and is what `t3-autonomous-state.sh panel` calls.
 `open-external --url URL` opens a valid panel URL in the system browser.
 `snapshot --session ID [--repo DIR] [--group ID] [--target-ref REF] [--coordinator ID] [--scope KEY] [--output FILE]`
 writes the offline page and prints `HTML_REPORT_FILE=<path>`.
@@ -253,7 +265,7 @@ Every request needs exactly one matching `Host`. API requests need `X-Panel-Toke
                                 "correctionPrompt"}]}],
  "pendingDecisions": [...], "patrols": [...], "schedule": {...},
  "rules": {"digest", "error": null|text, "items": [the rows of `rules list`]},
- "audits": {"total", "offset", "limit", "items": [projection]}}
+ "audits": {"total", "offset", "limit", "items": [projection], "error": null|text}}
 ```
 
 `POST /api/action` accepts:
@@ -270,8 +282,18 @@ Every request needs exactly one matching `Host`. API requests need `X-Panel-Toke
   Confirm that does not list exactly the category's current decisions and digests.
 - 400: an unknown action or field, an ineligible category, or `rule.create` for a category that is not in the displayed
   session, in a scoped session or without a session.
+- `audits.error` counts damaged receipts, which are left out of `items`.
 - `correctionPrompt` contains the session, decision ID, category, choice, rationale and evidence as JSON strings inside
   a block labelled as untrusted.
 
 The offline page has no script, `style` attribute, button, link target or external reference. Its policy is
 `default-src 'none'; style-src 'sha256-…'; base-uri 'none'; form-action 'none'`.
+
+## 7. Compatibility
+
+- Installations must not mix versions. An older `enable` does not take `project_enable`.
+- Older group code can claim and reject a standing command, but never permits or runs it. Before going back to an older
+  release, complete or reject every open standing command. `group board` lists them.
+- An older release counts a standing `ack-rules` acknowledgement as pending again in `PENDING_HUMAN_ROUNDS`. Only that
+  count is wrong. No gate reopens.
+- To stop all standing approvals at once, revoke the rules or move `standing/rules.json` aside.

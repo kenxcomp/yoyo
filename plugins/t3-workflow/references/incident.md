@@ -6,6 +6,10 @@ For decision.required include summary, options (2–8 strings), recommendation, 
 summary with recovery conditions. For failed include summary and boolean retryable. Write all incident
 fields (`summary`, `options`, `recommendation`) in English (the coordinator translates for the user).
 Include user-visible impact and trade-offs first, then the technical location and evidence in the summary. Do not include secrets.
+With decision.required also include `decisionCategory`, `decisionEffects` and `optionActions` when the category is listed in
+[standing-rules.md](standing-rules.md), section 1. `decisionEffects` is `[]`, or every effect any option has. `optionActions` has one
+entry per option in order: `approve-plan` for the option that approves the plan, otherwise `other`. Describe the
+decision as it is. Never pick a category because it might have a rule. Without these fields only the user can resolve the pause.
 If startup failed before state initialization, use the current command's v, task, request, stage plus actual
 HEAD and evidenceRef "incident" and the fields above, validate with `validate event FILE`. Report through
 the selected result channel once. In orchestrated mode (`t3-branch-coordinator` / `t3-branch-dispatcher`),
