@@ -290,11 +290,12 @@ class PanelCLI:
         ):
             for value in values:
                 cases[f"{key}={value!r}"] = {"target": dict(target, **{key: value})}
+        depth = 1_000_000  # Newer Python versions limit JSON depth by stack size, not by a fixed count.
         strict_json = {
             "duplicate root key": '{"url":' + json.dumps(url) + ',"url":' + json.dumps(url) + '}',
             "duplicate target key": '{"target":' + json.dumps(target)[:-1] + ',"port":49152}}',
             "malformed JSON": '{"url":' + json.dumps(url),
-            "excessive nesting": json.dumps({"url": url})[:-1] + ',"extra":' + '[' * 2000 + '0' + ']' * 2000 + '}',
+            "excessive nesting": json.dumps({"url": url})[:-1] + ',"extra":' + '[' * depth + '0' + ']' * depth + '}',
         }
         errors = {}
         for label, wire in {**{key: json.dumps(value) for key, value in cases.items()}, **strict_json}.items():
@@ -443,7 +444,6 @@ class Launch(unittest.TestCase):
                     f"http://127.0.0.1:80/#{TOKEN}\n"):
             with self.subTest(bad), self.assertRaises(ValueError):
                 loopback.panel_url(bad, "测试面板")
-
 
     def test_panel_url_preserves_either_loopback_host(self):
         for host in ("127.0.0.1", "localhost"):
