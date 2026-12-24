@@ -4,6 +4,8 @@ Read this file **ONLY** when operating in **`non-shared-legacy`** mode (`I-3`, `
 
 ## Legacy Dispatch (`t3_thread_launch`)
 
+> **Sidebar**: this mode launches Workers from the Coordinator. On entry run `pin`, before each launch run `stage`, and after the launch is recorded run `place` for the Worker and `pin` for this thread, all without `--group`, per [sidebar.md](sidebar.md) section 3. These calls are best effort.
+
 1. For legacy local `v1` three-stage or Standard tasks, follow [communication.md](communication.md) (legacy `prepare -> launch -> bind -> consume` without `--group` flags). Keep `COORDINATOR_THREAD_ID` as `--coordinator` and resolve a fresh `HOST` batch via `panel.py batch` with `--roles HOST` (omitting `--group`).
 2. For Small Direct, existing unbound tasks, or non-shared environments, keep a unique `clientRequestId` (reused on transport error) and use only the applicable legacy card from [coordinator-templates.md](coordinator-templates.md) Section B. Never switch transport mid-request.
 3. Workspace strategy:

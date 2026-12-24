@@ -85,7 +85,7 @@ hook 的具体作用、`T3_FLOW_AUTO_DELIVER=0`，以及 `.t3-test-policy.json` 
 
 旧版工作流状态和 `T3_MODEL_SNAPSHOT` 会被当作范围提示。早期版本不区分固定项与默认值；恢复旧任务时，只用 `--override` 带入明确确认过的选择，并尽量使用原面板任务 ID。T3 handoff 只在启动时参考新线程角色。
 
-[技能](skills/t3-model-settings/SKILL.md)会调用 T3 的浏览器工具。在 shell 中直接运行 `panel.py open` 会使用系统浏览器；`--t3-preview` 返回供 `preview_open` 使用的私有 JSON，`--no-browser` 只返回私有链接。请保持完整的回环 URL。
+[技能](skills/t3-model-settings/SKILL.md)会调用 T3 的浏览器工具。在 shell 中直接运行 `panel.py open` 会使用系统浏览器；`--t3-preview` 返回供 `preview_open` 使用的私有 JSON（含 `environment-port` 目标），`--no-browser` 只返回私有链接。请保持完整的回环 URL。
 
 运行 `python3 -B -m unittest discover -s plugins/t3-workflow/model-settings` 验证设置与原生适配器。用 Node.js 22.7+ 运行 `node --test plugins/t3-workflow/model-settings/test_i18n.mjs` 检查浏览器语言选择与翻译标签。面板本身不需要 Node.js。
 
@@ -142,6 +142,10 @@ t3-branch-coordinator (Free Main Window: interview, UI sign-off, confirmation ca
 Git 公共目录中保存一份私有的 `t3-flow-v1` 派发台账，按统筹线程和任务区分，包含工作区绑定和回执哈希。恢复期间请保留它。该辅助脚本不会向服务器发送任何内容。统计范围与清理方式见[可观测性](references/observability.md)，另见[架构决策](../../docs/agent-architecture.md)。
 
 </details>
+
+### T3 侧边栏
+
+统筹线程始终置顶。各仓库的调度线程和工作线程统一收进一个可折叠的共享分组 **Background · Dispatchers & Workers**。调度线程空闲时会自动收起（settle），工作线程在清理结果通过验证后归档。想整理已有线程时，让统筹线程整理侧边栏即可：它会先给出计划，没有工作流记录的线程一律不动。详见[侧边栏说明](references/sidebar.md)。
 
 ## 观测、持久状态与自主模式
 

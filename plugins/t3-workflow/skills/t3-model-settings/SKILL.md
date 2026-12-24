@@ -35,7 +35,7 @@ python3 "$PANEL" open --t3-preview --repo "$REPO_ROOT" --thread "$COORDINATOR_TH
   --task "$MODEL_TASK_ID" --scope project --capabilities "$CAPS_JSON"
 ```
 
-3. Pass that object unchanged to `preview_open` in this thread. It requests a visible new tab without replacing the user's page. Keep the complete `url`, including its fragment. Do not use an environment-port target, rewrite `127.0.0.1` to `localhost` or embed an iframe. The panel requires its original origin.
+3. Pass that object unchanged to `preview_open` in this thread. It requests a visible new tab without replacing the user's page. It holds an `environment-port` target whose `path` carries the access token. Keep the target complete, do not print it, and do not embed an iframe. The panel accepts `localhost` and `127.0.0.1` on its own port only.
 4. On the returned tab, use `preview_wait_for` with selector `#editor:not([hidden]) #HOST0` and a 10-second timeout to confirm the settings loaded. Leave the working tab open for the user. Do not read or change their choices just to verify the panel.
 5. If the preview cannot open or load, follow the host's browser retry policy. Check the returned tab before retrying to avoid duplicates. Close only a failed tab you created and still control. To fall back locally, pipe the **original launch JSON** via stdin to `python3 "$PANEL" open-external`. This reuses the same service. Never run a second `open` for fallback. Report the fallback or any failure. A launcher or configuration error needs to be reported directly.
 

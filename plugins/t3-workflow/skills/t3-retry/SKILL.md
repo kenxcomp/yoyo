@@ -29,7 +29,7 @@ A stage handoff, a failed check or an interrupted transport never automatically 
      --prompt "$ORIGINAL_REQUEST" --label "$LABEL"
    ```
 3. **Interactive Retry Panel (recommended for batch model selection & adoption)**:
-   Save live `capabilities` and `recentRuns` to private temporary files outside the checkout, launch with `--t3-preview` (checking `preview_status` first; fall back to `open-external` or `--no-browser` if T3 Browser is unavailable), pass the JSON unchanged to `preview_open`, and remove temporary files afterward. Only pass `--origin` + `--origin-run-id` from the **same** verified run entry (and omit `@$RUN_EFFORT` whenever that run's effort is not directly confirmed, so current thread effort is never attributed to a historical run):
+   Save live `capabilities` and `recentRuns` to private temporary files outside the checkout, launch with `--t3-preview` (checking `preview_status` first; fall back to `open-external` with the same JSON on stdin, or `--no-browser`, if T3 Browser is unavailable), pass the `environment-port` JSON unchanged to `preview_open`, and remove temporary files afterward. Only pass `--origin` + `--origin-run-id` from the **same** verified run entry (and omit `@$RUN_EFFORT` whenever that run's effort is not directly confirmed, so current thread effort is never attributed to a historical run):
    ```bash
    python3 -B "$RETRY" open --t3-preview --repo "$REPO_ROOT" --thread "$THIS_THREAD_ID" \
      --capabilities "$CAPS_JSON" --runs "$RUNS_JSON" \

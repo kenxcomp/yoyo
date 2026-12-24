@@ -125,3 +125,101 @@ not the cleanup run, or when `runCount` is higher than the ordinal at the end of
 - `skipped` uses the codes above and `subagent`, `settled_by_user`, `unrecorded_in_background`,
   `incomplete_coverage` and `unrelated_member`. A thread that needs nothing is not listed.
 - `coverage.missing` holds `{"environmentId", "projectId"}`, with a null project for a missing inventory.
+
+## 2. Shared steps
+
+```bash
+SIDEBAR="$PLUGIN_ROOT/scripts/t3-sidebar.py"
+LIST="$(mktemp)"   # outside the checkout
+t3 thread list --project "$PROJECT_ID" --json > "$LIST"
+```
+
+- Save listings to private temporary files. Never print them into the conversation. Remove them after the run.
+- Without the `t3` CLI, or for another machine, save the `t3_thread_list` and `t3_thread_read` results instead, with that
+  machine's `environmentId`.
+- Always save a new listing just before a command. Do not reuse one from an earlier step.
+- On a failed host call, report one short note and continue with the workflow. The "Thread groups" setting may be off.
+  Never launch a thread again because its placement failed.
+- Never write the background group's ID by hand. Use the `calls` output.
+
+## 3. Coordinator
+
+Before launching a Dispatcher, and only then:
+
+```bash
+python3 -B "$SIDEBAR" stage --thread "$CURRENT_THREAD_ID"
+```
+
+A loose Coordinator enters the background group for a moment, so T3 adds the new Dispatcher there and creates no other
+group. If the host refuses because the Coordinator is in another group, continue with the launch.
+
+After `bind-dispatcher`, and on every entry, re-entry and takeover, save a listing and run:
+
+```bash
+python3 -B "$SIDEBAR" pin --group "$GROUP_ID" --thread "$CURRENT_THREAD_ID" --listing "$LIST"
+python3 -B "$SIDEBAR" place --group "$GROUP_ID" --thread "$DISPATCHER_THREAD_ID" --listing "$LIST" \
+  --launched-by "$CURRENT_THREAD_ID"   # --launched-by only right after the launch
+```
+
+On `cannot_leave_group`, tell the user once that the tidy flow (section 6) can take the Coordinator out of its group.
+
+A `non-shared-legacy` Coordinator launches Workers itself. It runs `stage`, launches, records the launch as before, runs
+`place` for the Worker without `--group` and with `--launched-by`, then `pin` without `--group` for itself. It also runs
+that `pin` each time it enters legacy mode.
+
+## 4. Dispatcher
+
+- **Before the first launch in a turn:** `place --group "$GROUP_ID" --thread "$DISPATCHER_THREAD_ID" --listing "$LIST"`.
+- **After each Worker launch**, once it is durably recorded (`bind`, `group task-state` or `group remote-state`): the same
+  command for the Worker with `--launched-by "$DISPATCHER_THREAD_ID"`. Add `--environment` for a remote Worker.
+- **As the last step of every turn:** `idle --group "$GROUP_ID" --dispatcher "$DISPATCHER_THREAD_ID" --epoch "$EPOCH"`.
+  Execute its call only when `settle` is true. A later message wakes the thread again, so a settled Dispatcher is not a
+  dead one and never a reason to rotate.
+
+## 5. Archive a cleaned Worker
+
+Run this after `settle-cleanup --confirm-organized`, or at once when `freeze-cleanup` returns `cleanupIntent.settled: true`
+on recovery. In that case send nothing, bind nothing and do not settle again.
+
+1. In one shell command, save the thread and the listing, and run the guard:
+
+   ```bash
+   t3 thread show "$WORKER_THREAD_ID" --json > "$BEFORE" && t3 thread list --project "$PROJECT_ID" --json > "$LIST" &&
+   python3 -B "$SIDEBAR" archive-worker --group "$GROUP_ID" --task "$TASK_ID" --thread "$WORKER_THREAD_ID" \
+     --read "$BEFORE" --listing "$LIST"
+   ```
+
+2. If it returns a call, make it the next host call.
+3. Only if that call succeeded, save the thread to `$AFTER` and run
+   `archive-check --thread "$WORKER_THREAD_ID" --before "$BEFORE" --after "$AFTER"`. If it returns `unarchive`, execute it
+   and report that the last message to this Worker was cancelled and must be sent again.
+4. Run `group complete` for `task.settle`, whatever the archive returned. Never retry a refused archive in the same turn.
+
+Limits:
+
+- T3 has no conditional archive. A message accepted between the read and the archive is cancelled. Step 3 finds it. If the
+  turn also stops before step 3, `archive-worker` reports it on recovery with `newer_run` and changes nothing.
+- A group command in another repository that names an archived Worker is refused with `thread_not_sendable`. Use
+  `unarchive` to restore the Worker.
+- Archiving also archives the Worker's side chats. `unarchive` restores them.
+
+## 6. Tidy existing threads
+
+Only on the user's request, in the Coordinator. It can be repeated at any time.
+
+1. **Collect.** Write one inventory file per environment from `t3_project_list` (all pages) and `t3_environment_links`.
+   For each project save an envelope:
+   `t3 thread list --project "$P" --json | python3 -B "$SIDEBAR" envelope --environment local --project "$P" > "$FILE"`.
+   For a linked machine pipe an array of all its `t3_thread_list` pages instead.
+2. **Plan.** Run `tidy` and save its output. Show the user the counts for pin, move and archive, the groups in `leaves`,
+   the threads in `skipped` with their reasons, and missing coverage. List each `confirm` group by name with its members,
+   say that these threads would leave it, and ask for each group.
+3. **Execute** after the user agrees, in the order of the plan. For each item change to its `cwd`, save the listings it
+   names, and run its `args` with `--listing`. For an item of a group that the user confirmed, save a new inventory and new
+   envelopes for everything in it, and add `CONFIRM`. Then execute the returned calls. If `ungroup` fails, skip the rest
+   of that item. Run an `archive` item through all steps of section 5.
+4. **Repeat** from step 1 with `--done` for every earlier plan of this run. Stop when `items` and `confirm` are empty.
+   Report each failure once. Threads that failed are tried again in a later run without `--done`.
+
+Tidy never touches a thread without a workflow record. Such threads in the background group are listed by title for the
+user to drag out.
