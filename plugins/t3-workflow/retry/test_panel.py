@@ -14,11 +14,13 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "model-settings"))
+sys.path.append(str(ROOT / "tests"))
 
 from retry.panel import RetryPanelApp, server_for
 from retry.snapshots import _git
 from retry.store import RetryStore
 from settings import catalog
+from test_webpanel import PanelCLI
 
 
 CAPS = {
@@ -86,6 +88,25 @@ class RetryPanelTests(unittest.TestCase):
         req = Request(self.base + path, data=data, headers=headers, method="POST" if body is not None else "GET")
         with urlopen(req, timeout=5) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def cli(self):
+        env = {key: value for key, value in os.environ.items() if not key.startswith(("GIT_", "T3_"))}
+        env["XDG_CONFIG_HOME"] = str(self.home / ".config")
+        return PanelCLI(self, ROOT / "scripts/t3-retry.py", self.repo, env)
+
+    def test_A2_cli_preview_roundtrip(self):
+        self.cli().assert_preview_roundtrip("--thread", "preview-thread", "--capabilities", "-", "--idle", "30",
+                                            stdin=json.dumps(CAPS))
+
+    def test_A2_cli_plain_urls(self):
+        self.cli().assert_plain("--thread", "preview-thread", "--capabilities", "-", "--idle", "30",
+                                stdin=json.dumps(CAPS))
+
+    def test_A2_cli_external_payloads(self):
+        self.cli().assert_external_payloads()
+
+    def test_A2_cli_external_refuses_invalid_stdin(self):
+        self.cli().assert_refusals()
 
     def test_security_blind_redaction_origin_preservation_and_panel_flow(self):
         with self.assertRaises(HTTPError) as ctx:

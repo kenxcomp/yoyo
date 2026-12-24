@@ -11,6 +11,7 @@ import threading
 from urllib.parse import urlsplit
 
 from fixtures.standing.support import CATEGORY, HOSTILE, SCRIPTS, Sandbox, fields, rule, tree
+from test_webpanel import PanelCLI, preview_target
 
 PANEL = SCRIPTS / "t3-autonomous-panel.py"
 
@@ -117,13 +118,48 @@ class AutonomousPanel(Sandbox):
                         pass
 
         self.addCleanup(terminate_server)
-        preview = self.read_json(self.auto("panel", "--session", sid, "--t3-preview"))
+        result = self.good(self.auto("panel", "--session", sid, "--t3-preview"))
+        self.assertEqual(len(result.stdout.splitlines()), 1)
+        preview = json.loads(result.stdout)
         self.assertEqual({k: preview[k] for k in ("open", "reuseExistingTab")},
                          {"open": True, "reuseExistingTab": False})
-        url = urlsplit(preview["url"])
+        self.assertTrue("target" in preview, "shell preview must emit an environment-port target")
+        target = preview["target"]
+        url = urlsplit(f"http://127.0.0.1:{target['port']}{target['path']}")
+        self.assertEqual(preview, preview_target(url.port, url.fragment))
         self.assertEqual((url.scheme, url.hostname, url.path), ("http", "127.0.0.1", "/"))
         self.assertTrue(url.fragment)
         self.assertEqual(self.api(url)["session"]["sessionId"], sid)
+
+    def test_A2_cli_preview_roundtrip(self):
+        sid = self.enable()
+        cli = PanelCLI(self, PANEL, self.repo, self.env)
+        cli.assert_preview_roundtrip("--session", sid, "--idle", "30")
+
+    def test_A2_cli_plain_url(self):
+        sid = self.enable()
+        cli = PanelCLI(self, PANEL, self.repo, self.env)
+        cli.assert_plain("--session", sid, "--idle", "30", no_browser_supported=False)
+
+    def test_A2_foreground_server_exits_when_idle(self):
+        sid = self.enable()
+        result = self.good(self.run_command(*self.panel_command("--session", sid, "--idle", "1")))
+        lines = result.stdout.decode().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"^http://127\.0\.0\.1:[0-9]+/#[A-Za-z0-9_-]{43}$")
+
+    def test_A2_cli_external_payloads(self):
+        cli = PanelCLI(self, PANEL, self.repo, self.env)
+        cli.assert_external_payloads()
+
+    def test_A2_cli_external_retains_url_option(self):
+        cli = PanelCLI(self, PANEL, self.repo, self.env)
+        url = "http://127.0.0.1:49152/#" + "a" * 43
+        cli.assert_opens(url, "--url", url)
+
+    def test_A2_cli_external_refuses_invalid_stdin(self):
+        cli = PanelCLI(self, PANEL, self.repo, self.env)
+        cli.assert_refusals()
 
     def test_A2_A3_A4_confirm_lifecycle_and_correction(self):
         sid = self.enable()

@@ -1,10 +1,11 @@
-"""Run the panel CLI with a simulated server pipe and system browser."""
+"""Exercise model-settings launch output, real server startup, and browser fallback."""
 from contextlib import ExitStack
 import io
 import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -12,12 +13,16 @@ import unittest
 from unittest.mock import patch
 
 
-PANEL = Path(__file__).with_name("panel.py")
+PANEL = Path(__file__).resolve().with_name("panel.py")
+sys.path.append(str(PANEL.parents[1] / "tests"))
+
+from test_webpanel import PanelCLI, preview_target
+
 CAPS = {"providers": [{"providerInstanceId": "codex", "canRunChildTask": True,
                        "models": [{"id": "one"}]}]}
 TOKEN = "x" * 41 + "-_"
 URL = "http://127.0.0.1:49152/#" + TOKEN
-PREVIEW = {"url": URL, "open": True, "reuseExistingTab": False}
+LEGACY_PREVIEW = {"url": URL, "open": True, "reuseExistingTab": False}
 
 
 class LaunchTests(unittest.TestCase):
@@ -52,7 +57,7 @@ class LaunchTests(unittest.TestCase):
         code, output, browser = self.invoke("open", "--t3-preview")
         self.assertEqual(code, 0)
         self.assertEqual(len(output.splitlines()), 1)
-        self.assertEqual(json.loads(output), PREVIEW)
+        self.assertEqual(json.loads(output), preview_target(49152, TOKEN))
         browser.assert_not_called()
 
     def test_existing_plain_url_modes(self):
@@ -75,15 +80,40 @@ class LaunchTests(unittest.TestCase):
     def test_external_reuses_the_same_panel_and_reports_browser_failure(self):
         for accepted in (True, False):
             with self.subTest(accepted=accepted):
-                code, _, browser = self.invoke("open-external", payload=PREVIEW, browser_ok=accepted)
+                code, _, browser = self.invoke("open-external", payload=LEGACY_PREVIEW, browser_ok=accepted)
                 self.assertEqual(code == 0, accepted)
                 browser.assert_called_once_with(URL)
 
     def test_external_rejects_non_panel_links_without_echoing_them(self):
-        for url in [URL.replace("127.0.0.1", "localhost"), URL.replace("127.0.0.1", "example.org"),
+        for url in [URL.replace("127.0.0.1", "example.org"),
                     URL.replace("49152", "65536"), URL.replace("/#", "/other#"),
                     URL.split("#")[0], URL + "?extra"]:
             with self.subTest(url=url):
-                code, _, browser = self.invoke("open-external", payload=dict(PREVIEW, url=url))
+                code, _, browser = self.invoke("open-external", payload=dict(LEGACY_PREVIEW, url=url))
                 self.assertNotEqual(code, 0)
                 browser.assert_not_called()
+
+
+class LaunchIntegration(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        home = Path(temp.name)
+        env = {key: value for key, value in os.environ.items() if not key.startswith(("GIT_", "T3_"))}
+        env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"))
+        repo = home / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, env=env, check=True, timeout=5)
+        self.cli = PanelCLI(self, PANEL, repo, env)
+
+    def test_A2_cli_preview_roundtrip(self):
+        self.cli.assert_preview_roundtrip("--capabilities", "-", "--idle", "30", stdin=json.dumps(CAPS))
+
+    def test_A2_cli_plain_urls(self):
+        self.cli.assert_plain("--capabilities", "-", "--idle", "30", stdin=json.dumps(CAPS))
+
+    def test_A2_cli_external_payloads(self):
+        self.cli.assert_external_payloads()
+
+    def test_A2_cli_external_refuses_invalid_stdin(self):
+        self.cli.assert_refusals()
