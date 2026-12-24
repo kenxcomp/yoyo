@@ -167,6 +167,22 @@ class RepositoryCase(unittest.TestCase):
         return self.save({"environmentId": environment, "projects": projects, "complete": complete,
                           "linkedEnvironments": list(linked)})
 
+    def check(self, *, thread=None, rows=None, others=(), worker="W", task="t1"):
+        listing = self.listing(*(rows if rows is not None else [row("W", BG, settled=True)]))
+        return archive.archive_worker(self.load(), [self.load(r) for r in others], group_id=self.gid, task_id=task,
+                                      thread=worker, read=thread or read(), listing_paths=[listing])
+
+    def plan(self, *rows, done=(), limit=40, inventory=None, repos=None):
+        inventories = observations.load_inventories([inventory or self.inventory(self.repo)])
+        listings = observations.Listings()
+        listings.add_envelope(self.listing(*rows))
+        planner = tidy.Planner(tidy.load_repositories(repos or [self.repo]), listings,
+                               observations.coverage(inventories, listings))
+        return planner.plan(tidy.done_items(done), limit)
+
+    def show(self, plan):
+        return [(i["kind"], i["threadId"]) for i in plan["items"]]
+
 
 class RecordReadingTest(RepositoryCase):
     def names(self):
@@ -580,11 +596,6 @@ class DepartureTest(RepositoryCase):
 
 
 class ArchiveTest(RepositoryCase):
-    def check(self, *, thread=None, rows=None, others=(), worker="W", task="t1"):
-        listing = self.listing(*(rows if rows is not None else [row("W", BG, settled=True)]))
-        return archive.archive_worker(self.load(), [self.load(r) for r in others], group_id=self.gid, task_id=task,
-                                      thread=worker, read=thread or read(), listing_paths=[listing])
-
     def test_confirmed_cleanup_is_archived_once(self):
         self.cleaned_task()
         self.assertEqual(self.check(), {"calls": [layout.organize("archive", "W")], "reasons": []})
@@ -712,17 +723,6 @@ class ArchiveTest(RepositoryCase):
 
 
 class TidyTest(RepositoryCase):
-    def plan(self, *rows, done=(), limit=40, inventory=None, repos=None):
-        inventories = observations.load_inventories([inventory or self.inventory(self.repo)])
-        listings = observations.Listings()
-        listings.add_envelope(self.listing(*rows))
-        planner = tidy.Planner(tidy.load_repositories(repos or [self.repo]), listings,
-                               observations.coverage(inventories, listings))
-        return planner.plan(tidy.done_items(done), limit)
-
-    def show(self, plan):
-        return [(i["kind"], i["threadId"]) for i in plan["items"]]
-
     def test_an_inherited_group_keeps_its_coordinator_until_confirmation(self):
         self.task()
         rows = [row("L", "G"), row("D", "G"), row("W", "G")]
@@ -805,6 +805,157 @@ class TidyTest(RepositoryCase):
         self.assertEqual([i["args"] for i in plan["items"]],
                          [["pin", "--thread", "L0", "--group", self.gid], ["pin", "--thread", "legacy"]])
         self.assertEqual(self.plan(row("legacy", "G"), row("L0"))["items"], [])
+
+
+class CleanupBindingTest(RepositoryCase):
+    """A confirmed cleanup proves nothing about a Worker that no current record binds."""
+
+    def assert_only_reported(self):
+        with self.subTest("archive-worker"):
+            self.assertEqual(self.check(), {"calls": [], "reasons": ["binding_mismatch"]})
+        for group in (BG, None, "G"):
+            with self.subTest("tidy", group=group):
+                plan = self.plan(row("W", group, settled=True))
+                self.assertEqual((plan["items"], plan["confirm"], plan["counts"]["archive"]), ([], [], 0))
+                self.assertIn("binding_mismatch", plan["skipped"][0]["reasons"])
+        plan = self.plan(row("W"))
+        self.assertEqual(self.show(plan), [("move", "W")])
+        self.assertEqual(plan["skipped"][0]["reasons"], ["binding_mismatch", "not_settled"])
+
+    def test_an_explicit_cleanup_without_a_binding_is_not_archived(self):
+        self.submit("clean", "task.settle", taskId="t1", workerThreadId="W", payload={"worktreePath": "/tmp/wt-w"})
+        fence = {"group_id": self.gid, "dispatcher_thread": "D", "epoch": 1}
+        scope = {**fence, "command_id": "clean", "task_id": "t1"}
+        group_commands.claim(self.repo, **fence, command_id="clean")
+        group_commands.freeze_cleanup_intent(self.repo, **scope, worker_thread="W", expected_worktree="/tmp/wt-w")
+        group_commands.bind_cleanup_run(self.repo, **scope, cleanup_run_id=RUN)
+        group_commands.write_cleanup_receipt(
+            self.repo, group_id=self.gid, command_id="clean", worker_thread="W", receipt_data={
+                "worktreePath": "/tmp/wt-w", "gitStatusClean": True, "removedWorktrees": [], "deletedBranches": [],
+                "diskFreeSummary": "1Gi free", "taskId": "t1"})
+        for confirm in (False, True):
+            group_commands.settle_cleanup(self.repo, **scope, run_id=RUN, run_status="completed", run_idle=True,
+                                          confirm_organized=confirm)
+        group_commands.complete(self.repo, **fence, command_id="clean")
+        (use,) = self.load().uses
+        self.assertEqual((use.task["status"], use.intent["settled"], use.bindings), ("settled", True, set()))
+        self.assert_only_reported()
+        # The cleanup itself is finished, so the Dispatcher may settle.
+        self.assertTrue(records.idle(self.load(), self.gid, "D", 1)["settle"])
+
+    def test_a_lost_binding_is_not_archived(self):
+        for mode in ("local-direct-legacy", "local-v2"):
+            with self.subTest(mode=mode):
+                self.cleaned_task(transportMode=mode)
+                self.assertEqual(actions(self.check()), ["archive"])
+                with self.edit() as group:
+                    del group["tasks"]["t1"]["workerThreadId"]
+                self.assert_only_reported()
+
+
+class ContinuationCheckTest(RepositoryCase):
+    """The key is removed when the check is finished, so any object that is present is open work."""
+    CHECKS = (({}, "missing or not recognized"), ({"runId": "r1"}, "missing or not recognized"),
+              ({"state": None}, "missing or not recognized"), ({"state": 7}, "missing or not recognized"),
+              ({"state": "paused"}, "paused"), ({"state": "waiting"}, "waiting"))
+
+    def test_every_present_check_keeps_the_dispatcher_active(self):
+        for check, detail in self.CHECKS:
+            with self.subTest(check=check):
+                self.task(status="closed", pendingContinuationCheck=check)
+                result = records.idle(self.load(), self.gid, "D", 1)
+                self.assertEqual((result["settle"], result["calls"]), (False, []))
+                (work,) = result["openWork"]
+                self.assertEqual((work["kind"], work["id"]), ("continuation_check", "t1"))
+                self.assertIn(detail, work["detail"])
+
+    def test_every_present_check_blocks_the_archive(self):
+        for check, _detail in self.CHECKS:
+            self.cleaned_task(pendingContinuationCheck=check)
+            with self.subTest("archive-worker", check=check):
+                self.assertEqual(self.check(), {"calls": [], "reasons": ["task_open"]})
+            with self.subTest("tidy", check=check):
+                self.assertEqual(self.plan(row("W", BG, settled=True))["items"], [])
+                self.assertEqual(self.show(self.plan(row("W", settled=True))), [("move", "W")])
+
+    def test_null_means_absent(self):
+        self.cleaned_task(pendingContinuationCheck=None)
+        self.assertTrue(records.idle(self.load(), self.gid, "D", 1)["settle"])
+        self.assertEqual(actions(self.check()), ["archive"])
+
+
+class MachineNamesTest(RepositoryCase):
+    """A flow record is always local, so its host names this machine."""
+    OWN = "1c9f7c52-6f0e-4a3b-9d55-0f3b7a1f2e64"
+
+    def assert_local_orphan(self, repo):
+        with self.subTest("index"):
+            self.assertEqual(self.load(repo).index.kinds(("local", "W")), {records.ORPHAN})
+        for environment in ((), ("--environment", self.OWN)):
+            with self.subTest("place", environment=environment):
+                result = self.cli("place", "--thread", "W", *environment, "--listing", self.listing(row("W")), cwd=repo)
+                self.assertEqual(result["calls"], [layout.group("W")])
+        with self.subTest("tidy"):
+            (item,) = self.plan(row("W"), repos=[repo])["items"]
+            self.assertEqual((item["kind"], item["threadId"], item["environmentId"]), ("move", "W", "local"))
+            self.assertNotIn("--environment", item["args"])
+
+    def test_a_version_1_record_with_a_stored_environment_is_local(self):
+        repo = self.new_repo("ungrouped")
+        self.flow("legacy", "v1", repo, thread="W", host=[self.OWN, "p1"])
+        self.assert_local_orphan(repo)
+        # The orphan also blocks the archive of a Worker that a group binds without an environment.
+        self.flow("legacy", "v1", thread="W", host=[self.OWN, "p1"])
+        self.cleaned_task()
+        self.assertEqual(self.check()["reasons"], ["orphan_record"])
+
+    def test_an_orphan_version_2_record_with_a_stored_environment_is_local(self):
+        repo = self.new_repo("orphaned")
+        self.flow("group-g-000000000000", "gone", repo, version=2, groupId="g-000000000000",
+                  groupScopeId="group-g-000000000000", writerRole="dispatcher", thread="W", host=[self.OWN, "p1"])
+        self.assert_local_orphan(repo)
+
+    def test_a_bound_record_with_a_stored_environment_is_local(self):
+        flow = {"thread": "W", "run": "r1", "worker": "/tmp/wt-w", "host": [self.OWN, "p1"]}
+        self.task(worker=None, transportMode="local-v2")
+        self.flow_v2("t1", **flow)
+        for environment in ((), ("--environment", self.OWN)):
+            with self.subTest("place", environment=environment):
+                result = self.cli("place", "--group", self.gid, "--thread", "W", *environment,
+                                  "--listing", self.listing(row("W")))
+                self.assertEqual((result["calls"], result["reasons"]), ([layout.group("W")], []))
+        with self.subTest("tidy"):
+            self.assertEqual(self.show(self.plan(row("W"))), [("move", "W")])
+        # freeze-cleanup copies the environment of the flow host.
+        self.cleaned_task(worker=None, transportMode="local-v2", intent={"workerThreadId": "W",
+                                                                         "environmentId": self.OWN})
+        self.flow_v2("t1", **flow, event="task.completed")
+        with self.subTest("archive-worker"):
+            self.assertEqual(self.check(), {"calls": [layout.organize("archive", "W")], "reasons": []})
+        with self.subTest("tidy archive"):
+            self.assertEqual(self.show(self.plan(row("W", BG, settled=True))), [("archive", "W")])
+        # An open command that names this machine by the same ID reaches the Worker.
+        self.submit("other", "task.settle", taskId="t2", workerThreadId="W",
+                    payload={"worktreePath": "/tmp/other", "environmentId": self.OWN})
+        self.assertEqual(self.check()["reasons"], ["open_command"])
+
+    def test_a_remote_worker_stays_remote(self):
+        self.flow("legacy", "v1", thread="V", host=[self.OWN, "p1"])
+        self.task(environmentId="env-2", transportMode="remote-legacy")
+        self.assertEqual(self.load().index.kinds(("local", "W")), set())
+        listing = self.listing(row("W"), environment="env-2")
+        place = ("place", "--group", self.gid, "--thread", "W")
+        self.assertEqual(self.cli(*place, "--environment", "env-2", "--listing", listing)["calls"],
+                         [layout.group("W", "env-2")])
+        self.assertEqual(self.cli(*place, "--listing", self.listing(row("W")))["reasons"], ["not_recorded"])
+        plan = self.cli("tidy", "--inventory", self.inventory(self.repo), "--threads", listing)
+        self.assertEqual([(i["environmentId"], i["args"][-2:]) for i in plan["items"]],
+                         [("env-2", ["--environment", "env-2"])])
+        self.cleaned_task(environmentId="env-2", transportMode="remote-legacy", intent={"environmentId": "env-2"})
+        listing = self.listing(row("W", BG, settled=True), environment="env-2")
+        result = self.cli("archive-worker", "--group", self.gid, "--task", "t1", "--thread", "W",
+                          "--read", self.save({"thread": read()}), "--listing", listing)
+        self.assertEqual((result["calls"], result["reasons"]), ([layout.organize("archive", "W", "env-2")], []))
 
 
 if __name__ == "__main__":

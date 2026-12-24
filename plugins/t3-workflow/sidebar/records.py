@@ -25,8 +25,6 @@ from communication.groups import overlay_v2_task, task_is_open
 from . import layout
 
 FLOW_DIR_NAME = "t3-flow-v1"
-# The states that communication/drift.py reports as pending_continuation_check.
-LIVE_CONTINUATION_STATES = ("waiting", "wait_timeout_no_next", "host_wait_unsupported", "terminal_error")
 ADVISORY_DRIFT = ("worktree_probe_error", "stop_breaker_tripped", "stop_breaker_tripped_group",
                   "kenotex_completed_without_report")
 
@@ -71,8 +69,12 @@ def _objects(data, name, kind=dict):
 
 
 def environment_of(value, own):
-    """`local`, an empty value and the group's own environment all mean this machine."""
+    """`local`, an empty value and each of the repository's `environments` all mean this machine."""
     return layout.LOCAL if not value or value == layout.LOCAL or value in own else value
+
+
+def _flow_host(record):
+    return (record.get("host") or [None])[0]
 
 
 def _check_group(data, path):
@@ -143,10 +145,10 @@ class Use:
     flow: dict
 
     def __post_init__(self):
-        own = {self.group.get("environment")}
+        own = self.repository.environments
         self.task = overlay_v2_task(self.entry, self.flow)
         self.intent = self.entry.get("cleanupIntent") or {}
-        flow_host = (self.flow.get("host") or [None])[0]
+        flow_host = _flow_host(self.flow)
         home = environment_of(self.entry.get("environmentId") or flow_host, own)
         bound = [(home, self.entry.get("workerThreadId")), (home, self.entry.get("remoteThreadId")),
                  (environment_of(flow_host or self.entry.get("environmentId"), own), self.flow.get("thread"))]
@@ -163,9 +165,11 @@ class Use:
         found = []
         if self.entry.get("awaitingRemoteRecheck"):
             found.append(("remote_recheck", "the remote Worker must be checked again"))
-        check = self.entry.get("pendingContinuationCheck") or {}
-        if check.get("state") in LIVE_CONTINUATION_STATES:
-            found.append(("continuation_check", check["state"]))
+        check = self.entry.get("pendingContinuationCheck")
+        if check is not None:
+            # communication/reconcile.py removes the key when the check is finished. It writes no finished state.
+            state = check.get("state")
+            found.append(("continuation_check", state if _is_text(state) else "the state is missing or not recognized"))
         if self.intent and self.intent.get("settled") is not True:
             found.append(("cleanup", "cleanup was requested and is not settled"))
         return found
@@ -185,9 +189,11 @@ class Repository:
     def find(self, group_id):
         return next((g for g in self.groups if g["groupId"] == group_id), None)
 
-    @property
+    @cached_property
     def environments(self):
-        return {g.get("environment") for g in self.groups}
+        """The names of this machine. A flow record is always local, so its host is one of them. Valid once
+        the groups and flow records are read."""
+        return {g.get("environment") for g in self.groups} | {_flow_host(record) for _name, record in self.flows}
 
     @cached_property
     def index(self):
@@ -314,7 +320,7 @@ class Index:
             for environment, thread in sorted(use.threads):
                 self._add(environment, thread, Role(WORKER, repository, use.group, use))
         for record in repository.orphans:
-            environment = environment_of((record.get("host") or [None])[0], repository.environments)
+            environment = environment_of(_flow_host(record), repository.environments)
             self._add(environment, record.get("thread"), Role(ORPHAN, repository))
         for _name, record in repository.flows:
             if record["version"] == 1:

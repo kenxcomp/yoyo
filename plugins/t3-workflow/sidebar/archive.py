@@ -21,8 +21,8 @@ def cleanup_failures(use):
     _add(reasons, "task_open", use.task.get("status") != "settled" or use.is_open or bool(use.leftovers()))
     _add(reasons, "cleanup_unconfirmed", intent.get("settled") is not True or not intent.get("cleanupRunId"))
     if intent:
-        _add(reasons, "binding_mismatch", intent.get("taskId") != use.task_id
-             or any(key != use.cleaned for key in use.bindings))
+        # No binding is a mismatch too: a cleanup can name a Worker that no current record binds.
+        _add(reasons, "binding_mismatch", intent.get("taskId") != use.task_id or use.bindings != {use.cleaned})
     return reasons
 
 
@@ -39,7 +39,7 @@ def _command_environment(repository, group, command, frozen):
     payload = frozen.get("payload")
     value = payload.get("environmentId") if isinstance(payload, dict) else None
     if value:
-        return records.environment_of(value, {group.get("environment")})
+        return records.environment_of(value, repository.environments)
     for use in repository.uses:
         if use.group is group and use.task_id == command.get("taskId") and use.threads:
             return min(use.bindings or use.threads)[0]
