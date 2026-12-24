@@ -741,6 +741,10 @@ class TidyTest(RepositoryCase):
         self.cleaned_task()
         first = self.plan(row("W", "G", settled=True), row("L", pinned=True))
         self.assertEqual((first["items"], self.show(first["confirm"][0])), ([], [("move", "W")]))
+        self.assertEqual(first["counts"], {"pin": 0, "move": 1, "archive": 1})
+        # When the move failed, this run has no work left for the Worker.
+        failed = self.plan(row("W", "G", settled=True), row("L", pinned=True), done=[first])
+        self.assertEqual((failed["confirm"], failed["counts"]), ([], {"pin": 0, "move": 0, "archive": 0}))
         listing, inventory = self.listing(row("W", "G", settled=True)), self.inventory(self.repo)
         item = first["confirm"][0]["items"][0]
         self.assertEqual(self.cli(*item["args"], "--listing", listing)["calls"], [])

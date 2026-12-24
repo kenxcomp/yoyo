@@ -266,8 +266,15 @@ class SidebarFixture(unittest.TestCase):
         return boot["groupId"]
 
     def bind(self, gid, dispatcher=DISPATCHER, *, repo=None, extra=()):
-        return self.flow("group", "bind-dispatcher", "--group", gid, "--dispatcher", dispatcher,
-                         "--no-send", *extra, repo=repo)
+        bound = self.flow("group", "bind-dispatcher", "--group", gid, "--dispatcher", dispatcher,
+                          "--no-send", *extra, repo=repo)
+        # The Coordinator sends dispatcher.init and acknowledges it. An unacknowledged one is open work.
+        record = group_store.find_group(repo or self.repo, group_id=gid)
+        for item in record["outbox"]:
+            if item["kind"] == "dispatcher.init" and not item["acked"]:
+                self.flow("group", "pending-deliveries", "--group", gid, "--ack", item["outboxId"],
+                          "--no-send", repo=repo)
+        return bound
 
     def close(self, gid, *, lead=LEAD, repo=None):
         return self.flow("group", "close", "--group", gid, "--lead", lead, "--force",

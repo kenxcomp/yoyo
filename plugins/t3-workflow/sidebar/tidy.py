@@ -22,6 +22,7 @@ class Planner:
         self.listings = listings
         self.coverage = coverage
         self.pins, self.moves, self.archives = [], [], []
+        self.archived_after_move = set()
         self.confirm, self.leaves, self.skipped, self._blockers = {}, {}, {}, {}
         background = {key for environment in {key[0] for key in listings.rows}
                       for key in listings.members(environment, BACKGROUND)}
@@ -90,6 +91,7 @@ class Planner:
         if not reasons:
             self.archives.append(self._item("archive", key, row, role))
         elif reasons == ["in_other_group"]:
+            self.archived_after_move.add(key)
             self._move(key, row, role)
         else:
             self._skip(key, *reasons)
@@ -172,6 +174,9 @@ class Planner:
         confirm = [entry for entry in confirm if entry["items"]]
         everything = items + [item for entry in confirm for item in entry["items"]] + archives
         counts = {kind: sum(item["kind"] == kind for item in everything) for kind in ("pin", "move", "archive")}
+        # The user agrees to these counts, so they include the archive that a move leads to.
+        counts["archive"] += sum((item["environmentId"], item["threadId"]) in self.archived_after_move
+                                 for item in everything if item["kind"] == "move")
         shown = items if items or confirm else archives
         kept, groups = _limited(shown, confirm, limit)
         remaining = len(shown) + sum(len(e["items"]) for e in confirm) - len(kept) - sum(len(e["items"]) for e in groups)
