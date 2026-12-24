@@ -59,17 +59,17 @@ def _optional_text(data, *names):
 
 
 def _objects(data, name, kind=dict):
-    """An optional container whose items are all objects."""
-    value = data.get(name)
-    if value is None:
+    """An optional container whose items are all objects. No writer stores null, so null is damage."""
+    if name not in data:
         return kind()
+    value = data[name]
     require(isinstance(value, kind), f"invalid {name}")
     require(all(isinstance(x, dict) for x in (value.values() if kind is dict else value)), f"invalid {name}")
     return value
 
 
 def environment_of(value, own):
-    """`local`, an empty value and each of the repository's `environments` all mean this machine."""
+    """`local`, an empty value and each name in `own` all mean this machine."""
     return layout.LOCAL if not value or value == layout.LOCAL or value in own else value
 
 
@@ -93,9 +93,8 @@ def _check_group(data, path):
     for lead in _objects(data, "previousLeads", list):
         require(_is_text(lead.get("threadId")), "invalid previousLeads")
     for name in ("retiredDispatchers", "historicalExcludedWorkers"):
-        value = data.get(name)
-        require(value is None or isinstance(value, list) and all(x is None or isinstance(x, str) for x in value),
-                f"invalid {name}")
+        value = data.get(name, [])
+        require(isinstance(value, list) and all(x is None or isinstance(x, str) for x in value), f"invalid {name}")
 
 
 def _check_flow(data, path):
@@ -112,6 +111,8 @@ def _check_flow(data, path):
     require(host is None or isinstance(host, list) and host and (host[0] is None or isinstance(host[0], str)),
             "invalid host")
     require(data.get("command") is None or isinstance(data["command"], dict), "invalid command")
+    # The key is removed when the convergence is finished, and `overlay_v2_task` reads null as finished.
+    require(isinstance(data.get("pendingGroupConvergence", {}), dict), "invalid pendingGroupConvergence")
 
 
 def _read_directory(directory, check, *, wanted=lambda name: True):
@@ -145,13 +146,13 @@ class Use:
     flow: dict
 
     def __post_init__(self):
-        own = self.repository.environments
+        # The names of this machine for this task. A flow record of another task says nothing about this Worker.
+        own = {self.group.get("environment"), _flow_host(self.flow)}
         self.task = overlay_v2_task(self.entry, self.flow)
         self.intent = self.entry.get("cleanupIntent") or {}
-        flow_host = _flow_host(self.flow)
-        home = environment_of(self.entry.get("environmentId") or flow_host, own)
+        home = environment_of(self.entry.get("environmentId"), own)
         bound = [(home, self.entry.get("workerThreadId")), (home, self.entry.get("remoteThreadId")),
-                 (environment_of(flow_host or self.entry.get("environmentId"), own), self.flow.get("thread"))]
+                 (layout.LOCAL, self.flow.get("thread"))]
         self.bindings = {key for key in bound if key[1]}
         self.cleaned = (environment_of(self.intent.get("environmentId"), own), self.intent.get("workerThreadId"))
         self.threads = self.bindings | ({self.cleaned} if self.cleaned[1] else set())
@@ -161,16 +162,16 @@ class Use:
         return task_is_open(self.task)
 
     def leftovers(self):
-        """Unfinished work that can remain beside a closed task status."""
+        """Unfinished work that can remain beside a closed task status. Only an absent marker or its written
+        finished value means finished: no command stores an empty marker, so an empty one is damage."""
         found = []
-        if self.entry.get("awaitingRemoteRecheck"):
+        if self.entry.get("awaitingRemoteRecheck", False) is not False:
             found.append(("remote_recheck", "the remote Worker must be checked again"))
-        check = self.entry.get("pendingContinuationCheck")
-        if check is not None:
+        if "pendingContinuationCheck" in self.entry:
             # communication/reconcile.py removes the key when the check is finished. It writes no finished state.
-            state = check.get("state")
+            state = (self.entry["pendingContinuationCheck"] or {}).get("state")
             found.append(("continuation_check", state if _is_text(state) else "the state is missing or not recognized"))
-        if self.intent and self.intent.get("settled") is not True:
+        if "cleanupIntent" in self.entry and self.intent.get("settled") is not True:
             found.append(("cleanup", "cleanup was requested and is not settled"))
         return found
 
@@ -189,11 +190,15 @@ class Repository:
     def find(self, group_id):
         return next((g for g in self.groups if g["groupId"] == group_id), None)
 
-    @cached_property
+    @property
     def environments(self):
-        """The names of this machine. A flow record is always local, so its host is one of them. Valid once
-        the groups and flow records are read."""
-        return {g.get("environment") for g in self.groups} | {_flow_host(record) for _name, record in self.flows}
+        return {g.get("environment") for g in self.groups}
+
+    @property
+    def machine_names(self):
+        """Every name that any record here has for this machine. Too broad to say where a Worker lives: use it
+        only to block."""
+        return self.environments | {_flow_host(record) for _name, record in self.flows}
 
     @cached_property
     def index(self):
@@ -320,8 +325,7 @@ class Index:
             for environment, thread in sorted(use.threads):
                 self._add(environment, thread, Role(WORKER, repository, use.group, use))
         for record in repository.orphans:
-            environment = environment_of(_flow_host(record), repository.environments)
-            self._add(environment, record.get("thread"), Role(ORPHAN, repository))
+            self._add(layout.LOCAL, record.get("thread"), Role(ORPHAN, repository))
         for _name, record in repository.flows:
             if record["version"] == 1:
                 self._add(layout.LOCAL, record["coordinator"], Role(LEGACY, repository))
@@ -409,9 +413,9 @@ def open_work(repository, group):
                 work.append(("task", use.task_id, str(use.task.get("status"))))
             work += [(kind, use.task_id, detail) for kind, detail in use.leftovers()]
     for item in group.get("outbox") or []:
-        # An acknowledged refresh stays pending until the Dispatcher claims it.
-        if (item.get("kind") == "dispatcher.refresh" and item.get("epoch") == group["epoch"]
-                and item.get("state") == "pending"):
+        # An acknowledged refresh stays pending until the Dispatcher claims it. A lost epoch or state is open.
+        if (item.get("kind") == "dispatcher.refresh" and item.get("epoch") in (None, group["epoch"])
+                and item.get("state") not in ("claimed", "superseded")):
             work.append(("refresh", str(item.get("outboxId")), "the refresh is not claimed"))
     receipts = _receipt_errors(repository, group["groupId"])
     work += [("unreadable", name, error) for name, error in receipts]

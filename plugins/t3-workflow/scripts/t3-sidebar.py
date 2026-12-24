@@ -99,7 +99,9 @@ def layout_command(p, args):
     if any(confirm) and not all(confirm):
         p.error("--confirm-group, --plan and --inventory are required together")
     own = records.load_repository(Path.cwd())
-    environment = records.environment_of(getattr(args, "environment", layout.LOCAL), own.environments)
+    environment = getattr(args, "environment", layout.LOCAL)
+    group = own.find(args.group) if args.group else None
+    environment = records.environment_of(environment, {group.get("environment")} if group else own.environments)
     listings = observations.Listings()
     for path in args.listing:
         listings.add(path, environment)

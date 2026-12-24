@@ -34,16 +34,16 @@ def _names(value, thread):
     return value == thread
 
 
-def _command_environment(repository, group, command, frozen):
-    """Where a command's Worker lives, or None when nothing says so. None matches every environment."""
+def _command_targets(repository, group, command, frozen, environment):
+    """Whether a command that names the Worker's thread ID can mean this environment. Doubt counts as yes."""
     payload = frozen.get("payload")
     value = payload.get("environmentId") if isinstance(payload, dict) else None
     if value:
-        return records.environment_of(value, repository.environments)
-    for use in repository.uses:
-        if use.group is group and use.task_id == command.get("taskId") and use.threads:
-            return min(use.bindings or use.threads)[0]
-    return None
+        return value == environment or (
+            environment == layout.LOCAL and records.environment_of(value, repository.machine_names) == layout.LOCAL)
+    homes = {key[0] for use in repository.uses if use.group is group and use.task_id == command.get("taskId")
+             for key in use.bindings or use.threads}
+    return not homes or environment in homes
 
 
 def _command_reaches(repository, key, tasks, *, exempt=None):
@@ -56,8 +56,7 @@ def _command_reaches(repository, key, tasks, *, exempt=None):
             if (group["groupId"], command.get("taskId")) in tasks:
                 return True
             frozen = repository.envelopes.get(scope)
-            if frozen and _names(frozen, thread) and _command_environment(
-                    repository, group, command, frozen) in (None, environment):
+            if frozen and _names(frozen, thread) and _command_targets(repository, group, command, frozen, environment):
                 return True
     return False
 
