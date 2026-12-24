@@ -30,7 +30,7 @@ A call for a thread in another environment also carries `environmentId`. A local
 ### Input files
 
 - **Environment.** The local machine is always written `local`. A linked machine uses its environment ID. In a record,
-  `local`, an empty value and the group's own `environment` all mean `local`.
+  `local`, an empty value, a group's own `environment` and the host environment of a `t3-flow-v1` record all mean `local`.
 - **Read** (`--read`, `--before`, `--after`): the saved result of `t3 thread show --json` or `t3_thread_read`. Both have a
   `thread` object.
 - **Listing** (`--listing`): the array from `t3 thread list --json`, one `t3_thread_list` page, or an envelope. An array
@@ -191,9 +191,13 @@ on recovery. In that case send nothing, bind nothing and do not settle again.
 
 2. If it returns a call, make it the next host call.
 3. Only if that call succeeded, save the thread to `$AFTER` and run
-   `archive-check --thread "$WORKER_THREAD_ID" --before "$BEFORE" --after "$AFTER"`. If it returns `unarchive`, execute it
-   and report that the last message to this Worker was cancelled and must be sent again.
-4. Run `group complete` for `task.settle`, whatever the archive returned. Never retry a refused archive in the same turn.
+   `archive-check --thread "$WORKER_THREAD_ID" --before "$BEFORE" --after "$AFTER"`. If the archive call carried an
+   `environmentId`, read the thread there and add `--environment` with that same ID. Otherwise `unarchive` would go to this
+   machine. If it returns `unarchive`, execute it and report that the last message to this Worker was cancelled and must be
+   sent again.
+
+Never retry a refused archive in the same turn. A Dispatcher that is executing `task.settle` then runs `group complete`
+for it, whatever the archive returned. Tidy never completes a command.
 
 Limits:
 
@@ -217,7 +221,8 @@ Only on the user's request, in the Coordinator. It can be repeated at any time.
 3. **Execute** after the user agrees, in the order of the plan. For each item change to its `cwd`, save the listings it
    names, and run its `args` with `--listing`. For an item of a group that the user confirmed, save a new inventory and new
    envelopes for everything in it, and add `CONFIRM`. Then execute the returned calls. If `ungroup` fails, skip the rest
-   of that item. Run an `archive` item through all steps of section 5.
+   of that item. For an `archive` item follow the three steps of section 5, with the item's `args` as the arguments of
+   `archive-worker`, so that its `--repo` options are kept. Leave any open `task.settle` command to its Dispatcher.
 4. **Repeat** from step 1 with `--done` for every earlier plan of this run. Stop when `items` and `confirm` are empty.
    Report each failure once. Threads that failed are tried again in a later run without `--done`.
 
