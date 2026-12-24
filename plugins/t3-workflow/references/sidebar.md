@@ -30,7 +30,8 @@ A call for a thread in another environment also carries `environmentId`. A local
 ### Input files
 
 - **Environment.** The local machine is always written `local`. A linked machine uses its environment ID. In a record,
-  `local`, an empty value, a group's own `environment` and the host environment of a `t3-flow-v1` record all mean `local`.
+  `local`, an empty value and the group's own `environment` all mean `local`. The thread of a `t3-flow-v1` record is always
+  local, and its host environment means `local` for its own task only.
 - **Read** (`--read`, `--before`, `--after`): the saved result of `t3 thread show --json` or `t3_thread_read`. Both have a
   `thread` object.
 - **Listing** (`--listing`): the array from `t3 thread list --json`, one `t3_thread_list` page, or an envelope. An array
@@ -81,7 +82,8 @@ options are required together. `PLAN` is the saved `tidy` output that the user s
 
 `idle` prints `{"settle": bool, "openWork": [{"kind", "id", "detail"}], "calls": [], "reasons": [], "note": null}`.
 `calls` holds the settle call only when `settle` is true. Kinds are `command`, `decision`, `task`, `remote_recheck`,
-`continuation_check`, `cleanup`, `refresh`, `unreadable` and `drift`. For `drift`, `id` is the drift code. Reasons are `open_work`,
+`continuation_check`, `cleanup`, `refresh`, `unreadable` and `drift`. A marker that is present but empty or damaged
+counts as open. For `drift`, `id` is the drift code. Reasons are `open_work`,
 `not_active_dispatcher`, `stale_epoch`, `group_closed` and `unknown_group`.
 
 `archive-worker` reasons are `thread_mismatch`, `already_archived`, `not_settled`, `busy`, `incomplete_evidence`,
@@ -189,6 +191,8 @@ on recovery. In that case send nothing, bind nothing and do not settle again.
      --read "$BEFORE" --listing "$LIST"
    ```
 
+   For a Worker on a linked machine, save `t3_thread_read` and `t3_thread_list` with its `environmentId` instead, then run
+   the same guard. It takes the environment from the records.
 2. If it returns a call, make it the next host call.
 3. Only if that call succeeded, save the thread to `$AFTER` and run
    `archive-check --thread "$WORKER_THREAD_ID" --before "$BEFORE" --after "$AFTER"`. If the archive call carried an
