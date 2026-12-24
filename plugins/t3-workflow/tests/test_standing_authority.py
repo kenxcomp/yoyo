@@ -557,6 +557,35 @@ class GuardTest(OwnerCase):
         group_file.write_text("{")
         self.assertEqual(audit.show(self.ctx, result.audit_id)["statusLabel"], "已记录，授权未确认")
 
+    def test_unconfirmed_workflow_advance_stays_unconfirmed_in_audit_views(self):
+        self.rule("planning-only-approval")
+        action = advance_subject(self.ctx, "plan-approval", self.worktree())
+        dossier = self.parsed("planning-only-approval", action)
+        identity = {"projectKey": self.ctx.project_key, "threadId": dossier.thread_id, "dedupeKey": "unfinished-wf"}
+        with mock.patch.object(store, "confirm_receipt", side_effect=OSError("simulated crash before confirm")):
+            with self.assertRaises(OSError):
+                with authority.release_guard(self.ctx) as guard:
+                    guard.authorize(dossier, path="ungrouped", identity=identity, risk_level=None,
+                                    kinds=("workflow.advance",))
+        expected_id = store.audit_id("ungrouped", identity)
+        shown = audit.show(self.ctx, expected_id)
+        self.assertEqual((shown["status"], shown["statusLabel"]), ("unconfirmed", "已记录，授权未确认"))
+        self.assertEqual(self.cli("audit", "list")["receipts"][0]["status"], "unconfirmed")
+        with self.assertRaisesRegex(ValueError, "did not finish"):
+            authority.check_advance(self.ctx, expected_id)
+
+        # Once the confirmation marker is written, audit views report authorized.
+        with location.open_directory(self.ctx, self.ctx.project_key, store.AUDIT_DIR) as directory:
+            store.confirm_receipt(directory, expected_id)
+        shown_ok = audit.show(self.ctx, expected_id)
+        self.assertEqual((shown_ok["status"], shown_ok["statusLabel"]), ("authorized", "已授权"))
+        self.assertEqual(self.cli("audit", "list")["receipts"][0]["status"], "authorized")
+
+        # A corrupted/non-empty marker stays unconfirmed in audit views rather than failing or lying.
+        marker = self.base / self.ctx.project_key / store.AUDIT_DIR / f"{expected_id}.confirmed"
+        marker.write_bytes(b"corrupt")
+        self.assertEqual(audit.show(self.ctx, expected_id)["status"], "unconfirmed")
+
     def test_lock_order_is_enforced(self):
         self.rule()
         with store.rules_lock(self.ctx), self.assertRaisesRegex(ValueError, "lock order"):

@@ -1,7 +1,8 @@
 """One projection of audit receipts for the CLI and the panel (SR-I-4).
 
 A receipt never means "executed". A grouped receipt is published before its permit commits, so it only counts as
-authorized once the group command carries a standingPermit with the same audit ID.
+authorized once the group command carries a standingPermit with the same audit ID. An ungrouped workflow.advance
+receipt likewise stays unconfirmed until its confirmation marker is written.
 """
 from communication.group_store import scan_groups
 
@@ -26,8 +27,19 @@ def _permitted(groups, receipt):
     return False
 
 
+def _confirmed(ctx, groups, receipt):
+    if receipt["path"] == "group":
+        return _permitted(groups, receipt)
+    if receipt["kind"] == "workflow.advance":
+        try:
+            return store.is_confirmed(ctx, receipt["auditId"])
+        except (store.MissingLocation, ValueError, OSError):
+            return False
+    return True
+
+
 def project(ctx, receipts):
-    """Project receipts for display. A missing or unreadable group record leaves its receipts unconfirmed."""
+    """Project receipts for display. Missing/unreadable group records or workflow marks stay unconfirmed."""
     groups = []
     if ctx.common_dir is not None and any(item["path"] == "group" for item in receipts):
         try:
@@ -36,7 +48,7 @@ def project(ctx, receipts):
             pass
     result = []
     for receipt in receipts:
-        confirmed = receipt["path"] != "group" or _permitted(groups, receipt)
+        confirmed = _confirmed(ctx, groups, receipt)
         status = "authorized" if confirmed else "unconfirmed"
         result.append({
             **{key: receipt[key] for key in _COPIED}, "categoryLabel": registry.label(receipt["category"]),
