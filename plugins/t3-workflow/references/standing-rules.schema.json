@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Standing rules file (schemaVersion 1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "global",
+    "projects"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "global": {
+      "$ref": "#/$defs/ruleset"
+    },
+    "projects": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/ruleset"
+      }
+    }
+  },
+  "$defs": {
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ruleId",
+        "revision",
+        "createdAt",
+        "updatedAt",
+        "origin"
+      ],
+      "properties": {
+        "ruleId": {
+          "type": "string",
+          "pattern": "^SR-[0-9a-f]{16,64}$"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "createdAt": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+        },
+        "origin": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "via",
+            "sessionId"
+          ],
+          "properties": {
+            "via": {
+              "const": "panel"
+            },
+            "sessionId": {
+              "type": "string",
+              "minLength": 4,
+              "maxLength": 128
+            }
+          }
+        }
+      }
+    },
+    "ruleset": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cr-4r-known-risk": {
+          "$ref": "#/$defs/rule"
+        },
+        "cr-4d-scope-adjudication": {
+          "$ref": "#/$defs/rule"
+        },
+        "rule-file-edit-4h": {
+          "$ref": "#/$defs/rule"
+        },
+        "p1-dispute-or-downgrade": {
+          "$ref": "#/$defs/rule"
+        },
+        "stage-advance-1-to-2": {
+          "$ref": "#/$defs/rule"
+        },
+        "stage-advance-2-to-3": {
+          "$ref": "#/$defs/rule"
+        },
+        "planning-only-approval": {
+          "$ref": "#/$defs/rule"
+        },
+        "ui-design-signoff": {
+          "$ref": "#/$defs/rule"
+        },
+        "ux-interaction-5a": {
+          "$ref": "#/$defs/rule"
+        },
+        "business-flow-change": {
+          "$ref": "#/$defs/rule"
+        },
+        "plan-replan-required": {
+          "$ref": "#/$defs/rule"
+        },
+        "step-back-cross-contract": {
+          "$ref": "#/$defs/rule"
+        },
+        "cr-circuit-breaker-4c": {
+          "$ref": "#/$defs/rule"
+        },
+        "product-fork": {
+          "$ref": "#/$defs/rule"
+        },
+        "p0-defect": {
+          "$ref": "#/$defs/rule"
+        },
+        "pr-merge-blocked-or-unlisted-target": {
+          "$ref": "#/$defs/rule"
+        },
+        "low-risk-tech-confirm": {
+          "$ref": "#/$defs/rule"
+        }
+      }
+    }
+  }
+}

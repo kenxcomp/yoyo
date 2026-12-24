@@ -184,7 +184,8 @@ def worker(root, args, head, current):
                                       critical=r.get("strategy") == "critical", recovery=r.get("recoveryTest"),
                                       routine=r.get("routine", False), group_id=r.get("groupId"),
                                       pr_prefix=pr_prefix,
-                                      render_version=int(r.get("dispatchRenderVersion") or 1))
+                                      render_version=int(r.get("dispatchRenderVersion") or 1),
+                                      standing_facts=bool(r.get("standingFactsCard")))
             measure(r, "script", "in", card, role="host")
             return card
         if group_id and args.op == "result":
@@ -324,8 +325,12 @@ def worker(root, args, head, current):
         else:
             event = {k: cmd[k] for k in ("v", "stage", "task", "request")}
             event["head"] = head
+            standing_facts = None
             if args.incident:
                 extra = read(args.incident)
+                if isinstance(extra, dict):
+                    from standing.worker_facts import take_facts
+                    standing_facts = take_facts(extra)
                 require(set(extra) <= {"event", "summary", "options", "recommendation", "retryable", "decisionKind"},
                         "invalid incident fields")
                 event.update(extra, evidenceRef="incident")
@@ -342,7 +347,7 @@ def worker(root, args, head, current):
                         root, group_id=group_id, group_scope_id=scope_coord, task_id=task,
                         request_id=cmd["request"], worker_thread=args.thread,
                         op_key=args.op_key, event=event, record=r, receipt_id=args.receipt_id,
-                        pr_url=pub_pr,
+                        pr_url=pub_pr, standing_facts=standing_facts,
                     )
                     wkind = "continuation"
                 else:
@@ -350,7 +355,7 @@ def worker(root, args, head, current):
                         root, group_id=group_id, group_scope_id=scope_coord, task_id=task,
                         request_id=cmd["request"], worker_thread=args.thread,
                         event=event, record=r, receipt_id=args.receipt_id,
-                        pr_url=pub_pr,
+                        pr_url=pub_pr, standing_facts=standing_facts,
                     )
                     wkind = "result"
                 pending_delivery = (res, wkind)
@@ -606,5 +611,7 @@ if __name__ == "__main__":
         print(output if isinstance(output, str) else encode(output))
     except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError,
             subprocess.TimeoutExpired) as exc:
-        reason = str(exc) if type(exc) is ValueError else type(exc).__name__
+        # Standing refusals are written for people; other subclasses may quote raw input.
+        plain = type(exc) is ValueError or type(exc).__module__.startswith("standing.")
+        reason = str(exc) if plain else type(exc).__name__
         sys.exit("t3-flow: " + reason)

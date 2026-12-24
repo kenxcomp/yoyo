@@ -1,13 +1,7 @@
 """Local loopback panel for snapshot management, batch model retry and adoption."""
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json
 from pathlib import Path
-import re
-import secrets
-import subprocess
+import subprocess  # noqa: F401 - the retry suite replaces Popen through this module
 import sys
-import time
-import webbrowser
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -18,28 +12,21 @@ if str(MODEL_SETTINGS) not in sys.path:
 
 from observability.comparisons import personal_calibration
 from settings import catalog
+from webpanel import loopback
+from webpanel.loopback import open_external  # noqa: F401 - part of this module's interface for t3-retry.py
 from .store import RetryStore
 
+NAME = "重试面板"
 WEB = Path(__file__).resolve().parent / "web"
 STATIC = {
-    "/": ("index.html", "text/html"),
-    "/style.css": ("style.css", "text/css"),
-    "/app.js": ("app.js", "text/javascript"),
+    "/": (WEB / "index.html", "text/html"),
+    "/style.css": (WEB / "style.css", "text/css"),
+    "/app.js": (WEB / "app.js", "text/javascript"),
 }
 
 
 def panel_url(value):
-    if not isinstance(value, str):
-        raise ValueError("缺少本地重试面板链接。")
-    match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/#[A-Za-z0-9_-]{43}", value)
-    if not match or int(match[1]) > 65535:
-        raise ValueError("无效的本地重试面板链接。")
-    return value
-
-
-def open_external(url):
-    if not webbrowser.open(url):
-        raise ValueError("无法打开系统浏览器。")
+    return loopback.panel_url(value, NAME)
 
 
 def _redact_session(session):
@@ -236,112 +223,21 @@ class RetryPanelApp:
         raise ValueError(f"Unknown action: {action}")
 
 
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def setup(self):
-        super().setup()
-        self.connection.settimeout(5)
-
-    def reply(self, status, content, mime="application/json"):
-        if not isinstance(content, bytes):
-            content = json.dumps(content, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", mime + "; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; "
-                         "base-uri 'none'; object-src 'none'; form-action 'none'")
-        self.send_header("Content-Length", str(len(content)))
-        self.end_headers()
-        self.wfile.write(content)
-
-    def _handle(self, write=False):
-        host = self.server.host
-        if self.headers.get("Host") != host:
-            return self.reply(403, {"error": "Invalid Host header."})
-        if not write and self.path in STATIC:
-            file, mime = STATIC[self.path]
-            return self.reply(200, (WEB / file).read_bytes(), mime)
-        expected_path = "/api/action" if write else "/api/state"
-        if self.path != expected_path:
-            return self.reply(404, {"error": "Not found."})
-        token = self.headers.get("X-Panel-Token", "").encode()
-        if (not secrets.compare_digest(token, self.server.token.encode())
-                or (write and self.headers.get("Origin") != "http://" + host)):
-            return self.reply(403, {"error": "Invalid panel token."})
-        try:
-            if write:
-                length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= 262144 or self.headers.get_content_type() != "application/json":
-                    return self.reply(400, {"error": "Invalid JSON request."})
-                payload = json.loads(self.rfile.read(length))
-                result = self.server.app.handle_action(payload)
-            else:
-                result = self.server.app.state()
-            self.server.last_active = time.monotonic()
-            return self.reply(200, result)
-        except (ValueError, KeyError, TypeError, AttributeError) as exc:
-            return self.reply(400, {"error": str(exc)})
-        except RuntimeError as exc:
-            return self.reply(409, {"error": str(exc)})
-        except subprocess.TimeoutExpired as exc:
-            return self.reply(504, {"error": f"Git operation timed out: {exc}"})
-        except OSError as exc:
-            return self.reply(500, {"error": str(exc)})
-
-    def do_GET(self):
-        self._handle(False)
-
-    def do_POST(self):
-        self._handle(True)
-
-
 def server_for(app):
-    app.state()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.host = "127.0.0.1:" + str(server.server_port)
-    server.token = secrets.token_urlsafe(32)
-    server.app = app
-    server.timeout = 1
-    server.last_active = time.monotonic()
-    return server
+    return loopback.server_for(app, STATIC)
 
 
 def serve_panel(repo, thread_id, caps, *, runs=None, origin=None, origin_run_id="", idle=1800):
     models = catalog(caps)
     store = RetryStore(repo, thread_id)
     app = RetryPanelApp(store, models, runs=runs, origin=origin, origin_run_id=origin_run_id)
-    with server_for(app) as server:
-        print(f"http://{server.host}/#{server.token}", flush=True)
-        while time.monotonic() - server.last_active < idle:
-            server.handle_request()
+    loopback.serve(app, STATIC, idle)
 
 
 def launch_panel(script_path, repo, thread_id, caps, *, runs=None, origin=None, origin_run_id="", idle=1800,
                  t3_preview=False, no_browser=False):
     catalog(caps)
-    cmd = [sys.executable, "-B", str(script_path), "serve",
-           "--repo", str(repo), "--thread", thread_id, "--idle", str(idle), "--payload", "-"]
-    proc = subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True)
-    try:
-        json.dump(dict(capabilities=caps, runs=runs or [], origin=origin, originRunId=origin_run_id or ""), proc.stdin)
-        proc.stdin.close()
-        line = proc.stdout.readline().strip()
-        if not line.startswith("http://127.0.0.1:"):
-            raise ValueError(line or "重试面板启动失败。")
-        url = panel_url(line)
-    except BaseException:
-        proc.terminate()
-        raise
-    finally:
-        proc.stdout.close()
-    if t3_preview:
-        print(json.dumps({"url": url, "open": True, "reuseExistingTab": False}), flush=True)
-    else:
-        print(url, flush=True)
-        if not no_browser:
-            open_external(url)
+    command = [sys.executable, "-B", str(script_path), "serve",
+               "--repo", str(repo), "--thread", thread_id, "--idle", str(idle), "--payload", "-"]
+    loopback.launch(command, NAME, t3_preview=t3_preview, no_browser=no_browser,
+                    payload=dict(capabilities=caps, runs=runs or [], origin=origin, originRunId=origin_run_id or ""))

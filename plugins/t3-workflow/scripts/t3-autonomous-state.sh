@@ -18,16 +18,21 @@
 #          [--interval-ms MS] [--next-run-at ISO] [--scope KEY] [--coordinator ID]
 #   evaluate-risk --session ID (--json STR | --file JSON) [--scope KEY] [--coordinator ID]
 #   record-decision --session ID (--json STR | --file JSON) [--scope KEY] [--coordinator ID]
+#   record-standing-decision (--json STR | --file JSON) --dedupe-key KEY [--group ID --target-ref REF]
+#          (only while no session is active; needs a matching standing rule, see references/standing-rules.md)
 #   queue-pending --session ID (--json STR | --file JSON) [--scope KEY] [--coordinator ID]
 #   record-patrol --session ID (--json STR | --file JSON) [--scope KEY] [--coordinator ID]
 #   disable [--session ID] [--schedule-cleanup-status deleted|not-found|failed|none]
 #          [--schedule-cleanup-note TEXT] [--active-threads-json STR | --active-threads-file FILE]
 #          [--scope KEY] [--coordinator ID]
+#          (also writes the offline page: HTML_REPORT_FILE, or HTML_REPORT_STATUS=failed without changing the exit code)
 #   report [--session ID] [--output FILE | --stdout] [--scope KEY] [--coordinator ID]
+#   panel [--session ID | --rules-only] [--group ID] [--target-ref REF] [--coordinator ID] [--scope KEY] --t3-preview
+#          (review the session and manage standing rules in a local page; prints its URL as JSON)
 #
 # Exit codes:
-#   0 = success (or evaluate-risk ALLOWED=1)
-#   1 = evaluate-risk disallowed (defer-retry / block-unready-pr / escalate-external-blocker / manual-required)
+#   0 = success (or ALLOWED=1)
+#   1 = decision disallowed (defer-retry / block-unready-pr / escalate-external-blocker / manual-required)
 #   2 = validation, safety, identity, or I/O error (fail-closed)
 #
 # Compatible with macOS bash 3.2 (set -u) + Perl core JSON::PP + Fcntl::flock.
@@ -179,6 +184,11 @@ lookup_group_status_readonly() {
     }
     print "closed\n";
   ' -- "$_lgs_common/t3-project-groups-v1/groups" "$_lgs_gid" "$_lgs_tref"
+}
+
+load_standing_lib() {
+  _lsl_file="$(dirname "$(self_path)")/t3-standing-lib.sh"
+  [ -f "$_lsl_file" ] && . "$_lsl_file"
 }
 
 # Resolve project root directory under base_state_dir() WITHOUT creating any files.
@@ -464,11 +474,45 @@ discover_session_target() {
   fi
 }
 
+# Standing authorization takes the same lock, so enable cannot slip between its owner check and its receipt.
+# The lock is an flock on the project directory itself (fd 8): nothing is created and the state root is irrelevant.
+with_project_enable_lock() {
+  _wpl_dir="$1"; shift
+  exec perl -MFcntl=:flock,O_RDONLY,F_SETFD -MPOSIX=dup2 -MTime::HiRes=sleep,time -e '
+    my $dir = shift @ARGV;
+    my $stop = sub { print STDERR "t3-autonomous-state: project enable lock: $_[0]\n"; exit 2 };
+    sysopen(my $d, $dir, O_RDONLY) or $stop->("cannot open $dir: $!");
+    -d $d or $stop->("not a directory: $dir");
+    my $end = time + 5;
+    until (flock($d, LOCK_EX | LOCK_NB)) {
+      $stop->("flock failed: $!") unless $!{EWOULDBLOCK} || $!{EINTR};
+      $stop->("busy, retry after the active operation") if time >= $end;
+      sleep 0.05;
+    }
+    if (fileno($d) != 8) { defined POSIX::dup2(fileno($d), 8) or $stop->("dup2: $!") }
+    open(my $eight, "<&=", 8) or $stop->("fd 8: $!");
+    defined fcntl($eight, F_SETFD, 0) or $stop->("fcntl(F_SETFD): $!");
+    $ENV{T3_PROJECT_ENABLE_HELD} = $dir;
+    exec @ARGV or $stop->("exec: $!");
+  ' -- "$_wpl_dir" bash "$(self_path)" "$@"
+}
+
+# An inherited environment variable is not proof: fd 8 must be this directory and must hold the lock.
+project_enable_held() {
+  perl -MFcntl=:flock -e '
+    open(my $h, "<&=", 8) or exit 1;
+    my @have = stat($h); my @want = stat($ARGV[0]);
+    exit((@have && @want && $have[0] == $want[0] && $have[1] == $want[1] && flock($h, LOCK_EX | LOCK_NB)) ? 0 : 1);
+  ' -- "$1"
+}
+
 with_session_lock() {
   _wsl_lock="$1"; shift
   _wsl_dir=$(dirname "$_wsl_lock")
   mkdir -p -m 0700 "$_wsl_dir" || die "cannot create $_wsl_dir"
   chmod 0700 "$_wsl_dir" 2>/dev/null || true
+  # mkdir -p applies 0700 only to the last directory, so the project directory would keep the umask mode.
+  if [ -O "$PROJECT_DIR" ] && [ ! -L "$PROJECT_DIR" ]; then chmod 0700 "$PROJECT_DIR" 2>/dev/null || true; fi
   [ ! -L "$_wsl_lock" ] || die "refusing symlink lockfile: $_wsl_lock"
   [ ! -d "$_wsl_lock" ] || die "refusing directory lockfile: $_wsl_lock"
   exec perl -MFcntl=:flock,O_RDWR,O_CREAT,F_SETFD -MPOSIX=dup2 -e '
@@ -1168,6 +1212,14 @@ run_auto_perl() {
       exit($allowed ? 0 : 1);
     }
 
+    # Stateless: risk level of a standing dossier. It decides nothing, so it prints no ALLOWED key.
+    if ($op eq "evaluate-facts") {
+      my ($allowed, $level) = $evaluate_risk_ast->($read_typed_file->($ARGV[0], "facts input"), undef);
+      fail2("this category has no computed risk level") unless $allowed;
+      out_line("RISK_LEVEL=$level");
+      exit 0;
+    }
+
     if ($op eq "record-decision") {
       my ($st_file, $want_sid, $in_file, $now) = @ARGV;
       fail2("autonomous mode is not active (no state file)") unless -f $st_file;
@@ -1752,9 +1804,24 @@ run_auto_perl() {
   ' -- "$@"
 }
 
+# The session is already disabled and saved, so nothing here may fail the command or delay another session:
+# the slot lock (fd 9) is released first, and the renderer limits its own running time.
+write_offline_page() {
+  _wop_sid=$(printf '%s\n' "$1" | sed -n 's/^SESSION_ID=//p; s/^LAST_SESSION_ID=//p' | head -n 1)
+  [ -n "$_wop_sid" ] || return 0
+  exec 9>&-
+  unset T3_AUTO_LOCK_HELD
+  _wop_line=$(python3 -I -B "$(dirname "$(self_path)")/t3-autonomous-panel.py" snapshot --repo="$(pwd -P)" \
+    --scope="$SCOPE_ARG" --session="$_wop_sid" 2>/dev/null </dev/null) || _wop_line=""
+  case "$_wop_line" in
+    HTML_REPORT_FILE=/*) printf '%s\n' "$_wop_line" ;;
+    *) printf 'HTML_REPORT_STATUS=failed\n' ;;
+  esac
+}
+
 # ---------------------------------------------------------------- CLI ----
 
-[ $# -ge 1 ] || die "usage: t3-autonomous-state.sh <path|status|show|enable|bind-schedule|evaluate-risk|record-decision|queue-pending|record-patrol|disable|report> [args...]"
+[ $# -ge 1 ] || die "usage: t3-autonomous-state.sh <path|status|show|enable|bind-schedule|evaluate-risk|record-decision|record-standing-decision|queue-pending|record-patrol|disable|report|panel> [args...]"
 CMD="$1"; shift
 
 # Parse common + command-specific flags cleanly
@@ -1771,6 +1838,7 @@ INTERVAL_MS_ARG=""
 NOTE_ARG=""
 SCHED_TID_ARG=""
 CRID_ARG=""
+DEDUPE_KEY_ARG=""
 NEXT_RUN_ARG=""
 FILE_ARG=""
 JSON_ARG=""
@@ -1780,6 +1848,8 @@ THREADS_FILE_ARG=""
 THREADS_JSON_ARG=""
 OUTPUT_FILE_ARG=""
 STDOUT_REPORT_ARG=0
+RULES_ONLY_ARG=0
+T3_PREVIEW_ARG=0
 
 # Save original args for lock re-exec
 ORIG_ARGS=("$CMD")
@@ -1802,6 +1872,7 @@ while [ $# -gt 0 ]; do
     --note)                    [ $# -ge 2 ] || die "--note requires a value"; NOTE_ARG="$2"; shift 2 ;;
     --scheduled-task-id)       [ $# -ge 2 ] || die "--scheduled-task-id requires a value"; SCHED_TID_ARG="$2"; shift 2 ;;
     --client-request-id)       [ $# -ge 2 ] || die "--client-request-id requires a value"; CRID_ARG="$2"; shift 2 ;;
+    --dedupe-key)              [ $# -ge 2 ] || die "--dedupe-key requires a value"; DEDUPE_KEY_ARG="$2"; shift 2 ;;
     --next-run-at)             [ $# -ge 2 ] || die "--next-run-at requires a value"; NEXT_RUN_ARG="$2"; shift 2 ;;
     --file)                    [ $# -ge 2 ] || die "--file requires a value"; FILE_ARG="$2"; shift 2 ;;
     --json)                    [ $# -ge 2 ] || die "--json requires a value"; JSON_ARG="$2"; shift 2 ;;
@@ -1811,13 +1882,25 @@ while [ $# -gt 0 ]; do
     --active-threads-json)     [ $# -ge 2 ] || die "--active-threads-json requires a value"; THREADS_JSON_ARG="$2"; shift 2 ;;
     --output)                  [ $# -ge 2 ] || die "--output requires a value"; OUTPUT_FILE_ARG="$2"; shift 2 ;;
     --stdout)                  STDOUT_REPORT_ARG=1; shift ;;
-    -h|--help)                 sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --rules-only|--t3-preview)
+      [ "$CMD" = panel ] || die "unknown argument: $1"
+      if [ "$1" = --rules-only ]; then RULES_ONLY_ARG=1; else T3_PREVIEW_ARG=1; fi
+      shift ;;
+    -h|--help)                 sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *)                         die "unknown argument: $1" ;;
   esac
 done
 
 if [ -n "$SESS_ARG" ]; then
   validate_session_id_token "$SESS_ARG" || die "invalid --session token: $SESS_ARG"
+fi
+
+if [ "$CMD" = "evaluate-facts" ]; then
+  _tmp=$(mktemp "${TMPDIR:-/tmp}/t3-auto-facts.XXXXXX") || die "cannot create temp file"
+  trap 'rm -f "$_tmp"' EXIT
+  read_json_input_to_file "$FILE_ARG" "$JSON_ARG" "$_tmp"
+  run_auto_perl evaluate-facts "$_tmp"
+  exit $?
 fi
 
 resolve_project_context "$SCOPE_ARG"
@@ -1892,7 +1975,19 @@ case "$CMD" in
     _tmp=$(mktemp "${TMPDIR:-/tmp}/t3-auto-eval.XXXXXX") || die "cannot create temp file"
     trap 'rm -f "$_tmp"' EXIT
     read_json_input_to_file "$FILE_ARG" "$JSON_ARG" "$_tmp"
-    run_auto_perl evaluate-risk "$RESOLVED_STATE_FILE" "$SESS_ARG" "$_tmp"
+    if [ -z "$SESS_ARG$SCOPE_ARG" ] && load_standing_lib && standing_rules_exist; then
+      standing_evaluate_risk "$_tmp"
+    else
+      run_auto_perl evaluate-risk "$RESOLVED_STATE_FILE" "$SESS_ARG" "$_tmp"
+    fi
+    ;;
+
+  record-standing-decision)
+    load_standing_lib || {
+      printf 'ALLOWED=0\nDECISION=manual-required\nREASON=standing rules are not installed\n'
+      exit 1
+    }
+    standing_record_decision
     ;;
 
   enable)
@@ -1901,6 +1996,15 @@ case "$CMD" in
       if ! _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" 2>/dev/null) || [ "$_gst" != "active" ]; then
         die "cannot enable autonomous mode for closed or replaced project group $RESOLVED_GROUP_ID"
       fi
+    fi
+    # A --scope session belongs to no project. Every other enable holds this until the session file is published.
+    if [ -z "$SCOPE_ARG" ]; then
+      _pdir="$GIT_COMMON_DIR"
+      [ -n "$_pdir" ] || _pdir=$(pwd -P)
+      if [ "${T3_PROJECT_ENABLE_HELD:-}" != "$_pdir" ]; then
+        with_project_enable_lock "$_pdir" "${ORIG_ARGS[@]}"
+      fi
+      project_enable_held "$_pdir" || die "project enable lock is not held (unset T3_PROJECT_ENABLE_HELD)"
     fi
     if [ "${T3_AUTO_LOCK_HELD:-0}" != "1" ]; then
       with_session_lock "$RESOLVED_LOCK_FILE" "${ORIG_ARGS[@]}"
@@ -1995,8 +2099,23 @@ case "$CMD" in
       trap 'rm -f "$_ttmp"' EXIT
       read_json_input_to_file "$THREADS_FILE_ARG" "$THREADS_JSON_ARG" "$_ttmp"
     fi
-    run_auto_perl disable "$RESOLVED_STATE_FILE" "$ARCHIVE_DIR" "$REPORTS_DIR" "$SESS_ARG" \
-      "$CLEANUP_STATUS_ARG" "$CLEANUP_NOTE_ARG" "$_ttmp" "$(now_utc)"
+    _dis_out=$(run_auto_perl disable "$RESOLVED_STATE_FILE" "$ARCHIVE_DIR" "$REPORTS_DIR" "$SESS_ARG" \
+      "$CLEANUP_STATUS_ARG" "$CLEANUP_NOTE_ARG" "$_ttmp" "$(now_utc)")
+    _dis_rc=$?
+    [ -z "$_dis_out" ] || printf '%s\n' "$_dis_out"
+    [ "$_dis_rc" -ne 0 ] || write_offline_page "$_dis_out"
+    exit "$_dis_rc"
+    ;;
+
+  panel)
+    [ "$T3_PREVIEW_ARG" -eq 1 ] || die "panel requires --t3-preview"
+    [ "$RULES_ONLY_ARG" -eq 0 ] || [ -z "$SESS_ARG" ] || die "pass either --session or --rules-only, not both"
+    # The panel finds its session itself: unlike status, it also looks at grouped sessions and lists several active ones.
+    set -- --repo="$(pwd -P)" --scope="$SCOPE_ARG" --group="$GROUP_ARG" --target-ref="$TARGET_REF_ARG" \
+      --coordinator="$COORD_ARG" --t3-preview
+    [ -z "$SESS_ARG" ] || set -- "$@" --session "$SESS_ARG"
+    [ "$RULES_ONLY_ARG" -eq 0 ] || set -- "$@" --rules-only
+    exec python3 -I -B "$(dirname "$(self_path)")/t3-autonomous-panel.py" open "$@"
     ;;
 
   *)

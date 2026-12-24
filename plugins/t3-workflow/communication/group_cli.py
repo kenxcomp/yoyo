@@ -6,8 +6,12 @@ from . import group_commands, group_store, groups, reconcile
 from .contracts import decode, require, validate
 
 
+def _read_bytes(path):
+    return Path(path).read_bytes() if path != "-" else sys.stdin.buffer.read()
+
+
 def _read_json(path):
-    return decode(Path(path).read_bytes() if path != "-" else sys.stdin.buffer.read())
+    return decode(_read_bytes(path))
 
 
 def register_group_parser(commands):
@@ -52,8 +56,10 @@ def register_group_parser(commands):
     c.add_argument("--json", action="store_true")
 
     c = sub.add_parser("submit")
-    c.add_argument("--file", required=True, help="group-command JSON file or -")
-    c.add_argument("--payload", help="optional auxiliary payload JSON file")
+    source = c.add_mutually_exclusive_group(required=True)
+    source.add_argument("--file", help="group-command JSON file or -")
+    source.add_argument("--decision", help="standing decision dossier JSON file or -")
+    c.add_argument("--payload", help="optional auxiliary payload JSON file (only with --file)")
     c.add_argument("--lead", help="optional leadThreadId ownership verification")
     c.add_argument("--deliver", action="store_true")
     c.add_argument("--no-send", action="store_true")
@@ -270,12 +276,19 @@ def dispatch_group(root, args):
             page=args.page, page_size=args.page_size,
         )
     if op == "submit":
-        cmd_obj = _read_json(args.file)
-        res = group_commands.submit(
-            root, cmd_obj,
-            payload=_read_json(args.payload) if args.payload else None,
-            lead_thread=args.lead,
-        )
+        if args.decision is not None:
+            from standing.dossier import parse
+            require(args.payload is None, "--decision already contains the payload; remove --payload")
+            dossier = parse(_read_bytes(args.decision))
+            res = group_commands.submit_decision(root, dossier, lead_thread=args.lead)
+            cmd_obj = dossier.action["command"]
+        else:
+            cmd_obj = _read_json(args.file)
+            res = group_commands.submit(
+                root, cmd_obj,
+                payload=_read_json(args.payload) if args.payload else None,
+                lead_thread=args.lead,
+            )
         if args.deliver or args.no_send:
             from . import transport
             ob = res.get("outbox")

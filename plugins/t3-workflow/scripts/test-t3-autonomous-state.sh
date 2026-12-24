@@ -607,5 +607,12 @@ expect "non-ASCII targetRef closed group reports ACTIVE=0 GROUP_CLOSED=1" "0:0:1
 (cd "$REPO_SP" && bash "$AUTO_STATE" enable --group "$SP_UNI_ID" --target-ref "refs/heads/发布" --coordinator "group-$SP_UNI_ID" --target-branch "发布" >/dev/null 2>&1)
 expect "re-enabling closed non-ASCII targetRef group fails closed" "2" "$?"
 
+# Standing authorization uses separate temporary repositories and state.
+if python3 -B "$HERE/../tests/fixtures/standing/shell_cases.py"; then
+  ok
+else
+  bad "standing ungrouped subprocess cases"
+fi
+
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

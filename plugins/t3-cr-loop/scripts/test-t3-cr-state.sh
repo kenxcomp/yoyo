@@ -3551,5 +3551,8 @@ JSON
 )
 expect "section 17 unified cycle authority, post-rebase resume/idempotency, pending 4r recovery, legacy migration, and routine escalation" "0" "$?"
 
+bash "$HERE/test-t3-cr-standing.sh"
+expect "standing review commands" "0" "$?"
+
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

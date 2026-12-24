@@ -24,6 +24,7 @@
 #   downgrade-p1 P1_APPEAL_FP (--all | --classes C1,C2) [--base REF] [--autonomous-session SESSION_ID] [--ignore-project-config] --reason TEXT
 #   accept-risk RISK_FP (--all | --classes C1,C2) [--base REF] [--ignore-project-config] [--scope-boundary TEXT] [--autonomous-session SESSION_ID] --reason TEXT
 #   adjudicate-scope DISPUTE_FP --classes C1[,C2] --decision out-of-scope|downgrade-to-risk|must-fix (--user-confirmed | --autonomous-session SESSION_ID) --reason TEXT --evidence TEXT [--scope-boundary TEXT] [--base REF] [--ignore-project-config]
+#   (ack-rules | downgrade-p1 | accept-risk | adjudicate-scope) --standing-decision FILE FP [--base REF] [--ignore-project-config|--use-project-config]
 #   post-rebase-check --old-base REF --new-base REF --pre-head REF [--head REF] [--ignore-project-config]
 #   mark-converged [--post-rebase | --post-rebase-fast-pass] [--base REF] [--round ROUND_DIR] [--ignore-project-config]
 #   verify-final-gate --base REF [--head SHA] [--ignore-project-config]
@@ -50,6 +51,8 @@ RULES="$HERE/review-rules.sh"
 PARSER="$HERE/parse-review.pl"
 # shellcheck source=cr-tx.sh
 . "$HERE/cr-tx.sh"
+# shellcheck source=cr-standing.sh
+. "$HERE/cr-standing.sh"
 
 die() { printf 't3-cr-state: %s\n' "$*" >&2; exit 2; }
 
@@ -4043,6 +4046,7 @@ cmd_finish() {
     "dispute_pending_prev_bcb=$disp_pbcb" \
     "dispute_pending_prev_bcp=$disp_pbcp" \
     "dispute_pending_prev_bcr=$disp_pbcr" \
+    "standing_replays=" \
     "active_round_dir=$new_ar"
 
   {
@@ -4098,6 +4102,7 @@ cmd_ack_rules() {
     perl -e 'exit($ARGV[0] =~ /\A[A-Za-z0-9][A-Za-z0-9._:-]{3,79}\z/ && $ARGV[0] !~ /\.\./ ? 0 : 1)' -- "$auto_sess_clean" \
       || die "ack-rules: invalid --autonomous-session id '$auto_sess_clean'"
   fi
+  [ -z "$STANDING_ACTOR" ] || set -- ${STANDING_NOTE_TEXT:+"$STANDING_NOTE_TEXT"}
   pending=$(sget rules_pending_fp); pverdict=$(sget rules_pending_verdict)
   [ -n "$pending" ] && [ "$pverdict" = "needs-human" ] || die "ack-rules: no needs-human rule-file edits awaiting a person"
   [ "$fp" = "$pending" ] || die "ack-rules: fingerprint '$fp' does not match pending ($pending)"
@@ -4108,6 +4113,7 @@ cmd_ack_rules() {
   pp3=$(sget rules_pending_skip_p3); pmode=$(sget rules_pending_mode)
   ppurpose=$(sget rules_pending_purpose)
   ptf=$(sget rules_pending_tree_fp); phm=$(sget rules_pending_head_moves)
+  bind_standing_round "$pround" "$phead" "$pbase" "$pp3" "$phm" "$ptf"
 
   head=$(git rev-parse HEAD) || die "ack-rules: cannot resolve HEAD"
   [ "$head" = "$phead" ] || die "ack-rules: HEAD mismatch"
@@ -4139,6 +4145,7 @@ cmd_ack_rules() {
   mkdir -p "$tx_dir" || die "cannot create $tx_dir"
   ack_actor="approved by a person (fingerprint $fp)"
   [ -n "$auto_sess_clean" ] && ack_actor="approved (autonomous-mode session $auto_sess_clean; fingerprint $fp)"
+  [ -n "$STANDING_ACTOR" ] && ack_actor="approved by $STANDING_ACTOR (fingerprint $fp)"
   {
     cat "$LEDGER" &&
     printf -- '- note %s @%s: rule-file edits %s%s\n' \
@@ -4211,7 +4218,8 @@ cmd_downgrade_p1() {
 
   # Idempotent replay after pending.tx recovery or retried identical call
   la_fp=$(sget p1_appeal_last_fp)
-  if [ -n "$la_fp" ] && [ "$fp_arg" = "$la_fp" ] && [ "$(sget p1_appeal_last_round)" = "$lfr" ]; then
+  # Standing calls replay only through standing_replays, which names their audit.
+  if [ -z "$STANDING_ACTOR" ] && [ -n "$la_fp" ] && [ "$fp_arg" = "$la_fp" ] && [ "$(sget p1_appeal_last_round)" = "$lfr" ]; then
     la_head=$(sget p1_appeal_last_head); la_base=$(sget p1_appeal_last_base_sha)
     la_p3=$(sget p1_appeal_last_skip_p3); la_tf=$(sget p1_appeal_last_tree_fp); la_hm=$(sget p1_appeal_last_head_moves)
     [ "$head" = "$la_head" ] || die "downgrade-p1: replay HEAD mismatch"
@@ -4263,6 +4271,7 @@ cmd_downgrade_p1() {
   pp3=$(sget p1_appeal_pending_skip_p3); pmode=$(sget p1_appeal_pending_mode)
   ppurpose=$(sget p1_appeal_pending_purpose)
   ptf=$(sget p1_appeal_pending_tree_fp); phm=$(sget p1_appeal_pending_head_moves)
+  bind_standing_round "$pround" "$phead" "$pbase" "$pp3" "$phm" "$ptf"
   pother=$(sget p1_appeal_pending_other_classes)
   pro=$(sget p1_appeal_pending_rules_open); prfp=$(sget p1_appeal_pending_rules_fp)
   ppbch=$(sget p1_appeal_pending_prev_bch); ppbcb=$(sget p1_appeal_pending_prev_bcb)
@@ -4306,6 +4315,7 @@ cmd_downgrade_p1() {
   mkdir -p "$tx_dir" || die "cannot create $tx_dir"
   p1_actor="confirmed by user"
   [ -n "$auto_sess_clean" ] && p1_actor="autonomous-mode session $auto_sess_clean"
+  [ -n "$STANDING_ACTOR" ] && p1_actor="$STANDING_ACTOR"
   {
     cat "$LEDGER" &&
     printf -- '- note %s @%s: p1-downgraded-to-p2 (%s; round %s; fp %s): %s — %s\n' \
@@ -4433,7 +4443,8 @@ cmd_accept_risk() {
 
   # Idempotent replay after pending.tx recovery or retried identical call
   la_fp=$(sget risk_last_accepted_fp)
-  if [ -n "$la_fp" ] && [ "$fp_arg" = "$la_fp" ] && [ "$(sget risk_last_accepted_round)" = "$lfr" ]; then
+  # Standing calls replay only through standing_replays, which names their audit.
+  if [ -z "$STANDING_ACTOR" ] && [ -n "$la_fp" ] && [ "$fp_arg" = "$la_fp" ] && [ "$(sget risk_last_accepted_round)" = "$lfr" ]; then
     la_head=$(sget risk_last_accepted_head); la_base=$(sget risk_last_accepted_base_sha)
     la_p3=$(sget risk_last_accepted_skip_p3); la_tf=$(sget risk_last_accepted_tree_fp); la_hm=$(sget risk_last_accepted_head_moves)
     [ "$head" = "$la_head" ] || die "accept-risk: replay HEAD mismatch"
@@ -4486,6 +4497,7 @@ cmd_accept_risk() {
   rp3=$(sget risk_pending_skip_p3); rmode=$(sget risk_pending_mode)
   rpurpose=$(sget risk_pending_purpose)
   rtf=$(sget risk_pending_tree_fp); rhm=$(sget risk_pending_head_moves)
+  bind_standing_round "$rround" "$rhead" "$rbase" "$rp3" "$rhm" "$rtf"
   rro=$(sget risk_pending_rules_open); rrfp=$(sget risk_pending_rules_fp)
   rpbch=$(sget risk_pending_prev_bch); rpbcb=$(sget risk_pending_prev_bcb)
   rpbcp=$(sget risk_pending_prev_bcp); rpbcr=$(sget risk_pending_prev_bcr)
@@ -4525,6 +4537,7 @@ cmd_accept_risk() {
   [ -n "$scope_clean" ] && scope_suffix=" [policy-boundary: $scope_clean]"
   source_tag="confirmed by user"
   [ -n "$auto_sess_clean" ] && source_tag="autonomous-mode session $auto_sess_clean"
+  [ -n "$STANDING_ACTOR" ] && source_tag="$STANDING_ACTOR"
   {
     cat "$LEDGER" &&
     printf -- '- note %s @%s: accepted-risk (known risk, %s; round %s; fp %s; scoped to confirmed instances/trigger/impact): %s — %s%s\n' \
@@ -4691,7 +4704,7 @@ cmd_adjudicate_scope() {
   if [ "$user_confirmed" -eq 1 ] && [ "$auto_sess_passed" -eq 1 ]; then
     die "adjudicate-scope: pass either --user-confirmed or --autonomous-session, not both"
   fi
-  if [ "$user_confirmed" -eq 0 ] && [ "$auto_sess_passed" -eq 0 ]; then
+  if [ "$user_confirmed" -eq 0 ] && [ "$auto_sess_passed" -eq 0 ] && [ -z "$STANDING_ACTOR" ]; then
     die "adjudicate-scope: --user-confirmed (or --autonomous-session SESSION_ID in opt-in autonomous mode) is mandatory — silent agent self-approval is forbidden"
   fi
   auto_sess_clean=""
@@ -4731,6 +4744,7 @@ cmd_adjudicate_scope() {
   dhead=$(sget dispute_pending_head); dbase=$(sget dispute_pending_base_sha)
   dp3=$(sget dispute_pending_skip_p3); dmode=$(sget dispute_pending_mode)
   dpurpose=$(sget dispute_pending_purpose); dtf=$(sget dispute_pending_tree_fp); dhm=$(sget dispute_pending_head_moves)
+  bind_standing_round "$dround" "$dhead" "$dbase" "$dp3" "$dhm" "$dtf"
   dp0=$(sget dispute_pending_p0); dp1=$(sget dispute_pending_p1); dother=$(sget dispute_pending_other)
   dro=$(sget dispute_pending_rules_open); drfp=$(sget dispute_pending_rules_fp)
   dpbch=$(sget dispute_pending_prev_bch); dpbcb=$(sget dispute_pending_prev_bcb)
@@ -4774,16 +4788,20 @@ cmd_adjudicate_scope() {
   ts_now=$(now_utc)
   adj_actor="confirmed by user"
   wl_actor="user-confirmed"
+  must_fix_marker="user-confirmed-must-fix"
   if [ -n "$auto_sess_clean" ]; then
     adj_actor="autonomous-mode session $auto_sess_clean"
     wl_actor="autonomous-mode session $auto_sess_clean"
+  fi
+  if [ -n "$STANDING_ACTOR" ]; then
+    adj_actor="$STANDING_ACTOR"; wl_actor="$STANDING_ACTOR"; must_fix_marker="standing-must-fix"
   fi
 
   if [ "$decision_arg" = "must-fix" ]; then
     {
       cat "$LEDGER" &&
-      printf -- '- note %s @%s: user-confirmed-must-fix (%s; round %s; fp %s): %s — reason: %s | evidence: %s\n' \
-        "$ts_now" "$short_h" "$adj_actor" "$dround" "$fp_arg" "$adj_csv" "$reason_clean" "$evidence_clean"
+      printf -- '- note %s @%s: %s (%s; round %s; fp %s): %s — reason: %s | evidence: %s\n' \
+        "$ts_now" "$short_h" "$must_fix_marker" "$adj_actor" "$dround" "$fp_arg" "$adj_csv" "$reason_clean" "$evidence_clean"
     } > "$tx_dir/ledger.full" || { rm -rf "$tx_dir"; die "cannot prepare adjudicate-scope ledger"; }
     build_state_file "$tx_dir/state.full"
     commit_tx "$tx_dir" adjudicate-scope
@@ -5724,7 +5742,7 @@ cmd_diagnose() {
         $reopens_cycle{$1}++ if $cur_purpose ne "post-rebase-confirmation" && !$round_seen{$1}++;
       } elsif ($in_round && $l =~ /^#### Rule-file edits awaiting a person \(fingerprint ([0-9a-f]+)\)/) {
         $cur_nh_fp = $1;
-      } elsif ($l =~ /^- note .*?: rule-file edits approved by a person \(fingerprint ([0-9a-f]+)\)/) {
+      } elsif ($l =~ /^- note .*?: rule-file edits approved by (?:a person|standing rule SR-[0-9a-f]+ audit SA-[0-9a-f]+) \(fingerprint ([0-9a-f]+)\)/) {
         my $ack_fp = $1;
         $flush_round->();
         for my $nr (@nh_rounds) {
@@ -6281,10 +6299,7 @@ case "$sub" in
   contribution-id)           cmd_contribution_id "$@" ;;
   cancel-round)              cmd_cancel_round "$@" ;;
   finish)                    cmd_finish "$@" ;;
-  ack-rules)                 cmd_ack_rules "$@" ;;
-  downgrade-p1)              cmd_downgrade_p1 "$@" ;;
-  accept-risk)               cmd_accept_risk "$@" ;;
-  adjudicate-scope)          cmd_adjudicate_scope "$@" ;;
+  ack-rules|downgrade-p1|accept-risk|adjudicate-scope) run_ruling "$sub" "$@" ;;
   post-rebase-check)         cmd_post_rebase_check "$@" ;;
   mark-converged)            cmd_mark_converged "$@" ;;
   verify-final-gate)         cmd_verify_final_gate "$@" ;;
@@ -6295,6 +6310,6 @@ case "$sub" in
   reset)                     cmd_reset "$@" ;;
   paths)                     cmd_paths "$@" ;;
   tree-clean)                cmd_tree_clean "$@" ;;
-  ''|-h|--help|help)         sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//' ;;
+  ''|-h|--help|help)         sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//' ;;
   *)                         die "unknown subcommand '$sub' (try --help)" ;;
 esac

@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>自主决策审阅</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/audit.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <div class="brand">
+      <div class="mark" aria-hidden="true">A</div>
+      <div>
+        <span class="eyebrow">T3 Workflow</span>
+        <h1 id="title">自主决策审阅</h1>
+      </div>
+      <span id="status" class="pill" hidden></span>
+    </div>
+    <div class="bar-actions">
+      <button id="reload" class="ghost" type="button" data-key="reload">刷新</button>
+    </div>
+  </header>
+
+  <!-- These regions stay in the page, so screen readers announce text that is added later. -->
+  <div id="live" class="sr-only" role="status"></div>
+  <div id="alert" class="banner" role="alert"></div>
+
+  <div id="loading" class="loading">正在加载审阅面板…</div>
+  <div id="failed" class="loading" hidden>
+    <p id="failedText"></p>
+    <button id="retry" class="primary" type="button" data-key="retry">重试</button>
+  </div>
+
+  <main id="app" class="grid" hidden>
+    <section class="card session-only" aria-labelledby="overviewTitle">
+      <div class="card-head">
+        <h2 id="overviewTitle">审阅进度</h2>
+        <span class="hint">确认只表示你已看过，不影响任何流程，也可以不确认。</span>
+      </div>
+      <div class="progress-row">
+        <progress id="progress" aria-labelledby="progressText" value="0" max="1"></progress>
+        <strong id="progressText"></strong>
+      </div>
+      <div id="overview"></div>
+    </section>
+
+    <div id="categories" class="stack session-only"></div>
+
+    <section class="card session-only" aria-labelledby="pendingTitle">
+      <div class="card-head">
+        <h2 id="pendingTitle">待你处理</h2>
+        <span class="hint">这些事项只能由你本人处理，自主模式不会代劳。</span>
+      </div>
+      <div id="pending" class="stack"></div>
+    </section>
+
+    <section class="card session-only" aria-labelledby="patrolTitle">
+      <div class="card-head">
+        <h2 id="patrolTitle">巡检与清理</h2>
+      </div>
+      <div id="patrols" class="stack"></div>
+    </section>
+
+    <section class="card" aria-labelledby="rulesTitle">
+      <div class="card-head">
+        <h2 id="rulesTitle" tabindex="-1">长期授权</h2>
+        <span class="hint">没有自主会话运行时，已授权的类别会直接采用推荐方案并留下记录。长期授权不包括合并 PR、破坏性 Git 操作和正式发布。</span>
+      </div>
+      <div id="rules" class="stack"></div>
+    </section>
+
+    <section class="card" aria-labelledby="auditsTitle">
+      <div class="card-head">
+        <h2 id="auditsTitle" tabindex="-1">长期授权使用记录</h2>
+        <span class="hint">“已授权”表示这项决策获准采用推荐方案，不代表操作已经执行。</span>
+      </div>
+      <div id="audits" class="stack"></div>
+      <nav id="pager" class="pager" aria-label="使用记录分页" hidden></nav>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" aria-hidden="true" hidden></div>
+</body>
+</html>

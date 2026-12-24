@@ -283,6 +283,7 @@ After assembly verify acceptance coverage against the locked design. Resolve pro
   - **(D)** `dispose_and_close_review` (dispose every remaining class via 4a, record bound decision)
   Record via `record-user-decision --task "$TASK" --choice <enum> --reason "..."`.
 - **Autonomous Mode (opt-in only)**: when `/t3-autonomous-mode` is active (`ACTIVE=1`), do NOT stop on Phase 2a `product_forks[]`, `4a`/`4d` scope decisions, `activation_uncertain`, or planning-only approvals — execute the most appropriate recommended option and log all `availableOptions[]` + `riskLevel` via `t3-autonomous-state.sh record-decision`.
+- **Standing rules (`ACTIVE=0`)**: a user's standing rule can decide `product-fork` or `planning-only-approval` when T3 Workflow is installed. Follow its `references/standing-rules.md`. In a group, raise the normal `decision.required` pause with `decisionCategory`, `decisionEffects` and `optionActions`. `activation_uncertain`, `4a` and `4d` keep asking the user.
 
 ### Phase 5 — Execution Plan & Context Manifests
 1. Map the existing PRD acceptance conditions to Red business tests and Blue implementation and unit tests. Name affected legacy behavior and the smallest meaningful verification scope. Generate `<TASK>/implement.md` (ordered verifiable steps, acceptance mapping, AND explicit checklist items for every `moved-to-implement` class with its exact class ID, entrypoint, scenario and expected outcome, every codified `I-n` + guard test, and any applicable `REVIEW.md` codification step).

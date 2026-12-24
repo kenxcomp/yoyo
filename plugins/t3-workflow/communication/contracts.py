@@ -68,6 +68,11 @@ def _validate_group_command(data):
     if data["authSource"] == "autonomous-policy":
         require("autonomousSessionId" in data and "decisionAuditId" in data,
                 "autonomous command requires session and audit ID")
+    if data["authSource"] == "standing-rule":
+        require(op in ("stage.advance", "plan.approve", "task.resolve"), f"a standing rule never authorizes {op}")
+        require("autonomousSessionId" not in data and "decisionAuditId" not in data,
+                "standing command cannot carry session fields")
+        require(op == "stage.advance" or "decisionId" in data, f"standing {op} requires decisionId")
     required_by_op = {
         "task.launch": ("taskId", "transportMode"),
         "plan.approve": ("taskId", "expectedHeadSha"),

@@ -66,6 +66,7 @@ Never switch a task's `transportMode` mid-lifecycle:
      --dispatcher "$DISPATCHER_THREAD_ID" --epoch "$EPOCH" --session "$SESSION_ID"
    ```
    If `permitted == false` (`ACTIVE=0`), abort immediately with ZERO host calls and notify the Main Window.
+   For a command with `authBasis == "standing-rule"`, run the same command **without `--session`**. On success, put the returned `auditId`, `ruleScope` and `category` in the English `summary` of its next `milestone`, for example `Standing rule applied: SA-… (project, product-fork).` A retry returns the same values. If it is rejected because a session became active, the Main Window must submit a new command under that session. A standing command never authorizes `pr.merge`.
 2. **Just-in-time `pr.merge` technical gate (`I-16`)**: before EVERY `pull_request_merge` call (both first attempt and crash recovery after `permit_committed`), read live `pull_request_read(include: ["checks","threads","comments"])` (including `baseBranch`/`baseRef`, `prUrl`, `prNumber`, `headSha`) and run:
    ```bash
    python3 -B "$FLOW" group verify-merge --group "$GROUP_ID" --command "$COMMAND_ID" \

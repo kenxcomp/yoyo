@@ -28,17 +28,26 @@ recheck freshness and patch implementationAuthorized=true plus plan refs. Verify
 Return stage.completed. STOP before implementation."""
 
 
+STANDING_FACTS = (
+    "For decision.required also add decisionCategory (references/standing-rules.md section 1), decisionEffects ([] or "
+    "any of human-credential, separate-task, pr-merge, destructive, production-release) and optionActions (one per "
+    "option: approve-plan or other) to the incident JSON, all three or none. State what the options really do. "
+)
+
+
 def _pr_prefix_note(pr_prefix):
     if not pr_prefix:
         return ""
     return f'PR title prefix required: {pr_prefix} (format PR title as "{pr_prefix} <title>").'
 
 
-def message(command, launch=None, resolution=None, *, group_id=None, pr_prefix="", render_version=1):
+def message(command, launch=None, resolution=None, *, group_id=None, pr_prefix="", render_version=1,
+            standing_facts=False):
     if command["op"] == "stage.resume":
         return (encode(command) + "\nFrom installed t3-branch-coordinator's real skill root, run "
                 'python3 -B ../../scripts/t3-flow.py context --request <request> --thread <your-id> '
                 "using the absolute script path in your task worktree. Stop on error. Follow its instructions.")
+    closing = receipt(command, group_id=group_id, render_version=render_version, standing_facts=standing_facts)
     if launch is not None:
         pr_note = _pr_prefix_note(pr_prefix)
         boot_card = BOOT_V3 if render_version >= 3 else BOOT
@@ -48,7 +57,7 @@ def message(command, launch=None, resolution=None, *, group_id=None, pr_prefix="
             parts = [encode(command), boot_card, encode(launch), instruction]
             if pr_note:
                 parts.append(pr_note)
-            parts.append(receipt(command, group_id=group_id, render_version=render_version))
+            parts.append(closing)
             return "\n".join(parts)
         plan_card = PLAN_V2 if render_version >= 2 else PLAN
         procedure = DIRECT if launch["meta"]["workflowTier"] == "small-direct" else plan_card
@@ -61,17 +70,20 @@ def message(command, launch=None, resolution=None, *, group_id=None, pr_prefix="
         parts = [encode(command), boot_card, encode(launch), procedure]
         if pr_note:
             parts.append(pr_note)
-        parts.append(receipt(command, group_id=group_id, render_version=render_version))
+        parts.append(closing)
         return "\n".join(parts)
     if resolution:
         return "\n".join((encode(command), "Continue this stage only. Recheck side effects first. "
                           "No expansion of authority.", resolution,
-                          receipt(command, group_id=group_id, render_version=render_version)))
-    return "\n".join((encode(command), APPROVAL, receipt(command, group_id=group_id, render_version=render_version)))
+                          closing))
+    return "\n".join((encode(command), APPROVAL, closing))
 
 
-def receipt(command, *, group_id=None, render_version=1):
+def receipt(command, *, group_id=None, render_version=1, standing_facts=False):
     if group_id:
+        # The recorded flag, not only the version, decides: version 3 dispatches prepared by released code lack the
+        # sentence, and --retry must repeat their text byte for byte.
+        facts = STANDING_FACTS if standing_facts and render_version >= 3 else ""
         if render_version >= 2:
             wake_step = (
                 "pass --deliver to auto-wake the live active Dispatcher (if it emits a hostCall fallback, "
@@ -82,11 +94,11 @@ def receipt(command, *, group_id=None, render_version=1):
                 return (f'Generate JSON and sidecar with scripts/t3-flow.py result '
                         f'--request {command["request"]} --thread <your-id> --deliver, return via t3_submit_output(json), '
                         f'{wake_step}'
-                        "For decisions/blockers/failures see references/incident.md. End turn.")
+                        f"{facts}For decisions/blockers/failures see references/incident.md. End turn.")
             return (f'Write and deliver the result sidecar with scripts/t3-flow.py result '
                     f'--request {command["request"]} --thread <your-id> --deliver, '
                     f'{wake_step}'
-                    "For decisions/blockers/failures see references/incident.md. End turn.")
+                    f"{facts}For decisions/blockers/failures see references/incident.md. End turn.")
         wake_step = (
             f'then resolve the live active Dispatcher with scripts/t3-flow.py group wake '
             f'--group {group_id} --kind result --task {command["task"]} --request {command["request"]} '
@@ -98,11 +110,11 @@ def receipt(command, *, group_id=None, render_version=1):
             return (f'Generate JSON and sidecar with scripts/t3-flow.py result '
                     f'--request {command["request"]} --thread <your-id>, return via t3_submit_output(json), '
                     f'{wake_step}'
-                    "For decisions/blockers/failures see references/incident.md. End turn.")
+                    f"{facts}For decisions/blockers/failures see references/incident.md. End turn.")
         return (f'Write the result sidecar with scripts/t3-flow.py result '
                 f'--request {command["request"]} --thread <your-id>, '
                 f'{wake_step}'
-                "For decisions/blockers/failures see references/incident.md. End turn.")
+                f"{facts}For decisions/blockers/failures see references/incident.md. End turn.")
     channel = ("t3_submit_output(json)" if command["channel"] == "output" else
                't3_thread_send(mode:"queue") to coordinator')
     return (f'Return only via {channel}. Generate JSON with scripts/t3-flow.py result '
@@ -110,7 +122,8 @@ def receipt(command, *, group_id=None, render_version=1):
             "For decisions/blockers/failures see references/incident.md. End turn.")
 
 
-def context_card(command, projection, *, critical=False, recovery=False, routine=False, group_id=None, pr_prefix="", render_version=1):
+def context_card(command, projection, *, critical=False, recovery=False, routine=False, group_id=None, pr_prefix="",
+                 render_version=1, standing_facts=False):
     stage = command["stage"]
     text = (ROOT / "references" / f"stage{stage}.md").read_text(encoding="utf-8")
     if routine and stage == 3:
@@ -124,5 +137,5 @@ def context_card(command, projection, *, critical=False, recovery=False, routine
         text += "\n" + _pr_prefix_note(pr_prefix)
     return "\n".join([
         encode(projection), f'CR_LOOP_TIER={command["tier"]}', text,
-        receipt(command, group_id=group_id, render_version=render_version),
+        receipt(command, group_id=group_id, render_version=render_version, standing_facts=standing_facts),
     ])

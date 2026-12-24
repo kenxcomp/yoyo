@@ -138,7 +138,7 @@ Run t3-cr-loop reconfigure
 9. 防过度工程与审查边界防护：
    - **一等公民的审查边界注入**（`init/prepare --scope-brief|--scope-brief-file`、`set-scope-brief`）：把分支范围、非目标和威胁模型持久化到 `$STATE_DIR/scope-brief.md`，并连同用户确认的 `$STATE_DIR/scope-whitelist.md` 边界一起注入每轮 `prompt.md` 的顶部附近，要求越界建议只能放在 `out_of_scope[]` 中。
    - **比例原则红线与 diff 膨胀告警**：指示评审在复杂度超过实际收益时，不要求引入重型解析器、自定义锁或推测性的对抗加固；当增量修复 diff 膨胀（相对第 1 轮 `>= 1.5x` 且 `+200` 行）时，`finish` 输出建议性的 `BASELINE_DIFF_LINES`/`CURRENT_DIFF_LINES`/`DIFF_BLOAT_RATIO`/`DIFF_BLOAT_WARNING` 指标。
-   - **任意轮次的范围/严重度争议裁决门**（`adjudicate-scope (--user-confirmed | --autonomous-session <SESSION_ID>)`）：允许主机在任意轮次（单模型或会审，`P0`/`P1`/`P2`）把越界或不成比例的阻断问题升级，由用户显式裁决为 `out-of-scope`（写入 `scope-whitelist.md` 并在台账中留下 `scope-excluded` 审计）、`downgrade-to-risk` 或 `must-fix`——手动模式下缺少 `--user-confirmed` 即失败关闭；在可选的 `/t3-autonomous-mode` 中则以高风险类别（`cr-4d-scope-adjudication`）透明审计，并记录完整的 `availableOptions[]`。
+   - **任意轮次的范围/严重度争议裁决门**（`adjudicate-scope (--user-confirmed | --autonomous-session <SESSION_ID>)`，或在用户设有[长期授权](../t3-workflow/references/standing-rules.md)时使用 `--standing-decision`）：允许主机在任意轮次（单模型或会审，`P0`/`P1`/`P2`）把越界或不成比例的阻断问题升级，由用户显式裁决为 `out-of-scope`（写入 `scope-whitelist.md` 并在台账中留下 `scope-excluded` 审计）、`downgrade-to-risk` 或 `must-fix`——手动模式下缺少 `--user-confirmed` 即失败关闭；在可选的 `/t3-autonomous-mode` 中则以高风险类别（`cr-4d-scope-adjudication`）透明审计，并记录完整的 `availableOptions[]`。
 
 </details>
 

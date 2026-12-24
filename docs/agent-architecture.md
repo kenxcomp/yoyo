@@ -15,7 +15,7 @@
 | 用户与自由主窗口（`t3-branch-coordinator`） | 确定目标、取舍、UI 签收、确认卡片、Autonomous 策略审计，并通过强契约提交组命令；作为项目组唯一用户交互边界，对用户使用用户语言，向内部 Agent 派发前统一翻译整理为英文 | 不直接写分组 `t3-flow-v1`（由静态护栏禁止 `prepare\|bind\|consume`）；终态通知（`ack`/`milestone`）只展示不回复 |
 | 后台纯净调度器（`t3-branch-dispatcher`） | 项目组 `t3-flow-v1`（`version: 2`）唯一写入者；独占 HOST 批次、worker 启动、静默授权阶段推进、交付核验与收尾编排；所有 Agent 间指令、通知与回执均使用英文 | 仅接收落盘交接指针与已绑定回执；拒绝自由直聊（仅导向主窗口链接）；不改模型设置或自主模式 |
 | 设计者、红蓝双方、评委 | 独立核验原始材料，给出英文方案、代码、实验结果与裁决 | 按角色提供输入，保留盲审和证据核验；worker 只写自身工作树及 `receipts/` 旁路回执，绝不写组文件或 `t3-flow-v1`，编排模式下不直接与用户对话 |
-| 插件脚本 | 字段投影、格式校验、纯磁盘双轨围栏、幂等消费与人类直回受限收敛（`group reconcile`）、统一 `outbox[]` 原子投递（`--deliver`/`--flush`）、只读漂移/Watchdog、门禁检查（含 `invocation-error` 错参修复）与三端 `Stop` 汇报守卫 | 不替评委挑选获胜者或推断测试通过；强制全局锁序 `autonomous_session(0) -> repo_groups(1) -> group(2) -> task(3) -> standard_evidence/cleanup_receipt/continuation_receipt/wake_ack/hook_state/kenotex_binding(4)`；外部 IPC/远端读回/Kenotex 均在锁外执行 |
+| 插件脚本 | 字段投影、格式校验、纯磁盘双轨围栏、幂等消费与人类直回受限收敛（`group reconcile`）、统一 `outbox[]` 原子投递（`--deliver`/`--flush`）、只读漂移/Watchdog、门禁检查（含 `invocation-error` 错参修复）与三端 `Stop` 汇报守卫 | 不替评委挑选获胜者或推断测试通过；强制全局锁序 `project_enable -> autonomous_session -> repo_groups -> group -> task -> standing_rules -> 末级回执锁`（末级包括 standard_evidence、cleanup_receipt、continuation_receipt、wake_ack、hook_state、kenotex_binding 和 confirm_receipts）；外部 IPC/远端读回/Kenotex 均在锁外执行 |
 | 任务工作树 | 保存原始设计、测试、Git 及校准证据 | 任务执行状态和资源归属继续由现有工作树私有状态引擎管理 |
 | 项目组目录与派发记录 | `t3-project-groups-v1/groups/*.json` 单一权威目录（无 `registry.json`）、不可变 `groupScopeId`、`t3-flow-v1` v2 记录与 `receipts/` 旁路回执 | 旧 `v1` CLI 对分组 `v2` 记录 fail-closed；只追踪投递、授权与恢复，不伪造宿主执行或 PR 就绪证明 |
 
@@ -36,6 +36,18 @@
 - 旧 `version: 1` 任务、跨机器（`remote-legacy`）和不共享本地状态的线程（`non-shared-legacy`）通过冻结 4 态 `transportMode` 与 `references/legacy-coordinator.md` 排空。15 角色（含 `DISPATCHER`）向 14 角色旧版回滚使用幂等可恢复命令 `panel.py downgrade-role DISPATCHER`（按 `settings.lock -> cache.lock` 清理并过滤还原 `<cache_dir>/active`），保留在途任务的协议版本、分支、批次、冻结产物与回执。不得重写已完成任务的状态。
 - 统计只记录本机脱敏事件。真实用量、离线分词估算、文本字节数分别汇总。评估要覆盖接收端读取和重试，按相同角色数量、模型、验证范围和质量标准比较。
 
+## 长期授权规则
+
+自主模式结束后，用户可以在本地审计面板中对某类决策选择“不再询问”。下次出现同类决策时，流程直接采用推荐方案并留下记录。契约见 [standing-rules.md](../plugins/t3-workflow/references/standing-rules.md)。
+
+- **规则不保存答案。** Agent 提交决策说明，每个选项都带完整的操作内容。引擎只执行推荐选项里的那一项，不接受命令行上的第二份参数。
+- **只有一处判定。** `standing/authority.py` 匹配规则并发布不可变回执，Shell、项目组和 CR 引擎都调用它。回执按操作编号，重试不会产生第二份。
+- **撤销与授权有先后。** 分组命令持有规则锁直到许可落盘，其余决策以回执发布为准。先完成的撤销或 `enable` 会使授权被拒绝。
+- **当前自主会话优先。** 只有确认没有会话在运行时才使用规则。状态缺失、损坏或无法判断时交给用户。
+- **不可授权的范围。** 合并 PR、破坏性 Git 操作、正式发布、登录或密钥、新建独立任务、风险不明和未归类的决策始终询问用户。宿主目前无法在合并瞬间锁定目标分支，因此 PR 合并暂不开放。
+- **信任边界不变。** 同一系统账户下的进程仍可改写本地文件。本地选项的内容由 Agent 自述，回执会标明 `agent-declared`。
+- **回退。** 先完成或拒绝未结束的长期授权命令，再安装旧版本。旧版本不会执行这类命令，但会把规则文件的长期授权确认重新计为待处理。
+
 ## Phase 4 的模型与推理强度决策
 
 [ADR 002](execution-policy.md) 记录执行档位、观测与版本边界。面板支持按角色预览、保存和撤回模型推荐。运行中自动调档尚未启用。
@@ -52,4 +64,5 @@
 - [按角色和问题校准模型与 effort](../plugins/t3-workflow/references/model-calibration.md)
 - [盲审匿名输入、原始回执和揭示前冻结](../plugins/t3-tri-plan/references/blind-receipts.md)
 - [评审引用和异常恢复](../plugins/t3-cr-loop/references/edge-cases.md#review-references)
+- [长期授权规则的接口与存储](../plugins/t3-workflow/references/standing-rules.md)
 - [工作树和运行身份集成测试](../plugins/t3-workflow/tests/test_flow.py)

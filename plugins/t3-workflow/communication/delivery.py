@@ -239,6 +239,8 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
     validate("command", cmd)
     require((launch is not None) == (cmd["op"] == "task.start"), "wrong launch card")
     render_ver = record.get("dispatchRenderVersion", 1) if retry else (3 if record.get("version") == 2 else 1)
+    # Recorded per dispatch like the render version, so a retry repeats the text that was sent.
+    facts_card = bool(record.get("standingFactsCard")) if retry else record.get("version") == 2
     bind_header = ""
     if render_ver >= 2 and record.get("groupId"):
         from policy.stop_guard import format_worker_bind_header
@@ -246,7 +248,7 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
             repo, group_id=record["groupId"], task_id=task, request_id=cmd["request"]
         )
     msg_text = message(cmd, launch, resolution, group_id=record.get("groupId"),
-                       pr_prefix=record.get("prPrefix", ""), render_version=render_ver)
+                       pr_prefix=record.get("prPrefix", ""), render_version=render_ver, standing_facts=facts_card)
     if bind_header:
         msg_text = bind_header + "\n" + msg_text
     payload = dict(clientRequestId=cmd["request"], message=msg_text)
@@ -275,6 +277,8 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
     else:
         record.update(command=cmd, batch=batch, payload=digest(payload),
                       selection=digest(selection), dispatchRenderVersion=render_ver)
+        if facts_card:
+            record["standingFactsCard"] = True
     return payload
 
 
