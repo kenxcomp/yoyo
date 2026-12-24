@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Records, host reads and host calls cross three layers; check each boundary the data crosses"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Reuse the loopback shell, private-file readers and the single open-task definition"}
+{"file": "docs/agent-architecture.md", "reason": "Stage authority, evidence and recovery rules that the sidebar must not change"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Group command, receipt and cleanup protocol that placement and archive follow"}
+{"file": "plugins/t3-workflow/references/legacy-coordinator.md", "reason": "Launch path without a Project Group (D10)"}
+{"file": "plugins/t3-workflow/references/standing-rules.md", "reason": "Documents the panel launch output that changes"}
