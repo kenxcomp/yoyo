@@ -41,7 +41,10 @@ def cmd_open(args):
 def cmd_open_external(args):
     from autonomous_audit.panel import NAME
     from webpanel import loopback
-    loopback.open_external(loopback.panel_url(args.url, NAME))
+    if args.url is None:
+        loopback.open_external_payload(sys.stdin, NAME)
+    else:
+        loopback.open_external(loopback.panel_url(args.url, NAME))
 
 
 def _idle(raw):
@@ -81,8 +84,9 @@ def _parser():
                                help="start the panel in the background; used by t3-autonomous-state.sh panel")
     item.add_argument("--t3-preview", action="store_true", help="print JSON for T3's built-in Browser")
     item.set_defaults(handler=cmd_open)
-    item = commands.add_parser("open-external", allow_abbrev=False, help="open a panel URL in the system browser")
-    item.add_argument("--url", required=True)
+    item = commands.add_parser("open-external", allow_abbrev=False,
+                               help="open a running panel in the system browser from its launch JSON on stdin")
+    item.add_argument("--url", help="open this panel URL instead of reading stdin; process lists then show its token")
     item.set_defaults(handler=cmd_open_external)
     return parser
 

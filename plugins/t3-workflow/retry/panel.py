@@ -13,7 +13,6 @@ if str(MODEL_SETTINGS) not in sys.path:
 from observability.comparisons import personal_calibration
 from settings import catalog
 from webpanel import loopback
-from webpanel.loopback import open_external  # noqa: F401 - part of this module's interface for t3-retry.py
 from .store import RetryStore
 
 NAME = "重试面板"
@@ -23,10 +22,6 @@ STATIC = {
     "/style.css": (WEB / "style.css", "text/css"),
     "/app.js": (WEB / "app.js", "text/javascript"),
 }
-
-
-def panel_url(value):
-    return loopback.panel_url(value, NAME)
 
 
 def _redact_session(session):
