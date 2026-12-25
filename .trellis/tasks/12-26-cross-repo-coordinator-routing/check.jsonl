@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Check that submit, complete, remote-state, notify and cleanup judge the same task state"}
+{"file": "docs/agent-architecture.md", "reason": "Check authority, evidence and recovery boundaries"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Check that commands, receipts, lock order and cleanup states are unchanged for undeclared tasks"}
+{"file": "plugins/t3-workflow/references/autonomous-mode-protocol.md", "reason": "Check that no unattended turn can route to another repository"}
+{"file": "plugins/t3-workflow/references/coordinator-cleanup.md", "reason": "Check the retirement of settled and unsettled cross-repo Workers"}
+{"file": ".trellis/tasks/12-26-cross-repo-coordinator-routing/research/plans/review-ledger.md", "reason": "Check each implementation check and guard test against its finding"}
