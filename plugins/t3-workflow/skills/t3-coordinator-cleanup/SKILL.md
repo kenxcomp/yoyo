@@ -58,13 +58,16 @@ For `clean`, show the complete Dry-Run:
 3. everything that stays, with the reason;
 4. what was not checked, including other repositories, and the state of simulators.
 
+Include every text of `mustInclude` unchanged, all in the same turn. `confirm` checks this.
+
 Say plainly that child worktrees and temporary branches cannot be restored afterwards, and that archived threads can.
 Then ask the user to send the `code` as a message of its own while this thread is idle, and end the turn. An answer in a
 dialog does not count.
 
 In the next turn run `confirm` with the same `--accept` options and the digest of the plan that you showed. On
 `plan_changed`, show what `preflight` says now and ask again. On `confirmation_queued`, ask the user to send the code
-again. On `confirmation_not_human`, explain that only the user's own message in the app counts.
+again. On `plan_not_shown`, show the complete Dry-Run again and ask for the code again. On `confirmation_not_human`,
+explain that only the user's own message in the app counts.
 
 ## 3. Execute
 

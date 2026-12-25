@@ -139,6 +139,7 @@ def _read_thread(result, request, _origin):
     _field(thread, "status", _is(str))
     for name in ("latestRunId", "activeRunId", "worktreePath"):
         _field(thread, name, _is(str, type(None)))
+    require(isinstance(thread.get("link"), (str, type(None))), "invalid link")
     for name in ("pendingRequestCount", "runCount"):
         _field(thread, name, _count)
     last = messages.ordinal(thread["latestRunId"])

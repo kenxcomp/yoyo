@@ -41,6 +41,12 @@ class Messages:
             return ordinal(item.get("runId"))
         return self.since(lambda item: (number(item) or 0) >= first, lambda item: number(item) is not None)
 
+    def holds_start_of(self, run_id):
+        """Whether the read reaches back to the first item of this run."""
+        first = ordinal(run_id)
+        return self.whole or first is not None and any(
+            (ordinal(item.get("runId")) or first) < first for item in self.items)
+
     def since_run(self, run_id):
         first = ordinal(run_id)
         return None if first is None else self._from(first)
@@ -123,17 +129,46 @@ def confirmation(messages, code, active_run, used):
     return None, reason
 
 
+def _shown_until(items, texts):
+    """The index of the message with which the thread has shown all `texts`, or None.
+
+    The host can split a long text over several messages.
+    """
+    shown = ""
+    for index, item in enumerate(items):
+        if item["type"] == "assistant_message":
+            shown += "\n" + text_of(item)
+            if all(text in shown for text in texts):
+                return index
+    return None
+
+
+def display_failure(messages, reply, code, texts):
+    """Why no single run showed all `texts` of a plan with this `code` before the user's `reply`, or None."""
+    runs = {}
+    for item in messages.items:
+        if item["type"] == "assistant_message" and item.get("runId") and item["position"] < reply["position"]:
+            runs.setdefault(item["runId"], []).append(item)
+    if any(_shown_until(items, texts) is not None for items in runs.values()):
+        return None
+
+    def is_cut(items):
+        return any(item.get("textTruncated") is not False for item in items)
+    showing = {run: items for run, items in runs.items() if any(code in text_of(item) for item in items)}
+    if showing:
+        unseen = any(is_cut(items) or not messages.holds_start_of(run) for run, items in showing.items())
+    else:
+        # Any part that was not read can be the showing itself.
+        unseen = not messages.whole or any(map(is_cut, runs.values()))
+    return "evidence_missing" if unseen else "plan_not_shown"
+
+
 def summary_reply(messages, issued_run, must_include, code):
     """The state of the final summary: `missing`, `hidden`, `silent`, `other` or `confirmed`."""
     window = messages.since_run(issued_run)
     if window is None:
         return "missing"
-    shown, end = "", None
-    for index, item in enumerate(window):
-        if item["type"] != "user_message":
-            shown += "\n" + text_of(item)
-            if end is None and all(part in shown for part in must_include):
-                end = index
+    end = _shown_until(window, must_include)
     if end is None:
         return "hidden"
     # Milestones and other agent messages are expected. Whatever carries the user's name must be the code.

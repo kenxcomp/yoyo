@@ -399,9 +399,14 @@ class RetirementFixture(SidebarFixture):
                            *self.accepts(accept))
 
     def clean(self, *accept):
+        """A clean plan that the Coordinator has shown to the user."""
         plan = self.preflight(*accept)
         self.assertEqual(plan["verdict"], "clean", plan["blockers"] or plan["reasons"])
+        self.show(plan)
         return plan
+
+    def show(self, plan):
+        self.host.reply(LEAD, "Dry-Run\n" + "\n".join(plan["mustInclude"]))
 
     def blocked(self, *accept):
         """The blockers as {(code, subject)}."""

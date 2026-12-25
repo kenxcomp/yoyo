@@ -149,10 +149,11 @@ class WorkerView:
         return max(found, key=lambda run: ordinal(run) or 0, default=None)
 
     def _still_holds(self, proof):
-        """Whether the worktree holds only what the proven cleanup left. Nobody has cleaned a later child worktree."""
+        """Whether the worktree is as the proven cleanup left it. Nobody has cleaned later commits or children."""
         if self.tree_error or self.tree is None:
             return True  # It is gone, or its damage is a blocker of its own.
-        return (gitfacts.same_manifest(proof.get("ownership"), self.tree["ownership"])
+        return (proof["head"] == self.tree["head"]
+                and gitfacts.same_manifest(proof.get("ownership"), self.tree["ownership"])
                 and gitfacts.same_children(proof.get("children", ()), gitfacts.child_rows(self.tree)))
 
     def _verified(self, item):

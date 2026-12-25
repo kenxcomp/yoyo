@@ -53,8 +53,8 @@ def run_preflight(cwd, thread, directory, acceptances):
     local = Local(cwd, thread)
     if local.scope.status == "refused":
         return {"verdict": "refused", "reasons": local.scope.reasons, "digest": None, "code": None, "blockers": [],
-                "accepted": [], "dryRun": {"threads": [], "actions": [], "stays": [],
-                                           "notChecked": ["other_repositories"]}}
+                "accepted": [], "mustInclude": [],
+                "dryRun": {"threads": [], "actions": [], "stays": [], "notChecked": ["other_repositories"]}}
     return plans.Plan(load_unit(local, directory, "preflight", _ledger(local)), acceptances).report()
 
 
@@ -89,6 +89,8 @@ def confirm(cwd, thread, wanted, directory, acceptances):
     own = unit.coordinator
     item, reason = messages.confirmation(unit.evidence.get("messages", thread), plan.code,
                                          own["activeRunId"] or own["latestRunId"], stored and stored["usedMessage"])
+    reason = reason or messages.display_failure(unit.evidence.get("messages", thread), item, plan.code,
+                                                plan.must_include)
     if reason:
         return refused(reason)
     data = ledgers.new(local.common, thread, stored)
@@ -97,9 +99,9 @@ def confirm(cwd, thread, wanted, directory, acceptances):
                             "runId": item["runId"], "confirmedAt": evidence.iso(evidence.now())}
     data["plan"] = {
         "facts": plan.facts, "accepted": plan.decision.names, "retained": sorted(plan.decision.retained),
-        "stays": plans.stays(unit, plan.decision),
+        "stays": plan.stays,
         "links": {ownership.subject((row["environmentId"], row["threadId"])): row["link"]
-                  for row in plans.threads(unit, plan.decision.retained)}}
+                  for row in plan.threads}}
     try:
         ledgers.save(local.common, thread, data, expected=data["revision"])
     except ledgers.Conflict:

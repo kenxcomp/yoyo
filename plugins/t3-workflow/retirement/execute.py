@@ -181,9 +181,9 @@ class Run:
             reached = self._sent(step)
         else:
             reached = phases.is_reached(self.unit, step)
-            if reached and step["step"] == "settle-task" and self.answer is None \
+            if reached and step["step"] == "settle-task" \
                     and phases.is_unsent(self.unit, step["subject"], step["before"]["commandId"]):
-                # The command is stored, but its wake may never have left the issuing run.
+                # The command is stored, but nobody has woken its Dispatcher. A reported result says nothing about that.
                 if issuing:
                     raise wait("dispatcher_working", step["subject"])
                 # The same command again has no second effect, so nothing limits the number of repetitions.

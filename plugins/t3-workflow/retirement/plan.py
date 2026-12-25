@@ -1,5 +1,6 @@
 """Decisions, lanes, ordered actions, the Dry-Run, the plan digest and the changes that a confirmed plan allows."""
 from dataclasses import dataclass, field
+from functools import cached_property
 import os
 
 from communication.contracts import digest
@@ -70,9 +71,10 @@ def lane(view, retained):
     return GROUPED if view.uncleaned[0].kind == ownership.ACTIVE else DIRECT
 
 
-def _is_grouped(view):
-    """Whether the Worker is in a sidebar group that it must leave before its archive."""
-    return bool(view.row) and observations.group_id(view.row) not in (None, layout.BACKGROUND_GROUP["id"])
+def _sidebar_group(view):
+    """The ID of the sidebar group that the Worker must leave before its archive, or None."""
+    found = observations.group_id(view.row) if view.row else None
+    return None if found == layout.BACKGROUND_GROUP["id"] else found
 
 
 def is_pinned(unit):
@@ -93,7 +95,7 @@ def _worker_steps(view, retained):
             steps.append(Step("A", "settle-task", item.name, (view, item)))
         else:
             steps += [Step("A", "send-cleanup", thread, (view, item)), settle]
-    if _is_grouped(view):
+    if _sidebar_group(view):
         steps.append(Step("A", "ungroup-worker", thread, view))
     return [*steps, Step("A", "archive-worker", thread, view)]
 
@@ -191,9 +193,11 @@ def stays(unit, decision):
         add("worktree", view.place.path, "a Worker keeps its own worktree")
         if view.place.branch:
             add("branch", view.place.branch, "a Worker keeps its task branch")
+        cleans = lane(view, decision.retained) in (GROUPED, DIRECT)
         for child in view.tree["children"]:
-            if not child["removable"] and child["class"] != gitfacts.MISSING:
-                add("child_worktree", child["path"], "recorded to be kept")
+            if child["class"] != gitfacts.MISSING and not (child["removable"] and cleans):
+                add("child_worktree", child["path"], "this plan has no cleanup for its Worker" if child["removable"]
+                    else "recorded to be kept")
             ignored(child["path"], child["ignored"])
         ignored(view.place.path, view.tree["ignored"])
         owned = view.tree["ownership"] or {"simulators": [], "buildOutputs": []}
@@ -233,7 +237,7 @@ def _group_facts(unit, group):
 def _worker_facts(view):
     thread, tree = view.thread or {}, view.tree if not view.tree_error else None
     return {"items": [item.name for item in view.items], "archived": thread.get("archived"),
-            "sidebarGroup": _is_grouped(view),
+            "sidebarGroup": _sidebar_group(view),
             "latestRunId": thread.get("latestRunId"), "runCount": thread.get("runCount"),
             "worktree": view.place.path, "class": view.place.kind, "threadWorktree": thread.get("worktreePath"),
             "head": tree and tree["head"], "branch": tree and tree["branch"], "stage": tree and tree["stage"],
@@ -261,8 +265,8 @@ def follow_places(facts, unit):
     The confirmed plan takes each away once. A place that comes back is a new decision of the user.
     """
     for view in unit.workers.values():
-        if view.subject in facts["workers"] and not _is_grouped(view):
-            facts["workers"][view.subject]["sidebarGroup"] = False
+        if view.subject in facts["workers"] and not _sidebar_group(view):
+            facts["workers"][view.subject]["sidebarGroup"] = None
     if not is_pinned(unit):
         facts["pinned"] = False
 
@@ -283,7 +287,7 @@ def _worker_changes(before, after, cleaned, proven):
             found.append("children")
     if before["archived"] != after["archived"] and not (after["archived"] and proven):
         found.append("archived")
-    if after["sidebarGroup"] and not before["sidebarGroup"]:
+    if after["sidebarGroup"] not in (None, before["sidebarGroup"]):
         found.append("sidebarGroup")
     # Exactly the cleanup runs may follow the confirmed run, without another one between or after them. A deleted Worker
     # has no run count, and nothing can clean it.
@@ -368,10 +372,29 @@ class Plan:
     def code(self):
         return f"retire-{self.digest[:10]}" if self.clean else None
 
+    @cached_property
+    def threads(self):
+        return threads(self.unit, self.decision.retained)
+
+    @cached_property
+    def stays(self):
+        return stays(self.unit, self.decision)
+
+    @property
+    def must_include(self):
+        """The texts that the user must have seen before the confirmation, each once."""
+        if not self.clean:
+            return []
+        listed = {row["threadId"] for row in self.threads}
+        return list(dict.fromkeys([
+            self.code, *(row["link"] or row["threadId"] for row in self.threads),
+            *(step.subject for step in self.steps if step.subject not in listed),
+            *(row["subject"] for row in self.stays), *self.decision.names]))
+
     def report(self):
         return {"verdict": "clean" if self.clean else "blocked",
                 "reasons": list(dict.fromkeys(row["code"] for row in self.blockers)), "digest": self.digest,
                 "code": self.code, "blockers": self.blockers, "accepted": self.decision.accepted,
-                "dryRun": {"threads": threads(self.unit, self.decision.retained),
-                           "actions": [step.shown for step in self.steps], "stays": stays(self.unit, self.decision),
+                "mustInclude": self.must_include,
+                "dryRun": {"threads": self.threads, "actions": [step.shown for step in self.steps], "stays": self.stays,
                            "notChecked": ["other_repositories"]}}

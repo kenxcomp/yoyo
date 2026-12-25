@@ -339,6 +339,7 @@ class EvidenceSources(UnitFixture):
             ("thread", "evidence_missing", thread(latestRunId="run without number")),
             ("thread", "evidence_invalid", thread(threadId="another")),
             ("thread", "evidence_invalid", thread(archived="no")),
+            ("thread", "evidence_invalid", thread(link=["no text"])),
             ("thread", "evidence_invalid", thread(runCount=0)),
             ("listing", "evidence_invalid", twice("title")),
             ("listing", "evidence_missing",
@@ -778,6 +779,50 @@ class Blockers(UnitFixture):
         self.request_refresh(gid)
         self.assert_blocker("refresh_pending", f"{gid}/refresh")
 
+    def test_the_texts_that_the_user_must_see(self):
+        gid = self.unit()
+        kept = self.member(gid, merged=False)
+        self.member(gid, task="other", worker="worker-2")
+        link = "[Other](t3://thread/worker-2)"
+
+        def change(request, envelope):
+            if (request["kind"], request["subject"]) == ("thread", "worker-2"):
+                envelope["result"]["thread"]["link"] = link
+        self.decision(gid)
+        accepted = [f"merge_unproven:{WORKER}", f"worker_reached:{WORKER}", f"open_decision:{gid}/pick"]
+        blocked, refused = self.preflight(), self.retire("preflight", "--thread", "nobody", "--evidence", self.evidence())
+        self.assertEqual([(row["verdict"], row["mustInclude"]) for row in (blocked, refused)],
+                         [("blocked", []), ("refused", [])])
+        shown = self.preflight(*accepted, evidence=self.evidence(mutate=change))
+        self.assertEqual(shown["verdict"], "clean", shown["blockers"])
+        texts = shown["mustInclude"]
+        self.assertEqual(len(texts), len(set(texts)))
+        self.assertEqual(set(texts), {
+            shown["code"], LEAD, DISPATCHER, WORKER, link, f"{gid}/other", gid, str(kept),
+            "feat/task", str(self.worktree), "feat/other", str(self.repo), f"{gid}/pick", *accepted})
+
+    def test_a_child_worktree_that_no_cleanup_removes_is_listed(self):
+        gid = self.unit()
+        path = self.member(gid, state=True)
+
+        def listed(*accept):
+            shown = self.clean(*accept)
+            found = [row["subject"] for row in shown["dryRun"]["stays"] if row["kind"] == "child_worktree"]
+            self.assertLessEqual(set(found), set(shown["mustInclude"]))
+            return found
+        early = self.child(path, "early")
+        self.assertEqual(listed(), [])
+        self.submit(gid, "earlier", "task.settle", workerThreadId=WORKER, payload={
+            "worktreePath": str(path), "inputDigest": gitfacts.check_inputs(path, "0" * 64)["digest"]})
+        self.dispatch(gid)
+        self.assertFalse(early.exists())
+        self.assertEqual(listed(), [])
+        late = self.child(path, "late")
+        self.assertEqual(listed(), [str(late)])
+        # Nobody cleans a retained Worker either.
+        (path / "new.txt").write_text("new")
+        self.assertEqual(listed(f"worktree_dirty:{WORKER}"), [str(late)])
+
     def test_mixed_lanes(self):
         self.member(self.unit(), state=True)
         self.flow_record(LEAD, task="old", worker=WORKER, event="task.completed")
@@ -889,7 +934,7 @@ class Blockers(UnitFixture):
 class PlanFacts(unittest.TestCase):
     """The comparison of a unit with its confirmed facts."""
 
-    WORKER = {"items": ["g/a"], "archived": False, "sidebarGroup": False, "latestRunId": "r:ordinal:3", "runCount": 3,
+    WORKER = {"items": ["g/a"], "archived": False, "sidebarGroup": None, "latestRunId": "r:ordinal:3", "runCount": 3,
               "worktree": "/w", "class": "valid", "threadWorktree": "/w", "head": "1", "branch": "b", "stage": "completed",
               "ownership": {**dict.fromkeys(gitfacts.OWNED_KINDS, []), "replaySlots": [{"id": 1, "disposition": "x"}]},
               "children": [["/c", "valid", "t", "1"]]}
@@ -925,8 +970,10 @@ class PlanFacts(unittest.TestCase):
             before = {**self.WORKER, "archived": True}
             self.assertEqual(plan._worker_changes(before, self.WORKER, (), proven), ["archived"])
         # The plan has a step for a Worker that leaves its sidebar group, and none for one that joins a group.
-        self.assertEqual(self.worker(sidebarGroup=True), ["sidebarGroup"])
-        self.assertEqual(plan._worker_changes({**self.WORKER, "sidebarGroup": True}, self.WORKER, (), False), [])
+        self.assertEqual(self.worker(sidebarGroup="a"), ["sidebarGroup"])
+        grouped = {**self.WORKER, "sidebarGroup": "a"}
+        for after, expected in (("a", []), (None, []), ("b", ["sidebarGroup"])):
+            self.assertEqual(plan._worker_changes(grouped, {**grouped, "sidebarGroup": after}, (), False), expected)
 
     def test_a_deleted_worker_has_no_runs_to_count(self):
         gone = {**self.WORKER, "archived": None, "latestRunId": None, "runCount": None, "threadWorktree": None}

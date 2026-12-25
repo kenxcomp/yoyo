@@ -217,6 +217,64 @@ class Confirmation(RunFixture):
                                      self.evidence(drop=("messages",)))["reasons"], ["evidence_missing"])
         self.assertTrue(self.confirm(plan)["confirmed"])
 
+    def test_the_user_must_have_seen_the_plan(self):
+        plan = self.preflight()
+        texts = plan["mustInclude"]
+
+        def cut():
+            self.host.items[LOCAL, LEAD][-1]["textTruncated"] = True
+
+        def show(*parts):
+            for part in parts:
+                self.host.reply(LEAD, "\n".join(part))
+        cases = {
+            "never": (lambda: None, "plan_not_shown"),
+            "one text is missing": (lambda: show(texts[:-1]), "plan_not_shown"),
+            "only the code is missing": (lambda: show(texts[1:]), "plan_not_shown"),
+            "over two runs": (lambda: (show(texts[:2]), self.later(), show([texts[0], *texts[2:]])), "plan_not_shown"),
+            "by the user": (lambda: self.host.say("\n".join(texts)), "plan_not_shown"),
+            "by another agent": (lambda: self.host.message(LEAD, "\n".join(texts)), "plan_not_shown"),
+            "a cut text": (lambda: (show(texts[:-1]), cut()), "evidence_missing"),
+            "the code itself is cut": (lambda: (show(texts[1:]), cut()), "evidence_missing"),
+            "over two messages": (lambda: show(texts[:2], texts[2:]), None),
+            "before a milestone": (lambda: (show(texts), self.later()), None)}
+        for name, (display, reason) in cases.items():
+            with self.attempt(shown=name):
+                display()
+                self.host.say(plan["code"])
+                if reason:
+                    self.assertEqual(self.refused(plan), [reason])
+                    self.assertFalse((self.common / LEDGER).exists())
+                else:
+                    self.assertTrue(self.confirm(plan)["confirmed"])
+        self.host.say(plan["code"])
+        self.show(plan)
+        self.assertEqual(self.refused(plan), ["plan_not_shown"])
+        self.host.say(plan["code"])
+        self.assertTrue(self.confirm(plan)["confirmed"])
+
+    def test_the_whole_run_that_showed_the_plan_must_be_read(self):
+        plan = self.preflight()
+        self.later()
+        for part in plan["mustInclude"][1:], plan["mustInclude"][:1]:
+            self.host.reply(LEAD, "\n".join(part))
+        self.host.say(plan["code"])
+
+        def confirm(count):
+            """Read only the newest `count` messages."""
+            def change(request, envelope):
+                if request["kind"] == "messages":
+                    envelope["result"] = self.host.pages(LEAD, size=count)[:1]
+            return self.confirm(plan, evidence=self.evidence(mutate=change))["reasons"]
+        self.assertEqual([confirm(count) for count in (1, 2)], [["evidence_missing"]] * 2)
+        self.assertEqual(confirm(3), [])
+        # The run is read from its start, and it shows only the code.
+        self.host.message(LEAD, "Milestone")
+        self.host.items[LOCAL, LEAD] = [item for item in self.host.items[LOCAL, LEAD]
+                                        if plan["mustInclude"][1] not in item["text"]]
+        self.host.say(plan["code"])
+        self.assertEqual((confirm(5), confirm(6)), (["evidence_missing"], ["plan_not_shown"]))
+
     def test_an_outstanding_step_blocks_a_new_confirmation(self):
         plan = self.approve()
         self.assertEqual(self.next()["state"], "action")
@@ -775,6 +833,28 @@ class Changes(RunFixture):
             self.host.thread(LEAD)["pinned"], self.host.thread(WORKER)["group"] = False, None
             self.assertEqual(self.next()["action"]["step"], "settle-task")
 
+    def test_a_worker_that_moves_to_another_sidebar_group(self):
+        self.grouped()
+        self.host.thread(WORKER)["group"] = dict(MANUAL)
+
+        def move():
+            self.host.thread(WORKER)["group"] = {"id": "another", "name": "Another"}
+        plan = self.clean()
+        with self.attempt(case="before the confirmation"):
+            move()
+            self.host.say(plan["code"])
+            self.assertEqual(self.confirm(plan)["reasons"], ["plan_changed"])
+        self.perform(self.until("settle-task"))
+        with self.attempt(case="during the cleanup"):
+            self.assertEqual(self.next("ok")["reason"], "dispatcher_working")
+            move()
+            self.work()
+            self.assert_void(self.next(), WORKER, "sidebarGroup")
+        self.perform(self.drive(until="ungroup-worker")[1]["action"])
+        move()
+        self.assert_void(self.next("ok"), WORKER, "sidebarGroup")
+        self.assertEqual(len(self.calls("ungroup")), 1)
+
     def test_a_group_or_pin_that_comes_back(self):
         """The plan takes each away once. What the user does after that is not reverted."""
         def group():
@@ -888,50 +968,85 @@ class GroupedCleanup(RunFixture):
         self.later()
         self.assert_halt(self.next(), "inputs_changed", f"{gid}/{TASK}")
 
-    def test_a_wake_that_nobody_sent_is_returned_again(self):
-        """The issuing run stored the command and ended before it forwarded the wake."""
+    def stored_command(self):
+        """The issuing run stores the command and ends before it forwards the wake."""
         gid = self.grouped(state=True)
         action = self.until("settle-task")
         paths = {f"{{{name}}}": str(self.file(value)) for name, value in action["files"].items()}
         submit = [paths.get(argument, argument) for argument in action["argv"]]
         self.run_process(submit, self.repo)
+        return gid, action, submit
 
-        def assert_waits(answer):
-            self.assertEqual((answer["state"], answer["reason"]), ("wait", "dispatcher_working"), answer)
-        with self.attempt(case="the answer was seen"):
-            assert_waits(self.next("ok"))
-            self.later()
-            assert_waits(self.next())
+    def assert_waits(self, answer):
+        self.assertEqual((answer["state"], answer["reason"]), ("wait", "dispatcher_working"), answer)
+
+    def assert_repeated(self, answer, action):
+        self.assertEqual({**(answer["action"] or {}), "id": action["id"]}, action, answer)
+        return answer["action"]
+
+    def reported(self, result):
+        """The answer of the command says nothing about its wake."""
+        gid, action, _submit = self.stored_command()
+        for _ in range(2):
+            self.assert_waits(self.next(result))
+            self.assertEqual(self.stored()["outstanding"]["id"], action["id"])
+        self.later()
+        self.assert_repeated(self.next(), action)
+        self.later()
+        again = self.assert_repeated(self.next(result), action)
+        return gid, action, again
+
+    def test_a_reported_success_does_not_end_the_repetition(self):
+        gid, action, _again = self.reported("ok")
+        self.later()
+        with self.attempt(case="the user cancels"):
+            self.host.thread(LEAD)["pendingRequestCount"] = 1
+            self.assertEqual(self.next("ok")["reason"], "message_queued")
+        with self.attempt(case="bad evidence"):
+            self.assertEqual(self.next("ok", evidence=self.evidence(drop=("listing",)))["reason"], "evidence_missing")
+            self.assert_repeated(self.next(), action)
+        name = action["files"]["command"]["commandId"]
+        self.edit(gid, lambda group: group["commands"][name].update(status="rejected"))
+        self.assert_halt(self.next("ok"), "cleanup_failed", f"{gid}/{TASK}")
+
+    def test_a_reported_refusal_does_not_end_the_repetition(self):
+        _gid, _action, again = self.reported("refused")
+        self.perform(again)
+        self.assert_waits(self.next("refused"))
+        self.assertIsNone(self.stored()["outstanding"])
+        self.work()
+        self.assertEqual(self.next()["action"]["step"], "archive-worker")
+
+    def test_a_wake_that_nobody_sent_is_returned_again(self):
+        gid, action, submit = self.stored_command()
         with self.attempt(case="it was sent"):
             self.perform(action)
             self.later()
-            assert_waits(self.next())
+            self.assert_waits(self.next())
         with self.attempt(case="the unit changed"):
             self.commit(self.path, "late.txt")
             self.later()
             self.assert_void(self.next(), WORKER, "head")
         # The issuing run can still send it. Neither this wait nor a queued message forgets the wake.
-        assert_waits(self.next())
+        self.assert_waits(self.next())
         self.host.message(LEAD, "Later", pending=True)
         self.host.thread(LEAD).update(activeRunId=None, status="completed")
         self.assertEqual(self.next()["reason"], "message_queued")
         self.host.thread(LEAD)["pendingRequestCount"] = 0
-        again = self.next()["action"]
-        self.assertEqual({**(again or {}), "id": action["id"]}, action)
+        self.assert_repeated(self.next(), action)
         for repetition in range(3):
             # The repetition creates no second command, so every further interruption is answered the same way.
             if repetition:
                 self.run_process(submit, self.repo)
             self.later()
-            again = self.next()["action"]
-            self.assertEqual({**(again or {}), "id": action["id"]}, action)
+            again = self.assert_repeated(self.next(), action)
         with self.attempt(case="the answer of a repetition was seen"):
-            assert_waits(self.next("ok"))
+            self.assert_waits(self.next("ok"))
             self.later()
-            assert_waits(self.next())
+            self.assert_repeated(self.next(), action)
         self.assertEqual(self.perform(again), "ok")
         self.assertEqual(len(self.queued_settles(gid)), 1)
-        assert_waits(self.next("ok"))
+        self.assert_waits(self.next("ok"))
         self.work()
         self.assertEqual(self.next()["action"]["step"], "archive-worker")
 
@@ -1092,6 +1207,23 @@ class DirectCleanup(RunFixture):
         self.perform(settle)
         self.assert_void(self.next("ok"), WORKER, "children")
         self.assert_child_is_planned(child)
+
+    def test_a_commit_after_the_cleanup_leaves_no_proof(self):
+        self.begin()
+        self.direct_cleanup(WORKER)
+        self.assertEqual(self.next("ok")["action"]["step"], "settle-worker")
+        self.assert_halt(self.next("refused"), "action_refused")
+
+        def planned():
+            return [row["step"] for row in self.clean()["dryRun"]["actions"] if row["phase"] == "A"]
+        self.assertEqual(planned(), ["settle-worker", "archive-worker"])
+        # Work without a new run of the Worker.
+        self.commit(self.path, "late.txt")
+        self.merge(TASK)
+        self.assertEqual(planned(), ["send-cleanup", "settle-worker", "archive-worker"])
+        self.approve()
+        self.assertEqual(self.drive()[0][0], ("send-cleanup", WORKER))
+        self.assertEqual(len(self.calls("t3_thread_send")), 2)
 
     def test_a_removed_child_worktree_that_is_back_leaves_no_proof(self):
         self.path = self.version1(state=True)
@@ -1256,12 +1388,16 @@ class Variants(RunFixture):
             data = json.loads(receipt.read_text())
             group_store.atomic_write_json(receipt, {**data, "status": "pending_run_verification"})
             self.assertIn(("remote_cleanup_required", subject), self.blocked())
-        plan = self.clean()
-        self.host.say(plan["code"])
         link = "[Remote task](t3://thread/remote)"
-        self.assertTrue(self.confirm(plan, evidence=self.evidence(mutate=lambda request, envelope: envelope["result"][
-            "thread"].update(link=link) if (request["kind"], request["environmentId"]) == ("thread", REMOTE)
-            else None))["confirmed"])
+
+        def change(request, envelope):
+            if (request["kind"], request["environmentId"]) == ("thread", REMOTE):
+                envelope["result"]["thread"]["link"] = link
+        plan = self.preflight(evidence=self.evidence(mutate=change))
+        self.assertIn(link, plan["mustInclude"])
+        self.show(plan)
+        self.host.say(plan["code"])
+        self.assertTrue(self.confirm(plan, evidence=self.evidence(mutate=change))["confirmed"])
         answer = self.next()
         self.assertEqual(answer["action"]["args"],
                          {"action": "archive", "threadId": WORKER, "environmentId": REMOTE}, answer)
