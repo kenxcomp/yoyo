@@ -1,0 +1,35 @@
+{
+  "comment": "Field shapes observed on the T3 host with disposable threads. IDs, titles and paths are samples.",
+  "facts": [
+    "Launching from a thread without a group creates a group named after it that holds the launching thread and the new thread.",
+    "Launching from a grouped thread adds the new thread to that group.",
+    "group with another group's ID is refused until ungroup. group with the current ID, and ungroup without a group, succeed.",
+    "A pin survives ungroup and group.",
+    "settle is refused while a thread runs. A new message clears settled.",
+    "A queued message adds a run at once: runCount and latestRunId change.",
+    "archive has no busy check. It cancels a queued run; latestRunId then goes back to the last started run, but runCount keeps the cancelled run.",
+    "An archived thread can be read, is missing from listings, refuses messages with thread_not_sendable and refuses a second archive.",
+    "unarchive keeps the group. worktreePath stays after the worktree is removed."
+  ],
+  "show": {
+    "thread": {
+      "threadId": "thread-worker", "projectId": "project-1", "title": "Sample task", "createdBy": "agent",
+      "status": "completed", "latestRunId": "run:thread:thread-worker:ordinal:2", "activeRunId": null,
+      "branch": "feat/sample", "worktreePath": "/tmp/sample-worktree", "parentThreadId": null,
+      "relationshipToParent": null, "runCount": 2, "itemCount": 9, "pendingRequestCount": 0, "archived": false,
+      "settled": true, "settledAt": "2026-01-01T00:00:00.000Z", "snoozed": false, "snoozedUntil": null,
+      "group": {"id": "e9ac9788-2788-4c9a-9832-e87097fc5142", "name": "Sample group"}
+    },
+    "messages": [],
+    "error": null
+  },
+  "listRow": {
+    "threadId": "thread-worker", "projectId": "project-1", "title": "Sample task", "createdBy": "agent",
+    "status": "completed", "latestRunId": "run:thread:thread-worker:ordinal:2", "settled": true,
+    "settledAt": "2026-01-01T00:00:00.000Z", "snoozed": false, "snoozedUntil": null, "pinned": false,
+    "group": {"id": "e9ac9788-2788-4c9a-9832-e87097fc5142", "name": "Sample group"}, "blockedOnThreadWait": false,
+    "pendingBackgroundTasks": [], "waitingForInput": false, "parentThreadId": null, "relationshipToParent": null,
+    "itemCount": 9
+  },
+  "mcpPage": {"projectId": "project-1", "currentThreadId": "thread-lead", "threads": [], "nextCursor": null, "total": 0}
+}

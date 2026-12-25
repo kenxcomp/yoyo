@@ -85,7 +85,7 @@ The task card preserves scope IDs and explicit pins. Each new batch resolves the
 
 Old workflow state and `T3_MODEL_SNAPSHOT` are accepted as scope hints. Earlier versions did not distinguish pins from defaults. Carry over only explicitly confirmed selections with `--override` when resuming old tasks. Use the original panel task ID if known. T3 handoff consults the new-thread role only on start.
 
-The [skill](skills/t3-model-settings/SKILL.md) calls T3’s browser tools. From a shell, plain `panel.py open` uses the system browser. The `--t3-preview` flag returns private JSON for `preview_open`, while `--no-browser` returns only the private link. Keep the full loopback URL intact.
+The [skill](skills/t3-model-settings/SKILL.md) calls T3’s browser tools. From a shell, plain `panel.py open` uses the system browser. The `--t3-preview` flag returns private JSON with an `environment-port` target for `preview_open`, while `--no-browser` returns only the private link. Keep the full loopback URL intact.
 
 Run `python3 -B -m unittest discover -s plugins/t3-workflow/model-settings` to verify settings and the native adapters. Run `node --test plugins/t3-workflow/model-settings/test_i18n.mjs` with Node.js 22.7+ to check browser language selection and translated labels. The panel itself does not require Node.js.
 
@@ -142,6 +142,10 @@ Run `python3 -B scripts/t3-flow.py --help` here. From a bound task's worktree, i
 The Git common directory holds a private `t3-flow-v1` dispatch ledger keyed by coordinator and task, including workspace bindings and receipt hashes. Retain it through recovery. No content is posted to a server by this helper. For measurement scope and cleanup see [observability](references/observability.md). See also the [architecture decision](../../docs/agent-architecture.md).
 
 </details>
+
+### T3 sidebar
+
+Coordinators stay pinned at top level. Their Dispatchers and Workers go into one shared, collapsible group named **Background · Dispatchers & Workers**, across all repositories. An idle Dispatcher settles itself, and a Worker is archived after its cleanup is verified. To sort existing threads, ask the coordinator to tidy the sidebar. It shows a plan first and leaves threads without a workflow record alone. See the [sidebar reference](references/sidebar.md).
 
 ## Observability, persistent state & autonomous mode
 

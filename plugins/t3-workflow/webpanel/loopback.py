@@ -1,8 +1,9 @@
 """HTTP security shell for local panels: loopback only, random port, and a token that stays in the URL fragment.
 
-Every request needs exactly one matching Host. API requests also need the token, and writes need exactly one matching
-Origin and a JSON content type. An app provides state() for GET /api/state and handle_action(body) for
-POST /api/action. The model settings panel keeps its own server because its routes and localized errors differ.
+Every request needs exactly one Host, 127.0.0.1:<port> or localhost:<port>. API requests also need the token, and
+writes need exactly one Origin that names the same Host, and a JSON content type. An app provides state() for
+GET /api/state and handle_action(body) for POST /api/action. The model settings panel overrides Handler._handle
+because its routes and localized errors differ.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -10,11 +11,13 @@ import re
 import secrets
 import subprocess
 import time
+from urllib.parse import urlsplit
 import webbrowser
 
 from communication.contracts import decode
 
 BODY_LIMIT = 262144
+FRAGMENT = "/#[A-Za-z0-9_-]{43}"  # token_urlsafe(32) produces 43 unpadded characters.
 
 
 class Conflict(Exception):
@@ -27,7 +30,7 @@ class Conflict(Exception):
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
-        pass
+        pass  # Do not persist URLs or local settings.
 
     def setup(self):
         super().setup()
@@ -47,22 +50,30 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
-    def _single(self, name, expected):
-        # A repeated header is refused: another reader could have used the other value.
-        return self.headers.get_all(name) == [expected]
+    # Host and Origin are read with get_all: a repeated header is refused, because another reader could have used the
+    # other value. The matched Host belongs to one request, so it is returned and never stored on the shared server.
+    def matched_host(self):
+        values = self.headers.get_all("Host", [])
+        return values[0] if len(values) == 1 and values[0] in self.server.hosts else None
+
+    def origin_matches(self, host):
+        return self.headers.get_all("Origin") == ["http://" + host]
+
+    def authorized(self, host, write):
+        token = self.headers.get("X-Panel-Token", "").encode()
+        return (secrets.compare_digest(token, self.server.token.encode())
+                and (not write or self.origin_matches(host)))
 
     def _handle(self, write=False):
-        host = self.server.host
-        if not self._single("Host", host):
+        host = self.matched_host()
+        if host is None:
             return self.reply(403, {"error": "Invalid Host header."})
         if not write and self.path in self.server.static:
             file, mime = self.server.static[self.path]
             return self.reply(200, file.read_bytes(), mime)
         if self.path != ("/api/action" if write else "/api/state"):
             return self.reply(404, {"error": "Not found."})
-        token = self.headers.get("X-Panel-Token", "").encode()
-        if (not secrets.compare_digest(token, self.server.token.encode())
-                or (write and not self._single("Origin", "http://" + host))):
+        if not self.authorized(host, write):
             return self.reply(403, {"error": "Invalid panel token."})
         if write and self.headers.get_content_type() != "application/json":
             return self.reply(403, {"error": "Invalid content type."})
@@ -101,22 +112,33 @@ class Handler(BaseHTTPRequestHandler):
         self._handle(True)
 
 
-def server_for(app, static):
-    """static maps a URL path to (file Path, MIME type). An app that cannot load its state never gets a server."""
-    app.state()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+def bind_server(handler):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     server.host = "127.0.0.1:" + str(server.server_port)
+    # T3's environment-port preview opens the same loopback server as localhost.
+    server.hosts = (server.host, "localhost:" + str(server.server_port))
     server.token = secrets.token_urlsafe(32)
-    server.app = app
-    server.static = static
     server.timeout = 1
     server.last_active = time.monotonic()
     return server
 
 
+def server_for(app, static):
+    """static maps a URL path to (file Path, MIME type). An app that cannot load its state never gets a server."""
+    app.state()
+    server = bind_server(Handler)
+    server.app = app
+    server.static = static
+    return server
+
+
 def serve(app, static, idle):
+    serve_until_idle(server_for(app, static), idle)
+
+
+def serve_until_idle(server, idle):
     """Print the panel URL, then answer requests until the panel has been idle for this many seconds."""
-    with server_for(app, static) as server:
+    with server:
         print(f"http://{server.host}/#{server.token}", flush=True)
         while time.monotonic() - server.last_active < idle:
             server.handle_request()
@@ -125,10 +147,43 @@ def serve(app, static, idle):
 def panel_url(value, name):
     if not isinstance(value, str):
         raise ValueError(f"缺少本地{name}链接。")
-    match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/#[A-Za-z0-9_-]{43}", value)
+    match = re.fullmatch(r"http://(?:127\.0\.0\.1|localhost):([1-9][0-9]{0,4})" + FRAGMENT, value)
     if not match or int(match[1]) > 65535:
         raise ValueError(f"无效的本地{name}链接。")
     return value
+
+
+def preview_request(url):
+    """Arguments for T3's preview_open. Only the calling agent can run it in the current thread."""
+    parts = urlsplit(url)
+    return {"target": {"kind": "environment-port", "port": parts.port, "protocol": "http",
+                       "path": "/#" + parts.fragment}, "open": True, "reuseExistingTab": False}
+
+
+def external_url(payload, name):
+    """Return the panel URL of untrusted launch JSON: {"target": ...}, or {"url": ...} from an older version."""
+    if not isinstance(payload, dict) or not payload.keys() & {"url", "target"}:
+        return panel_url(None, name)
+    if "target" not in payload:
+        return panel_url(payload["url"], name)
+    target = payload["target"]
+    # Check the port and path before joining them: port 80 and path "80/#..." would otherwise form port 8080.
+    if ("url" in payload or not isinstance(target, dict) or target.keys() != {"kind", "port", "protocol", "path"}
+            or target["kind"] != "environment-port" or target["protocol"] != "http"
+            or type(target["port"]) is not int or not 1 <= target["port"] <= 65535
+            or not isinstance(target["path"], str) or not re.fullmatch(FRAGMENT, target["path"])):
+        raise ValueError(f"无效的本地{name}链接。")
+    return f"http://127.0.0.1:{target['port']}{target['path']}"
+
+
+def open_external_payload(stream, name):
+    """Open the running panel that this launch JSON describes in the system browser."""
+    try:
+        payload = decode(stream.read())
+    except (ValueError, RecursionError):
+        # The decoder error can quote the payload or keep a copy of it, and the payload holds the token.
+        raise ValueError(f"无法读取本地{name}的启动 JSON。") from None
+    open_external(external_url(payload, name))
 
 
 def open_external(url):
@@ -145,7 +200,8 @@ def launch(command, name, *, payload=None, t3_preview=False, no_browser=False):
             json.dump(payload, proc.stdin)
             proc.stdin.close()
         line = proc.stdout.readline().strip()
-        if not line.startswith("http://127.0.0.1:"):
+        # The first line is the URL or the reason for a failure. Never repeat a URL: it could hold a token.
+        if not line.startswith("http://"):
             raise ValueError(line or f"{name}启动失败。")
         url = panel_url(line, name)
     except BaseException:
@@ -154,7 +210,7 @@ def launch(command, name, *, payload=None, t3_preview=False, no_browser=False):
     finally:
         proc.stdout.close()
     if t3_preview:
-        print(json.dumps({"url": url, "open": True, "reuseExistingTab": False}), flush=True)
+        print(json.dumps(preview_request(url)), flush=True)
     else:
         print(url, flush=True)
         if not no_browser:

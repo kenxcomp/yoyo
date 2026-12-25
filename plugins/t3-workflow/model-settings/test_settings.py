@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -12,6 +13,9 @@ from unittest.mock import patch
 
 from panel import server_for
 from settings import Settings, catalog, normalize
+
+sys.path.append(str(Path(__file__).resolve().parents[1] / "tests"))
+from test_webpanel import assert_request_matrix, concurrent_writes, raw_request
 
 
 CAPS = {"providers": [
@@ -128,7 +132,7 @@ class PanelTests(unittest.TestCase):
             self.settings.state()
         self.assertEqual(self.settings.path.read_text(), "{")
 
-    def start_api(self):
+    def start_api_server(self):
         server = server_for(self.settings)
         self.addCleanup(server.server_close)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -136,6 +140,11 @@ class PanelTests(unittest.TestCase):
         self.addCleanup(thread.join)
         self.addCleanup(server.shutdown)
         self.assertEqual(server.server_address[0], "127.0.0.1")
+
+        return server
+
+    def start_api(self):
+        server = self.start_api_server()
 
         def request(change=None, **headers):
             client = HTTPConnection(server.host, timeout=4)
@@ -149,6 +158,56 @@ class PanelTests(unittest.TestCase):
             finally:
                 client.close()
         return request
+
+    def test_A1_host_origin_matrix(self):
+        server = self.start_api_server()
+
+        def body():
+            return dict(action="save", scope="project", roles={"HOST": ONE},
+                        revision=self.settings.state()["revision"])
+
+        with patch.object(self.settings, "change", wraps=self.settings.change) as change:
+            def write_state():
+                path = self.settings.path
+                return change.call_count, path.read_bytes() if path.exists() else None
+
+            assert_request_matrix(self, server, "/api/state", body, write_state)
+
+    def test_A1_concurrent_writes_match_their_own_host(self):
+        server = self.start_api_server()
+        revision = self.settings.state()["revision"]
+        bodies = [dict(action="save", scope="project", revision=revision, roles={"HOST": route})
+                  for route in (ONE, TWO)]
+        with patch.object(self.settings, "change", wraps=self.settings.change) as change:
+            first, mixed_first, mixed_second, second = concurrent_writes(server, "/api/state", bodies)
+            self.assertEqual((mixed_first, mixed_second), (403, 403))
+            self.assertEqual(sorted((first, second)), [200, 409])
+            self.assertCountEqual([call.args[0] for call in change.call_args_list], bodies)
+        self.assertEqual(self.settings.overrides()["HOST"]["model"], (ONE if first == 200 else TWO)["model"])
+
+    def test_api_write_limit_and_content_type_keep_localized_400(self):
+        server = self.start_api_server()
+        change = dict(action="save", scope="project", revision=self.settings.state()["revision"],
+                      roles={"HOST": ONE})
+        data = json.dumps(change).encode()
+        headers = [("Host", server.host), ("Origin", "http://" + server.host),
+                   ("X-Panel-Token", server.token), ("Accept-Language", "en")]
+        for content_type, size in (("text/plain", len(data)), ("application/json", 131073)):
+            with self.subTest(content_type=content_type, size=size):
+                status, _, result = raw_request(
+                    server.server_address, "POST", "/api/state",
+                    [*headers, ("Content-Type", content_type), ("Content-Length", size)], data,
+                )
+                self.assertEqual(status, 400)
+                self.assertEqual(json.loads(result)["error"], "The request is too large or has an invalid format.")
+                self.assertFalse(self.settings.path.exists())
+        status, _, _ = raw_request(
+            server.server_address, "POST", "/api/state",
+            [*headers, ("Content-Type", "application/json; charset=utf-8"), ("Content-Length", 131072)],
+            data.ljust(131072, b" "),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(self.settings.overrides()["HOST"]["model"], ONE["model"])
 
     def test_api_errors_follow_each_panels_language(self):
         request = self.start_api()

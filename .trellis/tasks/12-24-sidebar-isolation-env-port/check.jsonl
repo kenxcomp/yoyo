@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Check that place, pin, archive-worker and tidy apply the same rules"}
+{"file": "docs/agent-architecture.md", "reason": "Check authority, evidence and recovery boundaries"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Check that receipts, commands and cleanup states are unchanged"}
+{"file": "plugins/t3-workflow/references/legacy-coordinator.md", "reason": "Check the legacy launch order (D10)"}

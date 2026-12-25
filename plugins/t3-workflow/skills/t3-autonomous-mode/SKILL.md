@@ -67,7 +67,7 @@ Run `bash "$AUTO_STATE" report [--group "$GROUP_ID" --target-ref "$TARGET_REF"] 
    ```bash
    bash "$AUTO_STATE" panel [--session "$SESSION_ID" | --rules-only] [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --t3-preview
    ```
-   Pass the printed `url` to `preview_open`. If T3's Browser is unavailable, run `python3 -B "$PLUGIN_ROOT/scripts/t3-autonomous-panel.py" open-external --url "$URL"`. Never print the URL in a report, commit or PR: it carries an access token.
+   Pass the printed JSON object unchanged to `preview_open`. If T3's Browser is unavailable, pipe the same JSON via stdin to `python3 -B "$PLUGIN_ROOT/scripts/t3-autonomous-panel.py" open-external`. Never print the JSON in a report, commit or PR: it carries an access token.
 2. **Only the user operates the panel.** Agents never click Confirm or a rule control, never call its write API and never edit `standing/rules.json`. The CLI can revoke a rule when the user asks for it, but cannot create one.
 3. With `ACTIVE=0`, a rule can decide one category. Read `<PLUGIN_ROOT>/references/standing-rules.md` before using it. `STANDING_MATCH=1` from `evaluate-risk` is not permission. A `choice` receipt covers no merge, CR, stage or plan gate.
 4. No rule covers a PR merge, destructive Git, a production release, human credentials, separate-task creation, or the categories `general-decision` and `uncertain-risk`. Ask the user.

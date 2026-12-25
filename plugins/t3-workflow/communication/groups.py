@@ -51,9 +51,9 @@ __all__ = [
     "group_path", "group_slot_key", "group_transaction", "groups_dir", "groups_root", "is_open_task",
     "is_pending_outbox", "lock_rank_guard", "normalize_pr_prefix", "normalize_stream",
     "normalize_target_ref", "now_iso",
-    "publish_immutable_json", "read_private_json", "rebind_lead_outbox", "receipts_dir",
+    "overlay_v2_task", "publish_immutable_json", "read_private_json", "rebind_lead_outbox", "receipts_dir",
     "ref_digest", "refresh_threshold", "repo_groups_lock", "require_active_group",
-    "scan_groups", "verify_task_identity", "wake",
+    "scan_groups", "task_is_open", "verify_task_identity", "wake",
 ]
 
 
@@ -284,16 +284,20 @@ def verify_task_identity(repo, meta, task, coordinator_or_scope=None, *, require
     }
 
 
-def is_open_task(repo, group, task_id, entry):
-    """Single authoritative open-task predicate shared by close_group and board (I-21, C19)."""
-    proj = _project_v2_task(repo, group["groupScopeId"], task_id, entry)
-    if proj.get("pendingGroupConvergence") is not None:
+def task_is_open(projected):
+    """Pure open-task predicate over a task entry that already carries its live flow state."""
+    if projected.get("pendingGroupConvergence") is not None:
         return True
-    if proj.get("status") in CLOSED_TASK_STATUSES:
+    if projected.get("status") in CLOSED_TASK_STATUSES:
         return False
-    if (proj.get("cleanupIntent") or {}).get("settled"):
+    if (projected.get("cleanupIntent") or {}).get("settled"):
         return False
     return True
+
+
+def is_open_task(repo, group, task_id, entry):
+    """Single authoritative open-task predicate shared by close_group and board (I-21, C19)."""
+    return task_is_open(_project_v2_task(repo, group["groupScopeId"], task_id, entry))
 
 
 def close_group(repo, *, group_id, lead_thread, force=False, reason=""):
@@ -344,6 +348,42 @@ def close_group(repo, *, group_id, lead_thread, force=False, reason=""):
                     "targetRef": group["targetRef"], "status": "closed"}
 
 
+def overlay_v2_task(entry, record):
+    """Pure overlay of a local-v2 flow record onto a copy of its task board entry (C12)."""
+    out = dict(entry)
+    if out.get("transportMode") != "local-v2" or not record:
+        return out
+    if record.get("thread"):
+        out["workerThreadId"] = record["thread"]
+    if record.get("run"):
+        out["activeRunId"] = record["run"]
+    if record.get("worker"):
+        out["worktreePath"] = record["worker"]
+    if record.get("event"):
+        out["flowEvent"] = record["event"]
+    if record.get("pauseKind"):
+        out["pauseKind"] = record["pauseKind"]
+    if record.get("pendingGroupConvergence") is not None:
+        out["pendingGroupConvergence"] = record["pendingGroupConvergence"]
+    if record.get("reportedPublication") is not None:
+        out["reportedPublication"] = record["reportedPublication"]
+    command = record.get("command")
+    if command and not isinstance(command, dict):
+        # The board always kept what it had read up to a damaged command and ignored the rest.
+        return out
+    if command and command.get("stage"):
+        out["stage"] = command["stage"]
+    if record.get("event") == "task.completed":
+        if out.get("status") not in ("settled", "closed"):
+            out["status"] = "completed"
+    elif record.get("run"):
+        if out.get("status") not in ("settled", "closed"):
+            out["status"] = "running"
+    elif command and out.get("status") == "queued":
+        out["status"] = "prepared"
+    return out
+
+
 def _project_v2_task(repo, scope_id, task_id, entry):
     """Overlay live local-v2 flow state onto a task board entry read-only (C12)."""
     out = dict(entry)
@@ -352,31 +392,7 @@ def _project_v2_task(repo, scope_id, task_id, entry):
     from . import store as flow_store
     try:
         with flow_store.transaction(repo, scope_id, task_id, write=False) as rec:
-            if rec:
-                if rec.get("thread"):
-                    out["workerThreadId"] = rec["thread"]
-                if rec.get("run"):
-                    out["activeRunId"] = rec["run"]
-                if rec.get("worker"):
-                    out["worktreePath"] = rec["worker"]
-                if rec.get("event"):
-                    out["flowEvent"] = rec["event"]
-                if rec.get("pauseKind"):
-                    out["pauseKind"] = rec["pauseKind"]
-                if rec.get("pendingGroupConvergence") is not None:
-                    out["pendingGroupConvergence"] = rec["pendingGroupConvergence"]
-                if rec.get("reportedPublication") is not None:
-                    out["reportedPublication"] = rec["reportedPublication"]
-                if rec.get("command") and rec["command"].get("stage"):
-                    out["stage"] = rec["command"]["stage"]
-                if rec.get("event") == "task.completed":
-                    if out.get("status") not in ("settled", "closed"):
-                        out["status"] = "completed"
-                elif rec.get("run"):
-                    if out.get("status") not in ("settled", "closed"):
-                        out["status"] = "running"
-                elif rec.get("command") and out.get("status") == "queued":
-                    out["status"] = "prepared"
+            out = overlay_v2_task(entry, rec)
     except Exception:
         pass
     return out

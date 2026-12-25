@@ -10,8 +10,9 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from retry.panel import launch_panel, open_external, panel_url, serve_panel
+from retry.panel import NAME, launch_panel, serve_panel
 from retry.store import EFFORT_KEYS, VALID_MODES, VALID_OUTCOMES, RetryStore, comparison_enums
+from webpanel import loopback
 
 
 def _parse_route(spec):
@@ -139,8 +140,7 @@ def parse_args():
 def main():
     args = parse_args()
     if args.command == "open-external":
-        payload = json.load(sys.stdin)
-        open_external(panel_url(payload.get("url") if isinstance(payload, dict) else None))
+        loopback.open_external_payload(sys.stdin, NAME)
         return 0
     if args.command == "serve":
         if not 30 <= args.idle <= 86400:

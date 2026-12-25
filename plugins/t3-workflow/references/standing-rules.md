@@ -150,7 +150,7 @@ Exit codes: `0` success, `1` refused, so ask the user, `2` wrong usage. Refusal 
 | --- | --- |
 | `evaluate-risk …` | Unchanged. When it reports `ACTIVE=0`, a rule matches and `--session` was not given, it appends `STANDING_MATCH=1`, `STANDING_RULE_SCOPE=project\|global` and `STANDING_NEXT=<command>`. For the four CR categories that is the CR command, and `STANDING_NEXT_CHOICE=<command>` names the route for a recommended `choice`. `ALLOWED=0` and exit 1 stay. |
 | `record-standing-decision (--file F \| --json J) --dedupe-key KEY [--group G --target-ref R]` | Authorizes an ungrouped `choice` or `workflow.advance`. In a grouped context it accepts only `choice` for the four CR categories. `--session` and `--scope` are wrong usage. |
-| `panel [--session ID \| --rules-only] [--group ID] [--target-ref REF] [--coordinator ID] [--scope KEY] --t3-preview` | Starts the panel and prints one line `{"url": …, "open": true, "reuseExistingTab": false}`. |
+| `panel [--session ID \| --rules-only] [--group ID] [--target-ref REF] [--coordinator ID] [--scope KEY] --t3-preview` | Starts the panel and prints one line `{"target": {"kind": "environment-port", "port": PORT, "protocol": "http", "path": "/#TOKEN"}, "open": true, "reuseExistingTab": false}`. |
 | `disable …` | Also writes the offline page and appends `HTML_REPORT_FILE=<path>`, or `HTML_REPORT_STATUS=failed`. Its exit code is unchanged. |
 
 `record-standing-decision` prints, on success:
@@ -249,12 +249,13 @@ lock of this order from another process.
 `scripts/t3-autonomous-panel.py serve [--repo DIR] [--session ID | --rules-only] [--group ID] [--target-ref REF]
 [--coordinator ID] [--scope KEY] [--idle SECONDS]` runs in the foreground and prints `http://127.0.0.1:PORT/#TOKEN`.
 `open` takes the same options, starts `serve` in the background and is what `t3-autonomous-state.sh panel` calls.
-`open-external --url URL` opens a valid panel URL in the system browser.
+`open-external` reads the launch JSON on stdin, with a `target` or the older `url`, and opens that panel in the system
+browser. `--url URL` is an alternative to stdin.
 `snapshot --session ID [--repo DIR] [--group ID] [--target-ref REF] [--coordinator ID] [--scope KEY] [--output FILE]`
 writes the offline page and prints `HTML_REPORT_FILE=<path>`.
 
-Every request needs exactly one matching `Host`. API requests need `X-Panel-Token`. Writes also need exactly one
-`Origin: http://127.0.0.1:PORT` and `Content-Type: application/json`. A failed check returns 403 and changes nothing.
+Every request needs exactly one `Host`, either `127.0.0.1:PORT` or `localhost:PORT`. API requests need `X-Panel-Token`. Writes also need exactly one
+`Origin` equal to `http://` plus the `Host` of the same request, and `Content-Type: application/json`. A failed check returns 403 and changes nothing.
 
 `GET /api/state` returns:
 
