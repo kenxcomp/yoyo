@@ -75,11 +75,13 @@ class Installation(unittest.TestCase):
         # Whole packages, so a module added later cannot be left out of the installer list.
         packages = [("t3-workflow", str(p.relative_to(PLUGINS / "t3-workflow")))
                     for pattern in ("standing/*.py", "autonomous_audit/*.py", "autonomous_audit/web/*", "webpanel/*.py",
-                                    "sidebar/*.py")
+                                    "sidebar/*.py", "coordinator_hub/*.py", "coordinator_hub/web/*")
                     for p in sorted((PLUGINS / "t3-workflow").glob(pattern))]
         self.assertTrue(packages)
         for name, file in (
             *packages,
+            ("t3-workflow", "scripts/t3-coordinator-hub.py"),
+            ("t3-workflow", "references/coordinator-hub.md"),
             ("t3-workflow", "scripts/t3-sidebar.py"),
             ("t3-workflow", "references/sidebar.md"),
             ("t3-workflow", "scripts/t3-standing.py"),
