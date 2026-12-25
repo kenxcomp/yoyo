@@ -103,6 +103,7 @@ def register_group_parser(commands):
                    choices=("completed", "rejected", "held", "reconcile_required", "dispatched"))
     c.add_argument("--result-ref")
     c.add_argument("--error")
+    c.add_argument("--worker-read", help="saved t3_thread_read pages of the bound cross-repo Worker")
     c.add_argument("--deliver", action="store_true")
     c.add_argument("--no-send", action="store_true")
 
@@ -175,6 +176,7 @@ def register_group_parser(commands):
         c.add_argument("--status")
         c.add_argument("--worktree")
         c.add_argument("--launch-request-id")
+        c.add_argument("--worker-read", help="saved t3_thread_read pages of the cross-repo Worker")
 
     c = sub.add_parser("verify-task")
     c.add_argument("--workflow", required=True, help="workflow state JSON file")
