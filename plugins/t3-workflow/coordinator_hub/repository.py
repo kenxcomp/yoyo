@@ -81,9 +81,9 @@ class _Reader:
                     ensure_private_dir(directory)
         except Exception:
             return self.write({"type": "failed"})
-        found = self._read_groups()
-        if not found:
-            # Without a group the other directories mean nothing, so their state gives no notice.
+        self._read_groups()
+        if not self.groups:
+            # Without an active group the other directories mean nothing, so their state gives no notice.
             return self.write({"type": "failed" if self.has_errors else "none"})
         self.usable = {name: _is_usable(self.records / name, self.notes)
                        for name in ("commands", "receipts", "hook-state")}
@@ -122,7 +122,7 @@ class _Reader:
     # Groups, flow records and receipts
 
     def _read_groups(self):
-        """Fill self.groups with the active groups. Return the number of usable group records."""
+        """Fill self.groups with the active groups."""
         found = {}
 
         def check(data, path):
@@ -134,7 +134,6 @@ class _Reader:
         _records, errors = self._read_all(self.records / "groups", check)
         self.has_errors = bool(errors)
         self.groups = {key: group for key, group in found.items() if group.record.get("status") != "closed"}
-        return len(found)
 
     def _read_flow(self, group, task):
         try:

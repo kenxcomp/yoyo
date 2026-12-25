@@ -293,6 +293,8 @@ class ScreeningTest(unittest.TestCase):
         "/api/src/main.py": "（路径）",
         "/Users/sample/My Files/说明 文档.md 之后": "（路径）",
         "Open /My Projects/setup.md": "Open （路径）", "/My Projects/shop/notes": "（路径）",
+        "请查看/My Projects/setup.md": "请查看（路径）", "请查看 /My Projects/说明.文档": "请查看 （路径）",
+        "/My Projects/a.7z": "（路径）",
         "see ./notes/a.md": "see （路径）", "see ../a": "see （路径）", "~/a": "（路径）",
         "open C:\\Temp\\a": "open （路径）", "open \\\\host\\a": "open （路径）",
         "See https://example.com/a now": "See （链接） now",
@@ -305,7 +307,8 @@ class ScreeningTest(unittest.TestCase):
             "/api/state", "/api/v1/users/{id}", "调用/api/state 接口", "my-very-long-sample-repository-2026",
             "是否把登录页面的按钮颜色改成蓝色并且在2小时后重新发布一次呢",
             "src/sample/a.py", "资料/项目/说明",
-            "Add /t3-coordinator-hub to release/1.2", "修复 /t3-coordinator-hub 和 feat/hub 的冲突")
+            "Add /t3-coordinator-hub to release/1.2", "修复 /t3-coordinator-hub 和 feat/hub 的冲突",
+            "支持 登录/注册 和 找回/重置.完成", "调用/api/state 和 feat/hub")
 
     def test_example_table(self):
         for text, expected in self.HIDDEN.items():
@@ -1187,6 +1190,21 @@ class ScanTest(HubFixture):
         (self.repo / ".git/t3-project-groups-v1/groups").chmod(0o755)
         state = view.build(scan.Scanner([str(empty), str(self.repo)]).scan())
         self.assertEqual((state["status"], state["notices"]), ("unavailable", ["repo：暂时无法读取"]))
+
+    def test_closed_groups_count_as_no_groups(self):
+        gid = self.started()
+        with self.edit_group(gid) as data:
+            data["status"] = "closed"
+        for name in ("t3-flow-v1", "t3-project-groups-v1/commands", "t3-project-groups-v1/receipts"):
+            directory = self.repo / ".git" / name
+            directory.mkdir(exist_ok=True)
+            directory.chmod(0o755)
+        found = scan.Scanner([str(self.repo)]).scan()["repositories"][0]
+        self.assertEqual(found["coverage"], "none")
+        self.assertEqual(self.hub()["notices"], [])
+        (self.group_file(gid).parent / "broken.json").write_text("{")
+        (self.group_file(gid).parent / "broken.json").chmod(0o600)
+        self.assertEqual(self.hub()["notices"], ["repo：暂时无法读取"])
 
     def test_close_before_the_first_child_ends_the_scan_at_once(self):
         scanner = scan.Scanner([str(self.repo)] * 3)
