@@ -28,7 +28,7 @@
 )
 ```
 
-检查结果应有 15 行 `OK`，每行对应一个技能。安装脚本会在 `~/.agents/skills/` 下创建符号链接，请保留克隆的仓库目录。如需开启 Claude Code / Antigravity / Codex 进程级硬护栏——包含 `PreToolUse` 分层测试门禁（防误跑全量、同提交去重、异常含 `invocation-error` 错参自愈）与三端 `Stop` 流程汇报守卫（经 HMAC 任务绑定与单回合熔断拦截未汇报里程碑/PR/未确认唤醒与 outbox，不影响普通开发）——可在安装 `t3-workflow` 时附加 `--with-hooks`，或使用 `--hooks-only --test-gate-hooks` / `--hooks-only --reporting-hooks`（搭配 `--check`/`--uninstall`）独立装检卸且保留技能软链与第三方 hook（设置 `T3_FLOW_AUTO_DELIVER=0` 可随时关闭自动 `--deliver` 投递；自定义测试脚本可在仓库放 `.t3-test-policy.json` 或 `~/.config/t3-workflow/test-policy.json`）。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
+检查结果应有 14 行 `OK`，每行对应一个技能。安装脚本会在 `~/.agents/skills/` 下创建符号链接，请保留克隆的仓库目录。如需开启 Claude Code / Antigravity / Codex 进程级硬护栏——包含 `PreToolUse` 分层测试门禁（防误跑全量、同提交去重、异常含 `invocation-error` 错参自愈）与三端 `Stop` 流程汇报守卫（经 HMAC 任务绑定与单回合熔断拦截未汇报里程碑/PR/未确认唤醒与 outbox，不影响普通开发）——可在安装 `t3-workflow` 时附加 `--with-hooks`，或使用 `--hooks-only --test-gate-hooks` / `--hooks-only --reporting-hooks`（搭配 `--check`/`--uninstall`）独立装检卸且保留技能软链与第三方 hook（设置 `T3_FLOW_AUTO_DELIVER=0` 可随时关闭自动 `--deliver` 投递；自定义测试脚本可在仓库放 `.t3-test-policy.json` 或 `~/.config/t3-workflow/test-policy.json`）。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
 
 > 用 `/t3-model-settings` 打开当前项目的模型设置。
 
@@ -96,7 +96,6 @@
 | 让测试独立于实现 | [`/t3-tdd-adversarial`](plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md) | Blue 负责实现与单测，Red 在独立工作树中验证新旧业务行为。新增和修复用例验证先红后绿，保留场景验证前后均通过。 |
 | 审查分支并修复问题 | [`/t3-cr-loop`](plugins/t3-cr-loop) | 首轮由多个模型独立完整审查，后续按实际改动和风险复核。默认在本地结束。 |
 | 对结果不满意，打断点换多模型重试 | [`/t3-retry`](plugins/t3-workflow/skills/t3-retry/SKILL.md) | 冻结对话锚点与隐藏 Git 树快照，批量勾选多个模型并发 Fork（改代码自动隔离临时工作树），对比 Diff 采纳胜出结果，并将胜率与换模流向反哺 `/t3-insights` 和 `/t3-model-settings`。 |
-| 跨项目查看哪些问题在等你 | [`/t3-coordinator-hub`](plugins/t3-workflow/skills/t3-coordinator-hub/SKILL.md) | 汇总本机所有待答复的问题和 Coordinator 进度，输出适合手机阅读的中文摘要，并打开本地面板。全程只读。 |
 | 排查通信开销与对比模型实测 | [`/t3-insights`](plugins/t3-workflow/references/insights.md) | 查看项目在本机记录的统计数据、UI/重试胜率与优化建议，不会修改设置。 |
 
 第一次体验可以在有提交的功能分支上运行 `/t3-cr-loop`。规划和代码审查在首次运行时会分别引导你配置模型并授权服务商。要在本地合并，使用 `/t3-cr-loop-merge`。要推送并创建或更新 PR，使用 `/t3-cr-loop-pr`。

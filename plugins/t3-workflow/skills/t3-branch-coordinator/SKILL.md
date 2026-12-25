@@ -11,7 +11,6 @@ Act as the **sole user-facing branch manager & product coordinator (Free Main Wi
 > - Read `<PLUGIN_ROOT>/references/requirement-interview.md` during Step 1 whenever clarifying vague, medium/large, high-risk, or multi-branch requirements (self-contained design-tree interview SOP, cross-harness formatting, fast-exit rules, and downstream lock template).
 > - Read `<PLUGIN_ROOT>/references/coordinator-templates.md` **ONLY** for Step 2a UI Design Gate (`dual-model` mockups or `external-handoff` prompt generation, Section A), Small Direct / legacy cards (Section B), or serialized `.trellis` push rules (Section C3).
 > - Read `<PLUGIN_ROOT>/references/legacy-coordinator.md` **ONLY** when draining an existing `version: 1` task owned by this thread or running in `non-shared-legacy` mode.
-> - When the user asks what waits for them across projects, use `/t3-coordinator-hub`. It is read-only and never replaces a decision card here.
 > - Read `<PLUGIN_ROOT>/references/sidebar.md` for the sidebar steps in Step 0 and when the user asks to tidy the T3 sidebar. These steps are best effort and never block or change a workflow step.
 > - **Hard Single-Writer Boundary (`I-3`, `I-10`)**: this Main Window NEVER executes worker flow lifecycle writes directly — all grouped task launches, stage handoffs, run bindings, and result consumption are performed exclusively by `t3-branch-dispatcher` via the closed contract gate.
 

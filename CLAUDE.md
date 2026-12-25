@@ -23,7 +23,6 @@ python3 -B -m unittest discover -s plugins/t3-workflow/model-settings
 python3 -B -m unittest discover -s plugins/t3-workflow/recommendations
 node --test plugins/t3-workflow/model-settings/test_i18n.mjs
 node --test plugins/t3-workflow/tests/test_autonomous_panel_web.mjs
-node --test plugins/t3-workflow/tests/test_coordinator_hub_web.mjs
 python3 -B plugins/t3-workflow/benchmarks/replay.py verify-baseline
 bash plugins/t3-workflow/scripts/test-t3-workflow-state.sh
 bash plugins/t3-workflow/scripts/test-t3-autonomous-state.sh
