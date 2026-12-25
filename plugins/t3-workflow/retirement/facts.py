@@ -142,11 +142,18 @@ class WorkerView:
         """The run that proves a finished cleanup of this task, or None."""
         found = []
         proof = self.unit.proofs.get(item.name)
-        if item.kind != ownership.ACTIVE and proof and proof["thread"] == self.key[1]:
+        if item.kind != ownership.ACTIVE and proof and proof["thread"] == self.key[1] and self._still_holds(proof):
             found.append(proof["runId"])
         if item.use and not archive.cleanup_failures(item.use) and (not self.remote or self._verified(item)):
             found.append(item.use.intent["cleanupRunId"])
         return max(found, key=lambda run: ordinal(run) or 0, default=None)
+
+    def _still_holds(self, proof):
+        """Whether the worktree holds only what the proven cleanup left. Nobody has cleaned a later child worktree."""
+        if self.tree_error or self.tree is None:
+            return True  # It is gone, or its damage is a blocker of its own.
+        return (gitfacts.same_manifest(proof.get("ownership"), self.tree["ownership"])
+                and gitfacts.same_children(proof.get("children", ()), gitfacts.child_rows(self.tree)))
 
     def _verified(self, item):
         receipt = self.unit.cleanup_receipt(item)

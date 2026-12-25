@@ -105,6 +105,7 @@ class Run:
         if self.unit.coordinator["archived"]:
             return self._ended()
         self._nobody_vanished()
+        plans.follow_places(self.data["plan"]["facts"], self.unit)
         self._reconcile()
         if self.forced is None:
             phases.forget_unsent(self.unit, self.data)
@@ -180,12 +181,14 @@ class Run:
             reached = self._sent(step)
         else:
             reached = phases.is_reached(self.unit, step)
-            if reached and step["step"] == "settle-task" and self.answer is None and step["attempt"] == 1 \
+            if reached and step["step"] == "settle-task" and self.answer is None \
                     and phases.is_unsent(self.unit, step["subject"], step["before"]["commandId"]):
                 # The command is stored, but its wake may never have left the issuing run.
                 if issuing:
                     raise wait("dispatcher_working", step["subject"])
-                reached = False
+                # The same command again has no second effect, so nothing limits the number of repetitions.
+                self._again(step)
+                return
             if reached:
                 self._reached(step)
         if reached:
@@ -198,8 +201,11 @@ class Run:
             raise halt("result_unknown", step["subject"])
         else:
             # The issuing run has ended, so its call can no longer arrive. The step is evaluated again and issued once.
-            self.data.update(outstanding=None, retry=[step["step"], step["subject"]])
             self._force_again(step)
+            self._again(step)
+
+    def _again(self, step):
+        self.data.update(outstanding=None, retry=[step["step"], step["subject"]])
 
     def _force_again(self, step):
         """No fact of the unit asks for a forced step, so an interrupted one is built again from the stored one."""
@@ -218,9 +224,16 @@ class Run:
         if state == "failed":
             raise halt(value, step["subject"])
         if state == "done":
-            self.data["proofs"] = {**self.data["proofs"], step["before"]["item"]: {
+            proofs = {**self.data["proofs"], step["before"]["item"]: {
                 **value, "confirmation": self.data["confirmation"]["id"]}}
-            self.unit = Unit(self.local, self.unit.evidence, self.data["proofs"])
+            self.unit = Unit(self.local, self.unit.evidence, proofs)
+            # The proof outlives this run, so it is kept only when the cleanup explains every change of its Worker.
+            # The comparison of the whole unit is too late: a problem of another Worker can come first.
+            view = self.unit.workers[step["environmentId"], step["threadId"]]
+            found = plans.changes_of(self.data["plan"]["facts"], view, self._cleaned(self._expected()), self._archived())
+            if found:
+                raise halt("confirmation_void", step["subject"], changes=found)
+            self.data["proofs"] = proofs
         return state == "done"
 
     def _reached(self, step):
@@ -269,6 +282,8 @@ class Run:
         if self.unit.schedules[step["subject"]] != self.local.thread:
             # It belongs to another thread now, so nobody may be told to delete it. The comparison reports it.
             self._compare()
+        # A wait can lie between this and the step. A later run could not conclude the refusal again.
+        step["answer"] = self.answer or "refused"
         self._disable_after(step["subject"], step["before"]["session"])
 
     def _disable_after(self, schedule, name):
@@ -276,6 +291,8 @@ class Run:
         session = next((row for row in self.unit.sessions if row["id"] == name), None)
         if session is None or not session["enabled"]:
             raise halt("schedule_not_deleted", schedule)
+        # Until here the ledger still has the outstanding step, so the call after a wait comes to the same place.
+        self._nothing_queued()
         self.data["outstanding"] = None
         self.forced = plans.Step("B", "disable-session", session["id"], session)
         self.failed_schedule = schedule
@@ -308,12 +325,15 @@ class Run:
         raise halt("summary_unconfirmed", self.local.thread)
 
     # ---- comparison with the confirmation ----
+    def _expected(self):
+        return phases.expected_commands(self.unit, self.data["confirmation"])
+
     def _cleaned(self, expected):
         """{Worker: cleanup runs} of this confirmation."""
         found = {}
         for view in self.unit.workers.values():
             for item in view.items:
-                proof = self.data["proofs"].get(item.name) or {}
+                proof = self.unit.proofs.get(item.name) or {}
                 ours = proof.get("confirmation") == self.data["confirmation"]["id"]
                 if item.use and item.use.intent.get("commandId") in expected.get(item.scope_name, {}):
                     ours = True
@@ -340,7 +360,7 @@ class Run:
                 raise halt(reason, found["subject"])
         if rows and all(row["code"] == "refresh_pending" for row in rows):
             raise wait("refresh_pending", rows[0]["subject"])
-        expected = phases.expected_commands(self.unit, self.data["confirmation"])
+        expected = self._expected()
         found = [{"subject": row["subject"], "field": row["code"]} for row in rows]
         found += plans.changes(stored["facts"], self.unit, expected, self._cleaned(expected), self._archived())
         left = plans.steps(self.unit, decision.retained)
@@ -384,10 +404,14 @@ class Run:
             action, before = phases.BUILDERS[step.step](self.unit, step, self.data)
         return self._store(step, action, before, summary)
 
-    def _ready(self, step):
-        if step.phase != "D" and preflight.has_queue(self.unit.coordinator):
+    def _nothing_queued(self):
+        if preflight.has_queue(self.unit.coordinator):
             # The user may have written it to cancel, and it cannot start before this run ends.
             raise wait("message_queued", self.local.thread)
+
+    def _ready(self, step):
+        if step.phase != "D":
+            self._nothing_queued()
         if step.step == "close-group":
             phases.dispatcher_idle(self.unit, step.target.get("activeDispatcherThreadId"))
         if step.step == "archive-dispatcher":

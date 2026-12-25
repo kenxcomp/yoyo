@@ -112,5 +112,6 @@ def outcome(unit, step):
         return "failed", failure
     if not _is_clean(view, step["before"]["head"]):
         return "failed", "cleanup_failed"
-    return "done", {"thread": key[1], "runId": run, "head": receipt["headSha"],
+    return "done", {"thread": key[1], "runId": run, "head": receipt["headSha"], "ownership": view.tree["ownership"],
+                    "children": gitfacts.child_rows(view.tree),
                     **{name: receipt[name] for name in (*LISTS, "diskFreeSummary")}}

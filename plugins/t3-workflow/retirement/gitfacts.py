@@ -172,6 +172,31 @@ def children(ownership, common, registered):
     return found
 
 
+def child_rows(tree):
+    """The recorded child worktrees as they are on disk."""
+    return [[child["path"], child["class"], child["branch"], child["head"]] for child in tree["children"]]
+
+
+def same_manifest(before, after):
+    """Whether only the disposition of recorded resources moved to a finished one. Cleanup may also decide to keep one."""
+    if before is None or after is None:
+        return before == after
+    for kind in OWNED_KINDS:
+        if len(before[kind]) != len(after[kind]):
+            return False
+        for old, new in zip(before[kind], after[kind]):
+            ended = new.get("disposition") in (*DONE, *KEPT, "closed")
+            if new != ({**old, "disposition": new["disposition"]} if ended else old):
+                return False
+    return True
+
+
+def same_children(before, after):
+    """Whether every child worktree is as it was or gone."""
+    known = {row[0]: row for row in before}
+    return all(row == known.get(row[0]) or row[1] == MISSING for row in after)
+
+
 def input_digest(tree):
     """Digest of everything that decides what a cleanup may delete. Ignored files are judged one by one there."""
     return digest([

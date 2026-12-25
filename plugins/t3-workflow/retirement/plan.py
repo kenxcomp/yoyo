@@ -238,8 +238,7 @@ def _worker_facts(view):
             "worktree": view.place.path, "class": view.place.kind, "threadWorktree": thread.get("worktreePath"),
             "head": tree and tree["head"], "branch": tree and tree["branch"], "stage": tree and tree["stage"],
             "ownership": tree and tree["ownership"],
-            "children": [[child["path"], child["class"], child["branch"], child["head"]]
-                         for child in tree["children"]] if tree else []}
+            "children": gitfacts.child_rows(tree) if tree else []}
 
 
 def baseline(unit):
@@ -256,18 +255,16 @@ def baseline(unit):
         "deleted": unit.deleted, "pinned": is_pinned(unit)}
 
 
-def _same_manifest(before, after):
-    """Whether only the disposition of recorded resources moved to a finished one. Cleanup may also decide to keep one."""
-    if before is None or after is None:
-        return before == after
-    for kind in gitfacts.OWNED_KINDS:
-        if len(before[kind]) != len(after[kind]):
-            return False
-        for old, new in zip(before[kind], after[kind]):
-            ended = new.get("disposition") in (*gitfacts.DONE, *gitfacts.KEPT, "closed")
-            if new != ({**old, "disposition": new["disposition"]} if ended else old):
-                return False
-    return True
+def follow_places(facts, unit):
+    """Keep in the baseline that a Worker has left its sidebar group or the Coordinator its pin.
+
+    The confirmed plan takes each away once. A place that comes back is a new decision of the user.
+    """
+    for view in unit.workers.values():
+        if view.subject in facts["workers"] and not _is_grouped(view):
+            facts["workers"][view.subject]["sidebarGroup"] = False
+    if not is_pinned(unit):
+        facts["pinned"] = False
 
 
 def _worker_changes(before, after, cleaned, proven):
@@ -278,19 +275,19 @@ def _worker_changes(before, after, cleaned, proven):
         fixed += ["ownership", "stage", "children"]
     found = [name for name in fixed if before[name] != after[name]]
     if cleaned:
-        if not _same_manifest(before["ownership"], after["ownership"]):
+        if not gitfacts.same_manifest(before["ownership"], after["ownership"]):
             found.append("ownership")
         if after["stage"] not in (before["stage"], "cleaned-up"):
             found.append("stage")
-        children = {row[0]: row for row in before["children"]}
-        if any(row != children.get(row[0]) and row[1] != gitfacts.MISSING for row in after["children"]):
+        if not gitfacts.same_children(before["children"], after["children"]):
             found.append("children")
     if before["archived"] != after["archived"] and not (after["archived"] and proven):
         found.append("archived")
     if after["sidebarGroup"] and not before["sidebarGroup"]:
         found.append("sidebarGroup")
-    # Exactly the cleanup runs may follow the confirmed run, without another one between or after them.
-    count = before["runCount"] + len(cleaned)
+    # Exactly the cleanup runs may follow the confirmed run, without another one between or after them. A deleted Worker
+    # has no run count, and nothing can clean it.
+    count = before["runCount"] + len(cleaned) if cleaned else before["runCount"]
     last = max(cleaned, key=lambda run: ordinal(run) or 0) if cleaned else before["latestRunId"]
     if after["runCount"] != count or after["latestRunId"] != last:
         found.append("runs")
@@ -311,6 +308,13 @@ def _group_changes(before, after, expected):
     if before["status"] != after["status"] and after["status"] != "closed":
         found.append("status")
     return found
+
+
+def changes_of(before, view, cleaned, archived):
+    """The changes of one Worker. The arguments are those of `changes`."""
+    fields = _worker_changes(before["workers"][view.subject], _worker_facts(view), cleaned.get(view.subject, ()),
+                             view.subject in archived)
+    return [{"subject": view.subject, "field": name} for name in fields]
 
 
 def changes(before, unit, expected, cleaned, archived):

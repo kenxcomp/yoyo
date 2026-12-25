@@ -350,6 +350,15 @@ class CompleteRuns(UnitFixture):
         self.assertFalse(self.host.thread(WORKER)["archived"])
         self.assertTrue(path.exists())
 
+    def test_deleted_threads_that_the_user_accepted(self):
+        path = self.member(self.unit())
+        self.delete(WORKER)
+        self.delete(DISPATCHER)
+        self.finish(["close-group", "deliver-summary", "archive-self"], f"thread_deleted:{WORKER}",
+                    f"dispatcher_deleted:{DISPATCHER}")
+        self.assertEqual([args.get("threadId") for _tool, args in self.host.calls], [None])
+        self.assertTrue(path.exists())
+
 
 class Answers(RunFixture):
     """What `next` does after a refusal, without an answer and after a contradicted success."""
@@ -511,15 +520,42 @@ class Answers(RunFixture):
         self.until("delete-schedule", f"session_enabled:{session}")
         disable = self.next("refused")["action"]
         self.assertEqual((disable["step"], disable["argv"][-1]), ("disable-session", "failed"))
-        # The message that interrupted it and one that waits do not hold it back.
-        self.host.message(LEAD, "Cancel")
-        self.host.thread(LEAD)["pendingRequestCount"] = 1
+        # The message that interrupted it does not hold it back.
+        self.host.message(LEAD, "Go on")
         again = self.next()["action"]
         self.assertEqual((again["step"], again["argv"]), ("disable-session", disable["argv"]))
         with self.attempt(case="interrupted twice"):
             self.later()
             self.assert_halt(self.next(), "result_unknown", session)
         self.perform(again)
+        self.assert_halt(self.next("ok"), "schedule_not_deleted", "patrol")
+
+    def test_a_disable_after_a_failed_deletion_waits_for_a_queued_message(self):
+        """The message may cancel the retirement. Whatever run reads it, the pending disable is not lost."""
+        session = self.session(self.unit(), schedule="patrol")
+
+        def assert_waits(result=None):
+            self.host.thread(LEAD)["pendingRequestCount"] = 1
+            for answer in (self.next(result), self.next()):
+                self.assertEqual((answer["state"], answer["reason"], answer["subject"]),
+                                 ("wait", "message_queued", LEAD), answer)
+            self.later()
+            self.host.thread(LEAD)["pendingRequestCount"] = 0
+            action = self.next()["action"]
+            self.assertEqual((action["step"], action["argv"][-1]), ("disable-session", "failed"))
+            return action
+        self.until("delete-schedule", f"session_enabled:{session}")
+        for result in ("ok", None):
+            with self.attempt(result=result):
+                assert_waits(result)
+        with self.attempt(case="the second deletion was refused"):
+            self.later()
+            self.assertEqual(self.next()["action"]["step"], "delete-schedule")
+            assert_waits()
+        assert_waits("refused")
+        # The interrupted disable waits too, and it keeps its one repetition.
+        self.later()
+        self.perform(assert_waits())
         self.assert_halt(self.next("ok"), "schedule_not_deleted", "patrol")
 
     def test_a_refused_step_whose_target_is_gone(self):
@@ -739,6 +775,43 @@ class Changes(RunFixture):
             self.host.thread(LEAD)["pinned"], self.host.thread(WORKER)["group"] = False, None
             self.assertEqual(self.next()["action"]["step"], "settle-task")
 
+    def test_a_group_or_pin_that_comes_back(self):
+        """The plan takes each away once. What the user does after that is not reverted."""
+        def group():
+            self.host.thread(WORKER)["group"] = dict(MANUAL)
+
+        def pin():
+            self.host.thread(LEAD)["pinned"] = True
+        self.grouped()
+        group(), pin()
+        self.perform(self.until("settle-task"))
+        with self.attempt(case="the user took the group away during the cleanup"):
+            self.host.thread(WORKER)["group"] = None
+            self.assertEqual(self.next("ok")["reason"], "dispatcher_working")
+            group()
+            self.work()
+            self.assert_void(self.next(), WORKER, "sidebarGroup")
+        with self.attempt(case="the user took the pin away during the cleanup"):
+            self.host.thread(LEAD)["pinned"] = False
+            self.assertEqual(self.next("ok")["reason"], "dispatcher_working")
+            pin()
+            self.assert_void(self.drive()[1], LEAD, "pinned")
+        self.perform(self.drive(until="ungroup-worker")[1]["action"])
+        archive_worker = self.next("ok")["action"]
+        self.assertEqual(archive_worker["step"], "archive-worker")
+        with self.attempt(case="a group after `ungroup-worker`"):
+            group()
+            self.later()
+            self.assert_void(self.next(), WORKER, "sidebarGroup")
+            self.assertEqual(len(self.calls("ungroup")), 1)
+        self.perform(archive_worker)
+        self.perform(self.drive(until="unpin-self")[1]["action"])
+        self.assertEqual(self.next("ok")["action"]["step"], "archive-self")
+        pin()
+        self.later()
+        self.assert_void(self.next(), LEAD, "pinned")
+        self.assertEqual(len(self.calls("unpin")), 1)
+
     def test_a_schedule_that_moves_to_another_thread(self):
         session = self.session(self.unit(), schedule="patrol")
         self.approve(f"session_enabled:{session}")
@@ -815,7 +888,7 @@ class GroupedCleanup(RunFixture):
         self.later()
         self.assert_halt(self.next(), "inputs_changed", f"{gid}/{TASK}")
 
-    def test_a_wake_that_nobody_sent_is_returned_once_more(self):
+    def test_a_wake_that_nobody_sent_is_returned_again(self):
         """The issuing run stored the command and ended before it forwarded the wake."""
         gid = self.grouped(state=True)
         action = self.until("settle-task")
@@ -845,7 +918,15 @@ class GroupedCleanup(RunFixture):
         self.host.thread(LEAD)["pendingRequestCount"] = 0
         again = self.next()["action"]
         self.assertEqual({**(again or {}), "id": action["id"]}, action)
-        with self.attempt(case="interrupted twice"):
+        for repetition in range(3):
+            # The repetition creates no second command, so every further interruption is answered the same way.
+            if repetition:
+                self.run_process(submit, self.repo)
+            self.later()
+            again = self.next()["action"]
+            self.assertEqual({**(again or {}), "id": action["id"]}, action)
+        with self.attempt(case="the answer of a repetition was seen"):
+            assert_waits(self.next("ok"))
             self.later()
             assert_waits(self.next())
         self.assertEqual(self.perform(again), "ok")
@@ -980,6 +1061,78 @@ class DirectCleanup(RunFixture):
         steps, _answer = self.drive()
         self.assertEqual(len(steps), 4)
         self.assertEqual(len(self.calls("t3_thread_send")), 1)
+
+    def assert_child_is_planned(self, child):
+        """The rejected cleanup proves nothing, so a new plan removes the child too."""
+        self.assertIn("send-cleanup", [row["step"] for row in self.clean()["dryRun"]["actions"]])
+        with self.attempt(case="work in the child"):
+            (child / "new.txt").write_text("new")
+            self.assertIn(("child_dirty", WORKER), self.blocked())
+            self.clean(f"child_dirty:{WORKER}")
+        self.approve()
+        _steps, answer = self.drive()
+        self.assertEqual(answer["action"]["step"], "archive-self")
+        self.assertFalse(child.exists())
+
+    def test_a_child_worktree_after_the_cleanup_leaves_no_proof(self):
+        self.begin()
+        self.direct_cleanup(WORKER)
+        with self.attempt(case="before the receipt was read"):
+            child = self.child(self.path, "late")
+            answer = self.next("ok")
+            self.assert_void(answer, WORKER, "children")
+            self.assertEqual(self.stored()["proofs"], {})
+            self.assert_child_is_planned(child)
+        settle = self.next("ok")["action"]
+        self.assertEqual(settle["step"], "settle-worker")
+        child = self.child(self.path, "late")
+        with self.attempt(case="the next step was refused"):
+            self.assert_halt(self.next("refused"), "action_refused", WORKER)
+            self.assert_child_is_planned(child)
+        self.perform(settle)
+        self.assert_void(self.next("ok"), WORKER, "children")
+        self.assert_child_is_planned(child)
+
+    def test_a_removed_child_worktree_that_is_back_leaves_no_proof(self):
+        self.path = self.version1(state=True)
+        child = self.child(self.path)
+        self.perform(self.until("send-cleanup"))
+        self.direct_cleanup(WORKER)
+        self.assertEqual(self.next("ok")["action"]["step"], "settle-worker")
+        self.git("worktree", "add", "-q", "--detach", child, "HEAD")
+        self.later()
+        self.assert_void(self.next(), WORKER, "children")
+        self.assertIn(("child_mismatch", WORKER), self.blocked())
+
+    def test_a_problem_of_another_worker_and_the_proof(self):
+        """The comparison of the whole unit comes later than the proof, and a wait for others comes first."""
+        gid = self.unit()
+        self.member(gid, task="first", worker="a-worker")
+        self.begin()
+        self.direct_cleanup(WORKER)
+        command = next(name for name, row in self.record(gid)["commands"].items() if row["op"] == "task.settle")
+        with self.attempt(case="a failure"):
+            self.edit(gid, lambda group: group["commands"][command].update(status="held"))
+            self.assert_halt(self.next("ok"), "cleanup_failed", f"{gid}/first")
+            self.assertEqual(list(self.stored()["proofs"]), [f"v1/{TASK}"])
+        with self.attempt(case="a change"):
+            self.commit(self.tmp / "trees/first", "late.txt")
+            self.assert_void(self.next("ok"), "a-worker", "head")
+            self.assertEqual(list(self.stored()["proofs"]), [f"v1/{TASK}"])
+        self.host.message(DISPATCHER, "Wake")
+        with self.attempt(case="a wait with a new child worktree"):
+            self.child(self.path, "late")
+            self.assert_void(self.next("ok"), WORKER, "children")
+            self.assertEqual(self.stored()["proofs"], {})
+        answer = self.next("ok")
+        self.assertEqual((answer["state"], answer["reason"]), ("wait", "dispatcher_working"), answer)
+        self.assertEqual(list(self.stored()["proofs"]), [f"v1/{TASK}"])
+        self.host.finish(DISPATCHER)
+        with self.attempt(case="a new child worktree during the wait"):
+            self.child(self.path, "late")
+            self.assert_void(self.next(), WORKER, "children")
+            self.assertIn("send-cleanup", [row["step"] for row in self.clean()["dryRun"]["actions"]])
+        self.assertEqual(self.next()["action"]["step"], "settle-worker")
 
     def test_receipt_text(self):
         good = {"marker": "m", "worktreePath": "/w", "headSha": "1", "inputsUnchanged": True, "gitStatusClean": True,

@@ -220,11 +220,14 @@ or the Dispatcher runs, the answer is `wait` with `dispatcher_working`.
 A Worker that somebody else archived meanwhile is accepted only when it was already cleaned and the archive has the same
 proof that `archive-worker` needs. A Worker that left its sidebar group and a Coordinator that is no longer pinned are
 accepted. A Worker that joined another sidebar group voids the confirmation, because the confirmed plan has no step for it. So does
-a Coordinator that is newly pinned when phase D begins. A tidy between the steps may pin it for a while.
+a Coordinator that is newly pinned when phase D begins. A tidy between the steps may pin it for a while. Each `ungroup-worker`
+and `unpin-self` is confirmed for one use: a Worker that is grouped again, or a Coordinator that is pinned again after `next`
+saw it without its group or pin, voids the confirmation too.
 
 A message that is queued in the Coordinator gives `wait` with `message_queued` before every step of phases A to C. The user
-may use it to cancel. A pending `unarchive-worker`, `unarchive-dispatcher` or `disable-session` after a failed deletion does
-not wait. Such a step also survives an interrupted run: it is returned once more when its result was not seen.
+may use it to cancel. Only `unarchive-worker` and `unarchive-dispatcher` do not wait, because they restore a message. They and
+a `disable-session` after a failed deletion also survive an interrupted run: they are returned once more when their result was
+not seen.
 
 **Race during an archive.** If a message arrived between the read and the call, the next answer is `unarchive-worker` or
 `unarchive-dispatcher`, and after it `halt` with `new_run`. A message that an earlier archive cancelled gives
@@ -240,7 +243,8 @@ summary again with a new code.
 `{"worktreePath": "…", "archiveBy": "lead", "inputDigest": "<64 hex>"}`. `commandId` is derived from the confirmation, the
 group and the task. If the command output has `delivery.fallback`, forward each `hostCall` and run its `ackCommand`. If the
 issuing run ended without an answer, the command is still queued and its wake is not acknowledged, the Dispatcher never got
-it. `next` then returns the identical command once more, which prints the same `delivery.fallback` again.
+it. `next` then returns the identical command again, which prints the same `delivery.fallback`. This holds after every such
+interruption, because the repetition creates no second command.
 
 **`send-cleanup`.** `args` has `threadId`, `mode: "queue"`, a stored `clientRequestId` and `message`:
 
@@ -263,7 +267,8 @@ followed by the receipt instructions. The Worker ends that run with one JSON obj
 
 All fields are required and no other field is allowed. The receipt alone proves nothing: the worktree must still be at the
 expected HEAD and clean, an existing workflow state must be `cleaned-up` without open resources, and every removed worktree
-must be gone from the disk and from Git's list. Otherwise the answer is `cleanup_failed`.
+must be gone from the disk and from Git's list. Otherwise the answer is `cleanup_failed`. If the Worker changed in another way
+than by its cleanup, for example by a new child worktree, the answer is `confirmation_void` and no proof of the cleanup is kept.
 
 **`wait` reasons.** `cleanup_running`, `dispatcher_working`, `issuing_run_active`, `message_queued`, `refresh_pending`
 and `summary_reply`.
@@ -290,7 +295,8 @@ Checked against T3 Code 0.1.17. A message counts as written by a human only when
    edit a queued message without changing its origin.
 
 The whole message, without surrounding white space and backticks, must be the code. Otherwise a reply that quotes or
-rejects the code could count as consent. A later message of the user (`createdBy: "user"`, scheduled prompts excepted) that is
+rejects the code could count as consent. The code is derived from the digest of the plan, so no message can hold it before that
+plan exists. A later message of the user (`createdBy: "user"`, scheduled prompts excepted) that is
 not the code withdraws it. The codes are `confirmation_missing` (no message is the code, or it was withdrawn),
 `confirmation_not_human` (rule 1 to 3) and `confirmation_queued` (rule 4: ask the user to send it again while this thread is
 idle). An answer to an interactive question does not count.

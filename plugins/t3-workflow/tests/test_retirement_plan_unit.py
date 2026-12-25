@@ -928,6 +928,13 @@ class PlanFacts(unittest.TestCase):
         self.assertEqual(self.worker(sidebarGroup=True), ["sidebarGroup"])
         self.assertEqual(plan._worker_changes({**self.WORKER, "sidebarGroup": True}, self.WORKER, (), False), [])
 
+    def test_a_deleted_worker_has_no_runs_to_count(self):
+        gone = {**self.WORKER, "archived": None, "latestRunId": None, "runCount": None, "threadWorktree": None}
+        self.assertEqual(plan._worker_changes(gone, deepcopy(gone), (), False), [])
+        self.assertEqual(plan._worker_changes(gone, {**gone, "head": "2"}, (), False), ["head"])
+        self.assertEqual(plan._worker_changes(gone, self.WORKER, (), False), ["threadWorktree", "archived", "runs"])
+        self.assertEqual(plan._worker_changes(self.WORKER, gone, (), False), ["threadWorktree", "archived", "runs"])
+
     def test_a_group_may_only_change_by_the_expected_command(self):
         before = {"status": "active", "epoch": 1, "targetRef": "t", "dispatcher": "d", "commands": {"old": ["x", "completed"]},
                   "decisions": {}, "tasks": {"a": ["completed", None, None]}, "bindings": {"a": []}, "flows": {"a": "1"}}
