@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Records, host reads, Git facts and host calls cross several layers; check each boundary the data crosses"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Reuse the sidebar and communication readers and the single archive predicate"}
+{"file": "docs/agent-architecture.md", "reason": "Stage authority, evidence and recovery rules that this skill must not change"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Group command, receipt, cleanup and close protocol that the grouped lane follows"}
+{"file": "plugins/t3-workflow/references/sidebar.md", "reason": "Archive, race check and tidy rules that the Worker archive reuses"}
+{"file": "plugins/t3-workflow/references/autonomous-mode-protocol.md", "reason": "Session files, disable command and patrol schedules for phase B"}
+{"file": ".trellis/tasks/12-25-coordinator-cleanup-skill/research/plans/review-ledger.md", "reason": "Findings, rejected alternatives and the source of the guard tests"}
