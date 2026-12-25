@@ -63,8 +63,10 @@ class RetirementRecoveryTests(RetirementExecutionFixture):
         run = self.host.thread(LEAD)["activeRunId"]
         self.issued("close-group")
         self.host.say("Resume")
+        # T3 runs one turn at a time, so the newer run stays queued while the issuing one is active.
         old = next(value for value in self.host.runs[LOCAL, LEAD] if value["runId"] == run)
         old.update(status="running", completedAt=None)
+        self.host.thread(LEAD).update(activeRunId=run, status="running")
         answer = self.next()
         self.assertEqual((answer["state"], answer["reason"], answer["action"]),
                          ("wait", "issuing_run_active", None))
@@ -421,11 +423,14 @@ class RetirementRecoveryTests(RetirementExecutionFixture):
 
     def test_abandoned_bound_task_also_requires_retaining_the_worker(self):
         gid = self.unit()
-        path = self.member(gid, v2=True, status="running", state=True)
+        path = self.member(gid, v2=True, status="running")
+        self.workflow(path, stage="stage2-implementing")
         task = self.blocker("open_task", "abandon-at-close")
         accept = f"open_task:{task['subject']}"
-        worker = self.blocker("worker_reached", "retain", accepts=(accept,))
-        plan = self.clean(accept, f"worker_reached:{worker['subject']}")
+        stage = self.blocker("stage_unfinished", "retain", accepts=(accept,))
+        accept = (accept, f"stage_unfinished:{stage['subject']}")
+        worker = self.blocker("worker_reached", "retain", accepts=accept)
+        plan = self.clean(*accept, f"worker_reached:{worker['subject']}")
         self.assertFalse(any(item["step"] in {"settle-task", "archive-worker"} for item in plan["dryRun"]["actions"]))
         self.assertEqual(self.host.calls, [])
         self.assertTrue(path.is_dir())

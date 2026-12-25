@@ -162,7 +162,9 @@ class RetirementFlowTests(RetirementFixture):
             gid = fixture.unit()
             worker_cases = {"thread_busy", "dispatcher_unavailable", "worktree_dirty",
                             "merge_unproven", "pr_open", "pr_closed_unmerged", "open_decision"}
-            path = fixture.member(gid, merged=code != "merge_unproven") if code in worker_cases else None
+            # A closed PR blocks only work that the target does not contain (design section 7).
+            unmerged = {"merge_unproven", "pr_closed_unmerged"}
+            path = fixture.member(gid, merged=code not in unmerged) if code in worker_cases else None
             if code == "thread_busy":
                 fixture.host.send(WORKER)
             elif code == "coordinator_busy":
@@ -268,7 +270,9 @@ class RetirementFlowTests(RetirementFixture):
 
     def test_archived_stateless_worker_requires_retention(self):
         path = self.version1()
-        self.host.pr(1, "feat/task", self.git("rev-parse", "HEAD", at=path))
+        pull = self.host.pr(1, "feat/task", self.git("rev-parse", "HEAD", at=path))
+        # Without a workflow state only a recorded PR can prove the target of a version 1 task.
+        self.flow_record(LEAD, completedPublication={"prUrl": pull["url"]})
         self.host.thread(WORKER)["archived"] = True
         self.blocked_plan("archived_cleanup_unknown", WORKER)
         plan = self.clean(f"archived_cleanup_unknown:{WORKER}")

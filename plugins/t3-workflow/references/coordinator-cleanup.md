@@ -57,7 +57,8 @@ token.
   `no_workflow_state` and `simulator_not_checked`.
 - `dryRun.actions[]` is the exact order: `{"phase": "A", "step": "…", "subject": "…"}`. Steps are listed in section 5.
 - `dryRun.stays[]` has `kind` (`worktree`, `branch`, `checkout`, `worker`, `child_worktree`, `ignored_files`, `resource`,
-  `unproven_thread`, `item`), `subject` and `reason`.
+  `unproven_thread`, `item`), `subject` and `reason`. `ignored_files` has the worktree as subject, and its reason names
+  the first five paths.
 
 ### `confirm`
 
@@ -214,7 +215,8 @@ or the Dispatcher runs, the answer is `wait` with `dispatcher_working`.
 
 **End.** After `archive-self` the ledger is complete as soon as evidence shows the archived thread: `done`. If the thread is
 still active in a later run, the checks of phase D run again. A message of the user after the `continue` code, other than
-that code, gives `summary_unconfirmed`.
+that code, gives `summary_unconfirmed`. If the issuing run ended before it showed the summary, the next call returns the
+summary again with a new code.
 
 **`settle-task`.** The command is `task.settle` with `authSource: "user-confirmed"`,
 `evidenceRef: "coordinator-cleanup:<confirmationId>"`, the task and the bound Worker. The payload is
@@ -284,4 +286,4 @@ A process under the same OS account can forge local files. That is the documente
 - `sidebar/archive.py`: `state_failures(thread, key, run_id, worktree)` is the check without task records.
 - `sidebar/layout.py`: `organize_self(action)`.
 - `scripts/t3-sidebar.py archive-worker`: reason `archive_deferred` while the task has an open `task.settle` whose frozen
-  payload has `archiveBy: "lead"`.
+  payload has `archiveBy: "lead"`. The plan of `tidy` skips such a Worker with the same reason.
