@@ -60,10 +60,16 @@ body.busy, body.busy button { cursor: progress; }
 progress { flex: 1; min-width: 80px; height: 10px; accent-color: var(--accent); }
 .category-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .category-head button, .category-head > .badge { flex: none; }
+.category-foot {
+  display: flex; align-items: flex-end; justify-content: space-between; gap: 12px;
+  padding-top: 12px; border-top: 1px solid var(--border);
+}
+.category-foot > :first-child { min-width: 0; flex: 1; }
+.category-confirm { flex: none; margin-left: auto; }
 .decision textarea { width: 100%; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
 a { color: var(--accent); }
 
-.rule { display: flex; flex-direction: column; gap: 6px; padding-top: 12px; border-top: 1px solid var(--border); }
+.rule { display: flex; flex-direction: column; gap: 6px; }
 .switch { display: inline-flex; align-items: center; gap: 8px; }
 .track {
   position: relative; width: 34px; height: 20px; flex: none; border-radius: 999px;
@@ -85,4 +91,6 @@ a { color: var(--accent); }
 @media (max-width: 560px) {
   .banner:not(:empty) { margin: 12px 12px 0; }
   .category-head { flex-direction: column; }
+  .category-foot { flex-direction: column; align-items: stretch; }
+  .category-confirm { align-self: flex-end; }
 }
