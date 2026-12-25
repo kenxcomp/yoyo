@@ -8,7 +8,7 @@ from cross_repo_support import (
     AUTONOMOUS, CARD, DISPATCHER, FLOW, LEAD, LINKED, LOCAL, OWN_ENVIRONMENT, PROJECT_A,
     PROJECT_B, ROOT, WORKER, CrossRepoFixture, run_id,
 )
-from communication.group_store import command_file_path, hook_state_dir
+from communication.group_store import command_file_path, hook_state_dir, scan_groups
 from policy import stop_guard
 from retirement_support import RetirementFixture
 from sidebar_support import CLEANUP
@@ -42,6 +42,13 @@ class CrossRepoGroups(CrossRepoFixture):
         self.assertNotIn("hostCall", result)
         return result
 
+    def next_source(self, **options):
+        """A new group for one scenario of a table. The closed group before it would retire the shared test IDs."""
+        for group in scan_groups(self.repo):
+            self.edit(group["groupId"], lambda record: record.update(
+                retiredDispatchers=[], activeDispatcherThreadId=None, tasks={}))
+        return self.source(**options)
+
     def task(self, gid):
         return self.group(gid)["tasks"][TASK]
 
@@ -59,7 +66,7 @@ class CrossRepoGroups(CrossRepoFixture):
 
     def binding(self, gid):
         command, call = self.launched(gid)
-        path = self.linked_worktree(self.other, "worker-b")
+        path = self.linked_worktree(self.other, f"worker-{gid}")
         return command, path, [self.message(call["message"])]
 
     def submit_args_for(self, gid, op, command, *, payload=None, **fields):
@@ -103,7 +110,7 @@ class CrossRepoGroups(CrossRepoFixture):
     def test_lifecycle_through_both_state_aliases(self):
         for n, alias in enumerate(ALIASES):
             with self.subTest(alias=alias):
-                gid = self.source(environment=OWN_ENVIRONMENT)
+                gid = self.next_source(environment=OWN_ENVIRONMENT)
                 launch, call = self.launched(gid, request=f"request-{n}")
                 path = self.linked_worktree(self.other, f"worker-{n}")
                 state_env, cleanup_env = (OWN_ENVIRONMENT, LOCAL) if n == 0 else (LOCAL, OWN_ENVIRONMENT)
@@ -129,7 +136,7 @@ class CrossRepoGroups(CrossRepoFixture):
         self.git(self.other, "fetch", "-q", "origin")
         for linked in (False, True):
             with self.subTest(linked=linked):
-                gid = self.source()
+                gid = self.next_source()
                 project = "project-linked" if linked else PROJECT_B
                 env = LINKED if linked else LOCAL
                 root = "/srv/sample/repo-b" if linked else str(self.other)
@@ -394,7 +401,7 @@ class CrossRepoGroups(CrossRepoFixture):
     def test_rotated_dispatcher_gets_no_call_for_prior_intent(self):
         for worker_op in ("worker-launch", "worker-send"):
             with self.subTest(worker_op=worker_op):
-                gid = self.source()
+                gid = self.next_source()
                 if worker_op == "worker-launch":
                     command, _ = self.launched(gid, request=worker_op)
                 else:
@@ -464,7 +471,7 @@ class CrossRepoGroups(CrossRepoFixture):
         for i, status in enumerate(("missing_run", "queued", "running", "cancelled", "failed",
                                     "interrupted", "completed")):
             with self.subTest(status=status):
-                gid = self.source()
+                gid = self.next_source()
                 launch, path, messages = self.bound(gid, name=f"proof-worker-{i}")
                 decision = self.choice(gid, launch)
                 self.intent(gid, "answer")
@@ -520,7 +527,7 @@ class CrossRepoGroups(CrossRepoFixture):
     def test_cleanup_and_choice_send_intent_in_both_orders(self):
         for first in ("cleanup", "choice", "unsent choice"):
             with self.subTest(first=first):
-                gid = self.source()
+                gid = self.next_source()
                 launch, path, messages = self.bound(gid, name=f"worker-{first.replace(' ', '-')}")
                 decision = f"xd-1-{launch}"
                 self.ask(gid, decision)
@@ -611,7 +618,7 @@ class CrossRepoGroups(CrossRepoFixture):
         states = ("queued", "running", "awaiting_remote_recheck", "cleanup frozen", "settled", "rejected")
         for state in states:
             with self.subTest(state=state):
-                gid = self.source()
+                gid = self.next_source()
                 launch, path, messages = self.binding(gid)
                 live = state in ("running", "awaiting_remote_recheck")
                 bound = state not in ("queued", "rejected")
@@ -723,7 +730,7 @@ class CrossRepoGroups(CrossRepoFixture):
     def test_default_autonomous_sessions_queue_with_empty_lead_link(self):
         for coordinator in ((), ("--coordinator", "default")):
             with self.subTest(coordinator=coordinator):
-                gid = self.source(lead_link="")
+                gid = self.next_source(lead_link="")
                 output = self.run_process(
                     ["bash", "-c", 'umask 022; exec bash "$@"', "fixture", AUTONOMOUS, "enable", *coordinator],
                     self.repo)
