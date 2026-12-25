@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Coordinator 总控台</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div class="hub-shell">
+    <header class="top-bar">
+      <div class="brand">
+        <svg class="brand-mark" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+          <path d="M8 5.8V3.6M6.1 9.1L4.2 10.6M9.9 9.1L11.8 10.6" />
+          <circle cx="8" cy="2.4" r="1.2" />
+          <circle cx="3.2" cy="11.6" r="1.2" />
+          <circle cx="12.8" cy="11.6" r="1.2" />
+          <circle class="brand-core" cx="8" cy="8" r="2.2" stroke="currentColor" />
+        </svg>
+        <h1 class="brand-title">Coordinator 总控台</h1>
+      </div>
+
+      <div class="lens-switcher" id="lensSwitcher" role="tablist" aria-label="视图切换" data-active="decisions">
+        <span class="lens-pill" aria-hidden="true"></span>
+        <button type="button" class="lens-tab" id="tab-decisions" role="tab" aria-selected="true" aria-controls="lens-decisions">
+          <span>待你答复</span>
+          <span class="lens-count" id="countDecisions"></span>
+        </button>
+        <button type="button" class="lens-tab" id="tab-progress" role="tab" aria-selected="false" aria-controls="lens-progress">
+          <span>整体进度</span>
+          <span class="lens-count" id="countProgress"></span>
+        </button>
+      </div>
+
+      <div class="top-actions">
+        <button type="button" class="glass-btn-subtle" id="refreshBtn" aria-label="刷新状态">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M13.2 8a5.2 5.2 0 1 1-1.35-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            <path d="M12.2 2.4v2.6H9.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>刷新</span>
+        </button>
+        <button type="button" class="glass-btn-subtle glass-btn-icon" id="themeToggle" aria-label="切换浅色或深色外观" title="切换浅色 / 深色">
+          <svg id="themeIcon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"></svg>
+        </button>
+      </div>
+    </header>
+
+    <main>
+      <p class="partial-notice" id="partialNotice" role="status" hidden></p>
+
+      <section class="state-view" id="loadingState" aria-live="polite">
+        <h2 class="state-title">正在读取各项目的状态</h2>
+        <p class="state-desc">通常只需要几秒。</p>
+      </section>
+
+      <section class="lens-view" id="lens-decisions" role="tabpanel" aria-labelledby="tab-decisions" hidden>
+        <div class="lens-intro">
+          <h2 class="lens-heading" id="decisionsHeading"></h2>
+          <span class="lens-note">按等待时长排序</span>
+        </div>
+        <div class="decision-list" id="decisionList"></div>
+      </section>
+
+      <section class="lens-view" id="lens-progress" role="tabpanel" aria-labelledby="tab-progress" hidden>
+        <div class="lens-intro">
+          <h2 class="lens-heading">全部协调器</h2>
+          <span class="lens-note" id="progressNote"></span>
+        </div>
+        <div class="coord-list" id="activeCoordList"></div>
+        <div class="idle-disclosure-wrap" id="idleWrap" hidden>
+          <button type="button" class="idle-toggle" id="idleToggle" aria-expanded="false" aria-controls="idleCoordList">
+            <span id="idleToggleLabel"></span>
+            <span class="idle-toggle-chevron" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+                <path d="M4.5 2.5L8 6L4.5 9.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </span>
+          </button>
+          <div class="idle-panel" id="idleCoordList" hidden></div>
+        </div>
+      </section>
+
+      <section class="state-view" id="emptyState" aria-live="polite" hidden>
+        <div class="state-glyph" aria-hidden="true">
+          <svg class="glyph-done" width="36" height="36" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="18" cy="18" r="13" />
+            <path d="M12.2 18.4L16.4 22.6L24 14.6" />
+          </svg>
+        </div>
+        <h2 class="state-title" id="emptyTitle"></h2>
+        <p class="state-desc" id="emptyDesc"></p>
+        <div class="state-action-row">
+          <button type="button" class="glass-btn-secondary" id="emptyToProgress">查看整体进度</button>
+        </div>
+      </section>
+
+      <section class="state-view" id="errorState" aria-live="polite" hidden>
+        <div class="state-glyph" aria-hidden="true">
+          <svg class="glyph-broken" width="36" height="36" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M15 12H11a6 6 0 0 0 0 12h4M21 12h4a6 6 0 0 1 0 12h-4M16 6.5l1 2.5M20 29.5l-1-2.5" />
+          </svg>
+        </div>
+        <h2 class="state-title">暂时无法读取本地调度状态</h2>
+        <p class="state-desc">本地状态快照当前不可访问，不会影响后台协调器继续工作。请确认本地服务正常运行后重试。</p>
+        <div class="state-action-row">
+          <button type="button" class="glass-btn-primary" id="retryBtn">重新读取</button>
+        </div>
+      </section>
+    </main>
+
+    <footer class="hub-footer">
+      <div class="footer-meta">
+        <span id="syncText">只读视图</span>
+      </div>
+    </footer>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

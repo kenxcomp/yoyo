@@ -1,0 +1,8 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Data flow from records to view model, page and digest"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Reuse of the pure classifiers and the panel server"}
+{"file": ".trellis/tasks/12-25-coordinator-hub/research/approved-coordinator-hub-ui.html", "reason": "Approved page to port"}
+{"file": "plugins/t3-workflow/sidebar/records.py", "reason": "Validators that repository.py uses"}
+{"file": "plugins/t3-workflow/communication/drift.py", "reason": "Reference for every health rule"}
+{"file": "plugins/t3-workflow/communication/continuation.py", "reason": "Pure receipt classifiers"}
+{"file": "plugins/t3-workflow/policy/stop_debt.py", "reason": "Milestone discharge rule"}
+{"file": "plugins/t3-workflow/webpanel/loopback.py", "reason": "Server, launch and fallback"}
