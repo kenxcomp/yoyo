@@ -1,0 +1,352 @@
+"""Decisions, lanes, ordered actions, the Dry-Run, the plan digest and the changes that a confirmed plan allows."""
+from dataclasses import dataclass, field
+
+from communication.contracts import digest
+from sidebar import layout, observations
+
+from . import gitfacts, preflight, scope as ownership
+from .messages import ordinal
+
+GROUPED, DIRECT, ARCHIVE_ONLY, NONE, RETAINED = "grouped", "direct", "archive-only", "none", "retained"
+
+
+@dataclass
+class Step:
+    phase: str
+    step: str
+    subject: str
+    target: object = field(default=None, repr=False)
+
+    @property
+    def shown(self):
+        return {"phase": self.phase, "step": self.step, "subject": self.subject}
+
+
+class Decision:
+    """The blockers of the unit after the user's acceptances."""
+
+    def __init__(self, unit, acceptances, *, retained=None):
+        """`retained` is the stored decision of a confirmed plan that is being executed."""
+        wanted, running = set(acceptances), retained is not None
+        found = preflight.Evaluation(unit, retained or frozenset(), running=running)
+        self.retained = retained if running else self._retained(unit, found, wanted)
+        if self.retained and not running:
+            # A retained Worker needs no cleanup, which changes what its group allows.
+            found = preflight.Evaluation(unit, self.retained)
+            self.retained = self._retained(unit, found, wanted)
+        self.blockers, self.accepted = [], []
+        for row in found.blockers:
+            name = f"{row['code']}:{row['subject']}"
+            if row["decisions"] and name in wanted:
+                wanted.discard(name)
+                self.accepted.append({**row, "decision": row["decisions"][0]})
+            else:
+                self.blockers.append(row)
+        self.unmatched = sorted(wanted)
+
+    @staticmethod
+    def _retained(unit, found, wanted):
+        kept = set()
+        for view in unit.workers.values():
+            codes = found.codes(view.subject)
+            retain = {code for code in codes if preflight.is_retain(code)}
+            if retain and "thread_busy" not in codes and all(f"{code}:{view.subject}" in wanted for code in retain):
+                kept.add(view.subject)
+        return frozenset(kept)
+
+    @property
+    def names(self):
+        return [f"{row['code']}:{row['subject']}" for row in self.accepted]
+
+
+def lane(view, retained):
+    if view.subject in retained:
+        return RETAINED
+    if view.archived:
+        return NONE
+    if not view.uncleaned:
+        return ARCHIVE_ONLY
+    return GROUPED if view.uncleaned[0].kind == ownership.ACTIVE else DIRECT
+
+
+def _worker_steps(view, retained):
+    way = lane(view, retained)
+    if way in (RETAINED, NONE) or not view.thread or not view.row:
+        return []
+    thread, steps = view.key[1], []
+    settle = Step("A", "settle-worker", thread, view)
+    if way != GROUPED and view.run and view.thread["latestRunId"] == view.run and not view.thread["settled"]:
+        steps.append(settle)
+    order = sorted(view.uncleaned, key=lambda item: (item.scope_name, item.task_id))
+    for item in order:
+        if way == GROUPED:
+            steps.append(Step("A", "settle-task", item.name, (view, item)))
+        else:
+            steps += [Step("A", "send-cleanup", thread, (view, item)), settle]
+    if observations.group_id(view.row) not in (None, layout.BACKGROUND_GROUP["id"]):
+        steps.append(Step("A", "ungroup-worker", thread, view))
+    return [*steps, Step("A", "archive-worker", thread, view)]
+
+
+def steps(unit, retained):
+    """Every step that is left, in order. Each phase follows from facts, so an earlier one cannot be skipped."""
+    found = [step for view in unit.workers.values() for step in _worker_steps(view, retained)]
+    enabled = [session for session in unit.sessions if session["enabled"]]
+    found += [Step("B", "delete-schedule", session["schedule"], session)
+              for session in sorted(enabled, key=lambda row: row["schedule"])
+              if session["schedule"] in (unit.schedules or {})]
+    found += [Step("B", "disable-session", session["id"], session) for session in enabled]
+    found += [Step("B", "close-group", group["groupId"], group) for group in unit.scope.groups
+              if ownership.is_active(group)]
+    for dispatcher in sorted(unit.scope.dispatchers, key=lambda row: row.thread):
+        thread = unit.thread(dispatcher.thread)
+        if thread and not thread["archived"]:
+            found.append(Step("C", "archive-dispatcher", dispatcher.thread, dispatcher))
+    found.append(Step("D", "deliver-summary", unit.scope.thread))
+    if (unit.row(unit.own_key) or {}).get("pinned"):
+        found.append(Step("D", "unpin-self", unit.scope.thread))
+    return [*found, Step("D", "archive-self", unit.scope.thread)]
+
+
+# ---- Dry-Run ----
+def _link(unit, thread, *names):
+    links = [group.get(name) for group in unit.scope.groups for name, owner in names if group.get(owner) == thread]
+    return next((link for link in links if link), None)
+
+
+def _thread_row(key, role, thread, way, **fields):
+    row = {"threadId": key[1], "environmentId": key[0], "role": role, "link": None, "branch": None, "prUrl": None,
+           "worktree": None, "status": thread["status"] if thread else None, "mergeProof": None, "lane": way,
+           "notes": []}
+    if thread:
+        row.update(branch=thread.get("branch"), worktree=thread["worktreePath"], link=thread.get("link"))
+    row.update({name: value for name, value in fields.items() if value is not None})
+    return row
+
+
+def _notes(view):
+    notes = []
+    if view.archived:
+        notes.append("already-archived")
+        if view.uncleaned:
+            notes.append("cleanup-not-proven")
+    if view.place.kind == gitfacts.MISSING and not view.uncleaned:
+        notes.append("already-reclaimed")
+    if view.place.kind == gitfacts.VALID and not view.tree_error:
+        if view.place.state is None and view.uncleaned:
+            notes.append("no_workflow_state")
+        elif view.place.state and view.place.state["ownership"]["simulators"]:
+            notes.append("simulator_not_checked")
+    return notes
+
+
+def threads(unit, retained):
+    thread = unit.coordinator
+    found = [_thread_row(unit.own_key, "coordinator", thread, ARCHIVE_ONLY,
+                         link=_link(unit, unit.scope.thread, ("leadLink", "leadThreadId")))]
+    for view in unit.workers.values():
+        prs = view.pull_requests or []
+        found.append(_thread_row(
+            view.key, "worker", view.thread, lane(view, retained), branch=view.place.branch, worktree=view.place.path,
+            prUrl=next(iter(view.place.urls), None) or (prs[0]["url"] if prs else None), mergeProof=view.merge_proof,
+            notes=_notes(view)))
+    for dispatcher in sorted(unit.scope.dispatchers, key=lambda row: row.thread):
+        thread = unit.thread(dispatcher.thread)
+        archived = bool(thread and thread["archived"])
+        found.append(_thread_row(
+            (layout.LOCAL, dispatcher.thread), dispatcher.role, thread, NONE if archived else ARCHIVE_ONLY,
+            link=_link(unit, dispatcher.thread, ("dispatcherLink", "activeDispatcherThreadId")),
+            notes=["already-archived"] if archived else []))
+    return found
+
+
+def stays(unit, decision):
+    """Everything that this plan leaves in place."""
+    found = []
+
+    def add(kind, subject, reason):
+        found.append({"kind": kind, "subject": subject, "reason": reason})
+
+    for view in unit.workers.values():
+        if view.subject in decision.retained:
+            add("worker", view.subject, "retained by the user")
+        if view.place.kind != gitfacts.VALID or view.tree_error:
+            continue
+        add("worktree", view.place.path, "a Worker keeps its own worktree")
+        if view.place.branch:
+            add("branch", view.place.branch, "a Worker keeps its task branch")
+        for child in view.tree["children"]:
+            if not child["removable"] and child["class"] != gitfacts.MISSING:
+                add("child_worktree", child["path"], "recorded to be kept")
+            if child["ignored"]:
+                add("ignored_files", child["path"], f"{len(child['ignored'])} ignored entries, judged by task cleanup")
+        if view.tree["ignored"]:
+            add("ignored_files", view.place.path, f"{len(view.tree['ignored'])} ignored entries, judged by task cleanup")
+        owned = view.tree["ownership"] or {"simulators": [], "buildOutputs": []}
+        for row in owned["simulators"]:
+            if row.get("disposition") in ("retained", "closed"):
+                add("resource", str(row.get("udid")), f"simulator recorded as {row['disposition']}, not checked")
+        for row in owned["buildOutputs"]:
+            if row.get("disposition") in gitfacts.KEPT:
+                add("resource", str(row.get("path")), "build output recorded to be kept")
+    checkout = (unit.coordinator or {}).get("worktreePath") or unit.local.main
+    if checkout:
+        add("checkout", checkout, "the checkout of the Coordinator is never removed")
+    for row in unit.scope.unproven:
+        add("unproven_thread", row["threadId"], row["reason"])
+    for item in unit.scope.rejected:
+        add("item", item.name, "the launch was rejected and never bound a Worker")
+    for row in decision.accepted:
+        if row["decision"] in (preflight.ABANDON, preflight.ACKNOWLEDGE):
+            add("item", row["subject"], f"{row['code']}: {row['evidence']}")
+    return found
+
+
+# ---- digest and allowed changes ----
+def _group_facts(unit, group):
+    uses = [use for use in unit.scope.repository.uses if use.group is group]
+    return {
+        "status": group.get("status", "active"), "epoch": group["epoch"], "targetRef": group["targetRef"],
+        "dispatcher": group.get("activeDispatcherThreadId"),
+        "commands": {name: [row.get("op"), row.get("status")] for name, row in (group.get("commands") or {}).items()},
+        "decisions": {name: row.get("status") for name, row in (group.get("decisions") or {}).items()},
+        "tasks": {use.task_id: [use.task.get("status"), use.intent.get("commandId"), use.intent.get("settled")]
+                  for use in uses},
+        "bindings": {use.task_id: sorted(map(list, use.threads)) for use in uses},
+        "flows": {use.task_id: digest(use.flow) for use in uses if use.flow}}
+
+
+def _worker_facts(view):
+    thread, tree = view.thread or {}, view.tree if not view.tree_error else None
+    return {"items": [item.name for item in view.items], "archived": thread.get("archived"),
+            "latestRunId": thread.get("latestRunId"), "runCount": thread.get("runCount"),
+            "worktree": view.place.path, "class": view.place.kind, "threadWorktree": thread.get("worktreePath"),
+            "head": tree and tree["head"], "branch": tree and tree["branch"], "stage": tree and tree["stage"],
+            "ownership": tree and tree["ownership"],
+            "children": [[child["path"], child["class"], child["branch"], child["head"]]
+                         for child in tree["children"]] if tree else []}
+
+
+def baseline(unit):
+    """The facts that must stay as they are. Times, titles and the Coordinator's own runs are left out."""
+    return {
+        "groups": {group["groupId"]: _group_facts(unit, group) for group in unit.scope.groups},
+        "version1": {item.name: digest(item.flow) for view in unit.workers.values() for item in view.items
+                     if item.kind == ownership.VERSION1},
+        "unbound": sorted(item.name for item in unit.scope.unbound),
+        "workers": {view.subject: _worker_facts(view) for view in unit.workers.values()},
+        "dispatchers": {row.thread: [row.group_id, row.active, (unit.thread(row.thread) or {}).get("archived")]
+                        for row in unit.scope.dispatchers},
+        "sessions": {row["id"]: [row["enabled"], row["schedule"]] for row in unit.sessions}}
+
+
+def _same_manifest(before, after):
+    """Whether only the disposition of recorded resources moved to a finished one."""
+    if before is None or after is None:
+        return before == after
+    for kind in gitfacts.OWNED_KINDS:
+        if len(before[kind]) != len(after[kind]):
+            return False
+        for old, new in zip(before[kind], after[kind]):
+            ended = new.get("disposition") in (*gitfacts.DONE, "closed")
+            if new != ({**old, "disposition": new["disposition"]} if ended else old):
+                return False
+    return True
+
+
+def _worker_changes(before, after, cleaned):
+    """Changed fields of one Worker. `cleaned` are the cleanup runs of this confirmation."""
+    fixed = ["items", "worktree", "threadWorktree", "class", "head", "branch"]
+    if not cleaned:
+        fixed += ["ownership", "stage", "children"]
+    found = [name for name in fixed if before[name] != after[name]]
+    if cleaned:
+        if not _same_manifest(before["ownership"], after["ownership"]):
+            found.append("ownership")
+        if after["stage"] not in (before["stage"], "cleaned-up"):
+            found.append("stage")
+        children = {row[0]: row for row in before["children"]}
+        if any(row != children.get(row[0]) and row[1] != gitfacts.MISSING for row in after["children"]):
+            found.append("children")
+    if before["archived"] and not after["archived"]:
+        found.append("archived")
+    # Exactly the cleanup runs may follow the confirmed run, without another one between or after them.
+    count = before["runCount"] + len(cleaned)
+    last = max(cleaned, key=lambda run: ordinal(run) or 0) if cleaned else before["latestRunId"]
+    if after["runCount"] != count or after["latestRunId"] != last:
+        found.append("runs")
+    return found
+
+
+def _group_changes(before, after, expected):
+    """Changed fields of one group. `expected` maps the command IDs of this confirmation to their task."""
+    found = [name for name in ("epoch", "targetRef", "dispatcher", "decisions", "bindings", "flows")
+             if before[name] != after[name]]
+    old = {name: row for name, row in after["commands"].items() if name not in expected}
+    if old != before["commands"]:
+        found.append("commands")
+    if set(before["tasks"]) != set(after["tasks"]) or any(
+            row != before["tasks"].get(task) and row[1] not in {name for name, owner in expected.items() if owner == task}
+            for task, row in after["tasks"].items()):
+        found.append("tasks")
+    if before["status"] != after["status"] and after["status"] != "closed":
+        found.append("status")
+    return found
+
+
+def changes(before, unit, expected, cleaned):
+    """[{subject, field}] for everything that differs from the baseline and is not a result of the plan.
+
+    `expected` maps each group ID to its command IDs, and `cleaned` maps each Worker to its new cleanup runs.
+    """
+    after, found = baseline(unit), []
+    for kind in ("groups", "workers"):
+        for name in sorted(set(before[kind]) ^ set(after[kind])):
+            found.append((name, kind))
+    for name in sorted(set(before["groups"]) & set(after["groups"])):
+        found += [(name, item) for item in _group_changes(before["groups"][name], after["groups"][name],
+                                                          expected.get(name, {}))]
+    for name in sorted(set(before["workers"]) & set(after["workers"])):
+        found += [(name, item) for item in _worker_changes(before["workers"][name], after["workers"][name],
+                                                           cleaned.get(name, ()))]
+    for kind in ("version1", "unbound"):
+        if before[kind] != after[kind]:
+            found.append((unit.scope.thread, kind))
+    for name in sorted(set(before["dispatchers"]) | set(after["dispatchers"])):
+        old, new = before["dispatchers"].get(name), after["dispatchers"].get(name)
+        # Closing a group makes its Dispatcher a retired one only in the index, never in the proof.
+        if not old or not new or old[:2] != new[:2] or old[2] and not new[2]:
+            found.append((name, "dispatchers"))
+    for name in sorted(set(before["sessions"]) | set(after["sessions"])):
+        old, new = before["sessions"].get(name), after["sessions"].get(name)
+        if not old or not new or old[1] != new[1] or new[0] and not old[0]:
+            found.append((name, "sessions"))
+    return [{"subject": subject, "field": name} for subject, name in found]
+
+
+class Plan:
+    """The complete answer of `preflight`."""
+
+    def __init__(self, unit, acceptances):
+        self.unit, self.decision = unit, Decision(unit, acceptances)
+        self.blockers = self.decision.blockers + [
+            preflight.blocker("acceptance_invalid", name, "acceptance", "no current blocker allows this decision")
+            for name in self.decision.unmatched]
+        self.clean = not self.blockers
+        self.steps = steps(unit, self.decision.retained) if self.clean else []
+        self.facts = baseline(unit) if self.clean else None
+        self.digest = digest([1, unit.scope.thread, str(unit.local.common), self.facts, sorted(self.decision.names),
+                              [step.shown for step in self.steps], sorted(self.decision.retained),
+                              unit.scope.unproven]) if self.clean else None
+
+    @property
+    def code(self):
+        return f"retire-{self.digest[:10]}" if self.clean else None
+
+    def report(self):
+        return {"verdict": "clean" if self.clean else "blocked",
+                "reasons": list(dict.fromkeys(row["code"] for row in self.blockers)), "digest": self.digest,
+                "code": self.code, "blockers": self.blockers, "accepted": self.decision.accepted,
+                "dryRun": {"threads": threads(self.unit, self.decision.retained),
+                           "actions": [step.shown for step in self.steps], "stays": stays(self.unit, self.decision),
+                           "notChecked": ["other_repositories"]}}

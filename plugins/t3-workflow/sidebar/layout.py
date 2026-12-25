@@ -29,6 +29,11 @@ def organize(action, thread, environment=LOCAL):
     return _call("t3_thread_organize", action, thread, environment)
 
 
+def organize_self(action):
+    # Without a thread ID the host acts on the caller.
+    return {"tool": "t3_thread_organize", "args": {"action": action}}
+
+
 def settle_self():
-    # Without a thread ID the host settles the caller when its turn ends.
-    return {"tool": "t3_thread_organize", "args": {"action": "settle"}}
+    # The host settles the caller when its turn ends.
+    return organize_self("settle")

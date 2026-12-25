@@ -160,20 +160,28 @@ def _same_path(actual, expected):
         return False
 
 
-def read_failures(thread, key, use):
+def state_failures(thread, key, run_id, worktree):
+    """Check one thread read without any task record. `worktree` None leaves out the comparison of its folder."""
     if thread is None:
         return ["incomplete_evidence"]
     reasons = []
     _add(reasons, "thread_mismatch" if thread.get("threadId") else "incomplete_evidence",
          thread.get("threadId") != key[1])
     required = {"archived", "settled", "status", "latestRunId", "activeRunId", "pendingRequestCount", "runCount"}
-    for code in _state_failures(thread, required, use.intent.get("cleanupRunId") if use else None):
+    for code in _state_failures(thread, required, run_id):
         _add(reasons, code)
     if "worktreePath" not in thread:
         _add(reasons, "incomplete_evidence")
-    elif use and use.intent:
-        _add(reasons, "worktree_mismatch", not _same_path(thread["worktreePath"], use.intent.get("expectedWorktree")))
+    elif worktree is not None:
+        _add(reasons, "worktree_mismatch", not _same_path(thread["worktreePath"], worktree))
     return reasons
+
+
+def read_failures(thread, key, use):
+    intent = use.intent if use else {}
+    # An intent without a folder matches no thread, so it stays a mismatch.
+    return state_failures(thread, key, intent.get("cleanupRunId"),
+                          (intent.get("expectedWorktree") or "") if intent else None)
 
 
 def named_use(repository, group_id, task_id, thread):
@@ -189,16 +197,37 @@ def named_use(repository, group_id, task_id, thread):
     return None, (layout.LOCAL, thread), ["not_recorded"]
 
 
+def worker_failures(repository, others, key, use, read, row, missing_row):
+    """The complete predicate for one Worker. `missing_row` says why the listing has no usable row."""
+    reasons = []
+    found = [record_failures(repository, others, key, use), read_failures(read, key, use),
+             [missing_row] if missing_row else []]
+    if row:
+        found.append(row_failures(row, use.intent.get("cleanupRunId") if use else None, alone=False))
+    for reason in (reason for group in found for reason in group):
+        _add(reasons, reason)
+    return reasons
+
+
+def _deferred(repository, group_id, task_id):
+    """Whether an open cleanup command of this task leaves the archive to the Coordinator."""
+    for (group, _command_id), frozen in repository.envelopes.items():
+        command, payload = frozen["command"], frozen.get("payload")
+        if (group == group_id and command.get("op") == "task.settle" and command.get("taskId") == task_id
+                and isinstance(payload, dict) and payload.get("archiveBy") == "lead"):
+            return True
+    return False
+
+
 def archive_worker(repository, others, *, group_id, task_id, thread, read, listing_paths):
     use, key, reasons = named_use(repository, group_id, task_id, thread)
+    if _deferred(repository, group_id, task_id):
+        reasons.insert(0, "archive_deferred")
     listings = observations.Listings()
     for path in listing_paths:
         listings.add(path, key[0])
     row, code = listings.lookup(key)
-    found = [record_failures(repository, others, key, use), read_failures(read, key, use), [code] if code else []]
-    if row:
-        found.append(row_failures(row, use.intent.get("cleanupRunId") if use else None, alone=False))
-    for reason in (reason for group in found for reason in group):
+    for reason in worker_failures(repository, others, key, use, read, row, code):
         _add(reasons, reason)
     return {"calls": [] if reasons else [layout.organize("archive", thread, key[0])], "reasons": reasons}
 

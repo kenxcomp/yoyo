@@ -388,10 +388,10 @@ def _receipt_errors(repository, group_id):
                            wanted=lambda name: kind_of(name) is not None)[1]
 
 
-def _drift_work(repository, group):
+def _drift_work(repository, group, skip_worktree):
     """Blocking drift. New codes block until they are listed as advisory."""
     try:
-        report = drift.compute_group_drift(repository.cwd, group)
+        report = drift.compute_group_drift(repository.cwd, group, skip_worktree=skip_worktree)
     except Exception as exc:
         return [("unreadable", "drift", error_text(exc))]
     found = [(item, item.get("role") or "group") for item in report["groupDrifts"]]
@@ -400,8 +400,9 @@ def _drift_work(repository, group):
     return [("drift", item["code"], where) for item, where in found if item["code"] not in ADVISORY_DRIFT]
 
 
-def open_work(repository, group):
-    """Everything on disk that must keep a Dispatcher active, as (kind, id, detail)."""
+def open_work(repository, group, *, skip_worktree=frozenset()):
+    """Everything on disk that must keep a Dispatcher active, as (kind, id, detail). The worktrees of the tasks
+    in `skip_worktree` are not read."""
     work = [("unreadable", name, error) for name, error in repository.unreadable]
     if group is None:
         return work
@@ -420,7 +421,7 @@ def open_work(repository, group):
     receipts = _receipt_errors(repository, group["groupId"])
     work += [("unreadable", name, error) for name, error in receipts]
     if not receipts and not repository.unreadable:
-        work += _drift_work(repository, group)
+        work += _drift_work(repository, group, skip_worktree)
     return work
 
 

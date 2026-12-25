@@ -8,21 +8,7 @@ import sys
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-# Contract stub. Every command answers in its documented shape and proves nothing.
-STUB = ["not_implemented"]
-STUBS = {
-    "scope": {"status": "refused", "threadId": None, "reasons": STUB, "collection": None,
-              "owned": {"groups": [], "workers": [], "dispatchers": []}, "unproven": [], "requests": []},
-    "collect": {"collection": None, "written": [], "missing": []},
-    "preflight": {"verdict": "refused", "reasons": STUB, "digest": None, "code": None, "blockers": [], "accepted": [],
-                  "dryRun": {"threads": [], "actions": [], "stays": [], "notChecked": ["other_repositories"]}},
-    "confirm": {"confirmed": False, "reasons": STUB, "confirmationId": None, "digest": None},
-    "next": {"state": "halt", "phase": None, "reason": "not_implemented", "final": False, "subject": None,
-             "message": "", "changes": [], "action": None, "summary": None},
-    "status": {"state": "not_implemented", "phase": None, "confirmationId": None, "outstanding": None, "halt": None},
-    "check-inputs": {"unchanged": False, "digest": None, "reason": "not_implemented"},
-}
+from retirement import execute, gitfacts
 
 
 def text(value):
@@ -67,10 +53,38 @@ def parser():
     return p
 
 
+def run(args):
+    cwd = Path.cwd()
+    if args.op == "scope":
+        return execute.scope(cwd, args.thread)
+    if args.op == "collect":
+        return execute.collect(cwd, args.thread, args.dir)
+    if args.op == "preflight":
+        return execute.run_preflight(cwd, args.thread, args.evidence, args.accept)
+    if args.op == "confirm":
+        return execute.confirm(cwd, args.thread, args.plan, args.evidence, args.accept)
+    if args.op == "next":
+        return execute.next_step(cwd, args.thread, args.evidence, args.result)
+    if args.op == "status":
+        return execute.status(cwd, args.thread)
+    return gitfacts.check_inputs(cwd, args.expect)
+
+
 def main():
     args = parser().parse_args()
-    result = dict(STUBS[args.op])
-    sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode() + b"\n")
+    gitfacts.isolate_environment()
+    try:
+        result = run(args)
+    except Exception as exc:
+        # The text of an unexpected error can hold evidence. Without an answer nothing is allowed.
+        print(f"t3-coordinator-cleanup: unexpected {type(exc).__name__}, nothing was decided", file=sys.stderr)
+        return 1
+    try:
+        output = json.dumps(result, ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        # A file name need not be valid UTF-8.
+        output = json.dumps(result).encode()
+    sys.stdout.buffer.write(output + b"\n")
     return 0
 
 

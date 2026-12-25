@@ -1,0 +1,271 @@
+"""The one action of each step, the facts stored before it is returned, and the work of others that it waits for."""
+from communication import transport
+from communication.contracts import ROOT, digest
+from communication.group_store import TERMINAL_COMMAND_STATUSES, load_frozen_command
+from sidebar import archive, layout
+
+from . import direct, gitfacts, scope as ownership
+
+FLOW = str(ROOT / "scripts/t3-flow.py")
+AUTONOMOUS = str(ROOT / "scripts/t3-autonomous-state.sh")
+CLI = str(ROOT / "scripts/t3-coordinator-cleanup.py")
+FAILED = ("rejected", "held", "reconcile_required")
+THREAD_FACTS = ("threadId", "archived", "latestRunId", "activeRunId", "runCount", "pendingRequestCount")
+
+
+class Stop(Exception):
+    """Ends one `next` without an action."""
+
+    def __init__(self, state, reason, subject=None, detail="", changes=()):
+        super().__init__(reason)
+        self.state, self.reason, self.subject, self.detail = state, reason, subject, detail
+        self.changes = list(changes)
+
+
+def halt(reason, subject=None, detail="", changes=()):
+    return Stop("halt", reason, subject, detail, changes)
+
+
+def wait(reason, subject=None):
+    return Stop("wait", reason, subject)
+
+
+def command_id(confirmation, item):
+    """Stable within one confirmation, so that a replay after a crash creates no second command."""
+    return f"retire-{digest([confirmation['id'], item.name])[:32]}"
+
+
+def expected_commands(unit, confirmation):
+    """{group ID: {command ID: task ID}} of every cleanup that this confirmation can submit."""
+    found = {}
+    for view in unit.workers.values():
+        for item in view.items:
+            if item.group:
+                found.setdefault(item.scope_name, {})[command_id(confirmation, item)] = item.task_id
+    return found
+
+
+def _command(step, argv, before, files=None):
+    return {"step": step.step, "kind": "command", "argv": argv, "files": files or {}}, before
+
+
+def _host(step, call, before):
+    return {"step": step.step, "kind": "host", "tool": call["tool"], "args": call["args"]}, before
+
+
+def _thread_before(thread):
+    return {name: thread[name] for name in THREAD_FACTS}
+
+
+def _settle_task(unit, step, ledger):
+    view, item = step.target
+    confirmation = ledger["confirmation"]
+    name = command_id(confirmation, item)
+    command = {"version": 1, "groupId": item.scope_name, "targetRef": item.group["targetRef"], "commandId": name,
+               "op": "task.settle", "authSource": "user-confirmed",
+               "evidenceRef": f"coordinator-cleanup:{confirmation['id']}", "taskId": item.task_id,
+               "workerThreadId": view.key[1]}
+    payload = {"worktreePath": view.place.path, "archiveBy": "lead", "inputDigest": gitfacts.input_digest(view.tree)}
+    return _command(step, ["python3", "-B", FLOW, "group", "submit", "--file", "{command}", "--payload", "{payload}",
+                           "--lead", unit.scope.thread, "--deliver"],
+                    {"commandId": name, "inputDigest": payload["inputDigest"]},
+                    {"command": command, "payload": payload})
+
+
+def _send_cleanup(unit, step, ledger):
+    view, item = step.target
+    confirmation, inputs = ledger["confirmation"], gitfacts.input_digest(view.tree)
+    text = direct.message(confirmation["digest"], item, view.place.path, view.tree["head"], inputs, CLI)
+    request = f"coordinator-cleanup-{digest([confirmation['id'], item.name])[:32]}"
+    call = {"tool": "t3_thread_send", "args": {"threadId": view.key[1], "mode": "queue", "clientRequestId": request,
+                                               "message": text}}
+    return _host(step, call, {
+        "item": item.name, "marker": direct.marker(confirmation["digest"], item.name), "worktree": view.place.path,
+        "head": view.tree["head"], "latestRunId": view.thread["latestRunId"], "inputDigest": inputs})
+
+
+def _archive_worker(unit, step, _ledger):
+    view = step.target
+    last = next(item for item in view.items if view.runs.get(item.name) == view.run)
+    if last.use and last.use.intent.get("cleanupRunId") == view.run:
+        reasons = archive.worker_failures(unit.scope.repository, [], view.key, last.use, view.thread, view.row, None)
+    else:
+        reasons = archive.state_failures(view.thread, view.key, view.run, view.worker.worktree)
+        reasons += archive.row_failures(view.row, view.run, alone=False)
+    if reasons:
+        raise halt("archive_unproven", step.subject, "Failed checks: " + ", ".join(dict.fromkeys(reasons)))
+    return _host(step, layout.organize("archive", view.key[1], view.key[0]), _thread_before(view.thread))
+
+
+def _archive_dispatcher(unit, step, _ledger):
+    thread, row = unit.thread(step.target.thread), unit.row((layout.LOCAL, step.target.thread))
+    reasons = archive.state_failures(thread, (layout.LOCAL, step.target.thread), None, None)
+    reasons += archive.row_failures(row, None, alone=False) if row else ["thread_not_listed"]
+    # A Dispatcher settles itself, and its place in the sidebar is nobody's proof.
+    rest = [code for code in dict.fromkeys(reasons) if code not in ("not_settled", "in_other_group")]
+    if rest:
+        raise halt("archive_unproven", step.subject, "Failed checks: " + ", ".join(rest))
+    return _host(step, layout.organize("archive", step.target.thread), _thread_before(thread))
+
+
+def _organize_worker(unit, step, _ledger):
+    thread, environment = step.target.key[1], step.target.key[0]
+    call = layout.organize("settle", thread, environment) if step.step == "settle-worker" \
+        else layout.ungroup(thread, environment)
+    return _host(step, call, {})
+
+
+def _delete_schedule(_unit, step, _ledger):
+    call = {"tool": "delete_scheduled_task", "args": {"scheduledTaskId": step.subject}}
+    return _host(step, call, {"session": step.target["id"]})
+
+
+def disable_session(_unit, step, ledger, failed=None):
+    """`failed` is the schedule that could not be deleted."""
+    session = step.target
+    bound = session["schedule"]
+    status = "none" if not bound else "failed" if failed else "deleted" if bound in ledger["deletedSchedules"] \
+        else "not-found"
+    argv = ["bash", AUTONOMOUS, "disable", "--session", session["id"], *session["select"],
+            "--schedule-cleanup-status", status]
+    return _command(step, argv, {"failedSchedule": failed})
+
+
+def _close_group(unit, step, ledger):
+    group = step.target
+    prefix = f"{group['groupId']}/"
+    items = [(name.partition(":")[0], name.partition(":")[2]) for name in ledger["plan"]["accepted"]]
+    items = [(code, name) for code, name in items if name.startswith(prefix)
+             and code in ("open_command", "open_task", "open_decision")]
+    expected = ownership.record_digest(group, unit.scope.repository)
+    argv = ["python3", "-B", FLOW, "group", "close", "--group", group["groupId"], "--lead", unit.scope.thread,
+            "--expect-record", expected]
+    if any(code != "open_decision" for code, _name in items):
+        argv.append("--force")
+    if items:
+        argv += ["--reason", "Coordinator retirement, accepted by the user: "
+                 + "; ".join(f"{code} {name}" for code, name in items)]
+    return _command(step, argv, {"recordDigest": expected})
+
+
+def summary_facts(unit, ledger):
+    """What this retirement did and what stays, for the final message."""
+    found = {"removedWorktrees": [], "deletedBranches": [], "retainedByCleanup": [], "diskFree": None}
+    for view in unit.workers.values():
+        for item in view.items:
+            receipt = unit.proofs.get(item.name) or unit.cleanup_receipt(item)
+            if receipt and item.name in view.runs:
+                found["removedWorktrees"] += receipt["removedWorktrees"]
+                found["deletedBranches"] += receipt["deletedBranches"]
+                found["retainedByCleanup"] += receipt.get("retained") or []
+                found["diskFree"] = receipt["diskFreeSummary"]
+    archived = [view.subject for view in unit.workers.values() if view.archived]
+    archived += [row.thread for row in unit.scope.dispatchers if (unit.thread(row.thread) or {}).get("archived")]
+    return {**{name: value if not isinstance(value, list) else list(dict.fromkeys(value))
+               for name, value in found.items()},
+            "archived": [{"threadId": name, "link": ledger["plan"]["links"].get(name)} for name in archived],
+            "closedGroups": [group["groupId"] for group in unit.scope.groups if not ownership.is_active(group)],
+            "disabledSessions": [row["id"] for row in unit.sessions if not row["enabled"]],
+            "deletedSchedules": ledger["deletedSchedules"], "retainedWorkers": ledger["plan"]["retained"],
+            "stays": ledger["plan"]["stays"], "selfArchive": "next"}
+
+
+def deliver_summary(unit, step, ledger, attempt):
+    facts = summary_facts(unit, ledger)
+    code = f"continue-{digest([ledger['confirmation']['id'], attempt])[:10]}"
+    parts = [*facts["removedWorktrees"], *facts["deletedBranches"], *facts["disabledSessions"],
+             *facts["deletedSchedules"], *facts["retainedWorkers"],
+             *(row["link"] or row["threadId"] for row in facts["archived"])]
+    must = [*dict.fromkeys(parts), code]
+    action = {"step": step.step, "kind": "message", "mustInclude": must, "code": code}
+    return action, {"mustInclude": must, "code": code}, facts
+
+
+def _own(action):
+    return lambda _unit, step, _ledger: _host(step, layout.organize_self(action), {})
+
+
+BUILDERS = {
+    "settle-task": _settle_task, "send-cleanup": _send_cleanup, "settle-worker": _organize_worker,
+    "ungroup-worker": _organize_worker, "archive-worker": _archive_worker, "delete-schedule": _delete_schedule,
+    "disable-session": disable_session, "close-group": _close_group, "archive-dispatcher": _archive_dispatcher,
+    "unpin-self": _own("unpin"), "archive-self": _own("archive")}
+
+
+def is_reached(unit, step):
+    """Whether the facts show the target state of the outstanding step."""
+    name, subject = step["step"], step["subject"]
+    if name == "settle-task":
+        group = unit.scope.repository.find(subject.partition("/")[0])
+        return bool(group and step["before"]["commandId"] in (group.get("commands") or {}))
+    if name in ("settle-worker", "ungroup-worker", "archive-worker", "unarchive-worker"):
+        view = unit.workers.get((step["environmentId"], step["threadId"]))
+        if view is None or not view.thread:
+            return False
+        if name == "ungroup-worker":
+            return bool(view.row) and archive.row_failures(view.row, None, alone=False).count("in_other_group") == 0
+        return view.thread["settled"] if name == "settle-worker" else view.archived == (name == "archive-worker")
+    if name in ("archive-dispatcher", "unarchive-dispatcher"):
+        thread = unit.thread(subject)
+        return bool(thread) and thread["archived"] == (name == "archive-dispatcher")
+    if name == "delete-schedule":
+        return unit.schedules is not None and subject not in unit.schedules
+    if name == "disable-session":
+        return any(row["id"] == subject and not row["enabled"] for row in unit.sessions)
+    if name == "close-group":
+        group = unit.scope.repository.find(subject)
+        return bool(group) and not ownership.is_active(group)
+    if name == "unpin-self":
+        return unit.row(unit.own_key)["pinned"] is False
+    return name == "archive-self" and unit.coordinator["archived"]
+
+
+# ---- work of others ----
+def background(unit, confirmation):
+    """Wait for a submitted cleanup, or halt with the reason of its failure."""
+    expected = expected_commands(unit, confirmation)
+    for view in unit.workers.values():
+        for item in view.items:
+            name = command_id(confirmation, item)
+            command = ((item.group or {}).get("commands") or {}).get(name)
+            if command:
+                _cleanup(unit, view, item, name, command)
+    for group in unit.scope.groups:
+        if ownership.is_active(group) and set(expected.get(group["groupId"], ())) & set(group.get("commands") or {}):
+            dispatcher_idle(unit, group.get("activeDispatcherThreadId"))
+
+
+def dispatcher_idle(unit, thread):
+    if thread and unit.is_busy(thread):
+        raise wait("dispatcher_working", thread)
+
+
+def _cleanup(unit, view, item, name, command):
+    receipt, intent = unit.receipt_of(item, name), item.use.intent
+    intent = intent if intent.get("commandId") == name else {}
+    if receipt and receipt["gitStatusClean"] is not True:
+        raise halt("inputs_changed" if _inputs_changed(unit, view, item, name, receipt) else "cleanup_failed", item.name)
+    if command.get("status") in FAILED:
+        raise halt("cleanup_failed", item.name, f"The command is {command['status']}.")
+    if command.get("status") not in TERMINAL_COMMAND_STATUSES:
+        run = intent.get("cleanupRunId")
+        if view.busy:
+            raise wait("cleanup_running", view.subject)
+        if run and not receipt and view.thread["latestRunId"] == run:
+            raise halt("cleanup_receipt_missing", item.name)
+        raise wait("dispatcher_working", item.name)
+    if any(name in (row.get("commandId"), (row.get("frozenPayload") or {}).get("commandId"))
+           for row in transport.select_deliverable_outbox(item.group)):
+        raise wait("dispatcher_working", item.name)
+    if receipt and intent.get("settled") is True and item.name not in view.runs:
+        # The cleanup was finished, and somebody has changed the task since then.
+        raise halt("confirmation_void", item.name, changes=[{"subject": item.name, "field": "tasks"}])
+    if not (receipt and item.name in view.runs):
+        raise halt("cleanup_failed", item.name, "The command ended without a settled cleanup.")
+
+
+def _inputs_changed(unit, view, item, name, receipt):
+    if "inputs_" in receipt.get("summary", ""):
+        return True
+    wanted = ((load_frozen_command(unit.local.cwd, item.scope_name, name) or {}).get("payload") or {}).get("inputDigest")
+    return view.tree is None or bool(view.tree_error) or gitfacts.input_digest(view.tree) != wanted
