@@ -7,6 +7,8 @@ DECISIONS, ROWS, CHARACTERS = 10, 12, 8000
 NOTICE_CHARACTERS = 1500
 # Room for the headings, the idle count and the two omitted counts.
 RESERVE = 200
+# A hard line break. Without it, Markdown joins the lines of an entry.
+BREAK = "  \n  "
 
 _PUNCTUATION = re.compile(r"([\\`*_\[\]<>&#|~!$])")
 _LIST_START = re.compile(r"^([-+=]|[0-9]{1,9}(?=[.)]))")
@@ -26,8 +28,8 @@ def _open(link):
 
 
 def _decision(item):
-    return (f"- **{line(item['repo'])} · {line(item['title'])}** · {item['waitedText']}\n"
-            f"  {line(item['question'])}\n  {line(item['recommendation'])}\n  {_open(item['link'])}")
+    return BREAK.join([f"- **{line(item['repo'])} · {line(item['title'])}** · {item['waitedText']}",
+                       line(item["question"]), line(item["recommendation"]), _open(item["link"])])
 
 
 def _row(item):
@@ -39,7 +41,7 @@ def _row(item):
         parts.append(line(item["statusText"]))
     if item["track"]:
         parts.append(f"第 {item['track']}/3 阶段")
-    return " · ".join(parts) + f"\n  {_open(item['link'])}"
+    return " · ".join(parts) + BREAK + _open(item["link"])
 
 
 def _whole_entries(entries, limit, room):

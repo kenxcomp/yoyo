@@ -26,6 +26,6 @@ Set `HUB=<real directory of this SKILL.md, symlinks resolved>/../../scripts/t3-c
 5. **Open the panel**, except when the user only wants the text or reads on a phone. Run `python3 -B "$HUB" open --t3-preview --input FILE` and pass its JSON unchanged to `preview_open`. The JSON holds an access token, so do not print or store it. If the preview fails, pipe the same JSON to `python3 -B "$HUB" open-external`. Do not run `open` a second time.
 6. **Delete the file.**
 
-Tell the user when it matters: groups on linked machines are not included. A question that appears after the launch is listed without a Chinese explanation until the skill runs again.
+Tell the user when it matters: groups on linked machines are not included. T3's Browser may ignore `打开 Coordinator` in the panel, so the links in the digest, or `复制链接` in the panel, are the reliable way to a thread. A question that appears after the launch is listed without a Chinese explanation until the skill runs again.
 
 Input shape, rules, limits and link behavior: [coordinator-hub.md](../../references/coordinator-hub.md).

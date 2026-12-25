@@ -998,6 +998,8 @@ class DigestTest(ViewTest):
         self.assertIn("另有 3 项待答复未列出", text)
         self.assertIn("另有 3 个协调器未列出", text)
         self.assertIn("1 个空闲协调器", text)
+        # Markdown joins lines without a hard break: three in each question, one in each row.
+        self.assertEqual(text.count("  \n  "), 10 * 3 + 12)
         long = [self.group(self.task("长" * 900, open=True), gid=f"g-{number}") for number in range(12)]
         text = markdown.render(self.build(*long))
         self.assertLessEqual(len(text), markdown.CHARACTERS)

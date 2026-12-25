@@ -38,7 +38,14 @@ Every recorded question of an active group, unless the records prove that it end
 ## Limits
 
 - A scan reads at most six repositories at a time. Each has 8 seconds, and the whole scan has 12 seconds. A repository that is too slow gives a notice, and the others are shown.
+- Measured with temporary repositories of three questions each, slowest of three runs: 12 repositories in 0.55 s, 30 in 0.88 s and 61 in 1.61 s. None was partial.
 - The digest shows 10 questions and 12 Coordinators in at most 8000 characters and says how many it left out.
 - Groups on linked machines are not included.
 - The panel listens on `127.0.0.1` only, needs the token of its launch link and closes after 30 idle minutes.
 - Titles with local paths, links or credentials are shortened. A secret that looks like ordinary words cannot be recognized.
+
+## Opening a Coordinator
+
+- The links of the digest are native T3 thread links. Follow them in the chat.
+- In T3's built-in Browser, a click on `打开 Coordinator` did not open the thread. The Browser aborted the request to the `t3-thread://` address (`net::ERR_ABORTED`), and the panel stayed as it was. Checked with a real click on 2026-12-25 in a background tab of T3 Code (Beta).
+- `复制链接` worked in the same tab. If the clipboard is not available, the panel shows the link as text.
