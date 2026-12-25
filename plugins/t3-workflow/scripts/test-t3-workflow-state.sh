@@ -479,8 +479,9 @@ OTHER_REPO="$TMP/other-wf-repo"
 mkdir -p "$OTHER_REPO" && (cd "$OTHER_REPO" && git init -q -b main .)
 bash "$WF_INSTALL" --project "$OTHER_REPO" >/dev/null
 expect "t3-workflow install-skills into separate repo" "0" "$?"
+expected_skills=$(find "$HERE/../skills" -mindepth 2 -maxdepth 2 -name SKILL.md | wc -l | tr -d ' ')
 out_chk=$(bash "$WF_INSTALL" --project "$OTHER_REPO" --check)
-expect "t3-workflow install-skills --check passes (9 skills)" "0:9" "$?:$(printf '%s\n' "$out_chk" | grep -c '^OK ')"
+expect "t3-workflow install-skills --check passes ($expected_skills skills)" "0:$expected_skills" "$?:$(printf '%s\n' "$out_chk" | grep -c '^OK ')"
 bash "$WF_INSTALL" --project "$OTHER_REPO" --uninstall >/dev/null
 expect "t3-workflow install-skills --uninstall clean" "0" "$?"
 
