@@ -96,3 +96,15 @@ test('the page has every element the script uses, and names its regions', () => 
   // An anchor link would replace the token in the URL fragment.
   assert.doesNotMatch(html + script, /href="#|\sstyle=|\son\w+="/);
 });
+
+test('category confirm control lives in the bottom-right card footer, not the top header', () => {
+  const script = read('app.js');
+  const css = read('audit.css');
+  const cardFn = script.match(/function categoryCard[\s\S]*?\n\}/)?.[0] || '';
+  assert.ok(cardFn.includes("class: 'category-foot'"));
+  assert.ok(cardFn.includes("class: 'category-confirm'"));
+  assert.ok(cardFn.indexOf('row.decisions.map') < cardFn.indexOf("class: 'category-foot'"));
+  assert.ok(cardFn.indexOf('ruleArea(row)') < cardFn.indexOf("class: 'category-confirm'"));
+  assert.match(css, /\.category-foot\s*\{[^}]*align-items:\s*flex-end;[^}]*justify-content:\s*space-between;/);
+  assert.match(css, /\.category-confirm\s*\{[^}]*margin-left:\s*auto;/);
+});

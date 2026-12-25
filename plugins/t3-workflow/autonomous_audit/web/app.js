@@ -258,16 +258,19 @@ function moveButton(row, {scope, target}, prefix) {
 
 function categoryCard(row, index) {
   const title = `category-${index}`;
+  const confirm = row.confirmed ? badge('✓ 已确认', 'ok')
+    : button(`confirm:${row.category}`, '确认已阅', () => act(confirmBody(row), `已确认“${row.label}”。`),
+      {class: 'primary', 'aria-label': `确认已阅：${row.label}`});
   return el('section', {class: 'card', 'aria-labelledby': title},
     el('div', {class: 'category-head'},
       el('div', {class: 'card-head'},
         el('h2', {id: title, tabindex: '-1', 'data-key': `title:${row.category}`, class: 'text'}, row.label),
         el('span', {class: 'hint'}, `${row.decisions.length} 项决策`,
-          row.label === row.category ? '' : ` · ${row.category}`)),
-      row.confirmed ? badge('✓ 已确认', 'ok')
-        : button(`confirm:${row.category}`, '确认已阅', () => act(confirmBody(row), `已确认“${row.label}”。`),
-          {class: 'primary', 'aria-label': `确认已阅：${row.label}`})),
-    row.decisions.map(decision => decisionCard(row, decision)), ruleArea(row));
+          row.label === row.category ? '' : ` · ${row.category}`))),
+    row.decisions.map(decision => decisionCard(row, decision)),
+    el('div', {class: 'category-foot'},
+      ruleArea(row),
+      el('div', {class: 'category-confirm'}, confirm)));
 }
 
 function pendingCard(item) {
