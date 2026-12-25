@@ -1,0 +1,287 @@
+# Coordinator retirement
+
+`scripts/t3-coordinator-cleanup.py` checks one Coordinator and everything it owns, and then returns one action at a time.
+It never calls T3, Git write commands or workflow commands itself. The only file it writes is its private ledger. The
+skill `$t3-coordinator-cleanup` runs the returned actions.
+
+Run every command inside the Coordinator's repository. Each command prints one JSON object on one line and exits 0, also
+for evidence problems. Wrong usage exits 2 with a message on stderr. No output holds a message body, a bind header or a
+token.
+
+## 1. Commands
+
+| Command | Effect |
+| --- | --- |
+| `scope --thread T` | Owned set or refusal, a new collection and the exact evidence requests |
+| `collect --thread T --dir D` | Fills the evidence directory D from local reads and saved host results |
+| `preflight --thread T --evidence D [--accept CODE:SUBJECT]...` | Blockers, Dry-Run, digest and confirmation code |
+| `confirm --thread T --plan DIGEST --evidence D [--accept CODE:SUBJECT]...` | Rebuilds the plan, checks the user's reply and stores the confirmation |
+| `next --thread T --evidence D [--result ok\|refused]` | Verifies the outstanding step, then returns one action, `wait`, `halt` or `done` |
+| `status --thread T` | Stored phase, without evidence |
+| `check-inputs --expect DIGEST` | Run by a Worker in its own worktree before it deletes anything |
+
+### `scope`
+
+```json
+{"status": "ok", "threadId": "…", "reasons": [],
+ "collection": {"version": 1, "id": "<32 hex>", "startedAt": "<UTC, ISO 8601 with milliseconds and Z>", "threadId": "…"},
+ "owned": {"groups": [{"groupId": "…", "status": "active"}],
+           "workers": [{"threadId": "…", "environmentId": "local", "tasks": ["<groupId>/<taskId>"], "worktree": "…"}],
+           "dispatchers": [{"threadId": "…", "groupId": "…", "active": true}]},
+ "unproven": [{"threadId": "…", "record": "<groupId>", "reason": "unproven_carried_over"}],
+ "requests": []}
+```
+
+- `status` is `ok`, `blocked` (the role is known but a record is damaged, contradictory or shared) or `refused`.
+- `refused` returns an empty `owned`, `unproven` and `requests`, and a null `collection`. Reasons are `not_a_repository`,
+  `unknown_thread`, `not_a_coordinator` (only a former lead, Dispatcher, Worker or orphan), `role_conflict` and
+  `role_unreadable`.
+- A version 1 task has no group. Its item name is `v1/<taskId>`.
+
+### `preflight`
+
+```json
+{"verdict": "clean", "reasons": [], "digest": "<64 hex>", "code": "retire-<first 10 hex of the digest>",
+ "blockers": [], "accepted": [],
+ "dryRun": {"threads": [], "actions": [], "stays": [], "notChecked": ["other_repositories"]}}
+```
+
+- `verdict` is `clean`, `blocked` or `refused`. `digest` and `code` are null unless it is `clean`.
+- A blocker has `code`, `subject`, `record`, `evidence`, `explanation`, `nextSteps` (a list that is never empty) and
+  `decisions` (the allowed decisions, empty for fix-only). `accepted` holds the accepted blockers in the same form with
+  the additional field `decision`.
+- `dryRun.threads[]` has `threadId`, `environmentId`, `role` (`coordinator`, `dispatcher`, `retired_dispatcher`,
+  `worker`), `link`, `branch`, `prUrl`, `worktree`, `status`, `mergeProof`, `lane` and `notes` (a list of codes). `lane`
+  is `grouped`, `direct`, `archive-only`, `none` or, for an accepted `retain`, `retained`. `mergeProof` is `ancestor`,
+  `merged_pr`, `exact_content` or null. Notes include `already-archived`, `already-reclaimed`, `cleanup-not-proven`,
+  `no_workflow_state` and `simulator_not_checked`.
+- `dryRun.actions[]` is the exact order: `{"phase": "A", "step": "…", "subject": "…"}`. Steps are listed in section 5.
+- `dryRun.stays[]` has `kind` (`worktree`, `branch`, `checkout`, `worker`, `child_worktree`, `ignored_files`, `resource`,
+  `unproven_thread`, `item`), `subject` and `reason`.
+
+### `confirm`
+
+`{"confirmed": true, "reasons": [], "confirmationId": "…", "digest": "…"}`. Reasons are `plan_changed`, `not_clean`,
+`confirmation_missing`, `confirmation_not_human`, `confirmation_queued`, `run_outstanding`, `ledger_damaged` and the
+evidence codes of section 3. Without a confirmation, `confirmationId` is null and no ledger is written.
+
+### `next`
+
+```json
+{"state": "action", "phase": "A", "reason": null, "final": false, "subject": "…", "message": "…",
+ "changes": [], "action": {}, "summary": null}
+```
+
+- `state` is `action`, `wait`, `halt` or `done`. `action` is null unless `state` is `action`.
+- `final: true` means that this confirmation is over. A new preflight and confirmation are needed.
+- `changes` names what voided the confirmation, as `{"subject": "…", "field": "…"}`.
+- `summary` holds the facts of the final summary for the step `deliver-summary`.
+
+A host action is `{"id": "…", "step": "…", "kind": "host", "tool": "…", "args": {}}`. A command action is
+`{"id": "…", "step": "…", "kind": "command", "argv": [], "files": {}}`. Write each entry of `files` as JSON to a private
+temporary file and replace the argument `{NAME}` with its path. `argv` holds absolute script paths and runs in the root of
+the Coordinator's repository. A message action is
+`{"id": "…", "step": "deliver-summary", "kind": "message", "mustInclude": [], "code": "continue-<10 hex>"}`.
+
+Execute the action once, unchanged. Then call `scope` and `collect` again, and `next` with `--result ok` or
+`--result refused`. A command counts as refused when it exits with an error. Omit `--result` if no answer was seen, and for
+a message action, which has no answer.
+
+### `status`
+
+`{"state": "none", "phase": null, "confirmationId": null, "outstanding": null, "halt": null}`. `state` is `none`,
+`active`, `halted`, `completed` or `damaged`. `outstanding` is `{"step", "subject", "issuedRunId"}`.
+
+### `check-inputs`
+
+`{"unchanged": true, "digest": "…", "reason": null}`. `reason` is `inputs_changed` or `inputs_unreadable`.
+
+## 2. Evidence directory
+
+```text
+D/collection.json        the `collection` object of `scope`
+D/<requestId>.json       one evidence file per request
+D/raw/<requestId>.json   optional raw host results for `collect`
+```
+
+An evidence file:
+
+```json
+{"version": 1, "collection": "<id>", "request": "<requestId>", "kind": "thread", "environmentId": "local",
+ "subject": "…", "observedAt": "…", "sha256": "<digest of result>", "result": {}}
+```
+
+`sha256` is `communication.contracts.digest(result)`. A request in `scope` has `id`, `kind`, `environmentId`, `subject`,
+`tool`, `args`, `argv` (the equivalent local command or null) and `for` (the commands that need it).
+
+| Kind | Subject | Result |
+| --- | --- | --- |
+| `identity` | T | One `t3_thread_list` page. Only `currentThreadId` is used |
+| `thread` | thread ID | `t3_thread_read` or `t3 thread show --json`. Only `thread` is used |
+| `listing` | project ID, or `*` for all projects | The array of `t3 thread list --json`, one `t3_thread_list` page or an array of all pages, subagents included |
+| `schedules` | T | `{"tasks": []}` of `list_scheduled_tasks` |
+| `pr` | PR URL | One PR object |
+| `pr_search` | `<branch>...<base>` | Array of PR objects with exactly this head branch and base, any state |
+| `messages` | thread ID | Array of `t3_thread_read` pages of the view `messages`, newest page first |
+
+A PR object is accepted in the `gh` form (`url`, `state`, `baseRefName`, `headRefName`, `headRefOid`) and in the
+`pull_request_read` form (`url`, `state`, `baseBranch`, `headBranch`, `headSha`, `repository`). States are compared without
+case. The PR must belong to the repository of the `origin` remote.
+
+**Collect.** `collect` creates `collection.json` when it is absent or older than the limit, runs the allowlisted local
+reads (`t3 thread show`, `t3 thread list`, `gh pr view`, `gh pr list`) and wraps every file in `D/raw`, whose modification
+time counts as the observation time. It prints
+`{"collection": {}, "written": ["<requestId>"], "missing": [<request>]}`. Save the missing results in `D/raw` and run it
+again.
+
+**Message pages.** The first page has `hasMore: false`. Each following page was read with `beforePosition` equal to the
+`earlierPosition` of the page before it. The read is complete when the last page has no `earlierPosition`, or when it
+reaches a run before the needed window. An item with `textTruncated: true` is complete only outside the window. The window
+is:
+
+- for `confirm`: from the message with the code onward. If no message has the code, the active run;
+- for a direct Worker cleanup: every run after the Worker's stored run;
+- for the summary: every run from the one that issued it.
+
+## 3. Freshness
+
+Evidence is usable for 15 minutes after `startedAt`. `observedAt` must not be before `startedAt`, nor more than 60 seconds
+in the future. Every `next` needs a collection that was not used by an earlier `next`, and that started after the
+outstanding step was issued.
+
+`evidence_missing`: no file, an incomplete listing or message read, or a required field is absent. `evidence_stale`: too
+old, observed before the collection, or a used collection. `evidence_invalid`: malformed, future-dated, wrong subject,
+collection or hash, or two contradictory facts for one subject. In `next` these are a `halt` with `final: false`, and the
+stored run is unchanged. The subject of such a blocker is the request ID.
+
+## 4. Blockers
+
+Subjects are thread IDs, `<environmentId>/<threadId>` for a remote thread, `<groupId>/<itemId>` or `v1/<taskId>` for a
+record item, a session ID, a schedule ID, a request ID or a record file name.
+
+| Decision | Codes |
+| --- | --- |
+| none (fix) | `identity_mismatch`, `records_unreadable`, `record_contradiction`, `shared_thread`, `orphan_record`, `worktree_foreign`, `thread_busy`, `coordinator_busy`, `dispatcher_unavailable`, `launch_unbound` (active group), `receipt_unconsumed` (active group), `refresh_pending`, `group_drift`, `session_unreadable`, `schedule_unknown`, `evidence_missing`, `evidence_stale`, `evidence_invalid`, `acceptance_invalid` |
+| `retain` | `worktree_dirty`, `worktree_missing`, `child_mismatch`, `child_dirty`, `merge_unproven`, `commits_after_merge`, `target_unproven`, `pr_open`, `pr_closed_unmerged`, `stage_unfinished`, `state_missing`, `remote_cleanup_required`, `mixed_cleanup_lanes`, `worker_reached`, `lost_message`, `archived_with_newer_run`, `archived_with_leftovers`, `archived_cleanup_unknown` |
+| `abandon-at-close` | `open_command`, `open_task`, `open_decision` (active group) |
+| `acknowledge` | `closed_group_item`, `receipt_unconsumed` (closed group), `launch_unbound` (closed group or version 1), `coordinator_checkout_dirty`, `coordinator_commits_unpushed` |
+| `include` | `session_enabled` |
+
+- An acceptance is `CODE:SUBJECT` exactly as the blocker shows it. One that matches no current blocker, or a blocker without
+  a decision, gives `acceptance_invalid` with that text as subject.
+- `retain` is one decision about a Worker: every `retain` code of a subject must be accepted. It is refused for a busy
+  Worker, because `thread_busy` stays a blocker.
+- `open_command` has no decision while grouped cleanup remains in its group.
+- An abandoned open task with a bound Worker, and an open item that reaches a planned Worker, need that Worker retained.
+  Without it, `worker_reached` stays a blocker for the Worker.
+- `open_task` covers an open task and any unfinished work beside a closed status.
+- `session_enabled` has the session ID as subject and covers its bound schedule. A schedule that is bound to the
+  Coordinator and to no owned session is `schedule_unknown`.
+- `coordinator_checkout_dirty` and `coordinator_commits_unpushed` have the Coordinator's thread ID as subject.
+
+## 5. Steps
+
+| Phase | Step | Action |
+| --- | --- | --- |
+| A | `settle-task` | `t3-flow.py group submit --file {command} --payload {payload} --lead T --deliver` |
+| A | `send-cleanup` | `t3_thread_send` to a Worker of the direct lane |
+| A | `settle-worker`, `ungroup-worker`, `archive-worker`, `unarchive-worker` | Host call for the Worker |
+| B | `delete-schedule` | `delete_scheduled_task` |
+| B | `disable-session` | `t3-autonomous-state.sh disable` |
+| B | `close-group` | `t3-flow.py group close --expect-record DIGEST` |
+| C | `archive-dispatcher`, `unarchive-dispatcher` | Host call for the Dispatcher |
+| D | `deliver-summary` | Message in the final reply |
+| D | `unpin-self`, `archive-self` | Host call without `threadId` |
+
+Action subjects are the thread ID (Worker, Dispatcher, Coordinator), `<groupId>/<taskId>` for `settle-task`, the schedule
+ID, the session ID or the group ID.
+
+**Order.** Phase A handles one Worker after the other, sorted by thread ID, and the tasks of a Worker sorted by group and
+task ID. Per Worker: `settle-task` per uncleaned task, or `send-cleanup` and then `settle-worker` per task of the direct
+lane; `ungroup-worker` only from a sidebar group other than the Background group; then `archive-worker`. An already cleaned
+Worker gets `settle-worker` only when it is not settled. Phase B has every `delete-schedule`, then every `disable-session`,
+then `close-group` per active group, each sorted by subject. Phase C is sorted by thread ID. Phase D is `deliver-summary`,
+`unpin-self` only for a pinned thread, `archive-self`. `unarchive-worker` and `unarchive-dispatcher` are never planned, so
+the Dry-Run does not list them. An archived or retained thread and a closed group get no step.
+
+**Allowed changes.** Besides the results of the steps, the acknowledged terminal milestone of a `settle-task` command and
+the run that it starts in the Coordinator are expected. While that milestone or the command's wake is not acknowledged,
+or the Dispatcher runs, the answer is `wait` with `dispatcher_working`.
+
+**Race during an archive.** If a message arrived between the read and the call, the next answer is `unarchive-worker` or
+`unarchive-dispatcher`, and after it `halt` with `new_run`. A message that an earlier archive cancelled gives
+`lost_message`.
+
+**End.** After `archive-self` the ledger is complete as soon as evidence shows the archived thread: `done`. If the thread is
+still active in a later run, the checks of phase D run again. A message of the user after the `continue` code, other than
+that code, gives `summary_unconfirmed`.
+
+**`settle-task`.** The command is `task.settle` with `authSource: "user-confirmed"`,
+`evidenceRef: "coordinator-cleanup:<confirmationId>"`, the task and the bound Worker. The payload is
+`{"worktreePath": "…", "archiveBy": "lead", "inputDigest": "<64 hex>"}`. `commandId` is derived from the confirmation, the
+group and the task. If the command output has `delivery.fallback`, forward each `hostCall` and run its `ackCommand`.
+
+**`send-cleanup`.** `args` has `threadId`, `mode: "queue"`, a stored `clientRequestId` and `message`:
+
+```text
+/t3-task-cleanup
+[t3-coordinator-cleanup:<plan12>:<subject12>]
+Task: <taskId>
+Worktree: <path>
+Expected HEAD: <sha>
+Input digest: <64 hex>
+```
+
+followed by the receipt instructions. The Worker ends that run with one JSON object, alone or in one fenced `json` block:
+
+```json
+{"marker": "[t3-coordinator-cleanup:<plan12>:<subject12>]", "worktreePath": "…", "headSha": "…",
+ "inputsUnchanged": true, "gitStatusClean": true, "removedWorktrees": [], "deletedBranches": [], "retained": [],
+ "diskFreeSummary": "…", "summary": "…"}
+```
+
+All fields are required and no other field is allowed.
+
+**`wait` reasons.** `cleanup_running`, `dispatcher_working`, `issuing_run_active`, `refresh_pending` and
+`summary_reply`.
+
+**`halt` reasons.** Evidence codes; `no_confirmation`, `ledger_damaged`; and with `final: true`: `confirmation_void`,
+`action_refused`, `cleanup_failed`, `cleanup_receipt_missing`, `cleanup_ambiguous`, `inputs_changed`, `result_unknown`,
+`archive_unproven`, `new_run`, `lost_message`, `schedule_not_deleted`, `session_not_disabled`, `late_receipt` and
+`slot_reused`. `summary_unconfirmed` is not final: the next call returns the summary again.
+
+`next` never returns an action while the issuing run of an unanswered step is active, except in the run that issued it,
+where an unchanged target gives `action_refused`.
+
+## 6. Proof that a human wrote a message
+
+Checked against T3 Code 0.1.17. A message counts as written by a human only when every line holds:
+
+1. `type` is `user_message`, `visibility` is `local` and `sourceThreadId` is this thread.
+2. `createdBy` is `user` and `creationSource` is `web` or `mobile`. Agents, the CLI, automations and providers get other
+   values.
+3. `senderThreadId` is absent and `messageId` does not start with `scheduled-task-message:`. A scheduled prompt keeps the
+   origin of whoever created the schedule, while an agent may have edited its text.
+4. `updatedAt` equals the `requestedAt` of its run in `recentRuns`. T3 sets both from one clock value when a message starts
+   its run at once. A queued message gets a later `updatedAt` when its run starts or when it is edited, and an agent can
+   edit a queued message without changing its origin.
+
+The whole message, without surrounding white space and backticks, must be the code. Otherwise a reply that quotes or
+rejects the code could count as consent. The codes are `confirmation_missing` (no message is the code),
+`confirmation_not_human` (rule 1 to 3) and `confirmation_queued` (rule 4: ask the user to send it again while this thread is
+idle). An answer to an interactive question does not count.
+
+A process under the same OS account can forge local files. That is the documented trust boundary.
+
+## 7. Shared interfaces
+
+- `communication/drift.py`: `compute_group_drift(repo, group, *, kenotex_ctx=None, skip_worktree=frozenset())` and
+  `compute_task_drift(..., skip_worktree=frozenset())`. The set holds task IDs of this group whose worktree must not be
+  read.
+- `sidebar/records.py`: `open_work(repository, group, *, skip_worktree=frozenset())`.
+- `communication/groups.py`: `record_digest(repo, group)` and `close_group(..., expect_record=None)`. A difference raises
+  before any write, and the CLI exits with an error that contains `record changed`.
+- `sidebar/archive.py`: `state_failures(thread, key, run_id, worktree)` is the check without task records.
+- `sidebar/layout.py`: `organize_self(action)`.
+- `scripts/t3-sidebar.py archive-worker`: reason `archive_deferred` while the task has an open `task.settle` whose frozen
+  payload has `archiveBy: "lead"`.

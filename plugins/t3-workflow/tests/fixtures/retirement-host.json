@@ -1,0 +1,38 @@
+{
+  "comment": "Field shapes observed on T3 Code 0.1.17. IDs, titles and paths are samples.",
+  "facts": [
+    "A message that starts its run at once has updatedAt equal to requestedAt of that run. A queued message has a later updatedAt.",
+    "createdBy is user for the CLI and for schedules too. creationSource is web or mobile only for a person in the app.",
+    "A scheduled prompt keeps the origin of the schedule's creator. Its messageId starts with scheduled-task-message:.",
+    "A queued message can be edited by an agent. Its origin stays and its updatedAt changes.",
+    "The newest page has hasMore false. earlierPosition is null when nothing precedes the page.",
+    "Settle clears the pin. t3_thread_organize without threadId acts on the calling thread."
+  ],
+  "userMessage": {
+    "position": 1, "visibility": "local", "sourceThreadId": "thread-lead", "itemId": "turn-item:sample",
+    "runId": "run:thread:thread-lead:ordinal:1", "messageId": "message:sample", "createdBy": "user",
+    "creationSource": "web", "type": "user_message", "status": "completed", "title": null, "text": "Sample",
+    "textTruncated": false, "updatedAt": "2026-01-01T00:00:00.000Z"
+  },
+  "run": {
+    "runId": "run:thread:thread-lead:ordinal:1", "ordinal": 1, "status": "completed",
+    "providerInstanceId": "sample", "model": "sample", "executedModel": "sample",
+    "requestedAt": "2026-01-01T00:00:00.000Z", "startedAt": "2026-01-01T00:00:00.010Z",
+    "completedAt": "2026-01-01T00:01:00.000Z"
+  },
+  "schedule": {
+    "scheduledTaskId": "schedule-1", "title": "Sample patrol", "prompt": "Sample", "enabled": true,
+    "projectId": "project-1", "boundThreadId": "thread-lead", "freshSession": false, "sendMode": "queue",
+    "schedule": {"type": "interval", "intervalMs": 3600000}, "nextRunAt": "2026-01-01T01:00:00.000Z",
+    "lastRunStatus": null
+  },
+  "ghPr": {
+    "url": "https://github.com/sample/repo/pull/1", "state": "MERGED", "baseRefName": "main",
+    "headRefName": "feat/sample", "headRefOid": "0000000000000000000000000000000000000000"
+  },
+  "mcpPr": {
+    "host": "github.com", "repository": "sample/repo", "number": 1,
+    "url": "https://github.com/sample/repo/pull/1", "state": "merged", "isDraft": false,
+    "headBranch": "feat/sample", "baseBranch": "main", "headSha": "0000000000000000000000000000000000000000"
+  }
+}
