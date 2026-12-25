@@ -11,7 +11,10 @@ _LOCAL = re.compile(
     rf"(?P<route>/api(?:/[A-Za-z0-9_\-:{{}}]+)+/?(?=[\s{_HAN}\u3000-\u303f\uff00-\uffef]|$))"
     r"|(?P<path>\.\.?/|~/|\\\\|[A-Za-z]:[\\/]|\.[A-Za-z0-9_\-][A-Za-z0-9._\-]*/"
     # Directly after a Chinese character, a list such as 登录/注册/找回密码 has the same form.
-    rf"|(?:(?<![{_HAN}])/[^/\s]+/|/[A-Za-z0-9._][^/\s]*/)))")
+    rf"|(?:(?<![{_HAN}])/[^/\s]+/|/[A-Za-z0-9._][^/\s]*/)"
+    # The first folder can hold spaces. A command before a branch name, such as /t3-hub and feat/x, has the same
+    # form, so this needs a file extension or another folder behind it.
+    rf"|(?<![{_HAN}])/[^/\s]+(?: +[^/\s]+)+/(?=[^/]*(?:/|\.[A-Za-z]))))")
 _KNOWN_SECRET = re.compile(
     r"(?<![A-Za-z0-9])(?:gh[pousr]_|github_pat_|glpat-|sk-|xox[abeoprs]-|npm_|AKIA|ASIA|AIza)[A-Za-z0-9_\-]+")
 _NAMED_SECRET = re.compile(r"((?:token|key|secret|password)[\"']?\s*[=:]\s*)\S+", re.IGNORECASE)

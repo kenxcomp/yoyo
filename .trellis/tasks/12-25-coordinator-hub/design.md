@@ -312,7 +312,8 @@ Four facts that drift does not report are also problems:
 
 ### Links
 
-- **Coordinator.** One function in `view.py` parses `leadLink`, and the panel and the digest receive only its result. The value must be one complete Markdown link whose target is exactly `t3-thread://v2/<environment>/<thread>`. Both segments are non-empty and percent-encoded in the canonical form: decoding and encoding again gives the same text. No query, fragment, further slash, dot segment, control character or bracket is accepted. The Hub writes the re-encoded target, never the raw text.
+- **Coordinator.** One function in `view.py` parses `leadLink`, and the panel and the digest receive only its result. The value must be one complete Markdown link whose target is exactly `t3-thread://v2/<environment>/<thread>`. Both segments are non-empty and percent-encoded in the canonical form: decoding and encoding again gives the same text. No query, fragment, further slash, dot segment, control character or bracket is accepted. The Hub writes the validated target.
+  - *Correction from the Stage 3 review:* T3 does not encode the thread ID. A launched thread has the link `t3-thread://v2/<environment>/mcp:launch:…`, and an ID that holds an escape such as `%3A` is written as it is. A colon may therefore stay unescaped, and the thread segment may also equal `leadThreadId` as written. Everything else above still applies.
   - The decoded thread must equal `leadThreadId`. A link left by a takeover therefore becomes no usable link.
   - If the group's `environment` is an environment ID, the decoded environment must equal it. Most records hold only `local` or nothing there, and `t3_project_list` gives no environment ID. The thread check then decides alone. This is sufficient, because `bootstrap` writes the thread and its link in one step.
 - **Pull request.** It must be exactly `https://github.com/<owner>/<repo>/pull/<number>`, without user information, port, query or fragment. Anything else is plain text.
@@ -388,7 +389,7 @@ Keep arrow-key tabs, `aria-expanded`, the live region and labels on icon buttons
   2. a local path. Replace everything from its start to the end of the text with `（路径）`, because a path can hold spaces and Chinese characters. It starts with one of these, and the character before it is not an ASCII letter, ASCII digit, `.`, `_`, `-` or `/`:
      - `./`, `../`, `~/`, two backslashes, or a drive letter with a colon and a slash or backslash
      - `.`, an ASCII name and `/`, such as `.trellis/`
-     - `/`, a name and a second `/`. The name can use any script. Directly after a Chinese character it must start with an ASCII letter, digit, `.` or `_`, because `登录/注册/找回密码` has the same form. Only a route stays: `/api/` with segments of ASCII letters, digits, `_`, `-`, `:` and braces up to a space, a Chinese character or the end
+     - `/`, a name and a second `/`. The name can use any script. Directly after a Chinese character it must start with an ASCII letter, digit, `.` or `_`, because `登录/注册/找回密码` has the same form. The first name can hold spaces if a file extension or another folder follows, because `/t3-hub and feat/x` has the same form. Only a route stays: `/api/` with segments of ASCII letters, digits, `_`, `-`, `:` and braces up to a space, a Chinese character or the end
   3. a credential. Replace it with `（已隐藏）`. It is a known prefix such as `ghp_`, `github_pat_`, `sk-`, `xoxb-` or `AKIA`, a value after `token`, `key`, `secret` or `password` with `=` or `:`, or a run of 24 or more ASCII letters, digits, `_`, `-`, `+` and `=` in which one part without `-` or `_` has at least 16 characters with both letters and digits
 - These examples define the behavior, and one table test runs them:
 

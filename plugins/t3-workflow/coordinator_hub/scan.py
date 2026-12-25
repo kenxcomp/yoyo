@@ -50,7 +50,7 @@ def assemble(name, lines):
     first = lines[0] if lines else {}
     result = {"name": first.get("name") or name, "key": first.get("key") or "", "coverage": "failed",
               "unknown": False, "groups": []}
-    if first.get("state") == "none":
+    if first.get("state") == "none" or any(line["type"] == "none" for line in lines):
         return {**result, "coverage": "none"}
     groups = {line["groupId"]: line for line in lines if line["type"] == "group"}
     for line in lines:
@@ -196,6 +196,8 @@ class Scanner:
                         running[index] = child
                         selector.register(child.process.stdin, selectors.EVENT_WRITE, index)
                         selector.register(child.process.stdout, selectors.EVENT_READ, index)
+                    if not running:
+                        break  # close() refused the next child, so there is nothing to wait for.
                     limit = min([end, *(child.deadline for child in running.values())])
                     for ready, _events in selector.select(max(0, limit - time.monotonic())):
                         index = ready.data

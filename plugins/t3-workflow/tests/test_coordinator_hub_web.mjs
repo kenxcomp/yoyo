@@ -134,7 +134,11 @@ test('unsafe links are refused', () => {
 });
 
 test('canonical Coordinator and GitHub PR links are kept', () => {
-  assert.equal(safeLink(link), link);
+  // T3 writes the ID of a launched thread into the link as it is.
+  for (const value of [link, 't3-thread://v2/sample/mcp:launch:lead', 't3-thread://v2/sample/mcp%3Alaunch%3Alead',
+    't3-thread://v2/sample/thread:delegated:command%3Amcp%253Ahub']) {
+    assert.equal(safeLink(value), value);
+  }
   assert.equal(safeLink(pr), pr);
 });
 
@@ -215,6 +219,7 @@ test('loading, first failure, and partial empty state use distinct surfaces', as
   assert.match(nodes.emptyState.textContent + nodes.emptyTitle.textContent + nodes.emptyDesc.textContent,
     /暂时没有找到待答复的问题，部分项目未能读取。/);
   assert.equal(nodes.partialNotice.hidden, false);
+  assert.equal(nodes.activeCoordList.textContent, '暂时无法确认整体进度，部分项目未能读取。');
 });
 
 test('refresh coalesces requests and preserves lens, expansion and focus', async () => {

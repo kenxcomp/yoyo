@@ -226,7 +226,9 @@ class LiveGateTest(HubFixture):
         self.assertEqual(self.row()["state"], "running")
         self.assertEqual(self.row(later=QUARTER + MARGIN)["problems"], [SLOW])
         with self.edit_group(gid) as data:
-            data["commands"]["confirm"]["status"] = "held"
+            # Recorded times have whole seconds. Without this, the order of settlement and answer depends on the clock.
+            settled = data["tasks"][TASK]["cleanupIntent"]["settledAt"]
+            data["commands"]["confirm"].update(status="held", createdAt=settled)
         self.assertEqual((self.questions(), self.row()["problems"]), (1, [HELD]))
         with self.edit_flow(gid) as record:
             record["rejectedReceipts"] = [{"receiptId": "receipt-1"}]
@@ -290,6 +292,7 @@ class ScreeningTest(unittest.TestCase):
         "读取.trellis/tasks/sample/prd.md": "读取（路径）",
         "/api/src/main.py": "（路径）",
         "/Users/sample/My Files/说明 文档.md 之后": "（路径）",
+        "Open /My Projects/setup.md": "Open （路径）", "/My Projects/shop/notes": "（路径）",
         "see ./notes/a.md": "see （路径）", "see ../a": "see （路径）", "~/a": "（路径）",
         "open C:\\Temp\\a": "open （路径）", "open \\\\host\\a": "open （路径）",
         "See https://example.com/a now": "See （链接） now",
@@ -301,7 +304,8 @@ class ScreeningTest(unittest.TestCase):
     KEPT = ("登录/注册/找回密码", "支持 登录/注册", "feat/coordinator-hub", "release/1.2", "/t3-coordinator-hub",
             "/api/state", "/api/v1/users/{id}", "调用/api/state 接口", "my-very-long-sample-repository-2026",
             "是否把登录页面的按钮颜色改成蓝色并且在2小时后重新发布一次呢",
-            "src/sample/a.py", "资料/项目/说明")
+            "src/sample/a.py", "资料/项目/说明",
+            "Add /t3-coordinator-hub to release/1.2", "修复 /t3-coordinator-hub 和 feat/hub 的冲突")
 
     def test_example_table(self):
         for text, expected in self.HIDDEN.items():
@@ -491,6 +495,11 @@ class DamagedValueTest(HubFixture):
                 self.check(questions=1)
         store_convergence([], settlement)
         self.check(questions=1)
+        # A convergence closes Worker pauses only, so it cannot end the confirmation of a Dispatcher.
+        store_convergence({**actions, "closeDecisions": [*actions["closeDecisions"],
+                                                         {"decisionId": "gate", "action": "superseded"}]}, None)
+        self.check(questions=1)
+        self.assertEqual(self.hub()["decisions"][0]["original"]["question"], "Apply the result?")
 
     def test_damaged_flow_evidence_gives_no_false_conflict(self):
         first = self.result(self.gid)
@@ -539,6 +548,14 @@ class DamagedValueTest(HubFixture):
                 self.assertNotIn(UNUSED_RESULT, str(found["coordinators"]))
                 self.assertEqual(found["notices"], [PARTIAL])
                 path.write_bytes(original)
+        # A number without a canonical form cannot be hashed. The question and the Coordinator stay.
+        path.write_text(path.read_text().replace("80 GiB free", "x").replace('"x"', "1e999"))
+        self.check(problems=())
+        path.write_bytes(original)
+        with patch.object(repository, "evaluate", side_effect=ValueError):
+            found = self.hub()
+        self.assertEqual((len(found["decisions"]), found["coordinators"][0]["state"], found["notices"]),
+                         (1, "waiting", [PARTIAL]))
         wake = self.group(self.gid)
         expected = transport.canonical_wake_tuple(
             wake, task_id=TASK, receipt_id=path.stem, receipt_data=receipt["receipt"], is_cleanup=True)
@@ -718,6 +735,36 @@ class HealthRuleTest(HubFixture):
             record.update(event="task.completed", receipt=receipt)
         self.assertEqual(self.row(**self.LATER)["state"], "idle")
 
+    def test_a_check_of_an_outdated_publication_is_over(self):
+        gid = self.started()
+        head = self.checkout()
+        with self.edit_flow(gid) as record:
+            flow = dict(record)
+        published = continuation.publish_pr_milestone(
+            self.repo, group_id=gid, group_scope_id=f"group-{gid}", task_id=TASK, request_id="request-1",
+            worker_thread=WORKER, stage=3, head=head, pr_url=URL, branch="feat/task", target_branch="main", record=flow)
+        with self.edit_flow(gid) as record:
+            record["event"] = "task.completed"
+        with self.edit_group(gid) as data:
+            data["tasks"][TASK]["pendingContinuationCheck"] = {
+                "state": "waiting", "receiptId": published["receiptId"], "updatedAt": group_store.now_iso()}
+        self.assertEqual(self.row()["state"], "running")
+        with self.edit(Path(published["path"])) as data:
+            data["head"] = "f" * 40
+        for options in ({}, self.LATER):
+            self.assertEqual((self.row(**options)["state"], self.row(**options)["statusText"]), ("idle", "已交付"))
+
+    def test_the_answer_of_a_closed_decision_is_not_read(self):
+        gid = self.started()
+        self.pause(gid)
+        self.submit(gid, "answer", "task.resolve", decisionId="pause", choice="Red")
+        self.acknowledge(gid)
+        with self.edit_group(gid) as data:
+            data["decisions"]["pause"]["status"] = "resolved"
+            data["commands"]["answer"]["status"] = "completed"
+        next((self.repo / ".git/t3-project-groups-v1/commands").glob("*-answer.json")).unlink()
+        self.assertEqual((self.questions(), self.hub()["notices"]), (0, []))
+
     def test_unused_results(self):
         gid = self.started()
         receipt = self.result(gid)
@@ -864,7 +911,7 @@ class ViewTest(unittest.TestCase):
         return {"groupId": gid, "stream": "", "targetRef": "refs/heads/release/1.2", "leadLink": None,
                 "leadThreadId": "lead", "environment": "local", "updatedAt": self.stamp(5), "dispatcher": "bound",
                 "live": live, "tasks": list(tasks), "decisions": list(decisions),
-                "health": {"live": False, "problems": list(problems), "tasks": []}, **facts}
+                "health": {"live": live, "problems": list(problems), "tasks": []}, **facts}
 
     def decision(self, name="pick", minutes=5, task=None, **facts):
         return {"id": name, "key": digest(name), "createdAt": self.stamp(minutes), "task": task,
@@ -956,7 +1003,10 @@ class ViewTest(unittest.TestCase):
         cases = {
             (f"[Lead]({link})", "local"): link, (f"[Lead [1]]({link})", ""): link, (f"[Lead]({link})", "env-1"): link,
             (f"[Lead]({link})", "env-2"): None, (link, "local"): None, (f"[Lead]({link}) more", "local"): None,
-            ("[Lead](t3-thread://v2/env-1/mcp:launch:abc)", "local"): None,
+            # The form that T3 itself writes for a launched thread.
+            ("[Lead](t3-thread://v2/env-1/mcp:launch:abc)", "local"): "t3-thread://v2/env-1/mcp:launch:abc",
+            ("[Lead](t3-thread://v2/env-1/mcp:launch:abc)", "env-1"): "t3-thread://v2/env-1/mcp:launch:abc",
+            ("[Lead](t3-thread://v2/env-1/mcp:launch:other)", "local"): None,
             ("[Lead](t3-thread://v2/env-1/mcp%3alaunch%3aabc)", "local"): None,
             (f"[Lead]({link}?a=1)", "local"): None, (f"[Lead]({link}/x)", "local"): None,
             (f"[Lead]({link}#x)", "local"): None, ("[Lead](t3-thread://v1/env-1/mcp%3Alaunch%3Aabc)", "local"): None,
@@ -966,6 +1016,9 @@ class ViewTest(unittest.TestCase):
             with self.subTest(value=value, environment=environment):
                 self.assertEqual(view.thread_link(value, "mcp:launch:abc", environment), expected)
         self.assertIsNone(view.thread_link(f"[Lead]({link})", "another", "local"))
+        escaped = "thread:delegated:command%3Amcp%3At3-cr%253Ahub"
+        self.assertEqual(view.thread_link(f"[Lead](t3-thread://v2/env-1/{escaped})", escaped, "env-1"),
+                         "t3-thread://v2/env-1/" + escaped)
         self.assertIsNone(view.thread_link("[Lead](t3-thread://v2/env/..)", "..", "local"))
 
     def test_only_exact_github_addresses_are_links(self):
@@ -1005,9 +1058,18 @@ class DigestTest(ViewTest):
         self.assertLessEqual(len(text), markdown.CHARACTERS)
         self.assertRegex(text, "另有 [0-9]+ 个协调器未列出")
 
+    def test_a_short_entry_does_not_replace_a_more_important_one(self):
+        self.assertEqual(markdown._whole_entries(["a" * 5, "b" * 50, "c"], 10, 20), (["a" * 5], 2, 14))
+
     def test_empty_results(self):
-        self.assertIn(view.ALL_DONE, markdown.render(self.build()))
-        self.assertIn(view.EMPTY_PARTIAL, markdown.render(self.build(coverage="partial")))
+        text = markdown.render(self.build())
+        self.assertIn(view.ALL_DONE, text)
+        self.assertIn(view.NO_ROWS, text)
+        for coverage in ("partial", "failed"):
+            text = markdown.render(self.build(coverage=coverage))
+            self.assertIn(view.EMPTY_PARTIAL, text)
+            self.assertIn(view.NO_ROWS_PARTIAL, text)
+            self.assertNotIn(view.NO_ROWS, text)
 
     def test_hostile_text_is_plain(self):
         for raw, expected in (("[a](b)", "\\[a\\](b)"), ("<b>&amp;", "\\<b\\>\\&amp;"), ("@sample", "＠sample"),
@@ -1115,8 +1177,24 @@ class ScanTest(HubFixture):
             result = scan.Scanner(map(str, roots)).scan()
         self.assertEqual(git_snapshot(self.repo / ".git"), before)
         coverage = [found["coverage"] for found in result["repositories"]]
-        self.assertEqual((sorted(coverage[:3]), coverage[3:]), (["none", "none", "ok"], ["none", "none", "ok"]))
+        self.assertEqual((sorted(coverage[:3]), coverage[3:]), (["none", "none", "ok"], ["none", "none", "none"]))
         self.assertEqual(len(view.build(result)["decisions"]), 1)
+
+    def test_a_repository_without_groups_does_not_hide_a_failure(self):
+        self.started()
+        empty = self.new_repo("empty")
+        (empty / ".git/t3-flow-v1").chmod(0o755)
+        (self.repo / ".git/t3-project-groups-v1/groups").chmod(0o755)
+        state = view.build(scan.Scanner([str(empty), str(self.repo)]).scan())
+        self.assertEqual((state["status"], state["notices"]), ("unavailable", ["repo：暂时无法读取"]))
+
+    def test_close_before_the_first_child_ends_the_scan_at_once(self):
+        scanner = scan.Scanner([str(self.repo)] * 3)
+        with patch.object(scanner, "_start", return_value=None):
+            began = time.monotonic()
+            result = scanner.scan()
+        self.assertLess(time.monotonic() - began, 2)
+        self.assertEqual({found["coverage"] for found in result["repositories"]}, {"failed"})
 
     def test_a_hanging_git_is_killed_and_the_next_scan_works(self):
         gid = self.started()

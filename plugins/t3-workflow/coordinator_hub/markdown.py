@@ -1,7 +1,7 @@
 """The Chinese Markdown digest of a view model."""
 import re
 
-from .view import ALL_DONE, EMPTY_PARTIAL, NO_LINK
+from .view import ALL_DONE, EMPTY_PARTIAL, NO_LINK, NO_ROWS, NO_ROWS_PARTIAL
 
 DECISIONS, ROWS, CHARACTERS = 10, 12, 8000
 NOTICE_CHARACTERS = 1500
@@ -45,12 +45,13 @@ def _row(item):
 
 
 def _whole_entries(entries, limit, room):
-    """The entries that fit without cutting one, and the number of the others."""
+    """The first entries that fit without cutting one, and the number of the others."""
     shown = []
-    for entry in entries:
-        if len(shown) < limit and len(entry) + 1 <= room:
-            shown.append(entry)
-            room -= len(entry) + 1
+    for entry in entries[:limit]:
+        if len(entry) + 1 > room:
+            break  # A shorter entry further down must not take the place of a more important one.
+        shown.append(entry)
+        room -= len(entry) + 1
     return shown, len(entries) - len(shown), room
 
 
@@ -71,7 +72,7 @@ def render(state):
     if more_decisions:
         decisions.append(f"\n另有 {more_decisions} 项待答复未列出")
     if not active and not idle:
-        rows = ["没有进行中的 Coordinator"]
+        rows = [NO_ROWS_PARTIAL if state["partial"] else NO_ROWS]
     if idle:
         rows.append(f"\n{idle} 个空闲协调器")
     if more_rows:

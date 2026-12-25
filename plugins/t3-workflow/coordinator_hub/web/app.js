@@ -12,16 +12,18 @@ const EMPTY = {
   complete: ['全部已处理，暂无待你答复', '所有运行中的协调器当前都无需人工确认，你可以随时查看整体进度。'],
   partial: ['暂时没有找到待答复的问题，部分项目未能读取。', '可以稍后刷新，或先查看整体进度。'],
 };
+const NO_ROWS = {complete: '暂时没有进行中的协调器。', partial: '暂时无法确认整体进度，部分项目未能读取。'};
 const TOAST_MS = 2200;
 
 const THREAD_LINK = /^t3-thread:\/\/v2\/([^/?#()[\]\s]+)\/([^/?#()[\]\s]+)$/;
 const PULL_LINK = /^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9-]*\/(?!\.{1,2}\/)[A-Za-z0-9._-]+\/pull\/[1-9][0-9]*$/;
 
-/* view.py applies the same rule: decoding and encoding again gives the same text. */
+/* view.py applies the same rule: decoding and encoding again gives the same text. T3 leaves colons unescaped. */
 function isCanonical(segment) {
   try {
     const text = decodeURIComponent(segment);
-    return text !== '.' && text !== '..' && !/[\x00-\x1f\x7f/\\()[\]]/.test(text) && encodeURIComponent(text) === segment;
+    return text !== '.' && text !== '..' && !/[\x00-\x1f\x7f/\\()[\]]/.test(text)
+      && encodeURIComponent(text) === segment.replaceAll(':', '%3A');
   } catch {
     return false;
   }
@@ -348,7 +350,7 @@ export function start({document, location, fetch, clipboard, matchMedia}) {
     $('countDecisions').classList.toggle('is-zero', !decisions.length);
 
     $('activeCoordList').replaceChildren(...(listed.length
-      ? withRules(listed.map(coordinator)) : [html('p', 'list-empty', '暂时没有进行中的协调器。')]));
+      ? withRules(listed.map(coordinator)) : [html('p', 'list-empty', NO_ROWS[data.partial ? 'partial' : 'complete'])]));
     $('idleCoordList').replaceChildren(...withRules(idle.map(coordinator)));
     $('idleToggleLabel').textContent = `${idle.length} 个空闲协调器`;
     $('idleWrap').hidden = !idle.length;

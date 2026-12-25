@@ -18,6 +18,8 @@ NOT_EXPLAINED = "中文说明还没有准备好，可以打开 Coordinator 查�
 NO_ORIGINAL = "原文暂时无法读取，请打开 Coordinator 查看。"
 NO_LINK = "请在 T3 侧边栏打开对应的 Coordinator。"
 ALL_DONE = "全部已处理，暂无待你答复"
+NO_ROWS = "没有进行中的 Coordinator"
+NO_ROWS_PARTIAL = "暂时无法确认整体进度，部分项目未能读取。"
 EMPTY_PARTIAL = "暂时没有找到待答复的问题，部分项目未能读取。"
 UNAVAILABLE = "暂时无法读取项目记录，请稍后重试。"
 DISPATCHER = {"bound": "已安排后台调度", "none": "等待安排后台调度", "unknown": "暂时无法确认后台调度状态"}
@@ -35,20 +37,25 @@ def thread_link(lead_link, thread, environment):
     # `](` inside the label would be a second link.
     target = _THREAD.fullmatch(match[2]) if match and "](" not in match[1] else None
     parts = [_canonical(part) for part in target.groups()] if target else [None, None]
-    if None in parts or parts[1] != thread:
+    # T3 writes the thread ID into the link as it is, also when the ID itself holds an escape such as %3A.
+    if None in parts or thread not in (parts[1], target[2]):
         return None
     if environment and environment != "local" and environment != parts[0]:
         return None
-    return "t3-thread://v2/" + "/".join(quote(part, safe="!*'") for part in parts)
+    return match[2]
 
 
 def _canonical(segment):
-    """The decoded segment if encoding it again gives the same text. app.js applies the same rule."""
+    """The decoded segment if encoding it again gives the same text. app.js applies the same rule.
+
+    A colon can stay unescaped, because T3 links to a launched thread as `mcp:launch:…`.
+    """
     try:
         text = unquote(segment, errors="strict")
     except UnicodeDecodeError:
         return None
-    if text in (".", "..") or re.search(r"[\x00-\x1f\x7f/\\()\[\]]", text) or quote(text, safe="!*'") != segment:
+    if text in (".", "..") or re.search(r"[\x00-\x1f\x7f/\\()\[\]]", text) \
+            or quote(text, safe="!*'") != segment.replace(":", "%3A"):
         return None
     return text
 
@@ -124,13 +131,14 @@ class _Row:
         self.repository, self.group, self.now = repository, group, now
         self.repo = _safe(repository["name"])
         self.link = thread_link(group.get("leadLink"), group["leadThreadId"], group.get("environment"))
-        health = group.get("health") or {"live": False, "problems": [], "tasks": []}
+        # The health facts know the worktree, so they replace the first estimate of the group record.
+        health = group.get("health") or {"live": group["live"], "problems": [], "tasks": []}
         self.tasks = {task["id"]: task for task in [*group["tasks"], *health["tasks"]]}
         self.decisions = sorted(group["decisions"], key=lambda item: (
             _oldest_first(_known_time(item["createdAt"], now)), item["id"]))
         self.has_bad_clock = False
         self.problems = self._shown_problems(health["problems"])
-        self.is_live = group["live"] or health["live"]
+        self.is_live = health["live"]
 
     def _shown_problems(self, problems):
         shown = []

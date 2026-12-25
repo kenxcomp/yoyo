@@ -12,7 +12,9 @@ import subprocess
 
 from communication import continuation
 from communication.contracts import decode, digest, require
-from communication.group_store import GROUPS_DIR_NAME, ensure_private_dir, read_private_json
+from communication.group_store import (
+    GROUPS_DIR_NAME, TERMINAL_DECISION_STATUSES, ensure_private_dir, read_private_json,
+)
 from sidebar.records import FLOW_DIR_NAME, Use, _read_directory, common_directory
 
 from . import checks, pending
@@ -44,7 +46,7 @@ def _is_usable(directory, notes):
 
 
 def scan(root, write):
-    """Write the records of one root through write(dict). The kinds are root, failed, group, health and done."""
+    """Write the records of one root through write(dict). The kinds are root, failed, none, group, health, done."""
     try:
         os.stat(root)
     except (FileNotFoundError, NotADirectoryError):
@@ -79,6 +81,10 @@ class _Reader:
                     ensure_private_dir(directory)
         except Exception:
             return self.write({"type": "failed"})
+        found = self._read_groups()
+        if not found:
+            # Without a group the other directories mean nothing, so their state gives no notice.
+            return self.write({"type": "failed" if self.has_errors else "none"})
         self.usable = {name: _is_usable(self.records / name, self.notes)
                        for name in ("commands", "receipts", "hook-state")}
         flows = self.common / FLOW_DIR_NAME
@@ -86,14 +92,23 @@ class _Reader:
         # A missing flow directory means no flow records. An unsafe one makes every progress unknown.
         self.flows_are_hidden = not self.usable["flows"] and _exists(flows)
         self.receipts_are_hidden = not self.usable["receipts"] and _exists(self.records / "receipts")
-        found = self._read_groups()
-        if self.notes.unreadable and self.has_errors and not found:
-            return self.write({"type": "failed"})
+        for group in self.groups.values():
+            for task in group.tasks.values():
+                if task.is_v2 and not task.unreadable:
+                    self._read_flow(group, task)
         self._read_receipts()
+        # An error in one group never ends the scan of the others.
+        for group in list(self.groups.values()):
+            try:
+                self._write_group(group)
+            except Exception:
+                self.notes.damage("group")
+                del self.groups[group.id]
         for group in self.groups.values():
-            self._write_group(group)
-        for group in self.groups.values():
-            self._write_health(group)
+            try:
+                self._write_health(group)
+            except Exception:
+                self.notes.damage("health")
         self.write({"type": "done", "unreadable": self.notes.unreadable, "unknown": self.notes.unknown})
 
     def _read_all(self, directory, check, wanted=lambda name: True):
@@ -104,7 +119,7 @@ class _Reader:
             self.notes.damage(directory.name)
         return records, errors
 
-    # Groups and flow records
+    # Groups, flow records and receipts
 
     def _read_groups(self):
         """Fill self.groups with the active groups. Return the number of usable group records."""
@@ -119,10 +134,6 @@ class _Reader:
         _records, errors = self._read_all(self.records / "groups", check)
         self.has_errors = bool(errors)
         self.groups = {key: group for key, group in found.items() if group.record.get("status") != "closed"}
-        for group in self.groups.values():
-            for task in group.tasks.values():
-                if task.is_v2 and not task.unreadable:
-                    self._read_flow(group, task)
         return len(found)
 
     def _read_flow(self, group, task):
@@ -179,8 +190,11 @@ class _Reader:
 
     def _write_group(self, group):
         record = group.record
-        health = evaluate(group, self.receipts[group.id])
-        live = health.live or bool(health.problems) or any(map(_has_leftovers, group.tasks.values()))
+        try:
+            live = _is_live(group, evaluate(group, self.receipts[group.id]))
+        except Exception:
+            self.notes.damage("health")
+            live = True  # Nothing proves that this Coordinator is idle.
         self.write({
             "type": "group", "groupId": group.id, "stream": record.get("stream"), "targetRef": record["targetRef"],
             "leadLink": record.get("leadLink"), "leadThreadId": record["leadThreadId"],
@@ -198,7 +212,7 @@ class _Reader:
                     self.notes.damage("worktree")
         health = evaluate(group, self.receipts[group.id], self.markers[group.id])
         self.notes.unknown |= health.unknown
-        self.write({"type": "health", "groupId": group.id, "live": health.live or bool(health.problems),
+        self.write({"type": "health", "groupId": group.id, "live": _is_live(group, health),
                     "problems": [{"sentence": item.sentence, "since": item.since, "task": item.task,
                                   "immediate": item.immediate} for item in health.problems],
                     "tasks": [self._task_facts(group, task) for task in group.tasks.values() if task.worktree]})
@@ -238,6 +252,8 @@ class _Reader:
         found = []
         for decision_id, decision in group.record["decisions"].items():
             try:
+                if decision.get("status") in TERMINAL_DECISION_STATUSES:
+                    continue  # Its answer proves nothing more, so a missing command file is no damage.
                 answers = [command for command_id, command in group.record["commands"].items()
                            if pending.names(command, decision_id)
                            and self._answers(group, command_id, command, decision_id)]
@@ -272,6 +288,10 @@ class _Reader:
         task_id = fields.get("taskId")
         return {"id": decision_id, "key": key, "createdAt": fields.get("createdAt"), "original": original,
                 "task": task_id if isinstance(task_id, str) and task_id in group.tasks else None}
+
+
+def _is_live(group, health):
+    return health.live or bool(health.problems) or any(map(_has_leftovers, group.tasks.values()))
 
 
 def _has_leftovers(task):

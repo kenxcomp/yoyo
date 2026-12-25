@@ -190,14 +190,23 @@ def _is_bound(settlement, commands):
             and (superseded is None or superseded == command.get("supersededWorkerDecisionId")))
 
 
-def check_convergence(conv, commands, notes):
+def _can_close(item, decisions, task_id):
+    """reconcile.py closes only the Worker pauses of the same task. Another target is damage and hides nothing."""
+    if not (isinstance(item, dict) and is_text(item.get("decisionId"))
+            and item.get("action") in TERMINAL_DECISION_STATUSES):
+        return False
+    decision = decisions.get(item["decisionId"])
+    return decision is None or (decision.get("taskId") == task_id
+                                and decision.get("originKind", "worker-pause") == "worker-pause")
+
+
+def check_convergence(conv, group, task_id, notes):
     """Keep the valid closing actions of an unfinished convergence. The rest proves nothing."""
     actions = conv.get("groupActions")
     if not isinstance(actions, dict):
         notes.damage("groupActions")
         actions = {}
-    valid = {"closeDecisions": lambda item: (isinstance(item, dict) and is_text(item.get("decisionId"))
-                                             and item.get("action") in TERMINAL_DECISION_STATUSES),
+    valid = {"closeDecisions": lambda item: _can_close(item, group.record["decisions"], task_id),
              "rejectQueuedCommands": is_text}
     kept = {}
     for name, accept in valid.items():
@@ -209,7 +218,7 @@ def check_convergence(conv, commands, notes):
         if len(kept[name]) != len(value):
             notes.damage(name)
     settlement = conv.get("confirmSettlement")
-    if settlement is not None and not _is_bound(settlement, commands):
+    if settlement is not None and not _is_bound(settlement, group.record["commands"]):
         notes.damage("confirmSettlement")
         settlement = None
     return {**conv, "groupActions": kept, "confirmSettlement": settlement}
@@ -245,7 +254,7 @@ def check_flow(data, path, group, task, notes):
             flow[name] = None
     if "pendingGroupConvergence" in flow:
         flow["pendingGroupConvergence"] = check_convergence(
-            flow["pendingGroupConvergence"], group.record["commands"], notes)
+            flow["pendingGroupConvergence"], group, task.task_id, notes)
     task.flow = flow
 
 
@@ -306,6 +315,7 @@ def check_receipt(data, path, groups):
     """Raise unless the file name, the shape and the scope of a receipt fit one task of these groups."""
     group_id, kind, rest = receipt_name(path.name, groups)
     hint, own_kinds = RECEIPT_KINDS[kind]
+    digest(data)  # Raises for a value such as 1e999, which has no canonical form. Later rules hash the receipt.
     if kind == "wake-ack":
         require(isinstance(data, dict) and all(is_text(data.get(name)) for name in (
             "taskId", "receiptId", "receiptDigest", "targetThreadId", "clientRequestId")), "invalid wake-ack")

@@ -46,6 +46,7 @@ Every recorded question of an active group, unless the records prove that it end
 
 ## Opening a Coordinator
 
+- The Hub uses the thread link that T3 wrote for the Coordinator, with or without escaped colons, and only if it names the current thread.
 - The links of the digest are native T3 thread links. Follow them in the chat.
 - In T3's built-in Browser, a click on `打开 Coordinator` did not open the thread. The Browser aborted the request to the `t3-thread://` address (`net::ERR_ABORTED`), and the panel stayed as it was. Checked with a real click on 2026-12-25 in a background tab of T3 Code (Beta).
 - `复制链接` worked in the same tab. If the clipboard is not available, the panel shows the link as text.
