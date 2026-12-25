@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Data flow from records to view model, page and digest"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Reuse of the pure classifiers and the panel server"}
+{"file": ".trellis/tasks/12-25-coordinator-hub/research/approved-coordinator-hub-ui.html", "reason": "Reference for the visual comparison"}
+{"file": ".trellis/tasks/12-25-coordinator-hub/research/plans/review-ledger.md", "reason": "Settled classes with their guard tests"}
+{"file": "plugins/t3-workflow/communication/drift.py", "reason": "Source of the parity test"}
+{"file": "plugins/t3-workflow/tests/test_install.py", "reason": "Installer coverage of new files"}
