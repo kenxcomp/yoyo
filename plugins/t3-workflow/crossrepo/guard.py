@@ -207,8 +207,11 @@ def before_notify(repo, group, notification):
     declared = Declared(repo, group, task_id)
 
     def check(locked):
-        require(declared.current(locked) is None or is_live(_task(locked, task_id)),
-                "the cross-repo task is not live; relay this question as a milestone")
+        if declared.current(locked) is None:
+            return
+        # The ID names one question of one Worker run, so a second notification would only ask it again.
+        require(notification["decisionId"] not in (locked.get("decisions") or {}), "this question was already relayed")
+        require(is_live(_task(locked, task_id)), "the cross-repo task is not live; relay this question as a milestone")
     return check
 
 
