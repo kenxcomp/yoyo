@@ -76,7 +76,10 @@ def parse(pages, thread):
         require(all(a < b for a, b in zip(positions, positions[1:])) and (
             not positions or before is None or positions[-1] < before), "message pages overlap or are out of order")
         before = page.get("earlierPosition")
-        require("earlierPosition" in page and (before is None or type(before) is int), "invalid earlierPosition")
+        # The host leaves the field out on the oldest page. A read with `afterPosition` never has it, so without the
+        # field only position 0 proves the start of the thread.
+        require(("earlierPosition" in page or positions[:1] == [0]) and (before is None or type(before) is int),
+                "invalid earlierPosition")
         items = page["items"] + items
         for run in page.get("recentRuns") or []:
             require(isinstance(run, dict) and isinstance(run.get("runId"), str), "invalid run")

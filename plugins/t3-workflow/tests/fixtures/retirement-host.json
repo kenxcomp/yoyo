@@ -5,7 +5,7 @@
     "createdBy is user for the CLI and for schedules too. creationSource is web or mobile only for a person in the app.",
     "A scheduled prompt keeps the origin of the schedule's creator. Its messageId starts with scheduled-task-message:.",
     "A queued message can be edited by an agent. Its origin stays and its updatedAt changes.",
-    "The newest page has hasMore false. earlierPosition is null when nothing precedes the page.",
+    "The newest page has hasMore false. earlierPosition is null or missing when nothing precedes the page.",
     "Settle clears the pin. t3_thread_organize without threadId acts on the calling thread."
   ],
   "userMessage": {

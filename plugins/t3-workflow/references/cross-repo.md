@@ -23,7 +23,7 @@ Damaged or incomplete input is always exit 2. It never becomes an empty result.
 | `--environment-links FILE` | The `t3_environment_links` result. It needs a text `environmentId` and a `links` list of objects that each have a text `environmentId` |
 | `--linked-projects ENV=FILE` | The same page array as `--projects`, read with `environmentId: ENV`. Repeatable |
 | `--read THREAD=FILE` | One `t3_thread_read` result of exactly that thread. Repeatable |
-| `--worker-read FILE` | Every `t3_thread_read` page of the Worker thread as a JSON array, newest page first, back to the page whose `earlierPosition` is null. Read back with `beforePosition`. A single page object is also accepted. Texts must not be cut off |
+| `--worker-read FILE` | Every `t3_thread_read` page of the Worker thread as a JSON array, newest page first, back to the page without an `earlierPosition` or with null there. Read back with `beforePosition`, `maxCharsPerItem: 20000` and `runLimit: 50`. A single page object is also accepted. Texts must not be cut off |
 
 Every project needs a text `id`, `title` and `workspaceRoot`. `archivedAt` and `deletedAt` are null or text. One project ID with two different rows is an error, and so is a repeated cursor.
 
