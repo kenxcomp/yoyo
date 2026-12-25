@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import subprocess
 import sys
 
 sys.dont_write_bytecode = True
@@ -72,13 +73,15 @@ def parser():
 
 
 def run(args):
-    return {"outcome": "not_implemented"}
+    from crossrepo import routes
+    return routes.COMMANDS[args.command](args)
 
 
 if __name__ == "__main__":
     try:
         print(json.dumps(run(parser().parse_args()), ensure_ascii=False))
-    except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError) as exc:
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError,
+            subprocess.SubprocessError) as exc:
         reason = str(exc) if type(exc) is ValueError else type(exc).__name__
         print("t3-cross-repo: " + " ".join(reason.split()), file=sys.stderr)
         sys.exit(2)

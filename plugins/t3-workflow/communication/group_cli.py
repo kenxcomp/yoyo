@@ -337,6 +337,7 @@ def dispatch_group(root, args):
             root, group_id=args.group, command_id=args.command,
             dispatcher_thread=args.dispatcher, epoch=args.epoch,
             status=args.status, result_ref=args.result_ref, error=args.error,
+            worker_read=_read_json(args.worker_read) if args.worker_read else None,
         )
         if args.deliver or args.no_send:
             from . import transport
@@ -424,6 +425,7 @@ def dispatch_group(root, args):
             active_remote_run_id=args.remote_run, awaiting_remote_recheck=args.awaiting_recheck,
             status=args.status, worktree_path=args.worktree,
             launch_client_request_id=args.launch_request_id,
+            worker_read=_read_json(args.worker_read) if args.worker_read else None,
         )
     if op == "verify-task":
         wf = _read_json(args.workflow)
