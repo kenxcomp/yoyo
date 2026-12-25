@@ -88,6 +88,8 @@ class Planner:
         reasons = archive.record_failures(role.repository, others, key, role.use)
         reasons += [code for code in archive.row_failures(row, role.use.intent["cleanupRunId"], alone=True)
                     if code not in reasons]
+        if archive.is_deferred(role.repository, role.group["groupId"], role.use.task_id):
+            reasons.insert(0, "archive_deferred")
         if not reasons:
             self.archives.append(self._item("archive", key, row, role))
         elif reasons == ["in_other_group"]:

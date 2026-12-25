@@ -11,7 +11,7 @@ from sidebar_support import BACKGROUND, CLEANUP, DISPATCHER, LEAD, LOCAL, MANUAL
 from test_retirement_plan_unit import UnitFixture
 
 from communication import group_store
-from retirement import direct, execute, gitfacts, ledger, messages
+from retirement import direct, execute, gitfacts, ledger, messages, preflight
 
 
 class RunFixture(UnitFixture):
@@ -770,7 +770,9 @@ class Variants(RunFixture):
         (self.path / ".tmp").write_text("kept")
         self.host.pr(7, f"feat/{TASK}", self.git("rev-parse", "HEAD", at=self.path))
         plan = self.clean()
-        self.assertIn("ignored_files", [row["kind"] for row in plan["dryRun"]["stays"]])
+        shown = next(row for row in plan["dryRun"]["stays"] if row["kind"] == "ignored_files")
+        self.assertIn(str(self.path / ".tmp"), shown["reason"])
+        self.assertEqual(preflight.some(["a\udcff.txt"]), "a\\udcff.txt")
         self.assertEqual(self.finish()[0], "settle-task")
         self.assertEqual((self.path / ".tmp").read_text(), "kept")
 
@@ -939,6 +941,15 @@ class Ending(RunFixture):
         self.later()
         self.assertEqual(self.next()["reason"], "summary_reply")
         self.host.say(action["code"])
+        self.assertEqual(self.next()["action"]["step"], "archive-self")
+
+    def test_a_summary_that_nobody_saw_is_issued_again(self):
+        action = self.begin()
+        self.later()
+        again = self.next()["action"]
+        self.assertEqual(again["step"], "deliver-summary")
+        self.assertNotEqual(again["code"], action["code"])
+        self.perform(again)
         self.assertEqual(self.next()["action"]["step"], "archive-self")
 
     def test_another_reply_shows_the_summary_again(self):

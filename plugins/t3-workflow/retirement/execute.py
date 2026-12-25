@@ -29,7 +29,7 @@ TEXT = {
     "session_not_disabled": "The session is still enabled.",
     "late_receipt": "A receipt arrived that was not part of the confirmed plan. Read it before you continue.",
     "slot_reused": "Another group took the place of a confirmed group.",
-    "summary_unconfirmed": "The summary was not shown in full, or the user wrote something else. Show it again.",
+    "summary_unconfirmed": "The user wrote something else than the code, or new work arrived. Show the summary again.",
     "cleanup_running": "The Worker runs its cleanup.",
     "dispatcher_working": "The Dispatcher is working or its message is not acknowledged. The user can continue here at any time.",
     "issuing_run_active": "The run that received the last step is still active.",
@@ -349,8 +349,12 @@ class Run:
 
     def _summary(self, step):
         state, own = self._summary_state(), self.unit.coordinator
-        if state == "hidden" and own["activeRunId"] == step["issuedRunId"]:
-            raise wait("issuing_run_active", step["subject"])
+        if state == "hidden":
+            if own["activeRunId"] == step["issuedRunId"]:
+                raise wait("issuing_run_active", step["subject"])
+            # The issuing run ended before it showed the summary. Nobody could answer it, so it is issued again below.
+            self.data.update(outstanding=None, summary=None)
+            return
         if state == "silent":
             raise wait("summary_reply", step["subject"])
         if state != "confirmed":

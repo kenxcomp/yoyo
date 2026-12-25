@@ -1,5 +1,6 @@
 """Decisions, lanes, ordered actions, the Dry-Run, the plan digest and the changes that a confirmed plan allows."""
 from dataclasses import dataclass, field
+import os
 
 from communication.contracts import digest
 from sidebar import layout, observations
@@ -167,6 +168,11 @@ def stays(unit, decision):
     def add(kind, subject, reason):
         found.append({"kind": kind, "subject": subject, "reason": reason})
 
+    def ignored(folder, names):
+        if names:
+            paths = preflight.some([os.path.join(folder, name) for name in names])
+            add("ignored_files", folder, f"judged by task cleanup: {paths}")
+
     for view in unit.workers.values():
         if view.subject in decision.retained:
             add("worker", view.subject, "retained by the user")
@@ -178,10 +184,8 @@ def stays(unit, decision):
         for child in view.tree["children"]:
             if not child["removable"] and child["class"] != gitfacts.MISSING:
                 add("child_worktree", child["path"], "recorded to be kept")
-            if child["ignored"]:
-                add("ignored_files", child["path"], f"{len(child['ignored'])} ignored entries, judged by task cleanup")
-        if view.tree["ignored"]:
-            add("ignored_files", view.place.path, f"{len(view.tree['ignored'])} ignored entries, judged by task cleanup")
+            ignored(child["path"], child["ignored"])
+        ignored(view.place.path, view.tree["ignored"])
         owned = view.tree["ownership"] or {"simulators": [], "buildOutputs": []}
         for row in owned["simulators"]:
             if row.get("disposition") in ("retained", "closed"):

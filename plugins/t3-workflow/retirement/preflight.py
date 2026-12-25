@@ -192,7 +192,7 @@ class Evaluation:
     def _tree(self, view, add):
         tree = view.tree
         if tree["changes"]:
-            add("worktree_dirty", _some([change[1] for change in tree["changes"]]))
+            add("worktree_dirty", some([change[1] for change in tree["changes"]]))
         for _proof, failure in view.merges.values():
             if failure:
                 add(*failure)
@@ -202,7 +202,7 @@ class Evaluation:
             if tree["ownership"] is None:
                 add("archived_cleanup_unknown", "the worktree has no workflow state")
             elif found := leftovers(view):
-                add("archived_with_leftovers", _some(found))
+                add("archived_with_leftovers", some(found))
             return
         for child in tree["children"]:
             # An entry whose folder is gone needs no removal. A kept one is never touched.
@@ -233,7 +233,7 @@ class Evaluation:
             add("evidence_invalid", str(exc))
             return
         if reasons or not finished:
-            add("stage_unfinished", _some(reasons) if reasons else f"the stage is {view.tree['stage']}")
+            add("stage_unfinished", some(reasons) if reasons else f"the stage is {view.tree['stage']}")
 
     def _reached(self, view):
         """Every planned archive must pass the record predicate, except for what the planned cleanup clears."""
@@ -243,13 +243,13 @@ class Evaluation:
         reached = self.reached.setdefault(view.key, [])
         reached += [code for code in ("open_command", "open_decision") if code in failures]
         if reached:
-            self.add("worker_reached", view.subject, view.items[0].name, _some(sorted(set(reached))))
+            self.add("worker_reached", view.subject, view.items[0].name, some(sorted(set(reached))))
         # Version 1 records are orphans to the predicate, and `scope` has checked all claims.
         expected = {"open_command", "open_decision", "records_unreadable", records.ORPHAN, "orphan_record"}
         expected |= CLEARED if view.uncleaned or reached or view.runs and self._proven_direct(view) else set()
         rest = [code for code in failures if code not in expected]
         if rest and not self.scope.problems:
-            self.add("record_contradiction", view.subject, view.items[0].name, _some(rest))
+            self.add("record_contradiction", view.subject, view.items[0].name, some(rest))
 
     def _proven_direct(self, view):
         return any(item.name in self.unit.proofs for item in view.items)
@@ -381,7 +381,7 @@ class Evaluation:
         try:
             changes, _ignored = gitfacts.tree_status(path)
             if changes:
-                self.add("coordinator_checkout_dirty", name, name, _some([change[1] for change in changes]))
+                self.add("coordinator_checkout_dirty", name, name, some([change[1] for change in changes]))
             if os.path.realpath(path) != local.main:
                 branch = local.registered[os.path.realpath(path)]["branch"]
                 targets = [group["targetRef"].removeprefix("refs/heads/") for group in self.scope.groups]
@@ -400,7 +400,7 @@ def activity(unit, thread, row, *, queued):
     if row and (row["waitingForInput"] or row["pendingBackgroundTasks"]):
         found.append("waits for input or background tasks")
     if unit.children:
-        found.append(f"working children: {_some(unit.children)}")
+        found.append(f"working children: {some(unit.children)}")
     return found
 
 
@@ -451,6 +451,7 @@ def _close_reason(group):
     return f"the group is closed: {group.get('closeReason') or 'no reason was recorded'}"
 
 
-def _some(values):
-    shown = ", ".join(str(value) for value in values[:5])
+def some(values):
+    # A file name need not be valid UTF-8, but the ledger stores this text.
+    shown = ", ".join(str(value).encode("utf-8", "backslashreplace").decode() for value in values[:5])
     return shown + (f" and {len(values) - 5} more" if len(values) > 5 else "")

@@ -209,7 +209,7 @@ def worker_failures(repository, others, key, use, read, row, missing_row):
     return reasons
 
 
-def _deferred(repository, group_id, task_id):
+def is_deferred(repository, group_id, task_id):
     """Whether an open cleanup command of this task leaves the archive to the Coordinator."""
     for (group, _command_id), frozen in repository.envelopes.items():
         command, payload = frozen["command"], frozen.get("payload")
@@ -221,7 +221,7 @@ def _deferred(repository, group_id, task_id):
 
 def archive_worker(repository, others, *, group_id, task_id, thread, read, listing_paths):
     use, key, reasons = named_use(repository, group_id, task_id, thread)
-    if _deferred(repository, group_id, task_id):
+    if is_deferred(repository, group_id, task_id):
         reasons.insert(0, "archive_deferred")
     listings = observations.Listings()
     for path in listing_paths:
