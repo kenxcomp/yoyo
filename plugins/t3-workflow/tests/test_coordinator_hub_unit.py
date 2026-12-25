@@ -1202,8 +1202,9 @@ class ScanTest(HubFixture):
         found = scan.Scanner([str(self.repo)]).scan()["repositories"][0]
         self.assertEqual(found["coverage"], "none")
         self.assertEqual(self.hub()["notices"], [])
-        (self.group_file(gid).parent / "broken.json").write_text("{")
-        (self.group_file(gid).parent / "broken.json").chmod(0o600)
+        broken = self.group_file(gid).parent / "broken.json"
+        broken.write_text("{")
+        broken.chmod(0o600)
         self.assertEqual(self.hub()["notices"], ["repo：暂时无法读取"])
 
     def test_close_before_the_first_child_ends_the_scan_at_once(self):
