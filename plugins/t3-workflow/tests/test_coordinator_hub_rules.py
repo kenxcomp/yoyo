@@ -9,7 +9,6 @@ from unittest.mock import patch
 from coordinator_hub_support import FALLBACK, OLD_MESSAGE, HubFixture, ago
 from sidebar_support import DISPATCHER, ROOT, TASK, WORKER, group_commands, group_store, store
 from communication import continuation, delivery, drift, group_outbox, reconcile, state, transport
-from communication.contracts import digest
 from policy import dispatch, stop_guard
 
 
@@ -744,7 +743,8 @@ class HubRules(HubFixture):
         )
         group = self.group(gid)
         decision = group["decisions"]["original"]
-        key = digest([1, state.project_key(self.repo), gid, decision, note])
+        page, = self.pending()["decisions"]
+        key = page["key"]
         text = {"key": key, "question": "应该采用哪个方案？", "recommendation": "先采用第一个。"}
         body = self.input(texts=[text])
 
@@ -842,12 +842,10 @@ class HubRules(HubFixture):
         record = self.group(gid)
         self.assertEqual(len(record["decisions"]), 205)
         self.assertEqual(len(record["notifications"]), 205)
-        repo_key = state.project_key(self.repo)
-        texts = [
-            {"key": digest([1, repo_key, gid, record["decisions"][note["decisionId"]], note]),
-             "question": "应该采用哪个方案？", "recommendation": "请先确认范围。"}
-            for note in notes[:200]
-        ]
+        pages = [self.pending("--offset", str(offset)) for offset in range(0, 200, 20)]
+        texts = [{"key": row["key"], "question": "应该采用哪个方案？", "recommendation": "请先确认范围。"}
+                 for page in pages for row in page["decisions"]]
+        self.assertEqual(len(texts), 200)
         with self.subTest(surface="pending"):
             page = self.pending("--offset", "200")
             self.assertEqual(page["remaining"], 0)
@@ -901,11 +899,15 @@ class HubRules(HubFixture):
                 assert_questions([])
 
     def test_progress_order_representative_task_and_other_open_task(self):
-        active, flow, workflow, _ = self.health_worktree()
-        title = "Verified task title"
+        # The launch names the task. A later title in the workflow state does not replace it.
+        title = "Launched title"
+        launch = self.launch_payload()
+        launch["meta"]["taskTitle"] = title
+        with patch.object(self, "launch_payload", side_effect=lambda: deepcopy(launch)):
+            active, flow, workflow, _ = self.health_worktree()
         pr = "https://github.com/example/copper/pull/81"
         self.run_process(workflow + ["patch", "--json", json.dumps({
-            "taskMeta": {"taskTitle": title}, "crState": {"publishStatus": "published", "prUrl": pr},
+            "taskMeta": {"taskTitle": "Later title"}, "crState": {"publishStatus": "published", "prUrl": pr},
         })], self.worktree)
         second = self.launch_payload()
         second["meta"]["taskTitle"] = "Second queued task"

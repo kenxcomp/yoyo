@@ -39,7 +39,11 @@ function fixture(fetch, clipboard) {
       }
     }
     replaceChildren(...items) { this.textContent = ''; this.append(...items); }
-    setAttribute(key, value) { this.#attributes.set(key, String(value)); }
+    setAttribute(key, value) {
+      this.#attributes.set(key, String(value));
+      // An SVG element takes its class only through the attribute.
+      if (key === 'class') this.className = String(value);
+    }
     getAttribute(key) { return this.#attributes.get(key) ?? null; }
     removeAttribute(key) { this.#attributes.delete(key); }
     addEventListener(event, callback) {

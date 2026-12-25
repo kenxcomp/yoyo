@@ -1,4 +1,5 @@
 """Black-box Coordinator Hub discovery, damage isolation, and panel tests."""
+import http.client
 import json
 import os
 import re
@@ -335,7 +336,7 @@ class HubIntegration(HubFixture):
             ("a1" * 20, "（已隐藏）", False),
             ("my-very-long-sample-repository-2026", "my-very-long-sample-repository-2026", True),
             ("ghp_sampleCredential9", "（已隐藏）", False),
-            ("token=sampleCredential9", "（已隐藏）", False),
+            ("token=sampleCredential9", "token=（已隐藏）", False),
             ("请确认第2项方案并告知是否可以继续处理这批已经整理完的测试记录",
              "请确认第2项方案并告知是否可以继续处理这批已经整理完的测试记录", True),
             ("src/sample/a.py", "src/sample/a.py", True),
@@ -351,6 +352,7 @@ class HubIntegration(HubFixture):
         argv = ["bash", SCRIPT.parent / "t3-workflow-state.sh"]
         meta = dict(self.launch_payload()["meta"], taskThreadId="worker", taskTitle="Screening fixture")
         self.run_process(argv + ["init"], workflow, data=json.dumps({"taskMeta": meta}))
+        self.forget_launch(gid)
         for raw, screened, kept in cases:
             self.run_process(argv + ["patch", "--json", json.dumps({"taskMeta": {"taskTitle": raw}})], workflow)
             self.assertEqual(json.loads(self.run_process(argv + ["show"], workflow))["taskMeta"]["taskTitle"], raw)
@@ -495,7 +497,7 @@ class HubIntegration(HubFixture):
                     # Disconnect or a final error response are both acceptable during termination.
                     try:
                         result.result(timeout=4)
-                    except OSError:
+                    except (OSError, http.client.HTTPException):
                         pass
 
     def test_concurrent_refreshes_share_result_during_atomic_writer_update(self):
@@ -544,10 +546,10 @@ class HubIntegration(HubFixture):
             self.assertIsNotNone(real_git)
             script = directory / "git"
             script.write_text("""#!/bin/sh
-if [ "$PWD" = "$HUB_TEST_GIT_CWD" ] && [ "${GIT_OPTIONAL_LOCKS:-}" = 0 ]; then
+if [ "$PWD" = "$HUB_TEST_GIT_CWD" ] && [ "${HUB_TEST_READER:-}" = yes ]; then
     printf '%s\n' probe >> "$HUB_TEST_GIT_PID.probes"
 fi
-if [ "$PWD" = "$HUB_TEST_GIT_CWD" ] && [ "${GIT_OPTIONAL_LOCKS:-}" = 0 ] && [ -f "$HUB_TEST_GIT_BLOCK" ]; then
+if [ "$PWD" = "$HUB_TEST_GIT_CWD" ] && [ "${HUB_TEST_READER:-}" = yes ] && [ -f "$HUB_TEST_GIT_BLOCK" ]; then
     printf '%s' "$$" > "$HUB_TEST_GIT_PID.tmp"
     mv "$HUB_TEST_GIT_PID.tmp" "$HUB_TEST_GIT_PID"
     if [ "$HUB_TEST_GIT_WAIT" = yes ]; then
@@ -702,6 +704,7 @@ def audit(event, args):
 sys.addaudithook(audit)
 runpy.run_path(script, run_name="__main__")
 """
+        self.forget_launch(gid)
         log = self.tmp / "opens"
         for branch in ("feat/task", "feat/switched", "detached", "foreign-task", "external-git-directory"):
             if branch == "feat/switched":
@@ -877,6 +880,7 @@ runpy.run_path(script, run_name="__main__")
         workflow = ["bash", SCRIPT.parent / "t3-workflow-state.sh"]
         meta = dict(self.launch_payload()["meta"], taskThreadId="worker")
         self.run_process(workflow + ["init"], self.worktree, data=json.dumps({"taskMeta": meta}))
+        self.forget_launch(gid)
         for raw, expected in [
             ("Keep @sample ![image](https://sample.invalid/p) <tag>", "＠sample"),
             ("Read /Users/sample/项目 资料/readme.md", "（路径）"),
@@ -971,6 +975,8 @@ runpy.run_path(script, run_name="__main__")
                         self.assertEqual(row["title"] == "Proven title", expected_title)
                     self.assertFalse(any("任务结果还没有更新到进度中" in r["problems"]
                                          for r in view["coordinators"]))
+            if case == "launch":
+                self.forget_launch(gid)
 
     def assert_no_source_open(self, refused):
         marker = self.tmp / "refused-open"

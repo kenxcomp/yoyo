@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import http.client
 import json
+import os
 import select
 import subprocess
 from urllib.parse import urlsplit
@@ -98,6 +99,10 @@ class HubFixture(SidebarFixture):
                           "diskFreeSummary": "80 GiB free"},
         )
 
+    def forget_launch(self, gid, name="launch"):
+        """Without its launch command, a task is named by its verified workflow state."""
+        group_store.command_file_path(self.repo, gid, name).unlink()
+
     def input(self, roots=None, texts=()):
         return {"version": 1, "roots": list(map(str, [self.repo] if roots is None else roots)),
                 "texts": list(texts)}
@@ -123,6 +128,8 @@ class HubFixture(SidebarFixture):
             ["python3", "-I", "-B", str(SCRIPT), "serve", "--idle", str(idle)],
             cwd=self.repo, text=True, start_new_session=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            # A fake Git must stop only the Hub and never the writers of a test.
+            env={**os.environ, "HUB_TEST_READER": "yes"},
         ) as process:
             try:
                 process.stdin.write(json.dumps(self.input() if body is None else body))
