@@ -5,13 +5,17 @@ import json
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
+import unittest
+import unittest.mock
 
 from retirement_support import LEDGER
 from sidebar_support import BACKGROUND, CLEANUP, DISPATCHER, LEAD, LOCAL, MANUAL, REMOTE, ROOT, TASK, WORKER
 from test_retirement_plan_unit import UnitFixture
 
 from communication import group_store
-from retirement import direct, execute, gitfacts, ledger, messages, preflight
+from retirement import direct, execute, gitfacts, ledger, messages, phases, preflight
+from sidebar import archive
 
 
 class RunFixture(UnitFixture):
@@ -32,7 +36,9 @@ class RunFixture(UnitFixture):
     @contextmanager
     def attempt(self, **labels):
         """One case of many from the same start. Repository, records, ledger and host are put back at its end."""
-        saved, host = self.tmp.with_name(f"{self.tmp.name}-saved"), deepcopy(self.host)
+        saved, host, deleted = self.tmp, deepcopy(self.host), set(self.deleted)
+        while saved.exists():  # an attempt inside another one
+            saved = saved.with_name(f"{saved.name}-saved")
         shutil.copytree(self.tmp, saved, symlinks=True)
         try:
             with self.subTest(**labels):
@@ -40,7 +46,7 @@ class RunFixture(UnitFixture):
         finally:
             shutil.rmtree(self.tmp)
             saved.rename(self.tmp)
-            self.host = host
+            self.host, self.deleted = host, deleted
 
     @property
     def common(self):
@@ -182,6 +188,16 @@ class Confirmation(RunFixture):
                          {"state": "active", "phase": "A", "confirmationId": answer["confirmationId"],
                           "outstanding": None, "halt": None})
 
+    def test_a_later_message_of_the_user_withdraws_the_code(self):
+        plan = self.clean()
+        self.host.say(plan["code"])
+        self.host.say("Wait, not yet")
+        self.assertEqual(self.refused(plan), ["confirmation_missing"])
+        self.host.say(plan["code"])
+        self.host.say("Patrol", messageId="scheduled-task-message:7")
+        self.host.message(LEAD, "Milestone")
+        self.assertTrue(self.confirm(plan)["confirmed"])
+
     def test_one_message_confirms_once(self):
         first = self.approve()
         self.assertEqual(self.refused(first), ["confirmation_missing"])
@@ -235,6 +251,15 @@ class Replies(UnitFixture):
         self.assertEqual(self.state(run=run), "confirmed")
         self.host.say("Wait, one question")
         self.assertEqual(self.state(run=run), "other")
+
+    def test_an_item_without_a_run_does_not_show_the_start_of_a_run(self):
+        def read(*runs, whole=False):
+            items = [{"runId": run and f"r:ordinal:{run}", "textTruncated": False} for run in runs]
+            return messages.Messages(LEAD, items, {}, whole)
+        self.assertIsNone(read(None, 3).since_run("r:ordinal:3"))
+        self.assertIsNone(read(None, 3).after_run("r:ordinal:2"))
+        self.assertEqual(len(read(None, 3, whole=True).since_run("r:ordinal:3")), 1)
+        self.assertEqual(len(read(2, None, 3).after_run("r:ordinal:2")), 1)
 
     def test_a_cut_text_or_page_is_no_evidence(self):
         run = self.host.thread(LEAD)["runCount"]
@@ -419,7 +444,14 @@ class Answers(RunFixture):
     def test_evidence_problems_leave_the_run_as_it_is(self):
         action = self.begin("archive-worker")
         self.perform(action)
+        # A reported result is the only thing that such a call stores.
         before = self.stored()
+        self.assertIsNone(before["outstanding"]["answer"])
+        self.assertEqual(self.next("ok", evidence=self.evidence(drop=("thread",)))["reason"], "evidence_missing")
+        before["outstanding"]["answer"] = "ok"
+        after = self.stored()
+        self.assertEqual({**after, "revision": 0, "seal": ""}, {**before, "revision": 0, "seal": ""})
+        before = after
         for fields in ({"drop": ("listing",)}, {"mutate": lambda _request, envelope: envelope.update(sha256="0")}):
             answer = self.next("ok", evidence=self.evidence(**fields))
             self.assertEqual((answer["state"], answer["final"]), ("halt", False))
@@ -430,6 +462,84 @@ class Answers(RunFixture):
         self.assertEqual(self.next("ok", evidence=directory)["state"], "action")
         again = self.next(evidence=directory)
         self.assertEqual((again["reason"], again["final"]), ("evidence_stale", False))
+
+    def test_a_reported_result_survives_bad_evidence(self):
+        gid = self.unit()
+        action = self.until("close-group")
+
+        def report(result):
+            answer = self.next(result, evidence=self.evidence(drop=("listing",)))
+            self.assertEqual((answer["reason"], answer["final"]), ("evidence_missing", False))
+        with self.attempt(case="a later call uses it"):
+            report("refused")
+            self.later()
+            self.assert_halt(self.next(), "action_refused", gid)
+        with self.attempt(case="an explicit result replaces it"):
+            report("refused")
+            self.assert_halt(self.next("ok"), "result_unknown")
+        with self.attempt(case="it never reaches another step"):
+            self.perform(action)
+            report("ok")
+            self.assertEqual(self.next()["action"]["step"], "archive-dispatcher")
+            self.assertIsNone(self.stored()["outstanding"]["answer"])
+            self.later()
+            self.assertEqual(self.next()["action"]["step"], "archive-dispatcher")
+
+    def test_a_queued_message_stops_every_step_that_is_not_forced(self):
+        self.unit()
+        self.approve()
+
+        def assert_queued(answer):
+            self.assertEqual((answer["state"], answer["reason"], answer["subject"], answer["final"]),
+                             ("wait", "message_queued", LEAD, False), answer)
+            self.assertTrue(answer["message"])
+        with self.attempt(case="a queued run"):
+            self.host.message(LEAD, "Cancel", pending=True)
+            assert_queued(self.next())
+            self.host.thread(LEAD)["pendingRequestCount"] = 0
+            assert_queued(self.next())
+            self.host.finish(LEAD)
+            self.assertEqual(self.next()["action"]["step"], "close-group")
+        with self.attempt(case="the outstanding step is reconciled first"):
+            self.perform(self.next()["action"])
+            self.host.message(LEAD, "Cancel", pending=True)
+            assert_queued(self.next("ok"))
+            self.assertIsNone(self.stored()["outstanding"])
+
+    def test_an_interrupted_disable_after_a_failed_deletion_is_issued_again(self):
+        session = self.session(self.unit(), schedule="patrol")
+        self.until("delete-schedule", f"session_enabled:{session}")
+        disable = self.next("refused")["action"]
+        self.assertEqual((disable["step"], disable["argv"][-1]), ("disable-session", "failed"))
+        # The message that interrupted it and one that waits do not hold it back.
+        self.host.message(LEAD, "Cancel")
+        self.host.thread(LEAD)["pendingRequestCount"] = 1
+        again = self.next()["action"]
+        self.assertEqual((again["step"], again["argv"]), ("disable-session", disable["argv"]))
+        with self.attempt(case="interrupted twice"):
+            self.later()
+            self.assert_halt(self.next(), "result_unknown", session)
+        self.perform(again)
+        self.assert_halt(self.next("ok"), "schedule_not_deleted", "patrol")
+
+    def test_a_refused_step_whose_target_is_gone(self):
+        with self.attempt(step="delete-schedule"):
+            gid = self.unit()
+            self.until("delete-schedule", f"session_enabled:{self.session(gid, schedule='patrol')}")
+            group_store.autonomous_group_paths(self.repo, gid, "refs/heads/main")[0].unlink()
+            self.assert_halt(self.next("refused"), "schedule_not_deleted", "patrol")
+        with self.attempt(step="close-group"):
+            # An unbound version 1 record keeps the role while the only group record is damaged.
+            flow = self.flow_record(LEAD, event="task.completed")
+            record = json.loads(flow.read_text())
+            del record["thread"], record["worker"]
+            group_store.atomic_write_json(flow, record)
+            self.unit()
+            self.until("close-group", f"launch_unbound:v1/{TASK}")
+            file = next((self.common / "t3-project-groups-v1/groups").glob("*.json"))
+            file.write_text("{")
+            answer = self.next("refused")
+            self.assert_void(answer, file.name, "records_unreadable")
 
     def test_phases_follow_from_facts_and_not_from_the_ledger(self):
         self.grouped()
@@ -470,7 +580,12 @@ class Races(RunFixture):
         answer = self.next("ok")
         self.assertEqual(answer["action"]["args"], {"action": "unarchive", "threadId": thread})
         self.assertEqual(answer["action"]["step"], step.replace("archive", "unarchive"))
-        self.perform(answer["action"])
+        # The restore survives an interrupted run and a message that waits.
+        self.later()
+        self.host.thread(LEAD)["pendingRequestCount"] = 1
+        again = self.next()["action"]
+        self.assertEqual({**(again or {}), "id": answer["action"]["id"]}, answer["action"])
+        self.perform(again)
         self.assertFalse(self.host.thread(thread)["archived"])
         self.assert_halt(self.next("ok"), "new_run", thread)
 
@@ -488,6 +603,35 @@ class Races(RunFixture):
         self.host.call("t3_thread_organize", {"action": "archive", "threadId": WORKER}, DISPATCHER)
         self.later()
         self.assertEqual(self.next()["action"]["step"], "close-group")
+
+    def test_an_archive_by_somebody_else_needs_the_same_proof(self):
+        self.version1(state=True)
+        with self.attempt(case="not cleaned"):
+            self.approve()
+            self.host.call("t3_thread_organize", {"action": "archive", "threadId": WORKER}, DISPATCHER)
+            self.assert_void(self.next(), WORKER, "archived")
+        self.perform(self.until("send-cleanup"))
+        self.direct_cleanup(WORKER)
+        settle = self.next("ok")["action"]
+        self.assertEqual(settle["step"], "settle-worker")
+        with self.attempt(case="not settled"):
+            self.host.call("t3_thread_organize", {"action": "archive", "threadId": WORKER}, DISPATCHER)
+            self.later()
+            self.assert_void(self.next(), WORKER, "archived")
+        self.perform(settle)
+        action = self.next("ok")["action"]
+        with self.attempt(case="cleaned and settled"):
+            self.host.call("t3_thread_organize", {"action": "archive", "threadId": WORKER}, DISPATCHER)
+            self.later()
+            self.assertEqual(self.next()["action"]["step"], "deliver-summary")
+        with self.attempt(case="the step of this run"):
+            self.perform(action)
+            self.assertEqual(self.next("ok")["action"]["step"], "deliver-summary")
+            self.assertEqual(self.stored()["archived"], [WORKER])
+            # Whatever the host shows about the archived thread later, this run has archived it.
+            self.host.thread(WORKER)["settled"] = False
+            self.later()
+            self.assertEqual(self.next()["action"]["step"], "deliver-summary")
 
     def test_a_reused_slot(self):
         gid = self.grouped()
@@ -573,6 +717,59 @@ class Changes(RunFixture):
                 self.assert_halt(answer, "confirmation_void")
                 self.assertEqual(self.host.calls, [])
 
+    def test_a_new_place_in_the_sidebar(self):
+        with self.attempt(case="without a place"):
+            self.grouped()
+            self.approve()
+            with self.attempt(case="the Worker joins a group"):
+                self.host.thread(WORKER)["group"] = dict(MANUAL)
+                self.assert_void(self.next(), WORKER, "sidebarGroup")
+            self.host.thread(WORKER)["group"] = dict(BACKGROUND)
+            self.assertEqual(self.next()["action"]["step"], "settle-task")
+        with self.attempt(case="the Coordinator is pinned"):
+            self.unit()
+            self.approve()
+            self.host.thread(LEAD)["pinned"] = True
+            _steps, answer = self.drive()
+            self.assert_void(answer, LEAD, "pinned")
+        with self.attempt(case="the confirmed places are gone"):
+            self.grouped()
+            self.host.thread(LEAD)["pinned"], self.host.thread(WORKER)["group"] = True, dict(MANUAL)
+            self.approve()
+            self.host.thread(LEAD)["pinned"], self.host.thread(WORKER)["group"] = False, None
+            self.assertEqual(self.next()["action"]["step"], "settle-task")
+
+    def test_a_schedule_that_moves_to_another_thread(self):
+        session = self.session(self.unit(), schedule="patrol")
+        self.approve(f"session_enabled:{session}")
+        with self.attempt(case="before the deletion"):
+            self.host.schedules[0]["boundThreadId"] = "another"
+            self.assert_void(self.next(), "patrol", "schedule_foreign")
+        with self.attempt(case="the deletion was refused"):
+            self.assertEqual(self.next()["action"]["step"], "delete-schedule")
+            self.host.schedules[0]["boundThreadId"] = "another"
+            self.assert_void(self.next("refused"), "patrol", "schedule_foreign")
+
+    def test_a_thread_that_disappears(self):
+        with self.attempt(lane="grouped"):
+            self.grouped()
+            action = self.until("settle-task")
+            with self.attempt(thread=DISPATCHER):
+                self.delete(DISPATCHER)
+                self.assert_void(self.next("refused"), DISPATCHER, "deleted")
+            self.perform(action)
+            self.delete(WORKER)
+            answer = self.next("ok")
+            self.assert_void(answer, WORKER, "deleted")
+            self.assert_halt(answer, "confirmation_void")
+        with self.attempt(lane="direct"):
+            self.version1(state=True)
+            self.perform(self.until("send-cleanup"))
+            self.delete(WORKER)
+            # Nobody can read the messages of this thread any more.
+            self.assert_void(self.next("ok"), WORKER, "deleted")
+            self.assertEqual(self.clean(f"thread_deleted:{WORKER}")["dryRun"]["actions"][0]["step"], "deliver-summary")
+
     def test_work_of_others_is_no_change(self):
         self.grouped()
         self.approve()
@@ -617,6 +814,45 @@ class GroupedCleanup(RunFixture):
         self.assertFalse(data["gitStatusClean"])
         self.later()
         self.assert_halt(self.next(), "inputs_changed", f"{gid}/{TASK}")
+
+    def test_a_wake_that_nobody_sent_is_returned_once_more(self):
+        """The issuing run stored the command and ended before it forwarded the wake."""
+        gid = self.grouped(state=True)
+        action = self.until("settle-task")
+        paths = {f"{{{name}}}": str(self.file(value)) for name, value in action["files"].items()}
+        submit = [paths.get(argument, argument) for argument in action["argv"]]
+        self.run_process(submit, self.repo)
+
+        def assert_waits(answer):
+            self.assertEqual((answer["state"], answer["reason"]), ("wait", "dispatcher_working"), answer)
+        with self.attempt(case="the answer was seen"):
+            assert_waits(self.next("ok"))
+            self.later()
+            assert_waits(self.next())
+        with self.attempt(case="it was sent"):
+            self.perform(action)
+            self.later()
+            assert_waits(self.next())
+        with self.attempt(case="the unit changed"):
+            self.commit(self.path, "late.txt")
+            self.later()
+            self.assert_void(self.next(), WORKER, "head")
+        # The issuing run can still send it. Neither this wait nor a queued message forgets the wake.
+        assert_waits(self.next())
+        self.host.message(LEAD, "Later", pending=True)
+        self.host.thread(LEAD).update(activeRunId=None, status="completed")
+        self.assertEqual(self.next()["reason"], "message_queued")
+        self.host.thread(LEAD)["pendingRequestCount"] = 0
+        again = self.next()["action"]
+        self.assertEqual({**(again or {}), "id": action["id"]}, action)
+        with self.attempt(case="interrupted twice"):
+            self.later()
+            assert_waits(self.next())
+        self.assertEqual(self.perform(again), "ok")
+        self.assertEqual(len(self.queued_settles(gid)), 1)
+        assert_waits(self.next("ok"))
+        self.work()
+        self.assertEqual(self.next()["action"]["step"], "archive-worker")
 
     def test_a_failed_command(self):
         gid, command = self.begin()
@@ -691,6 +927,37 @@ class DirectCleanup(RunFixture):
                 self.later()
                 self.assert_halt(self.next("ok"), reason, WORKER)
                 self.assertEqual(self.calls("archive"), [])
+
+    def test_the_receipt_must_match_the_worktree(self):
+        self.begin()
+        self.direct_cleanup(WORKER)
+        self.later()
+        file = self.workflow_file(self.path)
+        cases = {"dirty": lambda: (self.path / "new.txt").write_text("new"),
+                 "commit": lambda: self.commit(self.path, "late.txt"),
+                 "stage": lambda: self.edit_state(self.path, lambda state: state.update(stage="completed")),
+                 "unreadable": file.with_name("t3-workflow-state.lock").unlink,
+                 "gone": lambda: self.git("worktree", "remove", "--force", self.path)}
+        for name, change in cases.items():
+            with self.attempt(change=name):
+                change()
+                self.assert_halt(self.next("ok"), "cleanup_failed", WORKER)
+                self.assertEqual(self.stored()["proofs"], {})
+        with self.attempt(change="open resources"), unittest.mock.patch.object(
+                gitfacts, "stage_gate", return_value=["active non-terminal delegates remain (1)"]):
+            self.assert_halt(self.next("ok"), "cleanup_failed", WORKER)
+        self.assertEqual(self.next("ok")["action"]["step"], "settle-worker")
+
+    def test_a_removed_worktree_that_git_still_lists(self):
+        self.begin()
+        child = self.tmp / "trees" / "listed"
+        self.git("worktree", "add", "-q", "--detach", child, "HEAD")
+        shutil.rmtree(child)
+        self.direct_cleanup(WORKER, removedWorktrees=[str(child)])
+        with self.attempt(listed=True):
+            self.assert_halt(self.next("ok"), "cleanup_failed", WORKER)
+        self.git("worktree", "prune")
+        self.assertEqual(self.next("ok")["action"]["step"], "settle-worker")
 
     def test_more_work_after_the_cleanup(self):
         self.begin()
@@ -791,6 +1058,38 @@ class Variants(RunFixture):
         self.host.finish(WORKER)
         self.assertEqual(self.finish()[:2], ["settle-task", "archive-worker"])
 
+    def grouped_after_direct(self, path):
+        """The records of the earlier task stay as they are. Its proof answers for them in the archive predicate."""
+        self.perform(self.until("send-cleanup"))
+        self.direct_cleanup(WORKER)
+        self.assertEqual(self.next("ok")["action"]["step"], "settle-worker")
+        self.assertEqual(self.next("refused")["reason"], "action_refused")
+        gid = self.unit(dispatcher="dispatcher-2")
+        self.worktree = path
+        self.launch_record(gid, task="second", status="completed", dispatcher="dispatcher-2")
+        self.assertEqual(self.perform(self.until("archive-worker")), "ok")
+        self.assertEqual(self.next("ok")["action"]["step"], "close-group")
+
+    def test_a_grouped_task_after_a_version_1_cleanup(self):
+        self.grouped_after_direct(self.version1(state=True))
+
+    def test_a_grouped_task_after_the_cleanup_of_a_closed_group(self):
+        self.grouped_after_direct(self.closed_member("other"))
+
+    def closed_member(self, target):
+        """A finished task of a closed group with another target branch."""
+        path = self.tree(TASK)
+        self.git("branch", target)
+        gid = self.unit(target=target)
+        self.submit(gid, "launch", "task.launch", targetRef=f"refs/heads/{target}", transportMode="local-direct-legacy")
+        self.claim(gid, "launch")
+        self.bind_worker(gid, status="completed")
+        self.complete(gid, "launch")
+        self.close(gid)
+        self.host.add(WORKER, worktreePath=str(path), branch=f"feat/{TASK}")
+        self.workflow(path)
+        return path
+
     def test_a_remote_worker_with_a_verified_cleanup(self):
         gid = self.unit()
         self.cleaned(gid, environment=REMOTE)
@@ -799,17 +1098,28 @@ class Variants(RunFixture):
                 self.flow("group", "pending-deliveries", "--group", gid, "--ack", item["outboxId"], "--no-send")
         self.complete(gid, CLEANUP)
         subject = f"{REMOTE}/{WORKER}"
-        receipt = next((self.common / "t3-project-groups-v1/receipts").glob("cleanup-*"))
+        receipt = next((self.common / "t3-project-groups-v1/receipts").glob("cleanup-*.json"))
         with self.attempt(receipt="not verified"):
             data = json.loads(receipt.read_text())
             group_store.atomic_write_json(receipt, {**data, "status": "pending_run_verification"})
             self.assertIn(("remote_cleanup_required", subject), self.blocked())
-        self.approve()
+        plan = self.clean()
+        self.host.say(plan["code"])
+        link = "[Remote task](t3://thread/remote)"
+        self.assertTrue(self.confirm(plan, evidence=self.evidence(mutate=lambda request, envelope: envelope["result"][
+            "thread"].update(link=link) if (request["kind"], request["environmentId"]) == ("thread", REMOTE)
+            else None))["confirmed"])
         answer = self.next()
         self.assertEqual(answer["action"]["args"],
                          {"action": "archive", "threadId": WORKER, "environmentId": REMOTE}, answer)
         self.assertEqual(self.perform(answer["action"]), "ok")
-        self.assertEqual(self.next("ok")["action"]["step"], "close-group")
+        close = self.next("ok")["action"]
+        self.assertEqual(close["step"], "close-group")
+        self.perform(close)
+        self.perform(self.next("ok")["action"])
+        summary = self.next("ok")
+        self.assertIn({"threadId": subject, "link": link}, summary["summary"]["archived"])
+        self.assertIn(link, summary["action"]["mustInclude"])
 
     def test_an_exact_local_squash(self):
         self.grouped(merged=False)
@@ -918,6 +1228,38 @@ class Variants(RunFixture):
         with self.attempt(commit=True):
             self.commit(self.path, "late.txt")
             self.assert_void(self.next("ok"), WORKER, "head")
+
+
+class ArchivePredicate(unittest.TestCase):
+    """Which reasons of the archive predicate the proof of a direct cleanup answers."""
+
+    def failures(self, reasons, *, orphans=(), direct="v1/a", broken=(), uncleaned=()):
+        key, use = (LOCAL, WORKER), SimpleNamespace(intent={"cleanupRunId": "r:ordinal:2"}, name="g/b")
+        others = [SimpleNamespace(intent={}, name=name, threads={key}) for name in broken]
+        items = [SimpleNamespace(name="g/b", use=use), SimpleNamespace(name=direct, use=None),
+                 *(SimpleNamespace(name=row.name, use=row) for row in others)]
+        view = SimpleNamespace(key=key, items=items, runs={"g/b": "r:ordinal:2", direct: "r:ordinal:1"},
+                               uncleaned=uncleaned, run="r:ordinal:2", thread={}, row={})
+        unit = SimpleNamespace(proofs={direct: {}}, scope=SimpleNamespace(thread=LEAD, repository=SimpleNamespace(
+            orphans=list(orphans), uses=[SimpleNamespace(threads={key}, **vars(use)), *others])))
+        failing = lambda row: ["task_open"] if row in others else []
+        with unittest.mock.patch.object(archive, "worker_failures", return_value=list(reasons)), \
+                unittest.mock.patch.object(archive, "cleanup_failures", side_effect=failing):
+            return phases.archive_failures(unit, view)
+
+    def test_only_the_own_version_1_records_are_no_orphans(self):
+        own = {"version": 1, "coordinator": LEAD, "thread": WORKER}
+        self.assertEqual(self.failures(["orphan_record"], orphans=[own]), [])
+        for other in ({**own, "coordinator": "lead-2"}, {**own, "version": 2}):
+            self.assertEqual(self.failures(["orphan_record"], orphans=[own, other]), ["orphan_record"])
+        elsewhere = {**own, "coordinator": "lead-2", "thread": "other"}
+        self.assertEqual(self.failures(["orphan_record"], orphans=[own, elsewhere]), [])
+
+    def test_a_proof_answers_only_for_its_own_task(self):
+        reasons = [*sorted(preflight.CLEARED), "busy", "open_command"]
+        self.assertEqual(self.failures(reasons, direct="c/a", broken=["c/a"]), ["busy", "open_command"])
+        self.assertEqual(self.failures(reasons, direct="c/a", broken=["c/a", "c/b"]), reasons)
+        self.assertEqual(self.failures(reasons, direct="c/a", broken=["c/a"], uncleaned=["any"]), reasons)
 
 
 class Ending(RunFixture):

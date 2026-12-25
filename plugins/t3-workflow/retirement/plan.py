@@ -70,6 +70,15 @@ def lane(view, retained):
     return GROUPED if view.uncleaned[0].kind == ownership.ACTIVE else DIRECT
 
 
+def _is_grouped(view):
+    """Whether the Worker is in a sidebar group that it must leave before its archive."""
+    return bool(view.row) and observations.group_id(view.row) not in (None, layout.BACKGROUND_GROUP["id"])
+
+
+def is_pinned(unit):
+    return bool((unit.row(unit.own_key) or {}).get("pinned"))
+
+
 def _worker_steps(view, retained):
     way = lane(view, retained)
     if way in (RETAINED, NONE) or not view.thread or not view.row:
@@ -84,7 +93,7 @@ def _worker_steps(view, retained):
             steps.append(Step("A", "settle-task", item.name, (view, item)))
         else:
             steps += [Step("A", "send-cleanup", thread, (view, item)), settle]
-    if observations.group_id(view.row) not in (None, layout.BACKGROUND_GROUP["id"]):
+    if _is_grouped(view):
         steps.append(Step("A", "ungroup-worker", thread, view))
     return [*steps, Step("A", "archive-worker", thread, view)]
 
@@ -95,7 +104,7 @@ def steps(unit, retained):
     enabled = [session for session in unit.sessions if session["enabled"]]
     found += [Step("B", "delete-schedule", session["schedule"], session)
               for session in sorted(enabled, key=lambda row: row["schedule"])
-              if session["schedule"] in (unit.schedules or {})]
+              if (unit.schedules or {}).get(session["schedule"]) == unit.scope.thread]
     found += [Step("B", "disable-session", session["id"], session) for session in enabled]
     found += [Step("B", "close-group", group["groupId"], group) for group in unit.scope.groups
               if ownership.is_active(group)]
@@ -104,7 +113,7 @@ def steps(unit, retained):
         if thread and not thread["archived"]:
             found.append(Step("C", "archive-dispatcher", dispatcher.thread, dispatcher))
     found.append(Step("D", "deliver-summary", unit.scope.thread))
-    if (unit.row(unit.own_key) or {}).get("pinned"):
+    if is_pinned(unit):
         found.append(Step("D", "unpin-self", unit.scope.thread))
     return [*found, Step("D", "archive-self", unit.scope.thread)]
 
@@ -154,8 +163,9 @@ def threads(unit, retained):
     for dispatcher in sorted(unit.scope.dispatchers, key=lambda row: row.thread):
         thread = unit.thread(dispatcher.thread)
         archived = bool(thread and thread["archived"])
+        way = NONE if archived or unit.evidence.is_deleted((layout.LOCAL, dispatcher.thread)) else ARCHIVE_ONLY
         found.append(_thread_row(
-            (layout.LOCAL, dispatcher.thread), dispatcher.role, thread, NONE if archived else ARCHIVE_ONLY,
+            (layout.LOCAL, dispatcher.thread), dispatcher.role, thread, way,
             link=_link(unit, dispatcher.thread, ("dispatcherLink", "activeDispatcherThreadId")),
             notes=["already-archived"] if archived else []))
     return found
@@ -223,6 +233,7 @@ def _group_facts(unit, group):
 def _worker_facts(view):
     thread, tree = view.thread or {}, view.tree if not view.tree_error else None
     return {"items": [item.name for item in view.items], "archived": thread.get("archived"),
+            "sidebarGroup": _is_grouped(view),
             "latestRunId": thread.get("latestRunId"), "runCount": thread.get("runCount"),
             "worktree": view.place.path, "class": view.place.kind, "threadWorktree": thread.get("worktreePath"),
             "head": tree and tree["head"], "branch": tree and tree["branch"], "stage": tree and tree["stage"],
@@ -241,25 +252,27 @@ def baseline(unit):
         "workers": {view.subject: _worker_facts(view) for view in unit.workers.values()},
         "dispatchers": {row.thread: [row.group_id, row.active, (unit.thread(row.thread) or {}).get("archived")]
                         for row in unit.scope.dispatchers},
-        "sessions": {row["id"]: [row["enabled"], row["schedule"]] for row in unit.sessions}}
+        "sessions": {row["id"]: [row["enabled"], row["schedule"]] for row in unit.sessions},
+        "deleted": unit.deleted, "pinned": is_pinned(unit)}
 
 
 def _same_manifest(before, after):
-    """Whether only the disposition of recorded resources moved to a finished one."""
+    """Whether only the disposition of recorded resources moved to a finished one. Cleanup may also decide to keep one."""
     if before is None or after is None:
         return before == after
     for kind in gitfacts.OWNED_KINDS:
         if len(before[kind]) != len(after[kind]):
             return False
         for old, new in zip(before[kind], after[kind]):
-            ended = new.get("disposition") in (*gitfacts.DONE, "closed")
+            ended = new.get("disposition") in (*gitfacts.DONE, *gitfacts.KEPT, "closed")
             if new != ({**old, "disposition": new["disposition"]} if ended else old):
                 return False
     return True
 
 
-def _worker_changes(before, after, cleaned):
-    """Changed fields of one Worker. `cleaned` are the cleanup runs of this confirmation."""
+def _worker_changes(before, after, cleaned, proven):
+    """Changed fields of one Worker. `cleaned` are the cleanup runs of this confirmation, and `proven` allows a new
+    archive."""
     fixed = ["items", "worktree", "threadWorktree", "class", "head", "branch"]
     if not cleaned:
         fixed += ["ownership", "stage", "children"]
@@ -272,8 +285,10 @@ def _worker_changes(before, after, cleaned):
         children = {row[0]: row for row in before["children"]}
         if any(row != children.get(row[0]) and row[1] != gitfacts.MISSING for row in after["children"]):
             found.append("children")
-    if before["archived"] and not after["archived"]:
+    if before["archived"] != after["archived"] and not (after["archived"] and proven):
         found.append("archived")
+    if after["sidebarGroup"] and not before["sidebarGroup"]:
+        found.append("sidebarGroup")
     # Exactly the cleanup runs may follow the confirmed run, without another one between or after them.
     count = before["runCount"] + len(cleaned)
     last = max(cleaned, key=lambda run: ordinal(run) or 0) if cleaned else before["latestRunId"]
@@ -298,10 +313,11 @@ def _group_changes(before, after, expected):
     return found
 
 
-def changes(before, unit, expected, cleaned):
+def changes(before, unit, expected, cleaned, archived):
     """[{subject, field}] for everything that differs from the baseline and is not a result of the plan.
 
-    `expected` maps each group ID to its command IDs, and `cleaned` maps each Worker to its new cleanup runs.
+    `expected` maps each group ID to its command IDs, `cleaned` maps each Worker to its new cleanup runs, and `archived`
+    has the Workers whose archive is proven.
     """
     after, found = baseline(unit), []
     for kind in ("groups", "workers"):
@@ -312,7 +328,7 @@ def changes(before, unit, expected, cleaned):
                                                           expected.get(name, {}))]
     for name in sorted(set(before["workers"]) & set(after["workers"])):
         found += [(name, item) for item in _worker_changes(before["workers"][name], after["workers"][name],
-                                                           cleaned.get(name, ()))]
+                                                           cleaned.get(name, ()), name in archived)]
     for kind in ("version1", "unbound"):
         if before[kind] != after[kind]:
             found.append((unit.scope.thread, kind))
@@ -325,6 +341,7 @@ def changes(before, unit, expected, cleaned):
         old, new = before["sessions"].get(name), after["sessions"].get(name)
         if not old or not new or old[1] != new[1] or new[0] and not old[0]:
             found.append((name, "sessions"))
+    found += [(name, "deleted") for name in sorted(set(before["deleted"]) ^ set(after["deleted"]))]
     return [{"subject": subject, "field": name} for subject, name in found]
 
 

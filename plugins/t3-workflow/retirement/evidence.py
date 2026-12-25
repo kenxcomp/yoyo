@@ -80,7 +80,8 @@ def _pull_requests(place):
         return
     for base in place.search_bases:
         yield _request("pr_search", layout.LOCAL, f"{place.branch}...{base}", "pull_request_list",
-                       {"query": f"head:{place.branch} base:{base}", "state": "all", "limit": 100},
+                       # The host cannot search for a branch. An empty search result would look like "no pull request".
+                       {"state": "all", "limit": 100},
                        ["gh", "pr", "list", "--head", place.branch, "--base", base, "--state", "all", "--limit", "100",
                         "--json", PR_FIELDS])
 
@@ -127,7 +128,10 @@ def _read_identity(result, request, _origin):
 
 
 def _read_thread(result, request, _origin):
+    """The thread, or None for one that the host has deleted."""
     require(isinstance(result, dict), "not a thread read")
+    if result.get("_tag") == "OrchestratorMcpFailure" and result.get("code") == "thread_not_found":
+        return None
     thread = _field(result, "thread", _is(dict))
     require(_field(thread, "threadId", _is(str)) == request["subject"], "the read shows another thread")
     for name in ("archived", "settled"):
@@ -201,9 +205,23 @@ def _read_pr(result, request, origin):
     return [found]
 
 
+def _listed(pages, subject):
+    """URLs of the rows of this branch and base in a complete `pull_request_list`. Its rows show no head commit."""
+    require(all(isinstance(page["pullRequests"], list) for page in pages), "invalid pull request page")
+    if any(_field(page, "nextCursor", _is(str, type(None))) is None for page in pages[:-1]) or pages[-1]["nextCursor"]:
+        raise Unusable("evidence_missing", "the list of pull requests is incomplete")
+    rows = [row for page in pages for row in page["pullRequests"]]
+    return {_field(row, "url", observations.is_text) for row in rows
+            if f"{_either(row, 'headBranch')}...{_either(row, 'baseBranch')}" == subject}
+
+
 def _read_pr_search(result, request, origin):
-    require(isinstance(result, list), "not a list of pull requests")
-    found = [_pull_request(row, origin) for row in result]
+    result = [result] if isinstance(result, dict) else result
+    require(isinstance(result, list) and all(isinstance(row, dict) for row in result), "not a list of pull requests")
+    pages = [row for row in result if "pullRequests" in row]
+    found = [_pull_request(row, origin) for row in result if "pullRequests" not in row]
+    if pages and _listed(pages, request["subject"]) - {pr["url"] for pr in found}:
+        raise Unusable("evidence_missing", "a listed pull request was not read with pull_request_read")
     require(all(f"{pr['branch']}...{pr['base']}" == request["subject"] for pr in found),
             "a pull request of another branch or base")
     return found
@@ -278,6 +296,9 @@ class Evidence:
     def get(self, kind, subject, environment=layout.LOCAL):
         return self.results.get((kind, environment, subject))
 
+    def is_deleted(self, key):
+        return self.results.get(("thread", *key), _ABSENT) is None
+
     def problem(self, code, kind, subject, text, environment=layout.LOCAL):
         self.results.pop((kind, environment, subject), None)
         self.problems.append((code, self.ids[kind, environment, subject], text))
@@ -297,7 +318,9 @@ def load(directory, wanted, command, thread, origin, *, used=(), after=None):
         try:
             found.results[key] = _read(Path(directory), request, found.collection, started, origin)
         except Unusable as exc:
-            found.problems.append((exc.code, request["id"], str(exc)))
+            # Nobody can read the messages of a deleted thread. The thread requests come first.
+            if request["kind"] != "messages" or not found.is_deleted(key[1:]):
+                found.problems.append((exc.code, request["id"], str(exc)))
     return found
 
 

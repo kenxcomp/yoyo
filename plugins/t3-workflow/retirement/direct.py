@@ -1,4 +1,5 @@
 """The marked cleanup message and receipt of Workers that no Dispatcher can clean: version 1 and closed groups."""
+import os
 import re
 
 from communication.contracts import decode, digest
@@ -61,9 +62,20 @@ def _receipt_failure(receipt, step, local):
         return "inputs_changed"
     if not receipt["gitStatusClean"] or receipt["headSha"] != before["head"]:
         return "cleanup_failed"
-    remaining = [path for path in receipt["removedWorktrees"]
-                 if gitfacts.path_class(path, local.common, local.registered) != gitfacts.MISSING]
+    # A deleted folder that Git still lists is not removed.
+    remaining = [path for path in receipt["removedWorktrees"] if os.path.realpath(path) in local.registered
+                 or gitfacts.path_class(path, local.common, local.registered) != gitfacts.MISSING]
     return "cleanup_failed" if remaining else None
+
+
+def _is_clean(view, head):
+    """Whether the worktree itself shows the end of the cleanup that the receipt reports."""
+    if view.tree_error or view.tree is None or view.tree["head"] != head or view.tree["changes"]:
+        return False
+    try:
+        return view.place.state is None or view.tree["stage"] == "cleaned-up" and not view.stage_reasons
+    except ValueError:
+        return False
 
 
 def outcome(unit, step):
@@ -98,7 +110,7 @@ def outcome(unit, step):
     failure = _receipt_failure(receipt, step, unit.local)
     if failure:
         return "failed", failure
-    if view.place.state and view.place.state["stage"] != "cleaned-up":
+    if not _is_clean(view, step["before"]["head"]):
         return "failed", "cleanup_failed"
     return "done", {"thread": key[1], "runId": run, "head": receipt["headSha"],
                     **{name: receipt[name] for name in (*LISTS, "diskFreeSummary")}}

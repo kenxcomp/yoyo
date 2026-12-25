@@ -2,7 +2,7 @@
 import os
 
 from communication import continuation, drift, transport
-from sidebar import archive, records
+from sidebar import archive, layout, records
 
 from . import gitfacts, scope as ownership
 
@@ -40,13 +40,19 @@ CATALOG = {
                            "Repair the named session file."),
     "schedule_unknown": (None, "A schedule wakes this Coordinator and no enabled session of the unit owns it.",
                          "Delete the schedule or bind it to another thread."),
+    "schedule_foreign": (None, "The schedule of this session is bound to another thread. It is never deleted.",
+                         "Disable the session, or bind the schedule to this Coordinator again."),
     "evidence_missing": (None, "Required evidence is missing or incomplete.", "Collect this request again."),
     "evidence_stale": (None, "The evidence is too old.", "Run scope and collect new evidence."),
     "evidence_invalid": (None, "The evidence is malformed or contradicts itself.", "Collect this request again."),
     "acceptance_invalid": (None, "The acceptance matches no blocker that allows a decision.",
                            "Use CODE:SUBJECT exactly as a current blocker shows it."),
+    "thread_deleted": (RETAIN, "The host no longer has the thread of this Worker.",
+                       "Save the work that its worktree still holds."),
     "worktree_dirty": (RETAIN, "The worktree has uncommitted or unignored files.", "Commit or remove them."),
     "worktree_missing": (RETAIN, "The worktree is gone and no cleanup is proven.", "Restore the worktree."),
+    "worktree_mismatch": (RETAIN, "The thread is attached to another checkout than its records name.",
+                          "Attach the thread to the recorded worktree."),
     "child_mismatch": (RETAIN, "A child worktree differs from the recorded branch or commit.",
                        "Correct the child worktree or its entry in the workflow state."),
     "child_dirty": (RETAIN, "A child worktree has uncommitted or unignored files.", "Save or remove them."),
@@ -73,6 +79,8 @@ CATALOG = {
     "open_command": (ABANDON, "The command is open.", "Let the Dispatcher finish or reject it."),
     "open_task": (ABANDON, "The task has unfinished work.", "Finish the task or let the Dispatcher reject it."),
     "open_decision": (ABANDON, "The decision has no answer.", "Answer the decision."),
+    "dispatcher_deleted": (ACKNOWLEDGE, "The host no longer has the thread of this Dispatcher.",
+                           "Accept the blocker. Nothing is left to archive."),
     "closed_group_item": (ACKNOWLEDGE, "The item stayed open in a closed group and cannot be finished there.",
                           "Accept the blocker after checking the item."),
     "coordinator_checkout_dirty": (ACKNOWLEDGE, "The checkout of the Coordinator has uncommitted or unignored files.",
@@ -151,12 +159,18 @@ class Evaluation:
         for schedule, bound in sorted((unit.schedules or {}).items()):
             if bound == thread and schedule not in owned:
                 self.add("schedule_unknown", schedule, "schedules", "it is bound to this Coordinator")
+            elif bound != thread and schedule in owned:
+                self.add("schedule_foreign", schedule, "schedules", f"it is bound to {bound or 'no thread'}")
 
     # ---- Workers ----
     def _worker(self, view):
         def add(code, evidence):
             self.add(code, view.subject, view.items[0].name, evidence)
 
+        if view.deleted:
+            # Nothing that a deleted thread has left can be cleaned, so only its retention is left to decide.
+            add("thread_deleted", "the host answers thread_not_found")
+            return
         if view.busy:
             add("thread_busy", f"status {view.thread['status']}, {view.thread['pendingRequestCount']} pending requests")
         if view.lost_message:
@@ -164,6 +178,9 @@ class Evaluation:
                                 f"{view.thread['latestRunId']}")
         if view.archived and not view.uncleaned and view.thread["latestRunId"] != view.run:
             add("archived_with_newer_run", f"the cleanup run is {view.run}, the last run {view.thread['latestRunId']}")
+        if view.thread and not view.archived and "worktree_mismatch" in archive.state_failures(
+                view.thread, view.key, None, view.worker.worktree):
+            add("worktree_mismatch", f"the thread shows {view.thread['worktreePath']}")
         if view.remote:
             self._remote(view, add)
             return
@@ -207,7 +224,8 @@ class Evaluation:
         for child in tree["children"]:
             # An entry whose folder is gone needs no removal. A kept one is never touched.
             if child["removable"] and child["class"] != gitfacts.MISSING:
-                same = child["class"] == gitfacts.VALID and [child["branch"], child["head"]] == child["recorded"]
+                # The workflow state records a detached worktree with an empty branch.
+                same = child["class"] == gitfacts.VALID and [child["branch"] or "", child["head"]] == child["recorded"]
                 if not same or child["disposition"] in gitfacts.DONE:
                     add("child_mismatch", child["path"])
                 elif child["changes"]:
@@ -350,6 +368,10 @@ class Evaluation:
         thread = self.unit.thread(dispatcher.thread)
         group = self.scope.repository.find(dispatcher.group_id)
         needed = dispatcher.active and ownership.is_active(group) and self.needs_cleanup(group)
+        if self.unit.evidence.is_deleted((layout.LOCAL, dispatcher.thread)):
+            self.add("dispatcher_deleted", dispatcher.thread, dispatcher.group_id, "the host answers thread_not_found")
+            if needed:
+                self.add("dispatcher_unavailable", dispatcher.thread, dispatcher.group_id, "it is deleted")
         if thread is None:
             return
         if needed and (thread["archived"] or not thread["activeRunId"] and self.unit.is_busy(dispatcher.thread)):
@@ -392,10 +414,14 @@ class Evaluation:
             self.add("evidence_invalid", name, name, str(exc))
 
 
+def has_queue(thread):
+    return bool(thread["pendingRequestCount"] or thread["activeRunId"] not in (None, thread["latestRunId"]))
+
+
 def activity(unit, thread, row, *, queued):
     """What keeps the Coordinator from ending besides its own active run. `queued` adds messages that wait for it."""
     found = []
-    if queued and (thread["pendingRequestCount"] or thread["activeRunId"] not in (None, thread["latestRunId"])):
+    if queued and has_queue(thread):
         found.append(f"{thread['pendingRequestCount']} pending requests")
     if row and (row["waitingForInput"] or row["pendingBackgroundTasks"]):
         found.append("waits for input or background tasks")

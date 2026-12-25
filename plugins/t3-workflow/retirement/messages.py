@@ -22,24 +22,32 @@ class Messages:
     runs: dict
     whole: bool      # nothing precedes the oldest item
 
-    def since(self, keep):
+    def since(self, keep, before=lambda item: True):
         """Items from the first one that `keep` accepts, or None when the read may miss some or a text is cut.
 
-        The read reaches far enough when it holds an item before the window or the start of the thread.
+        The read reaches far enough when it holds an item that `before` accepts ahead of the window, or the start of
+        the thread.
         """
         start = next((i for i, item in enumerate(self.items) if keep(item)), len(self.items))
         window = self.items[start:]
-        if start == 0 and not self.whole or any(item.get("textTruncated") is not False for item in window):
+        if (not self.whole and not any(before(item) for item in self.items[:start])
+                or any(item.get("textTruncated") is not False for item in window)):
             return None
         return window
 
+    def _from(self, first):
+        """Items from run number `first` onward. An item without a run says nothing about the runs before it."""
+        def number(item):
+            return ordinal(item.get("runId"))
+        return self.since(lambda item: (number(item) or 0) >= first, lambda item: number(item) is not None)
+
     def since_run(self, run_id):
         first = ordinal(run_id)
-        return None if first is None else self.since(lambda item: (ordinal(item.get("runId")) or 0) >= first)
+        return None if first is None else self._from(first)
 
     def after_run(self, run_id):
         last = ordinal(run_id) if run_id else 0
-        return None if last is None else self.since(lambda item: (ordinal(item.get("runId")) or 0) > last)
+        return None if last is None else self._from(last + 1)
 
 
 def parse(pages, thread):
@@ -76,6 +84,12 @@ def _is_code(item, code):
     return text_of(item).strip(" \t\r\n`") == code
 
 
+def _is_from_user(item):
+    """Whether the message carries the user's name. A scheduled prompt says nothing about what the user wants now."""
+    return (item["type"] == "user_message" and item.get("createdBy") == "user"
+            and not str(item.get("messageId")).startswith(SCHEDULED))
+
+
 def human_failure(messages, item):
     """Why this message does not count as written by a human just now, or None."""
     human = (item["type"] == "user_message" and item.get("visibility") == "local"
@@ -96,7 +110,10 @@ def confirmation(messages, code, active_run, used):
         window = messages.since_run(active_run) if active_run else messages.items if messages.whole else None
     if window is None:
         return None, "evidence_missing"
-    found = [item for item in window if _is_code(item, code) and (used is None or item["position"] > used)]
+    # Whatever the user wrote last holds.
+    ended = [item["position"] for item in window if _is_from_user(item) and not _is_code(item, code)]
+    after = max([*ended, -1 if used is None else used])
+    found = [item for item in window if _is_code(item, code) and item["position"] > after]
     reason = "confirmation_missing"
     for item in reversed(found):
         failure = human_failure(messages, item)

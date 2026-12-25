@@ -100,7 +100,7 @@ if [ "$MODE" != uninstall ]; then
            coordinator_hub/web/{app.js,index.html,style.css} \
            webpanel/{__init__,loopback}.py \
            sidebar/{__init__,archive,layout,observations,placement,records,tidy}.py \
-           retirement/{__init__,direct,evidence,execute,facts,gitfacts,ledger,messages,phases,plan,preflight,scope}.py \
+           retirement/{__init__,admission,direct,evidence,execute,facts,gitfacts,ledger,messages,phases,plan,preflight,scope}.py \
            recommendations/{__init__,cache,evidence,panel}.py \
            policy/{__init__,preferences,routing,dispatch,standard,test_gate,test_scope,tdd,invocation_error,stop_debt,stop_guard,hook_installer}.py \
            communication/{__init__,contracts,delivery,state,cards,store,evidence,group_outbox,group_store,groups,group_receipts,group_commands,group_cli,continuation,reconcile,transport,drift,kenotex_signal,watchdog}.py \

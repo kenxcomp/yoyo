@@ -33,9 +33,11 @@ Do this again before every `preflight`, `confirm` and `next`, always with a new 
 2. `python3 -B "$RETIRE" collect --thread "$T3CODE_THREAD_ID" --dir "$D"`. It runs the local reads itself.
 3. For each request in `missing`, make exactly the call in `tool` and `args`, save the raw result as
    `$D/raw/<id>.json`, then run `collect` again. Read every page of a listing or message view and save them as one array,
-   in the order in which you read them.
+   in the order in which you read them. For `pull_request_list`, also read each listed PR whose head and base branch are
+   those of the request's `subject` with `pull_request_read`, and append these results to the array.
 
-If a result cannot be read, go on without it. The CLI then names the missing evidence.
+If `t3_thread_read` answers `thread_not_found`, save that error object as the raw result: the thread was deleted. If any
+other result cannot be read, go on without it. The CLI then names the missing evidence.
 
 ## 1. Check
 

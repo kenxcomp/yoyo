@@ -19,6 +19,7 @@ from communication.contracts import digest
 from retirement import evidence, execute, facts, gitfacts, plan, preflight
 
 PR = "https://github.com/sample/repo/pull/7"
+NOT_FOUND = {"_tag": "OrchestratorMcpFailure", "code": "thread_not_found", "message": "No thread has this ID."}
 
 
 class UnitFixture(RetirementFixture):
@@ -33,6 +34,20 @@ class UnitFixture(RetirementFixture):
         else:
             result = execute.run_preflight(self.repo, args[2], args[4], list(args[6::2]))
         return json.loads(json.dumps(result))
+
+    def setUp(self):
+        super().setUp()
+        self.deleted = set()
+
+    def delete(self, thread, environment=LOCAL):
+        """The host forgets this thread. Only `t3_thread_read` still answers, with an error object."""
+        del self.host.threads[environment, thread]
+        self.deleted.add((environment, thread))
+
+    def answer(self, request):
+        if (request["environmentId"], request["subject"]) in self.deleted:
+            return dict(NOT_FOUND) if request["kind"] == "thread" else None
+        return super().answer(request)
 
     def edit(self, gid, change):
         """Damage or reshape a group record in a way that no workflow command offers."""
@@ -136,6 +151,14 @@ class Ownership(UnitFixture):
         self.version1(state=True)
         self.assertEqual(self.preflight()["verdict"], "clean")
         self.flow_record("lead-2", task="theirs", worker=WORKER)
+        self.assertIn(("shared_thread", WORKER), self.blocked())
+
+    def test_an_orphan_of_another_coordinators_group_shares_the_worker(self):
+        self.version1(state=True)
+        other = self.bootstrap(lead="lead-2", dispatcher="dispatcher-2")
+        self.assertEqual(self.preflight()["verdict"], "clean")
+        # The archive predicate refuses every thread that such a record names, so the plan must not promise an archive.
+        self.flow_record(self.record(other)["groupScopeId"], gid=other, task="theirs", worker=WORKER)
         self.assertIn(("shared_thread", WORKER), self.blocked())
 
     def test_a_dispatcher_needs_its_start_record(self):
@@ -244,6 +267,35 @@ class EvidenceSources(UnitFixture):
         self.assertEqual(set(found.get("listing", "*")), {LEAD, DISPATCHER, WORKER})
         self.assertEqual([row["state"] for row in found.get("pr_search", "feat/task...main")], ["merged"])
 
+    def test_a_listed_pull_request_must_be_read_too(self):
+        """`pull_request_list` finds no branch and shows no head commit."""
+        read = {**SHAPES["mcpPr"], "headBranch": "feat/task"}
+        row = {name: value for name, value in read.items() if name != "headSha"}
+        other = {**row, "url": row["url"] + "2", "headBranch": "feat/other"}
+
+        def page(*rows, cursor=None):
+            return {"pullRequests": list(rows), "truncated": cursor is not None, "nextCursor": cursor}
+        for result, count in (([page(other)], 0), ([page(other, cursor="1"), page(row), read], 1)):
+            found = self.load(lambda request, e: e.update(result=result) if request["kind"] == "pr_search" else None)
+            self.assertEqual((found.problems, len(found.get("pr_search", "feat/task...main"))), ([], count))
+        cases = [([page(row)], ["evidence_missing"]), ([page(other, cursor="1")], ["evidence_missing"]),
+                 ([page(other), page(row), read], ["evidence_missing"]), ([page(other), {}], ["evidence_missing"]),
+                 ([page(7)], ["evidence_invalid"]), ([{"pullRequests": 7, "nextCursor": None}], ["evidence_invalid"])]
+        for number, (result, codes) in enumerate(cases):
+            with self.subTest(case=number):
+                self.assertEqual(self.problems("pr_search", lambda e: e.update(result=result)), codes)
+
+    def test_a_recorded_url_names_the_pull_request_itself(self):
+        def urls(*found):
+            state = {"crState": {"prUrl": found[0]}}
+            items = [SimpleNamespace(flow={"completedPublication": {"prUrl": url}}, use=None) for url in found[1:]]
+            return facts._recorded_urls(SimpleNamespace(items=items), state, self.local.origin)
+        self.assertEqual(urls(PR + "/files", PR, PR + "#issuecomment-1", PR + "?w=1"), [PR])
+        self.assertEqual(urls("https://github.com/sample/repo/tree/pull", PR + "x", 7, None), [])
+        self.assertEqual(urls("https://github.com/other/repo/pull/7"), [])
+        self.assertEqual(facts._PR_URL.fullmatch("https://github.com/pull/5/pull/7/files")[1],
+                         "https://github.com/pull/5/pull/7")
+
     def test_envelope_rules_hold_for_every_kind(self):
         def later(seconds):
             return evidence.iso(evidence.now() + timedelta(seconds=seconds))
@@ -338,6 +390,24 @@ class EvidenceSources(UnitFixture):
         for status, code in (("failed", "evidence_invalid"), (None, "evidence_missing")):
             plan_ = self.preflight(evidence=self.evidence(mutate=change(status)))
             self.assertEqual({row["code"] for row in plan_["blockers"]}, {code}, plan_["blockers"])
+
+    def test_a_deleted_thread_is_a_definite_result(self):
+        def answer(result):
+            return lambda request, e: e.update(result=result) if request["subject"] == WORKER else None
+        found = self.load(answer(NOT_FOUND))
+        self.assertEqual((found.problems, found.get("thread", WORKER)), ([], None))
+        self.assertEqual([found.is_deleted((LOCAL, thread)) for thread in (WORKER, DISPATCHER, "unknown")],
+                         [True, False, False])
+        for result in ({**NOT_FOUND, "code": "forbidden"}, {"code": "thread_not_found"}, {"error": "thread_not_found"}):
+            problems = self.load(answer(result)).problems
+            self.assertEqual([code for code, _request, _text in problems], ["evidence_missing"])
+        # The listing still shows the thread, and this running thread cannot be a deleted one.
+        for thread in (WORKER, LEAD):
+            def change(request, envelope, thread=thread):
+                if (request["kind"], request["subject"]) == ("thread", thread):
+                    envelope["result"] = NOT_FOUND
+            plan_ = self.preflight(evidence=self.evidence(mutate=change))
+            self.assertIn("evidence_invalid", {row["code"] for row in plan_["blockers"]})
 
     def test_collect_wraps_saved_results_and_local_reads(self):
         directory = self.tmp / "collected"
@@ -527,6 +597,9 @@ class Blockers(UnitFixture):
         (child / "new.txt").write_text("new")
         self.assert_blocker("child_dirty", WORKER, "retain", among={"child_dirty"})
         (child / "new.txt").unlink()
+        self.git("checkout", "-q", "--detach", at=child)
+        self.edit_state(path, lambda state: state["ownership"]["replaySlots"][0].update(branch=""))
+        self.assertEqual(self.preflight()["verdict"], "clean")
         self.commit(child, "moved.txt")
         self.assert_blocker("child_mismatch", WORKER, "retain", among={"child_mismatch"})
 
@@ -720,6 +793,41 @@ class Blockers(UnitFixture):
         self.assert_blocker("session_enabled", session, "include")
         self.assert_blocker("schedule_unknown", "unknown")
 
+    def test_a_schedule_of_another_thread_is_never_deleted(self):
+        session = self.session(self.unit(), schedule="patrol")
+        for thread in ("another", None):
+            self.host.schedules[0]["boundThreadId"] = thread
+            self.assert_blocker("schedule_foreign", "patrol", among={"session_enabled", "schedule_foreign"})
+            unit = SimpleNamespace(workers={}, sessions=[{"id": session, "enabled": True, "schedule": "patrol"}],
+                                   schedules={"patrol": thread}, own_key=(LOCAL, LEAD), row=lambda key: None,
+                                   scope=SimpleNamespace(thread=LEAD, groups=[], dispatchers=[]))
+            self.assertNotIn("delete-schedule", [step.step for step in plan.steps(unit, frozenset())])
+
+    def test_a_worker_in_another_checkout(self):
+        self.member(self.unit())
+        self.host.thread(WORKER)["worktreePath"] = str(self.tmp / "elsewhere")
+        self.assert_blocker("worktree_mismatch", WORKER, "retain", among={"worktree_mismatch"})
+        self.clean(f"worktree_mismatch:{WORKER}")
+        self.host.call("t3_thread_organize", {"action": "archive", "threadId": WORKER})
+        self.assertNotIn(("worktree_mismatch", WORKER), self.rows())
+
+    def test_deleted_threads(self):
+        gid = self.unit()
+        self.member(gid)
+        self.delete(DISPATCHER)
+        # The cleanup still needs a Dispatcher, so the group has to rotate first.
+        self.assert_blocker("dispatcher_unavailable", DISPATCHER,
+                            among={"dispatcher_unavailable", "dispatcher_deleted"})
+        self.delete(WORKER)
+        self.assert_blocker("thread_deleted", WORKER, "retain",
+                            among={"thread_deleted", "dispatcher_deleted", "dispatcher_unavailable"})
+        rows = self.rows(f"thread_deleted:{WORKER}")
+        self.assertEqual(set(rows), {("dispatcher_deleted", DISPATCHER)})
+        self.assertEqual(rows["dispatcher_deleted", DISPATCHER]["decisions"], ["acknowledge"])
+        shown = self.clean(f"thread_deleted:{WORKER}", f"dispatcher_deleted:{DISPATCHER}")["dryRun"]
+        self.assertEqual([step["step"] for step in shown["actions"]], ["close-group", "deliver-summary", "archive-self"])
+        self.assertEqual([row["lane"] for row in shown["threads"]], ["archive-only", "retained", "none"])
+
     def test_a_damaged_session_blocks_and_a_foreign_one_does_not(self):
         gid = self.unit()
         self.session(gid)
@@ -781,13 +889,13 @@ class Blockers(UnitFixture):
 class PlanFacts(unittest.TestCase):
     """The comparison of a unit with its confirmed facts."""
 
-    WORKER = {"items": ["g/a"], "archived": False, "latestRunId": "r:ordinal:3", "runCount": 3, "worktree": "/w",
-              "class": "valid", "threadWorktree": "/w", "head": "1", "branch": "b", "stage": "completed",
+    WORKER = {"items": ["g/a"], "archived": False, "sidebarGroup": False, "latestRunId": "r:ordinal:3", "runCount": 3,
+              "worktree": "/w", "class": "valid", "threadWorktree": "/w", "head": "1", "branch": "b", "stage": "completed",
               "ownership": {**dict.fromkeys(gitfacts.OWNED_KINDS, []), "replaySlots": [{"id": 1, "disposition": "x"}]},
               "children": [["/c", "valid", "t", "1"]]}
 
-    def worker(self, cleaned=(), **changes):
-        return plan._worker_changes(self.WORKER, {**deepcopy(self.WORKER), **changes}, cleaned)
+    def worker(self, cleaned=(), proven=False, **changes):
+        return plan._worker_changes(self.WORKER, {**deepcopy(self.WORKER), **changes}, cleaned, proven)
 
     def owned(self, **changes):
         rows = [{"id": 1, "disposition": "x", **changes}]
@@ -798,8 +906,12 @@ class PlanFacts(unittest.TestCase):
         done = {**run, "stage": "cleaned-up", "ownership": self.owned(disposition="cleaned"),
                 "children": [["/c", "missing", None, None]]}
         self.assertEqual(self.worker(), [])
-        self.assertEqual(self.worker(archived=True), [])
+        # An archive needs the proof of its own step or of the archive predicate.
+        self.assertEqual(self.worker(archived=True), ["archived"])
+        self.assertEqual(self.worker(archived=True, proven=True), [])
         self.assertEqual(self.worker(["r:ordinal:4"], **done), [])
+        for kept in gitfacts.KEPT:
+            self.assertEqual(self.worker(["r:ordinal:4"], **{**done, "ownership": self.owned(disposition=kept)}), [])
         self.assertEqual(self.worker(**done), ["ownership", "stage", "children", "runs"])
         self.assertEqual(self.worker(["r:ordinal:4"], **{**done, "latestRunId": "r:ordinal:5", "runCount": 5}), ["runs"])
         # A second run that an archive cancelled leaves only its number.
@@ -809,7 +921,12 @@ class PlanFacts(unittest.TestCase):
         self.assertEqual(self.worker(["r:ordinal:4"], **{**done, "ownership": self.owned(id=2)}), ["ownership"])
         self.assertEqual(self.worker(["r:ordinal:4"], **{**done, "children": [["/new", "valid", "t", "1"]]}), ["children"])
         self.assertEqual(self.worker(["r:ordinal:4"], **{**done, "children": [["/c", "valid", "t", "2"]]}), ["children"])
-        self.assertEqual(plan._worker_changes({**self.WORKER, "archived": True}, self.WORKER, ()), ["archived"])
+        for proven in (False, True):
+            before = {**self.WORKER, "archived": True}
+            self.assertEqual(plan._worker_changes(before, self.WORKER, (), proven), ["archived"])
+        # The plan has a step for a Worker that leaves its sidebar group, and none for one that joins a group.
+        self.assertEqual(self.worker(sidebarGroup=True), ["sidebarGroup"])
+        self.assertEqual(plan._worker_changes({**self.WORKER, "sidebarGroup": True}, self.WORKER, (), False), [])
 
     def test_a_group_may_only_change_by_the_expected_command(self):
         before = {"status": "active", "epoch": 1, "targetRef": "t", "dispatcher": "d", "commands": {"old": ["x", "completed"]},

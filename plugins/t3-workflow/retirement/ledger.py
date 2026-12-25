@@ -6,7 +6,7 @@ import os
 
 DIRECTORY = "t3-coordinator-cleanup-v1"
 FIELDS = {"version", "revision", "thread", "repository", "confirmation", "plan", "outstanding", "proofs", "summary",
-          "usedCollections", "usedMessage", "deletedSchedules", "retry", "halt", "completed", "seal"}
+          "usedCollections", "usedMessage", "deletedSchedules", "archived", "retry", "halt", "completed", "seal"}
 
 
 class Damaged(ValueError):
@@ -49,7 +49,7 @@ def new(common, thread, previous):
     return {"version": 1, "revision": kept["revision"], "thread": thread, "repository": digest(str(common)),
             "confirmation": None, "plan": None, "outstanding": None, "proofs": kept["proofs"], "summary": None,
             "usedCollections": kept["usedCollections"], "usedMessage": kept["usedMessage"],
-            "deletedSchedules": [], "retry": None, "halt": None, "completed": False, "seal": ""}
+            "deletedSchedules": [], "archived": [], "retry": None, "halt": None, "completed": False, "seal": ""}
 
 
 def save(common, thread, data, *, expected):

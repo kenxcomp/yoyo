@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 from functools import cached_property
 import os
+import re
 
 from communication import continuation
 from communication.contracts import validate
@@ -12,6 +13,7 @@ from . import evidence, gitfacts, scope as ownership
 from .messages import ordinal
 
 REMOTE = "remote"
+_PR_URL = re.compile(r"(https://[^/]+/[^/]+/.+?/(?:pull|pulls|pull-requests|merge_requests)/[0-9]+)(?:[/?#].*)?")
 
 
 @dataclass
@@ -32,7 +34,10 @@ def _short(ref):
 
 
 def _recorded_urls(worker, state, origin):
-    """PR URLs of this repository that the records name, the newest record first."""
+    """PR URLs of this repository that the records name, the newest record first.
+
+    A recorded URL may point to a tab or comment of the PR. One without a PR number names no PR.
+    """
     found = [((state or {}).get("crState") or {}).get("prUrl")]
     for item in worker.items:
         for source in (item.flow, item.use.entry if item.use else {}):
@@ -40,8 +45,9 @@ def _recorded_urls(worker, state, origin):
                     *reversed(source.get("settledPublications") or [])]
             found += [row.get("prUrl") for row in rows if isinstance(row, dict)]
     # The records come from several writers, so a value of another type names no PR.
-    return [url for url in dict.fromkeys(url for url in found if isinstance(url, str)) if origin
-            and continuation.is_valid_pr_url(url) and gitfacts.hosted_repository(url) == origin]
+    named = [_PR_URL.fullmatch(url) for url in found if isinstance(url, str) and continuation.is_valid_pr_url(url)]
+    return [url for url in dict.fromkeys(match[1] for match in named if match)
+            if origin and gitfacts.hosted_repository(url) == origin]
 
 
 def _place(worker, common, registered, origin):
@@ -118,6 +124,10 @@ class WorkerView:
     @property
     def archived(self):
         return bool(self.thread and self.thread["archived"])
+
+    @property
+    def deleted(self):
+        return self.unit.evidence.is_deleted(self.key)
 
     @property
     def busy(self):
@@ -223,6 +233,11 @@ class Unit:
     def thread(self, thread):
         return self.evidence.get("thread", thread)
 
+    @property
+    def deleted(self):
+        """Subjects of the owned threads that the host no longer has."""
+        return sorted(ownership.subject(key) for key in self.scope.owned_keys if self.evidence.is_deleted(key))
+
     def is_busy(self, thread):
         found = self.thread(thread)
         return bool(found and _is_busy(found, self.row((layout.LOCAL, thread))))
@@ -232,6 +247,9 @@ class Unit:
         for key in sorted(self.scope.owned_keys):
             environment, thread = key
             found, rows = self.evidence.get("thread", thread, environment), self.evidence.get("listing", "*", environment)
+            if self.evidence.is_deleted(key) and (key == self.own_key or thread in (rows or {})):
+                self.evidence.problem("evidence_invalid", "thread", thread,
+                                      "the thread read shows a deleted thread that still exists", environment)
             if not found or rows is None:
                 continue
             row = rows.get(thread)

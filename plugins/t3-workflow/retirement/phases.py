@@ -4,7 +4,7 @@ from communication.contracts import ROOT, digest
 from communication.group_store import TERMINAL_COMMAND_STATUSES, load_frozen_command
 from sidebar import archive, layout
 
-from . import direct, gitfacts, scope as ownership
+from . import direct, gitfacts, preflight, scope as ownership
 
 FLOW = str(ROOT / "scripts/t3-flow.py")
 AUTONOMOUS = str(ROOT / "scripts/t3-autonomous-state.sh")
@@ -30,9 +30,9 @@ def wait(reason, subject=None):
     return Stop("wait", reason, subject)
 
 
-def command_id(confirmation, item):
+def command_id(confirmation, subject):
     """Stable within one confirmation, so that a replay after a crash creates no second command."""
-    return f"retire-{digest([confirmation['id'], item.name])[:32]}"
+    return f"retire-{digest([confirmation['id'], subject])[:32]}"
 
 
 def expected_commands(unit, confirmation):
@@ -41,7 +41,7 @@ def expected_commands(unit, confirmation):
     for view in unit.workers.values():
         for item in view.items:
             if item.group:
-                found.setdefault(item.scope_name, {})[command_id(confirmation, item)] = item.task_id
+                found.setdefault(item.scope_name, {})[command_id(confirmation, item.name)] = item.task_id
     return found
 
 
@@ -60,12 +60,16 @@ def _thread_before(thread):
 def _settle_task(unit, step, ledger):
     view, item = step.target
     confirmation = ledger["confirmation"]
-    name = command_id(confirmation, item)
+    name = command_id(confirmation, item.name)
     command = {"version": 1, "groupId": item.scope_name, "targetRef": item.group["targetRef"], "commandId": name,
                "op": "task.settle", "authSource": "user-confirmed",
                "evidenceRef": f"coordinator-cleanup:{confirmation['id']}", "taskId": item.task_id,
                "workerThreadId": view.key[1]}
     payload = {"worktreePath": view.place.path, "archiveBy": "lead", "inputDigest": gitfacts.input_digest(view.tree)}
+    stored = unit.scope.repository.envelopes.get((item.scope_name, name))
+    if stored:
+        # A repetition must be the same command, and its Worker compares the inputs with the first one.
+        command, payload = stored["command"], stored["payload"]
     return _command(step, ["python3", "-B", FLOW, "group", "submit", "--file", "{command}", "--payload", "{payload}",
                            "--lead", unit.scope.thread, "--deliver"],
                     {"commandId": name, "inputDigest": payload["inputDigest"]},
@@ -84,16 +88,38 @@ def _send_cleanup(unit, step, ledger):
         "head": view.tree["head"], "latestRunId": view.thread["latestRunId"], "inputDigest": inputs})
 
 
-def _archive_worker(unit, step, _ledger):
-    view = step.target
+def _answered(unit, view):
+    """Reasons of the archive predicate that come only from tasks whose cleanup is proven outside of their records."""
+    repository, found = unit.scope.repository, set()
+    # The predicate knows no version 1 Worker, so each of its records is an orphan there.
+    if all(row["version"] == 1 and row["coordinator"] == unit.scope.thread for row in repository.orphans
+           if (layout.LOCAL, row.get("thread")) == view.key):
+        found.add("orphan_record")
+    proven = [item.use for item in view.items if item.name in unit.proofs and item.name in view.runs]
+    failing = [use for use in repository.uses if view.key in use.threads and archive.cleanup_failures(use)]
+    if not view.uncleaned and all(any(use is row for row in proven) for use in failing):
+        found |= preflight.CLEARED
+    return found
+
+
+def archive_failures(unit, view):
+    """Why the archive predicate does not accept this cleaned Worker."""
     last = next(item for item in view.items if view.runs.get(item.name) == view.run)
+    missing = None if view.row else "thread_not_listed"
     if last.use and last.use.intent.get("cleanupRunId") == view.run:
-        reasons = archive.worker_failures(unit.scope.repository, [], view.key, last.use, view.thread, view.row, None)
+        reasons = archive.worker_failures(unit.scope.repository, [], view.key, last.use, view.thread, view.row, missing)
     else:
         reasons = archive.state_failures(view.thread, view.key, view.run, view.worker.worktree)
-        reasons += archive.row_failures(view.row, view.run, alone=False)
+        reasons += [missing] if missing else archive.row_failures(view.row, view.run, alone=False)
+    answered = _answered(unit, view)
+    return [code for code in dict.fromkeys(reasons) if code not in answered]
+
+
+def _archive_worker(unit, step, _ledger):
+    view = step.target
+    reasons = archive_failures(unit, view)
     if reasons:
-        raise halt("archive_unproven", step.subject, "Failed checks: " + ", ".join(dict.fromkeys(reasons)))
+        raise halt("archive_unproven", step.subject, "Failed checks: " + ", ".join(reasons))
     return _host(step, layout.organize("archive", view.key[1], view.key[0]), _thread_before(view.thread))
 
 
@@ -221,12 +247,32 @@ def is_reached(unit, step):
 
 
 # ---- work of others ----
+def is_unsent(unit, subject, name):
+    """Whether a submitted cleanup still waits for the Dispatcher to be woken."""
+    group = unit.scope.repository.find(subject.partition("/")[0])
+    return bool(group) and any(row.get("kind") == "command.wake" and row.get("commandId") == name
+                               for row in transport.select_deliverable_outbox(group))
+
+
+def forget_unsent(unit, ledger):
+    """Evaluate the unit as it was before a cleanup was submitted whose wake never left, so that it is issued again.
+
+    The stored retry marks it, because a wait can lie between the interruption and the repetition.
+    """
+    step, subject = ledger["retry"] or (None, None)
+    name = command_id(ledger["confirmation"], subject)
+    if step == "settle-task" and is_unsent(unit, subject, name):
+        group = unit.scope.repository.find(subject.partition("/")[0])
+        del group["commands"][name]
+        group["outbox"] = [row for row in group["outbox"] if row.get("commandId") != name]
+
+
 def background(unit, confirmation):
     """Wait for a submitted cleanup, or halt with the reason of its failure."""
     expected = expected_commands(unit, confirmation)
     for view in unit.workers.values():
         for item in view.items:
-            name = command_id(confirmation, item)
+            name = command_id(confirmation, item.name)
             command = ((item.group or {}).get("commands") or {}).get(name)
             if command:
                 _cleanup(unit, view, item, name, command)

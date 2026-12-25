@@ -86,7 +86,8 @@ the Coordinator's repository. A message action is
 
 Execute the action once, unchanged. Then call `scope` and `collect` again, and `next` with `--result ok` or
 `--result refused`. A command counts as refused when it exits with an error. Omit `--result` if no answer was seen, and for
-a message action, which has no answer.
+a message action, which has no answer. `next` stores a reported result before it reads the evidence. A later call without
+`--result` for the same step uses the stored one, so an evidence problem never loses a refusal.
 
 ### `status`
 
@@ -118,19 +119,23 @@ An evidence file:
 | Kind | Subject | Result |
 | --- | --- | --- |
 | `identity` | T | One `t3_thread_list` page. Only `currentThreadId` is used |
-| `thread` | thread ID | `t3_thread_read` or `t3 thread show --json`. Only `thread` is used |
+| `thread` | thread ID | `t3_thread_read` or `t3 thread show --json`. Only `thread` is used. For a deleted thread the error object of `t3_thread_read` with the code `thread_not_found` |
 | `listing` | project ID, or `*` for all projects | The array of `t3 thread list --json`, one `t3_thread_list` page or an array of all pages, subagents included |
 | `schedules` | T | `{"tasks": []}` of `list_scheduled_tasks` |
 | `pr` | PR URL | One PR object |
-| `pr_search` | `<branch>...<base>` | Array of PR objects with exactly this head branch and base, any state |
+| `pr_search` | `<branch>...<base>` | Array of PR objects with exactly this head branch and base, any state. Or an array of every `pull_request_list` page, followed by the `pull_request_read` result of each listed PR with this branch and base |
 | `messages` | thread ID | Array of `t3_thread_read` pages of the view `messages`, newest page first |
 
 A PR object is accepted in the `gh` form (`url`, `state`, `baseRefName`, `headRefName`, `headRefOid`) and in the
 `pull_request_read` form (`url`, `state`, `baseBranch`, `headBranch`, `headSha`, `repository`). States are compared without
 case. The PR must belong to the repository of the `origin` remote.
 
+A `thread_not_found` error is a definite result and no missing evidence. It contradicts a listing that shows the thread
+(`evidence_invalid`). `t3 thread show` prints only text for a deleted thread, so `collect` leaves the request in `missing`.
+Any other error is no result.
+
 **Collect.** `collect` creates `collection.json` when it is absent or older than the limit, runs the allowlisted local
-reads (`t3 thread show`, `t3 thread list`, `gh pr view`, `gh pr list`) and wraps every file in `D/raw`, whose modification
+reads (`t3 thread show`, `gh pr view`, `gh pr list`) and wraps every file in `D/raw`, whose modification
 time counts as the observation time. It prints
 `{"collection": {}, "written": ["<requestId>"], "missing": [<request>]}`. Save the missing results in `D/raw` and run it
 again.
@@ -162,10 +167,10 @@ record item, a session ID, a schedule ID, a request ID or a record file name.
 
 | Decision | Codes |
 | --- | --- |
-| none (fix) | `identity_mismatch`, `records_unreadable`, `record_contradiction`, `shared_thread`, `orphan_record`, `worktree_foreign`, `thread_busy`, `coordinator_busy`, `dispatcher_unavailable`, `launch_unbound` (active group), `receipt_unconsumed` (active group), `refresh_pending`, `group_drift`, `session_unreadable`, `schedule_unknown`, `evidence_missing`, `evidence_stale`, `evidence_invalid`, `acceptance_invalid` |
-| `retain` | `worktree_dirty`, `worktree_missing`, `child_mismatch`, `child_dirty`, `merge_unproven`, `commits_after_merge`, `target_unproven`, `pr_open`, `pr_closed_unmerged`, `stage_unfinished`, `state_missing`, `remote_cleanup_required`, `mixed_cleanup_lanes`, `worker_reached`, `lost_message`, `archived_with_newer_run`, `archived_with_leftovers`, `archived_cleanup_unknown` |
+| none (fix) | `identity_mismatch`, `records_unreadable`, `record_contradiction`, `shared_thread`, `orphan_record`, `worktree_foreign`, `thread_busy`, `coordinator_busy`, `dispatcher_unavailable`, `launch_unbound` (active group), `receipt_unconsumed` (active group), `refresh_pending`, `group_drift`, `session_unreadable`, `schedule_unknown`, `schedule_foreign`, `evidence_missing`, `evidence_stale`, `evidence_invalid`, `acceptance_invalid` |
+| `retain` | `thread_deleted`, `worktree_dirty`, `worktree_missing`, `worktree_mismatch`, `child_mismatch`, `child_dirty`, `merge_unproven`, `commits_after_merge`, `target_unproven`, `pr_open`, `pr_closed_unmerged`, `stage_unfinished`, `state_missing`, `remote_cleanup_required`, `mixed_cleanup_lanes`, `worker_reached`, `lost_message`, `archived_with_newer_run`, `archived_with_leftovers`, `archived_cleanup_unknown` |
 | `abandon-at-close` | `open_command`, `open_task`, `open_decision` (active group) |
-| `acknowledge` | `closed_group_item`, `receipt_unconsumed` (closed group), `launch_unbound` (closed group or version 1), `coordinator_checkout_dirty`, `coordinator_commits_unpushed` |
+| `acknowledge` | `dispatcher_deleted`, `closed_group_item`, `receipt_unconsumed` (closed group), `launch_unbound` (closed group or version 1), `coordinator_checkout_dirty`, `coordinator_commits_unpushed` |
 | `include` | `session_enabled` |
 
 - An acceptance is `CODE:SUBJECT` exactly as the blocker shows it. One that matches no current blocker, or a blocker without
@@ -177,7 +182,10 @@ record item, a session ID, a schedule ID, a request ID or a record file name.
   Without it, `worker_reached` stays a blocker for the Worker.
 - `open_task` covers an open task and any unfinished work beside a closed status.
 - `session_enabled` has the session ID as subject and covers its bound schedule. A schedule that is bound to the
-  Coordinator and to no owned session is `schedule_unknown`.
+  Coordinator and to no owned session is `schedule_unknown`. The schedule of an enabled owned session that is bound to
+  another thread is `schedule_foreign`, with the schedule ID as subject. It is never deleted.
+- `worktree_mismatch`: the unarchived Worker is attached to another checkout than its records name.
+- `thread_deleted` is a Worker and `dispatcher_deleted` a Dispatcher that the host no longer has. Neither gets a host call.
 - `coordinator_checkout_dirty` and `coordinator_commits_unpushed` have the Coordinator's thread ID as subject.
 
 ## 5. Steps
@@ -203,11 +211,20 @@ lane; `ungroup-worker` only from a sidebar group other than the Background group
 Worker gets `settle-worker` only when it is not settled. Phase B has every `delete-schedule`, then every `disable-session`,
 then `close-group` per active group, each sorted by subject. Phase C is sorted by thread ID. Phase D is `deliver-summary`,
 `unpin-self` only for a pinned thread, `archive-self`. `unarchive-worker` and `unarchive-dispatcher` are never planned, so
-the Dry-Run does not list them. An archived or retained thread and a closed group get no step.
+the Dry-Run does not list them. An archived, retained or deleted thread and a closed group get no step.
 
 **Allowed changes.** Besides the results of the steps, the acknowledged terminal milestone of a `settle-task` command and
 the run that it starts in the Coordinator are expected. While that milestone or the command's wake is not acknowledged,
 or the Dispatcher runs, the answer is `wait` with `dispatcher_working`.
+
+A Worker that somebody else archived meanwhile is accepted only when it was already cleaned and the archive has the same
+proof that `archive-worker` needs. A Worker that left its sidebar group and a Coordinator that is no longer pinned are
+accepted. A Worker that joined another sidebar group voids the confirmation, because the confirmed plan has no step for it. So does
+a Coordinator that is newly pinned when phase D begins. A tidy between the steps may pin it for a while.
+
+A message that is queued in the Coordinator gives `wait` with `message_queued` before every step of phases A to C. The user
+may use it to cancel. A pending `unarchive-worker`, `unarchive-dispatcher` or `disable-session` after a failed deletion does
+not wait. Such a step also survives an interrupted run: it is returned once more when its result was not seen.
 
 **Race during an archive.** If a message arrived between the read and the call, the next answer is `unarchive-worker` or
 `unarchive-dispatcher`, and after it `halt` with `new_run`. A message that an earlier archive cancelled gives
@@ -221,7 +238,9 @@ summary again with a new code.
 **`settle-task`.** The command is `task.settle` with `authSource: "user-confirmed"`,
 `evidenceRef: "coordinator-cleanup:<confirmationId>"`, the task and the bound Worker. The payload is
 `{"worktreePath": "…", "archiveBy": "lead", "inputDigest": "<64 hex>"}`. `commandId` is derived from the confirmation, the
-group and the task. If the command output has `delivery.fallback`, forward each `hostCall` and run its `ackCommand`.
+group and the task. If the command output has `delivery.fallback`, forward each `hostCall` and run its `ackCommand`. If the
+issuing run ended without an answer, the command is still queued and its wake is not acknowledged, the Dispatcher never got
+it. `next` then returns the identical command once more, which prints the same `delivery.fallback` again.
 
 **`send-cleanup`.** `args` has `threadId`, `mode: "queue"`, a stored `clientRequestId` and `message`:
 
@@ -242,10 +261,12 @@ followed by the receipt instructions. The Worker ends that run with one JSON obj
  "diskFreeSummary": "…", "summary": "…"}
 ```
 
-All fields are required and no other field is allowed.
+All fields are required and no other field is allowed. The receipt alone proves nothing: the worktree must still be at the
+expected HEAD and clean, an existing workflow state must be `cleaned-up` without open resources, and every removed worktree
+must be gone from the disk and from Git's list. Otherwise the answer is `cleanup_failed`.
 
-**`wait` reasons.** `cleanup_running`, `dispatcher_working`, `issuing_run_active`, `refresh_pending` and
-`summary_reply`.
+**`wait` reasons.** `cleanup_running`, `dispatcher_working`, `issuing_run_active`, `message_queued`, `refresh_pending`
+and `summary_reply`.
 
 **`halt` reasons.** Evidence codes; `no_confirmation`, `ledger_damaged`; and with `final: true`: `confirmation_void`,
 `action_refused`, `cleanup_failed`, `cleanup_receipt_missing`, `cleanup_ambiguous`, `inputs_changed`, `result_unknown`,
@@ -269,7 +290,8 @@ Checked against T3 Code 0.1.17. A message counts as written by a human only when
    edit a queued message without changing its origin.
 
 The whole message, without surrounding white space and backticks, must be the code. Otherwise a reply that quotes or
-rejects the code could count as consent. The codes are `confirmation_missing` (no message is the code),
+rejects the code could count as consent. A later message of the user (`createdBy: "user"`, scheduled prompts excepted) that is
+not the code withdraws it. The codes are `confirmation_missing` (no message is the code, or it was withdrawn),
 `confirmation_not_human` (rule 1 to 3) and `confirmation_queued` (rule 4: ask the user to send it again while this thread is
 idle). An answer to an interactive question does not count.
 

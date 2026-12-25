@@ -248,10 +248,16 @@ def _claims(scope):
             elif role.kind == records.LEGACY and key[1] != scope.thread:
                 scope.problem("shared_thread", name, name, "this thread is itself a version 1 Coordinator")
         for record in scope.repository.orphans:
-            if (record["version"] == 1 and record["coordinator"] != scope.thread and record.get("thread") == key[1]
-                    and key[0] == layout.LOCAL):
+            if key != (layout.LOCAL, record.get("thread")):
+                continue
+            if record["version"] == 1 and record["coordinator"] != scope.thread:
                 scope.problem("shared_thread", name, f"v1/{record['task']}",
                               "a version 1 record of another Coordinator names this thread")
+            elif record["version"] == 2 and (scope.repository.find(record["groupId"]) or {}).get(
+                    "leadThreadId", scope.thread) != scope.thread:
+                # `_orphans` reports the records of owned and of vanished groups.
+                scope.problem("shared_thread", name, f"{record['groupId']}/{record['task']}",
+                              "a flow record of another Coordinator's group names this thread")
     for key in sorted(dispatchers & {*scope.workers}):
         scope.problem("record_contradiction", subject(key), subject(key), "the records name it as Dispatcher and Worker")
     for key in sorted(k for k in scope.workers if k[1] == scope.thread):

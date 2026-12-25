@@ -1,11 +1,11 @@
-"""The commands: scope, evidence, preflight and confirmation, and `next`, which returns one verified step at a time."""
-from uuid import uuid4
-
+"""The command `next`, which returns one verified step at a time."""
 from communication import continuation, drift
 from communication.contracts import digest
-from sidebar import archive
+from sidebar import archive, layout
 
-from . import direct, evidence, ledger as ledgers, messages, phases, plan as plans, preflight, scope as ownership
+from . import admission, direct, evidence, ledger as ledgers, messages, phases, plan as plans, preflight, \
+    scope as ownership
+from .admission import collect, confirm, run_preflight, scope, status  # noqa: F401  (every command in one place)
 from .facts import Local, Unit
 from .phases import Stop, halt, wait
 
@@ -33,6 +33,7 @@ TEXT = {
     "cleanup_running": "The Worker runs its cleanup.",
     "dispatcher_working": "The Dispatcher is working or its message is not acknowledged. The user can continue here at any time.",
     "issuing_run_active": "The run that received the last step is still active.",
+    "message_queued": "A message for this thread waits. End the turn, so that it is read before the next step.",
     "refresh_pending": "The Dispatcher has not claimed its refresh.",
     "summary_reply": "The user has to read the summary and reply with its code.",
     "evidence_missing": "Required evidence is missing. Collect it again.",
@@ -41,108 +42,6 @@ TEXT = {
 }
 NOT_FINAL = ("no_confirmation", "ledger_damaged", "summary_unconfirmed", "evidence_missing", "evidence_stale",
              "evidence_invalid")
-
-
-# ---- scope, evidence, preflight and confirmation ----
-def _ledger(local):
-    """The ledger for reading. A damaged one offers no proof and stops only `confirm` and `next`."""
-    try:
-        return ledgers.load(local.common, local.thread) if local.common else None
-    except ledgers.Damaged:
-        return None
-
-
-def scope(cwd, thread):
-    local = Local(cwd, thread)
-    found = local.scope
-    known = found.status != "refused"
-    return {
-        "status": found.status, "threadId": thread, "reasons": found.reasons,
-        "collection": evidence.new_collection(thread) if known else None,
-        "owned": {
-            "groups": [{"groupId": g["groupId"], "status": g.get("status", "active")} for g in found.groups],
-            "workers": [{"threadId": w.key[1], "environmentId": w.key[0], "tasks": [i.name for i in w.items],
-                         "worktree": w.worktree} for _key, w in sorted(found.workers.items())],
-            "dispatchers": [{"threadId": d.thread, "groupId": d.group_id, "active": d.active}
-                            for d in found.dispatchers]},
-        "unproven": found.unproven, "requests": local.requests(_ledger(local))}
-
-
-def _freshness(ledger):
-    if not ledger:
-        return {}
-    step = ledger["outstanding"]
-    return {"used": ledger["usedCollections"], "after": step and step["issuedAt"]}
-
-
-def collect(cwd, thread, directory):
-    local = Local(cwd, thread)
-    if local.scope.status == "refused":
-        return {"collection": None, "written": [], "missing": []}
-    ledger = _ledger(local)
-    return evidence.collect(directory, local.requests(ledger), thread, local.origin, **_freshness(ledger))
-
-
-def _unit(local, directory, command, ledger, **freshness):
-    found = evidence.load(directory, local.requests(ledger), command, local.thread, local.origin, **freshness)
-    return Unit(local, found, ledger["proofs"] if ledger else {})
-
-
-def run_preflight(cwd, thread, directory, acceptances):
-    local = Local(cwd, thread)
-    if local.scope.status == "refused":
-        return {"verdict": "refused", "reasons": local.scope.reasons, "digest": None, "code": None, "blockers": [],
-                "accepted": [], "dryRun": {"threads": [], "actions": [], "stays": [],
-                                           "notChecked": ["other_repositories"]}}
-    return plans.Plan(_unit(local, directory, "preflight", _ledger(local)), acceptances).report()
-
-
-def _confirmation_problem(unit, plan, wanted):
-    codes = [row["code"] for row in plan.blockers if row["code"].startswith("evidence_")]
-    codes += [code for code, _request, _text in unit.evidence.problems]
-    if codes:
-        return list(dict.fromkeys(codes))
-    if not plan.clean:
-        return ["not_clean"]
-    return [] if plan.digest == wanted else ["plan_changed"]
-
-
-def confirm(cwd, thread, wanted, directory, acceptances):
-    def refused(*reasons):
-        return {"confirmed": False, "reasons": list(reasons), "confirmationId": None, "digest": None}
-
-    local = Local(cwd, thread)
-    if local.scope.status == "refused":
-        return refused("not_clean")
-    try:
-        stored = ledgers.load(local.common, thread)
-    except ledgers.Damaged:
-        return refused("ledger_damaged")
-    if ledgers.is_active(stored) and stored["outstanding"]:
-        return refused("run_outstanding")
-    unit = _unit(local, directory, "confirm", stored)
-    plan = plans.Plan(unit, acceptances)
-    problem = _confirmation_problem(unit, plan, wanted)
-    if problem:
-        return refused(*problem)
-    own = unit.coordinator
-    item, reason = messages.confirmation(unit.evidence.get("messages", thread), plan.code,
-                                         own["activeRunId"] or own["latestRunId"], stored and stored["usedMessage"])
-    if reason:
-        return refused(reason)
-    data = ledgers.new(local.common, thread, stored)
-    data["usedMessage"] = item["position"]
-    data["confirmation"] = {"id": uuid4().hex, "digest": plan.digest, "phase": "A", "messageId": item["messageId"],
-                            "runId": item["runId"], "confirmedAt": evidence.iso(evidence.now())}
-    data["plan"] = {
-        "facts": plan.facts, "accepted": plan.decision.names, "retained": sorted(plan.decision.retained),
-        "stays": plans.stays(unit, plan.decision),
-        "links": {row["threadId"]: row["link"] for row in plans.threads(unit, plan.decision.retained)}}
-    try:
-        ledgers.save(local.common, thread, data, expected=data["revision"])
-    except ledgers.Conflict:
-        return refused("run_outstanding")
-    return {"confirmed": True, "reasons": [], "confirmationId": data["confirmation"]["id"], "digest": plan.digest}
 
 
 # ---- next ----
@@ -158,7 +57,7 @@ class Run:
 
     def __init__(self, cwd, thread, directory, answer):
         self.local, self.directory, self.answer = Local(cwd, thread), directory, answer
-        self.data = self.unit = self.forced = None
+        self.data = self.unit = self.forced = self.failed_schedule = None
 
     def result(self):
         try:
@@ -197,6 +96,7 @@ class Run:
         return _answer(stop.state, **fields)
 
     def _advance(self):
+        self._keep_answer()
         self._groups_exist()
         if self.local.scope.status == "refused":
             raise halt("confirmation_void", self.local.thread, changes=[
@@ -204,19 +104,36 @@ class Run:
         self._load()
         if self.unit.coordinator["archived"]:
             return self._ended()
+        self._nobody_vanished()
         self._reconcile()
         if self.forced is None:
+            phases.forget_unsent(self.unit, self.data)
             phases.background(self.unit, self.data["confirmation"])
             self._compare()
         return self._issue()
 
+    def _keep_answer(self):
+        """Nobody can repeat a reported result, so it is stored before any evidence is read."""
+        step = self.data["outstanding"]
+        if step and self.answer not in (None, step["answer"]):
+            step["answer"] = self.answer
+            self._save()
+        self.answer = step and step["answer"]
+
     def _load(self):
-        self.unit = _unit(self.local, self.directory, "next", self.data, **_freshness(self.data))
+        self.unit = admission.load_unit(self.local, self.directory, "next", self.data,
+                                        **admission.freshness(self.data))
         for code, request, text in self.unit.evidence.problems:
             raise halt(code, request, text)
         if self.unit.evidence.get("identity", self.local.thread) != self.local.thread:
             raise halt("evidence_invalid", self.local.thread, "The host shows another current thread.")
         self.data["usedCollections"] = [*self.data["usedCollections"], self.unit.evidence.collection["id"]]
+
+    def _nobody_vanished(self):
+        """No later check can rely on a thread that the host has deleted since the confirmation."""
+        gone = [name for name in self.unit.deleted if name not in self.data["plan"]["facts"]["deleted"]]
+        if gone:
+            raise halt("confirmation_void", gone[0], changes=[{"subject": name, "field": "deleted"} for name in gone])
 
     def _ended(self):
         step = self.data["outstanding"]
@@ -263,6 +180,12 @@ class Run:
             reached = self._sent(step)
         else:
             reached = phases.is_reached(self.unit, step)
+            if reached and step["step"] == "settle-task" and self.answer is None and step["attempt"] == 1 \
+                    and phases.is_unsent(self.unit, step["subject"], step["before"]["commandId"]):
+                # The command is stored, but its wake may never have left the issuing run.
+                if issuing:
+                    raise wait("dispatcher_working", step["subject"])
+                reached = False
             if reached:
                 self._reached(step)
         if reached:
@@ -276,6 +199,15 @@ class Run:
         else:
             # The issuing run has ended, so its call can no longer arrive. The step is evaluated again and issued once.
             self.data.update(outstanding=None, retry=[step["step"], step["subject"]])
+            self._force_again(step)
+
+    def _force_again(self, step):
+        """No fact of the unit asks for a forced step, so an interrupted one is built again from the stored one."""
+        if step["step"].startswith("unarchive-"):
+            self.forced = plans.Step(step["phase"], step["step"], step["subject"],
+                                     layout.organize("unarchive", step["threadId"], step["environmentId"]))
+        elif step["step"] == "disable-session" and step["before"]["failedSchedule"]:
+            self._disable_after(step["before"]["failedSchedule"], step["subject"])
 
     def _sent(self, step):
         state, value = direct.outcome(self.unit, step)
@@ -302,6 +234,8 @@ class Run:
                 self.forced = plans.Step(step["phase"], f"un{name}", step["subject"], found["calls"][0])
             elif found["reasons"]:
                 raise halt("archive_unproven", step["subject"], ", ".join(found["reasons"]))
+            elif name == "archive-worker":
+                self.data["archived"] = [*self.data["archived"], step["subject"]]
         elif name == "delete-schedule":
             self.data["deletedSchedules"] = [*self.data["deletedSchedules"], step["subject"]]
         elif name == "disable-session" and step["before"]["failedSchedule"]:
@@ -314,8 +248,9 @@ class Run:
             return
         if step["step"] == "close-group":
             group = self.unit.scope.repository.find(step["subject"])
-            if ownership.record_digest(group, self.unit.scope.repository) != step["before"]["recordDigest"]:
-                # The records moved after the comparison. They are compared again below.
+            if group is None or (ownership.record_digest(group, self.unit.scope.repository)
+                                 != step["before"]["recordDigest"]):
+                # The records moved after the comparison or are damaged. They are compared again below.
                 self.data["outstanding"] = None
                 return
         raise halt("action_refused", step["subject"], f"Step {step['step']}.")
@@ -331,13 +266,19 @@ class Run:
         raise halt(reasons.get(step["step"], "result_unknown"), step["subject"])
 
     def _schedule_failed(self, step):
+        if self.unit.schedules[step["subject"]] != self.local.thread:
+            # It belongs to another thread now, so nobody may be told to delete it. The comparison reports it.
+            self._compare()
+        self._disable_after(step["subject"], step["before"]["session"])
+
+    def _disable_after(self, schedule, name):
         """Disable the session once, so that automatic decisions stop, and then report the schedule."""
-        session = next(row for row in self.unit.sessions if row["id"] == step["before"]["session"])
-        if not session["enabled"]:
-            raise halt("schedule_not_deleted", step["subject"])
+        session = next((row for row in self.unit.sessions if row["id"] == name), None)
+        if session is None or not session["enabled"]:
+            raise halt("schedule_not_deleted", schedule)
         self.data["outstanding"] = None
         self.forced = plans.Step("B", "disable-session", session["id"], session)
-        self.failed_schedule = step["subject"]
+        self.failed_schedule = schedule
 
     def _summary_state(self):
         summary = self.data["summary"]
@@ -380,6 +321,12 @@ class Run:
                     found.setdefault(view.subject, []).append(view.runs[item.name])
         return found
 
+    def _archived(self):
+        """Workers whose archive is a step of this run, or has the same proof."""
+        return {*self.data["archived"], *(
+            view.subject for view in self.unit.workers.values() if view.archived and not view.uncleaned
+            and set(phases.archive_failures(self.unit, view)) <= {"already_archived", "thread_not_listed"})}
+
     def _compare(self):
         stored = self.data["plan"]
         decision = plans.Decision(self.unit, stored["accepted"], retained=frozenset(stored["retained"]))
@@ -395,12 +342,15 @@ class Run:
             raise wait("refresh_pending", rows[0]["subject"])
         expected = phases.expected_commands(self.unit, self.data["confirmation"])
         found = [{"subject": row["subject"], "field": row["code"]} for row in rows]
-        found += plans.changes(stored["facts"], self.unit, expected, self._cleaned(expected))
+        found += plans.changes(stored["facts"], self.unit, expected, self._cleaned(expected), self._archived())
         left = plans.steps(self.unit, decision.retained)
         if left[0].phase == "A":
             # Outside of this run nobody may close a group whose Workers still need their Dispatcher.
             found += [{"subject": group["groupId"], "field": "status"} for group in self.unit.scope.groups
                       if self._closed_since(group["groupId"])]
+        elif left[0].phase == "D" and plans.is_pinned(self.unit) and not stored["facts"]["pinned"]:
+            # A tidy between the steps pins the Coordinator. Only this phase has a step for the pin.
+            found.append({"subject": self.local.thread, "field": "pinned"})
         if found:
             raise halt("confirmation_void", found[0]["subject"], changes=found)
         self.steps = left
@@ -429,13 +379,15 @@ class Run:
         elif step.step == "deliver-summary":
             action, before, summary = phases.deliver_summary(self.unit, step, self.data, self.data["revision"])
         elif step.step == "disable-session":
-            action, before = phases.disable_session(self.unit, step, self.data,
-                                                    getattr(self, "failed_schedule", None))
+            action, before = phases.disable_session(self.unit, step, self.data, self.failed_schedule)
         else:
             action, before = phases.BUILDERS[step.step](self.unit, step, self.data)
         return self._store(step, action, before, summary)
 
     def _ready(self, step):
+        if step.phase != "D" and preflight.has_queue(self.unit.coordinator):
+            # The user may have written it to cancel, and it cannot start before this run ends.
+            raise wait("message_queued", self.local.thread)
         if step.step == "close-group":
             phases.dispatcher_idle(self.unit, step.target.get("activeDispatcherThreadId"))
         if step.step == "archive-dispatcher":
@@ -460,7 +412,7 @@ class Run:
         self.data.update(retry=None, outstanding={
             "id": action["id"], "step": step.step, "phase": step.phase, "subject": step.subject, "threadId": thread,
             "environmentId": environment, "before": before, "issuedRunId": run,
-            "issuedAt": evidence.iso(evidence.now()), "attempt": attempt})
+            "issuedAt": evidence.iso(evidence.now()), "attempt": attempt, "answer": None})
         self._save()
         return _answer("action", step.phase, subject=step.subject, action=action, summary=summary)
 
@@ -475,7 +427,3 @@ class Run:
 
 def next_step(cwd, thread, directory, answer):
     return Run(cwd, thread, directory, answer).result()
-
-
-def status(cwd, thread):
-    return ledgers.status(Local(cwd, thread).common, thread)
