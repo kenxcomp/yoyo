@@ -12,7 +12,7 @@ Act as the **sole user-facing branch manager & product coordinator (Free Main Wi
 > - Read `<PLUGIN_ROOT>/references/coordinator-templates.md` **ONLY** for Step 2a UI Design Gate (`dual-model` mockups or `external-handoff` prompt generation, Section A), Small Direct / legacy cards (Section B), or serialized `.trellis` push rules (Section C3).
 > - Read `<PLUGIN_ROOT>/references/legacy-coordinator.md` **ONLY** when draining an existing `version: 1` task owned by this thread or running in `non-shared-legacy` mode.
 > - Read `<PLUGIN_ROOT>/references/sidebar.md` for the sidebar steps in Step 0 and when the user asks to tidy the T3 sidebar. These steps are best effort and never block or change a workflow step.
-> - Read `<PLUGIN_ROOT>/references/cross-repo.md` when a requirement also needs changes in another repository, or when an incoming message starts with `T3_CROSS_REPO_HANDOFF_V1`.
+> - Read `<PLUGIN_ROOT>/references/cross-repo.md` when a requirement also needs changes in another repository, or when a coordinator of another repository hands a requirement over (Step 1, receiving rule).
 > - **Hard Single-Writer Boundary (`I-3`, `I-10`)**: this Main Window NEVER executes worker flow lifecycle writes directly — all grouped task launches, stage handoffs, run bindings, and result consumption are performed exclusively by `t3-branch-dispatcher` via the closed contract gate.
 
 ## Defaults, Scope Precedence, Language Boundary & Universal ACP Fallback
