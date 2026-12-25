@@ -455,8 +455,10 @@ def leftovers(view):
         if child["removable"]:
             branch = child["recorded"][0]
             kept = branch and branch != view.place.branch and gitfacts.exists(view.place.path, f"refs/heads/{branch}")
-            if child["class"] != gitfacts.MISSING or kept:
-                found.append(child["path"] if child["class"] != gitfacts.MISSING else branch)
+            # A deleted folder that Git still lists is not removed.
+            present = child["class"] != gitfacts.MISSING or child["listed"]
+            if present or kept:
+                found.append(child["path"] if present else branch)
     ownership_ = tree["ownership"]
     found += [f"{row.get('role')} is active" for row in ownership_["allDelegates"] if row.get("terminalState") == "active"]
     for row in ownership_["simulators"]:

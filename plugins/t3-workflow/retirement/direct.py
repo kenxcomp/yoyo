@@ -14,6 +14,7 @@ RECEIPT = """
 Run `python3 -B {cli} check-inputs --expect {digest}` in the worktree before the first deletion.
 - If the inputs changed or the check fails, delete nothing and set `inputsUnchanged` and `gitStatusClean` to false.
 - Remove only resources that the ownership manifest of this worktree records. Report all others under `retained`.
+- Remove also Git's entry of a recorded child worktree whose folder is already gone.
 - Record the disposition of every resource in the manifest, also of one that you keep.
 - Write no group receipt.
 

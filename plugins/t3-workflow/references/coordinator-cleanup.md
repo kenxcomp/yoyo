@@ -150,10 +150,9 @@ again.
 reaches a run before the needed window. An item with `textTruncated: true` is complete only outside the window. The window
 is:
 
-- for `confirm`: after the message that an earlier confirmation used, the message with the code, every later message of
-  the user and the run that showed the Dry-Run. A truncated text in that run does no harm when every text of
-  `mustInclude` is visible anyway. Without a message that has the code, every message of the user since the start of the
-  active run;
+- for `confirm`: after the message that an earlier confirmation used, the last message of the user and the run that
+  showed the Dry-Run. A truncated text in that run does no harm when every text of `mustInclude` is visible anyway.
+  Without a message of the user, everything since the start of the active run;
 - for a direct Worker cleanup: every run after the Worker's stored run;
 - for the summary: the same, from the run that issued it.
 
@@ -241,8 +240,9 @@ only when it was already cleaned and the archive has the same proof that `archiv
 - `cleanup_running`: the Worker is busy.
 - `dispatcher_working`: the Dispatcher is busy.
 - `wake_unsent`: the wake of the command is not acknowledged. This is the answer in the issuing run, whatever result was
-  reported. Forward the `delivery.fallback` of the command and run its `ackCommand`. Every later run gets the identical
-  command again, which prints the same fallback and creates no second command.
+  reported. A queued message gives `message_queued` instead. Forward the `delivery.fallback` of the command and run its
+  `ackCommand`. Every later run gets the identical command again, which prints the same fallback and creates no second
+  command.
 - `dispatcher_stalled`: nobody is busy, although the command is open or its milestone is not acknowledged. `subject` is
   the task and `message` names the Dispatcher and what is missing. The Dispatcher must finish or reject the command, or
   deliver the milestone. The confirmation stays valid.
@@ -294,12 +294,12 @@ followed by the receipt instructions. The Worker ends that run with one JSON obj
 All fields are required and no other field is allowed. The receipt alone proves nothing: every removed worktree must be
 gone from the disk and from Git's list, and the worktree must be cleaned. That means the expected HEAD, no changes and,
 with a workflow state, the stage `cleaned-up`, no open resource and nothing of the ownership manifest left that a
-cleanup removes. Otherwise the answer is `cleanup_failed`. If the Worker changed in another way than by its cleanup, for
-example by a new child worktree, the answer is `confirmation_void` and no proof of the cleanup is kept. A resource that
-the cleanup keeps must be recorded with a kept disposition, not only be named under `retained`. A kept proof counts only
-while the same check holds and the resources and children are those of the proof, or when the worktree is gone. A
-worktree that cannot be read gives `evidence_invalid`. A child worktree that appears after a grouped cleanup is listed
-in `stays`.
+cleanup removes, including Git's entry of a child worktree whose folder is gone. Otherwise the answer is
+`cleanup_failed`. If the Worker changed in another way than by its cleanup, for example by a new child worktree, the
+answer is `confirmation_void` and no proof of the cleanup is kept. A resource that the cleanup keeps must be recorded
+with a kept disposition, not only be named under `retained`. A kept proof counts only while the same check holds and the
+resources and children are exactly those of the proof, or when the worktree is gone. A worktree that cannot be read
+gives `evidence_invalid`. A child worktree that appears after a grouped cleanup is listed in `stays`.
 
 **`wait` reasons.** `cleanup_running`, `dispatcher_working`, `dispatcher_stalled`, `issuing_run_active`,
 `message_queued`, `refresh_pending`, `summary_reply` and `wake_unsent`.
@@ -328,9 +328,9 @@ Checked against T3 Code 0.1.17. A message counts as written by a human only when
 The whole message, without surrounding white space and backticks, must be the code. Otherwise a reply that quotes or
 rejects the code could count as consent. The user must have seen what the code stands for: one run of the Coordinator
 showed all texts of `mustInclude` in its messages before the message with the code and after the message that an earlier
-confirmation used. A later message of the user (`createdBy: "user"`, scheduled prompts excepted) that is not the code
-withdraws it. The final summary and its `continue` code follow the same rules, from the run that issued the summary
-onward.
+confirmation used. Only the last message of the user (`createdBy: "user"`, scheduled prompts excepted) decides: another
+text withdraws the code, and a last message that fails a rule or is cut never falls back to an earlier one. The final
+summary and its `continue` code follow the same rules, from the run that issued the summary onward.
 
 The codes of `confirm` are `confirmation_missing` (no message is the code, or it was withdrawn),
 `confirmation_not_human` (rule 1 to 3), `plan_not_shown` (show the Dry-Run in full and ask again; a thread link that

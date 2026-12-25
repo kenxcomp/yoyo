@@ -167,6 +167,7 @@ def children(ownership, common, registered):
         known = registered.get(os.path.realpath(path), {}) if kind == VALID else {}
         changes, ignored = tree_status(path) if kind == VALID else ([], [])
         found.append({"path": path, "class": kind, "removable": removable, "disposition": entry["disposition"],
+                      "listed": bool(path) and os.path.realpath(path) in registered,
                       "recorded": [entry["branch"], entry["headSha"]],
                       "branch": known.get("branch"), "head": known.get("head"), "changes": changes, "ignored": ignored})
     return found

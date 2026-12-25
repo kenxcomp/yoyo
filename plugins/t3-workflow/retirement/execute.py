@@ -255,6 +255,8 @@ class Run:
             stop = phases.progress(self.unit, self.data["confirmation"], view,
                                    next(item for item in view.items if item.name == step["subject"]))
             if stop and stop.reason == "wake_unsent":
+                # The answer asks for the wake, which starts the cleanup.
+                self._nothing_queued()
                 raise stop
         if name in ("archive-worker", "archive-dispatcher"):
             after = self.unit.evidence.get("thread", step["threadId"], step["environmentId"])

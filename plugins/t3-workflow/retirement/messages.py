@@ -140,31 +140,22 @@ def _showing(messages, texts):
 def consent(messages, code, texts, run):
     """(message item, None) or (None, reason): the user's reply `code` to the run that showed all `texts`.
 
-    `messages` begins after the bound of the question, and nothing before it counts. While nobody has replied, every
-    message of the user since `run` must be readable.
+    `messages` begins after the bound of the question, and nothing before it counts. Only the last message of the user
+    decides, so nothing falls back to an earlier reply. Without one the read must reach back to `run`.
     """
-    reason, later = None, []
-    for index in reversed(range(len(messages.items))):
-        item = messages.items[index]
-        if not _is_code(item, code):
-            later += [item] if _is_from_user(item) else []
-            continue
-        if is_cut([item, *later]):
-            found = "evidence_missing"
-        elif later:
-            # Whatever the user wrote last holds.
-            found = "confirmation_missing"
-        else:
-            found = human_failure(messages, item)
-            if found is None:
-                before = Messages(messages.thread, messages.items[:index], messages.runs, messages.whole)
-                found = _showing(before, texts)[1]
-                return (None, found) if found else (item, None)
-        reason = reason or found
-    if reason:
-        return None, reason
-    part = messages.from_run(run)
-    unread = not part.whole or is_cut([item for item in part.items if _is_from_user(item)])
+    last = next((i for i in reversed(range(len(messages.items))) if _is_from_user(messages.items[i])), None)
+    if last is not None:
+        item = messages.items[last]
+        if is_cut([item]):
+            return None, "evidence_missing"
+        if _is_code(item, code):
+            before = Messages(messages.thread, messages.items[:last], messages.runs, messages.whole)
+            reason = human_failure(messages, item) or _showing(before, texts)[1]
+            return (None, reason) if reason else (item, None)
+    since = messages.items[0 if last is None else last + 1:]
+    if any(item["type"] == "user_message" and _is_code(item, code) for item in since):
+        return None, "confirmation_not_human"
+    unread = last is None and not messages.from_run(run).whole
     return None, "evidence_missing" if unread else "confirmation_missing"
 
 

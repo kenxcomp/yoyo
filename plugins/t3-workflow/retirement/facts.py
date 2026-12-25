@@ -149,11 +149,11 @@ class WorkerView:
         return max(found, key=lambda run: ordinal(run) or 0, default=None)
 
     def _still_holds(self, proof):
-        """Whether the worktree is as the proven cleanup left it. A new receipt becomes a proof by the same check."""
+        """Whether the worktree is exactly as the proven cleanup left it. A new receipt becomes a proof by this check."""
         if self.place.kind == gitfacts.MISSING:
             return True  # Somebody has reclaimed it since then.
-        return (self._is_cleaned(proof["head"]) and gitfacts.same_manifest(proof["ownership"], self.tree["ownership"])
-                and gitfacts.same_children(proof["children"], gitfacts.child_rows(self.tree)))
+        return (self._is_cleaned(proof["head"]) and proof["ownership"] == self.tree["ownership"]
+                and proof["children"] == gitfacts.child_rows(self.tree))
 
     def _is_cleaned(self, head):
         """Whether the worktree shows a finished cleanup at this commit, with nothing left for another one."""

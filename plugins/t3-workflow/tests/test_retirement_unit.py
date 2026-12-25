@@ -1013,10 +1013,19 @@ class CleanedWorktree(RunFixture):
     def simulator(self, disposition):
         self.edit_state(self.path, lambda state: state["ownership"]["simulators"][0].update(disposition=disposition))
 
+    def kept_output(self):
+        self.output.mkdir()
+        self.edit_state(self.path, lambda state: state["ownership"]["buildOutputs"][0].update(disposition="retained"))
+
     def left_child(self):
         self.git("worktree", "add", "-q", "-b", "tmp/child", self.slot, "HEAD", at=self.path)
         self.edit_state(self.path, lambda state: state["ownership"]["replaySlots"][0].update(
             disposition="replay-evidence-saved"))
+
+    def left_entry(self):
+        """Somebody deleted the folder of a detached child worktree, and Git still lists it."""
+        self.git("worktree", "add", "-q", "--detach", self.slot, "HEAD", at=self.path)
+        shutil.rmtree(self.slot)
 
     @property
     def cases(self):
@@ -1026,6 +1035,7 @@ class CleanedWorktree(RunFixture):
             "commit": lambda: self.commit(self.path, "late.txt"),
             "child worktree": self.left_child,
             "temporary branch": lambda: self.git("branch", "tmp/child", at=self.path),
+            "Git entry": self.left_entry,
             "simulator": lambda: self.simulator("active"),
             "build output": self.output.mkdir,
             "unreadable": self.workflow_file(self.path).with_name("t3-workflow-state.lock").unlink}
@@ -1038,7 +1048,7 @@ class CleanedWorktree(RunFixture):
                 answer = self.next("ok")
                 self.assert_halt(answer, "cleanup_failed", WORKER)
                 self.assertEqual("Left: " in answer["message"], name in (
-                    "child worktree", "temporary branch", "simulator", "build output"))
+                    "child worktree", "temporary branch", "Git entry", "simulator", "build output"))
                 self.assertEqual(self.stored()["proofs"], {})
         with self.attempt(left="an active delegate"), unittest.mock.patch.object(
                 gitfacts, "stage_gate", return_value=["active non-terminal delegates remain (1)"]):
@@ -1049,7 +1059,7 @@ class CleanedWorktree(RunFixture):
         self.perform(self.next("ok")["action"])
         self.assertEqual(self.next("ok")["action"]["step"], "archive-worker")
         self.later()
-        for name, change in self.cases.items():
+        for name, change in {"kept build output": self.kept_output, **self.cases}.items():
             with self.attempt(changed=name):
                 change()
                 answer = self.next()
@@ -1145,6 +1155,12 @@ class Consent(RunFixture):
             "a scheduled prompt after the reply": ([show(*texts), reply, patrol], None, None),
             "only a scheduled prompt": ([show(*texts), patrol], "confirmation_missing", "summary_reply"),
             "queued": ([show(*texts), say(code, queued=True)], "confirmation_queued", "summary_unconfirmed"),
+            "a valid reply and a queued one": ([show(*texts), reply, say(code, queued=True)], "confirmation_queued",
+                                               "summary_unconfirmed"),
+            "a valid reply and one of another agent": ([show(*texts), reply, lambda: self.host.message(LEAD, code)],
+                                                       None, None),
+            "only a reply of another agent": ([show(*texts), lambda: self.host.message(LEAD, code)],
+                                              "confirmation_not_human", "summary_reply"),
             "not by a person": ([show(*texts), say(code, creationSource="cli")], "confirmation_not_human",
                                 "summary_unconfirmed"),
             "an older cut text": ([show("Long", cut=True), self.later, show(*texts), reply], None, None),
@@ -1152,6 +1168,7 @@ class Consent(RunFixture):
             "a cut text that shows everything": ([show(*texts, cut=True), reply], None, None),
             "a cut text that lacks a text": ([show(*rest, cut=True), reply], *cut),
             "a cut reply": ([show(*texts), say(code, textTruncated=True)], *cut),
+            "a valid reply and a cut one": ([show(*texts), reply, say(code, textTruncated=True)], *cut),
             "a cut later message": ([show(*texts), reply, say("Wait", textTruncated=True)], *cut)}
 
     def position(self):
@@ -1204,6 +1221,11 @@ class GroupedCleanup(RunFixture):
     def reported(self, result):
         """The answer of the command says nothing about its wake."""
         gid, action, _submit = self.stored_command()
+        with self.attempt(case="the user cancels in the issuing run"):
+            self.host.thread(LEAD)["pendingRequestCount"] = 1
+            for answer in (None, result):
+                self.assertEqual(self.next(answer)["reason"], "message_queued")
+                self.assertEqual(self.stored()["outstanding"]["id"], action["id"])
         for _ in range(2):
             self.assert_waits(self.next(result))
             self.assertEqual(self.stored()["outstanding"]["id"], action["id"])
