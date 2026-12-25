@@ -200,6 +200,10 @@ on recovery. In that case send nothing, bind nothing and do not settle again.
    machine. If it returns `unarchive`, execute it and report that the last message to this Worker was cancelled and must be
    sent again.
 
+`archive_deferred` means that `$t3-coordinator-cleanup` submitted this `task.settle` and archives the Worker itself. Run
+`group complete` as usual and make no archive call. The reason ends with the command: after it, `archive-worker` and tidy
+follow the ordinary rules.
+
 Never retry a refused archive in the same turn. A Dispatcher that is executing `task.settle` then runs `group complete`
 for it, whatever the archive returned. Tidy never completes a command.
 
@@ -210,6 +214,9 @@ Limits:
 - A group command in another repository that names an archived Worker is refused with `thread_not_sendable`. Use
   `unarchive` to restore the Worker.
 - Archiving also archives the Worker's side chats. `unarchive` restores them.
+
+A Dispatcher or Coordinator is archived only by [`$t3-coordinator-cleanup`](coordinator-cleanup.md), after the user confirmed
+the retirement of the whole Coordinator.
 
 ## 6. Tidy existing threads
 

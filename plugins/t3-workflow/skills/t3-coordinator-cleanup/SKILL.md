@@ -1,0 +1,103 @@
+---
+name: t3-coordinator-cleanup
+description: Retire one T3 Code Coordinator and everything it owns after an explicit confirmation. Checks every Worker, Dispatcher, Project Group, session and patrol of this Coordinator first, shows blockers or a complete Dry-Run, then cleans and archives the Workers, disables sessions, closes groups and archives the Dispatchers and finally itself. Use only when the user asks to wrap up, clean up or retire this whole Coordinator (收尾并退役当前统筹线程). For one task use t3-task-cleanup.
+---
+
+# T3 Coordinator Cleanup
+
+Run this in the Coordinator that shall retire, only on the user's explicit request. Autonomous mode, standing rules,
+schedules and other agents can never confirm it.
+
+Resolve `PLUGIN_ROOT` two levels above the **real** directory of this SKILL.md. Read
+[the contract](../../references/coordinator-cleanup.md) before the first command. Answer the user in their language.
+
+```bash
+RETIRE="$PLUGIN_ROOT/scripts/t3-coordinator-cleanup.py"   # run it in the Coordinator's repository
+```
+
+## Rules
+
+- The CLI decides. Execute only the action that `next` returned, once and unchanged. Never replace it with your own Git,
+  T3 or workflow command, and never edit a record, the ledger or an evidence file.
+- A `blocked`, `refused` or `halt` answer stops the run. Do not work around it.
+- Never delete the Coordinator's checkout, a Worker's own worktree or its task branch.
+- Threads that `scope` lists as unproven get no call at all, not even a read.
+- Evidence files contain thread contents. Keep them in a private folder from `mktemp -d` and remove that folder at the end
+  of each turn.
+
+## Evidence
+
+Do this again before every `preflight`, `confirm` and `next`, always with a new folder:
+
+1. `python3 -B "$RETIRE" scope --thread "$T3CODE_THREAD_ID"`. On `refused`, tell the user the reason and stop.
+2. `python3 -B "$RETIRE" collect --thread "$T3CODE_THREAD_ID" --dir "$D"`. It runs the local reads itself.
+3. For each request in `missing`, make exactly the call in `tool` and `args`, save the raw result as
+   `$D/raw/<id>.json`, then run `collect` again. Read every page of a listing or message view and save them as one array,
+   in the order in which you read them. For `pull_request_list`, also read each listed PR whose head and base branch are
+   those of the request's `subject` with `pull_request_read`, and append these results to the array.
+
+If `t3_thread_read` answers `thread_not_found`, save that error object as the raw result: the thread was deleted. If any
+other result cannot be read, go on without it. The CLI then names the missing evidence.
+
+## 1. Check
+
+Run `preflight`. For `blocked`, list **all** blockers in one message, grouped by thread: what is wrong, the evidence and
+the next step. If a blocker has `decisions`, explain what each one means in practice, and let the user decide per item.
+Then run `preflight` again with one `--accept CODE:SUBJECT` per decision that the user made. Never accept anything that
+the user did not name, and never suggest accepting everything.
+
+For open work, recommend finishing it in the normal way first. If a session or patrol is running, recommend disabling it
+before the confirmation, because its commands would void the plan.
+
+## 2. Confirm
+
+For `clean`, show the complete Dry-Run:
+
+1. every thread with its verbatim `link`, role, branch, PR, worktree, status and merge proof;
+2. the exact actions in order;
+3. everything that stays, with the reason;
+4. what was not checked, including other repositories, and the state of simulators.
+
+Include every text of `mustInclude` unchanged, all in the same turn, and each action as the plain line given
+there. `confirm` checks this.
+
+Say plainly that child worktrees and temporary branches cannot be restored afterwards, and that archived threads can.
+Then ask the user to send the `code` as a message of its own while this thread is idle, and end the turn. An answer in a
+dialog does not count.
+
+In the next turn run `confirm` with the same `--accept` options and the digest of the plan that you showed. On
+`plan_changed`, show what `preflight` says now and ask again. On `confirmation_queued`, ask the user to send the code
+again. On `plan_not_shown`, show the complete Dry-Run again and ask for the code again. On `confirmation_not_human`,
+explain that only the user's own message in the app counts.
+
+## 3. Execute
+
+Repeat with fresh evidence: call `next`, execute, then call `next` with the result.
+
+| Answer | Do |
+| --- | --- |
+| `action`, `kind: host` | Make this T3 call. Use `--result ok` or `--result refused` in the following `next` |
+| `action`, `kind: command` | Write `files`, replace their placeholders and run `argv`. A command that fails counts as refused. For `settle-task`, forward each `delivery.fallback[].hostCall` and run its `ackCommand` |
+| `action`, `kind: message` | See below |
+| `wait` | Tell the user what is running and end the turn. A milestone usually continues the run. Say that they can also write here at any time |
+| `wait` with `wake_unsent` | Forward the `delivery.fallback` of the last command now, run its `ackCommand` and call `next` again. If that fails, tell the user. The next run returns the command again |
+| `wait` with `dispatcher_stalled` | Tell the user what `message` says. If they agree, send the Dispatcher a message to finish it. Then end the turn |
+| `halt` | Report `reason`, `message` and `changes`, and what is already done. With `final: true` a new check and confirmation are needed. Otherwise collect the evidence again |
+| `done` | Stop |
+
+If an answer was lost, for example after an interrupted turn, call `next` without `--result`. Never repeat a call
+yourself.
+
+If the action is `unarchive-worker` or `unarchive-dispatcher`, tell the user that the last message to that thread was
+cancelled and must be sent again.
+
+**`deliver-summary`.** Write the final summary from `summary` as your final reply of the turn. Include every text of
+`mustInclude` unchanged. Say that archiving this thread is the next step, not that it happened. Ask the user to send
+`code` to go on, and end the turn.
+
+**`archive-self`.** This is the last call. After it, call nothing else and write nothing else.
+
+## Resume
+
+After an interruption run `status`. For `active`, continue with section 3. For `halted`, start again with section 1:
+finished work is recognized. For `damaged`, stop and show the user the file. Never delete an active ledger.

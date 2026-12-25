@@ -28,7 +28,7 @@
 )
 ```
 
-检查结果应有 14 行 `OK`，每行对应一个技能。安装脚本会在 `~/.agents/skills/` 下创建符号链接，请保留克隆的仓库目录。如需开启 Claude Code / Antigravity / Codex 进程级硬护栏——包含 `PreToolUse` 分层测试门禁（防误跑全量、同提交去重、异常含 `invocation-error` 错参自愈）与三端 `Stop` 流程汇报守卫（经 HMAC 任务绑定与单回合熔断拦截未汇报里程碑/PR/未确认唤醒与 outbox，不影响普通开发）——可在安装 `t3-workflow` 时附加 `--with-hooks`，或使用 `--hooks-only --test-gate-hooks` / `--hooks-only --reporting-hooks`（搭配 `--check`/`--uninstall`）独立装检卸且保留技能软链与第三方 hook（设置 `T3_FLOW_AUTO_DELIVER=0` 可随时关闭自动 `--deliver` 投递；自定义测试脚本可在仓库放 `.t3-test-policy.json` 或 `~/.config/t3-workflow/test-policy.json`）。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
+检查结果应有 15 行 `OK`，每行对应一个技能。安装脚本会在 `~/.agents/skills/` 下创建符号链接，请保留克隆的仓库目录。如需开启 Claude Code / Antigravity / Codex 进程级硬护栏——包含 `PreToolUse` 分层测试门禁（防误跑全量、同提交去重、异常含 `invocation-error` 错参自愈）与三端 `Stop` 流程汇报守卫（经 HMAC 任务绑定与单回合熔断拦截未汇报里程碑/PR/未确认唤醒与 outbox，不影响普通开发）——可在安装 `t3-workflow` 时附加 `--with-hooks`，或使用 `--hooks-only --test-gate-hooks` / `--hooks-only --reporting-hooks`（搭配 `--check`/`--uninstall`）独立装检卸且保留技能软链与第三方 hook（设置 `T3_FLOW_AUTO_DELIVER=0` 可随时关闭自动 `--deliver` 投递；自定义测试脚本可在仓库放 `.t3-test-policy.json` 或 `~/.config/t3-workflow/test-policy.json`）。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
 
 > 用 `/t3-model-settings` 打开当前项目的模型设置。
 
@@ -101,7 +101,7 @@
 
 第一次体验可以在有提交的功能分支上运行 `/t3-cr-loop`。规划和代码审查在首次运行时会分别引导你配置模型并授权服务商。要在本地合并，使用 `/t3-cr-loop-merge`。要推送并创建或更新 PR，使用 `/t3-cr-loop-pr`。
 
-[**T3 Workflow**](plugins/t3-workflow) 还提供三个技能。用 `/t3-handoff` 交接已确认的设计，用 `/t3-task-cleanup` 清理任务创建的资源，用 `/t3-autonomous-mode` 开启无人值守。自主模式默认关闭，开启后可以自动处理高风险决策，并将满足条件的 PR 合并到允许的目标分支。结束后，本地审计面板会按类别列出全部决策。你可以逐类确认、复制纠正提示词，或对某类决策选择“不再询问”，在当前项目或所有项目中生效。这类[长期授权](plugins/t3-workflow/references/standing-rules.md)可以随时撤销，不会合并 PR、执行破坏性 Git 操作或正式发布。
+[**T3 Workflow**](plugins/t3-workflow) 还提供四个技能。用 `/t3-handoff` 交接已确认的设计，用 `/t3-task-cleanup` 清理任务创建的资源，用 [`/t3-coordinator-cleanup`](plugins/t3-workflow/references/coordinator-cleanup.md) 将已完成的统筹线程连同其名下全部资源一并退役，用 `/t3-autonomous-mode` 开启无人值守。自主模式默认关闭，开启后可以自动处理高风险决策，并将满足条件的 PR 合并到允许的目标分支。结束后，本地审计面板会按类别列出全部决策。你可以逐类确认、复制纠正提示词，或对某类决策选择“不再询问”，在当前项目或所有项目中生效。这类[长期授权](plugins/t3-workflow/references/standing-rules.md)可以随时撤销，不会合并 PR、执行破坏性 Git 操作或正式发布。
 
 新建的本地三阶段任务默认沿用 Host 上下文。统筹根据容量、交接和恢复需要决定是否重建上下文。普通完整 TDD 任务有明确风险依据时，统筹可在[任务卡](plugins/t3-workflow/references/policy.md)中指定 `routine`。完整三盲锁案后可直接准备实施，首轮完整 CR 无阻塞或满足条件的局部修复复核通过后可进入终验。高风险、在途和未指定的评审沿用严格规则。范围外的中高优先级 Bug 由用户决定是否另建卡，同根因的其他位置一并说明。
 

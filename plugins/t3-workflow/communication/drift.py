@@ -99,8 +99,12 @@ def _scan_group_sidecars_failsoft(repo, group_id):
     return out
 
 
-def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ctx=None):
-    """Strictly read-only per-task drift computation for active local-v2 tasks (I-14, I-31)."""
+def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ctx=None, skip_worktree=frozenset()):
+    """Strictly read-only per-task drift computation for active local-v2 tasks (I-14, I-31).
+
+    For a task in `skip_worktree` nothing is read at its worktree path. Receipts and records are still classified,
+    and a receipt that only the worktree could settle stays actionable.
+    """
     gid = group["groupId"]
     if group.get("status", "active") != "active":
         return {"taskId": task_id, "drifts": [], "worktreeProbeError": None, "kenotexHint": None}
@@ -139,6 +143,8 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
     wf_state, wt_error = (None, None)
     wt_head, wt_pr_url = None, None
     is_closed_task = bool((entry.get("cleanupIntent") or {}).get("settled") or entry.get("status") in ("settled", "closed"))
+    if task_id in skip_worktree:
+        wt_path = None
     if wt_path and not is_closed_task:
         wf_state, wt_error = _read_worktree_state_readonly(wt_path)
         wt_head = _read_worktree_head_readonly(wt_path)
@@ -210,8 +216,9 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
                 drifts.append({"code": "worktree_pr_published_unreported", "prUrl": wt_pr_url})
 
     # Liveness-check worker Stop breaker markers strictly against Worker's OWN live debt instances (C3).
+    # The debt check runs Git at the recorded path, so a skipped worktree has no such check.
     hdir = hook_state_dir(repo)
-    if not is_closed_task and hdir.is_dir() and not hdir.is_symlink():
+    if not is_closed_task and task_id not in skip_worktree and hdir.is_dir() and not hdir.is_symlink():
         from policy.stop_debt import breaker_marker_matches_live_debts, build_worker_binding, evaluate_role_debt
         for dp in sorted(hdir.glob(f"drift-{gid}-worker-*.json")):
             if dp.is_symlink():
@@ -240,7 +247,7 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
     return {"taskId": task_id, "drifts": drifts, "worktreeProbeError": wt_error, "kenotexHint": k_hint}
 
 
-def compute_group_drift(repo, group, *, kenotex_ctx=None):
+def compute_group_drift(repo, group, *, kenotex_ctx=None, skip_worktree=frozenset()):
     """Unpaginated strictly read-only drift summary across ALL tasks & outbox of a group (I-14, I-31)."""
     gid = group["groupId"]
     if group.get("status", "active") != "active":
@@ -264,7 +271,8 @@ def compute_group_drift(repo, group, *, kenotex_ctx=None):
     task_drifts = {}
     has_pending_conv = False
     for tid in sorted(tasks.keys()):
-        res = compute_task_drift(repo, group, tid, tasks[tid], sidecars=sidecars, kenotex_ctx=kenotex_ctx)
+        res = compute_task_drift(repo, group, tid, tasks[tid], sidecars=sidecars, kenotex_ctx=kenotex_ctx,
+                                 skip_worktree=skip_worktree)
         if any(d.get("code") == "pending_group_convergence" for d in res["drifts"]):
             has_pending_conv = True
         if res["drifts"] or res["worktreeProbeError"] or res["kenotexHint"]:

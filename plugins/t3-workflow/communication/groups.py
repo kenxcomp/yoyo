@@ -1,4 +1,5 @@
 """Project Group lifecycle (bootstrap, takeover, bind/rotate Dispatcher), identity verification, board, and wake."""
+import os
 from pathlib import Path
 from uuid import uuid4
 
@@ -41,7 +42,7 @@ from .group_store import (
     require_active_group,
     scan_groups,
 )
-from .state import project_key
+from .state import common, project_key
 
 __all__ = [
     "CLOSED_TASK_STATUSES", "DEFAULT_REFRESH_THRESHOLD", "GROUPS_DIR_NAME", "LOCK_RANKS",
@@ -50,7 +51,7 @@ __all__ = [
     "commands_dir", "ensure_private_dir", "file_lock", "find_group", "find_groups", "format_delivery",
     "group_path", "group_slot_key", "group_transaction", "groups_dir", "groups_root", "is_open_task",
     "is_pending_outbox", "lock_rank_guard", "normalize_pr_prefix", "normalize_stream",
-    "normalize_target_ref", "now_iso",
+    "normalize_target_ref", "now_iso", "record_content_digest", "record_digest",
     "overlay_v2_task", "publish_immutable_json", "read_private_json", "rebind_lead_outbox", "receipts_dir",
     "ref_digest", "refresh_threshold", "repo_groups_lock", "require_active_group",
     "scan_groups", "task_is_open", "verify_task_identity", "wake",
@@ -300,8 +301,31 @@ def is_open_task(repo, group, task_id, entry):
     return task_is_open(_project_v2_task(repo, group["groupScopeId"], task_id, entry))
 
 
-def close_group(repo, *, group_id, lead_thread, force=False, reason=""):
-    """Close/retire an active Project Group under repo_groups -> group (C19)."""
+def record_content_digest(group, flows):
+    """Digest of everything a close could lose: the group record and the flow record of each local-v2 task."""
+    live = {tid: flows.get(tid) or None for tid, entry in (group.get("tasks") or {}).items()
+            if entry.get("transportMode") == "local-v2"}
+    return digest([{k: v for k, v in group.items() if k != "updatedAt"}, live])
+
+
+def record_digest(repo, group):
+    """`record_content_digest` of the records on disk. An unreadable flow record raises."""
+    flows, directory = {}, common(repo) / "t3-flow-v1"
+    for tid, entry in (group.get("tasks") or {}).items():
+        path = directory / (digest([group["groupScopeId"], tid]) + ".json")
+        if entry.get("transportMode") == "local-v2" and os.path.lexists(path):
+            flows[tid] = read_private_json(path)
+            require(isinstance(flows[tid], dict) and flows[tid].get("task") == tid
+                    and flows[tid].get("coordinator") == group["groupScopeId"], "wrong dispatch scope")
+    return record_content_digest(group, flows)
+
+
+def close_group(repo, *, group_id, lead_thread, force=False, reason="", expect_record=None):
+    """Close/retire an active Project Group under repo_groups -> group (C19).
+
+    With `expect_record` the close is refused before any write when a record differs from the caller's reading.
+    Every grouped flow writer holds the group lock too, so none can write between this check and the close.
+    """
     require(isinstance(lead_thread, str) and lead_thread.strip(), "missing lead thread")
     with repo_groups_lock(repo, write=True):
         existing = find_group(repo, group_id=group_id, strict=True)
@@ -312,6 +336,8 @@ def close_group(repo, *, group_id, lead_thread, force=False, reason=""):
             if group.get("status") == "closed":
                 return {"closed": True, "idempotent": True, "groupId": group["groupId"],
                         "targetRef": group["targetRef"], "status": "closed"}
+            require(expect_record is None or record_digest(repo, group) == expect_record,
+                    "project group record changed since it was compared; nothing was closed")
             open_cmds = [
                 cid for cid, c in (group.get("commands") or {}).items()
                 if c.get("status") in OPEN_COMMAND_STATUSES

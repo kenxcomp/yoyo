@@ -83,6 +83,7 @@ def register_group_parser(commands):
     c.add_argument("--lead", required=True)
     c.add_argument("--force", action="store_true")
     c.add_argument("--reason", default="")
+    c.add_argument("--expect-record", metavar="DIGEST")
 
     c = sub.add_parser("verify-merge")
     c.add_argument("--group", required=True)
@@ -312,7 +313,7 @@ def dispatch_group(root, args):
     if op == "close":
         return groups.close_group(
             root, group_id=args.group, lead_thread=args.lead,
-            force=args.force, reason=args.reason,
+            force=args.force, reason=args.reason, expect_record=args.expect_record,
         )
     if op == "verify-merge":
         res = group_commands.verify_merge_gate(

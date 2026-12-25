@@ -2,8 +2,8 @@
 
 **Pick models by role in a local web UI and coordinate T3 Code tasks from design to review.**
 
-[![Version](https://img.shields.io/badge/version-1.8.0-c9ff5c?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
-[![Skills](https://img.shields.io/badge/skills-10-8f82ff?style=flat-square&labelColor=16171d)](#overview)
+[![Version](https://img.shields.io/badge/version-1.9.0-c9ff5c?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
+[![Skills](https://img.shields.io/badge/skills-11-8f82ff?style=flat-square&labelColor=16171d)](#overview)
 [![T3 Code](https://img.shields.io/badge/T3%20Code-plugin-ffd27a?style=flat-square&labelColor=16171d)](../../README.md)
 [![Python](https://img.shields.io/badge/python-3.9%2B-a5a7b2?style=flat-square&labelColor=16171d)](#local-model-settings)
 [![License](https://img.shields.io/badge/license-MIT-a5a7b2?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
@@ -20,7 +20,7 @@ Use `/t3-model-settings` to choose the model and reasoning effort for each role 
 
 ## Overview
 
-T3 Workflow is the control and delivery layer of Yoyo. It holds the model settings panel, branch coordination, design handoff, Red/Blue TDD, breakpoint retries, autonomous mode, task cleanup and read-only workflow reports.
+T3 Workflow is the control and delivery layer of Yoyo. It holds the model settings panel, branch coordination, design handoff, Red/Blue TDD, breakpoint retries, autonomous mode, task cleanup, coordinator retirement and read-only workflow reports.
 
 | Skill | Role | When to use |
 | --- | --- | --- |
@@ -33,11 +33,12 @@ T3 Workflow is the control and delivery layer of Yoyo. It holds the model settin
 | [`t3-coordinator-hub`](skills/t3-coordinator-hub/SKILL.md) | Read-only overview of all local Coordinators: open questions first, then progress. Chinese chat digest and local panel. See the [rules and limits](references/coordinator-hub.md). | Several projects or Coordinators run at once and you want to know what waits for you. |
 | [`t3-insights`](skills/t3-insights/SKILL.md) | Reads local workflow measurements, UI/retry comparisons and suggests improvements. See the [workflow report](references/insights.md). | Review communication overhead, retries, reviewer contributions and model usage. |
 | [`t3-task-cleanup`](skills/t3-task-cleanup/SKILL.md) | Checks ownership before removing task worktrees, temporary branches and build outputs at wrap-up. | A task is merged and green, and its resources should go. |
+| [`t3-coordinator-cleanup`](skills/t3-coordinator-cleanup/SKILL.md) | Checks one Coordinator with all its Workers, Dispatchers, sessions and groups, shows every blocker or a Dry-Run, and retires them step by step after your confirmation. See the [contract](references/coordinator-cleanup.md). | A release or feature is finished and its whole Coordinator should go. |
 | [`t3-autonomous-mode`](skills/t3-autonomous-mode/SKILL.md) | Makes decisions unattended and records the alternatives and risks. Opens a local audit panel to confirm decisions and manage revocable [standing rules](references/standing-rules.md). | You want overnight or unattended execution, or want to stop being asked about one kind of decision. It is off by default. |
 
 ## Quick start & installation
 
-Run these commands from the Yoyo checkout to link the ten skills into `~/.agents/skills/`.
+Run these commands from the Yoyo checkout to link the eleven skills into `~/.agents/skills/`.
 
 ```bash
 bash plugins/t3-workflow/scripts/install-skills.sh

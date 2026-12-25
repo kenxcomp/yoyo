@@ -7,7 +7,7 @@ description: Run a safe, task-scoped post-merge wrap-up protocol in T3 Code afte
 
 Execute the **Task Wrap-Up Protocol** once — as the **sole host wrap-up step** — **ONLY when explicitly triggered** by:
 1. The user directly invoking `/t3-task-cleanup` in this task session, OR
-2. The coordinator (`$t3-branch-coordinator`) or active Project Group Dispatcher (`$t3-branch-dispatcher`) sending an authorized wrap-up / pre-`settle` cleanup instruction (carrying `[t3-cleanup:<groupId>:<commandId>]` for grouped tasks) after the user approves wrapping up or settling the task.
+2. The coordinator (`$t3-branch-coordinator`, or `$t3-coordinator-cleanup` in that thread) or active Project Group Dispatcher (`$t3-branch-dispatcher`) sending an authorized wrap-up / pre-`settle` cleanup instruction (carrying `[t3-cleanup:<groupId>:<commandId>]` for grouped tasks) after the user approves wrapping up or settling the task.
 
 > **Never auto-run immediately after PR creation**: keeping warm `DerivedData`, session simulators, and worktrees intact until manual testing passes avoids expensive rebuilds when bugs are found during manual testing. Applies to PR-published, local-only, and `publish-held` modes once wrap-up is explicitly requested. Always save any Step 5.2 replay evidence into the task report BEFORE removing replay helpers.
 > - **Grouped local tasks (`local-v2` / `local-direct-legacy`)**: after Step 5 cleanliness & disk verification, publish the single-owner sidecar receipt and attempt atomic wake delivery via read-only group lookup (NEVER write to `groups/<refDigest>.json` or self-report a host `runId`):
@@ -33,6 +33,23 @@ Because long tasks may have crossed 1–2 same-thread `freshContext: true` trans
    - **Fail-closed gate**: if `check-stage-ready --for cleanup` returns `READY=0` (e.g. `activeMergeIntent` is non-null, any delegate has `terminalState == "active"`, or branch/worktree mismatches), **STOP immediately** — resolve/verify terminal state first and never delete anything while `READY=0`.
 3. **When `STATE_EXISTS=0`** (e.g. standalone or small direct task that never initialized `t3-workflow-state.json`):
    - Fall back strictly to items explicitly verifiable from this thread's own records; **never** bulk-scan unknown worktrees, branches, simulators, or `DerivedData`.
+
+---
+
+## Cleanup With an Input Digest (Coordinator Retirement)
+
+`$t3-coordinator-cleanup` compares this Worker before it orders the cleanup. The order then carries a digest of what it compared: `payload.inputDigest` in the frozen command `$(git rev-parse --git-common-dir)/t3-project-groups-v1/commands/<groupId>-<commandId>.json` for a grouped task, or the line `Input digest:` in a message with a marker `[t3-coordinator-cleanup:<plan>:<subject>]`. Without a digest, this section does not apply.
+
+1. **Before you delete, close or patch anything**, run this in the host worktree:
+   ```bash
+   python3 -B "$PLUGIN_ROOT/scripts/t3-coordinator-cleanup.py" check-inputs --expect "$INPUT_DIGEST"
+   ```
+2. If it does not print `"unchanged": true`, or cannot run, delete nothing at all. Send the receipt at once, with `gitStatusClean: false`, empty lists and a `summary` that names the reason.
+3. If it does, clean up as below, but remove **only** resources of the compared manifest in `t3-workflow-state.json`: its child worktrees, branches, simulators and build outputs. Leave everything that you know only from this thread in place and report it as retained. Without a workflow state the manifest is empty. The rules for each file, HEAD, registration and exclusive use still apply.
+4. **Receipt.** A grouped task publishes the normal `group cleanup-receipt`. For a message with the marker, write no group receipt and send no message. End this run with one JSON object, alone or in one fenced `json` block, with exactly these fields:
+   ```json
+   {"marker": "[t3-coordinator-cleanup:<plan>:<subject>]", "worktreePath": "…", "headSha": "…", "inputsUnchanged": true, "gitStatusClean": true, "removedWorktrees": [], "deletedBranches": [], "retained": [], "diskFreeSummary": "…", "summary": "…"}
+   ```
 
 ---
 

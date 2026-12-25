@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Check that next, the cleaning Worker and group close compare the same facts"}
+{"file": "docs/agent-architecture.md", "reason": "Check authority, evidence and recovery boundaries"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Check that commands, receipts, lock order and cleanup states are unchanged"}
+{"file": "plugins/t3-workflow/references/sidebar.md", "reason": "Check that archive and tidy behave as before outside an open retirement command"}
+{"file": "plugins/t3-workflow/references/legacy-coordinator.md", "reason": "Check the version 1 records and cleanup path of the direct lane"}

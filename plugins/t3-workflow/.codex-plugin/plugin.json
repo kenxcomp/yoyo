@@ -1,7 +1,7 @@
 {
   "name": "t3-workflow",
-  "version": "1.8.0",
-  "description": "Choose models and reasoning effort by role in T3 Code’s built-in browser. The local panel supports English and Chinese. Save presets, coordinate branches, hand off designs, run Red/Blue TDD, clean up task worktrees and inspect workflow metrics.",
+  "version": "1.9.0",
+  "description": "Choose models and reasoning effort by role in T3 Code’s built-in browser. The local panel supports English and Chinese. Save presets, coordinate branches, hand off designs, run Red/Blue TDD, clean up task worktrees, retire finished coordinators and inspect workflow metrics.",
   "author": {
     "name": "kenxcomp",
     "url": "https://github.com/kenxcomp"
@@ -28,7 +28,7 @@
   "interface": {
     "displayName": "T3 Workflow",
     "shortDescription": "Pick models by role in a local web UI and coordinate T3 Code tasks from design to review.",
-    "longDescription": "Open t3-model-settings to assign models and reasoning effort across 15 roles (including DISPATCHER). Preview presets and save choices for one task, a project group, a project or all projects. Use t3-handoff and t3-branch-coordinator (paired with background t3-branch-dispatcher) to turn an approved design into governed tasks, t3-tdd-adversarial to separate implementation from testing, and t3-task-cleanup to remove task-owned resources. Optional t3-autonomous-mode makes decisions unattended and records them in an audit report. Use t3-insights to review local workflow metrics without changing settings.",
+    "longDescription": "Open t3-model-settings to assign models and reasoning effort across 15 roles (including DISPATCHER). Preview presets and save choices for one task, a project group, a project or all projects. Use t3-handoff and t3-branch-coordinator (paired with background t3-branch-dispatcher) to turn an approved design into governed tasks, t3-tdd-adversarial to separate implementation from testing, t3-task-cleanup to remove task-owned resources, and t3-coordinator-cleanup to retire one finished coordinator with everything it owns. Optional t3-autonomous-mode makes decisions unattended and records them in an audit report. Use t3-insights to review local workflow metrics without changing settings.",
     "developerName": "kenxcomp",
     "category": "Developer Tools",
     "capabilities": [
@@ -43,6 +43,7 @@
       "Use t3-branch-coordinator to manage this release branch.",
       "Run t3-tdd-adversarial on the current activated task.",
       "Run t3-task-cleanup to wrap up this completed task.",
+      "Use t3-coordinator-cleanup to check and retire this finished coordinator.",
       "Enable t3-autonomous-mode for overnight unattended execution.",
       "Use t3-handoff to deliver these finalized design files into T3 Code."
     ],
