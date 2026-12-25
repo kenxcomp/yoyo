@@ -79,4 +79,3 @@ def render(state):
         rows.append(f"\n另有 {more_rows} 个协调器未列出")
     head = ["# Coordinator 总控台", "", *([*notices, ""] if notices else [])]
     return "\n".join([*head, "## 待你答复", "", *decisions, "", "## 整体进度", "", *rows]) + "\n"
-
