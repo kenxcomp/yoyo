@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1380" viewBox="0 0 1280 1380" role="img" aria-labelledby="t3wf-title t3wf-desc">
 <title id="t3wf-title">How T3 Workflow routes a task</title>
-<desc id="t3wf-desc">9 skills in the t3-workflow plugin: control and intake, a Project Group control plane (Main Window + Background Dispatcher), execution and recovery lanes, and governance, wrap-up and observability.</desc>
+<desc id="t3wf-desc">10 skills in the t3-workflow plugin: control and intake, a Project Group control plane (Main Window + Background Dispatcher), execution and recovery lanes, and governance, wrap-up and observability.</desc>
 <style>.s{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif}.m{font-family:ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', monospace}</style>
 <defs><pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="8" cy="8" r="1.05" fill="#2a2c34"/></pattern><pattern id="grid2" width="8" height="8" patternUnits="userSpaceOnUse"><circle cx="4" cy="4" r="0.9" fill="#26272e"/></pattern><radialGradient id="glow" cx="0.85" cy="0.1" r="0.6"><stop offset="0" stop-color="#c9ff5c" stop-opacity="0.07"/><stop offset="1" stop-color="#c9ff5c" stop-opacity="0"/></radialGradient>
 <marker id="ar-lime" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L10,5 L0,10 L2.6,5 Z" fill="#c9ff5c"/></marker>
@@ -21,7 +21,7 @@
 <circle cx="72" cy="56" r="2.1" fill="#c9ff5c" opacity="0.95"/>
 <text x="86" y="57" class="m" font-size="13" fill="#c9ff5c" font-weight="600" text-anchor="start" letter-spacing="2.4">T3 WORKFLOW · PLUGIN ROUTING MAP</text>
 <text x="60" y="100" class="s" font-size="32" fill="#f3f3ef" font-weight="700" text-anchor="start">How T3 Workflow routes a task</text>
-<text x="60" y="132" class="s" font-size="15.5" fill="#a5a7b2" font-weight="400" text-anchor="start">9 skills, one plugin: configure, coordinate, execute in isolated lanes, observe.</text>
+<text x="60" y="132" class="s" font-size="15.5" fill="#a5a7b2" font-weight="400" text-anchor="start">10 skills, one plugin: configure, coordinate, execute in isolated lanes, observe.</text>
 <line x1="826" y1="92" x2="852" y2="92" stroke="#c9ff5c" stroke-width="2.4" marker-end="url(#ar-lime)"/>
 <text x="866" y="97" class="s" font-size="13.5" fill="#f3f3ef" font-weight="400" text-anchor="start">Control path</text>
 <line x1="1048" y1="92" x2="1072" y2="92" stroke="#8f82ff" stroke-width="3.4" stroke-dasharray="0.01 8" stroke-linecap="round" marker-end="url(#ar-indigo)"/>
@@ -462,5 +462,5 @@
 <circle cx="30" cy="270" r="3.2" fill="#ffd27a"/>
 <text x="46" y="790" class="s" font-size="12" fill="#ffd27a" font-weight="400" text-anchor="middle" transform="rotate(-90 46 790)">advisory feedback · settings unchanged</text>
 <text x="60" y="1350" class="m" font-size="12" fill="#7c7f8b" font-weight="400" text-anchor="start">scripts/t3-flow.py · model-settings/panel.py · scripts/t3-workflow-state.sh</text>
-<text x="1220" y="1350" class="m" font-size="12" fill="#7c7f8b" font-weight="400" text-anchor="end">T3 Workflow v1.8.0 · 9 skills</text>
+<text x="1220" y="1350" class="m" font-size="12" fill="#7c7f8b" font-weight="400" text-anchor="end">T3 Workflow v1.9.0 · 10 skills</text>
 </svg>

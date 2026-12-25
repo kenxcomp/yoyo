@@ -94,7 +94,7 @@ python3 -B "$FLOW" group submit --file "$COMMAND_JSON" [--payload "$LAUNCH_BRIEF
 When `--deliver` returns `delivered`, the outbox entry is already sent and acknowledged atomically. On `fallback_host_call` (or `--no-send` / `T3_FLOW_AUTO_DELIVER=0`), forward `delivery.fallback[].hostCall.args` directly to `t3_thread_send` and run its `ackCommand`.
 - Supported ops: `task.launch` (requires launch brief payload for `local-v2`), `plan.approve` (bind `decisionId`, `originReceiptId`, and `expectedPlanGuard` for grouped `plan-approval` pauses), `stage.advance`, `task.resolve`, `task.steer`, `task.settle`, `pr.merge` (requires `prUrl` + `expectedHeadSha`), `reconcile.confirm` (confirm human-direct continuation attribution with `confirmDecisionId`, `receiptId`, `payloadDigest`, `observedRunId`, `expectedHeadSha`), `dispatcher.refresh`.
 - Rotation (`bind-dispatcher --rotate --dead-evidence ...`) is allowed ONLY after confirming the previous Dispatcher thread is dead/unrecoverable and reconciling any open host intents.
-- Closing a finished group: once all commands and tasks are settled, run `python3 -B "$FLOW" group close --group "$GROUP_ID" --lead "$CURRENT_THREAD_ID"` (or `--force --reason "..."` when explicitly retiring early) to unbind the Main Window and branch cleanly.
+- Closing a finished group: once all commands and tasks are settled, run `python3 -B "$FLOW" group close --group "$GROUP_ID" --lead "$CURRENT_THREAD_ID"` (or `--force --reason "..."` when explicitly retiring early) to unbind the Main Window and branch cleanly. To retire this whole Coordinator with all its Workers, Dispatchers, sessions and groups, use `$t3-coordinator-cleanup`, only on the user's explicit request.
 
 ---
 

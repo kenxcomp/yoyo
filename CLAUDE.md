@@ -2,7 +2,7 @@
 
 ## Repository map
 
-- [T3 Workflow](plugins/t3-workflow/README.md) owns the model settings panel, branch coordination, design handoff, Red/Blue TDD, autonomous mode with its audit panel and [standing rules](plugins/t3-workflow/references/standing-rules.md), task cleanup and [read-only workflow reports](plugins/t3-workflow/references/insights.md).
+- [T3 Workflow](plugins/t3-workflow/README.md) owns the model settings panel, branch coordination, design handoff, Red/Blue TDD, autonomous mode with its audit panel and [standing rules](plugins/t3-workflow/references/standing-rules.md), task cleanup, [coordinator retirement](plugins/t3-workflow/references/coordinator-cleanup.md) and [read-only workflow reports](plugins/t3-workflow/references/insights.md).
 - [T3 Tri-Plan](plugins/t3-tri-plan/README.md) owns independent proposals, blind judging, design review and Trellis activation.
 - [T3 CR Loop](plugins/t3-cr-loop/README.md) owns review rounds and the local stop, local merge and PR workflows.
 

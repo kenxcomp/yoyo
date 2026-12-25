@@ -2,8 +2,8 @@
 
 **在本地网页中按角色选择模型，并把 T3 Code 任务从设计一路统筹到审查。**
 
-[![Version](https://img.shields.io/badge/version-1.8.0-c9ff5c?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
-[![Skills](https://img.shields.io/badge/skills-10-8f82ff?style=flat-square&labelColor=16171d)](#概览)
+[![Version](https://img.shields.io/badge/version-1.9.0-c9ff5c?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
+[![Skills](https://img.shields.io/badge/skills-11-8f82ff?style=flat-square&labelColor=16171d)](#概览)
 [![T3 Code](https://img.shields.io/badge/T3%20Code-plugin-ffd27a?style=flat-square&labelColor=16171d)](../../README_CN.md)
 [![Python](https://img.shields.io/badge/python-3.9%2B-a5a7b2?style=flat-square&labelColor=16171d)](#本地模型设置)
 [![License](https://img.shields.io/badge/license-MIT-a5a7b2?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
@@ -20,7 +20,7 @@
 
 ## 概览
 
-T3 Workflow 是 Yoyo 的控制与交付层，包含模型设置面板、分支统筹、设计交接、Red/Blue TDD、断点重试、自主模式、任务清理和只读工作流报告。
+T3 Workflow 是 Yoyo 的控制与交付层，包含模型设置面板、分支统筹、设计交接、Red/Blue TDD、断点重试、自主模式、任务清理、统筹线程退役和只读工作流报告。
 
 | 技能 | 作用 | 何时使用 |
 | --- | --- | --- |
@@ -33,11 +33,12 @@ T3 Workflow 是 Yoyo 的控制与交付层，包含模型设置面板、分支�
 | [`t3-coordinator-hub`](skills/t3-coordinator-hub/SKILL.md) | 只读总控台：先列出待你答复的问题，再列出所有本机 Coordinator 的进度。提供中文聊天摘要和本地面板。详见[规则与限制](references/coordinator-hub.md)。 | 同时有多个项目或 Coordinator 在运行，想知道哪些在等你。 |
 | [`t3-insights`](skills/t3-insights/SKILL.md) | 读取本机工作流统计与 UI/重试对比，并给出改进建议。详见[工作流报告](references/insights.md)。 | 复盘通信开销、重试、审查者贡献和模型用量。 |
 | [`t3-task-cleanup`](skills/t3-task-cleanup/SKILL.md) | 收尾时先核验归属，再删除任务工作树、临时分支和构建产物。 | 任务已合并且测试全绿，需要清理任务资源。 |
+| [`t3-coordinator-cleanup`](skills/t3-coordinator-cleanup/SKILL.md) | 检查单个统筹线程及其全部工作线程、调度器、会话与项目组，列出所有阻塞项或完整 Dry-Run，经你确认后逐步退役。详见[契约](references/coordinator-cleanup.md)。 | 一个版本或功能已经完成，整个统筹线程可以收尾。 |
 | [`t3-autonomous-mode`](skills/t3-autonomous-mode/SKILL.md) | 无人值守时代为决策，并记录备选项与风险。打开本地审计面板，逐类确认决策，并管理可撤销的[长期授权](references/standing-rules.md)。 | 需要夜间或无人值守执行，或不想再被反复询问某类决策。默认关闭。 |
 
 ## 快速开始与安装
 
-在 Yoyo 仓库目录运行以下命令，把十个技能链接到 `~/.agents/skills/`。
+在 Yoyo 仓库目录运行以下命令，把十一个技能链接到 `~/.agents/skills/`。
 
 ```bash
 bash plugins/t3-workflow/scripts/install-skills.sh
