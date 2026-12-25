@@ -51,8 +51,9 @@ token.
   `decisions` (the allowed decisions, empty for fix-only). `accepted` holds the accepted blockers in the same form with
   the additional field `decision`.
 - `mustInclude` is empty unless the verdict is `clean`. It holds the texts that the message with the Dry-Run must show
-  unchanged: `code`, the `link` of every thread or its ID without one, the subject of every action that is no such thread,
-  the subject of everything in `stays` and the name of every accepted blocker. Each text is listed once.
+  unchanged: `code`, the `link` of every thread or its ID without one, every action in order as
+  `<number>. <step> <subject>` (for example `1. settle-task g-1/task`), the subject of everything in `stays` and the
+  name of every accepted blocker. Each text is listed once and must stand by itself: `1. x` in `11. x` does not count.
 - `dryRun.threads[]` has `threadId`, `environmentId`, `role` (`coordinator`, `dispatcher`, `retired_dispatcher`,
   `worker`), `link`, `branch`, `prUrl`, `worktree`, `status`, `mergeProof`, `lane` and `notes` (a list of codes). `lane`
   is `grouped`, `direct`, `archive-only`, `none` or, for an accepted `retain`, `retained`. `mergeProof` is `ancestor`,
@@ -146,12 +147,15 @@ again.
 
 **Message pages.** The first page has `hasMore: false`. Each following page was read with `beforePosition` equal to the
 `earlierPosition` of the page before it. The read is complete when the last page has no `earlierPosition`, or when it
-reaches a run before the needed window. An item with `textTruncated: true` is complete only outside the window, or in the
-run that showed the Dry-Run when every text of `mustInclude` is visible anyway. The window is:
+reaches a run before the needed window. An item with `textTruncated: true` is complete only outside the window. The window
+is:
 
-- for `confirm`: from the run that showed the Dry-Run onward. If no message of the user has the code, the active run;
+- for `confirm`: after the message that an earlier confirmation used, the message with the code, every later message of
+  the user and the run that showed the Dry-Run. A truncated text in that run does no harm when every text of
+  `mustInclude` is visible anyway. Without a message that has the code, every message of the user since the start of the
+  active run;
 - for a direct Worker cleanup: every run after the Worker's stored run;
-- for the summary: every run from the one that issued it.
+- for the summary: the same, from the run that issued it.
 
 ## 3. Freshness
 
@@ -218,16 +222,32 @@ is `deliver-summary`, `unpin-self` only for a pinned thread, `archive-self`. `un
 `unarchive-dispatcher` are never planned, so the Dry-Run does not list them. An archived, retained or deleted thread and
 a closed group get no step.
 
-**Allowed changes.** Besides the results of the steps, the acknowledged terminal milestone of a `settle-task` command and
-the run that it starts in the Coordinator are expected. While that milestone or the command's wake is not acknowledged,
-or the Dispatcher runs, the answer is `wait` with `dispatcher_working`.
+**One use.** `confirm` stores the confirmed actions in order, each with its target: for `ungroup-worker` also the ID of
+the sidebar group. They are the only authority for `next`. The steps that the facts still ask for must be a subsequence
+of the confirmed actions that are still open. A confirmed action that the facts no longer ask for is done, whoever did
+it, and never opens again. Any other step voids the confirmation. That covers a thread that the user unarchives,
+unsettles, groups or pins again after `next` saw the target state, a Worker in another sidebar group, and a schedule
+that appears later. `unpin-self` is compared only when phase D begins, because a tidy between the steps may pin the
+Coordinator for a while. The steps `unarchive-worker`, `unarchive-dispatcher` and the `disable-session` after a failed
+deletion are never planned and follow only from the step before them.
 
-A Worker that somebody else archived meanwhile is accepted only when it was already cleaned and the archive has the same
-proof that `archive-worker` needs. A Worker that left its sidebar group and a Coordinator that is no longer pinned are
-accepted. A Worker that joined another sidebar group than the confirmed one voids the confirmation, because the
-confirmed plan has no step for it. So does a Coordinator that is newly pinned when phase D begins. A tidy between the
-steps may pin it for a while. Each `ungroup-worker` and `unpin-self` is confirmed for one use: a Worker that is grouped
-again, or a Coordinator that is pinned again after `next` saw it without its group or pin, voids the confirmation too.
+**Allowed changes.** Besides the results of the steps, the acknowledged terminal milestone of a `settle-task` command
+and the run that it starts in the Coordinator are expected. A Worker that somebody else archived meanwhile is accepted
+only when it was already cleaned and the archive has the same proof that `archive-worker` needs.
+
+**Progress of a submitted cleanup.** As long as the command or its terminal milestone is not finished, the answer is
+`wait`, and the reason follows from who has work to do:
+
+- `cleanup_running`: the Worker is busy.
+- `dispatcher_working`: the Dispatcher is busy.
+- `wake_unsent`: the wake of the command is not acknowledged. This is the answer in the issuing run, whatever result was
+  reported. Forward the `delivery.fallback` of the command and run its `ackCommand`. Every later run gets the identical
+  command again, which prints the same fallback and creates no second command.
+- `dispatcher_stalled`: nobody is busy, although the command is open or its milestone is not acknowledged. `subject` is
+  the task and `message` names the Dispatcher and what is missing. The Dispatcher must finish or reject the command, or
+  deliver the milestone. The confirmation stays valid.
+
+A command that is still open in a closed group can never finish. It gives `cleanup_failed`.
 
 A message that is queued in the Coordinator gives `wait` with `message_queued` before every step of phases A to C. The
 user may use it to cancel. Only `unarchive-worker` and `unarchive-dispatcher` do not wait, because they restore a
@@ -243,13 +263,14 @@ thread is still active in a later run, the checks of phase D run again. A messag
 other than that code, gives `summary_unconfirmed`. If the issuing run ended before it showed the summary, the next call
 returns the summary again with a new code.
 
+**`deliver-summary`.** `mustInclude` holds the `code` and, each once, every removed worktree, deleted branch, disabled
+session, deleted schedule, closed group and retained Worker, the link of every archived thread or its ID, what the
+cleanups retained and the subject of everything in `stays`.
+
 **`settle-task`.** The command is `task.settle` with `authSource: "user-confirmed"`,
 `evidenceRef: "coordinator-cleanup:<confirmationId>"`, the task and the bound Worker. The payload is
 `{"worktreePath": "…", "archiveBy": "lead", "inputDigest": "<64 hex>"}`. `commandId` is derived from the confirmation,
 the group and the task. If the command output has `delivery.fallback`, forward each `hostCall` and run its `ackCommand`.
-While the wake of the command is not acknowledged, `next` answers `wait` in the issuing run. In every later run it
-returns the identical command again, whatever result was reported, and that prints the same `delivery.fallback`. The
-repetition creates no second command.
 
 **`send-cleanup`.** `args` has `threadId`, `mode: "queue"`, a stored `clientRequestId` and `message`:
 
@@ -270,15 +291,18 @@ followed by the receipt instructions. The Worker ends that run with one JSON obj
  "diskFreeSummary": "…", "summary": "…"}
 ```
 
-All fields are required and no other field is allowed. The receipt alone proves nothing: the worktree must still be at
-the expected HEAD and clean, an existing workflow state must be `cleaned-up` without open resources, and every removed
-worktree must be gone from the disk and from Git's list. Otherwise the answer is `cleanup_failed`. If the Worker changed
-in another way than by its cleanup, for example by a new child worktree, the answer is `confirmation_void` and no proof
-of the cleanup is kept. A kept proof counts only while the worktree has the same HEAD, resources and children. A child
-worktree that appears after a grouped cleanup is listed in `stays`.
+All fields are required and no other field is allowed. The receipt alone proves nothing: every removed worktree must be
+gone from the disk and from Git's list, and the worktree must be cleaned. That means the expected HEAD, no changes and,
+with a workflow state, the stage `cleaned-up`, no open resource and nothing of the ownership manifest left that a
+cleanup removes. Otherwise the answer is `cleanup_failed`. If the Worker changed in another way than by its cleanup, for
+example by a new child worktree, the answer is `confirmation_void` and no proof of the cleanup is kept. A resource that
+the cleanup keeps must be recorded with a kept disposition, not only be named under `retained`. A kept proof counts only
+while the same check holds and the resources and children are those of the proof, or when the worktree is gone. A
+worktree that cannot be read gives `evidence_invalid`. A child worktree that appears after a grouped cleanup is listed
+in `stays`.
 
-**`wait` reasons.** `cleanup_running`, `dispatcher_working`, `issuing_run_active`, `message_queued`, `refresh_pending`
-and `summary_reply`.
+**`wait` reasons.** `cleanup_running`, `dispatcher_working`, `dispatcher_stalled`, `issuing_run_active`,
+`message_queued`, `refresh_pending`, `summary_reply` and `wake_unsent`.
 
 **`halt` reasons.** Evidence codes; `no_confirmation`, `ledger_damaged`; and with `final: true`: `confirmation_void`,
 `action_refused`, `cleanup_failed`, `cleanup_receipt_missing`, `cleanup_ambiguous`, `inputs_changed`, `result_unknown`,
@@ -302,13 +326,17 @@ Checked against T3 Code 0.1.17. A message counts as written by a human only when
    edit a queued message without changing its origin.
 
 The whole message, without surrounding white space and backticks, must be the code. Otherwise a reply that quotes or
-rejects the code could count as consent. The user must have seen the plan before: all texts of `mustInclude` appear in
-messages of the Coordinator from one run, before the message with the code. A later message of the user
-(`createdBy: "user"`, scheduled prompts excepted) that is not the code withdraws it. The codes are
-`confirmation_missing` (no message is the code, or it was withdrawn), `confirmation_not_human` (rule 1 to 3),
-`plan_not_shown` (show the Dry-Run in full and ask again; a thread link that changed since then also gives this code)
-and `confirmation_queued` (rule 4: ask the user to send it again while this thread is idle). An answer to an interactive
-question does not count.
+rejects the code could count as consent. The user must have seen what the code stands for: one run of the Coordinator
+showed all texts of `mustInclude` in its messages before the message with the code and after the message that an earlier
+confirmation used. A later message of the user (`createdBy: "user"`, scheduled prompts excepted) that is not the code
+withdraws it. The final summary and its `continue` code follow the same rules, from the run that issued the summary
+onward.
+
+The codes of `confirm` are `confirmation_missing` (no message is the code, or it was withdrawn),
+`confirmation_not_human` (rule 1 to 3), `plan_not_shown` (show the Dry-Run in full and ask again; a thread link that
+changed since then also gives this code) and `confirmation_queued` (rule 4: ask the user to send it again while this
+thread is idle). When no run showed all texts, the last run that showed some of them decides: `evidence_missing` if it
+is cut or not completely in the read, otherwise `plan_not_shown`. An answer to an interactive question does not count.
 
 A process under the same OS account can forge local files. That is the documented trust boundary.
 

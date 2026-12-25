@@ -14,46 +14,48 @@ def ordinal(run_id):
     return int(found.group(1)) if found else None
 
 
+def is_cut(items):
+    return any(item.get("textTruncated") is not False for item in items)
+
+
 @dataclass
 class Messages:
-    """All items of the read, oldest first."""
+    """The items of a read, or of its part after a bound, oldest first."""
     thread: str
     items: list
     runs: dict
-    whole: bool      # nothing precedes the oldest item
+    whole: bool      # nothing that belongs here precedes the oldest item
 
-    def since(self, keep, before=lambda item: True):
-        """Items from the first one that `keep` accepts, or None when the read may miss some or a text is cut.
+    def _part(self, start, reached):
+        return Messages(self.thread, self.items[start:], self.runs, self.whole or reached)
 
-        The read reaches far enough when it holds an item that `before` accepts ahead of the window, or the start of
-        the thread.
-        """
-        start = next((i for i, item in enumerate(self.items) if keep(item)), len(self.items))
-        window = self.items[start:]
-        if (not self.whole and not any(before(item) for item in self.items[:start])
-                or any(item.get("textTruncated") is not False for item in window)):
-            return None
-        return window
+    def after(self, position):
+        """The part after this position, or everything without one."""
+        if position is None:
+            return self
+        start = next((i for i, item in enumerate(self.items) if item["position"] > position), len(self.items))
+        return self._part(start, start > 0)
 
     def _from(self, first):
-        """Items from run number `first` onward. An item without a run says nothing about the runs before it."""
-        def number(item):
-            return ordinal(item.get("runId"))
-        return self.since(lambda item: (number(item) or 0) >= first, lambda item: number(item) is not None)
+        """The part from run number `first` onward. An item without a run says nothing about the runs before it."""
+        numbers = [ordinal(item.get("runId")) for item in self.items]
+        start = next((i for i, number in enumerate(numbers) if (number or 0) >= first), len(numbers))
+        return self._part(start, any(number is not None for number in numbers[:start]))
+
+    def from_run(self, run_id):
+        return self._from(ordinal(run_id) or 0)
+
+    def after_run(self, run_id):
+        """All items after this run, or None when the read may miss some or a text is cut."""
+        last = ordinal(run_id) if run_id else 0
+        part = None if last is None else self._from(last + 1)
+        return part.items if part and part.whole and not is_cut(part.items) else None
 
     def holds_start_of(self, run_id):
         """Whether the read reaches back to the first item of this run."""
         first = ordinal(run_id)
         return self.whole or first is not None and any(
             (ordinal(item.get("runId")) or first) < first for item in self.items)
-
-    def since_run(self, run_id):
-        first = ordinal(run_id)
-        return None if first is None else self._from(first)
-
-    def after_run(self, run_id):
-        last = ordinal(run_id) if run_id else 0
-        return None if last is None else self._from(last + 1)
 
 
 def parse(pages, thread):
@@ -109,73 +111,75 @@ def human_failure(messages, item):
     return None if started and started == item.get("updatedAt") else "confirmation_queued"
 
 
-def confirmation(messages, code, active_run, used):
-    """(message item, None) or (None, reason). `used` is the position of the message of an earlier confirmation."""
-    window = messages.since(lambda item: _is_code(item, code))
-    if not any(_is_code(item, code) for item in messages.items):
-        window = messages.since_run(active_run) if active_run else messages.items if messages.whole else None
-    if window is None:
-        return None, "evidence_missing"
-    # Whatever the user wrote last holds.
-    ended = [item["position"] for item in window if _is_from_user(item) and not _is_code(item, code)]
-    after = max([*ended, -1 if used is None else used])
-    found = [item for item in window if _is_code(item, code) and item["position"] > after]
-    reason = "confirmation_missing"
-    for item in reversed(found):
-        failure = human_failure(messages, item)
-        if failure is None:
-            return item, None
-        reason = failure if reason == "confirmation_missing" else reason
-    return None, reason
+def _shows(shown, text):
+    """Whether `text` stands there by itself. A longer number, name or path that contains it is another one."""
+    return re.search(rf"(?<![\w/-]){re.escape(text)}(?![\w/-])", shown) is not None
 
 
-def _shown_until(items, texts):
-    """The index of the message with which the thread has shown all `texts`, or None.
+def _showing(messages, texts):
+    """(position, None) of the message with which one run has shown all `texts`, or (None, reason).
 
     The host can split a long text over several messages.
     """
-    shown = ""
-    for index, item in enumerate(items):
-        if item["type"] == "assistant_message":
-            shown += "\n" + text_of(item)
-            if all(text in shown for text in texts):
-                return index
-    return None
-
-
-def display_failure(messages, reply, code, texts):
-    """Why no single run showed all `texts` of a plan with this `code` before the user's `reply`, or None."""
     runs = {}
     for item in messages.items:
-        if item["type"] == "assistant_message" and item.get("runId") and item["position"] < reply["position"]:
+        if item["type"] == "assistant_message" and item.get("runId"):
             runs.setdefault(item["runId"], []).append(item)
-    if any(_shown_until(items, texts) is not None for items in runs.values()):
-        return None
+    for items in reversed(list(runs.values())):
+        shown = ""
+        for item in items:
+            shown += "\n" + text_of(item)
+            if all(_shows(shown, text) for text in texts):
+                return item["position"], None
+    # Only the last run that shows a part of it can be the showing. Older cut texts would block every new attempt.
+    parts = [run for run, items in runs.items() if any(_shows(text_of(item), text) for item in items for text in texts)]
+    unseen = is_cut(runs[parts[-1]]) or not messages.holds_start_of(parts[-1]) if parts else not messages.whole
+    return None, "evidence_missing" if unseen else "plan_not_shown"
 
-    def is_cut(items):
-        return any(item.get("textTruncated") is not False for item in items)
-    showing = {run: items for run, items in runs.items() if any(code in text_of(item) for item in items)}
-    if showing:
-        unseen = any(is_cut(items) or not messages.holds_start_of(run) for run, items in showing.items())
-    else:
-        # Any part that was not read can be the showing itself.
-        unseen = not messages.whole or any(map(is_cut, runs.values()))
-    return "evidence_missing" if unseen else "plan_not_shown"
+
+def consent(messages, code, texts, run):
+    """(message item, None) or (None, reason): the user's reply `code` to the run that showed all `texts`.
+
+    `messages` begins after the bound of the question, and nothing before it counts. While nobody has replied, every
+    message of the user since `run` must be readable.
+    """
+    reason, later = None, []
+    for index in reversed(range(len(messages.items))):
+        item = messages.items[index]
+        if not _is_code(item, code):
+            later += [item] if _is_from_user(item) else []
+            continue
+        if is_cut([item, *later]):
+            found = "evidence_missing"
+        elif later:
+            # Whatever the user wrote last holds.
+            found = "confirmation_missing"
+        else:
+            found = human_failure(messages, item)
+            if found is None:
+                before = Messages(messages.thread, messages.items[:index], messages.runs, messages.whole)
+                found = _showing(before, texts)[1]
+                return (None, found) if found else (item, None)
+        reason = reason or found
+    if reason:
+        return None, reason
+    part = messages.from_run(run)
+    unread = not part.whole or is_cut([item for item in part.items if _is_from_user(item)])
+    return None, "evidence_missing" if unread else "confirmation_missing"
 
 
 def summary_reply(messages, issued_run, must_include, code):
     """The state of the final summary: `missing`, `hidden`, `silent`, `other` or `confirmed`."""
-    window = messages.since_run(issued_run)
-    if window is None:
+    part = messages.from_run(issued_run)
+    _item, reason = consent(part, code, must_include, issued_run)
+    if reason is None:
+        return "confirmed"
+    shown, hidden = _showing(part, must_include)
+    if "evidence_missing" in (reason, hidden):
         return "missing"
-    end = _shown_until(window, must_include)
-    if end is None:
+    if hidden:
         return "hidden"
-    # Milestones and other agent messages are expected. Whatever carries the user's name must be the code.
-    replies = [item for item in window[end + 1:] if item["type"] == "user_message" and item.get("createdBy") == "user"]
-    if not replies:
-        return "silent"
-    return "confirmed" if _is_code(replies[-1], code) and human_failure(messages, replies[-1]) is None else "other"
+    return "other" if any(_is_from_user(item) for item in part.after(shown).items) else "silent"
 
 
 def marked_runs(messages, window, marker, sender):

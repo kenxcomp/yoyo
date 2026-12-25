@@ -449,7 +449,7 @@ def open_receipts(unit, group, items):
 
 
 def leftovers(view):
-    """Resources of the ownership manifest that an archived Worker has not brought to their intended end."""
+    """Resources of the ownership manifest that no cleanup has brought to their intended end."""
     found, tree = [], view.tree
     for child in tree["children"]:
         if child["removable"]:

@@ -1,7 +1,7 @@
 """The command `next`, which returns one verified step at a time."""
 from communication import continuation, drift
 from communication.contracts import digest
-from sidebar import archive, layout
+from sidebar import archive
 
 from . import admission, direct, evidence, ledger as ledgers, messages, phases, plan as plans, preflight, \
     scope as ownership
@@ -31,7 +31,10 @@ TEXT = {
     "slot_reused": "Another group took the place of a confirmed group.",
     "summary_unconfirmed": "The user wrote something else than the code, or new work arrived. Show the summary again.",
     "cleanup_running": "The Worker runs its cleanup.",
-    "dispatcher_working": "The Dispatcher is working or its message is not acknowledged. The user can continue here at any time.",
+    "dispatcher_working": "The Dispatcher is working. The user can continue here at any time.",
+    "dispatcher_stalled": "The Dispatcher does nothing, although its work is not finished. It must finish or reject the "
+                          "command, or deliver its message. The confirmation stays valid.",
+    "wake_unsent": "The Dispatcher was not woken. Forward the `delivery.fallback` of the command and run its `ackCommand`.",
     "issuing_run_active": "The run that received the last step is still active.",
     "message_queued": "A message for this thread waits. End the turn, so that it is read before the next step.",
     "refresh_pending": "The Dispatcher has not claimed its refresh.",
@@ -71,9 +74,10 @@ class Run:
         if self.data["halt"]:
             return _answer("halt", **self.data["halt"])
         try:
-            return self._advance()
-        except Stop as stop:
-            return self._stop(stop)
+            try:
+                return self._advance()
+            except Stop as stop:
+                return self._stop(stop)
         except ledgers.Conflict:
             # Another call used the same facts first. Its step is the outstanding one now.
             return _answer("halt", self.phase, "evidence_stale")
@@ -92,6 +96,9 @@ class Run:
             self.data["halt"] = fields
         # Unusable evidence leaves the stored run as it is, so the same step can be verified with better evidence.
         if not stop.reason.startswith("evidence_"):
+            if self.unit:
+                # What the facts show as done before a wait stays done, even if it is reverted before the comparison.
+                self._follow_steps()
             self._save()
         return _answer(stop.state, **fields)
 
@@ -105,10 +112,8 @@ class Run:
         if self.unit.coordinator["archived"]:
             return self._ended()
         self._nobody_vanished()
-        plans.follow_places(self.data["plan"]["facts"], self.unit)
         self._reconcile()
         if self.forced is None:
-            phases.forget_unsent(self.unit, self.data)
             phases.background(self.unit, self.data["confirmation"])
             self._compare()
         return self._issue()
@@ -181,16 +186,8 @@ class Run:
             reached = self._sent(step)
         else:
             reached = phases.is_reached(self.unit, step)
-            if reached and step["step"] == "settle-task" \
-                    and phases.is_unsent(self.unit, step["subject"], step["before"]["commandId"]):
-                # The command is stored, but nobody has woken its Dispatcher. A reported result says nothing about that.
-                if issuing:
-                    raise wait("dispatcher_working", step["subject"])
-                # The same command again has no second effect, so nothing limits the number of repetitions.
-                self._again(step)
-                return
             if reached:
-                self._reached(step)
+                self._reached(step, issuing)
         if reached:
             self.data["outstanding"] = None
         elif self.answer == "refused" or self.answer is None and issuing:
@@ -202,16 +199,12 @@ class Run:
         else:
             # The issuing run has ended, so its call can no longer arrive. The step is evaluated again and issued once.
             self._force_again(step)
-            self._again(step)
-
-    def _again(self, step):
-        self.data.update(outstanding=None, retry=[step["step"], step["subject"]])
+            self.data.update(outstanding=None, retry=step["action"])
 
     def _force_again(self, step):
         """No fact of the unit asks for a forced step, so an interrupted one is built again from the stored one."""
         if step["step"].startswith("unarchive-"):
-            self.forced = plans.Step(step["phase"], step["step"], step["subject"],
-                                     layout.organize("unarchive", step["threadId"], step["environmentId"]))
+            self._force_unarchive(step, step["step"])
         elif step["step"] == "disable-session" and step["before"]["failedSchedule"]:
             self._disable_after(step["before"]["failedSchedule"], step["subject"])
 
@@ -224,31 +217,55 @@ class Run:
         if state == "failed":
             raise halt(value, step["subject"])
         if state == "done":
-            proofs = {**self.data["proofs"], step["before"]["item"]: {
-                **value, "confirmation": self.data["confirmation"]["id"]}}
-            self.unit = Unit(self.local, self.unit.evidence, proofs)
-            # The proof outlives this run, so it is kept only when the cleanup explains every change of its Worker.
-            # The comparison of the whole unit is too late: a problem of another Worker can come first.
-            view = self.unit.workers[step["environmentId"], step["threadId"]]
-            found = plans.changes_of(self.data["plan"]["facts"], view, self._cleaned(self._expected()), self._archived())
-            if found:
-                raise halt("confirmation_void", step["subject"], changes=found)
-            self.data["proofs"] = proofs
+            self._take_proof(step, value)
         return state == "done"
 
-    def _reached(self, step):
+    def _take_proof(self, step, value):
+        """The proof outlives this run, so it is kept only when the cleanup explains every change of its Worker.
+
+        The comparison of the whole unit is too late: a problem of another Worker can come first.
+        """
+        item = step["before"]["item"]
+        proofs = {**self.data["proofs"], item: {**value, "confirmation": self.data["confirmation"]["id"]}}
+        self.unit = Unit(self.local, self.unit.evidence, proofs)
+        view = self.unit.workers[step["environmentId"], step["threadId"]]
+        holds = view.runs.get(item) == value["runId"]
+        runs = {*self._cleaned(self._expected()).get(view.subject, ()), value["runId"]}
+        found = plans.changes_of(self.data["plan"]["facts"], view, {view.subject: runs}, self._archived())
+        # A resource that was added beside the cleanup is no failure of the cleanup.
+        if found and (holds or {row["field"] for row in found} <= {"ownership", "children"}):
+            raise halt("confirmation_void", step["subject"], changes=found)
+        if not holds:
+            left = preflight.leftovers(view) if view.tree["ownership"] else []
+            raise halt("cleanup_failed", step["subject"], "The worktree does not show a finished cleanup."
+                       + (f" Left: {preflight.some(left)}." if left else ""))
+        self.data["proofs"] = proofs
+
+    def _force_unarchive(self, step, name):
+        key = step["environmentId"], step["threadId"]
+        self.forced = plans.Step(step["phase"], name, step["subject"], self.unit.workers.get(key))
+
+    def _reached(self, step, issuing):
         name = step["step"]
         if name.startswith("unarchive-"):
             raise halt("new_run", step["subject"])
+        if name == "settle-task" and issuing:
+            # A reported result says nothing about the wake. A later run returns the same command again.
+            view = self.unit.workers[step["environmentId"], step["threadId"]]
+            stop = phases.progress(self.unit, self.data["confirmation"], view,
+                                   next(item for item in view.items if item.name == step["subject"]))
+            if stop and stop.reason == "wake_unsent":
+                raise stop
         if name in ("archive-worker", "archive-dispatcher"):
             after = self.unit.evidence.get("thread", step["threadId"], step["environmentId"])
             found = archive.archive_check(step["threadId"], step["environmentId"], step["before"], after)
             if found["calls"]:
-                self.forced = plans.Step(step["phase"], f"un{name}", step["subject"], found["calls"][0])
+                self._force_unarchive(step, f"un{name}")
             elif found["reasons"]:
                 raise halt("archive_unproven", step["subject"], ", ".join(found["reasons"]))
             elif name == "archive-worker":
-                self.data["archived"] = [*self.data["archived"], step["subject"]]
+                # From now on the confirmed facts have it archived, whatever proves that later.
+                self.data["plan"]["facts"]["workers"][step["action"][1]]["archived"] = True
         elif name == "delete-schedule":
             self.data["deletedSchedules"] = [*self.data["deletedSchedules"], step["subject"]]
         elif name == "disable-session" and step["before"]["failedSchedule"]:
@@ -342,10 +359,15 @@ class Run:
         return found
 
     def _archived(self):
-        """Workers whose archive is a step of this run, or has the same proof."""
-        return {*self.data["archived"], *(
-            view.subject for view in self.unit.workers.values() if view.archived and not view.uncleaned
-            and set(phases.archive_failures(self.unit, view)) <= {"already_archived", "thread_not_listed"})}
+        """Workers whose archive has the proof that `archive-worker` needs, whoever made it."""
+        return {view.subject for view in self.unit.workers.values() if view.archived and not view.uncleaned
+                and set(phases.archive_failures(self.unit, view)) <= {"already_archived", "thread_not_listed"}}
+
+    def _follow_steps(self):
+        """Close every confirmed action that the facts no longer ask for. Return what was never confirmed."""
+        self.steps = plans.steps(self.unit, frozenset(self.data["plan"]["retained"]))
+        self.data["plan"]["open"], found = plans.still_open(self.data["plan"]["open"], self.steps)
+        return found
 
     def _compare(self):
         stored = self.data["plan"]
@@ -363,17 +385,9 @@ class Run:
         expected = self._expected()
         found = [{"subject": row["subject"], "field": row["code"]} for row in rows]
         found += plans.changes(stored["facts"], self.unit, expected, self._cleaned(expected), self._archived())
-        left = plans.steps(self.unit, decision.retained)
-        if left[0].phase == "A":
-            # Outside of this run nobody may close a group whose Workers still need their Dispatcher.
-            found += [{"subject": group["groupId"], "field": "status"} for group in self.unit.scope.groups
-                      if self._closed_since(group["groupId"])]
-        elif left[0].phase == "D" and plans.is_pinned(self.unit) and not stored["facts"]["pinned"]:
-            # A tidy between the steps pins the Coordinator. Only this phase has a step for the pin.
-            found.append({"subject": self.local.thread, "field": "pinned"})
+        found += self._follow_steps()
         if found:
             raise halt("confirmation_void", found[0]["subject"], changes=found)
-        self.steps = left
 
     def _closed_since(self, group_id):
         group, before = self.unit.scope.repository.find(group_id), self.data["plan"]["facts"]["groups"].get(group_id)
@@ -394,9 +408,7 @@ class Run:
             step = next(row for row in self.steps if row.step != "deliver-summary" or not self.data["summary"])
             self._ready(step)
         before, summary = {}, None
-        if step.step.startswith("unarchive-"):
-            action = {"step": step.step, "kind": "host", "tool": step.target["tool"], "args": step.target["args"]}
-        elif step.step == "deliver-summary":
+        if step.step == "deliver-summary":
             action, before, summary = phases.deliver_summary(self.unit, step, self.data, self.data["revision"])
         elif step.step == "disable-session":
             action, before = phases.disable_session(self.unit, step, self.data, self.failed_schedule)
@@ -425,8 +437,8 @@ class Run:
 
     def _store(self, step, action, before, summary):
         own, confirmation = self.unit.coordinator, self.data["confirmation"]
-        attempt = 2 if self.data["retry"] == [step.step, step.subject] else 1
-        environment, thread = self._thread_of(step)
+        attempt = 2 if self.data["retry"] == step.action else 1
+        environment, thread = step.key
         run = own["activeRunId"] or own["latestRunId"]
         action = {"id": f"{step.step}-{digest([confirmation['id'], step.step, step.subject, self.data['revision']])[:12]}",
                   **action}
@@ -434,19 +446,11 @@ class Run:
         if summary is not None:
             self.data["summary"] = {**before, "issuedRunId": run}
         self.data.update(retry=None, outstanding={
-            "id": action["id"], "step": step.step, "phase": step.phase, "subject": step.subject, "threadId": thread,
-            "environmentId": environment, "before": before, "issuedRunId": run,
+            "id": action["id"], "step": step.step, "phase": step.phase, "subject": step.subject, "action": step.action,
+            "threadId": thread, "environmentId": environment, "before": before, "issuedRunId": run,
             "issuedAt": evidence.iso(evidence.now()), "attempt": attempt, "answer": None})
         self._save()
         return _answer("action", step.phase, subject=step.subject, action=action, summary=summary)
-
-    def _thread_of(self, step):
-        """(environment, thread) that the step acts on, for its later verification."""
-        if step.step.startswith("unarchive-"):
-            args = step.target["args"]
-            return args.get("environmentId", "local"), args["threadId"]
-        target = step.target[0] if isinstance(step.target, tuple) else step.target
-        return getattr(target, "key", ("local", step.subject))
 
 
 def next_step(cwd, thread, directory, answer):

@@ -9,7 +9,7 @@ from communication.contracts import validate
 from communication.group_store import read_private_json, receipts_dir
 from sidebar import archive, layout
 
-from . import evidence, gitfacts, scope as ownership
+from . import evidence, gitfacts, preflight, scope as ownership
 from .messages import ordinal
 
 REMOTE = "remote"
@@ -149,12 +149,21 @@ class WorkerView:
         return max(found, key=lambda run: ordinal(run) or 0, default=None)
 
     def _still_holds(self, proof):
-        """Whether the worktree is as the proven cleanup left it. Nobody has cleaned later commits or children."""
-        if self.tree_error or self.tree is None:
-            return True  # It is gone, or its damage is a blocker of its own.
-        return (proof["head"] == self.tree["head"]
-                and gitfacts.same_manifest(proof.get("ownership"), self.tree["ownership"])
-                and gitfacts.same_children(proof.get("children", ()), gitfacts.child_rows(self.tree)))
+        """Whether the worktree is as the proven cleanup left it. A new receipt becomes a proof by the same check."""
+        if self.place.kind == gitfacts.MISSING:
+            return True  # Somebody has reclaimed it since then.
+        return (self._is_cleaned(proof["head"]) and gitfacts.same_manifest(proof["ownership"], self.tree["ownership"])
+                and gitfacts.same_children(proof["children"], gitfacts.child_rows(self.tree)))
+
+    def _is_cleaned(self, head):
+        """Whether the worktree shows a finished cleanup at this commit, with nothing left for another one."""
+        if self.tree_error or self.tree is None or self.tree["head"] != head or self.tree["changes"]:
+            return False
+        try:
+            return self.place.state is None or (
+                self.tree["stage"] == "cleaned-up" and not self.stage_reasons and not preflight.leftovers(self))
+        except ValueError:
+            return False
 
     def _verified(self, item):
         receipt = self.unit.cleanup_receipt(item)

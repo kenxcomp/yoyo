@@ -58,7 +58,8 @@ For `clean`, show the complete Dry-Run:
 3. everything that stays, with the reason;
 4. what was not checked, including other repositories, and the state of simulators.
 
-Include every text of `mustInclude` unchanged, all in the same turn. `confirm` checks this.
+Include every text of `mustInclude` unchanged, all in the same turn, and each action as the plain line given
+there. `confirm` checks this.
 
 Say plainly that child worktrees and temporary branches cannot be restored afterwards, and that archived threads can.
 Then ask the user to send the `code` as a message of its own while this thread is idle, and end the turn. An answer in a
@@ -79,6 +80,8 @@ Repeat with fresh evidence: call `next`, execute, then call `next` with the resu
 | `action`, `kind: command` | Write `files`, replace their placeholders and run `argv`. A command that fails counts as refused. For `settle-task`, forward each `delivery.fallback[].hostCall` and run its `ackCommand` |
 | `action`, `kind: message` | See below |
 | `wait` | Tell the user what is running and end the turn. A milestone usually continues the run. Say that they can also write here at any time |
+| `wait` with `wake_unsent` | Forward the `delivery.fallback` of the last command now, run its `ackCommand` and call `next` again. If that fails, tell the user. The next run returns the command again |
+| `wait` with `dispatcher_stalled` | Tell the user what `message` says. If they agree, send the Dispatcher a message to finish it. Then end the turn |
 | `halt` | Report `reason`, `message` and `changes`, and what is already done. With `final: true` a new check and confirmation are needed. Otherwise collect the evidence again |
 | `done` | Stop |
 

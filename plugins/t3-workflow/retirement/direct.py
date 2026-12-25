@@ -14,6 +14,7 @@ RECEIPT = """
 Run `python3 -B {cli} check-inputs --expect {digest}` in the worktree before the first deletion.
 - If the inputs changed or the check fails, delete nothing and set `inputsUnchanged` and `gitStatusClean` to false.
 - Remove only resources that the ownership manifest of this worktree records. Report all others under `retained`.
+- Record the disposition of every resource in the manifest, also of one that you keep.
 - Write no group receipt.
 
 End this run with one JSON object, alone or in one fenced `json` block. All fields are required and no other is allowed:
@@ -68,20 +69,11 @@ def _receipt_failure(receipt, step, local):
     return "cleanup_failed" if remaining else None
 
 
-def _is_clean(view, head):
-    """Whether the worktree itself shows the end of the cleanup that the receipt reports."""
-    if view.tree_error or view.tree is None or view.tree["head"] != head or view.tree["changes"]:
-        return False
-    try:
-        return view.place.state is None or view.tree["stage"] == "cleaned-up" and not view.stage_reasons
-    except ValueError:
-        return False
-
-
 def outcome(unit, step):
     """(state, value) of the outstanding cleanup message.
 
-    States: `unsent`, `running`, `failed` with a halt reason, `evidence` with an evidence code and `done` with the proof.
+    States: `unsent`, `running`, `failed` with a halt reason, `evidence` with an evidence code and `done` with the
+    claimed proof. It counts only when `WorkerView` accepts it, like every proof of the ledger.
     """
     key = step["environmentId"], step["threadId"]
     view = unit.workers.get(key)
@@ -108,10 +100,8 @@ def outcome(unit, step):
     if receipt is None:
         return "failed", "cleanup_receipt_missing"
     failure = _receipt_failure(receipt, step, unit.local)
-    if failure:
-        return "failed", failure
-    if not _is_clean(view, step["before"]["head"]):
-        return "failed", "cleanup_failed"
+    if failure or view.tree_error or view.tree is None:
+        return "failed", failure or "cleanup_failed"
     return "done", {"thread": key[1], "runId": run, "head": receipt["headSha"], "ownership": view.tree["ownership"],
                     "children": gitfacts.child_rows(view.tree),
                     **{name: receipt[name] for name in (*LISTS, "diskFreeSummary")}}

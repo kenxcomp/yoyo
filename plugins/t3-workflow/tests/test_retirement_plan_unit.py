@@ -798,7 +798,9 @@ class Blockers(UnitFixture):
         texts = shown["mustInclude"]
         self.assertEqual(len(texts), len(set(texts)))
         self.assertEqual(set(texts), {
-            shown["code"], LEAD, DISPATCHER, WORKER, link, f"{gid}/other", gid, str(kept),
+            shown["code"], LEAD, DISPATCHER, WORKER, link, str(kept), f"1. settle-task {gid}/other",
+            "2. archive-worker worker-2", f"3. close-group {gid}", f"4. archive-dispatcher {DISPATCHER}",
+            f"5. deliver-summary {LEAD}", f"6. archive-self {LEAD}",
             "feat/task", str(self.worktree), "feat/other", str(self.repo), f"{gid}/pick", *accepted})
 
     def test_a_child_worktree_that_no_cleanup_removes_is_listed(self):
@@ -934,7 +936,7 @@ class Blockers(UnitFixture):
 class PlanFacts(unittest.TestCase):
     """The comparison of a unit with its confirmed facts."""
 
-    WORKER = {"items": ["g/a"], "archived": False, "sidebarGroup": None, "latestRunId": "r:ordinal:3", "runCount": 3,
+    WORKER = {"items": ["g/a"], "archived": False, "latestRunId": "r:ordinal:3", "runCount": 3,
               "worktree": "/w", "class": "valid", "threadWorktree": "/w", "head": "1", "branch": "b", "stage": "completed",
               "ownership": {**dict.fromkeys(gitfacts.OWNED_KINDS, []), "replaySlots": [{"id": 1, "disposition": "x"}]},
               "children": [["/c", "valid", "t", "1"]]}
@@ -969,11 +971,27 @@ class PlanFacts(unittest.TestCase):
         for proven in (False, True):
             before = {**self.WORKER, "archived": True}
             self.assertEqual(plan._worker_changes(before, self.WORKER, (), proven), ["archived"])
-        # The plan has a step for a Worker that leaves its sidebar group, and none for one that joins a group.
-        self.assertEqual(self.worker(sidebarGroup="a"), ["sidebarGroup"])
-        grouped = {**self.WORKER, "sidebarGroup": "a"}
-        for after, expected in (("a", []), (None, []), ("b", ["sidebarGroup"])):
-            self.assertEqual(plan._worker_changes(grouped, {**grouped, "sidebarGroup": after}, (), False), expected)
+
+    def test_open_steps_are_a_subsequence_of_the_confirmed_ones(self):
+        def step(name, target=None):
+            return SimpleNamespace(step=name, phase="D" if name.endswith("self") else "A", action=[name, "w", target])
+        settle, archive, pin, end = map(step, ("settle-worker", "archive-worker", "unpin-self", "archive-self"))
+        first, second = step("send-cleanup", "a"), step("send-cleanup", "b")
+        here, elsewhere = step("ungroup-worker", "g"), step("ungroup-worker", "h")
+        both = [first, settle, second, settle, archive, end]
+        cases = [
+            (both, both, both, []), (both, both[1:], both[1:], []), (both, both[2:], both[2:], []),
+            # The first `settle-worker` was used, and the open one belongs to the second cleanup.
+            (both[2:], both[1:], both[2:], ["settled"]), (both[4:], both[3:], both[4:], ["settled"]),
+            ([settle, archive, end], [first, settle, archive, end], [settle, archive, end], ["cleanup"]),
+            ([here, end], [elsewhere, end], [end], ["sidebarGroup"]),
+            # Only phase D has a step for the pin, but the pin can be used up before it.
+            ([archive, end], [archive, pin, end], [archive, end], []), ([end], [pin, end], [end], ["pinned"]),
+            ([archive, pin, end], [archive, end], [archive, end], [])]
+        for number, (confirmed, left, kept, fields) in enumerate(cases):
+            with self.subTest(number):
+                self.assertEqual(plan.still_open([row.action for row in confirmed], left), (
+                    [row.action for row in kept], [{"subject": "w", "field": name} for name in fields]))
 
     def test_a_deleted_worker_has_no_runs_to_count(self):
         gone = {**self.WORKER, "archived": None, "latestRunId": None, "runCount": None, "threadWorktree": None}

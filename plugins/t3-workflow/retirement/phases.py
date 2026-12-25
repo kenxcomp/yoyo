@@ -26,8 +26,8 @@ def halt(reason, subject=None, detail="", changes=()):
     return Stop("halt", reason, subject, detail, changes)
 
 
-def wait(reason, subject=None):
-    return Stop("wait", reason, subject)
+def wait(reason, subject=None, detail=""):
+    return Stop("wait", reason, subject, detail)
 
 
 def command_id(confirmation, subject):
@@ -200,11 +200,16 @@ def deliver_summary(unit, step, ledger, attempt):
     facts = summary_facts(unit, ledger)
     code = f"continue-{digest([ledger['confirmation']['id'], attempt])[:10]}"
     parts = [*facts["removedWorktrees"], *facts["deletedBranches"], *facts["disabledSessions"],
-             *facts["deletedSchedules"], *facts["retainedWorkers"],
-             *(row["link"] or row["threadId"] for row in facts["archived"])]
-    must = [*dict.fromkeys(parts), code]
+             *facts["deletedSchedules"], *facts["closedGroups"], *facts["retainedWorkers"],
+             *(row["link"] or row["threadId"] for row in facts["archived"]), *facts["retainedByCleanup"],
+             *(row["subject"] for row in facts["stays"])]
+    must = [*dict.fromkeys(filter(None, parts)), code]
     action = {"step": step.step, "kind": "message", "mustInclude": must, "code": code}
     return action, {"mustInclude": must, "code": code}, facts
+
+
+def _unarchive(_unit, step, _ledger):
+    return _host(step, layout.organize("unarchive", step.key[1], step.key[0]), {})
 
 
 def _own(action):
@@ -215,6 +220,7 @@ BUILDERS = {
     "settle-task": _settle_task, "send-cleanup": _send_cleanup, "settle-worker": _organize_worker,
     "ungroup-worker": _organize_worker, "archive-worker": _archive_worker, "delete-schedule": _delete_schedule,
     "disable-session": disable_session, "close-group": _close_group, "archive-dispatcher": _archive_dispatcher,
+    "unarchive-worker": _unarchive, "unarchive-dispatcher": _unarchive,
     "unpin-self": _own("unpin"), "archive-self": _own("archive")}
 
 
@@ -247,67 +253,73 @@ def is_reached(unit, step):
 
 
 # ---- work of others ----
-def is_unsent(unit, subject, name):
-    """Whether a submitted cleanup still waits for the Dispatcher to be woken."""
-    group = unit.scope.repository.find(subject.partition("/")[0])
-    return bool(group) and any(row.get("kind") == "command.wake" and row.get("commandId") == name
-                               for row in transport.select_deliverable_outbox(group))
+def progress(unit, confirmation, view, item):
+    """The `Stop` of the cleanup that this confirmation has submitted for the task, or None without unfinished work.
 
-
-def forget_unsent(unit, ledger):
-    """Evaluate the unit as it was before a cleanup was submitted whose wake never left, so that it is issued again.
-
-    The stored retry marks it, because a wait can lie between the interruption and the repetition.
+    A wait names who has to act. Without this rule a user would wait for a thread that does nothing.
     """
-    step, subject = ledger["retry"] or (None, None)
-    name = command_id(ledger["confirmation"], subject)
-    if step == "settle-task" and is_unsent(unit, subject, name):
-        group = unit.scope.repository.find(subject.partition("/")[0])
-        del group["commands"][name]
-        group["outbox"] = [row for row in group["outbox"] if row.get("commandId") != name]
+    name = command_id(confirmation, item.name)
+    command = ((item.group or {}).get("commands") or {}).get(name)
+    if not command:
+        return None
+    receipt, intent, status = unit.receipt_of(item, name), item.use.intent, command.get("status")
+    run = intent.get("cleanupRunId") if intent.get("commandId") == name else None
+    if receipt and receipt["gitStatusClean"] is not True:
+        return halt("inputs_changed" if _inputs_changed(unit, view, item, name, receipt) else "cleanup_failed", item.name)
+    if status in FAILED:
+        return halt("cleanup_failed", item.name, f"The command is {status}.")
+    open_, dispatcher = status not in TERMINAL_COMMAND_STATUSES, item.group.get("activeDispatcherThreadId")
+    waiting = [row["kind"] for row in transport.select_deliverable_outbox(item.group)
+               if name in (row.get("commandId"), (row.get("frozenPayload") or {}).get("commandId"))]
+    if open_ and not ownership.is_active(item.group):
+        return halt("cleanup_failed", item.name, "The group was closed before the command ended.")
+    if open_ and "command.wake" in waiting:
+        return wait("wake_unsent", item.name)
+    if open_ and view.busy:
+        return wait("cleanup_running", view.subject)
+    if open_ and run and not receipt and view.thread["latestRunId"] == run:
+        return halt("cleanup_receipt_missing", item.name)
+    if open_ or waiting:
+        if dispatcher and unit.is_busy(dispatcher):
+            return wait("dispatcher_working", item.name)
+        missing = f"The command {name} is still {status}" if open_ else \
+            f"The delivery of {', '.join(dict.fromkeys(waiting))} for the command {name} is not acknowledged"
+        return wait("dispatcher_stalled", item.name, f"{missing}. The Dispatcher is {dispatcher or 'not bound'}.")
+    if receipt and run and intent.get("settled") is True and item.name not in view.runs:
+        # The cleanup was finished, and somebody has changed the task since then.
+        return halt("confirmation_void", item.name, changes=[{"subject": item.name, "field": "tasks"}])
+    if not (receipt and item.name in view.runs):
+        return halt("cleanup_failed", item.name, "The command ended without a settled cleanup.")
+    return None
 
 
 def background(unit, confirmation):
-    """Wait for a submitted cleanup, or halt with the reason of its failure."""
+    """Raise the `Stop` of the first unfinished cleanup. One whose wake never left is prepared for its repetition."""
     expected = expected_commands(unit, confirmation)
     for view in unit.workers.values():
         for item in view.items:
-            name = command_id(confirmation, item.name)
-            command = ((item.group or {}).get("commands") or {}).get(name)
-            if command:
-                _cleanup(unit, view, item, name, command)
+            stop = progress(unit, confirmation, view, item)
+            if stop and stop.reason == "wake_unsent":
+                _forget(item.group, command_id(confirmation, item.name))
+            elif stop:
+                raise stop
     for group in unit.scope.groups:
         if ownership.is_active(group) and set(expected.get(group["groupId"], ())) & set(group.get("commands") or {}):
             dispatcher_idle(unit, group.get("activeDispatcherThreadId"))
 
 
+def _forget(group, name):
+    """Evaluate the unit as it was before this cleanup was submitted, so that its step passes the comparison again.
+
+    The archive predicate of `sidebar/` reads the open commands of the record itself and can exempt none of them.
+    """
+    del group["commands"][name]
+    group["outbox"] = [row for row in group["outbox"] if row.get("commandId") != name]
+
+
 def dispatcher_idle(unit, thread):
     if thread and unit.is_busy(thread):
         raise wait("dispatcher_working", thread)
-
-
-def _cleanup(unit, view, item, name, command):
-    receipt, intent = unit.receipt_of(item, name), item.use.intent
-    intent = intent if intent.get("commandId") == name else {}
-    if receipt and receipt["gitStatusClean"] is not True:
-        raise halt("inputs_changed" if _inputs_changed(unit, view, item, name, receipt) else "cleanup_failed", item.name)
-    if command.get("status") in FAILED:
-        raise halt("cleanup_failed", item.name, f"The command is {command['status']}.")
-    if command.get("status") not in TERMINAL_COMMAND_STATUSES:
-        run = intent.get("cleanupRunId")
-        if view.busy:
-            raise wait("cleanup_running", view.subject)
-        if run and not receipt and view.thread["latestRunId"] == run:
-            raise halt("cleanup_receipt_missing", item.name)
-        raise wait("dispatcher_working", item.name)
-    if any(name in (row.get("commandId"), (row.get("frozenPayload") or {}).get("commandId"))
-           for row in transport.select_deliverable_outbox(item.group)):
-        raise wait("dispatcher_working", item.name)
-    if receipt and intent.get("settled") is True and item.name not in view.runs:
-        # The cleanup was finished, and somebody has changed the task since then.
-        raise halt("confirmation_void", item.name, changes=[{"subject": item.name, "field": "tasks"}])
-    if not (receipt and item.name in view.runs):
-        raise halt("cleanup_failed", item.name, "The command ended without a settled cleanup.")
 
 
 def _inputs_changed(unit, view, item, name, receipt):

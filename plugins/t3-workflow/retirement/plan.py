@@ -23,6 +23,19 @@ class Step:
     def shown(self):
         return {"phase": self.phase, "step": self.step, "subject": self.subject}
 
+    @property
+    def key(self):
+        """(environment, thread) that the step acts on. A step without a thread has its subject there."""
+        target = self.target[0] if isinstance(self.target, tuple) else self.target
+        return getattr(target, "key", (layout.LOCAL, self.subject))
+
+    @property
+    def action(self):
+        """The step with everything that decides what it does, as the ledger stores it."""
+        target = self.target[1].name if isinstance(self.target, tuple) else \
+            sidebar_group(self.target) if self.step == "ungroup-worker" else None
+        return [self.step, ownership.subject(self.key), target]
+
 
 class Decision:
     """The blockers of the unit after the user's acceptances."""
@@ -71,14 +84,10 @@ def lane(view, retained):
     return GROUPED if view.uncleaned[0].kind == ownership.ACTIVE else DIRECT
 
 
-def _sidebar_group(view):
+def sidebar_group(view):
     """The ID of the sidebar group that the Worker must leave before its archive, or None."""
     found = observations.group_id(view.row) if view.row else None
     return None if found == layout.BACKGROUND_GROUP["id"] else found
-
-
-def is_pinned(unit):
-    return bool((unit.row(unit.own_key) or {}).get("pinned"))
 
 
 def _worker_steps(view, retained):
@@ -95,7 +104,7 @@ def _worker_steps(view, retained):
             steps.append(Step("A", "settle-task", item.name, (view, item)))
         else:
             steps += [Step("A", "send-cleanup", thread, (view, item)), settle]
-    if _sidebar_group(view):
+    if sidebar_group(view):
         steps.append(Step("A", "ungroup-worker", thread, view))
     return [*steps, Step("A", "archive-worker", thread, view)]
 
@@ -115,9 +124,32 @@ def steps(unit, retained):
         if thread and not thread["archived"]:
             found.append(Step("C", "archive-dispatcher", dispatcher.thread, dispatcher))
     found.append(Step("D", "deliver-summary", unit.scope.thread))
-    if is_pinned(unit):
+    if (unit.row(unit.own_key) or {}).get("pinned"):
         found.append(Step("D", "unpin-self", unit.scope.thread))
     return [*found, Step("D", "archive-self", unit.scope.thread)]
+
+
+# The fact that asks for a step, as `changes` names it when nobody has confirmed the step.
+FIELDS = {"settle-task": "cleanup", "send-cleanup": "cleanup", "settle-worker": "settled",
+          "ungroup-worker": "sidebarGroup", "archive-worker": "archived", "delete-schedule": "schedule",
+          "disable-session": "enabled", "close-group": "status", "archive-dispatcher": "archived", "unpin-self": "pinned"}
+
+
+def still_open(confirmed, left):
+    """(open actions, [{subject, field}]): what the facts still ask for, and what they ask for without a confirmation.
+
+    `confirmed` are the open actions so far, so an action that was done once is confirmed no longer.
+    """
+    kept, found, end = [], [], len(confirmed)
+    # One step can occur several times for a subject. Its later occurrences are the open ones.
+    for step in reversed(left):
+        place = next((i for i in reversed(range(end)) if confirmed[i] == step.action), None)
+        if place is not None:
+            kept, end = [step.action, *kept], place
+        elif step.step != "unpin-self" or left[0].phase == "D":
+            # A tidy between the steps may pin the Coordinator for a while. Only phase D has a step for the pin.
+            found = [{"subject": step.action[1], "field": FIELDS[step.step]}, *found]
+    return kept, found
 
 
 # ---- Dry-Run ----
@@ -237,7 +269,6 @@ def _group_facts(unit, group):
 def _worker_facts(view):
     thread, tree = view.thread or {}, view.tree if not view.tree_error else None
     return {"items": [item.name for item in view.items], "archived": thread.get("archived"),
-            "sidebarGroup": _sidebar_group(view),
             "latestRunId": thread.get("latestRunId"), "runCount": thread.get("runCount"),
             "worktree": view.place.path, "class": view.place.kind, "threadWorktree": thread.get("worktreePath"),
             "head": tree and tree["head"], "branch": tree and tree["branch"], "stage": tree and tree["stage"],
@@ -246,29 +277,18 @@ def _worker_facts(view):
 
 
 def baseline(unit):
-    """The facts that must stay as they are. Times, titles and the Coordinator's own runs are left out."""
+    """The facts that must stay as they are. Times, titles and the Coordinator's own runs are left out.
+
+    What only a step changes is left out too: `still_open` compares the steps.
+    """
     return {
         "groups": {group["groupId"]: _group_facts(unit, group) for group in unit.scope.groups},
         "version1": {item.name: digest(item.flow) for view in unit.workers.values() for item in view.items
                      if item.kind == ownership.VERSION1},
         "unbound": sorted(item.name for item in unit.scope.unbound),
         "workers": {view.subject: _worker_facts(view) for view in unit.workers.values()},
-        "dispatchers": {row.thread: [row.group_id, row.active, (unit.thread(row.thread) or {}).get("archived")]
-                        for row in unit.scope.dispatchers},
-        "sessions": {row["id"]: [row["enabled"], row["schedule"]] for row in unit.sessions},
-        "deleted": unit.deleted, "pinned": is_pinned(unit)}
-
-
-def follow_places(facts, unit):
-    """Keep in the baseline that a Worker has left its sidebar group or the Coordinator its pin.
-
-    The confirmed plan takes each away once. A place that comes back is a new decision of the user.
-    """
-    for view in unit.workers.values():
-        if view.subject in facts["workers"] and not _sidebar_group(view):
-            facts["workers"][view.subject]["sidebarGroup"] = None
-    if not is_pinned(unit):
-        facts["pinned"] = False
+        "dispatchers": {row.thread: [row.group_id, row.active] for row in unit.scope.dispatchers},
+        "sessions": {row["id"]: row["schedule"] for row in unit.sessions}, "deleted": unit.deleted}
 
 
 def _worker_changes(before, after, cleaned, proven):
@@ -287,8 +307,6 @@ def _worker_changes(before, after, cleaned, proven):
             found.append("children")
     if before["archived"] != after["archived"] and not (after["archived"] and proven):
         found.append("archived")
-    if after["sidebarGroup"] not in (None, before["sidebarGroup"]):
-        found.append("sidebarGroup")
     # Exactly the cleanup runs may follow the confirmed run, without another one between or after them. A deleted Worker
     # has no run count, and nothing can clean it.
     count = before["runCount"] + len(cleaned) if cleaned else before["runCount"]
@@ -309,8 +327,6 @@ def _group_changes(before, after, expected):
             row != before["tasks"].get(task) and row[1] not in {name for name, owner in expected.items() if owner == task}
             for task, row in after["tasks"].items()):
         found.append("tasks")
-    if before["status"] != after["status"] and after["status"] != "closed":
-        found.append("status")
     return found
 
 
@@ -340,15 +356,10 @@ def changes(before, unit, expected, cleaned, archived):
     for kind in ("version1", "unbound"):
         if before[kind] != after[kind]:
             found.append((unit.scope.thread, kind))
-    for name in sorted(set(before["dispatchers"]) | set(after["dispatchers"])):
-        old, new = before["dispatchers"].get(name), after["dispatchers"].get(name)
-        # Closing a group makes its Dispatcher a retired one only in the index, never in the proof.
-        if not old or not new or old[:2] != new[:2] or old[2] and not new[2]:
-            found.append((name, "dispatchers"))
-    for name in sorted(set(before["sessions"]) | set(after["sessions"])):
-        old, new = before["sessions"].get(name), after["sessions"].get(name)
-        if not old or not new or old[1] != new[1] or new[0] and not old[0]:
-            found.append((name, "sessions"))
+    # Closing a group makes its Dispatcher a retired one only in the index, never in the proof.
+    for kind in ("dispatchers", "sessions"):
+        found += [(name, kind) for name in sorted(set(before[kind]) | set(after[kind]))
+                  if before[kind].get(name) != after[kind].get(name)]
     found += [(name, "deleted") for name in sorted(set(before["deleted"]) ^ set(after["deleted"]))]
     return [{"subject": subject, "field": name} for subject, name in found]
 
@@ -365,7 +376,7 @@ class Plan:
         self.steps = steps(unit, self.decision.retained) if self.clean else []
         self.facts = baseline(unit) if self.clean else None
         self.digest = digest([1, unit.scope.thread, str(unit.local.common), self.facts, sorted(self.decision.names),
-                              [step.shown for step in self.steps], sorted(self.decision.retained),
+                              [step.action for step in self.steps], sorted(self.decision.retained),
                               unit.scope.unproven]) if self.clean else None
 
     @property
@@ -385,10 +396,9 @@ class Plan:
         """The texts that the user must have seen before the confirmation, each once."""
         if not self.clean:
             return []
-        listed = {row["threadId"] for row in self.threads}
         return list(dict.fromkeys([
             self.code, *(row["link"] or row["threadId"] for row in self.threads),
-            *(step.subject for step in self.steps if step.subject not in listed),
+            *(f"{number}. {step.step} {step.subject}" for number, step in enumerate(self.steps, 1)),
             *(row["subject"] for row in self.stays), *self.decision.names]))
 
     def report(self):

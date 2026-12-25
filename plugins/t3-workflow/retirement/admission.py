@@ -87,10 +87,8 @@ def confirm(cwd, thread, wanted, directory, acceptances):
     if problem:
         return refused(*problem)
     own = unit.coordinator
-    item, reason = messages.confirmation(unit.evidence.get("messages", thread), plan.code,
-                                         own["activeRunId"] or own["latestRunId"], stored and stored["usedMessage"])
-    reason = reason or messages.display_failure(unit.evidence.get("messages", thread), item, plan.code,
-                                                plan.must_include)
+    read = unit.evidence.get("messages", thread).after(stored and stored["usedMessage"])
+    item, reason = messages.consent(read, plan.code, plan.must_include, own["activeRunId"] or own["latestRunId"])
     if reason:
         return refused(reason)
     data = ledgers.new(local.common, thread, stored)
@@ -99,7 +97,7 @@ def confirm(cwd, thread, wanted, directory, acceptances):
                             "runId": item["runId"], "confirmedAt": evidence.iso(evidence.now())}
     data["plan"] = {
         "facts": plan.facts, "accepted": plan.decision.names, "retained": sorted(plan.decision.retained),
-        "stays": plan.stays,
+        "open": [step.action for step in plan.steps], "stays": plan.stays,
         "links": {ownership.subject((row["environmentId"], row["threadId"])): row["link"]
                   for row in plan.threads}}
     try:
