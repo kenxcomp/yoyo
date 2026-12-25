@@ -2,7 +2,7 @@
 
 **Pick models by role in a local web UI and coordinate T3 Code tasks from design to review.**
 
-[![Version](https://img.shields.io/badge/version-1.9.0-c9ff5c?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
+[![Version](https://img.shields.io/badge/version-1.10.0-c9ff5c?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
 [![Skills](https://img.shields.io/badge/skills-10-8f82ff?style=flat-square&labelColor=16171d)](#overview)
 [![T3 Code](https://img.shields.io/badge/T3%20Code-plugin-ffd27a?style=flat-square&labelColor=16171d)](../../README.md)
 [![Python](https://img.shields.io/badge/python-3.9%2B-a5a7b2?style=flat-square&labelColor=16171d)](#local-model-settings)
@@ -143,6 +143,16 @@ Run `python3 -B scripts/t3-flow.py --help` here. From a bound task's worktree, i
 The Git common directory holds a private `t3-flow-v1` dispatch ledger keyed by coordinator and task, including workspace bindings and receipt hashes. Retain it through recovery. No content is posted to a server by this helper. For measurement scope and cleanup see [observability](references/observability.md). See also the [architecture decision](../../docs/agent-architecture.md).
 
 </details>
+
+### Work that spans repositories
+
+When a requirement in one repository also needs changes in another, ask the coordinator to route it. It reads the Project Group records of the other repository and lists the coordinators that are live there. You then choose one of three routes:
+
+- **Hand off to an existing coordinator.** It receives the goal, locked decisions and acceptance evidence, and runs its own confirmation card.
+- **Start a new coordinator** for a branch or stream that has none. An occupied branch and stream is never taken over.
+- **Dispatch directly.** Your current group runs the task in the other repository and relays its questions and results to you.
+
+The other repository must be a T3 project on this machine for its coordinators to be found. In autonomous mode a cross-repo route still waits for you unless you asked for it. See the [cross-repo reference](references/cross-repo.md).
 
 ### T3 sidebar
 

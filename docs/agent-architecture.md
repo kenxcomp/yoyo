@@ -36,6 +36,18 @@
 - 旧 `version: 1` 任务、跨机器（`remote-legacy`）和不共享本地状态的线程（`non-shared-legacy`）通过冻结 4 态 `transportMode` 与 `references/legacy-coordinator.md` 排空。15 角色（含 `DISPATCHER`）向 14 角色旧版回滚使用幂等可恢复命令 `panel.py downgrade-role DISPATCHER`（按 `settings.lock -> cache.lock` 清理并过滤还原 `<cache_dir>/active`），保留在途任务的协议版本、分支、批次、冻结产物与回执。不得重写已完成任务的状态。
 - 统计只记录本机脱敏事件。真实用量、离线分词估算、文本字节数分别汇总。评估要覆盖接收端读取和重试，按相同角色数量、模型、验证范围和质量标准比较。
 
+## 跨仓库路由
+
+一个仓库的需求涉及另一个仓库时，统筹线程有三条路线：交给对方已有的统筹线程、新建统筹线程，或由本组直接派发。命令、格式与恢复规则见 [cross-repo.md](../plugins/t3-workflow/references/cross-repo.md)。
+
+- **只认记录，不猜线程。** 对方仓库的项目组记录决定谁是统筹线程，宿主读取只用来排除已收起、归档或删除的线程。证据缺失、过期或损坏时报错，不会当成“没有统筹”。
+- **脚本只算不发。** `t3-cross-repo.py` 不写文件、不加锁、不调用宿主，每次最多给出一个宿主调用。请求编号由需求和目标推导，重试得到同一个调用。
+- **移交后归对方所有。** 接收方按目标表单核对身份，出示自己的确认卡片。来源方只保留链接，不跟踪进度。
+- **直接派发沿用 `remote-legacy`。** 目标冻结在 `task.launch` 的 `crossRepo` 字段里。首次外发前先记录发送意图，绑定时核对线程首条消息中的标记、项目和工作树。
+- **换调度线程后不重发。** 发送意图由别的调度线程记录时，只能查找标记。没有唯一匹配就标为 `reconcile_required`，交给用户处理。
+- **自主模式默认等待。** 会话开启时，没有用户当轮要求的跨仓库路线只进入待确认队列。`--user-trigger` 是声明，不是证明。
+- **不做的事。** 不接管对方已占用的分支，不替对方合并 PR，不读取其他机器上的项目组记录。
+
 ## 长期授权规则
 
 自主模式结束后，用户可以在本地审计面板中对某类决策选择“不再询问”。下次出现同类决策时，流程直接采用推荐方案并留下记录。契约见 [standing-rules.md](../plugins/t3-workflow/references/standing-rules.md)。
@@ -65,4 +77,5 @@
 - [盲审匿名输入、原始回执和揭示前冻结](../plugins/t3-tri-plan/references/blind-receipts.md)
 - [评审引用和异常恢复](../plugins/t3-cr-loop/references/edge-cases.md#review-references)
 - [长期授权规则的接口与存储](../plugins/t3-workflow/references/standing-rules.md)
+- [跨仓库路由的命令、契约与恢复](../plugins/t3-workflow/references/cross-repo.md)
 - [工作树和运行身份集成测试](../plugins/t3-workflow/tests/test_flow.py)

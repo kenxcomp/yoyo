@@ -220,7 +220,7 @@ Both commands return `reconcile_required` with `sendIntentBy` and without a call
 The Worker reports only in the final reply of each turn. The reply has the marker, a line `Kind: progress`, `Kind: decision` or `Kind: result`, and the full content. A question ends the turn and has at least two options and a recommendation.
 
 1. The first turn wakes the Dispatcher through `notifyOnCompletion`. Later, attach `t3_thread_wait` to the bound Worker. Use `--awaiting-recheck` when the host cannot do this for a linked thread.
-2. Read the reply only from the bound thread. Relay progress and results with `group notify` as `milestone`, and a question as `decision.required` with `taskId`. Its `decisionId` is `xd-<Worker run number>-<launch command ID>`, and the `notificationId` adds the epoch. A `decisionId` that the group already has was relayed before.
+2. Read the reply only from the bound thread. Relay progress and results with `group notify` as `milestone`, and a question as `decision.required` with `taskId`. Its `decisionId` is `xd-<Worker run number>-<launch command ID>`, and the `notificationId` adds the epoch. A `decisionId` that the group already has was relayed before, and `group notify` refuses to relay it again.
 3. The user decides in Repo A's Main Window. The coordinator submits `task.resolve`, also for a plan approval. Deliver it with `worker-send`. Never use `t3-flow.py prepare` for this task.
 
 Only an explicit `task.settle` ends the task, with the existing `remote-legacy` cleanup. Send the cleanup message to the bound Worker with the frozen `environmentId` when it is linked.
