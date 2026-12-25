@@ -330,8 +330,13 @@ class FailureTest(HubFixture):
         self.submit(gid, "answer", "task.resolve", decisionId="pause", choice="Red")
         self.acknowledge(gid)
         self.assertEqual((self.row()["problems"], self.questions()), ([], 0))
-        for change in ({"authorizedBy": {"commandId": "answer"}}, {"authorizedBy": None},
-                       {"run": "run-2", "receipt": "receipt-3"}):
+        with self.edit_flow(gid) as record:
+            started_by = record.pop("authorizedBy")
+        with self.subTest("a launch or a stage advance records no command"):
+            self.assertEqual(self.row()["problems"], [])
+        with self.edit_flow(gid) as record:
+            record["authorizedBy"] = started_by
+        for change in ({"authorizedBy": {"commandId": "answer"}}, {"run": "run-2", "receipt": "receipt-3"}):
             with self.subTest(change=change):
                 with self.edit_flow(gid) as record:
                     before = dict(record)

@@ -230,8 +230,9 @@ def _failure(health, group, receipts, task):
             continue
         decision = group.record["decisions"].get(command.get("decisionId") or "") or {}
         same_run = decision.get("originRunId") and decision["originRunId"] == flow.get("run")
-        # The command that started the failing request cannot be the answer to its failure.
-        if (same_run or decision.get("originReceiptId") in own_receipts) and started_by and command_id != started_by:
+        # The command that started the failing request cannot be the answer to its failure. The writers record it for
+        # every request that an answer started, so a request without one came from a launch or a stage advance.
+        if (same_run or decision.get("originReceiptId") in own_receipts) and command_id != started_by:
             return
     reports = [receipts.find(task.task_id, receipt_id) or {} for receipt_id in sorted(map(str, own_receipts))]
     since = next((report["recordedAt"] for report in reports if report.get("recordedAt")), None)

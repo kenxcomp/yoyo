@@ -20,7 +20,7 @@ SCAN_SECONDS = 12
 KILL_SECONDS = 1
 OUTPUT_BYTES = 4 * 1024 * 1024
 # The child kills itself a little later than its parent would, in case the parent is gone.
-ALARM_SECONDS = CHILD_SECONDS + 2
+ALARM_SECONDS = CHILD_SECONDS + 1
 
 
 def child_environment():
