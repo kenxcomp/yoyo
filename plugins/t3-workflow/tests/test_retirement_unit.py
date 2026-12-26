@@ -854,6 +854,17 @@ class Changes(RunFixture):
         self.decision(gid)
         self.work()
         answer = self.next()
+        # The settlement of this confirmation has closed the question with its task.
+        self.assertEqual(self.record(gid)["decisions"]["pick"]["status"], "superseded")
+        self.assertEqual((answer["state"], (answer["action"] or {}).get("step")), ("action", "archive-worker"), answer)
+
+    def test_an_open_decision_after_the_cleanup(self):
+        gid = self.grouped()
+        self.perform(self.until("settle-task"))
+        self.assertEqual(self.next("ok")["reason"], "dispatcher_working")
+        self.work()
+        self.decision(gid)
+        answer = self.next()
         self.assertEqual((answer["state"], answer["reason"]), ("halt", "confirmation_void"), answer)
         self.assertEqual(self.calls("archive"), [])
 

@@ -15,7 +15,7 @@ Read `prd.md` first, then `design.md`. The design is the contract. If the code o
 - Tests use temporary repositories and state directories and the existing fixtures. They never read or change real groups, sessions or threads. Concurrency tests use real processes and barriers, never sleeps.
 - New production files stay below 500 lines. `retirement/preflight.py` (485) and `retirement/execute.py` (459) are close to it: qualification goes to `retirement/settled.py`. If `retirement/evidence.py` (423) would pass 500 lines, move the listing requests and page rules to `retirement/listings.py`. Do not refactor the files of `communication/` that are already longer.
 - No JSON schema, CLI option, blocker code or subject form changes. No record is migrated.
-- Existing assertions stay unchanged, except the five in the table below. If another one fails, fix the code.
+- Existing assertions stay unchanged, except the eight in the two tables below. If another one fails, fix the code.
 - Do not change the plugin version. Earlier fixes in `retirement/` did not change it either.
 
 ## Test ownership
@@ -24,7 +24,8 @@ Read `prd.md` first, then `design.md`. The design is the contract. If the code o
 | --- | --- |
 | Red, business tests through the public CLIs | `tests/test_retirement_blockers.py` (new; AC1 to AC4, AC6, AC7, R7, D7, D8, D13, D15) and `tests/test_settlement.py` (new; AC5, B11, B12, D4, D6, D11, D14) |
 | Red, fixtures, frozen with the contract | `tests/retirement_support.py` (ordinal offset with default zero, answers for `active_children`) and `tests/cross_repo_support.py` if needed |
-| Red, changed expectations | The five rows below, nothing else in these files |
+| Red, changed expectations | The first five rows below, nothing else in these files |
+| Host, changed expectations | The three rows of the user decision in Stage 2 |
 | Blue, unit tests | `tests/test_settlement_unit.py` and `tests/test_retirement_listing_unit.py` (both new) |
 
 **Existing expectations that change**
@@ -36,6 +37,16 @@ Read `prd.md` first, then `design.md`. The design is the contract. If the code o
 | `test_retirement_plan_unit.py:252-253` | The request kinds include `active_children` | Decision 2 through R2 |
 | `test_retirement_flow.py:140` | `notChecked` has the additional entry | Decision 2 through R2 |
 | `test_retirement_plan_unit.py:799-808` | The exact set has the additional text `idle_children` | Decision 2 through R2 |
+
+**Three more, by user decision in Stage 2** (request `6de672c5`): the approved R7 stands, and these tests expected the opposite.
+
+| Test | Change | Reason |
+| --- | --- | --- |
+| `test_sidebar.py` `test_D2_open_notify_decision_blocks_dispatcher_and_tidy` | The question is asked after the settlement. All assertions stay | Decision 3: a settlement closes the earlier questions of its task |
+| `test_retirement_recovery.py` `test_new_decision_after_submit_prevents_archive_after_cleanup` | The question is asked after the cleanup and still stops the run. All assertions stay. The new `test_decision_during_cleanup_is_closed_by_its_settlement_and_the_run_finishes` covers the earlier moment | R7, design 6 |
+| `test_retirement_unit.py` `test_a_decision_during_the_cleanup` | The question is closed and the run goes on. The new `test_an_open_decision_after_the_cleanup` keeps the old assertions | R7, design 6 |
+
+Accepted risk: a question asked in this short window is never answered. The Dispatcher reports its ID as closed, and the audit record stays.
 
 The tests that design section 9 lists as "must pass unchanged" are frozen.
 

@@ -148,12 +148,23 @@ class RetirementRecoveryTests(RetirementExecutionFixture):
 
     def test_new_decision_after_submit_prevents_archive_after_cleanup(self):
         gid, path, _ = self._submit_cleanup()
-        self.decision(gid)
         self.work()
+        self.decision(gid)
         self.stopped(self.next())
         self.assertTrue(path.is_dir())
         self.assertFalse(any(args.get("action") == "archive" for _, args in self.host.calls))
         self.assertEqual(self.record(gid)["status"], "active")
+
+    def test_decision_during_cleanup_is_closed_by_its_settlement_and_the_run_finishes(self):
+        gid, _path, command = self._submit_cleanup()
+        self.decision(gid)
+        self.work()
+        self.drive()
+        self.assertEqual(self.next()["state"], "done")
+        decision = self.record(gid)["decisions"]["pick"]
+        self.assertEqual((decision["status"], decision["resolutionReason"], decision["resolvedByCommandId"]),
+                         ("superseded", "task-settled", command))
+        self.assertTrue(self.host.thread(WORKER)["archived"])
 
     def test_ignored_tmp_is_reported_and_survives_cleanup(self):
         self.commit(self.repo, ".gitignore", ".tmp/\n")
