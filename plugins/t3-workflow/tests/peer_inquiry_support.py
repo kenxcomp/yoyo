@@ -318,8 +318,9 @@ class PeerFixture(CrossRepoFixture):
                                        pendingRequestCount=0, worktreePath=str(worktree))
         owner = self.thread(LEAD_B, project, status="running", activeRunId=run_id(LEAD_B, 2))
         dispatcher = self.thread(DISPATCHER, project)
-        rows = [owner["thread"], dispatcher["thread"], worker["thread"],
-                *(row["thread"] for row in others)]
+        # The host lists two fields that a thread read does not have.
+        rows = [{**row["thread"], "waitingForInput": row["thread"]["pendingRequestCount"] > 0,
+                 "pendingBackgroundTasks": []} for row in (owner, dispatcher, worker, *others)]
         listing = {"threads": rows, "nextCursor": None, "total": len(rows)}
         args = ["--listing", f"{project}={self.saved(listing)}"]
         for row in [owner, dispatcher, *([] if omit_worker else [worker]), *others]:
@@ -353,7 +354,7 @@ class PeerFixture(CrossRepoFixture):
             entry = self.register(worktree, resource, lifetime, resource_id="tool.lock" if kind == "lockfile" else None)
             self.assertEqual(entry["taskId"], TASK)
             self.assertEqual(entry["groupId"], self.target_gid)
-            self.assertEqual(entry["resource"], resource)
+            self.assertEqual({"details": {}, **entry["resource"]}, resource)     # `details` is optional
             if holder is not None:
                 self.assertEqual(entry["holder"]["pid"], holder.pid)
         if kind == "lockfile":

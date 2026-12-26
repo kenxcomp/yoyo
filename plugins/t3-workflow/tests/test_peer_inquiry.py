@@ -317,7 +317,7 @@ class Answering(PeerFixture):
         self.assertEqual(reply["reply"]["inquiryId"], envelope["inquiryId"])
 
     def test_ineligible_sources_are_ignored(self):
-        self.target()
+        self.target(dispatcher=DISPATCHER)
         envelope = self.envelope()
         for name, read in (
             ("settled", self.thread(LEAD, PROJECT_A, settled=True)),

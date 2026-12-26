@@ -10,7 +10,7 @@ import sys
 import time
 
 from peer_inquiry_support import (
-    TASK, WORKER, WORKFLOW, PeerFixture, run_id,
+    SHAPES, TASK, WORKER, WORKFLOW, PeerFixture, run_id,
 )
 
 
@@ -77,7 +77,7 @@ class Releasing(PeerFixture):
                     worker = None
                     others = []
                     status, reason = "idle_retained", None
-                    if case in ("open task", "running Worker", "open command", "active direct thread"):
+                    if case in ("open task", "running Worker", "open command", "active direct thread", "pending child"):
                         status = "in_use"
                     if case == "missing Worker":
                         status, reason = "declined", "lifecycle_unproven"
@@ -94,11 +94,15 @@ class Releasing(PeerFixture):
                                                      activeRunId=run_id("mcp:launch:direct", 1),
                                                      worktreePath=str(worktree)))
                     if case == "pending child":
-                        status, reason = "declined", "lifecycle_unproven"
                         others.append(fixture.thread("mcp:launch:child", parentThreadId=WORKER,
                                                      relationshipToParent="subagent", pendingRequestCount=1))
                     extra = fixture.owner_evidence(worktree, worker=worker, others=others,
                                                    omit_worker=case == "missing Worker")
+                    if case == "missing Worker":
+                        envelope = fixture.envelope(resource=resource, event="first")
+                        needed = fixture.answer("evidence_required", envelope, extra=extra)
+                        fixture.assertEqual([call["args"] for call in needed["calls"]], [{"threadId": WORKER}])
+                        extra += ["--read", f"{WORKER}={fixture.saved(SHAPES['deletedThread'])}"]
                     if case == "open PR":
                         url = "https://github.com/sample/repo/pull/31"
                         notification = {"version": 1, "groupId": fixture.target_gid, "epoch": 1,
@@ -137,11 +141,14 @@ class Releasing(PeerFixture):
                         fixture.addCleanup(connection.close)
                         reason = "holder_has_clients"
                     elif case == "changed content":
+                        reason = "ownership_unproven"   # no registration of this file
                         path.write_text(f"{holder.pid}\n\n")
                     elif case == "symlink":
+                        reason = "ownership_unproven"
                         backup = path.rename(worktree / "original.lock")
                         path.symlink_to(backup.name)
                     else:
+                        reason = "holder_not_stale"
                         ready = fixture.tmp / "flock-ready"
                         lock = fixture.child(
                             "import fcntl,pathlib,signal,sys; f=open(sys.argv[1]); "
