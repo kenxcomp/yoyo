@@ -121,6 +121,8 @@ class PeerFixture(CrossRepoFixture):
             "--decision" if decision else "--event", event, *subject_args, *extra, **options), outcome)
 
     def collect(self, outcome, *args, event=EVENT, page=None, age=0, **options):
+        # A page that is fresh for the shifted clock of the CLI has a shifted modification time.
+        age -= options.get("shift", 0)
         evidence = ("--read", f"{LEAD_B}={self.saved(page, age)}") if page is not None else ()
         result = self.result(self.invoke("collect", *self.active(), "--event", event,
                                          *evidence, *args, **options), outcome)
@@ -178,7 +180,7 @@ class PeerFixture(CrossRepoFixture):
                            activeRunId=run["runId"] if state == "running" else None,
                            status=state, latestRunId=run["runId"], runCount=ordinal,
                            itemCount=len(items))
-        return {**page, "items": items, "recentRuns": [*extra, run], "hasMore": incomplete,
+        return {**page, "items": items, "recentRuns": [*extra, run], "hasMore": False,
                 "earlierPosition": items[0]["position"] if incomplete else None,
                 "nextPosition": items[-1]["position"]}
 
