@@ -3,6 +3,7 @@
 import json
 
 from retirement_support import DISPATCHER, LEAD, LEDGER, LOCAL, PROJECT, TASK, WORKER, RetirementFixture
+from communication.contracts import digest
 from settlement_support import SettlementSupport
 from sidebar_support import TidyEvidence
 from test_retirement_phases import RetirementExecutionFixture
@@ -402,13 +403,19 @@ class RetirementBlockerTests(SettlementSupport, RetirementExecutionFixture):
         self.question(gid, "unrelated-question")
         self.stopped(self.next(), "confirmation_void")
 
+    @staticmethod
+    def rewrite_ledger(path, data):
+        """Store the ledger with the seal that its writer adds. Without it the ledger counts as damaged."""
+        data["seal"] = digest({key: value for key, value in data.items() if key != "seal"})
+        path.write_text(json.dumps(data))
+
     def legacy_confirmation(self, *accept):
         self.approve(*accept)
         ledger, = (self.repo / ".git" / LEDGER).glob("*.json")
         data = json.loads(ledger.read_bytes())
         # A confirmation written by the older CLI had no disclosure field.
         data["plan"].pop("disclosed", None)
-        ledger.write_text(json.dumps(data))
+        self.rewrite_ledger(ledger, data)
         return ledger
 
     def test_d7_control_legacy_run_keeps_global_evidence_and_resumes(self):
@@ -464,7 +471,7 @@ class RetirementBlockerTests(SettlementSupport, RetirementExecutionFixture):
             data["plan"]["accepted"].append(name)
         for facts in data["plan"]["facts"]["groups"].values():
             facts.pop("receipts", None)
-        ledger.write_text(json.dumps(data))
+        self.rewrite_ledger(ledger, data)
         self.stopped(self.next(), "confirmation_void")
 
     def test_ac3_collect_uses_real_project_after_thread_reads(self):
