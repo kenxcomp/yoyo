@@ -217,7 +217,7 @@ Both commands return `reconcile_required` with `sendIntentBy` and without a call
 | A second `task.launch` | Only for a rejected task without a recorded Worker, and with a new `--request-id` |
 | `group complete --status rejected` after the send intent | `--error` must begin with `host_refused:` (the first and only call was definitely refused, only by `sendIntentBy`), `run_ended:` (a choice or steer whose marked run is failed, cancelled or interrupted in `--worker-read`) or `user_confirmed_absent:` |
 | `group freeze-cleanup` | Needs the recorded Worker, worktree and environment, and no open `task.resolve` or `task.steer` of the task |
-| `group settle-cleanup` | Also clears the recheck flag, supersedes open decisions of the task and stops their undelivered questions |
+| `group settle-cleanup` | Also clears the recheck flag. The leftovers of the task are closed as for every task ([communication](communication.md#settlement-closes-the-leftovers-of-a-task)) |
 
 ### Reports and decisions
 

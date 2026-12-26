@@ -137,3 +137,49 @@ When operating under a Project Group (`t3-branch-coordinator` Main Window + `t3-
   - Optional three-harness reporting `Stop` hook (`scripts/t3-reporting-guard.py`, installed independently via `install-skills.sh --hooks-only --reporting-hooks`) uses group-scoped 256-bit HMAC bind keys in `hook-state/bind-key-<groupId>.key` (zero token leakage into `board`/status/business JSON), 6 role-local self-dischargeable debts (`policy/stop_debt.py`), and a single-transaction `turnKey` budget breaker.
 - **Read-Only Drift, Optional Kenotex Signal & Watchdog (`I-31`)**: `group board --json` and `group watchdog --json` (unpaginated, skipping autonomous-mode groups; optional `references/watchdog-template.md`) run per-item fail-soft sidecar/worktree drift checks and optional Kenotex hints (`group bind-kenotex`, ≤1 `/health` probe & ≤2.0s cumulative command HTTP budget).
 - **Control Plane Subcommands**: `t3-flow.py group <bootstrap|bind-dispatcher|board|submit|claim|permit|verify-merge|complete|notify|pending-deliveries|freeze-cleanup|bind-cleanup|cleanup-receipt|settle-cleanup|remote-state|task-state|verify-task|wake|reconcile|ack-wake|bind-kenotex|watchdog|validate|canonicalize>`.
+
+## Settlement closes the leftovers of a task
+
+`group settle-cleanup --confirm-organized` sets the task to `settled`. In the same write it closes what still belongs to this
+task, for every transport mode:
+
+| Item | Stored form |
+| --- | --- |
+| Command with the status `held`, except the settling one | `status: "rejected"`, `rejectedReason: "superseded_by_settlement"`, `rejectedAt`, `supersededByCommandId`, `supersededFromStatus: "held"`. The error, hold, claim and permit fields stay |
+| Open decision | `status: "superseded"`, `resolvedAt`, `resolutionReason: "task-settled"`, `resolvedByCommandId` |
+| `pub-*` receipt that nobody consumed | An entry in `tasks.<task>.supersededReceipts[]` of the group: `receiptId`, `contentDigest`, `kind`, `reason: "task-settled"`, `supersededByCommandId`, `supersededAt`, and `continuationCheck` if a pending check was waiting for it |
+| Undelivered outbox items of these commands and decisions | `state: "superseded"` |
+
+An item belongs to its own `taskId`. A decision without one belongs to the task of its `commandId`. If both exist and differ,
+it stays open. Nothing else changes: no command in another status, no `result-*`, `cont-*` or `cleanup-*` receipt, no receipt
+file, frozen envelope or flow record. What an unfinished `pendingGroupConvergence` owns stays as it is.
+
+The answer with `"action": "settled"` has two additional fields of the same form, each list sorted:
+
+```json
+{"closed": {"commands": [], "decisions": [], "receipts": []}, "deferred": {"commands": [], "decisions": [], "receipts": []}}
+```
+
+`deferred` names leftovers that stay open: those of an unfinished convergence, or all of them when the flow record of the
+task is damaged. A task without a flow record has no convergence. While another process holds the lock of the flow record,
+the command fails with `dispatch busy` and writes nothing. A repeated call answers `already_settled` and changes nothing.
+
+`contentDigest` covers the whole receipt file except `recordedAt`. If the file changes, the receipt is open again. All readers
+of a publication (board, drift, candidates, idle, stop guard, Worker replay, `reconcile` and the retirement) use this entry.
+`group reconcile` answers such a receipt with `{"action": "duplicate", "kind": "superseded_by_settlement", "receiptId": "...",
+"outbox": null}` and writes nothing. A closed publication still proves that the Worker reported it.
+
+**A held command of a settled task is never executed.** This holds for each `held` command of a task whose `cleanupIntent` is
+settled, except the settling command itself, whenever it was submitted. It can only be rejected, and the work is submitted
+again under a new command ID:
+
+| Command | Behavior |
+| --- | --- |
+| `group claim` | Skips it. With `--command` it is refused |
+| `group permit`, in both forms, and every gate that authorizes a command | Refused |
+| `group verify-merge` | `{"allowed": false, "action": "hold", "reasons": ["command_of_settled_task"], ...}`, no change |
+| `group complete` | Only `--status rejected`, without a new claim. Every other status is refused |
+| `group freeze-cleanup` of another cleanup | Refused while such a command is open. The error names the command IDs |
+
+Each refusal contains `command_of_settled_task`. The one exception is a `reconcile.confirm` that an unfinished
+`pendingGroupConvergence` owns: `group reconcile --resume-convergence` completes it, and nothing else can change it.

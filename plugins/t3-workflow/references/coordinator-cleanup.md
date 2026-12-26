@@ -43,7 +43,7 @@ token.
 ```json
 {"verdict": "clean", "reasons": [], "digest": "<64 hex>", "code": "retire-<first 10 hex of the digest>",
  "blockers": [], "accepted": [], "mustInclude": [],
- "dryRun": {"threads": [], "actions": [], "stays": [], "notChecked": ["other_repositories"]}}
+ "dryRun": {"threads": [], "actions": [], "stays": [], "notChecked": ["other_repositories", "idle_children"]}}
 ```
 
 - `verdict` is `clean`, `blocked` or `refused`. `digest` and `code` are null unless it is `clean`.
@@ -53,12 +53,17 @@ token.
 - `mustInclude` is empty unless the verdict is `clean`. It holds the texts that the message with the Dry-Run must show
   unchanged: `code`, the `link` of every thread or its ID without one, every action in order as
   `<number>. <step> <subject>` (for example `1. settle-task g-1/task`), the subject of everything in `stays` and the
-  name of every accepted blocker. Each text is listed once and must stand by itself: `1. x` in `11. x` does not count.
+  name of every accepted blocker, and `idle_children`. Each text is listed once and must stand by itself: `1. x` in `11. x` does not count.
 - `dryRun.threads[]` has `threadId`, `environmentId`, `role` (`coordinator`, `dispatcher`, `retired_dispatcher`,
   `worker`), `link`, `branch`, `prUrl`, `worktree`, `status`, `mergeProof`, `lane` and `notes` (a list of codes). `lane`
   is `grouped`, `direct`, `archive-only`, `none` or, for an accepted `retain`, `retained`. `mergeProof` is `ancestor`,
   `merged_pr`, `exact_content` or null. Notes include `already-archived`, `already-reclaimed`, `cleanup-not-proven`,
-  `no_workflow_state` and `simulator_not_checked`.
+  `no_workflow_state`, `simulator_not_checked` and `lost_message_not_checked`.
+- `lost_message_not_checked`: the last run number of this Worker is higher than its `runCount`. That is valid, but a
+  message that was cancelled before the first read can no longer be found by comparing the two. Equal numbers prove
+  nothing either. Changes after the confirmation and during an archive are always found.
+- `idle_children` in `notChecked`: a child of the Coordinator that is idle, but has unfinished background tasks or waits
+  for input, can be missed when it lives in a project that is not listed or when a listing changed while it was read.
 - `dryRun.actions[]` is the exact order: `{"phase": "A", "step": "…", "subject": "…"}`. Steps are listed in section 5.
 - `dryRun.stays[]` has `kind` (`worktree`, `branch`, `checkout`, `worker`, `child_worktree`, `ignored_files`, `resource`,
   `unproven_thread`, `item`), `subject` and `reason`. `ignored_files` has the worktree as subject, and its reason names
@@ -126,6 +131,7 @@ An evidence file:
 | `identity` | T | One `t3_thread_list` page. Only `currentThreadId` is used |
 | `thread` | thread ID | `t3_thread_read` or `t3 thread show --json`. Only `thread` is used. For a deleted thread the error object of `t3_thread_read` with the code `thread_not_found` |
 | `listing` | project ID, or `*` for all projects | The array of `t3 thread list --json`, one `t3_thread_list` page or an array of all pages, subagents included |
+| `active_children` | `*` | One `t3_thread_list` page with every thread of all projects whose status is not idle |
 | `schedules` | T | `{"tasks": []}` of `list_scheduled_tasks` |
 | `pr` | PR URL | One PR object |
 | `pr_search` | `<branch>...<base>` | Array of PR objects with exactly this head branch and base, any state. Or an array of every `pull_request_list` page, followed by the `pull_request_read` result of each listed PR with this branch and base |
@@ -138,6 +144,26 @@ without case. The PR must belong to the repository of the `origin` remote.
 A `thread_not_found` error is a definite result and no missing evidence. It contradicts a listing that shows the thread
 (`evidence_invalid`). `t3 thread show` prints only text for a deleted thread, so `collect` leaves the request in
 `missing`. Any other error is no result.
+
+**Listings.** Per environment there is one `listing` for each project that is known for an owned thread. The records name
+the first guess: the project of the group, of the flow record and of a frozen cross-repo target. As soon as every thread
+read is usable, the `projectId` of the existing, unarchived owned threads decides instead. If a project is unknown, the
+environment has the single listing `*`. `scope` shows the first guess. `collect` may therefore ask for another listing
+after it has read the threads. A wrong recorded project never blocks by itself. While a confirmation from before
+`idle_children` existed is active, its run keeps the single listing `*`, and all its pages must show the same total and as
+many threads as that total.
+
+**Listing pages.** The cursor is the offset of the next row. The first page starts at 0, and every page must continue where
+the page before it ended. The last page has a null cursor and ends at its own `total`. Totals that differ between the pages
+are no failure, because other threads come and go. `evidence_missing`: a pending cursor on the last page, an absent
+`nextCursor` or `total`, a page that does not continue the one before it, or a last page without rows, unless it is the only
+page and its total is 0. `evidence_invalid`: a malformed page, two different rows of one thread, or a row of another
+project. A single page must have as many threads as its total.
+
+**`active_children`** is one request per environment with `allProjects`, `includeSubagents`, `limit: 1000` and the
+`statuses` `preparing`, `queued`, `starting`, `running` and `waiting`. It must be one complete page with a null cursor and
+as many threads as its total. Its rows are used only to find working children of the Coordinator (`coordinator_busy`),
+never as proof that an owned thread is listed.
 
 **Collect.** `collect` creates `collection.json` when it is absent or older than the limit, runs the allowlisted local
 reads (`t3 thread show`, `gh pr view`, `gh pr list`) and wraps every file in `D/raw`, whose modification
@@ -174,17 +200,30 @@ record item, a session ID, a schedule ID, a request ID or a record file name.
 
 | Decision | Codes |
 | --- | --- |
-| none (fix) | `identity_mismatch`, `records_unreadable`, `record_contradiction`, `shared_thread`, `orphan_record`, `worktree_foreign`, `thread_busy`, `coordinator_busy`, `dispatcher_unavailable`, `launch_unbound` (active group), `receipt_unconsumed` (active group), `refresh_pending`, `group_drift`, `session_unreadable`, `schedule_unknown`, `schedule_foreign`, `evidence_missing`, `evidence_stale`, `evidence_invalid`, `acceptance_invalid` |
+| none (fix) | `identity_mismatch`, `records_unreadable`, `record_contradiction`, `shared_thread`, `orphan_record`, `worktree_foreign`, `thread_busy`, `coordinator_busy`, `dispatcher_unavailable`, `launch_unbound` (active group), `receipt_unconsumed` (active group, except for a publication of a settled task), `refresh_pending`, `group_drift`, `session_unreadable`, `schedule_unknown`, `schedule_foreign`, `evidence_missing`, `evidence_stale`, `evidence_invalid`, `acceptance_invalid` |
 | `retain` | `thread_deleted`, `worktree_dirty`, `worktree_missing`, `worktree_mismatch`, `child_mismatch`, `child_dirty`, `merge_unproven`, `commits_after_merge`, `target_unproven`, `pr_open`, `pr_closed_unmerged`, `stage_unfinished`, `state_missing`, `remote_cleanup_required`, `mixed_cleanup_lanes`, `worker_reached`, `lost_message`, `archived_with_newer_run`, `archived_with_leftovers`, `archived_cleanup_unknown` |
 | `abandon-at-close` | `open_command`, `open_task`, `open_decision` (active group) |
-| `acknowledge` | `dispatcher_deleted`, `closed_group_item`, `receipt_unconsumed` (closed group), `launch_unbound` (closed group or version 1), `coordinator_checkout_dirty`, `coordinator_commits_unpushed` |
+| `acknowledge` | `dispatcher_deleted`, `closed_group_item`, `receipt_unconsumed` (closed group, or a publication of a settled task), `launch_unbound` (closed group or version 1), `coordinator_checkout_dirty`, `coordinator_commits_unpushed` |
 | `include` | `session_enabled` |
 
 - An acceptance is `CODE:SUBJECT` exactly as the blocker shows it. One that matches no current blocker, or a blocker without
   a decision, gives `acceptance_invalid` with that text as subject.
 - `retain` is one decision about a Worker: every `retain` code of a subject must be accepted. It is refused for a busy
   Worker, because `thread_busy` stays a blocker.
-- `open_command` has no decision while grouped cleanup remains in its group.
+- `open_command` has no decision while grouped cleanup remains in its group, except for a leftover of a settled task.
+- **Leftovers of a settled task.** A task qualifies when its status is `settled`, its cleanup is settled and proven, nothing
+  was left unfinished beside it, and its Worker needs no further cleanup for it. Then a `held` command and an open decision
+  can be accepted with `abandon-at-close`, and an unconsumed `pub-*` receipt with `acknowledge`, also in an active group and
+  while another task still needs its cleanup. Nothing else becomes acceptable: no command in another status and no
+  `result-*`, `cont-*` or `cleanup-*` receipt.
+- When every command and decision that reaches a Worker is such a leftover of one of its own tasks and each one is accepted,
+  the Worker has no `worker_reached` and is archived in the same run. One other item keeps `worker_reached`. `archive-worker`
+  and `tidy` of `scripts/t3-sidebar.py` never accept leftovers.
+- An accepted receipt counts only with the content that the plan showed. Another content under the same ID gives
+  `plan_changed` in `confirm`. In `next` it gives `confirmation_void` with the field `receipts`, or `late_receipt` after the
+  run has closed the group.
+- A publication of a settled task is compared with no worktree. So one for an older commit is `receipt_unconsumed` too, in
+  an active and in a closed group.
 - An abandoned open task with a bound Worker, and an open item that reaches a planned Worker, need that Worker retained.
   Without it, `worker_reached` stays a blocker for the Worker.
 - `open_task` covers an open task and any unfinished work beside a closed status.
@@ -233,6 +272,11 @@ deletion are never planned and follow only from the step before them.
 **Allowed changes.** Besides the results of the steps, the acknowledged terminal milestone of a `settle-task` command
 and the run that it starts in the Coordinator are expected. A Worker that somebody else archived meanwhile is accepted
 only when it was already cleaned and the archive has the same proof that `archive-worker` needs.
+
+The settlement of a submitted `settle-task` closes the questions of its own task that are still open, also one that was
+asked during the cleanup. A decision that became `superseded` with the reason `task-settled` through exactly this command
+is expected. Every other change of a decision, and every change of a command that this confirmation did not submit, voids
+it.
 
 **Progress of a submitted cleanup.** As long as the command or its terminal milestone is not finished, the answer is
 `wait`, and the reason follows from who has work to do:
