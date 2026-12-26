@@ -1,0 +1,8 @@
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Reuse the cross-repo, sidebar and retirement readers; explain the one small copy of the group lock step"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Host reads, journal, group records, workflow state and session files meet in one answer"}
+{"file": "docs/agent-architecture.md", "reason": "Stage authority, trust boundary and recovery rules that the feature must extend"}
+{"file": "plugins/t3-workflow/references/cross-repo.md", "reason": "Lead checks, host evidence and the write-free rule of t3-cross-repo.py"}
+{"file": "plugins/t3-workflow/references/incident.md", "reason": "Pause contract that carries the reserved options"}
+{"file": "plugins/t3-workflow/references/autonomous-mode-protocol.md", "reason": "record-decision contract, patrol and session storage"}
+{"file": "plugins/t3-workflow/references/group-command.schema.json", "reason": "Closed schema that must not change; limit and form of choice"}
+{"file": ".trellis/tasks/12-27-coordinator-peer-inquiry/research/plans/review-ledger.md", "reason": "D1 and D17 checks and the guards of D4 to D21"}
