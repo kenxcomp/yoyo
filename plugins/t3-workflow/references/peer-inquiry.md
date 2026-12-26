@@ -95,7 +95,7 @@ collect --lead THREAD --group ID --event ID [--run-id ID] [--send-failed expired
 
 Pass `--run-id` from the send result once. Without it `collect` finds the run by its marker.
 
-- `waiting`: `calls` has one `t3_thread_wait` of at most 45 seconds that never passes the deadline. Make it, then run `collect` again.
+- `waiting`: `calls` has one `t3_thread_wait` of at most 45 seconds that never passes the deadline. Make it, then run `collect` again. When the wait reports that the run has ended, make the read in `readAfterEnd` first and pass it with `--read`.
 - `evidence_required`: `calls` has one read of the target's newest page. Pass it with `--read`.
 - Every other outcome is final and never changes. It has `inquiryId`, `terminal: true`, `reason`, `reply` (the parsed answer or null), `nextStep`, `resume` (section 4 or null) and `late`.
 
@@ -203,7 +203,7 @@ A finished task without a settled cleanup, with an open pull request or with a `
 
 The actions are one `SIGTERM` to the one registered process, or the removal of the one registered lockfile. The lockfile is renamed first. It is put back when Git tracks it or is updating its index, or when it is not the checked file. There is never a `SIGKILL`, a signal to a process group, or a removal of any other file.
 
-**Known limits.** Work that starts in the instant between the last check and the action can be missed, because T3 and the operating system offer no common lock. On macOS a PID could in theory be reused between two adjacent system calls. A lockfile that is replaced in the instant of the rename is put back, but can be missing for a moment. A message that was queued to a Worker after its cleanup and cancelled before it started can stay unseen.
+**Known limits.** Work that starts in the instant between the last check and the action can be missed, because T3 and the operating system offer no common lock. On macOS a PID could in theory be reused between two adjacent system calls. A lockfile that is replaced in the instant of the rename is put back, but can be missing for a moment. A client on another machine or of another user is seen only after the server has accepted its connection. A message that was queued to a Worker after its cleanup and cancelled before it started can stay unseen.
 
 ## 8. Records and recovery
 

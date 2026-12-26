@@ -10,6 +10,11 @@ With decision.required also include `decisionCategory`, `decisionEffects` and `o
 [standing-rules.md](standing-rules.md), section 1. `decisionEffects` is `[]`, or every effect any option has. `optionActions` has one
 entry per option in order: `approve-plan` for the option that approves the plan, otherwise `other`. Describe the
 decision as it is. Never pick a category because it might have a rule. Without these fields only the user can resolve the pause.
+When an exclusive local resource that somebody else holds blocks the task, use `decision.required` and make the first option exactly
+`resume-after-verified-release <kind> <canonical id>`, for example `resume-after-verified-release tcp-port 3000`. When a read-only fact
+from another active coordinator is missing, make it exactly `resume-after-peer-fact` and put the question in the summary. The other options are real
+alternatives, such as another port or stopping. Set no `decisionCategory`. Continue only after the resolution, and check the resource again
+before you use it. Never contact another coordinator yourself. Formats are in [peer-inquiry.md](peer-inquiry.md), sections 2 and 4.
 If startup failed before state initialization, use the current command's v, task, request, stage plus actual
 HEAD and evidenceRef "incident" and the fields above, validate with `validate event FILE`. Report through
 the selected result channel once. In orchestrated mode (`t3-branch-coordinator` / `t3-branch-dispatcher`),

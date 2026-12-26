@@ -2,7 +2,7 @@
 
 Use this reference when a requirement in Repo A also needs changes in Repo B. `scripts/t3-cross-repo.py` reads Repo B's group records and saved host results. It returns one exact host call or none. It never calls T3, writes no file and takes no lock. Run it from a Repo A checkout.
 
-Asking the user stays in the coordinator skill. The Worker lifecycle stays in the Dispatcher skill. This file holds the commands, formats and recovery rules.
+Asking the user stays in the coordinator skill. The Worker lifecycle stays in the Dispatcher skill. This file holds the commands, formats and recovery rules. A question to another coordinator about a local resource or a fact moves no work and follows [peer-inquiry.md](peer-inquiry.md) instead.
 
 ## 1. Output rules
 

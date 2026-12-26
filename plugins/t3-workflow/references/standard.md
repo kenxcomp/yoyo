@@ -18,6 +18,7 @@ Use English for all inter-agent briefs, review dispositions, incidents, and rece
    agreed checklist on clean HEAD. When standard.independentTest is true send
    an independent RED the business inputs, expected outputs, retained behavior and integration scope.
    Record the tests and results. A failed or skipped required check blocks delivery.
+   Right after you start an exclusive local resource (a port, a lockfile, a simulator), register it from the task worktree with `python3 -B "$PLUGIN_ROOT/scripts/t3-peer-inquiry.py" register --kind KIND --id ID --lifetime task|keep` ([peer inquiry](peer-inquiry.md), section 5). Use `task` when it ends with this task and `keep` with a `--reason` when a person still needs it. If somebody else holds it, pause through [incident](incident.md) and never stop their process.
 3. Record calibration via `t3-workflow-state.sh record-calibration --file "$INPUT"`
    with actual status, alignmentSummary, verifiedTests and crFocusNotes. Require
    `check-stage-ready --for stage3` to report READY=1. Remain in stage2-calibrated.

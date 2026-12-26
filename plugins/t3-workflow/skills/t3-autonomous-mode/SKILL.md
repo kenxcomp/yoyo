@@ -22,6 +22,8 @@ Never pause or stall a thread because of risk tier when `ACTIVE=1`. Every decisi
    - **`pr-auto-merge`**: still checks objective merge readiness + `allowMergeTargets` whitelist (open, non-draft, conflict-free, exact `expectedHeadSha` GitHub Codex Review clean, required CI green). If Codex Review or CI is `pending` → `defer-retry` until next patrol; if failing/conflicting/Codex-objected → route a fix rather than merging broken code.
    - **Checklist B (`queue-pending`)**: reserved ONLY for physically unresolvable external blockers that cannot proceed without human credentials/action (e.g. `external-blocker-requires-human`: missing user-only login/2FA/secret).
 
+3. **Peer inquiry is the one cross-coordinator action without a user trigger**: a blocked task may ask one other active coordinator ([peer-inquiry.md](../../references/peer-inquiry.md)). `t3-peer-inquiry.py` writes the `record-decision` entries of the asking and the answering side itself, so add none by hand. When the first option of a pause is `resume-after-verified-release …` or `resume-after-peer-fact`, this rule comes before rule 1: run the inquiry, submit only a returned `resume`, and never pick the reserved option as a recommendation. Cross-repo `handoff`, `launch` and `dispatch` keep their own rules.
+
 ## Operations
 
 ### 1. Enable (`enable autonomous mode`)
@@ -47,20 +49,21 @@ Run `bash "$AUTO_STATE" report [--group "$GROUP_ID" --target-ref "$TARGET_REF"] 
 
 ### 3. Hourly Patrol Tick (`scheduled patrol`)
 1. Verify `bash "$AUTO_STATE" status [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID"` reports `ACTIVE=1` (if `ACTIVE=0`, immediately delete the stale `SCHEDULED_TASK_ID` and stop).
-2. Inspect `group board` (for Project Groups) or unsettled threads (`t3_thread_list(settled: false)` + `t3_thread_read`) and linked open PRs (`pull_request_read(include: ["checks","threads","comments"])`): recover forgotten reports, unblock ALL pending decision gates by executing the most appropriate recommended option and logging `record-decision` with **all `availableOptions[]`**, submit authorized grouped actions through `t3-flow.py group submit` (`authSource: "autonomous-policy"`, `autonomousSessionId`, `decisionAuditId` — Dispatcher commits `permit_committed` under `autonomous_session -> group` and re-verifies the live `pr.merge` technical gate before every merge, `I-6`/`I-16`), and queue ONLY physically unresolvable external blockers to Checklist B.
+2. Inspect `group board` (for Project Groups) or unsettled threads (`t3_thread_list(settled: false)` + `t3_thread_read`) and linked open PRs (`pull_request_read(include: ["checks","threads","comments"])`): recover forgotten reports, unblock ALL pending decision gates by executing the most appropriate recommended option and logging `record-decision` with **all `availableOptions[]`**, submit authorized grouped actions through `t3-flow.py group submit` (`authSource: "autonomous-policy"`, `autonomousSessionId`, `decisionAuditId` — Dispatcher commits `permit_committed` under `autonomous_session -> group` and re-verifies the live `pr.merge` technical gate before every merge, `I-6`/`I-16`), and queue ONLY physically unresolvable external blockers to Checklist B. Finish open peer inquiries with `t3-peer-inquiry.py collect`, then run `t3-peer-inquiry.py audit --lead "$LEAD_THREAD_ID" --group "$GROUP_ID"`.
 3. Log heartbeat: `bash "$AUTO_STATE" record-patrol [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID" --file "$PATROL_JSON"`.
 
 ### 4. Disable & Audit Report (`disable autonomous mode`)
 1. Read `SESSION_ID` and `SCHEDULED_TASK_ID` via `status`.
 2. **Mandatory schedule cleanup first**: delete `SCHEDULED_TASK_ID` via `delete_scheduled_task` (or ACP fallback) → record `deleted | not-found | failed`.
-3. Snapshot current unsettled threads into `$THREADS_JSON` and close atomically (fails closed if a bound schedule lacks cleanup status; automatically writes the full user-facing Markdown report to `REPORT_FILE` outside the git repo and outputs compact counts):
+3. For a Project Group run `python3 -B "$PLUGIN_ROOT/scripts/t3-peer-inquiry.py" audit --lead "$LEAD_THREAD_ID" --group "$GROUP_ID"`, so that finished peer inquiries get their outcome entry. A pending or failed entry never blocks `disable`: the audit panel shows the outcome later.
+4. Snapshot current unsettled threads into `$THREADS_JSON` and close atomically (fails closed if a bound schedule lacks cleanup status; automatically writes the full user-facing Markdown report to `REPORT_FILE` outside the git repo and outputs compact counts):
    ```bash
    bash "$AUTO_STATE" disable [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID" \
      --schedule-cleanup-status "<deleted|not-found|failed|none>" \
      --schedule-cleanup-note "<detail>" --active-threads-file "$THREADS_JSON"
    ```
-4. **Context-safe delivery (file link, NOT full paste)**: NEVER dump the full report body into chat! Reply to the user in the user's language with a concise 4–6 line summary (session ID, total decisions and high/medium/low risk counts, Checklist B physical blocker count, patrol count, and schedule cleanup receipt — prominently warning with `SCHEDULED_TASK_ID` if `failed`) plus a clickable Markdown link `[Full Autonomous Audit Report (<SESSION_ID>.md)](<REPORT_FILE>)` so the user clicks to inspect the full report (with every decision's full option list and evidence) directly in T3 Code's file viewer. Link `HTML_REPORT_FILE` next to it. When `HTML_REPORT_STATUS=failed`, say that the offline page is missing and that autonomous mode is off.
-5. Then open the audit panel (Operation 5) so the user can review the decisions. `disable` never starts it.
+5. **Context-safe delivery (file link, NOT full paste)**: NEVER dump the full report body into chat! Reply to the user in the user's language with a concise 4–6 line summary (session ID, total decisions and high/medium/low risk counts, Checklist B physical blocker count, patrol count, and schedule cleanup receipt — prominently warning with `SCHEDULED_TASK_ID` if `failed`) plus a clickable Markdown link `[Full Autonomous Audit Report (<SESSION_ID>.md)](<REPORT_FILE>)` so the user clicks to inspect the full report (with every decision's full option list and evidence) directly in T3 Code's file viewer. Link `HTML_REPORT_FILE` next to it. When `HTML_REPORT_STATUS=failed`, say that the offline page is missing and that autonomous mode is off.
+6. Then open the audit panel (Operation 5) so the user can review the decisions. `disable` never starts it.
 
 ### 5. Audit Panel & Standing Rules (`open audit panel` / `manage standing rules`)
 1. Open the panel in T3's Browser. Use `--rules-only` when the user only wants to manage rules:
