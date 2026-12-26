@@ -71,6 +71,26 @@ class Installation(unittest.TestCase):
             self.install(self.new, name, "--project", project, "--check")
             self.install(self.new, name, "--project", project, "--uninstall")
 
+    def test_missing_cross_repo_runtime_resource_fails_check(self):
+        name = "t3-workflow"
+        files = (
+            "scripts/t3-cross-repo.py",
+            "references/cross-repo.md",
+            *(f"crossrepo/{module}.py" for module in
+              ("__init__", "host", "discovery", "payload", "routes", "guard")),
+        )
+        self.install(self.new, name)
+        self.install(self.new, name, "--check")
+        for file in files:
+            with self.subTest(file=file):
+                resource = self.new / name / file
+                self.assertTrue(resource.is_file(), f"Missing runtime resource {file}")
+                backup = resource.rename(self.home / resource.name)
+                try:
+                    self.assertIn(file, self.install(self.new, name, "--check", ok=False))
+                finally:
+                    backup.rename(resource)
+
     def test_missing_runtime_resource_fails_check(self):
         # Whole packages, so a module added later cannot be left out of the installer list.
         packages = [("t3-workflow", str(p.relative_to(PLUGINS / "t3-workflow")))

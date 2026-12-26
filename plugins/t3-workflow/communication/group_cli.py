@@ -103,6 +103,7 @@ def register_group_parser(commands):
                    choices=("completed", "rejected", "held", "reconcile_required", "dispatched"))
     c.add_argument("--result-ref")
     c.add_argument("--error")
+    c.add_argument("--worker-read", help="saved t3_thread_read pages of the bound cross-repo Worker")
     c.add_argument("--deliver", action="store_true")
     c.add_argument("--no-send", action="store_true")
 
@@ -175,6 +176,7 @@ def register_group_parser(commands):
         c.add_argument("--status")
         c.add_argument("--worktree")
         c.add_argument("--launch-request-id")
+        c.add_argument("--worker-read", help="saved t3_thread_read pages of the cross-repo Worker")
 
     c = sub.add_parser("verify-task")
     c.add_argument("--workflow", required=True, help="workflow state JSON file")
@@ -335,6 +337,7 @@ def dispatch_group(root, args):
             root, group_id=args.group, command_id=args.command,
             dispatcher_thread=args.dispatcher, epoch=args.epoch,
             status=args.status, result_ref=args.result_ref, error=args.error,
+            worker_read=_read_json(args.worker_read) if args.worker_read else None,
         )
         if args.deliver or args.no_send:
             from . import transport
@@ -422,6 +425,7 @@ def dispatch_group(root, args):
             active_remote_run_id=args.remote_run, awaiting_remote_recheck=args.awaiting_recheck,
             status=args.status, worktree_path=args.worktree,
             launch_client_request_id=args.launch_request_id,
+            worker_read=_read_json(args.worker_read) if args.worker_read else None,
         )
     if op == "verify-task":
         wf = _read_json(args.workflow)

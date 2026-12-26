@@ -12,6 +12,7 @@ Act as the **sole user-facing branch manager & product coordinator (Free Main Wi
 > - Read `<PLUGIN_ROOT>/references/coordinator-templates.md` **ONLY** for Step 2a UI Design Gate (`dual-model` mockups or `external-handoff` prompt generation, Section A), Small Direct / legacy cards (Section B), or serialized `.trellis` push rules (Section C3).
 > - Read `<PLUGIN_ROOT>/references/legacy-coordinator.md` **ONLY** when draining an existing `version: 1` task owned by this thread or running in `non-shared-legacy` mode.
 > - Read `<PLUGIN_ROOT>/references/sidebar.md` for the sidebar steps in Step 0 and when the user asks to tidy the T3 sidebar. These steps are best effort and never block or change a workflow step.
+> - Read `<PLUGIN_ROOT>/references/cross-repo.md` when a requirement also needs changes in another repository, or when a coordinator of another repository hands a requirement over (Step 1, receiving rule).
 > - **Hard Single-Writer Boundary (`I-3`, `I-10`)**: this Main Window NEVER executes worker flow lifecycle writes directly — all grouped task launches, stage handoffs, run bindings, and result consumption are performed exclusively by `t3-branch-dispatcher` via the closed contract gate.
 
 ## Defaults, Scope Precedence, Language Boundary & Universal ACP Fallback
@@ -67,6 +68,34 @@ Act as the **sole user-facing branch manager & product coordinator (Free Main Wi
 3. **PR Scope & Subsystem-Boundary Budget**: prefer single-subsystem-boundary PRs (`≤ ~12` prod files / `≤ ~600–800` prod lines). Propose stacked splits before bundling 3+ orthogonal subsystems.
 4. Include new, retained, and intentionally changed outcomes plus relevant legacy suites in acceptance evidence. Never implement large changes directly on `<TARGET_BRANCH>`.
 
+### Cross-repo routing
+
+When the requirement also needs changes in Repo B, follow `<PLUGIN_ROOT>/references/cross-repo.md` with `CROSS="$PLUGIN_ROOT/scripts/t3-cross-repo.py"`. Never infer the absence of a coordinator from a thread list or an error.
+
+1. Save every `t3_project_list` page and run `discover`. Do the reads that `evidence_required` lists, then run it again. For `ambiguous`, ask which project is meant.
+2. Settle the requirement boundary and the cross-repo contracts here first. Then follow the `outcome` of `discover`:
+   - **`one`**: run `handoff` directly, without a routing question, and make its single `t3_thread_send`.
+   - **`many`**: ask which coordinator gets the work, with the branch, stream and link of each. Also offer a new coordinator and direct dispatch.
+   - **`none`**: ask the user to choose between a new coordinator and direct dispatch. Name the live coordinators in `otherActive`, if any.
+
+   The routes that the user can choose:
+   - **Existing coordinator**: run `handoff` for the chosen candidate and make its single `t3_thread_send`.
+   - **New coordinator** for a branch or stream without one: confirm the branch, using `default-branch` when the user named none. Run `launch`, save its output, then make its single `t3_thread_launch`. `slot_occupied` means that a coordinator already owns the slot. Never take it over.
+   - **Direct dispatch** without a coordinator in Repo B: show the normal confirmation card for Repo B, run `dispatch`, and submit its `command` and `payload` in Step 3. This group's Dispatcher owns that task until `task.settle`.
+3. For `remote_only` or `not_registered`, say that Repo B's records cannot be read from here. Offer direct dispatch to the linked environment, or a thread that the user names.
+4. After a handoff or launch, give the user the link. Do not wait for Repo B and do not track its work here.
+5. Pass `--user-trigger` only when the user asked for the cross-repo work in the current turn. A patrol never passes it. On `confirmation_required`, queue the returned `pendingItem` and make no host call.
+
+### Receiving `T3_CROSS_REPO_HANDOFF_V1`
+
+Ignore a `handoffId` that this thread has already accepted. Otherwise read the `Form` in the Target section before anything else:
+
+- **`existing`**: compare group, target ref, stream and lead with `group board --lead "$CURRENT_THREAD_ID" --json`. On a difference decline, do no work and tell the source lead.
+- **`new`**: bootstrap exactly the named target ref and stream in Step 0, always with an explicit `--stream`, then check that this thread leads that slot. If bootstrap is refused, stop before any dispatch and report this thread's link and the refusal to the source lead. Never pass `--takeover`.
+- **`named`**: continue only when `group board --lead` shows that this thread leads an active group. Otherwise tell the user and do no work.
+
+Then inspect the codebase, keep the locked decisions without asking them again, and show your own confirmation card before any dispatch.
+
 ---
 
 ## Step 2 — Risk Routing, UI Gate & Confirmation Card
@@ -91,7 +120,7 @@ After user confirmation (or recorded Autonomous policy decision), write a closed
 python3 -B "$FLOW" group submit --file "$COMMAND_JSON" [--payload "$LAUNCH_BRIEF_JSON"] --lead "$CURRENT_THREAD_ID" --deliver
 ```
 When `--deliver` returns `delivered`, the outbox entry is already sent and acknowledged atomically. On `fallback_host_call` (or `--no-send` / `T3_FLOW_AUTO_DELIVER=0`), forward `delivery.fallback[].hostCall.args` directly to `t3_thread_send` and run its `ackCommand`.
-- Supported ops: `task.launch` (requires launch brief payload for `local-v2`), `plan.approve` (bind `decisionId`, `originReceiptId`, and `expectedPlanGuard` for grouped `plan-approval` pauses), `stage.advance`, `task.resolve`, `task.steer`, `task.settle`, `pr.merge` (requires `prUrl` + `expectedHeadSha`), `reconcile.confirm` (confirm human-direct continuation attribution with `confirmDecisionId`, `receiptId`, `payloadDigest`, `observedRunId`, `expectedHeadSha`), `dispatcher.refresh`.
+- Supported ops: `task.launch` (requires launch brief payload for `local-v2`, and the `dispatch` payload for a task in Repo B), `plan.approve` (bind `decisionId`, `originReceiptId`, and `expectedPlanGuard` for grouped `plan-approval` pauses), `stage.advance`, `task.resolve`, `task.steer`, `task.settle`, `pr.merge` (requires `prUrl` + `expectedHeadSha`), `reconcile.confirm` (confirm human-direct continuation attribution with `confirmDecisionId`, `receiptId`, `payloadDigest`, `observedRunId`, `expectedHeadSha`), `dispatcher.refresh`.
 - Rotation (`bind-dispatcher --rotate --dead-evidence ...`) is allowed ONLY after confirming the previous Dispatcher thread is dead/unrecoverable and reconciling any open host intents.
 - Closing a finished group: once all commands and tasks are settled, run `python3 -B "$FLOW" group close --group "$GROUP_ID" --lead "$CURRENT_THREAD_ID"` (or `--force --reason "..."` when explicitly retiring early) to unbind the Main Window and branch cleanly. To retire this whole Coordinator with all its Workers, Dispatchers, sessions and groups, use `$t3-coordinator-cleanup`, only on the user's explicit request.
 
@@ -100,7 +129,7 @@ When `--deliver` returns `delivered`, the outbox entry is already sent and ackno
 ## Step 4 — Notifications, Decisions, Anti-Ping-Pong & Autonomous Mode (`I-5`, `I-6`, `I-8`)
 
 1. **Terminal notification no-reply rule (`I-5`)**: when receiving `ack` or `milestone` (`terminal: true`) from the Dispatcher, display a concise status update to the user and **NEVER reply back to the Dispatcher**.
-2. **Structured business decision reporting (`decision.required`, `terminal: false`)**: translate the Dispatcher's English notification into the **user's language**, leading from a product/user perspective in 4 parts — **(1) Context & Bottleneck**, **(2) Option Differences**, **(3) Business Impact**, **(4) Recommendation & Trade-offs** (attach paths, SHAs, and links at the end as reference). Once the user decides, translate the decision back into English and route strictly by `originKind`: for `originKind == "dispatcher-gate"` reconciliation confirmation cards, submit **`reconcile.confirm`** with `"decision": "apply"` (to confirm and apply the receipt) or `"decision": "reject"` (to reject the receipt, close the card, and remove the candidate without mutating flow — NEVER `task.resolve` or `plan.approve`); for `worker-pause` decisions, submit **`plan.approve`** (plan-approval) or **`task.resolve`** (product-decision, referencing exact `decisionId`) via `group submit`.
+2. **Structured business decision reporting (`decision.required`, `terminal: false`)**: translate the Dispatcher's English notification into the **user's language**, leading from a product/user perspective in 4 parts — **(1) Context & Bottleneck**, **(2) Option Differences**, **(3) Business Impact**, **(4) Recommendation & Trade-offs** (attach paths, SHAs, and links at the end as reference). Once the user decides, translate the decision back into English and route strictly by `originKind`: for `originKind == "dispatcher-gate"` reconciliation confirmation cards, submit **`reconcile.confirm`** with `"decision": "apply"` (to confirm and apply the receipt) or `"decision": "reject"` (to reject the receipt, close the card, and remove the candidate without mutating flow — NEVER `task.resolve` or `plan.approve`); for `worker-pause` decisions, submit **`plan.approve`** (plan-approval) or **`task.resolve`** (product-decision, referencing exact `decisionId`) via `group submit`. For a task dispatched directly into Repo B, always use **`task.resolve`**, also for a plan approval.
 3. **Out-of-scope defects**: group confirmed medium/high bugs by root cause and ask whether to create/link separate task cards; never create or start separate tasks automatically (applies in Autonomous Mode too).
 4. **Autonomous Mode (opt-in only)**: when explicitly enabled by the user, load `/t3-autonomous-mode` and pass `--group "$GROUP_ID" --target-ref "$TARGET_REF"` to `t3-autonomous-state.sh`. Main Window owns opt-in, whitelist, hourly patrol (`bindToCurrentThread: true`), full `availableOptions[]` audit (`AD-xxx`), and file-link Chinese closure reports; all actual host mutations execute via `group submit` (`authSource: "autonomous-policy"`) → Dispatcher `permit_committed` + live technical gate (`I-6`, `I-16`).
 5. **Standing rules (`ACTIVE=0`)**: before you ask the user about a `worker-pause` decision, plan approval or stage advance, read `<PLUGIN_ROOT>/references/standing-rules.md` and check `t3-standing.py match --category <category>`. On a match, submit the dossier once with `group submit --decision "$DOSSIER_JSON" --lead "$CURRENT_THREAD_ID" --deliver`. On any refusal, ask the user as in item 2. For an ungrouped plan approval or stage handoff, run `advance-check --audit-id "$AUDIT_ID"` immediately before the handoff and add to its message: `Standing audit ID: <SA-ID>. Before any change, including activation, commits and state patches, run t3-standing.py advance-check --audit-id <SA-ID>. Require this worktree and the <transition> transition. On failure stop and request a new decision.`

@@ -1,6 +1,6 @@
 {
   "name": "t3-workflow",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "description": "Choose models and reasoning effort by role in T3 Code’s built-in browser. The local panel supports English and Chinese. Save presets, coordinate branches, hand off designs, run Red/Blue TDD, clean up task worktrees, retire finished coordinators and inspect workflow metrics.",
   "author": {
     "name": "kenxcomp",

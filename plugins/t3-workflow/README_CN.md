@@ -2,7 +2,7 @@
 
 **在本地网页中按角色选择模型，并把 T3 Code 任务从设计一路统筹到审查。**
 
-[![Version](https://img.shields.io/badge/version-1.9.0-c9ff5c?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
+[![Version](https://img.shields.io/badge/version-1.10.0-c9ff5c?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
 [![Skills](https://img.shields.io/badge/skills-10-8f82ff?style=flat-square&labelColor=16171d)](#概览)
 [![T3 Code](https://img.shields.io/badge/T3%20Code-plugin-ffd27a?style=flat-square&labelColor=16171d)](../../README_CN.md)
 [![Python](https://img.shields.io/badge/python-3.9%2B-a5a7b2?style=flat-square&labelColor=16171d)](#本地模型设置)
@@ -143,6 +143,16 @@ t3-branch-coordinator (Free Main Window: interview, UI sign-off, confirmation ca
 Git 公共目录中保存一份私有的 `t3-flow-v1` 派发台账，按统筹线程和任务区分，包含工作区绑定和回执哈希。恢复期间请保留它。该辅助脚本不会向服务器发送任何内容。统计范围与清理方式见[可观测性](references/observability.md)，另见[架构决策](../../docs/agent-architecture.md)。
 
 </details>
+
+### 跨仓库的工作
+
+一个仓库的需求同时需要改动另一个仓库时，让统筹线程来安排即可。它会读取对方仓库的项目组记录，查找那里仍在运行的统筹线程。只有一个匹配时，需求会直接交给它，并把链接发给你。有多个或一个都没有时，由你选择路线：
+
+- **交给已有的统筹线程。** 它会收到目标、已锁定的决策和验收依据，并自行出示确认卡片。
+- **新建统筹线程**，用于尚无统筹的分支或 stream。已被占用的分支和 stream 不会被接管。
+- **直接派发。** 由当前项目组在对方仓库中执行任务，并把问题和结果转达给你。
+
+对方仓库必须是本机上的 T3 项目，才能查到它的统筹线程。自主模式下，除非你主动要求，跨仓库路线仍会等你确认。详见[跨仓库说明](references/cross-repo.md)。
 
 ### T3 侧边栏
 

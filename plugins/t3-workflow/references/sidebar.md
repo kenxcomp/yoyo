@@ -173,7 +173,9 @@ that `pin` each time it enters legacy mode.
 
 - **Before the first launch in a turn:** `place --group "$GROUP_ID" --thread "$DISPATCHER_THREAD_ID" --listing "$LIST"`.
 - **After each Worker launch**, once it is durably recorded (`bind`, `group task-state` or `group remote-state`): the same
-  command for the Worker with `--launched-by "$DISPATCHER_THREAD_ID"`. Add `--environment` for a remote Worker.
+  command for the Worker with `--launched-by "$DISPATCHER_THREAD_ID"`. Add `--environment` for a remote Worker. For a Worker
+  in another local repository ([cross-repo dispatch](cross-repo.md)), run the command in this group's repository and save the
+  listing of the Worker's own project.
 - **As the last step of every turn:** `idle --group "$GROUP_ID" --dispatcher "$DISPATCHER_THREAD_ID" --epoch "$EPOCH"`.
   Execute its call only when `settle` is true. A later message wakes the thread again, so a settled Dispatcher is not a
   dead one and never a reason to rotate.

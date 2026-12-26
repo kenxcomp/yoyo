@@ -147,6 +147,8 @@ def freeze_cleanup_intent(repo, *, group_id, command_id, task_id, worker_thread,
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
     norm_wt = normalize_worktree_path(expected_worktree)
+    from crossrepo import guard
+    check_cross_repo = guard.before_freeze(repo, existing, task_id)
     with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         _cmd, frozen = authorize_command(
             repo, group, group_id, command_id, allowed_ops=("task.settle",),
@@ -161,6 +163,7 @@ def freeze_cleanup_intent(repo, *, group_id, command_id, task_id, worker_thread,
         if isinstance(fpay, dict) and fpay.get("worktreePath"):
             require(normalize_worktree_path(fpay["worktreePath"]) == norm_wt,
                     "frozen task.settle worktreePath mismatch")
+        environment_id = check_cross_repo(group, environment_id)
         # Bind strictly to authoritative task runtime record (worker, worktree, environment) OR frozen payload (C4).
         bound_worker, bound_wt, bound_env = authoritative_task_binding(repo, group, task_id)
         if bound_worker:
@@ -332,6 +335,8 @@ def settle_cleanup(repo, *, group_id, command_id, task_id, dispatcher_thread, ep
     """Two-step cleanup settlement: persist organizePending first, finalize settled only after host confirm (I-12, C7/C8/C19)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
+    from crossrepo import guard
+    declared = guard.Declared(repo, existing, task_id)
     with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
         task = (group.get("tasks") or {}).get(task_id)
@@ -341,6 +346,7 @@ def settle_cleanup(repo, *, group_id, command_id, task_id, dispatcher_thread, ep
         if intent.get("settled"):
             return {"action": "already_settled", "organizeRequired": False,
                     "workerThreadId": intent["workerThreadId"]}
+        cross_repo = declared.current(group) is not None
         require(intent.get("cleanupRunId") == run_id, "cleanupRunId mismatch")
         if run_status != "completed" or not run_idle:
             return {"action": "await_run_completion", "organizeRequired": False,
@@ -377,6 +383,8 @@ def settle_cleanup(repo, *, group_id, command_id, task_id, dispatcher_thread, ep
         intent["settled"] = True
         intent["settledAt"] = now_iso()
         task["status"] = "settled"
+        if cross_repo:
+            guard.close_questions(group, task_id, command_id)
         return {"action": "settled", "organizeRequired": False,
                 "workerThreadId": intent["workerThreadId"], "receipt": receipt}
 
@@ -384,10 +392,14 @@ def settle_cleanup(repo, *, group_id, command_id, task_id, dispatcher_thread, ep
 def set_remote_task_state(repo, *, group_id, task_id, dispatcher_thread, epoch,
                           environment_id, remote_thread_id, active_remote_run_id=None,
                           awaiting_remote_recheck=False, status=None,
-                          worktree_path=None, launch_client_request_id=None):
+                          worktree_path=None, launch_client_request_id=None, worker_read=None):
     """Persist runtime bindings for remote-legacy & local-direct-legacy tasks (I-15, C12/C19)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
+    from crossrepo import guard
+    check_cross_repo = guard.before_state(
+        repo, existing, task_id, worktree=worktree_path, worker_read=worker_read, status=status,
+    )
     with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
         task = (group.get("tasks") or {}).get(task_id)
@@ -405,6 +417,7 @@ def set_remote_task_state(repo, *, group_id, task_id, dispatcher_thread, epoch,
             update["worktreePath"] = normalize_worktree_path(worktree_path)
         if launch_client_request_id:
             update["launchClientRequestId"] = launch_client_request_id
+        check_cross_repo(group, update)
         task.update(update)
         return {"task": task}
 

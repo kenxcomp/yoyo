@@ -462,5 +462,5 @@
 <circle cx="30" cy="270" r="3.2" fill="#ffd27a"/>
 <text x="46" y="790" class="s" font-size="12" fill="#ffd27a" font-weight="400" text-anchor="middle" transform="rotate(-90 46 790)">建议性反馈 · 不改设置</text>
 <text x="60" y="1350" class="m" font-size="12" fill="#7c7f8b" font-weight="400" text-anchor="start">scripts/t3-flow.py · model-settings/panel.py · scripts/t3-workflow-state.sh</text>
-<text x="1220" y="1350" class="m" font-size="12" fill="#7c7f8b" font-weight="400" text-anchor="end">T3 Workflow v1.9.0 · 10 个技能</text>
+<text x="1220" y="1350" class="m" font-size="12" fill="#7c7f8b" font-weight="400" text-anchor="end">T3 Workflow v1.10.0 · 10 个技能</text>
 </svg>

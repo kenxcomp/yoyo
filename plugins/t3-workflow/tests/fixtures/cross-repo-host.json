@@ -1,0 +1,51 @@
+{
+  "comment": "Field shapes observed on the T3 host on 2026-12-26. IDs, titles, paths and links are samples.",
+  "facts": [
+    "The host stores the text of an agent-launched message unchanged.",
+    "The launching thread is senderThreadId. createdBy is agent and creationSource is mcp.",
+    "The link of a thread is Markdown and contains the plain thread ID.",
+    "nextCursor of a project page is a number, or null on the last page.",
+    "relationshipToParent is null for a thread that an agent launched."
+  ],
+  "project": {
+    "id": "project-1", "title": "Sample", "workspaceRoot": "/tmp/sample", "repositoryIdentity": null,
+    "faviconPath": null, "projectIcon": null, "defaultModelSelection": null, "defaultThreadEnvMode": null,
+    "autoPull": true, "scripts": [], "trackedFolders": [], "pinnedAt": null, "archivedAt": null,
+    "createdAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-01T00:00:00.000Z", "deletedAt": null
+  },
+  "repositoryIdentity": {
+    "canonicalKey": "example.invalid/sample/repo",
+    "locator": {"source": "git-remote", "remoteName": "origin", "remoteUrl": "git@example.invalid:sample/repo.git"},
+    "rootPath": "/tmp/sample", "displayName": "sample/repo", "provider": "github", "owner": "sample", "name": "repo"
+  },
+  "environmentLinks": {"environmentId": "env-this-mac", "links": []},
+  "thread": {
+    "threadId": "mcp:launch:sample", "projectId": "project-1", "title": "Sample",
+    "link": "[Sample](t3-thread://v2/env-this-mac/mcp:launch:sample)", "createdBy": "agent", "creationSource": "mcp",
+    "status": "completed", "latestRunId": "run:thread:mcp%3Alaunch%3Asample:ordinal:1", "activeRunId": null,
+    "providerInstanceId": "sample", "model": "sample", "runtimeMode": "full-access", "interactionMode": "default",
+    "linkedPullRequest": null, "titleRegeneration": null, "branch": "feat/sample", "worktreePath": null,
+    "parentThreadId": null, "relationshipToParent": null, "runCount": 1, "itemCount": 2, "pendingRequestCount": 0,
+    "archived": false, "settled": false, "settledAt": null, "snoozed": false, "snoozedUntil": null, "group": null,
+    "createdAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-01T00:00:00.000Z"
+  },
+  "deletedThread": {"_tag": "OrchestratorMcpFailure", "code": "thread_not_found", "message": "Thread not found."},
+  "agentMessage": {
+    "position": 0, "visibility": "local", "sourceThreadId": "mcp:launch:sample", "itemId": "turn-item:message:sample",
+    "runId": "run:thread:mcp%3Alaunch%3Asample:ordinal:1", "messageId": "message:mcp:sample", "createdBy": "agent",
+    "creationSource": "mcp", "senderThreadId": "dispatcher", "type": "user_message", "status": "completed",
+    "title": null, "text": "Sample", "textTruncated": false, "updatedAt": "2026-01-01T00:00:00.000Z"
+  },
+  "assistantMessage": {
+    "position": 1, "visibility": "local", "sourceThreadId": "mcp:launch:sample", "itemId": "turn-item:provider:sample",
+    "runId": "run:thread:mcp%3Alaunch%3Asample:ordinal:1", "messageId": "message:provider:sample", "createdBy": "agent",
+    "creationSource": "provider", "type": "assistant_message", "status": "completed", "title": null, "text": "Done",
+    "textTruncated": false, "updatedAt": "2026-01-01T00:01:00.000Z"
+  },
+  "run": {
+    "runId": "run:thread:mcp%3Alaunch%3Asample:ordinal:1", "ordinal": 1, "status": "completed",
+    "providerInstanceId": "sample", "model": "sample", "executedModel": "sample",
+    "requestedAt": "2026-01-01T00:00:00.000Z", "startedAt": "2026-01-01T00:00:00.010Z",
+    "completedAt": "2026-01-01T00:01:00.000Z"
+  }
+}

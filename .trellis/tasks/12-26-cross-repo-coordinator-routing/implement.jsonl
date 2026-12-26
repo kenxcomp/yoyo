@@ -1,0 +1,8 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Host reads, group records, Git facts and host calls cross several layers; check each boundary the data crosses"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Reuse the sidebar, retirement and standing readers instead of copying them"}
+{"file": "docs/agent-architecture.md", "reason": "Stage authority, evidence and recovery rules that this feature must not change"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Group command, claim, receipt and cleanup protocol that the hooks extend"}
+{"file": "plugins/t3-workflow/references/coordinator-templates.md", "reason": "Section B1 card whose task content goes into the frozen Worker message"}
+{"file": "plugins/t3-workflow/references/autonomous-mode-protocol.md", "reason": "Session files and queue-pending contract for the autonomous guard"}
+{"file": "plugins/t3-workflow/references/sidebar.md", "reason": "Environment names and saved host listings that resolution reuses"}
+{"file": ".trellis/tasks/12-26-cross-repo-coordinator-routing/research/plans/review-ledger.md", "reason": "Findings, rejected alternatives and the source of the guard tests"}

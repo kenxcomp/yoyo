@@ -77,6 +77,8 @@ def submit(repo, command, *, payload=None, lead_thread=None, dossier=None):
     existing_group = find_group(repo, group_id=group_id, strict=True)
     require(existing_group is not None, "unknown project group")
     require(existing_group["targetRef"] == target_ref, "command targetRef does not match project group")
+    from crossrepo import guard
+    check_cross_repo = guard.before_submit(repo, existing_group, command, payload)
     with standing as check_standing, \
             group_transaction(repo, target_ref, stream=existing_group.get("stream"), write=True) as group:
         require_active_group(group, group_id)
@@ -97,6 +99,7 @@ def submit(repo, command, *, payload=None, lead_thread=None, dossier=None):
                                and o.get("state") == "pending" and is_pending_outbox(o)), None)
             return {"submitted": True, "idempotent": True, "command": existing,
                     "outbox": format_delivery(outbox)}
+        check_cross_repo(group)
         op = command["op"]
         if op in ("task.resolve", "plan.approve", "reconcile.confirm"):
             conv_targets = _collect_convergence_targets(repo, group)
@@ -494,11 +497,15 @@ def verify_merge_gate(repo, *, group_id, command_id, pr_observation,
 
 
 def complete(repo, *, group_id, command_id, dispatcher_thread, epoch,
-             status="completed", result_ref=None, error=None):
+             status="completed", result_ref=None, error=None, worker_read=None):
     require(status in ("completed", "rejected", "held", "reconcile_required", "dispatched"),
             "invalid command status")
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
+    from crossrepo import guard
+    check_cross_repo = guard.before_complete(
+        repo, existing, command_id, status=status, dispatcher=dispatcher_thread, error=error, worker_read=worker_read,
+    )
     with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
         cmd = (group.get("commands") or {}).get(command_id)
@@ -533,6 +540,7 @@ def complete(repo, *, group_id, command_id, dispatcher_thread, epoch,
             elif status == "rejected":
                 require(cmd.get("status") == "queued" or cmd.get("claimedEpoch") == epoch,
                         "re-claim command in current epoch before rejecting")
+            check_cross_repo(group)
         idem, refresh_item = _finalize_command_completion(
             group, cmd, status=status, result_ref=result_ref, error=error,
         )
@@ -547,6 +555,8 @@ def notify(repo, notification, *, dispatcher_thread):
     validate("group-notification", notification)
     existing = find_group(repo, group_id=notification["groupId"], strict=True)
     require(existing is not None, "unknown project group")
+    from crossrepo import guard
+    check_cross_repo = guard.before_notify(repo, existing, notification)
     with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         require_active_dispatcher(group, notification["groupId"], dispatcher_thread, notification["epoch"])
         nid = notification["notificationId"]
@@ -560,6 +570,7 @@ def notify(repo, notification, *, dispatcher_thread):
                        and is_pending_outbox(o)), None)
             return {"notified": True, "idempotent": True, "notification": notes[nid],
                     "outbox": format_delivery(ob)}
+        check_cross_repo(group)
         if notification["kind"] == "decision.required":
             upsert_or_transition_decision(group, decision_id=notification["decisionId"],
                                           action="open", notification=notification)

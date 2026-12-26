@@ -50,8 +50,20 @@ def _recorded_urls(worker, state, origin):
             if origin and gitfacts.hosted_repository(url) == origin]
 
 
-def _place(worker, common, registered, origin):
+def _is_remote(worker):
+    """Whether this repository cannot show the worktree: another machine, or a frozen target in another repository."""
     if worker.key[0] != layout.LOCAL:
+        return True
+    from crossrepo import guard
+    try:
+        return all(item.use and guard.frozen_target(item.use.repository.cwd, item.group, item.task_id)
+                   for item in worker.items)
+    except guard.READ_ERRORS:
+        return False
+
+
+def _place(worker, common, registered, origin):
+    if _is_remote(worker):
         return Place(REMOTE, worker.worktree, urls=_recorded_urls(worker, None, origin))
     place = Place(gitfacts.path_class(worker.worktree, common, registered), worker.worktree)
     place.branch = next((item.flow["branch"] for item in worker.items if item.flow.get("branch")), None)
