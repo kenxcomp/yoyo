@@ -3,6 +3,7 @@
 The order in `handoff`, `launch` and `dispatch` is fixed: input files and source group, Repo B, the session rule, and
 then the checks of the route.
 """
+from datetime import datetime, timezone
 import os
 import signal
 import subprocess
@@ -21,6 +22,7 @@ from sidebar.records import Index
 from . import discovery, guard, host, payload
 
 DISCOVER_AGE, HANDOFF_AGE = 300, 60
+SEND_AGE = 300
 PROBE_TIMEOUT = 10
 _CANDIDATE = {"targetRef", "stream", "groupId", "projectId", "threadId", "link"}
 _ORIGIN_HEAD = "refs/remotes/origin/"
@@ -317,11 +319,17 @@ def _authorized(args, group, entry, ops):
                              epoch=args.epoch, expected_task=entry["taskId"])[1]
 
 
-def _foreign_intent(args, entry):
-    """Only the thread that recorded the send intent gets a call. Another one cannot know what was sent (I-15)."""
+def _unsafe_repeat(args, entry):
+    """Only the thread that recorded the send intent gets a call, and only for a short time (I-15).
+
+    T3 drops a repeated request ID only within one provider session of the caller. A later turn can have a new session,
+    where the same call would start a second Worker or run. The age limit stops most of these. The Dispatcher skill
+    forbids a repeat in any later turn.
+    """
     require(entry.get("sendIntentAt") and entry.get("sendIntentBy"),
             "record the send intent first with group complete --status dispatched")
-    if entry["sendIntentBy"] != args.dispatcher:
+    sent = datetime.fromisoformat(entry["sendIntentAt"].removesuffix("Z") + "+00:00")
+    if entry["sendIntentBy"] != args.dispatcher or (datetime.now(timezone.utc) - sent).total_seconds() > SEND_AGE:
         return {"outcome": "reconcile_required", "sendIntentBy": entry["sendIntentBy"]}
     return None
 
@@ -335,9 +343,9 @@ def worker_launch(args):
         frozen = _authorized(args, group, entry, ops)
     if bound:
         return {"outcome": "already_bound", "workerThreadId": bound}
-    foreign = _foreign_intent(args, entry)
-    if foreign:
-        return foreign
+    refused = _unsafe_repeat(args, entry)
+    if refused:
+        return refused
     first = frozen["payload"]["launch"]
     return {"outcome": "ready", "hostCall": _call(
         "t3_thread_launch", target["environmentId"], projectId=target["projectId"], title=first["title"],
@@ -349,9 +357,9 @@ def worker_launch(args):
 def worker_send(args):
     group, entry, task, target = _command(args, guard.DELIVERED)
     command = _authorized(args, group, entry, guard.DELIVERED)["command"]
-    foreign = _foreign_intent(args, entry)
-    if foreign:
-        return foreign
+    refused = _unsafe_repeat(args, entry)
+    if refused:
+        return refused
     require(guard.is_live(task), "the cross-repo task is not live")
     text = command["choice"] if command["op"] == "task.resolve" else command["summary"]
     return {"outcome": "ready", "hostCall": _call(

@@ -1,8 +1,10 @@
-"""Binding a Worker from thread pages in the exact form of the T3 host, observed read-only on 2026-12-26."""
+"""Facts of the T3 host observed on 2026-12-26: the form of thread pages, and how long a request ID is unique."""
 import unittest
 
-from cross_repo_support import WORKER, CrossRepoFixture
+from cross_repo_support import DISPATCHER, WORKER, CrossRepoFixture
 from retirement import messages
+
+OLD = "2026-12-26T00:00:00Z"
 
 
 class HostPages(CrossRepoFixture):
@@ -43,6 +45,23 @@ class HostPages(CrossRepoFixture):
                       [self.message("Hello"), self.message(self.text, ordinal=2, position=7)]):
             with self.subTest(items=len(items)):
                 self.refused(*self.bind_args(items))
+
+    def test_an_old_send_intent_gives_no_launch_call(self):
+        # T3 forgets a request ID when the provider session of the caller ends, so a later repeat starts a second thread.
+        self.edit(self.gid, lambda g: g["commands"][self.launch].update(sendIntentAt=OLD))
+        result = self.worker("worker-launch", self.gid, self.launch)
+        self.assertEqual(result, {"outcome": "reconcile_required", "sendIntentBy": DISPATCHER})
+
+    def test_an_old_send_intent_gives_no_message_call(self):
+        self.flow("group", *self.bind_args([self.message(self.text)]))
+        self.finish(self.gid, self.launch)
+        self.submit_command(self.gid, "task.steer", "steer", summary="Keep the schema.")
+        self.claimed(self.gid, "steer")
+        self.intent(self.gid, "steer")
+        self.assertEqual(self.worker("worker-send", self.gid, "steer")["outcome"], "ready")
+        self.edit(self.gid, lambda g: g["commands"]["steer"].update(sendIntentAt=OLD))
+        result = self.worker("worker-send", self.gid, "steer")
+        self.assertEqual(result, {"outcome": "reconcile_required", "sendIntentBy": DISPATCHER})
 
     def test_a_read_from_a_later_position_is_not_whole(self):
         pages = self.host_pages([self.message(self.text, position=5)], self.worktree)

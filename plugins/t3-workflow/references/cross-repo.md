@@ -203,7 +203,7 @@ A task with a `crossRepo` target is a declared task. It is live when it has a bo
 
 `worker-send --group ID --command ID --dispatcher THREAD --epoch N` does the same for a claimed `task.resolve` or `task.steer` with a send intent. `ready` has one `t3_thread_send` to the bound Worker with `threadId`, `mode: "queue"`, `clientRequestId` (starts with `xrepo-worker-send-`), `message` and, only for a linked target, `environmentId`. The first line of the message is the marker of this command, and the frozen `choice` or `summary` follows. After the send, wait for the run. `group complete --worker-read FILE` then needs exactly one completed run with that marker from `sendIntentBy`.
 
-Both commands return `reconcile_required` with `sendIntentBy` and without a call when another thread recorded the intent. They fail without a claim in the current epoch or without the intent.
+Both commands return `reconcile_required` with `sendIntentBy` and without a call when another thread recorded the intent, or when the intent is more than 300 seconds old. They fail without a claim in the current epoch or without the intent.
 
 | Rule for a declared task | Effect |
 |---|---|
@@ -244,17 +244,19 @@ Only an explicit `task.settle` ends the task, with the existing `remote-legacy` 
 
 | Failure | Recovery |
 |---|---|
-| Lost reply to a coordinator launch | Repeat the saved `hostCall` unchanged |
+| Lost reply to a coordinator launch | In the same turn, repeat the saved `hostCall` unchanged. Later, continue as for a lost file |
 | Lost file of a coordinator launch | Look in Repo B's project for a thread whose first message has the `handoffId`. Without a match, report it and ask the user |
-| Lost reply to a handoff | Run `handoff` again with a new read. After `target_changed`, look for the returned `handoffId` in all incoming messages of the earlier target before a new route |
+| Lost reply to a handoff | Run `handoff` again with a new read. The receiver ignores a `handoffId` that it knows. After `target_changed`, look for the returned `handoffId` in all incoming messages of the earlier target before a new route |
 | Crash before the send intent | Nothing was sent. Continue with the next step |
-| Unclear reply to a Worker launch, same Dispatcher | Look it up with `t3_thread_list(clientRequestId)`. Bind the thread that it finds. Otherwise repeat the identical call |
-| Unclear reply to a choice or steer, same Dispatcher | Read the Worker thread. Without the marker repeat the identical call |
-| Another Dispatcher takes over a command with a send intent | It gets no call. Look for the marker in the first messages of Repo B's threads, or in the bound Worker thread. Without a match, set `reconcile_required` and tell the user |
+| Unclear reply to a Worker launch, same Dispatcher and same turn | Look it up with `t3_thread_list(clientRequestId)`. Bind the thread that it finds. Otherwise repeat the identical call |
+| Unclear reply to a choice or steer, same Dispatcher and same turn | Read the Worker thread. Without the marker repeat the identical call |
+| A later turn, or another Dispatcher, finds a command with a send intent and no recorded result | Make no call, also when the command still returns one. Look for the marker in the first messages of Repo B's threads, or in the bound Worker thread. Without a match, set `reconcile_required` and tell the user |
 | Still no clear result, or more than one thread with the marker | Set `reconcile_required`, tell the user and keep the task open. Never launch a replacement |
 | Crash after the binding | Run `group complete` |
 
 An incomplete read or a missing thread proves nothing.
+
+A live check on 2026-12-26 showed why the turn matters. T3 returned the first thread and the first run for a repeated `clientRequestId` in the same turn. Its code ties the ID to the provider session of the caller, which gets a new random scope when it restarts. After that, `t3_thread_list(clientRequestId)` finds nothing and a repeat is a new request. Linked environments are not checked.
 
 ## 11. Receiving a handoff
 
