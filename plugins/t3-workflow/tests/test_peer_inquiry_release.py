@@ -107,10 +107,11 @@ class Releasing(PeerFixture):
                                         "state": "completed"}
                         receipt = fixture.flow("group", *fixture.notify_args(notification), repo=fixture.other)
                         fixture.assertEqual(receipt["notification"]["prUrl"], url)
-                        extra += ["--pr", f"{url}={fixture.saved({
-                            'url': url, 'state': 'OPEN', 'baseRefName': 'main',
-                            'headRefName': f'feat/{TASK}', 'headRefOid': fixture.git(worktree, 'rev-parse', 'HEAD'),
-                        })}"]
+                        saved = fixture.saved({
+                            "url": url, "state": "OPEN", "baseRefName": "main",
+                            "headRefName": f"feat/{TASK}", "headRefOid": fixture.git(worktree, "rev-parse", "HEAD"),
+                        })
+                        extra += ["--pr", f"{url}={saved}"]
                     if case == "active delegate":
                         fixture.run_process(["bash", WORKFLOW, "upsert-delegate", "--file", fixture.file({
                             "role": "blue", "step": "step2", "generation": 1, "clientRequestId": "active-delegate",
