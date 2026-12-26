@@ -1,7 +1,8 @@
 """Facts of the T3 host observed on 2026-12-26: the form of thread pages, and how long a request ID is unique."""
+from copy import deepcopy
 import unittest
 
-from cross_repo_support import DISPATCHER, WORKER, CrossRepoFixture
+from cross_repo_support import DISPATCHER, SHAPES, WORKER, CrossRepoFixture
 from retirement import messages
 
 OLD = "2026-12-26T00:00:00Z"
@@ -62,6 +63,27 @@ class HostPages(CrossRepoFixture):
         self.edit(self.gid, lambda g: g["commands"]["steer"].update(sendIntentAt=OLD))
         result = self.worker("worker-send", self.gid, "steer")
         self.assertEqual(result, {"outcome": "reconcile_required", "sendIntentBy": DISPATCHER})
+
+    def test_long_texts_do_not_keep_a_task_open(self):
+        """The host cuts every text after 20000 characters, and no other read of the message pages shows the rest."""
+        launch = self.message(self.text + "\n" + "x" * 20000)
+        launch.update(text=launch["text"][:20000], textTruncated=True)
+        reply = {**deepcopy(SHAPES["assistantMessage"]), "position": 1, "text": "y" * 20000, "textTruncated": True}
+        self.flow("group", *self.bind_args([launch, reply], size=1))
+        self.finish(self.gid, self.launch)
+        for number, status in ((2, "completed"), (3, "failed")):
+            command = f"steer-{number}"
+            self.submit_command(self.gid, "task.steer", command, summary="Keep the schema.")
+            self.claimed(self.gid, command)
+            self.intent(self.gid, command)
+            sent = self.worker("worker-send", self.gid, command)["hostCall"]["args"]["message"]
+            pages = self.host_pages([launch, reply, self.message(sent, ordinal=number, position=5)], self.worktree,
+                                    runs={number: status}, size=1)
+            result = ["--status", "rejected", "--error", "run_ended: failed"] if status == "failed" else []
+            self.finish(self.gid, command, *result, "--worker-read", self.file(pages))
+        self.settle_command(self.gid, self.worktree)
+        self.flow("group", *self.freeze_args(self.gid, self.worktree))
+        self.assertIsNotNone(self.group(self.gid)["tasks"]["task-b"]["cleanupIntent"])
 
     def test_a_read_from_a_later_position_is_not_whole(self):
         pages = self.host_pages([self.message(self.text, position=5)], self.worktree)
