@@ -67,7 +67,7 @@ For `remote_only` and `not_registered`, tell the user that the group records of 
 discover SELECTION [--branch BRANCH [--stream STREAM]] [--read THREAD=FILE]...
 ```
 
-The command reads the records of Repo A and Repo B. One unreadable record in either repository is an error, also when another slot was requested. Every Repo B group needs an explicit status `active` or `closed`.
+The command reads the records of Repo A and Repo B. One unreadable record in either repository is an error, also when another slot was requested. Every Repo B group needs an explicit status `active` or `closed`, and two active groups of Repo B must not name the same lead.
 
 Every active group whose lead has no Dispatcher, Worker or orphan role needs one fresh read. The first run therefore normally returns `evidence_required`.
 
@@ -87,6 +87,8 @@ Every active group whose lead has no Dispatcher, Worker or orphan role needs one
 - `excluded`: the same fields, where `reason` is `dispatcher`, `retired_dispatcher`, `worker`, `historical_worker`, `orphan_worker` or `subagent`.
 - `activeGroups`: the IDs of all active groups. Pass each one that the user saw to `launch --shown-group`.
 - With `evidence_required`: `calls`, and `missing` as `{threadId, reason}` where `reason` is `read`, `stale` or `link`.
+
+`one` goes straight to `handoff`, after the requirement boundary and the contracts are settled. For `many` and `none` the user chooses the route.
 
 A link comes from the host read. The recorded `leadLink` counts only when it contains the lead's thread ID.
 
@@ -181,7 +183,7 @@ dispatch SELECTION --branch BRANCH --task TASK --card FILE [--model-selection FI
 
 `--model-selection` is `{"instanceId", "model"}` with an optional `options` object of texts and booleans. It is refused for a linked target.
 
-`ready` returns `command`, `payload` and `diskChecked`. Save `command` and `payload` to files and submit them with `group submit --file --payload` after the user confirmed the card. The same input gives the same command. `diskChecked` is false for a linked target, because Repo B's disk was not read. A local Repo B without an `origin` remote is an error.
+`ready` returns `command`, `payload` and `diskChecked`. Save `command` and `payload` to files and submit them with `group submit --file --payload` after the user confirmed the card. The same input gives the same command. `launch_rejected` with `commandId` means that this exact command was already rejected, and submitting it again would start nothing. When the user wants another try, run `dispatch` with a new `--request-id`. `diskChecked` is false for a linked target, because Repo B's disk was not read. A local Repo B without an `origin` remote is an error.
 
 ```json
 {"crossRepo": {"version": 1, "projectId": "…", "repository": "<Git common directory, or null when linked>",
@@ -210,7 +212,7 @@ Both commands return `reconcile_required` with `sendIntentBy` and without a call
 | Status through `remote-state` or `task-state` | Only `running` and `awaiting_remote_recheck`, first from `queued` and later between these two. Thread, environment, worktree and launch request ID never change |
 | `task.resolve`, `task.steer`, a new `decision.required` | Only while the task is live. One decision has at most one open `task.resolve` |
 | `plan.approve`, `stage.advance`, `pr.merge` | Refused. The task has no flow record, and Repo B's own process merges its PR |
-| A second `task.launch` | Only for a rejected task without a recorded Worker |
+| A second `task.launch` | Only for a rejected task without a recorded Worker, and with a new `--request-id` |
 | `group complete --status rejected` after the send intent | `--error` must begin with `host_refused:` (the first and only call was definitely refused, only by `sendIntentBy`), `run_ended:` (a choice or steer whose marked run is failed, cancelled or interrupted in `--worker-read`) or `user_confirmed_absent:` |
 | `group freeze-cleanup` | Needs the recorded Worker, worktree and environment, and no open `task.resolve` or `task.steer` of the task |
 | `group settle-cleanup` | Also clears the recheck flag, supersedes open decisions of the task and stops their undelivered questions |
@@ -236,7 +238,7 @@ Only an explicit `task.settle` ends the task, with the existing `remote-legacy` 
 | Enabled, without it | `confirmation_required` with `pendingItem` and `queuePending`, and no call |
 | Damaged, contradictory or of another scope | Error |
 
-`queuePending` holds the arguments of `scripts/t3-autonomous-state.sh`, starting with `queue-pending --session ID`. Add `--file` with the saved `pendingItem`. Pass `--user-trigger` only when the user asked for this route in the current turn. A patrol never passes it. The statement is a declaration and no proof.
+`queuePending` holds the arguments of `scripts/t3-autonomous-state.sh`, starting with `queue-pending --session ID`. Add `--file` with the saved `pendingItem`. Pass `--user-trigger` only when the user asked for the cross-repo work in the current turn. A patrol never passes it. The statement is a declaration and no proof.
 
 `group submit` accepts an autonomous `task.launch` only with `transportMode: "local-v2"`.
 
@@ -248,15 +250,15 @@ Only an explicit `task.settle` ends the task, with the existing `remote-legacy` 
 | Lost file of a coordinator launch | Look in Repo B's project for a thread whose first message has the `handoffId`. Without a match, report it and ask the user |
 | Lost reply to a handoff | Run `handoff` again with a new read. The receiver ignores a `handoffId` that it knows. After `target_changed`, look for the returned `handoffId` in all incoming messages of the earlier target before a new route |
 | Crash before the send intent | Nothing was sent. Continue with the next step |
-| Unclear reply to a Worker launch, same Dispatcher and same turn | Look it up with `t3_thread_list(clientRequestId)`. Bind the thread that it finds. Otherwise repeat the identical call |
-| Unclear reply to a choice or steer, same Dispatcher and same turn | Read the Worker thread. Without the marker repeat the identical call |
-| A later turn, or another Dispatcher, finds a command with a send intent and no recorded result | Make no call, also when the command still returns one. Look for the marker in the first messages of Repo B's threads, or in the bound Worker thread. Without a match, set `reconcile_required` and tell the user |
+| Unclear reply to a Worker launch on this machine, same Dispatcher and same turn | Look it up with `t3_thread_list(clientRequestId)`. Bind the thread that it finds. Otherwise repeat the identical call |
+| Unclear reply to a choice or steer on this machine, same Dispatcher and same turn | Read the Worker thread. Without the marker repeat the identical call |
+| A linked environment gives an unclear reply, or a later turn or another Dispatcher finds a command with a send intent and no recorded result | Make no call, also when the command still returns one. Look for the marker in the first messages of Repo B's threads, or in the bound Worker thread. Without a match, set `reconcile_required` and tell the user |
 | Still no clear result, or more than one thread with the marker | Set `reconcile_required`, tell the user and keep the task open. Never launch a replacement |
 | Crash after the binding | Run `group complete` |
 
 An incomplete read or a missing thread proves nothing.
 
-A live check on 2026-12-26 showed why the turn matters. T3 returned the first thread and the first run for a repeated `clientRequestId` in the same turn. Its code ties the ID to the provider session of the caller, which gets a new random scope when it restarts. After that, `t3_thread_list(clientRequestId)` finds nothing and a repeat is a new request. Linked environments are not checked.
+A live check on 2026-12-26 showed why the turn matters. T3 returned the first thread and the first run for a repeated `clientRequestId` in the same turn. Its code ties the ID to the provider session of the caller, which gets a new random scope when it restarts. After that, `t3_thread_list(clientRequestId)` finds nothing and a repeat is a new request. Linked environments are not checked, so nobody repeats a Worker call there.
 
 ## 11. Receiving a handoff
 

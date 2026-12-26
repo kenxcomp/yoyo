@@ -73,13 +73,18 @@ Act as the **sole user-facing branch manager & product coordinator (Free Main Wi
 When the requirement also needs changes in Repo B, follow `<PLUGIN_ROOT>/references/cross-repo.md` with `CROSS="$PLUGIN_ROOT/scripts/t3-cross-repo.py"`. Never infer the absence of a coordinator from a thread list or an error.
 
 1. Save every `t3_project_list` page and run `discover`. Do the reads that `evidence_required` lists, then run it again. For `ambiguous`, ask which project is meant.
-2. Ask the user, one question per turn, with the live coordinators that `discover` found:
-   - **Existing coordinator** (recommended when one owns the target branch): show its branch, stream and link, also when there is only one. After the user's choice run `handoff` and make its single `t3_thread_send`.
+2. Settle the requirement boundary and the cross-repo contracts here first. Then follow the `outcome` of `discover`:
+   - **`one`**: run `handoff` directly, without a routing question, and make its single `t3_thread_send`.
+   - **`many`**: ask which coordinator gets the work, with the branch, stream and link of each. Also offer a new coordinator and direct dispatch.
+   - **`none`**: ask the user to choose between a new coordinator and direct dispatch. Name the live coordinators in `otherActive`, if any.
+
+   The routes that the user can choose:
+   - **Existing coordinator**: run `handoff` for the chosen candidate and make its single `t3_thread_send`.
    - **New coordinator** for a branch or stream without one: confirm the branch, using `default-branch` when the user named none. Run `launch`, save its output, then make its single `t3_thread_launch`. `slot_occupied` means that a coordinator already owns the slot. Never take it over.
    - **Direct dispatch** without a coordinator in Repo B: show the normal confirmation card for Repo B, run `dispatch`, and submit its `command` and `payload` in Step 3. This group's Dispatcher owns that task until `task.settle`.
 3. For `remote_only` or `not_registered`, say that Repo B's records cannot be read from here. Offer direct dispatch to the linked environment, or a thread that the user names.
 4. After a handoff or launch, give the user the link. Do not wait for Repo B and do not track its work here.
-5. Pass `--user-trigger` only for a route that the user asked for in the current turn. On `confirmation_required`, queue the returned `pendingItem` and make no host call.
+5. Pass `--user-trigger` only when the user asked for the cross-repo work in the current turn. A patrol never passes it. On `confirmation_required`, queue the returned `pendingItem` and make no host call.
 
 ### Receiving `T3_CROSS_REPO_HANDOFF_V1`
 

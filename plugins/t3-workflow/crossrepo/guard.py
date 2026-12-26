@@ -178,6 +178,8 @@ def _before_launch(repo, group, command, payload):
                 f"a {mode} task.launch needs authSource user-confirmed")
         require(not declares(payload) or mode == REMOTE_LEGACY, "a crossRepo target needs transportMode remote-legacy")
         require(error is None, error)
+        require(not declares(payload) or locked["leadThreadId"] == group["leadThreadId"],
+                "the lead of this group has just changed; run the command again")
         task = _task(locked, task_id)
         if task and (declares(payload) or declared.current(locked) is not None):
             require(task.get("status") == "rejected" and not task.get("workerThreadId"),
@@ -218,7 +220,14 @@ def before_notify(repo, group, notification):
 def before_complete(repo, group, command_id, *, status, dispatcher, error, worker_read):
     entry = (group.get("commands") or {}).get(command_id) or {}
     op, task_id = entry.get("op"), entry.get("taskId")
-    if op not in ("task.launch", *DELIVERED) or status not in ("completed", "dispatched", "rejected"):
+    if status not in ("completed", "dispatched", "rejected"):
+        return _pass
+    if not entry:
+        def check_new(locked):
+            require(locked["commands"][command_id].get("op") not in ("task.launch", *DELIVERED),
+                    "this command was submitted just now; run the command again")
+        return check_new
+    if op not in ("task.launch", *DELIVERED):
         return _pass
     # Only a declared command has a send intent, so a rejection needs no envelope.
     declared = None if status == "rejected" else Declared(repo, group, task_id)

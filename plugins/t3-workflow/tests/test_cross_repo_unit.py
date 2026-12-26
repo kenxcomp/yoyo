@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from cross_repo_support import (
-    BRIEF, CARD, DISPATCHER, LEAD, LEAD_B, LINKED, OWN_ENVIRONMENT, PROJECT_A, PROJECT_B, SHAPES, WORKER,
+    BRIEF, CARD, CLI, DISPATCHER, LEAD, LEAD_B, LINKED, OWN_ENVIRONMENT, PROJECT_A, PROJECT_B, SHAPES, WORKER,
     CrossRepoFixture,
 )
 from communication import group_receipts, group_store
@@ -343,6 +343,21 @@ class ProofTests(CrossRepoFixture):
             changed["tasks"]["task-b"]["launchCommandId"] = "another"
             prepared.current(changed)
 
+    def test_changes_between_the_snapshot_and_the_lock(self):
+        stale = self.group(self.gid)
+        planned = self.dispatch(self.gid)
+        check = guard.before_submit(self.repo, stale, planned["command"], planned["payload"])
+        self.assertIsNone(check(stale))
+        with self.assertRaisesRegex(ValueError, "lead of this group"):
+            check({**stale, "leadThreadId": "another"})
+        for status in ("dispatched", "completed", "rejected"):
+            check = guard.before_complete(self.repo, stale, "new", status=status, dispatcher=DISPATCHER, error=None,
+                                          worker_read=None)
+            for op in ("task.launch", *guard.DELIVERED):
+                with self.subTest(status=status, op=op), self.assertRaisesRegex(ValueError, "submitted just now"):
+                    check({"commands": {"new": {"op": op}}})
+            self.assertIsNone(check({"commands": {"new": {"op": "group.close"}}}))
+
     def test_undeclared_target(self):
         for number, body in enumerate((None, {"launch": {}})):
             with self.subTest(body), patch(f"{__name__}.COMMAND", f"plain-{number}"):
@@ -493,6 +508,49 @@ class SessionTests(CrossRepoFixture):
             self.assertNotEqual(ask(**change)["pendingItem"]["dedupeKey"], item["dedupeKey"])
         self.record["leadLink"] = ""
         self.assertEqual(ask()["pendingItem"]["threadLink"], LEAD)
+
+
+class ReviewTests(CrossRepoFixture):
+    """Regressions found in review."""
+
+    def test_one_lead_in_two_active_groups_is_refused(self):
+        self.source()
+        first = self.coordinator()
+        second = self.coordinator("another-lead", stream="v2")
+        self.edit(second, lambda group: group.update(leadThreadId=LEAD_B), repo=self.other)
+        reads = self.read()
+        error = self.run_failure(["python3", "-B", CLI, "discover", *self.selection(), *reads], self.repo)
+        self.assertIn("name the same lead", error)
+        self.edit(second, lambda group: group.update(status="closed"), repo=self.other)
+        found = self.cross("discover", *self.selection(), *reads)
+        self.assertEqual([row["groupId"] for row in found["candidates"]], [first])
+
+    def test_a_rejected_launch_is_not_ready_again(self):
+        gid = self.source()
+        planned = self.dispatch(gid)
+        command = planned["command"]["commandId"]
+        self.submit_planned(planned)
+        self.assertEqual(self.dispatch(gid), planned)
+        self.claimed(gid, command)
+        self.finish(gid, command, "--status", "rejected")
+        self.assertEqual(self.dispatch(gid), {"outcome": "launch_rejected", "commandId": command})
+        self.assertEqual(self.dispatch(gid, request="request-2")["outcome"], "ready")
+
+    def test_the_skills_follow_the_routing_contract(self):
+        root = Path(__file__).resolve().parents[1]
+        skill = (root / "skills/t3-branch-coordinator/SKILL.md").read_text()
+        routing = skill.split("### Cross-repo routing", 1)[1].split("\n### ", 1)[0]
+        rules = {name: next(line for line in routing.splitlines() if line.strip().startswith(f"- **`{name}`**"))
+                 for name in ("one", "many", "none")}
+        self.assertRegex(rules["one"], "`handoff` directly, without a routing question")
+        for name in ("many", "none"):
+            self.assertRegex(rules[name], r"\bask\b")
+        recovery = (root / "references/cross-repo.md").read_text().split("## 10. Recovery", 1)[1].split("\n## ", 1)[0]
+        for line in recovery.splitlines():
+            if "repeat the identical call" in line:
+                self.assertIn("on this machine", line)
+        dispatcher = (root / "skills/t3-branch-dispatcher/SKILL.md").read_text()
+        self.assertIn("Never repeat one to a linked environment", dispatcher)
 
 
 class SelectionTests(CrossRepoFixture):

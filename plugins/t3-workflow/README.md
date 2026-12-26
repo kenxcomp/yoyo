@@ -146,7 +146,7 @@ The Git common directory holds a private `t3-flow-v1` dispatch ledger keyed by c
 
 ### Work that spans repositories
 
-When a requirement in one repository also needs changes in another, ask the coordinator to route it. It reads the Project Group records of the other repository and lists the coordinators that are live there. You then choose one of three routes:
+When a requirement in one repository also needs changes in another, ask the coordinator to route it. It reads the Project Group records of the other repository and looks for coordinators that are live there. If exactly one matches, the requirement goes straight to it and you get its link. With several or none, you choose the route:
 
 - **Hand off to an existing coordinator.** It receives the goal, locked decisions and acceptance evidence, and runs its own confirmation card.
 - **Start a new coordinator** for a branch or stream that has none. An occupied branch and stream is never taken over.

@@ -21,6 +21,11 @@ def load(cwd, *, explicit_status=False):
     for group in found.groups if explicit_status else ():
         # The shared reader takes a missing status for an active group.
         require("status" in group, f"group {group['groupId']} in {found.common} has no status")
+    if explicit_status:
+        leads = [group["leadThreadId"] for group in active_groups(found)]
+        shared = sorted({lead for lead in leads if leads.count(lead) > 1})
+        # `group board --lead` of the receiver refuses such a lead too.
+        require(not shared, f"several active groups in {found.common} name the same lead: {', '.join(shared)}")
     return found
 
 

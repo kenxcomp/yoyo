@@ -290,6 +290,9 @@ def dispatch(args):
         target["trigger"] = {"source": "user", "statement": args.user_trigger}
     # The ID covers all input, so the same ID always names the same envelope.
     command_id = guard.request_id("xrepo-", source["groupId"], args.request_id, args.task, target, card, model)
+    if ((source.get("commands") or {}).get(command_id) or {}).get("status") == "rejected":
+        # `group submit` would only replay the rejected command, and nothing would start.
+        return {"outcome": "launch_rejected", "commandId": command_id}
     command = {"version": 1, "groupId": source["groupId"], "targetRef": source["targetRef"], "commandId": command_id,
                "op": "task.launch", "authSource": "user-confirmed",
                "evidenceRef": f"cross-repo request {args.request_id}"[:512], "taskId": args.task,
