@@ -60,7 +60,7 @@ Never switch a task's `transportMode` mid-lifecycle:
 
 ### Direct dispatch into another repository
 
-For a task with a frozen `crossRepo` target, read `<PLUGIN_ROOT>/references/cross-repo.md` sections 8 and 10 and use `CROSS="$PLUGIN_ROOT/scripts/t3-cross-repo.py"`. Never use `t3-flow.py prepare`, `bind` or `consume` for it, and never write the launch arguments by hand.
+For a task with a frozen `crossRepo` target, read `<PLUGIN_ROOT>/references/cross-repo.md` sections 2 (format of `--worker-read`), 8 and 10 and use `CROSS="$PLUGIN_ROOT/scripts/t3-cross-repo.py"`. Never use `t3-flow.py prepare`, `bind` or `consume` for it, and never write the launch arguments by hand.
 
 1. **Launch**: `group claim`, then `group complete --status dispatched`, which records the send intent. Nothing may be sent before it. Run `worker-launch` and make its single `t3_thread_launch`. Read the new thread from its first message, bind it with `group remote-state ... --worker-read "$WORKER_READ_JSON"`, then run `group complete`.
 2. **Decision or steer**: claim, record the send intent the same way, run `worker-send` and make its single `t3_thread_send` to the bound Worker. After the run ends, run `group complete --worker-read "$WORKER_READ_JSON"`.

@@ -259,8 +259,8 @@ class CrossRepoGroups(CrossRepoFixture):
         valid = self.bind_args(gid, path, messages)
         index = valid.index("--worktree")
         incomplete = deepcopy(read)
-        incomplete[0]["earlierPosition"] = 1
-        incomplete[0]["hasMore"] = True
+        incomplete[0]["page"]["earlierPosition"] = 1
+        incomplete[0]["page"]["hasMore"] = True
         first = messages[0]
         later = [self.message("Other work"), {**first, "position": 1, "itemId": "other-item",
                                               "messageId": "other-message"}]

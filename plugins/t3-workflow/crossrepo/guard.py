@@ -274,20 +274,51 @@ def _check_rejection(group, command, task, dispatcher, error, worker_read):
         require(_marked_run(group, command, task, worker_read) in ENDED, "the marked run has not failed or stopped")
 
 
+def _saved_pages(saved):
+    """The message pages of --worker-read, newest first. The cursors show that no page between them is missing."""
+    require(saved is not None, "--worker-read is required")
+    if isinstance(saved, dict):
+        return [saved]
+    require(isinstance(saved, list) and saved and all(
+        isinstance(item, dict) and set(item) == {"requestedCursor", "page"} and isinstance(item["page"], dict)
+        for item in saved), '--worker-read must be one page or a JSON array of {"requestedCursor", "page"} objects')
+    seen, expected = [], None
+    for item in saved:
+        cursor = item["requestedCursor"]
+        require(type(cursor) is type(expected) and cursor == expected, "--worker-read misses a page: the first "
+                "requestedCursor is null and each later one is the earlierPosition of the page before it")
+        require(cursor not in seen, "--worker-read repeats a requestedCursor")
+        seen.append(cursor)
+        expected = item["page"].get("earlierPosition")
+    return [item["page"] for item in saved]
+
+
+def _complete_lines(item):
+    """A cut item without its last visible line, because the rest of that line can be missing."""
+    if not messages.is_cut([item]):
+        return item
+    return {**item, "text": "\n".join((messages.text_of(item) + ".").splitlines()[:-1])}
+
+
 def _worker_messages(pages, thread):
-    require(pages is not None, "--worker-read is required")
-    found = messages.parse([pages] if isinstance(pages, dict) else pages, thread)
+    found = messages.parse(pages, thread)
     require(found.whole, "--worker-read does not reach the start of the thread")
-    require(not messages.is_cut(found.items), "--worker-read has a text that is cut off")
+    found.items = [_complete_lines(item) for item in found.items]
     return found
 
 
-def _marked_run(group, command, task, pages):
+def _marked_run(group, command, task, worker_read):
     """The status of the one run that this command started in the bound Worker."""
     require(command.get("sendIntentAt"), "the send intent of this command is not recorded")
-    found = _worker_messages(pages, task.get("workerThreadId"))
-    code = marker(group["groupId"], command["commandId"])
-    runs = messages.marked_runs(found, found.items, code, command.get("sendIntentBy"))
+    found = _worker_messages(_saved_pages(worker_read), task.get("workerThreadId"))
+    code, sender = marker(group["groupId"], command["commandId"]), command.get("sendIntentBy")
+    # The oldest user message is the launch. In any other one a missing part could hide a second run of this command.
+    later = [item for item in found.items if item["type"] == "user_message"][1:]
+    require(not any(messages.is_cut([item]) and item.get("senderThreadId") == sender
+                    and code not in messages.text_of(item).splitlines() for item in later),
+            "--worker-read has a cut message that can hide the marker of this command; "
+            "save the pages again with maxCharsPerItem: 20000")
+    runs = messages.marked_runs(found, found.items, code, sender)
     require(len(runs) == 1 and runs[0], "--worker-read must show exactly one run with the marker of this command")
     return found.runs.get(runs[0], {}).get("status")
 
@@ -339,10 +370,11 @@ def _check_worktree(worktree, repository):
     require(git_dir_of(path) != repository, "it is the main checkout")
 
 
-def _check_binding(group, command_id, target, thread, worktree, pages):
+def _check_binding(group, command_id, target, thread, worktree, worker_read):
     """The first message proves that this thread came from this launch, and not only from Repo B (I-5)."""
+    pages = _saved_pages(worker_read)
     found = _worker_messages(pages, thread)
-    for page in [pages] if isinstance(pages, dict) else pages:
+    for page in pages:
         head = page["thread"]
         require(head.get("projectId") == target["projectId"], "the Worker is in another project")
         shown = head.get("worktreePath")

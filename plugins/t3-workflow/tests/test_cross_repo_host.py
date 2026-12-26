@@ -11,7 +11,7 @@ class HostPages(CrossRepoFixture):
     def host_pages(self, items, worktree, **options):
         """The host leaves out `earlierPosition` on the oldest page and lists runs only on the newest one."""
         pages = self.pages(items, worktree, **options)
-        for number, page in enumerate(pages):
+        for number, page in enumerate(item["page"] for item in pages):
             if page["earlierPosition"] is None:
                 del page["earlierPosition"]
             if number:
@@ -66,7 +66,7 @@ class HostPages(CrossRepoFixture):
     def test_a_read_from_a_later_position_is_not_whole(self):
         pages = self.host_pages([self.message(self.text, position=5)], self.worktree)
         with self.assertRaisesRegex(ValueError, "invalid earlierPosition"):
-            messages.parse(pages, WORKER)
+            messages.parse([item["page"] for item in pages], WORKER)
 
 
 if __name__ == "__main__":

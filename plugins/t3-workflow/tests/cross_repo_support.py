@@ -247,7 +247,7 @@ class CrossRepoFixture(SidebarFixture):
                 "itemId": f"turn-item:message:{position}", **fields}
 
     def pages(self, messages, worktree, *, thread=WORKER, project=PROJECT_B, runs=None, size=None, **fields):
-        """The saved message pages of a Worker, newest first. `runs` maps run numbers to a status."""
+        """The saved chain of message pages of a Worker, newest first. `runs` maps run numbers to a status."""
         head = self.thread(thread, project, worktreePath=str(worktree), **fields)["thread"]
         numbers = {int(item["runId"].rsplit(":", 1)[1]) for item in messages if item["runId"]}
         states = {**{number: "completed" for number in numbers}, **(runs or {})}
@@ -255,9 +255,10 @@ class CrossRepoFixture(SidebarFixture):
                   for n, state in sorted(states.items(), reverse=True)]
         size = size or max(1, len(messages))
         parts = [messages[max(0, end - size):end] for end in range(len(messages), 0, -size)] or [[]]
-        return [{"thread": deepcopy(head), "recentRuns": recent, "items": part,
-                 "nextPosition": part[-1]["position"] if part else None, "hasMore": number > 0,
-                 "earlierPosition": part[0]["position"] if number + 1 < len(parts) else None}
+        return [{"requestedCursor": parts[number - 1][0]["position"] if number else None, "page": {
+                    "thread": deepcopy(head), "recentRuns": recent, "items": part,
+                    "nextPosition": part[-1]["position"] if part else None, "hasMore": number > 0,
+                    "earlierPosition": part[0]["position"] if number + 1 < len(parts) else None}}
                 for number, part in enumerate(parts)]
 
     def state_args(self, gid, worktree, *extra, task="task-b", thread=WORKER, environment=LOCAL, epoch=1,

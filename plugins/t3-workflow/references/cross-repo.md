@@ -23,7 +23,9 @@ Damaged or incomplete input is always exit 2. It never becomes an empty result.
 | `--environment-links FILE` | The `t3_environment_links` result. It needs a text `environmentId` and a `links` list of objects that each have a text `environmentId` |
 | `--linked-projects ENV=FILE` | The same page array as `--projects`, read with `environmentId: ENV`. Repeatable |
 | `--read THREAD=FILE` | One `t3_thread_read` result of exactly that thread. Repeatable |
-| `--worker-read FILE` | Every `t3_thread_read` page of the Worker thread as a JSON array, newest page first, back to the page without an `earlierPosition` or with null there. Read back with `beforePosition`, `maxCharsPerItem: 20000` and `runLimit: 50`. A single page object is also accepted. Texts must not be cut off |
+| `--worker-read FILE` | Every `t3_thread_read` page of the Worker thread, newest first, back to the page without an `earlierPosition` or with null there: `[{"requestedCursor": null, "page": {...}}, {"requestedCursor": 42, "page": {...}}]`. `requestedCursor` is the `beforePosition` of that read. The first one is null and each later one equals the `earlierPosition` of the page before it. No other key is allowed. A single read that reaches the start of the thread can be saved as its plain page object. Read with `maxCharsPerItem: 20000` and `runLimit: 50` |
+
+A cut text in `--worker-read` matters only where the missing part could change the proof. Its last visible line never counts as a complete line. A binding needs the complete marker line in the visible part of the oldest user message. For `group complete`, every later user message from `sendIntentBy` that is cut must show the marker of this command as a complete line. Otherwise the read is refused.
 
 Every project needs a text `id`, `title` and `workspaceRoot`. `archivedAt` and `deletedAt` are null or text. One project ID with two different rows is an error, and so is a repeated cursor.
 
@@ -200,7 +202,7 @@ A task with a `crossRepo` target is a declared task. It is live when it has a bo
 
 1. `group claim`, then `group complete --status dispatched`. This stores `sendIntentAt` and `sendIntentBy` once on the command. Nothing may be sent before it.
 2. `worker-launch --group ID --command ID --dispatcher THREAD --epoch N`. `ready` has one `t3_thread_launch` with `projectId`, `title`, `message`, `workspaceStrategy`, `clientRequestId` (starts with `xrepo-worker-`), `notifyOnCompletion: true`, an optional `modelSelection` and, only for a linked target, `environmentId`. `already_bound` has `workerThreadId` and no call.
-3. Read the new thread from the start and bind it: `group remote-state … --environment ENV --remote-thread THREAD --worktree PATH --worker-read FILE`. The oldest user message must have the marker as a line of its own and come from `sendIntentBy`. Thread, project and worktree must match the frozen target.
+3. Read the new thread from the start, save the pages as in section 2 and bind it: `group remote-state … --environment ENV --remote-thread THREAD --worktree PATH --worker-read FILE`. The oldest user message must have the marker as a line of its own and come from `sendIntentBy`. Thread, project and worktree must match the frozen target.
 4. `group complete`. It needs the binding.
 
 `worker-send --group ID --command ID --dispatcher THREAD --epoch N` does the same for a claimed `task.resolve` or `task.steer` with a send intent. `ready` has one `t3_thread_send` to the bound Worker with `threadId`, `mode: "queue"`, `clientRequestId` (starts with `xrepo-worker-send-`), `message` and, only for a linked target, `environmentId`. The first line of the message is the marker of this command, and the frozen `choice` or `summary` follows. After the send, wait for the run. `group complete --worker-read FILE` then needs exactly one completed run with that marker from `sendIntentBy`.

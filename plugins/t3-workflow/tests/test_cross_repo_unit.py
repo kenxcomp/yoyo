@@ -375,13 +375,12 @@ class ProofTests(CrossRepoFixture):
         first = self.message(text)
         good = self.pages([first], worktree)
         whole = [first, *(self.message("more", ordinal=n, position=n) for n in (2, 3))]
-        truncated = self.message(text, textTruncated=True)
         for name, tree, pages in (
             ("no read", worktree, None), ("no worktree", None, good), ("incomplete", worktree, self.pages(whole, worktree, size=1)[:1]),
             ("later marker", worktree, self.pages([self.message("hello"), self.message(text, ordinal=2, position=2)], worktree)),
             ("quoted", worktree, self.pages([self.message(f"See {code} here")], worktree)),
             ("other sender", worktree, self.pages([self.message(text, sender="someone")], worktree)),
-            ("cut", worktree, self.pages([truncated], worktree)),
+            ("cut in the marker line", worktree, self.pages([self.message(code, textTruncated=True)], worktree)),
             ("other project", worktree, self.pages([first], worktree, project=PROJECT_A)),
             ("other thread", worktree, self.pages([first], worktree, thread="another")),
             ("other worktree", worktree, self.pages([first], self.other)),
@@ -412,7 +411,7 @@ class ProofTests(CrossRepoFixture):
         read = lambda items, **kwargs: guard._marked_run(group, command, task, self.pages(items, self.other, **kwargs))
         for status in ("completed", "running", "failed"):
             self.assertEqual(read([self.message(text)], runs={1: status}), status)
-        self.assertEqual(guard._marked_run(group, command, task, self.pages([self.message(text)], self.other)[0]), "completed")
+        self.assertEqual(guard._marked_run(group, command, task, self.pages([self.message(text)], self.other)[0]["page"]), "completed")
         for name, items in {
             "none": [self.message("other")], "without a run": [self.message(text, runId=None)],
             "two runs": [self.message(text), self.message(text, ordinal=2, position=1)],
@@ -422,10 +421,104 @@ class ProofTests(CrossRepoFixture):
             with self.subTest(name), self.assertRaisesRegex(ValueError, "exactly one run"):
                 read(items)
         unknown = self.pages([self.message(text)], self.other)
-        unknown[0]["recentRuns"] = []
+        unknown[0]["page"]["recentRuns"] = []
         self.assertIsNone(guard._marked_run(group, command, task, unknown))
         with self.assertRaisesRegex(ValueError, "intent"):
             guard._marked_run(group, {**command, "sendIntentAt": None}, task, unknown)
+
+    def bind_check(self, saved):
+        """The binding check alone, for a Worker on a linked machine."""
+        guard._check_binding({"groupId": GROUP, "commands": {COMMAND: {"sendIntentBy": DISPATCHER}}}, COMMAND,
+                             {"projectId": PROJECT_B, "environmentId": LINKED}, WORKER, str(self.other), saved)
+
+    def steer_run(self, saved):
+        command = {"commandId": "steer", "op": "task.steer", "sendIntentAt": "now", "sendIntentBy": DISPATCHER}
+        return guard._marked_run({"groupId": GROUP}, command, {"workerThreadId": WORKER}, saved)
+
+    def one_page(self, *items, **kwargs):
+        return self.pages(list(items), self.other, **kwargs)[0]["page"]
+
+    def reply(self, position, **fields):
+        return {**deepcopy(SHAPES["assistantMessage"]), "position": position, **fields}
+
+    def test_a_cut_text_blocks_a_binding_only_in_the_marker_line(self):
+        code, cut = guard.marker(GROUP, COMMAND), {"textTruncated": True}
+        unknown = self.message(code + "\nGoal")
+        del unknown["textTruncated"]
+        launch = self.message(code + "\nGoal")
+        for name, items in {
+            "cut launch": [self.message(code + "\nGoal", **cut)], "after a host line": [self.message(f"From\n{code}\nGo", **cut)],
+            "cut after the line end": [self.message(code + "\n", **cut)], "no flag": [unknown],
+            "cut reply": [launch, self.reply(1, **cut)],
+            "cut later messages": [launch, self.message("Go", position=1, **cut), self.message("Go", position=2, sender="x", **cut)],
+        }.items():
+            with self.subTest(name):
+                self.bind_check(self.one_page(*items))
+        for name, items in {
+            "marker line cut": [self.message(code, **cut)], "invalid flag": [self.message("From\n" + code, textTruncated=None)],
+            "marker not visible": [self.message("Goal\nGo", **cut)], "quoted": [self.message(f"See {code}\nGo", **cut)],
+            "other sender": [self.message(code + "\nGoal", sender="x", **cut)],
+            "later marker": [self.message("Hello\nGo", **cut), self.message(code + "\nGoal", ordinal=2, position=1)],
+        }.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "does not come from this launch"):
+                self.bind_check(self.one_page(*items))
+
+    def test_a_cut_text_blocks_a_marked_run_only_when_it_can_hide_the_marker(self):
+        code, cut = guard.marker(GROUP, "steer"), {"textTruncated": True}
+        launch = self.message(guard.marker(GROUP, COMMAND) + "\nGoal", **cut)
+        sent = self.message(code + "\nGo on", ordinal=2, position=1)
+        later = lambda text, **fields: self.message(text, **{"ordinal": 3, "position": 2, **cut, **fields})
+        for name, items in {
+            "cut launch": [launch, sent], "cut reply": [launch, sent, self.reply(2, **cut)],
+            "other senders": [launch, sent, later("Go", sender="x"), later("Go", position=3, sender=None)],
+            "cut marked message": [launch, {**sent, **cut}],
+        }.items():
+            for status in ("completed", "failed"):
+                with self.subTest(name, status=status):
+                    self.assertEqual(self.steer_run(self.one_page(*items, runs={2: status})), status)
+        command = {"commandId": "steer", "op": "task.steer", "sendIntentAt": "now", "sendIntentBy": DISPATCHER}
+        guard._check_rejection({"groupId": GROUP}, command, {"workerThreadId": WORKER}, DISPATCHER, "run_ended: failed",
+                               self.one_page(launch, sent, self.reply(2, **cut), runs={2: "failed"}))
+        for name, items in {
+            "later": [launch, sent, later("Go")], "alone": [launch, later("Go")], "invalid flag": [launch, sent, later("Go", textTruncated=0)],
+            "earlier": [launch, self.message("Go", position=1, **cut), {**sent, "position": 2}],
+            "marker line cut": [launch, sent, later("Go\n" + code)], "quoted": [launch, sent, later(f"See {code}\nGo")],
+        }.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "maxCharsPerItem: 20000"):
+                self.steer_run(self.one_page(*items))
+        with self.assertRaisesRegex(ValueError, "exactly one run"):
+            self.steer_run(self.one_page(launch, sent, later(code + "\nGo")))
+
+    def test_a_worker_read_is_one_page_or_an_unbroken_chain(self):
+        launch, code = self.message(guard.marker(GROUP, COMMAND) + "\nGoal"), guard.marker(GROUP, "steer") + "\nGo"
+        items = [launch, *(self.message(code, ordinal=n + 1, position=n) for n in (1, 2))]
+        newest, middle, oldest = self.pages(items, self.other, size=1)
+        single = self.one_page(*items[:2])
+        chain = self.pages(items[:2], self.other, size=1)
+        for saved in (single, chain):
+            self.bind_check(saved)
+            self.assertEqual(self.steer_run(saved), "completed")
+        self.bind_check([newest, middle, oldest])
+        with self.assertRaisesRegex(ValueError, "exactly one run"):
+            self.steer_run([newest, middle, oldest])
+        empty = {**middle, "page": {**middle["page"], "items": [], "earlierPosition": 2}}
+        shape, gap = "one page or a JSON array", "misses a page"
+        for name, text, saved in (
+            ("plain array", shape, [item["page"] for item in chain]), ("plain page", shape, [single]), ("empty", shape, []),
+            ("plain array with a gap", shape, [newest["page"], oldest["page"]]), ("text", shape, "x"), ("null page", shape, [None]),
+            ("no cursor", shape, [{"page": single}]), ("no page", shape, [{"requestedCursor": None}]),
+            ("extra key", shape, [{**chain[0], "note": 1}, chain[1]]), ("mixed", shape, [chain[0], chain[1]["page"]]),
+            ("missing middle page", gap, [newest, oldest]), ("missing newest page", gap, [middle, oldest]),
+            ("first cursor", gap, [{**chain[0], "requestedCursor": 5}, chain[1]]),
+            ("second cursor null", gap, [chain[0], {**chain[1], "requestedCursor": None}]),
+            ("boolean cursor", gap, [chain[0], {**chain[1], "requestedCursor": True}]),
+            ("repeated cursor", "repeats", [newest, empty, middle, oldest]),
+            ("page after the oldest", "repeats", [{"requestedCursor": None, "page": single}] * 2),
+            ("missing oldest page", "start of the thread", [newest, middle]),
+        ):
+            for check in (self.bind_check, self.steer_run):
+                with self.subTest(name, check=check.__name__), self.assertRaisesRegex(ValueError, text):
+                    check(saved)
 
     def test_settlement_closes_only_the_questions_of_its_task(self):
         item = lambda decision, **fields: {"kind": "notification.deliver", "acked": False,
