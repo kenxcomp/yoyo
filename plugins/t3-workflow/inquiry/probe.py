@@ -187,11 +187,13 @@ def _listener(port, budget):
     table = processes(budget)
     listening, connected = {}, set()
     for pid, row in _lsof(budget, "-nP", "-a", "-u", str(os.getuid()), "-iTCP", "-FpnT"):
-        local = row.get("n", "").partition("->")[0].rpartition(":")[2]
+        (address, _, local), (other, _, remote) = (end.rpartition(":") for end in row.get("n", "").partition("->")[::2])
         if row.get("TST=") == "LISTEN":
             listening.setdefault(pid, set()).add(local)
         else:
             connected.add((pid, local))
+            # A busy server has not accepted this client of the same machine yet, so only the client's end is visible.
+            connected.update({(None, remote)} if address == other else ())
     holders = [pid for pid, ports in listening.items() if port in ports]
     if not holders:
         free = _can_bind(int(port))
@@ -200,8 +202,8 @@ def _listener(port, budget):
         return Seen(BUSY, several=True, table=table)
     pid = holders[0]
     folder = next((row.get("n") for _pid, row in _lsof(budget, "-a", "-p", str(pid), "-d", "cwd", "-Fpn")), None)
-    return Seen(BUSY, table[pid], folder, clients=(pid, port) in connected, ports=frozenset(listening[pid]),
-                table=table)
+    return Seen(BUSY, table[pid], folder, clients=bool({(pid, port), (None, port)} & connected),
+                ports=frozenset(listening[pid]), table=table)
 
 
 # ---- a lockfile ----

@@ -164,6 +164,9 @@ def _publications(facts, uses):
         rows = [source.get("completedPublication"), source.get("reportedPublication"),
                 *(source.get("settledPublications") or ())]
         found += [row.get("prUrl") for row in rows if row]
+    # For a legacy task the milestone in the group can be the only record.
+    found += [row.get("prUrl") for row in (facts.group.get("notifications") or {}).values()
+              if row.get("taskId") in {use.task_id for use in uses}]
     named = [_PR_URL.fullmatch(url) if continuation.is_valid_pr_url(url) else None for url in found if url]
     if None in named:
         raise Stop(DECLINED, "pull_request_unknown", UNPROVEN)
