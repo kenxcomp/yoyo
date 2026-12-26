@@ -250,7 +250,7 @@ class EvidenceSources(UnitFixture):
         self.assertEqual(found.problems, [])
         self.assertEqual(len(found.results), len(self.wanted))
         self.assertEqual({row["kind"] for row in self.wanted},
-                         {"identity", "schedules", "listing", "thread", "pr_search", "messages"})
+                         {"identity", "schedules", "listing", "thread", "pr_search", "messages", "active_children"})
         self.assertEqual(len({row["id"] for row in self.wanted}), len(self.wanted))
 
     def test_both_host_forms_are_read(self):
@@ -264,7 +264,7 @@ class EvidenceSources(UnitFixture):
                 envelope["result"] = [{**SHAPES["mcpPr"], "headBranch": "feat/task"}]
         found = self.load(change)
         self.assertEqual(found.problems, [])
-        self.assertEqual(set(found.get("listing", "*")), {LEAD, DISPATCHER, WORKER})
+        self.assertEqual(set(found.get("listing", self.host.thread(LEAD)["projectId"]) or {}), {LEAD, DISPATCHER, WORKER})
         self.assertEqual([row["state"] for row in found.get("pr_search", "feat/task...main")], ["merged"])
 
     def test_a_listed_pull_request_must_be_read_too(self):
@@ -340,7 +340,8 @@ class EvidenceSources(UnitFixture):
             ("thread", "evidence_invalid", thread(threadId="another")),
             ("thread", "evidence_invalid", thread(archived="no")),
             ("thread", "evidence_invalid", thread(link=["no text"])),
-            ("thread", "evidence_invalid", thread(runCount=0)),
+            ("thread", "evidence_invalid", thread(runCount=-1)),
+            ("thread", "evidence_invalid", thread(runCount=True)),
             ("listing", "evidence_invalid", twice("title")),
             ("listing", "evidence_missing",
              lambda e: e.update(result={"threads": e["result"], "total": len(e["result"]), "nextCursor": "more"})),
@@ -798,7 +799,7 @@ class Blockers(UnitFixture):
         texts = shown["mustInclude"]
         self.assertEqual(len(texts), len(set(texts)))
         self.assertEqual(set(texts), {
-            shown["code"], LEAD, DISPATCHER, WORKER, link, str(kept), f"1. settle-task {gid}/other",
+            shown["code"], "idle_children", LEAD, DISPATCHER, WORKER, link, str(kept), f"1. settle-task {gid}/other",
             "2. archive-worker worker-2", f"3. close-group {gid}", f"4. archive-dispatcher {DISPATCHER}",
             f"5. deliver-summary {LEAD}", f"6. archive-self {LEAD}",
             "feat/task", str(self.worktree), "feat/other", str(self.repo), f"{gid}/pick", *accepted})
