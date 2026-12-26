@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Keep one owner for safe file opening; no generic retry helper"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Python and shell share the group session slot lock; check that boundary"}
+{"file": "plugins/t3-workflow/references/standing-rules.md", "reason": "Lock order, timeouts and state location rules that must not change"}
+{"file": ".trellis/tasks/12-27-standing-lock-race-research-date/research/plans/review-ledger.md", "reason": "D1 implementation check and D2 audit note"}

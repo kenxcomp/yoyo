@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Verify the callers of Directory.lock and the shared shell lock"}
+{"file": "plugins/t3-workflow/references/standing-rules.md", "reason": "Verify that lock order, timeouts and refusals are unchanged"}
+{"file": ".trellis/tasks/12-27-standing-lock-race-research-date/design.md", "reason": "Verify invariants I-1 to I-8 and the baseline column per test ID"}
+{"file": ".trellis/tasks/12-27-standing-lock-race-research-date/research/plans/review-ledger.md", "reason": "D1 needs a retry-path proof for owner, type and mode"}
