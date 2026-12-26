@@ -1,21 +1,26 @@
 """Unit tests of the inquiry package: canonical IDs, closed shapes, the journal and the asking side."""
+import contextlib
 import dataclasses
 import fcntl
 import json
 import os
 import random
+import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import unittest.mock
 
 from cross_repo_support import AUTONOMOUS, DISPATCHER_B, LEAD_B, PROJECT_A, PROJECT_B, SHAPES, CrossRepoFixture, run_id
 from sidebar_support import CLEANUP, LEAD, ROOT, TASK, WORKER
 from autonomous_audit import panel, sessions as audit_sessions
 from communication.contracts import digest
-from inquiry import commands, gates, journal, peers, probe, resuming, wire
+from inquiry import commands, gates, journal, peers, probe, release, resuming, wire
 from retirement import listings
 from sidebar import records
 from standing import context
@@ -736,7 +741,7 @@ class Answering(OwnerFixture):
     def test_a_stale_port_is_answered(self):
         self.settled_listener()
         found = self.answer()
-        self.assertEqual((found["status"], found["reply"]["reason"]), ("declined", "no_release_adapter"))
+        self.assertEqual(found["status"], "released")
 
     # ---- the message ----
     def test_only_the_message_that_started_the_run_counts(self):
@@ -931,6 +936,189 @@ class Answering(OwnerFixture):
         for damage in ("{", saved.replace(session, "another-session")):
             path.write_text(damage)
             self.assertEqual(self.panel(session), ["unreadable"])
+
+
+class Releasing(OwnerFixture):
+    def lockfile(self):
+        """A lockfile of a settled task whose process has ended."""
+        self.open_task()
+        holder = self.start("import time; print('ready', flush=True); time.sleep(60)")
+        path = self.worktree / "app.lock"
+        path.write_text(json.dumps({"pid": holder.pid}))
+        self.register("app.lock", "lockfile")
+        holder.kill()
+        holder.wait()
+        self.finish_task()
+        return path, {"kind": "lockfile", "id": str(path)}
+
+    def wrapper(self, name, script):
+        """A `git`, `lsof` or `ps` in front of the real one."""
+        folder = self.tmp / "wrappers"
+        folder.mkdir(exist_ok=True)
+        (folder / name).write_text(f"#!/bin/bash\nREAL={shutil.which(name)}\n{script}\nexec $REAL \"$@\"\n")
+        (folder / name).chmod(0o755)
+        return {"PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"}
+
+    def releasing(self, action):
+        """Run `action` once at the first Git command after the `releasing` entry is on disk."""
+        received = self.repo / ".git" / journal.DIRECTORY / "received"
+        mark = self.tmp / "done"
+        return self.wrapper("git", f"if grep -qs '\"state\": *\"releasing\"' {received}/*.json && mkdir {mark} 2>/dev/null; "
+                                   f"then {action}; fi")
+
+    def test_a_stale_port_is_released_once(self):
+        process = self.settled_listener()
+        text = self.inquiry()
+        found = self.answer(text)
+        self.assertEqual((found["status"], process.wait(timeout=5)), ("released", -signal.SIGTERM))
+        evidence = found["reply"]["evidence"]
+        self.assertEqual((evidence["holderBefore"]["pid"], evidence["stateAfter"], evidence["taskId"]),
+                         (process.pid, "free", TASK))
+        again = self.listener()
+        self.assertEqual(self.answer(text), found)
+        self.assertIsNone(again.poll())
+
+    def test_a_stale_lockfile_is_released(self):
+        path, resource = self.lockfile()
+        before = self.git(self.worktree, "status", "--porcelain")
+        found = self.answer(self.inquiry(resource))
+        self.assertEqual((found["status"], before), ("released", "?? app.lock"))
+        self.assertEqual([item.name for item in self.worktree.iterdir()], [".git"])
+
+    def refuse(self, found, status, reason, state="aborted"):
+        self.assertEqual((found["status"], found["reply"]["reason"], self.state_of(found)), (status, reason, state))
+
+    def test_a_lockfile_is_put_back(self):
+        path, resource = self.lockfile()
+        text, inode = path.read_text(), path.stat().st_ino
+        index = self.git(self.worktree, "rev-parse", "--absolute-git-dir")
+        for number, action in enumerate((f"touch {index}/index.lock",
+                                         f"rm -f {index}/index.lock; cd {self.worktree} && $REAL add app.lock; cd - >/dev/null")):
+            with self.subTest(action=action):
+                (self.tmp / "done").rmdir() if number else None
+                # The first failure changed the inode's times, so the file needs a registration that fits again.
+                if number:
+                    store = journal.Journal(self.repo / ".git")
+                    row = store.owned(resource)
+                    with probe.open_lockfile(path) as handle:
+                        row["file"] = probe.identity(handle)
+                    with store.lock(journal.RECEIVED):
+                        store.write(journal.OWNED, wire.key(resource), row)
+                found = self.answer(self.inquiry(resource, f"event-{number}"), env=self.releasing(action))
+                self.refuse(found, "declined", "changed_during_release")
+                self.assertEqual((path.read_text(), path.stat().st_ino), (text, inode))
+                self.assertEqual(len(list(self.worktree.iterdir())), 2)
+
+    def test_changes_after_the_first_check(self):
+        process = self.settled_listener()
+        work = f"(cd {self.worktree} && exec -a other sleep 20 >/dev/null 2>&1 &)"
+        found = self.answer(env=self.releasing(work))
+        self.addCleanup(subprocess.run, ["pkill", "-f", "-u", str(os.getuid()), "^other 20$"])
+        self.refuse(found, "in_use", None)
+        self.assertEqual(found["reply"]["evidence"]["code"], "worktree_in_use")
+        self.assertIsNone(process.poll())
+
+    def test_a_replaced_process_gets_no_signal(self):
+        process = self.settled_listener()
+        ready = self.tmp / "ready"
+        swap = (f"kill -9 {process.pid}; (cd {self.repo}; {sys.executable} -c '{LISTENER}' {self.port} >{ready} 2>&1 & "
+                f"echo $! >{self.tmp}/pid); while ! grep -q ready {ready}; do sleep 0.05; done")
+        found = self.answer(env=self.releasing(swap))
+        other = int((self.tmp / "pid").read_text())
+        self.addCleanup(os.kill, other, signal.SIGKILL)
+        os.kill(other, 0)
+        self.refuse(found, "not_owned", None)
+
+    def test_slow_probes_and_git_end_without_an_action(self):
+        process = self.settled_listener()
+        found = self.answer(env=self.wrapper("lsof", "sleep 1.9"))
+        self.refuse(found, "declined", "time_budget", state="answered")
+        self.assertIsNone(self.stored(found["reply"]["inquiryId"])["attempt"])
+        # A probe that becomes slow only under the locks.
+        slow = self.releasing(f"touch {self.tmp}/slow")
+        self.wrapper("lsof", f"if [ -e {self.tmp}/slow ]; then sleep 6; fi")
+        found = self.answer(self.inquiry(event="event-2"), env=slow)
+        self.refuse(found, "declined", "time_budget")
+        self.assertIsNone(process.poll())
+
+    def test_another_stream_that_names_the_worktree(self):
+        process = self.settled_listener()
+        other = self.bootstrap(project=PROJECT_A, lead="lead-2", dispatcher=None, extra=["--stream", "two"])
+        script = self.tmp / "bind.py"
+        script.write_text(
+            "import sys; sys.path.insert(0, sys.argv[1])\nfrom communication import group_store as g\n"
+            "with g.group_transaction(sys.argv[2], 'refs/heads/main', stream='two') as record:\n"
+            "    record.setdefault('tasks', {})['x'] = {'taskId': 'x', 'status': 'running', 'worktreePath': sys.argv[3],\n"
+            "        'transportMode': 'local-direct-legacy', 'workerThreadId': 'w2'}\n")
+        found = self.answer(env=self.releasing(f"{sys.executable} -B {script} {ROOT} {self.repo} {self.worktree}"))
+        self.assertIn("x", self.group(other)["tasks"])
+        self.refuse(found, "declined", "ownership_contradictory")
+        self.assertIsNone(process.poll())
+
+    def test_a_writer_is_not_blocked_by_slow_git(self):
+        process, resource = self.lockfile()
+        slow = self.releasing(f"touch {self.tmp}/slow")
+        # Only the index check runs Git under the locks.
+        path = self.tmp / "wrappers/git"
+        path.write_text(path.read_text().replace("exec $REAL", 'case "$*" in *ls-files*--*.lock*) touch '
+                                                 f"{self.tmp}/locked; sleep 6;; esac\nexec $REAL"))
+        text = self.inquiry(resource)
+        found = []
+        thread = threading.Thread(target=lambda: found.append(self.answer(text, env=slow)))
+        thread.start()
+        try:
+            end = time.monotonic() + 20
+            while not (self.tmp / "locked").exists() and time.monotonic() < end:
+                time.sleep(0.05)
+            self.assertTrue((self.tmp / "locked").exists())
+            self.submit(self.gid, "later", "task.launch", task="next", transportMode="local-direct-legacy")
+        finally:
+            thread.join()
+        self.refuse(found[0], "declined", "time_budget")
+        self.assertTrue(process.exists())
+
+    def test_two_answers_at_once_release_once(self):
+        process = self.settled_listener()
+        texts = [self.inquiry(event=f"event-{number}") for number in range(2)]
+        found = []
+        threads = [threading.Thread(target=lambda text=text: found.append(self.answer(text))) for text in texts]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(sorted(row["status"] for row in found), ["not_owned", "released"])
+        self.assertEqual(process.wait(timeout=5), -signal.SIGTERM)
+
+    def test_the_linux_handle_gets_one_signal(self):
+        calls = []
+        with contextlib.ExitStack() as held, unittest.mock.patch.object(os, "pidfd_open", create=True, side_effect=[
+                os.open(os.devnull, os.O_RDONLY), ProcessLookupError]), unittest.mock.patch.object(
+                    signal, "pidfd_send_signal", create=True, side_effect=lambda *args: calls.append(args[1])):
+            release._attach(4242, held)()
+            with self.assertRaises(ValueError):
+                release._attach(4242, held)()
+        self.assertEqual(calls, [signal.SIGTERM])
+
+    def test_an_ended_process_gets_no_signal(self):
+        process = self.listener()
+        with contextlib.ExitStack() as held:
+            stop = release._attach(process.pid, held)
+            process.kill()
+            process.wait()
+            for refused in (stop, release._attach(process.pid, held)):
+                with unittest.mock.patch.object(os, "kill") as kill, self.assertRaises(ValueError):
+                    refused()
+                kill.assert_not_called()
+
+    def test_a_holder_that_survives(self):
+        self.open_task()
+        process = self.start(LISTENER.replace("import socket", "import signal; signal.signal(15, signal.SIG_IGN)\nimport socket"),
+                             self.port)
+        self.register()
+        self.finish_task()
+        found = self.answer()
+        self.refuse(found, "declined", "release_failed", state="answered")
+        self.assertIsNone(process.poll())
 
 
 class Registering(OwnerFixture):

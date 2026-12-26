@@ -98,7 +98,7 @@ if [ "$MODE" != uninstall ]; then
            autonomous_audit/web/{app.js,audit.css,index.html} \
            webpanel/{__init__,loopback}.py \
            crossrepo/{__init__,discovery,guard,host,payload,routes}.py \
-           inquiry/{__init__,answering,asking,commands,gates,journal,peers,probe,resuming,sessions,wire}.py \
+           inquiry/{__init__,answering,asking,commands,gates,journal,peers,probe,release,resuming,sessions,wire}.py \
            sidebar/{__init__,archive,layout,observations,placement,records,tidy}.py \
            retirement/{__init__,admission,direct,evidence,execute,facts,gitfacts,ledger,listings,messages,phases,plan,preflight,scope,settled}.py \
            recommendations/{__init__,cache,evidence,panel}.py \

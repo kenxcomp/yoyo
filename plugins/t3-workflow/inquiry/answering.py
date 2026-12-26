@@ -6,7 +6,7 @@ from communication.contracts import require
 from crossrepo import host
 from retirement import gitfacts, ledger, listings, messages
 
-from . import gates, peers, probe, sessions, wire
+from . import gates, peers, probe, release, sessions, wire
 from .asking import PAGE, READ_LIMIT
 from .journal import ADMITTED, ADMITTING, ANSWERED, RECEIVED, RELEASING, Journal, leftover
 
@@ -105,11 +105,11 @@ class Case:
     def _refused(self, reason):
         return _shown(wire.reply(self.name, self.data["target"], gates.DECLINED, reason))
 
-    def _save(self, record, status, reason=None, evidence=None):
+    def _save(self, record, status, reason=None, evidence=None, state=ANSWERED):
         """Store the only answer. The caller holds the lock."""
         reply = wire.reply(self.name, self.data["target"], status, reason, evidence)
         wire.render_reply(reply)
-        self.store.write(RECEIVED, self.name, {**record, "state": ANSWERED, "reply": reply})
+        self.store.write(RECEIVED, self.name, {**record, "state": state, "reply": reply})
 
     # ---- admission ----
     def _refusal(self, record):
@@ -183,20 +183,28 @@ class Case:
         resource = {name: self.data["resource"][name] for name in ("kind", "id")}
         if record["state"] == RELEASING:
             return self._recover(record, resource)
-        checkouts, budget = tuple(gitfacts.worktrees(".")), probe.Budget(peers.PROBE_SECONDS)
+        checkouts, budget, state = tuple(gitfacts.worktrees(".")), probe.Budget(peers.PROBE_SECONDS), ANSWERED
         projects = [*self.near.projects_of(self.repository), *self.near.unchecked]
         evidence = Evidence(self.args, self.near, [row.get("id") or row["projectId"] for row in projects], self.lead)
         try:
             if self._is_interrupted(resource, budget):
                 return self._save(record, gates.DECLINED, "prior_release_unconfirmed")
-            verdict = gates.evaluate(gates.gather(self.repository, self.group, resource, checkouts, evidence, budget))
+            started = time.monotonic()
+            facts = gates.gather(self.repository, self.group, resource, checkouts, evidence, budget,
+                                 resource["kind"] in release.ACTIONS)
+            verdict = gates.evaluate(facts)
+            if verdict[0] is None and time.monotonic() - started > release.SECONDS:
+                # The second evaluation would not end in time either.
+                verdict = gates.DECLINED, "time_budget", verdict[2]
+            elif verdict[0] is None:
+                state, *verdict = release.release(self, record, facts, evidence, verdict[2])
         except gates.Missing as exc:
             return peers.evidence_required(exc.args[0])
         except probe.Unverifiable:
             verdict = gates.DECLINED, "holder_unverifiable", None
         except probe.OutOfTime:
             verdict = gates.DECLINED, "time_budget", None
-        return self._save(record, *verdict)
+        return self._save(self.store.read(RECEIVED, self.name), *verdict, state=state)
 
 
 def answer(args):
