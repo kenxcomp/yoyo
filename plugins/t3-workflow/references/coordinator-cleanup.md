@@ -156,9 +156,10 @@ many threads as that total.
 **Listing pages.** The cursor is the offset of the next row. The first page starts at 0, and every page must continue where
 the page before it ended. The last page has a null cursor and ends at its own `total`. Totals that differ between the pages
 are no failure, because other threads come and go. `evidence_missing`: a pending cursor on the last page, an absent
-`nextCursor` or `total`, a page that does not continue the one before it, or a last page without rows, unless it is the only
-page and its total is 0. `evidence_invalid`: a malformed page, two different rows of one thread, or a row of another
-project. A single page must have as many threads as its total.
+`nextCursor` or `total`, a page that does not continue the one before it, an earlier page without rows or with a cursor that
+is not below its own total, or a last page without rows, unless it is the only page and its total is 0. `evidence_invalid`:
+a malformed page or `parentThreadId`, two different rows of one thread, or a row of another project. A single page must have
+as many threads as its total.
 
 **`active_children`** is one request per environment with `allProjects`, `includeSubagents`, `limit: 1000` and the
 `statuses` `preparing`, `queued`, `starting`, `running` and `waiting`. It must be one complete page with a null cursor and

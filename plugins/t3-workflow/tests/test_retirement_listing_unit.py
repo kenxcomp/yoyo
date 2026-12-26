@@ -125,6 +125,8 @@ class Pages(unittest.TestCase):
                     "the first page is missing": ([second, third], self.MISSING),
                     "the last page is missing": ([first, second], self.MISSING),
                     "wrong order": ([second, first, third], self.MISSING),
+                    "a cursor at its own total": ([page("a", 1, 1), page("b", 2)], self.MISSING),
+                    "a page without progress": ([page("", 2, 0), page("ab", 2)], self.MISSING),
                     "a page twice": ([first, first, second, third], self.MISSING)})
 
     def test_the_last_page(self):
@@ -148,6 +150,12 @@ class Pages(unittest.TestCase):
         other = {**page("", 3), "threads": [row("b", status="running"), row("c")]}
         self.check({"across pages": ([page("b", 3, 1), other], self.INVALID),
                     "in an array": ([row("b"), row("b", status="running")], self.INVALID)})
+
+    def test_a_malformed_parent(self):
+        for parent in (7, True, [], {}, "", " "):
+            self.check({repr(parent): ({**page("", 1), "threads": [row("a", parentThreadId=parent)]}, self.INVALID)})
+        for parent in (None, "thread-coordinator"):
+            self.check({repr(parent): ({**page("", 1), "threads": [row("a", parentThreadId=parent)]}, ["a"])})
 
     def test_an_array_without_pages(self):
         self.check({"rows": ([row("a"), row("b")], ["a", "b"]), "empty": ([], [])})
@@ -180,6 +188,9 @@ class ActiveChildren(unittest.TestCase):
         for name, (result, expected) in cases.items():
             with self.subTest(name):
                 self.assertEqual(self.read(result), expected)
+
+    def test_a_malformed_parent_hides_no_child(self):
+        self.assertEqual(self.read({**page("", 1), "threads": [row("a", status="running", parentThreadId=7)]}), "invalid")
 
     def test_active_and_idle_statuses_cover_each_other(self):
         self.assertFalse(set(listings.ACTIVE_STATUSES) & set(archive.IDLE_STATUSES))

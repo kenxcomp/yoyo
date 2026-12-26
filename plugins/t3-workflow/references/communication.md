@@ -165,13 +165,14 @@ task is damaged. A task without a flow record has no convergence. While another 
 the command fails with `dispatch busy` and writes nothing. A repeated call answers `already_settled` and changes nothing.
 
 `contentDigest` covers the whole receipt file except `recordedAt`. If the file changes, the receipt is open again. All readers
-of a publication (board, drift, candidates, idle, stop guard, Worker replay, `reconcile` and the retirement) use this entry.
+of a publication (board, drift, candidates, idle, stop guard, Worker delivery, `reconcile` and the retirement) use this entry.
 `group reconcile` answers such a receipt with `{"action": "duplicate", "kind": "superseded_by_settlement", "receiptId": "...",
 "outbox": null}` and writes nothing. A closed publication still proves that the Worker reported it.
 
 **A held command of a settled task is never executed.** This holds for each `held` command of a task whose `cleanupIntent` is
 settled, except the settling command itself, whenever it was submitted. It can only be rejected, and the work is submitted
-again under a new command ID:
+again under a new command ID. The Dispatcher rejects it only when the Main Window asks for that or `freeze-cleanup` names it.
+A confirmed retirement may have accepted the command, and any change to it voids that confirmation:
 
 | Command | Behavior |
 | --- | --- |

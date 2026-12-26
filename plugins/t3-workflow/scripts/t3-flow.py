@@ -107,8 +107,9 @@ def _emit_worker_delivery_meta(root, *, group_id, task_id, res, wake_kind, args)
     rid = res["receiptId"]
     pdig = res["payloadDigest"]
     rstate = res.get("receiptState") or ("consumed" if res.get("alreadyConsumed") else "actionable")
-    if rstate == "actionable" and res.get("replayed"):
-        # The task lock is released, so the group record can be read. Nobody waits for what a settlement has closed.
+    if rstate == "actionable":
+        # The task lock is released, so the group record can be read, and a settlement can already have closed the new
+        # receipt too. Nobody waits for it then. A wake that is on its way is answered as `superseded_by_settlement`.
         entry = ((groups.find_group(root, group_id=group_id, strict=False) or {}).get("tasks") or {}).get(task_id)
         if settlement.is_superseded(entry, res.get("record"), rid):
             rstate = "superseded_stale"

@@ -73,7 +73,8 @@ def _check_chain(pages):
         raise Incomplete("the listing has more pages")
     for page, cursor in zip(pages[:-1], cursors):
         offset += len(page["threads"])
-        if cursor != offset:
+        # The host ends a listing with null, so a cursor at the page's own total or without progress contradicts itself.
+        if not page["threads"] or cursor != offset or offset >= page["total"]:
             raise Incomplete("the pages do not follow each other")
     last = pages[-1]
     if last["threads"]:
@@ -87,7 +88,9 @@ def _check_chain(pages):
 def _rows(raw):
     rows = {}
     for item in raw:
-        row = {**observations.parse_row(item), "parent": item.get("parentThreadId"),
+        parent = item.get("parentThreadId") if isinstance(item, dict) else None
+        require(parent is None or observations.is_text(parent), "invalid parentThreadId")
+        row = {**observations.parse_row(item), "parent": parent,
                "waits": item.get("blockedOnThreadWait"), "hasGroup": "group" in item}
         require(rows.setdefault(row["threadId"], row) == row, "two different rows for one thread")
     return rows

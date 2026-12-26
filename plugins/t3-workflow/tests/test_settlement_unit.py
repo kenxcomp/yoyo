@@ -385,25 +385,28 @@ class Readers(SettlementFixture):
                 self.assertRaisesRegex(ValueError, "gate 1"):
             self.reconcile()
 
-    def test_a_replay_wakes_nobody_for_a_closed_publication(self):
+    def test_no_delivery_wakes_anybody_for_a_closed_publication(self):
         spec = importlib.util.spec_from_file_location("t3_flow", ROOT / "scripts/t3-flow.py")
         flow = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(flow)
 
-        def replay():
-            answer = {"receiptId": self.name, "payloadDigest": "f" * 64, "replayed": True, "receiptState": "actionable",
-                      "record": self.data()}
+        def deliver(replayed):
+            answer = {"receiptId": self.name, "payloadDigest": "f" * 64, "replayed": replayed,
+                      "receiptState": "actionable", "record": self.data()}
             with patch.object(transport, "deliver_worker_wake", return_value={"status": "sent"}) as wake, \
                     patch("sys.stderr", io.StringIO()) as output:
                 flow._emit_worker_delivery_meta(self.repo, group_id=self.gid, task_id=TASK, res=answer,
                                                 wake_kind="publication", args=SimpleNamespace(deliver=True))
             meta = json.loads(output.getvalue().partition("=")[2])
             return wake.call_count, meta["receiptState"], meta["delivery"].get("reason")
-        self.assertEqual(replay(), (1, "actionable", None))
-        self.close()
-        self.assertEqual(replay(), (0, "superseded_stale", "receipt_superseded_stale"))
-        self.publish("1", stage=3)
-        self.assertEqual(replay(), (1, "actionable", None))
+        # The settlement can also end between the write of a new receipt and its first delivery.
+        for state, expected in ((lambda: None, (1, "actionable", None)),
+                                (self.close, (0, "superseded_stale", "receipt_superseded_stale")),
+                                (lambda: self.publish("1", stage=3), (1, "actionable", None))):
+            state()
+            for replayed in (True, False):
+                with self.subTest(replayed=replayed, expected=expected):
+                    self.assertEqual(deliver(replayed), expected)
 
 
 class HeldGates(SettlementFixture):
@@ -421,6 +424,13 @@ class HeldGates(SettlementFixture):
         with self.assertRaisesRegex(ValueError, self.TEXT):
             call(self.repo, group_id=self.gid, dispatcher_thread=DISPATCHER, epoch=1, *args, **fields)
         self.assertEqual(self.group(), before)
+
+    def test_the_dispatcher_leaves_a_hold_to_its_confirmation(self):
+        # A rejection during a confirmed retirement is a foreign command change, which voids the confirmation.
+        step = next(line for line in (ROOT / "skills/t3-branch-dispatcher/SKILL.md").read_text().splitlines()
+                    if "A `held` command of a task whose cleanup is settled" in line)
+        self.assertIn("Leave it as it is", step)
+        self.assertIn("only when the Main Window asks for that or `freeze-cleanup` names it", step)
 
     def test_only_the_settled_cleanup_decides(self):
         group = {"tasks": {TASK: {"status": "running", "cleanupIntent": {"commandId": "settle", "settled": True}}}}

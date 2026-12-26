@@ -95,7 +95,8 @@ Checked in this order, with `s = 0` for the first page:
 | A page without the field `nextCursor` | `evidence_missing` |
 | A cursor that is neither null, a non-negative integer (no boolean) nor a non-empty text | `evidence_invalid` |
 | The last page has any cursor, also an opaque text such as `more` | `evidence_missing`, as today |
-| An earlier page has a null cursor, or one that is not `s + n` | `evidence_missing` |
+| An earlier page has a null cursor, one that is not `s + n`, one that is not below its own total, or no rows | `evidence_missing` |
+| A `parentThreadId` that is neither null nor a non-empty text | `evidence_invalid` |
 | The last page has rows and `s + n` is not its own total | `evidence_missing` |
 | The last page has no rows, except as the only page with total 0 | `evidence_missing`. An empty page does not show its offset. It appears only when the set shrank while it was read, and the next collection resolves it |
 | Totals differ between pages, or repeated rows make the number of distinct threads differ from a total, and the chain is complete | usable |
@@ -164,7 +165,7 @@ These switch to `settlement.receipt_state` in the same commit as the writer:
 - the Worker replay in `scripts/t3-flow.py`;
 - `reconcile` of one receipt ID. If the flow record says `proceed` and the receipt is superseded, the answer is `duplicate` with the kind `superseded_by_settlement`, both in the read-only phase and under the group lock. So a wake that was queued before the settlement writes nothing and sends no milestone. There is no override: after a settlement nobody needs this verification. A queued `reconcile.confirm` for such a receipt is rejected by the Dispatcher.
 
-In the replay, `_emit_worker_delivery_meta` evaluates the group-aware state after the task lock is released, so a closed publication wakes nobody.
+At the first delivery and in the replay, `_emit_worker_delivery_meta` evaluates the group-aware state after the task lock is released, so a closed publication wakes nobody.
 
 These stay as they are:
 
