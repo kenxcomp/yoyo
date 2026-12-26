@@ -1,8 +1,8 @@
 """Single-owner worker sidecar receipts (Standard, result, cleanup) and remote-legacy state (I-2, I-9, I-12, I-15)."""
 from contextlib import contextmanager
-import stat
 from uuid import uuid4
 
+from . import settlement
 from .contracts import digest, require, validate
 from .group_store import (
     TERMINAL_COMMAND_STATUSES,
@@ -21,7 +21,6 @@ from .group_store import (
     verify_frozen_launch_payload,
 )
 from .groups import wake
-from .state import common
 
 
 def _result_sidecar_path(repo, group_id, task_id, request_id):
@@ -104,18 +103,6 @@ def read_result_sidecar(repo, *, group_id, task_id, request_id):
     return data
 
 
-def _flow_record_absent(repo, scope_id, task_id):
-    """True only when the task positively has no flow record yet; other lookup errors propagate."""
-    directory = common(repo) / "t3-flow-v1"
-    try:
-        if not stat.S_ISDIR(directory.lstat().st_mode):
-            return False
-        (directory / (digest([scope_id, task_id]) + ".json")).lstat()
-    except FileNotFoundError:
-        return True
-    return False
-
-
 def authoritative_task_binding(repo, group, task_id, *, strict=False):
     """Resolve authoritative bound (workerThreadId, worktreePath, environmentId) from group task or local-v2 flow (C4).
 
@@ -135,7 +122,7 @@ def authoritative_task_binding(repo, group, task_id, *, strict=False):
                     if not bound_env and isinstance(rec.get("host"), list) and rec["host"]:
                         bound_env = rec["host"][0]
         except Exception as exc:
-            if strict and not _flow_record_absent(repo, group["groupScopeId"], task_id):
+            if strict and not flow_store.is_absent(repo, group["groupScopeId"], task_id):
                 raise ValueError(f"unreadable task binding for {task_id}") from exc
     return bound_worker, bound_wt, bound_env
 
@@ -198,6 +185,7 @@ def freeze_cleanup_intent(repo, *, group_id, command_id, task_id, worker_thread,
                     "conflicting cleanupIntent parameters")
             return {"frozen": True, "idempotent": True, "cleanupIntent": intent,
                     "authorizedMessage": _auth_cleanup_msg(intent)}
+        settlement.check_replaceable(repo, group, task_id)
         marker = f"[t3-cleanup:{group_id}:{command_id}]"
         body = (
             f"{marker}\n"
@@ -379,13 +367,16 @@ def settle_cleanup(repo, *, group_id, command_id, task_id, dispatcher_thread, ep
         # C7: Confirmation strictly requires an existing organizePending recorded for this exact run_id!
         require(intent.get("organizePending") is True and intent.get("organizePendingRunId") == run_id,
                 "cannot confirm organize before organizePending is persisted for this cleanupRunId")
+        record = settlement.flow_record(repo, group, task_id)
+        at = now_iso()
         intent["organizePending"] = False
         intent["settled"] = True
-        intent["settledAt"] = now_iso()
+        intent["settledAt"] = at
         task["status"] = "settled"
+        closed, deferred = settlement.close(repo, group, task_id, command_id, record, at)
         if cross_repo:
             guard.close_questions(group, task_id, command_id)
-        return {"action": "settled", "organizeRequired": False,
+        return {"action": "settled", "organizeRequired": False, "closed": closed, "deferred": deferred,
                 "workerThreadId": intent["workerThreadId"], "receipt": receipt}
 
 

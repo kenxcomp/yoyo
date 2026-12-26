@@ -1,6 +1,8 @@
 """The one Worker archive predicate, shared by `archive-worker` and tidy, and the check after an archive."""
 import re
+from typing import NamedTuple
 
+from communication import settlement
 from communication.group_store import normalize_worktree_path
 
 from . import layout, observations, records
@@ -46,28 +48,35 @@ def _command_targets(repository, group, command, frozen, environment):
     return not homes or environment in homes
 
 
-def _command_reaches(repository, key, tasks, *, exempt=None):
-    environment, thread = key
+class Reach(NamedTuple):
+    """One open item that names a Worker. `own` says that its own task is one of the Worker's tasks. Without it only the
+    frozen envelope names the Worker, or two tasks claim the item."""
+    code: str
+    group_id: str
+    item_id: str
+    task_id: str
+    own: bool
+
+
+def reaching(repository, key, exempt=None):
+    """Every open command and decision that reaches this Worker. `exempt` is one (group ID, command ID)."""
+    (environment, thread), tasks, found = key, _tasks(_uses(repository, key)), []
     for group in repository.groups:
+        group_id = group["groupId"]
         for command_id, command in records.open_commands(group):
-            scope = (group["groupId"], command_id)
+            scope, task = (group_id, command_id), command.get("taskId")
             if scope == exempt:
                 continue
-            if (group["groupId"], command.get("taskId")) in tasks:
-                return True
-            frozen = repository.envelopes.get(scope)
-            if frozen and _names(frozen, thread) and _command_targets(repository, group, command, frozen, environment):
-                return True
-    return False
-
-
-def _decision_reaches(repository, tasks):
-    for group in repository.groups:
-        for _decision_id, decision in records.open_decisions(group):
+            own, frozen = (group_id, task) in tasks, repository.envelopes.get(scope)
+            if own or (frozen and _names(frozen, thread)
+                       and _command_targets(repository, group, command, frozen, environment)):
+                found.append(Reach("open_command", group_id, command_id, task, own))
+        for decision_id, decision in records.open_decisions(group):
             command = (group.get("commands") or {}).get(decision.get("commandId")) or {}
-            if any((group["groupId"], task) in tasks for task in (decision.get("taskId"), command.get("taskId"))):
-                return True
-    return False
+            if any((group_id, task) in tasks for task in (decision.get("taskId"), command.get("taskId"))):
+                task = settlement.owner(group, decision)
+                found.append(Reach("open_decision", group_id, decision_id, task, (group_id, task) in tasks))
+    return found
 
 
 def _uses(repository, key):
@@ -87,8 +96,7 @@ def _foreign_reference(repository, key):
     """A readable claim on the Worker in another repository. Damage there is reported and proves nothing."""
     kinds, uses = repository.index.kinds(key), _uses(repository, key)
     return bool(kinds & (records.COORDINATORS | records.DISPATCHERS | {records.ORPHAN})
-                or not all(_finished(use) for use in uses)
-                or _decision_reaches(repository, _tasks(uses)) or _command_reaches(repository, key, _tasks(uses)))
+                or not all(_finished(use) for use in uses) or reaching(repository, key))
 
 
 def record_failures(repository, others, key, use):
@@ -99,8 +107,9 @@ def record_failures(repository, others, key, use):
         for code in cleanup_failures(item):
             _add(reasons, code)
     exempt = (use.group["groupId"], use.intent.get("commandId")) if use else None
-    _add(reasons, "open_decision", _decision_reaches(repository, _tasks(uses)))
-    _add(reasons, "open_command", _command_reaches(repository, key, _tasks(uses), exempt=exempt))
+    reached = {row.code for row in reaching(repository, key, exempt)}
+    _add(reasons, "open_decision", "open_decision" in reached)
+    _add(reasons, "open_command", "open_command" in reached)
     _add(reasons, "role_conflict", bool(kinds & (records.COORDINATORS | records.DISPATCHERS)))
     _add(reasons, "orphan_record", records.ORPHAN in kinds)
     _add(reasons, "foreign_reference", any(_foreign_reference(other, key) for other in others))

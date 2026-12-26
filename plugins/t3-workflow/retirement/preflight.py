@@ -1,10 +1,10 @@
 """The blocker catalog and the evaluation of the complete unit (contract section 4)."""
 import os
 
-from communication import continuation, drift, transport
+from communication import continuation, drift, settlement, transport
 from sidebar import archive, layout, records
 
-from . import gitfacts, scope as ownership
+from . import gitfacts, scope as ownership, settled
 
 RETAIN, ABANDON, ACKNOWLEDGE, INCLUDE = "retain", "abandon-at-close", "acknowledge", "include"
 AGAIN = "Then run the preflight again."
@@ -109,10 +109,12 @@ def blocker(code, subject, record, evidence, decisions=None):
 
 
 class Evaluation:
-    """All blockers of the unit. `retained` are the subjects of Workers that the user keeps."""
+    """All blockers of the unit. `retained` are the subjects of Workers that the user keeps, and `accepted` the names of
+    the accepted blockers."""
 
-    def __init__(self, unit, retained=frozenset(), *, running=False):
+    def __init__(self, unit, retained=frozenset(), *, running=False, accepted=()):
         self.unit, self.scope, self.retained, self.running = unit, unit.scope, retained, running
+        self.accepted = set(accepted)
         self.found, self.reached = {}, {}
         self._sources()
         for view in unit.workers.values():
@@ -259,7 +261,12 @@ class Evaluation:
             return
         failures = archive.record_failures(self.scope.repository, [], view.key, None)
         reached = self.reached.setdefault(view.key, [])
-        reached += [code for code in ("open_command", "open_decision") if code in failures]
+        # A running plan was offered its decisions before. The close of the group has changed their code since then.
+        accepted = self.accepted if self.running else {
+            name for (code, subject), row in self.found.items()
+            if row["decisions"] and (name := f"{code}:{subject}") in self.accepted}
+        waived = settled.waived(self.unit, view.key, accepted)
+        reached += [code for code in ("open_command", "open_decision") if code in failures and code not in waived]
         if reached:
             self.add("worker_reached", view.subject, view.items[0].name, some(sorted(set(reached))))
         # Version 1 records are orphans to the predicate, and `scope` has checked all claims.
@@ -301,18 +308,20 @@ class Evaluation:
                 if active:
                     self.add("refresh_pending", subject, group_id, detail)
             elif kind in ("command", "decision"):
-                self._item(group, f"open_{kind}", subject, detail)
+                self._item(group, f"open_{kind}", name, detail)
             elif name in items and not self._is_planned(*items[name], kind):
-                self._item(group, "open_task", subject, detail)
+                self._item(group, "open_task", name, detail)
                 self.reached.setdefault(items[name][0].key, []).append(subject)
-        listed = self._receipts(group, items)
+        listed = self._receipts(group)
         if active:
             self._drift(group, drifts, listed)
 
-    def _item(self, group, code, subject, detail):
+    def _item(self, group, code, name, detail):
+        subject = f"{group['groupId']}/{name}"
         if not ownership.is_active(group):
             self.add("closed_group_item", subject, group["groupId"], f"{detail}; {_close_reason(group)}")
-        elif code == "open_command" and self.needs_cleanup(group):
+        elif (code == "open_command" and self.needs_cleanup(group)
+              and not settled.is_dead_hold(self.unit, group, name)):
             # The wake for the cleanup would make the Dispatcher execute this command too.
             self.add(code, subject, group["groupId"], detail, [])
         else:
@@ -336,15 +345,17 @@ class Evaluation:
                    if not view.archived and not view.remote and view.subject not in self.retained
                    for item in view.uncleaned)
 
-    def _receipts(self, group, items):
+    def _receipts(self, group):
         """Receipts that nobody has processed. The same rule holds before and after the close, so that the close itself
         cannot bring up a receipt that the user has never seen."""
-        group_id, listed = group["groupId"], set()
-        for code, receipt, task in open_receipts(self.unit, group, items):
-            listed.add((code, task))
+        group_id, found = group["groupId"], open_receipts(self.unit, group)
+        # One name can stand for several files, and an acceptance covers all of them.
+        fixed = {receipt for code, receipt, task, _content in found if ownership.is_active(group) and not (
+            code == "unconsumed_publication_receipt" and settled.qualifies(self.unit, group, task))}
+        for _code, receipt, task, _content in found:
             self.add("receipt_unconsumed", f"{group_id}/{receipt}", group_id, f"task {task}",
-                     [] if ownership.is_active(group) else [ACKNOWLEDGE])
-        return listed
+                     [] if receipt in fixed else [ACKNOWLEDGE])
+        return {(code, task) for code, _receipt, task, _content in found}
 
     def _drift(self, group, drifts, listed):
         group_id = group["groupId"]
@@ -430,21 +441,24 @@ def activity(unit, thread, row, *, queued):
     return found
 
 
-def open_receipts(unit, group, items):
-    """[(drift code, receipt ID, task ID)] of the receipts that the shared classifier calls actionable."""
+def open_receipts(unit, group):
+    """[(drift code, receipt ID, task ID, content)] of the receipts that the shared classifier calls actionable."""
     sidecars = drift._scan_group_sidecars_failsoft(unit.local.cwd, group["groupId"])
     flows = {use.task_id: use.flow for use in unit.scope.repository.uses if use.group is group}
-    found = []
+    views, found = {item.task_id: view for view in unit.workers.values() for item in view.items if item.group is group}, []
     for key, kind in (("continuations", "continuation"), ("publications", "publication"), ("results", "result")):
         for _file, stem, data in sidecars[key]:
             task, receipt = data.get("taskId"), data.get("receiptId") or stem
-            view = items[task][0] if task in items else None
-            tree = view.tree if view and view.place.kind == gitfacts.VALID and not view.tree_error else None
-            state = continuation.classify_receipt_state(
-                data, flows.get(task, {}), receipt_id=receipt, current_head=tree and tree["head"],
+            view = views.get(task)
+            entry = (group.get("tasks") or {}).get(task) or {}
+            # A publication of an older commit stays one that nobody has read, as `drift` sees it too.
+            tree = view.tree if (view and not settlement.is_closed(entry) and view.place.kind == gitfacts.VALID
+                                 and not view.tree_error) else None
+            state = settlement.receipt_state(
+                entry, data, flows.get(task, {}), receipt_id=receipt, current_head=tree and tree["head"],
                 current_pr_url=tree and continuation.published_pr_url(view.place.state))
             if state == "actionable":
-                found.append((f"unconsumed_{kind}_receipt", receipt, task))
+                found.append((f"unconsumed_{kind}_receipt", receipt, task, continuation.canonical_payload_digest(data)))
     return found
 
 

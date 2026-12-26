@@ -12,7 +12,7 @@ from communication.contracts import decode, digest, require
 from communication.group_store import autonomous_group_paths, read_private_json
 from sidebar import layout, observations, records
 
-from . import gitfacts, messages
+from . import gitfacts, listings, messages
 
 LIMIT = timedelta(minutes=15)
 SKEW = timedelta(seconds=60)
@@ -86,16 +86,30 @@ def _pull_requests(place):
                         "--json", PR_FIELDS])
 
 
-def requests(scope, places, outstanding, summary):
-    """Every host fact that the commands need, each once. `summary` is the stored final summary, if it was issued."""
+def _listing(environment, subject):
+    chosen = {"allProjects": True} if subject == listings.ALL else {"projectId": subject}
+    return _request("listing", environment, subject, "t3_thread_list",
+                    _at(environment, **chosen, includeSubagents=True, limit=100))
+
+
+def _active_children(environment):
+    # One response is one consistent answer, so it needs the largest page that the host allows.
+    return _request("active_children", environment, listings.ALL, "t3_thread_list",
+                    _at(environment, allProjects=True, includeSubagents=True, statuses=list(listings.ACTIVE_STATUSES),
+                        limit=1000))
+
+
+def requests(scope, places, subjects, outstanding, summary):
+    """Every host fact that the commands need, each once. `summary` is the stored final summary, if it was issued.
+
+    `subjects` has the listings of each environment. They are replaced when the threads were read, see `_listings`.
+    """
     own = (layout.LOCAL, scope.thread)
     found = [_request("identity", layout.LOCAL, scope.thread, "t3_thread_list", {"limit": 1}),
              _request("schedules", layout.LOCAL, scope.thread, "list_scheduled_tasks", {})]
-    # One listing of all projects per environment, because no record names the project of a Worker.
-    found += [_request("listing", environment, "*", "t3_thread_list",
-                       _at(environment, allProjects=True, includeSubagents=True, limit=100))
-              for environment in sorted({key[0] for key in scope.owned_keys})]
     found += [_thread(key) for key in sorted(scope.owned_keys)]
+    found += [_listing(environment, subject) for environment in sorted(subjects) for subject in subjects[environment]]
+    found += [_active_children(environment) for environment in sorted(subjects)]
     for key in sorted(places):
         found += [row for row in _pull_requests(places[key]) if row not in found]
     step = outstanding["step"] if outstanding else None
@@ -103,6 +117,23 @@ def requests(scope, places, outstanding, summary):
     if step == "send-cleanup":
         found.append(_messages((outstanding["environmentId"], outstanding["threadId"]), ("next",)))
     return found
+
+
+def _listings(wanted, results):
+    """The listing requests that fit the threads just read. `collect` and `load` share it, so both ask for the same."""
+    guess, reads = {}, {}
+    for request in wanted:
+        environment, subject = request["environmentId"], request["subject"]
+        if request["kind"] == "listing":
+            guess.setdefault(environment, []).append(subject)
+        elif request["kind"] == "thread":
+            reads.setdefault(environment, []).append(results.get(("thread", environment, subject), ...))
+    return [_listing(environment, subject) for environment, subjects in guess.items()
+            for subject in listings.living(subjects, reads.get(environment, []))]
+
+
+def _key(request):
+    return request["kind"], request["environmentId"], request["subject"]
 
 
 # ---- results ----
@@ -139,37 +170,22 @@ def _read_thread(result, request, _origin):
     _field(thread, "status", _is(str))
     for name in ("latestRunId", "activeRunId", "worktreePath"):
         _field(thread, name, _is(str, type(None)))
-    require(isinstance(thread.get("link"), (str, type(None))), "invalid link")
+    for name in ("link", "projectId"):
+        require(isinstance(thread.get(name), (str, type(None))), f"invalid {name}")
     for name in ("pendingRequestCount", "runCount"):
         _field(thread, name, _count)
-    last = messages.ordinal(thread["latestRunId"])
-    if thread["latestRunId"] is not None and last is None:
+    # The number may be ahead of `runCount`: the host does not count every run that it numbered.
+    if thread["latestRunId"] is not None and messages.ordinal(thread["latestRunId"]) is None:
         raise Unusable("evidence_missing", "the last run has no readable number")
-    require((last or 0) <= thread["runCount"], "the run count is lower than the number of the last run")
     return thread
 
 
 def _read_listing(result, request, _origin):
-    pages = [result] if isinstance(result, dict) else result
-    require(isinstance(pages, list), "not a listing")
-    if pages and all(isinstance(page, dict) and "threads" in page for page in pages):
-        raw = [row for page in pages for row in _field(page, "threads", _is(list))]
-        totals = {page.get("total") if type(page.get("total")) is int else None for page in pages}
-        if pages[-1].get("nextCursor", "") is not None or len({_id(row) for row in raw}) != next(iter(totals)):
-            raise Unusable("evidence_missing", "the listing is incomplete")
-        require(len(totals) == 1, "the listing pages show different totals")
-    else:
-        raw = pages
-    rows = {}
-    for item in raw:
-        row = {**observations.parse_row(item), "parent": item.get("parentThreadId"), "waits": item.get("blockedOnThreadWait"),
-               "hasGroup": "group" in item}
-        require(rows.setdefault(row["threadId"], row) == row, "two different rows for one thread")
-    return rows
+    return listings.read(result, request["subject"])
 
 
-def _id(row):
-    return row.get("threadId") if isinstance(row, dict) else None
+def _read_active_children(result, _request, _origin):
+    return listings.read_active(result)
 
 
 def _read_schedules(result, request, _origin):
@@ -233,7 +249,8 @@ def _read_messages(result, request, _origin):
 
 
 READERS = {"identity": _read_identity, "thread": _read_thread, "listing": _read_listing,
-           "schedules": _read_schedules, "pr": _read_pr, "pr_search": _read_pr_search, "messages": _read_messages}
+           "active_children": _read_active_children, "schedules": _read_schedules, "pr": _read_pr,
+           "pr_search": _read_pr_search, "messages": _read_messages}
 
 
 # ---- loading ----
@@ -266,7 +283,7 @@ def _collection(directory, thread, *, used=(), after=None):
     return data, started
 
 
-def _read(directory, request, collection, started, origin):
+def _read(directory, request, collection, started, origin, fixed_totals):
     data = _load(directory / f"{request['id']}.json")
     try:
         require(isinstance(data, dict) and data.get("version") == 1 and data.get("collection") == collection["id"]
@@ -280,9 +297,14 @@ def _read(directory, request, collection, started, origin):
         if "result" not in data:
             raise Unusable("evidence_missing", "the file has no result")
         require(data.get("sha256") == digest(data["result"]), "the hash does not match")
-        return READERS[request["kind"]](data["result"], request, origin)
+        found = READERS[request["kind"]](data["result"], request, origin)
+        if fixed_totals and request["kind"] == "listing":
+            listings.check_totals(data["result"])
+        return found
     except Unusable:
         raise
+    except listings.Incomplete as exc:
+        raise Unusable("evidence_missing", str(exc)) from None
     except (ValueError, TypeError, AttributeError, KeyError, RecursionError) as exc:
         # A field of an unexpected type can fail anywhere in a reader. The text of such an error may hold its value.
         raise Unusable("evidence_invalid", str(exc) if type(exc) is ValueError else "malformed result") from None
@@ -305,23 +327,31 @@ class Evidence:
         self.problems.append((code, self.ids[kind, environment, subject], text))
 
 
-def load(directory, wanted, command, thread, origin, *, used=(), after=None):
+def load(directory, wanted, command, thread, origin, *, used=(), after=None, fixed_totals=False):
+    """`fixed_totals` keeps the listing rule of a run that was confirmed with it, see `facts.Local`."""
     found = Evidence()
     wanted = [request for request in wanted if command in request["for"]]
-    found.ids = {(r["kind"], r["environmentId"], r["subject"]): r["id"] for r in wanted}
+    found.ids = {_key(request): request["id"] for request in wanted}
     try:
         found.collection, started = _collection(Path(directory), thread, used=used, after=after)
     except Unusable as exc:
         found.problems = [(exc.code, request["id"], f"collection: {exc}") for request in wanted]
         return found
-    for request in wanted:
-        key = request["kind"], request["environmentId"], request["subject"]
-        try:
-            found.results[key] = _read(Path(directory), request, found.collection, started, origin)
-        except Unusable as exc:
-            # Nobody can read the messages of a deleted thread. The thread requests come first.
-            if request["kind"] != "messages" or not found.is_deleted(key[1:]):
-                found.problems.append((exc.code, request["id"], str(exc)))
+
+    def read(requests):
+        for request in requests:
+            key = _key(request)
+            try:
+                found.results[key] = _read(Path(directory), request, found.collection, started, origin, fixed_totals)
+            except Unusable as exc:
+                # Nobody can read the messages of a deleted thread. The thread requests come first.
+                if request["kind"] != "messages" or not found.is_deleted(key[1:]):
+                    found.problems.append((exc.code, request["id"], str(exc)))
+    others = [request for request in wanted if request["kind"] != "listing"]
+    read(others)
+    listed = _listings(wanted, found.results)
+    found.ids = {_key(request): request["id"] for request in [*others, *listed]}
+    read(listed)
     return found
 
 
@@ -350,7 +380,7 @@ def _run(argv):
         return None
 
 
-def collect(directory, wanted, thread, origin, *, used=(), after=None):
+def collect(directory, wanted, thread, origin, *, used=(), after=None, fixed_totals=False):
     """Fill the evidence directory. Nothing is sent to the host except the allowlisted local reads."""
     directory = Path(directory)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -360,19 +390,23 @@ def collect(directory, wanted, thread, origin, *, used=(), after=None):
         collection = new_collection(thread)
         started = parse_time(collection["startedAt"])
         _write(directory / "collection.json", collection)
-    written, missing = [], []
-    for request in wanted:
+    written, missing, reads = [], [], {}
+
+    def read(request):
+        return _read(directory, request, collection, started, origin, fixed_totals)
+
+    def obtain(request):
         target = directory / f"{request['id']}.json"
         source = _raw(directory / "raw" / target.name, started)
         if source is None:
             try:
-                _read(directory, request, collection, started, origin)
-                continue
+                read(request)
+                return
             except Unusable:
                 source = _run(request["argv"]) if request["argv"] else None
         if source is None:
             missing.append(request)
-            continue
+            return
         result, observed = source
         if request["kind"] == "messages" and isinstance(result, dict):
             result = [result]
@@ -383,6 +417,18 @@ def collect(directory, wanted, thread, origin, *, used=(), after=None):
                         "subject": request["subject"], "observedAt": iso(observed), "sha256": digest(result),
                         "result": result})
         written.append(request["id"])
+
+    for request in wanted:
+        if request["kind"] == "listing":
+            continue
+        obtain(request)
+        if request["kind"] == "thread":
+            try:
+                reads[_key(request)] = read(request)
+            except Unusable:
+                pass  # The listings then stay those of the records.
+    for request in _listings(wanted, reads):
+        obtain(request)
     return {"collection": collection, "written": written, "missing": missing}
 
 

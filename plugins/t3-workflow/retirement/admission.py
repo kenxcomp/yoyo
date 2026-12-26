@@ -1,8 +1,8 @@
 """The commands that change nothing in the workflow: scope, evidence, preflight, confirmation and status."""
 from uuid import uuid4
 
-from . import evidence, ledger as ledgers, messages, plan as plans, scope as ownership
-from .facts import Local, Unit
+from . import evidence, ledger as ledgers, listings, messages, plan as plans, scope as ownership
+from .facts import Local, Unit, keeps_wide_listing
 
 
 def _ledger(local):
@@ -41,11 +41,13 @@ def collect(cwd, thread, directory):
     if local.scope.status == "refused":
         return {"collection": None, "written": [], "missing": []}
     ledger = _ledger(local)
-    return evidence.collect(directory, local.requests(ledger), thread, local.origin, **freshness(ledger))
+    return evidence.collect(directory, local.requests(ledger), thread, local.origin,
+                            fixed_totals=keeps_wide_listing(ledger), **freshness(ledger))
 
 
 def load_unit(local, directory, command, ledger, **limits):
-    found = evidence.load(directory, local.requests(ledger), command, local.thread, local.origin, **limits)
+    found = evidence.load(directory, local.requests(ledger), command, local.thread, local.origin,
+                          fixed_totals=keeps_wide_listing(ledger), **limits)
     return Unit(local, found, ledger["proofs"] if ledger else {})
 
 
@@ -96,7 +98,10 @@ def confirm(cwd, thread, wanted, directory, acceptances):
     data["confirmation"] = {"id": uuid4().hex, "digest": plan.digest, "phase": "A", "messageId": item["messageId"],
                             "runId": item["runId"], "confirmedAt": evidence.iso(evidence.now())}
     data["plan"] = {
-        "facts": plan.facts, "accepted": plan.decision.names, "retained": sorted(plan.decision.retained),
+        # The Dry-Run named these limits. `keeps_wide_listing` needs to know it.
+        "disclosed": [listings.IDLE_CHILDREN],
+        "facts": plan.facts, "accepted": plans.without_receipts(plan.decision.names),
+        "retained": sorted(plan.decision.retained),
         "open": [step.action for step in plan.steps], "stays": plan.stays,
         "links": {ownership.subject((row["environmentId"], row["threadId"])): row["link"]
                   for row in plan.threads}}

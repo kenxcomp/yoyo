@@ -1,6 +1,7 @@
 """Small, crash-safe per-task transport record. No message bodies or provider credentials."""
 import fcntl
 import os
+import stat
 from contextlib import contextmanager
 from pathlib import Path
 import tempfile
@@ -9,6 +10,55 @@ import time
 from .contracts import decode, digest, encode, require
 from .groups import lock_rank_guard
 from .state import common
+
+
+class Busy(ValueError):
+    """Another process kept the lock of this record. Nothing was read or changed, so the call can be repeated."""
+
+
+def _record_path(directory, coordinator, task):
+    return directory / (digest([coordinator, task]) + ".json")
+
+
+def _load(path, coordinator, task):
+    """The checked record, or {} without one."""
+    require(not path.is_symlink(), "unsafe dispatch file")
+    if not path.exists():
+        return {}
+    record = decode(path.read_bytes())
+    ver = record.get("version")
+    require(ver in (1, 2) and record["task"] == task and
+            record["coordinator"] == coordinator, "wrong dispatch scope")
+    if ver == 2:
+        require(isinstance(record.get("groupId"), str) and record["groupId"].strip()
+                and record.get("groupScopeId") == coordinator
+                and record.get("writerRole") == "dispatcher",
+                "invalid grouped v2 dispatch scope")
+    return record
+
+
+def is_absent(repo, coordinator, task):
+    """True only when the task positively has no flow record yet; other lookup errors propagate."""
+    directory = common(repo) / "t3-flow-v1"
+    try:
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            return False
+        _record_path(directory, coordinator, task).lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def read(repo, coordinator, task):
+    """The record under its lock, or {} without one. It creates no directory and no lock file."""
+    if is_absent(repo, coordinator, task):
+        return {}
+    try:
+        with transaction(repo, coordinator, task, write=False) as record:
+            return record
+    except FileNotFoundError:
+        # Without a lock file nobody holds the lock.
+        return _load(_record_path(common(repo) / "t3-flow-v1", coordinator, task), coordinator, task)
 
 
 @contextmanager
@@ -20,11 +70,10 @@ def transaction(repo, coordinator, task, *, write=True):
     require(not directory.is_symlink() and directory.is_dir() and
             directory.stat().st_uid == os.getuid() and directory.stat().st_mode & 0o077 == 0,
             "missing or unsafe dispatch directory")
-    key = digest([coordinator, task])
-    path = directory / (key + ".json")
+    path = _record_path(directory, coordinator, task)
     flags = (os.O_CREAT | os.O_RDWR) if write else os.O_RDONLY
     with lock_rank_guard("task"):
-        with os.fdopen(os.open(directory / (key + ".lock"), flags | os.O_NOFOLLOW, 0o600)) as lock:
+        with os.fdopen(os.open(path.with_suffix(".lock"), flags | os.O_NOFOLLOW, 0o600)) as lock:
             # A freshly dispatched worker may read context while the coordinator binds its run.
             deadline = time.monotonic() + 5
             while True:
@@ -33,20 +82,9 @@ def transaction(repo, coordinator, task, *, write=True):
                     break
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
-                        raise ValueError("dispatch busy, reconcile after the active operation") from None
+                        raise Busy("dispatch busy, reconcile after the active operation") from None
                     time.sleep(0.05)
-            require(not path.is_symlink(), "unsafe dispatch file")
-            record = {}
-            if path.exists():
-                record = decode(path.read_bytes())
-                ver = record.get("version")
-                require(ver in (1, 2) and record["task"] == task and
-                        record["coordinator"] == coordinator, "wrong dispatch scope")
-                if ver == 2:
-                    require(isinstance(record.get("groupId"), str) and record["groupId"].strip()
-                            and record.get("groupScopeId") == coordinator
-                            and record.get("writerRole") == "dispatcher",
-                            "invalid grouped v2 dispatch scope")
+            record = _load(path, coordinator, task)
             before = digest(record)
             yield record
             if not write or before == digest(record):

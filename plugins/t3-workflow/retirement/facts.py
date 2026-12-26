@@ -9,7 +9,7 @@ from communication.contracts import validate
 from communication.group_store import read_private_json, receipts_dir
 from sidebar import archive, layout
 
-from . import evidence, gitfacts, preflight, scope as ownership
+from . import evidence, gitfacts, ledger as ledgers, listings, preflight, scope as ownership
 from .messages import ordinal
 
 REMOTE = "remote"
@@ -109,7 +109,19 @@ class Local:
         if self.scope.status == "refused":
             return []
         ledger = ledger or {"outstanding": None, "summary": None}
-        return evidence.requests(self.scope, self.places, ledger["outstanding"], ledger["summary"])
+        subjects = listings.guessed(ownership.recorded_projects(self.scope))
+        if keeps_wide_listing(ledger):
+            subjects = dict.fromkeys(subjects, [listings.ALL])
+        return evidence.requests(self.scope, self.places, subjects, ledger["outstanding"], ledger["summary"])
+
+
+def keeps_wide_listing(ledger):
+    """Whether an active run was confirmed before its Dry-Run named `idle_children`.
+
+    Its user confirmed one listing of all projects that did not change while it was read, so it never gets less.
+    """
+    plan = (ledger or {}).get("plan")
+    return plan is not None and ledgers.is_active(ledger) and listings.IDLE_CHILDREN not in plan.get("disclosed", ())
 
 
 def _is_busy(thread, row):
@@ -240,6 +252,7 @@ class Unit:
     def __init__(self, local, found, proofs):
         self.local, self.scope, self.evidence, self.proofs = local, local.scope, found, proofs
         self.sessions, self.session_errors = evidence.sessions(local.cwd, local.scope)
+        self.rows = {environment: self._merged(environment) for environment in {key[0] for key in self.scope.owned_keys}}
         self._cross_check()
         self.workers = {key: WorkerView(self, worker) for key, worker in sorted(
             local.scope.workers.items(), key=lambda pair: (pair[0][1], pair[0][0]))}
@@ -257,7 +270,7 @@ class Unit:
         return self.evidence.get("schedules", self.scope.thread)
 
     def row(self, key):
-        return (self.evidence.get("listing", "*", key[0]) or {}).get(key[1])
+        return (self.rows[key[0]] or {}).get(key[1])
 
     def thread(self, thread):
         return self.evidence.get("thread", thread)
@@ -271,11 +284,35 @@ class Unit:
         found = self.thread(thread)
         return bool(found and _is_busy(found, self.row((layout.LOCAL, thread))))
 
+    def _listed(self, environment):
+        """The subjects of the listings of one environment."""
+        return [subject for kind, at, subject in self.evidence.ids if (kind, at) == ("listing", environment)]
+
+    def _merged(self, environment):
+        """{thread ID: row} of all listings of one environment, or None if one of them is unusable."""
+        merged, subjects = {}, self._listed(environment)
+        for subject in subjects:
+            rows = self.evidence.get("listing", subject, environment)
+            if rows is None:
+                return None
+            if any(merged.setdefault(name, row) != row for name, row in rows.items()):
+                self.evidence.problem("evidence_invalid", "listing", subject,
+                                      "two listings show different rows for one thread", environment)
+                return None
+        return merged
+
+    def _listing_problem(self, code, found, environment, text):
+        """Report it against the listing that should have the thread. No row of the environment is used then."""
+        subjects = self._listed(environment)
+        subject = found.get("projectId") if found.get("projectId") in subjects else subjects[0]
+        self.evidence.problem(code, "listing", subject, text, environment)
+        self.rows[environment] = None
+
     def _cross_check(self):
         """A read and a listing row of one thread must agree, and an unarchived thread must be listed."""
         for key in sorted(self.scope.owned_keys):
             environment, thread = key
-            found, rows = self.evidence.get("thread", thread, environment), self.evidence.get("listing", "*", environment)
+            found, rows = self.evidence.get("thread", thread, environment), self.rows[environment]
             if self.evidence.is_deleted(key) and (key == self.own_key or thread in (rows or {})):
                 self.evidence.problem("evidence_invalid", "thread", thread,
                                       "the thread read shows a deleted thread that still exists", environment)
@@ -284,14 +321,14 @@ class Unit:
             row = rows.get(thread)
             if row is None:
                 if not found["archived"]:
-                    self.evidence.problem("evidence_missing", "listing", "*", f"{ownership.subject(key)} is not listed",
-                                          environment)
+                    self._listing_problem("evidence_missing", found, environment,
+                                          f"{ownership.subject(key)} is not listed")
                 continue
             needed = ["settled", "status", "waitingForInput", "pendingBackgroundTasks",
                       *(["pinned"] if key == self.own_key else [])]
             if any(row[name] is None for name in needed) or not row["hasGroup"]:
-                self.evidence.problem("evidence_missing", "listing", "*",
-                                      f"the row of {ownership.subject(key)} is incomplete", environment)
+                self._listing_problem("evidence_missing", found, environment,
+                                      f"the row of {ownership.subject(key)} is incomplete")
             elif any(row[name] != found[name] for name in ("settled", "status", "latestRunId")):
                 self.evidence.problem("evidence_invalid", "thread", thread,
                                       "the thread read and the listing contradict each other", environment)
@@ -313,8 +350,10 @@ class Unit:
     @cached_property
     def children(self):
         """Working threads that the Coordinator started and does not own. They only show that it is busy."""
-        rows = [row for key, listed in self.evidence.results.items() if key[0] == "listing" for row in listed.values()]
-        return sorted(row["threadId"] for row in rows if row["parent"] == self.scope.thread
-                      and row["threadId"] not in {key[1] for key in self.scope.owned_keys}
-                      and (row["status"] not in archive.IDLE_STATUSES or row["waitingForInput"]
-                           or row["pendingBackgroundTasks"]))
+        found = [rows for rows in self.rows.values() if rows]
+        found += [rows for key, rows in self.evidence.results.items() if key[0] == "active_children"]
+        # Both sources can show the same child at two moments. Working in one of them is enough.
+        return sorted({row["threadId"] for rows in found for row in rows.values() if row["parent"] == self.scope.thread
+                       and row["threadId"] not in {key[1] for key in self.scope.owned_keys}
+                       and (row["status"] not in archive.IDLE_STATUSES or row["waitingForInput"]
+                            or row["pendingBackgroundTasks"])})

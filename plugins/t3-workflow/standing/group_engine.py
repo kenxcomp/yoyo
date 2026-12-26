@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from communication.contracts import digest, encode, require
 from communication.group_store import (
     RECOVERABLE_COMMAND_STATUSES, STANDING_BASIS, group_transaction, load_verified_frozen_command, now_iso,
-    require_active_dispatcher, transfer_permit,
+    refuse_settled_hold, require_active_dispatcher, transfer_permit,
 )
 
 from . import authority, context
@@ -115,6 +115,7 @@ def permit(repo, existing, *, command_id, dispatcher_thread, epoch, session_id=N
         require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
         cmd = (group.get("commands") or {}).get(command_id)
         require(cmd is not None and cmd.get("authBasis") == STANDING_BASIS, "unknown standing command")
+        refuse_settled_hold(group, cmd)
         return cmd, load_verified_frozen_command(repo, group_id, command_id, cmd["digest"])
 
     if entry.get("standingPermit") or entry["status"] == "rejected":

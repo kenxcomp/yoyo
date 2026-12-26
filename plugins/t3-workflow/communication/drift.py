@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from . import continuation, transport
+from . import continuation, settlement, transport
 from .contracts import decode, digest
 from .group_store import hook_state_dir, read_private_json, receipts_dir
 from .state import common
@@ -142,7 +142,7 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
     wt_path = rec.get("worker") or entry.get("worktreePath")
     wf_state, wt_error = (None, None)
     wt_head, wt_pr_url = None, None
-    is_closed_task = bool((entry.get("cleanupIntent") or {}).get("settled") or entry.get("status") in ("settled", "closed"))
+    is_closed_task = settlement.is_closed(entry)
     if task_id in skip_worktree:
         wt_path = None
     if wt_path and not is_closed_task:
@@ -164,8 +164,8 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
         if data.get("taskId") != task_id:
             continue
         rid = data.get("receiptId") or stem
-        if continuation.classify_receipt_state(
-            data, rec, receipt_id=rid, current_pr_url=wt_pr_url, current_head=wt_head,
+        if settlement.receipt_state(
+            entry, data, rec, receipt_id=rid, current_pr_url=wt_pr_url, current_head=wt_head,
         ) == "actionable":
             drifts.append({"code": "unconsumed_publication_receipt", "receiptId": rid})
             unconsumed_wake_targets.append((rid, data, False))

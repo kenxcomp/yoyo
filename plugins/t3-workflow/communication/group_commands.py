@@ -18,15 +18,15 @@ from .group_receipts import (
     write_result_sidecar,
 )
 from .group_store import (
-    OPEN_COMMAND_STATUSES, RECOVERABLE_COMMAND_STATUSES, STANDING_BASIS, TERMINAL_COMMAND_STATUSES,
+    OPEN_COMMAND_STATUSES, RECOVERABLE_COMMAND_STATUSES, SETTLED_HOLD, STANDING_BASIS, TERMINAL_COMMAND_STATUSES,
     VALID_TRANSPORT_MODES, authorize_command, autonomous_group_paths,
     autonomous_project_key, command_file_path, command_matches_convergence_targets,
     enqueue_refresh_outbox, ensure_queued_command_wakes, extract_convergence_targets,
     file_lock, find_group, format_delivery,
-    group_transaction, is_pending_outbox, load_verified_frozen_command,
+    group_transaction, is_pending_outbox, is_settled_hold, load_verified_frozen_command,
     make_command_wake_outbox, normalize_target_ref, normalize_worktree_path,
     now_iso, publish_immutable_json, read_private_json, rebind_lead_outbox,
-    refresh_threshold, require_active_dispatcher, require_active_group,
+    refresh_threshold, refuse_settled_hold, require_active_dispatcher, require_active_group,
     transfer_permit, upsert_or_transition_decision,
 )
 
@@ -318,6 +318,7 @@ def claim(repo, *, group_id, dispatcher_thread, epoch, command_id=None, claim_re
     require(existing is not None, "unknown project group")
     with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
+        refuse_settled_hold(group, (group.get("commands") or {}).get(command_id) or {})
         claimed_refresh = None
         if claim_refresh_seq is not None:
             matched = [
@@ -348,7 +349,7 @@ def claim(repo, *, group_id, dispatcher_thread, epoch, command_id=None, claim_re
         else:
             for cid in sorted(commands.keys(), key=lambda k: commands[k].get("createdAt", "")):
                 cmd = commands[cid]
-                if command_matches_convergence_targets(cid, cmd, conv_targets):
+                if command_matches_convergence_targets(cid, cmd, conv_targets) or is_settled_hold(group, cmd):
                     continue
                 if cmd["status"] == "queued":
                     _transfer_claim_and_permit(cmd, dispatcher_thread, epoch)
@@ -367,7 +368,10 @@ def permit(repo, *, group_id, command_id, dispatcher_thread, epoch, session_id=N
     """Serialize Autonomous execution permit with disable under autonomous_session -> group (I-6, I-8, C3/C19)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
-    if ((existing.get("commands") or {}).get(command_id) or {}).get("authBasis") == STANDING_BASIS:
+    known = (existing.get("commands") or {}).get(command_id) or {}
+    # Again under the lock. This one comes before any lock folder or rule check of either form.
+    refuse_settled_hold(existing, known)
+    if known.get("authBasis") == STANDING_BASIS:
         from standing import group_engine
         return group_engine.permit(repo, existing, command_id=command_id, dispatcher_thread=dispatcher_thread,
                                    epoch=epoch, session_id=session_id)
@@ -380,6 +384,7 @@ def permit(repo, *, group_id, command_id, dispatcher_thread, epoch, session_id=N
             require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
             cmd = (group.get("commands") or {}).get(command_id)
             require(cmd is not None, "unknown commandId")
+            refuse_settled_hold(group, cmd)
             require(cmd["authSource"] == "autonomous-policy", "permit applies only to autonomous commands")
             frozen = load_verified_frozen_command(repo, group_id, command_id, cmd["digest"])
             cmd_session = (frozen.get("command") or {}).get("autonomousSessionId")
@@ -432,6 +437,9 @@ def verify_merge_gate(repo, *, group_id, command_id, pr_observation,
         if cmd["status"] == "completed" and cmd.get("reconciledMergedAt"):
             return {"allowed": False, "action": "reconciled_merged",
                     "expectedHeadSha": expected_head, "commandId": command_id}
+        if is_settled_hold(group, cmd):
+            return {"allowed": False, "action": "hold", "reasons": [SETTLED_HOLD],
+                    "expectedHeadSha": expected_head, "decisionAuditId": cmd.get("decisionAuditId")}
         if cmd["status"] not in RECOVERABLE_COMMAND_STATUSES or cmd.get("claimedEpoch") != epoch:
             return {"allowed": False, "action": "hold",
                     "reasons": [f"command_not_executable_in_status:{cmd['status']}"],
@@ -529,7 +537,10 @@ def complete(repo, *, group_id, command_id, dispatcher_thread, epoch,
                         False,
                         "reconcile.confirm must be completed via group reconcile --confirm-command-id, not direct group complete",
                     )
-            if status in ("completed", "dispatched"):
+            settled_hold = is_settled_hold(group, cmd)
+            if settled_hold and status != "rejected":
+                refuse_settled_hold(group, cmd)
+            elif status in ("completed", "dispatched"):
                 authorize_command(
                     repo, group, group_id, command_id, allowed_ops=(cmd["op"],),
                     dispatcher_thread=dispatcher_thread, epoch=epoch,
@@ -538,7 +549,7 @@ def complete(repo, *, group_id, command_id, dispatcher_thread, epoch,
                 require(cmd.get("status") in RECOVERABLE_COMMAND_STATUSES and cmd.get("claimedEpoch") == epoch,
                         "command must be claimed in current epoch before holding or reconciling")
             elif status == "rejected":
-                require(cmd.get("status") == "queued" or cmd.get("claimedEpoch") == epoch,
+                require(cmd.get("status") == "queued" or settled_hold or cmd.get("claimedEpoch") == epoch,
                         "re-claim command in current epoch before rejecting")
             check_cross_repo(group)
         idem, refresh_item = _finalize_command_completion(
