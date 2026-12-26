@@ -101,6 +101,8 @@ def submit(repo, command, *, payload=None, lead_thread=None, dossier=None):
                     "outbox": format_delivery(outbox)}
         check_cross_repo(group)
         op = command["op"]
+        from inquiry import journal
+        journal.check_continuation(repo, command)
         if op in ("task.resolve", "plan.approve", "reconcile.confirm"):
             conv_targets = _collect_convergence_targets(repo, group)
             if command_matches_convergence_targets(cmd_id, command, conv_targets):

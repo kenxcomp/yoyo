@@ -79,6 +79,17 @@ def _repository_of(root):
     return common_directory(root)
 
 
+def inspect(rows):
+    """({project ID: Git common directory or None}, the projects that cannot be read)."""
+    found, unchecked = {}, []
+    for row in rows:
+        try:
+            found[row["id"]] = _repository_of(row["workspaceRoot"])
+        except (ValueError, OSError, subprocess.SubprocessError):
+            unchecked.append({"projectId": row["id"], "workspaceRoot": row["workspaceRoot"]})
+    return found, unchecked
+
+
 def _names(row):
     identity = row.get("repositoryIdentity") or {}
     locator = identity.get("locator") if isinstance(identity.get("locator"), dict) else {}
@@ -126,16 +137,6 @@ class Selection:
             return self.args.name.strip().casefold() in _names(row)
         return self.args.project == row["id"] if self.args.project is not None else self.args.path == row["workspaceRoot"]
 
-    def _inspect(self):
-        """({project ID: Git common directory or None}, the projects that cannot be read)."""
-        found, unchecked = {}, []
-        for row in self.rows:
-            try:
-                found[row["id"]] = _repository_of(row["workspaceRoot"])
-            except (ValueError, OSError, subprocess.SubprocessError):
-                unchecked.append({"projectId": row["id"], "workspaceRoot": row["workspaceRoot"]})
-        return found, unchecked
-
     def _linked(self, environments, local=()):
         """The outcome of rows that matched without a look at any disk, or None."""
         found = [(LOCAL, _shown(row)) for row in local]
@@ -152,10 +153,10 @@ class Selection:
             return self._linked([self.environment]) or self._missing([])
         if args.name is not None:
             return (self._linked(self.listings, [row for row in self.rows if self._matches(row)])
-                    or self._missing(self._inspect()[1]))
+                    or self._missing(inspect(self.rows)[1]))
         chosen = next((row for row in self.rows if row["id"] == args.project), None)
         if args.project is not None and chosen is None:
-            return self._linked(self.listings) or self._missing(self._inspect()[1])
+            return self._linked(self.listings) or self._missing(inspect(self.rows)[1])
         root = chosen["workspaceRoot"] if chosen else os.path.abspath(args.path)
         try:
             repository = _repository_of(root)
@@ -166,7 +167,7 @@ class Selection:
             return {"outcome": "same_repository"}
         exact = [chosen] if chosen else [
             row for row in self.rows if os.path.realpath(row["workspaceRoot"]) == os.path.realpath(root)]
-        found, unchecked = self._inspect()
+        found, unchecked = inspect(self.rows)
         if repository is None:
             return {"outcome": "not_a_repository", "projectId": exact[0]["id"],
                     "workspaceRoot": exact[0]["workspaceRoot"]} if exact else self._missing(unchecked)
