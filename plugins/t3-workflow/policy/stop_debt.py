@@ -5,7 +5,7 @@ import shlex
 import subprocess
 from typing import Callable
 
-from communication import continuation, drift, transport
+from communication import continuation, drift, settlement, transport
 from communication.group_store import find_group, read_private_json, receipts_dir
 
 
@@ -273,8 +273,8 @@ def _eval_worker_wake_unacked(repo, group, binding):
                     ),
                 }
     for rid, data in receipts["pubs"]:
-        if continuation.classify_receipt_state(
-            data, rec, receipt_id=rid, current_pr_url=cur_pr_url, current_head=cur_head,
+        if settlement.receipt_state(
+            t_entry, data, rec, receipt_id=rid, current_pr_url=cur_pr_url, current_head=cur_head,
         ) != "actionable":
             continue
         expected = transport.canonical_wake_tuple(

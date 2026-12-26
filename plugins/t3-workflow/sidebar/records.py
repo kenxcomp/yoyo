@@ -85,6 +85,8 @@ def _check_group(data, path):
         _optional_text(task, "workerThreadId", "remoteThreadId", "environmentId", "status", "transportMode")
         for name in ("cleanupIntent", "pendingContinuationCheck"):
             require(task.get(name) is None or isinstance(task[name], dict), f"invalid {name}")
+        for row in _objects(task, "supersededReceipts", list):
+            require(_is_text(row.get("receiptId")) and _is_text(row.get("contentDigest")), "invalid supersededReceipts")
         _optional_text(task.get("cleanupIntent") or {}, "commandId", "taskId", "workerThreadId",
                        "environmentId", "cleanupRunId", "expectedWorktree")
     for item in [*_objects(data, "commands").values(), *_objects(data, "decisions").values()]:

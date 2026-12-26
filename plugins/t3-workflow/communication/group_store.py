@@ -512,6 +512,25 @@ def transfer_permit(cmd, epoch):
         form[key] = epoch
 
 
+SETTLED_HOLD = "command_of_settled_task"
+
+
+def is_settled_hold(group, cmd):
+    """Whether a command was held when the cleanup of its task was settled, or later. Nobody may carry it forward.
+
+    Only the settled cleanup decides. The task status can change without it, and old records show no order of events.
+    """
+    intent = ((group.get("tasks") or {}).get(cmd.get("taskId")) or {}).get("cleanupIntent") or {}
+    return (cmd.get("status") == "held" and intent.get("settled") is True
+            and intent.get("commandId") != cmd.get("commandId"))
+
+
+def refuse_settled_hold(group, cmd):
+    require(not is_settled_hold(group, cmd),
+            f"{SETTLED_HOLD}: {cmd.get('commandId')} is held and the cleanup of its task is settled; "
+            "reject it and submit the work again")
+
+
 def authorize_command(repo, group, group_id, command_id, *, allowed_ops,
                       dispatcher_thread, epoch, expected_task=None):
     """Single execution-gate authority shared across flow fence, cleanup freeze, and merge (C3/C4/C19)."""
@@ -519,6 +538,7 @@ def authorize_command(repo, group, group_id, command_id, *, allowed_ops,
     cmd = (group.get("commands") or {}).get(command_id)
     require(cmd is not None and cmd.get("op") in allowed_ops,
             f"unknown or incompatible command for {allowed_ops}")
+    refuse_settled_hold(group, cmd)
     require(cmd.get("status") in RECOVERABLE_COMMAND_STATUSES and cmd.get("claimedEpoch") == epoch,
             "command must be claimed in current epoch before execution")
     if cmd.get("authSource") == "autonomous-policy":

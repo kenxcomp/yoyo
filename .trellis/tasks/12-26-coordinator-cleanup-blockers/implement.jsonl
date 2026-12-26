@@ -1,0 +1,8 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Host evidence, group records, flow records and receipts cross several layers; check each boundary"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Settlement, readers and retirement must share one leftover rule"}
+{"file": "docs/agent-architecture.md", "reason": "Stage authority, evidence and recovery rules that must not change"}
+{"file": "plugins/t3-workflow/references/coordinator-cleanup.md", "reason": "Retirement contract that this task changes"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Command, claim, settlement and receipt protocol"}
+{"file": "plugins/t3-workflow/references/cross-repo.md", "reason": "Settlement of declared cross-repo tasks"}
+{"file": "plugins/t3-workflow/references/sidebar.md", "reason": "Archive predicate that must accept no leftovers"}
+{"file": ".trellis/tasks/12-26-coordinator-cleanup-blockers/research/plans/review-ledger.md", "reason": "Dispositions, guard tests and implementation checks"}

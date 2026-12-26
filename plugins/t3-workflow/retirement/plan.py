@@ -3,10 +3,11 @@ from dataclasses import dataclass, field
 from functools import cached_property
 import os
 
+from communication import settlement
 from communication.contracts import digest
 from sidebar import layout, observations
 
-from . import gitfacts, preflight, scope as ownership
+from . import gitfacts, listings, preflight, scope as ownership
 from .messages import ordinal
 
 GROUPED, DIRECT, ARCHIVE_ONLY, NONE, RETAINED = "grouped", "direct", "archive-only", "none", "retained"
@@ -43,11 +44,11 @@ class Decision:
     def __init__(self, unit, acceptances, *, retained=None):
         """`retained` is the stored decision of a confirmed plan that is being executed."""
         wanted, running = set(acceptances), retained is not None
-        found = preflight.Evaluation(unit, retained or frozenset(), running=running)
+        found = preflight.Evaluation(unit, retained or frozenset(), running=running, accepted=wanted)
         self.retained = retained if running else self._retained(unit, found, wanted)
         if self.retained and not running:
             # A retained Worker needs no cleanup, which changes what its group allows.
-            found = preflight.Evaluation(unit, self.retained)
+            found = preflight.Evaluation(unit, self.retained, accepted=wanted)
             self.retained = self._retained(unit, found, wanted)
         self.blockers, self.accepted = [], []
         for row in found.blockers:
@@ -170,6 +171,8 @@ def _thread_row(key, role, thread, way, **fields):
 
 def _notes(view):
     notes = []
+    if view.thread and (ordinal(view.thread["latestRunId"]) or 0) > view.thread["runCount"]:
+        notes.append("lost_message_not_checked")
     if view.archived:
         notes.append("already-archived")
         if view.uncleaned:
@@ -253,6 +256,26 @@ def stays(unit, decision):
 
 
 # ---- digest and allowed changes ----
+RECEIPT = "receipt_unconsumed:"
+
+
+def contents(rows):
+    """{receipt ID: content digest} of (receipt ID, content digest) pairs. Several files can share one ID."""
+    found = {}
+    for name, content in rows:
+        found.setdefault(name, []).append(content)
+    return {name: digest(sorted(files)) if len(files) > 1 else files[0] for name, files in found.items()}
+
+
+def receipts(unit, group):
+    return contents((name, content) for _code, name, _task, content in preflight.open_receipts(unit, group))
+
+
+def without_receipts(names):
+    """The accepted names that a ledger may store. A receipt is accepted by its content, which the facts have."""
+    return [name for name in names if not name.startswith(RECEIPT)]
+
+
 def _group_facts(unit, group):
     uses = [use for use in unit.scope.repository.uses if use.group is group]
     return {
@@ -263,7 +286,8 @@ def _group_facts(unit, group):
         "tasks": {use.task_id: [use.task.get("status"), use.intent.get("commandId"), use.intent.get("settled")]
                   for use in uses},
         "bindings": {use.task_id: sorted(map(list, use.threads)) for use in uses},
-        "flows": {use.task_id: digest(use.flow) for use in uses if use.flow}}
+        "flows": {use.task_id: digest(use.flow) for use in uses if use.flow},
+        "receipts": receipts(unit, group)}
 
 
 def _worker_facts(view):
@@ -316,8 +340,24 @@ def _worker_changes(before, after, cleaned, proven):
     return found
 
 
-def _group_changes(before, after, expected):
-    """Changed fields of one group. `expected` maps the command IDs of this confirmation to their task."""
+def _settled_decisions(before, group, expected):
+    """The questions that a cleanup of this confirmation has closed with its own task. `before` are the confirmed ones."""
+    found = set()
+    for name, row in (group.get("decisions") or {}).items():
+        task, command = settlement.owner(group, row), row.get("resolvedByCommandId")
+        intent = ((group.get("tasks") or {}).get(task) or {}).get("cleanupIntent") or {}
+        if (before.get(name, "open") == "open" and row.get("status") == "superseded"
+                and row.get("resolutionReason") == settlement.REASON and command in expected and expected[command] == task
+                and intent.get("commandId") == command and intent.get("settled") is True):
+            found.add(name)
+    return found
+
+
+def _group_changes(before, after, expected, closed=frozenset()):
+    """Changed fields of one group. `expected` maps the command IDs of this confirmation to their task, and `closed` are
+    the answers of `_settled_decisions`."""
+    before, after = ({**facts, "decisions": {name: row for name, row in facts["decisions"].items() if name not in closed}}
+                     for facts in (before, after))
     found = [name for name in ("epoch", "targetRef", "dispatcher", "decisions", "bindings", "flows")
              if before[name] != after[name]]
     old = {name: row for name, row in after["commands"].items() if name not in expected}
@@ -327,6 +367,10 @@ def _group_changes(before, after, expected):
             row != before["tasks"].get(task) and row[1] not in {name for name, owner in expected.items() if owner == task}
             for task, row in after["tasks"].items()):
         found.append("tasks")
+    # A new receipt is a blocker of its own, and one that is no longer open needs nobody.
+    seen = before.get("receipts") or {}
+    if any(seen.get(name, content) != content for name, content in (after.get("receipts") or {}).items()):
+        found.append("receipts")
     return found
 
 
@@ -348,8 +392,9 @@ def changes(before, unit, expected, cleaned, archived):
         for name in sorted(set(before[kind]) ^ set(after[kind])):
             found.append((name, kind))
     for name in sorted(set(before["groups"]) & set(after["groups"])):
-        found += [(name, item) for item in _group_changes(before["groups"][name], after["groups"][name],
-                                                          expected.get(name, {}))]
+        ours, confirmed = expected.get(name, {}), before["groups"][name]
+        closed = _settled_decisions(confirmed["decisions"], unit.scope.repository.find(name), ours)
+        found += [(name, item) for item in _group_changes(confirmed, after["groups"][name], ours, closed)]
     for name in sorted(set(before["workers"]) & set(after["workers"])):
         found += [(name, item) for item in _worker_changes(before["workers"][name], after["workers"][name],
                                                            cleaned.get(name, ()), name in archived)]
@@ -399,7 +444,7 @@ class Plan:
         return list(dict.fromkeys([
             self.code, *(row["link"] or row["threadId"] for row in self.threads),
             *(f"{number}. {step.step} {step.subject}" for number, step in enumerate(self.steps, 1)),
-            *(row["subject"] for row in self.stays), *self.decision.names]))
+            *(row["subject"] for row in self.stays), *self.decision.names, listings.IDLE_CHILDREN]))
 
     def report(self):
         return {"verdict": "clean" if self.clean else "blocked",
@@ -407,4 +452,4 @@ class Plan:
                 "code": self.code, "blockers": self.blockers, "accepted": self.decision.accepted,
                 "mustInclude": self.must_include,
                 "dryRun": {"threads": self.threads, "actions": [step.shown for step in self.steps], "stays": self.stays,
-                           "notChecked": ["other_repositories"]}}
+                           "notChecked": ["other_repositories", listings.IDLE_CHILDREN]}}

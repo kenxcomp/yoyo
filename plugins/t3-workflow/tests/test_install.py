@@ -157,6 +157,7 @@ class Installation(unittest.TestCase):
             ("t3-workflow", "policy/hook_installer.py"),
             ("t3-workflow", "communication/continuation.py"),
             ("t3-workflow", "communication/reconcile.py"),
+            ("t3-workflow", "communication/settlement.py"),
             ("t3-workflow", "communication/transport.py"),
             ("t3-workflow", "communication/drift.py"),
             ("t3-workflow", "communication/kenotex_signal.py"),

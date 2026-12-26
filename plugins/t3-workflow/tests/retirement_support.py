@@ -45,6 +45,7 @@ class RetirementHost(MemoryHost):
         self.accepted = {}      # clientRequestId -> run
         self.refuse_next = None  # reason of one refusal
         self.before_call = None  # one callable that runs between the last read and the next call
+        self.projects = {PROJECT}  # the host refuses a listing of any other project
         self._clock = self._position = 0
 
     def now(self):
@@ -56,7 +57,9 @@ class RetirementHost(MemoryHost):
         row = super().add(thread, environment=environment, **fields)
         key = environment, thread
         self.items[key], self.runs[key] = [], []
-        for ordinal in range(1, row["runCount"] + 1):
+        self.projects.add(row["projectId"])
+        for number in range(1, row["runCount"] + 1):
+            ordinal = number + self.offsets[key]
             at = self.now()
             self._run(key, ordinal, at, status="completed", completedAt=iso(at))
             self._item(key, self.run_id(thread, ordinal), at, f"Work {ordinal}", createdBy="agent", creationSource="mcp")
@@ -84,7 +87,7 @@ class RetirementHost(MemoryHost):
             self.finish(thread, environment)
         run = super().send(thread, queued=pending, environment=environment)
         at = self.now()
-        self._run(key, self.thread(thread, environment)["runCount"], at, status="queued" if pending else "running")
+        self._run(key, int(run.rpartition(":")[2]), at, status="queued" if pending else "running")
         if pending:
             self.runs[key][-1]["startedAt"] = None
         self._item(key, run, self.now() if queued else at, text,
@@ -353,7 +356,13 @@ class RetirementFixture(SidebarFixture):
         if kind == "thread":
             return self.host.read(subject, env) if (env, subject) in self.host.threads else None
         if kind == "listing":
+            if subject != "*" and subject not in self.host.projects:
+                return None  # the host answers `invalid_request`, which is no result
             return self.host.list(env, None if subject == "*" else subject)
+        if kind == "active_children":
+            rows = [row for row in self.host.list(env) if row["status"] in request["args"]["statuses"]]
+            return {"projectId": PROJECT, "currentThreadId": LEAD, "threads": rows, "nextCursor": None,
+                    "total": len(rows)}
         if kind == "schedules":
             return {"tasks": deepcopy(self.host.schedules)}
         if kind == "pr":

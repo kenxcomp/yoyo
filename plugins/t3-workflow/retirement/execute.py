@@ -165,10 +165,13 @@ class Run:
     def _late_receipts(self, group_id):
         flows = {row["task"]: row for row in self.local.scope.repository.orphans if row.get("groupId") == group_id}
         sidecars = drift._scan_group_sidecars_failsoft(self.local.cwd, group_id)
-        return [data.get("receiptId") or stem for kind in ("continuations", "publications", "results")
-                for _file, stem, data in sidecars[kind] if continuation.classify_receipt_state(
-                    data, flows.get(data.get("taskId"), {}), receipt_id=data.get("receiptId") or stem) == "actionable"
-                and f"receipt_unconsumed:{group_id}/{data.get('receiptId') or stem}" not in self.data["plan"]["accepted"]]
+        found = plans.contents(
+            (data.get("receiptId") or stem, continuation.canonical_payload_digest(data))
+            for kind in ("continuations", "publications", "results") for _file, stem, data in sidecars[kind]
+            if continuation.classify_receipt_state(data, flows.get(data.get("taskId"), {}),
+                                                   receipt_id=data.get("receiptId") or stem) == "actionable")
+        confirmed = self.data["plan"]["facts"]["groups"][group_id].get("receipts") or {}
+        return [name for name, content in found.items() if confirmed.get(name) != content]
 
     # ---- the outstanding step ----
     def _reconcile(self):
@@ -362,8 +365,9 @@ class Run:
 
     def _archived(self):
         """Workers whose archive has the proof that `archive-worker` needs, whoever made it."""
+        accepted = self.data["plan"]["accepted"]
         return {view.subject for view in self.unit.workers.values() if view.archived and not view.uncleaned
-                and set(phases.archive_failures(self.unit, view)) <= {"already_archived", "thread_not_listed"}}
+                and set(phases.archive_failures(self.unit, view, accepted)) <= {"already_archived", "thread_not_listed"}}
 
     def _follow_steps(self):
         """Close every confirmed action that the facts no longer ask for. Return what was never confirmed."""
@@ -373,7 +377,7 @@ class Run:
 
     def _compare(self):
         stored = self.data["plan"]
-        decision = plans.Decision(self.unit, stored["accepted"], retained=frozenset(stored["retained"]))
+        decision = plans.Decision(self.unit, self._accepted(), retained=frozenset(stored["retained"]))
         rows = [row for row in decision.blockers if not self._was_accepted(row)]
         for row in rows:
             if row["code"].startswith("evidence_"):
@@ -390,6 +394,17 @@ class Run:
         found += self._follow_steps()
         if found:
             raise halt("confirmation_void", found[0]["subject"], changes=found)
+
+    def _accepted(self):
+        """The accepted names. A receipt that differs after the close of this run is a late one, not a changed one."""
+        plan = self.data["plan"]
+        names = plans.without_receipts(plan["accepted"])
+        for group_id, facts in plan["facts"]["groups"].items():
+            group = self.unit.scope.repository.find(group_id)
+            now = plans.receipts(self.unit, group) if group and self._closed_since(group_id) else {}
+            names += [f"{plans.RECEIPT}{group_id}/{name}" for name, content in (facts.get("receipts") or {}).items()
+                      if now.get(name, content) == content]
+        return names
 
     def _closed_since(self, group_id):
         group, before = self.unit.scope.repository.find(group_id), self.data["plan"]["facts"]["groups"].get(group_id)

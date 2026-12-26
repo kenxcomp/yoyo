@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Verify each boundary between host, records, settlement and retirement"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Verify that no reader keeps its own copy of the receipt or leftover rule"}
+{"file": "plugins/t3-workflow/references/coordinator-cleanup.md", "reason": "Contract to verify against, sections 1 to 5"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Settlement and gate behavior to verify"}
+{"file": "plugins/t3-workflow/references/cross-repo.md", "reason": "Cross-repo settlement to verify"}
+{"file": ".trellis/tasks/12-26-coordinator-cleanup-blockers/research/plans/review-ledger.md", "reason": "D4, D7, D11, D14 and D15 need failing-first proof"}

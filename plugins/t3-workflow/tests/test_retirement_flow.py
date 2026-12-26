@@ -137,7 +137,7 @@ class RetirementFlowTests(RetirementFixture):
         plan = self.clean()
         self.assertRegex(plan["digest"], r"^[0-9a-f]{64}$")
         self.assertEqual(plan["code"], "retire-" + plan["digest"][:10])
-        self.assertEqual(plan["dryRun"]["notChecked"], ["other_repositories"])
+        self.assertEqual(plan["dryRun"]["notChecked"], ["other_repositories", "idle_children"])
         status = self.retire("status", "--thread", LEAD)
         self.assertEqual(status["state"], "none")
         outcome = self.next()

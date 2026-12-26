@@ -1,7 +1,7 @@
 """Dispatcher bounded reconciliation engine for human-direct & PR receipts (I-21, I-23, I-27..I-30, I-32)."""
 from uuid import uuid4
 
-from . import continuation, delivery, state
+from . import continuation, delivery, settlement, state
 from . import store as flow_store
 from .contracts import digest, require, validate
 from .group_outbox import format_delivery, is_pending_outbox
@@ -106,8 +106,8 @@ def list_candidates(repo, *, group_id):
             rid = data.get("receiptId") or entry.stem
             cur_pr, cur_hd = wt_pr_info.get(tid, (None, None))
             if data.get("kind") == "pr.published" or entry.name.startswith(f"pub-{group_id}-"):
-                if continuation.classify_receipt_state(
-                    data, rec, receipt_id=rid, current_pr_url=cur_pr, current_head=cur_hd,
+                if settlement.receipt_state(
+                    tasks.get(tid), data, rec, receipt_id=rid, current_pr_url=cur_pr, current_head=cur_hd,
                 ) != "actionable":
                     continue
                 candidates.append({"kind": "publication", "taskId": tid, "receiptId": rid, "file": entry.name, "receipt": data})
@@ -540,10 +540,19 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
     receipt = continuation.validate_receipt_shape(receipt, kind_hint=khint)
     require(receipt.get("taskId") == task_id, "receiptId does not belong to taskId")
     p_dig = receipt.get("payloadDigest") or continuation.canonical_payload_digest(receipt.get("event") or receipt)
+    stored = receipt  # `settlement` compares the file as it was read.
     receipt = dict(receipt, receiptId=receipt.get("receiptId") or receipt_id, payloadDigest=p_dig)
     observed_run_id = (run_observation or {}).get("runId")
     require(isinstance(observed_run_id, str) and observed_run_id.strip(), "runObservation.runId required")
     observed_run_id = observed_run_id.strip()
+
+    def closed_by_settlement(group):
+        """The answer for a publication that nobody needs any more. A late wake then writes and sends nothing."""
+        if not is_pub or not settlement.is_superseded((group.get("tasks") or {}).get(task_id), stored,
+                                                      receipt["receiptId"]):
+            return None
+        return {"action": "duplicate", "kind": settlement.COMMAND_REASON, "receiptId": receipt["receiptId"],
+                "outbox": None}
 
     # Phase 0 (strictly read-only): single disposition check + pub-* Gate 1 zero-write pre-check for apply path (I-30, C1, C6).
     is_reject_confirm_hint = bool(
@@ -560,6 +569,8 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
         )
         if disp0 == "duplicate":
             return payload0
+        if disp0 == "proceed" and (closed := closed_by_settlement(existing)):
+            return closed
         if disp0 == "proceed" and is_pub and not is_reject_confirm_hint:
             _check_pub_gate1_local(ro_rec, receipt, publication)
 
@@ -575,6 +586,8 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
             pre_snap = dict(pre_rec) if pre_rec else {}
         if disp_pre == "duplicate":
             return payload_pre
+        if disp_pre == "proceed" and (closed := closed_by_settlement(group)):
+            return closed
         if disp_pre == "resume":
             conv = payload_pre
             notif, ob = apply_group_convergence_actions(group, task_id, conv, epoch=epoch)

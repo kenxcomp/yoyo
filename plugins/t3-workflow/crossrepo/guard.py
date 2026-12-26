@@ -8,12 +8,11 @@ from pathlib import Path
 import re
 import subprocess
 
+from communication import settlement
 from communication.contracts import decode, digest, require
 from communication.group_store import (
     load_verified_frozen_command, normalize_target_ref, normalize_worktree_path, now_iso, ref_digest,
-    upsert_or_transition_decision,
 )
-from communication.group_outbox import is_pending_outbox
 from communication.state import common, git
 from retirement import messages
 from sidebar import records
@@ -409,14 +408,7 @@ def before_freeze(repo, group, task_id):
 def close_questions(group, task_id, command_id):
     """Settlement leaves no recheck flag, no open decision and no undelivered question (I-6)."""
     group["tasks"][task_id]["awaitingRemoteRecheck"] = False
-    closed = [key for key, row in records.open_decisions(group) if row.get("taskId") == task_id]
-    for decision_id in closed:
-        upsert_or_transition_decision(group, decision_id=decision_id, action="superseded", reason="task-settled",
-                                      command_id=command_id)
-    for item in group.get("outbox") or []:
-        if (item.get("kind") == "notification.deliver" and is_pending_outbox(item)
-                and (item.get("frozenPayload") or {}).get("decisionId") in closed):
-            item["state"] = "superseded"
+    settlement.close_decisions(group, settlement.open_decisions(group, task_id), command_id)
 
 
 # ---- autonomous sessions ----

@@ -10,9 +10,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "model-settings"))
 from batches import host_selection, receipt_path
 from settings import Settings
-from communication import cards, continuation, delivery, evidence, group_cli, group_commands, groups, state
+from communication import cards, continuation, delivery, evidence, group_cli, group_commands, groups, settlement, state
 from communication.contracts import decode, encode, require, validate
-from communication.store import transaction
+from communication.store import Busy, transaction
 from observability import record
 from policy import dispatch, routing, standard, tdd
 from policy.preferences import read_preferences
@@ -107,6 +107,12 @@ def _emit_worker_delivery_meta(root, *, group_id, task_id, res, wake_kind, args)
     rid = res["receiptId"]
     pdig = res["payloadDigest"]
     rstate = res.get("receiptState") or ("consumed" if res.get("alreadyConsumed") else "actionable")
+    if rstate == "actionable":
+        # The task lock is released, so the group record can be read, and a settlement can already have closed the new
+        # receipt too. Nobody waits for it then. A wake that is on its way is answered as `superseded_by_settlement`.
+        entry = ((groups.find_group(root, group_id=group_id, strict=False) or {}).get("tasks") or {}).get(task_id)
+        if settlement.is_superseded(entry, res.get("record"), rid):
+            rstate = "superseded_stale"
     meta = {
         "receiptId": rid,
         "payloadDigest": pdig,
@@ -612,6 +618,6 @@ if __name__ == "__main__":
     except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError,
             subprocess.TimeoutExpired) as exc:
         # Standing refusals are written for people; other subclasses may quote raw input.
-        plain = type(exc) is ValueError or type(exc).__module__.startswith("standing.")
+        plain = type(exc) in (ValueError, Busy) or type(exc).__module__.startswith("standing.")
         reason = str(exc) if plain else type(exc).__name__
         sys.exit("t3-flow: " + reason)

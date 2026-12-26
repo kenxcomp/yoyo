@@ -54,6 +54,7 @@ class MemoryHost:
     def __init__(self):
         self.threads = {}
         self.last_started = {}
+        self.offsets = {}  # how far the run numbers of a thread are ahead of its runCount
         self.attempts = []
         self.launches = []
         self.sends = []
@@ -66,7 +67,11 @@ class MemoryHost:
         row.update(deepcopy(HOST["listRow"]))
         row.update(threadId=thread, title=thread, projectId=project, group=None, settled=False,
                    archived=False, worktreePath=None, latestRunId=self.run_id(thread, 1), runCount=1)
+        offset = fields.pop("ordinalOffset", 0)
         row.update(deepcopy(fields))
+        if offset:
+            row["latestRunId"] = self.run_id(thread, row["runCount"] + offset)
+        self.offsets[environment, thread] = offset
         self.threads[environment, thread] = row
         self.last_started[environment, thread] = row["latestRunId"]
         return row
@@ -89,7 +94,7 @@ class MemoryHost:
             raise HostRefused("thread_not_sendable")
         self.sends.append((environment, thread))
         row["runCount"] += 1
-        run = self.run_id(thread, row["runCount"])
+        run = self.run_id(thread, row["runCount"] + self.offsets[environment, thread])
         row.update(latestRunId=run, settled=False)
         if queued:
             row["pendingRequestCount"] += 1
@@ -97,6 +102,10 @@ class MemoryHost:
             row.update(activeRunId=run, status="running")
             self.last_started[environment, thread] = run
         return run
+
+    def skip_ordinals(self, thread, count, environment=LOCAL):
+        """The host used `count` run numbers that `runCount` does not show. The next run is that much ahead."""
+        self.offsets[environment, thread] += count
 
     def finish(self, thread, environment=LOCAL):
         self.thread(thread, environment).update(status="completed", activeRunId=None)

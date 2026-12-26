@@ -4,7 +4,7 @@ from communication.contracts import ROOT, digest
 from communication.group_store import TERMINAL_COMMAND_STATUSES, load_frozen_command
 from sidebar import archive, layout
 
-from . import direct, gitfacts, preflight, scope as ownership
+from . import direct, gitfacts, preflight, scope as ownership, settled
 
 FLOW = str(ROOT / "scripts/t3-flow.py")
 AUTONOMOUS = str(ROOT / "scripts/t3-autonomous-state.sh")
@@ -102,8 +102,8 @@ def _answered(unit, view):
     return found
 
 
-def archive_failures(unit, view):
-    """Why the archive predicate does not accept this cleaned Worker."""
+def archive_failures(unit, view, accepted=()):
+    """Why the archive predicate does not accept this cleaned Worker. `accepted` are the names of the confirmed plan."""
     last = next(item for item in view.items if view.runs.get(item.name) == view.run)
     missing = None if view.row else "thread_not_listed"
     if last.use and last.use.intent.get("cleanupRunId") == view.run:
@@ -112,12 +112,16 @@ def archive_failures(unit, view):
         reasons = archive.state_failures(view.thread, view.key, view.run, view.worker.worktree)
         reasons += [missing] if missing else archive.row_failures(view.row, view.run, alone=False)
     answered = _answered(unit, view)
+    if accepted:
+        # The predicate leaves out the command of the same cleanup.
+        exempt = (last.scope_name, last.use.intent.get("commandId")) if last.use else None
+        answered |= settled.waived(unit, view.key, accepted, exempt)
     return [code for code in dict.fromkeys(reasons) if code not in answered]
 
 
-def _archive_worker(unit, step, _ledger):
+def _archive_worker(unit, step, ledger):
     view = step.target
-    reasons = archive_failures(unit, view)
+    reasons = archive_failures(unit, view, ledger["plan"]["accepted"])
     if reasons:
         raise halt("archive_unproven", step.subject, "Failed checks: " + ", ".join(reasons))
     return _host(step, layout.organize("archive", view.key[1], view.key[0]), _thread_before(view.thread))

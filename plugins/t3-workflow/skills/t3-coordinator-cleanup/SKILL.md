@@ -34,7 +34,11 @@ Do this again before every `preflight`, `confirm` and `next`, always with a new 
 3. For each request in `missing`, make exactly the call in `tool` and `args`, save the raw result as
    `$D/raw/<id>.json`, then run `collect` again. Read every page of a listing or message view and save them as one array,
    in the order in which you read them. For `pull_request_list`, also read each listed PR whose head and base branch are
-   those of the request's `subject` with `pull_request_read`, and append these results to the array.
+   those of the request's `subject` with `pull_request_read`, and append these results to the array. An `active_children`
+   request is always one single call. Save its answer as it is, also when it shows a further page.
+
+`collect` can ask for another listing after it has read the threads, because the projects in which they really live decide.
+Repeat step 3 until `missing` has nothing more that you can read.
 
 If `t3_thread_read` answers `thread_not_found`, save that error object as the raw result: the thread was deleted. If any
 other result cannot be read, go on without it. The CLI then names the missing evidence.
@@ -46,6 +50,11 @@ the next step. If a blocker has `decisions`, explain what each one means in prac
 Then run `preflight` again with one `--accept CODE:SUBJECT` per decision that the user made. Never accept anything that
 the user did not name, and never suggest accepting everything.
 
+If a settled Worker has `worker_reached` and the open commands, decisions or receipts of its task offer a decision, let the
+user decide about each of these items instead of `retain`. Once all of them are accepted, `worker_reached` disappears and the
+Worker is archived. `abandon-at-close` means that the question or held command is never carried out, and `acknowledge` that
+nobody checks the publication any more. Name the content of each item, not only its ID.
+
 For open work, recommend finishing it in the normal way first. If a session or patrol is running, recommend disabling it
 before the confirmation, because its commands would void the plan.
 
@@ -56,7 +65,9 @@ For `clean`, show the complete Dry-Run:
 1. every thread with its verbatim `link`, role, branch, PR, worktree, status and merge proof;
 2. the exact actions in order;
 3. everything that stays, with the reason;
-4. what was not checked, including other repositories, and the state of simulators.
+4. what was not checked, including other repositories, and the state of simulators. Explain `idle_children`: a child of this
+   Coordinator that is idle, but has background work or waits for input, may have been missed. If a Worker has the note
+   `lost_message_not_checked`, say that a message to it that was cancelled earlier cannot be found any more.
 
 Include every text of `mustInclude` unchanged, all in the same turn, and each action as the plain line given
 there. `confirm` checks this.

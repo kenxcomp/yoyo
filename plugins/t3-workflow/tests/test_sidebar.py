@@ -238,8 +238,9 @@ class Sidebar(SidebarFixture):
 
     def test_D2_open_notify_decision_blocks_dispatcher_and_tidy(self):
         gid = self.bootstrap()
-        self.decision(gid)
         self.cleaned(gid)
+        # The settlement closes the earlier questions of its task, so only a later one can be open here.
+        self.decision(gid)
         self.assertEqual(self.record()["decisions"]["pick"]["status"], "open")
         with self.subTest(entry="dispatcher"):
             self.assert_calls(self.archive(gid), reason="open_decision")

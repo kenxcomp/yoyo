@@ -3,10 +3,12 @@ from dataclasses import dataclass, field
 
 from communication import groups
 from communication.group_store import normalize_worktree_path
-from sidebar import layout, records
+from sidebar import layout, observations, records
 
 ACTIVE, CLOSED, VERSION1 = "active", "closed", "v1"
 OWN_KINDS = {records.LEAD, records.CLOSED_LEAD, records.LEGACY}
+# Transports without a flow record whose Worker is in the project of its group.
+SAME_PROJECT = ("local-direct-legacy", "non-shared-legacy")
 
 
 @dataclass
@@ -262,6 +264,42 @@ def _claims(scope):
         scope.problem("record_contradiction", subject(key), subject(key), "the records name it as Dispatcher and Worker")
     for key in sorted(k for k in scope.workers if k[1] == scope.thread):
         scope.problem("record_contradiction", subject(key), subject(key), "the Coordinator is recorded as its own Worker")
+
+
+def _flow_project(record):
+    host = record.get("host") or []
+    return host[1] if len(host) > 1 else None
+
+
+def _item_projects(item):
+    """The recorded projects of the Worker of one task. An entry that is no text is unknown."""
+    from crossrepo import guard
+    if item.kind == VERSION1:
+        return [_flow_project(item.flow)]
+    mode, group = item.use.entry.get("transportMode"), item.group
+    if mode == guard.REMOTE_LEGACY:
+        try:
+            target = guard.frozen_target(item.use.repository.cwd, group, item.task_id)
+        except guard.READ_ERRORS:
+            target = None
+        return [target and target.get("projectId")]
+    if item.key[0] != layout.LOCAL:
+        return [None]
+    if item.flow:
+        return [_flow_project(item.flow), group.get("project")]
+    return [group.get("project") if mode in SAME_PROJECT else None]
+
+
+def recorded_projects(scope):
+    """{owned key: the projects that the records name for it}, with None where they do not show one."""
+    version1 = [item for worker in scope.workers.values() for item in worker.items if item.kind == VERSION1]
+    version1 += [item for item in scope.unbound if item.kind == VERSION1]
+    own = [*(group.get("project") for group in scope.groups), *(_flow_project(item.flow) for item in version1)]
+    found = {key: own for key in scope.owned_keys}
+    found.update({key: [name for item in worker.items for name in _item_projects(item)]
+                  for key, worker in scope.workers.items()})
+    return {key: set(names) if names and all(map(observations.is_text, names)) else None
+            for key, names in found.items()}
 
 
 def record_digest(group, repository):
