@@ -224,7 +224,7 @@ record item, a session ID, a schedule ID, a request ID or a record file name.
   run has closed the group.
 - A publication of a settled task is compared with no worktree. So one for an older commit is `receipt_unconsumed` too, in
   an active and in a closed group.
-- An abandoned open task with a bound Worker, and an open item that reaches a planned Worker, need that Worker retained.
+- An abandoned open task with a bound Worker, and any other open item that reaches a planned Worker, need that Worker retained.
   Without it, `worker_reached` stays a blocker for the Worker.
 - `open_task` covers an open task and any unfinished work beside a closed status.
 - `session_enabled` has the session ID as subject and covers its bound schedule. A schedule that is bound to the

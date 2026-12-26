@@ -91,7 +91,13 @@ counts as open. For `drift`, `id` is the drift code. Reasons are `open_work`,
 `unknown_group`, `not_recorded`, `records_unreadable`, `task_open`, `cleanup_unconfirmed`, `binding_mismatch`,
 `open_decision`, `open_command`, `role_conflict`, `orphan_record` and `foreign_reference`. `busy` covers the status, an active run, a
 pending request, waiting for input and background tasks. For an archived Worker, `newer_run` is added when its last run is
-not the cleanup run, or when `runCount` is higher than the ordinal at the end of `cleanupRunId`.
+not the cleanup run, or when `runCount` is higher than the ordinal at the end of `cleanupRunId`. A lower `runCount` is valid and
+proves nothing.
+
+The settlement of a task closes its held commands, open decisions and unconsumed publications
+([communication](communication.md#settlement-closes-the-leftovers-of-a-task)), so `idle`, `archive-worker` and `tidy` no longer see
+them. What an older version left open, or what arrives later, still blocks here as `open_command` or `open_decision`. Only a
+confirmed [Coordinator retirement](coordinator-cleanup.md) can accept it.
 
 `archive-check` reasons are `new_run` (with the unarchive call), `not_archived`, `thread_mismatch` and
 `incomplete_evidence`.
