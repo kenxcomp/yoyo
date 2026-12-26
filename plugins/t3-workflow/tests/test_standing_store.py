@@ -1,7 +1,11 @@
 """Standing rules store: digests, scopes, durability and safe locations. Test names carry the SR-I-n invariant."""
+from contextlib import contextmanager
+import errno
+import fcntl
 import json
 import os
 from pathlib import Path
+import select
 import stat
 import subprocess
 import sys
@@ -317,6 +321,265 @@ with authority.release_guard(ctx) as guard:
 
 
 class LocationTest(StandingCase):
+    @contextmanager
+    def track_opens(self, directory, target, *, prefix=False, before_open=None):
+        """Record opens and returned descriptors for one target."""
+        real_open = os.open
+        calls, descriptors = [], []
+
+        def tracked(name, flags, mode=0o777, *, dir_fd=None):
+            matches = name == target or (prefix and isinstance(name, str) and name.startswith(target))
+            if dir_fd == directory.fd and matches:
+                calls.append((name, flags, mode, dir_fd))
+                if before_open is not None:
+                    before_open(len(calls))
+                fd = real_open(name, flags, mode, dir_fd=dir_fd)
+                descriptors.append(fd)
+                return fd
+            return real_open(name, flags, mode, dir_fd=dir_fd)
+
+        with mock.patch.object(location.os, "open", tracked):
+            yield calls, descriptors
+
+    def assert_closed(self, fd):
+        with self.assertRaises(OSError) as error:
+            os.fstat(fd)
+        self.assertEqual(error.exception.errno, errno.EBADF)
+
+    def make_unsafe_file(self, path, shape):
+        if shape == "fifo":
+            os.mkfifo(path, 0o600)
+            path.chmod(0o600)
+        else:
+            path.touch()
+            path.chmod(0o644 if shape == "public" else 0o600)
+
+    def test_lock_retries_one_missing_file_error(self):
+        def miss_first(attempt):
+            if attempt == 1:
+                raise FileNotFoundError(errno.ENOENT, "injected missing lock")
+
+        with location.open_directory(self.ctx, "standing", create=True) as directory:
+            with self.track_opens(directory, "rules.lock", before_open=miss_first) as (calls, _):
+                with directory.lock("rules.lock", "standing_rules"):
+                    with (directory.path / "rules.lock").open("rb") as contender:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0], calls[1])
+
+    def test_lock_reports_a_persistent_missing_file_after_five_opens(self):
+        def always_missing(attempt):
+            self.assertLessEqual(attempt, 5, "retried after the fifth open")
+            raise FileNotFoundError(errno.ENOENT, "injected missing lock")
+
+        with location.open_directory(self.ctx, "standing", create=True) as directory:
+            with self.track_opens(directory, "rules.lock", before_open=always_missing) as (calls, _):
+                with self.assertRaises(FileNotFoundError):
+                    with directory.lock("rules.lock", "standing_rules"):
+                        self.fail("acquired a missing lock")
+            with directory.lock("rules.lock", "standing_rules"):
+                pass
+            self.assertEqual(len(calls), 5)
+
+    def test_lock_refuses_a_symlink_that_appears_between_attempts(self):
+        target = self.tmp / "target"
+        target.write_bytes(b"original")
+        target.chmod(0o600)
+        before = target.stat()
+        with location.open_directory(self.ctx, "standing", create=True) as directory:
+            link = directory.path / "rules.lock"
+
+            def add_link(attempt):
+                if attempt == 1:
+                    link.symlink_to(target)
+                    raise FileNotFoundError(errno.ENOENT, "injected missing lock")
+
+            with self.track_opens(directory, link.name, before_open=add_link) as (calls, _):
+                with self.assertRaises(location.UnsafeLocation):
+                    with directory.lock(link.name, "standing_rules"):
+                        self.fail("acquired a symlink lock")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0], calls[1])
+            self.assertEqual(link.readlink(), target)
+            after = target.stat()
+            self.assertEqual((after.st_ino, after.st_mode, after.st_mtime_ns),
+                             (before.st_ino, before.st_mode, before.st_mtime_ns))
+            self.assertEqual(target.read_bytes(), b"original")
+
+    def test_lock_refuses_an_unsafe_file_that_appears_between_attempts(self):
+        uid = os.getuid()
+        with location.open_directory(self.ctx, "standing", create=True) as directory:
+            for shape in ("public", "foreign", "fifo"):
+                with self.subTest(shape=shape):
+                    path = directory.path / f"{shape}.lock"
+
+                    def add_file(attempt):
+                        if attempt == 1:
+                            self.make_unsafe_file(path, shape)
+                            raise FileNotFoundError(errno.ENOENT, "injected missing lock")
+
+                    with self.track_opens(directory, path.name, before_open=add_file) as (calls, descriptors), \
+                            mock.patch.object(location.os, "getuid", return_value=uid + (shape == "foreign")), \
+                            mock.patch.object(location, "wait_flock") as flock:
+                        with self.assertRaises(location.UnsafeLocation):
+                            with directory.lock(path.name, "standing_rules"):
+                                self.fail("acquired an unsafe lock")
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(calls[0], calls[1])
+                    self.assertEqual(len(descriptors), 1)
+                    self.assert_closed(descriptors[0])
+                    flock.assert_not_called()
+
+    def test_lock_in_a_removed_directory_reports_the_missing_file(self):
+        with location.open_directory(self.ctx, "standing", create=True) as directory:
+            directory.path.rmdir()
+            with self.assertRaises(FileNotFoundError):
+                with directory.lock("rules.lock", "standing_rules"):
+                    self.fail("acquired a lock in a removed directory")
+
+    def test_reading_a_missing_file_opens_once(self):
+        with location.open_directory(self.ctx, "standing", create=True) as directory:
+            with self.track_opens(directory, "missing.json") as (calls, _):
+                self.assertIsNone(directory.read("missing.json", 1024))
+            self.assertEqual(len(calls), 1)
+
+    def test_exclusive_creation_opens_once(self):
+        def missing(_attempt):
+            raise FileNotFoundError(errno.ENOENT, "injected missing temporary file")
+
+        with location.open_directory(self.ctx, "standing", create=True) as directory:
+            with self.track_opens(directory, ".tmp-", prefix=True, before_open=missing) as (calls, _):
+                with self.assertRaises(FileNotFoundError):
+                    directory.replace("rules.json", b"{}")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][1] & (os.O_CREAT | os.O_EXCL), os.O_CREAT | os.O_EXCL)
+
+    def test_lock_refuses_unsafe_files_on_the_first_attempt(self):
+        uid = os.getuid()
+        with location.open_directory(self.ctx, "standing", create=True) as directory:
+            target = self.tmp / "target"
+            target.touch()
+            target.chmod(0o600)
+            for shape in ("live", "dangling", "fifo", "public", "foreign"):
+                with self.subTest(shape=shape):
+                    path = directory.path / f"{shape}.lock"
+                    symlink = shape in ("live", "dangling")
+                    if symlink:
+                        path.symlink_to(target if shape == "live" else self.tmp / "missing")
+                    else:
+                        self.make_unsafe_file(path, shape)
+                    with self.track_opens(directory, path.name) as (calls, descriptors), \
+                            mock.patch.object(location.os, "getuid", return_value=uid + (shape == "foreign")):
+                        with self.assertRaises(location.UnsafeLocation):
+                            with directory.lock(path.name, "standing_rules"):
+                                self.fail("acquired an unsafe lock")
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(len(descriptors), 0 if symlink else 1)
+                    for fd in descriptors:
+                        self.assert_closed(fd)
+
+    def test_processes_creating_one_lock_file_all_get_it(self):
+        worker = """
+import json, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+from standing import location
+
+def report(result):
+    os.write(sys.stdout.fileno(), (json.dumps(result) + "\\n").encode())
+
+ctx = SimpleNamespace(base=Path(sys.argv[2]), checkouts=(), project_key="unused")
+with location.open_directory(ctx, "standing") as directory:
+    report("ready")
+    for line in sys.stdin:
+        name = line.strip()
+        try:
+            with directory.lock(name, "standing_rules"):
+                inode = os.stat(name, dir_fd=directory.fd).st_ino
+        except (OSError, ValueError) as error:
+            report({"error": repr(error)})
+        else:
+            report({"inode": inode})
+"""
+
+        def receive(process):
+            ready, _, _ = select.select([process.stdout], [], [], 8)
+            self.assertTrue(ready, f"worker {process.pid} did not respond")
+            message = os.read(process.stdout.fileno(), 4096)
+            self.assertTrue(message.endswith(b"\n"), f"invalid response from worker {process.pid}: {message!r}")
+            return json.loads(message)
+
+        def stop(process):
+            try:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=5)
+            finally:
+                process.stdin.close()
+                process.stdout.close()
+
+        with location.open_directory(self.ctx, "standing", create=True):
+            pass
+        children = []
+        for _ in range(2):
+            process = subprocess.Popen([sys.executable, "-B", "-c", worker, ROOT, self.base],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+            self.addCleanup(stop, process)
+            os.set_blocking(process.stdin.fileno(), False)
+            children.append(process)
+        for process in children:
+            self.assertEqual(receive(process), "ready")
+        errors = []
+        for index in range(40):
+            request = f"race-{index}.lock\n".encode()
+            for process in children:
+                self.assertEqual(os.write(process.stdin.fileno(), request), len(request))
+            first, second = (receive(process) for process in children)
+            if "error" in first or "error" in second:
+                errors.append((index, first, second))
+            else:
+                self.assertEqual(first["inode"], second["inode"], f"different inodes for {request!r}")
+        self.assertEqual(len(errors), 0, f"lock names failed, first three: {errors[:3]}")
+
+    def test_lock_raises_other_open_errors_at_once(self):
+        with location.open_directory(self.ctx, "standing", create=True) as directory:
+            for code in (errno.EACCES, errno.EIO):
+                with self.subTest(errno=code):
+                    injected = OSError(code, "injected open error")
+
+                    def refuse(_attempt):
+                        raise injected
+
+                    with self.track_opens(directory, "rules.lock", before_open=refuse) as (calls, _):
+                        with self.assertRaises(OSError) as error:
+                            with directory.lock("rules.lock", "standing_rules"):
+                                self.fail("acquired an inaccessible lock")
+                    self.assertIs(error.exception, injected)
+                    self.assertEqual(len(calls), 1)
+
+    def test_lock_rank_and_timeout_release_everything(self):
+        with location.open_directory(self.ctx, "standing", create=True) as directory:
+            with directory.lock("rules.lock", "standing_rules"):
+                with self.track_opens(directory, "other.lock") as (calls, _):
+                    with self.assertRaisesRegex(ValueError, "lock order violation"):
+                        with directory.lock("other.lock", "standing_rules"):
+                            self.fail("acquired a lock at the same rank")
+                self.assertEqual(calls, [])
+
+            with (directory.path / "rules.lock").open("rb") as holder:
+                fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.track_opens(directory, "rules.lock") as (calls, descriptors):
+                    with self.assertRaisesRegex(ValueError, "lock busy"):
+                        with directory.lock("rules.lock", "standing_rules", timeout=0.01):
+                            self.fail("acquired an already held lock")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(len(descriptors), 1)
+                self.assert_closed(descriptors[0])
+            with directory.lock("rules.lock", "standing_rules"):
+                pass
+
     def tree(self, *roots):
         return sorted(str(item) for root in roots for item in root.rglob("*") if ".git" not in item.parts)
 

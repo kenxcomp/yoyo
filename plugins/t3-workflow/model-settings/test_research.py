@@ -220,7 +220,7 @@ class ResearchPreferencesTest(unittest.TestCase):
     def test_activating_newer_evidence_marks_stale_profile_demoted_without_dropping_guards(self):
         from recommendations import cache
 
-        day = "2026-12-18"
+        day = cache.today().isoformat()
         ev1 = {
             "schema": 1,
             "asOf": day,

@@ -15,6 +15,9 @@ from communication.group_store import lock_rank_guard, wait_flock
 LOCK_TIMEOUT = 5.0
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+# macOS can report ENOENT to the losers when processes create the same name relative to a directory descriptor
+# without O_EXCL. The next attempt finds the winner's file. A removed directory keeps failing, hence the bound.
+_CREATE_ATTEMPTS = 5
 
 
 class UnsafeLocation(ValueError):
@@ -114,12 +117,18 @@ class Directory:
         self.fd, self.path = fd, path
 
     def _open_file(self, name, flags):
-        try:
-            fd = os.open(name, flags | _FILE_FLAGS, 0o600, dir_fd=self.fd)
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise UnsafeLocation(f"{name} is a symlink") from exc
-            raise
+        shared_create = (flags & (os.O_CREAT | os.O_EXCL)) == os.O_CREAT
+        remaining = _CREATE_ATTEMPTS if shared_create else 1
+        while True:
+            remaining -= 1
+            try:
+                fd = os.open(name, flags | _FILE_FLAGS, 0o600, dir_fd=self.fd)
+                break
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise UnsafeLocation(f"{name} is a symlink") from exc
+                if exc.errno != errno.ENOENT or not remaining:
+                    raise
         try:
             info = os.fstat(fd)
             _check_owner(info, name)
