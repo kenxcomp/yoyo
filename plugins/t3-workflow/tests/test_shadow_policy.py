@@ -234,7 +234,8 @@ class ShadowPolicy(ObservationFixture):
                             risk="high", recommended="deep")
                 self.assert_policy(self.event(), want)
         critical = policy("critical", "derived", event_id="critical-floor")
-        self.json_ok(self.import_quality(critical), "a derived Critical floor must be accepted")
+        # Two policy events in one task are ambiguous and excluded, so this one gets a task of its own.
+        self.json_ok(self.import_quality(critical, task="task-critical"), "a derived Critical floor must be accepted")
         for index, replay in enumerate((self.replay([critical]), self.replay())):
             with self.subTest(source=("file", "repo")[index]):
                 result = self.json_ok(replay)

@@ -9,6 +9,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -311,6 +312,56 @@ class Observations(unittest.TestCase):
         self.assertEqual([k["reason"] for k in busy["kept"]], ["busy"])
         self.assertEqual(self.preview(apply=True)["counts"], dict(removed=1, finished=0, kept=0, remaining=0))
         self.assertFalse(root.exists())
+
+    def test_cleanup_keeps_paths_of_a_foreign_owner_or_filesystem(self):
+        self.repo = self.make_repo("known")
+        root = self.phantom("p")
+        owner = root / digest("t-coord")
+        leaf = owner / digest("t-worker")
+        file = next(leaf.glob("*.json"))
+        saved = {path: path.read_bytes() for path in leaf.iterdir()}
+
+        def foreign(path, name, active):
+            """Report another value of one stat field for one inode, as a mount or another user would cause."""
+            inode = path.stat().st_ino
+
+            def wrap(real):
+                def call(*args, **kwargs):
+                    info = real(*args, **kwargs)
+                    if not active or info.st_ino != inode:
+                        return info
+                    fields = {key: getattr(info, key) for key in dir(info) if key.startswith("st_")}
+                    return SimpleNamespace(**dict(fields, **{name: fields[name] + 1}))
+                return call
+            return patch.multiple(os, stat=wrap(os.stat), fstat=wrap(os.fstat))
+
+        for path, name in ((root, "st_uid"), (owner, "st_uid"), (leaf, "st_uid"), (file, "st_uid"),
+                           (root, "st_dev"), (owner, "st_dev"), (leaf, "st_dev")):
+            for apply in (False, True):
+                for named in ((), (root.name,)):
+                    with self.subTest(path=path.name[:8], name=name, apply=apply, named=bool(named)):
+                        with foreign(path, name, [True]):
+                            result = self.preview(named=named, apply=apply)
+                        self.assertEqual(result["kept"], [dict(project=root.name, reason="unsafe-path")])
+                        self.assertEqual((result["candidates"], result["counts"]["removed"]), ([], 0))
+            if path != file:
+                with self.subTest("after the scan", path=path.name[:8], name=name):
+                    active = []
+                    # The first directory that --apply creates is `.cleanup`, after the scan.
+                    with foreign(path, name, active), self.before("os.mkdir", lambda: active.append(True)):
+                        result = self.preview(apply=True)
+                    self.assertTrue(active)
+                    self.assertEqual(result["kept"], [dict(project=root.name, task=leaf.name, reason="unsafe-path")])
+                    self.assertEqual((result["counts"]["removed"], result["leftovers"]), (0, []))
+        self.assertEqual({path: path.read_bytes() for path in leaf.iterdir()}, saved)
+        store_root = root.parent
+        with foreign(store_root, "st_uid", [True]):
+            for apply in (False, True):
+                self.assertEqual(self.preview(named=[root.name], apply=apply)["kept"],
+                                 [dict(project=root.name, reason="unsafe-path")])
+                with self.assertRaisesRegex(Refusal, "storage-unavailable"):
+                    self.preview(apply=apply)
+        self.assertEqual({path: path.read_bytes() for path in leaf.iterdir()}, saved)
 
     def test_cleanup_apply_removes_named_tasks_and_names_its_entry(self):
         self.repo = self.make_repo("known")

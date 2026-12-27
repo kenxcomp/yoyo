@@ -3,7 +3,7 @@
 A coordinator assessment is evidence. A derived event is only a floor from facts of the launch: it omits nobody and
 never supports a downgrade. The producer and the validator use the same order and omission rules.
 """
-from communication.contracts import require, validate
+from communication.contracts import require
 from observability.store import digest
 from . import routing
 from .preferences import TIERS
@@ -50,8 +50,9 @@ def policy_event(launch, tier, actual):
                  reviewers=order, reviewer_order_source=source)
     risk = launch.get("risk")
     try:
-        validate("risk", risk)
-    except ValueError:
+        routing.check_evidence(risk, order)
+    except Exception:
+        # The launch already treats evidence that cannot be checked as invalid. The event says the same.
         floor = fact_floor(launch["meta"], tier, actual)
         return dict(event, assessment_source="derived", recommended=floor, risk=FLOORS[floor], omitted_reviewers=[])
     result = routing.evaluate(risk, actual, order)

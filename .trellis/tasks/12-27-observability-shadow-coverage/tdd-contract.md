@@ -157,3 +157,13 @@ Blue implementation and documents, and Blue tests: the literal lists in `tdd-pat
 - Run only the affected files. The machine is heavily loaded, so use generous time limits and no more than two test processes at a time.
 - Do not touch `kerrigan/`, `buildoutputs/` or visual-judge files.
 - Bounded waits only. Every barrier and child process has a time limit and is cleaned up.
+
+## 9. Host rulings during Stage 2
+
+These settle points that the sections above leave open. They change no requirement.
+
+1. **`observed-task`**: every valid `result` or `gate` row of the exact scope is evidence, whichever command wrote it, because the bound Worker's own `result` command also writes a row. An unbound flow record still wins. `start`, `command`, `schema`, `script`, `receipt`, `recovery`, quality and feedback rows do not count.
+2. **Unsafe store root in `cleanup-phantoms`**: a named project is `kept` with `unsafe-path`. Without a named project the command has nothing to report on and is refused with `storage-unavailable`. A named project without a store is `missing`.
+3. **Exit code**: exit 1 for a remaining entry applies to `--apply` only. A preview that reports an `interrupted` entry has done what it reported and exits 0. A preview takes no lock, so it never reports `busy`.
+4. **Evidence check after the commit**: evidence that cannot be checked, for any exception, gives a `derived` event, in agreement with `assessmentStatus: "invalid"`. An evaluator that fails after a successful check stores no event.
+5. **Two policy events in one task** stay ambiguous and excluded, as `references/insights.md` states. `test_derived_floor_is_never_a_downgrade` imported its Critical row into a task that already had one, against this rule. The row now has its own task. No assertion changed.

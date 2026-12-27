@@ -207,8 +207,8 @@ known repositories, which `waived` lists, and keeps all other conditions. Naming
 
 With `--apply` each task is locked, compared with the scan, moved to `.cleanup` in the store and deleted there.
 A task that is busy or has changed is kept. If a run is interrupted, the preview lists its entry under
-`leftovers` and the next `--apply` finishes it. Exit code 1 means that an entry remains which another run does
-not hold, or that the command was refused. `--apply` is refused while a repository or a settings file cannot be read.
+`leftovers` and the next `--apply` finishes it. Exit code 1 means that `--apply` left an entry which
+another run does not hold, or that the command was refused. A preview with `leftovers` exits 0. `--apply` is refused while a repository or a settings file cannot be read.
 
 ## Native receipts
 

@@ -422,6 +422,8 @@ def run(repo, *, protect=(), named=(), apply=False, now=None):
     except FileNotFoundError:
         result["kept"] = [dict(project=name, reason="missing") for name in dict.fromkeys(named)]
     except Unsafe as exc:
-        raise Refusal("storage-unavailable", "the observation store is unsafe") from exc
+        if not named:
+            raise Refusal("storage-unavailable", "the observation store is unsafe") from exc
+        result["kept"] = [dict(project=name, reason="unsafe-path") for name in dict.fromkeys(named)]
     result["counts"].update(kept=len(result["kept"]), remaining=len(result["leftovers"]))
     return result
