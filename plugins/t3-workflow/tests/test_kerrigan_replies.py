@@ -338,10 +338,11 @@ class Applying(ReplyFixture):
         label, _ = self.claim_item()
         self.close(self.gid)
         self.bootstrap(lead=LEAD_B, project=PROJECT_A, dispatcher=None)
-        text = json.dumps(self.turn()["closed"])
+        result = self.turn()
+        text = json.dumps(result["closed"])
         for required in (label, "unconfirmed", OPTIONS[0]):
             self.assertIn(required, text)
-        self.assertEqual(self.turn()["closed"], [])
+        self.assertEqual(self.turn("--shown", result["batch"])["closed"], [])
 
 
 class Dismissing(ReplyFixture):

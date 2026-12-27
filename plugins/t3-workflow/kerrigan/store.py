@@ -263,8 +263,10 @@ def is_revoked(request):
 
 
 def _prune(state):
+    """Keep the newest ended records. One that the user has not been told about is never dropped."""
     for kind in FIELDS:
-        ended = [row for row in state[kind] if row["endedAt"] and not (kind == REQUESTS and is_revoked(row))]
+        ended = [row for row in state[kind] if row["endedAt"] and row["listed" if row["state"] == INFO else "reported"]
+                 and not (kind == REQUESTS and is_revoked(row))]
         ended.sort(key=lambda row: row["endedAt"])
         old = {id(row) for row in ended[:-KEPT]}
         for row in state[kind] if kind == ITEMS and old else ():

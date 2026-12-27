@@ -3,7 +3,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 import time
 
-from communication.contracts import digest, require
+from communication.contracts import digest, encode, require
 from communication.group_store import (
     GROUPS_DIR_NAME, TERMINAL_DECISION_STATUSES, commands_dir, find_group, group_slot_key, read_private_json,
     repo_groups_lock,
@@ -102,7 +102,7 @@ def item_facts(state, item, group):
              "sourceId": item["sourceId"]}
     if item["state"] == OPEN:
         return {**facts, "text": wire.item(label, current(item, group))}
-    return {**facts, "answer": item["answer"], "commandPrefix": command_prefix(item),
+    return {**facts, "answer": item["answer"], "claimedBy": item["claimedBy"], "commandPrefix": command_prefix(item),
             "commands": _commands(group, item)}
 
 
@@ -150,8 +150,10 @@ def passes(session, data):
         return True
     if data["kind"] == wire.MILESTONE:
         return data["event"] in AUTONOMOUS_EVENTS
-    return any(row.get("id") == data.get("pendingDecision") and row.get("status") == "pending"
-               and row.get("category") == HUMAN_BLOCKER for row in session.get("pendingDecisions") or ())
+    name = data.get("pendingDecision")
+    return name is not None and any(
+        row.get("id") == name and row.get("status") == "pending" and row.get("category") == HUMAN_BLOCKER
+        for row in session.get("pendingDecisions") or ())
 
 
 def _source_id(args, data, session):
@@ -325,26 +327,74 @@ def _refresh(state, groups):
         del state["identities"][key]
 
 
-def _closed(state):
-    """Every record that ended with a reason, once."""
+def _key(kind, row):
+    return [kind, row["id"] if kind == REPLIES else row["number"]]
+
+
+def _ended(state):
+    """(key, entry) of every record whose end the user has not been told."""
     found = []
     for kind in (ITEMS, REPLIES, REQUESTS):
         for row in state[kind]:
             if row["state"] == CLOSED and not row["reported"]:
-                row["reported"] = True
                 said = row["answer"]["quotes"] if kind == ITEMS and row["answer"] else [
                     quote["text"] for quote in row.get("quotes") or ()]
                 link = row["link"] if kind == REQUESTS else row["source"]["link"]
-                found.append({"label": store.label(state, row),
-                              "kind": {ITEMS: "item", REPLIES: "reply", REQUESTS: "request"}[kind],
-                              "reason": row["reason"], "detail": row["detail"], "unconfirmed": row["unconfirmed"],
-                              "quotes": said, "link": link})
+                found.append((_key(kind, row), {
+                    "label": store.label(state, row),
+                    "kind": {ITEMS: "item", REPLIES: "reply", REQUESTS: "request"}[kind],
+                    "reason": row["reason"], "detail": row["detail"], "unconfirmed": row["unconfirmed"],
+                    "quotes": said, "link": link}))
     return found
+
+
+def _news(state):
+    """(key, entry) of every new or changed item."""
+    return [([item["number"], item["rev"]], {
+        "label": store.label(state, item), "kind": item["envelope"]["kind"], **_address(item["source"]),
+        "text": wire.item(store.label(state, item), item)})
+        for item in state[ITEMS] if not item["listed"] and item["state"] in (OPEN, INFO)]
+
+
+def _confirm(state, batch):
+    """The user has seen this batch."""
+    for item in state[ITEMS]:
+        item["listed"] = item["listed"] or [item["number"], item["rev"]] in batch["items"]
+    for kind in (ITEMS, REPLIES, REQUESTS):
+        for row in state[kind]:
+            row["reported"] = row["reported"] or _key(kind, row) in batch["closed"]
+
+
+def _fit(ended, news):
+    """What one output holds of both lists, at least one entry."""
+    size = count = 0
+    for _name, entry in [*ended, *news]:
+        size += len(encode(entry))
+        if count and size > OUTPUT_LIMIT:
+            break
+        count += 1
+    return ended[:count], news[:max(0, count - len(ended))]
+
+
+def _address(source):
+    """The coordinator of a record, as `request --project ID --group ID` needs it."""
+    return {"link": source["link"], "groupId": source["groupId"], "project": source["project"]}
+
+
+def _open(state, item):
+    """One line for an unfinished item, with an answer that its coordinator has not accepted yet."""
+    label = store.label(state, item)
+    sent = next((row for row in state[REPLIES]
+                 if row["number"] == item["number"] and row["state"] == store.PENDING), None)
+    return {"label": label, "state": item["state"], **_address(item["source"]),
+            "line": wire.line(label, item, bool(sent)),
+            **({"replyId": sent["id"], "quotes": [quote["text"] for quote in sent["quotes"]]} if sent else {})}
 
 
 def request_facts(state, row):
     label = store.label(state, row)
-    return {"label": label, "state": row["state"], "link": row["link"],
+    return {"label": label, "state": row["state"], **(_address(row["target"]) if row["target"] else {}),
+            "link": row["link"],
             **({"text": wire.request(label, row)} if row["state"] == store.CHOOSING and row["prompt"] else {})}
 
 
@@ -364,34 +414,25 @@ def turn(args):
     with store.change() as state:
         registry.fence(state, args)
         state["registry"]["turns"] += 1
-        batch = state["batch"] or {"number": 0, "items": []}
-        shown = {tuple(pair) for pair in batch["items"]} if args.shown == batch["number"] else set()
-        for item in state[ITEMS]:
-            item["listed"] = item["listed"] or (item["number"], item["rev"]) in shown
+        batch = state["batch"] or {"number": 0, "items": [], "closed": []}
+        if args.shown == batch["number"]:
+            _confirm(state, batch)
         _refresh(state, groups)
-        news = [item for item in state[ITEMS] if not item["listed"] and item["state"] in (OPEN, INFO)]
-        items, size = [], 0
-        for item in news:
-            label = store.label(state, item)
-            block = wire.item(label, item)
-            if items and size + len(block) > OUTPUT_LIMIT:
-                break
-            items.append({"label": label, "kind": item["envelope"]["kind"], "link": item["source"]["link"],
-                          "text": block})
-            size += len(block)
-        state["batch"] = {"number": batch["number"] + 1,
-                          "items": [[item["number"], item["rev"]] for item in news[:len(items)]]}
+        ended, news = _ended(state), _news(state)
+        closed, items = _fit(ended, news)
+        state["batch"] = {"number": batch["number"] + 1, "items": [name for name, _entry in items],
+                          "closed": [name for name, _entry in closed]}
         unread = {store.group_key(item["source"]): f"The group of {store.label(state, item)} cannot be read now "
                   f"({groups[store.group_key(item['source'])]}). Its items stay open."
                   for item in state[ITEMS] if item["state"] in (OPEN, CLAIMED)
                   and isinstance(groups.get(store.group_key(item["source"])), str)}
         return {"outcome": "turn", "registration": registry.shown(state), "batch": state["batch"]["number"],
-                "items": items, "more": len(items) < len(news),
-                "open": [{"label": store.label(state, item), "state": item["state"],
-                          "line": wire.line(store.label(state, item), item)} for item in state[ITEMS]
+                "items": [entry for _name, entry in items],
+                "more": len(closed) + len(items) < len(ended) + len(news),
+                "open": [_open(state, item) for item in state[ITEMS]
                          if item["state"] == CLAIMED or item["state"] == OPEN and item["listed"]],
                 "requests": [request_facts(state, row) for row in state[REQUESTS] if row["state"] != CLOSED],
-                "closed": _closed(state), "notes": list(unread.values()),
+                "closed": [entry for _name, entry in closed], "notes": list(unread.values()),
                 "refreshDue": state["registry"]["turns"] >= REFRESH_TURNS}
 
 
@@ -402,7 +443,5 @@ def retire(args):
         state["registry"]["status"] = store.RETIRED
         _refresh(state, groups)
         return {"outcome": "retired", "registration": registry.shown(state),
-                "open": [{"label": store.label(state, item), "state": item["state"], "link": item["source"]["link"],
-                          "line": wire.line(store.label(state, item), item)}
-                         for item in state[ITEMS] if item["state"] in (OPEN, CLAIMED)],
+                "open": [_open(state, item) for item in state[ITEMS] if item["state"] in (OPEN, CLAIMED)],
                 "unfinished": [request_facts(state, row) for row in state[REQUESTS] if row["state"] != CLOSED]}

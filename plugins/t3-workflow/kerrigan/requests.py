@@ -76,20 +76,22 @@ def _new(args, state, talk, quotes):
 def _continue(args, state, talk, quotes):
     given = (args.project, args.path, args.name, args.environment, args.group, args.context)
     require(all(value is None for value in given), "--continue takes no project, --group or --context")
-    require((args.choose is None) != (args.branch is None), "--continue needs --choose or --branch")
     kind, row = store.find(state, args.continued)
     if kind != REQUESTS:
         raise Stop("unknown_item")
     label, statement = store.label(state, row), digest([quotes, args.choose, args.branch, args.stream])
     if row["state"] != CHOOSING:
         return _ordered(state, row, talk.run if statement in row["statements"] else None)
+    choices = (args.choose is not None) + (args.branch is not None)
+    require(choices == bool(row["prompt"]), "--continue needs --choose or --branch" if row["prompt"] else
+            "this request has no open choice; run --continue without --choose and --branch")
     block = wire.request(label, row) if row["prompt"] else None
     if block and statement in row["statements"]:
         return {"outcome": row["outcome"], "label": label, "text": block}
     said, chosen = replies.Statement(talk, quotes), dict(row["chosen"])
     if block is None:
         # An earlier run broke off before there was anything to choose from.
-        return Case(args, talk, label, row, chosen, None).run()
+        return Case(args, talk, label, row, chosen, statement).run()
     said.check_shown(label, row["rev"], wire.request_texts(label, row), block)
     offer = {}
     if args.choose is not None:
@@ -158,8 +160,8 @@ class Case:
         """The local project, or the outcome that ends the search."""
         project, given = self.chosen.get("project"), self.row["selection"]
         if self.chosen.get("environmentId", LOCAL) != LOCAL:
-            selected = {"outcome": "remote_only", **{
-                name: self.chosen[name] for name in ("environmentId", "project", "workspaceRoot")}}
+            selected = {"outcome": "remote_only", "projectId": project, **{
+                name: self.chosen[name] for name in ("environmentId", "workspaceRoot")}}
         else:
             args = {"project": project, "path": None, "name": None, "environment": None} if project else given
             selected = host.Selection(SimpleNamespace(**args, projects=self.args.projects, environment_links=(
@@ -167,7 +169,7 @@ class Case:
         if selected["outcome"] in ("local", "ambiguous"):
             return selected
         with self._change() as (state, row):
-            store.end(state, row, selected["outcome"])
+            store.end(state, row, selected["outcome"], reported=True)
         raise Stop(**selected)
 
     def _ask_project(self, candidates, groups=()):
@@ -368,9 +370,10 @@ def _finish(args, repository):
         label, wanted = store.label(state, row), store.FAILED if args.failed else store.APPLIED
         if row["state"] in (CHOOSING, SENT):
             raise Stop("not_claimed", label=label)
-        leads = group is not None and group["leadThreadId"] == args.lead and inbox.belongs(
-            row, (repository, group["groupId"]), group)
-        if not leads and not (args.failed and row["claimedBy"] == args.lead):
+        founded = group is not None and inbox.belongs(row, (repository, group["groupId"]), group)
+        if founded and group["leadThreadId"] != args.lead:
+            raise Stop("not_lead", label=label)
+        if not founded and not (args.failed and row["claimedBy"] == args.lead):
             raise Stop("already_claimed" if args.failed else "not_leading_slot", label=label)
         if row["state"] == CLAIMED:
             store.end(state, row, wanted, detail=reason, reported=not args.failed)

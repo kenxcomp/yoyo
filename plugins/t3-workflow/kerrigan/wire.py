@@ -14,7 +14,8 @@ CHOICES = ("decision", "confirmation")
 QUESTIONS = (*CHOICES, BLOCKER, "interview")
 KINDS = (MILESTONE, *QUESTIONS, "notice", SUMMARY, RESOLUTION)
 EVENTS = ("progress", "pr-opened", "pr-merged", "settled", "autonomous-ended")
-QUOTED = 8000       # A message holds the quotes twice, and a longer one would be cut in the receiver's read.
+READ_LIMIT = 20000  # What a read returns of one message, in UTF-16 units as T3 counts them.
+QUOTED = 8000       # A message holds the quotes twice.
 _FIELDS = ("event", "options", "recommendation", "links", "resolves", "decision", "pendingDecision")
 _MARKER = re.compile(r"T3_(CROSS_REPO_HANDOFF|COORDINATOR_INQUIRY(_REPLY)?|KERRIGAN_(ITEM|REPLY|REQUEST))_V\d", re.I)
 _VERSION = re.compile(r"(\d{1,9}-)?\d{1,9}:\d{1,9}")
@@ -133,11 +134,12 @@ def item(label, row):
     return "\n\n".join(parts)
 
 
-def line(label, row):
+def line(label, row, sent=False):
     """One line that reminds of an item. It never holds the whole summary, so it is no showing of the question."""
     summary = plain(row["envelope"]["summary"])
     start = summary[:min(80, len(summary) * 2 // 3)].rstrip()
-    state = {"claimed": "answered, not finished"}.get(row["state"], row["envelope"]["kind"])
+    state = "answered, not finished" if row["state"] == "claimed" else (
+        "answer sent, not confirmed" if sent else row["envelope"]["kind"])
     return f"{label} · {place(row['source'])} · {state} · {start}… · {row['source']['link']}"
 
 
@@ -155,10 +157,15 @@ def request_texts(label, row):
 
 
 # ---- messages ----
-def _message(marker, name, lines, said, rules, data):
+def _message(marker, name, lines, said, rules, data, prefix=""):
+    """The whole message. The receiver refuses one that its read cuts, so such a message is never ordered."""
     spoken = "\n>\n".join("\n".join(f"> {part}" for part in words.splitlines()) for words in said)
     listed = "\n".join(f"- {rule}" for rule in rules)
-    return f"{marker} {name}\n" + "\n\n".join([*lines, spoken, listed, encode(data).translate(_BREAKS)])
+    message = f"{prefix}{marker} {name}\n" + "\n\n".join(
+        [*lines, spoken, listed, encode(data).translate(_BREAKS)])
+    require(len(message.encode("utf-16-le")) // 2 <= READ_LIMIT, "the words of the user are too long for one message; "
+            "the user can write this in the coordinator thread")
+    return message
 
 
 def send(thread, prefix, key, message):
@@ -204,10 +211,9 @@ def requirement(name, label, epoch, row, target):
     extra = [f"Context from the hub: {row['context']}"] if row["context"] else []
     folder = repository(target["repository"])
     intro = f"The user has a new requirement for {folder}, {where} ({label} in the Kerrigan hub)."
-    message = _message(REQUEST, name, [intro, *extra], said, rules, {
+    return _message(REQUEST, name, [intro, *extra], said, rules, {
         "requestId": name, "label": label, "epoch": epoch, "targetRef": target["targetRef"], "stream": target["stream"],
-        "groupId": target["groupId"], "quotes": said, "context": row["context"]})
-    return LAUNCH + message if launch else message
+        "groupId": target["groupId"], "quotes": said, "context": row["context"]}, LAUNCH if launch else "")
 
 
 def identity(repository_path, group_id, name):

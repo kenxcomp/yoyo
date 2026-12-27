@@ -19,7 +19,7 @@ The user closed the design review after round 5 (`dispose_and_close_review`). Th
 | Owner | Files | Work |
 | --- | --- | --- |
 | Red | `tests/kerrigan_support.py`, `tests/test_kerrigan.py`, `tests/test_kerrigan_replies.py`, `tests/test_kerrigan_requests.py`, `tests/test_routing_diagrams.py` | Business tests through `scripts/t3-kerrigan.py` and `scripts/t3-flow.py`, with real Git repositories and real processes |
-| Blue | `scripts/t3-kerrigan.py`, `kerrigan/`, the `crossrepo/` and `communication/` files of design section 2, `scripts/install-skills.sh`, `tests/test_kerrigan_unit.py`, `tests/test_install.py`, `skills/`, `references/`, `.codex-plugin/plugin.json`, READMEs, `CLAUDE.md`, `docs/agent-architecture.md`, `docs/images/`, the routing and business-flow SVGs | Implementation, unit tests, documents |
+| Blue | `scripts/t3-kerrigan.py`, `kerrigan/`, the `crossrepo/` and `communication/` files of design section 2, `scripts/install-skills.sh`, `tests/test_kerrigan_unit.py`, `tests/test_kerrigan_delivery.py`, `tests/test_install.py`, `skills/`, `references/`, `.codex-plugin/plugin.json`, READMEs, `CLAUDE.md`, `docs/agent-architecture.md`, `docs/images/`, the routing and business-flow SVGs | Implementation, unit tests, documents |
 
 The lists do not overlap. Blue changes `tests/test_install.py` only to add the new skill and runtime files. All other existing tests stay frozen. Red uses only the command line, the message shapes and the outcomes that step 1 freezes. A pause or kill inside a command uses a patch in a child process. No production flag is added for tests.
 

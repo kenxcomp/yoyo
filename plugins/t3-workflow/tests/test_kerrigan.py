@@ -481,6 +481,15 @@ class Publishing(KerriganFixture):
         self.publish(source="resolution", body=envelope("resolution", resolves=f"{numbered(old)}:1"))
         for i in range(201):
             self.publish(source=f"progress-{i}", body=milestone)
+        result = self.turn()
+        shown = list(result["items"])
+        while result["more"]:
+            result = self.turn("--shown", result["batch"])
+            shown += result["items"]
+        # The 202 milestones and the resolution: nothing that the user has not seen may be pruned.
+        self.assertEqual(len({item["label"] for item in shown}), 203)
+        self.assertIn(first, [item["label"] for item in shown])
+        self.turn("--shown", result["batch"])
         for source, body, label in (("question", decision, old), ("first-milestone", milestone, first)):
             with self.subTest(source=source), self.unchanged():
                 replay = self.publish("closed", source=source, body=body)
@@ -586,4 +595,4 @@ class Turning(KerriganFixture):
         result = self.turn()
         self.assertTrue(result["closed"])
         self.assertEqual(result["open"], [])
-        self.assertEqual(self.turn()["closed"], [])
+        self.assertEqual(self.turn("--shown", result["batch"])["closed"], [])

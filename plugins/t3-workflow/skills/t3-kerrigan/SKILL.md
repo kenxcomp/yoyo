@@ -44,7 +44,8 @@ After a compaction, a new session or an interruption, run `start` again. It keep
 
 ## Every turn
 
-Run `turn` first, also when a doorbell woke you. Pass `--shown` with the last `batch` only if you really printed it.
+Run `turn` first, also when a doorbell woke you. Pass `--shown` with the last `batch` only if you really printed all its
+`items` and `closed` records.
 
 1. Print `closed` and `notes`, then each new item as its `text`, then the `open` lines. While `more` is true, repeat with
    `--shown`.
@@ -78,7 +79,10 @@ For work that belongs to no open item, run `request` with the user's words as qu
   user's choice, run `request --continue`. A new coordinator always needs the user's confirmation of the branch.
 - `launch_pending`: name the earlier request. The user waits or dismisses it.
 
-To send a message to a known coordinator, use `request` with `--group`.
+For a request that broke off without a `text`, run `request --continue LABEL` alone when the user wants to go on.
+
+To send a message to a known coordinator, use `request` with `--project` and `--group` from the `project` and `groupId`
+that `turn` shows for it.
 
 ## Dismiss and retire
 

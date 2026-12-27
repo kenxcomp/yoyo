@@ -58,7 +58,7 @@ A damaged state is exit 2, and the message names `start --recover`. Use `--recov
 retire --thread THREAD --epoch EPOCH
 ```
 
-`retired` with `open` (label and coordinator link of each open item) and `unfinished` requests. It can be repeated. Coordinators are direct from their next message on.
+`retired` with `open` (as in `turn`, for every open item) and `unfinished` requests. It can be repeated. Coordinators are direct from their next message on.
 
 ### `turn`
 
@@ -68,13 +68,16 @@ turn --thread THREAD --epoch EPOCH [--shown BATCH] [--item LABEL]
 
 Run it first in every turn. `outcome` is `turn`:
 
-- `items`: new or changed items. `text` is the block to print unchanged. `more: true` means that another `turn` returns the rest.
-- `open`: items already shown and not finished, one `line` each.
+- `items`: new or changed items. `text` is the block to print unchanged.
+- `open`: items already shown and not finished, one `line` each. With `replyId` and `quotes`, an answer was sent and the coordinator has not accepted it yet.
 - `requests`: unfinished requests with `label`, `state` and, when a choice is open, `text`.
-- `closed`: records that ended with a `reason` since the last turn, once each, with the user's words when there were any.
+- `closed`: records that ended with a `reason`, with the user's words when there were any.
+- `more: true`: the output is full. Another `turn` with `--shown` returns the rest of `closed` and `items`.
 - `notes`: lines for the user, for example that the group of an item cannot be read now. Its items stay open.
-- `batch`: pass it as `--shown` in the next turn, only when you really printed these items.
+- `batch`: pass it as `--shown` in the next turn, only when you really printed these `items` and `closed` records. Until then every turn returns them again.
 - `refreshDue: true` from the 12th turn on. Tell the user that this thread can be compacted. `start` sets the count back.
+
+`items`, `open` and the `requests` with a coordinator have its `link`, `groupId` and `project`. `request --project ID --group ID` takes the last two.
 
 `--item LABEL` gives `outcome: item` with one complete `text`, and counts nothing.
 
@@ -104,7 +107,7 @@ request --thread THREAD --epoch EPOCH --quotes FILE --own-read FILE [--context F
   --projects FILE (--project ID | --path PATH | --name NAME) [--environment ENV] [--environment-links FILE]
   [--linked-projects ENV=FILE]... [--group ID | --branch BRANCH [--stream NAME]] [--read THREAD=FILE]...
 request --thread THREAD --epoch EPOCH --continue LABEL --quotes FILE --own-read FILE
-  --projects FILE (--choose N | --branch BRANCH [--stream NAME]) [--read THREAD=FILE]...
+  --projects FILE [--choose N | --branch BRANCH [--stream NAME]] [--read THREAD=FILE]...
 ```
 
 The quotes are the requirement in the user's own words. It is stored at once. `--context` is a text file of at most 1,000 characters. `--group` addresses one known coordinator, and `--branch` narrows the search. Every result has `label`.
@@ -122,6 +125,10 @@ The quotes are the requirement in the user's own words. It is stored at once. `-
 | `not_human`, `not_shown`, `item_changed`, `stale_version` | As for `reply` |
 | `groups_changed` | A coordinator appeared meanwhile. Print `text` with the new choice |
 | `unconfirmed` | This request was ordered in an earlier run. Send nothing |
+
+`--continue` needs `--choose` or `--branch` when the request has `text` in `turn`. Without `text` an earlier run broke off before there was a choice: leave both out, and quote what the user says now. The stored requirement does not change.
+
+A `reply` or `request` whose words do not fit into one message that the receiver can read whole is exit 2. Nothing is sent. The user writes this in the coordinator thread.
 
 `--name` always gives `ambiguous`, also for one match. `--choose` is the 1-based number of an offer. An answer to older offers is refused. An unreadable record is exit 2, never `none`.
 
@@ -148,7 +155,7 @@ Run it before each message to the user and on each re-entry. It never sends.
 - `direct` with `reason` (`none`, `retired`, `damaged` or `busy`): speak to the user as always. `damaged` also has `note`, one line to show.
 - `evidence_required`: read the Kerrigan thread, then `publish`.
 
-Both have `items`, the unfinished items of this group, and `requests`, its claimed requests. An `open` item has `text`. Write it in this thread when it is not there yet. A `claimed` item has `answer`, `commandPrefix` and `commands` (section 5). Without a registry both lists are empty and nothing is read or written.
+Both have `items`, the unfinished items of this group, and `requests`, its claimed requests. An `open` item has `text`. Write it in this thread when it is not there yet. A `claimed` item has `answer`, `claimedBy`, `commandPrefix` and `commands` (section 5). Without a registry both lists are empty and nothing is read or written.
 
 ### `publish`
 
@@ -181,10 +188,10 @@ accept --lead THREAD [--group ID] --failed LABEL --reason TEXT
 ```
 
 - `--reply` before acting on a reply. `accepted` or `already_accepted` has `label`, `answer` (`quotes`, `option`, `optionText`) and `commandPrefix`. Only then does the reply count as the user's own answer.
-- `--local` before acting on something that the user typed in this window and that answers an open item. The answer has no text.
+- `--local` before acting on something that the user typed in this window and that answers an open item. The stored answer has no text.
 - `--request` before acting on a request. A launched coordinator has no group yet and leaves `--group` out.
 - `--done` after the effect is durable: `done`. For a launched coordinator only when this thread leads the slot.
-- `--failed` when a request cannot be started: `failed`, with a doorbell when a hub is active.
+- `--failed` when a request cannot be started: `failed`, with a doorbell when a hub is active. Once a group belongs to the request, only its current lead can end it.
 
 A reply or request that was sent before the hub retired stays valid. One of an older epoch does not.
 
@@ -222,7 +229,7 @@ Claimed is not applied. Every `commandId` that carries out the answer starts wit
 - `{"commandId", "state": "admitted", "status"}`: `group submit` admitted it. Never build it again.
 - `{"commandId", "state": "frozen", "command", "payload"}`: `group submit` broke off. `command` and `payload` are the exact stored content. Submit exactly this again.
 
-Compare the list with the answer, submit what is missing, and run `--done` when every action of the answer is admitted. For an answer without a command the effect is the next step of the conversation. After a lead takeover the claim belongs to the new lead.
+Compare the list with the answer, submit what is missing, and run `--done` when every action of the answer is admitted. For an answer without a command the effect is the next step of the conversation. After a lead takeover the claim belongs to the new lead. An answer without `quotes` was typed in the coordinator thread `claimedBy`: the new lead reads it there with `t3_thread_read` before it acts, and asks the user again if it is not found.
 
 ## 6. A launched coordinator
 

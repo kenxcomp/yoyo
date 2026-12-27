@@ -13,7 +13,7 @@ from . import inbox, registry, store, wire
 from .store import CLAIMED, ITEMS, OPEN, PENDING, REPLIES, Stop
 
 READ_AGE = 60
-PAGE = {"limit": 100, "maxCharsPerItem": 20000, "runLimit": 50}
+PAGE = {"limit": 100, "maxCharsPerItem": wire.READ_LIMIT, "runLimit": 50}
 QUEUED = "confirmation_queued"
 
 
@@ -162,6 +162,7 @@ def reply(args):
         for row in state[REPLIES]:
             if row["number"] == item["number"] and row["state"] == PENDING:
                 store.end(state, row, store.SUPERSEDED, reported=True)
+        item["listed"] = True       # The proof above says so, also when no later turn confirmed the batch.
         source, name = inbox.source_of(item["source"]["repository"], group), "kr-" + uuid4().hex
         call = wire.send(lead, "kerrigan-reply-", (name, args.epoch), wire.reply(
             name, label, args.epoch, item, said.rows, args.option))
