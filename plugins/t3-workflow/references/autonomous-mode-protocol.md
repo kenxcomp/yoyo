@@ -42,10 +42,15 @@ Checklist B (`queue-pending`) accepts two kinds of entries. The second is a refu
 A Worker asks for a waiver when the visual gate failed and a fix is impossible. [visual-gate.md](visual-gate.md) section 7 defines the request, the `visualWaiver` object and every refusal.
 
 1. Run `t3-visual-gate.py waiver-show` and open both images of each finding. For an OS or framework limit open the source yourself, save it as `sourceCopy` and write one `applicability` entry for each finding.
-2. Run `evaluate-risk`, then `record-decision` with the category `visual-fidelity-waiver`, the printed options and the object `visualWaiver`. The risk is always `high`.
-3. On approval submit `task.resolve` with exactly the token and the `AD-` entry. With `NEXT=worker-fix` resolve the pause with the fix option. With `NEXT=queue-pending` run `queue-pending` with the image paths in `evidence`, and leave the task paused.
+2. Run `evaluate-risk`, then `record-decision` with the category `visual-fidelity-waiver`, the printed options and the object `visualWaiver`. The risk is always `high`. Only a finding of the dimension `spacing` or `theme` can be approved here. Every other dimension (`proportion`, `navigation`, `clipping`, `settled`, `chrome`) is refused with `NEXT=worker-fix`, whatever its kind. A user can still approve any waiver.
+3. On approval submit `task.resolve` with exactly the token and the `AD-` entry. With `NEXT=worker-fix` record the fix as an ordinary decision, because `task.resolve` needs an `AD-` entry and a refusal has none:
+   - category `general-decision`, `recommendedChoice` `Fix the finding instead`, and `evidence` that names the `RW-` ID
+   - `availableOptions` in words, for example `Approve the requested visual waiver (refused as RW-001)`, `Fix the finding instead` and `Ask a person to look at the screen`
+   - no field with the token, the `vw-` ID or a `visualWaiver` object. The engine treats such an input as the waiver and refuses it again
 
-Never file a waiver under another category and never submit a refused one again with other words. Refusals are listed in the report as `已拒绝的视觉豁免`, not among the adopted decisions.
+   Then submit `task.resolve` with this `AD-` ID and the choice `Fix the finding instead`. With `NEXT=queue-pending` run `queue-pending` with the image paths in `evidence`, and leave the task paused.
+
+Never ask for the approval of a waiver under another category and never submit a refused one again with other words. The fix decision of step 3 is no waiver: it approves only the fix. Refusals are listed in the report as `已拒绝的视觉豁免`, not among the adopted decisions.
 
 ---
 

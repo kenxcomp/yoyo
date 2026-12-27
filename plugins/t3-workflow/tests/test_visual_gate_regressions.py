@@ -1,0 +1,286 @@
+"""Behavior that review round 1 of the visual gate found missing."""
+from argparse import Namespace
+from copy import deepcopy
+import importlib.util
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+# The fixtures put the plugin on the import path, so they come first.
+import test_visual_gate_waiver as waivers
+from visual_gate_support import DIMENSIONS, PLAN, ROOT, VisualFixture, VisualGroup, fields, judge_reply
+from communication.group_store import command_file_path
+from visualgate import waiver as waiver_module
+
+ACTIVATION = {"visualGate": "required"}
+FIX = "Fix the finding instead"
+LEGACY = ("local-direct-legacy", "remote-legacy", "non-shared-legacy")
+
+
+def rendering_reply(run, dimension):
+    """A FAIL whose finding has an allowed kind and scope, but the given dimension."""
+    reply = judge_reply(run, failed=True)
+    reply["cells"][0]["dimensions"].update({"spacing": "pass", dimension: "fail"})
+    reply["findings"][0].update(dimension=dimension, kind="rendering")
+    return reply
+
+
+class LateActivation(VisualGroup):
+    def unrelated_merge(self, cid):
+        url = "https://example.invalid/example/project/pull/43"
+        command = self.command_envelope(cid, "pr.merge", expectedHeadSha=self.head(), prNumber=43, prUrl=url)
+        command["taskId"] = "unowned"
+        result = self.merge(cid=cid, command=command, observation=dict(prNumber=43, prUrl=url))
+        self.assertEqual(result.pop("commandId"), cid)
+        return result
+
+    def open_decision(self):
+        notice = dict(version=1, groupId=self.gid, notificationId="pause", kind="decision.required", terminal=False,
+                      epoch=self.epoch, taskId="task-1", decisionId="worker-decision", originKind="worker-pause",
+                      originReceiptId="receipt-1", summary="Choose a design", options=["A", "B"], recommendation="A")
+        self.obj(self.group("notify", "--file", self.file("notice", notice), "--dispatcher", self.dispatcher,
+                            "--no-send"), "open decision")
+
+    def refuse_activation(self, cid, op, *, task="task-1", **extra):
+        command = dict(self.command_envelope(cid, op, **extra), taskId=task)
+        result = self.submit_command(command, ACTIVATION)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("visual_gate_transport", result.stderr)
+        self.assertNotIn(cid, self.record()["commands"])
+        self.assertFalse(command_file_path(self.repo, self.gid, cid).exists())
+
+    def test_late_activation_needs_the_local_transport(self):
+        for index, transport in enumerate(LEGACY):
+            with self.subTest(transport=transport):
+                if index:
+                    self.setUp()
+                self.obj(self.queue_launch(transport=transport, required=False), "submit ungated launch")
+                self.open_decision()
+                before = self.unrelated_merge("before")
+                self.assertTrue(before["allowed"], before)
+                self.refuse_activation("steer", "task.steer", summary="Use the locked design.")
+                self.refuse_activation("resolve", "task.resolve", choice="A", decisionId="worker-decision")
+                self.assertEqual(self.unrelated_merge("after"), before)
+
+    def test_late_activation_of_an_unknown_task(self):
+        self.refuse_activation("steer", "task.steer", task="nobody", summary="Use the locked design.")
+        self.assertTrue(self.unrelated_merge("after")["allowed"])
+
+
+def unusable_mockups(design):
+    return {"list": f"{design}, {design}", "URL list": f"file://{design}, file://{design}", "fragment": f"{design}#dark",
+            "missing": f"{design}.missing", "missing in home": "~/missing.html"}
+
+
+class Mockups(VisualGroup):
+    def test_unusable_local_mockup_is_refused_at_submit(self):
+        for name, mockup in unusable_mockups(self.design()).items():
+            with self.subTest(mockup=name):
+                result = self.queue_launch(constraint="", mockup=mockup)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("visual_gate_mockup", result.stderr)
+                self.assertNotIn("launch", self.record().get("commands") or {})
+                self.assertFalse(command_file_path(self.repo, self.gid, "launch").exists())
+        # The refusals left nothing behind, so the corrected launch can use the same command ID.
+        self.obj(self.queue_launch(constraint="", mockup=f"file://{self.design()}"), "submit one file")
+        self.prepare_launch()
+        self.bind_launch()
+        self.install_contract()
+
+    def test_folder_and_references_that_are_not_local(self):
+        for index, mockup in enumerate(("~", "https://example.invalid/a.html#dark", "designs/later.html")):
+            with self.subTest(mockup=mockup):
+                if index:
+                    self.setUp()
+                self.obj(self.queue_launch(constraint="", mockup=mockup), "submit launch")
+                self.assertEqual(self.entry("launch")["visualGateVersion"], 1)
+                if mockup == "~":
+                    self.prepare_launch()
+                    self.bind_launch()
+                    self.install_contract()
+
+
+class UngroupedMockups(VisualFixture):
+    def test_unusable_local_mockup_is_refused_without_a_group(self):
+        self.launch["workspace"] = dict(type="existing_worktree", worktreePath=str(self.worker))
+        for name, mockup in unusable_mockups(self.design()).items():
+            with self.subTest(mockup=name):
+                self.meta["uiMockupRef"] = mockup
+                self.assertIn("visual_gate_mockup", self.prepare(1, ok=False))
+                self.assertFalse(self.marker().exists())
+                self.assertFalse(list((self.gitdir(self.repo) / "t3-flow-v1").glob("*.json")))
+        self.flow_start(activation="mockup")
+        self.install_contract()
+
+
+class Waivers(waivers.FailedRun):
+    auto = waivers.Autonomous.auto
+    audit = waivers.Autonomous.audit
+    state = waivers.Autonomous.state
+
+    def setUp(self):
+        super().setUp()
+        self.session = fields(self.success(self.auto("enable", "--target-branch", "main",
+                                                     select_session=False)))["SESSION_ID"]
+
+    def approval(self, waiver):
+        return waivers.audit_body(self.home, waiver)
+
+    def test_only_spacing_and_theme_can_be_waived_autonomously(self):
+        self.flow_start(direct=True)
+        self.install_contract()
+        self.capture()
+        run = self.start_judge()
+        self.register_judge(run)
+        self.record_run(run, reply=rendering_reply(run, "clipping"))
+        clipped = self.request_waiver()
+        for dimension in DIMENSIONS:
+            with self.subTest(dimension=dimension):
+                request = deepcopy(clipped["request"])
+                request["findings"][0]["dimension"] = dimension
+                name = waiver_module.identity(request)
+                body = self.approval(dict(request=request, token=waiver_module.token(name),
+                                          options=waiver_module.options(name)))
+                refused = None if dimension in ("spacing", "theme") else "worker-fix"
+                values = self.audit("evaluate-risk", body, next_step=refused)
+                if refused:
+                    self.assertIn(dimension, values["REASON"])
+        self.audit("record-decision", self.approval(clipped), next_step="worker-fix")
+        self.assertFalse(self.state().get("autoDecisions"))
+        # A person can still accept the same finding.
+        pause = self.pause_flow(options=clipped["options"])
+        self.resolution(1, clipped["token"], "--pause-event", self.file("pause-event", pause),
+                        "--visual-approval", "user-confirmed")
+        self.check("waived", "waiver_covers_findings")
+
+    def test_approval_records_every_printed_option(self):
+        self.failed()
+        waiver = self.request_waiver()
+        body, printed = self.approval(waiver), waiver["options"]
+        location = Path(fields(self.success(self.auto("path")))["STATE_FILE"])
+        before = location.read_bytes()
+        for options in (printed[:1], printed[:2], printed[::-1], [*printed, "Wait"], ["\n".join(printed)]):
+            with self.subTest(options=options):
+                result = self.auto("record-decision", "--json", json.dumps(dict(body, availableOptions=options)))
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("availableOptions", result.stderr)
+                self.assertEqual(location.read_bytes(), before)
+        audit = self.audit("record-decision", body)["DECISION_ID"]
+        # An entry without the full list, for example of an older engine, is no authority either.
+        self.pause_flow(options=printed)
+        stored = location.read_bytes()
+        shortened = json.loads(stored)
+        shortened["autoDecisions"][0]["availableOptions"] = printed[:1]
+        location.write_text(json.dumps(shortened))
+        approval = ("--visual-approval", audit, "--visual-session", self.session)
+        self.assertIn("visual_waiver_unauthorized", self.resolution(1, waiver["token"], *approval, ok=False))
+        location.write_bytes(stored)
+        self.resolution(1, waiver["token"], *approval)
+        self.check("waived", "waiver_covers_findings")
+
+
+class RefusedWaiver(VisualGroup):
+    def session_command(self, op, body=None):
+        args = ("--session", self.session) if body else ("--target-branch", "main")
+        return self.auto(op, *args, "--group", self.gid, "--target-ref", "refs/heads/main", "--coordinator",
+                         self.scope, *(("--json", json.dumps(body)) if body else ()))
+
+    def test_fix_decision_after_a_refused_waiver_reaches_the_worker(self):
+        self.obj(self.queue_launch(), "submit gated launch")
+        self.prepare_launch()
+        self.bind_launch()
+        self.install_contract()
+        self.capture()
+        run = self.start_judge()
+        self.register_judge(run)
+        reply = judge_reply(run, failed=True)
+        reply["findings"][0]["scope"] = "global"
+        self.record_run(run, reply=reply)
+        waiver = self.request_waiver()
+        incident = dict(event="decision.required", summary="A spacing mismatch.", options=waiver["options"],
+                        recommendation=waiver["token"])
+        event, meta = self.publish(incident)
+        self.consume_notify(event, meta, incident)
+        decision, = self.record()["decisions"].values()
+
+        self.session = self.values(self.session_command("enable"))["SESSION_ID"]
+        refused = fields(self.session_command("record-decision", waivers.audit_body(self.home, waiver)))
+        self.assertEqual((refused["NEXT"], refused["REFUSED_ID"]), ("worker-fix", "RW-001"))
+        # The decision of autonomous-mode-protocol.md, section 2C, step 3.
+        body = dict(category="general-decision", threadId="W1", threadLink="https://example.invalid/thread",
+                    summary="Resolve the pause of a refused visual waiver",
+                    availableOptions=["Approve the requested visual waiver (refused as RW-001)", FIX,
+                                      "Ask a person to look at the screen"],
+                    recommendedChoice=FIX, rationale="The finding needs a fix.", evidence={"refusal": "RW-001"})
+        # The printed options contain the token, so the engine treats that input as the waiver again.
+        repeated = fields(self.session_command("record-decision", dict(body, availableOptions=waiver["options"])))
+        self.assertEqual(repeated["REFUSED_ID"], "RW-001")
+        recorded = self.values(self.session_command("record-decision", body))["DECISION_ID"]
+        self.assertRegex(recorded, r"^AD-\d{3}$")
+
+        command = dict(self.command_envelope("fix", "task.resolve", choice=FIX, decisionId=decision["decisionId"]),
+                       authSource="autonomous-policy", decisionAuditId=recorded, autonomousSessionId=self.session)
+        self.obj(self.submit_command(command), "submit fix decision")
+        self.obj(self.group("claim", *self.command_args("fix")), "claim fix decision")
+        self.obj(self.group("permit", *self.command_args("fix"), "--session", self.session), "permit fix decision")
+        selection = self._batch("task-1", "fix")["modelSelection"]
+        answer = self.home / "resolution.txt"
+        answer.write_text(FIX)
+        card = self.object(self.python(
+            ROOT / "scripts/t3-flow.py", "prepare", *self.scope_args, "--stage", "1", "--tier", "ui-light", "--batch",
+            "fix", "--selection", self.file("selection", selection), "--resolution", answer, "--command-id", "fix",
+            at=self.repo))
+        self.assertIn(FIX, card["message"])
+        self.assertEqual(card["threadId"], "W1")
+        self.assertFalse(json.loads(self.flow_path().read_text())["visualGate"].get("waivers"))
+        self.check("failed", "judge_failed")
+
+
+class Evidence(waivers.FailedRun):
+    def test_new_contract_allows_a_new_run_of_the_same_images(self):
+        self.failed()
+        images = self.images()
+        self.capture(images, reason="captures_already_failed")
+        # The same bytes at another path keep the digest, and so the block.
+        moved = self.home / "moved-contract.md"
+        moved.write_bytes(self.contract_file().read_bytes())
+        self.install_contract(path=moved)
+        self.assertEqual(self.section()["contract"]["planRef"], str(moved))
+        self.capture(images, reason="captures_already_failed")
+
+        corrected = deepcopy(PLAN)
+        corrected["rules"]["alignmentSpacing"] = "Align the list with the window frame."
+        self.install_contract(corrected)
+        self.assertEqual(self.section()["failedCaptureDigests"], [])
+        self.capture(images)
+        self.judge(number=2)
+        self.check("pass", "fresh_pass")
+
+        self.install_contract()
+        self.assertEqual(self.section()["failedCaptureDigests"], [self.section()["captures"]["digest"]])
+        self.capture(images, reason="captures_already_failed")
+        self.start_judge("judge-3", reason="captures_already_failed")
+        self.check("stale", "contract_changed")
+
+    def test_conflicting_reply_cannot_change_accepted_evidence(self):
+        self.standalone()
+        self.install_contract()
+        self.capture()
+        run = self.start_judge()
+        self.register_judge(run)
+        late = self.home / "late-reply.json"
+        late.write_text(json.dumps(judge_reply(run, failed=True)))
+        spec = importlib.util.spec_from_file_location("visual_gate_cli", ROOT / "scripts/t3-visual-gate.py")
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        store = cli.waiver.store
+
+        def accept_the_other_reply_first(*args):
+            self.assertEqual(self.record_run(run)["verdict"], "PASS")
+            return store(*args)
+
+        with patch.object(cli.waiver, "store", accept_the_other_reply_first):
+            with self.assertRaisesRegex(ValueError, "another recorded run"):
+                cli.do_record_run(self.worker, Namespace(task="judge-task", reply=str(late)))
+        self.assertEqual([entry["verdict"] for entry in self.section()["runs"]], ["PASS"])
+        self.check("pass", "fresh_pass")

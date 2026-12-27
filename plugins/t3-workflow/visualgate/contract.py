@@ -6,7 +6,7 @@ import re
 import stat
 import subprocess
 
-from communication.contracts import decode, digest
+from communication.contracts import decode, digest, require
 
 PLATFORMS = ("desktop", "mobile", "web")
 DESKTOP_SIZES = ("1280x800", "1800x1100")
@@ -170,15 +170,24 @@ def in_repo_plans(root, meta, standard):
     return [path]
 
 
+def _mockup_path(ref):
+    return os.path.expanduser(ref.strip().removeprefix("file://"))
+
+
+def check_mockup(ref):
+    """Refuse a new launch whose local mockup is unusable, because no contract could ever name its designs."""
+    path = _mockup_path(ref)
+    require(not os.path.isabs(path) or os.path.isfile(path) or os.path.isdir(path), "visual_gate_mockup: "
+            f"{path} is no existing file or folder. For several files pass the common folder that holds them all")
+
+
 def local_mockup(root, ref):
     """The canonical path of a uiMockupRef that names a local file or folder, or None."""
-    ref = ref.strip()
-    if ref.startswith("file://"):
-        ref = ref[7:]
+    ref = _mockup_path(ref)
     if not ref or "://" in ref:
         return None
-    path = os.path.join(root, os.path.expanduser(ref))
-    return os.path.realpath(path) if os.path.isabs(os.path.expanduser(ref)) or os.path.exists(path) else None
+    path = os.path.join(root, ref)
+    return os.path.realpath(path) if os.path.isabs(ref) or os.path.exists(path) else None
 
 
 def read_designs(root, mockup, paths):

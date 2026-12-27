@@ -2,7 +2,7 @@
 from pathlib import Path
 from uuid import uuid4
 
-from visualgate import gate, waiver
+from visualgate import contract, gate, waiver
 
 from . import state
 from .cards import message
@@ -251,6 +251,8 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
         source = gate.launch_source(launch["meta"])
         entry = ((group or {}).get("commands") or {}).get(command_id) or {}
         if source and (group is None or entry.get("visualGateVersion") == 1):
+            if group is None:  # group submit already checked it.
+                contract.check_mockup(launch["meta"].get("uiMockupRef", ""))
             record["visualGate"] = {"v": 1, "source": source}
             if record["expectedRoot"]:
                 gate.write_marker(gate.git_dir(record["expectedRoot"]), record)

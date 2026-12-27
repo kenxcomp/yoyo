@@ -879,6 +879,7 @@ run_auto_perl() {
       for my $f (map { $_->[1] } @$findings) {
         my $name = $f->{id}[1];
         return ("worker-fix", "finding $name has the kind $f->{kind}[1], which needs a fix") unless $kinds{$f->{kind}[1]};
+        return ("worker-fix", "finding $name fails $f->{dimension}[1]") unless $f->{dimension}[1] =~ /\A(?:spacing|theme)\z/;
         return ("worker-fix", "finding $name is not localized") unless $f->{scope}[1] eq "localized";
         for my $side (qw(before after)) {
           my $image = $f->{$side}[1];
@@ -1405,6 +1406,10 @@ run_auto_perl() {
       my $rationale = $req_nonempty_str->($h->{rationale}, "rationale");
       my $dedupe    = $opt_str->($h, "dedupeKey", "decision");
       $dedupe = $waiver->{id} // "" if $waiver;
+      # The same list as options() in visualgate/waiver.py.
+      my @printed = ("approve-visual-waiver $dedupe", "Fix the finding instead", "Ask a person to look at the screen");
+      fail2("availableOptions of a visual waiver must be exactly the options of waiver-show")
+        if $waiver && !$waiver->{next} && $J->encode($avail_opts) ne $J->encode(\@printed);
       fail2("evidence is required for auditable auto-decision") unless exists $h->{evidence};
       my $ev_plain  = $ast_to_plain->($h->{evidence});
       if (ref($ev_plain) eq "HASH") {

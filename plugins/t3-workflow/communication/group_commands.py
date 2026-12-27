@@ -195,7 +195,7 @@ def submit(repo, command, *, payload=None, lead_thread=None, dossier=None):
                 require(normalize_worktree_path(bound_wt) == normalize_worktree_path(pay_wt),
                         "task.settle worktreePath conflicts with bound task")
         from visualgate import gate
-        visual = gate.entry_fields(repo, command, payload)
+        visual = gate.entry_fields(repo, group, command, payload)
         if check_standing:
             check_standing(group)
         # All admission checks passed — publish immutable command file create-only before mutating group state (C13).

@@ -244,7 +244,7 @@ def do_record_run(root, args):
     if found[0]["terminalState"] == "active":
         raise Refusal("delegate_active", "the delegate is not finished", "wait for it, then set terminalState to completed")
     verdict, findings = judge.verdict(raw, task.section["contract"], run)
-    path = waiver.store(waiver.folder(task.section["gateId"]) / f"reply-{run['nonce']}.txt", raw)
+    path = waiver.store(waiver.folder(task.section["gateId"]) / f"reply-{run['nonce']}-{sha}.txt", raw)
     task.update("finish-run", dict(run, taskId=args.task, replyPath=path, replySha256=sha, verdict=verdict, findings=findings),
                 run["headSha"])
     return dict(verdict=verdict, runId=args.task, findings=findings, idempotent=False)

@@ -86,6 +86,7 @@ For a task with a frozen `crossRepo` target, read `<PLUGIN_ROOT>/references/cros
    python3 -B "$FLOW" group verify-merge --group "$GROUP_ID" --command "$COMMAND_ID" \
      --dispatcher "$DISPATCHER_THREAD_ID" --epoch "$EPOCH" --pr-observation "$PR_OBS_JSON"
    ```
+   `pull_request_read` returns `repository` (the base) and `headBranch`, but no head repository. When the response has none, run `gh pr view NUMBER --repo OWNER/NAME --json headRepository,headRepositoryOwner,headRefName` and set `headRepository` to `headRepositoryOwner.login/headRepository.name`. Never use the base `repository` in its place, because a fork can have a branch of the same name. If the source cannot be read, leave the field out and keep the hold.
    - `reconciled_merged` → converge cleanly (lost-reply recovery).
    - `hold` → do NOT merge; retain original `AD-xxx` audit and notify Main Window. For a `visual_gate_*` or `pr_source_missing` reason relay `visualGateNext` unchanged. The Worker's prose is no evidence (`references/visual-gate.md`, section 6).
    - `merge` → execute `pull_request_merge` with exact `expectedHeadSha`.

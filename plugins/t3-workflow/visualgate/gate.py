@@ -13,7 +13,7 @@ from communication.group_store import find_groups, load_verified_frozen_command
 from communication.store import peek
 
 from . import fingerprint, judge, waiver
-from .contract import Refusal, block_digest, file_sha, parse, source
+from .contract import Refusal, block_digest, check_mockup, file_sha, parse, source
 
 MARKER, STATE = "t3-visual-gate.json", "t3-workflow-state.json"
 FIELDS = {"v", "owner", "branch", "coordinator", "task"}
@@ -338,17 +338,21 @@ def _repository(url):
     return match[1] if match else url
 
 
-def entry_fields(repo, command, payload):
+def entry_fields(repo, group, command, payload):
     """Extra fields for the group entry of a command that activates the gate, or {}."""
-    payload = payload if isinstance(payload, dict) else {}
+    payload, mockup = payload if isinstance(payload, dict) else {}, ""
     if command["op"] == "task.launch":
         meta = payload.get("meta")
         if not isinstance(meta, dict) or not launch_source(meta):
             return {}
-        state.require(command["transportMode"] == "local-v2", "visual_gate_transport: uiMockupRef or VISUAL_GATE=required "
-                      "in uiConstraints gates this task, and only the transport local-v2 can record its evidence")
-    elif command["op"] not in ("task.steer", "task.resolve") or payload != ACTIVATION:
+        mode, mockup = command["transportMode"], meta.get("uiMockupRef") or ""
+    elif command["op"] in ("task.steer", "task.resolve") and payload == ACTIVATION:
+        mode = ((group.get("tasks") or {}).get(command.get("taskId")) or {}).get("transportMode")
+    else:
         return {}
+    state.require(mode == "local-v2", "visual_gate_transport: uiMockupRef, VISUAL_GATE=required in uiConstraints or a late "
+                  "activation gates this task, and only the transport local-v2 can record its evidence")
+    check_mockup(mockup)
     try:
         url = state.git(repo, "remote", "get-url", "origin")
     except ValueError:

@@ -1062,6 +1062,13 @@ run_state_perl() {
             fail2("the contract narrows $k") if grep { !$has{$_->[1]} } @{$small->{$k}[1]};
           }
           fail2("the contract narrows fixedSize") if $old->{fixedSize}[1] && !$p->{fixedSize}[1];
+          if ($val->($old, "digest") ne $val->($p, "digest")) {
+            # Only a FAIL against the new contract still blocks the recorded captures.
+            my $print = $g->{captures}[0] eq "null" ? "" : $val->($g->{captures}[1], "fingerprint");
+            my %failed = map { $val->($_, "captureDigest") => 1 } grep { $val->($_, "verdict") eq "FAIL"
+              && $val->($_, "contractDigest") eq $val->($p, "digest") && $val->($_, "fingerprint") eq $print } map { $_->[1] } @{$g->{runs}[1]};
+            $g->{failedCaptureDigests} = $A->([map { $S->($_) } sort keys %failed]);
+          }
         }
         $g->{contract} = $in;
       } elsif ($vop eq "set-captures") {

@@ -146,7 +146,8 @@ def _audited(repo, session, group_id, audit_id, waiver_id, request):
     source = sessions.find(context.resolve(repo), sessions.Selector(session=session, group=group_id or ""))
     entry = next((d for d in source.load().get("autoDecisions") or [] if d.get("id") == audit_id), None)
     return bool(entry) and (entry.get("category"), entry.get("recommendedChoice")) == (CATEGORY, token(waiver_id)) \
-        and entry.get("dedupeKey") == waiver_id and _plain((entry.get("visualWaiver") or {}).get("request")) == _plain(request)
+        and entry.get("dedupeKey") == waiver_id and entry.get("availableOptions") == options(waiver_id) \
+        and _plain((entry.get("visualWaiver") or {}).get("request")) == _plain(request)
 
 
 def _authority(repo, record, waiver_id, request, group, command, approval, session, pause_event):
