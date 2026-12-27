@@ -326,7 +326,8 @@ def apply_event_transition(record, event, *, publication=None):
     cmd = record["command"]
     action = "hold"
     if event["event"] in ("stage.completed", "task.completed"):
-        state_obj = state.verify_success(record, event)
+        checked = {}
+        state_obj = state.verify_success(record, event, out=checked)
         record.pop("activating", None)
         record.pop("pauseKind", None)
         if event["event"] == "stage.completed":
@@ -345,7 +346,7 @@ def apply_event_transition(record, event, *, publication=None):
                 if not record["direct"]:
                     require(state_obj["crState"]["reviewedBaseSha"] == tip, "stale review base")
                 require(publication == dict(expected, targetHead=tip), "mismatched remote PR observation")
-                record["completedPublication"] = {"prUrl": expected["url"], "head": event["head"]}
+                record["completedPublication"] = {"prUrl": expected["url"], "head": event["head"], **checked}
             else:
                 require(publication is None, "unexpected remote delivery")
                 record.pop("completedPublication", None)

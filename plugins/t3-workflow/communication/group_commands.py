@@ -502,10 +502,15 @@ def verify_merge_gate(repo, *, group_id, command_id, pr_observation,
             (pr_observation.get("ciAllRequiredPassed") is not True, "required_ci_not_passed"),
         )
         reasons = [msg for failed, msg in checks if failed]
+        from visualgate import gate
+        visual = gate.merge_hold(repo, group, cmd, pr_observation)
+        if visual:
+            reasons.append(visual[0])
         if reasons:
             cmd.update(status="held", holdReasons=reasons, heldAt=now_iso())
             return {"allowed": False, "action": "hold", "reasons": reasons,
-                    "expectedHeadSha": expected_head, "decisionAuditId": cmd.get("decisionAuditId")}
+                    "expectedHeadSha": expected_head, "decisionAuditId": cmd.get("decisionAuditId"),
+                    **({"visualGateNext": visual[1]} if visual else {})}
         return {"allowed": True, "action": "merge", "expectedHeadSha": expected_head, "commandId": command_id}
 
 

@@ -9,6 +9,7 @@ import time
 
 from communication import state
 from communication.contracts import decode, encode
+from communication.group_store import find_groups, load_verified_frozen_command
 from communication.store import peek
 
 from . import fingerprint, judge, waiver
@@ -330,7 +331,7 @@ def accepted(result):
     return {"status": result["status"], **proof, "fingerprint": result["fingerprint"]}
 
 
-# Group entries. The merge check needs to know which tasks were launched with the gate.
+# Merge evidence. A merge uses only the verdict that a receipt stored in the flow record, never a worktree.
 
 def _repository(url):
     match = re.fullmatch(r"(?:[a-z+]+://[^/]+/|(?:[^/@:]+@)?[^/:]+:)([^/]+/[^/]+?)(?:\.git)?/?", url)
@@ -353,3 +354,59 @@ def entry_fields(repo, command, payload):
     except ValueError:
         url = ""
     return {"visualGateVersion": 1, "sourceRepository": _repository(url)}
+
+
+def launched_with_gate(repo, group):
+    """Tasks of a group that can be gated, from the group file and the frozen commands."""
+    found = list(group.get("historicalVisualGates") or [])
+    commands = group.get("commands") or {}
+    sources = {e["taskId"]: e["sourceRepository"] for e in commands.values() if e.get("visualGateVersion")}
+    for task, source_repository in sources.items():
+        launch = commands.get(((group.get("tasks") or {}).get(task) or {}).get("launchCommandId")) or {}
+        if launch.get("status") not in ("dispatched", "completed", "reconcile_required"):
+            try:
+                if not peek(repo, group["groupScopeId"], task):
+                    continue  # Never prepared, so it cannot own a PR.
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        frozen = load_verified_frozen_command(repo, group["groupId"], launch["commandId"], launch["digest"])
+        found.append({"groupId": group["groupId"], "groupScopeId": group["groupScopeId"], "taskId": task,
+                      "branch": frozen["payload"]["branch"], "sourceRepository": source_repository})
+    return found
+
+
+def _publications(record, url):
+    entries = [record.get("completedPublication"), record.get("reportedPublication"), *(record.get("settledPublications") or [])]
+    return [e for e in entries if e and url and e.get("prUrl") == url]
+
+
+def merge_hold(repo, group, command, observation):
+    """(reason, next step) that stops this merge, or None."""
+    groups = find_groups(repo, target_ref=group["targetRef"])
+    gated = {(c["groupScopeId"], c["taskId"]): c for g in groups for c in launched_with_gate(repo, g)}
+    if not gated:
+        return None
+    records = {}
+    for key in {*gated, *((g["groupScopeId"], task) for g in groups for task in g.get("tasks") or {})}:
+        try:
+            records[key] = peek(repo, *key)
+        except (OSError, ValueError, KeyError, TypeError):
+            records[key] = {}
+    url, mine = observation.get("prUrl"), (group["groupScopeId"], command["taskId"])
+    named = {key for key, record in records.items() if _publications(record, url)}
+    repository, branch = (str(observation.get(k) or "").strip() for k in ("headRepository", "headBranch"))
+    if not named and not (repository and branch):
+        return "pr_source_missing", "observe the PR again with headRepository (owner/name) and headBranch"
+    same_source = {key for key, c in gated.items() if branch.removeprefix("refs/heads/") == c["branch"]
+                   and repository.casefold() == c["sourceRepository"].casefold()} if repository and branch else set()
+    unreadable = sorted(key[1] for key in gated if not records[key] and (key == mine or key in same_source))
+    if unreadable:
+        return "visual_gate_record_unreadable", "restore the flow record of " + ", ".join(unreadable)
+    owners = {key for key in gated if records[key].get("visualGate") and (key == mine or key in (named or same_source))}
+    if owners - {mine}:
+        return "visual_gate_task_mismatch", "submit pr.merge for the owning task " + ", ".join(sorted(k[1] for k in owners - {mine}))
+    if not owners or any(e.get("head") == command["expectedHeadSha"] and (e.get("visual") or {}).get("status") in OPEN[1:]
+                         for e in _publications(records[mine], url)):
+        return None
+    return ("visual_gate_evidence_unavailable", "run t3-flow.py result --pr-published --deliver in the worktree of "
+            f"{mine[1]} at this commit, and let the Dispatcher accept the receipt")

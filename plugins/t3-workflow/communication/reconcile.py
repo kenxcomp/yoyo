@@ -783,6 +783,9 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
                                     "prUrl": receipt["prUrl"], "head": receipt["head"],
                                     "recordedAt": now_iso(),
                                 }
+                                if rec.get("visualGate"):
+                                    settled_entry["visual"] = gate.accepted(
+                                        gate.require_open(rec["worker"], receipt["head"], "publish", rec))
                                 rec.setdefault("settledPublications", []).append(settled_entry)
                                 rec["reportedPublication"] = dict(settled_entry)
                                 rec["pendingGroupConvergence"] = conv
