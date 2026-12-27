@@ -100,6 +100,29 @@ class Telling(HubFixture):
         found = self.expect("evidence_required", "route", "--lead", NEW, "--group", self.gid, repo=self.other)
         self.assertEqual(found["items"][0]["answer"], answer)
 
+    def test_a_correction_sees_what_happened_before_the_lock(self):
+        self.edit(self.gid, lambda record: record.setdefault("decisions", {}).update(pick={"status": "open"}), self.other)
+        self.publish(self.gid, envelope("decision", options=["JSON", "CSV"], decision="pick"))
+        claim = self.accept("accepted", "--group", self.gid, *self.local("The first", "--option", 1))
+        before, read = self.state(), wire.answer
+
+        def meanwhile(change):
+            def answer(path):
+                self.edit(self.gid, change, self.other)
+                return read(path)
+            return patch.object(wire, "answer", answer)
+
+        with meanwhile(lambda record: record["commands"].update({claim["commandPrefix"] + "1": {"status": "pending"}})):
+            late = self.accept("in_progress", "--group", self.gid, *self.local("No, CSV", "--option", 2))
+        self.assertEqual(late["answer"], claim["answer"])
+        self.edit(self.gid, lambda record: record["decisions"]["pick"].update(status="resolved"), self.other)
+        self.accept("in_progress", "--group", self.gid, *self.local("No, CSV", "--option", 2))
+        self.edit(self.gid, lambda record: record["decisions"]["pick"].update(status="open"), self.other)
+        with meanwhile(lambda record: (record["commands"].clear(), record["decisions"]["pick"].update(
+                status="resolved"))):
+            self.accept("decision_closed", "--group", self.gid, *self.local("No, CSV", "--option", 2))
+        self.assertEqual(self.state(), before)
+
     def test_an_option_never_hides_a_refusal(self):
         other = self.coordinator(target="main", stream="docs", lead=NEW)
         self.publish(self.gid, envelope("notice"))
@@ -138,7 +161,7 @@ class Limits(Confirming):
         self.assertLessEqual(len(message("x" * room)), wire.READ_LIMIT)
         # Escapes count in the JSON line, and an emoji is two units for T3.
         for text in ("x" * (room + 1), '"' * (room - 100), "\U0001f600" * (room - 100)):
-            with self.assertRaisesRegex(ValueError, "does not fit into one message"):
+            with self.assertRaisesRegex(ValueError, "do not fit into one message"):
                 message(text)
 
     def test_a_message_that_is_too_long_changes_nothing(self):
@@ -148,7 +171,7 @@ class Limits(Confirming):
         long = '"' * 7000
         said = self.hub.user(long)
         before = self.state()
-        with self.assertRaisesRegex(ValueError, "does not fit .* coordinator thread"):
+        with self.assertRaisesRegex(ValueError, "do not fit .* coordinator thread"):
             self.reply("ready", label, (said, long))
         self.assertEqual(self.state(), before)
 
@@ -158,17 +181,35 @@ class Limits(Confirming):
         for words in ("x" * 9500, '"' * 7000, "\U0001f600" * 5000):
             with self.assertRaises(ValueError) as raised:
                 self.ask("none", words, "--project", PROJECT_B)
-            self.assertIn("does not fit into one message", str(raised.exception))
+            self.assertRegex(str(raised.exception), "do not fit into one message.*Nothing was stored either")
             self.assertNotIn("coordinator thread", str(raised.exception))
         self.assertEqual(self.state(), before)
-        asked = self.ask("none", "x" * 8100, "--project", PROJECT_B)
+
+    def longest(self):
+        """The most characters of a new requirement that are accepted."""
+        low, high = 1, wire.READ_LIMIT
+        while high - low > 1:
+            middle = (low + high) // 2
+            try:
+                wire.check_requirement([{"text": "x" * middle}], None)
+                low = middle
+            except ValueError:
+                high = middle
+        return low
+
+    def test_the_longest_requirement_can_still_be_confirmed(self):
+        self.start()
+        asked = self.ask("none", "x" * self.longest(), "--project", PROJECT_B)
         self.hub.says(asked["text"])
-        said, before = self.hub.user("Yes " + "y" * 1500), self.state()
-        with self.assertRaisesRegex(ValueError, "does not fit"):
-            self.as_hub("ready", "request", "--continue", asked["label"], *self.quotes((said, "Yes " + "y" * 1500)),
+        long = "Yes " + "y" * 3000
+        said, before = self.hub.user(long), self.state()
+        with self.assertRaisesRegex(ValueError, "#1 is still open.*shorter answer.*dismiss #1"):
+            self.as_hub("ready", "request", "--continue", asked["label"], *self.quotes((said, long)),
                         "--projects", self.saved(self.listing(self.rows())), "--choose", 1)
         self.assertEqual(self.state(), before)
-        self.assertEqual(self.confirm("ready", asked["label"])["hostCall"]["tool"], "t3_thread_launch")
+        sent = self.confirm("ready", asked["label"])
+        self.assertEqual(sent["hostCall"]["tool"], "t3_thread_launch")
+        self.assertLessEqual(len(sent["hostCall"]["args"]["message"]), wire.READ_LIMIT)
 
 
 class Requesting(Confirming):

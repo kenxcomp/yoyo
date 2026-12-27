@@ -64,7 +64,7 @@ def _new(args, state, talk, quotes):
         return _ordered(state, row, talk.run)
     said = replies.Statement(talk, quotes)
     if row is None:
-        wire.check_requirement({"quotes": quotes, "context": context})
+        wire.check_requirement(quotes, context)
         # The requirement is on disk before anything else can fail.
         with store.change() as state:
             registry.fence(state, args)
@@ -104,7 +104,6 @@ def _continue(args, state, talk, quotes):
     else:
         chosen.update(_named_slot(args, said, chosen), group=None, confirmed=True)
     row = {**row, "quotes": [*row["quotes"], *said.rows]}
-    wire.check_requirement(row)
     return Case(args, talk, label, row, chosen, statement).run()
 
 

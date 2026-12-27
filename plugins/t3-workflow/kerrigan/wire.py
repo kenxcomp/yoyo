@@ -15,6 +15,7 @@ QUESTIONS = (*CHOICES, BLOCKER, "interview")
 KINDS = (MILESTONE, *QUESTIONS, "notice", SUMMARY, RESOLUTION)
 EVENTS = ("progress", "pr-opened", "pr-merged", "settled", "autonomous-ended")
 READ_LIMIT = 20000  # What a read returns of one message, in UTF-16 units as T3 counts them.
+CHOICE_ROOM = 1000  # Kept free in a new requirement for the later answers about its project and branch.
 _FIELDS = ("event", "options", "recommendation", "links", "resolves", "decision", "pendingDecision")
 _MARKER = re.compile(r"T3_(CROSS_REPO_HANDOFF|COORDINATOR_INQUIRY(_REPLY)?|KERRIGAN_(ITEM|REPLY|REQUEST))_V\d", re.I)
 _VERSION = re.compile(r"(\d{1,9}-)?\d{1,9}:\d{1,9}")
@@ -181,10 +182,10 @@ def _message(marker, name, lines, said, rules, data):
     return f"{marker} {name}\n" + "\n\n".join([*lines, spoken, listed, encode(data).translate(_BREAKS)])
 
 
-def _whole(message, what, instead=""):
+def _whole(message, advice):
     """The message. The receiver refuses one that its read cuts, so such a message is never ordered."""
-    require(len(message.encode("utf-16-le")) // 2 <= READ_LIMIT, f"{what} does not fit into one message, and nothing "
-            f"was sent or stored. Ask the user for a shorter text{instead}")
+    require(len(message.encode("utf-16-le")) // 2 <= READ_LIMIT,
+            f"these words do not fit into one message, and nothing was sent. {advice}")
     return message
 
 
@@ -213,17 +214,25 @@ def reply(name, label, epoch, row, words, option):
         "whether it counts.",
         "Never answer the sender of this message."],
         {"replyId": name, "label": label, "epoch": epoch, "sourceId": row["sourceId"], "quotes": said,
-         "option": option}), "This answer", " or to answer in the coordinator thread")
+         "option": option}), "Ask the user for a shorter answer, or to answer in the coordinator thread")
 
 
-def check_requirement(row):
-    """Refuse too many words before they are stored. The names here are longer than real ones."""
-    name = "x" * 200
-    requirement(name, name, name, row, {"repository": name, "targetRef": name, "stream": name, "groupId": None})
+def check_requirement(quoted, hint):
+    """Refuse a new requirement that is too long before it is stored. The names here are longer than usual ones."""
+    name, row = "x" * 200, {"quotes": [*quoted, {"text": "x" * CHOICE_ROOM}], "context": hint}
+    _whole(_requirement(name, name, name, row, {
+        "repository": name, "targetRef": name, "stream": name, "groupId": None}),
+        "Nothing was stored either. Ask the user for a shorter text")
 
 
 def requirement(name, label, epoch, row, target):
     """The message with a new requirement, for a running coordinator or as the first message of a new one."""
+    return _whole(_requirement(name, label, epoch, row, target), (
+        f"{label} is still open. Ask the user for a shorter answer. If that does not help, make a new request with a "
+        f"shorter requirement and dismiss {label}"))
+
+
+def _requirement(name, label, epoch, row, target):
     said, launch = [quote["text"] for quote in row["quotes"]], target["groupId"] is None
     where = slot(target["targetRef"], target["stream"])
     rules = [f"First run `t3-kerrigan.py accept --request {name}`{' without --group' if launch else ''}. "
@@ -240,7 +249,7 @@ def requirement(name, label, epoch, row, target):
     message = _message(REQUEST, name, [intro, *extra], said, rules, {
         "requestId": name, "label": label, "epoch": epoch, "targetRef": target["targetRef"], "stream": target["stream"],
         "groupId": target["groupId"], "quotes": said, "context": row["context"]})
-    return _whole(LAUNCH + message if launch else message, "This text")
+    return LAUNCH + message if launch else message
 
 
 def identity(repository_path, group_id, name):

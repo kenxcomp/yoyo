@@ -4,7 +4,7 @@ import re
 from uuid import uuid4
 
 from communication.contracts import decode, digest, require
-from communication.group_store import find_group, group_transaction
+from communication.group_store import group_transaction
 from communication.state import common
 from crossrepo import discovery, guard, host
 from retirement import messages
@@ -255,17 +255,9 @@ def accept_reply(args):
         return _accepted(state, item, "accepted")
 
 
-def _has_commands(args):
-    """Whether a command already carries out the answer to this item. It is read before the state lock."""
-    require(args.group is not None, "--group is required")
-    group, (_kind, item) = find_group(".", group_id=args.group, strict=True), store.find(
-        store.read(), args.local, exact=True)
-    return bool(group and item.get("claimId") and inbox.commands(group, item))
-
-
 def accept_local(args):
     """Claim an item with words from the coordinator thread. The user may correct them until a command exists."""
-    words, started = [wire.answer(args.answer)], _has_commands(args)
+    words = [wire.answer(args.answer)]
     with _claiming(args) as (state, group, key):
         kind, item = store.find(state, args.local, exact=True)
         item = item if kind == ITEMS else None
@@ -273,8 +265,10 @@ def accept_local(args):
                 row["number"] == item["number"] and row["state"] == store.ACCEPTED for row in state[REPLIES]):
             if (item["answer"]["quotes"], item["answer"]["option"]) == (words, args.option):
                 return _accepted(state, item, "already_accepted")
-            if started:
-                return _accepted(state, item, "in_progress")
+            if inbox.commands(group, item):
+                return _accepted(state, item, "in_progress")    # Also when that command has closed the decision.
+            if inbox.closed_decision(group, item):
+                raise Stop(store.DECISION_CLOSED)
             item["answer"] = _answer(item, words, args.option)
         else:
             _claim(state, group, key, item, words, args.option)

@@ -5,7 +5,7 @@ import time
 
 from communication.contracts import digest, encode, require
 from communication.group_store import (
-    GROUPS_DIR_NAME, TERMINAL_DECISION_STATUSES, commands_dir, find_group, group_slot_key, read_private_json,
+    GROUPS_DIR_NAME, TERMINAL_DECISION_STATUSES, find_group, group_slot_key, read_private_json,
     repo_groups_lock,
 )
 from communication.state import common
@@ -86,7 +86,8 @@ def commands(group, item):
     prefix, rows = command_prefix(item), group.get("commands") or {}
     found = [{"commandId": name, "state": "admitted", "status": row.get("status")}
              for name, row in rows.items() if name.startswith(prefix)]
-    for path in sorted(commands_dir(".").glob(f"{group['groupId']}-{prefix}*.json")):
+    folder = Path(item["source"]["repository"], GROUPS_DIR_NAME, "commands")
+    for path in sorted(folder.glob(f"{group['groupId']}-{prefix}*.json")):
         name = path.stem[len(group["groupId"]) + 1:]
         if name not in rows:
             frozen = read_private_json(path)

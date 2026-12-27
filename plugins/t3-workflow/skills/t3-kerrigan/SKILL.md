@@ -80,8 +80,7 @@ For work that belongs to no open item, run `request` with the user's words as qu
   user's choice, run `request --continue`. A new coordinator always needs the user's confirmation of the branch.
 - `launch_pending`: name the earlier request. The user waits or dismisses it.
 
-If an error says that the text does not fit into one message, ask the user for a shorter one and run the command again
-with it. Nothing was stored.
+If an error says that the words do not fit into one message, tell the user and follow the advice in the error.
 
 For a request that broke off without a `text`, run `request --continue LABEL` alone when the user wants to go on.
 
