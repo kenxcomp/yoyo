@@ -43,7 +43,9 @@ def parse_receipt(text):
         data = decode(fenced[0] if fenced else text or "")
     except (ValueError, RecursionError):
         return None
-    if not isinstance(data, dict) or set(data) != {*LISTS, *TEXTS, *FLAGS}:
+    # The list of build outputs is accepted for the Workers of a newer skill text. Nothing here checks it.
+    outputs = data.pop("buildOutputs", []) if isinstance(data, dict) else None
+    if not isinstance(outputs, list) or set(data) != {*LISTS, *TEXTS, *FLAGS}:
         return None
     valid = (all(isinstance(data[name], str) and data[name].strip() for name in TEXTS)
              and all(isinstance(data[name], bool) for name in FLAGS)

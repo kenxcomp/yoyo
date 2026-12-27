@@ -4,7 +4,7 @@ from functools import cached_property
 import os
 import re
 
-from communication import continuation
+from communication import cleanup_correction, continuation
 from communication.contracts import validate
 from communication.group_store import read_private_json, receipts_dir
 from sidebar import archive, layout
@@ -346,6 +346,20 @@ class Unit:
         except (ValueError, OSError, RecursionError):
             return None
         return data if data["workerThreadId"] == item.key[1] and data.get("taskId") in (None, item.task_id) else None
+
+    def refused_receipts(self, item):
+        """The readable receipts of the refused cleanup runs of the task's intent."""
+        found = []
+        paths = cleanup_correction.refused_receipts(self.local.cwd, item.group["groupId"], item.use.intent) \
+            if item.group and item.use else []
+        for path in paths:
+            try:
+                data = read_private_json(path)
+                validate("group-cleanup-receipt", data)
+            except (ValueError, OSError, RecursionError):
+                continue
+            found.append(data)
+        return found
 
     @cached_property
     def children(self):

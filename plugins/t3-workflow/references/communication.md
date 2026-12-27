@@ -125,18 +125,26 @@ When operating under a Project Group (`t3-branch-coordinator` Main Window + `t3-
 - **Grouped `v2` Isolation & Dual-Track Fencing (`I-3`, `I-10`)**:
   - Grouped `t3-flow-v1` records use `version: 2` (`groupId`, `groupScopeId`, `targetRef`, `writerRole: "dispatcher"`), causing frozen `v1` CLI to fail closed.
   - All grouped `prepare|bind|consume` calls require `--coordinator "$GROUP_SCOPE_ID" --group "$GROUP_ID" --dispatcher-thread "$DISPATCHER_THREAD_ID" --epoch "$EPOCH"`. Command-driven writes (`task.launch`, `--approve-plan`, `--resolution`) additionally require `--command-id "$COMMAND_ID"`; event/silent-stage writes (`bind`, `consume`, authorized silent Stage 2/3 `prepare`) do NOT require a Main-Window command.
-  - Global lock order enforced at runtime: `project_enable -> autonomous_session -> repo_groups -> group -> task -> standing_rules -> standard_evidence`. `enable`, ungrouped and CR standing decisions take `project_enable`; a group permit does not ([standing-rules.md](standing-rules.md), section 5).
+  - Global lock order enforced at runtime: `workflow_state -> project_enable -> autonomous_session -> repo_groups -> group -> task -> standing_rules -> standard_evidence`. `enable`, ungrouped and CR standing decisions take `project_enable`; a group permit does not ([standing-rules.md](standing-rules.md), section 5). Only a cleanup settlement takes `workflow_state`, the lock of the state script, for at most 2 seconds.
 - **Single-Owner Worker Sidecars (`receipts/`)**:
   - `receipts/result-<groupId>-<taskDigest>-<request>.json`: written atomically under rank-4 request-slot lock `slot-*` by `t3-flow.py result` (stdout stays strict `event.schema.json`; `stderr` emits `T3_FLOW_DELIVERY_JSON=` with `[t3-report:...]` attestation; supports frozen archived `history[]` replay under `I-33`).
   - `receipts/cont-<groupId>-<taskDigest>-<opKeyHash16>.json`: independent human-direct continuation candidates published via `t3-flow.py result --human-direct --op-key <k>` (or replayed via `--receipt-id <rid>`), reconciled by active Dispatcher via `t3-flow.py group reconcile` (`I-23`, `I-28`, `I-29`).
   - `receipts/pub-<groupId>-<taskDigest>-<key16>.json`: independent PR-published milestone receipts via `t3-flow.py result --pr-published`, settled into `t3-flow-v1.settledPublications[]` only after dual-gate local + authoritative remote verification (`I-30`).
   - `receipts/standard-<groupId>-<taskDigest>.json` (+ `.lock`): sole mutable evidence path for grouped Standard checkpoints.
-  - `receipts/cleanup-<groupId>-<commandId>.json` & `receipts/wake-ack-<groupId>-<receiptId>.json`: written by `group cleanup-receipt` and atomic `--deliver` / `group ack-wake`.
+  - `receipts/cleanup-<groupId>-<commandId>.json` & `receipts/wake-ack-<groupId>-<receiptId>.json`: written by `group cleanup-receipt` and atomic `--deliver` / `group ack-wake`. A refused cleanup receipt is moved to `receipts/refused-cleanup-<groupId>-<commandId>-<attempt>.json`.
 - **Atomic Delivery, Kill-Switch & Multi-Harness Stop Hook (`I-22`, `I-24`, `I-25`)**:
   - Producers support `--deliver` / `--no-send` and `group pending-deliveries --flush [--role lead|dispatcher]` (ACP primary transport; bare `t3` CLI lacking idempotency flags fails safe to `hostCall` + `ackCommand`; kill-switch precedence `--no-send` > `T3_FLOW_AUTO_DELIVER=0` > `~/.config/t3-workflow/reporting.json` / group `autoDeliver: false`).
   - Optional three-harness reporting `Stop` hook (`scripts/t3-reporting-guard.py`, installed independently via `install-skills.sh --hooks-only --reporting-hooks`) uses group-scoped 256-bit HMAC bind keys in `hook-state/bind-key-<groupId>.key` (zero token leakage into `board`/status/business JSON), 6 role-local self-dischargeable debts (`policy/stop_debt.py`), and a single-transaction `turnKey` budget breaker.
 - **Read-Only Drift, Optional Kenotex Signal & Watchdog (`I-31`)**: `group board --json` and `group watchdog --json` (unpaginated, skipping autonomous-mode groups; optional `references/watchdog-template.md`) run per-item fail-soft sidecar/worktree drift checks and optional Kenotex hints (`group bind-kenotex`, ≤1 `/health` probe & ≤2.0s cumulative command HTTP budget).
 - **Control Plane Subcommands**: `t3-flow.py group <bootstrap|bind-dispatcher|board|submit|claim|permit|verify-merge|complete|notify|pending-deliveries|freeze-cleanup|bind-cleanup|cleanup-receipt|settle-cleanup|remote-state|task-state|verify-task|wake|reconcile|ack-wake|bind-kenotex|watchdog|validate|canonicalize>`.
+
+## A settlement can ask for a correction
+
+The first `group settle-cleanup` for a completed run compares the receipt, the registered build outputs and the disk. If they
+do not agree, it answers `correct_receipt` instead of `organize_once`, and the task stays open. The Dispatcher sends the
+returned message to the same Worker and binds the new run. After three corrections it answers `correction_exhausted`, and the
+user decides. `retry_settle` means that a lock was busy or a record changed, and nothing was written. Fields, finding codes and
+limits: [build outputs](build-outputs.md), sections 4 and 5.
 
 ## Settlement closes the leftovers of a task
 

@@ -292,6 +292,11 @@ it.
   the task and `message` names the Dispatcher and what is missing. The Dispatcher must finish or reject the command, or
   deliver the milestone. The confirmation stays valid.
 
+A settlement that answers `correct_receipt` keeps the command open ([build outputs](build-outputs.md), section 5). The
+Dispatcher sends the correction to the Worker, so the answers above apply again, and `message` names the number of the
+correction. After the last one the answer is `halt` with `cleanup_failed`, because the user has to decide. The receipts of
+refused runs still count for the removed worktrees and branches in the summary.
+
 A command that is still open in a closed group can never finish. It gives `cleanup_failed`.
 
 A message that is queued in the Coordinator gives `wait` with `message_queued` before every step of phases A to C. The
@@ -336,7 +341,8 @@ followed by the receipt instructions. The Worker ends that run with one JSON obj
  "diskFreeSummary": "…", "summary": "…"}
 ```
 
-All fields are required and no other field is allowed. The receipt alone proves nothing: every removed worktree must be
+All fields are required. The only other field is the optional `buildOutputs`, the list of
+[build outputs](build-outputs.md), section 4. It is not checked here. The receipt alone proves nothing: every removed worktree must be
 gone from the disk and from Git's list, and the worktree must be cleaned. That means the expected HEAD, no changes and,
 with a workflow state, the stage `cleaned-up`, no open resource and nothing of the ownership manifest left that a
 cleanup removes, including Git's entry of a child worktree whose folder is gone. Otherwise the answer is

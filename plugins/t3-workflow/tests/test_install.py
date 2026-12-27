@@ -95,7 +95,7 @@ class Installation(unittest.TestCase):
         # Whole packages, so a module added later cannot be left out of the installer list.
         packages = [("t3-workflow", str(p.relative_to(PLUGINS / "t3-workflow")))
                     for pattern in ("standing/*.py", "autonomous_audit/*.py", "autonomous_audit/web/*", "webpanel/*.py",
-                                    "sidebar/*.py", "retirement/*.py", "inquiry/*.py", "kerrigan/*.py")
+                                    "sidebar/*.py", "retirement/*.py", "inquiry/*.py", "kerrigan/*.py", "buildoutputs/*.py")
                     for p in sorted((PLUGINS / "t3-workflow").glob(pattern))]
         self.assertTrue(packages)
         packages += [("t3-workflow", "scripts/t3-peer-inquiry.py"), ("t3-workflow", "references/peer-inquiry.md"),
@@ -157,6 +157,8 @@ class Installation(unittest.TestCase):
             ("t3-workflow", "policy/stop_debt.py"),
             ("t3-workflow", "policy/stop_guard.py"),
             ("t3-workflow", "policy/hook_installer.py"),
+            ("t3-workflow", "communication/cleanup_correction.py"),
+            ("t3-workflow", "references/build-outputs.md"),
             ("t3-workflow", "communication/continuation.py"),
             ("t3-workflow", "communication/reconcile.py"),
             ("t3-workflow", "communication/settlement.py"),

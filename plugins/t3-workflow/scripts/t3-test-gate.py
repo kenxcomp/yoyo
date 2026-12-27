@@ -78,6 +78,17 @@ def _command_from_args(args):
     return " ".join(shlex.quote(x) for x in rest), rest
 
 
+def _record_builds(result, argv=None, cwd=None):
+    """Register the output folders of an allowed command. Returns a warning or None and never fails."""
+    if not result.get("buildSegments"):
+        return None
+    try:
+        from buildoutputs import observe
+        return observe.record(result["buildSegments"] if argv is None else test_gate.build_segments(argv, cwd))
+    except Exception:
+        return None
+
+
 def cmd_hook(args):
     raw = sys.stdin.read()
     try:
@@ -116,7 +127,7 @@ def cmd_hook(args):
         )
 
     if result["allowed"]:
-        rc, out, err = test_gate.format_hook_response(harness, True)
+        rc, out, err = test_gate.format_hook_response(harness, True, notice=_record_builds(result))
         if out:
             print(out)
         return rc
@@ -143,7 +154,7 @@ def cmd_hook(args):
 def cmd_check(args):
     cmd_str, _ = _command_from_args(args)
     result = test_gate.evaluate_command(cmd_str, args.cwd)
-    public = {k: v for k, v in result.items() if k != "context"}
+    public = {k: v for k, v in result.items() if k not in ("context", "buildSegments")}
     if not result["allowed"]:
         ctx = result.get("context")
         if ctx and not args.dry_run:
@@ -237,6 +248,10 @@ def cmd_run(args):
         except ValueError as exc:
             sys.stderr.write(f"[T3_TEST_GATE_BLOCKED] {exc}\n")
             return BLOCK_EXIT_CODE
+
+    notice = _record_builds(result, *((final_spec["exec_argv"], final_spec["exec_cwd"]) if managed_final else ()))
+    if notice:
+        sys.stderr.write(notice + "\n")
 
     started = time.monotonic()
     exec_rc = 127

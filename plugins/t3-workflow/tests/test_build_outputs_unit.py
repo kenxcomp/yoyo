@@ -1,0 +1,1469 @@
+"""Unit tests of the build output registry, the settlement check and the disk audit."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.dont_write_bytecode = True
+
+from buildoutputs import audit, audit_text, detect, observe, paths, reconcile, register, scan  # noqa: E402
+from communication import (  # noqa: E402
+    cleanup_correction, contracts, group_commands, group_store, groups, state as snapshots, transport,
+)
+from policy import test_gate  # noqa: E402
+from retirement import execute, ledger, phases  # noqa: E402
+
+FLOW = ROOT / "scripts/t3-flow.py"
+STATE = ROOT / "scripts/t3-workflow-state.sh"
+GATE = ROOT / "scripts/t3-test-gate.py"
+OLD_ID, NEW_ID = "a" * 32, "b" * 32
+
+
+def row(path, disposition="active", kind="other", **more):
+    return {"path": str(path), "kind": kind, "disposition": disposition, **more}
+
+
+class Fixture(unittest.TestCase):
+    """A temporary HOME and one repository with a managed worktree."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tmp = Path(folder.name).resolve()
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "T3_WF_"))}
+        env.update(HOME=str(self.home), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        patch = mock.patch.dict(os.environ, env, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.repo = self.tmp / "repo"
+        self.git(self.tmp, "init", "-q", "-b", "main", str(self.repo))
+        self.commit(self.repo)
+        self.worktree = self.add_worktree("feat/one", "wt")
+        self.state("init")
+
+    def git(self, cwd, *args):
+        return subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.invalid", *args], cwd=cwd,
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, cwd, name="file"):
+        (cwd / name).write_text("x")
+        self.git(cwd, "add", ".")
+        self.git(cwd, "commit", "-qm", name)
+
+    def add_worktree(self, branch, name):
+        path = self.tmp / name
+        self.git(self.repo, "worktree", "add", "-q", "-b", branch, str(path), "main")
+        return path
+
+    def state(self, *args, cwd=None, code=0, env=None):
+        proc = subprocess.run(["bash", str(STATE), *args], cwd=cwd or self.worktree, capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, env={**os.environ, **(env or {})})
+        self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+        return proc.stdout
+
+    def git_dir(self, cwd=None):
+        return Path(self.git(cwd or self.worktree, "rev-parse", "--absolute-git-dir")).resolve()
+
+    def state_file(self, cwd=None):
+        return self.git_dir(cwd) / "t3-workflow-state.json"
+
+    def read(self, cwd=None):
+        return json.loads(self.state_file(cwd).read_text())
+
+    def edit(self, change, cwd=None):
+        data = self.read(cwd)
+        change(data)
+        self.state_file(cwd).write_text(json.dumps(data))
+
+    def rows(self, cwd=None):
+        return self.read(cwd)["ownership"]["buildOutputs"]
+
+    def upsert(self, record, *args, **options):
+        return self.state("upsert-build-output", "--json", json.dumps(record), *args, **options)
+
+    def expected(self, cwd=None):
+        data = self.read(cwd)
+        return "--expect-created-at", data["createdAt"], "--expect-build-root-id", data.get("buildRootId", "none")
+
+    def context(self, cwd=None, role="host", checkout=None):
+        cwd = cwd or self.worktree
+        return {"role": role, "stateFile": self.state_file(cwd), "state": self.read(cwd),
+                "info": {"worktreeRoot": checkout or cwd}}
+
+    def flow(self, *args, cwd=None, code=0):
+        proc = subprocess.run([sys.executable, "-B", str(FLOW), *args], cwd=cwd or self.worktree,
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+        return proc
+
+
+class ReaderTests(Fixture):
+    def test_state_validator(self):
+        full = row("/x", **{"class": "cache"}, platform="macos", role="derived-data", source="hook")
+        valid = [row("/x"), full, row("/x", **{"class": "evidence"})]
+        invalid = [{**full, "class": "other"}, row("/x", platform="macos"), row("/x", role="r"),
+                   row("/x", platform="Mac", role="r"), row("/x", platform="m", role="r" * 49),
+                   row("/x", source="user"), row("/x", extra=1), row("/x", **{"class": None})]
+        for record, code in [(r, 0) for r in valid] + [(r, 2) for r in invalid]:
+            with self.subTest(record=record):
+                self.edit(lambda data: data["ownership"].update(buildOutputs=[record]))
+                self.state("show", code=code)
+        self.edit(lambda data: data["ownership"].update(buildOutputs=[]))
+        for value, code in ((OLD_ID, 0), ("A" * 32, 2), ("a" * 31, 2), (1, 2)):
+            self.edit(lambda data: data.update(buildRootId=value))
+            self.state("show", code=code)
+
+    def test_receipt_contract(self):
+        receipt = {"version": 1, "groupId": "g", "commandId": "c", "workerThreadId": "w", "status": "verified",
+                   "worktreePath": "/w", "gitStatusClean": True, "removedWorktrees": [], "deletedBranches": [],
+                   "diskFreeSummary": "1 GB"}
+        entry = {"path": "/x", "disposition": "retained"}
+        good = [{}, {"buildOutputs": []}, {"buildOutputs": [entry] * 4096, "buildOutputsOmitted": 1},
+                {"correctionAttempt": 1}, {"buildOutputs": [
+                    {**entry, "reason": "locked", "reclaimedBytes": 0, "remainingBytes": 5, "measurement": "partial"}]}]
+        bad = [{"buildOutputs": [entry] * 4097}, {"buildOutputs": [{"path": "/x"}]}, {"buildOutputs": ["/x"]},
+               {"buildOutputs": [{**entry, "extra": 1}]}, {"buildOutputs": [{**entry, "disposition": "kept"}]},
+               {"buildOutputs": [{**entry, "remainingBytes": -1}]}, {"buildOutputs": [{**entry, "reason": " "}]},
+               {"buildOutputsOmitted": 0}, {"correctionAttempt": 0}, {"correctionAttempt": True}]
+        for more in good:
+            contracts.validate("group-cleanup-receipt", {**receipt, **more})
+        for more in bad:
+            with self.subTest(more=str(more)[:80]), self.assertRaises(ValueError):
+                contracts.validate("group-cleanup-receipt", {**receipt, **more})
+
+
+class PathTests(Fixture):
+    def test_script_and_package_resolve_paths_alike(self):
+        real = self.tmp / "real"
+        (real / "sub").mkdir(parents=True)
+        (self.tmp / "link").symlink_to(real)
+        (real / "up").symlink_to("../real/sub")
+        cases = {"link/build": "real/build", "real/./x//y/": "real/x/y", "link/up/../b": "real/b",
+                 "none/../real/ü ber": "real/ü ber"}
+        for spelling, target in cases.items():
+            with self.subTest(spelling=spelling):
+                self.assertEqual(paths.canonical(f"{self.tmp}/{spelling}"), f"{self.tmp}/{target}")
+                self.upsert(row(f"{self.tmp}/{spelling}"))
+                self.assertIn("RESULT=updated", self.upsert(row(f"{self.tmp}/{target}", kind="test-output")))
+        self.upsert(row("build/out"))
+        self.assertIn("RESULT=unchanged", self.upsert(row(self.worktree / "build/out")))
+        self.assertEqual([r["path"] for r in self.rows()], [*(f"{self.tmp}/{s}" for s in cases), "build/out"])
+
+    def test_platform_and_key(self):
+        cases = [((["platform=macOS,arch=arm64"], []), "macos"), ((["generic/platform=iOS"], []), "ios"),
+                 ((["platform=iOS Simulator,name=iPhone 17"], ["macosx"]), "ios-simulator"),
+                 (([], ["iphonesimulator26.2"]), "ios-simulator"), (([], ["macosx"]), "macos"),
+                 ((["id=123"], ["iphoneos"]), "ios"), ((["generic/platform=visionOS Simulator"], []), "visionos-simulator"),
+                 (([], []), None), ((["id=123"], []), None), (([None], ["macosx"]), None),
+                 ((["platform=macOS", "platform=iOS"], []), None), (([], ["/sdks/MacOSX.sdk"]), None),
+                 ((["platform=macOS", "generic/platform=macosx"], []), "macos")]
+        for (destinations, sdks), expected in cases:
+            with self.subTest(destinations=destinations, sdks=sdks):
+                self.assertEqual(paths.xcode_platform(destinations, sdks), expected)
+        self.assertIsNone(paths.output_key(None, "derived-data"))
+        self.assertEqual(paths.output_key("ios", "derived-data"), ("ios", "derived-data"))
+        first, second = (paths.output_key("ios", "r" * 48, path)[1] for path in ("/a", "/b"))
+        self.assertNotEqual(first, second)
+        self.assertTrue(paths.SLUG.fullmatch(first) and len(first) == 48 and first.startswith("r" * 39 + "-"))
+
+    def test_registered_folder(self):
+        state = self.read()
+        root = paths.managed_root(state)
+        key = {"platform": "macos", "role": "r"}
+        foreign = os.path.join(paths.base(), "x", OLD_ID, "macos__r")
+        state["ownership"]["buildOutputs"] = [
+            row("/no-key"), row("/done", "cleaned", **key), row("/proof", **key, **{"class": "evidence"}),
+            row(foreign, **key), row("/first", **key), row(f"{root}/macos__r", **key, **{"class": "cache"})]
+        self.assertEqual(paths.registered_folder(state, ("macos", "r")), "/first")
+        self.assertIsNone(paths.registered_folder(state, ("macos", "other")))
+
+    def test_protected_folders(self):
+        state = self.read()
+        root = paths.managed_root(state)
+        for name in (".codex/x", "Library/Developer/Xcode/DerivedData/App", ".t3/scratch/free"):
+            (self.home / name).mkdir(parents=True)
+        nested = self.tmp / "other/nested"
+        nested.mkdir(parents=True)
+        (nested / ".git").mkdir()
+        closed = ["/", self.home, self.home.parent, self.repo, self.repo / ".git/x", self.worktree, "/tmp", nested,
+                  self.home / ".codex/x", self.home / ".t3/userdata/x", self.home / "Library/Developer/Xcode/DerivedData",
+                  self.home / ".t3/scratch", paths.base(), os.path.dirname(root),
+                  os.path.join(paths.base(), "x", OLD_ID, "out")]
+        free = [root, f"{root}/a", self.worktree / "build", self.home / "Library/Developer/Xcode/DerivedData/App",
+                self.home / ".t3/scratch/free", self.tmp / "free"]
+        for path in closed + free:
+            with self.subTest(path=str(path)):
+                self.assertEqual(paths.is_protected(os.path.realpath(path), state), path in closed)
+        (self.worktree / "src").mkdir()
+        self.commit(self.worktree, "src/file")
+        self.assertTrue(paths.has_tracked_files(str(self.worktree / "src")))
+        self.assertFalse(paths.has_tracked_files(str(self.worktree / "build")))
+        self.assertFalse(paths.has_tracked_files(str(self.tmp / "free")))
+
+    def test_root_status(self):
+        state, git_dir = self.read(), self.git_dir()
+        root = Path(paths.managed_root(state))
+        status = lambda: paths.root_status(state, git_dir)[1]  # noqa: E731
+        self.assertEqual(paths.root_status({**{k: v for k, v in state.items() if k != "buildRootId"}}, git_dir),
+                         (None, "none"))
+        self.assertEqual(status(), "absent")
+        self.assertEqual(paths.create_root(state, git_dir), str(root))
+        marker = root / paths.MARKER
+        self.assertEqual((status(), marker.stat().st_mode & 0o777), ("proven", 0o600))
+        good = marker.read_bytes()
+        broken = {"mode": lambda: marker.chmod(0o644), "missing": marker.unlink, "empty": lambda: marker.write_text(""),
+                  "foreign": lambda: marker.write_text(good.decode().replace(str(self.worktree), "/other")),
+                  "link": lambda: (marker.rename(root / "m"), marker.symlink_to("m")),
+                  "checkout": lambda: (root.parent / ".git").mkdir()}
+        for name, damage in broken.items():
+            with self.subTest(name=name):
+                (root / "content").touch()
+                damage()
+                self.assertEqual(status(), "unproven")
+                with self.assertRaises(ValueError):
+                    paths.create_root(state, git_dir)
+                (root / "m").unlink(missing_ok=True)
+                marker.unlink(missing_ok=True)
+                marker.write_bytes(good)
+                marker.chmod(0o600)
+        (root.parent / ".git").rmdir()
+        self.assertEqual(status(), "proven")
+        root.rename(self.tmp / "moved")
+        root.symlink_to(self.tmp / "moved")
+        self.assertEqual(status(), "unproven")
+        root.unlink()
+        root.mkdir()
+        self.assertEqual(paths.create_root(state, git_dir), str(root))
+        # Only the home folder itself may be behind a symlink.
+        (self.tmp / "alias").symlink_to(self.home)
+        with mock.patch.dict(os.environ, HOME=str(self.tmp / "alias")):
+            self.assertEqual(paths.root_status(state, git_dir), (str(root), "proven"))
+
+
+class RowTests(Fixture):
+    def test_merge_table(self):
+        key = {"platform": "macos", "role": "r"}
+        cache, evidence = {"class": "cache"}, {"class": "evidence"}
+        hook = {**key, **cache, "source": "hook"}
+        # stored row, input, options, result or exit code, row after the write
+        table = [
+            (None, row("/x", **cache), [], "added", row("/x", **cache)),
+            (row("/x", **cache, **key), row("/x"), [], "unchanged", None),
+            (row("/x", **hook), row("/x"), [], "unchanged", None),
+            (row("/x", **hook), row("/x", "retained"), [], "updated", row("/x", "retained", **hook)),
+            (row("/x", **hook), row("/x", kind="test-output"), [], "updated",
+             row("/x", kind="test-output", **key, **cache)),
+            (row("/x", **hook), row("/x", **evidence), [], "updated", row("/x", **key, **evidence)),
+            (row("/x", **hook), row("/x", platform="ios", role="r"), [], "updated",
+             row("/x", **cache, platform="ios", role="r")),
+            (row("/x", "cleaned", **hook), row("/x", kind="test-output"), [], "preserved", None),
+            (row("/x", "retained"), row("/x"), [], "preserved", None),
+            (row("/x", "cleaned"), row("/x", "retained"), [], "updated", row("/x", "retained")),
+            (row("/x", "cleaned", **hook), row("/x"), ["--reopen"], "reopened", row("/x", **key, **cache)),
+            (row("/x"), row("/x"), ["--reopen"], "unchanged", None),
+            (row("/x", **evidence), row("/x", **cache), [], 2, None),
+            (row("/x", "cleaned", **evidence), row("/x", **cache), [], 2, None),
+            (row("/x"), row("/x", "cleaned"), ["--reopen"], 2, None),
+            (row("/x"), row("/x", source="hook"), [], 2, None),
+            (row("/x"), row("/x", platform="ios"), [], 2, None),
+            (row("/x"), row("/x", extra=1), [], 2, None),
+        ]
+        for stored, given, options, result, after in table:
+            with self.subTest(stored=stored, given=given, options=options):
+                self.edit(lambda data: data["ownership"].update(buildOutputs=[stored] if stored else []))
+                before = self.state_file().read_bytes()
+                output = self.upsert(given, *options, code=result if result == 2 else 0)
+                if after is None:
+                    self.assertEqual(self.state_file().read_bytes(), before)
+                else:
+                    self.assertEqual(self.rows(), [after])
+                if result != 2:
+                    self.assertEqual(output.splitlines()[-2:],
+                                     ["BUILD_OUTPUT_COUNT=1", f"BUILD_OUTPUT_RESULT={result}"])
+
+    def test_conditional_add(self):
+        expected = self.expected()
+        self.assertIn("RESULT=added", self.upsert(row("/x"), "--if-absent", *expected))
+        self.assertEqual(self.rows(), [row("/x", source="hook")])
+        self.assertIn("RESULT=unchanged", self.upsert(row("/x", "cleaned", kind="test-output"), "--if-absent", *expected))
+        self.edit(lambda data: data["ownership"]["buildOutputs"].append(row("//x")))
+        self.assertIn("RESULT=unchanged", self.upsert(row("/x"), "--if-absent", *expected))
+        self.upsert(row("/x", "retained"), code=2)
+        for name, value in (("createdAt", "other"), ("buildRootId", OLD_ID), ("stage", "cleaned-up")):
+            old = self.read()[name]
+            self.edit(lambda data: data.update({name: value}))
+            before = self.state_file().read_bytes()
+            self.upsert(row("/y"), "--if-absent", *expected, code=2)
+            self.state("ensure-build-root-id", *expected, code=2)
+            self.assertEqual(self.state_file().read_bytes(), before)
+            self.edit(lambda data: data.update({name: old}))
+        self.upsert(row("/y"), "--if-absent", code=2)
+
+    def test_foreign_roots(self):
+        foreign = os.path.join(paths.base(), "repo-000000000000", OLD_ID)
+        own = paths.managed_root(self.read())
+        (self.home / "alias").symlink_to(paths.base())
+        for path in (paths.base(), os.path.dirname(foreign), foreign, f"{foreign}/x", self.home / "alias/r" / OLD_ID):
+            for options in ([], ["--if-absent", *self.expected()]):
+                with self.subTest(path=str(path), options=options):
+                    self.upsert(row(path), *options, code=2)
+        self.upsert(row(f"{own}/x"))
+        self.edit(lambda data: data["ownership"].update(buildOutputs=[row(foreign)]))
+        self.assertIn("RESULT=updated", self.upsert(row(foreign, "retained")))
+        self.upsert(row(foreign), "--reopen", code=2)
+
+    def test_root_id_of_each_generation(self):
+        fake = self.tmp / "bin"
+        fake.mkdir()
+        (fake / "date").write_text("#!/bin/sh\necho 2026-01-01T00:00:00Z\n")
+        (fake / "date").chmod(0o755)
+        clock = {"PATH": f"{fake}:{os.environ['PATH']}"}
+        roots = set()
+        given = self.tmp / "init.json"
+        given.write_text(json.dumps({"buildRootId": OLD_ID}))
+        for _ in range(3):
+            self.state("init", "--force", "--file", str(given), env=clock)
+            self.assertEqual(self.read()["createdAt"], "2026-01-01T00:00:00Z")
+            roots.add(paths.managed_root(self.read()))
+        self.assertEqual(len(roots), 3)
+        self.assertNotIn(OLD_ID, "".join(roots))
+        self.state("patch", "--json", json.dumps({"buildRootId": OLD_ID}), code=2)
+        self.edit(lambda data: data.pop("buildRootId"))
+        expected = self.expected()
+        printed = self.state("ensure-build-root-id", *expected)
+        self.assertEqual(printed, f"BUILD_ROOT_ID={self.read()['buildRootId']}\n")
+        self.assertEqual(self.state("ensure-build-root-id", *self.expected()), printed)
+        self.state("ensure-build-root-id", *expected, code=2)
+
+    def test_lock_wait(self):
+        lock = self.git_dir() / "t3-workflow-state.lock"
+        with open(lock, "a+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            self.state("show", env={"T3_WF_LOCK_WAIT_MS": "50"})
+            self.upsert(row("/x"), env={"T3_WF_LOCK_WAIT_MS": "50"}, code=75)
+        self.upsert(row("/x"), env={"T3_WF_LOCK_WAIT_MS": "50"})
+        self.upsert(row("/x"), env={"T3_WF_LOCK_WAIT_MS": "x"}, code=2)
+
+    def test_approval_and_stage_card(self):
+        plain = self.read()
+        old = {k: v for k, v in plain.items() if k != "buildRootId"}
+        approved = snapshots.fingerprint(old)
+        self.assertEqual(approved, contracts.digest({k: v for k, v in old.items() if k not in ("updatedAt", "testGate")}))
+        hook = row("/x", source="hook", **{"class": "cache"})
+
+        def with_rows(*rows):
+            return {**plain, "ownership": {**plain["ownership"], "buildOutputs": list(rows)}}
+        self.assertEqual(snapshots.fingerprint(with_rows(hook)), approved)
+        for changed in (row("/x"), {**hook, "disposition": "cleaned"}, {**hook, "disposition": "retained"}):
+            self.assertNotEqual(snapshots.fingerprint(with_rows(changed)), approved)
+        card = snapshots.project(with_rows(row("/a"), row("/b", "cleaned"), row("/c", **{"class": "evidence"})), "stage2")
+        self.assertEqual(card["buildOutputs"], ["/a"])
+
+
+class RootCommandTests(Fixture):
+    def build_root(self, *args, cwd=None, code=0):
+        return self.flow("build-root", "--platform", "macos", "--role", "tests", *args, cwd=cwd, code=code)
+
+    def test_repeated_calls(self):
+        folder = self.build_root().stdout.strip()
+        self.assertEqual(folder, f"{paths.managed_root(self.read())}/macos__tests")
+        self.assertTrue(os.path.isdir(folder))
+        stored = row(folder, kind="derived-data", platform="macos", role="tests", source="hook", **{"class": "cache"})
+        self.assertEqual(self.rows(), [stored])
+        before = self.state_file().read_bytes()
+        self.assertEqual(self.build_root().stdout.strip(), folder)
+        self.assertEqual(self.state_file().read_bytes(), before)
+        self.build_root("--class", "evidence", "--kind", "test-output")
+        self.assertEqual((self.rows()[0]["class"], self.rows()[0]["kind"]), ("evidence", "test-output"))
+        self.build_root("--class", "cache", code=1)
+        self.build_root("--role", "No Slug", code=1)
+
+    def test_finished_row_and_renewal(self):
+        folder = self.build_root().stdout.strip()
+        self.upsert(row(folder, "cleaned", kind="derived-data"))
+        self.assertIn("--reopen", self.build_root().stderr)
+        self.assertEqual(self.rows()[0]["disposition"], "cleaned")
+        root = paths.managed_root(self.read())
+        Path(root, paths.MARKER).unlink()
+        self.assertIn("--renew", self.build_root(code=1).stderr)
+        renewed = self.build_root("--renew").stdout.strip()
+        self.assertFalse(renewed.startswith(root))
+        self.assertIn(row(root), self.rows())
+        # Rows of the old root can still be finished, but never reopened.
+        self.upsert(row(folder, "retained", kind="derived-data"))
+        self.upsert(row(folder, kind="derived-data"), "--reopen", code=2)
+
+    def test_state_of_an_older_version(self):
+        self.edit(lambda data: data.pop("buildRootId"))
+        self.assertTrue(self.build_root().stdout.startswith(paths.managed_root(self.read())))
+
+    def test_completed_host(self):
+        self.edit(lambda data: data.update(stage="completed"))
+        folder = self.build_root().stdout.strip()
+        groups = self.repo / ".git/t3-project-groups-v1/groups"
+        target = "refs/heads/main"
+        record = {"version": 1, "groupId": "g", "groupScopeId": "group-g", "targetRef": target, "leadThreadId": "l",
+                  "project": "p", "epoch": 1, "tasks": {"t": {"cleanupIntent": None}}}
+        path = groups / (group_store.group_slot_key(target) + ".json")
+        for intent, code in ((None, 0), ({"expectedWorktree": "/other"}, 0),
+                             ({"expectedWorktree": str(self.worktree)}, 1),
+                             ({"expectedWorktree": str(self.worktree), "status": "settled"}, 1)):
+            with self.subTest(intent=intent):
+                record["tasks"]["t"]["cleanupIntent"] = intent
+                group_store.atomic_write_json(path, record)
+                groups.parent.chmod(0o700)
+                proc = self.build_root(code=code)
+                self.assertEqual(proc.stdout.strip(), "" if code else folder)
+        path.write_text("{")
+        self.build_root(code=1)
+        path.unlink()
+        shared = self.repo / ".git"
+        data = {**ledger.new(shared, "t", None), "confirmation": {"id": "c"}}
+        ledger.save(shared, "t", data, expected=0)
+        self.build_root(code=1)
+        ledger.save(shared, "t", {**data, "completed": True}, expected=1)
+        self.build_root()
+        for change in ({"stage": "cleaned-up"}, {"stage": "completed", "taskBranch": "other"}):
+            self.edit(lambda data: data.update(change))
+            self.build_root(code=1)
+
+    def test_writes_are_bounded(self):
+        slow = self.tmp / "slow.sh"
+        slow.write_text("sleep 30 & echo $! > \"$HOME/pid\"; wait\n")
+        with mock.patch.object(register, "STATE_SCRIPT", slow):
+            started = time.monotonic()
+            with self.assertRaisesRegex(ValueError, "in time"):
+                register.Writer(self.context(), 1, 0.1).add("/x", "other")
+            self.assertLess(time.monotonic() - started, 10)
+        with self.assertRaises(ProcessLookupError):
+            for _ in range(100):
+                os.kill(int((self.home / "pid").read_text()), 0)
+                time.sleep(0.05)
+        with mock.patch.dict(os.environ, T3_WF_LOCK_HELD="1"), open(self.git_dir() / "t3-workflow-state.lock", "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(ValueError, "busy"):
+                register.Writer(self.context(), 30, 0.1).add("/x", "other")
+        other = self.add_worktree("feat/two", "wt2")
+        with self.assertRaisesRegex(ValueError, "another workflow state"):
+            register.Writer({**self.context(), "stateFile": self.state_file(other)}, 30, 1).add("/x", "other")
+        self.assertEqual(self.rows(), [])
+
+
+class DiskFixture(Fixture):
+    """A proven managed root at `self.root`, and one scan per check."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = Path(paths.create_root(self.read(), self.git_dir()))
+
+    def fill(self, path, size=20_000):
+        path = Path(path)
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "data").write_bytes(b"x" * size)
+        return path
+
+    def register(self, *rows):
+        self.edit(lambda data: data["ownership"].update(buildOutputs=list(rows)))
+
+    def compare(self, *entries, **receipt):
+        with scan.Scanner() as scanner:
+            disk = reconcile.read_disk(scanner, self.read(), self.git_dir())
+            return reconcile.compare(scanner, disk, {"buildOutputs": list(entries), **receipt})
+
+    def report(self, receipt=None):
+        with scan.Scanner() as scanner:
+            return reconcile.report(scanner, self.read(), self.git_dir(), receipt)
+
+    def block(self, body):
+        """Change functions of the scan child."""
+        (self.tmp / "site").mkdir(exist_ok=True)
+        (self.tmp / "site/sitecustomize.py").write_text("import os, time\n" + body)
+        patch = mock.patch.dict(os.environ, PYTHONPATH=str(self.tmp / "site"))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+
+def entry(path, disposition="retained", **more):
+    if disposition == "retained":
+        more.setdefault("reason", "in use")
+    return {"path": str(path), "disposition": disposition, **more}
+
+
+class ScanTests(DiskFixture):
+    def measure(self, *items, seconds=None):
+        with scan.Scanner(seconds) as scanner:
+            return scanner.ask({"op": "measure", **item} for item in items)
+
+    def test_sizes(self):
+        folder = self.fill(self.tmp / "out", 40_000)
+        whole = self.measure({"path": str(folder)})[0]
+        blocks = sum(os.lstat(item).st_blocks * 512 for item in (folder, folder / "data"))
+        self.assertEqual(whole, {"allocatedBytes": blocks, "complete": True})
+        os.link(folder / "data", folder / "again")
+        (folder / "link").symlink_to(self.fill(self.tmp / "large", 200_000))
+        self.assertLess(self.measure({"path": str(folder)})[0]["allocatedBytes"], blocks + 20_000)
+        self.fill(folder / "inner", 100_000)
+        first, second, rest = self.measure(
+            {"path": str(folder), "shared": True}, {"path": str(folder), "shared": True},
+            {"path": str(folder), "exclude": [str(folder / "inner")]})
+        self.assertGreater(first["allocatedBytes"], 100_000)
+        self.assertEqual(second["allocatedBytes"], 0)
+        self.assertLess(rest["allocatedBytes"], blocks + 20_000)
+
+    def test_entry_limit_and_shared_budget(self):
+        folder = self.fill(self.tmp / "many")
+        for index in range(20):
+            (folder / str(index)).touch()
+        source = Path(scan.__file__).read_text().replace("MAX_ENTRIES = 250_000", "MAX_ENTRIES = 30")
+        small = self.tmp / "scan_small.py"
+        small.write_text(source)
+        with mock.patch.object(scan, "__file__", str(small)):
+            item = {"path": str(folder), "budget": "b"}
+            self.assertEqual([size["complete"] for size in self.measure(item, item)], [True, False])
+            self.assertTrue(self.measure({"path": str(folder)})[0]["complete"])
+
+    def test_blocked_call_only_hides_its_item(self):
+        first, blocked, last = (self.fill(self.tmp / name) for name in ("a", "b", "c"))
+        self.block(f"real = os.scandir\ndef scandir(path='.'):\n"
+                   f"    if os.fspath(path) == {str(blocked)!r}: time.sleep(60)\n    return real(path)\n"
+                   "os.scandir = scandir\n")
+        started = time.monotonic()
+        sizes = self.measure(*({"path": str(path)} for path in (first, blocked, last)), seconds=30)
+        self.assertEqual([size and size["complete"] for size in sizes], [True, None, True])
+        self.assertEqual(self.measure({"path": str(blocked)}, seconds=1), [None])
+        self.assertLess(time.monotonic() - started, 30)
+
+    def test_dead_child(self):
+        self.block("os._exit(3)\n")
+        started = time.monotonic()
+        self.assertEqual(self.measure({"path": "/"}, {"path": "/"}), [None, None])
+        self.assertLess(time.monotonic() - started, scan.TOTAL_SECONDS)
+
+
+class FindingTests(DiskFixture):
+    def codes(self, *entries, **receipt):
+        return [(item["code"], item["path"]) for item in self.compare(*entries, **receipt).findings]
+
+    def test_rows(self):
+        there, gone = self.fill(self.tmp / "there"), self.tmp / "gone"
+        evidence, cache = {"class": "evidence"}, {"class": "cache"}
+        table = [
+            (row(there), [], ["row_mismatch", "missing_disposition"]),
+            (row(there, "cleaned"), [], ["row_mismatch", "missing_disposition"]),
+            (row(there, "retained", **cache), [], ["missing_disposition"]),
+            (row(there, "retained"), [entry(there)], []),
+            (row(there, "cleaned"), [entry(there, "deleted")], ["row_mismatch", "still_present"]),
+            (row(there, "cleaned"), [entry(there, "already_absent")], ["row_mismatch", "still_present"]),
+            (row(there, "retained"), [entry(there, reason=None)], ["missing_reason"]),
+            (row(there, "retained"), [entry(there), entry(f"{there}/")], ["contradictory_entry"]),
+            (row(there, "retained", **evidence), [], []),
+            (row(there, **evidence), [], ["row_mismatch"]),
+            (row(there, "cleaned", **evidence), [], ["row_mismatch"]),
+            (row(gone), [], ["row_mismatch", "missing_disposition"]),
+            (row(gone, "cleaned"), [], []),
+            (row(gone, "cleaned"), [entry(gone, "deleted")], []),
+            (row(gone, "cleaned"), [entry(gone, "deleted", remainingBytes=1)], ["contradictory_entry"]),
+            (row(gone, "retained"), [entry(gone)], ["contradictory_entry"]),
+        ]
+        for stored, entries, expected in table:
+            with self.subTest(stored=stored, entries=entries):
+                self.register(stored)
+                entries = [{k: v for k, v in item.items() if v is not None} for item in entries]
+                self.assertEqual([code for code, _path in self.codes(*entries)], expected)
+        # A deleted path that holds something that was kept.
+        inner = str(gone / "inner")
+        self.register(row(gone, "cleaned"), row(inner, "retained", **evidence))
+        self.assertEqual(self.codes(entry(gone, "deleted")), [("contradictory_entry", str(gone))])
+        self.register(row(gone, "cleaned"), row(inner, "cleaned"))
+        self.assertIn(("contradictory_entry", str(gone)), self.codes(entry(gone, "deleted"), entry(inner)))
+
+    def test_reasons_without_a_finding(self):
+        there, gone = self.fill(self.tmp / "there"), self.tmp / "gone"
+        table = [
+            ([row(there, "retained")], [entry(there)], None),
+            ([row(gone, "cleaned", **{"class": "evidence"})], [], "evidence_removed"),
+            ([row(gone, "retained")], [], "unverified_entries"),
+            ([], [entry("/not/registered")], "unverified_entries"),
+            ([], [entry("/not/registered", "deleted")], "unverified_entries")]
+        for rows, entries, reason in table:
+            with self.subTest(rows=rows, entries=entries):
+                self.register(*rows)
+                result = self.compare(*entries)
+                self.assertEqual((result.findings, result.reason), ([], reason))
+        self.assertEqual(self.compare(buildOutputsOmitted=1).reason, "unverified_entries")
+
+    def test_managed_root(self):
+        first, second = self.fill(self.root / "a", 60_000), self.fill(self.root / "b", 60_000)
+        with mock.patch.object(reconcile, "THRESHOLD_BYTES", 100_000):
+            self.assertEqual(self.codes(), [("unexplained_directory", str(self.root))])
+            self.assertEqual(self.codes(entry(first)), [])
+            self.assertEqual(self.codes(entry(self.root)), [])
+            self.fill(second, 120_000)
+            self.assertEqual(self.codes(), [("unexplained_directory", str(second))])
+            # A registered child explains neither its parent nor its siblings.
+            inner = self.fill(second / "inner", 10_000)
+            self.register(row(inner, "retained"))
+            self.assertEqual(self.codes(entry(inner)), [("unexplained_directory", str(second))])
+            (second / "data").rename(inner / "data")
+            self.assertEqual(self.codes(entry(inner)), [])
+            self.assertEqual(self.codes(entry(second, "deleted"), entry(inner)),
+                             [("still_present", str(second)), ("contradictory_entry", str(second))])
+            # An entry for the root covers its rows, which must be true all the same.
+            self.assertEqual(self.codes(entry(self.root)), [])
+            self.register(row(inner))
+            self.assertEqual(self.codes(entry(self.root)), [("row_mismatch", str(inner))])
+
+    def test_unproven_root_is_not_scanned(self):
+        self.fill(self.root / "a", 60_000)
+        (self.root / paths.MARKER).unlink()
+        with mock.patch.object(reconcile, "THRESHOLD_BYTES", 1):
+            self.assertEqual(self.codes(), [("root_unproven", str(self.root))])
+        result = self.compare(entry(self.root))
+        self.assertEqual((result.findings, result.reason), ([], "root_unproven"))
+        self.root.rename(self.tmp / "away")
+        result = self.compare()
+        self.assertEqual((result.findings, result.reason), ([], None))
+        self.assertEqual(self.codes(entry(self.root)), [("contradictory_entry", str(self.root))])
+
+    def test_unfinished_scan(self):
+        out = self.fill(self.tmp / "out")
+        child = self.fill(self.root / "child")
+        self.register(row(out, "retained"))
+        self.block(f"scan, stat = os.scandir, os.lstat\n"
+                   f"def scandir(path='.'):\n    if os.fspath(path) == {str(child)!r}: raise PermissionError(13, 'no')\n"
+                   f"    return scan(path)\n"
+                   f"def lstat(path, **more):\n    if os.fspath(path) == {str(out)!r}: raise PermissionError(13, 'no')\n"
+                   f"    return stat(path, **more)\nos.scandir, os.lstat = scandir, lstat\n")
+        self.assertEqual(self.codes(), [("missing_disposition", str(out)), ("scan_incomplete", str(out)),
+                                        ("scan_incomplete", str(child))])
+        result = self.compare(entry(out), entry(child))
+        self.assertEqual((result.findings, result.reason), ([], "unfinished"))
+        self.block("os.scandir = None\n")
+        self.assertIn(("scan_incomplete", str(self.root)), self.codes(entry(out)))
+
+    def test_too_many_outputs(self):
+        rows = [row(f"/none/{index}", "retained") for index in range(reconcile.MAX_ENTRIES + 1)]
+        self.register(*rows)
+        self.block("stat = os.lstat\ndef lstat(path, **more):\n"
+                   "    if os.fspath(path).startswith('/none/'): raise PermissionError(13, 'no')\n"
+                   "    return stat(path, **more)\nos.lstat = lstat\n")
+        for entries in ([], [entry(item["path"]) for item in rows[:reconcile.MAX_ENTRIES]]):
+            result = self.compare(*entries)
+            self.assertEqual((result.findings, result.reason), ([], "too_many_outputs"))
+            self.assertEqual((result.needed, result.unfinished), (len(rows), len(rows)))
+        self.register(row("/none/0"), *rows[1:])
+        self.assertTrue(self.compare().findings)
+        self.register(*rows[:-1])
+        self.assertTrue(self.compare().findings)
+        self.register(*rows)
+        self.fill(self.root / "a")
+        with mock.patch.object(reconcile, "THRESHOLD_BYTES", 1):
+            self.assertIn("unexplained_directory", [code for code, _path in self.codes()])
+
+
+class VerdictTests(DiskFixture):
+    def test_verdicts(self):
+        names = ("free", "proof", "kept", "locked", "shared", "outer")
+        out = {name: self.fill(self.tmp / "outputs" / name) for name in names}
+        (out["locked"] / ".kenotex-runner.lock").touch()
+        (self.tmp / "alias").symlink_to(out["free"])
+        self.fill(self.worktree / "tracked")
+        self.commit(self.worktree, "tracked/file")
+        evidence = {"class": "evidence"}
+        expected = {
+            str(out["free"]): None, str(self.tmp / "absent"): None, str(self.tmp / "alias"): "symlink",
+            str(out["proof"]): "evidence", str(out["proof"] / "inner"): "evidence", str(out["kept"]): "retained",
+            str(out["kept"] / "inner"): "retained", str(self.repo): "protected",
+            str(self.worktree / "tracked"): "git", str(out["locked"]): "locked", str(out["shared"]): "other_task",
+            str(out["outer"]): "other_task", str(self.root / "cache"): "other_task"}
+        self.register(*(row(path, **(evidence if path == str(out["proof"]) else {}),
+                            **({"disposition": "retained"} if path == str(out["kept"]) else {})) for path in expected))
+        other = self.add_worktree("feat/two", "wt2")
+        self.state("init", cwd=other)
+        # The code of step 1 could write a row into the root of another task.
+        self.edit(lambda data: data["ownership"].update(buildOutputs=[
+            row(out["shared"]), row(out["outer"] / "inner"), row(self.root / "cache")]), cwd=other)
+        damaged = self.add_worktree("feat/three", "wt3")
+        self.state_file(damaged).write_text("{")
+        with open(out["locked"] / ".kenotex-runner.lock") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            found = self.report()
+        self.assertEqual({item["path"]: item["reason"] for item in found["rows"]}, expected)
+        for item in found["rows"]:
+            self.assertEqual(item["verdict"], "keep" if item["reason"] else "candidate")
+            self.assertEqual(item["locked"], item["path"] == str(out["locked"]))
+        self.assertEqual(len(found["notes"]), 1)
+        self.assertFalse((out["free"] / ".kenotex-runner.lock").exists())
+        self.block("os.path.isdir = None\n")
+        self.assertEqual(self.report()["rows"][0]["reason"], "overlap_unknown")
+
+    def test_draft(self):
+        there, proof = self.fill(self.tmp / "there"), self.fill(self.tmp / "proof")
+        child = self.fill(self.root / "child")
+        self.register(row(there), row(self.tmp / "gone"), row(self.tmp / "done", "cleaned"),
+                      row(proof, "retained", **{"class": "evidence"}))
+        found = self.report()
+        self.assertEqual(found["draft"], {"buildOutputs": [
+            {"path": str(there), "disposition": "retained"}, {"path": str(self.tmp / "gone"), "disposition": "already_absent"},
+            {"path": str(child), "disposition": "retained"}]})
+        self.assertEqual([(c["path"], c["explained"], c["complete"]) for c in found["root"]["children"]],
+                         [(str(child), False, True)])
+        with mock.patch.object(reconcile, "MAX_ENTRIES", 2):
+            self.assertEqual([item["path"] for item in self.report()["draft"]["buildOutputs"]],
+                             [str(self.root), str(there)])
+            self.assertEqual(self.report()["draft"]["buildOutputsOmitted"], 1)
+
+    def test_command(self):
+        self.fill(self.root / "child")
+        self.register(row(self.tmp / "gone"))
+        receipt = {"version": 1, "groupId": "g", "commandId": "c", "workerThreadId": "w", "status": "verified",
+                   "worktreePath": str(self.worktree), "gitStatusClean": True, "removedWorktrees": [],
+                   "deletedBranches": [], "diskFreeSummary": "1 GB"}
+        path = self.tmp / "receipt.json"
+        path.write_text(json.dumps(receipt))
+        before = self.state_file().read_bytes()
+        plain = json.loads(self.flow("build-outputs").stdout)
+        self.assertEqual((plain["findings"], plain["root"]["status"]), ([], "proven"))
+        checked = json.loads(self.flow("build-outputs", "--receipt", str(path)).stdout)
+        self.assertEqual([item["code"] for item in checked["findings"]], ["row_mismatch", "missing_disposition"])
+        self.assertEqual(self.state_file().read_bytes(), before)
+        path.write_text("{}")
+        self.flow("build-outputs", "--receipt", str(path), code=1)
+
+
+class CorrectionTests(DiskFixture):
+    """The task `t` of one group with a frozen and claimed cleanup command `c`."""
+
+    def setUp(self):
+        super().setUp()
+        self.gid = groups.bootstrap(self.repo, target_ref="main", lead_thread="L", project="p")["groupId"]
+        groups.bind_dispatcher(self.repo, group_id=self.gid, dispatcher_thread="D")
+        self.owner = {"group_id": self.gid, "command_id": "c", "task_id": "t", "dispatcher_thread": "D", "epoch": 1}
+        self.freeze()
+
+    def freeze(self, payload=None):
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main", "commandId": "c", "op": "task.settle",
+            "authSource": "user-confirmed", "evidenceRef": "u", "taskId": "t", "workerThreadId": "w"},
+            payload={"worktreePath": str(self.worktree), **(payload or {})})
+        group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D", epoch=1, command_id="c")
+        group_commands.freeze_cleanup_intent(self.repo, worker_thread="w", expected_worktree=str(self.worktree),
+                                             **self.owner)
+
+    def intent(self):
+        return groups.find_group(self.repo, group_id=self.gid)["tasks"]["t"]["cleanupIntent"]
+
+    def bind(self, run):
+        return group_commands.bind_cleanup_run(self.repo, cleanup_run_id=run, **self.owner)
+
+    def receipt(self, *entries, attempt=None, **fields):
+        data = {"worktreePath": str(self.worktree), "gitStatusClean": True, "removedWorktrees": [],
+                "deletedBranches": [], "diskFreeSummary": "1 GB", "buildOutputs": list(entries), **fields}
+        if attempt:
+            data["correctionAttempt"] = attempt
+        return group_commands.write_cleanup_receipt(self.repo, group_id=self.gid, command_id="c", worker_thread="w",
+                                                    receipt_data=data)
+
+    def settle(self, run, status="completed", **options):
+        return group_commands.settle_cleanup(self.repo, run_id=run, run_status=status, run_idle=True, **self.owner,
+                                             **options)
+
+    def files(self):
+        return sorted(path.name for path in group_store.receipts_dir(self.repo).glob("*cleanup-*.json"))
+
+    def active(self):
+        return cleanup_correction.active_path(self.repo, self.gid, "c")
+
+    def refused(self, attempt):
+        return cleanup_correction.refused_path(self.repo, self.gid, "c", attempt)
+
+    def refuse(self, runs):
+        """Open one correction after the other, each by a run with an untrue row."""
+        self.register(row(self.tmp / "gone"))
+        for attempt, run in enumerate(runs):
+            self.bind(run)
+            self.receipt(attempt=attempt)
+            answer = self.settle(run)
+        return answer
+
+    def test_phase_table(self):
+        """Attempt n, active receipt, refused file of attempt n."""
+        for attempt in (0, 1):
+            intent = {"commandId": "c", "correctionAttempt": attempt}
+            for active, refused, expected in ((True, False, "reported"), (False, False, "waiting"),
+                                              (False, True, "refusing"), (True, True, None)):
+                with self.subTest(attempt=attempt, active=active, refused=refused):
+                    # The refused file of an earlier attempt says nothing about this one.
+                    for exists, path in ((attempt > 0, self.refused(0)), (active, self.active()),
+                                         (refused, self.refused(attempt))):
+                        path.parent.mkdir(exist_ok=True)
+                        path.touch() if exists else path.unlink(missing_ok=True)
+                    if expected:
+                        self.assertEqual(cleanup_correction.phase(self.repo, self.gid, intent), expected)
+                    else:
+                        with self.assertRaises(ValueError):
+                            cleanup_correction.phase(self.repo, self.gid, intent)
+
+    def test_call_table(self):
+        """Each call while correction 1 is open, first unbound and then bound."""
+        self.register(row(self.tmp / "gone"))
+        self.bind("r0")
+        stored = self.receipt()
+        self.assertEqual([item["code"] for item in stored["findings"]], ["row_mismatch", "missing_disposition"])
+        first = self.settle("r0")
+        self.assertEqual((first["action"], first["correctionAttempt"]), ("correct_receipt", 1))
+        self.assertEqual(first["correlationMarker"], f"[t3-cleanup:{self.gid}:c:fix-1]")
+        for text in (first["correlationMarker"], str(self.tmp / "gone"), "row_mismatch", "missing_disposition",
+                     str(FLOW), "correction 1", "t3-bind:cleanup"):
+            self.assertIn(text, first["authorizedMessage"])
+        self.assertNotIn("report-only", first["authorizedMessage"])
+        intent = self.intent()
+        self.assertEqual(intent["cleanupRunHistory"], [
+            {"runId": "r0", "attempt": 0, "receiptDigest": contracts.digest(stored["receipt"])}])
+        self.assertEqual((intent["cleanupRunId"], intent["organizePending"]), (None, False))
+        self.assertEqual(self.files(), [self.refused(0).name])
+
+        self.assertEqual(self.settle("r0"), first)
+        self.upsert(row(self.tmp / "gone", "cleaned"))
+        for call in (lambda: self.bind("r0"), lambda: self.settle("other"), self.receipt,
+                     lambda: self.receipt(attempt=2), lambda: self.receipt(attempt=1, cleanupRunId="r0")):
+            with self.assertRaises(ValueError):
+                call()
+        found = group_commands.bind_cleanup_run(self.repo, **self.owner, observed_messages=[
+            {"runId": "r0", "text": f"[t3-cleanup:{self.gid}:c]"}, {"runId": "r1", "text": first["authorizedMessage"]}])
+        self.assertEqual((found["bound"], found["cleanupRunId"]), (True, "r1"))
+        self.assertEqual(self.receipt(attempt=1)["findings"], [])
+        self.assertEqual(self.active().exists(), True)
+        with self.assertRaises(ValueError):
+            self.settle("r0")
+        self.assertEqual(self.settle("r1", "running")["action"], "await_run_completion")
+        accepted = self.settle("r1")
+        self.assertEqual((accepted["action"], accepted["buildOutputCheck"]["status"]), ("organize_once", "verified"))
+        self.assertEqual(accepted["buildOutputCheck"]["stateId"], self.read()["buildRootId"])
+        # A pending organize step and a finished settlement are never checked again.
+        self.register(row(self.tmp / "later"))
+        self.assertEqual(self.settle("r1")["organizeClientRequestId"], accepted["organizeClientRequestId"])
+        done = self.settle("r1", confirm_organized=True)
+        self.assertEqual((done["action"], done["buildOutputCheck"]), ("settled", accepted["buildOutputCheck"]))
+        self.assertEqual(done["refusedReceipts"], [str(self.refused(0))])
+        self.assertEqual(self.settle("r1")["action"], "already_settled")
+
+    def test_attempts_without_a_receipt(self):
+        self.bind("r0")
+        with self.assertRaisesRegex(ValueError, "missing cleanup sidecar receipt"):
+            self.settle("r0")
+        self.receipt()
+        self.assertEqual(self.settle("r0", "failed")["action"], "await_run_completion")
+        self.assertEqual(self.intent().get("correctionAttempt", 0), 0)
+        self.active().unlink()
+        self.refuse(["r0"])
+        self.bind("r1")
+        self.assertEqual(self.settle("r1")["correctionAttempt"], 2)
+        self.assertEqual(self.intent()["cleanupRunHistory"][1], {"runId": "r1", "attempt": 1, "receiptDigest": None})
+        self.bind("r2")
+        self.receipt(attempt=2)
+        self.assertEqual(self.settle("r2", "cancelled")["correctionAttempt"], 3)
+        self.assertEqual(self.files(), [self.refused(0).name, self.refused(2).name])
+
+    def test_limit(self):
+        answer = self.refuse(["r0", "r1", "r2", "r3"])
+        self.assertEqual(answer["action"], "correction_exhausted")
+        self.assertTrue(answer["findings"] and self.intent()["correction"]["exhausted"])
+        self.assertEqual((self.intent()["cleanupRunId"], self.active().exists()), ("r3", True))
+        opened = self.settle("r3", extension_evidence="user said so")
+        self.assertEqual((opened["action"], opened["correctionAttempt"]), ("correct_receipt", 4))
+        self.assertNotIn("exhausted", self.intent()["correction"])
+        self.assertEqual(self.settle("r3", extension_evidence="user said so"), opened)
+        self.bind("r4")
+        self.receipt(attempt=4)
+        self.assertEqual(self.settle("r4")["action"], "correction_exhausted")
+        self.upsert(row(self.tmp / "gone", "cleaned"))
+        self.assertEqual(self.settle("r4")["action"], "organize_once")
+        self.assertNotIn("exhausted", self.intent()["correction"])
+
+    def test_extension_needs_an_exhausted_correction(self):
+        self.register(row(self.tmp / "gone"))
+        self.bind("r0")
+        self.receipt()
+        with self.assertRaises(ValueError):
+            self.settle("r0", extension_evidence="early")
+        self.assertEqual(self.files(), [self.active().name])
+
+    def test_interrupted_refusal(self):
+        self.register(row(self.tmp / "gone"))
+        self.bind("r0")
+        self.receipt()
+        content = self.active().read_bytes()
+        with mock.patch.object(group_store, "atomic_write_json", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.settle("r0")
+        self.assertEqual((self.files(), self.active().read_bytes()), ([self.active().name], content))
+        # The process ended between the rename and the commit.
+        self.active().rename(self.refused(0))
+        with self.assertRaisesRegex(ValueError, "repeat settle-cleanup"):
+            self.receipt()
+        self.assertEqual(self.settle("r0")["correctionAttempt"], 1)
+        self.assertEqual(self.refused(0).read_bytes(), content)
+        self.bind("r1")
+        self.receipt(attempt=1)
+        self.active().rename(self.refused(1))
+        self.upsert(row(self.tmp / "gone", "cleaned"))
+        self.assertEqual(self.settle("r1")["action"], "organize_once")
+
+    def test_changes_during_the_check(self):
+        self.bind("r0")
+        self.receipt()
+        real = cleanup_correction.reconcile.check
+
+        def changed(change):
+            def check(*args):
+                found = real(*args)
+                change()
+                return found
+            return mock.patch.object(cleanup_correction.reconcile, "check", check)
+        changes = {"registry": lambda: self.upsert(row(self.tmp / "new")),
+                   "generation": lambda: self.state("init", "--force"),
+                   "reset": lambda: self.state_file().unlink(),
+                   "marker": lambda: Path(paths.managed_root(self.read()), paths.MARKER).unlink(),
+                   "receipt": lambda: self.receipt(summary="again")}
+        for name, change in changes.items():
+            with self.subTest(name=name):
+                self.state("init", "--force")
+                paths.create_root(self.read(), self.git_dir())
+                with changed(change):
+                    self.assertEqual(self.settle("r0")["action"], "retry_settle")
+                self.assertFalse(self.intent()["organizePending"])
+        self.state("init", "--force")
+        with changed(lambda: self.state("increment-test-blocked")):
+            self.assertEqual(self.settle("r0")["action"], "organize_once")
+
+    def test_no_state_write_passes_the_commit(self):
+        self.bind("r0")
+        self.receipt()
+        real, seen = group_store.atomic_write_json, []
+
+        def write(path, data):
+            short = {"T3_WF_LOCK_WAIT_MS": "50"}
+            self.upsert(row(self.tmp / "new"), env=short, code=75)
+            self.state("init", "--force", env=short, code=75)
+            self.state("reset", "--confirm", "--force", env=short, code=75)
+            seen.append(path)
+            real(path, data)
+        with mock.patch.object(group_store, "atomic_write_json", write):
+            self.assertEqual(self.settle("r0")["action"], "organize_once")
+        self.assertTrue(seen)
+
+    def test_busy_locks(self):
+        self.bind("r0")
+        self.receipt()
+        group_lock = next(group_store.groups_dir(self.repo).glob("*.lock"))
+        before = self.intent()
+        for path in (self.git_dir() / "t3-workflow-state.lock", group_lock):
+            with self.subTest(path=path.name), open(path, "a+") as handle, \
+                    mock.patch.object(cleanup_correction, "STATE_LOCK_SECONDS", 0.1):
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                self.assertEqual(self.settle("r0")["action"], "retry_settle")
+        self.assertEqual(self.intent(), before)
+
+    def test_named_exceptions(self):
+        self.bind("r0")
+        self.receipt()
+        # The state is damaged, missing, or not on this machine.
+        def check():
+            with group_store.group_transaction(self.repo, "main") as group:
+                group["tasks"]["t"]["cleanupIntent"].update(organizePending=False)
+            found = self.settle("r0")["buildOutputCheck"]
+            return found["status"], found["reason"], "stateId" in found
+        good = self.state_file().read_bytes()
+        self.state_file().write_text("{")
+        self.assertEqual(check(), ("unverified", "state_damaged", False))
+        self.state_file().unlink()
+        self.assertEqual(check(), ("skipped", "state_missing", False))
+        self.state_file().write_bytes(good)
+        self.worktree.rename(self.tmp / "moved")
+        self.assertEqual(check(), ("skipped", "worktree_missing", False))
+        (self.tmp / "moved").rename(self.worktree)
+        with mock.patch.object(cleanup_correction, "_is_local", return_value=False):
+            self.assertEqual(check(), ("skipped", "remote", False))
+        self.edit(lambda data: data.pop("buildRootId"))
+        self.assertEqual(check(), ("verified", None, False))
+
+    def test_only_declared_local_targets_are_checked(self):
+        def declared(target):
+            return SimpleNamespace(target=target)
+        cases = [("local-v2", None, True), ("local-direct-legacy", None, True), ("remote-legacy", None, False),
+                 ("remote-legacy", {"environmentId": "local"}, True), ("remote-legacy", {"environmentId": "x"}, False),
+                 ("non-shared-legacy", None, False)]
+        for mode, target, expected in cases:
+            self.assertEqual(cleanup_correction._is_local({"transportMode": mode}, declared(target)), expected)
+
+    def test_wake_needs_the_active_receipt(self):
+        self.bind("r0")
+        self.receipt()
+        sent = []
+
+        def deliver():
+            return transport.deliver_worker_wake(
+                self.repo, group_id=self.gid, task_id="t", receipt_id=f"cleanup-{self.gid}-c", receipt_digest="0" * 64,
+                wake_kind="cleanup", command_id="c", sender=lambda args: (sent.append(args), (False, "no"))[1])
+        self.register(row(self.tmp / "gone"))
+        self.assertEqual(self.settle("r0")["action"], "correct_receipt")
+        self.assertEqual((deliver()["status"], sent), ("superseded", []))
+
+    def test_report_only_message(self):
+        payload = {"command": {}, "payload": {"inputDigest": "x"}}
+        with mock.patch.object(cleanup_correction, "load_frozen_command", return_value=payload):
+            self.assertIn("report-only", self.refuse(["r0"])["authorizedMessage"])
+
+    def test_retirement_counts_and_joins_every_run(self):
+        self.refuse(["r0"])
+        self.bind("r1")
+        self.upsert(row(self.tmp / "gone", "cleaned"))
+        self.receipt(attempt=1)
+        first = json.loads(self.refused(0).read_text())
+        first.update(removedWorktrees=["/child"], deletedBranches=["tmp/x"])
+        group = groups.find_group(self.repo, group_id=self.gid)
+        item = SimpleNamespace(name="t", task_id="t", scope_name=self.gid, group=group,
+                               use=SimpleNamespace(intent=self.intent()))
+        view = SimpleNamespace(items=[item], runs={"t": "r1"}, subject="w", archived=False)
+        last = {**first, "removedWorktrees": ["/child", "/two"], "deletedBranches": []}
+        unit = SimpleNamespace(workers={"w": view}, proofs={}, sessions=[], cleanup_receipt=lambda _item: last,
+                               refused_receipts=lambda _item: [first],
+                               scope=SimpleNamespace(dispatchers=[], groups=[]))
+        data = {"plan": {"links": {}, "retained": [], "stays": []}, "deletedSchedules": [], "confirmation": {"id": "x"}}
+        facts = phases.summary_facts(unit, data)
+        self.assertEqual((facts["removedWorktrees"], facts["deletedBranches"]), (["/child", "/two"], ["tmp/x"]))
+        run = SimpleNamespace(unit=unit, data=data)
+        cleaned = next(value for value in vars(execute).values() if hasattr(value, "_cleaned"))._cleaned
+        self.assertEqual(cleaned(run, {self.gid: {"c": "t"}}), {"w": ["r0", "r1"]})
+
+
+class HookTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.seen = self.tmp / "seen"
+        tools = self.tmp / "tools"
+        tools.mkdir()
+        for name in ("swift", "xcodebuild", "build.sh"):
+            (tools / name).write_text(f"#!{sys.executable}\nimport json, os, sys\n"
+                                      f"open({str(self.seen)!r}, 'w').write(json.dumps([os.getcwd(), *sys.argv[1:]]))\n")
+            (tools / name).chmod(0o755)
+        os.environ["PATH"] = f"{tools}:{os.environ['PATH']}"
+        (self.worktree / "sub").mkdir()
+
+    def observe(self, command, cwd=None):
+        """(new rows, warning) without a process for the hook."""
+        before = len(self.rows())
+        result = test_gate.evaluate_command(command, str(cwd or self.worktree))
+        self.assertTrue(result["allowed"], result)
+        notice = observe.record(result.get("buildSegments", []))
+        return self.rows()[before:], notice or ""
+
+    def gate(self, *args, code=0, stdin="", cwd=None):
+        proc = subprocess.run([sys.executable, "-B", str(GATE), *args], cwd=cwd or self.worktree, input=stdin,
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+        return proc
+
+    def hook(self, command, harness="claude", **options):
+        payload = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(self.worktree)}
+        if harness == "antigravity":
+            payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": command}}, "cwd": str(self.worktree)}
+        return self.gate("hook", "--harness", harness, stdin=json.dumps(payload), **options)
+
+    def received(self):
+        cwd, *args = json.loads(self.seen.read_text())
+        for index, word in enumerate(args):
+            flag, _, value = word.partition("=")
+            if flag in detect.PATH_FLAGS:
+                return paths.canonical(value or args[index + 1], cwd)
+
+    def test_registered_path_is_the_received_path(self):
+        top = self.tmp / "out"
+        literal = [
+            f"swift build --build-path {top}/1", f'swift build --build-path "{top}/2 b"',
+            f"swift test --filter A --build-path '{top}/3$HOME'", f"swift build --scratch-path {top}/4\\ c",
+            f"swift build --scratch-path={top}/5", f'swift build --build-path="{top}/~6"',
+            "swift build --build-path rel/7", "cd sub && swift build --build-path 8",
+            "cd sub && true && swift build --build-path ../9 2>&1 | cat",
+            f"""sh -c "swift build --build-path '{top}/10 x'\"""", "bash -c 'cd sub && swift build --build-path 11'",
+            f"""sh -c 'sh -c "swift build --build-path {top}/12"'""", f"A=1 swift build \\\n --build-path {top}/13 # x",
+            f"xcodebuild -scheme A -derivedDataPath {top}/14 build", f"build.sh --output-dir {top}/15",
+            f"(swift build --build-path {top}/16)", f"echo $(swift build --build-path {top}/17)",
+            f"cd {self.worktree}; swift build --build-path 18", f"swift build --build-path {top}/a/../19",
+            f"sh -c 'sh -c \"swift build --build-path \\\"{top}/20\\\"\"'",
+        ]
+        expanded = [
+            "swift build --build-path $HOME/x", 'swift build --build-path "$HOME/x"', "swift build --build-path ~/x",
+            "swift build --build-path=~/x", f"swift build --build-path {top}/*", f"swift build --build-path {top}/{{a,b}}",
+            f"swift build --build-path $(echo {top}/x)", f"swift build --build-path `echo {top}/x`",
+            'sh -c "swift build --build-path $HOME/x"', "sh -c 'swift build --build-path $HOME/x'",
+            """sh -c "swift build --build-path '\\$HOME/x'\"""", f"eval 'swift build --build-path {top}/x'",
+            f"bash <<EOF\nswift build --build-path {top}/x\nEOF", f"V='swift build --build-path {top}/x'; sh -c \"$V\"",
+        ]
+        for command in literal:
+            with self.subTest(command=command):
+                rows, _ = self.observe(command)
+                subprocess.run(["bash", "-c", command], cwd=self.worktree, check=True, capture_output=True)
+                self.assertEqual([item["path"] for item in rows], [self.received()])
+        for command in expanded:
+            with self.subTest(command=command):
+                rows, notice = self.observe(command)
+                self.assertEqual(rows, [])
+                if "$V" not in command:
+                    self.assertEqual(notice.count("is not one literal path"), 1, notice)
+
+    def test_directories(self):
+        (self.tmp / "far/away").mkdir(parents=True)
+        os.symlink(self.tmp / "far/away", self.worktree / "link")
+        for command in ("cd $PWD/sub && swift build --build-path x", "cd link && cd .. && swift build --build-path x"):
+            self.assertEqual(self.observe(command)[0], [], command)
+        for command in ("cd sub; swift build --build-path x", "true || cd sub && swift build --build-path x",
+                        "cd sub && true; swift build --build-path x", "cd sub || true && swift build --build-path x",
+                        "cd sub && cd - && swift build --build-path x",
+                        "! cd sub && swift build --build-path x",
+                        "swift build --package-path sub --build-path x", "env -C sub swift build --build-path x",
+                        "eval cd sub && swift build --build-path x", "echo | cd sub && swift build --build-path x"):
+            with self.subTest(command=command):
+                rows, notice = self.observe(command)
+                self.assertEqual((rows, "directory that is not certain" in notice), ([], True), notice)
+        with mock.patch.dict(os.environ, CDPATH="/"):
+            self.assertEqual(self.observe("cd sub && swift build --build-path x")[0], [])
+            self.assertEqual(len(self.observe("cd ./sub && swift build --build-path x")[0]), 1)
+
+    def test_kinds_and_keys(self):
+        self.build_root = Path(self.flow("build-root", "--platform", "ios", "--role", "other").stdout.strip()).parent
+        table = [
+            ("xcodebuild -sdk iphonesimulator -derivedDataPath {}", "derived-data", "ios-simulator", "derived-data"),
+            ("xcodebuild -destination 'platform=macOS,arch=arm64' -derivedDataPath {}", "derived-data", "macos",
+             "derived-data"),
+            ("xcodebuild -scheme A -derivedDataPath {}", "derived-data", None, None),
+            ("swift test --filter A --build-path {}", "other", paths.swift_platform(), "swift-build"),
+            ("bash scripts/build.sh --output-dir {}", "test-output", None, None),
+            ("scripts/test-ui.sh -derivedDataPath {}", "test-output", None, None),
+        ]
+        for index, (command, kind, platform, role) in enumerate(table):
+            for folder, cache in ((self.build_root, True), (self.tmp / "free", False)):
+                with self.subTest(command=command, cache=cache):
+                    path = str(folder / str(index))
+                    (found,), _ = self.observe(command.format(path))
+                    self.assertEqual((found["path"], found["kind"], found.get("platform"), found.get("role"),
+                                      found.get("class"), found["source"]),
+                                     (path, kind, platform, role, "cache" if cache and kind != "test-output" else None,
+                                      "hook"))
+        for command in ("xcodebuild -version", "xcodebuild -list -derivedDataPath /x/y", "swift build --show-bin-path",
+                        "xcodebuild -showBuildSettings", "grep -r xcodebuild .", "echo --build-path /x/y",
+                        f"python3 {GATE} run -- xcodebuild -derivedDataPath /x/y", "cat build.log --output-dir"):
+            with self.subTest(command=command):
+                self.assertEqual(self.observe(command), ([], ""))
+
+    def test_protected_targets(self):
+        (self.worktree / "tracked").mkdir()
+        self.commit(self.worktree, "tracked/file")
+        shared = self.home / "Library/Developer/Xcode/DerivedData"
+        for path in ("/", self.home, self.repo, self.worktree, self.tmp, shared, "/tmp", self.home / ".codex/x",
+                     self.git_dir() / "x", self.worktree / "tracked", self.home / ".t3/scratch/build/v1/r" / OLD_ID / "x"):
+            with self.subTest(path=path):
+                rows, notice = self.observe(f"swift build --build-path {path}")
+                self.assertEqual((rows, "is not registered" in notice), ([], True), notice)
+
+    def test_warnings(self):
+        build = "xcodebuild -scheme A -sdk iphonesimulator"
+        rows, notice = self.observe(build)
+        folder = str(Path(paths.managed_root(self.read())) / "ios-simulator__derived-data")
+        self.assertEqual((rows, notice.startswith("[T3_BUILD_OUTPUT] "), f"-derivedDataPath {folder}" in notice),
+                         ([], True, True))
+        self.assertIn("build-root --platform PLATFORM --role derived-data", self.observe("xcodebuild -scheme A")[1])
+        first, second = self.tmp / "first", self.tmp / "second"
+        self.assertEqual(self.observe(f"{build} -derivedDataPath {first}")[1], "")
+        rows, notice = self.observe(f"{build} -derivedDataPath {second}")
+        self.assertEqual(([item["path"] for item in rows], f"{first} is already registered" in notice),
+                         ([str(second)], True))
+        self.assertIn(f"-derivedDataPath {first}", self.observe(build)[1])
+        self.upsert(row(first, "cleaned", "derived-data"))
+        with mock.patch.object(register.Writer, "_run") as run:
+            self.assertIn("--reopen", self.observe(f"{build} -derivedDataPath {first}")[1])
+            self.assertEqual(run.call_count, 0)
+        notice = self.observe("; ".join(f"swift build --build-path $X/{index}" for index in range(9)))[1]
+        self.assertEqual((notice.count("[T3_BUILD_OUTPUT]"), notice.count("--build-path")), (1, 1))
+
+    def test_missing_flag_without_a_root(self):
+        (self.home / ".t3").write_text("not a folder")
+        notice = self.observe("xcodebuild -sdk macosx build")[1]
+        self.assertIn("build-root --platform macos --role derived-data", notice)
+
+    def test_delegate_builds(self):
+        other = self.add_worktree("feat/child", "child")
+        segments = [{"cwds": (other,), "contexts": [self.context(role="child-delegate", checkout=other)],
+                     "text": f"swift build --build-path {self.tmp}/c", "isLiteral": True, "isCwdProven": True,
+                     "tokens": ["swift", "build", "--build-path", f"{self.tmp}/c"]}]
+        self.assertIsNone(observe.record(segments))
+        self.assertRegex(self.rows()[0]["role"], r"^swift-build-[0-9a-f]{8}$")
+
+    def test_answer_of_each_harness(self):
+        plain, warned = "swift build", "swift build --build-path $X/a"
+        for harness, silent in (("claude", "{}\n"), ("codex", ""), ("antigravity", "{}\n")):
+            with self.subTest(harness=harness):
+                self.assertEqual(self.hook(plain, harness).stdout, silent)
+                answer = self.hook(warned, harness)
+                self.assertEqual(answer.stderr, "")
+                if harness == "antigravity":
+                    self.assertEqual(answer.stdout, silent)
+                    continue
+                (name, content), = json.loads(answer.stdout).items()
+                self.assertEqual((name, sorted(content), content["hookEventName"]),
+                                 ("hookSpecificOutput", ["additionalContext", "hookEventName"], "PreToolUse"))
+        self.assertNotIn("buildSegments", self.gate("check", "--json", "--command", warned).stdout)
+
+    def test_a_failure_never_reaches_the_command(self):
+        with open(self.git_dir() / "t3-workflow-state.lock", "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            start = time.monotonic()
+            answer = self.hook(f"swift build --build-path {self.tmp}/a")
+        self.assertLess(time.monotonic() - start, 8)
+        self.assertIn("could not be registered", answer.stdout)
+        self.assertEqual(self.rows(), [])
+
+    def test_wrapper(self):
+        command = f"swift build --build-path {self.tmp}/w"
+        self.hook(f"python3 {GATE} run -- {command}")
+        self.assertEqual(self.rows(), [])
+        self.gate("run", "--", "swift", "build", "--build-path", "$X/~a")
+        self.assertEqual(self.rows()[0]["path"], str(self.worktree / "$X/~a"))
+        self.assertEqual(self.received(), str(self.worktree / "$X/~a"))
+        self.assertIn("[T3_BUILD_OUTPUT]", self.gate("run", "--command", "swift build --build-path $HOME/b").stderr)
+        blocked = self.gate("run", "--", "swift", "test", "--build-path", f"{self.tmp}/no", code=42)
+        self.assertNotIn("[T3_BUILD_OUTPUT]", blocked.stderr)
+        self.assertEqual(len(self.rows()), 1)
+        other = self.add_worktree("feat/two", "two")
+        self.state("init", cwd=other)
+        self.gate("run", "--cwd", str(other), "--", "swift", "build", "--build-path", "rel")
+        self.assertEqual((len(self.rows()), self.rows(other)[0]["path"]), (1, str(other / "rel")))
+
+    def test_completed_host(self):
+        self.edit(lambda data: data.update(stage="completed"))
+        self.assertEqual(len(self.observe(f"swift build --build-path {self.tmp}/a")[0]), 1)
+        self.edit(lambda data: data.update(stage="cleaned-up"))
+        self.assertEqual(self.observe(f"swift build --build-path {self.tmp}/b"), ([], ""))
+
+
+class AuditTests(DiskFixture):
+    def setUp(self):
+        super().setUp()
+        self.system = self.tmp / "system"
+        self.system.mkdir()
+
+    def audit(self, cwd=None):
+        return audit.run(str(cwd or self.worktree), str(self.system))
+
+    def found(self, report=None, **keys):
+        """{path: category} of all rows of tasks, or the rows with the given values."""
+        rows = (report or self.audit())["rows"]
+        if keys:
+            return [item for item in rows if all(item.get(name) == value for name, value in keys.items())]
+        return {item["path"]: item["category"] for item in rows if item["category"] != "external"}
+
+    def group(self, *intents, name="g", common=None):
+        folder = (common or self.repo / ".git") / group_store.GROUPS_DIR_NAME / "groups"
+        folder.mkdir(parents=True, exist_ok=True)
+        tasks = {str(index): {"cleanupIntent": {"environmentId": "local", "expectedWorktree": str(self.worktree),
+                                                "commandId": f"c{index}", "taskId": f"t{index}", **intent}}
+                 for index, intent in enumerate(intents)}
+        (folder / f"{name}.json").write_text(json.dumps({"groupId": name, "tasks": tasks}))
+
+    def settled(self, state_id=None):
+        return {"settled": True, "buildOutputCheck": {"status": "verified", **({"stateId": state_id} if state_id else {})}}
+
+    def test_category_table(self):
+        own = self.read()["buildRootId"]
+        opened, settled, other = {"settled": False}, self.settled(own), self.settled(OLD_ID)
+        plain = {"cleanup": None, "settlement": None}
+        table = [
+            ("stage2-implementing", [opened], "awaiting_qa", {"cleanup": "unfinished"}),
+            ("cleaned-up", [settled, opened], "awaiting_qa", {"cleanup": "unfinished"}),
+            ("completed", [], "awaiting_qa", plain),
+            ("completed", [settled], "awaiting_qa", plain),
+            ("stage2-implementing", [], None, None),
+            ("stage2-implementing", [settled], None, None),
+            ("cleaned-up", [settled], "settled_worktree", plain),
+            ("cleaned-up", [other, settled], "settled_worktree", plain),
+            ("cleaned-up", [other], "unproven_settlement", {"settlement": "unknown"}),
+            ("cleaned-up", [self.settled()], "unproven_settlement", {"settlement": "unknown"}),
+            ("cleaned-up", [], "unproven_settlement", {"settlement": "unknown"}),
+            ("cleaned-up", [{**opened, "environmentId": "vps"}], "unproven_settlement", {"settlement": "unknown"}),
+            ("cleaned-up", [{**opened, "expectedWorktree": "/x"}], "unproven_settlement", {"settlement": "unknown"}),
+            ("damaged", [opened], "awaiting_qa", {"cleanup": "unfinished"}),
+            ("damaged", [settled], "unproven_settlement", {"settlement": "unknown"}),
+            ("damaged", [], None, None),
+            ("missing", [opened], "awaiting_qa", {"cleanup": "unfinished"}),
+            ("missing", [settled], "unproven_settlement", {"settlement": "unknown"}),
+            ("missing", [], None, None),
+        ]
+        state = self.read()
+        for stage, intents, category, more in table:
+            with self.subTest(stage=stage, intents=intents):
+                self.state_file().unlink(missing_ok=True)
+                if stage != "missing":
+                    self.state_file().write_text("{" if stage == "damaged" else json.dumps({**state, "stage": stage}))
+                self.group(*intents)
+                report = self.audit()
+                rows = self.found(report, path=str(self.worktree))
+                self.assertEqual([item["category"] for item in rows], [category] if category else [])
+                if category:
+                    self.assertEqual({name: rows[0].get(name) for name in more}, more)
+                    self.assertGreater(rows[0]["allocatedBytes"], 0)
+                if stage in ("damaged", "missing") and not intents:
+                    self.assertEqual(len(report["notes"]), 1)
+                unused = [item for item in intents if item.get("settled") and category != "settled_worktree"]
+                text = json.dumps([rows, report["notes"]])
+                self.assertEqual(text.count("nothing proves"), len(unused) + (len(intents) == 2 and intents[0] is other))
+
+    def test_replaced_state(self):
+        """A settled intent never proves a later state, also with the same time of creation."""
+        before = self.read()
+        self.group(self.settled(before["buildRootId"]))
+        for change in ({"buildRootId": NEW_ID}, {"buildRootId": None}):
+            state = {name: value for name, value in {**before, "stage": "cleaned-up", **change}.items() if value}
+            self.state_file().write_text(json.dumps(state))
+            self.assertEqual(self.found(), {str(self.worktree): "unproven_settlement"})
+        self.git(self.repo, "worktree", "remove", "--force", str(self.worktree))
+        self.git(self.repo, "worktree", "add", "-q", str(self.worktree), "feat/one")
+        self.assertEqual(self.found(), {str(self.worktree): "unproven_settlement"})
+        self.state("init")
+        self.edit(lambda data: data.update(createdAt=before["createdAt"], stage="cleaned-up"))
+        self.assertEqual(self.found(), {str(self.worktree): "unproven_settlement"})
+
+    def test_delivered_flow(self):
+        folder = self.repo / ".git/t3-flow-v1"
+        folder.mkdir()
+        for branch, category in (("feat/one", {str(self.worktree): "awaiting_qa"}), ("feat/old", {})):
+            (folder / "f.json").write_text(json.dumps({"event": "task.completed", "worker": str(self.worktree),
+                                                       "branch": branch}))
+            self.assertEqual(self.found(), category)
+
+    def test_outputs(self):
+        root = Path(self.flow("build-root", "--platform", "ios", "--role", "derived-data").stdout.strip()).parent
+        kept, done, gone = self.tmp / "kept", self.tmp / "done", self.tmp / "gone"
+        for folder in (root / "ios__derived-data", root / "loose", kept, done, self.worktree / "build"):
+            self.fill(folder / "file", 50_000)
+        self.upsert(row(kept, "retained"))
+        self.upsert(row(done, "cleaned"))
+        self.upsert(row(gone))
+        self.upsert(row("build"))
+        self.upsert(row(self.home))
+        os.symlink(kept, self.tmp / "link")
+        self.edit(lambda data: data["ownership"]["buildOutputs"].append(row(self.tmp / "link")))
+        self.edit(lambda data: data.update(stage="completed"))
+        lost = root.parent / OLD_ID
+        self.fill(lost / "file")
+        (lost / paths.MARKER).write_text(json.dumps({"buildRootId": OLD_ID, "taskBranch": "old", "gitDir": "/x"}))
+        foreign = root.parent / NEW_ID
+        self.fill(foreign / "file")
+        report = self.audit(self.tmp)
+        self.assertEqual(self.found(report), {
+            str(root / "ios__derived-data"): "active_output", str(self.worktree / "build"): "active_output",
+            str(self.home): "active_output", str(self.tmp / "link"): "active_output", str(kept): "retained_output",
+            str(done): "orphan_output", str(root / "loose"): "orphan_output", str(lost): "orphan_output",
+            str(self.worktree): "awaiting_qa"})
+        for path in (self.home, self.tmp / "link"):
+            self.assertEqual([(item["allocatedBytes"], item["complete"]) for item in self.found(report, path=str(path))],
+                             [(0, False)])
+        self.assertEqual([note for note in report["notes"] if str(foreign) in note], [report["notes"][-1]])
+        inside = next(item for item in report["rows"] if item["path"] == str(self.worktree / "build"))
+        outside = next(item for item in report["rows"] if item["path"] == str(self.worktree))
+        self.assertGreaterEqual(inside["allocatedBytes"], 50_000)
+        self.assertLess(outside["allocatedBytes"], 50_000)
+        self.assertIn({"path": inside["path"], "inside": outside["path"]}, report["overlaps"])
+        self.assertEqual(report["totals"]["allocatedBytes"],
+                         sum(item["allocatedBytes"] for item in report["rows"] if item["category"] != "external"))
+        text = audit_text.render(report)
+        for item in report["rows"]:
+            self.assertIn(item["path"], text)
+
+    def test_other_repositories(self):
+        other = self.tmp / "other"
+        self.git(self.tmp, "clone", "-q", str(self.repo), str(other))
+        place = self.home / ".t3/worktrees/other/one"
+        place.parent.mkdir(parents=True)
+        self.git(other, "worktree", "add", "-q", "-b", "feat/x", str(place))
+        self.state("init", cwd=place)
+        self.edit(lambda data: data.update(stage="completed"), cwd=place)
+        # The group of a task can belong to another repository.
+        self.group({"settled": False}, common=other / ".git")
+        self.assertEqual(self.found(), {str(place): "awaiting_qa", str(self.worktree): "awaiting_qa"})
+        self.assertEqual(self.found(self.audit(self.tmp)), self.found())
+        (other / ".git" / group_store.GROUPS_DIR_NAME / "groups/g.json").write_text("{")
+        report = self.audit(self.tmp)
+        self.assertEqual((self.found(report), len(report["notes"])), ({str(place): "awaiting_qa"}, 1))
+        self.group({"settled": False}, common=other / ".git")
+        self.git(self.repo, "worktree", "remove", "--force", str(self.worktree))
+        self.worktree.mkdir()
+        self.assertIn(str(self.worktree), self.found(self.audit(self.tmp)))
+
+    def test_external_folders(self):
+        folder = self.home / "Library/Developer/Xcode/DerivedData"
+        for name, changed in (("a", 86_400), ("b", 2 * 86_400), ("c", 3 * 86_400)):
+            self.fill(folder / name / "file")
+            os.utime(folder / name, (changed, changed))
+        self.fill(self.system / "Library/Developer/CoreSimulator/Profiles/Runtimes/r")
+        os.symlink(folder, self.home / ".claude")
+        report = self.audit()
+        rows = self.found(report, category="external")
+        self.assertEqual({item["path"]: (item["entryCount"], item["oldestModifiedAt"], item["complete"]) for item in rows}
+                         [str(folder)], (3, "1970-01-02T00:00:00Z", True))
+        self.assertEqual((len(rows), rows[0]["newestModifiedAt"]), (2, "1970-01-04T00:00:00Z"))
+        self.assertEqual((report["totals"]["allocatedBytes"], report["complete"]), (0, True))
+        self.assertEqual(report["totals"]["externalBytes"], sum(item["allocatedBytes"] for item in rows))
+        self.assertTrue(any("symlink" in note for note in report["notes"]))
+
+    def test_time_is_shared(self):
+        self.edit(lambda data: data.update(stage="completed"))
+        big = self.home / "Library/Developer/Xcode/DerivedData"
+        big.mkdir(parents=True)
+        self.block(f"""
+real = os.scandir
+def scandir(path):
+    if str(path).startswith({str(big)!r}):
+        time.sleep(60)
+    return real(path)
+os.scandir = scandir
+""")
+        started = time.monotonic()
+        report = self.audit()
+        self.assertLess(time.monotonic() - started, scan.TOTAL_SECONDS + 2)
+        self.assertTrue(self.found(report, category="awaiting_qa")[0]["complete"])
+        self.assertEqual((report["complete"], report["totals"]["partial"]), (False, True))
+        self.assertFalse(self.found(report, category="external")[0]["complete"])
+
+    def test_command_changes_nothing(self):
+        self.flow("build-root", "--platform", "ios", "--role", "derived-data")
+        self.edit(lambda data: data.update(stage="completed"))
+        self.group({"settled": False})
+
+        def tree():
+            return {str(path): (info.st_mode, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+                    for path in self.tmp.rglob("*") for info in [path.lstat()]}
+
+        before = tree()
+        options = "disk-audit", "--system-root", str(self.system)
+        report = json.loads(self.flow(*options, "--json").stdout)
+        text = self.flow(*options, cwd=self.home).stdout
+        self.assertEqual(tree(), before)
+        self.assertEqual(sorted(report), ["complete", "limits", "notes", "overlaps", "rows", "totals", "version"])
+        self.assertIn("Finished tasks without a finished cleanup", self.flow(*options).stdout)
+        self.assertIn("Active build outputs", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

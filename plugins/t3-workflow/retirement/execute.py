@@ -1,5 +1,6 @@
 """The command `next`, which returns one verified step at a time."""
 from communication import continuation, drift
+from communication.cleanup_correction import history_runs
 from communication.contracts import digest
 from sidebar import archive
 
@@ -360,7 +361,9 @@ class Run:
                 if item.use and item.use.intent.get("commandId") in expected.get(item.scope_name, {}):
                     ours = True
                 if ours and item.name in view.runs:
-                    found.setdefault(view.subject, []).append(view.runs[item.name])
+                    # A refused cleanup and each of its corrections is a run of its own.
+                    refused = history_runs(item.use.intent) if item.use else []
+                    found.setdefault(view.subject, []).extend(dict.fromkeys([*refused, view.runs[item.name]]))
         return found
 
     def _archived(self):

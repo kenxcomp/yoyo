@@ -104,9 +104,10 @@ if [ "$MODE" != uninstall ]; then
            retirement/{__init__,admission,direct,evidence,execute,facts,gitfacts,ledger,listings,messages,phases,plan,preflight,scope,settled}.py \
            recommendations/{__init__,cache,evidence,panel}.py \
            policy/{__init__,preferences,routing,dispatch,standard,test_gate,test_scope,tdd,invocation_error,stop_debt,stop_guard,hook_installer}.py \
-           communication/{__init__,contracts,delivery,state,cards,store,evidence,group_outbox,group_store,groups,group_receipts,group_commands,group_cli,continuation,reconcile,settlement,transport,drift,kenotex_signal,watchdog}.py \
+           communication/{__init__,contracts,delivery,state,cards,store,evidence,group_outbox,group_store,groups,group_receipts,group_commands,group_cli,cleanup_correction,continuation,reconcile,settlement,transport,drift,kenotex_signal,watchdog}.py \
+           buildoutputs/{__init__,audit,audit_text,cli,detect,discovery,observe,paths,reconcile,register,scan}.py \
            observability/{__init__,__main__,report,store,insights,quality,quality_report,comparisons,retention,contribution,contribution_report,review_evidence,review_stats}.py \
-           references/{autonomous-mode-protocol,coordinator-cleanup,cross-repo,sidebar,standing-rules,communication,legacy-coordinator,requirement-interview,kerrigan,test-scope,stage2,stage3,delivery,incident,insights,contributions,observability,model-calibration,peer-inquiry,policy,standard,watchdog-template}.md \
+           references/{autonomous-mode-protocol,build-outputs,coordinator-cleanup,cross-repo,sidebar,standing-rules,communication,legacy-coordinator,requirement-interview,kerrigan,test-scope,stage2,stage3,delivery,incident,insights,contributions,observability,model-calibration,peer-inquiry,policy,standard,watchdog-template}.md \
            references/recommend-example.json references/{command,event,risk,strategy,quality-event,disposition,test-policy,group-command,group-notification,group-cleanup-receipt,autonomous-state,standing-dossier,standing-rules,standing-audit,autonomous-confirmation}.schema.json; do
     [ -r "$PLUGIN_ROOT/$f" ] || die "missing workflow resource: $f"
   done

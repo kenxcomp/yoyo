@@ -327,6 +327,9 @@ def deliver_worker_wake(repo, *, group_id, task_id, receipt_id, receipt_digest, 
         request_id = resolved["requestId"]
         command_id = resolved["commandId"]
         wake_obj = resolved["wakeObj"]
+    elif wake_kind == "cleanup":
+        # The settlement has refused this receipt in the meantime, so nobody may act on it.
+        return {"status": "superseded", "delivered": False, "epoch": epoch, "hostCall": None, "ackCommand": None}
     else:
         wake_obj = build_worker_wake(
             group, task_id=task_id, receipt_id=receipt_id, receipt_digest=receipt_digest,

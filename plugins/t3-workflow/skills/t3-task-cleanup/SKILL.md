@@ -17,6 +17,7 @@ Execute the **Task Wrap-Up Protocol** once — as the **sole host wrap-up step**
 >   ```
 >   If `delivery.status` is `fallback_host_call` (or without `--deliver`), forward `delivery.hostCall.args` (or the returned `wake` object via `t3_thread_send(threadId=wake.threadId, mode=wake.mode, clientRequestId=wake.clientRequestId, message=wake.message, freshContext=wake.freshContext)`) and then run `delivery.ackCommand` (`group ack-wake`) so the wake is recorded for the active Dispatcher epoch. Replaying with identical payload is idempotent (preserves original `recordedAt`).
 > - **Remote grouped tasks (`remote-legacy`)**: include the exact correlation marker `[t3-cleanup:<groupId>:<commandId>]` plus the complete Step 5 cleanliness, worktree/branch/simulator/DerivedData audit, and `df -h .` summary in the final message of the cleanup run so the Dispatcher can verify and record `group cleanup-receipt --from-dispatcher` before `settle`.
+>   If the answer has `findings`, correct the receipt and the rows and publish again in the same run. If the Dispatcher later sends a correction with the marker `[t3-cleanup:<groupId>:<commandId>:fix-<n>]` (`correct_receipt`), work only on its findings, and publish a receipt with `correctionAttempt: <n>` that lists what this run did and what is there now.
 > - **Legacy standalone coordinator tasks**: report the Step 5 receipt back via `t3_thread_send(..., mode: "queue")` to the coordinator.
 
 ## Step 0 — Restore Authoritative Ownership Manifest (`t3-workflow-state.sh`)
@@ -63,7 +64,7 @@ Before deleting ANY file, worktree, or branch, verify ALL four preconditions:
    - Delegate worktrees/branches in `ALL_DELEGATES[]` (`hasWorktree: true`): bound by authoritative T3 `taskId` / `childThreadId` and canonical workspace identity (never self-reported strings alone).
    - Host-created replay helpers in `REPLAY_SLOTS[]` (`owner: "host-helper"`): no delegate ID required; bound by host-recorded canonical worktree path, branch, `headSha`, and `disposition: "replay-evidence-saved"`.
    - Session simulators in `SIMULATORS[]`: recorded with `udid`, `hostId` (if opened via T3 Device panel), `origin` (`"session-created"` vs `"pre-existing"`), and `openedInDevicePanel` (`true`/`false`).
-   - Session build/DerivedData outputs in `BUILD_OUTPUTS[]`: explicit session-owned `--output-dir`, `-derivedDataPath`, or `derived-data-*` paths created exclusively by this task.
+   - Session build/DerivedData outputs in `BUILD_OUTPUTS[]`: explicit session-owned `--output-dir`, `-derivedDataPath`, or `derived-data-*` paths created exclusively by this task. A row with `source: "hook"` only says that a command named this path. It is no proof of exclusive use.
    - **NEVER** bulk-scan or delete worktrees, branches, simulators, or `DerivedData` belonging to other sessions (other `~/.t3/worktrees/`, `.codex/worktrees/`, `.claude/worktrees/`, `orca/workspaces/`, global `~/Library/Developer/Xcode/DerivedData/`, or shared `/tmp/*.lock` kernel flock files).
    - **NEVER** remove the main repository checkout root or the host's own active worktree (`realpath "$(git rev-parse --show-toplevel)"`).
 4. **Protected Branch Denylist**: NEVER delete `main`, `master`, `<TARGET_BRANCH>`, the host's active `<TASK_BRANCH>`, or any branch checked out in any remaining worktree.
@@ -177,7 +178,13 @@ Each Apple platform build leaves ~5–9 GB of `DerivedData`. Clean ONLY paths ex
    - Canonicalize `OUT_PATH=$(realpath "$RAW_OUT")` (skip cleanly if already absent).
    - Reject unsafe targets: NEVER delete `/`, `$HOME`, `MAIN_ROOT`, `HOST_ROOT`, global `~/Library/Developer/Xcode/DerivedData` itself, or any kernel lock file under `/tmp/*.lock`.
    - Verify no active `xcodebuild` / test runner holds the output-root lock (e.g. non-blocking probe on `"$OUT_PATH/.kenotex-runner.lock"` if present) and no live process references `$OUT_PATH`. If busy or exclusivity cannot be proven, **retain and report**.
-3. Measure approximate size (`du -sh "$OUT_PATH"`), remove verified session-owned `derived-data-*` / build output directories, and record the deleted paths & reclaimed size.
+3. List the registered outputs and the managed build root with sizes and lock state ([build outputs](../../references/build-outputs.md)). It changes nothing:
+   ```bash
+   python3 -B "$PLUGIN_ROOT/scripts/t3-flow.py" build-outputs
+   ```
+   `verdict: "keep"` means retain. `verdict: "candidate"` is not permission to delete: the checks above still decide. Never delete anything with `class: "evidence"`, and never scan or delete a managed root whose `root.status` is `unproven`.
+4. Remove the verified outputs and record each path and its reclaimed size. Then set the row of each output with `upsert-build-output` to what is on the disk now: `cleaned` if the path is gone, `retained` if it exists.
+5. Take `draft` from a second `build-outputs` call into the receipt. Add an entry with `deleted` and `reclaimedBytes` for each path that you removed, and a `reason` to every `retained` entry. Check the file with `build-outputs --receipt "$RECEIPT_JSON"` until `findings` is empty. A `retained` entry with a reason is always a valid result, so never delete something only to remove a finding.
 
 ---
 
@@ -210,5 +217,5 @@ Report concisely in **English** when returning the completion receipt/message to
    - Child worktrees removed (paths + `taskId`) + `git worktree prune --dry-run` / prune outcome + any retained/already-reclaimed worktrees
    - Temporary branches atomically deleted via `update-ref -d` (names + verified `EXPECTED_TIP_SHA` + basis) and any retained branches
    - Simulators closed/shut down/deleted (UDID + `origin` + method: `device_close` / `simctl`) and any retained simulators (with reason)
-   - Session-owned `DerivedData` / build output roots removed (paths + approximate reclaimed size) and any retained roots
+   - Session-owned `DerivedData` / build output roots removed (paths + approximate reclaimed size) and any retained roots with their reason (`buildOutputs[]` of the receipt)
    - Registered exclusive resources stopped, kept with a reason, or left alone (kind + ID)

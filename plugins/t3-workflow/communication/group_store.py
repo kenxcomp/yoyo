@@ -20,9 +20,11 @@ STREAM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 PR_PREFIX_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,64}$")
 TARGET_REF_RE = re.compile(r"^refs/heads/[^\x00\s~^:?*\[]+$")
 
-# Strict global lock order (I-1): project_enable -> autonomous_session -> repo_groups -> group -> task
-# -> standing_rules -> leaf receipts
+# Strict global lock order (I-1): workflow_state -> project_enable -> autonomous_session -> repo_groups -> group
+# -> task -> standing_rules -> leaf receipts. Only a cleanup settlement takes workflow_state, the lock of
+# t3-workflow-state.sh, and it gives up after a short time, because holders of a group lock start that script.
 LOCK_RANKS = {
+    "workflow_state": -1,
     "project_enable": 0,
     "autonomous_session": 1,
     "repo_groups": 2,
@@ -71,7 +73,9 @@ def wait_flock(handle, kind, *, write=True, timeout=5.0):
             return
         except BlockingIOError:
             if time.monotonic() >= deadline:
-                raise ValueError(f"{kind} lock busy, reconcile after active operation") from None
+                busy = ValueError(f"{kind} lock busy, reconcile after active operation")
+                busy.is_lock_busy = True
+                raise busy from None
             time.sleep(0.05)
 
 

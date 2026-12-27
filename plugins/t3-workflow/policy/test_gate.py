@@ -16,6 +16,7 @@ import tempfile
 import time
 from uuid import uuid4
 
+from buildoutputs import detect
 from communication.contracts import ROOT, decode, encode, require
 from communication.state import common, git, project_key
 from policy import invocation_error
@@ -893,6 +894,29 @@ def _strip_shell_grammar(tokens):
 
 def expand_commands(command, base_cwd, depth=0):
     """Expand shell command into [(candidate_cwds_tuple, raw_segment, unwrapped_tokens, env_overrides, heredoc_body)] recursively."""
+    return [entry[:5] for entry in _expand(command, base_cwd, depth, is_literal=True, pwd=None)]
+
+
+def _directory_after_cd(seg, tokens, sep_before, pwd, physical):
+    """The `$PWD` after a `cd` or `pushd` that succeeds, or None if the text does not prove it."""
+    if pwd is None and not (len(tokens) == 2 and os.path.isabs(tokens[1])):
+        return None
+    if len(tokens) != 2 or tokens[1][:1] in ("", "-", "+") or sep_before in ("||", "|") or "!" in _safe_split_tokens(seg)[:-2]:
+        return None
+    target = tokens[1]
+    if not detect.is_literal(seg, target) or os.environ.get("CDPATH") and target[0] not in "/.":
+        return None
+    logical = os.path.normpath(os.path.join(pwd or "/", target))
+    # After a symlink, `..` leads the shell elsewhere than the resolved path of this module.
+    return logical if os.path.realpath(logical) == str(physical) else None
+
+
+def _expand(command, base_cwd, depth, *, is_literal, pwd):
+    """`expand_commands` with a sixth item for the build output observer: (text is literal, directory is proven).
+
+    `is_literal` tells whether this text reaches its shell exactly as written. `pwd` is the `$PWD` of that shell, or
+    None if it is not proven. Neither changes the first five items, which decide what the gate allows.
+    """
     if depth > 6 or not command or not command.strip():
         return []
     results = []
@@ -901,14 +925,20 @@ def expand_commands(command, base_cwd, depth=0):
     dir_stack = []
     possible_cwds = [cur_cwd]
     prev_was_cd = False
+    chain = None    # After a proven cd: the operators that still prove it. None: no cd to prove.
 
     stripped_cmd, hd_bodies = _strip_heredocs_with_bodies(command)
     hd_idx = 0
 
     for seg, is_sub, sep_before, _, _ in split_shell_segments_with_ops(stripped_cmd, _heredocs_stripped=True):
+        if chain and sep_before not in chain:
+            pwd = chain = None
+        elif chain:
+            chain = ("&&", "|")
+        proven = pwd if len(possible_cwds) == 1 else None
         if is_sub:
             for cand_cwd in possible_cwds:
-                results.extend(expand_commands(seg, cand_cwd, depth + 1))
+                results.extend(_expand(seg, cand_cwd, depth + 1, is_literal=is_literal, pwd=proven))
             prev_was_cd = False
             continue
 
@@ -920,7 +950,7 @@ def expand_commands(command, base_cwd, depth=0):
 
         for sub in _extract_command_substitutions(seg):
             for cand_cwd in possible_cwds:
-                results.extend(expand_commands(sub, cand_cwd, depth + 1))
+                results.extend(_expand(sub, cand_cwd, depth + 1, is_literal=is_literal and f"$({sub})" in seg, pwd=proven))
 
         tokens = _strip_shell_grammar(_strip_redirections(_safe_split_tokens(seg)))
         if not tokens:
@@ -944,8 +974,11 @@ def expand_commands(command, base_cwd, depth=0):
                     old_cwd = prev_cwd
                     cur_cwd = (cand if cand.is_absolute() else (prev_cwd / cand)).resolve()
             possible_cwds = list(dict.fromkeys([cur_cwd, prev_cwd]))
-            results.append((tuple(possible_cwds), seg, tokens, {}, ""))
+            results.append((tuple(possible_cwds), seg, tokens, {}, "", (False, False)))
             prev_was_cd = True
+            new_pwd = _directory_after_cd(seg, tokens, sep_before, pwd, cur_cwd) if is_literal else None
+            if new_pwd is None or pwd is None or cur_cwd != prev_cwd:
+                pwd, chain = new_pwd, new_pwd and ("&&",)
             continue
 
         if tokens[0] == "popd":
@@ -954,8 +987,9 @@ def expand_commands(command, base_cwd, depth=0):
                 old_cwd = prev_cwd
                 cur_cwd = dir_stack.pop()
             possible_cwds = list(dict.fromkeys([cur_cwd, prev_cwd]))
-            results.append((tuple(possible_cwds), seg, tokens, {}, ""))
+            results.append((tuple(possible_cwds), seg, tokens, {}, "", (False, False)))
             prev_was_cd = True
+            pwd = chain = None
             continue
 
         # Narrow to [cur_cwd] on `&&` ONLY directly after a `cd`/`pushd`/`popd` segment (not after `|| true &&`)!
@@ -977,6 +1011,11 @@ def expand_commands(command, base_cwd, depth=0):
 
         # Track git -C / make -C / pnpm -C directory hints.
         first_base = Path(unwrapped[0]).name
+        # `env -C` changes the directory of one command, and a wrapped cd or eval changes that of the shell.
+        inner_pwd = pwd if seg_cwds == [Path(pwd or "/").resolve()] else None
+        proof = (is_literal, inner_pwd is not None)
+        if first_base in ("cd", "pushd", "popd", "builtin", "eval"):
+            pwd = chain = None
         if first_base in ("git", "make", "pnpm") and len(unwrapped) >= 3:
             for k in range(1, len(unwrapped) - 1):
                 if unwrapped[k] in ("-C", "--dir"):
@@ -996,24 +1035,25 @@ def expand_commands(command, base_cwd, depth=0):
                     break
             if c_idx is not None and c_idx + 1 < len(unwrapped):
                 inner = unwrapped[c_idx + 1]
+                is_inner_literal = is_literal and detect.is_literal(seg, inner)
                 for c in seg_cwds:
-                    results.extend(expand_commands(inner, c, depth + 1))
+                    results.extend(_expand(inner, c, depth + 1, is_literal=is_inner_literal, pwd=inner_pwd))
                 if "t3-workflow-state.json" in seg:
-                    results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, ""))
+                    results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, "", (False, False)))
                 continue
             if seg_hd_body:
                 for c in seg_cwds:
-                    results.extend(expand_commands(seg_hd_body, c, depth + 1))
+                    results.extend(_expand(seg_hd_body, c, depth + 1, is_literal=False, pwd=inner_pwd))
                 if "t3-workflow-state.json" in seg:
-                    results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, ""))
+                    results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, "", (False, False)))
                 continue
         if first_base == "eval" and len(unwrapped) > 1:
             inner = " ".join(unwrapped[1:])
             for c in seg_cwds:
-                results.extend(expand_commands(inner, c, depth + 1))
+                results.extend(_expand(inner, c, depth + 1, is_literal=False, pwd=inner_pwd))
             continue
 
-        results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, seg_hd_body))
+        results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, seg_hd_body, proof))
     return results
 
 
@@ -2429,9 +2469,23 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, 
     )
 
 
+def _build_segments(expanded, ctx_for):
+    return [{"cwds": seg_cwds, "contexts": [ctx_for(seg_cwd) for seg_cwd in seg_cwds], "text": raw_seg,
+             "tokens": tokens, "isLiteral": is_literal, "isCwdProven": is_cwd_proven}
+            for seg_cwds, raw_seg, tokens, _, _, (is_literal, is_cwd_proven) in expanded]
+
+
+def build_segments(argv, cwd):
+    """What the build output observer reads from a process that starts without a shell."""
+    command = shlex.join(argv)
+    if not detect.may_build(command):
+        return []
+    return _build_segments(_expand(command, cwd, 0, is_literal=True, pwd=os.path.abspath(cwd)), discover_context)
+
+
 def evaluate_command(command, cwd):
     """Evaluate EVERY expanded segment against ALL its candidate worktree contexts."""
-    expanded = expand_commands(command, cwd)
+    expanded = _expand(command, cwd, 0, is_literal=True, pwd=os.path.abspath(cwd))
     ctx_cache = {}
 
     def ctx_for(path_obj):
@@ -2440,11 +2494,14 @@ def evaluate_command(command, cwd):
             ctx_cache[key] = discover_context(path_obj)
         return ctx_cache[key]
 
+    # Only for the build output observer. Callers remove this key from what they print.
+    builds = {"buildSegments": _build_segments(expanded, ctx_for)} if detect.may_build(command) else {}
+
     best_allowed = None
     governed_worktrees = []
     full_invocation_count = 0
     any_governed = False
-    for seg_cwds, raw_seg, tokens, env_overrides, heredoc_body in expanded:
+    for seg_cwds, raw_seg, tokens, env_overrides, heredoc_body, _ in expanded:
         seg_had_full = False
         for seg_cwd in seg_cwds:
             ctx = ctx_for(seg_cwd)
@@ -2469,7 +2526,7 @@ def evaluate_command(command, cwd):
     if best_allowed is not None:
         best_allowed["governedWorktrees"] = governed_worktrees
         best_allowed["fullSuiteCount"] = full_invocation_count
-        return best_allowed
+        return {**best_allowed, **builds}
 
     if not any_governed:
         init_ctx = ctx_for(Path(cwd))
@@ -2488,6 +2545,7 @@ def evaluate_command(command, cwd):
                 "suiteKey": command_hash(command),
                 "governedWorktrees": [str(init_ctx["info"]["worktreeRoot"])],
                 "context": init_ctx,
+                **builds,
             }
 
     return {
@@ -2497,6 +2555,7 @@ def evaluate_command(command, cwd):
         "tier": "non-test",
         "reason": "No active Yoyo workflow state governs this workspace.",
         "governedWorktrees": [],
+        **builds,
     }
 
 
@@ -3313,12 +3372,16 @@ def parse_hook_stdin(raw_text, harness="auto"):
     return {"harness": harness, "command": None, "cwd": cwd}
 
 
-def format_hook_response(harness, allowed, block_message=""):
+def format_hook_response(harness, allowed, block_message="", notice=None):
     """Return (exit_code, stdout_text, stderr_text) for the target harness.
 
     Pass-through (allowed=True) NEVER emits explicit auto-approval overrides so normal
-    interactive permission prompts are preserved on all harnesses.
+    interactive permission prompts are preserved on all harnesses. A notice for an allowed command
+    adds context without a decision. Antigravity has no known channel for it.
     """
+    if allowed and notice and harness != "antigravity":
+        payload = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": notice}}
+        return 0, json.dumps(payload, ensure_ascii=False), ""
     if harness == "antigravity":
         if allowed:
             return 0, "{}", ""

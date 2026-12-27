@@ -1,0 +1,171 @@
+"""Find the task of a build and record its outputs in the state of that task, within a fixed time."""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import time
+
+from communication.contracts import ROOT, decode, require
+from communication.group_store import normalize_worktree_path, scan_groups
+from communication.state import common, git
+from retirement import ledger
+
+from . import paths
+
+STATE_SCRIPT = ROOT / "scripts/t3-workflow-state.sh"
+HOOK_SECONDS, HOOK_LOCK_SECONDS = 2, 0.5
+COMMAND_SECONDS, COMMAND_LOCK_SECONDS = 30, 5
+
+
+# ---- the task ----
+def _cleanup_started(shared, worktree):
+    """Whether a cleanup or a confirmed retirement exists. An unreadable record raises."""
+    for group in scan_groups(worktree):
+        for task in (group.get("tasks") or {}).values():
+            intent = task.get("cleanupIntent")
+            if intent and normalize_worktree_path(intent["expectedWorktree"]) == worktree:
+                return True
+    for path in sorted((shared / ledger.DIRECTORY).glob("*.json")):
+        if ledger.is_active(ledger.load(shared, decode(path.read_bytes())["thread"])):
+            return True
+    return False
+
+
+def _completed_host(cwd):
+    top = Path(git(cwd, "rev-parse", "--show-toplevel")).resolve(strict=True)
+    git_dir = Path(git(top, "rev-parse", "--absolute-git-dir")).resolve(strict=True)
+    path = git_dir / paths.STATE_NAME
+    if path.is_symlink() or not path.is_file():
+        return None
+    state = decode(path.read_bytes())
+    if (state["stage"] != "completed" or os.path.realpath(state["worktreeRoot"]) != str(top)
+            or state["taskBranch"] != git(top, "branch", "--show-current")):
+        return None
+    shared = common(top)
+    if _cleanup_started(shared, str(top)):
+        return None
+    return {"role": "host", "stateFile": path, "state": state,
+            "info": {"worktreeRoot": top, "gitDir": git_dir, "gitCommonDir": shared}}
+
+
+def output_context(context, cwd):
+    """The task that owns the builds in `cwd`: the given result of `discover_context`, or a host that is completed
+    and has no cleanup yet. None if there is no such task, or if a record cannot be read."""
+    if context is not None:
+        return context
+    try:
+        return _completed_host(cwd)
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError, subprocess.SubprocessError):
+        return None
+
+
+def delegate_of(context):
+    """The checkout of a delegate, or None in the host worktree."""
+    return None if context["role"] == "host" else str(context["info"]["worktreeRoot"])
+
+
+# ---- writes ----
+def _git_dir(worktree):
+    """The Git directory of a checkout, without a Git process."""
+    pointer = Path(worktree) / ".git"
+    if pointer.is_dir():
+        return pointer.resolve()
+    text = pointer.read_text().strip()
+    require(text.startswith("gitdir: "), "invalid Git pointer")
+    return (Path(worktree) / text[len("gitdir: "):]).resolve()
+
+
+class Writer:
+    """Calls of the state script for one task. All of them together end within `seconds`."""
+
+    def __init__(self, context, seconds, lock_seconds):
+        self.state = context["state"]
+        self.host = self.state["worktreeRoot"]
+        self.git_dir = Path(context["stateFile"]).parent.resolve()
+        self.deadline = time.monotonic() + seconds
+        self.lock_seconds = lock_seconds
+
+    def _run(self, *args):
+        require(_git_dir(self.host) == self.git_dir, "the worktree has another workflow state")
+        env = {key: value for key, value in os.environ.items() if not key.startswith(("GIT_", "T3_WF_"))}
+        env["T3_WF_LOCK_WAIT_MS"] = str(int(self.lock_seconds * 1000))
+        proc = subprocess.Popen(["bash", str(STATE_SCRIPT), *args], cwd=self.host, env=env, text=True,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
+        try:
+            out, err = proc.communicate(timeout=max(0.01, self.deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise ValueError("the workflow state could not be written in time") from None
+        finally:
+            if proc.returncode is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                try:
+                    proc.communicate(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    pass  # The system cannot end the process now. Waiting would hold the command.
+        require(proc.returncode == 0, (err.strip().splitlines() or ["the workflow state was not written"])[-1])
+        return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+    def _expected(self):
+        return ("--expect-created-at", self.state["createdAt"],
+                "--expect-build-root-id", self.state.get("buildRootId", "none"))
+
+    def _new_id(self, *args):
+        answer = self._run("ensure-build-root-id", *self._expected(), *args)
+        self.state = {**self.state, "buildRootId": answer["BUILD_ROOT_ID"]}
+
+    def root(self):
+        """The managed root with its marker. The ID is stored first, so no root exists without its task."""
+        if "buildRootId" not in self.state:
+            self._new_id()
+        return paths.create_root(self.state, self.git_dir)
+
+    def renew(self):
+        root = paths.managed_root(self.state)
+        self._new_id(*(("--retire", root) if root else ()))
+
+    def add(self, path, kind, key=None, cache=False):
+        """Add a row for a canonical path that is not registered yet."""
+        record = {"path": path, "kind": kind, "disposition": "active"}
+        if cache:
+            record["class"] = "cache"
+        if key:
+            record["platform"], record["role"] = key
+        self._run("upsert-build-output", "--json", json.dumps(record), "--if-absent", *self._expected())
+        ownership = self.state["ownership"]
+        self.state = {**self.state, "ownership": {**ownership, "buildOutputs": [*ownership["buildOutputs"], record]}}
+
+    def change(self, row, **values):
+        record = {name: row[name] for name in ("path", "kind", "disposition")}
+        self._run("upsert-build-output", "--json", json.dumps({**record, **values}))
+
+
+def build_root(context, platform, role, *, kind=None, klass=None, renew=False):
+    """(path, warning or None) of the folder for one kind of build. It exists and is registered afterwards."""
+    for name, value in (("platform", platform), ("role", role)):
+        require(paths.SLUG.fullmatch(value), f"--{name} must match {paths.SLUG.pattern}")
+    writer = Writer(context, COMMAND_SECONDS, COMMAND_LOCK_SECONDS)
+    if renew:
+        writer.renew()
+    key = paths.output_key(platform, role, delegate_of(context))
+    root = writer.root()
+    folder = None if klass == "evidence" else paths.registered_folder(writer.state, key)
+    folder = folder or paths.key_folder(root, key)
+    path = paths.canonical(folder)
+    require(not paths.is_foreign(path, root), f"{folder} leads out of the managed build root")
+    os.makedirs(path, exist_ok=True)
+    row = paths.row_at(writer.state, path)
+    if row is None:
+        kind = kind or "derived-data"
+        writer.add(path, kind, key, cache=klass != "evidence")
+        if klass == "evidence":
+            writer.change({"path": path, "kind": kind, "disposition": "active"}, **{"class": klass})
+        return folder, None
+    changes = {name: value for name, value in (("kind", kind), ("class", klass)) if value and row.get(name) != value}
+    if changes:
+        writer.change(row, **changes)
+    if row["disposition"] == "active":
+        return folder, None
+    return folder, (f"{folder} is registered as {row['disposition']}. Before you build into it, run "
+                    "upsert-build-output with the disposition active and --reopen.")
