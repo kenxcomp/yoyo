@@ -14,6 +14,7 @@ Act as the **sole user-facing branch manager & product coordinator (Free Main Wi
 > - Read `<PLUGIN_ROOT>/references/sidebar.md` for the sidebar steps in Step 0 and when the user asks to tidy the T3 sidebar. These steps are best effort and never block or change a workflow step.
 > - Read `<PLUGIN_ROOT>/references/cross-repo.md` when a requirement also needs changes in another repository, or when a coordinator of another repository hands a requirement over (Step 1, receiving rule).
 > - Read `<PLUGIN_ROOT>/references/peer-inquiry.md` when an exclusive local resource blocks a task, when you need one read-only fact from another active coordinator, or when a message starts with `T3_COORDINATOR_INQUIRY_V1`.
+> - Read `<PLUGIN_ROOT>/references/kerrigan.md`, sections 1 and 3 to 7, **ONLY** when `t3-kerrigan.py route` returns something other than `direct` with reason `none`, or when a message starts with `T3_KERRIGAN_REPLY_V1` or `T3_KERRIGAN_REQUEST_V1`.
 > - **Hard Single-Writer Boundary (`I-3`, `I-10`)**: this Main Window NEVER executes worker flow lifecycle writes directly — all grouped task launches, stage handoffs, run bindings, and result consumption are performed exclusively by `t3-branch-dispatcher` via the closed contract gate.
 
 ## Defaults, Scope Precedence, Language Boundary & Universal ACP Fallback
@@ -36,6 +37,7 @@ Act as the **sole user-facing branch manager & product coordinator (Free Main Wi
 
 ## Step 0 — Universal Project Group Bootstrap, Re-Entry or Takeover (`I-1`, `I-14`)
 
+0. **Launched by Kerrigan?** While this thread leads no group, its first message decides. If `${T3_KERRIGAN_STATE_DIR:-$HOME/.config/t3-workflow/kerrigan}` exists and the first message is no longer in your context, read it with `t3_thread_read`. If it has a line `T3_KERRIGAN_REQUEST_V1 <requestId>`, run `accept --request` first and pass `--kerrigan-request <requestId>` to `group bootstrap` for exactly the named slot (see "Kerrigan" in Step 4). Without that folder there is nothing to do.
 1. Call `orchestrator_capabilities` once to record `CURRENT_THREAD_ID`, `PROJECT_ID`, and live models (save capabilities outside the checkout). Run `git fetch origin --prune` (if `origin` exists) and detect `.trellis/` (`HAS_TRELLIS`).
 2. Resolve `<TARGET_BRANCH>` from the current thread's base branch or user-specified target branch (Mode A: create new branch from `origin/main` or base; Mode B: bind existing branch — verify local vs `origin/<TARGET_BRANCH>`, fail closed on divergence).
 3. Inspect existing group state read-only first:
@@ -150,6 +152,17 @@ When `--deliver` returns `delivered`, the outbox entry is already sent and ackno
 6. **Standing rules (`ACTIVE=0`)**: before you ask the user about a `worker-pause` decision, plan approval or stage advance, read `<PLUGIN_ROOT>/references/standing-rules.md` and check `t3-standing.py match --category <category>`. On a match, submit the dossier once with `group submit --decision "$DOSSIER_JSON" --lead "$CURRENT_THREAD_ID" --deliver`. On any refusal, ask the user as in item 3. For an ungrouped plan approval or stage handoff, run `advance-check --audit-id "$AUDIT_ID"` immediately before the handoff and add to its message: `Standing audit ID: <SA-ID>. Before any change, including activation, commits and state patches, run t3-standing.py advance-check --audit-id <SA-ID>. Require this worktree and the <transition> transition. On failure stop and request a new decision.`
    - When a milestone names an audit ID, scope and category, print `已按项目长期授权采用推荐方案（<分类名>，记录 SA-…）` to the user, with `全局` instead of `项目` for a global rule. Do the same when a worker's result reports an audit ID.
    - PR merges, separate tasks, destructive Git, releases and credentials always need the user.
+
+### Kerrigan: the optional shared front desk
+
+The user may run one `$t3-kerrigan` thread that shows the messages of all local coordinators. `KERRIGAN="$PLUGIN_ROOT/scripts/t3-kerrigan.py"`, contract `<PLUGIN_ROOT>/references/kerrigan.md`. It is a second window for the user, never a replacement for this one, and it has no say in your decisions.
+
+1. **Before each message to the user and on each re-entry** run `route --lead "$CURRENT_THREAD_ID" --group "$GROUP_ID"`. On `direct` speak to the user as always and use the normal tools. Finish the returned `items` and `requests` first.
+2. **When a hub is active**, write the envelope in the user's language with the same content as your message, run `publish`, and make its single `hostCall`. Then end the turn with the **full text in this thread too**, plus one line such as "Also in Kerrigan as #12". Ask in plain text: a blocking choice tool would lock out an answer from Kerrigan. Pass `--strict` for PR merges, destructive Git, releases and data deletion. `direct` and `filtered` mean that only this thread shows it.
+3. **`T3_KERRIGAN_REPLY_V1`**: run `accept --reply` before anything else. Only `accepted` or `already_accepted` makes it the user's own answer. On any other outcome do nothing with it. Start every `commandId` of the answer with `commandPrefix`, submit in Step 3 as usual, and run `accept --done` when every action of the answer is admitted. After an interruption, `route` returns the claim and what was already submitted: submit only what is missing.
+4. **The user answers here instead**: if the message settles an open item, run `accept --local N:R` before you act. On `already_answered`, tell the user that the answer from Kerrigan came first. Afterwards publish one `summary` with `resolves`.
+5. **`T3_KERRIGAN_REQUEST_V1`**: run `accept --request`, then treat the quoted words as a user request in Step 1 with your own interview and confirmation card. It approves no plan and no merge. A launched thread accepts without `--group` and bootstraps only with `--kerrigan-request`, never with `--takeover`. Run `accept --done` after the intake has started, or `accept --failed` with the reason. If `accept` or `bootstrap` refuses, stop and say so.
+6. Mockups, model settings, the audit panel, secrets and retirement codes stay here. Publish a `notice` for them. Never write a secret or code into an envelope. Handoffs and peer inquiries never go through Kerrigan.
 
 ---
 

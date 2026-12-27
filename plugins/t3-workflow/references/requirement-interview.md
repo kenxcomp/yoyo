@@ -32,6 +32,7 @@ Evaluate clarity and blast radius **after** an initial read-only codebase inspec
    - **Every question MUST include a concrete recommended answer** and a 1–2 sentence rationale explaining the trade-off.
 4. **Cross-Harness Interaction Format**:
    - **When the host provides a structured choice tool** (`ask_question` in Antigravity/T3, `AskUserQuestion` in Claude Code, etc.): prefer it for clear single-choice or multi-choice product decisions, placing the recommended option **first** prefixed with `(Recommended)`. Avoid choice cards for trivial yes/no or inherently open-ended free-text answers.
+   - **Exception while Kerrigan is active** (`t3-kerrigan.py publish` returned `ready` for this question): use the numbered Markdown below instead of a choice tool, because an open choice card would block an answer that arrives from Kerrigan.
    - **Fallback / plain-chat hosts** (e.g., Codex or when free-text input is needed): render compact numbered Markdown in the **user's language**:
      ```markdown
      ❓ **Q1 — <Short decision topic>**
