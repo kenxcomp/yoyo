@@ -32,7 +32,7 @@ def _check_project(row):
             and isinstance(row.get("repositoryIdentity"), (dict, type(None))), "invalid project row")
 
 
-def _read_pages(pages):
+def _read_pages(pages, archived):
     require(isinstance(pages, list) and pages, "no project page")
     rows, expected, seen = {}, None, set()
     for number, item in enumerate(pages):
@@ -49,14 +49,14 @@ def _read_pages(pages):
             _check_project(row)
             require(rows.setdefault(row["id"], row) == row, f"two different rows for project {row['id']}")
     require(expected is None, "the last project page is missing")
-    return [row for row in rows.values() if row["archivedAt"] is None and row["deletedAt"] is None]
+    return [row for row in rows.values() if (archived or row["archivedAt"] is None) and row["deletedAt"] is None]
 
 
-def projects(path, name):
-    """The live projects of one saved page chain."""
+def projects(path, name, *, archived=False):
+    """The live projects of one saved page chain. `archived` keeps the archived ones too."""
     pages = load(path, name)
     try:
-        return _read_pages(pages)
+        return _read_pages(pages, archived)
     except ValueError as exc:
         raise ValueError(f"{name}: {exc}") from None
 
@@ -109,12 +109,15 @@ def ambiguous(found):
 
 
 class Selection:
-    """The options that select Repo B, with every saved listing checked."""
+    """The options that select Repo B, with every saved listing checked.
+
+    `repo` is a checkout of Repo A. None means that there is no Repo A. Then the current folder is never looked at.
+    """
 
     def __init__(self, args, repo="."):
         self.args = args
-        self.own = common_directory(repo)
-        require(self.own is not None, "run this command from a checkout of Repo A")
+        self.own = None if repo is None else common_directory(repo)
+        require(repo is None or self.own is not None, "run this command from a checkout of Repo A")
         self.rows = projects(args.projects, "--projects")
         this_machine, linked = environment_links(args.environment_links)
         self.listings = {}
@@ -163,7 +166,7 @@ class Selection:
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             name = f"project {chosen['id']}" if chosen else "the given path"
             raise ValueError(f"{name} at {root} cannot be read: {error_text(exc)}") from None
-        if repository == self.own:
+        if self.own is not None and repository == self.own:
             return {"outcome": "same_repository"}
         exact = [chosen] if chosen else [
             row for row in self.rows if os.path.realpath(row["workspaceRoot"]) == os.path.realpath(root)]
@@ -203,15 +206,16 @@ class Reads:
             raise ValueError(f"--read: unreadable file for thread {thread}") from None
         return None if -CLOCK_SKEW <= age <= self.limit else "stale"
 
-    def thread(self, thread):
-        """The thread, or None when the host said that it does not exist."""
+    def thread(self, thread, *, project=True):
+        """The thread, or None when the host said that it does not exist. `project=False` allows one without a project."""
         data = load(self.files[thread], "--read")
         require(isinstance(data, dict), "--read: not a thread read")
         if data.get("_tag") == "OrchestratorMcpFailure" and data.get("code") == "thread_not_found":
             return None
         row = data.get("thread")
         require(isinstance(row, dict) and row.get("threadId") == thread, f"--read: not a read of thread {thread}")
-        require(all(type(row.get(name)) is bool for name in ("settled", "archived")) and is_text(row.get("projectId"))
+        require(all(type(row.get(name)) is bool for name in ("settled", "archived"))
+                and (is_text(row.get("projectId")) or not project and row.get("projectId") is None)
                 and "relationshipToParent" in row
                 and all(isinstance(row.get(name), (str, type(None))) for name in ("relationshipToParent", "link")),
                 f"--read: incomplete read of thread {thread}")

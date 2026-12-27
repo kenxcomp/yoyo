@@ -44,8 +44,8 @@ def _call(tool, environment=LOCAL, **args):
     return {"tool": tool, "args": {**args, **({} if environment == LOCAL else {"environmentId": environment})}}
 
 
-def _workspace(branch):
-    return {"type": "worktree", "baseRef": f"origin/{branch}", "startFromOrigin": True}
+def _workspace(branch, origin=True):
+    return {"type": "worktree", "baseRef": f"origin/{branch}" if origin else branch, "startFromOrigin": origin}
 
 
 def _handoff_id(source, args, target):
@@ -182,9 +182,11 @@ def judge_heads(local, remote):
 
 def default_branch(args):
     selected = resolve(args)
-    if selected["outcome"] != "local":
-        return selected
-    cwd = selected["projects"][0]["workspaceRoot"]
+    return selected if selected["outcome"] != "local" else probe_default(selected["projects"][0]["workspaceRoot"])
+
+
+def probe_default(cwd):
+    """The outcome of the default branch of the repository at `cwd`."""
     if not _has_origin(cwd):
         return {"outcome": "origin_missing"}
     local = _branch(_git(cwd, "symbolic-ref", "--quiet", _ORIGIN_HEAD + "HEAD")[1].strip(), _ORIGIN_HEAD)
@@ -232,6 +234,24 @@ def parse_model(output):
     return selection
 
 
+def slot_holder(groups, target_ref, stream):
+    """The active group in exactly this slot, or None."""
+    return next((group for group in groups if discovery.in_slot(group, target_ref, stream)), None)
+
+
+def unshown_groups(groups, shown):
+    """The IDs of the active groups that the user has not seen."""
+    return [group["groupId"] for group in groups if group["groupId"] not in shown]
+
+
+def launch_call(project, branch, stream, model, request, message, *, origin=True):
+    """The host call that starts a coordinator. Without `origin` it starts from the local branch."""
+    return _call("t3_thread_launch", projectId=project,
+                 title=f"Coordinator {branch}" + (f" / {stream}" if stream else ""),
+                 workspaceStrategy=_workspace(branch, origin), **({"modelSelection": model} if model else {}),
+                 clientRequestId=request, message=message)
+
+
 def launch(args):
     brief, source = payload.read(args.brief, "--brief", payload.BRIEF), _source(args)
     slot = canonicalize_slot(target_ref=args.branch, stream=args.stream)
@@ -245,22 +265,18 @@ def launch(args):
     if question:
         return question
     groups = discovery.active_groups(discovery.load_target(selected))
-    held = next((group for group in groups if discovery.in_slot(group, slot["targetRef"], stream)), None)
+    held = slot_holder(groups, slot["targetRef"], stream)
     if held:
         return {"outcome": "slot_occupied", "groupId": held["groupId"], "targetRef": held["targetRef"],
                 "stream": held.get("stream") or "", "threadId": held["leadThreadId"], "link": discovery.lead_link(held)}
-    active = [group["groupId"] for group in groups]
-    unshown = [group_id for group_id in active if group_id not in args.shown_group]
+    unshown = unshown_groups(groups, args.shown_group)
     if unshown:
-        return {"outcome": "groups_changed", "activeGroups": active, "unshown": unshown}
+        return {"outcome": "groups_changed", "activeGroups": [group["groupId"] for group in groups], "unshown": unshown}
     model, handoff_id = _handoff_model(selected["workspaceRoot"]), _handoff_id(source, args, target)
     message = "/t3-branch-coordinator\n\n" + payload.handoff(handoff_id, source, target, brief)
-    return {"outcome": "ready", "handoffId": handoff_id, "hostCall": _call(
-        "t3_thread_launch", projectId=target["projectId"],
-        title=f"Coordinator {branch}" + (f" / {stream}" if stream else ""), workspaceStrategy=_workspace(branch),
-        **({"modelSelection": model} if model else {}),
-        clientRequestId=guard.request_id("xrepo-launch-", source["groupId"], args.request_id, target, message),
-        message=message)}
+    request = guard.request_id("xrepo-launch-", source["groupId"], args.request_id, target, message)
+    return {"outcome": "ready", "handoffId": handoff_id, "hostCall": launch_call(
+        target["projectId"], branch, stream, model, request, message)}
 
 
 # ---- direct dispatch ----

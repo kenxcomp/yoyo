@@ -31,6 +31,7 @@ def register_group_parser(commands):
     c.add_argument("--takeover", action="store_true")
     c.add_argument("--dispatcher-batch")
     c.add_argument("--expected-dispatcher-model")
+    c.add_argument("--kerrigan-request", metavar="ID", help="the accepted Kerrigan request that launched this thread")
     c.add_argument("--deliver", action="store_true")
     c.add_argument("--no-send", action="store_true")
 
@@ -247,7 +248,7 @@ def dispatch_group(root, args):
             refresh_threshold_val=args.refresh_threshold, takeover=args.takeover,
             dispatcher_batch=args.dispatcher_batch,
             expected_dispatcher_model=args.expected_dispatcher_model,
-            stream=args.stream, pr_prefix=args.pr_prefix,
+            stream=args.stream, pr_prefix=args.pr_prefix, kerrigan_request=args.kerrigan_request,
         )
         from uuid import uuid4
         from policy.stop_guard import format_lead_bind_token

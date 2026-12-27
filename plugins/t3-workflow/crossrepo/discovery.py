@@ -72,10 +72,13 @@ def judge(group, index, reads, projects):
     return (CANDIDATE, None, link) if link else (MISSING, "link", None)
 
 
-def discover(selected, slot, reads):
-    """`slot` is None for every group. Its stream is None for every stream of the branch."""
+def discover(selected, slot, reads, source="."):
+    """`slot` is None for every group. Its stream is None for every stream of the branch.
+
+    `source` is a checkout of Repo A, or None without one.
+    """
     repository = load_target(selected)
-    index = records.Index([load("."), repository])
+    index = records.Index([*([] if source is None else [load(source)]), repository])
     groups = active_groups(repository)
     rows = {name: [] for name in ("candidates", "otherActive", "inactive", "excluded")}
     missing = {}

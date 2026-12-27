@@ -82,8 +82,9 @@ def _inherit_unbound_thread_prefs(repo, lead_thread, group_scope_id):
 def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
               lead_link="", inherit_prefs=True, refresh_threshold_val=None,
               takeover=False, dispatcher_batch=None, expected_dispatcher_model=None,
-              stream=None, pr_prefix=None):
+              stream=None, pr_prefix=None, kerrigan_request=None):
     """Create, re-enter, or explicitly take over a Project Group (I-1, I-2, I-14)."""
+    require(kerrigan_request is None or not takeover, "a launch from Kerrigan never takes over a slot")
     require(isinstance(lead_thread, str) and lead_thread.strip(), "missing lead thread")
     require(isinstance(project, str) and project.strip(), "missing project ID")
     norm = normalize_target_ref(target_ref)
@@ -106,6 +107,12 @@ def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
                     f"({other_label}); switch window/branch or close that group first"
                 )
         with group_transaction(repo, norm, stream=norm_stream, write=True) as group:
+            if not (group and group.get("status", "active") == "active" and group["leadThreadId"] == lead_thread):
+                from kerrigan import store as hub
+                if kerrigan_request is not None or hub.exists():
+                    # Before the preferences are copied. A dismissal waits for the lock that this command holds.
+                    from kerrigan import registry
+                    registry.check_bootstrap(common(repo), norm, norm_stream, lead_thread, kerrigan_request)
             if group and group.get("status", "active") == "active":
                 if group["leadThreadId"] == lead_thread:
                     if lead_link:

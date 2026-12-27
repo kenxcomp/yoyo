@@ -8,6 +8,7 @@ import tempfile
 import time
 
 from .contracts import decode, digest, encode, require
+from .group_store import refuse_hub
 from .groups import lock_rank_guard
 from .state import common
 
@@ -35,6 +36,11 @@ def _load(path, coordinator, task):
                 and record.get("writerRole") == "dispatcher",
                 "invalid grouped v2 dispatch scope")
     return record
+
+
+def _role_threads(record):
+    """The Worker of a flow record, and its coordinator when it belongs to no group."""
+    return {record.get("thread"), record.get("coordinator") if record.get("version") == 1 else None} - {None}
 
 
 def is_absent(repo, coordinator, task):
@@ -85,10 +91,11 @@ def transaction(repo, coordinator, task, *, write=True):
                         raise Busy("dispatch busy, reconcile after the active operation") from None
                     time.sleep(0.05)
             record = _load(path, coordinator, task)
-            before = digest(record)
+            before, roles = digest(record), _role_threads(record)
             yield record
             if not write or before == digest(record):
                 return
+            refuse_hub(_role_threads(record) - roles)
             with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
                 try:
                     tmp.write(encode(record).encode())

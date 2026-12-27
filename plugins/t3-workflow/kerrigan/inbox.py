@@ -1,0 +1,402 @@
+"""The inbox: `route` and `publish` for coordinators, `turn` and `retire` for the hub, and the autonomous filter."""
+from contextlib import contextmanager, suppress
+from pathlib import Path
+import time
+
+from communication.contracts import digest, require
+from communication.group_store import (
+    GROUPS_DIR_NAME, TERMINAL_DECISION_STATUSES, commands_dir, find_group, group_slot_key, read_private_json,
+    repo_groups_lock,
+)
+from communication.state import common
+from crossrepo import discovery, guard, host
+from sidebar import records
+
+from . import registry, store, wire
+from .store import CLAIMED, CLOSED, INFO, ITEMS, OPEN, REPLIES, REQUESTS, SENT, Stop
+
+OUTPUT_LIMIT = 16000
+REFRESH_TURNS = 12
+AUTONOMOUS_EVENTS = ("pr-opened", "pr-merged", "settled", "autonomous-ended")
+HUMAN_BLOCKER = "external-blocker-requires-human"
+
+
+# ---- groups ----
+def source_of(repository, group):
+    """What a record keeps of its group. The link never belongs to an earlier lead."""
+    lead = group["leadThreadId"]
+    return {"repository": str(repository), "groupId": group["groupId"], "project": group["project"],
+            "targetRef": group["targetRef"], "stream": group.get("stream") or "", "lead": lead,
+            "link": discovery.lead_link(group) or lead}
+
+
+def slot_group(source):
+    """The group in the slot of a stored source, or None when it is closed. An unreadable record proves nothing."""
+    path = Path(source["repository"], GROUPS_DIR_NAME, "groups",
+                group_slot_key(source["targetRef"], source["stream"]) + ".json")
+    group = read_private_json(path)
+    records._check_group(group, path)
+    return group if group.get("status", "active") == "active" else None
+
+
+def group_of(source):
+    """The active group of a stored source, or None when it is gone."""
+    group = slot_group(source)
+    return group if group and group["groupId"] == source["groupId"] else None
+
+
+def closed_decision(group, item):
+    """The final status of the group decision that an item shows, or None."""
+    name = item["envelope"].get("decision")
+    status = ((group.get("decisions") or {}).get(name) or {}).get("status") if name else None
+    return status if status in TERMINAL_DECISION_STATUSES else None
+
+
+@contextmanager
+def led(group_id, lead):
+    """The group, kept from a takeover and a close, when this thread leads it. Otherwise it stops."""
+    with repo_groups_lock(".", write=False):
+        group = find_group(".", group_id=group_id, strict=True)
+        if group is None or group.get("status", "active") != "active":
+            raise Stop(store.GROUP_CLOSED)
+        if group["leadThreadId"] != lead:
+            raise Stop("not_lead")
+        yield group
+
+
+def _own_group(args):
+    group = find_group(".", group_id=args.group, strict=True)
+    require(group is not None and group.get("status", "active") == "active", "this group does not exist or is closed")
+    require(group["leadThreadId"] == args.lead, "the calling thread does not lead this group")
+    return str(common(".")), group
+
+
+# ---- route ----
+def command_prefix(item):
+    return item["claimId"] + "-"
+
+
+def _commands(group, item):
+    """What already exists for a claim: rows that were admitted, and command files whose submit broke off."""
+    prefix, rows = command_prefix(item), group.get("commands") or {}
+    found = [{"commandId": name, "state": "admitted", "status": row.get("status")}
+             for name, row in rows.items() if name.startswith(prefix)]
+    for path in sorted(commands_dir(".").glob(f"{group['groupId']}-{prefix}*.json")):
+        name = path.stem[len(group["groupId"]) + 1:]
+        if name not in rows:
+            frozen = read_private_json(path)
+            found.append({"commandId": name, "state": "frozen", "command": frozen["command"],
+                          "payload": frozen.get("payload")})
+    return found
+
+
+def item_facts(state, item, group=None):
+    """An unfinished item for its coordinator."""
+    label = store.label(state, item)
+    facts = {"label": label, "version": store.version(state, item), "state": item["state"],
+             "sourceId": item["sourceId"]}
+    if item["state"] == OPEN:
+        return {**facts, "text": wire.item(label, item)}
+    return {**facts, "answer": item["answer"], "commandPrefix": command_prefix(item),
+            **({"commands": _commands(group, item)} if group else {})}
+
+
+def belongs(request, key, group):
+    """Whether this group has to finish a claimed request. A launch belongs to the group that its thread founded."""
+    target = request["target"]
+    if target["groupId"] is not None:
+        return key == (target["repository"], target["groupId"])
+    leads = [group["leadThreadId"], *(row["threadId"] for row in group.get("previousLeads") or ())]
+    return (key[0] == target["repository"] and request["claimedBy"] in leads
+            and discovery.in_slot(group, target["targetRef"], target["stream"]))
+
+
+def route(args):
+    empty = {"items": [], "requests": []}
+    try:
+        if store.read() is None:
+            return {"outcome": "direct", "reason": "none", **empty}
+        repository, group = _own_group(args)
+        busy = False
+        try:
+            state = store.snapshot()
+        except store.Busy:
+            # The file is always whole, so the unfinished items are still known.
+            busy, state = True, store.read()
+    except store.Damaged as exc:
+        return {"outcome": "direct", "reason": "damaged", "note": f"Kerrigan is not available: {exc}", **empty}
+    key = repository, args.group
+    unfinished = {
+        "items": [item_facts(state, item, group) for item in state[ITEMS] if item["state"] in (OPEN, CLAIMED)
+                  and key == (item["source"]["repository"], item["source"]["groupId"])],
+        "requests": [{"label": store.label(state, row), "requestId": row["id"], "state": row["state"],
+                      "quotes": [quote["text"] for quote in row["quotes"]], "context": row["context"]}
+                     for row in state[REQUESTS] if row["state"] == CLAIMED and belongs(row, key, group)]}
+    reason = "busy" if busy else registry.unusable(state, host.Reads([], 0))
+    if reason == "unproven":
+        return {**host.evidence_required({state["registry"]["threadId"]: "read"}), **unfinished}
+    return {"outcome": "direct", "reason": reason, **unfinished}
+
+
+# ---- publish ----
+def passes(session, data):
+    """Whether the hub gets this envelope while the session of the group has this state."""
+    if session is None or not session["enabled"]:
+        return True
+    if data["kind"] == wire.MILESTONE:
+        return data["event"] in AUTONOMOUS_EVENTS
+    return any(row.get("id") == data.get("pendingDecision") and row.get("status") == "pending"
+               and row.get("category") == HUMAN_BLOCKER for row in session.get("pendingDecisions") or ())
+
+
+def _source_id(args, data, session):
+    """The durable ID of the item. Each session counts its pending decisions from PD-001 again."""
+    if "pendingDecision" not in data:
+        require(args.source_id is not None, "--source-id is required")
+        return wire.source_id(args.source_id)
+    require(args.source_id is None, "--source-id is left out with pendingDecision")
+    require(session is not None and (session["enabled"] or any(
+        row.get("id") == data["pendingDecision"] for row in session.get("pendingDecisions") or ())),
+        "pendingDecision names no entry of the session of this group")
+    return f"{session['sessionId']}:{data['pendingDecision']}"
+
+
+def publish(args):
+    data = wire.envelope(args.envelope)
+    require(args.source_id is None or wire.source_id(args.source_id), "invalid --source-id")
+    try:
+        if store.read() is None:
+            raise Stop("direct", reason="none")
+        repository, group = _own_group(args)
+        try:
+            session, damage = guard.group_session(".", group), None
+        except guard.READ_ERRORS as exc:
+            session, damage = None, str(exc)
+            if "pendingDecision" in data:
+                raise Stop("direct", reason="session_damaged", note=damage) from None
+        name = _source_id(args, data, session)
+        reads = host.Reads(args.read, registry.READ_AGE)
+        with repo_groups_lock(".", write=False):
+            _repository, group = _own_group(args)
+            with store.change() as state:
+                item = Publication(args, state, data, name, source_of(repository, group))
+                return item.store(group, registry.unusable(state, reads), passes(session, data), damage)
+    except store.Busy:
+        return {"outcome": "direct", "reason": "busy"}
+    except store.Damaged as exc:
+        return {"outcome": "direct", "reason": "damaged", "note": f"Kerrigan is not available: {exc}"}
+
+
+class Publication:
+    """One envelope of a proven lead against the locked state."""
+
+    def __init__(self, args, state, data, name, source):
+        self.args, self.state, self.data, self.name, self.source = args, state, data, name, source
+        self.identity = wire.identity(source["repository"], source["groupId"], name)
+        self.item = next((row for row in state[ITEMS] if row["identity"] == self.identity), None)
+
+    def _own(self, row):
+        return store.group_key(row["source"]) == store.group_key(self.source)
+
+    def _pruned(self):
+        return self.state["identities"].get(store.group_key(self.source), {"numbers": {}})["numbers"]
+
+    def _target(self):
+        """The unfinished item that a summary or resolution ends, or None when it has already ended."""
+        name = self.data.get("resolves")
+        if name is None:
+            return None
+        generation, number, _rev = store.parse_label(name, exact=True)
+        if generation == self.state["generation"] and number in self._pruned().values():
+            return None
+        try:
+            _kind, row = store.find(self.state, name, exact=True, missing="unknown")
+        except Stop as exc:
+            require(exc.result["outcome"] != "unknown", f"resolves names no item of this group: {name}")
+            raise
+        require("envelope" in row and self._own(row), f"resolves names no item of this group: {name}")
+        return row if row["state"] in (OPEN, CLAIMED) else None
+
+    def _resolve(self):
+        """Apply `resolves`. Return whether this envelope closes an item."""
+        target = self._target()
+        if target:
+            store.end(self.state, target, store.RESOLVED, reported=True)
+        return "resolves" in self.data
+
+    def store(self, group, reason, allowed, damage):
+        number = self.item["number"] if self.item else self._pruned().get(self.identity)
+        if number and not (self.item and self.item["state"] in (OPEN, INFO)):
+            with suppress(Stop):
+                self._resolve()
+            return {"outcome": "closed", "label": store.label(self.state, self.item or {"number": number, "rev": 1})}
+        reason = reason or damage and "session_damaged"
+        closes = self._resolve()
+        if reason or not allowed:
+            if closes:
+                return {"outcome": "closed", "resolves": self.data["resolves"]}
+            return {"outcome": "direct", "reason": reason, **({"note": damage} if damage else {})} if reason else {
+                "outcome": "filtered"}
+        self._check_decision(group)
+        strict = self.args.strict or bool(self.item and self.item["strict"])
+        content = digest([self.data, strict])
+        repeated = self.item is not None and self.item["digest"] == content
+        if not repeated:
+            self._save(content, strict)
+        label, number, rev = store.label(self.state, self.item), self.item["number"], self.item["rev"]
+        return {"outcome": "ready", "label": label, "rev": rev, "repeated": repeated, "hostCall": wire.doorbell(
+            self.state["registry"]["threadId"], store.epoch(self.state), label, number, rev, wire.place(self.source))}
+
+    def _check_decision(self, group):
+        name = self.data.get("decision")
+        require(name is None or name in (group.get("decisions") or {}), f"this group has no decision {name}")
+        status = closed_decision(group, {"envelope": self.data})
+        if status:
+            raise Stop(store.DECISION_CLOSED, status=status)
+
+    def _save(self, content, strict):
+        kept = {"digest": content, "envelope": self.data, "strict": strict, "source": self.source, "listed": False,
+                "state": OPEN if self.data["kind"] in wire.QUESTIONS else INFO}
+        if self.item is None:
+            require(self.args.update is None, "--update needs an item with this source ID")
+            self.item = store.add(self.state, ITEMS, kept.pop("state"), identity=self.identity, sourceId=self.name,
+                                  **kept)
+            return
+        shown = {"label": store.label(self.state, self.item), "rev": self.item["rev"],
+                 "text": wire.item(store.label(self.state, self.item), self.item)}
+        if self.args.update is None:
+            raise Stop("exists", **shown)
+        generation, number, rev = store.parse_label(self.args.update, exact=True)
+        require((generation, number) == (self.state["generation"], self.item["number"]),
+                "--update names another item than --source-id")
+        if rev != self.item["rev"]:
+            raise Stop(store.STALE_VERSION, **shown)
+        now = time.time() if kept["state"] == INFO else None
+        self.item.update(kept, rev=rev + 1, endedAt=now)
+
+
+# ---- the hub turn ----
+def survey(state):
+    """{group key: the group, None when it is gone, or an error text} for everything that a turn can end."""
+    rows = [row["source"] for kind in (ITEMS, REPLIES) for row in state[kind]
+            if row["state"] != CLOSED and not (row["state"] == INFO and row["listed"])]
+    rows += [row["target"] for row in state[REQUESTS] if row["state"] in (SENT, CLAIMED) and row["target"]["groupId"]]
+    found = {}
+    for source in [*rows, *state["identities"].values()]:
+        key = store.group_key(source)
+        if key not in found:
+            try:
+                found[key] = group_of(source)
+            except guard.READ_ERRORS as exc:
+                found[key] = records.error_text(exc)
+    return found
+
+
+def _refresh(state, groups):
+    """End what its group can no longer finish, and follow each group to its current lead."""
+    for kind in (ITEMS, REPLIES, REQUESTS):
+        for row in state[kind]:
+            source = row["target"] if kind == REQUESTS else row["source"]
+            if row["state"] in (CLOSED, store.CHOOSING) or not source["groupId"]:
+                continue
+            group = groups.get(store.group_key(source), "not read")
+            if isinstance(group, str) or group is None and row["state"] == INFO:
+                continue
+            if group is None:
+                store.end(state, row, store.GROUP_CLOSED, unconfirmed=row["state"] in (CLAIMED, store.ACCEPTED),
+                          reported=kind == REPLIES and row["state"] == store.ACCEPTED)
+            elif row["state"] in (store.PENDING, SENT) and group["leadThreadId"] != source["lead"]:
+                store.end(state, row, "lead_changed")
+            else:
+                source.update(source_of(source["repository"], group))
+                if kind == REQUESTS:
+                    row["link"] = source["link"]
+                status = closed_decision(group, row) if kind == ITEMS else None
+                if status and not (row["state"] == CLAIMED and any(
+                        name.startswith(command_prefix(row)) for name in group.get("commands") or ())):
+                    store.end(state, row, store.DECISION_CLOSED, detail=status)
+    for key in [key for key in state["identities"] if groups.get(key, "not read") is None]:
+        del state["identities"][key]
+
+
+def _closed(state):
+    """Every record that ended with a reason, once."""
+    found = []
+    for kind in (ITEMS, REPLIES, REQUESTS):
+        for row in state[kind]:
+            if row["state"] == CLOSED and not row["reported"]:
+                row["reported"] = True
+                said = row["answer"]["quotes"] if kind == ITEMS and row["answer"] else [
+                    quote["text"] for quote in row.get("quotes") or ()]
+                link = row["link"] if kind == REQUESTS else row["source"]["link"]
+                found.append({"label": store.label(state, row),
+                              "kind": {ITEMS: "item", REPLIES: "reply", REQUESTS: "request"}[kind],
+                              "reason": row["reason"], "detail": row["detail"], "unconfirmed": row["unconfirmed"],
+                              "quotes": said, "link": link})
+    return found
+
+
+def request_facts(state, row):
+    label = store.label(state, row)
+    return {"label": label, "state": row["state"], "link": row["link"],
+            **({"text": wire.request(label, row)} if row["state"] == store.CHOOSING and row["prompt"] else {})}
+
+
+def _show(state, name):
+    kind, row = store.find(state, name)
+    label = store.label(state, row)
+    shown = wire.item(label, row) if kind == ITEMS else wire.request(label, {
+        **row, "prompt": row["prompt"] or f"State: {row['state']}"})
+    return {"outcome": "item", "label": label, "state": row["state"], "text": shown}
+
+
+def turn(args):
+    state = registry.fence(store.read(), args)
+    if args.item is not None:
+        return _show(state, args.item)
+    groups = survey(state)
+    with store.change() as state:
+        registry.fence(state, args)
+        state["registry"]["turns"] += 1
+        batch = state["batch"] or {"number": 0, "items": []}
+        shown = {tuple(pair) for pair in batch["items"]} if args.shown == batch["number"] else set()
+        for item in state[ITEMS]:
+            item["listed"] = item["listed"] or (item["number"], item["rev"]) in shown
+        _refresh(state, groups)
+        news = [item for item in state[ITEMS] if not item["listed"] and item["state"] in (OPEN, INFO)]
+        items, size = [], 0
+        for item in news:
+            label = store.label(state, item)
+            block = wire.item(label, item)
+            if items and size + len(block) > OUTPUT_LIMIT:
+                break
+            items.append({"label": label, "kind": item["envelope"]["kind"], "link": item["source"]["link"],
+                          "text": block})
+            size += len(block)
+        state["batch"] = {"number": batch["number"] + 1,
+                          "items": [[item["number"], item["rev"]] for item in news[:len(items)]]}
+        unread = {store.group_key(item["source"]): f"The group of {store.label(state, item)} cannot be read now "
+                  f"({groups[store.group_key(item['source'])]}). Its items stay open."
+                  for item in state[ITEMS] if item["state"] in (OPEN, CLAIMED)
+                  and isinstance(groups.get(store.group_key(item["source"])), str)}
+        return {"outcome": "turn", "registration": registry.shown(state), "batch": state["batch"]["number"],
+                "items": items, "more": len(items) < len(news),
+                "open": [{"label": store.label(state, item), "state": item["state"],
+                          "line": wire.line(store.label(state, item), item)} for item in state[ITEMS]
+                         if item["state"] == CLAIMED or item["state"] == OPEN and item["listed"]],
+                "requests": [request_facts(state, row) for row in state[REQUESTS] if row["state"] != CLOSED],
+                "closed": _closed(state), "notes": list(unread.values()),
+                "refreshDue": state["registry"]["turns"] >= REFRESH_TURNS}
+
+
+def retire(args):
+    groups = survey(registry.fence(store.read(), args, retired=True))
+    with store.change() as state:
+        registry.fence(state, args, retired=True)
+        state["registry"]["status"] = store.RETIRED
+        _refresh(state, groups)
+        return {"outcome": "retired", "registration": registry.shown(state),
+                "open": [{"label": store.label(state, item), "state": item["state"], "link": item["source"]["link"],
+                          "line": wire.line(store.label(state, item), item)}
+                         for item in state[ITEMS] if item["state"] in (OPEN, CLAIMED)],
+                "unfinished": [request_facts(state, row) for row in state[REQUESTS] if row["state"] != CLOSED]}
