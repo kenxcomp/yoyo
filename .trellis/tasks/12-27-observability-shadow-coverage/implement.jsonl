@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Policy event passes producer, normalizer, store, two readers and replay"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "One order function and one row validator; no second implementation"}
+{"file": "plugins/t3-workflow/references/observability.md", "reason": "Store layout, locks, event kinds and retention that the change extends"}
+{"file": "plugins/t3-workflow/references/policy.md", "reason": "Tier and shadow contract that must keep its gates"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Brief fields and flow records of grouped launches"}
+{"file": ".trellis/tasks/12-27-observability-shadow-coverage/research/test-isolation-probe.md", "reason": "Which entry points write to the store, with runtimes and limits"}
+{"file": ".trellis/tasks/12-27-observability-shadow-coverage/research/plans/review-ledger.md", "reason": "Dispositions D1 to D15 and the D6 and D7 implementation checks"}
