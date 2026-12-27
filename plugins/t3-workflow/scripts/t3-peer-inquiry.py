@@ -41,8 +41,10 @@ def parser():
         which = ask.add_mutually_exclusive_group(required=True)
         for option in names:
             which.add_argument(option)
-    collect = _command(commands, "collect", *side, "--event", files=("--read",), optional=("--run-id",))
-    collect.add_argument("--send-failed", choices=("expired", "refused"))
+    collect = _command(commands, "collect", *side, "--event", files=("--read",))
+    which = collect.add_mutually_exclusive_group()
+    which.add_argument("--run-id")
+    which.add_argument("--send-failed", choices=("expired", "refused"))
     _command(commands, "answer", *side, "--projects", "--own-read", files=("--read", "--listing", "--pr"),
              optional=("--fact",))
     register = _command(commands, "register", "--kind", "--id", optional=("--reason",))

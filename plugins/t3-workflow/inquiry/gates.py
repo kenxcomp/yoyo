@@ -62,7 +62,7 @@ def gather(repository, group, resource, checkouts, host, budget, releasable=Fals
     """Read records and probe the holder. It starts no Git, so it can run under the group locks."""
     facts = Facts(group, repository, resource, checkouts, host, releasable)
     facts.seen = probe.look(resource, budget)
-    row = Journal(repository.common).owned(resource)
+    row = Journal(repository.common).owned(resource, facts.seen)
     if row and row["groupId"] and probe.fits(row, facts.seen):
         facts.registration = row
         facts.task = next((use for use in repository.uses if use.group is group and use.task_id == row["taskId"]), None)
@@ -150,9 +150,10 @@ def _check_records(facts, uses):
         raise Stop(RETAINED, "cleanup_unsettled")
     if any(row.get("disposition") in gitfacts.KEPT for row in rows):
         raise Stop(RETAINED, "resource_retained")
-    # A run without a process ID can still be alive.
+    # A run without a process ID can still be alive. A task in another worktree has a workflow state that nobody read.
     if (facts.registration["lifetime"] != "task" or facts.state is None or failures
-            or run and not (run.get("pid") and run.get("pgid"))):
+            or run and not (run.get("pid") and run.get("pgid"))
+            or any(not probe.is_same(peers.worktree_of(use), peers.worktree_of(facts.task)) for use in uses)):
         raise Stop(DECLINED, "records_incomplete", UNPROVEN)
 
 

@@ -122,7 +122,7 @@ def locate(resource, repositories, seen):
 
 def registered(resource, repositories, seen):
     """The newest registration that still fits what is visible, or None."""
-    rows = filter(None, (Journal(repository.common).owned(resource) for repository in repositories))
+    rows = filter(None, (Journal(repository.common).owned(resource, seen) for repository in repositories))
     newest = max(rows, key=lambda row: row["registeredAt"], default=None)
     return newest if newest and probe.fits(newest, seen) else None
 

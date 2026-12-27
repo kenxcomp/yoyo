@@ -44,7 +44,8 @@ def register(args):
     resource, repository = wire.canonical(args.kind, name), discovery.load(".")
     store, budget = Journal(repository.common), probe.Budget(peers.PROBE_SECONDS)
     with store.lock(RECEIVED):
-        stored, seen = store.owned(resource), probe.look(resource, budget)
+        seen = probe.look(resource, budget)
+        stored = store.owned(resource, seen)
         if args.lifetime == "keep" and stored and stored["worktree"] == root and probe.fits(stored, seen):
             record = {**stored, "lifetime": "keep", "reason": args.reason}
         else:
@@ -55,7 +56,7 @@ def register(args):
                       "holder": seen and seen.holder.shown(), "file": seen and seen.file, "worktree": root,
                       "groupId": task and task.group["groupId"], "taskId": task and task.task_id,
                       "registeredAt": wire.iso(time.time())}
-        store.write(OWNED, wire.key(resource), record)
+        store.write(OWNED, wire.key(record["resource"]), record)
     return {"outcome": "registered", **{name: record[name] for name in (
         "resource", "lifetime", "holder", "groupId", "taskId")}}
 

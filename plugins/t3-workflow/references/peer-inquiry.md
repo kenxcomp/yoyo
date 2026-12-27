@@ -90,7 +90,7 @@ Send `hostCall` at once and only before `sendBefore`, which is 15 seconds after 
 ### `collect`
 
 ```text
-collect --lead THREAD --group ID --event ID [--run-id ID] [--send-failed expired|refused] [--read THREAD=FILE]
+collect --lead THREAD --group ID --event ID [--run-id ID | --send-failed expired|refused] [--read THREAD=FILE]
 ```
 
 Pass `--run-id` from the send result once. Without it `collect` finds the run by its marker.
@@ -109,7 +109,7 @@ Pass `--run-id` from the send result once. Without it `collect` finds the run by
 | `timeout` | `reason` is `not_started` or `not_finished`. Another resource, or ask the user |
 | `unreachable` | `reason` is `send_expired`, `send_refused`, `delivery_unproven`, `evidence_incomplete`, `run_failed` or `no_valid_reply`. A deleted target thread gives `delivery_unproven`, or `evidence_incomplete` when the run was known. Same step |
 
-A reply counts only when it was finished before the deadline and exactly one distinct reply with this ID exists in the marked run. An answer that arrives later only sets `late: true`. Do not send a second question for the same event.
+A reply counts only when it was finished before the deadline and exactly one distinct reply with this ID exists in the marked run. An answer that arrives later only sets `late: true`. `collect` needs its last read within 30 seconds after the deadline. After that it ends as `timeout` or `unreachable`, also when the reply was in time. Do not send a second question for the same event.
 
 ## 4. A blocked Worker
 
@@ -195,7 +195,7 @@ A repeated inquiry gets the first answer again, byte for byte. Nothing is releas
 All four are evaluated from records and observations, never from the message. They are evaluated a second time under the locks directly before the action.
 
 1. **Ownership.** The newest registration names a task of this group, and the holder is exactly the registered one. The worktree is registered and not the main checkout, and no other group or standalone task names it.
-2. **Lifecycle.** The registration has the lifetime `task`. The task and its cleanup are settled and nothing is left over. No command, decision, delegate, retained entry or test run is open. Every recorded pull request is merged or closed. No Worker ran after the cleanup, and no active thread uses the worktree.
+2. **Lifecycle.** The registration has the lifetime `task`. The task and its cleanup are settled and nothing is left over. No command, decision, delegate, retained entry or test run is open. Every recorded pull request is merged or closed. No Worker ran after the cleanup, and no active thread uses the worktree. If another task of this group has a child worktree of this task as its own worktree, the resource is not released.
 3. **Stale holder.** Lockfile: the file is unchanged, its process does not exist, nobody has the file open and nobody holds a `flock`. Port: the registered process is the only listener, listens on no other port, and has no client and no terminal. For both: no other process of this user works in the worktree.
 4. **Bounded.** The kind can be released, and the action touches only this one object.
 

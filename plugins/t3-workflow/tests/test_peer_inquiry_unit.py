@@ -366,6 +366,12 @@ class Asking(InquiryFixture):
             final = self.collect("--send-failed", reason, event=reason)
             self.assertEqual((final["outcome"], final["reason"]), ("unreachable", f"send_{reason}"))
 
+    def test_a_run_id_and_a_failed_send_exclude_each_other(self):
+        self.ask()
+        before = self.stored()
+        self.collect("--run-id", run_id(LEAD_B, 2), "--send-failed", "refused", expected=2)
+        self.assertEqual(self.stored(), before)
+
     def test_a_deleted_target_ends_an_open_question_only(self):
         for event, args, reason in (("sent", (), "delivery_unproven"),
                                     ("running", ("--run-id", run_id(LEAD_B, 2)), "evidence_incomplete")):
@@ -692,14 +698,24 @@ class Gates(unittest.TestCase):
         def cleanup(**fields):
             return lambda f: self.rebuild(f, cleanupIntent={**f.task.intent, **fields})
 
-        def child_task(facts):
+        def child_task(facts, path="/work/child", **fields):
             owned("allDelegates", canonicalWorktreePath="/work/child", disposition="integrated")(facts)
-            facts.group["tasks"]["task-2"] = {"status": "running", "workerThreadId": "w2", "worktreePath": "/work/child"}
+            facts.group["tasks"]["task-2"] = {"status": "running", "workerThreadId": "w2", "worktreePath": path, **fields}
             self.join(facts)
+
+        def settled_child_task(facts, path="/work/child"):
+            facts.host.threads["w2"] = {**facts.host.threads["worker"], "worktreePath": path}
+            facts.host.listed["w2"] = facts.host.row()
+            child_task(facts, path, status="settled", cleanupIntent={
+                **facts.task.intent, "taskId": "task-2", "commandId": "cleanup-2", "workerThreadId": "w2",
+                "expectedWorktree": path})
 
         unproven = "declined", "lifecycle_unproven", 2, "records_incomplete"
         for name, expected, change in (
             ("open task in a child worktree", ("in_use", None, 2, "task_open"), child_task),
+            # Its own workflow state can record a resource, a test run or a pull request that nobody read.
+            ("settled task in a child worktree", unproven, settled_child_task),
+            ("settled task in the same worktree", (None, None, None, None), lambda f: settled_child_task(f, "/work/a")),
             ("open task", ("in_use", None, 2, "task_open"), lambda f: self.rebuild(f, status="running", cleanupIntent=None)),
             ("open command", ("in_use", None, 2, "open_command"),
              lambda f: f.group["commands"].update(c={"status": "claimed", "taskId": "task"})),
@@ -1047,13 +1063,17 @@ class Answering(OwnerFixture):
 
 
 class Releasing(OwnerFixture):
-    def lockfile(self):
-        """A lockfile of a settled task whose process has ended."""
+    def lockfile(self, *later):
+        """A lockfile of a settled task whose process has ended. `later` registers it again under another spelling."""
         self.open_task()
         holder = self.start("import time; print('ready', flush=True); time.sleep(60)")
         path = self.worktree / "app.lock"
         path.write_text(json.dumps({"pid": holder.pid}))
         self.register("app.lock", "lockfile")
+        if later and not (self.worktree / "APP.lock").exists():
+            self.skipTest("this volume distinguishes case")
+        for lifetime in later:
+            self.register("APP.lock", "lockfile", lifetime)
         holder.kill()
         holder.wait()
         self.finish_task()
@@ -1084,6 +1104,34 @@ class Releasing(OwnerFixture):
         found = self.answer(self.inquiry(resource))
         self.assertEqual((found["status"], before), ("released", "?? app.lock"))
         self.assertEqual([item.name for item in self.worktree.iterdir()], [".git"])
+
+    def check_kept(self, count, *later):
+        path, resource = self.lockfile(*later)
+        found = self.answer(self.inquiry(resource))
+        self.assertEqual((found["status"], found["reply"]["evidence"].get("code")), ("idle_retained", "kept"))
+        self.assertTrue(path.exists())
+        store = journal.Journal(self.repo / ".git")
+        self.assertEqual(len(store.names(journal.OWNED)), count)
+        row = peers.registered(resource, [unittest.mock.Mock(common=self.repo / ".git")], probe.look(resource, probe.Budget(9)))
+        self.assertEqual(row["lifetime"], "keep")
+
+    def test_keep_under_another_spelling_changes_the_record_of_the_file(self):
+        self.check_kept(1, "keep")
+
+    def test_the_newest_record_of_a_file_counts_under_every_spelling(self):
+        self.check_kept(2, "task", "keep")
+
+    def test_an_interrupted_release_counts_under_every_spelling(self):
+        path, resource = self.lockfile("task")
+        store = journal.Journal(self.repo / ".git")
+        attempt = {"registration": store.owned(resource), "gates": [], "renamed": None}
+        data = wire.parse_inquiry(self.inquiry(resource, event="interrupted"))
+        with store.lock(journal.RECEIVED):
+            store.write(journal.RECEIVED, data["inquiryId"], {
+                "version": 1, "state": journal.RELEASING, "inquiryId": data["inquiryId"], "envelope": data, "audit": None,
+                "commit": None, "attempt": attempt, "reply": None})
+        found = self.answer(self.inquiry({**resource, "id": str(path.with_name("APP.lock"))}))
+        self.assertEqual((found["reply"]["reason"], path.exists()), ("prior_release_unconfirmed", True))
 
     def test_the_own_project_is_always_listed(self):
         process = self.settled_listener()

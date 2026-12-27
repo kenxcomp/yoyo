@@ -95,7 +95,12 @@ class Journal:
     def rows(self, folder):
         return [self.read(folder, name) for name in self.names(folder)]
 
-    def owned(self, resource):
+    def owned(self, resource, seen=None):
+        """The registration of a resource. A visible lockfile has the newest one of this file under any spelling."""
+        if resource["kind"] == wire.LOCKFILE and seen and seen.file:
+            # On some volumes several paths name one file, so its identity counts and not the path.
+            rows = [row for row in self.rows(OWNED) if row["file"] == seen.file]
+            return max(rows, key=lambda row: row["registeredAt"], default=None)
         return self.read(OWNED, wire.key(resource))
 
 

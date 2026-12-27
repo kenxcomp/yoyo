@@ -185,7 +185,7 @@ Each Apple platform build leaves ~5–9 GB of `DerivedData`. Clean ONLY paths ex
 Skip this when the folder is absent. A settled cleanup together with the lifetime `task` tells other coordinators that nobody needs the resource any more, so leave no open question here. For each record of THIS worktree with the lifetime `task` ([peer inquiry](../../references/peer-inquiry.md), section 5):
 
 1. **Process of a port**: if PID and start time are still the recorded ones and this task started it, stop exactly that process. Otherwise leave it alone and report it.
-   **Lockfile**: an unchanged file can still be in use. First let the program that this task started end in its normal way, which usually removes its lockfile. Remove a remaining file only if its identity is the recorded one, its recorded process no longer exists, `lsof -- PATH` shows no process, and nobody holds a `flock` on it. Otherwise leave it in place and report it.
+   **Lockfile**: an unchanged file can still be in use. Let the program that this task started end in its normal way, which usually removes its lockfile. Never remove a remaining file yourself. Leave it in place and report it. When another coordinator needs it, `t3-peer-inquiry.py answer` can remove it after all of its checks.
 2. If a person still needs it, run `python3 -B "$PLUGIN_ROOT/scripts/t3-peer-inquiry.py" register --kind KIND --id ID --lifetime keep --reason TEXT` in the same worktree instead.
 3. Never edit or delete a record, and never touch a resource of another worktree.
 
