@@ -273,20 +273,20 @@ def _check_rejection(group, command, task, dispatcher, error, worker_read):
         require(_marked_run(group, command, task, worker_read) in ENDED, "the marked run has not failed or stopped")
 
 
-def _saved_pages(saved):
-    """The message pages of --worker-read, newest first. The cursors show that no page between them is missing."""
-    require(saved is not None, "--worker-read is required")
+def _saved_pages(saved, option="--worker-read"):
+    """The message pages of `option`, newest first. The cursors show that no page between them is missing."""
+    require(saved is not None, f"{option} is required")
     if isinstance(saved, dict):
         return [saved]
     require(isinstance(saved, list) and saved and all(
         isinstance(item, dict) and set(item) == {"requestedCursor", "page"} and isinstance(item["page"], dict)
-        for item in saved), '--worker-read must be one page or a JSON array of {"requestedCursor", "page"} objects')
+        for item in saved), option + ' must be one page or a JSON array of {"requestedCursor", "page"} objects')
     seen, expected = [], None
     for item in saved:
         cursor = item["requestedCursor"]
-        require(type(cursor) is type(expected) and cursor == expected, "--worker-read misses a page: the first "
+        require(type(cursor) is type(expected) and cursor == expected, f"{option} misses a page: the first "
                 "requestedCursor is null and each later one is the earlierPosition of the page before it")
-        require(cursor not in seen, "--worker-read repeats a requestedCursor")
+        require(cursor not in seen, f"{option} repeats a requestedCursor")
         seen.append(cursor)
         expected = item["page"].get("earlierPosition")
     return [item["page"] for item in saved]
@@ -452,15 +452,25 @@ def _read_session(ctx, group, folder, key, owner):
     return data
 
 
+def _proven_session(ctx, group, folder, key, owner):
+    try:
+        return _read_session(ctx, group, folder, key, owner)
+    except READ_ERRORS as exc:
+        raise ValueError(f"cannot verify the autonomous session {folder}/{key}.json: "
+                         f"{exc if isinstance(exc, ValueError) else type(exc).__name__}") from None
+
+
+def group_session(repo, group):
+    """The session in the group's own file, enabled or not, or None. Sessions of other owners have no effect."""
+    folder, key, owner, _selector = next(_session_files(group))
+    return _proven_session(resolve(repo), group, folder, key, owner)
+
+
 def enabled_session(repo, group):
     """(session, selecting arguments) of the first enabled session, or None. Every file must be absent or proven."""
     ctx, found = resolve(repo), []
     for folder, key, owner, selector in _session_files(group):
-        try:
-            data = _read_session(ctx, group, folder, key, owner)
-        except READ_ERRORS as exc:
-            raise ValueError(f"cannot verify the autonomous session {folder}/{key}.json: "
-                             f"{exc if isinstance(exc, ValueError) else type(exc).__name__}") from None
+        data = _proven_session(ctx, group, folder, key, owner)
         if data and data["enabled"]:
             found.append((data, selector))
     return found[0] if found else None

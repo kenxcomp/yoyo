@@ -353,6 +353,26 @@ def find_group(repo, *, group_id=None, target_ref=None, stream=None, lead_thread
     return matches[0] if matches else None
 
 
+def group_role_threads(record):
+    """The threads that have a role in a group record now. The lead of a closed group has none."""
+    found = {record.get("activeDispatcherThreadId")}
+    if record.get("status", "active") == "active":
+        found.add(record.get("leadThreadId"))
+    for task in (record.get("tasks") or {}).values():
+        found |= {task.get("workerThreadId"), task.get("remoteThreadId"),
+                  (task.get("cleanupIntent") or {}).get("workerThreadId")}
+    return found - {None}
+
+
+def refuse_hub(threads):
+    """Refuse a new role for the thread of the Kerrigan hub. Without its folder this is one file check."""
+    if threads:
+        from kerrigan import store
+        if store.exists():
+            from kerrigan import registry
+            registry.refuse_hub(threads)
+
+
 @contextmanager
 def group_transaction(repo, target_ref, *, stream=None, write=True):
     norm = normalize_target_ref(target_ref)
@@ -365,11 +385,13 @@ def group_transaction(repo, target_ref, *, stream=None, write=True):
         if path.exists():
             record = validate_group_record(read_private_json(path), expected_path=path)
         before = digest(record) if record else None
+        roles = group_role_threads(record) if write else None
         yield record
         if not write or not record:
             return
         validate_group_record(record, expected_path=path)
         if before != digest(record):
+            refuse_hub(group_role_threads(record) - roles)
             record["updatedAt"] = now_iso()
             atomic_write_json(path, record)
 

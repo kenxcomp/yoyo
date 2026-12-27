@@ -2,7 +2,7 @@
 
 **Pick models by role in a local web UI and coordinate T3 Code tasks from design to review.**
 
-[![Version](https://img.shields.io/badge/version-1.10.0-c9ff5c?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
+[![Version](https://img.shields.io/badge/version-1.11.0-c9ff5c?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
 [![Skills](https://img.shields.io/badge/skills-10-8f82ff?style=flat-square&labelColor=16171d)](#overview)
 [![T3 Code](https://img.shields.io/badge/T3%20Code-plugin-ffd27a?style=flat-square&labelColor=16171d)](../../README.md)
 [![Python](https://img.shields.io/badge/python-3.9%2B-a5a7b2?style=flat-square&labelColor=16171d)](#local-model-settings)
@@ -12,7 +12,7 @@
 
 [Overview](#overview) · [Quick start](#quick-start--installation) · [Model settings](#local-model-settings) · [Coordination](#branch-coordination--execution-tiers) · [Observability](#observability-persistent-state--autonomous-mode) · [Verification](#verification--tests) · [Related plugins](#related-plugins)
 
-![T3 Workflow routing map: control and intake, the Project Group control plane, execution and recovery lanes, and governance and observability](docs/images/t3-workflow-routing-en.svg)
+![T3 Workflow routing map: control and intake, the optional Kerrigan hub, the Project Group control plane, execution and recovery lanes, and governance and observability](docs/images/t3-workflow-routing-en.svg)
 
 <sub>Lime is the coordinated control path, indigo marks background and parallel work, amber marks observation, feedback and ◆ decision gates. The dispatcher alone writes grouped flow state, and the main window only submits closed contract commands.</sub>
 
@@ -33,11 +33,12 @@ T3 Workflow is the control and delivery layer of Yoyo. It holds the model settin
 | [`t3-insights`](skills/t3-insights/SKILL.md) | Reads local workflow measurements, UI/retry comparisons and suggests improvements. See the [workflow report](references/insights.md). | Review communication overhead, retries, reviewer contributions and model usage. |
 | [`t3-task-cleanup`](skills/t3-task-cleanup/SKILL.md) | Checks ownership before removing task worktrees, temporary branches and build outputs at wrap-up. | A task is merged and green, and its resources should go. |
 | [`t3-coordinator-cleanup`](skills/t3-coordinator-cleanup/SKILL.md) | Checks one Coordinator with all its Workers, Dispatchers, sessions and groups, shows every blocker or a Dry-Run, and retires them step by step after your confirmation. See the [contract](references/coordinator-cleanup.md). | A release or feature is finished and its whole Coordinator should go. |
+| [`t3-kerrigan`](skills/t3-kerrigan/SKILL.md) | Optional shared front desk. One thread per machine shows what every local coordinator has to say, carries your answers back and routes new requests. See the [contract](references/kerrigan.md). | You run several coordinators and want to follow them in one place. |
 | [`t3-autonomous-mode`](skills/t3-autonomous-mode/SKILL.md) | Makes decisions unattended and records the alternatives and risks. Opens a local audit panel to confirm decisions and manage revocable [standing rules](references/standing-rules.md). | You want overnight or unattended execution, or want to stop being asked about one kind of decision. It is off by default. |
 
 ## Quick start & installation
 
-Run these commands from the Yoyo checkout to link the ten skills into `~/.agents/skills/`.
+Run these commands from the Yoyo checkout to link the eleven skills into `~/.agents/skills/`.
 
 ```bash
 bash plugins/t3-workflow/scripts/install-skills.sh
@@ -163,6 +164,17 @@ Two features often need the same port, lockfile or simulator. When one blocks a 
 - **You stay in control.** The launch card asks for this permission. Without a clear result you choose between another resource and waiting. Simulators and other kinds are never released automatically.
 
 It works between coordinators on this machine. In autonomous mode both sides record the inquiry in the audit. See the [peer inquiry reference](references/peer-inquiry.md).
+
+### Kerrigan: one thread for all coordinators
+
+With several coordinators running, their questions are spread over several threads. Open `/t3-kerrigan` in any thread to get one place for all of them. It is optional, works for every repository on this machine, and there is only one at a time.
+
+- **You see everything in one place.** Milestones, blockers, decisions and interview questions arrive with a number, the repository and a link. Kerrigan shows the coordinator's text unchanged and adds no opinion.
+- **You answer in either place.** Reply in Kerrigan ("#12: option 2") or in the coordinator's own thread, which always has the full text too. The first answer counts, and a question that changed meanwhile is shown again before your answer is used.
+- **You can start work there.** Describe a request and name the project. It goes to the coordinator that is responsible, or a new one starts after you confirm the branch.
+- **Nothing depends on it.** Without Kerrigan, or after you close it, every coordinator talks to you directly. Open items are kept on disk and survive a compaction.
+
+PR merges, releases and other irreversible steps need a fresh answer that names the number. Mockups, model settings and secrets stay in the coordinator thread. In autonomous mode only opened and merged PRs, finished tasks, the end of the session and real external blockers reach Kerrigan. Handoffs and peer inquiries still go directly from coordinator to coordinator. See the [Kerrigan reference](references/kerrigan.md).
 
 ### T3 sidebar
 

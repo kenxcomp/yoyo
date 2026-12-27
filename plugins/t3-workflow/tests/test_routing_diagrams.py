@@ -38,3 +38,26 @@ class RoutingDiagrams(unittest.TestCase):
                                     for suffix in ("", "-en")]
                 self.assertEqual([element.tag for element in chinese.iter()],
                                  [element.tag for element in english.iter()])
+
+    def test_diagrams_show_the_hub_in_both_languages(self):
+        for directory, stem in DIAGRAMS:
+            structures = []
+            for suffix, optional in (("", "可选"), ("-en", "optional")):
+                path = directory / f"{stem}{suffix}.svg"
+                with self.subTest(path=path.relative_to(ROOT)):
+                    root = ElementTree.parse(path)
+                    structures.append([element.tag for element in root.iter()])
+                    labels = ["".join(element.itertext()) for element in root.iter()
+                              if element.tag.rsplit("}", 1)[-1] == "text"]
+                    self.assertTrue(any("Kerrigan" in label and optional in label.lower() for label in labels),
+                                    f"Missing optional Kerrigan in {path.name}")
+            self.assertEqual(*structures)
+
+    def test_documents_name_the_hub(self):
+        for path in (ROOT / "README.md", ROOT / "README_CN.md", PLUGIN / "README.md", PLUGIN / "README_CN.md",
+                     ROOT / "docs/agent-architecture.md", ROOT / "CLAUDE.md"):
+            with self.subTest(path=path.relative_to(ROOT)):
+                text = path.read_text()
+                self.assertIn("Kerrigan", text)
+                if path.parent == PLUGIN:
+                    self.assertIn("(references/kerrigan.md)", text)

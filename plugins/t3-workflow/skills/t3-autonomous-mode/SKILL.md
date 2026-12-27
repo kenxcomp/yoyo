@@ -23,6 +23,7 @@ Never pause or stall a thread because of risk tier when `ACTIVE=1`. Every decisi
    - **Checklist B (`queue-pending`)**: reserved ONLY for physically unresolvable external blockers that cannot proceed without human credentials/action (e.g. `external-blocker-requires-human`: missing user-only login/2FA/secret).
 
 3. **Peer inquiry is the one cross-coordinator action without a user trigger**: a blocked task may ask one other active coordinator ([peer-inquiry.md](../../references/peer-inquiry.md)). `t3-peer-inquiry.py` writes the `record-decision` entries of the asking and the answering side itself, so add none by hand. When the first option of a pause is `resume-after-verified-release …` or `resume-after-peer-fact`, this rule comes before rule 1: run the inquiry, submit only a returned `resume`, and never pick the reserved option as a recommendation. Cross-repo `handoff`, `launch` and `dispatch` keep their own rules.
+4. **Kerrigan gets results and real blockers only**: when the user runs `$t3-kerrigan` ([kerrigan.md](../../references/kerrigan.md)), `publish` passes only the milestones `pr-opened`, `pr-merged`, `settled` and `autonomous-ended`, and a `blocker` for an item in Checklist B with the category `external-blocker-requires-human`. `filtered` is the normal answer for everything else. Never publish an `AD-xxx` decision, never reword one to pass the filter, and never wait for Kerrigan. An accepted Kerrigan request is a user request for the intake, but approves no plan or merge.
 
 ## Operations
 

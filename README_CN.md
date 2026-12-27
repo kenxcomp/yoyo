@@ -28,7 +28,7 @@
 )
 ```
 
-检查结果应有 14 行 `OK`，每行对应一个技能。安装脚本会在 `~/.agents/skills/` 下创建符号链接，请保留克隆的仓库目录。如需开启 Claude Code / Antigravity / Codex 进程级硬护栏——包含 `PreToolUse` 分层测试门禁（防误跑全量、同提交去重、异常含 `invocation-error` 错参自愈）与三端 `Stop` 流程汇报守卫（经 HMAC 任务绑定与单回合熔断拦截未汇报里程碑/PR/未确认唤醒与 outbox，不影响普通开发）——可在安装 `t3-workflow` 时附加 `--with-hooks`，或使用 `--hooks-only --test-gate-hooks` / `--hooks-only --reporting-hooks`（搭配 `--check`/`--uninstall`）独立装检卸且保留技能软链与第三方 hook（设置 `T3_FLOW_AUTO_DELIVER=0` 可随时关闭自动 `--deliver` 投递；自定义测试脚本可在仓库放 `.t3-test-policy.json` 或 `~/.config/t3-workflow/test-policy.json`）。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
+检查结果应有 15 行 `OK`，每行对应一个技能。安装脚本会在 `~/.agents/skills/` 下创建符号链接，请保留克隆的仓库目录。如需开启 Claude Code / Antigravity / Codex 进程级硬护栏——包含 `PreToolUse` 分层测试门禁（防误跑全量、同提交去重、异常含 `invocation-error` 错参自愈）与三端 `Stop` 流程汇报守卫（经 HMAC 任务绑定与单回合熔断拦截未汇报里程碑/PR/未确认唤醒与 outbox，不影响普通开发）——可在安装 `t3-workflow` 时附加 `--with-hooks`，或使用 `--hooks-only --test-gate-hooks` / `--hooks-only --reporting-hooks`（搭配 `--check`/`--uninstall`）独立装检卸且保留技能软链与第三方 hook（设置 `T3_FLOW_AUTO_DELIVER=0` 可随时关闭自动 `--deliver` 投递；自定义测试脚本可在仓库放 `.t3-test-policy.json` 或 `~/.config/t3-workflow/test-policy.json`）。在 T3 Code 里选择 **Restart agent session**，然后在自己的项目里试试这条指令。
 
 > 用 `/t3-model-settings` 打开当前项目的模型设置。
 
@@ -85,7 +85,7 @@
 
 [Yoyo 插件市场](.agents/plugins/marketplace.json)收录了 [T3 Workflow](plugins/t3-workflow)、[T3 Tri-Plan](plugins/t3-tri-plan) 和 [T3 CR Loop](plugins/t3-cr-loop)。可以单独用一个技能，也可以交给统筹线程串起各个阶段。
 
-![Yoyo 工作流路由图。模型设置和设计交接进入分支统筹（自由主窗口），主窗口经强契约门禁将结构化命令提交给后台纯净调度器 t3-branch-dispatcher，再按任务档位路由到单线程通道或 Tri-Plan、红蓝对抗 TDD、CR Loop 三阶段流水线，并将决策与里程碑回传主窗口。收尾清理、自主模式和工作流报告位于流程外围。](docs/images/yoyo-workflow-routing.svg)
+![Yoyo 工作流路由图。模型设置和设计交接进入分支统筹（自由主窗口），主窗口经强契约门禁将结构化命令提交给后台纯净调度器 t3-branch-dispatcher，再按任务档位路由到单线程通道或 Tri-Plan、红蓝对抗 TDD、CR Loop 三阶段流水线，并将决策与里程碑回传主窗口。收尾清理、自主模式和工作流报告位于流程外围。用户可以直接与统筹线程对话，也可以选用 Kerrigan 总台。](docs/images/yoyo-workflow-routing.svg)
 
 *实线是统筹编排的路径。点线表示单独启动某个技能，以及可选的本机观测记录。琥珀色菱形是决策门，开启 `/t3-autonomous-mode` 后可自动处理。*
 
@@ -93,6 +93,7 @@
 | --- | --- | --- |
 | 写代码前先比较方案 | [`/t3-tri-plan`](plugins/t3-tri-plan) | 三个不同模型独立提案，裁判在不知道作者的情况下评选，定稿后再揭晓来源。需要已初始化 `.trellis/` 的项目。 |
 | 统筹一个功能的交付 | [`/t3-branch-coordinator`](plugins/t3-workflow) | 自由主窗口：在任意分支建立或绑定项目组，负责需求访谈、UI 签收与确认卡片；通过强契约门禁将派发与阶段推进交给后台纯净调度器 `t3-branch-dispatcher` 在同一工作树中完成规划、开发与审查。 |
+| 同时跟进多个统筹线程 | [`/t3-kerrigan`](plugins/t3-workflow/skills/t3-kerrigan/SKILL.md) | 可选。每台机器一个线程，不限仓库，集中展示本机所有统筹线程的里程碑和提问，转达你的回答，并分派新需求。 |
 | 让测试独立于实现 | [`/t3-tdd-adversarial`](plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md) | Blue 负责实现与单测，Red 在独立工作树中验证新旧业务行为。新增和修复用例验证先红后绿，保留场景验证前后均通过。 |
 | 审查分支并修复问题 | [`/t3-cr-loop`](plugins/t3-cr-loop) | 首轮由多个模型独立完整审查，后续按实际改动和风险复核。默认在本地结束。 |
 | 对结果不满意，打断点换多模型重试 | [`/t3-retry`](plugins/t3-workflow/skills/t3-retry/SKILL.md) | 冻结对话锚点与隐藏 Git 树快照，批量勾选多个模型并发 Fork（改代码自动隔离临时工作树），对比 Diff 采纳胜出结果，并将胜率与换模流向反哺 `/t3-insights` 和 `/t3-model-settings`。 |
@@ -100,7 +101,7 @@
 
 第一次体验可以在有提交的功能分支上运行 `/t3-cr-loop`。规划和代码审查在首次运行时会分别引导你配置模型并授权服务商。要在本地合并，使用 `/t3-cr-loop-merge`。要推送并创建或更新 PR，使用 `/t3-cr-loop-pr`。
 
-[**T3 Workflow**](plugins/t3-workflow) 还提供四个技能。用 `/t3-handoff` 交接已确认的设计，用 `/t3-task-cleanup` 清理任务创建的资源，用 [`/t3-coordinator-cleanup`](plugins/t3-workflow/references/coordinator-cleanup.md) 将已完成的统筹线程连同其名下全部资源一并退役，用 `/t3-autonomous-mode` 开启无人值守。需求涉及另一个仓库时，统筹线程还可以[跨仓库安排工作](plugins/t3-workflow/references/cross-repo.md)：交给那里已有的统筹线程、新建一个，或由自己直接派发任务。端口或锁文件被本机另一个活跃的统筹线程占用时，它可以发起一次[对等询问](plugins/t3-workflow/references/peer-inquiry.md)：由占用方回答，只有证明资源已无人使用时才会释放。自主模式默认关闭，开启后可以自动处理高风险决策，并将满足条件的 PR 合并到允许的目标分支。结束后，本地审计面板会按类别列出全部决策。你可以逐类确认、复制纠正提示词，或对某类决策选择“不再询问”，在当前项目或所有项目中生效。这类[长期授权](plugins/t3-workflow/references/standing-rules.md)可以随时撤销，不会合并 PR、执行破坏性 Git 操作或正式发布。
+[**T3 Workflow**](plugins/t3-workflow) 还提供以下技能。用 `/t3-handoff` 交接已确认的设计，用 `/t3-task-cleanup` 清理任务创建的资源，用 [`/t3-coordinator-cleanup`](plugins/t3-workflow/references/coordinator-cleanup.md) 将已完成的统筹线程连同其名下全部资源一并退役，用 `/t3-autonomous-mode` 开启无人值守。需求涉及另一个仓库时，统筹线程还可以[跨仓库安排工作](plugins/t3-workflow/references/cross-repo.md)：交给那里已有的统筹线程、新建一个，或由自己直接派发任务。端口或锁文件被本机另一个活跃的统筹线程占用时，它可以发起一次[对等询问](plugins/t3-workflow/references/peer-inquiry.md)：由占用方回答，只有证明资源已无人使用时才会释放。同时运行多个统筹线程时，可以选用 [`/t3-kerrigan`](plugins/t3-workflow/references/kerrigan.md)（Kerrigan 总台）：它在一个线程里汇总所有统筹线程的里程碑和提问，把你的回答原样带回，并将新需求转给合适的统筹线程。你仍然可以随时直接和任何一个统筹线程对话。自主模式默认关闭，开启后可以自动处理高风险决策，并将满足条件的 PR 合并到允许的目标分支。结束后，本地审计面板会按类别列出全部决策。你可以逐类确认、复制纠正提示词，或对某类决策选择“不再询问”，在当前项目或所有项目中生效。这类[长期授权](plugins/t3-workflow/references/standing-rules.md)可以随时撤销，不会合并 PR、执行破坏性 Git 操作或正式发布。
 
 新建的本地三阶段任务默认沿用 Host 上下文。统筹根据容量、交接和恢复需要决定是否重建上下文。普通完整 TDD 任务有明确风险依据时，统筹可在[任务卡](plugins/t3-workflow/references/policy.md)中指定 `routine`。完整三盲锁案后可直接准备实施，首轮完整 CR 无阻塞或满足条件的局部修复复核通过后可进入终验。高风险、在途和未指定的评审沿用严格规则。范围外的中高优先级 Bug 由用户决定是否另建卡，同根因的其他位置一并说明。
 
