@@ -48,7 +48,7 @@ def delivery_feedback(args):
         repo = args.repo.expanduser().resolve(strict=True)
         project = project_key(repo)
         target = scope(args, project, repo)
-    except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError) as exc:
         raise Refusal("unverified-scope", "the repository, scope or workflow file cannot be verified") from exc
     evidence, gate = verify(repo, project, target["coordinator"], target["task"], grouped=args.grouped)
     event = dict(v=1, event_id=args.event_id, kind="feedback", outcome=args.outcome)

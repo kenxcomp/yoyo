@@ -45,8 +45,8 @@ class DeliveryFeedbackRefusals(ObservationFixture):
         plain.mkdir()
         off = dict(self.env, T3_WORKFLOW_METRICS="0")
         selector = ("--coordinator", self.scope, "--task", self.task)
-        for repo in (self.tmp / "absent", plain):
-            with self.subTest(repo=repo.name):
+        for repo in (self.tmp / "absent", plain, "~no-such-account-of-this-test/repo"):
+            with self.subTest(repo=str(repo)):
                 self.refuse("unverified-scope", *selector, repo=repo)
                 self.refuse("collection-disabled", *selector, repo=repo, env=off)
                 self.assertEqual(self.feedback("--coordinator", self.scope, repo=repo).returncode, 2)
