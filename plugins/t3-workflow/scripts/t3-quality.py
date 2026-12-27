@@ -37,12 +37,15 @@ def scope(args, project, repo):
     return dict(project=project, coordinator=coordinator, task=task)
 
 
-def delivery_feedback(args, repo):
+def delivery_feedback(args):
     """Record the operator's outcome for one launched task. The operator states that it was delivered."""
     if not collection_enabled():
         raise Refusal("collection-disabled", "metrics are off, so nothing was recorded")
-    args.coordinator = GROUP_PREFIX + args.group if args.group is not None else args.coordinator
     try:
+        if args.group is not None:
+            require(args.group.strip(), "missing group")
+            args.coordinator = GROUP_PREFIX + args.group
+        repo = args.repo.expanduser().resolve(strict=True)
         project = project_key(repo)
         target = scope(args, project, repo)
     except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
@@ -160,13 +163,13 @@ def main():
         print(json.dumps(result, sort_keys=True))
         # An entry that another run still holds is no failure. Any other one needs the operator.
         return int(args.apply and any(entry["reason"] != "busy" for entry in result["leftovers"]))
-    repo = args.repo.expanduser().resolve(strict=True)
     if args.action == "delivery-feedback":
         if (args.workflow is None) == (args.task is None):
             cli.error("--group and --coordinator need --task, and --workflow excludes it")
         if not re.fullmatch(contracts()["feedback"][1]["event_id"]["pattern"], args.event_id):
             cli.error("invalid event ID")
-        return delivery_feedback(args, repo)
+        return delivery_feedback(args)
+    repo = args.repo.expanduser().resolve(strict=True)
     project = project_key(repo)
     if args.action == "prune":
         result = prune(project, args.keep_days, apply=args.apply)

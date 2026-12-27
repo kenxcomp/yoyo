@@ -336,6 +336,7 @@ def read_existing(folder):
     try:
         # Records are immutable. A concurrent append can appear on the next scan.
         fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        check_locked(folder, handle)
         return _records(folder)
     finally:
         os.close(handle)

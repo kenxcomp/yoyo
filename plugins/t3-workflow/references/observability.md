@@ -166,7 +166,8 @@ whether a successful final gate was recorded. Without proof of a launch it write
 The answer is stored once. Repeating it prints `replayed`. A different outcome under the same event ID prints
 `conflict`, exits 1 and keeps the first one. Report a later, separate incident with its own `--event-id`. A
 refusal starts with a code: `collection-disabled`, `unverified-scope`, `contradictory-record`,
-`task-without-launch` or `storage-unavailable`. The older `feedback` command records a statement for any
+`task-without-launch` or `storage-unavailable`. Repeat the command when the text says that a record or the
+store is busy. The older `feedback` command records a statement for any
 scope without this check.
 
 ## Local retention

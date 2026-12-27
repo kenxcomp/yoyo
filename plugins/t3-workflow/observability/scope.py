@@ -26,6 +26,8 @@ def _flow_record(repo, scope, task):
                        record["version"] == 2 and GROUP_PREFIX + record["groupId"] != scope):
             raise ValueError("wrong flow scope")
         return record
+    except flow_store.Busy as exc:
+        raise Refusal("storage-unavailable", "the flow record is busy, repeat the command") from exc
     except Exception as exc:
         raise Refusal("contradictory-record", "the flow record is unreadable or belongs to another scope") from exc
 
@@ -37,12 +39,15 @@ def _group_task(repo, scope, task):
             tasks = group.get("tasks") or {}
             if group["groupScopeId"] == scope and task in tasks:
                 entry = tasks[task]
+                # A copied repository keeps the group records of the original one.
+                if group.get("projectKey") != project_key(repo):
+                    raise ValueError("wrong group project")
                 if not isinstance(entry, dict) or entry.get("taskId", task) != task:
                     raise ValueError("wrong group task")
                 return entry
         return None
     except Exception as exc:
-        raise Refusal("contradictory-record", "a project group record is damaged") from exc
+        raise Refusal("contradictory-record", "a project group record is damaged or belongs to another repository") from exc
 
 
 def _observed_rows(project, scope, task):

@@ -24,7 +24,7 @@ from observability.quality import record_quality
 from observability.report import summarize
 from observability.retention import prune
 from observability.scope import Refusal
-from observability.store import digest, directory, load, observation, record
+from observability.store import digest, directory, load, observation, read_existing, record
 
 
 class Observations(unittest.TestCase):
@@ -475,6 +475,15 @@ class Observations(unittest.TestCase):
         with self.before("fcntl.flock", move):
             later = time.time_ns() // 1_000_000 + 9 * 86_400_000
             self.assertEqual(prune(self.args["project"], 1, now=later)["scan"]["unreadable_or_busy_tasks"], 1)
+        self.assertTrue(record(**self.args))
+
+        def replaced():
+            move()
+            self.assertTrue(record(**self.args))
+
+        with self.before("fcntl.flock", replaced), self.assertRaises(BlockingIOError):
+            read_existing(folder)
+        move()
         with self.assertRaises(FileNotFoundError):
             with directory(*self.scope, create=False):
                 pass
