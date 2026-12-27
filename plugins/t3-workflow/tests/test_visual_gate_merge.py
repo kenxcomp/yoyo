@@ -203,6 +203,20 @@ class Merging(VisualGroup):
                              observation=dict(SOURCE, prUrl=reused, prNumber=44))
         self.assertTrue(allowed["allowed"], allowed)
 
+        accepted = Merging()
+        self.addCleanup(accepted.doCleanups)
+        accepted.setUp()
+        accepted.assert_verdict_survives_reopening()
+
+    def assert_verdict_survives_reopening(self):
+        self.launch_candidate()
+        head = self.publish_pass()
+        self.obj(self.group("close", "--group", self.gid, "--lead", "L1", "--force", "--reason",
+                            "Rotate the group with an accepted PR"), "force close group")
+        self.open_group()
+        result = self.merge(sha=head, observation=SOURCE)
+        self.assertTrue(result["allowed"], result)
+
     def test_sibling_stream_fork_and_removed_remote(self):
         self.launch_candidate()
         self.open_group(stream="release")

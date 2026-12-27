@@ -27,7 +27,6 @@ class Hook(VisualFixture):
             ("git --no-optional-locks push origin HEAD", self.worker),
             (f"git -C {path} push origin HEAD", self.repo),
             (f"git -C .. -C {relative} push origin HEAD", self.worker),
-            ("git push -C ignored origin HEAD", self.worker),
             ("env git push origin HEAD", self.worker),
             ("bash -c 'git push origin HEAD'", self.worker),
             (f"(cd {path} && git push origin HEAD)", self.repo),
@@ -35,6 +34,9 @@ class Hook(VisualFixture):
         ]:
             with self.subTest(command=command):
                 self.deny(command, at=where, reason="fingerprint_changed")
+        # Git rejects -C after push, so only the refusal matters and not its code.
+        misplaced = self.object(self.hook("git push -C ignored origin HEAD"))["hookSpecificOutput"]
+        self.assertEqual(misplaced["permissionDecision"], "deny")
         self.success(self.wf("patch", body={"stage": "completed"}))
         self.deny("git push origin HEAD", reason="fingerprint_changed")
         self.allow("git push --dry-run origin HEAD")

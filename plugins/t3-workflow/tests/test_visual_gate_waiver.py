@@ -152,6 +152,7 @@ class Approving(FailedRun):
         self.assertNotEqual(refusal.returncode, 0, refusal.stdout)
         self.assertIn("visual_waiver_unauthorized", refusal.stderr)
         self.assertFalse(json.loads(case.flow_path().read_text())["visualGate"].get("waivers"))
+        self.setUp()  # The grouped fixture replaced HOME.
         self.failed()
         waiver = self.request_waiver()
         pause = self.pause_flow(options=["Fix the spacing", "Ask a person"])
@@ -257,7 +258,6 @@ class Autonomous(FailedRun):
     # Reuse the established loopback-only endpoint fixture and its cleanup.
     panel_command = test_autonomous_panel.AutonomousPanel.panel_command
     serve = test_autonomous_panel.AutonomousPanel.serve
-    request = test_autonomous_panel.AutonomousPanel.request
     api = test_autonomous_panel.AutonomousPanel.api
 
     def setUp(self):
@@ -372,6 +372,8 @@ class Autonomous(FailedRun):
         report = self.success(self.auto("report", "--stdout")).stdout
         self.assertIn("## 已拒绝的视觉豁免", report)
         self.env = dict(os.environ)
+        # The flow fixture keeps its request ID under the name of this helper.
+        self.request = test_autonomous_panel.AutonomousPanel.request.__get__(self)
         with self.serve("--session", self.session, repo=self.worker) as url:
             panel = self.api(url)
         self.assertIn(refused["REFUSED_ID"], json.dumps(panel["refusedWaivers"]))

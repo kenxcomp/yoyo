@@ -386,6 +386,7 @@ class Contracts(VisualFixture):
     def test_committed_plan_rules_are_required_for_stage_2(self):
         plan = self.worker / "design.md"
         self.flow_start(plan=plan.name)
+        before_plan = self.head()
         self.commit(plan.name, plan_block(PLAN))
         self.success(self.wf("patch", body={"taskMeta": {"planCommitSha": self.head()}}))
         readiness = self.wf("check-stage-ready", "--for", "stage2")
@@ -403,7 +404,10 @@ class Contracts(VisualFixture):
         self.commit(plan.name, plan_block(PLAN) * 2)
         self.success(self.wf("patch", body={"taskMeta": {"planCommitSha": self.head()}}))
         self.install_contract(source="--plan", path=plan.name, reason="block_duplicate")
-        self.install_contract(source="--plan", path="prd.md", reason="plan_uncommitted")
+        # Another file is no plan of this task. The plan itself has to be in planCommitSha.
+        self.install_contract(source="--plan", path="prd.md", reason="contract_not_allowed")
+        self.success(self.wf("patch", body={"taskMeta": {"planCommitSha": before_plan}}))
+        self.install_contract(source="--plan", path=plan.name, reason="plan_uncommitted")
         without_size = {key: value for key, value in PLAN.items() if key != "fixedSize"}
         self.commit(plan.name, plan_block(without_size))
         self.success(self.wf("patch", body={"taskMeta": {"planCommitSha": self.head()}}))
