@@ -242,7 +242,7 @@ class Hook(HookFixture):
         sub = self.path / "sub"
         sub.mkdir()
         (self.path / "scripts").mkdir()
-        script = self.path / "scripts/test.sh"
+        script = self.path / "scripts/build.sh"
         script.write_text("#!/bin/sh\nexit 0\n")
         script.chmod(0o755)
         for harness, command, output, kind, platform in (
@@ -253,7 +253,7 @@ class Hook(HookFixture):
             ("antigravity", "swift build --scratch-path scratch", self.path / "scratch", "other", None),
             ("claude", "xcodebuild build -sdk iphonesimulator18.2 -derivedDataPath sim",
              self.path / "sim", "derived-data", "ios-simulator"),
-            ("claude", "./scripts/test.sh --output-dir products", self.path / "products", "test-output", None),
+            ("claude", "./scripts/build.sh --output-dir products", self.path / "products", "test-output", None),
             ("claude", "xcodebuild build -sdk macosx -derivedDataPath mac",
              self.path / "mac", "derived-data", "macos"),
         ):

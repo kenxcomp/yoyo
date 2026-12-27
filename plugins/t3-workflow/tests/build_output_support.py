@@ -127,6 +127,13 @@ class BuildFixture(SettlementSupport, RetirementFixture):
         path = self.member(gid, state=state)
         return path, self.start_job(gid, path)
 
+    def built_job(self):
+        """A cleanup of a task that has a managed folder. No folder can be added once the cleanup exists."""
+        gid = self.unit()
+        path = self.member(gid, state=True)
+        output = self.build_path(path)
+        return path, self.start_job(gid, path), output
+
     def start_job(self, gid, path, *, command="settle-build", **payload):
         self.submit_command(gid, command, "task.settle", workerThreadId=WORKER,
                             payload={"worktreePath": str(path), **payload})

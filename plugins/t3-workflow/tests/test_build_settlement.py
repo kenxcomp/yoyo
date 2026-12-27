@@ -9,8 +9,7 @@ from sidebar_support import git_snapshot
 
 class Findings(BuildFixture):
     def test_unexplained_folder_at_the_threshold(self):
-        path, job = self.job()
-        registered = self.build_path(path)
+        path, job, registered = self.built_job()
         sibling = registered.parent / "sibling"
         receipt = {"buildOutputs": [entry(registered, reason="working cache")]}
         self.add(path, row(registered, "retained", kind="derived-data"))
@@ -33,8 +32,7 @@ class Findings(BuildFixture):
         self.assertEqual(git_snapshot(registered.parent), before)
 
     def test_empty_registry_with_a_filled_root(self):
-        path, job = self.job()
-        path_in_root = self.build_path(path)
+        path, job, path_in_root = self.built_job()
         self.edit_state(path, ownership=self.state(path)["ownership"] | {"buildOutputs": []})
         allocated_file(path_in_root / "cache", 12_208)
         for fields in ({}, {"buildOutputs": []}):
@@ -164,8 +162,7 @@ class Settling(BuildFixture):
         self.assertFalse(cache.exists())
 
     def test_busy_and_evidence_outputs_are_kept(self):
-        path, job = self.job()
-        cache = self.build_path(path)
+        path, job, cache = self.built_job()
         evidence = self.tmp / "evidence"
         evidence.mkdir()
         (evidence / "report").write_text("acceptance evidence")

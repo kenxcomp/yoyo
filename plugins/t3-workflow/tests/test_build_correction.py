@@ -221,6 +221,7 @@ class Retiring(CorrectionFixture):
         self.host.finish(WORKER)
         self.assertEqual(self.settle(job).get("action"), "organize_once")
         self.end_settle(job)
+        self.host.finish(DISPATCHER)
         self.assertTrue((orphan / "data").is_file())
         _, answer = self.drive(until="deliver-summary")
         self.assertEqual(answer.get("state"), "action", answer)
