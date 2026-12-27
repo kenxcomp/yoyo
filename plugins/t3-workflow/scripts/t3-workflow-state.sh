@@ -22,6 +22,8 @@
 #   update-test-gate (--file JSON | --json STR) --expected-revision N
 #                                                               (atomically update validated testGate section with monotonic CAS)
 #   increment-test-blocked                                      (atomically increment testGate.blockedCount under lock)
+#   update-visual-gate --op OP --gate-id ID --expected-revision N (--file JSON | --json STR)
+#                                                               (written only by t3-visual-gate.py, see references/visual-gate.md)
 #   check-stage-ready --for (stage2|stage3|cleanup)             (read-only: single-snapshot preflight gate; 0=ready, 1=not ready, 2=error)
 #   reset --confirm [--force]                                   (archive/remove state file)
 #
@@ -111,7 +113,7 @@ read_json_input_to_file() {
 # Reusable strict typed-JSON + schema + atomic-commit Perl engine.
 # Exits 0 on success, 1 on check-ready READY=0, 2 on ANY validation/IO/identity error.
 run_state_perl() {
-  perl -MJSON::PP -MEncode -MDigest::SHA=sha256_hex -MFcntl=O_RDONLY,O_WRONLY,O_CREAT,O_EXCL -MFile::Basename=dirname -e '
+  perl -MCwd=abs_path -MJSON::PP -MEncode -MDigest::SHA=sha256_hex -MFcntl=O_RDONLY,O_WRONLY,O_CREAT,O_EXCL -MFile::Basename=dirname -e '
     use strict; use warnings;
     binmode(STDOUT, ":raw");
     binmode(STDERR, ":raw");
@@ -677,18 +679,59 @@ run_state_perl() {
       $req_nonneg_int->($h->{blockedCount}, "$w.blockedCount");
     };
 
+    # Closed shapes of the visualGate section. The type of a field follows from its name.
+    my %VG_KEYS = (
+      section       => [qw(v gateId revision contract captures pendingRun runs failedCaptureDigests waiverRequest)],
+      contract      => [qw(planRef digest platform fixedSize prototypeViewport viewports states themes nonUiPaths designs)],
+      designs       => [qw(path sha256)],
+      captures      => [qw(digest headSha fingerprint items)],
+      items         => [qw(cell path sha256 width height scale settledBy chromeComplete)],
+      pendingRun    => [qw(nonce clientRequestId role headSha fingerprint contractDigest captureDigest)],
+      runs          => [qw(nonce taskId clientRequestId role headSha fingerprint contractDigest captureDigest replyPath replySha256 verdict findings)],
+      findings      => [qw(id cell dimension kind scope severity evidence)],
+      waiverRequest => [qw(id path sha256 runTaskId)],
+      drop          => [qw(nonce)],
+    );
+    my %VG_ENUM = (platform => qr/\A(?:desktop|mobile|web)\z/, role => qr/\A(?:UI_A|CR_REVIEWER)\z/, verdict => qr/\A(?:PASS|FAIL)\z/,
+                   gateId => qr/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/);
+    my $validate_visual;
+    $validate_visual = sub {
+      my ($n, $kind, $w) = @_;
+      my $h = $req_obj_keys->($n, $w, $VG_KEYS{$kind});
+      for my $k (sort keys %$h) {
+        my ($v, $at) = ($h->{$k}, "$w.$k");
+        if ($k =~ /\A(?:designs|items|runs|findings)\z/) {
+          fail2("$at must be an array") unless $v->[0] eq "arr";
+          $validate_visual->($v->[1][$_], $k, "${at}[$_]") for 0 .. $#{$v->[1]};
+        }
+        elsif ($k =~ /\A(?:contract|captures|pendingRun|waiverRequest)\z/) { $validate_visual->($v, $k, $at) if $v->[0] ne "null"; }
+        elsif ($k =~ /\A(?:viewports|states|themes|nonUiPaths|failedCaptureDigests)\z/) { $req_str_arr->($v, $at); }
+        elsif ($k =~ /\A(?:v|width|height|scale)\z/) { $req_pos_int->($v, $at); }
+        elsif ($k eq "revision") { $req_nonneg_int->($v, $at); }
+        elsif ($k =~ /\A(?:fixedSize|chromeComplete)\z/) { $req_bool->($v, $at); }
+        elsif ($k eq "headSha") { $req_sha->($v, $at); }
+        else {
+          my $s = $req_nonempty_str->($v, $at);
+          fail2("$at must be a SHA-256") if $k =~ /(?:sha256|digest|fingerprint)\z/i && $s !~ /\A[0-9a-f]{64}\z/;
+          fail2("invalid $at") if $VG_ENUM{$k} && $s !~ $VG_ENUM{$k};
+        }
+      }
+      return $h;
+    };
+
     my $validate_state_ast = sub {
       my ($ast) = @_;
       fail2("state must be a JSON object") unless defined($ast) && $ast->[0] eq "obj";
       my $s = $ast->[1];
       my @core = qw(schemaVersion worktreeRoot gitCommonDir taskBranch stage createdAt updatedAt taskMeta mergeState planCalibration crState ownership);
-      my %allowed = map { $_ => 1 } (@core, "testGate");
+      my %allowed = map { $_ => 1 } (@core, "testGate", "visualGate");
       for my $k (@core) { fail2("state.$k is required") unless exists $s->{$k}; }
       for my $k (keys %$s) { fail2("unknown key state.$k") unless $allowed{$k}; }
       if (!exists $s->{testGate}) {
         $s->{testGate} = $default_test_gate_ast->();
       }
       $validate_test_gate_ast->($s->{testGate}, "testGate");
+      $validate_visual->($s->{visualGate}, "section", "visualGate") if exists $s->{visualGate};
       fail2("unsupported schemaVersion") unless $req_pos_int->($s->{schemaVersion}, "schemaVersion") == 1;
       $req_nonempty_str->($s->{worktreeRoot}, "worktreeRoot");
       $req_nonempty_str->($s->{gitCommonDir}, "gitCommonDir");
@@ -769,6 +812,7 @@ run_state_perl() {
         if ($k eq "testGate") {
           fail2("testGate cannot be modified via init/patch — use update-test-gate");
         }
+        fail2("visualGate cannot be modified via init/patch — use t3-visual-gate.py") if $k eq "visualGate";
         fail2("cannot modify top-level key '\''$k'\'' via patch (use upsert-* for ownership)") unless $allowed{$k};
       }
       if (exists $p->{stage}) {
@@ -826,6 +870,27 @@ run_state_perl() {
       local $/; my $out = <$gh>;
       close $gh;
       return ($?, defined $out ? $out : "");
+    };
+
+    my $head_of = sub {
+      my ($rc, $sha) = $run_git_raw->($_[0], "rev-parse", "--verify", "HEAD");
+      $sha =~ s/\s+//g;
+      fail2("cannot resolve HEAD") if $rc != 0 || $sha !~ /\A[0-9a-f]{40,64}\z/;
+      return $sha;
+    };
+
+    # A child worktree stays gated when the state of its host is lost, so it gets the marker before its registration.
+    my $copy_visual_marker = sub {
+      my ($st_file, $common, $child) = @_;
+      my $marker = dirname($st_file) . "/t3-visual-gate.json";
+      return unless (-l $marker || -e $marker) && length($child) && -d Encode::encode("UTF-8", $child);
+      my $raw = Encode::encode("UTF-8", $child);
+      my ($rc, $dirs) = $run_git_raw->($raw, "rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir");
+      my ($dir, $its_common) = split /\n/, $dirs;
+      fail2("cannot mark the child worktree $child for the visual gate")
+        if $rc != 0 || !defined($its_common) || Cwd::abs_path($its_common) ne Encode::encode("UTF-8", $common);
+      return if Cwd::abs_path($dir) eq dirname($st_file);
+      $commit_ast_atomically->("$dir/t3-visual-gate.json", $read_typed_file->($marker, "visual gate marker"));
     };
 
     # Exact-byte, literal-pathspec, submodule-aware tree hash at exact $rev!
@@ -931,6 +996,127 @@ run_state_perl() {
       $commit_ast_atomically->($st_file, $ast);
       print "TEST_GATE_SCOPE=" . $tg_ast->[1]{scope}[1] . "\nTEST_GATE_REVISION=$next_rev\nUPDATED_AT=$now\n";
       exit 0;
+    }
+
+    if ($op eq "update-visual-gate") {
+      my ($st_file, $in_file, $wt_raw, $branch_raw, $now, $vop, $gate_id, $exp_rev) = @ARGV;
+      my ($wt, $branch) = ($dec_utf8->($wt_raw), $dec_utf8->($branch_raw));
+      my $ast = $read_typed_file->($st_file, "state");
+      $validate_state_ast->($ast);
+      $check_identity->($ast, $wt, $branch, 0);
+      my %kind = ("set-contract" => "contract", "set-captures" => "captures", "start-run" => "pendingRun",
+                  "finish-run" => "runs", "drop-run" => "drop", "set-waiver-request" => "waiverRequest");
+      fail2("update-visual-gate: unknown --op $vop") unless $kind{$vop};
+      my $in = $read_typed_file->($in_file, "visualGate payload");
+      my $p = $validate_visual->($in, $kind{$vop}, $vop);
+      my $sec = $ast->[1]{visualGate};
+      if (!$sec) {
+        fail2("STATE_CONFLICT: the state has no visualGate section") unless $vop eq "set-contract" && $exp_rev eq "0";
+        fail2("this worktree is not gated") unless -f dirname($st_file) . "/t3-visual-gate.json";
+        $sec = $O->({v => $N->(1), gateId => $S->($dec_utf8->($gate_id)), revision => $N->(0), contract => $NULL->(),
+                     captures => $NULL->(), pendingRun => $NULL->(), runs => $A->([]), failedCaptureDigests => $A->([]),
+                     waiverRequest => $NULL->()});
+        $ast->[1]{visualGate} = $sec;
+      }
+      my $g = $sec->[1];
+      my $rev = $g->{revision}[1];
+      my $same = sub { $J->encode($ast_to_plain->($_[0])) eq $J->encode($ast_to_plain->($_[1])) };
+      my $done = sub { print "VISUAL_GATE_ID=$g->{gateId}[1]\nVISUAL_GATE_REVISION=$g->{revision}[1]\n"; exit 0; };
+      fail2("STATE_CONFLICT: expected gate ID $gate_id, got $g->{gateId}[1]") unless $g->{gateId}[1] eq $gate_id;
+      if ($vop eq "finish-run") {
+        my ($known) = grep { $_->[1]{taskId}[1] eq $p->{taskId}[1] } @{$g->{runs}[1]};
+        $done->() if $known && $same->($known, $in);
+        fail2("this delegate already has another recorded run") if $known;
+      }
+      fail2("STATE_CONFLICT: expected visualGate.revision=$exp_rev, got $rev") unless $rev == int($exp_rev);
+      my $open = $g->{pendingRun}[0] ne "null" ? $g->{pendingRun}[1] : undef;
+      my $val = sub { $_[0]{$_[1]}[1] };
+      my %is_failed = map { $_->[1] => 1 } @{$g->{failedCaptureDigests}[1]};
+      if ($vop =~ /\A(?:set-captures|start-run|finish-run)\z/ && $val->($p, "headSha") ne $head_of->($wt_raw)) {
+        fail2("HEAD_CHANGED: HEAD is not " . $val->($p, "headSha"));
+      }
+      if ($vop eq "set-contract") {
+        fail2("a Judge run is open") if $open;
+        if ($g->{contract}[0] ne "null") {
+          my $old = $g->{contract}[1];
+          for my $pair (map({ [$_, $old, $p] } qw(viewports states themes)), ["nonUiPaths", $p, $old]) {
+            my ($k, $small, $large) = @$pair;
+            my %has = map { $_->[1] => 1 } @{$large->{$k}[1]};
+            fail2("the contract narrows $k") if grep { !$has{$_->[1]} } @{$small->{$k}[1]};
+          }
+          fail2("the contract narrows fixedSize") if $old->{fixedSize}[1] && !$p->{fixedSize}[1];
+        }
+        $g->{contract} = $in;
+      } elsif ($vop eq "set-captures") {
+        fail2("the contract is missing") if $g->{contract}[0] eq "null";
+        fail2("a Judge run is open") if $open;
+        if ($g->{captures}[0] ne "null" && $val->($g->{captures}[1], "fingerprint") ne $val->($p, "fingerprint")) {
+          $g->{failedCaptureDigests} = $A->([]);
+        } elsif ($is_failed{$val->($p, "digest")}) {
+          fail2("the Judge already failed these captures");
+        }
+        $g->{captures} = $in;
+      } elsif ($vop eq "start-run") {
+        fail2("contract or captures are missing") if grep { $g->{$_}[0] eq "null" } qw(contract captures);
+        $done->() if $open && $same->($g->{pendingRun}, $in);
+        fail2("a Judge run is open") if $open;
+        my $c = $g->{captures}[1];
+        fail2("the run has other inputs than the recorded contract and captures")
+          unless $val->($p, "contractDigest") eq $val->($g->{contract}[1], "digest")
+            && $val->($p, "captureDigest") eq $val->($c, "digest") && $val->($p, "fingerprint") eq $val->($c, "fingerprint");
+        fail2("the Judge already failed these captures") if $is_failed{$val->($p, "captureDigest")};
+        fail2("this batch already has a recorded run")
+          if grep { $val->($_->[1], "clientRequestId") eq $val->($p, "clientRequestId") } @{$g->{runs}[1]};
+        $g->{pendingRun} = $in;
+      } elsif ($vop eq "finish-run") {
+        fail2("no Judge run is open") unless $open;
+        for my $k (@{$VG_KEYS{pendingRun}}) {
+          fail2("the run differs from the open one in $k") if $val->($p, $k) ne $val->($open, $k);
+        }
+        my @d = grep { $_->[1]{taskId}[1] eq $p->{taskId}[1] } @{$ast->[1]{ownership}[1]{allDelegates}[1]};
+        my $d = @d == 1 ? $d[0][1] : undef;
+        fail2("the registered delegate does not match the open run")
+          unless $d && $val->($d, "step") eq "visual-judge" && !$val->($d, "hasWorktree") && $val->($d, "terminalState") eq "completed"
+            && !grep { $val->($d, $_) ne $val->($open, $_) } qw(clientRequestId role headSha);
+        my $path = Encode::encode("UTF-8", $val->($p, "replyPath"));
+        fail2("the stored reply is no regular file") if -l $path || !-f $path;
+        sysopen(my $fh, $path, O_RDONLY | $O_NOFOLLOW) or fail2("cannot open the stored reply: $!");
+        binmode($fh, ":raw");
+        my $raw = do { local $/; <$fh> };
+        close $fh;
+        fail2("the stored reply has another digest") unless defined($raw) && sha256_hex($raw) eq $val->($p, "replySha256");
+        $raw = $1 if $raw =~ /^ {0,3}(?:`{3,}|~{3,})[^\n]*\n(.*?)^ {0,3}(?:`{3,}|~{3,})\s*$/ms;
+        my $reply = $parse_typed_json->($raw, "stored reply");
+        fail2("the stored reply is no object") unless $reply->[0] eq "obj";
+        for my $k (qw(nonce captureDigest verdict)) {
+          fail2("the stored reply has another $k")
+            unless exists $reply->[1]{$k} && $req_str->($reply->[1]{$k}, "reply.$k") eq $val->($p, $k);
+        }
+        push @{$g->{runs}[1]}, $in;
+        # The run of the last waiver request stays readable for its approval.
+        my $keep = $g->{waiverRequest}[0] eq "null" ? "" : $val->($g->{waiverRequest}[1], "runTaskId");
+        my $extra = @{$g->{runs}[1]} - 20;
+        $g->{runs} = $A->([grep { $extra-- <= 0 || $val->($_->[1], "taskId") eq $keep } @{$g->{runs}[1]}]);
+        push @{$g->{failedCaptureDigests}[1]}, $S->($val->($p, "captureDigest")) if $val->($p, "verdict") eq "FAIL";
+        $g->{pendingRun} = $NULL->();
+      } elsif ($vop eq "drop-run") {
+        fail2("no such Judge run is open") unless $open && $val->($open, "nonce") eq $val->($p, "nonce");
+        fail2("the delegate of this run is still active")
+          if grep { $val->($_->[1], "clientRequestId") eq $val->($open, "clientRequestId") && $val->($_->[1], "terminalState") eq "active" }
+            @{$ast->[1]{ownership}[1]{allDelegates}[1]};
+        $g->{pendingRun} = $NULL->();
+      } else {
+        fail2("invalid waiver ID") unless $val->($p, "id") =~ /\Avw-[0-9a-f]{32}\z/;
+        my $last = $g->{runs}[1][-1];
+        fail2("the waiver is not for the newest failed run")
+          unless $last && $val->($last->[1], "taskId") eq $val->($p, "runTaskId") && $val->($last->[1], "verdict") eq "FAIL";
+        $g->{waiverRequest} = $in;
+      }
+      $g->{revision} = $N->($rev + 1);
+      $ast->[1]{updatedAt} = $S->($now);
+      $validate_state_ast->($ast);
+      $commit_ast_atomically->($st_file, $ast);
+      $done->();
     }
 
     if ($op eq "increment-test-blocked") {
@@ -1609,6 +1795,33 @@ cmd_update_test_gate() {
   return "$rc"
 }
 
+cmd_update_visual_gate() {
+  resolve_paths; require_attached_branch
+  infile=""; inline=""; exp_rev=""; vop=""; gate_id=""
+  while [ $# -gt 0 ]; do
+    [ $# -ge 2 ] || die "update-visual-gate: $1 requires a value"
+    case "$1" in
+      --op) vop="$2" ;;
+      --gate-id) gate_id="$2" ;;
+      --expected-revision) exp_rev="$2" ;;
+      --file) infile="$2" ;;
+      --json) inline="$2" ;;
+      *) die "update-visual-gate: unknown arg $1" ;;
+    esac
+    shift 2
+  done
+  case "$exp_rev" in ''|*[!0-9]*) die "update-visual-gate: --expected-revision requires a non-negative integer" ;; esac
+  [ -n "$vop" ] && [ -n "$gate_id" ] || die "update-visual-gate: --op and --gate-id are required"
+  check_target_safe "$STATE_FILE"
+  [ -f "$STATE_FILE" ] || die "update-visual-gate: state file missing ($STATE_FILE) — run init first"
+  in_tmp=$(mktemp "${TMPDIR:-/tmp}/t3wf-vg.XXXXXX") || die "cannot create temp file"
+  read_json_input_to_file "$infile" "$inline" "$in_tmp"
+  run_state_perl update-visual-gate "$STATE_FILE" "$in_tmp" "$WORKTREE_ROOT" "$BRANCH" "$(now_utc)" "$vop" "$gate_id" "$exp_rev"
+  rc=$?
+  rm -f "$in_tmp"
+  return "$rc"
+}
+
 cmd_increment_test_blocked() {
   resolve_paths; require_attached_branch
   check_target_safe "$STATE_FILE"
@@ -1715,7 +1928,7 @@ cmd_reset() {
 
 sub="${1:-}"
 case "$sub" in
-  init|patch|upsert-delegate|upsert-replay|upsert-simulator|upsert-build-output|record-calibration|update-test-gate|increment-test-blocked|reset)
+  init|patch|upsert-delegate|upsert-replay|upsert-simulator|upsert-build-output|record-calibration|update-test-gate|update-visual-gate|increment-test-blocked|reset)
     [ -n "${T3_WF_LOCK_HELD:-}" ] || with_state_lock "$@" ;;
   check-stage-ready)
     if [ -z "${T3_WF_LOCK_HELD:-}" ]; then
@@ -1740,9 +1953,10 @@ case "$sub" in
   compute-red-tree)    cmd_compute_red_tree "$@" ;;
   record-calibration)     cmd_record_calibration "$@" ;;
   update-test-gate)       cmd_update_test_gate "$@" ;;
+  update-visual-gate)     cmd_update_visual_gate "$@" ;;
   increment-test-blocked) cmd_increment_test_blocked "$@" ;;
   check-stage-ready)      cmd_check_stage_ready "$@" ;;
   reset)               cmd_reset "$@" ;;
-  ''|-h|--help|help)   sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//' ;;
+  ''|-h|--help|help)   sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//' ;;
   *)                   die "unknown subcommand '$sub' (try --help)" ;;
 esac
