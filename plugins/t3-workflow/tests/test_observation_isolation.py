@@ -253,10 +253,16 @@ def shell_issues(path):
     if marker not in lines:
         return ["missing temporary HOME export"]
     boundary = lines.index(marker)
-    before = [line.strip() for line in lines[:boundary] if line.strip() and not line.lstrip().startswith("#")]
+    before, body = [], False
+    for line in lines[:boundary]:
+        # The body of a function definition does not run here. A one-line definition is checked by its first word.
+        if body or re.fullmatch(r"[A-Za-z_]\w*\s*\(\s*\)\s*\{", line):
+            body = line != "}"
+        elif line.strip() and not line.lstrip().startswith("#"):
+            before.append(line.strip())
     if not any(line.startswith("TMP=$(mktemp ") for line in before):
         return ["the HOME export must follow mktemp"]
-    allowed = re.compile(r'^(?:set\s|trap\s|mkdir\s|[A-Za-z_]\w*\s*\(\s*\)|[A-Za-z_]\w*=)')
+    allowed = re.compile(r'^(?:set\s|trap\s|mkdir\s|[A-Za-z_]\w*\s*\(\s*\)|(?:export\s+)?[A-Za-z_]\w*=)')
     if any(not allowed.match(line) for line in before):
         return ["a command executes before HOME isolation"]
     if not any(re.match(r'^mkdir -p "\$HOME(?:/[^"]*)?"', line.strip()) for line in lines[boundary + 1:]):
