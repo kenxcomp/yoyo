@@ -20,7 +20,7 @@ from cross_repo_support import AUTONOMOUS, DISPATCHER_B, LEAD_B, PROJECT_A, PROJ
 from sidebar_support import CLEANUP, LEAD, ROOT, TASK, WORKER
 from autonomous_audit import panel, sessions as audit_sessions
 from communication.contracts import digest
-from inquiry import commands, gates, journal, peers, probe, release, resuming, wire
+from inquiry import answering, commands, gates, journal, peers, probe, release, resuming, wire
 from retirement import listings
 from sidebar import records
 from standing import context
@@ -715,6 +715,8 @@ class Gates(unittest.TestCase):
             ("open task in a child worktree", ("in_use", None, 2, "task_open"), child_task),
             # Its own workflow state can record a resource, a test run or a pull request that nobody read.
             ("settled task in a child worktree", unproven, settled_child_task),
+            # On a volume that distinguishes case this is another folder with a state of its own.
+            ("settled task in a worktree with another case", unproven, lambda f: settled_child_task(f, "/work/A")),
             ("settled task in the same worktree", (None, None, None, None), lambda f: settled_child_task(f, "/work/a")),
             ("open task", ("in_use", None, 2, "task_open"), lambda f: self.rebuild(f, status="running", cleanupIntent=None)),
             ("open command", ("in_use", None, 2, "open_command"),
@@ -1132,6 +1134,17 @@ class Releasing(OwnerFixture):
                 "commit": None, "attempt": attempt, "reply": None})
         found = self.answer(self.inquiry({**resource, "id": str(path.with_name("APP.lock"))}))
         self.assertEqual((found["reply"]["reason"], path.exists()), ("prior_release_unconfirmed", True))
+
+    def test_interrupted_releases_need_one_look_at_most(self):
+        def row(number, kind="lockfile"):
+            return {"state": journal.RELEASING, "envelope": {"resource": {"kind": kind, "id": str(number)}},
+                    "attempt": {"registration": {"file": {"inode": number}, "holder": None}}}
+        case = unittest.mock.Mock()
+        case.store.rows.return_value = [row(1), row(2), row(3), row(3000, "tcp-port")]
+        for resource, looks in (({"kind": "lockfile", "id": "9"}, 1), (PORT, 1), ({**PORT, "id": "3001"}, 0)):
+            with self.subTest(resource), unittest.mock.patch.object(probe, "look", return_value=probe.Seen("busy")) as look:
+                self.assertFalse(answering.Case._is_interrupted(case, resource, None))
+                self.assertEqual(look.call_count, looks)
 
     def test_the_own_project_is_always_listed(self):
         process = self.settled_listener()

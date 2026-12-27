@@ -153,7 +153,7 @@ def _check_records(facts, uses):
     # A run without a process ID can still be alive. A task in another worktree has a workflow state that nobody read.
     if (facts.registration["lifetime"] != "task" or facts.state is None or failures
             or run and not (run.get("pid") and run.get("pgid"))
-            or any(not probe.is_same(peers.worktree_of(use), peers.worktree_of(facts.task)) for use in uses)):
+            or any(peers.worktree_of(use) != peers.worktree_of(facts.task) for use in uses)):
         raise Stop(DECLINED, "records_incomplete", UNPROVEN)
 
 

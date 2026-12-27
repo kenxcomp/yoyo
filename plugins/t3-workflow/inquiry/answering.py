@@ -169,9 +169,11 @@ class Case:
     # ---- a resource ----
     def _is_interrupted(self, resource, budget):
         """Whether a release of this holder began for another inquiry and has no result. A file can have other paths."""
-        rows = [row for row in self.store.rows(RECEIVED) if row["state"] == RELEASING and (
-            row["attempt"]["registration"]["file"] or wire.key(row["envelope"]["resource"]) == wire.key(resource))]
-        return any(probe.fits(row["attempt"]["registration"], probe.look(resource, budget)) for row in rows)
+        rows = [row["attempt"]["registration"] for row in self.store.rows(RECEIVED) if row["state"] == RELEASING and (
+            row["envelope"]["resource"]["kind"] == resource["kind"] == wire.LOCKFILE
+            or wire.key(row["envelope"]["resource"]) == wire.key(resource))]
+        seen = probe.look(resource, budget) if rows else None
+        return any(probe.fits(row, seen) for row in rows)
 
     def _recover(self, record, resource):
         """An interrupted release is observed and never repeated."""
