@@ -250,7 +250,7 @@ run_state_perl() {
       fail2("internal AST node error");
     };
 
-    my $read_typed_file = sub {
+    my $read_raw_file = sub {
       my ($f, $label) = @_;
       fail2("refusing symlink $f") if -l $f;
       sysopen(my $fh, $f, O_RDONLY | $O_NOFOLLOW) or fail2("cannot open $label ($f): $!");
@@ -258,14 +258,14 @@ run_state_perl() {
       binmode($fh, ":raw");
       local $/; my $raw = <$fh>;
       close $fh or fail2("cannot close $label ($f): $!");
-      return $parse_typed_json->(defined $raw ? $raw : "", $label);
+      return defined $raw ? $raw : "";
     };
+    my $read_typed_file = sub { $parse_typed_json->($read_raw_file->(@_), $_[1]) };
 
-    my $commit_ast_atomically = sub {
-      my ($dst, $ast) = @_;
+    my $commit_bytes_atomically = sub {
+      my ($dst, $bytes) = @_;
       fail2("refusing symlink/directory target $dst") if -l $dst || -d $dst;
       my $dir = dirname($dst);
-      my $bytes = $J->encode($ast_to_plain->($ast));
       my ($tmp, $oh);
       for (1 .. 32) {
         my $rnd = sprintf("%08x%08x", int(rand(0xFFFFFFFF)), int(rand(0xFFFFFFFF)));
@@ -282,6 +282,7 @@ run_state_perl() {
       if (-l $dst || -d $dst) { unlink $tmp; fail2("refusing symlink/directory target $dst"); }
       if (!rename($tmp, $dst)) { unlink $tmp; fail2("atomic rename to $dst failed: $!"); }
     };
+    my $commit_ast_atomically = sub { $commit_bytes_atomically->($_[0], $J->encode($ast_to_plain->($_[1]))) };
 
     my %VALID_STAGE = map { $_ => 1 } qw(stage1-planning stage2-implementing stage2-calibrated stage3-cr-pr completed cleaned-up);
     my %VALID_TIER  = map { $_ => 1 } qw(tdd single-track small-direct);
@@ -890,7 +891,9 @@ run_state_perl() {
       fail2("cannot mark the child worktree $child for the visual gate")
         if $rc != 0 || !defined($its_common) || Cwd::abs_path($its_common) ne Encode::encode("UTF-8", $common);
       return if Cwd::abs_path($dir) eq dirname($st_file);
-      $commit_ast_atomically->("$dir/t3-visual-gate.json", $read_typed_file->($marker, "visual gate marker"));
+      my $bytes = $read_raw_file->($marker, "visual gate marker");
+      $parse_typed_json->($bytes, "visual gate marker");
+      $commit_bytes_atomically->("$dir/t3-visual-gate.json", $bytes);
     };
 
     # Exact-byte, literal-pathspec, submodule-aware tree hash at exact $rev!

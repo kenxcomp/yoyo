@@ -874,8 +874,6 @@ run_auto_perl() {
       return ($user, "a visual waiver needs the category visual-fidelity-waiver")
         unless ($waiver_text->($h->{category}) // "") eq "visual-fidelity-waiver";
       return ($user, "visualWaiver needs the complete request of waiver-show") unless defined $id;
-      return ($user, "recommendedChoice must be exactly the token of this request")
-        if exists $h->{recommendedChoice} && ($waiver_text->($h->{recommendedChoice}) // "") ne "approve-visual-waiver $id";
       my ($w, %kinds) = ($object->[1], map { $_ => 1 } qw(spacing readability rendering));
       my ($findings, $cause) = ($w->{request}[1]{findings}[1], $w->{request}[1]{cause}[1]);
       for my $f (map { $_->[1] } @$findings) {
@@ -941,6 +939,9 @@ run_auto_perl() {
       my $object = exists $h->{visualWaiver} ? $h->{visualWaiver} : $found{object};
       my $id = $object && $object->[0] eq "obj" ? $request_id->($object->[1]{request}) : undef;
       my ($next, $reason) = $check_waiver->($h, $object, $id);
+      ($next, $reason) = ("queue-pending", "recommendedChoice must be exactly the token of this request")
+        if !$next && exists $h->{recommendedChoice}
+          && ($waiver_text->($h->{recommendedChoice}) // "") ne "approve-visual-waiver $id";
       my @ids = keys %{$found{ids}};
       $id //= $ids[0] if @ids == 1;
       my ($old) = grep { defined $id && $_->{dedupeKey} eq $id } @{($session // {})->{refusedWaivers} || []};

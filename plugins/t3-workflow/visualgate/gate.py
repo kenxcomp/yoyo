@@ -403,10 +403,13 @@ def merge_hold(repo, group, command, observation):
     if unreadable:
         return "visual_gate_record_unreadable", "restore the flow record of " + ", ".join(unreadable)
     owners = {key for key in gated if records[key].get("visualGate") and (key == mine or key in (named or same_source))}
-    if owners - {mine}:
-        return "visual_gate_task_mismatch", "submit pr.merge for the owning task " + ", ".join(sorted(k[1] for k in owners - {mine}))
-    if not owners or any(e.get("head") == command["expectedHeadSha"] and (e.get("visual") or {}).get("status") in OPEN[1:]
-                         for e in _publications(records[mine], url)):
+    if not owners:
+        return None
+    # The same task ID in a closed group of this slot or in a sibling stream is still the task of this command.
+    if len(owners) > 1 or {key[1] for key in owners} != {command["taskId"]}:
+        return "visual_gate_task_mismatch", "submit pr.merge for the owning task " + ", ".join(sorted({k[1] for k in owners}))
+    if any(e.get("head") == command["expectedHeadSha"] and (e.get("visual") or {}).get("status") in OPEN[1:]
+           for e in _publications(records[owners.pop()], url)):
         return None
     return ("visual_gate_evidence_unavailable", "run t3-flow.py result --pr-published --deliver in the worktree of "
             f"{mine[1]} at this commit, and let the Dispatcher accept the receipt")

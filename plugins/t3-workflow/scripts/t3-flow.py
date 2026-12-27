@@ -514,7 +514,8 @@ def observe(args, r, result, event):
 def check_activation(root, args, record, group=None):
     """--visual-gate and the payload of the claimed command must agree before anything is changed."""
     wanted = args.visual_gate
-    require(not wanted or (args.resolution and (record.get("visualGate") or not args.retry)),
+    held = record.get("event") in ("decision.required", "failed", "blocked")
+    require(not wanted or (args.resolution and (record.get("visualGate") if args.retry else held)),
             "visual_gate_stage: --visual-gate needs --resolution for a held stage")
     if group is None or not args.resolution:
         return
