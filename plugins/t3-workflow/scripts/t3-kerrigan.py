@@ -51,7 +51,8 @@ def parser():
     _command(commands, "route", *lead)
     _command(commands, "publish", *lead, "--envelope", files=("--read",), optional=("--source-id", "--update"),
              flags=("--strict",))
-    accept = _command(commands, "accept", "--lead", optional=("--group", "--own-read", "--reason"))
+    accept = _command(commands, "accept", "--lead", optional=("--group", "--own-read", "--reason", "--answer"),
+                      numbers=("--option",))
     which = accept.add_mutually_exclusive_group(required=True)
     for option in ("--reply", "--local", "--request", "--done", "--failed"):
         which.add_argument(option)

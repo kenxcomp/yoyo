@@ -102,7 +102,7 @@ def item_facts(state, item, group):
              "sourceId": item["sourceId"]}
     if item["state"] == OPEN:
         return {**facts, "text": wire.item(label, current(item, group))}
-    return {**facts, "answer": item["answer"], "claimedBy": item["claimedBy"], "commandPrefix": command_prefix(item),
+    return {**facts, "answer": item["answer"], "commandPrefix": command_prefix(item),
             "commands": _commands(group, item)}
 
 
@@ -327,7 +327,8 @@ def _refresh(state, groups):
         del state["identities"][key]
 
 
-def _key(kind, row):
+def key(kind, row):
+    """What a batch calls an ended record."""
     return [kind, row["id"] if kind == REPLIES else row["number"]]
 
 
@@ -340,7 +341,7 @@ def _ended(state):
                 said = row["answer"]["quotes"] if kind == ITEMS and row["answer"] else [
                     quote["text"] for quote in row.get("quotes") or ()]
                 link = row["link"] if kind == REQUESTS else row["source"]["link"]
-                found.append((_key(kind, row), {
+                found.append((key(kind, row), {
                     "label": store.label(state, row),
                     "kind": {ITEMS: "item", REPLIES: "reply", REQUESTS: "request"}[kind],
                     "reason": row["reason"], "detail": row["detail"], "unconfirmed": row["unconfirmed"],
@@ -362,7 +363,7 @@ def _confirm(state, batch):
         item["listed"] = item["listed"] or [item["number"], item["rev"]] in batch["items"]
     for kind in (ITEMS, REPLIES, REQUESTS):
         for row in state[kind]:
-            row["reported"] = row["reported"] or _key(kind, row) in batch["closed"]
+            row["reported"] = row["reported"] or key(kind, row) in batch["closed"]
 
 
 def _fit(ended, news):

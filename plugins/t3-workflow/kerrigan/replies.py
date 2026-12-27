@@ -115,6 +115,12 @@ def _answerable(state, name):
     return item
 
 
+def _option_text(item, option):
+    options = item["envelope"].get("options", [])
+    require(option is None or 1 <= option <= len(options), "--option names no option of this item")
+    return options[option - 1] if option else None
+
+
 def _live_lead(args, item):
     """The current group of an open item, whose lead takes work."""
     label = {"label": item["label"]}
@@ -138,8 +144,7 @@ def _live_lead(args, item):
 def reply(args):
     state, quotes = registry.fence(store.read(), args), wire.quotes(args.quotes)
     item = _answerable(state, args.item)
-    label, options = store.label(state, item), item["envelope"].get("options", [])
-    require(args.option is None or 1 <= args.option <= len(options), "--option names no option of this item")
+    label, option_text = store.label(state, item), _option_text(item, args.option)
     group = _live_lead(args, {**item, "label": label})
     talk = Transcript(args.thread, args.own_read)
     statement = digest([item["number"], item["rev"], quotes, args.option])
@@ -168,7 +173,7 @@ def reply(args):
             name, label, args.epoch, item, said.rows, args.option))
         store.add(state, REPLIES, PENDING, id=name, statement=statement, number=item["number"], rev=item["rev"],
                   epoch=args.epoch, hub=args.thread, run=talk.run, quotes=said.rows, option=args.option,
-                  optionText=options[args.option - 1] if args.option else None, source=source, call=call)
+                  optionText=option_text, source=source, call=call)
         return {"outcome": "ready", "label": label, "replyId": name, "hostCall": call}
 
 
@@ -248,14 +253,17 @@ def accept_reply(args):
 
 
 def accept_local(args):
+    words = wire.answer(args.answer)
     with _claiming(args) as (state, group, key):
         kind, item = store.find(state, args.local, exact=True)
         item = item if kind == ITEMS else None
-        if (item and (item["state"], item["claimedBy"]) == (CLAIMED, args.lead) and not item["answer"]["quotes"]
-                and store.group_key(item["source"]) == key):
-            # The same local answer again after an interruption.
+        if (item and (item["state"], item["claimedBy"]) == (CLAIMED, args.lead)
+                and store.group_key(item["source"]) == key and not any(
+                    row["number"] == item["number"] and row["state"] == store.ACCEPTED for row in state[REPLIES])):
+            # A local answer again, after an interruption. The first one stays.
             return _accepted(state, item, "already_accepted")
-        _claim(state, group, key, item, args.lead, {"quotes": [], "option": None, "optionText": None})
+        _claim(state, group, key, item, args.lead, {
+            "quotes": [words], "option": args.option, "optionText": item and _option_text(item, args.option)})
         return _accepted(state, item, "accepted")
 
 

@@ -165,7 +165,7 @@ class Accepting(ReplyFixture):
             with self.subTest(outcome=outcome), self.unchanged():
                 self.claim_reply(order, outcome, message=text, sender=sender)
         with self.unchanged():
-            self.accept("unknown_item", "--local", "99999:1")
+            self.accept("unknown_item", *self.local("#99999"))
             self.accept("not_claimed", "--done", label)
         with self.unchanged():
             self.order("#99999", shown, outcome="unknown_item")
@@ -187,7 +187,7 @@ class Accepting(ReplyFixture):
         label, shown = self.question_item()
         order = self.order(label, shown)
         message, _ = self.wire(order)
-        commands = (("--local", f"{numbered(label)}:1"),
+        commands = (self.local(label),
                     ("--reply", order["replyId"], *self.received(message)))
         children = [self.invoke("accept", *self.coord_args(), *args, at=self.repo, background=True)
                     for args in commands]
@@ -239,7 +239,7 @@ class Accepting(ReplyFixture):
                                 decisionId="pick", choice="First")
             self.claim(self.gid, "close-decision")
         args = ("group", closing, "--group", self.gid, "--dispatcher", DISPATCHER, "--epoch", "1", *close_args)
-        acceptance = (("--local", f"{numbered(label)}:1") if form == "local" else
+        acceptance = (self.local(label) if form == "local" else
                       ("--reply", order["replyId"], *self.received(wire)))
         with self.paused(*args, destination=".json", at=self.repo, cli=FLOW) as (closer, release):
             # The closing operation holds the slot lock while acceptance begins.

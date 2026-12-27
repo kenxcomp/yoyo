@@ -30,7 +30,7 @@ class Telling(HubFixture):
 
     def test_an_end_is_told_until_the_batch_was_shown(self):
         label = self.shown_item(self.gid, envelope())
-        self.accept("accepted", "--group", self.gid, "--local", "1:1")
+        self.accept("accepted", "--group", self.gid, *self.local())
         self.edit(self.gid, lambda record: record.update(status="closed"), self.other)
         first = self.show()
         self.assertEqual([row["label"] for row in first["closed"]], [label])
@@ -80,16 +80,27 @@ class Telling(HubFixture):
         waiting = self.as_hub("turn", "turn")["requests"][0]
         self.assertEqual({name: waiting[name] for name in target}, target)
 
-    def test_a_new_lead_learns_where_a_local_answer_was_typed(self):
-        self.publish(self.gid, envelope())
-        self.accept("accepted", "--group", self.gid, "--local", "1:1")
+    def test_a_new_lead_learns_the_first_local_answer(self):
+        self.publish(self.gid, envelope(options=["JSON", "CSV"]))
+        with self.assertRaisesRegex(ValueError, "names no option"):
+            self.accept("accepted", "--group", self.gid, *self.local("The third", "--option", 3))
+        self.accept("accepted", "--group", self.gid, *self.local("The first", "--option", 1))
+        again = self.accept("already_accepted", "--group", self.gid, *self.local("No, CSV", "--option", 2))
+        first = {"quotes": ["The first"], "option": 1, "optionText": "JSON"}
+        self.assertEqual(again["answer"], first)
         self.edit(self.gid, lambda record: record.update(leadThreadId=NEW), self.other)
         found = self.expect("evidence_required", "route", "--lead", NEW, "--group", self.gid, repo=self.other)
-        self.assertEqual(found["items"][0]["claimedBy"], LEAD_B)
-        self.assertEqual(found["items"][0]["answer"]["quotes"], [])
+        self.assertEqual(found["items"][0]["answer"], first)
 
 
-class Limits(HubFixture):
+class Confirming(HubFixture):
+    def confirm(self, outcome, label):
+        said = self.hub.user("Yes, start it")
+        return self.as_hub(outcome, "request", "--continue", label, *self.quotes((said, "Yes, start it")), "--projects",
+                           self.saved(self.listing(self.rows())), "--choose", 1)
+
+
+class Limits(Confirming):
     def test_the_receiver_can_read_every_ordered_message(self):
         self.assertEqual(replies.PAGE["maxCharsPerItem"], wire.READ_LIMIT)
         target = {**source(), "groupId": None}
@@ -101,7 +112,7 @@ class Limits(HubFixture):
         self.assertLessEqual(len(message("x" * room)), wire.READ_LIMIT)
         # Escapes count in the JSON line, and an emoji is two units for T3.
         for text in ("x" * (room + 1), '"' * (room - 100), "\U0001f600" * (room - 100)):
-            with self.assertRaisesRegex(ValueError, "too long for one message"):
+            with self.assertRaisesRegex(ValueError, "does not fit into one message"):
                 message(text)
 
     def test_a_message_that_is_too_long_changes_nothing(self):
@@ -111,15 +122,27 @@ class Limits(HubFixture):
         long = '"' * 7000
         said = self.hub.user(long)
         before = self.state()
-        with self.assertRaisesRegex(ValueError, "too long"):
+        with self.assertRaisesRegex(ValueError, "#1 does not fit .* coordinator thread"):
             self.reply("ready", label, (said, long))
         self.assertEqual(self.state(), before)
-        with self.assertRaisesRegex(ValueError, "too long"):
+        with self.assertRaisesRegex(ValueError, "#2 does not fit"):
             self.ask("ready", long, "--project", PROJECT_B, read=self.read(LEAD_B))
         self.assertEqual(self.state()["requests"][0]["state"], store.CHOOSING)
 
+    def test_a_shorter_requirement_replaces_one_that_is_too_long(self):
+        self.start()
+        asked = self.ask("none", '"' * 7000, "--project", PROJECT_B)
+        self.hub.says(asked["text"])
+        with self.assertRaisesRegex(ValueError, "make it a new request and dismiss #1"):
+            self.confirm("ready", asked["label"])
+        short = self.ask("none", "Export the data", "--project", PROJECT_B)
+        self.as_hub("dismissed", "dismiss", "--item", "#1", *self.quotes(("message:3", "Export the data")))
+        self.hub.says(short["text"])
+        self.assertEqual(self.confirm("ready", short["label"])["hostCall"]["tool"], "t3_thread_launch")
+        self.assertEqual([row["label"] for row in self.as_hub("turn", "turn")["requests"]], [short["label"]])
 
-class Requesting(HubFixture):
+
+class Requesting(Confirming):
     def setUp(self):
         super().setUp()
         self.start()
@@ -150,15 +173,18 @@ class Requesting(HubFixture):
             with self.assertRaisesRegex(ValueError, "needs --choose or --branch"):
                 self.ask_continue("ready", asked["label"], *how)
 
-    def test_an_end_that_the_command_told_is_not_told_again(self):
-        ended = self.ask("not_registered", "Export the data", "--project", "unknown-project")
-        self.assertEqual(self.state()["requests"][0]["state"], store.CLOSED)
-        self.assertEqual(self.as_hub("turn", "turn")["closed"], [], ended)
+    def test_an_end_that_the_command_told_is_told_again_only_after_an_interruption(self):
+        for shown in (True, False):
+            batch = self.as_hub("turn", "turn")["batch"]
+            ended = self.ask("not_registered", f"Export the data, {shown}", "--project", "unknown-project")
+            result = self.as_hub("turn", "turn", *(["--shown", batch] if shown else []))
+            self.assertEqual([row["label"] for row in result["closed"]], [] if shown else [ended["label"]])
+        self.assertEqual(self.as_hub("turn", "turn", "--shown", result["batch"])["closed"], [])
 
     def test_a_chosen_remote_project_keeps_the_documented_fields(self):
         case = requests.Case(None, None, "#1", {"selection": {}}, {
             "environmentId": "env-2", "project": "p-2", "workspaceRoot": "/srv/remote"}, None)
-        with store.change() as state:
+        with store.change() as state:       # The offer of a linked environment needs no saved listing here.
             case.row = store.add(state, store.REQUESTS, store.CHOOSING, id="kq-1", statements=[], quotes=[],
                                  selection={})
         with patch.object(requests.registry, "fence"), self.assertRaises(store.Stop) as raised:
@@ -169,7 +195,7 @@ class Requesting(HubFixture):
     def test_a_former_lead_cannot_fail_the_request_of_its_group(self):
         asked = self.ask("none", "Export the data", "--project", PROJECT_B)
         self.hub.says(asked["text"])
-        sent = self.ask_continue_yes(asked["label"])
+        sent = self.confirm("ready", asked["label"])
         lead = Talk(self, LEAD_B, PROJECT_B)
         lead.receives({"args": {"message": sent["hostCall"]["args"]["message"]}})
         self.accept("accepted", "--request", sent["requestId"], "--own-read", lead.file())
@@ -180,11 +206,6 @@ class Requesting(HubFixture):
         self.accept("not_lead", "--done", asked["label"])
         self.assertEqual(self.state(), before)
         self.expect("done", "accept", "--lead", NEW, "--done", asked["label"], repo=self.other)
-
-    def ask_continue_yes(self, label):
-        said = self.hub.user("Yes, start it")
-        return self.as_hub("ready", "request", "--continue", label, *self.quotes((said, "Yes, start it")), "--projects",
-                           self.saved(self.listing(self.rows())), "--choose", 1)
 
 
 class Passing(unittest.TestCase):

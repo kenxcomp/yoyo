@@ -105,6 +105,10 @@ class HubFixture(CrossRepoFixture):
     def accept(self, outcome, *args):
         return self.expect(outcome, "accept", "--lead", LEAD_B, *args, repo=self.other)
 
+    def local(self, words="JSON", *extra):
+        (path := self.tmp / "answer.txt").write_text(words)
+        return ("--local", "1:1", "--answer", path, *extra)
+
     # ---- the hub thread ----
     def show(self, *extra):
         """One hub turn that prints every new item."""
@@ -406,7 +410,7 @@ class Items(HubFixture):
         result = self.accept("accepted", *args)
         self.assertEqual(result["answer"], {"quotes": ["The second one"], "option": 2, "optionText": "CSV"})
         self.assertEqual(self.accept("already_accepted", *args)["commandPrefix"], result["commandPrefix"])
-        self.accept("already_answered", "--group", self.gid, "--local", "1:1")
+        self.accept("already_answered", "--group", self.gid, *self.local())
         self.accept("done", "--done", label)
         self.accept("done", "--done", label)
         self.accept("already_answered", *args)
@@ -426,8 +430,8 @@ class Items(HubFixture):
 
     def test_route_lists_the_claim_and_its_admitted_commands(self):
         self.publish(self.gid, envelope())
-        claim = self.accept("accepted", "--group", self.gid, "--local", "1:1")
-        self.assertEqual(self.accept("already_accepted", "--group", self.gid, "--local", "1:1"), {
+        claim = self.accept("accepted", "--group", self.gid, *self.local())
+        self.assertEqual(self.accept("already_accepted", "--group", self.gid, *self.local()), {
             **claim, "outcome": "already_accepted"})
         prefix = claim["commandPrefix"]
         self.edit(self.gid, lambda record: record["commands"].update({

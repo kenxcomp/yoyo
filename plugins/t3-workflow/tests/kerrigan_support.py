@@ -128,6 +128,12 @@ class KerriganFixture(CrossRepoFixture):
         owner = ("--lead", lead) if group is False else self.coord_args(lead, group)
         return self.hub(outcome, "accept", *owner, *args, at=at or self.repo)
 
+    def local(self, label, words=OPTIONS[0]):
+        """The arguments for an answer that the user typed in the coordinator thread."""
+        path = self.tmp / f"answer-{time.monotonic_ns()}.txt"
+        path.write_text(words)
+        return ("--local", f"{numbered(label)}:1", "--answer", path)
+
     def takeover(self, lead=LEAD_B):
         gid = self.bootstrap(lead=lead, project=PROJECT_A, dispatcher=None, extra=("--takeover",))
         self.assertEqual(gid, self.gid)

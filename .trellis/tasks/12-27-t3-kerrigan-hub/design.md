@@ -167,7 +167,7 @@ An older publication that arrives late therefore never replaces a newer one. `re
 
 ### Direct chat
 
-When the user types in a coordinator window, the coordinator answers there. If that settles an open item, it runs `accept --local N:REV` before it acts, so that a relayed answer cannot act too. If a relayed answer came first, the result is `already_answered`, and the coordinator tells the user. After the action one `summary` with `resolves` closes the item and informs Kerrigan. A `summary` or `resolution` may close an item of its own group even when the hub is retired, dead or filtered. The result is then `closed` without a doorbell.
+When the user types in a coordinator window, the coordinator answers there. If that settles an open item, it runs `accept --local N:REV` with the user's exact words before it acts, so that a relayed answer cannot act too. If a relayed answer came first, the result is `already_answered`, and the coordinator tells the user. After the action one `summary` with `resolves` closes the item and informs Kerrigan. A `summary` or `resolution` may close an item of its own group even when the hub is retired, dead or filtered. The result is then `closed` without a doorbell.
 
 ## 7. Kerrigan turn
 

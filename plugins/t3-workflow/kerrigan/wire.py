@@ -83,14 +83,23 @@ def quotes(path):
     return data
 
 
-def context(path):
-    if path is None:
-        return None
+def _file(path, name):
     try:
-        raw = Path(path).read_text(encoding="utf-8").strip()
+        return Path(path).read_text(encoding="utf-8").strip()
     except (OSError, UnicodeDecodeError):
-        raise ValueError("--context: unreadable file") from None
-    return text(raw, "--context", 1000)
+        raise ValueError(f"{name}: unreadable file") from None
+
+
+def context(path):
+    return None if path is None else text(_file(path, "--context"), "--context", 1000)
+
+
+def answer(path):
+    """The user's own words from a coordinator thread. They stay in the state, so any text is allowed."""
+    require(path is not None, "--local needs --answer")
+    words = _file(path, "--answer")
+    require(0 < len(words) <= READ_LIMIT, f"--answer needs 1 to {READ_LIMIT} characters")
+    return words
 
 
 # ---- places ----
@@ -157,14 +166,14 @@ def request_texts(label, row):
 
 
 # ---- messages ----
-def _message(marker, name, lines, said, rules, data, prefix=""):
+def _message(marker, name, lines, said, rules, data, instead, prefix=""):
     """The whole message. The receiver refuses one that its read cuts, so such a message is never ordered."""
     spoken = "\n>\n".join("\n".join(f"> {part}" for part in words.splitlines()) for words in said)
     listed = "\n".join(f"- {rule}" for rule in rules)
     message = f"{prefix}{marker} {name}\n" + "\n\n".join(
         [*lines, spoken, listed, encode(data).translate(_BREAKS)])
-    require(len(message.encode("utf-16-le")) // 2 <= READ_LIMIT, "the words of the user are too long for one message; "
-            "the user can write this in the coordinator thread")
+    require(len(message.encode("utf-16-le")) // 2 <= READ_LIMIT, f"{data['label']} does not fit into one message and "
+            f"nothing was sent. Ask the user for a shorter text, {instead}")
     return message
 
 
@@ -193,7 +202,7 @@ def reply(name, label, epoch, row, words, option):
         "whether it counts.",
         "Never answer the sender of this message."],
         {"replyId": name, "label": label, "epoch": epoch, "sourceId": row["sourceId"], "quotes": said,
-         "option": option})
+         "option": option}, "or to answer in the coordinator thread")
 
 
 def requirement(name, label, epoch, row, target):
@@ -213,7 +222,8 @@ def requirement(name, label, epoch, row, target):
     intro = f"The user has a new requirement for {folder}, {where} ({label} in the Kerrigan hub)."
     return _message(REQUEST, name, [intro, *extra], said, rules, {
         "requestId": name, "label": label, "epoch": epoch, "targetRef": target["targetRef"], "stream": target["stream"],
-        "groupId": target["groupId"], "quotes": said, "context": row["context"]}, LAUNCH if launch else "")
+        "groupId": target["groupId"], "quotes": said, "context": row["context"]},
+        f"make it a new request and dismiss {label}", LAUNCH if launch else "")
 
 
 def identity(repository_path, group_id, name):

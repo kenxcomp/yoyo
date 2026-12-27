@@ -169,7 +169,10 @@ class Case:
         if selected["outcome"] in ("local", "ambiguous"):
             return selected
         with self._change() as (state, row):
-            store.end(state, row, selected["outcome"], reported=True)
+            store.end(state, row, selected["outcome"])
+            if state["batch"]:
+                # The user reads this result together with the last batch, so one confirmation covers both.
+                state["batch"]["closed"].append(inbox.key(REQUESTS, row))
         raise Stop(**selected)
 
     def _ask_project(self, candidates, groups=()):
