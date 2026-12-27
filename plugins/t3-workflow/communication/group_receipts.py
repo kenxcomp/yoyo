@@ -123,7 +123,7 @@ def freeze_cleanup_intent(repo, *, group_id, **values):
     """Persist immutable cleanupIntent BEFORE calling t3_thread_send (I-12, I-15, C3/C4/C19)."""
     answer = _freeze_cleanup_intent(repo, group_id=group_id, **values)
     group = find_group(repo, group_id=group_id, strict=True)
-    cleanup_correction.mark_other_repository(repo, group, answer["cleanupIntent"])
+    cleanup_correction.mark_started(repo, group, answer["cleanupIntent"])
     return answer
 
 

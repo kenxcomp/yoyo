@@ -14,6 +14,7 @@ from .state import common
 
 GROUPS_DIR_NAME = "t3-project-groups-v1"
 DEFAULT_REFRESH_THRESHOLD = 12
+STATE_LOCK_SECONDS = 2
 VALID_TRANSPORT_MODES = ("local-v2", "local-direct-legacy", "remote-legacy", "non-shared-legacy")
 LOCAL_MODES = VALID_TRANSPORT_MODES[:2]
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
@@ -22,8 +23,8 @@ PR_PREFIX_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,64}$")
 TARGET_REF_RE = re.compile(r"^refs/heads/[^\x00\s~^:?*\[]+$")
 
 # Strict global lock order (I-1): workflow_state -> project_enable -> autonomous_session -> repo_groups -> group
-# -> task -> standing_rules -> leaf receipts. Only a cleanup settlement takes workflow_state, the lock of
-# t3-workflow-state.sh, and it gives up after a short time, because holders of a group lock start that script.
+# -> task -> standing_rules -> leaf receipts. Only the start and the settlement of a cleanup take workflow_state, the
+# lock of t3-workflow-state.sh, and they give up after a short time, because holders of a group lock start that script.
 LOCK_RANKS = {
     "workflow_state": -1,
     "project_enable": 0,
@@ -64,6 +65,17 @@ def lock_rank_guard(kind):
     finally:
         # A standing release guard keeps task and rules locks past the group lock, so exits need not nest.
         stack.remove((rank, kind))
+
+
+@contextmanager
+def state_lock(git_dir):
+    """The lock of t3-workflow-state.sh. Every write of the state ends before it or waits for its end."""
+    with lock_rank_guard("workflow_state"):
+        fd = os.open(Path(git_dir) / "t3-workflow-state.lock",
+                     os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "r+") as handle:
+            wait_flock(handle, "workflow_state", timeout=STATE_LOCK_SECONDS)
+            yield
 
 
 def wait_flock(handle, kind, *, write=True, timeout=5.0):

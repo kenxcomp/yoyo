@@ -29,7 +29,7 @@ BUILD_OUTPUT_RESULT=added|updated|unchanged|preserved|reopened
 - `active` on a finished row changes nothing and gives `preserved`. Only `--reopen` makes it active again.
 - `evidence` to `cache`, a given `source`, a new row in a foreign managed root, and an unknown key exit with 2 and change nothing.
 - An unchanged row is not written, so the state file keeps its bytes.
-- `--if-absent --expect-created-at TIME --expect-build-root-id ID|none` is the form that the hook uses. It only adds. An existing row gives `unchanged`. The two `--expect-*` options also work without `--if-absent`. The stage `cleaned-up` or another state than expected exits with 2.
+- `--if-absent --expect-created-at TIME --expect-build-root-id ID|none` is the form that the hook uses. It only adds. An existing row gives `unchanged`. The two `--expect-*` options also work without `--if-absent`. The stage `cleaned-up`, a started cleanup or another state than expected exits with 2.
 - `T3_WF_LOCK_WAIT_MS=N` limits the wait for the state lock. After that, the script exits with 75.
 
 `STATE ensure-build-root-id --expect-created-at TIME --expect-build-root-id ID|none` prints `BUILD_ROOT_ID=<32 hexadecimal digits>`. `init` writes a new random `buildRootId` into every new state. `patch` refuses the key.
@@ -56,12 +56,12 @@ The hook and `t3-test-gate.py run` watch allowed commands in a managed worktree:
 
 - Only a path that is written literally is registered. `$HOME`, `~`, globs and command substitution are never expanded.
 - A relative path is registered only if the text of the command proves its directory. Only `cd DIR && …` with a literal path moves it. After any other `cd`, a keyword such as `if` or `for`, or an option such as `-C`, write the absolute path.
-- Nothing is registered if the text has a function definition, `case`, backticks or another form that the observer does not know, and nothing after `source`, `eval`, `trap`, `alias`, a shell option or a use of `CDPATH`. If such a text names an output folder, a warning asks you to run the build as a command of its own.
+- Nothing is registered if the text has a function definition, `case`, backticks or another form that the observer does not know, and nothing after `source`, `eval`, `trap`, `alias`, a shell option or a use of `CDPATH`. The same holds for the text of a login shell, of `zsh -c` and of a shell with `BASH_ENV`, because a startup file runs first. If such a text names an output folder, a warning asks you to run the build as a command of its own.
 - A row shows where a command writes if it runs. An earlier failure or `exit` can still prevent that.
 - Folders such as `/`, the home folder, a repository, `/tmp` and the global DerivedData folder are never registered.
 - Only a path in the managed root of the task gets `class: "cache"`.
 
-After the stage `completed`, registration goes on until a cleanup of this worktree or a confirmed retirement starts. A dispatching repository on the same machine records the cleanup of its cross-repo task in `t3-build-cleanup.json` in the Git directory of the worktree. A cleanup of the same path on a linked machine has no effect here.
+After the stage `completed`, registration goes on until a cleanup of this worktree or a confirmed retirement starts. `freeze-cleanup` records the start in `t3-build-cleanup.json` in the Git directory of the worktree, also for a cross-repo task on the same machine. The state script then refuses every registration by hook or `build-root`. If it reports a busy `workflow_state` lock, repeat it. A cleanup of the same path on a linked machine has no effect here.
 
 A warning starts with `[T3_BUILD_OUTPUT]`. Claude and Codex get it as `hookSpecificOutput.additionalContext` with `hookEventName: "PreToolUse"` and without a decision. `run` prints it to stderr. There is at most one message per command. It appears for an `xcodebuild` action without `-derivedDataPath` and names the folder to use, for a second folder with the same platform and role and names the registered one, for a path that is not literal, for a command that cannot be read with certainty, and for a build into a `cleaned` path.
 

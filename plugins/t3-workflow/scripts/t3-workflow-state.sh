@@ -833,11 +833,17 @@ run_state_perl() {
     };
 
     my $check_expected_state = sub {
-      my ($ast, $created, $id) = @_;
+      my ($st_file, $ast, $created, $id) = @_;
       my $s = $ast->[1];
       fail2("the state is cleaned up") if $s->{stage}[1] eq "cleaned-up";
       my $current = exists $s->{buildRootId} ? $s->{buildRootId}[1] : "none";
       fail2("the state is not the expected one") unless $s->{createdAt}[1] eq $dec_utf8->($created) && $current eq $id;
+      # The start of a cleanup leaves this mark under the lock that this process holds (buildoutputs/register.py).
+      (my $mark = $st_file) =~ s{[^/]+\z}{t3-build-cleanup.json};
+      return unless $s->{stage}[1] eq "completed" && (-e $mark || -l $mark);
+      my $m = $read_typed_file->($mark, "cleanup mark")->[1];
+      my $marked = $m->{buildRootId}[0] eq "str" ? $m->{buildRootId}[1] : "none";
+      fail2("the cleanup of this worktree has started") if $m->{createdAt}[1] eq $s->{createdAt}[1] && $marked eq $current;
     };
 
     my $merge_patch = sub {
@@ -1200,7 +1206,7 @@ run_state_perl() {
       fail2("buildOutput.source is written only by the hook") if exists $rec->{source};
       my $wants_active = $rec->{disposition}[1] eq "active";
       fail2("--reopen requires the disposition active") if $mode eq "reopen" && !$wants_active;
-      $check_expected_state->($ast, $exp_created, $exp_id) if length($exp_created);
+      $check_expected_state->($st_file, $ast, $exp_created, $exp_id) if length($exp_created);
 
       my $list = $ast->[1]{ownership}[1]{buildOutputs}[1];
       my $path = $canonical->($rec->{path}[1], $wt);
@@ -1253,7 +1259,7 @@ run_state_perl() {
       my $ast = $read_typed_file->($st_file, "state");
       $validate_state_ast->($ast);
       $check_identity->($ast, $wt, $branch, 0);
-      $check_expected_state->($ast, $exp_created, $exp_id);
+      $check_expected_state->($st_file, $ast, $exp_created, $exp_id);
       if ($exp_id eq "none" || length($retired)) {
         if (length($retired)) {
           # build-root --renew: the old root stays registered, so the settlement asks what happened to it.

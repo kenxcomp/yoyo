@@ -466,7 +466,10 @@ class RootCommandTests(Fixture):
         with mock.patch.object(register.os, "makedirs", side_effect=PermissionError(1, "Operation not permitted")):
             with self.assertRaisesRegex(ValueError, "cannot create .*macos__x: Operation not permitted"):
                 register.build_root(self.context(), "macos", "x")
-        self.assertEqual(self.rows(), [])
+        # No folder exists without its row, and the next call completes it.
+        folder, warning = register.build_root(self.context(), "macos", "x")
+        self.assertEqual(([item["path"] for item in self.rows()], warning), ([folder], None))
+        self.assertTrue(os.path.isdir(folder))
 
     def test_finished_row_and_renewal(self):
         folder = self.build_root().stdout.strip()
@@ -614,7 +617,7 @@ class RootCommandTests(Fixture):
             self.edit(lambda data: data.update(change))
             self.build_root(code=1)
 
-    def test_cleanup_that_another_repository_has_started(self):
+    def test_mark_of_a_started_cleanup(self):
         self.edit(lambda data: data.update(stage="completed"))
         folder = self.build_root().stdout
         mark = self.git_dir() / "t3-build-cleanup.json"
@@ -622,20 +625,63 @@ class RootCommandTests(Fixture):
         for target, is_marked in ((None, False), ({"environmentId": "vps"}, False), ({"environmentId": "local"}, True)):
             with self.subTest(target=target), \
                     mock.patch("crossrepo.guard.Declared", return_value=SimpleNamespace(target=target)):
-                cleanup_correction.mark_other_repository(self.repo, {}, intent)
+                cleanup_correction.mark_started(self.repo, {}, intent)
                 self.assertEqual(mark.exists(), is_marked)
                 self.build_root(code=int(is_marked))
         mark.write_text("{")
         self.build_root(code=1)
         # A worktree that cannot be marked never stops the cleanup.
         with mock.patch("crossrepo.guard.Declared", return_value=SimpleNamespace(target={"environmentId": "local"})):
-            cleanup_correction.mark_other_repository(self.repo, {}, {**intent, "expectedWorktree": "/gone"})
-            cleanup_correction.mark_other_repository(self.repo, {}, intent)
+            cleanup_correction.mark_started(self.repo, {}, {**intent, "expectedWorktree": "/gone"})
+            cleanup_correction.mark_started(self.repo, {}, intent)
         self.build_root(code=1)
         # The mark says nothing about the next task in this checkout.
         self.state("init", "--force")
         self.edit(lambda data: data.update(stage="completed"))
         self.assertNotEqual(self.build_root().stdout, folder)
+        # A freeze that is repeated after the settlement does not reach it either.
+        cleanup_correction.mark_started(self.repo, {}, {**intent, "transportMode": "local-v2", "settled": True})
+        self.build_root()
+
+    def start_cleanup(self):
+        cleanup_correction.mark_started(self.repo, {}, {
+            "taskId": "t", "expectedWorktree": str(self.worktree), "transportMode": "local-v2"})
+
+    def test_registration_that_has_read_the_state_before_the_cleanup(self):
+        self.build_root()
+        self.edit(lambda data: data.update(stage="completed"))
+        context = register.output_context(None, self.worktree)
+        with mock.patch("crossrepo.guard.Declared"):
+            with open(self.git_dir() / "t3-workflow-state.lock", "a+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                with self.assertRaisesRegex(ValueError, "busy"):
+                    self.start_cleanup()
+            self.start_cleanup()
+        rows, build_root_id = self.rows(), self.read()["buildRootId"]
+        writer = register.Writer(context, 30, 1)
+        for write in (lambda: writer.add("/x", "other"), lambda: writer.change(rows[0], kind="other"), writer.renew,
+                      lambda: register.build_root(context, "macos", "late")):
+            with self.assertRaisesRegex(ValueError, "cleanup of this worktree has started"):
+                write()
+        self.assertEqual((self.rows(), self.read()["buildRootId"]), (rows, build_root_id))
+        self.assertFalse(os.path.exists(f"{paths.managed_root(self.read())}/macos__late"))
+        # The Worker still says what happened to the outputs.
+        self.assertIn("RESULT=updated", self.upsert({**row(rows[0]["path"], "cleaned", kind=rows[0]["kind"])}))
+
+    def test_folder_that_is_finished_at_the_same_time(self):
+        add = register.Writer.add
+
+        def late(writer, path, *args, **options):
+            self.upsert(row(path, "cleaned"))
+            return add(writer, path, *args, **options)
+        with mock.patch.object(register.Writer, "add", late):
+            folder, warning = register.build_root(self.context(), "macos", "race")
+            self.assertIn("registered as cleaned", warning)
+            self.assertFalse(os.path.exists(folder))
+            words = ["swift", "build", "--build-path", str(self.worktree / "out")]
+            segment = {"words": [(word, True) for word in words], "directory": str(self.worktree), "isCertain": True,
+                       "contexts": [self.context()], "cwds": [str(self.worktree)]}
+            self.assertIn("registered as cleaned", observe.record([segment]))
 
     def test_evidence_that_is_registered_at_the_same_time(self):
         for index, name in enumerate(("", "/inner")):
@@ -1453,7 +1499,7 @@ class CorrectionTests(DiskFixture):
         before = self.intent()
         for path in (self.git_dir() / "t3-workflow-state.lock", group_lock):
             with self.subTest(path=path.name), open(path, "a+") as handle, \
-                    mock.patch.object(cleanup_correction, "STATE_LOCK_SECONDS", 0.1):
+                    mock.patch.object(group_store, "STATE_LOCK_SECONDS", 0.1):
                 fcntl.flock(handle, fcntl.LOCK_EX)
                 self.assertEqual(self.settle("r0")["action"], "retry_settle")
         self.assertEqual(self.intent(), before)
@@ -1797,6 +1843,23 @@ class HookTests(Fixture):
             with self.subTest(start=start):
                 self.assertEqual(self.certain(f"{start}\nswift build --build-path rel/{index}"),
                                  ([str(self.worktree / f"rel/{index}")], False))
+
+    def test_shell_that_reads_a_startup_file(self):
+        """Such a file can lead a relative path elsewhere, or change what a tool name means."""
+        startup = self.tmp / "startup"
+        startup.write_text(f"cd {self.tmp}\n")
+        build = "swift build --build-path x"
+        proven = [str(self.worktree / "x")], False
+        for shell_words in ("bash -c", "sh -c", "bash --norc --noprofile -c"):
+            self.assertEqual(self.certain(f"{shell_words} '{build}'"), proven)
+        for shell_words in ("bash -lc", "bash -l -c", "sh -elc", "bash --login -c", "zsh -c", "ksh -c"):
+            with self.subTest(shell_words=shell_words):
+                self.assertEqual(self.certain(f"{shell_words} '{build}'"), ([], True))
+        with mock.patch.dict(os.environ, BASH_ENV=str(startup)):
+            subprocess.run(["bash", "-c", build], cwd=self.worktree, check=True, capture_output=True)
+            self.assertEqual(self.received(), f"{self.tmp}/x")
+            self.assertEqual(self.certain(f"bash -c '{build}'"), ([], True))
+            self.assertEqual(self.certain(build), proven)
 
     def test_blocks(self):
         for index, text in enumerate(("if true; then {}; fi", "for i in 1 2; do {}; done", "while {}; do break; done",

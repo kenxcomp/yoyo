@@ -13,12 +13,11 @@ from buildoutputs import reconcile, scan
 
 from .contracts import ROOT, digest, require, validate
 from .group_store import (
-    LOCAL_MODES, file_lock, group_transaction, load_frozen_command, lock_rank_guard, now_iso, read_private_json,
-    receipts_dir, wait_flock,
+    LOCAL_MODES, file_lock, group_transaction, load_frozen_command, now_iso, read_private_json, receipts_dir,
+    state_lock,
 )
 
 MAX_ATTEMPTS = 3
-STATE_LOCK_SECONDS = 2
 ENDED = ("failed", "cancelled", "interrupted")
 REPORTED, WAITING, REFUSING = "reported", "waiting", "refusing"
 FLOW = shlex.quote(str(ROOT / "scripts/t3-flow.py"))
@@ -149,16 +148,21 @@ def is_replay(intent, run_id):
         and history_runs(intent)[-1] == run_id
 
 
-def mark_other_repository(repo, group, intent):
-    """Tell the worktree of a cross-repo task on this machine that its cleanup has started.
+def mark_started(repo, group, intent):
+    """Tell a worktree on this machine that its cleanup has started, before the Worker hears of it.
 
-    Only registration reads the mark. Without it, the settlement still finds every output that was added too late.
+    From then on, the state script refuses every registration, also one that has read the state earlier. A worktree
+    without a readable state needs no mark. A busy lock is an error, and a repeated freeze tries again. After the
+    settlement, the worktree can belong to the next task.
     """
     from buildoutputs import register
     from crossrepo.guard import Declared
-    if intent["transportMode"] not in LOCAL_MODES and _is_local(intent, Declared(repo, group, intent["taskId"])):
-        with suppress(ValueError, OSError, KeyError, TypeError):
+    if not intent.get("settled") and _is_local(intent, Declared(repo, group, intent["taskId"])):
+        try:
             register.mark_cleanup(intent["expectedWorktree"])
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            if getattr(exc, "is_lock_busy", False):
+                raise
 
 
 # ---- the check ----
@@ -253,12 +257,8 @@ class FirstSettlement:
         if self.check is None or self.check.git_dir is None:
             yield
             return
-        with lock_rank_guard("workflow_state"):
-            fd = os.open(self.check.git_dir / "t3-workflow-state.lock",
-                         os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-            with os.fdopen(fd, "r+") as handle:
-                wait_flock(handle, "workflow_state", timeout=STATE_LOCK_SECONDS)
-                yield
+        with state_lock(self.check.git_dir):
+            yield
 
     def retry(self, reason):
         return {"action": "retry_settle", "organizeRequired": False, "reason": reason, "cleanupRunId": self.run_id}

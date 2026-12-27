@@ -37,6 +37,8 @@ _OPERATOR = re.compile(r"&&|\|\||[;&|\n)]|$")
 # Not every `sh` knows these forms, and `&>` has another meaning there.
 _NOT_IN_SH = re.compile(r"&>|<<<|\w=\(|\[\[")
 _SHELL_OPTION = re.compile(r"-[celux]*o?|--login|--norc|--noprofile")
+_LOGIN = re.compile(r"-\w*l\w*|--login")
+_WITHOUT_STARTUP = {"sh", "dash", "bash"}    # Others, such as zsh, read a file before every text.
 
 
 class Unreadable(ValueError):
@@ -302,12 +304,17 @@ class _Reader:
         return shell.directory if is_same else None, words[split:], is_certain
 
     def inner_shell(self, shell, words):
+        """What another shell runs. A startup file can change its directory and the meaning of every word."""
         index, has_text = 1, False
+        if os.path.basename(words[0].value) not in _WITHOUT_STARTUP or "BASH_ENV" in os.environ:
+            shell.directory, shell.is_changed = None, True
         while index < len(words) and words[index].value.startswith("-"):
             option = words[index].value
             if not _SHELL_OPTION.fullmatch(option) or option.endswith("o") and not all(
                     _SET.fullmatch(word.value) for word in words[index + 1:index + 2]):
                 break
+            if _LOGIN.fullmatch(option):
+                shell.directory, shell.is_changed = None, True
             has_text = has_text or "c" in option and not option.startswith("--")
             index += 2 if option.endswith("o") else 1
         operand = words[index] if index < len(words) else None

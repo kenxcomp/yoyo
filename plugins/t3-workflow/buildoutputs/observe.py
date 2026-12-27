@@ -83,7 +83,8 @@ class _Task:
         row = paths.row_at(self.writer.state, seen.path)
         if row is None:
             found.append(self._register(seen, key))
-        elif row["disposition"] == "cleaned":
+            row = paths.row_at(self.writer.state, seen.path)    # Another process can have been faster.
+        if row and row["disposition"] == "cleaned":
             found.append(f"{seen.path} is registered as cleaned. If this build fills it again, run upsert-build-output "
                          "with the disposition active and --reopen.")
         return [text for text in found if text]

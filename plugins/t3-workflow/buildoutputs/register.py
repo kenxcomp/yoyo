@@ -7,7 +7,7 @@ import subprocess
 import time
 
 from communication.contracts import ROOT, decode, encode, require
-from communication.group_store import LOCAL_MODES, normalize_worktree_path, scan_groups
+from communication.group_store import LOCAL_MODES, normalize_worktree_path, scan_groups, state_lock
 from communication.state import common, git
 from retirement import ledger
 
@@ -21,13 +21,15 @@ _CLEANUP_MARK = "t3-build-cleanup.json"
 
 # ---- the task ----
 def mark_cleanup(worktree):
-    """Record at a worktree of this machine that another repository has started its cleanup.
+    """Record at a worktree of this machine that its cleanup has started. The state script reads it at each commit.
 
     The mark names one generation of the state, so it never closes a later task in the same checkout.
     """
     git_dir = _git_dir(worktree)
-    state = decode(discovery.read(git_dir / paths.STATE_NAME))
-    (git_dir / _CLEANUP_MARK).write_text(encode(_generation(state)))
+    require((git_dir / paths.STATE_NAME).is_file(), "the worktree has no workflow state")
+    with state_lock(git_dir):
+        state = decode(discovery.read(git_dir / paths.STATE_NAME))
+        (git_dir / _CLEANUP_MARK).write_text(encode(_generation(state)))
 
 
 def _generation(state):
@@ -146,15 +148,21 @@ class Writer:
         self._new_id(*(("--retire", root) if root else ()))
 
     def add(self, path, kind, key=None, cache=False):
-        """Add a row for a canonical path that is not registered yet."""
+        """Add a row for a canonical path that is not registered yet. Another process can have been faster, so only
+        the state afterwards tells which row it is."""
         record = {"path": path, "kind": kind, "disposition": "active"}
         if cache:
             record["class"] = "cache"
         if key:
             record["platform"], record["role"] = key
         self._run("upsert-build-output", "--json", json.dumps(record), "--if-absent", *self._expected())
-        ownership = self.state["ownership"]
-        self.state = {**self.state, "ownership": {**ownership, "buildOutputs": [*ownership["buildOutputs"], record]}}
+        self.refresh()
+
+    def refresh(self):
+        """Read what is committed now."""
+        state = decode(discovery.read(self.git_dir / paths.STATE_NAME))
+        require(_generation(state) == _generation(self.state), "the workflow state has a new task or build root now. Repeat the command")
+        self.state = state
 
     def change(self, row, **values):
         """Add or change a row by the rules of a manual call."""
@@ -222,34 +230,39 @@ def build_root(context, platform, role, *, kind=None, klass=None, renew=False):
         folder_for(writer.state, key, klass)    # It refuses before anything is created.
     writer.root()
     folder = folder_for(writer.state, key, klass)
-    warning = _reserve(writer, folder, key, kind, klass)
-    # Another process can have registered evidence since the state was read.
-    _refuse_evidence(decode(discovery.read(context["stateFile"])), folder, klass)
-    return folder, warning
-
-
-def _reserve(writer, folder, key, kind, klass):
-    """Create and register a folder, or return a warning for one that is finished and stays as it is."""
     path = paths.canonical(folder)
-    rows = _rows_at(writer.state, path)
-    row = next((row for row in rows if row["disposition"] == "active"), rows[0] if rows else None)
-    if row is None or row["disposition"] == "active":
+    _reserve(writer, path, key, kind, klass)
+    writer.refresh()
+    if _row_of(writer.state, path)["disposition"] == "active":
         try:
             os.makedirs(path, exist_ok=True)
         except OSError as exc:      # For example in a sandbox that allows writes only in the worktree.
             raise ValueError(f"cannot create {folder}: {exc.strerror}") from exc
-    if row is None:
-        kind = kind or "derived-data"
-        if klass == "evidence":
-            writer.change({"path": path, "kind": kind, "disposition": "active"}, platform=key[0], role=key[1],
-                          **{"class": klass})
-        else:
-            writer.add(path, kind, key, cache=True)
-        return None
-    changes = {name: value for name, value in (("kind", kind), ("class", klass)) if value and row.get(name) != value}
-    if changes:
-        writer.change(row, **changes)
-    if row["disposition"] == "active":
-        return None
-    return (f"{folder} is registered as {row['disposition']}. Before you build into it, run upsert-build-output with the "
-            "disposition active and --reopen.")
+    # Another process can have registered evidence or finished the folder in the meantime.
+    writer.refresh()
+    _refuse_evidence(writer.state, folder, klass)
+    disposition = _row_of(writer.state, path)["disposition"]
+    if disposition == "active":
+        return folder, None
+    return folder, (f"{folder} is registered as {disposition}. Before you build into it, run upsert-build-output with the "
+                    "disposition active and --reopen.")
+
+
+def _row_of(state, path):
+    """The row that counts for a path, or None."""
+    rows = _rows_at(state, path)
+    return next((row for row in rows if row["disposition"] == "active"), rows[0] if rows else None)
+
+
+def _reserve(writer, path, key, kind, klass):
+    """Register a folder, or change its row. A finished row stays finished."""
+    row = _row_of(writer.state, path)
+    if row is None and klass == "evidence":
+        writer.change({"path": path, "kind": kind or "derived-data", "disposition": "active"}, platform=key[0],
+                      role=key[1], **{"class": klass})
+    elif row is None:
+        writer.add(path, kind or "derived-data", key, cache=True)
+    else:
+        changes = {name: value for name, value in (("kind", kind), ("class", klass)) if value and row.get(name) != value}
+        if changes:
+            writer.change(row, **changes)

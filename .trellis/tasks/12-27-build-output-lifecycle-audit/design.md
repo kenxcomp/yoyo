@@ -62,7 +62,7 @@ New package `buildoutputs/`, each file under 500 lines:
 
 The state machine of the correction goes into a new `communication/cleanup_correction.py`, because `group_receipts.py` already has 612 lines.
 
-The package does not import `policy`. Hook, wrapper and `t3-flow.py build-root` call `discover_context` and pass its result to one function, `register.output_context`. It returns this context, or the result of the lookup in 4.4 for a completed host. There is no service, plugin interface or additional store. Only the cleanup of a cross-repo task leaves one small mark in its worktree (4.4).
+The package does not import `policy`. Hook, wrapper and `t3-flow.py build-root` call `discover_context` and pass its result to one function, `register.output_context`. It returns this context, or the result of the lookup in 4.4 for a completed host. There is no service, plugin interface or additional store. Only the start of a cleanup leaves one small mark in its worktree (4.4).
 
 | Fact | Owner |
 |---|---|
@@ -91,7 +91,7 @@ The state gets one optional top-level key `buildRootId` (32 hexadecimal digits, 
 - The write merges: omitted optional fields keep their value. An unchanged result writes nothing, including `updatedAt`.
 - `active` on a `cleaned` or `retained` row leaves the row unchanged, exits 0 and reports the preserved status. `--reopen` is the only way back to `active`.
 - `evidence` to `cache` exits 2. `cache` to `evidence` is allowed.
-- `--if-absent` adds a missing row and never touches an existing one. With it, and for every call that gives the expected values, the script refuses under the state lock the stage `cleaned-up` and a state whose `createdAt` or `buildRootId` differs from the expected values of the caller.
+- `--if-absent` adds a missing row and never touches an existing one. With it, and for every call that gives the expected values, the script refuses under the state lock the stage `cleaned-up`, a completed state with the mark of a started cleanup (4.4) and a state whose `createdAt` or `buildRootId` differs from the expected values of the caller.
 - `init` writes a new random `buildRootId` into every new state, also with `--force`, and never takes one from its input. This ID, and no time value, identifies a generation of the state.
 - **Foreign roots:** a **new** row below `~/.t3/scratch/build/v1` must lie in the root with the `buildRootId` of this state, for every caller and class. Symlinks are resolved first. A row that this state already has can always be changed by the normal rules, for example to `retained` after a renewal (3.3). Only `--reopen` outside the current root is refused.
 - A manual call may not set `source`. A manual change of `kind`, `class`, `platform` or `role`, and every reopen, removes it. A change of `disposition` keeps it, because `same_manifest` allows nothing else to change during a cleanup.
@@ -126,7 +126,7 @@ A second new command, `ensure-build-root-id`, writes `buildRootId` once into a s
 | A folder of the key that a symlink leads out of the root | Refuses it |
 | A folder whose row is `cleaned` or `retained` | Creates nothing and names `--reopen` |
 
-After its write, `build-root` reads the state again. If another process has registered evidence in the same place in the meantime, a cache request is refused.
+`build-root` registers a folder before it creates it, so no folder exists without its row. It then decides by what is committed: if another process has finished the row in the meantime, it names `--reopen`, and if another process has registered evidence in the same place, a cache request is refused. The hook also reads the state again after its write and warns if the row is `cleaned` by then.
 
 `--renew` writes a new ID and registers the old root as an unclassified row, so settlement still asks for an explanation.
 
@@ -178,7 +178,7 @@ Everything that is not deleted is retained with a reason. The hook gives `class:
 | `swift build`, `swift test` | `--build-path`, `--scratch-path` | `other` |
 | Recognized build and test scripts | The flags above and `--output-dir` | `test-output`, always without `class` |
 
-6. The observer has its own reader (`shell.py`). The gate must find every command that might run, and the observer may use only what certainly reaches a tool in this form. A construct outside the known part of the language, such as a function, `case`, `coproc` or a backtick, makes the whole text unreadable. Then nothing is registered and no root is created. If the text names a path flag, one warning asks to run the build as a command of its own. After a command that can change what later words mean (`eval`, `source`, `trap`, `alias`, a shell option, a use of `CDPATH`, a command name that is not literal), no later command in this shell or in a shell started from it is certain, also with an absolute path. Relative values resolve against the proven directory. Only `cd DIR &&` with one literal argument moves it, and only for what follows with `&&` and `|`. Every other change of the directory and every keyword ends the proof. A subshell starts with a copy. With an unproven directory, an absolute path is registered only if all places that the gate has found belong to one task. For a path that does not exist yet, the existing prefix is resolved and the rest is normalized. The reader does not predict whether a command is reached: a condition, an earlier failure or `exit` can still prevent it. The row then names a path that does not exist, and settlement accepts that as absent.
+6. The observer has its own reader (`shell.py`). The gate must find every command that might run, and the observer may use only what certainly reaches a tool in this form. A construct outside the known part of the language, such as a function, `case`, `coproc` or a backtick, makes the whole text unreadable. Then nothing is registered and no root is created. If the text names a path flag, one warning asks to run the build as a command of its own. A shell that is started from the text and reads a startup file first is not certain either: a login shell, every shell but `sh`, `dash` and `bash`, and each one with `BASH_ENV`. After a command that can change what later words mean (`eval`, `source`, `trap`, `alias`, a shell option, a use of `CDPATH`, a command name that is not literal), no later command in this shell or in a shell started from it is certain, also with an absolute path. Relative values resolve against the proven directory. Only `cd DIR &&` with one literal argument moves it, and only for what follows with `&&` and `|`. Every other change of the directory and every keyword ends the proof. A subshell starts with a copy. With an unproven directory, an absolute path is registered only if all places that the gate has found belong to one task. For a path that does not exist yet, the existing prefix is resolved and the rest is normalized. The reader does not predict whether a command is reached: a condition, an earlier failure or `exit` can still prevent it. The row then names a path that does not exist, and settlement accepts that as absent.
 7. **No expansion.** The observer cannot know the variables of the shell at the moment a segment runs, so it never expands anything. In shell text, a value is registered only if it is fully literal: the raw segment contains no unquoted `~` at its start or after `=`, no `$` or backtick outside single quotes, and no unquoted glob, brace or history character. Quotes and escapes that only protect literal characters are removed as the shell does. For nested shell text, such as the argument of `sh -c`, the rule applies to every layer: the argument must itself be fully literal in the raw text of the outer layer, before the classifier removes its quotes, and then the same rule judges the inner text. If a layer is not literal, its content is not read, and it gives the warning of step 6 if it names a path flag. Every other value that is not literal registers nothing and gives one warning, which asks for the literal path that `build-root` prints. In the form `run -- <arguments>` and in a managed run, no shell is involved, so every argument is literal.
 8. The row gets the class of 3.5 and the key of 3.3. If the state that was already read contains the path, no process starts.
 
@@ -202,17 +202,17 @@ Everything that is not deleted is retained with a reason. The hook gives `class:
 
 - the stage is `completed`, and `worktreeRoot` and `taskBranch` match,
 - no local `cleanupIntent` exists for this worktree in a group record of this repository, whether open or settled. The same path on a linked machine is another worktree,
-- no cleanup of a cross-repo task has started. Its intent is in the dispatching repository, which can be anywhere on the disk. So `freeze-cleanup` writes a mark for a declared target on this machine into the Git directory of the target worktree, with `createdAt` and `buildRootId` of its state. The mark counts only for this generation. If it cannot be written, the cleanup goes on, because the settlement still finds late outputs,
+- no mark of a started cleanup exists. The intent can be in a dispatching repository anywhere on the disk, so `freeze-cleanup` writes this mark for every worktree on this machine into its Git directory, with `createdAt` and `buildRootId` of its state. The mark counts only for this generation. It is written under the state lock after the intent is stored and before the command returns, so before the Worker hears of the cleanup. A busy lock is an error, and a repeated `freeze-cleanup` tries again. A worktree without a readable state gets no mark,
 - no unfinished confirmed retirement exists in this repository.
 
 It then registers and warns as usual. If one of these records cannot be read, it registers nothing. `cleaned-up` and unmanaged workspaces see no activity.
 
-**A registration that started before a cleanup and ends later** needs no rule of its own:
+**A registration that started before a cleanup and ends later** is decided under the state lock:
 
 | It commits | Result |
 |---|---|
-| Before the cleanup Worker sets `cleaned-up` | A normal row. Settlement asks for its disposition. In a confirmed retirement, the changed manifest stops the retirement, as for every other change |
-| After `cleaned-up`, or into a replaced state | The state script refuses it under the state lock (3.2) |
+| Before the mark of the cleanup | A normal row, which the Worker finds. Settlement asks for its disposition. In a confirmed retirement, the changed manifest stops the retirement, as for every other change |
+| After the mark or `cleaned-up`, or into a replaced state | The state script refuses it (3.2) |
 | Before a settlement is written | The settlement sees the changed registry and must be repeated (5.3) |
 | After it | A build that started after the settlement. The audit shows it |
 
