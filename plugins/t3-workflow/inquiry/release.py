@@ -61,7 +61,7 @@ def _remove(row, renamed, git_directory, budget):
             # Git holds index.lock from before it reads a file until the new index is in place. No later command can
             # find the renamed file, so the file cannot become tracked after these two checks.
             require(not os.path.lexists(git_directory / "index.lock"), "Git is updating its index")
-            require(not probe.tracked([path, renamed], budget), "Git tracks the lockfile")
+            require(not probe.tracked([path, renamed], row["worktree"], budget), "Git tracks the lockfile")
             os.unlink(renamed)
         except BaseException:
             os.link(renamed, path)      # It never replaces a new file.

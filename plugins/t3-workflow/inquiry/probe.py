@@ -124,6 +124,14 @@ def is_same(path, other):
     return bool(path and other) and is_inside(path, other) and is_inside(other, path)
 
 
+def is_one(path, other):
+    """Whether both are one path or lead to one existing folder. Only this check may give a resource to a task."""
+    try:
+        return path == other or os.path.samefile(path, other)
+    except (OSError, TypeError):
+        return False
+
+
 def _unescaped(name):
     """A file name as it is. In the C locale lsof shows other bytes as `\\xNN` and a backslash as two."""
     raw = re.sub(rb"\\(x[0-9a-f]{2}|\\)", lambda m: bytes.fromhex(m[1][1:].decode()) if m[1] != b"\\" else b"\\",
@@ -273,11 +281,15 @@ def _lockfile(path, budget, lock):
     return Seen(BUSY, table.get(pid), file=found, locked=locked, clients=bool(users), table=table)
 
 
-def tracked(paths, budget):
-    """Whether Git tracks one of these files. Paths that differ only in case count too."""
+def tracked(paths, root, budget):
+    """Whether the worktree `root` tracks one of these files. Paths that differ only in case count too."""
     names = [f":(icase,literal){os.path.basename(path)}" for path in paths]
-    return bool(budget.run("git", "-c", "core.fsmonitor=false", "ls-files", "-z", "--", *names,
-                           cwd=os.path.dirname(paths[0])))
+    folder = os.path.dirname(paths[0])
+    found = budget.run("git", "-c", "core.fsmonitor=false", "ls-files", "-z", "--", *names, cwd=folder)
+    # A repository can have appeared around the file since its registration. Then that one has answered.
+    require(is_one(budget.run("git", "rev-parse", "--show-toplevel", cwd=folder).rstrip("\n"), root),
+            "another repository holds the file")
+    return bool(found)
 
 
 # ---- both kinds ----

@@ -111,7 +111,7 @@ def _ownership(facts):
     roots, worktree = _roots(facts), row["worktree"]
     claims = [peers.worktree_of(other) for other in facts.repository.uses if other.group is not facts.group]
     claims += [record.get("worker") for record in facts.repository.orphans]
-    if (worktree not in facts.checkouts[1:] or not any(probe.is_same(worktree, root) for root in roots[1:])
+    if (worktree not in facts.checkouts[1:] or not any(probe.is_one(worktree, root) for root in roots[1:])
             or any(probe.is_same(claim, root) for claim in claims for root in roots)):
         raise Stop(DECLINED, "ownership_contradictory")
     return {"taskId": row["taskId"], "worktree": worktree, "holder": seen and seen.holder and seen.holder.shown()}

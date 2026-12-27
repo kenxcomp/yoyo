@@ -15,7 +15,7 @@ from .journal import OWNED, RECEIVED, RELEASING, SENT, Journal, leftover
 def _open_task(repository, root):
     """The one open task of an active group that has this worktree, or None."""
     found = [use for use in repository.uses if use.is_open and use.group["status"] == "active" and any(
-        probe.is_same(root, path) for path in (peers.worktree_of(use), *peers.children_of(peers.workflow_state(use))))]
+        probe.is_one(root, path) for path in (peers.worktree_of(use), *peers.children_of(peers.workflow_state(use))))]
     return found[0] if len(found) == 1 else None
 
 
@@ -24,7 +24,7 @@ def _check_holder(resource, seen, root, task, budget):
     holder, port = seen.holder, resource["kind"] == wire.PORT
     require(holder is not None and holder.user == os.getuid(), "no single live process of this user holds the resource")
     folder = seen.directory if port else os.path.dirname(resource["id"])
-    require(folder and probe.is_inside(folder, root) and probe.is_same(
+    require(folder and probe.is_inside(folder, root) and probe.is_one(
         gitfacts.git_line(folder, "rev-parse", "--show-toplevel"), root), "the holder is not in this worktree")
     if port:
         require(seen.ports == {resource["id"]}, "the process listens on another port too")
@@ -34,7 +34,7 @@ def _check_holder(resource, seen, root, task, budget):
         require(not seen.locked, "a process holds a flock on the lockfile")
         # A version or data file can hold a number that is a process ID by chance.
         require(seen.file["changed"] // 10 ** 9 + 1 >= holder.start, "the file is older than the process that it names")
-        require(not probe.tracked([resource["id"]], budget), "Git tracks the lockfile")
+        require(not probe.tracked([resource["id"]], root, budget), "Git tracks the lockfile")
 
 
 def register(args):

@@ -1065,13 +1065,14 @@ class Answering(OwnerFixture):
 
 
 class Releasing(OwnerFixture):
-    def lockfile(self, *later):
+    def lockfile(self, *later, name="app.lock"):
         """A lockfile of a settled task whose process has ended. `later` registers it again under another spelling."""
         self.open_task()
         holder = self.start("import time; print('ready', flush=True); time.sleep(60)")
-        path = self.worktree / "app.lock"
+        path = self.worktree / name
+        path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps({"pid": holder.pid}))
-        self.register("app.lock", "lockfile")
+        self.register(name, "lockfile")
         if later and not (self.worktree / "APP.lock").exists():
             self.skipTest("this volume distinguishes case")
         for lifetime in later:
@@ -1194,6 +1195,24 @@ class Releasing(OwnerFixture):
                 self.refuse(found, "declined", "changed_during_release")
                 self.assertEqual((path.read_text(), path.stat().st_ino), (text, inode))
                 self.assertEqual(len(list(self.worktree.iterdir())), 2)
+
+    def test_a_repository_that_appears_around_a_lockfile(self):
+        path, resource = self.lockfile(name="sub/app.lock")
+        found = self.answer(self.inquiry(resource), env=self.releasing(
+            f"cd {self.worktree} && $REAL add sub/app.lock && $REAL init -q sub; cd - >/dev/null"))
+        self.refuse(found, "declined", "changed_during_release")
+        self.assertEqual((path.exists(), self.git(self.worktree, "ls-files")), (True, "sub/app.lock"))
+
+    def test_worktrees_that_differ_only_in_case(self):
+        """Neither a holder in the other worktree nor the other worktree's task belongs to this one."""
+        other = self.worktree.with_name(self.worktree.name.swapcase())
+        if other.exists():
+            self.skipTest("this volume ignores case")
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/other", other, "main")
+        self.open_task()
+        self.listener(cwd=other)
+        self.register(expected=2)
+        self.assertIsNone(self.register(cwd=other)["taskId"])
 
     def test_changes_after_the_first_check(self):
         process = self.settled_listener()
