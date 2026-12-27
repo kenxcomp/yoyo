@@ -391,6 +391,12 @@ class RootCommandTests(Fixture):
         self.build_root("--class", "cache", code=1)
         self.build_root("--role", "No Slug", code=1)
 
+    def test_folder_that_cannot_be_created(self):
+        with mock.patch.object(register.os, "makedirs", side_effect=PermissionError(1, "Operation not permitted")):
+            with self.assertRaisesRegex(ValueError, "cannot create .*macos__x: Operation not permitted"):
+                register.build_root(self.context(), "macos", "x")
+        self.assertEqual(self.rows(), [])
+
     def test_finished_row_and_renewal(self):
         folder = self.build_root().stdout.strip()
         self.upsert(row(folder, "cleaned", kind="derived-data"))

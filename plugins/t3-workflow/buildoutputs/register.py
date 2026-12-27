@@ -154,7 +154,10 @@ def build_root(context, platform, role, *, kind=None, klass=None, renew=False):
     folder = folder or paths.key_folder(root, key)
     path = paths.canonical(folder)
     require(not paths.is_foreign(path, root), f"{folder} leads out of the managed build root")
-    os.makedirs(path, exist_ok=True)
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError as exc:      # For example in a sandbox that allows writes only in the worktree.
+        raise ValueError(f"cannot create {folder}: {exc.strerror}") from exc
     row = paths.row_at(writer.state, path)
     if row is None:
         kind = kind or "derived-data"
