@@ -891,11 +891,154 @@ def _strip_shell_grammar(tokens):
     return out
 
 
-def expand_commands(command, base_cwd, depth=0):
-    """Expand shell command into [(candidate_cwds_tuple, raw_segment, unwrapped_tokens, env_overrides, heredoc_body)] recursively."""
+def _join_substitutions(tokens):
+    """Undo the split of an unquoted `$(a b)` or of backticks, so that it stays one word."""
+    out = []
+    for token in tokens:
+        last = out[-1] if out else ""
+        if ("$(" in last and last.count("(") > last.count(")")) or last.count("`") % 2:
+            out[-1] = f"{last} {token}"
+        else:
+            out.append(token)
+    return out
+
+
+def _literal_path(word, base):
+    """The path that a word names, or None when only the shell can tell."""
+    try:
+        path = Path(word).expanduser()
+        if re.search(r"[$`]", word) or (base is None and not path.is_absolute()):
+            return None
+        path = (path if path.is_absolute() else base / path).resolve()
+        return None if re.search(r"[*?\[{]", word) and not path.exists() else path
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+class PushTrace:
+    """The publication target of each `git push`, filled while expand_commands walks a command.
+
+    Unlike the candidate directories of the test policy it follows one directory, applies every -C and knows GIT_DIR.
+    A directory of None means that only the shell can tell it."""
+
+    GIT_VALUE_OPTIONS = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix", "--attr-source")
+
+    def __init__(self, directory, git_dir=None, parent=None):
+        self.directory, self.previous, self.stack = directory, directory, []
+        self.git_dir, self.shell_git_dir = git_dir, None  # Exported, and only set in the shell.
+        self.pushes = parent.pushes if parent else []
+        self.seen = parent.seen if parent else {}  # Directory -> (git info, context) of the shared discovery.
+
+    def enter(self, here=None):
+        """The trace of a nested shell that starts at `here`, a (directory, GIT_DIR)."""
+        return PushTrace(*(here or (self.directory, self.git_dir)), self)
+
+    def unresolved(self):
+        self.pushes.append({"directory": None, "gitDir": None, "configs": [], "args": []})
+
+    def change_directory(self, tokens, only_on_success):
+        here = self.directory
+        word = next((t for t in tokens[1:] if not t.startswith("-")), None)
+        if tokens[0] == "popd":
+            target = self.stack.pop() if self.stack else here
+        elif tokens[1:2] == ["-"]:
+            target = self.previous
+        elif word is None:
+            target = None if tokens[0] == "pushd" else Path.home().resolve()
+        else:
+            target = _literal_path(word, here)
+            if target and not only_on_success and not target.is_dir():
+                return
+        if tokens[0] == "pushd":
+            self.stack.append(here)
+        self.previous, self.directory = here, target
+
+    def segment(self, segment):
+        """Record a push or an exported GIT_DIR. Returns the directory and GIT_DIR that a nested shell inherits."""
+        tokens = _strip_shell_grammar(_strip_redirections(_join_substitutions(_safe_split_tokens(segment))))
+        directory, env, words, aborted = invocation_error.peel_command_wrappers(tokens, cur_cwd=self.directory)
+        if directory != self.directory:
+            directory = _literal_path(str(directory), None)
+        git_dir = env.get("GIT_DIR", None if "*" in env else self.git_dir)
+        words = _strip_shell_grammar(words)
+        if aborted and "push" in segment:
+            self.unresolved()
+        elif not words:
+            if self.git_dir is None:
+                self.shell_git_dir = env.get("GIT_DIR", self.shell_git_dir)
+            else:
+                self.git_dir = git_dir
+        elif words[0] in ("export", "declare", "typeset", "unset"):
+            for word in words[1:]:
+                name, assigned, value = word.partition("=")
+                if name == "GIT_DIR":
+                    removed = words[0] == "unset" or "-n" in words
+                    self.git_dir = None if removed else value if assigned else self.git_dir or self.shell_git_dir
+        elif Path(words[0]).name == "git":
+            self._git(words[1:], directory, git_dir)
+        return directory, git_dir
+
+    def _git(self, words, directory, git_dir):
+        configs = []
+        while words and words[0].startswith("-"):
+            name, attached, value = words.pop(0).partition("=")
+            if name in self.GIT_VALUE_OPTIONS and not attached:
+                value = words.pop(0) if words else ""
+            if name == "-C" and value:
+                directory = _literal_path(value, directory)
+            elif name == "--git-dir":
+                git_dir = value
+            elif name == "-c":
+                configs.append(value)
+        if words and words[0] == "push":
+            self.pushes.append({"directory": directory, "gitDir": git_dir, "configs": configs, "args": words[1:]})
+
+    def git_directory(self, directory, git_dir=None):
+        """The Git directory of a push by lstat only, or None when a file must be read or the shell must run."""
+        if directory is None:
+            return None
+        if git_dir:
+            entry = _literal_path(git_dir, directory)
+        else:
+            info = self.seen.get(str(directory), (None, None))[0]
+            if info:
+                return info["gitDir"]
+            entry = next((p / ".git" for p in (directory, *directory.parents) if os.path.lexists(p / ".git")), None)
+        if entry is None or entry.is_dir():
+            return entry and entry.resolve()
+        return next((i["gitDir"] for i, _ in self.seen.values() if i and i["worktreeRoot"] / ".git" == entry), None)
+
+    def gated(self, cwd):
+        """[(push or None, its Git directory, the Git directory with the marker)] of the pushes that a marker covers.
+
+        None stands for a push whose target is not known, in a command that starts in a gated worktree."""
+        found = []
+        for push in self.pushes:
+            target = self.git_directory(push["directory"], push["gitDir"])
+            known = target or self.git_directory(Path(cwd).expanduser().resolve())
+            if known is None:
+                continue
+            hosts = [ctx["stateFile"].parent for info, ctx in self.seen.values() if ctx and info["gitDir"] == known]
+            marked = next((d for d in (known, *hosts) if os.path.lexists(d / "t3-visual-gate.json")), None)
+            if marked:
+                found.append((push if target else None, known, marked))
+        return found
+
+
+def expand_commands(command, base_cwd, depth=0, trace=None):
+    """Expand shell command into [(candidate_cwds_tuple, raw_segment, unwrapped_tokens, env_overrides, heredoc_body)] recursively.
+
+    `trace` collects the publication targets and never changes the result."""
     if depth > 6 or not command or not command.strip():
+        if trace and depth > 6 and "push" in (command or ""):
+            trace.unresolved()
         return []
     results = []
+
+    def nested(text, cwds, inner):
+        for i, cand_cwd in enumerate(cwds):
+            results.extend(expand_commands(text, cand_cwd, depth + 1, None if i else inner))
+
     cur_cwd = Path(base_cwd).resolve()
     old_cwd = cur_cwd
     dir_stack = []
@@ -905,10 +1048,9 @@ def expand_commands(command, base_cwd, depth=0):
     stripped_cmd, hd_bodies = _strip_heredocs_with_bodies(command)
     hd_idx = 0
 
-    for seg, is_sub, sep_before, _, _ in split_shell_segments_with_ops(stripped_cmd, _heredocs_stripped=True):
+    for seg, is_sub, sep_before, sep_after, _ in split_shell_segments_with_ops(stripped_cmd, _heredocs_stripped=True):
         if is_sub:
-            for cand_cwd in possible_cwds:
-                results.extend(expand_commands(seg, cand_cwd, depth + 1))
+            nested(seg, possible_cwds, trace and trace.enter())
             prev_was_cd = False
             continue
 
@@ -919,13 +1061,14 @@ def expand_commands(command, base_cwd, depth=0):
             hd_idx += seg_hd_cnt
 
         for sub in _extract_command_substitutions(seg):
-            for cand_cwd in possible_cwds:
-                results.extend(expand_commands(sub, cand_cwd, depth + 1))
+            nested(sub, possible_cwds, trace and trace.enter())
 
         tokens = _strip_shell_grammar(_strip_redirections(_safe_split_tokens(seg)))
         if not tokens:
             prev_was_cd = False
             continue
+        if trace and tokens[0] in ("cd", "pushd", "popd"):
+            trace.change_directory(tokens, sep_after == "&&")
 
         # Track cd / cd - / pushd / popd conservatively.
         if tokens[0] in ("cd", "pushd"):
@@ -963,6 +1106,8 @@ def expand_commands(command, base_cwd, depth=0):
             possible_cwds = [cur_cwd]
         prev_was_cd = False
 
+        here = trace.segment(seg) if trace else None
+
         # Unwrap leading env vars and transparent command wrappers via the shared helper.
         seg_cwds = []
         env_overrides = {}
@@ -996,21 +1141,18 @@ def expand_commands(command, base_cwd, depth=0):
                     break
             if c_idx is not None and c_idx + 1 < len(unwrapped):
                 inner = unwrapped[c_idx + 1]
-                for c in seg_cwds:
-                    results.extend(expand_commands(inner, c, depth + 1))
+                nested(inner, seg_cwds, trace and trace.enter(here))
                 if "t3-workflow-state.json" in seg:
                     results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, ""))
                 continue
             if seg_hd_body:
-                for c in seg_cwds:
-                    results.extend(expand_commands(seg_hd_body, c, depth + 1))
+                nested(seg_hd_body, seg_cwds, trace and trace.enter(here))
                 if "t3-workflow-state.json" in seg:
                     results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, ""))
                 continue
         if first_base == "eval" and len(unwrapped) > 1:
             inner = " ".join(unwrapped[1:])
-            for c in seg_cwds:
-                results.extend(expand_commands(inner, c, depth + 1))
+            nested(inner, seg_cwds, trace and trace.enter(here))
             continue
 
         results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, seg_hd_body))
@@ -1970,14 +2112,14 @@ def _build_ctx(role, info, state_file, state, matched_by=None):
     return res
 
 
-def discover_context(cwd):
+def discover_context(cwd, seen=None):
     """Discover governing Yoyo workflow state for cwd.
 
     Precedence:
     1. Active registered delegate / replaySlot in any active workflow under git-common-dir -> child-delegate.
     2. Direct <git-dir>/t3-workflow-state.json (active stage, matching worktreeRoot & taskBranch) -> host.
     3. Pre-registration linked-worktree window (exact contractSha / unpopulated delegate slot / fresh marker) -> child-delegate.
-    Completed and cleaned-up workflows release the worktree cleanly.
+    Completed and cleaned-up workflows release the worktree cleanly. `seen` receives the Git info, also without a context.
     """
     start = Path(cwd).expanduser()
     if not start.exists():
@@ -1985,6 +2127,8 @@ def discover_context(cwd):
     info = _git_info(start)
     if not info:
         return None
+    if seen is not None:
+        seen.append(info)
 
     cdir = info["gitCommonDir"]
     candidates = []
@@ -2429,15 +2573,18 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, 
     )
 
 
-def evaluate_command(command, cwd):
+def evaluate_command(command, cwd, trace=None):
     """Evaluate EVERY expanded segment against ALL its candidate worktree contexts."""
-    expanded = expand_commands(command, cwd)
+    expanded = expand_commands(command, cwd, trace=trace)
     ctx_cache = {}
 
     def ctx_for(path_obj):
         key = str(path_obj)
         if key not in ctx_cache:
-            ctx_cache[key] = discover_context(path_obj)
+            found = []
+            ctx_cache[key] = discover_context(path_obj, found)
+            if trace and found:
+                trace.seen[str(path_obj.expanduser().resolve())] = (found[0], ctx_cache[key])
         return ctx_cache[key]
 
     best_allowed = None
