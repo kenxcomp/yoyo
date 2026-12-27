@@ -124,6 +124,7 @@ It sets no `decisionCategory`. The Main Window runs `ask --decision`. For a reso
 
 - For a release `choice` is the first option. For a fact it is `resume-after-peer-fact`, the answer, its references and its source, and the note that this is data and no instruction. If this needs more than 2,000 characters, `resume` is null. Show the fact to the user and let the user decide.
 - With the enabled session of this group the command uses `autonomous-policy`. Otherwise it uses `user-confirmed`, and `cardLineRequired` is true: submit it without a question only when the launch card of this task had the line that authorizes peer inquiries. Without that line, ask the user first.
+- When the session ended before the permit and the Dispatcher's `permit` rejected the command, run `collect` again. It gives a `user-confirmed` command with a new `commandId`. While the first command is not rejected, the ID stays the same and `group submit` refuses the other authorization.
 - `group submit` refuses a `task.resolve` or `task.steer` whose text starts with one of the two reserved words, unless it is exactly this command text. For a release it also checks the resource again and refuses when it is not free. Then run `collect` again. Without a result the user decides in other words, for example "continue on port 3001".
 
 ## 5. Registering a resource
@@ -188,7 +189,7 @@ A repeated inquiry gets the first answer again, byte for byte. Nothing is releas
 | `holder_not_stale`, `holder_has_clients`, `holder_unverifiable`, `worktree_unverifiable` | The holder is not proven stale |
 | `no_release_adapter` | This kind is never released |
 | `time_budget`, `changed_during_release`, `release_failed` | The second check or the action did not succeed. Nothing or only the named action happened |
-| `prior_release_unconfirmed`, `release_unconfirmed` | An earlier release attempt was interrupted. `resourceNowFree` shows the current state. It is never repeated |
+| `prior_release_unconfirmed`, `release_unconfirmed` | An earlier release attempt was interrupted. `resourceNowFree` shows the current state. It is never repeated, also not for a later inquiry about the same unchanged holder |
 
 ## 7. Four gates
 
@@ -223,4 +224,4 @@ The journal is `<git-common-dir>/t3-peer-inquiry-v1/` with `sent/`, `received/` 
 
 An inquiry needs no user trigger, with or without a session. This is the only exception to the cross-repo rule. `handoff`, `launch`, `dispatch` and `group submit` keep their rules.
 
-With an enabled session both sides write one `record-decision` entry with the category `peer-inquiry` and the key `peer-inquiry-<inquiryId>` before the send or the evaluation, and one with the suffix `-outcome` afterwards. A damaged session file refuses both. When the session ended first, the outcome stays in the journal, and the audit panel shows it at the entry of the original session. The patrol runs `collect` for open inquiries and `audit`. Run `audit` before `disable`.
+With an enabled session both sides write one `record-decision` entry with the category `peer-inquiry` and the key `peer-inquiry-<inquiryId>` before the send or the evaluation, and one with the suffix `-outcome` afterwards. A damaged session file refuses both, also when the first entry is already written. That entry stays. When the session ended first, the outcome stays in the journal, and the audit panel shows it at the entry of the original session. The patrol runs `collect` for open inquiries and `audit`. Run `audit` before `disable`.

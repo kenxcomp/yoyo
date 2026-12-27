@@ -10,6 +10,8 @@ from . import gates, peers, probe, release, sessions, wire
 from .asking import PAGE, READ_LIMIT
 from .journal import ADMITTED, ADMITTING, ANSWERED, RECEIVED, RELEASING, Journal, leftover
 
+UNCONFIRMED = "release_unconfirmed"
+
 
 class Evidence:
     """Saved host results. Each is judged once, so both evaluations use the same ones. A missing one is empty."""
@@ -125,12 +127,14 @@ class Case:
                 return "owner_retiring"
         except ledger.Damaged:
             return "owner_retiring"
-        # A release also needs an entry in a session that was enabled only after the first call.
-        if record is None or record["audit"] is None and self.data["kind"] == wire.OCCUPANCY:
-            try:
-                self._store_identity(sessions.bind(".", self.group, self.name))
-            except (ValueError, OSError, subprocess.SubprocessError):
-                return "session_unverified"
+        try:
+            # A session file can be damaged since the last call, so each call checks them. A stored identity stays.
+            audit = sessions.bind(".", self.group, self.name)
+            # A release also needs an entry in a session that was enabled only after the first call.
+            if record is None or record["audit"] is None and self.data["kind"] == wire.OCCUPANCY:
+                self._store_identity(audit)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return "session_unverified"
         try:
             sessions.admit(self.store, RECEIVED, self.name, ".", self.group)
         except (ValueError, OSError, KeyError, subprocess.SubprocessError):
@@ -168,8 +172,12 @@ class Case:
 
     # ---- a resource ----
     def _is_interrupted(self, resource, budget):
-        """Whether a release of this holder began for another inquiry and has no result. A file can have other paths."""
-        rows = [row["attempt"]["registration"] for row in self.store.rows(RECEIVED) if row["state"] == RELEASING and (
+        """Whether a release of this holder began for another inquiry and has no known result, also after `_recover`.
+
+        A file can have other paths.
+        """
+        rows = [row["attempt"]["registration"] for row in self.store.rows(RECEIVED) if (
+            row["state"] == RELEASING or row["reply"] and row["reply"]["reason"] == UNCONFIRMED) and (
             row["envelope"]["resource"]["kind"] == resource["kind"] == wire.LOCKFILE
             or wire.key(row["envelope"]["resource"]) == wire.key(resource))]
         seen = probe.look(resource, budget) if rows else None
@@ -178,7 +186,7 @@ class Case:
     def _recover(self, record, resource):
         """An interrupted release is observed and never repeated."""
         free = probe.state(resource, probe.Budget(peers.PROBE_SECONDS)) == probe.FREE
-        return self._save(record, gates.DECLINED, "release_unconfirmed", {
+        return self._save(record, gates.DECLINED, UNCONFIRMED, {
             "resourceNowFree": free, "leftover": leftover(record)})
 
     def _resource(self, record):

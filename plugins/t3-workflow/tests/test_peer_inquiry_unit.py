@@ -1124,15 +1124,57 @@ class Releasing(OwnerFixture):
     def test_the_newest_record_of_a_file_counts_under_every_spelling(self):
         self.check_kept(2, "task", "keep")
 
-    def test_an_interrupted_release_counts_under_every_spelling(self):
-        path, resource = self.lockfile("task")
+    def interrupt(self, resource):
+        """Store an inquiry whose owner stopped during the release. Return its message."""
         store = journal.Journal(self.repo / ".git")
         attempt = {"registration": store.owned(resource), "gates": [], "renamed": None}
-        data = wire.parse_inquiry(self.inquiry(resource, event="interrupted"))
+        text = self.inquiry(resource, event="interrupted")
+        data = wire.parse_inquiry(text)
         with store.lock(journal.RECEIVED):
             store.write(journal.RECEIVED, data["inquiryId"], {
                 "version": 1, "state": journal.RELEASING, "inquiryId": data["inquiryId"], "envelope": data, "audit": None,
                 "commit": None, "attempt": attempt, "reply": None})
+        return text
+
+    def test_an_unconfirmed_release_protects_its_holder_after_the_reply(self):
+        process, resource = self.settled_listener(), {"kind": "tcp-port", "id": self.port}
+        self.refuse(self.answer(self.interrupt(resource)), "declined", "release_unconfirmed", state="answered")
+        for event in ("event-1", "event-2"):
+            self.refuse(self.answer(self.inquiry(event=event)), "declined", "prior_release_unconfirmed", state="answered")
+        self.assertIsNone(process.poll())
+        # Another holder of the same port is not the one of that attempt.
+        process.kill()
+        process.wait()
+        self.assertEqual(self.answer(self.inquiry(event="event-3"))["reply"]["evidence"], {"observed": "free"})
+
+    def damaged_session(self, damage):
+        """(answer, process, audit before, audit after) when a session file breaks after the audit entry was written."""
+        process = self.settled_listener()
+        self.enable(self.gid)
+        text = self.inquiry()
+        self.assertEqual(self.answer(text, rounds=1)["outcome"], "evidence_required")
+        before = self.stored(wire.marked_id(text))["audit"]
+        self.assertTrue(before["decisionId"])
+        found = damage(text, next((self.tmp / "home").rglob("groups/*.json")))
+        return found, process, before, self.stored(wire.marked_id(text))["audit"]
+
+    def test_a_session_damaged_before_the_retry_refuses(self):
+        def damage(text, path):
+            path.write_text("{")
+            return self.answer(text)
+        found, process, before, after = self.damaged_session(damage)
+        self.refuse(found, "declined", "session_unverified", state="answered")
+        self.assertEqual((process.poll(), after), (None, before))
+
+    def test_a_session_damaged_during_the_release_refuses(self):
+        found, process, before, after = self.damaged_session(
+            lambda text, path: self.answer(text, env=self.releasing(f"echo '{{' > '{path}'")))
+        self.refuse(found, "declined", "changed_during_release")
+        self.assertEqual((process.poll(), after), (None, before))
+
+    def test_an_interrupted_release_counts_under_every_spelling(self):
+        path, resource = self.lockfile("task")
+        self.interrupt(resource)
         found = self.answer(self.inquiry({**resource, "id": str(path.with_name("APP.lock"))}))
         self.assertEqual((found["reply"]["reason"], path.exists()), ("prior_release_unconfirmed", True))
 
@@ -1480,6 +1522,48 @@ class Continuing(InquiryFixture):
             self.assertIn(part, choice)
         self.assertIsNone(self.resumed(**answered("x" * 2000)))
 
+    def store_result(self, record, found):
+        store = journal.Journal(self.repo / ".git")
+        fields = {name: record.get(name) for name in journal.FIELDS[journal.SENT]}
+        with store.lock(journal.SENT):
+            store.write(journal.SENT, journal.sent_name(self.gid, record["eventId"]), {
+                **fields, "version": 1, "resume": found})
+
+    def test_a_rejected_policy_command_gets_a_confirmed_successor(self):
+        self.pause(self.option)
+        session = self.enable(self.gid)["SESSION_ID"]
+        record = {**self.result(outcome="released", resourceNow="free"), "audit": {"sessionId": session, "decisionId": "AD-001"}}
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, ROOT)
+
+        def command():
+            found = resuming.resume(".", self.group(self.gid), record)
+            self.assertEqual(resuming.resume(".", self.group(self.gid), record), found)
+            self.store_result(record, found)
+            return found["command"]
+
+        def submit(body):
+            return self.flow("group", "submit", "--file", self.file(body), "--no-send")
+        first = command()
+        self.assertEqual(first["authSource"], "autonomous-policy")
+        self.assertFalse(submit(first)["idempotent"])
+        self.assertTrue(submit(command())["idempotent"])
+        self.autonomous("disable", "--group", self.gid, "--target-ref", "refs/heads/main")
+        # The first command is still open, so a second one must not get through.
+        waiting = command()
+        self.assertEqual((waiting["authSource"], waiting["commandId"]), ("user-confirmed", first["commandId"]))
+        self.assertIn("commandId conflict", self.refused("submit", "--file", self.file(waiting), "--no-send"))
+        self.claimed(self.gid, first["commandId"])
+        self.assertFalse(self.flow("group", "permit", *self.owner(self.gid, first["commandId"]))["permitted"])
+        second = command()
+        self.assertEqual(second, {**waiting, "commandId": second["commandId"]})
+        self.assertNotEqual(second["commandId"], first["commandId"])
+        self.assertFalse(submit(second)["idempotent"])
+        self.assertTrue(submit(command())["idempotent"])
+        # A rejected command with the same authorization is no reason for another one.
+        self.edit(self.gid, lambda group: group["commands"][second["commandId"]].update(status="rejected"))
+        self.assertEqual(command(), second)
+
     def test_submit_needs_the_stored_text(self):
         self.pause(self.option)
         body = self.command(self.gid, "task.resolve", "r1", task=TASK, decisionId="pick", choice=" resume-after-verified-release x")
@@ -1487,11 +1571,7 @@ class Continuing(InquiryFixture):
         steer = self.command(self.gid, "task.steer", "s1", task=TASK, summary="\tresume-after-peer-fact: go on")
         self.assertIn("claims a peer result", self.refused("submit", "--file", self.file(steer), "--no-send"))
         found = self.resumed(outcome="released", resourceNow="free")
-        store, record = journal.Journal(self.repo / ".git"), self.result(outcome="released", resourceNow="free")
-        fields = {name: record.get(name) for name in journal.FIELDS[journal.SENT]}
-        with store.lock(journal.SENT):
-            store.write(journal.SENT, journal.sent_name(self.gid, record["eventId"]), {
-                **fields, "version": 1, "resume": found})
+        self.store_result(self.result(outcome="released", resourceNow="free"), found)
         other = {**found["command"], "commandId": "r2", "choice": found["command"]["choice"] + " now"}
         self.assertIn("claims a peer result", self.refused("submit", "--file", self.file(other), "--no-send"))
         self.assertTrue(self.flow("group", "submit", "--file", self.file(found["command"]), "--no-send")["submitted"])

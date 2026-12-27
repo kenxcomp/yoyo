@@ -31,10 +31,13 @@ def bind(repo, group, inquiry):
 
 
 def covered(ctx, group, audit):
-    """Whether an enabled session has the entry of this inquiry. It starts no process, so it can run under locks."""
-    return audit is not None or not any(
-        data and data["enabled"] for data in (guard._read_session(ctx, group, folder, key, owner)
-                                              for folder, key, owner, _selector in guard._session_files(group)))
+    """Whether an enabled session has the entry of this inquiry. It starts no process, so it can run under locks.
+
+    It reads every session file first, so a damaged one raises also when the entry exists.
+    """
+    found = [guard._read_session(ctx, group, folder, key, owner)
+             for folder, key, owner, _selector in guard._session_files(group)]
+    return audit is not None or not any(data and data["enabled"] for data in found)
 
 
 def _find(repo, audit, key):

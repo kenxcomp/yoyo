@@ -31,6 +31,18 @@ def _authority(repo, group, audit):
     return {"authSource": "user-confirmed"}
 
 
+def _command_id(group, record, source):
+    """The same ID for each retry. Only a rejected command with another authorization gets a successor.
+
+    An open one keeps its ID, so the group refuses a second command that could continue the Worker twice.
+    """
+    first = guard.request_id("peer-resume-", record["inquiryId"])
+    known = (group.get("commands") or {}).get(first) or {}
+    if known.get("status") == "rejected" and known["authSource"] != source:
+        return guard.request_id("peer-resume-", record["inquiryId"], source)
+    return first
+
+
 def resume(repo, group, record):
     """The `resume` object while exactly the bound pause is still open, or None."""
     if not is_resumable(record):
@@ -43,10 +55,11 @@ def resume(repo, group, record):
     if (decision.get("status") != "open" or not same or task.get("transportMode") != "local-v2"
             or len(choice) > TEXT_LIMIT):
         return None
+    authority = _authority(repo, group, record["audit"])
     command = {"version": 1, "groupId": group["groupId"], "targetRef": group["targetRef"], "op": "task.resolve",
-               "commandId": guard.request_id("peer-resume-", record["inquiryId"]), "taskId": pause["taskId"],
+               "commandId": _command_id(group, record, authority["authSource"]), "taskId": pause["taskId"],
                "decisionId": pause["decisionId"], "choice": choice,
-               "evidenceRef": f"peer-inquiry:{record['inquiryId']}", **_authority(repo, group, record["audit"])}
+               "evidenceRef": f"peer-inquiry:{record['inquiryId']}", **authority}
     if pause["originReceiptId"]:
         command["originReceiptId"] = pause["originReceiptId"]
     return {"command": validate("group-command", command),
