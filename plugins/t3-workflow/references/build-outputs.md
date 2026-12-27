@@ -42,7 +42,7 @@ BUILD_OUTPUT_RESULT=added|updated|unchanged|preserved|reopened
     <platform>__<role>/
 ```
 
-`FLOW build-root --platform P --role R [--kind K] [--class C] [--renew]` prints one absolute path as plain text, creates its folder and registers it. Defaults are `derived-data` and `cache`. Repeated calls print the same path. In a delegate worktree, the role gets a suffix, and the row goes to the state of the host worktree. It refuses a cache in a folder that is registered as evidence, and names another role. It refuses a root without a valid marker that has content, and names `--renew`. `--renew` starts a new root and keeps the old one as a row without a class.
+`FLOW build-root --platform P --role R [--kind K] [--class C] [--renew]` prints one absolute path as plain text, creates its folder and registers it. Defaults are `derived-data` and `cache`. Repeated calls print the same path. In a delegate worktree, the role gets a suffix, and the row goes to the state of the host worktree. It refuses a cache in a folder that is, contains or lies in registered evidence, and names another role. It also refuses a folder that a symlink leads out of the root. It refuses a root without a valid marker that has content, and names `--renew`. `--renew` starts a new root and keeps the old one as a row without a class.
 
 ## 3. Hook
 
@@ -55,7 +55,7 @@ The hook and `t3-test-gate.py run` watch allowed commands in a managed worktree:
 | Build and test scripts | The flags above and `--output-dir` | `test-output` |
 
 - Only a path that is written literally is registered. `$HOME`, `~`, globs and command substitution are never expanded.
-- A relative path is registered only if the text of the command proves its directory. After `source`, `eval`, a change of `CDPATH` or an option such as `-C`, write the absolute path.
+- A relative path is registered only if the text of the command proves its directory. After `source`, `eval`, `trap`, `alias`, a function definition, a shell option, a change of `CDPATH` or an option such as `-C`, write the absolute path. Comments are ignored.
 - Folders such as `/`, the home folder, a repository, `/tmp` and the global DerivedData folder are never registered.
 - Only a path in the managed root of the task gets `class: "cache"`.
 

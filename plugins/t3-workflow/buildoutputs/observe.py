@@ -37,9 +37,10 @@ class _Task:
         try:
             folder = key and register.reusable_folder(self.writer.state, key)
             if key and not folder:
-                folder = paths.key_folder(self.writer.root(), key)
+                self.writer.root()
+                folder = register.folder_for(self.writer.state, key)
                 if paths.row_at(self.writer.state, paths.canonical(folder)):
-                    folder = None   # It is finished or evidence. The command says what to do.
+                    folder = None   # It is finished. The command says what to do.
         except (ValueError, OSError):
             folder = None
         if folder:

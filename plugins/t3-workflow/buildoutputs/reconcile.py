@@ -1,6 +1,7 @@
 """Compare registered outputs, a cleanup receipt and the disk. It reads only registered paths and the managed root."""
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import cached_property
 import os
 
 from communication.contracts import decode, digest
@@ -88,8 +89,18 @@ class Disk:
     rows: list
     children: object        # paths in the proven root without its marker, None if they could not be listed
 
+    @cached_property
+    def root_paths(self):
+        """The managed root as findings name it and, if it is behind a symlink, as its row was resolved."""
+        return {self.root, *(row.path for row in self.rows if row.spelled == self.root)}
+
+    @cached_property
+    def registered(self):
+        """Every name of a row. A child of the root that is a symlink is known only by its spelling."""
+        return {name for row in self.rows for name in (row.path, row.spelled)}
+
     def in_root(self, path):
-        return self.root is not None and paths.inside(path, self.root)
+        return path in self.root_paths or self.root is not None and paths.inside(path, self.root)
 
 
 @dataclass
@@ -149,6 +160,8 @@ def _entries(scanner, disk, receipt):
         row = by_name.get(name) or by_name.get(resolved.get(name))
         entry = Entry(item, row.path, row.exists, True) if row else Entry(item, resolved.get(name) or name)
         found.append(entry)
+        if row and row.path in disk.root_paths and disk.status in (paths.PROVEN, paths.UNPROVEN):
+            entry.exists = True     # The root itself can be a symlink that leads nowhere.
         if row is None and disk.in_root(entry.path):
             if disk.status in (paths.NONE, paths.ABSENT):
                 entry.exists, entry.is_known = False, True
@@ -208,13 +221,14 @@ def _measure_children(scanner, disk, explained, budget):
     return {child: size or {"allocatedBytes": None, "complete": False} for (child, _), size in zip(asked, sizes)}
 
 
-def _root_findings(scanner, disk, explained):
+def _root_findings(disk, sizes):
+    """The findings for the root without an entry for it. `sizes` are those of its unexplained children."""
     if disk.status == paths.UNPROVEN:
         return [_finding("root_unproven", disk.root)]
     if disk.children is None:
         return [_finding("scan_incomplete", disk.root)]
     found, unfinished, rest, is_complete = [], [], 0, True
-    for child, size in _measure_children(scanner, disk, explained, "receipt").items():
+    for child, size in sizes.items():
         amount = size["allocatedBytes"] or 0
         if amount >= THRESHOLD_BYTES:
             found.append(_finding("unexplained_directory", child, size))
@@ -237,7 +251,7 @@ def compare(scanner, disk, receipt):
     entry_paths = set(counts)
     retained = Tree(entry.path for entry in entries if entry.data["disposition"] == RETAINED)
     evidence = Tree(row.path for row in disk.rows if row.is_evidence and row.disposition != "cleaned")
-    is_root_retained = disk.root in retained.items
+    is_root_retained = not disk.root_paths.isdisjoint(retained.items)
     result = Result()
 
     codes = {}      # (code, path) without duplicates, in the order of rows and entries
@@ -247,14 +261,19 @@ def compare(scanner, disk, receipt):
     for entry in entries:
         codes.update(dict.fromkeys((code, entry.path)
                                    for code in _entry_codes(entry, counts[entry.path], retained, evidence)))
-    root_findings = []
-    if not is_root_retained:
-        root_findings = _root_findings(scanner, disk, {*entry_paths, *(row.path for row in disk.rows)})
+    # What explains the whole root answers its findings, but the root is scanned all the same.
+    explained = entry_paths | disk.registered
+    above = {path for path in explained if disk.children and paths.inside(disk.root, path)}
+    children = _measure_children(scanner, disk, explained - above, "receipt")
+    root_findings = [] if above & disk.registered else _root_findings(disk, children)
+    needs_root = bool(root_findings)
+    if is_root_retained or above:
+        root_findings = []
     # The size of a path is needed only once and only for a finding.
     present = {row.path for row in disk.rows if row.exists} | {entry.path for entry in entries
                                                                if entry.is_known and entry.exists}
     measured = [path for path in dict.fromkeys(path for _code, path in codes) if path in present
-                and not (path == disk.root and disk.status != paths.PROVEN)]
+                and not (path in disk.root_paths and disk.status != paths.PROVEN)]
     sizes = dict(zip(measured, scanner.ask({"op": "measure", "path": path} for path in measured)))
     # A path that exists but was not measured to the end was not examined either.
     codes.update(dict.fromkeys(("scan_incomplete", row.path) for row in disk.rows
@@ -269,23 +288,23 @@ def compare(scanner, disk, receipt):
     if disk.status == paths.UNPROVEN:
         result.reasons.add("root_unproven")
     result.unfinished = (sum(row.exists is None for row in disk.rows)
-                         + (disk.children is None and disk.status != paths.UNPROVEN))
+                         + (disk.children is None and disk.status != paths.UNPROVEN)
+                         + (bool(above) and sum(not size["complete"] for size in children.values())))
     if result.unfinished or any(entry.is_known and entry.exists is None for entry in entries):
         result.reasons.add("unfinished")
     if (result.unverified or receipt.get("buildOutputsOmitted")
             or any(row.disposition == RETAINED and row.exists is False for row in disk.rows)):
         result.reasons.add("unverified_entries")
-    _allow_too_many(disk, result, root_findings)
+    _allow_too_many(disk, result, needs_root)
     return result
 
 
-def _allow_too_many(disk, result, root_findings):
+def _allow_too_many(disk, result, needs_root):
     """A registry that no receipt can hold settles without its missing entries, if every row is true."""
     outside = {row.path: row for row in disk.rows
                if not row.is_evidence and row.exists is not False and not disk.in_root(row.path)}
-    needs_root = bool(root_findings) or any(disk.in_root(row.path) and not row.is_evidence and row.exists is not False
-                                            for row in disk.rows)
-    result.needed = len(outside) + needs_root
+    result.needed = len(outside) + (needs_root or any(
+        disk.in_root(row.path) and not row.is_evidence and row.exists is not False for row in disk.rows))
     if result.needed > MAX_ENTRIES and result.findings and all(
             item["code"] in ("missing_disposition", "scan_incomplete") and item["path"] in outside
             and outside[item["path"]].disposition == RETAINED for item in result.findings):
@@ -405,8 +424,8 @@ def _draft(disk, unexplained):
     names = {row.path: row.spelled for row in disk.rows}
     outer = [path for path in found if not disk.in_root(path)]
     inner = len(found) - len(outer) + len(unexplained)
-    if disk.children is None or inner and len(outer) + inner > MAX_ENTRIES:
-        # One entry for the root covers everything in it.
+    if disk.children is None or disk.children and inner and len(outer) + inner > MAX_ENTRIES:
+        # One entry for the root covers everything in it, and the row of the root itself.
         found[disk.root] = RETAINED
         order = [disk.root, *outer]
     else:
@@ -423,8 +442,7 @@ def report(scanner, state, git_dir, receipt=None):
     disk = read_disk(scanner, state, git_dir)
     result = compare(scanner, disk, receipt) if receipt is not None else Result()
     verdicts, locks, notes = _verdicts(scanner, disk, os.path.join(git_dir, paths.STATE_NAME))
-    registered = {row.path for row in disk.rows}
-    unexplained = _measure_children(scanner, disk, registered, "report")
+    unexplained = _measure_children(scanner, disk, disk.registered, "report")
     explained = [child for child in disk.children or () if child not in unexplained]
     asked = [row.path for row in disk.rows if row.exists] + explained
     sizes = dict(zip(asked, scanner.ask({"op": "measure", "path": path} for path in asked)))

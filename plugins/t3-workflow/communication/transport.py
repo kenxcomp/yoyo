@@ -319,6 +319,8 @@ def deliver_worker_wake(repo, *, group_id, task_id, receipt_id, receipt_digest, 
     if not dispatcher:
         return {"status": "awaiting_dispatcher_bind", "delivered": False, "hostCall": None, "ackCommand": None}
     epoch = group["epoch"]
+    # The settlement has refused the cleanup receipt in the meantime, so nobody may act on it.
+    superseded = {"status": "superseded", "delivered": False, "epoch": epoch, "hostCall": None, "ackCommand": None}
     resolved = resolve_receipt_wake(repo, group, receipt_id, expected_task_id=task_id)
     if resolved is not None:
         receipt_id = resolved["receiptId"]
@@ -328,8 +330,7 @@ def deliver_worker_wake(repo, *, group_id, task_id, receipt_id, receipt_digest, 
         command_id = resolved["commandId"]
         wake_obj = resolved["wakeObj"]
     elif wake_kind == "cleanup":
-        # The settlement has refused this receipt in the meantime, so nobody may act on it.
-        return {"status": "superseded", "delivered": False, "epoch": epoch, "hostCall": None, "ackCommand": None}
+        return superseded
     else:
         wake_obj = build_worker_wake(
             group, task_id=task_id, receipt_id=receipt_id, receipt_digest=receipt_digest,
@@ -345,6 +346,15 @@ def deliver_worker_wake(repo, *, group_id, task_id, receipt_id, receipt_digest, 
             "hostCall": wake_obj["hostCall"], "ackCommand": wake_obj["ackCommand"],
         }
     enabled, reason = resolve_auto_deliver(group, no_send=no_send)
+    if enabled and sender is None:
+        tinfo = probe_transport()
+        enabled, reason = tinfo["available"], tinfo.get("reason")
+    if wake_kind == "cleanup":
+        # The probe takes time. A wake for a receipt that is refused after this check does no harm, because the
+        # settlement reads only the active receipt.
+        current = resolve_receipt_wake(repo, group, receipt_id, expected_task_id=task_id)
+        if current is None or current["receiptDigest"] != receipt_digest:
+            return superseded
     if not enabled:
         return {
             "status": "fallback_host_call", "delivered": False, "reason": reason,
@@ -354,13 +364,6 @@ def deliver_worker_wake(repo, *, group_id, task_id, receipt_id, receipt_digest, 
     if sender is not None:
         ok, detail = sender(wake_obj["hostCall"]["args"])
     else:
-        tinfo = probe_transport()
-        if not tinfo["available"]:
-            return {
-                "status": "fallback_host_call", "delivered": False, "reason": tinfo["reason"],
-                "epoch": epoch, "clientRequestId": wake_obj["clientRequestId"],
-                "hostCall": wake_obj["hostCall"], "ackCommand": wake_obj["ackCommand"],
-            }
         ok, detail = send_via_transport(tinfo, wake_obj["hostCall"]["args"])
     if ok:
         continuation.write_wake_ack(

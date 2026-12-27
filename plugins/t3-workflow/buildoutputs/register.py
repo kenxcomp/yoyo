@@ -11,7 +11,7 @@ from communication.group_store import normalize_worktree_path, scan_groups
 from communication.state import common, git
 from retirement import ledger
 
-from . import paths
+from . import discovery, paths
 
 STATE_SCRIPT = ROOT / "scripts/t3-workflow-state.sh"
 HOOK_SECONDS, HOOK_LOCK_SECONDS = 2, 0.5
@@ -20,8 +20,13 @@ COMMAND_SECONDS, COMMAND_LOCK_SECONDS = 30, 5
 
 # ---- the task ----
 def _cleanup_started(shared, worktree):
-    """Whether a cleanup or a confirmed retirement exists. An unreadable record raises."""
-    for group in scan_groups(worktree):
+    """Whether a cleanup or a confirmed retirement exists. An unreadable record of this repository raises."""
+    groups = scan_groups(worktree)
+    # The cleanup of a cross-repo task is stored in the repository that dispatched it.
+    for other in discovery.repositories(shared, [])[0]:
+        if other != shared and other.is_dir():
+            groups += scan_groups(other, strict=False)
+    for group in groups:
         for task in (group.get("tasks") or {}).values():
             intent = task.get("cleanupIntent")
             if intent and normalize_worktree_path(intent["expectedWorktree"]) == worktree:
@@ -148,27 +153,41 @@ def _rows_at(state, path):
     return [row for row in paths.rows_of(state) if paths.canonical(row["path"], state["worktreeRoot"]) == path]
 
 
-def _holds_evidence(state, folder):
-    return any(row.get("class") == "evidence" for row in _rows_at(state, paths.canonical(folder)))
+def _touches_evidence(state, folder):
+    """Whether a folder is, contains or lies in evidence. Evidence that is gone counts only at its own path."""
+    path = paths.canonical(folder)
+    for row in paths.rows_of(state):
+        if row.get("class") == "evidence":
+            place = paths.canonical(row["path"], state["worktreeRoot"])
+            is_gone = row["disposition"] == "cleaned"
+            if place == path or not is_gone and (paths.inside(place, path) or paths.inside(path, place)):
+                return True
+    return False
+
+
+def _leads_out(state, folder):
+    """Whether a folder lies in another managed root, by its spelling or its target, or leaves this one by a symlink."""
+    root, spelled, path = paths.managed_root(state), os.path.normpath(folder), paths.canonical(folder)
+    if root and paths.inside(spelled, root):
+        return not paths.inside(path, os.path.realpath(root))
+    return paths.is_foreign(spelled, root) or paths.is_foreign(path, root)
 
 
 def reusable_folder(state, key):
-    """The registered folder of a key, or None. Evidence in any row of a folder, or a spelling that leads through
-    a retired root, for example one that is now a symlink, prevents the reuse."""
+    """The registered folder of a key that a cache can use, or None."""
     folder = paths.registered_folder(state, key)
-    if folder and (_holds_evidence(state, folder)
-                   or paths.is_foreign(os.path.normpath(folder), paths.managed_root(state))):
-        return None
-    return folder
+    return None if folder and (_touches_evidence(state, folder) or _leads_out(state, folder)) else folder
 
 
-def _folder(state, key, klass):
-    """The folder for a key, or None while the state has no managed root."""
+def folder_for(state, key, klass=None):
+    """The folder for a key, or None while the state has no managed root. It raises if the folder cannot be used."""
     root = paths.managed_root(state)
     folder = None if klass == "evidence" else reusable_folder(state, key)
     folder = folder or root and paths.key_folder(root, key)
-    require(klass == "evidence" or not folder or not _holds_evidence(state, folder),
-            f"{folder} holds evidence. Use another --role, or --renew, to get a folder for a cache")
+    if folder:
+        require(klass == "evidence" or not _touches_evidence(state, folder),
+                f"{folder} holds evidence or lies in it. Use another --role, or --renew, to get a folder for a cache")
+        require(not _leads_out(state, folder), f"{folder} leads out of the managed build root")
     return folder
 
 
@@ -181,11 +200,10 @@ def build_root(context, platform, role, *, kind=None, klass=None, renew=False):
     if renew:
         writer.renew()
     else:
-        _folder(writer.state, key, klass)   # It refuses before anything is created.
-    root = writer.root()
-    folder = _folder(writer.state, key, klass)
+        folder_for(writer.state, key, klass)    # It refuses before anything is created.
+    writer.root()
+    folder = folder_for(writer.state, key, klass)
     path = paths.canonical(folder)
-    require(not paths.is_foreign(path, root), f"{folder} leads out of the managed build root")
     try:
         os.makedirs(path, exist_ok=True)
     except OSError as exc:      # For example in a sandbox that allows writes only in the worktree.

@@ -221,7 +221,7 @@ def protected_folders(state):
     closed = [state["gitCommonDir"], *(os.path.join(top, name) for name in (".claude", ".codex", ".t3/userdata"))]
     exact = [*closed, "/", top, *checkouts(state), "/tmp", "/var/tmp", os.environ.get("TMPDIR") or "/tmp", "/Volumes",
              os.path.join(library, "Developer/Xcode/DerivedData"), os.path.join(library, "Caches"),
-             os.path.join(top, ".t3/scratch"), os.path.join(top, ".cache")]
+             os.path.join(top, ".t3/scratch"), base(), os.path.join(top, ".cache")]
     return [os.path.realpath(item) for item in exact], [os.path.realpath(item) for item in closed]
 
 

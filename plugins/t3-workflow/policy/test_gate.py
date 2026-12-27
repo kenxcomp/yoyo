@@ -54,6 +54,12 @@ SHELL_BINARIES = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 SCRIPT_INTERPRETERS = frozenset({"python", "python3", "node", "ruby", "perl"})
 SHELL_GRAMMAR_PREFIXES = frozenset({"{", "!", "if", "then", "do", "else", "elif", "while", "until", "coproc"})
 SHELL_GRAMMAR_SUFFIXES = frozenset({"}", "fi", "done"})
+# After one of these commands, the text no longer shows what a later `cd` or relative path does.
+SHELL_CHANGERS = frozenset({
+    "eval", "source", ".", "function", "trap", "alias", "shopt", "setopt", "unsetopt", "emulate", "autoload", "enable",
+    "builtin", "noglob", "nocorrect",
+})
+DIRECTORY_CHANGERS = frozenset({"cd", "chdir", "pushd", "popd"})
 GENERIC_FOCUS_FLAGS = frozenset({
     "--only-testing", "-only-testing", "--filter", "-k", "--target",
     "--class", "--test", "--tests", "-t", "--file", "--suite", "--case", "--id",
@@ -897,34 +903,72 @@ def expand_commands(command, base_cwd, depth=0):
     return [entry[:5] for entry in _expand(command, base_cwd, depth, is_literal=True, pwd=None)]
 
 
-def _directory_after_cd(seg, tokens, sep_before, pwd, physical, searches):
-    """The `$PWD` after a `cd` or `pushd` that succeeds, or None if the text does not prove it.
-
-    `searches` tells whether `CDPATH` can lead a relative `cd` elsewhere.
-    """
+def _directory_after_cd(seg, tokens, sep_before, pwd, physical):
+    """The `$PWD` after a `cd` or `pushd` that succeeds, or None if the text does not prove it."""
     if pwd is None and not (len(tokens) == 2 and os.path.isabs(tokens[1])):
         return None
     if len(tokens) != 2 or tokens[1][:1] in ("", "-", "+") or sep_before in ("||", "|") or "!" in _safe_split_tokens(seg)[:-2]:
         return None
     target = tokens[1]
-    if not detect.is_literal(seg, target) or searches and target[0] not in "/.":
+    # `CDPATH` can lead every other relative name elsewhere.
+    is_searched = os.environ.get("CDPATH") and target.split("/")[0] not in ("", ".", "..")
+    if is_searched or not detect.is_literal(seg, target):
         return None
     logical = os.path.normpath(os.path.join(pwd or "/", target))
     # After a symlink, `..` leads the shell elsewhere than the resolved path of this module.
     return logical if os.path.realpath(logical) == str(physical) else None
 
 
-def _expand(command, base_cwd, depth, *, is_literal, pwd, searches=False):
-    """`expand_commands` with a sixth item for the build output observer: (text is literal, directory is proven).
+def _observed_tokens(tokens, cwd):
+    """(directory, tokens) of a command also behind the options of `xcrun`, which the gate does not skip."""
+    try:
+        cwd, _, rest, _ = invocation_error.peel_command_wrappers(tokens, cur_cwd=cwd, peel_xcrun_exec_flags=True)
+    except (RuntimeError, OSError):     # A directory that the gate never looks at.
+        return None, []
+    return cwd, _strip_shell_grammar(rest)
+
+
+def _first_word(tokens):
+    """The command name of words that can start with grammar, wrappers and options of a wrapper."""
+    rest = _strip_shell_grammar(_peel_env_and_wrappers(_strip_shell_grammar(tokens), None)[2])
+    return next((word for word in rest if not word.startswith("-")), "")
+
+
+def _changes_shell(seg, name):
+    """Whether a segment with this command name can change how the shell reads the rest of the command."""
+    if name in SHELL_CHANGERS or "/" not in name and ("$" in name or "`" in name):
+        return True
+    plain = re.sub(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*\"""", "_", seg, flags=re.DOTALL)
+    # `name()` defines a function, but `name=()` is an array. After `)`, a branch of `case` has its first command.
+    return bool(re.search(r"(?<![=$])\(\s*\)", plain)) or any(
+        _first_word(branch.split()) in SHELL_CHANGERS | DIRECTORY_CHANGERS for branch in plain.split(")")[1:])
+
+
+def _expand(command, base_cwd, depth, *, is_literal, pwd, is_changed=False, is_observer=False):
+    """`expand_commands` with a sixth item for the build output observer: (text is literal, directory is proven, tokens
+    without the options of `xcrun`).
 
     `is_literal` tells whether this text reaches its shell exactly as written. `pwd` is the `$PWD` of that shell, or
-    None if it is not proven. `searches` tells whether an outer shell can have set `CDPATH`. None of them changes the
-    first five items, which decide what the gate allows.
+    None if it is not proven. `is_changed` tells whether an outer shell can have been changed (`_changes_shell`). None
+    of them changes the first five items, which decide what the gate allows. `is_observer` leaves out the comments and
+    therefore changes these items, so nothing but the observer may use its result.
     """
+    if is_observer and command:
+        plain = detect.without_comments(command)
+        is_literal = is_literal and plain is not None
+        command = command if plain is None else plain
     if depth > 6 or not command or not command.strip():
         return []
-    searches = searches or "CDPATH" in command or bool(os.environ.get("CDPATH"))
+    is_literal = is_literal and detect.is_readable(command)
+    is_changed = is_changed or "cdpath" in command.lower()     # zsh also has `cdpath`.
+    if is_changed:
+        pwd = None
     results = []
+
+    def expand(text, cwds, **proof):
+        for cwd in cwds:
+            results.extend(_expand(text, cwd, depth + 1, is_changed=is_changed, is_observer=is_observer, **proof))
+
     cur_cwd = Path(base_cwd).resolve()
     old_cwd = cur_cwd
     dir_stack = []
@@ -942,8 +986,7 @@ def _expand(command, base_cwd, depth, *, is_literal, pwd, searches=False):
             chain = ("&&", "|")
         proven = pwd if len(possible_cwds) == 1 else None
         if is_sub:
-            for cand_cwd in possible_cwds:
-                results.extend(_expand(seg, cand_cwd, depth + 1, is_literal=is_literal, pwd=proven, searches=searches))
+            expand(seg, possible_cwds, is_literal=is_literal, pwd=proven)
             prev_was_cd = False
             continue
 
@@ -954,8 +997,7 @@ def _expand(command, base_cwd, depth, *, is_literal, pwd, searches=False):
             hd_idx += seg_hd_cnt
 
         for sub in _extract_command_substitutions(seg):
-            for cand_cwd in possible_cwds:
-                results.extend(_expand(sub, cand_cwd, depth + 1, is_literal=is_literal and f"$({sub})" in seg, pwd=proven, searches=searches))
+            expand(sub, possible_cwds, is_literal=is_literal and f"$({sub})" in seg, pwd=proven)
 
         tokens = _strip_shell_grammar(_strip_redirections(_safe_split_tokens(seg)))
         if not tokens:
@@ -979,9 +1021,11 @@ def _expand(command, base_cwd, depth, *, is_literal, pwd, searches=False):
                     old_cwd = prev_cwd
                     cur_cwd = (cand if cand.is_absolute() else (prev_cwd / cand)).resolve()
             possible_cwds = list(dict.fromkeys([cur_cwd, prev_cwd]))
-            results.append((tuple(possible_cwds), seg, tokens, {}, "", (False, False)))
+            results.append((tuple(possible_cwds), seg, tokens, {}, "", (False, False, [])))
             prev_was_cd = True
-            new_pwd = _directory_after_cd(seg, tokens, sep_before, pwd, cur_cwd, searches) if is_literal else None
+            new_pwd = None
+            if is_literal and not is_changed:
+                new_pwd = _directory_after_cd(seg, tokens, sep_before, pwd, cur_cwd)
             if new_pwd is None or pwd is None or cur_cwd != prev_cwd:
                 pwd, chain = new_pwd, new_pwd and ("&&",)
             continue
@@ -992,7 +1036,7 @@ def _expand(command, base_cwd, depth, *, is_literal, pwd, searches=False):
                 old_cwd = prev_cwd
                 cur_cwd = dir_stack.pop()
             possible_cwds = list(dict.fromkeys([cur_cwd, prev_cwd]))
-            results.append((tuple(possible_cwds), seg, tokens, {}, "", (False, False)))
+            results.append((tuple(possible_cwds), seg, tokens, {}, "", (False, False, [])))
             prev_was_cd = True
             pwd = chain = None
             continue
@@ -1011,6 +1055,8 @@ def _expand(command, base_cwd, depth, *, is_literal, pwd, searches=False):
             seg_cwds.append(eff_c)
             env_overrides = env_ov
             unwrapped = _strip_shell_grammar(u_toks)
+            seen_cwd, seen = _observed_tokens(tokens, cand_cwd)
+            is_same_cwd = seen_cwd == eff_c
         if not unwrapped:
             continue
 
@@ -1022,13 +1068,13 @@ def _expand(command, base_cwd, depth, *, is_literal, pwd, searches=False):
                     cand = Path(unwrapped[k + 1]).expanduser()
                     seg_cwds = [(cand if cand.is_absolute() else (c / cand)).resolve() for c in seg_cwds]
                     break
-        # `env -C` and `make -C` change the directory of one command. The others can change that of the shell, and its
-        # CDPATH.
+        # `env -C` and `make -C` change the directory of one command. A wrapped `cd` can change that of the shell.
         inner_pwd = pwd if seg_cwds == [Path(pwd or "/").resolve()] else None
-        proof = (is_literal, inner_pwd is not None)
-        if first_base in ("cd", "pushd", "popd", "builtin", "eval", "source") or unwrapped[0] == ".":
+        proof = (is_literal, inner_pwd is not None and is_same_cwd, seen)
+        name = _first_word(unwrapped)
+        is_changed = is_changed or _changes_shell(seg, name)
+        if is_changed or name in DIRECTORY_CHANGERS:
             pwd = chain = None
-            searches = True
 
         # Recursively expand sh/bash/zsh -c "..." (or stdin heredoc) and eval "..."
         if first_base in SHELL_BINARIES:
@@ -1042,22 +1088,17 @@ def _expand(command, base_cwd, depth, *, is_literal, pwd, searches=False):
                     break
             if c_idx is not None and c_idx + 1 < len(unwrapped):
                 inner = unwrapped[c_idx + 1]
-                is_inner_literal = is_literal and detect.is_literal(seg, inner)
-                for c in seg_cwds:
-                    results.extend(_expand(inner, c, depth + 1, is_literal=is_inner_literal, pwd=inner_pwd, searches=searches))
+                expand(inner, seg_cwds, is_literal=is_literal and detect.is_literal(seg, inner), pwd=inner_pwd)
                 if "t3-workflow-state.json" in seg:
-                    results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, "", (False, False)))
+                    results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, "", (False, False, [])))
                 continue
             if seg_hd_body:
-                for c in seg_cwds:
-                    results.extend(_expand(seg_hd_body, c, depth + 1, is_literal=False, pwd=inner_pwd, searches=searches))
+                expand(seg_hd_body, seg_cwds, is_literal=False, pwd=inner_pwd)
                 if "t3-workflow-state.json" in seg:
-                    results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, "", (False, False)))
+                    results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, "", (False, False, [])))
                 continue
         if first_base == "eval" and len(unwrapped) > 1:
-            inner = " ".join(unwrapped[1:])
-            for c in seg_cwds:
-                results.extend(_expand(inner, c, depth + 1, is_literal=False, pwd=inner_pwd, searches=searches))
+            expand(" ".join(unwrapped[1:]), seg_cwds, is_literal=False, pwd=inner_pwd)
             continue
 
         results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, seg_hd_body, proof))
@@ -2476,18 +2517,20 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, 
     )
 
 
-def _build_segments(expanded, ctx_for):
+def _build_segments(command, cwd, ctx_for, expanded=None):
+    """What the build output observer reads. A text with comments gets an own expansion, because the gate reads them."""
+    if not detect.may_build(command):
+        return []
+    if expanded is None or "#" in command:
+        expanded = _expand(command, cwd, 0, is_literal=True, pwd=os.path.abspath(cwd), is_observer="#" in command)
     return [{"cwds": seg_cwds, "contexts": [ctx_for(seg_cwd) for seg_cwd in seg_cwds], "text": raw_seg,
              "tokens": tokens, "isLiteral": is_literal, "isCwdProven": is_cwd_proven}
-            for seg_cwds, raw_seg, tokens, _, _, (is_literal, is_cwd_proven) in expanded]
+            for seg_cwds, raw_seg, _, _, _, (is_literal, is_cwd_proven, tokens) in expanded]
 
 
 def build_segments(argv, cwd):
     """What the build output observer reads from a process that starts without a shell."""
-    command = shlex.join(argv)
-    if not detect.may_build(command):
-        return []
-    return _build_segments(_expand(command, cwd, 0, is_literal=True, pwd=os.path.abspath(cwd)), discover_context)
+    return _build_segments(shlex.join(argv), cwd, discover_context)
 
 
 def evaluate_command(command, cwd):
@@ -2502,7 +2545,10 @@ def evaluate_command(command, cwd):
         return ctx_cache[key]
 
     # Only for the build output observer. Callers remove this key from what they print.
-    builds = {"buildSegments": _build_segments(expanded, ctx_for)} if detect.may_build(command) else {}
+    try:
+        builds = {"buildSegments": _build_segments(command, cwd, ctx_for, expanded)} if detect.may_build(command) else {}
+    except Exception:   # What only the observer reads never changes the decision.
+        builds = {}
 
     best_allowed = None
     governed_worktrees = []
