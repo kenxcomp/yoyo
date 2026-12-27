@@ -183,17 +183,29 @@ def _can_bind(port):
     return True
 
 
+def _is_local(address):
+    """Whether an address of `lsof` belongs to this machine. One that cannot be judged counts as local."""
+    try:
+        family, kind, _protocol, _name, end = socket.getaddrinfo(
+            address.strip("[]"), 0, type=socket.SOCK_STREAM, flags=socket.AI_NUMERICHOST)[0]
+        with socket.socket(family, kind) as probe:
+            probe.bind(end)
+    except OSError as exc:
+        return exc.errno != errno.EADDRNOTAVAIL
+    return True
+
+
 def _listener(port, budget):
     table = processes(budget)
     listening, connected = {}, set()
     for pid, row in _lsof(budget, "-nP", "-a", "-u", str(os.getuid()), "-iTCP", "-FpnT"):
-        (address, _, local), (other, _, remote) = (end.rpartition(":") for end in row.get("n", "").partition("->")[::2])
+        (_, _, local), (other, _, remote) = (end.rpartition(":") for end in row.get("n", "").partition("->")[::2])
         if row.get("TST=") == "LISTEN":
             listening.setdefault(pid, set()).add(local)
         else:
             connected.add((pid, local))
             # A busy server has not accepted this client of the same machine yet, so only the client's end is visible.
-            connected.update({(None, remote)} if address == other else ())
+            connected.update({(None, remote)} if remote == port and _is_local(other) else ())
     holders = [pid for pid, ports in listening.items() if port in ports]
     if not holders:
         free = _can_bind(int(port))

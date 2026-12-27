@@ -123,8 +123,7 @@ Run `answer` as the first step of that turn, make the reads that it lists, and w
    - **`dual-model`** (default, or explicit user override): run Section A1 parallel `UI_A`/`UI_B` HTML mockups.
    - **`external-handoff`** (or explicit user override): run Section A2 — emit the complete copyable external-harness UI design prompt with pre-filled `$t3-handoff` return instructions and **pause before the confirmation card / task launch** to await the returning `$t3-handoff` (`UI_SIGN_OFF=completed`). (In unattended Autonomous Mode `ACTIVE=1`, follow Section A2's autonomous fallback rule.)
 3. Select execution tier (`tdd` / `single-track` / `standard` / `small-direct`), CR tier (`high-risk` / `standard` / `ui-light`), and frozen 4-mode `transportMode` (`local-v2` / `local-direct-legacy` / `remote-legacy` / `non-shared-legacy`).
-4. Present a concise confirmation card (title, branch, `transportMode`, authorizations: `authorized` vs `planning-only`, `PR` vs `local-only`, workspace strategy, UI design refs/constraints if any, and final-SHA completion evidence).
-and final-SHA completion evidence). Always include the line that authorizes peer inquiries: if a local resource or a missing fact blocks this task, you may ask one other active coordinator and continue with its result. Without this line in the card, ask the user before you submit a `resume` command.
+4. Present a concise confirmation card (title, branch, `transportMode`, authorizations: `authorized` vs `planning-only`, `PR` vs `local-only`, workspace strategy, UI design refs/constraints if any, and final-SHA completion evidence). Always include the line that authorizes peer inquiries: if a local resource or a missing fact blocks this task, you may ask one other active coordinator and continue with its result. Without this line in the card, ask the user before you submit a `resume` command.
 
 ---
 

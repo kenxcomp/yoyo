@@ -6,7 +6,7 @@ from communication.contracts import digest, require
 from communication.group_store import atomic_write_json, ensure_private_dir, read_private_json, wait_flock
 from communication.state import common
 
-from . import wire
+from . import probe, wire
 
 DIRECTORY = "t3-peer-inquiry-v1"
 SENT, RECEIVED, OWNED = "sent", "received", "owned"
@@ -22,6 +22,7 @@ FIELDS = {
 }
 # An answer can hold its lock for one evaluation, one release and the observation after it.
 LOCK_TIMEOUT = 30
+CONTINUATION_SECONDS = 3
 
 
 def sent_name(group_id, event):
@@ -99,11 +100,17 @@ class Journal:
 
 
 def check_continuation(repo, command):
-    """Refuse a command that continues a Worker with a peer result that no stored inquiry gave to its decision."""
+    """Refuse a command that continues a Worker with a peer result that no stored inquiry gave to its decision.
+
+    The user can confirm a release late, so its resource must still be free. The caller holds a group lock.
+    """
     text = command.get({"task.resolve": "choice", "task.steer": "summary"}.get(command["op"]))
     if not wire.reserved(text):
         return
-    resumed = [row["resume"]["command"] for row in Journal(common(repo)).rows(SENT) if row["resume"]]
-    require(any((item["op"], item["groupId"], item["decisionId"], item["choice"])
-                == (command["op"], command["groupId"], command.get("decisionId"), text) for item in resumed),
-            "this text claims a peer result that no inquiry has for this decision")
+    wanted = command["op"], command["groupId"], command.get("decisionId"), text
+    row = next((row for row in Journal(common(repo)).rows(SENT) if row["resume"] and wanted == tuple(
+        row["resume"]["command"][name] for name in ("op", "groupId", "decisionId", "choice"))), None)
+    require(row is not None, "this text claims a peer result that no inquiry has for this decision")
+    require(row["final"]["outcome"] != "released"
+            or probe.state(row["subject"], probe.Budget(CONTINUATION_SECONDS)) == probe.FREE,
+            "the released resource is not free any more, so run collect again")

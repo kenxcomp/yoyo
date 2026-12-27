@@ -138,7 +138,9 @@ def _matches(resource, repositories):
     if row:
         return [use for repository in repositories for use in repository.uses
                 if (use.group["groupId"], use.task_id) == (row["groupId"], row["taskId"])], True
-    return locate(resource, repositories, seen), bool(seen and (seen.directory or seen.several))
+    # A busy port has a holder, also when another account hides it. A lockfile has one while its process is alive.
+    return locate(resource, repositories, seen), bool(
+        seen and (seen.holder or resource["kind"] == wire.PORT and seen.state == probe.BUSY))
 
 
 def _by_evidence(found, group, near):

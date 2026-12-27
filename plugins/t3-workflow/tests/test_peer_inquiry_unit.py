@@ -171,6 +171,28 @@ class InquiryFixture(CrossRepoFixture):
                 if server.connect_ex(("127.0.0.1", port)):
                     return port
 
+    @contextlib.contextmanager
+    def listening(self, port=0):
+        """A listener of this test process. Yields its port."""
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", int(port)))
+            server.listen()
+            yield str(server.getsockname()[1])
+
+    def wrapper(self, name, script):
+        """A `git`, `lsof` or `ps` in front of the real one."""
+        folder = self.tmp / "wrappers"
+        folder.mkdir(exist_ok=True)
+        (folder / name).write_text(f"#!/bin/bash\nREAL={shutil.which(name)}\n{script}\nexec $REAL \"$@\"\n")
+        (folder / name).chmod(0o755)
+        return {"PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"}
+
+    def pause(self, option):
+        self.launch_v2_record(self.gid)
+        self.edit(self.gid, lambda group: group["decisions"].update(pick={
+            "decisionId": "pick", "status": "open", "taskId": TASK, "options": [option, "Use another port"],
+            "originKind": "worker-pause", "originReceiptId": "receipt-1", "summary": "Blocked"}))
+
 
 class Asking(InquiryFixture):
     """The asking side through the real CLI."""
@@ -183,29 +205,38 @@ class Asking(InquiryFixture):
         self.assertEqual((found["outcome"], found["match"]), ("one", "selected"))
         return found["candidates"][0]
 
-    def ask(self, *args, resource=PORT, event="event-1", candidate=None, **options):
+    def ask(self, *args, resource=PORT, question=None, event="event-1", by="--event", candidate=None, **options):
+        subject = ("--question", self.file(question)) if question else ("--resource", self.file(resource))
         return self.cli("ask", *self.side(), *self.projects(), "--candidate", self.file(candidate or self.candidate()),
-                        *self.lead(), "--resource", self.file(resource), "--event", event, *args, **options)
+                        *self.lead(), *subject, by, event, *args, **options)
 
     def collect(self, *args, event="event-1", **options):
         return self.cli("collect", *self.side(), "--event", event, *args, **options)
 
     def page(self, sent, *texts, status="completed", at=None, started=True, ended=None, cut=False, ordinal=1, sender=LEAD,
-             reach=True):
-        """The newest page of the asked lead with the marked run."""
+             reach=True, queued=0):
+        """The newest page of the asked lead with the marked run, or with so many `queued` messages without a run."""
         at = at or wire.iso(time.time() + self.shift)
         old = self.message("Old", position=0, ordinal=ordinal, thread=LEAD_B, updatedAt="2026-01-01T00:00:00.000Z")
         first = self.message(sent["hostCall"]["args"]["message"], position=1, ordinal=ordinal + 1, thread=LEAD_B,
                              sender=sender, updatedAt=at)
+        asked = [{**first, "runId": None, "status": "queued", "position": 1 + number} for number in range(queued)] or [first]
         answers = [{**SHAPES["assistantMessage"], "position": 2 + number, "sourceThreadId": LEAD_B, "textTruncated": cut,
                     "runId": run_id(LEAD_B, ordinal + 1), "text": text, "updatedAt": at}
                    for number, text in enumerate(texts)]
-        page = self.pages([*([old] if reach else []), first, *answers], self.other, thread=LEAD_B)[0]["page"]
+        page = self.pages([*([old] if reach else []), *asked, *answers], self.other, thread=LEAD_B)[0]["page"]
         page["earlierPosition"] = None if reach else 0
         for run in page["recentRuns"]:
             run.update(status=status if run["ordinal"] == ordinal + 1 else "completed", startedAt=at if started else None,
                        completedAt=ended or (at if status == "completed" else None))
         return ["--read", f"{LEAD_B}={self.fresh(page)}"]
+
+    def deleted(self):
+        return ["--read", f"{LEAD_B}={self.fresh(SHAPES['deletedThread'])}"]
+
+    def stored(self):
+        """The bytes of all questions of this side."""
+        return {path.name: path.read_bytes() for path in (self.repo / ".git" / journal.DIRECTORY / "sent").glob("*.json")}
 
     def answer(self, sent, status="not_owned", **fields):
         return wire.render_reply(wire.reply(sent["inquiryId"], sent["target"], status, **fields))
@@ -234,12 +265,21 @@ class Asking(InquiryFixture):
         self.assertEqual(found["outcome"], "incomplete")
 
     def test_a_visible_holder_without_a_record_is_no_peer(self):
-        with socket.socket() as server:
-            server.bind(("127.0.0.1", 0))
-            server.listen()
-            resource = self.file({**PORT, "id": str(server.getsockname()[1])})
-            found = self.discover("--resource", resource, *self.lead())
-        self.assertEqual((found["outcome"], found["holder"]), ("none", "unrecorded"))
+        with self.listening() as port:
+            resource = self.file({**PORT, "id": port})
+            # Without a row of `lsof` the port looks like one of another account.
+            for env in ({}, self.wrapper("lsof", "exit 1")):
+                with self.subTest(env=env):
+                    found = self.discover("--resource", resource, *self.lead(), env=env)
+                    self.assertEqual((found["outcome"], found.get("holder")), ("none", "unrecorded"))
+        path = self.tmp / "app.lock"
+        ended = subprocess.Popen(["true"])
+        ended.wait()
+        for pid, expected in ((os.getpid(), ("none", "unrecorded", None)), (ended.pid, ("one", None, "only_peer"))):
+            with self.subTest(expected=expected):
+                path.write_text(str(pid))
+                found = self.discover("--resource", self.file({"kind": "lockfile", "id": str(path)}), *self.lead())
+                self.assertEqual((found["outcome"], found.get("holder"), found.get("match")), expected)
 
     # ---- ask ----
     def test_one_event_orders_one_send(self):
@@ -274,6 +314,13 @@ class Asking(InquiryFixture):
         self.ask(expected=2)
         self.collect(expected=2)
         self.assertEqual(record.read_text(), "{}")
+
+    def test_a_question_cannot_use_a_pause_for_a_release(self):
+        self.pause("resume-after-verified-release tcp-port 3000")
+        asked = {"question": "Is it merged?"}
+        self.assertIn("another subject", self.ask(question=asked, event="pick", by="--decision", expected=2))
+        self.edit(self.gid, lambda group: group["decisions"]["pick"].update(options=["resume-after-peer-fact", "Stop"]))
+        self.assertEqual(self.ask(question=asked, event="pick", by="--decision")["outcome"], "ready")
 
     # ---- collect ----
     def test_waits_stop_at_the_deadline(self):
@@ -318,6 +365,49 @@ class Asking(InquiryFixture):
             self.ask(event=reason)
             final = self.collect("--send-failed", reason, event=reason)
             self.assertEqual((final["outcome"], final["reason"]), ("unreachable", f"send_{reason}"))
+
+    def test_a_deleted_target_ends_an_open_question_only(self):
+        for event, args, reason in (("sent", (), "delivery_unproven"),
+                                    ("running", ("--run-id", run_id(LEAD_B, 2)), "evidence_incomplete")):
+            with self.subTest(event):
+                self.ask(event=event)
+                final = self.collect(*args, *self.deleted(), event=event)
+                self.assertEqual((final["outcome"], final["reason"]), ("unreachable", reason))
+                self.assertEqual(self.collect(*self.deleted(), event=event), final)
+        sent = self.ask(event="answered")
+        final = self.collect(*self.page(sent, self.answer(sent)), event="answered")
+        self.assertEqual(self.collect(*self.deleted(), event="answered"), final)
+
+    def test_a_queued_message_is_pending_until_the_deadline(self):
+        sent = self.ask()
+        before = self.stored()
+        step = self.collect(*self.page(sent, queued=1))
+        self.assertEqual((step["outcome"], step.get("missing")),
+                         ("evidence_required", [{"subject": LEAD_B, "reason": "stale"}]))
+        self.assertEqual(([call["tool"] for call in step["calls"]], self.stored()), (["t3_thread_read"], before))
+        self.assertEqual(self.collect(*self.page(sent, self.answer(sent)))["outcome"], "not_owned")
+        for event, queued, shift in (("two", 2, 0), ("late", 1, 91)):
+            with self.subTest(event):
+                self.shift = 0
+                sent = self.ask(event=event)
+                self.shift = shift
+                final = self.collect(*self.page(sent, queued=queued), event=event)
+                self.assertEqual((final["outcome"], final["reason"]), ("unreachable", "delivery_unproven"))
+
+    def test_a_release_continues_only_while_the_resource_is_free(self):
+        port = str(self.free_port())
+        self.pause(f"resume-after-verified-release tcp-port {port}")
+        sent = self.ask(resource={**PORT, "id": port}, event="pick", by="--decision")
+        free = self.collect(*self.page(sent, self.answer(sent, "released")), event="pick")
+        self.assertEqual((free["outcome"], free["resourceNow"]), ("released", "free"))
+        before, submit = self.stored(), ("submit", "--file", self.file(free["resume"]["command"]), "--no-send")
+        with self.listening(port):
+            self.assertEqual(self.collect(event="pick"), {**free, "resourceNow": "busy", "resume": None})
+            self.assertIn("not free any more", self.refused(*submit))
+        self.assertEqual((self.collect(event="pick"), self.stored()), (free, before))
+        self.assertFalse(self.flow("group", *submit)["idempotent"])
+        with self.listening(port):
+            self.assertTrue(self.flow("group", *submit)["idempotent"])
 
     def test_a_late_reply_only_adds_a_mark(self):
         sent = self.ask()
@@ -386,8 +476,12 @@ class OwnerFixture(InquiryFixture):
     def open_task(self):
         self.launch_v2_record(self.gid)
 
-    def finish_task(self):
+    def finish_task(self, local_v2=True):
         """The Worker of the open task ends, and its cleanup is settled."""
+        if not local_v2:
+            with unittest.mock.patch.object(self, "launch_record", lambda gid, **_fields: self.bind_worker(
+                    gid, status="completed")):
+                return self.cleaned(self.gid, project=PROJECT_A)
         launch, self.launch_v2_record = self.launch_v2_record, lambda gid, **fields: self.flow_record(
             f"group-{gid}", gid=gid, **fields)
         try:
@@ -594,8 +688,14 @@ class Gates(unittest.TestCase):
         def cleanup(**fields):
             return lambda f: self.rebuild(f, cleanupIntent={**f.task.intent, **fields})
 
+        def child_task(facts):
+            owned("allDelegates", canonicalWorktreePath="/work/child", disposition="integrated")(facts)
+            facts.group["tasks"]["task-2"] = {"status": "running", "workerThreadId": "w2", "worktreePath": "/work/child"}
+            self.join(facts)
+
         unproven = "declined", "lifecycle_unproven", 2, "records_incomplete"
         for name, expected, change in (
+            ("open task in a child worktree", ("in_use", None, 2, "task_open"), child_task),
             ("open task", ("in_use", None, 2, "task_open"), lambda f: self.rebuild(f, status="running", cleanupIntent=None)),
             ("open command", ("in_use", None, 2, "open_command"),
              lambda f: f.group["commands"].update(c={"status": "claimed", "taskId": "task"})),
@@ -821,6 +921,10 @@ class Answering(OwnerFixture):
         fact = {"answer": "Yes.\nSee the log.", "references": ["a.py:1"]}
         for damaged in ({"answer": ""}, {**fact, "extra": 1}, {"declined": ""}, {**fact, "answer": "x" * 4001}):
             self.answer(text, "--fact", self.file(damaged), expected=2, rounds=1, page=self.own_page(text))
+        # Each quotation mark counts twice, so the reply is too long although the answer is not.
+        self.assertIn("more than 8000 characters", self.answer(
+            text, "--fact", self.file({**fact, "answer": '"' * 4000}), expected=2))
+        self.assertIsNone(self.stored(wire.marked_id(text))["reply"])
         found = self.answer(text, "--fact", self.file(fact))
         self.assertEqual(found["reply"]["evidence"], {**fact, "ref": "refs/heads/main", "commit": head})
         self.assertEqual(self.answer(text), found)
@@ -951,14 +1055,6 @@ class Releasing(OwnerFixture):
         self.finish_task()
         return path, {"kind": "lockfile", "id": str(path)}
 
-    def wrapper(self, name, script):
-        """A `git`, `lsof` or `ps` in front of the real one."""
-        folder = self.tmp / "wrappers"
-        folder.mkdir(exist_ok=True)
-        (folder / name).write_text(f"#!/bin/bash\nREAL={shutil.which(name)}\n{script}\nexec $REAL \"$@\"\n")
-        (folder / name).chmod(0o755)
-        return {"PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"}
-
     def releasing(self, action):
         """Run `action` once at the first Git command after the `releasing` entry is on disk."""
         received = self.repo / ".git" / journal.DIRECTORY / "received"
@@ -984,6 +1080,31 @@ class Releasing(OwnerFixture):
         found = self.answer(self.inquiry(resource))
         self.assertEqual((found["status"], before), ("released", "?? app.lock"))
         self.assertEqual([item.name for item in self.worktree.iterdir()], [".git"])
+
+    def test_the_own_project_is_always_listed(self):
+        process = self.settled_listener()
+        # Nothing else misses the listing, because an archived Worker is in none.
+        self.host.thread(WORKER).update(archived=True)
+        self.host.add("direct", project=PROJECT_A, status="running", worktreePath=str(self.worktree))
+        rows = [self.project(PROJECT_A, self.repo, archivedAt="2026-01-01T00:00:00.000Z"), self.project(PROJECT_B, self.other)]
+        with unittest.mock.patch.object(self, "rows", lambda: rows):
+            found = self.answer()
+        self.assertEqual((found["status"], found["reply"]["evidence"].get("code")), ("in_use", "thread_in_worktree"))
+        self.assertIsNone(process.poll())
+
+    def test_a_repository_with_only_legacy_tasks(self):
+        flows = self.repo / ".git" / records.FLOW_DIR_NAME
+        self.launch_record(self.gid)
+        process = self.listener()
+        self.register()
+        self.finish_task(local_v2=False)
+        # An unsafe directory proves nothing, also when it became unsafe after the first check.
+        found = self.answer(env=self.releasing(f"chmod 755 {flows}"))
+        self.refuse(found, "declined", "changed_during_release")
+        self.assertIsNone(process.poll())
+        shutil.rmtree(flows)
+        self.assertEqual(self.answer(self.inquiry(event="event-2"))["status"], "released")
+        self.assertEqual((process.wait(timeout=5), flows.exists()), (-signal.SIGTERM, False))
 
     def refuse(self, found, status, reason, state="aborted"):
         self.assertEqual((found["status"], found["reply"]["reason"], self.state_of(found)), (status, reason, state))
@@ -1210,18 +1331,16 @@ class Registering(OwnerFixture):
 class Continuing(InquiryFixture):
     """The text that continues a paused Worker."""
 
-    def pause(self, option):
-        self.launch_v2_record(self.gid)
-        self.edit(self.gid, lambda group: group["decisions"].update(pick={
-            "decisionId": "pick", "status": "open", "taskId": TASK, "options": [option, "Use another port"],
-            "originKind": "worker-pause", "originReceiptId": "receipt-1", "summary": "Blocked"}))
+    def setUp(self):
+        super().setUp()
+        self.resource = {**PORT, "id": str(self.free_port())}
+        self.option = f"resume-after-verified-release tcp-port {self.resource['id']}"
 
     def result(self, decision="pick", **final):
-        option = "resume-after-verified-release tcp-port 3000"
         fact = final["outcome"] == "fact_answered"
-        return {**question(), "state": "final", "source": {**SOURCE, "groupId": self.gid},
+        return {**question(subject={**self.resource, "details": {}}), "state": "final", "source": {**SOURCE, "groupId": self.gid},
                 "pause": {"decisionId": decision, "taskId": TASK, "originReceiptId": "receipt-1",
-                          "option": wire.FACT_OPTION if fact else option},
+                          "option": wire.FACT_OPTION if fact else self.option},
                 "final": {"reason": None, "late": False, "reply": None, **final}, "resume": None, "audit": None,
                 "kind": wire.FACT if fact else wire.OCCUPANCY}
 
@@ -1231,12 +1350,12 @@ class Continuing(InquiryFixture):
         return resuming.resume(".", self.group(self.gid), self.result(**fields))
 
     def test_only_a_proven_result_of_the_open_pause_resumes(self):
-        self.pause("resume-after-verified-release tcp-port 3000")
+        self.pause(self.option)
         found = self.resumed(outcome="released", resourceNow="free")
         command = found["command"]
         self.assertTrue(command["commandId"].startswith("peer-resume-"))
         self.assertEqual((command["op"], command["choice"], command["authSource"], found["cardLineRequired"]),
-                         ("task.resolve", "resume-after-verified-release tcp-port 3000", "user-confirmed", True))
+                         ("task.resolve", self.option, "user-confirmed", True))
         for fields in ({"outcome": "released", "resourceNow": "busy"}, {"outcome": "released", "resourceNow": "unknown"},
                        {"outcome": "in_use"}, {"outcome": "timeout"},
                        {"decision": "other", "outcome": "released", "resourceNow": "free"}):
@@ -1257,7 +1376,7 @@ class Continuing(InquiryFixture):
         self.assertIsNone(self.resumed(**answered("x" * 2000)))
 
     def test_submit_needs_the_stored_text(self):
-        self.pause("resume-after-verified-release tcp-port 3000")
+        self.pause(self.option)
         body = self.command(self.gid, "task.resolve", "r1", task=TASK, decisionId="pick", choice=" resume-after-verified-release x")
         self.assertIn("claims a peer result", self.refused("submit", "--file", self.file(body), "--no-send"))
         steer = self.command(self.gid, "task.steer", "s1", task=TASK, summary="\tresume-after-peer-fact: go on")
@@ -1287,6 +1406,27 @@ class Probing(unittest.TestCase):
         handle.write(text.encode())
         handle.flush()
         return handle
+
+    def clients(self, connection):
+        """Whether port 3000 has a client when `lsof` shows this end of a connection besides the listener."""
+        def run(*argv, **_options):
+            if argv[0] == "ps":
+                return f"50 1 50 {os.getuid()} ?? S Thu Jan  1 00:16:40 2026 server\n"
+            return ("p50\nfcwd\nn/work\n" if "cwd" in argv else
+                    f"p50\nf3\nn127.0.0.1:3000\nTST=LISTEN\np60\nf3\nn{connection}\nTST=ESTABLISHED\n")
+        return probe.look(PORT, unittest.mock.Mock(run=run)).clients
+
+    def test_a_waiting_client_of_any_local_address(self):
+        for connection, expected in (
+            ("127.0.0.1:50000->127.0.0.1:3000", True), ("127.0.0.9:50000->127.0.0.1:3000", True),
+            ("127.0.0.9:50000->127.0.0.1:3001", False), ("192.0.2.5:50000->192.0.2.7:3000", False),
+            ("[2001:db8::5]:50000->[2001:db8::7]:3000", False), ("192.0.2.5:50000->unknown:3000", True),
+            # macOS writes the zone into the address.
+            *([("[::1]:50000->[fe80:1::1]:3000", True), ("[fe80:1::1]:50000->[::1]:3000", True),
+               ("[fe80:1::1]:50000->[fe80:1::2:3]:3000", False)] if sys.platform == "darwin" else ()),
+        ):
+            with self.subTest(connection):
+                self.assertEqual(self.clients(connection), expected)
 
     def test_an_exhausted_budget_starts_nothing(self):
         budget = probe.Budget(0)

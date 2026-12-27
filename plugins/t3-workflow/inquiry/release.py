@@ -7,7 +7,9 @@ import subprocess
 import time
 
 from communication.contracts import require
-from communication.group_store import GROUPS_DIR_NAME, lock_rank_guard, read_private_json, wait_flock
+from communication.group_store import (
+    GROUPS_DIR_NAME, ensure_private_dir, lock_rank_guard, read_private_json, wait_flock,
+)
 from retirement import gitfacts
 from sidebar import records
 from standing import context
@@ -100,8 +102,9 @@ def _reload(before, names, budget):
         check(data, path)
         return data
     found.groups = [load(before.common / GROUPS_DIR_NAME / "groups" / name, records._check_group) for name in names]
-    found.flows = [(name, load(flows / name, records._check_flow))
-                   for name in sorted(os.listdir(flows)) if name.endswith(".json")]
+    # A repository with only legacy tasks has no such directory.
+    stored = sorted(os.listdir(ensure_private_dir(flows))) if records._present(flows) else []
+    found.flows = [(name, load(flows / name, records._check_flow)) for name in stored if name.endswith(".json")]
     records._join_flows(found)
     found.envelopes = before.envelopes
     return found

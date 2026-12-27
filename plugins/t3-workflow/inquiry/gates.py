@@ -119,10 +119,10 @@ def _ownership(facts):
 
 # ---- gate 2: records ----
 def _tasks(facts):
-    """Every task of this group that has the worktree of the registered one."""
-    path = peers.worktree_of(facts.task)
-    return [use for use in facts.repository.uses
-            if use.group is facts.group and probe.is_same(peers.worktree_of(use), path)]
+    """Every task of this group that has the worktree of the registered one or one of its child worktrees."""
+    roots = _roots(facts)
+    return [use for use in facts.repository.uses if use.group is facts.group
+            and any(probe.is_same(peers.worktree_of(use), root) for root in roots)]
 
 
 def _check_records(facts, uses):

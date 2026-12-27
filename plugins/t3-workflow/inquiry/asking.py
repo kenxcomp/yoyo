@@ -36,7 +36,7 @@ def _pause(group, decision_id, kind, subject):
     option = (decision.get("options") or [None])[0]
     words = option.split(" ", 2) if isinstance(option, str) else []
     if len(words) == 3 and words[0] == wire.RELEASE_OPTION:
-        words = wire.pause_option(kind, wire.canonical(*words[1:])).split(" ", 2)
+        words = wire.pause_option(wire.OCCUPANCY, wire.canonical(*words[1:])).split(" ", 2)
     require(" ".join(words) == wire.pause_option(kind, subject), "the first option of this pause names another subject")
     return {"decisionId": decision_id, "taskId": decision["taskId"], "option": option,
             "originReceiptId": decision.get("originReceiptId")}
@@ -123,13 +123,20 @@ def _answers(page, record):
             and item.get("visibility") == "local"]
 
 
-def _find_run(page, record):
-    """(run ID, None) of the one run that the message started, or (None, reason)."""
+def _find_run(page, record, complete):
+    """(run ID, None) of the one run that the message started, (None, None) while it is queued, or (None, reason)."""
+    if page is None:
+        return None, "evidence_incomplete" if record["runId"] else "delivery_unproven"
+    if record["runId"]:
+        return record["runId"], None
     marker, created = f"{wire.INQUIRY} {record['inquiryId']}", wire.moment(record["createdAt"])
     if not page.whole and not (page.items and wire.moment(page.items[0]["updatedAt"]) < created):
         return None, "evidence_incomplete"
-    runs = messages.marked_runs(page, page.items, marker, record["source"]["leadThreadId"])
-    return (runs[0], None) if len(runs) == 1 and runs[0] else (None, "delivery_unproven")
+    runs = [run for item in page.items
+            for run in messages.marked_runs(page, [item], marker, record["source"]["leadThreadId"])]
+    if runs == [None] and not complete:
+        return None, None
+    return (runs[0], None) if len(set(runs)) == 1 and runs[0] else (None, "delivery_unproven")
 
 
 def _result(page, record, complete):
@@ -154,14 +161,14 @@ def _result(page, record, complete):
 
 
 def _load_page(args, record):
-    """(page, time of the read, None) or (None, None, reason)."""
+    """(page, time of the read, None) or (None, None, reason). The page of a deleted thread is None."""
     thread, reads = record["target"]["leadThreadId"], host.Reads(args.read, READ_LIMIT)
     reason = reads.missing(thread)
     taken = None if reason else os.stat(reads.files[thread]).st_mtime
     if reason or taken < wire.moment(record["createdAt"]):
         return None, None, reason or "stale"
-    require(reads.thread(thread) is not None, "the asked thread does not exist any more")
-    return messages.parse([host.load(reads.files[thread], "--read")], thread), taken, None
+    page = reads.thread(thread) and messages.parse([host.load(reads.files[thread], "--read")], thread)
+    return page, taken, None
 
 
 def _open_step(record, now, reason):
@@ -198,20 +205,18 @@ def _advance(args, store, name, record):
         result = ("timeout", "not_finished", None) if record["runId"] else ("unreachable", "delivery_unproven", None)
     else:
         page, taken, reason = _load_page(args, record)
-        if page is None:
+        if reason:
             return record, _open_step(record, now, reason)
-        run, reason = (record["runId"], None) if record["runId"] else _find_run(page, record)
+        complete = taken >= wire.moment(record["deadline"])
+        run, reason = _find_run(page, record, complete)
         if run and run != record["runId"]:
             record = _change(store, name, record, runId=run)
-        complete = taken >= wire.moment(record["deadline"])
-        result = _result(page, record, complete) if run else ("unreachable", reason, None)
+        result = ("unreachable", reason, None) if reason else run and _result(page, record, complete)
         if result is None:
             return record, _open_step(record, now, "stale")
     outcome, reason, reply = result
-    final = {"outcome": outcome, "reason": reason, "reply": reply, "late": False}
-    if outcome == "released":
-        final["resourceNow"] = probe.state(record["subject"], probe.Budget(peers.PROBE_SECONDS))
-    return _change(store, name, record, state=FINAL, final=final), None
+    return _change(store, name, record, state=FINAL, final={
+        "outcome": outcome, "reason": reason, "reply": reply, "late": False}), None
 
 
 def _is_late(args, record):
@@ -234,13 +239,16 @@ def collect(args):
         record, step = _advance(args, store, name, record)
         if step:
             return step
-    late, resume = record["final"]["late"] or _is_late(args, record), resuming.resume(".", group, record)
+    late, final = record["final"]["late"] or _is_late(args, record), record["final"]
+    if final["outcome"] == "released":
+        # Somebody can take the resource again at any time, so its state is never stored.
+        final = {**final, "resourceNow": probe.state(record["subject"], probe.Budget(peers.PROBE_SECONDS))}
+    resume = resuming.resume(".", group, {**record, "final": final})
     if late != record["final"]["late"] or resume and resume != record["resume"]:
         with store.lock(SENT):
             record = store.read(SENT, name)
             record["final"]["late"], record["resume"] = late, resume or record["resume"]
             store.write(SENT, name, record)
     sessions.conclude(store, SENT, name, ".")
-    final = record["final"]
-    return {"inquiryId": record["inquiryId"], "terminal": True, **final, "resume": resume,
+    return {"inquiryId": record["inquiryId"], "terminal": True, **final, "late": late, "resume": resume,
             "nextStep": NEXT_STEP.get(final["outcome"], FALLBACK)}

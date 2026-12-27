@@ -184,8 +184,10 @@ class Case:
         if record["state"] == RELEASING:
             return self._recover(record, resource)
         checkouts, budget, state = tuple(gitfacts.worktrees(".")), probe.Budget(peers.PROBE_SECONDS), ANSWERED
-        projects = [*self.near.projects_of(self.repository), *self.near.unchecked]
-        evidence = Evidence(self.args, self.near, [row.get("id") or row["projectId"] for row in projects], self.lead)
+        rows = [*self.near.projects_of(self.repository), *self.near.unchecked]
+        # The own project can be archived and missing in the saved projects, but its threads still count.
+        projects = dict.fromkeys([*(row.get("id") or row["projectId"] for row in rows), self.group["project"]])
+        evidence = Evidence(self.args, self.near, list(projects), self.lead)
         try:
             if self._is_interrupted(resource, budget):
                 return self._save(record, gates.DECLINED, "prior_release_unconfirmed")
