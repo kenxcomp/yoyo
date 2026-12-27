@@ -6,8 +6,8 @@ import signal
 import subprocess
 import time
 
-from communication.contracts import ROOT, decode, require
-from communication.group_store import normalize_worktree_path, scan_groups
+from communication.contracts import ROOT, decode, encode, require
+from communication.group_store import LOCAL_MODES, normalize_worktree_path, scan_groups
 from communication.state import common, git
 from retirement import ledger
 
@@ -16,21 +16,36 @@ from . import discovery, paths
 STATE_SCRIPT = ROOT / "scripts/t3-workflow-state.sh"
 HOOK_SECONDS, HOOK_LOCK_SECONDS = 2, 0.5
 COMMAND_SECONDS, COMMAND_LOCK_SECONDS = 30, 5
+_CLEANUP_MARK = "t3-build-cleanup.json"
 
 
 # ---- the task ----
-def _cleanup_started(shared, worktree):
-    """Whether a cleanup or a confirmed retirement exists. An unreadable record of this repository raises."""
-    groups = scan_groups(worktree)
-    # The cleanup of a cross-repo task is stored in the repository that dispatched it.
-    for other in discovery.repositories(shared, [])[0]:
-        if other != shared and other.is_dir():
-            groups += scan_groups(other, strict=False)
-    for group in groups:
+def mark_cleanup(worktree):
+    """Record at a worktree of this machine that another repository has started its cleanup.
+
+    The mark names one generation of the state, so it never closes a later task in the same checkout.
+    """
+    git_dir = _git_dir(worktree)
+    state = decode(discovery.read(git_dir / paths.STATE_NAME))
+    (git_dir / _CLEANUP_MARK).write_text(encode(_generation(state)))
+
+
+def _generation(state):
+    return {"version": 1, "createdAt": state["createdAt"], "buildRootId": state.get("buildRootId")}
+
+
+def _cleanup_started(shared, worktree, git_dir, state):
+    """Whether a cleanup or a confirmed retirement exists. An unreadable record raises."""
+    for group in scan_groups(worktree):
         for task in (group.get("tasks") or {}).values():
             intent = task.get("cleanupIntent")
-            if intent and normalize_worktree_path(intent["expectedWorktree"]) == worktree:
+            # The same path on a linked machine is another worktree.
+            if (intent and intent["transportMode"] in LOCAL_MODES
+                    and normalize_worktree_path(intent["expectedWorktree"]) == worktree):
                 return True
+    mark = git_dir / _CLEANUP_MARK
+    if os.path.lexists(mark) and decode(discovery.read(mark)) == _generation(state):
+        return True
     for path in sorted((shared / ledger.DIRECTORY).glob("*.json")):
         if ledger.is_active(ledger.load(shared, decode(path.read_bytes())["thread"])):
             return True
@@ -48,7 +63,7 @@ def _completed_host(cwd):
             or state["taskBranch"] != git(top, "branch", "--show-current")):
         return None
     shared = common(top)
-    if _cleanup_started(shared, str(top)):
+    if _cleanup_started(shared, str(top), git_dir, state):
         return None
     return {"role": "host", "stateFile": path, "state": state,
             "info": {"worktreeRoot": top, "gitDir": git_dir, "gitCommonDir": shared}}
@@ -179,20 +194,24 @@ def reusable_folder(state, key):
     return None if folder and (_touches_evidence(state, folder) or _leads_out(state, folder)) else folder
 
 
+def _refuse_evidence(state, folder, klass):
+    require(klass == "evidence" or not _touches_evidence(state, folder),
+            f"{folder} holds evidence or lies in it. Use another --role, or --renew, to get a folder for a cache")
+
+
 def folder_for(state, key, klass=None):
     """The folder for a key, or None while the state has no managed root. It raises if the folder cannot be used."""
     root = paths.managed_root(state)
     folder = None if klass == "evidence" else reusable_folder(state, key)
     folder = folder or root and paths.key_folder(root, key)
     if folder:
-        require(klass == "evidence" or not _touches_evidence(state, folder),
-                f"{folder} holds evidence or lies in it. Use another --role, or --renew, to get a folder for a cache")
+        _refuse_evidence(state, folder, klass)
         require(not _leads_out(state, folder), f"{folder} leads out of the managed build root")
     return folder
 
 
 def build_root(context, platform, role, *, kind=None, klass=None, renew=False):
-    """(path, warning or None) of the folder for one kind of build. It exists and is registered afterwards."""
+    """(path, warning or None) of the registered folder for one kind of build. Without a warning it exists."""
     for name, value in (("platform", platform), ("role", role)):
         require(paths.SLUG.fullmatch(value), f"--{name} must match {paths.SLUG.pattern}")
     writer = Writer(context, COMMAND_SECONDS, COMMAND_LOCK_SECONDS)
@@ -203,25 +222,34 @@ def build_root(context, platform, role, *, kind=None, klass=None, renew=False):
         folder_for(writer.state, key, klass)    # It refuses before anything is created.
     writer.root()
     folder = folder_for(writer.state, key, klass)
+    warning = _reserve(writer, folder, key, kind, klass)
+    # Another process can have registered evidence since the state was read.
+    _refuse_evidence(decode(discovery.read(context["stateFile"])), folder, klass)
+    return folder, warning
+
+
+def _reserve(writer, folder, key, kind, klass):
+    """Create and register a folder, or return a warning for one that is finished and stays as it is."""
     path = paths.canonical(folder)
-    try:
-        os.makedirs(path, exist_ok=True)
-    except OSError as exc:      # For example in a sandbox that allows writes only in the worktree.
-        raise ValueError(f"cannot create {folder}: {exc.strerror}") from exc
     rows = _rows_at(writer.state, path)
-    if not rows:
+    row = next((row for row in rows if row["disposition"] == "active"), rows[0] if rows else None)
+    if row is None or row["disposition"] == "active":
+        try:
+            os.makedirs(path, exist_ok=True)
+        except OSError as exc:      # For example in a sandbox that allows writes only in the worktree.
+            raise ValueError(f"cannot create {folder}: {exc.strerror}") from exc
+    if row is None:
         kind = kind or "derived-data"
         if klass == "evidence":
             writer.change({"path": path, "kind": kind, "disposition": "active"}, platform=key[0], role=key[1],
                           **{"class": klass})
         else:
             writer.add(path, kind, key, cache=True)
-        return folder, None
-    row = next((row for row in rows if row["disposition"] == "active"), rows[0])
+        return None
     changes = {name: value for name, value in (("kind", kind), ("class", klass)) if value and row.get(name) != value}
     if changes:
         writer.change(row, **changes)
     if row["disposition"] == "active":
-        return folder, None
-    return folder, (f"{folder} is registered as {row['disposition']}. Before you build into it, run "
-                    "upsert-build-output with the disposition active and --reopen.")
+        return None
+    return (f"{folder} is registered as {row['disposition']}. Before you build into it, run upsert-build-output with the "
+            "disposition active and --reopen.")

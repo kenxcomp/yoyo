@@ -42,7 +42,7 @@ BUILD_OUTPUT_RESULT=added|updated|unchanged|preserved|reopened
     <platform>__<role>/
 ```
 
-`FLOW build-root --platform P --role R [--kind K] [--class C] [--renew]` prints one absolute path as plain text, creates its folder and registers it. Defaults are `derived-data` and `cache`. Repeated calls print the same path. In a delegate worktree, the role gets a suffix, and the row goes to the state of the host worktree. It refuses a cache in a folder that is, contains or lies in registered evidence, and names another role. It also refuses a folder that a symlink leads out of the root. It refuses a root without a valid marker that has content, and names `--renew`. `--renew` starts a new root and keeps the old one as a row without a class.
+`FLOW build-root --platform P --role R [--kind K] [--class C] [--renew]` prints one absolute path as plain text, creates its folder and registers it. Defaults are `derived-data` and `cache`. Repeated calls print the same path. In a delegate worktree, the role gets a suffix, and the row goes to the state of the host worktree. It refuses a cache in a folder that is, contains or lies in registered evidence, and names another role. It also refuses a folder that a symlink leads out of the root. For a `cleaned` or `retained` folder it creates nothing and names `--reopen`. It refuses a root without a valid marker that has content, and names `--renew`. `--renew` starts a new root and keeps the old one as a row without a class.
 
 ## 3. Hook
 
@@ -55,11 +55,15 @@ The hook and `t3-test-gate.py run` watch allowed commands in a managed worktree:
 | Build and test scripts | The flags above and `--output-dir` | `test-output` |
 
 - Only a path that is written literally is registered. `$HOME`, `~`, globs and command substitution are never expanded.
-- A relative path is registered only if the text of the command proves its directory. After `source`, `eval`, `trap`, `alias`, a function definition, a shell option, a change of `CDPATH` or an option such as `-C`, write the absolute path. Comments are ignored.
+- A relative path is registered only if the text of the command proves its directory. Only `cd DIR && …` with a literal path moves it. After any other `cd`, a keyword such as `if` or `for`, or an option such as `-C`, write the absolute path.
+- Nothing is registered if the text has a function definition, `case`, backticks or another form that the observer does not know, and nothing after `source`, `eval`, `trap`, `alias`, a shell option or a use of `CDPATH`. If such a text names an output folder, a warning asks you to run the build as a command of its own.
+- A row shows where a command writes if it runs. An earlier failure or `exit` can still prevent that.
 - Folders such as `/`, the home folder, a repository, `/tmp` and the global DerivedData folder are never registered.
 - Only a path in the managed root of the task gets `class: "cache"`.
 
-A warning starts with `[T3_BUILD_OUTPUT]`. Claude and Codex get it as `hookSpecificOutput.additionalContext` with `hookEventName: "PreToolUse"` and without a decision. `run` prints it to stderr. There is at most one message per command. It appears for an `xcodebuild` action without `-derivedDataPath` and names the folder to use, for a second folder with the same platform and role and names the registered one, for a path that is not literal, and for a build into a `cleaned` path.
+After the stage `completed`, registration goes on until a cleanup of this worktree or a confirmed retirement starts. A dispatching repository on the same machine records the cleanup of its cross-repo task in `t3-build-cleanup.json` in the Git directory of the worktree. A cleanup of the same path on a linked machine has no effect here.
+
+A warning starts with `[T3_BUILD_OUTPUT]`. Claude and Codex get it as `hookSpecificOutput.additionalContext` with `hookEventName: "PreToolUse"` and without a decision. `run` prints it to stderr. There is at most one message per command. It appears for an `xcodebuild` action without `-derivedDataPath` and names the folder to use, for a second folder with the same platform and role and names the registered one, for a path that is not literal, for a command that cannot be read with certainty, and for a build into a `cleaned` path.
 
 ## 4. Cleanup receipt
 
@@ -133,5 +137,7 @@ A finding is `{"code", "path", "allocatedBytes", "complete", "next"}`. `allocate
 | `unproven_settlement` | Worktrees that look finished without a proof, with `settlement: "unknown"` |
 | `active_output`, `retained_output`, `orphan_output` | Registered outputs and unexplained content of managed roots |
 | `external` | Large folders of other tools, for information only, with `entryCount`, `oldestModifiedAt`, `newestModifiedAt` |
+
+`complete` is `false`, and `totals.partial` is `true`, if a size is a lower bound or if a record, folder or build root could not be read, so that rows can be missing. `notes` names each of them. Other notes are only information, for example about a worktree without a workflow state.
 
 Sizes are allocated blocks. A row with `complete: false` is a lower bound. Files that share blocks (APFS clones) are counted fully, so deleting them can free less.

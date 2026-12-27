@@ -340,6 +340,21 @@ class CrossRepoGroups(CrossRepoFixture):
         self.flow("group", *self.freeze_args(gid, path))
         self.refused(*self.submit_args(retry))
 
+    def test_started_cleanup_ends_the_registration_of_builds(self):
+        gid = self.source()
+        launch, path, messages = self.binding(gid)
+        self.flow("group", "remote-state", *self.bind_args(gid, path, messages))
+        self.finish(gid, launch)
+        self.git(path, "switch", "-q", "-c", "feat/export")
+        state = "bash", ROOT / "scripts/t3-workflow-state.sh"
+        self.run_process([*state, "init"], path, data="")
+        self.run_process([*state, "patch", "--json", '{"stage": "completed"}'], path, data="")
+        build_root = ["python3", "-B", FLOW, "build-root", "--platform", "macos", "--role", "tests"]
+        self.assertTrue(Path(self.run_process(build_root, path).strip()).is_dir())
+        self.settle_command(gid, path)
+        self.flow("group", *self.freeze_args(gid, path))
+        self.run_process(build_root, path, expected=1)
+
     def test_relaunch_after_rejecting_unbound_launch(self):
         gid = self.source()
         command = self.queued(gid)

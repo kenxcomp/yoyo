@@ -119,10 +119,16 @@ def authoritative_task_binding(repo, group, task_id, *, strict=False):
     return bound_worker, bound_wt, bound_env
 
 
-def freeze_cleanup_intent(repo, *, group_id, command_id, task_id, worker_thread,
-                          expected_worktree, dispatcher_thread, epoch,
-                          environment_id=None):
+def freeze_cleanup_intent(repo, *, group_id, **values):
     """Persist immutable cleanupIntent BEFORE calling t3_thread_send (I-12, I-15, C3/C4/C19)."""
+    answer = _freeze_cleanup_intent(repo, group_id=group_id, **values)
+    group = find_group(repo, group_id=group_id, strict=True)
+    cleanup_correction.mark_other_repository(repo, group, answer["cleanupIntent"])
+    return answer
+
+
+def _freeze_cleanup_intent(repo, *, group_id, command_id, task_id, worker_thread, expected_worktree, dispatcher_thread,
+                           epoch, environment_id=None):
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
     norm_wt = normalize_worktree_path(expected_worktree)

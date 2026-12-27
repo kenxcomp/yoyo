@@ -13,14 +13,13 @@ from buildoutputs import reconcile, scan
 
 from .contracts import ROOT, digest, require, validate
 from .group_store import (
-    file_lock, group_transaction, load_frozen_command, lock_rank_guard, now_iso, read_private_json, receipts_dir,
-    wait_flock,
+    LOCAL_MODES, file_lock, group_transaction, load_frozen_command, lock_rank_guard, now_iso, read_private_json,
+    receipts_dir, wait_flock,
 )
 
 MAX_ATTEMPTS = 3
 STATE_LOCK_SECONDS = 2
 ENDED = ("failed", "cancelled", "interrupted")
-LOCAL_MODES = ("local-v2", "local-direct-legacy")
 REPORTED, WAITING, REFUSING = "reported", "waiting", "refusing"
 FLOW = shlex.quote(str(ROOT / "scripts/t3-flow.py"))
 STATE = shlex.quote(str(ROOT / "scripts/t3-workflow-state.sh"))
@@ -148,6 +147,18 @@ def is_replay(intent, run_id):
     """Whether a call names the refused run of a correction that has no run yet."""
     return bool(intent.get("cleanupRunHistory")) and intent.get("cleanupRunId") is None \
         and history_runs(intent)[-1] == run_id
+
+
+def mark_other_repository(repo, group, intent):
+    """Tell the worktree of a cross-repo task on this machine that its cleanup has started.
+
+    Only registration reads the mark. Without it, the settlement still finds every output that was added too late.
+    """
+    from buildoutputs import register
+    from crossrepo.guard import Declared
+    if intent["transportMode"] not in LOCAL_MODES and _is_local(intent, Declared(repo, group, intent["taskId"])):
+        with suppress(ValueError, OSError, KeyError, TypeError):
+            register.mark_cleanup(intent["expectedWorktree"])
 
 
 # ---- the check ----

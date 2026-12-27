@@ -26,9 +26,10 @@ _NO_SIZE = {"allocatedBytes": 0, "complete": False}
 # ---- child: tasks ----
 class _Survey:
     def __init__(self, cwd):
-        self.rows, self.notes = {}, []
-        commons, notes = discovery.repositories(_common_at(cwd), self.notes)
-        self.notes += notes
+        # Each item of `omitted` is a note about something that is missing in the rows, so the totals are partial.
+        self.rows, self.notes, self.omitted = {}, [], []
+        commons, unreadable = discovery.repositories(_common_at(cwd), self.omitted)
+        self.omitted += unreadable
         self.intents, self.delivered = defaultdict(list), defaultdict(set)
         for common in commons:      # It grows: the group of a task can belong to another repository.
             self._groups(common)
@@ -47,7 +48,7 @@ class _Survey:
         except discovery.MISSING:
             return
         except OSError:
-            self.notes.append(discovery.unreadable(folder))
+            self.omitted.append(discovery.unreadable(folder))
             return
         for entry in (folder / name for name in names):
             try:
@@ -55,14 +56,14 @@ class _Survey:
                 require(isinstance(data, dict), "not an object")
                 yield entry, data
             except discovery.ERRORS:
-                self.notes.append(f"{entry}: the {what} cannot be read")
+                self.omitted.append(f"{entry}: the {what} cannot be read")
 
     def _groups(self, common):
         from communication.group_store import GROUPS_DIR_NAME
         for entry, group in self._each(Path(common) / GROUPS_DIR_NAME / "groups", "group record"):
             tasks = group.get("tasks")
             if tasks is not None and not isinstance(tasks, dict):
-                self.notes.append(f"{entry}: the tasks of this group cannot be read")
+                self.omitted.append(f"{entry}: the tasks of this group cannot be read")
                 continue
             for task in (tasks or {}).values():
                 try:
@@ -74,7 +75,7 @@ class _Survey:
                                  "stateId": (intent.get("buildOutputCheck") or {}).get("stateId")}
                         self.intents[os.path.realpath(intent["expectedWorktree"])].append(found)
                 except discovery.ERRORS:
-                    self.notes.append(f"{entry}: a cleanup of this group cannot be read")
+                    self.omitted.append(f"{entry}: a cleanup of this group cannot be read")
 
     def _flows(self, common):
         for entry, flow in self._each(Path(common) / "t3-flow-v1", "flow record"):
@@ -85,17 +86,17 @@ class _Survey:
                 require(isinstance(worker, str) and isinstance(branch, (str, type(None))), "damaged flow")
                 self.delivered[os.path.realpath(worker)].add(branch)
             except discovery.ERRORS:
-                self.notes.append(f"{entry}: the flow record cannot be read")
+                self.omitted.append(f"{entry}: the flow record cannot be read")
 
     def _checkouts(self, common):
         """Every registered checkout and every state, also of a worktree that is gone."""
         found = {str(common): os.path.dirname(common) if os.path.basename(common) == ".git" else None}
-        for folder in discovery.folders(Path(common) / "worktrees", 1, self.notes):
+        for folder in discovery.folders(Path(common) / "worktrees", 1, self.omitted):
             try:
                 found[str(folder)] = os.path.dirname(discovery.read(folder / "gitdir").decode().strip())
             except discovery.ERRORS:
                 found[str(folder)] = None
-                self.notes.append(f"{folder}: the worktree of this Git directory is not known")
+                self.omitted.append(f"{folder}: the worktree of this Git directory is not known")
         for git_dir, worktree in found.items():
             state, is_damaged = None, False
             if os.path.lexists(os.path.join(git_dir, paths.STATE_NAME)):
@@ -104,7 +105,7 @@ class _Survey:
                     self.states[git_dir] = state
                 except discovery.ERRORS:
                     is_damaged = True
-                    self.notes.append(f"{os.path.join(git_dir, paths.STATE_NAME)}: the workflow state cannot be read")
+                    self.omitted.append(f"{os.path.join(git_dir, paths.STATE_NAME)}: the workflow state cannot be read")
             if worktree and os.path.isdir(worktree):
                 real = os.path.realpath(worktree)
                 self.places[real] = common
@@ -160,13 +161,13 @@ class _Survey:
                 rows, protected = paths.rows_of(state), paths.protected_folders(state)
                 require(all(row["disposition"] in ("active", "retained", "cleaned") for row in rows), "damaged rows")
             except discovery.ERRORS:
-                self.notes.append(f"{git_dir}: the registered build outputs cannot be read")
+                self.omitted.append(f"{git_dir}: the registered build outputs cannot be read")
                 continue
             for row in rows:
                 try:
                     live += self._output(repository, state, row, protected)
                 except discovery.ERRORS:
-                    self.notes.append(f"{git_dir}: the build output {row['path']!r} cannot be examined")
+                    self.omitted.append(f"{git_dir}: the build output {row['path']!r} cannot be examined")
         self._roots(Tree(live))
 
     def _output(self, repository, state, row, protected):
@@ -191,9 +192,9 @@ class _Survey:
             except discovery.ERRORS:
                 self.notes.append(f"{git_dir}: the ID of the build root is damaged")
         if os.path.realpath(paths.base()) != paths.base():
-            self.notes.append(f"{paths.base()}: this folder is behind a symlink and is not examined")
+            self.omitted.append(f"{paths.base()}: this folder is behind a symlink and is not examined")
             return
-        for folder, marker in discovery.markers(self.notes):
+        for folder, marker in discovery.markers(self.omitted):
             root = str(folder)
             try:
                 require(marker is not None and marker["buildRootId"] == folder.name, "foreign marker")
@@ -203,7 +204,7 @@ class _Survey:
                     require(paths.root_status(state, git_dir)[1] == paths.PROVEN, "foreign marker")
                 children = [path for path in scan.Reader.children(root) if os.path.basename(path) != paths.MARKER]
             except discovery.ERRORS:
-                self.notes.append(f"{root}: this folder has no valid marker, so its content is not examined")
+                self.omitted.append(f"{root}: this folder has no valid marker, so its content is not examined")
                 continue
             if live.covers(root) or not children:
                 continue
@@ -249,7 +250,8 @@ def survey(cwd):
     found = _Survey(cwd)
     found.lost_worktrees()
     found.outputs()
-    return {"rows": list(found.rows.values()), "notes": list(dict.fromkeys(found.notes))}
+    return {"rows": list(found.rows.values()), "notes": list(dict.fromkeys(found.omitted + found.notes)),
+            "complete": not found.omitted}
 
 
 # ---- parent ----
@@ -325,7 +327,7 @@ def run(cwd, system_root="/"):
         notes += links
         inner, overlaps = _containment(rows)
         _measure(scanner, rows, inner)
-    partial = found is None or not all(row["complete"] for row in rows)
+    partial = found is None or not found["complete"] or not all(row["complete"] for row in rows)
     if any(not row["complete"] for row in external):
         notes.append("An external folder exceeded its limit or could not be read. Its size is a lower bound")
     rows.sort(key=lambda row: (CATEGORIES.index(row["category"]), -row["allocatedBytes"], row["path"]))

@@ -1,9 +1,15 @@
 """Unit tests of the build output registry, the settlement check and the disk audit."""
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
+from functools import partial
 import json
 import os
 from pathlib import Path
+import random
+import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -16,11 +22,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.dont_write_bytecode = True
 
-from buildoutputs import audit, audit_text, detect, observe, paths, reconcile, register, scan  # noqa: E402
+from buildoutputs import audit, audit_text, detect, observe, paths, reconcile, register, scan, shell  # noqa: E402
 from communication import (  # noqa: E402
     cleanup_correction, contracts, group_commands, group_store, groups, state as snapshots, transport,
 )
-from policy import test_gate  # noqa: E402
+from policy import invocation_error, test_gate  # noqa: E402
 from retirement import execute, facts, ledger, phases  # noqa: E402
 
 FLOW = ROOT / "scripts/t3-flow.py"
@@ -465,10 +471,12 @@ class RootCommandTests(Fixture):
     def test_finished_row_and_renewal(self):
         folder = self.build_root().stdout.strip()
         self.upsert(row(folder, "cleaned", kind="derived-data"))
+        os.rmdir(folder)
         self.assertIn("--reopen", self.build_root().stderr)
+        self.assertFalse(os.path.exists(folder))
         self.assertEqual(self.rows()[0]["disposition"], "cleaned")
         root = paths.managed_root(self.read())
-        Path(root, paths.MARKER).unlink()
+        Path(root, paths.MARKER).rename(Path(root, "content"))
         self.assertIn("--renew", self.build_root(code=1).stderr)
         renewed = self.build_root("--renew").stdout.strip()
         self.assertFalse(renewed.startswith(root))
@@ -584,9 +592,9 @@ class RootCommandTests(Fixture):
         record = {"version": 1, "groupId": "g", "groupScopeId": "group-g", "targetRef": target, "leadThreadId": "l",
                   "project": "p", "epoch": 1, "tasks": {"t": {"cleanupIntent": None}}}
         path = groups / (group_store.group_slot_key(target) + ".json")
-        for intent, code in ((None, 0), ({"expectedWorktree": "/other"}, 0),
-                             ({"expectedWorktree": str(self.worktree)}, 1),
-                             ({"expectedWorktree": str(self.worktree), "status": "settled"}, 1)):
+        here, local = {"expectedWorktree": str(self.worktree)}, {"transportMode": "local-v2"}
+        for intent, code in ((None, 0), ({**local, "expectedWorktree": "/other"}, 0), ({**here, **local}, 1),
+                             ({**here, **local, "status": "settled"}, 1), ({**here, "transportMode": "remote-legacy"}, 0)):
             with self.subTest(intent=intent):
                 record["tasks"]["t"]["cleanupIntent"] = intent
                 group_store.atomic_write_json(path, record)
@@ -596,18 +604,6 @@ class RootCommandTests(Fixture):
         path.write_text("{")
         self.build_root(code=1)
         path.unlink()
-        # The group of a cross-repo task is in another repository, which is found by its T3 worktrees.
-        other = self.tmp / "dispatcher"
-        self.git(self.tmp, "init", "-q", "-b", "main", str(other))
-        self.commit(other, "file")
-        self.git(other, "worktree", "add", "-q", "-b", "work", str(self.home / ".t3/worktrees/dispatcher/work"))
-        far = other / ".git" / path.relative_to(self.repo / ".git")
-        group_store.atomic_write_json(far, record)
-        far.parent.parent.chmod(0o700)
-        self.build_root(code=1)
-        far.write_text("{")
-        self.build_root()
-        far.unlink()
         shared = self.repo / ".git"
         data = {**ledger.new(shared, "t", None), "confirmation": {"id": "c"}}
         ledger.save(shared, "t", data, expected=0)
@@ -617,6 +613,42 @@ class RootCommandTests(Fixture):
         for change in ({"stage": "cleaned-up"}, {"stage": "completed", "taskBranch": "other"}):
             self.edit(lambda data: data.update(change))
             self.build_root(code=1)
+
+    def test_cleanup_that_another_repository_has_started(self):
+        self.edit(lambda data: data.update(stage="completed"))
+        folder = self.build_root().stdout
+        mark = self.git_dir() / "t3-build-cleanup.json"
+        intent = {"taskId": "t", "expectedWorktree": str(self.worktree), "transportMode": "remote-legacy"}
+        for target, is_marked in ((None, False), ({"environmentId": "vps"}, False), ({"environmentId": "local"}, True)):
+            with self.subTest(target=target), \
+                    mock.patch("crossrepo.guard.Declared", return_value=SimpleNamespace(target=target)):
+                cleanup_correction.mark_other_repository(self.repo, {}, intent)
+                self.assertEqual(mark.exists(), is_marked)
+                self.build_root(code=int(is_marked))
+        mark.write_text("{")
+        self.build_root(code=1)
+        # A worktree that cannot be marked never stops the cleanup.
+        with mock.patch("crossrepo.guard.Declared", return_value=SimpleNamespace(target={"environmentId": "local"})):
+            cleanup_correction.mark_other_repository(self.repo, {}, {**intent, "expectedWorktree": "/gone"})
+            cleanup_correction.mark_other_repository(self.repo, {}, intent)
+        self.build_root(code=1)
+        # The mark says nothing about the next task in this checkout.
+        self.state("init", "--force")
+        self.edit(lambda data: data.update(stage="completed"))
+        self.assertNotEqual(self.build_root().stdout, folder)
+
+    def test_evidence_that_is_registered_at_the_same_time(self):
+        for index, name in enumerate(("", "/inner")):
+            with self.subTest(name=name):
+                role = f"race{index}"
+                evidence = row(f"{paths.managed_root(self.read())}/macos__{role}{name}", **{"class": "evidence"})
+                add = register.Writer.add
+
+                def late(writer, *args, **options):
+                    self.upsert(evidence)
+                    return add(writer, *args, **options)
+                with mock.patch.object(register.Writer, "add", late), self.assertRaisesRegex(ValueError, "holds evidence"):
+                    register.build_root(self.context(), "macos", role)
 
     def test_writes_are_bounded(self):
         slow = self.tmp / "slow.sh"
@@ -841,6 +873,61 @@ class FindingTests(DiskFixture):
             self.assertEqual(scan.Reader.resolve(path), os.path.realpath(path))
         self.assertEqual(scan.Reader.resolve(f"{self.tmp}/link"), f"{self.tmp}/link")
 
+    def deny(self, path):
+        """Nobody can examine this path, but its parent still lists it."""
+        self.block(f"scan, stat = os.scandir, os.lstat\n"
+                   f"def deny(call):\n    def ask(path='.', **more):\n"
+                   f"        if os.fspath(path) == {str(path)!r}: raise PermissionError(13, 'no')\n"
+                   f"        return call(path, **more)\n    return ask\n"
+                   "os.scandir, os.lstat = deny(scan), deny(stat)\n")
+
+    def test_examined_and_accounted(self):
+        """What accounts for a path removes its finding, but never the examination."""
+        child, above, kept = self.root / "child", self.root.parent, "retained"
+        explanations = {     # name: (rows, entries, whether they account for the content of the root)
+            "none": ([], [], False), "entry above": ([], [entry(above)], False), "entry at /": ([], [entry("/")], False),
+            "deleted above": ([], [entry(above, "deleted")], False),
+            "row above": ([row(above, kept)], [entry(above)], False),
+            "child entry": ([], [entry(child)], True), "root entry": ([], [entry(self.root)], True),
+            "child row": ([row(child, kept)], [entry(child)], True),
+            "root row": ([row(self.root, kept)], [entry(self.root)], True)}
+        self.fill(child, 60_000)
+        for state, code, path in (("complete", "unexplained_directory", child), ("incomplete", "scan_incomplete", child),
+                                  ("unproven", "root_unproven", self.root)):
+            if state == "incomplete":
+                self.deny(child)
+            if state == "unproven":
+                (self.root / paths.MARKER).unlink()
+            for name, (rows, entries, is_accounted) in explanations.items():
+                with self.subTest(state=state, explanation=name), mock.patch.object(reconcile, "THRESHOLD_BYTES", 50_000):
+                    self.register(*rows)
+                    result = self.compare(*entries)
+                    if state == "unproven":
+                        is_accounted = name.startswith("root")
+                    found = [(item["code"], item["path"]) for item in result.findings]
+                    self.assertEqual((code, str(path)) in found, not is_accounted, found)
+                    self.assertEqual(not found and result.reason is None, is_accounted and state == "complete")
+                    draft = [{**item, "reason": "kept"} for item in self.report()["draft"]["buildOutputs"]]
+                    result = self.compare(*draft)
+                    self.assertEqual((result.findings, result.reason is None), ([], state == "complete"))
+                    if state != "unproven":
+                        self.assertEqual(result.unfinished, state == "incomplete")
+
+    def test_part_of_a_child(self):
+        """A retained part is left out of the size of its child, but it is examined all the same."""
+        child = self.fill(self.root / "child", 20_000)
+        part, inner = self.fill(child / "a/part", 60_000), self.fill(child / "a/part/inner", 60_000)
+        with mock.patch.object(reconcile, "THRESHOLD_BYTES", 50_000):
+            self.assertEqual(self.codes(), [("unexplained_directory", str(child))])
+            self.assertEqual(self.codes(entry(inner)), [("unexplained_directory", str(child))])
+            for entries in ([entry(part)], [entry(part), entry(inner)]):
+                result = self.compare(*entries)
+                self.assertEqual((result.findings, result.reason, result.needed), ([], None, 1))
+            self.deny(inner)
+            for entries in ([entry(part)], [entry(part), entry(inner)]):
+                result = self.compare(*entries)
+                self.assertEqual((result.findings, result.reason, result.unfinished), ([], "unfinished", 1))
+
     def test_unfinished_scan(self):
         out = self.fill(self.tmp / "out")
         child = self.fill(self.root / "child")
@@ -921,7 +1008,7 @@ class FindingTests(DiskFixture):
         for options in ({"is_parent": True}, {}, {"is_dangling": True}):
             with self.subTest(options=options):
                 far = self.link_root(**options)
-                self.register(row(self.root, "cleaned" if "is_dangling" in options else "retained"))
+                self.register(row(self.root, "retained"))
                 self.assertIn(("root_unproven", str(self.root)), self.codes())
                 for name in (self.root, far):
                     result = self.compare(entry(name))
@@ -1006,14 +1093,58 @@ class VerdictTests(DiskFixture):
                              [str(self.root), str(there)])
             self.assertEqual(self.report()["draft"]["buildOutputsOmitted"], 1)
 
-    def assert_draft_settles(self, *names):
-        """The draft names each path once, and has no finding with reasons and with true rows."""
+    def follow_draft(self):
+        """The paths of the draft, and the result with its reasons and with rows that agree with the disk."""
         found = self.report()
-        draft = found["draft"]["buildOutputs"]
-        self.assertEqual(sorted(item["path"] for item in draft), sorted(map(str, names)))
+        draft = found["draft"]
         self.edit(lambda data: [stored.update(disposition="retained" if seen["exists"] else "cleaned")
                                 for stored, seen in zip(data["ownership"]["buildOutputs"], found["rows"])])
-        self.assertEqual(self.compare(*({**item, "reason": "kept"} for item in draft)).findings, [])
+        items = [{**item, "reason": "kept"} for item in draft["buildOutputs"]]
+        return [item["path"] for item in items], self.compare(*items, **{**draft, "buildOutputs": items})
+
+    def assert_draft_settles(self, *names):
+        """The draft names each path once, and has no finding with reasons and with true rows."""
+        draft, result = self.follow_draft()
+        self.assertEqual(sorted(draft), sorted(map(str, names)))
+        self.assertEqual(result.findings, [])
+
+    class DirectScanner(scan.Reader):
+        """Answers without a child process, for tables that need no blocked call."""
+
+        def __init__(self):
+            super().__init__()
+            self.deadline = time.monotonic() + 60
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            pass
+
+        def ask(self, requests):
+            return [self.one(**request) for request in requests]
+
+        def one(self, op, **values):
+            return getattr(self, op)(**values)
+
+    def test_draft_at_the_limit(self):
+        self.git_dir = lambda cwd=None, found=self.git_dir(): found
+        patch = mock.patch.object(scan, "Scanner", self.DirectScanner)
+        patch.start()
+        self.addCleanup(patch.stop)
+        there, child = [self.fill(self.tmp / f"there/{index}", 10) for index in range(5)], self.root / "child"
+        with mock.patch.object(reconcile, "MAX_ENTRIES", 4), mock.patch.object(reconcile, "THRESHOLD_BYTES", 50_000):
+            for size in (None, 10, 60_000):
+                if size:
+                    self.fill(child, size)
+                for more in ([], [row(self.tmp / "gone")], [row(child)], [row(self.root)], [row(self.root.parent)]):
+                    for count in (0, 2, 3, 4, 5):
+                        with self.subTest(size=size, more=more, count=count):
+                            self.register(*more, *map(row, there[:count]))
+                            draft, result = self.follow_draft()
+                            self.assertEqual(result.findings, [])
+                            self.assertLessEqual(len(draft), 4)
+                            self.assertEqual("too_many_outputs" in result.reasons, result.needed > 4)
 
     def test_draft_of_a_linked_root(self):
         far = self.tmp / "far"
@@ -1045,6 +1176,32 @@ class VerdictTests(DiskFixture):
         self.register(row(plain), row(there))
         with mock.patch.object(reconcile, "MAX_ENTRIES", 1):
             self.assertNotIn(str(self.root), [item["path"] for item in self.report()["draft"]["buildOutputs"]])
+
+    def test_link_that_leads_nowhere(self):
+        """It exists for the verdict and for the settlement alike."""
+        self.root.rename(self.tmp / "far")
+        self.root.symlink_to(self.tmp / "far")
+        shutil.rmtree(self.tmp / "far")
+        self.flow("build-root", "--platform", "macos", "--role", "x", "--renew")
+        self.assertIn((str(self.root), "keep", "symlink", True),
+                      [(item["path"], item["verdict"], item["reason"], item["exists"]) for item in self.report()["rows"]])
+        result = self.follow_draft()[1]
+        self.assertEqual((result.findings, result.reason), ([], None))
+        self.register(row(self.root, "cleaned"))
+        self.assertEqual([item["code"] for item in self.compare().findings], ["row_mismatch", "missing_disposition"])
+        # The Worker has deleted what the link leads to.
+        link, out = self.tmp / "link", self.tmp / "out"
+        link.symlink_to(out / "inner")
+        for rows in ([row(link), row(out)], [row(out), row(link)], [row(link), row(out / "inner")]):
+            with self.subTest(rows=rows):
+                self.register(*rows)
+                self.assertEqual(self.follow_draft()[1].findings, [])
+        self.register(row(link, "retained"), row(out, "cleaned"))
+        self.assertEqual(self.compare(entry(link), entry(out, "deleted")).findings, [])
+        # Evidence behind such a link is gone.
+        self.register(row(link, "retained", **{"class": "evidence"}), row(out, "cleaned"))
+        result = self.compare(entry(out, "deleted"))
+        self.assertEqual((result.findings, result.reason), ([], "evidence_removed"))
 
     def test_command(self):
         self.fill(self.root / "child")
@@ -1386,6 +1543,16 @@ class CorrectionTests(DiskFixture):
                     mock.patch.object(transport, "send_via_transport") as send:
                 self.assertEqual((self.deliver(), send.call_count), ("superseded", 0))
 
+    def test_receipt_refused_while_its_wake_is_sent(self):
+        self.register(row(self.tmp / "gone"))
+        self.bind("r0")
+        self.receipt()
+
+        def slow(_args):
+            self.assertEqual(self.settle("r0")["action"], "correct_receipt")
+            return False, "timeout"
+        self.assertEqual(self.deliver(slow), "superseded")
+
     def test_report_only_message(self):
         payload = {"command": {}, "payload": {"inputDigest": "x"}}
         with mock.patch.object(cleanup_correction, "load_frozen_command", return_value=payload):
@@ -1440,6 +1607,8 @@ class CorrectionTests(DiskFixture):
 
 
 class HookTests(Fixture):
+    UNCERTAIN = "cannot be read with certainty"
+
     def setUp(self):
         super().setUp()
         self.seen = self.tmp / "seen"
@@ -1459,6 +1628,16 @@ class HookTests(Fixture):
         self.assertTrue(result["allowed"], result)
         notice = observe.record(result.get("buildSegments", []))
         return self.rows()[before:], notice or ""
+
+    def certain(self, command):
+        """(paths that the observer would register, whether it calls the command uncertain) without a task."""
+        found, is_uncertain = [], False
+        peel = partial(invocation_error.peel_command_wrappers, peel_xcrun_exec_flags=True)
+        for words, directory, is_certain in shell.read(command, str(self.worktree), peel):
+            builds = detect.observe(words, directory)
+            is_uncertain = is_uncertain or not is_certain and bool(builds or not words)
+            found += [build.path for build in builds if is_certain and build.path]
+        return found, is_uncertain
 
     def gate(self, *args, code=0, stdin="", cwd=None):
         proc = subprocess.run([sys.executable, "-B", str(GATE), *args], cwd=cwd or self.worktree, input=stdin,
@@ -1491,7 +1670,7 @@ class HookTests(Fixture):
             f"""sh -c 'sh -c "swift build --build-path {top}/12"'""", f"A=1 swift build \\\n --build-path {top}/13 # x",
             f"xcodebuild -scheme A -derivedDataPath {top}/14 build", f"build.sh --output-dir {top}/15",
             f"(swift build --build-path {top}/16)", f"echo $(swift build --build-path {top}/17)",
-            f"cd {self.worktree}; swift build --build-path 18", f"swift build --build-path {top}/a/../19",
+            f"cd sub; cd {self.worktree} && swift build --build-path 18", f"swift build --build-path {top}/a/../19",
             f"sh -c 'sh -c \"swift build --build-path \\\"{top}/20\\\"\"'",
         ]
         expanded = [
@@ -1514,7 +1693,7 @@ class HookTests(Fixture):
                 rows, notice = self.observe(command)
                 self.assertEqual(rows, [])
                 if "$V" not in command:
-                    self.assertEqual(notice.count("is not one literal path"), 1, notice)
+                    self.assertEqual(notice.count("is not one literal path") + notice.count(self.UNCERTAIN), 1, notice)
 
     def test_directories(self):
         (self.tmp / "far/away").mkdir(parents=True)
@@ -1526,18 +1705,19 @@ class HookTests(Fixture):
                         "cd sub && cd - && swift build --build-path x",
                         "! cd sub && swift build --build-path x",
                         "swift build --package-path sub --build-path x", "env -C sub swift build --build-path x",
-                        "eval cd sub && swift build --build-path x", "echo | cd sub && swift build --build-path x",
-                        "export CDPATH=/; cd sub && swift build --build-path x",
-                        "export CDPATH=/; bash -c 'cd sub && swift build --build-path x'",
-                        "source env.sh && swift build --build-path x", ". ./env.sh && cd sub && swift build --build-path x",
+                        "echo | cd sub && swift build --build-path x",
+                        f"cd {self.worktree}; swift build --build-path x", "cd sub & swift build --build-path x",
+                        "true && { cd sub; }; swift build --build-path x", "if cd sub; then swift build --build-path x; fi",
+                        "for i in 1 2; do swift build --build-path x; cd sub; done",
+                        "command cd sub && swift build --build-path x", "pushd sub && swift build --build-path x",
                         "scripts/test-ui.sh --cwd=sub --output-dir x"):
             with self.subTest(command=command):
                 rows, notice = self.observe(command)
                 self.assertEqual((rows, "directory that is not certain" in notice), ([], True), notice)
-        for command, expected in (("make pack --output-dir x", True), ("make -C . pack --output-dir x", True),
-                                  ("make -C sub pack --output-dir x", False), ("make -C $D pack --output-dir x", False)):
-            found = test_gate.evaluate_command(command, str(self.worktree))["buildSegments"]
-            self.assertEqual([item["isCwdProven"] for item in found], [expected], command)
+        for command in ("make -C sub pack --output-dir x", "make -C $D pack --output-dir x"):
+            found = test_gate.evaluate_command(command, str(self.worktree))["buildSegments"][0]
+            seen, = detect.observe(found["words"], found["directory"], ({"commandPattern": "make"},))
+            self.assertEqual((seen.path, seen.problem), (None, "directory"), command)
         with mock.patch.dict(os.environ, CDPATH="/"):
             self.assertEqual(self.observe("cd sub && swift build --build-path x")[0], [])
             self.assertEqual(len(self.observe("cd ./sub && swift build --build-path x")[0]), 1)
@@ -1551,7 +1731,7 @@ class HookTests(Fixture):
                         f"cat <<EOF # it's; {build}/no\n# don't\nEOF\necho a # b; {build}/no",
                         f"cat <<EOF\n$(echo a # b; {build}/no\n)\nEOF", f"[[ a =~ (#|a) ]] && {build}/no"):
             with self.subTest(command=command):
-                self.assertEqual(self.observe(command)[0], [])
+                self.assertEqual(self.certain(command)[0], [])
         starts = ("# a build\n", "# don't \"\n", "echo '# no'; ", 'echo "# a"; ', "echo a#b; ", "echo \\# a; ",
                   "a=1; echo ${#a} ${a# b}; ", "echo $((16#ff)); ", "cat <<EOF\n# don't\nEOF\n",
                   "echo \"$(echo a # don't\n)\"; ", "cd sub && cd .. && # it's\n", "echo a \\\n # it's\n",
@@ -1559,41 +1739,156 @@ class HookTests(Fixture):
         for index, start in enumerate(starts):
             command = f"{start}{build}/{index}"
             with self.subTest(command=command):
-                rows, _ = self.observe(command)
                 subprocess.run(["bash", "-c", command], cwd=self.worktree, check=True, capture_output=True)
-                self.assertEqual([item["path"] for item in rows], [f"{top}/{index}"])
+                self.assertEqual(self.certain(command), ([f"{top}/{index}"], False))
                 self.assertEqual(self.received(), f"{top}/{index}")
         self.assertEqual([item["path"] for item in self.observe("# it's\ncd sub && swift build --build-path x")[0]],
                          [str(self.worktree / "sub/x")])
 
-    def test_quote_that_the_reader_cannot_follow(self):
-        self.assertEqual(self.observe(f"echo $'it\\'s'; echo '; swift build --build-path {self.tmp}/x; '")[0], [])
+    def test_unreadable_text(self):
+        """One construct outside the known part of the language closes the whole text, also in front of it."""
+        path = f"{self.tmp}/x"
+        build = f"swift build --build-path {path}"
+        for text in (f"f() {{ {build}; }}; echo hi", f"swift() {{ :; }}; {build}", f"f () {{ cd /tmp; }}; f; {build}",
+                     f"f()\n{{ cd sub; }}\nf; {build}", f"f() (cd /tmp); f; {build}", f"function f {{ cd /tmp; }}; {build}",
+                     f"() {{ cd sub; }}; {build}", f"if true; then f() {{ cd /tmp; }}; fi; f; {build}",
+                     f"{build}; case a in a) echo;; esac", f"case a in a) cd /tmp;; esac; {build}",
+                     f"echo $(case x in x) echo ok;; esac) # ; {build}", f"coproc cd sub && {build}",
+                     f"echo $(time case x in x) # ); {build}", f"{build} `echo a`", f"echo $'it\\'s'; echo '; {build}; '",
+                     f"cat <(echo a); {build}", f"echo a |& cat; {build}", f"sh -c 'cd sub &> x && {build}'",
+                     f"echo a | ! {build}", f"A=1 & {build}", f"! ! {build}", f"functions[swift]=:; {build}",
+                     f"echo $((a b)); {build}", f"[[ a =~ (#|a) ]] && {build}", f"((1)); {build}", f"echo $((1+(2))); {build}",
+                     f"echo ${{ cd sub; }}; {build}", f"echo ${{X:-$(cd sub)}}; {build}", f"{build}; echo 'a", f"{build}; echo \"a",
+                     f"cat <<$X\n{build}\n$X", f"cat <<EOF\n$(cd sub)\nEOF\n{build}", f"cat <<EOF\na\\\nEOF\n{build}",
+                     f"cat <<EOF; {build}\na", f"echo a (b); {build}", f"{build})", f"({build}", f"{build} &&",
+                     f"if true; {build}", f"{build}; fi", f"if true {{ cd sub }}; {build}", f"sh -c 'f() {{ {build}; }}'"):
+            with self.subTest(text=text):
+                self.assertEqual(self.certain(text), ([], True))
+        rows, notice = self.observe(f"f() {{ {build}; }}; echo hi")
+        self.assertEqual((rows, notice.count(self.UNCERTAIN)), ([], 1), notice)
+        with mock.patch.object(register.Writer, "root") as root:
+            for text in ("echo $(case x in x) echo ok;; esac) # ; xcodebuild build", "f() { xcodebuild build; }; f",
+                         "echo `xcodebuild build`"):
+                self.assertEqual(self.observe(text), ([], ""), text)
+            self.assertEqual(root.call_count, 0)
 
     def test_shell_that_can_have_been_changed(self):
-        changes = ("f() { cd /tmp; }; f", "f () { cd /tmp; }; f", "f()\n{ cd sub; }\nf", "f() (cd /tmp); f",
-                   "function f { cd /tmp; }; f", "function f() { cd /tmp; }; f", "if true; then f() { cd /tmp; }; fi; f",
-                   "trap 'cd /tmp' DEBUG", "alias swift='cd /tmp; swift'", "shopt -s autocd", "setopt autocd",
-                   "autoload f", "enable -n cd", "eval 'cd /tmp'", "source env.sh", ". ./env.sh", "CDPATH=/tmp",
-                   "builtin eval 'cd /tmp'", "command -p eval 'cd /tmp'", "$X /tmp",
-                   "case a in a) trap 'cd /tmp' DEBUG;; esac")
-        plain, *others = ("swift build --build-path x", f"cd {self.worktree}/sub && swift build --build-path x",
-                          "bash -c 'cd ./sub && swift build --build-path x'", "(swift build --build-path x)")
+        """Nothing after such a command is certain, neither a tool nor a directory."""
+        changes = ("trap 'cd /tmp' DEBUG", "alias swift='cd /tmp; swift'", "shopt -s autocd", "setopt autocd", "autoload f",
+                   "enable -n cd", "eval 'cd /tmp'", "source env.sh", ". ./env.sh", "CDPATH=/tmp", "cdpath=(/tmp)",
+                   "export CDPATH=/", "for cdpath in /tmp; do :; done", "builtin eval 'cd /tmp'", "command -p eval 'cd /tmp'",
+                   "noglob cd /tmp", "$X /tmp", "nohup $X", "env $X true", "'A=1' true", "set -k", "set -o noexec",
+                   "export $X", "typeset 'functions[swift]=:'", "hash -p /bin/echo swift", "emulate sh", "unsetopt a")
+        builds = (f"swift build --build-path {self.tmp}/x", f"cd {self.worktree}/sub && swift build --build-path x",
+                  "bash -c 'cd ./sub && swift build --build-path x'", "(swift build --build-path x)",
+                  "echo $(swift build --build-path x)", "xcodebuild build")
         for index, change in enumerate(changes):
-            for build in (plain, others[index % len(others)]):
+            for build in builds:
                 with self.subTest(change=change, build=build):
-                    rows, notice = self.observe(f"{change}; {build}")
-                    self.assertEqual((rows, "directory that is not certain" in notice), ([], True), notice)
-        for change in ("command -p cd /tmp", "case a in a) cd /tmp;; esac"):
-            self.assertEqual(self.observe(f"{change}; swift build --build-path x")[0], [], change)
-        for index, change in enumerate(("f() { cd /tmp; }; f", "trap 'cd /tmp' DEBUG", "source env.sh")):
-            path = str(self.tmp / f"out/{index}")
-            self.assertEqual([item["path"] for item in self.observe(f"{change}; swift build --build-path {path}")[0]],
-                             [path], change)
+                    self.assertEqual(self.certain(f"{change}; {build}"), ([], True))
+        path = f"{self.tmp}/before"
+        rows, notice = self.observe(f"swift build --build-path {path}; . ./env.sh; {builds[0]}; {builds[0]}y")
+        self.assertEqual(([item["path"] for item in rows], notice.count(self.UNCERTAIN)), ([path], 1), notice)
         for index, start in enumerate(("python3 -c 'print()'", 'python3 -c "print()"', "a=()", "echo trap", "git add .",
-                                       "(trap : EXIT)", "command -v swift", "set -e")):
+                                       "(trap : EXIT)", "command -v swift", "set -e", "set -euo pipefail", "a=1 b=$X",
+                                       "export A=$X B", "[ -f x ]", "[[ -n $A && a < b || -f c ]]", "echo $(source x)",
+                                       "echo a >$X 2>&1", "bash scripts/x.sh", "sh -c \"echo $X\"", "(cd sub)",
+                                       "cat <<-'EOF' >x\n\t`a` $(b)\n\tEOF", "echo a & true", "echo a | cat")):
             with self.subTest(start=start):
-                rows, _ = self.observe(f"{start}; swift build --build-path rel/{index}")
-                self.assertEqual([item["path"] for item in rows], [str(self.worktree / f"rel/{index}")])
+                self.assertEqual(self.certain(f"{start}\nswift build --build-path rel/{index}"),
+                                 ([str(self.worktree / f"rel/{index}")], False))
+
+    def test_blocks(self):
+        for index, text in enumerate(("if true; then {}; fi", "for i in 1 2; do {}; done", "while {}; do break; done",
+                                      "{{ {}; }}", "! {}", "if a; then b; elif c; then d; else {}; fi | cat")):
+            path = f"{self.tmp}/out/{index}"
+            self.assertEqual(self.certain(text.format(f"swift build --build-path {path}")), ([path], False), text)
+
+    # Parts of the texts of the next test. `@` is a build with an own folder, and `%` is another text.
+    PARTS = {
+        2: ("@", "@", "@", "cd sub", "true"),
+        1: ("cd ./sub", "cd {top}/sub", "cd ..", "cd link", "cd 'sub' >/dev/null", "cd -", "pushd sub", "command cd sub",
+            "true | cd sub", "cd missing", "cd $PWD/sub", "chdir sub", "echo a", "false", "A=1", "a=(1 2)", "set -e", "export A=$X",
+            "f() {{ @; }}", "f", "swift() {{ :; }}", "function xcodebuild {{ echo \"$@\"; }}", "swift () {{ cd sub; }}",
+            "alias swift=:", "shopt -s expand_aliases", "trap 'cd /' DEBUG", "eval 'cd sub'", ". ./env.sh", "$X cd sub",
+            "CDPATH={top}/far", "export CDPATH={top}/far", "coproc cd sub", "coproc @", "noglob cd sub", "builtin cd sub",
+            "functions[swift]=:", "typeset 'functions[swift]=:'", "hash -p /usr/bin/true swift",
+            "case x in x) cd sub;; esac", "echo $(case x in x) echo ok;; esac) # ; @", "echo $((1+2))", "echo `@`",
+            "cat <<EOF\n@\nEOF\n", "cat <<'EOF'\n$(@)\nEOF\n", "cat <<EOF\n$(@)\nEOF\n", "echo '; @; '", "bash <<EOF\n@\nEOF\n",
+            "echo $'it\\'s; @; '", "[[ a && b ]]", "[[ a =~ (#|a) ]]", "if true {{ cd sub }}", "repeat 2 cd sub",
+            "echo 'cd sub' | sh", "swift build # it's @\n", "echo a;# it's; @\n"),
+        3: ("% && %", "%; %", "% || %", "% | %", "% & %", "%\n%", "% |& %", "( % )", "( %; % ) && %", "echo $(%)",
+            "echo \"a $(%) b\"", "{{ %; }}", "if %; then %; else %; fi", "for i in 1 2; do %; done", "! %",
+            "while %; do %; break; done", "cd sub && %", "cd {top}/sub && %", "% && cd sub && %", "%; cd link && %"),
+    }
+    WRAPPERS = ("", "", "", "A=1 ", "env A=1 ", "nohup ", "time ", "command ", "env -C {top}/sub ", "'A=1' ", "env -u X time -p ",
+                "nohup A=1 ", "$X ", "env $X ", "env -S 'A=1 nohup' ")
+    TOOLS = ("swift build --build-path ", "swift test --scratch-path=", "xcodebuild build -derivedDataPath ")
+    FOLDERS = ("out{0}", "out{0}", "{top}/out{0}", "../out{0}", "'a b/out{0}'", "link/../out{0}", "$X/out{0}", "sub\\ x/out{0}",
+               "\"$PWD\"/out{0}", "\"a\"/out{0}")
+    SAMPLES = 700
+
+    def sample(self, choice, top, count, depth=0, start=None):
+        """A random text, or one that begins with `start`. `count` has one item for each build in it."""
+        kind = choice((1, 2, 2, 2, 2) if depth > 2 else (1, 2, 2, 2, 3, 3, 3) if depth else (3,))
+        text = start or "".join(self.sample(choice, top, count, depth + 1) if part == "%" else part
+                                for part in re.split("(%)", choice(self.PARTS[kind]).format(top=top)))
+        if depth and choice(range(8)) == 0:
+            text = f"{choice(('sh', 'bash', 'zsh'))} -c {shlex.quote(text)}"
+        while "@" in text and "$@" not in text:
+            count.append(1)
+            build = choice(self.WRAPPERS).format(top=top) + choice(self.TOOLS) + choice(self.FOLDERS).format(len(count), top=top)
+            is_nested = text[:text.index("@")].count("'") % 2
+            text = text.replace("@", build.replace("'", "") if is_nested else build, 1)
+        return text
+
+    def test_only_received_paths_are_registered(self):
+        """Random texts run in real shells. A build may be missing only behind something that is conditional."""
+        for name in ("sub/sub x", "a b", "sub x", "far/sub", "far/away"):
+            (self.worktree / name).mkdir(parents=True)
+        (self.worktree / "link").symlink_to("far/away")
+        (self.worktree / "env.sh").write_text("cd sub\nswift() { :; }\n")
+        for name in ("swift", "xcodebuild"):
+            tool = self.tmp / "tools" / name
+            tool.write_text('#!/bin/sh\n{ pwd -P; printf "%s\\n" "$@"; echo; } >"$(mktemp "$SEEN/XXXXXXXX")"\n')
+
+        def run(job):
+            text, program, folder = job
+            folder.mkdir()
+            proc = subprocess.Popen([program, "-c", text], cwd=self.worktree, env={**os.environ, "SEEN": str(folder)},
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+            try:
+                proc.communicate(timeout=20)    # The end of its output is also the end of what runs in the background.
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
+                raise
+            calls = [file.read_text().splitlines() for file in folder.iterdir()]
+            return text, program, {paths.canonical(word.rpartition("=")[2], cwd) for cwd, *words in calls for word in words}
+
+        # Each part in front of a build, and random texts.
+        texts = [self.sample(random.Random(seed).choice, self.worktree, [], start=f"{part}{joint}@".format(top=self.worktree))
+                 for part in (*self.PARTS[1], *self.PARTS[2], *(text.replace("%", "cd sub") for text in self.PARTS[3]))
+                 for joint in ("\n", " && ", "; cd sub && ") for seed in range(2)]
+        texts += [self.sample(random.Random(seed).choice, self.worktree, []) for seed in range(self.SAMPLES)]
+        shells = [name for name in ("bash", "zsh") if shutil.which(name)]
+        jobs = [(text, name, self.tmp / f"calls-{index}-{name}") for index, text in enumerate(texts)
+                if self.certain(text)[0] for name in shells]
+        self.assertGreater(len(jobs), self.SAMPLES / 8)
+        wrong = []      # all of them, because one cause often has several examples
+        with ThreadPoolExecutor(4) as pool:
+            for text, name, received in pool.map(run, jobs):
+                for path in self.certain(text)[0]:
+                    number = path.rpartition("/")[2]
+                    others = [other for other in received if other.endswith("/" + number)]
+                    place = re.search(number + r"\b", text)
+                    # A command that writes into a pipe can also end because nobody reads it.
+                    is_conditional = (re.search(r"&&|\|\||\b(if|while|for)\b|set -e", text[:place.start()])
+                                      or " | " in text[place.end():])
+                    if path not in received and (others or not is_conditional):
+                        wrong.append(f"{name}: {path} is registered, but the tools got {others} from: {text}")
+        self.assertEqual(wrong, [])
 
     def test_names_that_cdpath_applies_to(self):
         for name in (".agents", "..x"):
@@ -1605,7 +1900,7 @@ class HookTests(Fixture):
                 self.assertEqual(len(self.observe(f"cd {name} && swift build --build-path {index}")[0]), 1, name)
 
     def test_gate_reads_what_it_read_before(self):
-        """The observer reads other words than the gate. This table holds the words of the gate before that."""
+        """The table holds the words of the gate before there was an observer."""
         test, there = ["swift", "test", "--build-path", "x"], str(self.worktree)
         table = [
             ("swift build # it's\ncd /tmp; swift test --build-path x", True,
@@ -1625,15 +1920,14 @@ class HookTests(Fixture):
             with self.subTest(command=command):
                 self.assertEqual(test_gate.expand_commands(command, there),
                                  [((self.worktree,), text, tokens, {}, "") for text, tokens in expected])
-                found = test_gate.evaluate_command(command, there)
-                found.pop("buildSegments", None)
-                self.assertEqual(found["allowed"], is_allowed)
-                with mock.patch.object(detect, "may_build", return_value=False):
-                    self.assertEqual(found, test_gate.evaluate_command(command, there))
-        # A problem that only the observer meets never reaches the decision.
-        for broken in ("echo it # it's\ncd ~nobody-here; swift build --build-path x",
-                       "xcrun --sdk macosx env -C ~nobody-here swift build --build-path x"):
-            self.assertTrue(test_gate.evaluate_command(broken, there)["allowed"], broken)
+                self.assertEqual(test_gate.evaluate_command(command, there)["allowed"], is_allowed)
+        # A problem of the observer never reaches the decision.
+        command = "swift build --build-path x"
+        found = test_gate.evaluate_command(command, there)
+        self.assertTrue(found.pop("buildSegments"))
+        with mock.patch.object(shell, "read", side_effect=RecursionError):
+            self.assertEqual(test_gate.evaluate_command(command, there), found)
+        self.assertTrue(test_gate.evaluate_command("xcrun --sdk macosx env -C ~nobody-here " + command, there)["allowed"])
 
     def test_builds_with_options_of_a_query(self):
         for index, command in enumerate((
@@ -1730,8 +2024,8 @@ class HookTests(Fixture):
     def test_delegate_builds(self):
         other = self.add_worktree("feat/child", "child")
         segments = [{"cwds": (other,), "contexts": [self.context(role="child-delegate", checkout=other)],
-                     "text": f"swift build --build-path {self.tmp}/c", "isLiteral": True, "isCwdProven": True,
-                     "tokens": ["swift", "build", "--build-path", f"{self.tmp}/c"]}]
+                     "directory": str(other), "isCertain": True,
+                     "words": [(word, True) for word in ("swift", "build", "--build-path", f"{self.tmp}/c")]}]
         self.assertIsNone(observe.record(segments))
         self.assertRegex(self.rows()[0]["role"], r"^swift-build-[0-9a-f]{8}$")
 
@@ -1964,7 +2258,7 @@ class AuditTests(DiskFixture):
                 report = self.audit()
                 self.assertEqual(self.found(report), {str(free): "active_output", str(inner): "active_output",
                                                       str(other): "awaiting_qa"})
-                self.assertTrue(report["complete"])
+                self.assertTrue(report["complete"])     # The content of its root has rows all the same.
                 self.assertEqual(report["notes"], [f"{self.git_dir()}: the ID of the build root is damaged"])
 
     def test_protection_of_one_task(self):
@@ -2006,6 +2300,19 @@ class AuditTests(DiskFixture):
         for path in records:
             self.assertEqual(len([note for note in report["notes"] if note.startswith(f"{path}: ")]), 1, path)
         self.assertEqual(len(report["notes"]), len(records) + 1)
+        for path in records:
+            path.unlink()
+        self.register(row(kept))
+        self.assertEqual((self.audit()["complete"], self.audit()["notes"]), (True, []))
+        for path, record in [*records.items(), (self.state_file(), {}), (self.root / paths.MARKER, {})]:
+            before = path.read_bytes() if path.exists() else None
+            path.write_text(json.dumps(record))
+            with self.subTest(path=path):
+                report = self.audit()
+                self.assertEqual((report["complete"], report["totals"]["partial"]), (False, True))
+                self.assertIn(str(path if path.suffix == ".json" and path.name != paths.MARKER else self.root),
+                              " ".join(report["notes"]))
+            path.unlink() if before is None else path.write_bytes(before)
 
     def test_unreadable_folders(self):
         self.edit(lambda data: data.update(stage="completed"))
@@ -2019,6 +2326,7 @@ class AuditTests(DiskFixture):
         report = self.audit()
         self.assertEqual(self.found(report), {str(self.worktree): "awaiting_qa"})
         self.assertEqual(sorted(note.split(": ")[0] for note in report["notes"]), sorted(map(str, folders)))
+        self.assertFalse(report["complete"])
 
     def test_folder_that_disappears(self):
         self.edit(lambda data: data.update(stage="completed"))

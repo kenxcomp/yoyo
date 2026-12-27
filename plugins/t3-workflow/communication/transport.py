@@ -349,12 +349,17 @@ def deliver_worker_wake(repo, *, group_id, task_id, receipt_id, receipt_digest, 
     if enabled and sender is None:
         tinfo = probe_transport()
         enabled, reason = tinfo["available"], tinfo.get("reason")
-    if wake_kind == "cleanup":
-        # The probe takes time. A wake for a receipt that is refused after this check does no harm, because the
-        # settlement reads only the active receipt.
+
+    def is_refused():
+        """Whether a cleanup receipt was refused in the meantime. The probe and the send take time."""
+        if wake_kind != "cleanup":
+            return False
         current = resolve_receipt_wake(repo, group, receipt_id, expected_task_id=task_id)
-        if current is None or current["receiptDigest"] != receipt_digest:
-            return superseded
+        return current is None or current["receiptDigest"] != receipt_digest
+
+    # A wake that is already on its way does no harm, because the settlement reads only the active receipt.
+    if is_refused():
+        return superseded
     if not enabled:
         return {
             "status": "fallback_host_call", "delivered": False, "reason": reason,
@@ -378,6 +383,8 @@ def deliver_worker_wake(repo, *, group_id, task_id, receipt_id, receipt_digest, 
             "clientRequestId": wake_obj["clientRequestId"],
             "hostCall": wake_obj["hostCall"], "ackCommand": wake_obj["ackCommand"],
         }
+    if is_refused():
+        return superseded
     return {
         "status": "fallback_host_call", "delivered": False, "reason": detail, "epoch": epoch,
         "clientRequestId": wake_obj["clientRequestId"],

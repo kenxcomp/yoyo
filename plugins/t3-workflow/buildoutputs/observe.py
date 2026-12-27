@@ -9,6 +9,8 @@ from . import detect, paths, register
 
 PREFIX = "[T3_BUILD_OUTPUT]"
 MAX_MESSAGES = 5
+_UNCERTAIN = ("The command cannot be read with certainty, so no folder is registered for its build. "
+              "Run the build as a command of its own.")
 
 
 def _command(seen):
@@ -92,10 +94,12 @@ def record(segments):
     end = time.monotonic() + register.HOOK_SECONDS
     tasks, found = {}, []
     for segment in segments:
-        cwds, policy = segment["cwds"], (segment["contexts"][0] or {}).get("policy") or {}
-        builds = detect.observe(segment["tokens"], detect.words(segment["text"]) if segment["isLiteral"] else None,
-                                cwds[0] if segment["isCwdProven"] and len(cwds) == 1 else None,
-                                policy.get("customRunners", ()))
+        words, policy = segment["words"], (segment["contexts"][0] or {}).get("policy") or {}
+        builds = detect.observe(words, segment["directory"], policy.get("customRunners", ()))
+        if not segment["isCertain"]:
+            if (builds or not words) and any(map(register.output_context, segment["contexts"], segment["cwds"])):
+                found.append(_UNCERTAIN)
+            continue
         context = _task(segment) if builds else None
         if context is None:
             continue

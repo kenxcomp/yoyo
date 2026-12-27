@@ -53,7 +53,8 @@ New package `buildoutputs/`, each file under 500 lines:
 | Module | Responsibility |
 |---|---|
 | `paths.py` | Managed root, marker, canonical paths, protected targets, key of an output |
-| `detect.py` | Command segment to output observations, without side effects |
+| `shell.py` | Shell text to the commands that reach a tool, with their words and directory. Everything outside a small part of the language makes the text unreadable |
+| `detect.py` | One command to output observations, without side effects |
 | `register.py` | Bounded state write and warnings, for hook, wrapper and `build-root` |
 | `scan.py` | Allocated sizes in a supervised child process |
 | `reconcile.py` | Registry, receipt and disk to findings, and the deletion verdict per row |
@@ -61,7 +62,7 @@ New package `buildoutputs/`, each file under 500 lines:
 
 The state machine of the correction goes into a new `communication/cleanup_correction.py`, because `group_receipts.py` already has 612 lines.
 
-The package does not import `policy`. Hook, wrapper and `t3-flow.py build-root` call `discover_context` and pass its result to one function, `register.output_context`. It returns this context, or the result of the lookup in 4.4 for a completed host. There is no service, plugin interface or additional store.
+The package does not import `policy`. Hook, wrapper and `t3-flow.py build-root` call `discover_context` and pass its result to one function, `register.output_context`. It returns this context, or the result of the lookup in 4.4 for a completed host. There is no service, plugin interface or additional store. Only the cleanup of a cross-repo task leaves one small mark in its worktree (4.4).
 
 | Fact | Owner |
 |---|---|
@@ -123,6 +124,9 @@ A second new command, `ensure-build-root-id`, writes `buildRootId` once into a s
 | Anything else | Refuses and names `--renew`. It never adopts the content |
 | A folder of the key that is, contains or lies in registered evidence | Refuses a cache in it and names another role |
 | A folder of the key that a symlink leads out of the root | Refuses it |
+| A folder whose row is `cleaned` or `retained` | Creates nothing and names `--reopen` |
+
+After its write, `build-root` reads the state again. If another process has registered evidence in the same place in the meantime, a cache request is refused.
 
 `--renew` writes a new ID and registers the old root as an unclassified row, so settlement still asks for an explanation.
 
@@ -174,8 +178,8 @@ Everything that is not deleted is retained with a reason. The hook gives `class:
 | `swift build`, `swift test` | `--build-path`, `--scratch-path` | `other` |
 | Recognized build and test scripts | The flags above and `--output-dir` | `test-output`, always without `class` |
 
-6. Relative values resolve against the working directory of the segment. If several directories are possible, nothing is registered. The same holds after anything that can change how the shell reads the rest of the command: a function, `trap`, `alias`, a shell option, `eval`, `source` or `CDPATH`. The observer reads the command without its comments. The gate still reads the original text, so its decision does not change. For a path that does not exist yet, the existing prefix is resolved and the rest is normalized.
-7. **No expansion.** The observer cannot know the variables of the shell at the moment a segment runs, so it never expands anything. In shell text, a value is registered only if it is fully literal: the raw segment contains no unquoted `~` at its start or after `=`, no `$` or backtick outside single quotes, and no unquoted glob, brace or history character. Quotes and escapes that only protect literal characters are removed as the shell does. For nested shell text, such as the argument of `sh -c`, the rule applies to every layer: the argument must itself be fully literal in the raw text of the outer layer, before the classifier removes its quotes, and then the same rule judges the inner text. If a layer cannot be proven, its content registers nothing. Every other value registers nothing and gives one warning, which asks for the literal path that `build-root` prints. In the form `run -- <arguments>` and in a managed run, no shell is involved, so every argument is literal.
+6. The observer has its own reader (`shell.py`). The gate must find every command that might run, and the observer may use only what certainly reaches a tool in this form. A construct outside the known part of the language, such as a function, `case`, `coproc` or a backtick, makes the whole text unreadable. Then nothing is registered and no root is created. If the text names a path flag, one warning asks to run the build as a command of its own. After a command that can change what later words mean (`eval`, `source`, `trap`, `alias`, a shell option, a use of `CDPATH`, a command name that is not literal), no later command in this shell or in a shell started from it is certain, also with an absolute path. Relative values resolve against the proven directory. Only `cd DIR &&` with one literal argument moves it, and only for what follows with `&&` and `|`. Every other change of the directory and every keyword ends the proof. A subshell starts with a copy. With an unproven directory, an absolute path is registered only if all places that the gate has found belong to one task. For a path that does not exist yet, the existing prefix is resolved and the rest is normalized. The reader does not predict whether a command is reached: a condition, an earlier failure or `exit` can still prevent it. The row then names a path that does not exist, and settlement accepts that as absent.
+7. **No expansion.** The observer cannot know the variables of the shell at the moment a segment runs, so it never expands anything. In shell text, a value is registered only if it is fully literal: the raw segment contains no unquoted `~` at its start or after `=`, no `$` or backtick outside single quotes, and no unquoted glob, brace or history character. Quotes and escapes that only protect literal characters are removed as the shell does. For nested shell text, such as the argument of `sh -c`, the rule applies to every layer: the argument must itself be fully literal in the raw text of the outer layer, before the classifier removes its quotes, and then the same rule judges the inner text. If a layer is not literal, its content is not read, and it gives the warning of step 6 if it names a path flag. Every other value that is not literal registers nothing and gives one warning, which asks for the literal path that `build-root` prints. In the form `run -- <arguments>` and in a managed run, no shell is involved, so every argument is literal.
 8. The row gets the class of 3.5 and the key of 3.3. If the state that was already read contains the path, no process starts.
 
 ### 4.2 Targets that are never registered
@@ -197,7 +201,8 @@ Everything that is not deleted is retained with a reason. The hook gives `class:
 `discover_context` stays unchanged, so the test gate still releases the worktree. A second lookup in `register.output_context`, used only for build outputs, accepts the direct host state when all of these hold:
 
 - the stage is `completed`, and `worktreeRoot` and `taskBranch` match,
-- no `cleanupIntent` exists for this worktree in a group record, whether open or settled. The records of other repositories with T3 worktrees count too, because a cross-repo task has its cleanup there. An unreadable one there is skipped,
+- no local `cleanupIntent` exists for this worktree in a group record of this repository, whether open or settled. The same path on a linked machine is another worktree,
+- no cleanup of a cross-repo task has started. Its intent is in the dispatching repository, which can be anywhere on the disk. So `freeze-cleanup` writes a mark for a declared target on this machine into the Git directory of the target worktree, with `createdAt` and `buildRootId` of its state. The mark counts only for this generation. If it cannot be written, the cleanup goes on, because the settlement still finds late outputs,
 - no unfinished confirmed retirement exists in this repository.
 
 It then registers and warns as usual. If one of these records cannot be read, it registers nothing. `cleaned-up` and unmanaged workspaces see no activity.
@@ -250,8 +255,9 @@ A row is **accounted for** by a receipt entry, or by a finished disposition toge
 | `unexplained_directory` | Unexplained content in the proven root reaches 50,000,000 allocated bytes, in one direct child or in several smaller ones together |
 | `scan_incomplete` | A path could not be examined within the limit and has no `retained` entry. If the root itself could not be listed, the path is the root |
 
-- The root scan runs for every local receipt, also for an old one. This covers S4 and S6. It also runs if a `retained` entry accounts for the root. It then gives no finding, but the check is `verified` only if the scan was complete.
-- A registered path or receipt entry explains its own tree only. For a parent of a registered path, the remaining content is measured without that path. A `retained` entry for the root itself accounts for everything in it, including registered rows, which must then say `retained`.
+- What was examined and what is accounted for are independent. The root scan runs for every local receipt, also for an old one, and covers each direct child of the proven root that no row below the root covers. This covers S4 and S6. A receipt entry never removes anything from the scan. A `retained` entry inside a child gets a size of its own, which is left out of the size of the child. The check is `verified` only if every examination was complete.
+- A finding in the root is accounted for by a `retained` entry for the root or the child, or by a registered row for one of them. A path outside the root, registered or not, accounts for nothing in it. A registered path explains its own tree only, so the rest of its parent is measured without it. A `retained` entry for the root also covers the registered rows in it, which must then say `retained`.
+- A path exists if an entry is on the disk at that place, also a link that leads nowhere. Evidence behind such a link counts as removed.
 - Evidence never needs deletion or a receipt entry. If evidence is gone, the Worker sets its row to `cleaned`, and the check is `unverified` with the reason `evidence_removed`, so the user learns about it.
 - A busy or locked cache is accepted as `retained` with its reason.
 - Entries for paths that are neither registered nor in the proven root are not read. They are listed as unverified.
@@ -268,9 +274,9 @@ A row is **accounted for** by a receipt entry, or by a finished disposition toge
 - The registry digest covers `ownership.buildOutputs`, `buildRootId`, `createdAt` and the marker. The state file is read again under both locks. A difference returns `action: "retry_settle"` and writes nothing.
 - **Order of the locks:** first the lock file of the state script, for at most 2 seconds, then the group lock with its usual limit, then the receipt lock. The state lock is released after the group record is written. Every write of the state is therefore either seen by the comparison or happens after the settlement. If a lock is busy, the answer is `retry_settle`. Existing code that holds a group or task lock and calls the state script cannot cause a deadlock, because `settle-cleanup` gives up after its limit. Nothing is measured while the locks are held.
 - The scan runs in a child process with its own process group (`scan.py`). It sends one line per finished item. After 10 seconds the parent stops reading, kills the group without waiting for it, and treats everything without a result as unfinished. A blocked system call therefore cannot hold the command.
-- **Too many outputs.** The settlement itself counts the entries that a complete receipt needs at least: one for each registered path outside the managed root that is not evidence and is not verified to be absent (a path without a result counts), and one for the managed root if it needs any, also if the receipt already has it. Only if this number is above 4096, and every finding left is `missing_disposition` or `scan_incomplete` for a registered path outside the managed root whose row says `retained`, does the task settle as `unverified` with the reason `too_many_outputs`, the count and the number of unfinished measurements. Every other finding, above all `row_mismatch` and everything about the managed root, still opens a correction. No row can stay `active` in this way, and nothing that could be reported is skipped.
+- **Too many outputs.** The settlement itself counts the entries that a complete receipt needs at least: one for each registered path outside the managed root that is not evidence and is not verified to be absent (a path without a result counts), and one for the managed root if it needs any, also if the receipt already has it. Only if this number is above 4096, and every finding left is `missing_disposition` or `scan_incomplete` for a registered path outside the managed root whose row says `retained`, does the task settle as `unverified` with the reason `too_many_outputs`, the count and the number of unfinished measurements. Every other finding, above all `row_mismatch` and everything about the managed root, still opens a correction. No row can stay `active` in this way, and nothing that could be reported is skipped. The draft uses the same count. If not everything fits, required entries come before paths that are already gone, and the root gets an entry only if it needs one or there is room.
 
-`buildOutputCheck` holds `status` (`verified`, `unverified`, `skipped`), reason, receipt digest, time and `stateId`, the `buildRootId` of the state that was compared under the state lock. The last one is missing if that state has no ID or could not be read. Unverified entries, an explained but unproven root and unfinished items give `unverified`. The answer of `settle-cleanup` repeats it, and the Dispatcher includes every status other than `verified` in the settlement milestone.
+`buildOutputCheck` holds `status` (`verified`, `unverified`, `skipped`), reason, receipt digest, time and `stateId`, the `buildRootId` of the state that was compared under the state lock. The last one is missing if that state has no ID or could not be read. Unverified entries, an explained but unproven root and every examination that was not complete give `unverified`, also if an entry accounts for the path. The answer of `settle-cleanup` repeats it, and the Dispatcher includes every status other than `verified` in the settlement milestone.
 
 ### 5.4 Correction
 
@@ -298,7 +304,7 @@ In a refusal in progress, the next `settle-cleanup` restores the active name und
 
 If the refused run left no receipt, there is nothing to rename. Its history row then has `receiptDigest: null`, and everything else is the same.
 
-`communication/transport.py` `deliver_worker_wake` gets one new rule: for the kind `cleanup`, a missing active receipt gives the status `superseded` without a host call. Today it rebuilds the wake from the arguments of its caller. If the active receipt is a newer one, the existing code already uses its digest. A process that is paused after this check can still send one old wake. The Dispatcher then repeats `settle-cleanup` and gets the same correction, so this has no effect.
+`communication/transport.py` `deliver_worker_wake` gets one new rule: for the kind `cleanup`, a missing active receipt gives the status `superseded` without a host call. Today it rebuilds the wake from the arguments of its caller. If the active receipt is a newer one, the existing code already uses its digest. It checks again after the transport probe, and after a failed send before it returns the arguments for a manual one. A process that is paused after such a check can still send one old wake. The Dispatcher then repeats `settle-cleanup` and gets the same correction, so this has no effect.
 
 The message carries the existing bind header, path, code and size of each finding, the allowed next steps, the attempt number, the schema of the list and the absolute path of the current `t3-flow.py`. A Worker with an older skill text can follow it.
 
@@ -403,7 +409,7 @@ A first cleanup run that ends without any receipt gives the same error as today.
 }
 ```
 
-Text and JSON are rendered from the same result. Damaged, foreign and unreadable items give a note for that item only.
+Text and JSON are rendered from the same result. Damaged, foreign and unreadable items give a note for that item only. If such an item can hold rows that are now missing, the totals are partial. Discovery reports this next to its notes, so a note that is only information does not change it.
 
 ## 7. Changes to existing files
 

@@ -15,6 +15,7 @@ from .state import common
 GROUPS_DIR_NAME = "t3-project-groups-v1"
 DEFAULT_REFRESH_THRESHOLD = 12
 VALID_TRANSPORT_MODES = ("local-v2", "local-direct-legacy", "remote-legacy", "non-shared-legacy")
+LOCAL_MODES = VALID_TRANSPORT_MODES[:2]
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 STREAM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 PR_PREFIX_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,64}$")

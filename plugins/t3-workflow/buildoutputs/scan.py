@@ -125,6 +125,16 @@ class Scanner:
 
 
 # ---- child ----
+def _is_there(path):
+    try:
+        os.lstat(path)
+    except OSError as exc:
+        if exc.errno not in _ABSENT:
+            raise
+        return False
+    return True
+
+
 class Reader:
     """The operations of the child. Every method is one kind of request."""
 
@@ -136,16 +146,11 @@ class Reader:
 
     @staticmethod
     def probe(path):
-        """The resolved path and what is there."""
+        """The resolved path, whether something is at this place, also a link that leads nowhere, and whether something
+        is where it leads."""
         real = os.path.realpath(path)
-        found = {"path": real, "exists": True, "directory": False, "link": real != os.path.normpath(path)}
-        try:
-            info = os.lstat(real)
-        except OSError as exc:
-            if exc.errno not in _ABSENT:
-                raise
-            return {**found, "exists": False}
-        return {**found, "directory": stat.S_ISDIR(info.st_mode)}
+        return {"path": real, "exists": _is_there(Reader.resolve(path)), "target": _is_there(real),
+                "link": real != os.path.normpath(path)}
 
     @staticmethod
     def resolve(path):
@@ -216,6 +221,8 @@ class Reader:
 
         def count(item, device=None):
             nonlocal total, complete
+            if item in skipped_paths:
+                return None
             try:
                 info = os.lstat(item)
             except OSError as exc:
@@ -223,8 +230,7 @@ class Reader:
                 return None
             identity = (info.st_dev, info.st_ino)
             is_folder = stat.S_ISDIR(info.st_mode)
-            if (item in skipped_paths or is_folder and identity in skipped_folders
-                    or device is not None and info.st_dev != device):
+            if is_folder and identity in skipped_folders or device is not None and info.st_dev != device:
                 return None
             if is_folder or info.st_nlink > 1:
                 if identity in seen:
