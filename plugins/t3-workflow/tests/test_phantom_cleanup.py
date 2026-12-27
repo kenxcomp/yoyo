@@ -193,7 +193,7 @@ class PhantomCleanup(ObservationFixture):
         self.assertEqual(len(self.rows(path=project)), len(self.rows(path=signature)) + 1)
         age(fresh, 25)
         unknown = fresh / "unexpected"
-        unknown.touch()
+        unknown.touch(mode=0o600)
         self.assertEqual(self.cleanup_report("--project", project.name, "--apply")["kept"][0]["reason"], "unknown-entry")
         unknown.unlink()
         self.assertEqual(self.cleanup_report("--project", project.name, "--apply")["counts"]["removed"], 2)
