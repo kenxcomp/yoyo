@@ -75,9 +75,9 @@ TEXT = {
                   ("执行 Agent", "各阶段技能 / Worker"), ("本机数据", "面板 · 状态 · 统计")],
         "L_panel": "打开面板并保存", "L_writer": "唯一写入", "L_metrics": "读取本机统计",
         "legend": ["用户操作", "主窗口统筹", "后台调度", "执行阶段", "本机数据", "主流程", "数据读写 / 可选路径", "决策门"],
-        "note": "三个插件的技能也可单独调用，不经过统筹：例如在功能分支直接运行 `/t3-cr-loop`，或在有 `.trellis/` 的项目里运行 `/t3-tri-plan`。",
+        "note": "三个插件的技能也可单独调用，不经过统筹：例如在功能分支直接运行 `/t3-cr-loop`，或在有 `.trellis/` 的项目里运行 `/t3-tri-plan`。同时有多个统筹时，可选用 `/t3-kerrigan` 在一个线程里集中跟进。",
         "nodes": {
-            "u1": ("安装 Yoyo", "克隆仓库，逐个运行 3 个插件的 `install-skills.sh`，`--check` 得到 13 行 OK，再 Restart agent session"),
+            "u1": ("安装 Yoyo", "克隆仓库，逐个运行 3 个插件的 `install-skills.sh`，`--check` 得到 15 行 OK，再 Restart agent session"),
             "u2": ("配置模型", "输入 `/t3-model-settings`，为各角色选模型和推理强度"),
             "s1": ("模型设置面板", "15 角色 × 4 范围（全局 / 项目 / 项目组 / 任务）与命名预设，只监听本机回环"),
             "u3": ("发起任务", "用 `/t3-branch-coordinator` 描述需求；或在外部 Agent 用 `/t3-handoff` 交接定稿设计"),
@@ -116,9 +116,9 @@ TEXT = {
                   ("Execution agents", "stage skills / workers"), ("Local data", "panel · state · metrics")],
         "L_panel": "open panel, save", "L_writer": "sole writer", "L_metrics": "read local metrics",
         "legend": ["Your actions", "Main window", "Background dispatch", "Stage execution", "Local data", "Main flow", "Data or optional path", "Decision gate"],
-        "note": "Each plugin's skills also run on their own without the coordinator, for example `/t3-cr-loop` on a feature branch or `/t3-tri-plan` in a project with `.trellis/`.",
+        "note": "Each plugin's skills also run on their own without the coordinator, for example `/t3-cr-loop` on a feature branch or `/t3-tri-plan` in a project with `.trellis/`. With several coordinators, the optional `/t3-kerrigan` follows them all in one thread.",
         "nodes": {
-            "u1": ("Install Yoyo", "Clone the repo, run `install-skills.sh` for all 3 plugins, get 13 OK lines from `--check`, then Restart agent session"),
+            "u1": ("Install Yoyo", "Clone the repo, run `install-skills.sh` for all 3 plugins, get 15 OK lines from `--check`, then Restart agent session"),
             "u2": ("Set models", "Run `/t3-model-settings` and pick a model and effort for each role"),
             "s1": ("Model settings panel", "15 roles × 4 scopes (global / project / group / task) and named presets, loopback only"),
             "u3": ("Start a task", "Describe it to `/t3-branch-coordinator`, or hand off a finished design from another agent with `/t3-handoff`"),

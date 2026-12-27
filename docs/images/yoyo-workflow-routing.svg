@@ -1,15 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1304" viewBox="0 0 1280 1304" role="img" aria-labelledby="yoyo-title yoyo-desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1416" viewBox="0 0 1280 1416" role="img" aria-labelledby="yoyo-title yoyo-desc">
 <title id="yoyo-title">一个任务如何在 Yoyo 中流转</title>
-<desc id="yoyo-desc">3 个插件，13 个技能。可以从任一技能开始，也可以交给项目组（自由主窗口 + 后台调度器）编排各阶段。</desc>
+<desc id="yoyo-desc">3 个插件，15 个技能。可以从任一技能开始，也可以交给项目组（自由主窗口 + 后台调度器）编排各阶段。</desc>
 <style>.s{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif}.m{font-family:ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', monospace}</style>
 <defs><pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="8" cy="8" r="1.05" fill="#2a2c34"/></pattern><pattern id="grid2" width="8" height="8" patternUnits="userSpaceOnUse"><circle cx="4" cy="4" r="0.9" fill="#26272e"/></pattern><radialGradient id="glow" cx="0.85" cy="0.1" r="0.6"><stop offset="0" stop-color="#c9ff5c" stop-opacity="0.07"/><stop offset="1" stop-color="#c9ff5c" stop-opacity="0"/></radialGradient>
 <marker id="ar-lime" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L10,5 L0,10 L2.6,5 Z" fill="#c9ff5c"/></marker>
 <marker id="ar-indigo" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L10,5 L0,10 L2.6,5 Z" fill="#8f82ff"/></marker>
 <marker id="ar-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L10,5 L0,10 L2.6,5 Z" fill="#ffd27a"/></marker>
 </defs>
-<rect x="0.5" y="0.5" width="1279" height="1303" rx="26" fill="#16171d" stroke="#34363f"/>
-<rect x="0.5" y="0.5" width="1279" height="1303" rx="26" fill="url(#grid)"/>
-<rect x="0.5" y="0.5" width="1279" height="1303" rx="26" fill="url(#glow)"/>
+<rect x="0.5" y="0.5" width="1279" height="1415" rx="26" fill="#16171d" stroke="#34363f"/>
+<rect x="0.5" y="0.5" width="1279" height="1415" rx="26" fill="url(#grid)"/>
+<rect x="0.5" y="0.5" width="1279" height="1415" rx="26" fill="url(#glow)"/>
 <circle cx="60" cy="44" r="2.1" fill="#c9ff5c" opacity="0.95"/>
 <circle cx="66" cy="44" r="2.1" fill="#41434e"/>
 <circle cx="72" cy="44" r="2.1" fill="#c9ff5c" opacity="0.95"/>
@@ -21,7 +21,7 @@
 <circle cx="72" cy="56" r="2.1" fill="#c9ff5c" opacity="0.95"/>
 <text x="86" y="57" class="m" font-size="13" fill="#c9ff5c" font-weight="600" text-anchor="start" letter-spacing="2.4">YOYO · 工作流路由图</text>
 <text x="60" y="100" class="s" font-size="32" fill="#f3f3ef" font-weight="700" text-anchor="start">一个任务如何在 Yoyo 中流转</text>
-<text x="60" y="132" class="s" font-size="15.5" fill="#a5a7b2" font-weight="400" text-anchor="start">3 个插件，13 个技能。可以从任一技能开始，也可以交给项目组（自由主窗口 + 后台调度器）编排各阶段。</text>
+<text x="60" y="132" class="s" font-size="15.5" fill="#a5a7b2" font-weight="400" text-anchor="start">3 个插件，15 个技能。可以从任一技能开始，也可以交给项目组（自由主窗口 + 后台调度器）编排各阶段。</text>
 <line x1="856" y1="92" x2="882" y2="92" stroke="#c9ff5c" stroke-width="2.4" marker-end="url(#ar-lime)"/>
 <text x="896" y="97" class="s" font-size="13.5" fill="#f3f3ef" font-weight="400" text-anchor="start">路由路径</text>
 <line x1="1078" y1="92" x2="1102" y2="92" stroke="#8f82ff" stroke-width="3.4" stroke-dasharray="0.01 8" stroke-linecap="round" marker-end="url(#ar-indigo)"/>
@@ -234,236 +234,258 @@
 <rect x="60" y="351" width="26" height="18" rx="4" fill="#22232a" stroke="#41434e"/>
 <text x="73" y="365" class="m" font-size="11.5" fill="#c9ff5c" font-weight="700" text-anchor="middle">02</text>
 <text x="96" y="365" class="s" font-size="12.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="1.5">项目组 · 主窗口与后台调度器</text>
-<rect x="60" y="380" width="912" height="146" rx="14" fill="#1d1e24" stroke="#41434e" stroke-width="1"/>
-<rect x="60" y="380" width="5" height="146" rx="2.5" fill="#c9ff5c"/>
-<circle cx="84" cy="402" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<circle cx="90" cy="402" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<circle cx="96" cy="402" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<circle cx="84" cy="408" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<circle cx="90" cy="408" r="2.1" fill="#41434e"/>
-<circle cx="96" cy="408" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<circle cx="84" cy="414" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<circle cx="90" cy="414" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<circle cx="96" cy="414" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<text x="108" y="414" class="m" font-size="19.5" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-branch-coordinator</text>
-<rect x="386" y="398" width="94" height="20" rx="10.0" fill="#c9ff5c14" stroke="#c9ff5c" stroke-opacity="0.75"/>
-<text x="433" y="411.78" class="m" font-size="10.5" fill="#c9ff5c" font-weight="600" text-anchor="middle" letter-spacing="0.5">自由主窗口</text>
-<text x="84" y="440" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">任意分支建组/接管，需求访谈、UI 签收与确认卡片</text>
-<text x="84" y="460" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">承载模型设置、Autonomous 策略与审计，绝不直写 flow</text>
-<path d="M91,477.5 L97.5,484 L91,490.5 L84.5,484 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
-<text x="106" y="489" class="s" font-size="13" fill="#ffd27a" font-weight="400" text-anchor="start">改动 UI → 双模型出图，已交接定稿则跳过</text>
-<rect x="87.5" y="504.5" width="7" height="7" rx="1.5" fill="#8f82ff"/>
-<text x="106" y="513" class="s" font-size="13" fill="#8f82ff" font-weight="400" text-anchor="start">对等询问 ⇄ 另一个活跃的统筹线程 · 1 跳</text>
-<line x1="556" y1="396" x2="556" y2="512" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 6" stroke-linecap="round"/>
-<text x="578" y="410" class="m" font-size="11.5" fill="#c9ff5c" font-weight="600" text-anchor="start" letter-spacing="1.4">任务档位</text>
-<rect x="578.0" y="422" width="87.0" height="28" rx="8" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.8"/>
-<circle cx="592.0" cy="436" r="3" fill="#8f82ff"/>
-<text x="601.0" y="441" class="s" font-size="13" fill="#f3f3ef" font-weight="600" text-anchor="start">Direct</text>
-<rect x="673.0" y="422" width="87.0" height="28" rx="8" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.8"/>
-<circle cx="687.0" cy="436" r="3" fill="#8f82ff"/>
-<text x="696.0" y="441" class="s" font-size="13" fill="#f3f3ef" font-weight="600" text-anchor="start">Standard</text>
-<rect x="768.0" y="422" width="87.0" height="28" rx="8" fill="#c9ff5c1a" stroke="#c9ff5c" stroke-opacity="0.8"/>
-<circle cx="782.0" cy="436" r="3" fill="#c9ff5c"/>
-<text x="791.0" y="441" class="s" font-size="13" fill="#f3f3ef" font-weight="600" text-anchor="start">Deep</text>
-<rect x="863.0" y="422" width="87.0" height="28" rx="8" fill="#c9ff5c1a" stroke="#c9ff5c" stroke-opacity="0.8"/>
-<circle cx="877.0" cy="436" r="3" fill="#c9ff5c"/>
-<text x="886.0" y="441" class="s" font-size="13" fill="#f3f3ef" font-weight="600" text-anchor="start">Critical</text>
-<rect x="578" y="460" width="372" height="28" rx="8" fill="none" stroke="#7c7f8b" stroke-dasharray="4 4"/>
-<circle cx="592" cy="474" r="3" fill="none" stroke="#7c7f8b" stroke-width="1.5"/>
-<text x="604" y="479" class="s" font-size="13" fill="#a5a7b2" font-weight="400" text-anchor="start">Auto · 影子建议，不改变实际路由</text>
-<path d="M270,526 L270,572" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
-<circle cx="270" cy="526" r="4.2" fill="#16171d" stroke="#c9ff5c" stroke-width="2"/>
-<text x="284" y="554" class="m" font-size="12" fill="#c9ff5c" font-weight="500" text-anchor="start">强契约命令 · group-command / outbox[]</text>
-<path d="M620,572 L620,526" fill="none" stroke="#ffd27a" stroke-width="2.4" stroke-dasharray="4 4" stroke-linejoin="round" marker-end="url(#ar-amber)"/>
-<path d="M620,542.5 L625.5,548 L620,553.5 L614.5,548 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
-<text x="634" y="554" class="s" font-size="12" fill="#ffd27a" font-weight="400" text-anchor="start">决策门回传 · 终态通知不回复</text>
-<rect x="60" y="572" width="912" height="100" rx="14" fill="#1d1e24" stroke="#8f82ff" stroke-opacity="0.7" stroke-width="1.2"/>
-<rect x="60" y="572" width="5" height="100" rx="2.5" fill="#8f82ff"/>
-<circle cx="84" cy="594" r="2.1" fill="#8f82ff" opacity="0.95"/>
-<circle cx="90" cy="594" r="2.1" fill="#41434e"/>
-<circle cx="96" cy="594" r="2.1" fill="#8f82ff" opacity="0.95"/>
-<circle cx="84" cy="600" r="2.1" fill="#41434e"/>
-<circle cx="90" cy="600" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<circle cx="96" cy="600" r="2.1" fill="#41434e"/>
-<circle cx="84" cy="606" r="2.1" fill="#8f82ff" opacity="0.95"/>
-<circle cx="90" cy="606" r="2.1" fill="#41434e"/>
-<circle cx="96" cy="606" r="2.1" fill="#8f82ff" opacity="0.95"/>
-<text x="108" y="606" class="m" font-size="19" fill="#f3f3ef" font-weight="700" text-anchor="start">t3-branch-dispatcher</text>
-<rect x="356" y="590" width="94" height="20" rx="10.0" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.75"/>
-<text x="403" y="603.78" class="m" font-size="10.5" fill="#8f82ff" font-weight="600" text-anchor="middle" letter-spacing="0.5">后台调度</text>
-<rect x="462" y="590" width="138" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
-<text x="531" y="603.78" class="m" font-size="10.5" fill="#a5a7b2" font-weight="600" text-anchor="middle">SINGLE WRITER · V2</text>
-<text x="84" y="634" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">分组 t3-flow-v1 v2 唯一写入者 · 独占 HOST 批次与阶段静默推进</text>
-<text x="84" y="656" class="s" font-size="13.5" fill="#7c7f8b" font-weight="400" text-anchor="start">纯磁盘双轨围栏 · receipts/ 旁路回执 · pr.merge 实时闸门与收尾</text>
-<text x="1020" y="490" class="s" font-size="14" fill="#8f82ff" font-weight="400" text-anchor="start">单独运行某个阶段，</text>
-<text x="1020" y="511" class="s" font-size="14" fill="#8f82ff" font-weight="400" text-anchor="start">无需经过项目组</text>
-<path d="M340,322 L340,380" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<rect x="60" y="380" width="258" height="72" rx="14" fill="#1d1e24" stroke="#c9ff5c" stroke-opacity="0.55" stroke-width="1"/>
+<text x="84" y="411" class="s" font-size="17" fill="#f3f3ef" font-weight="700" text-anchor="start">用户</text>
+<text x="84" y="434" class="s" font-size="13" fill="#a5a7b2" font-weight="400" text-anchor="start">随时直接与任一统筹线程对话</text>
+<rect x="362" y="380" width="260" height="72" rx="14" fill="#1d1e24" stroke="#8f82ff" stroke-opacity="0.8" stroke-width="1.2" stroke-dasharray="5 4"/>
+<circle cx="386" cy="402" r="2.1" fill="#8f82ff" opacity="0.95"/>
+<circle cx="392" cy="402" r="2.1" fill="#8f82ff" opacity="0.95"/>
+<circle cx="398" cy="402" r="2.1" fill="#8f82ff" opacity="0.95"/>
+<circle cx="386" cy="408" r="2.1" fill="#8f82ff" opacity="0.95"/>
+<circle cx="392" cy="408" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<circle cx="398" cy="408" r="2.1" fill="#8f82ff" opacity="0.95"/>
+<circle cx="386" cy="414" r="2.1" fill="#8f82ff" opacity="0.95"/>
+<circle cx="392" cy="414" r="2.1" fill="#8f82ff" opacity="0.95"/>
+<circle cx="398" cy="414" r="2.1" fill="#8f82ff" opacity="0.95"/>
+<text x="408" y="413" class="m" font-size="15" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-kerrigan</text>
+<rect x="536" y="398" width="72" height="20" rx="10" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.75"/>
+<text x="572" y="411.8" class="m" font-size="10.5" fill="#8f82ff" font-weight="600" text-anchor="middle" letter-spacing="0.5">可选</text>
+<text x="384" y="437" class="s" font-size="12.5" fill="#8f82ff" font-weight="400" text-anchor="start">Kerrigan（可选）· 汇总所有统筹线程</text>
+<path d="M318,416 L360,416" fill="none" stroke="#8f82ff" stroke-width="2" stroke-dasharray="4 4" marker-start="url(#ar-indigo)" marker-end="url(#ar-indigo)"/>
+<path d="M190,452 L190,492" fill="none" stroke="#c9ff5c" stroke-width="2.4" marker-start="url(#ar-lime)" marker-end="url(#ar-lime)"/>
+<text x="204" y="477" class="m" font-size="12" fill="#c9ff5c" font-weight="500" text-anchor="start">直接对话</text>
+<path d="M492,452 L492,492" fill="none" stroke="#8f82ff" stroke-width="2" stroke-dasharray="4 4" marker-start="url(#ar-indigo)" marker-end="url(#ar-indigo)"/>
+<text x="506" y="477" class="m" font-size="12" fill="#8f82ff" font-weight="500" text-anchor="start">原样转达</text>
+<rect x="60" y="492" width="912" height="146" rx="14" fill="#1d1e24" stroke="#41434e" stroke-width="1"/>
+<rect x="60" y="492" width="5" height="146" rx="2.5" fill="#c9ff5c"/>
+<circle cx="84" cy="514" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<circle cx="90" cy="514" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<circle cx="96" cy="514" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<circle cx="84" cy="520" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<circle cx="90" cy="520" r="2.1" fill="#41434e"/>
+<circle cx="96" cy="520" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<circle cx="84" cy="526" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<circle cx="90" cy="526" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<circle cx="96" cy="526" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<text x="108" y="526" class="m" font-size="19.5" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-branch-coordinator</text>
+<rect x="386" y="510" width="94" height="20" rx="10.0" fill="#c9ff5c14" stroke="#c9ff5c" stroke-opacity="0.75"/>
+<text x="433" y="523.78" class="m" font-size="10.5" fill="#c9ff5c" font-weight="600" text-anchor="middle" letter-spacing="0.5">自由主窗口</text>
+<text x="84" y="552" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">任意分支建组/接管，需求访谈、UI 签收与确认卡片</text>
+<text x="84" y="572" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">承载模型设置、Autonomous 策略与审计，绝不直写 flow</text>
+<path d="M91,589.5 L97.5,596 L91,602.5 L84.5,596 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
+<text x="106" y="601" class="s" font-size="13" fill="#ffd27a" font-weight="400" text-anchor="start">改动 UI → 双模型出图，已交接定稿则跳过</text>
+<rect x="87.5" y="616.5" width="7" height="7" rx="1.5" fill="#8f82ff"/>
+<text x="106" y="625" class="s" font-size="13" fill="#8f82ff" font-weight="400" text-anchor="start">对等询问 ⇄ 另一个活跃的统筹线程 · 1 跳</text>
+<line x1="556" y1="508" x2="556" y2="624" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 6" stroke-linecap="round"/>
+<text x="578" y="522" class="m" font-size="11.5" fill="#c9ff5c" font-weight="600" text-anchor="start" letter-spacing="1.4">任务档位</text>
+<rect x="578.0" y="534" width="87.0" height="28" rx="8" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.8"/>
+<circle cx="592.0" cy="548" r="3" fill="#8f82ff"/>
+<text x="601.0" y="553" class="s" font-size="13" fill="#f3f3ef" font-weight="600" text-anchor="start">Direct</text>
+<rect x="673.0" y="534" width="87.0" height="28" rx="8" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.8"/>
+<circle cx="687.0" cy="548" r="3" fill="#8f82ff"/>
+<text x="696.0" y="553" class="s" font-size="13" fill="#f3f3ef" font-weight="600" text-anchor="start">Standard</text>
+<rect x="768.0" y="534" width="87.0" height="28" rx="8" fill="#c9ff5c1a" stroke="#c9ff5c" stroke-opacity="0.8"/>
+<circle cx="782.0" cy="548" r="3" fill="#c9ff5c"/>
+<text x="791.0" y="553" class="s" font-size="13" fill="#f3f3ef" font-weight="600" text-anchor="start">Deep</text>
+<rect x="863.0" y="534" width="87.0" height="28" rx="8" fill="#c9ff5c1a" stroke="#c9ff5c" stroke-opacity="0.8"/>
+<circle cx="877.0" cy="548" r="3" fill="#c9ff5c"/>
+<text x="886.0" y="553" class="s" font-size="13" fill="#f3f3ef" font-weight="600" text-anchor="start">Critical</text>
+<rect x="578" y="572" width="372" height="28" rx="8" fill="none" stroke="#7c7f8b" stroke-dasharray="4 4"/>
+<circle cx="592" cy="586" r="3" fill="none" stroke="#7c7f8b" stroke-width="1.5"/>
+<text x="604" y="591" class="s" font-size="13" fill="#a5a7b2" font-weight="400" text-anchor="start">Auto · 影子建议，不改变实际路由</text>
+<path d="M270,638 L270,684" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<circle cx="270" cy="638" r="4.2" fill="#16171d" stroke="#c9ff5c" stroke-width="2"/>
+<text x="284" y="666" class="m" font-size="12" fill="#c9ff5c" font-weight="500" text-anchor="start">强契约命令 · group-command / outbox[]</text>
+<path d="M620,684 L620,638" fill="none" stroke="#ffd27a" stroke-width="2.4" stroke-dasharray="4 4" stroke-linejoin="round" marker-end="url(#ar-amber)"/>
+<path d="M620,654.5 L625.5,660 L620,665.5 L614.5,660 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
+<text x="634" y="666" class="s" font-size="12" fill="#ffd27a" font-weight="400" text-anchor="start">决策门回传 · 终态通知不回复</text>
+<rect x="60" y="684" width="912" height="100" rx="14" fill="#1d1e24" stroke="#8f82ff" stroke-opacity="0.7" stroke-width="1.2"/>
+<rect x="60" y="684" width="5" height="100" rx="2.5" fill="#8f82ff"/>
+<circle cx="84" cy="706" r="2.1" fill="#8f82ff" opacity="0.95"/>
+<circle cx="90" cy="706" r="2.1" fill="#41434e"/>
+<circle cx="96" cy="706" r="2.1" fill="#8f82ff" opacity="0.95"/>
+<circle cx="84" cy="712" r="2.1" fill="#41434e"/>
+<circle cx="90" cy="712" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<circle cx="96" cy="712" r="2.1" fill="#41434e"/>
+<circle cx="84" cy="718" r="2.1" fill="#8f82ff" opacity="0.95"/>
+<circle cx="90" cy="718" r="2.1" fill="#41434e"/>
+<circle cx="96" cy="718" r="2.1" fill="#8f82ff" opacity="0.95"/>
+<text x="108" y="718" class="m" font-size="19" fill="#f3f3ef" font-weight="700" text-anchor="start">t3-branch-dispatcher</text>
+<rect x="356" y="702" width="94" height="20" rx="10.0" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.75"/>
+<text x="403" y="715.78" class="m" font-size="10.5" fill="#8f82ff" font-weight="600" text-anchor="middle" letter-spacing="0.5">后台调度</text>
+<rect x="462" y="702" width="138" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
+<text x="531" y="715.78" class="m" font-size="10.5" fill="#a5a7b2" font-weight="600" text-anchor="middle">SINGLE WRITER · V2</text>
+<text x="84" y="746" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">分组 t3-flow-v1 v2 唯一写入者 · 独占 HOST 批次与阶段静默推进</text>
+<text x="84" y="768" class="s" font-size="13.5" fill="#7c7f8b" font-weight="400" text-anchor="start">纯磁盘双轨围栏 · receipts/ 旁路回执 · pr.merge 实时闸门与收尾</text>
+<text x="1020" y="602" class="s" font-size="14" fill="#8f82ff" font-weight="400" text-anchor="start">单独运行某个阶段，</text>
+<text x="1020" y="623" class="s" font-size="14" fill="#8f82ff" font-weight="400" text-anchor="start">无需经过项目组</text>
+<path d="M340,322 L340,492" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
 <circle cx="340" cy="322" r="4.2" fill="#16171d" stroke="#c9ff5c" stroke-width="2"/>
 <text x="352" y="352" class="m" font-size="12.5" fill="#c9ff5c" font-weight="400" text-anchor="start">档位 · 模型</text>
-<path d="M640,322 L640,380" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<path d="M640,322 L640,492" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
 <circle cx="640" cy="322" r="4.2" fill="#16171d" stroke="#c9ff5c" stroke-width="2"/>
 <text x="652" y="352" class="m" font-size="12.5" fill="#c9ff5c" font-weight="400" text-anchor="start">跳过出图</text>
-<rect x="60" y="715" width="26" height="18" rx="4" fill="#22232a" stroke="#41434e"/>
-<text x="73" y="729" class="m" font-size="11.5" fill="#c9ff5c" font-weight="700" text-anchor="middle">03</text>
-<text x="96" y="729" class="s" font-size="12.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="1.5">执行</text>
-<path d="M516,672 L516,702 L200,702 L200,742" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
-<circle cx="516" cy="672" r="4.2" fill="#16171d" stroke="#c9ff5c" stroke-width="2"/>
-<circle cx="516" cy="702" r="3.2" fill="#c9ff5c"/>
-<circle cx="200" cy="702" r="3.2" fill="#c9ff5c"/>
-<path d="M516,702 L790,702 L790,742" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
-<circle cx="790" cy="702" r="3.2" fill="#c9ff5c"/>
-<circle cx="516" cy="702" r="4.6" fill="#c9ff5c" stroke="#16171d" stroke-width="2"/>
-<path d="M1004,322 L1004,742" fill="none" stroke="#8f82ff" stroke-width="3.4" stroke-dasharray="0.01 8.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#ar-indigo)"/>
+<rect x="60" y="827" width="26" height="18" rx="4" fill="#22232a" stroke="#41434e"/>
+<text x="73" y="841" class="m" font-size="11.5" fill="#c9ff5c" font-weight="700" text-anchor="middle">03</text>
+<text x="96" y="841" class="s" font-size="12.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="1.5">执行</text>
+<path d="M516,784 L516,814 L200,814 L200,854" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<circle cx="516" cy="784" r="4.2" fill="#16171d" stroke="#c9ff5c" stroke-width="2"/>
+<circle cx="516" cy="814" r="3.2" fill="#c9ff5c"/>
+<circle cx="200" cy="814" r="3.2" fill="#c9ff5c"/>
+<path d="M516,814 L790,814 L790,854" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<circle cx="790" cy="814" r="3.2" fill="#c9ff5c"/>
+<circle cx="516" cy="814" r="4.6" fill="#c9ff5c" stroke="#16171d" stroke-width="2"/>
+<path d="M1004,322 L1004,854" fill="none" stroke="#8f82ff" stroke-width="3.4" stroke-dasharray="0.01 8.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#ar-indigo)"/>
 <circle cx="1004" cy="322" r="4.2" fill="#16171d" stroke="#8f82ff" stroke-width="2"/>
-<rect x="60" y="742" width="276" height="234" rx="14" fill="#1d1e24" stroke="#2e3038" stroke-width="1"/>
-<text x="80" y="768" class="s" font-size="12" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="1">单线程</text>
-<rect x="243.1" y="754" width="76.9" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
-<text x="253.1" y="767.8" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">WORKFLOW</text>
-<rect x="80.0" y="782" width="66.4" height="24" rx="12.0" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.75"/>
-<text x="90" y="798.1" class="m" font-size="11.5" fill="#8f82ff" font-weight="600" text-anchor="start" letter-spacing="0.6">DIRECT</text>
-<text x="80" y="828" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">边界清晰的低风险改动</text>
-<text x="80" y="848" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">宿主实现并自行验证</text>
-<line x1="80" y1="863" x2="316" y2="863" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 6" stroke-linecap="round"/>
-<rect x="80.0" y="876" width="81.8" height="24" rx="12.0" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.75"/>
-<text x="90" y="892.1" class="m" font-size="11.5" fill="#8f82ff" font-weight="600" text-anchor="start" letter-spacing="0.6">STANDARD</text>
-<text x="80" y="920" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">短计划 → 实现 → 测试</text>
-<text x="80" y="941" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">独立复审</text>
-<text x="80" y="962" class="s" font-size="14" fill="#7c7f8b" font-weight="400" text-anchor="start">有风险信号时加 Red 测试</text>
-<rect x="360" y="742" width="860" height="234" rx="16" fill="url(#grid2)" stroke="#41434e" stroke-width="1" stroke-dasharray="2 5"/>
-<text x="378" y="768" class="m" font-size="12.5" fill="#c9ff5c" font-weight="700" text-anchor="start" letter-spacing="1.6">DEEP · CRITICAL</text>
-<text x="532.25" y="768" class="s" font-size="13.5" fill="#a5a7b2" font-weight="400" text-anchor="start">三阶段 · 同一工作树</text>
-<text x="1202" y="768" class="s" font-size="13" fill="#7c7f8b" font-weight="400" text-anchor="end">Critical：严格审查 + 恢复证据</text>
-<rect x="376.0" y="784" width="261.3" height="176" rx="12" fill="#1d1e24" stroke="#41434e" stroke-width="1"/>
-<rect x="376.0" y="784" width="261.3" height="4" rx="2" fill="#c9ff5c" opacity="0.85"/>
-<text x="392.0" y="812" class="s" font-size="12" fill="#c9ff5c" font-weight="700" text-anchor="start" letter-spacing="0.6">阶段 1 · 规划</text>
-<rect x="546.5" y="798" width="76.9" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
-<text x="556.5" y="811.8" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">TRI-PLAN</text>
-<text x="392.0" y="840" class="m" font-size="17" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-tri-plan</text>
-<line x1="396.0" y1="862" x2="396.0" y2="931" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 5" stroke-linecap="round"/>
-<rect x="392.5" y="858.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
-<text x="410.0" y="867" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">三方盲提案</text>
-<rect x="392.5" y="881.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
-<text x="410.0" y="890" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">匿名裁判评选</text>
-<rect x="392.5" y="904.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
-<text x="410.0" y="913" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">设计审查收敛</text>
-<rect x="392.5" y="927.5" width="7" height="7" rx="1.5" fill="#c9ff5c"/>
-<text x="410.0" y="936" class="s" font-size="14" fill="#f3f3ef" font-weight="400" text-anchor="start">激活 Trellis 任务</text>
-<circle cx="615.3333333333333" cy="784" r="5" fill="#16171d" stroke="#8f82ff" stroke-width="2.2"/><circle cx="615.3333333333333" cy="784" r="1.8" fill="#8f82ff"/>
-<path d="M638.3333333333333,872 L658.3333333333333,872" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
-<path d="M648.3333333333333,850.5 L653.8333333333333,856 L648.3333333333333,861.5 L642.8333333333333,856 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
-<rect x="659.3" y="784" width="261.3" height="176" rx="12" fill="#1d1e24" stroke="#41434e" stroke-width="1"/>
-<rect x="659.3" y="784" width="261.3" height="4" rx="2" fill="#c9ff5c" opacity="0.85"/>
-<text x="675.3" y="812" class="s" font-size="12" fill="#c9ff5c" font-weight="700" text-anchor="start" letter-spacing="0.6">阶段 2 · 实现</text>
-<rect x="829.8" y="798" width="76.9" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
-<text x="839.8" y="811.8" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">WORKFLOW</text>
-<text x="675.3" y="840" class="m" font-size="17" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-tdd-adversarial</text>
-<line x1="679.3" y1="862" x2="679.3" y2="931" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 5" stroke-linecap="round"/>
-<rect x="675.8" y="858.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
-<text x="693.3" y="867" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">契约先行</text>
-<rect x="675.8" y="881.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
-<text x="693.3" y="890" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Blue 实现 + Red 测试</text>
-<rect x="675.8" y="904.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
-<text x="693.3" y="913" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">独立工作树并行</text>
-<rect x="675.8" y="927.5" width="7" height="7" rx="1.5" fill="#c9ff5c"/>
-<text x="693.3" y="936" class="s" font-size="14" fill="#f3f3ef" font-weight="400" text-anchor="start">红转绿验证</text>
-<circle cx="898.6333333333332" cy="784" r="5" fill="#16171d" stroke="#8f82ff" stroke-width="2.2"/><circle cx="898.6333333333332" cy="784" r="1.8" fill="#8f82ff"/>
-<path d="M921.6333333333332,872 L941.6333333333332,872" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
-<path d="M931.6333333333332,850.5 L937.1333333333332,856 L931.6333333333332,861.5 L926.1333333333332,856 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
-<rect x="942.7" y="784" width="261.3" height="176" rx="12" fill="#1d1e24" stroke="#41434e" stroke-width="1"/>
-<rect x="942.7" y="784" width="261.3" height="4" rx="2" fill="#c9ff5c" opacity="0.85"/>
-<text x="958.7" y="812" class="s" font-size="12" fill="#c9ff5c" font-weight="700" text-anchor="start" letter-spacing="0.6">阶段 3 · 审查</text>
-<rect x="1120.3" y="798" width="69.8" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
-<text x="1130.3" y="811.8" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">CR LOOP</text>
-<text x="958.7" y="840" class="m" font-size="17" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-cr-loop</text>
-<line x1="962.7" y1="862" x2="962.7" y2="908" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 5" stroke-linecap="round"/>
-<rect x="959.2" y="858.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
-<text x="976.7" y="867" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">首轮多模型会审</text>
-<rect x="959.2" y="881.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
-<text x="976.7" y="890" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">后续单模型复查</text>
-<rect x="959.2" y="904.5" width="7" height="7" rx="1.5" fill="#c9ff5c"/>
-<text x="976.7" y="913" class="s" font-size="14" fill="#f3f3ef" font-weight="400" text-anchor="start">同一 HEAD 连续两轮通过</text>
-<circle cx="1182.0333333333333" cy="784" r="5" fill="#16171d" stroke="#8f82ff" stroke-width="2.2"/><circle cx="1182.0333333333333" cy="784" r="1.8" fill="#8f82ff"/>
-<path d="M1073.4,960 L1073.4,994 L506.7,994 L506.7,1006" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
-<circle cx="1073.4" cy="994" r="3.2" fill="#c9ff5c"/>
-<circle cx="506.7" cy="994" r="3.2" fill="#c9ff5c"/>
-<path d="M790.0,994 L790.0,1006" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
-<path d="M1073.4,994 L1073.4,1006" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
-<path d="M1073.4,973.5 L1078.9,979 L1073.4,984.5 L1067.9,979 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
-<text x="516.7" y="988" class="s" font-size="11.5" fill="#7c7f8b" font-weight="700" text-anchor="start" letter-spacing="1.6">3 种收尾</text>
-<rect x="376.0" y="1006" width="261.3" height="58" rx="12" fill="#22232a" stroke="#41434e" stroke-width="1"/>
-<text x="392.0" y="1030" class="m" font-size="14.5" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-cr-loop</text>
-<text x="392.0" y="1051" class="s" font-size="13.5" fill="#a5a7b2" font-weight="400" text-anchor="start">在本地结束</text>
-<rect x="659.3" y="1006" width="261.3" height="58" rx="12" fill="#22232a" stroke="#41434e" stroke-width="1"/>
-<text x="675.3" y="1030" class="m" font-size="14.5" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-cr-loop-merge</text>
-<text x="675.3" y="1051" class="s" font-size="13.5" fill="#a5a7b2" font-weight="400" text-anchor="start">合并到本地默认分支</text>
-<rect x="942.7" y="1006" width="261.3" height="58" rx="12" fill="#22232a" stroke="#41434e" stroke-width="1"/>
-<text x="958.7" y="1030" class="m" font-size="14.5" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-cr-loop-pr</text>
-<text x="958.7" y="1051" class="s" font-size="13.5" fill="#a5a7b2" font-weight="400" text-anchor="start">变基、推送、创建/更新 PR</text>
-<rect x="60" y="1089" width="26" height="18" rx="4" fill="#22232a" stroke="#41434e"/>
-<text x="73" y="1103" class="m" font-size="11.5" fill="#c9ff5c" font-weight="700" text-anchor="middle">04</text>
-<text x="96" y="1103" class="s" font-size="12.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="1.5">交付与观测</text>
-<rect x="60" y="1122" width="372" height="124" rx="14" fill="#1d1e24" stroke="#2e3038" stroke-width="1"/>
-<rect x="454" y="1122" width="372" height="124" rx="14" fill="#1d1e24" stroke="#2e3038" stroke-width="1"/>
-<rect x="848" y="1122" width="372" height="124" rx="14" fill="#1d1e24" stroke="#2e3038" stroke-width="1"/>
-<circle cx="82" cy="1144" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="88" cy="1144" r="2.1" fill="#41434e"/>
-<circle cx="94" cy="1144" r="2.1" fill="#41434e"/>
-<circle cx="82" cy="1150" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="88" cy="1150" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="94" cy="1150" r="2.1" fill="#41434e"/>
-<circle cx="82" cy="1156" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="88" cy="1156" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="94" cy="1156" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<text x="106" y="1156" class="m" font-size="19" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-insights</text>
-<rect x="371.8" y="1140" width="42.2" height="20" rx="10.0" fill="none" stroke="#ffd27a" stroke-opacity="0.75"/>
-<text x="381.8" y="1153.8" class="s" font-size="10.5" fill="#ffd27a" font-weight="600" text-anchor="start" letter-spacing="0.6">只读</text>
-<text x="82" y="1186" class="m" font-size="13.5" fill="#f3f3ef" font-weight="400" text-anchor="start">project · optimize · models</text>
-<text x="82" y="1208" class="m" font-size="13.5" fill="#f3f3ef" font-weight="400" text-anchor="start">quality · overview</text>
-<text x="82" y="1231" class="s" font-size="13" fill="#7c7f8b" font-weight="400" text-anchor="start">需开启 T3_WORKFLOW_METRICS=1</text>
-<circle cx="406" cy="1122" r="5" fill="#16171d" stroke="#8f82ff" stroke-width="2.2"/><circle cx="406" cy="1122" r="1.8" fill="#8f82ff"/>
-<circle cx="476" cy="1144" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<circle cx="482" cy="1144" r="2.1" fill="#41434e"/>
-<circle cx="488" cy="1144" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<circle cx="476" cy="1150" r="2.1" fill="#41434e"/>
-<circle cx="482" cy="1150" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<circle cx="488" cy="1150" r="2.1" fill="#41434e"/>
-<circle cx="476" cy="1156" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<circle cx="482" cy="1156" r="2.1" fill="#41434e"/>
-<circle cx="488" cy="1156" r="2.1" fill="#c9ff5c" opacity="0.95"/>
-<text x="500" y="1156" class="m" font-size="19" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-task-cleanup</text>
-<rect x="765.8" y="1140" width="42.2" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
-<text x="775.8" y="1153.8" class="s" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">收尾</text>
-<text x="476" y="1188" class="s" font-size="14.5" fill="#a5a7b2" font-weight="400" text-anchor="start">合并后按需执行，PR 打开时不自动运行</text>
-<text x="476" y="1212" class="s" font-size="14.5" fill="#a5a7b2" font-weight="400" text-anchor="start">任务工作树 · 临时分支 · 构建产物</text>
-<rect x="848" y="1122" width="372" height="124" rx="14" fill="#ffd27a0a" stroke="#ffd27a" stroke-width="1" stroke-dasharray="5 5"/>
-<circle cx="870" cy="1144" r="2.1" fill="#41434e"/>
-<circle cx="876" cy="1144" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="882" cy="1144" r="2.1" fill="#41434e"/>
-<circle cx="870" cy="1150" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="876" cy="1150" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="882" cy="1150" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="870" cy="1156" r="2.1" fill="#41434e"/>
-<circle cx="876" cy="1156" r="2.1" fill="#ffd27a" opacity="0.95"/>
-<circle cx="882" cy="1156" r="2.1" fill="#41434e"/>
-<text x="894" y="1156" class="m" font-size="19" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-autonomous-mode</text>
-<rect x="870.0" y="1216" width="64.4" height="20" rx="10.0" fill="#ffd27a14" stroke="#ffd27a" stroke-opacity="0.75"/>
-<text x="880" y="1229.8" class="s" font-size="10.5" fill="#ffd27a" font-weight="600" text-anchor="start" letter-spacing="0.6">默认关闭</text>
-<text x="870" y="1184" class="s" font-size="14.5" fill="#a5a7b2" font-weight="400" text-anchor="start">可选叠加层，自动处理 ◆ 决策门</text>
-<text x="870" y="1206" class="s" font-size="14.5" fill="#a5a7b2" font-weight="400" text-anchor="start">每小时巡检 · 决策审计</text>
-<path d="M1073.4,1064 L1073.4,1084 L790.0,1084 L790.0,1122" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
-<circle cx="1073.4" cy="1084" r="3.2" fill="#c9ff5c"/>
-<circle cx="790.0" cy="1084" r="3.2" fill="#c9ff5c"/>
-<path d="M790.0,1064 L790.0,1084" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round"/>
-<text x="778.0" y="1104" class="m" font-size="12" fill="#c9ff5c" font-weight="400" text-anchor="end">按需</text>
-<path d="M308,976 L308,1122" fill="none" stroke="#ffd27a" stroke-width="3.4" stroke-dasharray="0.01 8.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#ar-amber)"/>
-<circle cx="308" cy="976" r="4.2" fill="#16171d" stroke="#ffd27a" stroke-width="2"/>
-<text x="296" y="1032" class="s" font-size="12.5" fill="#ffd27a" font-weight="400" text-anchor="end">可选</text>
-<text x="296" y="1050" class="s" font-size="12.5" fill="#ffd27a" font-weight="400" text-anchor="end">观测记录</text>
-<path d="M60,1204 L30,1204 L30,290 L60,290" fill="none" stroke="#ffd27a" stroke-width="3.4" stroke-dasharray="0.01 8.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#ar-amber)"/>
-<circle cx="60" cy="1204" r="4.2" fill="#16171d" stroke="#ffd27a" stroke-width="2"/>
-<circle cx="30" cy="1204" r="3.2" fill="#ffd27a"/>
+<rect x="60" y="854" width="276" height="234" rx="14" fill="#1d1e24" stroke="#2e3038" stroke-width="1"/>
+<text x="80" y="880" class="s" font-size="12" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="1">单线程</text>
+<rect x="243.1" y="866" width="76.9" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
+<text x="253.1" y="879.8" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">WORKFLOW</text>
+<rect x="80.0" y="894" width="66.4" height="24" rx="12.0" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.75"/>
+<text x="90" y="910.1" class="m" font-size="11.5" fill="#8f82ff" font-weight="600" text-anchor="start" letter-spacing="0.6">DIRECT</text>
+<text x="80" y="940" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">边界清晰的低风险改动</text>
+<text x="80" y="960" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">宿主实现并自行验证</text>
+<line x1="80" y1="975" x2="316" y2="975" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 6" stroke-linecap="round"/>
+<rect x="80.0" y="988" width="81.8" height="24" rx="12.0" fill="#8f82ff1a" stroke="#8f82ff" stroke-opacity="0.75"/>
+<text x="90" y="1004.1" class="m" font-size="11.5" fill="#8f82ff" font-weight="600" text-anchor="start" letter-spacing="0.6">STANDARD</text>
+<text x="80" y="1032" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">短计划 → 实现 → 测试</text>
+<text x="80" y="1053" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">独立复审</text>
+<text x="80" y="1074" class="s" font-size="14" fill="#7c7f8b" font-weight="400" text-anchor="start">有风险信号时加 Red 测试</text>
+<rect x="360" y="854" width="860" height="234" rx="16" fill="url(#grid2)" stroke="#41434e" stroke-width="1" stroke-dasharray="2 5"/>
+<text x="378" y="880" class="m" font-size="12.5" fill="#c9ff5c" font-weight="700" text-anchor="start" letter-spacing="1.6">DEEP · CRITICAL</text>
+<text x="532.25" y="880" class="s" font-size="13.5" fill="#a5a7b2" font-weight="400" text-anchor="start">三阶段 · 同一工作树</text>
+<text x="1202" y="880" class="s" font-size="13" fill="#7c7f8b" font-weight="400" text-anchor="end">Critical：严格审查 + 恢复证据</text>
+<rect x="376.0" y="896" width="261.3" height="176" rx="12" fill="#1d1e24" stroke="#41434e" stroke-width="1"/>
+<rect x="376.0" y="896" width="261.3" height="4" rx="2" fill="#c9ff5c" opacity="0.85"/>
+<text x="392.0" y="924" class="s" font-size="12" fill="#c9ff5c" font-weight="700" text-anchor="start" letter-spacing="0.6">阶段 1 · 规划</text>
+<rect x="546.5" y="910" width="76.9" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
+<text x="556.5" y="923.8" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">TRI-PLAN</text>
+<text x="392.0" y="952" class="m" font-size="17" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-tri-plan</text>
+<line x1="396.0" y1="974" x2="396.0" y2="1043" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 5" stroke-linecap="round"/>
+<rect x="392.5" y="970.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
+<text x="410.0" y="979" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">三方盲提案</text>
+<rect x="392.5" y="993.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
+<text x="410.0" y="1002" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">匿名裁判评选</text>
+<rect x="392.5" y="1016.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
+<text x="410.0" y="1025" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">设计审查收敛</text>
+<rect x="392.5" y="1039.5" width="7" height="7" rx="1.5" fill="#c9ff5c"/>
+<text x="410.0" y="1048" class="s" font-size="14" fill="#f3f3ef" font-weight="400" text-anchor="start">激活 Trellis 任务</text>
+<circle cx="615.3333333333333" cy="896" r="5" fill="#16171d" stroke="#8f82ff" stroke-width="2.2"/><circle cx="615.3333333333333" cy="896" r="1.8" fill="#8f82ff"/>
+<path d="M638.3333333333333,984 L658.3333333333333,984" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<path d="M648.3333333333333,962.5 L653.8333333333333,968 L648.3333333333333,973.5 L642.8333333333333,968 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
+<rect x="659.3" y="896" width="261.3" height="176" rx="12" fill="#1d1e24" stroke="#41434e" stroke-width="1"/>
+<rect x="659.3" y="896" width="261.3" height="4" rx="2" fill="#c9ff5c" opacity="0.85"/>
+<text x="675.3" y="924" class="s" font-size="12" fill="#c9ff5c" font-weight="700" text-anchor="start" letter-spacing="0.6">阶段 2 · 实现</text>
+<rect x="829.8" y="910" width="76.9" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
+<text x="839.8" y="923.8" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">WORKFLOW</text>
+<text x="675.3" y="952" class="m" font-size="17" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-tdd-adversarial</text>
+<line x1="679.3" y1="974" x2="679.3" y2="1043" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 5" stroke-linecap="round"/>
+<rect x="675.8" y="970.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
+<text x="693.3" y="979" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">契约先行</text>
+<rect x="675.8" y="993.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
+<text x="693.3" y="1002" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Blue 实现 + Red 测试</text>
+<rect x="675.8" y="1016.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
+<text x="693.3" y="1025" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">独立工作树并行</text>
+<rect x="675.8" y="1039.5" width="7" height="7" rx="1.5" fill="#c9ff5c"/>
+<text x="693.3" y="1048" class="s" font-size="14" fill="#f3f3ef" font-weight="400" text-anchor="start">红转绿验证</text>
+<circle cx="898.6333333333332" cy="896" r="5" fill="#16171d" stroke="#8f82ff" stroke-width="2.2"/><circle cx="898.6333333333332" cy="896" r="1.8" fill="#8f82ff"/>
+<path d="M921.6333333333332,984 L941.6333333333332,984" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<path d="M931.6333333333332,962.5 L937.1333333333332,968 L931.6333333333332,973.5 L926.1333333333332,968 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
+<rect x="942.7" y="896" width="261.3" height="176" rx="12" fill="#1d1e24" stroke="#41434e" stroke-width="1"/>
+<rect x="942.7" y="896" width="261.3" height="4" rx="2" fill="#c9ff5c" opacity="0.85"/>
+<text x="958.7" y="924" class="s" font-size="12" fill="#c9ff5c" font-weight="700" text-anchor="start" letter-spacing="0.6">阶段 3 · 审查</text>
+<rect x="1120.3" y="910" width="69.8" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
+<text x="1130.3" y="923.8" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">CR LOOP</text>
+<text x="958.7" y="952" class="m" font-size="17" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-cr-loop</text>
+<line x1="962.7" y1="974" x2="962.7" y2="1020" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 5" stroke-linecap="round"/>
+<rect x="959.2" y="970.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
+<text x="976.7" y="979" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">首轮多模型会审</text>
+<rect x="959.2" y="993.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
+<text x="976.7" y="1002" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">后续单模型复查</text>
+<rect x="959.2" y="1016.5" width="7" height="7" rx="1.5" fill="#c9ff5c"/>
+<text x="976.7" y="1025" class="s" font-size="14" fill="#f3f3ef" font-weight="400" text-anchor="start">同一 HEAD 连续两轮通过</text>
+<circle cx="1182.0333333333333" cy="896" r="5" fill="#16171d" stroke="#8f82ff" stroke-width="2.2"/><circle cx="1182.0333333333333" cy="896" r="1.8" fill="#8f82ff"/>
+<path d="M1073.4,1072 L1073.4,1106 L506.7,1106 L506.7,1118" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<circle cx="1073.4" cy="1106" r="3.2" fill="#c9ff5c"/>
+<circle cx="506.7" cy="1106" r="3.2" fill="#c9ff5c"/>
+<path d="M790.0,1106 L790.0,1118" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<path d="M1073.4,1106 L1073.4,1118" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<path d="M1073.4,1085.5 L1078.9,1091 L1073.4,1096.5 L1067.9,1091 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
+<text x="516.7" y="1100" class="s" font-size="11.5" fill="#7c7f8b" font-weight="700" text-anchor="start" letter-spacing="1.6">3 种收尾</text>
+<rect x="376.0" y="1118" width="261.3" height="58" rx="12" fill="#22232a" stroke="#41434e" stroke-width="1"/>
+<text x="392.0" y="1142" class="m" font-size="14.5" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-cr-loop</text>
+<text x="392.0" y="1163" class="s" font-size="13.5" fill="#a5a7b2" font-weight="400" text-anchor="start">在本地结束</text>
+<rect x="659.3" y="1118" width="261.3" height="58" rx="12" fill="#22232a" stroke="#41434e" stroke-width="1"/>
+<text x="675.3" y="1142" class="m" font-size="14.5" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-cr-loop-merge</text>
+<text x="675.3" y="1163" class="s" font-size="13.5" fill="#a5a7b2" font-weight="400" text-anchor="start">合并到本地默认分支</text>
+<rect x="942.7" y="1118" width="261.3" height="58" rx="12" fill="#22232a" stroke="#41434e" stroke-width="1"/>
+<text x="958.7" y="1142" class="m" font-size="14.5" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-cr-loop-pr</text>
+<text x="958.7" y="1163" class="s" font-size="13.5" fill="#a5a7b2" font-weight="400" text-anchor="start">变基、推送、创建/更新 PR</text>
+<rect x="60" y="1201" width="26" height="18" rx="4" fill="#22232a" stroke="#41434e"/>
+<text x="73" y="1215" class="m" font-size="11.5" fill="#c9ff5c" font-weight="700" text-anchor="middle">04</text>
+<text x="96" y="1215" class="s" font-size="12.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="1.5">交付与观测</text>
+<rect x="60" y="1234" width="372" height="124" rx="14" fill="#1d1e24" stroke="#2e3038" stroke-width="1"/>
+<rect x="454" y="1234" width="372" height="124" rx="14" fill="#1d1e24" stroke="#2e3038" stroke-width="1"/>
+<rect x="848" y="1234" width="372" height="124" rx="14" fill="#1d1e24" stroke="#2e3038" stroke-width="1"/>
+<circle cx="82" cy="1256" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="88" cy="1256" r="2.1" fill="#41434e"/>
+<circle cx="94" cy="1256" r="2.1" fill="#41434e"/>
+<circle cx="82" cy="1262" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="88" cy="1262" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="94" cy="1262" r="2.1" fill="#41434e"/>
+<circle cx="82" cy="1268" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="88" cy="1268" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="94" cy="1268" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<text x="106" y="1268" class="m" font-size="19" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-insights</text>
+<rect x="371.8" y="1252" width="42.2" height="20" rx="10.0" fill="none" stroke="#ffd27a" stroke-opacity="0.75"/>
+<text x="381.8" y="1265.8" class="s" font-size="10.5" fill="#ffd27a" font-weight="600" text-anchor="start" letter-spacing="0.6">只读</text>
+<text x="82" y="1298" class="m" font-size="13.5" fill="#f3f3ef" font-weight="400" text-anchor="start">project · optimize · models</text>
+<text x="82" y="1320" class="m" font-size="13.5" fill="#f3f3ef" font-weight="400" text-anchor="start">quality · overview</text>
+<text x="82" y="1343" class="s" font-size="13" fill="#7c7f8b" font-weight="400" text-anchor="start">需开启 T3_WORKFLOW_METRICS=1</text>
+<circle cx="406" cy="1234" r="5" fill="#16171d" stroke="#8f82ff" stroke-width="2.2"/><circle cx="406" cy="1234" r="1.8" fill="#8f82ff"/>
+<circle cx="476" cy="1256" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<circle cx="482" cy="1256" r="2.1" fill="#41434e"/>
+<circle cx="488" cy="1256" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<circle cx="476" cy="1262" r="2.1" fill="#41434e"/>
+<circle cx="482" cy="1262" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<circle cx="488" cy="1262" r="2.1" fill="#41434e"/>
+<circle cx="476" cy="1268" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<circle cx="482" cy="1268" r="2.1" fill="#41434e"/>
+<circle cx="488" cy="1268" r="2.1" fill="#c9ff5c" opacity="0.95"/>
+<text x="500" y="1268" class="m" font-size="19" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-task-cleanup</text>
+<rect x="765.8" y="1252" width="42.2" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
+<text x="775.8" y="1265.8" class="s" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">收尾</text>
+<text x="476" y="1300" class="s" font-size="14.5" fill="#a5a7b2" font-weight="400" text-anchor="start">合并后按需执行，PR 打开时不自动运行</text>
+<text x="476" y="1324" class="s" font-size="14.5" fill="#a5a7b2" font-weight="400" text-anchor="start">任务工作树 · 临时分支 · 构建产物</text>
+<rect x="848" y="1234" width="372" height="124" rx="14" fill="#ffd27a0a" stroke="#ffd27a" stroke-width="1" stroke-dasharray="5 5"/>
+<circle cx="870" cy="1256" r="2.1" fill="#41434e"/>
+<circle cx="876" cy="1256" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="882" cy="1256" r="2.1" fill="#41434e"/>
+<circle cx="870" cy="1262" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="876" cy="1262" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="882" cy="1262" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="870" cy="1268" r="2.1" fill="#41434e"/>
+<circle cx="876" cy="1268" r="2.1" fill="#ffd27a" opacity="0.95"/>
+<circle cx="882" cy="1268" r="2.1" fill="#41434e"/>
+<text x="894" y="1268" class="m" font-size="19" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-autonomous-mode</text>
+<rect x="870.0" y="1328" width="64.4" height="20" rx="10.0" fill="#ffd27a14" stroke="#ffd27a" stroke-opacity="0.75"/>
+<text x="880" y="1341.8" class="s" font-size="10.5" fill="#ffd27a" font-weight="600" text-anchor="start" letter-spacing="0.6">默认关闭</text>
+<text x="870" y="1296" class="s" font-size="14.5" fill="#a5a7b2" font-weight="400" text-anchor="start">可选叠加层，自动处理 ◆ 决策门</text>
+<text x="870" y="1318" class="s" font-size="14.5" fill="#a5a7b2" font-weight="400" text-anchor="start">每小时巡检 · 决策审计</text>
+<path d="M1073.4,1176 L1073.4,1196 L790.0,1196 L790.0,1234" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
+<circle cx="1073.4" cy="1196" r="3.2" fill="#c9ff5c"/>
+<circle cx="790.0" cy="1196" r="3.2" fill="#c9ff5c"/>
+<path d="M790.0,1176 L790.0,1196" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round"/>
+<text x="778.0" y="1216" class="m" font-size="12" fill="#c9ff5c" font-weight="400" text-anchor="end">按需</text>
+<path d="M308,1088 L308,1234" fill="none" stroke="#ffd27a" stroke-width="3.4" stroke-dasharray="0.01 8.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#ar-amber)"/>
+<circle cx="308" cy="1088" r="4.2" fill="#16171d" stroke="#ffd27a" stroke-width="2"/>
+<text x="296" y="1144" class="s" font-size="12.5" fill="#ffd27a" font-weight="400" text-anchor="end">可选</text>
+<text x="296" y="1162" class="s" font-size="12.5" fill="#ffd27a" font-weight="400" text-anchor="end">观测记录</text>
+<path d="M60,1316 L30,1316 L30,290 L60,290" fill="none" stroke="#ffd27a" stroke-width="3.4" stroke-dasharray="0.01 8.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#ar-amber)"/>
+<circle cx="60" cy="1316" r="4.2" fill="#16171d" stroke="#ffd27a" stroke-width="2"/>
+<circle cx="30" cy="1316" r="3.2" fill="#ffd27a"/>
 <circle cx="30" cy="290" r="3.2" fill="#ffd27a"/>
-<text x="46" y="854" class="s" font-size="12" fill="#ffd27a" text-anchor="middle" transform="rotate(-90 46 854)">建议反馈 · 不改设置</text>
-<text x="60" y="1282" class="m" font-size="12" fill="#7c7f8b" font-weight="400" text-anchor="start">分档规则：plugins/t3-workflow/policy/routing.py · Execution policy v1</text>
-<text x="1220" y="1282" class="m" font-size="12" fill="#7c7f8b" font-weight="400" text-anchor="end">T3 Workflow · T3 Tri-Plan · T3 CR Loop</text>
+<text x="46" y="966" class="s" font-size="12" fill="#ffd27a" text-anchor="middle" transform="rotate(-90 46 966)">建议反馈 · 不改设置</text>
+<text x="60" y="1394" class="m" font-size="12" fill="#7c7f8b" font-weight="400" text-anchor="start">分档规则：plugins/t3-workflow/policy/routing.py · Execution policy v1</text>
+<text x="1220" y="1394" class="m" font-size="12" fill="#7c7f8b" font-weight="400" text-anchor="end">T3 Workflow · T3 Tri-Plan · T3 CR Loop</text>
 </svg>

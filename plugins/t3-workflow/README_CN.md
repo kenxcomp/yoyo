@@ -2,7 +2,7 @@
 
 **在本地网页中按角色选择模型，并把 T3 Code 任务从设计一路统筹到审查。**
 
-[![Version](https://img.shields.io/badge/version-1.10.0-c9ff5c?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
+[![Version](https://img.shields.io/badge/version-1.11.0-c9ff5c?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
 [![Skills](https://img.shields.io/badge/skills-10-8f82ff?style=flat-square&labelColor=16171d)](#概览)
 [![T3 Code](https://img.shields.io/badge/T3%20Code-plugin-ffd27a?style=flat-square&labelColor=16171d)](../../README_CN.md)
 [![Python](https://img.shields.io/badge/python-3.9%2B-a5a7b2?style=flat-square&labelColor=16171d)](#本地模型设置)
@@ -12,7 +12,7 @@
 
 [概览](#概览) · [快速开始](#快速开始与安装) · [模型设置](#本地模型设置) · [分支统筹](#分支统筹与执行档位) · [观测](#观测持久状态与自主模式) · [验证](#验证与测试) · [相关插件](#相关插件)
 
-![T3 Workflow 路由图：控制与入口、项目组控制面、执行与恢复通道，以及治理与观测](docs/images/t3-workflow-routing.svg)
+![T3 Workflow 路由图：控制与入口、可选的 Kerrigan 总台、项目组控制面、执行与恢复通道，以及治理与观测](docs/images/t3-workflow-routing.svg)
 
 <sub>绿色为统筹主控路径，紫色为后台与并行工作，琥珀色为观测、反馈与 ◆ 决策门。分组流程状态只由后台调度器写入，主窗口只提交强契约命令。</sub>
 
@@ -33,11 +33,12 @@ T3 Workflow 是 Yoyo 的控制与交付层，包含模型设置面板、分支�
 | [`t3-insights`](skills/t3-insights/SKILL.md) | 读取本机工作流统计与 UI/重试对比，并给出改进建议。详见[工作流报告](references/insights.md)。 | 复盘通信开销、重试、审查者贡献和模型用量。 |
 | [`t3-task-cleanup`](skills/t3-task-cleanup/SKILL.md) | 收尾时先核验归属，再删除任务工作树、临时分支和构建产物。 | 任务已合并且测试全绿，需要清理任务资源。 |
 | [`t3-coordinator-cleanup`](skills/t3-coordinator-cleanup/SKILL.md) | 检查单个统筹线程及其全部工作线程、调度器、会话与项目组，列出所有阻塞项或完整 Dry-Run，经你确认后逐步退役。详见[契约](references/coordinator-cleanup.md)。 | 一个版本或功能已经完成，整个统筹线程可以收尾。 |
+| [`t3-kerrigan`](skills/t3-kerrigan/SKILL.md) | 可选的统一总台。每台机器一个线程，集中展示本机所有统筹线程的消息，转达你的回答，并分派新需求。详见[契约](references/kerrigan.md)。 | 同时运行多个统筹线程，想在一处跟进。 |
 | [`t3-autonomous-mode`](skills/t3-autonomous-mode/SKILL.md) | 无人值守时代为决策，并记录备选项与风险。打开本地审计面板，逐类确认决策，并管理可撤销的[长期授权](references/standing-rules.md)。 | 需要夜间或无人值守执行，或不想再被反复询问某类决策。默认关闭。 |
 
 ## 快速开始与安装
 
-在 Yoyo 仓库目录运行以下命令，把十个技能链接到 `~/.agents/skills/`。
+在 Yoyo 仓库目录运行以下命令，把十一个技能链接到 `~/.agents/skills/`。
 
 ```bash
 bash plugins/t3-workflow/scripts/install-skills.sh
@@ -163,6 +164,17 @@ Git 公共目录中保存一份私有的 `t3-flow-v1` 派发台账，按统筹�
 - **决定权仍在你手里。** 启动任务的确认卡片会征求这项许可。没有明确结果时，由你选择换一个资源还是继续等待。模拟器和其他类型的资源不会自动释放。
 
 它只适用于本机上的统筹线程。自主模式下，双方都会把询问记入审计。详见[对等询问说明](references/peer-inquiry.md)。
+
+### Kerrigan：一个线程对接所有统筹线程
+
+同时运行多个统筹线程时，提问会分散在各个线程里。在任意线程中打开 `/t3-kerrigan`，就能在一处统一跟进。它是可选的，适用于本机所有仓库，同一时间只有一个。
+
+- **集中查看。** 里程碑、阻塞、决策和访谈问题都会带着编号、所属仓库和链接出现。Kerrigan 原样展示统筹线程的文字，不附加意见。
+- **两处都能回答。** 可以在 Kerrigan 里回复（“#12 选 2”），也可以在统筹线程里直接回答，那里始终保留全文。以先到的回答为准。如果问题中途有改动，会先重新展示，再采用你的回答。
+- **可以从这里发起需求。** 说明需求并指出项目，它会转给负责的统筹线程；没有的话，经你确认分支后新建一个。
+- **不依赖它也能工作。** 没有打开或关闭 Kerrigan 时，各统筹线程照常直接与你对话。未完成的事项保存在磁盘上，压缩上下文后也不会丢失。
+
+合并 PR、正式发布等不可逆操作，需要你重新发一条写明编号的回答。界面稿、模型设置和密钥始终留在统筹线程里。自主模式下，只有 PR 创建与合并、任务完成、会话结束以及真正的外部阻塞会送到 Kerrigan。跨仓库移交和对等询问仍在统筹线程之间直接进行。详见 [Kerrigan 说明](references/kerrigan.md)。
 
 ### T3 侧边栏
 
