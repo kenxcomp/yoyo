@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Verify the boundaries between observation, ownership, report and settlement"}
+{"file": "docs/agent-architecture.md", "reason": "Verify that stage authority and recovery still hold"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Verify that retained cleanup and wake behavior is unchanged"}
+{"file": "plugins/t3-workflow/skills/t3-task-cleanup/SKILL.md", "reason": "Verify that no new path allows a deletion without the exclusivity checks"}
+{"file": ".trellis/tasks/12-27-build-output-lifecycle-audit/design.md", "reason": "Verify invariants I-1 to I-19 and the accepted limits"}
+{"file": ".trellis/tasks/12-27-build-output-lifecycle-audit/research/plans/review-ledger.md", "reason": "Verify the implementation check and the mandatory guards"}

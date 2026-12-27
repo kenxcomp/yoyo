@@ -1,0 +1,9 @@
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Reuse the locked state script, the gate's context lookup and the group and receipt helpers instead of new stores"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Hook, state file, receipt, group record and disk meet in one settlement"}
+{"file": "docs/agent-architecture.md", "reason": "Stage authority, evidence and recovery rules that the feature extends"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Cleanup, wake and settlement protocol that gains the correction"}
+{"file": "plugins/t3-workflow/references/coordinator-cleanup.md", "reason": "Retirement flow that reads cleanup receipts and runs"}
+{"file": "plugins/t3-workflow/references/group-cleanup-receipt.schema.json", "reason": "Closed receipt schema that gets the optional fields"}
+{"file": "plugins/t3-workflow/references/workflow-state.schema.json", "reason": "State schema that gets the optional row fields and buildRootId"}
+{"file": "plugins/t3-workflow/skills/t3-task-cleanup/SKILL.md", "reason": "Exclusivity checks that stay in force before any deletion"}
+{"file": ".trellis/tasks/12-27-build-output-lifecycle-audit/research/plans/review-ledger.md", "reason": "Check D18 and the guards of the recurring classes"}
