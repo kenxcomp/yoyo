@@ -935,9 +935,12 @@ class CorrectionTests(DiskFixture):
         real = cleanup_correction.reconcile.check
 
         def changed(change):
+            pending = [change]      # Once, because writing a receipt runs the check too.
+
             def check(*args):
                 found = real(*args)
-                change()
+                if pending:
+                    pending.pop()()
                 return found
             return mock.patch.object(cleanup_correction.reconcile, "check", check)
         changes = {"registry": lambda: self.upsert(row(self.tmp / "new")),
