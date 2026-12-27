@@ -1,6 +1,10 @@
 """Routing diagrams and their accompanying documentation."""
 
 from pathlib import Path
+import os
+import shutil
+import subprocess
+import tempfile
 import unittest
 from xml.etree import ElementTree
 
@@ -61,3 +65,81 @@ class RoutingDiagrams(unittest.TestCase):
                 self.assertIn("Kerrigan", text)
                 if path.parent == PLUGIN:
                     self.assertIn("(references/kerrigan.md)", text)
+
+    def test_diagrams_show_the_visual_gate_in_both_languages(self):
+        for directory, stem in DIAGRAMS:
+            for suffix, terms in (("", ("视觉评审", "PR 前")), ("-en", ("Visual Judge", "pre-PR"))):
+                path = directory / f"{stem}{suffix}.svg"
+                with self.subTest(path=path.relative_to(ROOT)):
+                    diagram = ElementTree.parse(path)
+                    labels = [element for element in diagram.iter()
+                              if element.tag.rsplit("}", 1)[-1] == "text"
+                              and all(term in "".join(element.itertext()) for term in terms)]
+                    self.assertTrue(labels, terms)
+                    left, top, width, height = map(float, diagram.getroot().attrib["viewBox"].split())
+                    for element in labels:
+                        # The baseline and anchor are SVG coordinates. Glyph
+                        # metrics depend on the font selected by the renderer.
+                        x = float(element.attrib["x"])
+                        y = float(element.attrib["y"])
+                        self.assertLessEqual(left, x)
+                        self.assertLess(x, left + width)
+                        self.assertLessEqual(top, y)
+                        self.assertLess(y, top + height)
+
+    def test_documents_name_the_visual_gate(self):
+        cr = ROOT / "plugins/t3-cr-loop"
+        for directory in (ROOT, PLUGIN, cr):
+            for file, term in (("README.md", "visual fidelity gate"), ("README_CN.md", "视觉还原门禁")):
+                path = directory / file
+                with self.subTest(path=path.relative_to(ROOT)):
+                    content = path.read_text().lower()
+                    self.assertTrue(term in content, f"Missing {term!r} in {path.name}")
+                    if directory == PLUGIN:
+                        self.assertIn("(references/visual-gate.md)", content)
+        architecture = ROOT / "docs/agent-architecture.md"
+        with self.subTest(path=architecture.relative_to(ROOT)):
+            self.assertTrue("visual fidelity gate" in architecture.read_text().lower(),
+                            "Missing visual fidelity gate in architecture documentation")
+        for path in (PLUGIN / "references/delivery.md", PLUGIN / "references/coordinator-templates.md",
+                     PLUGIN / "references/tdd-recovery-and-edge-cases.md",
+                     PLUGIN / "skills/t3-tdd-adversarial/SKILL.md",
+                     cr / "skills/t3-cr-loop-pr/SKILL.md", cr / "references/pr-fallback-and-recovery.md"):
+            with self.subTest(path=path.relative_to(ROOT)):
+                self.assertTrue("t3-visual-gate.py push" in path.read_text(),
+                                f"Missing gated push command in {path.name}")
+
+
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            source = home / "t3-workflow"
+            shutil.copytree(PLUGIN, source, ignore=shutil.ignore_patterns("__pycache__"))
+            target = home / "skills"
+            env = {name: value for name, value in os.environ.items()
+                   if not name.startswith(("T3_", "GIT_"))}
+            env.update(HOME=temporary, XDG_CONFIG_HOME=str(home / ".config"),
+                       PYTHONDONTWRITEBYTECODE="1", GIT_ALLOW_PROTOCOL="file")
+            installer = source / "scripts/install-skills.sh"
+
+            def install(*args):
+                return subprocess.run(["bash", installer, "--target", target, *args],
+                                      cwd=home, env=env, capture_output=True, text=True, timeout=20)
+
+            for flags in ((), ("--check",)):
+                result = install(*flags)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for resource in ("scripts/t3-visual-gate.py", "visualgate/gate.py", "policy/push_guard.py"):
+                with self.subTest(installer_resource=resource):
+                    original = source / resource
+                    self.assertTrue(original.is_file(), resource)
+                    moved = original.with_suffix(".test-hidden")
+                    original.rename(moved)
+                    try:
+                        result = install("--check")
+                        self.assertNotEqual(result.returncode, 0, result.stdout)
+                        self.assertIn(resource, result.stdout + result.stderr)
+                    finally:
+                        moved.rename(original)
+            result = install("--uninstall")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(list(target.iterdir()), [])
