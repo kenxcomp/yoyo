@@ -30,6 +30,11 @@ def source_of(repository, group):
             "link": discovery.lead_link(group) or lead}
 
 
+def current(item, group):
+    """The item with the link of the thread that leads its group now. The stored one is as old as the last turn."""
+    return {**item, "source": source_of(item["source"]["repository"], group)}
+
+
 def slot_group(source):
     """The group in the slot of a stored source, or None when it is closed. An unreadable record proves nothing."""
     path = Path(source["repository"], GROUPS_DIR_NAME, "groups",
@@ -90,15 +95,15 @@ def _commands(group, item):
     return found
 
 
-def item_facts(state, item, group=None):
+def item_facts(state, item, group):
     """An unfinished item for its coordinator."""
     label = store.label(state, item)
     facts = {"label": label, "version": store.version(state, item), "state": item["state"],
              "sourceId": item["sourceId"]}
     if item["state"] == OPEN:
-        return {**facts, "text": wire.item(label, item)}
+        return {**facts, "text": wire.item(label, current(item, group))}
     return {**facts, "answer": item["answer"], "commandPrefix": command_prefix(item),
-            **({"commands": _commands(group, item)} if group else {})}
+            "commands": _commands(group, item)}
 
 
 def belongs(request, key, group):
@@ -262,8 +267,9 @@ class Publication:
             self.item = store.add(self.state, ITEMS, kept.pop("state"), identity=self.identity, sourceId=self.name,
                                   **kept)
             return
-        shown = {"label": store.label(self.state, self.item), "rev": self.item["rev"],
-                 "text": wire.item(store.label(self.state, self.item), self.item)}
+        label = store.label(self.state, self.item)
+        shown = {"label": label, "rev": self.item["rev"],
+                 "text": wire.item(label, {**self.item, "source": self.source})}
         if self.args.update is None:
             raise Stop("exists", **shown)
         generation, number, rev = store.parse_label(self.args.update, exact=True)

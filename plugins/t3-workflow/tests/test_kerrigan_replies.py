@@ -76,7 +76,9 @@ class Replying(ReplyFixture):
         label, shown = self.question_item()
         batch = self.turn()["batch"]
         self.turn("--shown", batch)
-        for missing in ("", label, f"{label} {SUMMARY} {OPTIONS[0]}"):
+        altered = shown.replace(SUMMARY, SUMMARY.replace("format", "f\u043ermat", 1))
+        self.assertNotEqual(altered, shown)
+        for missing in ("", label, f"{label} {SUMMARY} {OPTIONS[0]}", altered):
             with self.subTest(missing=missing), self.unchanged():
                 self.order(label, missing, outcome="not_shown")
         proof = self.proof([(1, "human", OPTIONS[0]), (2, "assistant", shown), (3, "human", OPTIONS[0])],

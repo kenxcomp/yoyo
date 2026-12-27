@@ -63,11 +63,16 @@ class Registering(KerriganFixture):
             result = self.start("evidence_required", own=False)
         self.assertIn({"threadId": HUB, "reason": "read"}, result["missing"])
         self.start()
-        for evidence, reason in (((), "read"), (self.read(HUB, SCRATCH, age=301), "stale"),
-                                 (self.read(HUB, SCRATCH, link=None), "link")):
+        for evidence, reason in (((), "read"), (self.read(HUB, SCRATCH, age=301), "stale")):
             with self.subTest(reason=reason), self.unchanged():
                 result = self.start("evidence_required", *evidence, thread=NEXT)
                 self.assertIn({"threadId": HUB, "reason": reason}, result["missing"])
+        with self.unchanged():
+            result = self.start("evidence_required", *self.read(HUB, SCRATCH), thread=NEXT, link=None)
+            self.assertEqual(result["missing"], [{"threadId": NEXT, "reason": "link"}])
+            # The holder's link is already known from its own registration.
+            result = self.start("conflict", *self.read(HUB, SCRATCH, link=None), thread=NEXT)
+            self.assertEqual(result["current"]["link"], link(HUB))
 
     def test_two_starts_at_once_register_one(self):
         processes = [self.invoke(*self.start_args(thread), *self.read(peer, SCRATCH), background=True)
@@ -300,19 +305,19 @@ class Recovering(KerriganFixture):
 
 class Routing(KerriganFixture):
     def test_without_a_registry_nothing_is_read_or_written(self):
-        before = git_snapshot(self.repo / ".git")
         # A malformed repository record would fail if the no-registry path tried to load it.
         record = next((self.repo / ".git/t3-project-groups-v1/groups").glob("*.json"))
         original = record.read_bytes()
         record.write_text("{")
+        before = git_snapshot(self.repo / ".git")
         result = self.route("direct")
         self.assertEqual(result["reason"], "none")
         self.assertEqual((result["items"], result["requests"]), ([], []))
         self.assertNotIn("hostCall", result)
         self.assertNotIn("calls", result)
         self.assertFalse(self.state.exists())
-        record.write_bytes(original)
         self.assertEqual(git_snapshot(self.repo / ".git"), before)
+        record.write_bytes(original)
 
     def test_every_direct_reason(self):
         with self.unchanged():
@@ -462,7 +467,10 @@ class Publishing(KerriganFixture):
                 if operation[1] == "bootstrap":
                     live = self.route(lead=LEAD_B)["items"]
                     self.assertEqual(len(live), 1)
-                    self.assertNotIn(link(LEAD), live[0]["text"])
+                    changed = self.publish("exists", body=envelope(summary="Changed", options=OPTIONS), lead=LEAD_B)
+                    for text in (live[0]["text"], changed["text"]):
+                        self.assertIn(LEAD_B, text)
+                        self.assertNotIn(link(LEAD), text)
 
     def test_replay_after_pruning_sends_nothing(self):
         self.start()

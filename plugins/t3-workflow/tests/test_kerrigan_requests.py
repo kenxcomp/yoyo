@@ -152,9 +152,16 @@ class Requesting(RequestFixture):
         self.start()
         self.coordinator()
         path = next((self.other / ".git/t3-project-groups-v1/groups").glob("*.json"))
+        original = path.read_bytes()
         path.write_text("{broken")
-        with self.unchanged():
-            self.error(self.invoke(*self.request_args(*self.read())))
+        proof = self.proof([(5, "human", WORDING)], active=5)
+        for _ in range(2):
+            self.error(self.invoke(*self.request_args(*self.read(), proof=proof)))
+            # The user's words are kept once, although nothing could be decided.
+            kept = json.loads(self.state_file.read_text())["requests"]
+            self.assertEqual([[quote["text"] for quote in row["quotes"]] for row in kept], [[WORDING]])
+        path.write_bytes(original)
+        self.send(self.request("ready", *self.read(), proof=proof), LEAD_B, "T3_KERRIGAN_REQUEST_V1 ")
 
     def test_occupied_slot_and_changed_groups(self):
         self.start()
@@ -188,6 +195,7 @@ class Requesting(RequestFixture):
                     self.git(self.other, "remote", "set-url", "origin", self.remote)
                 if outcome == "local_head_missing":
                     self.git(self.remote, "symbolic-ref", "HEAD", "refs/heads/main")
+                    self.git(self.other, "fetch", "-q", "origin")
                     self.git(self.other, "remote", "set-head", "origin", "main")
                 if outcome == "head_stale":
                     self.git(self.other, "remote", "set-head", "origin", "main")

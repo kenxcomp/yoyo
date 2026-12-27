@@ -234,7 +234,7 @@ def flock(fd, op):
         for frame in inspect.stack():
             handle = frame.frame.f_locals.get("handle")
             if hasattr(handle, "fileno") and (handle is fd or handle.fileno() == fd):
-                path = frame.frame.f_locals.get("lock_path")
+                path = frame.frame.f_locals.get("lock_path") or frame.frame.f_locals.get("path")
                 if path:
                     barrier(path)
                     break

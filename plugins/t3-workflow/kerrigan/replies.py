@@ -92,10 +92,14 @@ class Statement:
             raise Stop("item_changed", label=label, text=block)
         wanted = [wire.plain(part) for part in texts]
         for quoted in self.items:
-            before = [{**item, "text": wire.plain(messages.text_of(item))} for item in self.talk.found.items
-                      if item["position"] < quoted["position"] and item.get("runId") != quoted.get("runId")]
-            part = messages.Messages(self.talk.thread, before, self.talk.found.runs, self.talk.found.whole)
-            if messages._showing(part, wanted)[1]:
+            shown = {}
+            for item in self.talk.found.items:
+                run = item.get("runId")
+                if (item["type"] == "assistant_message" and run not in (None, quoted.get("runId"))
+                        and item["position"] < quoted["position"]):
+                    # The host can split one answer over several messages, also inside a text.
+                    shown[run] = wire.plain(f"{shown.get(run, '')} {messages.text_of(item)}")
+            if not any(all(messages._shows(seen, part) for part in wanted) for seen in shown.values()):
                 raise Stop("not_shown", label=label, text=block)
 
 
@@ -147,7 +151,7 @@ def reply(args):
         raise Stop("unconfirmed", label=label, replyId=old["id"])
     if old and old["source"]["lead"] == lead:
         return {"outcome": "ready", "label": label, "replyId": old["id"], "hostCall": old["call"]}
-    said, block = Statement(talk, quotes), wire.item(label, item)
+    said, block = Statement(talk, quotes), wire.item(label, inbox.current(item, group))
     if item["strict"] and not (said.queued and item["rev"] > 1) and not (
             said.is_fresh and said.names(label, item["rev"])):
         raise Stop("confirm_here", label=label, text=block)
