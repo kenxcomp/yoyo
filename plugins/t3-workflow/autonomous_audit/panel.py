@@ -97,14 +97,25 @@ class AuditPanelApp:
             decisions = view.decision_rows(data, category, items)
             # Standing rules do not apply in scoped contexts, so no rule is shown as effective there.
             rule = rules.effective(self.ctx.project_key, category) if rules and not self.scope else None
+            confirmed = confirmations.covers(receipts, category, decisions)
+            if category == "peer-inquiry":
+                self._add_outcomes(data["sessionId"], items, decisions)
             rows.append({
                 "category": category, "label": registry.label(category), "eligible": registry.eligible(category),
                 "ineligibleReason": registry.ineligible_reason(category),
-                "confirmed": confirmations.covers(receipts, category, decisions),
+                "confirmed": confirmed,
                 "rule": rule and {"ruleId": rule.rule_id, "scope": rule.scope, "revision": rule.revision},
                 "decisions": decisions,
             })
         return rows
+
+    def _add_outcomes(self, session, items, decisions):
+        """Show what became of each inquiry. A closed session takes no entry, so its journal is read at each request."""
+        from inquiry.sessions import outcomes
+        found = outcomes(self.ctx.common_dir, session) if self.ctx.common_dir else {}
+        for (name, item), row in zip(items, decisions):
+            if not str(item.get("dedupeKey")).endswith("-outcome"):
+                row["peerInquiry"] = {"outcome": found.get((item.get("threadId"), name), "unreadable")}
 
     def state(self):
         rules, rules_view = self._rules()

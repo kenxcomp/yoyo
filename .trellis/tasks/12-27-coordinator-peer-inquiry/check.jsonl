@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Verify the boundary between message, evidence, decision and action"}
+{"file": "docs/agent-architecture.md", "reason": "Verify that stage authority and the trust boundary still hold"}
+{"file": "plugins/t3-workflow/references/cross-repo.md", "reason": "Verify that the existing contract is unchanged"}
+{"file": "plugins/t3-workflow/references/standing-rules.md", "reason": "Verify that no standing rule can decide a reserved option, and the lock order"}
+{"file": "plugins/t3-workflow/references/autonomous-mode-protocol.md", "reason": "Verify audit entries and the unchanged prohibition of task launches"}
+{"file": ".trellis/tasks/12-27-coordinator-peer-inquiry/design.md", "reason": "Verify invariants I-1 to I-16 and the named accepted limits"}
+{"file": ".trellis/tasks/12-27-coordinator-peer-inquiry/research/plans/review-ledger.md", "reason": "Verify the implementation checks and the mandatory guards"}

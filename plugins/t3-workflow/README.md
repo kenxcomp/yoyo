@@ -154,6 +154,16 @@ When a requirement in one repository also needs changes in another, ask the coor
 
 The other repository must be a T3 project on this machine for its coordinators to be found. In autonomous mode a cross-repo route still waits for you unless you asked for it. See the [cross-repo reference](references/cross-repo.md).
 
+### Peer inquiry between coordinators
+
+Two features often need the same port, lockfile or simulator. When one blocks a task, the coordinator finds the active coordinator that owns it and sends one question. The same works for a single read-only fact, such as the state of a contract on the other branch.
+
+- **One question, one answer.** Nobody forwards a question or answers an answer, and the wait is limited (90 seconds by default). An inquiry carries no task and changes no code.
+- **Only the owner releases.** It stops the registered process or removes the registered lockfile only after four checks: the resource is its own, the task and its cleanup are finished, nobody uses it, and the action touches only this one object. Otherwise it says who uses it and why.
+- **You stay in control.** The launch card asks for this permission. Without a clear result you choose between another resource and waiting. Simulators and other kinds are never released automatically.
+
+It works between coordinators on this machine. In autonomous mode both sides record the inquiry in the audit. See the [peer inquiry reference](references/peer-inquiry.md).
+
 ### T3 sidebar
 
 Coordinators stay pinned at top level. Their Dispatchers and Workers go into one shared, collapsible group named **Background · Dispatchers & Workers**, across all repositories. An idle Dispatcher settles itself, and a Worker is archived after its cleanup is verified. To sort existing threads, ask the coordinator to tidy the sidebar. It shows a plan first and leaves threads without a workflow record alone. See the [sidebar reference](references/sidebar.md).

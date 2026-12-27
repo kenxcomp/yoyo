@@ -181,6 +181,16 @@ Each Apple platform build leaves ~5–9 GB of `DerivedData`. Clean ONLY paths ex
 
 ---
 
+### 4c. Registered Exclusive Resources (`<git-common-dir>/t3-peer-inquiry-v1/owned/*.json`)
+Skip this when the folder is absent. A settled cleanup together with the lifetime `task` tells other coordinators that nobody needs the resource any more, so leave no open question here. For each record of THIS worktree with the lifetime `task` ([peer inquiry](../../references/peer-inquiry.md), section 5):
+
+1. **Process of a port**: if PID and start time are still the recorded ones and this task started it, stop exactly that process. Otherwise leave it alone and report it.
+   **Lockfile**: an unchanged file can still be in use. Let the program that this task started end in its normal way, which usually removes its lockfile. Never remove a remaining file yourself. Leave it in place and report it. When another coordinator needs it, `t3-peer-inquiry.py answer` can remove it after all of its checks.
+2. If a person still needs it, run `python3 -B "$PLUGIN_ROOT/scripts/t3-peer-inquiry.py" register --kind KIND --id ID --lifetime keep --reason TEXT` in the same worktree instead.
+3. Never edit or delete a record, and never touch a resource of another worktree.
+
+---
+
 ## Step 5 — Final Cleanliness & Disk Space Report
 
 Run in the host workspace:
@@ -201,3 +211,4 @@ Report concisely in **English** when returning the completion receipt/message to
    - Temporary branches atomically deleted via `update-ref -d` (names + verified `EXPECTED_TIP_SHA` + basis) and any retained branches
    - Simulators closed/shut down/deleted (UDID + `origin` + method: `device_close` / `simctl`) and any retained simulators (with reason)
    - Session-owned `DerivedData` / build output roots removed (paths + approximate reclaimed size) and any retained roots
+   - Registered exclusive resources stopped, kept with a reason, or left alone (kind + ID)

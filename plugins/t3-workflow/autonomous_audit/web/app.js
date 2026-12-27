@@ -6,6 +6,10 @@ const SCOPE = {project: '仅本项目', global: '所有项目'};
 const KIND = {
   choice: '方案选择', 'group.command': '项目组命令', 'cr.command': '审查命令', 'workflow.advance': '阶段推进'
 };
+const INQUIRY = {
+  open: '尚无结果', unreadable: '记录无法读取', released: '已释放', in_use: '正在使用', idle_retained: '有意保留',
+  not_owned: '不归被询问方所有', fact_answered: '已回答', declined: '已拒绝', timeout: '等待超时', unreachable: '无法送达'
+};
 const CLEANUP = {
   unset: '尚未清理', deleted: '已删除', 'not-found': '任务已不存在', failed: '删除失败', none: '没有绑定定时任务'
 };
@@ -30,6 +34,8 @@ export function evidenceText(value) {
   }
   return plain(value);
 }
+
+export const inquiryText = inquiry => inquiry ? INQUIRY[inquiry.outcome] || plain(inquiry.outcome) : '';
 
 export function formatTime(value) {
   const time = new Date(value);
@@ -217,7 +223,7 @@ function decisionCard(row, decision) {
       badge(RISK[decision.riskLevel] || '风险未知', RISK[decision.riskLevel] ? `risk-${decision.riskLevel}` : '')),
     el('h3', {class: 'text'}, decision.summary || '—'),
     facts(['采用方案', decision.recommendedChoice], ['理由', decision.rationale],
-      ['时间', formatTime(decision.decidedAt)], ['位置', place(decision)]),
+      ['询问结果', inquiryText(decision.peerInquiry)], ['时间', formatTime(decision.decidedAt)], ['位置', place(decision)]),
     details(`detail:${key}`, '当时的全部选项与依据',
       decision.availableOptions.length
         ? el('ul', {class: 'options'}, decision.availableOptions.map(option => el('li', {}, text(option)))) : '',
