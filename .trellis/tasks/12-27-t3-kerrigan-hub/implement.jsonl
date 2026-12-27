@@ -1,0 +1,9 @@
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Reuse the cross-repo readers, store helpers and transcript matcher instead of copies"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Host reads, hub state, group records and session files meet in one command"}
+{"file": "docs/agent-architecture.md", "reason": "Stage authority, trust boundary and recovery rules that the hub must respect"}
+{"file": "plugins/t3-workflow/references/cross-repo.md", "reason": "Discovery outcomes, launch contract and the unchanged handoff protocol"}
+{"file": "plugins/t3-workflow/references/peer-inquiry.md", "reason": "Separate peer protocol that never passes through the hub"}
+{"file": "plugins/t3-workflow/references/requirement-interview.md", "reason": "Interview contract that gets one exception"}
+{"file": "plugins/t3-workflow/references/autonomous-mode-protocol.md", "reason": "Grouped session file and pending decisions used by the filter"}
+{"file": "plugins/t3-workflow/references/sidebar.md", "reason": "Pinning of the hub thread and tidy rules"}
+{"file": ".trellis/tasks/12-27-t3-kerrigan-hub/research/plans/review-ledger.md", "reason": "Implementation checks and guards of the design review"}

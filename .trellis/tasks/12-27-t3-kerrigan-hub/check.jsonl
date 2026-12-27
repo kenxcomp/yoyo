@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Verify the boundary between message, stored claim and applied effect"}
+{"file": "docs/agent-architecture.md", "reason": "Verify that stage authority and the trust boundary still hold"}
+{"file": "plugins/t3-workflow/references/cross-repo.md", "reason": "Verify that the handoff contract and its output are unchanged"}
+{"file": "plugins/t3-workflow/references/peer-inquiry.md", "reason": "Verify that no hub command renders an inquiry"}
+{"file": "plugins/t3-workflow/references/autonomous-mode-protocol.md", "reason": "Verify the filter against the session contract"}
+{"file": ".trellis/tasks/12-27-t3-kerrigan-hub/design.md", "reason": "Verify invariants I-1 to I-15 and the accepted limits"}
+{"file": ".trellis/tasks/12-27-t3-kerrigan-hub/research/plans/review-ledger.md", "reason": "Verify the implementation checks and mandatory guards"}
