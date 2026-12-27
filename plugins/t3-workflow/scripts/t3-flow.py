@@ -16,7 +16,7 @@ from communication.store import Busy, transaction
 from observability import record
 from policy import dispatch, routing, standard, tdd
 from policy.preferences import read_preferences
-from visualgate import gate
+from visualgate import gate, waiver
 
 
 def read(path):
@@ -353,6 +353,7 @@ def worker(root, args, head, current):
                 event.update(event="task.completed" if final else "stage.completed", evidenceRef=ref)
                 state.verify_success(r, event)
             validate("event", event)
+            waiver.check_pause(event.get("options", []))
             if group_id:
                 pub_pr = continuation.published_pr_url(current) if event["event"] == "task.completed" else None
                 if args.human_direct:

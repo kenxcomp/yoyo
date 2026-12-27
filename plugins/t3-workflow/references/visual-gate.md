@@ -11,7 +11,9 @@ Use this reference for a task that builds a screen from a locked design. An inde
 
 A new launch is gated when `uiMockupRef` is not blank, or when `uiConstraints` contains the token `VISUAL_GATE=required`, separated by commas or spaces. Add the token for an approved design that has no mockup reference. Tasks that were launched, queued or initialized before this version stay ungated.
 
-A gated `task.launch` of a Project Group needs `transportMode: "local-v2"`. `group submit` refuses the three other modes with `visual_gate_transport`.
+A gated `task.launch` of a Project Group needs `transportMode: "local-v2"`. `group submit` refuses the three other modes with `visual_gate_transport`. It refuses a late activation with the same code when the task was launched with another mode or is unknown.
+
+A local `uiMockupRef` is one absolute path: the approved file, or the folder that holds all approved files. `group submit`, or `prepare` without a group, refuses an absolute path that does not exist, and so also a list or a `#fragment`, with `visual_gate_mockup`. A URL and a relative reference are not checked at launch.
 
 The marker `<git-dir>/t3-visual-gate.json` shows that a worktree belongs to a gated task:
 
@@ -157,7 +159,7 @@ There is one PNG or JPEG for each cell. All have the viewport size of their cell
 | `image_in_checkout` | The image is in a worktree, a Git directory or another checkout |
 | `image_size` | The size or the scale does not match |
 | `not_settled` | `settledBy` is blank or `chromeComplete` is not true |
-| `captures_already_failed` | The Judge already failed exactly these images. Fix the screen first |
+| `captures_already_failed` | The Judge already failed exactly these images for this contract. Fix the screen first. After a change of the contract or of a design file, the same images can be judged again |
 
 ## 5. Judge
 
@@ -261,7 +263,7 @@ After a FAIL, fix the screen. Only when a fix is impossible, request a waiver:
 
 The Main Window opens the source itself, saves it as `sourceCopy`, and writes one entry for each finding. `passage` and `versionStatement` are exact quotes from the copy, and `versionStatement` contains the version of the request. Use `unsupported` when the passage describes another behavior, and `ambiguous` when it does not name the restriction directly. Leave out both fields for a performance regression.
 
-The risk is always `high`. An approval needs `localized` findings of the kind `spacing`, `readability` or `rendering`, unchanged images, and one of these causes:
+The risk is always `high`. An approval needs `localized` findings of the dimension `spacing` or `theme` and of the kind `spacing`, `readability` or `rendering`, unchanged images, and one of these causes:
 
 - `os-framework-limit` with `confirmed` for every finding
 - `performance-regression` of at least 25 percent: `|faithful - accepted| / accepted`, in the bad direction
@@ -269,7 +271,7 @@ The risk is always `high`. An approval needs `localized` findings of the kind `s
 | Output of a refusal | Meaning |
 |---|---|
 | `ALLOWED=0`, `RISK_LEVEL=high`, `DECISION=refuse-visual-waiver`, `REASON=…`, exit 1 | No approval |
-| `NEXT=worker-fix` | Kind, scope, images, measurement or cause do not qualify. Resolve the pause with a fix |
+| `NEXT=worker-fix` | Dimension, kind, scope, images, measurement or cause do not qualify. Resolve the pause with a fix |
 | `NEXT=queue-pending` | The source, a quote, an assessment or the category does not qualify. Queue it for the user |
 
 `record-decision` stores a refusal in `refusedWaivers[]` and also prints `REFUSED_ID=RW-…` and `DEDUPLICATED`. The key is always the waiver ID. A refused waiver stays refused in its session. A repeated approval gives the same `AD-` ID only for an identical `visualWaiver`. A changed one is refused with `NEXT=queue-pending`, and nothing is stored. The rule applies to every input that contains a `visualWaiver` object, the token or a waiver ID, whatever its category. An input without a complete `request` stores a refusal only if it contains exactly one waiver ID.

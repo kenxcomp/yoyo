@@ -44,6 +44,12 @@ def options(waiver_id):
     return [token(waiver_id), "Fix the finding instead", "Ask a person to look at the screen"]
 
 
+def check_pause(offered):
+    """A pause that asks for a waiver offers exactly its options, because every audit record lists them."""
+    for found in TOKEN.findall("\n".join(offered)):
+        require(offered == options(found.split()[1]), "a pause for a visual waiver needs exactly the options of waiver-request")
+
+
 def identity(request):
     return "vw-" + digest(request)[:32]
 
@@ -162,7 +168,8 @@ def _authority(repo, record, waiver_id, request, group, command, approval, sessi
             return None
         if entry["authSource"] == "user-confirmed":
             return "user-confirmed"
-        approval, session = entry.get("decisionAuditId"), entry.get("autonomousSessionId")
+        approval = entry.get("decisionAuditId") if decision["options"] == options(waiver_id) else None
+        session = entry.get("autonomousSessionId")
     elif approval == "user-confirmed":
         if not pause_event:
             return None

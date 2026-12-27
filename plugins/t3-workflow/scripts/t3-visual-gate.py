@@ -103,6 +103,8 @@ class Task:
                                "--expected-revision", str(self.section["revision"])], cwd=self.root, input=encode(payload),
                               env=env, capture_output=True, text=True)
         if done.returncode:
+            if "CAPTURES_FAILED" in done.stderr:
+                raise Refusal("captures_already_failed", "the Judge already failed exactly these images", FIX)
             for mark, reason in (("STATE_CONFLICT", "state_conflict"), ("HEAD_CHANGED", "head_changed")):
                 if mark in done.stderr:
                     raise Refusal(reason, "the workflow state or HEAD changed at the same time", "repeat the command")
@@ -164,9 +166,7 @@ def do_capture(root, args):
     head = head_of(root)
     items = captures.collect(task.section["contract"], entries)
     print_of = fingerprint.of_commit(root, head, task.section["contract"]["nonUiPaths"])
-    digest, old = captures.digest_of(items), task.section["captures"]
-    if old and old["fingerprint"] == print_of and digest in task.section["failedCaptureDigests"]:
-        raise Refusal("captures_already_failed", "the Judge already failed exactly these images", FIX)
+    digest = captures.digest_of(items)
     if dirty(root):
         raise Refusal("tree_dirty", "the working tree changed during the capture", "commit, then capture again")
     task.update("set-captures", dict(digest=digest, headSha=head, fingerprint=print_of, items=items), head)
@@ -218,8 +218,6 @@ def do_judge_start(root, args):
                 or taken["fingerprint"] != fingerprint.of_commit(root, head, wanted["nonUiPaths"])
                 or any(contract.file_sha(i["path"]) != i["sha256"] for i in taken["items"])):
             raise Refusal("captures_stale", "the captures do not show the present UI files", "commit, then run capture again")
-        if taken["digest"] in section["failedCaptureDigests"]:
-            raise Refusal("captures_already_failed", "the Judge already failed exactly these images", FIX)
         run = dict(nonce=secrets.token_hex(16), clientRequestId=args.batch, role=role, headSha=head,
                    fingerprint=taken["fingerprint"], contractDigest=wanted["digest"], captureDigest=taken["digest"])
         task.update("start-run", run, head)

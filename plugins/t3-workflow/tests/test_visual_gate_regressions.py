@@ -153,20 +153,19 @@ class Waivers(waivers.FailedRun):
                         "--visual-approval", "user-confirmed")
         self.check("waived", "waiver_covers_findings")
 
-    def test_approval_records_every_printed_option(self):
+    def test_every_record_has_the_printed_options(self):
         self.failed()
         waiver = self.request_waiver()
-        body, printed = self.approval(waiver), waiver["options"]
+        printed = waiver["options"]
         location = Path(fields(self.success(self.auto("path")))["STATE_FILE"])
         before = location.read_bytes()
-        for options in (printed[:1], printed[:2], printed[::-1], [*printed, "Wait"], ["\n".join(printed)]):
-            with self.subTest(options=options):
-                result = self.auto("record-decision", "--json", json.dumps(dict(body, availableOptions=options)))
-                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                self.assertIn("availableOptions", result.stderr)
-                self.assertEqual(location.read_bytes(), before)
+        body = dict(self.approval(waiver), availableOptions=printed[:1])
+        self.audit("record-decision", dict(body, category="product-fork"), next_step="queue-pending")
+        self.assertEqual(self.state()["refusedWaivers"][0]["availableOptions"], printed)
+        location.write_bytes(before)
         audit = self.audit("record-decision", body)["DECISION_ID"]
-        # An entry without the full list, for example of an older engine, is no authority either.
+        self.assertEqual(self.state()["autoDecisions"][0]["availableOptions"], printed)
+        # An entry without the full list is no authority.
         self.pause_flow(options=printed)
         stored = location.read_bytes()
         shortened = json.loads(stored)
@@ -177,6 +176,32 @@ class Waivers(waivers.FailedRun):
         location.write_bytes(stored)
         self.resolution(1, waiver["token"], *approval)
         self.check("waived", "waiver_covers_findings")
+
+    def test_waiver_pause_offers_exactly_the_printed_options(self):
+        self.failed()
+        waiver = self.request_waiver()
+        printed = waiver["options"]
+        for options in (printed[:2], printed[::-1], [*printed, "Wait"], ["Please " + printed[0], *printed[1:]]):
+            with self.subTest(options=options):
+                body = dict(event="decision.required", summary="A spacing mismatch.", options=options,
+                            recommendation=options[0])
+                refused = self.python(ROOT / "scripts/t3-flow.py", "result", "--request", self.request, "--thread",
+                                      "worker", "--incident", self.file("incident", body), at=self.worker)
+                self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                self.assertIn("exactly the options of waiver-request", refused.stderr)
+        self.pause_flow(options=printed)
+
+    def test_group_audit_needs_the_options_of_the_pause(self):
+        name = "vw-" + "a" * 32
+        printed = waiver_module.options(name)
+        entry = dict(op="task.resolve", decisionId="D", decisionAuditId="AD-001", autonomousSessionId="S")
+        for options, source, authority in ((printed, "autonomous-policy", "AD-001"),
+                                           ([*printed, "Wait"], "autonomous-policy", None),
+                                           ([*printed, "Wait"], "user-confirmed", "user-confirmed")):
+            with self.subTest(source=source, options=options), patch.object(waiver_module, "_audited", return_value=True):
+                group = dict(groupId="G", commands={"C": dict(entry, authSource=source)},
+                             decisions={"D": dict(status="open", originReceiptId="R", options=options)})
+                self.assertEqual(waiver_module._authority(self.repo, {}, name, {}, group, "C", None, None, None), authority)
 
 
 class RefusedWaiver(VisualGroup):
@@ -251,16 +276,28 @@ class Evidence(waivers.FailedRun):
         corrected = deepcopy(PLAN)
         corrected["rules"]["alignmentSpacing"] = "Align the list with the window frame."
         self.install_contract(corrected)
-        self.assertEqual(self.section()["failedCaptureDigests"], [])
         self.capture(images)
         self.judge(number=2)
         self.check("pass", "fresh_pass")
 
         self.install_contract()
-        self.assertEqual(self.section()["failedCaptureDigests"], [self.section()["captures"]["digest"]])
         self.capture(images, reason="captures_already_failed")
         self.start_judge("judge-3", reason="captures_already_failed")
         self.check("stale", "contract_changed")
+
+    def test_an_old_failure_survives_a_change_of_the_contract(self):
+        self.standalone()
+        self.install_contract()
+        for number in range(1, 22):
+            self.capture(serial=number)
+            self.judge(number=number, failed=True)
+        self.assertNotIn("judge-task-1", [run["taskId"] for run in self.section()["runs"]])
+        corrected = deepcopy(PLAN)
+        corrected["rules"]["alignmentSpacing"] = "Align the list with the window frame."
+        self.install_contract(corrected)
+        self.capture(serial=1)
+        self.install_contract()
+        self.capture(self.images(serial=1), reason="captures_already_failed")
 
     def test_conflicting_reply_cannot_change_accepted_evidence(self):
         self.standalone()

@@ -1406,10 +1406,9 @@ run_auto_perl() {
       my $rationale = $req_nonempty_str->($h->{rationale}, "rationale");
       my $dedupe    = $opt_str->($h, "dedupeKey", "decision");
       $dedupe = $waiver->{id} // "" if $waiver;
-      # The same list as options() in visualgate/waiver.py.
-      my @printed = ("approve-visual-waiver $dedupe", "Fix the finding instead", "Ask a person to look at the screen");
-      fail2("availableOptions of a visual waiver must be exactly the options of waiver-show")
-        if $waiver && !$waiver->{next} && $J->encode($avail_opts) ne $J->encode(\@printed);
+      # Every record of a waiver has the options that its pause offered: options() in visualgate/waiver.py.
+      $avail_opts = ["approve-visual-waiver $dedupe", "Fix the finding instead", "Ask a person to look at the screen"]
+        if $waiver && length($dedupe);
       fail2("evidence is required for auditable auto-decision") unless exists $h->{evidence};
       my $ev_plain  = $ast_to_plain->($h->{evidence});
       if (ref($ev_plain) eq "HASH") {

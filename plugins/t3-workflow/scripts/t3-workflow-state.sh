@@ -1048,6 +1048,8 @@ run_state_perl() {
       fail2("STATE_CONFLICT: expected visualGate.revision=$exp_rev, got $rev") unless $rev == int($exp_rev);
       my $open = $g->{pendingRun}[0] ne "null" ? $g->{pendingRun}[1] : undef;
       my $val = sub { $_[0]{$_[1]}[1] };
+      # A failure belongs to one contract and one set of captures.
+      my $attempt = sub { sha256_hex(join(" ", @_)) };
       my %is_failed = map { $_->[1] => 1 } @{$g->{failedCaptureDigests}[1]};
       if ($vop =~ /\A(?:set-captures|start-run|finish-run)\z/ && $val->($p, "headSha") ne $head_of->($wt_raw)) {
         fail2("HEAD_CHANGED: HEAD is not " . $val->($p, "headSha"));
@@ -1062,13 +1064,6 @@ run_state_perl() {
             fail2("the contract narrows $k") if grep { !$has{$_->[1]} } @{$small->{$k}[1]};
           }
           fail2("the contract narrows fixedSize") if $old->{fixedSize}[1] && !$p->{fixedSize}[1];
-          if ($val->($old, "digest") ne $val->($p, "digest")) {
-            # Only a FAIL against the new contract still blocks the recorded captures.
-            my $print = $g->{captures}[0] eq "null" ? "" : $val->($g->{captures}[1], "fingerprint");
-            my %failed = map { $val->($_, "captureDigest") => 1 } grep { $val->($_, "verdict") eq "FAIL"
-              && $val->($_, "contractDigest") eq $val->($p, "digest") && $val->($_, "fingerprint") eq $print } map { $_->[1] } @{$g->{runs}[1]};
-            $g->{failedCaptureDigests} = $A->([map { $S->($_) } sort keys %failed]);
-          }
         }
         $g->{contract} = $in;
       } elsif ($vop eq "set-captures") {
@@ -1076,8 +1071,8 @@ run_state_perl() {
         fail2("a Judge run is open") if $open;
         if ($g->{captures}[0] ne "null" && $val->($g->{captures}[1], "fingerprint") ne $val->($p, "fingerprint")) {
           $g->{failedCaptureDigests} = $A->([]);
-        } elsif ($is_failed{$val->($p, "digest")}) {
-          fail2("the Judge already failed these captures");
+        } elsif ($is_failed{$attempt->($val->($g->{contract}[1], "digest"), $val->($p, "digest"))}) {
+          fail2("CAPTURES_FAILED: the Judge already failed these captures");
         }
         $g->{captures} = $in;
       } elsif ($vop eq "start-run") {
@@ -1088,7 +1083,8 @@ run_state_perl() {
         fail2("the run has other inputs than the recorded contract and captures")
           unless $val->($p, "contractDigest") eq $val->($g->{contract}[1], "digest")
             && $val->($p, "captureDigest") eq $val->($c, "digest") && $val->($p, "fingerprint") eq $val->($c, "fingerprint");
-        fail2("the Judge already failed these captures") if $is_failed{$val->($p, "captureDigest")};
+        fail2("CAPTURES_FAILED: the Judge already failed these captures")
+          if $is_failed{$attempt->($val->($p, "contractDigest"), $val->($p, "captureDigest"))};
         fail2("this batch already has a recorded run")
           if grep { $val->($_->[1], "clientRequestId") eq $val->($p, "clientRequestId") } @{$g->{runs}[1]};
         $g->{pendingRun} = $in;
@@ -1121,7 +1117,8 @@ run_state_perl() {
         my $keep = $g->{waiverRequest}[0] eq "null" ? "" : $val->($g->{waiverRequest}[1], "runTaskId");
         my $extra = @{$g->{runs}[1]} - 20;
         $g->{runs} = $A->([grep { $extra-- <= 0 || $val->($_->[1], "taskId") eq $keep } @{$g->{runs}[1]}]);
-        push @{$g->{failedCaptureDigests}[1]}, $S->($val->($p, "captureDigest")) if $val->($p, "verdict") eq "FAIL";
+        push @{$g->{failedCaptureDigests}[1]}, $S->($attempt->($val->($p, "contractDigest"), $val->($p, "captureDigest")))
+          if $val->($p, "verdict") eq "FAIL";
         $g->{pendingRun} = $NULL->();
       } elsif ($vop eq "drop-run") {
         fail2("no such Judge run is open") unless $open && $val->($open, "nonce") eq $val->($p, "nonce");
