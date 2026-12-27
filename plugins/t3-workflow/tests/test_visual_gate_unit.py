@@ -268,12 +268,13 @@ class Release(Temporary):
         ):
             with self.subTest(checked_out=checked_out, stage=stage, archived=archived, refs=refs):
                 subprocess.run(["git", "-C", repo, "switch", "-q", checked_out], check=True)
-                for path in (archive, directory / gate.STATE):
+                for path in (archive, directory / gate.STATE, directory / gate.RELEASE):
                     path.unlink(missing_ok=True)
                 if stage:
                     (directory / gate.STATE).write_text("{" if stage == "damaged" else json.dumps(self.state(repo, stage)))
                 if archived:
                     archive.write_text(json.dumps(self.state(repo, "cleaned-up")))
+                    (directory / gate.RELEASE).write_text(archive.name + "\n")
                 self.assertEqual(gate.evaluate(repo, "HEAD", "publish", refs=refs)["reason"], wanted)
 
     def test_released_worktree_pushes_other_branches_only(self):

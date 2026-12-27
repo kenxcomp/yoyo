@@ -16,6 +16,8 @@ from . import fingerprint, judge, waiver
 from .contract import Refusal, block_digest, check_mockup, file_sha, parse, source
 
 MARKER, STATE = "t3-visual-gate.json", "t3-workflow-state.json"
+# Written by reset with the name of its archive. A new marker or a new state removes it.
+RELEASE = "t3-visual-gate.released"
 FIELDS = {"v", "owner", "branch", "coordinator", "task"}
 OPEN = ("not_required", "pass", "waived")
 ACTIVATION = {"visualGate": "required"}
@@ -92,6 +94,7 @@ def write_marker(directory, record):
     try:
         with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as handle:
             handle.write(encode(data) + "\n")
+        path.with_name(RELEASE).unlink(missing_ok=True)
         os.rename(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -197,13 +200,11 @@ def ended(directory, marker, record):
     except Closed as exc:
         if exc.reason == "state_unreadable":
             return False
-    for path in directory.glob(STATE + ".archived-*"):
-        try:
-            if decode(path.read_bytes())["taskBranch"] == marker["branch"]:
-                return True
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-    return False
+    try:
+        archive = directory / Path((directory / RELEASE).read_text().strip()).name
+        return decode(archive.read_bytes())["taskBranch"] == marker["branch"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def resolve(root, record=None, refs=(), holder=None):

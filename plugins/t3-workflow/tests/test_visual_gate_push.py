@@ -1,7 +1,9 @@
+import json
 from pathlib import Path
 import shlex
 
 from visual_gate_support import BRANCH, ROOT, VisualFixture, VisualGroup
+from visualgate import gate
 
 
 class Hook(VisualFixture):
@@ -56,6 +58,23 @@ class Hook(VisualFixture):
                 self.git("config", key, value)
                 self.deny("git push origin", "push_bulk")
                 self.git("config", "--unset", key)
+
+    def test_configuration_of_another_remote_does_not_block(self):
+        self.standalone()
+        self.install_contract()
+        self.capture()
+        self.judge()
+        explicit = f"{self.head()}:refs/heads/{BRANCH}"
+        self.git("remote", "add", "backup", self.home / "origin.git")
+        for key, value in [("remote.backup.mirror", "true"), ("remote.backup.push", "refs/heads/*:refs/heads/*")]:
+            self.git("config", key, value)
+        self.allow(f"git push origin {explicit}")
+        self.allow(f"git push --repo=origin origin {explicit}")
+        self.allow("git push origin")
+        for command in (f"git push backup {explicit}", "git push backup", "git push",
+                        f'git push "$REMOTE" {explicit}', f"git -c remote.origin.mirror=true push origin {explicit}"):
+            with self.subTest(command=command):
+                self.deny(command, "push_bulk")
 
     def test_inherited_git_dir_and_changed_directory(self):
         self.stale()
@@ -148,9 +167,9 @@ class Release(VisualFixture):
         self.assert_release_after_reset(group, "feat/task-1")
         group.deny("git push origin HEAD", at=child)
 
-    def assert_release_after_reset(self, case, old_branch):
+    def assert_release_after_reset(self, case, old_branch, new_branch="feat/unrelated"):
         case.success(case.wf("reset", "--confirm"))
-        case.git("switch", "-qc", "feat/unrelated")
+        case.git("switch", "-qc", new_branch)
         case.check("not_required", "released")
         case.allow("git push origin HEAD")
         case.deny(f"git push origin {old_branch}:refs/heads/old")
@@ -181,6 +200,25 @@ class Release(VisualFixture):
         self.deny("git push origin HEAD", reason="state_missing")
         self.standalone(required=False)
         self.check("missing", "contract_missing")
+
+    def test_archive_of_an_earlier_state_does_not_release(self):
+        self.standalone()
+        self.success(self.wf("reset", "--confirm"))
+        self.standalone()
+        self.statefile().unlink()
+        self.git("switch", "-qc", "feat/unrelated")
+        self.check("invalid", "state_missing")
+        self.deny("git push origin HEAD", reason="state_missing")
+        self.git("switch", "-q", BRANCH)
+        self.standalone()
+        self.assert_release_after_reset(self, BRANCH, "feat/next")
+
+    def test_archive_of_an_earlier_binding_does_not_release(self):
+        self.flow_start(direct=True)
+        self.success(self.wf("reset", "--confirm"))
+        gate.bind_marker(json.loads(self.flow_path().read_text()))
+        self.git("switch", "-qc", "feat/unrelated")
+        self.check("invalid", "state_missing")
 
 
 class Command(VisualFixture):

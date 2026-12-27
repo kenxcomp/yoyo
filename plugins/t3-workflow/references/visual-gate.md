@@ -23,7 +23,7 @@ The marker `<git-dir>/t3-visual-gate.json` shows that a worktree belongs to a ga
 
 `coordinator` and `task` are empty for a task without a flow record. Never edit or delete the marker. The first command of a gated Worker is `t3-visual-gate.py status`. If it reports `marker_missing`, the Dispatcher has not bound the task yet: repeat it.
 
-The gate ends for a worktree when the task has ended **and** another branch is checked out there. A task has ended when its last accepted event is `task.completed`, when its stage is `completed` or `cleaned-up`, or after `reset`. The old branch stays gated. A detached HEAD is not another branch.
+The gate ends for a worktree when the task has ended **and** another branch is checked out there. A task has ended when its last accepted event is `task.completed`, when its stage is `completed` or `cleaned-up`, or after `reset`. That release holds until the next `init` or binding: an archive of an earlier state never ends the current task. The old branch stays gated. A detached HEAD is not another branch.
 
 ### Late activation
 
@@ -197,7 +197,7 @@ The optional Bash hook stops a direct `git push` from or into a gated worktree. 
 | `push_visual_gate` | The gate is closed for a pushed commit. The text of `check` follows |
 | `push_source_unresolved` | A refspec contains a variable or does not resolve. The message prints the `push` command for HEAD |
 | `push_destination_unresolved` | The repository of the push cannot be determined. Use a literal command |
-| `push_bulk` | `--all`, `--branches`, `--mirror`, `--tags`, a configured refspec or mirror, or `push.default=matching`. Name one `<sha>:refs/heads/<branch>` |
+| `push_bulk` | `--all`, `--branches`, `--mirror`, `--tags`, a refspec or mirror configured for the selected remote (for any remote if the command names none), or `push.default=matching`. Name one `<sha>:refs/heads/<branch>` |
 
 Deletions and dry runs are not checked. The hook cannot see aliases and scripts. The receipts, `verify-final-gate` and `verify-merge` stay closed in every case.
 

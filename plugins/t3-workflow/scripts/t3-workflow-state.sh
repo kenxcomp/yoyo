@@ -974,6 +974,9 @@ run_state_perl() {
           unlink($marker) or fail2("cannot remove $marker: $!");
         }
       }
+      # The archive of an earlier state must not release the task of this one.
+      my $release = dirname($st_file) . "/t3-visual-gate.released";
+      unlink($release) or $!{ENOENT} or fail2("cannot remove $release: $!");
       $commit_ast_atomically->($st_file, $ast);
       exit 0;
     }
@@ -1978,6 +1981,8 @@ cmd_reset() {
   done
   [ "$confirm" -eq 1 ] || die "reset: --confirm is required"
   check_target_safe "$STATE_FILE"
+  _gate_dir=$(dirname "$STATE_FILE")
+  check_target_safe "$_gate_dir/t3-visual-gate.released"
   if [ ! -f "$STATE_FILE" ]; then
     printf 'NOTHING_TO_RESET=1\n'
     return 0
@@ -1985,6 +1990,10 @@ cmd_reset() {
   run_state_perl check-reset "$STATE_FILE" "$WORKTREE_ROOT" "$BRANCH" "$force" || exit 2
   dest="${STATE_FILE}.archived-$(date -u +%Y%m%dT%H%M%SZ)"
   mv "$STATE_FILE" "$dest" || die "reset: failed archiving $STATE_FILE"
+  if [ -e "$_gate_dir/t3-visual-gate.json" ]; then
+    printf '%s\n' "$(basename "$dest")" > "$_gate_dir/t3-visual-gate.released" \
+      || die "reset: archived $dest, but the visual gate stays closed: run init, then reset again"
+  fi
   printf 'ARCHIVED=%s\n' "$dest"
 }
 

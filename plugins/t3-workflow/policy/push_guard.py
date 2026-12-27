@@ -8,6 +8,7 @@ from visualgate import gate
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/t3-visual-gate.py"
 CONFIG = r"^(remote\..*\.(push|mirror)|push\.default)$"
+LITERAL = r"[\w@%+=:,./-]+"  # The shell cannot turn such a word into another remote.
 VALUE_OPTIONS = ("--push-option", "--receive-pack", "--exec", "--repo")
 OPTIONS = VALUE_OPTIONS + (
     "--all", "--branches", "--mirror", "--tags", "--dry-run", "--delete", "--force", "--force-with-lease",
@@ -65,26 +66,31 @@ def short(ref):
     return re.sub(r"^(refs/)?heads/", "", ref)
 
 
-def configured_bulk(root, configs, explicit):
-    """The configuration entry that lets this push publish more than one named ref, or None."""
+def configured_bulk(root, configs, remote, explicit):
+    """The configuration entry that lets this push publish more than one named ref, or None.
+
+    Without a literal remote the entries of every remote count."""
     try:
         found = state.git(root, *(word for value in configs for word in ("-c", value)), "config", "--get-regexp", CONFIG)
     except ValueError:  # Git reports "no entry" as a failure.
         return None
+    literal = re.fullmatch(LITERAL, remote or "")
     for line in found.splitlines():
         name, _, value = line.partition(" ")
+        if literal and name.rpartition(".")[0] not in ("push", "remote." + remote):
+            continue
         mirror = name.endswith(".mirror") and value.lower() not in ("false", "no", "off", "0")
         if mirror or not explicit and (name.endswith(".push") or value == "matching"):
             return name
     return None
 
 
-def sources(root, options, refspecs, configs):
+def sources(root, options, remote, refspecs, configs):
     """[(source, branch names)] that the push publishes."""
     bulk = options & BULK or {r for r in refspecs if r.lstrip("+") == ":" or "*" in r or r.startswith("^")}
     if bulk:
         raise Blocked("push_bulk", f"visual gate: {sorted(bulk)[0]} publishes more than one named commit. " + EXPLICIT)
-    name = configured_bulk(root, configs, bool(refspecs))
+    name = configured_bulk(root, configs, remote, bool(refspecs))
     if name:
         raise Blocked("push_bulk", f"visual gate: the Git configuration {name} selects what is pushed. " + EXPLICIT)
     if refspecs:
@@ -133,7 +139,7 @@ def check(push, directory, holder, cwd):
     if push is None:
         raise Blocked("push_destination_unresolved", "visual gate: the repository of this git push cannot be determined. "
                       "Use a literal command: git -C <directory> push <remote> <sha>:refs/heads/<branch>")
-    for source, refs in sources(root, options, refspecs, push["configs"]):
+    for source, refs in sources(root, options, remote, refspecs, push["configs"]):
         try:
             state.require(not re.search(r"[$`]", " ".join([source, *refs])), "variable")
             commit = state.git(root, "rev-parse", "--verify", "--quiet", "--end-of-options", source + "^{commit}")
