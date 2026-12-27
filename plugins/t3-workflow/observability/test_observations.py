@@ -297,8 +297,15 @@ class Observations(unittest.TestCase):
             file = next(leaf.glob("*.json"))
             os.utime(file, ns=(1, 1))
 
+        def widen():
+            next(leaf.glob("*.json")).chmod(0o644)
+
+        def link():
+            backup = self.home / f"backup-{time.monotonic_ns()}"
+            os.link(next(leaf.glob("*.json")), backup)
+
         for change in (publish, lambda: publish(task="new"), lambda: publish(coordinator="new"), replace, touch,
-                       lambda: shutil.rmtree(leaf)):
+                       widen, link, lambda: shutil.rmtree(leaf)):
             root = self.phantom("p")
             leaf = root / digest("t-coord") / digest("t-worker")
             with self.before("fcntl.flock", change):

@@ -123,14 +123,24 @@ def check_directory(path):
         raise PermissionError("unsafe metrics directory")
 
 
-def check_locked(folder, handle):
-    """Cleanup renames a task under its exclusive lock, so a waiting lock can end up on a removed directory."""
-    held, named = os.fstat(handle), folder.lstat()
-    if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino):
-        raise BlockingIOError(errno.EAGAIN, "task directory was replaced")
+def lock(folder, operation):
+    """Return the open handle that locks this checked directory. Every lock of a task by its path comes from here.
+
+    Cleanup renames a task under its exclusive lock, so a waiting lock can end up on a removed directory.
+    """
+    handle = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(handle, operation)
+        held, named = os.fstat(handle), folder.lstat()
+        if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino):
+            raise BlockingIOError(errno.EAGAIN, "task directory was replaced")
+        return handle
+    except BaseException:
+        os.close(handle)
+        raise
 
 
-def _lock(folder, operation, create):
+def _lock_from_root(folder, operation, create):
     """One attempt from the store root down. Return the open handle that holds the lock."""
     for path in (folder.parents[2], folder.parents[1], folder.parent, folder):
         if create:
@@ -144,14 +154,7 @@ def _lock(folder, operation, create):
                     raise
                 raise FileNotFoundError(errno.ENOENT, "parent directory was removed") from exc
         check_directory(path)
-    handle = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(handle, operation)
-        check_locked(folder, handle)
-        return handle
-    except BaseException:
-        os.close(handle)
-        raise
+    return lock(folder, operation)
 
 
 @contextmanager
@@ -168,7 +171,7 @@ def directory(project, coordinator, task, *, exclusive=False, create=True, wait=
     while True:
         started = time.monotonic()
         try:
-            handle = _lock(folder, operation, create)
+            handle = _lock_from_root(folder, operation, create)
             break
         except (BlockingIOError, FileNotFoundError) as exc:
             # Without `create` a missing directory is final. So is a missing home directory.
@@ -332,11 +335,9 @@ def load(project, coordinator, task, *, clear=False):
 def read_existing(folder):
     """Read already-hashed scopes without mkdir or contending with event writers."""
     check_directory(folder)
-    handle = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    handle = lock(folder, fcntl.LOCK_SH | fcntl.LOCK_NB)
     try:
         # Records are immutable. A concurrent append can appear on the next scan.
-        fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        check_locked(folder, handle)
         return _records(folder)
     finally:
         os.close(handle)

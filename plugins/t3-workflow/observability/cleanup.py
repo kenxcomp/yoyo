@@ -63,19 +63,21 @@ def opened(name, parent=None, device=None):
 
 
 def listing(handle):
-    """Name, inode, size and modification time of each entry, without its content."""
-    found = {}
-    for name in os.listdir(handle):
-        info = os.stat(name, dir_fd=handle, follow_symlinks=False)
-        found[name] = (info.st_ino, info.st_size, info.st_mtime_ns)
-    return found
+    """The metadata of each entry by name, without its content."""
+    return {name: os.stat(name, dir_fd=handle, follow_symlinks=False) for name in os.listdir(handle)}
+
+
+def snapshot(infos):
+    """All that the scan judges about the entries, and what shows new content. The locked comparison uses it too."""
+    return {name: (info.st_ino, info.st_mode, info.st_uid, info.st_nlink, info.st_size, info.st_mtime_ns)
+            for name, info in infos.items()}
 
 
 @dataclass
 class Project:
     name: str
     flaws: set = field(default_factory=set)
-    tasks: dict = field(default_factory=dict)  # (coordinator, task): (inode, listing)
+    tasks: dict = field(default_factory=dict)  # (coordinator, task): (inode, snapshot)
     rows: list = field(default_factory=list)
     newest_ms: int = 0
 
@@ -123,7 +125,7 @@ def _file_flaw(name, info, pending):
 
 
 def _scan_task(handle, scope, project):
-    infos = {name: os.stat(name, dir_fd=handle, follow_symlinks=False) for name in os.listdir(handle)}
+    infos = listing(handle)
     pending = {info.st_ino for name, info in infos.items() if name.endswith(".pending")}
     originals, audits = {}, []
     for name, info in infos.items():
@@ -152,8 +154,7 @@ def _scan_task(handle, scope, project):
     if not originals:
         project.flaws.add("empty")
     project.rows.extend(originals.values())
-    inventory = {name: (info.st_ino, info.st_size, info.st_mtime_ns) for name, info in infos.items()}
-    project.tasks[scope[1:]] = (os.fstat(handle).st_ino, inventory)
+    project.tasks[scope[1:]] = (os.fstat(handle).st_ino, snapshot(infos))
 
 
 def _children(handle, device, project):
@@ -255,7 +256,7 @@ def _unchanged(root, device, project, scope, handles):
     inode, noted = project.tasks[scope]
     if not (_names(root, project.name, top) and _names(top, coordinator, owner) and _names(owner, task, handle)):
         return False
-    if os.fstat(handle).st_ino != inode or listing(handle) != noted:
+    if os.fstat(handle).st_ino != inode or snapshot(listing(handle)) != noted:
         return False
     # Tasks that this run has already removed are missing. Anything new shows that the project is in use.
     coordinators = {known for known, _ in project.tasks}

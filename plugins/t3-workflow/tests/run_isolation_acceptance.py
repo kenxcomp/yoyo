@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -95,8 +96,8 @@ def run(name, command, metrics, limit, deadline, stop):
     if stop.is_set() or started >= deadline:
         result["problems"].append("not started before the total time limit")
         return result
-    with tempfile.TemporaryDirectory(prefix="t3-sentinel-", ignore_cleanup_errors=True) as folder:
-        home = Path(folder).resolve()
+    home = Path(tempfile.mkdtemp(prefix="t3-sentinel-")).resolve()
+    try:
         preferences = home / ".config/t3-workflow/strategy.json"
         preferences.parent.mkdir(mode=0o700, parents=True)
         preferences.write_text(json.dumps(PREFERENCES), encoding="utf-8")
@@ -118,6 +119,9 @@ def run(name, command, metrics, limit, deadline, stop):
             if result["problems"]:
                 log.seek(max(0, log.seek(0, os.SEEK_END) - 4000))
                 result["output"] = log.read().decode(errors="replace")
+    finally:
+        # A process that a stopped suite left behind can still write here.
+        shutil.rmtree(home, ignore_errors=True)
     result["seconds"] = round(time.monotonic() - started, 1)
     return result
 

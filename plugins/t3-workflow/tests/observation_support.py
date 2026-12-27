@@ -253,8 +253,9 @@ def age(folder, hours):
 
 # A child pauses at a documented operating-system seam. Stdout remains the
 # CLI's protocol. A dedicated pipes carry readiness and release.
+# Python 3.9 stores `os.unlink` and others in a class of pathlib, where a wrapper would become a method.
 BARRIER = r"""
-import fcntl, os, runpy, select, sys
+import fcntl, os, pathlib, runpy, select, sys
 root, script, phase, needle, signal, release, *args = sys.argv[1:]
 sys.path.insert(0, root)
 signal, release = int(signal), int(release)
