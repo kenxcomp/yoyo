@@ -49,7 +49,11 @@ def _build_outputs(args):
     from . import reconcile, scan
     receipt = None
     if args.receipt:
-        receipt = decode(Path(args.receipt).read_bytes())
+        given = decode(Path(args.receipt).read_bytes())
+        require(isinstance(given, dict), "the receipt must be a JSON object")
+        # `cleanup-receipt` fills in these fields itself, so its input is also valid here without them.
+        receipt = {"version": 1, "groupId": "draft", "commandId": "draft", "workerThreadId": "draft",
+                   "status": "pending_run_verification", **given}
         validate("group-cleanup-receipt", receipt)
     top = git(os.getcwd(), "rev-parse", "--show-toplevel")
     state = decode(workflow(top, "show", "--allow-branch-mismatch"))

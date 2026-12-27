@@ -2,7 +2,7 @@
 
 It reads files and never takes a lock, starts Git or writes.
 """
-from collections import defaultdict
+from collections import Counter, defaultdict
 import os
 from pathlib import Path
 import time
@@ -250,16 +250,25 @@ def _external(scanner, system_root, until):
     return rows, notes_of_links
 
 
-def _measure(scanner, rows, inner, until):
-    """Fill in the sizes. The deepest paths come first, so a shared file counts for the most specific row."""
-    rows = sorted(rows, key=lambda row: (-row["path"].count("/"), row["path"]))
-    asked = [row for row in rows if not row.pop("skip", False)]
-    sizes = scanner.ask([{"op": "measure", "path": row["path"], "exclude": inner[row["path"]], "shared": True}
-                         for row in asked], until)
+def _measure(scanner, rows, inner):
+    """Fill in the sizes. The deepest paths come first, so a shared file counts for the most specific row.
+
+    This order mixes the categories. Each has an equal part of the time, and a row can use only what the parts of the
+    other waiting categories leave.
+    """
+    rows = sorted(rows, key=lambda row: (row["category"] == EXTERNAL, -row["path"].count("/"), row["path"]))
+    waiting, spent = Counter(row["category"] for row in rows), Counter()
+    part = (scanner.deadline - time.monotonic()) / max(1, len(waiting))
     for row in rows:
-        row.update(_NO_SIZE)
-    for row, size in zip(asked, sizes):
+        started, category = time.monotonic(), row["category"]
+        waiting[category] -= 1
+        reserved = sum(max(0, part - spent[name]) for name, count in waiting.items() if count and name != category)
+        size = None
+        if not row.pop("skip", False):
+            request = {"op": "measure", "path": row["path"], "exclude": inner[row["path"]], "shared": True}
+            size = scanner.ask([request], scanner.deadline - reserved)[0]
         row.update(size or _NO_SIZE)
+        spent[category] += time.monotonic() - started
 
 
 def _containment(rows):
@@ -279,21 +288,14 @@ def run(cwd, system_root="/"):
         found = scanner.one("survey", cwd=cwd)
         notes = found["notes"] if found else ["The search for tasks did not finish, so their worktrees and outputs are missing"]
         rows = found["rows"] if found else []
-        # Every group with rows has an equal share of the time that is left. What it does not use goes to the next ones.
-        groups = [group for group in ([row for row in rows if row["category"] == name] for name in CATEGORIES) if group]
-
-        def share(index):
-            now = time.monotonic()
-            return now + (scanner.deadline - now) / (len(groups) + 1 - index)
-
         # The external folders are only listed here, because they can contain registered outputs.
-        external, links = _external(scanner, os.path.abspath(system_root), share(0))
+        now = time.monotonic()
+        until = now + (scanner.deadline - now) / (len({row["category"] for row in rows}) + 1)
+        external, links = _external(scanner, os.path.abspath(system_root), until)
         rows += external
         notes += links
         inner, overlaps = _containment(rows)
-        for index, group in enumerate(groups):
-            _measure(scanner, group, inner, share(index))
-        _measure(scanner, external, inner, scanner.deadline)
+        _measure(scanner, rows, inner)
     partial = found is None or not all(row["complete"] for row in rows)
     if any(not row["complete"] for row in external):
         notes.append("An external folder exceeded its limit or could not be read. Its size is a lower bound")

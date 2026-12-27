@@ -20,7 +20,7 @@ from communication import (  # noqa: E402
     cleanup_correction, contracts, group_commands, group_store, groups, state as snapshots, transport,
 )
 from policy import test_gate  # noqa: E402
-from retirement import execute, ledger, phases  # noqa: E402
+from retirement import execute, facts, ledger, phases  # noqa: E402
 
 FLOW = ROOT / "scripts/t3-flow.py"
 STATE = ROOT / "scripts/t3-workflow-state.sh"
@@ -156,7 +156,9 @@ class PathTests(Fixture):
                 self.assertEqual(paths.canonical(f"{self.tmp}/{spelling}"), f"{self.tmp}/{target}")
                 self.upsert(row(f"{self.tmp}/{spelling}"))
                 self.assertIn("RESULT=updated", self.upsert(row(f"{self.tmp}/{target}", kind="test-output")))
-        self.upsert(row("build/out"))
+        # A relative row of an older version stays readable, but no new one is written.
+        self.upsert(row("build/out"), code=2)
+        self.edit(lambda data: data["ownership"]["buildOutputs"].append(row("build/out")))
         self.assertIn("RESULT=unchanged", self.upsert(row(self.worktree / "build/out")))
         self.assertEqual([r["path"] for r in self.rows()], [*(f"{self.tmp}/{s}" for s in cases), "build/out"])
 
@@ -1026,6 +1028,31 @@ class CorrectionTests(DiskFixture):
         with mock.patch.object(cleanup_correction, "load_frozen_command", return_value=payload):
             self.assertIn("report-only", self.refuse(["r0"])["authorizedMessage"])
 
+    def test_retirement_halts_only_without_any_receipt(self):
+        """The last reading before the halt, also when `settle-cleanup` moves the receipt at that moment."""
+        unit = SimpleNamespace(local=SimpleNamespace(cwd=self.repo))
+        unit.receipt_of = lambda *args: facts.Unit.receipt_of(unit, *args)
+
+        def ended(run="r0"):
+            item = SimpleNamespace(group=groups.find_group(self.repo, group_id=self.gid), task_id="t", key=("local", "w"))
+            return phases._ended_without_receipt(unit, item, "c", run)
+        self.bind("r0")
+        self.assertEqual((ended(), ended("other")), (True, False))
+        self.receipt()
+        self.assertFalse(ended())
+        content = self.active().read_bytes()
+        self.active().write_text("{")
+        self.assertTrue(ended())
+        self.active().write_bytes(content)
+        self.active().rename(self.refused(0))
+        self.assertFalse(ended())
+        self.refused(0).rename(self.active())
+        self.assertFalse(ended())
+        self.register(row(self.tmp / "gone"))
+        self.assertEqual(self.settle("r0")["action"], "correct_receipt")
+        self.bind("r1")
+        self.assertEqual((ended(), ended("r1")), (False, False))
+
     def test_retirement_counts_and_joins_every_run(self):
         self.refuse(["r0"])
         self.bind("r1")
@@ -1042,8 +1069,8 @@ class CorrectionTests(DiskFixture):
                                refused_receipts=lambda _item: [first],
                                scope=SimpleNamespace(dispatchers=[], groups=[]))
         data = {"plan": {"links": {}, "retained": [], "stays": []}, "deletedSchedules": [], "confirmation": {"id": "x"}}
-        facts = phases.summary_facts(unit, data)
-        self.assertEqual((facts["removedWorktrees"], facts["deletedBranches"]), (["/child", "/two"], ["tmp/x"]))
+        summary = phases.summary_facts(unit, data)
+        self.assertEqual((summary["removedWorktrees"], summary["deletedBranches"]), (["/child", "/two"], ["tmp/x"]))
         run = SimpleNamespace(unit=unit, data=data)
         cleaned = next(value for value in vars(execute).values() if hasattr(value, "_cleaned"))._cleaned
         self.assertEqual(cleaned(run, {self.gid: {"c": "t"}}), {"w": ["r0", "r1"]})
@@ -1107,6 +1134,7 @@ class HookTests(Fixture):
         expanded = [
             "swift build --build-path $HOME/x", 'swift build --build-path "$HOME/x"', "swift build --build-path ~/x",
             "swift build --build-path=~/x", f"swift build --build-path {top}/*", f"swift build --build-path {top}/{{a,b}}",
+            f"swift build --build-path {top}/x\\",
             f"swift build --build-path $(echo {top}/x)", f"swift build --build-path `echo {top}/x`",
             'sh -c "swift build --build-path $HOME/x"', "sh -c 'swift build --build-path $HOME/x'",
             """sh -c "swift build --build-path '\\$HOME/x'\"""", f"eval 'swift build --build-path {top}/x'",
@@ -1360,7 +1388,7 @@ class AuditTests(DiskFixture):
         self.upsert(row(kept, "retained"))
         self.upsert(row(done, "cleaned"))
         self.upsert(row(gone))
-        self.upsert(row("build"))
+        self.edit(lambda data: data["ownership"]["buildOutputs"].append(row("build")))
         self.upsert(row(self.home))
         os.symlink(kept, self.tmp / "link")
         self.edit(lambda data: data["ownership"]["buildOutputs"].append(row(self.tmp / "link")))

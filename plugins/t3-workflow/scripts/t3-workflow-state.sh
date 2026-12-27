@@ -1194,6 +1194,8 @@ run_state_perl() {
       my $rec_ast = $read_typed_file->($in_file, "build output record");
       $validate_bo_ast->($rec_ast, "buildOutput");
       my $rec = $rec_ast->[1];
+      # Stored rows of an older version may be relative and stay readable.
+      fail2("buildOutput.path must be absolute") unless $rec->{path}[1] =~ m{\A/};
       fail2("buildOutput.source is written only by the hook") if exists $rec->{source};
       my $wants_active = $rec->{disposition}[1] eq "active";
       fail2("--reopen requires the disposition active") if $mode eq "reopen" && !$wants_active;

@@ -79,7 +79,7 @@ def words(text):
                 value.append(char)
             value.append(following)
             continue
-        if char in "$`":
+        if char in "$`" or char == "\\":     # Shells differ in what they do with a backslash at the end.
             literal, started = False, True
             value.append(char)
             continue

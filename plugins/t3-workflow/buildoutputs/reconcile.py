@@ -253,6 +253,11 @@ def compare(scanner, disk, receipt):
     measured = [path for path in dict.fromkeys(path for _code, path in codes) if path in present
                 and not (path == disk.root and disk.status != paths.PROVEN)]
     sizes = dict(zip(measured, scanner.ask({"op": "measure", "path": path} for path in measured)))
+    # A path that exists but was not measured to the end was not examined either.
+    codes.update(dict.fromkeys(("scan_incomplete", row.path) for row in disk.rows
+                               if row.path in sizes and not (sizes[row.path] or {}).get("complete")
+                               and not row.is_evidence and row.path not in retained.items
+                               and not (is_root_retained and disk.in_root(row.path))))
     result.findings = [_finding(code, path, sizes.get(path)) for code, path in codes] + root_findings
 
     result.unverified = [entry.path for entry in entries if not entry.is_known]
