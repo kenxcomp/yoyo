@@ -971,13 +971,16 @@ run_state_perl() {
     }
 
     if ($op eq "patch") {
-      my ($st_file, $in_file, $wt_raw, $branch_raw, $now) = @ARGV;
+      my ($st_file, $in_file, $wt_raw, $branch_raw, $now, $visual_raw) = @ARGV;
       my ($wt, $branch) = ($dec_utf8->($wt_raw), $dec_utf8->($branch_raw));
       my $ast = $read_typed_file->($st_file, "state");
       $validate_state_ast->($ast);
       $check_identity->($ast, $wt, $branch, 0);
       my $patch = $read_typed_file->($in_file, "patch input");
+      my $from = $ast->[1]{stage}[1];
       $merge_patch->($ast, $patch, 0);
+      fail2($dec_utf8->($visual_raw))
+        if length($visual_raw) && $from eq "stage1-planning" && $ast->[1]{stage}[1] eq "stage2-implementing";
       my $cur_rev = int($ast->[1]{testGate}[1]{revision}[1]);
       $ast->[1]{testGate}[1]{revision} = $N->($cur_rev + 1);
       $ast->[1]{updatedAt} = $S->($now);
@@ -1349,7 +1352,7 @@ run_state_perl() {
     }
 
     if ($op eq "record-calibration") {
-      my ($st_file, $in_file, $wt_raw, $branch_raw, $head_sha, $now) = @ARGV;
+      my ($st_file, $in_file, $wt_raw, $branch_raw, $head_sha, $now, $gated) = @ARGV;
       my ($wt_u, $branch) = ($dec_utf8->($wt_raw), $dec_utf8->($branch_raw));
       my $wt = $wt_raw;
       my $ast = $read_typed_file->($st_file, "state");
@@ -1459,7 +1462,8 @@ run_state_perl() {
       $pc->{minorAdjustments}   = exists $ch->{minorAdjustments} ? $ch->{minorAdjustments} : $A->([]);
       $pc->{crFocusNotes}       = exists $ch->{crFocusNotes}     ? $ch->{crFocusNotes}     : $A->([]);
       if ($st eq "passed" || $st eq "passed-with-notes") {
-        $ast->[1]{stage} = $S->("stage2-calibrated");
+        # recover() treats Stage 3 in stage2-calibrated as not started, so a gated task keeps its stage.
+        $ast->[1]{stage} = $S->("stage2-calibrated") unless $gated eq "1" && $cur_stage eq "stage3-cr-pr";
         $ast->[1]{mergeState}[1]{lastVerifiedStage} = $S->("calibrated");
         $ast->[1]{testGate} = $default_test_gate_ast->() unless exists $ast->[1]{testGate};
         my $cur_rev = int($ast->[1]{testGate}[1]{revision}[1]);
@@ -1532,7 +1536,7 @@ run_state_perl() {
 
     # Single-snapshot, locked, pinned-HEAD check-stage-ready (zero split-read race!)
     if ($op eq "check-ready") {
-      my ($st_file, $for_stage, $wt_raw, $branch_raw) = @ARGV;
+      my ($st_file, $for_stage, $wt_raw, $branch_raw, $visual_raw) = @ARGV;
       my ($wt_u, $branch) = ($dec_utf8->($wt_raw), $dec_utf8->($branch_raw));
       my $wt = $wt_raw;
       my $ast = $read_typed_file->($st_file, "state");
@@ -1547,7 +1551,7 @@ run_state_perl() {
       fail2("git status failed") if $rc_st != 0;
       my $tree_clean = length($porc) ? 0 : 1;
 
-      my @errs;
+      my @errs = length($visual_raw) ? ($dec_utf8->($visual_raw)) : ();
       my $tm = $plain->{taskMeta};
       my $ms = $plain->{mergeState};
       my $pc = $plain->{planCalibration};
@@ -1781,7 +1785,8 @@ cmd_patch() {
   [ -f "$STATE_FILE" ] || die "patch: state file missing ($STATE_FILE) — run init first"
   in_tmp=$(mktemp "${TMPDIR:-/tmp}/t3wf-patch.XXXXXX") || die "cannot create temp file"
   read_json_input_to_file "$infile" "$inline" "$in_tmp"
-  run_state_perl patch "$STATE_FILE" "$in_tmp" "$WORKTREE_ROOT" "$BRANCH" "$(now_utc)"
+  read_visual_gate plan
+  run_state_perl patch "$STATE_FILE" "$in_tmp" "$WORKTREE_ROOT" "$BRANCH" "$(now_utc)" "$VISUAL_TEXT"
   rc=$?
   rm -f "$in_tmp"
   [ "$rc" -eq 0 ] || exit "$rc"
@@ -1912,7 +1917,10 @@ cmd_record_calibration() {
   head_sha=$(git rev-parse HEAD) || die "record-calibration: cannot resolve HEAD"
   in_tmp=$(mktemp "${TMPDIR:-/tmp}/t3wf-cal.XXXXXX") || die "cannot create temp file"
   read_json_input_to_file "$infile" "$inline" "$in_tmp"
-  run_state_perl record-calibration "$STATE_FILE" "$in_tmp" "$WORKTREE_ROOT" "$BRANCH" "$head_sha" "$(now_utc)"
+  read_visual_gate publish
+  _gated=0
+  case "$VISUAL_STATE" in open|closed) _gated=1 ;; esac
+  run_state_perl record-calibration "$STATE_FILE" "$in_tmp" "$WORKTREE_ROOT" "$BRANCH" "$head_sha" "$(now_utc)" "$_gated"
   rc=$?
   rm -f "$in_tmp"
   return "$rc"
@@ -1937,7 +1945,12 @@ cmd_check_stage_ready() {
     printf 'READY=0\nFOR=%s\nSTATE_EXISTS=0\nREASON=state file missing (%s)\n' "$for_stage" "$STATE_FILE"
     return 1
   fi
-  run_state_perl check-ready "$STATE_FILE" "$for_stage" "$WORKTREE_ROOT" "$BRANCH"
+  VISUAL_TEXT=""
+  case "$for_stage" in
+    stage2) read_visual_gate plan ;;
+    stage3) read_visual_gate publish ;;
+  esac
+  run_state_perl check-ready "$STATE_FILE" "$for_stage" "$WORKTREE_ROOT" "$BRANCH" "$VISUAL_TEXT"
 }
 
 cmd_reset() {

@@ -325,6 +325,7 @@ def worker(root, args, head, current):
             require(meta.get("publishAuthorized") is True, "task is not publishAuthorized")
             require(cr.get("publishStatus") == "published", "crState.publishStatus is not published")
             pr_url = continuation.validate_pr_url(cr.get("prUrl"))
+            gate.require_open(root, head, "publish", r)
             pub_res = continuation.publish_pr_milestone(
                 root, group_id=group_id, group_scope_id=scope_coord, task_id=task,
                 request_id=args.request, worker_thread=args.thread, stage=cmd["stage"],
