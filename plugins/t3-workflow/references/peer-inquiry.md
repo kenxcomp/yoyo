@@ -95,7 +95,7 @@ collect --lead THREAD --group ID --event ID [--run-id ID] [--send-failed expired
 
 Pass `--run-id` from the send result once. Without it `collect` finds the run by its marker.
 
-- `waiting`: `calls` has one `t3_thread_wait` of at most 45 seconds that never passes the deadline. Make it, then run `collect` again. When the wait reports that the run has ended, make the read in `readAfterEnd` first and pass it with `--read`.
+- `waiting`: `calls` has one `t3_thread_wait` of at most 45 seconds that never passes the deadline. Make it, then run `collect` again. While the message is queued, the wait has no `runId` and is for the run that keeps the thread busy. When the wait reports that the run has ended, make the read in `readAfterEnd` first and pass it with `--read`.
 - `evidence_required`: `calls` has one read of the target's newest page. Pass it with `--read`.
 - Every other outcome is final and never changes. Only `resourceNow` and `resume` are determined again by each call. It has `inquiryId`, `terminal: true`, `reason`, `reply` (the parsed answer or null), `nextStep`, `resume` (section 4 or null) and `late`.
 

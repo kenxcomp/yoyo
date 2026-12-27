@@ -171,14 +171,16 @@ def _load_page(args, record):
     return page, taken, None
 
 
-def _open_step(record, now, reason):
-    """The next read-only call while there is no outcome."""
+def _open_step(record, now, reason=None):
+    """The next read-only call while there is no outcome. `reason` says why the page must be read first."""
     thread, left = record["target"]["leadThreadId"], wire.moment(record["deadline"]) - now
     read = peers.thread_call(thread, **PAGE)
-    if record["runId"] is None or left <= 0:
-        return peers.evidence_required([(read, thread, reason)])
+    if left <= 0 or reason and record["runId"] is None:
+        return peers.evidence_required([(read, thread, reason or "stale")])
+    # A queued message has no run yet. Without an ID the wait is for the run that keeps the thread busy.
+    run = {"runId": record["runId"]} if record["runId"] else {}
     wait = {"tool": "t3_thread_wait", "save": None, "args": {
-        "threadId": thread, "runId": record["runId"], "timeoutMs": max(1, min(WAIT_LIMIT_MS, int(left * 1000)))}}
+        "threadId": thread, **run, "timeoutMs": max(1, min(WAIT_LIMIT_MS, int(left * 1000)))}}
     # The wait can report the end of the run before the deadline. Only this read shows it to `collect`.
     return {"outcome": "waiting", "inquiryId": record["inquiryId"], "deadline": record["deadline"], "calls": [wait],
             "readAfterEnd": read}
@@ -213,7 +215,7 @@ def _advance(args, store, name, record):
             record = _change(store, name, record, runId=run)
         result = ("unreachable", reason, None) if reason else run and _result(page, record, complete)
         if result is None:
-            return record, _open_step(record, now, "stale")
+            return record, _open_step(record, now)
     outcome, reason, reply = result
     return _change(store, name, record, state=FINAL, final={
         "outcome": outcome, "reason": reason, "reply": reply, "late": False}), None

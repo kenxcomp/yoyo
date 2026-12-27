@@ -381,10 +381,14 @@ class Asking(InquiryFixture):
     def test_a_queued_message_is_pending_until_the_deadline(self):
         sent = self.ask()
         before = self.stored()
-        step = self.collect(*self.page(sent, queued=1))
-        self.assertEqual((step["outcome"], step.get("missing")),
-                         ("evidence_required", [{"subject": LEAD_B, "reason": "stale"}]))
-        self.assertEqual(([call["tool"] for call in step["calls"]], self.stored()), (["t3_thread_read"], before))
+        for _ in range(2):
+            step = self.collect(*self.page(sent, queued=1))
+            self.assertEqual((step["outcome"], step["readAfterEnd"]["tool"]), ("waiting", "t3_thread_read"))
+            # It waits for the run that keeps the thread busy instead of reading again and again.
+            call, = step["calls"]
+            self.assertEqual((call["tool"], set(call["args"])), ("t3_thread_wait", {"threadId", "timeoutMs"}))
+            self.assertTrue(1000 < call["args"]["timeoutMs"] <= 45000)
+            self.assertEqual(self.stored(), before)
         self.assertEqual(self.collect(*self.page(sent, self.answer(sent)))["outcome"], "not_owned")
         for event, queued, shift in (("two", 2, 0), ("late", 1, 91)):
             with self.subTest(event):
