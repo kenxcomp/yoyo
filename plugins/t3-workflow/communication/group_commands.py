@@ -194,6 +194,8 @@ def submit(repo, command, *, payload=None, lead_thread=None, dossier=None):
             if bound_wt and pay_wt:
                 require(normalize_worktree_path(bound_wt) == normalize_worktree_path(pay_wt),
                         "task.settle worktreePath conflicts with bound task")
+        from visualgate import gate
+        visual = gate.entry_fields(repo, command, payload)
         if check_standing:
             check_standing(group)
         # All admission checks passed — publish immutable command file create-only before mutating group state (C13).
@@ -227,6 +229,7 @@ def submit(repo, command, *, payload=None, lead_thread=None, dossier=None):
                       "payloadDigest", "observedRunId", "decision", "originReceiptId", "expectedPlanGuard"):
             if opt_k in command:
                 entry[opt_k] = command[opt_k]
+        entry.update(visual)
         if dossier is not None:
             entry["authBasis"] = STANDING_BASIS
         commands[cmd_id] = entry

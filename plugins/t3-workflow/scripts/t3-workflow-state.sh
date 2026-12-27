@@ -947,7 +947,7 @@ run_state_perl() {
     };
 
     if ($op eq "init") {
-      my ($in_file, $st_file, $wt_raw, $common_raw, $branch_raw, $now) = @ARGV;
+      my ($in_file, $st_file, $wt_raw, $common_raw, $branch_raw, $now, $marker_state) = @ARGV;
       my ($wt, $common, $branch) = ($dec_utf8->($wt_raw), $dec_utf8->($common_raw), $dec_utf8->($branch_raw));
       my $ast = $default_state_ast->($wt, $common, $branch, $now);
       if (length($in_file) && -s $in_file) {
@@ -955,6 +955,17 @@ run_state_perl() {
         $merge_patch->($ast, $patch, 1);
       }
       $validate_state_ast->($ast);
+      # A task without a flow record has no other place for its requirement than the marker.
+      my $tm = $ast->[1]{taskMeta}[1];
+      if ($marker_state ne "active" && $tm->{coordinatorThreadId}[1] eq "") {
+        my $marker = dirname($st_file) . "/t3-visual-gate.json";
+        if ($tm->{uiMockupRef}[1] =~ /\S/ || grep { $_ eq "VISUAL_GATE=required" } split /[,\s]+/, $tm->{uiConstraints}[1]) {
+          $commit_ast_atomically->($marker, $O->({v => $N->(1), owner => $S->($wt), branch => $S->($branch),
+                                                  coordinator => $S->(""), task => $S->("")}));
+        } elsif ($marker_state eq "released") {
+          unlink($marker) or fail2("cannot remove $marker: $!");
+        }
+      }
       $commit_ast_atomically->($st_file, $ast);
       exit 0;
     }
@@ -1216,6 +1227,8 @@ run_state_perl() {
       $ast->[1]{testGate}[1]{revision} = $N->($cur_rev + 1);
       $ast->[1]{updatedAt} = $S->($now);
       $validate_state_ast->($ast);
+      my $stored = $list->[$idx][1];
+      $copy_visual_marker->($st_file, $ast->[1]{gitCommonDir}[1], $stored->{canonicalWorktreePath}[1]) if $stored->{hasWorktree}[1];
       $commit_ast_atomically->($st_file, $ast);
       print "DELEGATE_COUNT=" . scalar(@$list) . "\n";
       exit 0;
@@ -1240,6 +1253,7 @@ run_state_perl() {
       if ($idx >= 0) { $list->[$idx] = $n_ast; } else { push @$list, $n_ast; }
       $ast->[1]{updatedAt} = $S->($now);
       $validate_state_ast->($ast);
+      $copy_visual_marker->($st_file, $ast->[1]{gitCommonDir}[1], $path);
       $commit_ast_atomically->($st_file, $ast);
       print "REPLAY_SLOT_COUNT=" . scalar(@$list) . "\n";
       exit 0;
@@ -1674,6 +1688,23 @@ run_state_perl() {
   ' -- "$@"
 }
 
+# Sets VISUAL_STATE: none (no marker), released, open or closed, and VISUAL_TEXT for closed.
+# Without a marker this is one test and starts nothing. An evaluator that cannot answer keeps the gate closed.
+read_visual_gate() {
+  VISUAL_STATE=none; VISUAL_TEXT=""
+  _vg_marker="$(dirname "$STATE_FILE")/t3-visual-gate.json"
+  [ -e "$_vg_marker" ] || [ -L "$_vg_marker" ] || return 0
+  VISUAL_TEXT=$(python3 -B "$(dirname "$(self_path)")/t3-visual-gate.py" check --text --phase "$1" 9>&- 2>/dev/null </dev/null)
+  case "$VISUAL_TEXT" in
+    "visual gate not_required: released;"*) VISUAL_STATE=released; VISUAL_TEXT="" ;;
+    "visual gate not_required:"*) VISUAL_STATE=none; VISUAL_TEXT="" ;;
+    "visual gate pass:"*|"visual gate waived:"*) VISUAL_STATE=open; VISUAL_TEXT="" ;;
+    "visual gate "*) VISUAL_STATE=closed ;;
+    *) VISUAL_STATE=closed
+       VISUAL_TEXT="visual gate invalid: evaluator_unavailable; next: reinstall t3-workflow, then run t3-visual-gate.py check" ;;
+  esac
+}
+
 cmd_path() {
   resolve_paths
   printf 'STATE_FILE=%s\nEXISTS=%s\nWORKTREE_ROOT=%s\nTASK_BRANCH=%s\n' \
@@ -1724,7 +1755,12 @@ cmd_init() {
   else
     : > "$in_tmp"
   fi
-  run_state_perl init "$in_tmp" "$STATE_FILE" "$WORKTREE_ROOT" "$GIT_COMMON_DIR" "$BRANCH" "$(now_utc)"
+  # The release rule needs the state that this command replaces.
+  read_visual_gate publish
+  _marker_state=none
+  if [ "$VISUAL_STATE" = released ]; then _marker_state=released
+  elif [ -e "$_vg_marker" ] || [ -L "$_vg_marker" ]; then _marker_state=active; fi
+  run_state_perl init "$in_tmp" "$STATE_FILE" "$WORKTREE_ROOT" "$GIT_COMMON_DIR" "$BRANCH" "$(now_utc)" "$_marker_state"
   rc=$?
   rm -f "$in_tmp"
   [ "$rc" -eq 0 ] || exit "$rc"
