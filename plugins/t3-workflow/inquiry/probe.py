@@ -283,13 +283,12 @@ def _lockfile(path, budget, lock):
 
 def tracked(paths, root, budget):
     """Whether the worktree `root` tracks one of these files. Paths that differ only in case count too."""
-    names = [f":(icase,literal){os.path.basename(path)}" for path in paths]
-    folder = os.path.dirname(paths[0])
-    found = budget.run("git", "-c", "core.fsmonitor=false", "ls-files", "-z", "--", *names, cwd=folder)
-    # A repository can have appeared around the file since its registration. Then that one has answered.
-    require(is_one(budget.run("git", "rev-parse", "--show-toplevel", cwd=folder).rstrip("\n"), root),
-            "another repository holds the file")
-    return bool(found)
+    # A repository can have appeared around the file since its registration. The index is always the one of `root`.
+    top, prefix = budget.run("git", "rev-parse", "--show-toplevel", "--show-prefix",
+                             cwd=os.path.dirname(paths[0])).split("\n", 1)
+    require(is_one(top, root), "another repository holds the file")
+    names = [f":(icase,literal){prefix[:-1]}{os.path.basename(path)}" for path in paths]
+    return bool(budget.run("git", "-c", "core.fsmonitor=false", "ls-files", "-z", "--", *names, cwd=root))
 
 
 # ---- both kinds ----

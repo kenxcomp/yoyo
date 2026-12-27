@@ -1203,6 +1203,27 @@ class Releasing(OwnerFixture):
         self.refuse(found, "declined", "changed_during_release")
         self.assertEqual((path.exists(), self.git(self.worktree, "ls-files")), (True, "sub/app.lock"))
 
+    def test_a_repository_that_exists_only_during_the_lookup(self):
+        folder = self.worktree / "sub"
+        folder.mkdir()
+        (folder / "app.lock").write_text("1")
+        (folder / "new.lock").write_text("1")
+        self.git(self.worktree, "add", "sub/app.lock")
+        run = probe.Budget.run
+
+        def flicker(budget, *argv, **options):
+            if "ls-files" not in argv:
+                return run(budget, *argv, **options)
+            self.git(folder, "init", "-q")
+            try:
+                return run(budget, *argv, **options)
+            finally:
+                shutil.rmtree(folder / ".git")
+        with unittest.mock.patch.object(probe.Budget, "run", flicker):
+            for name, expected in (("app.lock", True), ("APP.lock", True), ("new.lock", False)):
+                with self.subTest(name):
+                    self.assertEqual(probe.tracked([str(folder / name)], str(self.worktree), probe.Budget(9)), expected)
+
     def test_worktrees_that_differ_only_in_case(self):
         """Neither a holder in the other worktree nor the other worktree's task belongs to this one."""
         other = self.worktree.with_name(self.worktree.name.swapcase())
