@@ -305,7 +305,7 @@ update-visual-gate --op OP --gate-id ID --expected-revision N (--file FILE | --j
 | Failure | Recovery |
 |---|---|
 | The state was lost or reset | `init`, then `contract`, `capture` and a new Judge run |
-| An image or reply was changed or removed | Capture and judge again. If the Judge had failed exactly these images, run `init --force` first, then `contract`, `capture` and a new Judge run |
+| An image or reply was changed or removed | Capture and judge again. If the Judge had failed exactly these images, restore the lost file, or fix the screen and commit first. The state stays as it is |
 | The worktree still belongs to an unfinished task of another branch, so `init` refuses | Finish that task on its branch, or run `reset --confirm --force`, then `init` |
 | HEAD moved while the Judge was running | `judge-start --drop`, then capture again |
 | The merge gate finds no receipt after the worktree was removed | Create the worktree again and deliver the publication receipt |

@@ -21,8 +21,8 @@ OPEN = ("not_required", "pass", "waived")
 ACTIVATION = {"visualGate": "required"}
 CLI = "t3-visual-gate.py "
 AGAIN = "run contract, capture and a new Judge run"
-RECAPTURE = (f"run {CLI}capture, then judge again. If the Judge had failed exactly these images, run "
-             "t3-workflow-state.sh init --force first, then " + AGAIN)
+RECAPTURE = (f"run {CLI}capture, then judge again. If the Judge had failed exactly these images, restore the "
+             "lost file, or fix the screen and commit first")
 NEXT = {
     "marker_invalid": "a person restores the marker file of this worktree",
     "record_missing": "ask the Coordinator to restore the flow record of this task",
@@ -364,17 +364,22 @@ def entry_fields(repo, group, command, payload):
 
 def launched_with_gate(repo, group):
     """Tasks of a group that can be gated, from the group file and the frozen commands."""
-    found = list(group.get("historicalVisualGates") or [])
+    def possible(scope, task, prepared=True):
+        try:
+            record = peek(repo, scope, task)
+        except (OSError, ValueError, KeyError, TypeError):
+            return True
+        # A readable record without a stamp proves that the activation was never committed.
+        return bool(record.get("visualGate")) if record else prepared
+
+    found = [c for c in group.get("historicalVisualGates") or [] if possible(c["groupScopeId"], c["taskId"])]
     commands = group.get("commands") or {}
     sources = {e["taskId"]: e["sourceRepository"] for e in commands.values() if e.get("visualGateVersion")}
     for task, source_repository in sources.items():
         launch = commands.get(((group.get("tasks") or {}).get(task) or {}).get("launchCommandId")) or {}
-        if launch.get("status") not in ("dispatched", "completed", "reconcile_required"):
-            try:
-                if not peek(repo, group["groupScopeId"], task):
-                    continue  # Never prepared, so it cannot own a PR.
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
+        # A launch that was never prepared cannot own a PR.
+        if not possible(group["groupScopeId"], task, launch.get("status") in ("dispatched", "completed", "reconcile_required")):
+            continue
         frozen = load_verified_frozen_command(repo, group["groupId"], launch["commandId"], launch["digest"])
         found.append({"groupId": group["groupId"], "groupScopeId": group["groupScopeId"], "taskId": task,
                       "branch": frozen["payload"]["branch"], "sourceRepository": source_repository})
@@ -398,10 +403,6 @@ def merge_hold(repo, group, command, observation):
             records[key] = peek(repo, *key)
         except (OSError, ValueError, KeyError, TypeError):
             records[key] = {}
-    # A readable record without a stamp proves that the activation was never committed.
-    gated = {key: c for key, c in gated.items() if not records[key] or records[key].get("visualGate")}
-    if not gated:
-        return None
     url, mine = observation.get("prUrl"), (group["groupScopeId"], command["taskId"])
     named = {key for key, record in records.items() if _publications(record, url)}
     repository, branch = (str(observation.get(k) or "").strip() for k in ("headRepository", "headBranch"))

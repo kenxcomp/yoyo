@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 # The fixtures put the plugin on the import path, so they come first.
+import test_visual_gate_merge as merging
 import test_visual_gate_waiver as waivers
 from visual_gate_support import DIMENSIONS, PLAN, ROOT, VisualFixture, VisualGroup, fields, judge_reply
 from communication.group_store import command_file_path
@@ -87,8 +88,21 @@ class RejectedActivation(VisualGroup):
             result = self.merge(cid=cid, command=command)
             self.assertTrue(result["allowed"], result)
         # A record that nobody can read proves nothing, so the source stays necessary.
-        self.flow_path().write_text("{")
+        path = self.flow_path()
+        record = path.read_bytes()
+        path.write_text("{")
         self.merge_hold(self.merge(cid="damaged"), "pr_source_missing")
+        # A reopened slot does not carry a task on that its record ruled out.
+        path.write_bytes(record)
+        self.obj(self.group("close", "--group", self.gid, "--lead", "L1", "--force", "--reason", "Rotate the group"),
+                 "close group")
+        merging.Merging.open_group(self)
+        path.write_text("{")
+        command = self.command_envelope("reopened", "pr.merge", expectedHeadSha=self.head(), prNumber=42,
+                                        prUrl="https://example.invalid/example/project/pull/42")
+        command["taskId"] = "unowned"
+        result = self.merge(cid="reopened", command=command)
+        self.assertTrue(result["allowed"], result)
 
 
 def unusable_mockups(design):
@@ -349,18 +363,27 @@ class Evidence(waivers.FailedRun):
         self.install_contract()
         self.capture(self.images(serial=1), reason="captures_already_failed")
 
-    def test_lost_reply_of_a_failed_run_can_be_replaced(self):
+    def test_lost_reply_of_a_failed_run_keeps_the_workflow_state(self):
         self.failed()
-        Path(self.section()["runs"][0]["replyPath"]).unlink()
+        reply = Path(self.section()["runs"][0]["replyPath"])
+        content = reply.read_bytes()
+        reply.unlink()
+        before = json.loads(self.statefile().read_text())
         advice = self.check("invalid", "reply_missing")["next"]
+        self.assertIn("restore the lost file, or fix the screen and commit first", advice)
+        self.assertNotIn("init", advice)
         self.capture(reason="captures_already_failed")
-        self.assertIn("init --force", advice)
-        state = json.loads(self.statefile().read_text())
-        self.success(self.wf("init", "--force", body={key: state[key] for key in ("stage", "taskMeta")}))
-        self.install_contract()
+        # The restored reply proves the failure again, so a waiver stays possible.
+        reply.write_bytes(content)
+        self.check("failed", "judge_failed")
+        reply.unlink()
+        self.commit("src/fixed.css")
         self.capture()
         self.judge(number=2)
         self.check("pass", "fresh_pass")
+        after = json.loads(self.statefile().read_text())
+        for key in ("stage", "taskMeta", "planCalibration", "crState"):
+            self.assertEqual(after[key], before[key], key)
 
     def test_conflicting_reply_cannot_change_accepted_evidence(self):
         self.standalone()
