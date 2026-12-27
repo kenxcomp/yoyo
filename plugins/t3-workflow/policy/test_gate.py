@@ -897,28 +897,33 @@ def expand_commands(command, base_cwd, depth=0):
     return [entry[:5] for entry in _expand(command, base_cwd, depth, is_literal=True, pwd=None)]
 
 
-def _directory_after_cd(seg, tokens, sep_before, pwd, physical):
-    """The `$PWD` after a `cd` or `pushd` that succeeds, or None if the text does not prove it."""
+def _directory_after_cd(seg, tokens, sep_before, pwd, physical, searches):
+    """The `$PWD` after a `cd` or `pushd` that succeeds, or None if the text does not prove it.
+
+    `searches` tells whether `CDPATH` can lead a relative `cd` elsewhere.
+    """
     if pwd is None and not (len(tokens) == 2 and os.path.isabs(tokens[1])):
         return None
     if len(tokens) != 2 or tokens[1][:1] in ("", "-", "+") or sep_before in ("||", "|") or "!" in _safe_split_tokens(seg)[:-2]:
         return None
     target = tokens[1]
-    if not detect.is_literal(seg, target) or os.environ.get("CDPATH") and target[0] not in "/.":
+    if not detect.is_literal(seg, target) or searches and target[0] not in "/.":
         return None
     logical = os.path.normpath(os.path.join(pwd or "/", target))
     # After a symlink, `..` leads the shell elsewhere than the resolved path of this module.
     return logical if os.path.realpath(logical) == str(physical) else None
 
 
-def _expand(command, base_cwd, depth, *, is_literal, pwd):
+def _expand(command, base_cwd, depth, *, is_literal, pwd, searches=False):
     """`expand_commands` with a sixth item for the build output observer: (text is literal, directory is proven).
 
     `is_literal` tells whether this text reaches its shell exactly as written. `pwd` is the `$PWD` of that shell, or
-    None if it is not proven. Neither changes the first five items, which decide what the gate allows.
+    None if it is not proven. `searches` tells whether an outer shell can have set `CDPATH`. None of them changes the
+    first five items, which decide what the gate allows.
     """
     if depth > 6 or not command or not command.strip():
         return []
+    searches = searches or "CDPATH" in command or bool(os.environ.get("CDPATH"))
     results = []
     cur_cwd = Path(base_cwd).resolve()
     old_cwd = cur_cwd
@@ -938,7 +943,7 @@ def _expand(command, base_cwd, depth, *, is_literal, pwd):
         proven = pwd if len(possible_cwds) == 1 else None
         if is_sub:
             for cand_cwd in possible_cwds:
-                results.extend(_expand(seg, cand_cwd, depth + 1, is_literal=is_literal, pwd=proven))
+                results.extend(_expand(seg, cand_cwd, depth + 1, is_literal=is_literal, pwd=proven, searches=searches))
             prev_was_cd = False
             continue
 
@@ -950,7 +955,7 @@ def _expand(command, base_cwd, depth, *, is_literal, pwd):
 
         for sub in _extract_command_substitutions(seg):
             for cand_cwd in possible_cwds:
-                results.extend(_expand(sub, cand_cwd, depth + 1, is_literal=is_literal and f"$({sub})" in seg, pwd=proven))
+                results.extend(_expand(sub, cand_cwd, depth + 1, is_literal=is_literal and f"$({sub})" in seg, pwd=proven, searches=searches))
 
         tokens = _strip_shell_grammar(_strip_redirections(_safe_split_tokens(seg)))
         if not tokens:
@@ -976,7 +981,7 @@ def _expand(command, base_cwd, depth, *, is_literal, pwd):
             possible_cwds = list(dict.fromkeys([cur_cwd, prev_cwd]))
             results.append((tuple(possible_cwds), seg, tokens, {}, "", (False, False)))
             prev_was_cd = True
-            new_pwd = _directory_after_cd(seg, tokens, sep_before, pwd, cur_cwd) if is_literal else None
+            new_pwd = _directory_after_cd(seg, tokens, sep_before, pwd, cur_cwd, searches) if is_literal else None
             if new_pwd is None or pwd is None or cur_cwd != prev_cwd:
                 pwd, chain = new_pwd, new_pwd and ("&&",)
             continue
@@ -1011,17 +1016,19 @@ def _expand(command, base_cwd, depth, *, is_literal, pwd):
 
         # Track git -C / make -C / pnpm -C directory hints.
         first_base = Path(unwrapped[0]).name
-        # `env -C` changes the directory of one command, and a wrapped cd or eval changes that of the shell.
-        inner_pwd = pwd if seg_cwds == [Path(pwd or "/").resolve()] else None
-        proof = (is_literal, inner_pwd is not None)
-        if first_base in ("cd", "pushd", "popd", "builtin", "eval"):
-            pwd = chain = None
         if first_base in ("git", "make", "pnpm") and len(unwrapped) >= 3:
             for k in range(1, len(unwrapped) - 1):
                 if unwrapped[k] in ("-C", "--dir"):
                     cand = Path(unwrapped[k + 1]).expanduser()
                     seg_cwds = [(cand if cand.is_absolute() else (c / cand)).resolve() for c in seg_cwds]
                     break
+        # `env -C` and `make -C` change the directory of one command. The others can change that of the shell, and its
+        # CDPATH.
+        inner_pwd = pwd if seg_cwds == [Path(pwd or "/").resolve()] else None
+        proof = (is_literal, inner_pwd is not None)
+        if first_base in ("cd", "pushd", "popd", "builtin", "eval", "source") or unwrapped[0] == ".":
+            pwd = chain = None
+            searches = True
 
         # Recursively expand sh/bash/zsh -c "..." (or stdin heredoc) and eval "..."
         if first_base in SHELL_BINARIES:
@@ -1037,20 +1044,20 @@ def _expand(command, base_cwd, depth, *, is_literal, pwd):
                 inner = unwrapped[c_idx + 1]
                 is_inner_literal = is_literal and detect.is_literal(seg, inner)
                 for c in seg_cwds:
-                    results.extend(_expand(inner, c, depth + 1, is_literal=is_inner_literal, pwd=inner_pwd))
+                    results.extend(_expand(inner, c, depth + 1, is_literal=is_inner_literal, pwd=inner_pwd, searches=searches))
                 if "t3-workflow-state.json" in seg:
                     results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, "", (False, False)))
                 continue
             if seg_hd_body:
                 for c in seg_cwds:
-                    results.extend(_expand(seg_hd_body, c, depth + 1, is_literal=False, pwd=inner_pwd))
+                    results.extend(_expand(seg_hd_body, c, depth + 1, is_literal=False, pwd=inner_pwd, searches=searches))
                 if "t3-workflow-state.json" in seg:
                     results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, "", (False, False)))
                 continue
         if first_base == "eval" and len(unwrapped) > 1:
             inner = " ".join(unwrapped[1:])
             for c in seg_cwds:
-                results.extend(_expand(inner, c, depth + 1, is_literal=False, pwd=inner_pwd))
+                results.extend(_expand(inner, c, depth + 1, is_literal=False, pwd=inner_pwd, searches=searches))
             continue
 
         results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, seg_hd_body, proof))

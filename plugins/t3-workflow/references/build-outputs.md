@@ -19,7 +19,7 @@ A task records where its builds write in `ownership.buildOutputs[]`. The test ho
 | `platform`, `role` (optional, together) | `[a-z0-9][a-z0-9-]{0,47}` |
 | `source` (optional) | `hook`, never set by hand |
 
-`STATE upsert-build-output (--file F | --json J) [--reopen]` adds or merges one row. Rows match by resolved path, omitted optional keys keep their value, and the stored spelling of the path stays. The last lines of the output are:
+`STATE upsert-build-output (--file F | --json J) [--reopen]` adds or merges one row. Rows match by resolved path, omitted optional keys keep their value, and the stored spelling of the path stays. An older state can hold several spellings of one path. The call then changes all of them. The last lines of the output are:
 
 ```text
 BUILD_OUTPUT_COUNT=<number of rows>
@@ -29,7 +29,7 @@ BUILD_OUTPUT_RESULT=added|updated|unchanged|preserved|reopened
 - `active` on a finished row changes nothing and gives `preserved`. Only `--reopen` makes it active again.
 - `evidence` to `cache`, a given `source`, a new row in a foreign managed root, and an unknown key exit with 2 and change nothing.
 - An unchanged row is not written, so the state file keeps its bytes.
-- `--if-absent --expect-created-at TIME --expect-build-root-id ID|none` is the form that the hook uses. It only adds. An existing row gives `unchanged`. The stage `cleaned-up` or another state than expected exits with 2.
+- `--if-absent --expect-created-at TIME --expect-build-root-id ID|none` is the form that the hook uses. It only adds. An existing row gives `unchanged`. The two `--expect-*` options also work without `--if-absent`. The stage `cleaned-up` or another state than expected exits with 2.
 - `T3_WF_LOCK_WAIT_MS=N` limits the wait for the state lock. After that, the script exits with 75.
 
 `STATE ensure-build-root-id --expect-created-at TIME --expect-build-root-id ID|none` prints `BUILD_ROOT_ID=<32 hexadecimal digits>`. `init` writes a new random `buildRootId` into every new state. `patch` refuses the key.
@@ -42,7 +42,7 @@ BUILD_OUTPUT_RESULT=added|updated|unchanged|preserved|reopened
     <platform>__<role>/
 ```
 
-`FLOW build-root --platform P --role R [--kind K] [--class C] [--renew]` prints one absolute path as plain text, creates its folder and registers it. Defaults are `derived-data` and `cache`. Repeated calls print the same path. In a delegate worktree, the role gets a suffix, and the row goes to the state of the host worktree. It refuses a root without a valid marker that has content, and names `--renew`. `--renew` starts a new root and keeps the old one as a row without a class.
+`FLOW build-root --platform P --role R [--kind K] [--class C] [--renew]` prints one absolute path as plain text, creates its folder and registers it. Defaults are `derived-data` and `cache`. Repeated calls print the same path. In a delegate worktree, the role gets a suffix, and the row goes to the state of the host worktree. It refuses a cache in a folder that is registered as evidence, and names another role. It refuses a root without a valid marker that has content, and names `--renew`. `--renew` starts a new root and keeps the old one as a row without a class.
 
 ## 3. Hook
 
@@ -55,6 +55,7 @@ The hook and `t3-test-gate.py run` watch allowed commands in a managed worktree:
 | Build and test scripts | The flags above and `--output-dir` | `test-output` |
 
 - Only a path that is written literally is registered. `$HOME`, `~`, globs and command substitution are never expanded.
+- A relative path is registered only if the text of the command proves its directory. After `source`, `eval`, a change of `CDPATH` or an option such as `-C`, write the absolute path.
 - Folders such as `/`, the home folder, a repository, `/tmp` and the global DerivedData folder are never registered.
 - Only a path in the managed root of the task gets `class: "cache"`.
 
@@ -109,6 +110,7 @@ A finding is `{"code", "path", "allocatedBytes", "complete", "next"}`. `allocate
 - The marker of correction n is `[t3-cleanup:<group>:<command>:fix-<n>]`. The refused receipt is moved to `refused-cleanup-<group>-<command>-<n-1>.json` beside the active one.
 - The receipt of a correction carries `correctionAttempt: n` and only what this run did and what is there now.
 - After three corrections, `settle-cleanup … --extend-correction --evidence REF` opens one more after the user has decided.
+- While a correction waits for its receipt, `FLOW group wake --kind cleanup` prints `null`, because nobody may act on the refused one.
 - A finished settlement and a repeated call with a pending organize step are not checked again.
 
 ## 6. Disk audit

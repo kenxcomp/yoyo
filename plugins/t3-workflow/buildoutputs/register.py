@@ -137,8 +137,39 @@ class Writer:
         self.state = {**self.state, "ownership": {**ownership, "buildOutputs": [*ownership["buildOutputs"], record]}}
 
     def change(self, row, **values):
+        """Add or change a row by the rules of a manual call."""
         record = {name: row[name] for name in ("path", "kind", "disposition")}
-        self._run("upsert-build-output", "--json", json.dumps({**record, **values}))
+        self._run("upsert-build-output", "--json", json.dumps({**record, **values}), *self._expected())
+
+
+# ---- folders ----
+def _rows_at(state, path):
+    """All rows of a canonical path. A state of an older version can have several."""
+    return [row for row in paths.rows_of(state) if paths.canonical(row["path"], state["worktreeRoot"]) == path]
+
+
+def _holds_evidence(state, folder):
+    return any(row.get("class") == "evidence" for row in _rows_at(state, paths.canonical(folder)))
+
+
+def reusable_folder(state, key):
+    """The registered folder of a key, or None. Evidence in any row of a folder, or a spelling that leads through
+    a retired root, for example one that is now a symlink, prevents the reuse."""
+    folder = paths.registered_folder(state, key)
+    if folder and (_holds_evidence(state, folder)
+                   or paths.is_foreign(os.path.normpath(folder), paths.managed_root(state))):
+        return None
+    return folder
+
+
+def _folder(state, key, klass):
+    """The folder for a key, or None while the state has no managed root."""
+    root = paths.managed_root(state)
+    folder = None if klass == "evidence" else reusable_folder(state, key)
+    folder = folder or root and paths.key_folder(root, key)
+    require(klass == "evidence" or not folder or not _holds_evidence(state, folder),
+            f"{folder} holds evidence. Use another --role, or --renew, to get a folder for a cache")
+    return folder
 
 
 def build_root(context, platform, role, *, kind=None, klass=None, renew=False):
@@ -146,25 +177,29 @@ def build_root(context, platform, role, *, kind=None, klass=None, renew=False):
     for name, value in (("platform", platform), ("role", role)):
         require(paths.SLUG.fullmatch(value), f"--{name} must match {paths.SLUG.pattern}")
     writer = Writer(context, COMMAND_SECONDS, COMMAND_LOCK_SECONDS)
+    key = paths.output_key(platform, role, delegate_of(context))
     if renew:
         writer.renew()
-    key = paths.output_key(platform, role, delegate_of(context))
+    else:
+        _folder(writer.state, key, klass)   # It refuses before anything is created.
     root = writer.root()
-    folder = None if klass == "evidence" else paths.registered_folder(writer.state, key)
-    folder = folder or paths.key_folder(root, key)
+    folder = _folder(writer.state, key, klass)
     path = paths.canonical(folder)
     require(not paths.is_foreign(path, root), f"{folder} leads out of the managed build root")
     try:
         os.makedirs(path, exist_ok=True)
     except OSError as exc:      # For example in a sandbox that allows writes only in the worktree.
         raise ValueError(f"cannot create {folder}: {exc.strerror}") from exc
-    row = paths.row_at(writer.state, path)
-    if row is None:
+    rows = _rows_at(writer.state, path)
+    if not rows:
         kind = kind or "derived-data"
-        writer.add(path, kind, key, cache=klass != "evidence")
         if klass == "evidence":
-            writer.change({"path": path, "kind": kind, "disposition": "active"}, **{"class": klass})
+            writer.change({"path": path, "kind": kind, "disposition": "active"}, platform=key[0], role=key[1],
+                          **{"class": klass})
+        else:
+            writer.add(path, kind, key, cache=True)
         return folder, None
+    row = next((row for row in rows if row["disposition"] == "active"), rows[0])
     changes = {name: value for name, value in (("kind", kind), ("class", klass)) if value and row.get(name) != value}
     if changes:
         writer.change(row, **changes)

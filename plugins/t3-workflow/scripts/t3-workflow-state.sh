@@ -14,9 +14,10 @@
 #   upsert-delegate (--json STR | --file JSON)                  (merge/update ownership.allDelegates[], preserving identity)
 #   upsert-replay (--json STR | --file JSON)                    (add/update ownership.replaySlots[])
 #   upsert-simulator (--json STR | --file JSON)                 (add/update ownership.simulators[] keyed by hostId+udid)
-#   upsert-build-output (--json STR | --file JSON) [--reopen]  (add/merge ownership.buildOutputs[] by resolved path)
-#   upsert-build-output (--json STR | --file JSON) --if-absent --expect-created-at TIME --expect-build-root-id ID|none
-#                                                               (add only, and only to the expected state)
+#   upsert-build-output (--json STR | --file JSON) [--reopen | --if-absent] [--expect-created-at TIME --expect-build-root-id ID|none]
+#                                                               (add/merge ownership.buildOutputs[] by resolved path, in every
+#                                                                row of that path. --if-absent: add only. --expect-*: only to the
+#                                                                expected state, required with --if-absent)
 #   ensure-build-root-id --expect-created-at TIME --expect-build-root-id ID|none
 #                                                               (give a state of an older version its buildRootId)
 #   compute-red-tree (--paths P1,P2 | --paths-file F | --paths-null-file F) [--rev REF]
@@ -1199,7 +1200,7 @@ run_state_perl() {
       fail2("buildOutput.source is written only by the hook") if exists $rec->{source};
       my $wants_active = $rec->{disposition}[1] eq "active";
       fail2("--reopen requires the disposition active") if $mode eq "reopen" && !$wants_active;
-      $check_expected_state->($ast, $exp_created, $exp_id) if $mode eq "if-absent";
+      $check_expected_state->($ast, $exp_created, $exp_id) if length($exp_created);
 
       my $list = $ast->[1]{ownership}[1]{buildOutputs}[1];
       my $path = $canonical->($rec->{path}[1], $wt);
@@ -1224,24 +1225,26 @@ run_state_perl() {
         $done->("added");
       }
       $done->("unchanged") if $mode eq "if-absent";
-      fail2("several rows match this path") if @match > 1;
-
-      my $cur = $list->[$match[0]][1];
-      my $finished = $cur->{disposition}[1] ne "active";
+      # A state of an older version can have several rows for one path. Each gets the change by the same rules.
+      my @rows = map { $list->[$_][1] } @match;
       fail2("evidence never becomes cache")
-        if exists $cur->{class} && $cur->{class}[1] eq "evidence" && exists $rec->{class} && $rec->{class}[1] eq "cache";
-      my $reopened = $finished && $wants_active;
-      if ($reopened) {
-        $done->("preserved") if $mode ne "reopen";
-        fail2("a row outside the current managed build root is never reopened") if $foreign;
+        if exists $rec->{class} && $rec->{class}[1] eq "cache"
+          && grep { exists $_->{class} && $_->{class}[1] eq "evidence" } @rows;
+      fail2("a row outside the current managed build root is never reopened")
+        if $foreign && $mode eq "reopen" && grep { $_->{disposition}[1] ne "active" } @rows;
+      my %seen;
+      for my $cur (@rows) {
+        my $reopened = $wants_active && $cur->{disposition}[1] ne "active";
+        if ($reopened && $mode ne "reopen") { $seen{preserved} = 1; next; }
+        my @changed = grep { exists $rec->{$_} && (!exists $cur->{$_} || $cur->{$_}[1] ne $rec->{$_}[1]) }
+          qw(kind class platform role);
+        next if !@changed && $cur->{disposition}[1] eq $rec->{disposition}[1];
+        $cur->{$_} = $rec->{$_} for @changed, "disposition";
+        # A row stays a pure observation only while nobody has decided anything about it but its disposition.
+        delete $cur->{source} if @changed || $reopened;
+        $seen{$reopened ? "reopened" : "updated"} = 1;
       }
-      my @changed = grep { exists $rec->{$_} && (!exists $cur->{$_} || $cur->{$_}[1] ne $rec->{$_}[1]) }
-        qw(kind class platform role);
-      $done->("unchanged") if !@changed && $cur->{disposition}[1] eq $rec->{disposition}[1];
-      $cur->{$_} = $rec->{$_} for @changed, "disposition";
-      # A row stays a pure observation only while nobody has decided anything about it but its disposition.
-      delete $cur->{source} if @changed || $reopened;
-      $done->($reopened ? "reopened" : "updated");
+      $done->((grep { $seen{$_} } qw(reopened updated preserved))[0] || "unchanged");
     }
 
     if ($op eq "ensure-build-root-id") {
@@ -1254,12 +1257,16 @@ run_state_perl() {
       if ($exp_id eq "none" || length($retired)) {
         if (length($retired)) {
           # build-root --renew: the old root stays registered, so the settlement asks what happened to it.
-          my $path = $canonical->($dec_utf8->($retired), "/");
+          # The root itself stays as it is spelled, because it can be a symlink that nobody trusts any more.
+          my ($folder, $name) = $retired =~ m{\A(.*)/([^/]+)/*\z}s;
+          fail2("--retire must be an absolute path") unless defined $name;
+          my $path = $canonical->($dec_utf8->($folder), "/") . "/$name";
+          my $target = $canonical->($dec_utf8->($path), "/");
           fail2("--retire must name the managed build root of this state")
             unless ($build_root_of->($path) || "") eq $exp_id && $path =~ m{/\Q$exp_id\E\z};
           my $list = $ast->[1]{ownership}[1]{buildOutputs}[1];
           push @$list, $O->({ path => $S->($dec_utf8->($path)), kind => $S->("other"), disposition => $S->("active") })
-            if lstat($path) && !grep { $canonical->($_->[1]{path}[1], $wt) eq $path } @$list;
+            if lstat($path) && !grep { $canonical->($_->[1]{path}[1], $wt) eq $target } @$list;
         }
         $ast->[1]{buildRootId} = $new_build_root_id->();
         $ast->[1]{updatedAt} = $S->($now);
@@ -1746,21 +1753,19 @@ require_expected_state() {
 cmd_upsert_build_output() {
   op=upsert-build-output
   resolve_paths; require_attached_branch
-  infile=""; inline=""; mode="merge"; created=""; root_id=""
+  infile=""; inline=""; mode="merge"; created=""; root_id=""; is_expecting=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --file) [ $# -ge 2 ] || die "$op: --file requires a path"; infile="$2"; shift 2 ;;
       --json) [ $# -ge 2 ] || die "$op: --json requires a JSON string"; inline="$2"; shift 2 ;;
       --reopen|--if-absent) [ "$mode" = merge ] || die "$op: pass --reopen or --if-absent once"; mode="${1#--}"; shift ;;
-      --expect-created-at) [ $# -ge 2 ] || die "$op: --expect-created-at requires a time"; created="$2"; shift 2 ;;
-      --expect-build-root-id) [ $# -ge 2 ] || die "$op: --expect-build-root-id requires an ID or none"; root_id="$2"; shift 2 ;;
+      --expect-created-at) [ $# -ge 2 ] || die "$op: --expect-created-at requires a time"; created="$2"; is_expecting=1; shift 2 ;;
+      --expect-build-root-id) [ $# -ge 2 ] || die "$op: --expect-build-root-id requires an ID or none"; root_id="$2"; is_expecting=1; shift 2 ;;
       *) die "$op: unknown arg $1" ;;
     esac
   done
-  if [ "$mode" = if-absent ]; then
+  if [ "$mode" = if-absent ] || [ "$is_expecting" = 1 ]; then
     require_expected_state "$op" "$created" "$root_id"
-  elif [ -n "$created$root_id" ]; then
-    die "$op: --expect-* requires --if-absent"
   fi
   check_target_safe "$STATE_FILE"
   [ -f "$STATE_FILE" ] || die "$op: state file missing ($STATE_FILE) — run init first"

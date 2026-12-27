@@ -27,7 +27,7 @@ _NO_SIZE = {"allocatedBytes": 0, "complete": False}
 class _Survey:
     def __init__(self, cwd):
         self.rows, self.notes = {}, []
-        commons, notes = discovery.repositories(_common_at(cwd))
+        commons, notes = discovery.repositories(_common_at(cwd), self.notes)
         self.notes += notes
         self.intents, self.delivered = defaultdict(list), defaultdict(set)
         for common in commons:      # It grows: the group of a task can belong to another repository.
@@ -41,10 +41,15 @@ class _Survey:
             self._checkouts(common)
 
     def _each(self, folder, what):
-        """The decoded JSON files of a folder. A bad file gives one note."""
-        if not os.path.isdir(folder):
+        """The decoded JSON files of a folder. A bad file or folder gives one note."""
+        try:
+            names = sorted(name for name in os.listdir(folder) if name.endswith(".json"))
+        except discovery.MISSING:
             return
-        for entry in sorted(folder.glob("*.json")):
+        except OSError:
+            self.notes.append(discovery.unreadable(folder))
+            return
+        for entry in (folder / name for name in names):
             try:
                 data = decode(discovery.read(entry))
                 require(isinstance(data, dict), "not an object")
@@ -55,27 +60,37 @@ class _Survey:
     def _groups(self, common):
         from communication.group_store import GROUPS_DIR_NAME
         for entry, group in self._each(Path(common) / GROUPS_DIR_NAME / "groups", "group record"):
-            for task in (group.get("tasks") or {}).values():
+            tasks = group.get("tasks")
+            if tasks is not None and not isinstance(tasks, dict):
+                self.notes.append(f"{entry}: the tasks of this group cannot be read")
+                continue
+            for task in (tasks or {}).values():
                 try:
                     intent = task.get("cleanupIntent")
                     if intent and intent["environmentId"] == _LOCAL:
-                        self.intents[os.path.realpath(intent["expectedWorktree"])].append(
-                            {"repository": paths.repository_folder(str(common)), "group": group["groupId"],
-                             "command": intent["commandId"], "task": intent["taskId"],
-                             "settled": bool(intent.get("settled")),
-                             "stateId": (intent.get("buildOutputCheck") or {}).get("stateId")})
+                        found = {"repository": paths.repository_folder(str(common)), "group": group["groupId"],
+                                 "command": intent["commandId"], "task": intent["taskId"],
+                                 "settled": bool(intent.get("settled")),
+                                 "stateId": (intent.get("buildOutputCheck") or {}).get("stateId")}
+                        self.intents[os.path.realpath(intent["expectedWorktree"])].append(found)
                 except discovery.ERRORS:
                     self.notes.append(f"{entry}: a cleanup of this group cannot be read")
 
     def _flows(self, common):
-        for _entry, flow in self._each(Path(common) / "t3-flow-v1", "flow record"):
-            if flow.get("event") == "task.completed" and isinstance(flow.get("worker"), str):
-                self.delivered[os.path.realpath(flow["worker"])].add(flow.get("branch"))
+        for entry, flow in self._each(Path(common) / "t3-flow-v1", "flow record"):
+            worker, branch = flow.get("worker"), flow.get("branch")
+            if flow.get("event") != "task.completed" or worker is None:
+                continue
+            try:
+                require(isinstance(worker, str) and isinstance(branch, (str, type(None))), "damaged flow")
+                self.delivered[os.path.realpath(worker)].add(branch)
+            except discovery.ERRORS:
+                self.notes.append(f"{entry}: the flow record cannot be read")
 
     def _checkouts(self, common):
         """Every registered checkout and every state, also of a worktree that is gone."""
         found = {str(common): os.path.dirname(common) if os.path.basename(common) == ".git" else None}
-        for folder in discovery.folders(Path(common) / "worktrees", 1):
+        for folder in discovery.folders(Path(common) / "worktrees", 1, self.notes):
             try:
                 found[str(folder)] = os.path.dirname(discovery.read(folder / "gitdir").decode().strip())
             except discovery.ERRORS:
@@ -148,22 +163,25 @@ class _Survey:
                 self.notes.append(f"{git_dir}: the registered build outputs cannot be read")
                 continue
             for row in rows:
-                spelled = os.path.normpath(os.path.join(state["worktreeRoot"], row["path"]))
-                path = scan.Reader.resolve(spelled)
-                note = ("This is a symlink, and its target is not measured" if os.path.islink(path) else
-                        "This is a shared or protected folder and is not measured"
-                        if paths.is_protected(path, state, protected) else None)
-                if row["disposition"] != "cleaned" and not paths.is_protected(os.path.realpath(path), state, protected):
-                    live += [path, os.path.realpath(path)]
-                if not os.path.lexists(path):
-                    continue
-                if row["disposition"] == "cleaned":
-                    self._add("orphan_output", repository, state["taskBranch"], path,
-                              "It is registered as cleaned, but it exists", note, **({"skip": True} if note else {}))
-                else:
-                    self._add(f"{row['disposition']}_output", repository, state["taskBranch"], path, note,
-                              **({"skip": True} if note else {}))
+                try:
+                    live += self._output(repository, state, row, protected)
+                except discovery.ERRORS:
+                    self.notes.append(f"{git_dir}: the build output {row['path']!r} cannot be examined")
         self._roots(Tree(live))
+
+    def _output(self, repository, state, row, protected):
+        """Add the row of one registered output. Returns the paths that it explains."""
+        path = scan.Reader.resolve(paths.absolute(row["path"], state["worktreeRoot"]))
+        real, is_cleaned = os.path.realpath(path), row["disposition"] == "cleaned"
+        skip = ("This is a symlink, and its target is not measured" if os.path.islink(path) else
+                "This is a shared or protected folder and is not measured" if _is_closed(path, protected) else None)
+        if os.path.lexists(path):
+            self._add("orphan_output" if is_cleaned else f"{row['disposition']}_output", repository,
+                      state["taskBranch"], path, "It is registered as cleaned, but it exists" if is_cleaned else None,
+                      **({"skip": skip} if skip else {}))
+            if not skip:
+                self.rows[path].pop("skip", None)   # What closes a path for one task does not close it for another.
+        return [] if is_cleaned or _is_closed(real, protected) else [path, real]
 
     def _roots(self, live):
         owners = {}
@@ -175,7 +193,7 @@ class _Survey:
         if os.path.realpath(paths.base()) != paths.base():
             self.notes.append(f"{paths.base()}: this folder is behind a symlink and is not examined")
             return
-        for folder, marker in discovery.markers():
+        for folder, marker in discovery.markers(self.notes):
             root = str(folder)
             try:
                 require(marker is not None and marker["buildRootId"] == folder.name, "foreign marker")
@@ -196,6 +214,15 @@ class _Survey:
             for path in children:
                 if not live.covers(path):
                     self._add("orphan_output", repository, task, path, "No registered output explains this content")
+
+
+def _is_closed(path, protected):
+    """Like `paths.is_protected`, but the managed root of every task is open: the audit only measures it, also after a
+    renewal or without a valid ID."""
+    shared = os.path.realpath(paths.base())
+    if paths.inside(path, shared) and len(Path(path).relative_to(shared).parts) < 2:
+        return True     # the folder of all roots, or of all roots of one repository
+    return paths.is_shared(path, protected)
 
 
 def _common_at(cwd, only=False):
@@ -222,7 +249,7 @@ def survey(cwd):
     found = _Survey(cwd)
     found.lost_worktrees()
     found.outputs()
-    return {"rows": list(found.rows.values()), "notes": found.notes}
+    return {"rows": list(found.rows.values()), "notes": list(dict.fromkeys(found.notes))}
 
 
 # ---- parent ----
@@ -263,8 +290,10 @@ def _measure(scanner, rows, inner):
         started, category = time.monotonic(), row["category"]
         waiting[category] -= 1
         reserved = sum(max(0, part - spent[name]) for name, count in waiting.items() if count and name != category)
-        size = None
-        if not row.pop("skip", False):
+        size, skip = None, row.pop("skip", None)
+        if skip:
+            row["notes"].append(skip)
+        else:
             request = {"op": "measure", "path": row["path"], "exclude": inner[row["path"]], "shared": True}
             size = scanner.ask([request], scanner.deadline - reserved)[0]
         row.update(size or _NO_SIZE)

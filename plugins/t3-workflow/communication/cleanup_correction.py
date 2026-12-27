@@ -63,6 +63,13 @@ def phase(repo, group_id, intent):
     return REPORTED if has_active else WAITING
 
 
+def is_superseded(repo, group, command_id):
+    """Whether the settlement has refused the last receipt of this command and no newer one is stored."""
+    intent = next(filter(None, (_intent(group, task_id, command_id) for task_id in group.get("tasks") or {})), None)
+    found = intent and phase(repo, group["groupId"], intent)
+    return found == REFUSING or found == WAITING and attempt_of(intent) > 0
+
+
 def check_receipt(repo, group_id, intent, receipt):
     """Refuse a receipt that does not belong to the current attempt. The caller holds the group lock."""
     attempt = attempt_of(intent)

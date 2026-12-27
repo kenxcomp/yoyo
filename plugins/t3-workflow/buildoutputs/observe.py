@@ -35,11 +35,11 @@ class _Task:
     def _missing_flag(self, seen, key):
         text = "xcodebuild runs without -derivedDataPath, so it fills the shared DerivedData folder of Xcode."
         try:
-            folder = key and paths.registered_folder(self.writer.state, key)
+            folder = key and register.reusable_folder(self.writer.state, key)
             if key and not folder:
                 folder = paths.key_folder(self.writer.root(), key)
                 if paths.row_at(self.writer.state, paths.canonical(folder)):
-                    folder = None   # The row is finished. The command says how to use it again.
+                    folder = None   # It is finished or evidence. The command says what to do.
         except (ValueError, OSError):
             folder = None
         if folder:
@@ -73,7 +73,7 @@ class _Task:
             return [f"The value of {seen.flag} {what}, so the folder is not registered. "
                     f"Write the absolute path literally, for example the one from: {_command(seen)}"]
         found = []
-        first = key and paths.registered_folder(self.writer.state, key)
+        first = key and register.reusable_folder(self.writer.state, key)
         if first and paths.canonical(first) != seen.path:
             found.append(f"{first} is already registered for {key[0]} {key[1]}. Use it instead of a second folder "
                          f"({seen.path}).")

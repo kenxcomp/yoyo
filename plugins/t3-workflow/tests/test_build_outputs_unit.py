@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -301,7 +302,6 @@ class RowTests(Fixture):
         self.assertIn("RESULT=unchanged", self.upsert(row("/x", "cleaned", kind="test-output"), "--if-absent", *expected))
         self.edit(lambda data: data["ownership"]["buildOutputs"].append(row("//x")))
         self.assertIn("RESULT=unchanged", self.upsert(row("/x"), "--if-absent", *expected))
-        self.upsert(row("/x", "retained"), code=2)
         for name, value in (("createdAt", "other"), ("buildRootId", OLD_ID), ("stage", "cleaned-up")):
             old = self.read()[name]
             self.edit(lambda data: data.update({name: value}))
@@ -311,6 +311,71 @@ class RowTests(Fixture):
             self.assertEqual(self.state_file().read_bytes(), before)
             self.edit(lambda data: data.update({name: old}))
         self.upsert(row("/y"), "--if-absent", code=2)
+
+    def test_several_rows_of_one_path(self):
+        """Older versions compared the spelling, so one directory can have several rows."""
+        (self.tmp / "real").mkdir()
+        (self.tmp / "link").symlink_to("real")
+        names = f"{self.tmp}/link/x", f"{self.tmp}/real/x", "../real/x"
+        hook, evidence, cache = {"source": "hook"}, {"class": "evidence"}, {"class": "cache"}
+        # stored rows without their path, input, options, result or exit code, rows after the write
+        table = [
+            ([("active", {}), ("active", hook), ("active", {})], ("cleaned", {}), [], "updated",
+             [("cleaned", {}), ("cleaned", hook), ("cleaned", {})]),
+            ([("active", evidence), ("retained", {})], ("retained", {}), [], "updated",
+             [("retained", evidence), ("retained", {})]),
+            ([("active", {}), ("cleaned", hook)], ("active", cache), [], "updated",
+             [("active", cache), ("cleaned", hook)]),
+            ([("active", {}), ("cleaned", {})], ("active", {}), [], "preserved", None),
+            ([("active", cache), ("active", {})], ("active", {}), [], "unchanged", None),
+            ([("active", {}), ("cleaned", hook)], ("active", cache), ["--reopen"], "reopened",
+             [("active", cache), ("active", cache)]),
+            ([("active", {}), ("cleaned", evidence)], ("active", cache), [], 2, None),
+            ([("active", {}), ("retained", {})], ("cleaned", {}), ["--if-absent", *self.expected()], "unchanged", None),
+        ]
+        for stored, (disposition, more), options, result, after in table:
+            with self.subTest(stored=stored, given=(disposition, more), options=options):
+                rows = [row(name, state, **keys) for name, (state, keys) in zip(names, stored)]
+                self.edit(lambda data: data["ownership"].update(buildOutputs=rows))
+                before = self.state_file().read_bytes()
+                output = self.upsert(row(names[1], disposition, **more), *options, code=result if result == 2 else 0)
+                if after is None:
+                    self.assertEqual(self.state_file().read_bytes(), before)
+                else:
+                    self.assertEqual(self.rows(), [row(name, state, **keys) for name, (state, keys) in zip(names, after)])
+                if result != 2:
+                    self.assertEqual(output.splitlines(),
+                                     [f"BUILD_OUTPUT_COUNT={len(rows)}", f"BUILD_OUTPUT_RESULT={result}"])
+        foreign = os.path.join(paths.base(), "x", OLD_ID)
+        self.edit(lambda data: data["ownership"].update(buildOutputs=[row(foreign), row(f"{foreign}/", "cleaned")]))
+        before = self.state_file().read_bytes()
+        self.upsert(row(foreign, kind="test-output"), "--reopen", code=2)
+        self.assertEqual(self.state_file().read_bytes(), before)
+
+    def test_expected_state_of_a_manual_change(self):
+        expected = self.expected()
+        self.assertIn("RESULT=added", self.upsert(row("/x"), *expected))
+        self.assertEqual(self.rows(), [row("/x")])
+        self.assertIn("RESULT=updated", self.upsert(row("/x", "cleaned"), *expected))
+        self.assertIn("RESULT=reopened", self.upsert(row("/x"), "--reopen", *expected))
+        for name, value in (("createdAt", "other"), ("buildRootId", OLD_ID), ("stage", "cleaned-up")):
+            old = self.read()[name]
+            self.edit(lambda data: data.update({name: value}))
+            before = self.state_file().read_bytes()
+            for options in ([], ["--reopen"]):
+                error = self.refused(row("/x", kind="test-output"), *options, *expected)
+                self.assertRegex(error, "not the expected one|is cleaned up")
+            self.assertEqual(self.state_file().read_bytes(), before)
+            self.edit(lambda data: data.update({name: old}))
+        for options in (expected[:2], expected[2:], ("--expect-created-at", "", "--expect-build-root-id", "")):
+            self.assertIn("--expect-", self.refused(row("/x", kind="test-output"), *options))
+        self.assertEqual(self.rows(), [row("/x")])
+
+    def refused(self, record, *args):
+        proc = subprocess.run(["bash", str(STATE), "upsert-build-output", "--json", json.dumps(record), *args],
+                              cwd=self.worktree, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        return proc.stderr
 
     def test_foreign_roots(self):
         foreign = os.path.join(paths.base(), "repo-000000000000", OLD_ID)
@@ -411,6 +476,71 @@ class RootCommandTests(Fixture):
         # Rows of the old root can still be finished, but never reopened.
         self.upsert(row(folder, "retained", kind="derived-data"))
         self.upsert(row(folder, kind="derived-data"), "--reopen", code=2)
+
+    def test_folder_with_evidence_is_never_given_to_a_cache(self):
+        folder = self.build_root("--class", "evidence").stdout.strip()
+        root = Path(folder).parent
+        for disposition in ("active", "retained", "cleaned"):
+            self.edit(lambda data: data["ownership"]["buildOutputs"][0].update(disposition=disposition))
+            root.rename(self.tmp / "away")
+            before = self.state_file().read_bytes()
+            for options in ([], ["--class", "cache"], ["--kind", "test-output"]):
+                with self.subTest(disposition=disposition, options=options):
+                    proc = self.build_root(*options, code=1)
+                    self.assertEqual(proc.stdout, "")
+                    self.assertRegex(proc.stderr, "holds evidence.*--role.*--renew")
+            self.assertEqual((self.state_file().read_bytes(), root.exists()), (before, False))
+            (self.tmp / "away").rename(root)
+            self.assertEqual(self.build_root("--class", "evidence").stdout.strip(), folder)
+        self.assertNotEqual(self.build_root("--role", "other").stdout.strip(), folder)
+        self.assertNotEqual(self.build_root("--renew").stdout.strip(), folder)
+
+    def test_second_row_of_a_folder(self):
+        (self.tmp / "link").symlink_to(self.tmp)
+        key = {"platform": "macos", "role": "tests"}
+        spelled = f"{self.tmp}/link/dd", f"{self.tmp}/dd"
+        # Evidence counts in every row, and a finished row does not end the active one.
+        self.edit(lambda data: data["ownership"].update(buildOutputs=[
+            row(spelled[0], **key), row(spelled[1], "retained", **{"class": "evidence"})]))
+        self.assertEqual(self.build_root().stdout.strip(), f"{paths.managed_root(self.read())}/macos__tests")
+        self.edit(lambda data: data["ownership"].update(buildOutputs=[row(spelled[0], "retained"), row(spelled[1], **key)]))
+        proc = self.build_root("--kind", "test-output")
+        self.assertEqual((proc.stdout.strip(), proc.stderr), (spelled[1], ""))
+        self.assertEqual(self.rows(), [row(spelled[0], "retained"), row(spelled[1], kind="test-output", **key)])
+
+    def test_changes_need_the_observed_state(self):
+        stored = row(self.tmp / "free", platform="macos", role="tests")
+        self.edit(lambda data: data["ownership"].update(buildOutputs=[stored]))
+        old = self.context()
+        self.state("init", "--force")
+        self.edit(lambda data: data["ownership"].update(buildOutputs=[stored]))
+        for options in ({"kind": "test-output"}, {"klass": "cache"}, {"klass": "evidence"}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "not the expected one"):
+                register.build_root(old, "macos", "tests", **options)
+        self.assertEqual(self.rows(), [stored])
+
+    def test_new_evidence_is_one_write(self):
+        with mock.patch.object(register.Writer, "_run", autospec=True, side_effect=register.Writer._run) as run:
+            folder, warning = register.build_root(self.context(), "macos", "tests", klass="evidence")
+        self.assertEqual((run.call_count, warning), (1, None))
+        self.assertEqual(self.rows(), [row(folder, kind="derived-data", platform="macos", role="tests",
+                                           **{"class": "evidence"})])
+
+    def test_renewal_of_a_linked_root(self):
+        self.build_root()
+        root = paths.managed_root(self.read())
+        os.rename(root, self.tmp / "moved")
+        os.symlink(self.tmp / "moved", root)
+        self.assertIn("--renew", self.build_root(code=1).stderr)
+        renewed = self.build_root("--renew").stdout.strip()
+        self.assertEqual(renewed, f"{paths.managed_root(self.read())}/macos__tests")
+        self.assertEqual([item for item in self.rows() if item["path"] == root], [row(root)])
+        for disposition in ("retained", "cleaned"):
+            self.assertIn("RESULT=updated", self.upsert(row(root, disposition)))
+            self.assertIn(row(root, disposition), self.rows())
+        expected = self.expected()
+        for path in (self.tmp / "moved", root, f"{paths.managed_root(self.read())}/x"):
+            self.state("ensure-build-root-id", *expected, "--retire", str(path), code=2)
 
     def test_state_of_an_older_version(self):
         self.edit(lambda data: data.pop("buildRootId"))
@@ -644,6 +774,31 @@ class FindingTests(DiskFixture):
         self.assertEqual((result.findings, result.reason), ([], None))
         self.assertEqual(self.codes(entry(self.root)), [("contradictory_entry", str(self.root))])
 
+    def test_root_behind_a_symlink(self):
+        shutil.move(self.home / ".t3/scratch", self.tmp / "far")
+        (self.home / ".t3/scratch").symlink_to(self.tmp / "far")
+        self.assertEqual(self.codes(), [("root_unproven", str(self.root))])
+        result = self.compare(entry(self.root))
+        self.assertEqual((result.findings, result.reason, result.unverified), ([], "root_unproven", []))
+        shutil.rmtree(self.root)
+        result = self.compare()
+        self.assertEqual((result.findings, result.reason), ([], None))
+
+    def test_parent_of_a_symlink(self):
+        out = self.fill(self.tmp / "far/out")
+        (self.tmp / "far/deep").mkdir()
+        (self.tmp / "link").symlink_to(self.tmp / "far/deep")
+        spelled = f"{self.tmp}/link/../out"
+        self.register(row(spelled, "retained"))
+        self.assertEqual(self.codes(), [("missing_disposition", str(out))])
+        for path in (spelled, out):
+            self.assertEqual(self.codes(entry(path)), [])
+        self.upsert(row(out, "cleaned"))
+        self.assertEqual([item["disposition"] for item in self.rows()], ["cleaned"])
+        for path in (spelled, f"{self.tmp}/link/..", f"{self.tmp}//far/./out/", "/"):
+            self.assertEqual(scan.Reader.resolve(path), os.path.realpath(path))
+        self.assertEqual(scan.Reader.resolve(f"{self.tmp}/link"), f"{self.tmp}/link")
+
     def test_unfinished_scan(self):
         out = self.fill(self.tmp / "out")
         child = self.fill(self.root / "child")
@@ -713,8 +868,30 @@ class VerdictTests(DiskFixture):
             self.assertEqual(item["locked"], item["path"] == str(out["locked"]))
         self.assertEqual(len(found["notes"]), 1)
         self.assertFalse((out["free"] / ".kenotex-runner.lock").exists())
-        self.block("os.path.isdir = None\n")
+        self.block(f"scan = os.scandir\ndef scandir(path='.'):\n"
+                   f"    if os.fspath(path) == {str(self.home / '.t3/worktrees')!r}: raise TypeError\n    return scan(path)\n"
+                   "os.scandir = scandir\n")
         self.assertEqual(self.report()["rows"][0]["reason"], "overlap_unknown")
+
+    def test_unreadable_folder_of_other_tasks(self):
+        """Such a folder can hold a row for every path, so nothing is a candidate."""
+        out = self.fill(self.tmp / "out")
+        self.register(row(out))
+        self.assertEqual(self.report()["rows"][0]["verdict"], "candidate")
+        other = self.add_worktree("feat/two", "wt2")
+        self.state("init", cwd=other)
+        for name in (".t3/worktrees/x", ".t3/scratch/build/v1/x"):
+            (self.home / name).mkdir(parents=True)
+        for folder in (self.home / ".t3/worktrees/x", self.home / ".t3/scratch/build/v1/x", self.git_dir(other)):
+            with self.subTest(folder=folder):
+                folder.chmod(0)
+                try:
+                    found = self.report()
+                finally:
+                    folder.chmod(0o700)
+                self.assertEqual((found["rows"][0]["verdict"], found["rows"][0]["reason"]), ("keep", "overlap_unknown"))
+                self.assertEqual([note for note in found["notes"] if note.startswith(f"{folder}: ")], found["notes"])
+                self.assertEqual(len(found["notes"]), 1)
 
     def test_draft(self):
         there, proof = self.fill(self.tmp / "there"), self.fill(self.tmp / "proof")
@@ -1010,6 +1187,30 @@ class CorrectionTests(DiskFixture):
         self.edit(lambda data: data.pop("buildRootId"))
         self.assertEqual(check(), ("verified", None, False))
 
+    def test_state_that_is_no_readable_file(self):
+        good, path = self.state_file().read_bytes(), self.state_file()
+        elsewhere = self.tmp / "state.json"
+        elsewhere.write_bytes(good)
+        damages = {"symlink": lambda: path.symlink_to(elsewhere), "folder": path.mkdir,
+                   "unreadable": lambda: (path.touch(), path.chmod(0))}
+        self.bind("r0")
+        self.receipt()
+        for name, damage in damages.items():
+            with self.subTest(damage=name), scan.Scanner() as scanner:
+                path.unlink()
+                damage()
+                found = reconcile.check(scanner, str(self.worktree), {})
+                self.assertEqual((found.status, found.reason, found.is_current(scanner)),
+                                 ("unverified", "state_damaged", True))
+                answer = self.settle("r0")
+                self.assertEqual((answer["action"], answer["buildOutputCheck"]["reason"]),
+                                 ("organize_once", "state_damaged"))
+                path.rmdir() if name == "folder" else path.unlink()
+                path.write_bytes(good)
+                self.assertFalse(found.is_current(scanner))
+                with group_store.group_transaction(self.repo, "main") as group:
+                    group["tasks"]["t"]["cleanupIntent"].update(organizePending=False)
+
     def test_only_declared_local_targets_are_checked(self):
         def declared(target):
             return SimpleNamespace(target=target)
@@ -1031,6 +1232,9 @@ class CorrectionTests(DiskFixture):
         self.register(row(self.tmp / "gone"))
         self.assertEqual(self.settle("r0")["action"], "correct_receipt")
         self.assertEqual((deliver()["status"], sent), ("superseded", []))
+        self.assertIsNone(groups.wake(self.repo, group_id=self.gid, kind="cleanup", command_id="c"))
+        self.assertEqual(json.loads(self.flow("group", "wake", "--group", self.gid, "--kind", "cleanup", "--command", "c",
+                                              cwd=self.repo).stdout), None)
 
     def test_report_only_message(self):
         payload = {"command": {}, "payload": {"inputDigest": "x"}}
@@ -1143,7 +1347,8 @@ class HookTests(Fixture):
         expanded = [
             "swift build --build-path $HOME/x", 'swift build --build-path "$HOME/x"', "swift build --build-path ~/x",
             "swift build --build-path=~/x", f"swift build --build-path {top}/*", f"swift build --build-path {top}/{{a,b}}",
-            f"swift build --build-path {top}/x\\",
+            f"swift build --build-path {top}/x\\", f"swift build --build-path {top}/x\u00a0y",
+            f"swift build --build-path {top}/x\ry",
             f"swift build --build-path $(echo {top}/x)", f"swift build --build-path `echo {top}/x`",
             'sh -c "swift build --build-path $HOME/x"', "sh -c 'swift build --build-path $HOME/x'",
             """sh -c "swift build --build-path '\\$HOME/x'\"""", f"eval 'swift build --build-path {top}/x'",
@@ -1171,10 +1376,18 @@ class HookTests(Fixture):
                         "cd sub && cd - && swift build --build-path x",
                         "! cd sub && swift build --build-path x",
                         "swift build --package-path sub --build-path x", "env -C sub swift build --build-path x",
-                        "eval cd sub && swift build --build-path x", "echo | cd sub && swift build --build-path x"):
+                        "eval cd sub && swift build --build-path x", "echo | cd sub && swift build --build-path x",
+                        "export CDPATH=/; cd sub && swift build --build-path x",
+                        "export CDPATH=/; bash -c 'cd sub && swift build --build-path x'",
+                        "source env.sh && swift build --build-path x", ". ./env.sh && cd sub && swift build --build-path x",
+                        "scripts/test-ui.sh --cwd=sub --output-dir x"):
             with self.subTest(command=command):
                 rows, notice = self.observe(command)
                 self.assertEqual((rows, "directory that is not certain" in notice), ([], True), notice)
+        for command, expected in (("make pack --output-dir x", True), ("make -C . pack --output-dir x", True),
+                                  ("make -C sub pack --output-dir x", False), ("make -C $D pack --output-dir x", False)):
+            found = test_gate.evaluate_command(command, str(self.worktree))["buildSegments"]
+            self.assertEqual([item["isCwdProven"] for item in found], [expected], command)
         with mock.patch.dict(os.environ, CDPATH="/"):
             self.assertEqual(self.observe("cd sub && swift build --build-path x")[0], [])
             self.assertEqual(len(self.observe("cd ./sub && swift build --build-path x")[0]), 1)
@@ -1239,6 +1452,21 @@ class HookTests(Fixture):
         (self.home / ".t3").write_text("not a folder")
         notice = self.observe("xcodebuild -sdk macosx build")[1]
         self.assertIn("build-root --platform macos --role derived-data", notice)
+
+    def test_advice_never_names_evidence(self):
+        build, evidence = "xcodebuild -scheme A -sdk iphonesimulator", {"class": "evidence"}
+        folder = self.flow("build-root", "--platform", "ios-simulator", "--role", "derived-data", "--class",
+                           "evidence").stdout.strip()
+        (self.tmp / "link").symlink_to(self.tmp)
+        first = row(self.tmp / "link/dd", platform="ios-simulator", role="derived-data")
+        for rows in ([row(folder, **evidence)], [row(folder, "retained", **evidence)],
+                     [first, row(self.tmp / "dd", **evidence), row(folder, **evidence)]):
+            with self.subTest(rows=rows):
+                self.edit(lambda data: data["ownership"].update(buildOutputs=rows))
+                notice = self.observe(build)[1]
+                self.assertIn("build-root --platform ios-simulator --role derived-data", notice)
+                self.assertNotIn("-derivedDataPath /", notice)
+                self.assertNotIn("already registered", self.observe(f"{build} -derivedDataPath {self.tmp}/new")[1])
 
     def test_delegate_builds(self):
         other = self.add_worktree("feat/child", "child")
@@ -1427,6 +1655,120 @@ class AuditTests(DiskFixture):
         text = audit_text.render(report)
         for item in report["rows"]:
             self.assertIn(item["path"], text)
+
+    def test_output_behind_a_symlinked_parent(self):
+        """`link/../out` lies beside the target of the link, not beside the link."""
+        far = self.tmp / "far"
+        self.fill(far / "out/file", 50_000)
+        self.fill(self.tmp / "out/file")
+        (far / "inner").mkdir()
+        os.symlink(far / "inner", self.tmp / "link")
+        self.edit(lambda data: data["ownership"]["buildOutputs"].append(row(f"{self.tmp}/link/../out")))
+        self.assertEqual(self.found(), {str((far / "out").resolve()): "active_output"})
+
+    def test_retired_root(self):
+        old = Path(self.flow("build-root", "--platform", "ios", "--role", "tests").stdout.strip())
+        self.fill(old, 50_000)
+        self.fill(old.parent / "loose", 50_000)
+        self.flow("build-root", "--platform", "ios", "--role", "tests", "--renew")
+        report = self.audit()
+        self.assertEqual((report["complete"], report["notes"]), (True, []))
+        for path in (old, old.parent):
+            (found,) = self.found(report, path=str(path))
+            self.assertEqual((found["category"], found["complete"], found["notes"]), ("active_output", True, []))
+            self.assertGreaterEqual(found["allocatedBytes"], 50_000)
+        # The folders above the roots belong to nobody.
+        shared = paths.base(), str(old.parent.parent)
+        self.edit(lambda data: data["ownership"]["buildOutputs"].extend(row(path) for path in shared))
+        report = self.audit()
+        for path in shared:
+            (found,) = self.found(report, path=path)
+            self.assertEqual((found["allocatedBytes"], found["complete"]), (0, False))
+            self.assertIn("not measured", found["notes"][0])
+
+    def test_closed_child_of_a_root(self):
+        child = self.fill(self.root / "a")
+        (child / ".git").mkdir()
+        self.register(row(child))
+        (found,) = self.found(path=str(child))
+        self.assertEqual((found["allocatedBytes"], found["complete"]), (0, False))
+
+    def test_damaged_root_id(self):
+        free, inner = self.fill(self.tmp / "free"), self.fill(self.root / "a")
+        self.register(row(free), row(inner))
+        other = self.add_worktree("feat/two", "wt2")
+        self.state("init", cwd=other)
+        self.edit(lambda data: data.update(stage="completed"), cwd=other)
+        for value in ("bad", 5, None, []):
+            with self.subTest(value=value):
+                self.edit(lambda data: data.update(buildRootId=value))
+                report = self.audit()
+                self.assertEqual(self.found(report), {str(free): "active_output", str(inner): "active_output",
+                                                      str(other): "awaiting_qa"})
+                self.assertTrue(report["complete"])
+                self.assertEqual(report["notes"], [f"{self.git_dir()}: the ID of the build root is damaged"])
+
+    def test_protection_of_one_task(self):
+        shared = self.fill(self.repo / ".git/out")
+        self.register(row(shared))
+        (found,) = self.found(path=str(shared))
+        self.assertEqual((found["complete"], len(found["notes"])), (False, 1))
+        self.git(self.tmp, "clone", "-q", str(self.repo), str(self.tmp / "other"))
+        place = self.home / ".t3/worktrees/other/one"
+        place.parent.mkdir(parents=True)
+        self.git(self.tmp / "other", "worktree", "add", "-q", "-b", "feat/x", str(place))
+        self.state("init", cwd=place)
+        self.edit(lambda data: data["ownership"].update(buildOutputs=[row(shared)]), cwd=place)
+        for cwd in (self.worktree, place):
+            with self.subTest(cwd=cwd):
+                (found,) = self.found(self.audit(cwd), path=str(shared))
+                self.assertEqual((found["complete"], len(found["notes"])), (True, 1))
+                self.assertGreater(found["allocatedBytes"], 0)
+                self.assertIn("Also used by", found["notes"][0])
+
+    def test_damaged_records(self):
+        """A damaged item gives one note and hides nothing else."""
+        self.group({"settled": False})
+        kept, lost = self.fill(self.tmp / "kept"), self.fill(self.tmp / "lost")
+        self.register(row("/a\0b"), row(kept))
+        groups, flows = self.repo / ".git" / group_store.GROUPS_DIR_NAME / "groups", self.repo / ".git/t3-flow-v1"
+        flows.mkdir()
+        intent = {"environmentId": "local", "expectedWorktree": str(lost)}
+        done = {"event": "task.completed", "worker": str(self.worktree)}
+        records = {groups / "a.json": {"groupId": "a", "tasks": ["x"]}, groups / "b.json": {"groupId": "b", "tasks": "x"},
+                   groups / "c.json": {"groupId": "c", "tasks": []},
+                   groups / "d.json": {"groupId": "d", "tasks": {"t": {"cleanupIntent": intent}}},
+                   flows / "a.json": {**done, "branch": ["x"]}, flows / "b.json": {**done, "worker": "/a\0b"},
+                   flows / "c.json": {**done, "worker": {}}}
+        for path, record in records.items():
+            path.write_text(json.dumps(record))
+        report = self.audit()
+        self.assertEqual(self.found(report), {str(self.worktree): "awaiting_qa", str(kept): "active_output"})
+        for path in records:
+            self.assertEqual(len([note for note in report["notes"] if note.startswith(f"{path}: ")]), 1, path)
+        self.assertEqual(len(report["notes"]), len(records) + 1)
+
+    def test_unreadable_folders(self):
+        self.edit(lambda data: data.update(stage="completed"))
+        common = self.repo / ".git"
+        folders = [self.home / ".t3/worktrees/x", self.home / ".t3/scratch/build/v1/x", common / "t3-flow-v1",
+                   common / group_store.GROUPS_DIR_NAME / "groups"]
+        for folder in folders:
+            folder.mkdir(parents=True)
+            self.addCleanup(folder.chmod, 0o700)
+            folder.chmod(0)
+        report = self.audit()
+        self.assertEqual(self.found(report), {str(self.worktree): "awaiting_qa"})
+        self.assertEqual(sorted(note.split(": ")[0] for note in report["notes"]), sorted(map(str, folders)))
+
+    def test_folder_that_disappears(self):
+        self.edit(lambda data: data.update(stage="completed"))
+        gone = self.home / ".t3/worktrees/x"
+        gone.mkdir(parents=True)
+        self.block(f"scan = os.scandir\ndef scandir(path='.'):\n"
+                   f"    if os.fspath(path) == {str(gone)!r}: raise FileNotFoundError(2, 'gone')\n    return scan(path)\n"
+                   "os.scandir = scandir\n")
+        self.assertEqual(self.found(), {str(self.worktree): "awaiting_qa"})
 
     def test_other_repositories(self):
         other = self.tmp / "other"

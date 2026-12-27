@@ -13,6 +13,7 @@ _SHELLS = ("sh", "bash", "zsh", "dash", "ksh")
 _INTERPRETERS = re.compile(r"python[\d.]*|node|bun|deno|ruby|perl")
 _SCRIPT = re.compile(r"build|test", re.IGNORECASE)
 _SWIFT_INFO = ("--help", "-h", "--version", "--show-bin-path", "--list-tests")
+_DIRECTORY_FLAGS = ("--package-path", "--chdir", "--directory", "--dir", "--cwd", "--prefix")
 _XCODE_INFO = ("-help", "--help", "-h", "-version", "--version", "-list", "-license", "-usage", "-showsdks",
                "-showdestinations", "-showBuildSettings", "-showBuildSettingsForIndex", "-showBuildTimingSummary",
                "-showTestPlans", "-showComponent", "-checkFirstLaunchStatus", "-runFirstLaunch", "-downloadPlatform",
@@ -91,7 +92,7 @@ def words(text):
             continue
         if char in "'\"":
             quote, started = char, True
-        elif char.isspace():
+        elif char in " \t\n":
             end()
         elif char == "#" and not started:
             end()
@@ -106,7 +107,9 @@ def words(text):
                 index += 1
             is_target = True
         else:
-            if char in "*?[]{}!^#()|;&" or char in "~=" and not value or char == "~" and value[-1] == "=":
+            # A shell separates words only at the characters above, but tools differ in how they treat other whitespace.
+            if (char in "*?[]{}!^#()|;&" or char.isspace() or char in "~=" and not value
+                    or char == "~" and value[-1] == "="):
                 literal = False
             started = True
             value.append(char)
@@ -209,8 +212,8 @@ def observe(tokens, arguments, cwd, runners=()):
                 problem = "literal"
             elif os.path.isabs(value):
                 path = paths.canonical(value)
-            elif cwd is None or tool == "swift" and any(
-                    word.partition("=")[0] in ("--package-path", "-C", "--chdir") for word in tokens):
+            elif cwd is None or tool != "xcodebuild" and any(
+                    word.partition("=")[0] in _DIRECTORY_FLAGS or word.startswith("-C") for word in tokens):
                 problem = "directory"
             else:
                 path = paths.canonical(value, str(cwd))

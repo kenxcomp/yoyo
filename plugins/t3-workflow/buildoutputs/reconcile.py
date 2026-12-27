@@ -128,7 +128,7 @@ def read_disk(scanner, state, git_dir):
         if children is not None:
             children = [path for path in children if os.path.basename(path) != paths.MARKER]
     registered = state["ownership"]["buildOutputs"]
-    spelled = [os.path.normpath(os.path.join(state["worktreeRoot"], row["path"])) for row in registered]
+    spelled = [paths.absolute(row["path"], state["worktreeRoot"]) for row in registered]
     rows = [Row(row, name, found["path"] if found else name, found and found["exists"], bool(found and found["link"]))
             for row, name, found in zip(registered, spelled, scanner.ask({"op": "probe", "path": name}
                                                                          for name in spelled))]
@@ -137,10 +137,13 @@ def read_disk(scanner, state, git_dir):
 
 def _entries(scanner, disk, receipt):
     given = receipt.get("buildOutputs") or []
-    spelled = [os.path.normpath(os.path.join(disk.state["worktreeRoot"], item["path"])) for item in given]
+    spelled = [paths.absolute(item["path"], disk.state["worktreeRoot"]) for item in given]
     by_name = {name: row for row in disk.rows for name in (row.path, row.spelled)}
     unknown = [name for name in spelled if name not in by_name]
     resolved = dict(zip(unknown, scanner.ask({"op": "resolve", "path": name} for name in unknown)))
+    # The findings name the managed root by this path, also if it is behind a symlink.
+    if disk.root in resolved:
+        resolved[disk.root] = disk.root
     found = []
     for item, name in zip(given, spelled):
         row = by_name.get(name) or by_name.get(resolved.get(name))
@@ -315,11 +318,10 @@ class Check:
         if problem or git_dir != self.git_dir:
             return False
         try:
-            raw = discovery.read(git_dir / paths.STATE_NAME)
             if self.state is None:
-                return digest(repr(raw)) == self.registry
+                return _damage(git_dir) == self.registry
+            state = decode(discovery.read(git_dir / paths.STATE_NAME))
             scanner.extend(2)
-            state = decode(raw)
             return registry_digest(state, read_root(scanner, state, git_dir)) == self.registry
         except discovery.ERRORS:
             return False
@@ -336,16 +338,25 @@ def _locate(worktree):
     return git_dir, None if os.path.lexists(git_dir / paths.STATE_NAME) else "state_missing"
 
 
+def _damage(git_dir):
+    """What identifies a damaged state file, also one that cannot be read or is no regular file."""
+    try:
+        return digest(["content", repr(discovery.read(git_dir / paths.STATE_NAME))])
+    except discovery.ERRORS as exc:
+        return digest(["unreadable", type(exc).__name__, getattr(exc, "errno", None)])
+
+
 def check(scanner, worktree, receipt):
     """Compare the state of a worktree on this machine with a receipt and the disk."""
     git_dir, problem = _locate(worktree)
     if problem:
         return Check(worktree, "skipped", problem, git_dir=git_dir)
-    raw = discovery.read(git_dir / paths.STATE_NAME) if not os.path.islink(git_dir / paths.STATE_NAME) else b""
+    damage = _damage(git_dir)
     try:
+        discovery.read(git_dir / paths.STATE_NAME)
         state = decode(workflow(worktree, "show", "--allow-branch-mismatch"))
-    except ValueError:
-        return Check(worktree, "unverified", "state_damaged", git_dir=git_dir, registry=digest(repr(raw)))
+    except (ValueError, OSError):
+        return Check(worktree, "unverified", "state_damaged", git_dir=git_dir, registry=damage)
     disk = read_disk(scanner, state, git_dir)
     result = compare(scanner, disk, receipt)
     return Check(worktree, "unverified" if result.reason else "verified", result.reason, result.findings, git_dir, state,
@@ -378,7 +389,7 @@ def _verdicts(scanner, disk, state_file):
             return "locked"
         if row.exists is None or guard is None or locked is None:
             return "unfinished"
-        if others is None:
+        if others is None or not others["complete"]:
             return "overlap_unknown"
         return "other_task" if foreign.touches(row.path) else None
 

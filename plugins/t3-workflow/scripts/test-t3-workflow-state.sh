@@ -148,6 +148,8 @@ out=$(bash "$WF_STATE" upsert-build-output --json '{"path":"/tmp/dd-1","kind":"d
 expect "upsert-build-output keeps omitted keys" "BUILD_OUTPUT_RESULT=unchanged" "$(printf '%s\n' "$out" | tail -1)"
 bash "$WF_STATE" upsert-build-output --json '{"path":"/tmp/dd-1","kind":"derived-data","disposition":"active","source":"hook"}' >/dev/null 2>&1
 expect "upsert-build-output refuses a given source" "2" "$?"
+bash "$WF_STATE" upsert-build-output --json '{"path":"/tmp/dd-1","kind":"other","disposition":"active"}' --expect-created-at other --expect-build-root-id none >/dev/null 2>&1
+expect "upsert-build-output refuses another state" "2" "$?"
 bash "$WF_STATE" ensure-build-root-id --expect-created-at other --expect-build-root-id none >/dev/null 2>&1
 expect "ensure-build-root-id refuses another state" "2" "$?"
 

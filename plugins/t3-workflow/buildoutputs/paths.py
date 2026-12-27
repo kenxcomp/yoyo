@@ -38,6 +38,12 @@ def canonical(path, folder="/"):
     return os.path.realpath(os.path.join(folder, path))
 
 
+def absolute(path, folder):
+    """The spelling of a registered path without a look at the disk. `..` stays, because it can follow a symlink."""
+    joined = os.path.join(folder, path)
+    return joined if ".." in joined.split("/") else os.path.normpath(joined)
+
+
 def inside(path, folder):
     return path == folder or path.startswith(folder.rstrip("/") + "/")
 
@@ -125,6 +131,16 @@ def _proves(fd, root, state, git_dir):
             and not _in_checkout(root))
 
 
+def _may_exist(path):
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        pass
+    return True
+
+
 def root_status(state, git_dir):
     """(path, status) of the managed root. A marker allows a scan and never a deletion."""
     root = managed_root(state)
@@ -132,10 +148,8 @@ def root_status(state, git_dir):
         return None, NONE
     try:
         fd = _open_root(root)
-    except FileNotFoundError:
-        return root, ABSENT
     except OSError:
-        return root, UNPROVEN
+        return root, UNPROVEN if _may_exist(root) else ABSENT
     try:
         return root, PROVEN if _proves(fd, root, state, git_dir) else UNPROVEN
     finally:
@@ -149,7 +163,8 @@ def create_root(state, git_dir):
     try:
         fd = _open_root(root, create=True)
     except OSError as exc:
-        raise ValueError(f"cannot open the managed build root {root}: {exc.strerror}") from exc
+        raise ValueError(f"cannot open the managed build root {root}: {exc.strerror}. No folder below the home folder may "
+                         "be a symlink. If only the root itself is one, run build-root with --renew") from exc
     try:
         for attempt in range(_ATTEMPTS):
             if attempt:
@@ -210,11 +225,16 @@ def protected_folders(state):
     return [os.path.realpath(item) for item in exact], [os.path.realpath(item) for item in closed]
 
 
+def is_shared(path, folders):
+    """Whether a canonical path is or contains one of the `protected_folders`, or is a checkout."""
+    exact, closed = folders
+    return (any(inside(item, path) for item in exact) or any(inside(path, item) for item in closed)
+            or os.path.lexists(os.path.join(path, ".git")))
+
+
 def is_protected(path, state, folders=None):
     """Whether a canonical path is a folder that no task may own. Tracked files are checked separately."""
-    exact, closed = folders or protected_folders(state)
-    return (any(inside(item, path) for item in exact) or any(inside(path, item) for item in closed)
-            or os.path.lexists(os.path.join(path, ".git")) or is_foreign(path, managed_root(state)))
+    return is_shared(path, folders or protected_folders(state)) or is_foreign(path, managed_root(state))
 
 
 # ---- key ----

@@ -86,11 +86,11 @@ The state gets one optional top-level key `buildRootId` (32 hexadecimal digits, 
 
 ### 3.2 `upsert-build-output`
 
-- Rows match by canonical path. The stored spelling and array order stay. Several rows that match one path are an error for manual calls and a no-op for the hook.
+- Rows match by canonical path. The stored spelling and array order stay. Older states can hold several spellings of one path. A manual call then changes every matching row by the same rules, so that each can leave `active` (I-16). For the hook they are a no-op.
 - The write merges: omitted optional fields keep their value. An unchanged result writes nothing, including `updatedAt`.
 - `active` on a `cleaned` or `retained` row leaves the row unchanged, exits 0 and reports the preserved status. `--reopen` is the only way back to `active`.
 - `evidence` to `cache` exits 2. `cache` to `evidence` is allowed.
-- `--if-absent` adds a missing row and never touches an existing one. Under the state lock it refuses the stage `cleaned-up` and a state whose `createdAt` or `buildRootId` differs from the expected values of the caller.
+- `--if-absent` adds a missing row and never touches an existing one. With it, and for every call that gives the expected values, the script refuses under the state lock the stage `cleaned-up` and a state whose `createdAt` or `buildRootId` differs from the expected values of the caller.
 - `init` writes a new random `buildRootId` into every new state, also with `--force`, and never takes one from its input. This ID, and no time value, identifies a generation of the state.
 - **Foreign roots:** a **new** row below `~/.t3/scratch/build/v1` must lie in the root with the `buildRootId` of this state, for every caller and class. Symlinks are resolved first. A row that this state already has can always be changed by the normal rules, for example to `retained` after a renewal (3.3). Only `--reopen` outside the current root is refused.
 - A manual call may not set `source`. A manual change of `kind`, `class`, `platform` or `role`, and every reopen, removes it. A change of `disposition` keeps it, because `same_manifest` allows nothing else to change during a cleanup.
@@ -121,6 +121,7 @@ A second new command, `ensure-build-root-id`, writes `buildRootId` once into a s
 | Nothing, or an empty folder without a marker | Creates what is missing |
 | A proven root | Continues |
 | Anything else | Refuses and names `--renew`. It never adopts the content |
+| A folder of the key that a row says is evidence | Refuses a cache in it and names another role |
 
 `--renew` writes a new ID and registers the old root as an unclassified row, so settlement still asks for an explanation.
 
@@ -152,7 +153,7 @@ Nothing in this design grants a right to delete. The cleanup skill already requi
 | `keep` | Evidence, a protected target, a path with a symlink, a Git worktree or tracked files, or a held lock. Also a path that equals, contains or lies in a row with evidence, a retained row or a row of another task |
 | `candidate` | Every other row. The Worker applies the existing checks and may then delete it |
 
-Rows of other tasks come from all repositories that the discovery of the audit finds (section 6), because a state script without the foreign-root rule can have written one, for example during a rollback to step 1. If the discovery does not finish within its limit, every row gets `keep` with the reason `overlap_unknown`. A single damaged state gives a note. The marker proves which task allocated the root. That is enough for scanning it, but it says nothing about later content.
+Rows of other tasks come from all repositories that the discovery of the audit finds (section 6), because a state script without the foreign-root rule can have written one, for example during a rollback to step 1. If the discovery does not finish within its limit or a folder cannot be read, every row gets `keep` with the reason `overlap_unknown`. A single damaged state gives a note. The marker proves which task allocated the root. That is enough for scanning it, but it says nothing about later content.
 
 Everything that is not deleted is retained with a reason. The hook gives `class: "cache"` only to a path in the proven managed root. Every other observed path is registered without a class, also if it does not exist yet, because two tasks can see the same missing path before either build starts. The command shows only where it writes and not who owns the content.
 

@@ -150,8 +150,8 @@ class Reader:
     @staticmethod
     def resolve(path):
         """The path with a resolved parent. Nothing is read at the path itself."""
-        folder, name = os.path.split(os.path.normpath(path))
-        return os.path.join(os.path.realpath(folder), name)
+        folder, name = os.path.split(path.rstrip("/"))
+        return os.path.realpath(path) if name in ("", ".", "..") else os.path.join(os.path.realpath(folder), name)
 
     @staticmethod
     def children(path):

@@ -553,8 +553,11 @@ def board(repo, *, target_ref=None, stream=None, all_streams=False, group_id=Non
 
 
 def wake(repo, *, group_id, task_id=None, request_id=None, kind="result", command_id=None):
-    """Strictly read-only active-Dispatcher wake resolver aligned with canonical transport wake tuples (I-2, I-12, I-17, C16, C19)."""
-    from . import continuation, transport
+    """Strictly read-only active-Dispatcher wake resolver aligned with canonical transport wake tuples (I-2, I-12, I-17, C16, C19).
+
+    None for a cleanup receipt that the settlement has refused, because nobody may act on it.
+    """
+    from . import cleanup_correction, continuation, transport
 
     g = find_group(repo, group_id=group_id, strict=True)
     require_active_group(g, group_id)
@@ -622,6 +625,8 @@ def wake(repo, *, group_id, task_id=None, request_id=None, kind="result", comman
                 "receiptId": resolved["receiptId"], "receiptDigest": resolved["receiptDigest"],
                 "ackCommand": wobj["ackCommand"],
             }
+        if cleanup_correction.is_superseded(repo, g, command_id):
+            return None
         # Distinct pre-sidecar legacy key so pre- and post-sidecar wakes never collide (C16).
         payload = {"kind": "cleanup.receipt", "groupId": group_id, "commandId": command_id}
         return {
