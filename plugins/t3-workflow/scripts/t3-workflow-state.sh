@@ -958,10 +958,15 @@ run_state_perl() {
         $merge_patch->($ast, $patch, 1);
       }
       $validate_state_ast->($ast);
+      my $marker = dirname($st_file) . "/t3-visual-gate.json";
+      if ($marker_state eq "gated") {
+        my $task = $read_typed_file->($marker, "marker")->[1];
+        fail2("this worktree still belongs to the unfinished visual task of the branch $task->{branch}[1]. Finish it there, or run "
+          . "reset --confirm --force, then init again") if $task->{owner}[1] eq $wt && $task->{branch}[1] ne $branch;
+      }
       # A task without a flow record has no other place for its requirement than the marker.
       my $tm = $ast->[1]{taskMeta}[1];
-      if ($marker_state ne "active" && $tm->{coordinatorThreadId}[1] eq "") {
-        my $marker = dirname($st_file) . "/t3-visual-gate.json";
+      if ($marker_state =~ /\A(?:none|released)\z/ && $tm->{coordinatorThreadId}[1] eq "") {
         if ($tm->{uiMockupRef}[1] =~ /\S/ || grep { $_ eq "VISUAL_GATE=required" } split /[,\s]+/, $tm->{uiConstraints}[1]) {
           $commit_ast_atomically->($marker, $O->({v => $N->(1), owner => $S->($wt), branch => $S->($branch),
                                                   coordinator => $S->(""), task => $S->("")}));
@@ -1770,6 +1775,7 @@ cmd_init() {
   read_visual_gate publish
   _marker_state=none
   if [ "$VISUAL_STATE" = released ]; then _marker_state=released
+  elif [ "$VISUAL_STATE" != none ]; then _marker_state=gated
   elif [ -e "$_vg_marker" ] || [ -L "$_vg_marker" ]; then _marker_state=active; fi
   run_state_perl init "$in_tmp" "$STATE_FILE" "$WORKTREE_ROOT" "$GIT_COMMON_DIR" "$BRANCH" "$(now_utc)" "$_marker_state"
   rc=$?

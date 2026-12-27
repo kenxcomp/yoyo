@@ -45,9 +45,11 @@ def options(waiver_id):
 
 
 def check_pause(offered):
-    """A pause that asks for a waiver offers exactly its options, because every audit record lists them."""
-    for found in TOKEN.findall("\n".join(offered)):
-        require(offered == options(found.split()[1]), "a pause for a visual waiver needs exactly the options of waiver-request")
+    """The ID of the waiver that a pause asks for, or None. It offers exactly the options that every audit record lists."""
+    found = TOKEN.search("\n".join(offered))
+    waiver_id = found.group().split()[1] if found else None
+    require(not found or offered == options(waiver_id), "a pause for a visual waiver needs exactly the options of waiver-request")
+    return waiver_id
 
 
 def identity(request):
@@ -176,6 +178,8 @@ def _authority(repo, record, waiver_id, request, group, command, approval, sessi
         event = validate("event", decode(Path(pause_event).read_bytes()))
         paused = digest([record["run"], record["command"]["channel"], event]) == record.get("receipt")
         return approval if paused and wanted in event.get("options", []) else None
+    elif record["visualGate"].get("offered") != waiver_id:
+        return None
     if not approval or not session:
         return None
     return approval if _audited(repo, session, group and group["groupId"], approval, waiver_id, request) else None

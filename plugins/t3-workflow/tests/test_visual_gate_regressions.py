@@ -4,6 +4,7 @@ from copy import deepcopy
 import importlib.util
 import json
 from pathlib import Path
+import unittest
 from unittest.mock import patch
 
 # The fixtures put the plugin on the import path, so they come first.
@@ -67,6 +68,29 @@ class LateActivation(VisualGroup):
         self.assertTrue(self.unrelated_merge("after")["allowed"])
 
 
+class RejectedActivation(VisualGroup):
+    def test_rejected_activation_changes_no_merge(self):
+        """An observation without the source of the PR is enough while no task of the target is gated."""
+        self.obj(self.queue_launch(required=False), "submit ungated launch")
+        self.prepare_launch()
+        self.bind_launch()
+        command = self.command_envelope("late", "task.steer", summary="Use the locked design.")
+        self.obj(self.submit_command(command, ACTIVATION), "submit late activation")
+        self.assertTrue(self.merge(cid="queued")["allowed"])
+        self.obj(self.group("claim", *self.command_args("late")), "claim late activation")
+        self.obj(self.group("complete", *self.command_args("late"), "--status", "rejected", "--error",
+                            "Design change declined.", "--no-send"), "reject late activation")
+        for cid, task in (("own", "task-1"), ("other", "unowned")):
+            command = self.command_envelope(cid, "pr.merge", expectedHeadSha=self.head(), prNumber=42,
+                                            prUrl="https://example.invalid/example/project/pull/42")
+            command["taskId"] = task
+            result = self.merge(cid=cid, command=command)
+            self.assertTrue(result["allowed"], result)
+        # A record that nobody can read proves nothing, so the source stays necessary.
+        self.flow_path().write_text("{")
+        self.merge_hold(self.merge(cid="damaged"), "pr_source_missing")
+
+
 def unusable_mockups(design):
     return {"list": f"{design}, {design}", "URL list": f"file://{design}, file://{design}", "fragment": f"{design}#dark",
             "missing": f"{design}.missing", "missing in home": "~/missing.html"}
@@ -98,6 +122,19 @@ class Mockups(VisualGroup):
                     self.prepare_launch()
                     self.bind_launch()
                     self.install_contract()
+
+    def test_folder_of_a_handoff_with_two_files(self):
+        folder = self.home / "handoff" / "artifacts"
+        folder.mkdir(parents=True)
+        designs = [folder / "light.html", folder / "dark.html"]
+        for path in designs:
+            path.write_text(path.name)
+        self.obj(self.queue_launch(constraint="", mockup=str(folder)), "submit handoff folder")
+        self.prepare_launch()
+        self.bind_launch()
+        self.visual("contract", "--file", self.contract_file(), "--design", designs[0], "--design", designs[1])
+        self.assertEqual({item["path"] for item in self.section()["contract"]["designs"]},
+                         {str(path.resolve()) for path in designs})
 
 
 class UngroupedMockups(VisualFixture):
@@ -190,6 +227,19 @@ class Waivers(waivers.FailedRun):
                 self.assertNotEqual(refused.returncode, 0, refused.stdout)
                 self.assertIn("exactly the options of waiver-request", refused.stderr)
         self.pause_flow(options=printed)
+
+    def test_received_pause_decides_what_can_be_approved(self):
+        self.failed()
+        waiver = self.request_waiver()
+        printed = waiver["options"]
+        audit = self.audit("record-decision", self.approval(waiver))["DECISION_ID"]
+        # A changed message is refused, and a pause without the offer cannot be resolved by the audit.
+        body = dict(event="decision.required", summary="A spacing mismatch.", options=printed, recommendation=printed[0])
+        event = self.child("result", "--incident", self.file("incident", body))
+        self.assertIn("exactly the options", self.consume(dict(event, options=[*printed, "Wait"]), ok=False))
+        self.consume(dict(event, options=["Fix the spacing", "Ask a person"], recommendation="Ask a person"))
+        self.assertIn("visual_waiver_unauthorized", self.resolution(
+            1, waiver["token"], "--visual-approval", audit, "--visual-session", self.session, ok=False))
 
     def test_group_audit_needs_the_options_of_the_pause(self):
         name = "vw-" + "a" * 32
@@ -299,6 +349,19 @@ class Evidence(waivers.FailedRun):
         self.install_contract()
         self.capture(self.images(serial=1), reason="captures_already_failed")
 
+    def test_lost_reply_of_a_failed_run_can_be_replaced(self):
+        self.failed()
+        Path(self.section()["runs"][0]["replyPath"]).unlink()
+        advice = self.check("invalid", "reply_missing")["next"]
+        self.capture(reason="captures_already_failed")
+        self.assertIn("init --force", advice)
+        state = json.loads(self.statefile().read_text())
+        self.success(self.wf("init", "--force", body={key: state[key] for key in ("stage", "taskMeta")}))
+        self.install_contract()
+        self.capture()
+        self.judge(number=2)
+        self.check("pass", "fresh_pass")
+
     def test_conflicting_reply_cannot_change_accepted_evidence(self):
         self.standalone()
         self.install_contract()
@@ -321,3 +384,42 @@ class Evidence(waivers.FailedRun):
                 cli.do_record_run(self.worker, Namespace(task="judge-task", reply=str(late)))
         self.assertEqual([entry["verdict"] for entry in self.section()["runs"]], ["PASS"])
         self.check("pass", "fresh_pass")
+
+
+class AbandonedTask(VisualFixture):
+    def leave_the_unfinished_task(self, constraints):
+        self.standalone()
+        self.install_contract()
+        self.git("switch", "-q", "-c", "feat/next", at=self.worker)
+        before = {path: path.read_bytes() for path in (self.statefile(), self.marker())}
+        meta = json.loads(self.statefile().read_text())["taskMeta"]
+        body = dict(stage="stage2-implementing", taskMeta=dict(meta, uiConstraints=constraints))
+        refused = self.wf("init", "--force", body=body)
+        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+        self.assertIn("reset --confirm --force, then init", refused.stderr)
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        self.success(self.wf("reset", "--confirm", "--force"))
+        self.success(self.wf("init", body=body))
+
+    def test_next_gated_task_starts_after_the_reset(self):
+        self.leave_the_unfinished_task("VISUAL_GATE=required")
+        self.check("missing", "contract_missing")
+        self.assertEqual(json.loads(self.marker().read_text())["branch"], "feat/next")
+
+    def test_next_ungated_task_starts_after_the_reset(self):
+        self.leave_the_unfinished_task("")
+        self.check("not_required", "no_marker")
+
+    def test_init_force_repairs_the_task_on_its_own_branch(self):
+        self.standalone()
+        self.install_contract()
+        self.standalone(force=True)
+        self.check("missing", "contract_missing")
+
+
+class Schema(unittest.TestCase):
+    def test_approved_waiver_has_only_waivable_findings(self):
+        schema = json.loads((ROOT / "references/autonomous-state.schema.json").read_text())
+        request = schema["$defs"]["visualWaiver"]["properties"]["request"]["properties"]
+        finding = request["findings"]["items"]["properties"]
+        self.assertEqual(finding["dimension"]["enum"], ["spacing", "theme"])

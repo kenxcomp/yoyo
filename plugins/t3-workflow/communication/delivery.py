@@ -354,6 +354,9 @@ def apply_event_transition(record, event, *, publication=None):
                 record.pop("completedPublication", None)
             action = "delivered"
     elif event["event"] == "decision.required":
+        offered = waiver.check_pause(event["options"])
+        if record.get("visualGate"):
+            record["visualGate"]["offered"] = offered
         if record.get("version") == 2:
             record.pop("planGuard", None)
             ev_dk = event.get("decisionKind")

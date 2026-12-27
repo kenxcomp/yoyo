@@ -286,7 +286,7 @@
                 "properties": {
                   "id": { "type": "string", "pattern": "^F[1-9][0-9]{0,3}$" },
                   "cell": { "type": "string", "pattern": "\\S" },
-                  "dimension": { "enum": ["proportion", "spacing", "navigation", "clipping", "theme", "settled", "chrome"] },
+                  "dimension": { "enum": ["spacing", "theme"] },
                   "kind": { "enum": ["spacing", "readability", "rendering"] },
                   "scope": { "const": "localized" },
                   "evidence": { "type": "string", "pattern": "\\S" },

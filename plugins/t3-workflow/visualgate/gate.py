@@ -21,6 +21,8 @@ OPEN = ("not_required", "pass", "waived")
 ACTIVATION = {"visualGate": "required"}
 CLI = "t3-visual-gate.py "
 AGAIN = "run contract, capture and a new Judge run"
+RECAPTURE = (f"run {CLI}capture, then judge again. If the Judge had failed exactly these images, run "
+             "t3-workflow-state.sh init --force first, then " + AGAIN)
 NEXT = {
     "marker_invalid": "a person restores the marker file of this worktree",
     "record_missing": "ask the Coordinator to restore the flow record of this task",
@@ -28,7 +30,7 @@ NEXT = {
     "record_unbound": "work in the worktree that is bound to this task",
     "state_missing": "run t3-workflow-state.sh init in the task worktree, then " + AGAIN,
     "state_unreadable": "run t3-workflow-state.sh init --force in the task worktree, then " + AGAIN,
-    "state_mismatch": "check out the task branch, or run t3-workflow-state.sh init there",
+    "state_mismatch": "check out the task branch, run t3-workflow-state.sh init --force there, then " + AGAIN,
     "leftover_child": "remove this child worktree. Its host works on another task",
     "contract_missing": f"run {CLI}contract",
     "contract_unreadable": f"restore the contract source, or run {CLI}contract again",
@@ -37,10 +39,10 @@ NEXT = {
     "fingerprint_changed": f"run {CLI}capture, then judge again",
     "run_missing": f"run {CLI}capture, then {CLI}judge-start --batch ID",
     "captures_not_judged": f"run {CLI}judge-start --batch ID",
-    "capture_missing": f"run {CLI}capture, then judge again",
-    "capture_changed": f"run {CLI}capture, then judge again",
-    "reply_missing": f"run {CLI}capture, then judge again",
-    "reply_changed": f"run {CLI}capture, then judge again",
+    "capture_missing": RECAPTURE,
+    "capture_changed": RECAPTURE,
+    "reply_missing": RECAPTURE,
+    "reply_changed": RECAPTURE,
     "judge_failed": f"fix the screen, commit, then run {CLI}capture. Only if no fix is possible, {CLI}waiver-request",
     "evaluator_error": f"run {CLI}check in the task worktree and read its error",
 }
@@ -396,6 +398,10 @@ def merge_hold(repo, group, command, observation):
             records[key] = peek(repo, *key)
         except (OSError, ValueError, KeyError, TypeError):
             records[key] = {}
+    # A readable record without a stamp proves that the activation was never committed.
+    gated = {key: c for key, c in gated.items() if not records[key] or records[key].get("visualGate")}
+    if not gated:
+        return None
     url, mine = observation.get("prUrl"), (group["groupScopeId"], command["taskId"])
     named = {key for key, record in records.items() if _publications(record, url)}
     repository, branch = (str(observation.get(k) or "").strip() for k in ("headRepository", "headBranch"))
@@ -406,7 +412,7 @@ def merge_hold(repo, group, command, observation):
     unreadable = sorted(key[1] for key in gated if not records[key] and (key == mine or key in same_source))
     if unreadable:
         return "visual_gate_record_unreadable", "restore the flow record of " + ", ".join(unreadable)
-    owners = {key for key in gated if records[key].get("visualGate") and (key == mine or key in (named or same_source))}
+    owners = {key for key in gated if records[key] and (key == mine or key in (named or same_source))}
     if not owners:
         return None
     # The same task ID in a closed group of this slot or in a sibling stream is still the task of this command.
