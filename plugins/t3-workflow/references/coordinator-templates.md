@@ -117,7 +117,7 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
   3. **NEVER auto-run `/t3-task-cleanup`**: keep workspace, warm `DerivedData`, simulators, and cleanup manifest intact for manual testing.
 
 ### PR Push & Verification Steps (Shared When Publish-Authorized)
-- Exact-SHA push: `git push -u origin "${VERIFIED_SHA}:refs/heads/<task-branch>"`.
+- Exact-SHA push: `git push -u origin "${VERIFIED_SHA}:refs/heads/<task-branch>"`. A task with the visual gate pushes with `t3-visual-gate.py push` instead (`references/visual-gate.md`, section 6): `python3 -B "$PLUGIN_ROOT/scripts/t3-visual-gate.py" push --remote origin --commit "$VERIFIED_SHA" --branch <task-branch>`.
 - Check existing PR (`pull_request_list` / `pull_request_read`): for a new PR on an exclusive checkout where local/upstream/remote refs all equal `VERIFIED_SHA`, use `pull_request_create` (otherwise `gh pr create --base <TARGET_BRANCH> --head <task-branch>`); before updating an existing PR, verify `repo`/`base`/`head` (if `base != <TARGET_BRANCH>`, fix via `gh pr edit --base` or report to coordinator); after create/update, read back to confirm `base` and `head == VERIFIED_SHA`.
 
 ## Workspace, Branch & Delivery Conventions

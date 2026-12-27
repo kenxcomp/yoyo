@@ -46,6 +46,7 @@ Read this file **ONLY** when Step 8.0 requires rebasing/post-rebase confirmation
 Block for explicit confirmation quoting BOTH `PINNED_REMOTE_HEAD_SHA` and `LAST_REVIEWED_HEAD` (orchestrated: escalate via `decision.required` in English to coordinator/dispatcher; standalone: ask user directly):
 - **(A) Force-update PR**: immediately AFTER consent and BEFORE pushing, re-verify `verify-final-gate --base "$REVIEWED_BASE_SHA" --head "$LAST_REVIEWED_HEAD"` and re-fetched PR target coverage (defer if anything drifted while awaiting consent), then run:
   `git push --force-with-lease="refs/heads/$FEATURE_BRANCH:$PINNED_REMOTE_HEAD_SHA" "$REMOTE" "$LAST_REVIEWED_HEAD:refs/heads/$FEATURE_BRANCH"`
+  A task with the visual gate of T3 Workflow uses `t3-visual-gate.py push --remote "$REMOTE" --commit "$LAST_REVIEWED_HEAD" --branch "$FEATURE_BRANCH" --force-with-lease "refs/heads/$FEATURE_BRANCH:$PINNED_REMOTE_HEAD_SHA"` instead.
 - **(B) Skip push**: defer with `pr-deferred-force-push-declined`.
 
 ---

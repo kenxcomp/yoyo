@@ -5,6 +5,9 @@ remains 1. Follow the supplied bootstrap checks, approved UI constraints, scope,
 checklist and authorization. Read the supplied short plan. If a decision would
 change the agreed scope or require full TDD or planning, pause via [incident](incident.md).
 Never activate a new execution tier, push or merge on the strength of a recommendation.
+If the card names the visual gate, a Standard task has no committed plan for it. Write the `json visual-gate` block into a
+Markdown file outside the repository, record it with `t3-visual-gate.py contract --file FILE --design PATH`, and keep the
+file unchanged. It needs `fixedSize: true` and no `nonUiPaths`. Then follow the [visual gate](visual-gate.md).
 Use English for all inter-agent briefs, review dispositions, incidents, and receipts; only the coordinator interacts with the user.
 
 1. Initialize the existing workflow state in stage2-implementing using the supplied

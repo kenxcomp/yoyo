@@ -418,6 +418,8 @@
 <circle cx="60" cy="1192" r="4.2" fill="#16171d" stroke="#ffd27a" stroke-width="2"/>
 <path d="M1068,1104 L1068,1296" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
 <circle cx="1068" cy="1104" r="4.2" fill="#16171d" stroke="#c9ff5c" stroke-width="2"/>
+<path d="M1068,1132.5 L1073.5,1138 L1068,1143.5 L1062.5,1138 Z" fill="#ffd27a" stroke="#16171d" stroke-width="1.5"/>
+<text x="1082" y="1142" class="s" font-size="12" fill="#ffd27a" font-weight="400" text-anchor="start">PR 前 · 视觉评审</text>
 <text x="1082" y="1176" class="m" font-size="12" fill="#c9ff5c" font-weight="400" text-anchor="start">按需触发</text>
 <text x="1082" y="1194" class="m" font-size="12" fill="#c9ff5c" font-weight="400" text-anchor="start">或结算前</text>
 <rect x="60" y="1258" width="26" height="18" rx="4" fill="#22232a" stroke="#41434e"/>

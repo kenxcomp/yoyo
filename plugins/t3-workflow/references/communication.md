@@ -33,6 +33,10 @@ publishAuthorized, coordinatorThreadId and completionEvidence (nonempty list) in
 Prepare injects modelConfig from the HOST receipt. Any supplied copy must match it exactly. Include applicable uiMockupRef, uiConstraints, testCommand, expectedTestIds and
 tddExemptReason. Keep this file unchanged for transport recovery. Never include taskThreadId before launch.
 
+A non-empty `uiMockupRef`, or `VISUAL_GATE=required` in `uiConstraints`, turns on the [visual gate](visual-gate.md) for this
+task. `prepare --resolution FILE --visual-gate` turns it on for a held task. Receipts of such a task are refused without a
+fresh Judge PASS or an approved waiver, and `group verify-merge` needs `headRepository` and `headBranch` in its observation.
+
 For ordinary full TDD include `"routine":true` and `risk` per [policy](policy.md).
 The coordinator can request `--fresh-context` on a new stage handoff. Otherwise new
 bindings keep context unless Host selection changed. Old bindings retain reset
