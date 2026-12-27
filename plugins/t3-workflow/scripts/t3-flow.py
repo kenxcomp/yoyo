@@ -15,8 +15,9 @@ from communication import cards, continuation, delivery, evidence, group_cli, gr
 from communication.contracts import decode, encode, require, validate
 from communication.store import Busy, transaction
 from observability import record
+from observability.store import collection_enabled
 from policy import dispatch, routing, standard, tdd
-from policy.preferences import read_preferences
+from policy.preferences import read_launch_preferences
 from visualgate import gate, waiver
 
 
@@ -462,8 +463,11 @@ def coordinator(root, args, r, event, *, group=None, launch_obj=None, resolution
                 dispatch.configure(launch, None, retry=r)
             else:
                 keys = Settings(root, args.coordinator, args.task).keys
-                prefs = read_preferences(keys)["effective"]
+                prefs = read_launch_preferences(keys)["effective"]
+                # `configure` removes the coordinator's fields. The observation after the commit needs the originals.
+                args.brief = dict(launch)
                 route, args.comparison = dispatch.configure(launch, prefs)
+                args.shadow = prefs["shadow"] or args.brief.get("strategy") == "auto"
                 require(not route.get("highRisk") or args.tier == "high-risk", "risk requires high-risk CR")
         payload = delivery.prepare(root, r, config=config, selection=selection,
                                    observed=read(args.selection) if args.selection else None,
@@ -491,6 +495,25 @@ def coordinator(root, args, r, event, *, group=None, launch_obj=None, resolution
                             repo=root)
 
 
+def observe_policy(args, r):
+    """Record the policy event of an accepted initial prepare. No failure here can change the launch."""
+    try:
+        if args.retry or r["command"]["op"] != "task.start" or not collection_enabled():
+            return
+        scope = dict(project=r["project"], coordinator=r["coordinator"], task=r["task"])
+        if r["version"] == 2:
+            from policy import shadow
+            shadow.publish(**scope, launch=args.brief, tier=args.tier, actual=r["strategy"])
+            return
+        comparison = args.comparison
+        if comparison is None and args.shadow and "assessmentStatus" not in r:
+            comparison = routing.evaluate(args.brief["risk"], r["strategy"], args.brief.get("reviewers", []))
+        if comparison is not None:
+            routing.record(**scope, comparison=comparison)
+    except Exception:
+        return
+
+
 def observe(args, r, result, event):
     # Only a persisted gate is a success. Never count failed saves or duplicate events.
     if args.op == "prepare":
@@ -498,8 +521,7 @@ def observe(args, r, result, event):
             measure(r, "recovery", "in", None)
         elif r["command"]["op"] == "task.start":
             measure(r, "start", "out", None)
-        if getattr(args, "comparison", None):
-            routing.record(r["project"], r["coordinator"], r["task"], args.comparison)
+        observe_policy(args, r)
         measure(r, "command", "out", result["message"])
         if "outputSchema" in result:
             measure(r, "schema", "out", result["outputSchema"])

@@ -15,6 +15,8 @@ CR_STATE="$REPO_ROOT/plugins/t3-cr-loop/scripts/t3-cr-state.sh"
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/t3-auto-test.XXXXXX") || exit 2
 trap 'rm -rf "$TMP"' EXIT
+export HOME="$TMP/home"
+mkdir -p "$HOME"
 export T3_AUTONOMOUS_STATE_DIR="$TMP/autonomous-home"
 
 PASS=0; FAIL=0

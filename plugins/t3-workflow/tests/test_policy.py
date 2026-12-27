@@ -8,7 +8,10 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from policy import dispatch, preferences, routing, standard
+from home_isolation import isolate_home
+from observability.quality import normalize, record_quality
+from observability.store import digest
+from policy import dispatch, preferences, routing, shadow, standard
 
 LOW = dict(v=1, complexity="low", impact="low", uncertainty="low",
            exposure="low", recoverability="high", signals=[])
@@ -21,6 +24,9 @@ def launch(route, risk, tier="single-track"):
 
 
 class Policy(unittest.TestCase):
+    def setUp(self):
+        isolate_home(self)
+
     def test_risk_floors_and_reasons(self):
         for level, flags in [
             ("direct", {}), ("standard", dict(exposure="high")), ("standard", dict(signals=["regression"])),
@@ -44,9 +50,11 @@ class Policy(unittest.TestCase):
         self.assertEqual(result["strategy"], "deep")
         self.assertIsNone(dispatch.configure(data, dict(tier="auto", shadow=True))[1])
         data = launch("auto", dict(LOW, signals=["data-loss"]), "small-direct")
+        brief = dict(data)
         result, observation = dispatch.configure(data, DEFAULT)
+        self.assertIsNone(observation)
         self.assertEqual(result["strategy"], "direct")
-        self.assertEqual(observation["recommended"], "critical")
+        self.assertEqual(shadow.policy_event(brief, None, result["strategy"])["recommended"], "critical")
         self.assertEqual(set(data), {"meta", "plan"})
         original = launch(None, LOW)
         frozen, _ = dispatch.configure(original, dict(tier="standard", shadow=False))
@@ -83,6 +91,140 @@ class Policy(unittest.TestCase):
         self.assertEqual(route["strategy"], "deep")
         with self.assertRaises(ValueError):
             dispatch.configure(launch("standard", dict(LOW, impact="unrecognized")), DEFAULT)
+
+    def test_optional_path_checks_evidence_without_a_recommendation(self):
+        with patch.object(routing, "evaluate", side_effect=AssertionError("evaluated before the commit")):
+            for risk, slots, status in ((LOW, [], None), (LOW, ["A", "B"], None), (LOW, ["A", "A"], "invalid"),
+                                        (dict(LOW, v=2), [], "invalid"), ("text", [], "invalid"), (None, [], "missing")):
+                route, comparison = dispatch.configure(dict(launch("auto", risk), reviewers=slots), DEFAULT)
+                self.assertIsNone(comparison)
+                self.assertEqual(route.get("assessmentStatus"), status)
+                route, _ = dispatch.configure(dict(launch(None, risk), reviewers=slots), DEFAULT)
+                self.assertNotIn("assessmentStatus", route)
+        with patch.object(routing, "check_evidence", side_effect=RuntimeError("unexpected")):
+            route, _ = dispatch.configure(launch("auto", LOW), DEFAULT)
+            self.assertEqual(route["assessmentStatus"], "invalid")
+            with self.assertRaises(RuntimeError):
+                dispatch.configure(launch("standard", LOW), DEFAULT)
+
+    def test_shadow_floor_and_order_tables(self):
+        council = ["slot1", "slot2", "slot3"]
+        for workflow, trellis, tier, actual, recommended, risk in (
+                ("small-direct", False, None, "direct", "standard", "medium"),
+                ("small-direct", True, None, "direct", "deep", "high"),
+                ("small-direct", False, "high-risk", "direct", "deep", "high"),
+                ("single-track", False, "standard", "standard", "standard", "medium"),
+                ("single-track", False, "standard", "deep", "deep", "high"),
+                ("tdd", False, "ui-light", "deep", "deep", "high"),
+                ("tdd", True, "high-risk", "critical", "critical", "critical")):
+            brief = dict(meta=dict(workflowTier=workflow, hasTrellis=trellis), routine=True)
+            # Missing and invalid evidence give the same conservative floor.
+            for evidence in ({}, dict(risk=None), dict(risk=dict(LOW, impact="unknown"))):
+                event = shadow.policy_event(dict(brief, **evidence), tier, actual)
+                self.assertEqual((event["recommended"], event["risk"], event["omitted_reviewers"]), (recommended, risk, []))
+                self.assertEqual(event["assessment_source"], "derived")
+                self.assertNotIn("assessment", event)
+                normalize(event)
+        for actual, slots, expected in (
+                ("direct", None, ("default", [])), ("direct", [], ("declared", [])),
+                ("direct", ["B"], ("declared", ["B"])), ("standard", None, ("default", ["slot1"])),
+                ("standard", [], ("default", ["slot1"])), ("standard", ["slot1"], ("declared", ["slot1"])),
+                ("deep", [], ("default", council)), ("critical", None, ("default", council)),
+                ("deep", ["B", "A"], ("declared", ["B", "A"])), ("deep", ["B", "B"], ("default", council)),
+                ("deep", "slot1", ("default", council)), ("deep", ["bad slot"], ("default", council))):
+            self.assertEqual(shadow.frozen_order(actual, slots), expected)
+
+    def test_shadow_projection_keeps_the_coordinator_assessment(self):
+        moderate = dict(LOW, complexity="medium")
+        for slots, source, omitted in ((["B", "A", "C"], "declared", ["A", "C"]), ("bad", "default", ["slot2", "slot3"])):
+            event = shadow.policy_event(dict(launch("auto", moderate), reviewers=slots), None, "deep")
+            self.assertEqual((event["assessment_source"], event["reviewer_order_source"]), ("coordinator", source))
+            self.assertEqual((event["recommended"], event["risk"], event["omitted_reviewers"]), ("standard", "low", omitted))
+            self.assertEqual(event["assessment"], moderate)
+            saved = normalize(event)
+            self.assertEqual(normalize(saved, stored=True), saved)
+        # A failing evaluator leaves the task unknown. It does not turn evidence into a derived floor.
+        with patch.object(routing, "evaluate", side_effect=RuntimeError), self.assertRaises(RuntimeError):
+            shadow.policy_event(launch("auto", moderate), None, "deep")
+
+    def test_marked_events_pass_one_semantic_validator(self):
+        moderate = dict(LOW, complexity="medium")
+        coordinator = shadow.policy_event(dict(launch("auto", moderate), reviewers=["B", "A", "C"]), None, "deep")
+        default = shadow.policy_event(launch("auto", moderate), None, "deep")
+        derived = shadow.policy_event(launch("auto", None), None, "deep")
+        direct = shadow.policy_event(dict(launch("auto", LOW, "small-direct"), reviewers=[]), None, "direct")
+        for event in (coordinator, default, derived, direct):
+            self.assertTrue(routing.replay([event]))
+            self.assertTrue(routing.replay([normalize(event)], saved=True))
+        self.assertEqual(direct["omitted_reviewers"], [])
+
+        def without(event, *names):
+            return {key: value for key, value in event.items() if key not in names}
+
+        invalid = [
+            without(coordinator, "assessment_source"), without(coordinator, "reviewer_order_source"),
+            without(coordinator, "risk"), without(coordinator, "reviewers", "omitted_reviewers"),
+            without(coordinator, "omitted_reviewers"), without(coordinator, "assessment"),
+            dict(coordinator, policy_version=2), dict(coordinator, omitted_reviewers=["B", "C"]),
+            dict(coordinator, omitted_reviewers=["A"]), dict(coordinator, recommended="deep"),
+            dict(default, reviewers=["slot1", "slot2", "other"], omitted_reviewers=["slot2", "other"]),
+            dict(default, reviewers=["slot2", "slot1", "slot3"], omitted_reviewers=["slot1", "slot3"]),
+            dict(derived, omitted_reviewers=["slot3"]), dict(derived, assessment=moderate),
+            dict(derived, risk="medium"), dict(derived, recommended="standard", risk="medium"),
+            dict(derived, actual="critical"), dict(derived, recommended="direct", risk="low"),
+            dict(coordinator, reviewers=["B", "bad slot", "C"], omitted_reviewers=["C"]),
+        ]
+        for actual, order in (("standard", ["slot1"]), ("deep", list(shadow.COUNCIL)), ("critical", list(shadow.COUNCIL))):
+            for base in (shadow.policy_event(launch("auto", None), None, actual),
+                         shadow.policy_event(launch("auto", moderate), None, actual)):
+                self.assertEqual(base["reviewers"], order)
+                invalid.append(dict(base, reviewer_order_source="declared", reviewers=[], omitted_reviewers=[]))
+        for event in invalid:
+            with self.subTest(event=event), self.assertRaises(ValueError):
+                normalize(event)
+            with self.assertRaises(ValueError):
+                routing.replay([event])
+        saved = normalize(default)
+        with self.assertRaises(ValueError):
+            normalize(dict(saved, reviewers=[digest("other"), *saved["reviewers"][1:]]), stored=True)
+        with patch.dict(os.environ, T3_WORKFLOW_METRICS="1"):
+            scope = dict(project="p", coordinator="c", task="t")
+            self.assertFalse(record_quality(**scope, event=invalid[0]))
+            self.assertTrue(record_quality(**scope, event=default))
+
+    def test_replay_counts_derived_floors_separately(self):
+        derived = shadow.policy_event(launch("auto", None), None, "deep")
+        direct = shadow.policy_event(dict(launch("auto", LOW, "small-direct"), reviewers=[]), None, "direct")
+        finding = dict(v=1, kind="finding", event_id="first", reviewer="slot3", finding="C1",
+                       severity="P0", outcome="confirmed")
+        stats = routing.replay([dict(derived, findings=[finding]), direct])
+        self.assertEqual((stats["compared"], stats["missing_assessments"], stats["derived_assessments"]), (1, 0, 1))
+        self.assertEqual(stats["derived_floors"], {"deep->deep": 1})
+        self.assertEqual(stats["actual_to_candidate"], {"direct->direct": 1})
+        coverage = stats["reviewer_coverage"]
+        self.assertEqual((coverage["with_order"], coverage["unknown_order"], coverage["derived_with_order"]), (1, 0, 1))
+        self.assertEqual(coverage["with_reports"] + coverage["unmatched_reports"], 0)
+        self.assertIsNone(stats["observed_discoveries_by_omitted_reviewers"])
+
+    def test_launch_preferences_only_tolerate_the_metrics_field(self):
+        import json
+        path = preferences._path()
+        path.parent.mkdir(parents=True)
+        valid = dict(v=1, metrics=True, global_layer=dict(tier="standard"), project={}, thread={}, task={})
+        for metrics in ("yes", None, 1):
+            path.write_text(json.dumps(dict(valid, metrics=metrics)))
+            view = preferences.read_launch_preferences({})
+            self.assertEqual((view["effective"]["tier"], view["metrics"]), ("standard", False))
+            with self.assertRaises(ValueError):
+                preferences.read_preferences({})
+        for text in (json.dumps({k: v for k, v in valid.items() if k != "metrics"}), json.dumps(valid)):
+            path.write_text(text)
+            self.assertEqual(preferences.read_launch_preferences({})["effective"]["tier"], "standard")
+        for broken in ("{", "[]", json.dumps(dict(valid, metrics="yes", global_layer=dict(tier="bogus"))),
+                       json.dumps(dict(valid, metrics="yes", v=2))):
+            path.write_text(broken)
+            with self.assertRaises(ValueError):
+                preferences.read_launch_preferences({})
 
     def test_replay_validates_evidence_even_without_known_omissions(self):
         for event in ("unexpected", {}, dict(actual="deep", assessment=LOW, risk="high"),

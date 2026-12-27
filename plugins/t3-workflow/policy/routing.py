@@ -79,11 +79,21 @@ def strategy(tier, risk, reasons):
     return validate_strategy(plan)
 
 
-def evaluate(risk, actual, reviewers=()):
-    require(actual in TIERS, "unknown actual tier")
+def check_slots(reviewers):
     require(isinstance(reviewers, (list, tuple)) and len(reviewers) <= 32 and
             all(isinstance(s, str) and SLOT.fullmatch(s) for s in reviewers)
             and len(set(reviewers)) == len(reviewers), "invalid ordered reviewer slots")
+
+
+def check_evidence(risk, reviewers):
+    """The contract of the coordinator's inputs, without a recommendation."""
+    check_slots(reviewers)
+    validate("risk", risk)
+
+
+def evaluate(risk, actual, reviewers=()):
+    require(actual in TIERS, "unknown actual tier")
+    check_evidence(risk, reviewers)
     tier, reasons = assess(risk)
     candidate = strategy(tier, risk, reasons)
     # The counterfactual keeps the first predeclared slot for Standard. Never
@@ -109,11 +119,14 @@ def record(project, coordinator, task, comparison):
                           event=quality_event(comparison, "initial-strategy"))
 
 
-def replay(events):
-    from observability.quality import validate as validate_quality
+def replay(events, *, saved=False):
+    """Compare historical decisions. `saved` rows hold digests, a plain JSONL event holds raw identifiers."""
+    from observability.quality import normalize, validate as validate_quality
     from observability.quality_report import contributions
     coverage = Counter(with_order=0, with_reports=0, unknown_order=0, unmatched_reports=0,
-                       with_omitted_reports=0, without_omitted_reports=0, partial_omitted_reports=0)
+                       with_omitted_reports=0, without_omitted_reports=0, partial_omitted_reports=0,
+                       derived_with_order=0)
+    derived = Counter()
     discoveries = Counter()
     transitions = Counter()
     previous = Counter()
@@ -128,6 +141,13 @@ def replay(events):
             require(item["kind"] == "finding" and item["event_id"] not in seen,
                     "invalid or repeated finding event")
             seen.add(item["event_id"])
+        if {"assessment_source", "reviewer_order_source"} & event.keys():
+            normalize({key: value for key, value in event.items() if key != "findings"}, stored=saved)
+        if event.get("assessment_source") == "derived":
+            # A floor from launch facts is coverage. It never becomes downgrade or discovery evidence.
+            derived[event["actual"] + "->" + event["recommended"]] += 1
+            coverage["derived_with_order"] += 1
+            continue
         if "assessment" not in event:
             missing += 1
             continue
@@ -157,6 +177,7 @@ def replay(events):
             require(event["recommended"] in TIERS, "bad historical recommendation")
             previous[event["recommended"] + "->" + candidate["recommended"]] += 1
     return dict(policy_version=VERSION, compared=sum(transitions.values()),
+                derived_assessments=sum(derived.values()), derived_floors=derived,
                 missing_assessments=missing, actual_to_candidate=transitions,
                 previous_to_candidate=previous, reviewer_coverage=coverage,
                 observed_discoveries_by_omitted_reviewers=discoveries or None)

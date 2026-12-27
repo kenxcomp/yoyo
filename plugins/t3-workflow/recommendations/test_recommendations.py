@@ -14,6 +14,8 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.append(str(ROOT / "tests"))
+from home_isolation import isolate_home
 from recommendations import cache, evidence
 from recommendations.panel import preview, report
 
@@ -23,6 +25,7 @@ SCRIPT = ROOT / "scripts/t3-recommend.py"
 
 class Recommendations(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
         self.home = Path(home.name)

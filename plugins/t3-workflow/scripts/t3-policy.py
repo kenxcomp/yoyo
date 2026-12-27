@@ -80,7 +80,7 @@ def main():
         from observability.insights import policies
         require(args.days > 0, "invalid window")
         events, health = policies(project_key(args.repo), args.days)
-        return dict(replay(events), scan=health)
+        return dict(replay(events, saved=True), scan=health)
     require(args.coordinator.strip() and args.task.strip(), "missing scope")
     project = project_key(args.repo)
     keys = Settings(args.repo, args.coordinator, args.task).keys

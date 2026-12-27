@@ -42,7 +42,8 @@ A local `uiMockupRef` is one absolute path: the approved file, or the folder tha
 `#fragment` or a missing path is refused with `visual_gate_mockup`, by `group submit` or by `prepare` without a group.
 Name themes and states in `uiConstraints`. A URL stays allowed.
 
-For ordinary full TDD include `"routine":true` and `risk` per [policy](policy.md).
+Add top-level `risk` and `reviewers` (`["slot1", ...]` in council order) per [policy](policy.md) to each brief
+when you have the evidence. Never invent them. For ordinary full TDD also include `"routine":true`.
 The coordinator can request `--fresh-context` on a new stage handoff. Otherwise new
 bindings keep context unless Host selection changed. Old bindings retain reset
 semantics. To withdraw routine review after risk increases, reconcile the

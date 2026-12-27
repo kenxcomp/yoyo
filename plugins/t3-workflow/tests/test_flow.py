@@ -12,6 +12,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "model-settings"))
+from home_isolation import isolate_home
 from settings import Settings, catalog
 from communication import state
 from communication.contracts import decode, validate
@@ -24,6 +25,7 @@ T3 = [*SCOPE, "--project", "p1"]
 
 class FlowFixture(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve()

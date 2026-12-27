@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = ROOT.parents[1]
 sys.path.insert(0, str(ROOT))
 
+from home_isolation import isolate_home
 from communication.state import project_key
 from policy import test_gate
 
@@ -242,6 +243,7 @@ class ClassifierTests(unittest.TestCase):
 
 class WorkflowTestGateIntegrationTests(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()

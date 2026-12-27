@@ -1,5 +1,6 @@
 """One immutable, private record per observation. No workflow state access."""
 from contextlib import contextmanager
+import errno
 import fcntl
 import hashlib
 import json
@@ -18,6 +19,10 @@ RESULTS = {"ok", "failed", "blocked", "invalid", "duplicate", "unknown", "cancel
 EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 PROBLEMS = {"routine", "design", "implementation", "debugging", "concurrency", "testing", "review"}
 TOKENS = {"input", "cache_read", "cache_write", "output", "reasoning", "total"}
+STORE = ".t3-workflow-observations"
+RETRY_SECONDS = 2.0
+MAX_ROW = 8192
+_waited = 0.0  # Seconds that this process has already spent on retries.
 
 
 def decode(raw):
@@ -118,19 +123,63 @@ def check_directory(path):
         raise PermissionError("unsafe metrics directory")
 
 
-@contextmanager
-def directory(project, coordinator, task, *, exclusive=False, create=True, wait=False):
-    root = Path.home() / ".t3-workflow-observations"
-    folder = root / digest(project) / digest(coordinator) / digest(task)
-    for path in (root, folder.parents[1], folder.parent, folder):
+def check_locked(folder, handle):
+    """Cleanup renames a task under its exclusive lock, so a waiting lock can end up on a removed directory."""
+    held, named = os.fstat(handle), folder.lstat()
+    if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino):
+        raise BlockingIOError(errno.EAGAIN, "task directory was replaced")
+
+
+def _lock(folder, operation, create):
+    """One attempt from the store root down. Return the open handle that holds the lock."""
+    for path in (folder.parents[2], folder.parents[1], folder.parent, folder):
         if create:
-            path.mkdir(mode=0o700, exist_ok=True)
+            try:
+                os.mkdir(path, 0o700)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                # macOS reports EINVAL for a parent that is being removed at this moment.
+                if exc.errno != errno.EINVAL:
+                    raise
+                raise FileNotFoundError(errno.ENOENT, "parent directory was removed") from exc
         check_directory(path)
     handle = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        # Both native captures and manual annotations fail fast on a busy case.
-        lock = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-        fcntl.flock(handle, lock if wait else lock | fcntl.LOCK_NB)
+        fcntl.flock(handle, operation)
+        check_locked(folder, handle)
+        return handle
+    except BaseException:
+        os.close(handle)
+        raise
+
+
+@contextmanager
+def directory(project, coordinator, task, *, exclusive=False, create=True, wait=False):
+    """Hold the lock of the task directory that its path names. That path is stable until the lock is released.
+
+    A busy or just removed directory is tried again. All waits of a process share one budget, so a batch of
+    events stays inside the deadline of its caller. After that an event gets one attempt. `wait` has no limit.
+    """
+    global _waited
+    root = Path.home() / STORE
+    folder = root / digest(project) / digest(coordinator) / digest(task)
+    operation = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | (0 if wait else fcntl.LOCK_NB)
+    while True:
+        started = time.monotonic()
+        try:
+            handle = _lock(folder, operation, create)
+            break
+        except (BlockingIOError, FileNotFoundError) as exc:
+            # Without `create` a missing directory is final. So is a missing home directory.
+            if isinstance(exc, FileNotFoundError) and not (create and root.parent.is_dir()):
+                raise
+            if not wait and _waited >= RETRY_SECONDS:
+                raise
+            time.sleep(0.02)
+            if not wait:
+                _waited += time.monotonic() - started
+    try:
         yield folder
     finally:
         os.close(handle)
@@ -139,7 +188,7 @@ def directory(project, coordinator, task, *, exclusive=False, create=True, wait=
 def _read(path):
     info = path.lstat()
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-            or info.st_mode & 0o077 or info.st_size > 8192):
+            or info.st_mode & 0o077 or info.st_size > MAX_ROW):
         raise ValueError("unsafe metrics record")
     return decode(path.read_bytes())
 
@@ -162,7 +211,12 @@ def publish(project, coordinator, task, row):
 
 
 def publish_locked(folder, row):
-    """Caller holds the task directory lock through publication."""
+    """False only for a conflict with the saved body of this event."""
+    return publish_outcome(folder, row) != "conflict"
+
+
+def publish_outcome(folder, row):
+    """Return created, replayed or conflict. Caller holds the task directory lock through publication."""
     name = key(row)
     dest = folder / (name + ".json")
     with tempfile.NamedTemporaryFile(mode="w", dir=folder, suffix=".pending") as tmp:
@@ -190,8 +244,8 @@ def publish_locked(folder, row):
                         os.utime(fd)
                 finally:
                     os.close(fd)
-            return same
-    return True
+            return "replayed" if same else "conflict"
+    return "created"
 
 
 def record(**kwargs):
@@ -207,9 +261,12 @@ def record(**kwargs):
 
 def checked_row(path, folder):
     """Validate originals and audit flags with the same scope and schema rules."""
-    row = _read(path)
-    if (row["project"] != folder.parents[1].name or row["coordinator"] != folder.parent.name
-            or row["task"] != folder.name or key(row) != path.stem):
+    return check_row(_read(path), (folder.parents[1].name, folder.parent.name, folder.name), path.stem)
+
+
+def check_row(row, scope, stem):
+    """Validate a decoded row against its three directory names and its file name."""
+    if (row["project"], row["coordinator"], row["task"]) != tuple(scope) or key(row) != stem:
         raise ValueError("wrong scope or event identity")
     if row["kind"] == "contribution":
         from .contribution import check_saved

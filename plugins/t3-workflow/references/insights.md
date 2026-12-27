@@ -91,7 +91,10 @@ describes trusted imports and explicit feedback.
   outcomes and feedback come from separate records. Missing reports can hide genuine
   problems. No feedback does not mean clean delivery. Feedback event totals include
   separate incidents. `feedback_tasks` counts distinct tasks per outcome, which may
-  overlap. A test skip says nothing about whether the skipped check was necessary.
+  overlap. `delivered_without_feedback` counts observed final gates without feedback,
+  `feedback_without_gate` counts deliveries that only the operator states, and
+  `tasks_without_feedback` counts every observed task without an answer. All three
+  are unknowns. Record an answer with [`delivery-feedback`](observability.md#delivery-feedback). A test skip says nothing about whether the skipped check was necessary.
 - `findings.confirmed` counts confirmed source reports. `confirmed_classes` counts
   distinct confirmed causes within each task. `unique_confirmed` requires exactly
   one observed reporter after including duplicates. Multiple reviewers on one
@@ -100,6 +103,10 @@ describes trusted imports and explicit feedback.
   leave the class count unchanged. These counts depend on complete, accurate
   attribution. An omitted source can make a shared discovery appear unique.
 - `shadow` compares actual tiers with recommendations by policy version and risk.
+  A launch without a valid risk assessment counts in `derived` instead. Its tiers appear
+  in `derived_floors`, which show the least that the launch facts require. Never read
+  a floor as a recommendation or as evidence that a tier was too high or too low. See
+  [frozen policy events](observability.md#frozen-policy-events).
   Multiple policy events in one task are ambiguous and excluded. The report and
   offline replay also exclude tasks with damaged or interrupted records from
   policy comparison. The scan still reports those gaps. A supplied assessment

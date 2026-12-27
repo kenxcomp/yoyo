@@ -40,8 +40,9 @@ size, impact of failure, uncertainty, recovery and exposure. Keep supporting not
 with the task. Use the closed [risk contract](risk.schema.json) for the assessment.
 Do not guess low risk from a small diff. With missing evidence keep the existing
 safe route and label the observation incomplete. For Auto and shadow a missing or
-invalid assessment appears as assessmentStatus in flow status and is excluded from
-observations. Explicit execution tiers still require valid inputs. Never force a lower explicit tier.
+invalid assessment appears as assessmentStatus in flow status. The observation of a
+grouped launch then holds only a [derived floor](observability.md#frozen-policy-events),
+which is never compared. Explicit execution tiers still require valid inputs. Never force a lower explicit tier.
 
 ~~~json
 {"v":1,"complexity":"medium","impact":"low","uncertainty":"low","exposure":"low","recoverability":"high","signals":[]}
@@ -54,8 +55,9 @@ python3 -B "$POLICY" evaluate "${scope[@]}" --actual deep --risk "$RISK" \
   --reviewer slot1 --reviewer slot2 --reviewer slot3
 ~~~
 
-Use the actual number in frozen order. Omit all slots if unknown. Standard uses
-slot1. The [strategy](strategy.schema.json) gives design, implementation, tests,
+Name slots `slot1`, `slot2` and so on in council order, and use the same names in the
+launch brief, the CR slots and the findings. Use the actual number in frozen order.
+Omit all slots if unknown. Standard uses slot1. The [strategy](strategy.schema.json) gives design, implementation, tests,
 review, arbitration and recovery requirements. Explain material differences in
 terms of user impact. The assessment never relaxes repository or user requirements.
 
@@ -81,8 +83,10 @@ For a new bound task use [prepare and bind](communication.md). Add these fields
 at the top level of the private launch brief, outside meta.
 
 - `strategy` is the explicit user choice in lowercase when supplied. Otherwise
-  omit it to inherit. Add `risk` with the object above and optional `reviewers`
-  with the ordered IDs. These inputs stay with the coordinator. The worker gets
+  omit it to inherit. Add `risk` with the object above and `reviewers` with the
+  ordered slots, also when no tier is set. Both stay optional where the tier does not
+  require them, but without them the observation has no evidence to compare. Leave out
+  what you do not know. These inputs stay with the coordinator. The worker gets
   only the applicable instructions. Keep the brief unchanged for transport retries.
 - Direct maps to meta.workflowTier `small-direct`. For the legacy direct card,
   run evaluate with --actual direct before launch, only proceed on a direct
@@ -104,8 +108,9 @@ No live automatic upgrade, downgrade, arbitration or spending is authorized here
 
 ## Evaluate changes offline
 
-With [collection enabled](insights.md), bound starts with a strategy or shadow
-and an assessment store one pseudonymous policy observation. Standard also
+With [collection enabled](insights.md), every accepted grouped `local-v2` launch stores one
+pseudonymous policy observation. An ungrouped start stores one if it has an
+assessment and a strategy or shadow. Standard also
 records its checklist and reviewer dispositions. For other runs the host uses
 [quality events](observability.md#quality-events) to record verified findings,
 test reuse, skips, rework and later feedback. Never infer them from elapsed time.
@@ -121,7 +126,8 @@ recommended, ordered reviewers and findings in the quality event format. Compare
 actual and previous recommendations separately. Direct would omit every review
 slot, Standard retains the first, full routes omit none. Only matched findings
 with a known original order contribute to replayed discovery counts. Missing
-reports and old observations without order cannot establish zero misses. Without
+reports and old observations without order cannot establish zero misses. Derived
+observations are counted in `derived_assessments` and `derived_floors` and skipped. Without
 any matched reports from omitted slots, the discovery result is null. See
 reviewer_coverage for partial or mismatched reports. Multiple
 policy events in one task are excluded. Findings from omitted slots identify risks

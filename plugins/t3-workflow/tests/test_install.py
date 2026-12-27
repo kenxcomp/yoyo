@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 import unittest
 
+from home_isolation import isolate_home
+
 
 PLUGINS = Path(__file__).resolve().parents[2]
 NAMES = ("t3-workflow", "t3-tri-plan", "t3-cr-loop")
@@ -13,6 +15,7 @@ NAMES = ("t3-workflow", "t3-tri-plan", "t3-cr-loop")
 
 class Installation(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve()
@@ -121,6 +124,9 @@ class Installation(unittest.TestCase):
             ("t3-workflow", "references/autonomous-confirmation.schema.json"),
             ("t3-cr-loop", "scripts/cr-standing.sh"),
             ("t3-workflow", "policy/standard.py"),
+            ("t3-workflow", "policy/shadow.py"),
+            ("t3-workflow", "observability/scope.py"),
+            ("t3-workflow", "observability/cleanup.py"),
             ("t3-workflow", "policy/test_gate.py"),
             ("t3-workflow", "scripts/t3-test-gate.py"),
             ("t3-workflow", "references/test-policy.schema.json"),

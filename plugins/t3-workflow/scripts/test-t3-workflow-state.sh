@@ -11,6 +11,8 @@ CR_STATE="$REPO_ROOT/plugins/t3-cr-loop/scripts/t3-cr-state.sh"
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/t3-wf-test.XXXXXX") || exit 2
 trap 'rm -rf "$TMP"' EXIT
+export HOME="$TMP/home"
+mkdir -p "$HOME"
 PASS=0; FAIL=0
 
 ok()     { PASS=$((PASS + 1)); }

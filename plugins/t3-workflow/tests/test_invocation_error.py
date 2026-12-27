@@ -14,6 +14,7 @@ TEST_GATE_CLI = WORKFLOW_ROOT / "scripts/t3-test-gate.py"
 STATE_SH = WORKFLOW_ROOT / "scripts/t3-workflow-state.sh"
 sys.path.insert(0, str(WORKFLOW_ROOT))
 
+from home_isolation import isolate_home
 from observability import quality
 from policy import invocation_error, test_gate
 
@@ -82,6 +83,7 @@ def _cli(cwd, *args):
 
 class TestInvocationErrorAC8(unittest.TestCase):
     def setUp(self):
+        isolate_home(self, metrics=True)
         self.tmp = tempfile.mkdtemp(prefix="yoyo-ac8-")
         self.repo, self.state_path, self.base, self.head = _init_repo(self.tmp)
 

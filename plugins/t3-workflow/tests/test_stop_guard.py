@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "model-settings"))
 
+from home_isolation import isolate_home
 from communication import continuation, delivery, group_commands, group_outbox, group_store, groups, store as flow_store
 from communication.contracts import digest, encode
 from policy import stop_debt, stop_guard
@@ -41,6 +42,7 @@ def _run(cmd, cwd, *, env=None, input_text=None, ok=True):
 
 class StopGuardSuiteTest(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         self.tmp = Path(tempfile.mkdtemp(prefix="yoyo-stopguard-"))
         self.repo = self.tmp / "repo"
         self.repo.mkdir()

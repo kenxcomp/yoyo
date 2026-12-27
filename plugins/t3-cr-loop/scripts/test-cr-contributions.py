@@ -6,10 +6,14 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 SCRIPTS = Path(__file__).resolve().parent
+sys.path.append(str(SCRIPTS.parents[1] / "t3-workflow/tests"))
+from home_isolation import isolate_home
+
 COLLECTOR = SCRIPTS.parents[1] / "t3-workflow/scripts/t3-contribution.py"
 OWNER = "private-review-owner"
 
@@ -25,6 +29,7 @@ def report(*items):
 
 class ReviewCapture(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
         self.home = Path(home.name).resolve()

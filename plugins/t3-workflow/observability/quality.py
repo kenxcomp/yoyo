@@ -4,7 +4,7 @@ import re
 import time
 
 from communication.contracts import ROOT, field, require, validate as validate_contract
-from .store import collection_enabled, decode, digest, integer, publish
+from .store import collection_enabled, decode, digest, integer, publish, directory, publish_outcome
 
 
 @lru_cache(maxsize=1)
@@ -103,6 +103,9 @@ def normalize(event, *, stored=False):
             data["origin"] = hash_route(data["origin"])
         if "winner" in data:
             data["winner"] = hash_route(data["winner"])
+    if "assessment_source" in data or "reviewer_order_source" in data:
+        from policy.shadow import check
+        check(data)
     return data
 
 
@@ -114,15 +117,25 @@ def check_saved(row):
     require(event == row["data"] and row["event_id"] == event["event_id"], "invalid quality identity")
 
 
+def quality_row(project, coordinator, task, event):
+    data = normalize(event)
+    return dict(project=digest(project), coordinator=digest(coordinator), task=digest(task),
+                kind="quality", event_id=data["event_id"], data=data,
+                timestamp_ms=time.time_ns() // 1_000_000)
+
+
 def record_quality(*, project, coordinator, task, event):
     """Non-blocking observation boundary. No action here changes workflow gates."""
     try:
         if not collection_enabled():
             return False
-        data = normalize(event)
-        row = dict(project=digest(project), coordinator=digest(coordinator), task=digest(task),
-                   kind="quality", event_id=data["event_id"], data=data,
-                   timestamp_ms=time.time_ns() // 1_000_000)
-        return publish(project, coordinator, task, row)
+        return publish(project, coordinator, task, quality_row(project, coordinator, task, event))
     except Exception:
         return False
+
+
+def submit_quality(*, project, coordinator, task, event):
+    """Store the event of an explicit command. Return created, replayed or conflict, and raise on a failure."""
+    row = quality_row(project, coordinator, task, event)
+    with directory(project, coordinator, task) as folder:
+        return publish_outcome(folder, row)

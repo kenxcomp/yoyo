@@ -11,6 +11,9 @@ from unittest.mock import patch
 
 import bridge
 
+sys.path.append(str(Path(__file__).resolve().parents[1] / "tests"))
+from home_isolation import isolate_home
+
 
 PLUGINS = Path(__file__).resolve().parents[2]
 NAMES = {"plan": "t3-tri-plan", "cr": "t3-cr-loop"}
@@ -30,6 +33,7 @@ def group(*names):
 
 class NativeFixture(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         root = Path(folder.name)

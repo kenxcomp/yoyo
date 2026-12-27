@@ -15,6 +15,7 @@ from panel import server_for
 from settings import Settings, catalog, normalize
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / "tests"))
+from home_isolation import isolate_home
 from test_webpanel import assert_request_matrix, concurrent_writes, raw_request
 
 
@@ -33,6 +34,7 @@ THREE = dict(provider="codex", model="three", effort="")
 
 class PanelTests(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "T3_"))}

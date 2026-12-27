@@ -13,6 +13,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from home_isolation import isolate_home
 from communication import group_commands, group_store, groups, store
 from sidebar import archive, layout, observations, placement, records, tidy
 
@@ -86,6 +87,7 @@ class RepositoryCase(unittest.TestCase):
     """A temporary repository whose records come from the existing commands."""
 
     def setUp(self):
+        isolate_home(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()

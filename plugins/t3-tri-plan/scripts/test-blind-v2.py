@@ -6,11 +6,15 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
 
 HERE = Path(__file__).resolve().parent
+sys.path.append(str(HERE.parents[1] / 't3-workflow/tests'))
+from home_isolation import isolate_home
+
 REFS = HERE.parent / 'references'
 FIXTURE = HERE / 'fixtures' / 'blind-v2.json'
 V3_DELIMITER = '<<<TRI_PLAN_INITIAL_DESIGN_MARKDOWN>>>'
@@ -37,6 +41,7 @@ def sha(data):
 
 class Blind(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()

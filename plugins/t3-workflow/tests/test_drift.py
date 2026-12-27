@@ -11,6 +11,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from home_isolation import isolate_home
 from communication import drift, group_store, groups, watchdog
 
 FLOW = ROOT / "scripts" / "t3-flow.py"
@@ -26,6 +27,7 @@ def _run(cmd, cwd, *, env=None):
 
 class DriftAndWatchdogTest(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         self.tmp = Path(tempfile.mkdtemp(prefix="yoyo-drift-"))
         self.repo = self.tmp / "repo"
         self.repo.mkdir()

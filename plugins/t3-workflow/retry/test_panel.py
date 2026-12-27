@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "model-settings"))
 sys.path.append(str(ROOT / "tests"))
 
+from home_isolation import isolate_home
 from retry.panel import RetryPanelApp, server_for
 from retry.snapshots import _git
 from retry.store import RetryStore
@@ -50,6 +51,7 @@ CAPS = {
 
 class RetryPanelTests(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve()

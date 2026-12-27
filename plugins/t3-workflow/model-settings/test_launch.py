@@ -16,6 +16,7 @@ from unittest.mock import patch
 PANEL = Path(__file__).resolve().with_name("panel.py")
 sys.path.append(str(PANEL.parents[1] / "tests"))
 
+from home_isolation import isolate_home
 from test_webpanel import PanelCLI, preview_target
 
 CAPS = {"providers": [{"providerInstanceId": "codex", "canRunChildTask": True,
@@ -96,6 +97,7 @@ class LaunchTests(unittest.TestCase):
 
 class LaunchIntegration(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         home = Path(temp.name)

@@ -138,6 +138,7 @@ After user confirmation (or recorded Autonomous policy decision), write a closed
 python3 -B "$FLOW" group submit --file "$COMMAND_JSON" [--payload "$LAUNCH_BRIEF_JSON"] --lead "$CURRENT_THREAD_ID" --deliver
 ```
 When `--deliver` returns `delivered`, the outbox entry is already sent and acknowledged atomically. On `fallback_host_call` (or `--no-send` / `T3_FLOW_AUTO_DELIVER=0`), forward `delivery.fallback[].hostCall.args` directly to `t3_thread_send` and run its `ackCommand`.
+- In each `local-v2` launch brief set top-level `risk` and `reviewers` (`slot1`, `slot2`, … in council order) from the evidence of Step 1, per `<PLUGIN_ROOT>/references/policy.md`. Leave out what you do not know and never invent it.
 - Supported ops: `task.launch` (requires launch brief payload for `local-v2`, and the `dispatch` payload for a task in Repo B), `plan.approve` (bind `decisionId`, `originReceiptId`, and `expectedPlanGuard` for grouped `plan-approval` pauses), `stage.advance`, `task.resolve`, `task.steer`, `task.settle`, `pr.merge` (requires `prUrl` + `expectedHeadSha`), `reconcile.confirm` (confirm human-direct continuation attribution with `confirmDecisionId`, `receiptId`, `payloadDigest`, `observedRunId`, `expectedHeadSha`), `dispatcher.refresh`.
 - Rotation (`bind-dispatcher --rotate --dead-evidence ...`) is allowed ONLY after confirming the previous Dispatcher thread is dead/unrecoverable and reconciling any open host intents.
 - Closing a finished group: once all commands and tasks are settled, run `python3 -B "$FLOW" group close --group "$GROUP_ID" --lead "$CURRENT_THREAD_ID"` (or `--force --reason "..."` when explicitly retiring early) to unbind the Main Window and branch cleanly. To retire this whole Coordinator with all its Workers, Dispatchers, sessions and groups, use `$t3-coordinator-cleanup`, only on the user's explicit request.
@@ -154,6 +155,11 @@ When `--deliver` returns `delivered`, the outbox entry is already sent and ackno
 6. **Standing rules (`ACTIVE=0`)**: before you ask the user about a `worker-pause` decision, plan approval or stage advance, read `<PLUGIN_ROOT>/references/standing-rules.md` and check `t3-standing.py match --category <category>`. On a match, submit the dossier once with `group submit --decision "$DOSSIER_JSON" --lead "$CURRENT_THREAD_ID" --deliver`. On any refusal, ask the user as in item 3. For an ungrouped plan approval or stage handoff, run `advance-check --audit-id "$AUDIT_ID"` immediately before the handoff and add to its message: `Standing audit ID: <SA-ID>. Before any change, including activation, commits and state patches, run t3-standing.py advance-check --audit-id <SA-ID>. Require this worktree and the <transition> transition. On failure stop and request a new decision.`
    - When a milestone names an audit ID, scope and category, print `已按项目长期授权采用推荐方案（<分类名>，记录 SA-…）` to the user, with `全局` instead of `项目` for a global rule. Do the same when a worker's result reports an audit ID.
    - PR merges, separate tasks, destructive Git, releases and credentials always need the user.
+7. **Delivery feedback (at most one question per task)**: after a verified PR merge, or during settlement if you have not asked yet, ask in the user's language: `Was this delivery clean, or did it result in a regression, reopen or rollback? No answer leaves feedback unknown. Settlement can proceed.` Never repeat the question and never hold a merge or settlement for it. Only an explicit answer of the user is recorded:
+   ```bash
+   python3 -B "$PLUGIN_ROOT/scripts/t3-quality.py" delivery-feedback --repo "$PWD" --group "$GROUP_ID" --task "$MODEL_TASK_ID" --outcome <clean|regression|reopen|rollback>
+   ```
+   Silence stays unknown. A passed gate, a merge, Autonomous Mode and standing rules never answer for the user. Report a refusal once and continue. Record a later incident only when the user reports it, with its own `--event-id`.
 
 ### Kerrigan: the optional shared front desk
 

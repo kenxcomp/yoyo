@@ -222,7 +222,9 @@ python3 -B plugins/t3-workflow/scripts/t3-flow.py disk-audit
 
 用 [`contributions`](references/contributions.md) 比较揭盲后的 Tri-Plan 胜出、部分采纳、共同发现的 CR 问题和经核实的遗漏。同一个统计开关同时覆盖独立运行和绑定运行（需安装同级插件）。
 
-用 `quality` 查看[发现、返工、反馈和影子证据](references/observability.md#quality-events)。把 `project` 换成 `optimize` 可排查重试与失败，换成 `models` 可按模型查看导入的用量，两者都需保留 `--repo`。给 `models` 加 `--role reviewer` 可聚焦审查者用量。只有需要纳入本机全部项目时才使用 `/t3-insights overview`。
+用 `quality` 查看[发现、返工、反馈和影子证据](references/observability.md#quality-events)。交付后统筹线程只会询问一次结果，并用 [`delivery-feedback`](references/observability.md#delivery-feedback) 保存你的回答；不回答则保持未知。把 `project` 换成 `optimize` 可排查重试与失败，换成 `models` 可按模型查看导入的用量，两者都需保留 `--repo`。给 `models` 加 `--role reviewer` 可聚焦审查者用量。只有需要纳入本机全部项目时才使用 `/t3-insights overview`。
+
+旧版插件测试可能在本机统计中留下测试记录。[`cleanup-phantoms`](references/observability.md#phantom-projects) 可预览这些记录；只有加上 `--apply` 才会删除，且须先停止旧版本的会话。
 
 </details>
 

@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from home_isolation import isolate_home
 from test_reconcile import ReconcileSuiteTest, ROOT
 from communication import group_store, groups, store
 from communication.contracts import digest
@@ -38,6 +39,7 @@ class GroupFixture(unittest.TestCase):
     _parse_delivery_stderr = ReconcileSuiteTest._parse_delivery_stderr
 
     def setUp(self):
+        isolate_home(self)
         state = tempfile.TemporaryDirectory(prefix="standing-state-")
         self.addCleanup(state.cleanup)
         self.base = Path(state.name).resolve()
@@ -49,7 +51,9 @@ class GroupFixture(unittest.TestCase):
         self.addCleanup(isolated.stop)
         ReconcileSuiteTest.setUp(self)
         self.addCleanup(ReconcileSuiteTest.tearDown, self)
-        os.environ["HOME"] = str(self.home)
+        # The nested setUp isolates again, which also drops the state directory chosen above.
+        self.env["T3_AUTONOMOUS_STATE_DIR"] = str(self.base)
+        os.environ.update(HOME=str(self.home), T3_AUTONOMOUS_STATE_DIR=str(self.base))
         self.project_key = self.values(self.auto("path"))["PROJECT_KEY"]
         self.dispatcher, self.epoch = "D1", 1
 

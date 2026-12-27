@@ -2,7 +2,11 @@
 # Exercise standing rulings through the same entry points as review workers.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd -P)
-exec python3 -B - "$HERE" "$@" <<'PY'
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/t3-cr-standing-test.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+export HOME="$TMP/home"
+mkdir -p "$HOME"
+python3 -B - "$HERE" "$@" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import fcntl

@@ -39,4 +39,11 @@ python3 -B plugins/t3-tri-plan/scripts/test-blind-v2.py
 bash plugins/t3-cr-loop/scripts/test-t3-cr-context.sh
 ```
 
+The acceptance runner starts each of these suites under a HOME with collection on and fails if one writes into its observation store. The full run can take hours. Select suites by name for a quick check.
+
+```bash
+python3 -B plugins/t3-workflow/tests/run_isolation_acceptance.py
+python3 -B plugins/t3-workflow/tests/run_isolation_acceptance.py test_policy test_quality
+```
+
 To test installation without changing active skills, pass `--target` with a temporary directory to the installer, then use the same target with `--check` and `--uninstall`.

@@ -200,6 +200,7 @@ Only when explicitly instructed by the user:
 1. Send to `<TASK_THREAD_ID>` (`mode: "auto"`): `"Run /t3-task-cleanup now to clean this task's temporary files, child worktrees, merged temp branches, and session-exclusive simulators and DerivedData, then report git status, df -h ., and the cleanup receipt in English."`
 2. Wait for the cleanup receipt (`git status` clean, zero active delegates, worktrees/temp branches/simulators/`DerivedData` handled).
 3. Run `t3_thread_organize({ threadId: "<TASK_THREAD_ID>", action: "settle" })`.
+4. If the user has not been asked yet, ask the one delivery feedback question of the coordinator skill, Step 4 item 7. For an ungrouped task record an explicit answer with `--coordinator "$COORDINATOR_THREAD_ID"` instead of `--group`. Settlement never waits for it.
 
 ### C3. Optional Coordinator-Serialized `.trellis` Push (Explicit User Authorization Only)
 1. Never let task cards push `<TARGET_BRANCH>` directly; process reported artifact SHAs **one at a time**.

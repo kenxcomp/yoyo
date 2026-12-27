@@ -37,11 +37,14 @@ assert_rc() {
   else fail "$desc (rc=$got, want=$want)"; fi
 }
 
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/t3-tri-plan-test.XXXXXX")
+trap 'chmod -R u+rwX "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
+export HOME="$TMP/home"
+mkdir -p "$HOME"
+
 perl "$HERE/test-review-budget.pl"
 assert_rc "sanitized review history and progress signals" "$?" 0
 
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/t3-tri-plan-test.XXXXXX")
-trap 'chmod -R u+rwX "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
 
 # Helper: create a valid 12-section blind design candidate Markdown file.
 write_valid_candidate() {

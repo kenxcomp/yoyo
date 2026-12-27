@@ -51,6 +51,8 @@ Every grouped `t3-flow.py` write (`prepare`, `bind`, `consume`) MUST pass `--coo
   - **`consume`** of an existing bound `(task, request, thread, run)` after bounded `t3_thread_read` verifies terminal `completed` + `idle` (and `receipts/result-*` sidecar if present).
   - **Silent authorized Stage 2/3 `prepare`**: when `record["authorized"] == true`, `event == "stage.completed"`, and live `READY=1` passes, resolve a fresh `HOST` batch with `--workflow "$STATE_FILE"`, verify/configure the idle worker via `t3_thread_configure`, pass `--selection "$SELECTION"`, send the exact generated JSON via `t3_thread_send(mode: "queue")`, and `bind` the new run without waking the Main Window.
 
+**Launch brief**: pass the frozen brief on unchanged, including `risk` and `reviewers`. If they are missing, launch anyway. Never add or guess them, and never ask for or record delivery feedback, which belongs to the Main Window.
+
 **Sidebar placement**: before the first launch of a turn place this thread, and after each Worker launch is durably recorded (`bind`, `task-state` or `remote-state`) place that Worker in the shared background group, per `<PLUGIN_ROOT>/references/sidebar.md` section 4. Never put a sidebar call between a launch and its durable record. A failed sidebar call gets one note and changes nothing else.
 
 ### Frozen 4-Mode Transport Matrix (`I-15`)

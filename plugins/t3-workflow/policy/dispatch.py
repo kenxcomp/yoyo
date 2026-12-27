@@ -1,5 +1,6 @@
 """Separate the user's chosen execution path from a local shadow assessment."""
 from communication.contracts import digest, require
+from . import routing
 from .preferences import TIERS
 from .routing import assess, evaluate, strategy
 
@@ -55,10 +56,12 @@ def configure(launch, prefs, *, retry=None):
         if risk is None:
             return dict(route, assessmentStatus="missing"), None
         try:
-            return route, evaluate(risk, actual, slots)
-        except (ValueError, OSError):
+            routing.check_evidence(risk, slots)
+        except Exception:
             # Observational inputs never govern the established execution route.
             return dict(route, assessmentStatus="invalid"), None
+        # The recommendation is an observation. It is built after the commit, and only if collection is on.
+        return route, None
 
     require(risk is not None, "explicit execution strategy requires a risk assessment")
     comparison = evaluate(risk, actual, slots)

@@ -56,8 +56,10 @@ def _read_raw():
         return None
 
 
-def _parse(raw):
+def _parse(raw, *, lenient_metrics=False):
     data = decode(raw)
+    if lenient_metrics and isinstance(data, dict) and type(data.get("metrics")) is not bool:
+        data["metrics"] = False
     require(isinstance(data, dict) and REQUIRED_TOP_KEYS <= set(data)
             and type(data["v"]) is int and data["v"] == 1 and type(data["metrics"]) is bool,
             "invalid strategy preferences")
@@ -70,11 +72,11 @@ def _parse(raw):
     return data
 
 
-def _read():
+def _read(*, lenient_metrics=False):
     raw = _read_raw()
     if raw is None:
         return dict(v=1, metrics=False, global_layer={}, project={}, thread={}, task={})
-    return _parse(raw)
+    return _parse(raw, lenient_metrics=lenient_metrics)
 
 
 def metrics_enabled():
@@ -100,6 +102,14 @@ def _view(data, keys):
 
 def read_preferences(keys):
     return _view(_read(), keys)
+
+
+def read_launch_preferences(keys):
+    """Read the routing choices of a launch. An invalid metrics field only disables collection.
+
+    Every other defect still fails, because a silent default could remove a selected strategy.
+    """
+    return _view(_read(lenient_metrics=True), keys)
 
 
 def _write_atomic(path, data):
