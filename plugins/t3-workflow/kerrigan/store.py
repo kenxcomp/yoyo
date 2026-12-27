@@ -25,7 +25,7 @@ STALE_EPOCH, STALE_VERSION, ANSWERED = "stale_epoch", "stale_version", "already_
 SUPERSEDED, DECISION_CLOSED, GROUP_CLOSED = "superseded", "decision_closed", "group_closed"
 _END = {"state", "reason", "detail", "unconfirmed", "reported", "createdAt", "endedAt"}
 FIELDS = {
-    ITEMS: {"number", "rev", "digest", "identity", "source", "sourceId", "envelope", "strict", "claimId", "claimedBy",
+    ITEMS: {"number", "rev", "digest", "identity", "source", "sourceId", "envelope", "strict", "claimId",
             "answer", "listed", *_END},
     REPLIES: {"id", "statement", "number", "rev", "epoch", "hub", "run", "quotes", "option", "optionText", "source",
               "call", *_END},
@@ -145,8 +145,8 @@ def snapshot():
 
 
 def _new(generation):
-    return {"version": 1, "seal": "", "generation": generation, "nextNumber": 1, "batch": None, "registry": None,
-            "candidate": None, "identities": {}, **{name: [] for name in FIELDS}}
+    return {"version": 1, "seal": "", "generation": generation, "nextNumber": 1, "registry": None, "candidate": None,
+            "batch": {"number": 0, "items": [], "closed": []}, "identities": {}, **{name: [] for name in FIELDS}}
 
 
 def recover():

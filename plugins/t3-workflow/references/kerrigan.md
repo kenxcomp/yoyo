@@ -58,7 +58,7 @@ A damaged state is exit 2, and the message names `start --recover`. Use `--recov
 retire --thread THREAD --epoch EPOCH
 ```
 
-`retired` with `open` (as in `turn`, for every open item) and `unfinished` requests. It can be repeated. Coordinators are direct from their next message on.
+`retired` with `open`, `unfinished` requests and `closed`, as `open`, `requests` and `closed` in `turn` and always complete. Print all three. It can be repeated. Coordinators are direct from their next message on.
 
 ### `turn`
 
@@ -70,11 +70,11 @@ Run it first in every turn. `outcome` is `turn`:
 
 - `items`: new or changed items. `text` is the block to print unchanged.
 - `open`: items already shown and not finished, one `line` each. With `replyId` and `quotes`, an answer was sent and the coordinator has not accepted it yet.
-- `requests`: unfinished requests with `label`, `state` and, when a choice is open, `text`.
+- `requests`: unfinished requests with `label`, `state`, a `line` with the start of the user's words and, when a choice is open, `text`.
 - `closed`: records that ended with a `reason`, with the user's words when there were any.
 - `more: true`: the output is full. Another `turn` with `--shown` returns the rest of `closed` and `items`.
 - `notes`: lines for the user, for example that the group of an item cannot be read now. Its items stay open.
-- `batch`: pass it as `--shown` in the next turn, only when you really printed these `items` and `closed` records. It also confirms a request that ended with `remote_only`, `not_registered` or `not_a_repository` since this batch. Without it every turn returns them again.
+- `batch`: pass it as `--shown` in the next turn, only when you really printed these `items` and `closed` records. Without it every turn returns them again. `dismiss` and a `request` that ends at once (`remote_only`, `not_registered`, `not_a_repository`) also return a `batch`. It stands for the result together with the batch before it, whose number is then no longer valid.
 - `refreshDue: true` from the 12th turn on. Tell the user that this thread can be compacted. `start` sets the count back.
 
 `items`, `open` and the `requests` with a coordinator have its `link`, `groupId` and `project`. `request --project ID --group ID` takes the last two.
@@ -128,7 +128,7 @@ The quotes are the requirement in the user's own words. It is stored at once. `-
 
 `--continue` needs `--choose` or `--branch` when the request has `text` in `turn`. Without `text` an earlier run broke off before there was a choice: leave both out, and quote what the user says now. The stored requirement does not change.
 
-A `reply` or `request` whose words do not fit into one message that the receiver can read whole is exit 2, and nothing is sent. Ask the user for a shorter text. An answer can also be written in the coordinator thread. A requirement becomes a new `request`, and the stored one, which the error names, is ended with `dismiss`.
+A `reply` or `request` whose words do not fit into one message that the receiver can read whole is exit 2. Nothing is sent or stored. Ask the user for a shorter text and run the command again with it. An answer can also be written in the coordinator thread. While the project is still open (`ambiguous`), `--branch` is refused.
 
 `--name` always gives `ambiguous`, also for one match. `--choose` is the 1-based number of an offer. An answer to older offers is refused. An unreadable record is exit 2, never `none`.
 
@@ -188,14 +188,14 @@ accept --lead THREAD [--group ID] --failed LABEL --reason TEXT
 ```
 
 - `--reply` before acting on a reply. `accepted` or `already_accepted` has `label`, `answer` (`quotes`, `option`, `optionText`) and `commandPrefix`. Only then does the reply count as the user's own answer.
-- `--local` before acting on something that the user typed in this window and that answers an open item. `--answer` is a text file with exactly these words, at most 20,000 characters, and `--option` the number of the chosen option. The stored answer is the one that counts: after a repeat, act on `answer` from the result.
+- `--local` before acting on something that the user typed in this window and that answers an open item. `--answer` is a text file with exactly these words, at most 20,000 characters, and `--option` the number of the chosen option. Act on `answer` from the result. The same words again give `already_accepted`. Until a command with `commandPrefix` exists, other words replace the stored answer (`accepted`). After that they give `in_progress` with the stored answer and change nothing: they are a new instruction of the user, and you decide what happens to the commands that exist.
 - `--request` before acting on a request. A launched coordinator has no group yet and leaves `--group` out.
 - `--done` after the effect is durable: `done`. For a launched coordinator only when this thread leads the slot.
 - `--failed` when a request cannot be started: `failed`, with a doorbell when a hub is active. Once a group belongs to the request, only its current lead can end it.
 
 A reply or request that was sent before the hub retired stays valid. One of an older epoch does not.
 
-Every other outcome except `evidence_required` is a refusal, and the coordinator must not act: `stale_version`, `already_answered`, `already_claimed`, `superseded`, `foreign_sender`, `stale_epoch`, `unknown_item`, `unknown_request`, `message_not_found`, `message_changed`, `wrong_target`, `decision_closed`, `group_closed`, `dismissed`, `not_lead`, `not_claimed`, `not_leading_slot`.
+Every other outcome except `evidence_required` and `in_progress` is a refusal, and the coordinator must not act: `stale_version`, `already_answered`, `already_claimed`, `superseded`, `foreign_sender`, `stale_epoch`, `unknown_item`, `unknown_request`, `message_not_found`, `message_changed`, `wrong_target`, `decision_closed`, `group_closed`, `dismissed`, `not_lead`, `not_claimed`, `not_leading_slot`.
 
 ## 4. Envelope
 

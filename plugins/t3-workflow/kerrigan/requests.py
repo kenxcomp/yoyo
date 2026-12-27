@@ -64,6 +64,7 @@ def _new(args, state, talk, quotes):
         return _ordered(state, row, talk.run)
     said = replies.Statement(talk, quotes)
     if row is None:
+        wire.check_requirement({"quotes": quotes, "context": context})
         # The requirement is on disk before anything else can fail.
         with store.change() as state:
             registry.fence(state, args)
@@ -85,6 +86,7 @@ def _continue(args, state, talk, quotes):
     choices = (args.choose is not None) + (args.branch is not None)
     require(choices == bool(row["prompt"]), "--continue needs --choose or --branch" if row["prompt"] else
             "this request has no open choice; run --continue without --choose and --branch")
+    require(args.branch is None or row["outcome"] != "ambiguous", "the project comes first; choose it with --choose")
     block = wire.request(label, row) if row["prompt"] else None
     if block and statement in row["statements"]:
         return {"outcome": row["outcome"], "label": label, "text": block}
@@ -102,6 +104,7 @@ def _continue(args, state, talk, quotes):
     else:
         chosen.update(_named_slot(args, said, chosen), group=None, confirmed=True)
     row = {**row, "quotes": [*row["quotes"], *said.rows]}
+    wire.check_requirement(row)
     return Case(args, talk, label, row, chosen, statement).run()
 
 
@@ -170,10 +173,8 @@ class Case:
             return selected
         with self._change() as (state, row):
             store.end(state, row, selected["outcome"])
-            if state["batch"]:
-                # The user reads this result together with the last batch, so one confirmation covers both.
-                state["batch"]["closed"].append(inbox.key(REQUESTS, row))
-        raise Stop(**selected)
+            batch = inbox.tell(state, REQUESTS, row)
+        raise Stop(**selected, batch=batch)
 
     def _ask_project(self, candidates, groups=()):
         return self._offer("ambiguous", "Which project is meant?", [{
@@ -417,14 +418,15 @@ def dismiss(args):
             kind, row = store.find(state, args.item)
             if row["endedAt"]:
                 raise Stop("closed", label=store.label(state, row), reason=row["reason"])
-            launched = kind == REQUESTS and row["target"] and row["target"]["groupId"] is None
             store.end(state, row, store.DISMISSED, detail=" / ".join(quote["text"] for quote in said.rows),
-                      unconfirmed=row["state"] == CLAIMED and not launched, reported=True)
-    result = {"label": store.label(state, row), "link": row["link"] if "target" in row else row["source"]["link"]}
-    leads = "target" in row and store.is_revoked(row) and _leads_slot(row)
-    if leads:
-        with store.change() as state:
-            _kind, row = store.find(state, args.item)
-            row["reason"] = store.APPLIED
-        return {"outcome": "applied", **result}
-    return {"outcome": "dismissed", **result, "unconfirmed": row["unconfirmed"] or leads is None}
+                      unconfirmed=row["state"] == CLAIMED)
+    revoked = "target" in row and store.is_revoked(row)
+    leads = revoked and _leads_slot(row)
+    with store.change() as state:
+        registry.fence(state, args)
+        kind, row = store.find(state, args.item)
+        if revoked:
+            row.update(reason=store.APPLIED if leads else store.DISMISSED, unconfirmed=leads is None)
+        return {"outcome": row["reason"], "label": store.label(state, row), "unconfirmed": row["unconfirmed"],
+                "link": row["link"] if kind == REQUESTS else row["source"]["link"],
+                "batch": inbox.tell(state, kind, row)}

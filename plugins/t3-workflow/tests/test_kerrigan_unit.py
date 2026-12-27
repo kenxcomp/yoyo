@@ -235,7 +235,7 @@ class Envelopes(HubFixture):
     def test_quotes_and_source_ids(self):
         row = {"messageId": "m", "text": "yes"}
         self.assertEqual(wire.quotes(self.saved([row])), [row])
-        for rows in ([], [row] * 11, [{**row, "text": " "}], [{**row, "more": 1}], [{**row, "text": "x" * 8001}], row):
+        for rows in ([], [row] * 11, [{**row, "text": " "}], [{**row, "more": 1}], row):
             with self.assertRaises(ValueError):
                 wire.quotes(self.saved(rows))
         for name in ("", "AD-001", " AD-2", "x" * 201):

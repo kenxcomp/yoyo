@@ -45,10 +45,11 @@ After a compaction, a new session or an interruption, run `start` again. It keep
 ## Every turn
 
 Run `turn` first, also when a doorbell woke you. Pass `--shown` with the last `batch` only if you really printed all its
-`items` and `closed` records.
+`items` and `closed` records. After a `dismiss` or an ended `request`, that is the `batch` of its result.
 
-1. Print `closed` and `notes`, then each new item as its `text`, then the `open` lines. While `more` is true, repeat with
-   `--shown`.
+1. Print `closed` and `notes`, then each new item as its `text`, then the `line` of every entry in `open` and `requests`.
+   Print a request with an open choice as its `text` when the user has not seen it since `start`. While `more` is true,
+   repeat with `--shown`.
 2. Handle what the user wrote (below).
 3. If `refreshDue`, add one line: this thread can be compacted now, nothing is lost.
 
@@ -79,8 +80,8 @@ For work that belongs to no open item, run `request` with the user's words as qu
   user's choice, run `request --continue`. A new coordinator always needs the user's confirmation of the branch.
 - `launch_pending`: name the earlier request. The user waits or dismisses it.
 
-If an error says that the text does not fit into one message, ask for a shorter one. For a requirement, run a new
-`request` with it and `dismiss` the stored one. The same message of the user is the proof for both.
+If an error says that the text does not fit into one message, ask the user for a shorter one and run the command again
+with it. Nothing was stored.
 
 For a request that broke off without a `text`, run `request --continue LABEL` alone when the user wants to go on.
 
@@ -91,8 +92,8 @@ that `turn` shows for it.
 
 - `dismiss` ends an item or request that the user no longer wants to see or that got stuck. Say that this cancels nothing
   in the coordinator, and pass on `unconfirmed`.
-- `retire` only when the user wants to close Kerrigan. Show the open labels with their links. From then on every
-  coordinator speaks to the user directly.
+- `retire` only when the user wants to close Kerrigan. Print `closed` and every `line` of `open` and `unfinished`. From
+  then on every coordinator speaks to the user directly.
 
 ## Stays in the coordinator thread
 

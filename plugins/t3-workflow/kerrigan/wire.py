@@ -15,7 +15,6 @@ QUESTIONS = (*CHOICES, BLOCKER, "interview")
 KINDS = (MILESTONE, *QUESTIONS, "notice", SUMMARY, RESOLUTION)
 EVENTS = ("progress", "pr-opened", "pr-merged", "settled", "autonomous-ended")
 READ_LIMIT = 20000  # What a read returns of one message, in UTF-16 units as T3 counts them.
-QUOTED = 8000       # A message holds the quotes twice.
 _FIELDS = ("event", "options", "recommendation", "links", "resolves", "decision", "pendingDecision")
 _MARKER = re.compile(r"T3_(CROSS_REPO_HANDOFF|COORDINATOR_INQUIRY(_REPLY)?|KERRIGAN_(ITEM|REPLY|REQUEST))_V\d", re.I)
 _VERSION = re.compile(r"(\d{1,9}-)?\d{1,9}:\d{1,9}")
@@ -78,8 +77,6 @@ def quotes(path):
         require(is_text(row["messageId"]), "invalid messageId")
         require(isinstance(row["text"], str) and row["text"].strip(), "an empty quote")
         require(not _MARKER.search(row["text"]), "a quote has a marker of a thread message")
-    require(sum(len(row["text"]) for row in data) <= QUOTED,
-            f"the quotes have more than {QUOTED} characters; the user can write this in the coordinator thread")
     return data
 
 
@@ -143,13 +140,25 @@ def item(label, row):
     return "\n\n".join(parts)
 
 
+def _start(words):
+    """The start of a text, never all of it. A line with it is no showing of a question."""
+    words = plain(words)
+    return words[:min(80, len(words) * 2 // 3)].rstrip() + "…"
+
+
 def line(label, row, sent=False):
-    """One line that reminds of an item. It never holds the whole summary, so it is no showing of the question."""
-    summary = plain(row["envelope"]["summary"])
-    start = summary[:min(80, len(summary) * 2 // 3)].rstrip()
+    """One line that reminds of an item."""
     state = "answered, not finished" if row["state"] == "claimed" else (
         "answer sent, not confirmed" if sent else row["envelope"]["kind"])
-    return f"{label} · {place(row['source'])} · {state} · {start}… · {row['source']['link']}"
+    source = row["source"]
+    return " · ".join([label, place(source), state, _start(row["envelope"]["summary"]), source["link"]])
+
+
+def request_line(label, row):
+    """One line that reminds of a request, with the start of the user's words."""
+    state = {"choosing": "not sent yet", "sent": "sent, not confirmed"}.get(row["state"], "accepted, not started")
+    where = [place(row["target"])] if row["target"] else []
+    return " · ".join([label, *where, state, _start(row["quotes"][0]["text"]), *([row["link"]] if row["link"] else [])])
 
 
 def request(label, row):
@@ -166,14 +175,16 @@ def request_texts(label, row):
 
 
 # ---- messages ----
-def _message(marker, name, lines, said, rules, data, instead, prefix=""):
-    """The whole message. The receiver refuses one that its read cuts, so such a message is never ordered."""
+def _message(marker, name, lines, said, rules, data):
     spoken = "\n>\n".join("\n".join(f"> {part}" for part in words.splitlines()) for words in said)
     listed = "\n".join(f"- {rule}" for rule in rules)
-    message = f"{prefix}{marker} {name}\n" + "\n\n".join(
-        [*lines, spoken, listed, encode(data).translate(_BREAKS)])
-    require(len(message.encode("utf-16-le")) // 2 <= READ_LIMIT, f"{data['label']} does not fit into one message and "
-            f"nothing was sent. Ask the user for a shorter text, {instead}")
+    return f"{marker} {name}\n" + "\n\n".join([*lines, spoken, listed, encode(data).translate(_BREAKS)])
+
+
+def _whole(message, what, instead=""):
+    """The message. The receiver refuses one that its read cuts, so such a message is never ordered."""
+    require(len(message.encode("utf-16-le")) // 2 <= READ_LIMIT, f"{what} does not fit into one message, and nothing "
+            f"was sent or stored. Ask the user for a shorter text{instead}")
     return message
 
 
@@ -196,13 +207,19 @@ def reply(name, label, epoch, row, words, option):
     said = [quote["text"] for quote in words]
     chosen = [f"Chosen option {option}: {row['envelope']['options'][option - 1]}"] if option else []
     intro = f"The user answered {label} ({place(row['source'])}) in the Kerrigan hub."
-    return _message(REPLY, name, [intro, *chosen], said, [
+    return _whole(_message(REPLY, name, [intro, *chosen], said, [
         f"Before you act, run `t3-kerrigan.py accept --reply {name}`. Act only on `accepted` or `already_accepted`.",
         "If your installation has no such script, change nothing. Show this answer to the user in this thread and ask "
         "whether it counts.",
         "Never answer the sender of this message."],
         {"replyId": name, "label": label, "epoch": epoch, "sourceId": row["sourceId"], "quotes": said,
-         "option": option}, "or to answer in the coordinator thread")
+         "option": option}), "This answer", " or to answer in the coordinator thread")
+
+
+def check_requirement(row):
+    """Refuse too many words before they are stored. The names here are longer than real ones."""
+    name = "x" * 200
+    requirement(name, name, name, row, {"repository": name, "targetRef": name, "stream": name, "groupId": None})
 
 
 def requirement(name, label, epoch, row, target):
@@ -220,10 +237,10 @@ def requirement(name, label, epoch, row, target):
     extra = [f"Context from the hub: {row['context']}"] if row["context"] else []
     folder = repository(target["repository"])
     intro = f"The user has a new requirement for {folder}, {where} ({label} in the Kerrigan hub)."
-    return _message(REQUEST, name, [intro, *extra], said, rules, {
+    message = _message(REQUEST, name, [intro, *extra], said, rules, {
         "requestId": name, "label": label, "epoch": epoch, "targetRef": target["targetRef"], "stream": target["stream"],
-        "groupId": target["groupId"], "quotes": said, "context": row["context"]},
-        f"make it a new request and dismiss {label}", LAUNCH if launch else "")
+        "groupId": target["groupId"], "quotes": said, "context": row["context"]})
+    return _whole(LAUNCH + message if launch else message, "This text")
 
 
 def identity(repository_path, group_id, name):

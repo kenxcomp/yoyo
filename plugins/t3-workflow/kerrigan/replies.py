@@ -4,7 +4,7 @@ import re
 from uuid import uuid4
 
 from communication.contracts import decode, digest, require
-from communication.group_store import group_transaction
+from communication.group_store import find_group, group_transaction
 from communication.state import common
 from crossrepo import discovery, guard, host
 from retirement import messages
@@ -217,7 +217,7 @@ def _claiming(args):
         yield state, group, store.group_key({"repository": repository, "groupId": args.group})
 
 
-def _claim(state, group, key, item, lead, answer):
+def _claim(state, group, key, item, quotes, option):
     """Give an open item to the lead of its group."""
     if item is None or store.group_key(item["source"]) != key:
         raise Stop("unknown_item" if item is None else "wrong_target")
@@ -225,7 +225,11 @@ def _claim(state, group, key, item, lead, answer):
         raise Stop(store.refusal(item) if item["state"] != store.INFO else "unknown_item")
     if inbox.closed_decision(group, item):
         raise Stop(store.DECISION_CLOSED)
-    item.update(state=CLAIMED, claimId="kc-" + uuid4().hex[:16], claimedBy=lead, answer=answer)
+    item.update(state=CLAIMED, claimId="kc-" + uuid4().hex[:16], answer=_answer(item, quotes, option))
+
+
+def _answer(item, quotes, option):
+    return {"quotes": quotes, "option": option, "optionText": _option_text(item, option)}
 
 
 def _accepted(state, item, outcome):
@@ -246,24 +250,34 @@ def accept_reply(args):
             return _accepted(state, item, "already_accepted")
         if row["state"] == store.CLOSED:
             raise Stop({store.APPLIED: store.ANSWERED, "lead_changed": "not_lead"}.get(row["reason"], row["reason"]))
-        _claim(state, group, key, item, args.lead, {"quotes": [quote["text"] for quote in row["quotes"]],
-                                                    "option": row["option"], "optionText": row["optionText"]})
+        _claim(state, group, key, item, [quote["text"] for quote in row["quotes"]], row["option"])
         row["state"] = store.ACCEPTED
         return _accepted(state, item, "accepted")
 
 
+def _has_commands(args):
+    """Whether a command already carries out the answer to this item. It is read before the state lock."""
+    require(args.group is not None, "--group is required")
+    group, (_kind, item) = find_group(".", group_id=args.group, strict=True), store.find(
+        store.read(), args.local, exact=True)
+    return bool(group and item.get("claimId") and inbox.commands(group, item))
+
+
 def accept_local(args):
-    words = wire.answer(args.answer)
+    """Claim an item with words from the coordinator thread. The user may correct them until a command exists."""
+    words, started = [wire.answer(args.answer)], _has_commands(args)
     with _claiming(args) as (state, group, key):
         kind, item = store.find(state, args.local, exact=True)
         item = item if kind == ITEMS else None
-        if (item and (item["state"], item["claimedBy"]) == (CLAIMED, args.lead)
-                and store.group_key(item["source"]) == key and not any(
-                    row["number"] == item["number"] and row["state"] == store.ACCEPTED for row in state[REPLIES])):
-            # A local answer again, after an interruption. The first one stays.
-            return _accepted(state, item, "already_accepted")
-        _claim(state, group, key, item, args.lead, {
-            "quotes": [words], "option": args.option, "optionText": item and _option_text(item, args.option)})
+        if item and item["state"] == CLAIMED and store.group_key(item["source"]) == key and not any(
+                row["number"] == item["number"] and row["state"] == store.ACCEPTED for row in state[REPLIES]):
+            if (item["answer"]["quotes"], item["answer"]["option"]) == (words, args.option):
+                return _accepted(state, item, "already_accepted")
+            if started:
+                return _accepted(state, item, "in_progress")
+            item["answer"] = _answer(item, words, args.option)
+        else:
+            _claim(state, group, key, item, words, args.option)
         return _accepted(state, item, "accepted")
 
 

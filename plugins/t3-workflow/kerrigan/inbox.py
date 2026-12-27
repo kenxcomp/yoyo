@@ -81,7 +81,7 @@ def command_prefix(item):
     return item["claimId"] + "-"
 
 
-def _commands(group, item):
+def commands(group, item):
     """What already exists for a claim: rows that were admitted, and command files whose submit broke off."""
     prefix, rows = command_prefix(item), group.get("commands") or {}
     found = [{"commandId": name, "state": "admitted", "status": row.get("status")}
@@ -103,7 +103,7 @@ def item_facts(state, item, group):
     if item["state"] == OPEN:
         return {**facts, "text": wire.item(label, current(item, group))}
     return {**facts, "answer": item["answer"], "commandPrefix": command_prefix(item),
-            "commands": _commands(group, item)}
+            "commands": commands(group, item)}
 
 
 def belongs(request, key, group):
@@ -366,6 +366,13 @@ def _confirm(state, batch):
             row["reported"] = row["reported"] or key(kind, row) in batch["closed"]
 
 
+def tell(state, kind, row):
+    """Number a new batch for an end that a command returns itself. The former number then confirms nothing."""
+    batch = state["batch"]
+    batch.update(number=batch["number"] + 1, closed=[*batch["closed"], key(kind, row)])
+    return batch["number"]
+
+
 def _fit(ended, news):
     """What one output holds of both lists, at least one entry."""
     size = count = 0
@@ -395,7 +402,7 @@ def _open(state, item):
 def request_facts(state, row):
     label = store.label(state, row)
     return {"label": label, "state": row["state"], **(_address(row["target"]) if row["target"] else {}),
-            "link": row["link"],
+            "link": row["link"], "line": wire.request_line(label, row),
             **({"text": wire.request(label, row)} if row["state"] == store.CHOOSING and row["prompt"] else {})}
 
 
@@ -415,7 +422,7 @@ def turn(args):
     with store.change() as state:
         registry.fence(state, args)
         state["registry"]["turns"] += 1
-        batch = state["batch"] or {"number": 0, "items": [], "closed": []}
+        batch = state["batch"]
         if args.shown == batch["number"]:
             _confirm(state, batch)
         _refresh(state, groups)
@@ -445,4 +452,5 @@ def retire(args):
         _refresh(state, groups)
         return {"outcome": "retired", "registration": registry.shown(state),
                 "open": [_open(state, item) for item in state[ITEMS] if item["state"] in (OPEN, CLAIMED)],
-                "unfinished": [request_facts(state, row) for row in state[REQUESTS] if row["state"] != CLOSED]}
+                "unfinished": [request_facts(state, row) for row in state[REQUESTS] if row["state"] != CLOSED],
+                "closed": [entry for _name, entry in _ended(state)]}
