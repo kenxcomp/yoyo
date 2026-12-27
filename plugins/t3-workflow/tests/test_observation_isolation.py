@@ -59,6 +59,8 @@ EXEMPT = {WORKFLOW + path: (tuple(classes.split()), reason) for path, classes, r
     ("tests/test_autonomous_audit.py", "ViewModel OfflinePage", "view model and offline rendering"),
     ("tests/test_cross_repo.py", "CoordinatorIntakeTests", "reads skill text"),
     ("tests/test_cross_repo_unit.py", "Files ListingTests ReadTests LeadTests PayloadTests ProbeTests ShapeTests", "file fixtures, transport probes and validators"),
+    ("tests/test_kerrigan_delivery.py", "Passing", "in-memory Autonomous Mode filter"),
+    ("tests/test_kerrigan_unit.py", "Filter", "in-memory Autonomous Mode filter"),
     ("tests/test_loopback_unit.py", "LoopbackHelpers", "loopback helpers"),
     ("tests/test_peer_inquiry_unit.py", "CanonicalIds ClosedShapes Gates Probing", "validators and resource probes"),
     ("tests/test_retirement_listing_unit.py", "RunCounts Pages ActiveChildren Projects RecordedProjects Unit",
