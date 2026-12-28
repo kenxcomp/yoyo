@@ -15,7 +15,7 @@ All other files stay frozen. Red uses one test class, `SparseCheckout(unittest.T
 
 Red drives `RetryStore` (`create_snapshot`, `plan_session`, `bind_candidate`, `session_diffs`, `resolve_session`, `cleanup_session_worktrees`, `load`) and reads results with Git plumbing: `git show`, `ls-tree`, raw `diff-tree`, `ls-files -v`, `rev-parse`. `snapshots.index_tree_sha_of` may be called for the compatibility check.
 
-Existing session fields keep their names and meaning: `resultRef`, `resultSha`, `postCleanupRef`, `postCleanupSha`, `snapshotError`, `worktreePath`, `pendingResolution`. No new field is part of the contract. The earlier `-post` capture is `<ref>^2^2` in a checkout with HEAD.
+Existing session fields keep their names and meaning: `resultRef`, `resultSha`, `postCleanupRef`, `postCleanupSha`, `snapshotError`, `worktreePath`, `pendingResolution`. No new field is part of the contract. Deferred cleanup never moves a `-post` ref that exists (amendment in `design.md`). After a repeated resume, the earlier `-post` capture is `<ref>^2^2` in a checkout with HEAD.
 
 ## Fault injection
 
@@ -31,7 +31,7 @@ Do not patch any other private name. Tests that need missing read permission ski
 
 All IDs have the prefix `test_sparse_checkout.SparseCheckout.`. Matrix cases are subtests of the named test. Red reports for each ID whether it fails on the baseline for the intended assertion or passes there as a regression guard.
 
-- AC1, AC3: `test_excluded_edit_reaches_diff_result_and_cleanup_capture`, `test_stale_stat_edit_is_captured_with_set_and_cleared_bit`, `test_historical_result_keeps_identity_and_rescued_bytes_go_to_post`, `test_missing_or_wrong_result_ref_is_pinned_again`, `test_session_link_is_saved_before_removal`, `test_partial_removal_keeps_rescued_bytes_reachable`, `test_unsaved_second_cleanup_capture_is_linked_on_retry`, `test_cleared_pending_record_keeps_rescue_link`, `test_abandoned_adoption_links_existing_rescue_ref`, `test_repeated_full_checkout_cleanup_keeps_fields_and_staged_parent`
+- AC1, AC3: `test_excluded_edit_reaches_diff_result_and_cleanup_capture`, `test_stale_stat_edit_is_captured_with_set_and_cleared_bit`, `test_historical_result_keeps_identity_and_rescued_bytes_go_to_post`, `test_missing_or_wrong_result_ref_is_pinned_again`, `test_session_link_is_saved_before_removal`, `test_partial_removal_keeps_rescued_bytes_reachable`, `test_unsaved_second_cleanup_capture_is_linked_on_retry`, `test_cleared_pending_record_keeps_rescue_link`, `test_abandoned_adoption_links_existing_rescue_ref`, `test_repeated_full_checkout_cleanup_keeps_fields_and_staged_parent`, `test_repeated_resume_chains_the_earlier_capture`
 - AC2: `test_excluded_addition_is_captured_and_ignored_addition_is_not`, `test_snapshot_and_planning_succeed_with_excluded_addition`
 - AC4: `test_absent_excluded_entries_are_never_deletions`, `test_in_cone_deletion_is_recorded_next_to_absent_entries`, `test_missing_index_keeps_excluded_entries`, `test_staged_changes_and_intent_to_add_are_exact`
 - AC5: `test_main_snapshot_captures_hidden_changes_without_side_effects`

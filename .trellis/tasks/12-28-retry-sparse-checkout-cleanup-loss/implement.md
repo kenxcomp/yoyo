@@ -30,7 +30,7 @@ Governed by `prd.md` and `design.md`. Production changes stay in `plugins/t3-wor
 
 ### 4. Candidate removal (`store.py`, `snapshots.py`)
 - [ ] Deduplicate against the trees of the live result ref. Check `resultSha` and `repoRoot`.
-- [ ] Start every candidate snapshot step with the link recovery from the `-post` ref. Chain a later capture with other trees through the staged index commit and move the ref with a compare-and-swap.
+- [ ] Start every candidate snapshot step with the link recovery from the `-post` ref. Deferred cleanup never moves an existing `-post` ref and retains a directory that differs from it. A repeated resume chains a later capture with other trees through the staged index commit and moves the ref with a compare-and-swap.
 - [ ] Save the session after each capture and before each removal in deferred cleanup. Write `snapshotError` also after a failed removal.
 - [ ] Use one helper for both unpublished rollbacks. Add the general retention error with `NestedGitRetainedError` as a subclass.
 - [ ] Gate: AC1, AC2 and AC9 through `resolve_session` and `cleanup_session_worktrees`.
@@ -62,6 +62,7 @@ Governed by `prd.md` and `design.md`. Production changes stay in `plugins/t3-wor
 - **I-3**: `retry/test_sparse_checkout.py::test_stale_stat_edit_is_captured_with_set_and_cleared_bit`
 - **I-5**: `retry/test_sparse_checkout.py::test_unsaved_second_cleanup_capture_is_linked_on_retry`
 - **I-5**: `retry/test_sparse_checkout.py::test_repeated_full_checkout_cleanup_keeps_fields_and_staged_parent`
+- **I-5**: `retry/test_sparse_checkout.py::test_repeated_resume_chains_the_earlier_capture`
 - **I-8**: `retry/test_sparse_checkout.py::test_apply_check_failure_leaves_absent_target_and_parents_untouched`
 - **I-3**: `retry/test_sparse_checkout.py::test_nested_scan_error_retains_candidate`
 
@@ -77,13 +78,14 @@ These rows are copied verbatim from the review ledger.
 
 ## Obligations from the closed review
 
-The user closed the review after round 6. No independent reviewer has seen the last revision of the candidate removal rules (design classes D5 and D12), so these tests are mandatory in Stage 2, and Stage 3 checks the rule explicitly. All use `RetryStore.resolve_session` and `RetryStore.cleanup_session_worktrees`.
+Amended after the rebase onto 07fe587 (see the amendment in `design.md`). The rows below state the amended outcome. The user closed the review after round 6. No independent reviewer has seen the last revision of the candidate removal rules (design classes D5 and D12), so these tests are mandatory in Stage 2, and Stage 3 checks the rule explicitly. All use `RetryStore.resolve_session` and `RetryStore.cleanup_session_worktrees`.
 
-- [ ] Partial removal (D11): the first removal deletes the edited excluded file and an in-cone file and raises `TimeoutExpired`. After a second cleanup the rescued bytes are reachable from the linked `-post` ref.
-- [ ] Failed save (D5): the session save fails after a second `-post` capture and the directory returns to the result trees. A retry links the ref, and both captures are reachable.
+- [ ] Partial removal (D11): the first removal deletes the edited excluded file and an in-cone file and raises `TimeoutExpired`. A second cleanup retains the directory with a reason, and the linked `-post` ref has not moved and holds the rescued bytes. After the user deletes the directory, cleanup finishes.
+- [ ] Failed save (D5): the session save fails after the `-post` capture of a cleanup. A retry links the ref. It removes an unchanged directory and retains one that returned to the result trees.
+- [ ] Repeated resume (D5, D12): an adoption that was interrupted before its first write is resumed twice, each time after another edit of the candidate. The ref holds the latest capture, `<ref>^2` its staged tree and `<ref>^2^2` the earlier capture.
 - [ ] Cleared pending record (D5): a resume pins a `-post` capture, the adoption is refused before its first write, the candidate changes again, and an ordinary resolution with cleanup follows. The saved session links the rescued bytes.
 - [ ] Abandoned adoption (D5): cancel with `confirm_pending="abandon"` while a `-post` ref exists that the session does not name. The saved session links it.
-- [ ] Full checkout (D12): two different cleanup captures with different working and staged bytes. The fields are as before, `<ref>^2` and `index_tree_sha_of` return the latest staged tree, and `<ref>^2^2` is the earlier capture.
+- [ ] Full checkout (D12): working and staged bytes change after a failed removal. The directory is retained, the fields and the ref stay, and `<ref>^2` and `index_tree_sha_of` return the staged tree of the capture.
 
 ## Affected legacy behavior
 
@@ -94,6 +96,7 @@ Non-sparse capture, dirty submodule reporting, nested repository retention, stag
 ```bash
 python3 -B -m unittest discover -s plugins/t3-workflow/retry
 python3 -B -m unittest discover -s plugins/t3-workflow/tests -p test_observation_isolation.py
+python3 -B -m unittest discover -s plugins/t3-workflow/tests -p 'test_native_bridge_*.py'
 bash plugins/t3-workflow/scripts/install-skills.sh --target "$TMP_TARGET"
 bash plugins/t3-workflow/scripts/install-skills.sh --target "$TMP_TARGET" --check
 bash plugins/t3-workflow/scripts/install-skills.sh --target "$TMP_TARGET" --uninstall
