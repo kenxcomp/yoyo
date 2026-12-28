@@ -690,6 +690,21 @@ class RootCommandTests(Fixture):
         # The Worker still says what happened to the outputs.
         self.assertIn("RESULT=updated", self.upsert({**row(rows[0]["path"], "cleaned", kind=rows[0]["kind"])}))
 
+    def test_cleanup_that_starts_before_the_stage_is_completed(self):
+        self.build_root()
+        for stage in ("stage1-planning", "stage2-implementing", "stage2-calibrated", "stage3-cr-pr"):
+            with self.subTest(stage=stage):
+                self.edit(lambda data: data.update(stage=stage))
+                writer = register.Writer(self.context(), 30, 1)
+                writer.add(f"/before/{stage}", "other")
+                with mock.patch("crossrepo.guard.Declared"):
+                    self.start_cleanup()
+                rows = self.rows()
+                with self.assertRaisesRegex(ValueError, "cleanup of this worktree has started"):
+                    writer.add(f"/after/{stage}", "other")
+                self.assertEqual(self.rows(), rows)
+                (self.git_dir() / "t3-build-cleanup.json").unlink()
+
     def test_folder_that_is_finished_at_the_same_time(self):
         add = register.Writer.add
 
@@ -2154,6 +2169,22 @@ class HookTests(Fixture):
         self.gate("run", "--cwd", str(other), "--", "swift", "build", "--build-path", "rel")
         self.assertEqual((len(self.rows()), self.rows(other)[0]["path"]), (1, str(other / "rel")))
 
+    def test_all_builds_of_a_command_share_the_time_limit(self):
+        probes, clock = [], [100.0]
+
+        def slow_git(args, **options):
+            probes.append(options["timeout"])
+            clock[0] += options["timeout"]
+            raise subprocess.TimeoutExpired(args, options["timeout"])
+        command = "; ".join(f"swift build --build-path {self.worktree}/out{number}" for number in range(9))
+        segments = test_gate.evaluate_command(command, self.worktree)["buildSegments"]
+        self.assertEqual(len(segments), 9)
+        with mock.patch.object(observe.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(register, "HOOK_SECONDS", 2.5), mock.patch.object(paths.subprocess, "run", slow_git):
+            notice = observe.record(segments)
+        self.assertEqual(probes, [1, 1, 0.5])
+        self.assertEqual((self.rows(), notice.count("no time was left")), ([], 1), notice)
+
     def test_package_is_loaded_only_for_a_build(self):
         self.assertEqual(test_gate.BUILD_KEYWORDS, detect.KEYWORDS)
         code = ("import sys; from policy import test_gate; test_gate.evaluate_command(sys.argv[1], sys.argv[2]); "
@@ -2255,6 +2286,30 @@ class AuditTests(DiskFixture):
         self.state("init")
         self.edit(lambda data: data.update(createdAt=before["createdAt"], stage="cleaned-up"))
         self.assertEqual(self.found(), {str(self.worktree): "unproven_settlement"})
+
+    def test_output_that_cannot_be_examined(self):
+        hidden, below_file = self.tmp / "closed/cache", self.tmp / "folder/data/below"
+        self.fill(hidden)
+        self.fill(self.tmp / "folder")
+        for path in (hidden, self.tmp / "gone", below_file):
+            self.upsert(row(path))
+        report = self.audit()
+        self.assertEqual((self.found(report), report["complete"]), ({str(hidden): "active_output"}, True))
+        self.addCleanup(hidden.parent.chmod, 0o700)
+        hidden.parent.chmod(0)
+        report = self.audit()
+        self.assertEqual((report["complete"], report["totals"]["partial"]), (False, True))
+        self.assertEqual(report["notes"], [f"{hidden}: this build output cannot be examined"])
+
+    def test_managed_output_with_a_read_error(self):
+        """It is registered, so the audit does not call it unexplained."""
+        folder = self.flow("build-root", "--platform", "ios", "--role", "derived-data").stdout.strip()
+        self.fill(folder)
+        self.block(f"lstat = os.lstat\ndef fail(path, **options):\n    if os.fspath(path) == {folder!r}: "
+                   "raise OSError(5, 'read error')\n    return lstat(path, **options)\nos.lstat = fail\n")
+        report = self.audit()
+        self.assertEqual((self.found(report), report["complete"]), ({}, False))
+        self.assertEqual(report["notes"], [f"{folder}: this build output cannot be examined"])
 
     def test_primary_checkout_with_an_external_git_directory(self):
         checkout, metadata = self.tmp / "primary", self.tmp / "metadata"

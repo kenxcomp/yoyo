@@ -11,6 +11,7 @@ PREFIX = "[T3_BUILD_OUTPUT]"
 MAX_MESSAGES = 5
 _UNCERTAIN = ("The command cannot be read with certainty, so no folder is registered for its build. "
               "Run the build as a command of its own.")
+_LATE = "For at least one build, no time was left to register its folder. The next build tries again."
 
 
 def _command(seen):
@@ -57,7 +58,9 @@ class _Task:
         state, path = self.writer.state, seen.path
         root = paths.managed_root(state)
         if (root and path == os.path.realpath(root) or paths.is_protected(path, state)
-                or paths.has_tracked_files(path)):
+                or paths.has_tracked_files(path, self.writer.deadline - time.monotonic())):
+            if time.monotonic() >= self.writer.deadline:
+                return _LATE    # Git had no time to answer.
             return (f"{path} is not registered, because it is a shared or protected folder or contains tracked files. "
                     f"Use an own folder, for example from: {_command(seen)}")
         try:
@@ -95,6 +98,9 @@ def record(segments):
     end = time.monotonic() + register.HOOK_SECONDS
     tasks, found = {}, []
     for segment in segments:
+        if time.monotonic() >= end:
+            found.insert(0, _LATE)
+            break
         words, policy = segment["words"], (segment["contexts"][0] or {}).get("policy") or {}
         builds = detect.observe(words, segment["directory"], policy.get("customRunners", ()))
         if not segment["isCertain"]:

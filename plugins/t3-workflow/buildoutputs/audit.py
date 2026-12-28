@@ -183,13 +183,23 @@ class _Survey:
                     self.omitted.append(f"{git_dir}: the build output {row['path']!r} cannot be examined")
         self._roots(Tree(live))
 
+    def _exists(self, path):
+        try:
+            os.lstat(path)
+            return True
+        except discovery.MISSING:
+            return False
+        except OSError:
+            self.omitted.append(f"{path}: this build output cannot be examined")
+            return False
+
     def _output(self, repository, state, row, protected):
         """Add the row of one registered output. Returns the paths that it explains."""
         path = scan.Reader.resolve(paths.absolute(row["path"], state["worktreeRoot"]))
         real, is_cleaned = os.path.realpath(path), row["disposition"] == "cleaned"
         skip = ("This is a symlink, and its target is not measured" if os.path.islink(path) else
                 "This is a shared or protected folder and is not measured" if _is_closed(path, protected) else None)
-        if os.path.lexists(path):
+        if self._exists(path):
             self._add("orphan_output" if is_cleaned else f"{row['disposition']}_output", repository,
                       state["taskBranch"], path, "It is registered as cleaned, but it exists" if is_cleaned else None,
                       **({"skip": skip} if skip else {}))

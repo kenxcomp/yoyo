@@ -200,15 +200,17 @@ def checkouts(state):
     return [os.path.realpath(item) for item in found if item]
 
 
-def has_tracked_files(path):
-    """Whether Git tracks a file at or below the path. A repository that cannot answer counts as one that does."""
+def has_tracked_files(path, seconds=1):
+    """Whether Git tracks a file at or below the path. A repository that cannot answer within the given time, at most one
+    second, counts as one that does."""
     top = next((item for item in (Path(path), *Path(path).parents) if os.path.lexists(item / ".git")), None)
     if top is None:
         return False
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     try:
         proc = subprocess.run(["git", "-c", "core.fsmonitor=false", "--literal-pathspecs", "ls-files", "-z", "--", path],
-                              cwd=top, env={**env, "GIT_OPTIONAL_LOCKS": "0"}, capture_output=True, timeout=1)
+                              cwd=top, env={**env, "GIT_OPTIONAL_LOCKS": "0"}, capture_output=True,
+                              timeout=max(0.01, min(1, seconds)))
     except (OSError, subprocess.TimeoutExpired):
         return True
     return proc.returncode != 0 or bool(proc.stdout)

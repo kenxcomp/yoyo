@@ -193,7 +193,7 @@ Everything that is not deleted is retained with a reason. The hook gives `class:
 
 - Hook and wrapper run `upsert-build-output --if-absent` in the host worktree of the context, also for a delegate. Before that, they check that this worktree resolves to the discovered `stateFile`.
 - Inherited `GIT_*` and `T3_WF_*` variables are removed. Then `T3_WF_LOCK_WAIT_MS=500` is set.
-- The process has its own process group and a total limit of 2 seconds. The installed hook timeout is 10 seconds. On timeout the group is killed. The atomic rename leaves either the old or the new state.
+- The process has its own process group and a total limit of 2 seconds. All builds of one command share this limit, also for the check for tracked files. When it has passed, later builds are not registered, and a warning says so. The installed hook timeout is 10 seconds. On timeout the group is killed. The atomic rename leaves either the old or the new state.
 - Every error is swallowed for the command. The warning may say that registration failed. There is no spool file: the next build tries again, and the settlement scan covers the managed root. `ensure-build-root-id`, folder and marker have the same total limit.
 
 ### 4.4 Builds after `completed`
@@ -202,7 +202,7 @@ Everything that is not deleted is retained with a reason. The hook gives `class:
 
 - the stage is `completed`, and `worktreeRoot` and `taskBranch` match,
 - no local `cleanupIntent` exists for this worktree in a group record of this repository, whether open or settled. The same path on a linked machine is another worktree. An intent of an earlier task in this checkout does not count: its `buildOutputCheck.stateId` is not the `buildRootId` of the state, or, without a `stateId`, its `frozenAt` is before `createdAt`. An intent with neither value counts,
-- no mark of a started cleanup exists. The intent can be in a dispatching repository anywhere on the disk, so `freeze-cleanup` writes this mark for every worktree on this machine into its Git directory, with `createdAt` and `buildRootId` of its state. The mark counts only for this generation. It is written under the state lock after the intent is stored and before the command returns, so before the Worker hears of the cleanup. A busy lock is an error, and a repeated `freeze-cleanup` tries again. A worktree without a readable state gets no mark,
+- no mark of a started cleanup exists. The intent can be in a dispatching repository anywhere on the disk, so `freeze-cleanup` writes this mark for every worktree on this machine into its Git directory, with `createdAt` and `buildRootId` of its state. The mark counts only for this generation, and in every stage, because a cleanup can also start in `stage3-cr-pr`. It is written under the state lock after the intent is stored and before the command returns, so before the Worker hears of the cleanup. A busy lock is an error, and a repeated `freeze-cleanup` tries again. A worktree without a readable state gets no mark,
 - no unfinished confirmed retirement exists in this repository.
 
 It then registers and warns as usual. If one of these records cannot be read, it registers nothing. `cleaned-up` and unmanaged workspaces see no activity.

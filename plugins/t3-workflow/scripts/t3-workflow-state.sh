@@ -884,7 +884,7 @@ run_state_perl() {
       fail2("the state is not the expected one") unless $s->{createdAt}[1] eq $dec_utf8->($created) && $current eq $id;
       # The start of a cleanup leaves this mark under the lock that this process holds (buildoutputs/register.py).
       (my $mark = $st_file) =~ s{[^/]+\z}{t3-build-cleanup.json};
-      return unless $s->{stage}[1] eq "completed" && (-e $mark || -l $mark);
+      return unless -e $mark || -l $mark;
       my $m = $read_typed_file->($mark, "cleanup mark")->[1];
       my $marked = $m->{buildRootId}[0] eq "str" ? $m->{buildRootId}[1] : "none";
       fail2("the cleanup of this worktree has started") if $m->{createdAt}[1] eq $s->{createdAt}[1] && $marked eq $current;
