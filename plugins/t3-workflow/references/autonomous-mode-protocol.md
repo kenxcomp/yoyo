@@ -115,4 +115,6 @@ Bind the returned ID immediately via `bash "$AUTO_STATE" bind-schedule [--group 
 
 ## 5. Standing Rules & Audit Panel
 
+With a connected embedded view the user can confirm decisions and manage rules there too. It calls the same owners through the [Native UI Bridge](native-ui-bridge.md), and only the user operates it.
+
 When `ACTIVE=0`, a user-created standing rule can approve one decision category. Its dossier, action kinds, category registry, commands, output keys, exit codes and panel API are frozen in [standing-rules.md](standing-rules.md). A match is not permission, and no standing rule covers a PR merge, destructive Git, a production release, human credentials or separate-task creation.

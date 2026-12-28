@@ -68,12 +68,14 @@ Run `bash "$AUTO_STATE" report [--group "$GROUP_ID" --target-ref "$TARGET_REF"] 
 6. Then open the audit panel (Operation 5) so the user can review the decisions. `disable` never starts it.
 
 ### 5. Audit Panel & Standing Rules (`open audit panel` / `manage standing rules`)
+**Embedded view first.** Run `python3 -B "$PLUGIN_ROOT/scripts/t3-native-bridge.py" capability`. Only when it prints `"mode": "embedded"`, pipe `{"version": 1, "threads": [{"threadId": "<current thread ID>", "projectId": null, "checkout": "<absolute checkout path>"}]}` once to the same script with `register-context`. On `registered`, point the user to **Audit** in the embedded Yoyo view and open no panel. For every other mode or outcome, if the command is missing or fails, or if the user asks for the panel, do exactly what follows.
+
 1. Open the panel in T3's Browser. Use `--rules-only` when the user only wants to manage rules:
    ```bash
    bash "$AUTO_STATE" panel [--session "$SESSION_ID" | --rules-only] [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --t3-preview
    ```
    Pass the printed JSON object unchanged to `preview_open`. If T3's Browser is unavailable, pipe the same JSON via stdin to `python3 -B "$PLUGIN_ROOT/scripts/t3-autonomous-panel.py" open-external`. Never print the JSON in a report, commit or PR: it carries an access token.
-2. **Only the user operates the panel.** Agents never click Confirm or a rule control, never call its write API and never edit `standing/rules.json`. The CLI can revoke a rule when the user asks for it, but cannot create one.
+2. **Only the user operates the panel and the embedded view.** Agents never click Confirm or a rule control, never call its write API and never edit `standing/rules.json`. The CLI can revoke a rule when the user asks for it, but cannot create one.
 3. With `ACTIVE=0`, a rule can decide one category. Read `<PLUGIN_ROOT>/references/standing-rules.md` before using it. `STANDING_MATCH=1` from `evaluate-risk` is not permission. A `choice` receipt covers no merge, CR, stage or plan gate.
 4. No rule covers a PR merge, destructive Git, a production release, human credentials, separate-task creation, or the categories `general-decision` and `uncertain-risk`. Ask the user.
 5. If you hold a session enabled with `--scope`, use that session. Never call a standing command.

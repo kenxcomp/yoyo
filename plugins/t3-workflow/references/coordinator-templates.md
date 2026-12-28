@@ -196,7 +196,7 @@ Dynamically fill `<TARGET_BRANCH>`, `<BASE_REF>`, `<EXPECTED_BASE_SHA>`, `<MODEL
 3. Only after `READY=1` returns, proceed to Case A to send Stage 2 with `freshContext: true`.
 
 ### C2. On-Demand Wrap-Up & `settle` (NEVER Auto-Triggered on PR Open)
-Only when explicitly instructed by the user:
+Only when explicitly instructed by the user (for a grouped task, `task.settle` through the Dispatcher replaces these steps, and a settle message of the embedded view follows Step 4 item 3 of the coordinator skill):
 1. Send to `<TASK_THREAD_ID>` (`mode: "auto"`): `"Run /t3-task-cleanup now to clean this task's temporary files, child worktrees, merged temp branches, and session-exclusive simulators and DerivedData, then report git status, df -h ., and the cleanup receipt in English."`
 2. Wait for the cleanup receipt (`git status` clean, zero active delegates, worktrees/temp branches/simulators/`DerivedData` handled).
 3. Run `t3_thread_organize({ threadId: "<TASK_THREAD_ID>", action: "settle" })`.

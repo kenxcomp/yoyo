@@ -69,6 +69,25 @@ the user chose one of the options.
 
 An answer that changes or adds to the options is still an answer: leave `--option` out and quote it.
 
+## Messages from the embedded view
+
+An embedded Yoyo UI can prepare a message that the user then submits here. It has exactly one of the forms in
+[section 9.1](../../references/native-ui-bridge.md#91-hub), such as `Kerrigan #12 r1 [12:1, epoch 0-1] — I choose option 2.`
+Everything else is ordinary text. The user submitted it, so it counts as the user's own words. Always quote the **whole
+message** as one quote. If its epoch is not the current one, run nothing, say so and print the current item.
+
+| Text after the dash | Command, with `12:1` or `13:1` from the brackets |
+|---|---|
+| `I choose option N.` or `I explicitly confirm option N.` | `reply --item 12:1 --option N` |
+| `My answer: …` or `I explicitly confirm this answer: …` | `reply --item 12:1` without `--option` |
+| `Show … in full for my review. This is not an answer.` | `turn --item 12:1`. Print `text`. Never run `reply` for it |
+| `New request for project P1: …` | `request --project P1`. Without a project ask for it |
+| `For my request I choose offer N.` | `request --continue 13:1 --choose N` |
+| `For my request use branch B.` or `… B, line of work S.` | `request --continue 13:1 --branch B [--stream S]` |
+| `Continue my request.` | `request --continue 13:1` alone |
+
+Then follow the `outcome` as above. `not_shown`, `item_changed` and `stale_version` need a new answer, as always.
+
 ## New requests
 
 For work that belongs to no open item, run `request` with the user's words as quotes. Never rewrite the requirement. Add

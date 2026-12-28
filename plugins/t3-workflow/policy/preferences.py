@@ -124,7 +124,8 @@ def _write_atomic(path, data):
 
 
 def save_preferences(keys, *, revision, scope, tier=_UNSET, shadow=_UNSET, metrics=_UNSET,
-                     ui_design=_UNSET, ui_design_prompt=_UNSET):
+                     ui_design=_UNSET, ui_design_prompt=_UNSET, wait=None, start=None):
+    """wait: seconds until a held lock is reported as busy. start: called once under the lock, before the write."""
     require(scope in SCOPES and (scope == "global" or KEY.fullmatch(keys.get(scope, ""))),
             "missing scope identity")
     require(metrics is _UNSET or metrics is None or type(metrics) is bool, "invalid collection toggle")
@@ -133,7 +134,11 @@ def save_preferences(keys, *, revision, scope, tier=_UNSET, shadow=_UNSET, metri
     require(not path.parent.is_symlink(), "unsafe strategy directory")
     fd = os.open(path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "r+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if wait is None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            from communication.group_store import wait_flock
+            wait_flock(lock, "strategy", timeout=wait)
         data = _read()
         require(_view(data, keys)["revision"] == revision, "strategy changed, reload before saving")
         layer = dict(data["global_layer"] if scope == "global" else data[scope].get(keys[scope], {}))
@@ -180,6 +185,8 @@ def save_preferences(keys, *, revision, scope, tier=_UNSET, shadow=_UNSET, metri
             data[scope][keys[scope]] = layer
         else:
             data[scope].pop(keys[scope], None)
+        if start:
+            start()
         _write_atomic(path, data)
     return _view(data, keys)
 

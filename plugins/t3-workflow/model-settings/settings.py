@@ -307,7 +307,9 @@ class Settings:
                     task=self.task, scope=self.scope, models=list(self.models.values()),
                     layers=layers, base=base, presets=data["presets"], **metadata)
 
-    def change(self, request):
+    def change(self, request, *, wait=None, start=None, revision_only=False):
+        """wait: seconds until a held lock is reported as busy. start: called once under the lock, before the write; it
+        may raise. revision_only: return only the new revision, which needs no catalog."""
         if not isinstance(request, dict):
             raise SettingsError("请求格式无效。", "Invalid request format.")
         import profiles
@@ -330,7 +332,7 @@ class Settings:
             except Exception as exc:
                 raise SettingsError("无法读取本机观测库，请检查目录权限后重试。",
                                     "Could not read local observation store. Check permissions and retry.") from exc
-        with self.locked():
+        with self.locked(wait):
             data = self.load()
             if digest([data, legacy(self.repo)]) != request.get("revision"):
                 raise Conflict("设置已在别处更改，请刷新后重试。",
@@ -350,16 +352,24 @@ class Settings:
                     data["presets"].pop(name, None)
             else:
                 raise SettingsError("未知操作。", "Unknown action.")
+            if start:
+                start()
             self.write(data)
+            if revision_only:
+                return digest([data, legacy(self.repo)])
         # Recompute response state outside the settings write lock without rescanning observation logs.
         return self.state(data, include_personal=bool(getattr(self, "_personal_raw", None)), refresh_personal=False)
 
     @contextmanager
-    def locked(self):
+    def locked(self, wait=None):
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(self.path.with_suffix(".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "r+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            if wait is None:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            else:
+                from communication.group_store import wait_flock
+                wait_flock(lock, "model_settings", timeout=wait)
             yield
 
     def copy_scope_layer_if_absent(self, scope, src_key, dst_key):

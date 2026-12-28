@@ -132,3 +132,67 @@ def find(ctx, selector):
         return None
     path, data = active[0] if active else max(slots, key=lambda item: str(item[1].get("updatedAt") or ""))
     return source(path, data["sessionId"])
+
+
+def listing(ctx, limit):
+    """([(Source, data, archived)], IDs or names that cannot be read) of one project or scope, live sessions first.
+
+    At most `limit` archived sessions are read, the most recently changed ones."""
+    project = ctx.base / ctx.project_key
+    slots, damaged = _slots(project)
+    folder = project / "archive"
+
+    def source(path, session_id):
+        return Source(session_id, path, folder / f"{session_id}.json")
+
+    found = [(source(path, data["sessionId"]), data, False) for path, data in slots[:limit]]
+    seen, unreadable = {row[1]["sessionId"] for row in found}, [path.stem for path in damaged]
+    files = [item for item in os.scandir(folder) if item.name.endswith(".json")] if folder.is_dir() else []
+    files.sort(key=lambda item: item.stat(follow_symlinks=False).st_mtime_ns, reverse=True)
+    for item in files[:limit]:
+        name = item.name[:-len(".json")]
+        if name in seen or not SESSION_ID.fullmatch(name):
+            continue
+        try:
+            data = _read(folder / item.name)
+            require(data is None or data["sessionId"] == name, "会话记录已损坏")
+        except (ValueError, OSError):
+            unreadable.append(name)
+            continue
+        if data:
+            found.append((source(None, name), data, True))
+    return found, unreadable
+
+
+def _of_repository(project):
+    """Whether the first readable session names a repository. It only saves the reading of the other ones."""
+    for path in (item for kind in ("sessions", "groups", "archive") for item in (project / kind).glob("*.json")):
+        try:
+            data = _read(path)
+        except (ValueError, OSError):
+            continue
+        if data:
+            return bool(data.get("gitCommonDir"))
+    return True
+
+
+def scopes(ctx, limit):
+    """{scope label: listing} of the sessions enabled with --scope, which lie beside the repositories.
+
+    The name of a directory proves nothing. Each session must record no repository, this directory as its key, and a
+    label that gives the same key."""
+    found = {}
+    names = sorted(os.listdir(ctx.base)) if ctx.base.is_dir() else []
+    for name in names[:limit]:
+        if (ctx.base / name).is_symlink() or _of_repository(ctx.base / name):
+            continue
+        rows, unreadable = listing(replace(ctx, project_key=name), limit)
+        labels = {data["scopeLabel"] for _source, data, _archived in rows
+                  if data.get("gitCommonDir") == "" and data.get("projectKey") == name
+                  and isinstance(data.get("scopeLabel"), str) and data["scopeLabel"]
+                  and scope_context(ctx, data["scopeLabel"]).project_key == name}
+        if len(labels) == 1:
+            label = labels.pop()
+            found[label] = ([row for row in rows if row[1].get("gitCommonDir") == "" and row[1].get("projectKey") == name
+                             and row[1].get("scopeLabel") == label], unreadable)
+    return found

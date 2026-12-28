@@ -188,6 +188,16 @@ python3 -B plugins/t3-workflow/scripts/t3-flow.py disk-audit
 
 It lists worktrees of finished tasks, registered and unexplained build outputs and, for information, large folders such as DerivedData and simulators. Add `--json` for scripts. See the [build output reference](references/build-outputs.md).
 
+### Native UI Bridge
+
+The bridge is a local service with the data and actions behind an embedded Yoyo view in T3 Code 0.1.17 or newer: the Kerrigan hub, project groups, the autonomous audit, breakpoint retry and model settings. It has no user interface of its own. The embedded view needs a separate custom frontend, which this plugin does not include. **Without a connected frontend nothing changes**, and the panels and chats described here stay in use.
+
+- **Local only.** It listens on `127.0.0.1`, answers only a frontend that holds a short lease, and ends after 30 idle minutes. Nothing starts it on its own.
+- **Same rules, same records.** Every write goes through the existing owners. Answers, new requests and task cleanup stay messages that you submit in the thread yourself.
+- **Safe to interrupt.** A repeated request returns the recorded result. An adoption that a crash has cut off is shown with the choices that are still safe.
+
+`python3 -B plugins/t3-workflow/scripts/t3-native-bridge.py capability` says whether an embedded view is connected and, if not, why. See the [bridge contract](references/native-ui-bridge.md).
+
 ### Visual fidelity gate
 
 A task that builds a screen from a locked design has to look like it. When the launch names a mockup, the task cannot finish, open a PR or merge until an independent Judge has compared captures of the real app with the design.
@@ -263,6 +273,7 @@ bash plugins/t3-workflow/scripts/test-t3-workflow-state.sh
 bash plugins/t3-workflow/scripts/test-t3-autonomous-state.sh
 bash plugins/t3-workflow/scripts/test-t3-handoff.sh
 python3 -B -m unittest discover -s plugins/t3-workflow/tests
+python3 -B -m unittest discover -s plugins/t3-workflow/tests -p 'test_native_bridge*.py'  # only the bridge
 python3 -B -m unittest discover -s plugins/t3-workflow/observability
 python3 -B -m unittest discover -s plugins/t3-workflow/retry
 python3 -B -m unittest discover -s plugins/t3-workflow/benchmarks

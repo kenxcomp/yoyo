@@ -21,6 +21,8 @@ A stage handoff, a failed check or an interrupted transport never automatically 
 
 ### 1. Capture a breakpoint or open the interactive Retry Panel
 
+**Embedded view first (only instead of the panel in item 3).** Run `python3 -B "$PLUGIN_ROOT/scripts/t3-native-bridge.py" capability`. Only when it prints `"mode": "embedded"`, pipe `{"version": 1, "threads": [{"threadId": "<current thread ID>", "projectId": null, "checkout": "<absolute checkout path>"}]}` once to the same script with `register-context`. On `registered`, point the user to **Retry** in the embedded Yoyo view and open no panel. For every other mode or outcome, if the command is missing or fails, or if the user asks for the panel, do exactly what follows.
+
 1. Call `orchestrator_capabilities` once per thread (if not already fetched) and read current thread history via `t3_thread_read(threadId: <THIS_THREAD_ID>, limit: 10)` to obtain concrete `recentRuns` (`runId`, `ordinal`, `providerInstanceId`, `model`).
 2. **Quick breakpoint in chat** (always pass a concrete `--run-id` or `--checkpoint-id`; pass `--origin` ONLY from the verified `recentRuns` entry for `$ANCHOR_RUN_ID`, omitting `@effort` unless verified for that exact run, plus `--prompt` so eval export stays replayable):
    ```bash
@@ -38,6 +40,8 @@ A stage handoff, a failed check or an interrupted transport never automatically 
    ```
 
 ### 2. Plan & dispatch a batch retry
+
+`Run /t3-retry for existing session <ID>. Dispatch its pending candidates only. Do not create another session.` comes from the embedded view. Read that session with `list` and start at item 2. Never plan a new one for it.
 
 1. Either read the session the user created in the panel (`python3 -B "$RETRY" list --repo "$REPO_ROOT" --thread "$THIS_THREAD_ID"`) or create one directly:
    ```bash

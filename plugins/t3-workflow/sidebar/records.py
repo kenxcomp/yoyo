@@ -117,8 +117,9 @@ def _check_flow(data, path):
     require(isinstance(data.get("pendingGroupConvergence", {}), dict), "invalid pendingGroupConvergence")
 
 
-def _read_directory(directory, check, *, wanted=lambda name: True):
-    """Return ([(name, record)], [(name, error)]). A missing directory holds no records."""
+def _read_directory(directory, check, *, wanted=lambda name: True, limit=None):
+    """Return ([(name, record)], [(name, error)]). A missing directory holds no records. Files after the first
+    `limit` ones are one error."""
     records, errors = [], []
     try:
         if not _present(directory):
@@ -127,6 +128,9 @@ def _read_directory(directory, check, *, wanted=lambda name: True):
         names = sorted(n for n in os.listdir(directory) if n.endswith(".json") and wanted(n))
     except Exception as exc:
         return records, [(directory.name, error_text(exc))]
+    if limit is not None and len(names) > limit:
+        names = names[:limit]
+        errors.append((directory.name, "too many records"))
     for name in names:
         path = directory / name
         try:
@@ -237,8 +241,9 @@ def common_directory(cwd):
     return (Path(cwd) / proc.stdout.rstrip("\n")).resolve(strict=True)
 
 
-def load_repository(cwd):
-    """Read every group, flow record and open command envelope of one repository."""
+def load_repository(cwd, *, limit=None):
+    """Read every group, flow record and open command envelope of one repository. `limit` bounds the files that are
+    read from each directory; the rest is reported as unreadable."""
     result = Repository(str(cwd))
     try:
         result.common = common_directory(cwd)
@@ -254,14 +259,14 @@ def load_repository(cwd):
                 ensure_private_dir(directory)
         except Exception as exc:
             result.unreadable.append((directory.name, error_text(exc)))
-    groups, errors = _read_directory(root / "groups", _check_group)
+    groups, errors = _read_directory(root / "groups", _check_group, limit=limit)
     result.unreadable += errors
     for name, group in groups:
         if result.find(group["groupId"]):
             result.unreadable.append((name, "duplicate groupId"))
         else:
             result.groups.append(group)
-    result.flows, errors = _read_directory(result.common / FLOW_DIR_NAME, _check_flow)
+    result.flows, errors = _read_directory(result.common / FLOW_DIR_NAME, _check_flow, limit=limit)
     result.unreadable += errors
     _join_flows(result)
     for group in result.groups:

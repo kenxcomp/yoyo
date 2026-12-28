@@ -48,8 +48,10 @@ def covers(receipts, category, refs):
     return bool(refs) and seen.issuperset(_keys(refs))
 
 
-def confirm(ctx, source, category, seen):
-    """Record the decisions the user saw. They must be exactly the category's current ones."""
+def confirm(ctx, source, category, seen, *, start=None):
+    """Record the decisions the user saw. They must be exactly the category's current ones.
+
+    `start` is called once under the lock, before the write. It may raise."""
     def check():
         current = view.decision_refs(view.by_category(source.load()).get(category, []))
         if _keys(current) != _keys(seen):
@@ -63,5 +65,7 @@ def confirm(ctx, source, category, seen):
             data = _load(directory, source.session_id)
             data["confirmations"][category] = {"confirmedAt": now_iso(), "decisions": seen}
             schema.validate(data, SCHEMA)
+            if start:
+                start()
             directory.replace(f"{source.session_id}.json", (encode(data) + "\n").encode("utf-8"))
             directory.sync_to_root()
