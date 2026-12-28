@@ -25,6 +25,7 @@ Measured on the contract setup, whose production code equals `d2934cbc` except f
 | `test_retirement_plan_unit.py` | 66 | OK (skipped=1) | 163 |
 | `test_retirement_recovery.py` | 47 | OK | 263 |
 | `test_retirement_shared.py` | 10 | OK | 35 |
+| `test_retirement_unit.py` | 102 | OK | 903 |
 | `test_routing_diagrams.py` | 7 | OK | 1 |
 | `test_settlement.py` | 24 | OK | 205 |
 | `test_settlement_unit.py` | 57 | OK | 303 |
@@ -36,6 +37,6 @@ Measured on the contract setup, whose production code equals `d2934cbc` except f
 | `test_stop_guard.py` | 2 | OK | 24 |
 | `test_transport.py` | 4 | OK | 16 |
 
-`test_retirement_unit.py` was still running when the contract was frozen. Its result is recorded at the end of Stage 2.
+`test_retirement_unit.py` finished shortly after the contract was frozen, on the same commit.
 
 The other suites of `CLAUDE.md` were not part of this baseline.
