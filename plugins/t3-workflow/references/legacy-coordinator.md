@@ -17,7 +17,7 @@ Read this file **ONLY** when operating in **`non-shared-legacy`** mode (`I-3`, `
 
 A `version: 1` task uses the same [machine-wide cap](wip-cap.md) as a grouped one.
 
-1. If `prepare` answers `queued_for_wip_slot`, nothing was recorded or sent. Execute `recovery.hostCall` and `recovery.armCommand` if they are there, or run `t3-flow.py wip arm --unavailable` without schedule tools. Keep your inputs, tell the user the position and end the turn.
+1. If `prepare` answers `queued_for_wip_slot`, nothing was recorded or sent. Execute `recovery.hostCall` and `recovery.armCommand` if they are there, or run `t3-flow.py wip arm --unavailable` once without schedule tools and ignore later calls. Keep your inputs, tell the user the position and end the turn.
 2. On `T3_WIP_WAKE_V1` with this thread as `coordinator`, run `status`, then repeat the same `prepare` command with the same inputs. No new option is needed. Resolve a fresh `HOST` batch only if the old one is no longer valid: the place is kept. An unused offer ends after 10 minutes, and the ticket stays in the queue.
 3. On `T3_WIP_ATTENTION_V1` with this thread as `coordinator`, do the same for a ticket. For `receipt_unconsumed`, `consume` the result of the finished run.
 4. When the user cancels a queued task, run `t3-flow.py wip drop --ticket ID`. Otherwise the ticket gets offers for ever.

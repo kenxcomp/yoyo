@@ -21,7 +21,7 @@ def _group_of(origin):
     return origins.group(origin) if origin["groupId"] else None
 
 
-def _is_settled(group, origin):
+def is_settled(group, origin):
     """The verified settlement proves the end of the whole Worker."""
     return bool((origins.task(group, origin["taskId"]).get("cleanupIntent") or {}).get("settled"))
 
@@ -38,7 +38,7 @@ def _flow_lease(lease, locked):
     record, is_held = origins.locked_flow(origin) if locked and is_reserved else (origins.flow(origin), False)
     group = _group_of(origin)
     is_orphan = lease["orphan"] or bool(group) and origins.is_over(group)
-    if origins.has_ended(record, request) or _is_settled(group, origin):
+    if origins.has_ended(record, request) or is_settled(group, origin):
         return _verdict(lease, "release")
     if origins.holds(record, request):
         return _verdict(lease, "confirm" if is_reserved else "keep", threadId=record.get("thread") or lease["threadId"],
@@ -58,7 +58,7 @@ def _marked_lease(lease, locked):
         group = origins.group(origin)
     if group == origins.UNREADABLE:
         return _verdict(lease, "keep", suspect=True)
-    if _is_settled(group, origin):
+    if is_settled(group, origin):
         return _verdict(lease, "release")
     taken, sent = [], []
     for item in lease["commands"]:
@@ -101,7 +101,7 @@ def _is_forgotten(row):
     if row["request"]:
         return origins.has_ended(origins.flow(row["origin"]), row["request"])
     group = _group_of(row["origin"])
-    return origins.is_over(group) or _is_settled(group, row["origin"])
+    return origins.is_over(group) or is_settled(group, row["origin"])
 
 
 def examine(registry, *, locked=False, wanted=lambda origin: True):

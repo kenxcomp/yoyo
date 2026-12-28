@@ -43,7 +43,7 @@ def recovery(registry, now, *, calls=False):
     answer = {"state": state, "armId": arm_id}
     if state == allocator.UNAVAILABLE:
         answer["warning"] = "wake_recovery_unavailable"
-    if calls and state == allocator.ARMING:
+    if calls and state in (allocator.ARMING, allocator.UNAVAILABLE):
         answer.update(hostCall=schedule_call(arm_id),
                       armCommand=f"{transport.flow_cli_prefix()} wip arm --arm {shlex.quote(arm_id)}")
     return answer
@@ -102,7 +102,6 @@ def acknowledge(wake_id, target):
     with storage.transaction() as registry:
         if registry is not None:
             allocator.acknowledge(registry, wake_id, target)
-            allocator.end_wait(registry)
 
 
 def send(registry, wakes, *, no_send=False):
@@ -154,7 +153,6 @@ class Note:
             created = [row["wakeId"] for row in registry["wakes"] if row["wakeId"] not in known]
             if created:
                 allocator.ensure_arm(registry, now)
-            allocator.end_wait(registry)
         self.wakes += created
         return result
 

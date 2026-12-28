@@ -132,44 +132,59 @@ class Gate:
 def check(note, folder, group, entry, *, repository=None):
     """The last step before a launch or send of this command leaves the machine's control (I-11).
 
-    It takes only the registry lock. A command without an admission was sent before the cap existed and stays valid.
+    False when the command is over. One without an admission was sent before the cap existed and stays valid.
     """
-    admission = entry.get("wipAdmission")
-    if not admission:
-        return
-    command_id, task = entry["commandId"], origins.task(group, entry["taskId"])
-
-    def change(registry, now):
-        lease, end = allocator.find_lease(registry, admission), allocator.ended_of(registry, admission)
-        if end and command_id in end["commands"]:
-            return None
-        item = next((row for row in lease["commands"] if row["commandId"] == command_id), None) if lease else None
-        if item and not item["pending"]:
-            return None
-        if item:
-            item["pending"] = False
-            lease["threadId"] = lease["threadId"] or task.get("workerThreadId")
-            if all(not row["pending"] for row in lease["commands"]):
-                allocator.confirm(lease)
-            return True
-        ends = {name for row in registry["ended"] for name in row["commands"] if row["origin"]["groupId"] == group["groupId"]}
-        # After a loss every sent command of the task may still run.
-        commands = [_item(group, name, row["op"], row.get("sendIntentBy"), pending=False)
-                    for name, row in group["commands"].items()
-                    if row.get("taskId") == entry["taskId"] and row.get("op") in OPS and row.get("sendIntentAt")
-                    and row.get("status") != "rejected" and name not in ends]
-        is_direct = task.get("transportMode") == DIRECT
-        work = _work(folder, group, entry, DIRECT if is_direct else CROSS, repository)
-        lease = allocator.recount(registry, work, flow._limits(), now, admission_id=admission, request=None, commands=commands)
-        lease["threadId"] = task.get("workerThreadId")
+    if not entry.get("wipAdmission"):
         return True
-    note.update(change, create=True)
+    command_id, origin = entry["commandId"], origins.of_group(folder, group, entry["taskId"])
+
+    def ended(registry):
+        return {name for row in registry["ended"] for name in row["commands"] if row["origin"]["groupId"] == group["groupId"]}
+
+    def confirm(registry, source):
+        if command_id in ended(registry):
+            return False
+        lease = allocator.lease_of(registry, origin)
+        item = next((row for row in lease["commands"] if row["commandId"] == command_id), None) if lease else None
+        if item is None:
+            return None
+        if not item["pending"]:
+            return False
+        item["pending"] = False
+        lease["threadId"] = lease["threadId"] or origins.task(source, entry["taskId"]).get("workerThreadId")
+        if all(not row["pending"] for row in lease["commands"]):
+            allocator.confirm(lease)
+        return True
+
+    def live():
+        current = origins.group(origin)
+        is_live = (origins.is_open(current) and _may_run(origins.command(current, command_id))
+                   and not recovery.is_settled(current, origin))
+        return current if is_live else None
+
+    def fill(registry, now, current):
+        task = origins.task(current, entry["taskId"])
+        work = _work(folder, group, entry, DIRECT if task.get("transportMode") == DIRECT else CROSS, repository)
+        lease = allocator.lease_of(registry, origin) or allocator.recount(
+            registry, work, flow._limits(), now, admission_id=entry["wipAdmission"], request=None, commands=[])
+        # After a loss every sent command of the task may still run.
+        known = ended(registry) | {row["commandId"] for row in lease["commands"]}
+        lease["commands"] += [_item(group, name, row["op"], row.get("sendIntentBy"), pending=False)
+                              for name, row in current["commands"].items()
+                              if row.get("taskId") == entry["taskId"] and _may_run(row) and name not in known]
+        lease.update(revision=lease["revision"] + 1, threadId=lease["threadId"] or task.get("workerThreadId"))
+        return True
+    return flow.ensure(note, group, origin, confirm=confirm, live=live, fill=fill)
+
+
+def _may_run(entry):
+    return entry.get("op") in OPS and bool(entry.get("sendIntentAt")) and entry.get("status") != "rejected"
 
 
 def before_payload(folder, group, entry, answer, *, repository):
     """`worker-launch` and `worker-send`: count, then return the call. A refusal returns no call."""
     note = delivery.Note()
-    check(note, str(folder), group, entry, repository=repository)
+    flow.require_open(check(note, str(folder), group, entry, repository=repository))
     return note.attach(answer)
 
 
@@ -210,7 +225,7 @@ def prepare_direct(repo, *, group_id, command_id, dispatcher_thread, epoch, work
                 command.update(sendIntentAt=now_iso(), sendIntentBy=dispatcher_thread)
     except Waiting as waiting:
         return gate.note.attach(waiting.answer)
-    check(gate.note, gate.folder, group, command)
+    flow.require_open(check(gate.note, gate.folder, group, command))
     return gate.note.attach(ready)
 
 
@@ -227,7 +242,9 @@ def _check_dispatched(folder, group, command):
             return
         is_sent = (record.get("authorizedBy") or {}).get("commandId") == name or any(
             row.get("authorizedCommandId") == name for row in record.get("history") or [])
-        is_managed = bool(record.get("wipAdmission"))
+        # The approval itself starts the run, so the run before it says nothing.
+        is_managed = (flow.is_counted({**record, "authorized": True}, 1) if command["op"] == "plan.approve"
+                      else bool(record.get("wipAdmission")))
     else:
         is_sent = bool(command.get("sendIntentAt"))
         is_managed = any(row.get("taskId") == task_id and row.get("wipAdmission") for row in group["commands"].values())

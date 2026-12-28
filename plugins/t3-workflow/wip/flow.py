@@ -6,7 +6,7 @@ two of them leaves a counted reservation, which the same request takes over and 
 from communication.state import common
 from policy.preferences import read_wip_limits
 
-from . import Waiting, allocator, delivery, origins, projection, recovery, storage
+from . import Waiting, allocator, delivery, failure, origins, projection, recovery, storage
 
 MODES = {1: "v1", 2: "local-v2"}
 
@@ -70,7 +70,8 @@ class Gate:
             if self.found:
                 recovery.apply(registry, self.found)
             lease = allocator.lease_of(registry, work["origin"])
-            if lease and lease["state"] == "active" and origins.has_ended(record, lease["request"]):
+            if lease and origins.has_ended(record, lease["request"]):
+                # The place was used, whether or not its send was ever confirmed. The oldest ticket comes first.
                 allocator.release(registry, lease)
                 lease = None
             if lease:
@@ -108,40 +109,88 @@ class Gate:
 
     def confirm(self, record):
         """The lease check before the payload of a new or repeated request (I-11). A failure withholds the payload."""
-        count(self.note, self.repo, record, group=self.group)
+        require_open(count(self.note, self.repo, record, group=self.group))
 
 
-def count(note, repo, record, *, group=None, thread=None, run=None):
+def ensure(note, record, origin, *, confirm, live, fill):
+    """Whether a sent request has its place or its observed end. False when its record has it no longer open (I-11).
+
+    `confirm(registry, record)` is None without the request, otherwise whether it changed something. `live()` reads the
+    origin record again, or answers None. `fill(registry, now, record)` counts the request.
+    """
+    for _attempt in range(3):
+        seen = None  # The state of the registry in which the request had no place.
+
+        def known(registry, _now):
+            nonlocal seen
+            changed = confirm(registry, record)
+            if changed is None:
+                seen = registry["generation"], registry["revision"]
+            return changed or None
+        note.update(known, create=True)
+        if seen is None:
+            return True
+        # `record` can be old. A release follows the commit of its end, so this reading shows an end that took the place.
+        current = live()
+        if current is None:
+            return False
+        is_filled = False
+
+        def change(registry, now):
+            nonlocal is_filled
+            if (registry["generation"], registry["revision"]) != seen:
+                return None  # A later request may have come in since the reading.
+            is_filled = True
+            return fill(registry, now, current)
+        note.update(change)
+        if is_filled:
+            if live() is None:  # It ended during the change, and its own release found nothing yet.
+                recovery.refresh(note, origin["common"], task=origin["taskId"], scope=origin["scope"])
+                return False
+            return True
+    raise failure("wip_registry_busy", "repeat the command")
+
+
+def require_open(is_open):
+    if not is_open:
+        raise failure("wip_request_closed", "the record no longer shows this request as open")
+
+
+def count(note, repo, record, *, group=None):
     """Ensure that the admission of a committed record is counted, and store its thread and run."""
-    admission, command = record.get("wipAdmission"), record["command"]
+    admission, request = record.get("wipAdmission"), record["command"]["request"]
     if not admission:
-        return
-    request = command["request"]
+        return True
     if origins.has_ended(record, request):
-        return  # A repeated `bind` after the result. The task may already wait with its next request.
-    work = work_of(repo, record, command, group=group, command_id=(record.get("authorizedBy") or {}).get("commandId"))
+        return False
+    work = work_of(repo, record, record["command"], group=group,
+                   command_id=(record.get("authorizedBy") or {}).get("commandId"))
 
-    def change(registry, now):
+    def bind(lease, source):
+        known = {"threadId": source.get("thread") or lease["threadId"], "runId": source.get("run") or lease["runId"]}
+        if lease["state"] == "active" and known.items() <= lease.items():
+            return False
+        allocator.confirm(lease)
+        lease.update(known)
+        return True
+
+    def confirm(registry, source):
         lease, end = allocator.find_lease(registry, admission), allocator.ended_of(registry, admission)
         if end and end["request"] == request:
-            return None
-        if lease is None or lease["request"] != request:
-            if allocator.lease_of(registry, work["origin"]) or allocator.ticket_of(registry, work["origin"]):
-                return None  # A task has one request at a time, so a later one has replaced this one since `record` was read.
-            recounted.append(request)
-            lease = allocator.recount(registry, work, _limits(), now, admission_id=admission, request=request,
-                                      commands=commands_of(work, pending=False))
-        elif lease["state"] == "active" and thread in (None, lease["threadId"]) and run in (None, lease["runId"]):
-            return None
-        else:
-            allocator.confirm(lease)
-        lease.update(threadId=thread or record.get("thread"), runId=run or record.get("run"))
-        return True
-    recounted = []
-    note.update(change, create=True)
-    if recounted:
-        # The result can have been consumed after `record` was read. The committed record decides.
-        finished(note, repo, coordinator=record["coordinator"], task=record["task"])
+            return False
+        return bind(lease, source) if lease and lease["request"] == request else None
+
+    def live():
+        current = origins.flow(work["origin"])
+        return current if origins.holds(current, request) else None
+
+    def fill(registry, now, current):
+        lease = allocator.recount(registry, work, _limits(), now, admission_id=admission, request=request,
+                                  commands=commands_of(work, pending=False))
+        if lease:
+            bind(lease, current)
+        return lease
+    return ensure(note, record, work["origin"], confirm=confirm, live=live, fill=fill)
 
 
 def _limits():
@@ -152,7 +201,7 @@ def _limits():
 
 
 def bound(note, repo, record, *, group=None):
-    note.attempt(count, note, repo, record, group=group, thread=record.get("thread"), run=record.get("run"))
+    note.attempt(count, note, repo, record, group=group)
 
 
 def finished(note, repo, *, coordinator, task):

@@ -45,7 +45,6 @@ def _arm(args):
             outcome = "armed" if allocator.confirm_arm(registry, args.arm, now) else "foreign_arm"
         else:
             allocator.mark_unavailable(registry, now)
-            allocator.end_wait(registry)
             outcome = allocator.registration(registry, now)
         return {"outcome": outcome, "recovery": delivery.recovery(registry, now)}
 

@@ -25,8 +25,7 @@ def registration(registry, now):
     if recovery["armId"] is None:
         return IDLE
     if recovery["unavailable"]:
-        # Another host may have the tools, so the mark is not for ever.
-        return STALE if now - (recovery["createdAt"] or 0) > STALE_SECONDS else UNAVAILABLE
+        return UNAVAILABLE
     if recovery["confirmedAt"] is None:
         return ARMING
     return STALE if now - max(recovery["confirmedAt"], recovery["tickAt"] or 0) > STALE_SECONDS else ARMED
@@ -40,9 +39,9 @@ def ensure_arm(registry, now):
 
 
 def mark_unavailable(registry, now):
-    """The host that was asked to arm has no schedule tools. Any other registration stays as it is."""
+    """The host that was asked to arm has no schedule tools. Another one may have them, so this only warns."""
     if registration(registry, now) == ARMING:
-        registry["recovery"].update(unavailable=True, createdAt=now)
+        registry["recovery"]["unavailable"] = True
 
 
 def confirm_arm(registry, arm_id, now, *, tick=False):
@@ -70,12 +69,6 @@ def retire(registry):
     if arm_id is not None:
         registry["recovery"].update(armId=None, createdAt=None, confirmedAt=None, tickAt=None, unavailable=False)
     return arm_id
-
-
-def end_wait(registry):
-    """The last step of a change: the unavailable mark ends with the wait it was made for."""
-    if registry["recovery"]["unavailable"] and not has_obligation(registry):
-        retire(registry)
 
 
 # ---- capacity ----
@@ -295,13 +288,9 @@ def confirm(lease):
 
 
 def recount(registry, work, limits, now, *, admission_id, request, commands):
-    """Count a request again that may already run, also above the ceiling (I-11)."""
-    old = lease_of(registry, work["origin"])
-    if old:
-        release(registry, old)
-    ticket = ticket_of(registry, work["origin"])
-    if ticket:
-        drop_ticket(registry, ticket)
+    """Count a request again that may already run, also above the ceiling (I-11). It only fills an empty place."""
+    if lease_of(registry, work["origin"]):
+        return None
     lease = _lease(registry, work, admission_id=admission_id, sequence=_sequence(registry), state="active", request=request,
                    commands=commands, ticket=None, now=now)
     registry["leases"].append(lease)

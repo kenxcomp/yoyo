@@ -187,15 +187,21 @@ class Allocation(unittest.TestCase):
         machine.tick()
         self.assertFalse(extra["excess"])
 
-    def test_a_recount_takes_the_wakes_of_the_old_lease(self):
-        machine = Machine()
-        old = machine.ask(work("t1"))
-        allocator.attention(machine.registry, old, machine.now)
-        self.assertEqual(len(machine.registry["wakes"]), 1)
-        allocator.recount(machine.registry, work("t1"), machine.limits, machine.now, admission_id="wip-new", request="r2",
-                          commands=[])
-        storage.check(machine.registry)
-        self.assertEqual([row["admissionId"] for row in machine.registry["leases"]], ["wip-new"])
+    def test_a_recount_never_removes_a_row(self):
+        for label, bounds, holders in (("a lease and its wake", OPEN, ["t1"]), ("a ticket", limits(1), ["t0", "t1"])):
+            with self.subTest(label):
+                machine = Machine(bounds)
+                for name in holders:
+                    machine.ask(work(name))
+                allocator.attention(machine.registry, machine.registry["leases"][0], machine.now)
+                before = deepcopy(machine.registry)
+                counted = allocator.recount(machine.registry, work("t1"), machine.limits, machine.now,
+                                            admission_id="wip-new", request="r2", commands=[])
+                storage.check(machine.registry)
+                self.assertEqual({name: machine.registry[name] for name in ("tickets", "wakes")},
+                                 {name: before[name] for name in ("tickets", "wakes")})
+                self.assertEqual(machine.registry["leases"], before["leases"] + ([counted] if counted else []))
+                self.assertEqual(counted is None, label.startswith("a lease"))
 
     def test_an_unsent_reservation_returns_with_its_sequence(self):
         machine = Machine(limits(1))
@@ -276,8 +282,7 @@ class Registration(unittest.TestCase):
             ("confirmed", {"armId": "a", "confirmedAt": NOW - stale}, "armed"),
             ("silent", {"armId": "a", "confirmedAt": NOW - stale - 1}, "stale"),
             ("a late tick", {"armId": "a", "confirmedAt": NOW - 9 * stale, "tickAt": NOW - 1}, "armed"),
-            ("no schedule tools", {"armId": "a", "createdAt": NOW - stale, "unavailable": True}, "unavailable"),
-            ("no schedule tools for long", {"armId": "a", "createdAt": NOW - stale - 1, "unavailable": True}, "stale"),
+            ("no schedule tools", {"armId": "a", "createdAt": NOW - 9 * stale, "unavailable": True}, "unavailable"),
         ):
             with self.subTest(label):
                 registry = storage.empty()
@@ -308,10 +313,11 @@ class Registration(unittest.TestCase):
         self.assertIn(arm_id, args["prompt"])
         self.assertIs(args["bindToCurrentThread"], False)
         self.assertNotIn("hostCall", delivery.recovery(registry, NOW))
+        allocator.mark_unavailable(registry, NOW)
+        self.assertEqual(delivery.recovery(registry, NOW, calls=True),
+                         {**shown, "state": "unavailable", "warning": "wake_recovery_unavailable"})
         allocator.confirm_arm(registry, arm_id, NOW)
-        self.assertNotIn("hostCall", delivery.recovery(registry, NOW, calls=True))
-        registry["recovery"]["unavailable"] = True
-        self.assertEqual(delivery.recovery(registry, NOW, calls=True)["warning"], "wake_recovery_unavailable")
+        self.assertEqual(delivery.recovery(registry, NOW, calls=True), {"state": "armed", "armId": arm_id})
 
 
 class ReleasePredicate(unittest.TestCase):

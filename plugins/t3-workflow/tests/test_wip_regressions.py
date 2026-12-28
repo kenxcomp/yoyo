@@ -1,23 +1,162 @@
 """Edge cases of the machine-wide cap that a review found. Each test names the behavior that was wrong."""
+from contextlib import contextmanager
+import fcntl
 import json
 from unittest.mock import patch
 
 from sidebar_support import DISPATCHER, WORKER
 from wip_support import CodingFixture, MarkedFixture
 from communication import group_commands
-from wip import delivery, flow, marked
+from communication.state import common
+from wip import delivery, flow, marked, origins, storage
+
+REJECTED = ("--status", "rejected", "--error", "user_confirmed_absent: fixture")
+MISSED_SWEEP = """
+import runpy, sys
+from pathlib import Path
+script, *args = sys.argv[1:]
+sys.path.insert(0, str(Path(script).resolve().parents[1]))
+from wip import flow
+flow.Gate.sweep = lambda gate: None
+sys.argv = [script, *args]
+runpy.run_path(script, run_name="__main__")
+"""
+
+
+class LateChecks:
+    """A check with a record that was read before the request ended."""
+
+    def lose_registry(self):
+        for name in ("registry.json", "registry.mirror.json"):
+            (self.registry / name).unlink()
+        self.outcome(self.flow("wip", "repair", "--accept-lost-registry"), "reset")
+
+    @contextmanager
+    def untouched(self):
+        """No write at all: a later repair of a wrong first write would hide it."""
+        def files():
+            return {name: ((self.registry / name).stat().st_ino, (self.registry / name).read_bytes())
+                    for name in ("registry.json", "registry.mirror.json")}
+        before = files()
+        yield json.loads(before["registry.json"][1])
+        self.assertEqual(files(), before)
+
+    @contextmanager
+    def busy(self, path):
+        """Another process holds the lock of the record. The check reads without it."""
+        with path.with_suffix(".lock").open("rb") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+
+    @contextmanager
+    def after_readings(self, kind, *steps):
+        """Run one step after each reading of the origin record, before the check uses the reading."""
+        read, waiting = getattr(origins, kind), list(steps)
+
+        def reading(origin):
+            record = read(origin)
+            if waiting:
+                waiting.pop(0)()
+            return record
+        with patch.object(origins, kind, reading):
+            yield
+        self.assertEqual(waiting, [])
+
+    def change_registry(self):
+        with storage.transaction() as registry:
+            registry["sequence"] += 1
+
+
+class LateFlowChecks(LateChecks, CodingFixture):
+    def record(self):
+        return json.loads((self.repo / ".git/t3-flow-v1" / self.flow_origin()).read_bytes())
+
+    def late(self, name, record):
+        """The delayed `bind` and the delayed payload check of an ended request."""
+        with self.request_context(name):
+            with self.subTest("bind"), self.untouched():
+                note = delivery.Note(no_send=True)
+                flow.bound(note, self.repo, record)
+                self.assertIsNone(note.answer())
+            with self.subTest("payload"), self.untouched(), self.assertRaisesRegex(ValueError, "wip_request_closed"):
+                flow.Gate(self.repo).confirm(record)
+
+    def test_a_late_check_leaves_every_other_place_alone(self):
+        self.cap(1)
+        for name in ("first", "second"):
+            self.request(name)
+        self.start("first", bind=True)
+        ticket = self.queued(self.start("second"), 1)
+        with self.request_context("first"):
+            record = self.record()
+            paused = self.pause()
+            args = self.continuation(paused)
+        self.wake(paused, ticket, "dispatcher-second")
+        with self.subTest("another task holds an offer"):
+            with self.untouched() as registry:
+                self.assertEqual((len(registry["leases"]), bool(registry["tickets"][0]["offer"])), (0, True))
+            self.late("first", record)
+        self.start("second", bind=True)
+        with self.request_context("first"):
+            ticket = self.queued(self.flow(*args), 1)
+        with self.subTest("the next request waits"):
+            self.late("first", record)
+        self.wake(self.finish_run("second"), ticket, "dispatcher-first")
+        with self.request_context("first"):
+            self.assertIn("clientRequestId", self.flow(*args))
+        with self.subTest("the next request runs"):
+            self.late("first", record)
+
+    def test_an_open_request_is_counted_after_a_loss(self):
+        self.request("lost")
+        first = self.start("lost")
+        with self.request_context("lost"):
+            record = self.record()
+            path = self.repo / ".git/t3-flow-v1" / self.flow_origin()
+        self.lose_registry()
+        with self.subTest("the record is in use"), self.busy(path), self.request_context("lost"):
+            flow.Gate(self.repo).confirm(record)
+            self.used(1)
+        self.lose_registry()
+        with self.subTest("a repeated payload"):
+            self.assertEqual(self.retry("lost"), first)
+            self.assertEqual([row["admissionId"] for row in self.inspect()["leases"]], [record["wipAdmission"]])
+        self.lose_registry()
+        with self.subTest("the binding"), self.request_context("lost"):
+            self.bind()
+            lease, = self.inspect()["leases"]
+            self.assertEqual((lease["admissionId"], lease["threadId"], lease["runId"]),
+                             (record["wipAdmission"], "worker-A", "run-A"))
+
+    def test_a_change_during_the_reading_repeats_the_check(self):
+        self.request("lost")
+        self.start("lost")
+        with self.request_context("lost"):
+            record = self.record()
+            self.lose_registry()
+            with self.subTest("every time"), self.after_readings("flow", *[self.change_registry] * 3):
+                with self.assertRaisesRegex(ValueError, "wip_registry_busy"):
+                    flow.Gate(self.repo).confirm(record)
+            self.used(0)
+            with self.subTest("once"), self.after_readings("flow", self.change_registry):
+                flow.Gate(self.repo).confirm(record)
+            self.used(1)
+
+    def test_an_end_during_the_count_is_released_again(self):
+        self.request("lost")
+        self.start("lost", bind=True)
+        with self.request_context("lost"):
+            record = self.record()
+            self.lose_registry()
+            with self.after_readings("flow", self.pause), self.assertRaisesRegex(ValueError, "wip_request_closed"):
+                flow.Gate(self.repo).confirm(record)
+        self.used(0)
 
 
 class Replays(CodingFixture):
     def counted(self):
         registry = json.loads((self.registry / "registry.json").read_bytes())
         return {name: registry[name] for name in ("leases", "tickets", "sequence")}
-
-    def edit_registry(self, change):
-        registry = json.loads((self.registry / "registry.json").read_bytes())
-        change(registry)
-        for name in ("registry.mirror.json", "registry.json"):
-            (self.registry / name).write_text(json.dumps(registry), encoding="utf-8")
 
     def test_a_replayed_bind_of_an_ended_request_counts_nothing(self):
         self.cap(1)
@@ -46,40 +185,43 @@ class Replays(CodingFixture):
         with self.request_context("first"):
             self.assertIn("clientRequestId", self.flow(*args))
 
-    def test_a_late_bind_leaves_the_next_request_alone(self):
-        self.cap(1)
-        for name in ("first", "second"):
-            self.request(name)
-        self.start("first", bind=True)
-        self.queued(self.start("second"), 1)
-        with self.request_context("first"):
-            path, = (self.repo / ".git/t3-flow-v1").glob(self.flow_origin())
-            bound = json.loads(path.read_bytes())
-            args = self.continuation(self.pause())
+    def test_an_ended_reservation_is_no_place_for_the_next_request(self):
+        """Its confirmation and its release were both missed, also by the sweep before the next request."""
+        for label, older in (("an older ticket", True), ("a lowered ceiling", False)):
+            with self.subTest(label):
+                case = Replays()
+                try:
+                    case.setUp()
+                    case.end_an_unconfirmed_reservation(older)
+                finally:
+                    case.doCleanups()
 
-        def count_late():
-            before = self.counted()
-            with self.request_context("first"):
-                flow.bound(delivery.Note(no_send=True), self.repo, bound)
-            self.assertEqual(self.counted(), before)
-        self.start("second", bind=True)
+    def end_an_unconfirmed_reservation(self, older):
+        self.cap(1 if older else 2)
+        for name in ("holder", "older"):
+            self.request(name)
+        if not older:
+            self.start("holder", bind=True)
+        self.request("first")
         with self.request_context("first"):
-            ticket = self.queued(self.flow(*args), 1)
-        with self.subTest("the next request waits"):
-            count_late()
-        with self.request_context("second"):
-            other = (self.repo, json.loads(((self.repo / ".git/t3-flow-v1") / self.flow_origin()).read_bytes()))
-        self.wake(self.finish_run("second"), ticket, "dispatcher-first")
+            self.expect_crash(self.flow_origin(), "after", *self.initial_args)
+            record = json.loads((self.repo / ".git/t3-flow-v1" / self.flow_origin()).read_bytes())
+            self.payload = {"clientRequestId": record["command"]["request"]}
+        if older:
+            # Its sweep ran before the first request was committed.
+            with self.request_context("older"):
+                ticket = self.queued(self.answer(self.wrapped(MISSED_SWEEP, [], *self.initial_args), "older request"), 1)
+        self.cap(1)
         with self.request_context("first"):
-            self.assertIn("clientRequestId", self.flow(*args))
-        with self.subTest("the next request runs"):
-            count_late()
-        with self.subTest("a later request holds the place"):
-            self.edit_registry(lambda registry: registry["leases"][0]["ref"].update(request="a-request-in-between"))
-            count_late()
-        with self.subTest("nothing follows"):
-            flow.bound(delivery.Note(no_send=True), *other)
-            self.assertEqual([row["taskId"] for row in self.inspect()["leases"]], ["first"])
+            (self.registry / "registry.json").write_bytes(b"damaged")
+            self.bind()
+            args = self.continuation(self.pause())
+            self.outcome(self.flow("wip", "repair"), "restored")
+            self.assertEqual([row["state"] for row in self.inspect()["leases"] if row["taskId"] == "first"], ["reserved"])
+            answer = self.queued(self.answer(self.wrapped(MISSED_SWEEP, [], *args), "the next request"), 2 if older else 1)
+        if older:
+            self.wake(answer, ticket, "dispatcher-older")
+        self.used(1)
 
 
 class NoSend(CodingFixture):
@@ -128,12 +270,112 @@ class NoSend(CodingFixture):
         self.assertFalse(self.log.exists(), "--no-send must make no host call")
 
 
-class MarkedLeases(MarkedFixture):
-    def lose_registry(self):
-        for name in ("registry.json", "registry.mirror.json"):
-            (self.registry / name).unlink()
-        self.outcome(self.flow("wip", "repair", "--accept-lost-registry"), "reset")
+class LateMarkedChecks(LateChecks, MarkedFixture):
+    def stale(self, gid, command):
+        """The arguments of a check, as they were read now."""
+        group = self.group(gid)
+        return str(common(self.repo)), group, group["commands"][command]
 
+    def late(self, stale):
+        with self.subTest("after the commit"), self.untouched():
+            note = delivery.Note(no_send=True)
+            marked.check(note, *stale)
+            self.assertIsNone(note.answer())
+        with self.subTest("payload"), self.untouched(), self.assertRaisesRegex(ValueError, "wip_request_closed"):
+            marked.before_payload(*stale, {"outcome": "ready"}, repository=None)
+
+    def test_a_late_check_leaves_every_other_place_alone(self):
+        self.cap(1)
+        gid = self.source()
+        launch = self.direct(gid)
+        self.outcome(self.prepare_direct(gid, launch), "ready")
+        stale = self.stale(gid, launch)
+        older = self.direct(gid, "older", task="older")
+        ticket = self.queued(self.prepare_direct(gid, older), 1, stage=None)
+        self.wake(self.finish(gid, launch, *REJECTED), ticket, DISPATCHER)
+        with self.subTest("another task holds an offer"):
+            self.late(stale)
+        self.outcome(self.prepare_direct(gid, older), "ready")
+        again = self.direct(gid, "direct-again")
+        ticket = self.queued(self.prepare_direct(gid, again), 1, stage=None)
+        with self.subTest("the next command waits"):
+            self.late(stale)
+        self.wake(self.finish(gid, older, *REJECTED), ticket, DISPATCHER)
+        self.outcome(self.prepare_direct(gid, again), "ready")
+        with self.subTest("the next command runs"):
+            self.late(stale)
+
+    def live_launch(self, gid):
+        """A bound direct launch, and the pages that show its run."""
+        launch = self.direct(gid)
+        ready = self.outcome(self.prepare_direct(gid, launch), "ready")
+        self.bind_worker(gid, task="task-b")
+        message = self.message(ready["marker"])
+        return launch, self.file(self.pages([message], self.worktree, project="project-a", runs={1: "running"},
+                                            status="running", activeRunId=message["runId"]))
+
+    def test_a_late_check_of_a_rejected_steer_keeps_the_live_launch(self):
+        gid = self.source()
+        launch, live = self.live_launch(gid)
+        steer = self.choice(gid, launch, "task.steer")
+        self.outcome(self.prepare_direct(gid, steer, "--worker-read", live), "ready")
+        stale = self.stale(gid, steer)
+        self.finish(gid, steer, *REJECTED)
+        self.assertEqual(self.lease(launch)["commands"], [launch])
+        self.late(stale)
+
+    def test_a_rejection_before_the_payload_check_returns_no_marker(self):
+        gid = self.source()
+        launch, check = self.direct(gid), marked.check
+
+        def check_late(*args, **kwargs):
+            self.finish(gid, launch, *REJECTED)
+            return check(*args, **kwargs)
+        with patch.object(marked, "check", check_late), self.assertRaisesRegex(ValueError, "wip_request_closed"):
+            marked.prepare_direct(self.repo, group_id=gid, command_id=launch, dispatcher_thread=DISPATCHER, epoch=1)
+        self.used(0)
+
+    def test_a_command_joins_the_newer_lease_after_a_loss(self):
+        gid = self.source()
+        launch, _live = self.live_launch(gid)
+        self.lose_registry()
+        steer = self.choice(gid, launch, "task.steer")
+        self.outcome(self.prepare_direct(gid, steer), "ready")
+        newer = self.lease(steer)
+        self.assertEqual(newer["commands"], [steer])
+        path = origins.group_path(origins.of_group(*self.stale(gid, launch)[:2], "task-b"))
+        with self.busy(path):
+            marked.before_payload(*self.stale(gid, launch), {}, repository=None)
+        joined = self.lease(launch)
+        self.assertEqual((joined["admissionId"], joined["commands"]), (newer["admissionId"], [steer, launch]))
+        self.used(1)
+
+    def test_an_end_observed_during_the_reading_is_respected(self):
+        gid = self.source()
+        launch, _live = self.live_launch(gid)
+        self.lose_registry()
+        stale = self.stale(gid, launch)
+
+        def count_and_end():
+            marked.check(delivery.Note(no_send=True), *stale)
+            self.outcome(self.deleted_observation(self.lease(launch)), "released")
+        with self.after_readings("group", count_and_end):
+            marked.check(delivery.Note(no_send=True), *stale)
+        self.used(0)
+
+    def test_a_rejection_during_the_count_is_released_again(self):
+        gid = self.source()
+        launch = self.direct(gid)
+        self.outcome(self.prepare_direct(gid, launch), "ready")
+        self.lose_registry()
+        stale = self.stale(gid, launch)
+        with self.after_readings("group", lambda: self.finish(gid, launch, *REJECTED)):
+            with self.assertRaisesRegex(ValueError, "wip_request_closed"):
+                marked.before_payload(*stale, {}, repository=None)
+        self.used(0)
+
+
+class MarkedLeases(LateChecks, MarkedFixture):
     def test_a_decision_after_a_completed_launch_frees_the_place(self):
         self.cap(1)
         gid = self.source()
@@ -213,39 +455,60 @@ class Unavailable(CodingFixture):
         self.cap(1)
         self.fill(1, bind_first=True)
 
-    def armed_anew(self, answer, *known):
-        self.assertEqual(answer["recovery"]["state"], "arming")
-        self.assertIn("hostCall", answer["recovery"])
-        self.assertNotIn(answer["recovery"]["armId"], known)
-
-    def test_the_mark_ends_with_its_wait(self):
+    def test_the_mark_warns_and_hides_no_call(self):
+        """The first host has no schedule tools, the second one has them."""
         for name in ("waiter", "later"):
             self.request(name)
         first = self.queued(self.start("waiter"), 1)
-        marked_answer = self.outcome(self.flow("wip", "arm", "--unavailable"), "unavailable")
-        self.assertEqual(marked_answer["recovery"]["warning"], "wake_recovery_unavailable")
-        self.wake(self.finish_run("holder-0"), first, "dispatcher-waiter")
-        self.assertEqual(self.inspect()["recovery"]["state"], "unavailable", "the offer still waits")
-        self.start("waiter")
-        self.assertEqual(self.inspect()["recovery"], {"state": "idle", "armId": None})
-        self.armed_anew(self.queued(self.start("later"), 1), first["recovery"]["armId"])
+        call, arm = first["recovery"]["hostCall"], first["recovery"]["armId"]
+        for seconds in (0, 1000, 3800):
+            with self.subTest(seconds=seconds):
+                answer = self.outcome(self.clock(seconds, "wip", "arm", "--unavailable"), "unavailable")
+                self.assertEqual(answer["recovery"]["warning"], "wake_recovery_unavailable")
+                with self.request_context("later"):
+                    shown = self.queued(self.clock(seconds, *self.initial_args), 2)["recovery"]
+                self.assertEqual((shown["state"], shown["armId"], shown["hostCall"]), ("unavailable", arm, call))
+                self.assertEqual(shown["warning"], "wake_recovery_unavailable")
+                self.assertIn(arm, shown["armCommand"])
+        released = self.finish_run("holder-0")
+        self.wake(released, first, "dispatcher-waiter")
+        self.assertEqual(released["wip"]["recovery"]["hostCall"], call)
+        armed = self.outcome(self.flow("wip", "arm", "--arm", arm), "armed")
+        self.assertEqual(armed["recovery"], {"state": "armed", "armId": arm})
+        self.outcome(self.flow("wip", "arm", "--unavailable"), "armed")
+        self.assertNotIn("hostCall", self.queued(self.start("later"), 2)["recovery"])
 
     def test_without_a_wait_nothing_is_marked(self):
         self.assertEqual(self.flow("wip", "arm", "--unavailable"),
                          {"outcome": "idle", "recovery": {"state": "idle", "armId": None}})
-        self.request("waiter")
-        self.armed_anew(self.queued(self.start("waiter"), 1))
 
-    def test_the_mark_expires(self):
-        self.request("waiter")
-        arm = self.queued(self.start("waiter"), 1)["recovery"]["armId"]
-        self.clock(1000, "wip", "arm", "--unavailable")
-        self.assertEqual(self.clock(3000, "wip", "arm", "--unavailable")["outcome"], "unavailable")
-        self.assertEqual(self.clock(3600, "wip", "inspect")["recovery"]["state"], "unavailable")
-        self.assertEqual(self.clock(3800, "wip", "inspect")["recovery"]["state"], "stale")
-        self.outcome(self.clock(3800, "wip", "arm", "--unavailable"), "stale")
-        with self.request_context("waiter"):
-            self.armed_anew(self.queued(self.clock(3800, *self.initial_args), 1), arm)
+
+class PlanApproval(CodingFixture):
+    def test_a_counted_approval_completes_only_after_its_dispatch(self):
+        self.cap(1)
+        self.fill(1, bind_first=True)
+        self.request("plan", tier="single-track", authorized=False)
+        self.start("plan", bind=True)
+        with self.request_context("plan"):
+            args = self.approval()
+            complete = ["group", "complete", *self.group_flags("continue"), "--no-send"]
+            with self.subTest("before prepare"):
+                self.failure(self.raw("t3-flow.py", *complete), "wip_dispatch_missing")
+            ticket = self.queued(self.flow(*args), 1)
+            with self.subTest("while it waits"):
+                self.failure(self.raw("t3-flow.py", *complete), "wip_dispatch_missing")
+        self.wake(self.finish_run("holder-0"), ticket, "dispatcher-plan")
+        with self.request_context("plan"):
+            self.assertIn("clientRequestId", self.flow(*args))
+            self.assertEqual(self.flow(*complete)["command"]["status"], "completed")
+
+    def test_a_tdd_approval_is_exempt(self):
+        self.request("plan", tier="tdd", authorized=False)
+        self.start("plan", bind=True)
+        with self.request_context("plan"):
+            self.approval()
+            answer = self.flow("group", "complete", *self.group_flags("continue"), "--no-send")
+            self.assertEqual(answer["command"]["status"], "completed")
 
 
 class Drop(CodingFixture):
