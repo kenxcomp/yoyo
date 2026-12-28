@@ -157,6 +157,7 @@ class Installation(unittest.TestCase):
             ("t3-workflow", "references/model-calibration.md"),
             ("t3-tri-plan", "scripts/lib/BlindReport.pm"),
             ("t3-cr-loop", "scripts/CRRound.pm"),
+            ("t3-cr-loop", "scripts/CRSeverity.pm"),
             ("t3-cr-loop", "scripts/t3-cr-observe.py"),
             ("t3-tri-plan", "scripts/lib/TriContribution.pm"),
             ("t3-tri-plan", "scripts/lib/TriReviewBudget.pm"),

@@ -705,6 +705,36 @@ resolve_knobs() {
   case "$PR_AUTO_REBASE" in 0|1) ;; *) die "CR_PR_AUTO_REBASE must be 0 or 1 (got '$PR_AUTO_REBASE')" ;; esac
 }
 
+# Adopt the policy that `prepare` pinned in the round's meta. Classification and
+# gates must not follow a later change of environment or config. Rounds of an
+# older engine have none of these fields: they keep live policy and an empty
+# ROUND_TIER. CR_TIER stays live for routine eligibility and escalation.
+load_round_policy() {
+  _rp_values=$(perl -e '
+    use strict; use warnings;
+    my @names = qw(severity_policy cr_tier skip_p3 round_cap max_step_backs max_rounds max_class_reopens max_cycles risk_prompt_round);
+    my %got = map { $_ => [] } @names;
+    open(my $fh, "<", $ARGV[0]) or die "cannot read round meta\n";
+    while (my $line = <$fh>) {
+      chomp $line;
+      push @{$got{$1}}, $2 if $line =~ /\A([a-z0-9_]+)=(.*)\z/ && $got{$1};
+    }
+    close $fh or die "cannot read round meta\n";
+    exit 0 unless grep { @$_ } values %got;
+    for my $name (@names) { die "round policy needs exactly one $name\n" unless @{$got{$name}} == 1; }
+    my ($policy, $tier, @numbers) = map { $got{$_}[0] } @names;
+    die "unknown round policy\n" unless $policy eq "test-only-v1";
+    die "unknown round tier\n" unless $tier =~ /\A(?:high-risk|standard|ui-light)\z/;
+    die "invalid round policy value\n" if $numbers[0] !~ /\A[01]\z/ || grep { !/\A[0-9]+\z/ } @numbers;
+    print join(" ", $tier, @numbers);
+  ' -- "$1/meta") || die "finish: invalid policy snapshot in $1/meta"
+  ROUND_TIER=""
+  [ -n "$_rp_values" ] || return 0
+  read -r ROUND_TIER SKIP_P3 ROUND_CAP MAX_STEP_BACKS MAX_ROUNDS MAX_CLASS_REOPENS MAX_CYCLES RISK_PROMPT_ROUND <<EOP
+$_rp_values
+EOP
+}
+
 # --------------------------------------------------------------- config ----
 
 cmd_config_path() {
@@ -2293,8 +2323,10 @@ write_prompt() {
   p="$d/prompt.md"
   {
     printf 'You are an independent read-only code reviewer in an automated T3 Code review loop (t3-cr-loop %s).\n' "$SELF_VERSION"
-    printf 'Repository root: %s\nBranch: %s\nReview base: %s (%s)\nReviewed HEAD: %s\nRound: %s   Purpose: %s   Mode: %s\n\n' \
+    printf 'Repository root: %s\nBranch: %s\nReview base: %s (%s)\nReviewed HEAD: %s\nRound: %s   Purpose: %s   Mode: %s\n' \
       "$ROOT" "$BRANCH" "$base_ref" "$base_sha" "$head" "$n" "$purpose" "$mode"
+    # t3-cr-context.pl compares the header above byte for byte.
+    printf 'Review tier: %s\n\n' "$CR_TIER"
     printf 'READ-ONLY CONTRACT\n'
     printf -- '- Do NOT modify, create, or delete any file in the repository or working tree.\n'
     printf -- '- Do NOT run git write commands (commit, rebase, checkout, reset, stash, etc.) and do NOT spawn subagents.\n\n'
@@ -2363,8 +2395,17 @@ write_prompt() {
     printf -- '- Severity (classify strictly; if a finding fails ANY requirement of a level, downgrade it):\n'
     printf -- '  - P0: Data loss/corruption, wrong persistent write, security/privacy breach, or common-path crash/deadlock.\n'
     printf -- '  - P1: MUST satisfy BOTH (a) reproducible on a normal user/API path without narrow timing interleaving or contrived host setups, AND (b) causes material functional failure, broken contract, or wrong persistent state.\n'
-    printf -- '  - P2: Real defects that fail P1'\''s bar — e.g. narrow/sub-frame concurrency races, fail-closed/zero-wrong-write edge cases recoverable by retry, platform/OS API limits, measurable perf regressions, non-breaking UX/copy imprecision, or narrow-env test-only assumptions.\n'
+    printf -- '  - P2: Real defects that fail P1'\''s bar — e.g. narrow/sub-frame concurrency races, fail-closed/zero-wrong-write edge cases recoverable by retry, platform/OS API limits, measurable perf regressions, or non-breaking UX/copy imprecision.\n'
     printf -- '  - P3: Minor defensive or cleanup items.\n'
+    printf -- '- Every P1 or P2 MUST name a concrete defect in production code. '
+    if [ "$CR_TIER" = ui-light ]; then
+      printf 'This tier has no exception: a finding about tests alone is P3. Start its pattern with [test-only:<kind>], where <kind> is assertion, style, synthetic-edge, environment, mutation or obsolete-ui.\n'
+    else
+      printf 'The only exception, for P2: a real, unverified core business or data-safety behavior. Name that behavior and explain why the existing tests would miss its regression.\n'
+    fi
+    printf -- '- Without a production defect these are P3: assertion strictness, test style, missing synthetic edge tests, missing mutation proof, and assumptions about a narrow test environment.\n'
+    printf -- '- Judge a test that damages real data or an external system by that damage in every tier, and name the affected data or system.\n'
+    printf -- '- UI polish (styling, animation, color, copy, localized layout): do NOT request host-rendered pixel-sampling harnesses or mutation cycles. Report layout, pixel or snapshot tests that still expect a removed or redesigned UI as P3, unless they hide a production defect.\n'
     printf -- '- Pre-existing issues outside this change go in out_of_scope[] and do not count.\n'
     printf '\nSTRICT OUTPUT CONTRACT (CRITICAL — NO PROSE OUTSIDE JSON)\n'
     printf -- '- Return ONLY a single valid JSON object (bare or inside one ```json ... ``` fence) matching this exact schema — NO surrounding commentary, NO extra keys, NO duplicate keys:\n'
@@ -2457,6 +2498,8 @@ cmd_prepare() {
       "$purpose" "$mode" "$base" "$base_sha" "$since" "$head" "$n"
     printf 'owner_thread_id=%s\nroot=%s\nstarted_at=%s\nhead_moves=%s\ntree_fp=%s\ntrigger_reopen_breached=%s\n' \
       "$owner" "$ROOT" "$(now_utc)" "$hm" "$tf" "$trigger_rb"
+    printf 'severity_policy=test-only-v1\ncr_tier=%s\nskip_p3=%s\nround_cap=%s\nmax_step_backs=%s\nmax_rounds=%s\nmax_class_reopens=%s\nmax_cycles=%s\nrisk_prompt_round=%s\n' \
+      "$CR_TIER" "$SKIP_P3" "$ROUND_CAP" "$MAX_STEP_BACKS" "$MAX_ROUNDS" "$MAX_CLASS_REOPENS" "$MAX_CYCLES" "$RISK_PROMPT_ROUND"
   } > "$d/meta" || { rm -rf "$d"; die "prepare: cannot write meta"; }
 
   if ! write_prompt "$d" "$purpose" "$mode" "$base" "$base_sha" "$head" "$since" "$n" "$trigger_rb"; then
@@ -2944,6 +2987,14 @@ cmd_cancel_round() {
   printf 'CANCELLED_ROUND=%s\n' "$d"
 }
 
+# Keep refused input for inspection. The round stays active and can be retried.
+reject_finish_input() {
+  mv -f -- "$snap_merged" "$res" 2>/dev/null && chmod 0600 -- "$res" 2>/dev/null || rm -f -- "$snap_merged"
+  rm -f -- "$snap_dism"
+  printf 'VERDICT=error\nREASON=%s\nRESULT=%s\n' "$1" "$res"
+  exit 5
+}
+
 cmd_finish() {
   resolve_paths; ensure_state
   explicit_arg=""; has_explicit=0
@@ -2985,6 +3036,7 @@ cmd_finish() {
     d=$(validate_round_dir "$d")
   fi
   resolve_knobs "$ign_arg"
+  load_round_policy "$d"
   if [ -n "$dismissed_file" ] && { [ ! -f "$dismissed_file" ] || [ -L "$dismissed_file" ]; }; then
     die "finish: --dismissed-findings file not found or symlink: $dismissed_file"
   fi
@@ -3083,8 +3135,7 @@ cmd_finish() {
     snap_dism_sha=$(printf '%s\n' "$sd_meta" | sed -n 's/^SNAP_SHA=//p' | head -n 1)
   fi
 
-  frag="$d/ledger-fragment.md"; md="$d/review.md"
-  parsed=$(perl "$PARSER" "$snap_merged" "$(snum next_class_id)" "$LEDGER" "$frag" "$md" --allow-sources)
+  parsed=$(perl "$PARSER" --validate-only "$snap_merged" --allow-sources)
   prc=$?
   # Re-verify snapshot digest immediately after parsing so parser & verification read identical fixed bytes!
   mid_msha=$(perl -MDigest::SHA=sha256_hex -e 'exit 1 if -l $ARGV[0] || !-f $ARGV[0]; open(my $f, "<:raw", $ARGV[0]) or exit 1; local $/; my $b = <$f>; close $f or exit 1; print sha256_hex(defined $b ? $b : "");' -- "$snap_merged") || { rm -f -- "$snap_merged" "$snap_dism"; die "finish: merged snapshot unreadable after parse"; }
@@ -3093,17 +3144,13 @@ cmd_finish() {
     printf 'VERDICT=error\nREASON=merged snapshot mutated during parse\nRESULT=%s\n' "$res"
     exit 5
   fi
-  if [ "$prc" -ne 0 ]; then
-    mv -f -- "$snap_merged" "$res" 2>/dev/null && chmod 0600 -- "$res" 2>/dev/null || rm -f -- "$snap_merged"
-    rm -f -- "$snap_dism"
-    printf 'VERDICT=error\n%s\nRESULT=%s\n' "$(printf '%s\n' "$parsed" | sed -n 's/^ERROR=/REASON=/p')" "$res"
-    exit 5
-  fi
+  [ "$prc" -eq 0 ] || reject_finish_input "$(printf '%s\n' "$parsed" | sed -n 's/^ERROR=//p')"
 
   # Enforce strict per-finding & per-proposal identity-bound slot-to-merged integrity on the EXACT same snapshot!
-  bind_err=$(perl -MJSON::PP -MDigest::SHA=sha256_hex -MEncode -MCwd=abs_path -e '
+  # Then let CRSeverity.pm judge the bound evidence. A failure there is a retryable error like any other.
+  bound=$(perl -I "$HERE" -MJSON::PP -MDigest::SHA=sha256_hex -MEncode -MCwd=abs_path -e '
     use strict; use warnings;
-    my ($af, $round_dir, $merged_path, $skip_p3, $mode, $dismissed_path, $want_msha, $want_dsha) = @ARGV;
+    my ($af, $round_dir, $merged_path, $skip_p3, $mode, $dismissed_path, $want_msha, $want_dsha, $tier, $root, $reviewed) = @ARGV;
     my $J = JSON::PP->new->utf8;
     my $JC = JSON::PP->new->utf8->canonical;
     my %rank = (P0 => 4, P1 => 3, P2 => 2, P3 => 1);
@@ -3234,6 +3281,17 @@ cmd_finish() {
       return $JC->encode($copy);
     };
 
+    # Runs only after binding. $contributors->[$i] lists the slot findings behind merged finding $i.
+    my $classify = sub {
+      my ($contributors) = @_;
+      return unless $tier eq "ui-light";
+      require CRSeverity;
+      my @indices = CRSeverity::test_only_indices(
+        root => $root, commit => $reviewed, merged => $merged->{findings}, contributors => $contributors,
+        reported => [ map { @{$_->{obj}{findings} || []} } @valid_slots ]);
+      print "TEST_ONLY=", join(",", @indices), "\n";
+    };
+
     if (@valid_slots == 1) {
       die "single-reviewer round does not allow --dismissed-findings\n"
         if defined $dismissed_path && length $dismissed_path;
@@ -3241,6 +3299,7 @@ cmd_finish() {
       if ($strip_sources->($merged) ne $strip_sources->($vs->{obj})) {
         die "single-reviewer merged JSON does not match recorded canonical slot result ($vs->{slot})\n";
       }
+      $classify->([ map { [$_] } @{$vs->{obj}{findings} || []} ]);
       exit 0;
     }
 
@@ -3451,7 +3510,7 @@ cmd_finish() {
 
     my @m_findings = @{$merged->{findings} || []};
     my @m_sbs      = @{$merged->{step_back} || []};
-    my (%claimed_f, %claimed_blocking_f, %claimed_sb);
+    my (%claimed_f, %claimed_blocking_f, %claimed_sb, @contributors);
 
     # 1. Validate explicit merged_from[] provenance, location/instance union, and root-cause correspondence on findings[].
     for my $mi (0 .. $#m_findings) {
@@ -3479,6 +3538,7 @@ cmd_finish() {
         die "slot $sn findings[$idx] is claimed by more than one merged finding (duplicate substitution forbidden)\n"
           if $claimed_f{$ckey}++;
         my $orig = $s_findings->[$idx];
+        push @{$contributors[$mi]}, $orig;
         my $ork  = $rank{$orig->{severity}} // 0;
         die "findings[$mi] severity ($mf->{severity}) downgrades slot $sn findings[$idx] ($orig->{severity})\n"
           if $mrk < $ork;
@@ -3595,15 +3655,22 @@ cmd_finish() {
     if (@unaccounted) {
       die join("; ", @unaccounted) . "\n";
     }
-  ' -- "$af" "$d" "$snap_merged" "$SKIP_P3" "$mode" "$snap_dism" "$snap_merged_sha" "$snap_dism_sha" 2>&1)
+    $classify->(\@contributors);
+  ' -- "$af" "$d" "$snap_merged" "$SKIP_P3" "$mode" "$snap_dism" "$snap_merged_sha" "$snap_dism_sha" "$ROUND_TIER" "$ROOT" "$reviewed" 2>&1)
   brc=$?
-  if [ "$brc" -ne 0 ]; then
-    mv -f -- "$snap_merged" "$res" 2>/dev/null && chmod 0600 -- "$res" 2>/dev/null || rm -f -- "$snap_merged"
-    rm -f -- "$snap_dism"
-    bind_err=$(printf '%s' "$bind_err" | tr '\n' ' ')
-    printf 'VERDICT=error\nREASON=%s\nRESULT=%s\n' "$bind_err" "$res"
-    exit 5
-  fi
+  [ "$brc" -eq 0 ] || reject_finish_input "$(printf '%s' "$bound" | tr '\n' ' ')"
+  test_only=$(printf '%s\n' "$bound" | sed -n 's/^TEST_ONLY=//p')
+
+  # Render the effective result once, into the transaction. Replay publishes it.
+  # Clear the files of an earlier attempt first.
+  tx_dir="$d/tx"
+  [ ! -L "$tx_dir" ] && mkdir -p "$tx_dir" || die "cannot create $tx_dir"
+  frag="$tx_dir/ledger-fragment.md"; md="$tx_dir/review.md"
+  rm -f -- "$frag" "$md" || die "cannot clear $tx_dir"
+  set --
+  [ -z "$test_only" ] || set -- --reclassify "$test_only"
+  parsed=$(perl "$PARSER" "$snap_merged" "$(snum next_class_id)" "$LEDGER" "$frag" "$md" --allow-sources "$@") ||
+    reject_finish_input "$(printf '%s\n' "$parsed" | sed -n 's/^ERROR=//p')"
 
   # Atomically commit the exact verified private snapshot (owner-only 0600) to $res (and dismissed-findings.json) + post-verify!
   if [ -d "$res" ] || [ -L "$res" ]; then
@@ -3637,7 +3704,7 @@ cmd_finish() {
   fi
   pv() { printf '%s\n' "$parsed" | sed -n "s/^$1=//p"; }
   c0=$(pv P0); c1=$(pv P1); c2=$(pv P2); c3=$(pv P3); total=$(pv TOTAL)
-  new=$(pv NEW); reo=$(pv REOPENED); nxt=$(pv NEXT)
+  new=$(pv NEW); reo=$(pv REOPENED); nxt=$(pv NEXT); reclassified=$(pv RECLASSIFIED)
   bp0=$(pv BLOCKING_P0); bp1=$(pv BLOCKING_P1); bp2=$(pv BLOCKING_P2); bp3=$(pv BLOCKING_P3)
   if [ "$total" -eq 0 ]; then verdict=clean
   elif [ $(( c0 + c1 + c2 )) -eq 0 ] && [ "$SKIP_P3" = "1" ]; then verdict=p3-only
@@ -3807,9 +3874,6 @@ cmd_finish() {
   [ "$cur_ar" = "$d" ] && new_ar=""
   new_next_id=$(snum next_class_id); is_uint "$nxt" && new_next_id="$nxt"
 
-  tx_dir="$d/tx"
-  mkdir -p "$tx_dir" || die "cannot create $tx_dir"
-
   # Prepare updated active_round.json marking status=finished
   perl -MJSON::PP -e '
     use strict; use warnings;
@@ -3823,11 +3887,12 @@ cmd_finish() {
     $obj->{dismissedSha256} = $ARGV[5] if length $ARGV[5];
     $obj->{observeScope} = $ARGV[6];
     $obj->{closedMs} = int($ARGV[7]) if length($ARGV[6]) && length($ARGV[7]);
+    $obj->{reclassified} = $J->decode($ARGV[8]) if length $ARGV[8];
     open(my $oh, ">:raw", $out) or die "cannot write $out\n";
     print $oh $J->pretty->canonical->encode($obj);
     close $oh or die "cannot close $out\n";
   ' -- "$af" "$tx_dir/active_round.json" "$verdict" "$partial_reason" "$snap_merged_sha" "$snap_dism_sha" \
-    "$(cr_receipt_scope)" "$(cr_receipt_time_ms)" || die "cannot prepare tx active_round.json"
+    "$(cr_receipt_scope)" "$(cr_receipt_time_ms)" "$reclassified" || die "cannot prepare tx active_round.json"
 
   {
     cat "$LEDGER"
@@ -4052,6 +4117,7 @@ cmd_finish() {
   {
     printf 'VERDICT=%s\nPURPOSE=%s\nMODE=%s\nROUND=%s\nP0=%s\nP1=%s\nP2=%s\nP3=%s\n' \
       "$verdict" "$purpose" "$mode" "$n" "$c0" "$c1" "$c2" "$c3"
+    [ -z "$reclassified" ] || printf 'RECLASSIFIED=%s\n' "$reclassified"
     if [ -n "$routine_basis" ]; then printf 'ROUTINE_BASIS=%s\n' "$routine_basis"; fi
     printf 'NEW_CLASSES=%s\nREOPENED=%s\nRECURRING=%s\nREOPEN_BREACHED=%s\nSTEP_BACK_REOPEN_BREACHED=%s\n' \
       "$new" "$reo" "$recurring" "$reopen_breached" "$sb_trigger_rb"
@@ -4067,7 +4133,7 @@ cmd_finish() {
     printf 'ROUNDS_IN_CYCLE=%s/%s\nCYCLES_IN_BRANCH=%s/%s\nCYCLES_STARTED=%s\nCYCLES_COMPLETED=%s\nDIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nCLEAN_STREAK=%s\n' \
       "$new_ric" "$MAX_ROUNDS" "$new_cycles_used" "$MAX_CYCLES" "$new_c_started" "$new_c_completed" "$new_dsb" "$ROUND_CAP" "$new_sbd" "$MAX_STEP_BACKS" "$new_cs"
     printf 'REVIEWED_HEAD=%s\nBASE_SHA=%s\nRESULT=%s\nRESULT_JSON=%s\nLEDGER=%s\n' \
-      "$reviewed" "$rbase" "$md" "$res" "$LEDGER"
+      "$reviewed" "$rbase" "$d/review.md" "$res" "$LEDGER"
     if [ -n "$slot_chk" ]; then printf 'ABSENT_SLOTS=%s\n' "$slot_chk"; fi
     printf 'RULE_CHANGES=%s\nRULES_NEED_HUMAN=%s\nRULES_FP=%s\n' \
       "$(printf '%s' "$rules_4col" | grep -c .)" \

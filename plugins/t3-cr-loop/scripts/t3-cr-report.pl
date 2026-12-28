@@ -9,6 +9,31 @@ use CRRound qw(snapshot round_data regular kv run_checked verify_snapshot);
 use Digest::SHA qw(sha256_hex);
 use JSON::PP;
 
+# The only accepted difference between the merged result and the ledger fragment
+# is the one that finish sealed in active_round.json and showed in the verdict.
+sub reclassified {
+    my ($dir, $ar, $v) = @_;
+    my $json = JSON::PP->new->canonical;
+    my $merged = JSON::PP->new->utf8->decode(regular("$dir/merged-result.json"))->{findings};
+    my @headers = map { /^### (C\d+)(?: \(reopened\))? \[(P[0-3])\] / ? [$1, $2] : () }
+        split /\n/, regular("$dir/ledger-fragment.md");
+    die "missing ledger provenance\n" unless @headers == @$merged;
+    my @entries;
+    for my $index (0 .. $#headers) {
+        my ($class, $level) = @{$headers[$index]};
+        my $original = $merged->[$index]{severity};
+        next if $level eq $original;
+        die "unexplained severity change\n" unless $original eq 'P2' && $level eq 'P3';
+        push @entries, {index => $index, class => $class, original => 'P2', effective => 'P3',
+                        rule => 'ui-test-only-v1'};
+    }
+    my $expected = @entries ? $json->encode(\@entries) : '';
+    my $sealed = exists $ar->{reclassified} ? $json->encode([$ar->{reclassified}]) : '[]';
+    die "inconsistent reclassification\n" unless $sealed eq "[$expected]" &&
+        (exists $v->{RECLASSIFIED} ? $v->{RECLASSIFIED} : '') eq $expected;
+    return \@entries;
+}
+
 sub finished_evidence {
     my ($dir, $m, $ar, $raw, $hashes) = @_;
     my $verdict = regular("$dir/verdict");
@@ -28,13 +53,16 @@ sub finished_evidence {
     my $counts = kv(run_checked($^X, "$RealBin/parse-review.pl", '--validate-only',
                                 "$dir/merged-result.json", '--allow-sources'));
     die "merged result drift\n" if $hashes->{'merged-result.json'} ne sha256_hex(regular("$dir/merged-result.json"));
+    my $changed = reclassified($dir, $ar, $v);
+    $counts->{P2} -= @$changed;
+    $counts->{P3} += @$changed;
     for my $sev (qw(P0 P1 P2 P3)) {
         die "finding counts changed\n" unless $counts->{$sev} eq $v->{$sev};
     }
     my @fields = qw(VERDICT P0 P1 P2 P3 NEW_CLASSES REOPENED RECURRING
                     STEP_BACK_REOPEN_BREACHED RULES_NEED_HUMAN RISK_CLASSES
                     RISK_PROMPT_MANDATORY P1_APPEAL_ELIGIBLE STOP_REQUIRED STOP_REASON);
-    return {map { $_ => $v->{$_} } @fields};
+    return {(map { $_ => $v->{$_} } @fields), @$changed ? (RECLASSIFIED => $changed) : ()};
 }
 
 sub evidence {
@@ -101,6 +129,11 @@ sub markdown {
         my $classes = $v ? join(' / ', map { length($_) ? $_ : '-' } @$v{qw(NEW_CLASSES REOPENED RECURRING)}) : '-';
         my @cells = ($row->{source}, $row->{mode}, "$row->{head} / $row->{base}", $models, $outcome, $counts, $classes);
         $md .= '| ' . join(' | ', map {escape_cell($_)} @cells) . " |\n";
+    }
+    for my $row (@$rows) {
+        my $changed = $row->{finish} && $row->{finish}{RECLASSIFIED} or next;
+        $md .= "\nReclassified in $row->{source}: " .
+            join(', ', map { "$_->{class} $_->{original} to $_->{effective}" } @$changed) . " (ui-test-only-v1)\n";
     }
     return $md . "\nRound artifacts under rounds/. Index SHA-256 $digest\n" .
         "Review outcomes only. Check ledger decisions, test results and final gate separately.\n";

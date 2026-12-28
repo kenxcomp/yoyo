@@ -1886,6 +1886,9 @@ JSON
   grep -q "if a finding fails ANY requirement of a level, downgrade it" "$rd12/prompt.md" || exit 16
   grep -q "MUST satisfy BOTH" "$rd12/prompt.md" || exit 17
   grep -q "fail-closed/zero-wrong-write edge cases recoverable by retry" "$rd12/prompt.md" || exit 18
+  grep -qx "Review tier: high-risk" "$rd12/prompt.md" || exit 180
+  grep -q "The only exception, for P2: a real, unverified core business or data-safety behavior" "$rd12/prompt.md" || exit 181
+  if grep -q "narrow-env test-only assumptions" "$rd12/prompt.md"; then exit 182; fi
   if grep -qE "UNUserNotificationCenter|What's New|UTC-11" "$rd12/prompt.md"; then exit 19; fi
   grep -q "policy-boundary" "$rd12/prompt.md" || exit 20
   bash "$ST" cancel-round "$rd12" --owner "$OWNER" >/dev/null || exit 21
@@ -2948,13 +2951,20 @@ JSON
   if bash "$ST" prepare --purpose initial-full --mode full --base main --slots s1 --owner "$OWNER" >/dev/null 2>&1; then exit 83; fi
   rcnt_after=$(ls -1 "$sdir_mc3/rounds" | wc -l | tr -d ' ')
   [ "$rcnt_before" = "$rcnt_after" ] || exit 84
-  # CR_LOOP_MAX_CYCLES=0 disables cross-cycle cap; lowering CR_LOOP_MAX_CYCLES=2 at finish still emits STOP_REQUIRED=1 + max-cycles-reached (even on clean!)
+  # CR_LOOP_MAX_CYCLES=0 disables cross-cycle cap. finish keeps the cap that prepare recorded. A round without
+  # recorded policy still takes the live CR_LOOP_MAX_CYCLES=2 and emits STOP_REQUIRED=1 + max-cycles-reached (even on clean!)
   [ "$(CR_LOOP_MAX_CYCLES=0 bash "$ST" next --base main | kv PURPOSE)" = "initial-full" ] || exit 82
   po_mc3=$(CR_LOOP_MAX_CYCLES=0 bash "$ST" prepare --purpose initial-full --mode full --base main --slots s1 --owner "$OWNER") || exit 85
   rd_mc3=$(printf '%s\n' "$po_mc3" | kv ROUND_DIR)
   bash "$ST" claim-slot "$rd_mc3" --slot s1 --attempt 1 --owner "$OWNER" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null || exit 200
   bash "$ST" record-dispatch "$rd_mc3" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t15-mc3" --child-thread-id "ct15-mc3" >/dev/null || exit 201
   bash "$ST" record-result "$rd_mc3" --slot s1 --attempt 1 --owner "$OWNER" --task-id "t15-mc3" --input "$F15_CLEAN" >/dev/null || exit 202
+  cp -Rp "$sdir_mc3" "$TMP/mc3-state" || exit 234
+  fin_mc3=$(bash "$ST" finish "$rd_mc3" --merged "$F15_CLEAN") || exit 235
+  [ "$(printf '%s\n' "$fin_mc3" | kv STOP_REQUIRED)" = "0" ] || exit 236
+  [ "$(printf '%s\n' "$fin_mc3" | kv CYCLES_IN_BRANCH)" = "3/0" ] || exit 237
+  rm -rf "$sdir_mc3" && mv "$TMP/mc3-state" "$sdir_mc3" || exit 238
+  perl -ni -e 'print unless /^(?:severity_policy|cr_tier|skip_p3|round_cap|max_step_backs|max_rounds|max_class_reopens|max_cycles|risk_prompt_round)=/' "$rd_mc3/meta" || exit 239
   fin_mc3=$(bash "$ST" finish "$rd_mc3" --merged "$F15_CLEAN") || exit 203
   [ "$(printf '%s\n' "$fin_mc3" | kv STOP_REQUIRED)" = "1" ] || exit 204
   [ "$(printf '%s\n' "$fin_mc3" | kv STOP_REASON)" = "max-cycles-reached" ] || exit 205

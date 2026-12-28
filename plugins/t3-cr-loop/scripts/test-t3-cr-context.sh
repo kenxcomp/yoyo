@@ -49,6 +49,8 @@ read_prompt() {
     grep -q 'policy-boundary' "$TMP/read"
     grep -q 'STRICT OUTPUT CONTRACT' "$TMP/read"
     grep -q 'PROJECT GUIDANCE' "$TMP/read"
+    test "$(grep -c '^Review tier: ' "$TMP/read")" = 1
+    grep -A1 '^Round: ' "$TMP/read" | grep -qx "Review tier: ${CR_LOOP_TIER:-high-risk}"
     if grep -Eq 'private-provider|private-option|private-approval|child-slot|active_round.json|task-slot|ledger.md' "$TMP/read" "$TMP/card"; then
         echo 'Unexpected role data' >&2
         exit 1
@@ -205,4 +207,170 @@ claim slot1 1
 git commit --allow-empty -qm drift
 reject perl "$CTX" read "$request" "$digest"
 test -z "$(git status --porcelain)"
+
+# Classifier table: expected answer | location | title | pattern | fix.
+mkdir "$TMP/classify"
+cd "$TMP/classify"
+git init -qb main
+git config user.name test
+git config user.email test@example.invalid
+mkdir -p src tests/.github AppUITests kit/Tests spec fixtures web latests
+printf 'x\n' | tee src/panel.py src/SpeedTest.swift src/shared.py tests/test_panel.py tests/shared.py tests/README.md \
+    tests/CLAUDE.md tests/package.json tests/.github/ci.yml AppUITests/Panel.swift kit/Tests/Panel.swift spec/panel.rb \
+    fixtures/panel.json web/panel.test.tsx web/panel.spec.js web/panel_test.go web/PanelTests.swift 'web/test-a b.sh' \
+    latests/panel.py Makefile >/dev/null
+ln -s ../src/panel.py tests/test_link.py
+git add .
+git commit -qm base
+printf 'x\n' > tests/test_untracked.py
+cat > "$TMP/classify.pl" <<'PERL'
+use strict; use warnings; use CRSeverity;
+my $commit = `git rev-parse HEAD`; chomp $commit;
+my $bad = 0;
+sub finding {
+    my %f = (severity => 'P2', location => 'tests/test_panel.py:1', title => 'Assertion is too loose',
+             pattern => 'The assertion accepts any nonempty label', still_wrong => '',
+             fix => 'Adjust the test', prevent => 'Review the test', @_);
+    $f{instances} //= [$f{location}];
+    return \%f;
+}
+sub check {
+    my ($want, $name, $merged, $contributors, $reported) = @_;
+    my $got = join ',', CRSeverity::test_only_indices(root => '.', commit => $commit, merged => $merged,
+        contributors => $contributors // [map { [$_] } @$merged], reported => $reported // $merged);
+    return if $got eq $want;
+    $bad = 1;
+    print STDERR "classifier: $name: expected '$want', got '$got'\n";
+}
+while (my $line = <STDIN>) {
+    chomp $line;
+    next if $line =~ /\A(?:#|\z)/;
+    my ($want, $location, $title, $pattern, $fix) = split /\s*\|\s*/, $line;
+    my @set = grep { defined $_->[1] && length $_->[1] }
+        [location => $location], [title => $title], [pattern => $pattern], [fix => $fix];
+    check($want eq 'yes' ? 0 : '', $line, [finding(map { @$_ } @set)]);
+}
+my $good = finding();
+check('', 'one instance in production', [finding(instances => ['tests/test_panel.py:1', 'src/panel.py:1'])]);
+check('', 'evidence of one contributor', [$good], [[$good, finding(still_wrong => 'src/panel.py drops the label')]]);
+check('', 'merge rationale', [finding(merge_rationale => 'Both describe a crash')]);
+check('', 'new evidence of a reopened class', [finding(reopens => 'C1', still_wrong => 'The toggle still ignores repeated taps')]);
+check('0', 'reopened without new evidence', [finding(reopens => 'C1', still_wrong => 'The assertion is still loose')]);
+check('', 'P1 in another slot', [$good], undef, [$good, finding(severity => 'P1')]);
+check('', 'P0 in the merge', [$good, finding(severity => 'P0')]);
+check('0,2', 'only the qualifying P2', [$good, finding(location => 'src/panel.py:1'), $good, finding(severity => 'P3')]);
+eval { CRSeverity::test_only_indices(root => '.', commit => 'missing', merged => [$good], contributors => [[$good]], reported => []) };
+$bad = 1, print STDERR "classifier: a Git failure was ignored\n" unless $@;
+exit $bad;
+PERL
+perl -I"$HERE" "$TMP/classify.pl" 2>"$TMP/error" <<'TABLE' || { grep '^classifier' "$TMP/error" >&2 || cat "$TMP/error" >&2; exit 1; }
+# paths
+yes | tests/test_panel.py
+yes | ./tests/test_panel.py:1-3
+yes | tests/test_panel.py:1:2
+yes | AppUITests/Panel.swift:1
+yes | kit/Tests/Panel.swift:1
+yes | web/panel.test.tsx:1
+yes | web/panel.spec.js:1
+yes | web/panel_test.go:1
+yes | web/PanelTests.swift:1
+yes | web/test-a b.sh:1
+no | src/panel.py:1
+no | src/SpeedTest.swift:1
+no | spec/panel.rb:1
+no | fixtures/panel.json:1
+no | latests/panel.py:1
+no | tests/README.md:1
+no | tests/CLAUDE.md:1
+no | tests/package.json:1
+no | tests/.github/ci.yml:1
+no | tests/test_link.py:1
+no | tests/test_untracked.py:1
+no | tests/missing/test_panel.py:1
+no | tests/../tests/test_panel.py:1
+no | /tests/test_panel.py:1
+no | tests/*.py
+no | tests
+no | tests/test_panel.py:1, web/panel.test.tsx:1
+no | tests/test_panel.py:one
+# guaranteed statements, also with a neutral phrase
+yes | | Assertion is too loose | The assertion accepts any nonempty label; no production defect
+yes | | Weak assertion in panel test | [test-only:assertion] Weak assertion on the label. There is no production defect.
+yes | | Unclear test name | Test naming does not follow the suite style, production behavior is correct
+yes | | Missing synthetic edge test | No test for a contrived empty label (no production impact)
+yes | | Test assumes a narrow environment | The test assumes the locale of the host
+yes | | Missing mutation proof | No mutation proof for the color change, no production change
+yes | | Obsolete snapshot test | The snapshot test expects the removed sidebar layout
+# same kinds in other words, one side only
+yes | | Panel label | [test-only:assertion] The assertion is overly permissive
+yes | | Loose assertions in tests/test_panel.py:4 | The test compares only a prefix
+yes | | Snapshot test is stale | The snapshot test still expects the old color | Delete the snapshot
+yes | | Stale layout tests | [test-only:obsolete-ui] The layout test still describes the old sidebar
+# marker without a matching statement
+no | | Panel label | [test-only:style] The assertion accepts any label
+no | | Save path is untested | [test-only:assertion] Save path is untested
+no | | | [test-only:other] The assertion accepts any label
+no | | | [test-only:assertion The assertion accepts any label
+no | | Panel label | [test-only:assertion] The test compares a prefix
+# real gaps, damage and defects
+no | | Save path is untested | No test covers saving a draft
+no | | Test deletes the real observation store | The test clears user records on the host
+no | | Weak assertion | No test covers the empty state
+no | | | The assertion accepts any label and the test writes into the home directory
+no | | | The assertion accepts any label. The panel renders nothing.
+no | | | The assertion accepts any label while the app crashes
+no | | | The assertion accepts any label, production shows the old one
+no | | | The assertion accepts any label from https://example.invalid
+no | | | The assertion accepts any wrong total
+no | | Test assumes a narrow environment | The test assumes the locale and could overwrite settings
+# a second claim in words that no list knows
+no | | | The assertion accepts any label and the button never fires
+no | | | The assertion accepts any label, so the panel shows stale totals
+no | | | Weak assertion hides that the toggle ignores taps
+no | | Toggle ignores repeated taps | The assertion accepts any label
+no | | | | Adjust the panel layout code and the test
+no | | | | Fix the panel so it validates input
+# other files in the prose
+no | | | | Adjust src/panel.py
+no | | | | Adjust panel.py:12 instead
+no | | | | Adjust PANEL.PY
+no | | | | Adjust shared.py
+no | | | | Adjust the Makefile
+no | | | | Adjust lib/unknown.py
+no | | | | Adjust /etc/hosts
+yes | | | | Adjust tests/shared.py and web/panel.test.tsx.
+yes | | | | Add tests/test_new.py
+TABLE
+
+# A reclassified finding stays readable when later rounds compact the ledger.
+export CR_LOOP_TIER=ui-light
+state init >/dev/null
+printf 'x\n' > tests/test_color.py
+git switch -qc feat/polish
+git add .
+git commit -qm polish
+start_round initial-full full slot1
+claim slot1 1
+dispatch
+read_prompt
+grep -q 'a finding about tests alone is P3' "$TMP/read"
+cat > "$TMP/loose" <<'JSON'
+{"summary":"loose","verdict":"findings","findings":[{"severity":"P2","reopens":"","title":"Assertion is too loose","location":"tests/test_color.py:1","pattern":"The assertion accepts any nonempty label","still_wrong":"","instances":["tests/test_color.py:1"],"fix":"Adjust the test","prevent":"Review the test"}],"step_back":[],"out_of_scope":[]}
+JSON
+complete "$TMP/loose"
+state finish "$dir" > "$TMP/finish" || { cat "$TMP/finish"; exit 1; }
+grep -qx 'VERDICT=p3-only' "$TMP/finish"
+perl "$REPORT" owner "$dir" | grep -q 'C1 P2 to P3'
+for round in 2 3; do
+    since=$(git rev-parse HEAD)
+    git commit --allow-empty -qm "round $round"
+    start_round incremental incremental slot1 --since "$since"
+    claim slot1 1
+    dispatch
+    read_prompt
+    grep -qx '  Reclassified: P2 to P3 by ui-test-only-v1' "$TMP/read"
+    test "$(grep -c 'Fix: Adjust the test' "$TMP/read")" = $((3 - round))
+    complete "$TMP/clean"
+    state finish "$dir" > "$TMP/finish" || { cat "$TMP/finish"; exit 1; }
+done
 echo 'CR context and evidence tests passed'

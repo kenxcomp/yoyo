@@ -63,6 +63,19 @@ Only for **new coordinator tasks explicitly classified as routine**, pass `--rou
 
 Knobs: `CR_LOOP_TIER=high-risk|standard|ui-light` (`high-risk`: `ROUND_CAP=3, MAX_ROUNDS=8`, 4r≥2; `standard`: `2, 6`, 4r≥2; `ui-light`: `2, 4`, 4r≥2), `CR_LOOP_MAX_STEP_BACKS=1`, `CR_LOOP_MAX_CLASS_REOPENS=2`, `CR_LOOP_MAX_CYCLES=2` (`0` disables; plain `reset` preserves branch cycle history; `reset --ack-split-or-redesign --reason "..."` explicitly clears cycle counters with a ledger audit note after PR split or redesign), `CR_LOOP_SKIP_P3=1`, `CR_LOOP_REQUIRE_REBASED=1`, `CR_PR_AUTO_REBASE=1`. To update or clear the persisted review boundary later, run `bash "$T3_STATE" set-scope-brief (--text "..." | --file <path> | --clear)` (or pass `--scope-brief`/`--scope-brief-file` to `prepare`). Any non-empty `scope-brief.md` and user-confirmed `scope-whitelist.md` are automatically injected near the top of every round's `prompt.md`. If `ACTIVE_ROUND=` is printed, resume it in Step 3c first.
 
+**Findings about tests alone** (no production defect):
+
+| Tier | Severity |
+|---|---|
+| `ui-light` | Always P3. `finish` also lowers a P2 to P3 if every location is a tracked test file and the text states only a formal test concern. |
+| `standard`, `high-risk` | P3, or P2 if the finding names a core business or data-safety behavior that the tests leave unverified. |
+
+- A test that damages real data or an external system is judged by that damage in every tier.
+- The engine changes no P2 of a round in which any reviewer reported a P0 or P1, dismissed or not. In doubt it keeps P2.
+- `finish` prints the changes as `RECLASSIFIED=[...]`, and the ledger and report show both severities. Report them in Step 9. Slot results and `merged-result.json` keep the original.
+- `prepare` fixes the tier, `CR_LOOP_SKIP_P3` and the limits for the round, so set them before it. To apply an escalation to an open round, run `cancel-round` and prepare again.
+- Use `ui-light` when a small direct or TDD-exempt UI polish task gets a CR loop. Never use it for a change to a database, sync, auth, recurrence, persistence, concurrency or a local API.
+
 ---
 
 ## Step 3 — Run One Review Round
@@ -151,10 +164,10 @@ bash "$T3_STATE" next --base "$BASE"
 
 Process classes in order `P0 > P1 > P2 > P3`:
 - **5a. Interaction-logic guard (ALWAYS ON)**: if any fix changes gestures, modals/menus/sheets, shortcuts/accessibility, navigation, or default actions, read `edge-cases.md` Step 5a and obtain approval BEFORE editing (orchestrated: escalate via `decision.required` in English; standalone: ask user directly).
-- **5b. Fix the in-scope class and run focused tests**: check related sites, address necessary instances and verify regression coverage. Select failures plus unit checks, affected business cases, callers and adjacent paths from the actual diff. Expand to the relevant module boundary if impact is unclear, **requiring green pass before committing** (fix failure first or stop with handoff):
+- **5b. Fix the in-scope class and run focused tests**: check related sites, address necessary instances and verify regression coverage. Select failures plus unit checks, affected business cases, callers and adjacent paths from the actual diff. If the diff removes or redesigns UI, check that layout, pixel and snapshot tests of the old UI are removed or rewritten and that tests of surviving behavior remain. Expand to the relevant module boundary if impact is unclear, **requiring green pass before committing** (fix failure first or stop with handoff):
   - **Single primary platform default**: when edits touch only shared/platform-agnostic logic, run focused tests on one primary dev platform — skip full task suites, cross-platform simulators, full builds, and repo-wide lint until Step 8.
   - **Platform-specific edit exception**: if a platform-specific file changed, run the focused test/build for that touched platform target.
-- **5c. Codify at source** (mandatory for `RECURRING=` or `step-back`): prefer a behavior regression or existing type/lint protection. Add a source guard only for a concrete architectural constraint that these cannot enforce. Record the evidence in `Prevention:` and `t3-cr-state.sh note`. Never edit `~/.claude/**` or `~/.codex/**`.
+- **5c. Codify at source** (mandatory for `step-back` and for a `RECURRING=` class that still blocks; a recurring P3 is history only): prefer a behavior regression or existing type/lint protection. Add a source guard only for a concrete architectural constraint that these cannot enforce. Record the evidence in `Prevention:` and `t3-cr-state.sh note`. Never edit `~/.claude/**` or `~/.codex/**`.
 - **6–7. Commit & loop** (one commit per dirty round, never `--no-verify`):
   ```text
   fix(<scope>): review round N (<purpose>) — <short summary>

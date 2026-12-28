@@ -74,6 +74,32 @@ If attribution is uncertain, include the enclosing suite or report the gap.
 Do not discard mixed legacy suites, treat an incomplete inventory as all modules,
 or count skipped checks as passing.
 
+## Tests by risk class
+
+Classify each part of a change by what it can break, not by its size or folder.
+
+| Class | What belongs to it | Tests it needs |
+| --- | --- | --- |
+| **Core domain** | Database, sync, auth, recurrence, persistence, concurrency and local APIs | Full Red/Blue contract tests. Each new or changed outcome fails before the fix, or a mutation proves that its test can fail. |
+| **UI polish** | Styling, animation, color, copy and localized layout that leave state, data, interaction rules and contracts as they are | Unit tests of pure functions where there is logic worth testing, plus screenshots or interaction evidence from the real app. If the task card names the [visual gate](visual-gate.md), the gate supplies that evidence. |
+
+- In a mixed change the core rule applies to the core part. Any other change follows
+  the normal rules of its execution tier.
+- UI polish needs no mutation cycle. Do not build a host-rendered pixel-sampling
+  harness only to satisfy a review. Snapshot tests that the target repository
+  already requires stay valid.
+- A review finding about tests alone does not block UI polish. In every class a test
+  that damages real data or an external system is judged by that damage.
+
+### Obsolete UI tests
+
+A change that removes or redesigns UI lists every layout, pixel or snapshot test of
+the old UI in its plan. Each entry has an owner, one of `remove`, `rewrite` or `keep`,
+and a reason. For example, `PanelLayoutTests/oldSidebar`, owner Red, `remove`, the
+sidebar is gone. The listed tests change in the same change as the UI. A test of
+behavior that survives is never removed with them: keep it, or rewrite it against
+the new UI. Red owns integration entries and Blue owns unit entries.
+
 ## Host audit and evidence reuse
 
 Use the existing Host path lists as a private JSON file, outside the checkout.
