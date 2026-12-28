@@ -118,6 +118,22 @@ work, report the evidence, decision it can change and cost of the next step.
 Respect existing incident, budget, approval and autonomous-mode boundaries.
 No live automatic upgrade, downgrade, arbitration or spending is authorized here.
 
+## Machine-wide cap for coding Workers
+
+At most 3 coding Workers run at the same time on this machine, over all repositories and groups. The value is no execution tier and has
+only two layers. Change it only when the user asks. The first command prints the `revision` that the second one needs.
+
+~~~bash
+python3 -B "$POLICY" wip --scope global
+python3 -B "$POLICY" wip --scope global --set 5 --revision "$REVISION"
+python3 -B "$POLICY" wip --scope project --repo "$PWD" --set 1 --revision "$REVISION"
+~~~
+
+An unset global value means 3. A project value is an extra ceiling for the repository in which the code changes, and both apply. `0`
+removes a ceiling, and `--clear` returns to the default. A lower value never stops a Worker that already runs. A waiting task keeps its
+tier, risk and authorization. The cap does not count an undeclared `remote-legacy` launch, a raw `non-shared-legacy` card, a raw host call, an
+older plugin version or a run that a person starts directly. Commands, answers and recovery are in [wip-cap.md](wip-cap.md).
+
 ## Evaluate changes offline
 
 With [collection enabled](insights.md), every accepted grouped `local-v2` launch stores one

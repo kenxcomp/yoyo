@@ -331,3 +331,24 @@ class CrossRepoFixture(SidebarFixture):
         result = self.flow("group", *settle, "--confirm-organized")
         self.finish(gid, command)
         return result
+
+
+class ObservedRuns:
+    """For tests about the group protocol: the scheduler has observed the end of the last run before each send."""
+
+    def end_runs(self, command):
+        """A choice or steer has to wait for the end of the run before it (wip-cap.md)."""
+        for lease in self.flow("wip", "inspect")["leases"]:
+            if lease["threadId"] and command not in lease["commands"]:
+                deleted = {"environmentId": LOCAL, "threadId": lease["threadId"], "error": {
+                    "_tag": "OrchestratorMcpFailure", "code": "thread_not_found", "message": "The thread does not exist."}}
+                self.flow("wip", "observe", "--admission", lease["admissionId"], "--file", self.file(deleted))
+
+    def intent(self, gid, command, *owner):
+        self.end_runs(command)
+        return super().intent(gid, command, *owner)
+
+    def finish(self, gid, command, *extra, **owner):
+        if "dispatched" in extra:
+            self.end_runs(command)
+        return super().finish(gid, command, *extra, **owner)

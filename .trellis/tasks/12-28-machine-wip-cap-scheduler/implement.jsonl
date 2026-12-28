@@ -1,0 +1,10 @@
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Reuse locks, strict JSON decoding, send intents, markers and transport instead of new variants"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Registry, group record, flow record and host must agree on who owns each fact"}
+{"file": "docs/agent-architecture.md", "reason": "Stage authority, evidence and recovery rules that the scheduler must respect"}
+{"file": "docs/execution-policy.md", "reason": "Preference layers and strategy rules that get the new cap"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Prepare, bind, consume, claim and rotation contract"}
+{"file": "plugins/t3-workflow/references/cross-repo.md", "reason": "Send intent, marker, rejection and recovery rules of cross-repository commands"}
+{"file": "plugins/t3-workflow/references/legacy-coordinator.md", "reason": "Ungrouped v1 coordinators need a section for wakes"}
+{"file": "plugins/t3-workflow/references/coordinator-cleanup.md", "reason": "Retirement evidence, schedule blockers and the meaning of thread_not_found"}
+{"file": "plugins/t3-workflow/references/policy.md", "reason": "Documentation of the preference file and its commands"}
+{"file": ".trellis/tasks/12-28-machine-wip-cap-scheduler/research/plans/review-ledger.md", "reason": "Dispositions and guards of D1 to D12"}

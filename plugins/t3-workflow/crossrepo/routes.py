@@ -3,7 +3,6 @@
 The order in `handoff`, `launch` and `dispatch` is fixed: input files and source group, Repo B, the session rule, and
 then the checks of the route.
 """
-from datetime import datetime, timezone
 import os
 import signal
 import subprocess
@@ -11,18 +10,19 @@ import sys
 
 from communication.contracts import ROOT, require, validate
 from communication.group_store import (
-    TERMINAL_COMMAND_STATUSES, authorize_command, canonicalize_slot, find_group, normalize_target_ref,
+    TERMINAL_COMMAND_STATUSES, authorize_command, canonicalize_slot, find_group, is_recent_send, normalize_target_ref,
     require_active_dispatcher, require_active_group,
 )
+from communication.state import common
 from sidebar.layout import LOCAL
 from sidebar.observations import is_text
 from sidebar.placement import is_subagent
 from sidebar.records import Index
+from wip import marked
 
 from . import discovery, guard, host, payload
 
 DISCOVER_AGE, HANDOFF_AGE = 300, 60
-SEND_AGE = 300
 PROBE_TIMEOUT = 10
 _CANDIDATE = {"targetRef", "stream", "groupId", "projectId", "threadId", "link"}
 _ORIGIN_HEAD = "refs/remotes/origin/"
@@ -339,18 +339,19 @@ def _authorized(args, group, entry, ops):
 
 
 def _unsafe_repeat(args, entry):
-    """Only the thread that recorded the send intent gets a call, and only for a short time (I-15).
-
-    T3 drops a repeated request ID only within one provider session of the caller. A later turn can have a new session,
-    where the same call would start a second Worker or run. The age limit stops most of these. The Dispatcher skill
-    forbids a repeat in any later turn.
-    """
+    """Only the thread that recorded the send intent gets a call, and only for a short time (I-15)."""
     require(entry.get("sendIntentAt") and entry.get("sendIntentBy"),
             "record the send intent first with group complete --status dispatched")
-    sent = datetime.fromisoformat(entry["sendIntentAt"].removesuffix("Z") + "+00:00")
-    if entry["sendIntentBy"] != args.dispatcher or (datetime.now(timezone.utc) - sent).total_seconds() > SEND_AGE:
+    if not is_recent_send(entry, args.dispatcher):
         return {"outcome": "reconcile_required", "sendIntentBy": entry["sendIntentBy"]}
     return None
+
+
+def _counted(group, entry, target, answer):
+    """The last step before a call for this machine: its run has a place under the coding cap (wip-cap.md)."""
+    if target["environmentId"] != LOCAL:
+        return answer
+    return marked.before_payload(common("."), group, entry, answer, repository=target["repository"])
 
 
 def worker_launch(args):
@@ -366,11 +367,11 @@ def worker_launch(args):
     if refused:
         return refused
     first = frozen["payload"]["launch"]
-    return {"outcome": "ready", "hostCall": _call(
+    return _counted(group, entry, target, {"outcome": "ready", "hostCall": _call(
         "t3_thread_launch", target["environmentId"], projectId=target["projectId"], title=first["title"],
         message=first["message"], workspaceStrategy=_workspace(target["targetBranch"]),
         clientRequestId=guard.launch_request_id(args.group, args.command_id), notifyOnCompletion=True,
-        **({"modelSelection": first["modelSelection"]} if "modelSelection" in first else {}))}
+        **({"modelSelection": first["modelSelection"]} if "modelSelection" in first else {}))})
 
 
 def worker_send(args):
@@ -381,10 +382,10 @@ def worker_send(args):
         return refused
     require(guard.is_live(task), "the cross-repo task is not live")
     text = command["choice"] if command["op"] == "task.resolve" else command["summary"]
-    return {"outcome": "ready", "hostCall": _call(
+    return _counted(group, entry, target, {"outcome": "ready", "hostCall": _call(
         "t3_thread_send", target["environmentId"], threadId=task["workerThreadId"], mode="queue",
         clientRequestId=guard.request_id("xrepo-worker-send-", args.group, args.command_id),
-        message=f"{guard.marker(args.group, args.command_id)}\n{text}")}
+        message=f"{guard.marker(args.group, args.command_id)}\n{text}")})
 
 
 COMMANDS = {"resolve": resolve, "discover": discover, "handoff": handoff, "default-branch": default_branch,

@@ -8,7 +8,7 @@ import sys
 
 from kerrigan_support import FLOW, HUB, NEXT, OPTIONS, SCRATCH, SUMMARY, KerriganFixture, envelope, numbered
 from cross_repo_support import LEAD, LEAD_B, PROJECT_A, PROJECT_B, ROOT, link, run_id
-from sidebar_support import CLEANUP, DISPATCHER, LOCAL, TASK, WORKER, git_snapshot
+from sidebar_support import CLEANUP, DISPATCHER, LOCAL, TASK, WORKER, digest, git_snapshot
 
 
 class Registering(KerriganFixture):
@@ -171,9 +171,9 @@ class Registering(KerriganFixture):
         self.freeze_cleanup_role()
         self.legacy_roles()
 
-    def role_race(self, args, at, *, projects=None, thread=HUB):
+    def role_race(self, args, at, *, projects=None, thread=HUB, destination=".json"):
         self.state_file.unlink(missing_ok=True)
-        with self.paused(*args, destination=".json", at=at, cli=FLOW) as (writer, release):
+        with self.paused(*args, destination=destination, at=at, cli=FLOW) as (writer, release):
             starter = self.invoke(*self.start_args(thread, projects=projects), background=True)
             deadline = time.monotonic() + 8
             while not self.state_file.exists() and starter.poll() is None and time.monotonic() < deadline:
@@ -225,7 +225,8 @@ class Registering(KerriganFixture):
         common = ("--coordinator", coordinator, "--task", TASK, "--project", PROJECT_B)
         args = ("prepare", *common, "--stage", "1", "--tier", "ui-light",
                 "--launch", self.file(launch), "--batch", "legacy")
-        prepared = self.role_race(args, self.other, thread=coordinator)
+        # `prepare` writes the registry of the coding cap first. The race is about the flow record.
+        prepared = self.role_race(args, self.other, thread=coordinator, destination=digest([coordinator, TASK]) + ".json")
         self.role_race(("bind", *common, "--worker", self.worktree, "--thread", worker,
                         "--run", run_id(worker, 1), "--request", prepared["clientRequestId"],
                         "--selection", self.file(batch["modelSelection"])), self.other, thread=worker)

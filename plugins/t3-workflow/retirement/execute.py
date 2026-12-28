@@ -3,6 +3,9 @@ from communication import continuation, drift
 from communication.cleanup_correction import history_runs
 from communication.contracts import digest
 from sidebar import archive
+from sidebar.layout import LOCAL
+from wip import recovery
+from wip.delivery import Note
 
 from . import admission, direct, evidence, ledger as ledgers, messages, phases, plan as plans, preflight, \
     scope as ownership
@@ -62,6 +65,7 @@ class Run:
     def __init__(self, cwd, thread, directory, answer):
         self.local, self.directory, self.answer = Local(cwd, thread), directory, answer
         self.data = self.unit = self.forced = self.failed_schedule = None
+        self.ended = []  # Worker threads of this machine whose end this call has proven.
 
     def result(self):
         try:
@@ -244,6 +248,11 @@ class Run:
             raise halt("cleanup_failed", step["subject"], "The worktree does not show a finished cleanup."
                        + (f" Left: {preflight.some(left)}." if left else ""))
         self.data["proofs"] = proofs
+        self._has_ended(step)
+
+    def _has_ended(self, step):
+        if step["environmentId"] == LOCAL:
+            self.ended.append(step["threadId"])
 
     def _force_unarchive(self, step, name):
         key = step["environmentId"], step["threadId"]
@@ -272,6 +281,7 @@ class Run:
             elif name == "archive-worker":
                 # From now on the confirmed facts have it archived, whatever proves that later.
                 self.data["plan"]["facts"]["workers"][step["action"][1]]["archived"] = True
+                self._has_ended(step)
         elif name == "delete-schedule":
             self.data["deletedSchedules"] = [*self.data["deletedSchedules"], step["subject"]]
         elif name == "disable-session" and step["before"]["failedSchedule"]:
@@ -474,4 +484,8 @@ class Run:
 
 
 def next_step(cwd, thread, directory, answer):
-    return Run(cwd, thread, directory, answer).result()
+    run = Run(cwd, thread, directory, answer)
+    result, note = run.result(), Note()
+    for worker in run.ended:
+        note.attempt(recovery.retired, note, run.local.common, worker)
+    return note.attach(result)

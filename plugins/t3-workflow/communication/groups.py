@@ -549,12 +549,13 @@ def board(repo, *, target_ref=None, stream=None, all_streams=False, group_id=Non
             "drift": drift.compute_group_drift(repo, g, kenotex_ctx=kctx if is_active else None),
             "consensus": g.get("consensus") or [],
         })
+    from wip import projection
     if single_mode:
-        return {"found": bool(items), "group": items[0] if items else None}
+        return projection.on_board({"found": bool(items), "group": items[0] if items else None}, items)
     out = {"groups": items, "count": len(items)}
     if target_ref is not None:
         out["targetRef"] = normalize_target_ref(target_ref)
-    return out
+    return projection.on_board(out, items)
 
 
 def wake(repo, *, group_id, task_id=None, request_id=None, kind="result", command_id=None):

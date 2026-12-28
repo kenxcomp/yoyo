@@ -140,7 +140,7 @@ python3 -B "$FLOW" group submit --file "$COMMAND_JSON" [--payload "$LAUNCH_BRIEF
 When `--deliver` returns `delivered`, the outbox entry is already sent and acknowledged atomically. On `fallback_host_call` (or `--no-send` / `T3_FLOW_AUTO_DELIVER=0`), forward `delivery.fallback[].hostCall.args` directly to `t3_thread_send` and run its `ackCommand`.
 - In each `local-v2` launch brief set top-level `risk` and `reviewers` (`slot1`, `slot2`, … in council order) from the evidence of Step 1, per `<PLUGIN_ROOT>/references/policy.md`. Leave out what you do not know and never invent it.
 - Supported ops: `task.launch` (requires launch brief payload for `local-v2`, and the `dispatch` payload for a task in Repo B), `plan.approve` (bind `decisionId`, `originReceiptId`, and `expectedPlanGuard` for grouped `plan-approval` pauses), `stage.advance`, `task.resolve`, `task.steer`, `task.settle`, `pr.merge` (requires `prUrl` + `expectedHeadSha`), `reconcile.confirm` (confirm human-direct continuation attribution with `confirmDecisionId`, `receiptId`, `payloadDigest`, `observedRunId`, `expectedHeadSha`), `dispatcher.refresh`.
-- Rotation (`bind-dispatcher --rotate --dead-evidence ...`) is allowed ONLY after confirming the previous Dispatcher thread is dead/unrecoverable and reconciling any open host intents.
+- Rotation (`bind-dispatcher --rotate --dead-evidence ...`) is allowed ONLY after confirming the previous Dispatcher thread is dead/unrecoverable and reconciling any open host intents. Reconciling means that you looked for the run of each one. A send intent without a clear match does not stop the rotation: its command is never replayed, the new Dispatcher sets it to `reconcile_required`, its slot stays counted, and you tell the user about that one command. All other commands, tickets and receipts go on.
 - Closing a finished group: once all commands and tasks are settled, run `python3 -B "$FLOW" group close --group "$GROUP_ID" --lead "$CURRENT_THREAD_ID"` (or `--force --reason "..."` when explicitly retiring early) to unbind the Main Window and branch cleanly. To retire this whole Coordinator with all its Workers, Dispatchers, sessions and groups, use `$t3-coordinator-cleanup`, only on the user's explicit request.
 
 ---
@@ -161,6 +161,12 @@ When `--deliver` returns `delivered`, the outbox entry is already sent and ackno
    python3 -B "$PLUGIN_ROOT/scripts/t3-quality.py" delivery-feedback --repo "$PWD" --group "$GROUP_ID" --task "$MODEL_TASK_ID" --outcome <clean|regression|reopen|rollback>
    ```
    Silence stays unknown. A passed gate, a merge, Autonomous Mode and standing rules never answer for the user. Report a refusal once and continue. Record a later incident only when the user reports it, with its own `--event-id`.
+
+8. **Machine-wide slots (`references/wip-cap.md`)**: at most 3 coding Workers run at the same time on this machine by default. A task whose `scheduling` on the board is `queued_for_wip_slot` waits for a slot and starts by itself. Tell the user the position, never launch it in another way, and change the limit with `t3-policy.py wip` only when the user asks. On `T3_WIP_ATTENTION_V1` read the thread in `dispatcherThreadId` with `t3_thread_read`:
+   - It is alive: forward the wake. Send it the same JSON object with `t3_thread_send(mode: "queue")` and the first line `T3_WIP_WAKE_V1`.
+   - It is confirmed dead: rotate the Dispatcher as in Step 3 and deliver `dispatcher.init`. This needs no answer from the user.
+   - You cannot tell: change nothing and tell the user. A failed read is no proof of death.
+   Without a `groupId` the message is about your own `version: 1` task (`references/legacy-coordinator.md`).
 
 ### Kerrigan: the optional shared front desk
 

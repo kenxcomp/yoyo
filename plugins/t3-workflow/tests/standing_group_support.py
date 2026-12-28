@@ -167,6 +167,18 @@ class GroupFixture(unittest.TestCase):
         self.assertEqual(len(decisions), 1, "fixture opens one decision")
         return decisions[0]
 
+    def dispatch_resolution(self, choice, cid="resolution"):
+        """Prepare the run that carries a claimed choice. Without it `group complete` refuses (wip-cap.md)."""
+        selection = self._batch(TASK, "resolution-batch")["modelSelection"]
+        text = self.home / "resolution.txt"
+        text.write_text(choice)
+        prepared = self.obj(self._flow(
+            self.repo, "prepare", "--coordinator", self.scope, "--task", TASK, "--project", "proj-1", "--stage", "1",
+            "--group", self.gid, "--dispatcher-thread", self.dispatcher, "--epoch", str(self.epoch), "--command-id", cid,
+            "--batch", "resolution-batch", "--selection", self._wjson("resolution-selection", selection),
+            "--resolution", text, ok=False), "prepare the run of the choice")
+        self.assertIn("clientRequestId", prepared)
+
     def seed_pause(self, *, plan=False):
         """Set up the documented receipt format independently of result's new flags."""
         incident = dict(INCIDENT)

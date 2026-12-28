@@ -15,6 +15,9 @@ KNOWN_LAYER_KEYS = frozenset({"tier", "shadow", "uiDesign", "uiDesignPrompt"})
 REQUIRED_TOP_KEYS = frozenset({"v", "metrics", "global_layer", "project", "thread", "task"})
 KEY = re.compile("[0-9a-f]{64}")
 _UNSET = object()
+# The cap is no part of the strategy: it stays out of KNOWN_LAYER_KEYS, and only its own readers validate it.
+WIP_CAP = "wipCap"
+WIP_DEFAULT, WIP_MAX = 3, 1024
 
 
 def _path():
@@ -196,6 +199,53 @@ def save_preferences(keys, *, revision, scope, tier=_UNSET, shadow=_UNSET, metri
             start()
         _write_atomic(path, data)
     return _view(data, keys)
+
+
+def _wip_cap(layer):
+    value = layer.get(WIP_CAP)
+    require(value is None and WIP_CAP not in layer or type(value) is int and 0 <= value <= WIP_MAX, "invalid wip cap")
+    return value
+
+
+def read_wip_limits():
+    """(global ceiling, {project key: ceiling}) for an admission. 0 removes a ceiling."""
+    data = _read(lenient_metrics=True)
+    configured = _wip_cap(data["global_layer"])
+    projects = {key: _wip_cap(layer) for key, layer in data["project"].items() if WIP_CAP in layer}
+    return WIP_DEFAULT if configured is None else configured, projects
+
+
+def _wip_view(data, scope, project):
+    configured = {"global": _wip_cap(data["global_layer"]), "project": _wip_cap(data["project"].get(project, {}))}
+    return {"revision": digest([project, data]), "scope": scope, "configured": configured, "effective": {
+        "global": WIP_DEFAULT if configured["global"] is None else configured["global"], "project": configured["project"]}}
+
+
+def read_wip(scope, project):
+    """`project` is a project key, or empty outside of a repository."""
+    return _wip_view(_read(lenient_metrics=True), scope, project)
+
+
+def save_wip(scope, project, value, revision):
+    """Store the ceiling of one scope, or remove it with None. Every other field stays as it is."""
+    require(scope in ("global", "project") and (scope == "global" or KEY.fullmatch(project)), "missing scope identity")
+    require(value is None or type(value) is int and 0 <= value <= WIP_MAX, "invalid wip cap")
+    path = _path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(not path.parent.is_symlink(), "unsafe strategy directory")
+    fd = os.open(path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = _read()
+        require(_wip_view(data, scope, project)["revision"] == revision, "strategy changed, reload before saving")
+        layer = data["global_layer"] if scope == "global" else data["project"].setdefault(project, {})
+        layer.pop(WIP_CAP, None)
+        if value is not None:
+            layer[WIP_CAP] = value
+        if scope == "project" and not layer:
+            del data["project"][project]
+        _write_atomic(path, data)
+    return _wip_view(data, scope, project)
 
 
 def copy_scope_layer_if_absent(scope, src_key, dst_key):

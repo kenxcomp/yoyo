@@ -2,13 +2,13 @@
 from copy import deepcopy
 import unittest
 
-from cross_repo_support import DISPATCHER, SHAPES, WORKER, CrossRepoFixture
+from cross_repo_support import DISPATCHER, SHAPES, WORKER, CrossRepoFixture, ObservedRuns
 from retirement import messages
 
 OLD = "2026-12-26T00:00:00Z"
 
 
-class HostPages(CrossRepoFixture):
+class HostPages(ObservedRuns, CrossRepoFixture):
     def host_pages(self, items, worktree, **options):
         """The host leaves out `earlierPosition` on the oldest page and lists runs only on the newest one."""
         pages = self.pages(items, worktree, **options)

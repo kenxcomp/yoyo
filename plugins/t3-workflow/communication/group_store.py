@@ -1,4 +1,5 @@
 """Low-level Project Group filesystem store, lock ordering, and read-only scanning (I-1, I-4, I-14)."""
+import calendar
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -40,6 +41,7 @@ LOCK_RANKS = {
     "hook_state": 6,
     "kenotex_binding": 6,
     "confirm_receipts": 6,
+    "wip_registry": 6,
 }
 _LOCK_STATE = threading.local()
 
@@ -552,6 +554,20 @@ def transfer_permit(cmd, epoch):
 
 
 SETTLED_HOLD = "command_of_settled_task"
+
+
+SEND_AGE = 300
+
+
+def is_recent_send(cmd, dispatcher_thread):
+    """Whether this thread recorded the send intent a short time ago, so that it can repeat the identical call.
+
+    T3 drops a repeated request ID only within one provider session of the caller. A later turn can have a new session,
+    where the same call would start a second Worker or run. The age limit stops most of these. The Dispatcher skill
+    forbids a repeat in any later turn.
+    """
+    age = time.time() - calendar.timegm(time.strptime(cmd["sendIntentAt"], "%Y-%m-%dT%H:%M:%SZ"))
+    return cmd["sendIntentBy"] == dispatcher_thread and age <= SEND_AGE
 
 
 def is_settled_hold(group, cmd):

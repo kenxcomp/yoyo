@@ -19,6 +19,8 @@ from observability.store import collection_enabled
 from policy import dispatch, routing, standard, tdd
 from policy.preferences import read_launch_preferences
 from visualgate import gate, waiver
+from wip import Waiting, cli as wip_commands, flow as wip_flow
+from wip.delivery import Note
 
 
 def read(path):
@@ -439,7 +441,7 @@ def read_result(args, r):
 
 
 def coordinator(root, args, r, event, *, group=None, launch_obj=None, resolution_text=None,
-                authorized_by=None, legacy_plan_confirmed=False):
+                authorized_by=None, legacy_plan_confirmed=False, admit=None):
     if args.op == "status":
         require(r, "no request")
         out = {k: r[k] for k in ("version", "groupId", "groupScopeId", "targetRef", "stream", "prPrefix",
@@ -477,7 +479,7 @@ def coordinator(root, args, r, event, *, group=None, launch_obj=None, resolution
                                    retry=args.retry, approve=args.approve_plan, channel=args.channel,
                                    resolution=res_txt, group=group, authorized_by=authorized_by,
                                    legacy_plan_confirmed=legacy_plan_confirmed,
-                                   command_id=args.command_id, activate=args.visual_gate,
+                                   command_id=args.command_id, activate=args.visual_gate, admit=admit,
                                    approval=dict(approval=args.visual_approval, session=args.visual_session,
                                                  pause_event=args.pause_event))
         if route:
@@ -552,6 +554,39 @@ def check_activation(root, args, record, group=None):
             "visual_gate_flag_required: this command activates the visual gate, repeat prepare with --visual-gate")
 
 
+def _wip_gate(root, args):
+    if args.op != "prepare":
+        return None
+    args.wip = wip_flow.Gate(root, command_id=args.command_id)
+    args.wip.sweep()
+    return args.wip
+
+
+def _wip_after(root, args, r, result, gate, *, group=None):
+    """After the commit and all locks: the lease check before a payload, the binding, or the release (wip-cap.md)."""
+    if gate:
+        gate.confirm(r)
+        return gate.note.attach(result)
+    note = Note()
+    if args.op == "bind":
+        wip_flow.bound(note, root, r, group=group)
+    else:
+        wip_flow.finished(note, root, coordinator=args.coordinator, task=args.task)
+    return note.attach(result)
+
+
+def _run_flow(root, args):
+    """A request that has to wait leaves the transaction without a write and answers with exit 0."""
+    try:
+        return _run_fenced_flow(root, args)
+    except Waiting as waiting:
+        return args.wip.note.attach(waiting.answer)
+    except Exception:
+        if getattr(args, "wip", None):
+            args.wip.abort()
+        raise
+
+
 def _run_fenced_flow(root, args):
     """Enforce global lock order group.lock -> task.lock and dual-track write fence (I-1, I-10)."""
     if args.op == "status":
@@ -572,6 +607,7 @@ def _run_fenced_flow(root, args):
                 require(False,
                         f"active project group(s) {ids} govern {target_branch}; "
                         "pass --group, --dispatcher-thread, --epoch, and --command-id")
+    wip = _wip_gate(root, args)
     if not group_id:
         with transaction(root, args.coordinator, args.task, write=True) as r:
             require(r.get("version") != 2,
@@ -579,9 +615,11 @@ def _run_fenced_flow(root, args):
             if args.op == "prepare":
                 check_activation(root, args, r)
             event = read_result(args, r) if args.op == "consume" else None
-            result = coordinator(root, args, r, event)
+            result = coordinator(root, args, r, event, admit=wip and wip.admit)
+        if wip:
+            wip.reserved = None  # The record is committed, so an error from here on cancels nothing.
         observe(args, r, result, event)
-        return result
+        return _wip_after(root, args, r, result, wip)
     # Grouped v2 write path: strictly acquire group.lock (rank 2) BEFORE task.lock (rank 3).
     require(args.dispatcher_thread and args.epoch is not None,
             "grouped flow write requires --dispatcher-thread and --epoch")
@@ -592,6 +630,8 @@ def _run_fenced_flow(root, args):
     launch_obj = read(args.launch) if (args.op == "prepare" and getattr(args, "launch", None)) else None
     resolution_text = Path(args.resolution).read_text() if (args.op == "prepare" and getattr(args, "resolution", None)) else None
     with groups.group_transaction(root, meta_group["targetRef"], stream=meta_group.get("stream"), write=False) as live_group:
+        if wip:
+            wip.group = live_group
         with transaction(root, args.coordinator, args.task, write=True) as r:
             if r:
                 require(r.get("version") == 2 and r.get("groupId") == group_id,
@@ -620,9 +660,12 @@ def _run_fenced_flow(root, args):
             result = coordinator(root, args, r, event, group=live_group,
                                  launch_obj=launch_obj, resolution_text=resolution_text,
                                  authorized_by=fence_meta.get("authorizedBy"),
-                                 legacy_plan_confirmed=fence_meta.get("legacyPlanConfirmed", False))
+                                 legacy_plan_confirmed=fence_meta.get("legacyPlanConfirmed", False),
+                                 admit=wip and wip.admit)
+    if wip:
+        wip.reserved = None
     observe(args, r, result, event)
-    return result
+    return _wip_after(root, args, r, result, wip, group=live_group)
 
 
 def main(args):
@@ -663,13 +706,15 @@ def main(args):
             standard.quality(committed, args.proof, repo=root)
             return result
         return worker(root, args, head, current)
-    return _run_fenced_flow(root, args)
+    return _run_flow(root, args)
 
 
 if __name__ == "__main__":
     try:
         if sys.argv[1:2] and sys.argv[1] in build_outputs.COMMANDS:
             output = build_outputs.main(sys.argv[1:])
+        elif sys.argv[1:2] == ["wip"]:
+            output = wip_commands.main(sys.argv[2:])
         else:
             output = main(parser().parse_args())
         print(output if isinstance(output, str) else encode(output))

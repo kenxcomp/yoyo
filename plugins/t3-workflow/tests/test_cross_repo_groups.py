@@ -1,12 +1,13 @@
 """Direct cross-repo dispatch, using isolated Git repositories and saved host evidence."""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import subprocess
 
 from cross_repo_support import (
     AUTONOMOUS, CARD, DISPATCHER, FLOW, LEAD, LINKED, LOCAL, OWN_ENVIRONMENT, PROJECT_A,
-    PROJECT_B, ROOT, WORKER, CrossRepoFixture, run_id,
+    PROJECT_B, ROOT, WORKER, CrossRepoFixture, ObservedRuns, run_id,
 )
 from communication.group_store import command_file_path, hook_state_dir, scan_groups
 from policy import stop_guard
@@ -35,7 +36,16 @@ def marker(gid, command):
     return f"[t3-xrepo:{gid}:{command}]"
 
 
-class CrossRepoGroups(CrossRepoFixture):
+class CrossRepoGroups(ObservedRuns, CrossRepoFixture):
+    def setUp(self):
+        super().setUp()
+        # The tables of one HOME leave more launches and force-closed groups behind than the coding cap allows.
+        prefs = Path(os.environ["HOME"]) / ".config/t3-workflow/strategy.json"
+        prefs.parent.mkdir(parents=True)
+        prefs.write_text(json.dumps({"v": 1, "metrics": False, "global_layer": {"wipCap": 0}, "project": {}, "thread": {},
+                                     "task": {}}))
+        prefs.chmod(0o600)
+
     def planned(self, gid, **options):
         result = self.dispatch(gid, **options)
         self.assertEqual(result["outcome"], "ready", result)

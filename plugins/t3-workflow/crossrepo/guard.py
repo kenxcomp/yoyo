@@ -216,7 +216,7 @@ def before_notify(repo, group, notification):
     return check
 
 
-def before_complete(repo, group, command_id, *, status, dispatcher, error, worker_read):
+def before_complete(repo, group, command_id, *, status, dispatcher, error, worker_read, admit=_pass):
     entry = (group.get("commands") or {}).get(command_id) or {}
     op, task_id = entry.get("op"), entry.get("taskId")
     if status not in ("completed", "dispatched", "rejected"):
@@ -236,12 +236,12 @@ def before_complete(repo, group, command_id, *, status, dispatcher, error, worke
         if status == "rejected":
             if command.get("sendIntentAt"):
                 _check_rejection(locked, command, task, dispatcher, error, worker_read)
-        elif declared.current(locked) is None:
+        elif declared.current(locked) is None or status == "dispatched" and command.get("sendIntentAt"):
             return
         elif status == "dispatched":
-            if not command.get("sendIntentAt"):
-                _check_intent(locked, command, task)
-                command.update(sendIntentAt=now_iso(), sendIntentBy=dispatcher)
+            _check_intent(locked, command, task)
+            admit(locked, command, task, declared.target)
+            command.update(sendIntentAt=now_iso(), sendIntentBy=dispatcher)
         elif op == "task.launch":
             require(task.get("launchCommandId") == command_id and task.get("workerThreadId")
                     and task.get("launchClientRequestId") == launch_request_id(locked["groupId"], command_id),
@@ -307,10 +307,13 @@ def _worker_messages(pages, thread):
 
 
 def _marked_run(group, command, task, worker_read):
-    """The status of the one run that this command started in the bound Worker."""
     require(command.get("sendIntentAt"), "the send intent of this command is not recorded")
     found = _worker_messages(_saved_pages(worker_read), task.get("workerThreadId"))
-    code, sender = marker(group["groupId"], command["commandId"]), command.get("sendIntentBy")
+    return marked_status(found, marker(group["groupId"], command["commandId"]), command.get("sendIntentBy"))
+
+
+def marked_status(found, code, sender):
+    """The status of the one run that a message of `sender` with this marker started."""
     # The oldest user message is the launch. In any other one a missing part could hide a second run of this command.
     later = [item for item in found.items if item["type"] == "user_message"][1:]
     require(not any(messages.is_cut([item]) and item.get("senderThreadId") == sender

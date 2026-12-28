@@ -99,7 +99,7 @@ class Installation(unittest.TestCase):
         packages = [("t3-workflow", str(p.relative_to(PLUGINS / "t3-workflow")))
                     for pattern in ("standing/*.py", "autonomous_audit/*.py", "autonomous_audit/web/*", "webpanel/*.py",
                                     "sidebar/*.py", "retirement/*.py", "inquiry/*.py", "kerrigan/*.py", "buildoutputs/*.py",
-                                    "visualgate/*.py", "nativebridge/*.py")
+                                    "visualgate/*.py", "nativebridge/*.py", "wip/*.py")
                     for p in sorted((PLUGINS / "t3-workflow").glob(pattern))]
         self.assertTrue(packages)
         packages += [("t3-workflow", "scripts/t3-peer-inquiry.py"), ("t3-workflow", "references/peer-inquiry.md"),

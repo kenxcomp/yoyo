@@ -14,6 +14,15 @@ def _read_json(path):
     return decode(_read_bytes(path))
 
 
+def _wip_ended(root, *, no_send=False, **rows):
+    """Release what the committed records of these rows ended. The answer goes through `attach` of the result (wip-cap.md)."""
+    from wip import delivery, recovery
+    from .state import common
+    note = delivery.Note(no_send=no_send)
+    note.attempt(recovery.refresh, note, common(root), **rows)
+    return note
+
+
 def register_group_parser(commands):
     g = commands.add_parser("group", help="Project Group control plane & read-only projections")
     sub = g.add_subparsers(dest="group_op", required=True)
@@ -107,6 +116,13 @@ def register_group_parser(commands):
     c.add_argument("--worker-read", help="saved t3_thread_read pages of the bound cross-repo Worker")
     c.add_argument("--deliver", action="store_true")
     c.add_argument("--no-send", action="store_true")
+
+    c = sub.add_parser("prepare-direct")
+    c.add_argument("--group", required=True)
+    c.add_argument("--command", required=True)
+    c.add_argument("--dispatcher", required=True)
+    c.add_argument("--epoch", required=True, type=int)
+    c.add_argument("--worker-read", help="saved t3_thread_read pages that show the running Worker of a steer")
 
     c = sub.add_parser("notify")
     c.add_argument("--file", required=True, help="group-notification JSON file or -")
@@ -244,6 +260,10 @@ def dispatch_group(root, args):
     if op == "canonicalize":
         return group_store.canonicalize_slot(target_ref=args.target, stream=args.stream)
     if op == "bootstrap":
+        old = group_store.find_group(root, target_ref=args.target, stream=args.stream or "", strict=False)
+        # The new group replaces the record of a closed one, which can still prove that something was never sent.
+        ended = (_wip_ended(root, no_send=args.no_send, group_id=old["groupId"], locked=True)
+                 if old and old.get("status") == "closed" else None)
         res = groups.bootstrap(
             root, target_ref=args.target, lead_thread=args.lead, project=args.project,
             environment=args.environment, lead_link=args.lead_link,
@@ -262,7 +282,7 @@ def dispatch_group(root, args):
             res["delivery"] = transport.deliver_group_outbox(
                 root, group_id=res["groupId"], no_send=bool(args.no_send),
             )
-        return res
+        return ended.attach(res) if ended else res
     if op == "bind-dispatcher":
         res = groups.bind_dispatcher(
             root, group_id=args.group, dispatcher_thread=args.dispatcher,
@@ -306,21 +326,25 @@ def dispatch_group(root, args):
             )
         return res
     if op == "claim":
-        return group_commands.claim(
+        res = group_commands.claim(
             root, group_id=args.group, dispatcher_thread=args.dispatcher,
             epoch=args.epoch, command_id=args.command,
             claim_refresh_seq=args.claim_refresh_seq,
         )
+        from wip import projection
+        waiting = projection.tickets_of(args.group)
+        return {**res, "wipTickets": waiting} if waiting else res
     if op == "permit":
         return group_commands.permit(
             root, group_id=args.group, command_id=args.command,
             dispatcher_thread=args.dispatcher, epoch=args.epoch, session_id=args.session,
         )
     if op == "close":
-        return groups.close_group(
+        res = groups.close_group(
             root, group_id=args.group, lead_thread=args.lead,
             force=args.force, reason=args.reason, expect_record=args.expect_record,
         )
+        return _wip_ended(root, group_id=args.group, locked=True).attach(res)
     if op == "verify-merge":
         res = group_commands.verify_merge_gate(
             root, group_id=args.group, command_id=args.command,
@@ -341,9 +365,9 @@ def dispatch_group(root, args):
             root, group_id=args.group, command_id=args.command,
             dispatcher_thread=args.dispatcher, epoch=args.epoch,
             status=args.status, result_ref=args.result_ref, error=args.error,
-            worker_read=_read_json(args.worker_read) if args.worker_read else None,
+            worker_read=_read_json(args.worker_read) if args.worker_read else None, no_send=bool(args.no_send),
         )
-        if args.deliver or args.no_send:
+        if (args.deliver or args.no_send) and "command" in res:
             from . import transport
             ref_ob = res.get("refreshOutbox")
             res["delivery"] = transport.deliver_group_outbox(
@@ -352,6 +376,12 @@ def dispatch_group(root, args):
                 role="dispatcher", no_send=bool(args.no_send),
             )
         return res
+    if op == "prepare-direct":
+        from wip import marked
+        return marked.prepare_direct(
+            root, group_id=args.group, command_id=args.command, dispatcher_thread=args.dispatcher, epoch=args.epoch,
+            worker_read=_read_json(args.worker_read) if args.worker_read else None,
+        )
     if op == "notify":
         n_obj = _read_json(args.file)
         res = group_commands.notify(
@@ -418,12 +448,13 @@ def dispatch_group(root, args):
         evidence = (args.evidence or "").strip() or None
         require(bool(args.extend_correction) == bool(evidence), "--extend-correction and --evidence belong together")
         require(not (evidence and args.confirm_organized), "--extend-correction does not confirm a settlement")
-        return group_commands.settle_cleanup(
+        res = group_commands.settle_cleanup(
             root, group_id=args.group, command_id=args.command, task_id=args.task,
             dispatcher_thread=args.dispatcher, epoch=args.epoch,
             run_id=args.run, run_status=args.status, run_idle=args.idle,
             confirm_organized=args.confirm_organized, extension_evidence=evidence,
         )
+        return _wip_ended(root, group_id=args.group, task=args.task).attach(res)
     if op in ("remote-state", "task-state"):
         return group_commands.set_remote_task_state(
             root, group_id=args.group, task_id=args.task,
@@ -472,7 +503,7 @@ def dispatch_group(root, args):
                 outbox_ids=[ob["outboxId"]] if ob else None, role="dispatcher",
                 no_send=bool(args.no_send),
             )
-        return res
+        return _wip_ended(root, no_send=args.no_send, group_id=args.group, task=args.task).attach(res)
     if op == "ack-wake":
         from . import continuation, transport
         group = groups.find_group(root, group_id=args.group, strict=True)
