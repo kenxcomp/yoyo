@@ -920,14 +920,14 @@ def _run_temp_index_apply(top, from_sha, to_tree, delta_raw):
 
 
 def _parent_entries(top, paths):
-    """Return {parent directory: (kind on disk, POSIX mode)} for every parent of paths below top."""
+    """Return {parent directory: disk entry} for every parent of paths below top."""
     parents = {p[:i] for p in paths for i, char in enumerate(p) if char == ord("/")}
-    entries = {d: _capture_disk_entry(top / os.fsdecode(d)) for d in parents}
-    return {d: (kind, mode) for d, (kind, _data, mode) in entries.items()}
+    return {d: _capture_disk_entry(top / os.fsdecode(d)) for d in parents}
 
 
 def _capture_disk_entry(full):
-    """Capture exact on-disk kind, raw bytes/symlink target, and POSIX mode for faithful mid-write rollback."""
+    """Capture exact on-disk kind, raw bytes/symlink target/directory owner and group, and POSIX mode for faithful
+    mid-write rollback. ACLs and extended attributes are not captured."""
     try:
         st = os.lstat(full)
     except (FileNotFoundError, NotADirectoryError):
@@ -937,7 +937,7 @@ def _capture_disk_entry(full):
     if stat.S_ISREG(st.st_mode):
         return ("file", full.read_bytes(), stat.S_IMODE(st.st_mode))
     if stat.S_ISDIR(st.st_mode):
-        return ("dir", None, stat.S_IMODE(st.st_mode))
+        return ("dir", (st.st_uid, st.st_gid), stat.S_IMODE(st.st_mode))
     return ("other", None, stat.S_IMODE(st.st_mode))
 
 
@@ -1162,7 +1162,7 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=Non
             apply_base, apply_raw = live_sha, final_raw
             if absent:
                 # Such an addition would be written through a symlink at a parent, out of the checkout.
-                blocked = [d for d, (kind, _mode) in _parent_entries(top, absent).items()
+                blocked = [d for d, (kind, _data, _mode) in _parent_entries(top, absent).items()
                            if kind not in ("missing", "dir")]
                 if blocked:
                     raise AdoptPreMutationError(
@@ -1207,7 +1207,7 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=Non
                 if not foreign_targets:
                     restore_ok = True
                     # Git removes a directory with its last file, so restoring a leaf can create its parents anew.
-                    lost_dirs = [d for d, (kind, _mode) in _parent_entries(top, final_raw).items()
+                    lost_dirs = [d for d, (kind, _data, _mode) in _parent_entries(top, final_raw).items()
                                  if kind == "missing" and pre_dirs[d][0] == "dir"]
                     for p in owned_paths:
                         rel = p.decode("utf-8", errors="surrogateescape")
@@ -1218,15 +1218,17 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=Non
                         except OSError:
                             restore_ok = False
                     # Deepest first. A directory that existed before stays, even if it is empty.
-                    for d in sorted((d for d, (kind, _mode) in pre_dirs.items() if kind == "missing"), reverse=True):
+                    for d in sorted((d for d, (kind, _data, _mode) in pre_dirs.items() if kind == "missing"), reverse=True):
                         try:
                             os.rmdir(top / os.fsdecode(d))
                         except OSError:
                             pass  # the comparison below reports what is left
                     # After all leaves and deepest first, because an old mode can deny access to what is below.
                     for d in sorted(lost_dirs, reverse=True):
+                        _kind, (uid, gid), mode = pre_dirs[d]
                         try:
-                            os.chmod(top / os.fsdecode(d), pre_dirs[d][1])
+                            os.chown(top / os.fsdecode(d), uid, gid)  # first, because it can clear mode bits
+                            os.chmod(top / os.fsdecode(d), mode)
                         except OSError:
                             pass  # the comparison below reports the difference
                     if restore_ok and _parent_entries(top, final_raw) == pre_dirs and all(

@@ -348,9 +348,10 @@ class SparseUnit(unittest.TestCase):
         self.write(self.repo, "blocked", "file\n")
         (self.repo / "blocked").chmod(0o640)
         (self.repo / "in").chmod(0o750)
+        info = (self.repo / "in").stat()
         self.assertEqual(snap._parent_entries(self.repo, [b"in/keep.txt", b"new/deep/x", b"blocked/x", b"top.txt"]),
-                         {b"in": ("dir", 0o750), b"new": ("missing", None), b"new/deep": ("missing", None),
-                          b"blocked": ("file", 0o640)})
+                         {b"in": ("dir", (info.st_uid, info.st_gid), 0o750), b"new": ("missing", None, None),
+                          b"new/deep": ("missing", None, None), b"blocked": ("file", b"file\n", 0o640)})
 
     def test_failed_write_restores_leaves_and_parents(self):
         if os.geteuid() == 0:
@@ -452,6 +453,30 @@ class SparseUnit(unittest.TestCase):
         with patch.object(snap.os, "chmod", side_effect=chmod):
             self.assert_uncertain(result, base)
         self.assertEqual((self.repo / "private/deep/only.txt").read_text(encoding="utf-8"), "base\n")
+
+    def test_failed_write_restores_the_group_of_a_removed_parent_or_is_uncertain(self):
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory modes")
+        private = self.repo / "private"
+        result, base = self.private_parents({"private": 0o750, "zz": 0o555})
+        default = private.stat().st_gid
+        for group in os.getgroups():
+            if group != default:
+                try:
+                    os.chown(private, -1, group)
+                    break
+                except OSError:
+                    continue
+        else:
+            self.skipTest("needs a second group that this user can assign")
+        private.chmod(0o750)
+        with self.assertRaisesRegex(snap.AdoptPreMutationError, "rolled back cleanly"):
+            snap.adopt_worktree(self.repo, result, base, "backup")
+        self.assertEqual((private.stat().st_gid, self.modes("private")), (group, {"private": 0o750}))
+
+        with patch.object(snap.os, "chown", side_effect=PermissionError("chown")):
+            self.assert_uncertain(result, base)
+        self.assertEqual(private.stat().st_gid, default)
 
     def test_failed_write_leaves_another_change_of_a_parent_mode_alone(self):
         result, base = self.private_parents({"private": 0o700})
