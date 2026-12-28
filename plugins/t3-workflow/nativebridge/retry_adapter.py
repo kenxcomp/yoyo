@@ -156,8 +156,11 @@ def query_of(call):
 def _seen(store, session, kind, winner, backup):
     """(digest of the state that the user confirms, the checkout). The start check computes it again."""
     tree = None if kind == "cleanup" else candidate_files.tree(store.repo)      # A cleanup does not touch the checkout.
-    return digest([kind, session, backup, tree,
-                   candidate_files.tree(winner["worktreePath"]) if kind == "adopt" else None]), tree
+    source = candidate_files.tree(winner["worktreePath"]) if kind == "adopt" else None
+    if source and candidate_files.has_unsaved(winner["worktreePath"]):
+        raise Refused("owner_refused", data={
+            "reason": "the candidate has edits outside its sparse checkout or marked skip-worktree that are not saved"})
+    return digest([kind, session, backup, tree, source]), tree
 
 
 def _case(service, data, params):
@@ -198,9 +201,6 @@ def prepare(service, call):
         edited = candidate_files.edited(path, pinned)
         # The owner saves an existing folder again before it resumes. It would fail and drop its pending record.
         require(kind != "resume" or edited is not None or not path or not os.path.isdir(path), "unreadable winner")
-        if kind == "adopt" and candidate_files.has_unsaved(path):
-            raise Refused("owner_refused", data={
-                "reason": "the candidate has edits outside its sparse checkout that the owner does not save"})
     except (ValueError, OSError):
         raise Refused("owner_refused", data={"reason": "the candidate or the checkout cannot be read"}) from None
     return expected, {

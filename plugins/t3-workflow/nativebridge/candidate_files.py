@@ -20,6 +20,10 @@ DIFF = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-subm
         "--no-abbrev", "-z")
 # A file monitor or a split index would write into the Git directory, even for a private index.
 PRIVATE = ("-c", "core.fsmonitor=false", "-c", "core.splitIndex=false")
+# With these settings Git ignores the skip-worktree mark of every file that is on disk.
+PRESENT = ("-c", "core.sparseCheckout=true", "-c", "sparse.expectFilesOutsideOfPatterns=false")
+# Settings that change what the owner captures from the same files.
+CAPTURE = r"^(core\.(attributesfile|autocrlf|eol|filemode|symlinks|worktree)|attr\.tree|filter\..*)$"
 
 
 # ---- the index of the owner ----
@@ -32,11 +36,11 @@ def _head(cwd):
 
 
 @contextmanager
-def _private(cwd, entries=""):
+def _private(cwd, entries="", config=PRIVATE):
     """The environment of the owner's private index, with more `entries` in the form of `update-index --index-info`."""
     with tempfile.TemporaryDirectory(prefix="t3-bridge-idx-") as folder:
         try:
-            env = snapshots.private_index(cwd, _head(cwd)[0], folder, config=PRIVATE)
+            env = snapshots.private_index(cwd, _head(cwd)[0], folder, config=config)
             if entries:
                 snapshots._git_bytes(cwd, *PRIVATE, "-c", "core.ignoreStat=false", "update-index", "-z", "--index-info",
                                      extra_env=env, input_bytes=os.fsencode(entries))
@@ -157,15 +161,15 @@ def edited(path, pinned):
 
 
 def has_unsaved(path):
-    """Whether the owner's `git add -A` leaves out an edit outside the sparse checkout, for a new file with exit 1.
+    """Whether the owner's `git add -A` leaves out an edit outside the sparse checkout or behind a skip-worktree mark.
 
-    The skip-worktree marks cannot tell it, because any `git status` in the candidate removes them from edited files."""
-    if gitfacts.git(path, "config", "--type=bool", "core.sparseCheckout", ok=(0, 1))[1] != "true\n":
-        return False
-    with _private(path) as env:
-        saved, every = (gitfacts.git(path, *PRIVATE, "-c", "core.ignoreStat=false", "add", "--dry-run", "-A", *more,
-                                     ok=(0, 1), env=env) for more in ((), ("--sparse",)))
-    return saved != every
+    The marks cannot tell it, because any `git status` in a sparse candidate removes them from edited files."""
+    found = []
+    for config, more in ((PRIVATE, ()), ((*PRIVATE, *PRESENT), ("--sparse",))):
+        with _private(path, config=config) as env:
+            found.append(gitfacts.git(path, *config, "-c", "core.ignoreStat=false", "add", "--dry-run", "-A", *more,
+                                      ok=(0, 1, 128), env=env))     # 1: a new file outside, 128: the owner fails too.
+    return found[0] != found[1]
 
 
 def sums(rows):
@@ -210,6 +214,9 @@ def tree(path, contents=True):
     with _index(path) as env:
         changed, index = _changed(path, env), gitfacts.git(path, "ls-files", "--stage", "-z", env=env)[1]
     found = {"head": head, "branch": branch, "changes": len(changed)}
-    return {**found, "index": hashlib.sha256(os.fsencode(index)).hexdigest(), "files": [
-        [os.fsencode(name).hex(), _content(os.path.join(path, name))]
-        for name in sorted({name for row in changed for name in row})]} if contents else found
+    if not contents:
+        return found
+    settings = gitfacts.git(path, "config", "-z", "--get-regexp", CAPTURE, ok=(0, 1))[1]
+    names = {gitfacts.git_line(path, "rev-parse", "--git-path", "info/attributes")}.union(*changed)
+    return {**found, "index": hashlib.sha256(os.fsencode(index + settings)).hexdigest(), "files": [
+        [os.fsencode(name).hex(), _content(os.path.join(path, name))] for name in sorted(names)]}

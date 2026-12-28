@@ -585,6 +585,11 @@ class Retry(Bridge, SidebarFixture):
         index = Path(git("rev-parse", "--absolute-git-dir").strip(), "index")
         before = index.read_bytes(), self.git("count-objects", "-v"), self.git("for-each-ref")
         shown = self.rows(name)
+        # The owner leaves out the marked file, so its edit must be gone before the adoption.
+        body = {"kind": "adopt", "sessionId": name, "winnerId": "c1"}
+        self.assertIn("skip-worktree", self.refused(self.post(
+            "retry", "adopt.prepare", self.target, body, operation=False), "owner_refused")["reason"])
+        (worktree / "sparse").write_text("one\n")
         self.prepare(name)
         self.assertEqual((index.read_bytes(), self.git("count-objects", "-v"), self.git("for-each-ref")), before)
         self.assertEqual(shown, [
@@ -639,13 +644,80 @@ class Retry(Bridge, SidebarFixture):
         self.assertEqual([given["preview"][key] for key in ("files", "added", "removed")], [1, 1, 0])
         outside.parent.mkdir()
         outside.write_text("late\n")
-        self.refused(self.confirm(params, given), "state_changed")
+        self.assertIn("sparse checkout", self.refused(self.confirm(params, given), "owner_refused")["reason"])
         self.assertEqual((self.repo / "a.txt").read_text(), "one\n")
         # A present file without an edit loses nothing.
         outside.write_text("one\n")
         self.done(self.adopt(name))
         self.assertEqual((self.repo / "a.txt").read_text(), "one\nresult 0\n")
         self.assertEqual((self.repo / "out/file").read_text(), "one\n")
+
+    def test_patterns_that_exclude_an_edit_after_the_preview_stop_the_adoption(self):
+        name, worktree, outside = self.sparse_session()
+
+        def sparse(*args):
+            self.run_process(["git", "sparse-checkout", *args], worktree)
+
+        for mode, pattern in (("--no-cone", "/other"), ("--cone", "other")):
+            with self.subTest(mode):
+                sparse("disable")
+                outside.write_text("the only copy\n")
+                params, given = self.prepare(name, keepOthers=False)
+                self.assertEqual(given["preview"]["files"], 2)
+                sparse("set", mode, pattern)
+                answer = self.confirm(params, given)
+                self.assertIn("outside its sparse checkout", self.refused(answer, "owner_refused")["reason"])
+                self.assertEqual(answer[1]["data"]["operation"]["state"], "refused")
+                self.assertEqual(outside.read_text(), "the only copy\n")
+                self.assertEqual([(self.repo / path).read_text() for path in ("a.txt", "out/file")], ["one\n"] * 2)
+                self.assertIsNone(self.record(name).get("pendingResolution"))
+                self.assertNotIn("preadopt-", self.git("for-each-ref"))
+
+    def test_patterns_that_exclude_no_edit_do_not_stop_the_adoption(self):
+        for before, after in ((("/a.txt",), ("/a.txt", "/out/")), (("/*",), ("/a.txt",))):
+            with self.subTest(after=after):
+                (self.repo / "out").mkdir(exist_ok=True)
+                (self.repo / "out/file").write_text(f"{after}\n")
+                self.git("add", "out")
+                self.git("commit", "-qm", "more")
+                name = self.session()
+                worktree = self.folder(name)
+                self.run_process(["git", "sparse-checkout", "set", "--no-cone", *before], worktree)
+                params, given = self.prepare(name, keepOthers=False)
+                self.run_process(["git", "sparse-checkout", "set", "--no-cone", *after], worktree)
+                self.done(self.confirm(params, given))
+                self.assertEqual((self.repo / "a.txt").read_text(), "one\nresult 0\n")
+                self.assertEqual((self.repo / "out/file").read_text(), f"{after}\n")
+                self.git("checkout", "-q", "--", "a.txt")
+
+    def test_an_edit_behind_a_skip_worktree_mark_stops_the_adoption(self):
+        for marks in (("--skip-worktree",), ("--assume-unchanged", "--skip-worktree")):
+            with self.subTest(marks):
+                name = self.session()
+                worktree = self.folder(name)
+                (worktree / "a.txt").write_text("one\n")
+                for mark in marks:
+                    self.run_process(["git", "update-index", mark, "a.txt"], worktree)
+                params, given = self.prepare(name, keepOthers=False)
+                (worktree / "a.txt").write_text("the only copy\n")
+                self.assertIn("skip-worktree", self.refused(self.confirm(params, given), "owner_refused")["reason"])
+                self.assertEqual((worktree / "a.txt").read_text(), "the only copy\n")
+                self.assertIsNone(self.record(name).get("pendingResolution"))
+
+    def test_a_setting_that_changes_the_capture_stops_the_adoption(self):
+        name = self.session()
+        worktree, attributes = self.folder(name), self.repo / ".git/info/attributes"
+        (worktree / "a.txt").write_bytes(b"one\r\nedit\r\n")
+        (worktree / "a.txt").chmod(0o755)
+        attributes.parent.mkdir(exist_ok=True)
+        for change in (lambda: self.git("config", "core.fileMode", "false"),
+                       lambda: self.git("config", "core.autocrlf", "input"),
+                       lambda: attributes.write_text("a.txt text\n")):
+            params, given = self.prepare(name, keepOthers=False)
+            change()
+            self.refused(self.confirm(params, given), "state_changed")
+            self.assertEqual((worktree / "a.txt").read_bytes(), b"one\r\nedit\r\n")
+        self.assertEqual((self.repo / "a.txt").read_text(), "one\n")
 
     def test_a_recovery_reports_an_edit_outside_the_sparse_checkout(self):
         name, _worktree, outside = self.sparse_session()
