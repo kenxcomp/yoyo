@@ -134,19 +134,17 @@ def ensure(note, record, origin, *, confirm, live, fill):
         current = live()
         if current is None:
             return False
-        is_filled = False
-
-        def change(registry, now):
-            nonlocal is_filled
-            if (registry["generation"], registry["revision"]) != seen:
-                return None  # A later request may have come in since the reading.
-            is_filled = True
-            return fill(registry, now, current)
-        note.update(change)
+        with storage.transaction() as registry:
+            # A later request may have come in since the reading.
+            is_filled = registry is not None and (registry["generation"], registry["revision"]) == seen
+            if is_filled:
+                fill(registry, storage.now(), current)
         if is_filled:
-            if live() is None:  # It ended during the change, and its own release found nothing yet.
+            if live() is None:  # It ended during the count, and its own release found nothing yet.
                 recovery.refresh(note, origin["common"], task=origin["taskId"], scope=origin["scope"])
                 return False
+            # Only now can the count take the offer of another task, which an ended request must not do.
+            note.update(lambda _registry, _now: True)
             return True
     raise failure("wip_registry_busy", "repeat the command")
 

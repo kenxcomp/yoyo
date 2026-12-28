@@ -62,6 +62,21 @@ class LateChecks:
             yield
         self.assertEqual(waiting, [])
 
+    @contextmanager
+    def ended_during_the_count(self, kind, end):
+        """The request ends after its last open reading. The offer of another task must survive the count and its release."""
+        def offers():
+            registry = json.loads((self.registry / "registry.json").read_bytes())
+            return [row["offer"] for row in registry["tickets"]], registry["wakes"], len(registry["leases"])
+
+        def counted():
+            self.assertEqual(offers(), (*before[:2], 1), "the count itself moves no offer")
+        before = offers()
+        self.assertEqual((len(before[0]), bool(before[0][0]), before[2]), (1, True, 0))
+        with self.after_readings(kind, end, counted), self.assertRaisesRegex(ValueError, "wip_request_closed"):
+            yield
+        self.assertEqual(offers(), before)
+
     def change_registry(self):
         with storage.transaction() as registry:
             registry["sequence"] += 1
@@ -142,15 +157,31 @@ class LateFlowChecks(LateChecks, CodingFixture):
                 flow.Gate(self.repo).confirm(record)
             self.used(1)
 
-    def test_an_end_during_the_count_is_released_again(self):
-        self.request("lost")
+    def lost_and_offered(self):
+        """A running request that a reset registry does not count, and the only place offered to another task."""
+        for name in ("lost", "holder", "waiter"):
+            self.request(name)
         self.start("lost", bind=True)
+        self.lose_registry()
+        self.cap(1)
+        self.start("holder", bind=True)
+        ticket = self.queued(self.start("waiter"), 1)
+        self.wake(self.finish_run("holder"), ticket, "dispatcher-waiter")
+        return ticket
+
+    def test_an_end_during_the_count_is_released_again(self):
+        self.lost_and_offered()
         with self.request_context("lost"):
             record = self.record()
-            self.lose_registry()
-            with self.after_readings("flow", self.pause), self.assertRaisesRegex(ValueError, "wip_request_closed"):
+            with self.ended_during_the_count("flow", self.pause):
                 flow.Gate(self.repo).confirm(record)
-        self.used(0)
+
+    def test_a_count_takes_the_offer_of_a_waiting_request(self):
+        ticket = self.lost_and_offered()
+        with self.request_context("lost"):
+            flow.Gate(self.repo).confirm(self.record())
+        self.used(1)
+        self.wake(self.finish_run("lost"), ticket, "dispatcher-waiter")
 
 
 class Replays(CodingFixture):
@@ -368,11 +399,14 @@ class LateMarkedChecks(LateChecks, MarkedFixture):
         launch = self.direct(gid)
         self.outcome(self.prepare_direct(gid, launch), "ready")
         self.lose_registry()
+        self.cap(1)
+        holder, waiter = (self.direct(gid, name, task=name) for name in ("holder", "waiter"))
+        self.outcome(self.prepare_direct(gid, holder), "ready")
+        ticket = self.queued(self.prepare_direct(gid, waiter), 1, stage=None)
+        self.wake(self.finish(gid, holder, *REJECTED), ticket, DISPATCHER)
         stale = self.stale(gid, launch)
-        with self.after_readings("group", lambda: self.finish(gid, launch, *REJECTED)):
-            with self.assertRaisesRegex(ValueError, "wip_request_closed"):
-                marked.before_payload(*stale, {}, repository=None)
-        self.used(0)
+        with self.ended_during_the_count("group", lambda: self.finish(gid, launch, *REJECTED)):
+            marked.before_payload(*stale, {}, repository=None)
 
 
 class MarkedLeases(LateChecks, MarkedFixture):
