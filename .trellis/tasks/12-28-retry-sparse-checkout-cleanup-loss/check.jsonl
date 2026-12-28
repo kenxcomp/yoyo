@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Verify the boundary between capture, ref, saved link and removal"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Verify that no second classification or capture path exists"}
+{"file": ".trellis/tasks/12-28-retry-sparse-checkout-cleanup-loss/research/plans/review-ledger.md", "reason": "Verify each reviewed check, above all D5, D11 and D12, whose last revision was not reviewed independently"}
+{"file": "CLAUDE.md", "reason": "Suites, installer check and isolation acceptance runner"}
