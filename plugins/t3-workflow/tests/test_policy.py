@@ -1,4 +1,5 @@
 """Risk floors, observational routing and opt-in preferences, without real configuration."""
+import json
 import os
 from pathlib import Path
 import sys
@@ -355,3 +356,85 @@ class Policy(unittest.TestCase):
             eff = json.loads(proc.stdout)
             self.assertEqual(eff["uiDesign"], "external-handoff")
             self.assertEqual(eff["uiDesignPrompt"], "Use Claude Desktop\nwith HIG")
+
+    def _write_strategy(self, keys, **changes):
+        data = dict(v=1, metrics=False, global_layer={}, project={}, thread={keys["thread"]: {"tier": "deep"}}, task={})
+        path = preferences._path()
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_text(json.dumps(dict(data, **changes)))
+        return path
+
+    def test_inheritance_skips_invalid_preferences_that_explicit_access_rejects(self):
+        keys = dict(project="e"*64, thread="a"*64, task="f"*64)
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}, clear=True):
+            path = self._write_strategy(keys)
+            revision = preferences.read_preferences(keys)["revision"]
+            valid = path.read_bytes()
+            payloads = {
+                "string metrics": valid.replace(b"false", b'"yes"'),
+                "null metrics": valid.replace(b"false", b"null"),
+                "integer metrics": valid.replace(b"false", b"1"),
+                "missing keys": b'{"v":2}',
+                "invalid layer": valid.replace(b"deep", b"unknown"),
+                "invalid map": valid.replace(b'"project": {}', b'"project": []'),
+                "truncated JSON": valid[:-1],
+                "empty file": b"",
+                "not UTF-8": b"\xff\xfe\xfa",
+                "nested too deeply": b"[" * 200_000,
+                "lone surrogate": valid.replace(b'deep"', b'deep", "note": "\\ud800"'),
+                "number out of range": valid.replace(b'deep"', b'deep", "note": 1e999'),
+            }
+            for name, raw in payloads.items():
+                with self.subTest(name):
+                    self.assertNotEqual(raw, valid)
+                    path.write_bytes(raw)
+                    self.assertFalse(preferences.copy_scope_layer_if_absent("thread", keys["thread"], "b"*64))
+                    with self.assertRaises((ValueError, RecursionError)):
+                        preferences.read_preferences(keys)
+                    with self.assertRaises((ValueError, RecursionError)):
+                        preferences.save_preferences(keys, revision=revision, scope="global", metrics=False)
+                    self.assertEqual(path.read_bytes(), raw)
+                    self.assertEqual({p.name for p in path.parent.iterdir()}, {"strategy.json", "strategy.lock"})
+
+    def test_inheritance_rejects_unsafe_paths_even_with_invalid_content(self):
+        keys = dict(project="e"*64, thread="a"*64, task="f"*64)
+
+        def copy():
+            return preferences.copy_scope_layer_if_absent("thread", keys["thread"], "b"*64)
+
+        for metrics in (False, "yes"):
+            with self.subTest(metrics=metrics), tempfile.TemporaryDirectory() as home, \
+                    patch.dict(os.environ, {"HOME": home}, clear=True):
+                path = self._write_strategy(keys, metrics=metrics)
+                raw = path.read_bytes()
+                target = Path(home) / "elsewhere.json"
+
+                def link(*_):
+                    path.rename(target)
+                    path.symlink_to(target)
+
+                def unlink():
+                    path.unlink()
+                    target.rename(path)
+
+                link()
+                with self.assertRaisesRegex(ValueError, "unsafe strategy path"):
+                    copy()
+                unlink()
+                # A link that appears after the first check is caught by the check under the lock.
+                with patch.object(preferences.fcntl, "flock", side_effect=link), \
+                        self.assertRaisesRegex(ValueError, "unsafe strategy path"):
+                    copy()
+                unlink()
+                lock = path.with_suffix(".lock")
+                lock.unlink()
+                lock.symlink_to(Path(home) / "elsewhere.lock")
+                with self.assertRaises(OSError):
+                    copy()
+                lock.unlink()
+                real = path.parent.with_name("real")
+                path.parent.rename(real)
+                path.parent.symlink_to(real)
+                with self.assertRaisesRegex(ValueError, "unsafe strategy path"):
+                    copy()
+                self.assertEqual((real / "strategy.json").read_bytes(), raw)

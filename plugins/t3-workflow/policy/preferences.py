@@ -46,13 +46,18 @@ def _known_layer(layer):
     return {k: v for k, v in layer.items() if k in KNOWN_LAYER_KEYS}
 
 
-def _read():
+def _read_raw():
+    """Return the stored bytes, or None without a file. An unsafe path always raises."""
     path = _path()
     require(not path.parent.is_symlink() and not path.is_symlink(), "unsafe strategy path")
     try:
-        data = decode(path.read_bytes())
+        return path.read_bytes()
     except FileNotFoundError:
-        return dict(v=1, metrics=False, global_layer={}, project={}, thread={}, task={})
+        return None
+
+
+def _parse(raw):
+    data = decode(raw)
     require(isinstance(data, dict) and REQUIRED_TOP_KEYS <= set(data)
             and type(data["v"]) is int and data["v"] == 1 and type(data["metrics"]) is bool,
             "invalid strategy preferences")
@@ -63,6 +68,13 @@ def _read():
             require(KEY.fullmatch(key), "invalid scope key")
             _validate(layer)
     return data
+
+
+def _read():
+    raw = _read_raw()
+    if raw is None:
+        return dict(v=1, metrics=False, global_layer={}, project={}, thread={}, task={})
+    return _parse(raw)
 
 
 def metrics_enabled():
@@ -163,7 +175,11 @@ def save_preferences(keys, *, revision, scope, tier=_UNSET, shadow=_UNSET, metri
 
 
 def copy_scope_layer_if_absent(scope, src_key, dst_key):
-    """One-time copy of unbound thread strategy preferences into a new Project Group scope (I-2)."""
+    """One-time copy of unbound thread strategy preferences into a new Project Group scope (I-2).
+
+    Best effort: invalid stored content is skipped and left as it is, because it must not block a new group.
+    Unsafe paths and I/O errors still raise.
+    """
     if scope not in ("thread", "task") or not src_key or not dst_key or src_key == dst_key:
         return False
     require(bool(KEY.fullmatch(src_key) and KEY.fullmatch(dst_key)), "invalid scope key")
@@ -174,7 +190,14 @@ def copy_scope_layer_if_absent(scope, src_key, dst_key):
     fd = os.open(path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "r+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        data = _read()
+        raw = _read_raw()
+        if raw is None:
+            return False
+        try:
+            data = _parse(raw)
+            encode(data).encode()  # Some decodable values, such as a lone surrogate, cannot be written back.
+        except (ValueError, RecursionError):
+            return False
         if dst_key in data[scope]:
             return False
         src_layer = data[scope].get(src_key)
