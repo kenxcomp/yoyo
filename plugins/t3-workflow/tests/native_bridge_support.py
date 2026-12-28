@@ -13,8 +13,11 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from urllib.parse import urlencode
 from uuid import uuid4
+
+from home_isolation import isolate_home
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,6 +60,7 @@ def isolated_fixture(cls):
 
 class BridgeCase(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.configure_bridge(Path(tmp.name).resolve())
@@ -409,8 +413,6 @@ class RetryCase(BridgeCase):
     ]
 
     def setUp(self):
-        from unittest.mock import patch
-
         super().setUp()
         env = patch.dict(os.environ, self.bridge_env)
         env.start()
