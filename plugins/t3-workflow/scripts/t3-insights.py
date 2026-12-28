@@ -44,10 +44,19 @@ def markdown(result):
              f"Successful final gates {result['counts']['delivered']} · "
              f"Tasks with quality evidence {coverage['with_quality']} · "
              f"Tasks with feedback {coverage['with_feedback']}", "",
+             f"Delivered without feedback {coverage['delivered_without_feedback']} · "
+             f"Feedback without an observed gate {coverage['feedback_without_gate']} · "
+             f"Tasks without feedback {coverage['tasks_without_feedback']}", "",
+             "Tasks per feedback outcome: " + " · ".join(
+                 f"{outcome} {quality['feedback_tasks'].get(outcome, 0)}"
+                 for outcome in ("clean", "regression", "reopen", "rollback")) + ". "
+             "\"Delivered\" means an observed final gate. A task without feedback is unknown, not clean.", "",
              f"Policy comparisons {shadow['compared']} · "
              f"Missing omission lists {shadow['unknown_omissions']} · "
              f"Unmatched reviewer lists {shadow['unmatched_reports']} · "
              f"Incomplete tasks excluded {coverage['incomplete_policy_tasks']}", "",
+             f"Derived floors {shadow['derived']} · With a frozen reviewer order {shadow['derived_with_order']}. "
+             "A derived floor follows from launch facts. It is not a recommendation and not a comparison.", "",
              f"Tasks with omitted reviewer reports {shadow['with_omitted_reports']} · "
              f"Partial {shadow['partial_omitted_reports']} · "
              f"No omitted reviewer reports {shadow['without_omitted_reports']}", "",
@@ -58,6 +67,8 @@ def markdown(result):
              "Shadow comparisons cannot establish delivery safety.", ""]
     rows = [{"kind": kind, "outcome": label, "events": count}
             for kind in ("test", "rework", "feedback") for label, count in sorted(quality[kind].items())]
+    floors = [{"actual": label.split("->")[0], "floor": label.split("->")[1], "tasks": count}
+              for label, count in sorted(shadow["derived_floors"].items())]
     tg = quality.get("test_gate") or {}
     tg_rows = []
     if any(tg.get(k, 0) for k in ("blocked", "overrides", "full_runs", "full_failed", "full_duration_ms")) or tg.get("failure_causes"):
@@ -78,6 +89,7 @@ def markdown(result):
                          ("Subjective comparisons", comp_routes),
                          ("Model replacement flows", comp_trans),
                          ("Policy comparisons", shadow["comparisons"]),
+                         ("Derived floors, not recommendations", {"groups": floors}),
                          ("Reviewers omitted in shadow", shadow["omitted_reviewers"]),
                          ("Usage", result.get("usage"))):
         if not group or not group["groups"]:

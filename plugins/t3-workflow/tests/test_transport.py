@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "model-settings"))
 
+from home_isolation import isolate_home
 from communication import continuation, group_commands, group_outbox, group_store, groups, transport
 
 FLOW = ROOT / "scripts" / "t3-flow.py"
@@ -39,6 +40,7 @@ def _run(cmd, cwd, *, env=None, ok=True):
 
 class TransportSuiteTest(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         self.tmp = Path(tempfile.mkdtemp(prefix="yoyo-transport-"))
         self.repo = self.tmp / "repo"
         self.repo.mkdir()

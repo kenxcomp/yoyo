@@ -13,6 +13,7 @@ TMP=$(mktemp -d "${TMPDIR:-/tmp}/t3-handoff-test.XXXXXX") || exit 2
 trap 'rm -rf "$TMP"' EXIT
 
 export HOME="$TMP/home"
+mkdir -p "$HOME"
 unset T3_MODEL_THREAD T3_MODEL_TASK
 mkdir -p "$HOME/.config/t3-workflow" || exit 2
 

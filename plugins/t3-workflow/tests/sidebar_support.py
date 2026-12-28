@@ -14,6 +14,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from home_isolation import isolate_home
 from communication import delivery, group_commands, group_receipts, group_store, groups, state, store
 from communication.contracts import digest
 
@@ -193,6 +194,7 @@ sys.stdin.read()
 
 class SidebarFixture(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()

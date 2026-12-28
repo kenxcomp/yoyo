@@ -11,11 +11,15 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.append(str(ROOT / "tests"))
 
+from home_isolation import isolate_home
+from communication import group_store, groups, store as flow_store
 from communication.state import git, project_key
 from observability.insights import DAY, policies, report
 from observability.quality import record_quality
 from observability.retention import prune
+from observability.scope import Refusal, verify
 from observability.store import collection_enabled, digest, directory, load, record
 from policy.preferences import read_preferences, save_preferences
 
@@ -30,6 +34,7 @@ RISK = dict(v=1, complexity="low", impact="high", uncertainty="medium",
 
 class Quality(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         home = TemporaryDirectory()
         self.addCleanup(home.cleanup)
         self.home = Path(home.name).resolve()
@@ -117,6 +122,116 @@ class Quality(unittest.TestCase):
         self.assertEqual((omitted["tasks"], omitted["unique_p1"]), (2, 1))
         self.assertEqual(quality["coverage"]["ambiguous_policy"], 1)
         self.assertNotIn("private", str(result))
+
+    def test_derived_policy_is_coverage_and_never_a_comparison(self):
+        derived = dict(v=1, kind="policy", event_id="initial-strategy", policy_version=1, actual="direct",
+                       recommended="standard", risk="medium", assessment_source="derived",
+                       reviewer_order_source="default", reviewers=[], omitted_reviewers=[])
+        self.add(derived)
+        self.add(dict(derived, actual="deep", recommended="deep", risk="high",
+                      reviewers=["slot1", "slot2", "slot3"]), task="second")
+        self.add(FINDING, task="second")
+        direct = dict(RISK, impact="low", uncertainty="low", signals=[])
+        self.add(dict(derived, assessment_source="coordinator", reviewer_order_source="declared",
+                      recommended="direct", risk="low", assessment=direct), task="direct")
+        self.assertFalse(record_quality(**dict(self.scope, task="bad"), event=dict(derived, risk="low")))
+        quality = report(self.project, "quality", 30)["quality"]
+        shadow = quality["shadow"]
+        self.assertEqual((shadow["derived"], shadow["derived_with_order"]), (2, 2))
+        self.assertEqual(shadow["derived_floors"], {"deep->deep": 1, "direct->standard": 1})
+        self.assertEqual((shadow["compared"], shadow["same"], shadow["higher"], shadow["lower"]), (1, 1, 0, 0))
+        for name in ("unknown_omissions", "unmatched_reports", "with_omitted_reports", "without_omitted_reports"):
+            self.assertEqual(shadow[name], 0)
+        self.assertEqual(quality["coverage"]["with_policy"], 3)
+        self.assertEqual(len(shadow["comparisons"]["groups"]), 1)
+        text = self.cli("quality", "--format", "markdown", script="t3-insights.py")
+        self.assertIn("## Derived floors, not recommendations", text)
+        self.assertIn("| direct | standard | 1 |", text)
+        replayed = json.loads(self.cli("replay", script="t3-policy.py"))
+        self.assertEqual((replayed["derived_assessments"], replayed["compared"]), (2, 1))
+        self.assertEqual(replayed["reviewer_coverage"]["unknown_order"], 0)
+
+    def test_delivery_feedback_scope_table(self):
+        gid = groups.bootstrap(self.repo, target_ref="main", lead_thread="private-lead", project="p1")["groupId"]
+        scope = "group-" + gid
+
+        def flow(coordinator, task, **fields):
+            with flow_store.transaction(self.repo, coordinator, task) as row:
+                row.update(dict(version=1, coordinator=coordinator, task=task, project=self.project), **fields)
+
+        grouped = dict(version=2, groupId=gid, groupScopeId=scope, writerRole="dispatcher")
+        flow(scope, "private-v2", **grouped, thread="private-worker")
+        flow(scope, "private-unbound", **grouped)
+        flow(scope, "private-v1", thread="private-worker")
+        flow("group-looking-owner", "private-task", thread="private-worker")
+        flow("private-thread", "private-moved", thread="private-worker", project="0" * 64)
+        with group_store.group_transaction(self.repo, "main") as group:
+            group["tasks"] = {
+                "private-legacy": dict(taskId="private-legacy", workerThreadId="private-worker"),
+                "private-queued": dict(taskId="private-queued", status="queued"),
+                "private-v1": dict(taskId="private-v1", workerThreadId="private-worker")}
+        event = dict(event_id="request", stage=3, direction="in")
+        for owner, task, kind in ((self.scope["coordinator"], "private-seen", "result"), (scope, "private-unbound", "gate"),
+                                  (self.scope["coordinator"], "private-prepared", "command")):
+            self.assertTrue(record(project=self.project, coordinator=owner, task=task, kind=kind, **event))
+        self.add(dict(v=1, kind="feedback", event_id="only", outcome="clean"), task="private-silent")
+        owner = self.scope["coordinator"]
+        for coordinator, task, named, expected in (
+                (scope, "private-v2", True, ("flow-record", False)), (scope, "private-legacy", True, ("group-task", False)),
+                (scope, "private-legacy", False, ("group-task", False)), (owner, "private-seen", False, ("observed-task", False)),
+                ("group-looking-owner", "private-task", False, ("flow-record", False)),
+                ("group-looking-owner", "private-task", True, "contradictory-record"),
+                (scope, "private-v1", False, "contradictory-record"), (owner, "private-moved", False, "contradictory-record"),
+                (scope, "private-unbound", True, "task-without-launch"), (scope, "private-queued", True, "task-without-launch"),
+                (owner, "private-prepared", False, "task-without-launch"), (owner, "private-silent", False, "task-without-launch"),
+                (scope, "private-other", True, "unverified-scope"), (owner, "private-other", False, "unverified-scope"),
+                (owner, " ", False, "unverified-scope")):
+            with self.subTest(task=task, named=named):
+                before = {path: path.lstat().st_mtime_ns for path in self.store.rglob("*")}
+                if isinstance(expected, tuple):
+                    self.assertEqual(verify(self.repo, self.project, coordinator, task, grouped=named), expected)
+                else:
+                    with self.assertRaises(Refusal) as refused:
+                        verify(self.repo, self.project, coordinator, task, grouped=named)
+                    self.assertEqual(refused.exception.code, expected)
+                self.assertEqual({path: path.lstat().st_mtime_ns for path in self.store.rglob("*")}, before)
+        path = next(p for p in (self.repo / ".git/t3-flow-v1").glob("*.json") if "private-moved" in p.read_text())
+        path.write_text("{")
+        with self.assertRaises(Refusal) as refused:
+            verify(self.repo, self.project, owner, "private-moved")
+        self.assertEqual(refused.exception.code, "contradictory-record")
+        folder = self.store / digest(self.project) / digest(owner)
+        folder.chmod(0o755)
+        with self.assertRaises(Refusal) as refused:
+            verify(self.repo, self.project, owner, "private-seen")
+        self.assertEqual(refused.exception.code, "storage-unavailable")
+
+    def test_delivery_feedback_incidents_and_unknown_counters(self):
+        self.assertTrue(record(**self.scope, event_id="gate", kind="gate", stage=3, direction="in"))
+        self.assertTrue(record(**dict(self.scope, task="silent"), event_id="gate", kind="gate", stage=3, direction="in"))
+        self.add(dict(v=1, kind="feedback", event_id="legacy", outcome="reopen"), task="no-gate")
+
+        def send(outcome, *extra, ok=True):
+            text = self.cli("delivery-feedback", *self.args, "--outcome", outcome, *extra, ok=ok)
+            return json.loads(text)["result"]
+
+        self.assertEqual([send("clean"), send("clean")], ["created", "replayed"])
+        self.assertEqual(send("regression", ok=False), "conflict")
+        self.assertEqual(send("regression", "--event-id", "incident-2"), "created")
+        for bad in (["--task", "x", "--workflow", "x"], ["--group", "x"], ["--coordinator", "x"]):
+            self.assertFalse(self.cli("delivery-feedback", *bad, "--outcome", "clean", ok=False))
+        with patch.dict(os.environ, T3_WORKFLOW_METRICS="0"):
+            self.assertFalse(self.cli("delivery-feedback", *self.args, "--outcome", "clean", ok=False))
+        quality = report(self.project, "quality", 30)["quality"]
+        coverage = quality["coverage"]
+        self.assertEqual(quality["feedback_tasks"], {"clean": 1, "regression": 1, "reopen": 1})
+        self.assertEqual([coverage[name] for name in ("tasks", "with_feedback", "delivered_with_feedback",
+                          "delivered_without_feedback", "feedback_without_gate", "tasks_without_feedback")],
+                         [3, 2, 1, 1, 1, 1])
+        text = self.cli("quality", "--format", "markdown", script="t3-insights.py")
+        self.assertIn("clean 1 · regression 1 · reopen 1 · rollback 0", text)
+        self.assertIn("Delivered without feedback 1", text)
+        self.assertIn("means an observed final gate", text)
 
     def test_cli_import_feedback_and_exports(self):
         line = json.dumps(FINDING) + "\n"

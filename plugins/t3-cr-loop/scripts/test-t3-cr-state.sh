@@ -9,6 +9,8 @@ ST="$HERE/t3-cr-state.sh"
 INSTALL="$HERE/install-skills.sh"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/t3-cr-test.XXXXXX") || exit 2
 trap 'rm -rf "$TMP"' EXIT
+export HOME="$TMP/home"
+mkdir -p "$HOME"
 PASS=0; FAIL=0
 
 ok()     { PASS=$((PASS + 1)); }

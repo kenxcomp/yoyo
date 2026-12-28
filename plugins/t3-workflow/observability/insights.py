@@ -9,7 +9,7 @@ from .comparisons import ComparisonReport
 from .contribution import OWNER
 from .quality_report import QualityReport
 from .report import summarize
-from .store import check_directory, digest, read_existing
+from .store import STORE, check_directory, digest, read_existing
 
 DAY = 86_400_000
 IDENTIFIER = re.compile(r"[a-f0-9]{64}")
@@ -18,7 +18,7 @@ GROUP_LIMIT = 40
 
 
 def folders(project, health):
-    root = Path.home() / ".t3-workflow-observations"
+    root = Path.home() / STORE
     try:
         check_directory(root)
     except FileNotFoundError:

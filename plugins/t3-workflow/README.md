@@ -222,7 +222,9 @@ Diagnostics have no minimum sample size. To see actual token counts, [import pro
 
 Use [`contributions`](references/contributions.md) to compare revealed Tri-Plan wins, partial adoption, shared CR discoveries and verified omissions. The same metrics preference covers standalone and bound runs with sibling plugins installed.
 
-Use `quality` to inspect [findings, rework, feedback and shadow evidence](references/observability.md#quality-events). Replace `project` with `optimize` to investigate retries and failures or `models` to inspect imported usage by model. Keep `--repo` for both. Add `--role reviewer` to `models` to focus on reviewer usage. Use `/t3-insights overview` only when you want all local projects included.
+Use `quality` to inspect [findings, rework, feedback and shadow evidence](references/observability.md#quality-events). After a delivery the coordinator asks once how it went, and [`delivery-feedback`](references/observability.md#delivery-feedback) stores your answer. No answer stays unknown. Replace `project` with `optimize` to investigate retries and failures or `models` to inspect imported usage by model. Keep `--repo` for both. Add `--role reviewer` to `models` to focus on reviewer usage. Use `/t3-insights overview` only when you want all local projects included.
+
+Earlier versions of the plugin tests could leave test records in your local store. [`cleanup-phantoms`](references/observability.md#phantom-projects) previews them. It deletes only with `--apply`, and only after you have stopped older sessions.
 
 </details>
 

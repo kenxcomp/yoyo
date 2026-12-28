@@ -12,7 +12,9 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "model-settings"))
+sys.path.append(str(ROOT / "tests"))
 
+from home_isolation import isolate_home
 from observability.quality import record_quality
 from settings import WORKFLOW, Settings, SettingsError, catalog
 
@@ -47,6 +49,7 @@ CAPS = {
 
 class PersonalFeedback(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve()

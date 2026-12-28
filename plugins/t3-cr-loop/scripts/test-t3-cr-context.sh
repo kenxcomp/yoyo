@@ -7,6 +7,8 @@ CTX="$HERE/t3-cr-context.pl"
 REPORT="$HERE/t3-cr-report.pl"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
+export HOME="$TMP/home"
+mkdir -p "$HOME"
 export T3_CR_LOOP_CONFIG="$TMP/config.json"
 unset CR_LOOP_TIER CR_LOOP_ROUND_CAP CR_LOOP_MAX_STEP_BACKS CR_LOOP_MAX_ROUNDS CR_LOOP_MAX_CLASS_REOPENS CR_LOOP_SKIP_P3
 state() { bash "$HERE/t3-cr-state.sh" "$@"; }

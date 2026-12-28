@@ -6,7 +6,7 @@ import stat
 import time
 
 from .insights import DAY, folders
-from .store import _records, check_directory, key
+from .store import _records, check_directory, key, lock
 
 
 def prune(project, days, *, apply=False, now=None):
@@ -17,9 +17,9 @@ def prune(project, days, *, apply=False, now=None):
     for folder in folders(project, health):
         try:
             check_directory(folder)
-            handle = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            # A replaced directory counts as busy, like any other lock failure.
+            handle = lock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 rows, status = _records(folder)
                 if status["malformed"] or status["interrupted"]:
                     health["needs_inspection"] += 1

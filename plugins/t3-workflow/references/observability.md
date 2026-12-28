@@ -75,7 +75,7 @@ in their own groups. Older readers may classify labelled rows as malformed.
 
 Import accepts only usage events with unique JSON keys. Use stable event IDs for re-imports and unique IDs for distinct snapshots. A changed attempt or role for the same run and usage event is a conflict. `delta` is for non-overlapping increments. `cumulative` needs one snapshot containing all maxima for that run. Mixed modes, conflicting batches or models within a run and incomparable snapshots are flagged. Missing counters are unknown (`null` or empty groups). Native totals are never reconstructed from cache, reasoning or partial counts. For `estimate`, supply a versioned tokenizer identifier. Estimates and actual usage stay separate. Coverage includes only observed run IDs, including imports. A missing start or gate leaves elapsed time unknown.
 
-Records under `~/.t3-workflow-observations/` persist until explicitly cleared or pruned. Project, coordinator, task, event, model, provider, run, batch and tokenizer identifiers are hashed. Files contain allowlisted labels, time and counts only. Neither prompt bodies nor paths, configuration, links or credentials are stored. Private directories and files use modes 0700 and 0600. Writers atomically publish one event and never wait for report or cleanup locks. A busy lock, unsafe directory or measurement error can lower coverage. Reports expose interrupted writes, malformed files, replayed event identities and conflicting counts. A conflict preserves the first observation. Clear only after writers for that task have finished.
+Records under `~/.t3-workflow-observations/` persist until explicitly cleared or pruned. Project, coordinator, task, event, model, provider, run, batch and tokenizer identifiers are hashed. Files contain allowlisted labels, time and counts only. Neither prompt bodies nor paths, configuration, links or credentials are stored. Private directories and files use modes 0700 and 0600. Writers atomically publish one event under a shared lock of the task directory. A busy lock is tried again for up to two seconds in total per process, so an automatic recorder never holds up a workflow command for longer. After it has the lock, every store command checks that the path still names the locked directory and otherwise starts again, because [cleanup](#phantom-projects) can replace it. A busy lock beyond that time, an unsafe directory or a measurement error can lower coverage. Reports expose interrupted writes, malformed files, replayed event identities and conflicting counts. A conflict preserves the first observation. Clear only after writers for that task have finished.
 
 ## Quality events
 
@@ -96,6 +96,8 @@ Use opaque IDs only. Keep source material private and outside this observation s
 {"v":1,"kind":"comparison","event_id":"retry:s1","source":"retry_fork","role":"HOST","problem":"debugging","reason":"buggy_code","origin":{"provider":"antigravity","model":"gemini-4-neon","effort":"high"},"candidates":[{"provider":"codex","model":"gpt-6.2-sol","effort":"xhigh"},{"provider":"claudeAgent","model":"claude-opus-5-5","effort":"high"}],"winner":{"provider":"codex","model":"gpt-6.2-sol","effort":"xhigh"},"outcome":"selected","attempt_round":1}
 ```
 
+- A policy event with `assessment_source` and `reviewer_order_source` comes from a grouped launch. See
+  [frozen policy events](#frozen-policy-events) for its stricter rules.
 - Use the same stable task-scoped event ID for each retry. A changed body with the
   same ID conflicts and preserves the first record. The CLI counts identical retries
   as accepted, reports rejected lines and exits nonzero on any rejection. Valid lines
@@ -125,6 +127,49 @@ python3 -B scripts/t3-quality.py feedback --repo "$REPO" --coordinator "$COORDIN
 python3 -B scripts/t3-insights.py quality --repo "$REPO" --days 30
 ```
 
+### Frozen policy events
+
+With collection on, each accepted initial `prepare` of a grouped `local-v2` task stores one
+`initial-strategy` policy event, whatever the brief contained and with shadow on or off. It is
+written after the flow commit and can never change or fail the launch. A retry or a resumed task
+stores nothing new, and a task that was launched before this existed is not filled in later.
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `assessment_source` | `coordinator` | The brief had a valid `risk`. The recommendation, risk and omissions follow from it. |
+| | `derived` | It had none. Risk and recommendation are a floor from launch facts, with no `assessment` and no omissions. |
+| `reviewer_order_source` | `declared` | The ordered `reviewers` of the brief. |
+| | `default` | None were usable, so the order is `[]` for Direct, `slot1` for Standard and `slot1` to `slot3` for Deep and Critical. |
+
+A derived floor is at least the actual tier. It is `standard`, or `deep` for full TDD, Trellis design or a
+high-risk CR, or `critical` for a Critical launch. It is **not a recommendation**: reports count it
+separately and never compare it. A default order is a naming convention and no evidence that a reviewer
+took part. If an operator recorded an `initial-strategy` event first, that record stays and the launch
+adds a conflict mark. Import and replay reject a marked event that breaks these rules. An older reader
+treats a marked event as malformed, so update all readers together.
+
+### Delivery feedback
+
+After a delivery the user can say how it went. Run this only with their explicit answer. There is no
+default outcome, and **no feedback means unknown, never clean**.
+
+```bash
+python3 -B scripts/t3-quality.py delivery-feedback --repo "$REPO" --group "$GROUP_ID" --task "$TASK_ID" --outcome clean
+```
+
+Use `--coordinator SCOPE --task ID` for an ungrouped task or `--workflow FILE` alone. Outcomes are `clean`,
+`regression`, `reopen` and `rollback`. The command first proves that the task was launched: by a flow record
+with a bound Worker, by the group record with a bound Worker, or by an observed `result` or `gate` row. It
+does not prove the delivery, which is the operator's statement. `final_gate_observed` in its output says
+whether a successful final gate was recorded. Without proof of a launch it writes nothing.
+
+The answer is stored once. Repeating it prints `replayed`. A different outcome under the same event ID prints
+`conflict`, exits 1 and keeps the first one. Report a later, separate incident with its own `--event-id`. A
+refusal starts with a code: `collection-disabled`, `unverified-scope`, `contradictory-record`,
+`task-without-launch` or `storage-unavailable`. Repeat the command when the text says that a record or the
+store is busy. The older `feedback` command records a statement for any
+scope without this check.
+
 ## Local retention
 
 Turning off collection preserves existing history. To preview project-scoped expiry,
@@ -137,6 +182,34 @@ preserving the original event timestamp. Busy, malformed and interrupted tasks
 are skipped. Both task clear and project prune validate scope, record names and
 audit flag contents before removal. Clear stops if inspection is required. The scan reports
 coverage gaps. Empty hashed directories remain. Exports have independent lifetimes.
+
+## Phantom projects
+
+Before the plugin tests had a private HOME, they wrote into the real store. `cleanup-phantoms` finds these
+projects. Without `--apply` it is a **preview** that changes nothing and takes no lock.
+
+```bash
+python3 -B scripts/t3-quality.py cleanup-phantoms --repo "$REPO" --protect-repo "$OTHER_REPO"
+```
+
+A project is a candidate only if it matches the rows of the invocation-error test in every detail: one
+coordinator and one task with the literal IDs of that test, one to eleven stage 2 test events with a failure
+and a diagnosed invocation error, valid files only, and nothing newer than 24 hours. The repositories of
+`--repo` and `--protect-repo` and every project in the strategy and model settings are protected. Everything
+else is kept with a `reason`. This is strong evidence and **not a proof of origin**, so read the candidates first.
+
+`--project DIGEST` examines only the named store directory. It waives the test signature and the protection of
+known repositories, which `waived` lists, and keeps all other conditions. Naming a project of
+`--protect-repo` is refused.
+
+> **Before `--apply`**, stop every session and every store command of a version without the directory check,
+> including `clear`, `prune` and reports. The store cannot detect them, and such a process could remove or
+> drop new observations. `--apply` confirms that you have done this. The deletion is final.
+
+With `--apply` each task is locked, compared with the scan, moved to `.cleanup` in the store and deleted there.
+A task that is busy or has changed is kept. If a run is interrupted, the preview lists its entry under
+`leftovers` and the next `--apply` finishes it. Exit code 1 means that `--apply` left an entry which
+another run does not hold, or that the command was refused. A preview with `leftovers` exits 0. `--apply` is refused while a repository or a settings file cannot be read.
 
 ## Native receipts
 

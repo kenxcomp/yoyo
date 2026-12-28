@@ -51,7 +51,8 @@ def ranked(groups, render, priority):
 class QualityReport:
     def __init__(self):
         self.coverage = Counter(tasks=0, with_quality=0, with_feedback=0, delivered_with_feedback=0,
-                                with_policy=0, ambiguous_policy=0, incomplete_policy_tasks=0, with_findings=0)
+                                with_policy=0, ambiguous_policy=0, incomplete_policy_tasks=0, with_findings=0,
+                                delivered_without_feedback=0, feedback_without_gate=0, tasks_without_feedback=0)
         self.events = Counter()
         self.stages = defaultdict(Counter)
         self.findings = Counter()
@@ -65,11 +66,18 @@ class QualityReport:
         self.shadow = Counter(compared=0, lower=0, same=0, higher=0, unknown_omissions=0,
                               unmatched_reports=0, with_omitted_reports=0, without_omitted_reports=0,
                               partial_omitted_reports=0, omitted_unique_confirmed=0, omitted_unique_p0_p1=0,
-                              omitted_shared_confirmed=0, omitted_shared_p0_p1=0)
+                              omitted_shared_confirmed=0, omitted_shared_p0_p1=0,
+                              derived=0, derived_with_order=0)
+        self.derived_floors = Counter()
 
     def add(self, rows, delivered, status=None):
         events = [row["data"] for row in rows if row["kind"] == "quality"]
         self.coverage["tasks"] += 1
+        # Counted for every task: silence stays unknown, with and without quality evidence.
+        reported = any(event["kind"] == "feedback" for event in events)
+        self.coverage["tasks_without_feedback"] += not reported
+        self.coverage["delivered_without_feedback"] += delivered and not reported
+        self.coverage["feedback_without_gate"] += reported and not delivered
         if not events:
             return
         self.coverage["with_quality"] += 1
@@ -124,6 +132,11 @@ class QualityReport:
             return
         policy = policies[0]
         actual, recommended = policy["actual"], policy["recommended"]
+        if policy.get("assessment_source") == "derived":
+            # The validator guarantees a frozen order. A floor is never compared as a recommendation.
+            self.shadow.update(derived=1, derived_with_order=1)
+            self.derived_floors[actual + "->" + recommended] += 1
+            return
         risk = policy.get("risk", policy.get("assessment", {}).get("impact", "unknown"))
         key = (policy["policy_version"], risk, actual, recommended)
         group = self.comparisons[key]
@@ -177,6 +190,6 @@ class QualityReport:
                     reviewers=ranked(self.reviewers, reviewer, "unique_p0_p1"),
                     feedback_tasks=self.feedback_tasks, **self.outcomes,
                     test_gate=dict(self.test_gate, failure_causes=dict(self.failure_causes)),
-                    shadow=dict(shadow,
+                    shadow=dict(shadow, derived_floors=self.derived_floors,
                                 comparisons=ranked(self.comparisons, comparison, "omitted_unique_p0_p1"),
                                 omitted_reviewers=ranked(self.omitted, reviewer, "unique_p0_p1")))

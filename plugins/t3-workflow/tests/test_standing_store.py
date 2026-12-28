@@ -16,6 +16,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from home_isolation import isolate_home
 from standing import authority, context, dossier, location, registry, schema, store
 
 AUTO_STATE = ROOT / "scripts/t3-autonomous-state.sh"
@@ -27,6 +28,7 @@ class StandingCase(unittest.TestCase):
     """Temporary HOME, state root and repository. Nothing here touches real state."""
 
     def setUp(self):
+        isolate_home(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()

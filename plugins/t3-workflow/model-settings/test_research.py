@@ -14,6 +14,9 @@ sys.path[:0] = [str(ROOT), str(ROOT.parent)]
 import research
 from settings import Conflict, Settings, SettingsError, catalog
 
+sys.path.append(str(ROOT.parent / "tests"))
+from home_isolation import isolate_home
+
 CAPS = {
     "inheritedProviderInstanceId": "codex",
     "providers": [
@@ -34,6 +37,7 @@ CAPS = {
 
 class ResearchPreferencesTest(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name) / "home"

@@ -11,7 +11,9 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.append(str(ROOT / "tests"))
 
+from home_isolation import isolate_home
 from communication.state import git, project_key
 from observability.contribution import annotate, record, standard_review
 from observability.contribution_report import report
@@ -45,6 +47,7 @@ class Contributions(unittest.TestCase):
     ids = IDS
 
     def setUp(self):
+        isolate_home(self)
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name).resolve()

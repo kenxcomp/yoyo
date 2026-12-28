@@ -45,8 +45,11 @@ python3 -B "$PLUGIN_ROOT/scripts/t3-insights.py" overview --days 30
 
 Run only the requested view. For an explicit local export, append
 `--format markdown --export "$NEW_FILE"` or `--format json --export "$NEW_FILE"`.
-For an explicit feedback request follow [quality events](../../references/observability.md#quality-events)
-using a verified task scope and a stable event ID. Never infer clean delivery from silence.
+For an explicit feedback request use [`delivery-feedback`](../../references/observability.md#delivery-feedback),
+which verifies the task scope. Never infer clean delivery from silence. Report derived floors as
+missing risk evidence and never as recommendations. For test records in the store run only the
+[cleanup preview](../../references/observability.md#phantom-projects). `--apply` needs the user's explicit
+decision and its prerequisite.
 
 Report scope, time window, observed tasks, deliveries,
 coverage and data gaps first. A missing gate is unknown. If empty, explain collection

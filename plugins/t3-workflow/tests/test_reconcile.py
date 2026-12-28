@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "model-settings"))
 
+from home_isolation import isolate_home
 from communication import continuation, group_commands, group_store, groups, reconcile, store as flow_store
 
 FLOW = ROOT / "scripts" / "t3-flow.py"
@@ -40,6 +41,7 @@ CAPS = {
 
 class ReconcileSuiteTest(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         self.tmp = Path(tempfile.mkdtemp(prefix="yoyo-reconcile-"))
         self.repo = self.tmp / "repo"
         self.repo.mkdir()
@@ -139,6 +141,20 @@ class ReconcileSuiteTest(unittest.TestCase):
             if line.startswith("T3_FLOW_DELIVERY_JSON="):
                 return json.loads(line.split("=", 1)[1])
         raise AssertionError(f"missing T3_FLOW_DELIVERY_JSON in stderr:\n{stderr}")
+
+    def test_grouped_prepare_stores_one_policy_event_outside_the_flow_record(self):
+        store = self.home / ".t3-workflow-observations"
+        self.env["T3_WORKFLOW_METRICS"] = "1"
+        self._launch_task()
+        with flow_store.transaction(self.repo, self.scope, "task-1", write=False) as r:
+            self.assertEqual(r["strategy"], "deep")
+            self.assertNotIn("assessmentStatus", r)
+            self.assertNotIn("slot1", json.dumps(r))
+        rows = [json.loads(path.read_text()) for path in store.rglob("*") if path.is_file()]
+        events = [row["data"] for row in rows if row["kind"] == "quality"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual((events[0]["assessment_source"], events[0]["reviewer_order_source"]), ("derived", "default"))
+        self.assertEqual((events[0]["actual"], events[0]["recommended"], len(events[0]["reviewers"])), ("deep", "deep", 3))
 
     def test_two_unconsumed_human_direct_op_keys_same_head_identical_bytes_get_distinct_receipts_and_retries(self):
         """D1 -> I-23 & I-28: identical bytes on two opKeys, out-of-order R3 before R2, and reconcile.confirm."""

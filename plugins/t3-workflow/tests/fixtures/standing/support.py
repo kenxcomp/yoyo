@@ -3,10 +3,16 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
+# A suite script starts these cases with only this directory on the path.
+sys.path.append(str(ROOT / "tests"))
+
+from home_isolation import isolate_home
+
 SCRIPTS = ROOT / "scripts"
 CATEGORY = "product-fork"
 FIXTURE = Path(__file__).parent
@@ -48,6 +54,7 @@ def dossier(category=CATEGORY, action=None):
 
 class Sandbox(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         temp = tempfile.TemporaryDirectory(prefix="t3-standing-red-")
         self.addCleanup(temp.cleanup)
         self.tmp = Path(temp.name).resolve()

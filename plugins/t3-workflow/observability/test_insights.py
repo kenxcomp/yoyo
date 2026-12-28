@@ -11,7 +11,9 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.append(str(ROOT / "tests"))
 
+from home_isolation import isolate_home
 from communication.state import git, project_key
 from observability.insights import DAY, report
 from observability.store import digest, directory, record
@@ -19,6 +21,7 @@ from observability.store import digest, directory, record
 
 class Insights(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         home = TemporaryDirectory()
         self.addCleanup(home.cleanup)
         self.home = Path(home.name).resolve()

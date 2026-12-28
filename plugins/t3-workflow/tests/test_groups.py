@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "model-settings"))
 
+from home_isolation import isolate_home
 from communication import group_commands, groups, state, store
 from communication.contracts import decode, digest, encode, validate
 from settings import Settings
@@ -68,6 +69,7 @@ def run_cmd(cmd, cwd, env=None, ok=True):
 
 class ProjectGroupInvariantsTest(unittest.TestCase):
     def setUp(self):
+        isolate_home(self)
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name).resolve()
