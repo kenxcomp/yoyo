@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "One classification and one capture function for all callers; reuse the ref, tree and temp index helpers"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Disk state, private index, Git refs and session JSON must agree before a directory is removed"}
+{"file": ".trellis/tasks/12-28-retry-sparse-checkout-cleanup-loss/research/plans/review-ledger.md", "reason": "Dispositions, codified invariants and the reviewed implementation checks"}
+{"file": "plugins/t3-workflow/skills/t3-retry/SKILL.md", "reason": "User-facing capture and adoption boundaries that must be updated"}

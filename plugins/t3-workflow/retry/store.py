@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import subprocess
 import tempfile
 import time
@@ -16,9 +17,11 @@ from .snapshots import (
     AdoptPreMutationError,
     NestedGitRetainedError,
     _checkout_adopt_lock,
+    WorktreeRetainedError,
     adopt_worktree,
     candidate_diff,
     capture_tree_commit,
+    check_unpublished_worktree,
     commit_exists,
     commit_sha_of,
     create_candidate_worktree,
@@ -29,7 +32,9 @@ from .snapshots import (
     index_commit_sha_of,
     index_tree_sha_of,
     pending_adoption_state,
+    pin_rescue_ref,
     pin_snapshot_ref,
+    read_snapshot_ref,
     remove_worktree,
     repo_paths,
     tree_sha_of,
@@ -461,12 +466,15 @@ class RetryStore:
                 data["sessions"].insert(0, session)
                 self._write(data)
             except Exception as orig_exc:
-                retained_nested = []
+                retained_nested, retained_local = [], []
                 for wt in created_worktrees:
                     try:
+                        check_unpublished_worktree(self.repo, wt, snap["gitSha"])
                         remove_worktree(self.repo, wt, base_sha=snap["gitSha"])
                     except NestedGitRetainedError as nexc:
                         retained_nested.append(nexc.worktree_path or wt)
+                    except WorktreeRetainedError as rexc:
+                        retained_local.append(str(rexc))
                     except (OSError, RuntimeError, subprocess.TimeoutExpired):
                         pass
                 if session_ref:
@@ -480,9 +488,9 @@ class RetryStore:
                     except (OSError, RuntimeError, subprocess.TimeoutExpired):
                         pass
                 if retained_nested:
-                    raise RuntimeError(
-                        f"{orig_exc}; retained worktree(s) with nested git repo(s): {', '.join(retained_nested)}"
-                    ) from orig_exc
+                    retained_local.insert(0, f"retained worktree(s) with nested git repo(s): {', '.join(retained_nested)}")
+                if retained_local:
+                    raise RuntimeError("; ".join([str(orig_exc), *retained_local])) from orig_exc
                 raise
             return session
 
@@ -568,21 +576,33 @@ class RetryStore:
                 diffs[cand["id"]] = dict(exists=False, changedCount=0, files=[], stat="", patch="")
         return diffs
 
+    @staticmethod
+    def _worktree_present(path):
+        """False if there is no directory (any more). An error that leaves this open raises."""
+        try:
+            return stat.S_ISDIR(os.stat(path).st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+
     def _snapshot_candidate_worktree(self, session_id, cand, *, post_cleanup=False, base_sha="", keep_post=False):
         """Best-effort snapshot of a candidate worktree; deduplicates post-cleanup captures by tree SHA.
         keep_post: a -post ref that exists is final. Other content in the directory is retained, never pinned over it."""
         wt = cand.get("worktreePath")
-        if not wt or not Path(wt).is_dir():
-            if cand.get("resultSha"):
-                cand.pop("snapshotError", None)
-            return True
+        ref_id = f"{session_id}-{cand['id']}"
+        message = f"t3-retry result {session_id}/{cand['id']}"
         try:
-            if keep_post and repo_paths(wt)[0] != Path(wt).resolve():
-                raise RuntimeError("candidate directory is no longer a Git worktree; worktree retained")
-            info = capture_tree_commit(
-                wt, message=f"t3-retry result {session_id}/{cand['id']}",
-                base_sha=base_sha, check_nested_git=True,
-            )
+            # A failed save or a cleared pending record can lose the link to an earlier rescue capture.
+            post_sha = read_snapshot_ref(self.repo, f"{REF_PREFIX}{ref_id}-post")
+            if post_sha:
+                cand["postCleanupRef"] = f"{REF_PREFIX}{ref_id}-post"
+                cand["postCleanupSha"] = post_sha
+            if not wt or not self._worktree_present(wt):
+                if cand.get("resultSha"):
+                    cand.pop("snapshotError", None)
+                return True
+            info = capture_tree_commit(wt, message=message, base_sha=base_sha, check_nested_git=True)
+            if info["repoRoot"] != str(Path(wt).resolve()):
+                raise RuntimeError("the candidate directory is not a worktree of its own; worktree retained")
             if info.get("submoduleDirty"):
                 subs = ", ".join(info.get("dirtySubmodules") or ["submodule"])
                 cand["snapshotError"] = (
@@ -590,30 +610,25 @@ class RetryStore:
                     f"worktree retained"
                 )
                 return False
-            post_id = f"{session_id}-{cand['id']}-post"
-            saved_post = ""
-            if keep_post and commit_exists(self.repo, cand.get("postCleanupSha") or REF_PREFIX + post_id):
-                saved_post = commit_sha_of(self.repo, cand.get("postCleanupSha") or REF_PREFIX + post_id)
-            if saved_post:
-                if (info["treeSha"] != tree_sha_of(self.repo, saved_post)
-                        or info["indexTreeSha"] != index_tree_sha_of(self.repo, saved_post)):
+            if keep_post and (post_sha or cand.get("postCleanupSha")):
+                if not post_sha:
+                    raise RuntimeError("saved post-cleanup result is missing; worktree retained")
+                if (info["treeSha"], info["indexTreeSha"]) != (
+                        tree_sha_of(self.repo, post_sha), index_tree_sha_of(self.repo, post_sha)):
                     cand["snapshotError"] = "worktree differs from its saved post-cleanup result; worktree retained"
                     return False
-                cand["postCleanupRef"] = REF_PREFIX + post_id
-                cand["postCleanupSha"] = saved_post
-            elif keep_post and cand.get("postCleanupSha"):
-                raise RuntimeError("saved post-cleanup result is missing; worktree retained")
             elif post_cleanup and cand.get("resultSha"):
-                prev_tree = cand.get("resultTreeSha") or tree_sha_of(self.repo, cand["resultSha"])
-                prev_idx_tree = cand.get("resultIndexTreeSha") or index_tree_sha_of(self.repo, cand["resultSha"])
-                # Fail-safe: if previous index tree cannot be resolved, pin -post rather than dropping staged-only edits.
-                changed = (info["treeSha"] != prev_tree) or (not prev_idx_tree) or (info["indexTreeSha"] != prev_idx_tree)
-                if changed:
-                    ref = pin_snapshot_ref(self.repo, post_id, info["snapshotSha"])
-                    cand["postCleanupRef"] = ref
-                    cand["postCleanupSha"] = info["snapshotSha"]
+                # Only the live result ref proves what is preserved; tree IDs in the session give no authority.
+                pinned = read_snapshot_ref(self.repo, cand.get("resultRef"))
+                preserved = pinned == cand["resultSha"] and commit_exists(self.repo, pinned) and (
+                    tree_sha_of(self.repo, pinned), index_tree_sha_of(self.repo, pinned)
+                ) == (info["treeSha"], info["indexTreeSha"])
+                if not preserved:
+                    cand["postCleanupRef"], cand["postCleanupSha"] = pin_rescue_ref(
+                        self.repo, f"{ref_id}-post", info, message,
+                    )
             else:
-                ref = pin_snapshot_ref(self.repo, f"{session_id}-{cand['id']}", info["snapshotSha"])
+                ref = pin_snapshot_ref(self.repo, ref_id, info["snapshotSha"])
                 cand["resultRef"] = ref
                 cand["resultSha"] = info["snapshotSha"]
                 cand["resultTreeSha"] = info["treeSha"]
@@ -655,7 +670,8 @@ class RetryStore:
                 remove_worktree(self.repo, wt, base_sha=session.get("snapshotSha", ""), prune=prune)
                 cleaned.append(cand["id"])
                 cand["worktreePath"] = ""
-            except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                cand["snapshotError"] = f"worktree not removed: {exc}"[:300]
                 retained.append(cand["id"])
         return cleaned, retained
 

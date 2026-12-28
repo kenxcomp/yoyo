@@ -45,6 +45,17 @@ _APPLY_WRITE_PHASE_TOKENS = (
     "read-only file system",
     "no space left",
 )
+# Keeps Git from clearing skip-worktree bits by itself, so the bits in a private index alone decide what it sees.
+_PRIVATE_INDEX_CONFIG = (
+    "-c", "core.sparseCheckout=false",
+    "-c", "index.sparse=false",
+    "-c", "core.ignoreStat=false",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.untrackedCache=false",
+)
+_STAGE_ENTRY = re.compile(rb"([A-Za-z?]) ([0-7]{6}) ([0-9a-f]{40,64}) [0-3]\t(.+)", re.DOTALL)
+# What an index entry looks like on disk (see _classify_entry).
+CONTENT, GITLINK, MISSING, OBSTRUCTED = "content", "gitlink", "missing", "obstructed"
 
 
 _PRESERVED_GIT_CONFIG_VARS = frozenset({
@@ -78,12 +89,19 @@ class AdoptPreMutationError(RuntimeError):
     """Raised when adopt_worktree aborts with target checkout and index guaranteed untouched."""
 
 
-class NestedGitRetainedError(RuntimeError):
+class WorktreeRetainedError(RuntimeError):
+    """Raised when a candidate worktree is retained because removing it could lose local content."""
+
+    def __init__(self, message, *, worktree_path=""):
+        super().__init__(message)
+        self.worktree_path = worktree_path
+
+
+class NestedGitRetainedError(WorktreeRetainedError):
     """Raised when a candidate worktree is retained because it contains initialized nested Git repo(s)."""
 
     def __init__(self, message, *, worktree_path="", nested_repos=()):
-        super().__init__(message)
-        self.worktree_path = worktree_path
+        super().__init__(message, worktree_path=worktree_path)
         self.nested_repos = list(nested_repos)
 
 
@@ -115,6 +133,21 @@ def _git_bytes(cwd, *args, extra_env=None, check=True, input_bytes=None, isolate
         err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
         raise RuntimeError(err or f"git {' '.join(args)} failed")
     return proc
+
+
+def _nul_records(raw, command):
+    """Split NUL-terminated output; an unterminated or empty record means that it cannot be trusted."""
+    records = raw.split(b"\x00")
+    if records.pop() or b"" in records:
+        raise RuntimeError(f"git {command} returned malformed output")
+    return records
+
+
+def _path_list(paths, limit=5):
+    """Bounded, printable list of raw paths for error messages."""
+    paths = sorted(paths)
+    names = [p[:120].decode("utf-8", errors="replace") for p in paths[:limit]]
+    return ", ".join(names) + (f" and {len(paths) - limit} more" if len(paths) > limit else "")
 
 
 def _check_id(value, label="id"):
@@ -165,6 +198,38 @@ def create_unique_ref(repo, ref_id, sha):
     return ref
 
 
+def read_snapshot_ref(repo, ref):
+    """Return the SHA of a snapshot ref, or '' if it does not exist. Any other state raises."""
+    if not isinstance(ref, str) or not ref.startswith(REF_PREFIX):
+        return ""
+    top, _ = repo_paths(repo)
+    proc = _git(top, "--no-optional-locks", "for-each-ref", "--format=%(refname) %(objectname)", ref, isolate_config=True)
+    for line in proc.stdout.splitlines():
+        name, _sep, sha = line.partition(" ")
+        if name == ref:
+            return sha
+    # Git exits with 0 and only warns about a ref that it cannot read.
+    if ref in proc.stderr:
+        raise RuntimeError(proc.stderr.strip())
+    return ""
+
+
+def pin_rescue_ref(repo, ref_id, info, message):
+    """Pin a capture under ref_id and keep every earlier capture of this ref reachable; returns (ref, sha)."""
+    _check_id(ref_id, "ref_id")
+    top, _ = repo_paths(repo)
+    ref, sha = REF_PREFIX + ref_id, info["snapshotSha"]
+    previous = read_snapshot_ref(top, ref)
+    if previous:
+        if (tree_sha_of(top, previous), index_tree_sha_of(top, previous)) == (info["treeSha"], info["indexTreeSha"]):
+            return ref, previous
+        sha, _index = _commit_capture(top, info["headSha"], info["treeSha"], info["indexTreeSha"], message,
+                                      previous_sha=previous)
+    # Compare-and-swap; an empty old value means that the ref must not exist yet.
+    _git(top, "update-ref", ref, sha, previous)
+    return ref, sha
+
+
 def commit_sha_of(repo, rev):
     top, _ = repo_paths(repo)
     return _git(top, "--no-optional-locks", "rev-parse", f"{rev}^{{commit}}", isolate_config=True).stdout.strip()
@@ -209,19 +274,15 @@ def _diff_tree_raw(cwd, a, b):
         "diff-tree", "-r", "--raw", "--no-renames", "-z", *_SAFE_DIFF_FLAGS, a, b,
         isolate_config=True,
     ).stdout
-    tokens = raw.split(b"\x00")
+    tokens = _nul_records(raw, "diff-tree")
     entries = {}
-    i = 0
-    while i + 1 < len(tokens):
-        meta = tokens[i]
-        path = tokens[i + 1]
-        i += 2
-        if not meta or not path:
-            continue
-        if meta.startswith(b":"):
-            parts = meta[1:].decode("ascii", errors="replace").split()
-            if len(parts) >= 5:
-                entries[path] = (parts[0], parts[1], parts[2], parts[3], parts[4])
+    for meta, path in zip(tokens[::2], tokens[1::2]):
+        parts = meta[1:].decode("ascii", errors="replace").split()
+        if not meta.startswith(b":") or len(parts) != 5:
+            raise RuntimeError("git diff-tree returned malformed output")
+        entries[path] = tuple(parts)
+    if len(entries) * 2 != len(tokens):
+        raise RuntimeError("git diff-tree returned malformed output")
     return entries
 
 
@@ -263,10 +324,10 @@ def _gitlinks_in_tree(top, rev):
     return out
 
 
-def _inspect_status(top, extra_env=None):
+def _inspect_status(top, extra_env=None, config=()):
     """Return (dirty_count, dirty_submodules) via status --porcelain=v2 -z --ignore-submodules=none."""
     raw = _git_bytes(
-        top, "--no-optional-locks", *_DIFF_CONFIG, "-c", "status.showUntrackedFiles=normal",
+        top, "--no-optional-locks", *config, *_DIFF_CONFIG, "-c", "status.showUntrackedFiles=normal",
         "status", "--porcelain=v2", "-z", "--ignore-submodules=none",
         extra_env=extra_env,
     ).stdout
@@ -316,11 +377,11 @@ def _checkout_adopt_lock(common_dir, top, wait=None):
         yield
 
 
-def _find_nested_git_repos(top):
+def _find_nested_git_repos(top, *, onerror=None):
     """Find any nested .git file/directory inside top (excluding top/.git itself)."""
     top_str = str(top)
     found = []
-    for root, dirnames, filenames in os.walk(top_str, topdown=True, followlinks=False):
+    for root, dirnames, filenames in os.walk(top_str, topdown=True, onerror=onerror, followlinks=False):
         if root == top_str:
             if ".git" in dirnames:
                 dirnames.remove(".git")
@@ -331,20 +392,24 @@ def _find_nested_git_repos(top):
     return found
 
 
+def _git_path(top, name):
+    raw = _git(top, "--no-optional-locks", "rev-parse", "--git-path", name).stdout.strip()
+    return Path(raw) if os.path.isabs(raw) else (Path(top) / raw)
+
+
 def private_index(top, head_sha, directory, *, config=()):
     """Copy the index into directory and return the environment that selects the copy. The real index stays as it is.
 
     Clears assume-unchanged (e.g. core.ignoreStat=true) in the copy while preserving sparse-checkout (S). The preview of
     the Native UI Bridge reads through this copy too, so that it shows what capture_tree_commit records.
     config: more `-c` options for Git."""
-    idx_raw = _git(top, "--no-optional-locks", "rev-parse", "--git-path", "index").stdout.strip()
-    real_idx = Path(idx_raw) if os.path.isabs(idx_raw) else (Path(top) / idx_raw)
     idx = Path(directory) / "index"
     env = {"GIT_INDEX_FILE": str(idx)}
-    if real_idx.is_file():
-        shutil.copy2(real_idx, idx)
-    elif head_sha:
-        _git(top, *config, "read-tree", head_sha, extra_env=env)
+    try:
+        shutil.copy2(_git_path(top, "index"), idx)
+    except FileNotFoundError:
+        if head_sha:
+            _git(top, *config, "read-tree", head_sha, extra_env=env)
     ls_raw = _git_bytes(top, "--no-optional-locks", *config, "ls-files", "-v", "-z", extra_env=env).stdout
     assume_unchanged = [rec[2:] for rec in ls_raw.split(b"\x00") if rec.startswith(b"h ") and len(rec) > 2]
     if assume_unchanged:
@@ -355,40 +420,203 @@ def private_index(top, head_sha, directory, *, config=()):
     return env
 
 
+def _sparse_state(top):
+    """Return (configured, active): core.sparseCheckout is true, and there is also a pattern file that excludes paths."""
+    proc = _git(top, "config", "--type=bool", "--get", "core.sparseCheckout", check=False)
+    if proc.returncode not in (0, 1):
+        raise RuntimeError(proc.stderr.strip() or "cannot read core.sparseCheckout")
+    if proc.stdout.strip() != "true":
+        return False, False
+    try:
+        with open(_git_path(top, "info/sparse-checkout"), "rb"):
+            return True, True
+    except (FileNotFoundError, NotADirectoryError):
+        return True, False
+
+
+def _skip_worktree_paths(ls_raw):
+    """Paths with a skip-worktree bit in `ls-files -v -z` output (`s` also has assume-unchanged)."""
+    return {rec[2:] for rec in _nul_records(ls_raw, "ls-files") if rec[:2] in (b"S ", b"s ")}
+
+
+def _sparse_view(top):
+    """Return (active, paths with a skip-worktree bit) of the real index. Both empty: captures need no sparse handling."""
+    configured, active = _sparse_state(top)
+    ls_raw = _git_bytes(top, "--no-optional-locks", *(_PRIVATE_INDEX_CONFIG if configured else ()),
+                        "ls-files", "-v", "-z").stdout
+    return active, _skip_worktree_paths(ls_raw)
+
+
+def _parse_stage_entries(raw):
+    """Parse `ls-files -v --stage -z` into {path: (tag, mode, oid)}, all as bytes."""
+    entries = {}
+    for rec in _nul_records(raw, "ls-files"):
+        match = _STAGE_ENTRY.fullmatch(rec)
+        if not match or match[4] in entries:
+            raise RuntimeError("git ls-files returned malformed output")
+        entries[match[4]] = match.group(1, 2, 3)
+    return entries
+
+
+def _classify_entry(root, path, mode, parents):
+    """Class of one index entry on disk. root and path are bytes; parents caches {directory: is a real directory}."""
+    def probe(rel):
+        try:
+            return os.lstat(root + b"/" + rel).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return 0
+
+    try:
+        # Look at one component at a time, because lstat follows a symlink in a parent.
+        cut = path.find(b"/")
+        while cut != -1:
+            parent = path[:cut]
+            if parent not in parents:
+                parents[parent] = stat.S_ISDIR(probe(parent))
+            if not parents[parent]:
+                return MISSING
+            cut = path.find(b"/", cut + 1)
+        kind = probe(path)
+        if not kind:
+            return MISSING
+        if stat.S_ISREG(kind) or stat.S_ISLNK(kind):
+            return CONTENT
+        if stat.S_ISDIR(kind):
+            with os.scandir(root + b"/" + path) as children:
+                empty = next(children, None) is None
+            if mode == b"160000":
+                return GITLINK if empty or probe(path + b"/.git") else OBSTRUCTED
+            return MISSING if empty else OBSTRUCTED
+    except OSError as exc:
+        raise RuntimeError(f"cannot inspect {_path_list([path])}: {exc.strerror or exc}") from exc
+    # Git cannot stage a socket, FIFO or device in any checkout, and it skips one without a message.
+    raise RuntimeError(f"unsupported file type at tracked path {_path_list([path])}")
+
+
+def _select_excluded(top, entries, active):
+    """Select from {path: (has_bit, class)}; returns (excluded, reread), where reread is a superset of excluded.
+    If check-rules fails, reread covers all entries, but only the bits still exclude (and protect) an entry."""
+    flagged = {p for p, (has_bit, _cls) in entries.items() if has_bit}
+    ask = entries.keys() - flagged
+    if not active or not ask:
+        return flagged, flagged
+    proc = _git_bytes(top, "--no-optional-locks", "sparse-checkout", "check-rules", "-z",
+                      check=False, input_bytes=b"\x00".join(ask) + b"\x00")
+    included = proc.stdout.split(b"\x00")
+    if proc.returncode == 0 and not included.pop() and ask.issuperset(included):
+        excluded = flagged | ask.difference(included)
+        return excluded, excluded
+    undecided = [p for p in ask if entries[p][1] in (MISSING, OBSTRUCTED)]
+    if undecided:
+        raise RuntimeError(
+            f"git sparse-checkout check-rules failed (it needs Git 2.41), so a deletion cannot be told from "
+            f"a path outside the sparse checkout: {_path_list(undecided)}"
+        )
+    return flagged, set(entries)
+
+
+def _collect_sparse_tree(top, env, index_tree_sha, active):
+    """Stage the working tree in the private index, including paths outside the sparse rules.
+    Returns (tree_sha, dirty_submodules), or raises if content could be missing from the tree."""
+    def git_index(*args, paths=None):
+        data = None if paths is None else b"".join(p + b"\x00" for p in paths)
+        return _git_bytes(top, *_PRIVATE_INDEX_CONFIG, *args, extra_env=env, input_bytes=data)
+
+    def set_flag(flag, paths):
+        if paths:
+            git_index("update-index", flag, "-z", "--stdin", paths=paths)
+
+    index = _parse_stage_entries(git_index("ls-files", "-v", "--stage", "-z").stdout)
+    root, parents, entries = os.fsencode(top), {}, {}
+    for path, (tag, mode, _oid) in index.items():
+        has_bit = tag in (b"S", b"s")
+        if has_bit or active:
+            entries[path] = (has_bit, _classify_entry(root, path, mode, parents))
+    excluded, reread = _select_excluded(top, entries, active)
+
+    protected = [p for p in excluded if entries[p][1] in (MISSING, OBSTRUCTED)]
+    # Git skips the files of such a directory without a message. Files at the path of a file are left to the checks below.
+    hidden = [p for p in protected if entries[p][1] == OBSTRUCTED and index[p][1] == b"160000"]
+    if hidden:
+        raise RuntimeError(f"files in a submodule directory without a repository cannot be captured: {_path_list(hidden)}")
+    links = [p for p in excluded if entries[p][1] == GITLINK]
+    # Registering an entry again drops its flags and its cached stat data, so Git has to read the content.
+    content = [index[p][1] + b" " + index[p][2] + b"\t" + p for p in reread if entries[p][1] == CONTENT]
+    if content:
+        git_index("update-index", "-z", "--index-info", paths=content)
+    set_flag("--skip-worktree", [p for p in protected if not entries[p][0]])
+    set_flag("--no-skip-worktree", links)
+    set_flag("--no-assume-unchanged", links)
+
+    _count, dirty_submodules = _inspect_status(top, extra_env=env, config=_PRIVATE_INDEX_CONFIG)
+    added = git_index("add", "-A").stderr.decode("utf-8", errors="replace")
+    if "could not open directory" in added:
+        raise RuntimeError(f"incomplete capture: {added.strip()}")
+    tree_sha = git_index("write-tree").stdout.decode("ascii").strip()
+    delta = _diff_tree_raw(top, index_tree_sha, tree_sha)
+    # An old mode of 000000 is not in the staged tree, for example an intent-to-add placeholder.
+    replaced = [p for p in protected if p in delta and delta[p][0] != "000000"]
+    if replaced:
+        raise RuntimeError(f"local files take the place of paths outside the sparse checkout: {_path_list(replaced)}")
+    remaining = _nul_records(git_index("ls-files", "-m", "-o", "--exclude-standard", "-z").stdout, "ls-files")
+    if remaining:
+        raise RuntimeError(f"incomplete capture, Git did not stage: {_path_list(set(remaining))}")
+    return tree_sha, dirty_submodules
+
+
+def _raise_walk_error(exc):
+    raise exc
+
+
+def _commit_capture(top, head_sha, tree_sha, index_tree_sha, message, *, previous_sha=""):
+    """Commit both trees of a capture; returns (snapshot_sha, index_commit_sha).
+    previous_sha becomes the last parent of the index commit, which keeps an earlier capture reachable
+    while HEAD and the staged index stay at their positions in the snapshot."""
+    head = ["-p", head_sha] if head_sha else []
+    previous = ["-p", previous_sha] if previous_sha else []
+
+    def commit(tree, text, parents):
+        return _git(top, "commit-tree", tree, "-m", text, *parents, extra_env=_COMMIT_ENV, isolate_config=True).stdout.strip()
+
+    # Commit the staged index tree as a parent (like `git stash create`) so pinning
+    # snapshotSha via a ref keeps both the working tree and staged index reachable across git gc.
+    index_commit_sha = commit(index_tree_sha, f"{message} (index)", [*head, *previous])
+    return commit(tree_sha, message, [*head, "-p", index_commit_sha]), index_commit_sha
+
+
 def capture_tree_commit(repo, message="t3-retry snapshot", *, base_sha="", check_nested_git=False):
     """Capture working tree seeded from the real index without mutating or refreshing the real index."""
     top, _ = repo_paths(repo)
     head_sha = _git(top, "--no-optional-locks", "rev-parse", "HEAD").stdout.strip() if _has_head(top) else ""
+    configured, active = _sparse_state(top)
+    config = _PRIVATE_INDEX_CONFIG if configured else ()
 
     with tempfile.TemporaryDirectory(prefix="t3-snap-idx-") as tmp:
-        env = private_index(top, head_sha, tmp)
-        index_tree_sha = _git(top, "write-tree", extra_env=env).stdout.strip()
-        # Inspect status on the cleared temp index so assume-unchanged submodules cannot hide dirty state.
-        dirty_count, dirty_submodules = _inspect_status(top, extra_env=env)
-        _git(top, "-c", "core.ignoreStat=false", "add", "-A", extra_env=env)
-        tree_sha = _git(top, "write-tree", extra_env=env).stdout.strip()
+        env = private_index(top, head_sha, tmp, config=config)
+        index_tree_sha = _git(top, *config, "write-tree", extra_env=env).stdout.strip()
+        ls_raw = _git_bytes(top, "--no-optional-locks", *config, "ls-files", "-v", "-z", extra_env=env).stdout
+        sparse = active or bool(_skip_worktree_paths(ls_raw))
+        if sparse:
+            tree_sha, dirty_submodules = _collect_sparse_tree(top, env, index_tree_sha, active)
+            # Status cannot count paths that only the captured tree shows, so count the difference itself.
+            head_tree = head_sha or _git(top, "hash-object", "-t", "tree", "--stdin", input_text="").stdout.strip()
+            dirty_count = len(_diff_tree_raw(top, head_tree, tree_sha))
+        else:
+            # Inspect status on the cleared temp index so assume-unchanged submodules cannot hide dirty state.
+            dirty_count, dirty_submodules = _inspect_status(top, extra_env=env)
+            _git(top, "-c", "core.ignoreStat=false", "add", "-A", extra_env=env)
+            tree_sha = _git(top, "write-tree", extra_env=env).stdout.strip()
 
     # Fail-safe boundary for candidate worktrees: parent snapshots record only 160000 gitlink SHAs,
     # never child .git objects or working-tree edits. Main-repo breakpoints/backups skip the full os.walk.
     dirty_set = set(dirty_submodules)
     if check_nested_git:
-        dirty_set.update(_find_nested_git_repos(top))
+        dirty_set.update(_find_nested_git_repos(top, onerror=_raise_walk_error if sparse else None))
     if base_sha:
         dirty_set.update(_gitlink_changes(top, top, base_sha, captured_tree_sha=tree_sha))
     dirty_submodules = sorted(dirty_set)
 
-    # Commit the staged index tree as a parent (like `git stash create`) so pinning
-    # snapshotSha via a ref keeps both the working tree and staged index reachable across git gc.
-    idx_args = ["commit-tree", index_tree_sha, "-m", f"{message} (index)"]
-    if head_sha:
-        idx_args.extend(["-p", head_sha])
-    index_commit_sha = _git(top, *idx_args, extra_env=_COMMIT_ENV, isolate_config=True).stdout.strip()
-
-    args = ["commit-tree", tree_sha, "-m", message]
-    if head_sha:
-        args.extend(["-p", head_sha])
-    args.extend(["-p", index_commit_sha])
-    snap_sha = _git(top, *args, extra_env=_COMMIT_ENV, isolate_config=True).stdout.strip()
+    snap_sha, index_commit_sha = _commit_capture(top, head_sha, tree_sha, index_tree_sha, message)
     return dict(
         repoRoot=str(top),
         headSha=head_sha,
@@ -441,15 +669,44 @@ def create_candidate_worktree(repo, snapshot_sha, session_id, candidate_id):
     except Exception as orig_exc:
         retained_msg = ""
         try:
+            check_unpublished_worktree(top, str(dest), snapshot_sha)
             remove_worktree(top, str(dest), base_sha=snapshot_sha)
-        except NestedGitRetainedError as nexc:
-            retained_msg = f"; {nexc}"
+        except WorktreeRetainedError as rexc:
+            retained_msg = f"; {rexc}"
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
             pass
         if retained_msg:
             raise RuntimeError(f"{orig_exc}{retained_msg}") from orig_exc
         raise
     return str(dest)
+
+
+def check_unpublished_worktree(repo, wt_path, base_sha):
+    """Raise WorktreeRetainedError if the rollback of a candidate without a pinned result could lose local content.
+    Checkouts without sparse state keep the plain rollback. An interrupted `worktree add` shows only deletions.
+    The sparse state of a directory that Git cannot identify is unknown, so any content in it is retained."""
+    target = Path(wt_path)
+    try:
+        top, _ = repo_paths(repo)
+        try:
+            names = os.listdir(target)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        if not set(names) - {".git"}:
+            return
+        proc = _git(target, "rev-parse", "--show-toplevel", check=False)
+        if proc.returncode != 0 or Path(proc.stdout.strip()).resolve() != target.resolve():
+            detail = proc.stderr.strip()
+            raise RuntimeError("Git does not identify the directory as a worktree of its own" + (detail and f": {detail}"))
+        if not any(_sparse_view(top)) and not any(_sparse_view(target)):
+            return
+        info = capture_tree_commit(target, message="t3-retry rollback check", check_nested_git=True)
+        local = {p for tree in (info["treeSha"], info["indexTreeSha"])
+                 for p, entry in _diff_tree_raw(top, base_sha, tree).items() if entry[4] != "D"}
+        if local:
+            raise RuntimeError(f"it holds local changes: {_path_list(local)}")
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        raise WorktreeRetainedError(f"retained worktree {target}: {exc}", worktree_path=str(target)) from exc
 
 
 def candidate_diff_bytes(wt_path, base_sha):
@@ -593,9 +850,34 @@ def _is_git_apply_check_phase_error(err_text):
     return any(tok in err_l for tok in _APPLY_CHECK_PHASE_TOKENS)
 
 
+def _unrepresentable_deletions(top, deletions, index_tree_sha):
+    """Deletions that a later capture reads as absent, protected entries (whether the files exist now or not)."""
+    if not deletions:
+        return []
+    active, flagged = _sparse_view(top)
+    if not active and not flagged:
+        return []
+    staged = _git_bytes(top, "--no-optional-locks", "ls-tree", "-r", "-z", "--name-only", index_tree_sha).stdout
+    staged = deletions.intersection(_nul_records(staged, "ls-tree"))
+    return sorted(_select_excluded(top, {p: (p in flagged, MISSING) for p in staged}, active)[0])
+
+
+def _tree_without(top, tree_sha, paths):
+    """Write the tree without paths, using a throwaway index."""
+    with tempfile.TemporaryDirectory(prefix="t3-base-") as tmp:
+        env = {"GIT_INDEX_FILE": str(Path(tmp) / "base.idx")}
+        config = ("-c", "core.ignorecase=false")
+        _git(top, *config, "read-tree", tree_sha, extra_env=env, isolate_config=True)
+        _git_bytes(top, *config, "update-index", "--force-remove", "-z", "--stdin",
+                   extra_env=env, input_bytes=b"\x00".join(paths) + b"\x00", isolate_config=True)
+        return _git(top, *config, "write-tree", extra_env=env, isolate_config=True).stdout.strip()
+
+
 def _run_temp_index_apply(top, from_sha, to_tree, delta_raw):
     """Apply tree delta using a throwaway GIT_INDEX_FILE seeded from from_sha so real .git/index is never touched.
     Returns (ok, err_text, phase1_deletes_applied)."""
+    if not delta_raw:
+        return True, "", []
     case_deletes = _case_colliding_deletes(top, delta_raw)
     with tempfile.TemporaryDirectory(prefix="t3-apply-") as tmp:
         apply_env = {"GIT_INDEX_FILE": str(Path(tmp) / "apply.idx")}
@@ -604,13 +886,7 @@ def _run_temp_index_apply(top, from_sha, to_tree, delta_raw):
         _git(top, "-c", "core.ignoreStat=false", "update-index", "-q", "--refresh", extra_env=apply_env, check=False)
 
         if case_deletes:
-            mid_env = {"GIT_INDEX_FILE": str(Path(tmp) / "mid.idx")}
-            _git(top, "-c", "core.ignorecase=false", "read-tree", from_sha, extra_env=mid_env, isolate_config=True)
-            _git_bytes(
-                top, "-c", "core.ignorecase=false", "update-index", "--force-remove", "-z", "--stdin",
-                extra_env=mid_env, input_bytes=b"\x00".join(case_deletes) + b"\x00", isolate_config=True,
-            )
-            mid_tree = _git(top, "-c", "core.ignorecase=false", "write-tree", extra_env=mid_env, isolate_config=True).stdout.strip()
+            mid_tree = _tree_without(top, from_sha, case_deletes)
             p1 = _diff_patch(top, from_sha, mid_tree)
             p2 = _diff_patch(top, mid_tree, to_tree)
             proc1 = _git_bytes(
@@ -643,8 +919,19 @@ def _run_temp_index_apply(top, from_sha, to_tree, delta_raw):
         return True, "", []
 
 
+def _parent_dirs(paths):
+    """Return every parent directory of paths, without the top directory."""
+    return {p[:i] for p in paths for i, char in enumerate(p) if char == ord("/")}
+
+
+def _parent_entries(top, paths):
+    """Return {parent directory: disk entry} for every parent of paths below top."""
+    return {d: _capture_disk_entry(top / os.fsdecode(d)) for d in _parent_dirs(paths)}
+
+
 def _capture_disk_entry(full):
-    """Capture exact on-disk kind, raw bytes/symlink target, and POSIX mode for faithful mid-write rollback."""
+    """Capture exact on-disk kind, raw bytes/symlink target/directory owner and group, and POSIX mode for faithful
+    mid-write rollback. ACLs and extended attributes are not captured."""
     try:
         st = os.lstat(full)
     except (FileNotFoundError, NotADirectoryError):
@@ -654,7 +941,7 @@ def _capture_disk_entry(full):
     if stat.S_ISREG(st.st_mode):
         return ("file", full.read_bytes(), stat.S_IMODE(st.st_mode))
     if stat.S_ISDIR(st.st_mode):
-        return ("dir", None, stat.S_IMODE(st.st_mode))
+        return ("dir", (st.st_uid, st.st_gid), stat.S_IMODE(st.st_mode))
     return ("other", None, stat.S_IMODE(st.st_mode))
 
 
@@ -668,14 +955,6 @@ def _restore_disk_entry(top, rel, entry):
                 shutil.rmtree(full)
             else:
                 full.unlink()
-        # Prune newly created empty parent directories up to top.
-        parent = full.parent
-        while parent != top and top in parent.parents:
-            try:
-                parent.rmdir()
-            except OSError:
-                break
-            parent = parent.parent
         return
     if kind == "symlink":
         full.parent.mkdir(parents=True, exist_ok=True)
@@ -696,6 +975,89 @@ def _restore_disk_entry(top, rel, entry):
         full.write_bytes(data)
         if mode is not None:
             os.chmod(full, mode)
+
+
+def _emptied_dirs(top, delta_raw, pre_dirs):
+    """Return the directories in pre_dirs that hold nothing except paths which the patch of delta_raw deletes.
+    Git removes such a directory, and makes a new one if the patch also adds a path below it."""
+    # A patch deletes and adds a path whose type changes (T).
+    gone = {p for p, (_m1, m2, _s1, _s2, status) in delta_raw.items() if m2 == "000000" or status == "T"}
+    emptied = set()
+    for d in sorted((d for d, entry in pre_dirs.items() if entry[0] == "dir"), reverse=True):  # deepest first
+        try:
+            names = os.listdir(os.path.join(os.fsencode(top), d))
+        except OSError:
+            continue  # not known to be emptied, so the rollback does not touch it
+        if names and all(d + b"/" + name in gone for name in names):
+            gone.add(d)
+            emptied.add(d)
+    return emptied
+
+
+def _roll_back_write(top, owned, pre_disk, pre_dirs, emptied):
+    """Undo a partial `git apply` and return True iff all targets and their parents are as recorded before it.
+    owned: the changed targets that hold nothing except what Git wrote. pre_disk, pre_dirs: the recorded entries of
+    all targets and of their parents. emptied: from _emptied_dirs."""
+    record, owned = {**pre_dirs, **pre_disk}, set(owned)
+
+    def full(p):
+        return top / os.fsdecode(p)
+
+    def now(p):
+        try:
+            return _capture_disk_entry(full(p))
+        except OSError:
+            return ("unreadable", None, None)
+
+    def attempt(p, action, *args):
+        # Never act through a link, or below a directory that others can still enter. The comparisons report a failure.
+        if all(now(d)[0] == "dir" and d not in exposed for d in _parent_dirs([p])):
+            try:
+                action(*args)
+            except OSError:
+                pass
+
+    # 1. Directories that Git removed, replaced or made again, parents first. They are closed to others until all
+    # below them is back. Any other difference of a directory is not ours, so it stays.
+    kept = _parent_dirs(p for p, entry in pre_disk.items() if entry[0] != "missing" and p not in owned)
+    lost, exposed = set(), set()
+    for d in sorted(p for p, entry in record.items() if entry[0] == "dir"):
+        entry = now(d)
+        if entry[0] == "missing":
+            attempt(d, os.mkdir, full(d), 0o700)
+        elif entry[0] in ("file", "symlink") and d in owned:
+            attempt(d, os.unlink, full(d))
+            attempt(d, os.mkdir, full(d), 0o700)
+        elif entry[0] == "dir" and entry != record[d] and d in emptied and d not in kept:
+            attempt(d, os.chmod, full(d), 0o700)
+        else:
+            continue
+        lost.add(d)
+        kind, _owner, mode = now(d)
+        if kind != "dir" or mode & 0o077:
+            exposed.add(d)
+
+    # 2. Leaves, then new parents, deepest first. A directory that existed before stays, even if it is empty.
+    for p in owned:
+        if record[p][0] != "dir":
+            attempt(p, _restore_disk_entry, top, os.fsdecode(p), record[p])
+    for d in sorted((d for d, entry in pre_dirs.items() if entry[0] == "missing"), reverse=True):
+        attempt(d, os.rmdir, full(d))
+
+    # 3. Owner, group and mode, deepest first, because an old mode can deny access to what is below. A directory stays
+    # closed if anything below it is not as before, or if it does not have its old owner and group.
+    wrong = {p for p, entry in record.items() if p not in lost and now(p) != entry}
+    wrong |= _parent_dirs(wrong)
+    for d in sorted(lost, reverse=True):
+        _kind, owner, mode = record[d]
+        if d not in wrong and now(d)[0] == "dir":
+            if now(d)[1] != owner:
+                attempt(d, os.chown, full(d), *owner)  # before chmod, because it can clear mode bits
+            if now(d)[1] == owner:
+                attempt(d, os.chmod, full(d), mode)
+        if now(d) != record[d]:
+            wrong |= _parent_dirs([d])
+    return all(now(p) == entry for p, entry in record.items())
 
 
 def _disk_entry_matches_target(top, rel, cur, target_mode, target_oid):
@@ -862,17 +1224,46 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=Non
                     f"(checkout and index untouched; backup at {backup['gitRef']})"
                 )
 
+            lost = _unrepresentable_deletions(
+                top, {p for p, (_m1, m2, *_rest) in final_raw.items() if m2 == "000000"}, backup["indexTreeSha"],
+            )
+            if lost:
+                raise AdoptPreMutationError(
+                    f"cannot adopt the deletion of paths outside the sparse checkout or with a skip-worktree bit, "
+                    f"because Git would still report them as present (checkout and index untouched): {_path_list(lost)}"
+                )
+
             # Capture exact raw disk bytes/modes/symlinks of target paths so mid-write rollback is byte- & mode-exact
             # even for force-staged ignored files, core.filemode=false, core.autocrlf=input, and 0o600 files.
             pre_disk = {
                 p: _capture_disk_entry(top / p.decode("utf-8", errors="surrogateescape"))
                 for p in final_raw
             }
+            pre_dirs = _parent_entries(top, final_raw)
 
+            # `git apply --index` writes an absent preimage to disk while it still checks the patch. Take these
+            # targets out of the base, so that the patch adds them and the check phase writes nothing.
+            root, parents = os.fsencode(top), {}
+            absent = [p for p, (m1, *_rest) in final_raw.items()
+                      if m1 != "000000" and _classify_entry(root, p, m1.encode(), parents) == MISSING]
+            apply_base, apply_raw = live_sha, final_raw
+            if absent:
+                # Such an addition would be written through a symlink at a parent, out of the checkout.
+                blocked = [d for d, (kind, _data, _mode) in _parent_entries(top, absent).items()
+                           if kind not in ("missing", "dir")]
+                if blocked:
+                    raise AdoptPreMutationError(
+                        f"a parent directory is replaced by another file type (checkout and index untouched): "
+                        f"{_path_list(blocked)}"
+                    )
+                apply_base = _tree_without(top, live_sha, absent)
+                apply_raw = _diff_tree_raw(top, apply_base, final_tree)
+
+            emptied = _emptied_dirs(top, apply_raw, pre_dirs)
             if on_before_apply is not None:
                 on_before_apply()
             applying = True
-            ok, err, phase1_deletes = _run_temp_index_apply(top, live_sha, final_tree, final_raw)
+            ok, err, phase1_deletes = _run_temp_index_apply(top, apply_base, final_tree, apply_raw)
             if not ok:
                 if not phase1_deletes and _is_git_apply_check_phase_error(err):
                     raise AdoptPreMutationError(
@@ -880,12 +1271,16 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=Non
                     )
                 # Inspect actual on-disk state of every target path (raw bytes + POSIX mode); ignore unrelated files.
                 changed_targets = {}
+                replaced = {p for p, pre in pre_disk.items()
+                            if pre[0] == "dir" and _capture_disk_entry(top / os.fsdecode(p))[0] != "dir"}
                 for p, pre in pre_disk.items():
                     rel = p.decode("utf-8", errors="surrogateescape")
-                    cur = _capture_disk_entry(top / rel)
+                    # Below a directory that is now a link, the path reads a file that is not this target.
+                    cur = (("missing", None, None) if replaced & _parent_dirs([p])
+                           else _capture_disk_entry(top / rel))
                     if cur != pre:
                         changed_targets[p] = (rel, pre, cur)
-                if not changed_targets:
+                if not changed_targets and _parent_entries(top, final_raw) == pre_dirs:
                     raise AdoptPreMutationError(
                         f"adoption aborted before modifying checkout (checkout and index untouched): {err}"
                     )
@@ -901,23 +1296,10 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=Non
                         owned_paths.append(p)
                     else:
                         foreign_targets.append(p)
-                if owned_paths and not foreign_targets:
-                    restore_ok = True
-                    for p in owned_paths:
-                        rel = p.decode("utf-8", errors="surrogateescape")
-                        try:
-                            _restore_disk_entry(top, rel, pre_disk[p])
-                            if _capture_disk_entry(top / rel) != pre_disk[p]:
-                                restore_ok = False
-                        except OSError:
-                            restore_ok = False
-                    if restore_ok and all(
-                        _capture_disk_entry(top / p.decode("utf-8", errors="surrogateescape")) == pre_disk[p]
-                        for p in final_raw
-                    ):
-                        raise AdoptPreMutationError(
-                            f"adoption failed mid-write and rolled back cleanly (checkout and index untouched): {err}"
-                        )
+                if not foreign_targets and _roll_back_write(top, owned_paths, pre_disk, pre_dirs, emptied):
+                    raise AdoptPreMutationError(
+                        f"adoption failed mid-write and rolled back cleanly (checkout and index untouched): {err}"
+                    )
                 raise RuntimeError(f"git apply failed mid-write (backup at {backup['gitRef']}): {err}")
     except AdoptPreMutationError:
         if top and created_backup_ref:
