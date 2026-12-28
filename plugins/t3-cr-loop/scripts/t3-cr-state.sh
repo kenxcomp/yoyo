@@ -259,7 +259,7 @@ recover_staged_reset() {
   fi
 }
 
-BRANCH_SCOPED_KEYS="cycles_started cycles_completed cycle_resets_acked routine_review routine_escalated cr_loop_tier reset_pending_init"
+BRANCH_SCOPED_KEYS="cycles_started cycles_completed cycle_resets_acked routine_review routine_escalated cr_loop_tier tier_floor reset_pending_init"
 
 write_fresh_state_template() {
   _wfs_dst="$1"; _wfs_ts="$2"; _wfs_cs="${3:-0}"; _wfs_cc="${4:-0}"; _wfs_ack="${5:-0}"
@@ -674,6 +674,13 @@ resolve_knobs() {
     CR_TIER="$cfg_tier"
   else
     CR_TIER="high-risk"
+  fi
+  # Nor may it select a tier below a recorded upgrade from ui-light. See cmd_init.
+  if [ -n "${STATE:-}" ] && [ -f "$STATE" ]; then
+    case "$(sget tier_floor):$CR_TIER" in
+      standard:ui-light) CR_TIER=standard; tier_explicit=1 ;;
+      high-risk:standard|high-risk:ui-light) CR_TIER=high-risk; tier_explicit=1 ;;
+    esac
   fi
   case "$CR_TIER" in
     high-risk) tier_rc=3; tier_mr=8; RISK_PROMPT_ROUND=2 ;;
@@ -1971,7 +1978,7 @@ read_convergence() {
 # council completeness, round order and ancestry. Never mint a second clean.
 routine_candidates() {
   routine_basis=""; local_parent=""
-  routine_enabled || return 0
+  [ "$uncounted" = 0 ] && routine_enabled || return 0
   [ -z "$slot_chk$partial_reason$dismissed_file" ] && [ "$rules_open" = 0 ] || return 0
   if [ "$n:$purpose:$mode" = "1:initial-full:full" ] && [ "$valid_cnt" -ge 2 ]; then
     case "$verdict" in
@@ -2059,7 +2066,21 @@ cmd_init() {
     stmp="$STATE.tmp.$$"
     set --
     if [ -n "$ign_set" ]; then set -- "$@" "ignore_project_config=$ign_set"; fi
-    if [ -n "$tier_set" ]; then set -- "$@" "cr_loop_tier=$tier_set"; fi
+    if [ -n "$tier_set" ]; then
+      set -- "$@" "cr_loop_tier=$tier_set"
+      # tier_floor records an upgrade from ui-light, whether state, environment,
+      # config or the open round selected that tier. The original stage environment
+      # must not undo it. A later explicit choice moves the floor or removes it.
+      resolve_knobs "$ign_set"
+      _init_round_tier=""; [ -z "$ACTIVE_ROUND" ] || _init_round_tier=$(mget "$ACTIVE_ROUND" cr_tier)
+      if [ "$tier_set" = ui-light ]; then
+        set -- "$@" "tier_floor="
+      elif [ -n "$(sget tier_floor)" ] || rests_on_lowered_evidence; then
+        set -- "$@" "tier_floor=$tier_set"
+      else
+        case " $(sget cr_loop_tier) $CR_TIER $_init_round_tier " in *" ui-light "*) set -- "$@" "tier_floor=$tier_set" ;; esac
+      fi
+    fi
     if [ "$tier_set" = high-risk ] && [ "$(sget routine_review)" = 1 ]; then
       set -- "$@" "routine_review=0" "routine_escalated=1"
     elif [ "$routine" = 1 ]; then
@@ -3768,6 +3789,12 @@ cmd_finish() {
     risk_classes="$other_blocking"
     [ -n "$risk_classes" ] && risk_acceptable=1
   fi
+  # The branch left ui-light after this round was prepared. The result stays, but a
+  # lowered finding is no clean evidence for the new tier, and no ruling makes it so.
+  uncounted=0
+  if [ -n "$reclassified" ] && [ -n "$(sget tier_floor)" ]; then
+    uncounted=1; risk_acceptable=0; risk_classes=""; dispute_classes=""
+  fi
 
   # Single-pass rule-file scan + render
   scan_file="$d/rules-scan.tsv"
@@ -3852,13 +3879,15 @@ cmd_finish() {
   disp_fp=""; disp_round=""; disp_head=""; disp_base=""; disp_p3=""; disp_mode=""; disp_purpose=""; disp_tf=""; disp_hm=""
   disp_classes=""; disp_p0=""; disp_p1=""; disp_other=""; disp_ro=""; disp_rfp=""
   disp_pbch=""; disp_pbcb=""; disp_pbcp=""; disp_pbcr=""
-  if [ "$verdict" = "dirty" ] && [ "$c0" -eq 0 ] && [ "$c1" -gt 0 ] && [ "$new_ric" -ge 3 ] && [ -n "$bp1" ]; then
+  if [ "$verdict" = "dirty" ] && [ "$c0" -eq 0 ] && [ "$c1" -gt 0 ] && [ "$new_ric" -ge 3 ] && [ -n "$bp1" ] && [ "$uncounted" = 0 ]; then
     p1_appeal_eligible=1
     p1_appeal_classes="$bp1"
   fi
 
   kept_clean=""  # head@base of an earlier streak that this round leaves standing
-  case "$verdict" in
+  evidence="$verdict"
+  [ "$uncounted" = 0 ] || evidence=dirty  # ends the streak and the convergence, as an upgrade after finish does
+  case "$evidence" in
     clean|p3-only)
       if [ "$reviewed" = "$new_lch" ] && [ "$rbase" = "$new_lcb" ] && [ "$SKIP_P3" = "$new_lcp" ]; then
         new_cs=$(( new_cs + 1 ))
@@ -4043,7 +4072,7 @@ cmd_finish() {
   # See rests_on_lowered_evidence. Every verdict counts, since a person can still turn
   # a dirty or needs-human round into a clean one. A local fix also rests on its parent.
   old_lowered=" $(sget lowered_evidence) "; new_lowered=""
-  [ -z "$reclassified" ] || new_lowered="$reviewed@$rbase"
+  [ -z "$reclassified" ] || [ "$uncounted" = 1 ] || new_lowered="$reviewed@$rbase"
   if [ "$routine_basis" = local-impact ]; then
     case "$old_lowered" in *" $(sget routine_local_parent)@$rbase "*) new_lowered="$reviewed@$rbase" ;; esac
   fi

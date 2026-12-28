@@ -256,6 +256,7 @@ check('', 'evidence of one contributor', [$good], [[$good, finding(still_wrong =
 check('', 'merge rationale', [finding(merge_rationale => 'Both describe a crash')]);
 check('', 'new evidence of a reopened class', [finding(reopens => 'C1', still_wrong => 'The toggle still ignores repeated taps')]);
 check('', 'new evidence in a clause about a test', [finding(reopens => 'C1', still_wrong => 'The snapshot test shows clipped rows')]);
+check('', 'a symptom on its own line', [finding(pattern => "The assertion accepts any label\nPanel flickers")]);
 check('0', 'reopened without new evidence', [finding(reopens => 'C1', still_wrong => 'The assertion is still loose')]);
 check('0', 'reopened in other words', [finding(reopens => 'C1', still_wrong => 'The same assertion remains loose')]);
 check('', 'P1 in another slot', [$good], undef, [$good, finding(severity => 'P1')]);
@@ -304,7 +305,8 @@ yes | | Test assumes a narrow environment | The test assumes the locale of the h
 yes | | Missing mutation proof | No mutation proof for the color change, no production change
 yes | | Obsolete snapshot test | The snapshot test expects the removed sidebar layout
 # same kinds in other words, one side only
-yes | | Panel label | [test-only:assertion] The assertion is overly permissive
+yes | | Loose label assertion | [test-only:assertion] The assertion is overly permissive
+no | | Panel label | [test-only:assertion] The assertion is overly permissive
 yes | | Loose assertions in tests/test_panel.py:4 | The test compares only a prefix
 yes | | Snapshot test is stale | The snapshot test still expects the old color | Delete the snapshot
 yes | | Stale layout tests | [test-only:obsolete-ui] The layout test still describes the old sidebar
@@ -351,6 +353,60 @@ yes | | Loose assertion in the sidebar test | The assertion accepts any color
 yes | | Test names are inconsistent | In the panel test, the test name differs from the suite style
 yes | | Snapshot tests are outdated | The layout test expects the former toolbar
 yes | | Missing contrived edge test | No synthetic edge case in the panel tests
+# each clause of title and pattern is a complete statement about a test
+no | | Panel flickers | The screenshot test has a loose assertion
+no | | Toggle ignores taps | The snapshot test still expects the old sidebar
+no | | Weak assertion | The assertion accepts any label yet the footer overlaps
+no | | Weak assertion | The assertion accepts any label & the footer overlaps
+no | | Weak assertion | The assertion accepts any label.the footer overlaps
+no | | Weak assertion | The snapshot test in tests/test_panel.py:4, footer overlaps the last row
+no | | Weak assertion | The assertion accepts any label Panel.height clips
+no | | Weak assertion | The assertion accepts any label, allowing the footer to overlap
+no | | Weak assertion | The assertion accepts any label allowing the footer to overlap
+no | | Weak assertion | No test expects the empty label
+no | | Weak assertion | Few tests check the empty label
+no | | Stale totals break snapshot tests | The snapshot test expects the old color
+no | | Obsolete snapshot test | The panel expects the old sidebar
+no | | Removed snapshot test | The assertion accepts any label
+no | | Missing mutation proof | The color change flickers without mutation proof
+no | | Missing synthetic edge test | The label is clipped for malformed color values
+no | | Missing synthetic edge test | No synthetic test for saving a draft
+no | | Test assumes a narrow environment | The panel assumes the locale of the host
+no | | Unclear test name | The label name does not follow the suite style
+no | | Weak assertion | [test-only:] The assertion accepts any label
+# what a test expects, accepts or concerns is free text
+yes | | Obsolete snapshot test | The snapshot test still expects the old sidebar on compact screens
+yes | | Missing mutation proof | No mutation proof for the focused toolbar color change
+yes | | Missing synthetic edge test | The synthetic test is missing for malformed color values
+yes | | Weak assertion | The assertion in tests/test_panel.py:4 accepts any label of the compact toolbar
+yes | | The panel assertion is not strict enough | The test checks only the first letter of the label
+yes | | Outdated layout tests for the compact sidebar | The layout tests are stale
+yes | | No synthetic test for malformed color values | [test-only:synthetic-edge] The panel test lacks a synthetic edge case for empty input
+yes | | Missing UI mutation proof for the toolbar color | [test-only:mutation] The mutation proof is missing for the hover color
+yes | | Test relies on the terminal font | [test-only:environment] The snapshot test depends on the time zone of the machine
+yes | | Misleading test name in tests/test_panel.py | [test-only:style] The test names are inconsistent
+# a remedy asks for work on tests, and on nothing else
+no | | Weak assertion | The assertion accepts any label | Fix the clipped footer visible in the screenshot test
+no | | Weak assertion | The assertion accepts any label | | Clamp the footer height during layout review
+no | | | | Fix the footer in the snapshot test
+no | | | | Fix the snapshot test by clamping the footer
+no | | | | Fix the snapshot test in the panel by clamping the footer
+no | | | | Fix the snapshot test with a taller footer
+no | | | | Make panel match snapshots
+no | | | | Clamp Footer.height
+no | | | | Handle edge cases in the panel
+no | | | | Fix the label comparison
+no | | | | Handle hypothetical edge cases
+no | | | | Match the footer height to the content
+no | | | | Update the test to clamp the footer
+no | | | | | Review the footer in the screenshot test
+no | | | | | Add snapshot coverage for the panel header
+no | | | | | Keep snapshot coverage and test coverage gaps in mind
+yes | | | | Compare the exact label | Assert the full label in new tests
+yes | | | | Update the snapshot test to expect the new sidebar | Do not add brittle screenshot tests
+yes | | | | Replace the loose assertion with an exact comparison | Keep the existing test coverage of the label
+yes | | | | Record mutation proof for the color change | Use a clear test name
+yes | | | | Add a synthetic edge case for empty labels | Rely on snapshot tests for layout
 # remedies that keep or use tests are no product defect
 yes | | Obsolete sidebar snapshot test | [test-only:obsolete-ui] The snapshot test still expects the removed sidebar | Delete the snapshot test | Keep snapshot coverage for the current sidebar
 yes | | Missing mutation proof | [test-only:mutation] No mutation proof for the color change | Keep the current visual verification
@@ -447,6 +503,8 @@ converge_again() {
     gate "$2: fresh rounds pass" 1
 }
 export CR_LOOP_MAX_CYCLES=1
+sed 's/"prevent":"Review the test"/&,"sources":["slot1","slot2"],"merged_from":[{"slot":"slot1","index":0},{"slot":"slot2","index":0}],"merge_rationale":"Same concern"/' "$TMP/loose" > "$TMP/council"
+sed 's/"findings":\[/&{"severity":"P2","reopens":"","title":"Slow scroll","location":"src\/panel.py:1","pattern":"slow","still_wrong":"","instances":["src\/panel.py:1"],"fix":"cache","prevent":"measure"},/' "$TMP/loose" > "$TMP/mixed"
 
 upgrade_branch feat/upgrade-open
 run_round initial-full full "$TMP/loose"
@@ -478,6 +536,112 @@ converge_again initial-full 'upgrade after mark-converged'
 state init --tier high-risk >/dev/null
 gate 'evidence of the new tier survives the next upgrade' 1
 
+# The Stage 3 launch still exports ui-light. A recorded upgrade governs new rounds.
+export CR_LOOP_TIER=ui-light
+git switch -qc feat/upgrade-exported main
+printf 'x\n' > tests/test_color.py
+git add .
+git commit -qm exported
+state init >/dev/null
+run_round initial-full full "$TMP/loose"
+run_round confirmation-full full "$TMP/clean"
+state mark-converged --base main >/dev/null
+gate 'convergence of the exported tier' 1
+state init --tier standard > "$TMP/out"
+expect 'tier after the upgrade' standard "$(value CR_LOOP_TIER)"
+gate 'upgrade under an exported tier' 0
+expect 'next under an exported tier' initial-full "$(next_purpose)"
+run_round initial-full full "$TMP/loose"
+expect 'a finding under the new tier' dirty "$(value VERDICT)"
+grep -qx 'cr_tier=standard' "$dir/meta"
+gate 'a blocking finding under the new tier' 0
+git commit --allow-empty -qm fixed
+converge_again full 'upgrade under an exported tier'
+CR_LOOP_TIER=high-risk state init > "$TMP/out"
+expect 'a stricter environment' high-risk "$(value CR_LOOP_TIER)"
+state init --tier high-risk > "$TMP/out"
+expect 'a second upgrade' high-risk "$(value CR_LOOP_TIER)"
+CR_LOOP_TIER=standard state init > "$TMP/out"
+expect 'an environment below the second upgrade' high-risk "$(value CR_LOOP_TIER)"
+state reset >/dev/null
+state init > "$TMP/out"
+expect 'the upgrade survives a reset' high-risk "$(value CR_LOOP_TIER)"
+state init --tier ui-light > "$TMP/out"
+expect 'an explicit return' ui-light "$(value CR_LOOP_TIER)"
+CR_LOOP_TIER=standard state init --tier high-risk >/dev/null
+state init > "$TMP/out"
+expect 'an upgrade while the environment is stricter' high-risk "$(value CR_LOOP_TIER)"
+unset CR_LOOP_TIER
+# Without an upgrade the environment still overrides the recorded tier.
+upgrade_branch feat/upgrade-none standard
+CR_LOOP_TIER=ui-light state init > "$TMP/out"
+expect 'no upgrade' ui-light "$(value CR_LOOP_TIER)"
+
+# An upgrade between prepare and finish. The round keeps its result but no clean evidence.
+finish_after_upgrade() {  # purpose report tier [state arguments]
+    start_round "$1" full slot1
+    claim slot1 1
+    dispatch
+    complete "$2"
+    state init --tier "$3" >/dev/null
+    state finish "$dir" "${@:4}" > "$TMP/out" || { cat "$TMP/out" >&2; exit 1; }
+}
+upgrade_branch feat/upgrade-between
+finish_after_upgrade initial-full "$TMP/loose" standard
+expect 'verdict as prepared' p3-only "$(value VERDICT)"
+grep -q '^RECLASSIFIED=' "$TMP/out"
+expect 'no streak from the old tier' 0 "$(value CLEAN_STREAK)"
+cp "$TMP/out" "$TMP/sealed"
+state finish "$dir" > "$TMP/out"
+cmp "$TMP/sealed" "$TMP/out"
+reject state mark-converged --base main
+expect 'next after the open round' full "$(next_purpose)"
+converge_again full 'upgrade between prepare and finish'
+
+upgrade_branch feat/upgrade-between-confirm
+run_round initial-full full "$TMP/clean"
+finish_after_upgrade confirmation-full "$TMP/loose" high-risk
+expect 'no longer streak from the old tier' 0 "$(value CLEAN_STREAK)"
+reject state mark-converged --base main
+converge_again full 'upgrade during a confirmation'
+
+upgrade_branch feat/upgrade-between-clean
+finish_after_upgrade initial-full "$TMP/clean" standard
+expect 'a round without a lowered finding counts' 1 "$(value CLEAN_STREAK)"
+
+# Only the open round knows that the environment had selected ui-light.
+upgrade_branch feat/upgrade-between-env standard
+export CR_LOOP_TIER=ui-light
+start_round initial-full full slot1
+claim slot1 1
+dispatch
+complete "$TMP/loose"
+unset CR_LOOP_TIER
+state init --tier standard >/dev/null
+state finish "$dir" > "$TMP/out"
+expect 'no streak from a tier of the open round' p3-only:0 "$(value VERDICT):$(value CLEAN_STREAK)"
+
+upgrade_branch feat/upgrade-between-accept
+finish_after_upgrade initial-full "$TMP/mixed" standard
+expect 'mixed verdict as prepared' dirty "$(value VERDICT)"
+expect 'no ruling can turn it clean' 0: "$(value RISK_ACCEPTABLE):$(value RISK_FP)$(value DISPUTE_FP)"
+
+git switch -qc feat/upgrade-between-routine main
+printf 'x\n' > tests/test_color.py
+git add .
+git commit -qm routine
+state init --routine --tier ui-light >/dev/null
+start_round initial-full full slot1,slot2
+for each in slot1 slot2; do
+    claim "$each" 1
+    dispatch
+    complete "$TMP/loose"
+done
+state init --tier standard >/dev/null
+state finish "$dir" --merged "$TMP/council" > "$TMP/out"
+expect 'no routine closure from the old tier' '' "$(value ROUTINE_BASIS)"
+reject state mark-converged --base main
+
 # A routine review closes after one council. Its escalation must not reuse that council.
 git switch -qc feat/upgrade-routine main
 printf 'x\n' > tests/test_color.py
@@ -490,7 +654,6 @@ for each in slot1 slot2; do
     dispatch
     complete "$TMP/loose"
 done
-sed 's/"prevent":"Review the test"/&,"sources":["slot1","slot2"],"merged_from":[{"slot":"slot1","index":0},{"slot":"slot2","index":0}],"merge_rationale":"Same concern"/' "$TMP/loose" > "$TMP/council"
 state finish "$dir" --merged "$TMP/council" > "$TMP/out"
 expect 'routine closure' initial-full "$(value ROUTINE_BASIS)"
 state mark-converged --base main >/dev/null
@@ -549,7 +712,6 @@ expect 'streak of a replayed round' 0 "$(value CLEAN_STREAK)"
 
 # Accepting the other findings of such a round would also make it count as clean.
 upgrade_branch feat/upgrade-accept
-sed 's/"findings":\[/&{"severity":"P2","reopens":"","title":"Slow scroll","location":"src\/panel.py:1","pattern":"slow","still_wrong":"","instances":["src\/panel.py:1"],"fix":"cache","prevent":"measure"},/' "$TMP/loose" > "$TMP/mixed"
 run_round initial-full full "$TMP/mixed"
 expect 'mixed round' dirty "$(value VERDICT)"
 risk=$(value RISK_FP)
