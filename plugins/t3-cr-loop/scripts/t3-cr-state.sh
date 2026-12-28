@@ -524,6 +524,21 @@ eval_cycle_budget() {
     CB_POST_REBASE_READY=1
   fi
   CB_CYCLE_OPEN=$(is_cycle_open)
+  # The base proof counts, but the confirmation of this HEAD and base does not, for example
+  # because it ran in ui-light. One more confirmation is enough, and it takes no cycle.
+  CB_POST_REBASE_RETRY=0; CB_RETRY_REASON=""
+  if [ "$CB_CONV_RECORDED" -eq 0 ] && [ "$_ecb_cs" -eq 0 ] && [ "$CB_CYCLE_OPEN" -eq 0 ] && [ -n "$bch" ]; then
+    _ecb_stale=""
+    if [ "$(sget post_rebase_confirmed_head)" = "$_ecb_head" ] && { [ -z "$_ecb_base" ] || [ "$prb" = "$_ecb_base" ]; }; then
+      _ecb_stale="$prp"
+    elif [ "$_ecb_is_pr_clean" -eq 1 ] && [ "$(sget last_clean_mode)" = "full" ] && [ "$(sget last_clean_head)" = "$_ecb_head" ] && \
+         { [ -z "$_ecb_base" ] || [ "$(sget last_clean_base_sha)" = "$_ecb_base" ]; }; then
+      _ecb_stale=$(sget last_clean_skip_p3)
+    fi
+    if [ -n "$_ecb_stale" ] && ! policy_matches "$_ecb_stale"; then
+      CB_POST_REBASE_RETRY=1; CB_RETRY_REASON="$POLICY_ERR"
+    fi
+  fi
   CB_ESC_UPGRADE=0
   if continues_ui_light_cycle "$CR_TIER"; then
     CB_ESC_UPGRADE=1
@@ -547,7 +562,7 @@ eval_cycle_budget() {
     fi
   fi
   CB_BLOCKS_ORDINARY=0
-  if [ "$_ecb_purp" != "post-rebase-confirmation" ] && [ "$CB_CONV_RECORDED" -eq 0 ] && [ "$CB_POST_REBASE_READY" -eq 0 ]; then
+  if [ "$_ecb_purp" != "post-rebase-confirmation" ] && [ "$CB_CONV_RECORDED" -eq 0 ] && [ "$CB_POST_REBASE_READY" -eq 0 ] && [ "$CB_POST_REBASE_RETRY" -eq 0 ]; then
     if [ "$CB_OVER_BUDGET" -eq 1 ] || [ "$CB_CAP_NEW_BLOCKED" -eq 1 ]; then
       CB_BLOCKS_ORDINARY=1
     fi
@@ -2226,9 +2241,16 @@ cmd_next() {
   rp_v=$(sget rules_pending_verdict); rp_r=$(sget rules_pending_round)
   rp_h=$(sget rules_pending_head); rp_b=$(sget rules_pending_base_sha); rp_p=$(sget rules_pending_skip_p3)
   rp_purp=$(sget rules_pending_purpose)
-  if [ "$cs_explicit" -eq 0 ] && [ "$CB_OVER_BUDGET" -eq 0 ] && { [ "$rp_purp" = "post-rebase-confirmation" ] || [ "$CB_CAP_NEW_BLOCKED" -eq 0 ]; } && \
+  if [ "$cs_explicit" -eq 0 ] && { [ "$CB_OVER_BUDGET" -eq 0 ] || [ "$CB_POST_REBASE_RETRY" -eq 1 ]; } && { [ "$rp_purp" = "post-rebase-confirmation" ] || [ "$CB_CAP_NEW_BLOCKED" -eq 0 ]; } && \
      [ "$rp_v" = "needs-human" ] && [ -n "$rp_r" ] && [ "$rp_r" = "$(snum latest_finished_round)" ] && [ "$rp_h" = "$head" ] && policy_matches "$rp_p" && { [ -z "$base_sha" ] || [ "$rp_b" = "$base_sha" ]; }; then
     printf 'PURPOSE=needs-human\nMODE=needs-human\nRULES_FP=%s\nREASON=rule-file edits awaiting human ack-rules before continuing\n' "$(sget rules_pending_fp)"
+    return 0
+  fi
+
+  # Priority 3b2: only the post-rebase confirmation does not count now -> repeat it, not the cycle
+  if [ "$CB_POST_REBASE_RETRY" -eq 1 ]; then
+    printf 'PURPOSE=post-rebase-confirmation\nMODE=full\nPROFILE=default\nREASON=the convergence before the rebase still counts, its confirmation does not: %s\n' \
+      "$CB_RETRY_REASON"
     return 0
   fi
 
@@ -2529,6 +2551,7 @@ cmd_prepare() {
     _prep_cs=$(effective_persisted_streak "$head" "$base_sha")
     eval_cycle_budget "$head" "$base_sha" "$_prep_cs" "$purpose"
     if [ "$CB_OVER_BUDGET" -eq 1 ] || [ "$CB_CAP_NEW_BLOCKED" -eq 1 ]; then
+      [ "$CB_POST_REBASE_RETRY" -eq 0 ] || die "prepare: no new cycle is left ($CYCLES_USED/$MAX_CYCLES) — run the post-rebase-confirmation that next offers ($CB_RETRY_REASON)"
       die "prepare: branch reached hard cross-cycle budget ($CYCLES_USED/$MAX_CYCLES; STOP_REASON=max-cycles-reached) — run diagnose --base for executable exits"
     fi
   fi
@@ -5782,7 +5805,7 @@ cmd_diagnose() {
   max_cycles_hit=0
   if [ "$CB_BLOCKS_ORDINARY" -eq 1 ]; then
     max_cycles_hit=1
-  elif [ "$MAX_CYCLES" -gt 0 ] && [ "$CB_CONV_RECORDED" -eq 0 ] && [ "$CB_POST_REBASE_READY" -eq 0 ] && [ "$CYCLES_USED" -ge "$MAX_CYCLES" ] && [ "$cycle_breaker_hit" -eq 1 ]; then
+  elif [ "$MAX_CYCLES" -gt 0 ] && [ "$CB_CONV_RECORDED" -eq 0 ] && [ "$CB_POST_REBASE_READY" -eq 0 ] && [ "$CB_POST_REBASE_RETRY" -eq 0 ] && [ "$CYCLES_USED" -ge "$MAX_CYCLES" ] && [ "$cycle_breaker_hit" -eq 1 ]; then
     max_cycles_hit=1
   fi
   risk_ok=0; risk_fp=""; risk_cls=""; risk_stale=""

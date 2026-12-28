@@ -2,12 +2,14 @@ package CRSeverity;
 
 # Decides which P2 findings of a ui-light round concern tests alone.
 #
-# The marker [test-only:<kind>] at the start of `pattern` is the reviewer's claim.
-# The engine does not guess what prose means. It checks facts: no P0 or P1, tracked
-# test files only, no other file and no known contradiction in any field, and text
-# about tests throughout. Without the marker only the complete statements in
-# @UNMARKED qualify; they contain no free text. Every other wording keeps P2. That
-# is the policy, not a gap: do not extend the lists for single wordings.
+# The marker [test-only:<kind>] at the start of `pattern` is the reviewer's claim, and
+# the engine trusts it. It checks only facts and one fixed list: a valid kind, no P0 or
+# P1 in the round, tracked test files as the only locations, no other file in any field,
+# no second marker, no hit in @CONTRADICTION, and no title and pattern that speak of
+# another kind alone (%CUE). It does not judge sentences. A marked finding that describes
+# a fault in other words is therefore lowered. It stays visible through RECLASSIFIED, the
+# ledger and the report. This boundary is decided: do not extend a list for a single
+# wording. Without the marker only the complete statements in @UNMARKED qualify.
 use strict;
 use warnings;
 use Encode ();
@@ -32,48 +34,34 @@ my @CONTRADICTION = (
     qr/\b(?:los(?:s|es|t|ing)|corrupt\w*|damag\w*|leak\w*|expos(?:e|es|ed|ing|ure)|crash\w*|deadlock\w*|hangs|hung|freez\w*|frozen|race conditions?|data races?)\b/i,
     qr/\b(?:secur\w*|insecure|vulnerab\w*|credentials?|passwords?|secrets?|(?:access|auth|session|bearer) tokens?|privacy|unauthori[sz]ed|injection)\b/i,
     qr/\b(?:defects?|bugs?|broken|wrong\w*|incorrect\w*|erroneous\w*|malfunction\w*|regressed|disappear\w*|unusable|unresponsive|fails to)\b/i,
-    # observed interface symptom: a check behind the marker, frozen and not complete
+    # observed interface symptom, frozen and not complete
     qr/\b(?:overlap\w*|clip(?:s|ped|ping)|unreadable|illegible|flicker\w*|misalign\w*|ignor(?:es|ed|ing)|invisible|does(?: not|n't) respond|renders? nothing)\b/i,
     # core domains and coverage gaps keep the ordinary rule
     qr/\b(?:sav(?:e|es|ed|ing)|persist\w*|sync|syncs|synced|syncing|synchroni\w*|databases?|auth|authenticat\w*|authori[sz]ation|login|recurr\w*|concurren\w*|migrat\w*|payments?|api)\b/i,
     qr/\b(?:untested|uncovered|unverified|not (?:tested|covered|verified))\b/i,
     qr/\b(?:no|missing|lacks?|absent|without) (?!(?:$SYNTHETIC|mutation)\b)(?:\w+ )?tests? (?:for|covers?|verif\w+|exercises?|checks?|proves?)\b(?!$NEAR{0,20}\b$SYNTHETIC\b)/i,
 );
-my $UI    = qr/(?:snapshot|screenshot|layout|pixel|visual|unit|ui|edge|regression|test)/i;
-my $TEST  = qr/\b(?:tests?(?:_\w+)?|(?-i:test[A-Z]\w*|[A-Z]\w*Tests|assert[A-Z_]\w*|XCTAssert\w*)|testfile|assert(?:s|ions?)?|snapshots?|screenshots?|expectations?|harness(?:es)?|suites?|mutation (?:proof|tests?|testing|cycles?|evidence)|visual (?:checks?|evidence|verification|comparisons?))\b/i;
-my $TOPIC = qr/$TEST|\b(?:no|missing|lacks?|without)(?: an?)? (?:$SYNTHETIC )?edge cases?\b/i;
-my $BREAK = qr/[;:!?\n\x{2013}\x{2014}]|\.(?!\d)|\s-+\s/;
-my $JOIN  = qr/,(?! so\b)|[()&]|\b(?:and|but|so(?! (?:[\w'-]+ ){1,8}$PASSES)|while|yet|as(?! evidence)|because|although|though|whereas|since|until|once)\b/i;
-my $ENV   = qr/\b(?:environment|locale|time ?zone|terminal|shell|screen size|fonts?|hosts?|machine|platform|clock)\b/i;
+my $UI     = qr/(?:snapshot|screenshot|layout|pixel|visual|unit|ui|edge|regression|test)/i;
+my $BREAK  = qr/[;:!?\n\x{2013}\x{2014}]|\.(?!\d)|\s-+\s/;
+my $MERGED = qr/(?:the )?(?:same (?:concern|root cause|finding|class)|highest severity(?: is)? kept)(?: in (?:both|all) (?:reports|slots))?/i;
 
-# Words that state a concern of the kind, in a clause about a test.
+# The last fixed contradiction. For each kind: words that support its marker, and phrases
+# that speak of no other kind. Title and pattern contradict the marker if they contain
+# such a phrase of another kind and no word of the marked one. Single common words
+# ("any", "name", "style") support a marker but never contradict one.
 my %CUE = (
-    'assertion'      => qr/\b(?:weak|loose|lax|vague|imprecise|permissive|lenient|brittle|broad|strict|only|any|not (?:specific|precise|exact))\b/i,
-    'style'          => qr/\b(?:nam(?:es?|ed|ing)|style|formatting|unclear|misleading|inconsistent|duplicated?)\b/i,
-    'synthetic-edge' => qr/\b(?:synthetic|contrived|artificial|hypothetical|edge (?:cases?|tests?))\b/i,
-    'environment'    => $ENV,
-    'mutation'       => qr/\bmutation\b/i,
-    'obsolete-ui'    => qr/\b(?:obsolete|outdated|stale|leftover|former|old|previous|removed|redesigned|retired)\b/i,
+    'assertion'      => [qr/\b(?:assert\w*|weak|loose|lax|vague|imprecise|permissive|lenient|brittle|broad|strict|only|any|not (?:specific|precise|exact))\b/i,
+                         qr/\b(?:(?:weak|loose|permissive) assertions?|assertions? (?:accepts?|(?:is|are) too))\b/i],
+    'style'          => [qr/\b(?:nam(?:es?|ed|ing)|style|formatting|unclear|misleading|inconsistent|duplicated?)\b/i,
+                         qr/\b(?:unclear|misleading|inconsistent) test (?:names?|naming)\b/i],
+    'synthetic-edge' => [qr/\b(?:synthetic|contrived|artificial|hypothetical|edge (?:cases?|tests?))\b/i,
+                         qr/\b(?:synthetic|contrived) (?:edge )?(?:cases?|tests?)\b/i],
+    'environment'    => [qr/\b(?:environment|locale|time ?zone|terminal|shell|screen size|fonts?|hosts?|machine|platform|clock)\b/i,
+                         qr/\b(?:depends? on|relies on|assumes?) (?:the|a) (?:narrow environment|locale|time ?zone|screen size)\b/i],
+    'mutation'       => [qr/\bmutation\b/i, qr/\bmutation (?:proof|tests?|testing)\b/i],
+    'obsolete-ui'    => [qr/\b(?:obsolete|outdated|stale|leftover|former|old|previous|removed|redesigned|retired)\b/i,
+                         qr/\bobsolete (?:snapshot|screenshot|layout) tests?\b|\btests? (?:still )?expects? the removed\b/i],
 );
-
-# A clause without a test term goes on with the statement before it if it has no
-# subject of its own: a noun phrase, what the test does, or subordinate text.
-my $DET   = qr/(?:an?|the|this|these|its|each|all|both|no)/i;
-my $PREP  = qr/(?:of|in|on|for|from|at|with|under|to)/i;
-my $NOUN  = qr/(?:$DET )?(?:(?:same|exact|old|new|compact|current|first|last|full) )*(?:[\w'%-]+(?<!s) (?!\w*(?:s|ed)\b))?[\w'%-]+/i;
-my $NOUNS = qr/(?:$PREP )?$NOUN(?: $PREP $NOUN)*/;
-my $DOES  = qr/(?:(?:it|they) )?(?:(?:still|only|also|never|not|does|do) )*(?:(?:check|compare|assert|expect|accept|describe|reference|assume|depend|use|match|read|pin)s?|relies|rely|too|$CUE{assertion})\b.*/i;
-my $GOES_ON = qr/\A(?:$NOUNS|$DOES|(?:that|which|when|if|or|not) .*)\z/i;
-my $MERGED  = qr/(?:the )?(?:same (?:concern|root cause|finding|class)|highest severity(?: is)? kept)(?: in (?:both|all) (?:reports|slots))?/i;
-
-# Requests: verb, object, then the rest from the first of these words on.
-my $REST     = qr/(?:to|as|for|in|on|of|from|with|by|via|through|during|after|before|within|under|when|if|that|which|visible|shown|should|must|can|matche?s?|pass(?:es)?|needs?)/i;
-my $ABOUT    = qr/(?: (?:cases?|files?|functions?|methods?|names?|naming|style|code|data|setup|fixtures?|helpers?|coverage|stricter|strict|exact|precise|only|instead|first|\w+ly))*/i;
-my $CHECKING = qr/(?:compar|assert|expect|check|match|describ|reflect|us|requir|includ|cover|verif|nam|follow|accept|reject|keep)(?:e|y|ing)?/i;
-my $COMPARES = qr/\A(?:(?:do not )?(?:compare|assert|expect) |(?:that )?(?:it|they) $CHECKING?s?\b|check .* in .*$TEST|(?:pin|set|mock|stub) .*$ENV(?: \w+)? (?:in|for) .*$TEST)/i;
-my $ON_TEST  = qr/(?:(?:$TEST|\b(?:exact comparisons?|naming (?:conventions?|style)))$ABOUT|\A\w+ (?:it|them)|\A(?:do not )?(?:add|write) .*$CUE{'synthetic-edge'})\z/i;
-# The rest must not turn to something else: "to clamp", "by clamping", "with a taller footer".
-my $ELSEWHERE = qr/\bto (?!$DET\b|exact\b|$TEST|$CHECKING\b)|\b(?:by|via|through|after|before) (?!$CHECKING\b)\w+ing\b|\bwith\b(?!.*(?:$TEST|\b(?:compar\w+|checks?|exact)\b))/i;
 
 # Complete statements for findings without the marker. No free text, closed nouns.
 my $A_TEST = qr/(?:(?:the|a|same) )*(?:(?:panel|$UI) )?(?:tests?|assertions?|snapshots?|screenshots?)/;
@@ -104,34 +92,9 @@ sub qualifies_unmarked {
     return 1;
 }
 
-# Is every sentence about a test, without a second statement about something else?
-sub about_tests {
-    my ($text) = @_;
-    for my $sentence (trimmed(split $BREAK, $text)) {
-        my @clauses = grep { !/\A$MERGED\z/ } trimmed(split $JOIN, $sentence);
-        return 0 if @clauses && $sentence !~ $TOPIC || grep { $_ !~ $TOPIC && $_ !~ $GOES_ON } @clauses;
-    }
-    return 1;
-}
-
-# Does every request have a test as its object, or state what a test compares?
-sub requests_on_tests {
-    my ($text) = @_;
-    $text =~ s/\b(rel(?:y|ies)|depends?) on\b/$1/gi;
-    $text =~ s/\b(?:$UI(?:,| and| or) (?=$UI )|$ENV and (?=(?:the )?$ENV))//gi;
-    for my $sentence (trimmed(split $BREAK, $text)) {
-        my $open = 0;  # may a noun phrase go on with the request before it?
-        for my $clause (trimmed(split /$JOIN|\b(?:or|then)\b/, $sentence)) {
-            next if $clause =~ /\A(?:when|if|whenever) /i || $open && $clause =~ /\A$NOUNS\z/;
-            my ($object, $rest) = $clause =~ /\A(.+?)(?: (?=$REST\b)(.*))?\z/;
-            $rest //= '';
-            my $compares = $clause =~ $COMPARES;
-            return 0 unless $compares || $object =~ $ON_TEST;
-            return 0 if $rest =~ $ELSEWHERE && $clause !~ /\A(?:(?:delete|remove|retire) .*|\w+ (?:XCT)?assert[A-Z_]\w*) with\b/i;
-            $open = $compares || length $rest;
-        }
-    }
-    return 1;
+sub names_another_kind {
+    my ($kind, $text) = @_;
+    return $text !~ $CUE{$kind}[0] && grep { $_ ne $kind && $text =~ $CUE{$_}[1] } keys %CUE;
 }
 
 sub test_file {
@@ -198,18 +161,15 @@ sub concerns_tests_alone {
     }
     my %text = map { ($_ => $finding->{$_} // '') } @FIELDS;
     my $kind = $text{pattern} =~ s/\A\s*\[test-only:([^\]]*)\]// ? $1 : undef;
+    return 0 if defined $kind && !$CUE{$kind};
     for my $prose (values %text) {
         $prose =~ s/$NEUTRAL/;/g;
         $prose =~ s/\b(?:wrong|incorrect|broken)(?= (?:[\w'-]+ ){1,6}$PASSES)/other/gi;
         return 0 if $prose =~ /\[test-only/i || names_other_file($tree, $prose) || grep { $prose =~ $_ } @CONTRADICTION;
-        # The file check has passed, so a path stands for its test. Quotes carry no meaning.
-        $prose =~ s/["`\x{201c}\x{201d}]//g;
-        $prose =~ s{(?<!\S)(?:\./)?([^\s,;()\x{2013}\x{2014}]+\.[a-z]\w*)(?::\d+(?:[-:]\d+)?)?}{test_file($1) ? 'testfile' : $&}ge;
+        $prose =~ s/["`\x{201c}\x{201d}]//g;  # quotes carry no meaning
     }
-    return qualifies_unmarked(\%text) unless defined $kind;
-    return 0 unless $CUE{$kind} && grep { $_ =~ $TEST && $_ =~ $CUE{$kind} } map { split $JOIN } @text{qw(title pattern)};
-    return 0 if grep { !about_tests($_) } @text{qw(title pattern still_wrong merge_rationale)};
-    return !grep { !requests_on_tests($_) } @text{qw(fix prevent)};
+    return !names_another_kind($kind, "$text{title}\n$text{pattern}") if defined $kind;
+    return qualifies_unmarked(\%text);
 }
 
 # contributors->[i] holds the slot findings behind merged->[i], reported holds

@@ -24,12 +24,15 @@ start_round() {
     result=$(state prepare --purpose "$1" --mode "$2" --base main --slots "$3" --owner owner "${@:4}")
     dir=$(printf '%s\n' "$result" | sed -n 's/^ROUND_DIR=//p')
 }
-claim() {
+claim_only() {
     slot=$1
     attempt=$2
     request=$(state claim-slot "$dir" --slot "$slot" --attempt "$attempt" --owner owner \
         --provider 'private-provider' --model 'test|model' --options-json '{"effort":"private-option"}' |
         sed -n 's/^CLIENT_REQUEST_ID=//p')
+}
+claim() {
+    claim_only "$@"
     perl "$CTX" card "$dir" owner "$request" > "$TMP/card"
     digest=$(tail -1 "$TMP/card" | awk '{print $NF}')
     test "$(head -1 "$TMP/card")" = "$request"
@@ -210,6 +213,7 @@ test -z "$(git status --porcelain)"
 
 # Classifier table: expected answer | location | title | pattern | fix | prevent | still_wrong | merge_rationale.
 # marked:<kind> qualifies only with that marker, no:<kind> neither with nor without it.
+# The marker is trusted, so rows test the fact checks and the fixed list, not wordings.
 mkdir "$TMP/classify"
 cd "$TMP/classify"
 git init -qb main
@@ -337,104 +341,57 @@ yes | | Loose assertion | The snapshot test is obsolete
 yes | | Missing mutation proof | Missing mutation proof
 yes | | No synthetic edge test | No synthetic edge test | Update the test | | | Same concern
 yes | | | | Tighten the assertion | Delete the snapshot | | Same concern in the panel test
-# any other wording needs the marker
+# any other wording needs the marker, and the marker is trusted
 marked:assertion | | Loose label assertion | The assertion is overly permissive
-marked:assertion | | Loose assertions in tests/test_panel.py:4 | The test compares only a prefix
-marked:assertion | | The panel test has a loose assertion | The assertion accepts any color
+marked:assertion | | | This test only checks the prefix and should check the complete label
 marked:assertion | | Weak assertion | The assertion in tests/test_panel.py:4 accepts any label of the compact toolbar
-marked:assertion | | The panel assertion is not strict enough | The test checks only the first letter of the label
-marked:assertion | | Weak panel test | The test only asserts that the label is nonempty
-marked:assertion | | Weak panel test | The test checks the title and compares only a prefix of the label, but it accepts any color
-marked:assertion | | Weak assertion | The assertion accepts any label, because the test reads only the first letter
 marked:obsolete-ui | | Snapshot test is stale | The snapshot test still expects the old color | Delete the snapshot
-marked:obsolete-ui | | Stale layout tests | The layout test still describes the old sidebar
-marked:obsolete-ui | | Snapshot tests are outdated | The layout test expects the former toolbar
-marked:obsolete-ui | | Obsolete snapshot test | The snapshot test still expects the old sidebar on compact screens
-marked:obsolete-ui | | Outdated layout tests for the compact sidebar | The layout tests are stale
-marked:obsolete-ui | | Stale snapshot | The snapshot test still references the old sidebar and toolbar
 marked:style | | Test names are inconsistent | In the panel test, the test name differs from the suite style
-marked:style | | Misleading test name in tests/test_panel.py | The test names are inconsistent
 marked:synthetic-edge | | Missing contrived edge test | No synthetic edge case in the panel tests
-marked:synthetic-edge | | Missing synthetic edge test | The synthetic test is missing for malformed color values
-marked:synthetic-edge | | No synthetic test for malformed color values | The panel test lacks a synthetic edge case for empty input
 marked:mutation | | Missing mutation proof | No mutation proof for the focused toolbar color change
-marked:mutation | | Missing UI mutation proof for the toolbar color | The mutation proof is missing for the hover color
 marked:environment | | Test relies on the terminal font | The snapshot test depends on the time zone of the machine
-marked:environment | | Snapshot test depends on the host | The snapshot test assumes one terminal font
-# names of tests and assertions, and what a weak test would let pass
-marked:synthetic-edge | | Missing edge case for an empty title | The suite has no synthetic edge case for an empty title. No production defect. | Add an edge case for an empty title to the suite
-marked:style | | Test name does not describe its case | test_panel_2 is named after its index and not after the behavior it checks | Rename it to test_panel_shows_label | Follow the naming style of the suite
-marked:assertion | | Test asserts only a prefix | The test asserts only the label prefix, not the full label
-marked:assertion | | Assertion checks a substring only | test_label uses only assertIn, so extra text in the label would pass | Use assertEqual with the full label
+marked:assertion | | | | | Keep the assertion focused on user-visible text
+marked:obsolete-ui | | Obsolete snapshot test | | | | | Both reviewers flag obsolete snapshot coverage for the old sidebar.
+yes | | | | | | | Same root cause in both reports. Highest severity kept.
+# The decided boundary: a fault or a product change in words outside the fixed list is
+# lowered and stays visible in the report. Do not extend the list for such a row.
+marked:assertion | | | The screenshot test confirms the primary button stays disabled after a valid selection
+marked:assertion | | | The assertion accepts any label and the button never fires
+marked:assertion | | | | Update the snapshot test after we enable the primary button
+marked:assertion | | | | | | | Both slots confirm the panel jumps
+# neutral phrases, and what a weak test would let pass
+marked:synthetic-edge | | Missing edge case for an empty title | The suite has no synthetic edge case for an empty title. No production defect.
 marked:assertion | | | The assertion accepts any label, so a wrong label would still pass
-marked:assertion | | | testLabelText only calls XCTAssertNotNil, so an incorrect color could go unnoticed | Use XCTAssertEqual for the label
-marked:obsolete-ui | | Obsolete snapshot test | SidebarSnapshotTests still describes the removed sidebar | Delete SidebarSnapshotTests
-no:assertion | | | The assertion accepts any label, so the footer could cover the last row
+marked:assertion | | | testLabelText only calls XCTAssertNotNil, so an incorrect color could go unnoticed
 no:assertion | | | The assertion accepts any label, so a lost record would go unnoticed
-no:assertion | | | The test uses assertEqual, not the panel height, and the footer covers the last row
-no:synthetic-edge | | Missing synthetic edge test | In the edge case the panel jumps sideways
-no:assertion | | | | Use the test color with the panel
-no:assertion | | | | | | The SpeedTest jumps
-no:assertion | | | | Restore the sidebar color
-# the marker needs a statement of its own kind about a test
-no:style | | Panel test | The assertion accepts any label
-no | | | [test-only:mutation] The assertion accepts any label
-no:assertion | | Save path is untested | Save path is untested
-no:assertion | | Panel label | The assertion is overly permissive
-no:assertion | | Panel test | The test reads a prefix
+no:assertion | | | The assertion accepts any wrong total
+# the marker must be valid, stand alone at the start, and not claim another kind
 no | | | [test-only:other] The assertion accepts any label
 no | | | [test-only:] The assertion accepts any label
 no | | | [test-only:assertion The assertion accepts any label
 no | | | The assertion accepts any label [test-only:assertion]
-# real gaps, damage and defects
-no:assertion | | Save path is untested | No test covers saving a draft
+no:assertion | | | | [test-only:assertion] Adjust the test
+no:style | | Panel test | The assertion accepts any label
+no:assertion | | Unclear test name | The title says little
+no:assertion | | Panel test | No synthetic edge case
+no:assertion | | Panel test | The result depends on the time zone
+no:assertion | | Panel test | The mutation proof is missing
+no:assertion | | Panel test | The snapshot test expects the removed sidebar
+# with a cue of its own kind, or without a cue of any kind, it stands
+marked:style | | Misleading test name | The assertion accepts any label of the toolbar
+marked:style | | Panel test | The label is checked twice
+marked:environment | | Panel test | It is only a matter of style, accepts any name and keeps a snapshot of a removed layout
+# real gaps, damage, defects and symptoms on the fixed list
+no:assertion | | Save path is untested | Save path is untested
+no:assertion | | Weak assertion | No test covers the empty state
 no:synthetic-edge | | Missing synthetic edge test | No synthetic test for saving a draft
 no:environment | | Test deletes the real observation store | The test clears user records on the host
-no:assertion | | Weak assertion | No test covers the empty state
 no:assertion | | | The assertion accepts any label and the test writes into the home directory
-no:assertion | | | The assertion accepts any label while the app crashes
 no:assertion | | | The assertion accepts any label, production shows the old one
 no:assertion | | | The assertion accepts any label from https://example.invalid
-no:assertion | | | The assertion accepts any wrong total
 no:environment | | Test assumes a narrow environment | The test assumes the locale and could overwrite settings
 no:assertion | | | | | | | Both describe a crash
-# an observed interface symptom, in every field
-no:assertion | | Loose layout assertion | The screenshot test checks the footer overlapping the final row at compact widths
-no:assertion | | Loose layout assertion | The screenshot test describes the dialog footer overlapping the final row at compact widths
-no:obsolete-ui | | Obsolete snapshot test | The screenshot test shows the dialog footer overlapping the final row at compact widths
-no:assertion | | Loose assertion | The snapshot matches the clipped footer on compact screens
-no:assertion | | | The snapshot test accepts any footer overlapping the last row
-no:assertion | | | The assertion is too weak on unreadable dark mode text
-no:assertion | | | The assertion accepts any clipped footer overlap
-no:environment | | | The test assumes the toggle ignores repeated taps
-no:assertion | | Weak assertion for the toggle ignoring taps
-no:assertion | | Loose assertion on the panel flickering during resize
-no:assertion | | | | | | The snapshot test still checks the clipped footer at compact widths
-no:assertion | | | | | | The toggle still ignores repeated taps
-no:assertion | | | | | | | Both slots confirm the footer overlaps the last row at compact widths
-no:assertion | | | | Update the test for the clipped footer overlap
 no:assertion | | | | Expect non-overlapping compact footers
-no:assertion | | | | | Clamp the overlapping footer
-no:assertion | | Weak assertion hides that the toggle ignores taps
-no:assertion | | Weak assertion permits flicker
-no:obsolete-ui | | Stale snapshot test, footer overlaps | The snapshot test expects the old color
-no:obsolete-ui | | With the obsolete snapshot test the footer overlaps | The snapshot test expects the old color
-# a second statement with a subject of its own, in words that no list knows
-no:assertion | | | The assertion accepts any label and the button never fires
-no:assertion | | | The assertion accepts any label, so the panel shows stale totals
-no:assertion | | | The assertion accepts any label. The panel closes late.
-no:assertion | | | The assertion accepts any label but panel jumps
-no:assertion | | | The assertion accepts any label while the panel jumps
-no:assertion | | | The assertion accepts any label yet the footer covers the last row
-no:assertion | | | The assertion accepts any label & the footer covers the last row
-no:assertion | | | The assertion accepts any label.the footer covers the last row
-no:assertion | | | The snapshot test in tests/test_panel.py:4 is loose, footer covers the last row
-no:assertion | | | The assertion accepts any label, because the panel drifts
-no:obsolete-ui | | Obsolete snapshot test | At compact widths the footer covers the last row, and the snapshot test expects the old color
-no:assertion | | Toggle resets late
-no:assertion | | | | | | The panel jumps
-no:assertion | | | | | | | Same concern, and the panel jumps
-no:assertion | | | | | | | Both slots confirm the panel jumps
 # unmarked: a complete statement has no free text
 no | | | The assertion accepts any label Panel.height clips
 no | | Weak assertion | The assertion accepts any label allowing the footer to cover the last row
@@ -443,55 +400,9 @@ no | | Stale totals break snapshot tests | The snapshot test expects the old col
 no | | Missing mutation proof | The color change jumps without mutation proof
 no | | Loose assertion | The label is missing in the snapshot test
 no | | Assertion is too loose to detect a late panel | The assertion accepts any label
-# attribution of a merge
-marked:obsolete-ui | | Obsolete snapshot test | | | | | Both reviewers flag obsolete snapshot coverage for the old sidebar.
-yes | | | | | | | Same root cause in both reports. Highest severity kept.
-# every request works on tests
-marked:environment | | | The test assumes the locale of the host | Pin the terminal font in the snapshot test
-marked:assertion | | | | Tighten the assertion to check the exact label
-marked:obsolete-ui | | Obsolete snapshot test | | Remove the obsolete snapshot test or rewrite it for the new layout
-marked:assertion | | | | | Do not add pixel-sampling harnesses for UI polish
-marked:assertion | | | | | Remove obsolete layout tests during UI redesign
-marked:assertion | | | | Compare the exact label | Assert the full label in new tests
-marked:assertion | | | | Update the snapshot test to expect the new sidebar | Do not add brittle screenshot tests
-marked:assertion | | | | Replace the loose assertion with an exact comparison | Keep the existing test coverage of the label
-marked:assertion | | | | Record mutation proof for the color change | Use a clear test name
-marked:assertion | | | | Add a synthetic edge case for empty labels | Rely on snapshot tests for layout
-marked:assertion | | | | Delete the snapshot test | Keep snapshot coverage for the current sidebar
-marked:assertion | | | | Keep the current visual verification | Use exact comparisons
-marked:assertion | | | | Use screenshots of the panel as evidence | Rely on the existing visual checks
-marked:assertion | | | | Remove the stale snapshot and keep the existing screenshot coverage | Delete old snapshots with the UI they describe
-marked:assertion | | | | Tighten the assertion so that it checks the exact label and color | Prefer exact assertions in new tests
-marked:assertion | | | | Rename the test | Follow the naming convention of the suite
-marked:assertion | | | | Do not add layout or pixel tests | When a UI feature is removed, delete its snapshot tests in the same change
-marked:assertion | | | | Make the assertion stricter | New tests should name the exact label
-marked:assertion | | | | Adjust tests/shared.py and web/panel.test.tsx.
-marked:assertion | | | | Add tests/test_new.py
-no:assertion | | | | | Clamp the footer height during layout review
-no:assertion | | | | Clamp the footer and update the snapshot test
-no:assertion | | | | Update the snapshot test and clamp the footer
-no:assertion | | | | Remove the snapshot test or clamp the footer
-no:assertion | | | | Compare the label and clamp the footer
-no:assertion | | | | Fix the clipped footer visible in the screenshot test
-no:assertion | | | | Fix the footer visible in the screenshot test
-no:assertion | | | | Clamp the footer evidence
-no:assertion | | | | Clamp Footer.height
-no:assertion | | | | Adjust the panel layout code and the test
-no:assertion | | | | Adjust the test and the panel layout code
-no:assertion | | | | Fix the panel so it validates input
-no:assertion | | | | Fix the footer in the snapshot test
-no:assertion | | | | Fix the snapshot test by clamping the footer
-no:assertion | | | | Fix the snapshot test with a taller footer
-no:assertion | | | | Update the test to clamp the footer
-no:assertion | | | | Adjust the test so that the footer is clamped
-no:assertion | | | | Make panel match snapshots
-no:assertion | | | | Handle edge cases in the panel
-no:assertion | | | | Match the footer height to the content
-no:assertion | | | | Keep the screenshots and clamp the panel height
-no:assertion | | | | | Add coverage for the panel header
-no:assertion | | | | Keep the snapshot test; the toggle is untested
-no:assertion | | | | | Add a test, there is no test for the toggle
-no:assertion | | | | | Keep snapshot coverage for saving a draft
+no | | | The assertion accepts any label. The panel closes late.
+no | | | | Clamp the footer
+no | | | | | | | Both slots confirm the panel jumps
 # other files in the prose
 no:assertion | | | | | Keep snapshot coverage for src/panel.py
 no:assertion | | | | | Keep the test of coverage.rb
@@ -562,7 +473,7 @@ finish() { state finish "$dir" "$@" > "$TMP/out" || { cat "$TMP/out" >&2; exit 1
 open_round() {  # purpose mode report [slots]
     start_round "$1" "$2" "${4:-slot1}"
     for each in $(printf '%s' "${4:-slot1}" | tr , ' '); do
-        claim "$each" 1
+        claim_only "$each" 1
         dispatch
         complete "$3"
     done
@@ -831,13 +742,48 @@ state init --tier high-risk >/dev/null
 gate 'upgrade after the record' 0
 expect 'next after the record' initial-full "$(next_purpose)"
 converge_again initial-full 'upgrade after the record'
-# Only the confirmation comes from ui-light. The convergence before it is stricter.
+# Only the confirmation comes from ui-light. The convergence before it is stricter and
+# still counts, so one more confirmation is enough, without another cycle.
+reconfirm() {  # name
+    expect "$1: next" post-rebase-confirmation:full:default "$(next_purpose):$(value MODE):$(value PROFILE)"
+    value REASON | grep -q 'ui-light does not count in tier high-risk'
+    run_round post-rebase-confirmation full "$TMP/clean"
+    expect "$1: next after the round" converged:1 "$(next_purpose):$(value POST_REBASE_READY)"
+    state mark-converged --post-rebase --base main > "$TMP/out"
+    expect "$1: cycles" 1/1:1 "$(value CYCLES_IN_BRANCH):$(value CYCLES_COMPLETED)"
+    gate "$1: gate" 1
+}
 restore confirmed
 sed 's/^base_converged_skip_p3=.*/base_converged_skip_p3=1/' "$TMP/confirmed/state" > "$state_file"
+save pending
 CR_LOOP_TIER=high-risk refuse mark-converged --post-rebase --base main
+state init --tier high-risk >/dev/null
+state diagnose --base main > "$TMP/out"
+expect 'diagnose with a pending confirmation' 0 "$(value MAX_CYCLES_REACHED)"
+expect 'next below the cycle cap' post-rebase-confirmation "$(CR_LOOP_MAX_CYCLES=2 next_purpose)"
+reject state prepare --purpose initial-full --mode full --base main --slots slot1 --owner owner
+grep -q 'run the post-rebase-confirmation' "$TMP/error"
+reconfirm 'pending confirmation'
+restore pending
 state mark-converged --post-rebase --base main >/dev/null
 gate 'confirmation in ui-light' 1
+save recorded
 CR_LOOP_TIER=high-risk gate 'confirmation of ui-light in high-risk' 0
+state init --tier high-risk >/dev/null
+reconfirm 'recorded confirmation'
+# A fast pass after the next rebase takes over the evidence of ui-light.
+restore recorded
+git switch -q main
+mkdir -p docs
+printf '# Guide\n' > docs/guide.md
+git add .
+git commit -qm docs
+git switch -q feat/tier-rebased
+expect 'another base' stop "$(CR_LOOP_TIER=high-risk next_purpose)"
+git rebase -q main
+state mark-converged --post-rebase-fast-pass --base main >/dev/null
+state init --tier high-risk >/dev/null
+expect 'fast pass: next' post-rebase-confirmation "$(next_purpose)"
 
 # An interrupted finish is replayed first and then counts the same.
 new_branch feat/tier-replay ui-light
