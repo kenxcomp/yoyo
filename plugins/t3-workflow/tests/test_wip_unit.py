@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -186,6 +187,16 @@ class Allocation(unittest.TestCase):
         machine.tick()
         self.assertFalse(extra["excess"])
 
+    def test_a_recount_takes_the_wakes_of_the_old_lease(self):
+        machine = Machine()
+        old = machine.ask(work("t1"))
+        allocator.attention(machine.registry, old, machine.now)
+        self.assertEqual(len(machine.registry["wakes"]), 1)
+        allocator.recount(machine.registry, work("t1"), machine.limits, machine.now, admission_id="wip-new", request="r2",
+                          commands=[])
+        storage.check(machine.registry)
+        self.assertEqual([row["admissionId"] for row in machine.registry["leases"]], ["wip-new"])
+
     def test_an_unsent_reservation_returns_with_its_sequence(self):
         machine = Machine(limits(1))
         ticket = allocator.request_ticket(machine.registry, work("t1"), machine.now)
@@ -265,7 +276,8 @@ class Registration(unittest.TestCase):
             ("confirmed", {"armId": "a", "confirmedAt": NOW - stale}, "armed"),
             ("silent", {"armId": "a", "confirmedAt": NOW - stale - 1}, "stale"),
             ("a late tick", {"armId": "a", "confirmedAt": NOW - 9 * stale, "tickAt": NOW - 1}, "armed"),
-            ("no schedule tools", {"armId": "a", "unavailable": True}, "unavailable"),
+            ("no schedule tools", {"armId": "a", "createdAt": NOW - stale, "unavailable": True}, "unavailable"),
+            ("no schedule tools for long", {"armId": "a", "createdAt": NOW - stale - 1, "unavailable": True}, "stale"),
         ):
             with self.subTest(label):
                 registry = storage.empty()
@@ -333,6 +345,10 @@ class ReleasePredicate(unittest.TestCase):
             ("one ended run", both[:1], [("launch", "completed")], True, True),
             ("a failed run is an end", both[:1], [("launch", "failed")], True, True),
             ("both ended", both, [("launch", "completed"), ("steer", "interrupted")], True, True),
+            ("a rolled-back run is an end", both[:1], [("launch", "rolled_back")], True, True),
+            ("an old rolled-back run", both[:1], [("old", "rolled_back"), ("launch", "completed")], True, True),
+            ("an old run is active", both[:1], [("old", "running"), ("launch", "completed")], True, False),
+            ("a run is pending", both[:1], [("launch", "completed"), ("next", "pending")], True, False),
             ("the steer is missing", both, [("launch", "completed")], True, False),
             ("the steer still runs", both, [("launch", "completed"), ("steer", "running")], True, False),
             ("the thread is not idle", both[:1], [("launch", "completed")], False, False),
@@ -344,6 +360,19 @@ class ReleasePredicate(unittest.TestCase):
             with self.subTest(label):
                 got = self.judge(self.lease(*deepcopy(commands)), pages=self.pages(*runs), idle=idle)
                 self.assertEqual(got.is_over, expected, got.reason)
+
+    def test_the_header_of_the_newest_page_can_contradict_idle(self):
+        for label, head, expected in (
+            ("an active run", {"activeRunId": "run-9"}, False), ("a pending request", {"pendingRequestCount": 1}, False),
+            ("idle", {"pendingRequestCount": 0}, True), ("no fields", {}, True),
+        ):
+            with self.subTest(label):
+                page = self.pages(("launch", "completed"), **head)
+                if not head:
+                    del page["thread"]["activeRunId"]
+                got = self.judge(self.lease(marked("launch")), pages=page, idle=True)
+                self.assertEqual((got.is_over, got.reason), (True, "marked_runs_ended") if expected else (False, "not_idle"))
+                self.assertEqual(evidence.shows_idle(page), expected and bool(head))
 
     def test_a_rejected_steer_needs_no_run_and_never_ends_the_launch(self):
         group = {"groupId": "g", "commands": {"steer": {"status": "rejected"}}}
@@ -371,7 +400,7 @@ class ReleasePredicate(unittest.TestCase):
     def test_flow_run(self):
         for status, idle, run_id, expected in (
             ("completed", True, "run-1", True), ("cancelled", True, "run-1", True), ("completed", False, "run-1", False),
-            ("running", True, "run-1", False), ("completed", True, "run-0", False),
+            ("rolled_back", True, "run-1", True), ("running", True, "run-1", False), ("completed", True, "run-0", False),
         ):
             with self.subTest(status=status, idle=idle, run=run_id):
                 lease = self.lease(request="r1", runId="run-1")
@@ -443,6 +472,11 @@ class Storage(StoreCase):
                     self.fill("t2")
                 aside.unlink()
         self.assertEqual(self.leases(), ["t1"])
+
+    def test_a_file_replaced_during_the_reading_is_no_second_link(self):
+        self.fill("t1")
+        with patch.object(storage.os, "stat", return_value=SimpleNamespace(st_nlink=0)):
+            storage._single(SimpleNamespace(fd=None), storage.REGISTRY)
 
     def test_foreign_owner_and_linked_folder(self):
         self.fill("t1")
@@ -527,6 +561,43 @@ class Storage(StoreCase):
             repair.repair()
         self.assertEqual(repair.repair(accept_loss=True), {"outcome": "reset", "generation": 2})
         self.assertEqual(storage.snapshot().registry["override"]["generation"], 2)
+
+    def test_a_missing_field_is_damage_that_the_mirror_repairs(self):
+        with storage.transaction(create=True) as registry:
+            for name in ("ended", "reserved", "active", "waiting"):
+                ticket = allocator.request_ticket(registry, work(name, group="g", command=name), NOW)
+                if name != "waiting":
+                    lease = allocator.reserve(registry, ticket, NOW, request=None, commands=[marked(name)], waited=False)
+                    if name != "reserved":
+                        allocator.confirm(lease)
+                    if name == "ended":
+                        allocator.release(registry, lease, observed=True)
+            allocator.attention(registry, lease, NOW)
+            allocator.allocate(registry, OPEN, NOW)
+        good = json.loads(self.file(storage.REGISTRY).read_bytes())
+        self.assertTrue(good["tickets"][0]["offer"])
+
+        def fields(value, *path):
+            """The path of every field of the rows."""
+            for key, item in value.items() if isinstance(value, dict) else enumerate(value):
+                if isinstance(value, dict):
+                    yield *path, key
+                if isinstance(item, (dict, list)):
+                    yield from fields(item, *path, key)
+
+        def changed(path, change):
+            registry = deepcopy(good)
+            row = registry
+            for key in path[:-1]:
+                row = row[key]
+            change(row, path[-1])
+            self.file(storage.REGISTRY).write_text(json.dumps(registry))
+            return projection.read()["state"]
+        for path in [(kind, *rest) for kind in ("leases", "tickets", "wakes", "ended") for rest in fields(good[kind])]:
+            with self.subTest(field=".".join(map(str, path))):
+                self.assertEqual(changed(path, lambda row, key: row.pop(key)), "damaged")
+                self.assertEqual(repair.repair()["outcome"], "restored")
+                self.assertEqual(changed(path, lambda row, _key: row.update(later="x")), "ready", "a further field is allowed")
 
     def test_a_newer_version_is_left_alone(self):
         self.fill("t1")

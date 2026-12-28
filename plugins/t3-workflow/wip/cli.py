@@ -20,6 +20,7 @@ def parser():
     choice = arm.add_mutually_exclusive_group(required=True)
     choice.add_argument("--arm")
     choice.add_argument("--unavailable", action="store_true")
+    commands.add_parser("drop").add_argument("--ticket", required=True)
     commands.add_parser("repair").add_argument("--accept-lost-registry", action="store_true")
     commands.add_parser("inspect").add_argument("--json", action="store_true")
     ack = commands.add_parser("ack-wake")
@@ -43,10 +44,24 @@ def _arm(args):
         elif args.arm:
             outcome = "armed" if allocator.confirm_arm(registry, args.arm, now) else "foreign_arm"
         else:
-            allocator.ensure_arm(registry, now)
-            registry["recovery"]["unavailable"] = True
-            outcome = "unavailable"
+            allocator.mark_unavailable(registry, now)
+            allocator.end_wait(registry)
+            outcome = allocator.registration(registry, now)
         return {"outcome": outcome, "recovery": delivery.recovery(registry, now)}
+
+
+def _drop(args):
+    """Withdraw a request that nobody will repeat."""
+    note = delivery.Note()
+
+    def change(registry, _now):
+        ticket = allocator.find_ticket(registry, args.ticket)
+        if ticket is None:
+            return None
+        allocator.drop_ticket(registry, ticket)
+        return True
+    is_dropped = note.update(change)
+    return note.attach({"outcome": "dropped" if is_dropped else "not_waiting", "ticketId": args.ticket})
 
 
 def main(argv):
@@ -57,6 +72,8 @@ def main(argv):
         return recovery.recover(args.arm)
     if args.wip_op == "arm":
         return _arm(args)
+    if args.wip_op == "drop":
+        return _drop(args)
     if args.wip_op == "repair":
         return repair.repair(accept_loss=args.accept_lost_registry)
     if args.wip_op == "ack-wake":

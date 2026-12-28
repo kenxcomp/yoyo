@@ -68,7 +68,7 @@ Read that thread, run `wip observe`, and repeat the command.
 
 ## 4. Release and wake
 
-A consumed or reconciled terminal event of a run (`stage.completed`, `decision.required`, `blocked`, `failed`, `task.completed`) releases its lease. In the marked modes `wip observe` or `group complete --worker-read` releases it. Free capacity goes to the oldest eligible ticket as an offer for 10 minutes. An offer that nobody uses is withdrawn at the next allocation pass. Its ticket keeps its place and gets no new offer for 10 minutes, then 20, up to 4 hours. A repeated request of its owner ends this delay.
+A consumed or reconciled terminal event of a run (`stage.completed`, `decision.required`, `blocked`, `failed`, `task.completed`) releases its lease. In the marked modes `wip observe` or `group complete --worker-read` releases it, also when the command was completed before. Run one of them whenever such a run ends, also with a decision: a report or notification releases nothing. Free capacity goes to the oldest eligible ticket as an offer for 10 minutes. An offer that nobody uses is withdrawn at the next allocation pass. Its ticket keeps its place and gets no new offer for 10 minutes, then 20, up to 4 hours. A repeated request of its owner ends this delay.
 
 Each command that changes the registry can add the key `wip` to its answer. It is absent when there is nothing to do.
 
@@ -95,6 +95,7 @@ An attention `reason` is `wake_undelivered`, `offer_unanswered` or `receipt_unco
 python3 -B scripts/t3-flow.py wip observe --admission ID --file OBSERVATION
 python3 -B scripts/t3-flow.py wip recover [--arm ID] [--json]
 python3 -B scripts/t3-flow.py wip arm (--arm ID | --unavailable)
+python3 -B scripts/t3-flow.py wip drop --ticket ID
 python3 -B scripts/t3-flow.py wip repair [--accept-lost-registry]
 python3 -B scripts/t3-flow.py wip inspect [--json]
 ```
@@ -104,7 +105,7 @@ They need no repository as the working directory and always print one JSON objec
 **`observe`** takes one closed object with `environmentId`, `threadId` and one of:
 
 - `"run": {"runId", "status", "idle"}`, the bound run
-- `"pages"` and `"idle"`, the message pages in the format of `--worker-read`
+- `"pages"` and `"idle"`, the message pages in the format of `--worker-read`. An active run or a pending request in the header of the newest page overrules `idle: true`
 - `"error": {"_tag", "code", "message"}`, the host's error object
 
 The answer is `{"outcome": "released" | "held" | "already_released", "admissionId", "reason"}` and can have `wip`. `held` changes no count and marks the lease suspect. Only `thread_not_found` for the exact recorded thread proves an end, any other error code does not. A malformed file fails.
@@ -117,7 +118,9 @@ The answer is `{"outcome": "released" | "held" | "already_released", "admissionI
 | `read_thread` | `admissionId`, `threadId`, `environmentId`, `runId`, `observeCommand` with `<OBSERVATION>` in place of the file |
 | `delete_schedules` | `titleContains`, the arm ID |
 
-**`recovery`** in every answer has `state` (`idle`, `arming`, `armed`, `stale`, `unavailable`) and `armId`. While the ID is unconfirmed, an answer that queues a ticket or creates or delivers a wake also has `hostCall`, a `schedule_task` call, and `armCommand`. Execute both. The call has the title `Yoyo WIP recovery <arm ID>`, the request ID `wip-recovery-<arm ID>`, an interval of 900000 ms, `bindToCurrentThread: false` and `freshSession: true`, so all its runs share one thread and one worktree. `wip recover --arm ID` also confirms the ID. An armed ID without a tick for 45 minutes is `stale`, and the next answer of this kind starts a new ID. If the host has no schedule tools, run `wip arm --unavailable`. Then `recovery` has `"warning": "wake_recovery_unavailable"`, and only releases wake the queue.
+**`recovery`** in every answer has `state` (`idle`, `arming`, `armed`, `stale`, `unavailable`) and `armId`. While the ID is unconfirmed, an answer that queues a ticket or creates or delivers a wake also has `hostCall`, a `schedule_task` call, and `armCommand`. Execute both. The call has the title `Yoyo WIP recovery <arm ID>`, the request ID `wip-recovery-<arm ID>`, an interval of 900000 ms, `bindToCurrentThread: false` and `freshSession: true`, so all its runs share one thread and one worktree. `wip recover --arm ID` also confirms the ID. An armed ID without a tick for 45 minutes is `stale`, and the next answer of this kind starts a new ID. If the host has no schedule tools, run `wip arm --unavailable`. Then `recovery` has `"warning": "wake_recovery_unavailable"`, and only releases wake the queue. This mark ends when nothing waits any more, and at the latest after 45 minutes as `stale`, because another host may have the tools. With nothing waiting the command answers `idle` and marks nothing.
+
+**`drop`** withdraws the ticket of a request that nobody will repeat, for example a queued ungrouped task that the user cancelled. It answers `{"outcome": "dropped" | "not_waiting", "ticketId"}` and can have `wip`. Nothing was sent for a ticket, so this ends no run. An admitted request is `not_waiting`. The ticket of a grouped task ends by itself when its command is rejected or its task or group is closed.
 
 **`repair`** answers `{"outcome": "restored" | "reset" | "not_needed", "generation"}`. Damage refuses every admission, also with a ceiling of 0, and every payload: `wip_registry_damaged`. The mirror restores everything. Without a valid mirror, `repair` fails with `wip_registry_lost` until it gets `--accept-lost-registry`. It then starts an empty registry. A run from before the loss is not counted until its next managed step, and old tickets are not woken, so repeat their requests. Never delete the folder `~/.config/t3-workflow/wip/`: that looks like first use.
 
@@ -142,6 +145,6 @@ Further refusals: `wip_registry_busy` (repeat the command), `wip_registry_unsupp
 
 ## 7. Files and rollback
 
-`~/.config/t3-workflow/wip/` has mode `0700` and holds `registry.json`, `registry.mirror.json` and `registry.lock` with mode `0600`. To turn the cap off, set the ceilings to `0` and run `wip recover` until it answers `retired`, then execute its last action. Keep the folder for a later installation.
+`~/.config/t3-workflow/wip/` has mode `0700` and holds `registry.json`, `registry.mirror.json` and `registry.lock` with mode `0600`. To turn the cap off, set the ceilings to `0`, `wip drop` the tickets that nobody will use, and run `wip recover` until it answers `retired`, then execute its last action. Keep the folder for a later installation.
 
 A sent launch of the marked modes without a bound thread cannot be observed. Bind it or reject its command before you force the group closed. Otherwise it stays counted as an orphan, and only a higher ceiling makes up for it.

@@ -9,7 +9,7 @@ from crossrepo import guard
 
 from . import allocator, origins
 
-TERMINAL = ("completed", "failed", "cancelled", "interrupted")
+TERMINAL = ("completed", "failed", "cancelled", "interrupted", "rolled_back")
 MISSING_THREAD = "thread_not_found"
 
 
@@ -81,12 +81,21 @@ def _messages(pages, thread):
     return guard._worker_messages(guard._saved_pages(pages), thread)
 
 
+def _head(pages):
+    """The thread header of the newest page, or an empty one."""
+    page = pages[0].get("page") if isinstance(pages, list) and pages and isinstance(pages[0], dict) else pages
+    head = page.get("thread") if isinstance(page, dict) else None
+    return head if isinstance(head, dict) else {}
+
+
 def _judge_pages(lease, thread, pages, is_idle):
     taken = proven_by_origin(lease)
     if lease["commands"] and len(taken) == len(lease["commands"]) and not lease["request"]:
         return Judgment(True, "commands_rejected", taken)
     try:
-        found = _messages(pages, thread)
+        found, head = _messages(pages, thread), _head(pages)
+        # The header is part of the same reading, so it wins over the flag of the caller.
+        is_idle = is_idle and not head.get("activeRunId") and not (head.get("pendingRequestCount") or 0) > 0
         if not is_idle or any(run.get("status") not in TERMINAL for run in found.runs.values()):
             return _held("not_idle", taken)
         if lease["request"]:
@@ -144,9 +153,8 @@ def is_running(lease, thread, pages):
 
 def shows_idle(pages):
     """The idle flag that saved pages carry themselves: no active run and no pending request in the newest page."""
-    page = pages[0].get("page") if isinstance(pages, list) and pages and isinstance(pages[0], dict) else pages
-    head = page.get("thread") if isinstance(page, dict) else None
-    return isinstance(head, dict) and head.get("activeRunId", "") is None and not head.get("pendingRequestCount")
+    head = _head(pages)
+    return head.get("activeRunId", "") is None and not head.get("pendingRequestCount")
 
 
 def close(registry, lease, judgment, *, observed=True):

@@ -14,11 +14,11 @@ def _read_json(path):
     return decode(_read_bytes(path))
 
 
-def _wip_ended(root, **rows):
+def _wip_ended(root, *, no_send=False, **rows):
     """Release what the committed records of these rows ended. The answer goes through `attach` of the result (wip-cap.md)."""
     from wip import delivery, recovery
     from .state import common
-    note = delivery.Note()
+    note = delivery.Note(no_send=no_send)
     note.attempt(recovery.refresh, note, common(root), **rows)
     return note
 
@@ -262,7 +262,8 @@ def dispatch_group(root, args):
     if op == "bootstrap":
         old = group_store.find_group(root, target_ref=args.target, stream=args.stream or "", strict=False)
         # The new group replaces the record of a closed one, which can still prove that something was never sent.
-        ended = _wip_ended(root, group_id=old["groupId"], locked=True) if old and old.get("status") == "closed" else None
+        ended = (_wip_ended(root, no_send=args.no_send, group_id=old["groupId"], locked=True)
+                 if old and old.get("status") == "closed" else None)
         res = groups.bootstrap(
             root, target_ref=args.target, lead_thread=args.lead, project=args.project,
             environment=args.environment, lead_link=args.lead_link,
@@ -502,7 +503,7 @@ def dispatch_group(root, args):
                 outbox_ids=[ob["outboxId"]] if ob else None, role="dispatcher",
                 no_send=bool(args.no_send),
             )
-        return _wip_ended(root, group_id=args.group, task=args.task).attach(res)
+        return _wip_ended(root, no_send=args.no_send, group_id=args.group, task=args.task).attach(res)
     if op == "ack-wake":
         from . import continuation, transport
         group = groups.find_group(root, group_id=args.group, strict=True)

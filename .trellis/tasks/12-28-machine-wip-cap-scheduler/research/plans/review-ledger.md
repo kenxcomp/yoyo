@@ -112,4 +112,3 @@
 - **Disposition Note**: The locality requirement is deleted. Undeclared remote-legacy is a named route without enforcement or counting, and local work in another repository uses the declared crossRepo form.
 
 ## Implementation checks
-

@@ -45,7 +45,7 @@ class Gate:
     def __init__(self, repo, command_id, dispatcher, *, worker_read=None, no_send=False):
         self.folder, self.command_id, self.dispatcher = str(common(repo)), command_id, dispatcher
         self.worker_read, self.note = worker_read, delivery.Note(no_send=no_send)
-        self.origin = self.admission = None
+        self.admission = self.repository = None
 
     def admit(self, group, command, task, target):
         """Count the command and name its admission, or raise `Waiting`. The caller holds the group lock (I-1).
@@ -54,7 +54,8 @@ class Gate:
         """
         if target and target["environmentId"] != LOCAL:
             return
-        work = _work(self.folder, group, command, CROSS if target else DIRECT, target and target["repository"])
+        self.repository = target and target["repository"]
+        work = _work(self.folder, group, command, CROSS if target else DIRECT, self.repository)
         item = _item(group, command["commandId"], command["op"], self.dispatcher, pending=True)
         thread = task.get("workerThreadId")
         reading = storage.snapshot()
@@ -68,8 +69,13 @@ class Gate:
             if found:
                 recovery.apply(registry, found)
             lease = allocator.lease_of(registry, work["origin"])
+            others = [row for row in lease["commands"] if row["commandId"] != item["commandId"]
+                      and not _proven(group, row)] if lease else []
+            if lease and not others and lease["state"] == "active":
+                # Nothing of it can run any more. The place is free, and the oldest ticket comes first.
+                allocator.release(registry, lease)
+                lease = None
             if lease:
-                others = [row for row in lease["commands"] if row["commandId"] != item["commandId"] and not _proven(group, row)]
                 if not others:
                     # Nothing of this place was ever sent, so the request of the current Dispatcher takes it over.
                     allocator.reuse(lease, work, request=None, commands=[item], now=now)
@@ -102,7 +108,7 @@ class Gate:
         if not task_id:
             return
         if self.admission:
-            self.note.attempt(check, self.note, self.folder, group, entry)
+            self.note.attempt(check, self.note, self.folder, group, entry, repository=self.repository)
         elif status in TERMINAL_COMMAND_STATUSES:
             self.note.attempt(recovery.refresh, self.note, self.folder, group_id=group["groupId"], task=task_id)
             if self.worker_read is not None:
@@ -126,7 +132,7 @@ def check(note, folder, group, entry, *, repository=None):
     admission = entry.get("wipAdmission")
     if not admission:
         return
-    command_id = entry["commandId"]
+    command_id, task = entry["commandId"], origins.task(group, entry["taskId"])
 
     def change(registry, now):
         lease, end = allocator.find_lease(registry, admission), allocator.ended_of(registry, admission)
@@ -137,6 +143,7 @@ def check(note, folder, group, entry, *, repository=None):
             return None
         if item:
             item["pending"] = False
+            lease["threadId"] = lease["threadId"] or task.get("workerThreadId")
             if all(not row["pending"] for row in lease["commands"]):
                 allocator.confirm(lease)
             return True
@@ -146,9 +153,10 @@ def check(note, folder, group, entry, *, repository=None):
                     for name, row in group["commands"].items()
                     if row.get("taskId") == entry["taskId"] and row.get("op") in OPS and row.get("sendIntentAt")
                     and row.get("status") != "rejected" and name not in ends]
-        is_direct = origins.task(group, entry["taskId"]).get("transportMode") == DIRECT
+        is_direct = task.get("transportMode") == DIRECT
         work = _work(folder, group, entry, DIRECT if is_direct else CROSS, repository)
-        allocator.recount(registry, work, flow._limits(), now, admission_id=admission, request=None, commands=commands)
+        lease = allocator.recount(registry, work, flow._limits(), now, admission_id=admission, request=None, commands=commands)
+        lease["threadId"] = task.get("workerThreadId")
         return True
     note.update(change, create=True)
 

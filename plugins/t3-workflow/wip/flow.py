@@ -117,6 +117,8 @@ def count(note, repo, record, *, group=None, thread=None, run=None):
     if not admission:
         return
     request = command["request"]
+    if origins.has_ended(record, request):
+        return  # A repeated `bind` after the result. The task may already wait with its next request.
     work = work_of(repo, record, command, group=group, command_id=(record.get("authorizedBy") or {}).get("commandId"))
 
     def change(registry, now):

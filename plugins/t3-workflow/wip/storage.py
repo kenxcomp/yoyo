@@ -43,44 +43,56 @@ def _text(value, *, null=False):
     return null and value is None or isinstance(value, str) and bool(value)
 
 
+def _row(value, fields, what):
+    """Every written field must be there, also one that can be null. Further fields are allowed."""
+    require(isinstance(value, dict) and value.keys() >= set(fields.split()), f"invalid {what}")
+
+
 def _origin(value):
-    require(isinstance(value, dict) and all(_text(value.get(name)) for name in ("common", "scope", "taskId", "environment"))
-            and _text(value.get("groupId"), null=True) and _text(value.get("slot"), null=True)
+    _row(value, "common scope taskId environment groupId slot", "origin")
+    require(all(_text(value[name]) for name in ("common", "scope", "taskId", "environment"))
+            and _text(value["groupId"], null=True) and _text(value["slot"], null=True)
             and (value["groupId"] is None) == (value["slot"] is None), "invalid origin")
 
 
 def _work(row):
-    _origin(row.get("origin"))
-    require(_number(row.get("sequence"), 1) and _text(row.get("mode")) and _text(row.get("operation"))
-            and _text(row.get("project")) and (row.get("stage") is None or _number(row["stage"], 1)), "invalid work")
+    _row(row, "origin project mode operation stage ref sequence", "work")
+    _origin(row["origin"])
+    _row(row["ref"], "commandId request receipt", "ref")
+    require(_number(row["sequence"], 1) and _text(row["mode"]) and _text(row["operation"]) and _text(row["project"])
+            and (row["stage"] is None or _number(row["stage"], 1)), "invalid work")
+    require(all(_text(row["ref"][name], null=True) for name in ("commandId", "request", "receipt")), "invalid ref")
 
 
 def _ticket(row, last):
     _work(row)
-    offer, ref = row.get("offer"), row.get("ref")
-    require(_text(row.get("ticketId")) and row["sequence"] <= last and isinstance(ref, dict)
-            and all(_text(ref.get(name), null=True) for name in ("commandId", "request", "receipt")), "invalid ticket")
-    require(all(_number(row.get(name)) for name in ("deferUntil", "deferrals", "unanswered"))
-            and _text(row.get("escalate"), null=True) and type(row.get("unreachable")) is bool, "invalid deferral")
-    require(offer is None or isinstance(offer, dict) and _text(offer.get("offerId")) and _number(offer.get("at")),
-            "invalid offer")
+    _row(row, "ticketId offer createdAt deferUntil deferrals unanswered escalate unreachable", "ticket")
+    require(_text(row["ticketId"]) and row["sequence"] <= last, "invalid ticket")
+    require(all(_number(row[name]) for name in ("deferUntil", "deferrals", "unanswered"))
+            and _text(row["escalate"], null=True) and type(row["unreachable"]) is bool, "invalid deferral")
+    if row["offer"] is not None:
+        _row(row["offer"], "offerId at", "offer")
+        require(_text(row["offer"]["offerId"]) and _number(row["offer"]["at"]), "invalid offer")
 
 
 def _lease(row, registry):
     _work(row)
-    require(_text(row.get("admissionId")) and row.get("state") in STATES and _number(row.get("revision"), 1)
-            and row.get("generation") == registry["generation"] and row["sequence"] <= registry["sequence"], "invalid lease")
-    require(all(_text(row.get(name), null=True) for name in ("request", "threadId", "runId"))
-            and all(type(row.get(name)) is bool for name in ("suspect", "orphan", "excess"))
-            and _number(row.get("attentionAt")), "invalid lease facts")
-    commands = row.get("commands")
-    require(isinstance(commands, list) and all(
-        isinstance(item, dict) and _text(item.get("commandId")) and _text(item.get("operation"))
-        and _text(item.get("marker"), null=True) and _text(item.get("sender"), null=True)
-        and type(item.get("pending")) is bool for item in commands), "invalid lease commands")
-    require(row["request"] is not None or commands, "a lease without a request")
-    require((row["state"] == "reserved") == (row.get("ticket") is not None), "invalid reservation")
+    _row(row, "admissionId revision generation state request threadId runId commands suspect orphan excess reservedAt "
+              "attentionAt ticket", "lease")
+    require(_text(row["admissionId"]) and row["state"] in STATES and _number(row["revision"], 1)
+            and row["generation"] == registry["generation"] and row["sequence"] <= registry["sequence"], "invalid lease")
+    require(all(_text(row[name], null=True) for name in ("request", "threadId", "runId"))
+            and all(type(row[name]) is bool for name in ("suspect", "orphan", "excess"))
+            and _number(row["attentionAt"]), "invalid lease facts")
+    require(isinstance(row["commands"], list), "invalid lease commands")
+    for item in row["commands"]:
+        _row(item, "commandId operation marker sender pending", "lease command")
+        require(_text(item["commandId"]) and _text(item["operation"]) and _text(item["marker"], null=True)
+                and _text(item["sender"], null=True) and type(item["pending"]) is bool, "invalid lease command")
+    require(row["request"] is not None or row["commands"], "a lease without a request")
+    require((row["state"] == "reserved") == (row["ticket"] is not None), "invalid reservation")
     if row["ticket"] is not None:
+        _row(row["ticket"], "waited", "reservation")
         _ticket(row["ticket"], registry["sequence"])
 
 
@@ -117,18 +129,20 @@ def check(registry):
             and len({task_of(row) for row in registry["leases"]}) == len(leases), "a task holds two places")
     offers = {row["offer"]["offerId"]: row["ticketId"] for row in registry["tickets"] if row["offer"]}
     for row in registry["wakes"]:
-        _origin(row.get("origin"))
-        require(_text(row.get("wakeId")) and row.get("kind") in ("offer", "attention")
-                and _text(row.get("ackedBy"), null=True) and _text(row.get("reason"), null=True), "invalid wake")
-        if row.get("offerId") is not None:
-            require(offers.get(row["offerId"]) == row.get("ticketId"), "a wake without its offer")
+        _row(row, "wakeId kind reason offerId ticketId admissionId origin ackedBy", "wake")
+        _origin(row["origin"])
+        require(_text(row["wakeId"]) and row["kind"] in ("offer", "attention")
+                and _text(row["ackedBy"], null=True) and _text(row["reason"], null=True), "invalid wake")
+        if row["offerId"] is not None:
+            require(offers.get(row["offerId"]) == row["ticketId"], "a wake without its offer")
         else:
-            require(row.get("admissionId") in leases, "a wake without its lease")
+            require(row["admissionId"] in leases, "a wake without its lease")
     _unique(registry["wakes"], "wakeId")
     for row in registry["ended"]:
-        _origin(row.get("origin"))
-        require(_text(row.get("admissionId")) and _text(row.get("request"), null=True)
-                and isinstance(row.get("commands"), list) and all(_text(item) for item in row["commands"]), "invalid end")
+        _row(row, "admissionId origin request commands", "end")
+        _origin(row["origin"])
+        require(_text(row["admissionId"]) and _text(row["request"], null=True)
+                and isinstance(row["commands"], list) and all(_text(item) for item in row["commands"]), "invalid end")
     return registry
 
 
@@ -173,7 +187,7 @@ def _single(directory, name):
         links = os.stat(name, dir_fd=directory.fd, follow_symlinks=False).st_nlink
     except FileNotFoundError:
         return
-    if links != 1:
+    if links > 1:  # A file that was replaced just now can show 0 on macOS.
         raise UnsafeLocation(f"{name} has another link")
 
 
