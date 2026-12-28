@@ -17,7 +17,6 @@ import tempfile
 import time
 from uuid import uuid4
 
-from buildoutputs import detect, shell
 from communication.contracts import ROOT, decode, encode, require
 from communication.state import common, git, project_key
 from policy import invocation_error
@@ -2575,9 +2574,14 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, 
     )
 
 
+# The keywords of buildoutputs.detect. The hook loads that package only for a command with one of them.
+BUILD_KEYWORDS = ("xcodebuild", "-derivedDataPath", "--build-path", "--scratch-path", "--output-dir")
+
+
 def _build_segments(command, cwd, places, ctx_for):
     """What the build output observer reads of a command text or a list of arguments. It has its own reader, because
     `expand_commands` also finds what only might run."""
+    from buildoutputs import shell
     peel = functools.partial(invocation_error.peel_command_wrappers, peel_xcrun_exec_flags=True)
     found = []
     for words, directory, is_certain in shell.read(command, os.path.abspath(cwd), peel):
@@ -2614,7 +2618,7 @@ def evaluate_command(command, cwd, trace=None):
 
     # Only for the build output observer. Callers remove this key from what they print.
     builds = {}
-    if detect.may_build(command):
+    if any(word in command for word in BUILD_KEYWORDS):
         try:
             builds["buildSegments"] = _build_segments(command, cwd, _places(expanded, cwd), ctx_for)
         except Exception:   # What only the observer reads never changes the decision.

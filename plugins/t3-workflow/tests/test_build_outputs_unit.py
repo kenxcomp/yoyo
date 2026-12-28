@@ -2154,6 +2154,15 @@ class HookTests(Fixture):
         self.gate("run", "--cwd", str(other), "--", "swift", "build", "--build-path", "rel")
         self.assertEqual((len(self.rows()), self.rows(other)[0]["path"]), (1, str(other / "rel")))
 
+    def test_package_is_loaded_only_for_a_build(self):
+        self.assertEqual(test_gate.BUILD_KEYWORDS, detect.KEYWORDS)
+        code = ("import sys; from policy import test_gate; test_gate.evaluate_command(sys.argv[1], sys.argv[2]); "
+                "print('buildoutputs' in sys.modules)")
+        for command, is_loaded in (("git push", "False"), ("swift build --build-path x", "True")):
+            proc = subprocess.run([sys.executable, "-B", "-c", code, command, str(self.worktree)], cwd=ROOT,
+                                  capture_output=True, text=True, check=True)
+            self.assertEqual(proc.stdout.strip(), is_loaded)
+
     def test_completed_host(self):
         self.edit(lambda data: data.update(stage="completed"))
         self.assertEqual(len(self.observe(f"swift build --build-path {self.tmp}/a")[0]), 1)

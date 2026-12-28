@@ -36,10 +36,6 @@ class Observation:
     role: object = None
 
 
-def may_build(command):
-    return any(word in command for word in KEYWORDS)
-
-
 def _values(arguments, flag):
     """[(value, is literal)] of a flag. Only a flag with two dashes takes the form with `=`."""
     found = []

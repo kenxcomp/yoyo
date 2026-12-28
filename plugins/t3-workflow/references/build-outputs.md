@@ -141,3 +141,7 @@ A finding is `{"code", "path", "allocatedBytes", "complete", "next"}`. `allocate
 `complete` is `false`, and `totals.partial` is `true`, if a size is a lower bound or if a record, folder or build root could not be read, so that rows can be missing. `notes` names each of them. Other notes are only information, for example about a worktree without a workflow state.
 
 Sizes are allocated blocks. A row with `complete: false` is a lower bound. Files that share blocks (APFS clones) are counted fully, so deleting them can free less.
+
+## 7. Return to an older version
+
+`init` writes `buildRootId` into every new state. A version of the plugin without this feature refuses a state or receipt that has one of the new keys. It loses no data, but every command for such a task stops with an error. So a return to such a version is not supported while a task, or a settled receipt that a retirement still needs, has these keys. To stop only the registration, remove the two calls of `_record_builds` in `scripts/t3-test-gate.py`. States and receipts then stay valid.
