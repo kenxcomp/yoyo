@@ -633,10 +633,20 @@ class Retry(Bridge, SidebarFixture):
         self.pend(name, writeStarted=False)
         self.git("checkout", "-q", "--", "a.txt")
         self.git("worktree", "remove", "--force", str(self.folder(name)))
-        params, given = self.prepare(name, "resume")
-        self.assertIsNone(given["preview"]["candidateEdited"])
-        self.done(self.confirm(params, given))
-        self.assertEqual((self.repo / "a.txt").read_text(), "one\nresult 0\n")
+        # The owner needs no folder to resume from the pinned result.
+        for replace in (lambda folder: None, lambda folder: folder.write_text("a file"),
+                        lambda folder: folder.symlink_to("nowhere")):
+            replace(self.folder(name))
+            params, given = self.prepare(name, "resume")
+            self.assertIsNone(given["preview"]["candidateEdited"])
+            self.done(self.confirm(params, given))
+            self.assertEqual((self.repo / "a.txt").read_text(), "one\nresult 0\n")
+            self.drop_backups()
+            name = self.session()
+            self.pend(name, writeStarted=False)
+            self.git("checkout", "-q", "--", "a.txt")
+            self.git("worktree", "remove", "--force", str(self.folder(name)))
+        self.done(self.adopt(name, "cancel"))
         self.drop_backups()
         name = self.session()
         with patch.object(RetryStore, "cleanup_session_worktrees", side_effect=OSError):
@@ -669,6 +679,23 @@ class Retry(Bridge, SidebarFixture):
             if undo:
                 undo()
                 self.assertIs(edited(), False)
+
+    def test_a_staged_edit_counts_and_a_removed_folder_is_unknown(self):
+        name = self.session()
+        tracked = self.folder(name) / "a.txt"
+        self.pend(name, writeStarted=True)
+        pinned = tracked.read_text()
+        tracked.write_text("staged\n")
+        self.run_process(["git", "add", "a.txt"], tracked.parent)
+        tracked.write_text(pinned)
+        self.assertIs(self.prepare(name, "finalize")[1]["preview"]["candidateEdited"], True)
+        self.run_process(["git", "reset", "-q"], tracked.parent)
+        self.assertIs(self.prepare(name, "finalize")[1]["preview"]["candidateEdited"], False)
+        data = self.store.load()
+        row = next(row for row in data["sessions"] if row["id"] == name)
+        row["candidates"][0]["worktreePath"] = ""
+        self.store._write(data)
+        self.assertIsNone(self.prepare(name, "finalize")[1]["preview"]["candidateEdited"])
 
     def unborn(self):
         """This fixture in a repository without a commit."""
@@ -1111,7 +1138,10 @@ class Groups(Bridge, RetirementFixture):
                 if name == "staged":
                     self.assertEqual(self.board(name, tier, stage=2), "implement done current open open")
                     self.assertEqual(self.board(name, tier, stage=3), "review done done current open")
-                self.assertEqual(self.board(name, tier, stage=3 if name == "staged" else 1, **done), published)
+                last = 3 if name == "staged" else 1
+                self.assertEqual(self.board(name, tier, stage=last, event="task.completed"),
+                                 published.removesuffix("current") + "done")
+                self.assertEqual(self.board(name, tier, stage=last, **done), published)
 
     def test_a_merge_proves_only_what_its_path_records(self):
         for flow, stage, merged, cleanup in (

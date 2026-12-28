@@ -139,10 +139,20 @@ def files(store, session, candidate):
 
 
 def edited(path, pinned):
-    """Whether a candidate differs from its pinned result, or None if its folder cannot be read."""
+    """Whether the files or the index of a candidate differ from its pinned result, or None if it cannot be read."""
+    if not pinned:
+        return False
+    if not path:
+        return None
     try:
-        return bool(pinned and path and live(path, pinned))
-    except (ValueError, OSError):
+        if live(path, pinned):
+            return True
+        saved = snapshots.index_tree_sha_of(path, pinned)
+        with _index(path) as env:
+            # As in the owner, a result without a saved index counts as edited.
+            return not saved or gitfacts.git(path, "diff", "--cached", "--quiet", "--ignore-submodules=none", saved,
+                                             ok=(0, 1), env=env)[0] == 1
+    except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired):
         return None
 
 

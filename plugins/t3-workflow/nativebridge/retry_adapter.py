@@ -195,8 +195,8 @@ def prepare(service, call):
         files = candidate_files.changes(store.repo, session["snapshotSha"], pinned) if pinned else (
             candidate_files.live(path, session["snapshotSha"]))
         edited = candidate_files.edited(path, pinned)
-        # The owner saves the folder again before it resumes. It would fail and drop its pending record.
-        require(kind != "resume" or edited is not None or not path or not os.path.lexists(path), "unreadable winner")
+        # The owner saves an existing folder again before it resumes. It would fail and drop its pending record.
+        require(kind != "resume" or edited is not None or not path or not os.path.isdir(path), "unreadable winner")
     except (ValueError, OSError):
         raise Refused("owner_refused", data={"reason": "the candidate or the checkout cannot be read"}) from None
     return expected, {

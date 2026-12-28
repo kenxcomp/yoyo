@@ -39,12 +39,14 @@ def _steps(use, published, merged):
     """(phase, steps) from the execution path and the recorded milestones. A step that nothing proves stays unknown."""
     flow, stage, direct = use.flow, use.task.get("stage"), use.flow.get("direct") is True
     # A direct or Standard task implements in its only stage, and no plan step is recorded for it.
-    single, delivered = direct or "standard" in flow, bool(published or merged)
+    single, completed = direct or "standard" in flow, flow.get("event") == "task.completed"
+    delivered = bool(published or merged or completed)
     at = 3 if delivered or use.intent else None if stage not in (1, 2, 3) else 1 if single else stage - 1
     # Only a dispatched stage proves the ones before it. `verify_success` needs a review for all but direct tasks.
     staged = flow.get("authorized") is True and not single
-    proven = (staged, staged or delivered, staged or bool(published or merged and flow) and not direct)
-    ended = use.intent.get("settled") or use.task.get("status") == "settled"
+    proven = (staged, staged or delivered, staged or bool(published or completed or merged and flow) and not direct)
+    # A task that ends without a PR has nothing left to deliver.
+    ended = use.intent.get("settled") or use.task.get("status") == "settled" or completed and not published
 
     def state(number):
         if at is None:
