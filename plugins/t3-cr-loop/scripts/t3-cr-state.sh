@@ -1998,6 +1998,21 @@ routine_ready() {
   esac
 }
 
+# `finish` lists in lowered_evidence, as head@base, the reviewed commits whose
+# evidence contains a P2 that it lowered to P3. An entry stays while a streak, a
+# recorded convergence or an undecided round still rests on it.
+rests_on_lowered_evidence() {
+  _rl_list=" $(sget lowered_evidence) "
+  [ "$_rl_list" != "  " ] || return 1
+  for _rl_ref in last_clean_head:last_clean_base_sha last_reviewed_head:last_reviewed_base_sha \
+      base_converged_head:base_converged_base_sha post_rebase_confirmed_head:post_rebase_confirmed_base_sha \
+      risk_pending_prev_bch:risk_pending_prev_bcb p1_appeal_pending_prev_bch:p1_appeal_pending_prev_bcb \
+      dispute_pending_prev_bch:dispute_pending_prev_bcb; do
+    case "$_rl_list" in *" $(sget "${_rl_ref%%:*}")@$(sget "${_rl_ref#*:}") "*) return 0 ;; esac
+  done
+  return 1
+}
+
 # ----------------------------------------------------------- subcommands ----
 
 cmd_init() {
@@ -2051,6 +2066,26 @@ cmd_init() {
       set -- "$@" "routine_review=1"
     fi
     if [ "$_init_clear_rpi" -eq 1 ]; then set -- "$@" "reset_pending_init="; fi
+    # Another tier does not lower findings about tests, so it needs fresh rounds.
+    # Drop everything that counts the old ones as clean, or could do so by a later
+    # decision (accept-risk, downgrade-p1, adjudicate-scope, ack-rules).
+    if [ -n "$tier_set" ] && [ "$tier_set" != ui-light ] && rests_on_lowered_evidence; then
+      # The dropped convergence of this HEAD had closed its cycle. The new rounds
+      # continue that cycle, as after a dirty confirmation of a routine upgrade.
+      _init_head=$(git rev-parse HEAD) || die "init: cannot resolve HEAD"
+      _init_done=$(snum cycles_completed)
+      if [ "$(is_cycle_open)" = 0 ] && [ "$_init_done" -gt 0 ] && [ -n "$(sget base_converged_head)" ] &&
+         { [ "$(sget base_converged_head)" = "$_init_head" ] || [ "$(sget post_rebase_confirmed_head)" = "$_init_head" ]; }; then
+        set -- "$@" "cycle_open=1" "cycles_completed=$(( _init_done - 1 ))"
+      fi
+      set -- "$@" "lowered_evidence=" "routine_basis=" "routine_local_parent=" \
+        "clean_streak=0" "last_clean_head=" "last_clean_base_sha=" "last_clean_skip_p3=" "last_clean_mode=" "last_clean_purpose=" \
+        "base_converged_head=" "base_converged_base_sha=" "base_converged_skip_p3=" "base_converged_round=" \
+        "post_rebase_confirmed_head=" "post_rebase_confirmed_base_sha=" "post_rebase_confirmed_skip_p3=" "post_rebase_confirmed_round=" \
+        "risk_confirm_head=" "risk_confirm_base_sha=" "risk_confirm_skip_p3=" \
+        "risk_pending_fp=" "risk_pending_mandatory=" "p1_appeal_pending_fp=" "dispute_pending_fp=" \
+        "rules_pending_fp=" "rules_pending_verdict="
+    fi
     build_state_file "$stmp" "$@"
     mv "$stmp" "$STATE" || { rm -f "$stmp"; die "init: failed saving branch settings"; }
   fi
@@ -3822,16 +3857,19 @@ cmd_finish() {
     p1_appeal_classes="$bp1"
   fi
 
+  kept_clean=""  # head@base of an earlier streak that this round leaves standing
   case "$verdict" in
     clean|p3-only)
       if [ "$reviewed" = "$new_lch" ] && [ "$rbase" = "$new_lcb" ] && [ "$SKIP_P3" = "$new_lcp" ]; then
         new_cs=$(( new_cs + 1 ))
+        kept_clean="$reviewed@$rbase"
       else
         new_cs=1
       fi
       new_lch="$reviewed"; new_lcb="$rbase"; new_lcp="$SKIP_P3"; new_lcm="$mode"; new_lcpurp="$purpose"
       ;;
     needs-human)
+      kept_clean="$new_lch@$new_lcb"
       rp_fp="$rules_fp"; rp_verdict="needs-human"; rp_round="$n"
       rp_head="$reviewed"; rp_base="$rbase"; rp_p3="$SKIP_P3"; rp_mode="$mode"; rp_purpose="$purpose"
       rp_tf="$cur_tf"; rp_hm="$cur_hm"
@@ -4002,7 +4040,19 @@ cmd_finish() {
   if [ "$routine_basis" = local-impact ]; then
     printf '  Local impact and focused checks: %s\n' "$local_impact" >> "$tx_dir/ledger.full" || die "cannot record local impact"
   fi
+  # See rests_on_lowered_evidence. Every verdict counts, since a person can still turn
+  # a dirty or needs-human round into a clean one. A local fix also rests on its parent.
+  old_lowered=" $(sget lowered_evidence) "; new_lowered=""
+  [ -z "$reclassified" ] || new_lowered="$reviewed@$rbase"
+  if [ "$routine_basis" = local-impact ]; then
+    case "$old_lowered" in *" $(sget routine_local_parent)@$rbase "*) new_lowered="$reviewed@$rbase" ;; esac
+  fi
+  for ref in "$kept_clean" "$new_bch@$new_bcb" "$new_prh@$new_prb" "$rk_pbch@$rk_pbcb" "$p1a_pbch@$p1a_pbcb" "$disp_pbch@$disp_pbcb"; do
+    case "$old_lowered" in *" $ref "*) ;; *) continue ;; esac
+    case " $new_lowered " in *" $ref "*) ;; *) new_lowered="${new_lowered:+$new_lowered }$ref" ;; esac
+  done
   build_state_file "$tx_dir/state.full" \
+    "lowered_evidence=$new_lowered" \
     "routine_basis=$routine_basis" "routine_local_parent=$local_parent" \
     "next_class_id=$new_next_id" \
     "rounds_total=$new_rounds_total" \

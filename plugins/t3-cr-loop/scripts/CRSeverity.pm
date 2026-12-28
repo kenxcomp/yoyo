@@ -67,22 +67,85 @@ my @CONTRADICTION = (
     qr/\b$ABSENT (?:\w+ )?tests? (?:for|covers?|verif\w+|exercises?|checks?|proves?)\b(?!$NEAR{0,20}\b$SYNTHETIC\b)/i,
 );
 
-# The word list above cannot know every product defect. So each clause of the
-# claim must itself be about tests, apart from fillers and at most this many words.
-my %SPARE_WORDS = (title => 2, pattern => 0, still_wrong => 2, fix => 1);
-my $CLAUSE_END  = qr/[,;:.!?](?=\s|\z)|[()\x{2013}\x{2014}]|\s-+\s|\b(?:and|but|while|so|which|that|because|although|whereas|when|if|hence|thus|since|then|therefore)\b/i;
+# The word list above cannot know every product defect. So title, pattern and
+# still_wrong are split into clauses, and each clause must be about tests alone:
+# at most this many words may be neither test vocabulary nor fillers.
+my %SPARE_WORDS   = (title => 2, pattern => 0, still_wrong => 2);  # no clause names a test
+my $SPARE_IN_TEST = 2;                                             # the clause names one
 my $ABOUT_TESTS = qr/\b(?:tests?|testing|assert\w*|snapshots?|mutation)\b/i;
+my $CLAUSE_END  = qr/[,;:.!?](?=\s|\z)|[()\x{2013}\x{2014}]|\s-+\s|\b(?:and|but|while|as|so|which|that|because|although|though|unless|until|where|whereas|when|if|hence|thus|since|then|therefore)\b/i;
+# What a test reveals, hides or contains is a claim of its own.
+my $REVEALS     = qr/\b(?:show(?:s|ed|ing)?|reveal(?:s|ed|ing)?|demonstrat(?:es?|ed|ing)|report(?:s|ed|ing)?|captur(?:es?|ed|ing)|notic(?:es?|ed|ing)|detect(?:s|ed|ing)?|catch(?:es|ing)?|caught|hid(?:es?|ing)?|mask(?:s|ed|ing)?|miss(?:es|ed)?|conceal(?:s|ed|ing)?|has|have|contains?)\b/i;
 my $FILLER      = qr/\b(?:an?|the|this|it|there|is|are|was|has|have|with|causes?|still|again|yet|also|too)\b/i;
+my $LINK        = qr/\b(?:of|for|on|in|at|to|from|by|its|only|just|any|be|does|do|same|now|remains?)\b/i;
+my $TEST_TALK   = qr/$ABOUT_TESTS|\b(?:$WEAK|$SYNTHETIC|$OBSOLETE|$UI_TEST|proof|evidence|recorded|provided|cycles?|cases?|edge|files?|functions?|methods?|suites?|names?|naming|style|formatting|conventions?|unclear|misleading|inconsistent|confusing|overly|do(?:es)? not follow|follows?|not (?:strict|specific|precise|changed|updated|tightened|renamed|removed)|violates?|differs?|accepts?|expects?|assumes?|depends?|relies|rely|compares?|checks?|describes?|matches|uses?|environment|locale|time ?zone|terminal|shell|screen size|fonts?)\b|\b$ABSENT\b(?=$NEAR{0,20}(?:$ABOUT_TESTS|\b$SYNTHETIC\b))/i;
+my $NEGATION    = qr/\b(?:not?|never|nothing|cannot|missing|lacks?|absent|without)\b|n't\b/i;
+# "in the snapshot test": where something was seen, not what is wrong.
+my $SEEN_IN     = qr/\b(?:in|on|with|under|during|by|from|at|via)\b(?:(?!\b(?:in|on|with|under|during|by|from|at|via)\b)$NEAR){0,40}?$ABOUT_TESTS(?:\s+$ABOUT_TESTS)*/i;
+
+sub words { return scalar(() = $_[0] =~ /[\w']+/g) }
 
 sub other_claim {
     my ($text, $spare) = @_;
-    for my $clause (split $CLAUSE_END, $text) {
-        next if $clause =~ $ABOUT_TESTS;
-        $clause =~ s/$FILLER//g;
-        my @words = $clause =~ /([\w']+)/g;
-        return 1 if @words > $spare || $clause =~ /\b(?:not?|never|nothing|cannot)\b|n't\b/i;
+    # A neutral label such as "Panel label" is no addition to a claim about tests.
+    $spare = 0 if $text =~ $ABOUT_TESTS || $text =~ $REVEALS;
+    $text =~ s{\S*/\S*|\b[\w-]+\.[a-z]\w*(?::\d\S*)?}{ }gi;  # names_other_file judges these
+    for my $clause (split /$REVEALS|\b(?:$WEAK|enough) to\b|$CLAUSE_END/, $text) {
+        if ($clause !~ $ABOUT_TESTS) {
+            $clause =~ s/$FILLER//g;
+            return 1 if words($clause) > $spare || $clause =~ $NEGATION;
+            next;
+        }
+        # An unknown word right after the test is what the test or the product does.
+        while ($clause =~ /$ABOUT_TESTS\s+(?=([\w']+))/g) {
+            return 1 unless substr($clause, pos $clause) =~ /\A(?:$FILLER|$LINK|$TEST_TALK|not\b)/;
+        }
+        (my $claim = $clause) =~ s/$SEEN_IN/ /g;
+        my $allowed = $claim =~ $ABOUT_TESTS ? $SPARE_IN_TEST : 0;
+        $claim = $clause if $allowed;
+        s/$TEST_TALK/ /g, s/$FILLER|$LINK/ /g for $claim;
+        return 1 if words($claim) > $allowed || $claim =~ $NEGATION;
     }
     return 0;
+}
+
+# fix and prevent say what to do, so a clause may also ask to keep or use
+# existing checks, or name the review process. Other work is a product change.
+my %SPARE_IN_REMEDY = (fix => 1, prevent => 2);
+my $KEEP   = qr/(?:please\s+)?(?:keep|retain|preserve|maintain|reuse|use|rely on)\b/i;
+my $CHECKS = qr/(?:(?:visual|screenshot|snapshot) (?:verification|checks?|review|evidence|inspection|comparisons?)|tests?|snapshots?|screenshots?|coverage)\b/i;
+my $PROCESS = qr/\b(?:naming|conventions?|style guide|review|reviewers?|checklist|comparisons?|lint)\b/i;
+
+sub keeps_checks {
+    my ($clause) = @_;
+    my ($which, $rest) = $clause =~ /\A\s*$KEEP(.*?)\b$CHECKS(?:\s+$CHECKS)*(.*)\z/s or return 0;
+    return 0 unless $rest =~ /\A\s*(?:(?:of|for|from|in|on)\b(?!$NEAR*\bto\b).*)?\z/s;
+    s/$FILLER|\b(?:existing|current|snapshot|screenshot|visual|test)\b/ /gi for $which, $rest;
+    return words($which) <= 1 && words($rest) <= 2;
+}
+
+sub other_work {
+    my ($field, $text) = @_;
+    for my $clause (split $CLAUSE_END, $text) {
+        next if $clause =~ $ABOUT_TESTS || keeps_checks($clause);
+        next if $field eq 'prevent' && $clause =~ $PROCESS;
+        $clause =~ s/$TEST_TALK/ /g if $field eq 'prevent';
+        $clause =~ s/$FILLER//g;
+        return 1 if words($clause) > $SPARE_IN_REMEDY{$field} || $clause =~ $NEGATION;
+    }
+    return 0;
+}
+
+# "Keep snapshot coverage" reports no gap. Only the word itself is dropped, and
+# only from a sentence that states no lack, so the other checks still see the rest.
+sub without_kept_coverage {
+    my ($text) = @_;
+    return join '', map {
+        my $sentence = $_;
+        $sentence =~ s/(\b$KEEP$NEAR{0,40}?)(?<![.\/-])\bcoverage\b(?![.\/-]\w)/$1/gi
+            unless $sentence =~ /$NEGATION|\b(?:gaps?|omit\w*|lacking)\b/i;
+        $sentence;
+    } split /(?<=[.;!?])(?=\s)/, $text;
 }
 
 sub test_file {
@@ -163,6 +226,10 @@ sub concerns_tests_alone {
     my @forms = map { @{$CONCERN{$_}} } defined $kind ? $kind : sort keys %CONCERN;
     return 0 unless grep { my $form = $_; $text{title} =~ $form || $text{pattern} =~ $form } @forms;
     return 0 if grep { other_claim($text{$_}, $SPARE_WORDS{$_}) } keys %SPARE_WORDS;
+    for my $field (keys %SPARE_IN_REMEDY) {
+        return 0 if other_work($field, $text{$field});
+        $text{$field} = without_kept_coverage($text{$field});
+    }
     for my $prose (values %text) {
         return 0 if grep { $prose =~ $_ } @CONTRADICTION;
         return 0 if names_other_file($tree, $prose);

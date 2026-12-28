@@ -96,7 +96,8 @@ Classify each part of a change by what it can break, not by its size or folder.
 A change that removes or redesigns UI lists every layout, pixel or snapshot test of
 the old UI in its plan. Each entry has an owner, one of `remove`, `rewrite` or `keep`,
 and a reason. For example, `PanelLayoutTests/oldSidebar`, owner Red, `remove`, the
-sidebar is gone. The listed tests change in the same change as the UI. A test of
+sidebar is gone. Entries marked `remove` or `rewrite` change together with the UI.
+Entries marked `keep` stay and still pass. Calibration checks each entry. A test of
 behavior that survives is never removed with them: keep it, or rewrite it against
 the new UI. Red owns integration entries and Blue owns unit entries.
 

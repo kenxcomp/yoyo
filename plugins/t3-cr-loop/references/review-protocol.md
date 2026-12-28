@@ -74,6 +74,7 @@ Knobs: `CR_LOOP_TIER=high-risk|standard|ui-light` (`high-risk`: `ROUND_CAP=3, MA
 - The engine changes no P2 of a round in which any reviewer reported a P0 or P1, dismissed or not. In doubt it keeps P2.
 - `finish` prints the changes as `RECLASSIFIED=[...]`, and the ledger and report show both severities. Report them in Step 9. Slot results and `merged-result.json` keep the original.
 - `prepare` fixes the tier, `CR_LOOP_SKIP_P3` and the limits for the round, so set them before it. To apply an escalation to an open round, run `cancel-round` and prepare again.
+- Record every upgrade from `ui-light` with `init --tier standard|high-risk`. If the clean evidence contains a finding that `finish` lowered, this drops the clean streak, the recorded convergence and undecided rulings of those rounds, and the new tier needs fresh rounds. The same review cycle goes on. An upgrade in the environment or config alone drops nothing.
 - Use `ui-light` when a small direct or TDD-exempt UI polish task gets a CR loop. Never use it for a change to a database, sync, auth, recurrence, persistence, concurrency or a local API.
 
 ---
