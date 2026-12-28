@@ -481,6 +481,142 @@ class SparseUnit(unittest.TestCase):
         self.assertEqual((private.stat().st_gid, self.modes("private")), (default, {"private": 0o700}))
         self.assertEqual((private / "deep/only.txt").read_text(encoding="utf-8"), "base\n")
 
+    def failing_change(self, name, changes, modes, *, made=(), sparse=False):
+        """Set self.repo to a new repository for a change whose write below the read-only zz fails after all others.
+        changes: {path: new text, link target as a Path, or None to delete}. modes: {path: mode} before the adoption.
+        made: directories and ignored files to add before it. sparse: only zz is checked out. Returns (result, base)."""
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory modes")
+        self.addCleanup(os.umask, os.umask(0o022))
+        self.repo = repo = self.make_repo(name)
+        for path in ("private/old.txt", "outer/deep/old.txt", "zz/last.txt"):
+            self.write(repo, path, "base\n")
+        self.commit(repo)
+        base = _git(repo, "rev-parse", "HEAD").stdout.strip()
+        for path in changes:
+            if changes[path] is None or isinstance(changes[path], Path):
+                _git(repo, "rm", "-q", "--ignore-unmatch", path)
+        for path, new in {**changes, "zz/last.txt": "new\n"}.items():
+            if isinstance(new, Path):
+                (repo / path).parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(new, repo / path)
+            elif new is not None:
+                self.write(repo, path, new)
+        result = snap.capture_tree_commit(repo)["snapshotSha"]
+        _git(repo, "reset", "-q", "--hard", base)
+        _git(repo, "clean", "-fdq")
+        if sparse:
+            _git(repo, "sparse-checkout", "set", "zz")
+        for path in made:
+            if path.endswith(".ignored"):
+                self.write(repo, path, "mine\n")
+            else:
+                (repo / path).mkdir(parents=True)
+        for path, mode in {**modes, "zz": 0o555}.items():
+            (repo / path).chmod(mode)
+        self.addCleanup((repo / "zz").chmod, 0o755)
+        return result, base
+
+    def checkout_state(self):
+        return {str(path.relative_to(self.repo)): snap._capture_disk_entry(path)
+                for path in self.repo.rglob("*") if ".git" not in path.relative_to(self.repo).parts}
+
+    def test_failed_write_restores_every_directory_that_git_changed(self):
+        closed, old = {"private": 0o700}, {"private/old.txt": None}
+        nested, nested_old = {"outer": 0o700, "outer/deep": 0o710}, {"outer/deep/old.txt": None}
+        for number, (name, changes, modes, options) in enumerate((
+            ("only file deleted", old, closed, {}),
+            ("only file renamed", {**old, "private/new.txt": "base\n"}, closed, {}),
+            ("only file moved down", {**old, "private/deep/new.txt": "base\n"}, closed, {}),
+            ("only file becomes a link", {"private/old.txt": Path("elsewhere")}, closed, {}),
+            ("nested: deleted", nested_old, nested, {}),
+            ("nested: renamed", {**nested_old, "outer/deep/new.txt": "base\n"}, nested, {}),
+            ("nested: moved up", {**nested_old, "outer/new.txt": "base\n"}, nested, {}),
+            ("replaced by a file", {**old, "private": "new\n"}, closed, {}),
+            ("nested: replaced by a file", {**nested_old, "outer": "new\n"}, nested, {}),
+            ("replaced by a link to its copy",
+             {**nested_old, "copy/old.txt": "base\n", "outer/deep": Path("../copy")}, nested, {}),
+            ("replaced by a link to a differing copy",
+             {**nested_old, "copy/old.txt": "new\n", "outer/deep": Path("../copy")}, nested, {}),
+            ("kept by another file", {**old, "private/new.txt": "base\n"}, closed, {"made": ["private/x.ignored"]}),
+            ("new parent", {"fresh/deep/new.txt": "new\n"}, {}, {}),
+            ("empty parent", {"private/old.txt": "new\n"}, closed, {"made": ["private"], "sparse": True}),
+            ("empty directory at an excluded file", {"private/old.txt": "new\n"}, {**closed, "private/old.txt": 0o700},
+             {"made": ["private/old.txt"], "sparse": True}),
+        )):
+            with self.subTest(name):
+                result, base = self.failing_change(f"change-{number}", changes, modes, **options)
+                before, applied, real = self.checkout_state(), [], snap._run_temp_index_apply
+
+                def apply(*args):
+                    outcome = real(*args)
+                    applied.append(self.checkout_state() != before)
+                    return outcome
+                with patch.object(snap, "_run_temp_index_apply", side_effect=apply):
+                    with self.assertRaisesRegex(snap.AdoptPreMutationError, "rolled back cleanly"):
+                        snap.adopt_worktree(self.repo, result, base, "backup")
+                self.assertEqual(applied, [True])
+                self.assertEqual(self.checkout_state(), before)
+
+    def test_failed_write_keeps_a_remade_directory_closed_without_its_old_owner(self):
+        """The record names another group, so that the test needs no second group. chown fails or has no effect."""
+        for number, error in enumerate((PermissionError("chown"), None)):
+            with self.subTest(error=error):
+                result, base = self.failing_change(
+                    f"owner-{number}", {"private/old.txt": None, "private/new.txt": "new\n"}, {"private": 0o750})
+                parents, restore, seen = snap._parent_entries, snap._restore_disk_entry, []
+
+                def other_group(top, paths):
+                    entries = parents(top, paths)
+                    kind, (uid, gid), mode = entries[b"private"]
+                    return {**entries, b"private": (kind, (uid, gid + 1), mode)}
+
+                def restore_leaf(*args):
+                    seen.append(self.modes("private")["private"])
+                    return restore(*args)
+                with patch.object(snap, "_parent_entries", side_effect=other_group), \
+                        patch.object(snap, "_restore_disk_entry", side_effect=restore_leaf), \
+                        patch.object(snap.os, "chown", side_effect=error) as chown:
+                    self.assert_uncertain(result, base)
+                info = (self.repo / "private").stat()
+                chown.assert_called_once_with(self.repo / "private", info.st_uid, info.st_gid + 1)
+                self.assertEqual(set(seen), {0o700})
+                self.assertEqual(self.modes("private"), {"private": 0o700})
+                self.assertEqual([path.name for path in (self.repo / "private").iterdir()], ["old.txt"])
+                self.assertEqual((self.repo / "private/old.txt").read_text(encoding="utf-8"), "base\n")
+
+    def test_failed_rollback_step_neither_opens_a_directory_nor_writes_through_a_link(self):
+        renamed = {"private/old.txt": None, "private/new.txt": "new\n"}
+
+        def failing(name, path):
+            real = getattr(os, name)
+
+            def action(target, *args, **kwargs):
+                if Path(target) == self.repo / path:
+                    raise PermissionError(name)
+                return real(target, *args, **kwargs)
+            return patch.object(snap.os, name, side_effect=action)
+
+        result, base = self.failing_change("leaf", renamed, {"private": 0o750})
+        with patch.object(snap, "_restore_disk_entry", side_effect=PermissionError("write")):
+            self.assert_uncertain(result, base)
+        self.assertEqual(self.modes("private"), {"private": 0o700})
+
+        # Git made the directory again with 0755. If it cannot be closed, the old file is not written back.
+        result, base = self.failing_change("open", renamed, {"private": 0o700})
+        with failing("chmod", "private"):
+            self.assert_uncertain(result, base)
+        self.assertFalse((self.repo / "private/old.txt").exists())
+
+        elsewhere = self.home / "elsewhere"
+        elsewhere.mkdir()
+        result, base = self.failing_change("link", {"private/old.txt": None, "private": elsewhere}, {"private": 0o700})
+        with failing("unlink", "private"):
+            self.assert_uncertain(result, base)
+        self.assertTrue((self.repo / "private").is_symlink())
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.assertEqual(elsewhere.stat().st_mode & 0o777, 0o755)
+
     def test_failed_write_leaves_another_change_of_a_parent_mode_alone(self):
         result, base = self.private_parents({"private": 0o700})
 

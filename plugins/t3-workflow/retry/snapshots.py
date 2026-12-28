@@ -919,10 +919,14 @@ def _run_temp_index_apply(top, from_sha, to_tree, delta_raw):
         return True, "", []
 
 
+def _parent_dirs(paths):
+    """Return every parent directory of paths, without the top directory."""
+    return {p[:i] for p in paths for i, char in enumerate(p) if char == ord("/")}
+
+
 def _parent_entries(top, paths):
     """Return {parent directory: disk entry} for every parent of paths below top."""
-    parents = {p[:i] for p in paths for i, char in enumerate(p) if char == ord("/")}
-    return {d: _capture_disk_entry(top / os.fsdecode(d)) for d in parents}
+    return {d: _capture_disk_entry(top / os.fsdecode(d)) for d in _parent_dirs(paths)}
 
 
 def _capture_disk_entry(full):
@@ -971,6 +975,89 @@ def _restore_disk_entry(top, rel, entry):
         full.write_bytes(data)
         if mode is not None:
             os.chmod(full, mode)
+
+
+def _emptied_dirs(top, delta_raw, pre_dirs):
+    """Return the directories in pre_dirs that hold nothing except paths which the patch of delta_raw deletes.
+    Git removes such a directory, and makes a new one if the patch also adds a path below it."""
+    # A patch deletes and adds a path whose type changes (T).
+    gone = {p for p, (_m1, m2, _s1, _s2, status) in delta_raw.items() if m2 == "000000" or status == "T"}
+    emptied = set()
+    for d in sorted((d for d, entry in pre_dirs.items() if entry[0] == "dir"), reverse=True):  # deepest first
+        try:
+            names = os.listdir(os.path.join(os.fsencode(top), d))
+        except OSError:
+            continue  # not known to be emptied, so the rollback does not touch it
+        if names and all(d + b"/" + name in gone for name in names):
+            gone.add(d)
+            emptied.add(d)
+    return emptied
+
+
+def _roll_back_write(top, owned, pre_disk, pre_dirs, emptied):
+    """Undo a partial `git apply` and return True iff all targets and their parents are as recorded before it.
+    owned: the changed targets that hold nothing except what Git wrote. pre_disk, pre_dirs: the recorded entries of
+    all targets and of their parents. emptied: from _emptied_dirs."""
+    record, owned = {**pre_dirs, **pre_disk}, set(owned)
+
+    def full(p):
+        return top / os.fsdecode(p)
+
+    def now(p):
+        try:
+            return _capture_disk_entry(full(p))
+        except OSError:
+            return ("unreadable", None, None)
+
+    def attempt(p, action, *args):
+        # Never act through a link, or below a directory that others can still enter. The comparisons report a failure.
+        if all(now(d)[0] == "dir" and d not in exposed for d in _parent_dirs([p])):
+            try:
+                action(*args)
+            except OSError:
+                pass
+
+    # 1. Directories that Git removed, replaced or made again, parents first. They are closed to others until all
+    # below them is back. Any other difference of a directory is not ours, so it stays.
+    kept = _parent_dirs(p for p, entry in pre_disk.items() if entry[0] != "missing" and p not in owned)
+    lost, exposed = set(), set()
+    for d in sorted(p for p, entry in record.items() if entry[0] == "dir"):
+        entry = now(d)
+        if entry[0] == "missing":
+            attempt(d, os.mkdir, full(d), 0o700)
+        elif entry[0] in ("file", "symlink") and d in owned:
+            attempt(d, os.unlink, full(d))
+            attempt(d, os.mkdir, full(d), 0o700)
+        elif entry[0] == "dir" and entry != record[d] and d in emptied and d not in kept:
+            attempt(d, os.chmod, full(d), 0o700)
+        else:
+            continue
+        lost.add(d)
+        kind, _owner, mode = now(d)
+        if kind != "dir" or mode & 0o077:
+            exposed.add(d)
+
+    # 2. Leaves, then new parents, deepest first. A directory that existed before stays, even if it is empty.
+    for p in owned:
+        if record[p][0] != "dir":
+            attempt(p, _restore_disk_entry, top, os.fsdecode(p), record[p])
+    for d in sorted((d for d, entry in pre_dirs.items() if entry[0] == "missing"), reverse=True):
+        attempt(d, os.rmdir, full(d))
+
+    # 3. Owner, group and mode, deepest first, because an old mode can deny access to what is below. A directory stays
+    # closed if anything below it is not as before, or if it does not have its old owner and group.
+    wrong = {p for p, entry in record.items() if p not in lost and now(p) != entry}
+    wrong |= _parent_dirs(wrong)
+    for d in sorted(lost, reverse=True):
+        _kind, owner, mode = record[d]
+        if d not in wrong and now(d)[0] == "dir":
+            if now(d)[1] != owner:
+                attempt(d, os.chown, full(d), *owner)  # before chmod, because it can clear mode bits
+            if now(d)[1] == owner:
+                attempt(d, os.chmod, full(d), mode)
+        if now(d) != record[d]:
+            wrong |= _parent_dirs([d])
+    return all(now(p) == entry for p, entry in record.items())
 
 
 def _disk_entry_matches_target(top, rel, cur, target_mode, target_oid):
@@ -1172,6 +1259,7 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=Non
                 apply_base = _tree_without(top, live_sha, absent)
                 apply_raw = _diff_tree_raw(top, apply_base, final_tree)
 
+            emptied = _emptied_dirs(top, apply_raw, pre_dirs)
             if on_before_apply is not None:
                 on_before_apply()
             applying = True
@@ -1183,9 +1271,13 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=Non
                     )
                 # Inspect actual on-disk state of every target path (raw bytes + POSIX mode); ignore unrelated files.
                 changed_targets = {}
+                replaced = {p for p, pre in pre_disk.items()
+                            if pre[0] == "dir" and _capture_disk_entry(top / os.fsdecode(p))[0] != "dir"}
                 for p, pre in pre_disk.items():
                     rel = p.decode("utf-8", errors="surrogateescape")
-                    cur = _capture_disk_entry(top / rel)
+                    # Below a directory that is now a link, the path reads a file that is not this target.
+                    cur = (("missing", None, None) if replaced & _parent_dirs([p])
+                           else _capture_disk_entry(top / rel))
                     if cur != pre:
                         changed_targets[p] = (rel, pre, cur)
                 if not changed_targets and _parent_entries(top, final_raw) == pre_dirs:
@@ -1204,46 +1296,10 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=Non
                         owned_paths.append(p)
                     else:
                         foreign_targets.append(p)
-                if not foreign_targets:
-                    restore_ok = True
-                    # Git removes a directory with its last file. Create it again without access for others, so that it
-                    # stays private if a later step fails.
-                    lost_dirs = [d for d, (kind, _data, _mode) in _parent_entries(top, final_raw).items()
-                                 if kind == "missing" and pre_dirs[d][0] == "dir"]
-                    for d in sorted(lost_dirs):
-                        try:
-                            os.mkdir(top / os.fsdecode(d), 0o700)
-                        except OSError:
-                            restore_ok = False
-                    for p in owned_paths:
-                        rel = p.decode("utf-8", errors="surrogateescape")
-                        try:
-                            _restore_disk_entry(top, rel, pre_disk[p])
-                            if _capture_disk_entry(top / rel) != pre_disk[p]:
-                                restore_ok = False
-                        except OSError:
-                            restore_ok = False
-                    # Deepest first. A directory that existed before stays, even if it is empty.
-                    for d in sorted((d for d, (kind, _data, _mode) in pre_dirs.items() if kind == "missing"), reverse=True):
-                        try:
-                            os.rmdir(top / os.fsdecode(d))
-                        except OSError:
-                            pass  # the comparison below reports what is left
-                    # After all leaves and deepest first, because an old mode can deny access to what is below.
-                    for d in sorted(lost_dirs, reverse=True):
-                        _kind, (uid, gid), mode = pre_dirs[d]
-                        try:
-                            os.chown(top / os.fsdecode(d), uid, gid)  # first, because it can clear mode bits
-                            os.chmod(top / os.fsdecode(d), mode)
-                        except OSError:
-                            pass  # the comparison below reports the difference
-                    if restore_ok and _parent_entries(top, final_raw) == pre_dirs and all(
-                        _capture_disk_entry(top / p.decode("utf-8", errors="surrogateescape")) == pre_disk[p]
-                        for p in final_raw
-                    ):
-                        raise AdoptPreMutationError(
-                            f"adoption failed mid-write and rolled back cleanly (checkout and index untouched): {err}"
-                        )
+                if not foreign_targets and _roll_back_write(top, owned_paths, pre_disk, pre_dirs, emptied):
+                    raise AdoptPreMutationError(
+                        f"adoption failed mid-write and rolled back cleanly (checkout and index untouched): {err}"
+                    )
                 raise RuntimeError(f"git apply failed mid-write (backup at {backup['gitRef']}): {err}")
     except AdoptPreMutationError:
         if top and created_backup_ref:
