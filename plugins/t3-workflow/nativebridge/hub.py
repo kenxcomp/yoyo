@@ -173,21 +173,29 @@ def _state(active=True):
     return state
 
 
-def _find(state, name):
+def _find(call, kind, state):
+    """The row that the target names by its label or version. The name of an older revision gives `state_changed`."""
     try:
-        return store.find(state, name.partition(":")[0])
+        generation, number, revision = store.parse_label(call.target[kind])
+        found, row = store.find(state, f"{generation}-{number}")
     except (store.Stop, ValueError):
         raise Refused("unknown_target") from None
+    if found != (store.ITEMS if kind == "item" else store.REQUESTS):
+        raise Refused("unknown_target")
+    # A label names its revision only from the second one on.
+    if (revision or 1) != row["rev"]:
+        _changed(state, kind, row)
+    return row
 
 
 def _current(call, kind, state):
     """The row that the target names, in the version that the client has shown."""
-    found, row = _find(state, call.target[kind])
-    if found != (store.ITEMS if kind == "item" else store.REQUESTS):
-        raise Refused("unknown_target")
+    row = _find(call, kind, state)
     version = store.version(state, row)
-    if call.expected != version or call.target[kind] not in (version, version.partition(":")[0]):
+    if call.expected != version:
         _changed(state, kind, row)
+    # Label and version are the same target for a confirmation.
+    call.target[kind] = version
     return row, version
 
 
@@ -281,10 +289,8 @@ def _link(call):
     if call.target:
         kind = _one(call, "item", "request")
         state = _state(active=kind != "item")
-        found, row = _find(state, call.target[kind])
-        source = row["source"] if found == store.ITEMS else row["target"]
-        if found != (store.ITEMS if kind == "item" else store.REQUESTS):
-            raise Refused("unknown_target")
+        row = _find(call, kind, state)
+        source = row["source" if kind == "item" else "target"]
         if source and source["lead"]:
             return operations.instruction("openThread", source["lead"], source["link"])
     registry = _state()["registry"]

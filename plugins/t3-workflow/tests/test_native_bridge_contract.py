@@ -257,6 +257,10 @@ class Messages(unittest.TestCase):
     def test_a_label_after_a_recovery(self):
         said = self.say("show.instruction", self.state(generation=1), {"item": "1-12:1"}, {}, "1-12:1")
         self.assertIn("Show #1-12 r1 [1-12:1, epoch 1-1] in full", said)
+        self.assertEqual(said, self.say("show.instruction", self.state(generation=1), {"item": "#1-12"}, {}, "1-12:1"))
+        said = self.say("continue.instruction", self.state(generation=1), {"request": "#1-13"},
+                        {"branch": "main"}, "1-13:1")
+        self.assertIn("Kerrigan #1-13 r1 [1-13:1, epoch 1-1]", said)
 
     def test_the_other_fixed_messages_are_in_the_code(self):
         # Their values come from group and retry records, which the unit tests build.

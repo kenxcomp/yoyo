@@ -45,11 +45,15 @@ def confirm(lease, call, expected, facts):
 
 
 def consume(lease, call):
-    """Use the confirmation of a call. It works once, also when the call is refused afterwards."""
+    """Use the confirmation of a call. It works once, also when the call is refused afterwards.
+
+    A call that does not fit leaves it usable."""
     if call.confirmation is None:
         raise Refused("confirmation_required")
-    end, bound, facts = lease.confirmations.pop(call.confirmation, (0, None, None))
-    if end <= time.monotonic() or bound != _bound(call, call.expected):
+    end, bound, facts = lease.confirmations.get(call.confirmation, (0, None, None))
+    # Of several fitting calls at the same time, only the one that removes the entry goes on.
+    if end <= time.monotonic() or bound != _bound(call, call.expected) or (
+            lease.confirmations.pop(call.confirmation, None) is None):
         raise Refused("confirmation_invalid")
     return facts
 

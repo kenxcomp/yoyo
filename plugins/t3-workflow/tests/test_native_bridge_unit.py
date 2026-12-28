@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -211,6 +212,49 @@ class Detection(unittest.TestCase):
         self.assertEqual(reason(), "connection_expired")
 
 
+class Confirming(unittest.TestCase):
+    def setUp(self):
+        self.lease = SimpleNamespace(confirmations={})
+        call = SimpleNamespace(module="retry", action="adopt.prepare", target={"threadId": "T1"},
+                               params={"kind": "adopt"}, expected=None)
+        given = operations.confirm(self.lease, call, "state", "facts")
+        self.fields = {**vars(call), "action": "adopt.confirm", "expected": "state", "confirmation": given["id"]}
+
+    def consume(self, **changes):
+        try:
+            return operations.consume(self.lease, SimpleNamespace(**{**self.fields, **changes}))
+        except Refused as exc:
+            return exc.code
+
+    def test_only_a_fitting_attempt_uses_it_up(self):
+        for changes in ({"action": "settle.instruction"}, {"target": {"threadId": "T2"}}, {"params": {"kind": "resume"}},
+                        {"expected": "other"}, {"module": "groups"}):
+            with self.subTest(changes):
+                self.assertEqual(self.consume(**changes), "confirmation_invalid")
+        self.assertEqual([self.consume(), self.consume()], ["facts", "confirmation_invalid"])
+
+    def test_an_expired_one_stays_invalid(self):
+        now = time.monotonic()
+        with patch.object(operations.time, "monotonic", lambda: now + operations.CONFIRM_SECONDS + 1):
+            self.assertEqual(self.consume(), "confirmation_invalid")
+
+    def test_two_fitting_attempts_at_once_have_one_winner(self):
+        both, bound, found = threading.Barrier(2, timeout=5), operations._bound, []
+
+        def meet(*args):
+            # Both attempts have read the confirmation before one of them can remove it.
+            both.wait()
+            return bound(*args)
+
+        with patch.object(operations, "_bound", meet):
+            threads = [threading.Thread(target=lambda: found.append(self.consume())) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(sorted(found), ["confirmation_invalid", "facts"])
+
+
 class Location(SidebarFixture):
     def test_an_unsafe_folder_is_refused_before_anything_is_written(self):
         base = Path.home() / ".config/t3-workflow/native-bridge"
@@ -310,6 +354,19 @@ class Journal(Bridge, SidebarFixture):
             paths.close(folder)
             found = self.done(self.call("GET", f"/v1/operations/{operation}"), state)
             self.assertEqual(found["error"] and found["error"]["code"], None if state == "completed" else "interrupted")
+
+    def test_only_a_null_frontend_counts_as_none(self):
+        settings = Path(os.environ["T3CODE_HOME"], "userdata/desktop-settings.json")
+        for value, code in ((None, "frontend_not_configured"), (False, "frontend_changed"), ({}, "frontend_changed")):
+            with self.subTest(value):
+                settings.write_text(json.dumps({"customFrontend": value}))
+                with self.assertRaises(Refused) as caught:
+                    self.service._issue({"consumerId": "consumer-1",
+                                         "contractVersion": 1, "frontendDigest": FRONT})
+                self.assertEqual(caught.exception.code, code)
+                with patch.object(capability, "runtime", return_value="0.1.17"):
+                    self.assertEqual(capability.detect(self.gate)["reason"], (
+                        "frontend_unknown" if value is not None else code))
 
     def test_no_secret_reaches_a_file(self):
         self.done(self.save())
@@ -434,6 +491,7 @@ class Retry(Bridge, SidebarFixture):
         self.refused(self.write("adopt.confirm", params, given["expected"]), "confirmation_required")
         self.refused(self.write("adopt.confirm", {**params, "keepOthers": False}, given["expected"], confirmation=used),
                      "confirmation_invalid")
+        self.done(self.write("adopt.confirm", params, given["expected"], confirmation=used))
         self.refused(self.write("adopt.confirm", params, given["expected"], confirmation=used), "confirmation_invalid")
 
     def test_a_change_after_the_preview_stops_the_adoption(self):
@@ -598,6 +656,30 @@ class Audit(Bridge, Sandbox):
         answer = self.call("GET", f"/v1/audit?session={self.category()[0]['session']}")
         self.refused(answer, "unknown_target", 404)
 
+    def test_a_scoped_session_is_apart_from_the_repository(self):
+        scoped = self.enable("--scope", "Sample scope")
+        self.decision(scoped, extra=("--scope", "Sample scope"))
+        self.assertEqual([row["sessionId"] for row in self.shown()["sessions"]], [self.sid])
+        row, = self.get("audit")["data"]["sessions"]
+        self.assertEqual((row["sessionId"], row["scopeLabel"]), (scoped, "Sample scope"))
+        handle = row["session"]
+        self.refused(self.call("GET", f"/v1/audit?checkoutId={self.checkout_id}&session={handle}"), "unknown_target", 404)
+
+        def category():
+            return self.get("audit", session=handle)["data"]["selected"]["categories"][0]
+
+        row, target = category(), {**self.target, "session": handle}
+        params = {"category": row["category"], "decisions": [
+            {key: item[key] for key in ("id", "digest")} for item in row["decisions"]]}
+        answer = self.post("audit", "rule.create", target, {**params, "scope": "project"},
+                           self.shown()["rules"]["digest"])
+        self.assertEqual(self.refused(answer, "owner_refused")["current"]["selected"]["session"], handle)
+        answer = self.post("audit", "confirm", target, params, row["revision"])
+        self.done(answer)
+        self.assertEqual(answer[1]["data"]["current"]["selected"]["categories"], [category()])
+        self.assertTrue(category()["confirmed"])
+        self.assertFalse(self.category()[1]["confirmed"])
+
     def test_damaged_rules_leave_the_rest_usable(self):
         self.install_rules()
         self.rules_file.write_text("{")
@@ -672,6 +754,31 @@ class Hub(Bridge, KerriganFixture):
         for params, code in (({"option": 3}, "invalid_request"), ({}, "invalid_request"),
                              ({"text": "T3_KERRIGAN_REPLY_V1"}, "invalid_request")):
             self.refused(self.reply("1:2", params), code, 400)
+
+    def test_a_label_names_one_revision(self):
+        self.start()
+        self.publish("ready", "--strict")
+        self.assertIn("[1:1, ", self.text(self.post("hub", "show.instruction", {"item": "#1"}, {}, "1:1", operation=False)))
+        self.publish("ready", "--strict", "--update", "1:1", body=envelope(options=["Use XML", "Use CSV"]))
+        self.assertEqual(self.item("1:2")["label"], "#1 r2")
+        for action, params in (("reply.prepare", {"option": 1}), ("reply.instruction", {"option": 1}),
+                               ("show.instruction", {}), ("chat.link", {})):
+            expected = None if action == "chat.link" else "1:2"
+            for name in ("#1", "1:1", "#1 r3"):
+                with self.subTest(action, name=name):
+                    data = self.refused(self.post("hub", action, {"item": name}, params, expected, operation=False),
+                                        "state_changed")
+                    self.assertEqual(data["current"]["version"], "1:2")
+            for name in ("#1-1 r2", "#2", "one"):
+                with self.subTest(action, name=name):
+                    self.refused(self.post("hub", action, {"item": name}, params, expected, operation=False),
+                                 "unknown_target", 404)
+        # The label and the version are one target.
+        prepared = self.post("hub", "reply.prepare", {"item": "#1 r2"}, {"option": 1}, "1:2", operation=False)
+        said = self.reply("1:2", {"option": 1}, confirmation=prepared[1]["data"]["confirmation"]["id"])
+        self.assertIn("Kerrigan #1 r2 [1:2, ", self.text(said))
+        linked = self.post("hub", "chat.link", {"item": "#1 r2"}, operation=False)
+        self.assertEqual(linked[1]["data"]["instruction"]["threadId"], LEAD)
 
     def test_reading_is_no_turn_of_the_hub(self):
         self.start()

@@ -13,15 +13,17 @@ PROJECT, SCOPE = "checkout", "scope"
 
 
 class _Found:
-    """The sessions that one request may name: those of a checkout, and those of every scope."""
+    """The sessions that one request may name: those of a checkout, or without one those of every scope.
 
-    def __init__(self, service, checkout):
+    An action always has a checkout, so it asks for both with `scoped`."""
+
+    def __init__(self, service, checkout, scoped=False):
         # Without a checkout the plugin folder only stands for a place that has no session of its own to show.
         self.ctx = context.resolve(checkout.path if checkout else PLUGIN_ROOT)
         self.rows, self.unreadable = {}, []
         if checkout:
             self._add(service, (PROJECT, checkout.key), "", *sessions.listing(self.ctx, SESSIONS))
-        for label, listing in sessions.scopes(self.ctx, SCOPES).items():
+        for label, listing in sessions.scopes(self.ctx, SCOPES).items() if scoped or not checkout else ():
             self._add(service, (SCOPE, label), label, *listing)
 
     def _add(self, service, owner, label, rows, unreadable):
@@ -104,6 +106,8 @@ def read(service, query):
 
 # ---- writes ----
 def query_of(call):
+    if call.facts:
+        return {"session": call.target["session"]}
     return {name: call.target[name] for name in ("checkoutId", "threadId", "session") if name in call.target}
 
 
@@ -146,8 +150,9 @@ def _write(call, ctx, source, label, writing):
 def plan(service, call):
     checkout, thread = service.contexts.checkout(call.target["checkoutId"]), call.target["threadId"]
     service.contexts.scope(checkout, thread)
-    found = _Found(service, checkout)
+    found = _Found(service, checkout, scoped=True)
     source, label = found.session(call.target["session"]) if "session" in call.target else (None, "")
+    call.facts = label      # `query_of` reads a session of a scope without the checkout.
 
     def run(writing):
         with hold_scope(service, checkout, thread, call.target["threadScope"]):

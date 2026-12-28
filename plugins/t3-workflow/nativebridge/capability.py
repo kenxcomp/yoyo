@@ -76,9 +76,9 @@ def frontend(home):
         data = _load(home / "userdata/desktop-settings.json")
     except FileNotFoundError:
         return None, None
-    if "customFrontend" not in data:
+    value = data.get("customFrontend")
+    if value is None:
         return None, None
-    value = data["customFrontend"]
     if isinstance(value, dict) and all(isinstance(item, str) and item for item in value.values()):
         for kind, names in (("directory", {"directory"}), ("server", {"server", "publicKey"})):
             if set(value) == names:
