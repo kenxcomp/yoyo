@@ -201,7 +201,7 @@ Everything that is not deleted is retained with a reason. The hook gives `class:
 `discover_context` stays unchanged, so the test gate still releases the worktree. A second lookup in `register.output_context`, used only for build outputs, accepts the direct host state when all of these hold:
 
 - the stage is `completed`, and `worktreeRoot` and `taskBranch` match,
-- no local `cleanupIntent` exists for this worktree in a group record of this repository, whether open or settled. The same path on a linked machine is another worktree,
+- no local `cleanupIntent` exists for this worktree in a group record of this repository, whether open or settled. The same path on a linked machine is another worktree. An intent of an earlier task in this checkout does not count: its `buildOutputCheck.stateId` is not the `buildRootId` of the state, or, without a `stateId`, its `frozenAt` is before `createdAt`. An intent with neither value counts,
 - no mark of a started cleanup exists. The intent can be in a dispatching repository anywhere on the disk, so `freeze-cleanup` writes this mark for every worktree on this machine into its Git directory, with `createdAt` and `buildRootId` of its state. The mark counts only for this generation. It is written under the state lock after the intent is stored and before the command returns, so before the Worker hears of the cleanup. A busy lock is an error, and a repeated `freeze-cleanup` tries again. A worktree without a readable state gets no mark,
 - no unfinished confirmed retirement exists in this repository.
 
@@ -351,7 +351,7 @@ A first cleanup run that ends without any receipt gives the same error as today.
 
 `t3-flow.py disk-audit [--json]` gets its own early branch in `main`, before group, snapshot and fenced-flow handling. It works outside a repository.
 
-**Discovery** runs in the same supervised child as the measuring: worktree pointers in `~/.t3/worktrees/*/*`, the current repository and the markers in `~/.t3/scratch/build/v1`. State, group and flow files are opened read-only, without locks and without following symlinks. Git is not started.
+**Discovery** runs in the same supervised child as the measuring: worktree pointers in `~/.t3/worktrees/*/*`, the current repository and the markers in `~/.t3/scratch/build/v1`. State, group and flow files are opened read-only, without locks and without following symlinks. Git is not started. If the common Git directory is not named `.git`, the primary checkout is the `worktreeRoot` of its state, provided that the Git pointer there leads back to this directory. Otherwise the audit is incomplete.
 
 **Categories**
 

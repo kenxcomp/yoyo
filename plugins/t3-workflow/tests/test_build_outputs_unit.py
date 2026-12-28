@@ -617,6 +617,28 @@ class RootCommandTests(Fixture):
             self.edit(lambda data: data.update(change))
             self.build_root(code=1)
 
+    def test_cleanup_of_an_earlier_task_in_this_checkout(self):
+        """A group record keeps its intents. They say nothing about a later state."""
+        self.edit(lambda data: data.update(stage="completed", createdAt="2026-01-02T00:00:00Z"))
+        own = self.read()["buildRootId"]
+        groups = self.repo / ".git/t3-project-groups-v1/groups"
+        target = "refs/heads/main"
+        before, same, after = (f"2026-01-0{day}T00:00:00Z" for day in (1, 2, 3))
+        for more, code in (
+                ({"settled": True, "frozenAt": before}, 0), ({"settled": False, "frozenAt": before}, 0),
+                ({"settled": True, "frozenAt": same}, 1), ({"settled": False, "frozenAt": after}, 1),
+                ({"settled": True, "frozenAt": same, "buildOutputCheck": {"stateId": OLD_ID}}, 0),
+                ({"settled": True, "frozenAt": before, "buildOutputCheck": {"stateId": own}}, 1),
+                ({"settled": True, "frozenAt": before, "buildOutputCheck": {"status": "verified"}}, 0)):
+            with self.subTest(more=more):
+                intent = {"expectedWorktree": str(self.worktree), "transportMode": "local-v2", **more}
+                group_store.atomic_write_json(groups / (group_store.group_slot_key(target) + ".json"), {
+                    "version": 1, "groupId": "g", "groupScopeId": "group-g", "targetRef": target, "leadThreadId": "l",
+                    "project": "p", "epoch": 1, "tasks": {"t": {"cleanupIntent": intent}}})
+                groups.parent.chmod(0o700)
+                self.build_root(code=code)
+                self.assertEqual(register.output_context(None, self.worktree) is None, bool(code))
+
     def test_mark_of_a_started_cleanup(self):
         self.edit(lambda data: data.update(stage="completed"))
         folder = self.build_root().stdout
@@ -2224,6 +2246,27 @@ class AuditTests(DiskFixture):
         self.state("init")
         self.edit(lambda data: data.update(createdAt=before["createdAt"], stage="cleaned-up"))
         self.assertEqual(self.found(), {str(self.worktree): "unproven_settlement"})
+
+    def test_primary_checkout_with_an_external_git_directory(self):
+        checkout, metadata = self.tmp / "primary", self.tmp / "metadata"
+        self.git(self.tmp, "init", "-q", "-b", "feat/primary", f"--separate-git-dir={metadata}", str(checkout))
+        self.commit(checkout)
+        self.assertEqual((self.found(self.audit(checkout)), self.audit(checkout)["complete"]), ({}, True))
+        self.state("init", cwd=checkout)
+        path = metadata / paths.STATE_NAME
+        state = {**json.loads(path.read_text()), "stage": "completed"}
+        path.write_text(json.dumps(state))
+        report = self.audit(checkout)
+        self.assertEqual((self.found(report), report["complete"]), ({str(checkout): "awaiting_qa"}, True))
+        # A state that names a folder of another repository proves no checkout.
+        path.write_text(json.dumps({**state, "worktreeRoot": str(self.repo)}))
+        report = self.audit(checkout)
+        self.assertEqual((self.found(report), report["complete"]), ({}, False))
+        self.assertIn(f"{metadata}: the checkout of this Git directory is not known", report["notes"])
+        # A checkout that is gone has nothing to report, as with a linked worktree.
+        path.write_text(json.dumps({**state, "worktreeRoot": "/gone"}))
+        report = self.audit(checkout)
+        self.assertEqual((self.found(report), report["complete"]), ({}, True))
 
     def test_delivered_flow(self):
         folder = self.repo / ".git/t3-flow-v1"

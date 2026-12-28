@@ -88,6 +88,17 @@ class _Survey:
             except discovery.ERRORS:
                 self.omitted.append(f"{entry}: the flow record cannot be read")
 
+    def _primary(self, common, state):
+        """The checkout that a state in an external Git directory names (`--separate-git-dir`), or None."""
+        root = state["worktreeRoot"]
+        try:
+            if not os.path.isdir(root) or str(discovery.git_dir_of(root)) == os.path.realpath(common):
+                return root
+        except discovery.ERRORS:
+            pass
+        self.omitted.append(f"{common}: the checkout of this Git directory is not known")
+        return None
+
     def _checkouts(self, common):
         """Every registered checkout and every state, also of a worktree that is gone."""
         found = {str(common): os.path.dirname(common) if os.path.basename(common) == ".git" else None}
@@ -103,6 +114,8 @@ class _Survey:
                 try:
                     state = _state(git_dir, worktree)
                     self.states[git_dir] = state
+                    if worktree is None and git_dir == str(common):
+                        worktree = self._primary(git_dir, state)
                 except discovery.ERRORS:
                     is_damaged = True
                     self.omitted.append(f"{os.path.join(git_dir, paths.STATE_NAME)}: the workflow state cannot be read")

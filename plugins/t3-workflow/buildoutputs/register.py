@@ -36,14 +36,24 @@ def _generation(state):
     return {"version": 1, "createdAt": state["createdAt"], "buildRootId": state.get("buildRootId")}
 
 
+def _is_of_earlier_task(intent, state):
+    """Whether a stored cleanup belongs to an earlier task in this checkout. Without a proof it counts for this one."""
+    settled_id = (intent.get("buildOutputCheck") or {}).get("stateId")
+    if settled_id:
+        return settled_id != state.get("buildRootId")
+    # Both times come from this machine. If its clock was set back, the mark still shows the cleanup of this task.
+    return bool(intent.get("frozenAt")) and intent["frozenAt"] < state["createdAt"]
+
+
 def _cleanup_started(shared, worktree, git_dir, state):
-    """Whether a cleanup or a confirmed retirement exists. An unreadable record raises."""
+    """Whether a cleanup of this task or a confirmed retirement exists. An unreadable record raises."""
     for group in scan_groups(worktree):
         for task in (group.get("tasks") or {}).values():
             intent = task.get("cleanupIntent")
             # The same path on a linked machine is another worktree.
             if (intent and intent["transportMode"] in LOCAL_MODES
-                    and normalize_worktree_path(intent["expectedWorktree"]) == worktree):
+                    and normalize_worktree_path(intent["expectedWorktree"]) == worktree
+                    and not _is_of_earlier_task(intent, state)):
                 return True
     mark = git_dir / _CLEANUP_MARK
     if os.path.lexists(mark) and decode(discovery.read(mark)) == _generation(state):
