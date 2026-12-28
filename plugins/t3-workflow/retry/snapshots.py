@@ -683,24 +683,24 @@ def create_candidate_worktree(repo, snapshot_sha, session_id, candidate_id):
 
 def check_unpublished_worktree(repo, wt_path, base_sha):
     """Raise WorktreeRetainedError if the rollback of a candidate without a pinned result could lose local content.
-    Checkouts without sparse state keep the plain rollback. An interrupted `worktree add` shows only deletions."""
+    Checkouts without sparse state keep the plain rollback. An interrupted `worktree add` shows only deletions.
+    The sparse state of a directory that Git cannot identify is unknown, so any content in it is retained."""
     target = Path(wt_path)
     try:
         top, _ = repo_paths(repo)
-        if not any(_sparse_view(top)):
-            proc = _git(target, "rev-parse", "--show-toplevel", check=False)
-            own = proc.returncode == 0 and Path(proc.stdout.strip()).resolve() == target.resolve()
-            if not own or not any(_sparse_view(target)):
-                return
         try:
             names = os.listdir(target)
         except (FileNotFoundError, NotADirectoryError):
             return
         if not set(names) - {".git"}:
             return
+        proc = _git(target, "rev-parse", "--show-toplevel", check=False)
+        if proc.returncode != 0 or Path(proc.stdout.strip()).resolve() != target.resolve():
+            detail = proc.stderr.strip()
+            raise RuntimeError("Git does not identify the directory as a worktree of its own" + (detail and f": {detail}"))
+        if not any(_sparse_view(top)) and not any(_sparse_view(target)):
+            return
         info = capture_tree_commit(target, message="t3-retry rollback check", check_nested_git=True)
-        if info["repoRoot"] != str(target.resolve()):
-            raise RuntimeError("the directory is not a worktree of its own")
         local = {p for tree in (info["treeSha"], info["indexTreeSha"])
                  for p, entry in _diff_tree_raw(top, base_sha, tree).items() if entry[4] != "D"}
         if local:
@@ -919,10 +919,11 @@ def _run_temp_index_apply(top, from_sha, to_tree, delta_raw):
         return True, "", []
 
 
-def _parent_kinds(top, paths):
-    """Return {parent directory: kind on disk} for every parent of paths below top."""
+def _parent_entries(top, paths):
+    """Return {parent directory: (kind on disk, POSIX mode)} for every parent of paths below top."""
     parents = {p[:i] for p in paths for i, char in enumerate(p) if char == ord("/")}
-    return {d: _capture_disk_entry(top / os.fsdecode(d))[0] for d in parents}
+    entries = {d: _capture_disk_entry(top / os.fsdecode(d)) for d in parents}
+    return {d: (kind, mode) for d, (kind, _data, mode) in entries.items()}
 
 
 def _capture_disk_entry(full):
@@ -1151,7 +1152,7 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=Non
                 p: _capture_disk_entry(top / p.decode("utf-8", errors="surrogateescape"))
                 for p in final_raw
             }
-            pre_dirs = _parent_kinds(top, final_raw)
+            pre_dirs = _parent_entries(top, final_raw)
 
             # `git apply --index` writes an absent preimage to disk while it still checks the patch. Take these
             # targets out of the base, so that the patch adds them and the check phase writes nothing.
@@ -1161,7 +1162,8 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=Non
             apply_base, apply_raw = live_sha, final_raw
             if absent:
                 # Such an addition would be written through a symlink at a parent, out of the checkout.
-                blocked = [d for d, kind in _parent_kinds(top, absent).items() if kind not in ("missing", "dir")]
+                blocked = [d for d, (kind, _mode) in _parent_entries(top, absent).items()
+                           if kind not in ("missing", "dir")]
                 if blocked:
                     raise AdoptPreMutationError(
                         f"a parent directory is replaced by another file type (checkout and index untouched): "
@@ -1186,7 +1188,7 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=Non
                     cur = _capture_disk_entry(top / rel)
                     if cur != pre:
                         changed_targets[p] = (rel, pre, cur)
-                if not changed_targets and _parent_kinds(top, final_raw) == pre_dirs:
+                if not changed_targets and _parent_entries(top, final_raw) == pre_dirs:
                     raise AdoptPreMutationError(
                         f"adoption aborted before modifying checkout (checkout and index untouched): {err}"
                     )
@@ -1204,6 +1206,9 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=Non
                         foreign_targets.append(p)
                 if not foreign_targets:
                     restore_ok = True
+                    # Git removes a directory with its last file, so restoring a leaf can create its parents anew.
+                    lost_dirs = [d for d, (kind, _mode) in _parent_entries(top, final_raw).items()
+                                 if kind == "missing" and pre_dirs[d][0] == "dir"]
                     for p in owned_paths:
                         rel = p.decode("utf-8", errors="surrogateescape")
                         try:
@@ -1213,12 +1218,18 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=Non
                         except OSError:
                             restore_ok = False
                     # Deepest first. A directory that existed before stays, even if it is empty.
-                    for d in sorted((d for d, kind in pre_dirs.items() if kind == "missing"), reverse=True):
+                    for d in sorted((d for d, (kind, _mode) in pre_dirs.items() if kind == "missing"), reverse=True):
                         try:
                             os.rmdir(top / os.fsdecode(d))
                         except OSError:
                             pass  # the comparison below reports what is left
-                    if restore_ok and _parent_kinds(top, final_raw) == pre_dirs and all(
+                    # After all leaves and deepest first, because an old mode can deny access to what is below.
+                    for d in sorted(lost_dirs, reverse=True):
+                        try:
+                            os.chmod(top / os.fsdecode(d), pre_dirs[d][1])
+                        except OSError:
+                            pass  # the comparison below reports the difference
+                    if restore_ok and _parent_entries(top, final_raw) == pre_dirs and all(
                         _capture_disk_entry(top / p.decode("utf-8", errors="surrogateescape")) == pre_disk[p]
                         for p in final_raw
                     ):

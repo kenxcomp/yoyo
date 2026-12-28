@@ -346,8 +346,11 @@ class SparseUnit(unittest.TestCase):
 
     def test_parent_record(self):
         self.write(self.repo, "blocked", "file\n")
-        self.assertEqual(snap._parent_kinds(self.repo, [b"in/keep.txt", b"new/deep/x", b"blocked/x", b"top.txt"]),
-                         {b"in": "dir", b"new": "missing", b"new/deep": "missing", b"blocked": "file"})
+        (self.repo / "blocked").chmod(0o640)
+        (self.repo / "in").chmod(0o750)
+        self.assertEqual(snap._parent_entries(self.repo, [b"in/keep.txt", b"new/deep/x", b"blocked/x", b"top.txt"]),
+                         {b"in": ("dir", 0o750), b"new": ("missing", None), b"new/deep": ("missing", None),
+                          b"blocked": ("file", 0o640)})
 
     def test_failed_write_restores_leaves_and_parents(self):
         if os.geteuid() == 0:
@@ -376,6 +379,89 @@ class SparseUnit(unittest.TestCase):
         self.assertNotIsInstance(caught.exception, snap.AdoptPreMutationError)
         self.assertTrue(snap.read_snapshot_ref(self.repo, REF_PREFIX + "backup"))
         self.assertTrue((self.repo / "fresh/deep/foreign.txt").exists())
+
+    def private_parents(self, modes):
+        """Commit the only file below private/deep and set {directory: mode}; returns (result, base).
+        The result deletes that file and then edits zz/last.txt."""
+        self.write(self.repo, "private/deep/only.txt", "base\n")
+        self.write(self.repo, "zz/last.txt", "base\n")
+        self.commit(self.repo)
+        base = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        (self.repo / "private/deep/only.txt").unlink()
+        self.write(self.repo, "zz/last.txt", "new\n")
+        result = snap.capture_tree_commit(self.repo)["snapshotSha"]
+        _git(self.repo, "reset", "-q", "--hard", base)
+
+        def reset_modes():
+            for name in ("private", "private/deep", "zz"):
+                if (self.repo / name).is_dir():
+                    (self.repo / name).chmod(0o755)
+        self.addCleanup(reset_modes)
+        for name, mode in sorted(modes.items(), reverse=True):
+            (self.repo / name).chmod(mode)
+        return result, base
+
+    def modes(self, *names):
+        return {name: (self.repo / name).stat().st_mode & 0o7777 for name in names}
+
+    def assert_uncertain(self, result, base):
+        with self.assertRaisesRegex(RuntimeError, "failed mid-write") as caught:
+            snap.adopt_worktree(self.repo, result, base, "backup")
+        self.assertNotIsInstance(caught.exception, snap.AdoptPreMutationError)
+        self.assertTrue(snap.read_snapshot_ref(self.repo, REF_PREFIX + "backup"))
+
+    def test_failed_write_restores_modes_of_removed_parents(self):
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory modes")
+        modes = {"private": 0o700, "private/deep": 0o750, "zz": 0o555}
+        result, base = self.private_parents(modes)
+        with self.assertRaisesRegex(snap.AdoptPreMutationError, "rolled back cleanly"):
+            snap.adopt_worktree(self.repo, result, base, "backup")
+        self.assertEqual(self.modes(*modes), modes)
+        self.assertEqual((self.repo / "private/deep/only.txt").read_text(encoding="utf-8"), "base\n")
+        self.assertEqual(snap.read_snapshot_ref(self.repo, REF_PREFIX + "backup"), "")
+
+    def test_failed_write_restores_leaves_before_read_only_parents(self):
+        modes = {"private": 0o500, "private/deep": 0o500}
+        result, base = self.private_parents(modes)
+
+        # Git cannot empty a read-only directory itself, so remove the parents in its place.
+        def removed(*_args):
+            (self.repo / "private").chmod(0o700)
+            (self.repo / "private/deep").chmod(0o700)
+            (self.repo / "private/deep/only.txt").unlink()
+            (self.repo / "private/deep").rmdir()
+            (self.repo / "private").rmdir()
+            return False, "unable to write file", []
+        with patch.object(snap, "_run_temp_index_apply", side_effect=removed):
+            with self.assertRaisesRegex(snap.AdoptPreMutationError, "rolled back cleanly"):
+                snap.adopt_worktree(self.repo, result, base, "backup")
+        self.assertEqual(self.modes(*modes), modes)
+        self.assertEqual((self.repo / "private/deep/only.txt").read_text(encoding="utf-8"), "base\n")
+
+    def test_failed_write_is_uncertain_if_a_parent_mode_cannot_be_restored(self):
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory modes")
+        result, base = self.private_parents({"private": 0o700, "private/deep": 0o750, "zz": 0o555})
+        real = os.chmod
+
+        def chmod(path, *args, **kwargs):
+            if Path(path) == self.repo / "private":
+                raise PermissionError("chmod")
+            return real(path, *args, **kwargs)
+        with patch.object(snap.os, "chmod", side_effect=chmod):
+            self.assert_uncertain(result, base)
+        self.assertEqual((self.repo / "private/deep/only.txt").read_text(encoding="utf-8"), "base\n")
+
+    def test_failed_write_leaves_another_change_of_a_parent_mode_alone(self):
+        result, base = self.private_parents({"private": 0o700})
+
+        def changed(*_args):
+            (self.repo / "private").chmod(0o711)
+            return False, "unable to write file", []
+        with patch.object(snap, "_run_temp_index_apply", side_effect=changed):
+            self.assert_uncertain(result, base)
+        self.assertEqual(self.modes("private"), {"private": 0o711})
 
     def test_absent_target_is_added_but_never_through_a_symlink(self):
         self.cone()
@@ -464,6 +550,47 @@ class SparseUnit(unittest.TestCase):
         snap.check_unpublished_worktree(self.repo, str(bare), base)
         snap.check_unpublished_worktree(self.repo, str(self.home / "absent"), base)
         self.assertTrue(issubclass(snap.NestedGitRetainedError, snap.WorktreeRetainedError))
+
+    def sparse_edit_without_link(self, wt):
+        _git(wt, "sparse-checkout", "set", "in")
+        self.write(wt, "out/a.txt", "only copy\n")
+        (wt / ".git").unlink()
+
+    def assert_unidentified_retained(self, caught, wt, cause):
+        self.assertTrue((wt / "out/a.txt").is_file(), "the only copy of the edit was deleted")
+        self.assertEqual((wt / "out/a.txt").read_text(encoding="utf-8"), "only copy\n")
+        self.assertRegex(str(caught.exception), f"^{cause}; retained worktree .*{wt.parent.name}/c1: "
+                                                "Git does not identify .* worktree of its own: fatal: ")
+
+    def test_failed_creation_keeps_a_worktree_that_git_cannot_identify(self):
+        base = snap.capture_tree_commit(self.repo)["snapshotSha"]
+        wt = Path(snap.candidate_worktree_path(self.repo, "add", "c1"))
+        real = snap._git
+
+        def failing_add(cwd, *args, **kwargs):
+            proc = real(cwd, *args, **kwargs)
+            if args[:2] == ("worktree", "add"):
+                self.sparse_edit_without_link(wt)
+                raise RuntimeError("injected add failure")
+            return proc
+        with patch.object(snap, "_git", side_effect=failing_add):
+            with self.assertRaises(RuntimeError) as caught:
+                snap.create_candidate_worktree(self.repo, base, "add", "c1")
+        self.assert_unidentified_retained(caught, wt, "injected add failure")
+
+    def test_failed_plan_keeps_a_worktree_that_git_cannot_identify(self):
+        store, made = RetryStore(self.repo, "thread"), []
+
+        def failing_save(data):
+            made.append(Path(data["sessions"][0]["candidates"][0]["worktreePath"]))
+            self.sparse_edit_without_link(made[0])
+            raise OSError("injected save failure")
+        with patch.object(store, "_write", side_effect=failing_save):
+            with self.assertRaises((OSError, RuntimeError)) as caught:
+                store.plan_session(mode="worktree", prompt="p", source_point=dict(type="checkpoint", checkpointId="unit"),
+                                   candidates=[dict(provider="codex", model="m", effort="high")])
+        self.assertEqual(len(made), 1)
+        self.assert_unidentified_retained(caught, made[0], "injected save failure")
 
 
 if __name__ == "__main__":
