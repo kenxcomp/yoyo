@@ -14,6 +14,9 @@ use Encode ();
 
 my @FIELDS = qw(title pattern still_wrong fix prevent merge_rationale);
 
+# What a weak test would let pass is a hypothesis and no observation.
+my $PASSES  = qr/(?:would|could|might) (?:still |also )?(?:pass|go unnoticed|be accepted|slip through)\b/i;
+
 # Facts that contradict "tests alone": external targets, real data, damage, product
 # defects, core domains. Neutral phrases are removed first.
 my $NEUTRAL = qr/\b(?:there (?:is|are) )?(?:(?:no|without an?) production (?:defect|impact|change)s?|production behavior is correct)\b/i;
@@ -37,9 +40,10 @@ my @CONTRADICTION = (
     qr/\b(?:no|missing|lacks?|absent|without) (?!(?:$SYNTHETIC|mutation)\b)(?:\w+ )?tests? (?:for|covers?|verif\w+|exercises?|checks?|proves?)\b(?!$NEAR{0,20}\b$SYNTHETIC\b)/i,
 );
 my $UI    = qr/(?:snapshot|screenshot|layout|pixel|visual|unit|ui|edge|regression|test)/i;
-my $TEST  = qr/\b(?:tests?|testfile|assert(?:s|ions?)?|snapshots?|screenshots?|expectations?|harness(?:es)?|suites?|mutation (?:proof|tests?|testing|cycles?|evidence)|visual (?:checks?|evidence|verification|comparisons?))\b/i;
+my $TEST  = qr/\b(?:tests?(?:_\w+)?|(?-i:test[A-Z]\w*|[A-Z]\w*Tests|assert[A-Z_]\w*|XCTAssert\w*)|testfile|assert(?:s|ions?)?|snapshots?|screenshots?|expectations?|harness(?:es)?|suites?|mutation (?:proof|tests?|testing|cycles?|evidence)|visual (?:checks?|evidence|verification|comparisons?))\b/i;
+my $TOPIC = qr/$TEST|\b(?:no|missing|lacks?|without)(?: an?)? (?:$SYNTHETIC )?edge cases?\b/i;
 my $BREAK = qr/[;:!?\n\x{2013}\x{2014}]|\.(?!\d)|\s-+\s/;
-my $JOIN  = qr/[,()&]|\b(?:and|but|so|while|yet|as(?! evidence)|because|although|though|whereas|since|until|once)\b/i;
+my $JOIN  = qr/,(?! so\b)|[()&]|\b(?:and|but|so(?! (?:[\w'-]+ ){1,8}$PASSES)|while|yet|as(?! evidence)|because|although|though|whereas|since|until|once)\b/i;
 my $ENV   = qr/\b(?:environment|locale|time ?zone|terminal|shell|screen size|fonts?|hosts?|machine|platform|clock)\b/i;
 
 # Words that state a concern of the kind, in a clause about a test.
@@ -59,7 +63,7 @@ my $PREP  = qr/(?:of|in|on|for|from|at|with|under|to)/i;
 my $NOUN  = qr/(?:$DET )?(?:(?:same|exact|old|new|compact|current|first|last|full) )*(?:[\w'%-]+(?<!s) (?!\w*(?:s|ed)\b))?[\w'%-]+/i;
 my $NOUNS = qr/(?:$PREP )?$NOUN(?: $PREP $NOUN)*/;
 my $DOES  = qr/(?:(?:it|they) )?(?:(?:still|only|also|never|not|does|do) )*(?:(?:check|compare|assert|expect|accept|describe|reference|assume|depend|use|match|read|pin)s?|relies|rely|too|$CUE{assertion})\b.*/i;
-my $GOES_ON = qr/\A(?:$NOUNS|$DOES|(?:that|which|when|if|or) .*)\z/i;
+my $GOES_ON = qr/\A(?:$NOUNS|$DOES|(?:that|which|when|if|or|not) .*)\z/i;
 my $MERGED  = qr/(?:the )?(?:same (?:concern|root cause|finding|class)|highest severity(?: is)? kept)(?: in (?:both|all) (?:reports|slots))?/i;
 
 # Requests: verb, object, then the rest from the first of these words on.
@@ -67,9 +71,9 @@ my $REST     = qr/(?:to|as|for|in|on|of|from|with|by|via|through|during|after|be
 my $ABOUT    = qr/(?: (?:cases?|files?|functions?|methods?|names?|naming|style|code|data|setup|fixtures?|helpers?|coverage|stricter|strict|exact|precise|only|instead|first|\w+ly))*/i;
 my $CHECKING = qr/(?:compar|assert|expect|check|match|describ|reflect|us|requir|includ|cover|verif|nam|follow|accept|reject|keep)(?:e|y|ing)?/i;
 my $COMPARES = qr/\A(?:(?:do not )?(?:compare|assert|expect) |(?:that )?(?:it|they) $CHECKING?s?\b|check .* in .*$TEST|(?:pin|set|mock|stub) .*$ENV(?: \w+)? (?:in|for) .*$TEST)/i;
-my $ON_TEST  = qr/(?:(?:$TEST|\b(?:exact comparisons?|naming conventions?))$ABOUT|\A\w+ (?:it|them)|\A(?:do not )?(?:add|write) .*$CUE{'synthetic-edge'})\z/i;
+my $ON_TEST  = qr/(?:(?:$TEST|\b(?:exact comparisons?|naming (?:conventions?|style)))$ABOUT|\A\w+ (?:it|them)|\A(?:do not )?(?:add|write) .*$CUE{'synthetic-edge'})\z/i;
 # The rest must not turn to something else: "to clamp", "by clamping", "with a taller footer".
-my $ELSEWHERE = qr/\bto (?!$DET\b|exact\b|$CHECKING\b)|\b(?:by|via|through|after|before) (?!$CHECKING\b)\w+ing\b|\bwith\b(?!.*(?:$TEST|\b(?:compar\w+|checks?|exact)\b))/i;
+my $ELSEWHERE = qr/\bto (?!$DET\b|exact\b|$TEST|$CHECKING\b)|\b(?:by|via|through|after|before) (?!$CHECKING\b)\w+ing\b|\bwith\b(?!.*(?:$TEST|\b(?:compar\w+|checks?|exact)\b))/i;
 
 # Complete statements for findings without the marker. No free text, closed nouns.
 my $A_TEST = qr/(?:(?:the|a|same) )*(?:(?:panel|$UI) )?(?:tests?|assertions?|snapshots?|screenshots?)/;
@@ -105,7 +109,7 @@ sub about_tests {
     my ($text) = @_;
     for my $sentence (trimmed(split $BREAK, $text)) {
         my @clauses = grep { !/\A$MERGED\z/ } trimmed(split $JOIN, $sentence);
-        return 0 if @clauses && $sentence !~ $TEST || grep { $_ !~ $TEST && $_ !~ $GOES_ON } @clauses;
+        return 0 if @clauses && $sentence !~ $TOPIC || grep { $_ !~ $TOPIC && $_ !~ $GOES_ON } @clauses;
     }
     return 1;
 }
@@ -123,7 +127,7 @@ sub requests_on_tests {
             $rest //= '';
             my $compares = $clause =~ $COMPARES;
             return 0 unless $compares || $object =~ $ON_TEST;
-            return 0 if $rest =~ $ELSEWHERE && $clause !~ /\A(?:delete|remove|retire) .*\bwith\b/i;
+            return 0 if $rest =~ $ELSEWHERE && $clause !~ /\A(?:(?:delete|remove|retire) .*|\w+ (?:XCT)?assert[A-Z_]\w*) with\b/i;
             $open = $compares || length $rest;
         }
     }
@@ -196,6 +200,7 @@ sub concerns_tests_alone {
     my $kind = $text{pattern} =~ s/\A\s*\[test-only:([^\]]*)\]// ? $1 : undef;
     for my $prose (values %text) {
         $prose =~ s/$NEUTRAL/;/g;
+        $prose =~ s/\b(?:wrong|incorrect|broken)(?= (?:[\w'-]+ ){1,6}$PASSES)/other/gi;
         return 0 if $prose =~ /\[test-only/i || names_other_file($tree, $prose) || grep { $prose =~ $_ } @CONTRADICTION;
         # The file check has passed, so a path stands for its test. Quotes carry no meaning.
         $prose =~ s/["`\x{201c}\x{201d}]//g;

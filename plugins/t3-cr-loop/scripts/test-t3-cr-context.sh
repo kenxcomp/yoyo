@@ -361,6 +361,21 @@ marked:mutation | | Missing mutation proof | No mutation proof for the focused t
 marked:mutation | | Missing UI mutation proof for the toolbar color | The mutation proof is missing for the hover color
 marked:environment | | Test relies on the terminal font | The snapshot test depends on the time zone of the machine
 marked:environment | | Snapshot test depends on the host | The snapshot test assumes one terminal font
+# names of tests and assertions, and what a weak test would let pass
+marked:synthetic-edge | | Missing edge case for an empty title | The suite has no synthetic edge case for an empty title. No production defect. | Add an edge case for an empty title to the suite
+marked:style | | Test name does not describe its case | test_panel_2 is named after its index and not after the behavior it checks | Rename it to test_panel_shows_label | Follow the naming style of the suite
+marked:assertion | | Test asserts only a prefix | The test asserts only the label prefix, not the full label
+marked:assertion | | Assertion checks a substring only | test_label uses only assertIn, so extra text in the label would pass | Use assertEqual with the full label
+marked:assertion | | | The assertion accepts any label, so a wrong label would still pass
+marked:assertion | | | testLabelText only calls XCTAssertNotNil, so an incorrect color could go unnoticed | Use XCTAssertEqual for the label
+marked:obsolete-ui | | Obsolete snapshot test | SidebarSnapshotTests still describes the removed sidebar | Delete SidebarSnapshotTests
+no:assertion | | | The assertion accepts any label, so the footer could cover the last row
+no:assertion | | | The assertion accepts any label, so a lost record would go unnoticed
+no:assertion | | | The test uses assertEqual, not the panel height, and the footer covers the last row
+no:synthetic-edge | | Missing synthetic edge test | In the edge case the panel jumps sideways
+no:assertion | | | | Use the test color with the panel
+no:assertion | | | | | | The SpeedTest jumps
+no:assertion | | | | Restore the sidebar color
 # the marker needs a statement of its own kind about a test
 no:style | | Panel test | The assertion accepts any label
 no | | | [test-only:mutation] The assertion accepts any label
