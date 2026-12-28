@@ -125,6 +125,9 @@ def count(note, repo, record, *, group=None, thread=None, run=None):
         lease, end = allocator.find_lease(registry, admission), allocator.ended_of(registry, admission)
         if end and end["request"] == request:
             return None
+        if any(row and row["ref"]["request"] == request for row in (allocator.lease_of(registry, work["origin"]),
+                                                                    allocator.ticket_of(registry, work["origin"]))):
+            return None  # The next request of the task names this one as ended, after `record` was read.
         if lease is None or lease["request"] != request:
             lease = allocator.recount(registry, work, _limits(), now, admission_id=admission, request=request,
                                       commands=commands_of(work, pending=False))

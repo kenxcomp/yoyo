@@ -28,10 +28,14 @@ def _work(folder, group, command, mode, repository):
             "ref": {"commandId": command["commandId"], "request": None, "receipt": None}}
 
 
+def _is_rejected(group, item):
+    return origins.command(group, item["commandId"]).get("status") == "rejected"
+
+
 def _proven(group, item):
     """Whether the locked group record shows that this command is no run: never sent, or rejected."""
     entry = origins.command(group, item["commandId"])
-    return entry.get("status") == "rejected" or bool(entry) and not entry.get("sendIntentAt")
+    return _is_rejected(group, item) or bool(entry) and not entry.get("sendIntentAt")
 
 
 def _observation(lease, thread):
@@ -71,8 +75,9 @@ class Gate:
             lease = allocator.lease_of(registry, work["origin"])
             others = [row for row in lease["commands"] if row["commandId"] != item["commandId"]
                       and not _proven(group, row)] if lease else []
-            if lease and not others and lease["state"] == "active":
-                # Nothing of it can run any more. The place is free, and the oldest ticket comes first.
+            if lease and not others and (lease["state"] == "active"
+                                         or any(_is_rejected(group, row) for row in lease["commands"])):
+                # It was used or given up. The place is free, and the oldest ticket comes first.
                 allocator.release(registry, lease)
                 lease = None
             if lease:

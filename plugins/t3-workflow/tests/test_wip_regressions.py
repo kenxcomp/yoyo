@@ -5,7 +5,7 @@ from unittest.mock import patch
 from sidebar_support import DISPATCHER, WORKER
 from wip_support import CodingFixture, MarkedFixture
 from communication import group_commands
-from wip import marked
+from wip import delivery, flow, marked
 
 
 class Replays(CodingFixture):
@@ -39,6 +39,33 @@ class Replays(CodingFixture):
         self.wake(self.finish_run("second"), ticket, "dispatcher-first")
         with self.request_context("first"):
             self.assertIn("clientRequestId", self.flow(*args))
+
+    def test_a_late_bind_leaves_the_next_request_alone(self):
+        self.cap(1)
+        for name in ("first", "second"):
+            self.request(name)
+        self.start("first", bind=True)
+        self.queued(self.start("second"), 1)
+        with self.request_context("first"):
+            path, = (self.repo / ".git/t3-flow-v1").glob(self.flow_origin())
+            bound = json.loads(path.read_bytes())
+            args = self.continuation(self.pause())
+
+        def count_late():
+            before = self.counted()
+            with self.request_context("first"):
+                flow.bound(delivery.Note(no_send=True), self.repo, bound)
+            self.assertEqual(self.counted(), before)
+        self.start("second", bind=True)
+        with self.request_context("first"):
+            ticket = self.queued(self.flow(*args), 1)
+        with self.subTest("the next request waits"):
+            count_late()
+        self.wake(self.finish_run("second"), ticket, "dispatcher-first")
+        with self.request_context("first"):
+            self.assertIn("clientRequestId", self.flow(*args))
+        with self.subTest("the next request runs"):
+            count_late()
 
 
 class NoSend(CodingFixture):
@@ -149,6 +176,22 @@ class MarkedLeases(MarkedFixture):
         self.wake(answer, ticket, DISPATCHER)
         self.used(1)
 
+    def test_a_rejected_reservation_is_no_place_for_the_next_command(self):
+        self.cap(2)
+        gid = self.source()
+        self.outcome(self.prepare_direct(gid, self.direct(gid, "holder", task="holder")), "ready")
+        launch = self.direct(gid)
+        origin, = self.records()
+        self.expect_crash(origin, "after", "group", "prepare-direct", *self.owner(gid, launch))
+        self.assertEqual(self.lease(launch)["state"], "reserved")
+        self.cap(1)
+        (self.registry / "registry.json").write_bytes(b"damaged")
+        self.finish(gid, launch, "--status", "rejected", "--error", "user_confirmed_absent: fixture")
+        self.outcome(self.flow("wip", "repair"), "restored")
+        self.assertEqual(self.lease(launch)["state"], "reserved")
+        self.queued(self.prepare_direct(gid, self.direct(gid, "direct-again")), 1, stage=None)
+        self.used(1)
+
 
 class Unavailable(CodingFixture):
     def setUp(self):
@@ -182,7 +225,8 @@ class Unavailable(CodingFixture):
     def test_the_mark_expires(self):
         self.request("waiter")
         arm = self.queued(self.start("waiter"), 1)["recovery"]["armId"]
-        self.clock(1000, "wip", "arm", "--unavailable")
+        for seconds in (1000, 3000):  # The second report does not extend the mark.
+            self.clock(seconds, "wip", "arm", "--unavailable")
         self.assertEqual(self.clock(3600, "wip", "inspect")["recovery"]["state"], "unavailable")
         self.assertEqual(self.clock(3800, "wip", "inspect")["recovery"]["state"], "stale")
         with self.request_context("waiter"):

@@ -42,7 +42,8 @@ def ensure_arm(registry, now):
 def mark_unavailable(registry, now):
     """The host of the caller has no schedule tools."""
     ensure_arm(registry, now)
-    registry["recovery"].update(unavailable=True, createdAt=now)
+    if not registry["recovery"]["unavailable"]:  # A repeated report does not extend the mark.
+        registry["recovery"].update(unavailable=True, createdAt=now)
 
 
 def confirm_arm(registry, arm_id, now, *, tick=False):
