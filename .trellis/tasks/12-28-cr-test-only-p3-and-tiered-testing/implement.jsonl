@@ -1,0 +1,8 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Severity passes prompt, reply, binding, classifier, render, ledger, verdict, observer and report"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "One decision array and one definition of the testing rules; no second implementation"}
+{"file": "plugins/t3-cr-loop/references/review-protocol.md", "reason": "Round, merge and finish contract that the guard must keep"}
+{"file": "plugins/t3-cr-loop/references/edge-cases.md", "reason": "Dismissals, partial councils, recovery and manual rulings"}
+{"file": "plugins/t3-cr-loop/references/review-output.schema.json", "reason": "Closed reply format that stays unchanged"}
+{"file": "plugins/t3-workflow/references/test-scope.md", "reason": "Owner of the testing rules and of evidence reuse"}
+{"file": "plugins/t3-workflow/references/policy.md", "reason": "Tiers, safety floors and shadow-only Auto that must stay"}
+{"file": "plugins/t3-workflow/references/visual-gate.md", "reason": "When the visual gate applies, so that UI polish does not switch it on"}

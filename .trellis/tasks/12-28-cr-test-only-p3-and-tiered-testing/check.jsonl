@@ -1,0 +1,6 @@
+{"file": ".trellis/tasks/12-28-cr-test-only-p3-and-tiered-testing/prd.md", "reason": "Verify locked decisions, non-goals and AC1 to AC12"}
+{"file": ".trellis/tasks/12-28-cr-test-only-p3-and-tiered-testing/design.md", "reason": "Verify invariants I-1 to I-6 and the publication order"}
+{"file": ".trellis/tasks/12-28-cr-test-only-p3-and-tiered-testing/implement.md", "reason": "Verify file ownership, guard tests and the boundary with the bridge branch"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Verify every reader and writer of severity"}
+{"file": "plugins/t3-cr-loop/references/review-protocol.md", "reason": "Verify that the documented contract matches the engine"}
+{"file": "plugins/t3-workflow/references/test-scope.md", "reason": "Verify the single definition of the testing rules and the scope of test evidence"}
