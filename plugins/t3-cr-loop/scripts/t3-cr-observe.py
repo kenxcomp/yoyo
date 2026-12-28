@@ -69,11 +69,30 @@ def class_headers(data):
     return re.findall(r"^### (C[0-9]+)( \(reopened\))? \[(P[0-3])\] ", data.decode(), re.M)
 
 
+def reclassified(directory, review, classes, merged):
+    """Accept a severity change only if fragment, seal and verdict record the same one."""
+    entries = []
+    for index, ((cause, _, level), record) in enumerate(zip(classes, merged)):
+        if level != record["severity"]:
+            if (record["severity"], level) != ("P2", "P3"):
+                raise ValueError("inconsistent ledger")
+            entries.append({"index": index, "class": cause, "original": "P2", "effective": "P3",
+                            "rule": "ui-test-only-v1"})
+    # Compare as text: Python equates true with 1.
+    expected = [json.dumps(entries, sort_keys=True, separators=(",", ":"))] if entries else []
+    sealed = [json.dumps(review["reclassified"], sort_keys=True, separators=(",", ":"))] if "reclassified" in review else []
+    shown = [line.split("=", 1)[1] for line in read(directory / "verdict").decode().splitlines()
+             if line.startswith("RECLASSIFIED=")]
+    if not expected == sealed == shown:
+        raise ValueError("inconsistent reclassification")
+
+
 def findings(directory, review):
     merged = json.loads(read(directory / "merged-result.json", review["mergedSha256"]))
     classes = class_headers(read(directory / "ledger-fragment.md"))
     if len(classes) != len(merged["findings"]):
         raise ValueError("missing ledger provenance")
+    reclassified(directory, review, classes, merged["findings"])
 
     reports, aliases = {}, {}
     for slot, receipt in review["slots"].items():
@@ -112,8 +131,6 @@ def findings(directory, review):
         claimed.add((slot, index))
 
     for pos, ((cause, reopened, level), record) in enumerate(zip(classes, merged["findings"])):
-        if level != record["severity"]:
-            raise ValueError("inconsistent ledger")
         if len(reports) == 1:
             # The single valid report was checked byte-for-field by finish.
             add(next(iter(reports)), pos, cause, level, bool(reopened), "confirmed")

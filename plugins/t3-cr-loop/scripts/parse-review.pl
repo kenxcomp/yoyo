@@ -6,7 +6,10 @@
 #      parse-review.pl --validate-only <input> [--allow-sources] [--write-canonical <out.json>]
 #
 #   2) Validate merged/single round result and render ledger-fragment + review.md:
-#      parse-review.pl <result.json> <next_class_id> <ledger.md> <fragment_out> <review_md_out> [--allow-sources]
+#      parse-review.pl <result.json> <next_class_id> <ledger.md> <fragment_out> <review_md_out> [--allow-sources] [--reclassify I,J]
+#
+#      --reclassify is internal to `finish`: ascending zero-based indices of P2 findings that CRSeverity.pm
+#      found to concern tests alone. They are rendered and counted as P3 and listed in RECLASSIFIED=.
 #
 # Strict recursive-descent JSON parser:
 # - Rejects duplicate JSON object keys
@@ -25,12 +28,14 @@ sub fail { print "ERROR=$_[0]\n"; exit 5; }
 my $validate_only = 0;
 my $allow_sources = 0;
 my $write_canon   = '';
+my $reclassify    = '';
 my @pos_args;
 while (@ARGV) {
   my $a = shift @ARGV;
   if    ($a eq '--validate-only')   { $validate_only = 1; }
   elsif ($a eq '--allow-sources')   { $allow_sources = 1; }
   elsif ($a eq '--write-canonical') { $write_canon = shift @ARGV // fail('--write-canonical requires a path'); }
+  elsif ($a eq '--reclassify')      { $reclassify = shift @ARGV // fail('--reclassify requires indices'); }
   else { push @pos_args, $a; }
 }
 
@@ -234,6 +239,18 @@ if (!$validate_only && open(my $lf, '<:encoding(UTF-8)', $ledger)) {
   close $lf;
 }
 
+my %to_p3;
+if (length $reclassify) {
+  fail('--reclassify applies to rendering only') if $validate_only;
+  my $last = -1;
+  for my $index (split /,/, $reclassify, -1) {
+    $index =~ /\A(?:0|[1-9][0-9]*)\z/ && $index > $last && $index < @findings
+      or fail('--reclassify needs ascending finding indices');
+    $to_p3{$last = $index} = 1;
+  }
+}
+my @reclassified;
+
 my %count = (P0 => 0, P1 => 0, P2 => 0, P3 => 0);
 my %seen_reopens;
 my (@new, @reopened, @p0_ids, @p1_ids, @p2_ids, @p3_ids, @md_find, @frag_find);
@@ -258,6 +275,11 @@ for my $fn (@findings) {
   @inst or fail("findings[$i].instances is empty — every class must list its instances");
   my @srcs = parse_sources($f, "findings[$i]");
   validate_merged_meta($f, "findings[$i]");
+  my $lowered = $to_p3{$i - 1};
+  if ($lowered) {
+    $sev eq 'P2' or fail("findings[$i] is $sev, only P2 can be reclassified");
+    $sev = 'P3';
+  }
   $count{$sev}++;
 
   if (!$validate_only) {
@@ -280,6 +302,10 @@ for my $fn (@findings) {
     my @body = ("  Pattern: $s{pattern}");
     push @body, "  Still wrong: $s{still_wrong}" if length $s{still_wrong};
     push @body, '  Instances: ' . join(', ', @inst), "  Fix: $s{fix}", "  Prevent: $s{prevent}";
+    if ($lowered) {
+      push @body, '  Reclassified: P2 to P3 by ui-test-only-v1';
+      push @reclassified, sprintf('{"class":"%s","effective":"P3","index":%d,"original":"P2","rule":"ui-test-only-v1"}', $id, $i - 1);
+    }
     push @md_find, join("\n", $hdr_md, @body);
     push @frag_find, join("\n", $hdr_frag, @body);
   }
@@ -346,4 +372,5 @@ close $fo or fail("cannot close $frag_out");
 print "P0=$count{P0}\nP1=$count{P1}\nP2=$count{P2}\nP3=$count{P3}\nTOTAL=$total\n";
 print 'NEW=' . join(',', @new) . "\nREOPENED=" . join(',', @reopened) . "\nNEXT=$next_id\n";
 print 'BLOCKING_P0=' . join(',', @p0_ids) . "\nBLOCKING_P1=" . join(',', @p1_ids) . "\nBLOCKING_P2=" . join(',', @p2_ids) . "\nBLOCKING_P3=" . join(',', @p3_ids) . "\n";
+print 'RECLASSIFIED=[' . join(',', @reclassified) . "]\n" if @reclassified;
 exit 0;

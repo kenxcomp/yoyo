@@ -77,6 +77,18 @@ in calibration verifiedTests. Never claim an unrun test. Classify old clients
 by reach, consequence, reversibility and value of verification. Document any
 agreed exclusion before execution. Do not drop required compatibility tests.
 
+### UI polish
+
+[Tests by risk class](test-scope.md#tests-by-risk-class) defines UI polish and its
+tests. Route it by the process it needs. An explicit user choice, the safety floors
+above and shadow-only Auto stay in force, and a change with a core domain part takes
+the route of that part.
+
+- **Direct** when it is bounded, easy to reverse, authorized and needs no independent review.
+- **`single-track`** with a `tddExemptReason` when it needs a plan or a calibration checkpoint.
+  An explicit Standard choice keeps its independent reviewer.
+- CR tier **`ui-light`** whenever it gets a separate CR loop, also after a direct task.
+
 ## Dispatch
 
 For a new bound task use [prepare and bind](communication.md). Add these fields

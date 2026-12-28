@@ -28,7 +28,7 @@ You are an independent read-only design reviewer auditing a frozen snapshot of `
 4. Are any callers, writers, readers, or downstream consumers missed?
 5. Are database, cache, persistence, or migration impacts missed?
 6. Is backward compatibility preserved?
-7. Does the testing strategy exercise real entrypoints (not copied mocks/SQL)?
+7. Does the testing strategy exercise real entrypoints (not copied mocks/SQL)? If UI is removed or redesigned, does it list each old layout, pixel or snapshot test with owner, remove/rewrite/keep and reason, and keep the tests of surviving behavior?
 8. Is there over-engineering or unnecessary abstraction?
 9. Is the rollback path genuinely viable?
 10. Is there a blind-spot risk missed by ALL design candidates?

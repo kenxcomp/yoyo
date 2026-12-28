@@ -29,6 +29,10 @@ Use English for all inter-agent briefs, review dispositions, incidents, and rece
    the verified target baseline to this exact HEAD. Provide acceptance criteria,
    applicable repository rules, user constraints and known test limitations.
    Preserve its original response, including every finding and severity.
+   Tell it the severity rule for findings about tests alone: P3 for
+   [UI polish](test-scope.md#tests-by-risk-class). Elsewhere P2 only if it names a
+   core business or data-safety behavior that the tests leave unverified. Damage to
+   real data or an external system is judged by that damage.
 
 Classify pre-existing defects separately before recording the review. Never defer a
 current P0/P1 by labeling it out of scope. For confirmed unrelated medium/high

@@ -84,6 +84,12 @@ recover_pending_tx() {
       *) die "pending finish tx round dir outside rounds/: $tx_round (pending.tx preserved)" ;;
     esac
     [ -f "$tx_dir/verdict.out" ] && [ ! -L "$tx_dir/verdict.out" ] || die "pending finish tx missing verdict.out: $tx_dir (pending.tx preserved)"
+    # Older transactions have no staged artifacts. A reclassified result needs them.
+    if grep -q '^ *"reclassified" *:' "$tx_dir/active_round.json" 2>/dev/null; then
+      for artifact in review.md ledger-fragment.md; do
+        [ -f "$tx_dir/$artifact" ] && [ ! -L "$tx_dir/$artifact" ] || die "pending finish tx missing $artifact: $tx_dir (pending.tx preserved)"
+      done
+    fi
   fi
 
   _tx_replace_file "$tx_dir/ledger.full" "$LEDGER" "ledger"
@@ -93,6 +99,11 @@ recover_pending_tx() {
   _tx_replace_file "$tx_dir/state.full" "$STATE" "state"
 
   if [ "$tx_kind" = "finish" ]; then
+    for artifact in review.md ledger-fragment.md; do
+      if [ -e "$tx_dir/$artifact" ] || [ -L "$tx_dir/$artifact" ]; then
+        _tx_replace_file "$tx_dir/$artifact" "$tx_round/$artifact" "$artifact"
+      fi
+    done
     if [ -f "$tx_dir/active_round.json" ]; then
       _tx_replace_file "$tx_dir/active_round.json" "$tx_round/active_round.json" "active_round.json"
     fi
