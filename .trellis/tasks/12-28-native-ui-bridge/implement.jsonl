@@ -1,0 +1,8 @@
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Reuse the owner validators, locks and stores instead of a second implementation"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "HTTP contract, adapters, owner stores and skills must agree on states and codes"}
+{"file": "docs/agent-architecture.md", "reason": "Stage authority and the trust boundary of one OS account"}
+{"file": "plugins/t3-workflow/references/kerrigan.md", "reason": "Reply, request and display proofs that the instructions must satisfy"}
+{"file": "plugins/t3-workflow/references/standing-rules.md", "reason": "Rule categories, scopes and the authority of a user click"}
+{"file": "plugins/t3-workflow/references/coordinator-cleanup.md", "reason": "Input digest and settle path that the group module reuses"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Group commands, receipts and Dispatcher authority"}
+{"file": ".trellis/tasks/12-28-native-ui-bridge/research/plans/review-ledger.md", "reason": "D8 and D10 checks and the guards of the other classes"}

@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Verify that bridge, panel and CLI give the same records"}
+{"file": "docs/agent-architecture.md", "reason": "Verify that no route gains authority"}
+{"file": "plugins/t3-workflow/references/kerrigan.md", "reason": "Verify that only a real user message is accepted as a reply"}
+{"file": "plugins/t3-workflow/references/coordinator-cleanup.md", "reason": "Verify that cleanup starts only with the confirmed digest"}
+{"file": ".trellis/tasks/12-28-native-ui-bridge/design.md", "reason": "Verify invariants I-1 to I-10 and the accepted limits"}
+{"file": ".trellis/tasks/12-28-native-ui-bridge/research/plans/review-ledger.md", "reason": "Verify the implementation checks and the mandatory guards"}
