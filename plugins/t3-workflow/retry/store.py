@@ -1,6 +1,5 @@
 """Thread-scoped snapshot and batch-retry session store + Phase 2 eval export contract."""
-from contextlib import contextmanager
-import fcntl
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -16,6 +15,7 @@ from .snapshots import (
     REF_PREFIX,
     AdoptPreMutationError,
     NestedGitRetainedError,
+    _checkout_adopt_lock,
     adopt_worktree,
     candidate_diff,
     capture_tree_commit,
@@ -25,6 +25,7 @@ from .snapshots import (
     create_snapshot,
     create_unique_ref,
     delete_snapshot,
+    flock_exclusive,
     index_commit_sha_of,
     index_tree_sha_of,
     pending_adoption_state,
@@ -156,6 +157,10 @@ def _validate_metadata(role, problem, reason, attempt_round, prior_turns):
 
 
 class RetryStore:
+    """Three arguments of the writers are optional, and without them nothing changes for a caller. wait: seconds until
+    a held lock is reported as busy. start: called once with all locks held, before the first effect; it may raise.
+    Given IDs replace the random ones, so that a caller can record them first."""
+
     def __init__(self, repo, thread_id):
         if not thread_id or not isinstance(thread_id, str):
             raise ValueError("thread_id is required")
@@ -166,12 +171,19 @@ class RetryStore:
         self.path = base / (_digest(thread_id) + ".json")
 
     @contextmanager
-    def locked(self):
+    def locked(self, wait=None):
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         lock_path = self.path.with_suffix(".lock")
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "r+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            flock_exclusive(lock, "retry_store", wait)
+            yield
+
+    @contextmanager
+    def _writing(self, wait, start):
+        with self.locked(wait):
+            if start:
+                start()
             yield
 
     def _empty(self):
@@ -211,39 +223,58 @@ class RetryStore:
             finally:
                 Path(tmp.name).unlink(missing_ok=True)
 
-    def create_snapshot(self, *, label="", source_point=None, origin=None, note="", prompt="", eval_candidate=False):
+    def create_snapshot(self, *, label="", source_point=None, origin=None, note="", prompt="", eval_candidate=False,
+                        snapshot_id="", message="", wait=None, start=None):
         sp = _normalize_source_point(source_point)
         origin_norm = _normalize_route(origin) if origin else None
         clean_prompt = prompt.strip()
         if eval_candidate:
             _require_replay_prompt(clean_prompt)
-        snap_id = _short_id("snap")
-        git_info = create_snapshot(self.repo, snap_id, message=f"t3-retry {label or snap_id}")
-        entry = dict(
-            id=snap_id,
-            label=label.strip() or snap_id,
-            createdAt=_now_ms(),
-            repoRoot=str(self.repo),
-            sourcePoint=sp,
-            gitRef=git_info["gitRef"],
-            gitSha=git_info["snapshotSha"],
-            headSha=git_info["headSha"],
-            indexTreeSha=git_info["indexTreeSha"],
-            indexCommitSha=git_info["indexCommitSha"],
-            dirtyCount=git_info["dirtyCount"],
-            origin=origin_norm,
-            prompt=clean_prompt,
-            note=note.strip(),
-            evalCandidate=bool(eval_candidate),
-        )
-        with self.locked():
+        snap_id = snapshot_id or _short_id("snap")
+
+        def capture():
+            git_info = create_snapshot(self.repo, snap_id, message=message or f"t3-retry {label or snap_id}")
+            return dict(
+                id=snap_id,
+                label=label.strip() or snap_id,
+                createdAt=_now_ms(),
+                repoRoot=str(self.repo),
+                sourcePoint=sp,
+                gitRef=git_info["gitRef"],
+                gitSha=git_info["snapshotSha"],
+                headSha=git_info["headSha"],
+                indexTreeSha=git_info["indexTreeSha"],
+                indexCommitSha=git_info["indexCommitSha"],
+                dirtyCount=git_info["dirtyCount"],
+                origin=origin_norm,
+                prompt=clean_prompt,
+                note=note.strip(),
+                evalCandidate=bool(eval_candidate),
+            )
+
+        entry = None if start else capture()
+        with self._writing(wait, start):
+            entry = entry or capture()
             data = self.load()
             data["snapshots"].insert(0, entry)
             self._write(data)
         return entry
 
-    def delete_snapshot(self, snapshot_id):
-        with self.locked():
+    def rename_snapshot(self, snapshot_id, label, *, wait=None, start=None):
+        clean = (label or "").strip()
+        if not clean:
+            raise ValueError("snapshot label is required")
+        with self._writing(wait, start):
+            data = self.load()
+            entry = next((s for s in data["snapshots"] if s["id"] == snapshot_id), None)
+            if not entry:
+                raise KeyError(f"unknown snapshot: {snapshot_id}")
+            entry["label"] = clean
+            self._write(data)
+        return entry
+
+    def delete_snapshot(self, snapshot_id, *, wait=None, start=None):
+        with self._writing(wait, start):
             data = self.load()
             active_refs = [s["id"] for s in data["sessions"]
                            if s.get("snapshotId") == snapshot_id and not s.get("outcome")]
@@ -263,14 +294,14 @@ class RetryStore:
             delete_snapshot(self.repo, removed["gitRef"])
         return removed
 
-    def save_combo(self, name, routes):
+    def save_combo(self, name, routes, *, wait=None, start=None):
         clean = (name or "").strip()
         if not 1 <= len(clean) <= 40:
             raise ValueError("combo name must be 1..40 chars")
         normalized = [_normalize_route(r) for r in routes]
         if not normalized:
             raise ValueError("combo requires at least one candidate")
-        with self.locked():
+        with self._writing(wait, start):
             data = self.load()
             combos = [c for c in data.get("savedCombos", []) if c["name"] != clean]
             combos.insert(0, dict(name=clean, routes=normalized, updatedAt=_now_ms()))
@@ -278,8 +309,8 @@ class RetryStore:
             self._write(data)
             return data["savedCombos"]
 
-    def delete_combo(self, name):
-        with self.locked():
+    def delete_combo(self, name, *, wait=None, start=None):
+        with self._writing(wait, start):
             data = self.load()
             data["savedCombos"] = [c for c in data.get("savedCombos", []) if c["name"] != name]
             self._write(data)
@@ -288,7 +319,8 @@ class RetryStore:
     def plan_session(self, *, snapshot_id=None, source_point=None, mode="readonly", candidates=(),
                      role="HOST", problem="implementation", reason="other", blind=False,
                      origin=None, origin_prompt="", prompt="", replace_prompt=False, prior_turns=0,
-                     attempt_round=1, eval_candidate=False):
+                     attempt_round=1, eval_candidate=False, session_id="", auto_snapshot_id="", message="",
+                     wait=None, start=None):
         if mode not in VALID_MODES:
             raise ValueError(f"invalid mode: {mode}")
         _validate_metadata(role, problem, reason, int(attempt_round), int(prior_turns))
@@ -299,7 +331,7 @@ class RetryStore:
         if snapshot_id and source_point:
             raise ValueError("cannot specify both snapshot_id and source_point")
 
-        with self.locked():
+        with self._writing(wait, start):
             data = self.load()
             snap = None
             auto_snap_ref = ""
@@ -326,13 +358,13 @@ class RetryStore:
             if eval_candidate:
                 _require_replay_prompt(resolved_origin_prompt)
 
-            session_id = _short_id("retry")
+            session_id = session_id or _short_id("retry")
             if any(s["id"] == session_id for s in data["sessions"]):
                 raise RuntimeError(f"session id collision: {session_id}")
 
             if not snapshot_id:
-                snap_id = _short_id("snap")
-                git_info = create_snapshot(self.repo, snap_id, message=f"t3-retry auto {snap_id}")
+                snap_id = auto_snapshot_id or _short_id("snap")
+                git_info = create_snapshot(self.repo, snap_id, message=message or f"t3-retry auto {snap_id}")
                 auto_snap_ref = git_info["gitRef"]
                 snap = dict(
                     id=snap_id,
@@ -536,14 +568,17 @@ class RetryStore:
                 diffs[cand["id"]] = dict(exists=False, changedCount=0, files=[], stat="", patch="")
         return diffs
 
-    def _snapshot_candidate_worktree(self, session_id, cand, *, post_cleanup=False, base_sha=""):
-        """Best-effort snapshot of a candidate worktree; deduplicates post-cleanup captures by tree SHA."""
+    def _snapshot_candidate_worktree(self, session_id, cand, *, post_cleanup=False, base_sha="", keep_post=False):
+        """Best-effort snapshot of a candidate worktree; deduplicates post-cleanup captures by tree SHA.
+        keep_post: a -post ref that exists is final. Other content in the directory is retained, never pinned over it."""
         wt = cand.get("worktreePath")
         if not wt or not Path(wt).is_dir():
             if cand.get("resultSha"):
                 cand.pop("snapshotError", None)
             return True
         try:
+            if keep_post and repo_paths(wt)[0] != Path(wt).resolve():
+                raise RuntimeError("candidate directory is no longer a Git worktree; worktree retained")
             info = capture_tree_commit(
                 wt, message=f"t3-retry result {session_id}/{cand['id']}",
                 base_sha=base_sha, check_nested_git=True,
@@ -555,13 +590,26 @@ class RetryStore:
                     f"worktree retained"
                 )
                 return False
-            if post_cleanup and cand.get("resultSha"):
+            post_id = f"{session_id}-{cand['id']}-post"
+            saved_post = ""
+            if keep_post and commit_exists(self.repo, cand.get("postCleanupSha") or REF_PREFIX + post_id):
+                saved_post = commit_sha_of(self.repo, cand.get("postCleanupSha") or REF_PREFIX + post_id)
+            if saved_post:
+                if (info["treeSha"] != tree_sha_of(self.repo, saved_post)
+                        or info["indexTreeSha"] != index_tree_sha_of(self.repo, saved_post)):
+                    cand["snapshotError"] = "worktree differs from its saved post-cleanup result; worktree retained"
+                    return False
+                cand["postCleanupRef"] = REF_PREFIX + post_id
+                cand["postCleanupSha"] = saved_post
+            elif keep_post and cand.get("postCleanupSha"):
+                raise RuntimeError("saved post-cleanup result is missing; worktree retained")
+            elif post_cleanup and cand.get("resultSha"):
                 prev_tree = cand.get("resultTreeSha") or tree_sha_of(self.repo, cand["resultSha"])
                 prev_idx_tree = cand.get("resultIndexTreeSha") or index_tree_sha_of(self.repo, cand["resultSha"])
                 # Fail-safe: if previous index tree cannot be resolved, pin -post rather than dropping staged-only edits.
                 changed = (info["treeSha"] != prev_tree) or (not prev_idx_tree) or (info["indexTreeSha"] != prev_idx_tree)
                 if changed:
-                    ref = pin_snapshot_ref(self.repo, f"{session_id}-{cand['id']}-post", info["snapshotSha"])
+                    ref = pin_snapshot_ref(self.repo, post_id, info["snapshotSha"])
                     cand["postCleanupRef"] = ref
                     cand["postCleanupSha"] = info["snapshotSha"]
             else:
@@ -581,8 +629,9 @@ class RetryStore:
         if expected and expected != str(self.repo):
             raise ValueError(f"session {session['id']} belongs to checkout {expected}, not {self.repo}")
 
-    def _cleanup_candidates(self, session, *, snap_ok=None, post_cleanup=False):
-        """Shared per-candidate worktree cleanup with uniform TimeoutExpired/OSError/RuntimeError fault isolation."""
+    def _cleanup_candidates(self, session, *, snap_ok=None, save=None, prune=True):
+        """Shared per-candidate worktree cleanup with uniform TimeoutExpired/OSError/RuntimeError fault isolation.
+        Without snap_ok each candidate is captured here, and save() records its refs before the directory goes."""
         cleaned, retained = [], []
         for cand in session["candidates"]:
             wt = cand.get("worktreePath")
@@ -596,21 +645,23 @@ class RetryStore:
                     retained.append(cand["id"])
                     continue
             elif not self._snapshot_candidate_worktree(
-                session["id"], cand, post_cleanup=post_cleanup, base_sha=session.get("snapshotSha", ""),
+                session["id"], cand, post_cleanup=True, base_sha=session.get("snapshotSha", ""), keep_post=True,
             ):
                 retained.append(cand["id"])
                 continue
+            else:
+                save()
             try:
-                remove_worktree(self.repo, wt, base_sha=session.get("snapshotSha", ""))
+                remove_worktree(self.repo, wt, base_sha=session.get("snapshotSha", ""), prune=prune)
                 cleaned.append(cand["id"])
                 cand["worktreePath"] = ""
             except (OSError, RuntimeError, subprocess.TimeoutExpired):
                 retained.append(cand["id"])
         return cleaned, retained
 
-    def cleanup_session_worktrees(self, session_id):
+    def cleanup_session_worktrees(self, session_id, *, prune=True, wait=None, start=None):
         """Snapshot and remove retained temporary worktrees for non-running candidates of a resolved session."""
-        with self.locked():
+        with self._writing(wait, start):
             data = self.load()
             session = next((s for s in data["sessions"] if s["id"] == session_id), None)
             if not session:
@@ -618,7 +669,7 @@ class RetryStore:
             self._verify_checkout(session)
             if not session.get("outcome"):
                 raise ValueError("cannot clean up worktrees before session is resolved or cancelled")
-            cleaned, retained = self._cleanup_candidates(session, post_cleanup=True)
+            cleaned, retained = self._cleanup_candidates(session, save=lambda: self._write(data), prune=prune)
             self._write(data)
             return dict(session=session, cleanedWorktrees=cleaned, retainedWorktrees=retained)
 
@@ -651,12 +702,18 @@ class RetryStore:
 
     def resolve_session(self, session_id, *, outcome, winner_id="", adopt=False, cleanup=True,
                         eval_candidate=None, record_metrics=True, coordinator_id=None, task_id=None,
-                        confirm_pending=""):
+                        confirm_pending="", backup_id="", wait=None, start=None):
+        """With start, the checkout lock is taken here too, once and right after the store lock, so that the caller's
+        check covers the checkout as well. Without it the lock points stay where they were."""
         if outcome not in VALID_OUTCOMES:
             raise ValueError(f"invalid outcome: {outcome}")
         if confirm_pending not in ("", "finalize", "abandon"):
             raise ValueError(f"invalid confirm_pending action: {confirm_pending}")
-        with self.locked():
+        checkout_held = start is not None
+        checkout = _checkout_adopt_lock(self.common_dir, self.repo, wait) if checkout_held else nullcontext()
+        with self.locked(wait), checkout:
+            if start:
+                start()
             data = self.load()
             session = next((s for s in data["sessions"] if s["id"] == session_id), None)
             if not session:
@@ -698,7 +755,7 @@ class RetryStore:
                 has_pending_backup = bool(pending_backup_ref) and commit_exists(self.repo, pending_backup_ref)
                 pending_state = pending_adoption_state(
                     self.repo, pending.get("resultSha", ""), session.get("snapshotSha", ""), pending_backup_ref,
-                    write_started=pending.get("writeStarted"),
+                    write_started=pending.get("writeStarted"), lock_held=checkout_held,
                 )
                 if outcome == "cancelled" and not winner_id and not adopt:
                     if confirm_pending == "finalize":
@@ -791,7 +848,7 @@ class RetryStore:
                 if not target_sha:
                     err = winner.get("snapshotError") or "winning candidate worktree is missing or could not be snapshotted"
                     raise RuntimeError(f"cannot adopt winner: {err}")
-                orig_backup_id = (pending.get("backupId") if pending else "") or _short_id("preadopt")
+                orig_backup_id = (pending.get("backupId") if pending else "") or backup_id or _short_id("preadopt")
                 orig_backup_ref = REF_PREFIX + orig_backup_id
                 has_orig_backup = bool(pending) and commit_exists(self.repo, orig_backup_ref)
 
@@ -828,7 +885,7 @@ class RetryStore:
                     try:
                         adopt_info = adopt_worktree(
                             self.repo, target_sha, session["snapshotSha"], orig_backup_id,
-                            on_before_apply=_mark_write_started,
+                            on_before_apply=_mark_write_started, lock_held=checkout_held,
                         )
                     except AdoptPreMutationError:
                         # Checkout guaranteed untouched: clear pendingResolution without saving transient mutations and drop unused backup ref.

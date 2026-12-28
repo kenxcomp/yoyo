@@ -2,7 +2,7 @@
 
 ## Repository map
 
-- [T3 Workflow](plugins/t3-workflow/README.md) owns the model settings panel, branch coordination, design handoff, Red/Blue TDD, autonomous mode with its audit panel and [standing rules](plugins/t3-workflow/references/standing-rules.md), task cleanup, [coordinator retirement](plugins/t3-workflow/references/coordinator-cleanup.md), [peer inquiry](plugins/t3-workflow/references/peer-inquiry.md) between coordinators, the optional [Kerrigan hub](plugins/t3-workflow/references/kerrigan.md) and [read-only workflow reports](plugins/t3-workflow/references/insights.md).
+- [T3 Workflow](plugins/t3-workflow/README.md) owns the model settings panel, branch coordination, design handoff, Red/Blue TDD, autonomous mode with its audit panel and [standing rules](plugins/t3-workflow/references/standing-rules.md), task cleanup, [coordinator retirement](plugins/t3-workflow/references/coordinator-cleanup.md), [peer inquiry](plugins/t3-workflow/references/peer-inquiry.md) between coordinators, the optional [Kerrigan hub](plugins/t3-workflow/references/kerrigan.md), the loopback [Native UI Bridge](plugins/t3-workflow/references/native-ui-bridge.md) for a separate embedded frontend and [read-only workflow reports](plugins/t3-workflow/references/insights.md).
 - [T3 Tri-Plan](plugins/t3-tri-plan/README.md) owns independent proposals, blind judging, design review and Trellis activation.
 - [T3 CR Loop](plugins/t3-cr-loop/README.md) owns review rounds and the local stop, local merge and PR workflows.
 
@@ -32,6 +32,7 @@ bash plugins/t3-cr-loop/scripts/test-t3-cr-state.sh
 bash plugins/t3-cr-loop/scripts/test-t3-cr-standing.sh
 python3 -B plugins/t3-cr-loop/scripts/test-cr-contributions.py
 python3 -B -m unittest discover -s plugins/t3-workflow/tests
+python3 -B -m unittest discover -s plugins/t3-workflow/tests -p 'test_native_bridge*.py'
 python3 -B -m unittest discover -s plugins/t3-workflow/observability
 python3 -B -m unittest discover -s plugins/t3-workflow/retry
 python3 -B -m unittest discover -s plugins/t3-workflow/benchmarks

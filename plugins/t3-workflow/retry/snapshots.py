@@ -1,5 +1,5 @@
 """Lightweight hidden-ref Git snapshots and isolated retry worktrees."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
 import os
@@ -297,13 +297,22 @@ def _inspect_status(top, extra_env=None):
     return dirty_count, dirty_submodules
 
 
+def flock_exclusive(handle, kind, wait):
+    if wait is None:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+    else:
+        from communication.group_store import wait_flock
+        wait_flock(handle, kind, timeout=wait)
+
+
 @contextmanager
-def _checkout_adopt_lock(common_dir, top):
+def _checkout_adopt_lock(common_dir, top, wait=None):
+    """wait: seconds until a held lock is reported as busy. None waits without a limit."""
     lock_name = f"t3-retry-adopt-{hashlib.sha256(str(top).encode()).hexdigest()[:16]}.lock"
     lock_path = Path(common_dir) / lock_name
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "r+b") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+        flock_exclusive(fh, "retry_checkout", wait)
         yield
 
 
@@ -322,29 +331,38 @@ def _find_nested_git_repos(top):
     return found
 
 
+def private_index(top, head_sha, directory, *, config=()):
+    """Copy the index into directory and return the environment that selects the copy. The real index stays as it is.
+
+    Clears assume-unchanged (e.g. core.ignoreStat=true) in the copy while preserving sparse-checkout (S). The preview of
+    the Native UI Bridge reads through this copy too, so that it shows what capture_tree_commit records.
+    config: more `-c` options for Git."""
+    idx_raw = _git(top, "--no-optional-locks", "rev-parse", "--git-path", "index").stdout.strip()
+    real_idx = Path(idx_raw) if os.path.isabs(idx_raw) else (Path(top) / idx_raw)
+    idx = Path(directory) / "index"
+    env = {"GIT_INDEX_FILE": str(idx)}
+    if real_idx.is_file():
+        shutil.copy2(real_idx, idx)
+    elif head_sha:
+        _git(top, *config, "read-tree", head_sha, extra_env=env)
+    ls_raw = _git_bytes(top, "--no-optional-locks", *config, "ls-files", "-v", "-z", extra_env=env).stdout
+    assume_unchanged = [rec[2:] for rec in ls_raw.split(b"\x00") if rec.startswith(b"h ") and len(rec) > 2]
+    if assume_unchanged:
+        _git_bytes(
+            top, *config, "-c", "core.ignoreStat=false", "update-index", "--no-assume-unchanged", "-z", "--stdin",
+            extra_env=env, input_bytes=b"\x00".join(assume_unchanged) + b"\x00",
+        )
+    return env
+
+
 def capture_tree_commit(repo, message="t3-retry snapshot", *, base_sha="", check_nested_git=False):
     """Capture working tree seeded from the real index without mutating or refreshing the real index."""
     top, _ = repo_paths(repo)
     head_sha = _git(top, "--no-optional-locks", "rev-parse", "HEAD").stdout.strip() if _has_head(top) else ""
-    idx_raw = _git(top, "--no-optional-locks", "rev-parse", "--git-path", "index").stdout.strip()
-    real_idx = Path(idx_raw) if os.path.isabs(idx_raw) else (top / idx_raw)
 
     with tempfile.TemporaryDirectory(prefix="t3-snap-idx-") as tmp:
-        idx = Path(tmp) / "index"
-        env = {"GIT_INDEX_FILE": str(idx)}
-        if real_idx.is_file():
-            shutil.copy2(real_idx, idx)
-        elif head_sha:
-            _git(top, "read-tree", head_sha, extra_env=env)
+        env = private_index(top, head_sha, tmp)
         index_tree_sha = _git(top, "write-tree", extra_env=env).stdout.strip()
-        # Clear assume-unchanged (e.g. core.ignoreStat=true) in the temp index only while preserving sparse-checkout (S).
-        ls_raw = _git_bytes(top, "--no-optional-locks", "ls-files", "-v", "-z", extra_env=env).stdout
-        assume_unchanged = [rec[2:] for rec in ls_raw.split(b"\x00") if rec.startswith(b"h ") and len(rec) > 2]
-        if assume_unchanged:
-            _git_bytes(
-                top, "-c", "core.ignoreStat=false", "update-index", "--no-assume-unchanged", "-z", "--stdin",
-                extra_env=env, input_bytes=b"\x00".join(assume_unchanged) + b"\x00",
-            )
         # Inspect status on the cleared temp index so assume-unchanged submodules cannot hide dirty state.
         dirty_count, dirty_submodules = _inspect_status(top, extra_env=env)
         _git(top, "-c", "core.ignoreStat=false", "add", "-A", extra_env=env)
@@ -752,9 +770,10 @@ def _gitlink_changes(top, wt_target, base_sha, *, captured_tree_sha=""):
     return sorted(changed)
 
 
-def pending_adoption_state(repo, result_sha, base_sha, orig_backup_ref="", *, write_started=None):
+def pending_adoption_state(repo, result_sha, base_sha, orig_backup_ref="", *, write_started=None, lock_held=False):
     """Classify an unfinished adoption as 'unwritten', 'landed', or 'uncertain' without mutating checkout.
-    write_started is tri-state: False (explicitly pre-write), True (entered write phase), None (legacy unknown)."""
+    write_started is tri-state: False (explicitly pre-write), True (entered write phase), None (legacy unknown).
+    lock_held: the caller holds the checkout lock. A second descriptor in this process would wait for it forever."""
     try:
         if write_started is False:
             return "unwritten"
@@ -763,7 +782,7 @@ def pending_adoption_state(repo, result_sha, base_sha, orig_backup_ref="", *, wr
             return "uncertain" if write_started is True else "unwritten"
         if not commit_exists(top, result_sha) or not commit_exists(top, base_sha):
             return "uncertain"
-        with _checkout_adopt_lock(common, top):
+        with nullcontext() if lock_held else _checkout_adopt_lock(common, top):
             live_sha = capture_tree_commit(top, message="t3-retry pending state check")["snapshotSha"]
             if _trees_equal(top, live_sha, orig_backup_ref):
                 # When write_started is True or unknown (legacy record with existing backup), tree == backup
@@ -781,8 +800,9 @@ def pending_adoption_state(repo, result_sha, base_sha, orig_backup_ref="", *, wr
         return "uncertain"
 
 
-def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=None):
-    """Atomically apply a pinned result commit onto repo without touching the staging index (serialized per checkout)."""
+def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=None, lock_held=False):
+    """Atomically apply a pinned result commit onto repo without touching the staging index (serialized per checkout).
+    lock_held: as in pending_adoption_state."""
     _check_id(backup_id, "backup_id")
     applying = False
     created_backup_ref = ""
@@ -792,7 +812,7 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=Non
         if not commit_exists(top, result_sha):
             raise AdoptPreMutationError(f"pinned candidate commit {result_sha} is missing")
 
-        with _checkout_adopt_lock(common, top):
+        with nullcontext() if lock_held else _checkout_adopt_lock(common, top):
             existed_before = commit_exists(top, REF_PREFIX + backup_id)
             backup = create_snapshot(top, backup_id, message="t3-retry pre-adopt backup")
             if not existed_before:
@@ -927,9 +947,19 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=Non
     )
 
 
-def remove_worktree(repo, wt_path, *, allow_nested_git=False, base_sha=""):
+def _registration(top, target):
+    """The attributes of a registered worktree, such as `locked`, or None when Git does not know the path."""
+    for entry in _git(top, "worktree", "list", "--porcelain", "-z").stdout.split("\0\0"):
+        names = dict(line.partition(" ")[::2] for line in entry.split("\0") if line)
+        if names.get("worktree") and os.path.realpath(names["worktree"]) == str(target):
+            return names
+    return None
+
+
+def remove_worktree(repo, wt_path, *, allow_nested_git=False, base_sha="", prune=True):
     """Safely remove ONLY worktrees located inside <git-common-dir>/t3-retry-worktrees/.
-    Refuses to delete worktrees containing initialized nested Git repos or gitlink changes unless allow_nested_git=True."""
+    Refuses to delete worktrees containing initialized nested Git repos or gitlink changes unless allow_nested_git=True.
+    prune=False leaves stale registrations of other worktrees alone, and fails while its own one remains."""
     if not wt_path:
         return False
     top, common = repo_paths(repo)
@@ -949,11 +979,19 @@ def remove_worktree(repo, wt_path, *, allow_nested_git=False, base_sha=""):
                     nested_repos=protected,
                 )
         proc = _git(top, "worktree", "remove", "--force", str(target), check=False)
+        if proc.returncode != 0 and not prune and "locked" in (_registration(top, target) or ()):
+            raise OSError(f"the worktree is locked: {target}")
         if proc.returncode != 0 and target.exists():
             shutil.rmtree(target)
         if target.exists():
             raise OSError(f"failed to remove worktree directory: {target}")
-    _git(top, "worktree", "prune", check=False)
+    if prune:
+        _git(top, "worktree", "prune", check=False)
+    else:
+        # Drops only the registration that an interrupted removal of this directory may have left.
+        _git(top, "worktree", "remove", "--force", str(target), check=False)
+        if _registration(top, target) is not None:
+            raise OSError(f"the worktree is still registered: {target}")
     parent = target.parent
     if parent != base and base in parent.parents and parent.is_dir():
         try:

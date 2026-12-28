@@ -158,6 +158,8 @@ limits: [build outputs](build-outputs.md), sections 4 and 5.
 
 ## Settlement closes the leftovers of a task
 
+The payload of `task.settle` may carry `inputDigest`, the digest of the Worker's worktree and cleanup manifest that the user has confirmed. `$t3-coordinator-cleanup` and the [settle message of the embedded view](native-ui-bridge.md#92-project-groups) set it. The Worker compares it with `check-inputs` before its first deletion and deletes nothing after a change.
+
 `group settle-cleanup --confirm-organized` sets the task to `settled`. In the same write it closes what still belongs to this
 task, for every transport mode:
 

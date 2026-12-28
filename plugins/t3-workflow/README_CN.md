@@ -188,6 +188,16 @@ python3 -B plugins/t3-workflow/scripts/t3-flow.py disk-audit
 
 它会列出已完成任务的工作树、已登记和来源不明的构建产物，并附上 DerivedData、模拟器等大目录供参考。脚本可加 `--json`。详见[构建产物说明](references/build-outputs.md)。
 
+### Native UI Bridge
+
+Native UI Bridge 是一个本机服务，为 T3 Code 0.1.17 及以上版本的内嵌 Yoyo 界面提供数据和操作，覆盖 Kerrigan 总台、项目组、自主模式审计、断点重试和模型设置。它本身没有界面。内嵌界面需要另外的自定义前端，本插件不包含。**没有连接前端时一切照旧**，继续使用本文介绍的面板和对话。
+
+- **只在本机。** 只监听 `127.0.0.1`，只响应持有短期租约的前端，空闲 30 分钟后退出。它不会自行启动。
+- **规则和记录不变。** 所有写入仍由原有模块完成。回答提问、发起需求和清理任务仍是一条消息，由你在线程里亲自提交。
+- **中断后可恢复。** 重复的请求返回已记录的结果。采纳过程因崩溃中断时，会说明当前状态，并只给出仍然安全的选项。
+
+运行 `python3 -B plugins/t3-workflow/scripts/t3-native-bridge.py capability` 可以查看是否已连接内嵌界面，以及未连接的原因。详见 [Bridge 契约](references/native-ui-bridge.md)。
+
 ### 视觉还原门禁
 
 按已定稿设计实现的界面，成品必须与设计一致。启动任务时只要指定了设计稿，在独立评审对照设计检查过真实应用的截图之前，任务就不能完成、不能提 PR，也不能合并。
@@ -263,6 +273,7 @@ bash plugins/t3-workflow/scripts/test-t3-workflow-state.sh
 bash plugins/t3-workflow/scripts/test-t3-autonomous-state.sh
 bash plugins/t3-workflow/scripts/test-t3-handoff.sh
 python3 -B -m unittest discover -s plugins/t3-workflow/tests
+python3 -B -m unittest discover -s plugins/t3-workflow/tests -p 'test_native_bridge*.py'  # 只测 Bridge
 python3 -B -m unittest discover -s plugins/t3-workflow/observability
 python3 -B -m unittest discover -s plugins/t3-workflow/retry
 python3 -B -m unittest discover -s plugins/t3-workflow/benchmarks

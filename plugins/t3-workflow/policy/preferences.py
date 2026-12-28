@@ -123,8 +123,29 @@ def _write_atomic(path, data):
             Path(tmp.name).unlink(missing_ok=True)
 
 
+def _prompt_value(layers, scope, prompt):
+    """What a layer stores for a prompt. None means no entry, so the prompt of an outer scope applies."""
+    if prompt is None:
+        return None
+    require(isinstance(prompt, str), "invalid ui design prompt")
+    cleaned = prompt.replace("\r\n", "\n").replace("\r", "\n").strip()
+    _validate_ui_prompt(cleaned)
+    outer = next((layers[level]["uiDesignPrompt"] for level in reversed(SCOPES[:SCOPES.index(scope)])
+                  if "uiDesignPrompt" in layers[level]), "")
+    # An empty entry is only needed to hide a prompt of an outer scope.
+    return cleaned if cleaned or outer else None
+
+
+def is_prompt_saved(layers, scope, prompt):
+    """Whether the layer has exactly the entry, or the missing entry, that saving this prompt leaves.
+
+    A redundant empty entry does not count: it would hide a later prompt of an outer scope."""
+    return layers[scope].get("uiDesignPrompt") == _prompt_value(layers, scope, prompt)
+
+
 def save_preferences(keys, *, revision, scope, tier=_UNSET, shadow=_UNSET, metrics=_UNSET,
-                     ui_design=_UNSET, ui_design_prompt=_UNSET):
+                     ui_design=_UNSET, ui_design_prompt=_UNSET, wait=None, start=None):
+    """wait: seconds until a held lock is reported as busy. start: called once under the lock, before the write."""
     require(scope in SCOPES and (scope == "global" or KEY.fullmatch(keys.get(scope, ""))),
             "missing scope identity")
     require(metrics is _UNSET or metrics is None or type(metrics) is bool, "invalid collection toggle")
@@ -133,7 +154,11 @@ def save_preferences(keys, *, revision, scope, tier=_UNSET, shadow=_UNSET, metri
     require(not path.parent.is_symlink(), "unsafe strategy directory")
     fd = os.open(path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "r+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if wait is None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            from communication.group_store import wait_flock
+            wait_flock(lock, "strategy", timeout=wait)
         data = _read()
         require(_view(data, keys)["revision"] == revision, "strategy changed, reload before saving")
         layer = dict(data["global_layer"] if scope == "global" else data[scope].get(keys[scope], {}))
@@ -153,24 +178,11 @@ def save_preferences(keys, *, revision, scope, tier=_UNSET, shadow=_UNSET, metri
             else:
                 layer["uiDesign"] = ui_design
         if ui_design_prompt is not _UNSET:
-            if ui_design_prompt is None:
+            prompt = _prompt_value(_view(data, keys)["layers"], scope, ui_design_prompt)
+            if prompt is None:
                 layer.pop("uiDesignPrompt", None)
             else:
-                require(isinstance(ui_design_prompt, str), "invalid ui design prompt")
-                cleaned = ui_design_prompt.replace("\r\n", "\n").replace("\r", "\n").strip()
-                _validate_ui_prompt(cleaned)
-                if cleaned:
-                    layer["uiDesignPrompt"] = cleaned
-                else:
-                    ancestor_prompt = ""
-                    for level in SCOPES[:SCOPES.index(scope)]:
-                        src = data["global_layer"] if level == "global" else data[level].get(keys.get(level, ""), {})
-                        if "uiDesignPrompt" in src:
-                            ancestor_prompt = src["uiDesignPrompt"]
-                    if ancestor_prompt:
-                        layer["uiDesignPrompt"] = ""
-                    else:
-                        layer.pop("uiDesignPrompt", None)
+                layer["uiDesignPrompt"] = prompt
         _validate(layer)
         if metrics is not _UNSET and metrics is not None:
             data["metrics"] = metrics
@@ -180,6 +192,8 @@ def save_preferences(keys, *, revision, scope, tier=_UNSET, shadow=_UNSET, metri
             data[scope][keys[scope]] = layer
         else:
             data[scope].pop(keys[scope], None)
+        if start:
+            start()
         _write_atomic(path, data)
     return _view(data, keys)
 

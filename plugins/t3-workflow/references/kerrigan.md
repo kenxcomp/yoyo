@@ -79,7 +79,7 @@ Run it first in every turn. `outcome` is `turn`:
 
 `items`, `open` and the `requests` with a coordinator have its `link`, `groupId` and `project`. `request --project ID --group ID` takes the last two.
 
-`--item LABEL` gives `outcome: item` with one complete `text`, and counts nothing.
+`--item LABEL` gives `outcome: item` with one complete `text`, and counts nothing. It answers a display request of the embedded view.
 
 ### `reply`
 
@@ -216,7 +216,7 @@ A closed JSON object:
 
 `blocker`, `decision`, `confirmation` and `interview` stay open until they end. The others are informational. Line breaks and tabs are allowed. Other control characters, unknown fields, and texts with a handoff, inquiry, inquiry reply or Kerrigan marker are errors. Never put a secret or a confirmation code into an envelope.
 
-`--source-id` is a durable ID of the coordinator, such as the `decisionId`, at most 200 characters, and is never used again for another item of the group. `--strict` is required for PR merges, destructive Git, releases and data deletion.
+`--source-id` is a durable ID of the coordinator, such as the `decisionId`, at most 200 characters, and is never used again for another item of the group. Start it with `chat-only:` when the user must act in the coordinator thread itself: an embedded view then shows the link instead of an answer. `--strict` is required for PR merges, destructive Git, releases and data deletion.
 
 Step 2a mockups, model settings, the autonomous audit panel, `request_secret` and the retirement code of `$t3-coordinator-cleanup` stay in the coordinator thread. Publish a `notice` for them.
 
@@ -250,3 +250,5 @@ If `accept` or `bootstrap` refuses, stop and say so. Never bootstrap without the
 | `T3_KERRIGAN_REQUEST_V1 <requestId>` | Kerrigan to a coordinator. Run `accept --request`. In a launch it follows `/t3-branch-coordinator` and a blank line |
 
 Each has readable text and short rules for a receiver that does not know Kerrigan. None of them is ever answered automatically.
+
+Messages that start with `Kerrigan #` or `Kerrigan —` are prepared by an embedded view and submitted by the user in the Kerrigan thread. Their exact forms are in [section 9.1 of the bridge contract](native-ui-bridge.md#91-hub). They are the user's words and are quoted whole.

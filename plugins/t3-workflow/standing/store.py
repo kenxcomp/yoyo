@@ -120,7 +120,8 @@ def rules_lock(ctx, *, create=False):
             yield directory
 
 
-def _update(ctx, expected_digest, change, *, create=False):
+def _update(ctx, expected_digest, change, *, create=False, start=None):
+    """`start` is called once under the lock, before the first effect. It may raise."""
     def current(rules):
         if rules.digest != expected_digest:
             raise StaleRules("the rules changed; reload and try again")
@@ -134,6 +135,8 @@ def _update(ctx, expected_digest, change, *, create=False):
         data["projects"] = {key: rules for key, rules in data["projects"].items() if rules}
         schema.validate(data, "standing-rules.schema.json")
         raw = (encode(data) + "\n").encode("utf-8")
+        if start:
+            start()
         # Proving the parents first means a sync failure there leaves the rules untouched.
         directory.sync_to_root()
         directory.replace(RULES_FILE, raw)
@@ -156,7 +159,7 @@ def _require_free(rules, category):
         raise ScopeConflict("this scope already has a rule for the category")
 
 
-def create_rule(ctx, category, scope, expected_digest, *, session_id):
+def create_rule(ctx, category, scope, expected_digest, *, session_id, start=None):
     """Panel only. Returns the new Rules."""
     _require_eligible(category)
     now, rule_id = now_iso(), "SR-" + secrets.token_hex(8)
@@ -167,10 +170,10 @@ def create_rule(ctx, category, scope, expected_digest, *, session_id):
         rules[category] = {"ruleId": rule_id, "revision": 1, "createdAt": now, "updatedAt": now,
                            "origin": {"via": "panel", "sessionId": session_id}}
         schema.validate(data, "standing-rules.schema.json")
-    return _update(ctx, expected_digest, change, create=True)
+    return _update(ctx, expected_digest, change, create=True, start=start)
 
 
-def move_rule(ctx, category, source, target, expected_digest):
+def move_rule(ctx, category, source, target, expected_digest, *, start=None):
     """Panel only. Keeps the rule ID and raises its revision. Returns the new Rules."""
     _require_eligible(category)
     require(source != target, "the rule is already in this scope")
@@ -183,15 +186,15 @@ def move_rule(ctx, category, source, target, expected_digest):
         _require_free(destination, category)
         rule = origin.pop(category)
         destination[category] = {**rule, "revision": rule["revision"] + 1, "updatedAt": now}
-    return _update(ctx, expected_digest, change)
+    return _update(ctx, expected_digest, change, start=start)
 
 
-def revoke_rule(ctx, category, scope, expected_digest):
+def revoke_rule(ctx, category, scope, expected_digest, *, start=None):
     """Returns Revocation(rules, effective); effective is "global" when a global rule now applies."""
     def change(data):
         if _ruleset(data, ctx, scope).pop(category, None) is None:
             raise RuleNotFound("no rule for this category in this scope")
-    rules = _update(ctx, expected_digest, change)
+    rules = _update(ctx, expected_digest, change, start=start)
     now_applies = rules.effective(ctx.project_key, category)
     return Revocation(rules, "global" if scope == "project" and now_applies else None)
 

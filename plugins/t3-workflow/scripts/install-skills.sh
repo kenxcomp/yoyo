@@ -88,7 +88,7 @@ if [ "$HOOKS_ONLY" -eq 1 ] && [ "$DO_TEST_GATE_HOOKS" -eq 0 ] && [ "$DO_REPORTIN
 fi
 
 if [ "$MODE" != uninstall ]; then
-  for f in scripts/{t3-autonomous-panel.py,t3-flow.py,t3-contribution.py,t3-coordinator-cleanup.py,t3-cross-repo.py,t3-insights.py,t3-kerrigan.py,t3-peer-inquiry.py,t3-policy.py,t3-quality.py,t3-recommend.py,t3-reporting-guard.py,t3-retry.py,t3-sidebar.py,t3-standing.py,t3-test-gate.py,t3-test-scope.py,t3-visual-gate.py,t3-workflow-state.sh} scripts/{t3-autonomous-state,t3-standing-lib,t3-handoff,t3-handoff-thread,t3-delegate-dispatch}.sh \
+  for f in scripts/{t3-autonomous-panel.py,t3-flow.py,t3-contribution.py,t3-coordinator-cleanup.py,t3-cross-repo.py,t3-insights.py,t3-kerrigan.py,t3-native-bridge.py,t3-peer-inquiry.py,t3-policy.py,t3-quality.py,t3-recommend.py,t3-reporting-guard.py,t3-retry.py,t3-sidebar.py,t3-standing.py,t3-test-gate.py,t3-test-scope.py,t3-visual-gate.py,t3-workflow-state.sh} scripts/{t3-autonomous-state,t3-standing-lib,t3-handoff,t3-handoff-thread,t3-delegate-dispatch}.sh \
            model-settings/{panel,settings,batches,bridge,profiles,downgrade}.py \
            model-settings/web/{index.html,app.js,elements.js,i18n.js,style.css,profile-copy.js,profiles.js,profiles.css,ui-mode.js} \
            retry/{__init__,snapshots,store,panel}.py \
@@ -100,6 +100,7 @@ if [ "$MODE" != uninstall ]; then
            crossrepo/{__init__,discovery,guard,host,payload,routes}.py \
            inquiry/{__init__,answering,asking,commands,gates,journal,peers,probe,release,resuming,sessions,wire}.py \
            kerrigan/{__init__,inbox,registry,replies,requests,store,wire}.py \
+           nativebridge/{__init__,audit,candidate_files,capability,contexts,control,hub,lifecycle,model_settings,operations,paths,project_groups,retry_adapter,router,server}.py \
            sidebar/{__init__,archive,layout,observations,placement,records,tidy}.py \
            retirement/{__init__,admission,direct,evidence,execute,facts,gitfacts,ledger,listings,messages,phases,plan,preflight,scope,settled}.py \
            recommendations/{__init__,cache,evidence,panel}.py \
@@ -108,7 +109,7 @@ if [ "$MODE" != uninstall ]; then
            buildoutputs/{__init__,audit,audit_text,cli,detect,discovery,observe,paths,reconcile,register,scan,shell}.py \
            visualgate/{__init__,captures,contract,fingerprint,gate,judge,waiver}.py \
            observability/{__init__,__main__,report,store,scope,cleanup,insights,quality,quality_report,comparisons,retention,contribution,contribution_report,review_evidence,review_stats}.py \
-           references/{autonomous-mode-protocol,build-outputs,coordinator-cleanup,cross-repo,sidebar,standing-rules,communication,legacy-coordinator,requirement-interview,kerrigan,test-scope,stage2,stage3,delivery,incident,insights,contributions,observability,model-calibration,peer-inquiry,policy,standard,visual-gate,watchdog-template}.md \
+           references/{autonomous-mode-protocol,build-outputs,coordinator-cleanup,cross-repo,sidebar,standing-rules,communication,legacy-coordinator,requirement-interview,kerrigan,test-scope,stage2,stage3,delivery,incident,insights,contributions,observability,model-calibration,native-ui-bridge,peer-inquiry,policy,standard,visual-gate,watchdog-template}.md \
            references/recommend-example.json references/{command,event,risk,strategy,quality-event,disposition,test-policy,group-command,group-notification,group-cleanup-receipt,autonomous-state,standing-dossier,standing-rules,standing-audit,autonomous-confirmation,visual-judge}.schema.json; do
     [ -r "$PLUGIN_ROOT/$f" ] || die "missing workflow resource: $f"
   done

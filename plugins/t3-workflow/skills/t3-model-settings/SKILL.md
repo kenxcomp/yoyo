@@ -9,6 +9,8 @@ Use the real directory of this SKILL.md (resolve symlinks) and set `PANEL=<real-
 
 ## Prepare the panel
 
+**Embedded view first.** Run `python3 -B <real-skill-dir>/../../scripts/t3-native-bridge.py capability`. Only when it prints `"mode": "embedded"`, pipe `{"version": 1, "threads": [{"threadId": "<current thread ID>", "projectId": null, "checkout": "<absolute checkout path>"}]}` once to the same script with `register-context`. Only on `registered` with an empty `skipped`, point the user to **Models** in the embedded Yoyo view and open no panel. For every other mode or outcome, if the checkout was skipped, if the command is missing or fails, or if the user asks for the panel, do exactly what follows.
+
 1. Use this thread's live `orchestrator_capabilities` result (once per thread). If the host supports search and omits a requested model, merge its live listing by provider and model ID. Use the structured object with `providers`, including exact IDs, option enums and capability flags. Never invent entries. If unavailable, explain that the panel needs T3 Code's model catalogue. For ACP use the coordinator's normal ACP tool transport.
 2. **Project Group immutable scope resolution (`I-2`)**: before building `--thread` for a Project Group session, run read-only `python3 -B "$PLUGIN_ROOT/scripts/t3-flow.py" group board --lead "$CURRENT_THREAD_ID" --json` (or `--target "$TARGET_BRANCH" [--stream "$STREAM"] --json`):
    - If the current thread is a background Dispatcher (`activeDispatcherThreadId` or `retiredDispatchers[]`), **refuse all settings writes** and reply with the Main Window link (`leadLink`).
