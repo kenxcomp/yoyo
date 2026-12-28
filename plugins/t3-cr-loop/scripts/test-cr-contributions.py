@@ -799,6 +799,8 @@ class ReviewCapture(unittest.TestCase):
     def test_round_without_policy_snapshot_keeps_old_rules(self):
         self.evidence_files()
         self.project_test_policy()
+        # Only a routine review records an escalation that outlives CR_LOOP_TIER.
+        self.cr("init", "--tier", "ui-light", "--routine")
         item = self.panel_finding()
         keys = {"severity_policy", "cr_tier", "skip_p3", "round_cap", "max_step_backs",
                 "max_rounds", "max_class_reopens", "max_cycles", "risk_prompt_round"}
@@ -845,7 +847,7 @@ class ReviewCapture(unittest.TestCase):
                 self.assertFalse((self.directory / "verdict").exists())
                 self.assertEqual((state.read_bytes(), ledger.read_bytes()), before)
         meta.write_text("\n".join(original) + "\n")
-        self.assert_reclassified(self.cr("finish", self.directory))
+        self.assert_reclassified(self.cr("finish", self.directory), ("C2",))
         self.prepare("A", purpose="confirmation-full")
         self.dispatch("A", report())
         self.cr("finish", self.directory)
