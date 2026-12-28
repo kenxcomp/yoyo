@@ -705,6 +705,27 @@ class RootCommandTests(Fixture):
                 self.assertEqual(self.rows(), rows)
                 (self.git_dir() / "t3-build-cleanup.json").unlink()
 
+    def test_registered_folder_after_the_start_of_a_cleanup(self):
+        """No new row is needed for it, so only the mark can refuse it."""
+        self.edit(lambda data: data.update(stage="stage3-cr-pr"))
+        folder = Path(self.build_root().stdout.strip())
+        self.assertEqual(self.build_root().stdout.strip(), str(folder))
+        reserve = register._reserve
+
+        def late(*args):
+            reserve(*args)
+            self.start_cleanup()
+        folder.rmdir()
+        with mock.patch("crossrepo.guard.Declared"), mock.patch.object(register, "_reserve", late), \
+                self.assertRaisesRegex(ValueError, "cleanup of this worktree has started"):
+            register.build_root(self.context(), "macos", "tests")
+        self.assertFalse(folder.exists())
+        shutil.rmtree(folder.parent)
+        rows = self.rows()
+        refused = self.build_root(code=1)
+        self.assertEqual((refused.stdout, folder.parent.exists(), self.rows()), ("", False, rows))
+        self.assertIn("cleanup of this worktree has started", refused.stderr)
+
     def test_folder_that_is_finished_at_the_same_time(self):
         add = register.Writer.add
 

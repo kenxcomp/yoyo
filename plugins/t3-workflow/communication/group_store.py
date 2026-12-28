@@ -68,13 +68,13 @@ def lock_rank_guard(kind):
 
 
 @contextmanager
-def state_lock(git_dir):
+def state_lock(git_dir, seconds=None):
     """The lock of t3-workflow-state.sh. Every write of the state ends before it or waits for its end."""
     with lock_rank_guard("workflow_state"):
         fd = os.open(Path(git_dir) / "t3-workflow-state.lock",
                      os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         with os.fdopen(fd, "r+") as handle:
-            wait_flock(handle, "workflow_state", timeout=STATE_LOCK_SECONDS)
+            wait_flock(handle, "workflow_state", timeout=STATE_LOCK_SECONDS if seconds is None else seconds)
             yield
 
 

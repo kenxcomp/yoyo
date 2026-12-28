@@ -1,4 +1,5 @@
 """Find the task of a build and record its outputs in the state of that task, within a fixed time."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,12 @@ def _generation(state):
     return {"version": 1, "createdAt": state["createdAt"], "buildRootId": state.get("buildRootId")}
 
 
+def _is_marked(git_dir, state):
+    """Whether the cleanup of this generation has started. An unreadable mark raises."""
+    mark = git_dir / _CLEANUP_MARK
+    return os.path.lexists(mark) and decode(discovery.read(mark)) == _generation(state)
+
+
 def _is_of_earlier_task(intent, state):
     """Whether a stored cleanup belongs to an earlier task in this checkout. Without a proof it counts for this one."""
     settled_id = (intent.get("buildOutputCheck") or {}).get("stateId")
@@ -55,8 +62,7 @@ def _cleanup_started(shared, worktree, git_dir, state):
                     and normalize_worktree_path(intent["expectedWorktree"]) == worktree
                     and not _is_of_earlier_task(intent, state)):
                 return True
-    mark = git_dir / _CLEANUP_MARK
-    if os.path.lexists(mark) and decode(discovery.read(mark)) == _generation(state):
+    if _is_marked(git_dir, state):
         return True
     for path in sorted((shared / ledger.DIRECTORY).glob("*.json")):
         if ledger.is_active(ledger.load(shared, decode(path.read_bytes())["thread"])):
@@ -147,11 +153,19 @@ class Writer:
         answer = self._run("ensure-build-root-id", *self._expected(), *args)
         self.state = {**self.state, "buildRootId": answer["BUILD_ROOT_ID"]}
 
+    @contextmanager
+    def before_cleanup(self):
+        """Hold the state lock for a step that must not follow the start of a cleanup."""
+        with state_lock(self.git_dir, max(0, min(self.lock_seconds, self.deadline - time.monotonic()))):
+            require(not _is_marked(self.git_dir, self.state), "the cleanup of this worktree has started")
+            yield
+
     def root(self):
         """The managed root with its marker. The ID is stored first, so no root exists without its task."""
         if "buildRootId" not in self.state:
             self._new_id()
-        return paths.create_root(self.state, self.git_dir)
+        with self.before_cleanup():
+            return paths.create_root(self.state, self.git_dir)
 
     def renew(self):
         root = paths.managed_root(self.state)
@@ -242,12 +256,13 @@ def build_root(context, platform, role, *, kind=None, klass=None, renew=False):
     folder = folder_for(writer.state, key, klass)
     path = paths.canonical(folder)
     _reserve(writer, path, key, kind, klass)
-    writer.refresh()
-    if _row_of(writer.state, path)["disposition"] == "active":
-        try:
-            os.makedirs(path, exist_ok=True)
-        except OSError as exc:      # For example in a sandbox that allows writes only in the worktree.
-            raise ValueError(f"cannot create {folder}: {exc.strerror}") from exc
+    with writer.before_cleanup():   # A registered folder needs no new row, so the state script has not checked this.
+        writer.refresh()
+        if _row_of(writer.state, path)["disposition"] == "active":
+            try:
+                os.makedirs(path, exist_ok=True)
+            except OSError as exc:      # For example in a sandbox that allows writes only in the worktree.
+                raise ValueError(f"cannot create {folder}: {exc.strerror}") from exc
     # Another process can have registered evidence or finished the folder in the meantime.
     writer.refresh()
     _refuse_evidence(writer.state, folder, klass)
