@@ -534,6 +534,9 @@ eval_cycle_budget() {
     elif [ "$_ecb_is_pr_clean" -eq 1 ] && [ "$(sget last_clean_mode)" = "full" ] && [ "$(sget last_clean_head)" = "$_ecb_head" ] && \
          { [ -z "$_ecb_base" ] || [ "$(sget last_clean_base_sha)" = "$_ecb_base" ]; }; then
       _ecb_stale=$(sget last_clean_skip_p3)
+    elif [ "$(sget rules_pending_verdict)" = "needs-human" ] && [ "$(sget rules_pending_purpose)" = "post-rebase-confirmation" ] && \
+         [ "$(sget rules_pending_head)" = "$_ecb_head" ] && { [ -z "$_ecb_base" ] || [ "$(sget rules_pending_base_sha)" = "$_ecb_base" ]; }; then
+      _ecb_stale=$(sget rules_pending_skip_p3)  # ack-rules refuses it too
     fi
     if [ -n "$_ecb_stale" ] && ! policy_matches "$_ecb_stale"; then
       CB_POST_REBASE_RETRY=1; CB_RETRY_REASON="$POLICY_ERR"

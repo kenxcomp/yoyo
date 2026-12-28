@@ -784,6 +784,15 @@ git rebase -q main
 state mark-converged --post-rebase-fast-pass --base main >/dev/null
 state init --tier high-risk >/dev/null
 expect 'fast pass: next' post-rebase-confirmation "$(next_purpose)"
+# A confirmation that waits for the approval of a rule edit cannot be approved in another tier.
+restore pending
+printf '# Guidance\n' > REVIEW.md
+git commit -qam rules
+run_round post-rebase-confirmation full "$TMP/clean"
+expect 'rule edit after a rebase' needs-human "$(value VERDICT)"
+expect 'rule edit after a rebase: same tier' needs-human "$(next_purpose)"
+state init --tier high-risk >/dev/null
+expect 'rule edit after a rebase: next' post-rebase-confirmation "$(next_purpose)"
 
 # An interrupted finish is replayed first and then counts the same.
 new_branch feat/tier-replay ui-light
