@@ -66,6 +66,17 @@ def _decision(row):
         cls="decision")
 
 
+def _refused(row):
+    return _tag(
+        "article", _tag("div", _tag("span", row["id"], cls="badge"), _tag("span", "未采纳", cls="badge"), cls="badges"),
+        _tag("h3", row["summary"], cls="text"),
+        _facts(("请求", row["waiverId"]), ("拒绝原因", row["reason"]),
+               ("下一步", view.NEXT_LABELS.get(row["next"], row["next"])), ("时间", row["refusedAt"]), ("位置", _place(row))),
+        _tag("details", _tag("summary", "当时的全部选项与依据"), _list(row["availableOptions"]),
+             _text(view.evidence_text(row["evidence"]), "text quote")),
+        cls="decision")
+
+
 def _pending(item):
     return _tag(
         "article", _tag("div", _tag("span", view.text(item.get("id")) or "PD", cls="badge"),
@@ -75,7 +86,8 @@ def _pending(item):
         _facts(("原因", view.text(item.get("riskReason"))), ("影响", view.text(item.get("impactAnalysis"))),
                ("可选方案", " / ".join(view.text(option) for option in item.get("options") or ())),
                ("推荐方案", view.text(item.get("recommendedOption"))),
-               ("最近确认", view.text(item.get("lastSeenAt"))), ("位置", _place(item))),
+               ("最近确认", view.text(item.get("lastSeenAt"))), ("位置", _place(item)),
+               ("依据", view.evidence_text(item.get("evidence")))),
         cls="decision")
 
 
@@ -134,6 +146,9 @@ def render(data):
         label = registry.label(category)
         key = "" if label == category else f" · {category}"
         body.append(_card(label, *map(_decision, rows), hint=f"{len(rows)} 项决策{key}"))
+    refused = view.refused_rows(data)
+    if refused:
+        body.append(_card("已拒绝的视觉豁免", *map(_refused, refused), hint=f"{len(refused)} 项请求，均未采纳"))
     empty = _tag("p", "没有记录。", cls="empty")
     pending, patrols = view.records(data, "pendingDecisions"), view.records(data, "patrols")
     body += [

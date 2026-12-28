@@ -176,6 +176,17 @@ With several coordinators running, their questions are spread over several threa
 
 PR merges, releases and other irreversible steps need a fresh answer that names the number. Mockups, model settings and secrets stay in the coordinator thread. In autonomous mode only opened and merged PRs, finished tasks, the end of the session and real external blockers reach Kerrigan. Handoffs and peer inquiries still go directly from coordinator to coordinator. See the [Kerrigan reference](references/kerrigan.md).
 
+### Visual fidelity gate
+
+A task that builds a screen from a locked design has to look like it. When the launch names a mockup, the task cannot finish, open a PR or merge until an independent Judge has compared captures of the real app with the design.
+
+- **Large windows count.** The plan names the sizes, states and themes to capture, and the rules for sizes that the design does not show. Desktop needs 1280x800 and 1800x1100.
+- **A verdict fits one state of the UI.** A later change to a file that can affect the screen makes it stale. Changes to docs or tests do not.
+- **Waivers are yours.** If a platform limit makes a fix impossible, you see the finding, both images and the cause, and decide. Autonomous mode can approve only small, localized deviations with proven evidence. Standing rules never can.
+- **Other tasks are unaffected.** Without a mockup nothing changes, and there is no switch that turns the gate off for a gated task.
+
+See the [visual gate reference](references/visual-gate.md) for commands and reason codes.
+
 ### T3 sidebar
 
 Coordinators stay pinned at top level. Their Dispatchers and Workers go into one shared, collapsible group named **Background · Dispatchers & Workers**, across all repositories. An idle Dispatcher settles itself, and a Worker is archived after its cleanup is verified. To sort existing threads, ask the coordinator to tidy the sidebar. It shows a plan first and leaves threads without a workflow record alone. See the [sidebar reference](references/sidebar.md).

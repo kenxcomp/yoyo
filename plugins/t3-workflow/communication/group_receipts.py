@@ -376,6 +376,8 @@ def settle_cleanup(repo, *, group_id, command_id, task_id, dispatcher_thread, ep
         closed, deferred = settlement.close(repo, group, task_id, command_id, record, at)
         if cross_repo:
             guard.close_questions(group, task_id, command_id)
+        from visualgate import gate
+        gate.remove_marker(intent["expectedWorktree"], group["groupScopeId"], task_id)
         return {"action": "settled", "organizeRequired": False, "closed": closed, "deferred": deferred,
                 "workerThreadId": intent["workerThreadId"], "receipt": receipt}
 

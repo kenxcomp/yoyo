@@ -78,6 +78,19 @@ def _command_from_args(args):
     return " ".join(shlex.quote(x) for x in rest), rest
 
 
+def _visual_push(trace, cwd):
+    """The message that stops a push of a gated task, or None. A command without a marker opens and starts nothing here."""
+    gated = trace.gated(cwd)
+    if not gated:
+        return None
+    try:
+        from policy import push_guard
+        refusal = push_guard.refusal(gated, cwd)
+    except Exception as exc:
+        refusal = "push_visual_gate", f"visual gate invalid: evaluator_error; next: repair this error, then push again: {exc}"
+    return refusal and f"[T3_VISUAL_GATE_BLOCKED] code={refusal[0]}\n{refusal[1]}"
+
+
 def cmd_hook(args):
     raw = sys.stdin.read()
     try:
@@ -99,7 +112,8 @@ def cmd_hook(args):
             print(out)
         return rc
 
-    result = test_gate.evaluate_command(command, cwd)
+    trace = test_gate.PushTrace(Path(cwd).resolve()) if "push" in command else None
+    result = test_gate.evaluate_command(command, cwd, trace)
     # Require raw task-full/repo-wide commands even in final-gate to execute via `t3-test-gate.py run`
     # so lease consumption, drift verification, same-SHA dedup, and mandatory failure diagnosis are enforced!
     if result["allowed"] and result.get("code") == "ALLOWED_FINAL_GATE":
@@ -116,9 +130,12 @@ def cmd_hook(args):
         )
 
     if result["allowed"]:
-        rc, out, err = test_gate.format_hook_response(harness, True)
+        blocked = trace and _visual_push(trace, cwd)
+        rc, out, err = test_gate.format_hook_response(harness, not blocked, blocked or "")
         if out:
             print(out)
+        if err:
+            sys.stderr.write(err)
         return rc
 
     ctx = result.get("context")

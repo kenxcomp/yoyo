@@ -12,6 +12,7 @@ STATUS_LABELS = {"active": "运行中", "disabled": "已关闭"}
 RISK_LABELS = {"low": "低风险", "medium": "中风险", "high": "高风险"}
 CLEANUP_LABELS = {"unset": "尚未清理", "deleted": "已删除", "not-found": "任务已不存在", "failed": "删除失败",
                   "none": "没有绑定定时任务"}
+NEXT_LABELS = {"worker-fix": "修复界面", "queue-pending": "等待你决定"}
 _DECISION_TEXT = ("decidedAt", "threadId", "threadLink", "branch", "stage", "riskLevel", "summary",
                   "recommendedChoice", "rationale")
 _BEGIN, _END = "<<<UNTRUSTED_DECISION_RECORD", "UNTRUSTED_DECISION_RECORD>>>"
@@ -81,6 +82,33 @@ def session_row(data, scoped):
     }
 
 
+def evidence_of(item):
+    """The recorded evidence, with the image paths of a visual waiver. A refused waiver can have any shape."""
+    found = item
+    for key in ("visualWaiver", "request", "findings"):
+        found = found.get(key) if isinstance(found, dict) else None
+    evidence = item.get("evidence")
+    if not isinstance(found, list):
+        return evidence
+    images = {}
+    for finding in found:
+        if isinstance(finding, dict):
+            for key, label in (("before", "修复前"), ("after", "修复后")):
+                image = finding.get(key)
+                images[f"{text(finding.get('id'))} {label}"] = text(image.get("path")) if isinstance(image, dict) else ""
+    return {**(evidence if isinstance(evidence, dict) else {"evidence": evidence}), **images}
+
+
+def refused_rows(data):
+    """Visual waivers that the session refused. They were never adopted, so they are no decisions to confirm."""
+    return [{
+        "id": text(item.get("id")), "waiverId": text(item.get("dedupeKey")),
+        **{key: text(item.get(key)) for key in (*_DECISION_TEXT, "refusedAt", "reason", "next")},
+        "availableOptions": [text(option) for option in item.get("availableOptions") or ()],
+        "evidence": evidence_of(item),
+    } for item in records(data, "refusedWaivers")]
+
+
 def decision_rows(data, category, items):
     rows = []
     for ref, (name, item) in zip(decision_refs(items), items):
@@ -88,7 +116,7 @@ def decision_rows(data, category, items):
         rows.append({
             **ref, **{key: text(item.get(key)) for key in _DECISION_TEXT},
             "availableOptions": [text(option) for option in options] if isinstance(options, list) else [],
-            "evidence": item.get("evidence"),
+            "evidence": evidence_of(item),
             "correctionPrompt": correction_prompt(data["sessionId"], category, name, item),
         })
     return rows

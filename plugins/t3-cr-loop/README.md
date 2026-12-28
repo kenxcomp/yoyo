@@ -28,7 +28,7 @@ T3 Code-native multi-model code review convergence loops, forked from `codex-cr-
 | `t3-cr-loop-merge` | **Merges** into the local default branch (`CR_MERGE_TARGET`). Worktree-aware, never pushes. |
 | `t3-cr-loop-pr` | **Auto-rebases** onto the latest PR target (default ON) + 1 `full` confirmation round, pushes with explicit reviewed SHA refspec (and pre-rebase pinned `--force-with-lease` if updating an existing PR), and opens/updates the PR via T3 Code `pull_request_*` tools (`gh` fallback). |
 
-Every mode runs the same shared Step 8 [Final Full Verification Gate](references/review-protocol.md#step-8-shared--final-full-verification-gate-single-authoritative-definition) on the converged `HEAD` before it stops, merges or pushes.
+Every mode runs the same shared Step 8 [Final Full Verification Gate](references/review-protocol.md#step-8-shared--final-full-verification-gate-single-authoritative-definition) on the converged `HEAD` before it stops, merges or pushes. For a task with the [visual fidelity gate](../t3-workflow/references/visual-gate.md) of T3 Workflow, it also needs a fresh visual PASS or an approved waiver for that commit.
 
 ## Quick Start & Installation
 

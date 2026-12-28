@@ -279,13 +279,29 @@ function categoryCard(row, index) {
       el('div', {class: 'category-confirm'}, confirm)));
 }
 
+// A refused waiver was never adopted, so its card has no confirmation and no correction prompt.
+function refusedCard(rows) {
+  return el('section', {class: 'card', 'aria-labelledby': 'refusedTitle'},
+    el('div', {class: 'card-head'}, el('h2', {id: 'refusedTitle'}, '已拒绝的视觉豁免'),
+      el('span', {class: 'hint'}, `${rows.length} 项请求，均未采纳`)),
+    rows.map(row => el('article', {class: 'decision'},
+      el('div', {class: 'badges'}, badge(row.id), badge('未采纳', 'risk-medium')),
+      el('h3', {class: 'text'}, row.summary || '—'),
+      facts(['请求', row.waiverId], ['拒绝原因', row.reason],
+        ['下一步', row.next === 'worker-fix' ? '修复界面' : '等待你决定'], ['时间', formatTime(row.refusedAt)], ['位置', place(row)]),
+      details(`refused:${row.id}`, '当时的全部选项与依据',
+        el('ul', {class: 'options'}, row.availableOptions.map(option => el('li', {}, text(option)))),
+        text(evidenceText(row.evidence), 'text quote')))));
+}
+
 function pendingCard(item) {
   return el('article', {class: 'decision'},
     el('div', {class: 'badges'}, badge(plain(item.id) || 'PD'),
       item.status === 'resolved' ? badge('已处理', 'ok') : badge('等待处理', 'risk-medium')),
     el('h3', {class: 'text'}, plain(item.blockingPoint) || '—'),
     facts(['原因', item.riskReason], ['影响', item.impactAnalysis], ['可选方案', (item.options || []).join(' / ')],
-      ['推荐方案', item.recommendedOption], ['最近确认', formatTime(item.lastSeenAt)], ['位置', place(item)]));
+      ['推荐方案', item.recommendedOption], ['最近确认', formatTime(item.lastSeenAt)], ['位置', place(item)],
+      ['依据', evidenceText(item.evidence)]));
 }
 
 function ruleCard(item) {
@@ -344,7 +360,8 @@ function renderSession() {
     ['目标分支', session.targetBranch], ['开启时间', formatTime(session.enabledAt)],
     ['关闭时间', formatTime(session.disabledAt)], ['待你处理', waiting ? `${waiting} 项，见下方` : '']));
   $('categories').replaceChildren(...(state.categories.length ? state.categories.map(categoryCard)
-    : [el('section', {class: 'card'}, empty('这次会话没有替你做任何决策。'))]));
+    : [el('section', {class: 'card'}, empty('这次会话没有替你做任何决策。'))]),
+  ...(state.refusedWaivers ? [refusedCard(state.refusedWaivers)] : []));
   fill('pending', state.pendingDecisions.map(pendingCard), '没有等待你处理的事项。');
   $('patrols').replaceChildren(...cleanup(state.schedule),
     ...(state.patrols.length ? [...state.patrols].reverse().map(patrolCard) : [empty('还没有巡检记录。')]));

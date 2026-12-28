@@ -2,9 +2,22 @@
 from pathlib import Path
 from uuid import uuid4
 
+from visualgate import contract, gate, waiver
+
 from . import state
 from .cards import message
 from .contracts import digest, require, schema, validate
+
+# Live stages from which recover() resumes without check_transition(), by running stage or execution path.
+RECOVERABLE = {"standard": {"stage2-implementing", "stage2-calibrated", "completed"},
+               "direct": {"stage2-implementing"}, 1: {"stage1-planning"},
+               2: {"stage2-implementing", "stage2-calibrated"}, 3: {"stage3-cr-pr", "stage2-calibrated"}}
+PRECEDING = {2: "stage1-planning", 3: "stage2-calibrated"}
+
+
+def recoverable(record, stage):
+    path = "standard" if "standard" in record else "direct" if record["direct"] and stage == 1 else stage
+    return RECOVERABLE[path] - {None if path == "standard" else PRECEDING.get(stage)}
 
 
 def expected_root(repo, workspace):
@@ -17,7 +30,7 @@ def expected_root(repo, workspace):
     return str(path.resolve(strict=True))
 
 
-def recover(record, stage):
+def recover(record, stage, *, activating=False):
     root = record["worker"]
     head = state.git(root, "rev-parse", "HEAD")
     state.check_checkout(root, record, head)
@@ -28,17 +41,13 @@ def recover(record, stage):
     live, current = state.snapshot(root)
     require(live == head, "workspace changed during recovery")
     state.check_owner(root, record, current, recovering=True)
-    if stage in (2, 3) and current["stage"] == {2: "stage1-planning", 3: "stage2-calibrated"}[stage]:
+    require(not activating or current["stage"] in recoverable(record, stage),
+            "visual_gate_stage: the live stage does not belong to the running stage")
+    if current["stage"] == PRECEDING.get(stage):
         state.check_transition(record, stage)
         return head
-    if "standard" in record:
-        require(current["stage"] in ("stage2-implementing", "stage2-calibrated", "completed"),
-                "invalid Standard recovery")
-        return head
-    allowed = {1: {"stage2-implementing"} if record["direct"] else {"stage1-planning"},
-               2: {"stage2-implementing", "stage2-calibrated"},
-               3: {"stage3-cr-pr", "stage2-calibrated"}}
-    require(current["stage"] in allowed[stage], "wrong stage during recovery")
+    require(current["stage"] in recoverable(record, stage),
+            "invalid Standard recovery" if "standard" in record else "wrong stage during recovery")
     return head
 
 
@@ -141,7 +150,8 @@ def selection_hash(actual):
 def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
             config, selection, observed=None, tier=None,
             launch=None, retry=None, approve=False, resolution=None, fresh_context=False,
-            group=None, authorized_by=None, legacy_plan_confirmed=False):
+            group=None, authorized_by=None, legacy_plan_confirmed=False, command_id=None,
+            activate=False, approval=None):
     require(not fresh_context or (stage in (2, 3) and resolution is None and not approve),
             "fresh context requires a stage handoff")
     require(all(host) and batch, "missing environment, project or batch")
@@ -198,7 +208,8 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
                 require(stage == previous["stage"] and
                         record["event"] in ("decision.required", "failed", "blocked"),
                         "resolution requires a held stage")
-                head = recover(record, stage)
+                head = recover(record, stage, activating=activate)
+                waiver.approve(repo, record, resolution, group=group, command=command_id, **(approval or {}))
             elif approve:
                 require(stage == previous["stage"] == 1 and not record["authorized"] and
                         record["event"] == "decision.required", "not awaiting planning approval")
@@ -227,11 +238,24 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
                 record["authorizedBy"] = dict(authorized_by, legacyConfirmed=bool(legacy_plan_confirmed))
             else:
                 record.pop("authorizedBy", None)
+            if activate:
+                gate.activate_late(record)
+            else:
+                gate.withdraw(record)
     else:
         require(stage == 1 and launch and not approve and not retry and not resolving, "missing initial task")
         head = start(repo, coordinator, task, launch, tier, record, group=group)
         record["host"] = host
         record["routing"] = digest(config["_routing"])
+        # A launch that was submitted before the upgrade has no version in its group entry and stays ungated.
+        source = gate.launch_source(launch["meta"])
+        entry = ((group or {}).get("commands") or {}).get(command_id) or {}
+        if source and (group is None or entry.get("visualGateVersion") == 1):
+            if group is None:  # group submit already checked it.
+                contract.check_mockup(launch["meta"].get("uiMockupRef", ""))
+            record["visualGate"] = {"v": 1, "source": source}
+            if record["expectedRoot"]:
+                gate.write_marker(gate.git_dir(record["expectedRoot"]), record)
     if not retry:
         op = "decision.resolved" if approve or resolving else ("task.start" if stage == 1 else "stage.resume")
         cmd = dict(v=1, task=task, op=op, stage=stage, channel=channel, request=str(uuid4()),
@@ -248,7 +272,8 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
             repo, group_id=record["groupId"], task_id=task, request_id=cmd["request"]
         )
     msg_text = message(cmd, launch, resolution, group_id=record.get("groupId"),
-                       pr_prefix=record.get("prPrefix", ""), render_version=render_ver, standing_facts=facts_card)
+                       pr_prefix=record.get("prPrefix", ""), render_version=render_ver, standing_facts=facts_card,
+                       visual=bool(record.get("visualGate")))
     if bind_header:
         msg_text = bind_header + "\n" + msg_text
     payload = dict(clientRequestId=cmd["request"], message=msg_text)
@@ -294,6 +319,7 @@ def bind(repo, record, *, host, request, thread, run, worker, observed):
             and run == record.get("run", run) and not any(h["run"] == run for h in record["history"]),
             "conflicting run binding")
     record.update(thread=thread, run=run, worker=str(root))
+    gate.bind_marker(record)
     return {"bound": True}
 
 
@@ -302,7 +328,8 @@ def apply_event_transition(record, event, *, publication=None):
     cmd = record["command"]
     action = "hold"
     if event["event"] in ("stage.completed", "task.completed"):
-        state_obj = state.verify_success(record, event)
+        checked = {}
+        state_obj = state.verify_success(record, event, out=checked)
         record.pop("activating", None)
         record.pop("pauseKind", None)
         if event["event"] == "stage.completed":
@@ -321,12 +348,15 @@ def apply_event_transition(record, event, *, publication=None):
                 if not record["direct"]:
                     require(state_obj["crState"]["reviewedBaseSha"] == tip, "stale review base")
                 require(publication == dict(expected, targetHead=tip), "mismatched remote PR observation")
-                record["completedPublication"] = {"prUrl": expected["url"], "head": event["head"]}
+                record["completedPublication"] = {"prUrl": expected["url"], "head": event["head"], **checked}
             else:
                 require(publication is None, "unexpected remote delivery")
                 record.pop("completedPublication", None)
             action = "delivered"
     elif event["event"] == "decision.required":
+        offered = waiver.check_pause(event["options"])
+        if record.get("visualGate"):
+            record["visualGate"]["offered"] = offered
         if record.get("version") == 2:
             record.pop("planGuard", None)
             ev_dk = event.get("decisionKind")

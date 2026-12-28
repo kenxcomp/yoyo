@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Reply of the visual fidelity Judge",
+  "description": "The verdict is PASS only if every dimension of every cell passes and no finding is blocking. Each failed dimension needs a blocking finding for that cell and dimension. See visual-gate.md, section 5.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "nonce",
+    "captureDigest",
+    "verdict",
+    "cells",
+    "findings"
+  ],
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "nonce": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "captureDigest": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "verdict": {
+      "enum": [
+        "PASS",
+        "FAIL"
+      ]
+    },
+    "cells": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "cell",
+          "observed",
+          "dimensions"
+        ],
+        "properties": {
+          "cell": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "observed": {
+            "type": "string",
+            "pattern": "\\S",
+            "description": "What the image of this cell shows, in the Judge's own words"
+          },
+          "dimensions": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "proportion",
+              "spacing",
+              "navigation",
+              "clipping",
+              "theme",
+              "settled",
+              "chrome"
+            ],
+            "properties": {
+              "proportion": {
+                "$ref": "#/$defs/result",
+                "description": "Proportion and balance, also in the large window"
+              },
+              "spacing": {
+                "$ref": "#/$defs/result",
+                "description": "Spacing and alignment"
+              },
+              "navigation": {
+                "$ref": "#/$defs/result",
+                "description": "Navigation and controls are complete"
+              },
+              "clipping": {
+                "$ref": "#/$defs/result",
+                "description": "Nothing is clipped, truncated or overlapping"
+              },
+              "theme": {
+                "$ref": "#/$defs/result",
+                "description": "Readable in this theme"
+              },
+              "settled": {
+                "$ref": "#/$defs/result",
+                "description": "No loading state or running animation"
+              },
+              "chrome": {
+                "$ref": "#/$defs/result",
+                "description": "The window frame is complete"
+              }
+            }
+          }
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "cell",
+          "dimension",
+          "kind",
+          "scope",
+          "severity",
+          "evidence"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^F[1-9][0-9]{0,3}$",
+            "description": "Unique in this reply"
+          },
+          "cell": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "dimension": {
+            "enum": [
+              "proportion",
+              "spacing",
+              "navigation",
+              "clipping",
+              "theme",
+              "settled",
+              "chrome"
+            ]
+          },
+          "kind": {
+            "enum": [
+              "layout-drift",
+              "missing-element",
+              "clipping",
+              "alignment",
+              "spacing",
+              "readability",
+              "rendering"
+            ]
+          },
+          "scope": {
+            "enum": [
+              "localized",
+              "global"
+            ]
+          },
+          "severity": {
+            "enum": [
+              "blocking",
+              "minor"
+            ]
+          },
+          "evidence": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "result": {
+      "enum": [
+        "pass",
+        "fail"
+      ]
+    }
+  }
+}

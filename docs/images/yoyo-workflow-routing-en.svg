@@ -397,13 +397,15 @@
 <rect x="1120.3" y="910" width="69.8" height="20" rx="10.0" fill="none" stroke="#7c7f8b" stroke-opacity="0.75"/>
 <text x="1130.3" y="923.8" class="m" font-size="10.5" fill="#7c7f8b" font-weight="600" text-anchor="start" letter-spacing="0.6">CR LOOP</text>
 <text x="958.7" y="952" class="m" font-size="17" fill="#f3f3ef" font-weight="700" text-anchor="start">/t3-cr-loop</text>
-<line x1="962.7" y1="974" x2="962.7" y2="1020" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 5" stroke-linecap="round"/>
+<line x1="962.7" y1="974" x2="962.7" y2="1043" stroke="#41434e" stroke-width="2" stroke-dasharray="0.01 5" stroke-linecap="round"/>
 <rect x="959.2" y="970.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
 <text x="976.7" y="979" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Council review, round 1</text>
 <rect x="959.2" y="993.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
 <text x="976.7" y="1002" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">Single-model follow-ups</text>
-<rect x="959.2" y="1016.5" width="7" height="7" rx="1.5" fill="#c9ff5c"/>
-<text x="976.7" y="1025" class="s" font-size="14" fill="#f3f3ef" font-weight="400" text-anchor="start">2 clean rounds, same HEAD</text>
+<rect x="959.2" y="1016.5" width="7" height="7" rx="1.5" fill="#a5a7b2"/>
+<text x="976.7" y="1025" class="s" font-size="14" fill="#a5a7b2" font-weight="400" text-anchor="start">UI: Visual Judge, pre-PR</text>
+<rect x="959.2" y="1039.5" width="7" height="7" rx="1.5" fill="#c9ff5c"/>
+<text x="976.7" y="1048" class="s" font-size="14" fill="#f3f3ef" font-weight="400" text-anchor="start">2 clean rounds, same HEAD</text>
 <circle cx="1182.0333333333333" cy="896" r="5" fill="#16171d" stroke="#8f82ff" stroke-width="2.2"/><circle cx="1182.0333333333333" cy="896" r="1.8" fill="#8f82ff"/>
 <path d="M1073.4,1072 L1073.4,1106 L506.7,1106 L506.7,1118" fill="none" stroke="#c9ff5c" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#ar-lime)"/>
 <circle cx="1073.4" cy="1106" r="3.2" fill="#c9ff5c"/>

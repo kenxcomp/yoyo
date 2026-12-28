@@ -35,7 +35,22 @@ Every autonomous action runs `evaluate-risk` first and logs `record-decision` (w
 
 ### 2B. External Physical Blockers Only (`queue-pending` → Checklist B)
 
-Checklist B (`queue-pending`) is reserved **only** for `external-blocker-requires-human` — blockers that are physically impossible to resolve without human credentials/action (e.g. missing user-only login/2FA via `request_secret`, unrecoverable external infra outage). Never use `queue-pending` merely because a code/product/UX/CR decision is high-risk.
+Checklist B (`queue-pending`) accepts two kinds of entries. The second is a refused visual waiver with `NEXT=queue-pending` (section 2C). Otherwise it is reserved **only** for `external-blocker-requires-human` — blockers that are physically impossible to resolve without human credentials/action (e.g. missing user-only login/2FA via `request_secret`, unrecoverable external infra outage). Never use `queue-pending` merely because a code/product/UX/CR decision is high-risk.
+
+### 2C. Visual Waivers (`visual-fidelity-waiver`)
+
+A Worker asks for a waiver when the visual gate failed and a fix is impossible. [visual-gate.md](visual-gate.md) section 7 defines the request, the `visualWaiver` object and every refusal.
+
+1. Run `t3-visual-gate.py waiver-show` and open both images of each finding. For an OS or framework limit open the source yourself, save it as `sourceCopy` and write one `applicability` entry for each finding.
+2. Run `evaluate-risk`, then `record-decision` with the category `visual-fidelity-waiver`, the printed options and the object `visualWaiver`. The risk is always `high`. The engine stores the options of `waiver-show` itself, for an approval and for a refusal. Only a finding of the dimension `spacing` or `theme` can be approved here. Every other dimension (`proportion`, `navigation`, `clipping`, `settled`, `chrome`) is refused with `NEXT=worker-fix`, whatever its kind. A user can still approve any waiver.
+3. On approval submit `task.resolve` with exactly the token and the `AD-` entry. With `NEXT=worker-fix` record the fix as an ordinary decision, because `task.resolve` needs an `AD-` entry and a refusal has none:
+   - category `general-decision`, `recommendedChoice` `Fix the finding instead`, and `evidence` that names the `RW-` ID
+   - `availableOptions` in words, for example `Approve the requested visual waiver (refused as RW-001)`, `Fix the finding instead` and `Ask a person to look at the screen`
+   - no field with the token, the `vw-` ID or a `visualWaiver` object. The engine treats such an input as the waiver and refuses it again
+
+   Then submit `task.resolve` with this `AD-` ID and the choice `Fix the finding instead`. With `NEXT=queue-pending` run `queue-pending` with the image paths in `evidence`, and leave the task paused.
+
+Never ask for the approval of a waiver under another category and never submit a refused one again with other words. The fix decision of step 3 is no waiver: it approves only the fix. Refusals are listed in the report as `已拒绝的视觉豁免`, not among the adopted decisions.
 
 ---
 
@@ -71,7 +86,7 @@ Bind the returned ID immediately via `bash "$AUTO_STATE" bind-schedule [--group 
    - When `group submit` returns a live pending `outbox` (non-null), deliver its JSON-serialized string `outbox.serializedMessage` (NEVER a raw object) to `outbox.targetThreadId` via `t3_thread_send(mode: "queue", clientRequestId: outbox.deliveryClientRequestId, message: outbox.serializedMessage, freshContext: outbox.freshContext || false)`, then acknowledge via `python3 -B "<FLOW_PY>" group pending-deliveries --group "<GROUP_ID>" --ack "<OUTBOX_ID>"`. On retry or after Dispatcher rotation when `outbox` is null, recover live pending items via `python3 -B "<FLOW_PY>" group pending-deliveries --group "<GROUP_ID>" --rebind` and deliver those `serializedMessage` strings instead. The Dispatcher alone executes `group permit`, `group verify-merge`, and host mutations.
    - Reserved peer options have priority over the rule above. If the first option of a pause is `resume-after-verified-release <kind> <id>` or `resume-after-peer-fact`, follow `references/peer-inquiry.md`: `discover`, `ask --decision`, `collect`, and submit only a returned `resume.command`. Never pick a reserved option yourself. Without a `resume`, decide among the other options.
    - Finish every open peer inquiry with `python3 -B "<INQUIRY_PY>" collect --lead "<LEAD_THREAD_ID>" --group "<GROUP_ID>" --event "<EVENT_ID>"` (open ones: `status`), then run `audit --lead "<LEAD_THREAD_ID>" --group "<GROUP_ID>"`. Start an inquiry only for a blocked task.
-   - Only use `queue-pending` for physically unresolvable external blockers (`external-blocker-requires-human`).
+   - Only use `queue-pending` for physically unresolvable external blockers (`external-blocker-requires-human`) and for a refused visual waiver with `NEXT=queue-pending`. Follow `references/autonomous-mode-protocol.md` section 2C for every option `approve-visual-waiver vw-…`.
 3. Log heartbeat: `bash "<AUTO_STATE>" record-patrol --group "<GROUP_ID>" --target-ref "<TARGET_REF>" --session "<SESSION_ID>" --file <patrol.json>`.
 ```
 
@@ -83,7 +98,7 @@ Bind the returned ID immediately via `bash "$AUTO_STATE" bind-schedule [--group 
 2. Inspect unsettled threads (`t3_thread_list(settled: false)` + `t3_thread_read`) and linked open PRs (`list_thread_pull_requests` + `pull_request_read(include: ["checks","threads","comments"])`):
    - Recover completed task cards that forgot to report back.
    - Unblock ALL pending decision gates (`t3_pending_request`, CR `4d`/`4r`/`4c`/`4h`/`5a`/`downgrade-p1`, plan forks, UI/UX choices, stage handoffs) WITHOUT stopping for risk: run `evaluate-risk`, execute the most appropriate recommended option, and log `record-decision` with **all `availableOptions[]`**, `recommendedChoice`, `rationale`, and `evidence`.
-   - For bound protocol tasks consume the original run via [communication.md](communication.md) first. Only a fresh ready result or a reconciled pending handoff can advance. Preserve all autonomous decision and disclosure gates. Advance verified `READY=1` Stage 1->2 / 2->3 handoffs and merge verified whitelisted Codex-clean + CI-green PRs with exact `expectedHeadSha` (if `defer-retry`, wait; if CI/Codex failed, route fix). Only use `queue-pending` for physically unresolvable external blockers (`external-blocker-requires-human`).
+   - For bound protocol tasks consume the original run via [communication.md](communication.md) first. Only a fresh ready result or a reconciled pending handoff can advance. Preserve all autonomous decision and disclosure gates. Advance verified `READY=1` Stage 1->2 / 2->3 handoffs and merge verified whitelisted Codex-clean + CI-green PRs with exact `expectedHeadSha` (if `defer-retry`, wait; if CI/Codex failed, route fix). Only use `queue-pending` for physically unresolvable external blockers (`external-blocker-requires-human`) and for a refused visual waiver with `NEXT=queue-pending`. Follow `references/autonomous-mode-protocol.md` section 2C for every option `approve-visual-waiver vw-…`.
 3. Log heartbeat: `bash "<AUTO_STATE>" record-patrol --session "<SESSION_ID>" --file <patrol.json>`.
 ```
 

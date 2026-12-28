@@ -444,6 +444,155 @@
         },
         "blockedCount": { "type": "integer", "minimum": 0 }
       }
+    },
+    "visualGate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "gateId", "revision", "contract", "captures", "pendingRun", "runs", "failedCaptureDigests", "waiverRequest"],
+      "properties": {
+        "v": { "const": 1 },
+        "gateId": { "type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" },
+        "revision": { "type": "integer", "minimum": 0 },
+        "contract": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["planRef", "digest", "platform", "fixedSize", "prototypeViewport", "viewports", "states", "themes", "nonUiPaths", "designs"],
+          "properties": {
+            "planRef": { "type": "string", "minLength": 1 },
+            "digest": { "$ref": "#/$defs/sha256" },
+            "platform": { "type": "string", "enum": ["desktop", "mobile", "web"] },
+            "fixedSize": { "type": "boolean" },
+            "prototypeViewport": { "type": "string", "minLength": 1 },
+            "viewports": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "states": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "themes": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "nonUiPaths": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "designs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "sha256"],
+                "properties": {
+                  "path": { "type": "string", "minLength": 1 },
+                  "sha256": { "$ref": "#/$defs/sha256" }
+                }
+              }
+            }
+          }
+        },
+        "captures": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["digest", "headSha", "fingerprint", "items"],
+          "properties": {
+            "digest": { "$ref": "#/$defs/sha256" },
+            "headSha": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
+            "fingerprint": { "$ref": "#/$defs/sha256" },
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["cell", "path", "sha256", "width", "height", "scale", "settledBy", "chromeComplete"],
+                "properties": {
+                  "cell": { "type": "string", "minLength": 1 },
+                  "path": { "type": "string", "minLength": 1 },
+                  "sha256": { "$ref": "#/$defs/sha256" },
+                  "width": { "type": "integer", "minimum": 1 },
+                  "height": { "type": "integer", "minimum": 1 },
+                  "scale": { "type": "integer", "minimum": 1 },
+                  "settledBy": { "type": "string", "minLength": 1 },
+                  "chromeComplete": { "type": "boolean" }
+                }
+              }
+            }
+          }
+        },
+        "pendingRun": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["nonce", "clientRequestId", "role", "headSha", "fingerprint", "contractDigest", "captureDigest"],
+          "properties": {
+            "nonce": { "type": "string", "minLength": 1 },
+            "clientRequestId": { "type": "string", "minLength": 1 },
+            "role": { "type": "string", "enum": ["UI_A", "CR_REVIEWER"] },
+            "headSha": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
+            "fingerprint": { "$ref": "#/$defs/sha256" },
+            "contractDigest": { "$ref": "#/$defs/sha256" },
+            "captureDigest": { "$ref": "#/$defs/sha256" }
+          }
+        },
+        "runs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["nonce", "taskId", "clientRequestId", "role", "headSha", "fingerprint", "contractDigest", "captureDigest", "replyPath", "replySha256", "verdict", "findings"],
+            "properties": {
+              "nonce": { "type": "string", "minLength": 1 },
+              "taskId": { "type": "string", "minLength": 1 },
+              "clientRequestId": { "type": "string", "minLength": 1 },
+              "role": { "type": "string", "enum": ["UI_A", "CR_REVIEWER"] },
+              "headSha": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
+              "fingerprint": { "$ref": "#/$defs/sha256" },
+              "contractDigest": { "$ref": "#/$defs/sha256" },
+              "captureDigest": { "$ref": "#/$defs/sha256" },
+              "replyPath": { "type": "string", "minLength": 1 },
+              "replySha256": { "$ref": "#/$defs/sha256" },
+              "verdict": { "type": "string", "enum": ["PASS", "FAIL"] },
+              "findings": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["id", "cell", "dimension", "kind", "scope", "severity", "evidence"],
+                  "properties": {
+                    "id": { "type": "string", "pattern": "^F[1-9][0-9]{0,3}$" },
+                    "cell": { "type": "string", "pattern": "\\S" },
+                    "dimension": { "enum": ["proportion", "spacing", "navigation", "clipping", "theme", "settled", "chrome"] },
+                    "kind": { "enum": ["layout-drift", "missing-element", "clipping", "alignment", "spacing", "readability", "rendering"] },
+                    "scope": { "enum": ["localized", "global"] },
+                    "severity": { "enum": ["blocking", "minor"] },
+                    "evidence": { "type": "string", "pattern": "\\S" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "failedCaptureDigests": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/sha256" }
+        },
+        "waiverRequest": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["id", "path", "sha256", "runTaskId"],
+          "properties": {
+            "id": { "type": "string", "pattern": "^vw-[0-9a-f]{32}$" },
+            "path": { "type": "string", "minLength": 1 },
+            "sha256": { "$ref": "#/$defs/sha256" },
+            "runTaskId": { "type": "string", "minLength": 1 }
+          }
+        }
+      },
+      "description": "Evidence of the visual fidelity gate. Present only in a gated task. Written only by t3-visual-gate.py through update-visual-gate. See visual-gate.md, section 8."
     }
+  },
+  "$defs": {
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
   }
 }

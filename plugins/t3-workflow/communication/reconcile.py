@@ -1,6 +1,8 @@
 """Dispatcher bounded reconciliation engine for human-direct & PR receipts (I-21, I-23, I-27..I-30, I-32)."""
 from uuid import uuid4
 
+from visualgate import gate
+
 from . import continuation, delivery, settlement, state
 from . import store as flow_store
 from .contracts import digest, require, validate
@@ -139,6 +141,7 @@ def _check_pub_gate1_local(rec, receipt, publication=None):
             tip = publication["targetHead"]
             require(state.git(rec["worker"], "rev-parse", "--verify", "--end-of-options", tip + "^{commit}") == tip,
                     "invalid remote targetHead")
+    gate.require_open(rec["worker"], head, "publish", rec)
     return current
 
 
@@ -780,6 +783,9 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
                                     "prUrl": receipt["prUrl"], "head": receipt["head"],
                                     "recordedAt": now_iso(),
                                 }
+                                if rec.get("visualGate"):
+                                    settled_entry["visual"] = gate.accepted(
+                                        gate.require_open(rec["worker"], receipt["head"], "publish", rec))
                                 rec.setdefault("settledPublications", []).append(settled_entry)
                                 rec["reportedPublication"] = dict(settled_entry)
                                 rec["pendingGroupConvergence"] = conv

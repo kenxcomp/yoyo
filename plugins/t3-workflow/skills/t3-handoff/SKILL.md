@@ -18,7 +18,7 @@ Use this skill when the user has finalized a UI visual design (HTML mockup, spec
    - **1 matching active coordinator** → sends into that existing thread (`t3 thread send <threadId> --json -`, queued cleanly if busy).
    - **>1 matching active coordinators** (e.g. multiple unbound pending windows for the same slot) → fails closed and lists candidates; ask the user or pass `--thread-id <ID>` / `--new-thread`.
    - **0 matching coordinators** (or `--new-thread`) → starts a new top-level thread (`t3 thread start ... --json -`) whose first line invokes `$t3-branch-coordinator`.
-5. **External UI Sign-Off (`UI_SIGN_OFF=completed`)**: set `--ui-sign-off completed` **ONLY** when the user has explicitly approved the visual design in this session. `$t3-branch-coordinator` will inspect the referenced artifact files and **skip Step 2a dual-model UI mockups**, passing the approved paths directly into the task card.
+5. **External UI Sign-Off (`UI_SIGN_OFF=completed`)**: set `--ui-sign-off completed` **ONLY** when the user has explicitly approved the visual design in this session. `$t3-branch-coordinator` will inspect the referenced artifact files and **skip Step 2a dual-model UI mockups**, passing the approved file, or the folder that holds all approved files, into the task card.
 
 ## Execution Steps
 

@@ -28,7 +28,7 @@ T3 Code 原生的多模型代码审查收敛循环，从 `codex-cr-loop` v1.8.1 
 | `t3-cr-loop-merge` | **合并**到本地默认分支（`CR_MERGE_TARGET`）。感知工作树，从不推送。 |
 | `t3-cr-loop-pr` | **自动变基**到最新的 PR 目标分支（默认开启）并追加 1 轮 `full` 确认，以显式的已审查 SHA refspec 推送（更新已有 PR 时使用变基前固定的 `--force-with-lease`），并通过 T3 Code `pull_request_*` 工具创建或更新 PR（回退到 `gh`）。 |
 
-三种模式在结束、合并或推送前，都会在收敛后的 `HEAD` 上运行同一个共享的步骤 8 [最终完整验证门](references/review-protocol.md#step-8-shared--final-full-verification-gate-single-authoritative-definition)。
+三种模式在结束、合并或推送前，都会在收敛后的 `HEAD` 上运行同一个共享的步骤 8 [最终完整验证门](references/review-protocol.md#step-8-shared--final-full-verification-gate-single-authoritative-definition)。启用了 T3 Workflow [视觉还原门禁](../t3-workflow/references/visual-gate.md)的任务，该提交还需要有效的视觉 PASS 或经批准的豁免。
 
 ## 快速开始与安装
 

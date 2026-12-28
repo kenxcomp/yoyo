@@ -65,6 +65,6 @@ Triggered whenever `compute-red-tree` on candidate `HEAD` differs from `mergeSta
 2. **Exact PR-diff coverage fallback** (when `PR_TARGET_TIP` is not ancestor of `LAST_REVIEWED_HEAD` OR `REVIEWED_BASE_SHA != PR_MB`):
    - Rebase onto `PR_TARGET_TIP`, apply (1) remapping, re-run `/t3-cr-loop` directly against `PR_TARGET_TIP` (updating `REVIEWED_BASE_SHA == PR_MB` & `LAST_REVIEWED_HEAD`), run TDD `compute-red-tree`/replay if needed, reuse `/t3-cr-loop` Step 8 full verification evidence on that exact SHA (or fill missing checks), and refresh `record-calibration` (`READY=1`) before pushing.
 3. **Existing PR base mismatch / `gh` fallback**:
-   - Push via `git push -u origin "${VERIFIED_SHA}:refs/heads/${TASK_BRANCH}"`.
+   - Push via `git push -u origin "${VERIFIED_SHA}:refs/heads/${TASK_BRANCH}"`. A task with the visual gate uses `t3-visual-gate.py push` instead (`visual-gate.md`, section 6).
    - New PR: use `pull_request_create` under verified exclusive host checkout where local/upstream/remote refs all equal `VERIFIED_SHA`; else `gh pr create --base <TARGET_BRANCH> --head <TASK_BRANCH>`.
    - Existing PR: native `pull_request_update` cannot change `base`; if `base != <TARGET_BRANCH>`, fix via `gh pr edit <number> --base <TARGET_BRANCH>` (or pause & notify coordinator), then update title/body and verify `base` + `head == VERIFIED_SHA`.

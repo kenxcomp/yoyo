@@ -795,6 +795,7 @@ run_auto_perl() {
       destructive-git-or-push
       production-release
       uncertain-risk
+      visual-fidelity-waiver
     );
     my %HIGH_RISK_FLAGS = map { $_ => 1 } qw(
       isP0
@@ -809,6 +810,153 @@ run_auto_perl() {
       crossesPublicContract
     );
     my %VALID_RISK_LEVELS = map { $_ => 1 } qw(low medium high);
+
+    # ---- Visual waivers (references/visual-gate.md, section 7) ----
+    # Every string and key of an input is scanned, so a waiver cannot hide under another category.
+    my $WAIVER_REGRESSION = 0.25;
+    my $waiver_text = sub { return defined($_[0]) && $_[0][0] eq "str" && $_[0][1] =~ /\S/ ? $_[0][1] : undef; };
+    my $canonical_json;
+    $canonical_json = sub {
+      my ($n) = @_;
+      my ($t, $v) = @$n;
+      if ($t eq "str") {
+        my %short = ("\"" => "\\\"", "\\" => "\\\\", "\n" => "\\n", "\r" => "\\r", "\t" => "\\t", "\f" => "\\f", "\b" => "\\b");
+        (my $e = $v) =~ s/(["\\\x00-\x1f])/$short{$1} \/\/ sprintf("\\u%04x", ord($1))/ge;
+        return "\"$e\"";
+      }
+      return $v if $t eq "num";
+      return $v ? "true" : "false" if $t eq "bool";
+      return "null" if $t eq "null";
+      return "[" . join(",", map { $canonical_json->($_) } @$v) . "]" if $t eq "arr";
+      return "{" . join(",", map { $canonical_json->(["str", $_]) . ":" . $canonical_json->($v->{$_}) } sort keys %$v) . "}";
+    };
+    my $find_waiver;
+    $find_waiver = sub {
+      my ($n, $found) = @_;
+      my @strings = $n->[0] eq "str" ? ($n->[1]) : $n->[0] eq "obj" ? keys %{$n->[1]} : ();
+      for my $text (@strings) {
+        $found->{ids}{lc $1} = 1 while $text =~ /(vw-[0-9a-f]{32})(?![0-9a-f])/gi;
+        $found->{marked} = 1 if $text =~ /approve-visual-waiver/i;
+      }
+      if ($n->[0] eq "obj" && exists $n->[1]{visualWaiver}) {
+        $found->{marked} = 1;
+        $found->{object} //= $n->[1]{visualWaiver};
+      }
+      $find_waiver->($_, $found) for $n->[0] eq "arr" ? @{$n->[1]} : $n->[0] eq "obj" ? values %{$n->[1]} : ();
+    };
+    my $read_evidence_file = sub {
+      my ($path, $sha) = @_;
+      my $raw_path = Encode::encode("UTF-8", $path);
+      return undef if $raw_path !~ m{\A/} || -l $raw_path || !-f $raw_path;
+      sysopen(my $fh, $raw_path, O_RDONLY | $O_NOFOLLOW) or return undef;
+      binmode($fh, ":raw");
+      my $raw = do { local $/; <$fh> } // "";
+      close $fh;
+      return sha256_hex($raw) eq $sha ? $raw : undef;
+    };
+    # The ID of a request is its digest. An incomplete request has none.
+    my $request_id = sub {
+      my ($r) = @_;
+      my $has = sub { my ($n, @k) = @_; return $n && $n->[0] eq "obj" && !grep { !defined $waiver_text->($n->[1]{$_}) } @k; };
+      return undef unless $has->($r, qw(gateId runTaskId fingerprint contractDigest captureDigest)) && $has->($r->[1]{cause}, qw(type summary));
+      my $list = $r->[1]{findings};
+      return undef unless $list && $list->[0] eq "arr" && @{$list->[1]};
+      for my $f (@{$list->[1]}) {
+        return undef unless $has->($f, qw(id cell dimension kind scope evidence))
+          && $has->($f->[1]{before}, qw(path sha256)) && $has->($f->[1]{after}, qw(path sha256));
+      }
+      return "vw-" . substr(sha256_hex(Encode::encode("UTF-8", $canonical_json->($r))), 0, 32);
+    };
+    # Returns (next step of a refusal or "", reason).
+    my $check_waiver = sub {
+      my ($h, $object, $id) = @_;
+      my $user = "queue-pending";
+      return ($user, "a visual waiver needs the category visual-fidelity-waiver")
+        unless ($waiver_text->($h->{category}) // "") eq "visual-fidelity-waiver";
+      return ($user, "visualWaiver needs the complete request of waiver-show") unless defined $id;
+      my ($w, %kinds) = ($object->[1], map { $_ => 1 } qw(spacing readability rendering));
+      my ($findings, $cause) = ($w->{request}[1]{findings}[1], $w->{request}[1]{cause}[1]);
+      for my $f (map { $_->[1] } @$findings) {
+        my $name = $f->{id}[1];
+        return ("worker-fix", "finding $name has the kind $f->{kind}[1], which needs a fix") unless $kinds{$f->{kind}[1]};
+        return ("worker-fix", "finding $name fails $f->{dimension}[1]") unless $f->{dimension}[1] =~ /\A(?:spacing|theme)\z/;
+        return ("worker-fix", "finding $name is not localized") unless $f->{scope}[1] eq "localized";
+        for my $side (qw(before after)) {
+          my $image = $f->{$side}[1];
+          return ("worker-fix", "the $side image of finding $name is missing or changed")
+            unless defined $read_evidence_file->($image->{path}[1], $image->{sha256}[1]);
+        }
+      }
+      my $type = $cause->{type}[1];
+      if ($type eq "performance-regression") {
+        my ($accepted, $faithful) = map {
+          my $n = $cause->{$_};
+          my $v = $n && $n->[0] eq "num" ? 0 + $n->[1] : 0;
+          $v > 0 && $v < 9**9**9 ? $v : undef;
+        } qw(accepted faithful);
+        my $direction = $waiver_text->($cause->{direction}) // "";
+        return ("worker-fix", "the measurement is not two positive numbers with a direction")
+          unless defined $accepted && defined $faithful && $direction =~ /\A(?:lower|higher)-is-better\z/;
+        my $loss = ($direction eq "lower-is-better" ? $faithful - $accepted : $accepted - $faithful) / $accepted;
+        return ("worker-fix", sprintf("the regression is %.1f percent, below %d percent", 100 * $loss, 100 * $WAIVER_REGRESSION))
+          if $loss < $WAIVER_REGRESSION - 1e-9;
+        return ("", sprintf("the design-faithful version is %.1f percent worse", 100 * $loss));
+      }
+      return ("worker-fix", "the cause $type does not qualify") unless $type eq "os-framework-limit";
+      my $version = $waiver_text->($cause->{version});
+      return ($user, "the cause has no framework, version or https source") unless defined $version
+        && defined $waiver_text->($cause->{framework}) && ($waiver_text->($cause->{source}) // "") =~ m{\Ahttps://};
+      my $copy = $w->{sourceCopy};
+      my ($path, $sha) = map { $copy && $copy->[0] eq "obj" ? $waiver_text->($copy->[1]{$_}) : undef } qw(path sha256);
+      my $raw = defined $path && defined $sha ? $read_evidence_file->($path, $sha) : undef;
+      return ($user, "the saved copy of the source is missing or changed") unless defined $raw;
+      my $source = Encode::decode("UTF-8", $raw);
+      my %open = map { $_->[1]{id}[1] => 1 } @$findings;
+      my $entries = $w->{applicability};
+      for my $entry ($entries && $entries->[0] eq "arr" ? @{$entries->[1]} : ()) {
+        my %e = map { $_ => ($entry->[0] eq "obj" ? $waiver_text->($entry->[1]{$_}) : undef) }
+          qw(finding passage restrictedBehavior versionStatement explanation assessment);
+        my $name = $e{finding} // "?";
+        return ($user, "applicability of finding $name is incomplete, repeated or unknown")
+          if !delete $open{$name} || grep { !defined } values %e;
+        return ($user, "the source is not confirmed for finding $name ($e{assessment})") unless $e{assessment} eq "confirmed";
+        return ($user, "a quote for finding $name is not in the saved source")
+          if grep { index($source, $e{$_}) < 0 } qw(passage versionStatement);
+        return ($user, "the version statement for finding $name does not name version $version")
+          if index($e{versionStatement}, $version) < 0;
+      }
+      return ($user, "no applicability for finding " . join(", ", sort keys %open)) if %open;
+      return ("", "the saved source confirms the limit for every finding");
+    };
+    # undef for an input without a waiver, else {id, next, reason, object}. An earlier refusal of this session stays.
+    my $evaluate_waiver = sub {
+      my ($in, $session) = @_;
+      return undef unless $in->[0] eq "obj";
+      my $h = $in->[1];
+      my %found = (ids => {});
+      $find_waiver->($in, \%found);
+      return undef unless $found{marked} || %{$found{ids}}
+        || (exists $h->{category} && ($waiver_text->($h->{category}) // "") eq "visual-fidelity-waiver");
+      my $object = exists $h->{visualWaiver} ? $h->{visualWaiver} : $found{object};
+      my $id = $object && $object->[0] eq "obj" ? $request_id->($object->[1]{request}) : undef;
+      my ($next, $reason) = $check_waiver->($h, $object, $id);
+      ($next, $reason) = ("queue-pending", "recommendedChoice must be exactly the token of this request")
+        if !$next && exists $h->{recommendedChoice}
+          && ($waiver_text->($h->{recommendedChoice}) // "") ne "approve-visual-waiver $id";
+      my @ids = keys %{$found{ids}};
+      $id //= $ids[0] if @ids == 1;
+      my ($old) = grep { defined $id && $_->{dedupeKey} eq $id } @{($session // {})->{refusedWaivers} || []};
+      ($next, $reason) = ($old->{next}, $old->{reason}) if $old;
+      return { id => $id, next => $next, reason => $reason, object => $object, refused => $old };
+    };
+    my $refuse_waiver = sub {
+      my ($reason, $next) = @_;
+      out_line("ALLOWED=0");
+      out_line("RISK_LEVEL=high");
+      out_line("DECISION=refuse-visual-waiver");
+      out_line("REASON=$reason");
+      out_line("NEXT=$next");
+    };
 
     # Deterministic full-autonomous evaluator (ACTIVE=1 only; ACTIVE=0 returns manual-required earlier).
     # Never pauses/stops for risk on engineering/product/CR/plan decisions: selects the best recommended option
@@ -1202,7 +1350,15 @@ run_auto_perl() {
       if (length($want_sid) && ($cur->{sessionId} // "") ne $want_sid) {
         fail2("sessionId mismatch (stored=" . ($cur->{sessionId} // "") . ", got=$want_sid)");
       }
+      my $waiver = $evaluate_waiver->($in_ast, $cur);
+      if ($waiver && $waiver->{next}) {
+        out_line("ACTIVE=1");
+        out_line("SESSION_ID=" . ($cur->{sessionId} // ""));
+        $refuse_waiver->($waiver->{reason}, $waiver->{next});
+        exit 1;
+      }
       my ($allowed, $level, $decision, $reason) = $evaluate_risk_ast->($in_ast, $cur);
+      $reason = $waiver->{reason} if $waiver;
       out_line("ACTIVE=1");
       out_line("SESSION_ID=" . ($cur->{sessionId} // ""));
       out_line("ALLOWED=$allowed");
@@ -1214,7 +1370,9 @@ run_auto_perl() {
 
     # Stateless: risk level of a standing dossier. It decides nothing, so it prints no ALLOWED key.
     if ($op eq "evaluate-facts") {
-      my ($allowed, $level) = $evaluate_risk_ast->($read_typed_file->($ARGV[0], "facts input"), undef);
+      my $facts = $read_typed_file->($ARGV[0], "facts input");
+      fail2("a visual waiver is never covered by a standing rule") if $evaluate_waiver->($facts);
+      my ($allowed, $level) = $evaluate_risk_ast->($facts, undef);
       fail2("this category has no computed risk level") unless $allowed;
       out_line("RISK_LEVEL=$level");
       exit 0;
@@ -1229,7 +1387,8 @@ run_auto_perl() {
         unless ($cur->{sessionId} // "") eq $want_sid;
 
       my $in_ast = $read_typed_file->($in_file, "decision input");
-      my ($allowed, $level, $decision, $reason) = $evaluate_risk_ast->($in_ast, $cur);
+      my $waiver = $evaluate_waiver->($in_ast, $cur);
+      my ($allowed, $level, $decision, $reason) = $waiver ? (1, "high") : $evaluate_risk_ast->($in_ast, $cur);
       fail2("refusing auto-decision ($decision / $level): $reason") unless $allowed;
 
       my $h = $in_ast->[1];
@@ -1246,6 +1405,10 @@ run_auto_perl() {
       my $choice    = $req_nonempty_str->($h->{recommendedChoice}, "recommendedChoice");
       my $rationale = $req_nonempty_str->($h->{rationale}, "rationale");
       my $dedupe    = $opt_str->($h, "dedupeKey", "decision");
+      $dedupe = $waiver->{id} // "" if $waiver;
+      # Every record of a waiver has the options that its pause offered: options() in visualgate/waiver.py.
+      $avail_opts = ["approve-visual-waiver $dedupe", "Fix the finding instead", "Ask a person to look at the screen"]
+        if $waiver && length($dedupe);
       fail2("evidence is required for auditable auto-decision") unless exists $h->{evidence};
       my $ev_plain  = $ast_to_plain->($h->{evidence});
       if (ref($ev_plain) eq "HASH") {
@@ -1255,7 +1418,7 @@ run_auto_perl() {
       } else {
         fail2("evidence must be a JSON object or non-empty string");
       }
-      if ($cat eq "pr-auto-merge") {
+      if ($cat eq "pr-auto-merge" && !$waiver) {
         fail2("pr-auto-merge requires evidence object with prUrl/prNumber, prBaseBranch, expectedHeadSha, codexReviewBasis, mergeMethod")
           unless ref($ev_plain) eq "HASH";
         my $has_pr_id = (defined($ev_plain->{prUrl}) && length("$ev_plain->{prUrl}"))
@@ -1276,7 +1439,44 @@ run_auto_perl() {
       }
 
       my $list = $cur->{autoDecisions} || [];
-      if (length($dedupe)) {
+      my %waiver_field;
+      if ($waiver) {
+        %waiver_field = (visualWaiver => $ast_to_plain->($waiver->{object})) if $waiver->{object} && $waiver->{object}[0] eq "obj";
+        my ($approved) = grep { length($dedupe) && $_->{visualWaiver} && ($_->{dedupeKey} // "") eq $dedupe } @$list;
+        if ($approved && (!%waiver_field || $J->encode($approved->{visualWaiver}) ne $J->encode($waiver_field{visualWaiver}))) {
+          $refuse_waiver->("this waiver was already approved with another visualWaiver", "queue-pending");
+          exit 1;
+        }
+        if ($waiver->{next}) {
+          my $refused = $waiver->{refused};
+          if (!$approved && !$refused && length($dedupe)) {
+            my $all = $cur->{refusedWaivers} ||= [];
+            $refused = {
+              id => sprintf("RW-%03d", @$all + 1), decidedAt => $now, refusedAt => $now, threadId => $tid, threadLink => $tlink,
+              branch => $branch, category => $cat, riskLevel => $level, stage => $stage, summary => $summary,
+              availableOptions => $avail_opts, recommendedChoice => $choice, rationale => $rationale, dedupeKey => $dedupe,
+              evidence => $ev_plain, reason => $waiver->{reason}, next => $waiver->{next},
+              visualWaiver => $waiver_field{visualWaiver},
+            };
+            push @$all, $refused;
+            $cur->{updatedAt} = $now;
+            $commit_plain_atomically->($st_file, $cur);
+          }
+          $refuse_waiver->($waiver->{reason}, $waiver->{next});
+          if ($refused) {
+            out_line("REFUSED_ID=$refused->{id}");
+            out_line("DEDUPLICATED=" . ($waiver->{refused} ? 1 : 0));
+          }
+          exit 1;
+        }
+        if ($approved) {
+          out_line("DEDUPLICATED=1");
+          out_line("DECISION_ID=$approved->{id}");
+          out_line("RISK_LEVEL=high");
+          out_line("AUTO_DECISIONS_COUNT=" . scalar(@$list));
+          exit 0;
+        }
+      } elsif (length($dedupe)) {
         for my $ex (@$list) {
           if (($ex->{threadId} // "") eq $tid && ($ex->{dedupeKey} // "") eq $dedupe) {
             out_line("DEDUPLICATED=1");
@@ -1304,6 +1504,7 @@ run_auto_perl() {
         rationale         => $rationale,
         dedupeKey         => $dedupe,
         evidence          => $ev_plain,
+        %waiver_field,
       };
       $cur->{autoDecisions} = $list;
       $cur->{updatedAt} = $now;
@@ -1337,6 +1538,14 @@ run_auto_perl() {
       fail2("options must contain at least 1 option") unless @$opts >= 1;
       my $rec      = $req_nonempty_str->($h->{recommendedOption}, "recommendedOption");
       my $dedupe   = $opt_str->($h, "dedupeKey", "pending");
+      my $waiver   = $evaluate_waiver->($in_ast);
+      $dedupe = $waiver->{id} if $waiver && defined $waiver->{id};
+      my %evidence;
+      if (exists $h->{evidence}) {
+        fail2("evidence must be a JSON object with text values")
+          unless $h->{evidence}[0] eq "obj" && !grep { $_->[0] ne "str" } values %{$h->{evidence}[1]};
+        %evidence = (evidence => $ast_to_plain->($h->{evidence}));
+      }
 
       my $list = $cur->{pendingDecisions} || [];
       if (length($dedupe)) {
@@ -1369,6 +1578,7 @@ run_auto_perl() {
         recommendedOption => $rec,
         status            => "pending",
         dedupeKey         => $dedupe,
+        %evidence,
       };
       $cur->{pendingDecisions} = $list;
       $cur->{updatedAt} = $now;
@@ -1431,6 +1641,19 @@ run_auto_perl() {
       out_line("PATROL_COUNT=$seq");
       exit 0;
     }
+
+    # Image paths of a waiver. The object of a refused one can have any shape.
+    my $waiver_lines = sub {
+      my ($d) = @_;
+      my $list = $d;
+      for my $k (qw(visualWaiver request findings)) { $list = ref($list) eq "HASH" ? $list->{$k} : undef; }
+      return () unless ref($list) eq "ARRAY";
+      return map {
+        my $f = $_;
+        my ($before, $after) = map { ref($f->{$_}) eq "HASH" ? $f->{$_}{path} : undef } qw(before after);
+        "- **发现 " . $md_cell->($f->{id}) . "**：" . $md_cell->($f->{cell}) . "；修复前 " . $md_cell->($before) . "；修复后 " . $md_cell->($after);
+      } grep { ref($_) eq "HASH" } @$list;
+    };
 
     my $render_report_md = sub {
       my ($cur) = @_;
@@ -1499,10 +1722,32 @@ run_auto_perl() {
           $add->("- **采纳的推荐方案**：" . ($d->{recommendedChoice} // "—"));
           $add->("- **决策理由**：" . ($d->{rationale} // "—"));
           $add->("- **可验证凭证**：" . $fmt_evidence->($d->{evidence}));
+          $add->($_) for $waiver_lines->($d);
           $add->("");
         }
       }
       $add->("");
+
+      my $refused = $cur->{refusedWaivers} || [];
+      if (@$refused) {
+        $add->("## 已拒绝的视觉豁免");
+        $add->("");
+        $add->("以下请求未被采纳，共 " . scalar(@$refused) . " 项。");
+        $add->("");
+        for my $d (@$refused) {
+          $add->("### $d->{id} · $d->{summary}");
+          $add->("- **时间 (UTC)**：`$d->{refusedAt}`");
+          $add->("- **线程**：$d->{threadLink}" . (length($d->{branch}) ? "（分支：`$d->{branch}`）" : ""));
+          $add->("- **豁免请求**：`$d->{dedupeKey}`（类别：`$d->{category}`）");
+          $add->("- **请求的方案（未采纳）**：" . $md_cell->($d->{recommendedChoice}));
+          $add->("- **当时全部可选项**：" . $md_cell->(join(" / ", @{$d->{availableOptions}})));
+          $add->("- **拒绝原因**：" . $md_cell->($d->{reason}));
+          $add->("- **下一步**：" . ($d->{next} eq "worker-fix" ? "修复界面" : "等待用户决定"));
+          $add->("- **可验证凭证**：" . $fmt_evidence->($d->{evidence}));
+          $add->($_) for $waiver_lines->($d);
+          $add->("");
+        }
+      }
 
       $add->("## 清单 B：物理阻塞待用户介入事项（共 " . scalar(@$pds) . " 项）");
       $add->("");
@@ -1519,6 +1764,7 @@ run_auto_perl() {
           $add->("- **当前状态**：`" . ($p->{status} // "pending") . "`（已安全暂停等待用户介入）");
           $add->("- **待选方案**：$opts_str");
           $add->("- **Agent 推荐项**：" . ($p->{recommendedOption} // "—"));
+          $add->("- **依据**：" . $fmt_evidence->($p->{evidence})) if $p->{evidence};
           $add->("");
         }
       }

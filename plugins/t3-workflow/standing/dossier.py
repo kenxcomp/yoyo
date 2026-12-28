@@ -1,5 +1,6 @@
 """Strict decision dossier: the only source of the action a standing authorization runs (SR-I-2)."""
 from dataclasses import dataclass
+import re
 
 from communication.contracts import decode, digest, encode, require
 from communication.contracts import validate as validate_contract
@@ -12,6 +13,8 @@ MAX_BYTES = 262144
 # These evaluator flags restate an effect. The engine sets them, so a dossier may not carry them anywhere.
 EFFECT_FLAGS = frozenset({"isDestructive", "isProductionRelease"})
 _BLANKS = " \t\n\v\f\r"
+# The approval token or the ID of a visual waiver (references/visual-gate.md, section 7).
+_WAIVER = re.compile(r"approve-visual-waiver|vw-[0-9a-f]{32}|\"visualWaiver\"", re.IGNORECASE)
 
 
 class DossierError(ValueError):
@@ -116,6 +119,8 @@ def select_action(dossier, kinds):
     category, action = dossier.category, dossier.action
     if not registry.eligible(category):
         raise Refused(f"category {category[:64]!r} cannot use a standing rule")
+    if _WAIVER.search(encode(dossier.data)):
+        raise Refused("a visual waiver always needs its own approval")
     if dossier.data["effects"]:
         raise Refused("a decision with a listed effect always needs the user")
     if action["kind"] not in kinds:
