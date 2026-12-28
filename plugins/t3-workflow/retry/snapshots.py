@@ -1206,9 +1206,15 @@ def adopt_worktree(repo, result_sha, base_sha, backup_id, *, on_before_apply=Non
                         foreign_targets.append(p)
                 if not foreign_targets:
                     restore_ok = True
-                    # Git removes a directory with its last file, so restoring a leaf can create its parents anew.
+                    # Git removes a directory with its last file. Create it again without access for others, so that it
+                    # stays private if a later step fails.
                     lost_dirs = [d for d, (kind, _data, _mode) in _parent_entries(top, final_raw).items()
                                  if kind == "missing" and pre_dirs[d][0] == "dir"]
+                    for d in sorted(lost_dirs):
+                        try:
+                            os.mkdir(top / os.fsdecode(d), 0o700)
+                        except OSError:
+                            restore_ok = False
                     for p in owned_paths:
                         rel = p.decode("utf-8", errors="surrogateescape")
                         try:

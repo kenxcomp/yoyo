@@ -443,7 +443,7 @@ class SparseUnit(unittest.TestCase):
     def test_failed_write_is_uncertain_if_a_parent_mode_cannot_be_restored(self):
         if os.geteuid() == 0:
             self.skipTest("root ignores directory modes")
-        result, base = self.private_parents({"private": 0o700, "private/deep": 0o750, "zz": 0o555})
+        result, base = self.private_parents({"private": 0o711, "private/deep": 0o750, "zz": 0o555})
         real = os.chmod
 
         def chmod(path, *args, **kwargs):
@@ -453,6 +453,7 @@ class SparseUnit(unittest.TestCase):
         with patch.object(snap.os, "chmod", side_effect=chmod):
             self.assert_uncertain(result, base)
         self.assertEqual((self.repo / "private/deep/only.txt").read_text(encoding="utf-8"), "base\n")
+        self.assertEqual(self.modes("private"), {"private": 0o700})
 
     def test_failed_write_restores_the_group_of_a_removed_parent_or_is_uncertain(self):
         if os.geteuid() == 0:
@@ -474,9 +475,11 @@ class SparseUnit(unittest.TestCase):
             snap.adopt_worktree(self.repo, result, base, "backup")
         self.assertEqual((private.stat().st_gid, self.modes("private")), (group, {"private": 0o750}))
 
+        # Without the old group, the directory stays closed to others.
         with patch.object(snap.os, "chown", side_effect=PermissionError("chown")):
             self.assert_uncertain(result, base)
-        self.assertEqual(private.stat().st_gid, default)
+        self.assertEqual((private.stat().st_gid, self.modes("private")), (default, {"private": 0o700}))
+        self.assertEqual((private / "deep/only.txt").read_text(encoding="utf-8"), "base\n")
 
     def test_failed_write_leaves_another_change_of_a_parent_mode_alone(self):
         result, base = self.private_parents({"private": 0o700})
