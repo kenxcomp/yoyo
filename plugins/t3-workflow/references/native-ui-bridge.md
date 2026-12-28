@@ -194,12 +194,12 @@ A thread is **known** for a checkout if it is registered there, or if a group of
 | `serverVersion` is not SemVer | `version_unknown` |
 | `serverVersion` is below `0.1.17`. A pre-release such as `0.1.17-beta.1` is below it, build metadata is ignored | `version_unsupported` |
 | `userdata/desktop-settings.json` unreadable, or `customFrontend` is neither `{directory}` nor `{server, publicKey}` | `frontend_unknown` |
-| `customFrontend` or the settings file absent | `frontend_not_configured` |
+| `customFrontend` absent or null, or the settings file absent | `frontend_not_configured` |
 | A live lease for this source and contract, and a hello of the same consumer within 45 seconds | `connected`, the only one with `mode: embedded` |
 | A live lease with another contract version | `contract_mismatch` |
 | A readable frontend directory whose `yoyo-frontend.json` is missing or has an `appId` other than `yoyo-t3-frontend` | `other_frontend` |
 | No service is running | `service_unavailable` |
-| A lease or hello of this instance has expired or was revoked, and none is live | `connection_expired` |
+| A lease of this instance has expired or was revoked and none is live, or the hello of a live lease has expired | `connection_expired` |
 | Anything else, including every development server | `consumer_not_connected` |
 
 `t3.version` is null when it is unknown. `frontend.kind` is `directory`, `server` or null. `installedVersion` comes from a bounded `t3 --version`, only on the command line, and decides nothing. The detection starts no service, writes nothing and ends within 3 seconds.
