@@ -35,12 +35,21 @@ def _merged(use):
                for row in (use.group.get("commands") or {}).values())
 
 
+def _is_delivered(use, published, merged):
+    return bool(published or merged or use.flow.get("event") == "task.completed")
+
+
+def _is_finished(use):
+    """Whether the work has ended. A new Worker stands on a merged commit too, so a merge proof alone says nothing."""
+    return _is_delivered(use, _published(use), _merged(use)) or not use.is_open
+
+
 def _steps(use, published, merged):
     """(phase, steps) from the execution path and the recorded milestones. A step that nothing proves stays unknown."""
     flow, stage, direct = use.flow, use.task.get("stage"), use.flow.get("direct") is True
     # A direct or Standard task implements in its only stage, and no plan step is recorded for it.
     single, completed = direct or "standard" in flow, flow.get("event") == "task.completed"
-    delivered = bool(published or merged or completed)
+    delivered = _is_delivered(use, published, merged)
     at = 3 if delivered or use.intent else None if stage not in (1, 2, 3) else 1 if single else stage - 1
     # Only a dispatched stage proves the ones before it. `verify_success` needs a review for all but direct tasks.
     staged = flow.get("authorized") is True and not single
@@ -105,7 +114,7 @@ def _settle(use, state):
     reason = ("settled" if state == "settled" else "cleanup_requested" if use.intent else
               "group_closed" if use.group.get("status", "active") != "active" else None)
     try:
-        reason or _worktree(use)
+        reason = reason or _worktree(use) and (None if _is_finished(use) else "task_unfinished")
     except Refused as exc:
         reason = exc.data["reason"]
     return {"available": reason is None, "reason": reason}
@@ -206,6 +215,8 @@ def _inspect(path, group_id, task_id):
         kind = gitfacts.path_class(worktree, repository.common, registered)
         if kind != gitfacts.VALID:
             raise Refused("owner_refused", data={"reason": "worktree_missing"})
+        if not _is_finished(use):
+            raise Refused("owner_refused", data={"reason": "cleanup_requested" if use.intent else "task_unfinished"})
         tree = gitfacts.read_tree(worktree, repository.common, registered,
                                   gitfacts.workflow_state(worktree, repository.common))
         name = gitfacts.input_digest(tree)

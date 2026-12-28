@@ -261,11 +261,11 @@ def _continue(call, state):
     elif given == set() and kind == "resume":
         said = "Continue my request."
     elif given in ({"branch"}, {"branch", "stream"}) and row["prompt"] and row["outcome"] != "ambiguous":
-        branch, stream = call.params["branch"], call.params.get("stream")
         try:
-            canonicalize_slot(target_ref=branch, stream=stream)
+            slot = canonicalize_slot(target_ref=call.params["branch"], stream=call.params.get("stream"))
         except ValueError:
             raise Refused("invalid_request", "The branch or line of work is not a valid name.") from None
+        branch, stream = slot["targetRef"].removeprefix("refs/heads/"), slot["stream"]  # as the hub looks for them
         said = f"For my request use branch {_words(branch)}" + (
             f", line of work {_words(stream)}." if stream else ".")
     else:

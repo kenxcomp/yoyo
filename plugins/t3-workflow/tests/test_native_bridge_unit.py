@@ -16,13 +16,14 @@ sys.path[:0] = [str(ROOT), str(ROOT / "model-settings"), str(ROOT / "tests")]
 
 from cross_repo_support import LEAD, link
 from fixtures.standing.support import Sandbox
-from kerrigan_support import OPTIONS, KerriganFixture, envelope
+from kerrigan_support import OPTIONS, WORDING, KerriganFixture, envelope
 from retirement_support import RetirementFixture
 from sidebar_support import DISPATCHER, LEAD as LEAD_THREAD, TASK, WORKER, SidebarFixture
 
 from nativebridge import Refused, capability, contexts, control, lifecycle, operations, paths, router, server
 from communication.contracts import validate
-from nativebridge import project_groups, retry_adapter
+from kerrigan import requests
+from nativebridge import candidate_files, project_groups, retry_adapter
 from retry import snapshots
 from retry.store import RetryStore
 
@@ -65,6 +66,9 @@ class Bridge:
         os.unlink(self.service.control.path)
 
     def call(self, method, path, body=None, lease=None):
+        if lease is None and self.lease in self.gate.leases:
+            # As its helper does. A test can last longer than one lease, and an ended lease stays ended.
+            self.lease.expires = time.monotonic() + control.LEASE_SECONDS
         request = server.Request(method, path, {}, b"")
         return router.answer(self.service, lease or self.lease, request,
                              lambda: router.decode_body(json.dumps(body).encode()))
@@ -332,6 +336,23 @@ class Journal(Bridge, SidebarFixture):
         self.assertEqual(self.gate.writes, 0)
         self.get("retry", "empty", **self.target)
 
+    def test_a_long_test_keeps_its_lease(self):
+        self.lease.expires = time.monotonic() - 1
+        self.done(self.save())
+
+    def test_the_checkout_registered_last_stays(self):
+        names = ["main", *(f"tree-{number}" for number in range(50)), "main",
+                 *(f"tree-{number}" for number in range(50, contexts.MAX_CHECKOUTS))]
+        with patch.object(contexts, "locate", lambda path: (path, "/sample/.git")):
+            self.service.contexts.register({"threads": [
+                {"threadId": f"thread-{number}", "projectId": None, "checkout": f"/sample/{name}"}
+                for number, name in enumerate(names)]})
+        found = {item["path"]: item["threads"] for row in self.service.contexts.rows if row["common"] == "/sample/.git"
+                 for item in row["checkouts"]}
+        self.assertEqual(len(found), contexts.MAX_CHECKOUTS)
+        self.assertEqual(found.get("/sample/main"), ["thread-0", "thread-51"])
+        self.assertNotIn("/sample/tree-0", found)
+
     def test_a_held_lock_ends_as_busy(self):
         store = RetryStore(self.repo, THREAD)
         entered, leave = threading.Event(), threading.Event()
@@ -572,6 +593,88 @@ class Retry(Bridge, SidebarFixture):
         owner = snapshots.candidate_diff(worktree, self.record(name)["snapshotSha"])["files"]
         self.assertEqual([(row["path"], row["status"]) for row in owner], [
             (path, change[0].upper()) for path, change, _added, _removed in shown])
+
+    def sparse_session(self):
+        """(session, worktree, file outside) of a sparse candidate that has only an edit inside its patterns."""
+        (self.repo / "out").mkdir()
+        (self.repo / "out/file").write_text("one\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "more")
+        name = self.session()
+        worktree = self.folder(name)
+        self.run_process(["git", "sparse-checkout", "set", "--no-cone", "/a.txt"], worktree)
+        self.assertFalse((worktree / "out").exists())
+        return name, worktree, worktree / "out/file"
+
+    def test_an_edit_outside_the_sparse_checkout_stops_the_adoption(self):
+        name, worktree, outside = self.sparse_session()
+        outside.parent.mkdir()
+        outside.write_text("the only copy\n")
+        raw = ["git", "-c", "sparse.expectFilesOutsideOfPatterns=true", "ls-files", "-v", "out/file"]
+        body = {"kind": "adopt", "sessionId": name, "winnerId": "c1", "keepOthers": False}
+
+        def refuse():
+            answer = self.post("retry", "adopt.prepare", self.target, body, operation=False)
+            self.assertIn("outside its sparse checkout", self.refused(answer, "owner_refused")["reason"])
+
+        self.assertEqual(self.run_process(raw, worktree), "S out/file\n")
+        refuse()
+        # A `git status` can write the index without the mark too, and the owner still leaves the file out.
+        self.run_process(["git", "update-index", "--no-skip-worktree", "out/file"], worktree)
+        self.assertEqual(self.run_process(raw, worktree), "H out/file\n")
+        refuse()
+        outside.write_text("one\n")
+        (outside.parent / "new").write_text("new\n")
+        refuse()
+        self.assertEqual((self.repo / "a.txt").read_text(), "one\n")
+        self.assertEqual((outside.parent / "new").read_text(), "new\n")
+        self.assertIsNone(self.record(name).get("pendingResolution"))
+
+    def test_a_sparse_candidate_can_be_adopted(self):
+        name, worktree, outside = self.sparse_session()
+        params, given = self.prepare(name)
+        owner = snapshots.candidate_diff(worktree, self.record(name)["snapshotSha"])["files"]
+        self.assertEqual([(row["path"], row["status"]) for row in owner], [("a.txt", "M")])
+        self.assertEqual(self.rows(name), [("a.txt", "modified", 1, 0)])
+        self.assertEqual([given["preview"][key] for key in ("files", "added", "removed")], [1, 1, 0])
+        outside.parent.mkdir()
+        outside.write_text("late\n")
+        self.refused(self.confirm(params, given), "state_changed")
+        self.assertEqual((self.repo / "a.txt").read_text(), "one\n")
+        # A present file without an edit loses nothing.
+        outside.write_text("one\n")
+        self.done(self.adopt(name))
+        self.assertEqual((self.repo / "a.txt").read_text(), "one\nresult 0\n")
+        self.assertEqual((self.repo / "out/file").read_text(), "one\n")
+
+    def test_a_recovery_reports_an_edit_outside_the_sparse_checkout(self):
+        name, _worktree, outside = self.sparse_session()
+        self.pend(name, writeStarted=True)
+        self.assertIs(self.prepare(name, "finalize")[1]["preview"]["candidateEdited"], False)
+        outside.parent.mkdir()
+        outside.write_text("later\n")
+        self.assertIs(self.prepare(name, "finalize")[1]["preview"]["candidateEdited"], True)
+        self.done(self.adopt(name, "finalize"))
+
+    def test_a_cleanup_reads_no_file_of_the_checkout(self):
+        name, other = self.session(), self.session()
+        with patch.object(RetryStore, "cleanup_session_worktrees", side_effect=OSError):
+            self.done(self.adopt(name, keepOthers=False))
+        changed, folders = self.repo / "a.txt", [self.folder(name, number) for number in (0, 1)]
+        changed.chmod(0)
+        self.addCleanup(changed.chmod, 0o644)
+        params, given = self.prepare(name, "cleanup")
+        self.assertEqual(given["preview"]["destination"], {
+            "branch": "main", "head": self.git("rev-parse", "HEAD").strip(), "dirtyCount": 1})
+        self.refused(self.post("retry", "adopt.prepare", self.target, {
+            "kind": "adopt", "sessionId": other, "winnerId": "c1"}, operation=False), "owner_refused")
+        with patch.object(candidate_files, "tree", side_effect=AssertionError):
+            result = self.done(self.confirm(params, given))["result"]
+        self.assertEqual(result["cleanup"]["state"], "complete")
+        self.assertEqual([path.exists() for path in folders], [False, False])
+        self.assertEqual(changed.stat().st_mode & 0o777, 0)
+        changed.chmod(0o644)
+        self.assertEqual(changed.read_text(), "one\nresult 0\n")
 
     def test_a_missing_index_reads_like_the_head(self):
         name = self.session()
@@ -872,20 +975,36 @@ class Models(Bridge, SidebarFixture):
         self.assertEqual(self.shown()["data"]["policy"]["effective"], {
             "uiDesign": "external-handoff", "uiDesignPrompt": "Sketch it"})
 
+    def recovered(self, action, wanted):
+        """What a recovery reports for the prompt of an interrupted save in the scope of the project."""
+        choice = {"mode": None, "prompt": wanted}
+        params = {"scope": "project", **choice} if action == "uiDesign.save" else {
+            "scope": "project", "roles": {"HOST": ROUTE}, "uiDesign": {**choice, "expected": "x"}}
+        entry = {"action": action, "params": params, "owner": {
+            "repository": str(self.repo), "scope": self.scope, "task": None}}
+        found, result, *_rest = router.MODULES["models"].classify(self.service, entry)
+        return result["parts"]["uiDesign"]["state"] if action == "save" and result else found
+
+    def save_prompt(self, scope, prompt):
+        revision = self.shown()["data"]["policy"]["revision"]
+        self.done(self.write("uiDesign.save", {"scope": scope, "mode": None, "prompt": prompt}, revision))
+
+    def test_a_redundant_empty_prompt_is_not_saved(self):
+        self.facts(threadId=None, runs=None)
+        self.done(self.write("save", {"scope": "project", "roles": {"HOST": ROUTE}}))
+        for scope, prompt in (("global", "Outer"), ("project", ""), ("global", None)):
+            self.save_prompt(scope, prompt)
+        # The empty entry of the project hides nothing now, so the interrupted save would have removed it.
+        for action in ("uiDesign.save", "save"):
+            self.assertEqual(self.recovered(action, ""), "failed", action)
+        self.save_prompt("project", "")
+        for action in ("uiDesign.save", "save"):
+            self.assertEqual(self.recovered(action, ""), "completed", action)
+        self.save_prompt("global", "New")
+        self.assertEqual(self.shown()["data"]["policy"]["effective"]["uiDesignPrompt"], "New")
+
     def test_an_interrupted_prompt_is_compared_with_its_effect(self):
-        def state(action, wanted):
-            choice = {"mode": None, "prompt": wanted}
-            params = {"scope": "project", **choice} if action == "uiDesign.save" else {
-                "scope": "project", "roles": {"HOST": ROUTE}, "uiDesign": {**choice, "expected": "x"}}
-            entry = {"action": action, "params": params, "owner": {
-                "repository": str(self.repo), "scope": self.scope, "task": None}}
-            found, result, *_rest = router.MODULES["models"].classify(self.service, entry)
-            return result["parts"]["uiDesign"]["state"] if action == "save" and result else found
-
-        def save(scope, prompt):
-            revision = self.shown()["data"]["policy"]["revision"]
-            self.done(self.write("uiDesign.save", {"scope": scope, "mode": None, "prompt": prompt}, revision))
-
+        state, save = self.recovered, self.save_prompt
         self.assertEqual(state("uiDesign.save", ""), "completed")      # Nothing to hide, so nothing is stored.
         self.facts(threadId=None, runs=None)
         self.done(self.write("save", {"scope": "project", "roles": {"HOST": ROUTE}}))
@@ -1082,6 +1201,19 @@ class Hub(Bridge, KerriganFixture):
         linked = self.post("hub", "chat.link", {"item": "#1 r2"}, operation=False)
         self.assertEqual(linked[1]["data"]["instruction"]["threadId"], LEAD)
 
+    def test_a_full_ref_is_named_as_the_hub_looks_for_it(self):
+        self.start()
+        self.hub("none", "request", *self.hub_args(), *self.proof([(1, "human", WORDING)], active=1), *self.selection())
+        row, = self.get("hub")["data"]["requests"]
+        for stream, said in ((None, "."), (" billing ", ", line of work billing.")):
+            params = {"branch": "refs/heads/release/2.0", **({"stream": stream} if stream else {})}
+            text = self.text(self.post("hub", "continue.instruction", {"request": row["version"]}, params,
+                                       row["version"], operation=False))
+            self.assertTrue(text.endswith(f" — For my request use branch release/2.0{said}"), text)
+            named = requests._named_slot(SimpleNamespace(branch=params["branch"], stream=stream), SimpleNamespace(
+                rows=[{"text": text}]), {"targetRef": None, "stream": None})
+            self.assertEqual(named, {"targetRef": "refs/heads/release/2.0", "stream": "billing" if stream else ""})
+
     def test_reading_is_no_turn_of_the_hub(self):
         self.start()
         self.publish()
@@ -1187,6 +1319,59 @@ class Groups(Bridge, RetirementFixture):
                                self.gid, "--task", TASK], env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(json.loads(done.stdout)["outcome"], "preview", done.stderr)
         self.assertEqual(index.read_bytes(), before)
+
+    def settling(self, name):
+        """The reasons of the board, the preparation and the command, each None if the task can be settled."""
+        task, = [row for group in self.get("groups", taskId=name)["data"]["groups"] for row in group["tasks"]]
+        self.assertEqual(task["settle"]["available"], task["settle"]["reason"] is None)
+        answer = self.post("groups", "settle.prepare", {**self.target, "taskId": name}, operation=False)
+        prepared = None if answer[0] == 200 else self.refused(answer, "owner_refused")
+        self.assertTrue(prepared is None or prepared["link"])
+        command = project_groups.settle_preview(str(self.repo), self.gid, name)
+        self.assertEqual(command["outcome"], "unavailable" if "reason" in command else "preview")
+        return [task["settle"]["reason"], prepared and prepared["reason"], command.get("reason")]
+
+    def running(self, name):
+        """A new Worker on the tip of the target branch. Returns a function that changes its flow record."""
+        path = self.member(self.gid, task=name, worker=f"worker-{name}", status="running", v2=True)
+        self.git("reset", "-q", "--hard", "main", at=path)
+
+        def record(**fields):
+            self.worktree = path
+            self.flow_record(f"group-{self.gid}", gid=self.gid, task=name, worker=f"worker-{name}", **fields)
+
+        record(run="run-1")
+        self.assertEqual(self.git("rev-parse", "HEAD", at=path), self.git("rev-parse", "main"))
+        self.assertEqual(project_groups.gitfacts.merge_proof(
+            str(self.repo), self.git("rev-parse", "HEAD", at=path), f"feat/{name}", "main", [])[0], "ancestor")
+        return record
+
+    def test_only_a_finished_task_can_be_settled(self):
+        record = self.running("fresh")
+        self.assertEqual(self.settling("fresh"), ["task_unfinished"] * 3)
+        record(event="stage.completed")
+        self.assertEqual(self.settling("fresh"), ["task_unfinished"] * 3)
+        record(event="task.completed")
+        self.assertEqual(self.settling("fresh"), [None] * 3)
+        target = {**self.target, "taskId": "fresh"}
+        given = self.post("groups", "settle.prepare", target, operation=False)[1]["data"]
+        record(event="stage.completed")
+        answer = self.post("groups", "settle.instruction", target, {}, given["expected"], operation=False,
+                           confirmation=given["confirmation"]["id"])
+        self.assertEqual(self.refused(answer, "owner_refused")["reason"], "task_unfinished")
+
+    def test_a_publication_or_a_rejection_finishes_a_task(self):
+        self.running("published")(reportedPublication={"prUrl": "https://github.com/sample/repo/pull/1"})
+        self.assertEqual(self.settling("published"), [None] * 3)
+        self.worktree = self.tree("rejected")
+        self.submit(self.gid, "launch-rejected", "task.launch", task="rejected", transportMode="local-v2",
+                    payload=self.launch_payload())
+        self.claim(self.gid, "launch-rejected")
+        self.flow_record(f"group-{self.gid}", gid=self.gid, task="rejected", worker="worker-rejected")
+        self.assertEqual(self.settling("rejected"), ["task_unfinished"] * 3)
+        self.group_flow(self.gid, "complete", "launch-rejected", "--status", "rejected", "--error", "Not needed",
+                        "--no-send")
+        self.assertEqual(self.settling("rejected"), [None] * 3)
 
     def test_unmerged_work_has_no_confirmation(self):
         self.commit(self.path, "more.txt")

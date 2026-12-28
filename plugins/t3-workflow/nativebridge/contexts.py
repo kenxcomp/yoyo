@@ -131,7 +131,7 @@ class Contexts:
     @staticmethod
     def _add(rows, path, common, project, title, thread):
         row = next((row for row in rows if row["common"] == common), {"common": common, "checkouts": []})
-        # The most recently registered repository stands last, and the first one leaves when there are too many.
+        # The repository and the checkout registered last stand last. The first ones leave when there are too many.
         rows[:] = [other for other in rows if other is not row] + [row]
         places = [item for other in rows for item in other["checkouts"]]
         for item in places:
@@ -142,10 +142,9 @@ class Contexts:
                 item["projects"] = [known for known in item["projects"] if known["projectId"] != project]
         title = title or next((known["title"] for item in places for known in item["projects"]
                                if known["projectId"] == project), None)
-        checkout = next((item for item in row["checkouts"] if item["path"] == path), None)
-        if checkout is None:
-            checkout = {"path": path, "projects": [], "threads": []}
-            row["checkouts"] = [*row["checkouts"], checkout][-MAX_CHECKOUTS:]
+        checkout = next((item for item in row["checkouts"] if item["path"] == path),
+                        {"path": path, "projects": [], "threads": []})
+        row["checkouts"] = [*(item for item in row["checkouts"] if item is not checkout), checkout][-MAX_CHECKOUTS:]
         if project and all(known["projectId"] != project for known in checkout["projects"]):
             checkout["projects"] = [*checkout["projects"], {"projectId": project, "title": title}][-MAX_THREADS:]
         if thread:

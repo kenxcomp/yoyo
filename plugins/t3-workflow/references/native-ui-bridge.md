@@ -153,7 +153,7 @@ A write waits at most 5 seconds for each owner lock and is then refused with `bu
  "threads": [{"threadId": "sample-thread", "projectId": "P1", "checkout": "/sample/repo"}]}
 ```
 
-`projectPages` is a complete page chain of `t3_project_list`. `threads` has at most 200 entries, and `projectId` may be null. A path must be inside a Git checkout. The reply has `repositories` (`[{repositoryId, name}]`) and `skipped` (`[{projectId, threadId, reason}]` with the reason `not_a_checkout` or `unreadable`). A skipped row was not admitted, although the outcome is `registered`. Registered contexts survive a restart. Repositories in the Kerrigan state are admitted too. HTTP never adds a repository.
+`projectPages` is a complete page chain of `t3_project_list`. `threads` has at most 200 entries, and `projectId` may be null. A path must be inside a Git checkout. The reply has `repositories` (`[{repositoryId, name}]`) and `skipped` (`[{projectId, threadId, reason}]` with the reason `not_a_checkout` or `unreadable`). A skipped row was not admitted, although the outcome is `registered`. Registered contexts survive a restart. Each repository keeps the 100 checkouts that were registered last, and registering a known checkout again counts. Repositories in the Kerrigan state are admitted too. HTTP never adds a repository.
 
 | Route | Content |
 |---|---|
@@ -288,7 +288,7 @@ After a recovery the label is `#1-12 r1` and the version `1-12:1`. The hub quote
 | `done` | `settled`, `finished` |
 | `unknown` | `no_evidence`, `record_damaged` |
 
-`reason` also has `text`, a short English sentence, or the recorded reason of a hold. Facts without a record are null or `unknown`. `pr` is `{url, state}` with `published`, `integrated` or `unknown`. `settle` is `{available, reason}`.
+`reason` also has `text`, a short English sentence, or the recorded reason of a hold. Facts without a record are null or `unknown`. `pr` is `{url, state}` with `published`, `integrated` or `unknown`. `settle` is `{available, reason}`. Its reason `task_unfinished` means that the task has not ended. A task counts as finished once its completion, a publication or a completed `pr.merge` is recorded, or its record is closed, for example as rejected. The merge proof is needed in addition.
 
 `POST /v1/groups/action`, target `{repositoryId, groupId, taskId}`:
 
@@ -297,7 +297,7 @@ After a recovery the label is `#1-12 r1` and the version `1-12:1`. The hub quote
 | `settle.prepare` | | `confirmation`, `expected` (the digest) and `preview` |
 | `settle.instruction` | `expected`, `confirmation` | `compose` to the lead thread |
 
-`preview` is `{digest, headSha, workerThreadId, integration, changes, worktrees, simulators, buildOutputs}`. `integration` is `{proof}` with `ancestor` or `exact_content`. A worktree is `{path, branch, head, class, removable, disposition, changes}`, and the two last lists have `{name, removable, disposition}`. Without a proof the preparation is `integration_unproven`. Without a digest it is `owner_refused` with the lead's link. Group merge approval exists only in the hub item.
+`preview` is `{digest, headSha, workerThreadId, integration, changes, worktrees, simulators, buildOutputs}`. `integration` is `{proof}` with `ancestor` or `exact_content`. A worktree is `{path, branch, head, class, removable, disposition, changes}`, and the two last lists have `{name, removable, disposition}`. Without a proof the preparation is `integration_unproven`. Without a digest, or for an unfinished task (`task_unfinished`), it is `owner_refused` with the lead's link. Group merge approval exists only in the hub item.
 
 ```text
 I confirm post-merge task.settle for group G1, task T1, worker W1, at head H1, preview D1. Recheck the same ownership and merge evidence. Stop if anything changed.
@@ -305,7 +305,7 @@ I confirm post-merge task.settle for group G1, task T1, worker W1, at head H1, p
 
 `H1` and `D1` stand for the full commit and the full digest. The lead runs `settle-preview --repo PATH --group G1 --task T1`, compares `digest`, `headSha` and `workerThreadId`, and only then submits `task.settle` with `payload.inputDigest`. `completion` is `{module: "groups", groupId, taskId, expects: "settled"}`.
 
-`settle-preview` prints `{outcome: "preview", groupId, taskId, workerThreadId, headSha, digest, integration}`, where `integration` may have `proof: null` and a `reason`. `unavailable` has the reason `unknown_group`, `unknown_task`, `remote_task`, `worktree_missing` or `inputs_unreadable`.
+`settle-preview` prints `{outcome: "preview", groupId, taskId, workerThreadId, headSha, digest, integration}`, where `integration` may have `proof: null` and a `reason`. `unavailable` has the reason `unknown_group`, `unknown_task`, `remote_task`, `worktree_missing`, `task_unfinished`, `cleanup_requested` (of an unfinished task) or `inputs_unreadable`.
 
 ### 9.3 Audit
 
@@ -366,9 +366,9 @@ I confirm post-merge task.settle for group G1, task T1, worker W1, at head H1, p
 - `session.close` ends a session without an adoption, with the outcome `selected` (with `winnerId`), `all_rejected` or `cancelled`. It removes no worktree.
 - `result` has `snapshotId`, `sessionId` or `name`. `session.plan` also returns `result.instruction`, a `compose` to the thread with `Run /t3-retry for existing session S1. Dispatch its pending candidates only. Do not create another session.` The bridge starts no model.
 
-**Adoption.** `kind` is `adopt`, `resume`, `cancel`, `finalize`, `abandon` or `cleanup`. `winnerId` and `keepOthers` are given for `adopt` and left out otherwise. A left out `keepOthers` counts as true. The preview is `{kind, sessionId, winnerId, alias, resultSha, backupId, candidateEdited, keepOthers, others, files, added, removed, destination: {branch, head, dirtyCount}}`. For `resume`, `finalize` and `abandon` it shows the pinned result. `candidateEdited` means that later edits of the candidate, staged ones included, are not part of the adoption. It is null if the candidate's folder is gone or cannot be read. A folder that exists and cannot be read stops `adopt` and `resume`, and a missing one stops `adopt`. `destination.head` is null in a repository without a commit.
+**Adoption.** `kind` is `adopt`, `resume`, `cancel`, `finalize`, `abandon` or `cleanup`. `winnerId` and `keepOthers` are given for `adopt` and left out otherwise. A left out `keepOthers` counts as true. The preview is `{kind, sessionId, winnerId, alias, resultSha, backupId, candidateEdited, keepOthers, others, files, added, removed, destination: {branch, head, dirtyCount}}`. For `resume`, `finalize` and `abandon` it shows the pinned result. `candidateEdited` means that later edits of the candidate, staged ones included, are not part of the adoption. It is null if the candidate's folder is gone or cannot be read. A folder that exists and cannot be read stops `adopt` and `resume`, and a missing one stops `adopt`. `adopt` is also `owner_refused` if the candidate has edits outside its sparse checkout, because the retry store does not save them. `destination.head` is null in a repository without a commit.
 
-Reads and preparations leave the repository, its index and its objects unchanged. When the index hides edits behind assume-unchanged marks, is missing, or lacks a file of the compared commit, they use a private copy of it in the system's temporary folder. The copy is removed at once. Only a kill can leave it behind, with file names and object IDs but no file contents.
+Reads and preparations leave the repository, its index and its objects unchanged. When the index hides edits behind assume-unchanged marks, is missing, lacks a file of the compared commit, or belongs to a sparse candidate, they use a private copy of it in the system's temporary folder. The copy is removed at once. Only a kill can leave it behind, with file names and object IDs but no file contents.
 
 `adoption.state`, the same in `operation.result.state`:
 

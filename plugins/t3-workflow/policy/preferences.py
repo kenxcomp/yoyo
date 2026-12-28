@@ -137,9 +137,10 @@ def _prompt_value(layers, scope, prompt):
 
 
 def is_prompt_saved(layers, scope, prompt):
-    """Whether the stored layers have the effect that saving this prompt in this scope has."""
-    stored = layers[scope].get("uiDesignPrompt")
-    return stored == _prompt_value(layers, scope, prompt) or stored == "" and prompt is not None and not prompt.strip()
+    """Whether the layer has exactly the entry, or the missing entry, that saving this prompt leaves.
+
+    A redundant empty entry does not count: it would hide a later prompt of an outer scope."""
+    return layers[scope].get("uiDesignPrompt") == _prompt_value(layers, scope, prompt)
 
 
 def save_preferences(keys, *, revision, scope, tier=_UNSET, shadow=_UNSET, metrics=_UNSET,

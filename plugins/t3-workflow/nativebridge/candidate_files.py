@@ -156,6 +156,18 @@ def edited(path, pinned):
         return None
 
 
+def has_unsaved(path):
+    """Whether the owner's `git add -A` leaves out an edit outside the sparse checkout, for a new file with exit 1.
+
+    The skip-worktree marks cannot tell it, because any `git status` in the candidate removes them from edited files."""
+    if gitfacts.git(path, "config", "--type=bool", "core.sparseCheckout", ok=(0, 1))[1] != "true\n":
+        return False
+    with _private(path) as env:
+        saved, every = (gitfacts.git(path, *PRIVATE, "-c", "core.ignoreStat=false", "add", "--dry-run", "-A", *more,
+                                     ok=(0, 1), env=env) for more in ((), ("--sparse",)))
+    return saved != every
+
+
 def sums(rows):
     return {"files": len(rows), "added": sum(row["added"] or 0 for row in rows),
             "removed": sum(row["removed"] or 0 for row in rows)}
@@ -192,11 +204,12 @@ def _changed(cwd, env):
     return found
 
 
-def tree(path):
-    """Everything an adoption reads or could overwrite: HEAD, branch, index, and changed and new files."""
+def tree(path, contents=True):
+    """HEAD, branch and number of changes. `contents` adds the rest that an adoption reads or could overwrite."""
     head, branch = _head(path)
     with _index(path) as env:
         changed, index = _changed(path, env), gitfacts.git(path, "ls-files", "--stage", "-z", env=env)[1]
-    return {"head": head, "branch": branch, "index": hashlib.sha256(os.fsencode(index)).hexdigest(),
-            "changes": len(changed), "files": [[os.fsencode(name).hex(), _content(os.path.join(path, name))]
-                                               for name in sorted({name for row in changed for name in row})]}
+    found = {"head": head, "branch": branch, "changes": len(changed)}
+    return {**found, "index": hashlib.sha256(os.fsencode(index)).hexdigest(), "files": [
+        [os.fsencode(name).hex(), _content(os.path.join(path, name))]
+        for name in sorted({name for row in changed for name in row})]} if contents else found
