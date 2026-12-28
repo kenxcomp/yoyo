@@ -32,6 +32,8 @@ HELPER = {
         "recommendations/test_recommendations.py": "Recommendations",
         "retry/test_panel.py": "RetryPanelTests",
         "retry/test_retry.py": "RetryEngine",
+        "retry/test_sparse_checkout.py": "SparseCheckout",
+        "retry/test_sparse_unit.py": "SparseUnit",
         "tests/fixtures/standing/support.py": "Sandbox",
         "tests/native_bridge_support.py": "BridgeCase",
         "tests/sidebar_support.py": "SidebarFixture",
