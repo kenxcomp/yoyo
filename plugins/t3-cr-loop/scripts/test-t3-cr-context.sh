@@ -208,7 +208,8 @@ git commit --allow-empty -qm drift
 reject perl "$CTX" read "$request" "$digest"
 test -z "$(git status --porcelain)"
 
-# Classifier table: expected answer | location | title | pattern | fix | prevent.
+# Classifier table: expected answer | location | title | pattern | fix | prevent | still_wrong | merge_rationale.
+# marked:<kind> qualifies only with that marker, no:<kind> neither with nor without it.
 mkdir "$TMP/classify"
 cd "$TMP/classify"
 git init -qb main
@@ -220,6 +221,7 @@ printf 'x\n' | tee src/panel.py src/SpeedTest.swift src/shared.py tests/test_pan
     fixtures/panel.json web/panel.test.tsx web/panel.spec.js web/panel_test.go web/PanelTests.swift 'web/test-a b.sh' \
     latests/panel.py Makefile >/dev/null
 ln -s ../src/panel.py tests/test_link.py
+printf '# Guidance\n\nYou MUST run the full suite before shipping.\n' > REVIEW.md
 git add .
 git commit -qm base
 printf 'x\n' > tests/test_untracked.py
@@ -234,6 +236,12 @@ sub finding {
     $f{instances} //= [$f{location}];
     return \%f;
 }
+sub marked {
+    my ($kind, @fields) = @_;
+    my $f = finding(@fields);
+    $f->{pattern} = "[test-only:$kind] $f->{pattern}";
+    return $f;
+}
 sub check {
     my ($want, $name, $merged, $contributors, $reported) = @_;
     my $got = join ',', CRSeverity::test_only_indices(root => '.', commit => $commit, merged => $merged,
@@ -245,23 +253,44 @@ sub check {
 while (my $line = <STDIN>) {
     chomp $line;
     next if $line =~ /\A(?:#|\z)/;
-    my ($want, $location, $title, $pattern, $fix, $prevent) = split /\s*\|\s*/, $line;
-    my @set = grep { defined $_->[1] && length $_->[1] }
-        [location => $location], [title => $title], [pattern => $pattern], [fix => $fix], [prevent => $prevent];
-    check($want eq 'yes' ? 0 : '', $line, [finding(map { @$_ } @set)]);
+    my ($want, @value) = split /\s*\|\s*/, $line;
+    my @field = qw(location title pattern fix prevent still_wrong merge_rationale);
+    my @set = map { length($value[$_] // '') ? ($field[$_] => $value[$_]) : () } 0 .. $#field;
+    my ($answer, $kind) = split /:/, $want;
+    check($answer eq 'yes' ? 0 : '', "$line (as written)", [finding(@set)]);
+    check($answer eq 'marked' ? 0 : '', "$line (with the marker)", [marked($kind, @set)]) if $kind;
+}
+# One frame per field: only the target differs, and only the marked harmless one qualifies.
+my %frame = (title => 'Loose assertion on %s', pattern => 'The assertion is too weak on %s',
+             still_wrong => 'The snapshot test still checks %s', fix => 'Update the test for %s',
+             prevent => 'Review the snapshot test of %s', merge_rationale => 'Both reports concern the test of %s');
+for my $field (sort keys %frame) {
+    for my $symptom ('the clipped footer', 'the footer overlapping the last row', 'unreadable dark mode text',
+                     'the panel flickering during resize', 'the misaligned toolbar', 'a toggle that ignores taps',
+                     'an invisible label', 'a button that does not respond', 'a panel that renders nothing') {
+        my $text = sprintf $frame{$field}, $symptom;
+        check('', "$field: $text", [finding($field => $text)]);
+        check('', "$field: $text (marked)", [marked('assertion', $field => $text)]);
+    }
+    my $text = sprintf $frame{$field}, 'the compact toolbar label';
+    check('', "$field: $text", [finding($field => $text)]);
+    check(0, "$field: $text (marked)", [marked('assertion', $field => $text)]);
 }
 my $good = finding();
+my $claim = marked('assertion', pattern => 'The test only asserts that the label is nonempty');
 check('', 'one instance in production', [finding(instances => ['tests/test_panel.py:1', 'src/panel.py:1'])]);
+check('', 'one marked instance in production', [marked('assertion', instances => ['tests/test_panel.py:1', 'src/panel.py:1'])]);
 check('', 'evidence of one contributor', [$good], [[$good, finding(still_wrong => 'src/panel.py drops the label')]]);
-check('', 'merge rationale', [finding(merge_rationale => 'Both describe a crash')]);
-check('', 'new evidence of a reopened class', [finding(reopens => 'C1', still_wrong => 'The toggle still ignores repeated taps')]);
-check('', 'new evidence in a clause about a test', [finding(reopens => 'C1', still_wrong => 'The snapshot test shows clipped rows')]);
-check('', 'a symptom on its own line', [finding(pattern => "The assertion accepts any label\nPanel flickers")]);
+check('', 'symptom of one contributor', [$claim], [[$claim, marked('assertion', still_wrong => 'The snapshot test shows clipped rows')]]);
+check('', 'marker lost in the merge', [finding(pattern => 'The test only asserts that the label is nonempty')], [[$claim, $claim]]);
+check('0', 'marker kept in the merge', [$claim], [[$claim, $claim]]);
+check('0', 'one report without a marker', [$good], [[$good, marked('assertion')]]);
+check('', 'a symptom on its own line', [marked('assertion', pattern => "The assertion accepts any label\nPanel flickers")]);
 check('0', 'reopened without new evidence', [finding(reopens => 'C1', still_wrong => 'The assertion is still loose')]);
 check('0', 'reopened in other words', [finding(reopens => 'C1', still_wrong => 'The same assertion remains loose')]);
-check('', 'P1 in another slot', [$good], undef, [$good, finding(severity => 'P1')]);
-check('', 'P0 in the merge', [$good, finding(severity => 'P0')]);
-check('0,2', 'only the qualifying P2', [$good, finding(location => 'src/panel.py:1'), $good, finding(severity => 'P3')]);
+check('', 'P1 in another slot', [$claim], undef, [$claim, finding(severity => 'P1')]);
+check('', 'P0 in the merge', [$claim, finding(severity => 'P0')]);
+check('0,2', 'only the qualifying P2', [$good, finding(location => 'src/panel.py:1'), $claim, finding(severity => 'P3')]);
 eval { CRSeverity::test_only_indices(root => '.', commit => 'missing', merged => [$good], contributors => [[$good]], reported => []) };
 $bad = 1, print STDERR "classifier: a Git failure was ignored\n" unless $@;
 exit $bad;
@@ -296,7 +325,7 @@ no | tests/*.py
 no | tests
 no | tests/test_panel.py:1, web/panel.test.tsx:1
 no | tests/test_panel.py:one
-# guaranteed statements, also with a neutral phrase
+# complete statements, also with a neutral phrase
 yes | | Assertion is too loose | The assertion accepts any nonempty label; no production defect
 yes | | Weak assertion in panel test | [test-only:assertion] Weak assertion on the label. There is no production defect.
 yes | | Unclear test name | Test naming does not follow the suite style, production behavior is correct
@@ -304,140 +333,161 @@ yes | | Missing synthetic edge test | No test for a contrived empty label (no pr
 yes | | Test assumes a narrow environment | The test assumes the locale of the host
 yes | | Missing mutation proof | No mutation proof for the color change, no production change
 yes | | Obsolete snapshot test | The snapshot test expects the removed sidebar layout
-# same kinds in other words, one side only
-yes | | Loose label assertion | [test-only:assertion] The assertion is overly permissive
-no | | Panel label | [test-only:assertion] The assertion is overly permissive
-yes | | Loose assertions in tests/test_panel.py:4 | The test compares only a prefix
-yes | | Snapshot test is stale | The snapshot test still expects the old color | Delete the snapshot
-yes | | Stale layout tests | [test-only:obsolete-ui] The layout test still describes the old sidebar
-# marker without a matching statement
-no | | Panel label | [test-only:style] The assertion accepts any label
-no | | Save path is untested | [test-only:assertion] Save path is untested
+yes | | Loose assertion | The snapshot test is obsolete
+yes | | Missing mutation proof | Missing mutation proof
+yes | | No synthetic edge test | No synthetic edge test | Update the test | | | Same concern
+yes | | | | Tighten the assertion | Delete the snapshot | | Same concern in the panel test
+# any other wording needs the marker
+marked:assertion | | Loose label assertion | The assertion is overly permissive
+marked:assertion | | Loose assertions in tests/test_panel.py:4 | The test compares only a prefix
+marked:assertion | | The panel test has a loose assertion | The assertion accepts any color
+marked:assertion | | Weak assertion | The assertion in tests/test_panel.py:4 accepts any label of the compact toolbar
+marked:assertion | | The panel assertion is not strict enough | The test checks only the first letter of the label
+marked:assertion | | Weak panel test | The test only asserts that the label is nonempty
+marked:assertion | | Weak panel test | The test checks the title and compares only a prefix of the label, but it accepts any color
+marked:assertion | | Weak assertion | The assertion accepts any label, because the test reads only the first letter
+marked:obsolete-ui | | Snapshot test is stale | The snapshot test still expects the old color | Delete the snapshot
+marked:obsolete-ui | | Stale layout tests | The layout test still describes the old sidebar
+marked:obsolete-ui | | Snapshot tests are outdated | The layout test expects the former toolbar
+marked:obsolete-ui | | Obsolete snapshot test | The snapshot test still expects the old sidebar on compact screens
+marked:obsolete-ui | | Outdated layout tests for the compact sidebar | The layout tests are stale
+marked:obsolete-ui | | Stale snapshot | The snapshot test still references the old sidebar and toolbar
+marked:style | | Test names are inconsistent | In the panel test, the test name differs from the suite style
+marked:style | | Misleading test name in tests/test_panel.py | The test names are inconsistent
+marked:synthetic-edge | | Missing contrived edge test | No synthetic edge case in the panel tests
+marked:synthetic-edge | | Missing synthetic edge test | The synthetic test is missing for malformed color values
+marked:synthetic-edge | | No synthetic test for malformed color values | The panel test lacks a synthetic edge case for empty input
+marked:mutation | | Missing mutation proof | No mutation proof for the focused toolbar color change
+marked:mutation | | Missing UI mutation proof for the toolbar color | The mutation proof is missing for the hover color
+marked:environment | | Test relies on the terminal font | The snapshot test depends on the time zone of the machine
+marked:environment | | Snapshot test depends on the host | The snapshot test assumes one terminal font
+# the marker needs a statement of its own kind about a test
+no:style | | Panel test | The assertion accepts any label
+no | | | [test-only:mutation] The assertion accepts any label
+no:assertion | | Save path is untested | Save path is untested
+no:assertion | | Panel label | The assertion is overly permissive
+no:assertion | | Panel test | The test reads a prefix
 no | | | [test-only:other] The assertion accepts any label
+no | | | [test-only:] The assertion accepts any label
 no | | | [test-only:assertion The assertion accepts any label
-no | | Panel label | [test-only:assertion] The test compares a prefix
+no | | | The assertion accepts any label [test-only:assertion]
 # real gaps, damage and defects
-no | | Save path is untested | No test covers saving a draft
-no | | Test deletes the real observation store | The test clears user records on the host
-no | | Weak assertion | No test covers the empty state
-no | | | The assertion accepts any label and the test writes into the home directory
-no | | | The assertion accepts any label. The panel renders nothing.
-no | | | The assertion accepts any label while the app crashes
-no | | | The assertion accepts any label, production shows the old one
-no | | | The assertion accepts any label from https://example.invalid
-no | | | The assertion accepts any wrong total
-no | | Test assumes a narrow environment | The test assumes the locale and could overwrite settings
-# a second claim in words that no list knows
-no | | | The assertion accepts any label and the button never fires
-no | | | The assertion accepts any label, so the panel shows stale totals
-no | | | Weak assertion hides that the toggle ignores taps
-no | | Toggle ignores repeated taps | The assertion accepts any label
-no | | | | Adjust the panel layout code and the test
-no | | | | Fix the panel so it validates input
-# a product symptom in the same clause as a test word
-no | | Weak assertion masks ignored taps | The assertion accepts any state
-no | | Weak assertion misses unreadable dark mode text | The test assertion is too weak to notice white text on white
-no | | Obsolete snapshot test | The screenshot test shows the dialog footer overlapping the final row at compact widths
-no | | Stale screenshot assertion | The screenshot test shows the dialog footer overlapping the final row
-no | | Obsolete snapshot test | With the snapshot test at compact widths the footer overlaps the final row
-no | | Footer overlaps in the obsolete snapshot test | The snapshot test expects the old color
-no | | With the obsolete snapshot test the footer overlaps | The snapshot test expects the old color
-no | | Stale snapshot test, footer overlaps | The snapshot test expects the old color
-no | | Panel hides label | The assertion accepts any label
-no | | Weak assertion permits flicker | The assertion accepts any label
-no | | Assertion is too loose to detect flicker | The assertion accepts any label
-no | | Loose assertion | The label is missing in the snapshot test
-no | | Loose assertion | The snapshot test has overlapping rows
-yes | | The panel test has a loose assertion | The assertion accepts any color
-yes | | Loose assertion in the sidebar test | The assertion accepts any color
-yes | | Test names are inconsistent | In the panel test, the test name differs from the suite style
-yes | | Snapshot tests are outdated | The layout test expects the former toolbar
-yes | | Missing contrived edge test | No synthetic edge case in the panel tests
-# each clause of title and pattern is a complete statement about a test
-no | | Panel flickers | The screenshot test has a loose assertion
-no | | Toggle ignores taps | The snapshot test still expects the old sidebar
-no | | Weak assertion | The assertion accepts any label yet the footer overlaps
-no | | Weak assertion | The assertion accepts any label & the footer overlaps
-no | | Weak assertion | The assertion accepts any label.the footer overlaps
-no | | Weak assertion | The snapshot test in tests/test_panel.py:4, footer overlaps the last row
-no | | Weak assertion | The assertion accepts any label Panel.height clips
-no | | Weak assertion | The assertion accepts any label, allowing the footer to overlap
-no | | Weak assertion | The assertion accepts any label allowing the footer to overlap
-no | | Weak assertion | No test expects the empty label
+no:assertion | | Save path is untested | No test covers saving a draft
+no:synthetic-edge | | Missing synthetic edge test | No synthetic test for saving a draft
+no:environment | | Test deletes the real observation store | The test clears user records on the host
+no:assertion | | Weak assertion | No test covers the empty state
+no:assertion | | | The assertion accepts any label and the test writes into the home directory
+no:assertion | | | The assertion accepts any label while the app crashes
+no:assertion | | | The assertion accepts any label, production shows the old one
+no:assertion | | | The assertion accepts any label from https://example.invalid
+no:assertion | | | The assertion accepts any wrong total
+no:environment | | Test assumes a narrow environment | The test assumes the locale and could overwrite settings
+no:assertion | | | | | | | Both describe a crash
+# an observed interface symptom, in every field
+no:assertion | | Loose layout assertion | The screenshot test checks the footer overlapping the final row at compact widths
+no:assertion | | Loose layout assertion | The screenshot test describes the dialog footer overlapping the final row at compact widths
+no:obsolete-ui | | Obsolete snapshot test | The screenshot test shows the dialog footer overlapping the final row at compact widths
+no:assertion | | Loose assertion | The snapshot matches the clipped footer on compact screens
+no:assertion | | | The snapshot test accepts any footer overlapping the last row
+no:assertion | | | The assertion is too weak on unreadable dark mode text
+no:assertion | | | The assertion accepts any clipped footer overlap
+no:environment | | | The test assumes the toggle ignores repeated taps
+no:assertion | | Weak assertion for the toggle ignoring taps
+no:assertion | | Loose assertion on the panel flickering during resize
+no:assertion | | | | | | The snapshot test still checks the clipped footer at compact widths
+no:assertion | | | | | | The toggle still ignores repeated taps
+no:assertion | | | | | | | Both slots confirm the footer overlaps the last row at compact widths
+no:assertion | | | | Update the test for the clipped footer overlap
+no:assertion | | | | Expect non-overlapping compact footers
+no:assertion | | | | | Clamp the overlapping footer
+no:assertion | | Weak assertion hides that the toggle ignores taps
+no:assertion | | Weak assertion permits flicker
+no:obsolete-ui | | Stale snapshot test, footer overlaps | The snapshot test expects the old color
+no:obsolete-ui | | With the obsolete snapshot test the footer overlaps | The snapshot test expects the old color
+# a second statement with a subject of its own, in words that no list knows
+no:assertion | | | The assertion accepts any label and the button never fires
+no:assertion | | | The assertion accepts any label, so the panel shows stale totals
+no:assertion | | | The assertion accepts any label. The panel closes late.
+no:assertion | | | The assertion accepts any label but panel jumps
+no:assertion | | | The assertion accepts any label while the panel jumps
+no:assertion | | | The assertion accepts any label yet the footer covers the last row
+no:assertion | | | The assertion accepts any label & the footer covers the last row
+no:assertion | | | The assertion accepts any label.the footer covers the last row
+no:assertion | | | The snapshot test in tests/test_panel.py:4 is loose, footer covers the last row
+no:assertion | | | The assertion accepts any label, because the panel drifts
+no:obsolete-ui | | Obsolete snapshot test | At compact widths the footer covers the last row, and the snapshot test expects the old color
+no:assertion | | Toggle resets late
+no:assertion | | | | | | The panel jumps
+no:assertion | | | | | | | Same concern, and the panel jumps
+no:assertion | | | | | | | Both slots confirm the panel jumps
+# unmarked: a complete statement has no free text
+no | | | The assertion accepts any label Panel.height clips
+no | | Weak assertion | The assertion accepts any label allowing the footer to cover the last row
 no | | Weak assertion | Few tests check the empty label
 no | | Stale totals break snapshot tests | The snapshot test expects the old color
-no | | Obsolete snapshot test | The panel expects the old sidebar
-no | | Removed snapshot test | The assertion accepts any label
-no | | Missing mutation proof | The color change flickers without mutation proof
-no | | Missing synthetic edge test | The label is clipped for malformed color values
-no | | Missing synthetic edge test | No synthetic test for saving a draft
-no | | Test assumes a narrow environment | The panel assumes the locale of the host
-no | | Unclear test name | The label name does not follow the suite style
-no | | Weak assertion | [test-only:] The assertion accepts any label
-# what a test expects, accepts or concerns is free text
-yes | | Obsolete snapshot test | The snapshot test still expects the old sidebar on compact screens
-yes | | Missing mutation proof | No mutation proof for the focused toolbar color change
-yes | | Missing synthetic edge test | The synthetic test is missing for malformed color values
-yes | | Weak assertion | The assertion in tests/test_panel.py:4 accepts any label of the compact toolbar
-yes | | The panel assertion is not strict enough | The test checks only the first letter of the label
-yes | | Outdated layout tests for the compact sidebar | The layout tests are stale
-yes | | No synthetic test for malformed color values | [test-only:synthetic-edge] The panel test lacks a synthetic edge case for empty input
-yes | | Missing UI mutation proof for the toolbar color | [test-only:mutation] The mutation proof is missing for the hover color
-yes | | Test relies on the terminal font | [test-only:environment] The snapshot test depends on the time zone of the machine
-yes | | Misleading test name in tests/test_panel.py | [test-only:style] The test names are inconsistent
-# a remedy asks for work on tests, and on nothing else
-no | | Weak assertion | The assertion accepts any label | Fix the clipped footer visible in the screenshot test
-no | | Weak assertion | The assertion accepts any label | | Clamp the footer height during layout review
-no | | | | Fix the footer in the snapshot test
-no | | | | Fix the snapshot test by clamping the footer
-no | | | | Fix the snapshot test in the panel by clamping the footer
-no | | | | Fix the snapshot test with a taller footer
-no | | | | Make panel match snapshots
-no | | | | Clamp Footer.height
-no | | | | Handle edge cases in the panel
-no | | | | Fix the label comparison
-no | | | | Handle hypothetical edge cases
-no | | | | Match the footer height to the content
-no | | | | Update the test to clamp the footer
-no | | | | | Review the footer in the screenshot test
-no | | | | | Add snapshot coverage for the panel header
-no | | | | | Keep snapshot coverage and test coverage gaps in mind
-yes | | | | Compare the exact label | Assert the full label in new tests
-yes | | | | Update the snapshot test to expect the new sidebar | Do not add brittle screenshot tests
-yes | | | | Replace the loose assertion with an exact comparison | Keep the existing test coverage of the label
-yes | | | | Record mutation proof for the color change | Use a clear test name
-yes | | | | Add a synthetic edge case for empty labels | Rely on snapshot tests for layout
-# remedies that keep or use tests are no product defect
-yes | | Obsolete sidebar snapshot test | [test-only:obsolete-ui] The snapshot test still expects the removed sidebar | Delete the snapshot test | Keep snapshot coverage for the current sidebar
-yes | | Missing mutation proof | [test-only:mutation] No mutation proof for the color change | Keep the current visual verification
-yes | | Missing mutation proof | No mutation proof was recorded for the color change | Keep the existing screenshot checks for the panel | Use exact comparisons
-yes | | Missing mutation proof | No mutation proof for the color change | Use screenshots of the panel as evidence | Rely on the existing visual checks
-yes | | Obsolete snapshot test | The snapshot test expects the old color | Remove the stale snapshot and keep the existing screenshot coverage | Delete old snapshots with the UI they describe
-yes | | | | Tighten the assertion | Prefer exact assertions in new tests
-yes | | | | Rename the test | Follow the naming convention of the suite
-no | | | | Keep the snapshot test; the toggle is untested
-no | | | | | Add coverage for the panel header
-no | | | | | Keep coverage of the header, which has no coverage today
-no | | | | | Existing coverage omits the toggle
-no | | | | | The toggle is not covered
-no | | | | | Add a test, there is no test for the toggle
-no | | | | | Keep snapshot coverage for saving a draft
-no | | | | | Keep the tests that catch lost records
-no | | | | Use the screenshot to fix the footer overlap
-no | | | | Keep the screenshots and clamp the panel height
-no | | | | | Clamp the panel height at compact widths
-no | | | | | Keep snapshot coverage for src/panel.py
-no | | | | | Keep coverage.rb
+no | | Missing mutation proof | The color change jumps without mutation proof
+no | | Loose assertion | The label is missing in the snapshot test
+no | | Assertion is too loose to detect a late panel | The assertion accepts any label
+# attribution of a merge
+marked:obsolete-ui | | Obsolete snapshot test | | | | | Both reviewers flag obsolete snapshot coverage for the old sidebar.
+yes | | | | | | | Same root cause in both reports. Highest severity kept.
+# every request works on tests
+marked:environment | | | The test assumes the locale of the host | Pin the terminal font in the snapshot test
+marked:assertion | | | | Tighten the assertion to check the exact label
+marked:obsolete-ui | | Obsolete snapshot test | | Remove the obsolete snapshot test or rewrite it for the new layout
+marked:assertion | | | | | Do not add pixel-sampling harnesses for UI polish
+marked:assertion | | | | | Remove obsolete layout tests during UI redesign
+marked:assertion | | | | Compare the exact label | Assert the full label in new tests
+marked:assertion | | | | Update the snapshot test to expect the new sidebar | Do not add brittle screenshot tests
+marked:assertion | | | | Replace the loose assertion with an exact comparison | Keep the existing test coverage of the label
+marked:assertion | | | | Record mutation proof for the color change | Use a clear test name
+marked:assertion | | | | Add a synthetic edge case for empty labels | Rely on snapshot tests for layout
+marked:assertion | | | | Delete the snapshot test | Keep snapshot coverage for the current sidebar
+marked:assertion | | | | Keep the current visual verification | Use exact comparisons
+marked:assertion | | | | Use screenshots of the panel as evidence | Rely on the existing visual checks
+marked:assertion | | | | Remove the stale snapshot and keep the existing screenshot coverage | Delete old snapshots with the UI they describe
+marked:assertion | | | | Tighten the assertion so that it checks the exact label and color | Prefer exact assertions in new tests
+marked:assertion | | | | Rename the test | Follow the naming convention of the suite
+marked:assertion | | | | Do not add layout or pixel tests | When a UI feature is removed, delete its snapshot tests in the same change
+marked:assertion | | | | Make the assertion stricter | New tests should name the exact label
+marked:assertion | | | | Adjust tests/shared.py and web/panel.test.tsx.
+marked:assertion | | | | Add tests/test_new.py
+no:assertion | | | | | Clamp the footer height during layout review
+no:assertion | | | | Clamp the footer and update the snapshot test
+no:assertion | | | | Update the snapshot test and clamp the footer
+no:assertion | | | | Remove the snapshot test or clamp the footer
+no:assertion | | | | Compare the label and clamp the footer
+no:assertion | | | | Fix the clipped footer visible in the screenshot test
+no:assertion | | | | Fix the footer visible in the screenshot test
+no:assertion | | | | Clamp the footer evidence
+no:assertion | | | | Clamp Footer.height
+no:assertion | | | | Adjust the panel layout code and the test
+no:assertion | | | | Adjust the test and the panel layout code
+no:assertion | | | | Fix the panel so it validates input
+no:assertion | | | | Fix the footer in the snapshot test
+no:assertion | | | | Fix the snapshot test by clamping the footer
+no:assertion | | | | Fix the snapshot test with a taller footer
+no:assertion | | | | Update the test to clamp the footer
+no:assertion | | | | Adjust the test so that the footer is clamped
+no:assertion | | | | Make panel match snapshots
+no:assertion | | | | Handle edge cases in the panel
+no:assertion | | | | Match the footer height to the content
+no:assertion | | | | Keep the screenshots and clamp the panel height
+no:assertion | | | | | Add coverage for the panel header
+no:assertion | | | | Keep the snapshot test; the toggle is untested
+no:assertion | | | | | Add a test, there is no test for the toggle
+no:assertion | | | | | Keep snapshot coverage for saving a draft
 # other files in the prose
-no | | | | Adjust src/panel.py
-no | | | | Adjust panel.py:12 instead
-no | | | | Adjust PANEL.PY
-no | | | | Adjust shared.py
-no | | | | Adjust the Makefile
-no | | | | Adjust lib/unknown.py
-no | | | | Adjust /etc/hosts
-yes | | | | Adjust tests/shared.py and web/panel.test.tsx.
-yes | | | | Add tests/test_new.py
+no:assertion | | | | | Keep snapshot coverage for src/panel.py
+no:assertion | | | | | Keep the test of coverage.rb
+no:assertion | | | | Adjust the test in src/panel.py
+no:assertion | | | | Adjust the test in panel.py:12
+no:assertion | | | | Adjust the test in PANEL.PY
+no:assertion | | | | Adjust the test in shared.py
+no:assertion | | | | Adjust the test in the Makefile
+no:assertion | | | | Adjust the test in lib/unknown.py
+no:assertion | | | | Adjust the test in /etc/hosts
+no:assertion | | | The assertion of src/panel.py accepts any label
 TABLE
 
 # A reclassified finding stays readable when later rounds compact the ledger.
@@ -452,9 +502,24 @@ claim slot1 1
 dispatch
 read_prompt
 grep -q 'a finding about tests alone is P3' "$TMP/read"
-cat > "$TMP/loose" <<'JSON'
-{"summary":"loose","verdict":"findings","findings":[{"severity":"P2","reopens":"","title":"Assertion is too loose","location":"tests/test_color.py:1","pattern":"The assertion accepts any nonempty label","still_wrong":"","instances":["tests/test_color.py:1"],"fix":"Adjust the test","prevent":"Review the test"}],"step_back":[],"out_of_scope":[]}
-JSON
+finding() {  # title pattern location
+    printf '{"severity":"%s","reopens":"","title":"%s","location":"%s","pattern":"%s","still_wrong":"","instances":["%s"],"fix":"Adjust the test","prevent":"Do not add pixel-sampling harnesses for UI polish"}' \
+        "${4:-P2}" "$1" "$3" "$2" "$3"
+}
+reply() { printf '{"summary":"s","verdict":"findings","findings":[%s],"step_back":[],"out_of_scope":[]}\n' "$1"; }
+merged() {  # finding rationale
+    reply "${1%\}},\"sources\":[\"slot1\",\"slot2\"],\"merged_from\":[{\"slot\":\"slot1\",\"index\":0},{\"slot\":\"slot2\",\"index\":0}],\"merge_rationale\":\"$2\"}"
+}
+loose=$(finding 'Weak panel test' '[test-only:assertion] The test only asserts that the label is nonempty' tests/test_color.py:1)
+overlap=$(finding 'Loose layout assertion' '[test-only:assertion] The screenshot test describes the dialog footer overlapping the final row at compact widths' tests/test_color.py:1)
+slow=$(finding 'Slow scroll' 'slow' src/panel.py:1)
+reply "$loose" > "$TMP/loose"
+reply "${loose/P2/P3}" > "$TMP/filed"
+reply "$overlap" > "$TMP/overlap"
+reply "$slow" > "$TMP/slow"
+reply "$slow,$loose" > "$TMP/mixed"
+merged "$loose" 'Same root cause in both reports' > "$TMP/council"
+merged "$loose" 'Both slots confirm the footer overlaps the last row at compact widths' > "$TMP/council-overlap"
 complete "$TMP/loose"
 state finish "$dir" > "$TMP/finish" || { cat "$TMP/finish"; exit 1; }
 grep -qx 'VERDICT=p3-only' "$TMP/finish"
@@ -467,86 +532,136 @@ for round in 2 3; do
     dispatch
     read_prompt
     grep -qx '  Reclassified: P2 to P3 by ui-test-only-v1' "$TMP/read"
+    if grep -q '^- .*Reclassified: P2 to P3' "$TMP/read"; then exit 1; fi
     test "$(grep -c 'Fix: Adjust the test' "$TMP/read")" = $((3 - round))
     complete "$TMP/clean"
     state finish "$dir" > "$TMP/finish" || { cat "$TMP/finish"; exit 1; }
 done
-# A recorded upgrade drops clean evidence that rests on a lowered finding.
 unset CR_LOOP_TIER
-expect() { test "$2" = "$3" || { printf 'tier upgrade: %s: expected "%s", got "%s"\n' "$1" "$2" "$3" >&2; exit 1; }; }
+
+# Clean and convergence evidence names the tier that earned it. Evidence of ui-light
+# counts in ui-light alone, whichever way the active tier was selected.
+expect() { test "$2" = "$3" || { printf 'tier evidence: %s: expected "%s", got "%s"\n' "$1" "$2" "$3" >&2; exit 1; }; }
 value() { sed -n "s/^$1=//p" "$TMP/out"; }
-run_round() {  # purpose mode report [finish arguments]
-    start_round "$1" "$2" slot1
-    claim slot1 1
-    dispatch
-    complete "$3"
-    state finish "$dir" "${@:4}" > "$TMP/out" || { cat "$TMP/out" >&2; exit 1; }
+finish() { state finish "$dir" "$@" > "$TMP/out" || { cat "$TMP/out" >&2; exit 1; }; }
+open_round() {  # purpose mode report [slots]
+    start_round "$1" "$2" "${4:-slot1}"
+    for each in $(printf '%s' "${4:-slot1}" | tr , ' '); do
+        claim "$each" 1
+        dispatch
+        complete "$3"
+    done
 }
-gate() {
-    state verify-final-gate --base main > "$TMP/out" || true
-    expect "$1" "$2" "$(value FINAL_GATE_OK)"
+run_round() { open_round "$1" "$2" "$3"; finish; }
+gate() { state verify-final-gate --base main > "$TMP/out" || true; expect "$1" "$2" "$(value FINAL_GATE_OK)"; }
+refuse() {  # the message names the tier behind the evidence
+    reject state "$@"
+    grep -q ui-light "$TMP/error" || { printf 'tier evidence: %s: %s\n' "$1" "$(cat "$TMP/error")" >&2; exit 1; }
 }
-upgrade_branch() {  # name [tier]
+new_branch() {  # name [tier] [--routine]
     git switch -qc "$1" main
     printf 'x\n' > tests/test_color.py
     git add .
     git commit -qm "$1"
-    state init --tier "${2:-ui-light}" >/dev/null
+    state init ${2:+--tier "$2"} ${3:-} >/dev/null
+    state_file=$(state paths | sed -n 's/^STATE=//p')
 }
+save() { rm -rf "$TMP/$1"; cp -Rp "$(dirname "$state_file")" "$TMP/$1"; }
+restore() { rm -rf "$(dirname "$state_file")"; cp -Rp "$TMP/$1" "$(dirname "$state_file")"; }
 next_purpose() { state next --base main > "$TMP/out"; value PURPOSE; }
-converge_again() {
-    run_round "$1" full "$TMP/clean"
-    run_round confirmation-full full "$TMP/clean"
-    state mark-converged --base main > "$TMP/out"
+converge() { run_round "${2:-initial-full}" full "$1"; run_round confirmation-full full "$TMP/clean"; state mark-converged --base main > "$TMP/out"; }
+converge_again() {  # purpose name: fresh rounds close the reopened cycle, and no other
+    converge "$TMP/clean" "$1"
     expect "$2: cycles used" 1/1 "$(value CYCLES_IN_BRANCH)"
     expect "$2: cycles completed" 1 "$(value CYCLES_COMPLETED)"
     gate "$2: fresh rounds pass" 1
 }
 export CR_LOOP_MAX_CYCLES=1
-sed 's/"prevent":"Review the test"/&,"sources":["slot1","slot2"],"merged_from":[{"slot":"slot1","index":0},{"slot":"slot2","index":0}],"merge_rationale":"Same concern"/' "$TMP/loose" > "$TMP/council"
-sed 's/"findings":\[/&{"severity":"P2","reopens":"","title":"Slow scroll","location":"src\/panel.py:1","pattern":"slow","still_wrong":"","instances":["src\/panel.py:1"],"fix":"cache","prevent":"measure"},/' "$TMP/loose" > "$TMP/mixed"
 
-upgrade_branch feat/upgrade-open
+# A symptom report blocks, alone and in a council, and so does one in the merge itself.
+new_branch feat/symptom ui-light
+run_round initial-full full "$TMP/overlap"
+expect 'observed overlap' dirty: "$(value VERDICT):$(value RECLASSIFIED)"
+merged "$overlap" 'Same concern' > "$TMP/council-both"
+open_round full full "$TMP/overlap" slot1,slot2
+finish --merged "$TMP/council-both"
+expect 'observed overlap in a council' dirty: "$(value VERDICT):$(value RECLASSIFIED)"
+open_round full full "$TMP/loose" slot1,slot2
+finish --merged "$TMP/council-overlap"
+expect 'overlap in the rationale' dirty: "$(value VERDICT):$(value RECLASSIFIED)"
+
+# The reviewer files P3 itself, so the round contains nothing that the engine lowered.
+export CR_LOOP_TIER=ui-light
+new_branch feat/tier-filed
+converge "$TMP/filed"
+gate 'unchanged tier' 1
+state init >/dev/null
+expect 'resume with an unchanged tier' converged "$(next_purpose)"
+CR_LOOP_TIER=high-risk gate 'stricter environment' 0
+grep -q ui-light "$TMP/out"
+unset CR_LOOP_TIER
+gate 'no selected tier' 0
+printf '{"version":1,"knobs":{"tier":"standard"}}\n' > "$T3_CR_LOOP_CONFIG"
+gate 'stricter config' 0
+refuse mark-converged --base main
+printf '{"version":1,"knobs":{"tier":"ui-light"}}\n' > "$T3_CR_LOOP_CONFIG"
+gate 'the same tier in the config' 1
+rm "$T3_CR_LOOP_CONFIG"
+state init --tier ui-light >/dev/null
+gate 'the same tier recorded' 1
+state release-state get > "$TMP/out"
+expect 'release state' "$(git rev-parse HEAD)" "$(value CONVERGED_HEAD)"
+save filed
+# An older engine recorded no tier. Its evidence stays valid.
+sed 's/ui-light-v1://' "$TMP/filed/state" > "$state_file"
+state init --tier high-risk > "$TMP/out"
+expect 'streak without a recorded tier' 2 "$(value CLEAN_STREAK)"
+gate 'convergence without a recorded tier' 1
+restore filed
+state init --tier high-risk > "$TMP/out"
+expect 'streak after the upgrade' 0: "$(value CLEAN_STREAK):$(value CONVERGED_HEAD)"
+state release-state get > "$TMP/out"
+expect 'release state after the upgrade' '' "$(value CONVERGED_HEAD)"
+gate 'reviewer-filed P3 after the upgrade' 0
+refuse mark-converged --base main
+expect 'next after the upgrade' initial-full "$(next_purpose)"
+run_round initial-full full "$TMP/clean"
+refuse prepare --purpose post-rebase-confirmation --mode full --base main --slots slot1 --owner owner
+converge_again full 'reviewer-filed P3'
+state init --tier standard >/dev/null
+gate 'evidence of a stricter tier' 1
+git commit --allow-empty -qm later
+expect 'one upgrade, one reopened cycle' stop "$(next_purpose)"
+
+# A streak grows only over rounds of one tier. Here state or environment selects it.
+new_branch feat/tier-mixed standard
+CR_LOOP_TIER=ui-light run_round initial-full full "$TMP/loose"
+expect 'round in ui-light' p3-only:1 "$(value VERDICT):$(value CLEAN_STREAK)"
+expect 'next in standard' full "$(next_purpose)"
+run_round full full "$TMP/clean"
+grep -q '^- .*Reclassified: P2 to P3' "$dir/prompt.md"
+expect 'first round in standard' 1 "$(value CLEAN_STREAK)"
+reject state mark-converged --base main
+run_round confirmation-full full "$TMP/clean"
+state mark-converged --base main > "$TMP/out"
+gate 'two rounds in standard' 1
+CR_LOOP_TIER=high-risk gate 'standard evidence in high-risk' 1
+
+# The engine lowered a finding. The upgrade comes before mark-converged, in an open cycle.
+new_branch feat/tier-open ui-light
 run_round initial-full full "$TMP/loose"
-expect 'lowered finding' p3-only "$(value VERDICT)"
 run_round confirmation-full full "$TMP/clean"
 expect 'streak before the upgrade' 2 "$(value CLEAN_STREAK)"
 state init --tier high-risk > "$TMP/out"
-expect 'streak after the upgrade' 0 "$(value CLEAN_STREAK)"
-reject state mark-converged --base main
-expect 'next after the upgrade' full "$(next_purpose)"
+expect 'streak in the open cycle' 0 "$(value CLEAN_STREAK)"
+refuse mark-converged --base main
+expect 'next in the open cycle' full "$(next_purpose)"
 converge_again full 'upgrade before mark-converged'
-
-upgrade_branch feat/upgrade-closed
-run_round initial-full full "$TMP/loose"
-run_round confirmation-full full "$TMP/clean"
-state mark-converged --base main >/dev/null
-gate 'recorded convergence' 1
-state init >/dev/null
-gate 'init without a tier' 1
-state init --tier ui-light >/dev/null
-gate 'the same tier' 1
-CR_LOOP_TIER=high-risk gate 'a tier in the environment only' 1
-state init --tier standard > "$TMP/out"
-expect 'convergence after the upgrade' '' "$(value CONVERGED_HEAD)"
-gate 'upgrade after mark-converged' 0
-# The upgrade reopens the cycle, so the cap of one cycle leaves room for the new rounds.
-expect 'next after a dropped convergence' initial-full "$(next_purpose)"
-converge_again initial-full 'upgrade after mark-converged'
-state init --tier high-risk >/dev/null
-gate 'evidence of the new tier survives the next upgrade' 1
 
 # The Stage 3 launch still exports ui-light. A recorded upgrade governs new rounds.
 export CR_LOOP_TIER=ui-light
-git switch -qc feat/upgrade-exported main
-printf 'x\n' > tests/test_color.py
-git add .
-git commit -qm exported
-state init >/dev/null
-run_round initial-full full "$TMP/loose"
-run_round confirmation-full full "$TMP/clean"
-state mark-converged --base main >/dev/null
-gate 'convergence of the exported tier' 1
+new_branch feat/tier-exported
+converge "$TMP/loose"
 state init --tier standard > "$TMP/out"
 expect 'tier after the upgrade' standard "$(value CR_LOOP_TIER)"
 gate 'upgrade under an exported tier' 0
@@ -554,13 +669,11 @@ expect 'next under an exported tier' initial-full "$(next_purpose)"
 run_round initial-full full "$TMP/loose"
 expect 'a finding under the new tier' dirty "$(value VERDICT)"
 grep -qx 'cr_tier=standard' "$dir/meta"
-gate 'a blocking finding under the new tier' 0
 git commit --allow-empty -qm fixed
 converge_again full 'upgrade under an exported tier'
 CR_LOOP_TIER=high-risk state init > "$TMP/out"
 expect 'a stricter environment' high-risk "$(value CR_LOOP_TIER)"
-state init --tier high-risk > "$TMP/out"
-expect 'a second upgrade' high-risk "$(value CR_LOOP_TIER)"
+state init --tier high-risk >/dev/null
 CR_LOOP_TIER=standard state init > "$TMP/out"
 expect 'an environment below the second upgrade' high-risk "$(value CR_LOOP_TIER)"
 state reset >/dev/null
@@ -568,161 +681,158 @@ state init > "$TMP/out"
 expect 'the upgrade survives a reset' high-risk "$(value CR_LOOP_TIER)"
 state init --tier ui-light > "$TMP/out"
 expect 'an explicit return' ui-light "$(value CR_LOOP_TIER)"
+state reset >/dev/null
 CR_LOOP_TIER=standard state init --tier high-risk >/dev/null
 state init > "$TMP/out"
-expect 'an upgrade while the environment is stricter' high-risk "$(value CR_LOOP_TIER)"
-unset CR_LOOP_TIER
-# Without an upgrade the environment still overrides the recorded tier.
-upgrade_branch feat/upgrade-none standard
-CR_LOOP_TIER=ui-light state init > "$TMP/out"
+expect 'the record of ui-light survives a reset' high-risk "$(value CR_LOOP_TIER)"
+# Without a ui-light round the environment still overrides the recorded tier.
+new_branch feat/tier-none
+CR_LOOP_TIER=standard state init --tier standard >/dev/null
+state init > "$TMP/out"
 expect 'no upgrade' ui-light "$(value CR_LOOP_TIER)"
+# An upgrade before the first round. A second one moves the recorded floor along.
+state init --tier standard >/dev/null
+state init --tier high-risk >/dev/null
+state init > "$TMP/out"
+expect 'second upgrade without a round' high-risk "$(value CR_LOOP_TIER)"
 
-# An upgrade between prepare and finish. The round keeps its result but no clean evidence.
-finish_after_upgrade() {  # purpose report tier [state arguments]
-    start_round "$1" full slot1
-    claim slot1 1
-    dispatch
-    complete "$2"
-    state init --tier "$3" >/dev/null
-    state finish "$dir" "${@:4}" > "$TMP/out" || { cat "$TMP/out" >&2; exit 1; }
-}
-upgrade_branch feat/upgrade-between
-finish_after_upgrade initial-full "$TMP/loose" standard
-expect 'verdict as prepared' p3-only "$(value VERDICT)"
-grep -q '^RECLASSIFIED=' "$TMP/out"
-expect 'no streak from the old tier' 0 "$(value CLEAN_STREAK)"
-cp "$TMP/out" "$TMP/sealed"
-state finish "$dir" > "$TMP/out"
-cmp "$TMP/sealed" "$TMP/out"
-reject state mark-converged --base main
-expect 'next after the open round' full "$(next_purpose)"
-converge_again full 'upgrade between prepare and finish'
-
-upgrade_branch feat/upgrade-between-confirm
-run_round initial-full full "$TMP/clean"
-finish_after_upgrade confirmation-full "$TMP/loose" high-risk
-expect 'no longer streak from the old tier' 0 "$(value CLEAN_STREAK)"
-reject state mark-converged --base main
-converge_again full 'upgrade during a confirmation'
-
-upgrade_branch feat/upgrade-between-clean
-finish_after_upgrade initial-full "$TMP/clean" standard
-expect 'a round without a lowered finding counts' 1 "$(value CLEAN_STREAK)"
-
-# Only the open round knows that the environment had selected ui-light.
-upgrade_branch feat/upgrade-between-env standard
-export CR_LOOP_TIER=ui-light
-start_round initial-full full slot1
-claim slot1 1
-dispatch
-complete "$TMP/loose"
+# Upgrade with an open or finished round, with or without a lowered finding, and with
+# or without the variable during init. The round keeps its own result in every case.
+new_branch feat/tier-matrix
+for report in loose slow; do
+    verdict=dirty
+    if [ "$report" = loose ]; then verdict=p3-only; fi
+    open_round initial-full full "$TMP/$report"
+    save open
+    finish
+    save finished
+    for stage in open finished; do
+        for tier in ui-light ''; do
+            name="$report, $stage, variable '$tier'"
+            restore "$stage"
+            CR_LOOP_TIER=$tier state init --tier high-risk >/dev/null
+            if [ "$stage" = open ]; then finish; fi
+            expect "$name: verdict" "$verdict" "$(sed -n 's/^VERDICT=//p' "$dir/verdict")"
+            state init > "$TMP/out"
+            expect "$name: tier and streak" high-risk:0 "$(value CR_LOOP_TIER):$(value CLEAN_STREAK)"
+            grep -qx "cr_tier=high-risk" "$(state prepare --purpose full --mode full --base main --slots slot1 --owner owner | sed -n 's/^ROUND_DIR=//p')/meta"
+        done
+    done
+    restore finished
+    state reset --ack-split-or-redesign --reason 'next report' >/dev/null
+done
 unset CR_LOOP_TIER
-state init --tier standard >/dev/null
-state finish "$dir" > "$TMP/out"
-expect 'no streak from a tier of the open round' p3-only:0 "$(value VERDICT):$(value CLEAN_STREAK)"
 
-upgrade_branch feat/upgrade-between-accept
-finish_after_upgrade initial-full "$TMP/mixed" standard
-expect 'mixed verdict as prepared' dirty "$(value VERDICT)"
-expect 'no ruling can turn it clean' 0: "$(value RISK_ACCEPTABLE):$(value RISK_FP)$(value DISPUTE_FP)"
-
-git switch -qc feat/upgrade-between-routine main
-printf 'x\n' > tests/test_color.py
-git add .
-git commit -qm routine
-state init --routine --tier ui-light >/dev/null
-start_round initial-full full slot1,slot2
-for each in slot1 slot2; do
-    claim "$each" 1
-    dispatch
-    complete "$TMP/loose"
-done
+# A rule-file edit waits for a person. The pending record belongs to the tier of the round.
+new_branch feat/tier-rules ui-light
+printf '# Guidance\n' > REVIEW.md
+git commit -qam rules
+open_round initial-full full "$TMP/loose"
 state init --tier standard >/dev/null
-state finish "$dir" --merged "$TMP/council" > "$TMP/out"
-expect 'no routine closure from the old tier' '' "$(value ROUTINE_BASIS)"
+finish
+expect 'rule edit after the upgrade' needs-human:0 "$(value VERDICT):$(value CLEAN_STREAK)"
+rules=$(value RULES_FP)
+expect 'next with a rule edit of ui-light' full "$(next_purpose)"
+refuse ack-rules "$rules" --base main
+save rules
+state init --tier ui-light >/dev/null
+expect 'next in the tier of the rule edit' needs-human "$(next_purpose)"
+state ack-rules "$rules" --base main > "$TMP/out"
+expect 'approval in the tier of the rule edit' 1 "$(value CLEAN_STREAK)"
+restore rules
+run_round full full "$TMP/clean"
+expect 'rule edit in the new tier' needs-human "$(next_purpose)"
+state ack-rules "$rules" --base main > "$TMP/out"
+expect 'approval in the new tier' 1 "$(value CLEAN_STREAK)"
+expect 'next after the approval' confirmation-full "$(next_purpose)"
+
+# Rulings of a ui-light round do not count after an upgrade, made before or after it.
+new_branch feat/tier-rulings ui-light
+run_round initial-full full "$TMP/mixed"
+expect 'mixed round' dirty "$(value VERDICT)"
+risk=$(value RISK_FP)
+dispute=$(value DISPUTE_FP)
+save rulings
+state init --tier high-risk >/dev/null
+refuse accept-risk "$risk" --all --base main --reason 'known and small'
+refuse adjudicate-scope "$dispute" --classes C1 --decision downgrade-to-risk --user-confirmed --base main --reason small --evidence src/panel.py
+# The same ruling as a P1 appeal, which needs three rounds.
+sed -n 's/^dispute_pending_/p1_appeal_pending_/p' "$state_file" > "$TMP/appeal"
+sed -i.bak -e '/^p1_appeal_pending_/d' -e 's/^rounds_in_cycle=.*/rounds_in_cycle=3/' "$state_file"
+cat "$TMP/appeal" >> "$state_file"
+refuse downgrade-p1 "$dispute" --all --base main --reason small
+expect 'next with rulings of ui-light' full "$(next_purpose)"
+restore rulings
+state accept-risk "$risk" --all --base main --reason 'known and small' > "$TMP/out"
+expect 'accepted in ui-light' 2 "$(value CLEAN_STREAK)"
+state init --tier high-risk > "$TMP/out"
+expect 'accepted before the upgrade' 0 "$(value CLEAN_STREAK)"
+refuse accept-risk "$risk" --all --base main --reason 'known and small'
+refuse mark-converged --base main
+
+# A routine review closes after one council. Neither closure nor escalation reuses it.
+new_branch feat/tier-routine ui-light --routine
+open_round initial-full full "$TMP/loose" slot1,slot2
+save routine-open
+state init --tier standard >/dev/null
+finish --merged "$TMP/council"
+expect 'no routine closure from the old tier' p3-only: "$(value VERDICT):$(value ROUTINE_BASIS)"
 reject state mark-converged --base main
-
-# A routine review closes after one council. Its escalation must not reuse that council.
-git switch -qc feat/upgrade-routine main
-printf 'x\n' > tests/test_color.py
-git add .
-git commit -qm routine
-state init --routine --tier ui-light >/dev/null
-start_round initial-full full slot1,slot2
-for each in slot1 slot2; do
-    claim "$each" 1
-    dispatch
-    complete "$TMP/loose"
-done
-state finish "$dir" --merged "$TMP/council" > "$TMP/out"
+restore routine-open
+finish --merged "$TMP/council"
 expect 'routine closure' initial-full "$(value ROUTINE_BASIS)"
 state mark-converged --base main >/dev/null
 gate 'routine convergence' 1
+save routine
+state init --tier standard >/dev/null
+gate 'routine convergence in standard' 0
+restore routine
 state init --tier high-risk >/dev/null
 gate 'routine escalation' 0
 expect 'next after a routine escalation' initial-full "$(next_purpose)"
 converge_again initial-full 'routine escalation'
 
-# Later evidence without a lowered finding stands on its own.
-unset CR_LOOP_MAX_CYCLES
-git switch -q feat/upgrade-open
-state init --tier ui-light >/dev/null
-git commit --allow-empty -qm loose
-run_round initial-full full "$TMP/loose"
-run_round confirmation-full full "$TMP/clean"
-state mark-converged --base main >/dev/null
-git commit --allow-empty -qm later
-CR_LOOP_MAX_CYCLES=0 run_round initial-full full "$TMP/clean"
-CR_LOOP_MAX_CYCLES=0 run_round confirmation-full full "$TMP/clean"
-CR_LOOP_MAX_CYCLES=0 state mark-converged --base main >/dev/null
-state init --tier high-risk >/dev/null
-gate 'an older lowered finding' 1
-
-# A convergence carried over a rebase, and an interrupted finish, count the same.
-upgrade_branch feat/upgrade-rebased
-run_round initial-full full "$TMP/loose"
-run_round confirmation-full full "$TMP/clean"
-state mark-converged --base main >/dev/null
+# An upgrade after a rebase, at the cycle cap: before and after the confirmation is recorded.
+new_branch feat/tier-rebased ui-light
+converge "$TMP/loose"
 git switch -q main
 printf 'moved\n' > src/moved.py
 git add .
 git commit -qm move
-git switch -q feat/upgrade-rebased
+git switch -q feat/tier-rebased
 git rebase -q main
 run_round post-rebase-confirmation full "$TMP/clean"
+save confirmed
+state init --tier high-risk >/dev/null
+refuse mark-converged --post-rebase --base main
+refuse mark-converged --post-rebase-fast-pass --base main
+refuse prepare --purpose post-rebase-confirmation --mode full --base main --slots slot1 --owner owner
+expect 'next before the record' initial-full "$(next_purpose)"
+converge_again initial-full 'upgrade before the record'
+restore confirmed
 state mark-converged --post-rebase --base main >/dev/null
 gate 'post-rebase convergence' 1
 state init --tier high-risk >/dev/null
-gate 'upgrade after a rebase' 0
+gate 'upgrade after the record' 0
+expect 'next after the record' initial-full "$(next_purpose)"
+converge_again initial-full 'upgrade after the record'
+# Only the confirmation comes from ui-light. The convergence before it is stricter.
+restore confirmed
+sed 's/^base_converged_skip_p3=.*/base_converged_skip_p3=1/' "$TMP/confirmed/state" > "$state_file"
+CR_LOOP_TIER=high-risk refuse mark-converged --post-rebase --base main
+state mark-converged --post-rebase --base main >/dev/null
+gate 'confirmation in ui-light' 1
+CR_LOOP_TIER=high-risk gate 'confirmation of ui-light in high-risk' 0
 
-upgrade_branch feat/upgrade-replay
-state_file=$(state paths | sed -n 's/^STATE=//p')
-start_round initial-full full slot1
-claim slot1 1
-dispatch
-complete "$TMP/loose"
+# An interrupted finish is replayed first and then counts the same.
+new_branch feat/tier-replay ui-light
+open_round initial-full full "$TMP/loose"
 cp "$state_file" "$TMP/state"
-state finish "$dir" >/dev/null
+finish
 cp "$TMP/state" "$state_file"
 rm "$dir/finished"
-printf 'tx_dir=%s\ntx_branch=feat/upgrade-replay\ntx_kind=finish\ntx_round_dir=%s\n' "$dir/tx" "$dir" > "$(dirname "$state_file")/pending.tx"
+printf 'tx_dir=%s\ntx_branch=feat/tier-replay\ntx_kind=finish\ntx_round_dir=%s\n' "$dir/tx" "$dir" > "$(dirname "$state_file")/pending.tx"
 state init --tier standard > "$TMP/out"
 test -f "$dir/finished"
 expect 'streak of a replayed round' 0 "$(value CLEAN_STREAK)"
-
-# Accepting the other findings of such a round would also make it count as clean.
-upgrade_branch feat/upgrade-accept
-run_round initial-full full "$TMP/mixed"
-expect 'mixed round' dirty "$(value VERDICT)"
-risk=$(value RISK_FP)
-state_file=$(state paths | sed -n 's/^STATE=//p')
-cp "$state_file" "$TMP/state"
-state accept-risk "$risk" --all --base main --reason 'known and small' > "$TMP/out"
-expect 'accepted round' 2 "$(value CLEAN_STREAK)"
-state init --tier high-risk > "$TMP/out"
-expect 'accepted round after the upgrade' 0 "$(value CLEAN_STREAK)"
-cp "$TMP/state" "$state_file"
-state init --tier high-risk >/dev/null
-reject state accept-risk "$risk" --all --base main --reason 'known and small'
-expect 'next after dropped decisions' full "$(next_purpose)"
 echo 'CR context and evidence tests passed'

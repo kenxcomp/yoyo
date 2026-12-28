@@ -67,14 +67,17 @@ Knobs: `CR_LOOP_TIER=high-risk|standard|ui-light` (`high-risk`: `ROUND_CAP=3, MA
 
 | Tier | Severity |
 |---|---|
-| `ui-light` | Always P3. `finish` also lowers a P2 to P3 if every location is a tracked test file and every clause is a known statement about a test or a request to change one. Any other wording stays P2 on purpose: the reviewer prompt is the main path to P3, and this check only a guard. |
+| `ui-light` | Always P3. `finish` also lowers a P2 to P3 if the reviewer marked it at the start of `pattern` (`[test-only:<kind>]`) and nothing contradicts the marker: every location is a tracked test file, no other file is named, no field describes a defect or symptom of the product, and all text is about tests. Without the marker only a few fixed statements qualify. Any other wording stays P2 on purpose. |
 | `standard`, `high-risk` | P3, or P2 if the finding names a core business or data-safety behavior that the tests leave unverified. |
 
 - A test that damages real data or an external system is judged by that damage in every tier.
 - The engine changes no P2 of a round in which any reviewer reported a P0 or P1, dismissed or not. In doubt it keeps P2.
+- If all merged reports carry the marker of the same kind, start the merged `pattern` with that marker too. Without it the finding normally stays P2.
 - `finish` prints the changes as `RECLASSIFIED=[...]`, and the ledger and report show both severities. Report them in Step 9. Slot results and `merged-result.json` keep the original.
 - `prepare` fixes the tier, `CR_LOOP_SKIP_P3` and the limits for the round, so set them before it. To apply an escalation to an open round, run `cancel-round` and prepare again.
-- Record every upgrade from `ui-light` with `init --tier standard|high-risk`. If the clean evidence contains a finding that `finish` lowered, this drops the clean streak, the recorded convergence and undecided rulings of those rounds, and the new tier needs fresh rounds. The same review cycle goes on. The recorded tier then also governs new rounds: a lower tier that the stage environment still exports, or that the config sets, no longer applies, and only an explicit `init --tier` can lower it again. A round that was open during the upgrade keeps its result, but with a lowered finding it counts as no clean evidence and offers no ruling. An upgrade in the environment or config alone changes none of this.
+- Clean rounds, convergence and rulings from `ui-light` count only while `ui-light` is the active tier, however another tier was selected (`init --tier`, environment, config, or none). A gate that refuses them names `ui-light`. Evidence of the other tiers counts in every tier. A clean streak grows only over rounds of the same policy.
+- After an upgrade from `ui-light`, run `next` for fresh rounds. They continue the review cycle that the `ui-light` evidence had closed, so the upgrade costs no extra cycle. A round that was open during the upgrade keeps the verdict of its own tier.
+- Record an upgrade with `init --tier standard|high-risk`. Once a round has used `ui-light`, a lower tier that the stage environment still exports, or that the config sets, no longer applies, and only an explicit `init --tier` can lower it again.
 - Use `ui-light` when a small direct or TDD-exempt UI polish task gets a CR loop. Never use it for a change to a database, sync, auth, recurrence, persistence, concurrency or a local API.
 
 ---

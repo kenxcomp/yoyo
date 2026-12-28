@@ -259,7 +259,7 @@ recover_staged_reset() {
   fi
 }
 
-BRANCH_SCOPED_KEYS="cycles_started cycles_completed cycle_resets_acked routine_review routine_escalated cr_loop_tier tier_floor reset_pending_init"
+BRANCH_SCOPED_KEYS="cycles_started cycles_completed cycle_resets_acked routine_review routine_escalated cr_loop_tier tier_floor ui_light_round reset_pending_init"
 
 write_fresh_state_template() {
   _wfs_dst="$1"; _wfs_ts="$2"; _wfs_cs="${3:-0}"; _wfs_cc="${4:-0}"; _wfs_ack="${5:-0}"
@@ -493,6 +493,13 @@ branch_cycle_counts() {
   fi
 }
 
+# The recorded convergence closed its cycle on ui-light evidence, which does not count
+# in tier $1. Fresh rounds continue that cycle, on this HEAD or a later one.
+continues_ui_light_cycle() {
+  [ -n "$1" ] && [ "$1" != ui-light ] && [ "$(is_cycle_open)" -eq 0 ] && [ -n "$(sget base_converged_head)" ] || return 1
+  case "$(sget base_converged_skip_p3)" in *ui-light-v1:*) return 0 ;; *) return 1 ;; esac
+}
+
 # Single authority for cross-cycle budget, convergence hold, post-rebase resume,
 # and same-HEAD routine->strict escalation upgrade across next/prepare/mark-converged/diagnose.
 eval_cycle_budget() {
@@ -518,7 +525,9 @@ eval_cycle_budget() {
   fi
   CB_CYCLE_OPEN=$(is_cycle_open)
   CB_ESC_UPGRADE=0
-  if [ "$CB_CONV_RECORDED" -eq 0 ] && [ "$CB_POST_REBASE_READY" -eq 0 ] && [ "$CB_CYCLE_OPEN" -eq 0 ] && [ "$_ecb_cs" -ge 1 ] && [ "$_ecb_is_pr_clean" -eq 0 ] && ! routine_enabled; then
+  if continues_ui_light_cycle "$CR_TIER"; then
+    CB_ESC_UPGRADE=1
+  elif [ "$CB_CONV_RECORDED" -eq 0 ] && [ "$CB_POST_REBASE_READY" -eq 0 ] && [ "$CB_CYCLE_OPEN" -eq 0 ] && [ "$_ecb_cs" -ge 1 ] && [ "$_ecb_is_pr_clean" -eq 0 ] && ! routine_enabled; then
     _ecb_rbch=$(sget base_converged_head)
     _ecb_rbcb=$(sget base_converged_base_sha)
     _ecb_rbcp=$(sget base_converged_skip_p3)
@@ -1811,8 +1820,8 @@ validate_risk_pending_state() {
     RISK_VALID_ERR="HEAD mismatch (expected $_vr_rhead, got $_vr_head)"
     return 1
   fi
-  if [ "$SKIP_P3" != "$_vr_rp3" ]; then
-    RISK_VALID_ERR="CR_LOOP_SKIP_P3 mismatch"
+  if ! policy_matches "$_vr_rp3"; then
+    RISK_VALID_ERR="$POLICY_ERR"
     return 1
   fi
   if [ -n "$_vr_base_sha" ] && [ "$_vr_base_sha" != "$_vr_rbase" ]; then
@@ -1864,8 +1873,8 @@ validate_p1_appeal_pending_state() {
     P1_APPEAL_VALID_ERR="HEAD mismatch (expected $_vp_rhead, got $_vp_head)"
     return 1
   fi
-  if [ "$SKIP_P3" != "$_vp_rp3" ]; then
-    P1_APPEAL_VALID_ERR="CR_LOOP_SKIP_P3 mismatch"
+  if ! policy_matches "$_vp_rp3"; then
+    P1_APPEAL_VALID_ERR="$POLICY_ERR"
     return 1
   fi
   if [ -n "$_vp_base_sha" ] && [ "$_vp_base_sha" != "$_vp_rbase" ]; then
@@ -1912,8 +1921,8 @@ validate_dispute_pending_state() {
     DISPUTE_VALID_ERR="HEAD mismatch (expected $_vd_rhead, got $_vd_head)"
     return 1
   fi
-  if [ "$SKIP_P3" != "$_vd_rp3" ]; then
-    DISPUTE_VALID_ERR="CR_LOOP_SKIP_P3 mismatch"
+  if ! policy_matches "$_vd_rp3"; then
+    DISPUTE_VALID_ERR="$POLICY_ERR"
     return 1
   fi
   if [ -n "$_vd_base_sha" ] && [ "$_vd_base_sha" != "$_vd_rbase" ]; then
@@ -1942,7 +1951,7 @@ effective_persisted_streak() {
   pcs=$(snum clean_streak)
   [ "$pcs" -gt 0 ] || { printf '0\n'; return; }
   [ "$(sget last_clean_head)" = "$eh" ] || { printf '0\n'; return; }
-  [ "$(sget last_clean_skip_p3)" = "$SKIP_P3" ] || { printf '0\n'; return; }
+  policy_matches "$(sget last_clean_skip_p3)" || { printf '0\n'; return; }
   if [ -n "$eb" ]; then
     [ "$(sget last_clean_base_sha)" = "$eb" ] || { printf '0\n'; return; }
   fi
@@ -1955,10 +1964,29 @@ routine_enabled() {
   [ "$CR_TIER" != high-risk ] && [ "$(sget routine_review)" = 1 ]
 }
 
-# Version the recorded policy alongside SKIP_P3. Legacy readers compare this
-# field literally to 0/1, so cannot mistake a short review for a strict one.
+# Evidence records its policy: SKIP_P3, a prefix if the round ran in ui-light, whose
+# rules about tests no other tier shares, and a prefix for a routine closure. Legacy
+# readers compare the field literally to 0/1, so none of them accepts a prefix. A bare
+# value fits every tier, also from an older engine that recorded no tier.
+policy_value() {
+  if [ "$1" = ui-light ]; then printf 'ui-light-v1:%s' "$SKIP_P3"; else printf '%s' "$SKIP_P3"; fi
+}
+
+# The only check whether recorded evidence counts now. A refusal sets POLICY_ERR.
 policy_matches() {
-  [ "$1" = "$SKIP_P3" ] || { [ "$1" = "routine-v1:$SKIP_P3" ] && routine_enabled; }
+  POLICY_ERR="CR_LOOP_SKIP_P3 mismatch"
+  case "$1" in
+    *ui-light-v1:*)
+      if [ "$CR_TIER" != ui-light ]; then
+        POLICY_ERR="evidence earned in tier ui-light does not count in tier $CR_TIER"
+        return 1
+      fi ;;
+  esac
+  case "$1" in
+    "$SKIP_P3"|"ui-light-v1:$SKIP_P3") return 0 ;;
+    "routine-v1:$SKIP_P3"|"routine-ui-light-v1:$SKIP_P3") routine_enabled ;;
+    *) return 1 ;;
+  esac
 }
 
 read_convergence() {
@@ -1967,8 +1995,9 @@ read_convergence() {
   if [ -z "$prp" ] && [ -n "$prh" ] && [ -n "$prr" ] && [ "$prr" = "$(snum latest_finished_round)" ] && [ "$(sget last_clean_head)" = "$prh" ] && [ "$(sget last_clean_base_sha)" = "$prb" ]; then
     prp=$(sget last_clean_skip_p3)
   fi
-  if ! policy_matches "$bcp"; then bch=""; prh=""; fi
-  if ! policy_matches "$prp"; then prh=""; fi
+  CONV_ERR=""  # why a record does not count
+  if ! policy_matches "$bcp"; then [ -z "$bch" ] || CONV_ERR="$POLICY_ERR"; bch=""; prh=""; fi
+  if ! policy_matches "$prp"; then [ -z "$prh" ] || CONV_ERR="$POLICY_ERR"; prh=""; fi
   conv_head="$bch"; conv_base="$bcb"
   if [ -n "$prh" ]; then conv_head="$prh"; conv_base="$prb"; fi
   if [ -z "$conv_head" ]; then conv_base=""; fi
@@ -1978,7 +2007,7 @@ read_convergence() {
 # council completeness, round order and ancestry. Never mint a second clean.
 routine_candidates() {
   routine_basis=""; local_parent=""
-  [ "$uncounted" = 0 ] && routine_enabled || return 0
+  routine_enabled && policy_matches "$policy" || return 0
   [ -z "$slot_chk$partial_reason$dismissed_file" ] && [ "$rules_open" = 0 ] || return 0
   if [ "$n:$purpose:$mode" = "1:initial-full:full" ] && [ "$valid_cnt" -ge 2 ]; then
     case "$verdict" in
@@ -1991,7 +2020,7 @@ routine_candidates() {
        [ "$(mget "$d" since)" = "$(sget routine_local_parent)" ] &&
        [ "$(git show -s --format=%P "$reviewed")" = "$(sget routine_local_parent)" ] &&
        [ "$(sget last_reviewed_base_sha)" = "$rbase" ] &&
-       [ "$(sget last_reviewed_skip_p3)" = "$SKIP_P3" ] &&
+       [ "$(sget last_reviewed_skip_p3)" = "$policy" ] &&
        [ "$(snum clean_streak)" = 0 ] && [ -z "$(sget risk_confirm_head)" ]; then
     case "$verdict" in clean|p3-only) routine_basis=local-impact ;; esac
   fi
@@ -2003,21 +2032,6 @@ routine_ready() {
     initial-full:1:1|local-impact:2:2) return 0 ;;
     *) return 1 ;;
   esac
-}
-
-# `finish` lists in lowered_evidence, as head@base, the reviewed commits whose
-# evidence contains a P2 that it lowered to P3. An entry stays while a streak, a
-# recorded convergence or an undecided round still rests on it.
-rests_on_lowered_evidence() {
-  _rl_list=" $(sget lowered_evidence) "
-  [ "$_rl_list" != "  " ] || return 1
-  for _rl_ref in last_clean_head:last_clean_base_sha last_reviewed_head:last_reviewed_base_sha \
-      base_converged_head:base_converged_base_sha post_rebase_confirmed_head:post_rebase_confirmed_base_sha \
-      risk_pending_prev_bch:risk_pending_prev_bcb p1_appeal_pending_prev_bch:p1_appeal_pending_prev_bcb \
-      dispute_pending_prev_bch:dispute_pending_prev_bcb; do
-    case "$_rl_list" in *" $(sget "${_rl_ref%%:*}")@$(sget "${_rl_ref#*:}") "*) return 0 ;; esac
-  done
-  return 1
 }
 
 # ----------------------------------------------------------- subcommands ----
@@ -2068,17 +2082,14 @@ cmd_init() {
     if [ -n "$ign_set" ]; then set -- "$@" "ignore_project_config=$ign_set"; fi
     if [ -n "$tier_set" ]; then
       set -- "$@" "cr_loop_tier=$tier_set"
-      # tier_floor records an upgrade from ui-light, whether state, environment,
-      # config or the open round selected that tier. The original stage environment
-      # must not undo it. A later explicit choice moves the floor or removes it.
+      # tier_floor records an upgrade from ui-light, which the original stage environment
+      # must not undo: ui-light was in force until now, or a round has used it. A later
+      # explicit choice moves the floor or removes it.
       resolve_knobs "$ign_set"
-      _init_round_tier=""; [ -z "$ACTIVE_ROUND" ] || _init_round_tier=$(mget "$ACTIVE_ROUND" cr_tier)
       if [ "$tier_set" = ui-light ]; then
         set -- "$@" "tier_floor="
-      elif [ -n "$(sget tier_floor)" ] || rests_on_lowered_evidence; then
+      elif [ "$CR_TIER" = ui-light ] || [ "$(sget ui_light_round)" = 1 ] || [ -n "$(sget tier_floor)" ]; then
         set -- "$@" "tier_floor=$tier_set"
-      else
-        case " $(sget cr_loop_tier) $CR_TIER $_init_round_tier " in *" ui-light "*) set -- "$@" "tier_floor=$tier_set" ;; esac
       fi
     fi
     if [ "$tier_set" = high-risk ] && [ "$(sget routine_review)" = 1 ]; then
@@ -2087,32 +2098,13 @@ cmd_init() {
       set -- "$@" "routine_review=1"
     fi
     if [ "$_init_clear_rpi" -eq 1 ]; then set -- "$@" "reset_pending_init="; fi
-    # Another tier does not lower findings about tests, so it needs fresh rounds.
-    # Drop everything that counts the old ones as clean, or could do so by a later
-    # decision (accept-risk, downgrade-p1, adjudicate-scope, ack-rules).
-    if [ -n "$tier_set" ] && [ "$tier_set" != ui-light ] && rests_on_lowered_evidence; then
-      # The dropped convergence of this HEAD had closed its cycle. The new rounds
-      # continue that cycle, as after a dirty confirmation of a routine upgrade.
-      _init_head=$(git rev-parse HEAD) || die "init: cannot resolve HEAD"
-      _init_done=$(snum cycles_completed)
-      if [ "$(is_cycle_open)" = 0 ] && [ "$_init_done" -gt 0 ] && [ -n "$(sget base_converged_head)" ] &&
-         { [ "$(sget base_converged_head)" = "$_init_head" ] || [ "$(sget post_rebase_confirmed_head)" = "$_init_head" ]; }; then
-        set -- "$@" "cycle_open=1" "cycles_completed=$(( _init_done - 1 ))"
-      fi
-      set -- "$@" "lowered_evidence=" "routine_basis=" "routine_local_parent=" \
-        "clean_streak=0" "last_clean_head=" "last_clean_base_sha=" "last_clean_skip_p3=" "last_clean_mode=" "last_clean_purpose=" \
-        "base_converged_head=" "base_converged_base_sha=" "base_converged_skip_p3=" "base_converged_round=" \
-        "post_rebase_confirmed_head=" "post_rebase_confirmed_base_sha=" "post_rebase_confirmed_skip_p3=" "post_rebase_confirmed_round=" \
-        "risk_confirm_head=" "risk_confirm_base_sha=" "risk_confirm_skip_p3=" \
-        "risk_pending_fp=" "risk_pending_mandatory=" "p1_appeal_pending_fp=" "dispute_pending_fp=" \
-        "rules_pending_fp=" "rules_pending_verdict="
-    fi
     build_state_file "$stmp" "$@"
     mv "$stmp" "$STATE" || { rm -f "$stmp"; die "init: failed saving branch settings"; }
   fi
   resolve_knobs "$ign_set"
   read_convergence
   branch_cycle_counts
+  cs=$(snum clean_streak); policy_matches "$(sget last_clean_skip_p3)" || cs=0
   printf 'ROUTINE_REVIEW=%s\n' "$(snum routine_review)"
   ucfg=$(user_config_path)
   sb_set=0; [ -f "$STATE_DIR/scope-brief.md" ] && [ ! -L "$STATE_DIR/scope-brief.md" ] && [ -s "$STATE_DIR/scope-brief.md" ] && sb_set=1
@@ -2123,7 +2115,7 @@ cmd_init() {
   printf 'ROUNDS_TOTAL=%s\nROUNDS_IN_CYCLE=%s\nCYCLES_STARTED=%s\nCYCLES_COMPLETED=%s\nCYCLES_IN_BRANCH=%s/%s\nDIRTY_SINCE_STEP_BACK=%s\nSTEP_BACKS_DONE=%s\n' \
     "$(snum rounds_total)" "$(snum rounds_in_cycle)" "$C_STARTED" "$C_COMPLETED" "$CYCLES_USED" "$MAX_CYCLES" "$(snum dirty_since_step_back)" "$(snum step_backs_done)"
   printf 'CLEAN_STREAK=%s\nLAST_CLEAN_HEAD=%s\nLAST_CLEAN_MODE=%s\nLAST_REVIEWED_HEAD=%s\nCONVERGED_HEAD=%s\nCONVERGED_BASE_SHA=%s\nCLASSES=%s\n' \
-    "$(snum clean_streak)" "$(sget last_clean_head)" "$(sget last_clean_mode)" "$(sget last_reviewed_head)" "$conv_head" "$conv_base" "$(( $(snum next_class_id) - 1 ))"
+    "$cs" "$(sget last_clean_head)" "$(sget last_clean_mode)" "$(sget last_reviewed_head)" "$conv_head" "$conv_base" "$(( $(snum next_class_id) - 1 ))"
   ar="$ACTIVE_ROUND"
   if [ -n "$ar" ] && [ -d "$ar" ]; then printf 'ACTIVE_ROUND=%s\n' "$ar"; fi
   return 0
@@ -2235,7 +2227,7 @@ cmd_next() {
   rp_h=$(sget rules_pending_head); rp_b=$(sget rules_pending_base_sha); rp_p=$(sget rules_pending_skip_p3)
   rp_purp=$(sget rules_pending_purpose)
   if [ "$cs_explicit" -eq 0 ] && [ "$CB_OVER_BUDGET" -eq 0 ] && { [ "$rp_purp" = "post-rebase-confirmation" ] || [ "$CB_CAP_NEW_BLOCKED" -eq 0 ]; } && \
-     [ "$rp_v" = "needs-human" ] && [ -n "$rp_r" ] && [ "$rp_r" = "$(snum latest_finished_round)" ] && [ "$rp_h" = "$head" ] && [ "$rp_p" = "$SKIP_P3" ] && { [ -z "$base_sha" ] || [ "$rp_b" = "$base_sha" ]; }; then
+     [ "$rp_v" = "needs-human" ] && [ -n "$rp_r" ] && [ "$rp_r" = "$(snum latest_finished_round)" ] && [ "$rp_h" = "$head" ] && policy_matches "$rp_p" && { [ -z "$base_sha" ] || [ "$rp_b" = "$base_sha" ]; }; then
     printf 'PURPOSE=needs-human\nMODE=needs-human\nRULES_FP=%s\nREASON=rule-file edits awaiting human ack-rules before continuing\n' "$(sget rules_pending_fp)"
     return 0
   fi
@@ -2268,7 +2260,7 @@ cmd_next() {
 
   # Priority 3c: 4r post-accept-risk confirmation round on this exact HEAD/base/policy (must not be preempted by ROUND_CAP)
   rc_h=$(sget risk_confirm_head); rc_b=$(sget risk_confirm_base_sha); rc_p=$(sget risk_confirm_skip_p3)
-  if [ "$cs_explicit" -eq 0 ] && [ "$cs" -ge 1 ] && [ -n "$rc_h" ] && [ "$rc_h" = "$head" ] && [ "$rc_p" = "$SKIP_P3" ] && { [ -z "$base_sha" ] || [ "$rc_b" = "$base_sha" ]; }; then
+  if [ "$cs_explicit" -eq 0 ] && [ "$cs" -ge 1 ] && [ -n "$rc_h" ] && [ "$rc_h" = "$head" ] && policy_matches "$rc_p" && { [ -z "$base_sha" ] || [ "$rc_b" = "$base_sha" ]; }; then
     printf 'PURPOSE=confirmation-full\nMODE=full\nPROFILE=default\nREASON=4r post-accept-risk confirmation round on the same HEAD (whole diff + ledger)\n'
     return 0
   fi
@@ -2440,6 +2432,9 @@ write_prompt() {
     printf '\nLEDGER (no repeats)\n'
     printf -- '- Read the findings ledger first: %s\n' "$LEDGER"
     printf -- '- Never re-report a ledger class unless its fix is incomplete or regressed — then set reopens to its id (e.g. "C3") and fill still_wrong.\n'
+    if [ "$CR_TIER" != ui-light ] && grep -q '^  Reclassified: P2 to P3 by ' "$LEDGER"; then
+      printf -- '- Classes marked "Reclassified: P2 to P3" were lowered under tier ui-light, which no longer applies: judge them again under the tier of this round.\n'
+    fi
     printf -- '- Never re-report classes noted as deferred / accepted / wontfix.\n'
     printf -- '- For classes noted as accepted-risk (known risk): skip ONLY within the exact user-confirmed instances, edge-case trigger/impact scope, AND any recorded `policy-boundary` — do NOT reopen an accepted class for another sub-rule combination that stays inside that accepted policy boundary without changing risk nature (e.g. still zero bad writes / same failure class); MUST still reopen with the original Cn id if new commits/rebases add new write/corruption paths, break the policy boundary, or escalate severity (e.g. to P0/P1).\n'
     printf -- '- For classes noted as scope-excluded (confirmed by user or recorded autonomous-mode ruling): do NOT re-report within the recorded out-of-scope boundary; place any related note in out_of_scope[] unless new code clearly violates an in-scope contract.\n'
@@ -2519,6 +2514,11 @@ cmd_prepare() {
   base_sha=$(git rev-parse --verify --quiet "$base^{commit}") || die "prepare: --base '$base' does not resolve"
   head=$(git rev-parse HEAD) || die "prepare: cannot resolve HEAD"
   if [ "$purpose" = "post-rebase-confirmation" ]; then
+    read_convergence
+    case "$CR_TIER:$bcp" in
+      ui-light:*) ;;
+      *ui-light-v1:*) die "prepare: post-rebase-confirmation has no convergence to confirm ($CONV_ERR) — run next for fresh rounds" ;;
+    esac
     if [ "$(sget rel_rebased_in_8_0)" = "1" ]; then
       _p_rel_tb=$(sget rel_target_base_sha)
       if [ -n "$_p_rel_tb" ] && [ "$base_sha" != "$_p_rel_tb" ]; then
@@ -2597,11 +2597,10 @@ cmd_prepare() {
   mv "$atmp" "$d/active_round.json" || { rm -rf "$d"; die "prepare: cannot move active_round.json"; }
 
   stmp="$STATE.tmp.$$"
-  if [ -n "$ign_arg" ]; then
-    build_state_file "$stmp" "rounds_started=$n" "active_round_dir=$d" "ignore_project_config=$ign_arg" "reset_pending_init="
-  else
-    build_state_file "$stmp" "rounds_started=$n" "active_round_dir=$d" "reset_pending_init="
-  fi
+  set -- "rounds_started=$n" "active_round_dir=$d" "reset_pending_init="
+  if [ -n "$ign_arg" ]; then set -- "$@" "ignore_project_config=$ign_arg"; fi
+  if [ "$CR_TIER" = ui-light ]; then set -- "$@" "ui_light_round=1"; fi  # see tier_floor in cmd_init
+  build_state_file "$stmp" "$@"
   mv "$stmp" "$STATE" || { rm -f "$stmp"; die "prepare: cannot update state"; }
   observe_cr prepare "$d"
 
@@ -3789,12 +3788,6 @@ cmd_finish() {
     risk_classes="$other_blocking"
     [ -n "$risk_classes" ] && risk_acceptable=1
   fi
-  # The branch left ui-light after this round was prepared. The result stays, but a
-  # lowered finding is no clean evidence for the new tier, and no ruling makes it so.
-  uncounted=0
-  if [ -n "$reclassified" ] && [ -n "$(sget tier_floor)" ]; then
-    uncounted=1; risk_acceptable=0; risk_classes=""; dispute_classes=""
-  fi
 
   # Single-pass rule-file scan + render
   scan_file="$d/rules-scan.tsv"
@@ -3818,8 +3811,14 @@ cmd_finish() {
 
   prev_ric=$(snum rounds_in_cycle)
   prev_copen=$(is_cycle_open)
+  branch_cycle_counts
   is_cycle_round=1
   [ "$purpose" = "post-rebase-confirmation" ] && is_cycle_round=0
+  policy=$(policy_value "$ROUND_TIER")  # of this round, whatever tier is active now
+  if [ "$is_cycle_round" -eq 1 ] && continues_ui_light_cycle "$ROUND_TIER"; then
+    prev_copen=1
+    [ "$C_COMPLETED" -eq 0 ] || C_COMPLETED=$(( C_COMPLETED - 1 ))
+  fi
   esc_upgrade_finish=0
   if [ "$purpose" = "confirmation-full" ] && [ "$prev_copen" -eq 0 ] && [ "$(snum clean_streak)" -ge 1 ] && \
      [ "$(sget last_clean_head)" = "$reviewed" ] && [ "$(sget last_clean_base_sha)" = "$rbase" ] && [ "$(sget last_clean_skip_p3)" = "$SKIP_P3" ] && \
@@ -3827,7 +3826,6 @@ cmd_finish() {
      [ "$(sget base_converged_skip_p3)" = "routine-v1:$SKIP_P3" ] && ! routine_enabled; then
     esc_upgrade_finish=1
   fi
-  branch_cycle_counts
   new_c_started="$C_STARTED"
   new_c_completed="$C_COMPLETED"
   new_copen="$prev_copen"
@@ -3879,28 +3877,23 @@ cmd_finish() {
   disp_fp=""; disp_round=""; disp_head=""; disp_base=""; disp_p3=""; disp_mode=""; disp_purpose=""; disp_tf=""; disp_hm=""
   disp_classes=""; disp_p0=""; disp_p1=""; disp_other=""; disp_ro=""; disp_rfp=""
   disp_pbch=""; disp_pbcb=""; disp_pbcp=""; disp_pbcr=""
-  if [ "$verdict" = "dirty" ] && [ "$c0" -eq 0 ] && [ "$c1" -gt 0 ] && [ "$new_ric" -ge 3 ] && [ -n "$bp1" ] && [ "$uncounted" = 0 ]; then
+  if [ "$verdict" = "dirty" ] && [ "$c0" -eq 0 ] && [ "$c1" -gt 0 ] && [ "$new_ric" -ge 3 ] && [ -n "$bp1" ]; then
     p1_appeal_eligible=1
     p1_appeal_classes="$bp1"
   fi
 
-  kept_clean=""  # head@base of an earlier streak that this round leaves standing
-  evidence="$verdict"
-  [ "$uncounted" = 0 ] || evidence=dirty  # ends the streak and the convergence, as an upgrade after finish does
-  case "$evidence" in
+  case "$verdict" in
     clean|p3-only)
-      if [ "$reviewed" = "$new_lch" ] && [ "$rbase" = "$new_lcb" ] && [ "$SKIP_P3" = "$new_lcp" ]; then
+      if [ "$reviewed" = "$new_lch" ] && [ "$rbase" = "$new_lcb" ] && [ "$policy" = "$new_lcp" ]; then
         new_cs=$(( new_cs + 1 ))
-        kept_clean="$reviewed@$rbase"
       else
         new_cs=1
       fi
-      new_lch="$reviewed"; new_lcb="$rbase"; new_lcp="$SKIP_P3"; new_lcm="$mode"; new_lcpurp="$purpose"
+      new_lch="$reviewed"; new_lcb="$rbase"; new_lcp="$policy"; new_lcm="$mode"; new_lcpurp="$purpose"
       ;;
     needs-human)
-      kept_clean="$new_lch@$new_lcb"
       rp_fp="$rules_fp"; rp_verdict="needs-human"; rp_round="$n"
-      rp_head="$reviewed"; rp_base="$rbase"; rp_p3="$SKIP_P3"; rp_mode="$mode"; rp_purpose="$purpose"
+      rp_head="$reviewed"; rp_base="$rbase"; rp_p3="$policy"; rp_mode="$mode"; rp_purpose="$purpose"
       rp_tf="$cur_tf"; rp_hm="$cur_hm"
       ;;
     dirty)
@@ -3917,20 +3910,20 @@ cmd_finish() {
       new_bch=""; new_bcb=""; new_bcp=""; new_bcr=""
       new_prh=""; new_prb=""; new_prp=""; new_prr=""
       if [ -n "$dispute_classes" ]; then
-        disp_fp=$(compute_risk_fp "dispute:$n" "$dispute_classes" "$reviewed" "$rbase" "$SKIP_P3")
-        disp_round="$n"; disp_head="$reviewed"; disp_base="$rbase"; disp_p3="$SKIP_P3"
+        disp_fp=$(compute_risk_fp "dispute:$n" "$dispute_classes" "$reviewed" "$rbase" "$policy")
+        disp_round="$n"; disp_head="$reviewed"; disp_base="$rbase"; disp_p3="$policy"
         disp_mode="$mode"; disp_purpose="$purpose"; disp_tf="$cur_tf"; disp_hm="$cur_hm"
         disp_classes="$dispute_classes"; disp_p0="$bp0"; disp_p1="$bp1"; disp_other="$other_blocking"
         disp_ro="$rules_open"; disp_rfp="$rules_fp"
       fi
       if [ "$risk_acceptable" = "1" ]; then
-        rk_fp=$(compute_risk_fp "$n" "$risk_classes" "$reviewed" "$rbase" "$SKIP_P3")
-        rk_round="$n"; rk_head="$reviewed"; rk_base="$rbase"; rk_p3="$SKIP_P3"
+        rk_fp=$(compute_risk_fp "$n" "$risk_classes" "$reviewed" "$rbase" "$policy")
+        rk_round="$n"; rk_head="$reviewed"; rk_base="$rbase"; rk_p3="$policy"
         rk_mode="$mode"; rk_purpose="$purpose"; rk_tf="$cur_tf"; rk_hm="$cur_hm"
         rk_classes="$risk_classes"; rk_ro="$rules_open"; rk_rfp="$rules_fp"
       elif [ "$p1_appeal_eligible" = "1" ]; then
-        p1a_fp=$(compute_risk_fp "p1-appeal:$n" "$p1_appeal_classes" "$reviewed" "$rbase" "$SKIP_P3")
-        p1a_round="$n"; p1a_head="$reviewed"; p1a_base="$rbase"; p1a_p3="$SKIP_P3"
+        p1a_fp=$(compute_risk_fp "p1-appeal:$n" "$p1_appeal_classes" "$reviewed" "$rbase" "$policy")
+        p1a_round="$n"; p1a_head="$reviewed"; p1a_base="$rbase"; p1a_p3="$policy"
         p1a_mode="$mode"; p1a_purpose="$purpose"; p1a_tf="$cur_tf"; p1a_hm="$cur_hm"
         p1a_classes="$p1_appeal_classes"; p1a_other="$other_blocking"; p1a_ro="$rules_open"; p1a_rfp="$rules_fp"
       fi
@@ -4069,19 +4062,7 @@ cmd_finish() {
   if [ "$routine_basis" = local-impact ]; then
     printf '  Local impact and focused checks: %s\n' "$local_impact" >> "$tx_dir/ledger.full" || die "cannot record local impact"
   fi
-  # See rests_on_lowered_evidence. Every verdict counts, since a person can still turn
-  # a dirty or needs-human round into a clean one. A local fix also rests on its parent.
-  old_lowered=" $(sget lowered_evidence) "; new_lowered=""
-  [ -z "$reclassified" ] || [ "$uncounted" = 1 ] || new_lowered="$reviewed@$rbase"
-  if [ "$routine_basis" = local-impact ]; then
-    case "$old_lowered" in *" $(sget routine_local_parent)@$rbase "*) new_lowered="$reviewed@$rbase" ;; esac
-  fi
-  for ref in "$kept_clean" "$new_bch@$new_bcb" "$new_prh@$new_prb" "$rk_pbch@$rk_pbcb" "$p1a_pbch@$p1a_pbcb" "$disp_pbch@$disp_pbcb"; do
-    case "$old_lowered" in *" $ref "*) ;; *) continue ;; esac
-    case " $new_lowered " in *" $ref "*) ;; *) new_lowered="${new_lowered:+$new_lowered }$ref" ;; esac
-  done
   build_state_file "$tx_dir/state.full" \
-    "lowered_evidence=$new_lowered" \
     "routine_basis=$routine_basis" "routine_local_parent=$local_parent" \
     "next_class_id=$new_next_id" \
     "rounds_total=$new_rounds_total" \
@@ -4095,7 +4076,7 @@ cmd_finish() {
     "last_reviewed_mode=$mode" \
     "last_reviewed_purpose=$purpose" \
     "last_reviewed_verdict=$verdict" \
-    "last_reviewed_skip_p3=$SKIP_P3" \
+    "last_reviewed_skip_p3=$policy" \
     "baseline_diff_lines=$base_diff_lines" \
     "baseline_diff_base_sha=$base_diff_base" \
     "dirty_since_step_back=$new_dsb" \
@@ -4193,6 +4174,7 @@ cmd_finish() {
     "standing_replays=" \
     "active_round_dir=$new_ar"
 
+  shown_cs="$new_cs"; policy_matches "$new_lcp" || shown_cs=0
   {
     printf 'VERDICT=%s\nPURPOSE=%s\nMODE=%s\nROUND=%s\nP0=%s\nP1=%s\nP2=%s\nP3=%s\n' \
       "$verdict" "$purpose" "$mode" "$n" "$c0" "$c1" "$c2" "$c3"
@@ -4210,7 +4192,7 @@ cmd_finish() {
     printf 'STOP_REQUIRED=%s\nSTOP_REASON=%s\n' "$stop_required" "$stop_reason"
     [ -n "$underlying_stop_reason" ] && printf 'UNDERLYING_STOP_REASON=%s\n' "$underlying_stop_reason"
     printf 'ROUNDS_IN_CYCLE=%s/%s\nCYCLES_IN_BRANCH=%s/%s\nCYCLES_STARTED=%s\nCYCLES_COMPLETED=%s\nDIRTY_SINCE_STEP_BACK=%s/%s\nSTEP_BACKS_DONE=%s/%s\nCLEAN_STREAK=%s\n' \
-      "$new_ric" "$MAX_ROUNDS" "$new_cycles_used" "$MAX_CYCLES" "$new_c_started" "$new_c_completed" "$new_dsb" "$ROUND_CAP" "$new_sbd" "$MAX_STEP_BACKS" "$new_cs"
+      "$new_ric" "$MAX_ROUNDS" "$new_cycles_used" "$MAX_CYCLES" "$new_c_started" "$new_c_completed" "$new_dsb" "$ROUND_CAP" "$new_sbd" "$MAX_STEP_BACKS" "$shown_cs"
     printf 'REVIEWED_HEAD=%s\nBASE_SHA=%s\nRESULT=%s\nRESULT_JSON=%s\nLEDGER=%s\n' \
       "$reviewed" "$rbase" "$d/review.md" "$res" "$LEDGER"
     if [ -n "$slot_chk" ]; then printf 'ABSENT_SLOTS=%s\n' "$slot_chk"; fi
@@ -4258,11 +4240,11 @@ cmd_ack_rules() {
   pp3=$(sget rules_pending_skip_p3); pmode=$(sget rules_pending_mode)
   ppurpose=$(sget rules_pending_purpose)
   ptf=$(sget rules_pending_tree_fp); phm=$(sget rules_pending_head_moves)
-  bind_standing_round "$pround" "$phead" "$pbase" "$pp3" "$phm" "$ptf"
+  bind_standing_round "$pround" "$phead" "$pbase" "${pp3##*:}" "$phm" "$ptf"
 
   head=$(git rev-parse HEAD) || die "ack-rules: cannot resolve HEAD"
   [ "$head" = "$phead" ] || die "ack-rules: HEAD mismatch"
-  [ "$SKIP_P3" = "$pp3" ] || die "ack-rules: CR_LOOP_SKIP_P3 mismatch"
+  policy_matches "$pp3" || die "ack-rules: $POLICY_ERR"
   if [ -n "$base_arg" ]; then
     bsha=$(git rev-parse --verify --quiet "$base_arg^{commit}") || die "ack-rules: --base '$base_arg' does not resolve"
     [ "$bsha" = "$pbase" ] || die "ack-rules: base mismatch"
@@ -4368,7 +4350,7 @@ cmd_downgrade_p1() {
     la_head=$(sget p1_appeal_last_head); la_base=$(sget p1_appeal_last_base_sha)
     la_p3=$(sget p1_appeal_last_skip_p3); la_tf=$(sget p1_appeal_last_tree_fp); la_hm=$(sget p1_appeal_last_head_moves)
     [ "$head" = "$la_head" ] || die "downgrade-p1: replay HEAD mismatch"
-    [ "$SKIP_P3" = "$la_p3" ] || die "downgrade-p1: replay CR_LOOP_SKIP_P3 mismatch"
+    policy_matches "$la_p3" || die "downgrade-p1: replay $POLICY_ERR"
     if [ -n "$base_arg" ]; then
       bsha=$(git rev-parse --verify --quiet "$base_arg^{commit}") || die "downgrade-p1: --base '$base_arg' does not resolve"
       [ "$bsha" = "$la_base" ] || die "downgrade-p1: replay base mismatch"
@@ -4416,7 +4398,7 @@ cmd_downgrade_p1() {
   pp3=$(sget p1_appeal_pending_skip_p3); pmode=$(sget p1_appeal_pending_mode)
   ppurpose=$(sget p1_appeal_pending_purpose)
   ptf=$(sget p1_appeal_pending_tree_fp); phm=$(sget p1_appeal_pending_head_moves)
-  bind_standing_round "$pround" "$phead" "$pbase" "$pp3" "$phm" "$ptf"
+  bind_standing_round "$pround" "$phead" "$pbase" "${pp3##*:}" "$phm" "$ptf"
   pother=$(sget p1_appeal_pending_other_classes)
   pro=$(sget p1_appeal_pending_rules_open); prfp=$(sget p1_appeal_pending_rules_fp)
   ppbch=$(sget p1_appeal_pending_prev_bch); ppbcb=$(sget p1_appeal_pending_prev_bcb)
@@ -4593,7 +4575,7 @@ cmd_accept_risk() {
     la_head=$(sget risk_last_accepted_head); la_base=$(sget risk_last_accepted_base_sha)
     la_p3=$(sget risk_last_accepted_skip_p3); la_tf=$(sget risk_last_accepted_tree_fp); la_hm=$(sget risk_last_accepted_head_moves)
     [ "$head" = "$la_head" ] || die "accept-risk: replay HEAD mismatch"
-    [ "$SKIP_P3" = "$la_p3" ] || die "accept-risk: replay CR_LOOP_SKIP_P3 mismatch"
+    policy_matches "$la_p3" || die "accept-risk: replay $POLICY_ERR"
     if [ -n "$base_arg" ]; then
       bsha=$(git rev-parse --verify --quiet "$base_arg^{commit}") || die "accept-risk: --base '$base_arg' does not resolve"
       [ "$bsha" = "$la_base" ] || die "accept-risk: replay base mismatch"
@@ -4642,7 +4624,7 @@ cmd_accept_risk() {
   rp3=$(sget risk_pending_skip_p3); rmode=$(sget risk_pending_mode)
   rpurpose=$(sget risk_pending_purpose)
   rtf=$(sget risk_pending_tree_fp); rhm=$(sget risk_pending_head_moves)
-  bind_standing_round "$rround" "$rhead" "$rbase" "$rp3" "$rhm" "$rtf"
+  bind_standing_round "$rround" "$rhead" "$rbase" "${rp3##*:}" "$rhm" "$rtf"
   rro=$(sget risk_pending_rules_open); rrfp=$(sget risk_pending_rules_fp)
   rpbch=$(sget risk_pending_prev_bch); rpbcb=$(sget risk_pending_prev_bcb)
   rpbcp=$(sget risk_pending_prev_bcp); rpbcr=$(sget risk_pending_prev_bcr)
@@ -4889,7 +4871,7 @@ cmd_adjudicate_scope() {
   dhead=$(sget dispute_pending_head); dbase=$(sget dispute_pending_base_sha)
   dp3=$(sget dispute_pending_skip_p3); dmode=$(sget dispute_pending_mode)
   dpurpose=$(sget dispute_pending_purpose); dtf=$(sget dispute_pending_tree_fp); dhm=$(sget dispute_pending_head_moves)
-  bind_standing_round "$dround" "$dhead" "$dbase" "$dp3" "$dhm" "$dtf"
+  bind_standing_round "$dround" "$dhead" "$dbase" "${dp3##*:}" "$dhm" "$dtf"
   dp0=$(sget dispute_pending_p0); dp1=$(sget dispute_pending_p1); dother=$(sget dispute_pending_other)
   dro=$(sget dispute_pending_rules_open); drfp=$(sget dispute_pending_rules_fp)
   dpbch=$(sget dispute_pending_prev_bch); dpbcb=$(sget dispute_pending_prev_bcb)
@@ -5576,7 +5558,7 @@ cmd_mark_converged() {
     _mc_rest=$(printf '%s\n' "$_mc_all" | grep -vE '^\?\? \.cr-loop-handoff-round-[0-9]+\.md$' | grep -v '^$')
     [ -z "$_mc_rest" ] || die "mark-converged --post-rebase-fast-pass: working tree is not clean"
     read_convergence
-    [ -n "$bch" ] && [ -n "$conv_head" ] && [ -n "$conv_base" ] || die "mark-converged --post-rebase-fast-pass: no valid prior convergence record exists"
+    [ -n "$bch" ] && [ -n "$conv_head" ] && [ -n "$conv_base" ] || die "mark-converged --post-rebase-fast-pass: no valid prior convergence record exists${CONV_ERR:+ ($CONV_ERR)}"
     [ -n "$base_sha" ] || die "mark-converged --post-rebase-fast-pass: --base <ref> is required"
     if [ "$(sget rel_rebased_in_8_0)" = "1" ]; then
       rel_tb=$(sget rel_target_base_sha)
@@ -5589,6 +5571,7 @@ cmd_mark_converged() {
     if [ "$PRFP_OK" != "1" ]; then
       die "mark-converged --post-rebase-fast-pass: refused ($PRFP_REASON${PRFP_DETAIL:+ — $PRFP_DETAIL}); run 1 full post-rebase-confirmation round"
     fi
+    if [ -n "$prh" ]; then bcp="$prp"; fi  # the prior evidence, a stricter record may lie behind it
     tx_dir="$STATE_DIR/tx-conv.$$"
     mkdir -p "$tx_dir" || die "cannot create $tx_dir"
     pre_short=$(git rev-parse --short "$conv_head" 2>/dev/null || printf '%s' "$conv_head")
@@ -5610,7 +5593,7 @@ cmd_mark_converged() {
       "dispute_pending_fp=" "dispute_pending_classes="
   elif [ "$post_rebase" -eq 1 ]; then
     read_convergence
-    [ -n "$bch" ] || die "mark-converged --post-rebase: no valid prior convergence record exists"
+    [ -n "$bch" ] || die "mark-converged --post-rebase: no valid prior convergence record exists${CONV_ERR:+ ($CONV_ERR)}"
     [ -n "$base_sha" ] || die "mark-converged --post-rebase: --base <ref> is required"
     if [ -n "$round_arg" ]; then
       rd=$(validate_round_dir "$round_arg"); rn=$(mget "$rd" round)
@@ -5631,7 +5614,8 @@ cmd_mark_converged() {
     fi
     [ "$(sget last_clean_head)" = "$head" ] || die "mark-converged --post-rebase: HEAD has no clean confirmation round"
     [ "$(sget last_clean_base_sha)" = "$base_sha" ] || die "mark-converged --post-rebase: base mismatch"
-    [ "$(sget last_clean_skip_p3)" = "$SKIP_P3" ] || die "mark-converged --post-rebase: SKIP_P3 mismatch"
+    lcp=$(sget last_clean_skip_p3)
+    policy_matches "$lcp" || die "mark-converged --post-rebase: $POLICY_ERR"
     [ "$(sget last_clean_mode)" = "full" ] || die "mark-converged --post-rebase: confirmation round must be full"
     # Idempotent replay if this exact post-rebase confirmation was already recorded.
     if [ -n "$prh" ] && [ "$prh" = "$head" ] && [ "$prb" = "$base_sha" ] && [ "$prr" = "$rn" ] && policy_matches "$prp"; then
@@ -5642,6 +5626,7 @@ cmd_mark_converged() {
     fi
     tx_dir="$STATE_DIR/tx-conv.$$"
     mkdir -p "$tx_dir" || die "cannot create $tx_dir"
+    case "$lcp" in ui-light-v1:*) bcp="$lcp" ;; esac  # not the tier of the prior convergence
     bch_short=$(git rev-parse --short "$bch" 2>/dev/null || printf '%s' "$bch")
     {
       cat "$LEDGER"
@@ -5664,16 +5649,17 @@ cmd_mark_converged() {
         "$head" "$prb" "$CYCLES_USED" "$MAX_CYCLES" "$C_STARTED" "$C_COMPLETED"
       return 0
     fi
-    closure_policy="$SKIP_P3"; closure_note=""
+    closure_policy=$(sget last_clean_skip_p3); closure_note=""
+    [ "$cs" -eq 0 ] || policy_matches "$closure_policy" || die "mark-converged: $POLICY_ERR"
     if routine_ready "$cs" "$base_sha"; then
-      closure_policy="routine-v1:$SKIP_P3"
+      case "$closure_policy" in ui-light-v1:*) ;; *) closure_policy="v1:$closure_policy" ;; esac
+      closure_policy="routine-$closure_policy"
       closure_note=", routine: $(sget routine_basis)"
     else
       [ "$cs" -ge 2 ] || die "mark-converged: requires clean_streak >= 2 (got $cs)"
       [ "$(sget last_clean_mode)" = "full" ] || die "mark-converged: second clean round must be full (got '$(sget last_clean_mode)')"
     fi
     [ "$(sget last_clean_head)" = "$head" ] || die "mark-converged: HEAD mismatch"
-    [ "$(sget last_clean_skip_p3)" = "$SKIP_P3" ] || die "mark-converged: SKIP_P3 mismatch"
     lcb=$(sget last_clean_base_sha)
     if [ -n "$base_sha" ]; then [ "$lcb" = "$base_sha" ] || die "mark-converged: --base mismatch"; fi
     # Idempotent replay if this exact base convergence was already recorded (never double-count cycles).
@@ -6227,7 +6213,7 @@ cmd_verify_final_gate() {
     conv_ok=1; post_reb=1
   fi
   if [ "$conv_ok" -ne 1 ]; then
-    printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=0\nREASON=no recorded convergence matches current HEAD/base/SKIP_P3 (run mark-converged or return to Step 3)\n' "$head" "$base_sha"
+    printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=0\nREASON=no recorded convergence matches current HEAD/base/SKIP_P3%s (run mark-converged or return to Step 3)\n' "$head" "$base_sha" "${CONV_ERR:+: $CONV_ERR}"
     exit 1
   fi
 
