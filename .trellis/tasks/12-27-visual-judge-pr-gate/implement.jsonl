@@ -1,0 +1,10 @@
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "One evaluator for all gates; reuse find_groups, reset, publication entries and the recovery stage table"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Flow record, group file, worktree state, hook and CR script must give the same answer"}
+{"file": "docs/agent-architecture.md", "reason": "Stage authority, trust boundary and recovery rules that the gate must extend"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Launch, bind, prepare and receipt contract"}
+{"file": "plugins/t3-workflow/references/workflow-state.schema.json", "reason": "Closed state shape that gets the optional visualGate section"}
+{"file": "plugins/t3-workflow/references/delivery.md", "reason": "Publication steps that gated tasks replace with the push command"}
+{"file": "plugins/t3-workflow/references/autonomous-mode-protocol.md", "reason": "record-decision, Checklist B and patrol contract"}
+{"file": "plugins/t3-workflow/references/standing-rules.md", "reason": "Categories and the refusal of visual waivers"}
+{"file": "plugins/t3-workflow/references/test-policy.schema.json", "reason": "Existing hook policy whose results must not change"}
+{"file": ".trellis/tasks/12-27-visual-judge-pr-gate/research/plans/review-ledger.md", "reason": "D1, D11 and D20 checks and the guards of D1 to D20"}

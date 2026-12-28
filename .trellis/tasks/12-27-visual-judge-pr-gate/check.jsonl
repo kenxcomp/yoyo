@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Verify that each enforcement point uses the evaluator result"}
+{"file": "docs/agent-architecture.md", "reason": "Verify that stage authority and the trust boundary still hold"}
+{"file": "plugins/t3-workflow/references/incident.md", "reason": "Verify the waiver pause and its exact option"}
+{"file": "plugins/t3-workflow/references/standing-rules.md", "reason": "Verify that no standing rule can approve a waiver under any category"}
+{"file": "plugins/t3-workflow/references/group-command.schema.json", "reason": "Verify that the closed schema is unchanged"}
+{"file": ".trellis/tasks/12-27-visual-judge-pr-gate/design.md", "reason": "Verify invariants I-1 to I-11 and the accepted limits"}
+{"file": ".trellis/tasks/12-27-visual-judge-pr-gate/research/plans/review-ledger.md", "reason": "Verify the implementation checks and the mandatory guards"}

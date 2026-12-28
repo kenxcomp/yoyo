@@ -45,7 +45,7 @@ python3 -B "$PANEL" batch --repo "$REPO_ROOT" --thread "$GROUP_SCOPE_ID" --task 
   --group "$GROUP_ID" --id "$BATCH_ID" --roles HOST --capabilities "$CAPS_JSON"
 ```
 Every grouped `t3-flow.py` write (`prepare`, `bind`, `consume`) MUST pass `--coordinator "$GROUP_SCOPE_ID" --group "$GROUP_ID" --dispatcher-thread "$DISPATCHER_THREAD_ID" --epoch "$EPOCH"`:
-- **Track 1 (Command-driven writes)**: `task.launch` initial `prepare`, `plan.approve` (`--approve-plan`), `task.resolve` / `task.steer` (`--resolution`) MUST additionally pass `--command-id "$COMMAND_ID"` pointing to a `claimed`/`permit_committed` command in the current `epoch`.
+- **Track 1 (Command-driven writes)**: `task.launch` initial `prepare`, `plan.approve` (`--approve-plan`), `task.resolve` / `task.steer` (`--resolution`) MUST additionally pass `--command-id "$COMMAND_ID"` pointing to a `claimed`/`permit_committed` command in the current `epoch`. If the payload of a `task.steer` or `task.resolve` is `{"visualGate": "required"}`, also pass `--visual-gate` (`<PLUGIN_ROOT>/references/visual-gate.md`).
 - **Track 2 (Event & silent-stage writes — NO Main-Window `--command-id` required)**:
   - **Initial `bind`** (unbound in-flight request) or idempotent replay of identical `(task, request, thread, run)`.
   - **`consume`** of an existing bound `(task, request, thread, run)` after bounded `t3_thread_read` verifies terminal `completed` + `idle` (and `receipts/result-*` sidecar if present).
@@ -81,13 +81,14 @@ For a task with a frozen `crossRepo` target, read `<PLUGIN_ROOT>/references/cros
    ```
    If `permitted == false` (`ACTIVE=0`), abort immediately with ZERO host calls and notify the Main Window.
    For a command with `authBasis == "standing-rule"`, run the same command **without `--session`**. On success, put the returned `auditId`, `ruleScope` and `category` in the English `summary` of its next `milestone`, for example `Standing rule applied: SA-… (project, product-fork).` A retry returns the same values. If it is rejected because a session became active, the Main Window must submit a new command under that session. A standing command never authorizes `pr.merge`.
-2. **Just-in-time `pr.merge` technical gate (`I-16`)**: before EVERY `pull_request_merge` call (both first attempt and crash recovery after `permit_committed`), read live `pull_request_read(include: ["checks","threads","comments"])` (including `baseBranch`/`baseRef`, `prUrl`, `prNumber`, `headSha`) and run:
+2. **Just-in-time `pr.merge` technical gate (`I-16`)**: before EVERY `pull_request_merge` call (both first attempt and crash recovery after `permit_committed`), read live `pull_request_read(include: ["checks","threads","comments"])` (including `baseBranch`/`baseRef`, `prUrl`, `prNumber`, `headSha`, plus `headRepository` as `owner/name` and `headBranch` of the PR source) and run:
    ```bash
    python3 -B "$FLOW" group verify-merge --group "$GROUP_ID" --command "$COMMAND_ID" \
      --dispatcher "$DISPATCHER_THREAD_ID" --epoch "$EPOCH" --pr-observation "$PR_OBS_JSON"
    ```
+   `pull_request_read` returns `repository` (the base) and `headBranch`, but no head repository. When the response has none, run `gh pr view NUMBER --repo OWNER/NAME --json headRepository,headRepositoryOwner,headRefName` and set `headRepository` to `headRepositoryOwner.login/headRepository.name`. Never use the base `repository` in its place, because a fork can have a branch of the same name. If the source cannot be read, leave the field out and keep the hold.
    - `reconciled_merged` → converge cleanly (lost-reply recovery).
-   - `hold` → do NOT merge; retain original `AD-xxx` audit and notify Main Window.
+   - `hold` → do NOT merge; retain original `AD-xxx` audit and notify Main Window. For a `visual_gate_*` or `pr_source_missing` reason relay `visualGateNext` unchanged. The Worker's prose is no evidence (`references/visual-gate.md`, section 6).
    - `merge` → execute `pull_request_merge` with exact `expectedHeadSha`.
 3. **Explicit cleanup & single `t3_thread_organize` (`I-12`, PF2)**: never auto-cleanup on PR creation. On `task.settle`:
    - Freeze `cleanupIntent` BEFORE `t3_thread_send`: `group freeze-cleanup ...` (message line 1 carries `[t3-cleanup:<GROUP_ID>:<COMMAND_ID>]`).

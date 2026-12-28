@@ -55,6 +55,15 @@ def is_absent(repo, coordinator, task):
     return False
 
 
+def peek(repo, coordinator, task):
+    """The checked record without its lock, for a caller that can already hold it. {} is a proven absence."""
+    if is_absent(repo, coordinator, task):
+        return {}
+    record = _load(_record_path(common(repo) / "t3-flow-v1", coordinator, task), coordinator, task)
+    require(record, "unsafe dispatch directory")
+    return record
+
+
 def read(repo, coordinator, task):
     """The record under its lock, or {} without one. It creates no directory and no lock file."""
     if is_absent(repo, coordinator, task):

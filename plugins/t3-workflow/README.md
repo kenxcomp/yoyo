@@ -188,6 +188,17 @@ python3 -B plugins/t3-workflow/scripts/t3-flow.py disk-audit
 
 It lists worktrees of finished tasks, registered and unexplained build outputs and, for information, large folders such as DerivedData and simulators. Add `--json` for scripts. See the [build output reference](references/build-outputs.md).
 
+### Visual fidelity gate
+
+A task that builds a screen from a locked design has to look like it. When the launch names a mockup, the task cannot finish, open a PR or merge until an independent Judge has compared captures of the real app with the design.
+
+- **Large windows count.** The plan names the sizes, states and themes to capture, and the rules for sizes that the design does not show. Desktop needs 1280x800 and 1800x1100.
+- **A verdict fits one state of the UI.** A later change to a file that can affect the screen makes it stale. Changes to docs or tests do not.
+- **Waivers are yours.** If a platform limit makes a fix impossible, you see the finding, both images and the cause, and decide. Autonomous mode can approve only small, localized deviations with proven evidence. Standing rules never can.
+- **Other tasks are unaffected.** Without a mockup nothing changes, and there is no switch that turns the gate off for a gated task.
+
+See the [visual gate reference](references/visual-gate.md) for commands and reason codes.
+
 ### T3 sidebar
 
 Coordinators stay pinned at top level. Their Dispatchers and Workers go into one shared, collapsible group named **Background · Dispatchers & Workers**, across all repositories. An idle Dispatcher settles itself, and a Worker is archived after its cleanup is verified. To sort existing threads, ask the coordinator to tidy the sidebar. It shows a plan first and leaves threads without a workflow record alone. See the [sidebar reference](references/sidebar.md).

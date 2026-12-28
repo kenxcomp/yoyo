@@ -143,7 +143,10 @@ def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
                 # Preserve retired Dispatchers & historical workers from a closed group on the same slot (C19).
                 prior_dispatchers = []
                 prior_workers = []
+                prior_visual = []
                 if group:
+                    from visualgate import gate
+                    prior_visual = gate.launched_with_gate(repo, group)
                     for d in (group.get("retiredDispatchers") or []):
                         if d and d not in prior_dispatchers:
                             prior_dispatchers.append(d)
@@ -171,6 +174,8 @@ def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
                     "tasks": {}, "commands": {}, "decisions": {}, "notifications": {},
                     "outbox": [], "consensus": [], "createdAt": now_iso(), "updatedAt": now_iso(),
                 })
+                if prior_visual:
+                    group["historicalVisualGates"] = prior_visual
                 action = "created"
             return {
                 "action": action, "groupId": group["groupId"], "groupScopeId": group["groupScopeId"],

@@ -28,6 +28,12 @@ recheck freshness and patch implementationAuthorized=true plus plan refs. Verify
 Return stage.completed. STOP before implementation."""
 
 
+VISUAL = ("Visual gate: follow references/visual-gate.md. A completion, publication and push of this task needs a fresh Judge PASS "
+          "or an approved waiver. Publish only with scripts/t3-visual-gate.py push.")
+VISUAL_LAUNCH = ("First run scripts/t3-visual-gate.py status and repeat it while it reports marker_missing. " + VISUAL +
+                 " Record the contract before stage2 readiness.")
+
+
 STANDING_FACTS = (
     "For decision.required also add decisionCategory (references/standing-rules.md section 1), decisionEffects ([] or "
     "any of human-credential, separate-task, pr-merge, destructive, production-release) and optionActions (one per "
@@ -42,7 +48,7 @@ def _pr_prefix_note(pr_prefix):
 
 
 def message(command, launch=None, resolution=None, *, group_id=None, pr_prefix="", render_version=1,
-            standing_facts=False):
+            standing_facts=False, visual=False):
     if command["op"] == "stage.resume":
         return (encode(command) + "\nFrom installed t3-branch-coordinator's real skill root, run "
                 'python3 -B ../../scripts/t3-flow.py context --request <request> --thread <your-id> '
@@ -57,6 +63,8 @@ def message(command, launch=None, resolution=None, *, group_id=None, pr_prefix="
             parts = [encode(command), boot_card, encode(launch), instruction]
             if pr_note:
                 parts.append(pr_note)
+            if visual:
+                parts.append(VISUAL_LAUNCH)
             parts.append(closing)
             return "\n".join(parts)
         plan_card = PLAN_V2 if render_version >= 2 else PLAN
@@ -70,8 +78,12 @@ def message(command, launch=None, resolution=None, *, group_id=None, pr_prefix="
         parts = [encode(command), boot_card, encode(launch), procedure]
         if pr_note:
             parts.append(pr_note)
+        if visual:
+            parts.append(VISUAL_LAUNCH)
         parts.append(closing)
         return "\n".join(parts)
+    if visual:
+        closing = VISUAL + "\n" + closing
     if resolution:
         return "\n".join((encode(command), "Continue this stage only. Recheck side effects first. "
                           "No expansion of authority.", resolution,
@@ -123,7 +135,7 @@ def receipt(command, *, group_id=None, render_version=1, standing_facts=False):
 
 
 def context_card(command, projection, *, critical=False, recovery=False, routine=False, group_id=None, pr_prefix="",
-                 render_version=1, standing_facts=False):
+                 render_version=1, standing_facts=False, visual=False):
     stage = command["stage"]
     text = (ROOT / "references" / f"stage{stage}.md").read_text(encoding="utf-8")
     if routine and stage == 3:
@@ -135,6 +147,9 @@ def context_card(command, projection, *, critical=False, recovery=False, routine
         text += "\nRequire a passed recovery test in verifiedTests as recovery:<test and evidence>."
     if pr_prefix and stage == 3:
         text += "\n" + _pr_prefix_note(pr_prefix)
+    if visual:
+        text += "\n" + VISUAL + (" Capture and judge the final commit before you report." if stage == 2 else
+                                 " After a CR commit refresh record-calibration, and capture and judge again if the gate is stale.")
     return "\n".join([
         encode(projection), f'CR_LOOP_TIER={command["tier"]}', text,
         receipt(command, group_id=group_id, render_version=render_version, standing_facts=standing_facts),

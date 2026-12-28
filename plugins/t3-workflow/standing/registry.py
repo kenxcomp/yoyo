@@ -13,6 +13,7 @@ _CATCH_ALL = "此类决策范围不固定，不能设置长期授权。"
 _EVERY_TIME = "此类操作影响重大，每次都需要确认。"
 _PR_MERGE = "平台暂时无法在合并瞬间保证目标分支，因此每次合并都需要确认。"
 _HUMAN = "需要本人处理，不能由长期授权代替。"
+_WAIVER = "每次视觉豁免都针对具体的截图和发现，需要单独确认。"
 
 
 def _on(label, *operations):
@@ -51,6 +52,8 @@ CATEGORIES = {
     "pr-auto-merge": _never("自动合并 PR", _PR_MERGE),
     "external-blocker-requires-human": _never("需要本人处理", _HUMAN),
 }
+# Decided only in the visual gate. It has a label and a reason, but no standing dossier can name it.
+OUTSIDE = {"visual-fidelity-waiver": _never("视觉还原豁免", _WAIVER)}
 
 CR_CATEGORIES = frozenset(
     name for name, item in CATEGORIES.items() if any(op[0] == "cr.command" for op in item.operations))
@@ -58,7 +61,7 @@ LOW_RISK_ONLY = frozenset({"low-risk-tech-confirm"})
 
 
 def _find(category):
-    return CATEGORIES.get(category) if isinstance(category, str) else None
+    return CATEGORIES.get(category) or OUTSIDE.get(category) if isinstance(category, str) else None
 
 
 def label(category):

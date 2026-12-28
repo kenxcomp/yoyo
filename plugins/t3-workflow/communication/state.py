@@ -147,7 +147,7 @@ def check_transition(record, stage):
     return state
 
 
-def verify_success(record, event):
+def verify_success(record, event, *, out=None):
     stage = event["stage"]
     final = record["direct"] or "standard" in record or stage == 3
     require(event["event"] == ("task.completed" if final else "stage.completed"),
@@ -201,6 +201,10 @@ def verify_success(record, event):
             require(meta["planCommitSha"] == head or
                     (not meta["hasTrellis"] and meta["planDocRef"] and not meta["planCommitSha"]),
                     "plan not bound to HEAD")
+    from visualgate.gate import accepted, require_open
+    visual = accepted(require_open(root, head, "publish" if final or stage == 2 else "plan", record))
+    if visual and out is not None:
+        out["visual"] = visual
     return state
 
 

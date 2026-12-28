@@ -116,7 +116,8 @@
               { "type": "object", "minProperties": 1 },
               { "type": "string", "minLength": 1 }
             ]
-          }
+          },
+          "visualWaiver": { "$ref": "#/$defs/visualWaiver" }
         }
       }
     },
@@ -159,7 +160,41 @@
           },
           "recommendedOption": { "type": "string", "minLength": 1 },
           "status": { "type": "string", "enum": ["pending", "resolved"] },
-          "dedupeKey": { "type": "string" }
+          "dedupeKey": { "type": "string" },
+          "evidence": { "type": "object", "additionalProperties": { "type": "string" } }
+        }
+      }
+    },
+    "refusedWaivers": {
+      "type": "array",
+      "description": "Visual waivers that this session refused. Absent before the first one.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "decidedAt", "threadId", "threadLink", "branch", "category", "riskLevel", "stage", "summary", "availableOptions", "recommendedChoice", "rationale", "dedupeKey", "evidence", "refusedAt", "reason", "next", "visualWaiver"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^RW-[0-9]{3,}$" },
+          "decidedAt": { "type": "string" },
+          "threadId": { "type": "string", "minLength": 1 },
+          "threadLink": { "type": "string", "minLength": 1 },
+          "branch": { "type": "string" },
+          "category": { "type": "string", "minLength": 1 },
+          "riskLevel": { "const": "high" },
+          "stage": { "type": "string" },
+          "summary": { "type": "string", "minLength": 1 },
+          "availableOptions": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "recommendedChoice": { "type": "string", "minLength": 1 },
+          "rationale": { "type": "string", "minLength": 1 },
+          "dedupeKey": { "type": "string", "pattern": "^vw-[0-9a-f]+$" },
+          "evidence": { "oneOf": [{"type": "object", "minProperties": 1}, {"type": "string", "minLength": 1}] },
+          "refusedAt": { "type": "string", "minLength": 1 },
+          "reason": { "type": "string", "minLength": 1 },
+          "next": { "type": "string", "enum": ["worker-fix", "queue-pending"] },
+          "visualWaiver": { "type": ["object", "null"], "description": "As submitted, also when it is incomplete" }
         }
       }
     },
@@ -215,6 +250,76 @@
         "stage": { "type": "string" },
         "status": { "type": "string", "minLength": 1 }
       }
+    },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "visualWaiver": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["request"],
+      "properties": {
+        "request": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["v", "gateId", "runTaskId", "fingerprint", "contractDigest", "captureDigest", "findings", "cause"],
+          "properties": {
+            "v": { "const": 1 },
+            "gateId": { "type": "string", "minLength": 1 },
+            "runTaskId": { "type": "string", "minLength": 1 },
+            "fingerprint": { "$ref": "#/$defs/sha256" },
+            "contractDigest": { "$ref": "#/$defs/sha256" },
+            "captureDigest": { "$ref": "#/$defs/sha256" },
+            "findings": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "cell", "dimension", "kind", "scope", "evidence", "before", "after"],
+                "properties": {
+                  "id": { "type": "string", "pattern": "^F[1-9][0-9]{0,3}$" },
+                  "cell": { "type": "string", "pattern": "\\S" },
+                  "dimension": { "enum": ["spacing", "theme"] },
+                  "kind": { "enum": ["spacing", "readability", "rendering"] },
+                  "scope": { "const": "localized" },
+                  "evidence": { "type": "string", "pattern": "\\S" },
+                  "before": { "$ref": "#/$defs/image" },
+                  "after": { "$ref": "#/$defs/image" }
+                }
+              },
+              "minItems": 1
+            },
+            "cause": {
+              "oneOf": [{"type": "object", "additionalProperties": false, "required": ["type", "summary", "framework", "version", "source"], "properties": {"type": {"const": "os-framework-limit"}, "summary": {"type": "string", "minLength": 1}, "framework": {"type": "string", "minLength": 1}, "version": {"type": "string", "minLength": 1}, "source": {"type": "string", "pattern": "^https://"}}}, {"type": "object", "additionalProperties": false, "required": ["type", "summary", "metric", "unit", "direction", "command", "conditions", "accepted", "faithful"], "properties": {"type": {"const": "performance-regression"}, "summary": {"type": "string", "minLength": 1}, "metric": {"type": "string", "minLength": 1}, "unit": {"type": "string", "minLength": 1}, "direction": {"enum": ["lower-is-better", "higher-is-better"]}, "command": {"type": "string", "minLength": 1}, "conditions": {"type": "string", "minLength": 1}, "accepted": {"type": "number", "exclusiveMinimum": 0}, "faithful": {"type": "number", "exclusiveMinimum": 0}}}]
+            }
+          }
+        },
+        "sourceCopy": { "$ref": "#/$defs/image" },
+        "applicability": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["finding", "passage", "restrictedBehavior", "versionStatement", "explanation", "assessment"],
+            "properties": {
+              "finding": { "type": "string", "minLength": 1 },
+              "passage": { "type": "string", "minLength": 1 },
+              "restrictedBehavior": { "type": "string", "minLength": 1 },
+              "versionStatement": { "type": "string", "minLength": 1 },
+              "explanation": { "type": "string", "minLength": 1 },
+              "assessment": { "const": "confirmed" }
+            }
+          }
+        }
+      },
+      "description": "An approved visual waiver. See visual-gate.md, section 7."
     }
   }
 }

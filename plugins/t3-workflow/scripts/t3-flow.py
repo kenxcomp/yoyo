@@ -17,6 +17,7 @@ from communication.store import Busy, transaction
 from observability import record
 from policy import dispatch, routing, standard, tdd
 from policy.preferences import read_preferences
+from visualgate import gate, waiver
 
 
 def read(path):
@@ -50,6 +51,10 @@ def parser():
             choices = c.add_mutually_exclusive_group()
             choices.add_argument("--approve-plan", action="store_true")
             choices.add_argument("--resolution", help="file with confirmed recovery instructions")
+            c.add_argument("--visual-gate", action="store_true", help="activate the visual gate with this resolution")
+            c.add_argument("--visual-approval", help="ungrouped waiver approval: user-confirmed or an AD- entry")
+            c.add_argument("--pause-event", help="received decision.required event JSON of the waiver pause")
+            c.add_argument("--visual-session", help="autonomous session of the AD- entry")
         else:
             c.add_argument("--thread", required=True)
             c.add_argument("--run", required=True)
@@ -192,7 +197,8 @@ def worker(root, args, head, current):
                                       routine=r.get("routine", False), group_id=r.get("groupId"),
                                       pr_prefix=pr_prefix,
                                       render_version=int(r.get("dispatchRenderVersion") or 1),
-                                      standing_facts=bool(r.get("standingFactsCard")))
+                                      standing_facts=bool(r.get("standingFactsCard")),
+                                      visual=bool(r.get("visualGate")))
             measure(r, "script", "in", card, role="host")
             return card
         if group_id and args.op == "result":
@@ -320,6 +326,7 @@ def worker(root, args, head, current):
             require(meta.get("publishAuthorized") is True, "task is not publishAuthorized")
             require(cr.get("publishStatus") == "published", "crState.publishStatus is not published")
             pr_url = continuation.validate_pr_url(cr.get("prUrl"))
+            gate.require_open(root, head, "publish", r)
             pub_res = continuation.publish_pr_milestone(
                 root, group_id=group_id, group_scope_id=scope_coord, task_id=task,
                 request_id=args.request, worker_thread=args.thread, stage=cmd["stage"],
@@ -347,6 +354,7 @@ def worker(root, args, head, current):
                 event.update(event="task.completed" if final else "stage.completed", evidenceRef=ref)
                 state.verify_success(r, event)
             validate("event", event)
+            waiver.check_pause(event.get("options", []))
             if group_id:
                 pub_pr = continuation.published_pr_url(current) if event["event"] == "task.completed" else None
                 if args.human_direct:
@@ -464,7 +472,10 @@ def coordinator(root, args, r, event, *, group=None, launch_obj=None, resolution
                                    launch=launch, fresh_context=args.fresh_context,
                                    retry=args.retry, approve=args.approve_plan, channel=args.channel,
                                    resolution=res_txt, group=group, authorized_by=authorized_by,
-                                   legacy_plan_confirmed=legacy_plan_confirmed)
+                                   legacy_plan_confirmed=legacy_plan_confirmed,
+                                   command_id=args.command_id, activate=args.visual_gate,
+                                   approval=dict(approval=args.visual_approval, session=args.visual_session,
+                                                 pause_event=args.pause_event))
         if route:
             r.update(route)
         r["attempt"] = r.get("attempt", 0) + 1 if args.retry else 1
@@ -502,6 +513,23 @@ def observe(args, r, result, event):
         measure(r, "result", "in", event, outcome=outcome)
 
 
+def check_activation(root, args, record, group=None):
+    """--visual-gate and the payload of the claimed command must agree before anything is changed."""
+    wanted = args.visual_gate
+    held = record.get("event") in ("decision.required", "failed", "blocked")
+    require(not wanted or (args.resolution and (record.get("visualGate") if args.retry else held)),
+            "visual_gate_stage: --visual-gate needs --resolution for a held stage")
+    if group is None or not args.resolution:
+        return
+    command_id = args.command_id or (record.get("authorizedBy") or {}).get("commandId")
+    payload = group_commands.load_verified_frozen_command(
+        root, group["groupId"], command_id, group["commands"][command_id]["digest"]).get("payload")
+    require(not wanted or payload == gate.ACTIVATION,
+            'visual_gate_payload_required: --visual-gate needs the command payload {"visualGate": "required"}')
+    require(wanted or not (isinstance(payload, dict) and "visualGate" in payload),
+            "visual_gate_flag_required: this command activates the visual gate, repeat prepare with --visual-gate")
+
+
 def _run_fenced_flow(root, args):
     """Enforce global lock order group.lock -> task.lock and dual-track write fence (I-1, I-10)."""
     if args.op == "status":
@@ -526,6 +554,8 @@ def _run_fenced_flow(root, args):
         with transaction(root, args.coordinator, args.task, write=True) as r:
             require(r.get("version") != 2,
                     "grouped v2 task requires --group, --dispatcher-thread, and --epoch")
+            if args.op == "prepare":
+                check_activation(root, args, r)
             event = read_result(args, r) if args.op == "consume" else None
             result = coordinator(root, args, r, event)
         observe(args, r, result, event)
@@ -563,6 +593,8 @@ def _run_fenced_flow(root, args):
                 event=event, channel=getattr(args, "channel", None),
                 out_meta=fence_meta,
             )
+            if args.op == "prepare":
+                check_activation(root, args, r, live_group)
             result = coordinator(root, args, r, event, group=live_group,
                                  launch_obj=launch_obj, resolution_text=resolution_text,
                                  authorized_by=fence_meta.get("authorizedBy"),

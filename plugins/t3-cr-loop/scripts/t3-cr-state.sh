@@ -6250,6 +6250,27 @@ cmd_verify_final_gate() {
     fi
   fi
 
+  # 6. A worktree with a visual gate marker needs the answer of t3-workflow. Without an answer the gate stays closed.
+  if [ -n "$wf_gdir" ] && { [ -e "$wf_gdir/t3-visual-gate.json" ] || [ -L "$wf_gdir/t3-visual-gate.json" ]; }; then
+    vg_text=""
+    for vg_cli in "$HERE/../../t3-workflow/scripts/t3-visual-gate.py" \
+                  "${HOME:-}/.agents/skills/t3-branch-coordinator/../../scripts/t3-visual-gate.py"; do
+      [ -f "$vg_cli" ] || continue
+      vg_text=$(python3 -B "$vg_cli" check --text --phase publish --commit "$head" 9>&- 2>/dev/null </dev/null)
+      break
+    done
+    case "$vg_text" in
+      "visual gate pass:"*|"visual gate waived:"*|"visual gate not_required:"*) ;;
+      *)
+        case "$vg_text" in
+          "visual gate "*) ;;
+          *) vg_text="visual gate invalid: evaluator_unavailable; next: install the matching t3-workflow plugin beside t3-cr-loop" ;;
+        esac
+        printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=1\nREASON=%s\n' "$head" "$base_sha" "$vg_text"
+        exit 1 ;;
+    esac
+  fi
+
   printf 'FINAL_GATE_OK=1\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nDIFF_CHECK=clean\nCONVERGENCE_RECORDED=1\nPOST_REBASE_CONFIRMED=%s\n' \
     "$head" "$base_sha" "$post_reb"
   if [ "$post_reb" -eq 1 ] && [ "$prr" = "fast-pass" ]; then
