@@ -176,6 +176,18 @@ With several coordinators running, their questions are spread over several threa
 
 PR merges, releases and other irreversible steps need a fresh answer that names the number. Mockups, model settings and secrets stay in the coordinator thread. In autonomous mode only opened and merged PRs, finished tasks, the end of the session and real external blockers reach Kerrigan. Handoffs and peer inquiries still go directly from coordinator to coordinator. See the [Kerrigan reference](references/kerrigan.md).
 
+### Build outputs and disk audit
+
+Builds of a task leave gigabytes behind. With the test-gate hook installed, folders that `xcodebuild`, `swift build` and build scripts name on the command line are registered for the task. A missing `-derivedDataPath` gives a hint with a folder to use, and no command is ever changed or blocked for it. When a coordinated task is wrapped up, its receipt is compared with these folders and the disk. If something is missing, the Worker corrects its report before the task is settled.
+
+To see what is left over on this machine, run the audit. It works in any folder, deletes nothing and starts no Git command:
+
+```bash
+python3 -B plugins/t3-workflow/scripts/t3-flow.py disk-audit
+```
+
+It lists worktrees of finished tasks, registered and unexplained build outputs and, for information, large folders such as DerivedData and simulators. Add `--json` for scripts. See the [build output reference](references/build-outputs.md).
+
 ### Visual fidelity gate
 
 A task that builds a screen from a locked design has to look like it. When the launch names a mockup, the task cannot finish, open a PR or merge until an independent Judge has compared captures of the real app with the design.

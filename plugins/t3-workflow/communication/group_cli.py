@@ -163,6 +163,9 @@ def register_group_parser(commands):
     c.add_argument("--status", required=True)
     c.add_argument("--idle", action="store_true")
     c.add_argument("--confirm-organized", action="store_true")
+    c.add_argument("--extend-correction", action="store_true",
+                   help="open one more correction after the user has decided (needs --evidence)")
+    c.add_argument("--evidence", help="reference to the decision of the user")
 
     for _sub_name in ("remote-state", "task-state"):
         c = sub.add_parser(_sub_name)
@@ -412,11 +415,14 @@ def dispatch_group(root, args):
             }) + "\n")
         return res
     if op == "settle-cleanup":
+        evidence = (args.evidence or "").strip() or None
+        require(bool(args.extend_correction) == bool(evidence), "--extend-correction and --evidence belong together")
+        require(not (evidence and args.confirm_organized), "--extend-correction does not confirm a settlement")
         return group_commands.settle_cleanup(
             root, group_id=args.group, command_id=args.command, task_id=args.task,
             dispatcher_thread=args.dispatcher, epoch=args.epoch,
             run_id=args.run, run_status=args.status, run_idle=args.idle,
-            confirm_organized=args.confirm_organized,
+            confirm_organized=args.confirm_organized, extension_evidence=evidence,
         )
     if op in ("remote-state", "task-state"):
         return group_commands.set_remote_task_state(

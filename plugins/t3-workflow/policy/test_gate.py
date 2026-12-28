@@ -4,6 +4,7 @@ multi-harness PreToolUse hooks and idempotent hook installer.
 """
 from datetime import datetime, timedelta, timezone
 import errno
+import functools
 import hashlib
 import json
 import os
@@ -2573,6 +2574,34 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, 
     )
 
 
+# The keywords of buildoutputs.detect. The hook loads that package only for a command with one of them.
+BUILD_KEYWORDS = ("xcodebuild", "-derivedDataPath", "--build-path", "--scratch-path", "--output-dir")
+
+
+def _build_segments(command, cwd, places, ctx_for):
+    """What the build output observer reads of a command text or a list of arguments. It has its own reader, because
+    `expand_commands` also finds what only might run."""
+    from buildoutputs import shell
+    peel = functools.partial(invocation_error.peel_command_wrappers, peel_xcrun_exec_flags=True)
+    found = []
+    for words, directory, is_certain in shell.read(command, os.path.abspath(cwd), peel):
+        # Without a proven directory, it can belong to the task of each place that the gate has found.
+        cwds = places if directory is None else [Path(directory).resolve()]
+        found.append({"words": words, "directory": directory, "isCertain": is_certain, "cwds": cwds,
+                      "contexts": [ctx_for(place) for place in cwds]})
+    return found
+
+
+def _places(expanded, cwd):
+    return list(dict.fromkeys([Path(cwd).resolve(), *(place for entry in expanded for place in entry[0])]))
+
+
+def build_segments(argv, cwd):
+    """What the build output observer reads from a process that starts without a shell."""
+    return _build_segments(argv, cwd, _places(expand_commands(shlex.join(argv), cwd), cwd),
+                           functools.cache(discover_context))
+
+
 def evaluate_command(command, cwd, trace=None):
     """Evaluate EVERY expanded segment against ALL its candidate worktree contexts."""
     expanded = expand_commands(command, cwd, trace=trace)
@@ -2586,6 +2615,14 @@ def evaluate_command(command, cwd, trace=None):
             if trace and found:
                 trace.seen[str(path_obj.expanduser().resolve())] = (found[0], ctx_cache[key])
         return ctx_cache[key]
+
+    # Only for the build output observer. Callers remove this key from what they print.
+    builds = {}
+    if any(word in command for word in BUILD_KEYWORDS):
+        try:
+            builds["buildSegments"] = _build_segments(command, cwd, _places(expanded, cwd), ctx_for)
+        except Exception:   # What only the observer reads never changes the decision.
+            pass
 
     best_allowed = None
     governed_worktrees = []
@@ -2616,7 +2653,7 @@ def evaluate_command(command, cwd, trace=None):
     if best_allowed is not None:
         best_allowed["governedWorktrees"] = governed_worktrees
         best_allowed["fullSuiteCount"] = full_invocation_count
-        return best_allowed
+        return {**best_allowed, **builds}
 
     if not any_governed:
         init_ctx = ctx_for(Path(cwd))
@@ -2635,6 +2672,7 @@ def evaluate_command(command, cwd, trace=None):
                 "suiteKey": command_hash(command),
                 "governedWorktrees": [str(init_ctx["info"]["worktreeRoot"])],
                 "context": init_ctx,
+                **builds,
             }
 
     return {
@@ -2644,6 +2682,7 @@ def evaluate_command(command, cwd, trace=None):
         "tier": "non-test",
         "reason": "No active Yoyo workflow state governs this workspace.",
         "governedWorktrees": [],
+        **builds,
     }
 
 
@@ -3460,12 +3499,16 @@ def parse_hook_stdin(raw_text, harness="auto"):
     return {"harness": harness, "command": None, "cwd": cwd}
 
 
-def format_hook_response(harness, allowed, block_message=""):
+def format_hook_response(harness, allowed, block_message="", notice=None):
     """Return (exit_code, stdout_text, stderr_text) for the target harness.
 
     Pass-through (allowed=True) NEVER emits explicit auto-approval overrides so normal
-    interactive permission prompts are preserved on all harnesses.
+    interactive permission prompts are preserved on all harnesses. A notice for an allowed command
+    adds context without a decision. Antigravity has no known channel for it.
     """
+    if allowed and notice and harness != "antigravity":
+        payload = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": notice}}
+        return 0, json.dumps(payload, ensure_ascii=False), ""
     if harness == "antigravity":
         if allowed:
             return 0, "{}", ""

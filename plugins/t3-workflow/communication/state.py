@@ -38,7 +38,11 @@ def workflow(root, *args):
 
 
 def fingerprint(state):
-    return digest({k: v for k, v in state.items() if k not in ("updatedAt", "testGate")})
+    kept = {k: v for k, v in state.items() if k not in ("updatedAt", "testGate", "buildRootId")}
+    # An active row of the hook is a pure observation. Every decision about it removes `source` or ends `active`.
+    rows = [row for row in state["ownership"]["buildOutputs"]
+            if not (row.get("source") == "hook" and row["disposition"] == "active")]
+    return digest({**kept, "ownership": {**state["ownership"], "buildOutputs": rows}})
 
 
 def plan_guard(root, current):
@@ -228,7 +232,7 @@ def project(state, role, *, wake=None):
     if wake is not None:
         data["coordinatorThreadId"] = wake
     data["buildOutputs"] = [b["path"] for b in state["ownership"]["buildOutputs"]
-                            if b["disposition"] != "cleaned"]
+                            if b["disposition"] != "cleaned" and b.get("class") != "evidence"]
     data["testScope"] = (state.get("testGate") or {}).get("scope", "focused-only")
     if role == "stage3":
         data["crFocusNotes"] = state["planCalibration"]["crFocusNotes"]

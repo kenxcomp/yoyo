@@ -368,10 +368,14 @@ class Activation(VisualGroup):
 
     def assert_baseline_recalibration(self):
         current = self.statefile().read_bytes()
+        # The baseline is older than this key of the build outputs, and refuses a state that has it.
+        state = json.loads(current)
+        state.pop("buildRootId", None)
+        self.statefile().write_text(json.dumps(state))
         body = dict(status="passed", alignmentSummary="Aligned", verifiedTests=["unit tests"])
         before = self.success(self.wf("record-calibration", root=self.legacy(), body=body))
         expected = json.loads(self.statefile().read_text())
-        self.statefile().write_bytes(current)
+        self.statefile().write_text(json.dumps(state))
         after = self.success(self.wf("record-calibration", body=body))
         actual = json.loads(self.statefile().read_text())
         self.assertEqual(after.stdout, before.stdout)

@@ -14,7 +14,12 @@
 #   upsert-delegate (--json STR | --file JSON)                  (merge/update ownership.allDelegates[], preserving identity)
 #   upsert-replay (--json STR | --file JSON)                    (add/update ownership.replaySlots[])
 #   upsert-simulator (--json STR | --file JSON)                 (add/update ownership.simulators[] keyed by hostId+udid)
-#   upsert-build-output (--json STR | --file JSON)              (add/update ownership.buildOutputs[])
+#   upsert-build-output (--json STR | --file JSON) [--reopen | --if-absent] [--expect-created-at TIME --expect-build-root-id ID|none]
+#                                                               (add/merge ownership.buildOutputs[] by resolved path, in every
+#                                                                row of that path. --if-absent: add only. --expect-*: only to the
+#                                                                expected state, required with --if-absent)
+#   ensure-build-root-id --expect-created-at TIME --expect-build-root-id ID|none
+#                                                               (give a state of an older version its buildRootId)
 #   compute-red-tree (--paths P1,P2 | --paths-file F | --paths-null-file F) [--rev REF]
 #                                                               (read-only: exact-byte literal-pathspec HEAD blob hash)
 #   record-calibration (--file JSON | --json STR) [--allow-dirty]
@@ -26,6 +31,8 @@
 #                                                               (written only by t3-visual-gate.py, see references/visual-gate.md)
 #   check-stage-ready --for (stage2|stage3|cleanup)             (read-only: single-snapshot preflight gate; 0=ready, 1=not ready, 2=error)
 #   reset --confirm [--force]                                   (archive/remove state file)
+#
+# T3_WF_LOCK_WAIT_MS=N limits the wait for the state lock. After that, the exit code is 75.
 #
 # Compatible with macOS bash 3.2 + Perl core JSON::PP.
 
@@ -79,13 +86,23 @@ check_target_safe() {
 with_state_lock() {
   resolve_paths
   check_target_safe "$LOCK_FILE"
-  exec perl -MFcntl=:flock,O_RDWR,O_CREAT,F_SETFD -MPOSIX=dup2 -e '
+  exec perl -MFcntl=:flock,O_RDWR,O_CREAT,F_SETFD -MPOSIX=dup2 -MTime::HiRes=time,sleep -e '
     my $lf = shift @ARGV;
     my $o_nofollow = eval { Fcntl::O_NOFOLLOW() } || 0;
     if (-l $lf || -d $lf) { print STDERR "t3-workflow-state: refusing symlink/directory lockfile $lf\n"; exit 2; }
     sysopen(my $l, $lf, O_RDWR | O_CREAT | $o_nofollow, 0600)
       or do { print STDERR "t3-workflow-state: cannot open lock $lf: $!\n"; exit 2 };
     if (!-f $l) { close $l; print STDERR "t3-workflow-state: lockfile is not a regular file: $lf\n"; exit 2; }
+    my $wait = $ENV{T3_WF_LOCK_WAIT_MS};
+    if (defined $wait && length $wait) {
+      if ($wait !~ /\A[0-9]{1,9}\z/) { print STDERR "t3-workflow-state: invalid T3_WF_LOCK_WAIT_MS\n"; exit 2; }
+      my $deadline = time() + $wait / 1000;
+      until (flock($l, LOCK_EX | LOCK_NB)) {
+        if (!$!{EWOULDBLOCK} && !$!{EINTR}) { print STDERR "t3-workflow-state: flock failed on $lf: $!\n"; exit 2; }
+        if (time() >= $deadline) { print STDERR "t3-workflow-state: the state lock is busy\n"; exit 75; }
+        sleep(0.02);
+      }
+    }
     flock($l, LOCK_EX) or do { print STDERR "t3-workflow-state: flock failed on $lf: $!\n"; exit 2 };
     if (fileno($l) != 9) { defined POSIX::dup2(fileno($l), 9) or do { print STDERR "t3-workflow-state: dup2: $!\n"; exit 2 } }
     open(my $nine, "+<&=", 9) or do { print STDERR "t3-workflow-state: fd 9: $!\n"; exit 2 };
@@ -297,6 +314,8 @@ run_state_perl() {
     my %VALID_SIM_DISP = map { $_ => 1 } qw(active closed deleted retained);
     my %VALID_BO_KIND = map { $_ => 1 } qw(derived-data test-output other);
     my %VALID_BO_DISP = map { $_ => 1 } qw(active cleaned retained);
+    my %VALID_BO_CLASS = map { $_ => 1 } qw(cache evidence);
+    my @BO_OPTIONAL = qw(class platform role source);
     my %VALID_TG_SCOPE   = map { $_ => 1 } qw(focused-only final-gate);
     my %VALID_TG_PURPOSE = map { $_ => 1 } qw(stage3-final stage2-final direct-final standard-final override);
     my %VALID_TG_TIER    = map { $_ => 1 } qw(task-full repo-wide);
@@ -537,12 +556,25 @@ run_state_perl() {
 
     my $validate_bo_ast = sub {
       my ($n, $w) = @_;
-      my $h = $req_obj_keys->($n, $w, [qw(path kind disposition)]);
+      my $h = $req_obj_keys->($n, $w, [qw(path kind disposition)], \@BO_OPTIONAL);
       $req_nonempty_str->($h->{path}, "$w.path");
       my $kd = $req_str->($h->{kind}, "$w.kind");
       fail2("invalid $w.kind '\''$kd'\''") unless $VALID_BO_KIND{$kd};
       my $dp = $req_str->($h->{disposition}, "$w.disposition");
       fail2("invalid $w.disposition '\''$dp'\''") unless $VALID_BO_DISP{$dp};
+      if (exists $h->{class}) {
+        my $cl = $req_str->($h->{class}, "$w.class");
+        fail2("invalid $w.class '\''$cl'\''") unless $VALID_BO_CLASS{$cl};
+      }
+      fail2("$w.platform and $w.role must be given together") if exists $h->{platform} != exists $h->{role};
+      for my $k (grep { exists $h->{$_} } qw(platform role)) {
+        my $slug = $req_str->($h->{$k}, "$w.$k");
+        fail2("invalid $w.$k '\''$slug'\''") unless $slug =~ /\A[a-z0-9][a-z0-9-]{0,47}\z/;
+      }
+      if (exists $h->{source}) {
+        my $sr = $req_str->($h->{source}, "$w.source");
+        fail2("invalid $w.source '\''$sr'\''") unless $sr eq "hook";
+      }
     };
 
     my $validate_test_gate_ast = sub {
@@ -725,7 +757,7 @@ run_state_perl() {
       fail2("state must be a JSON object") unless defined($ast) && $ast->[0] eq "obj";
       my $s = $ast->[1];
       my @core = qw(schemaVersion worktreeRoot gitCommonDir taskBranch stage createdAt updatedAt taskMeta mergeState planCalibration crState ownership);
-      my %allowed = map { $_ => 1 } (@core, "testGate", "visualGate");
+      my %allowed = map { $_ => 1 } (@core, "testGate", "buildRootId", "visualGate");
       for my $k (@core) { fail2("state.$k is required") unless exists $s->{$k}; }
       for my $k (keys %$s) { fail2("unknown key state.$k") unless $allowed{$k}; }
       if (!exists $s->{testGate}) {
@@ -739,6 +771,10 @@ run_state_perl() {
       $req_nonempty_str->($s->{taskBranch}, "taskBranch");
       $req_nonempty_str->($s->{createdAt}, "createdAt");
       $req_nonempty_str->($s->{updatedAt}, "updatedAt");
+      if (exists $s->{buildRootId}) {
+        fail2("buildRootId must be 32 hexadecimal digits")
+          unless $req_str->($s->{buildRootId}, "buildRootId") =~ /\A[0-9a-f]{32}\z/;
+      }
       my $st = $req_str->($s->{stage}, "stage");
       fail2("invalid stage '\''$st'\''") unless $VALID_STAGE{$st};
 
@@ -801,10 +837,65 @@ run_state_perl() {
       }
     };
 
+    my $new_build_root_id = sub {
+      open(my $fh, "<:raw", "/dev/urandom") or fail2("cannot open /dev/urandom: $!");
+      my $got = read($fh, my $bytes, 16);
+      close $fh;
+      fail2("cannot read /dev/urandom") unless defined($got) && $got == 16;
+      return $S->(unpack("H*", $bytes));
+    };
+
+    # Resolve the part of a path that exists and normalize the rest, like os.path.realpath in Python.
+    my $canonical = sub {
+      my ($path, $folder) = map { Encode::encode("UTF-8", $_) } @_;
+      $path = "$folder/$path" unless $path =~ m{\A/};
+      my ($found, $links, @rest) = ("", 0, split(m{/}, $path));
+      while (@rest) {
+        my $name = shift @rest;
+        next if $name eq "" || $name eq ".";
+        if ($name eq "..") { $found =~ s{/[^/]*\z}{}; next; }
+        my $target = $links < 64 ? readlink("$found/$name") : undef;
+        if (defined $target) {
+          $links++;
+          $found = "" if $target =~ m{\A/};
+          unshift @rest, split(m{/}, $target);
+          next;
+        }
+        $found .= "/$name";
+      }
+      return length($found) ? $found : "/";
+    };
+
+    # The ID of the managed root that holds a canonical path, "" directly below the folder of all roots, or undef.
+    my $build_root_of = sub {
+      my ($path) = @_;
+      my $home = $dec_utf8->($ENV{HOME} || (getpwuid($<))[7]);
+      my $base = $canonical->("$home/.t3/scratch/build/v1", "/");
+      return undef unless "$path/" =~ m{\A\Q$base\E/(.*)\z}s;
+      my (undef, $id) = split(m{/}, $1);
+      return defined($id) ? $id : "";
+    };
+
+    my $check_expected_state = sub {
+      my ($st_file, $ast, $created, $id) = @_;
+      my $s = $ast->[1];
+      fail2("the state is cleaned up") if $s->{stage}[1] eq "cleaned-up";
+      my $current = exists $s->{buildRootId} ? $s->{buildRootId}[1] : "none";
+      fail2("the state is not the expected one") unless $s->{createdAt}[1] eq $dec_utf8->($created) && $current eq $id;
+      # The start of a cleanup leaves this mark under the lock that this process holds (buildoutputs/register.py).
+      (my $mark = $st_file) =~ s{[^/]+\z}{t3-build-cleanup.json};
+      return unless -e $mark || -l $mark;
+      my $m = $read_typed_file->($mark, "cleanup mark")->[1];
+      my $marked = $m->{buildRootId}[0] eq "str" ? $m->{buildRootId}[1] : "none";
+      fail2("the cleanup of this worktree has started") if $m->{createdAt}[1] eq $s->{createdAt}[1] && $marked eq $current;
+    };
+
     my $merge_patch = sub {
       my ($ast, $patch_ast, $is_init) = @_;
       fail2("patch payload must be a JSON object") unless $patch_ast->[0] eq "obj";
       my $p = $patch_ast->[1];
+      # A new state always gets its own ID.
+      delete $p->{buildRootId} if $is_init;
       my %allowed = map { $_ => 1 } qw(stage taskMeta mergeState crState);
       for my $k (keys %$p) {
         if ($k eq "planCalibration") {
@@ -957,6 +1048,7 @@ run_state_perl() {
         my $patch = $read_typed_file->($in_file, "init input");
         $merge_patch->($ast, $patch, 1);
       }
+      $ast->[1]{buildRootId} = $new_build_root_id->();
       $validate_state_ast->($ast);
       my $marker = dirname($st_file) . "/t3-visual-gate.json";
       if ($marker_state eq "gated") {
@@ -1319,22 +1411,93 @@ run_state_perl() {
     }
 
     if ($op eq "upsert-build-output") {
-      my ($st_file, $in_file, $wt_raw, $branch_raw, $now) = @ARGV;
+      my ($st_file, $in_file, $wt_raw, $branch_raw, $now, $mode, $exp_created, $exp_id) = @ARGV;
       my ($wt, $branch) = ($dec_utf8->($wt_raw), $dec_utf8->($branch_raw));
       my $ast = $read_typed_file->($st_file, "state");
       $validate_state_ast->($ast);
       $check_identity->($ast, $wt, $branch, 0);
       my $rec_ast = $read_typed_file->($in_file, "build output record");
       $validate_bo_ast->($rec_ast, "buildOutput");
-      my $path = $rec_ast->[1]{path}[1];
+      my $rec = $rec_ast->[1];
+      # Stored rows of an older version may be relative and stay readable.
+      fail2("buildOutput.path must be absolute") unless $rec->{path}[1] =~ m{\A/};
+      fail2("buildOutput.source is written only by the hook") if exists $rec->{source};
+      my $wants_active = $rec->{disposition}[1] eq "active";
+      fail2("--reopen requires the disposition active") if $mode eq "reopen" && !$wants_active;
+      $check_expected_state->($st_file, $ast, $exp_created, $exp_id) if length($exp_created);
+
       my $list = $ast->[1]{ownership}[1]{buildOutputs}[1];
-      my $idx = -1;
-      for my $i (0 .. $#$list) { if ($list->[$i][1]{path}[1] eq $path) { $idx = $i; last; } }
-      if ($idx >= 0) { $list->[$idx] = $rec_ast; } else { push @$list, $rec_ast; }
-      $ast->[1]{updatedAt} = $S->($now);
+      my $path = $canonical->($rec->{path}[1], $wt);
+      my $own_id = exists $ast->[1]{buildRootId} ? $ast->[1]{buildRootId}[1] : "";
+      my $root_id = $build_root_of->($path);
+      my $foreign = defined($root_id) && !(length($own_id) && $root_id eq $own_id);
+      my @match = grep { $canonical->($list->[$_][1]{path}[1], $wt) eq $path } 0 .. $#$list;
+      my $done = sub {
+        my ($result) = @_;
+        if ($result ne "unchanged" && $result ne "preserved") {
+          $ast->[1]{updatedAt} = $S->($now);
+          $validate_state_ast->($ast);
+          $commit_ast_atomically->($st_file, $ast);
+        }
+        print "BUILD_OUTPUT_COUNT=" . scalar(@$list) . "\nBUILD_OUTPUT_RESULT=$result\n";
+        exit 0;
+      };
+      if (!@match) {
+        fail2("the path belongs to another managed build root") if $foreign;
+        $rec->{source} = $S->("hook") if $mode eq "if-absent";
+        push @$list, $rec_ast;
+        $done->("added");
+      }
+      $done->("unchanged") if $mode eq "if-absent";
+      # A state of an older version can have several rows for one path. Each gets the change by the same rules.
+      my @rows = map { $list->[$_][1] } @match;
+      fail2("evidence never becomes cache")
+        if exists $rec->{class} && $rec->{class}[1] eq "cache"
+          && grep { exists $_->{class} && $_->{class}[1] eq "evidence" } @rows;
+      fail2("a row outside the current managed build root is never reopened")
+        if $foreign && $mode eq "reopen" && grep { $_->{disposition}[1] ne "active" } @rows;
+      my %seen;
+      for my $cur (@rows) {
+        my $reopened = $wants_active && $cur->{disposition}[1] ne "active";
+        if ($reopened && $mode ne "reopen") { $seen{preserved} = 1; next; }
+        my @changed = grep { exists $rec->{$_} && (!exists $cur->{$_} || $cur->{$_}[1] ne $rec->{$_}[1]) }
+          qw(kind class platform role);
+        next if !@changed && $cur->{disposition}[1] eq $rec->{disposition}[1];
+        $cur->{$_} = $rec->{$_} for @changed, "disposition";
+        # A row stays a pure observation only while nobody has decided anything about it but its disposition.
+        delete $cur->{source} if @changed || $reopened;
+        $seen{$reopened ? "reopened" : "updated"} = 1;
+      }
+      $done->((grep { $seen{$_} } qw(reopened updated preserved))[0] || "unchanged");
+    }
+
+    if ($op eq "ensure-build-root-id") {
+      my ($st_file, $wt_raw, $branch_raw, $now, $exp_created, $exp_id, $retired) = @ARGV;
+      my ($wt, $branch) = ($dec_utf8->($wt_raw), $dec_utf8->($branch_raw));
+      my $ast = $read_typed_file->($st_file, "state");
       $validate_state_ast->($ast);
-      $commit_ast_atomically->($st_file, $ast);
-      print "BUILD_OUTPUT_COUNT=" . scalar(@$list) . "\n";
+      $check_identity->($ast, $wt, $branch, 0);
+      $check_expected_state->($st_file, $ast, $exp_created, $exp_id);
+      if ($exp_id eq "none" || length($retired)) {
+        if (length($retired)) {
+          # build-root --renew: the old root stays registered, so the settlement asks what happened to it.
+          # The root itself stays as it is spelled, because it can be a symlink that nobody trusts any more.
+          my ($folder, $name) = $retired =~ m{\A(.*)/([^/]+)/*\z}s;
+          fail2("--retire must be an absolute path") unless defined $name;
+          my $path = $canonical->($dec_utf8->($folder), "/") . "/$name";
+          my $target = $canonical->($dec_utf8->($path), "/");
+          fail2("--retire must name the managed build root of this state")
+            unless ($build_root_of->($path) || "") eq $exp_id && $path =~ m{/\Q$exp_id\E\z};
+          my $list = $ast->[1]{ownership}[1]{buildOutputs}[1];
+          push @$list, $O->({ path => $S->($dec_utf8->($path)), kind => $S->("other"), disposition => $S->("active") })
+            if lstat($path) && !grep { $canonical->($_->[1]{path}[1], $wt) eq $target } @$list;
+        }
+        $ast->[1]{buildRootId} = $new_build_root_id->();
+        $ast->[1]{updatedAt} = $S->($now);
+        $validate_state_ast->($ast);
+        $commit_ast_atomically->($st_file, $ast);
+      }
+      print "BUILD_ROOT_ID=$ast->[1]{buildRootId}[1]\n";
       exit 0;
     }
 
@@ -1830,6 +1993,58 @@ cmd_upsert() {
   return "$rc"
 }
 
+# The two conditions of a write that belongs to one generation of the state.
+require_expected_state() {
+  [ -n "$2" ] || die "$1: --expect-created-at is required"
+  case "$3" in none|[0-9a-f]*) ;; *) die "$1: --expect-build-root-id must be an ID or none" ;; esac
+}
+
+cmd_upsert_build_output() {
+  op=upsert-build-output
+  resolve_paths; require_attached_branch
+  infile=""; inline=""; mode="merge"; created=""; root_id=""; is_expecting=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --file) [ $# -ge 2 ] || die "$op: --file requires a path"; infile="$2"; shift 2 ;;
+      --json) [ $# -ge 2 ] || die "$op: --json requires a JSON string"; inline="$2"; shift 2 ;;
+      --reopen|--if-absent) [ "$mode" = merge ] || die "$op: pass --reopen or --if-absent once"; mode="${1#--}"; shift ;;
+      --expect-created-at) [ $# -ge 2 ] || die "$op: --expect-created-at requires a time"; created="$2"; is_expecting=1; shift 2 ;;
+      --expect-build-root-id) [ $# -ge 2 ] || die "$op: --expect-build-root-id requires an ID or none"; root_id="$2"; is_expecting=1; shift 2 ;;
+      *) die "$op: unknown arg $1" ;;
+    esac
+  done
+  if [ "$mode" = if-absent ] || [ "$is_expecting" = 1 ]; then
+    require_expected_state "$op" "$created" "$root_id"
+  fi
+  check_target_safe "$STATE_FILE"
+  [ -f "$STATE_FILE" ] || die "$op: state file missing ($STATE_FILE) — run init first"
+  in_tmp=$(mktemp "${TMPDIR:-/tmp}/t3wf-up.XXXXXX") || die "cannot create temp file"
+  read_json_input_to_file "$infile" "$inline" "$in_tmp"
+  run_state_perl "$op" "$STATE_FILE" "$in_tmp" "$WORKTREE_ROOT" "$BRANCH" "$(now_utc)" "$mode" "$created" "$root_id"
+  rc=$?
+  rm -f "$in_tmp"
+  return "$rc"
+}
+
+cmd_ensure_build_root_id() {
+  op=ensure-build-root-id
+  resolve_paths; require_attached_branch
+  created=""; root_id=""; retired=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --expect-created-at) [ $# -ge 2 ] || die "$op: --expect-created-at requires a time"; created="$2"; shift 2 ;;
+      --expect-build-root-id) [ $# -ge 2 ] || die "$op: --expect-build-root-id requires an ID or none"; root_id="$2"; shift 2 ;;
+      # Internal option of build-root --renew.
+      --retire) [ $# -ge 2 ] && [ -n "$2" ] || die "$op: --retire requires a path"; retired="$2"; shift 2 ;;
+      *) die "$op: unknown arg $1" ;;
+    esac
+  done
+  require_expected_state "$op" "$created" "$root_id"
+  check_target_safe "$STATE_FILE"
+  [ -f "$STATE_FILE" ] || die "$op: state file missing ($STATE_FILE) — run init first"
+  run_state_perl "$op" "$STATE_FILE" "$WORKTREE_ROOT" "$BRANCH" "$(now_utc)" "$created" "$root_id" "$retired"
+}
+
 cmd_update_test_gate() {
   resolve_paths; require_attached_branch
   infile=""; inline=""; exp_rev=""
@@ -1999,7 +2214,7 @@ cmd_reset() {
 
 sub="${1:-}"
 case "$sub" in
-  init|patch|upsert-delegate|upsert-replay|upsert-simulator|upsert-build-output|record-calibration|update-test-gate|update-visual-gate|increment-test-blocked|reset)
+  init|patch|upsert-delegate|upsert-replay|upsert-simulator|upsert-build-output|ensure-build-root-id|record-calibration|update-test-gate|update-visual-gate|increment-test-blocked|reset)
     [ -n "${T3_WF_LOCK_HELD:-}" ] || with_state_lock "$@" ;;
   check-stage-ready)
     if [ -z "${T3_WF_LOCK_HELD:-}" ]; then
@@ -2020,7 +2235,8 @@ case "$sub" in
   upsert-delegate)     cmd_upsert upsert-delegate "$@" ;;
   upsert-replay)       cmd_upsert upsert-replay "$@" ;;
   upsert-simulator)    cmd_upsert upsert-simulator "$@" ;;
-  upsert-build-output) cmd_upsert upsert-build-output "$@" ;;
+  upsert-build-output) cmd_upsert_build_output "$@" ;;
+  ensure-build-root-id) cmd_ensure_build_root_id "$@" ;;
   compute-red-tree)    cmd_compute_red_tree "$@" ;;
   record-calibration)     cmd_record_calibration "$@" ;;
   update-test-gate)       cmd_update_test_gate "$@" ;;
@@ -2028,6 +2244,6 @@ case "$sub" in
   increment-test-blocked) cmd_increment_test_blocked "$@" ;;
   check-stage-ready)      cmd_check_stage_ready "$@" ;;
   reset)               cmd_reset "$@" ;;
-  ''|-h|--help|help)   sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//' ;;
+  ''|-h|--help|help)   sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//' ;;
   *)                   die "unknown subcommand '$sub' (try --help)" ;;
 esac

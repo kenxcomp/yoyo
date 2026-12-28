@@ -312,6 +312,6 @@ update-visual-gate --op OP --gate-id ID --expected-revision N (--file FILE | --j
 
 ### Rollback of the plugins
 
-`status --repo` lists every worktree of the repository whose state contains the section: `worktrees: [{path, stateFile, stage, branch, command, diagnostic, storedRoot}]`. Finish or settle the gated tasks first, then run each `command` in its worktree. It is `reset --confirm`, with `--force` for an ended task whose worktree has another branch or a detached HEAD. The archive stays beside the state. Repeat until the list is empty, and only then install the older version of both plugins.
+`status --repo` lists every worktree of the repository whose state contains the section: `worktrees: [{path, stateFile, stage, branch, command, diagnostic, storedRoot}]`. Finish or settle the gated tasks first, then run each `command` in its worktree. It is `reset --confirm`, with `--force` for an ended task whose worktree has another branch or a detached HEAD. The archive stays beside the state. Repeat until the list is empty, and only then install the older version of both plugins. For a version without build outputs, see also [build-outputs.md](build-outputs.md), section 7.
 
 `command` is null when a `diagnostic` stops the rollback: `active_work` (a delegate or a merge is open, or the worktree of an unfinished task has another branch), `worktree_moved` (move it back to `storedRoot` with `git worktree move`), or `state_unreadable` (a person decides).

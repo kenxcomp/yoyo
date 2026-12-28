@@ -78,6 +78,17 @@ def _command_from_args(args):
     return " ".join(shlex.quote(x) for x in rest), rest
 
 
+def _record_builds(result, argv=None, cwd=None):
+    """Register the output folders of an allowed command. Returns a warning or None and never fails."""
+    if not result.get("buildSegments"):
+        return None
+    try:
+        from buildoutputs import observe
+        return observe.record(result["buildSegments"] if argv is None else test_gate.build_segments(argv, cwd))
+    except Exception:
+        return None
+
+
 def _visual_push(trace, cwd):
     """The message that stops a push of a gated task, or None. A command without a marker opens and starts nothing here."""
     gated = trace.gated(cwd)
@@ -131,7 +142,9 @@ def cmd_hook(args):
 
     if result["allowed"]:
         blocked = trace and _visual_push(trace, cwd)
-        rc, out, err = test_gate.format_hook_response(harness, not blocked, blocked or "")
+        # A command that the visual gate stops builds nothing.
+        notice = None if blocked else _record_builds(result)
+        rc, out, err = test_gate.format_hook_response(harness, not blocked, blocked or "", notice=notice)
         if out:
             print(out)
         if err:
@@ -160,7 +173,7 @@ def cmd_hook(args):
 def cmd_check(args):
     cmd_str, _ = _command_from_args(args)
     result = test_gate.evaluate_command(cmd_str, args.cwd)
-    public = {k: v for k, v in result.items() if k != "context"}
+    public = {k: v for k, v in result.items() if k not in ("context", "buildSegments")}
     if not result["allowed"]:
         ctx = result.get("context")
         if ctx and not args.dry_run:
@@ -254,6 +267,10 @@ def cmd_run(args):
         except ValueError as exc:
             sys.stderr.write(f"[T3_TEST_GATE_BLOCKED] {exc}\n")
             return BLOCK_EXIT_CODE
+
+    notice = _record_builds(result, *((final_spec["exec_argv"], final_spec["exec_cwd"]) if managed_final else ()))
+    if notice:
+        sys.stderr.write(notice + "\n")
 
     started = time.monotonic()
     exec_rc = 127

@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "model-settings"))
 from batches import host_selection, receipt_path
 from settings import Settings
+from buildoutputs import cli as build_outputs
 from communication import cards, continuation, delivery, evidence, group_cli, group_commands, groups, settlement, state
 from communication.contracts import decode, encode, require, validate
 from communication.store import Busy, transaction
@@ -645,7 +646,10 @@ def main(args):
 
 if __name__ == "__main__":
     try:
-        output = main(parser().parse_args())
+        if sys.argv[1:2] and sys.argv[1] in build_outputs.COMMANDS:
+            output = build_outputs.main(sys.argv[1:])
+        else:
+            output = main(parser().parse_args())
         print(output if isinstance(output, str) else encode(output))
     except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError,
             subprocess.TimeoutExpired) as exc:

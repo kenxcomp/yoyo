@@ -47,6 +47,19 @@ class Hook(VisualFixture):
         self.allow("git status")
         self.allow("git push origin HEAD", at=self.repo)
 
+    def test_a_blocked_push_registers_no_build_output(self):
+        self.stale()
+        folder = self.home / "build-output"
+        build = f"swift build --build-path {shlex.quote(str(folder))}"
+
+        def paths():
+            return [row["path"] for row in json.loads(self.statefile().read_text())["ownership"]["buildOutputs"]]
+        self.deny(f"{build} && git push origin HEAD", reason="fingerprint_changed")
+        self.assertEqual(paths(), [])
+        self.allow(f"{build} && git push --dry-run origin HEAD")
+        self.assertEqual(paths(), [str(folder.resolve())])
+        self.check("stale", "fingerprint_changed")
+
     def test_bulk_and_configured_pushes_are_blocked(self):
         self.stale()
         for option in ("--all", "--branches", "--mirror", "--tags"):

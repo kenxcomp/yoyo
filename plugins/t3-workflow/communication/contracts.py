@@ -1,5 +1,5 @@
-"""Wire contracts. Only the closed, flat schema subset used by our local
-contracts is supported. Never evaluate a schema supplied by a sender.
+"""Wire contracts. Only the closed schema subset used by our local contracts
+is supported. Never evaluate a schema supplied by a sender.
 """
 import hashlib
 import json
@@ -41,8 +41,16 @@ def schema(kind):
     return decode((ROOT / "references" / (kind + ".schema.json")).read_bytes())
 
 
+def closed_object(value, spec, name):
+    require(set(value) <= spec["properties"].keys(), "unexpected field in " + name)
+    for key in spec["required"]:
+        require(key in value, f"missing {name}.{key}")
+    for key, item in value.items():
+        field(item, spec["properties"][key], f"{name}.{key}")
+
+
 def field(value, spec, name):
-    expected = {"integer": int, "string": str, "boolean": bool, "array": list}[spec["type"]]
+    expected = {"integer": int, "string": str, "boolean": bool, "array": list, "object": dict}[spec["type"]]
     require(type(value) is expected, "invalid type for " + name)
     if "enum" in spec:
         require(value in spec["enum"], "invalid " + name)
@@ -54,6 +62,8 @@ def field(value, spec, name):
         require("\x00" not in value, "invalid string")
         if "pattern" in spec:
             require(re.fullmatch(spec["pattern"], value), "invalid " + name)
+    if expected is dict:
+        closed_object(value, spec, name)
     if expected is list:
         require(spec.get("minItems", 0) <= len(value) <= spec["maxItems"], "invalid " + name)
         for item in value:

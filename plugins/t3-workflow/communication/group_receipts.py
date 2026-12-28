@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 from uuid import uuid4
 
-from . import settlement
+from . import cleanup_correction, settlement
 from .contracts import digest, require, validate
 from .group_store import (
     TERMINAL_COMMAND_STATUSES,
@@ -26,14 +26,6 @@ from .groups import wake
 def _result_sidecar_path(repo, group_id, task_id, request_id):
     task_dig = digest([task_id])[:12]
     return receipts_dir(repo) / f"result-{group_id}-{task_dig}-{request_id}.json"
-
-
-def _cleanup_sidecar_path(repo, group_id, command_id):
-    return receipts_dir(repo) / f"cleanup-{group_id}-{command_id}.json"
-
-
-def _cleanup_sidecar_lock(repo, group_id, command_id):
-    return receipts_dir(repo) / f"cleanup-{group_id}-{command_id}.lock"
 
 
 def standard_evidence_path(repo, group_id, task_id):
@@ -127,10 +119,16 @@ def authoritative_task_binding(repo, group, task_id, *, strict=False):
     return bound_worker, bound_wt, bound_env
 
 
-def freeze_cleanup_intent(repo, *, group_id, command_id, task_id, worker_thread,
-                          expected_worktree, dispatcher_thread, epoch,
-                          environment_id=None):
+def freeze_cleanup_intent(repo, *, group_id, **values):
     """Persist immutable cleanupIntent BEFORE calling t3_thread_send (I-12, I-15, C3/C4/C19)."""
+    answer = _freeze_cleanup_intent(repo, group_id=group_id, **values)
+    group = find_group(repo, group_id=group_id, strict=True)
+    cleanup_correction.mark_started(repo, group, answer["cleanupIntent"])
+    return answer
+
+
+def _freeze_cleanup_intent(repo, *, group_id, command_id, task_id, worker_thread, expected_worktree, dispatcher_thread,
+                           epoch, environment_id=None):
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
     norm_wt = normalize_worktree_path(expected_worktree)
@@ -226,7 +224,7 @@ def bind_cleanup_run(repo, *, group_id, command_id, task_id, dispatcher_thread, 
         resolved_run = cleanup_run_id
         if resolved_run is None:
             require(isinstance(observed_messages, list), "provide cleanup_run_id or observed_messages")
-            marker = intent["correlationMarker"]
+            marker = cleanup_correction.marker_of(intent)
             unique_runs = []
             for m in observed_messages:
                 if (isinstance(m, dict) and marker in (m.get("text") or m.get("message") or "")
@@ -239,6 +237,7 @@ def bind_cleanup_run(repo, *, group_id, command_id, task_id, dispatcher_thread, 
                     cmd["status"] = "reconcile_required"
                 return {"bound": False, "status": "reconcile_required", "matchCount": len(unique_runs)}
             resolved_run = unique_runs[0]
+        require(resolved_run not in cleanup_correction.history_runs(intent), "this cleanup run was refused before")
         if intent.get("cleanupRunId") is not None:
             require(intent["cleanupRunId"] == resolved_run, "conflicting cleanupRunId")
         else:
@@ -252,8 +251,8 @@ def write_cleanup_receipt(repo, *, group_id, command_id, worker_thread, receipt_
     """Publish exclusive monotonic cleanup sidecar receipt under group(SH) -> cleanup_receipt(EX) (I-12, C8/C19)."""
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
-    path = _cleanup_sidecar_path(repo, group_id, command_id)
-    lock_path = _cleanup_sidecar_lock(repo, group_id, command_id)
+    path = cleanup_correction.active_path(repo, group_id, command_id)
+    findings = cleanup_correction.findings_of(repo, existing, command_id, receipt_data)
     with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=False) as group:
         require_active_group(group, group_id)
         if from_dispatcher:
@@ -273,6 +272,7 @@ def write_cleanup_receipt(repo, *, group_id, command_id, worker_thread, receipt_
         require(normalize_worktree_path(receipt_data.get("worktreePath", "")) ==
                 normalize_worktree_path(matched_intent["expectedWorktree"]),
                 "cleanup receipt worktreePath does not match frozen cleanupIntent")
+        cleanup_correction.check_receipt(repo, group_id, matched_intent, receipt_data)
         bound_run = matched_intent.get("cleanupRunId")
         rcpt_run = receipt_data.get("cleanupRunId")
         if from_dispatcher:
@@ -287,13 +287,13 @@ def write_cleanup_receipt(repo, *, group_id, command_id, worker_thread, receipt_
             "worktreePath": normalize_worktree_path(candidate["worktreePath"]),
             "status": "verified" if from_dispatcher else "pending_run_verification",
             "source": "dispatcher" if from_dispatcher else "worker",
-            "correlationMarker": f"[t3-cleanup:{group_id}:{command_id}]",
+            "correlationMarker": cleanup_correction.marker_of(matched_intent),
         })
         idempotent = False
         if from_dispatcher:
             require(not matched_intent.get("settled") and not matched_intent.get("organizePending"),
                     "cannot overwrite cleanup receipt once settlement has started")
-        with file_lock(lock_path, "cleanup_receipt", write=True):
+        with cleanup_correction.receipt_lock(repo, group_id, command_id):
             if path.exists():
                 prev = read_private_json(path)
                 prev_core = {k: v for k, v in prev.items() if k != "recordedAt"}
@@ -315,17 +315,39 @@ def write_cleanup_receipt(repo, *, group_id, command_id, worker_thread, receipt_
                 validate("group-cleanup-receipt", receipt)
                 atomic_write_json(path, receipt)
     wake_args = None if from_dispatcher else wake(repo, group_id=group_id, kind="cleanup", command_id=command_id)
-    return {"receiptPath": str(path), "receipt": receipt, "idempotent": idempotent, "wake": wake_args}
+    return {"receiptPath": str(path), "receipt": receipt, "idempotent": idempotent, "findings": findings,
+            "wake": wake_args}
 
 
 def settle_cleanup(repo, *, group_id, command_id, task_id, dispatcher_thread, epoch,
-                   run_id, run_status, run_idle, confirm_organized=False):
-    """Two-step cleanup settlement: persist organizePending first, finalize settled only after host confirm (I-12, C7/C8/C19)."""
+                   run_id, run_status, run_idle, confirm_organized=False, extension_evidence=None):
+    """Two-step cleanup settlement: persist organizePending first, finalize settled only after host confirm (I-12, C7/C8/C19).
+
+    The first step compares the receipt with the registered build outputs and the disk, and can open a correction.
+    """
     existing = find_group(repo, group_id=group_id, strict=True)
     require(existing is not None, "unknown project group")
     from crossrepo import guard
     declared = guard.Declared(repo, existing, task_id)
-    with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
+    with cleanup_correction.FirstSettlement(
+            repo, existing, declared, task_id=task_id, command_id=command_id, run_id=run_id, run_status=run_status,
+            run_idle=run_idle, confirm=confirm_organized) as first:
+        try:
+            return _settle_under_locks(
+                repo, existing, declared, first, group_id=group_id, command_id=command_id, task_id=task_id,
+                dispatcher_thread=dispatcher_thread, epoch=epoch, run_id=run_id, run_status=run_status,
+                run_idle=run_idle, confirm_organized=confirm_organized, extension_evidence=extension_evidence)
+        except ValueError as exc:
+            if first.check is not None and getattr(exc, "is_lock_busy", False):
+                return first.retry(str(exc))
+            raise
+
+
+def _settle_under_locks(repo, existing, declared, first, *, group_id, command_id, task_id, dispatcher_thread, epoch,
+                        run_id, run_status, run_idle, confirm_organized, extension_evidence):
+    from crossrepo import guard
+    with first.state_lock(), group_transaction(
+            repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
         task = (group.get("tasks") or {}).get(task_id)
         require(task and task.get("cleanupIntent") and task["cleanupIntent"]["commandId"] == command_id,
@@ -335,11 +357,19 @@ def settle_cleanup(repo, *, group_id, command_id, task_id, dispatcher_thread, ep
             return {"action": "already_settled", "organizeRequired": False,
                     "workerThreadId": intent["workerThreadId"]}
         cross_repo = declared.current(group) is not None
+        if cleanup_correction.is_replay(intent, run_id):
+            return cleanup_correction.answer(repo, group_id, intent)
         require(intent.get("cleanupRunId") == run_id, "cleanupRunId mismatch")
-        if run_status != "completed" or not run_idle:
+        is_first = not confirm_organized and not intent.get("organizePending")
+        is_correction = is_first and cleanup_correction.attempt_of(intent) > 0
+        has_failed = is_correction and run_status in cleanup_correction.ENDED
+        if (run_status != "completed" and not has_failed) or not run_idle:
             return {"action": "await_run_completion", "organizeRequired": False,
                     "cleanupRunId": run_id, "workerThreadId": intent["workerThreadId"]}
-        rpath = _cleanup_sidecar_path(repo, group_id, command_id)
+        rpath = cleanup_correction.active_path(repo, group_id, command_id)
+        if has_failed or is_correction and not rpath.exists():
+            return first.refuse(intent, read_private_json(rpath) if rpath.exists() else None,
+                                evidence=extension_evidence)
         require(rpath.exists(), "missing cleanup sidecar receipt")
         receipt = read_private_json(rpath)
         validate("group-cleanup-receipt", receipt)
@@ -354,6 +384,10 @@ def settle_cleanup(repo, *, group_id, command_id, task_id, dispatcher_thread, ep
                     "remote-legacy settlement requires dispatcher-verified cleanup receipt")
         if receipt.get("status") == "verified" or receipt.get("cleanupRunId"):
             require(receipt.get("cleanupRunId") == run_id, "cleanup receipt cleanupRunId mismatch")
+        if is_first:
+            refusal = first.refuse(intent, receipt, evidence=extension_evidence)
+            if refusal is not None:
+                return refusal
         if not confirm_organized:
             intent["organizePending"] = True
             intent["organizePendingRunId"] = run_id
@@ -363,6 +397,8 @@ def settle_cleanup(repo, *, group_id, command_id, task_id, dispatcher_thread, ep
                 "action": "organize_once", "organizeRequired": True,
                 "organizeClientRequestId": intent["organizeClientRequestId"],
                 "workerThreadId": intent["workerThreadId"], "receipt": receipt,
+                "buildOutputCheck": intent.get("buildOutputCheck"),
+                **({"buildOutputDetails": first.check.details} if is_first and first.check.details else {}),
             }
         # C7: Confirmation strictly requires an existing organizePending recorded for this exact run_id!
         require(intent.get("organizePending") is True and intent.get("organizePendingRunId") == run_id,
@@ -379,7 +415,9 @@ def settle_cleanup(repo, *, group_id, command_id, task_id, dispatcher_thread, ep
         from visualgate import gate
         gate.remove_marker(intent["expectedWorktree"], group["groupScopeId"], task_id)
         return {"action": "settled", "organizeRequired": False, "closed": closed, "deferred": deferred,
-                "workerThreadId": intent["workerThreadId"], "receipt": receipt}
+                "workerThreadId": intent["workerThreadId"], "receipt": receipt,
+                "buildOutputCheck": intent.get("buildOutputCheck"),
+                "refusedReceipts": [str(path) for path in cleanup_correction.refused_receipts(repo, group_id, intent)]}
 
 
 def set_remote_task_state(repo, *, group_id, task_id, dispatcher_thread, epoch,

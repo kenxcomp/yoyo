@@ -36,6 +36,7 @@
     },
     "createdAt": { "type": "string", "minLength": 1 },
     "updatedAt": { "type": "string", "minLength": 1 },
+    "buildRootId": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
     "taskMeta": {
       "type": "object",
       "additionalProperties": false,
@@ -292,10 +293,15 @@
             "type": "object",
             "additionalProperties": false,
             "required": ["path", "kind", "disposition"],
+            "dependentRequired": { "platform": ["role"], "role": ["platform"] },
             "properties": {
               "path": { "type": "string", "minLength": 1 },
               "kind": { "type": "string", "enum": ["derived-data", "test-output", "other"] },
-              "disposition": { "type": "string", "enum": ["active", "cleaned", "retained"] }
+              "disposition": { "type": "string", "enum": ["active", "cleaned", "retained"] },
+              "class": { "type": "string", "enum": ["cache", "evidence"] },
+              "platform": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,47}$" },
+              "role": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,47}$" },
+              "source": { "type": "string", "enum": ["hook"] }
             }
           }
         }

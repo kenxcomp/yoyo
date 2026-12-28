@@ -142,6 +142,16 @@ bash "$WF_STATE" upsert-simulator --json '{"udid":"SIM-123","hostId":"local","or
 expect "upsert-simulator rejects origin mutation" "2" "$?"
 bash "$WF_STATE" upsert-build-output --json '{"path":"/tmp/dd-1","kind":"derived-data","disposition":"active"}' >/dev/null
 expect "upsert-build-output succeeds" "0" "$?"
+out=$(bash "$WF_STATE" upsert-build-output --json '{"path":"/tmp/./dd-1","kind":"derived-data","disposition":"active","class":"cache"}')
+expect "upsert-build-output merges another spelling of the path" "BUILD_OUTPUT_COUNT=1 BUILD_OUTPUT_RESULT=updated" "$(printf '%s' "$out" | tr '\n' ' ')"
+out=$(bash "$WF_STATE" upsert-build-output --json '{"path":"/tmp/dd-1","kind":"derived-data","disposition":"active"}')
+expect "upsert-build-output keeps omitted keys" "BUILD_OUTPUT_RESULT=unchanged" "$(printf '%s\n' "$out" | tail -1)"
+bash "$WF_STATE" upsert-build-output --json '{"path":"/tmp/dd-1","kind":"derived-data","disposition":"active","source":"hook"}' >/dev/null 2>&1
+expect "upsert-build-output refuses a given source" "2" "$?"
+bash "$WF_STATE" upsert-build-output --json '{"path":"/tmp/dd-1","kind":"other","disposition":"active"}' --expect-created-at other --expect-build-root-id none >/dev/null 2>&1
+expect "upsert-build-output refuses another state" "2" "$?"
+bash "$WF_STATE" ensure-build-root-id --expect-created-at other --expect-build-root-id none >/dev/null 2>&1
+expect "ensure-build-root-id refuses another state" "2" "$?"
 
 # Explicit empty terminalState / disposition on existing delegate MUST fail closed (exit 2), NOT silently preserve old value!
 bash "$WF_STATE" upsert-delegate --json '{"taskId":"tid-blue-1","terminalState":""}' >/dev/null 2>&1

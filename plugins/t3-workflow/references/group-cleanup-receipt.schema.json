@@ -41,6 +41,26 @@
     "cleanupRunId": {"type": "string", "minLength": 1, "maxLength": 256},
     "source": {"type": "string", "enum": ["worker", "dispatcher"]},
     "summary": {"type": "string", "minLength": 1, "maxLength": 2000},
+    "buildOutputs": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 4096,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "disposition"],
+        "properties": {
+          "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+          "disposition": {"type": "string", "enum": ["deleted", "already_absent", "retained"]},
+          "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+          "reclaimedBytes": {"type": "integer", "minimum": 0},
+          "remainingBytes": {"type": "integer", "minimum": 0},
+          "measurement": {"type": "string", "enum": ["complete", "partial"]}
+        }
+      }
+    },
+    "buildOutputsOmitted": {"type": "integer", "minimum": 1},
+    "correctionAttempt": {"type": "integer", "minimum": 1},
     "recordedAt": {"type": "string", "minLength": 1, "maxLength": 64}
   }
 }
