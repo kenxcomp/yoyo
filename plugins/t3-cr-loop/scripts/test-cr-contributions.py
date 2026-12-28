@@ -733,7 +733,6 @@ class ReviewCapture(unittest.TestCase):
         self.assertEqual((held["VERDICT"], held["RULES_NEED_HUMAN"]), ("needs-human", "1"))
         self.reject("mark-converged", "--base", rules_base)
 
-
     def test_finish_is_stable_after_policy_change_and_interruption(self):
         self.evidence_files()
         self.project_test_policy()
@@ -903,6 +902,10 @@ class ReviewCapture(unittest.TestCase):
         self.assertEqual(markdown.returncode, 0, markdown.stderr)
         self.assertIn("C1 P2 to P3", markdown.stdout)
 
+    @staticmethod
+    def engine_json(obj):
+        return json.dumps(obj, indent=3, sort_keys=True, separators=(",", " : "), ensure_ascii=False) + "\n"
+
     def test_inconsistent_audit_is_refused(self):
         self.evidence_files()
         self.project_test_policy()
@@ -917,6 +920,7 @@ class ReviewCapture(unittest.TestCase):
         self.remove_finding_receipts()
         seal = json.loads((self.directory / "active_round.json").read_text())
         verdict = (self.directory / "verdict").read_text().splitlines()
+        self.assertEqual(self.engine_json(seal), (self.directory / "active_round.json").read_text())
         entry, = audit
         invalid = [
             ("missing", None, None),
@@ -941,12 +945,15 @@ class ReviewCapture(unittest.TestCase):
                     payload = entries if verdict_override is None else verdict_override
                     lines.append("RECLASSIFIED=" + json.dumps(payload, separators=(",", ":"), sort_keys=True))
                 # Keep the two durable copies equal so equality alone cannot reject the mutation.
+                # The report accepts only the engine's own encoding, so use it here. Otherwise
+                # it refuses every rewritten file and the audit check itself is never reached.
                 for filename in ("active_round.json", "tx/active_round.json"):
-                    (self.directory / filename).write_text(json.dumps(changed))
+                    (self.directory / filename).write_text(self.engine_json(changed))
                 for filename in ("verdict", "tx/verdict.out"):
                     (self.directory / filename).write_text("\n".join(lines) + "\n")
                 indexed = self.report_result("--index")
                 self.assertNotEqual(indexed.returncode, 0, indexed.stdout)
+                self.assertNotIn("unexpected active round encoding", indexed.stderr)
                 observer = subprocess.run(
                     [sys.executable, "-I", "-B", self.scripts / "t3-cr-observe.py",
                      self.repo, self.directory.parents[1], "finish", self.directory],
