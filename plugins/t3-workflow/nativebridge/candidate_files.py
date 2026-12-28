@@ -36,13 +36,13 @@ def _head(cwd):
 
 
 @contextmanager
-def _private(cwd, entries="", config=PRIVATE):
-    """The environment of the owner's private index, with more `entries` in the form of `update-index --index-info`."""
+def _private(cwd, entries="", form=("--index-info",), config=PRIVATE):
+    """The environment of the owner's private index, with more `entries` in this `form` of `update-index`."""
     with tempfile.TemporaryDirectory(prefix="t3-bridge-idx-") as folder:
         try:
             env = snapshots.private_index(cwd, _head(cwd)[0], folder, config=config)
             if entries:
-                snapshots._git_bytes(cwd, *PRIVATE, "-c", "core.ignoreStat=false", "update-index", "-z", "--index-info",
+                snapshots._git_bytes(cwd, *PRIVATE, "-c", "core.ignoreStat=false", "update-index", "-z", *form,
                                      extra_env=env, input_bytes=os.fsencode(entries))
         except (RuntimeError, subprocess.TimeoutExpired):
             raise gitfacts.GitError("the index cannot be read") from None
@@ -216,6 +216,11 @@ def tree(path, contents=True):
     found = {"head": head, "branch": branch, "changes": len(changed)}
     if not contents:
         return found
+    # What Git makes of the changed files depends on attributes and filter programs in any place. --info-only computes
+    # the objects that the owner's `git add -A` would save, and writes none.
+    with _private(path, "".join(f"{name}\0" for name in sorted(set().union(*changed))),
+                  ("--add", "--remove", "--replace", "--info-only", "--stdin")) as env:
+        index += gitfacts.git(path, "ls-files", "--stage", "-z", env=env)[1]
     settings = gitfacts.git(path, "config", "-z", "--get-regexp", CAPTURE, ok=(0, 1))[1]
     names = {gitfacts.git_line(path, "rev-parse", "--git-path", "info/attributes")}.union(*changed)
     return {**found, "index": hashlib.sha256(os.fsencode(index + settings)).hexdigest(), "files": [

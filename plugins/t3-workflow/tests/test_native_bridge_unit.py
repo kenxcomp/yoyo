@@ -719,6 +719,48 @@ class Retry(Bridge, SidebarFixture):
             self.assertEqual((worktree / "a.txt").read_bytes(), b"one\r\nedit\r\n")
         self.assertEqual((self.repo / "a.txt").read_text(), "one\n")
 
+    def test_a_rule_that_changes_the_saved_content_stops_the_adoption(self):
+        """The settings and the files stay the same. Only what Git makes of them changes."""
+        name, rules = self.session(), self.repo.parent / "rules"
+        rules.mkdir()
+        worktree, info = self.folder(name), self.repo / ".git/info/attributes"
+        outside, target, program = rules / "attributes", rules / "target", rules / "clean"
+        outside.write_text("")
+        target.write_text("")
+        program.write_text("cat\n")
+        info.parent.mkdir(exist_ok=True)
+        info.unlink(missing_ok=True)
+        info.symlink_to(target)
+        self.git("config", "core.attributesFile", str(outside))
+        self.git("config", "filter.wrong.clean", "echo WRONG")
+        self.git("config", "filter.program.clean", f"sh '{program}'")
+        (self.repo / "own.txt").write_text("own\n")
+        # Git reads a file again if it is as new as the index, and would notice some of the changes by accident.
+        os.utime(self.repo / "a.txt", (1, 1))
+        self.git("update-index", "--refresh")
+        # The file in info/attributes comes before the one of core.attributesFile.
+        for before, change in (("", lambda: outside.write_text("a.txt filter=wrong\n")),
+                               ("", lambda: outside.write_text("own.txt filter=wrong\n")),
+                               ("", lambda: target.write_text("a.txt filter=wrong\n")),
+                               ("a.txt filter=program\n", lambda: program.write_text("echo WRONG\n"))):
+            outside.write_text("")
+            target.write_text(before)
+            params, given = self.prepare(name, keepOthers=False)
+            change()
+            self.refused(self.confirm(params, given), "state_changed")
+            self.assertEqual((worktree / "a.txt").read_text(), "one\nresult 0\n")
+            self.assertEqual((self.repo / "a.txt").read_text(), "one\n")
+        program.write_text("cat\n")
+        self.done(self.adopt(name, keepOthers=False))
+        self.assertEqual((self.repo / "a.txt").read_text(), "one\nresult 0\n")
+
+    def test_a_checkout_with_a_nested_repository_can_be_prepared(self):
+        name, nested = self.session(), self.repo / "nested"
+        subprocess.run(["git", "init", "-q", str(nested)], check=True)
+        subprocess.run(["git", "-C", str(nested), "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit",
+                        "-q", "--allow-empty", "-m", "one"], check=True)
+        self.assertEqual(self.prepare(name)[1]["preview"]["destination"]["dirtyCount"], 1)
+
     def test_a_recovery_reports_an_edit_outside_the_sparse_checkout(self):
         name, _worktree, outside = self.sparse_session()
         self.pend(name, writeStarted=True)
@@ -988,6 +1030,19 @@ class Retry(Bridge, SidebarFixture):
                  "resources": {"snapshotId": "snap-lost"}, "owner": {"repository": str(self.repo), "threadId": THREAD}}
         self.assertEqual(retry_adapter.classify(self.service, entry), (
             "failed", None, [{"kind": "ref", "name": snapshots.REF_PREFIX + "snap-lost"}], []))
+
+    def test_a_saved_session_completes_its_unfinished_operation(self):
+        """The service ended after the owner had saved and before the end of the operation was recorded."""
+        name = self.session()
+        entry = {"state": "pending", "owner": {"repository": str(self.repo), "threadId": THREAD},
+                 "resources": {"sessionId": name, "snapshotId": self.store.load()["snapshots"][0]["id"]}}
+        found = retry_adapter.classify(self.service, {**entry, "action": "session.plan", "params": {
+            "anchor": {"type": "latest_stable"}, "candidates": [ROUTE, ROUTE]}})
+        self.assertEqual((found[0], found[1]["sessionId"], found[2:]), ("completed", name, ([], [])))
+        close = {**entry, "action": "session.close", "params": {"outcome": "cancelled", "winnerId": None}}
+        self.assertEqual(retry_adapter.classify(self.service, close), ("failed", None, [], []))
+        self.store.resolve_session(name, outcome="cancelled", cleanup=False)
+        self.assertEqual(retry_adapter.classify(self.service, close)[0], "completed")
 
     def test_facts_are_needed_and_expire(self):
         body = {"anchor": {"type": "latest_stable"}, "label": "Now"}

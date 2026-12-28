@@ -387,8 +387,13 @@ def classify(service, entry):
             params["routes"])
     else:
         row = next((row for row in data[kind + "s"] if row["id"] == ids[kind + "Id"]), None)
-        done = {"snapshot.delete": row is None, "session.close": row and row.get("outcome") == params.get("outcome"),
-                "snapshot.rename": row and row["label"] == params.get("label", "").strip()}.get(action, row)
+        done = row is not None
+        if action == "snapshot.delete":
+            done = row is None
+        elif action == "session.close":
+            done = done and row.get("outcome") == params["outcome"]
+        elif action == "snapshot.rename":
+            done = done and row["label"] == params["label"].strip()
     left = _leftovers(store, entry) if action in CREATES and not done or action == "snapshot.delete" and done else []
     return ("completed" if done else "failed",
             _result(action, params, ids, entry["owner"]["threadId"]) if done else None, left, [])
