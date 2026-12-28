@@ -111,7 +111,7 @@ A `POST` to a module has this body. Fields that an action does not name in secti
  "expected": "sample-revision", "params": {"snapshotId": "snap-1", "label": "Before the retry"}}
 ```
 
-- **Preparations** (`*.prepare`) have no `operationId`. They return `data.confirmation` (`{id, expiresInSeconds: 60}`), `data.expected` and `data.preview`. The confirmation is bound to the instance, consumer, action, target, parameters and state. It works once. An expired, used or foreign one, and one with other parameters, is `confirmation_invalid`. An expired or revoked lease drops the unused confirmations of its consumer.
+- **Preparations** (`*.prepare`) have no `operationId`. They return `data.confirmation` (`{id, expiresInSeconds: 60}`), `data.expected` and `data.preview`. The confirmation is bound to the instance, consumer, action, target, parameters and state. It works once. An expired, used or foreign one, and one with another target or other parameters, is `confirmation_invalid`. An attempt that does not fit the confirmation leaves it usable. An expired or revoked lease drops the unused confirmations of its consumer.
 - **Instructions** (`*.instruction`, `chat.link`) have no `operationId` and change nothing. `data.instruction` is `{kind, threadId, link, text}`, and `data.completion` says which record will show the result. `kind` is `compose` (put `text` into the composer of `threadId`), `openThread` or `newThread`. The user submits. The bridge never reports an instruction as done.
 - **Direct writes** need a random UUID as `operationId` and `expected`, the revision that the client has shown. They return `data.operation` and, if readable, `data.current`.
 
@@ -157,7 +157,7 @@ A write waits at most 5 seconds for each owner lock and is then refused with `bu
 
 | Route | Content |
 |---|---|
-| `GET /v1/contexts` | `data.repositories`: `[{repositoryId, name, status, checkouts}]` with `status` `ok` or `missing`, and `checkouts` `[{checkoutId, name, branch, projects: [{projectId, title}], threads: [threadId]}]` |
+| `GET /v1/contexts` | The envelope is `missing` while no repository is admitted. `data.repositories`: `[{repositoryId, name, status, checkouts}]` with `status` `ok` or `missing`, and `checkouts` `[{checkoutId, name, branch, projects: [{projectId, title}], threads: [threadId]}]` |
 | `POST /v1/contexts` | Body `{version, instanceId, checkoutId, threadId, catalog, runs}`. At least one of `catalog` and `runs` is needed, and `threadId` for `runs` |
 
 `catalog` is the result of `orchestrator_capabilities` with `providers`. `runs` is `recentRuns` of one `t3_thread_read`: unique `runId` and `ordinal`, a `status`, at most 200. The thread must be known. The answer has `data.catalog` and `data.runs`, each `{expiresInSeconds}` or null. A catalog lasts 5 minutes and runs 60 seconds. They are kept in memory and are never proof of a user decision. A write that needs them is refused with `facts_missing` or `facts_expired`.
@@ -226,7 +226,7 @@ Everything else is `ok`. In `problems`, `scope` is a handle, a session or group 
 | `bus` | `[{repository, project, groupId, branch, stream, link, open}]`, `open` is the number of open items |
 | `active` | The first entry of the open items without a sent answer, or null |
 | `queue`, `claimed`, `info` | Items. `queue` has the other open items by generation and number |
-| `requests` | `[{label, version, state, outcome, prompt, offers: [text], target, link, line, continuation}]`. `continuation` is `choose`, `branch`, `resume` or null. Null offers only `chat.link` |
+| `requests` | `[{label, version, state, outcome, prompt, offers: [text], target, link, line, continuation}]`. `continuation` is `choose`, `branch`, `resume` or null. Null offers only `chat.link`. `choose` takes a branch too, except after the outcome `ambiguous` |
 | `today` | `[{label, kind, reason, endedAt, summary, link}]` of items, replies and requests that ended today in local time |
 | `historyComplete` | False if older records of today were removed |
 | `groupDecisions` | `[{repository, groupId, taskId, decisionId, options, recommendation, link}]`, only without an active hub |
@@ -235,7 +235,7 @@ An item is `{label, version, rev, state, kind, event, repository, project, group
 
 `interaction` is `{mode: "answer" | "chat", reason}`. A blocker with `pendingDecision` is `chat` with `human_blocker`. An item whose source ID starts with `chat-only:` is `chat` with `marked`. A blocker without options is `chat` with `unclear`. Everything else is `answer` with null.
 
-`POST /v1/hub/action`. `expected` is the item's or request's `version`.
+`POST /v1/hub/action`. `item` and `request` take the `label` or the `version` of the row. `expected` is its `version`.
 
 | Action | `target` | `params` | Result |
 |---|---|---|---|
@@ -309,11 +309,11 @@ I confirm post-merge task.settle for group G1, task T1, worker W1, at head H1, p
 
 ### 9.3 Audit
 
-`GET /v1/audit` with `checkoutId`, optional `threadId`, optional `session` (a handle) and optional `usageOffset`. Without `checkoutId` it lists only scoped sessions. A session handle works only with the checkout or scope that it was issued for, else `unknown_target`.
+`GET /v1/audit` with `checkoutId`, optional `threadId`, optional `session` (a handle) and optional `usageOffset`. With `checkoutId` it lists the sessions of that repository, without it only scoped sessions. A session handle works only with the checkout or scope that it was issued for, else `unknown_target`. The target of an action always has `checkoutId`, so there the handle of a scoped session names its scope by itself.
 
 | Field | Content |
 |---|---|
-| `sessions` | `[{session, sessionId, status, archived, scoped, scopeLabel, targetBranch, groupId, enabledAt, disabledAt}]`. `session` is the handle. Scoped sessions of `--scope` are independent of a repository |
+| `sessions` | `[{session, sessionId, status, archived, scoped, scopeLabel, targetBranch, groupId, enabledAt, disabledAt}]`. `session` is the handle. Scoped sessions of `--scope` are independent of a repository. `archived` means that only the archive still has the session |
 | `selected` | Null, or `{session, categories, pendingDecisions, refusedWaivers, schedule, receipts}`. `receipts` is `ok` or `damaged` |
 | `categories` | `[{category, label, eligible, ineligibleReason, confirmed, rule, decisions, revision}]` as in the audit panel, with `decisions[].correctionPrompt` |
 | `rules` | `{status, digest, items}` |
