@@ -19,6 +19,7 @@ from observability.store import collection_enabled
 from policy import dispatch, routing, standard, tdd
 from policy.preferences import read_launch_preferences
 from visualgate import gate, waiver
+from wip import cli as wip_commands
 
 
 def read(path):
@@ -670,6 +671,8 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:2] and sys.argv[1] in build_outputs.COMMANDS:
             output = build_outputs.main(sys.argv[1:])
+        elif sys.argv[1:2] == ["wip"]:
+            output = wip_commands.main(sys.argv[2:])
         else:
             output = main(parser().parse_args())
         print(output if isinstance(output, str) else encode(output))

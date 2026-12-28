@@ -108,6 +108,13 @@ def register_group_parser(commands):
     c.add_argument("--deliver", action="store_true")
     c.add_argument("--no-send", action="store_true")
 
+    c = sub.add_parser("prepare-direct")
+    c.add_argument("--group", required=True)
+    c.add_argument("--command", required=True)
+    c.add_argument("--dispatcher", required=True)
+    c.add_argument("--epoch", required=True, type=int)
+    c.add_argument("--worker-read", help="saved t3_thread_read pages that show the running Worker of a steer")
+
     c = sub.add_parser("notify")
     c.add_argument("--file", required=True, help="group-notification JSON file or -")
     c.add_argument("--dispatcher", required=True)
@@ -352,6 +359,8 @@ def dispatch_group(root, args):
                 role="dispatcher", no_send=bool(args.no_send),
             )
         return res
+    if op == "prepare-direct":
+        return {"outcome": "not_implemented"}
     if op == "notify":
         n_obj = _read_json(args.file)
         res = group_commands.notify(

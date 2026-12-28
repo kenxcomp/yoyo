@@ -28,6 +28,13 @@ def main():
             c.add_argument("--actual", choices=TIERS, required=True)
             c.add_argument("--reviewer", action="append", default=[])
             c.add_argument("--record", action="store_true", help="save one opt-in comparison for legacy tasks")
+    c = cmds.add_parser("wip")
+    c.add_argument("--scope", choices=("global", "project"), required=True)
+    c.add_argument("--repo", type=Path, default=Path.cwd())
+    change = c.add_mutually_exclusive_group()
+    change.add_argument("--set", type=int, metavar="N")
+    change.add_argument("--clear", action="store_true")
+    c.add_argument("--revision")
     c = cmds.add_parser("replay")
     source = c.add_mutually_exclusive_group(required=True)
     source.add_argument("--repo", type=Path)
@@ -39,6 +46,8 @@ def main():
     c = cmds.add_parser("test-gate")
     c.add_argument("--repo", type=Path, default=Path.cwd())
     args = cli.parse_args()
+    if args.op == "wip":
+        return {"outcome": "not_implemented"}
     if args.op == "test-gate":
         from policy import test_gate
         repo = args.repo.expanduser().resolve()
