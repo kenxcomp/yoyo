@@ -68,7 +68,7 @@ Run `bash "$AUTO_STATE" report [--group "$GROUP_ID" --target-ref "$TARGET_REF"] 
 6. Then open the audit panel (Operation 5) so the user can review the decisions. `disable` never starts it.
 
 ### 5. Audit Panel & Standing Rules (`open audit panel` / `manage standing rules`)
-**Embedded view first.** Run `python3 -B "$PLUGIN_ROOT/scripts/t3-native-bridge.py" capability`. Only when it prints `"mode": "embedded"`, pipe `{"version": 1, "threads": [{"threadId": "<current thread ID>", "projectId": null, "checkout": "<absolute checkout path>"}]}` once to the same script with `register-context`. On `registered`, point the user to **Audit** in the embedded Yoyo view and open no panel. For every other mode or outcome, if the command is missing or fails, or if the user asks for the panel, do exactly what follows.
+**Embedded view first.** Run `python3 -B "$PLUGIN_ROOT/scripts/t3-native-bridge.py" capability`. Only when it prints `"mode": "embedded"`, pipe `{"version": 1, "threads": [{"threadId": "<current thread ID>", "projectId": null, "checkout": "<absolute checkout path>"}]}` once to the same script with `register-context`. Only on `registered` with an empty `skipped`, point the user to **Audit** in the embedded Yoyo view and open no panel. For every other mode or outcome, if the checkout was skipped, if the command is missing or fails, or if the user asks for the panel, do exactly what follows.
 
 1. Open the panel in T3's Browser. Use `--rules-only` when the user only wants to manage rules:
    ```bash

@@ -123,6 +123,25 @@ def _write_atomic(path, data):
             Path(tmp.name).unlink(missing_ok=True)
 
 
+def _prompt_value(layers, scope, prompt):
+    """What a layer stores for a prompt. None means no entry, so the prompt of an outer scope applies."""
+    if prompt is None:
+        return None
+    require(isinstance(prompt, str), "invalid ui design prompt")
+    cleaned = prompt.replace("\r\n", "\n").replace("\r", "\n").strip()
+    _validate_ui_prompt(cleaned)
+    outer = next((layers[level]["uiDesignPrompt"] for level in reversed(SCOPES[:SCOPES.index(scope)])
+                  if "uiDesignPrompt" in layers[level]), "")
+    # An empty entry is only needed to hide a prompt of an outer scope.
+    return cleaned if cleaned or outer else None
+
+
+def is_prompt_saved(layers, scope, prompt):
+    """Whether the stored layers have the effect that saving this prompt in this scope has."""
+    stored = layers[scope].get("uiDesignPrompt")
+    return stored == _prompt_value(layers, scope, prompt) or stored == "" and prompt is not None and not prompt.strip()
+
+
 def save_preferences(keys, *, revision, scope, tier=_UNSET, shadow=_UNSET, metrics=_UNSET,
                      ui_design=_UNSET, ui_design_prompt=_UNSET, wait=None, start=None):
     """wait: seconds until a held lock is reported as busy. start: called once under the lock, before the write."""
@@ -158,24 +177,11 @@ def save_preferences(keys, *, revision, scope, tier=_UNSET, shadow=_UNSET, metri
             else:
                 layer["uiDesign"] = ui_design
         if ui_design_prompt is not _UNSET:
-            if ui_design_prompt is None:
+            prompt = _prompt_value(_view(data, keys)["layers"], scope, ui_design_prompt)
+            if prompt is None:
                 layer.pop("uiDesignPrompt", None)
             else:
-                require(isinstance(ui_design_prompt, str), "invalid ui design prompt")
-                cleaned = ui_design_prompt.replace("\r\n", "\n").replace("\r", "\n").strip()
-                _validate_ui_prompt(cleaned)
-                if cleaned:
-                    layer["uiDesignPrompt"] = cleaned
-                else:
-                    ancestor_prompt = ""
-                    for level in SCOPES[:SCOPES.index(scope)]:
-                        src = data["global_layer"] if level == "global" else data[level].get(keys.get(level, ""), {})
-                        if "uiDesignPrompt" in src:
-                            ancestor_prompt = src["uiDesignPrompt"]
-                    if ancestor_prompt:
-                        layer["uiDesignPrompt"] = ""
-                    else:
-                        layer.pop("uiDesignPrompt", None)
+                layer["uiDesignPrompt"] = prompt
         _validate(layer)
         if metrics is not _UNSET and metrics is not None:
             data["metrics"] = metrics

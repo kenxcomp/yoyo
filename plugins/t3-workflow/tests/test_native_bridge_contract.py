@@ -168,6 +168,14 @@ class CommandLine(unittest.TestCase):
                 self.assertEqual(done.stdout.count("\n"), 1)
         self.assertEqual(list(self.home.rglob("native-bridge/*")), [])
 
+    def test_a_skill_keeps_its_panel_for_a_skipped_checkout(self):
+        for name in ("t3-autonomous-mode", "t3-retry", "t3-model-settings"):
+            text = (ROOT / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+            route, = (line for line in text.splitlines() if "register-context" in line)
+            with self.subTest(name):
+                self.assertIn("Only on `registered` with an empty `skipped`", route)
+                self.assertIn("if the checkout was skipped", route)
+
     def test_a_usage_error_is_one_line(self):
         for args, text in (((), ""), (("start", "--dev-origin", "http://x/path"), ""), (("register-context",), "[]"),
                            (("register-context",), '{"version": 1, "other": 1}')):

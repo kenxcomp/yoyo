@@ -175,9 +175,9 @@ def classify(_service, entry):
     choice = params if action == "uiDesign.save" else params.get("uiDesign")
     if choice:
         found = preferences.read_preferences(settings.keys)
-        layer = found["layers"][params["scope"]]
-        parts["uiDesign"] = (layer.get("uiDesign"), layer.get("uiDesignPrompt") or "") == (
-            choice["mode"], (choice["prompt"] or "").strip()), found["revision"]
+        layers, scope = found["layers"], params["scope"]
+        parts["uiDesign"] = layers[scope].get("uiDesign") == choice["mode"] and preferences.is_prompt_saved(
+            layers, scope, choice["prompt"]), found["revision"]
     if not any(saved for saved, _revision in parts.values()):
         return "failed", None, [], []
     if len(parts) == 1:

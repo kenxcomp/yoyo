@@ -100,7 +100,7 @@ if [ "$MODE" != uninstall ]; then
            crossrepo/{__init__,discovery,guard,host,payload,routes}.py \
            inquiry/{__init__,answering,asking,commands,gates,journal,peers,probe,release,resuming,sessions,wire}.py \
            kerrigan/{__init__,inbox,registry,replies,requests,store,wire}.py \
-           nativebridge/{__init__,audit,capability,contexts,control,hub,lifecycle,model_settings,operations,paths,project_groups,retry_adapter,router,server}.py \
+           nativebridge/{__init__,audit,candidate_files,capability,contexts,control,hub,lifecycle,model_settings,operations,paths,project_groups,retry_adapter,router,server}.py \
            sidebar/{__init__,archive,layout,observations,placement,records,tidy}.py \
            retirement/{__init__,admission,direct,evidence,execute,facts,gitfacts,ledger,listings,messages,phases,plan,preflight,scope,settled}.py \
            recommendations/{__init__,cache,evidence,panel}.py \

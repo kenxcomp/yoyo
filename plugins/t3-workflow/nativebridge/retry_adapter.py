@@ -1,11 +1,7 @@
 """Breakpoints, retry sessions and guarded adoption, on top of the retry store (contract, section 9.4)."""
-from functools import lru_cache
-import hashlib
 import os
-from pathlib import Path
 import re
 import secrets
-import stat
 
 from communication.contracts import digest, require
 from inquiry.wire import is_text
@@ -14,14 +10,11 @@ from retry import snapshots
 from retry.panel import RetryPanelApp
 from retry.store import RetryStore
 
-from . import LOCK_WAIT, Refused
+from . import LOCK_WAIT, Refused, candidate_files
 from .operations import Plan, attempt, instruction
 
-MAX_RUNS, TEXT_LIMIT = 200, 1024 * 1024
+MAX_RUNS = 200
 ROUTE, CREATES = ("provider", "model", "effort"), ("snapshot.create", "session.plan")
-CHANGES = {"A": "added", "M": "modified", "D": "deleted", "T": "type_changed"}
-DIFF = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", "--raw", "--numstat",
-        "--no-abbrev", "-z")
 OFFERS = {"unchanged": ["adopt"], "resumable": ["resume", "cancel"], "uncertain": ["finalize", "abandon"]}
 FIXED = {"resume": "resumable", "cancel": "resumable", "finalize": "uncertain", "abandon": "uncertain",
          "cleanup": "adopted"}
@@ -56,79 +49,6 @@ def _row(rows, name):
     if found is None:
         raise Refused("unknown_target")
     return found
-
-
-# ---- files of a candidate ----
-def _lines(path):
-    """The lines that Git would count for a new file, or None for a binary, special or very large one."""
-    try:
-        info = os.lstat(path)
-        if stat.S_ISLNK(info.st_mode):
-            return 1
-        if not stat.S_ISREG(info.st_mode) or info.st_size > TEXT_LIMIT:
-            return None
-        data = Path(path).read_bytes()
-    except OSError:
-        return None
-    return None if b"\0" in data[:8000] else data.count(b"\n") + bool(data and not data.endswith(b"\n"))
-
-
-def _changes(cwd, *revisions):
-    """[{path, change, added, removed}] between two commits, or between one commit and the files on disk.
-
-    It only reads: no index refresh, no object, no filter for display."""
-    fields, rows = gitfacts.git(cwd, *DIFF, *revisions, "--")[1].split("\0"), {}
-    while fields:
-        field = fields.pop(0)
-        if field.startswith(":"):
-            before, after, _old, _new, letter = field[1:].split(" ")
-            path = fields.pop(0)
-            rows[path] = {"path": path, "change": CHANGES.get(letter[0], "unknown"), "added": None, "removed": None,
-                          "link": "160000" in (before, after)}
-        elif field:
-            added, removed, path = field.split("\t", 2)
-            if added != "-" and not rows[path]["link"]:
-                rows[path].update(added=int(added), removed=int(removed))
-    if len(revisions) == 1:
-        for path in _untracked(cwd):
-            if path in rows:
-                # The file left the index and still exists, so Git compares nothing.
-                rows[path].update(change="modified", added=None, removed=None)
-            else:
-                count = _lines(os.path.join(cwd, path))
-                rows[path] = {"path": path, "change": "added", "added": count, "removed": None if count is None else 0}
-    return [{name: row[name] for name in ("path", "change", "added", "removed")} for _path, row in sorted(rows.items())]
-
-
-def _untracked(cwd):
-    return [name for name in gitfacts.git(cwd, "ls-files", "--others", "--exclude-standard", "-z")[1].split("\0")
-            if name]
-
-
-@lru_cache(maxsize=512)
-def _recorded(cwd, base, result):
-    # Both commits are pinned, so the answer never changes.
-    return tuple(_changes(cwd, base, result))
-
-
-def _files(store, session, candidate):
-    """(state, rows) of the live or recorded result against the pinned base."""
-    path, saved = candidate.get("worktreePath"), candidate.get("resultSha")
-    try:
-        if saved and (session.get("outcome") or session.get("pendingResolution") or not path):
-            return "ok", list(_recorded(str(store.repo), session["snapshotSha"], saved))
-        if not path:
-            return "none", []
-        if snapshots.repo_paths(path)[0] != Path(path).resolve():
-            return "unavailable", []
-        return "ok", _changes(path, session["snapshotSha"])
-    except (ValueError, OSError, RuntimeError):
-        return "unavailable", []
-
-
-def _sums(rows):
-    return {"files": len(rows), "added": sum(row["added"] or 0 for row in rows),
-            "removed": sum(row["removed"] or 0 for row in rows)}
 
 
 # ---- the projection ----
@@ -175,7 +95,7 @@ def _adoption(service, session):
 
 
 def _candidate(store, session, row, problems):
-    state, files = _files(store, session, row)
+    state, files = candidate_files.files(store, session, row)
     if state == "unavailable":
         problems.append(session["id"])
     hidden = _is_blind(session)
@@ -183,7 +103,8 @@ def _candidate(store, session, row, problems):
             "elapsedMs": row.get("elapsedMs"), "summary": _hide(row.get("summary") or "", session),
             "hasWorktree": bool(row.get("worktreePath")),
             **{name: None if hidden else row.get(name) or None for name in ("threadId", "provider", "model", "effort")},
-            "diff": {"state": state, **_sums(files), "unknown": sum(item["added"] is None for item in files)}}
+            "diff": {"state": state, **candidate_files.sums(files),
+                     "unknown": sum(item["added"] is None for item in files)}}
 
 
 def _session(service, store, session, problems):
@@ -221,7 +142,8 @@ def read(service, query):
     shown.update(lists)
     if "sessionId" in query:
         session = _row(data["sessions"], query["sessionId"])
-        shown["files"] = _files(store, session, _row(session["candidates"], query["candidateId"]))[1]
+        candidate = _row(session["candidates"], query["candidateId"])
+        shown["files"] = candidate_files.files(store, session, candidate)[1]
     shown["problems"] = [{"scope": name, "code": "unreadable"} for name in dict.fromkeys(problems)]
     return "partial" if problems else "ok" if any(lists.values()) else "empty", shown, digest(data)
 
@@ -231,37 +153,11 @@ def query_of(call):
 
 
 # ---- adoption: what the user confirms ----
-def _content(path):
-    try:
-        info = os.lstat(path)
-        if stat.S_ISLNK(info.st_mode):
-            return ["link", os.readlink(path)]
-        if stat.S_ISDIR(info.st_mode):
-            return ["folder", gitfacts.git(path, "rev-parse", "HEAD", ok=(0, 128))[1]]
-        found = hashlib.sha256()
-        with open(path, "rb") as handle:
-            for part in iter(lambda: handle.read(1024 * 1024), b""):
-                found.update(part)
-        return [info.st_mode & 0o111, found.hexdigest()]
-    except FileNotFoundError:
-        return ["missing"]
-
-
-def _tree(path):
-    """Everything an adoption reads or could overwrite: HEAD, branch, index, and changed and new files."""
-    changes = gitfacts.tree_status(path)[0]
-    return {"head": gitfacts.git_line(path, "rev-parse", "HEAD"),
-            "branch": gitfacts.git(path, "symbolic-ref", "-q", "--short", "HEAD", ok=(0, 1))[1].strip() or None,
-            "index": hashlib.sha256(os.fsencode(gitfacts.git(path, "ls-files", "--stage", "-z")[1])).hexdigest(),
-            "changes": len(changes), "files": [[os.fsencode(name).hex(), _content(os.path.join(path, name))]
-                                               for name in sorted({name for row in changes for name in row[1:]})]}
-
-
 def _seen(store, session, kind, winner, backup):
     """(digest of the state that the user confirms, the checkout). The start check computes it again."""
-    tree = _tree(store.repo)
+    tree = candidate_files.tree(store.repo)
     return digest([kind, session, backup, None if kind == "cleanup" else tree,
-                   _tree(winner["worktreePath"]) if kind == "adopt" else None]), tree
+                   candidate_files.tree(winner["worktreePath"]) if kind == "adopt" else None]), tree
 
 
 def _case(service, data, params):
@@ -293,12 +189,14 @@ def prepare(service, call):
     session, winner, pending = _case(service, data, call.params)
     pinned = pending.get("resultSha") or (winner.get("resultSha") if session.get("outcome") else None)
     backup = pending.get("backupId") or _backup_of(session) or "preadopt-" + secrets.token_hex(4)
+    path = winner.get("worktreePath")
     try:
         expected, tree = _seen(store, session, kind, winner, backup)
-        path = winner.get("worktreePath")
-        files = _changes(str(store.repo), session["snapshotSha"], pinned) if pinned else _changes(
-            path, session["snapshotSha"])
-        edited = bool(pinned and path and os.path.isdir(path) and _changes(path, pinned))
+        files = candidate_files.changes(store.repo, session["snapshotSha"], pinned) if pinned else (
+            candidate_files.live(path, session["snapshotSha"]))
+        edited = candidate_files.edited(path, pinned)
+        # The owner saves the folder again before it resumes. It would fail and drop its pending record.
+        require(kind != "resume" or edited is not None or not path or not os.path.lexists(path), "unreadable winner")
     except (ValueError, OSError):
         raise Refused("owner_refused", data={"reason": "the candidate or the checkout cannot be read"}) from None
     return expected, {
@@ -307,8 +205,8 @@ def prepare(service, call):
         "keepOthers": call.params.get("keepOthers", True), "others": [
             {"candidateId": row["id"], "alias": row["alias"], "status": row["status"],
              "hasWorktree": bool(row.get("worktreePath"))} for row in session["candidates"] if row is not winner],
-        **_sums(files), "destination": {"branch": tree["branch"], "head": tree["head"],
-                                        "dirtyCount": tree["changes"]}}, backup
+        **candidate_files.sums(files),
+        "destination": {"branch": tree["branch"], "head": tree["head"], "dirtyCount": tree["changes"]}}, backup
 
 
 # ---- writes ----

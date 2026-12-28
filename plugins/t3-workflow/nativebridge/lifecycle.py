@@ -229,7 +229,7 @@ def _is_current(directory, record, origins):
 
 
 def start(dev_origins):
-    origins = sorted(dev_origins)
+    origins, directory = sorted(dev_origins), None
     try:
         directory = paths.open_runtime(create=True)
         paths.socket_path(directory)
@@ -249,6 +249,9 @@ def start(dev_origins):
         return {"outcome": "failed", "reason": "start_failed"}
     except ValueError:
         return {"outcome": "busy"}
+    finally:
+        if directory:
+            paths.close(directory)
 
 
 @contextmanager

@@ -26,11 +26,12 @@ def isolate_environment():
     os.environ["GIT_NO_LAZY_FETCH"] = "1"
 
 
-def git(cwd, *args, ok=(0,)):
-    """(exit code, stdout as text). File names that are not UTF-8 survive as surrogates."""
+def git(cwd, *args, ok=(0,), env=None):
+    """(exit code, stdout as text). File names that are not UTF-8 survive as surrogates. `env` adds variables."""
     try:
         # A file monitor would start a process that writes into the Git directory.
-        proc = subprocess.run(["git", "-c", "core.fsmonitor=false", *args], cwd=cwd, capture_output=True, timeout=30)
+        proc = subprocess.run(["git", "-c", "core.fsmonitor=false", *args], cwd=cwd, capture_output=True, timeout=30,
+                              env={**os.environ, **env} if env else None)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise GitError(f"git {args[0]} failed: {type(exc).__name__}") from None
     if proc.returncode not in ok:
@@ -57,7 +58,9 @@ def worktrees(cwd):
 
 
 def git_directory(path, common):
-    """The Git directory that a worktree points to, read without Git. None when it is not a worktree of `common`."""
+    """The Git directory of a worktree, read without Git. None when it is not a worktree of `common`.
+
+    The `.git` file of a main checkout with a separate Git directory points to `common` itself."""
     pointer = Path(path) / ".git"
     try:
         mode = pointer.lstat().st_mode
@@ -70,7 +73,8 @@ def git_directory(path, common):
         found = (Path(path) / text.removeprefix("gitdir: ")).resolve(strict=True)
     except (OSError, ValueError):
         return None
-    return found if text.startswith("gitdir: ") and found.parent == common / "worktrees" else None
+    known = found == common or found.parent == common / "worktrees"
+    return found if text.startswith("gitdir: ") and known else None
 
 
 def path_class(path, common, registered):

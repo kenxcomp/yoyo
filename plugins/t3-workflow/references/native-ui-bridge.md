@@ -153,7 +153,7 @@ A write waits at most 5 seconds for each owner lock and is then refused with `bu
  "threads": [{"threadId": "sample-thread", "projectId": "P1", "checkout": "/sample/repo"}]}
 ```
 
-`projectPages` is a complete page chain of `t3_project_list`. `threads` has at most 200 entries, and `projectId` may be null. A path must be inside a Git checkout. The reply has `repositories` (`[{repositoryId, name}]`) and `skipped` (`[{projectId, threadId, reason}]` with the reason `not_a_checkout` or `unreadable`). Registered contexts survive a restart. Repositories in the Kerrigan state are admitted too. HTTP never adds a repository.
+`projectPages` is a complete page chain of `t3_project_list`. `threads` has at most 200 entries, and `projectId` may be null. A path must be inside a Git checkout. The reply has `repositories` (`[{repositoryId, name}]`) and `skipped` (`[{projectId, threadId, reason}]` with the reason `not_a_checkout` or `unreadable`). A skipped row was not admitted, although the outcome is `registered`. Registered contexts survive a restart. Repositories in the Kerrigan state are admitted too. HTTP never adds a repository.
 
 | Route | Content |
 |---|---|
@@ -278,7 +278,7 @@ After a recovery the label is `#1-12 r1` and the version `1-12:1`. The hub quote
 - `tasks`: `[{taskId, workerThreadId, phase, state, reason, steps, branch, commit, runId, pr, finished, settle}]`.
 - `data.focus`: `{repositoryId, groupId, taskId, decisionId}` or null, over all pages: the oldest open decision, then the lower group and task ID.
 
-`phase` is `plan`, `implement`, `review`, `deliver` or `unknown`. `steps` has these four, each `{name, state}` with `done`, `current`, `open` or `unknown`. `state` and `reason.code` are:
+`phase` is `plan`, `implement`, `review`, `deliver` or `unknown`. `steps` has these four, each `{name, state}` with `done`, `current`, `open` or `unknown`. Direct and Standard tasks have one stage, which is `implement`, and their `plan` is `unknown` because no plan step is recorded. `state` and `reason.code` are:
 
 | `state` | `reason.code` |
 |---|---|
@@ -366,7 +366,7 @@ I confirm post-merge task.settle for group G1, task T1, worker W1, at head H1, p
 - `session.close` ends a session without an adoption, with the outcome `selected` (with `winnerId`), `all_rejected` or `cancelled`. It removes no worktree.
 - `result` has `snapshotId`, `sessionId` or `name`. `session.plan` also returns `result.instruction`, a `compose` to the thread with `Run /t3-retry for existing session S1. Dispatch its pending candidates only. Do not create another session.` The bridge starts no model.
 
-**Adoption.** `kind` is `adopt`, `resume`, `cancel`, `finalize`, `abandon` or `cleanup`. `winnerId` and `keepOthers` are given for `adopt` and left out otherwise. A left out `keepOthers` counts as true. The preview is `{kind, sessionId, winnerId, alias, resultSha, backupId, candidateEdited, keepOthers, others, files, added, removed, destination: {branch, head, dirtyCount}}`. For `resume`, `finalize` and `abandon` it shows the pinned result. `candidateEdited` means that later edits of the candidate are not part of the adoption.
+**Adoption.** `kind` is `adopt`, `resume`, `cancel`, `finalize`, `abandon` or `cleanup`. `winnerId` and `keepOthers` are given for `adopt` and left out otherwise. A left out `keepOthers` counts as true. The preview is `{kind, sessionId, winnerId, alias, resultSha, backupId, candidateEdited, keepOthers, others, files, added, removed, destination: {branch, head, dirtyCount}}`. For `resume`, `finalize` and `abandon` it shows the pinned result. `candidateEdited` means that later edits of the candidate are not part of the adoption. It is null if the candidate's folder is gone or cannot be read. A folder that exists and cannot be read stops `adopt` and `resume`, and a missing one stops `adopt`. `destination.head` is null in a repository without a commit.
 
 `adoption.state`, the same in `operation.result.state`:
 

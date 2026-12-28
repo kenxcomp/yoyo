@@ -233,6 +233,8 @@ class Journal:
         def wanted(entry):
             return entry["resources"]["backupId"] if entry and entry.get("keepOthers") is False else None
 
+        if not backup:
+            return False
         with self.lock:
             if self.cleanups is None:
                 self.cleanups = {wanted(paths.read_json(folder, name, ENTRY_LIMIT))

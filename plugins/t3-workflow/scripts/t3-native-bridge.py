@@ -49,6 +49,8 @@ def run(args):
     if args.command == "register-context":
         return lifecycle.register(sys.stdin.buffer.read(lifecycle.INPUT_LIMIT + 1))
     if args.command == "settle-preview":
+        from retirement import gitfacts
+        gitfacts.isolate_environment()      # Otherwise `git status` may refresh the index of a worktree.
         return project_groups.settle_preview(args.repo, args.group, args.task)
     return getattr(lifecycle, args.command)()
 

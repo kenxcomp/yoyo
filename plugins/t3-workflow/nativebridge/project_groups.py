@@ -36,11 +36,14 @@ def _merged(use):
 
 
 def _steps(use, published, merged):
-    """(phase, steps) from recorded stages. A stage that nothing proves stays unknown."""
-    stage = use.task.get("stage")
-    at = 3 if published or merged or use.intent else stage - 1 if stage in (1, 2, 3) else None
-    # A direct task has no plan of its own, and only a dispatched stage proves the ones before it.
-    proven = use.flow.get("authorized") is True and use.flow.get("direct") is not True
+    """(phase, steps) from the execution path and the recorded milestones. A step that nothing proves stays unknown."""
+    flow, stage, direct = use.flow, use.task.get("stage"), use.flow.get("direct") is True
+    # A direct or Standard task implements in its only stage, and no plan step is recorded for it.
+    single, delivered = direct or "standard" in flow, bool(published or merged)
+    at = 3 if delivered or use.intent else None if stage not in (1, 2, 3) else 1 if single else stage - 1
+    # Only a dispatched stage proves the ones before it. `verify_success` needs a review for all but direct tasks.
+    staged = flow.get("authorized") is True and not single
+    proven = (staged, staged or delivered, staged or bool(published or merged and flow) and not direct)
     ended = use.intent.get("settled") or use.task.get("status") == "settled"
 
     def state(number):
@@ -48,7 +51,7 @@ def _steps(use, published, merged):
             return "unknown"
         if number == at:
             return "done" if ended else "current"
-        return "open" if number > at else "done" if proven or number == 2 and published else "unknown"
+        return "open" if number > at else "done" if proven[number] else "unknown"
 
     return "unknown" if at is None else PHASES[at], [
         {"name": name, "state": state(number)} for number, name in enumerate(PHASES)]

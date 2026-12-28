@@ -1,0 +1,192 @@
+"""The files of retry candidates and of the checkout, as the retry store captures them (contract, section 9.4).
+
+Every function only reads. The index, the objects and the references of the repository stay as they are."""
+from contextlib import contextmanager
+from functools import lru_cache
+import hashlib
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+
+from communication.contracts import require
+from retirement import gitfacts
+from retry import snapshots
+
+TEXT_LIMIT = 1024 * 1024
+CHANGES = {"A": "added", "M": "modified", "D": "deleted", "T": "type_changed"}
+DIFF = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", "--raw", "--numstat",
+        "--no-abbrev", "-z")
+# A file monitor or a split index would write into the Git directory, even for a private index.
+PRIVATE = ("-c", "core.fsmonitor=false", "-c", "core.splitIndex=false")
+
+
+# ---- the index of the owner ----
+def _head(cwd):
+    """(commit, branch), each None if there is none. A damaged HEAD raises, because Git refuses to resolve its name."""
+    name = gitfacts.git(cwd, "symbolic-ref", "-q", "HEAD", ok=(0, 1))[1].strip()
+    # A branch without a commit has a name and no object.
+    commit = gitfacts.git(cwd, "rev-parse", "-q", "--verify", "HEAD", ok=(0, 1) if name else (0,))[1].strip()
+    return commit or None, name.removeprefix("refs/heads/") or None
+
+
+@contextmanager
+def _private(cwd, entries=""):
+    """The environment of the owner's private index, with more `entries` in the form of `update-index --index-info`."""
+    with tempfile.TemporaryDirectory(prefix="t3-bridge-idx-") as folder:
+        try:
+            env = snapshots.private_index(cwd, _head(cwd)[0], folder, config=PRIVATE)
+            if entries:
+                snapshots._git_bytes(cwd, *PRIVATE, "-c", "core.ignoreStat=false", "update-index", "-z", "--index-info",
+                                     extra_env=env, input_bytes=os.fsencode(entries))
+        except (RuntimeError, subprocess.TimeoutExpired):
+            raise gitfacts.GitError("the index cannot be read") from None
+        yield env
+
+
+@contextmanager
+def _index(cwd):
+    """The environment in which Git sees every edit that the owner captures.
+
+    A copy is made only if the index hides an edit behind an assume-unchanged mark, or may be missing."""
+    marks = {row[:2] for row in gitfacts.git(cwd, "ls-files", "-v", "-z")[1].split("\0")}
+    if marks != {""} and "h " not in marks:
+        yield None
+    else:
+        with _private(cwd) as env:
+            yield env
+
+
+# ---- changes ----
+def _lines(path):
+    """The lines that Git would count for a new file, or None for a binary, special or very large one."""
+    try:
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode):
+            return 1
+        if not stat.S_ISREG(info.st_mode) or info.st_size > TEXT_LIMIT:
+            return None
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    return None if b"\0" in data[:8000] else data.count(b"\n") + bool(data and not data.endswith(b"\n"))
+
+
+def _diff(cwd, revisions, env=None):
+    """{path: row} of what Git compares. `base` is the mode and object of the first revision."""
+    fields, rows = gitfacts.git(cwd, *DIFF, *revisions, "--", env=env)[1].split("\0"), {}
+    while fields:
+        field = fields.pop(0)
+        if field.startswith(":"):
+            before, after, old, _new, letter = field[1:].split(" ")
+            path = fields.pop(0)
+            rows[path] = {"path": path, "change": CHANGES.get(letter[0], "unknown"), "added": None, "removed": None,
+                          "base": f"{before} {old}", "link": "160000" in (before, after)}
+        elif field:
+            added, removed, path = field.split("\t", 2)
+            if added != "-" and not rows[path]["link"]:
+                rows[path].update(added=int(added), removed=int(removed))
+    return rows
+
+
+def changes(cwd, *revisions):
+    """[{path, change, added, removed}] between two commits, or between one commit and the files on disk."""
+    if len(revisions) == 2:
+        rows = _diff(cwd, revisions)
+    else:
+        with _index(cwd) as env:
+            rows = _diff(cwd, revisions, env)
+            new = [name for name in gitfacts.git(cwd, "ls-files", "--others", "--exclude-standard", "-z", env=env)[1]
+                   .split("\0") if name]
+        known = {path: rows[path]["base"] for path in new if path in rows}
+        if known:
+            # The commit has these files and the index does not, so Git compares them only after they are added to it.
+            with _private(cwd, "".join(f"{base}\t{path}\0" for path, base in known.items())) as env:
+                rows = _diff(cwd, revisions, env)
+        for path in new:
+            if path not in known:
+                count = _lines(os.path.join(cwd, path))
+                rows[path] = {"path": path, "change": "added", "added": count, "removed": None if count is None else 0}
+    return [{name: row[name] for name in ("path", "change", "added", "removed")} for _path, row in sorted(rows.items())]
+
+
+def live(path, base):
+    """The changes of a candidate on disk against `base`, only while its folder is its own worktree."""
+    try:
+        top = snapshots.repo_paths(path)[0]
+    except (RuntimeError, subprocess.TimeoutExpired):
+        top = None
+    require(top == Path(path).resolve(), "the candidate has no worktree of its own")
+    return changes(path, base)
+
+
+@lru_cache(maxsize=512)
+def _recorded(cwd, base, result):
+    # Both commits are pinned, so the answer never changes.
+    return tuple(changes(cwd, base, result))
+
+
+def files(store, session, candidate):
+    """(state, rows) of the live or recorded result against the pinned base."""
+    path, saved = candidate.get("worktreePath"), candidate.get("resultSha")
+    try:
+        if saved and (session.get("outcome") or session.get("pendingResolution") or not path):
+            return "ok", list(_recorded(str(store.repo), session["snapshotSha"], saved))
+        return ("ok", live(path, session["snapshotSha"])) if path else ("none", [])
+    except (ValueError, OSError):
+        return "unavailable", []
+
+
+def edited(path, pinned):
+    """Whether a candidate differs from its pinned result, or None if its folder cannot be read."""
+    try:
+        return bool(pinned and path and live(path, pinned))
+    except (ValueError, OSError):
+        return None
+
+
+def sums(rows):
+    return {"files": len(rows), "added": sum(row["added"] or 0 for row in rows),
+            "removed": sum(row["removed"] or 0 for row in rows)}
+
+
+# ---- what the user confirms ----
+def _content(path):
+    try:
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode):
+            return ["link", os.readlink(path)]
+        if stat.S_ISDIR(info.st_mode):
+            return ["folder", gitfacts.git(path, "rev-parse", "HEAD", ok=(0, 128))[1]]
+        if not stat.S_ISREG(info.st_mode):
+            return ["special", info.st_mode]
+        found = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for part in iter(lambda: handle.read(1024 * 1024), b""):
+                found.update(part)
+        return [info.st_mode & 0o111, found.hexdigest()]
+    except (FileNotFoundError, NotADirectoryError):
+        # A parent folder that has become a file leaves no file below it.
+        return ["missing"]
+
+
+def _changed(cwd, env):
+    """The paths of each tracked change and new file. A rename has two."""
+    fields, found = gitfacts.git(cwd, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+                                 "--ignore-submodules=none", env=env)[1].split("\0"), []
+    while fields:
+        field = fields.pop(0)
+        if field:
+            found.append([field[3:], *([fields.pop(0)] if "R" in field[:2] or "C" in field[:2] else [])])
+    return found
+
+
+def tree(path):
+    """Everything an adoption reads or could overwrite: HEAD, branch, index, and changed and new files."""
+    head, branch = _head(path)
+    with _index(path) as env:
+        changed, index = _changed(path, env), gitfacts.git(path, "ls-files", "--stage", "-z", env=env)[1]
+    return {"head": head, "branch": branch, "index": hashlib.sha256(os.fsencode(index)).hexdigest(),
+            "changes": len(changed), "files": [[os.fsencode(name).hex(), _content(os.path.join(path, name))]
+                                               for name in sorted({name for row in changed for name in row})]}
