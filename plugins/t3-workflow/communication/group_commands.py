@@ -515,7 +515,20 @@ def verify_merge_gate(repo, *, group_id, command_id, pr_observation,
 
 
 def complete(repo, *, group_id, command_id, dispatcher_thread, epoch,
-             status="completed", result_ref=None, error=None, worker_read=None):
+             status="completed", result_ref=None, error=None, worker_read=None, no_send=False):
+    """The transition with the coding cap around it. A new send can answer that it has to wait (wip-cap.md)."""
+    from wip import Waiting, marked
+    gate = marked.Gate(repo, command_id, dispatcher_thread, worker_read=worker_read, no_send=no_send)
+    try:
+        group, result = _complete(repo, gate, group_id=group_id, command_id=command_id, dispatcher_thread=dispatcher_thread,
+                                  epoch=epoch, status=status, result_ref=result_ref, error=error, worker_read=worker_read)
+    except Waiting as waiting:
+        return gate.note.attach(waiting.answer)
+    gate.finish(group, status)
+    return gate.note.attach(result)
+
+
+def _complete(repo, gate, *, group_id, command_id, dispatcher_thread, epoch, status, result_ref, error, worker_read):
     require(status in ("completed", "rejected", "held", "reconcile_required", "dispatched"),
             "invalid command status")
     existing = find_group(repo, group_id=group_id, strict=True)
@@ -523,6 +536,7 @@ def complete(repo, *, group_id, command_id, dispatcher_thread, epoch,
     from crossrepo import guard
     check_cross_repo = guard.before_complete(
         repo, existing, command_id, status=status, dispatcher=dispatcher_thread, error=error, worker_read=worker_read,
+        admit=gate.admit,
     )
     with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
@@ -561,11 +575,13 @@ def complete(repo, *, group_id, command_id, dispatcher_thread, epoch,
             elif status == "rejected":
                 require(cmd.get("status") == "queued" or settled_hold or cmd.get("claimedEpoch") == epoch,
                         "re-claim command in current epoch before rejecting")
+            if status == "completed":
+                gate.check_dispatched(group, cmd)
             check_cross_repo(group)
         idem, refresh_item = _finalize_command_completion(
             group, cmd, status=status, result_ref=result_ref, error=error,
         )
-        return {
+        return group, {
             "command": cmd, "idempotent": idem,
             "completedOpsSinceRefresh": group.get("completedOpsSinceRefresh", 0),
             "refreshOutbox": format_delivery(refresh_item),

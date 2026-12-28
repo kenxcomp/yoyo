@@ -151,7 +151,9 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
             config, selection, observed=None, tier=None,
             launch=None, retry=None, approve=False, resolution=None, fresh_context=False,
             group=None, authorized_by=None, legacy_plan_confirmed=False, command_id=None,
-            activate=False, approval=None):
+            activate=False, approval=None, admit=None):
+    """`admit(record, command)` counts the checked request or leaves by an exception. Nothing outside `record` changes
+    before it."""
     require(not fresh_context or (stage in (2, 3) and resolution is None and not approve),
             "fresh context requires a stage handoff")
     require(all(host) and batch, "missing environment, project or batch")
@@ -174,7 +176,7 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
         require(selection_hash(observed) == digest(selection), "idle HOST differs from panel batch")
     if record:
         require(digest(config["_routing"]) == record["routing"], "task scope or explicit pins changed")
-    resolving = resolution is not None
+    resolving, mark = resolution is not None, None
     if resolving:
         require(resolution.strip() and len(resolution) <= 3000, "invalid resolution")
     if record:
@@ -238,10 +240,9 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
                 record["authorizedBy"] = dict(authorized_by, legacyConfirmed=bool(legacy_plan_confirmed))
             else:
                 record.pop("authorizedBy", None)
+            mark = gate.activate_late if activate else gate.withdraw
             if activate:
-                gate.activate_late(record)
-            else:
-                gate.withdraw(record)
+                record.setdefault("visualGate", {"v": 1, "source": "late"})
     else:
         require(stage == 1 and launch and not approve and not retry and not resolving, "missing initial task")
         head = start(repo, coordinator, task, launch, tier, record, group=group)
@@ -255,7 +256,8 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
                 contract.check_mockup(launch["meta"].get("uiMockupRef", ""))
             record["visualGate"] = {"v": 1, "source": source}
             if record["expectedRoot"]:
-                gate.write_marker(gate.git_dir(record["expectedRoot"]), record)
+                def mark(record):
+                    gate.write_marker(gate.git_dir(record["expectedRoot"]), record)
     if not retry:
         op = "decision.resolved" if approve or resolving else ("task.start" if stage == 1 else "stage.resume")
         cmd = dict(v=1, task=task, op=op, stage=stage, channel=channel, request=str(uuid4()),
@@ -300,6 +302,10 @@ def prepare(repo, record, *, coordinator, task, channel, stage, host, batch,
         require(digest(selection) == record["selection"], "batch selection changed on retry")
         require(digest(payload) == record["payload"], "payload changed on retry")
     else:
+        if admit:
+            admit(record, cmd)
+        if mark:
+            mark(record)
         record.update(command=cmd, batch=batch, payload=digest(payload),
                       selection=digest(selection), dispatchRenderVersion=render_ver)
         if facts_card:

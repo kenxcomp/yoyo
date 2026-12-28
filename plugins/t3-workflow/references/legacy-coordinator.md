@@ -13,6 +13,18 @@ Read this file **ONLY** when operating in **`non-shared-legacy`** mode (`I-3`, `
    - Override `existing_worktree` / `root`: inspect & pass `EXPECTED_WORKSPACE_PATH`, `EXPECTED_BRANCH`, `EXPECTED_BASE_SHA`, `PREEXISTING_DIRTY_STATE`.
 4. After `t3_thread_launch`, record `threadId` + verbatim `link`, call `t3_thread_read` once (bounded), bind the observed worktree, thread, run, and launch `modelSelection` on `v1` protocol tasks, and update the ledger (`Title | Branch | Link | Stage | Status`). Keep all inter-agent launch cards, handoffs, and receipts in English; only the coordinator communicates with the user in the user's language.
 
+## Machine-Wide Slots
+
+A `version: 1` task uses the same [machine-wide cap](wip-cap.md) as a grouped one.
+
+1. If `prepare` answers `queued_for_wip_slot`, nothing was recorded or sent. Execute `recovery.hostCall` and `recovery.armCommand` if they are there, or run `t3-flow.py wip arm --unavailable` without schedule tools. Keep your inputs, tell the user the position and end the turn.
+2. On `T3_WIP_WAKE_V1` with this thread as `coordinator`, run `status`, then repeat the same `prepare` command with the same inputs. No new option is needed. Resolve a fresh `HOST` batch only if the old one is no longer valid: the place is kept. An unused offer ends after 10 minutes, and the ticket stays in the queue.
+3. On `T3_WIP_ATTENTION_V1` with this thread as `coordinator`, do the same for a ticket. For `receipt_unconsumed`, `consume` the result of the finished run.
+4. Deliver every `wip.wakes` item of an answer: `hostCall`, then `ackCommand`.
+5. A direct task of a Project Group runs `group prepare-direct` before each send. That is the Dispatcher's work, never this thread's.
+
+A raw `non-shared-legacy` card has no shared record, so it is neither refused nor counted. Start one only when no managed route fits, and tell the user that it runs beside the cap.
+
 ## Legacy Stage Handoffs & Wrap-Up
 
 1. Retain the same Host context by default; pass `--fresh-context` only for capacity pressure, lost constraints, or recovery after reconciling state.

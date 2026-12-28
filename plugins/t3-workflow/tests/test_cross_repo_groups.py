@@ -1,6 +1,7 @@
 """Direct cross-repo dispatch, using isolated Git repositories and saved host evidence."""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -36,6 +37,32 @@ def marker(gid, command):
 
 
 class CrossRepoGroups(CrossRepoFixture):
+    def setUp(self):
+        super().setUp()
+        # The tables of one HOME leave more launches and force-closed groups behind than the coding cap allows.
+        prefs = Path(os.environ["HOME"]) / ".config/t3-workflow/strategy.json"
+        prefs.parent.mkdir(parents=True)
+        prefs.write_text(json.dumps({"v": 1, "metrics": False, "global_layer": {"wipCap": 0}, "project": {}, "thread": {},
+                                     "task": {}}))
+        prefs.chmod(0o600)
+
+    def end_runs(self, command):
+        """The run before a choice or steer is over in these tests, and the scheduler has to observe that (wip-cap.md)."""
+        for lease in self.flow("wip", "inspect")["leases"]:
+            if lease["threadId"] and command not in lease["commands"]:
+                deleted = {"environmentId": LOCAL, "threadId": lease["threadId"], "error": {
+                    "_tag": "OrchestratorMcpFailure", "code": "thread_not_found", "message": "The thread does not exist."}}
+                self.flow("wip", "observe", "--admission", lease["admissionId"], "--file", self.file(deleted))
+
+    def intent(self, gid, command, *owner):
+        self.end_runs(command)
+        return super().intent(gid, command, *owner)
+
+    def finish(self, gid, command, *extra, **owner):
+        if "dispatched" in extra:
+            self.end_runs(command)
+        return super().finish(gid, command, *extra, **owner)
+
     def planned(self, gid, **options):
         result = self.dispatch(gid, **options)
         self.assertEqual(result["outcome"], "ready", result)

@@ -10,9 +10,26 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "model-settings")]
 from communication.contracts import decode, encode, require, validate
 from communication.state import project_key
-from policy.preferences import read_preferences, TIERS
+from policy.preferences import read_preferences, read_wip, save_wip, TIERS
 from policy.routing import evaluate, record, replay, validate_strategy
 from settings import Settings
+from wip.delivery import Note
+
+
+def wip(args):
+    """The ceilings of the coding cap. A write can make room, so an allocation pass follows it."""
+    try:
+        project = project_key(args.repo)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        require(args.scope == "global", "the project scope needs a Git repository")
+        project = ""
+    if args.set is None and not args.clear:
+        require(args.revision is None, "--revision belongs to --set or --clear")
+        return read_wip(args.scope, project)
+    require(args.revision, "a write needs the --revision of the last answer")
+    result, note = save_wip(args.scope, project, args.set, args.revision), Note()
+    note.attempt(note.update, lambda _registry, _now: True)
+    return note.attach(result)
 
 
 def main():
@@ -47,7 +64,7 @@ def main():
     c.add_argument("--repo", type=Path, default=Path.cwd())
     args = cli.parse_args()
     if args.op == "wip":
-        return {"outcome": "not_implemented"}
+        return wip(args)
     if args.op == "test-gate":
         from policy import test_gate
         repo = args.repo.expanduser().resolve()

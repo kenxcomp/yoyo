@@ -52,6 +52,7 @@ HELPER = {
         "tests/test_test_gate.py": "WorkflowTestGateIntegrationTests",
         "tests/test_transport.py": "TransportSuiteTest",
         "tests/observation_support.py": "ObservationFixture",
+        "tests/test_wip_unit.py": "StoreCase",
     }.items()},
 }
 
@@ -86,6 +87,8 @@ EXEMPT = {WORKFLOW + path: (tuple(classes.split()), reason) for path, classes, r
     ("tests/test_visual_gate_unit.py", "Temporary PlanBlock Images Fingerprint Verdict Coverage Regression Release Trace",
      "visual gate modules on temporary files and repositories, the only CLI child has its own HOME"),
     ("tests/test_webpanel.py", "Shell Launch", "panel protocol fakes and harmless server or browser launch"),
+    ("tests/test_wip_unit.py", "Allocation TicketKey Classification Registration ReleasePredicate",
+     "scheduling rules on an in-memory registry"),
     ("tests/test_observation_isolation.py", "ObservationIsolation", "every child has an explicit sentinel environment"),
 )}
 

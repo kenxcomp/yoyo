@@ -145,6 +145,27 @@ Git 公共目录中保存一份私有的 `t3-flow-v1` 派发台账，按统筹�
 
 </details>
 
+### 编码 Worker 的并发上限
+
+本机所有仓库和项目组合计，最多同时运行 **3** 个编码 Worker。其余任务按顺序排队，有空位后自动开始。Stage 1 规划不占名额。你可以调整总上限，也可以给某个仓库单独设限：
+
+```bash
+python3 -B scripts/t3-policy.py wip --scope global
+python3 -B scripts/t3-policy.py wip --scope global --set 5 --revision REVISION
+python3 -B scripts/t3-policy.py wip --scope project --repo PATH --set 1 --revision REVISION
+python3 -B scripts/t3-flow.py wip inspect
+```
+
+`0` 表示取消该上限。最后一条命令显示谁占用名额、谁在排队。
+
+请了解以下限制：
+
+- 直接调用宿主的启动、未声明的 `remote-legacy` 启动、原始 `non-shared-legacy` 启动、旧版插件，以及你自己直接发起的运行，既不会被拦截，也不计入名额。
+- 两份登记文件都丢失，且你用 `wip repair --accept-lost-registry` 确认后，仍在运行的任务要到下一次受管步骤才重新计入，之前排队的任务也不会收到唤醒。不要删除 `~/.config/t3-workflow/wip/`，空目录会被当作首次使用。
+- 有任务排队时，一个定时任务每 15 分钟检查一次队列，会消耗少量模型 token。脚本无法调用 T3，因此要由某个 Agent 创建它。没有任务排队后它会自行删除。
+
+详见[并发上限说明](references/wip-cap.md)。
+
 ### 跨仓库的工作
 
 一个仓库的需求同时需要改动另一个仓库时，让统筹线程来安排即可。它会读取对方仓库的项目组记录，查找那里仍在运行的统筹线程。只有一个匹配时，需求会直接交给它，并把链接发给你。有多个或一个都没有时，由你选择路线：

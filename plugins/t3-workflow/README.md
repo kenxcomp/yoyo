@@ -145,6 +145,27 @@ The Git common directory holds a private `t3-flow-v1` dispatch ledger keyed by c
 
 </details>
 
+### A cap for coding Workers
+
+At most **3** coding Workers run at the same time on this machine, over all repositories and groups. Further tasks wait in order and start when a slot is free. Planning in Stage 1 needs no slot. Raise or lower the cap, or give one repository its own:
+
+```bash
+python3 -B scripts/t3-policy.py wip --scope global
+python3 -B scripts/t3-policy.py wip --scope global --set 5 --revision REVISION
+python3 -B scripts/t3-policy.py wip --scope project --repo PATH --set 1 --revision REVISION
+python3 -B scripts/t3-flow.py wip inspect
+```
+
+`0` removes a ceiling. The last command shows who holds a slot and who waits.
+
+Know the limits:
+
+- A raw host launch, an undeclared `remote-legacy` or raw `non-shared-legacy` launch, an older plugin version and a run that you start yourself are neither stopped nor counted.
+- If both registry files are lost and you accept that with `wip repair --accept-lost-registry`, live runs are not counted until their next managed step, and tasks that waited before get no wake. Never delete `~/.config/t3-workflow/wip/`, because an empty folder looks like first use.
+- While work waits, a schedule checks the queue every 15 minutes and uses some model tokens. An agent has to create it, because no script can call T3. It removes itself when nothing waits.
+
+See the [cap reference](references/wip-cap.md).
+
 ### Work that spans repositories
 
 When a requirement in one repository also needs changes in another, ask the coordinator to route it. It reads the Project Group records of the other repository and looks for coordinators that are live there. If exactly one matches, the requirement goes straight to it and you get its link. With several or none, you choose the route:

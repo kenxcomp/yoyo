@@ -102,6 +102,21 @@ Workers must use this workflow file for every planning, TDD or CR batch, includi
   Keep the same context. Changed plan inputs require renewed review.
 - Ordinary steering and cancellation are host actions. Do not invent terminal events for pending decisions.
 
+## Waiting for a machine-wide slot
+
+A coding run needs a free slot of the [machine-wide cap](wip-cap.md). `prepare` then answers `queued_for_wip_slot` with exit 0 and
+without a payload. The flow record, the command and its permit stay as they were, so there is no request to bind or to retry. Execute
+`recovery.hostCall` and `recovery.armCommand` if they are there, and end the turn. When `T3_WIP_WAKE_V1` arrives, repeat the same
+`prepare`. It keeps its place, also with a new batch or epoch. `consume`, `bind`, `group complete` and other commands can return `wip.wakes`
+for any waiting thread. Deliver them as an outbox item: `hostCall`, then `ackCommand`.
+
+Each payload checks its slot once more. A `--retry` whose slot is missing counts it again, also above the cap, because that run may be live.
+
+Limits: a raw host call, an undeclared `remote-legacy` launch, a raw `non-shared-legacy` card, an older plugin version and a run that a
+person starts directly are neither refused nor counted. No script can call the host, so one agent has to make the first schedule call,
+and the recovery schedule uses some model tokens every 15 minutes while work waits. After `wip repair --accept-lost-registry` a live run is
+not counted until its next managed step, and old tickets get no wake.
+
 ## Recovery
 
 Run `python3 -B "$FLOW" status "${scope[@]}"` and reconcile against live tools. A prepared request without
@@ -147,6 +162,14 @@ When operating under a Project Group (`t3-branch-coordinator` Main Window + `t3-
   - Optional three-harness reporting `Stop` hook (`scripts/t3-reporting-guard.py`, installed independently via `install-skills.sh --hooks-only --reporting-hooks`) uses group-scoped 256-bit HMAC bind keys in `hook-state/bind-key-<groupId>.key` (zero token leakage into `board`/status/business JSON), 6 role-local self-dischargeable debts (`policy/stop_debt.py`), and a single-transaction `turnKey` budget breaker.
 - **Read-Only Drift, Optional Kenotex Signal & Watchdog (`I-31`)**: `group board --json` and `group watchdog --json` (unpaginated, skipping autonomous-mode groups; optional `references/watchdog-template.md`) run per-item fail-soft sidecar/worktree drift checks and optional Kenotex hints (`group bind-kenotex`, ≤1 `/health` probe & ≤2.0s cumulative command HTTP budget).
 - **Control Plane Subcommands**: `t3-flow.py group <bootstrap|bind-dispatcher|board|submit|claim|permit|verify-merge|complete|notify|pending-deliveries|freeze-cleanup|bind-cleanup|cleanup-receipt|settle-cleanup|remote-state|task-state|verify-task|wake|reconcile|ack-wake|bind-kenotex|watchdog|validate|canonicalize>`.
+
+## Slots of direct commands
+
+`group prepare-direct` runs before each send of a `local-direct-legacy` task and `group complete --status dispatched` before each send of a
+declared `crossRepo` task. Both take the slot, record `sendIntentAt` and `sendIntentBy` on the command, and share the window of 5 minutes,
+the marker and the rejection rules of [cross-repo.md](cross-repo.md) section 8. The slot is free after `wip observe` or `group complete
+--worker-read` proved the end of every marked run. `task-state` and `remote-state` store display bindings and free nothing. `group close`,
+`settle-cleanup`, `reconcile` and `bootstrap` also update the registry. A run of a closed group that may still be live stays counted as an orphan.
 
 ## A settlement can ask for a correction
 

@@ -15,7 +15,7 @@
 | 用户与自由主窗口（`t3-branch-coordinator`） | 确定目标、取舍、UI 签收、确认卡片、Autonomous 策略审计，并通过强契约提交组命令；作为项目组唯一用户交互边界，对用户使用用户语言，向内部 Agent 派发前统一翻译整理为英文 | 不直接写分组 `t3-flow-v1`（由静态护栏禁止 `prepare\|bind\|consume`）；终态通知（`ack`/`milestone`）只展示不回复 |
 | 后台纯净调度器（`t3-branch-dispatcher`） | 项目组 `t3-flow-v1`（`version: 2`）唯一写入者；独占 HOST 批次、worker 启动、静默授权阶段推进、交付核验与收尾编排；所有 Agent 间指令、通知与回执均使用英文 | 仅接收落盘交接指针与已绑定回执；拒绝自由直聊（仅导向主窗口链接）；不改模型设置或自主模式 |
 | 设计者、红蓝双方、评委 | 独立核验原始材料，给出英文方案、代码、实验结果与裁决 | 按角色提供输入，保留盲审和证据核验；worker 只写自身工作树及 `receipts/` 旁路回执，绝不写组文件或 `t3-flow-v1`，编排模式下不直接与用户对话 |
-| 插件脚本 | 字段投影、格式校验、纯磁盘双轨围栏、幂等消费与人类直回受限收敛（`group reconcile`）、统一 `outbox[]` 原子投递（`--deliver`/`--flush`）、只读漂移/Watchdog、门禁检查（含 `invocation-error` 错参修复）与三端 `Stop` 汇报守卫 | 不替评委挑选获胜者或推断测试通过；强制全局锁序 `workflow_state -> project_enable -> autonomous_session -> repo_groups -> group -> task -> standing_rules -> 末级回执锁`（末级包括 standard_evidence、cleanup_receipt、continuation_receipt、wake_ack、hook_state、kenotex_binding 和 confirm_receipts）；外部 IPC/远端读回/Kenotex 均在锁外执行 |
+| 插件脚本 | 字段投影、格式校验、纯磁盘双轨围栏、幂等消费与人类直回受限收敛（`group reconcile`）、统一 `outbox[]` 原子投递（`--deliver`/`--flush`）、只读漂移/Watchdog、门禁检查（含 `invocation-error` 错参修复）与三端 `Stop` 汇报守卫 | 不替评委挑选获胜者或推断测试通过；强制全局锁序 `workflow_state -> project_enable -> autonomous_session -> repo_groups -> group -> task -> standing_rules -> 末级回执锁`（末级包括 standard_evidence、cleanup_receipt、continuation_receipt、wake_ack、hook_state、kenotex_binding、confirm_receipts 和 wip_registry）；外部 IPC/远端读回/Kenotex 均在锁外执行 |
 | 任务工作树 | 保存原始设计、测试、Git 及校准证据 | 任务执行状态和资源归属继续由现有工作树私有状态引擎管理；`ownership.buildOutputs[]` 由测试 hook 自动补登，结算前与清理回执的 `buildOutputs` 和磁盘核对，登记本身不构成归属证明或删除许可（[契约](../plugins/t3-workflow/references/build-outputs.md)） |
 | 项目组目录与派发记录 | `t3-project-groups-v1/groups/*.json` 单一权威目录（无 `registry.json`）、不可变 `groupScopeId`、`t3-flow-v1` v2 记录与 `receipts/` 旁路回执 | 旧 `v1` CLI 对分组 `v2` 记录 fail-closed；只追踪投递、授权与恢复，不伪造宿主执行或 PR 就绪证明 |
 
@@ -61,6 +61,18 @@
 - **自主模式的唯一例外。** 询问不需要用户当轮触发，双方都写入审计。`handoff`、`launch` 和 `dispatch` 的规则不变。
 - **接受的局限。** T3 和操作系统都没有通用的锁，最后一次检查与操作之间仍有极短的空隙。后果最多是误停一个声明随任务结束的服务，由所有者重新启动。
 - **图示范围。** 四张路由图标出这条询问路径。业务流程图保持不变，因为它们只描述一个项目组内的路径，而询问没有增加用户步骤。
+
+## 全机编码 Worker 并发上限
+
+同一系统账户下，所有仓库、项目组和 stream 的编码与构建验证 Worker 共用一个上限，默认 3 个。命令、格式与恢复规则见 [wip-cap.md](../plugins/t3-workflow/references/wip-cap.md)。
+
+- **登记处只管名额。** `~/.config/t3-workflow/wip/` 保存排队号、名额和唤醒记录，不保存任务卡或决策原文。任务状态仍归 `t3-flow-v1` 和项目组记录所有。
+- **先占名额，再写任务记录，最后给出调用。** 登记锁 `wip_registry` 是锁序的末级锁，持有它时不再取其他锁，也不调用宿主。每次给出启动或发送内容前再核对一次名额。
+- **按顺序排队。** 新请求不能越过更早且符合条件的排队者。空出的名额保留 10 分钟，未使用则让给下一个，原排队者保留次序。
+- **只凭证据释放。** 已消费的终态回执、宿主读取到的运行结束，或该线程确切的 `thread_not_found` 才能释放名额。超时、读取失败和项目组关闭都不算证据，可能仍在运行的任务继续计入。
+- **调度器不接管任何线程。** 唤醒无法送达时通知主窗口，由它确认调度线程是否存活，再决定转发或轮换。轮换时找不到匹配的发送意图只影响那一条命令，它不会重发，名额继续计入。
+- **恢复依赖一个定时任务。** 脚本无法调用宿主，首次创建必须由某个 Agent 完成。有任务排队时每 15 分钟运行一次，会消耗少量模型 token。宿主没有定时工具时，只有名额释放才会唤醒队列。
+- **接受的局限。** 未声明的 `remote-legacy`、原始 `non-shared-legacy`、直接调用宿主、旧版插件和用户直接发起的运行既不拦截也不计入。两份登记文件都丢失并由用户确认重置后，仍在运行的任务要到下一次受管步骤才重新计入，旧的排队者不会收到唤醒。删除整个目录会被当作首次使用。
 
 ## Kerrigan 总台
 
@@ -135,6 +147,7 @@ T3 Code 0.1.17 起可以加载自定义前端。Bridge 是一个仅监听本机�
 - [长期授权规则的接口与存储](../plugins/t3-workflow/references/standing-rules.md)
 - [跨仓库路由的命令、契约与恢复](../plugins/t3-workflow/references/cross-repo.md)
 - [对等询问的命令、四项检查与恢复](../plugins/t3-workflow/references/peer-inquiry.md)
+- [全机编码 Worker 并发上限的命令、格式与恢复](../plugins/t3-workflow/references/wip-cap.md)
 - [Kerrigan 总台的命令、信封格式与恢复](../plugins/t3-workflow/references/kerrigan.md)
 - [Native UI Bridge 的命令、路由、状态与消息格式](../plugins/t3-workflow/references/native-ui-bridge.md)
 - [工作树和运行身份集成测试](../plugins/t3-workflow/tests/test_flow.py)

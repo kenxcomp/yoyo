@@ -200,12 +200,16 @@ Both objects are closed. `trigger` and `modelSelection` are the only optional fi
 
 A task with a `crossRepo` target is a declared task. It is live when it has a bound Worker, the status `running` or `awaiting_remote_recheck`, and no `cleanupIntent`.
 
-1. `group claim`, then `group complete --status dispatched`. This stores `sendIntentAt` and `sendIntentBy` once on the command. Nothing may be sent before it.
+1. `group claim`, then `group complete --status dispatched`. This stores `sendIntentAt` and `sendIntentBy` once on the command. Nothing may be sent before it. For a target on this machine it first takes a slot of the [machine-wide cap](wip-cap.md), counted for Repo B. `queued_for_wip_slot` records no intent: repeat the command after the wake. A linked target is not counted.
 2. `worker-launch --group ID --command ID --dispatcher THREAD --epoch N`. `ready` has one `t3_thread_launch` with `projectId`, `title`, `message`, `workspaceStrategy`, `clientRequestId` (starts with `xrepo-worker-`), `notifyOnCompletion: true`, an optional `modelSelection` and, only for a linked target, `environmentId`. `already_bound` has `workerThreadId` and no call.
 3. Read the new thread from the start, save the pages as in section 2 and bind it: `group remote-state … --environment ENV --remote-thread THREAD --worktree PATH --worker-read FILE`. The oldest user message must have the marker as a line of its own and come from `sendIntentBy`. Thread, project and worktree must match the frozen target.
 4. `group complete`. It needs the binding.
 
 `worker-send --group ID --command ID --dispatcher THREAD --epoch N` does the same for a claimed `task.resolve` or `task.steer` with a send intent. `ready` has one `t3_thread_send` to the bound Worker with `threadId`, `mode: "queue"`, `clientRequestId` (starts with `xrepo-worker-send-`), `message` and, only for a linked target, `environmentId`. The first line of the message is the marker of this command, and the frozen `choice` or `summary` follows. After the send, wait for the run. `group complete --worker-read FILE` then needs exactly one completed run with that marker from `sendIntentBy`.
+
+On this machine a task has one slot. While an earlier run holds it, `group complete --status dispatched` of a `task.resolve` answers `wip_observation_required`. Read the named thread, run `observeCommand` and repeat the command. A `task.steer` joins a run that still works with `--worker-read` and the pages that show it as `running`. `remote-state` never frees the slot. A `task.resolve` cannot be completed before it was dispatched (`wip_dispatch_missing`).
+
+Use this declared form for every task in another repository of this machine. An undeclared `remote-legacy` launch is neither refused nor counted.
 
 Both commands return `reconcile_required` with `sendIntentBy` and without a call when another thread recorded the intent, or when the intent is more than 300 seconds old. They fail without a claim in the current epoch or without the intent.
 
@@ -257,6 +261,8 @@ Only an explicit `task.settle` ends the task, with the existing `remote-legacy` 
 | A linked environment gives an unclear reply, or a later turn or another Dispatcher finds a command with a send intent and no recorded result | Make no call, also when the command still returns one. Look for the marker in the first messages of Repo B's threads, or in the bound Worker thread. Without a match, set `reconcile_required` and tell the user |
 | Still no clear result, or more than one thread with the marker | Set `reconcile_required`, tell the user and keep the task open. Never launch a replacement |
 | Crash after the binding | Run `group complete` |
+| Crash after the slot was taken and before the send intent | Repeat `group complete --status dispatched`, also from a new Dispatcher. It uses the same slot |
+| Rotation while a send intent has no match | The rotation goes on. The new Dispatcher sets this command to `reconcile_required` and never replays it. Its slot stays counted until `wip observe` proves the end of the run |
 
 An incomplete read or a missing thread proves nothing.
 

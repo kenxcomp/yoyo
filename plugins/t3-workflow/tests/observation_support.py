@@ -132,7 +132,8 @@ class ObservationFixture(unittest.TestCase):
 
     def preferences(self, tier=None, *, shadow=False, metrics=True, **extra):
         self.prefs.parent.mkdir(parents=True, exist_ok=True)
-        layer = {"shadow": shadow}
+        # Many launches of one HOME are never consumed, so the coding cap is off here.
+        layer = {"shadow": shadow, "wipCap": 0}
         if tier is not None:
             layer["tier"] = tier
         body = dict(v=1, metrics=metrics, global_layer=layer, project={}, thread={}, task={})
