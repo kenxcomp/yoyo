@@ -125,10 +125,10 @@ def count(note, repo, record, *, group=None, thread=None, run=None):
         lease, end = allocator.find_lease(registry, admission), allocator.ended_of(registry, admission)
         if end and end["request"] == request:
             return None
-        if any(row and row["ref"]["request"] == request for row in (allocator.lease_of(registry, work["origin"]),
-                                                                    allocator.ticket_of(registry, work["origin"]))):
-            return None  # The next request of the task names this one as ended, after `record` was read.
         if lease is None or lease["request"] != request:
+            if allocator.lease_of(registry, work["origin"]) or allocator.ticket_of(registry, work["origin"]):
+                return None  # A task has one request at a time, so a later one has replaced this one since `record` was read.
+            recounted.append(request)
             lease = allocator.recount(registry, work, _limits(), now, admission_id=admission, request=request,
                                       commands=commands_of(work, pending=False))
         elif lease["state"] == "active" and thread in (None, lease["threadId"]) and run in (None, lease["runId"]):
@@ -137,7 +137,11 @@ def count(note, repo, record, *, group=None, thread=None, run=None):
             allocator.confirm(lease)
         lease.update(threadId=thread or record.get("thread"), runId=run or record.get("run"))
         return True
+    recounted = []
     note.update(change, create=True)
+    if recounted:
+        # The result can have been consumed after `record` was read. The committed record decides.
+        finished(note, repo, coordinator=record["coordinator"], task=record["task"])
 
 
 def _limits():

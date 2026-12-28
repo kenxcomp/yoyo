@@ -13,6 +13,12 @@ class Replays(CodingFixture):
         registry = json.loads((self.registry / "registry.json").read_bytes())
         return {name: registry[name] for name in ("leases", "tickets", "sequence")}
 
+    def edit_registry(self, change):
+        registry = json.loads((self.registry / "registry.json").read_bytes())
+        change(registry)
+        for name in ("registry.mirror.json", "registry.json"):
+            (self.registry / name).write_text(json.dumps(registry), encoding="utf-8")
+
     def test_a_replayed_bind_of_an_ended_request_counts_nothing(self):
         self.cap(1)
         for name in ("first", "second"):
@@ -61,11 +67,19 @@ class Replays(CodingFixture):
             ticket = self.queued(self.flow(*args), 1)
         with self.subTest("the next request waits"):
             count_late()
+        with self.request_context("second"):
+            other = (self.repo, json.loads(((self.repo / ".git/t3-flow-v1") / self.flow_origin()).read_bytes()))
         self.wake(self.finish_run("second"), ticket, "dispatcher-first")
         with self.request_context("first"):
             self.assertIn("clientRequestId", self.flow(*args))
         with self.subTest("the next request runs"):
             count_late()
+        with self.subTest("a later request holds the place"):
+            self.edit_registry(lambda registry: registry["leases"][0]["ref"].update(request="a-request-in-between"))
+            count_late()
+        with self.subTest("nothing follows"):
+            flow.bound(delivery.Note(no_send=True), *other)
+            self.assertEqual([row["taskId"] for row in self.inspect()["leases"]], ["first"])
 
 
 class NoSend(CodingFixture):
@@ -225,10 +239,11 @@ class Unavailable(CodingFixture):
     def test_the_mark_expires(self):
         self.request("waiter")
         arm = self.queued(self.start("waiter"), 1)["recovery"]["armId"]
-        for seconds in (1000, 3000):  # The second report does not extend the mark.
-            self.clock(seconds, "wip", "arm", "--unavailable")
+        self.clock(1000, "wip", "arm", "--unavailable")
+        self.assertEqual(self.clock(3000, "wip", "arm", "--unavailable")["outcome"], "unavailable")
         self.assertEqual(self.clock(3600, "wip", "inspect")["recovery"]["state"], "unavailable")
         self.assertEqual(self.clock(3800, "wip", "inspect")["recovery"]["state"], "stale")
+        self.outcome(self.clock(3800, "wip", "arm", "--unavailable"), "stale")
         with self.request_context("waiter"):
             self.armed_anew(self.queued(self.clock(3800, *self.initial_args), 1), arm)
 

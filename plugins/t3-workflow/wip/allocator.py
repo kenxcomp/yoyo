@@ -40,9 +40,8 @@ def ensure_arm(registry, now):
 
 
 def mark_unavailable(registry, now):
-    """The host of the caller has no schedule tools."""
-    ensure_arm(registry, now)
-    if not registry["recovery"]["unavailable"]:  # A repeated report does not extend the mark.
+    """The host that was asked to arm has no schedule tools. Any other registration stays as it is."""
+    if registration(registry, now) == ARMING:
         registry["recovery"].update(unavailable=True, createdAt=now)
 
 
