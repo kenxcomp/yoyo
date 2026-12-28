@@ -1,5 +1,6 @@
 """Read projections compared with real owner state and Git files."""
 from pathlib import Path
+import shutil
 
 from fixtures.standing.support import CATEGORY, Sandbox, fields
 from kerrigan_support import KerriganFixture, envelope, numbered
@@ -192,8 +193,8 @@ class Hub(KerriganFixture, OwnerBridge, BridgeCase):
         requests = self.get("hub")["data"]["requests"]
         request, = requests
         self.assertEqual(request["label"], offer["label"])
-        self.assertEqual(request["continuation"], "branch")
-        self.assertEqual(request["offers"], [])
+        self.assertEqual(request["continuation"], "choose")
+        self.assertEqual(request["offers"], ["Start a new coordinator on main"])
         self.assertTrue(request["prompt"])
         self.assertTrue(request["line"])
 
@@ -230,7 +231,6 @@ class Groups(SettlementSupport, RetirementFixture, OwnerBridge, BridgeCase):
 
 
     def test_focus_and_hub_link_across_pages(self):
-
         owner = KerriganFixture()
         self.addCleanup(owner.doCleanups)
         owner.setUp()
@@ -243,14 +243,16 @@ class Groups(SettlementSupport, RetirementFixture, OwnerBridge, BridgeCase):
         self.bridge_env["T3_KERRIGAN_STATE_DIR"] = str(owner.state)
         self.connect_owner()
         self.register(self.repo)
-        page1 = self.get("groups", limit=1)
-        self.assertIsNotNone(page1["nextCursor"])
-        page2 = self.get("groups", limit=1, cursor=page1["nextCursor"])
-        self.assertIsNone(page2["nextCursor"])
-        self.assertEqual(page1["data"]["focus"], page2["data"]["focus"])
-        self.assertEqual(page2["data"]["focus"]["groupId"], first)
-        groups = page1["data"]["groups"] + page2["data"]["groups"]
-        self.assertCountEqual([row["groupId"] for row in groups], [first, second])
+        # The hub's own repository is admitted too, with the group of the unrelated publication.
+        third, = {row["groupId"] for row in self.get("hub")["data"]["bus"]}
+        groups, cursor = [], {}
+        for last in (False, False, True):
+            page = self.get("groups", limit=1, **cursor)
+            self.assertEqual(page["data"]["focus"]["groupId"], first)
+            self.assertEqual(page["nextCursor"] is None, last)
+            cursor = {"cursor": page["nextCursor"]}
+            groups += page["data"]["groups"]
+        self.assertCountEqual([row["groupId"] for row in groups], [first, second, third])
         decision, = next(row["decisions"] for row in groups if row["groupId"] == first)
         self.assertIsNone(decision["hubItem"], f"Unrelated publication {question} must not cross-link")
         publication = owner.publish(at=self.repo, source="first-decision", group=first,
@@ -325,6 +327,7 @@ class Audit(Sandbox, OwnerBridge, BridgeCase):
                 selected = self.get("audit", checkoutId=checkout, session=handles[session])["data"]["selected"]
                 self.assertEqual(selected["session"], handles[session])
         self.good(self.auto("disable", "--session", primary))
+        self.enable()   # Takes the live slot, so only the archive still has the first session.
         archive = self.get("audit", checkoutId=checkout, session=handles[primary])["data"]
         self.assertTrue(next(row for row in archive["sessions"] if row["sessionId"] == primary)["archived"])
         self.assert_http_error(self.http("GET", "/v1/audit", query={"session": handles[primary]}),
@@ -342,6 +345,7 @@ class Audit(Sandbox, OwnerBridge, BridgeCase):
             "checkoutId": checkout, "session": item["session"],
         }), 404, "unknown_target")
         self.good(self.auto("disable", "--scope", label, "--session", sid))
+        self.enable("--scope", label)
         scoped = self.get("audit")["data"]["sessions"]
         archived, = [record for record in scoped if record["sessionId"] == sid]
         self.assertTrue(archived["archived"])
@@ -352,6 +356,12 @@ class Audit(Sandbox, OwnerBridge, BridgeCase):
         self.assertFalse(repository["scoped"])
         self.assert_http_error(self.http("GET", "/v1/audit", query={"session": repository["session"]}),
                                404, "unknown_target")
+        # A repository at /scope-sample would get such a key. Its name alone does not make it a scope.
+        similar = self.base / "scope-sample-0123456789ab"
+        shutil.copytree(self.project, similar)
+        for path in similar.rglob("*.json"):
+            path.write_text(path.read_text().replace(self.project_key, similar.name))
+        self.assertEqual({row["scopeLabel"] for row in self.get("audit")["data"]["sessions"]}, {label})
 
 
 class Models(ModelsCase):

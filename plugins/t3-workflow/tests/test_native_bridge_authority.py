@@ -35,9 +35,11 @@ class Cleanup(SettlementCase):
         for change in ("add", "head", "retain"):
             with self.subTest(change=change):
                 task, worker_id = f"sample-{change}", f"sample-worker-{change}"
-                gid = self.unit(extra=("--stream", change))
-                worker = self.member(gid, task=task, worker=worker_id, state=True, v2=True)
-                child = self.child(worker, name=f"sample-{change}")
+                dispatcher = f"sample-dispatcher-{change}"
+                gid = self.unit(lead=f"sample-lead-{change}", dispatcher=dispatcher, extra=("--stream", change))
+                worker = self.member(gid, task=task, worker=worker_id, dispatcher=dispatcher,
+                                     state=True, v2=True)
+                child = self.child(worker, name=f"sample-child-{change}")
                 target = self.settle_target(gid, task)
                 prepared = self.settle_prepare(target)
                 preview = self.bridge_command("settle-preview", "--repo", self.repo, "--group", gid,

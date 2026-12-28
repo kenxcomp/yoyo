@@ -120,7 +120,7 @@ class Stopping(BridgeCase):
         self.pair()
         self.jump(1801)
         self.assertEqual(self.control("status")["service"]["instanceId"], self.discovery["instanceId"])
-        self.get("contexts")
+        self.get("contexts", "missing")
 
 
     def test_stop_during_a_start(self):
@@ -149,7 +149,7 @@ class Stopping(BridgeCase):
         for trigger in ("stop", "signal", "replacement"):
             with self.subTest(trigger=trigger), isolated_fixture(RetryCase) as sample:
                 _, session = sample.retry_fixture()
-                marker, release = sample.git_barrier(("apply",))
+                marker, release = sample.git_barrier(("apply", "--index"))
                 target = sample.retry_target()
                 pid = sample.discovery["pid"]
                 params = {"kind": "adopt", "sessionId": session["id"], "winnerId": "c1"}

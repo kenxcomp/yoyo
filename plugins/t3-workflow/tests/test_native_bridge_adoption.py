@@ -211,7 +211,8 @@ class Recovering(LockCase):
         else:
             argv, after = {
                 "candidate pin": (("update-ref", f"refs/t3-snapshots/{session['id']}-c1"), True),
-                "apply": (("apply",), False),
+                # The owner merges in a temporary index first. This one writes to the checkout.
+                "apply": (("apply", "--index"), False),
                 "worktree removal": (("worktree", "remove"), True),
             }[boundary]
             marker, release = self.git_barrier(argv, after=after)

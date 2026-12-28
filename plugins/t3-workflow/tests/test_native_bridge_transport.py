@@ -172,7 +172,7 @@ class Credentials(BridgeCase):
                 self.assert_http_error(self.http("GET", "/v1/contexts", headers=headers),
                            401, "lease_required", before_route=True)
         self.pair()
-        self.get("contexts")
+        self.get("contexts", "missing")
         self.assertTrue(self.control("lease.revoke", instanceId=self.discovery["instanceId"],
                                      lease=self.lease)["ok"])
         self.assert_http_error(self.http("GET", "/v1/contexts"), 401, "lease_required", before_route=True)

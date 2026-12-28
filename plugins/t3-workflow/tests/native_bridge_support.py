@@ -517,7 +517,8 @@ def observed_flock(fd, operation):
         return _real_flock(fd, operation)
     except BlockingIOError:
         if sys.argv[-1:] == ['serve'] and _observed_lock.exists():
-            if os.path.samestat(os.fstat(fd), _observed_lock.stat()):
+            number = fd if isinstance(fd, int) else fd.fileno()
+            if os.path.samestat(os.fstat(number), _observed_lock.stat()):
                 if os.environ.get('SAMPLE_LOCK_COUNT') == 'true':
                     (_lock_marker / str(threading.get_ident())).touch()
                     until = time.monotonic() + 120

@@ -178,8 +178,13 @@ class Requests(RequestFixture, HubInstructions):
 
     def test_numbered_branch_and_interrupted_continuation(self):
         self.start()
-        branch = self.request("none")
+        # Without a known default branch the hub asks for a branch and offers nothing.
+        self.git(self.other, "remote", "set-head", "origin", "--delete")
+        branch = self.request("local_head_missing")
+        self.git(self.other, "remote", "set-head", "origin", "main")
         self.connect_owner()
+        asked, = self.get("hub")["data"]["requests"]
+        self.assertEqual((asked["continuation"], asked["offers"]), ("branch", []))
         text = self.continuation_text(branch, {"branch": "main"}, "For my request use branch main.")
         self.launch_message(self.continuation(branch, "--branch", "main", text=text))
         self.coordinator()
@@ -226,7 +231,7 @@ class Requests(RequestFixture, HubInstructions):
                 if status == "retired":
                     self.start()
                     self.hub("retired", "retire", *self.hub_args())
-                snapshot_status = "missing" if status == "never" else "ok"
+                snapshot_status = "missing" if status == "never" else "empty"
                 hub = self.get("hub", snapshot_status)["data"]
                 self.assertEqual(hub["registration"]["status"], status)
                 action = self.instruction("enable.instruction", {})["instruction"]
@@ -264,7 +269,8 @@ class Settling(SettlementCase):
         self.assertEqual(job["worker"], WORKER)
         dispatch, = [item for item in self.host.items[LOCAL, WORKER] if item["runId"] == job["run"]]
         self.assertEqual(dispatch["senderThreadId"], dispatcher)
-        self.assertIn(local["digest"], dispatch["text"])
+        # The message names the frozen command. The command holds the digest.
+        self.assertIn("settle-sample", dispatch["text"])
         self.assertTrue(self.clean_worker(job)["gitStatusClean"])
         self.end_settle(job)
         self.assertEqual(self.record(gid)["commands"]["settle-sample"]["status"], "completed")
@@ -279,7 +285,7 @@ class Settling(SettlementCase):
         target = self.settle_target(gid)
         refusal = self.assert_http_error(self.action("groups", "settle.prepare", target),
                                          409, "integration_unproven")
-        self.assertNotIn("confirmation", refusal.get("data", {}))
+        self.assertNotIn("confirmation", refusal["data"] or {})
 
         unreadable = self.member(gid, task="sample-unreadable", worker="sample-unreadable-worker",
                                  state=True, v2=True)
@@ -287,7 +293,7 @@ class Settling(SettlementCase):
         target = self.settle_target(gid, "sample-unreadable")
         refusal = self.assert_http_error(self.action("groups", "settle.prepare", target),
                                          409, "owner_refused")
-        self.assertNotIn("confirmation", refusal.get("data", {}))
+        self.assertNotIn("confirmation", refusal["data"] or {})
         preview = self.bridge_command("settle-preview", "--repo", self.repo, "--group", gid,
                                       "--task", "sample-unreadable", outcome="unavailable", code=1)
         self.assertEqual(preview["reason"], "inputs_unreadable")

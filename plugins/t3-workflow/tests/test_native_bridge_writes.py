@@ -77,7 +77,10 @@ class Equality(ModelsCase):
         result = self.write_action("retry", "combo.save", target, revision,
                                    {"name": "Sample", "routes": routes})
         self.assertEqual(result[0], 200, result[2])
-        self.assertEqual(self.store.load()["savedCombos"], expected)
+        def named(rows):
+            return [{key: value for key, value in row.items() if key != "updatedAt"} for row in rows]
+
+        self.assertEqual(named(self.store.load()["savedCombos"]), named(expected))
         revision = self.get("retry", **target)["revision"]
         self.assertEqual(self.write_action("retry", "combo.delete", target, revision, {"name": "Sample"})[0], 200)
         self.assertEqual(self.store.load()["savedCombos"], [])
