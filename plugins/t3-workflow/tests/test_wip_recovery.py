@@ -9,11 +9,13 @@ from wip_support import CodingFixture
 
 class Crashes(CodingFixture):
     def test_crash_at_each_boundary(self):
-        for destination, boundary, count in (
-            ("registry.mirror.json", "before", 0),
-            ("registry.json", "after", 0),
-            ("origin", "before", 0),
-            ("origin", "after", 1),
+        self.cap(8)
+        for destination, boundary, state in (
+            ("registry.mirror.json", "before", None),
+            # The reservation was provably never sent, so it returns to its ticket and wakes the owner (design.md).
+            ("registry.json", "after", "offered"),
+            ("origin", "before", "offered"),
+            ("origin", "after", "active"),
         ):
             with self.subTest(destination=destination, boundary=boundary):
                 name = self.request(f"crash-{destination.replace('.', '-')}-{boundary}")
@@ -21,11 +23,19 @@ class Crashes(CodingFixture):
                     if destination == "origin":
                         # Existing status does not publish a request, so use the identity of a real origin.
                         destination = self.flow_origin()
+                    before = self.inspect()["ceilings"]["global"]["used"]
                     self.expect_crash(destination, boundary, *self.initial_args)
-                    self.flow("wip", "recover")
-                    self.used(count)
-                    if count == 0:
+                    tick = self.flow("wip", "recover")
+                    view = self.inspect()
+                    self.assertEqual([row["state"] for row in view["leases"] if row["taskId"] == name],
+                                     ["active"] if state == "active" else [])
+                    self.assertEqual([row["reason"] for row in view["tickets"] if row["taskId"] == name],
+                                     ["offered"] if state == "offered" else [])
+                    self.assertEqual(sum(row["kind"] == "deliver_wake" for row in tick["actions"]), int(state == "offered"))
+                    self.used(before + (state is not None))
+                    if state != "active":
                         self.assertIn("clientRequestId", self.prepare())
+                        self.used(before + 1)
 
     def test_crash_after_bind_commit_and_lost_launch_reply(self):
         name = self.request("bind-crash")
@@ -62,7 +72,8 @@ class Crashes(CodingFixture):
                 self.flow("wip", "repair")
             tick = self.flow("wip", "recover", "--arm", ticket["recovery"]["armId"])
             wake, = [item for item in tick["actions"] if item["kind"] == "deliver_wake"]
-            self.wake({"wip": {"wakes": [wake]}}, ticket, "dispatcher-release-successor")
+            # `kind` names the action here. The tag of the message still shows an offer.
+            self.wake({"wip": {"wakes": [{**wake, "kind": "offer"}]}}, ticket, "dispatcher-release-successor")
         self.assertIn("clientRequestId", self.start(successor))
         with self.request_context(holder):
             self.assertEqual(self.flow(*args)["action"], "duplicate")

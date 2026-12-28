@@ -252,7 +252,7 @@ class Observing(MarkedFixture):
                 call = recovery["hostCall"]["args"]
                 case.host.schedule(call["clientRequestId"], thread=None, title=call["title"], freshSession=True)
                 result = case.preflight()
-                codes = {problem["code"] for problem in result["blockers"] + result["reasons"]}
+                codes = {problem["code"] for problem in result["blockers"]} | set(result["reasons"])
                 self.assertNotIn("schedule_unknown", codes,
                                  "an unbound recovery schedule cannot block retirement")
             finally:

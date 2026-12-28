@@ -492,6 +492,7 @@ runpy.run_path(script, run_name="__main__")
         self.obj(self.group("submit", "--file", self._wjson("manual", command), "--no-send"),
                  "admit human decision without standing facts")
         self.obj(self.group("claim", *self.command_args()), "claim human decision")
+        self.dispatch_resolution(decision["recommendation"])
         self.obj(self.group("complete", *self.command_args(), "--no-send"), "complete human decision")
         self.assertEqual(self.record()["decisions"][decision["decisionId"]]["status"], "resolved")
         self.assertEqual(self.receipts(), {})

@@ -1,6 +1,7 @@
 """Flow pauses, terminal releases and historical compatibility."""
 import json
 
+from sidebar_support import digest
 from wip_support import CodingFixture
 
 
@@ -49,8 +50,11 @@ class Pausing(CodingFixture):
         self.wake(self.finish_run(name), original, replacement)
         with self.request_context("holder-0"):
             admitted = self.flow(*args)
-            self.assertEqual(admitted.get("modelSelection"), selection,
-                             "resumed payload must use the freshly selected HOST")
+            self.assertIn("clientRequestId", admitted)
+            # A send to an existing thread carries no selection. The record names the one that `bind` will require.
+            record = json.loads((self.repo / ".git/t3-flow-v1" / self.flow_origin()).read_bytes())
+            self.assertEqual((record["batch"], record["selection"]), ("fresh", digest(selection)),
+                             "resumed request must use the freshly selected HOST")
 
     def test_decision_completes_only_after_dispatch(self):
         self.fill(bind_first=True)
@@ -155,7 +159,8 @@ class Terminal(CodingFixture):
             self.wake(self.reconcile_event(), ticket, "dispatcher-successor")
         self.start(waiting)
         with self.request_context("holder-0"):
-            duplicate = self.consume(event)
+            # The receipt is bound to the run that reported it.
+            duplicate = self.flow(*self.consume_arguments(event, run="run-user"))
             self.assertEqual(duplicate["action"], "duplicate")
             self.assertFalse(duplicate.get("wip", {}).get("wakes"))
         self.used(3)
@@ -176,27 +181,36 @@ class History(CodingFixture):
     def test_historical_records_are_gated_at_their_next_transition(self):
         for grouped in (False, True):
             with self.subTest(grouped=grouped):
-                name = self.request(f"historical-{int(grouped)}", grouped=grouped, tier="single-track")
-                with self.request_context(name):
-                    raw = self.raw("t3-flow.py", *self.initial_args)
-                    self.payload = self.answer(raw, "original launch payload")
-                    origin = self.repo / ".git" / "t3-flow-v1" / self.flow_origin()
-                    record = json.loads(origin.read_bytes())
-                    record.pop("wipAdmission", None)
-                    origin.write_text(json.dumps(record), encoding="utf-8")
-                    if self.registry.exists():
-                        self.registry.rename(self.registry.with_name(f"before-history-{int(grouped)}"))
-                    retry = self.raw("t3-flow.py", *self.retry_arguments())
-                    self.answer(retry, "historical retry must still return a launch")
-                    self.assertEqual(retry.stdout, raw.stdout, "historical retry must keep the original payload bytes")
-                    self.bind()
-                    self.consume(self.worker_result())
-                    args = self.next_stage(2)
-                for index in range(3):
-                    holder = self.request(f"history-holder-{int(grouped)}-{index}")
-                    self.assertIn("clientRequestId", self.start(holder))
-                with self.request_context(name):
-                    self.queued(self.flow(*args), 1)
+                # Each kind of record needs a machine of its own, because the holders of the other one fill the cap.
+                case = History()
+                try:
+                    case.setUp()
+                    case.gate_historical_record(grouped)
+                finally:
+                    case.doCleanups()
+
+    def gate_historical_record(self, grouped):
+        name = self.request(f"historical-{int(grouped)}", grouped=grouped, tier="single-track")
+        with self.request_context(name):
+            raw = self.raw("t3-flow.py", *self.initial_args)
+            self.payload = self.answer(raw, "original launch payload")
+            origin = self.repo / ".git" / "t3-flow-v1" / self.flow_origin()
+            record = json.loads(origin.read_bytes())
+            record.pop("wipAdmission", None)
+            origin.write_text(json.dumps(record), encoding="utf-8")
+            if self.registry.exists():
+                self.registry.rename(self.registry.with_name(f"before-history-{int(grouped)}"))
+            retry = self.raw("t3-flow.py", *self.retry_arguments())
+            self.answer(retry, "historical retry must still return a launch")
+            self.assertEqual(retry.stdout, raw.stdout, "historical retry must keep the original payload bytes")
+            self.bind()
+            self.consume(self.worker_result())
+            args = self.next_stage(2)
+        for index in range(3):
+            holder = self.request(f"history-holder-{int(grouped)}-{index}")
+            self.assertIn("clientRequestId", self.start(holder))
+        with self.request_context(name):
+            self.queued(self.flow(*args), 1, stage=2)
 
     def test_historical_marked_launches_can_continue(self):
         for direct in (False, True):

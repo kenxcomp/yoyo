@@ -336,7 +336,8 @@ class CodingFixture(ObservationFixture, SchedulerAssertions):
                 "--status", "completed", "--idle"]
 
 
-    def reconcile_event(self, run="run-A"):
+    def reconcile_event(self, run="run-user"):
+        """The Worker reported after a message of the user, in a later run than the bound one."""
         command = ["group", "reconcile", "--group", self.group_id]
         listed = self.flow(*command)
         matches = [row for row in listed["candidates"] if row.get("taskId") == self.task]
@@ -344,7 +345,9 @@ class CodingFixture(ObservationFixture, SchedulerAssertions):
         return self.flow(*command, "--dispatcher", self.dispatcher, "--epoch", 1,
                          "--task", self.task, "--receipt-id", matches[0]["receiptId"],
                          "--run-observation", self.file("run-observation",
-                                                       dict(runId=run, status="completed", idle=True)),
+                                                       dict(runId=run, status="completed", idle=True, runOrdinal=2,
+                                                            currentRecordRunOrdinal=1, triggerSource="user",
+                                                            reportAttestationFound=True)),
                          "--no-send")
 
     def pause(self, *, approval=False):

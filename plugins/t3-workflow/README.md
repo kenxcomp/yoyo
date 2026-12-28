@@ -147,7 +147,7 @@ The Git common directory holds a private `t3-flow-v1` dispatch ledger keyed by c
 
 ### A cap for coding Workers
 
-At most **3** coding Workers run at the same time on this machine, over all repositories and groups. Further tasks wait in order and start when a slot is free. Planning in Stage 1 needs no slot. Raise or lower the cap, or give one repository its own:
+By default at most **3** coding Workers run at the same time on this machine, over all repositories and groups. Further tasks wait in order and start when a slot is free. Planning in Stage 1 needs no slot. Raise or lower the cap, or give one repository its own:
 
 ```bash
 python3 -B scripts/t3-policy.py wip --scope global

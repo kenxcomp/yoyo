@@ -113,7 +113,7 @@ The answer is `{"outcome": "released" | "held" | "already_released", "admissionI
 
 | `kind` | Fields |
 | --- | --- |
-| `deliver_wake` | the fields of a wake in section 4 |
+| `deliver_wake` | the fields of a wake in section 4, without its own `kind` |
 | `read_thread` | `admissionId`, `threadId`, `environmentId`, `runId`, `observeCommand` with `<OBSERVATION>` in place of the file |
 | `delete_schedules` | `titleContains`, the arm ID |
 
@@ -143,3 +143,5 @@ Further refusals: `wip_registry_busy` (repeat the command), `wip_registry_unsupp
 ## 7. Files and rollback
 
 `~/.config/t3-workflow/wip/` has mode `0700` and holds `registry.json`, `registry.mirror.json` and `registry.lock` with mode `0600`. To turn the cap off, set the ceilings to `0` and run `wip recover` until it answers `retired`, then execute its last action. Keep the folder for a later installation.
+
+A sent launch of the marked modes without a bound thread cannot be observed. Bind it or reject its command before you force the group closed. Otherwise it stays counted as an orphan, and only a higher ceiling makes up for it.
