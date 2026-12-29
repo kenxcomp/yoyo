@@ -124,6 +124,33 @@ class LateWrites(LeadFixture):
                 self.assertEqual(self.snapshot(), before)
         self.submit_cli("live", lead=self.lead)
 
+    def test_late_bind_of_the_former_lead(self):
+        """The first bind, a new link and a rotation of the Dispatcher are writes of the lead."""
+        dispatcher = "dispatcher-of-the-new-lead"
+        link = ("--dispatcher-link", "[Late](t3-thread://v2/local/late)")
+        rotation = ("--rotate", "--dead-evidence", "gone")
+        for bound in (False, True):
+            self.start(**({} if bound else {"dispatcher": None}))
+            present = self.record()["activeDispatcherThreadId"]
+            self.assertIs(bool(present), bound)
+            changes = [(present, link), (dispatcher, rotation)] if bound else [(dispatcher, link)]
+
+            def bind(change, lead):
+                return self.command("group", "bind-dispatcher", "--group", self.gid, "--dispatcher", change[0],
+                                    *change[1], *(("--lead", lead) if lead else ()))
+            before = self.snapshot()
+            self.assertNotEqual(bind(changes[0], "foreign").returncode, 0)
+            self.assertEqual(self.snapshot(), before)
+            self.rotate()
+            for change in changes:
+                for lead in (None, LEAD):
+                    with self.subTest(bound=bound, change=change, lead=lead):
+                        before = self.snapshot()
+                        self.assertNotEqual(bind(change, lead).returncode, 0)
+                        self.assertEqual(self.snapshot(), before)
+                self.okay(bind(change, self.lead))
+            self.assertEqual(self.record()["activeDispatcherThreadId"], dispatcher)
+
     def writer_args(self):
         patrol = dict(threadsChecked=0, forgottenReportsRecovered=0, autoDecisionsMade=0,
                       pendingAdded=0, summary="No work", activeThreads=[])

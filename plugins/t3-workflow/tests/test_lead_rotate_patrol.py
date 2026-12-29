@@ -1,4 +1,4 @@
-from lead_rotate_support import LeadFixture
+from lead_rotate_support import LEAD, LeadFixture
 
 
 class PatrolScenario(LeadFixture):
@@ -38,6 +38,20 @@ class Rotation(PatrolScenario):
         self.start_patrol(paused=True)
         self.rotate()
         self.move_patrol(enabled=True, inject=lambda: self.submit_cli("new-work", lead=self.lead))
+
+    def test_watched_pull_request_moves_after_the_patrol(self):
+        """The host shows the former lead as `waiting` until the later step ends its watch."""
+        for paused in (False, True):
+            with self.subTest(paused=paused):
+                self.start_patrol(paused=paused)
+                url = self.host.add_pr(1)
+                self.rotate()
+                self.assertEqual(self.host.read(LEAD)["thread"]["status"], "waiting")
+                # An open pull request that a lead is linked to is work, so it resumes a paused session.
+                self.move_patrol(enabled=True, resumes=paused)
+                self.advance()
+                self.assertEqual(self.host.watches, {(self.lead, url)})
+                self.assertTrue(self.host.thread(LEAD)["archived"])
 
     def waive_after_delete(self, *, rebinding=False):
         self.start_patrol(paused=True)

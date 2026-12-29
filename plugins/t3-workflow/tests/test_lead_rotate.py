@@ -1,9 +1,10 @@
 from copy import deepcopy
 from unittest.mock import patch
 import os
+import re
 
 from kerrigan_support import HUB
-from lead_rotate_support import LEAD, LOCAL, LeadFixture, failure
+from lead_rotate_support import LEAD, LOCAL, LeadFixture, SCRIPTS, failure
 from retirement_support import RetirementFixture
 from communication.contracts import digest
 
@@ -182,6 +183,15 @@ class Accept(LeadFixture):
         out = self.outcome(self.rotation("status", lead=child), "observe")
         self.assertTrue(out["pendingDeliveries"])
         self.accept_rotation(pending, child, action="unchanged", send=True)
+        # The command of the recovery table in references/lead-rotation.md.
+        documents = (SCRIPTS.parent / "references/lead-rotation.md").read_text()
+        command = re.search(r"`pendingDeliveries` with `(group pending-deliveries [^`]*)`", documents)[1].split()
+        with patch.dict(os.environ):
+            os.environ.pop("T3_FLOW_AUTO_DELIVER")
+            sent = self.flow(*command, "--group", self.gid)
+        self.assertCountEqual([row["outboxId"] for row in sent["delivery"]["delivered"]], out["pendingDeliveries"])
+        self.assertEqual({entry["args"]["threadId"] for entry in self.flush_transport(child)}, {child})
+        self.assertFalse(self.outcome(self.rotation("status", lead=child), "observe")["pendingDeliveries"])
 
     def test_winner_may_repeat(self):
         pending, child = self.prepare_delivery()

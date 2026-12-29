@@ -204,6 +204,7 @@ New behavior, Red on the contract commit. IDs are `<module>.<class>.<method>`. O
 `test_lead_rotate_races.LateWrites` (LR-06)
 - `test_takeover_and_close_with_a_stuck_rotation` (guard D4)
 - `test_late_submit_of_the_former_lead`
+- `test_late_bind_of_the_former_lead` (review C2)
 - `test_session_writers_need_the_live_lead` (guard D6)
 - `test_enable_of_the_former_lead_around_accept`
 - `test_every_session_writer_and_caller_is_known`
@@ -218,6 +219,7 @@ New behavior, Red on the contract commit. IDs are `<module>.<class>.<method>`. O
 - `test_work_during_the_move_resumes`
 - `test_missing_schedule_after_waive_prepare_and_cancel` (guard D3)
 - `test_second_rotation_in_between` (guard D3)
+- `test_watched_pull_request_moves_after_the_patrol` (review C1)
 - `test_finished_migration_repairs_as_enabled` (guard D3)
 
 `test_lead_rotate_followup.Watches` (LR-08)

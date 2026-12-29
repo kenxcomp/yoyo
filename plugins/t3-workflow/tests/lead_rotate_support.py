@@ -415,8 +415,11 @@ class LeadFixture(PatrolFixture):
             "title": rebind["title"], "bindToCurrentThread": True}
         return call("schedule_task", **found, prompt="Grouped patrol", enabled=rebind.get("enabled", True))
 
-    def move_patrol(self, *, enabled, interrupt=None, inject=None, legacy=False):
-        """Drive the existing patrol protocol using the answer that names the next step."""
+    def move_patrol(self, *, enabled, interrupt=None, inject=None, resumes=False, legacy=False):
+        """Drive the existing patrol protocol using the answer that names the next step.
+
+        With `resumes` or `inject`, a paused schedule is created disabled and work then enables it.
+        """
         observed = None
         interrupted = False
         for _ in range(16):
@@ -427,7 +430,7 @@ class LeadFixture(PatrolFixture):
                 break
             if action == "rebind":
                 if not legacy:
-                    self.assertIs(output.get("enabled"), enabled if inject is None else False)
+                    self.assertIs(output.get("enabled"), enabled and inject is None and not resumes)
                 request = self.schedule_for(output)
             else:
                 request = output.get("hostCall")

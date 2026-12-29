@@ -77,14 +77,14 @@ finds it. An archive that the user made is never undone without a question.
 ## Stored fields and recovery
 
 `leadRotation` is the present handoff. A later one replaces it. `leadContinuity` survives that: `identityRequired`,
-`usedConfirmations`, `acceptance` and `archiveAttempt`. From the first `accept` on, `group submit` and the writes of the grouped
-session refuse a missing `--lead`. `group pending-deliveries` stays open to every caller.
+`usedConfirmations`, `acceptance` and `archiveAttempt`. From the first `accept` on, `group submit`, `group bind-dispatcher` and the
+writes of the grouped session refuse a missing `--lead`. `group pending-deliveries` stays open to every caller.
 
 | Situation | Next step |
 | --- | --- |
 | The answer of the launch was lost | Repeat the same `prepare` and its call, or find the thread with `t3_thread_list(clientRequestId)` |
 | The new thread does not start, or the handoff expired | The old lead still leads. `cancel`, or ask again and `prepare` |
-| `accept` stopped after its write | Repeat it, then send what `status` names in `pendingDeliveries` with `group pending-deliveries --flush --role lead` |
+| `accept` stopped after its write | Repeat it, then send what `status` names in `pendingDeliveries` with `group pending-deliveries --flush`. Give no `--role`: a moved notification counts as one of the Dispatcher |
 | `accept` or another command says `not_lead` or `handoff_accepted` | Another thread leads. The message has its link. Change nothing |
 | The old window shall lead again | Wait until the turn of the present lead has ended, because it may hold an archive call. Then use `group bootstrap --takeover` after a yes |
 | The group was closed or taken over | The handoff is dead and blocks nothing. `status` names what is left for the live lead |
