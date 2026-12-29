@@ -252,7 +252,42 @@ def register_group_parser(commands):
     c.add_argument("--include-autonomous", action="store_true")
 
 
+def _patrol_role(args):
+    """The role that the command has verified, or None for a command without a patrol instruction."""
+    from autonomous import hints
+    op = args.group_op
+    if op == "bootstrap" or op == "submit" and args.lead is not None:
+        return hints.LEAD
+    if op == "submit":
+        return hints.UNKNOWN
+    if op == "notify" and args.notification_id.startswith(hints.PREFIX):
+        return None  # The answer to the instruction itself.
+    if op in ("claim", "notify", "complete") or op == "reconcile" and (args.receipt_id or args.resume_convergence):
+        return hints.DISPATCHER
+    return None
+
+
+def _may_name_pull_request(args, res):
+    """Whether the command may have shown a new pull request. Its outbox entry may be acknowledged already."""
+    if args.group_op == "notify":
+        return bool(res["notification"].get("prUrl"))
+    # What a Worker reported or published. The answer does not always name the pull request, for example after a
+    # recovered convergence, so every such write leads to one check.
+    return args.group_op == "reconcile"
+
+
 def dispatch_group(root, args):
+    res = _dispatch(root, args)
+    # Every lock is released here, and the group ID is known for each form of the command.
+    role = _patrol_role(args)
+    if role is None:
+        return res
+    from autonomous import hints
+    return hints.attach(root, res, group_id=res["groupId"] if args.group_op == "bootstrap" else args.group, role=role,
+                        names_pull_request=_may_name_pull_request(args, res))
+
+
+def _dispatch(root, args):
     op = args.group_op
     if op == "validate":
         validate(args.kind, _read_json(args.file))
@@ -316,6 +351,7 @@ def dispatch_group(root, args):
                 payload=_read_json(args.payload) if args.payload else None,
                 lead_thread=args.lead,
             )
+        args.group = cmd_obj["groupId"]
         if args.deliver or args.no_send:
             from . import transport
             ob = res.get("outbox")
@@ -387,6 +423,7 @@ def dispatch_group(root, args):
         res = group_commands.notify(
             root, n_obj, dispatcher_thread=args.dispatcher,
         )
+        args.group, args.notification_id = n_obj["groupId"], n_obj["notificationId"]
         if args.deliver or args.no_send:
             from . import transport
             ob = res.get("outbox")

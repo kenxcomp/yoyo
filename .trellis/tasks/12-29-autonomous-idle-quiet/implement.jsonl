@@ -1,0 +1,11 @@
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Reuse locks, private reads, predicates, outbox and notifications instead of new variants"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Session record, group record, flow records and host must agree on who owns each fact"}
+{"file": "docs/agent-architecture.md", "reason": "Stage authority, evidence and recovery rules"}
+{"file": "plugins/t3-workflow/references/autonomous-mode-protocol.md", "reason": "Session contract, prompt templates, schedule calls and the ACP fallback"}
+{"file": "plugins/t3-workflow/references/autonomous-state.schema.json", "reason": "Closed schema that gets the optional fields"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Submit, notify, claim, reconcile and receipt contracts"}
+{"file": "plugins/t3-workflow/references/group-notification.schema.json", "reason": "Closed shape of the milestone and the prUrl source"}
+{"file": "plugins/t3-workflow/references/coordinator-cleanup.md", "reason": "Retirement evidence and schedule blockers"}
+{"file": "plugins/t3-workflow/references/cross-repo.md", "reason": "Tasks without a flow record"}
+{"file": "plugins/t3-workflow/references/native-ui-bridge.md", "reason": "Session row and the lead route"}
+{"file": ".trellis/tasks/12-29-autonomous-idle-quiet/research/plans/review-ledger.md", "reason": "Dispositions and guards of D1 to D26"}

@@ -4,7 +4,7 @@ import os
 from communication import continuation, drift, settlement, transport
 from sidebar import archive, layout, records
 
-from . import gitfacts, scope as ownership, settled
+from . import evidence as collected, gitfacts, scope as ownership, settled
 
 RETAIN, ABANDON, ACKNOWLEDGE, INCLUDE = "retain", "abandon-at-close", "acknowledge", "include"
 AGAIN = "Then run the preflight again."
@@ -40,8 +40,8 @@ CATALOG = {
                            "Repair the named session file."),
     "schedule_unknown": (None, "A schedule wakes this Coordinator and no enabled session of the unit owns it.",
                          "Delete the schedule or bind it to another thread."),
-    "schedule_foreign": (None, "The schedule of this session is bound to another thread. It is never deleted.",
-                         "Disable the session, or bind the schedule to this Coordinator again."),
+    "schedule_foreign": (None, "A schedule of this session is or can get bound to another thread. It is never deleted.",
+                         "Run patrol-check of the session to the end, or disable the session."),
     "evidence_missing": (None, "Required evidence is missing or incomplete.", "Collect this request again."),
     "evidence_stale": (None, "The evidence is too old.", "Run scope and collect new evidence."),
     "evidence_invalid": (None, "The evidence is malformed or contradicts itself.", "Collect this request again."),
@@ -160,9 +160,10 @@ class Evaluation:
                          f"schedule {session['schedule']}" if session["schedule"] else "no schedule")
         for schedule, bound in sorted((unit.schedules or {}).items()):
             if bound == thread and schedule not in owned:
-                self.add("schedule_unknown", schedule, "schedules", "it is bound to this Coordinator")
-            elif bound != thread and schedule in owned:
-                self.add("schedule_foreign", schedule, "schedules", f"it is bound to {bound or 'no thread'}")
+                self.add("schedule_unknown", schedule, "schedules",
+                         f"it is bound to this Coordinator, with the title {unit.schedules.titles[schedule]!r}")
+        for subject, record, text in collected.foreign_schedules(unit.sessions, unit.schedules, thread):
+            self.add("schedule_foreign", subject, record, text)
 
     # ---- Workers ----
     def _worker(self, view):

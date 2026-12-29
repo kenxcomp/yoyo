@@ -313,7 +313,7 @@ I confirm post-merge task.settle for group G1, task T1, worker W1, at head H1, p
 
 | Field | Content |
 |---|---|
-| `sessions` | `[{session, sessionId, status, archived, scoped, scopeLabel, targetBranch, groupId, enabledAt, disabledAt}]`. `session` is the handle. Scoped sessions of `--scope` are independent of a repository. `archived` means that only the archive still has the session |
+| `sessions` | `[{session, sessionId, status, archived, scoped, scopeLabel, targetBranch, groupId, enabledAt, disabledAt, patrolState}]`. `session` is the handle. `patrolState` is `active` or `idle_paused`, the state of the hourly patrol. Scoped sessions of `--scope` are independent of a repository. `archived` means that only the archive still has the session |
 | `selected` | Null, or `{session, categories, pendingDecisions, refusedWaivers, schedule, receipts}`. `receipts` is `ok` or `damaged` |
 | `categories` | `[{category, label, eligible, ineligibleReason, confirmed, rule, decisions, revision}]` as in the audit panel, with `decisions[].correctionPrompt` |
 | `rules` | `{status, digest, items}` |

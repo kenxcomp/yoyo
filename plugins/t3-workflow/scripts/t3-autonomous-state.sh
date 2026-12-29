@@ -22,6 +22,9 @@
 #          (only while no session is active; needs a matching standing rule, see references/standing-rules.md)
 #   queue-pending --session ID (--json STR | --file JSON) [--scope KEY] [--coordinator ID]
 #   record-patrol --session ID (--json STR | --file JSON) [--scope KEY] [--coordinator ID]
+#   patrol-check --group ID --target-ref REF --session ID --lead THREAD [--file JSON|-]
+#          (pause, resume or rebind the hourly schedule of a grouped session; prints one JSON answer)
+#   resolve-pending --group ID --target-ref REF --session ID --lead THREAD --id PD-001 --evidence TEXT
 #   disable [--session ID] [--schedule-cleanup-status deleted|not-found|failed|none]
 #          [--schedule-cleanup-note TEXT] [--active-threads-json STR | --active-threads-file FILE]
 #          [--scope KEY] [--coordinator ID]
@@ -128,14 +131,16 @@ lookup_group_target_ref_readonly() {
   ' -- "$_lgt_common/t3-project-groups-v1/groups" "$_lgt_gid"
 }
 
+# With "transfers" as the fourth word an active group also gets the number of its ownership changes: `active 2`.
 lookup_group_status_readonly() {
   _lgs_common="$1"
   _lgs_gid="$2"
   _lgs_tref="${3:-}"
+  _lgs_with="${4:-}"
   [ -n "$_lgs_common" ] && [ -n "$_lgs_gid" ] && [ -d "$_lgs_common/t3-project-groups-v1/groups" ] || return 0
   perl -MJSON::PP -MDigest::SHA=sha256_hex -MEncode -e '
     use strict; use warnings;
-    my ($gdir, $gid, $tref_bytes) = @ARGV;
+    my ($gdir, $gid, $tref_bytes, $with) = @ARGV;
     # Single authoritative slot check: a grouped session is active ONLY if the canonical slot file for
     # (targetRef, optional stream) STILL belongs to this exact groupId with status=active (never
     # reactivated after close + recreate on same slot, C19; supports multi-stream groups, whitespace
@@ -160,7 +165,9 @@ lookup_group_status_readonly() {
         ? sha256_hex($gtref_bytes . "\0" . $stream_bytes) . ".json"
         : sha256_hex($gtref_bytes) . ".json";
       return "closed" if $name ne $want;
-      return (($d->{status} // "active") eq "active") ? "active" : "closed";
+      return "closed" unless ($d->{status} // "active") eq "active";
+      return "active" unless $with eq "transfers";
+      return "active " . (ref($d->{previousLeads}) eq "ARRAY" ? scalar(@{$d->{previousLeads}}) : 0);
     };
     my $def_name = "";
     if (defined $tref_bytes && length $tref_bytes) {
@@ -183,7 +190,7 @@ lookup_group_status_readonly() {
       }
     }
     print "closed\n";
-  ' -- "$_lgs_common/t3-project-groups-v1/groups" "$_lgs_gid" "$_lgs_tref"
+  ' -- "$_lgs_common/t3-project-groups-v1/groups" "$_lgs_gid" "$_lgs_tref" "$_lgs_with"
 }
 
 load_standing_lib() {
@@ -1193,8 +1200,27 @@ run_auto_perl() {
       return "—";
     };
 
+    # The entries of Checklist B that still wait. `resolve-pending` keeps the closed ones in the record.
+    # A damaged entry counts as waiting, and so does a damaged list, as in the patrol check.
+    my $count_pending = sub {
+      my $rows = $_[0] // [];
+      return 1 unless ref($rows) eq "ARRAY";
+      return scalar(grep { ref($_) ne "HASH" || ($_->{status} // "pending") ne "resolved" } @$rows);
+    };
+
+    # The patrol lines of an enabled session. A record without the fields has an active patrol.
+    my $patrol_lines = sub {
+      my ($d) = @_;
+      my $patrol = $d->{patrolState} // "active";
+      my $step = $d->{patrolOperation};
+      my $kind = ref($step) eq "HASH" ? $step->{kind} : undef;
+      $kind = "damaged" unless defined $kind && !ref($kind) && $kind =~ /\A(?:pause|rebind)\z/;
+      out_line("PATROL_STATE=$patrol");
+      out_line("PATROL_OPERATION=$kind") if exists $d->{patrolOperation} && $patrol ne "idle_paused";
+    };
+
     if ($op eq "enable") {
-      my ($st_file, $proj_key, $git_common_raw, $scope_raw, $coord_key, $coord_id_raw, $coord_link_raw, $target_br_raw, $allow_targets_raw, $disable_pr_merge, $interval_ms, $note_raw, $now, $group_id_raw, $target_ref_raw) = @ARGV;
+      my ($st_file, $proj_key, $git_common_raw, $scope_raw, $coord_key, $coord_id_raw, $coord_link_raw, $target_br_raw, $allow_targets_raw, $disable_pr_merge, $interval_ms, $note_raw, $now, $group_id_raw, $target_ref_raw, $transfers) = @ARGV;
       my ($git_common, $scope_lbl, $coord_id, $coord_link, $target_br, $allow_targets_str, $note, $group_id, $target_ref) = map { $dec_utf8->($_) }
         ($git_common_raw, $scope_raw, $coord_id_raw, $coord_link_raw, $target_br_raw, $allow_targets_raw, $note_raw, $group_id_raw // "", $target_ref_raw // "");
       fail2("interval-ms must be an integer >= 60000") unless defined($interval_ms) && $interval_ms =~ /\A[0-9]+\z/ && int($interval_ms) >= 60000;
@@ -1236,6 +1262,7 @@ run_auto_perl() {
           out_line("SCHEDULED_TASK_ID=" . ($cur->{schedule}{scheduledTaskId} // ""));
           out_line("PATROL_INTERVAL_MS=" . ($cur->{schedule}{intervalMs} // 3600000));
           out_line("STATE_FILE=$st_file");
+          $patrol_lines->($cur);
           exit 0;
         }
       }
@@ -1282,6 +1309,8 @@ run_auto_perl() {
       if (length($group_id)) {
         $state->{groupId} = $group_id;
         $state->{targetRef} = $target_ref;
+        # A lead that was replaced before this session never owned it. Absent means 0.
+        $state->{schedule}{transfers} = int($transfers) if $transfers;
       }
       $commit_plain_atomically->($st_file, $state);
       out_line("ALREADY_ACTIVE=0");
@@ -1295,6 +1324,7 @@ run_auto_perl() {
       out_line("PATROL_CLIENT_REQUEST_ID=autonomous-patrol-$sid");
       out_line("PATROL_INTERVAL_MS=" . int($interval_ms));
       out_line("STATE_FILE=$st_file");
+      $patrol_lines->($state);
       exit 0;
     }
 
@@ -1556,7 +1586,7 @@ run_auto_perl() {
             $commit_plain_atomically->($st_file, $cur);
             out_line("DEDUPLICATED=1");
             out_line("PENDING_ID=$ex->{id}");
-            out_line("PENDING_DECISIONS_COUNT=" . scalar(@$list));
+            out_line("PENDING_DECISIONS_COUNT=" . $count_pending->($list));
             exit 0;
           }
         }
@@ -1585,7 +1615,7 @@ run_auto_perl() {
       $commit_plain_atomically->($st_file, $cur);
       out_line("DEDUPLICATED=0");
       out_line("PENDING_ID=$id");
-      out_line("PENDING_DECISIONS_COUNT=" . scalar(@$list));
+      out_line("PENDING_DECISIONS_COUNT=" . $count_pending->($list));
       exit 0;
     }
 
@@ -1672,6 +1702,8 @@ run_auto_perl() {
       my $ads = $cur->{autoDecisions} || [];
       my $pds = $cur->{pendingDecisions} || [];
       my $pats = $cur->{patrols} || [];
+      my $waiting = $count_pending->($pds);
+      my $handled = @$pds - $waiting;
 
       my ($hi_cnt, $med_cnt, $low_cnt) = (0, 0, 0);
       for my $d (@$ads) {
@@ -1690,7 +1722,7 @@ run_auto_perl() {
       $add->("- **允许 PR 自动合并的目标分支白名单**：$amt_disp");
       $add->("- **统筹会话**：$coord_disp");
       $add->("- **时间范围**：`$en_at` → `$dis_at`");
-      $add->("- **决策概览**：共 `" . scalar(@$ads) . "` 项（高风险 `$hi_cnt` · 中风险 `$med_cnt` · 低风险 `$low_cnt`）｜物理阻塞 `" . scalar(@$pds) . "` 项｜巡检 `" . scalar(@$pats) . "` 次");
+      $add->("- **决策概览**：共 `" . scalar(@$ads) . "` 项（高风险 `$hi_cnt` · 中风险 `$med_cnt` · 低风险 `$low_cnt`）｜物理阻塞 `$waiting` 项｜巡检 `" . scalar(@$pats) . "` 次");
       $add->("");
 
       my %risk_zh = (low => "低风险", medium => "中风险", high => "高风险");
@@ -1749,7 +1781,7 @@ run_auto_perl() {
         }
       }
 
-      $add->("## 清单 B：物理阻塞待用户介入事项（共 " . scalar(@$pds) . " 项）");
+      $add->("## 清单 B：物理阻塞待用户介入事项（共 " . scalar(@$pds) . " 项" . ($handled ? "，已处理 $handled 项" : "") . "）");
       $add->("");
       if (@$pds == 0) {
         $add->("（无）");
@@ -1761,7 +1793,12 @@ run_auto_perl() {
           $add->("- **线程**：" . ($p->{threadLink} || $p->{threadId} || "—") . (length($p->{branch} // "") ? "（分支：`$p->{branch}`）" : ""));
           $add->("- **阻塞原因**：" . ($p->{riskReason} // "—"));
           $add->("- **影响分析**：" . ($p->{impactAnalysis} // "—"));
-          $add->("- **当前状态**：`" . ($p->{status} // "pending") . "`（已安全暂停等待用户介入）");
+          if (($p->{status} // "pending") eq "resolved") {
+            $add->("- **当前状态**：已处理（`" . ($p->{resolvedAt} // "—") . "`）");
+            $add->("- **处理依据**：" . $md_cell->($p->{resolutionEvidence}));
+          } else {
+            $add->("- **当前状态**：`" . ($p->{status} // "pending") . "`（已安全暂停等待用户介入）");
+          }
           $add->("- **待选方案**：$opts_str");
           $add->("- **Agent 推荐项**：" . ($p->{recommendedOption} // "—"));
           $add->("- **依据**：" . $fmt_evidence->($p->{evidence})) if $p->{evidence};
@@ -1784,6 +1821,16 @@ run_auto_perl() {
         $add->("- **最近一次巡检心跳**：第 $last->{seq} 次 @ `" . ($last->{at} // "—") . "` — 检查 $last->{threadsChecked} 个线程，补录漏报 $last->{forgottenReportsRecovered} 个，自动代决 $last->{autoDecisionsMade} 项，入队物理阻塞 $last->{pendingAdded} 项；摘要：" . ($last->{summary} // "—"));
       } else {
         $add->("- **最近一次巡检心跳**：（期间尚未触发定时轮询）");
+      }
+      if (length($cur->{groupId} // "")) {
+        my $idle = $cur->{idleHeartbeats} || [];
+        $add->("- **巡检状态**：" . (($cur->{patrolState} // "active") eq "idle_paused" ? "空闲暂停" : "巡检中"));
+        my @kinds = (["openTasks", "未完成任务"], ["openDecisions", "待决策"], ["openCommands", "未完成命令"],
+                     ["pendingDeliveries", "待处理投递"], ["openPullRequests", "未合并 PR"]);
+        for my $h (@$idle) {
+          $add->("- **发现空闲**：`" . $md_cell->($h->{at}) . "` — 定时任务 `" . $md_cell->($h->{scheduledTaskId}) . "`；"
+            . join("，", map { "$_->[1] " . $md_cell->(($h->{counts} || {})->{$_->[0]}) } @kinds));
+        }
       }
       $add->("");
 
@@ -1815,7 +1862,7 @@ run_auto_perl() {
         high    => $hi_cnt,
         medium  => $med_cnt,
         low     => $low_cnt,
-        pending => scalar(@$pds),
+        pending => $waiting,
         patrols => scalar(@$pats),
       };
       return ($md, $stats);
@@ -1882,6 +1929,7 @@ run_auto_perl() {
 
       $cur->{enabled} = JSON::PP::false;
       $cur->{status} = "disabled";
+      delete $cur->{patrolOperation};
       $cur->{disabledAt} = $now;
       $cur->{updatedAt} = $now;
       $cur->{schedule}{cleanupStatus} = $cleanup_st;
@@ -1961,8 +2009,9 @@ run_auto_perl() {
       out_line("PATROL_INTERVAL_MS=" . ($cur->{schedule}{intervalMs} // 3600000));
       out_line("PATROL_COUNT=" . scalar(@{$cur->{patrols} || []}));
       out_line("AUTO_DECISIONS_COUNT=" . scalar(@{$cur->{autoDecisions} || []}));
-      out_line("PENDING_DECISIONS_COUNT=" . scalar(@{$cur->{pendingDecisions} || []}));
+      out_line("PENDING_DECISIONS_COUNT=" . $count_pending->($cur->{pendingDecisions}));
       out_line("STATE_FILE=$st_file");
+      $patrol_lines->($cur) if $is_active;
       exit 0;
     }
 
@@ -1992,6 +2041,7 @@ run_auto_perl() {
         }
         $cur = { %$cur, ACTIVE => 1 };
       }
+      $cur = { %$cur, PATROL_STATE => $cur->{patrolState} // "active" } if $cur->{enabled};
       print STDOUT $J->encode($cur);
       exit 0;
     }
@@ -2065,10 +2115,26 @@ write_offline_page() {
   esac
 }
 
+# Point a grouped caller to the patrol check. The record is saved, so nothing here may fail the command, and the check
+# takes the slot lock itself: fd 9 is closed before the helper starts.
+print_patrol_pointer() {
+  [ -n "$RESOLVED_GROUP_ID" ] || return 0
+  exec 9>&-
+  unset T3_AUTO_LOCK_HELD
+  python3 -I -B "$(dirname "$(self_path)")/t3-autonomous-patrol.py" pointer "$1" --group="$RESOLVED_GROUP_ID" \
+    --target-ref="$RESOLVED_TARGET_REF" --session="$SESS_ARG" 2>/dev/null </dev/null || true
+}
+
 # ---------------------------------------------------------------- CLI ----
 
-[ $# -ge 1 ] || die "usage: t3-autonomous-state.sh <path|status|show|enable|bind-schedule|evaluate-risk|record-decision|record-standing-decision|queue-pending|record-patrol|disable|report|panel> [args...]"
+[ $# -ge 1 ] || die "usage: t3-autonomous-state.sh <path|status|show|enable|bind-schedule|evaluate-risk|record-decision|record-standing-decision|queue-pending|record-patrol|patrol-check|resolve-pending|disable|report|panel> [args...]"
 CMD="$1"; shift
+
+# These two parse their own options and take their own locks.
+case "$CMD" in
+  patrol-check|resolve-pending)
+    exec python3 -I -B "$(dirname "$(self_path)")/t3-autonomous-patrol.py" "$CMD" "$@" ;;
+esac
 
 # Parse common + command-specific flags cleanly
 SCOPE_ARG=""
@@ -2132,7 +2198,7 @@ while [ $# -gt 0 ]; do
       [ "$CMD" = panel ] || die "unknown argument: $1"
       if [ "$1" = --rules-only ]; then RULES_ONLY_ARG=1; else T3_PREVIEW_ARG=1; fi
       shift ;;
-    -h|--help)                 sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)                 sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *)                         die "unknown argument: $1" ;;
   esac
 done
@@ -2238,10 +2304,13 @@ case "$CMD" in
 
   enable)
     discover_session_target "$COORD_ARG" "" "enable" "$GROUP_ARG" "$TARGET_REF_ARG"
+    _transfers=0
     if [ -n "$RESOLVED_GROUP_ID" ] && [ -n "$GIT_COMMON_DIR" ] && [ -d "$GIT_COMMON_DIR/t3-project-groups-v1/groups" ]; then
-      if ! _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" 2>/dev/null) || [ "$_gst" != "active" ]; then
-        die "cannot enable autonomous mode for closed or replaced project group $RESOLVED_GROUP_ID"
-      fi
+      _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" transfers 2>/dev/null) || _gst=""
+      case "$_gst" in
+        "active "*) _transfers="${_gst#active }" ;;
+        *) die "cannot enable autonomous mode for closed or replaced project group $RESOLVED_GROUP_ID" ;;
+      esac
     fi
     # A --scope session belongs to no project. Every other enable holds this until the session file is published.
     if [ -z "$SCOPE_ARG" ]; then
@@ -2261,7 +2330,7 @@ case "$CMD" in
     run_auto_perl enable "$RESOLVED_STATE_FILE" "$PROJECT_KEY" "$GIT_COMMON_DIR" "$SCOPE_LABEL" \
       "$RESOLVED_COORD_KEY" "$_cid" "$COORD_LINK_ARG" "$TARGET_BRANCH_ARG" \
       "$ALLOW_MERGE_TARGETS_ARG" "$DISABLE_PR_MERGE_ARG" "$_iv" "$NOTE_ARG" "$(now_utc)" \
-      "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF"
+      "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" "$_transfers"
     ;;
 
   bind-schedule)
@@ -2308,7 +2377,8 @@ case "$CMD" in
     _tmp=$(mktemp "${TMPDIR:-/tmp}/t3-auto-pend.XXXXXX") || die "cannot create temp file"
     trap 'rm -f "$_tmp"' EXIT
     read_json_input_to_file "$FILE_ARG" "$JSON_ARG" "$_tmp"
-    run_auto_perl queue-pending "$RESOLVED_STATE_FILE" "$SESS_ARG" "$_tmp" "$(now_utc)"
+    run_auto_perl queue-pending "$RESOLVED_STATE_FILE" "$SESS_ARG" "$_tmp" "$(now_utc)" || exit $?
+    print_patrol_pointer queue-pending
     ;;
 
   record-patrol)
@@ -2324,7 +2394,8 @@ case "$CMD" in
     _tmp=$(mktemp "${TMPDIR:-/tmp}/t3-auto-pat.XXXXXX") || die "cannot create temp file"
     trap 'rm -f "$_tmp"' EXIT
     read_json_input_to_file "$FILE_ARG" "$JSON_ARG" "$_tmp"
-    run_auto_perl record-patrol "$RESOLVED_STATE_FILE" "$SESS_ARG" "$_tmp" "$(now_utc)"
+    run_auto_perl record-patrol "$RESOLVED_STATE_FILE" "$SESS_ARG" "$_tmp" "$(now_utc)" || exit $?
+    print_patrol_pointer record-patrol
     ;;
 
   disable)

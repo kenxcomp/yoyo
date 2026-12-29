@@ -66,26 +66,40 @@ def list_candidates(repo, *, group_id):
     """Strictly read-only enumeration of unconsumed continuation/publication/result receipts."""
     group = find_group(repo, group_id=group_id, strict=True)
     require(group is not None, "unknown project group")
+    return candidates_of(repo, group)
+
+
+def _published_state(worktree):
+    """(published PR URL, HEAD) of a worktree, or two times None when it cannot be read."""
+    try:
+        head, current = state.snapshot(worktree)
+        return continuation.published_pr_url(current), head
+    except Exception:
+        return None, None
+
+
+def candidates_of(repo, group, *, flows=None):
+    """`list_candidates` for a group record that the caller has read, also under its lock.
+
+    `flows` holds the flow records that the caller has read already. Without it each one is read here.
+    A worktree is probed only for a publication that nothing else settles.
+    """
+    group_id = group["groupId"]
     rdir = receipts_dir(repo)
     candidates, pending_convs, errors = [], [], []
     tasks = group.get("tasks") or {}
     scope_id = group["groupScopeId"]
-    flows = {}
-    wt_pr_info = {}
+    known, flows, published = flows, {}, {}
     for tid, t_entry in tasks.items():
         if isinstance(t_entry, dict) and t_entry.get("transportMode") == "local-v2":
             try:
-                with flow_store.transaction(repo, scope_id, tid, write=False) as rec:
-                    flows[tid] = dict(rec) if rec else {}
-                    if rec and rec.get("pendingGroupConvergence") is not None:
-                        pending_convs.append({"taskId": tid, "convergence": rec["pendingGroupConvergence"]})
-                    wt = (rec or {}).get("worker") or t_entry.get("worktreePath")
-                    if wt:
-                        try:
-                            cur_head, cur_state = state.snapshot(wt)
-                            wt_pr_info[tid] = (continuation.published_pr_url(cur_state), cur_head)
-                        except Exception:
-                            pass
+                if known is not None:
+                    flows[tid] = known.get(tid) or {}
+                else:
+                    with flow_store.transaction(repo, scope_id, tid, write=False) as rec:
+                        flows[tid] = dict(rec) if rec else {}
+                if flows[tid].get("pendingGroupConvergence") is not None:
+                    pending_convs.append({"taskId": tid, "convergence": flows[tid]["pendingGroupConvergence"]})
             except Exception as exc:
                 errors.append({"taskId": tid, "error": str(exc)})
     if rdir.exists():
@@ -106,8 +120,13 @@ def list_candidates(repo, *, group_id):
             tid = data.get("taskId")
             rec = flows.get(tid) or {}
             rid = data.get("receiptId") or entry.stem
-            cur_pr, cur_hd = wt_pr_info.get(tid, (None, None))
             if data.get("kind") == "pr.published" or entry.name.startswith(f"pub-{group_id}-"):
+                if settlement.receipt_state(tasks.get(tid), data, rec, receipt_id=rid) != "actionable":
+                    continue
+                if tid in flows and tid not in published:
+                    wt = rec.get("worker") or tasks[tid].get("worktreePath")
+                    published[tid] = _published_state(wt) if wt else (None, None)
+                cur_pr, cur_hd = published.get(tid, (None, None))
                 if settlement.receipt_state(
                     tasks.get(tid), data, rec, receipt_id=rid, current_pr_url=cur_pr, current_head=cur_hd,
                 ) != "actionable":

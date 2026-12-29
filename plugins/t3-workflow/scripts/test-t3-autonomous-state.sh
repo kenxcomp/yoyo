@@ -609,6 +609,71 @@ expect "non-ASCII targetRef closed group reports ACTIVE=0 GROUP_CLOSED=1" "0:0:1
 (cd "$REPO_SP" && bash "$AUTO_STATE" enable --group "$SP_UNI_ID" --target-ref "refs/heads/发布" --coordinator "group-$SP_UNI_ID" --target-branch "发布" >/dev/null 2>&1)
 expect "re-enabling closed non-ASCII targetRef group fails closed" "2" "$?"
 
+# Patrol state: the lines of each command, the pointers to the check, and a slot lock that is free when the helper runs
+cd "$REPO2" || exit 2
+gp_json=$(python3 -B "$FLOW_PY" group bootstrap --target "main" --lead "lead-p" --project "proj-patrol")
+GP_ID=$(printf '%s' "$gp_json" | perl -MJSON::PP -e 'print JSON::PP->new->decode(<STDIN>)->{groupId}')
+en_gp=$(bash "$AUTO_STATE" enable --group "$GP_ID" --target-ref "refs/heads/main" --coordinator "lead-p")
+SID_GP=$(printf '%s\n' "$en_gp" | kv SESSION_ID)
+FILE_GP=$(printf '%s\n' "$en_gp" | kv STATE_FILE)
+expect "enable prints the patrol state" "active:" "$(printf '%s\n' "$en_gp" | kv PATROL_STATE):$(printf '%s\n' "$en_gp" | kv PATROL_OPERATION)"
+pend_json='{"threadId":"t","threadLink":"l","blockingPoint":"b","riskReason":"r","impactAnalysis":"i","options":["A"],"recommendedOption":"A"}'
+q0=$(bash "$AUTO_STATE" queue-pending --session "$SID_GP" --json "$pend_json")
+expect "queue-pending without an operation prints no hint" "PD-001:" "$(printf '%s\n' "$q0" | kv PENDING_ID):$(printf '%s\n' "$q0" | kv PATROL_HINT_JSON)"
+
+ck=$(bash "$AUTO_STATE" patrol-check --group "$GP_ID" --target-ref "refs/heads/main" --session "$SID_GP" --lead "lead-p")
+expect "patrol-check without a schedule asks for one" "0:rebind" "$?:$(printf '%s' "$ck" | perl -MJSON::PP -e 'print JSON::PP->new->decode(<STDIN>)->{action}')"
+bash "$AUTO_STATE" patrol-check --group "$GP_ID" --target-ref "refs/heads/main" --session "$SID_GP" --lead "stranger" >/dev/null 2>&1
+expect "patrol-check refuses everyone except the lead" "2" "$?"
+st_gp=$(bash "$AUTO_STATE" status --session "$SID_GP")
+expect "status prints an unsettled operation" "active:rebind" "$(printf '%s\n' "$st_gp" | kv PATROL_STATE):$(printf '%s\n' "$st_gp" | kv PATROL_OPERATION)"
+q1=$(bash "$AUTO_STATE" queue-pending --session "$SID_GP" --json "$pend_json")
+expect "queue-pending points to the check while an operation exists" "0:settle" \
+  "$?:$(printf '%s\n' "$q1" | kv PATROL_HINT_JSON | perl -MJSON::PP -e 'print JSON::PP->new->decode(<STDIN>)->{action}')"
+rp_gp=$(bash "$AUTO_STATE" record-patrol --session "$SID_GP" --json '{"threadsChecked":0,"forgottenReportsRecovered":0,"autoDecisionsMade":0,"pendingAdded":0,"summary":"ok","activeThreads":[]}')
+expect "a grouped record-patrol points to the check without a lead" "0:1:0" \
+  "$?:$(printf '%s\n' "$rp_gp" | grep -c '^PATROL_CHECK_COMMAND=bash .*patrol-check'):$(printf '%s\n' "$rp_gp" | grep -c -- '--lead')"
+sh_gp=$(bash "$AUTO_STATE" show --session "$SID_GP")
+expect "show has the patrol state" "1" "$(printf '%s\n' "$sh_gp" | grep -c '"PATROL_STATE" : "active"')"
+
+rs=$(bash "$AUTO_STATE" resolve-pending --group "$GP_ID" --target-ref "refs/heads/main" --session "$SID_GP" --lead "lead-p" --id PD-001 --evidence "merged upstream")
+expect "resolve-pending exits 0" "0:1" "$?:$(printf '%s' "$rs" | grep -c '"resolved": true')"
+# PD-001 is resolved and PD-002 waits. A resolved entry keeps its number and is not pending any more.
+expect "status counts only unresolved entries" "1" "$(bash "$AUTO_STATE" status --session "$SID_GP" | kv PENDING_DECISIONS_COUNT)"
+q2=$(bash "$AUTO_STATE" queue-pending --session "$SID_GP" --json "$pend_json")
+expect "queue-pending counts the unresolved entries and numbers after all of them" "PD-003:2" \
+  "$(printf '%s\n' "$q2" | kv PENDING_ID):$(printf '%s\n' "$q2" | kv PENDING_DECISIONS_COUNT)"
+q3=$(bash "$AUTO_STATE" queue-pending --session "$SID_GP" --json "${pend_json%\}},\"dedupeKey\":\"k\"}")
+q4=$(bash "$AUTO_STATE" queue-pending --session "$SID_GP" --json "${pend_json%\}},\"dedupeKey\":\"k\"}")
+expect "a repeated entry reports the same count" "3:1:3" \
+  "$(printf '%s\n' "$q3" | kv PENDING_DECISIONS_COUNT):$(printf '%s\n' "$q4" | kv DEDUPLICATED):$(printf '%s\n' "$q4" | kv PENDING_DECISIONS_COUNT)"
+expect "report counts only unresolved entries" "3" "$(bash "$AUTO_STATE" report --session "$SID_GP" | kv PENDING_DECISIONS_COUNT)"
+cp "$FILE_GP" "$FILE_GP.whole"
+perl -MJSON::PP -0777 -i -pe 'my $d = JSON::PP->new->utf8->decode($_); push @{$d->{pendingDecisions}}, 5; $_ = JSON::PP->new->utf8->canonical->encode($d)' "$FILE_GP"
+expect "status counts a damaged entry as waiting" "0:4" "$(o=$(bash "$AUTO_STATE" status --session "$SID_GP" 2>/dev/null); printf '%s:%s' "$?" "$(printf '%s\n' "$o" | kv PENDING_DECISIONS_COUNT)")"
+expect "queue-pending works beside a damaged entry" "0:5" "$(o=$(bash "$AUTO_STATE" queue-pending --session "$SID_GP" --json "$pend_json" 2>/dev/null); printf '%s:%s' "$?" "$(printf '%s\n' "$o" | kv PENDING_DECISIONS_COUNT)")"
+cp "$FILE_GP.whole" "$FILE_GP"
+perl -MJSON::PP -0777 -i -pe 'my $d = JSON::PP->new->utf8->decode($_); $d->{pendingDecisions} = JSON::PP::false; $d->{patrolOperation} = 5; $_ = JSON::PP->new->utf8->canonical->encode($d)' "$FILE_GP"
+st_bad=$(bash "$AUTO_STATE" status --session "$SID_GP" 2>/dev/null)
+expect "status survives a damaged operation and list" "0:active:damaged:1" \
+  "$?:$(printf '%s\n' "$st_bad" | kv PATROL_STATE):$(printf '%s\n' "$st_bad" | kv PATROL_OPERATION):$(printf '%s\n' "$st_bad" | kv PENDING_DECISIONS_COUNT)"
+for bad in 'null' '{}' '{"kind":"other"}' '{"kind":["pause"]}'; do
+  cp "$FILE_GP.whole" "$FILE_GP"
+  BAD="$bad" perl -MJSON::PP -0777 -i -pe 'my $d = JSON::PP->new->utf8->decode($_); $d->{patrolOperation} = JSON::PP->new->allow_nonref->decode($ENV{BAD}); $_ = JSON::PP->new->utf8->canonical->encode($d)' "$FILE_GP"
+  expect "status reports the unusable operation $bad" "active:damaged" "$(bash "$AUTO_STATE" status --session "$SID_GP" 2>/dev/null | sed -n -E "s/^PATROL_(STATE|OPERATION)=//p" | paste -sd: -)"
+done
+mv "$FILE_GP.whole" "$FILE_GP"
+dis_gp=$(bash "$AUTO_STATE" disable --session "$SID_GP" --schedule-cleanup-status none)
+expect "disable ends an open operation" "0:0" "$?:$(grep -c patrolOperation "$FILE_GP")"
+expect "disable counts only unresolved entries" "3" "$(printf '%s\n' "$dis_gp" | kv PENDING_DECISIONS_COUNT)"
+md_gp=$(bash "$AUTO_STATE" report --session "$SID_GP" --stdout)
+expect "the report counts the waiting entries, and lists all of them with the handled ones" "1:1" \
+  "$(printf '%s\n' "$md_gp" | grep -c '物理阻塞 `3` 项'):$(printf '%s\n' "$md_gp" | grep -c '^## 清单 B：.*（共 4 项，已处理 1 项）$')"
+expect "the report shows the resolved entry with its evidence and the patrol state" "1:1:3" \
+  "$(printf '%s\n' "$md_gp" | grep -c '处理依据.*merged upstream'):$(printf '%s\n' "$md_gp" | grep -c '巡检状态.*巡检中'):$(printf '%s\n' "$md_gp" | grep -c '已安全暂停等待用户介入')"
+st_off=$(bash "$AUTO_STATE" status --session "$SID_GP")
+expect "status of a disabled session has no patrol line" "" "$(printf '%s\n' "$st_off" | kv PATROL_STATE)"
+
 # Standing authorization uses separate temporary repositories and state.
 if python3 -B "$HERE/../tests/fixtures/standing/shell_cases.py"; then
   ok
