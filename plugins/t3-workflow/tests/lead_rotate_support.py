@@ -73,10 +73,12 @@ class LeadHost(RetirementHost):
         return rows
 
     def show_watches(self, row):
-        """The host shows an idle thread that watches a pull request as `waiting` for one task per watch."""
+        """The host shows an idle thread that watches a pull request as `waiting` for one task per watch.
+        A watch lasts until the pull request merges, closes or is unwatched."""
         tasks = [{"taskId": f"pull-request-watch:{url.removeprefix('https://').replace('/pull/', '#')}",
                   "kind": "monitor", "description": "Watching a pull request", "awaited": True}
-                 for owner, url in sorted(self.watches) if owner == row["threadId"]]
+                 for owner, url in sorted(self.watches)
+                 if owner == row["threadId"] and self.links[owner][url]["state"] == "open"]
         if tasks and not self.thread(row["threadId"])["activeRunId"]:
             row.update(status="waiting", pendingBackgroundTasks=[*(row.get("pendingBackgroundTasks") or []), *tasks])
 
