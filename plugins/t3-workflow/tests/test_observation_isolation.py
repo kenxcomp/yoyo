@@ -37,6 +37,7 @@ HELPER = {
         "tests/fixtures/standing/support.py": "Sandbox",
         "tests/native_bridge_support.py": "BridgeCase",
         "tests/sidebar_support.py": "SidebarFixture",
+        "tests/stale_run_support.py": "GateFixture",
         "tests/standing_group_support.py": "GroupFixture",
         "tests/test_drift.py": "DriftAndWatchdogTest",
         "tests/test_flow.py": "FlowFixture",
@@ -61,6 +62,7 @@ EXEMPT = {WORKFLOW + path: (tuple(classes.split()), reason) for path, classes, r
     ("model-settings/test_launch.py", "LaunchTests", "panel with mocked Popen"),
     ("observability/test_review_stats.py", "ReviewStats", "in-memory rollups"),
     ("tests/test_autonomous_audit.py", "ViewModel OfflinePage", "view model and offline rendering"),
+    ("tests/test_build_evidence.py", "SharedObligations", "evaluates shared obligation fixtures in memory"),
     ("tests/test_build_outputs_unit.py", "Fixture DiskFixture AuditTests CorrectionTests FindingTests HookTests PathTests "
      "ReaderTests RootCommandTests RowTests ScanTests VerdictTests", "Fixture.setUp sets its own temporary HOME first"),
     ("tests/test_cross_repo.py", "CoordinatorIntakeTests", "reads skill text"),
