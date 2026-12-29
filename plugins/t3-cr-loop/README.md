@@ -56,8 +56,8 @@ Run t3-cr-loop-pr and open a PR.
 Per-invocation overrides:
 
 ```text
-Run t3-cr-loop model=claudeAgent/claude-opus-5-5 effort=xhigh
-Run t3-cr-loop council=antigravity/gemini-4-neon:xhigh,claudeAgent/claude-opus-5-5:max,codex/gpt-6.2-sol:high
+Run t3-cr-loop model=claudeAgent/claude-opus-5-6 effort=xhigh
+Run t3-cr-loop council=antigravity/gemini-4-neon:xhigh,claudeAgent/claude-opus-5-6:max,codex/gpt-6.2-sol:high
 Run t3-cr-loop single=codex/gpt-6.2-sol:high
 Run t3-cr-loop reconfigure
 ```
@@ -76,7 +76,7 @@ With [T3 Workflow](../t3-workflow/README.md#local-model-settings) installed, ope
 1. **Dynamic host discovery**: calls T3 Code `orchestrator_capabilities` (with `search` when `omittedModels > 0`) to inspect enabled providers (`canRunChildTask == true`), exact model IDs, and each provider's real effort option key (`thought_level` for Antigravity, `effort` for Claude, `reasoningEffort` for Codex).
 2. **First-run onboarding** (when `~/.config/t3-cr-loop/config.json` does not exist, or when `reconfigure` is passed):
    - Choose a **default single reviewer** + effort (used on `incremental`, 2nd-round `confirmation-full`, and PR 8.0 `post-rebase-confirmation` rounds; pre-recommends `codex/gpt-6.2-sol` at `reasoningEffort: "medium"`).
-   - Multi-select **council reviewers** for `initial-full` (Round 1) and `step-back` rounds (pre-recommends available `antigravity/gemini-4-neon` at `thought_level: "high"`, `claudeAgent/claude-opus-5-5` at `effort: "high"`, and `codex/gpt-6.2-sol` at `reasoningEffort: "high"`).
+   - Multi-select **council reviewers** for `initial-full` (Round 1) and `step-back` rounds (pre-recommends the available models from the [onboarding defaults](references/edge-cases.md), one each from Antigravity, Claude and Codex, at high effort).
    - Choose **unified effort** (strict intersection of allowed values across selected models, never silently clamped) or **per-model effort**.
    - Persists only user-confirmed settings to `~/.config/t3-cr-loop/config.json` (overridable by `T3_CR_LOOP_CONFIG`, repo `.t3-cr-loop.json`, and per-invocation args).
 3. **Per-invocation overrides**: see [First run](#first-run).
@@ -90,6 +90,8 @@ Select a tier with `CR_LOOP_TIER=high-risk|standard|ui-light`, `init --tier`, or
 | `high-risk` | Default strict limits | 3 | 8 | 2 |
 | `standard` | Everyday product features | 2 | 6 | 2 |
 | `ui-light` | Light UI changes | 2 | 4 | 2 |
+
+In `ui-light`, findings about tests alone are always P3. If a reviewer still reports one as P2 and marks it `[test-only:<kind>]`, `finish` lowers it to P3 when its fixed conditions hold, never in a round with a reported P0 or P1. The ledger and report show both severities. See mechanism 8 under [Guardrails](#security-boundaries-gates--guardrails) for the conditions.
 
 ### Review scope and convergence
 

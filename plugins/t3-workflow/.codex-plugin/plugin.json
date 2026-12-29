@@ -1,7 +1,7 @@
 {
   "name": "t3-workflow",
   "version": "1.11.0",
-  "description": "Choose models and reasoning effort by role in T3 Code’s built-in browser. The local panel supports English and Chinese. Save presets, coordinate branches, hand off designs, run Red/Blue TDD, clean up task worktrees, retire finished coordinators, follow all local coordinators from one optional Kerrigan thread and inspect workflow metrics.",
+  "description": "Multi-model engineering orchestration for T3 Code. Choose models by role, coordinate branches with a paired background Dispatcher, hand off designs, run Red/Blue TDD, retry from breakpoints across models, check visual fidelity before the PR, route work across repositories, cap coding Workers machine-wide, clean up and audit disk use, follow all local coordinators from one optional Kerrigan thread, and opt in to autonomous mode.",
   "author": {
     "name": "kenxcomp",
     "url": "https://github.com/kenxcomp"
@@ -18,8 +18,14 @@
     "kerrigan",
     "tdd",
     "red-blue",
+    "retry",
+    "visual-gate",
+    "cross-repo",
+    "peer-inquiry",
+    "wip-cap",
     "worktree",
     "cleanup",
+    "disk-audit",
     "autonomous-mode",
     "overnight",
     "orchestration",
@@ -28,8 +34,8 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "T3 Workflow",
-    "shortDescription": "Pick models by role in a local web UI and coordinate T3 Code tasks from design to review.",
-    "longDescription": "Open t3-model-settings to assign models and reasoning effort across 15 roles (including DISPATCHER). Preview presets and save choices for one task, a project group, a project or all projects. Use t3-handoff and t3-branch-coordinator (paired with background t3-branch-dispatcher) to turn an approved design into governed tasks, t3-tdd-adversarial to separate implementation from testing, t3-task-cleanup to remove task-owned resources, and t3-coordinator-cleanup to retire one finished coordinator with everything it owns. Optional t3-kerrigan is one thread that collects the questions and milestones of all local coordinators and carries your answers and new requests back. Optional t3-autonomous-mode makes decisions unattended and records them in an audit report. Use t3-insights to review local workflow metrics without changing settings. A local Native UI Bridge serves an embedded view for T3 Code 0.1.17 or newer. The view needs a separate frontend, and without one the panels and chats work as before.",
+    "shortDescription": "Coordinate multi-model T3 Code work from requirement to PR, with a model of your choice for each role.",
+    "longDescription": "Coordinate engineering work across models in T3 Code. t3-branch-coordinator talks to you, and its paired background t3-branch-dispatcher is the single writer of grouped workflow state. Open t3-model-settings to assign models and reasoning effort across 15 roles, in English or Chinese, and save choices for one task, a project group, a project or all projects. Use t3-handoff to turn an approved design into governed tasks, t3-tdd-adversarial to separate implementation from testing, and t3-retry to fork several models from a breakpoint and adopt the best result. A task that builds a locked design passes a visual fidelity gate before its PR. A machine-wide cap limits coding Workers, 3 at a time by default. A coordinator can route work into another repository, or send a peer inquiry to the coordinator that holds a local resource it needs. Use t3-task-cleanup to remove task-owned resources, the read-only disk-audit command to see what finished tasks left on disk, and t3-coordinator-cleanup to retire one finished coordinator with everything it owns. Optional t3-kerrigan is one thread that collects the questions and milestones of all local coordinators and carries your answers and new requests back. Optional t3-autonomous-mode makes decisions unattended and records them in an audit report. Use t3-insights to review local workflow metrics without changing settings. A local Native UI Bridge serves an embedded view for T3 Code 0.1.17 or newer. The view needs a separate frontend, and without one the panels and chats work as before.",
     "developerName": "kenxcomp",
     "category": "Developer Tools",
     "capabilities": [
@@ -43,6 +49,7 @@
       "Use t3-insights to summarize this project's workflow metrics for the past 30 days.",
       "Use t3-branch-coordinator to manage this release branch.",
       "Run t3-tdd-adversarial on the current activated task.",
+      "Use t3-retry to compare several models from this breakpoint.",
       "Run t3-task-cleanup to wrap up this completed task.",
       "Use t3-coordinator-cleanup to check and retire this finished coordinator.",
       "Open t3-kerrigan so I can follow all my coordinators in one thread.",

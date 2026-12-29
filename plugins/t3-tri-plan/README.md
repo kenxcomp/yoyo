@@ -43,7 +43,7 @@ Design review should distinguish risks that must be resolved before coding from 
 <summary><b>Highlight details</b></summary>
 
 1. **True triple-blind parallel design (Phase 1)**
-   - Dispatches 3 independent read-only `delegate_task` designers in parallel (pre-recommending `antigravity/gemini-4-neon`, `claudeAgent/claude-opus-5-5` and `codex/gpt-6.2-sol` when available via `orchestrator_capabilities`).
+   - Dispatches 3 independent read-only `delegate_task` designers in parallel (pre-recommending the models from the [protocol defaults](references/plan-protocol.md) that `orchestrator_capabilities` reports as available, one each from Antigravity, Claude and Codex).
    - Zero parent history and zero disk writes by children: plain Markdown is returned in the final reply and validated by the fence-aware `validate-candidate.pl`. Shuffled anonymous slot files (`candidates/candidate-{a,b,c}.md`) are written atomically only after collection.
 2. **Zero-history anonymous blind judging and pre-reveal freeze (Phase 2)**
    - A fresh zero-history read-only Blind Judge evaluates the anonymous candidates against real repository code and selects **1 Primary Winner** + **Surgical Cherry-Picks**. Every cherry-pick is backed by a `CONFIRMED` `file:line` fact check belonging to that exact source slot. The judge produces locked `blind-eval.json`, `synthesis-body-locked.md` and `initial-design.md` **before** `reveal-blind-map` unlocks.
@@ -144,10 +144,10 @@ With [T3 Workflow](../t3-workflow/README.md#local-model-settings) installed, ope
 
 | Option | Example | Scope |
 | --- | --- | --- |
-| `designers=` | `designers=antigravity/gemini-4-neon,claudeAgent/claude-opus-5-5,codex/gpt-6.2-sol` | Phase 1 designers |
+| `designers=` | `designers=antigravity/gemini-4-neon,claudeAgent/claude-opus-5-6,codex/gpt-6.2-sol` | Phase 1 designers |
 | `judge=` | `judge=codex/gpt-6.2-sol:high` | Phase 2a judge only; never altered indirectly by `single=` or `model=` |
 | `model=` / `effort=` | `model=codex/gpt-6.2-sol` / `effort=high` | Default model and effort |
-| `council=` | `council=antigravity/gemini-4-neon:high,claudeAgent/claude-opus-5-5:high,codex/gpt-6.2-sol:high` | Phase 3 council rounds |
+| `council=` | `council=antigravity/gemini-4-neon:high,claudeAgent/claude-opus-5-6:high,codex/gpt-6.2-sol:high` | Phase 3 council rounds |
 | `single=` | `single=codex/gpt-6.2-sol:high` | Phase 3 only; conflicts with `model=` / `council=` |
 
 ## Safety, integrity and Trellis compatibility

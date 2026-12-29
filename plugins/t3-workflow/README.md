@@ -1,9 +1,9 @@
 # T3 Workflow
 
-**Pick models by role in a local web UI and coordinate T3 Code tasks from design to review.**
+**Coordinate multi-model engineering in T3 Code, from requirement to pull request, with a model of your choice for each role.**
 
 [![Version](https://img.shields.io/badge/version-1.11.0-c9ff5c?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
-[![Skills](https://img.shields.io/badge/skills-10-8f82ff?style=flat-square&labelColor=16171d)](#overview)
+[![Skills](https://img.shields.io/badge/skills-11-8f82ff?style=flat-square&labelColor=16171d)](#overview)
 [![T3 Code](https://img.shields.io/badge/T3%20Code-plugin-ffd27a?style=flat-square&labelColor=16171d)](../../README.md)
 [![Python](https://img.shields.io/badge/python-3.9%2B-a5a7b2?style=flat-square&labelColor=16171d)](#local-model-settings)
 [![License](https://img.shields.io/badge/license-MIT-a5a7b2?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
@@ -20,7 +20,12 @@ Use `/t3-model-settings` to choose the model and reasoning effort for each role 
 
 ## Overview
 
-T3 Workflow is the control and delivery layer of Yoyo. It holds the model settings panel, branch coordination, design handoff, Red/Blue TDD, breakpoint retries, autonomous mode, task cleanup, coordinator retirement and read-only workflow reports.
+T3 Workflow is the control and delivery layer of Yoyo.
+
+- **Coordination.** Each Project Group pairs a Coordinator, which talks to you, with a background Dispatcher, the single writer of grouped flow state. The optional [Kerrigan hub](references/kerrigan.md) shows all local coordinators in one thread.
+- **Delivery.** Model settings for 15 roles, design handoff, Red/Blue TDD, breakpoint retries and a [visual fidelity gate](references/visual-gate.md) before the PR of a task with a locked design.
+- **Governance.** Opt-in [autonomous mode](#autonomous--overnight-mode) with an audit panel, and a [machine-wide cap for coding Workers](#a-cap-for-coding-workers), 3 by default.
+- **Reach and upkeep.** [Cross-repository routing](references/cross-repo.md), [peer inquiry](references/peer-inquiry.md) between coordinators, task cleanup, a read-only [disk audit](#build-outputs-and-disk-audit), coordinator retirement and workflow reports.
 
 | Skill | Role | When to use |
 | --- | --- | --- |

@@ -1,9 +1,9 @@
 # T3 Workflow
 
-**在本地网页中按角色选择模型，并把 T3 Code 任务从设计一路统筹到审查。**
+**在 T3 Code 中统筹多模型工程协作，从需求一路推进到 PR，每个角色用什么模型由你决定。**
 
 [![Version](https://img.shields.io/badge/version-1.11.0-c9ff5c?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
-[![Skills](https://img.shields.io/badge/skills-10-8f82ff?style=flat-square&labelColor=16171d)](#概览)
+[![Skills](https://img.shields.io/badge/skills-11-8f82ff?style=flat-square&labelColor=16171d)](#概览)
 [![T3 Code](https://img.shields.io/badge/T3%20Code-plugin-ffd27a?style=flat-square&labelColor=16171d)](../../README_CN.md)
 [![Python](https://img.shields.io/badge/python-3.9%2B-a5a7b2?style=flat-square&labelColor=16171d)](#本地模型设置)
 [![License](https://img.shields.io/badge/license-MIT-a5a7b2?style=flat-square&labelColor=16171d)](.codex-plugin/plugin.json)
@@ -20,7 +20,12 @@
 
 ## 概览
 
-T3 Workflow 是 Yoyo 的控制与交付层，包含模型设置面板、分支统筹、设计交接、Red/Blue TDD、断点重试、自主模式、任务清理、统筹线程退役和只读工作流报告。
+T3 Workflow 是 Yoyo 的控制与交付层。
+
+- **统筹**。每个项目组由两个线程配对：统筹线程与你对话，后台调度器是分组流程状态的唯一写入者。可选的 [Kerrigan 总台](references/kerrigan.md)在一个线程里展示本机所有统筹线程。
+- **交付**。15 个角色的模型设置、设计交接、Red/Blue TDD、断点重试，以及有定稿设计的任务在提 PR 前的[视觉还原门禁](references/visual-gate.md)。
+- **治理**。需主动开启、附带审计面板的[自主模式](#自主--夜间模式)，以及整机的[编码 Worker 并发上限](#编码-worker-的并发上限)，默认 3 个。
+- **协作与维护**。[跨仓库安排工作](references/cross-repo.md)、统筹线程之间的[对等询问](references/peer-inquiry.md)、任务清理、只读的[磁盘审计](#构建产物与磁盘审计)、统筹线程退役和工作流报告。
 
 | 技能 | 作用 | 何时使用 |
 | --- | --- | --- |
