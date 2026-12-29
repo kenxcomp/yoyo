@@ -373,23 +373,34 @@ def _names_xcodebuild(text):
     return "xcodebuild" in text.lower()
 
 
-def _comment_end(text, index):
-    """The index behind the comment at `index`, which is outside of quotes and nested parts. Without one, `index`."""
-    if text[index] != "#" or index and text[index - 1] not in " \t\n;|&(":
-        return index
-    # An escaped blank is part of a word, and a line continuation is nothing.
-    start = text.rfind("\n", 0, index)
-    while start > 0 and text[start - 1] == "\\":
-        start = text.rfind("\n", 0, start)
-    line = _CONTINUATION_RE.sub(lambda found: "x" if found[1] else "", text[start + 1:index]).rpartition("\n")[2]
-    # `${name% #*}` has no comment, and `(#i)` is a flag of a zsh pattern.
-    is_pattern = line.rfind("${") > line.rfind("}") or line[-1:] == "(" and re.match(r"#[^\s()]+\)", text[index:])
-    return index if is_pattern or line[-1:] not in " \t;|&(" else (text + "\n").index("\n", index)
+_PATTERN_FLAG_RE = re.compile(r"(?<=\()#[^\s()]+\)")  # Such as `(#i)` in zsh.
+
+
+def _comments(text):
+    """The start and the end of each comment outside of quotes, nested parts and `${...}`."""
+    found, index, quote, braces, is_start = {}, 0, "", 0, True
+    while "#" in text and index < len(text):
+        char, end = text[index], index + 1
+        if char == "\\" and quote != "'":
+            end += 1
+            is_start = is_start and text[end - 1:end] == "\n"  # A line continuation is nothing.
+        elif quote != "'" and _nested_end(text, index) > index:
+            end, is_start = _nested_end(text, index), False
+        elif quote or char in "'\"":
+            quote, is_start = ("" if char == quote else quote or char), False
+        elif char == "#" and is_start and not braces and not _PATTERN_FLAG_RE.match(text, index):
+            end = found[index] = (text + "\n").index("\n", index)
+        else:
+            braces = max(0, braces + text.startswith("${", index) - (char == "}"))
+            is_start = char in " \t\n;|&("
+        index = end
+    return found
 
 
 def _extract_command_substitutions(text, has_comments=False):
     """Extract inner command strings from $(...) and `...` outside single quotes and comments."""
     subs = []
+    comments = _comments(text) if has_comments else {}
     n = len(text)
     i = 0
     in_single = False
@@ -408,8 +419,7 @@ def _extract_command_substitutions(text, has_comments=False):
             i += 1
             continue
         end = i if in_single else _nested_end(text, i)
-        if has_comments and not in_single and not in_double:
-            end = max(end, _comment_end(text, i))
+        end = comments.get(i, end)
         if end > i:
             inner = "" if ch == "#" else text[i + (2 if ch == "$" else 1) : end - 1].strip()
             if inner:
@@ -431,8 +441,8 @@ def _prefix_allows_subshell(prefix_text):
 
 _NESTED_RE = re.compile(r"\$\(|`")
 _BACKTICKS_RE = re.compile(r"`(?:\\.|[^`\\])*`", re.DOTALL)
-# A comment, or a heredoc up to the line that ends it.
-_UNREAD_RE = re.compile(r"""(?<=[\s;|&(])\#[^\n]*|(?<!<)<<-?[ \t]*(["']?)\\?([^\s"'\\;|&()<>]+)\1[^\n]*\n"""
+# A plain `${...}`, a comment, or a heredoc up to the line that ends it.
+_UNREAD_RE = re.compile(r"""\$\{[^{}"'`\\\n]*\}|(?<=[\s;|&(])\#[^\n]*|(?<!<)<<-?[ \t]*(["']?)\\?([^\s"'\\;|&()<>]+)\1[^\n]*\n"""
                         r"""(?:[^\n]*\n)*?\t*\2[ \t\r]*(?=\n|$)""")
 
 
@@ -661,7 +671,7 @@ def split_shell_segments_with_ops(command, *, _heredocs_stripped=False):
         command = _strip_heredocs(command)
     segments = []
     buf = []
-    has_comments = _names_xcodebuild(command)
+    comments = _comments(command) if _names_xcodebuild(command) else {}
     n = len(command)
     i = 0
     in_single = False
@@ -693,8 +703,7 @@ def split_shell_segments_with_ops(command, *, _heredocs_stripped=False):
             i += 2
             continue
         end = i if in_single else _nested_end(command, i)
-        if has_comments and not in_single and not in_double:
-            end = max(end, _comment_end(command, i))
+        end = comments.get(i, end)
         if end > i:
             buf.append(command[i:end])
             i = end
@@ -783,7 +792,8 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
     else:
         if not cmd_str or not cmd_str.strip():
             raise ValueError("UNSAFE_FINAL_GATE_SHELL: empty final-gate command")
-        if _extract_command_substitutions(cmd_str, _names_xcodebuild(cmd_str)) or "`" in cmd_str:
+        comments = _comments(cmd_str) if _names_xcodebuild(cmd_str) else {}
+        if _extract_command_substitutions(cmd_str, bool(comments)) or "`" in cmd_str[:min(comments, default=None)]:
             raise ValueError("UNSAFE_FINAL_GATE_SHELL: command substitutions are forbidden in final-gate runs; pass direct argv via 'run -- <cmd>'")
         segs = split_shell_segments_with_ops(cmd_str)
         if not segs or len(segs) > 2:
@@ -892,10 +902,11 @@ def _read_shell(segment):
     substitution that is the target of a redirection goes with it. `<<` loses only what is attached, because another
     function reads its content."""
     out, words, index, state, is_redirected = [], [], 0, "blank", False
+    comments = _comments(segment)
     while index < len(segment):
         # The comment behind any other command is still read, so that no tier outside of heavy builds changes.
-        end = _comment_end(segment, index)
-        if end > index and _runs_xcodebuild(_executable_words(_strip_shell_grammar(words))):
+        end = comments.get(index)
+        if end and _runs_xcodebuild(_executable_words(_strip_shell_grammar(words))):
             index = end
             continue
         operator = _REDIRECTION_RE.match(segment, index)

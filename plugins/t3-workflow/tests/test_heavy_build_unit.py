@@ -568,10 +568,10 @@ class ReadingKeys(unittest.TestCase):
         "make -C app bundle", "cd app && make -C app bundle", "env -C app make -C app bundle", "make -C /tmp bundle",
         # C2: the options that choose the program.
         "env -P /opt/a/bin xcodebuild archive", "env -iP /opt/a/bin pytest", "env -P /opt/a/bin -i pytest",
-        "arch -arch x86_64 -arch arm64 xcodebuild archive",
+        "arch -arch x86_64 -arm64 xcodebuild archive", "arch -c -arm64 pytest",
         # C1: the text of a comment, and a dollar sign or a backtick that is escaped in double quotes.
         "xcodebuild archive # now; xcodebuild test", "xcodebuild archive # $(xcodebuild test)",
-        "cd app && xcodebuild archive # it's | here", 'xcodebuild archive OTHER_SWIFT_FLAGS="\\$(inherited) -D FOO"',
+        "cd app && xcodebuild archive # it's | here", "cd app && xcodebuild archive # `it's` `", 'xcodebuild archive OTHER_SWIFT_FLAGS="\\$(inherited) -D FOO"',
         'cd app && xcodebuild archive "\\$(xcodebuild test)"',
     )
     # What only the shell can do around a command.
@@ -662,6 +662,9 @@ class ReadingKeys(unittest.TestCase):
         ("bash -c \"cd app # it's\nxcodebuild archive\"", "cd app && xcodebuild archive"),
         ("{ # it's\nxcodebuild archive; }", ARCHIVE), ("XcodeBuild -version # it's\nxcodebuild archive", ARCHIVE),
         ("xcodebuild archive a\\\\ # it's; pytest", "xcodebuild archive a\\\\"),
+        ("echo a # b\\\n# it's\nxcodebuild archive", ARCHIVE), ("echo '${NAME' \"${A\" # it's\nxcodebuild archive", ARCHIVE),
+        ("echo ${A% #*} $(echo ${A% #*}) # it's\nxcodebuild archive", ARCHIVE),
+        ("xcodebuild archive -scheme '${X' # -version", "xcodebuild archive -scheme '${X'"),
         # The body of a heredoc has no comments.
         ("cat <<E # it's\n# $(xcodebuild archive)\nE\n", ARCHIVE),
     )
@@ -688,11 +691,12 @@ class ReadingKeys(unittest.TestCase):
     def test_words_are_the_arguments_of_bash(self):
         """C1: every quoting form once. bash only prints its arguments."""
         forms = (r"a\ b\#\'\"\\ c", "'a b' '\\$x \\`' 'a'b", r'"\$x" "\`x\`" "\"" "\\" "\a \#"', '"a\\\nb" c\\\nd', r'"\$(gen a) b"c',
-                 r'"\\\$x"', "a>/dev/null b 2>&1", ">/dev/null a", "a#b '# x' # it's; b", "\"\" ''")
+                 r'"\\\$x"', "a>/dev/null b 2>&1", ">/dev/null a", "a#b '# x' # it's; b", "\"\" ''",
+                 "'${X' # ends \\", "a # it's", '"$" $# "${X% #*}"  # `')
         script = "xcodebuild() { printf '%s\\0' \"$#\" \"$@\" >&3; }\n" + "".join(f"xcodebuild {form}\n" for form in forms)
         printed = subprocess.run(["bash", "-c", "exec 3>&1\n" + script], capture_output=True, text=True, check=True).stdout
         found = [row[2][1:] for row in test_gate.expand_commands(script.partition("\n")[2], os.getcwd())]
-        self.assertEqual(printed.split("\0")[:-1], [word for words in found for word in (str(len(words)), *words)])
+        self.assertEqual(printed.split("\0")[:-1], [{"$#": "0", "${X% #*}": ""}.get(word, word) for words in found for word in (str(len(words)), *words)])
         self.assertEqual(len(found), len(forms))
 
     # A pattern, a command text that it matches, the command of its managed run, and the evidence kind.
@@ -822,7 +826,8 @@ class ReadingKeys(unittest.TestCase):
                            ("env -P /opt/a/bin -i pytest", "env -iP /opt/b/bin pytest"),
                            ("arch -arch arm64 xcodebuild archive", "arch -arch x86_64 xcodebuild archive"),
                            ("arch -x86_64 xcodebuild archive", "xcodebuild archive"),
-                           ("arch -x86_64 pytest", "arch -arm64 pytest")):
+                           ("arch -x86_64 pytest", "arch -arm64 pytest"), ("arch -x86_64 -arm64 pytest", "arch -x86_64 pytest"),
+                           ("arch -x86_64 -arm64 pytest", "arch -arm64 -x86_64 pytest"), ("arch -c pytest", "pytest")):
             with self.subTest(one=one):
                 self.assertNotEqual(self.read(one)[0], self.read(other)[0])
 

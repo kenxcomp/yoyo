@@ -213,6 +213,11 @@ def skip_wrapper_options(wrapper, tokens, idx):
     return min(idx, len(tokens))
 
 
+def _cleared(env_overrides):
+    """The overrides after an option that clears the environment, which keeps the options that choose the program."""
+    return {"*": None, **{name: value for name, value in env_overrides.items() if name.startswith("-")}}
+
+
 def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, expand_env_split=True):
     """Single canonical wrapper/env peeler shared by test_gate and invocation_error (C5, C30).
 
@@ -270,7 +275,7 @@ def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, 
                     idx += 1
                     continue
                 if t in ("-i", "-", "--ignore-environment"):
-                    env_overrides = {"*": None, **{k: v for k, v in env_overrides.items() if k.startswith("-")}}
+                    env_overrides = _cleared(env_overrides)
                     idx += 1
                     continue
                 if t in ("-S", "--split-string") or t.startswith("--split-string=") or (t.startswith("-S") and len(t) > 2):
@@ -335,8 +340,11 @@ def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, 
                     if option in ("-d", "-e"):
                         name, _, text = value.partition("=")
                         env_overrides[name] = text if option == "-e" else None
-                    elif option == "-arch" or option in _ARCHITECTURES:
-                        env_overrides.setdefault("-arch", value if option == "-arch" else option[1:])
+                    elif option == "-c":
+                        env_overrides = _cleared(env_overrides)
+                    elif option == "-arch" or option in _ARCHITECTURES:  # It tries them in this order.
+                        name = value if option == "-arch" else option[1:]
+                        env_overrides["-arch"] = f"{env_overrides.get('-arch', '')} {name}".strip()
             idx = behind
             if base in ("timeout", "gtimeout") and idx < len(toks) and not toks[idx].startswith("-"):
                 idx += 1  # duration argument
