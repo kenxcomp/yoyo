@@ -4,7 +4,7 @@ Contract `0fa8a021`, with the form correction `89b2762`. Red patch `fbff1db2`, a
 
 Most IDs stop at the first action of the stub. Their later assertions are proven only by the Green run, so the critical guards also got a mutation check there.
 
-Blue patch `1566c62`, applied unchanged as `d74a4e3`. First Green run: 32 of 39 passed. One logic round followed.
+Blue patch `1566c62`, applied unchanged as `d74a4e3`. First Green run: 31 of 39 passed. One logic round followed.
 
 | Failing ID | Cause | Change |
 | --- | --- | --- |
