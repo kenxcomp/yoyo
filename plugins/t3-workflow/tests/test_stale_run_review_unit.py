@@ -32,6 +32,38 @@ class Ownership(unittest.TestCase):
                     self.assertEqual(system.signals, [(20, signal.SIGTERM)] if is_owned else [])
                     self.assertEqual(seen.members, ((witness, start), (22, "other")) if is_owned else ())
 
+    def test_witness_that_leaves_the_group_during_the_proof(self):
+        """C3: setsid() and setpgid() change neither the PID nor the start identity."""
+        led = dict(run=run_record(groupStart="leader"), members=())
+        leaderless = dict(run=run_record(groupStart="gone"), members=((21, "member"),))
+        for name, case, witness, start in (("leader", led, 20, "leader"), ("member", leaderless, 21, "member")):
+            for signum in (signal.SIGTERM, signal.SIGKILL):
+                for later, is_owned in ((20, True), (witness + 100, False), (0, False)):
+                    with self.subTest(witness=name, signum=signum, later=later):
+                        system = Clock(processes(**{f"p{witness}": (20, 501), "p22": (20, 501)}),
+                                       {witness: start, 22: "other"})
+                        read = system.start_identity
+
+                        def start_identity(pid):
+                            if pid == 22:  # The last look at another member, after every look at the snapshot.
+                                system.processes[witness] = system.processes[witness]._replace(pgid=later)
+                            return read(pid)
+
+                        system.start_identity = start_identity
+                        seen = process_identity.signal_group(case["run"], signum, members=case["members"],
+                                                             system=system)
+                        self.assertEqual(seen.status, OWNED_LIVE if is_owned else UNKNOWN)
+                        self.assertEqual(system.signals, [(20, signum)] if is_owned else [])
+
+    def test_group_of_a_process(self):
+        system = process_identity.SYSTEM
+        self.assertEqual(system.current_group(os.getpid()), os.getpgrp())
+        child = subprocess.Popen(["true"])
+        child.wait()
+        self.assertIsNone(system.current_group(child.pid))
+        with mock.patch.object(os, "getpgid", side_effect=PermissionError):
+            self.assertEqual(system.current_group(child.pid), 0)
+
     def test_interrupted_helper_that_is_reaped_gets_no_signal(self):
         """C3: after the child is reaped, its ID can belong to another group."""
         def interrupted(process, **options):

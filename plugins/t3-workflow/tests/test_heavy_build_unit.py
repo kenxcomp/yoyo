@@ -120,6 +120,32 @@ class Recognition(unittest.TestCase):
                 decision = decide(archive, policy(**lists))
                 self.assertEqual((decision.tier, decision.evidence_kind), (tier, kind))
 
+    ENUMERATION = "xcodebuild -scheme App -configuration Release -destination platform=macOS test -enumerate-tests"
+    PACKAGING = "xcodebuild -create-xcframework -archive test -framework Foo.framework -output Foo.xcframework"
+
+    def test_modes_that_run_no_test(self):
+        """C1: a test action is no proof of a test when a mode replaces the actions, and a path is no action."""
+        rules = policy(heavyBuildPatterns=["^xcodebuild"])
+        for command in (
+            self.ENUMERATION,
+            "xcodebuild test-without-building -configuration Release -Enumerate-Tests -only-testing:App/Case",
+            self.PACKAGING,
+            "xcodebuild -create-xcframework -output Foo.xcframework test",
+            "xcodebuild -exportArchive -archivePath App.xcarchive test",
+            *(f"xcodebuild {mode} test" for mode in ("-exportLocalizations", "-resolvePackageDependencies",
+                                                     "-runFirstLaunch", "-downloadAllPlatforms")),
+        ):
+            with self.subTest(command=command):
+                decision = decide(command, rules)
+                self.assertEqual((decision.tier, decision.evidence_kind), ("task-full", "build"))
+        self.assertEqual(decide(self.ENUMERATION)[4:], ("xcode", "build"))
+        self.assertEqual(decide("xcodebuild test -scheme -enumerate-tests", rules)[4:],
+                         ("heavy-pattern", "verification"))
+        # Without a heavy reason, the result is the one from before this feature.
+        for command in ("xcodebuild test -enumerate-tests", self.PACKAGING):
+            with self.subTest(command=command):
+                self.assertEqual(decide(command)[4:], (None, "verification"))
+
     def test_wrappers_and_compound_forms(self):
         for command in (
             "/usr/bin/xcodebuild archive",
@@ -268,6 +294,16 @@ class LeadingDirectory(support.GateFixture, unittest.TestCase):
         self.assertEqual(gate["verifiedFullRuns"], [])
         self.assertEqual([(row["commandSummary"], row["commandHash"], row["reason"]) for row in gate["buildRuns"]],
                          [(self.BUILD, checked["suiteKey"], "release-pattern")])
+
+    def test_enumeration_stores_build_evidence(self):
+        """C1: a command that only lists the tests cannot satisfy the strict gate."""
+        self.ok(self.override("--allow-repo-wide"))
+        self.ok(self.tg("run", "--command", Recognition.ENUMERATION))
+        self.assertIn("-enumerate-tests", self.xcode_log.read_text())
+        gate = support.read_gate(self.host_wt)
+        self.assertEqual(gate["verifiedFullRuns"], [])
+        self.assertEqual([(row["commandSummary"], row["reason"]) for row in gate["buildRuns"]],
+                         [(Recognition.ENUMERATION, "xcode")])
 
     def test_targeted_unlock_is_for_a_build(self):
         self.ok(self.unlock("--allow-repo-wide"))

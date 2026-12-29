@@ -56,6 +56,9 @@ class Clock(process_identity.System):
     def session(self, pid):
         return self.processes[pid].pgid if pid in self.processes else None
 
+    def current_group(self, pid):
+        return self.processes[pid].pgid if pid in self.processes else None
+
     def killpg(self, pgid, signum):
         """The whole group ends at once."""
         self.signals.append((pgid, signum))
@@ -281,17 +284,17 @@ class Pauses(GateFixture):
                 self.assertNotIn("pause", self.stored)
 
     def test_claim_file_is_taken_once(self):
-        gate = stale_run.Gate(self.repo, 1, self.clock)
-        pause_fence._claim(gate, "request")
         path = pause_fence.claim_file(self.repo / ".git", "request")
+        pause_fence._claim(path)
         self.assertEqual((path.read_bytes(), path.stat().st_mode & 0o777), (b"", 0o600))
         with self.assertRaisesRegex(pause_fence.NoPause, "reported already"):
-            pause_fence._claim(gate, "request")
-        pause_fence._claim(gate, "another request")
+            pause_fence._claim(path)
+        pause_fence._claim(pause_fence.claim_file(self.repo / ".git", "another request"))
 
     def test_failure_of_the_pause_keeps_the_report(self):
         (self.repo / ".git" / pause_fence.CLAIM_DIRECTORY).write_text("")
-        slot, shown = pause_fence.Slot("ungrouped", "c", None, None), []
+        claim = pause_fence.claim_file(self.repo / ".git", "r")
+        slot, shown = pause_fence.Slot("ungrouped", claim.name, None, None, claim), []
         with mock.patch.object(sys, "stderr") as stderr:
             value = pause_fence.run_report(self.repo, request="r", slot=slot, publish=lambda: "report",
                                            emit=shown.append, system=self.clock)
@@ -335,30 +338,45 @@ class Pauses(GateFixture):
                 self.assertEqual(self.stored["lease"], None if lease_ends else lease)
                 self.assertNotIn("pause-try", order)
 
-    def test_first_git_call_at_its_limit_still_uses_up_the_right(self):
-        """C9: a report without a fence creates its claim file, so its repetition cannot take a newer fence."""
-        run, calls = subprocess.run, []
+    def test_git_at_its_limit_still_uses_up_the_right(self):
+        """C9: no Git call of the fence answers in time, and the repetition cannot cover a run from after the report."""
+        flow, run, calls = support.load_script("t3-flow.py"), subprocess.run, []
 
-        def slow_once(args, **options):
-            calls.append(args)
-            if len(calls) == 1:
+        def slow_fence(args, **options):
+            if args[:3] == ["git", "rev-parse", "--show-toplevel"]:
+                calls.append(args)
                 raise subprocess.TimeoutExpired(args, 1)
             return run(args, **options)
 
-        slot = pause_fence.Slot("ungrouped", "c", None, None)
-        lease = dict(headSha=HEAD, issuedRevision=5)
-        self.stored["lease"] = lease
-        for attempt in ("timeout", "repetition"):
-            with self.subTest(attempt=attempt), mock.patch.object(subprocess, "run", slow_once), \
-                    mock.patch.object(sys, "stderr", io.StringIO()) as stderr:
-                points, shown = [], []
-                pause_fence.run_report(self.repo, request="r", slot=slot, publish=lambda: "report",
-                                       emit=shown.append, system=self.clock, checkpoint=points.append)
-                self.assertTrue(pause_fence.claim_file(self.repo / ".git", "r").is_file())
-                self.assertEqual(shown, ["report"])
-                self.assertNotIn("actionable", points)
-                self.assertRegex(stderr.getvalue(), r"^\[T3_PAUSE\] .*abort-run --kill\n$")
-                self.assertEqual((self.stored["lease"], self.stored["revision"]), (lease, 5))
+        incident = self.repo / "incident.json"
+        incident.write_text(json.dumps(dict(event="decision.required")))
+        args = argparse.Namespace(request="r", incident=str(incident), receipt_id=None, pr_published=False)
+        current = dict(taskMeta=dict(coordinatorThreadId="c", modelConfig=dict(_routing=dict(task="t"))))
+
+        def report(points):
+            with mock.patch.object(flow.state, "snapshot", return_value=(HEAD, current)), \
+                    mock.patch.object(flow, "peek", return_value=dict(command=dict(request="r"))), \
+                    mock.patch.object(flow, "worker", return_value=("report", lambda: None)), \
+                    contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                flow.run_result(args, root=self.repo, system=self.clock, checkpoint=points.append)
+            self.assertEqual(out.getvalue(), flow.encode("report") + "\n")
+            return err.getvalue()
+
+        first, repeated = [], []
+        with mock.patch.object(subprocess, "run", slow_fence):
+            notes = [report(first)]
+        self.assertTrue(calls)
+        self.clock.processes, self.clock.identities = processes(p20=(20, 501)), {20: "leader"}
+        self.stored = started = dict(revision=6, lease=dict(headSha=HEAD, issuedRevision=6),
+                                     activeRun=run_record(pid=0, groupStart="leader", issuedRevision=6))
+        notes.append(report(repeated))
+        self.assertEqual((self.clock.signals, self.stored), ([], started))
+        self.assertTrue(pause_fence.claim_file(self.repo / ".git", "r").is_file())
+        self.assertIn("claimed", first)
+        for points, note in zip((first, repeated), notes):
+            self.assertNotIn("actionable", points)
+            self.assertRegex(note, r"^\[T3_PAUSE\] .*abort-run --kill\n$")
 
 
 class PauseSlots(unittest.TestCase):

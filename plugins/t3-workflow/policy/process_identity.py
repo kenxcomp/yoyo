@@ -131,6 +131,15 @@ class System:
         except OSError:
             return None
 
+    def current_group(self, pid):
+        """The process group at this moment, None if the process has ended, or 0 if the system does not tell."""
+        try:
+            return os.getpgid(pid)
+        except ProcessLookupError:
+            return None
+        except OSError:
+            return 0
+
     def killpg(self, pgid, signum):
         os.killpg(pgid, signum)
 
@@ -229,8 +238,9 @@ def _group_state(run, processes, known, system):
         return "unknown", (), "the process group is not separate from this process"
     others = [pid for pid in sorted(group) if pid != witness][:MEMBER_LIMIT - 1]
     identities = [(pid, system.start_identity(pid)) for pid in others]
-    # Read last, because a signal can follow directly after this proof.
-    if system.start_identity(witness) != proven:
+    # Read last, because a signal can follow directly after this proof. A process can leave its group and keep its start
+    # identity. If it has ended instead, it has no group, and the start identity after that is not the proven one.
+    if system.current_group(witness) not in (pgid, None) or system.start_identity(witness) != proven:
         return "unknown", (), "the process that proved the group has changed during the proof"
     members = ((pid, identity) for pid, identity in identities if identity)
     return "owned", ((witness, proven), *members), "the process group is verified"

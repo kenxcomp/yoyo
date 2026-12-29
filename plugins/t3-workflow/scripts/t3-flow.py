@@ -433,7 +433,9 @@ def _pause_slot(root, args, current):
     except (ValueError, KeyError, TypeError, AttributeError, OSError):
         return None  # The report itself refuses for this reason.
     if not group_id:
-        return pause_fence.Slot("ungrouped", pause_fence.claim_file("", args.request).name, None, None)
+        # Resolved before the report is published, so a report that is out always has the path of its claim.
+        claim = pause_fence.claim_file(state.git(root, "rev-parse", "--absolute-git-dir"), args.request)
+        return pause_fence.Slot("ungrouped", claim.name, None, None, claim)
     is_direct = bool(args.human_direct)
     op_key = args.op_key.strip() if is_direct and args.op_key else None
     if is_direct and not op_key:

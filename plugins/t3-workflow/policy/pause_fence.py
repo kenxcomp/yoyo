@@ -23,8 +23,8 @@ PROBLEMS = (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess
 
 # Where a report is stored. `kind` is normal, human-direct or ungrouped, `receipt` names the receipt or claim file.
 # `is_free()` checks the Worker binding and tells whether a pause can open. `holds_decision()` tells whether the slot
-# holds a decision.required event. Both only read. An ungrouped slot has neither.
-Slot = namedtuple("Slot", "kind receipt is_free holds_decision")
+# holds a decision.required event. Both only read. An ungrouped slot has neither, but the path of its claim file.
+Slot = namedtuple("Slot", "kind receipt is_free holds_decision claim", defaults=(None,))
 
 
 class NoPause(ValueError):
@@ -117,9 +117,8 @@ def _set_actionable(gate, pause):
         return False
 
 
-def _claim(gate, request):
+def _claim(path):
     """Take the single right of an ungrouped request to open a pause. The file is never removed."""
-    path = claim_file(gate.git_dir, request)
     try:
         if not path.parent.is_dir():
             path.parent.mkdir(mode=0o700, exist_ok=True)
@@ -173,10 +172,9 @@ def _report_ungrouped(cwd, request, slot, publish, seconds, system, notify):
     value = publish()
     notify("published")
     try:
-        # Also without a fence, so that a repeated report cannot take a newer one. The first Gate can have failed at its
-        # time limit.
-        gate = gate or stale_run.Gate(cwd, FENCE_SECONDS, system, notify)
-        _claim(gate, request)
+        # Also without a fence, so that a repeated report cannot take a newer one. The path is known since before the
+        # report, so no time limit of the fence can prevent this.
+        _claim(slot.claim)
         notify("claimed")
         if problem is None:
             _open(_limited(gate), request, slot, ACTIONABLE, fence, seconds)

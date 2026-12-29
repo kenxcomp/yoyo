@@ -12,7 +12,7 @@ XCODE, HEAVY_PATTERN, RELEASE_PATTERN = "xcode", "heavy-pattern", "release-patte
 
 # `reason` is None or one of the three above. `xcode` is the reading of an xcodebuild command, else None.
 Heavy = namedtuple("Heavy", "reason xcode")
-# `is_test` tells whether an explicit test action runs, and `only_testing` has the values of -only-testing.
+# `is_test` tells whether an explicit test action runs tests, and `only_testing` has the values of -only-testing.
 Xcode = namedtuple("Xcode", "is_heavy is_test only_testing")
 
 # How a refusal names the reason.
@@ -41,7 +41,7 @@ OPERAND_OPTIONS = frozenset("""
     -packagefingerprintpolicy -packagesigningentitypolicy -authenticationkeypath -authenticationkeyid
     -authenticationkeyissuerid -scmprovider -platform -osversion -modelcode -architecture -importpath
     -downloadplatform -importplatform -downloadcomponent -importcomponent -deletecomponent -showcomponent
-    -buildversion -architecturevariant -framework -library -headers -debug-symbols -output
+    -buildversion -architecturevariant -archive -framework -library -headers -debug-symbols -output
 """.split())
 # Xcode answers these and ends, or only prints what it would do.
 QUERY_FLAGS = frozenset("""
@@ -56,6 +56,8 @@ OTHER_MODES = frozenset("""
     -runfirstlaunch -convert-project -preparedevicesupport
 """.split())
 TEST_ACTIONS = frozenset({"test", "test-without-building"})
+# With one of these, a test action runs no test. -enumerate-tests builds and only lists the tests.
+NO_TEST_MODES = OTHER_MODES | {"-exportarchive", "-enumerate-tests"}
 BUILD_ACTIONS = TEST_ACTIONS | {"build", "build-for-testing", "analyze", "docbuild", "install"}
 LIGHT_ACTIONS = frozenset({"clean", "installsrc"})
 ACTIONS = BUILD_ACTIONS | LIGHT_ACTIONS | {"archive"}
@@ -96,7 +98,8 @@ def _recognize_xcodebuild(words):
     builds = actions & BUILD_ACTIONS or not actions and not flags & OTHER_MODES
     is_heavy = ("archive" in actions or "-exportarchive" in flags
                 or bool(builds) and any(map(is_release, configurations)))
-    return Xcode(is_heavy, bool(actions & TEST_ACTIONS), tuple(filter(None, only_testing)))
+    is_test = bool(actions & TEST_ACTIONS) and not flags & NO_TEST_MODES
+    return Xcode(is_heavy, is_test, tuple(filter(None, only_testing)))
 
 
 def recognize(raw_segment, tokens, policy):
