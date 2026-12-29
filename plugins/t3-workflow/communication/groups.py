@@ -332,6 +332,18 @@ def record_digest(repo, group):
     return record_content_digest(group, flows)
 
 
+def _refuse_open_patrol(repo, group):
+    """A closed group ends its patrols by itself, which a paused schedule never does. A pause takes this group lock too."""
+    from autonomous import session
+    try:
+        found = session.enabled(repo, group)
+    except session.DAMAGED:
+        return
+    require(not (found and session.operation(found)),
+            "the patrol of this group's autonomous session is paused or not settled; turn autonomous mode off first "
+            "(delete the schedule, then t3-autonomous-state.sh disable) and close the group afterwards")
+
+
 def close_group(repo, *, group_id, lead_thread, force=False, reason="", expect_record=None):
     """Close/retire an active Project Group under repo_groups -> group (C19).
 
@@ -350,6 +362,7 @@ def close_group(repo, *, group_id, lead_thread, force=False, reason="", expect_r
                         "targetRef": group["targetRef"], "status": "closed"}
             require(expect_record is None or record_digest(repo, group) == expect_record,
                     "project group record changed since it was compared; nothing was closed")
+            _refuse_open_patrol(repo, group)
             open_cmds = [
                 cid for cid, c in (group.get("commands") or {}).items()
                 if c.get("status") in OPEN_COMMAND_STATUSES

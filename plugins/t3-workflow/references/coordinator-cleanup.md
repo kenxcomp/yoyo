@@ -230,7 +230,10 @@ record item, a session ID, a schedule ID, a request ID or a record file name.
 - `open_task` covers an open task and any unfinished work beside a closed status.
 - `session_enabled` has the session ID as subject and covers its bound schedule. A schedule that is bound to the
   Coordinator and to no owned session is `schedule_unknown`. The schedule of an enabled owned session that is bound to
-  another thread is `schedule_foreign`, with the schedule ID as subject. It is never deleted.
+  another thread is `schedule_foreign`, with the schedule ID as subject. It is never deleted. The same code marks a
+  schedule of another thread that has the ID of an enabled owned session in its title, and, with the session ID as subject,
+  an enabled session whose takeover no `patrol-check` has finished: a former lead could still create a schedule. A paused
+  schedule is listed and deleted like a running one.
 - `worktree_mismatch`: the unarchived Worker is attached to another checkout than its records name.
 - `thread_deleted` is a Worker and `dispatcher_deleted` a Dispatcher that the host no longer has. Neither gets a host call.
 - `coordinator_checkout_dirty` and `coordinator_commits_unpushed` have the Coordinator's thread ID as subject.

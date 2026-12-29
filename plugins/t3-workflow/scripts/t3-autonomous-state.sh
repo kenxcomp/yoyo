@@ -22,6 +22,9 @@
 #          (only while no session is active; needs a matching standing rule, see references/standing-rules.md)
 #   queue-pending --session ID (--json STR | --file JSON) [--scope KEY] [--coordinator ID]
 #   record-patrol --session ID (--json STR | --file JSON) [--scope KEY] [--coordinator ID]
+#   patrol-check --group ID --target-ref REF --session ID --lead THREAD [--file JSON|-]
+#          (pause, resume or rebind the hourly schedule of a grouped session; prints one JSON answer)
+#   resolve-pending --group ID --target-ref REF --session ID --lead THREAD --id PD-001 --evidence TEXT
 #   disable [--session ID] [--schedule-cleanup-status deleted|not-found|failed|none]
 #          [--schedule-cleanup-note TEXT] [--active-threads-json STR | --active-threads-file FILE]
 #          [--scope KEY] [--coordinator ID]
@@ -1193,6 +1196,15 @@ run_auto_perl() {
       return "—";
     };
 
+    # The patrol lines of an enabled session. A record without the fields has an active patrol.
+    my $patrol_lines = sub {
+      my ($d) = @_;
+      my $patrol = $d->{patrolState} // "active";
+      my $kind = ($d->{patrolOperation} || {})->{kind};
+      out_line("PATROL_STATE=$patrol");
+      out_line("PATROL_OPERATION=$kind") if defined $kind && $patrol ne "idle_paused";
+    };
+
     if ($op eq "enable") {
       my ($st_file, $proj_key, $git_common_raw, $scope_raw, $coord_key, $coord_id_raw, $coord_link_raw, $target_br_raw, $allow_targets_raw, $disable_pr_merge, $interval_ms, $note_raw, $now, $group_id_raw, $target_ref_raw) = @ARGV;
       my ($git_common, $scope_lbl, $coord_id, $coord_link, $target_br, $allow_targets_str, $note, $group_id, $target_ref) = map { $dec_utf8->($_) }
@@ -1236,6 +1248,7 @@ run_auto_perl() {
           out_line("SCHEDULED_TASK_ID=" . ($cur->{schedule}{scheduledTaskId} // ""));
           out_line("PATROL_INTERVAL_MS=" . ($cur->{schedule}{intervalMs} // 3600000));
           out_line("STATE_FILE=$st_file");
+          $patrol_lines->($cur);
           exit 0;
         }
       }
@@ -1295,6 +1308,7 @@ run_auto_perl() {
       out_line("PATROL_CLIENT_REQUEST_ID=autonomous-patrol-$sid");
       out_line("PATROL_INTERVAL_MS=" . int($interval_ms));
       out_line("STATE_FILE=$st_file");
+      $patrol_lines->($state);
       exit 0;
     }
 
@@ -1761,7 +1775,12 @@ run_auto_perl() {
           $add->("- **线程**：" . ($p->{threadLink} || $p->{threadId} || "—") . (length($p->{branch} // "") ? "（分支：`$p->{branch}`）" : ""));
           $add->("- **阻塞原因**：" . ($p->{riskReason} // "—"));
           $add->("- **影响分析**：" . ($p->{impactAnalysis} // "—"));
-          $add->("- **当前状态**：`" . ($p->{status} // "pending") . "`（已安全暂停等待用户介入）");
+          if (($p->{status} // "pending") eq "resolved") {
+            $add->("- **当前状态**：已处理（`" . ($p->{resolvedAt} // "—") . "`）");
+            $add->("- **处理依据**：" . $md_cell->($p->{resolutionEvidence}));
+          } else {
+            $add->("- **当前状态**：`" . ($p->{status} // "pending") . "`（已安全暂停等待用户介入）");
+          }
           $add->("- **待选方案**：$opts_str");
           $add->("- **Agent 推荐项**：" . ($p->{recommendedOption} // "—"));
           $add->("- **依据**：" . $fmt_evidence->($p->{evidence})) if $p->{evidence};
@@ -1784,6 +1803,16 @@ run_auto_perl() {
         $add->("- **最近一次巡检心跳**：第 $last->{seq} 次 @ `" . ($last->{at} // "—") . "` — 检查 $last->{threadsChecked} 个线程，补录漏报 $last->{forgottenReportsRecovered} 个，自动代决 $last->{autoDecisionsMade} 项，入队物理阻塞 $last->{pendingAdded} 项；摘要：" . ($last->{summary} // "—"));
       } else {
         $add->("- **最近一次巡检心跳**：（期间尚未触发定时轮询）");
+      }
+      if (length($cur->{groupId} // "")) {
+        my $idle = $cur->{idleHeartbeats} || [];
+        $add->("- **巡检状态**：" . (($cur->{patrolState} // "active") eq "idle_paused" ? "空闲暂停" : "巡检中"));
+        my @kinds = (["openTasks", "未完成任务"], ["openDecisions", "待决策"], ["openCommands", "未完成命令"],
+                     ["pendingDeliveries", "待处理投递"], ["openPullRequests", "未合并 PR"]);
+        for my $h (@$idle) {
+          $add->("- **发现空闲**：`" . $md_cell->($h->{at}) . "` — 定时任务 `" . $md_cell->($h->{scheduledTaskId}) . "`；"
+            . join("，", map { "$_->[1] " . $md_cell->(($h->{counts} || {})->{$_->[0]}) } @kinds));
+        }
       }
       $add->("");
 
@@ -1882,6 +1911,7 @@ run_auto_perl() {
 
       $cur->{enabled} = JSON::PP::false;
       $cur->{status} = "disabled";
+      delete $cur->{patrolOperation};
       $cur->{disabledAt} = $now;
       $cur->{updatedAt} = $now;
       $cur->{schedule}{cleanupStatus} = $cleanup_st;
@@ -1963,6 +1993,7 @@ run_auto_perl() {
       out_line("AUTO_DECISIONS_COUNT=" . scalar(@{$cur->{autoDecisions} || []}));
       out_line("PENDING_DECISIONS_COUNT=" . scalar(@{$cur->{pendingDecisions} || []}));
       out_line("STATE_FILE=$st_file");
+      $patrol_lines->($cur) if $is_active;
       exit 0;
     }
 
@@ -1992,6 +2023,7 @@ run_auto_perl() {
         }
         $cur = { %$cur, ACTIVE => 1 };
       }
+      $cur = { %$cur, PATROL_STATE => $cur->{patrolState} // "active" } if $cur->{enabled};
       print STDOUT $J->encode($cur);
       exit 0;
     }
@@ -2063,6 +2095,16 @@ write_offline_page() {
     HTML_REPORT_FILE=/*) printf '%s\n' "$_wop_line" ;;
     *) printf 'HTML_REPORT_STATUS=failed\n' ;;
   esac
+}
+
+# Point a grouped caller to the patrol check. The record is saved, so nothing here may fail the command, and the check
+# takes the slot lock itself: fd 9 is closed before the helper starts.
+print_patrol_pointer() {
+  [ -n "$RESOLVED_GROUP_ID" ] || return 0
+  exec 9>&-
+  unset T3_AUTO_LOCK_HELD
+  python3 -I -B "$(dirname "$(self_path)")/t3-autonomous-patrol.py" pointer "$1" --group="$RESOLVED_GROUP_ID" \
+    --target-ref="$RESOLVED_TARGET_REF" --session="$SESS_ARG" 2>/dev/null </dev/null || true
 }
 
 # ---------------------------------------------------------------- CLI ----
@@ -2138,7 +2180,7 @@ while [ $# -gt 0 ]; do
       [ "$CMD" = panel ] || die "unknown argument: $1"
       if [ "$1" = --rules-only ]; then RULES_ONLY_ARG=1; else T3_PREVIEW_ARG=1; fi
       shift ;;
-    -h|--help)                 sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)                 sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *)                         die "unknown argument: $1" ;;
   esac
 done
@@ -2314,7 +2356,8 @@ case "$CMD" in
     _tmp=$(mktemp "${TMPDIR:-/tmp}/t3-auto-pend.XXXXXX") || die "cannot create temp file"
     trap 'rm -f "$_tmp"' EXIT
     read_json_input_to_file "$FILE_ARG" "$JSON_ARG" "$_tmp"
-    run_auto_perl queue-pending "$RESOLVED_STATE_FILE" "$SESS_ARG" "$_tmp" "$(now_utc)"
+    run_auto_perl queue-pending "$RESOLVED_STATE_FILE" "$SESS_ARG" "$_tmp" "$(now_utc)" || exit $?
+    print_patrol_pointer queue-pending
     ;;
 
   record-patrol)
@@ -2330,7 +2373,8 @@ case "$CMD" in
     _tmp=$(mktemp "${TMPDIR:-/tmp}/t3-auto-pat.XXXXXX") || die "cannot create temp file"
     trap 'rm -f "$_tmp"' EXIT
     read_json_input_to_file "$FILE_ARG" "$JSON_ARG" "$_tmp"
-    run_auto_perl record-patrol "$RESOLVED_STATE_FILE" "$SESS_ARG" "$_tmp" "$(now_utc)"
+    run_auto_perl record-patrol "$RESOLVED_STATE_FILE" "$SESS_ARG" "$_tmp" "$(now_utc)" || exit $?
+    print_patrol_pointer record-patrol
     ;;
 
   disable)

@@ -87,7 +87,9 @@ def _pending(item):
                ("可选方案", " / ".join(view.text(option) for option in item.get("options") or ())),
                ("推荐方案", view.text(item.get("recommendedOption"))),
                ("最近确认", view.text(item.get("lastSeenAt"))), ("位置", _place(item)),
-               ("依据", view.evidence_text(item.get("evidence")))),
+               ("依据", view.evidence_text(item.get("evidence"))),
+               ("处理依据", view.text(item.get("resolutionEvidence"))),
+               ("处理时间", view.text(item.get("resolvedAt")))),
         cls="decision")
 
 
@@ -113,6 +115,13 @@ def _patrol(item):
                 _tag("p", counts, cls="hint"), _text(view.text(item.get("summary"))), cls="decision")
 
 
+def _idle(item):
+    found = item.get("counts") if isinstance(item.get("counts"), dict) else {}
+    counts = " · ".join(f"{label} {view.text(found.get(name))}" for name, label in view.COUNT_LABELS.items())
+    return _tag("article", _tag("h3", f"发现空闲 · {view.text(item.get('at'))}"),
+                _tag("p", counts, cls="hint"), _facts(("定时任务", view.text(item.get("scheduledTaskId")))), cls="decision")
+
+
 def _threads(data):
     patrols = view.records(data, "patrols")
     found = view.records(data, "finalActiveThreads") or (view.records(patrols[-1], "activeThreads") if patrols else [])
@@ -128,6 +137,7 @@ def _overview(data):
     return _card(
         "会话概览",
         _facts(("会话", session["sessionId"]), ("状态", view.STATUS_LABELS[session["status"]]),
+               ("巡检状态", view.PATROL_LABELS.get(session["patrolState"], session["patrolState"])),
                ("范围", session["scopeLabel"]), ("目标分支", session["targetBranch"]),
                ("自动合并", "、".join(map(view.text, targets)) if isinstance(targets, list) and targets else "未授权"),
                ("开启时间", session["enabledAt"]), ("关闭时间", session["disabledAt"])),
@@ -151,9 +161,11 @@ def render(data):
         body.append(_card("已拒绝的视觉豁免", *map(_refused, refused), hint=f"{len(refused)} 项请求，均未采纳"))
     empty = _tag("p", "没有记录。", cls="empty")
     pending, patrols = view.records(data, "pendingDecisions"), view.records(data, "patrols")
+    idle = view.records(data, "idleHeartbeats")
     body += [
         _card("待你处理", *(map(_pending, pending) if pending else [empty])),
-        _card("巡检与清理", *_cleanup(data), *(map(_patrol, reversed(patrols)) if patrols else [empty])),
+        _card("巡检与清理", *_cleanup(data), *map(_idle, reversed(idle)),
+              *(map(_patrol, reversed(patrols)) if patrols else [empty])),
         _card("活跃线程快照", *(_threads(data) or [empty])),
     ]
     style = "\n".join(path.read_text(encoding="utf-8") for path in STYLES)

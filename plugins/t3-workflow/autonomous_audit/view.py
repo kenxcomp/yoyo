@@ -12,6 +12,9 @@ STATUS_LABELS = {"active": "运行中", "disabled": "已关闭"}
 RISK_LABELS = {"low": "低风险", "medium": "中风险", "high": "高风险"}
 CLEANUP_LABELS = {"unset": "尚未清理", "deleted": "已删除", "not-found": "任务已不存在", "failed": "删除失败",
                   "none": "没有绑定定时任务"}
+PATROL_LABELS = {"active": "巡检中", "idle_paused": "空闲暂停"}
+COUNT_LABELS = {"openTasks": "未完成任务", "openDecisions": "待决策", "openCommands": "未完成命令",
+                "pendingDeliveries": "待处理投递", "openPullRequests": "未合并 PR"}
 NEXT_LABELS = {"worker-fix": "修复界面", "queue-pending": "等待你决定"}
 _DECISION_TEXT = ("decidedAt", "threadId", "threadLink", "branch", "stage", "riskLevel", "summary",
                   "recommendedChoice", "rationale")
@@ -79,6 +82,7 @@ def session_row(data, scoped):
         "enabledAt": text(data.get("enabledAt")), "disabledAt": text(data.get("disabledAt")), "scoped": scoped,
         "scopeLabel": text(data.get("scopeLabel")), "targetBranch": text(data.get("targetBranch")),
         "groupId": data.get("groupId") or None, "targetRef": data.get("targetRef") or None,
+        "patrolState": text(data.get("patrolState")) or "active",
     }
 
 

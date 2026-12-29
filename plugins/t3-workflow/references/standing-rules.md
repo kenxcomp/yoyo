@@ -262,7 +262,7 @@ Every request needs exactly one `Host`, either `127.0.0.1:PORT` or `localhost:PO
 ```text
 {"schemaVersion": 1, "mode": "session"|"rules-only", "projectKey",
  "session": null | {"sessionId", "status": "active"|"disabled", "enabledAt", "disabledAt", "scoped",
-                    "scopeLabel", "targetBranch", "groupId", "targetRef"},
+                    "scopeLabel", "targetBranch", "groupId", "targetRef", "patrolState"},
  "progress": {"confirmed", "total"},
  "categories": [{"category", "label", "eligible", "ineligibleReason", "confirmed", "rule": null|{"ruleId", "scope", "revision"},
                  "decisions": [{"id", "digest", "decidedAt", "threadId", "threadLink", "branch", "stage", "riskLevel",
@@ -287,6 +287,9 @@ Every request needs exactly one `Host`, either `127.0.0.1:PORT` or `localhost:PO
   Confirm that does not list exactly the category's current decisions and digests.
 - 400: an unknown action or field, an ineligible category, or `rule.create` for a category that is not in the displayed
   session, in a scoped session or without a session.
+- `patrolState` is `active` or `idle_paused`, also for a closed session. A record without it gives `active`.
+- `idleHeartbeats` is there only when the session has at least one: `[{"operationId", "at", "scheduledTaskId", "counts"}]`
+  as recorded, one for each time that a check found the group idle. It does not say that the host paused the schedule.
 - `audits.error` counts damaged receipts, which are left out of `items`.
 - `correctionPrompt` contains the session, decision ID, category, choice, rationale and evidence as JSON strings inside
   a block labelled as untrusted.

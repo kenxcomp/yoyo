@@ -121,13 +121,13 @@ class AuditPanelApp:
         rules, rules_view = self._rules()
         data = self.source.load() if self.source else {}
         rows = self._categories(data, rules) if data else []
-        refused = view.refused_rows(data)
+        refused, idle = view.refused_rows(data), view.records(data, "idleHeartbeats")
         return {
             "schemaVersion": 1, "mode": "session" if data else "rules-only", "projectKey": self.ctx.project_key,
             "session": view.session_row(data, bool(self.scope)) if data else None,
             "progress": {"confirmed": sum(row["confirmed"] for row in rows), "total": len(rows)},
             "categories": rows, "pendingDecisions": view.records(data, "pendingDecisions"),
-            **({"refusedWaivers": refused} if refused else {}),
+            **({"refusedWaivers": refused} if refused else {}), **({"idleHeartbeats": idle} if idle else {}),
             "patrols": view.records(data, "patrols"), "schedule": view.schedule(data),
             "rules": rules_view, "audits": self._audits(),
         }

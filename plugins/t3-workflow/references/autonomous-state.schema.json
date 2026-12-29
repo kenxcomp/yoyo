@@ -69,7 +69,55 @@
         "nextRunAt": { "type": "string" },
         "cleanupStatus": { "type": "string", "enum": ["unset", "deleted", "not-found", "failed", "none"] },
         "cleanupAt": { "type": "string" },
-        "cleanupNote": { "type": "string" }
+        "cleanupNote": { "type": "string" },
+        "transfers": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Previous leads of the group when the schedule was last seen with the current lead. Absent means 0"
+        }
+      }
+    },
+    "patrolState": {
+      "type": "string",
+      "enum": ["active", "idle_paused"],
+      "description": "Absent means active"
+    },
+    "patrolOperation": {
+      "type": "object",
+      "description": "Present from the intent of a pause until the host reported the schedule enabled. A rebind means that no schedule exists",
+      "additionalProperties": false,
+      "required": ["id", "kind", "issuedAt", "transfers"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "enum": ["pause", "rebind"] },
+        "issuedAt": { "type": "string", "minLength": 1 },
+        "transfers": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "idleHeartbeats": {
+      "type": "array",
+      "description": "One entry for each time that a check found the group idle and returned the pause call",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["operationId", "at", "scheduledTaskId", "counts"],
+        "properties": {
+          "operationId": { "type": "string", "minLength": 1 },
+          "at": { "type": "string", "minLength": 1 },
+          "scheduledTaskId": { "type": "string", "minLength": 1 },
+          "counts": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["openTasks", "openDecisions", "openCommands", "pendingDeliveries", "openPullRequests"],
+            "properties": {
+              "openTasks": { "type": "integer", "minimum": 0 },
+              "openDecisions": { "type": "integer", "minimum": 0 },
+              "openCommands": { "type": "integer", "minimum": 0 },
+              "pendingDeliveries": { "type": "integer", "minimum": 0 },
+              "openPullRequests": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
       }
     },
     "autoDecisions": {
@@ -161,7 +209,9 @@
           "recommendedOption": { "type": "string", "minLength": 1 },
           "status": { "type": "string", "enum": ["pending", "resolved"] },
           "dedupeKey": { "type": "string" },
-          "evidence": { "type": "object", "additionalProperties": { "type": "string" } }
+          "evidence": { "type": "object", "additionalProperties": { "type": "string" } },
+          "resolvedAt": { "type": "string", "minLength": 1 },
+          "resolutionEvidence": { "type": "string", "minLength": 1 }
         }
       }
     },

@@ -94,7 +94,7 @@ if [ "$MODE" != uninstall ]; then
            retry/{__init__,snapshots,store,panel}.py \
            retry/web/{index.html,style.css,app.js} \
            standing/{__init__,audit,authority,context,dossier,group_engine,location,registry,schema,store,worker_facts,workflow_subject}.py \
-           autonomous/{__init__,idle,patrol,pr_evidence}.py \
+           autonomous/{__init__,hints,idle,patrol,pr_evidence,session}.py \
            autonomous_audit/{__init__,archive,confirmations,panel,sessions,view}.py \
            autonomous_audit/web/{app.js,audit.css,index.html} \
            webpanel/{__init__,loopback}.py \

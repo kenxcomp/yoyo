@@ -37,6 +37,8 @@ Every autonomous action runs `evaluate-risk` first and logs `record-decision` (w
 
 Checklist B (`queue-pending`) accepts two kinds of entries. The second is a refused visual waiver with `NEXT=queue-pending` (section 2C). Otherwise it is reserved **only** for `external-blocker-requires-human` — blockers that are physically impossible to resolve without human credentials/action (e.g. missing user-only login/2FA via `request_secret`, unrecoverable external infra outage). Never use `queue-pending` merely because a code/product/UX/CR decision is high-risk.
 
+An unresolved entry keeps the hourly patrol running. When its blocker has demonstrably ended, the lead closes it in a grouped session with `bash "$AUTO_STATE" resolve-pending --group "$GROUP_ID" --target-ref "$TARGET_REF" --session "$SESSION_ID" --lead "$LEAD_THREAD_ID" --id PD-001 --evidence "<proof>"`. The same input again changes nothing. Other evidence for a resolved entry is refused.
+
 ### 2C. Visual Waivers (`visual-fidelity-waiver`)
 
 A Worker asks for a waiver when the visual gate failed and a fix is impossible. [visual-gate.md](visual-gate.md) section 7 defines the request, the `visualWaiver` object and every refusal.
@@ -67,12 +69,12 @@ Never ask for the approval of a waiver under another category and never submit a
   "prompt": "<Section 3B prompt>"
 }
 ```
-If `schedule_task` / `list_scheduled_tasks` / `delete_scheduled_task` are absent from native tool declarations and `T3_ACP_MCP_NODE` is set, call via:
+If a host tool of this section (the schedule tools, or a read of section 3C) is absent from native tool declarations and `T3_ACP_MCP_NODE` is set, make the same call via:
 ```bash
 ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} \
-  acp-mcp-call <schedule_task|list_scheduled_tasks|delete_scheduled_task> '<JSON>'
+  acp-mcp-call <schedule_task|list_scheduled_tasks|delete_scheduled_task|t3_thread_read|pull_request_list|list_thread_pull_requests|pull_request_read> '<JSON>'
 ```
-Bind the returned ID immediately via `bash "$AUTO_STATE" bind-schedule [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID" --scheduled-task-id "$SCHEDULED_TASK_ID" --client-request-id "autonomous-patrol-$SESSION_ID" [--next-run-at "$NEXT_RUN_AT"]`.
+The title must contain the session ID: it is how a schedule is found again. A Project Group creates and binds its schedule through `patrol-check` (section 3C, `rebind`). A standalone session binds the returned ID immediately via `bash "$AUTO_STATE" bind-schedule --session "$SESSION_ID" --scheduled-task-id "$SCHEDULED_TASK_ID" --client-request-id "autonomous-patrol-$SESSION_ID" [--next-run-at "$NEXT_RUN_AT"]`.
 
 ### 3B. Concise Hourly Patrol Prompt Template
 
@@ -80,7 +82,7 @@ Bind the returned ID immediately via `bash "$AUTO_STATE" bind-schedule [--group 
 ```text
 [Autonomous Mode Hourly Patrol · Project Group] GROUP_ID=<GROUP_ID> | TARGET_REF=<TARGET_REF> | SESSION_ID=<SESSION_ID> | ALLOW_MERGE_TARGETS=<ALLOW_MERGE_TARGETS>
 
-1. Self-heal check: run `bash "<AUTO_STATE>" status --group "<GROUP_ID>" --target-ref "<TARGET_REF>" --session "<SESSION_ID>"`. If ACTIVE=0, immediately delete bound SCHEDULED_TASK_ID via `delete_scheduled_task` (or ACP fallback) and STOP.
+1. Self-heal check: run `bash "<AUTO_STATE>" status --group "<GROUP_ID>" --target-ref "<TARGET_REF>" --session "<SESSION_ID>"`. If ACTIVE=0, immediately list the schedules of this project with `list_scheduled_tasks`, delete the bound SCHEDULED_TASK_ID and every schedule with <SESSION_ID> in its title via `delete_scheduled_task` (or ACP fallback) and STOP.
 2. Read-only inspection via `python3 -B "<FLOW_PY>" group board --group "<GROUP_ID>" --json`, `pending-deliveries`, and linked open PRs (`list_thread_pull_requests` + `pull_request_read(include: ["checks","threads","comments"])`):
    - Unblock pending group decisions (`decision.required` / CR `4d`/`4r`/`4c`/`4h`/`5a`/`downgrade-p1` / plan approvals / stage handoffs / verified whitelisted Codex-clean + CI-green PR merges) WITHOUT stopping for risk: run `evaluate-risk --group "<GROUP_ID>" --target-ref "<TARGET_REF>" --session "<SESSION_ID>"`, log `record-decision` with **all `availableOptions[]`**, `recommendedChoice`, `rationale`, and `evidence`, and submit the corresponding closed group command via `t3-flow.py group submit` (`authSource: "autonomous-policy"`, `autonomousSessionId: "<SESSION_ID>"`, `decisionAuditId: "<DECISION_ID>"`).
    - When `group submit` returns a live pending `outbox` (non-null), deliver its JSON-serialized string `outbox.serializedMessage` (NEVER a raw object) to `outbox.targetThreadId` via `t3_thread_send(mode: "queue", clientRequestId: outbox.deliveryClientRequestId, message: outbox.serializedMessage, freshContext: outbox.freshContext || false)`, then acknowledge via `python3 -B "<FLOW_PY>" group pending-deliveries --group "<GROUP_ID>" --ack "<OUTBOX_ID>"`. On retry or after Dispatcher rotation when `outbox` is null, recover live pending items via `python3 -B "<FLOW_PY>" group pending-deliveries --group "<GROUP_ID>" --rebind` and deliver those `serializedMessage` strings instead. The Dispatcher alone executes `group permit`, `group verify-merge`, and host mutations.
@@ -88,6 +90,7 @@ Bind the returned ID immediately via `bash "$AUTO_STATE" bind-schedule [--group 
    - Finish every open peer inquiry with `python3 -B "<INQUIRY_PY>" collect --lead "<LEAD_THREAD_ID>" --group "<GROUP_ID>" --event "<EVENT_ID>"` (open ones: `status`), then run `audit --lead "<LEAD_THREAD_ID>" --group "<GROUP_ID>"`. Start an inquiry only for a blocked task.
    - Only use `queue-pending` for physically unresolvable external blockers (`external-blocker-requires-human`) and for a refused visual waiver with `NEXT=queue-pending`. Follow `references/autonomous-mode-protocol.md` section 2C for every option `approve-visual-waiver vw-…`.
 3. Log heartbeat: `bash "<AUTO_STATE>" record-patrol --group "<GROUP_ID>" --target-ref "<TARGET_REF>" --session "<SESSION_ID>" --file <patrol.json>`.
+4. Then run `bash "<AUTO_STATE>" patrol-check --group "<GROUP_ID>" --target-ref "<TARGET_REF>" --session "<SESSION_ID>" --lead "<LEAD_THREAD_ID>"` and follow its answers as `references/autonomous-mode-protocol.md` section 3C says, until the action is `active`, `busy`, `idle_paused`, `paused_elsewhere` or `wait`. Never change the schedule in any other way.
 ```
 
 **Legacy standalone coordinator mode (ungrouped only):**
@@ -102,11 +105,76 @@ Bind the returned ID immediately via `bash "$AUTO_STATE" bind-schedule [--group 
 3. Log heartbeat: `bash "<AUTO_STATE>" record-patrol --session "<SESSION_ID>" --file <patrol.json>`.
 ```
 
+### 3C. Idle Pause & Resume (`patrol-check`, Project Group only)
+
+The schedule is paused only after a check proved five zeros: open tasks, decisions, commands, deliveries and pull requests. The session stays enabled. A schedule that runs too much costs one empty patrol, a paused one with open work is a lost wake-up. So only the current lead changes the schedule, and everything uncertain ends with an enabled one.
+
+```bash
+bash "$AUTO_STATE" patrol-check --group "$GROUP_ID" --target-ref "$TARGET_REF" --session "$SESSION_ID" --lead "$LEAD_THREAD_ID" [--file "$ANSWERS_JSON"]
+```
+
+Start without `--file`. Each answer is one JSON object. Make its `reads` and its `hostCall`, save the verbatim host answers and run `checkCommand` with `--file`:
+
+```json
+{"request": {"...": "the object `request` of the last answer, unchanged"},
+ "answers": [{"tool": "list_scheduled_tasks", "args": {"scheduledTaskId": "..."}, "result": {"tasks": []}}]}
+```
+
+- Repeat every read for each new file. Observations expire after ten minutes.
+- `reads` names the first page. Add each further page of `pull_request_list` and `list_thread_pull_requests` with its `cursor`, until `nextCursor` is `null`.
+- Record a host error as the `result` too. After one, repeat the call or read once. If it fails again, end the turn: the open operation keeps the need visible.
+- Exit code 2 is a refusal without a write. If it refuses a schedule that you just created, delete that schedule.
+
+| `action` | Next step |
+|---|---|
+| `observe` | Make the `reads` and pass their answers. |
+| `pause` / `resume` | Make the `hostCall` and pass its answer. Nothing is settled before that check. |
+| `takeover` | Make the `hostCall`. Then read `list_scheduled_tasks` with the deleted ID and the other `reads`, and pass the answers. |
+| `rebind` | Do the lookup below and pass the answer of the adoption or creation. |
+| `wait` | A former lead is still in a turn. Tell the user and run the check again later. |
+| `active`, `busy` | Done. Patrols run. `busy` names the open work in `counts` and `items`. |
+| `idle_paused` | Done. The schedule is paused until work arrives. |
+| `paused_elsewhere` | Done. Someone paused the schedule by hand. Tell the user and leave it. |
+
+**Lookup.** List the schedules of the project with `list_scheduled_tasks`. The ones with the session ID in the title belong to this session. Delete those that are bound to another thread. Adopt one that is bound to your own thread by `schedule_task` with its `scheduledTaskId`, the current prompt and `enabled: true`, or create one from section 3A with the `title` of the answer when there is none. Delete every further one. An interrupted enable adopts its first schedule this way.
+
+**Resume instruction.** While the schedule is paused, missing or not yet taken over, and work is open, the group commands add the key `autonomousPatrol`:
+
+| `action` | Who | Next step |
+|---|---|---|
+| `resume` | Lead | Make the `hostCall`, then run `checkCommand` with `--file`: its `request` and the answer. |
+| `settle` | Lead | Run `checkCommand` and follow it. Add `--lead` with your own thread ID if it is missing. |
+| `notify` | Dispatcher | Send `notification` with `group notify --deliver`, at most once per turn. Never call a schedule tool. |
+| `unavailable` | Lead or Dispatcher | The command itself succeeded. The lead runs `patrol-check`. The Dispatcher reports the reason to the lead. |
+
+`queue-pending` prints the same pointer as `PATROL_HINT_JSON`, and a grouped `record-patrol` prints `PATROL_CHECK_COMMAND`. `status` and `enable` print `PATROL_STATE=active|idle_paused`, and `PATROL_OPERATION=pause|rebind` while a step is unsettled. `show` has `PATROL_STATE`.
+
+**Status on request.** When the user asks for the status and the session is `idle_paused` or has a `PATROL_OPERATION`, also run the check. This finds a pull request that was reopened only on the host.
+
+#### Stored prompts
+
+The host stores the prompt of an existing schedule. With an older prompt a session keeps its hourly patrols and never pauses. On `ALREADY_ACTIVE=1` and on each status request send the current template of section 3B with `schedule_task` and only `scheduledTaskId` and `prompt`. A repeat is harmless, and a paused schedule stays paused.
+
+#### Rollback
+
+Before you install an older version, do this for each enabled grouped session while the present version is still installed:
+
+1. Run `patrol-check` until no `rebind`, `takeover` or `wait` is left.
+2. Send one `schedule_task` with the bound `scheduledTaskId`, the previous prompt template and `enabled: true`.
+3. Run `patrol-check` without `--file`, then pass only the answer of step 2 with its `request`. A file without pull request answers settles and never leads to a pause.
+4. Verify `PATROL_STATE=active` without a `PATROL_OPERATION`. Disable a session that nobody needs instead.
+
+The older code ignores the added fields.
+
+#### Accepted limit of the wake-up
+
+The wake-up covers work that a group record or a receipt shows. A pull request exists on the host before any local record of it. It is missed only if a person continues a finished task by hand, that turn stops between opening the pull request and writing its receipt, and the lead's turn also stops between the pause call and its check. The next group command, message or status request that leads to a check finds it, like one that was reopened on the host.
+
 ---
 
 ## 4. Disable & File-Based Audit Report (Context-Safe)
 
-1. Delete bound `SCHEDULED_TASK_ID` first (`deleted` / `not-found` / `failed` with exact error; even on `failed`, still disable autonomous mode immediately to halt auto-decisions and surface the warning + ID).
+1. Delete bound `SCHEDULED_TASK_ID` first, and for a Project Group also every schedule that the lookup of section 3C finds. If a takeover is not finished (`patrol-check` asks to read former leads), wait until those turns have ended. Record the result (`deleted` / `not-found` / `failed` with exact error; even on `failed`, still disable autonomous mode immediately to halt auto-decisions and surface the warning + ID).
 2. For a Project Group run `t3-peer-inquiry.py audit --lead "$LEAD_THREAD_ID" --group "$GROUP_ID"` first ([peer-inquiry.md](peer-inquiry.md), section 9). It never blocks the next step.
 3. Snapshot `t3_thread_list(settled: false)` to `$THREADS_JSON` and run `disable [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID" --schedule-cleanup-status ... --active-threads-file "$THREADS_JSON"`. `disable` automatically writes the full Markdown audit report to `REPORT_FILE` (`.../reports/<SESSION_ID>.md`, outside the git repo) and returns compact summary counts (`AUTO_DECISIONS_COUNT`, `HIGH_RISK_COUNT`, `MEDIUM_RISK_COUNT`, `LOW_RISK_COUNT`, `PENDING_DECISIONS_COUNT`, `PATROL_COUNT`, `REPORT_FILE`).
 4. **Do NOT paste the full report into chat**: reply to the user in the user's language with a concise summary + clickable Markdown link `[Full Autonomous Audit Report (<SESSION_ID>.md)](<REPORT_FILE>)` (contains Checklist A with risk tiers, full option lists, adopted recommendations and evidence + Checklist B physical blockers + patrol and cleanup receipts). Add the offline page `HTML_REPORT_FILE` as a second link, or say that it failed when `HTML_REPORT_STATUS=failed`; `disable` itself still succeeded. Use `report [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID" [--output <path>]` to refresh a mid-run snapshot file, or `report --stdout` only for CLI/debug printing.

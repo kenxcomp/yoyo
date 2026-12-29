@@ -8,6 +8,7 @@ import re
 import subprocess
 from uuid import uuid4
 
+from autonomous.session import has_open_takeover, is_count
 from communication.contracts import decode, digest, require
 from communication.group_store import autonomous_group_paths, read_private_json
 from sidebar import layout, observations, records
@@ -188,14 +189,23 @@ def _read_active_children(result, _request, _origin):
     return listings.read_active(result)
 
 
+class Schedules(dict):
+    """The bound thread of each listed schedule, with the titles beside them. No title names no session."""
+
+    def __init__(self):
+        super().__init__()
+        self.titles = {}
+
+
 def _read_schedules(result, request, _origin):
     require(isinstance(result, dict), "not a schedule list")
-    found = {}
+    found = Schedules()
     for task in _field(result, "tasks", _is(list)):
         require(isinstance(task, dict), "invalid schedule")
         name = _field(task, "scheduledTaskId", observations.is_text)
         require(name not in found, "a schedule is listed twice")
         found[name] = _field(task, "boundThreadId", _is(str, type(None)))
+        found.titles[name] = task["title"] if isinstance(task.get("title"), str) else ""
     return found
 
 
@@ -458,12 +468,25 @@ def sessions(cwd, scope):
             data = read_private_json(path)
             require(isinstance(data, dict) and data.get("schemaVersion") == 1 and isinstance(data.get("enabled"), bool)
                     and observations.is_text(data.get("sessionId")) and isinstance(data.get("schedule"), dict)
-                    and isinstance(data["schedule"].get("scheduledTaskId"), str), "invalid session")
+                    and isinstance(data["schedule"].get("scheduledTaskId"), str)
+                    and is_count(data["schedule"].get("transfers", 0)), "invalid session")
         except (OSError, ValueError, RecursionError) as exc:
             errors.append((path.name, records.error_text(exc)))
             continue
         if shared and data.get("coordinatorThreadId") != scope.thread:
             continue
         found.append({"id": data["sessionId"], "enabled": data["enabled"], "select": select,
-                      "schedule": data["schedule"]["scheduledTaskId"]})
+                      "schedule": data["schedule"]["scheduledTaskId"],
+                      "takeover": any(has_open_takeover(group, data) for group in scope.groups
+                                      if group["groupId"] == data.get("groupId"))})
     return sorted(found, key=lambda row: row["id"]), errors
+
+
+def foreign_schedules(sessions, schedules, thread):
+    """(subject, record, evidence) of each schedule outside this thread that an enabled session has or can still get."""
+    for session in (row for row in sessions if row["enabled"]):
+        for schedule, bound in sorted((schedules or {}).items()):
+            if bound != thread and (schedule == session["schedule"] or session["id"] in schedules.titles[schedule]):
+                yield schedule, "schedules", f"it is bound to {bound or 'no thread'}"
+        if session["takeover"]:
+            yield session["id"], session["id"], "no patrol-check has seen the schedule since the lead changed"

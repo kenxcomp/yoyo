@@ -3,7 +3,8 @@ import {readFileSync} from 'node:fs';
 import test from 'node:test';
 
 import {
-  confirmBody, createBody, errorText, evidenceText, formatTime, pages, progressText, ruleActions, ruleControl, safeLink
+  confirmBody, createBody, errorText, evidenceText, formatTime, idleText, pages, patrolStateText, progressText, ruleActions,
+  ruleControl, safeLink
 } from '../autonomous_audit/web/app.js';
 
 const read = name => readFileSync(new URL(`../autonomous_audit/web/${name}`, import.meta.url), 'utf8');
@@ -77,6 +78,13 @@ test('odd recorded values stay readable', () => {
   assert.equal(formatTime('not a time'), 'not a time');
   assert.equal(formatTime(''), '');
   assert.match(formatTime('2026-01-02T03:04:05Z'), /2026/);
+});
+
+test('an idle heartbeat shows its five counts, and an unknown patrol state stays readable', () => {
+  const counts = {openTasks: 0, openDecisions: 0, openCommands: 0, pendingDeliveries: 0, openPullRequests: 0};
+  assert.equal(idleText(counts), '未完成任务 0 · 待决策 0 · 未完成命令 0 · 待处理投递 0 · 未合并 PR 0');
+  assert.match(idleText(undefined), /未完成任务/);
+  assert.deepEqual(['active', 'idle_paused', '<x>'].map(patrolStateText), ['巡检中', '空闲暂停', '<x>']);
 });
 
 test('errors explain what to do', () => {

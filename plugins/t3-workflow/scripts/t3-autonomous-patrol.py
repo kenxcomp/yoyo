@@ -9,8 +9,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 def main(argv=None):
-    from autonomous import patrol
-    print(json.dumps(patrol.run(sys.argv[1:] if argv is None else argv), ensure_ascii=False))
+    from autonomous import hints, patrol
+    from autonomous.session import DAMAGED
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        if argv[:1] == ["pointer"]:
+            for line in hints.pointer(argv[1:]):
+                print(line)
+            return 0
+        answer = patrol.run(argv)
+    except DAMAGED as exc:
+        print("t3-autonomous-patrol: " + " ".join(str(exc).split()), file=sys.stderr)
+        return 2
+    print(json.dumps(answer, ensure_ascii=False))
     return 0
 
 

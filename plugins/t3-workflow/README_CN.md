@@ -284,6 +284,8 @@ bash plugins/t3-workflow/scripts/test-t3-autonomous-state.sh
 
 [自主模式](skills/t3-autonomous-mode/SKILL.md)**默认关闭**。开启后每小时巡检进度，即使风险较高也会自行决策，包括 UI 审批和审查例外。只有需要登录等外部阻塞才需人工介入。自动合并 PR 要求：目标分支在允许范围内、PR 可合并、GitHub Codex 审查无问题，且预期提交上的必需检查全部通过。
 
+项目组空闲时（没有未完成的任务、决策、命令、投递或未合并 PR），每小时巡检会暂停。自主模式保持开启，有新工作时恢复巡检。
+
 关闭自主模式会移除巡检，并生成一份中文审计报告，列出备选项、决策理由、风险及尚未解决的阻塞。会话状态默认保存在仓库之外的 `~/.config/t3-workflow/autonomous/`，由 `scripts/t3-autonomous-state.sh` 管理。
 
 ## 验证与测试

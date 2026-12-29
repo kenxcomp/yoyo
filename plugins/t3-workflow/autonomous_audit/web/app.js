@@ -1,6 +1,11 @@
 // Everything in the state was recorded by agents and is untrusted. Text reaches the page only through textContent.
 
 const STATUS = {active: '运行中', disabled: '已关闭'};
+const PATROL = {active: '巡检中', idle_paused: '空闲暂停'};
+const COUNTS = {
+  openTasks: '未完成任务', openDecisions: '待决策', openCommands: '未完成命令', pendingDeliveries: '待处理投递',
+  openPullRequests: '未合并 PR'
+};
 const RISK = {low: '低风险', medium: '中风险', high: '高风险'};
 const SCOPE = {project: '仅本项目', global: '所有项目'};
 const KIND = {
@@ -41,6 +46,11 @@ export function formatTime(value) {
   const time = new Date(value);
   return value && !Number.isNaN(time.getTime()) ? time.toLocaleString('zh-CN', {hour12: false}) : plain(value);
 }
+
+export const patrolStateText = value => PATROL[value] || plain(value);
+
+export const idleText = counts =>
+  Object.entries(COUNTS).map(([name, label]) => `${label} ${plain(counts?.[name])}`).join(' · ');
 
 export const progressText = ({confirmed, total}) => `已确认 ${confirmed} / ${total} 类`;
 
@@ -301,7 +311,8 @@ function pendingCard(item) {
     el('h3', {class: 'text'}, plain(item.blockingPoint) || '—'),
     facts(['原因', item.riskReason], ['影响', item.impactAnalysis], ['可选方案', (item.options || []).join(' / ')],
       ['推荐方案', item.recommendedOption], ['最近确认', formatTime(item.lastSeenAt)], ['位置', place(item)],
-      ['依据', evidenceText(item.evidence)]));
+      ['依据', evidenceText(item.evidence)], ['处理依据', plain(item.resolutionEvidence)],
+      ['处理时间', formatTime(item.resolvedAt)]));
 }
 
 function ruleCard(item) {
@@ -338,6 +349,13 @@ function patrolCard(item) {
     text(item.summary));
 }
 
+function idleCard(item) {
+  return el('article', {class: 'decision'},
+    el('h3', {}, `发现空闲 · ${formatTime(item.at)}`),
+    el('p', {class: 'hint'}, idleText(item.counts)),
+    facts(['定时任务', item.scheduledTaskId]));
+}
+
 function cleanup(schedule) {
   const status = schedule.cleanupStatus || 'unset';
   const warning = status === 'failed' ? el('div', {class: 'notice warn'}, '定时巡检任务删除失败，请在 T3 Code 中手动删除：',
@@ -357,13 +375,14 @@ function renderSession() {
   $('progress').value = progress.confirmed;
   const waiting = state.pendingDecisions.filter(item => item.status !== 'resolved').length;
   $('overview').replaceChildren(facts(['会话', session.sessionId], ['范围', session.scopeLabel],
+    ['巡检状态', patrolStateText(session.patrolState)],
     ['目标分支', session.targetBranch], ['开启时间', formatTime(session.enabledAt)],
     ['关闭时间', formatTime(session.disabledAt)], ['待你处理', waiting ? `${waiting} 项，见下方` : '']));
   $('categories').replaceChildren(...(state.categories.length ? state.categories.map(categoryCard)
     : [el('section', {class: 'card'}, empty('这次会话没有替你做任何决策。'))]),
   ...(state.refusedWaivers ? [refusedCard(state.refusedWaivers)] : []));
   fill('pending', state.pendingDecisions.map(pendingCard), '没有等待你处理的事项。');
-  $('patrols').replaceChildren(...cleanup(state.schedule),
+  $('patrols').replaceChildren(...cleanup(state.schedule), ...[...(state.idleHeartbeats || [])].reverse().map(idleCard),
     ...(state.patrols.length ? [...state.patrols].reverse().map(patrolCard) : [empty('还没有巡检记录。')]));
 }
 

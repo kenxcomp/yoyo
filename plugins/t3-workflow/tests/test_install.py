@@ -99,7 +99,7 @@ class Installation(unittest.TestCase):
         packages = [("t3-workflow", str(p.relative_to(PLUGINS / "t3-workflow")))
                     for pattern in ("standing/*.py", "autonomous_audit/*.py", "autonomous_audit/web/*", "webpanel/*.py",
                                     "sidebar/*.py", "retirement/*.py", "inquiry/*.py", "kerrigan/*.py", "buildoutputs/*.py",
-                                    "visualgate/*.py", "nativebridge/*.py", "wip/*.py")
+                                    "visualgate/*.py", "nativebridge/*.py", "wip/*.py", "autonomous/*.py")
                     for p in sorted((PLUGINS / "t3-workflow").glob(pattern))]
         self.assertTrue(packages)
         packages += [("t3-workflow", "scripts/t3-peer-inquiry.py"), ("t3-workflow", "references/peer-inquiry.md"),
@@ -116,6 +116,7 @@ class Installation(unittest.TestCase):
             ("t3-workflow", "scripts/t3-standing.py"),
             ("t3-workflow", "scripts/t3-standing-lib.sh"),
             ("t3-workflow", "scripts/t3-autonomous-panel.py"),
+            ("t3-workflow", "scripts/t3-autonomous-patrol.py"),
             ("t3-workflow", "references/autonomous-mode-protocol.md"),
             ("t3-workflow", "references/autonomous-state.schema.json"),
             ("t3-workflow", "references/standing-rules.md"),

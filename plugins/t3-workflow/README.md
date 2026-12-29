@@ -284,6 +284,8 @@ bash plugins/t3-workflow/scripts/test-t3-autonomous-state.sh
 
 [Autonomous mode](skills/t3-autonomous-mode/SKILL.md) is **off by default**. Once enabled, it checks progress hourly and makes decisions even at high risk, including UI approval and review exceptions. Only external blockers such as a required login need human intervention. Automatic PR merges require an allowed target, a mergeable PR, a clean GitHub Codex review and passing required checks on the expected commit.
 
+For a project group the hourly patrol pauses while the group is idle: no open task, decision, command, delivery or pull request. The mode stays on, and the next work resumes the patrol.
+
 Disabling the mode removes the patrol and produces a Chinese audit report with the alternatives, decision rationale, risks and any outstanding blockers. Session state lives outside the checkout under `~/.config/t3-workflow/autonomous/` by default, managed by `scripts/t3-autonomous-state.sh`.
 
 ## Verification & tests

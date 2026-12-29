@@ -8,6 +8,7 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "model-settings"))
+from autonomous import hints
 from batches import host_selection, receipt_path
 from settings import Settings
 from buildoutputs import cli as build_outputs
@@ -145,6 +146,12 @@ def _emit_worker_delivery_meta(root, *, group_id, task_id, res, wake_kind, args)
                 request_id=(res.get("record") or {}).get("request") or getattr(args, "request", None),
                 no_send=bool(getattr(args, "no_send", False)),
             )
+    elif rstate == "actionable" and not res.get("alreadyConsumed") and hints.needs_dispatcher(root, group_id):
+        # The receipt is written, so a pause either saw it or its intent is seen here. The lead then needs a message.
+        meta["delivery"] = hints.wake_dispatcher(root, group_id=group_id, task_id=task_id, receipt_id=rid,
+                                                 receipt_digest=pdig, wake_kind=wake_kind,
+                                                 request_id=(res.get("record") or {}).get("request")
+                                                 or getattr(args, "request", None))
     sys.stderr.write("T3_FLOW_DELIVERY_JSON=" + encode(meta) + "\n")
 
 

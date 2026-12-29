@@ -7,7 +7,7 @@ description: Explicitly enable, inspect, run hourly patrols for, or disable T3 C
 
 Opt-in unattended governance mode for T3 Code branch orchestration. **NEVER enable silently or by default** — activate ONLY on explicit user request (e.g. "enable autonomous mode" / "开启自主模式"). When `ACTIVE=0`, workflows ask the user, except for a decision category the user has approved in advance with a standing rule (Operation 5). **Language boundary**: all inter-agent autonomous patrol prompts, `group submit` commands, and Dispatcher/worker interactions MUST stay in **English**; only the Coordinator's user-facing summaries and audit report (`REPORT_FILE`) communicate in the user's language.
 
-> **Plugin Root & Machine Contract Reference**: resolve `PLUGIN_ROOT` via `../../` from this `SKILL.md`'s real path (`AUTO_STATE="$PLUGIN_ROOT/scripts/t3-autonomous-state.sh"`). Read `<PLUGIN_ROOT>/references/autonomous-mode-protocol.md` for exact `evaluate-risk` / `record-decision` / `queue-pending` JSON schemas, `schedule_task` (and ACP fallback) payloads, and the hourly patrol prompt template.
+> **Plugin Root & Machine Contract Reference**: resolve `PLUGIN_ROOT` via `../../` from this `SKILL.md`'s real path (`AUTO_STATE="$PLUGIN_ROOT/scripts/t3-autonomous-state.sh"`). Read `<PLUGIN_ROOT>/references/autonomous-mode-protocol.md` for exact `evaluate-risk` / `record-decision` / `queue-pending` JSON schemas, `schedule_task` (and ACP fallback) payloads, the hourly patrol prompt template, and the idle pause with `patrol-check` (section 3C).
 
 ## Full-Autonomous Decision Rule (No Stopping on Risk + Full Option Transparency)
 
@@ -31,7 +31,7 @@ Never pause or stall a thread because of risk tier when `ACTIVE=1`. Every decisi
 ### 1. Enable (`enable autonomous mode`)
 1. **Project Group scope resolution (`I-8`)**: first check `python3 -B "$PLUGIN_ROOT/scripts/t3-flow.py" group board --lead "$CURRENT_THREAD_ID" --json` (or `--target "$TARGET_BRANCH" [--stream "$STREAM"] --json`).
    - If invoked from a background Dispatcher thread, **refuse writes** and redirect to the Main Window link (`leadLink`).
-   - For a Project Group, resolve `GROUP_ID`, immutable `GROUP_SCOPE_ID`, and exact `TARGET_REF` (`refs/heads/<TARGET_BRANCH>`), and pass `--group "$GROUP_ID" --target-ref "$TARGET_REF" --coordinator "$GROUP_SCOPE_ID"` on EVERY `t3-autonomous-state.sh` call (`enable`/`status`/`show`/`bind-schedule`/`evaluate-risk`/`record-decision`/`queue-pending`/`record-patrol`/`disable`/`report`). Grouped sessions are stored independently at `<autonomous-root>/<projectKey>/groups/<groupId>-<refDigest8>.{json,lock}` with ZERO cross-branch fallback (`ACTIVE=0` on mismatch).
+   - For a Project Group, resolve `GROUP_ID`, immutable `GROUP_SCOPE_ID`, and exact `TARGET_REF` (`refs/heads/<TARGET_BRANCH>`), and pass `--group "$GROUP_ID" --target-ref "$TARGET_REF" --coordinator "$GROUP_SCOPE_ID"` on EVERY `t3-autonomous-state.sh` call (`enable`/`status`/`show`/`bind-schedule`/`evaluate-risk`/`record-decision`/`queue-pending`/`record-patrol`/`patrol-check`/`resolve-pending`/`disable`/`report`). `patrol-check` and `resolve-pending` take `--lead "$CURRENT_THREAD_ID"` instead of `--coordinator`. Grouped sessions are stored independently at `<autonomous-root>/<projectKey>/groups/<groupId>-<refDigest8>.{json,lock}` with ZERO cross-branch fallback (`ACTIVE=0` on mismatch).
    - Confirm `<TARGET_BRANCH>` and PR auto-merge target whitelist (`--allow-merge-targets <b1,b2>`, default `[<TARGET_BRANCH>]`, or `--disable-pr-auto-merge`).
 2. Activate state (persisted outside business repo under `~/.config/t3-workflow/autonomous/`):
    ```bash
@@ -39,24 +39,30 @@ Never pause or stall a thread because of risk tier when `ACTIVE=1`. Every decisi
      --coordinator "${GROUP_SCOPE_ID:-$COORDINATOR_THREAD_ID}" --coordinator-link "$COORDINATOR_LINK" \
      --target-branch "$TARGET_BRANCH" [--allow-merge-targets "$ALLOW_TARGETS" | --disable-pr-auto-merge] --interval-ms 3600000
    ```
-3. If `ALREADY_ACTIVE=0` (or `SCHEDULED_TASK_ID` empty), register the 1-hour patrol via `schedule_task` (or ACP fallback per `autonomous-mode-protocol.md` Section 3 — use the **Project Group** Section 3B template when `GROUP_ID` is set!) using `clientRequestId: "$PATROL_CLIENT_REQUEST_ID"`, then bind:
+3. If `ALREADY_ACTIVE=0` (or `SCHEDULED_TASK_ID` empty), register the 1-hour patrol.
+   - **Project Group**: run `patrol-check`. It answers `rebind`: do the lookup of `autonomous-mode-protocol.md` section 3C, adopt or create the schedule with the **Project Group** template of section 3B, and pass that answer to the check until it says `active`. This also adopts the schedule of an interrupted enable.
+   - **Standalone session**: create it via `schedule_task` (or ACP fallback per section 3) using `clientRequestId: "$PATROL_CLIENT_REQUEST_ID"`, then bind:
    ```bash
-   bash "$AUTO_STATE" bind-schedule [--group "$GROUP_ID" --target-ref "$TARGET_REF"] \
-     --session "$SESSION_ID" --scheduled-task-id "$SCHEDULED_TASK_ID" [--next-run-at "$NEXT_RUN_AT"]
+   bash "$AUTO_STATE" bind-schedule --session "$SESSION_ID" --scheduled-task-id "$SCHEDULED_TASK_ID" [--next-run-at "$NEXT_RUN_AT"]
    ```
+   - On `ALREADY_ACTIVE=1` with a bound schedule of a Project Group, send the current section 3B template with `schedule_task` and only `scheduledTaskId` and `prompt`. The host keeps the old text otherwise.
 4. Confirm `SESSION_ID`, `GROUP_ID`/`TARGET_REF` (if grouped), `ALLOW_MERGE_TARGETS`, `SCHEDULED_TASK_ID`, and next patrol time to the user.
 
 ### 2. Inspect Status (`inspect autonomous status`)
 Run `bash "$AUTO_STATE" report [--group "$GROUP_ID" --target-ref "$TARGET_REF"] [--coordinator "$COORDINATOR_THREAD_ID" | --session "$SESSION_ID"]`. It writes/refreshes the full Markdown snapshot outside the git repo (`REPORT_FILE=<abs_path>`) and prints only compact counts. Reply to the user in the user's language with a brief status summary + clickable link `[Full Audit Report (<SESSION_ID>.md)](<REPORT_FILE>)` (**NEVER paste the full report body into chat**).
 
+For a Project Group also read `status`. Send the current prompt template as in Operation 1. When `PATROL_STATE=idle_paused` or a `PATROL_OPERATION` is printed, run `patrol-check` and follow it. Tell the user that patrols are paused because nothing is open, and that new work resumes them.
+
 ### 3. Hourly Patrol Tick (`scheduled patrol`)
-1. Verify `bash "$AUTO_STATE" status [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID"` reports `ACTIVE=1` (if `ACTIVE=0`, immediately delete the stale `SCHEDULED_TASK_ID` and stop).
+1. Verify `bash "$AUTO_STATE" status [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID"` reports `ACTIVE=1` (if `ACTIVE=0`, immediately delete the stale `SCHEDULED_TASK_ID` and every schedule of this project with the session ID in its title, and stop).
 2. Inspect `group board` (for Project Groups) or unsettled threads (`t3_thread_list(settled: false)` + `t3_thread_read`) and linked open PRs (`pull_request_read(include: ["checks","threads","comments"])`): recover forgotten reports, unblock ALL pending decision gates by executing the most appropriate recommended option and logging `record-decision` with **all `availableOptions[]`**, submit authorized grouped actions through `t3-flow.py group submit` (`authSource: "autonomous-policy"`, `autonomousSessionId`, `decisionAuditId` — Dispatcher commits `permit_committed` under `autonomous_session -> group` and re-verifies the live `pr.merge` technical gate before every merge, `I-6`/`I-16`), and queue ONLY physically unresolvable external blockers to Checklist B. Finish open peer inquiries with `t3-peer-inquiry.py collect`, then run `t3-peer-inquiry.py audit --lead "$LEAD_THREAD_ID" --group "$GROUP_ID"`.
 3. Log heartbeat: `bash "$AUTO_STATE" record-patrol [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID" --file "$PATROL_JSON"`.
+4. **Project Group**: then run `patrol-check --group "$GROUP_ID" --target-ref "$TARGET_REF" --session "$SESSION_ID" --lead "$CURRENT_THREAD_ID"` and follow each answer (section 3C). With five proven zeros it pauses the schedule. The session stays enabled.
+5. **Resume (`autonomousPatrol`)**: when a group command returns this key, act on it before you end the turn. On `resume` make its `hostCall`, on `settle` run its `checkCommand`, and always pass the answer back to the check. Only the current lead changes the schedule. When a Checklist B blocker has demonstrably ended, close it with `resolve-pending`, because an open entry keeps the patrols running.
 
 ### 4. Disable & Audit Report (`disable autonomous mode`)
 1. Read `SESSION_ID` and `SCHEDULED_TASK_ID` via `status`.
-2. **Mandatory schedule cleanup first**: delete `SCHEDULED_TASK_ID` via `delete_scheduled_task` (or ACP fallback) → record `deleted | not-found | failed`.
+2. **Mandatory schedule cleanup first**: delete `SCHEDULED_TASK_ID` via `delete_scheduled_task` (or ACP fallback) → record `deleted | not-found | failed`. For a Project Group also delete every schedule that the lookup of section 3C finds, and after an unfinished takeover wait first until the former leads have ended their turns.
 3. For a Project Group run `python3 -B "$PLUGIN_ROOT/scripts/t3-peer-inquiry.py" audit --lead "$LEAD_THREAD_ID" --group "$GROUP_ID"`, so that finished peer inquiries get their outcome entry. A pending or failed entry never blocks `disable`: the audit panel shows the outcome later.
 4. Snapshot current unsettled threads into `$THREADS_JSON` and close atomically (fails closed if a bound schedule lacks cleanup status; automatically writes the full user-facing Markdown report to `REPORT_FILE` outside the git repo and outputs compact counts):
    ```bash
