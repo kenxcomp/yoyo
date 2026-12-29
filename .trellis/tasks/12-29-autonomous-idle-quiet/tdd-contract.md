@@ -102,7 +102,16 @@ Views. The session row has `patrolState`. The state of the live panel has `idleH
 - The stubs of `patrol-check` and `resolve-pending` print `{"action": "not_implemented"}` with exit 0. Blue replaces them.
 - The file lists of both roles are in `tdd-paths.json`. Every other file is frozen. `autonomous/hints.py` (`attach` and the Worker wake) and `autonomous/session.py` (session record access) are optional splits of `patrol.py`, so that each file stays below 500 lines. A test never needs a flag or a variable that production code reads only for tests.
 
-## 4. Test IDs
+## 4. Documents
+
+The document test looks for these names and headings and for nothing else in the wording:
+
+- `references/autonomous-mode-protocol.md`: `patrol-check`, `resolve-pending`, `autonomousPatrol`, `PATROL_STATE`, and headings that contain `Accepted limit`, `Stored prompts` and `Rollback`. The section of the limit names `pull request`, `receipt` and `by hand`. The first `text` block of 3B runs `patrol-check` after `record-patrol`.
+- `skills/t3-autonomous-mode/SKILL.md` and `skills/t3-branch-coordinator/SKILL.md`: `patrol-check` and `autonomousPatrol`. `skills/t3-branch-dispatcher/SKILL.md`: `autonomousPatrol` and `group notify`.
+- `references/standing-rules.md` and `references/native-ui-bridge.md`: `patrolState`.
+- `README.md`: `idle`. `README_CN.md`: `空闲`.
+
+## 5. Test IDs
 
 New behavior, Red on the contract commit. IDs are `<module>.<class>.<method>`. One method covers its row of the design and of the guards with subtests.
 
