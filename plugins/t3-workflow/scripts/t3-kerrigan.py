@@ -37,7 +37,7 @@ def parser():
     _command(commands, "start", "--thread", "--projects", files=("--read",), optional=("--takeover",),
              flags=("--recover",))
     _command(commands, "retire", *hub)
-    _command(commands, "turn", *hub, optional=("--item",), numbers=("--shown",))
+    _command(commands, "turn", *hub, optional=("--item", "--refresh", "--own-read"), numbers=("--shown",))
     _command(commands, "reply", *hub, "--item", "--quotes", files=("--read",), optional=("--own-read",),
              numbers=("--option",))
     request = _command(commands, "request", *hub, "--quotes", "--projects", files=("--read", "--linked-projects"),
