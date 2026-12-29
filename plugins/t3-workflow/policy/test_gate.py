@@ -375,10 +375,13 @@ def _names_xcodebuild(text):
 
 def _comment_end(text, index):
     """The index behind the comment at `index`, which is outside of quotes and nested parts. Without one, `index`."""
-    if text[index] != "#":
+    if text[index] != "#" or index and text[index - 1] not in " \t\n;|&(":
         return index
     # An escaped blank is part of a word, and a line continuation is nothing.
-    line = _CONTINUATION_RE.sub(lambda found: "x" if found[1] else "", text[:index]).rpartition("\n")[2]
+    start = text.rfind("\n", 0, index)
+    while start > 0 and text[start - 1] == "\\":
+        start = text.rfind("\n", 0, start)
+    line = _CONTINUATION_RE.sub(lambda found: "x" if found[1] else "", text[start + 1:index]).rpartition("\n")[2]
     # `${name% #*}` has no comment, and `(#i)` is a flag of a zsh pattern.
     is_pattern = line.rfind("${") > line.rfind("}") or line[-1:] == "(" and re.match(r"#[^\s()]+\)", text[index:])
     return index if is_pattern or line[-1:] not in " \t;|&(" else (text + "\n").index("\n", index)

@@ -170,6 +170,7 @@ def expand_env_split_string(token, next_token=None):
     return expanded, consumed, False
 
 
+_ARCHITECTURES = ("-32", "-64", "-i386", "-x86_64", "-x86_64h", "-arm64", "-arm64e")
 # The documented options of the wrappers that run a command, except env and xcrun: letters without a value, letters
 # with one, long names without a value and long names with one. `command` has -v and -V too, which only look it up.
 _WRAPPER_OPTIONS = {
@@ -183,7 +184,7 @@ _WRAPPER_OPTIONS = {
     "nice": ("-0123456789", "n", "", "--adjustment"),
     "caffeinate": ("dimsu", "tw", "", ""),
     "stdbuf": ("", "ioe", "", "--input --output --error"),
-    "arch": ("", "", "-32 -64 -i386 -x86_64 -x86_64h -arm64 -arm64e -c", "-arch -d -e"),
+    "arch": ("", "", " ".join((*_ARCHITECTURES, "-c")), "-arch -d -e"),
 }
 
 
@@ -241,6 +242,9 @@ def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, 
                     break
                 if re.match(r"-[0iv]+[0ivaCPSu]", t):  # Combined, such as -iu NAME.
                     toks[idx:idx + 1] = [t[:2], "-" + t[2:]]
+                    continue
+                if t.startswith("-P") and len(t) > 2:
+                    toks[idx:idx + 1] = ["-P", t[2:]]
                     continue
                 if t in ("-P", "-a", "--argv0") and idx + 1 < len(toks):
                     if t == "-P":
@@ -327,12 +331,12 @@ def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, 
             if behind is None:
                 break  # A lookup. With its own name in front, nobody takes its operand for the command.
             if base == "arch":  # Like env, it changes the environment of the command.
-                for option, value in zip(toks[idx + 1:behind], toks[idx + 2:behind]):
+                for option, value in zip(toks[idx + 1:behind], [*toks[idx + 2:behind], ""]):
                     if option in ("-d", "-e"):
                         name, _, text = value.partition("=")
                         env_overrides[name] = text if option == "-e" else None
-                    elif option == "-arch":
-                        env_overrides.setdefault(option, value)
+                    elif option == "-arch" or option in _ARCHITECTURES:
+                        env_overrides.setdefault("-arch", value if option == "-arch" else option[1:])
             idx = behind
             if base in ("timeout", "gtimeout") and idx < len(toks) and not toks[idx].startswith("-"):
                 idx += 1  # duration argument

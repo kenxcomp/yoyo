@@ -230,7 +230,7 @@ class Recognition(unittest.TestCase):
 
     def test_environment_of_arch_belongs_to_the_suite(self):
         read = lambda text: invocation_error.peel_command_wrappers(text.split())[1:3]
-        self.assertEqual(read("arch -e A=1 -d B -arm64 pytest"), read("env A=1 -u B pytest"))
+        self.assertEqual(read("arch -e A=1 -d B pytest"), read("env A=1 -u B pytest"))
 
     def test_configuration_names(self):
         table = {name: True for name in (
@@ -820,9 +820,19 @@ class ReadingKeys(unittest.TestCase):
                            ("env -P /opt/a/bin xcodebuild archive", "env -P /opt/b/bin xcodebuild archive"),
                            ("env -P /opt/a/bin xcodebuild archive", "xcodebuild archive"),
                            ("env -P /opt/a/bin -i pytest", "env -iP /opt/b/bin pytest"),
-                           ("arch -arch arm64 xcodebuild archive", "arch -arch x86_64 xcodebuild archive")):
+                           ("arch -arch arm64 xcodebuild archive", "arch -arch x86_64 xcodebuild archive"),
+                           ("arch -x86_64 xcodebuild archive", "xcodebuild archive"),
+                           ("arch -x86_64 pytest", "arch -arm64 pytest")):
             with self.subTest(one=one):
                 self.assertNotEqual(self.read(one)[0], self.read(other)[0])
+
+    def test_two_forms_of_an_option_are_one_suite(self):
+        """C2: the same path or architecture in another spelling."""
+        for one, other in (("env -P /opt/a/bin pytest", "env -P/opt/a/bin pytest"), ("env -iP/opt/a/bin pytest", "env -iP /opt/a/bin pytest"),
+                           ("arch -arch x86_64 pytest", "arch -x86_64 pytest")):
+            with self.subTest(one=one):
+                self.assertEqual(self.read(one), self.read(other))
+                self.assertEqual(self.managed(one), self.managed(other))
 
     def test_search_path_is_no_variable_of_the_process(self):
         """C2: only `env` itself reads it."""
