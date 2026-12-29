@@ -11,7 +11,7 @@ from communication.group_store import (
 )
 
 from . import pr_evidence
-from .session import DAMAGED, reason
+from .session import DAMAGED, collection, reason
 
 LOCAL = ("openTasks", "openDecisions", "openCommands", "pendingDeliveries")
 DIMENSIONS = (*LOCAL, "openPullRequests")
@@ -45,11 +45,11 @@ def has_open_records(group):
 
 
 def _rows(scan, owner, name, dimension, kind=dict):
-    rows = owner.get(name) or kind()
-    if isinstance(rows, kind):
-        return rows
-    scan.reasons.append(reason("record_unreadable", dimension))
-    return kind()
+    try:
+        return collection(owner, name, kind)
+    except ValueError:
+        scan.reasons.append(reason("record_unreadable", dimension))
+        return kind()
 
 
 def _tasks(scan, repo, group):
@@ -116,7 +116,7 @@ def _deliveries(scan, repo, group):
 
 
 def _digest(scan, group, session):
-    unresolved = session.get("pendingDecisions") or []
+    unresolved = session.get("pendingDecisions", [])
     if isinstance(unresolved, list):
         unresolved = [row for row in unresolved if not (isinstance(row, dict) and row.get("status") == "resolved")]
     try:

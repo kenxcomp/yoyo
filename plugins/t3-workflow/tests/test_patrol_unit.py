@@ -267,7 +267,7 @@ class PullRequestRecords(PatrolFixture):
 
     def test_a_reopened_pull_request_is_found_behind_an_old_link(self):
         first = self.check()
-        for state in ("closed", "merged"):
+        for state in ("closed", "merged", None):
             link, shown = row(OWN.format(1), state, "elsewhere"), row(OWN.format(1), "open", "elsewhere")
             found = self.check(first, *self.answers(first, link, listed=[shown]))
             self.assertEqual((found["action"], found["items"]), ("busy", {"openPullRequests": [OWN.format(1)]}))
@@ -276,7 +276,7 @@ class PullRequestRecords(PatrolFixture):
         first, url = self.check(), OTHER.format(7)
         read = {"tool": "pull_request_read", "args": {"repository": "acme/other", "number": 7}}
         reopened = answer(read["tool"], read["args"], row(url))
-        for state in ("closed", "merged"):
+        for state in ("closed", "merged", None):
             with self.subTest(state):
                 found = self.check(first, *self.answers(first, row(url, state)))
                 self.assertEqual((found["action"], found["reads"][-1]), ("observe", read))
@@ -308,10 +308,24 @@ class PullRequestRecords(PatrolFixture):
         self.assertEqual(found["reasons"], [session.reason("record_unreadable", "openPullRequests", "broken")])
 
     def test_a_damaged_session_list_is_a_reason_and_no_crash(self):
-        self.edit(pendingDecisions=5)
+        settled = self.check(self.pause(), self.updated(enabled=False))
+        for damage in (5, False, 0, "", {}):
+            with self.subTest(damage):
+                self.edit(pendingDecisions=damage)
+                found = self.check(settled, self.state(enabled=False))
+                self.assertEqual((found["action"], found["counts"]["openDecisions"]), ("resume", None))
+        self.check(settled, self.updated())
         found = self.check(self.check(), self.state())
         self.assertEqual((found["action"], found["counts"]["openDecisions"]), ("busy", None))
         self.assertEqual(found["reasons"], [session.reason("record_unreadable", "openDecisions")])
+
+    def test_a_damaged_group_list_never_looks_empty(self):
+        path = group_store.group_path(self.repo, "refs/heads/main")
+        for name, dimension in (("tasks", "openTasks"), ("commands", "openCommands"), ("decisions", "openDecisions"),
+                                ("outbox", "pendingDeliveries"), ("notifications", "openPullRequests")):
+            with self.subTest(name):
+                found = idle.scan(self.repo, {**self.group(), name: False}, self.data())
+                self.assertEqual((found.is_work, found.counts[dimension]), (True, None))
 
     def test_a_merge_without_a_pull_request_url_is_a_reason_and_no_crash(self):
         url = "https://github.com/acme/app"
@@ -358,6 +372,14 @@ class CheckTable(PatrolFixture):
                 last = {"request": {**first["request"], **change}}
                 found = self.assert_unchanged(lambda: self.check(last, *answers))
                 self.assertEqual((found["action"], found["reasons"][0]["code"]), ("observe", code))
+
+    def test_the_rollback_ends_a_pause_without_the_old_request(self):
+        self.check(self.pause(), self.updated(enabled=False))
+        # The steps of the protocol: enable with the old prompt, one check without a file, then only that answer.
+        found = self.check(self.check(), self.updated())
+        self.assertNotIn("hostCall", found)
+        self.assertEqual((found["patrolState"], found["operationId"]), ("active", None))
+        self.assertNotIn("patrolOperation", self.data())
 
     def test_only_the_pause_request_carries_its_proof(self):
         found = self.pause()
@@ -412,7 +434,26 @@ class Ownership(PatrolFixture):
         # The first window leads again. The schedule may be its own, and still nobody has looked.
         self.assertTrue(lead("a", "b", stored=1))
         self.assertEqual(session.former_leads({"leadThreadId": "a", "previousLeads": [
-            {"threadId": "a"}, {"threadId": "b"}, {"threadId": "b"}]}), ["b"])
+            {"threadId": "a"}, {"threadId": "b"}, {"threadId": "b"}]}, {"schedule": {}}), ["b"])
+
+    def test_a_lead_that_was_replaced_before_the_session_began_does_not_count(self):
+        group = {"leadThreadId": "c", "previousLeads": [
+            {"threadId": "a", "replacedAt": "2026-01-01T00:00:01Z"}, {"threadId": "b", "replacedAt": "2026-01-01T00:00:03Z"}]}
+        for began, former in (("2026-01-01T00:00:04Z", []), ("2026-01-01T00:00:03Z", ["b"]),
+                              ("2026-01-01T00:00:02Z", ["b"]), ("2026-01-01T00:00:01Z", ["a", "b"]), ("", ["a", "b"])):
+            with self.subTest(began):
+                data = {"enabledAt": began, "schedule": {}}
+                self.assertEqual(session.former_leads(group, data), former)
+                self.assertEqual(session.has_open_takeover(group, data), bool(former))
+
+    def test_a_session_enabled_after_a_takeover_gets_its_schedule_at_once(self):
+        self.take_over("lead-2")
+        path = group_store.group_path(self.repo, "refs/heads/main")
+        group = self.group()
+        group["previousLeads"][0]["replacedAt"] = "2026-01-01T00:00:00Z"
+        path.write_text(json.dumps(group))
+        self.edit(schedule={**self.data()["schedule"], "scheduledTaskId": ""})
+        self.assertEqual(self.check(lead="lead-2")["action"], "rebind")
 
     def test_the_new_lead_waits_and_then_deletes(self):
         self.take_over("lead-2")

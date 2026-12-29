@@ -147,7 +147,7 @@ Start without `--file`. Each answer is one JSON object. Make its `reads` and its
 | `notify` | Dispatcher | Send `notification` with `group notify --deliver`, at most once per turn. Never call a schedule tool. |
 | `unavailable` | Lead or Dispatcher | The command itself succeeded. The lead runs `patrol-check`. The Dispatcher reports the reason to the lead. |
 
-`queue-pending` prints the same pointer as `PATROL_HINT_JSON`, and a grouped `record-patrol` prints `PATROL_CHECK_COMMAND`. `status` and `enable` print `PATROL_STATE=active|idle_paused`, and `PATROL_OPERATION=pause|rebind` while a step is unsettled. `show` has `PATROL_STATE`.
+`queue-pending` prints the same pointer as `PATROL_HINT_JSON`, and a grouped `record-patrol` prints `PATROL_CHECK_COMMAND`. `status` and `enable` print `PATROL_STATE=active|idle_paused`, and `PATROL_OPERATION=pause|rebind` while a step is unsettled (`damaged` when the record cannot be read; `patrol-check` then says what is wrong). `show` has `PATROL_STATE`.
 
 **Status on request.** When the user asks for the status and the enabled session is `idle_paused`, has a `PATROL_OPERATION` or has an empty `SCHEDULED_TASK_ID`, also run the check. This finds a pull request that was reopened only on the host, and an enable that stopped before its first check gets its schedule by `rebind`.
 
@@ -161,7 +161,7 @@ Before you install an older version, do this for each enabled grouped session wh
 
 1. Run `patrol-check` until no `rebind`, `takeover` or `wait` is left.
 2. Send one `schedule_task` with the bound `scheduledTaskId`, the previous prompt template and `enabled: true`.
-3. Run `patrol-check` without `--file`, then pass only the answer of step 2 with its `request`. A file without pull request answers settles and never leads to a pause.
+3. Run `patrol-check` without `--file`, then pass only the answer of step 2 with its `request`, and stop there. This ends a pause, whatever the answer says. An idle group gets `observe` with reads. Do not make them: with their answers the check would pause again.
 4. Verify `PATROL_STATE=active` without a `PATROL_OPERATION`. Disable a session that nobody needs instead.
 
 The older code ignores the added fields.

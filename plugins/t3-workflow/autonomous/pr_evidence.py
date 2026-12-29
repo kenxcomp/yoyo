@@ -15,7 +15,7 @@ from communication.group_store import load_verified_frozen_command
 from sidebar.archive import IDLE_STATUSES
 from sidebar.layout import LOCAL as THIS_MACHINE
 
-from .session import DAMAGED, is_count, is_text, reason
+from .session import DAMAGED, TIME, collection, is_count, is_text, reason
 
 DIMENSION = "openPullRequests"
 MAX_AGE = 600
@@ -25,7 +25,6 @@ _OPEN = ("open", "draft")
 _STATES = (*_OPEN, "closed", "merged")
 _URL = re.compile(r"https://(?P<host>[^/]+)/(?P<repository>[^/]+/.+?)/(?:-/)?"
                   r"(?:pull|pulls|pull-requests|merge_requests)/(?P<number>[0-9]+)(?:[/?#].*)?")
-_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 _SNAPSHOT = re.compile(r"[0-9a-f]{64}")
 
 
@@ -114,7 +113,7 @@ class _Collector:
 
     def merges(self):
         """The payload of each merge command, and the ones that a verified merge has completed."""
-        for name, row in sorted((self.group.get("commands") or {}).items()):
+        for name, row in sorted(collection(self.group, "commands", dict).items()):
             if row.get("op") != "pr.merge":
                 continue
             try:
@@ -157,12 +156,12 @@ class _Collector:
         found.repository = _origin(self.repo)
         found.add_thread(group["leadThreadId"])
         found.add_thread(group.get("activeDispatcherThreadId"))
-        for row in group.get("previousLeads") or []:
+        for row in collection(group, "previousLeads", list):
             found.add_thread(row.get("threadId"))
         merges = list(self.merges())
-        owned = [*((row.get("taskId"), row) for row in (group.get("notifications") or {}).values()),
+        owned = [*((row.get("taskId"), row) for row in collection(group, "notifications", dict).values()),
                  *((row.get("taskId"), row) for row in self.receipts), *merges]
-        for task_id, entry in sorted((group.get("tasks") or {}).items()):
+        for task_id, entry in sorted(collection(group, "tasks", dict).items()):
             self.task(task_id, entry, [row for owner, row in owned if owner == task_id])
         for url in _named_urls([group, *self.receipts]):
             found.add_url(url)
@@ -196,7 +195,7 @@ def failure(result):
 
 
 def _seconds(value):
-    require(isinstance(value, str) and _TIME.fullmatch(value), "--file: invalid request.issuedAt")
+    require(isinstance(value, str) and TIME.fullmatch(value), "--file: invalid request.issuedAt")
     return calendar.timegm(time.strptime(value, "%Y-%m-%dT%H:%M:%SZ"))
 
 
@@ -290,8 +289,17 @@ class Evidence:
         self.reasons.append(reason(code, DIMENSION, subject))
 
 
-def _rows(evidence, seen, tool, args, subject=None, *, optional=()):
-    """The valid rows of a complete page chain as (identity, state, row). Every gap in it is a reason."""
+def _state(row):
+    """The state that the host reports, or None. A link can have none, because it repeats only the last known one."""
+    state = row.get("state")
+    return state.lower() if isinstance(state, str) and state.lower() in _STATES else None
+
+
+def _rows(evidence, seen, tool, args, subject=None, *, are_links=False):
+    """The valid rows of a complete page chain as (identity, row). Every gap in it is a reason.
+
+    A link only selects a pull request, so its state is not even checked. Its pages may come without the page fields.
+    """
     rows, cursor, used = [], None, set()
     while True:
         was_read, page = seen.find(tool, {**args, **({"cursor": cursor} if cursor else {})})
@@ -304,8 +312,8 @@ def _rows(evidence, seen, tool, args, subject=None, *, optional=()):
                 evidence.refuse("read_failed", subject)
             return rows
         fields = {"nextCursor": None, "truncated": False}
-        known = isinstance(page, dict) and isinstance(page.get("pullRequests"), list) and all(
-            name in page or name in optional for name in fields)
+        known = isinstance(page, dict) and isinstance(page.get("pullRequests"), list) and (
+            are_links or fields.keys() <= page.keys())
         fields.update({name: page[name] for name in fields if name in page} if known else {})
         if not known or not isinstance(fields["truncated"], bool) \
                 or not (fields["nextCursor"] is None or is_text(fields["nextCursor"])):
@@ -313,10 +321,10 @@ def _rows(evidence, seen, tool, args, subject=None, *, optional=()):
             return rows
         for row in page["pullRequests"]:
             key = identity(row.get("url")) if isinstance(row, dict) else None
-            if key is None or not isinstance(row.get("state"), str) or row["state"].lower() not in _STATES:
+            if key is None or not (are_links or _state(row)):
                 evidence.refuse("read_invalid", subject)
             else:
-                rows.append((key, row["state"].lower(), row))
+                rows.append((key, row))
         used.add(cursor)
         cursor = fields["nextCursor"]
         if cursor is None:
@@ -337,10 +345,9 @@ def _read_other(evidence, seen, key, url):
         evidence.further.append(call)
     elif failure(row):
         evidence.refuse("read_failed", url)
-    elif not (isinstance(row, dict) and isinstance(row.get("state"), str) and row["state"].lower() in _STATES
-              and ("url" not in row or identity(row["url"]) == key)):
+    elif not (isinstance(row, dict) and _state(row) and ("url" not in row or identity(row["url"]) == key)):
         evidence.refuse("read_invalid", url)
-    elif row["state"].lower() in _OPEN:
+    elif _state(row) in _OPEN:
         evidence.open[key] = url
 
 
@@ -349,12 +356,10 @@ def evaluate(sources, seen, snapshot):
     evidence = Evidence()
     if seen.request["snapshot"] != snapshot:
         evidence.refuse("snapshot_changed")
-    listed = [(key, row) for key, status, row in _rows(evidence, seen, "pull_request_list", PAGE) if status in _OPEN]
+    listed = [(key, row) for key, row in _rows(evidence, seen, "pull_request_list", PAGE) if _state(row) in _OPEN]
     named = dict(sources.urls)
     for args in sources.threads:
-        # The state of a link is only the last known one, so a link selects and never decides.
-        for key, _status, row in _rows(evidence, seen, "list_thread_pull_requests", args, args["threadId"],
-                                       optional=("nextCursor", "truncated")):
+        for key, row in _rows(evidence, seen, "list_thread_pull_requests", args, args["threadId"], are_links=True):
             named.setdefault(key, row["url"])
     # The rows show best which repository the host has listed. Without a row the remote of this checkout names it.
     own = {key[:2] for key, _row in listed} or {sources.repository}

@@ -111,7 +111,7 @@ class Check:
         found = [{"tool": "list_scheduled_tasks", "args": {"scheduledTaskId": self.bound}}] if self.bound else []
         if self.needs_former_leads:
             found += [{"tool": "t3_thread_read", "args": {"threadId": thread}}
-                      for thread in session.former_leads(self.group)]
+                      for thread in session.former_leads(self.group, self.data)]
         return found
 
     def _observe(self, purpose, *reasons):
@@ -140,7 +140,7 @@ class Check:
                 "the answer shows another schedule than the bound one; pass the state of the bound schedule. "
                 "Delete a schedule that you just created")
         if self.needs_former_leads:
-            blocked = list(filter(None, map(seen.lead_reason, session.former_leads(self.group))))
+            blocked = list(filter(None, map(seen.lead_reason, session.former_leads(self.group, self.data))))
             if blocked:
                 return self._answer("wait", purpose, reads=self._ownership_reads(), reasons=blocked)
         if rebinding and kind == "found" and schedule_id != self.bound:
