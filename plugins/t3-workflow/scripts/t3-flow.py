@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "model-settings"))
 from autonomous import hints
 from batches import host_selection, receipt_path
 from settings import Settings
-from buildoutputs import cli as build_outputs
+from buildoutputs import cli as build_outputs, discovery
 from communication import cards, continuation, delivery, evidence, group_cli, group_commands, groups, settlement, state
 from communication.contracts import decode, encode, require, validate
 from communication.store import Busy, peek, transaction
@@ -416,25 +416,24 @@ def worker(root, args, head, current):
 
 
 def _pause_slot(root, args, current):
-    """Where a decision.required report of the current request is stored. None for every other report."""
+    """Where a decision.required report of the current request is stored. None for every other report.
+
+    The caller handles every failure. If its reason also concerns the report, the report itself refuses."""
     if not args.incident or args.receipt_id or args.pr_published:
         return None
-    try:
-        meta = current["taskMeta"]
-        route = meta["modelConfig"]["_routing"]
-        group_id, task = route.get("groupId"), route["task"]
-        scope = route["thread"] if group_id else meta["coordinatorThreadId"]
-        flow = peek(root, scope, task)
-        if args.request != (flow.get("command") or {}).get("request"):
-            return None
-        incident = decode(args.read_incident())
-        if not isinstance(incident, dict) or incident.get("event") != "decision.required":
-            return None
-    except (ValueError, KeyError, TypeError, AttributeError, OSError):
-        return None  # The report itself refuses for this reason.
+    meta = current["taskMeta"]
+    route = meta["modelConfig"]["_routing"]
+    group_id, task = route.get("groupId"), route["task"]
+    scope = route["thread"] if group_id else meta["coordinatorThreadId"]
+    flow = peek(root, scope, task)
+    if args.request != (flow.get("command") or {}).get("request"):
+        return None
+    incident = decode(args.read_incident())
+    if not isinstance(incident, dict) or incident.get("event") != "decision.required":
+        return None
     if not group_id:
-        # Resolved before the report is published, so a report that is out always has the path of its claim.
-        claim = pause_fence.claim_file(state.git(root, "rev-parse", "--absolute-git-dir"), args.request)
+        # Known before the report is published, and read without a Git process that could reach its time limit.
+        claim = pause_fence.claim_file(discovery.git_dir_of(root), args.request)
         return pause_fence.Slot("ungrouped", claim.name, None, None, claim)
     is_direct = bool(args.human_direct)
     op_key = args.op_key.strip() if is_direct and args.op_key else None
@@ -471,7 +470,7 @@ def run_result(args, *, root=None, system=None, checkpoint=None):
     def is_decision(report):
         return isinstance(report[0], dict) and report[0].get("event") == "decision.required"
 
-    return pause_fence.run_report(root, request=args.request, slot=_pause_slot(root, args, current),
+    return pause_fence.run_report(root, request=args.request, find_slot=lambda: _pause_slot(root, args, current),
                                   publish=lambda: worker(root, args, head, current), emit=emit,
                                   is_decision=is_decision, system=system, checkpoint=checkpoint)[0]
 

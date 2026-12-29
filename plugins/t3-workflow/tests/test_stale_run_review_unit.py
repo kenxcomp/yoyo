@@ -1,4 +1,8 @@
 """Ownership proofs that expire, IDs of other users, and the lease and members of an abort."""
+import argparse
+import contextlib
+import io
+import json
 import os
 from pathlib import Path
 import signal
@@ -8,8 +12,9 @@ import time
 import unittest
 from unittest import mock
 
+import stale_run_support as support
 import test_stale_run_unit as unit
-from policy import process_identity, stale_run, test_gate
+from policy import pause_fence, process_identity, stale_run, test_gate
 from policy.process_identity import OWNED_LIVE, PROVEN_GONE, UNKNOWN
 from test_stale_run_unit import HEAD, Clock, processes, run_record
 
@@ -55,14 +60,41 @@ class Ownership(unittest.TestCase):
                         self.assertEqual(seen.status, OWNED_LIVE if is_owned else UNKNOWN)
                         self.assertEqual(system.signals, [(20, signum)] if is_owned else [])
 
-    def test_group_of_a_process(self):
+    def test_witness_that_leaves_the_group_during_the_last_look(self):
+        """C3: the last question before a signal is one record with the start identity and the group."""
+        led = dict(run=run_record(groupStart="leader"), members=())
+        leaderless = dict(run=run_record(groupStart="gone"), members=((21, "member"),))
+        for name, case, witness, start in (("leader", led, 20, "leader"), ("member", leaderless, 21, "member")):
+            for signum in (signal.SIGTERM, signal.SIGKILL):
+                for moves in (False, True):
+                    with self.subTest(witness=name, signum=signum, moves=moves):
+                        system = Clock(processes(**{f"p{witness}": (20, 501), "p22": (20, 501)}),
+                                       {witness: start, 22: "other"})
+                        asked, read = [], system.start_identity
+
+                        def start_identity(pid):
+                            asked.append(pid)
+                            if moves and asked.count(witness) == 2:
+                                system.processes[witness] = system.processes[witness]._replace(pgid=witness + 100)
+                            return read(pid)
+
+                        system.start_identity = start_identity
+                        record = system.start_and_group
+                        system.start_and_group = lambda pid: (record(pid), asked.append("record"))[0]
+                        process_identity.signal_group(case["run"], signum, members=case["members"], system=system)
+                        self.assertEqual(asked[-2:], [witness, "record"])
+                        self.assertEqual(system.signals, [] if moves else [(20, signum)])
+
+    def test_record_of_a_real_process(self):
         system = process_identity.SYSTEM
-        self.assertEqual(system.current_group(os.getpid()), os.getpgrp())
-        child = subprocess.Popen(["true"])
-        child.wait()
-        self.assertIsNone(system.current_group(child.pid))
-        with mock.patch.object(os, "getpgid", side_effect=PermissionError):
-            self.assertEqual(system.current_group(child.pid), 0)
+        self.assertEqual(system.start_and_group(os.getpid()), (system.start_identity(os.getpid()), os.getpgrp()))
+        child = subprocess.Popen(["cat"], stdin=subprocess.PIPE, start_new_session=True)
+        try:
+            self.assertEqual(system.start_and_group(child.pid), (system.start_identity(child.pid), child.pid))
+            self.assertNotEqual(child.pid, os.getpgrp())
+        finally:
+            child.communicate()
+        self.assertIsNone(system.start_and_group(child.pid))
 
     def test_interrupted_helper_that_is_reaped_gets_no_signal(self):
         """C3: after the child is reaped, its ID can belong to another group."""
@@ -107,6 +139,54 @@ class Ownership(unittest.TestCase):
         # A managed command can execute a setuid program, so this says nothing about the leader of a group.
         leader = process_identity.observe(run_record(groupStart="leader"), system=Clock(processes(p20=(20, 0))))
         self.assertEqual(leader.status, UNKNOWN)
+
+
+class Reports(unit.GateFixture):
+    def report(self, *, group=None, broken=None):
+        """One decision.required report. `broken` is a function of t3-flow.py that only the pause needs to work."""
+        flow, points = support.load_script("t3-flow.py"), []
+        incident = self.repo / "incident.json"
+        incident.write_text(json.dumps(dict(event="decision.required")))
+        args = argparse.Namespace(request="r", incident=str(incident), receipt_id=None, pr_published=False,
+                                  human_direct=False, op_key=None, thread="w")
+        meta = dict(coordinatorThreadId="c", taskThreadId="w",
+                    modelConfig=dict(_routing=dict(task="t", thread="c", **(dict(groupId=group) if group else {}))))
+        event = dict(event="decision.required", request="r")
+        limit = subprocess.TimeoutExpired(["git"], 30)
+        with contextlib.ExitStack() as patches:
+            patches.enter_context(mock.patch.object(flow.state, "snapshot", return_value=(HEAD, dict(taskMeta=meta))))
+            patches.enter_context(mock.patch.object(flow, "peek", return_value=dict(command=dict(request="r"))))
+            patches.enter_context(mock.patch.object(flow, "worker", return_value=(event, lambda: None)))
+            if broken:
+                owner, name = broken(flow)
+                patches.enter_context(mock.patch.object(owner, name, side_effect=limit))
+            out = patches.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            err = patches.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            value = flow.run_result(args, root=self.repo, system=self.clock, checkpoint=points.append)
+        self.assertEqual((value, out.getvalue()), (event, flow.encode(event) + "\n"))
+        return points, err.getvalue()
+
+    def test_failure_to_find_the_slot_keeps_the_report(self):
+        """C9: the lookups that only the pause needs cannot prevent the report."""
+        lease = dict(headSha=HEAD, issuedRevision=5)
+        for name, group, broken in (
+            ("record", None, lambda flow: (flow, "peek")),
+            ("Git directory", None, lambda flow: (flow.discovery, "git_dir_of")),
+            ("receipt", "g", lambda flow: (flow.continuation, "normal_result_path")),
+        ):
+            with self.subTest(lookup=name):
+                self.stored = dict(revision=8, lease=lease, activeRun=None)
+                points, note = self.report(group=group, broken=broken)
+                self.assertEqual(points[:2], ["published", "emitted"])
+                self.assertRegex(note, r"^\[T3_PAUSE\] .*timed out.*abort-run --kill\n$")
+                self.assertEqual((self.stored["lease"], self.stored.get("pause")), (lease, None))
+
+    def test_claim_path_needs_no_git_process(self):
+        self.stored = dict(revision=8, lease=dict(headSha=HEAD, issuedRevision=5), activeRun=None)
+        points, note = self.report(broken=lambda flow: (flow.state, "git"))
+        self.assertIn("actionable", points)
+        self.assertEqual((note, self.stored["lease"]), ("", None))
+        self.assertTrue(pause_fence.claim_file(self.repo / ".git", "r").is_file())
 
 
 class Aborts(unit.GateFixture):

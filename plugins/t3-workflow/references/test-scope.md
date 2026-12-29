@@ -235,9 +235,9 @@ belong to the reports of ungrouped tasks. Leave them in place.
   you go back.
 - (e) A failure that an older version recorded is not satisfied or corrected by a build. A
   new HEAD resolves it.
-- (f) If the claim file of an ungrouped pause cannot be created, for example on a full disk,
-  the report is still published. Its repetition after the disk has recovered can then end a
-  run of the same worktree that was started in between.
+- (f) If the claim file of an ungrouped pause cannot be found or created, for example on a
+  full disk, the report is still published. Its repetition after the disk has recovered can
+  then end a run of the same worktree that was started in between.
 
 ### Upgrade order
 

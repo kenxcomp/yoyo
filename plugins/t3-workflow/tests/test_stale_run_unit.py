@@ -56,8 +56,8 @@ class Clock(process_identity.System):
     def session(self, pid):
         return self.processes[pid].pgid if pid in self.processes else None
 
-    def current_group(self, pid):
-        return self.processes[pid].pgid if pid in self.processes else None
+    def start_and_group(self, pid):
+        return (self.start_identity(pid), self.processes[pid].pgid) if pid in self.processes else None
 
     def killpg(self, pgid, signum):
         """The whole group ends at once."""
@@ -296,7 +296,7 @@ class Pauses(GateFixture):
         claim = pause_fence.claim_file(self.repo / ".git", "r")
         slot, shown = pause_fence.Slot("ungrouped", claim.name, None, None, claim), []
         with mock.patch.object(sys, "stderr") as stderr:
-            value = pause_fence.run_report(self.repo, request="r", slot=slot, publish=lambda: "report",
+            value = pause_fence.run_report(self.repo, request="r", find_slot=lambda: slot, publish=lambda: "report",
                                            emit=shown.append, system=self.clock)
         self.assertEqual((value, shown), ("report", ["report"]))
         lines = "".join(call.args[0] for call in stderr.write.call_args_list).splitlines()
@@ -450,7 +450,7 @@ class PlatformParsers(unittest.TestCase):
     def test_darwin_start_time(self):
         head = struct.pack("=12I16s32s5Ii", *range(12), b"python3", b"python3", *range(5), 0)
         self.assertEqual(process_identity.parse_bsdinfo(head + struct.pack("=2Q", 1767225600, 42)),
-                         "darwin-bsdinfo:1767225600.000042")
+                         ("darwin-bsdinfo:1767225600.000042", 1))
         self.assertIsNone(process_identity.parse_bsdinfo(head + struct.pack("=2Q", 0, 0)))
         self.assertIsNone(process_identity.parse_bsdinfo(head))
         self.assertAlmostEqual(process_identity.System().start_time("darwin-bsdinfo:1767225600.000042"), 1767225600.000042,
@@ -461,7 +461,7 @@ class PlatformParsers(unittest.TestCase):
         for name in ("python3", "a b", "x) S 1 (y"):
             with self.subTest(name=name):
                 self.assertEqual(process_identity.parse_proc_stat(f"42 ({name}) {fields}\n", "boot-1\n"),
-                                 "linux-proc:boot-1:987654")
+                                 ("linux-proc:boot-1:987654", 42))
         for text, boot in (("42 (python3) S 1 42", "boot-1"), (f"42 (python3) {fields}", ""), ("", "boot-1")):
             self.assertIsNone(process_identity.parse_proc_stat(text, boot))
 

@@ -28,8 +28,9 @@ Observation = namedtuple("Observation", "status reused members reason is_pending
 
 DARWIN, LINUX = "darwin-bsdinfo:", "linux-proc:"
 PROC_PIDTBSDINFO = 3
-# struct proc_bsdinfo of <sys/proc_info.h>. Its last two members are the start time in seconds and microseconds.
+# struct proc_bsdinfo of <sys/proc_info.h>. The last two members are the start time in seconds and microseconds.
 BSDINFO = struct.Struct("=12I16s32s5Ii2Q")
+BSDINFO_PGID = 15
 
 
 def parse_snapshot(text):
@@ -48,18 +49,22 @@ def parse_snapshot(text):
 
 
 def parse_bsdinfo(data):
+    """(start identity, process group), or None."""
     if len(data) != BSDINFO.size:
         return None
-    seconds, microseconds = BSDINFO.unpack(data)[-2:]
-    return f"{DARWIN}{seconds}.{microseconds:06d}" if seconds else None
+    fields = BSDINFO.unpack(data)
+    seconds, microseconds = fields[-2:]
+    return (f"{DARWIN}{seconds}.{microseconds:06d}", fields[BSDINFO_PGID]) if seconds else None
 
 
 def parse_proc_stat(text, boot_id):
-    """The name in the second field can contain spaces and brackets, so the fields count from its last bracket."""
+    """(start identity, process group), or None.
+
+    The name in the second field can contain spaces and brackets, so the fields count from its last bracket."""
     fields = text.rpartition(")")[2].split()
-    if len(fields) < 20 or not fields[19].isdigit() or not boot_id.strip():
+    if len(fields) < 20 or not (fields[2].isdigit() and fields[19].isdigit()) or not boot_id.strip():
         return None
-    return f"{LINUX}{boot_id.strip()}:{fields[19]}"
+    return f"{LINUX}{boot_id.strip()}:{fields[19]}", int(fields[2])
 
 
 class System:
@@ -76,13 +81,21 @@ class System:
 
     def start_identity(self, pid):
         """Opaque start identity of a readable process, else None."""
+        found = self.start_and_group(pid)
+        return found and found[0]
+
+    def start_and_group(self, pid):
+        """(start identity, process group) of a readable process from one record of the system, else None.
+
+        Two reads would leave a gap in which the process can change its group or end."""
         try:
             if sys.platform == "darwin":
                 buffer = ctypes.create_string_buffer(BSDINFO.size)
                 size = _libsystem().proc_pidinfo(pid, PROC_PIDTBSDINFO, ctypes.c_uint64(0), buffer, BSDINFO.size)
                 return parse_bsdinfo(buffer.raw[:size]) if size > 0 else None
             if sys.platform.startswith("linux"):
-                return parse_proc_stat(Path(f"/proc/{int(pid)}/stat").read_text(errors="replace"), _boot_id())
+                boot_id = _boot_id()
+                return parse_proc_stat(Path(f"/proc/{int(pid)}/stat").read_text(errors="replace"), boot_id)
         except (OSError, AttributeError, ValueError, ctypes.ArgumentError):
             pass
         return None
@@ -130,15 +143,6 @@ class System:
             return os.getsid(pid)
         except OSError:
             return None
-
-    def current_group(self, pid):
-        """The process group at this moment, None if the process has ended, or 0 if the system does not tell."""
-        try:
-            return os.getpgid(pid)
-        except ProcessLookupError:
-            return None
-        except OSError:
-            return 0
 
     def killpg(self, pgid, signum):
         os.killpg(pgid, signum)
@@ -239,8 +243,8 @@ def _group_state(run, processes, known, system):
     others = [pid for pid in sorted(group) if pid != witness][:MEMBER_LIMIT - 1]
     identities = [(pid, system.start_identity(pid)) for pid in others]
     # Read last, because a signal can follow directly after this proof. A process can leave its group and keep its start
-    # identity. If it has ended instead, it has no group, and the start identity after that is not the proven one.
-    if system.current_group(witness) not in (pgid, None) or system.start_identity(witness) != proven:
+    # identity, so one record has to show both.
+    if system.start_and_group(witness) != (proven, pgid):
         return "unknown", (), "the process that proved the group has changed during the proof"
     members = ((pid, identity) for pid, identity in identities if identity)
     return "owned", ((witness, proven), *members), "the process group is verified"

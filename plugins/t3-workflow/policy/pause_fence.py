@@ -184,16 +184,22 @@ def _report_ungrouped(cwd, request, slot, publish, seconds, system, notify):
     return value, problem
 
 
-def run_report(cwd, *, request, slot, publish, emit, is_decision=lambda value: False, seconds=CANCEL_SECONDS,
+def run_report(cwd, *, request, find_slot, publish, emit, is_decision=lambda value: False, seconds=CANCEL_SECONDS,
                system=None, checkpoint=None):
-    """Publish one report. `slot` is None when it opens no pause. `publish()` validates and stores the report,
-    `emit(value)` sends the wake and prints it. A failure of the pause never changes either.
+    """Publish one report. `find_slot()` returns None when it opens no pause. `publish()` validates and stores the
+    report, `emit(value)` sends the wake and prints it. A failure of the pause never changes either, also not a failure
+    to find the slot.
 
     Without a slot, `is_decision(value)` tells whether the report repeats a stored decision.required event. Its first
     process can have died, so the repetition finishes the pause that is still open."""
     notify = checkpoint or (lambda name: None)
+    slot = problem = None
+    try:
+        slot = find_slot()
+    except PROBLEMS as exc:
+        problem = _sentence(exc)
     if slot is None:
-        value, problem = publish(), None
+        value = publish()
         notify("published")
     else:
         report = _report_grouped if slot.is_free else _report_ungrouped

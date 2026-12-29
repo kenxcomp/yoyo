@@ -138,4 +138,4 @@ Not run in this stage: the full list of `CLAUDE.md` on one final commit. It belo
 The reviews found defects that the tests above did not cover. The regression tests are in the unit files, and each failed on the code before its fix. Two Red-owned files changed, and both were replayed on the contract stubs:
 
 - `fixtures/build_obligations.json` has two new rows for corrections of both kinds that share a suite. On the stubs, `test_build_evidence.SharedObligations.test_fixtures` and the shell block `build obligations` still fail, now also for the first new row. On the code before the fix, the first new row failed in both resolvers.
-- `ObservedSystem` in `test_process_identity.py` also answers the new question for the current group of a process, so that its invented IDs never reach the system. The same IDs fail on the stubs as before.
+- `ObservedSystem` in `test_process_identity.py` also answers the new question for the start identity and the group of a process, so that its invented IDs never reach the system. The same IDs fail on the stubs as before.
