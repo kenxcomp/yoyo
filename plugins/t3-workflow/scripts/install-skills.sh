@@ -88,12 +88,13 @@ if [ "$HOOKS_ONLY" -eq 1 ] && [ "$DO_TEST_GATE_HOOKS" -eq 0 ] && [ "$DO_REPORTIN
 fi
 
 if [ "$MODE" != uninstall ]; then
-  for f in scripts/{t3-autonomous-panel.py,t3-flow.py,t3-contribution.py,t3-coordinator-cleanup.py,t3-cross-repo.py,t3-insights.py,t3-kerrigan.py,t3-native-bridge.py,t3-peer-inquiry.py,t3-policy.py,t3-quality.py,t3-recommend.py,t3-reporting-guard.py,t3-retry.py,t3-sidebar.py,t3-standing.py,t3-test-gate.py,t3-test-scope.py,t3-visual-gate.py,t3-workflow-state.sh} scripts/{t3-autonomous-state,t3-standing-lib,t3-handoff,t3-handoff-thread,t3-delegate-dispatch}.sh \
+  for f in scripts/{t3-autonomous-panel.py,t3-autonomous-patrol.py,t3-flow.py,t3-contribution.py,t3-coordinator-cleanup.py,t3-cross-repo.py,t3-insights.py,t3-kerrigan.py,t3-native-bridge.py,t3-peer-inquiry.py,t3-policy.py,t3-quality.py,t3-recommend.py,t3-reporting-guard.py,t3-retry.py,t3-sidebar.py,t3-standing.py,t3-test-gate.py,t3-test-scope.py,t3-visual-gate.py,t3-workflow-state.sh} scripts/{t3-autonomous-state,t3-standing-lib,t3-handoff,t3-handoff-thread,t3-delegate-dispatch}.sh \
            model-settings/{panel,settings,batches,bridge,profiles,downgrade}.py \
            model-settings/web/{index.html,app.js,elements.js,i18n.js,style.css,profile-copy.js,profiles.js,profiles.css,ui-mode.js} \
            retry/{__init__,snapshots,store,panel}.py \
            retry/web/{index.html,style.css,app.js} \
            standing/{__init__,audit,authority,context,dossier,group_engine,location,registry,schema,store,worker_facts,workflow_subject}.py \
+           autonomous/{__init__,idle,patrol,pr_evidence}.py \
            autonomous_audit/{__init__,archive,confirmations,panel,sessions,view}.py \
            autonomous_audit/web/{app.js,audit.css,index.html} \
            webpanel/{__init__,loopback}.py \

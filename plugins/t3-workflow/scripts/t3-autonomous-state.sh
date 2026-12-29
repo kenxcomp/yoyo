@@ -2067,8 +2067,14 @@ write_offline_page() {
 
 # ---------------------------------------------------------------- CLI ----
 
-[ $# -ge 1 ] || die "usage: t3-autonomous-state.sh <path|status|show|enable|bind-schedule|evaluate-risk|record-decision|record-standing-decision|queue-pending|record-patrol|disable|report|panel> [args...]"
+[ $# -ge 1 ] || die "usage: t3-autonomous-state.sh <path|status|show|enable|bind-schedule|evaluate-risk|record-decision|record-standing-decision|queue-pending|record-patrol|patrol-check|resolve-pending|disable|report|panel> [args...]"
 CMD="$1"; shift
+
+# These two parse their own options and take their own locks.
+case "$CMD" in
+  patrol-check|resolve-pending)
+    exec python3 -I -B "$(dirname "$(self_path)")/t3-autonomous-patrol.py" "$CMD" "$@" ;;
+esac
 
 # Parse common + command-specific flags cleanly
 SCOPE_ARG=""

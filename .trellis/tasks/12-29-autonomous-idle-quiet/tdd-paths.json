@@ -1,0 +1,49 @@
+{
+ "implementation": [
+  "plugins/t3-workflow/autonomous/__init__.py",
+  "plugins/t3-workflow/autonomous/idle.py",
+  "plugins/t3-workflow/autonomous/pr_evidence.py",
+  "plugins/t3-workflow/autonomous/patrol.py",
+  "plugins/t3-workflow/autonomous/hints.py",
+  "plugins/t3-workflow/autonomous/session.py",
+  "plugins/t3-workflow/scripts/t3-autonomous-patrol.py",
+  "plugins/t3-workflow/scripts/t3-autonomous-state.sh",
+  "plugins/t3-workflow/scripts/t3-flow.py",
+  "plugins/t3-workflow/scripts/install-skills.sh",
+  "plugins/t3-workflow/communication/group_cli.py",
+  "plugins/t3-workflow/communication/groups.py",
+  "plugins/t3-workflow/communication/reconcile.py",
+  "plugins/t3-workflow/retirement/evidence.py",
+  "plugins/t3-workflow/retirement/preflight.py",
+  "plugins/t3-workflow/autonomous_audit/archive.py",
+  "plugins/t3-workflow/autonomous_audit/panel.py",
+  "plugins/t3-workflow/autonomous_audit/view.py",
+  "plugins/t3-workflow/autonomous_audit/web/app.js",
+  "plugins/t3-workflow/autonomous_audit/web/audit.css",
+  "plugins/t3-workflow/autonomous_audit/web/index.html",
+  "plugins/t3-workflow/references/autonomous-state.schema.json",
+  "plugins/t3-workflow/references/autonomous-mode-protocol.md",
+  "plugins/t3-workflow/references/standing-rules.md",
+  "plugins/t3-workflow/references/native-ui-bridge.md",
+  "plugins/t3-workflow/references/coordinator-cleanup.md",
+  "plugins/t3-workflow/skills/t3-autonomous-mode/SKILL.md",
+  "plugins/t3-workflow/skills/t3-branch-coordinator/SKILL.md",
+  "plugins/t3-workflow/skills/t3-branch-dispatcher/SKILL.md",
+  "plugins/t3-workflow/README.md",
+  "plugins/t3-workflow/README_CN.md"
+ ],
+ "unit": [
+  "plugins/t3-workflow/tests/test_patrol_unit.py",
+  "plugins/t3-workflow/tests/test_install.py",
+  "plugins/t3-workflow/tests/test_observation_isolation.py",
+  "plugins/t3-workflow/tests/test_autonomous_panel_web.mjs",
+  "plugins/t3-workflow/scripts/test-t3-autonomous-state.sh"
+ ],
+ "integration": [
+  "plugins/t3-workflow/tests/patrol_support.py",
+  "plugins/t3-workflow/tests/test_patrol_idle.py",
+  "plugins/t3-workflow/tests/test_patrol_resume.py",
+  "plugins/t3-workflow/tests/test_patrol_recovery.py",
+  "plugins/t3-workflow/tests/test_patrol_lifecycle.py"
+ ]
+}
