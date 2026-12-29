@@ -480,5 +480,116 @@
       ]
     },
     "open": []
+  },
+  {
+    "name": "corrections of both kinds share a suite",
+    "testGate": {
+      "failureHistory": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "task-full",
+          "exitCode": 2,
+          "durationMs": 50,
+          "failedAt": "2026-01-01T00:00:00Z",
+          "diagnosedAt": "2026-01-01T00:00:01Z",
+          "causeCategory": "invocation-error",
+          "summary": "Fixture",
+          "preventionHint": "Correct",
+          "correctedCommandHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "correctedTier": "task-full",
+          "gateRevision": 2,
+          "evidenceKind": "verification"
+        },
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "tier": "task-full",
+          "exitCode": 2,
+          "durationMs": 50,
+          "failedAt": "2026-01-01T00:00:00Z",
+          "diagnosedAt": "2026-01-01T00:00:01Z",
+          "causeCategory": "invocation-error",
+          "summary": "Fixture",
+          "preventionHint": "Correct",
+          "correctedCommandHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "correctedTier": "task-full",
+          "gateRevision": 4,
+          "evidenceKind": "build"
+        }
+      ],
+      "buildRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "tier": "task-full",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z",
+          "reason": "heavy-pattern"
+        }
+      ],
+      "verifiedFullRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "tier": "task-full",
+          "gateRevision": 3,
+          "recordedAt": "2026-01-01T00:00:04Z"
+        }
+      ]
+    },
+    "open": []
+  },
+  {
+    "name": "corrections of both kinds share a suite, build missing",
+    "testGate": {
+      "failureHistory": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "task-full",
+          "exitCode": 2,
+          "durationMs": 50,
+          "failedAt": "2026-01-01T00:00:00Z",
+          "diagnosedAt": "2026-01-01T00:00:01Z",
+          "causeCategory": "invocation-error",
+          "summary": "Fixture",
+          "preventionHint": "Correct",
+          "correctedCommandHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "correctedTier": "task-full",
+          "gateRevision": 2,
+          "evidenceKind": "verification"
+        },
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "tier": "task-full",
+          "exitCode": 2,
+          "durationMs": 50,
+          "failedAt": "2026-01-01T00:00:00Z",
+          "diagnosedAt": "2026-01-01T00:00:01Z",
+          "causeCategory": "invocation-error",
+          "summary": "Fixture",
+          "preventionHint": "Correct",
+          "correctedCommandHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "correctedTier": "task-full",
+          "gateRevision": 4,
+          "evidenceKind": "build"
+        }
+      ],
+      "buildRuns": [],
+      "verifiedFullRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "tier": "task-full",
+          "gateRevision": 3,
+          "recordedAt": "2026-01-01T00:00:04Z"
+        }
+      ]
+    },
+    "open": [
+      "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    ]
   }
 ]

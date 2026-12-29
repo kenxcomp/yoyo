@@ -6315,9 +6315,10 @@ cmd_verify_final_gate() {
           print "MISSING_VERIFIED_RUN\n";
           exit 0;
         }
+        # By kind and source, because the correction of a build says nothing about a test.
         my %edges;
         for my $p (@inv) {
-          my $src = $p->[1]{commandHash} // "";
+          my $src = $kind_of->($p->[1]) . ":" . ($p->[1]{commandHash} // "");
           push @{$edges{$src}}, $p;
         }
         for my $src (keys %edges) {
@@ -6345,7 +6346,7 @@ cmd_verify_final_gate() {
             $max_rev = $cr if defined($cr) && (!defined($max_rev) || $cr > $max_rev);
             my $ct = $fts_of->($cur);
             $max_ts = $ct if $ct gt $max_ts;
-            my @nexts = grep { $cmp_ord->($_->[1], $_->[0], $cur, $cur_i) > 0 } @{$edges{$tgt} || []};
+            my @nexts = grep { $cmp_ord->($_->[1], $_->[0], $cur, $cur_i) > 0 } @{$edges{"$kind:$tgt"} || []};
             if (!@nexts) {
               if ($vis{$tgt}) { print "INVOCATION_CHAIN_CYCLE\n"; exit 0; }
               push @obs, { suite => $tgt, kind => $kind, tier => $req_tier, rev => $max_rev, ts => $max_ts };

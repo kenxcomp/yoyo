@@ -914,10 +914,11 @@ def resolve_unsatisfied_obligations(tg, head_sha):
     inv_records = [(idx, f) for idx, f in failures if f.get("causeCategory") == "invocation-error"]
     real_records = [(idx, f) for idx, f in failures if f.get("causeCategory") not in CODE_DEFECT_CAUSES and f.get("causeCategory") != "invocation-error"]
 
-    # Map source hash -> list of invocation-error records sorted chronologically
+    # Map (source hash, evidence kind) -> list of invocation-error records sorted chronologically. A command can change
+    # its kind with the policy, and the correction of a build says nothing about a test.
     edges_by_src = {}
     for idx, f in inv_records:
-        src = f.get("commandHash") or ""
+        src = (f.get("commandHash") or "", build_evidence.failure_kind(f))
         edges_by_src.setdefault(src, []).append((idx, f))
     for src in edges_by_src:
         edges_by_src[src].sort(key=lambda pair: _order_key(pair[1], pair[0]))
@@ -956,7 +957,7 @@ def resolve_unsatisfied_obligations(tg, head_sha):
 
             # Follow a newer outgoing invocation-error edge from tgt_hash if one exists
             next_candidates = [
-                pair for pair in edges_by_src.get(tgt_hash, [])
+                pair for pair in edges_by_src.get((tgt_hash, build_evidence.failure_kind(start_rec)), [])
                 if _order_key(pair[1], pair[0]) > _order_key(cur_rec, cur_idx)
             ]
             if not next_candidates:
