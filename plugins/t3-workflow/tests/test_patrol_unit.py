@@ -3,7 +3,7 @@ import json
 import re
 import time
 
-from sidebar_support import LEAD, ROOT, TASK, SidebarFixture
+from sidebar_support import DISPATCHER, LEAD, ROOT, TASK, SidebarFixture
 
 from autonomous import hints, idle, patrol, pr_evidence, session
 from autonomous_audit import archive, view
@@ -222,6 +222,18 @@ class Snapshot(PatrolFixture):
         found = self.scan()
         self.assertIsNone(found.counts["openTasks"])
         self.assertEqual(found.reasons[0], session.reason("flow_unreadable", "openTasks", TASK))
+
+    def test_only_a_rejected_launch_may_lack_its_flow_record(self):
+        self.submit(self.gid, "launch", "task.launch", transportMode="local-v2", payload=self.launch_payload())
+        self.claim(self.gid, "launch")
+        self.flow("group", "complete", "--group", self.gid, "--command", "launch", "--dispatcher", DISPATCHER,
+                  "--epoch", 1, "--status", "rejected", "--no-send")
+        self.assertEqual((self.scan().counts["openTasks"], self.scan().reasons), (0, []))
+        group = self.group()
+        group["tasks"][TASK]["status"] = "completed"
+        found = idle.scan(self.repo, group, self.data())
+        self.assertIsNone(found.counts["openTasks"])
+        self.assertEqual(found.reasons, [session.reason("flow_unreadable", "openTasks", TASK)])
 
 
 class CheckTable(PatrolFixture):
