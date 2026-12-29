@@ -3,7 +3,7 @@
 A pass of a pure heavy build is stored in `testGate.buildRuns` and nowhere else. A reader of `verifiedFullRuns`
 therefore never takes a build for a test, also when it does not know builds.
 """
-BUILD, VERIFICATION = "build", "verification"
+from policy import BUILD, VERIFICATION
 
 
 def failure_kind(record):

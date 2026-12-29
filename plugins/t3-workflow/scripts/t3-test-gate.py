@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 
 from communication.contracts import encode
 from observability.quality import record_quality
-from policy import build_evidence, invocation_error, stale_run, test_gate
+from policy import BUILD, VERIFICATION, invocation_error, test_gate
 
 BLOCK_EXIT_CODE = 42
 
@@ -64,7 +64,7 @@ def _emit_quality(ctx, *, event_id, outcome, scope=None, duration_ms=None, failu
 
 def _metrics_context(result):
     """The context for a quality event. A build is no test run, so it has none."""
-    return None if result.get("evidenceKind") == build_evidence.BUILD else result.get("context")
+    return None if result.get("evidenceKind") == BUILD else result.get("context")
 
 
 def _safe_event_id(prefix, *parts):
@@ -179,7 +179,7 @@ def cmd_hook(args):
 def cmd_check(args):
     cmd_str, _ = _command_from_args(args)
     result = test_gate.evaluate_command(cmd_str, args.cwd)
-    public = {"heavyReason": None, "evidenceKind": build_evidence.VERIFICATION,
+    public = {"heavyReason": None, "evidenceKind": VERIFICATION,
               **{k: v for k, v in result.items() if k not in ("context", "buildSegments")}}
     if not result["allowed"]:
         ctx = result.get("context")
@@ -213,6 +213,7 @@ def _is_attached(cwd, run_id, pgid, system, checkpoint):
 
 def _end_of_cancelled_run(cwd, run_id, exit_code, system):
     """Help to close a run with an intent, and tell the caller that its command gave no result."""
+    from policy import stale_run
     # The canceller knows whether its second signal was needed, so it gets a moment to write the record itself.
     outcome = stale_run.KILLED if exit_code == -signal.SIGKILL else stale_run.TERMINATED
     is_closed = stale_run.close_run(cwd, run_id, system=system, outcome=outcome, grace=2.0)
@@ -287,7 +288,7 @@ def cmd_run(args, *, system=None, checkpoint=None):
         # The evidence belongs to the executed command, also when a leading `cd` was the segment that was reported.
         decision = test_gate.decide_segment(final_spec["segment"], final_spec["argv"], ctx["policy"])
         evidence = {"evidence_kind": decision.evidence_kind, "heavy_reason": decision.heavy_reason}
-        if decision.evidence_kind == build_evidence.BUILD:
+        if decision.evidence_kind == BUILD:
             metrics = None
 
     run_id = None
@@ -520,6 +521,7 @@ def cmd_abort_run(args):
 
 
 def cmd_record_full_failure(args):
+    from policy import build_evidence
     ctx = test_gate.discover_context(args.cwd)
     res = test_gate.record_full_failure(
         args.cwd,
@@ -528,7 +530,7 @@ def cmd_record_full_failure(args):
         exit_code=args.exit_code,
         duration_ms=args.duration_ms,
     )
-    if ctx and build_evidence.failure_kind(res["pendingFailureDiagnosis"]) != build_evidence.BUILD:
+    if ctx and build_evidence.failure_kind(res["pendingFailureDiagnosis"]) != BUILD:
         _emit_quality(
             ctx,
             event_id=_safe_event_id("fail", res["pendingFailureDiagnosis"]["headSha"], args.tier, time.time_ns()),
@@ -541,6 +543,7 @@ def cmd_record_full_failure(args):
 
 
 def cmd_record_failure_cause(args):
+    from policy import build_evidence
     ctx = test_gate.discover_context(args.cwd)
     res = test_gate.record_failure_cause(
         args.cwd,
@@ -552,7 +555,7 @@ def cmd_record_failure_cause(args):
         evidence_file=args.evidence_file,
         original_command=args.original_command,
     )
-    if ctx and build_evidence.failure_kind(res["record"]) != build_evidence.BUILD:
+    if ctx and build_evidence.failure_kind(res["record"]) != BUILD:
         _emit_quality(
             ctx,
             event_id=_safe_event_id("diag", res["record"]["headSha"], args.category, time.time_ns()),

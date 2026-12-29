@@ -20,7 +20,9 @@ from uuid import uuid4
 
 from communication.contracts import ROOT, decode, encode, require
 from communication.state import common, git, project_key
-from policy import build_evidence, heavy_build, invocation_error, pause_fence, process_identity, stale_run
+# The hook loads this module for each Bash call of an agent, so the modules that only a build, a managed run or a pause
+# needs are imported in the functions that use them.
+from policy import BUILD, VERIFICATION, invocation_error
 
 TIERS = ("non-test", "focused", "task-full", "repo-wide")
 TIER_RANK = {name: idx for idx, name in enumerate(TIERS)}
@@ -2052,10 +2054,15 @@ def decide_segment(raw_segment, tokens, policy):
     """The one decision about a command for hook, check, run, unlock, failure capture and correction."""
     text, words = _command_text(raw_segment), _executable_words(tokens)
     tier, framework, count, hint = classify_segment(text, tokens, policy)
-    decided = Decision(tier, framework, count, hint, None, build_evidence.VERIFICATION)
+    decided = Decision(tier, framework, count, hint, None, VERIFICATION)
     # `run` decides about its inner command itself, so a pattern must not match that text here.
     if not tokens or _is_managed_cli(words):
         return decided
+    # Only these commands can be heavy. The others end here, without the module.
+    if not (words and os.path.basename(words[0]).lower() == "xcodebuild"
+            or policy.get("heavyBuildPatterns") or policy.get("releaseBuildPatterns")):
+        return decided
+    from policy import heavy_build
     heavy = heavy_build.recognize(text, words, policy)
     if heavy.reason is None:
         return decided
@@ -2074,7 +2081,7 @@ def decide_segment(raw_segment, tokens, policy):
     if framework != "policy-allow" and TIER_RANK[tier] < TIER_RANK["task-full"]:
         tier = "task-full"
     return Decision(tier, framework, count, hint, heavy.reason,
-                    build_evidence.VERIFICATION if is_test else build_evidence.BUILD)
+                    VERIFICATION if is_test else BUILD)
 
 
 def read_command(command, cwd, ctx, option=None):
@@ -2093,8 +2100,8 @@ def read_command(command, cwd, ctx, option=None):
         return (full or found)[0]
     require(option is None, f"AMBIGUOUS_COMMAND: {option} must name one command, and this text has {len(full or found)} "
                             "that count. Pass only the test or build that you mean, without the others")
-    is_build = full and all(row[2] == build_evidence.BUILD for row in full)
-    return command_hash(command), None, build_evidence.BUILD if is_build else build_evidence.VERIFICATION
+    is_build = full and all(row[2] == BUILD for row in full)
+    return command_hash(command), None, BUILD if is_build else VERIFICATION
 
 
 def _managed_arguments(raw_segment, suite_key, root, cwd, start):
@@ -2572,12 +2579,13 @@ def _lease_valid(tg, head_sha):
 
 
 def _already_verified(tg, head_sha, tier, suite_key=None, *, target_command_suite_key=None, target_command_tier=None,
-                      evidence_kind=build_evidence.VERIFICATION):
+                      evidence_kind=VERIFICATION):
     """Per-(HEAD, canonical suiteKey) dedup with I-26 unified failure-obligation bypass.
     Delegates directly to resolve_unsatisfied_obligations so unrelated repo-wide passes never block
     re-running a suite that satisfies an unsatisfied failure obligation on current HEAD. An obligation that a pass of
     this kind cannot settle is no reason to repeat it.
     """
+    from policy import build_evidence
     from policy.invocation_error import needs_repo_wide_unlock, suite_satisfies_unsatisfied_obligation
 
     if suite_key and suite_satisfies_unsatisfied_obligation(tg, head_sha, suite_key, evidence_kind):
@@ -2588,7 +2596,7 @@ def _already_verified(tg, head_sha, tier, suite_key=None, *, target_command_suit
         return None
 
     # Only the same build repeats a build. No other pass stands for it, and it stands for no test.
-    if evidence_kind == build_evidence.BUILD:
+    if evidence_kind == BUILD:
         return build_evidence.passed_build(tg, head_sha, suite_key or target_command_suite_key)
 
     for rec in reversed(tg.get("verifiedFullRuns") or []):
@@ -2653,6 +2661,8 @@ def _evaluate_segment_in_ctx(cwd, start, raw_seg, tokens, ctx, env_overrides=Non
     if tier in ("non-test", "focused"):
         return dict(base_res, allowed=True, code="ALLOWED_" + tier.upper().replace("-", "_"), reason="Allowed.")
 
+    if heavy:
+        from policy import heavy_build
     if ctx["role"] == "child-delegate" and heavy:
         return dict(
             base_res,
@@ -2700,7 +2710,7 @@ def _evaluate_segment_in_ctx(cwd, start, raw_seg, tokens, ctx, env_overrides=Non
             code="ALREADY_VERIFIED_FOR_HEAD",
             reason=(
                 f"HEAD {head[:12]} already passed this {prev['tier']} "
-                f"{'build' if decision.evidence_kind == build_evidence.BUILD else 'suite'} at {prev['recordedAt']} "
+                f"{'build' if decision.evidence_kind == BUILD else 'suite'} at {prev['recordedAt']} "
                 f"({prev['durationMs']}ms). Reuse existing evidence instead of re-running on unchanged HEAD."
             ),
             hint="Cite the recorded verification evidence for this HEAD, run a different required suite, or commit new changes before re-verifying.",
@@ -2987,6 +2997,7 @@ def _admit(cwd, evaluate, *, system=None, checkpoint=None):
     """Write what `evaluate(ctx, tg)` admits. An older run that is its only obstacle is ended first, outside the CAS.
 
     `evaluate` names that run with Unchanged(OlderRun). It is then asked once more, with the state after the end."""
+    from policy import pause_fence, stale_run
     notify = checkpoint or (lambda name: None)
     is_first = True
     # A resumed task starts nothing before the pause of its last report is finished.
@@ -3063,6 +3074,7 @@ def _verify_cr_final_gate(ctx, *, cr_base=None, allow_superseded_run=False):
 
 def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl_seconds=0, cr_base=None, target_command=None,
                  system=None, checkpoint=None):
+    from policy import stale_run
     require(purpose in ("stage3-final", "stage2-final", "direct-final", "standard-final"), "invalid unlock purpose")
     require(isinstance(reason, str) and reason.strip(), "non-empty --reason is required")
     require(type(max_runs) is int and 1 <= max_runs <= 10, "--max-runs must be 1..10")
@@ -3098,7 +3110,7 @@ def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl
             )
             tgt_skey = None
             tgt_tier = None
-            tgt_kind = build_evidence.VERIFICATION
+            tgt_kind = VERIFICATION
             if isinstance(target_command, str) and target_command.strip():
                 tgt_skey, tgt_tier, tgt_kind = read_command(target_command, cwd, ctx, "--target-command")
             prev_rw = _already_verified(
@@ -3159,6 +3171,7 @@ def grant_override(cwd, *, reason, allow_repo_wide=False, allow_planning_baselin
                    system=None, checkpoint=None):
     require(isinstance(reason, str) and reason.strip(), "non-empty --reason is required for override")
     require(type(runs) is int and 1 <= runs <= 5, "override runs must be 1..5")
+    from policy import stale_run
 
     def _apply(ctx, tg):
         head = ctx["info"]["head"]
@@ -3209,8 +3222,9 @@ def grant_override(cwd, *, reason, allow_repo_wide=False, allow_planning_baselin
 
 
 def claim_active_run(cwd, *, command, tier, suite_key, pid=None, pgid=0, expected_stage=None,
-                     evidence_kind=build_evidence.VERIFICATION, system=None, checkpoint=None):
+                     evidence_kind=VERIFICATION, system=None, checkpoint=None):
     """Internal atomic activeRun claim under flock. A live run of this HEAD refuses, one of another HEAD is ended first."""
+    from policy import process_identity, stale_run
     require(tier in TIERS, "invalid run tier")
     owner_pid = int(pid) if pid is not None else os.getpid()
     require(owner_pid > 0, "valid pid required")
@@ -3267,6 +3281,7 @@ def claim_active_run(cwd, *, command, tier, suite_key, pid=None, pgid=0, expecte
 
 def update_active_run_pgid(cwd, *, run_id, pgid, system=None, before_save=None):
     """Attach the process group of the waiting launcher to the activeRun. Without True, the command must not start."""
+    from policy import process_identity
     if not isinstance(pgid, int) or pgid <= 0:
         return False
     # Without an identity the run is allowed, and no other process ever signals it.
@@ -3314,6 +3329,7 @@ def _unverified_run(ar, reason):
 
 def abort_active_run(cwd, *, run_id=None, kill_alive=False, seconds=None, system=None, checkpoint=None):
     """Clear a run whose processes are proven gone and revoke the lease. With kill_alive, end an owned run before."""
+    from policy import stale_run
     ctx = _require_host_context(cwd)
     gate = stale_run.Gate(ctx["info"]["worktreeRoot"], stale_run.CANCEL_SECONDS if seconds is None else seconds,
                           system, checkpoint)
@@ -3324,6 +3340,7 @@ def abort_active_run(cwd, *, run_id=None, kill_alive=False, seconds=None, system
 
 
 def _abort(gate, run_id, kill_alive):
+    from policy import process_identity, stale_run
     tg = gate.read() or {}
     ar, lease = tg.get("activeRun"), tg.get("lease")
     require(isinstance(ar, dict), "no activeRun to abort")
@@ -3375,7 +3392,7 @@ def settle_active_run(
     spawn_failure_kind=None,
     pre_exec_usage_rejected=None,
     output_evidence_digest=None,
-    evidence_kind=build_evidence.VERIFICATION,
+    evidence_kind=VERIFICATION,
     heavy_reason=None,
     before_save=None,
 ):
@@ -3386,6 +3403,7 @@ def settle_active_run(
     Passing final-gate runs (including focused suites and --final-check commands) persist
     verification evidence in verifiedFullRuns so delivery checks work for small/focused tasks too.
     """
+    from policy import build_evidence, stale_run
     require(isinstance(run_id, str) and run_id.strip(), "run_id required")
     require(type(duration_ms) is int and duration_ms >= 0, "duration_ms must be non-negative int")
     require(type(exit_code) is int, "exit_code must be int")
@@ -3539,6 +3557,7 @@ def record_failure_cause(
     require(isinstance(prevention_hint, str) and prevention_hint.strip(), "non-empty --prevention is required")
 
     def _classify_corrected(ctx, raw_cmd, source_hash, source_tier, tg, head, *, replace_idx=None, candidate_base=None):
+        from policy import build_evidence
         from policy.invocation_error import TIER_RANK, resolve_unsatisfied_obligations
 
         require(

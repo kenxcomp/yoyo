@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 
-from policy import build_evidence
+from policy import BUILD, VERIFICATION
 
 TIER_ORDER = ("non-test", "focused", "task-full", "repo-wide")
 TIER_RANK = {name: idx for idx, name in enumerate(TIER_ORDER)}
@@ -934,6 +934,7 @@ def resolve_unsatisfied_obligations(tg, head_sha):
       1) Acyclic invocation-error chain terminal targets (with max requiredTier, terminal correctedTier, max rev/ts)
       2) Every unrecovered non-invocation-error real failure (including intermediate chain nodes)
     """
+    from policy import build_evidence
     failures = [
         (idx, f) for idx, f in enumerate(tg.get("failureHistory") or [])
         if isinstance(f, dict) and f.get("headSha") == head_sha
@@ -1050,7 +1051,7 @@ def resolve_unsatisfied_obligations(tg, head_sha):
 
     passes = {
         kind: [r for r in build_evidence.passes_for(tg, kind) if isinstance(r, dict) and r.get("headSha") == head_sha]
-        for kind in (build_evidence.BUILD, build_evidence.VERIFICATION)
+        for kind in (BUILD, VERIFICATION)
     }
     unsatisfied = [
         ob for ob in merged.values()
@@ -1061,6 +1062,7 @@ def resolve_unsatisfied_obligations(tg, head_sha):
 
 def suite_satisfies_unsatisfied_obligation(tg, head_sha, suite_key, evidence_kind):
     """Whether a pass of this kind for this suite can settle an open obligation."""
+    from policy import build_evidence
     if not suite_key:
         return False
     res = resolve_unsatisfied_obligations(tg, head_sha)
@@ -1071,6 +1073,7 @@ def suite_satisfies_unsatisfied_obligation(tg, head_sha, suite_key, evidence_kin
 
 
 def needs_repo_wide_unlock(tg, head_sha, evidence_kind, *, target_suite_key=None, target_tier=None):
+    from policy import build_evidence
     res = resolve_unsatisfied_obligations(tg, head_sha)
     if res["codeDefects"] or res["cycleError"]:
         return False
