@@ -734,7 +734,8 @@ class NewerState(support.GateFixture, unittest.TestCase):
                     self.git("reset", "--keep", new_head)
 
         with support.host_environment(self):
-            result = stale_run.cancel_run(self.host_wt, active["runId"], "newer-state", checkpoint=checkpoint)
+            result = stale_run.cancel_run(self.host_wt, active["runId"], "newer-state", checkpoint=checkpoint,
+                                          system=support.CheckpointClock())
         self.assertEqual(result["status"], "cancelled")
         self.assertTrue(replacement)
         self.assertEqual(support.read_gate(self.host_wt)["lease"], replacement[0])

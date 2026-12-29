@@ -315,7 +315,8 @@ class Cancellation(CancellationFixture):
                 os.kill(pids[0], signal.SIGTERM)
                 runner.communicate(timeout=10)
 
-        self.assertEqual(self.cancel(active, checkpoint=checkpoint)["status"], "settled")
+        self.assertEqual(self.cancel(active, checkpoint=checkpoint, system=support.CheckpointClock())["status"],
+                         "settled")
         state = self.status()
         self.assertFalse(state.get("cancelledRuns"))
         self.assertIsNotNone(state["pendingFailureDiagnosis"])
@@ -363,7 +364,8 @@ class Cancellation(CancellationFixture):
             if name == "intent-written" and not second:
                 second.append(self.cancel(active))
 
-        self.assertEqual(self.cancel(active, checkpoint=checkpoint)["status"], "cancelled")
+        self.assertEqual(self.cancel(active, checkpoint=checkpoint, system=support.CheckpointClock())["status"],
+                         "cancelled")
         self.assertTrue(second)
         runner.communicate(timeout=10)
         self.assert_record(active)
