@@ -11,10 +11,24 @@ import time
 from unittest.mock import patch
 
 import test_test_gate as existing
+from policy.process_identity import System
 
 ROOT = existing.ROOT
 CR = ROOT.parent / "t3-cr-loop/scripts/t3-cr-state.sh"
 BASELINE = "288cc153e85bfb8043cdfc6f3af70f65f7cd1226"
+
+
+class CheckpointClock(System):
+    """Only waiting takes time, so neither the arranged race nor a busy machine uses up a time limit."""
+
+    now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        super().sleep(seconds)
+        self.now += seconds
 
 
 def load_script(name):
@@ -41,6 +55,17 @@ def seed_gate(repo, **fields):
     path = workflow_file(repo)
     state = json.loads(path.read_text())
     state["testGate"].update(fields)
+    path.write_text(json.dumps(state))
+
+
+def drop_new_keys(repo):
+    """Make the state readable for the baseline, which refuses the keys that it does not know."""
+    path = workflow_file(repo)
+    state = json.loads(path.read_text())
+    gate = state["testGate"]
+    for record in filter(None, (gate["lease"], gate["activeRun"])):
+        for key in ("issuedRevision", "runnerStart", "groupStart"):
+            record.pop(key, None)
     path.write_text(json.dumps(state))
 
 

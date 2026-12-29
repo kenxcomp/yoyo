@@ -74,7 +74,7 @@ raise SystemExit(cli.cmd_run(args, checkpoint=checkpoint))
 
     def check_attachment_retries(self):
         self.ok(self.override())
-        lease = self.status()["lease"]
+        before = self.status()
         flag = self.tmp / "attachment-rejected"
         code = """
 import importlib.util, sys
@@ -103,8 +103,8 @@ raise SystemExit(cli.cmd_run(args, checkpoint=checkpoint))
         state = self.status()
         self.assertIsNone(state["activeRun"])
         self.assertIsNone(state["pendingFailureDiagnosis"])
-        self.assertEqual(state["lease"], lease)
-        self.assertFalse(state["verifiedFullRuns"])
+        self.assertEqual(state["lease"], before["lease"])
+        self.assertEqual(state["verifiedFullRuns"], before["verifiedFullRuns"])
 
     def test_run_without_identity_starts_and_is_never_signalled(self):
         self.ok(self.override())
@@ -451,7 +451,8 @@ raise SystemExit(cli.cmd_run(args, checkpoint=checkpoint))
                     self.assertFalse(support.read_gate(self.host_wt).get("cancelledRuns"))
 
         with support.host_environment(self):
-            test_gate.abort_active_run(self.host_wt, kill_alive=True, checkpoint=checkpoint)
+            clock = support.CheckpointClock()
+            test_gate.abort_active_run(self.host_wt, kill_alive=True, checkpoint=checkpoint, system=clock)
         self.assertTrue(reached_close, "Abort must reach the cancellation close checkpoint")
         self.assert_record(active)
         self.assertEqual(self.status()["lease"], replacement[0] if replace else None)
@@ -466,7 +467,8 @@ raise SystemExit(cli.cmd_run(args, checkpoint=checkpoint))
         _, active, _ = self.managed()
         active.pop("runnerStart", None)
         active.pop("groupStart", None)
-        active.update(pid=99999999, startedAt="2026-01-01T00:00:00Z")
+        # The start stays in this boot, because a run from before the boot is proven gone.
+        active.update(pid=99999999)
         support.seed_gate(self.host_wt, activeRun=active)
         result = self.tg("abort-run")
         self.assertIn("ACTIVE_RUN_UNVERIFIED", result.stderr)

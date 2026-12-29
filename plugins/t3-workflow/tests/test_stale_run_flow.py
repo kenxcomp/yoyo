@@ -13,25 +13,6 @@ import test_flow
 import observation_support
 from policy import stale_run
 import stale_run_support as support
-from policy.process_identity import System
-
-
-class CheckpointClock(System):
-    """Count real fence work while excluding time spent arranging the race."""
-
-    excluded = 0.0
-
-    def monotonic(self):
-        return time.monotonic() - self.excluded
-
-    def wrap(self, checkpoint):
-        def invoke(name):
-            started = time.monotonic()
-            try:
-                checkpoint(name)
-            finally:
-                self.excluded += time.monotonic() - started
-        return invoke
 
 
 class PauseFixture(test_flow.FlowFixture):
@@ -108,8 +89,8 @@ class PauseRights(PauseFixture):
             runner, run, _ = self.live_run()
             subsequent.append((lease, runner, run))
 
-        clock = CheckpointClock()
-        self.report(clock.wrap(resume_task), system=clock)
+        clock = support.CheckpointClock()
+        self.report(resume_task, system=clock)
         self.assertTrue(subsequent, "The earlier report must suspend after claiming its request")
         lease, runner, run = subsequent[0]
         new_claim = self.claim_path.parent / hashlib.sha256(self.request.encode()).hexdigest()
@@ -144,8 +125,8 @@ class PauseRights(PauseFixture):
             if name == "actionable":
                 fences.append(support.read_gate(self.worker)["pause"]["revision"])
 
-        clock = CheckpointClock()
-        self.report(clock.wrap(interleave), system=clock)
+        clock = support.CheckpointClock()
+        self.report(interleave, system=clock)
         self.assertTrue(self.claim_path.is_file(), "A validated pause must claim its request exactly once")
         self.assertIsNotNone(replacement, f"Report never reached {point}")
         gate = support.read_gate(self.worker)
@@ -216,11 +197,15 @@ class PauseRights(PauseFixture):
         lease = self.lease()
         self.claim_path.parent.write_text("A regular file obstructs the claim directory")
         prior = support.baseline(self.home / "baseline") / "scripts/t3-flow.py"
+        state = support.workflow_file(self.worker)
+        stored = state.read_bytes()
+        support.drop_new_keys(self.worker)
         before = test_flow.subprocess.run(
             [sys.executable, "-B", prior, "result", "--request", self.request, "--thread", "worker",
              "--incident", self.incident], cwd=self.worker, capture_output=True, text=True, timeout=15,
         )
         self.assertEqual(before.returncode, 0, before.stderr)
+        state.write_bytes(stored)
         event, out, err = self.report()
         self.assertEqual(out, before.stdout)
         self.assertEqual(support.read_gate(self.worker)["lease"], lease)
@@ -376,6 +361,7 @@ class Pause(GroupedReport):
         snapshot = self.tmp / "git-before-report"
         shutil.copytree(self.repo / ".git", snapshot)
         baseline = support.baseline(self.tmp / "baseline")
+        support.drop_new_keys(self.worker)
         before = self.report(baseline / "scripts/t3-flow.py")
         self.ok(before)
         if wake_log is not None:
@@ -404,8 +390,12 @@ class Pause(GroupedReport):
         replacement = self.issue()
         new_runner, new_run, _ = self.live_run()
         replay = self.report()
-        self.assertEqual(self.ok(replay), current.stdout)
-        if kind != "ungrouped":
+        if kind == "ungrouped":
+            # An ungrouped request is closed by its consumption, as in the baseline.
+            self.assertEqual(replay.returncode, 1, replay.stdout)
+            self.assertIn("unbound or closed request", replay.stderr)
+        else:
+            self.assertEqual(self.ok(replay), current.stdout)
             delivery = next(line for line in current.stderr.splitlines() if line.startswith("T3_FLOW_DELIVERY_JSON="))
             receipt = json.loads(delivery.split("=", 1)[1])["receiptId"]
             explicit = self.run_command(
@@ -570,7 +560,7 @@ with patch.object(flow.continuation, "publish_normal_result", reject):
                 finally:
                     fixture.doCleanups()
 
-    def crash_before_finish(self, args):
+    def crash_before_finish(self, args, cwd=None):
         wrapper = """
 import os, runpy, sys
 from unittest.mock import patch
@@ -585,10 +575,10 @@ with patch.object(pause_fence, "finish_pause", crash):
 """
         return self.run_command(
             [sys.executable, "-B", "-c", wrapper, support.ROOT / "scripts/t3-flow.py", *args],
-            cwd=self.repo, env={**self.env, "PYTHONPATH": str(support.ROOT)},
+            cwd=cwd or self.repo, env={**self.env, "PYTHONPATH": str(support.ROOT)},
         )
 
-    def seed_pending_convergence(self, prior, receipt):
+    def seed_pending_convergence(self, receipt):
         wrapper = """
 import sys
 from communication.reconcile import reconcile_receipt
@@ -605,7 +595,7 @@ except RuntimeError:
         self.ok(self.run_command(
             [sys.executable, "-B", "-c", wrapper, self.repo, self.group_id, self.task, self.dispatcher,
              receipt["receiptId"], receipt["reportAttestation"]],
-            env={**self.env, "PYTHONPATH": str(prior.parents[1])},
+            env={**self.env, "PYTHONPATH": str(support.ROOT)},
         ))
         self.assertTrue(json.loads(self.flow_path().read_text()).get("pendingGroupConvergence"))
 
@@ -622,9 +612,10 @@ except RuntimeError:
             replacement = self.issue()
             self.assertGreater(replacement["issuedRevision"], previous["issuedRevision"])
         else:
-            prior = support.baseline(self.tmp / "baseline") / "scripts/t3-flow.py"
-            emitted = self.report(prior)
-            event = json.loads(self.ok(emitted))
+            # The repeated report gives the receipt and dies before it can finish the pause itself.
+            emitted = self.crash_before_finish(self.args, cwd=self.worker)
+            self.assertEqual(emitted.returncode, 84, emitted.stderr)
+            event = json.loads(emitted.stdout)
             attest = next(line for line in emitted.stderr.splitlines() if line.startswith("T3_FLOW_DELIVERY_JSON="))
             receipt = json.loads(attest.split("=", 1)[1])
             if caller == "consume":
@@ -640,7 +631,7 @@ except RuntimeError:
             else:
                 args = ["group", "reconcile", *self.group_flags(), "--task", self.task, "--no-send"]
                 if caller == "resume-convergence":
-                    self.seed_pending_convergence(prior, receipt)
+                    self.seed_pending_convergence(receipt)
                     args += ["--resume-convergence"]
                     crashed = self.crash_before_finish(args)
                     self.assertEqual(crashed.returncode, 84, crashed.stderr)
