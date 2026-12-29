@@ -48,21 +48,22 @@ class Closing(PatrolFixture, RetirementFixture):
         self.boot()
         close = [sys.executable, "-B", SCRIPTS / "t3-flow.py", "group", "close",
                  "--group", self.gid, "--lead", self.lead]
+        force = ["--force", "--reason", "The branch ends"]
         body = self.reading(self.observe())
         with self.barrier(body) as finish:
-            child = self.group_lock_barrier("t3-flow.py", *close[3:], "--force")
+            child = self.lock_barrier(self.group_path.with_suffix(".lock"), "t3-flow.py", *close[3:], *force)
             child.release_child()
             self.action(self.json_output(finish()), "pause")
             result = child.finish(released=True)
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn("disable", result.stderr)
-        for flags in ([], ["--force"]):
+        for flags in ([], force):
             with self.subTest(force=bool(flags)):
                 out = self.run_cli([*close, *flags])
                 self.assertNotEqual(out.returncode, 0, out.stdout)
                 self.assertIn("disable", out.stderr)
         self.disable()
-        self.json_output(self.run_cli([*close, "--force"]))
+        self.json_output(self.run_cli([*close, *force]))
 
         self.boot()
         body = self.reading(self.observe())
@@ -199,7 +200,7 @@ class Records(PatrolFixture):
                 before = [path.read_bytes() for path in files]
                 if status == "live":
                     self.assertEqual(self.auto("status", *self.slot).get("PATROL_STATE"), "active")
-                    self.assertEqual(self.json_output(self.auto_raw("show", *self.slot))["PATROL_STATE"], "active")
+                    self.assertEqual(self.show_record(*self.slot)["PATROL_STATE"], "active")
                 with self.serve("--session", self.sid) as url:
                     state = self.api(url)
                     self.assertEqual(state["session"].get("patrolState"), "active")

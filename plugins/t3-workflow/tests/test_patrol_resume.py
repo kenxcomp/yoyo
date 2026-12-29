@@ -3,14 +3,14 @@ import json
 import os
 import sys
 
-from patrol_support import DISPATCHER, OTHER, SCRIPTS, PatrolFixture, call
+from patrol_support import BRANCH, DISPATCHER, OTHER, SCRIPTS, PatrolFixture, call
 
 
 class Hints(PatrolFixture):
     def test_submit_forms_and_identities(self):
         self.boot(dispatcher=None)
         self.pause()
-        self.finished_flow()
+        self.task_row("finished", branch=BRANCH)
         for form, submit in (("--file", self.submit_cli), ("--decision", self.submit_decision)):
             for stdin in (False, True):
                 with self.subTest(form=form, stdin=stdin):
@@ -112,6 +112,7 @@ class Hints(PatrolFixture):
         shim.chmod(0o700)
         os.environ.update(PATROL_TEST_LOCK=str(self.session_lock), PATROL_TEST_SEEN=str(seen))
         queue = self.queue()
+        self.assertIn("PATROL_HINT_JSON", queue)
         hint = json.loads(queue["PATROL_HINT_JSON"])
         self.action(hint, "settle")
         self.assertEqual(hint["operationId"], out["operationId"])
@@ -125,7 +126,7 @@ class Hints(PatrolFixture):
                 standalone = self.auto(name, "--coordinator", "standalone", *scopes)
                 self.assertEqual(standalone["PATROL_STATE"], "active")
                 self.assertNotIn("PATROL_OPERATION", standalone)
-        standalone = self.json_output(self.auto_raw("show", "--coordinator", "standalone"))
+        standalone = self.show_record("--coordinator", "standalone")
         self.assertEqual(standalone["PATROL_STATE"], "active")
 
 
@@ -206,13 +207,13 @@ class Races(PatrolFixture):
         paused = self.pause()
         check = self.observe()
         body = self.reading(check)
-        child = self.group_lock_barrier("t3-autonomous-patrol.py", "patrol-check", *self.slot,
-                                        "--lead", self.lead, "--file", self.file(body))
+        child = self.lock_barrier(self.session_lock, "t3-autonomous-patrol.py", "patrol-check", *self.slot,
+                                  "--lead", self.lead, "--file", self.file(body))
         self.assert_worker_wake(self.worker_result(request))
         out = self.json_output(child.finish())
         if out["action"] == "observe":
             out = self.check(self.reading(out))
-        self.assertEqual(self.state()["patrolOperation"]["id"], paused["operationId"])
+        self.assertEqual(self.state().get("patrolOperation", {}).get("id"), paused["operationId"])
         self.resume(out)
 
     def test_late_enable_and_old_answers(self):
@@ -251,6 +252,8 @@ class Races(PatrolFixture):
                         self.publish_url(OTHER)
                     else:
                         self.reconcile_publication(request, OTHER)
+                        # The milestone of the publication is open work until its delivery is acknowledged.
+                        self.acknowledge("notification.deliver")
                     observe = self.action(self.settle(out, fact), "observe")
                     step = self.check(self.reading(observe))
                     if step["action"] == "observe":

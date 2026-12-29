@@ -206,7 +206,10 @@ class PullRequests(PatrolFixture):
                      "old", "future", "changed snapshot", "no schedule", "project listing"):
             with self.subTest(case=case):
                 if case == "thread gap":
-                    self.host.links[LEAD] = list(self.host.prs)
+                    # Closed ones, because an open linked one proves work also in an incomplete answer.
+                    self.host.links[LEAD] = [f"{ORIGIN}/pull/{number}" for number in range(11, 14)]
+                    for url in self.host.links[LEAD]:
+                        self.host.add_pr(url, state="closed")
                 if case == "cross PR error":
                     self.host.add_pr(OTHER)
                     self.host.links[LEAD] = [OTHER]

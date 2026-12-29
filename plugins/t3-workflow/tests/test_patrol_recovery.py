@@ -6,6 +6,8 @@ class Answers(PatrolFixture):
     def test_only_a_reported_state_settles(self):
         self.boot()
         pending = self.pause(settled=False)
+        self.assertEqual(pending["patrolState"], "active")
+        self.assertEqual(self.auto("status", *self.slot).get("PATROL_OPERATION"), "pause")
         self.host.lost.add("schedule_task")
         self.assertIsNone(self.host.answer(pending["hostCall"], self.lead))
         self.assertFalse(self.host.schedules[self.schedule]["enabled"])

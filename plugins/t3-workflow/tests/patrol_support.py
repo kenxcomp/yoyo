@@ -167,7 +167,7 @@ def trace(original):
     def open_file(file, *args, **kwargs):
         if isinstance(file, (str, bytes, os.PathLike)):
             path = os.path.abspath(os.fsdecode(file))
-            if path == flow_path or path.startswith(worktree + os.sep):
+            if path in (flow_path, flow_path[:-5] + ".lock") or path.startswith(worktree + os.sep):
                 with original_log(log, "a") as stream:
                     stream.write(path + "\n")
         return original(file, *args, **kwargs)
@@ -175,6 +175,18 @@ def trace(original):
 original_log = io.open
 io.open, os.open = trace(io.open), trace(os.open)
 sys.argv = [script, *args]
+runpy.run_path(script, run_name="__main__")
+"""
+
+
+# ProcessBarrier compares descriptors, and the workflow locks through file objects.
+LOCK_ADAPTER = r"""
+import fcntl, os, runpy, sys
+flock = fcntl.flock
+fcntl.flock = lambda file, how: flock(file if isinstance(file, int) else file.fileno(), how)
+script = {script!r}
+sys.path.insert(0, os.path.dirname(script))
+sys.argv[0] = script
 runpy.run_path(script, run_name="__main__")
 """
 
@@ -290,6 +302,10 @@ class PatrolFixture(SidebarFixture):
         output = self.okay(proc)
         self.assertEqual(len(output.splitlines()), 1, output)
         return json.loads(output)
+
+    def show_record(self, *args):
+        """`show` always printed its record on many lines."""
+        return json.loads(self.okay(self.auto_raw("show", *args)))
 
     def refuse(self, proc):
         self.assertEqual(proc.returncode, 2, (proc.stdout, proc.stderr))
@@ -461,10 +477,12 @@ class PatrolFixture(SidebarFixture):
         self.schedule = fact["result"]["scheduledTaskId"]
         self.running_after(self.settle(out, fact))
 
-    def group_lock_barrier(self, script, *args):
+    def lock_barrier(self, lock, script, *args):
+        """A child that stops right before it takes this lock."""
         self.env = os.environ.copy()
-        lock = self.group_path.with_suffix(".lock")
-        child = ProcessBarrier(self, SCRIPTS / script, "before-lock", lock.stat().st_ino, args)
+        adapter = self.tmp / f"adapter-{script}"
+        adapter.write_text(LOCK_ADAPTER.format(script=str(SCRIPTS / script)))
+        child = ProcessBarrier(self, adapter, "before-lock", lock.stat().st_ino, args)
         child.ready()
         return child
 
