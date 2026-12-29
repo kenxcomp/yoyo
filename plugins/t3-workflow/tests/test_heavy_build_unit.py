@@ -1,7 +1,11 @@
 """Tables of the heavy-build recognition: Xcode arguments, wrappers, configuration names and the policy order."""
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import sys
 import tempfile
 import unittest
@@ -173,7 +177,13 @@ class Recognition(unittest.TestCase):
     WRAPPED = ("xcrun -- ", "xcrun --sdk macosx -- ", "xcrun --log -- ", "command -- ", "command -p ", "command -p -- ",
                "command -pp ", "nohup -- ", "exec -- ", "exec -a x ", "exec -ax ", "exec -cl ", "exec -c -la x -- ",
                "setsid -f -w ", "setsid -cfw -- ", "setsid --ctty --fork --wait ", "command -p nohup -- xcrun -- ",
-               "env A=1 command -- ")
+               "env A=1 command -- ",
+               # The value of an option is not the command either.
+               "/usr/bin/time -o timings ", "time -ao timings ", "time -f %e -v ", "time --output timings --format=%e ",
+               "time -p -- ", "timeout --signal TERM --kill-after 5 9 ", "gtimeout -vk 5 -s TERM 9 ", "timeout -k5 -- 9 ",
+               "nice --adjustment 5 ", "nice -n -5 ", "nice -5 ", "caffeinate -dit 5 -w 1 ", "stdbuf --output L -e 0 ",
+               "stdbuf --input 0 --error=0 ", "arch -arch arm64 -d A -e B=1 -x86_64 ", "env -P /bin ", "env -iu A ",
+               "env --argv0 x -a y ", "env -vC / ")
     LOOKUPS = ("command -v xcodebuild archive", "command -V xcodebuild archive", "command -pv pytest",
                "command -p -v pytest", "command -vp -- pytest", "env A=1 command -v pytest",
                "xcrun --find xcodebuild archive", "xcrun -f xcodebuild archive", "xcrun --sdk macosx --find xcodebuild",
@@ -211,10 +221,15 @@ class Recognition(unittest.TestCase):
             ("setsid pytest -c x", "pytest -c x"), ("xcrun swift test", "swift test"), ("time -p pytest", "pytest"),
             ("xcrun --sdk macosx swift test", "--sdk macosx swift test"), ("xcrun --find swift", "--find swift"),
             ("command nohup A=1 pytest -- -v", "pytest -- -v"), ("nohup --help", "--help"),
-            ("exec -z pytest", "-z pytest"),
+            ("exec -z pytest", "-z pytest"), ("time --bogus pytest", "--bogus pytest"), ("nice -x pytest", "-x pytest"),
+            ("timeout --bogus 9 pytest", "--bogus 9 pytest"), ("stdbuf -L pytest", "-L pytest"),
         ):
             with self.subTest(command=command):
                 self.assertEqual(invocation_error.peel_command_wrappers(command.split())[2], words.split())
+
+    def test_environment_of_arch_belongs_to_the_suite(self):
+        read = lambda text: invocation_error.peel_command_wrappers(text.split())[1:3]
+        self.assertEqual(read("arch -e A=1 -d B -arm64 pytest"), read("env A=1 -u B pytest"))
 
     def test_configuration_names(self):
         table = {name: True for name in (
@@ -255,6 +270,15 @@ class PolicyOrder(unittest.TestCase):
             with self.subTest(command=command, lists=lists):
                 decision = decide(command, policy(**heavy, **lists))
                 self.assertEqual((decision.tier, decision.evidence_kind), (tier, kind))
+
+    def test_policy_build_behind_xcrun_options_stays_a_test(self):
+        """C2: the kind and the scope come from the executable, also when the suite identity keeps the options."""
+        test = "swift test --configuration release"
+        for lists in ({"releaseBuildPatterns": ["^swift test"]}, {"heavyBuildPatterns": ["^swift test"]}):
+            for prefix in ("", "xcrun ", "xcrun --sdk macosx ", "xcrun -sdk macosx --log -- ", "time -o x xcrun --sdk macosx "):
+                with self.subTest(lists=lists, prefix=prefix):
+                    decision = decide(prefix + test, policy(**lists))
+                    self.assertEqual((decision.tier, decision.evidence_kind), ("repo-wide", "verification"))
 
     def test_layers_append_in_their_order(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -387,7 +411,7 @@ class LeadingDirectory(support.GateFixture, unittest.TestCase):
 
 
 class WrappedCommands(support.GateFixture, unittest.TestCase):
-    """C1: the hook, `check` and `run` see the command behind the options of its wrappers."""
+    """C1, C2: the hook, `check` and `run` see the command behind its wrappers and in front of a redirection."""
 
     def setUp(self):
         super().setUp()
@@ -396,14 +420,46 @@ class WrappedCommands(support.GateFixture, unittest.TestCase):
     def check(self, command):
         return json.loads(self.tg("check", "--json", "--command", command).stdout)
 
+    def assert_deferred(self, command):
+        """The message of the hook, which stops the command."""
+        request = json.dumps(dict(tool_name="Bash", tool_input={"command": command}, cwd=str(self.host_wt)))
+        answer = json.loads(self.ok(self.tg("hook", "--harness", "claude", input_text=request))).get("hookSpecificOutput", {})
+        self.assertEqual(answer.get("permissionDecision"), "deny")
+        self.assertEqual(self.check(command)["code"], "TASK_FULL_FORBIDDEN_IN_STAGE")
+        return answer["permissionDecisionReason"]
+
     def test_archive_waits_for_the_final_gate(self):
-        for prefix in ("xcrun -- ", "command -- ", "command -p ", "nohup -- ", "exec -a x "):
+        for prefix in ("xcrun -- ", "command -- ", "command -p ", "nohup -- ", "exec -a x ", "/usr/bin/time -o timings "):
             with self.subTest(prefix=prefix):
-                command = prefix + "xcodebuild archive"
-                request = json.dumps(dict(tool_name="Bash", tool_input={"command": command}, cwd=str(self.host_wt)))
-                answer = json.loads(self.ok(self.tg("hook", "--harness", "claude", input_text=request)))
-                self.assertEqual(answer.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
-                self.assertEqual(self.check(command)["code"], "TASK_FULL_FORBIDDEN_IN_STAGE")
+                self.assert_deferred(prefix + "xcodebuild archive")
+
+    def test_attached_redirection_hides_nothing(self):
+        """C1: the shell takes `>b.log` out of the word."""
+        for command in ("xcodebuild archive>b.log", "xcodebuild build -configuration Release>b.log"):
+            with self.subTest(command=command):
+                self.assert_deferred(command)
+
+    def test_shell_behind_xcrun_options(self):
+        """C2: the hook reads the text of that shell, and a managed run starts no shell."""
+        command = "xcrun --sdk macosx sh -c 'xcodebuild archive'"
+        self.assert_deferred(command)
+        self.ok(self.override())
+        run = self.tg("run", "--command", command)
+        self.assertEqual(run.returncode, 42)
+        self.assertIn("UNSAFE_FINAL_GATE_SHELL: invoking shell 'sh'", run.stderr)
+        self.assertFalse(self.xcode_log.exists())
+
+    def test_printed_command_runs_the_blocked_one(self):
+        """C4: copied into a shell, the line of the refusal starts the same command."""
+        (self.host_wt / "app").mkdir()
+        path = "out/" + "a" * 190
+        command = (f"cd app && if true; then xcodebuild archive \\\n  -scheme 'A  B' \\\n  -archivePath {path} >log 2>&1; fi")
+        printed = re.search(r"then (python3 [^;]*? run .*?)\. For one build", self.assert_deferred(command))[1]
+        key = self.check(command)["suiteKey"]
+        self.ok(self.unlock())
+        self.ok(support.existing.run_cmd(["bash", "-c", printed], self.host_wt, env=self.env))
+        self.assertEqual(self.xcode_log.read_text().splitlines(), ["archive", "-scheme", "A  B", "-archivePath", path])
+        self.assertEqual(support.read_gate(self.host_wt)["buildRuns"][-1]["commandHash"], key)
 
     def test_run_starts_the_command_behind_the_options(self):
         command = "command -- xcodebuild archive"
@@ -439,7 +495,7 @@ class WrappedCommands(support.GateFixture, unittest.TestCase):
 
 
 class ReadingKeys(unittest.TestCase):
-    """C1: reading a command gives the key and the kind of its managed run."""
+    """Hook, `check`, a recorded failure and the managed run read the same suite key, tier and kind from a text."""
 
     COMMANDS = (
         "xcodebuild archive", "pytest", "pytest tests/test_a.py -k 'one or two'", "MODE=a B= xcodebuild archive",
@@ -452,38 +508,125 @@ class ReadingKeys(unittest.TestCase):
         "xcodebuild archive -scheme 'My App' -archivePath \"out/My App\"", "xcodebuild test -scheme 'a && b | c'",
         "cd app && MODE=production cargo build --release", "make bundle", "echo no-test",
         "xcodebuild test", "xcodebuild test -configuration Release", "xcodebuild build",
-        # The hook reads another key of these: it follows -C, and takes quoted words for shell syntax.
         "make -C app test", "git -C app status", "pytest -k '>3'", "make test ARGS='{\"a\": 1}'", "pytest done",
         "echo a\\>b",
+        # C1: a quoted or escaped bracket is an argument, and digits in a word are no file descriptor.
+        "pytest -k 'a>b' tests/test_a.py", "pytest -k \\>3", 'pytest "<x>" 2', "pytest '2>&1'", "xcodebuild archive2",
+        "pytest tests/a\xa0b", "xcodebuild archive \\\n  -scheme \"A \\\nB\"",
+        # C2: the options of wrappers, and a test behind the xcrun options that is heavy by a pattern.
+        "/usr/bin/time -o timings xcodebuild archive", "time --format %e -a pytest", "nice --adjustment 5 pytest",
+        "timeout --signal TERM 9 xcodebuild archive", "stdbuf --output L make bundle", "env -iu A pytest",
+        "arch -arch arm64 -d A -e B=1 xcodebuild archive", "caffeinate -it 5 xcodebuild archive",
+        "xcrun --sdk macosx swift test --configuration release", "swift test --configuration release",
+        # C3: the key has the start directory.
+        "make -C app bundle", "cd app && make -C app bundle", "env -C app make -C app bundle", "make -C /tmp bundle",
+    )
+    # What only the shell can do around a command.
+    AROUND = (
+        "command -p {}", "{} | tee log", "{} > log 2>&1", "{} >log", "{} 2>'my log'", ">log {}", "sh -c '{}'", "({})",
+        "if true; then {}; fi", "! {}", "set -o pipefail; {} 2>&1 | tee log", "timeout 9 bash -c '{} >log'",
+        # C1: every redirection, with and without blanks.
+        *(f"{{}}{before}{operator}{after}log" for operator in (">", ">>", ">|", "<", "<>", "&>", "&>>", ">&", "<<<")
+          for before in ("", " ") for after in ("", " ")),
+        *(f"{{}} {operator}log" for operator in ("2>", "2>>", "2>|", "0<", "3<>", "2> ", "0< ")),
+        "{}>&2", "{} 2>&1", "{} 2>&-", "{}>log2>&1", "{}<in>'my log'", "2>log {}", "<in >log {}", "{} <<< 'two words'",
+        "{}>log-$(date +%s).txt", "{} >`date +%s`.log", "{} \\\n  > \\\n log", "{} > >(tee)", "{{ {}>log; }}", "{{ {} }}",
+        # C2: a shell behind the options of wrappers.
+        "xcrun --sdk macosx sh -c '{}'", "xcrun -sdk macosx --log -- bash -lc '{}>log'", "time -o x zsh -c '{}'",
+        "xcrun --toolchain x env A=1 sh -c '{}'",
     )
 
     def setUp(self):
-        rules = policy(releaseBuildPatterns=["^MODE=production cargo build --release$"], heavyBuildPatterns=["^make bundle$"])
-        self.ctx = {"policy": rules, "info": {"worktreeRoot": Path.cwd()}}
+        rules = policy(releaseBuildPatterns=["^MODE=production cargo build --release$", "^swift test --configuration release$"],
+                       heavyBuildPatterns=["^make bundle$", r"^make -C \S+ bundle$"])
+        self.ctx = {"policy": rules, "info": {"worktreeRoot": Path.cwd(), "head": "a" * 40}, "role": "host",
+                    "state": {"stage": "stage2-implementing", "testGate": test_gate.default_test_gate()}}
+        self.cli = support.load_script("t3-test-gate.py")
+        patched = mock.patch.object(test_gate, "discover_context", lambda path, seen=None: self.ctx)
+        patched.start()
+        self.addCleanup(patched.stop)
 
     def read(self, command, option=None):
         return test_gate.read_command(command, os.getcwd(), self.ctx, option)
 
-    def managed(self, command):
-        spec = test_gate.parse_final_gate_invocation(command, None, os.getcwd())
-        decision = test_gate.decide_segment(spec["segment"], spec["argv"], self.ctx["policy"], exec_argv=spec["exec_argv"])
+    def hook(self, command):
+        return test_gate.evaluate_command(command, os.getcwd())
+
+    def check(self, command):
+        with redirect_stdout(io.StringIO()) as printed:
+            self.cli.cmd_check(self.cli.build_parser().parse_args(["check", "--json", "--dry-run", "--command", command]))
+        return json.loads(printed.getvalue())
+
+    def managed(self, command, argv=None, cwd=None):
+        spec = test_gate.parse_final_gate_invocation(command, argv, cwd or os.getcwd())
+        decision = test_gate.decide_segment(spec["segment"], spec["argv"], self.ctx["policy"])
         key = test_gate.suite_identity_hash(spec["cwd"], Path.cwd(), spec["argv"], spec["env_overrides"])
         return key, decision.tier, decision.evidence_kind
+
+    def assert_reading(self, command, expected):
+        for name, result in (("hook", self.hook(command)), ("check", self.check(command))):
+            self.assertEqual(tuple(result[key] for key in ("suiteKey", "tier", "evidenceKind")), expected, name)
+        self.assertEqual(self.read(command), expected, "recorded failure")
 
     def test_reading_equals_the_managed_run(self):
         for command in self.COMMANDS:
             with self.subTest(command=command):
-                self.assertEqual(self.read(command), self.managed(command))
+                self.assert_reading(command, self.managed(command))
 
     def test_what_only_the_shell_does_is_no_part_of_the_key(self):
-        for around in ("command -p {}", "{} | tee log", "{} > log 2>&1", "{} >log", "{} 2>'my log'", ">log {}", "sh -c '{}'", "({})",
-                       "if true; then {}; fi", "! {}", "set -o pipefail; {} 2>&1 | tee log", "timeout 9 bash -c '{} >log'"):
+        for around in self.AROUND:
             for command in ("xcodebuild archive", "MODE=production cargo build --release", "pytest", "make -C app test"):
                 with self.subTest(around=around, command=command):
                     if around.startswith("command") and "MODE" in command:
                         continue  # `command` takes no assignment.
-                    self.assertEqual(self.read(around.format(command)), self.managed(command))
-        self.assertEqual(self.read("(cd app; pytest) | cat"), self.managed("cd app && pytest"))
+                    self.assert_reading(around.format(command), self.managed(command))
+        self.assert_reading("(cd app; pytest) | cat", self.managed("cd app && pytest"))
+
+    def test_other_words_are_other_suites(self):
+        """C1, C2: control. The keys above are equal because the commands are, not because the reader drops words."""
+        for one, other in (("xcodebuild archive2>log", "xcodebuild archive>log"), ("pytest '>3'", "pytest"),
+                           ("xcrun --sdk macosx xcodebuild archive", "xcrun --sdk iphoneos xcodebuild archive"),
+                           ("make -C app bundle", "cd app && make -C app bundle")):
+            with self.subTest(one=one):
+                self.assertNotEqual(self.read(one)[0], self.read(other)[0])
+
+    def printed(self, command):
+        """The arguments of `run` in the refusal of a heavy build, as the shell passes them."""
+        return shlex.split(re.search(r" run (.*)\. For one build before that", self.hook(command)["hint"], re.DOTALL)[1])
+
+    def test_refusal_names_a_command_with_the_key_of_the_blocked_one(self):
+        """C4: the whole command, without what only the shell reads."""
+        long = "xcodebuild archive -scheme App -derivedDataPath build/" + "d" * 200 + " CODE_SIGN_STYLE=Manual"
+        plain = "xcodebuild archive -scheme 'A  B'"
+        for command, runs in (
+            (long, long), ("xcodebuild archive \\\n  -scheme \\\n 'A  B'", plain), (plain, plain),
+            (f"if true; then {plain}; fi", plain), (f"{{ {plain}; }}", plain), (f"{plain}>'my log' 2>&1", plain),
+            (f'sh -c "{plain}"', plain), (f"MODE='a b' timeout 9 {plain} | tee log", f"MODE='a b' timeout 9 {plain}"),
+            ("xcodebuild archive -scheme '$HOME *'", "xcodebuild archive -scheme '$HOME *'"),
+            ("make -C app bundle >log", "make -C app bundle"),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.printed(command), ["--", *shlex.split(runs)])
+                self.assert_same_suite(command)
+        for command, directory in (("cd app && " + plain, "app"), ("cd 'my app'; make -C app bundle", "my app"),
+                                   (f"cd app && sh -c \"cd sub && {plain}\"", "app/sub")):
+            with self.subTest(command=command):
+                self.assertEqual(self.printed(command)[:3], ["--cwd", str(Path.cwd() / directory), "--"])
+                self.assert_same_suite(command)
+
+    def assert_same_suite(self, command):
+        args = self.cli.build_parser().parse_args(["run", *self.printed(command)])
+        blocked = self.hook(command)
+        self.assertEqual(self.managed(*self.cli._command_from_args(args), args.cwd),
+                         (blocked["suiteKey"], blocked["tier"], blocked["evidenceKind"]))
+
+    def test_refusal_without_a_certain_command(self):
+        """C4: `run` cannot start these, or quotes would stop what the shell of the caller still expands."""
+        for command in ("command -p xcodebuild archive", "exec xcodebuild archive", 'xcodebuild archive -archivePath "$OUT/A"',
+                        "xcodebuild archive -archivePath ~/A", "xcodebuild archive -scheme `cat name`",
+                        "xcodebuild archive -xcconfig *.xcconfig", "xcodebuild archive # the last one"):
+            with self.subTest(command=command):
+                self.assertIn(" run -- <the same command>. For one build", self.hook(command)["hint"])
 
     def test_text_without_one_clear_command(self):
         for command, kind in (
@@ -501,7 +644,8 @@ class RecordedByHand(support.GateFixture, unittest.TestCase):
 
     ARCHIVE = "xcodebuild archive"
     SHELL_FORMS = ("command -p xcodebuild archive", "xcodebuild archive | tee log", "xcodebuild archive > log 2>&1",
-                   "xcodebuild archive >log", "sh -c 'xcodebuild archive'")
+                   "xcodebuild archive >log", "sh -c 'xcodebuild archive'", "xcodebuild archive>log",
+                   "xcrun --sdk macosx sh -c 'xcodebuild archive'")
 
     def setUp(self):
         super().setUp()
@@ -539,6 +683,13 @@ class RecordedByHand(support.GateFixture, unittest.TestCase):
                 self.ok(self.unlock())
                 self.ok(self.tg("run", "--command", self.ARCHIVE))
                 self.assertEqual((recorded, self.open()), (expected, []))
+
+    def test_attached_redirection_keeps_key_and_kind(self):
+        """C1: both texts of the review, compared with the command of their managed run."""
+        for command in (self.ARCHIVE, "xcodebuild build -configuration Release"):
+            with self.subTest(command=command):
+                support.seed_gate(self.host_wt, pendingFailureDiagnosis=None)
+                self.assertEqual(self.record(command + ">b.log"), (self.key(command), "build"))
 
     def test_gate_accepts_the_settled_failure(self):
         self.record("xcodebuild archive | tee log")
@@ -625,6 +776,30 @@ class RecordedByHand(support.GateFixture, unittest.TestCase):
                 self.assertIn("UNSAFE_FINAL_GATE_SHELL", run.stderr)
                 self.assertFalse(self.xcode_log.exists())
                 self.assertEqual(support.read_gate(self.host_wt), before)
+
+
+class StartDirectory(support.GateFixture, unittest.TestCase):
+    """C3: `make -C app` names another directory from each start, so the start belongs to the suite."""
+
+    COMMAND = "make -C app bundle"
+
+    def test_same_words_from_another_directory_are_another_build(self):
+        (self.host_wt / "app/app").mkdir(parents=True)
+        make = self.tmp / "make"
+        make.write_text("#!/bin/sh\nexit 0\n")
+        make.chmod(0o755)
+        self.env["PATH"] = f"{self.tmp}:{os.environ['PATH']}"
+        self.user_policy(heavyBuildPatterns=["^make -C app bundle$"])
+        self.ok(self.unlock())
+        check = lambda command: json.loads(self.tg("check", "--json", "--command", command).stdout)
+        inner = "cd app && " + self.COMMAND
+        self.ok(self.tg("run", "--command", inner))
+        self.assertEqual(check(inner)["code"], "ALREADY_VERIFIED_FOR_HEAD")
+        admitted = check(self.COMMAND)
+        self.assertEqual((admitted["code"], admitted["effectiveCwd"]), ("ALLOWED_FINAL_GATE", str(self.host_wt / "app")))
+        self.ok(self.tg("run", "--command", self.COMMAND))
+        self.assertEqual(check(self.COMMAND)["code"], "ALREADY_VERIFIED_FOR_HEAD")
+        self.assertEqual([row["commandSummary"] for row in support.read_gate(self.host_wt)["buildRuns"]], [inner, self.COMMAND])
 
 
 class RepeatedBuild(support.GateFixture, unittest.TestCase):

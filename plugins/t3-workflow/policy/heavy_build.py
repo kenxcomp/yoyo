@@ -6,8 +6,6 @@ from collections import namedtuple
 import os
 import re
 
-from policy import invocation_error
-
 XCODE, HEAVY_PATTERN, RELEASE_PATTERN = "xcode", "heavy-pattern", "release-pattern"
 
 # `reason` is None or one of the three above. `xcode` is the reading of an xcodebuild command, else None.
@@ -102,11 +100,8 @@ def _recognize_xcodebuild(words):
     return Xcode(is_heavy, is_test, tuple(filter(None, only_testing)))
 
 
-def recognize(raw_segment, tokens, policy):
-    """Describe one command. `tokens` are its words, with or without wrappers such as env, xcrun and timeout."""
-    _cwd, _env, words, aborted = invocation_error.peel_command_wrappers(tokens, peel_xcrun_exec_flags=True)
-    if aborted or not words:
-        words = list(tokens)
+def recognize(raw_segment, words, policy):
+    """Describe one command. `words` begin with its executable, without wrappers such as env, xcrun and timeout."""
     xcode = None
     if words and os.path.basename(words[0]).lower() == "xcodebuild":
         xcode = _recognize_xcodebuild(words[1:])

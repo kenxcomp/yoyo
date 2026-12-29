@@ -170,13 +170,20 @@ def expand_env_split_string(token, next_token=None):
     return expanded, consumed, False
 
 
-# The documented options of the wrappers that run a command and have only these: letters without a value, letters with
-# one, long names. `command` has -v and -V too, which only look the command up.
+# The documented options of the wrappers that run a command, except env and xcrun: letters without a value, letters
+# with one, long names without a value and long names with one. `command` has -v and -V too, which only look it up.
 _WRAPPER_OPTIONS = {
-    "command": ("p", "", ()),
-    "exec": ("cl", "a", ()),
-    "nohup": ("", "", ()),
-    "setsid": ("cfw", "", ("--ctty", "--fork", "--wait")),
+    "command": ("p", "", "", ""),
+    "exec": ("cl", "a", "", ""),
+    "nohup": ("", "", "", ""),
+    "setsid": ("cfw", "", "--ctty --fork --wait", ""),
+    "time": ("ahlpqvV", "of", "--append --portability --quiet --verbose --version", "--output --format"),
+    "timeout": ("fpv", "ks", "--foreground --preserve-status --verbose", "--kill-after --signal"),
+    "gtimeout": ("fpv", "ks", "--foreground --preserve-status --verbose", "--kill-after --signal"),
+    "nice": ("-0123456789", "n", "", "--adjustment"),
+    "caffeinate": ("dimsu", "tw", "", ""),
+    "stdbuf": ("", "ioe", "", "--input --output --error"),
+    "arch": ("", "", "-32 -64 -i386 -x86_64 -x86_64h -arm64 -arm64e -c", "-arch -d -e"),
 }
 
 
@@ -184,16 +191,19 @@ def skip_wrapper_options(wrapper, tokens, idx):
     """The index behind the options of a wrapper, which begin at `idx`, or None if the wrapper runs nothing.
 
     An option that the wrapper does not have stays in the place of the command."""
-    flags, value_flags, long_names = _WRAPPER_OPTIONS[wrapper]
+    flags, value_flags, names, value_names = _WRAPPER_OPTIONS[wrapper]
     lookups = "vV" if wrapper == "command" else ""
     while idx < len(tokens) and tokens[idx].startswith("-") and tokens[idx] != "-":
         option = tokens[idx]
         if option == "--":
             return idx + 1
-        if option not in long_names:
+        name, attached, _ = option.partition("=")
+        if name in value_names.split():
+            idx += not attached  # The value is the next word.
+        elif option not in names.split():
             letters = option[1:].lstrip(flags + lookups)
             if letters and letters[0] in value_flags:
-                idx += len(letters) == 1  # The value is the next word.
+                idx += len(letters) == 1
             elif letters:
                 return idx
             elif set(option) & set(lookups):
@@ -228,6 +238,12 @@ def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, 
                 if t == "--":
                     idx += 1
                     break
+                if re.match(r"-[0iv]+[0ivaCPSu]", t):  # Combined, such as -iu NAME.
+                    toks[idx:idx + 1] = [t[:2], "-" + t[2:]]
+                    continue
+                if t in ("-P", "-a", "--argv0") and idx + 1 < len(toks):
+                    idx += 2
+                    continue
                 if t in ("-C", "--chdir") and idx + 1 < len(toks):
                     if cwd is not None:
                         cand = Path(toks[idx + 1]).expanduser()
@@ -307,51 +323,14 @@ def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, 
             behind = skip_wrapper_options(base, toks, idx + 1)
             if behind is None:
                 break  # A lookup. With its own name in front, nobody takes its operand for the command.
+            if base == "arch":  # Like env, it changes the environment of the command.
+                for option, value in zip(toks[idx + 1:behind], toks[idx + 2:behind]):
+                    if option in ("-d", "-e"):
+                        name, _, text = value.partition("=")
+                        env_overrides[name] = text if option == "-e" else None
             idx = behind
-            continue
-        if base == "time":
-            idx += 1
-            while idx < len(toks) and toks[idx].startswith("-"):
-                idx += 1
-            continue
-        if base in ("timeout", "gtimeout"):
-            idx += 1
-            while idx < len(toks) and toks[idx].startswith("-"):
-                flag = toks[idx]
-                idx += 1
-                if flag in ("-k", "--kill-after", "-s", "--signal") and idx < len(toks):
-                    idx += 1
-            if idx < len(toks):
+            if base in ("timeout", "gtimeout") and idx < len(toks) and not toks[idx].startswith("-"):
                 idx += 1  # duration argument
-            continue
-        if base == "nice":
-            idx += 1
-            while idx < len(toks) and toks[idx].startswith("-"):
-                flag = toks[idx]
-                idx += 1
-                if flag == "-n" and idx < len(toks):
-                    idx += 1
-            continue
-        if base == "caffeinate":
-            idx += 1
-            while idx < len(toks) and toks[idx].startswith("-"):
-                flag = toks[idx]
-                idx += 1
-                if flag in ("-t", "-w") and idx < len(toks):
-                    idx += 1
-            continue
-        if base == "stdbuf":
-            idx += 1
-            while idx < len(toks) and toks[idx].startswith("-"):
-                flag = toks[idx]
-                idx += 1
-                if flag in ("-i", "-o", "-e") and idx < len(toks):
-                    idx += 1
-            continue
-        if base == "arch":
-            idx += 1
-            while idx < len(toks) and toks[idx].startswith("-"):
-                idx += 1
             continue
         break
     return cwd, env_overrides, toks[idx:], False

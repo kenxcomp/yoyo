@@ -181,7 +181,8 @@ command for Host and child, also a heavy one.
 `check --json` answers with `heavyReason` (`xcode`, `heavy-pattern`, `release-pattern` or
 null) and `evidenceKind` (`build` or `verification`). A blocked command names the way out:
 `unlock-final` and then `run -- <command>` after convergence, or `grant-override` for one
-build before it.
+build before it. The printed command can be copied. If it says `<the same command>`, a managed
+run cannot start the blocked form, or your shell still has to expand a part such as `$HOME`.
 
 A build proves no behavior. Its pass goes to `testGate.buildRuns`, never to
 `verifiedFullRuns`, so it cannot satisfy `verify-final-gate --require-verified`. A failed

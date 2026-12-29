@@ -59,6 +59,7 @@ SHELL_BINARIES = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 SCRIPT_INTERPRETERS = frozenset({"python", "python3", "node", "ruby", "perl"})
 SHELL_GRAMMAR_PREFIXES = frozenset({"{", "!", "if", "then", "do", "else", "elif", "while", "until", "coproc"})
 SHELL_GRAMMAR_SUFFIXES = frozenset({"}", "fi", "done"})
+_OUTER_GRAMMAR_RE = re.compile(r"^(?:(?:%s)(?:\s+|$))+|(?:\s+\})+$" % "|".join(map(re.escape, SHELL_GRAMMAR_PREFIXES)))
 GENERIC_FOCUS_FLAGS = frozenset({
     "--only-testing", "-only-testing", "--filter", "-k", "--target",
     "--class", "--test", "--tests", "-t", "--file", "--suite", "--case", "--id",
@@ -742,14 +743,12 @@ def split_shell_segments_with_ops(command, *, _heredocs_stripped=False):
                     i += 1
                     continue
                 if ch in "|&":
-                    # Preserve fd redirections (2>&1, 1>&2, >&2, <&0, &>/dev/null) intact!
-                    if ch == "&":
-                        prev_c = command[i - 1] if i > 0 else ""
-                        next_c = command[i + 1] if i + 1 < n else ""
-                        if prev_c in (">", "<") or next_c == ">":
-                            buf.append(ch)
-                            i += 1
-                            continue
+                    # Preserve redirections (2>&1, 1>&2, >&2, <&0, &>/dev/null, >|log) intact!
+                    is_behind = buf[-1:] == [">"] or ch == "&" and buf[-1:] == ["<"]
+                    if is_behind and buf[-2:-1] != ["\\"] or command.startswith("&>", i):
+                        buf.append(ch)
+                        i += 1
+                        continue
                     op = ch * 2 if (i + 1 < n and command[i + 1] == ch) else ch
                     flush(op)
                     i += len(op)
@@ -779,10 +778,10 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
     Accepts either direct argv (`run -- <cmd...>`) or a single simple `--command` string
     (with optional single leading `cd <dir> &&`), rejecting shell operators (; || | & newlines),
     subshells, command substitutions, negation (!), and shell binaries (sh/bash/zsh/eval).
-    `segment` of the result is the raw text of the executed command without that `cd`. Admission matches the policy
+    `segment` of the result is the text of the executed command without that `cd`. Admission matches the policy
     patterns against the same text, so every later decision about the run has to use it too.
     """
-    eff_cwd = Path(base_cwd).resolve()
+    eff_cwd, is_redirected = Path(base_cwd).resolve(), False
     if argv is not None:
         raw_tokens = list(argv)
         segment = cmd_str or shlex.join(raw_tokens)
@@ -798,7 +797,7 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
             if is_sub or sub_neg or sep_b in (";", "||", "|", "&", "\n") or sep_a in (";", "||", "|", "&", "\n"):
                 raise ValueError("UNSAFE_FINAL_GATE_SHELL: shell operators (;, ||, |, &, subshells, !) are forbidden in final-gate runs; pass direct argv via 'run -- <cmd>'")
         if len(segs) == 2:
-            first_toks = _safe_split_tokens(segs[0][0])
+            first_toks = _shell_words(segs[0][0])
             if not (first_toks and first_toks[0] == "cd" and segs[0][3] == "&&"):
                 raise ValueError(
                     "COMPOUND_MULTI_SUITE_FORBIDDEN_IN_FINAL_GATE: only a single 'cd <dir> && <cmd>' prefix is allowed; run each suite separately via 'run -- <cmd>'"
@@ -808,12 +807,12 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
                 raise ValueError("UNSAFE_FINAL_GATE_SHELL: explicit directory path required for 'cd' in final-gate")
             cand = Path(target).expanduser()
             eff_cwd = (cand if cand.is_absolute() else (eff_cwd / cand)).resolve()
-        segment = segs[-1][0]
+        segment, is_redirected = _shell_text(segs[-1][0])
         raw_tokens = _safe_split_tokens(segment)
 
     if not raw_tokens or raw_tokens[0] == "!":
         raise ValueError("UNSAFE_FINAL_GATE_SHELL: negation or empty command forbidden in final-gate runs")
-    if _has_redirection(segment) or any(t in (">", ">>", "2>", "2>>", "&>", "1>", "<", "2>&1") for t in raw_tokens):
+    if is_redirected:
         raise ValueError("UNSAFE_FINAL_GATE_SHELL: shell redirections require a shell; pass direct test command via 'run -- <cmd>'")
 
     # Keep real wrapper binaries (timeout/xcrun/nice/nohup/time/arch/caffeinate) intact for execution,
@@ -843,11 +842,11 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
     suite_cwd, env_overrides, unwrapped = _peel_env_and_wrappers(raw_tokens, eff_cwd)
     if not unwrapped or not exec_argv:
         raise ValueError("UNSAFE_FINAL_GATE_SHELL: missing executable command")
-    cmd0 = Path(unwrapped[0]).name
-    if cmd0 in SHELL_BINARIES or cmd0 in ("eval", "exec", "source", "."):
-        raise ValueError(
-            f"UNSAFE_FINAL_GATE_SHELL: invoking shell '{cmd0}' in final-gate is forbidden so exit codes cannot be masked; pass the test command directly via 'run -- <cmd>'"
-        )
+    for cmd0 in (Path(exec_argv[0]).name, Path(_executable_words(unwrapped)[0]).name):
+        if cmd0 in SHELL_BINARIES or cmd0 in ("eval", "exec", "source", "."):
+            raise ValueError(
+                f"UNSAFE_FINAL_GATE_SHELL: invoking shell '{cmd0}' in final-gate is forbidden so exit codes cannot be masked; pass the test command directly via 'run -- <cmd>'"
+            )
     return {
         "segment": segment,
         "cwd": suite_cwd,
@@ -866,50 +865,84 @@ def _safe_split_tokens(segment):
         return segment.split()
 
 
-def _has_redirection(segment):
-    """Whether the shell takes a redirection out of this text, also `>log`. A quoted or escaped `>` is none."""
-    return bool(re.search("[<>]", re.sub(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*\"""", "", segment, flags=re.DOTALL)))
+# A redirection with its file descriptor, and the pieces of a shell text that a bracket in them does not end.
+_REDIRECTION_RE = re.compile(r"&>>?|(\d*)(?:<<<|<<-?|<>|[<>]&-?|>>?\|?|<)")
+_PIECE_RE = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|`[^`]*`|[ \t\r\n]+|\d+|[^ \t\r\n\d\\'"`$<>&]+|.""", re.DOTALL)
 
 
-def _strip_redirections(tokens):
-    out = []
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok in (">", ">>", "2>", "2>>", "&>", "1>", "<", "2>&1"):
-            if tok != "2>&1":
-                i += 2
-            else:
-                i += 1
+def _shell_text(segment):
+    """The text of a segment that the shell splits into words, and whether it takes a redirection out of it.
+
+    Line continuations go too. A quoted or escaped bracket stays, and digits are a file descriptor only if a word
+    starts with them. `<(...)` and `<<` lose only what is attached, because other functions read their content."""
+    out, index, state, is_redirected = [], 0, "blank", False
+    while index < len(segment):
+        operator = _REDIRECTION_RE.match(segment, index)
+        is_process = bool(operator) and segment.startswith("(", operator.end())
+        is_redirected = is_redirected or is_process
+        if operator and (state in ("blank", "closed") or not operator[1] and not (state == "word" and is_process)):
+            is_attached = is_process or operator[0].strip("0123456789-") == "<<"
+            state = "target" if is_attached else "closed" if operator[0].endswith("&-") else "operator"
+            index, is_redirected = operator.end(), True
             continue
-        if re.match(r"^(?:[0-9]*>>?|[0-9]*<|&>)", tok):
-            i += 1
-            continue
-        out.append(tok)
-        i += 1
-    return out
+        end = (_skip_balanced_parens(segment, index + 1) if segment.startswith("$(", index)
+               else _PIECE_RE.match(segment, index).end())
+        piece, index = segment[index:end], end
+        if piece.startswith(("$(", "`")) and not piece.startswith("$(("):
+            cut = 2 if piece[0] == "$" else 1
+            piece = piece[:cut] + _shell_text(piece[cut:-1])[0] + piece[-1] if len(piece) > cut else piece
+        elif piece[0] in '\\"':
+            # A line continuation, also in quotes. The newline of one at the end is already gone.
+            piece = re.sub(r"\\(?:\n|$)|(\\.)", r"\1", piece, flags=re.DOTALL)
+        if not piece.strip(" \t\r\n"):  # Shells and shlex split at no other blank, such as a no-break space.
+            state = "blank" if piece and state != "operator" else state
+        elif state in ("operator", "target"):
+            state = "target"
+        else:
+            out.append(piece if state == "word" or not out else " " + piece)
+            state = "word"
+    return "".join(out), is_redirected
+
+
+def _shell_words(segment):
+    """The words that the shell makes of a segment. Every reader of a command text uses them."""
+    return _safe_split_tokens(_shell_text(segment)[0])
 
 
 def _strip_shell_grammar(tokens):
-    """Strip leading compound shell keywords/braces (!, {, if, then, do, ...) and trailing }/fi/done."""
+    """Strip leading shell keywords and braces (!, {, if, then, fi, done, ...) and the `}` that ends a zsh group.
+
+    `fi` and `done` are keywords only in the place of a command, so elsewhere they are arguments."""
     out = list(tokens)
+    is_group = False
     while out:
-        if out[0] in SHELL_GRAMMAR_PREFIXES:
+        if out[0] in SHELL_GRAMMAR_PREFIXES or out[0] in SHELL_GRAMMAR_SUFFIXES:
             out.pop(0)
-            continue
-        if out[0].startswith("{") and len(out[0]) > 1:
-            out[0] = out[0][1:]
-            continue
-        break
-    while out:
-        if out[-1] in SHELL_GRAMMAR_SUFFIXES:
-            out.pop()
-            continue
-        if out[-1].endswith("}") and len(out[-1]) > 1 and "${" not in out[-1]:
-            out[-1] = out[-1][:-1]
-            continue
-        break
+        elif out[0].startswith("{") and len(out[0]) > 1:
+            out[0], is_group = out[0][1:], True
+        else:
+            break
+    while out and out[-1] == "}":
+        out.pop()
+    if out and is_group and out[-1].endswith("}") and "${" not in out[-1]:
+        out[-1] = out[-1][:-1]
     return out
+
+
+def _executable_words(tokens):
+    """The words from the executable on, also behind the xcrun options that a suite identity keeps."""
+    words = invocation_error.peel_command_wrappers(["xcrun", *tokens], peel_xcrun_exec_flags=True)[2]
+    return _strip_shell_grammar(words) or list(tokens)
+
+
+def _working_directory(start, tokens):
+    """Where `git -C`, `make -C` or `pnpm --dir` works. A suite key keeps the start directory, like a managed run."""
+    words = _executable_words(tokens)
+    if words and Path(words[0]).name in ("git", "make", "pnpm"):
+        for option, value in zip(words[1:], words[2:]):
+            if option in ("-C", "--dir"):
+                return (start / Path(value).expanduser()).resolve()
+    return start
 
 
 def _join_substitutions(tokens):
@@ -976,7 +1009,7 @@ class PushTrace:
 
     def segment(self, segment):
         """Record a push or an exported GIT_DIR. Returns the directory and GIT_DIR that a nested shell inherits."""
-        tokens = _strip_shell_grammar(_strip_redirections(_join_substitutions(_safe_split_tokens(segment))))
+        tokens = _strip_shell_grammar(_join_substitutions(_shell_words(segment)))
         directory, env, words, aborted = invocation_error.peel_command_wrappers(tokens, cur_cwd=self.directory)
         if directory != self.directory:
             directory = _literal_path(str(directory), None)
@@ -1050,7 +1083,7 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
     """Expand shell command into [(candidate_cwds_tuple, raw_segment, unwrapped_tokens, env_overrides, heredoc_body)] recursively.
 
     `trace` collects the publication targets and never changes the result. With `start_dirs`, the directories are those
-    in which the shell starts the segment, before `env -C` or `make -C`."""
+    of the suite keys, before `make -C`."""
     if depth > 6 or not command or not command.strip():
         if trace and depth > 6 and "push" in (command or ""):
             trace.unresolved()
@@ -1059,7 +1092,7 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
 
     def nested(text, cwds, inner):
         for i, cand_cwd in enumerate(cwds):
-            results.extend(expand_commands(text, cand_cwd, depth + 1, None if i else inner, start_dirs))
+            results.extend(expand_commands(text, cand_cwd, depth + 1, None if i else inner, True))
 
     cur_cwd = Path(base_cwd).resolve()
     old_cwd = cur_cwd
@@ -1085,7 +1118,7 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
         for sub in _extract_command_substitutions(seg):
             nested(sub, possible_cwds, trace and trace.enter())
 
-        tokens = _strip_shell_grammar(_strip_redirections(_safe_split_tokens(seg)))
+        tokens = _strip_shell_grammar(_shell_words(seg))
         if not tokens:
             prev_was_cd = False
             continue
@@ -1142,27 +1175,21 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
         if not unwrapped:
             continue
 
-        # Track git -C / make -C / pnpm -C directory hints.
-        first_base = Path(unwrapped[0]).name
-        if first_base in ("git", "make", "pnpm") and len(unwrapped) >= 3:
-            for k in range(1, len(unwrapped) - 1):
-                if unwrapped[k] in ("-C", "--dir"):
-                    cand = Path(unwrapped[k + 1]).expanduser()
-                    seg_cwds = [(cand if cand.is_absolute() else (c / cand)).resolve() for c in seg_cwds]
-                    break
+        executed = _executable_words(unwrapped)
+        first_base = Path(executed[0]).name
 
         # Recursively expand sh/bash/zsh -c "..." (or stdin heredoc) and eval "..."
         if first_base in SHELL_BINARIES:
             c_idx = None
-            for k in range(1, len(unwrapped)):
-                arg = unwrapped[k]
+            for k in range(1, len(executed)):
+                arg = executed[k]
                 if arg == "--":
                     break
                 if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
                     c_idx = k
                     break
-            if c_idx is not None and c_idx + 1 < len(unwrapped):
-                inner = unwrapped[c_idx + 1]
+            if c_idx is not None and c_idx + 1 < len(executed):
+                inner = executed[c_idx + 1]
                 nested(inner, seg_cwds, trace and trace.enter(here))
                 if "t3-workflow-state.json" in seg:
                     results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, ""))
@@ -1172,14 +1199,16 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
                 if "t3-workflow-state.json" in seg:
                     results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, ""))
                 continue
-        if first_base == "eval" and len(unwrapped) > 1:
-            inner = " ".join(unwrapped[1:])
+        if first_base == "eval" and len(executed) > 1:
+            inner = " ".join(executed[1:])
             nested(inner, seg_cwds, trace and trace.enter(here))
             continue
 
-        found_cwds = possible_cwds if start_dirs else seg_cwds
-        results.append((tuple(dict.fromkeys(found_cwds)), seg, unwrapped, env_overrides, seg_hd_body))
-    return results
+        results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, seg_hd_body))
+    if start_dirs:
+        return results
+    return [(tuple(dict.fromkeys(_working_directory(start, tokens) for start in starts)), seg, tokens, *rest)
+            for starts, seg, tokens, *rest in results]
 
 
 def _is_wildcard_filter(val):
@@ -2014,31 +2043,29 @@ def classify_segment(raw_segment, tokens, policy):
 Decision = namedtuple("Decision", "tier framework target_count hint heavy_reason evidence_kind")
 
 
-def _execution_words(raw_segment, tokens):
-    """The words of a segment without its wrappers, also when xcrun has options that the suite identity keeps."""
-    words = _strip_shell_grammar(_strip_redirections(_safe_split_tokens(raw_segment)))
-    _, _, words, aborted = invocation_error.peel_command_wrappers(words, peel_xcrun_exec_flags=True)
-    return list(tokens) if aborted else _strip_shell_grammar(words) or list(tokens)
+def _command_text(raw_segment):
+    """The text of the command that a segment runs. The policy patterns match it, not what only the shell reads."""
+    return _OUTER_GRAMMAR_RE.sub("", _shell_text(raw_segment)[0])
 
 
-def decide_segment(raw_segment, tokens, policy, *, exec_argv=None):
-    """The one decision about a command for hook, check, run, unlock, failure capture and correction.
-
-    `exec_argv` replaces the words of the raw text when the caller has already parsed them."""
-    tier, framework, count, hint = classify_segment(raw_segment, tokens, policy)
+def decide_segment(raw_segment, tokens, policy):
+    """The one decision about a command for hook, check, run, unlock, failure capture and correction."""
+    text, words = _command_text(raw_segment), _executable_words(tokens)
+    tier, framework, count, hint = classify_segment(text, tokens, policy)
     decided = Decision(tier, framework, count, hint, None, build_evidence.VERIFICATION)
     # `run` decides about its inner command itself, so a pattern must not match that text here.
-    if not tokens or _is_managed_cli(tokens):
+    if not tokens or _is_managed_cli(words):
         return decided
-    heavy = heavy_build.recognize(raw_segment, exec_argv or _execution_words(raw_segment, tokens), policy)
+    heavy = heavy_build.recognize(text, words, policy)
     if heavy.reason is None:
         return decided
+    tier, framework, count, hint = classify_segment(text, words, policy)
     # A tier pattern is no proof of a test, and neither is a file name that only contains the word.
     plain = dict(policy, allowCommands=[], repoWidePatterns=[], taskFullPatterns=[], focusedPatterns=[])
-    detected, detector, _, _ = classify_segment(raw_segment, tokens, plain)
+    detected, detector, _, _ = classify_segment(text, words, plain)
     is_test = detected != "non-test" and detector != "test-script"
     if heavy.xcode:
-        # The detector above also takes the value of an option for an action, and does not see through xcrun options.
+        # The detector above also takes the value of an option for an action.
         is_test = heavy.xcode.is_test or is_test and detector.startswith("custom:")
         if not framework.startswith(("policy-", "custom:")):
             tier, framework, count, hint = (_xcodebuild_test_scope(heavy.xcode.only_testing, policy)
@@ -2053,23 +2080,14 @@ def decide_segment(raw_segment, tokens, policy, *, exec_argv=None):
 def read_command(command, cwd, ctx, option=None):
     """What a command text runs, as (suite key, tier, evidence kind). It does not ask how the command can be started.
 
-    The key is the one of a managed run of the same command. That run counts from its start directory, also for
-    `make -C`, and keeps every quoted word. A text without one clear command gives its raw hash and no tier, or an
-    error that names `option` when the caller needs one command."""
+    The key is the one of a managed run of the same command. A text without one clear command gives its raw hash and
+    no tier, or an error that names `option` when the caller needs one command."""
     found = []
-    for cwds, segment, tokens, _, _ in expand_commands(command, cwd, start_dirs=True):
+    for starts, segment, tokens, env, _ in expand_commands(command, cwd, start_dirs=True):
         if tokens[0] in ("cd", "pushd", "popd"):
             continue
-        words = written = _safe_split_tokens(segment)
-        if _has_redirection(segment):
-            words = _strip_redirections(words)
-        while words[0] in SHELL_GRAMMAR_PREFIXES:
-            words = words[1:]
-        if words != written:
-            segment = shlex.join(words)  # The patterns match the command, not what only the shell reads.
-        where, env, argv = _peel_env_and_wrappers(words, cwds[0])
-        decision = decide_segment(segment, argv, ctx["policy"], exec_argv=words)
-        found.append((suite_identity_hash(where, ctx["info"]["worktreeRoot"], argv, env), decision.tier, decision.evidence_kind))
+        decision = decide_segment(segment, tokens, ctx["policy"])
+        found.append((suite_identity_hash(starts[0], ctx["info"]["worktreeRoot"], tokens, env), decision.tier, decision.evidence_kind))
     full = [row for row in found if TIER_RANK[row[1]] >= TIER_RANK["task-full"]]
     if len(full or found) == 1:
         return (full or found)[0]
@@ -2079,11 +2097,28 @@ def read_command(command, cwd, ctx, option=None):
     return command_hash(command), None, build_evidence.BUILD if is_build else build_evidence.VERIFICATION
 
 
-def _heavy_hint(raw_segment, tier):
+def _managed_arguments(raw_segment, suite_key, root, cwd, start):
+    """What `run` needs to start exactly this suite from `cwd`, or a placeholder if no such line is certain."""
+    text = _command_text(raw_segment)
+    # What the shell still expands would be quoted below. In double quotes, that is only `$` and a backtick.
+    unquoted = re.sub(r"""\\.|'[^']*'|"((?:\\.|[^"\\])*)\"""", lambda found: re.sub(r"\\.|[^$`]", "", found[1] or ""), text)
+    words = _strip_shell_grammar(_safe_split_tokens(text))
+    for directory in () if re.search(r"""[$`*?\[~{(#'"]""", unquoted) else (cwd, start):
+        try:
+            spec = parse_final_gate_invocation(None, words, directory)
+        except ValueError:
+            break
+        if suite_identity_hash(spec["cwd"], root, spec["argv"], spec["env_overrides"]) == suite_key:
+            option = "" if directory == cwd else f"--cwd {shlex.quote(str(directory))} "
+            return f"{option}-- {shlex.join(words)}"
+    return "-- <the same command>"
+
+
+def _heavy_hint(arguments, tier):
     wide = " --allow-repo-wide" if tier == "repo-wide" else ""
     script = f'python3 -B "{ROOT / "scripts" / HOOK_MARKER}"'
     return (f"after convergence: {script} unlock-final --purpose <purpose>{wide} --reason '...', then "
-            f"{script} run -- {command_summary(raw_segment)}. For one build before that: "
+            f"{script} run {arguments}. For one build before that: "
             f"{script} grant-override{wide} --reason '...', then the same run. "
             "A build that is always free needs an allowCommands entry in the trusted test policy.")
 
@@ -2480,7 +2515,7 @@ def _segment_mutates_state_file(raw_seg, tokens, *, heredoc_body="", seg_cwd=Non
         for line in heredoc_body.splitlines():
             line_s = line.strip()
             if line_s and "t3-workflow-state.json" in line_s:
-                ltoks = _strip_shell_grammar(_strip_redirections(_safe_split_tokens(line_s)))
+                ltoks = _strip_shell_grammar(_shell_words(line_s))
                 if _segment_mutates_state_file(line_s, ltoks):
                     return True
     return False
@@ -2566,7 +2601,9 @@ def _already_verified(tg, head_sha, tier, suite_key=None, *, target_command_suit
     return None
 
 
-def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, heredoc_body=""):
+def _evaluate_segment_in_ctx(cwd, start, raw_seg, tokens, ctx, env_overrides=None, heredoc_body=""):
+    """Decide about one segment of a text that starts in `cwd`. The segment itself starts in `start`."""
+    seg_cwd = _working_directory(start, tokens)
     tamper = _detect_segment_tampering(raw_seg, tokens, ctx, heredoc_body=heredoc_body, seg_cwd=seg_cwd)
     state = ctx["state"]
     tg = state["testGate"]
@@ -2593,7 +2630,7 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, 
     decision = decide_segment(raw_seg, tokens, ctx["policy"])
     tier, fw, cnt, hint = decision[:4]
     heavy = decision.heavy_reason
-    skey = suite_identity_hash(seg_cwd, ctx["info"]["worktreeRoot"], tokens, env_overrides=env_overrides)
+    skey = suite_identity_hash(start, ctx["info"]["worktreeRoot"], tokens, env_overrides=env_overrides)
     base_res = {
         "governed": True,
         "role": ctx["role"],
@@ -2683,7 +2720,8 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, 
                     f"'{command_summary(raw_seg)}' is a heavy build ({heavy_build.LABELS[heavy]}) and is deferred to final-gate. "
                     f"It is blocked in stage '{stage}' (scope={effective_scope}, HEAD={head[:12]}){extra}."
                 ),
-                hint=_heavy_hint(raw_seg, tier) + (f" {hint}" if hint else ""),
+                hint=_heavy_hint(_managed_arguments(raw_seg, skey, ctx["info"]["worktreeRoot"], cwd, start), tier)
+                + (f" {hint}" if hint else ""),
             )
         return dict(
             base_res,
@@ -2737,18 +2775,19 @@ def _build_segments(command, cwd, places, ctx_for):
 
 
 def _places(expanded, cwd):
-    return list(dict.fromkeys([Path(cwd).resolve(), *(place for entry in expanded for place in entry[0])]))
+    return list(dict.fromkeys([Path(cwd).resolve(), *(_working_directory(start, tokens)
+                                                      for starts, _, tokens, *_ in expanded for start in starts)]))
 
 
 def build_segments(argv, cwd):
     """What the build output observer reads from a process that starts without a shell."""
-    return _build_segments(argv, cwd, _places(expand_commands(shlex.join(argv), cwd), cwd),
+    return _build_segments(argv, cwd, _places(expand_commands(shlex.join(argv), cwd, start_dirs=True), cwd),
                            functools.cache(discover_context))
 
 
 def evaluate_command(command, cwd, trace=None):
     """Evaluate EVERY expanded segment against ALL its candidate worktree contexts."""
-    expanded = expand_commands(command, cwd, trace=trace)
+    expanded = expand_commands(command, cwd, trace=trace, start_dirs=True)
     ctx_cache = {}
 
     def ctx_for(path_obj):
@@ -2772,17 +2811,18 @@ def evaluate_command(command, cwd, trace=None):
     governed_worktrees = []
     full_invocation_count = 0
     any_governed = False
-    for seg_cwds, raw_seg, tokens, env_overrides, heredoc_body in expanded:
+    for starts, raw_seg, tokens, env_overrides, heredoc_body in expanded:
         seg_had_full = False
-        for seg_cwd in seg_cwds:
-            ctx = ctx_for(seg_cwd)
+        for start in starts:
+            ctx = ctx_for(_working_directory(start, tokens))
             if ctx is None:
                 continue
             any_governed = True
             wt_str = str(ctx["info"]["worktreeRoot"])
             if wt_str not in governed_worktrees:
                 governed_worktrees.append(wt_str)
-            res = _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=env_overrides, heredoc_body=heredoc_body)
+            res = _evaluate_segment_in_ctx(Path(cwd).resolve(), start, raw_seg, tokens, ctx, env_overrides=env_overrides,
+                                           heredoc_body=heredoc_body)
             if not res["allowed"]:
                 res["governedWorktrees"] = governed_worktrees
                 res["fullSuiteCount"] = full_invocation_count
