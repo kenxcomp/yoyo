@@ -1,9 +1,11 @@
 # From Red to Green
 
-Contract `0768937`, Red `8650e34`, implementation `b86280d`, final code and tests `955f33d`. After the implementation, five test files changed, so Red was proven again: the final integration tests ran on the code of the contract commit in a separate clone. There all 49 new Python IDs fail at the assertion below and the 12 kept IDs pass. On the branch 60 passed in the last complete run and the remaining one, a time limit under load, passed when repeated alone (see "Later findings"). The shell block `build obligations` in `test-t3-cr-state.sh` fails on the contract and passes on the branch.
+Contract `7382950`, Red `30c7e76`, implementation `054dc90`, final code and tests `0f2b44f`. After the implementation, five test files changed, so Red was proven again: the final integration tests ran on the code of the contract commit in a separate clone. There all 49 new Python IDs fail at the assertion below and the 12 kept IDs pass. On the branch 60 passed in the last complete run and the remaining one, a time limit under load, passed when repeated alone (see "Later findings"). The shell block `build obligations` in `test-t3-cr-state.sh` fails on the contract and passes on the branch.
 
-The runs below were made before the rebase onto `origin/main` `72cdf6d`, which changed only READMEs and `plugin.json`
-files. The commit IDs here are the rebased ones; `git range-diff` shows every commit unchanged.
+The runs below were made before two rebases. The first one, onto `72cdf6d`, met only READMEs and `plugin.json` files.
+The second one, onto `21fec6c`, met the idle pause of the autonomous patrol, which also changes `group_cli.py` and
+`t3-flow.py`. Neither had a conflict. The commit IDs here are those after the second rebase. `git range-diff` shows only
+other context lines in two commits, and the input tree of the Red tests is the same.
 
 | ID | Contract stubs | Implementation | First failed assertion on the stubs |
 | --- | --- | --- | --- |
@@ -92,7 +94,7 @@ Four mutations of the implementation in separate clones are detected by the chan
 
 ## Affected suites
 
-macOS, with a load between 150 and 450 from other work. The code equals `b86280d` in all of them. The later change of one line, the six digits above, was followed by the five new files and `test_stale_run_unit`, `test_test_gate`.
+macOS, with a load between 150 and 450 from other work. The code equals `054dc90` in all of them. The later change of one line, the six digits above, was followed by the five new files and `test_stale_run_unit`, `test_test_gate`.
 
 | Suite | Result |
 | --- | --- |
@@ -129,7 +131,7 @@ macOS, with a load between 150 and 450 from other work. The code equals `b86280d
 
 The four failed peer-inquiry tests (`Racing.test_lockfile_staged_before_the_action`, `Recovering.test_stop_while_releasing_is_never_repeated`, `Releasing.test_a_holder_that_survives`, `Releasing.test_another_stream_that_names_the_worktree`) end with `time_budget` or a missed barrier. Three passed on the first repetition alone. The first one failed twice more at a load of about 400, also on the code of the contract, and passed at 220. This branch does not change `inquiry/`. In the baseline runs the same two files failed in the same way under load. `test-t3-cr-state.sh` passed before the contract (54 and 143 checks, 1540 s).
 
-Linux (container, kernel 6.12, Python 3.12, no Xcode): `test_process_identity` 7, `test_stale_run` 19, `test_stale_run_flow` 17 and `test_stale_run_unit` 22 tests, all OK. All four were repeated on `955f33d`, also because a fixture with a start one minute in the past failed on a virtual machine that had just booted.
+Linux (container, kernel 6.12, Python 3.12, no Xcode): `test_process_identity` 7, `test_stale_run` 19, `test_stale_run_flow` 17 and `test_stale_run_unit` 22 tests, all OK. All four were repeated on `0f2b44f`, also because a fixture with a start one minute in the past failed on a virtual machine that had just booted.
 
 Not run in this stage: the full list of `CLAUDE.md` on one final commit. It belongs to the final gate of Stage 3.
 
@@ -139,3 +141,5 @@ The reviews found defects that the tests above did not cover. The regression tes
 
 - `fixtures/build_obligations.json` has two new rows for corrections of both kinds that share a suite. On the stubs, `test_build_evidence.SharedObligations.test_fixtures` and the shell block `build obligations` still fail, now also for the first new row. On the code before the fix, the first new row failed in both resolvers.
 - `ObservedSystem` in `test_process_identity.py` also answers the new question for the start identity and the group of a process, so that its invented IDs never reach the system. The same IDs fail on the stubs as before.
+
+The later rounds changed no Red-owned file. Their regression tests are `Reports`, the classes for wrapper options, evidence kinds and missing `ps` lists, and `ReadingKeys` and `RecordedByHand` in the unit files. The last two belong to a redesign that the user chose after the same topic had come back four times: `read_command` tells what a command is, and `parse_final_gate_invocation` only decides if a managed run may start it.
