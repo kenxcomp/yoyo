@@ -368,8 +368,24 @@ def load_policy(repo_root=None, project_id=None, *, governed=False, base_sha=Non
 
 # --------------------------------------------------------- Shell & Classifier ----
 
-def _extract_command_substitutions(text):
-    """Extract inner command strings from $(...) and `...` outside single quotes."""
+def _names_xcodebuild(text):
+    """Whether no quote, separator or nested command in a comment of this text counts. Other texts are read as before."""
+    return "xcodebuild" in text.lower()
+
+
+def _comment_end(text, index):
+    """The index behind the comment at `index`, which is outside of quotes and nested parts. Without one, `index`."""
+    if text[index] != "#":
+        return index
+    # An escaped blank is part of a word, and a line continuation is nothing.
+    line = _CONTINUATION_RE.sub(lambda found: "x" if found[1] else "", text[:index]).rpartition("\n")[2]
+    # `${name% #*}` has no comment, and `(#i)` is a flag of a zsh pattern.
+    is_pattern = line.rfind("${") > line.rfind("}") or line[-1:] == "(" and re.match(r"#[^\s()]+\)", text[index:])
+    return index if is_pattern or line[-1:] not in " \t;|&(" else (text + "\n").index("\n", index)
+
+
+def _extract_command_substitutions(text, has_comments=False):
+    """Extract inner command strings from $(...) and `...` outside single quotes and comments."""
     subs = []
     n = len(text)
     i = 0
@@ -389,8 +405,10 @@ def _extract_command_substitutions(text):
             i += 1
             continue
         end = i if in_single else _nested_end(text, i)
+        if has_comments and not in_single and not in_double:
+            end = max(end, _comment_end(text, i))
         if end > i:
-            inner = text[i + (2 if ch == "$" else 1) : end - 1].strip()
+            inner = "" if ch == "#" else text[i + (2 if ch == "$" else 1) : end - 1].strip()
             if inner:
                 subs.append(inner)
             i = end
@@ -640,6 +658,7 @@ def split_shell_segments_with_ops(command, *, _heredocs_stripped=False):
         command = _strip_heredocs(command)
     segments = []
     buf = []
+    has_comments = _names_xcodebuild(command)
     n = len(command)
     i = 0
     in_single = False
@@ -671,6 +690,8 @@ def split_shell_segments_with_ops(command, *, _heredocs_stripped=False):
             i += 2
             continue
         end = i if in_single else _nested_end(command, i)
+        if has_comments and not in_single and not in_double:
+            end = max(end, _comment_end(command, i))
         if end > i:
             buf.append(command[i:end])
             i = end
@@ -759,7 +780,7 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
     else:
         if not cmd_str or not cmd_str.strip():
             raise ValueError("UNSAFE_FINAL_GATE_SHELL: empty final-gate command")
-        if _extract_command_substitutions(cmd_str) or "`" in cmd_str:
+        if _extract_command_substitutions(cmd_str, _names_xcodebuild(cmd_str)) or "`" in cmd_str:
             raise ValueError("UNSAFE_FINAL_GATE_SHELL: command substitutions are forbidden in final-gate runs; pass direct argv via 'run -- <cmd>'")
         segs = split_shell_segments_with_ops(cmd_str)
         if not segs or len(segs) > 2:
@@ -855,7 +876,7 @@ def _double_quoted(text, index):
         if end == start:
             end += 2 if text[start] == "\\" else 1
         piece = text[start:end]
-        value += {"\\\n": "", '\\"': '"', "\\\\": "\\"}.get(piece, piece)
+        value += {"\\\n": "", '\\"': '"', "\\\\": "\\", "\\$": "$", "\\`": "`"}.get(piece, piece)
     return (end + 1, value) if end < len(text) else (index + 1, '"')
 
 
@@ -870,8 +891,9 @@ def _read_shell(segment):
     out, words, index, state, is_redirected = [], [], 0, "blank", False
     while index < len(segment):
         # The comment behind any other command is still read, so that no tier outside of heavy builds changes.
-        if segment[index] == "#" and state == "blank" and _runs_xcodebuild(_executable_words(_strip_shell_grammar(words))):
-            index = (segment + "\n").index("\n", index)
+        end = _comment_end(segment, index)
+        if end > index and _runs_xcodebuild(_executable_words(_strip_shell_grammar(words))):
+            index = end
             continue
         operator = _REDIRECTION_RE.match(segment, index)
         process = _PROCESS_RE.match(segment, index)
@@ -1101,6 +1123,7 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
     prev_was_cd = False
 
     stripped_cmd, hd_bodies = _strip_heredocs_with_bodies(command)
+    has_comments = _names_xcodebuild(stripped_cmd)
     hd_idx = 0
 
     for seg, is_sub, sep_before, sep_after, _ in split_shell_segments_with_ops(stripped_cmd, _heredocs_stripped=True):
@@ -1115,11 +1138,11 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
             seg_hd_body = "\n".join(hd_bodies[hd_idx : hd_idx + seg_hd_cnt])
             hd_idx += seg_hd_cnt
 
-        for sub in _extract_command_substitutions(seg):
+        for sub in _extract_command_substitutions(seg, has_comments):
             nested(sub, possible_cwds, trace and trace.enter())
 
         tokens = _strip_shell_grammar(_read_shell(seg)[1])
-        if not tokens:
+        if not tokens or has_comments and tokens[0].startswith("#"):
             prev_was_cd = False
             continue
         if trace and tokens[0] in ("cd", "pushd", "popd"):
@@ -1764,13 +1787,15 @@ def classify_segment(raw_segment, tokens, policy, more_texts=()):
     for runner in policy["customRunners"]:
         if matches(runner["commandPattern"]):
             rname = f"custom:{runner['name']}"
-            if runner.get("repoWideFlags") and _count_flag_targets(tokens[1:], runner["repoWideFlags"]) > 0:
+            # The suite identity keeps the options of xcrun, so the first token can be a flag.
+            args = tokens if tokens[0].startswith("-") else tokens[1:]
+            if runner.get("repoWideFlags") and _count_flag_targets(args, runner["repoWideFlags"]) > 0:
                 return "repo-wide", rname, 0, f"Custom runner {runner['name']} invoked with repo-wide flag."
-            if runner.get("taskFullFlags") and _count_flag_targets(tokens[1:], runner["taskFullFlags"]) > 0:
+            if runner.get("taskFullFlags") and _count_flag_targets(args, runner["taskFullFlags"]) > 0:
                 return "task-full", rname, 0, f"Custom runner {runner['name']} invoked in task-full mode."
             focus_flags = runner.get("focusFlags") or []
             if focus_flags:
-                cnt = _count_flag_targets(tokens[1:], focus_flags)
+                cnt = _count_flag_targets(args, focus_flags)
                 if cnt > 0:
                     if cnt <= policy["maxFocusedTargets"]:
                         return "focused", rname, cnt, ""

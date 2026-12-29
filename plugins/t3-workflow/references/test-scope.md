@@ -179,7 +179,9 @@ child, also a heavy one.
 
 The gate reads `$(...)`, backticks, `<(...)` and `>(...)` as one argument each. The words in
 them never change what the outer command is. Commands in `$(...)` and backticks are
-checked as commands of their own.
+checked as commands of their own. A nested part ends too early at a `case` pattern such as
+`a)`, so write `(a)` there. In a text that names `xcodebuild`, nothing in a comment is a
+command.
 
 ```json
 {"heavyBuildPatterns": ["^make bundle\\b"], "releaseBuildPatterns": ["^fastlane (beta|release)\\b"]}

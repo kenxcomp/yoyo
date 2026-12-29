@@ -216,6 +216,7 @@ def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, 
     """Single canonical wrapper/env peeler shared by test_gate and invocation_error (C5, C30).
 
     Returns `(cwd, env_overrides, remaining_tokens, aborted)` preserving empty-string tokens.
+    In the overrides, a name with a dash is an option that chooses the program. It is no variable.
     """
     toks = [str(x) for x in tokens]
     env_overrides = {}
@@ -242,6 +243,8 @@ def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, 
                     toks[idx:idx + 1] = [t[:2], "-" + t[2:]]
                     continue
                 if t in ("-P", "-a", "--argv0") and idx + 1 < len(toks):
+                    if t == "-P":
+                        env_overrides[t] = toks[idx + 1]
                     idx += 2
                     continue
                 if t in ("-C", "--chdir") and idx + 1 < len(toks):
@@ -263,7 +266,7 @@ def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, 
                     idx += 1
                     continue
                 if t in ("-i", "-", "--ignore-environment"):
-                    env_overrides = {"*": None}
+                    env_overrides = {"*": None, **{k: v for k, v in env_overrides.items() if k.startswith("-")}}
                     idx += 1
                     continue
                 if t in ("-S", "--split-string") or t.startswith("--split-string=") or (t.startswith("-S") and len(t) > 2):
@@ -328,6 +331,8 @@ def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, 
                     if option in ("-d", "-e"):
                         name, _, text = value.partition("=")
                         env_overrides[name] = text if option == "-e" else None
+                    elif option == "-arch":
+                        env_overrides.setdefault(option, value)
             idx = behind
             if base in ("timeout", "gtimeout") and idx < len(toks) and not toks[idx].startswith("-"):
                 idx += 1  # duration argument

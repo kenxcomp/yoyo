@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -520,9 +521,11 @@ class WrappedCommands(support.GateFixture, unittest.TestCase):
         self.user_policy(customRunners=[{"name": "app", "commandPattern": "xcodebuild archive",
                                          "repoWideFlags": ["--toolchain"], "defaultWithoutFocus": "task-full"}])
         self.ok(self.override())
-        command = "xcrun --sdk macosx --toolchain swift xcodebuild archive"
-        self.assertEqual(self.check(command)["code"], "REPO_WIDE_FORBIDDEN_EVEN_IN_FINAL_GATE")
-        self.assertEqual((self.tg("run", "--command", command).returncode, self.xcode_log.exists()), (42, False))
+        for options in ("--sdk macosx --toolchain swift", "--toolchain swift"):
+            with self.subTest(options=options):
+                command = f"xcrun {options} xcodebuild archive"
+                self.assertEqual(self.check(command)["code"], "REPO_WIDE_FORBIDDEN_EVEN_IN_FINAL_GATE")
+                self.assertEqual((self.tg("run", "--command", command).returncode, self.xcode_log.exists()), (42, False))
 
     def test_release_test_needs_repo_wide(self):
         command = "command -- xcodebuild test -configuration Release"
@@ -563,6 +566,13 @@ class ReadingKeys(unittest.TestCase):
         "xcrun --sdk macosx swift test --configuration release", "swift test --configuration release",
         # C3: the key has the start directory.
         "make -C app bundle", "cd app && make -C app bundle", "env -C app make -C app bundle", "make -C /tmp bundle",
+        # C2: the options that choose the program.
+        "env -P /opt/a/bin xcodebuild archive", "env -iP /opt/a/bin pytest", "env -P /opt/a/bin -i pytest",
+        "arch -arch x86_64 -arch arm64 xcodebuild archive",
+        # C1: the text of a comment, and a dollar sign or a backtick that is escaped in double quotes.
+        "xcodebuild archive # now; xcodebuild test", "xcodebuild archive # $(xcodebuild test)",
+        "cd app && xcodebuild archive # it's | here", 'xcodebuild archive OTHER_SWIFT_FLAGS="\\$(inherited) -D FOO"',
+        'cd app && xcodebuild archive "\\$(xcodebuild test)"',
     )
     # What only the shell can do around a command.
     AROUND = (
@@ -637,6 +647,53 @@ class ReadingKeys(unittest.TestCase):
                 self.assert_reading(text.format("xcodebuild archive"), self.managed(command))
         self.assertEqual(self.hook("xcodebuild build -scheme a#b # archive")["code"], "ALLOWED_NON_TEST")
         self.assertEqual(self.hook("pytest # tests/a.py")["unwrappedTokens"], ["pytest", "#", "tests/a.py"])
+
+    ARCHIVE = "xcodebuild archive"
+    # C1: a text with a comment, and the one command in it that counts.
+    COMMENTS = (
+        ("# Let's build the app\nxcodebuild archive", ARCHIVE), ("# a \" b\n\n  # `c\nxcodebuild archive", ARCHIVE),
+        ("xcodebuild -version # Print Xcode's version\nxcodebuild archive", ARCHIVE),
+        ("echo a;# don't\nxcodebuild archive # it's", ARCHIVE), ("true &&# it's\nxcodebuild archive|# a \" b\ncat", ARCHIVE),
+        ("cd app  # it's here\nxcodebuild archive", "cd app && xcodebuild archive"),
+        ("xcodebuild archive # now; xcodebuild test", ARCHIVE), ("xcodebuild archive # a | xcodebuild test && b", ARCHIVE),
+        ("xcodebuild archive # $(xcodebuild test) `xcodebuild test`", ARCHIVE), ("# $(pytest)\nxcodebuild archive", ARCHIVE),
+        ("xcodebuild archive # it's\n# ) xcodebuild test\n", ARCHIVE), ("xcodebuild archive \\\n# it's; pytest\n", ARCHIVE),
+        ("bash -c 'xcodebuild archive # \"now\"; xcodebuild test'", ARCHIVE), ("(# it's\nxcodebuild archive # )\n)", ARCHIVE),
+        ("bash -c \"cd app # it's\nxcodebuild archive\"", "cd app && xcodebuild archive"),
+        ("{ # it's\nxcodebuild archive; }", ARCHIVE), ("XcodeBuild -version # it's\nxcodebuild archive", ARCHIVE),
+        ("xcodebuild archive a\\\\ # it's; pytest", "xcodebuild archive a\\\\"),
+        # The body of a heredoc has no comments.
+        ("cat <<E # it's\n# $(xcodebuild archive)\nE\n", ARCHIVE),
+    )
+    # C1: a `#` that starts no comment, so the archive behind it is still found.
+    NO_COMMENTS = ("${#x}", "$#", "a#b", '"# x"', "'# x'", "\\#", "a\\ #b", "a\\\n#b", "${x% #*}", "*(#qN)", "$(gen)#b")
+
+    def test_border_of_a_comment(self):
+        """C1: no quote, separator or nested command in a comment counts, in a text that names xcodebuild."""
+        for text, command in self.COMMENTS:
+            with self.subTest(text=text):
+                expected = self.managed(command)
+                self.assertEqual(expected[1:], ("task-full", "build"))
+                self.assert_reading(text, expected)
+                self.assertEqual(self.hook(text)["code"], "TASK_FULL_FORBIDDEN_IN_STAGE")
+        for word in self.NO_COMMENTS:
+            with self.subTest(word=word):
+                self.assert_reading(f"xcodebuild -version {word}; xcodebuild archive", self.managed(self.ARCHIVE))
+        # The comment is still a part of the text that a pattern can match.
+        self.ctx["policy"] = policy(allowCommands=["# trusted; it's"])
+        self.assertEqual(self.hook("xcodebuild archive # trusted; it's fine")["framework"], "policy-allow")
+        # Any other text is read as before.
+        self.assertEqual(self.hook("pytest # it's; pytest")["unwrappedTokens"][:3], ["pytest", "#", "it's;"])
+
+    def test_words_are_the_arguments_of_bash(self):
+        """C1: every quoting form once. bash only prints its arguments."""
+        forms = (r"a\ b\#\'\"\\ c", "'a b' '\\$x \\`' 'a'b", r'"\$x" "\`x\`" "\"" "\\" "\a \#"', '"a\\\nb" c\\\nd', r'"\$(gen a) b"c',
+                 r'"\\\$x"', "a>/dev/null b 2>&1", ">/dev/null a", "a#b '# x' # it's; b", "\"\" ''")
+        script = "xcodebuild() { printf '%s\\0' \"$#\" \"$@\" >&3; }\n" + "".join(f"xcodebuild {form}\n" for form in forms)
+        printed = subprocess.run(["bash", "-c", "exec 3>&1\n" + script], capture_output=True, text=True, check=True).stdout
+        found = [row[2][1:] for row in test_gate.expand_commands(script.partition("\n")[2], os.getcwd())]
+        self.assertEqual(printed.split("\0")[:-1], [word for words in found for word in (str(len(words)), *words)])
+        self.assertEqual(len(found), len(forms))
 
     # A pattern, a command text that it matches, the command of its managed run, and the evidence kind.
     MATCHES = (
@@ -719,7 +776,8 @@ class ReadingKeys(unittest.TestCase):
                 with self.subTest(command=command):
                     self.assertIn(Path.cwd().resolve(), test_gate.expand_commands(command, os.getcwd())[-1][0])
 
-    FRONT, BEHIND = "xcrun --sdk macosx --toolchain {} xcodebuild archive", "xcrun --sdk macosx xcodebuild archive --toolchain {}"
+    FIRST, FRONT, BEHIND = ("xcrun --toolchain {} xcodebuild archive", "xcrun --sdk macosx --toolchain {} xcodebuild archive",
+                            "xcrun --sdk macosx xcodebuild archive --toolchain {}")
 
     def test_custom_runner_keeps_the_tier_of_its_flags(self):
         """C2: a flag counts in front of the executable as behind it."""
@@ -729,7 +787,7 @@ class ReadingKeys(unittest.TestCase):
             ("focusFlags", "focused", "task-full", "has 4 focus targets"),
             ("focusFlags", "repo-wide", "repo-wide", "Pass a focus flag"),
         ):
-            for form in (self.FRONT, self.BEHIND):
+            for form in (self.FIRST, self.FRONT, self.BEHIND):
                 command = form.format("a" if default == "repo-wide" else "a,b,c,d")
                 if default == "repo-wide" and form == self.BEHIND:
                     tier, hint = "task-full", ""  # The focus is known in both readings.
@@ -758,9 +816,19 @@ class ReadingKeys(unittest.TestCase):
         """C1, C2: control. The keys above are equal because the commands are, not because the reader drops words."""
         for one, other in (("xcodebuild archive2>log", "xcodebuild archive>log"), ("pytest '>3'", "pytest"),
                            ("xcrun --sdk macosx xcodebuild archive", "xcrun --sdk iphoneos xcodebuild archive"),
-                           ("make -C app bundle", "cd app && make -C app bundle")):
+                           ("make -C app bundle", "cd app && make -C app bundle"),
+                           ("env -P /opt/a/bin xcodebuild archive", "env -P /opt/b/bin xcodebuild archive"),
+                           ("env -P /opt/a/bin xcodebuild archive", "xcodebuild archive"),
+                           ("env -P /opt/a/bin -i pytest", "env -iP /opt/b/bin pytest"),
+                           ("arch -arch arm64 xcodebuild archive", "arch -arch x86_64 xcodebuild archive")):
             with self.subTest(one=one):
                 self.assertNotEqual(self.read(one)[0], self.read(other)[0])
+
+    def test_search_path_is_no_variable_of_the_process(self):
+        """C2: only `env` itself reads it."""
+        spec = test_gate.parse_final_gate_invocation("A=1 env -P /opt/a/bin pytest", None, os.getcwd())
+        self.assertEqual((spec["exec_env"], spec["exec_argv"]), ({"A": "1"}, ["env", "-P", "/opt/a/bin", "pytest"]))
+        self.assertEqual(spec["env_overrides"], {"A": "1", "-P": "/opt/a/bin"})
 
     def printed(self, command):
         """The arguments of `run` in the refusal of a heavy build, as the shell passes them."""
@@ -777,6 +845,7 @@ class ReadingKeys(unittest.TestCase):
             (f'sh -c "{plain}"', plain), (f"MODE='a b' timeout 9 {plain} | tee log", f"MODE='a b' timeout 9 {plain}"),
             ("xcodebuild archive -scheme '$HOME *'", "xcodebuild archive -scheme '$HOME *'"),
             ("make -C app bundle >log", "make -C app bundle"),
+            ('xcodebuild archive A="\\$(inherited) \\`b\\`" # it\'s', "xcodebuild archive 'A=$(inherited) `b`'"),
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.printed(command), ["--", *shlex.split(runs)])
@@ -864,6 +933,19 @@ class RecordedByHand(support.GateFixture, unittest.TestCase):
             with self.subTest(command=command):
                 support.seed_gate(self.host_wt, pendingFailureDiagnosis=None)
                 self.assertEqual(self.record(command + ">b.log"), (self.key(command), "build"))
+
+    def test_comment_and_escape_keep_key_and_kind(self):
+        """C1: the managed run passes on what the shell passes, and settles the recorded failure."""
+        for text, words in (("xcodebuild archive # now; xcodebuild test", ["archive"]),
+                            ('xcodebuild archive F="\\$(inherited) -D FOO"', ["archive", "F=$(inherited) -D FOO"])):
+            with self.subTest(text=text):
+                support.seed_gate(self.host_wt, pendingFailureDiagnosis=None, failureHistory=[], buildRuns=[], lease=None)
+                self.xcode_log.unlink(missing_ok=True)
+                self.assertEqual(self.record(text), (self.key(shlex.join(["xcodebuild", *words])), "build"))
+                self.ok(self.diagnose())
+                self.ok(self.unlock())
+                self.ok(self.tg("run", "--command", text))
+                self.assertEqual((self.xcode_log.read_text().splitlines(), self.open()), (words, []))
 
     def test_nested_part_keeps_key_and_kind(self):
         """C1: both texts of the review. `run` refuses them, because only a shell can start them."""
