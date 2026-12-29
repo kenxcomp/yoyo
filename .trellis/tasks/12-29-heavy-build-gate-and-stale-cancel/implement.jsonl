@@ -1,0 +1,11 @@
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Reuse the wrapper peeler, CAS helper, suite key and receipt store instead of new variants"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Gate, runner, flow and CR state must agree on who owns run, lease and pause"}
+{"file": "docs/agent-architecture.md", "reason": "Stage authority, evidence and recovery rules that the triggers must respect"}
+{"file": "plugins/t3-workflow/references/test-scope.md", "reason": "Contract of tiers, leases, managed runs and abort-run that this task extends"}
+{"file": "plugins/t3-workflow/references/test-policy.schema.json", "reason": "Closed policy schema that gets two optional keys"}
+{"file": "plugins/t3-workflow/references/workflow-state.schema.json", "reason": "State shape that gets the optional keys of the design table"}
+{"file": "plugins/t3-workflow/references/build-outputs.md", "reason": "Precedent for optional state keys and unsupported downgrade"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Result, receipt, consume and reconcile contract that the pause must not change"}
+{"file": "plugins/t3-cr-loop/references/review-protocol.md", "reason": "Order of the pre-gate check, the unlock and the strict call"}
+{"file": ".trellis/tasks/12-29-heavy-build-gate-and-stale-cancel/design.md", "reason": "Invariants I-1 to I-8, attach, observation, obligation, slot and lease tables"}
+{"file": ".trellis/tasks/12-29-heavy-build-gate-and-stale-cancel/research/plans/review-ledger.md", "reason": "Dispositions and guards of D1 to D16"}
