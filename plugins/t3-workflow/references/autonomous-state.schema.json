@@ -73,7 +73,7 @@
         "transfers": {
           "type": "integer",
           "minimum": 0,
-          "description": "Previous leads of the group when the schedule was last seen with the current lead. Absent means 0"
+          "description": "Ownership changes of the group that need no takeover: the number at enable, then the number when the schedule was last seen with the current lead. Absent means 0"
         }
       }
     },

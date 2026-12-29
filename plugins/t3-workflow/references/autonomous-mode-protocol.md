@@ -160,8 +160,8 @@ The host stores the prompt of an existing schedule. With an older prompt a sessi
 Before you install an older version, do this for each enabled grouped session while the present version is still installed:
 
 1. Run `patrol-check` until no `rebind`, `takeover` or `wait` is left.
-2. Send one `schedule_task` with the bound `scheduledTaskId`, the previous prompt template and `enabled: true`.
-3. Run `patrol-check` without `--file`, then pass only the answer of step 2 with its `request`, and stop there. This ends a pause, whatever the answer says. An idle group gets `observe` with reads. Do not make them: with their answers the check would pause again.
+2. Send one `schedule_task` with the bound `scheduledTaskId`, the previous prompt template and `enabled: true`. Go on only when the answer shows this schedule with `enabled: true`. After an error or an unclear answer send the same call again: a repeat is harmless. While none succeeds, keep the present version or disable the session.
+3. Run `patrol-check` without `--file`, then pass only that successful answer with its `request`, and stop there. This ends a pause. An idle group gets `observe` with reads. Do not make them: with their answers the check would pause again.
 4. Verify `PATROL_STATE=active` without a `PATROL_OPERATION`. Disable a session that nobody needs instead.
 
 The older code ignores the added fields.

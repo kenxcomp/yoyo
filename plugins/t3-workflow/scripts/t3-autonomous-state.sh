@@ -131,14 +131,16 @@ lookup_group_target_ref_readonly() {
   ' -- "$_lgt_common/t3-project-groups-v1/groups" "$_lgt_gid"
 }
 
+# With "transfers" as the fourth word an active group also gets the number of its ownership changes: `active 2`.
 lookup_group_status_readonly() {
   _lgs_common="$1"
   _lgs_gid="$2"
   _lgs_tref="${3:-}"
+  _lgs_with="${4:-}"
   [ -n "$_lgs_common" ] && [ -n "$_lgs_gid" ] && [ -d "$_lgs_common/t3-project-groups-v1/groups" ] || return 0
   perl -MJSON::PP -MDigest::SHA=sha256_hex -MEncode -e '
     use strict; use warnings;
-    my ($gdir, $gid, $tref_bytes) = @ARGV;
+    my ($gdir, $gid, $tref_bytes, $with) = @ARGV;
     # Single authoritative slot check: a grouped session is active ONLY if the canonical slot file for
     # (targetRef, optional stream) STILL belongs to this exact groupId with status=active (never
     # reactivated after close + recreate on same slot, C19; supports multi-stream groups, whitespace
@@ -163,7 +165,9 @@ lookup_group_status_readonly() {
         ? sha256_hex($gtref_bytes . "\0" . $stream_bytes) . ".json"
         : sha256_hex($gtref_bytes) . ".json";
       return "closed" if $name ne $want;
-      return (($d->{status} // "active") eq "active") ? "active" : "closed";
+      return "closed" unless ($d->{status} // "active") eq "active";
+      return "active" unless $with eq "transfers";
+      return "active " . (ref($d->{previousLeads}) eq "ARRAY" ? scalar(@{$d->{previousLeads}}) : 0);
     };
     my $def_name = "";
     if (defined $tref_bytes && length $tref_bytes) {
@@ -186,7 +190,7 @@ lookup_group_status_readonly() {
       }
     }
     print "closed\n";
-  ' -- "$_lgs_common/t3-project-groups-v1/groups" "$_lgs_gid" "$_lgs_tref"
+  ' -- "$_lgs_common/t3-project-groups-v1/groups" "$_lgs_gid" "$_lgs_tref" "$_lgs_with"
 }
 
 load_standing_lib() {
@@ -1209,13 +1213,14 @@ run_auto_perl() {
       my ($d) = @_;
       my $patrol = $d->{patrolState} // "active";
       my $step = $d->{patrolOperation};
-      my $kind = ref($step) eq "HASH" ? $step->{kind} : defined($step) ? "damaged" : undef;
+      my $kind = ref($step) eq "HASH" ? $step->{kind} : undef;
+      $kind = "damaged" unless defined $kind && !ref($kind) && $kind =~ /\A(?:pause|rebind)\z/;
       out_line("PATROL_STATE=$patrol");
-      out_line("PATROL_OPERATION=$kind") if defined $kind && $patrol ne "idle_paused";
+      out_line("PATROL_OPERATION=$kind") if exists $d->{patrolOperation} && $patrol ne "idle_paused";
     };
 
     if ($op eq "enable") {
-      my ($st_file, $proj_key, $git_common_raw, $scope_raw, $coord_key, $coord_id_raw, $coord_link_raw, $target_br_raw, $allow_targets_raw, $disable_pr_merge, $interval_ms, $note_raw, $now, $group_id_raw, $target_ref_raw) = @ARGV;
+      my ($st_file, $proj_key, $git_common_raw, $scope_raw, $coord_key, $coord_id_raw, $coord_link_raw, $target_br_raw, $allow_targets_raw, $disable_pr_merge, $interval_ms, $note_raw, $now, $group_id_raw, $target_ref_raw, $transfers) = @ARGV;
       my ($git_common, $scope_lbl, $coord_id, $coord_link, $target_br, $allow_targets_str, $note, $group_id, $target_ref) = map { $dec_utf8->($_) }
         ($git_common_raw, $scope_raw, $coord_id_raw, $coord_link_raw, $target_br_raw, $allow_targets_raw, $note_raw, $group_id_raw // "", $target_ref_raw // "");
       fail2("interval-ms must be an integer >= 60000") unless defined($interval_ms) && $interval_ms =~ /\A[0-9]+\z/ && int($interval_ms) >= 60000;
@@ -1304,6 +1309,8 @@ run_auto_perl() {
       if (length($group_id)) {
         $state->{groupId} = $group_id;
         $state->{targetRef} = $target_ref;
+        # A lead that was replaced before this session never owned it. Absent means 0.
+        $state->{schedule}{transfers} = int($transfers) if $transfers;
       }
       $commit_plain_atomically->($st_file, $state);
       out_line("ALREADY_ACTIVE=0");
@@ -2297,10 +2304,13 @@ case "$CMD" in
 
   enable)
     discover_session_target "$COORD_ARG" "" "enable" "$GROUP_ARG" "$TARGET_REF_ARG"
+    _transfers=0
     if [ -n "$RESOLVED_GROUP_ID" ] && [ -n "$GIT_COMMON_DIR" ] && [ -d "$GIT_COMMON_DIR/t3-project-groups-v1/groups" ]; then
-      if ! _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" 2>/dev/null) || [ "$_gst" != "active" ]; then
-        die "cannot enable autonomous mode for closed or replaced project group $RESOLVED_GROUP_ID"
-      fi
+      _gst=$(lookup_group_status_readonly "$GIT_COMMON_DIR" "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" transfers 2>/dev/null) || _gst=""
+      case "$_gst" in
+        "active "*) _transfers="${_gst#active }" ;;
+        *) die "cannot enable autonomous mode for closed or replaced project group $RESOLVED_GROUP_ID" ;;
+      esac
     fi
     # A --scope session belongs to no project. Every other enable holds this until the session file is published.
     if [ -z "$SCOPE_ARG" ]; then
@@ -2320,7 +2330,7 @@ case "$CMD" in
     run_auto_perl enable "$RESOLVED_STATE_FILE" "$PROJECT_KEY" "$GIT_COMMON_DIR" "$SCOPE_LABEL" \
       "$RESOLVED_COORD_KEY" "$_cid" "$COORD_LINK_ARG" "$TARGET_BRANCH_ARG" \
       "$ALLOW_MERGE_TARGETS_ARG" "$DISABLE_PR_MERGE_ARG" "$_iv" "$NOTE_ARG" "$(now_utc)" \
-      "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF"
+      "$RESOLVED_GROUP_ID" "$RESOLVED_TARGET_REF" "$_transfers"
     ;;
 
   bind-schedule)

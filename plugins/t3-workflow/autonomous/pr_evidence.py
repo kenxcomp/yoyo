@@ -15,7 +15,7 @@ from communication.group_store import load_verified_frozen_command
 from sidebar.archive import IDLE_STATUSES
 from sidebar.layout import LOCAL as THIS_MACHINE
 
-from .session import DAMAGED, TIME, collection, is_count, is_text, reason
+from .session import DAMAGED, collection, is_count, is_text, reason
 
 DIMENSION = "openPullRequests"
 MAX_AGE = 600
@@ -25,6 +25,7 @@ _OPEN = ("open", "draft")
 _STATES = (*_OPEN, "closed", "merged")
 _URL = re.compile(r"https://(?P<host>[^/]+)/(?P<repository>[^/]+/.+?)/(?:-/)?"
                   r"(?:pull|pulls|pull-requests|merge_requests)/(?P<number>[0-9]+)(?:[/?#].*)?")
+_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 _SNAPSHOT = re.compile(r"[0-9a-f]{64}")
 
 
@@ -195,7 +196,7 @@ def failure(result):
 
 
 def _seconds(value):
-    require(isinstance(value, str) and TIME.fullmatch(value), "--file: invalid request.issuedAt")
+    require(isinstance(value, str) and _TIME.fullmatch(value), "--file: invalid request.issuedAt")
     return calendar.timegm(time.strptime(value, "%Y-%m-%dT%H:%M:%SZ"))
 
 

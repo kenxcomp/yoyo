@@ -436,24 +436,29 @@ class Ownership(PatrolFixture):
         self.assertEqual(session.former_leads({"leadThreadId": "a", "previousLeads": [
             {"threadId": "a"}, {"threadId": "b"}, {"threadId": "b"}]}, {"schedule": {}}), ["b"])
 
-    def test_a_lead_that_was_replaced_before_the_session_began_does_not_count(self):
-        group = {"leadThreadId": "c", "previousLeads": [
-            {"threadId": "a", "replacedAt": "2026-01-01T00:00:01Z"}, {"threadId": "b", "replacedAt": "2026-01-01T00:00:03Z"}]}
-        for began, former in (("2026-01-01T00:00:04Z", []), ("2026-01-01T00:00:03Z", ["b"]),
-                              ("2026-01-01T00:00:02Z", ["b"]), ("2026-01-01T00:00:01Z", ["a", "b"]), ("", ["a", "b"])):
-            with self.subTest(began):
-                data = {"enabledAt": began, "schedule": {}}
-                self.assertEqual(session.former_leads(group, data), former)
-                self.assertEqual(session.has_open_takeover(group, data), bool(former))
+    def enable_again(self):
+        self.shell("disable", *self.identity, "--session", self.sid, "--schedule-cleanup-status", "deleted")
+        self.sid = re.search(r"^SESSION_ID=(.+)$", self.shell("enable", *self.identity, "--coordinator", LEAD), re.M)[1]
 
     def test_a_session_enabled_after_a_takeover_gets_its_schedule_at_once(self):
+        self.assertNotIn("transfers", self.data()["schedule"])
         self.take_over("lead-2")
-        path = group_store.group_path(self.repo, "refs/heads/main")
-        group = self.group()
-        group["previousLeads"][0]["replacedAt"] = "2026-01-01T00:00:00Z"
-        path.write_text(json.dumps(group))
-        self.edit(schedule={**self.data()["schedule"], "scheduledTaskId": ""})
+        self.enable_again()
+        self.assertEqual(self.data()["schedule"]["transfers"], 1)
+        self.assertEqual(session.former_leads(self.group(), self.data()), [])
         self.assertEqual(self.check(lead="lead-2")["action"], "rebind")
+
+    def test_a_later_takeover_counts_when_the_clock_went_back(self):
+        self.take_over("lead-2")
+        self.enable_again()
+        self.take_over("lead-3")
+        group = self.group()
+        group["previousLeads"][1]["replacedAt"] = "2026-01-01T00:00:00Z"
+        group_store.group_path(self.repo, "refs/heads/main").write_text(json.dumps(group))
+        self.assertEqual(session.former_leads(self.group(), self.data()), ["lead-2"])
+        found = self.check(lead="lead-3")
+        self.assertNotEqual(found["action"], "rebind")
+        self.assertIn({"tool": "t3_thread_read", "args": {"threadId": "lead-2"}}, found["reads"])
 
     def test_the_new_lead_waits_and_then_deletes(self):
         self.take_over("lead-2")

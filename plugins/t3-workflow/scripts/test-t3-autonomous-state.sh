@@ -657,6 +657,11 @@ perl -MJSON::PP -0777 -i -pe 'my $d = JSON::PP->new->utf8->decode($_); $d->{pend
 st_bad=$(bash "$AUTO_STATE" status --session "$SID_GP" 2>/dev/null)
 expect "status survives a damaged operation and list" "0:active:damaged:1" \
   "$?:$(printf '%s\n' "$st_bad" | kv PATROL_STATE):$(printf '%s\n' "$st_bad" | kv PATROL_OPERATION):$(printf '%s\n' "$st_bad" | kv PENDING_DECISIONS_COUNT)"
+for bad in 'null' '{}' '{"kind":"other"}' '{"kind":["pause"]}'; do
+  cp "$FILE_GP.whole" "$FILE_GP"
+  BAD="$bad" perl -MJSON::PP -0777 -i -pe 'my $d = JSON::PP->new->utf8->decode($_); $d->{patrolOperation} = JSON::PP->new->allow_nonref->decode($ENV{BAD}); $_ = JSON::PP->new->utf8->canonical->encode($d)' "$FILE_GP"
+  expect "status reports the unusable operation $bad" "active:damaged" "$(bash "$AUTO_STATE" status --session "$SID_GP" 2>/dev/null | sed -n -E "s/^PATROL_(STATE|OPERATION)=//p" | paste -sd: -)"
+done
 mv "$FILE_GP.whole" "$FILE_GP"
 dis_gp=$(bash "$AUTO_STATE" disable --session "$SID_GP" --schedule-cleanup-status none)
 expect "disable ends an open operation" "0:0" "$?:$(grep -c patrolOperation "$FILE_GP")"
