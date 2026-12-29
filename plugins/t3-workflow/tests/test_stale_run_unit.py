@@ -331,10 +331,10 @@ class PlatformParsers(unittest.TestCase):
     def test_darwin_start_time(self):
         head = struct.pack("=12I16s32s5Ii", *range(12), b"python3", b"python3", *range(5), 0)
         self.assertEqual(process_identity.parse_bsdinfo(head + struct.pack("=2Q", 1767225600, 42)),
-                         "darwin-bsdinfo:1767225600.42")
+                         "darwin-bsdinfo:1767225600.000042")
         self.assertIsNone(process_identity.parse_bsdinfo(head + struct.pack("=2Q", 0, 0)))
         self.assertIsNone(process_identity.parse_bsdinfo(head))
-        self.assertAlmostEqual(process_identity.System().start_time("darwin-bsdinfo:1767225600.42"), 1767225600.000042,
+        self.assertAlmostEqual(process_identity.System().start_time("darwin-bsdinfo:1767225600.000042"), 1767225600.000042,
                                places=5)
 
     def test_linux_start_ticks(self):

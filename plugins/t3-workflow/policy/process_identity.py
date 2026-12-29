@@ -51,7 +51,7 @@ def parse_bsdinfo(data):
     if len(data) != BSDINFO.size:
         return None
     seconds, microseconds = BSDINFO.unpack(data)[-2:]
-    return f"{DARWIN}{seconds}.{microseconds}" if seconds else None
+    return f"{DARWIN}{seconds}.{microseconds:06d}" if seconds else None
 
 
 def parse_proc_stat(text, boot_id):
