@@ -1,6 +1,14 @@
 # Yoyo for T3 Code
 
-**Choose which models design, build, test and review your code.** Yoyo opens a local web UI inside T3 Code, next to your conversation. Set a default for each role, then change just the roles you need for one task.
+**Multi-model engineering orchestration for T3 Code.** Yoyo takes a change from requirement to pull request and lets you choose a model for each role. In the full pipeline, planning, implementation, testing and review run as separate agents with explicit handoffs.
+
+- **Models by role.** Set the model and reasoning effort for 15 roles in a local web UI next to your conversation, for one task, a coordinator, a project or all projects.
+- **Plan, build, review.** Triple-blind planning, Red/Blue adversarial TDD and code review by a multi-model council.
+- **Coordination.** You talk to one Branch Coordinator. Its background Dispatcher is the single writer of workflow state. The optional Kerrigan hub brings all your coordinators into one thread.
+- **Unattended work.** Autonomous / overnight mode is opt-in, and a local panel lets you audit its decisions.
+- **Checks and limits.** A visual fidelity gate runs before the PR when a task builds a locked design. A machine-wide cap limits coding Workers, 3 at a time by default.
+- **Across repositories.** Route work into another repository, or ask the coordinator that holds a port or lockfile you need.
+- **Retry and clean up.** Fork several models from a breakpoint, compare the results, and audit the disk space that finished tasks still use.
 
 [简体中文](README_CN.md) · [First-time installation](#first-time-installation) · [Upgrade](#upgrade-an-existing-installation) · [Workflow guide](#choose-a-workflow) · [Model settings](plugins/t3-workflow/README.md#local-model-settings)
 
@@ -105,7 +113,9 @@ For a first run, try `/t3-cr-loop` on a branch with committed changes. Planning 
 
 New local three-stage tasks keep the Host context unless the coordinator needs a reset for capacity, handoff or recovery. For ordinary full TDD with assessed risk, coordinators can request [routine review](plugins/t3-workflow/references/policy.md). A locked three-way blind design can proceed to implementation planning. A clean initial council or eligible local recheck can proceed to final verification. Strict review remains for high-risk, existing and unspecified reviews. Ask the user whether to open separate cards for confirmed out-of-scope medium/high defects, grouping related instances by cause.
 
-[Select checks](plugins/t3-workflow/references/test-scope.md) for a patch, task acceptance or all modules' business integration scenarios before release. Keep project runner and authorization boundaries. Compare UI options only for genuine design choices. Use breakpoint retries on request.
+At most 3 coding Workers run at the same time on this machine by default, over all repositories, and further tasks wait in order. Change the [Worker cap](plugins/t3-workflow/README.md#a-cap-for-coding-workers) for the machine or one project with `t3-policy.py wip`.
+
+[Select checks](plugins/t3-workflow/references/test-scope.md) for a patch, task acceptance or all modules' business integration scenarios before release. Keep project runner and authorization boundaries. [Tests follow the risk](plugins/t3-workflow/references/test-scope.md#tests-by-risk-class): core domain changes need full Red/Blue contract tests, while UI polish needs screenshots or interaction evidence and unit tests only where there is logic worth testing. In the `ui-light` review tier, findings about tests alone are [P3 and do not block](plugins/t3-cr-loop/README.md#risk-tiers). Compare UI options only for genuine design choices. Use breakpoint retries on request.
 
 ### Choose a workflow tier and model profile
 

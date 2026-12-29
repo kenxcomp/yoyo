@@ -43,7 +43,7 @@ T3 Tri-Plan 是一个只包含 `/t3-tri-plan` 一个技能的独立插件。它�
 <summary><b>能力细节</b></summary>
 
 1. **真正的三方盲设计（阶段 1）**
-   - 并行派发 3 个相互独立的只读 `delegate_task` 设计者（在 `orchestrator_capabilities` 显示可用时，预推荐 `antigravity/gemini-4-neon`、`claudeAgent/claude-opus-5-5` 与 `codex/gpt-6.2-sol`）。
+   - 并行派发 3 个相互独立的只读 `delegate_task` 设计者（预推荐[规程默认值](references/plan-protocol.md)中经 `orchestrator_capabilities` 确认可用的模型，Antigravity、Claude 和 Codex 各一个）。
    - 子任务零父线程历史、零磁盘写入：方案以纯 Markdown 写在最终回复中，并由识别代码围栏的 `validate-candidate.pl` 校验。全部收齐后才原子写入打乱后的匿名槽位文件（`candidates/candidate-{a,b,c}.md`）。
 2. **零历史匿名盲评与揭示前冻结（阶段 2）**
    - 全新的零历史只读盲评委对照真实仓库代码评估匿名候选，选出 **1 个主胜出方案** + **精准择优项**。每个择优项都必须有属于对应来源槽位的 `CONFIRMED` `file:line` 事实核验。评委产出的 `blind-eval.json`、`synthesis-body-locked.md` 与 `initial-design.md` 在 `reveal-blind-map` 解锁**之前**锁定。
@@ -144,10 +144,10 @@ bash plugins/t3-tri-plan/scripts/install-skills.sh --uninstall
 
 | 参数 | 示例 | 作用范围 |
 | --- | --- | --- |
-| `designers=` | `designers=antigravity/gemini-4-neon,claudeAgent/claude-opus-5-5,codex/gpt-6.2-sol` | 阶段 1 设计者 |
+| `designers=` | `designers=antigravity/gemini-4-neon,claudeAgent/claude-opus-5-6,codex/gpt-6.2-sol` | 阶段 1 设计者 |
 | `judge=` | `judge=codex/gpt-6.2-sol:high` | 仅阶段 2a 评委；不会被 `single=` 或 `model=` 间接改变 |
 | `model=` / `effort=` | `model=codex/gpt-6.2-sol` / `effort=high` | 默认模型与推理强度 |
-| `council=` | `council=antigravity/gemini-4-neon:high,claudeAgent/claude-opus-5-5:high,codex/gpt-6.2-sol:high` | 阶段 3 会审轮 |
+| `council=` | `council=antigravity/gemini-4-neon:high,claudeAgent/claude-opus-5-6:high,codex/gpt-6.2-sol:high` | 阶段 3 会审轮 |
 | `single=` | `single=codex/gpt-6.2-sol:high` | 仅阶段 3；与 `model=` / `council=` 冲突 |
 
 ## 安全、完整性与 Trellis 兼容

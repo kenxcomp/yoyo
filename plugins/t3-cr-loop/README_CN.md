@@ -56,8 +56,8 @@ Run t3-cr-loop-pr and open a PR.
 单次调用覆盖：
 
 ```text
-Run t3-cr-loop model=claudeAgent/claude-opus-5-5 effort=xhigh
-Run t3-cr-loop council=antigravity/gemini-4-neon:xhigh,claudeAgent/claude-opus-5-5:max,codex/gpt-6.2-sol:high
+Run t3-cr-loop model=claudeAgent/claude-opus-5-6 effort=xhigh
+Run t3-cr-loop council=antigravity/gemini-4-neon:xhigh,claudeAgent/claude-opus-5-6:max,codex/gpt-6.2-sol:high
 Run t3-cr-loop single=codex/gpt-6.2-sol:high
 Run t3-cr-loop reconfigure
 ```
@@ -76,7 +76,7 @@ Run t3-cr-loop reconfigure
 1. **动态主机发现**：调用 T3 Code `orchestrator_capabilities`（`omittedModels > 0` 时附带 `search`），检查已启用的 provider（`canRunChildTask == true`）、精确模型 ID，以及每个 provider 真实的 effort 选项键（Antigravity 为 `thought_level`，Claude 为 `effort`，Codex 为 `reasoningEffort`）。
 2. **首次引导**（`~/.config/t3-cr-loop/config.json` 不存在或传入 `reconfigure` 时）：
    - 选择**默认单模型评审**及 effort（用于 `incremental`、第 2 轮 `confirmation-full` 和 PR 8.0 `post-rebase-confirmation` 轮；预推荐 `codex/gpt-6.2-sol`，`reasoningEffort: "medium"`）。
-   - 多选 `initial-full`（第 1 轮）和 `step-back` 轮的**会审评审**（在可用时预推荐 `antigravity/gemini-4-neon` `thought_level: "high"`、`claudeAgent/claude-opus-5-5` `effort: "high"` 和 `codex/gpt-6.2-sol` `reasoningEffort: "high"`）。
+   - 多选 `initial-full`（第 1 轮）和 `step-back` 轮的**会审评审**（预推荐[首次引导默认值](references/edge-cases.md)中当前可用的模型，Antigravity、Claude 和 Codex 各一个，均为 high 强度）。
    - 选择**统一 effort**（取所选模型允许值的严格交集，从不静默截断）或**逐模型 effort**。
    - 只把用户确认过的设置持久化到 `~/.config/t3-cr-loop/config.json`（可被 `T3_CR_LOOP_CONFIG`、仓库 `.t3-cr-loop.json` 和单次调用参数覆盖）。
 3. **单次调用覆盖**：见[首次运行](#首次运行)。
@@ -90,6 +90,8 @@ Run t3-cr-loop reconfigure
 | `high-risk` | 默认严格上限 | 3 | 8 | 2 |
 | `standard` | 日常产品功能 | 2 | 6 | 2 |
 | `ui-light` | 轻量 UI 改动 | 2 | 4 | 2 |
+
+在 `ui-light` 中，只涉及测试的发现一律为 P3。如果评审仍把它报为 P2，并标记了 `[test-only:<kind>]`，`finish` 会在满足固定条件时将其降为 P3；只要该轮有评审报告过 P0 或 P1，就不会降级。账本和报告会同时显示两个严重度。具体条件见[防护机制](#安全边界与防护机制)第 8 项。
 
 ### 审查范围与收敛
 
