@@ -24,7 +24,7 @@ Use this skill when the user has finalized a UI visual design (HTML mockup, spec
 
 ### Step 1 — Verify Inputs & T3 Reachability
 Confirm with the user (or extract from current conversation context):
-- Target project directory (`<PROJECT_PATH>`, e.g. `/Users/kennethx/Repo/kenxcomp/kenotex`)
+- Target project directory (`<PROJECT_PATH>`, e.g. `/path/to/your/project`)
 - Target branch (`<TARGET_BRANCH>`, optional — e.g. `release/1.6.0` or new branch name)
 - Finalized artifact file path(s) (HTML / Markdown / PNG) & whether visual design is already approved (`--ui-sign-off completed` vs `pending` vs `none`)
 - Concise summary of confirmed product/interaction decisions and Non-goals
