@@ -869,6 +869,10 @@ def _read_shell(segment):
     function reads its content."""
     out, words, index, state, is_redirected = [], [], 0, "blank", False
     while index < len(segment):
+        # The comment behind any other command is still read, so that no tier outside of heavy builds changes.
+        if segment[index] == "#" and state == "blank" and _runs_xcodebuild(_executable_words(_strip_shell_grammar(words))):
+            index = (segment + "\n").index("\n", index)
+            continue
         operator = _REDIRECTION_RE.match(segment, index)
         process = _PROCESS_RE.match(segment, index)
         # `=(...)` is one only in zsh and at the start of a word.
@@ -937,6 +941,10 @@ def _executable_words(tokens):
     """The words from the executable on, also behind the xcrun options that a suite identity keeps."""
     words = invocation_error.peel_command_wrappers(["xcrun", *tokens], peel_xcrun_exec_flags=True)[2]
     return _strip_shell_grammar(words) or list(tokens)
+
+
+def _runs_xcodebuild(words):
+    return bool(words) and os.path.basename(words[0]).lower() == "xcodebuild"
 
 
 def _working_directory(start, tokens):
@@ -2059,8 +2067,7 @@ def decide_segment(raw_segment, tokens, policy):
     if not tokens or _is_managed_cli(words):
         return decided
     # Only these commands can be heavy. The others end here, without the module.
-    if not (words and os.path.basename(words[0]).lower() == "xcodebuild"
-            or policy.get("heavyBuildPatterns") or policy.get("releaseBuildPatterns")):
+    if not (_runs_xcodebuild(words) or policy.get("heavyBuildPatterns") or policy.get("releaseBuildPatterns")):
         return decided
     from policy import heavy_build
     heavy = heavy_build.recognize(text, words, policy)

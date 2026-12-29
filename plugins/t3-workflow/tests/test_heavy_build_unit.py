@@ -629,6 +629,15 @@ class ReadingKeys(unittest.TestCase):
         self.assert_reading("(cd app; pytest) | cat", self.managed("cd app && pytest"))
         self.assert_reading("cd app >cd.log && xcodebuild archive", self.managed("cd app && xcodebuild archive"))
 
+    def test_comment_is_no_part_of_a_build(self):
+        """C1: its words are neither a query nor a test. Behind another command, the gate reads them as before."""
+        for text in ("{} # not -version", "{} # run test after", "{} >log # don't -version", "if true; then timeout 9 {} # -list\nfi"):
+            with self.subTest(text=text):
+                command = "timeout 9 xcodebuild archive" if "timeout" in text else "xcodebuild archive"
+                self.assert_reading(text.format("xcodebuild archive"), self.managed(command))
+        self.assertEqual(self.hook("xcodebuild build -scheme a#b # archive")["code"], "ALLOWED_NON_TEST")
+        self.assertEqual(self.hook("pytest # tests/a.py")["unwrappedTokens"], ["pytest", "#", "tests/a.py"])
+
     # A pattern, a command text that it matches, the command of its managed run, and the evidence kind.
     MATCHES = (
         # C5: the text as it was written.
@@ -788,7 +797,7 @@ class ReadingKeys(unittest.TestCase):
         """C4: `run` cannot start these, or quotes would stop what the shell of the caller still expands."""
         for command in ("command -p xcodebuild archive", "exec xcodebuild archive", 'xcodebuild archive -archivePath "$OUT/A"',
                         "xcodebuild archive -archivePath ~/A", "xcodebuild archive -scheme `cat name`",
-                        "xcodebuild archive -xcconfig *.xcconfig", "xcodebuild archive # the last one",
+                        "xcodebuild archive -xcconfig *.xcconfig",
                         "xcodebuild archive -exportOptionsPlist <(cat plist)", "xcodebuild archive 2>(tee -a log)"):
             with self.subTest(command=command):
                 self.assertIn(" run -- <the same command>. For one build", self.hook(command)["hint"])
