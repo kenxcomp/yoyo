@@ -33,7 +33,17 @@
 | the same for an ungrouped slot | `fence-read`, `published` (the flow has validated the report and released its lock), `claimed`, `pause-try`, `actionable`, `emitted`, then those of `finish_pause` |
 | `pause_fence.finish_pause` | `lease-revoked`, those of `cancel_run`, `finished` |
 
-- A report without a pause calls only `published` and `emitted`.
+- A checkpoint is called when its step is reached, so a report that tries to open a pause and falls back calls the names up to the step that failed, and then goes on with the report:
+
+  | Report | Checkpoints |
+  | --- | --- |
+  | `slot` is `None` (another event, an archived request, `--receipt-id`) | `published`, `emitted` |
+  | Grouped, slot occupied | `fence-read`, `slot-checked`, `published`, `emitted` |
+  | Grouped, fence not written within its limit | `fence-read`, `slot-checked`, `pause-try` (each possibly repeated), `published`, `emitted` |
+  | Ungrouped, claim file exists or cannot be created | `fence-read`, `published`, `emitted` |
+  | Ungrouped, fence not written within its limit | `fence-read`, `published`, `claimed`, `pause-try` (possibly repeated), `emitted` |
+
+  `prepared`, `claimed` and `actionable` therefore mean that the step has succeeded. If an earlier pause has to be finished, the names of `finish_pause` can come before `pause-try`, and after `emitted` they come whenever a pause is open. A test acts on the first occurrence of a name and tolerates additional ones.
 - A test loads the two scripts as modules (`importlib`, `SourceFileLoader`) in a process of its own and calls `cmd_run(args, system=…, checkpoint=…)` or `run_result(args, root=…, system=…, checkpoint=…)`, with `args` from `build_parser()` or `parser()`.
 - Seconds are parameters (`seconds=`). The defaults are the constants in the stubs. `abort_active_run(seconds=None)` means 6. For all of them the limit is one total, with at most 0.5 seconds for the return.
 - `invocation_error.run_managed_with_tee(on_started=…)`: the command starts only after `on_started(pgid)` has returned. The value `False` means "not started": nothing of the command runs and the result has `"notStarted": True`. Any other value starts it. The handlers for `SIGINT` and `SIGTERM` are installed before `on_started`.
