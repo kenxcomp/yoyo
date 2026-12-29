@@ -10,6 +10,8 @@ from . import layout, observations, records
 IDLE_STATUSES = ("idle", "completed", "interrupted", "failed", "cancelled", "rolled_back")
 _ORDINAL = re.compile(r"ordinal:(\d+)$")
 _MISSING = object()
+READ_FIELDS = frozenset((
+    "archived", "settled", "status", "latestRunId", "activeRunId", "pendingRequestCount", "runCount"))
 
 
 def _add(reasons, code, failed=True):
@@ -169,14 +171,13 @@ def _same_path(actual, expected):
         return False
 
 
-def state_failures(thread, key, run_id, worktree):
+def state_failures(thread, key, run_id, worktree, required=READ_FIELDS):
     """Check one thread read without any task record. `worktree` None leaves out the comparison of its folder."""
     if thread is None:
         return ["incomplete_evidence"]
     reasons = []
     _add(reasons, "thread_mismatch" if thread.get("threadId") else "incomplete_evidence",
          thread.get("threadId") != key[1])
-    required = {"archived", "settled", "status", "latestRunId", "activeRunId", "pendingRequestCount", "runCount"}
     for code in _state_failures(thread, required, run_id):
         _add(reasons, code)
     if "worktreePath" not in thread:
@@ -184,6 +185,14 @@ def state_failures(thread, key, run_id, worktree):
     elif worktree is not None:
         _add(reasons, "worktree_mismatch", not _same_path(thread["worktreePath"], worktree))
     return reasons
+
+
+def lead_failures(thread, row):
+    """Check a former lead from its read and its listing row. It need not be settled, as in the retirement."""
+    found = state_failures(thread, (layout.LOCAL, row["threadId"]), None, None, READ_FIELDS - {"settled"})
+    shown = {name: row[name] for name in observations.ROW_FIELDS if row[name] is not None}
+    found += _state_failures(shown, {"waitingForInput", "pendingBackgroundTasks"}, None)
+    return [code for code in dict.fromkeys(found) if code != "not_settled"]
 
 
 def read_failures(thread, key, use):

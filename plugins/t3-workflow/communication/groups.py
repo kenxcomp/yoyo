@@ -54,7 +54,7 @@ __all__ = [
     "normalize_target_ref", "now_iso", "record_content_digest", "record_digest",
     "overlay_v2_task", "publish_immutable_json", "read_private_json", "rebind_lead_outbox", "receipts_dir",
     "ref_digest", "refresh_threshold", "repo_groups_lock", "require_active_group",
-    "scan_groups", "task_is_open", "verify_task_identity", "wake",
+    "scan_groups", "task_is_open", "transfer_lead", "verify_task_identity", "wake",
 ]
 
 
@@ -79,14 +79,27 @@ def _inherit_unbound_thread_prefs(repo, lead_thread, group_scope_id):
     return copied_models or copied_policy
 
 
+def transfer_lead(group, lead_thread, lead_link=""):
+    """Move the lead in a group record: one history row, the new ID and link, and the pending notifications.
+
+    Returns the rebound notifications. A takeover and an accepted rotation are the only callers.
+    """
+    group.setdefault("previousLeads", []).append({"threadId": group["leadThreadId"], "replacedAt": now_iso()})
+    group["leadThreadId"] = lead_thread
+    group["leadLink"] = lead_link or group.get("leadLink", "")
+    return rebind_lead_outbox(group)
+
+
 def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
               lead_link="", inherit_prefs=True, refresh_threshold_val=None,
               takeover=False, dispatcher_batch=None, expected_dispatcher_model=None,
-              stream=None, pr_prefix=None, kerrigan_request=None):
+              stream=None, pr_prefix=None, kerrigan_request=None, lead_refresh_threshold=None):
     """Create, re-enter, or explicitly take over a Project Group (I-1, I-2, I-14)."""
     require(kerrigan_request is None or not takeover, "a launch from Kerrigan never takes over a slot")
     require(isinstance(lead_thread, str) and lead_thread.strip(), "missing lead thread")
     require(isinstance(project, str) and project.strip(), "missing project ID")
+    from . import lead_turns
+    lead_threshold = lead_turns.parse_threshold(lead_refresh_threshold)
     norm = normalize_target_ref(target_ref)
     norm_stream = normalize_stream(stream)
     norm_pr_prefix = normalize_pr_prefix(pr_prefix)
@@ -125,10 +138,7 @@ def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
                             f"active group {group['groupId']} for {slot_label} is owned by main window "
                             f"{group['leadThreadId']}; pass --takeover to transfer ownership"
                         )
-                    group.setdefault("previousLeads", []).append({"threadId": group["leadThreadId"], "replacedAt": now_iso()})
-                    group["leadThreadId"] = lead_thread
-                    group["leadLink"] = lead_link or group.get("leadLink", "")
-                    rebind_lead_outbox(group)
+                    transfer_lead(group, lead_thread, lead_link)
                     action = "taken_over"
                 if pr_prefix is not None:
                     group["prPrefix"] = norm_pr_prefix
@@ -177,6 +187,8 @@ def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
                 if prior_visual:
                     group["historicalVisualGates"] = prior_visual
                 action = "created"
+            if lead_threshold is not None:
+                group["leadRefreshThreshold"] = lead_threshold
             return {
                 "action": action, "groupId": group["groupId"], "groupScopeId": group["groupScopeId"],
                 "targetRef": group["targetRef"], "stream": group.get("stream", ""),
@@ -528,7 +540,7 @@ def board(repo, *, target_ref=None, stream=None, all_streams=False, group_id=Non
     else:
         selected = scan_groups(repo, strict=True)
         single_mode = False
-    from . import drift, kenotex_signal
+    from . import drift, kenotex_signal, lead_turns
     kctx = kenotex_signal.KenotexCommandContext(total_budget_sec=2.0)
     items = []
     for g in selected:
@@ -561,6 +573,7 @@ def board(repo, *, target_ref=None, stream=None, all_streams=False, group_id=Non
             "receipts": _scan_receipts(repo, g["groupId"], active=is_active),
             "drift": drift.compute_group_drift(repo, g, kenotex_ctx=kctx if is_active else None),
             "consensus": g.get("consensus") or [],
+            **lead_turns.board_fields(repo, g), **lead_turns.rotation_field(g),
         })
     from wip import projection
     if single_mode:

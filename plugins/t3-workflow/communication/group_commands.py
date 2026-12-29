@@ -84,6 +84,10 @@ def submit(repo, command, *, payload=None, lead_thread=None, dossier=None):
         require_active_group(group, group_id)
         if lead_thread is not None:
             require(group.get("leadThreadId") == lead_thread, "submit --lead does not match active leadThreadId")
+        else:
+            # A former lead without the option would pass for the live one.
+            require(not (group.get("leadContinuity") or {}).get("identityRequired"),
+                    "this group had a lead rotation, so submit needs --lead with the live leadThreadId")
         commands = group.setdefault("commands", {})
         if cmd_id in commands:
             existing = commands[cmd_id]

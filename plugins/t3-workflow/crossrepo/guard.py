@@ -486,6 +486,7 @@ def confirmation(repo, group, *, route, target, request, trigger):
         return None
     session, selector = active
     lead, link = group["leadThreadId"], session.get("coordinatorLink")
+    own = ["--lead", lead] if selector[0] == "--group" else []
     shown = ", ".join(f"{name}: {value}" for name, value in target)
     act = {"handoff": "Send the cross-repo handoff", "launch": "Create the Repo B coordinator",
            "dispatch": "Dispatch the Repo B task"}[route]
@@ -497,4 +498,4 @@ def confirmation(repo, group, *, route, target, request, trigger):
         "impactAnalysis": "The Repo B part waits. The work in this repository continues.",
         "options": [act, "Do not route this requirement"], "recommendedOption": act,
         "dedupeKey": request_id(f"xrepo-{route}-", target, request),
-    }, "queuePending": ["queue-pending", "--session", session["sessionId"], *selector]}
+    }, "queuePending": ["queue-pending", "--session", session["sessionId"], *selector, *own]}

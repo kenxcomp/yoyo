@@ -92,5 +92,5 @@ def audit(args):
     store, counts = Journal(repository.common), {"written": 0, "closed": 0, "pending": 0}
     for folder, name, row in list(_rows(store, group["groupId"])):
         if sessions.is_pending(folder, row):
-            counts[sessions.conclude(store, folder, name, ".") or "pending"] += 1
+            counts[sessions.conclude(store, folder, name, ".", group["leadThreadId"]) or "pending"] += 1
     return {"outcome": "audited", **counts}

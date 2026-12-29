@@ -335,6 +335,7 @@ def _dispatch(root, args):
             dispatcher_batch=args.dispatcher_batch,
             expected_dispatcher_model=args.expected_dispatcher_model,
             stream=args.stream, pr_prefix=args.pr_prefix, kerrigan_request=args.kerrigan_request,
+            lead_refresh_threshold=args.lead_refresh_threshold,
         )
         from uuid import uuid4
         from policy.stop_guard import format_lead_bind_token
@@ -604,8 +605,13 @@ def _dispatch(root, args):
             root, group_id=args.group, task_id=args.task,
             todo_id=args.todo_id, subtask_id=args.subtask_id,
         )
-    if op in ("lead-turn", "lead-rotate"):
-        return {"action": "not_implemented"}
+    if op == "lead-turn":
+        from . import lead_turns
+        return lead_turns.report(root, group_id=args.group, lead=args.lead, reset=args.reset,
+                                 read=lambda: _read_bytes(args.file))
+    if op == "lead-rotate":
+        from . import lead_rotate
+        return lead_rotate.run(root, args)
     if op == "watchdog":
         from . import watchdog
         return watchdog.run_watchdog(root, include_autonomous=bool(args.include_autonomous))

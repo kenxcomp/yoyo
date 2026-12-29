@@ -53,12 +53,17 @@ def _find(repo, audit, key):
     return None
 
 
-def _write(repo, audit, key, fields):
-    """Write one entry once. Return its ID, or None when the session was closed without it."""
+def _write(repo, audit, key, fields, lead):
+    """Write one entry once. Return its ID, or None when the session was closed without it.
+
+    `lead` is the live lead, who may write now. The entry keeps the thread with which the inquiry began, so an inquiry
+    that spans a rotation still finds its own entries.
+    """
     entry = {"category": CATEGORY, "threadId": audit["threadId"], "threadLink": audit["threadLink"], "dedupeKey": key,
              "riskLevel": "low", **fields}
+    own = ["--lead", lead] if audit["selector"][0] == "--group" else []
     proc = subprocess.run(["bash", str(SCRIPT), "record-decision", "--session", audit["sessionId"], *audit["selector"],
-                           "--json", encode(entry)], cwd=repo, capture_output=True, text=True, timeout=60)
+                           *own, "--json", encode(entry)], cwd=repo, capture_output=True, text=True, timeout=60)
     if proc.returncode:
         return _find(repo, audit, key)
     return dict(line.partition("=")[::2] for line in proc.stdout.splitlines())["DECISION_ID"]
@@ -82,7 +87,8 @@ def admit(store, folder, name, repo, group):
         audit = record["audit"]
         if audit is None or audit["decisionId"]:
             return record
-        decision = _write(repo, audit, audit["dedupeKey"], _first_entry(record["inquiryId"], folder))
+        decision = _write(repo, audit, audit["dedupeKey"], _first_entry(record["inquiryId"], folder),
+                          group["leadThreadId"])
         # Nothing was done under a session that closed without the entry, so the session of now takes its place.
         completed = {**audit, "decisionId": decision} if decision else bind(repo, group, record["inquiryId"])
         with store.lock(folder):
@@ -126,7 +132,7 @@ def is_pending(folder, record):
     return bool(audit and audit["decisionId"] and not audit["outcome"] and outcome_of(folder, record))
 
 
-def conclude(store, folder, name, repo):
+def conclude(store, folder, name, repo, lead):
     """Write the outcome entry to the original session. Return `written`, `closed`, or None while it stays pending."""
     record = store.read(folder, name)
     if not is_pending(folder, record):
@@ -141,7 +147,7 @@ def conclude(store, folder, name, repo):
         written = _write(repo, audit, audit["dedupeKey"] + "-outcome", {
             "summary": f"Outcome of peer inquiry {record['inquiryId']}: {outcome}", "availableOptions": [outcome],
             "recommendedChoice": outcome, "rationale": f"This is the result of {audit['decisionId']}.",
-            "evidence": evidence})
+            "evidence": evidence}, lead)
     except (ValueError, OSError, KeyError, subprocess.SubprocessError):
         return None
     with store.lock(folder):
