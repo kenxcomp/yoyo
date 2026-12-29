@@ -40,6 +40,7 @@ from .group_store import (
     refresh_threshold,
     repo_groups_lock,
     require_active_group,
+    require_live_lead,
     scan_groups,
 )
 from .state import common, project_key
@@ -201,7 +202,7 @@ def bootstrap(repo, *, target_ref, lead_thread, project, environment="local",
 
 
 def bind_dispatcher(repo, *, group_id, dispatcher_thread, dispatcher_link="",
-                    rotate=False, old_dispatcher_dead_evidence=None, model_selection=None):
+                    rotate=False, old_dispatcher_dead_evidence=None, model_selection=None, lead_thread=None):
     """Bind initial or rotated Dispatcher thread and enqueue dispatcher.init outbox entry (I-1, I-11)."""
     require(isinstance(dispatcher_thread, str) and dispatcher_thread.strip(), "missing dispatcher thread")
     with repo_groups_lock(repo, write=True):
@@ -211,6 +212,7 @@ def bind_dispatcher(repo, *, group_id, dispatcher_thread, dispatcher_link="",
                 "dispatcher thread cannot be the same as main window lead thread")
         with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
             require_active_group(group, group_id)
+            require_live_lead(group, lead_thread, "bind-dispatcher")
             current = group.get("activeDispatcherThreadId")
             if current is None:
                 require(dispatcher_thread not in (group.get("retiredDispatchers") or []),

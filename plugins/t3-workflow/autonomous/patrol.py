@@ -140,7 +140,10 @@ class Check:
                 "the answer shows another schedule than the bound one; pass the state of the bound schedule. "
                 "Delete a schedule that you just created")
         if self.needs_former_leads:
-            blocked = list(filter(None, map(seen.lead_reason, session.former_leads(self.group, self.data))))
+            # The follow-up of a confirmed rotation moves the watches after this check, so they cannot hold it up.
+            strict = session.acceptance(self.group) is None
+            blocked = list(filter(None, (seen.lead_reason(thread, strict=strict)
+                                         for thread in session.former_leads(self.group, self.data))))
             if blocked:
                 return self._answer("wait", purpose, reads=self._ownership_reads(), reasons=blocked)
         if rebinding and kind == "found" and schedule_id != self.bound:

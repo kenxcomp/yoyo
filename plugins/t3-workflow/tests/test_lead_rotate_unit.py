@@ -7,10 +7,10 @@ import unittest
 from unittest.mock import patch
 
 from observation_support import ObservationFixture
-from sidebar_support import LEAD, LOCAL, PROJECT, ROOT, SidebarFixture
+from sidebar_support import DISPATCHER, LEAD, LOCAL, PROJECT, ROOT, SidebarFixture
 
-from autonomous import session
-from communication import group_store, lead_evidence, lead_followup, lead_rotate, lead_turns
+from autonomous import patrol, session
+from communication import group_store, groups, lead_evidence, lead_followup, lead_rotate, lead_turns
 from sidebar import archive, observations
 
 NEW, URL = "mcp:launch:new", "https://github.com/example/repo/pull/"
@@ -474,6 +474,98 @@ class Busy(ObservationFixture):
                              ({"pendingBackgroundTasks": []}, True), ({}, True), ({"status": "completed"}, False)):
             with self.subTest(fields=fields):
                 self.assertIs(lead_evidence.is_busy({**idle, **fields}), busy)
+
+
+class RotatedGroup(SidebarFixture):
+    def setUp(self):
+        super().setUp()
+        self.gid = self.bootstrap(dispatcher=None)
+        self.path = group_store.group_path(self.repo, "refs/heads/main")
+
+    def edit(self, **fields):
+        self.path.write_text(json.dumps({**json.loads(self.path.read_text()), **fields}))
+
+
+class FormerLeadOfThePatrol(RotatedGroup):
+    WATCH = {"taskId": "pull-request-watch:github.com/example/patrol#1"}
+
+    def setUp(self):
+        super().setUp()
+        slot = ("--group", self.gid, "--target-ref", "refs/heads/main")
+        shell = ["bash", ROOT / "scripts/t3-autonomous-state.sh"]
+        self.run_process([*shell, "enable", *slot], self.repo)
+        session_path, _lock = group_store.autonomous_group_paths(self.repo, self.gid, "refs/heads/main")
+        sid = json.loads(session_path.read_text())["sessionId"]
+        self.run_process([*shell, "bind-schedule", "--session", sid, "--scheduled-task-id", "s1"], self.repo)
+        self.command = ["patrol-check", *slot, "--session", sid, "--lead"]
+
+    def check(self, lead=NEW, **fields):
+        """The answer to a former lead in this state, while the schedule is still bound to it."""
+        command = [*self.command, lead]
+        request = patrol.run(command, self.repo)["request"]
+        state = thread(LEAD, **{"status": "waiting", "pendingBackgroundTasks": [self.WATCH], **fields})
+        answers = [{"tool": "t3_thread_read", "args": {"threadId": LEAD}, "result": {"thread": state}},
+                   {"tool": "t3_thread_read", "args": {"threadId": NEW}, "result": {"thread": thread(NEW)}},
+                   {"tool": "list_scheduled_tasks", "args": {"scheduledTaskId": "s1"}, "result": {"tasks": [
+                       {"scheduledTaskId": "s1", "enabled": True, "boundThreadId": LEAD, "title": "Patrol"}]}}]
+        found = patrol.run([*command, "--file", str(self.file({"request": request, "answers": answers}))], self.repo)
+        return found["action"], [(row["code"], row["id"]) for row in found["reasons"]]
+
+    def test_only_a_confirmed_rotation_lets_a_watch_pass(self):
+        blocked, passes = ("wait", [("lead_active", LEAD)]), ("takeover", [])
+        self.bootstrap(lead=NEW, dispatcher=None, extra=["--takeover"])
+        # A plain takeover waits for the watch, as before.
+        self.assertEqual(self.check(), blocked)
+        self.assertEqual(self.check(status="idle", pendingBackgroundTasks=[]), passes)
+        self.edit(leadContinuity={"identityRequired": True, "acceptance": {
+            "leadThreadId": NEW, "period": 1, "runId": ACCEPT_RUN, "pausedSessionId": None}})
+        self.assertEqual(self.check(), passes)
+        for name, fields in (("a run", {"activeRunId": "r4"}), ("a request", {"pendingRequestCount": 1}),
+                             ("another task", {"pendingBackgroundTasks": [self.WATCH, {"taskId": "shell:1"}]}),
+                             ("no task", {"pendingBackgroundTasks": []}), ("a queued turn", {"status": "queued"})):
+            with self.subTest(name):
+                self.assertEqual(self.check(**fields), blocked)
+        # A plain takeover after the rotation begins another ownership period.
+        self.bootstrap(lead="third", dispatcher=None, extra=["--takeover"])
+        self.assertEqual(self.check(lead="third"), blocked)
+
+
+class LeadOfABind(RotatedGroup):
+    def bind_as(self, dispatcher=DISPATCHER, **options):
+        return groups.bind_dispatcher(self.repo, group_id=self.gid, dispatcher_thread=dispatcher, **options)
+
+    def refused(self, text, *args, **options):
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, text):
+            self.bind_as(*args, **options)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_each_form_needs_the_live_lead_after_a_rotation(self):
+        rotation = {"rotate": True, "old_dispatcher_dead_evidence": "the thread is gone"}
+        steps = ((DISPATCHER, {}), (DISPATCHER, {"dispatcher_link": "[d](link)"}), ("dispatcher-2", rotation))
+        for name, options in steps:
+            with self.subTest(name, options=options):
+                self.edit(leadContinuity={})
+                self.refused("bind-dispatcher --lead does not match", name, lead_thread="other", **options)
+                self.edit(leadContinuity={"identityRequired": True})
+                for lead in ("other", ""):
+                    self.refused("bind-dispatcher --lead does not match", name, lead_thread=lead, **options)
+                self.refused("so bind-dispatcher needs --lead", name, **options)
+                self.assertTrue(self.bind_as(name, lead_thread=LEAD, **options)["bound"])
+
+    def test_a_group_without_a_rotation_needs_no_lead(self):
+        self.assertTrue(self.bind_as()["bound"])
+        self.assertTrue(self.bind_as("dispatcher-2", rotate=True, old_dispatcher_dead_evidence="gone")["rotated"])
+
+    def test_the_command_passes_the_option(self):
+        self.edit(leadContinuity={"identityRequired": True})
+        command = ["python3", "-B", ROOT / "scripts/t3-flow.py", "group", "bind-dispatcher", "--group", self.gid,
+                   "--dispatcher", DISPATCHER]
+        before = self.path.read_bytes()
+        for lead in ((), ("--lead", "other")):
+            self.run_process([*command, *lead], self.repo, expected=1)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertTrue(json.loads(self.run_process([*command, "--lead", LEAD], self.repo))["bound"])
 
 
 class ArchivePredicate(ObservationFixture):

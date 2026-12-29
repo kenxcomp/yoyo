@@ -48,6 +48,7 @@ def register_group_parser(commands):
     c = sub.add_parser("bind-dispatcher")
     c.add_argument("--group", required=True)
     c.add_argument("--dispatcher", required=True)
+    c.add_argument("--lead", help="caller lead thread ID; required after a rotation of the lead")
     c.add_argument("--dispatcher-link", default="")
     c.add_argument("--rotate", action="store_true")
     c.add_argument("--dead-evidence")
@@ -352,7 +353,7 @@ def _dispatch(root, args):
             root, group_id=args.group, dispatcher_thread=args.dispatcher,
             dispatcher_link=args.dispatcher_link, rotate=args.rotate,
             old_dispatcher_dead_evidence=args.dead_evidence,
-            model_selection=_read_json(args.selection) if args.selection else None,
+            model_selection=_read_json(args.selection) if args.selection else None, lead_thread=args.lead,
         )
         if args.deliver or args.no_send:
             from . import transport
