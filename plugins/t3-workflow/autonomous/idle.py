@@ -64,6 +64,9 @@ def _tasks(scan, repo, group):
                 scan.flows[task_id] = record
             if groups.task_is_open(groups.overlay_v2_task(entry, record)):
                 scan.items["openTasks"].append(task_id)
+            elif code == "flow_unreadable" and not record and entry.get("status") != "rejected":
+                # Only a rejected launch ends without a flow record. Any other missing one proves nothing.
+                scan.reasons.append(reason(code, "openTasks", task_id))
         except DAMAGED:
             scan.reasons.append(reason(code, "openTasks", task_id))
 
