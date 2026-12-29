@@ -467,8 +467,8 @@ raise SystemExit(cli.cmd_run(args, checkpoint=checkpoint))
         _, active, _ = self.managed()
         active.pop("runnerStart", None)
         active.pop("groupStart", None)
-        # The start stays in this boot, because a run from before the boot is proven gone.
-        active.update(pid=99999999)
+        # The leader starts well after `startedAt`, but in the same boot. An earlier run would be proven gone.
+        active.update(pid=99999999, startedAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60)))
         support.seed_gate(self.host_wt, activeRun=active)
         result = self.tg("abort-run")
         self.assertIn("ACTIVE_RUN_UNVERIFIED", result.stderr)
