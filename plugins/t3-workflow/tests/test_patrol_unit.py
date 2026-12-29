@@ -1,5 +1,4 @@
 """Boundaries of the idle pause: the validator, the digest, the check table, message IDs, ownership and blockers."""
-import argparse
 import json
 import os
 import re
@@ -11,7 +10,7 @@ from sidebar_support import DISPATCHER, LEAD, ROOT, TASK, SidebarFixture
 
 from autonomous import hints, idle, patrol, pr_evidence, session
 from autonomous_audit import archive, view
-from communication import group_cli, group_store, reconcile
+from communication import group_store, reconcile
 from communication.contracts import validate
 from retirement import evidence as retirement_evidence, preflight
 
@@ -273,15 +272,16 @@ class PullRequestRecords(PatrolFixture):
             found = self.check(first, *self.answers(first, link, listed=[shown]))
             self.assertEqual((found["action"], found["items"]), ("busy", {"openPullRequests": [OWN.format(1)]}))
 
-    def test_a_closed_link_to_another_repository_needs_a_read_and_a_merged_one_none(self):
+    def test_a_link_to_another_repository_needs_a_read_whatever_its_state(self):
         first, url = self.check(), OTHER.format(7)
-        found = self.check(first, *self.answers(first, row(url, "closed")))
         read = {"tool": "pull_request_read", "args": {"repository": "acme/other", "number": 7}}
-        self.assertEqual((found["action"], found["reads"][-1]), ("observe", read))
         reopened = answer(read["tool"], read["args"], row(url))
-        found = self.check(found, *self.answers(first, row(url, "closed")), reopened)
-        self.assertEqual((found["action"], found["items"]), ("busy", {"openPullRequests": [url]}))
-        self.assertEqual(self.check(first, *self.answers(first, row(url, "merged")))["action"], "pause")
+        for state in ("closed", "merged"):
+            with self.subTest(state):
+                found = self.check(first, *self.answers(first, row(url, state)))
+                self.assertEqual((found["action"], found["reads"][-1]), ("observe", read))
+                found = self.check(found, *self.answers(first, row(url, state)), reopened)
+                self.assertEqual((found["action"], found["items"]), ("busy", {"openPullRequests": [url]}))
 
     def test_a_damaged_source_keeps_an_enabled_schedule_running(self):
         path = self.merge_command(OWN.format(1))
@@ -526,18 +526,27 @@ class DeliveredPullRequest(patrol_support.PatrolFixture):
         self.assertEqual((again["action"], again["outbox"]), ("duplicate", None))
         self.dispatcher_note(again)
 
-    def test_a_completed_task_names_its_pull_request_only_in_the_observation(self):
+    def test_a_recovered_publication_asks_for_the_check(self):
         self.boot()
+        os.environ.pop("T3_FLOW_AUTO_DELIVER")
+        request = self.worker_fixture()
         self.pause()
-        parser = argparse.ArgumentParser()
-        group_cli.register_group_parser(parser.add_subparsers())
-        words = ["group", "reconcile", "--group", self.gid, "--task", "finished", "--dispatcher", DISPATCHER, "--epoch", "1",
-                 "--receipt-id", "result-x", "--run-observation", str(self.file({"runId": "worker-run"}))]
-        answered = {"action": "delivered", "notification": {"kind": "milestone"}, "outbox": None}
-        with patch.object(reconcile, "reconcile_receipt", return_value=answered):
-            self.assertNotIn("autonomousPatrol", group_cli.dispatch_group(self.repo, parser.parse_args(words)))
-            named = [*words, "--publication", str(self.file({"url": patrol_support.OTHER}))]
-            self.dispatcher_note(group_cli.dispatch_group(self.repo, parser.parse_args(named)))
+
+        def interrupted(receipt, *, publication):
+            with self.assertRaisesRegex(RuntimeError, "simulated crash"):
+                reconcile.reconcile_receipt(
+                    self.repo, group_id=self.gid, task_id="finished", dispatcher_thread=DISPATCHER, epoch=1,
+                    receipt_id=receipt["receiptId"], publication=publication, _simulate_crash_after_flow=True,
+                    run_observation={"runId": "worker-run", "status": "completed", "idle": True})
+            return {"action": "published"}
+
+        with patch.object(self, "reconcile_result", interrupted):
+            self.reconcile_publication(request, patrol_support.OTHER)
+        for resumed in (True, False):
+            out = self.flow("group", "reconcile", "--group", self.gid, "--task", "finished", "--dispatcher", DISPATCHER,
+                            "--epoch", 1, "--resume-convergence", "--deliver")
+            self.assertEqual((out["resumed"], self.pending()), (resumed, []))
+            self.dispatcher_note(out)
 
 
 class Views(PatrolFixture):

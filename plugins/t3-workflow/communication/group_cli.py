@@ -262,17 +262,18 @@ def _patrol_role(args):
         return hints.UNKNOWN
     if op == "notify" and args.notification_id.startswith(hints.PREFIX):
         return None  # The answer to the instruction itself.
-    if op in ("claim", "notify", "complete") or op == "reconcile" and args.receipt_id:
+    if op in ("claim", "notify", "complete") or op == "reconcile" and (args.receipt_id or args.resume_convergence):
         return hints.DISPATCHER
     return None
 
 
-def _names_pull_request(args, res):
-    """Whether a delivery or receipt names a pull request. Its outbox entry may be acknowledged already."""
+def _may_name_pull_request(args, res):
+    """Whether the command may have shown a new pull request. Its outbox entry may be acknowledged already."""
     if args.group_op == "notify":
         return bool(res["notification"].get("prUrl"))
-    # A completed task has its pull request only in the observation. A publication receipt always has one.
-    return args.group_op == "reconcile" and (bool(args.publication) or args.receipt_id.startswith("pub-"))
+    # What a Worker reported or published. The answer does not always name the pull request, for example after a
+    # recovered convergence, so every such write leads to one check.
+    return args.group_op == "reconcile"
 
 
 def dispatch_group(root, args):
@@ -283,7 +284,7 @@ def dispatch_group(root, args):
         return res
     from autonomous import hints
     return hints.attach(root, res, group_id=res["groupId"] if args.group_op == "bootstrap" else args.group, role=role,
-                        names_pull_request=_names_pull_request(args, res))
+                        names_pull_request=_may_name_pull_request(args, res))
 
 
 def _dispatch(root, args):

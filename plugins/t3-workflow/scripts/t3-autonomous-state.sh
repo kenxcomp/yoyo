@@ -1197,8 +1197,9 @@ run_auto_perl() {
     };
 
     # The entries of Checklist B that still wait. `resolve-pending` keeps the closed ones in the record.
+    # A damaged entry counts as waiting, as in the patrol check.
     my $count_pending = sub {
-      return scalar(grep { ($_->{status} // "pending") ne "resolved" } @{$_[0] || []});
+      return scalar(grep { ref($_) ne "HASH" || ($_->{status} // "pending") ne "resolved" } @{$_[0] || []});
     };
 
     # The patrol lines of an enabled session. A record without the fields has an active patrol.

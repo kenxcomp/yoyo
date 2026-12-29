@@ -648,6 +648,11 @@ q4=$(bash "$AUTO_STATE" queue-pending --session "$SID_GP" --json "${pend_json%\}
 expect "a repeated entry reports the same count" "3:1:3" \
   "$(printf '%s\n' "$q3" | kv PENDING_DECISIONS_COUNT):$(printf '%s\n' "$q4" | kv DEDUPLICATED):$(printf '%s\n' "$q4" | kv PENDING_DECISIONS_COUNT)"
 expect "report counts only unresolved entries" "3" "$(bash "$AUTO_STATE" report --session "$SID_GP" | kv PENDING_DECISIONS_COUNT)"
+cp "$FILE_GP" "$FILE_GP.whole"
+perl -MJSON::PP -0777 -i -pe 'my $d = JSON::PP->new->utf8->decode($_); push @{$d->{pendingDecisions}}, 5; $_ = JSON::PP->new->utf8->canonical->encode($d)' "$FILE_GP"
+expect "status counts a damaged entry as waiting" "0:4" "$(o=$(bash "$AUTO_STATE" status --session "$SID_GP" 2>/dev/null); printf '%s:%s' "$?" "$(printf '%s\n' "$o" | kv PENDING_DECISIONS_COUNT)")"
+expect "queue-pending works beside a damaged entry" "0:5" "$(o=$(bash "$AUTO_STATE" queue-pending --session "$SID_GP" --json "$pend_json" 2>/dev/null); printf '%s:%s' "$?" "$(printf '%s\n' "$o" | kv PENDING_DECISIONS_COUNT)")"
+mv "$FILE_GP.whole" "$FILE_GP"
 dis_gp=$(bash "$AUTO_STATE" disable --session "$SID_GP" --schedule-cleanup-status none)
 expect "disable ends an open operation" "0:0" "$?:$(grep -c patrolOperation "$FILE_GP")"
 expect "disable counts only unresolved entries" "3" "$(printf '%s\n' "$dis_gp" | kv PENDING_DECISIONS_COUNT)"

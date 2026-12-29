@@ -350,15 +350,12 @@ def evaluate(sources, seen, snapshot):
     if seen.request["snapshot"] != snapshot:
         evidence.refuse("snapshot_changed")
     listed = [(key, row) for key, status, row in _rows(evidence, seen, "pull_request_list", PAGE) if status in _OPEN]
-    named, merged = dict(sources.urls), set(sources.merged)
+    named = dict(sources.urls)
     for args in sources.threads:
-        # The state of a link is only the last known one, so a closed pull request may be open again. A merged one stays
-        # merged. A recorded URL keeps its own read.
-        for key, status, row in _rows(evidence, seen, "list_thread_pull_requests", args, args["threadId"],
-                                      optional=("nextCursor", "truncated")):
+        # The state of a link is only the last known one, so a link selects and never decides.
+        for key, _status, row in _rows(evidence, seen, "list_thread_pull_requests", args, args["threadId"],
+                                       optional=("nextCursor", "truncated")):
             named.setdefault(key, row["url"])
-            if status == "merged" and key not in sources.urls:
-                merged.add(key)
     # The rows show best which repository the host has listed. Without a row the remote of this checkout names it.
     own = {key[:2] for key, _row in listed} or {sources.repository}
     for key, row in listed:
@@ -367,6 +364,6 @@ def evaluate(sources, seen, snapshot):
         elif key in named or row["headBranch"] in sources.branches:
             evidence.open[key] = row["url"]
     for key, url in sorted(named.items()):
-        if key[:2] not in own and key not in merged:
+        if key[:2] not in own and key not in sources.merged:
             _read_other(evidence, seen, key, url)
     return evidence
