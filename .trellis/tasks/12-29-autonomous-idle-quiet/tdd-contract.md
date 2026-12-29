@@ -75,7 +75,7 @@ Reason codes of the check: `schedule_missing`, `host_error`, `operation_changed`
 
 - `request` of `resume` has the purpose `settle` and `snapshot: null`, so the hint needs no flow read. The lead executes `hostCall` and passes its answer with this `request` to `checkCommand --file`.
 - `checkCommand` holds `--lead` only where the command verified the lead. Elsewhere the caller adds its own thread ID, and the check refuses it when that is not the lead.
-- `notification` validates against `references/group-notification.schema.json`, has `kind: "milestone"`, `terminal: false`, the current `epoch`, and an ID that starts with `patrol-`.
+- `notification` passes `group validate group-notification`, has `kind: "milestone"`, `terminal: true` (the existing rule for each milestone), the current `epoch`, and an ID that starts with `patrol-`.
 - `PATROL_HINT_JSON` of `queue-pending` holds `{"action": "settle", "operationId", "checkCommand"}`. `PATROL_CHECK_COMMAND` of a grouped `record-patrol` holds the same command. Both come without `--lead`.
 - `PATROL_STATE` and `PATROL_OPERATION` are lines of `status` and `enable`. `show` has the JSON key `PATROL_STATE`. `enable` prints them in both branches. An enabled standalone session prints `PATROL_STATE=active` and nothing else that is new.
 - The refusal of `group close` names `disable`.
