@@ -1,6 +1,9 @@
 # From Red to Green
 
-Contract `d3bba7a`, Red `71e84eb`, implementation `8d02c5d`, final code and tests `a096696`. After the implementation, five test files changed, so Red was proven again: the final integration tests ran on the code of the contract commit in a separate clone. There all 49 new Python IDs fail at the assertion below and the 12 kept IDs pass. On the branch 60 passed in the last complete run and the remaining one, a time limit under load, passed when repeated alone (see "Later findings"). The shell block `build obligations` in `test-t3-cr-state.sh` fails on the contract and passes on the branch.
+Contract `0768937`, Red `8650e34`, implementation `b86280d`, final code and tests `955f33d`. After the implementation, five test files changed, so Red was proven again: the final integration tests ran on the code of the contract commit in a separate clone. There all 49 new Python IDs fail at the assertion below and the 12 kept IDs pass. On the branch 60 passed in the last complete run and the remaining one, a time limit under load, passed when repeated alone (see "Later findings"). The shell block `build obligations` in `test-t3-cr-state.sh` fails on the contract and passes on the branch.
+
+The runs below were made before the rebase onto `origin/main` `72cdf6d`, which changed only READMEs and `plugin.json`
+files. The commit IDs here are the rebased ones; `git range-diff` shows every commit unchanged.
 
 | ID | Contract stubs | Implementation | First failed assertion on the stubs |
 | --- | --- | --- | --- |
@@ -89,7 +92,7 @@ Four mutations of the implementation in separate clones are detected by the chan
 
 ## Affected suites
 
-macOS, with a load between 150 and 450 from other work. The code equals `8d02c5d` in all of them. The later change of one line, the six digits above, was followed by the five new files and `test_stale_run_unit`, `test_test_gate`.
+macOS, with a load between 150 and 450 from other work. The code equals `b86280d` in all of them. The later change of one line, the six digits above, was followed by the five new files and `test_stale_run_unit`, `test_test_gate`.
 
 | Suite | Result |
 | --- | --- |
@@ -126,6 +129,6 @@ macOS, with a load between 150 and 450 from other work. The code equals `8d02c5d
 
 The four failed peer-inquiry tests (`Racing.test_lockfile_staged_before_the_action`, `Recovering.test_stop_while_releasing_is_never_repeated`, `Releasing.test_a_holder_that_survives`, `Releasing.test_another_stream_that_names_the_worktree`) end with `time_budget` or a missed barrier. Three passed on the first repetition alone. The first one failed twice more at a load of about 400, also on the code of the contract, and passed at 220. This branch does not change `inquiry/`. In the baseline runs the same two files failed in the same way under load. `test-t3-cr-state.sh` passed before the contract (54 and 143 checks, 1540 s).
 
-Linux (container, kernel 6.12, Python 3.12, no Xcode): `test_process_identity` 7, `test_stale_run` 19, `test_stale_run_flow` 17 and `test_stale_run_unit` 22 tests, all OK. All four were repeated on `a096696`, also because a fixture with a start one minute in the past failed on a virtual machine that had just booted.
+Linux (container, kernel 6.12, Python 3.12, no Xcode): `test_process_identity` 7, `test_stale_run` 19, `test_stale_run_flow` 17 and `test_stale_run_unit` 22 tests, all OK. All four were repeated on `955f33d`, also because a fixture with a start one minute in the past failed on a virtual machine that had just booted.
 
 Not run in this stage: the full list of `CLAUDE.md` on one final commit. It belongs to the final gate of Stage 3.
