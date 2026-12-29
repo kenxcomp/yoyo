@@ -1,0 +1,44 @@
+{
+ "implementation": [
+  "plugins/t3-workflow/communication/lead_rotate.py",
+  "plugins/t3-workflow/communication/lead_turns.py",
+  "plugins/t3-workflow/communication/lead_followup.py",
+  "plugins/t3-workflow/communication/lead_evidence.py",
+  "plugins/t3-workflow/communication/groups.py",
+  "plugins/t3-workflow/communication/group_cli.py",
+  "plugins/t3-workflow/communication/group_commands.py",
+  "plugins/t3-workflow/autonomous/patrol.py",
+  "plugins/t3-workflow/autonomous/session.py",
+  "plugins/t3-workflow/scripts/t3-autonomous-state.sh",
+  "plugins/t3-workflow/scripts/install-skills.sh",
+  "plugins/t3-workflow/inquiry/sessions.py",
+  "plugins/t3-workflow/inquiry/asking.py",
+  "plugins/t3-workflow/inquiry/answering.py",
+  "plugins/t3-workflow/inquiry/commands.py",
+  "plugins/t3-workflow/crossrepo/guard.py",
+  "plugins/t3-workflow/retirement/phases.py",
+  "plugins/t3-workflow/sidebar/archive.py",
+  "plugins/t3-workflow/references/communication.md",
+  "plugins/t3-workflow/references/sidebar.md",
+  "plugins/t3-workflow/references/autonomous-mode-protocol.md",
+  "plugins/t3-workflow/references/cross-repo.md",
+  "plugins/t3-workflow/references/peer-inquiry.md",
+  "plugins/t3-workflow/skills/t3-branch-coordinator/SKILL.md",
+  "plugins/t3-workflow/skills/t3-autonomous-mode/SKILL.md",
+  "plugins/t3-workflow/README.md",
+  "plugins/t3-workflow/README_CN.md"
+ ],
+ "unit": [
+  "plugins/t3-workflow/tests/test_lead_rotate_unit.py",
+  "plugins/t3-workflow/tests/test_install.py",
+  "plugins/t3-workflow/tests/test_observation_isolation.py"
+ ],
+ "integration": [
+  "plugins/t3-workflow/tests/lead_rotate_support.py",
+  "plugins/t3-workflow/tests/test_lead_turns.py",
+  "plugins/t3-workflow/tests/test_lead_rotate.py",
+  "plugins/t3-workflow/tests/test_lead_rotate_races.py",
+  "plugins/t3-workflow/tests/test_lead_rotate_followup.py",
+  "plugins/t3-workflow/tests/test_lead_rotate_patrol.py"
+ ]
+}

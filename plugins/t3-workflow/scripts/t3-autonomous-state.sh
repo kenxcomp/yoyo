@@ -2141,6 +2141,7 @@ SCOPE_ARG=""
 COORD_ARG=""
 COORD_LINK_ARG=""
 GROUP_ARG=""
+LEAD_ARG=""
 TARGET_REF_ARG=""
 SESS_ARG=""
 TARGET_BRANCH_ARG=""
@@ -2175,6 +2176,7 @@ while [ $# -gt 0 ]; do
     --coordinator)             [ $# -ge 2 ] || die "--coordinator requires a value"; COORD_ARG="$2"; shift 2 ;;
     --coordinator-link)        [ $# -ge 2 ] || die "--coordinator-link requires a value"; COORD_LINK_ARG="$2"; shift 2 ;;
     --group)                   [ $# -ge 2 ] || die "--group requires a value"; GROUP_ARG="$2"; shift 2 ;;
+    --lead)                    [ $# -ge 2 ] || die "--lead requires a value"; LEAD_ARG="$2"; shift 2 ;;
     --target-ref)              [ $# -ge 2 ] || die "--target-ref requires a value"; TARGET_REF_ARG="$2"; shift 2 ;;
     --session)                 [ $# -ge 2 ] || die "--session requires a value"; SESS_ARG="$2"; shift 2 ;;
     --target-branch)           [ $# -ge 2 ] || die "--target-branch requires a value"; TARGET_BRANCH_ARG="$2"; shift 2 ;;
