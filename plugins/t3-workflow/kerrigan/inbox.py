@@ -16,7 +16,6 @@ from . import registry, store, wire
 from .store import CLAIMED, CLOSED, INFO, ITEMS, OPEN, REPLIES, REQUESTS, SENT, Stop
 
 OUTPUT_LIMIT = 16000
-REFRESH_TURNS = 12
 AUTONOMOUS_EVENTS = ("pr-opened", "pr-merged", "settled", "autonomous-ended")
 HUMAN_BLOCKER = "external-blocker-requires-human"
 
@@ -252,8 +251,10 @@ class Publication:
         if not repeated:
             self._save(content, strict)
         label, number, rev = store.label(self.state, self.item), self.item["number"], self.item["rev"]
+        token = registry.doorbell_token(self.state, number, rev, not repeated)
         return {"outcome": "ready", "label": label, "rev": rev, "repeated": repeated, "hostCall": wire.doorbell(
-            self.state["registry"]["threadId"], store.epoch(self.state), label, number, rev, wire.place(self.source))}
+            self.state["registry"]["threadId"], store.epoch(self.state), label, number, rev, wire.place(self.source),
+            token)}
 
     def _check_decision(self, group):
         name = self.data.get("decision")
@@ -367,11 +368,29 @@ def _confirm(state, batch):
             row["reported"] = row["reported"] or key(kind, row) in batch["closed"]
 
 
-def tell(state, kind, row):
-    """Number a new batch for an end that a command returns itself. The former number then confirms nothing."""
-    batch = state["batch"]
-    batch.update(number=batch["number"] + 1, closed=[*batch["closed"], key(kind, row)])
-    return batch["number"]
+def _is_printed(state, talk):
+    """Whether the own thread shows the receipt of the current batch. `talk` is its transcript or None."""
+    return talk is not None and talk.prints(wire.receipt(store.epoch(state), state["batch"]))
+
+
+def _renew(state, items, closed):
+    """Store the next batch. Returns what the output says about it."""
+    state["batch"] = {"number": state["batch"]["number"] + 1, "items": items, "closed": closed}
+    registry.note_batch(state)
+    receipt = wire.receipt(store.epoch(state), state["batch"])
+    return {"batch": state["batch"]["number"], **({"receipt": receipt} if receipt else {})}
+
+
+def tell(state, kind, row, talk):
+    """Number a new batch for an end that a command returns itself. The former number then confirms nothing.
+
+    The new batch also holds the entries before, unless the transcript `talk` shows their receipt.
+    """
+    before = state["batch"]
+    if _is_printed(state, talk):
+        _confirm(state, before)
+        before = {"items": [], "closed": []}
+    return _renew(state, before["items"], [*before["closed"], key(kind, row)])
 
 
 def _fit(ended, news):
@@ -407,7 +426,8 @@ def request_facts(state, row):
             **({"text": wire.request(label, row)} if row["state"] == store.CHOOSING and row["prompt"] else {})}
 
 
-def _show(state, name):
+def show(state, name):
+    """The complete block of one record, for `turn --item`."""
     kind, row = store.find(state, name)
     label = store.label(state, row)
     shown = wire.item(label, row) if kind == ITEMS else wire.request(label, {
@@ -415,34 +435,33 @@ def _show(state, name):
     return {"outcome": "item", "label": label, "state": row["state"], "text": shown}
 
 
-def turn(args):
-    state = registry.fence(store.read(), args)
-    if args.item is not None:
-        return _show(state, args.item)
+def turn(args, state, talk, started):
+    """One counted turn. `talk` is the own transcript or None, `started` the start of a run that proves the token."""
     groups = survey(state)
     with store.change() as state:
         registry.fence(state, args)
-        state["registry"]["turns"] += 1
-        batch = state["batch"]
-        if args.shown == batch["number"]:
-            _confirm(state, batch)
+        proven = registry.use_token(state, args.refresh, started)
+        state["registry"]["turns"] = 1 if proven else state["registry"]["turns"] + 1
+        if args.shown == state["batch"]["number"] or _is_printed(state, talk):
+            _confirm(state, state["batch"])
         _refresh(state, groups)
         ended, news = _ended(state), _news(state)
         closed, items = _fit(ended, news)
-        state["batch"] = {"number": batch["number"] + 1, "items": [name for name, _entry in items],
-                          "closed": [name for name, _entry in closed]}
+        page = [name for name, _entry in items]
+        told = _renew(state, page, [name for name, _entry in closed])
         unread = {store.group_key(item["source"]): f"The group of {store.label(state, item)} cannot be read now "
                   f"({groups[store.group_key(item['source'])]}). Its items stay open."
                   for item in state[ITEMS] if item["state"] in (OPEN, CLAIMED)
                   and isinstance(groups.get(store.group_key(item["source"])), str)}
-        return {"outcome": "turn", "registration": registry.shown(state), "batch": state["batch"]["number"],
+        return {"outcome": "turn", "registration": registry.shown(state), **told,
                 "items": [entry for _name, entry in items],
                 "more": len(closed) + len(items) < len(ended) + len(news),
                 "open": [_open(state, item) for item in state[ITEMS]
-                         if item["state"] == CLAIMED or item["state"] == OPEN and item["listed"]],
+                         if item["state"] == CLAIMED
+                         or item["state"] == OPEN and [item["number"], item["rev"]] not in page],
                 "requests": [request_facts(state, row) for row in state[REQUESTS] if row["state"] != CLOSED],
                 "closed": [entry for _name, entry in closed], "notes": list(unread.values()),
-                "refreshDue": state["registry"]["turns"] >= REFRESH_TURNS}
+                "refreshDue": state["registry"]["turns"] >= registry.REFRESH_TURNS}
 
 
 def retire(args):

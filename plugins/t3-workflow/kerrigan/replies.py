@@ -1,5 +1,7 @@
-"""Answers to items: the proofs from the saved transcript, `reply`, and the three ways to accept or finish one."""
+"""The proofs from the saved transcript for `turn` and `reply`, and the three ways to accept or finish an answer."""
 from contextlib import contextmanager
+from datetime import datetime
+import os
 import re
 from uuid import uuid4
 
@@ -37,13 +39,46 @@ class Transcript:
         return Stop("evidence_required", calls=[{"tool": "t3_thread_read", "args": {
             "threadId": self.thread, **PAGE, **more}}], missing=[{"threadId": self.thread, "reason": reason}])
 
-    def ordered(self, marker, name, *, first=False):
-        """The messages with this marker line in the running run, or only the `first` message of the thread."""
+    def _asked(self, first=False):
+        """The messages to this thread in the running run, or only the `first` one of the thread."""
         asked = [item for item in self.found.items if item["type"] == "user_message"]
         if not (self.found.whole if first else self.found.holds_start_of(self.run)):
             raise self._needed("read", beforePosition=self.earlier)
-        asked = asked[:1] if first else [item for item in asked if item.get("runId") == self.run]
-        return [item for item in asked if f"{marker} {name}" in messages.text_of(item).splitlines()]
+        return asked[:1] if first else [item for item in asked if item.get("runId") == self.run]
+
+    def ordered(self, marker, name, *, first=False):
+        """The messages with this marker line in the running run, or only the `first` message of the thread."""
+        return [item for item in self._asked(first) if f"{marker} {name}" in messages.text_of(item).splitlines()]
+
+    def refreshed(self, token, epoch):
+        """The start of the running run in seconds, when the doorbell with this token began it, or None."""
+        for item in self._asked()[:1]:
+            text = messages.text_of(item)
+            if _is_agent_message(item, self.thread) and not messages.is_cut([item]) and token in text and (
+                    wire.doorbell_epoch(text) == epoch):
+                return _seconds(self.found.runs.get(self.run, {}).get("startedAt"))
+        return None
+
+    def prints(self, line):
+        """Whether an answer of this thread has this line. The last line of a cut text can be longer."""
+        return line is not None and any(
+            line in map(str.strip, messages.text_of(guard._complete_lines(item)).splitlines())
+            for item in self.found.items if item["type"] == "assistant_message"
+            and (item.get("visibility"), item.get("sourceThreadId")) == ("local", self.thread))
+
+
+def _is_agent_message(item, thread):
+    """Whether another thread sent this message to `thread` with an MCP tool."""
+    return [item.get(name) for name in ("visibility", "sourceThreadId", "createdBy", "creationSource")] == [
+        "local", thread, "agent", "mcp"]
+
+
+def _seconds(value):
+    """A host time such as 2026-12-29T09:00:00.000Z in seconds, or None for anything else."""
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%f%z").timestamp()
+    except (TypeError, ValueError):
+        return None
 
 
 def _holds(shown, part):
@@ -101,6 +136,21 @@ class Statement:
                     shown[run] = wire.plain(f"{shown.get(run, '')} {messages.text_of(item)}")
             if not any(all(messages._shows(seen, part) for part in wanted) for seen in shown.values()):
                 raise Stop("not_shown", label=label, text=block)
+
+
+# ---- the hub turn ----
+def turn(args):
+    """`turn` with what the own thread proves. Only the pending token needs a read. An unknown one is ignored."""
+    state = registry.fence(store.read(), args)
+    if args.item is not None:
+        return inbox.show(state, args.item)
+    talk, started, pending = None, None, registry.is_pending(state, args.refresh)
+    if pending or args.own_read is not None:
+        missing = args.own_read is None or not os.path.exists(args.own_read)
+        talk = Transcript(args.thread, None if missing else args.own_read)
+    if pending:
+        started = talk.refreshed(args.refresh, args.epoch)
+    return inbox.turn(args, state, talk, started)
 
 
 # ---- reply ----
@@ -182,9 +232,7 @@ def check_message(state, talk, found, record, unknown):
     """Stop unless one of the found messages is exactly the ordered one from its hub. `unknown` means no record."""
     refused = "message_not_found"
     for item in found:
-        ours = [item.get(name) for name in ("visibility", "sourceThreadId", "createdBy", "creationSource")] == [
-            "local", talk.thread, "agent", "mcp"]
-        text = messages.text_of(item).strip()
+        ours, text = _is_agent_message(item, talk.thread), messages.text_of(item).strip()
         if ours and record is None:
             hub = state["registry"]["threadId"] if state and state["registry"] else None
             now = store.epoch(state) if state else None

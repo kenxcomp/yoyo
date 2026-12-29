@@ -22,7 +22,7 @@ Every command prints one JSON object on one line with a text field `outcome`. Ex
 | `--projects FILE`, `--environment-links FILE`, `--linked-projects ENV=FILE` | As in [cross-repo.md](cross-repo.md), section 2 |
 | `--quotes FILE` | `[{"messageId": "…", "text": "…"}]`, 1 to 10 literal parts of the user's own messages in this thread |
 
-The age of a file is its modification time. Reads for discovery may be 300 seconds old, all others 60 seconds.
+`--own-read` is a new read in each run. The age of a file is its modification time. Reads for discovery may be 300 seconds old, all others 60 seconds.
 
 **Epoch.** Every registration has an epoch text `G-E`, for example `0-3`. `G` rises when a damaged state was recovered, `E` with each new holder. Hub commands take it as `--epoch`.
 
@@ -63,19 +63,34 @@ retire --thread THREAD --epoch EPOCH
 ### `turn`
 
 ```text
-turn --thread THREAD --epoch EPOCH [--shown BATCH] [--item LABEL]
+turn --thread THREAD --epoch EPOCH [--shown BATCH] [--refresh TOKEN] [--own-read FILE] [--item LABEL]
 ```
 
-Run it first in every turn. `outcome` is `turn`:
+Run it first in every turn. `outcome` is `turn`, or `evidence_required`, which changes nothing:
 
 - `items`: new or changed items. `text` is the block to print unchanged.
-- `open`: items already shown and not finished, one `line` each. With `replyId` and `quotes`, an answer was sent and the coordinator has not accepted it yet.
+- `open`: unfinished items that are not in `items`, one `line` each, also one whose block waits for a later page. With `replyId` and `quotes`, an answer was sent and the coordinator has not accepted it yet.
 - `requests`: unfinished requests with `label`, `state`, a `line` with the start of the user's words and, when a choice is open, `text`.
 - `closed`: records that ended with a `reason`, with the user's words when there were any.
 - `more: true`: the output is full. Another `turn` with `--shown` returns the rest of `closed` and `items`.
 - `notes`: lines for the user, for example that the group of an item cannot be read now. Its items stay open.
 - `batch`: pass it as `--shown` in the next turn, only when you really printed these `items` and `closed` records. Without it every turn returns them again. `dismiss` and a `request` that ends at once (`remote_only`, `not_registered`, `not_a_repository`) also return a `batch`. It stands for the result together with the batch before it, whose number is then no longer valid.
-- `refreshDue: true` from the 12th turn on. Tell the user that this thread can be compacted. `start` sets the count back.
+- `receipt`: next to each `batch` that has `items` or `closed` records, one line `[kr <batch number> <8 hex digits>]`. Print it unchanged as a line of its own after all entries of the page and before the next command, under the same condition as `--shown`. It is the same statement, kept in the visible thread, where a refresh cannot remove it.
+- `refreshDue: true` from the 12th turn on: the next new doorbell clears the context of the hub. The user has nothing to do.
+
+**What confirms a page.** `--shown` with the current `batch`, or a usable `--own-read` in which an answer of this thread has the receipt of the current batch as a line. Either one is enough, with or without a token. `dismiss` and `request` look for the receipt in their own read too. When they find it, their `batch` holds only the new end. A page without a confirmation comes again as a whole.
+
+**Refresh.** When the count is 12 or more, `publish` and `accept --failed` return a doorbell with `freshContext: true` and a token. It is queued, and starts a new session in the same thread. The message has the first command, `turn … --refresh TOKEN --own-read FILE`. The turn that proves the token uses it up and sets the count to 1. The proof is that this doorbell began the running run, and that no turn was counted since.
+
+| Evidence | Result |
+|---|---|
+| Pending token without a read, or with one that does not reach the start of the running run | `evidence_required`. Read once more. If that does not help, run `turn` without both options |
+| `--own-read` is stale or missing | `evidence_required` |
+| `--own-read` is malformed or shows no running run | Exit 2. Run `turn` without both options |
+| Pending token, not proven | A normal turn. The token stays pending, and the next new doorbell is fresh again |
+| Unknown or used token | A normal turn. It needs no read |
+
+`publish` never changes the count, so a doorbell that was never sent loses nothing. `start` sets the count to 0. Run it after a manual `/compact` or `/clear`, then `turn --own-read FILE`. When `superseded` names this same thread as `current`, the doorbell is older than the registration: do the same.
 
 `items`, `open` and the `requests` with a coordinator have its `link`, `groupId` and `project`. `request --project ID --group ID` takes the last two.
 
@@ -138,7 +153,7 @@ A `reply` or `request` whose words do not fit into one message that the receiver
 dismiss --thread THREAD --epoch EPOCH --item LABEL --quotes FILE --own-read FILE
 ```
 
-Ends any unfinished item or request with the user's own words as proof. `dismissed` has `link` and `unconfirmed: true` when an accepted answer may still be applied by the coordinator. For a launch that already led to a coordinator the outcome is `applied`. A dismissed launch can never take its slot later.
+Ends any unfinished item or request with the user's own words as proof. `dismissed` has `batch`, `receipt`, `link` and `unconfirmed: true` when an accepted answer may still be applied by the coordinator. For a launch that already led to a coordinator the outcome is `applied`. A dismissed launch can never take its slot later.
 
 ## 3. Coordinator commands
 
@@ -165,7 +180,7 @@ publish --lead THREAD --group ID --source-id ID --envelope FILE [--strict] [--up
 
 | `outcome` | Meaning |
 |---|---|
-| `ready` | Stored. `label`, `rev`, and `hostCall` with the doorbell. The same content again gives the same call with `repeated: true` |
+| `ready` | Stored. `label`, `rev`, and `hostCall` with the doorbell. The same content again gives the same call with `repeated: true`, also when a refresh came between. Make the call unchanged, also with `freshContext: true` (section 2, `turn`) |
 | `direct` | Nothing is stored. `reason` as in `route`, or `settled`, `archived`, `deleted`, `unproven`, `session_damaged` |
 | `filtered` | Autonomous Mode keeps this item in the coordinator thread |
 | `closed` | The item is already finished, or this summary closed the item in `resolves` without a doorbell |
@@ -191,7 +206,7 @@ accept --lead THREAD [--group ID] --failed LABEL --reason TEXT
 - `--local` before acting on something that the user typed in this window and that answers an open item. `--answer` is a text file with exactly these words, at most 20,000 characters, and `--option` the number of the chosen option. Act on `answer` from the result. The same words again give `already_accepted`. Until a command with `commandPrefix` exists, other words replace the stored answer (`accepted`). After that, they give `in_progress` with the stored answer and change nothing: they are a new instruction of the user, and you decide what happens to the commands that exist.
 - `--request` before acting on a request. A launched coordinator has no group yet and leaves `--group` out.
 - `--done` after the effect is durable: `done`. For a launched coordinator only when this thread leads the slot.
-- `--failed` when a request cannot be started: `failed`, with a doorbell when a hub is active. Once a group belongs to the request, only its current lead can end it.
+- `--failed` when a request cannot be started: `failed`, with a doorbell as from `publish` when a hub is active. Once a group belongs to the request, only its current lead can end it.
 
 A reply or request that was sent before the hub retired stays valid. One of an older epoch does not.
 
@@ -245,7 +260,7 @@ If `accept` or `bootstrap` refuses, stop and say so. Never bootstrap without the
 
 | First line | From, to |
 |---|---|
-| `T3_KERRIGAN_ITEM_V1 <label> e<epoch>` | Coordinator to Kerrigan. Run `turn` |
+| `T3_KERRIGAN_ITEM_V1 <label> e<epoch>` | Coordinator to Kerrigan. Run `turn`. When the message says that it started a new session, run the command in it first, not `start` |
 | `T3_KERRIGAN_REPLY_V1 <replyId>` | Kerrigan to a coordinator. Run `accept --reply` |
 | `T3_KERRIGAN_REQUEST_V1 <requestId>` | Kerrigan to a coordinator. Run `accept --request`. In a launch it follows `/t3-branch-coordinator` and a blank line |
 

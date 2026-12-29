@@ -122,13 +122,15 @@ class Case:
 
     def __init__(self, args, talk, label, row, chosen, statement):
         self.args, self.talk, self.label = args, talk, label
-        self.row, self.chosen, self.statement = row, chosen, statement
+        self.row, self.chosen, self.statement, self.receipt = row, chosen, statement, None
 
     def run(self):
         try:
             return self._route()
         except Stop as exc:
             exc.result.setdefault("label", self.label)
+            if self.receipt:
+                exc.result["receipt"] = self.receipt
             raise
 
     @contextmanager
@@ -172,8 +174,9 @@ class Case:
             return selected
         with self._change() as (state, row):
             store.end(state, row, selected["outcome"])
-            batch = inbox.tell(state, REQUESTS, row)
-        raise Stop(**selected, batch=batch)
+            told = inbox.tell(state, REQUESTS, row, self.talk)
+        self.receipt = told["receipt"]
+        raise Stop(**selected, batch=told["batch"])
 
     def _ask_project(self, candidates, groups=()):
         return self._offer("ambiguous", "Which project is meant?", [{
@@ -378,16 +381,19 @@ def _finish(args, repository):
             raise Stop("not_lead", label=label)
         if not founded and not (args.failed and row["claimedBy"] == args.lead):
             raise Stop("already_claimed" if args.failed else "not_leading_slot", label=label)
-        if row["state"] == CLAIMED:
+        new = row["state"] == CLAIMED
+        if new:
             store.end(state, row, wanted, detail=reason, reported=not args.failed)
         elif row["reason"] != wanted:
             raise Stop(store.refusal(row), label=label)
         if not args.failed:
             return {"outcome": "done", "label": label}
         holder = state["registry"]
-        return {"outcome": "failed", "label": label, **({"hostCall": wire.doorbell(
-            holder["threadId"], store.epoch(state), label, row["number"], row["rev"], wire.place(row["target"]))}
-            if holder["status"] == store.ACTIVE else {})}
+        if holder["status"] != store.ACTIVE:
+            return {"outcome": "failed", "label": label}
+        return {"outcome": "failed", "label": label, "hostCall": wire.doorbell(
+            holder["threadId"], store.epoch(state), label, row["number"], row["rev"], wire.place(row["target"]),
+            registry.doorbell_token(state, row["number"], row["rev"], new))}
 
 
 # ---- dismiss ----
@@ -410,8 +416,10 @@ def _leads_slot(row):
 def dismiss(args):
     state, quotes = registry.fence(store.read(), args), wire.quotes(args.quotes)
     _kind, row = store.find(state, args.item)
+    talk = None
     if row["reason"] != store.DISMISSED:
-        said = None if row["endedAt"] else replies.Statement(replies.Transcript(args.thread, args.own_read), quotes)
+        talk = None if row["endedAt"] else replies.Transcript(args.thread, args.own_read)
+        said = talk and replies.Statement(talk, quotes)
         with store.change() as state:
             registry.fence(state, args)
             kind, row = store.find(state, args.item)
@@ -428,4 +436,4 @@ def dismiss(args):
             row.update(reason=store.APPLIED if leads else store.DISMISSED, unconfirmed=leads is None)
         return {"outcome": row["reason"], "label": store.label(state, row), "unconfirmed": row["unconfirmed"],
                 "link": row["link"] if kind == REQUESTS else row["source"]["link"],
-                "batch": inbox.tell(state, kind, row)}
+                **inbox.tell(state, kind, row, talk)}

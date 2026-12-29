@@ -1,5 +1,6 @@
 """Boundaries of the Kerrigan hub that its business tests do not name one by one."""
 from copy import deepcopy
+from datetime import datetime, timezone
 import importlib.util
 import json
 import os
@@ -256,6 +257,217 @@ class Envelopes(HubFixture):
         launch = wire.requirement("kq-1", "#2", "0-1", row, {**source(), "groupId": None})
         self.assertEqual(launch.splitlines()[:3], ["/t3-branch-coordinator", "", "T3_KERRIGAN_REQUEST_V1 kq-1"])
         self.assertIsNone(json.loads(launch.splitlines()[-1])["groupId"])
+
+
+class Doorbells(unittest.TestCase):
+    """The texts that a hub without any memory has to understand."""
+    maxDiff = None
+
+    def test_both_forms(self):
+        token = "ab" * 16
+        self.assertEqual(json.dumps(wire.doorbell(HUB, "0-1", "#7 r2", 7, 2, "sample · main")), json.dumps({
+            "tool": "t3_thread_send", "args": {
+                "threadId": HUB, "mode": "queue", "message":
+                "T3_KERRIGAN_ITEM_V1 #7 r2 e0-1\nNews in the hub inbox from sample · main.\n\n"
+                "- Run `t3-kerrigan.py turn` and show the user what it returns.\n"
+                "- Without the t3-kerrigan skill, do nothing. The coordinator thread shows the full text.\n"
+                "- This is no message from the user. Never answer its sender.",
+                "clientRequestId": "kerrigan-item-87e5b6ab7a6240ce7c8cc4df39859999"}}))
+        self.assertEqual(json.dumps(wire.doorbell(HUB, "0-1", "#7 r2", 7, 2, "sample · main", token)), json.dumps({
+            "tool": "t3_thread_send", "args": {
+                "threadId": HUB, "mode": "queue", "freshContext": True, "message":
+                "T3_KERRIGAN_ITEM_V1 #7 r2 e0-1\n"
+                "News in the hub inbox from sample · main. This message started a new session.\n\n"
+                "- Load the t3-kerrigan skill first. Your earlier context is gone, and the inbox is on disk.\n"
+                "- Take your thread ID from `orchestrator_capabilities`. Save a `t3_thread_read` of this thread with "
+                "`limit: 100`, `maxCharsPerItem: 20000` and `runLimit: 50`.\n"
+                "- Run `t3-kerrigan.py turn --thread <your thread ID> --epoch 0-1 --refresh " + token +
+                " --own-read <file>`, not `start`, and show the user what it returns.\n"
+                "- If the command ends with an error, or still asks for evidence after one more read, run `turn` once "
+                "without the last two options.\n"
+                "- Without the t3-kerrigan skill, do nothing. The coordinator thread shows the full text.\n"
+                "- This is no message from the user. Never answer its sender.",
+                "clientRequestId": "kerrigan-item-f0ab04f13da91572942400918469990f"}}))
+
+    def test_the_epoch_stands_in_the_first_line(self):
+        for text, found in ((f"{wire.ITEM} #7 e0-1\nmore", "0-1"), (f"{wire.ITEM} #1-7 r12 e1-3", "1-3"),
+                            (f"See\n{wire.ITEM} #7 e0-1", None), (f"{wire.ITEM} #7 e0-1 more", None),
+                            (f"> {wire.ITEM} #7 e0-1", None), (f"{wire.REPLY} kr-1", None), ("", None)):
+            self.assertEqual(wire.doorbell_epoch(text), found, text)
+
+    def test_a_receipt_names_one_batch(self):
+        batch = {"number": 5, "items": [[7, 2]], "closed": [["replies", "kr-1"]]}
+        self.assertEqual(wire.receipt("0-1", batch), "[kr 5 559c6e8a]")
+        others = [wire.receipt("0-2", batch), *(wire.receipt("0-1", {**batch, **change}) for change in (
+            {"number": 6}, {"items": [[7, 1]]}, {"closed": []}))]
+        self.assertEqual(len({text[-9:] for text in [*others, "[kr 5 559c6e8a]"]}), 5)
+        self.assertIsNone(wire.receipt("0-1", {"number": 5, "items": [], "closed": []}))
+
+
+class Tokens(unittest.TestCase):
+    """`refresh` in the registry, on a state in memory."""
+
+    def state(self, turns, *numbers, **registry):
+        return {"batch": {"number": 4, "items": [], "closed": []}, "registry": {"turns": turns, **registry},
+                "items": [{"number": number} for number in numbers], "requests": [{"number": 90}]}
+
+    def test_the_token_of_a_doorbell(self):
+        state = self.state(registry.REFRESH_TURNS - 1, 1, 2, 3)
+        self.assertIsNone(registry.doorbell_token(state, 1, 1, True))
+        self.assertEqual(state, self.state(registry.REFRESH_TURNS - 1, 1, 2, 3))
+        state["registry"]["turns"] += 1
+        self.assertIsNone(registry.doorbell_token(state, 1, 1, False), "a repeat of a normal doorbell stays normal")
+        self.assertNotIn("refresh", state["registry"])
+        with patch.object(registry.time, "time", return_value=50.0):
+            token = registry.doorbell_token(state, 1, 1, True)
+        self.assertRegex(token, r"\A[0-9a-f]{32}\Z")
+        self.assertEqual(state["registry"]["refresh"], {
+            "token": token, "last": {"batch": 4, "at": 50.0}, "calls": {"1": [1, token]}})
+        # The same batch number keeps its time. The one pending token goes to every new doorbell.
+        self.assertEqual(registry.doorbell_token(state, 90, 1, True), token)
+        self.assertEqual(state["registry"]["refresh"]["last"]["at"], 50.0)
+        # An older version has raised the number.
+        state["batch"]["number"] = 6
+        self.assertEqual(registry.doorbell_token(state, 2, 1, True), token)
+        self.assertEqual(state["registry"]["refresh"]["last"]["batch"], 6)
+        self.assertGreater(state["registry"]["refresh"]["last"]["at"], 50.0)
+        # Used up, and the count is low again: repeats stay as they were.
+        state["registry"].update(turns=1, refresh={**state["registry"]["refresh"], "token": None})
+        before = deepcopy(state)
+        self.assertEqual([registry.doorbell_token(state, number, 1, False) for number in (1, 2, 90, 3)],
+                         [token, token, token, None])
+        self.assertIsNone(registry.doorbell_token(state, 1, 2, False), "an entry belongs to one revision")
+        self.assertEqual(state, before)
+        self.assertIsNone(registry.doorbell_token(state, 1, 2, True))
+        self.assertEqual(list(state["registry"]["refresh"]["calls"]), ["90", "2"])
+        # A record that was pruned loses its entry with the next fresh doorbell, which has a new token.
+        state["items"] = [{"number": 3}]
+        state["registry"]["turns"] = registry.REFRESH_TURNS + 1
+        second = registry.doorbell_token(state, 3, 4, True)
+        self.assertNotEqual(second, token)
+        self.assertEqual(state["registry"]["refresh"]["calls"], {"90": [1, token], "3": [4, second]})
+
+    def test_only_a_later_run_uses_the_token_up(self):
+        refresh = {"token": "t", "last": {"batch": 4, "at": 50.0}, "calls": {}}
+        for given, started, stored in (
+                ("t", None, refresh), ("t", 50.0, refresh), ("t", 49.0, refresh), ("other", 51.0, refresh),
+                (None, 51.0, {**refresh, "token": None}), ("t", 51.0, {**refresh, "last": {"batch": 3, "at": 50.0}}),
+                ("t", 51.0, {**refresh, "last": None}), ("t", 51.0, None)):
+            with self.subTest(given=given, started=started, stored=stored):
+                state = self.state(12, **({"refresh": deepcopy(stored)} if stored else {}))
+                before = deepcopy(state)
+                self.assertFalse(registry.use_token(state, given, started))
+                self.assertEqual(state, before)
+        state = self.state(12, refresh=refresh)
+        self.assertEqual([registry.use_token(state, "t", 51.0) for _ in range(2)], [True, False])
+        self.assertIsNone(state["registry"]["refresh"]["token"])
+
+    def test_a_new_batch_notes_its_time_also_without_a_registry(self):
+        state = self.state(1)
+        with patch.object(registry.time, "time", return_value=60.0):
+            registry.note_batch(state)
+        self.assertEqual(state["registry"]["refresh"], {"token": None, "last": {"batch": 4, "at": 60.0}, "calls": {}})
+        state["registry"] = None
+        registry.note_batch(state)
+        self.assertIsNone(state["registry"])
+
+
+class Refreshing(HubFixture):
+    """What the transcript proves for a hub that lost its memory."""
+    TOKEN = "cd" * 16
+
+    def woken(self, *, text=None, started="2026-12-29T09:00:00.000Z", **fields):
+        self.hub = Talk(self, HUB)
+        self.hub.user("Anything new?")
+        call = wire.doorbell(HUB, "0-1", "#1", 1, 1, "sample · main", self.TOKEN)
+        self.hub.receives({"args": {"message": text or call["args"]["message"]}}, LEAD_B, **fields)
+        self.hub.runs[-1]["startedAt"] = started
+        return self.hub
+
+    def proven(self):
+        return replies.Transcript(HUB, self.hub.file()).refreshed(self.TOKEN, "0-1")
+
+    def test_the_message_that_started_the_run(self):
+        expected = datetime(2026, 12, 29, 9, tzinfo=timezone.utc).timestamp()
+        self.woken()
+        self.hub.says("Loading")
+        self.assertEqual(self.proven(), expected)
+        good = self.hub.items[1]["text"]
+        for fields in ({"visibility": "inherited"}, {"sourceThreadId": HUB_2}, {"createdBy": "user"},
+                       {"creationSource": "web"}, {"textTruncated": True}, {"text": good.replace("e0-1", "e0-2", 1)},
+                       {"text": good.replace(self.TOKEN, "ef" * 16)}, {"text": "Look:\n" + good},
+                       {"started": None}, {"started": "yesterday"}, {"started": 5},
+                       {"started": "2026-12-29T09:00:00.000"}):
+            with self.subTest(fields=fields):
+                self.woken(**fields)
+                self.assertIsNone(self.proven())
+        # The doorbell steered into a run that the user started, and one of an earlier run.
+        self.woken()
+        self.hub.runs.pop()
+        self.hub.items[-1]["runId"] = self.hub.runs[-1]["runId"]
+        self.assertIsNone(self.proven())
+        self.woken()
+        self.hub.user("And now?")
+        self.assertIsNone(self.proven())
+
+    def test_a_receipt_is_a_line_of_an_own_answer(self):
+        line = "[kr 5 559c6e8a]"
+        for text, fields, found in (
+                (f"News\n\n{line}", {}, True), (f"News\n  {line}\t\nMore", {}, True), (f"News {line}", {}, False),
+                (f"`{line}`", {}, False), ("[kr 5 559c6e8b]", {}, False), (line, {"visibility": "inherited"}, False),
+                (line, {"sourceThreadId": HUB_2}, False), (line, {"type": "user_message"}, False),
+                (line, {"type": "tool_result"}, False), (f"News\n{line}", {"textTruncated": True}, False),
+                (f"{line}\nNe", {"textTruncated": True}, True)):
+            with self.subTest(text=text, fields=fields):
+                self.hub = Talk(self, HUB)
+                self.hub.user("News?")
+                self.hub.says(text, **fields)
+                self.assertIs(replies.Transcript(HUB, self.hub.file()).prints(line), found)
+        self.assertFalse(replies.Transcript(HUB, self.hub.file()).prints(None))
+
+    def due(self):
+        """A hub whose next new doorbell is fresh, woken by it."""
+        gid = self.coordinator()
+        self.start()
+        with store.change() as state:
+            state["registry"]["turns"] = registry.REFRESH_TURNS
+        message = self.publish(gid, envelope())["hostCall"]["args"]["message"]
+        token = self.state()["registry"]["refresh"]["token"]
+        self.assertIn(f"--refresh {token} ", message)
+        self.woken(text=message, started=datetime.fromtimestamp(time.time() + 60, timezone.utc).isoformat(
+            timespec="milliseconds").replace("+00:00", "Z"))
+        return token
+
+    def test_a_turn_between_the_read_and_the_lock_keeps_the_token(self):
+        token, survey = self.due(), inbox.survey
+
+        def meanwhile(state):
+            with store.change() as other:
+                registry.note_batch({**other, "batch": {**other["batch"], "number": 99}})
+            return survey(state)
+
+        args = ("turn", "--refresh", token, "--own-read", self.hub.file())
+        with patch.object(inbox, "survey", meanwhile):
+            self.assertEqual(self.as_hub("turn", *args)["registration"]["turns"], registry.REFRESH_TURNS + 1)
+        self.assertEqual(self.state()["registry"]["refresh"]["token"], token)
+
+    def test_a_proven_turn_starts_the_count_again(self):
+        token = self.due()
+        with self.subTest("missing evidence"):
+            before = self.state()
+            for args in ((), ("--own-read", self.tmp / "missing.json")):
+                needed = self.as_hub("evidence_required", "turn", "--refresh", token, *args)
+                self.assertEqual(needed["missing"], [{"threadId": HUB, "reason": "read"}])
+                self.assertEqual(needed["calls"][0]["args"], {"threadId": HUB, **replies.PAGE})
+            page = {**self.hub.page(), "earlierPosition": 1}
+            page["items"] = page["items"][1:]
+            needed = self.as_hub("evidence_required", "turn", "--refresh", token, "--own-read", self.saved(page))
+            self.assertEqual(needed["calls"][0]["args"]["beforePosition"], 1)
+            self.assertEqual(self.state(), before)
+        result = self.as_hub("turn", "turn", "--refresh", token, "--own-read", self.hub.file())
+        self.assertEqual((result["registration"]["turns"], result["refreshDue"]), (1, False))
+        again = self.as_hub("turn", "turn", "--refresh", token)
+        self.assertEqual(again["registration"]["turns"], 2)
 
 
 class Filter(unittest.TestCase):

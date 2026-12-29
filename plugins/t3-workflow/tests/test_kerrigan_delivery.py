@@ -3,8 +3,8 @@ import json
 import unittest
 from unittest.mock import patch
 
-from cross_repo_support import LEAD_B, PROJECT_A, PROJECT_B, link
-from kerrigan import inbox, replies, requests, store, wire
+from cross_repo_support import LEAD_B, PROJECT_A, PROJECT_B, ROOT, link
+from kerrigan import inbox, registry, replies, requests, store, wire
 from test_kerrigan_unit import NEW, HubFixture, Talk, envelope, source
 
 
@@ -51,6 +51,16 @@ class Telling(HubFixture):
         while turns[-1]["more"]:
             turns.append(self.as_hub("turn", "turn", "--shown", turns[-1]["batch"]))
         self.assertEqual([(len(row["closed"]), len(row["items"])) for row in turns], [(2, 0), (2, 0), (1, 1)])
+
+    def test_open_names_an_item_that_waits_for_a_later_page(self):
+        for number in range(3):
+            self.publish(self.gid, envelope(summary=f"Question {number}?"), source_id=f"q-{number}")
+        self.publish(self.gid, envelope("notice"), source_id="n-1")
+        with patch.object(inbox, "OUTPUT_LIMIT", 1):
+            first = self.as_hub("turn", "turn")
+            second = self.as_hub("turn", "turn", "--shown", first["batch"])
+        self.assertEqual([[row["label"] for row in first[name]] for name in ("items", "open")], [["#1"], ["#2", "#3"]])
+        self.assertEqual([[row["label"] for row in second[name]] for name in ("items", "open")], [["#2"], ["#1", "#3"]])
 
     def test_a_sent_answer_stays_visible(self):
         label = self.shown_item(self.gid, envelope())
@@ -261,6 +271,38 @@ class Requesting(Confirming):
             self.assertEqual([row["label"] for row in result["closed"]], [ended["label"]])
             self.assertEqual(self.as_hub("turn", "turn", "--shown", result["batch"])["closed"], [])
 
+    def test_an_end_that_a_command_told_has_a_receipt(self):
+        """A page that was printed ends with its receipt. The next batch of a command then has only the new end."""
+        gid = self.coordinator()
+        self.publish(gid, envelope("notice"))
+
+        def batch():
+            state = self.state()
+            return state["batch"], wire.receipt(store.epoch(state), state["batch"])
+
+        self.hub.user("News?")
+        page = self.as_hub("turn", "turn")
+        self.assertEqual((page["batch"], page["receipt"]), (batch()[0]["number"], batch()[1]))
+        ended = self.ask("not_registered", "Export it", "--project", "unknown-project")
+        self.assertEqual((ended["batch"], ended["receipt"]), (batch()[0]["number"], batch()[1]))
+        self.assertEqual((batch()[0]["items"], batch()[0]["closed"]), ([[1, 1]], [["requests", 2]]))
+        self.hub.says(f"{page['receipt']}\n{ended['receipt']}")
+        ended = self.ask("not_registered", "Export it again", "--project", "unknown-project")
+        self.assertEqual((batch()[0]["items"], batch()[0]["closed"]), ([], [["requests", 3]]))
+        self.hub.says(ended["receipt"])
+        label = self.ask("ready", "Export the data", "--project", PROJECT_B, read=self.read(LEAD_B))["label"]
+        said = self.hub.user("Drop it")
+        args = ("dismiss", "--item", label, *self.quotes((said, "Drop it")))
+        for closed in ([["requests", 4]], [["requests", 4]] * 2):      # The repeat reads no transcript.
+            ended = self.as_hub("dismissed", *args)
+            self.assertEqual((ended["batch"], ended["receipt"]), (batch()[0]["number"], batch()[1]))
+            self.assertEqual(batch()[0]["closed"], closed)
+            self.hub.says(ended["receipt"])
+        self.assertEqual(self.state()["registry"]["refresh"]["last"]["batch"], ended["batch"])
+        quiet = self.as_hub("turn", "turn", "--own-read", self.hub.file())
+        self.assertEqual((quiet["items"], quiet["closed"]), ([], []))
+        self.assertNotIn("receipt", quiet)
+
     def test_a_branch_waits_for_the_project(self):
         asked = self.ask("ambiguous", "Export the data", "--name", "repo-b")
         self.hub.says(asked["text"])
@@ -290,6 +332,34 @@ class Requesting(Confirming):
             "outcome": "remote_only", "projectId": "p-2", "environmentId": "env-2", "workspaceRoot": "/srv/remote",
             "batch": 1})
 
+    def test_a_failure_is_a_new_doorbell_only_once(self):
+        target = {**source(repository=str(self.other / ".git")), "groupId": None}
+        with store.change() as state:
+            for number in range(3):
+                store.add(state, store.REQUESTS, store.CLAIMED, id=f"kq-{number}", epoch=self.epoch, statements=[],
+                          quotes=[{"text": "Export the data"}], target=target, claimedBy=LEAD_B)
+
+        def fail(label):
+            return self.accept("failed", "--failed", label, "--reason", "No access").get("hostCall")
+
+        normal = fail("#1")
+        with store.change() as state:
+            state["registry"]["turns"] = registry.REFRESH_TURNS
+        fresh = fail("#2")
+        self.assertEqual([call["args"].get("freshContext") for call in (normal, fresh)], [None, True])
+        self.start("reentered")
+        before = self.state()
+        self.assertEqual([fail("#1"), fail("#2")], [normal, fresh])
+        self.assertEqual(self.state(), before)
+        # Without an active hub there was no call that a repeat could return.
+        self.as_hub("retired", "retire")
+        self.assertIsNone(fail("#3"))
+        self.start()
+        with store.change() as state:
+            state["registry"]["turns"] = registry.REFRESH_TURNS
+        self.assertNotIn("freshContext", fail("#3")["args"])
+        self.assertNotIn("refresh", self.state()["registry"])
+
     def test_a_former_lead_cannot_fail_the_request_of_its_group(self):
         asked = self.ask("none", "Export the data", "--project", PROJECT_B)
         self.hub.says(asked["text"])
@@ -310,6 +380,30 @@ class Passing(unittest.TestCase):
     def test_a_pending_entry_without_an_id_lets_nothing_pass(self):
         session = {"enabled": True, "pendingDecisions": [{"status": "pending", "category": inbox.HUMAN_BLOCKER}]}
         self.assertFalse(inbox.passes(session, envelope()))
+
+
+class Wording(unittest.TestCase):
+    """What a hub session without any memory must find in its documents (KRF-09)."""
+
+    def check(self, path, *phrases):
+        words = " ".join((ROOT / path).read_text().split())
+        for phrase in phrases:
+            with self.subTest(path=path, phrase=phrase):
+                self.assertIn(phrase, words)
+        self.assertNotRegex(words, r"can be compacted|sets the count back\.")
+
+    def test_the_skill(self):
+        self.check(
+            "skills/t3-kerrigan/SKILL.md", "## After a refresh", "--refresh TOKEN --own-read FILE", "not `start`",
+            "run `turn` once without the last two options", "new read in each run", "`receipt`",
+            "line of its own", "before the next command", "`--shown`", "names this same thread", "`turn --item LABEL`",
+            "without a label", "is named after the refresh", "once after a refresh", "`/compact`", "`refreshDue`")
+
+    def test_the_reference(self):
+        self.check(
+            "references/kerrigan.md", "[--shown BATCH] [--refresh TOKEN] [--own-read FILE] [--item LABEL]",
+            "[kr <batch number> <8 hex digits>]", "`receipt`", "`freshContext: true`", "from the 12th turn on",
+            "`refreshDue: true`", "`accept --failed`", "waits for a later page", "never changes the count")
 
 
 if __name__ == "__main__":

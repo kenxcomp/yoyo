@@ -62,7 +62,7 @@ def parser():
 def run(args):
     from kerrigan import inbox, registry, replies, requests, store
     try:
-        return {"start": registry.start, "retire": inbox.retire, "turn": inbox.turn, "reply": replies.reply,
+        return {"start": registry.start, "retire": inbox.retire, "turn": replies.turn, "reply": replies.reply,
                 "request": requests.request, "dismiss": requests.dismiss, "route": inbox.route,
                 "publish": inbox.publish, "accept": requests.accept}[args.command](args)
     except store.Stop as exc:
