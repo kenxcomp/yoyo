@@ -406,12 +406,24 @@ class WrappedCommands(support.GateFixture, unittest.TestCase):
                 self.assertEqual(self.check(command)["code"], "TASK_FULL_FORBIDDEN_IN_STAGE")
 
     def test_run_starts_the_command_behind_the_options(self):
-        for command in ("command -- xcodebuild archive", "command -p -- xcodebuild -configuration Release"):
+        command = "command -- xcodebuild archive"
+        self.ok(self.override())
+        self.ok(self.tg("run", "--command", command))
+        self.assertEqual(support.read_gate(self.host_wt)["buildRuns"][-1]["commandSummary"], command)
+        self.assertEqual(self.xcode_log.read_text().split(), ["archive"])
+
+    def test_run_refuses_the_search_path_of_command_p(self):
+        """The shell finds the system program, the launcher finds the first one on PATH, here the fake."""
+        self.ok(self.override())
+        before = support.read_gate(self.host_wt)
+        for command in ("command -p xcodebuild archive", "command -p -- xcodebuild archive",
+                        "A=1 command -- command -p xcodebuild archive"):
             with self.subTest(command=command):
-                self.ok(self.override())
-                self.ok(self.tg("run", "--command", command))
-                self.assertEqual(support.read_gate(self.host_wt)["buildRuns"][-1]["commandSummary"], command)
-        self.assertEqual(self.xcode_log.read_text().split(), ["archive", "-configuration", "Release"])
+                run = self.tg("run", "--command", command)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("'command -p' searches another PATH", run.stdout + run.stderr)
+                self.assertFalse(self.xcode_log.exists())
+                self.assertEqual(support.read_gate(self.host_wt), before)
 
     def test_release_test_needs_repo_wide(self):
         command = "command -- xcodebuild test -configuration Release"

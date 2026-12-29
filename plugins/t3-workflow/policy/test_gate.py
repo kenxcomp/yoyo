@@ -830,6 +830,10 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
         if Path(tok).name == "command":
             behind = invocation_error.skip_wrapper_options("command", raw_tokens, exec_idx + 1)
             if behind is not None:
+                if any(t != "--" for t in raw_tokens[exec_idx + 1:behind]):
+                    # `-p` searches the system default PATH, which only the shell builtin knows. The launcher would
+                    # find the program on PATH of the caller, so it could run and record another one.
+                    raise ValueError("UNSAFE_FINAL_GATE_SHELL: 'command -p' searches another PATH than this run; pass the command without it via 'run -- <cmd>', with an absolute path if the program matters")
                 exec_idx = behind
                 continue
         break
