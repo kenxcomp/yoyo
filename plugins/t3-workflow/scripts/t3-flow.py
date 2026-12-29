@@ -403,6 +403,15 @@ def worker(root, args, head, current):
     return out_val
 
 
+def run_result(args, *, root=None, system=None, checkpoint=None):
+    """The whole `result` operation. It prints the report itself, because the work on a pause comes after that."""
+    root = Path(root or Path.cwd()).resolve()
+    head, current = state.snapshot(root)
+    value = worker(root, args, head, current)
+    print(encode(value), flush=True)
+    return value
+
+
 def delegate_selection(settings, batch, role):
     path = receipt_path(settings, batch)
     require(path.is_file() and not path.is_symlink(), "missing delegate batch receipt")
@@ -698,7 +707,10 @@ def main(args):
                     read(args.evidence), contract=merge["contractSha"],
                     ids=meta["expectedTestIds"], command=meta["testCommand"],
                     environment=args.environment))
-    if args.op in ("project", "context", "result", "evidence", "checkpoint"):
+    if args.op == "result":
+        run_result(args, root=root)
+        return None
+    if args.op in ("project", "context", "evidence", "checkpoint"):
         head, current = state.snapshot(root)
         if args.op == "project":
             return state.project(current, args.role)
@@ -724,7 +736,8 @@ if __name__ == "__main__":
             output = wip_commands.main(sys.argv[2:])
         else:
             output = main(parser().parse_args())
-        print(output if isinstance(output, str) else encode(output))
+        if output is not None:   # `result` has printed its report.
+            print(output if isinstance(output, str) else encode(output))
     except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError,
             subprocess.TimeoutExpired) as exc:
         # Standing refusals are written for people; other subclasses may quote raw input.

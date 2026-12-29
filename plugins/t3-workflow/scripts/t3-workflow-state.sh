@@ -577,12 +577,20 @@ run_state_perl() {
       }
     };
 
+    my $TG_CANCEL_REASON = qr/(?:newer-state|decision-required|operator-abort)/;
+    my $req_evidence_kind = sub {
+      my ($rec, $w) = @_;
+      return unless exists $rec->{evidenceKind};
+      my $k = $req_str->($rec->{evidenceKind}, "$w.evidenceKind");
+      fail2("invalid $w.evidenceKind '\''$k'\''") unless $k =~ /\A(?:build|verification)\z/;
+    };
+
     my $validate_test_gate_ast = sub {
       my ($n, $w) = @_;
       fail2("$w must be a JSON object") unless defined($n) && $n->[0] eq "obj";
       my $h = $n->[1];
       my @req_k = qw(scope lease verifiedFullRuns pendingFailureDiagnosis failureHistory overrides blockedCount);
-      my %allowed = map { $_ => 1 } (@req_k, "activeRun", "revision");
+      my %allowed = map { $_ => 1 } (@req_k, qw(activeRun revision buildRuns cancelledRuns pause));
       for my $k (@req_k) { fail2("$w.$k is required") unless exists $h->{$k}; }
       for my $k (keys %$h) { fail2("unknown key $w.$k") unless $allowed{$k}; }
       $h->{activeRun} = $NULL->() unless exists $h->{activeRun};
@@ -591,7 +599,7 @@ run_state_perl() {
       my $sc = $req_str->($h->{scope}, "$w.scope");
       fail2("invalid $w.scope '\''$sc'\''") unless $VALID_TG_SCOPE{$sc};
       if ($h->{lease}[0] ne "null") {
-        my $ls = $req_obj_keys->($h->{lease}, "$w.lease", [qw(headSha purpose allowRepoWide remainingRuns reason issuedAt expiresAt)]);
+        my $ls = $req_obj_keys->($h->{lease}, "$w.lease", [qw(headSha purpose allowRepoWide remainingRuns reason issuedAt expiresAt)], [qw(issuedRevision)]);
         $req_sha->($ls->{headSha}, "$w.lease.headSha");
         my $pur = $req_str->($ls->{purpose}, "$w.lease.purpose");
         fail2("invalid $w.lease.purpose '\''$pur'\''") unless $VALID_TG_PURPOSE{$pur};
@@ -600,6 +608,7 @@ run_state_perl() {
         $req_nonempty_str->($ls->{reason}, "$w.lease.reason");
         $req_nonempty_str->($ls->{issuedAt}, "$w.lease.issuedAt");
         $req_str->($ls->{expiresAt}, "$w.lease.expiresAt");
+        $req_nonneg_int->($ls->{issuedRevision}, "$w.lease.issuedRevision") if exists $ls->{issuedRevision};
       }
       if ($h->{activeRun}[0] ne "null") {
         fail2("$w.activeRun must be an object or null") unless $h->{activeRun}[0] eq "obj";
@@ -608,7 +617,8 @@ run_state_perl() {
         $ar->{pid} = $N->(0) unless exists $ar->{pid};
         $ar->{pgid} = $N->(0) unless exists $ar->{pgid};
         $ar->{suiteKey} = $ar->{commandHash} if !exists $ar->{suiteKey} && exists $ar->{commandHash};
-        $req_obj_keys->($h->{activeRun}, "$w.activeRun", [qw(runId pid pgid headSha treeHash tier suiteKey commandHash commandSummary startedAt)]);
+        $req_obj_keys->($h->{activeRun}, "$w.activeRun", [qw(runId pid pgid headSha treeHash tier suiteKey commandHash commandSummary startedAt)],
+          [qw(issuedRevision runnerStart groupStart cancel)]);
         $req_nonempty_str->($ar->{runId}, "$w.activeRun.runId");
         $req_nonneg_int->($ar->{pid}, "$w.activeRun.pid");
         $req_nonneg_int->($ar->{pgid}, "$w.activeRun.pgid");
@@ -620,29 +630,83 @@ run_state_perl() {
         $req_nonempty_str->($ar->{commandHash}, "$w.activeRun.commandHash");
         $req_str->($ar->{commandSummary}, "$w.activeRun.commandSummary");
         $req_nonempty_str->($ar->{startedAt}, "$w.activeRun.startedAt");
+        $req_nonneg_int->($ar->{issuedRevision}, "$w.activeRun.issuedRevision") if exists $ar->{issuedRevision};
+        for my $k (qw(runnerStart groupStart)) { $req_nonempty_str->($ar->{$k}, "$w.activeRun.$k") if exists $ar->{$k}; }
+        if (exists $ar->{cancel}) {
+          my $cw = "$w.activeRun.cancel";
+          my $cn = $req_obj_keys->($ar->{cancel}, $cw, [qw(operationId reason requestedAt leaseRevision members)]);
+          $req_nonempty_str->($cn->{$_}, "$cw.$_") for qw(operationId requestedAt);
+          my $cr = $req_str->($cn->{reason}, "$cw.reason");
+          fail2("invalid $cw.reason '\''$cr'\''") unless $cr =~ /\A$TG_CANCEL_REASON\z/;
+          $req_nonneg_int->($cn->{leaseRevision}, "$cw.leaseRevision") unless $cn->{leaseRevision}[0] eq "null";
+          fail2("$cw.members must be an array (<=64)") unless $cn->{members}[0] eq "arr" && @{$cn->{members}[1]} <= 64;
+          for my $i (0 .. $#{$cn->{members}[1]}) {
+            my $mb = $req_obj_keys->($cn->{members}[1][$i], "$cw.members[$i]", [qw(pid start)]);
+            $req_pos_int->($mb->{pid}, "$cw.members[$i].pid");
+            $req_nonempty_str->($mb->{start}, "$cw.members[$i].start");
+          }
+        }
+      }
+      if (exists $h->{pause}) {
+        my $ps = $req_obj_keys->($h->{pause}, "$w.pause", [qw(state request slot holderPid holderStart revision)]);
+        my $pt = $req_str->($ps->{state}, "$w.pause.state");
+        fail2("invalid $w.pause.state '\''$pt'\''") unless $pt =~ /\A(?:prepared|actionable)\z/;
+        $req_nonempty_str->($ps->{request}, "$w.pause.request");
+        my $sl = $req_obj_keys->($ps->{slot}, "$w.pause.slot", [qw(kind receipt)]);
+        my $sk = $req_str->($sl->{kind}, "$w.pause.slot.kind");
+        fail2("invalid $w.pause.slot.kind '\''$sk'\''") unless $sk =~ /\A(?:normal|human-direct|ungrouped)\z/;
+        $req_nonempty_str->($sl->{receipt}, "$w.pause.slot.receipt");
+        $req_pos_int->($ps->{holderPid}, "$w.pause.holderPid");
+        $req_str->($ps->{holderStart}, "$w.pause.holderStart");
+        $req_nonneg_int->($ps->{revision}, "$w.pause.revision");
+      }
+      if (exists $h->{cancelledRuns}) {
+        fail2("$w.cancelledRuns must be an array (<=20)") unless $h->{cancelledRuns}[0] eq "arr" && @{$h->{cancelledRuns}[1]} <= 20;
+        my %seen_run;
+        for my $i (0 .. $#{$h->{cancelledRuns}[1]}) {
+          my $xw = "$w.cancelledRuns[$i]";
+          my $xr = $req_obj_keys->($h->{cancelledRuns}[1][$i], $xw,
+            [qw(runId headSha treeHash commandSummary reason outcome requestedAt endedAt)]);
+          my $id = $req_nonempty_str->($xr->{runId}, "$xw.runId");
+          fail2("duplicate $xw.runId") if $seen_run{$id}++;
+          $req_sha->($xr->{$_}, "$xw.$_") for qw(headSha treeHash);
+          $req_str->($xr->{commandSummary}, "$xw.commandSummary");
+          my $xc = $req_str->($xr->{reason}, "$xw.reason");
+          fail2("invalid $xw.reason '\''$xc'\''") unless $xc =~ /\A$TG_CANCEL_REASON\z/;
+          my $xo = $req_str->($xr->{outcome}, "$xw.outcome");
+          fail2("invalid $xw.outcome '\''$xo'\''") unless $xo =~ /\A(?:terminated|killed|ended)\z/;
+          $req_nonempty_str->($xr->{$_}, "$xw.$_") for qw(requestedAt endedAt);
+        }
       }
       fail2("$w.verifiedFullRuns must be array") unless $h->{verifiedFullRuns}[0] eq "arr";
-      for my $i (0 .. $#{$h->{verifiedFullRuns}[1]}) {
-        my $vh = $req_obj_keys->($h->{verifiedFullRuns}[1][$i], "$w.verifiedFullRuns[$i]",
-          [qw(headSha tier commandHash commandSummary durationMs recordedAt)],
+      fail2("$w.buildRuns must be array") if exists $h->{buildRuns} && $h->{buildRuns}[0] ne "arr";
+      for my $item (map { my $k = $_; map { [$k, $_] } 0 .. $#{$h->{$k}[1]} } grep { exists $h->{$_} } qw(verifiedFullRuns buildRuns)) {
+        my ($list, $i) = @$item;
+        my $lw = "$w.$list\[$i]";
+        my $vh = $req_obj_keys->($h->{$list}[1][$i], $lw,
+          [qw(headSha tier commandHash commandSummary durationMs recordedAt), ($list eq "buildRuns" ? "reason" : ())],
           [qw(actualTier gateRevision)]);
-        $req_sha->($vh->{headSha}, "$w.verifiedFullRuns[$i].headSha");
-        my $tr = $req_str->($vh->{tier}, "$w.verifiedFullRuns[$i].tier");
-        fail2("invalid $w.verifiedFullRuns[$i].tier '\''$tr'\''") unless $VALID_TG_TIER{$tr};
+        $req_sha->($vh->{headSha}, "$lw.headSha");
+        my $tr = $req_str->($vh->{tier}, "$lw.tier");
+        fail2("invalid $lw.tier '\''$tr'\''") unless $VALID_TG_TIER{$tr};
         if (exists $vh->{actualTier}) {
-          my $at = $req_str->($vh->{actualTier}, "$w.verifiedFullRuns[$i].actualTier");
-          fail2("invalid $w.verifiedFullRuns[$i].actualTier '\''$at'\''") unless $VALID_TG_RUN_TIER{$at};
+          my $at = $req_str->($vh->{actualTier}, "$lw.actualTier");
+          fail2("invalid $lw.actualTier '\''$at'\''") unless $VALID_TG_RUN_TIER{$at};
         }
-        $req_nonneg_int->($vh->{gateRevision}, "$w.verifiedFullRuns[$i].gateRevision") if exists $vh->{gateRevision};
-        $req_nonempty_str->($vh->{commandHash}, "$w.verifiedFullRuns[$i].commandHash");
-        $req_str->($vh->{commandSummary}, "$w.verifiedFullRuns[$i].commandSummary");
-        $req_nonneg_int->($vh->{durationMs}, "$w.verifiedFullRuns[$i].durationMs");
-        $req_nonempty_str->($vh->{recordedAt}, "$w.verifiedFullRuns[$i].recordedAt");
+        $req_nonneg_int->($vh->{gateRevision}, "$lw.gateRevision") if exists $vh->{gateRevision};
+        $req_nonempty_str->($vh->{commandHash}, "$lw.commandHash");
+        $req_str->($vh->{commandSummary}, "$lw.commandSummary");
+        $req_nonneg_int->($vh->{durationMs}, "$lw.durationMs");
+        $req_nonempty_str->($vh->{recordedAt}, "$lw.recordedAt");
+        if ($list eq "buildRuns") {
+          my $br = $req_str->($vh->{reason}, "$lw.reason");
+          fail2("invalid $lw.reason '\''$br'\''") unless $br =~ /\A(?:xcode|heavy-pattern|release-pattern)\z/;
+        }
       }
       if ($h->{pendingFailureDiagnosis}[0] ne "null") {
         my $pf = $req_obj_keys->($h->{pendingFailureDiagnosis}, "$w.pendingFailureDiagnosis",
           [qw(headSha tier commandHash commandSummary exitCode durationMs failedAt diagnosisRequired)],
-          [qw(actualTier gateRevision runId spawnFailureKind preExecUsageRejected outputEvidenceDigest)]);
+          [qw(actualTier gateRevision runId spawnFailureKind preExecUsageRejected outputEvidenceDigest evidenceKind)]);
         $req_sha->($pf->{headSha}, "$w.pendingFailureDiagnosis.headSha");
         my $tr = $req_str->($pf->{tier}, "$w.pendingFailureDiagnosis.tier");
         fail2("invalid $w.pendingFailureDiagnosis.tier '\''$tr'\''") unless $VALID_TG_TIER{$tr};
@@ -658,6 +722,7 @@ run_state_perl() {
         }
         $req_bool->($pf->{preExecUsageRejected}, "$w.pendingFailureDiagnosis.preExecUsageRejected") if exists $pf->{preExecUsageRejected};
         $req_str->($pf->{outputEvidenceDigest}, "$w.pendingFailureDiagnosis.outputEvidenceDigest") if exists $pf->{outputEvidenceDigest};
+        $req_evidence_kind->($pf, "$w.pendingFailureDiagnosis");
         $req_nonempty_str->($pf->{commandHash}, "$w.pendingFailureDiagnosis.commandHash");
         $req_str->($pf->{commandSummary}, "$w.pendingFailureDiagnosis.commandSummary");
         $req_pos_int->($pf->{exitCode}, "$w.pendingFailureDiagnosis.exitCode");
@@ -669,7 +734,7 @@ run_state_perl() {
       for my $i (0 .. $#{$h->{failureHistory}[1]}) {
         my $fh = $req_obj_keys->($h->{failureHistory}[1][$i], "$w.failureHistory[$i]",
           [qw(headSha tier commandHash exitCode durationMs failedAt causeCategory summary preventionHint diagnosedAt)],
-          [qw(actualTier gateRevision runId spawnFailureKind preExecUsageRejected outputEvidenceDigest correctedCommandHash correctedTier reclassificationEvidenceSha256)]);
+          [qw(actualTier gateRevision runId spawnFailureKind preExecUsageRejected outputEvidenceDigest correctedCommandHash correctedTier reclassificationEvidenceSha256 evidenceKind)]);
         $req_sha->($fh->{headSha}, "$w.failureHistory[$i].headSha");
         my $tr = $req_str->($fh->{tier}, "$w.failureHistory[$i].tier");
         fail2("invalid $w.failureHistory[$i].tier '\''$tr'\''") unless $VALID_TG_TIER{$tr};
@@ -685,6 +750,7 @@ run_state_perl() {
         }
         $req_bool->($fh->{preExecUsageRejected}, "$w.failureHistory[$i].preExecUsageRejected") if exists $fh->{preExecUsageRejected};
         $req_str->($fh->{outputEvidenceDigest}, "$w.failureHistory[$i].outputEvidenceDigest") if exists $fh->{outputEvidenceDigest};
+        $req_evidence_kind->($fh, "$w.failureHistory[$i]");
         $req_nonempty_str->($fh->{correctedCommandHash}, "$w.failureHistory[$i].correctedCommandHash") if exists $fh->{correctedCommandHash};
         if (exists $fh->{correctedTier}) {
           my $ct = $req_str->($fh->{correctedTier}, "$w.failureHistory[$i].correctedTier");

@@ -194,7 +194,7 @@ def cmd_check(args):
     return 0
 
 
-def cmd_run(args):
+def cmd_run(args, *, system=None, checkpoint=None):
     cmd_str, argv = _command_from_args(args)
     result = test_gate.evaluate_command(cmd_str, args.cwd)
     if not result["allowed"]:

@@ -2801,7 +2801,8 @@ def _verify_cr_final_gate(ctx, *, cr_base=None):
     )
 
 
-def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl_seconds=0, cr_base=None, target_command=None):
+def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl_seconds=0, cr_base=None, target_command=None,
+                 system=None, checkpoint=None):
     require(purpose in ("stage3-final", "stage2-final", "direct-final", "standard-final"), "invalid unlock purpose")
     require(isinstance(reason, str) and reason.strip(), "non-empty --reason is required")
     require(type(max_runs) is int and 1 <= max_runs <= 10, "--max-runs must be 1..10")
@@ -2892,7 +2893,8 @@ def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl
     return res
 
 
-def grant_override(cwd, *, reason, allow_repo_wide=False, allow_planning_baseline=False, runs=1, ttl_seconds=1800):
+def grant_override(cwd, *, reason, allow_repo_wide=False, allow_planning_baseline=False, runs=1, ttl_seconds=1800,
+                   system=None, checkpoint=None):
     require(isinstance(reason, str) and reason.strip(), "non-empty --reason is required for override")
     require(type(runs) is int and 1 <= runs <= 5, "override runs must be 1..5")
 
@@ -2941,7 +2943,8 @@ def grant_override(cwd, *, reason, allow_repo_wide=False, allow_planning_baselin
     return res
 
 
-def claim_active_run(cwd, *, command, tier, suite_key, pid=None, pgid=0, expected_stage=None):
+def claim_active_run(cwd, *, command, tier, suite_key, pid=None, pgid=0, expected_stage=None,
+                     system=None, checkpoint=None):
     """Internal atomic activeRun claim under flock. Never replaces a live process/process-group."""
     require(tier in TIERS, "invalid run tier")
     owner_pid = int(pid) if pid is not None else os.getpid()
@@ -3008,7 +3011,7 @@ def update_active_run_pgid(cwd, *, run_id, pgid):
         pass
 
 
-def abort_active_run(cwd, *, run_id=None, kill_alive=False):
+def abort_active_run(cwd, *, run_id=None, kill_alive=False, seconds=None, system=None, checkpoint=None):
     """Clear a dead/legacy activeRun (or terminate+wait its live process group when kill_alive=True) and revoke lease."""
     killed_run_id = [None]
 
