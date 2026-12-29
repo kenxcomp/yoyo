@@ -63,7 +63,22 @@ class LeadHost(RetirementHost):
     def read(self, thread, environment=LOCAL):
         result = super().read(thread, environment)
         result["thread"]["link"] = self.thread(thread, environment)["link"]
+        self.show_watches(result["thread"])
         return result
+
+    def list(self, environment=LOCAL, project=None):
+        rows = super().list(environment, project)
+        for row in rows:
+            self.show_watches(row)
+        return rows
+
+    def show_watches(self, row):
+        """The host shows an idle thread that watches a pull request as `waiting` for one task per watch."""
+        tasks = [{"taskId": f"pull-request-watch:{url.removeprefix('https://').replace('/pull/', '#')}",
+                  "kind": "monitor", "description": "Watching a pull request", "awaited": True}
+                 for owner, url in sorted(self.watches) if owner == row["threadId"]]
+        if tasks and not self.thread(row["threadId"])["activeRunId"]:
+            row.update(status="waiting", pendingBackgroundTasks=[*(row.get("pendingBackgroundTasks") or []), *tasks])
 
     def start_next(self, thread):
         self.finish(thread)

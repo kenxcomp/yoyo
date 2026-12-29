@@ -220,7 +220,7 @@ each step by what the host shows now, so repeat it after every interruption.
 | Step | What to do |
 | --- | --- |
 | `pin` | Run the command with a fresh `--listing` and make its calls. Only the archive waits for this step |
-| `wait` | Wait for the former lead with the returned `t3_thread_wait`, at most four times. If the answer has `next`, end the turn: the host wakes this thread. If the thread stays busy, tell the user |
+| `wait` | A turn of the former lead runs or is queued, or it waits for something other than its watched PRs. Wait for it with the returned `t3_thread_wait`, at most four times. If the answer has `next`, end the turn: the host wakes this thread. If the thread stays busy, tell the user |
 | `messages` | Handle each message that arrived in the old thread, oldest first, then run the `command`. See below |
 | `patrol` | Run the returned `patrol-check` until it settles |
 | `watches` | `continuation_missing`: run the command, then make its `schedule_task`. `watch_missing`: make the link and watch calls as the last calls of the turn. `watch_moved`: end the old watches. Every other code changes no watch: name the PRs and the reason to the user |

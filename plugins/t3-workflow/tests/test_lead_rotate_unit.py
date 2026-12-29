@@ -460,6 +460,22 @@ class FollowUp(Refusals):
         self.refused("evidence_invalid", lead_evidence.observation, {"answers": []}, None)
 
 
+class Busy(ObservationFixture):
+    def test_a_watch_is_no_turn(self):
+        """The shape of the real host: a finished thread with a watched pull request stays `waiting`."""
+        watch = {"taskId": "pull-request-watch:github.com/example/patrol#1", "kind": "monitor", "awaited": True}
+        idle = {"activeRunId": None, "pendingRequestCount": 0, "status": "waiting"}
+        for fields, busy in (({"pendingBackgroundTasks": [watch]}, False),
+                             ({"pendingBackgroundTasks": [watch], "activeRunId": "r1"}, True),
+                             ({"pendingBackgroundTasks": [watch], "pendingRequestCount": 1}, True),
+                             ({"pendingBackgroundTasks": [watch], "status": "queued"}, True),
+                             ({"pendingBackgroundTasks": [watch, {"taskId": "shell:1"}]}, True),
+                             ({"pendingBackgroundTasks": ["pull-request-watch:"]}, True),
+                             ({"pendingBackgroundTasks": []}, True), ({}, True), ({"status": "completed"}, False)):
+            with self.subTest(fields=fields):
+                self.assertIs(lead_evidence.is_busy({**idle, **fields}), busy)
+
+
 class ArchivePredicate(ObservationFixture):
     def test_a_former_lead_need_not_be_settled(self):
         listed = observations.parse_row(row(LEAD))

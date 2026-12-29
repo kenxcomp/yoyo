@@ -22,6 +22,7 @@ MISSING, INVALID = "evidence_missing", "evidence_invalid"
 GONE = "thread_not_found"
 _TIME = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?Z")
 _PULL_REQUEST = re.compile(r"https://([^/]+)(/.+?/(?:pull|pulls|pull-requests|merge_requests)/[0-9]+)(?:[/?#]|$)")
+_WATCH_TASK = "pull-request-watch:"
 _LINK = re.compile(r"t3-thread://v2/([^/\s)]+)/")
 
 
@@ -184,8 +185,17 @@ class Answers:
         return there and isinstance(result, dict) and not pr_evidence.failure(result)
 
 
+def _only_watches(row):
+    """Whether the thread waits for nothing but its own pull requests. The host then shows it as `waiting`."""
+    tasks = row.get("pendingBackgroundTasks")
+    return (row["status"] == "waiting" and isinstance(tasks, list) and bool(tasks)
+            and all(isinstance(task, dict) and str(task.get("taskId")).startswith(_WATCH_TASK) for task in tasks))
+
+
 def is_busy(row):
-    return row["activeRunId"] is not None or row["pendingRequestCount"] != 0 or row["status"] not in IDLE_STATUSES
+    """Whether a turn of the thread runs or is due. A watch is no turn, and the follow-up itself ends it."""
+    return (row["activeRunId"] is not None or row["pendingRequestCount"] != 0
+            or row["status"] not in IDLE_STATUSES and not _only_watches(row))
 
 
 def answers_of(data):

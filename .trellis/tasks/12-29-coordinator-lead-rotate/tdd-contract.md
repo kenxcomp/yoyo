@@ -94,7 +94,7 @@ An entry is `{"step", "code", "subjects", "hostCalls", "command", "ask", "endTur
 | Step | Code | Next action |
 | --- | --- | --- |
 | `pin` | `not_pinned` | `command` starts `t3-sidebar.py pin` for the new thread |
-| `wait` | `lead_active` | `hostCalls`: `t3_thread_wait` for each former thread with an active run, a pending request or a status that is not idle |
+| `wait` | `lead_active` | `hostCalls`: `t3_thread_wait` for each former thread with an active run, a pending request or a status that is not idle. A thread that is `waiting` only for its watched pull requests is idle |
 | `messages` | `messages_open`, `evidence_missing` | `messages` (below), and `command`: `record --reviewed-through` with the position of the first listed message |
 | `patrol` | `patrol_open` | `command`: the `patrol-check` of the enabled session with `--lead T` |
 | `watches` | `watch_moved` | `hostCalls`: `unwatch_pull_request {"url", "threadId": OLD}` |
