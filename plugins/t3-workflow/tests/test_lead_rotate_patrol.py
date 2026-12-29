@@ -1,4 +1,4 @@
-from lead_rotate_support import LeadFixture, call
+from lead_rotate_support import LeadFixture
 
 
 class PatrolScenario(LeadFixture):
@@ -7,51 +7,6 @@ class PatrolScenario(LeadFixture):
         if paused:
             self.pause()
         return self.state()
-
-    def move_patrol(self, *, enabled, interrupt=None, inject=None, legacy=False):
-        """Drive the existing patrol protocol using the answer that names the next step."""
-        observed = None
-        interrupted = False
-        for _ in range(16):
-            output = self.check(observed)
-            action = output["action"]
-            if action in ("active", "idle_paused") and not output.get("hostCall"):
-                self.assertEqual(action, "active" if enabled else "idle_paused")
-                break
-            if action == "rebind":
-                if not legacy:
-                    self.assertIs(output.get("enabled"), enabled if inject is None else False)
-                request = call("schedule_task", title=output["title"], prompt=output.get("prompt", "Grouped patrol"),
-                               bindToCurrentThread=True, enabled=output.get("enabled", True))
-            else:
-                request = output.get("hostCall")
-            observed = self.reading(output)
-            if request:
-                tag = request["tool"]
-                if interrupt == (tag, "before") and not interrupted:
-                    interrupted = True
-                    observed = None
-                    continue
-                result = self.host.answer(request, self.lead)
-                if action == "rebind" and inject:
-                    inject()
-                    inject = None
-                if interrupt == (tag, "after") and not interrupted:
-                    interrupted = True
-                    observed = None
-                    continue
-                if result is not None:
-                    observed["answers"].append(result)
-        else:
-            self.fail("patrol did not settle")
-        if interrupt:
-            self.assertTrue(interrupted, interrupt)
-        self.assertEqual(len(self.host.schedules), 1)
-        schedule = self.host.schedules[0]
-        self.assertEqual(schedule["boundThreadId"], self.lead)
-        self.assertIs(schedule["enabled"], enabled)
-        self.schedule = schedule["scheduledTaskId"]
-        self.assertEqual(self.auto("status", *self.slot)["SCHEDULED_TASK_ID"], self.schedule)
 
     def transfer_session(self, *, paused):
         before = self.start_patrol(paused=paused)

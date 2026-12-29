@@ -145,8 +145,9 @@ class Hub(Followup):
         self.pin()
         plan, _ = self.check_plan()
         review = self.entry(plan, "messages_open")
-        self.assertEqual(len(plan["messages"]), 1)
-        self.assertNotEqual(hub.invoke("accept", *hub.coord_args(), *hub.local(label), at=self.repo).returncode, 0)
+        self.assertEqual(len(review["messages"]), 1)
+        former = self.json_output(hub.invoke("accept", *hub.coord_args(), *hub.local(label), at=self.repo))
+        self.assertEqual(former, {"outcome": "not_lead"})
         args = ("accept", *hub.coord_args(lead=self.lead), *hub.local(label))
         first = self.json_output(hub.invoke(*args, at=self.repo))
         repeat = self.json_output(hub.invoke(*args, at=self.repo))
@@ -209,7 +210,7 @@ class Archive(Followup):
                                                                threadId=LEAD)])
                     self.play(entry)
                     plan, _ = self.check_plan()
-                    self.assertIn(run, [message["runId"] for message in plan["messages"]])
+                    self.assertIn(run, [message["runId"] for message in self.entry(plan, "messages_open")["messages"]])
 
     def test_takeover_during_the_archive(self):
         for prepare_again in (False, True):
@@ -277,7 +278,7 @@ class Archive(Followup):
         for _ in range(2):
             plan, _ = self.check_plan()
             review = self.entry(plan, "messages_open")
-            message = plan["messages"][0]
+            message = review["messages"][0]
             self.submit_cli(message["commandId"], lead=self.lead)
             ids = [item["commandId"] for item in self.record()["commands"].values()]
             self.assertEqual(ids.count(message["commandId"]), 1)
@@ -306,8 +307,8 @@ class Archive(Followup):
                 self.pin()
                 plan, _ = self.check_plan()
                 review = self.entry(plan, "messages_open")
-                self.assertEqual([message["text"] for message in plan["messages"]], ["Queued instruction"])
-                message = plan["messages"][0]
+                self.assertEqual([message["text"] for message in review["messages"]], ["Queued instruction"])
+                message = review["messages"][0]
                 self.assertEqual((message["runId"], message["commandId"]), (run, command_id))
                 if message["commandId"] not in self.record()["commands"]:
                     self.submit_cli(message["commandId"], lead=self.lead)

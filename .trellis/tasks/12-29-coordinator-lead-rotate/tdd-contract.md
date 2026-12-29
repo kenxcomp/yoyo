@@ -107,7 +107,7 @@ An entry is `{"step", "code", "subjects", "hostCalls", "command", "ask", "endTur
 | `archive` | `ready` | `command`: `record --archive-before` |
 | `archive`, `earlier_archive`, `lead_archived` | `message_during_archive` | `hostCalls`: `t3_thread_organize` with `unarchive`, or `ask` |
 
-- `messages` is a list of `{"position", "messageId", "sender", "createdBy", "creationSource", "marker", "runId", "runStatus", "commandId", "text"}` for each `user_message` after the bound. `sender` is `senderThreadId` or null. `marker` is the first word of the text when it has the form `T3_NAME_V1`, otherwise null. `runStatus` is the state in `recentRuns` or null. `commandId` is `<handoffId>-m<position>`. `text` has at most 200 characters.
+- `messages` is a key of this entry, not of the answer: a list of `{"position", "messageId", "sender", "createdBy", "creationSource", "marker", "runId", "runStatus", "commandId", "text"}` for each `user_message` after the bound. `sender` is `senderThreadId` or null. `marker` is the first word of the text when it has the form `T3_NAME_V1`, otherwise null. `runStatus` is the state in `recentRuns` or null. `commandId` is `<handoffId>-m<position>`. `text` has at most 200 characters.
 - `earlier_archive` is an attempt for a thread that is neither the former lead of this handoff nor the live lead. It is also shown while a later handoff is pending, cancelled or absent. `lead_archived` is the case "A takeover during the archive". Only there `status` answers a caller that is no longer the lead.
 - Former threads are the rows of `previousLeads` from the period of the handoff on, without the live lead. `wait` and `watches` look at each. `messages` and `archive` look only at `fromLeadThreadId`. The others get a `former_lead` note.
 - When a watch tool does not exist, the caller adds an answer for `watch_pull_request` or `unwatch_pull_request` with a host error to the file. This `status` then returns `watch_unavailable` and no watch call.
@@ -271,7 +271,7 @@ python3 -B -m unittest discover -s plugins/t3-workflow/tests -p 'test_lead_rotat
 | `handoff_pending`, `handoff_unfinished` | `prepare` while another handoff is pending, or an accepted one of this period is not finished |
 | `confirmation_used`, `confirmation_invalid` | The reference was used before, or has a wrong form |
 | `summary_invalid`, `too_many_pull_requests` | The bounds of the design |
-| `evidence_invalid`, `evidence_missing` | A malformed file or answer, or an answer or page that is not there |
+| `evidence_invalid`, `evidence_missing` | A malformed file or answer, or an answer or page that is not there. A first message with `textTruncated: true` is also `evidence_missing`, because a longer read repairs it |
 | `no_handoff` | No handoff to accept, cancel, record or finish |
 | `handoff_changed` | Unknown ID, a changed field, or a token that does not verify |
 | `handoff_expired`, `handoff_cancelled`, `handoff_accepted`, `handoff_finished` | The state forbids the command |

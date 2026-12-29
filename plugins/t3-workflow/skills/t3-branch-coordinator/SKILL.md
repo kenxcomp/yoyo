@@ -151,7 +151,7 @@ When `--deliver` returns `delivered`, the outbox entry is already sent and ackno
 
 ## Step 4 — Notifications, Decisions, Anti-Ping-Pong & Autonomous Mode (`I-5`, `I-6`, `I-8`)
 
-**Turn count.** Before each message to the user, next to the Kerrigan `route`, report this turn. Never wait for it, and ignore a failure:
+**Turn count (`group lead-turn`).** Before each message to the user, next to the Kerrigan `route`, report this turn. Never wait for it, and ignore a failure:
 ```bash
 t3 thread show "$CURRENT_THREAD_ID" --messages 0 --json | python3 -B "$FLOW" group lead-turn --group "$GROUP_ID" --lead "$CURRENT_THREAD_ID" --file -
 ```

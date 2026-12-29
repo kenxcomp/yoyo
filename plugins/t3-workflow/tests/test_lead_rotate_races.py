@@ -12,11 +12,20 @@ from observation_support import ProcessBarrier
 from peer_inquiry_support import EVENT, INQUIRY, PeerFixture
 from retirement_support import RetirementFixture
 from cross_repo_support import LEAD_B, PROJECT_A
+from communication import group_store
 
 
 def collect(child, argv):
     out, err = child.communicate(timeout=20)
     return subprocess.CompletedProcess(argv, child.returncode, out, err)
+
+
+class LeadRetirement(RetirementFixture):
+    """The retirement of the lead after a rotation, whose thread is not the one that the shared fixture names."""
+
+    def answer(self, request):
+        result = super().answer(request)
+        return {**result, "currentThreadId": self.host.lead} if request["kind"] == "identity" else result
 
 
 class Transfer(LeadFixture):
@@ -48,6 +57,28 @@ class Transfer(LeadFixture):
         for winner in ("accepted", "cancelled"):
             with self.subTest(winner=winner):
                 self.competition("cancel", expected=winner)
+
+    def test_role_that_appears_under_the_lock_is_refused(self):
+        """The accepting thread becomes the lead of another slot while `accept` waits for the shared lock."""
+        self.start()
+        pending = self.prepare_rotation()
+        child = self.launch_rotation(pending)
+        stream = ("--stream", "second")
+        self.bootstrap(lead="other-lead", dispatcher=None, extra=stream)
+        accept = self.accept_args(pending, child, "--no-send")
+        before = self.snapshot()
+        takeover = ("group", "bootstrap", "--target", "main", "--project", self.project, "--lead", child,
+                    "--takeover", "--no-send", "--no-inherit-prefs", *stream)
+        second = group_store.group_path(self.repo, REF, "second")
+        with self.replace_barrier(takeover, "before", second) as (winner, release):
+            with subprocess.Popen(list(map(str, [sys.executable, "-B", FLOW, *accept])), cwd=self.repo, text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as waiting:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    waiting.wait(timeout=2)
+                release()
+                self.okay(collect(winner, takeover))
+                self.refused_rotation(collect(waiting, accept), "role_conflict")
+        self.assertEqual(self.snapshot(), before)
 
 
 class LateWrites(LeadFixture):
@@ -227,16 +258,20 @@ os.execv({real_perl!r}, [{real_perl!r}, *sys.argv[1:]])
         self.assertIn("--lead", argv, argv)
         self.assertEqual(argv[argv.index("--lead") + 1], self.lead)
 
-        retirement = RetirementFixture()
+        self.move_patrol(enabled=True)
+        retirement = LeadRetirement()
         retirement.tmp, retirement.repo, retirement.repos = self.tmp, self.repo, self.repos
         retirement.host, retirement.outputs = self.host, 0
+        self.host.lead = self.lead
         flags = ("--thread", self.lead)
-        plan = retirement.retire("preflight", *flags, "--evidence", retirement.evidence(thread=self.lead))
+        accepted = retirement.accepts([f"session_enabled:{self.sid}"])
+        plan = retirement.retire("preflight", *flags, "--evidence", retirement.evidence(thread=self.lead),
+                                 *accepted)
         self.assertEqual(plan["verdict"], "clean", plan)
         self.host.reply(self.lead, "\n".join(plan["mustInclude"]))
         self.host.say(plan["code"], self.lead)
         confirmed = retirement.retire("confirm", *flags, "--plan", plan["digest"],
-                                      "--evidence", retirement.evidence(thread=self.lead))
+                                      "--evidence", retirement.evidence(thread=self.lead), *accepted)
         self.assertTrue(confirmed["confirmed"])
         result = None
         for _ in range(12):
@@ -275,7 +310,7 @@ os.execv({real_perl!r}, [{real_perl!r}, *sys.argv[1:]])
         self.flow("group", "pending-deliveries", "--group", self.gid, "--rebind", "--no-send")
         self.assertLessEqual(current, {entry["outboxId"] for entry in self.record()["outbox"] if not entry["acked"]})
         self.submit_cli("dispatch", lead=self.lead)
-        self.assertTrue(self.acknowledge("dispatcher.wake"))
+        self.assertTrue(self.acknowledge("command.wake"))
 
     def test_inquiry_across_a_rotation_gets_one_outcome(self):
         self.start(enable=True, project=PROJECT_A)
@@ -287,6 +322,7 @@ os.execv({real_perl!r}, [{real_perl!r}, *sys.argv[1:]])
         self.rotate()
         envelope = peer.envelope()
         self.host.reply(LEAD_B, peer.reply_text(envelope))
+        self.host.finish(LEAD_B)
         target = self.host.pages(LEAD_B)[0]
         target["thread"].update(projectId=envelope["target"]["projectId"])
         read = peer.saved(target)
@@ -307,6 +343,9 @@ os.execv({real_perl!r}, [{real_perl!r}, *sys.argv[1:]])
         audit = self.json_output(self.run_cli([sys.executable, "-B", INQUIRY, "audit", "--group",
                                               self.gid, "--lead", self.lead]))
         self.assertEqual(audit["pending"], 0)
+        stored = [json.loads(path.read_text())["audit"]["outcome"]
+                  for path in (self.repo / ".git/t3-peer-inquiry-v1/sent").glob("*.json")]
+        self.assertEqual(stored, ["written"])
         self.assertEqual(self.state()["autoDecisions"], after["autoDecisions"])
         self.reject_writer("record-decision", *self.slot, "--json", json.dumps(added[0]), "--lead", LEAD)
 

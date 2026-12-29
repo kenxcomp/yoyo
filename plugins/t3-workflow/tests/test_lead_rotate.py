@@ -5,6 +5,7 @@ import os
 from kerrigan_support import HUB
 from lead_rotate_support import LEAD, LOCAL, LeadFixture, failure
 from retirement_support import RetirementFixture
+from communication.contracts import digest
 
 
 class Prepare(LeadFixture):
@@ -229,7 +230,7 @@ class Refusals(LeadFixture):
                     code = "thread_foreign"
                 elif case == "truncated":
                     self.host.items[LOCAL, child][0]["textTruncated"] = True
-                    code = "thread_foreign"
+                    code = "evidence_missing"
                 args = list(self.accept_args(command, child, "--no-send"))
                 if case == "group":
                     args[args.index("--group") + 1] = "missing"
@@ -247,7 +248,7 @@ class Refusals(LeadFixture):
         self.assertEqual(self.record()["leadThreadId"], child)
 
     def test_threads_with_another_role_are_refused(self):
-        for role in ("lead", "dispatcher", "hub", "retiring"):
+        for role in ("lead", "dispatcher", "worker", "orphan", "legacy", "hub", "retiring", "damaged"):
             with self.subTest(role=role):
                 if role == "hub":
                     hub = self.hub_fixture()
@@ -265,13 +266,25 @@ class Refusals(LeadFixture):
                     self.host.thread(HUB)["projectId"] = self.host.thread(LEAD)["projectId"]
                     self.host.message(HUB, pending["hostCall"]["args"]["message"], senderThreadId=LEAD)
                     child = HUB
+                elif role == "worker":
+                    self.task_row("other", status="running")
+                    self.edit_group(lambda row: row["tasks"]["other"].update(workerThreadId=child))
+                elif role in ("orphan", "legacy"):
+                    worker = {"worker": child} if role == "orphan" else {}
+                    self.flow_record("former-coordinator" if role == "orphan" else child, task="other", **worker)
+                elif role == "damaged":
+                    folder = self.repo / ".git/t3-coordinator-cleanup-v1"
+                    folder.mkdir(mode=0o700)
+                    ledger = folder / f"{digest(LEAD)}.json"
+                    ledger.write_text("{}")
+                    ledger.chmod(0o600)
                 else:
                     retirement = RetirementFixture()
                     retirement.tmp, retirement.repo, retirement.repos = self.tmp, self.repo, self.repos
                     retirement.host, retirement.outputs = self.host, 0
                     retirement.approve()
                 before = self.snapshot()
-                code = "retirement_active" if role == "retiring" else "role_conflict"
+                code = "retirement_active" if role in ("retiring", "damaged") else "role_conflict"
                 self.refused_rotation(self.command(*self.accept_args(pending, child)), code)
                 self.assertEqual(self.snapshot(), before)
 

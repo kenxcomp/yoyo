@@ -390,6 +390,58 @@ class LeadFixture(PatrolFixture):
         self.assertIn("recorded", result, f"lead-turn must report whether it recorded evidence: {result}")
         return result
 
+    def schedule_for(self, rebind):
+        """The lookup of the protocol: adopt the schedule that an interrupted step created, or create one."""
+        listed = self.host.answer(call("list_scheduled_tasks"), self.lead)["result"]["tasks"]
+        mine = [row for row in listed if self.sid in row["title"] and row["boundThreadId"] == self.lead]
+        found = {"scheduledTaskId": mine[0]["scheduledTaskId"]} if mine else {
+            "title": rebind["title"], "bindToCurrentThread": True}
+        return call("schedule_task", **found, prompt="Grouped patrol", enabled=rebind.get("enabled", True))
+
+    def move_patrol(self, *, enabled, interrupt=None, inject=None, legacy=False):
+        """Drive the existing patrol protocol using the answer that names the next step."""
+        observed = None
+        interrupted = False
+        for _ in range(16):
+            output = self.check(observed)
+            action = output["action"]
+            if action in ("active", "idle_paused") and not output.get("hostCall"):
+                self.assertEqual(action, "active" if enabled else "idle_paused")
+                break
+            if action == "rebind":
+                if not legacy:
+                    self.assertIs(output.get("enabled"), enabled if inject is None else False)
+                request = self.schedule_for(output)
+            else:
+                request = output.get("hostCall")
+            observed = self.reading({"reads": [], **output})
+            if request:
+                tag = request["tool"]
+                if interrupt == (tag, "before") and not interrupted:
+                    interrupted = True
+                    observed = None
+                    continue
+                result = self.host.answer(request, self.lead)
+                if action == "rebind" and inject:
+                    inject()
+                    inject = None
+                if interrupt == (tag, "after") and not interrupted:
+                    interrupted = True
+                    observed = None
+                    continue
+                if result is not None:
+                    observed["answers"].append(result)
+        else:
+            self.fail("patrol did not settle")
+        if interrupt:
+            self.assertTrue(interrupted, interrupt)
+        self.assertEqual(len(self.host.schedules), 1)
+        schedule = self.host.schedules[0]
+        self.assertEqual(schedule["boundThreadId"], self.lead)
+        self.assertIs(schedule["enabled"], enabled)
+        self.schedule = schedule["scheduledTaskId"]
+        self.assertEqual(self.auto("status", *self.slot)["SCHEDULED_TASK_ID"], self.schedule)
+
     def check_plan(self, *extra, lead=None, shift=0, observations=None):
         lead = lead or self.lead
         initial = self.outcome(self.rotation("status", lead=lead, shift=shift), "observe", "none")
@@ -487,10 +539,11 @@ class LeadFixture(PatrolFixture):
 
 
     @contextmanager
-    def replace_barrier(self, args, side):
+    def replace_barrier(self, args, side, path=None):
         reader, ready = os.pipe()
         release, writer = os.pipe()
-        argv = [sys.executable, "-B", "-c", REPLACE_BARRIER, FLOW, self.group_path.name,
+        argv = [sys.executable, "-B", "-c", REPLACE_BARRIER, FLOW,
+                (path or self.group_path).name,
                 1, side, ready, release, *args]
         with subprocess.Popen(list(map(str, argv)), cwd=self.repo, text=True, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, pass_fds=(ready, release)) as child:
