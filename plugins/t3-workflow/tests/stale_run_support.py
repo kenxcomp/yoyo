@@ -10,6 +10,7 @@ import sys
 import time
 from unittest.mock import patch
 
+from home_isolation import isolate_home
 import test_test_gate as existing
 from policy.process_identity import System
 
@@ -71,6 +72,7 @@ def drop_new_keys(repo):
 
 class GateFixture:
     def setUp(self):
+        isolate_home(self)
         existing.WorkflowTestGateIntegrationTests.setUp(self)
         self.env["T3_TEST_POLICY_CONFIG"] = str(self.home / ".config/t3-workflow/test-policy.json")
         self.env["T3_CR_LOOP_CONFIG"] = str(self.home / ".config/t3-cr-loop/config.json")
