@@ -638,10 +638,23 @@ expect "show has the patrol state" "1" "$(printf '%s\n' "$sh_gp" | grep -c '"PAT
 
 rs=$(bash "$AUTO_STATE" resolve-pending --group "$GP_ID" --target-ref "refs/heads/main" --session "$SID_GP" --lead "lead-p" --id PD-001 --evidence "merged upstream")
 expect "resolve-pending exits 0" "0:1" "$?:$(printf '%s' "$rs" | grep -c '"resolved": true')"
+# PD-001 is resolved and PD-002 waits. A resolved entry keeps its number and is not pending any more.
+expect "status counts only unresolved entries" "1" "$(bash "$AUTO_STATE" status --session "$SID_GP" | kv PENDING_DECISIONS_COUNT)"
+q2=$(bash "$AUTO_STATE" queue-pending --session "$SID_GP" --json "$pend_json")
+expect "queue-pending counts the unresolved entries and numbers after all of them" "PD-003:2" \
+  "$(printf '%s\n' "$q2" | kv PENDING_ID):$(printf '%s\n' "$q2" | kv PENDING_DECISIONS_COUNT)"
+q3=$(bash "$AUTO_STATE" queue-pending --session "$SID_GP" --json "${pend_json%\}},\"dedupeKey\":\"k\"}")
+q4=$(bash "$AUTO_STATE" queue-pending --session "$SID_GP" --json "${pend_json%\}},\"dedupeKey\":\"k\"}")
+expect "a repeated entry reports the same count" "3:1:3" \
+  "$(printf '%s\n' "$q3" | kv PENDING_DECISIONS_COUNT):$(printf '%s\n' "$q4" | kv DEDUPLICATED):$(printf '%s\n' "$q4" | kv PENDING_DECISIONS_COUNT)"
+expect "report counts only unresolved entries" "3" "$(bash "$AUTO_STATE" report --session "$SID_GP" | kv PENDING_DECISIONS_COUNT)"
 dis_gp=$(bash "$AUTO_STATE" disable --session "$SID_GP" --schedule-cleanup-status none)
 expect "disable ends an open operation" "0:0" "$?:$(grep -c patrolOperation "$FILE_GP")"
+expect "disable counts only unresolved entries" "3" "$(printf '%s\n' "$dis_gp" | kv PENDING_DECISIONS_COUNT)"
 md_gp=$(bash "$AUTO_STATE" report --session "$SID_GP" --stdout)
-expect "the report shows the resolved entry with its evidence and the patrol state" "1:1:1" \
+expect "the report counts the waiting entries, and lists all of them with the handled ones" "1:1" \
+  "$(printf '%s\n' "$md_gp" | grep -c '物理阻塞 `3` 项'):$(printf '%s\n' "$md_gp" | grep -c '^## 清单 B：.*（共 4 项，已处理 1 项）$')"
+expect "the report shows the resolved entry with its evidence and the patrol state" "1:1:3" \
   "$(printf '%s\n' "$md_gp" | grep -c '处理依据.*merged upstream'):$(printf '%s\n' "$md_gp" | grep -c '巡检状态.*巡检中'):$(printf '%s\n' "$md_gp" | grep -c '已安全暂停等待用户介入')"
 st_off=$(bash "$AUTO_STATE" status --session "$SID_GP")
 expect "status of a disabled session has no patrol line" "" "$(printf '%s\n' "$st_off" | kv PATROL_STATE)"

@@ -21,7 +21,8 @@ DIMENSION = "openPullRequests"
 MAX_AGE = 600
 PAGE = {"state": "open", "limit": 100}
 READS = ("pull_request_list", "list_thread_pull_requests", "pull_request_read")
-_STATES = ("open", "draft", "closed", "merged")
+_OPEN = ("open", "draft")
+_STATES = (*_OPEN, "closed", "merged")
 _URL = re.compile(r"https://(?P<host>[^/]+)/(?P<repository>[^/]+/.+?)/(?:-/)?"
                   r"(?:pull|pulls|pull-requests|merge_requests)/(?P<number>[0-9]+)(?:[/?#].*)?")
 _TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
@@ -47,12 +48,19 @@ class Sources:
         self.threads, self.branches, self.urls, self.merged = [], set(), {}, set()
         self.repository, self.reasons = None, []
 
+    def refuse(self, code, subject=None):
+        """Note a damaged record once, also when several readers meet it."""
+        found = reason(code, DIMENSION, subject)
+        if found not in self.reasons:
+            self.reasons.append(found)
+
     def add_url(self, url):
         key = identity(url)
         if key:
             self.urls.setdefault(key, url)
         else:
-            self.reasons.append(reason("record_unreadable", DIMENSION, url if isinstance(url, str) else None))
+            self.refuse("record_unreadable", url if isinstance(url, str) else None)
+        return key
 
     def add_thread(self, thread, environment=None):
         args = {"threadId": thread, **({"environmentId": environment} if environment else {})}
@@ -60,8 +68,7 @@ class Sources:
             self.threads.append(args)
 
     def fingerprint(self):
-        return [self.threads, sorted(self.branches), sorted(self.urls.values()), sorted(map(list, self.merged)),
-                self.reasons]
+        return [self.threads, sorted(self.branches), sorted(self.urls.values()), sorted(map(list, self.merged))]
 
 
 def _named_urls(value):
@@ -113,12 +120,12 @@ class _Collector:
             try:
                 frozen = load_verified_frozen_command(self.repo, self.group["groupId"], name, row.get("digest"))
             except DAMAGED:
-                self.found.reasons.append(reason("record_unreadable", DIMENSION, name))
+                self.found.refuse("record_unreadable", name)
                 continue
             for url in _named_urls(frozen):
-                self.found.add_url(url)
-                if row.get("status") == "completed" and row.get("reconciledMergedAt"):
-                    self.found.merged.add(identity(url))
+                key = self.found.add_url(url)
+                if key and row.get("status") == "completed" and row.get("reconciledMergedAt"):
+                    self.found.merged.add(key)
             yield row.get("taskId"), frozen
 
     def task(self, task_id, entry, owned):
@@ -130,7 +137,7 @@ class _Collector:
             try:
                 current = _workflow_state(worktree)
             except DAMAGED:
-                self.found.reasons.append(reason("worktree_unreadable", DIMENSION, task_id))
+                self.found.refuse("worktree_unreadable", task_id)
                 continue
             named.append({"branch": current.get("taskBranch"), "prUrl": current.get("crState", {}).get("prUrl")})
         branches = {row["branch"] for row in named if is_text(row.get("branch"))}
@@ -168,7 +175,7 @@ def collect(repo, group, flows, receipts):
     try:
         return collector.collect()
     except DAMAGED:
-        collector.found.reasons.append(reason("record_unreadable", DIMENSION))
+        collector.found.refuse("record_unreadable")
         return collector.found
 
 
@@ -284,7 +291,7 @@ class Evidence:
 
 
 def _rows(evidence, seen, tool, args, subject=None, *, optional=()):
-    """The rows of a complete page chain. Every gap in it is a reason."""
+    """The valid rows of a complete page chain as (identity, state, row). Every gap in it is a reason."""
     rows, cursor, used = [], None, set()
     while True:
         was_read, page = seen.find(tool, {**args, **({"cursor": cursor} if cursor else {})})
@@ -308,8 +315,8 @@ def _rows(evidence, seen, tool, args, subject=None, *, optional=()):
             key = identity(row.get("url")) if isinstance(row, dict) else None
             if key is None or not isinstance(row.get("state"), str) or row["state"].lower() not in _STATES:
                 evidence.refuse("read_invalid", subject)
-            elif row["state"].lower() in ("open", "draft"):
-                rows.append((key, row))
+            else:
+                rows.append((key, row["state"].lower(), row))
         used.add(cursor)
         cursor = fields["nextCursor"]
         if cursor is None:
@@ -333,22 +340,25 @@ def _read_other(evidence, seen, key, url):
     elif not (isinstance(row, dict) and isinstance(row.get("state"), str) and row["state"].lower() in _STATES
               and ("url" not in row or identity(row["url"]) == key)):
         evidence.refuse("read_invalid", url)
-    elif row["state"].lower() in ("open", "draft"):
+    elif row["state"].lower() in _OPEN:
         evidence.open[key] = url
 
 
 def evaluate(sources, seen, snapshot):
     """Judge the pull request answers of a file against the present records."""
     evidence = Evidence()
-    evidence.reasons += sources.reasons
     if seen.request["snapshot"] != snapshot:
         evidence.refuse("snapshot_changed")
-    listed = _rows(evidence, seen, "pull_request_list", PAGE)
-    named = dict(sources.urls)
+    listed = [(key, row) for key, status, row in _rows(evidence, seen, "pull_request_list", PAGE) if status in _OPEN]
+    named, merged = dict(sources.urls), set(sources.merged)
     for args in sources.threads:
-        for key, row in _rows(evidence, seen, "list_thread_pull_requests", args, args["threadId"],
-                              optional=("nextCursor", "truncated")):
+        # The state of a link is only the last known one, so a closed pull request may be open again. A merged one stays
+        # merged. A recorded URL keeps its own read.
+        for key, status, row in _rows(evidence, seen, "list_thread_pull_requests", args, args["threadId"],
+                                      optional=("nextCursor", "truncated")):
             named.setdefault(key, row["url"])
+            if status == "merged" and key not in sources.urls:
+                merged.add(key)
     # The rows show best which repository the host has listed. Without a row the remote of this checkout names it.
     own = {key[:2] for key, _row in listed} or {sources.repository}
     for key, row in listed:
@@ -357,6 +367,6 @@ def evaluate(sources, seen, snapshot):
         elif key in named or row["headBranch"] in sources.branches:
             evidence.open[key] = row["url"]
     for key, url in sorted(named.items()):
-        if key[:2] not in own and key not in sources.merged:
+        if key[:2] not in own and key not in merged:
             _read_other(evidence, seen, key, url)
     return evidence

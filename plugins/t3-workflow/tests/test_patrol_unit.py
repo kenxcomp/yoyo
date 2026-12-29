@@ -1,13 +1,17 @@
 """Boundaries of the idle pause: the validator, the digest, the check table, message IDs, ownership and blockers."""
+import argparse
 import json
+import os
 import re
 import time
+from unittest.mock import patch
 
+import patrol_support
 from sidebar_support import DISPATCHER, LEAD, ROOT, TASK, SidebarFixture
 
 from autonomous import hints, idle, patrol, pr_evidence, session
 from autonomous_audit import archive, view
-from communication import group_store
+from communication import group_cli, group_store, reconcile
 from communication.contracts import validate
 from retirement import evidence as retirement_evidence, preflight
 
@@ -213,7 +217,9 @@ class Snapshot(PatrolFixture):
         self.assertIn("feat/task", after.sources.branches)
         self.assertNotEqual(after.digest, before.digest)
         (self.worktree / path).write_text("{")
-        self.assertEqual([found["code"] for found in self.scan().sources.reasons], ["worktree_unreadable"])
+        damaged = self.scan()
+        self.assertEqual([found["code"] for found in damaged.reasons], ["worktree_unreadable"])
+        self.assertNotIn(damaged.digest, (before.digest, after.digest))
 
     def test_a_damaged_flow_is_unknown(self):
         path = self.launch_v2_record(self.gid)
@@ -234,6 +240,85 @@ class Snapshot(PatrolFixture):
         found = idle.scan(self.repo, group, self.data())
         self.assertIsNone(found.counts["openTasks"])
         self.assertEqual(found.reasons, [session.reason("flow_unreadable", "openTasks", TASK)])
+
+
+class PullRequestRecords(PatrolFixture):
+    """Links with an old state, and local records that no longer name their pull request."""
+
+    def answers(self, last, *linked, listed=()):
+        return [self.state(), *(answer(call["tool"], call["args"], page(*(
+            listed if call["tool"] == "pull_request_list" else linked)))
+            for call in last["reads"] if call["tool"] in pr_evidence.READS)]
+
+    def damage(self, **fields):
+        """A finished task with a delivered milestone that carries these fields."""
+        group = self.group()
+        group["tasks"]["old"] = {"taskId": "old", "transportMode": "remote-legacy", "status": "settled"}
+        group.setdefault("notifications", {})["old"] = {"taskId": "old", **fields}
+        group_store.group_path(self.repo, "refs/heads/main").write_text(json.dumps(group))
+
+    def merge_command(self, url):
+        self.submit(self.gid, "merge", "pr.merge", prUrl=url, expectedHeadSha="a" * 40)
+        group = self.group()
+        group["commands"]["merge"].update(status="completed", reconciledMergedAt=moment())
+        for item in group["outbox"]:
+            item["acked"] = True
+        group_store.group_path(self.repo, "refs/heads/main").write_text(json.dumps(group))
+        return group_store.command_file_path(self.repo, self.gid, "merge")
+
+    def test_a_reopened_pull_request_is_found_behind_an_old_link(self):
+        first = self.check()
+        for state in ("closed", "merged"):
+            link, shown = row(OWN.format(1), state, "elsewhere"), row(OWN.format(1), "open", "elsewhere")
+            found = self.check(first, *self.answers(first, link, listed=[shown]))
+            self.assertEqual((found["action"], found["items"]), ("busy", {"openPullRequests": [OWN.format(1)]}))
+
+    def test_a_closed_link_to_another_repository_needs_a_read_and_a_merged_one_none(self):
+        first, url = self.check(), OTHER.format(7)
+        found = self.check(first, *self.answers(first, row(url, "closed")))
+        read = {"tool": "pull_request_read", "args": {"repository": "acme/other", "number": 7}}
+        self.assertEqual((found["action"], found["reads"][-1]), ("observe", read))
+        reopened = answer(read["tool"], read["args"], row(url))
+        found = self.check(found, *self.answers(first, row(url, "closed")), reopened)
+        self.assertEqual((found["action"], found["items"]), ("busy", {"openPullRequests": [url]}))
+        self.assertEqual(self.check(first, *self.answers(first, row(url, "merged")))["action"], "pause")
+
+    def test_a_damaged_source_keeps_an_enabled_schedule_running(self):
+        path = self.merge_command(OWN.format(1))
+        for name, damage, subject in (
+            ("frozen merge", lambda: path.write_text("{}"), "merge"),
+            ("malformed URL", lambda: self.damage(prUrl="broken"), "broken"),
+        ):
+            record, frozen = group_store.group_path(self.repo, "refs/heads/main").read_bytes(), path.read_bytes()
+            with self.subTest(name):
+                damage()
+                first = self.check()
+                self.assertEqual([call["tool"] for call in first["reads"]], ["list_scheduled_tasks"])
+                found = self.check(first, self.state())
+                self.assertEqual((found["action"], found["counts"]["openPullRequests"]), ("busy", None))
+                self.assertEqual(found["reasons"], [session.reason("record_unreadable", "openPullRequests", subject)])
+            path.write_bytes(frozen)
+            group_store.group_path(self.repo, "refs/heads/main").write_bytes(record)
+
+    def test_a_damaged_source_resumes_a_paused_schedule(self):
+        settled = self.check(self.pause(), self.updated(enabled=False))
+        self.damage(prUrl="broken")
+        found = self.check(settled, self.state(enabled=False))
+        self.assertEqual((found["action"], found["hostCall"]), ("resume", session.resume_call(self.data())))
+        self.assertEqual(found["reasons"], [session.reason("record_unreadable", "openPullRequests", "broken")])
+
+    def test_a_damaged_session_list_is_a_reason_and_no_crash(self):
+        self.edit(pendingDecisions=5)
+        found = self.check(self.check(), self.state())
+        self.assertEqual((found["action"], found["counts"]["openDecisions"]), ("busy", None))
+        self.assertEqual(found["reasons"], [session.reason("record_unreadable", "openDecisions")])
+
+    def test_a_merge_without_a_pull_request_url_is_a_reason_and_no_crash(self):
+        url = "https://github.com/acme/app"
+        self.merge_command(url)
+        found = self.check(self.check(), self.state())
+        self.assertEqual((found["action"], found["reasons"]),
+                         ("busy", [session.reason("record_unreadable", "openPullRequests", url)]))
 
 
 class CheckTable(PatrolFixture):
@@ -407,6 +492,52 @@ class Messages(PatrolFixture):
         found = hints.attach(self.repo, {"ok": True}, group_id=self.gid, role=hints.LEAD)
         self.assertEqual((found["ok"], found["autonomousPatrol"]["action"]), (True, "unavailable"))
         self.assertTrue(hints.needs_dispatcher(self.repo, self.gid))
+
+
+class DeliveredPullRequest(patrol_support.PatrolFixture):
+    """The outbox entry of a milestone is acknowledged before the command looks for work."""
+
+    def pending(self):
+        return [item for item in json.loads(self.group_path.read_text())["outbox"] if not item["acked"]]
+
+    def test_a_milestone_that_names_a_pull_request_asks_for_the_check(self):
+        self.boot()
+        os.environ.pop("T3_FLOW_AUTO_DELIVER")
+        self.host.add_pr(patrol_support.OTHER, state="closed")
+        self.assertNotIn("autonomousPatrol", self.notice("early", deliver=True, prUrl=patrol_support.OTHER))
+        self.pause()
+        for _repeat in range(2):
+            out = self.notice("opened", deliver=True, prUrl=patrol_support.OTHER)
+            self.assertEqual(self.pending(), [])
+            note = self.dispatcher_note(out)
+        self.assertNotIn("autonomousPatrol", self.notice("progress", deliver=True))
+        self.assertNotIn("autonomousPatrol", self.send_notice({**note, "prUrl": patrol_support.OTHER}, deliver=True))
+
+    def test_a_reconciled_publication_asks_for_the_check(self):
+        self.boot()
+        request = self.worker_fixture()
+        self.pause()
+        published = self.reconcile_publication(request, patrol_support.OTHER)
+        self.acknowledge("notification.deliver")
+        self.assertEqual(self.pending(), [])
+        again = self.flow("group", "reconcile", "--group", self.gid, "--task", "finished", "--dispatcher", DISPATCHER,
+                          "--epoch", 1, "--receipt-id", published["receiptId"], "--no-send",
+                          "--run-observation", self.file({"runId": published["observedRunId"]}))
+        self.assertEqual((again["action"], again["outbox"]), ("duplicate", None))
+        self.dispatcher_note(again)
+
+    def test_a_completed_task_names_its_pull_request_only_in_the_observation(self):
+        self.boot()
+        self.pause()
+        parser = argparse.ArgumentParser()
+        group_cli.register_group_parser(parser.add_subparsers())
+        words = ["group", "reconcile", "--group", self.gid, "--task", "finished", "--dispatcher", DISPATCHER, "--epoch", "1",
+                 "--receipt-id", "result-x", "--run-observation", str(self.file({"runId": "worker-run"}))]
+        answered = {"action": "delivered", "notification": {"kind": "milestone"}, "outbox": None}
+        with patch.object(reconcile, "reconcile_receipt", return_value=answered):
+            self.assertNotIn("autonomousPatrol", group_cli.dispatch_group(self.repo, parser.parse_args(words)))
+            named = [*words, "--publication", str(self.file({"url": patrol_support.OTHER}))]
+            self.dispatcher_note(group_cli.dispatch_group(self.repo, parser.parse_args(named)))
 
 
 class Views(PatrolFixture):

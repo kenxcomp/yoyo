@@ -37,13 +37,16 @@ def _notification(group, data):
             "terminal": True, "epoch": group["epoch"], "summary": SUMMARY}
 
 
-def instruction(repo, group, role):
-    """The instruction for one role, or None when nothing has to be done."""
+def instruction(repo, group, role, *, names_pull_request=False):
+    """The instruction for one role, or None when nothing has to be done.
+
+    Only the check can ask the host for a pull request, so one that the command has just named counts as possible work.
+    """
     data = session.enabled(repo, group)
     if not data or not _needs_check(group, data):
         return None
     is_takeover = session.has_open_takeover(group, data)
-    if not is_takeover and not _is_work(repo, group, data):
+    if not is_takeover and not names_pull_request and not _is_work(repo, group, data):
         return None
     found = session.operation(data)
     answer = {"operationId": found["id"] if found else None}
@@ -57,11 +60,11 @@ def instruction(repo, group, role):
     return {"action": "settle", **answer, "checkCommand": command}
 
 
-def attach(repo, result, *, group_id, role):
+def attach(repo, result, *, group_id, role, names_pull_request=False):
     """Add the key `autonomousPatrol` to the answer of a group command. No error in it reaches the command."""
     try:
         group = find_group(repo, group_id=group_id, strict=False)
-        found = instruction(repo, group, role) if group else None
+        found = instruction(repo, group, role, names_pull_request=names_pull_request) if group else None
     except Exception as exc:
         found = {"action": "unavailable", "reason": " ".join(str(exc).split())[:300] or type(exc).__name__}
     return {**result, "autonomousPatrol": found} if found and isinstance(result, dict) else result

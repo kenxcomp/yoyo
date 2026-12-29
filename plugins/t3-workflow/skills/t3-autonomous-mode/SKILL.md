@@ -51,7 +51,10 @@ Never pause or stall a thread because of risk tier when `ACTIVE=1`. Every decisi
 ### 2. Inspect Status (`inspect autonomous status`)
 Run `bash "$AUTO_STATE" report [--group "$GROUP_ID" --target-ref "$TARGET_REF"] [--coordinator "$COORDINATOR_THREAD_ID" | --session "$SESSION_ID"]`. It writes/refreshes the full Markdown snapshot outside the git repo (`REPORT_FILE=<abs_path>`) and prints only compact counts. Reply to the user in the user's language with a brief status summary + clickable link `[Full Audit Report (<SESSION_ID>.md)](<REPORT_FILE>)` (**NEVER paste the full report body into chat**).
 
-For a Project Group also read `status`. Send the current prompt template as in Operation 1. When `PATROL_STATE=idle_paused` or a `PATROL_OPERATION` is printed, run `patrol-check` and follow it. Tell the user that patrols are paused because nothing is open, and that new work resumes them.
+For a Project Group also read `status`. With `ACTIVE=1`:
+- When `SCHEDULED_TASK_ID` is empty, `PATROL_STATE=idle_paused` or a `PATROL_OPERATION` is printed, run `patrol-check` and follow it. An empty ID is what an interrupted enable leaves, and the check binds a schedule.
+- Send the current prompt template as in Operation 1 only to a bound schedule.
+- With `PATROL_STATE=idle_paused` after the check, tell the user that patrols are paused because nothing is open, and that new work resumes them.
 
 ### 3. Hourly Patrol Tick (`scheduled patrol`)
 1. Verify `bash "$AUTO_STATE" status [--group "$GROUP_ID" --target-ref "$TARGET_REF"] --session "$SESSION_ID"` reports `ACTIVE=1` (if `ACTIVE=0`, immediately delete the stale `SCHEDULED_TASK_ID` and every schedule of this project with the session ID in its title, and stop).

@@ -18,7 +18,7 @@ DIMENSIONS = (*LOCAL, "openPullRequests")
 
 
 class Scan:
-    """One reading of the local records. `sources` is None while local work makes the pull requests irrelevant."""
+    """One reading of the local records. `sources` is None while work or a damaged record already decides."""
 
     def __init__(self):
         self.items = {name: [] for name in LOCAL}
@@ -116,8 +116,9 @@ def _deliveries(scan, repo, group):
 
 
 def _digest(scan, group, session):
-    unresolved = [row for row in session.get("pendingDecisions") or []
-                  if not (isinstance(row, dict) and row.get("status") == "resolved")]
+    unresolved = session.get("pendingDecisions") or []
+    if isinstance(unresolved, list):
+        unresolved = [row for row in unresolved if not (isinstance(row, dict) and row.get("status") == "resolved")]
     try:
         content = groups.record_content_digest(group, scan.flows)
     except DAMAGED:
@@ -137,7 +138,10 @@ def scan(repo, group, session, *, with_sources=True):
                OPEN_COMMAND_STATUSES.__contains__, TERMINAL_COMMAND_STATUSES)
     _deliveries(found, repo, group)
     if with_sources and not found.is_work:
-        found.sources = pr_evidence.collect(repo, group, found.flows, [row[2] for row in found.receipts])
+        sources = pr_evidence.collect(repo, group, found.flows, [row[2] for row in found.receipts])
+        # No answer of the host can replace a damaged record, so it counts like every other unreadable one.
+        found.reasons += sources.reasons
+        found.sources = None if sources.reasons else sources
     if with_sources:
         found.digest = _digest(found, group, session)
     return found

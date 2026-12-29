@@ -1196,6 +1196,11 @@ run_auto_perl() {
       return "—";
     };
 
+    # The entries of Checklist B that still wait. `resolve-pending` keeps the closed ones in the record.
+    my $count_pending = sub {
+      return scalar(grep { ($_->{status} // "pending") ne "resolved" } @{$_[0] || []});
+    };
+
     # The patrol lines of an enabled session. A record without the fields has an active patrol.
     my $patrol_lines = sub {
       my ($d) = @_;
@@ -1570,7 +1575,7 @@ run_auto_perl() {
             $commit_plain_atomically->($st_file, $cur);
             out_line("DEDUPLICATED=1");
             out_line("PENDING_ID=$ex->{id}");
-            out_line("PENDING_DECISIONS_COUNT=" . scalar(@$list));
+            out_line("PENDING_DECISIONS_COUNT=" . $count_pending->($list));
             exit 0;
           }
         }
@@ -1599,7 +1604,7 @@ run_auto_perl() {
       $commit_plain_atomically->($st_file, $cur);
       out_line("DEDUPLICATED=0");
       out_line("PENDING_ID=$id");
-      out_line("PENDING_DECISIONS_COUNT=" . scalar(@$list));
+      out_line("PENDING_DECISIONS_COUNT=" . $count_pending->($list));
       exit 0;
     }
 
@@ -1686,6 +1691,8 @@ run_auto_perl() {
       my $ads = $cur->{autoDecisions} || [];
       my $pds = $cur->{pendingDecisions} || [];
       my $pats = $cur->{patrols} || [];
+      my $waiting = $count_pending->($pds);
+      my $handled = @$pds - $waiting;
 
       my ($hi_cnt, $med_cnt, $low_cnt) = (0, 0, 0);
       for my $d (@$ads) {
@@ -1704,7 +1711,7 @@ run_auto_perl() {
       $add->("- **允许 PR 自动合并的目标分支白名单**：$amt_disp");
       $add->("- **统筹会话**：$coord_disp");
       $add->("- **时间范围**：`$en_at` → `$dis_at`");
-      $add->("- **决策概览**：共 `" . scalar(@$ads) . "` 项（高风险 `$hi_cnt` · 中风险 `$med_cnt` · 低风险 `$low_cnt`）｜物理阻塞 `" . scalar(@$pds) . "` 项｜巡检 `" . scalar(@$pats) . "` 次");
+      $add->("- **决策概览**：共 `" . scalar(@$ads) . "` 项（高风险 `$hi_cnt` · 中风险 `$med_cnt` · 低风险 `$low_cnt`）｜物理阻塞 `$waiting` 项｜巡检 `" . scalar(@$pats) . "` 次");
       $add->("");
 
       my %risk_zh = (low => "低风险", medium => "中风险", high => "高风险");
@@ -1763,7 +1770,7 @@ run_auto_perl() {
         }
       }
 
-      $add->("## 清单 B：物理阻塞待用户介入事项（共 " . scalar(@$pds) . " 项）");
+      $add->("## 清单 B：物理阻塞待用户介入事项（共 " . scalar(@$pds) . " 项" . ($handled ? "，已处理 $handled 项" : "") . "）");
       $add->("");
       if (@$pds == 0) {
         $add->("（无）");
@@ -1844,7 +1851,7 @@ run_auto_perl() {
         high    => $hi_cnt,
         medium  => $med_cnt,
         low     => $low_cnt,
-        pending => scalar(@$pds),
+        pending => $waiting,
         patrols => scalar(@$pats),
       };
       return ($md, $stats);
@@ -1991,7 +1998,7 @@ run_auto_perl() {
       out_line("PATROL_INTERVAL_MS=" . ($cur->{schedule}{intervalMs} // 3600000));
       out_line("PATROL_COUNT=" . scalar(@{$cur->{patrols} || []}));
       out_line("AUTO_DECISIONS_COUNT=" . scalar(@{$cur->{autoDecisions} || []}));
-      out_line("PENDING_DECISIONS_COUNT=" . scalar(@{$cur->{pendingDecisions} || []}));
+      out_line("PENDING_DECISIONS_COUNT=" . $count_pending->($cur->{pendingDecisions}));
       out_line("STATE_FILE=$st_file");
       $patrol_lines->($cur) if $is_active;
       exit 0;

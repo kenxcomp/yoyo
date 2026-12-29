@@ -149,11 +149,11 @@ Start without `--file`. Each answer is one JSON object. Make its `reads` and its
 
 `queue-pending` prints the same pointer as `PATROL_HINT_JSON`, and a grouped `record-patrol` prints `PATROL_CHECK_COMMAND`. `status` and `enable` print `PATROL_STATE=active|idle_paused`, and `PATROL_OPERATION=pause|rebind` while a step is unsettled. `show` has `PATROL_STATE`.
 
-**Status on request.** When the user asks for the status and the session is `idle_paused` or has a `PATROL_OPERATION`, also run the check. This finds a pull request that was reopened only on the host.
+**Status on request.** When the user asks for the status and the enabled session is `idle_paused`, has a `PATROL_OPERATION` or has an empty `SCHEDULED_TASK_ID`, also run the check. This finds a pull request that was reopened only on the host, and an enable that stopped before its first check gets its schedule by `rebind`.
 
 #### Stored prompts
 
-The host stores the prompt of an existing schedule. With an older prompt a session keeps its hourly patrols and never pauses. On `ALREADY_ACTIVE=1` and on each status request send the current template of section 3B with `schedule_task` and only `scheduledTaskId` and `prompt`. A repeat is harmless, and a paused schedule stays paused.
+The host stores the prompt of an existing schedule. With an older prompt a session keeps its hourly patrols and never pauses. On `ALREADY_ACTIVE=1` and on each status request send the current template of section 3B with `schedule_task` and only `scheduledTaskId` and `prompt`. A repeat is harmless, and a paused schedule stays paused. Do this only for a bound schedule. With an empty `SCHEDULED_TASK_ID` run `patrol-check` instead: its `rebind` leads to a schedule with the current template.
 
 #### Rollback
 
