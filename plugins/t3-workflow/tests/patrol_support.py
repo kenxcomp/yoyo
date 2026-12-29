@@ -123,13 +123,13 @@ class PatrolHost(MemoryHost):
     def reads(self, checks, caller):
         answers = []
         for request in checks:
-            answer = self.json_output(request, caller)
+            answer = self.answer(request, caller)
             while answer is not None:
                 answers.append(answer)
                 next_page = answer["result"].get("nextCursor")
                 if next_page is None:
                     break
-                answer = self.json_output({**request, "args": {**request["args"], "cursor": next_page}},
+                answer = self.answer({**request, "args": {**request["args"], "cursor": next_page}},
                                      caller)
         return answers
 
