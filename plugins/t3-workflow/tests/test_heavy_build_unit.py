@@ -438,6 +438,195 @@ class WrappedCommands(support.GateFixture, unittest.TestCase):
         self.assertEqual(len(support.read_gate(self.host_wt)["verifiedFullRuns"]), 1)
 
 
+class ReadingKeys(unittest.TestCase):
+    """C1: reading a command gives the key and the kind of its managed run."""
+
+    COMMANDS = (
+        "xcodebuild archive", "pytest", "pytest tests/test_a.py -k 'one or two'", "MODE=a B= xcodebuild archive",
+        "env -u SDKROOT xcodebuild archive", "env -i xcodebuild archive", "env -i PATH=/bin pytest",
+        "env -S 'MODE=a xcodebuild archive'", "env -C app xcodebuild archive", "env --chdir=app pytest",
+        "cd app && xcodebuild archive", "cd app && env -C sub MODE=a pytest", "cd app && make -C sub test",
+        "timeout -k 5 600 xcodebuild archive", "nohup xcodebuild archive", "nohup -- pytest", "nice -n 5 pytest",
+        "xcrun xcodebuild archive", "xcrun --sdk macosx xcodebuild archive", "xcrun --sdk macosx swift test",
+        "command -- xcodebuild archive", "A=1 command env B=2 xcodebuild archive",
+        "xcodebuild archive -scheme 'My App' -archivePath \"out/My App\"", "xcodebuild test -scheme 'a && b | c'",
+        "cd app && MODE=production cargo build --release", "make bundle", "echo no-test",
+        "xcodebuild test", "xcodebuild test -configuration Release", "xcodebuild build",
+        # The hook reads another key of these: it follows -C, and takes quoted words for shell syntax.
+        "make -C app test", "git -C app status", "pytest -k '>3'", "make test ARGS='{\"a\": 1}'", "pytest done",
+        "echo a\\>b",
+    )
+
+    def setUp(self):
+        rules = policy(releaseBuildPatterns=["^MODE=production cargo build --release$"], heavyBuildPatterns=["^make bundle$"])
+        self.ctx = {"policy": rules, "info": {"worktreeRoot": Path.cwd()}}
+
+    def read(self, command, option=None):
+        return test_gate.read_command(command, os.getcwd(), self.ctx, option)
+
+    def managed(self, command):
+        spec = test_gate.parse_final_gate_invocation(command, None, os.getcwd())
+        decision = test_gate.decide_segment(spec["segment"], spec["argv"], self.ctx["policy"], exec_argv=spec["exec_argv"])
+        key = test_gate.suite_identity_hash(spec["cwd"], Path.cwd(), spec["argv"], spec["env_overrides"])
+        return key, decision.tier, decision.evidence_kind
+
+    def test_reading_equals_the_managed_run(self):
+        for command in self.COMMANDS:
+            with self.subTest(command=command):
+                self.assertEqual(self.read(command), self.managed(command))
+
+    def test_what_only_the_shell_does_is_no_part_of_the_key(self):
+        for around in ("command -p {}", "{} | tee log", "{} > log 2>&1", "{} >log", "{} 2>'my log'", ">log {}", "sh -c '{}'", "({})",
+                       "if true; then {}; fi", "! {}", "set -o pipefail; {} 2>&1 | tee log", "timeout 9 bash -c '{} >log'"):
+            for command in ("xcodebuild archive", "MODE=production cargo build --release", "pytest", "make -C app test"):
+                with self.subTest(around=around, command=command):
+                    if around.startswith("command") and "MODE" in command:
+                        continue  # `command` takes no assignment.
+                    self.assertEqual(self.read(around.format(command)), self.managed(command))
+        self.assertEqual(self.read("(cd app; pytest) | cat"), self.managed("cd app && pytest"))
+
+    def test_text_without_one_clear_command(self):
+        for command, kind in (
+            ("xcodebuild archive && pytest", "verification"), ("echo a; echo b", "verification"), ("cd app", "verification"),
+            ("xcodebuild archive; make bundle | tee log", "build"), ("pytest a_test.py | tee log", "verification"),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.read(command), (test_gate.command_hash(command), None, kind))
+                with self.assertRaisesRegex(ValueError, "AMBIGUOUS_COMMAND: --option .* Pass only the test or build"):
+                    self.read(command, "--option")
+
+
+class RecordedByHand(support.GateFixture, unittest.TestCase):
+    """C1: a failure outside a managed run gets the key and the kind of the command, however it was started."""
+
+    ARCHIVE = "xcodebuild archive"
+    SHELL_FORMS = ("command -p xcodebuild archive", "xcodebuild archive | tee log", "xcodebuild archive > log 2>&1",
+                   "xcodebuild archive >log", "sh -c 'xcodebuild archive'")
+
+    def setUp(self):
+        super().setUp()
+        self.xcode()
+        tool = self.tmp / "pytest"
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+
+    def key(self, command):
+        return json.loads(self.tg("check", "--json", "--command", command).stdout)["suiteKey"]
+
+    def record(self, command):
+        self.ok(self.tg("record-full-failure", "--command", command, "--tier", "task-full", "--exit-code", "1",
+                        "--duration-ms", "10"))
+        pending = support.read_gate(self.host_wt)["pendingFailureDiagnosis"]
+        return pending["commandHash"], pending["evidenceKind"]
+
+    def diagnose(self, category="flaky-or-env", *more):
+        return self.tg("record-failure-cause", "--category", category, "--summary", "Fixture failure",
+                       "--prevention", "Retry it", *more)
+
+    def open(self):
+        gate, head = support.read_gate(self.host_wt), self.git("rev-parse", "HEAD")
+        return [(row["suiteKey"], row["evidenceKind"])
+                for row in invocation_error.resolve_unsatisfied_obligations(gate, head)["obligations"]]
+
+    def test_archive_settles_its_recorded_failure(self):
+        expected = (self.key(self.ARCHIVE), "build")
+        for command in self.SHELL_FORMS:
+            with self.subTest(command=command):
+                support.seed_gate(self.host_wt, pendingFailureDiagnosis=None, failureHistory=[], buildRuns=[], lease=None)
+                recorded = self.record(command)
+                self.ok(self.diagnose())
+                self.assertEqual(self.open(), [recorded])
+                self.ok(self.unlock())
+                self.ok(self.tg("run", "--command", self.ARCHIVE))
+                self.assertEqual((recorded, self.open()), (expected, []))
+
+    def test_gate_accepts_the_settled_failure(self):
+        self.record("xcodebuild archive | tee log")
+        self.ok(self.diagnose())
+        self.ok(self.unlock())
+        self.ok(self.tg("run", "--command", self.ARCHIVE))
+        self.converge()
+        self.ok(self.cr("verify-final-gate", "--base", "main"))
+
+    def test_build_does_not_settle_a_piped_test(self):
+        recorded = self.record("pytest | tee log")
+        self.assertEqual(recorded, (self.key("pytest"), "verification"))
+        self.ok(self.diagnose())
+        self.ok(self.unlock())
+        self.ok(self.tg("run", "--command", self.ARCHIVE))
+        self.assertEqual(self.open(), [recorded])
+        self.ok(self.override("--allow-repo-wide"))
+        self.ok(self.tg("run", "--command", "pytest"))
+        self.assertEqual(self.open(), [])
+
+    def test_ambiguous_text_is_recorded(self):
+        for command, kind in (("xcodebuild archive && pytest", "verification"), ("echo a; echo b", "verification"),
+                              ("xcodebuild archive; xcodebuild -exportArchive", "build")):
+            with self.subTest(command=command):
+                support.seed_gate(self.host_wt, pendingFailureDiagnosis=None)
+                self.assertEqual(self.record(command), (test_gate.command_hash(command), kind))
+
+    def reject_archive(self):
+        script = self.tmp / "xcodebuild"
+        script.write_text("#!/bin/sh\necho 'xcodebuild: error: invalid option -bad' >&2\nexit 64\n")
+        self.ok(self.unlock())
+        self.assertEqual(self.tg("run", "--", "xcodebuild", "archive", "-bad").returncode, 64)
+
+    def test_correction_refuses_an_ambiguous_text(self):
+        self.reject_archive()
+        before = support.read_gate(self.host_wt)
+        for command in ("xcodebuild archive && pytest", "echo a; echo b"):
+            refused = self.diagnose("invocation-error", "--corrected-command", command)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("AMBIGUOUS_COMMAND: --corrected-command", refused.stderr)
+            self.assertEqual(support.read_gate(self.host_wt), before)
+
+    def test_correction_reads_the_command(self):
+        self.reject_archive()
+        self.ok(self.diagnose("invocation-error", "--corrected-command", "xcodebuild archive | tee log"))
+        corrected = support.read_gate(self.host_wt)["failureHistory"][-1]
+        self.assertEqual((corrected["correctedCommandHash"], corrected["correctedTier"]),
+                         (self.key(self.ARCHIVE), "task-full"))
+
+    def pass_repo_wide(self):
+        self.user_policy(allowRepoWideInFinalGate=True)
+        self.ok(self.unlock("--allow-repo-wide"))
+        self.ok(self.tg("run", "--", "xcodebuild", "test"))
+
+    def test_targeted_unlock_refuses_an_ambiguous_text(self):
+        self.pass_repo_wide()
+        before = support.read_gate(self.host_wt)
+        refused = self.unlock("--allow-repo-wide", "--target-command", "xcodebuild archive && pytest")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("AMBIGUOUS_COMMAND: --target-command", refused.stderr)
+        self.assertEqual(support.read_gate(self.host_wt), before)
+
+    def test_targeted_unlock_reads_the_command(self):
+        self.pass_repo_wide()
+        self.ok(self.unlock("--allow-repo-wide", "--target-command", "xcodebuild archive | tee log"))
+
+    def test_original_command_is_read(self):
+        original = "pytest --bad-option | tee log"
+        self.record(original)
+        self.ok(self.diagnose())
+        evidence = self.tmp / "usage.txt"
+        evidence.write_text("pytest: error: unrecognized arguments: --bad-option\n")
+        fix = ("--reclassify-legacy", "--evidence-file", str(evidence), "--corrected-command", "pytest", "--original-command")
+        self.assertIn("LEGACY_ORIGINAL_COMMAND_MISMATCH", self.diagnose("invocation-error", *fix, "pytest --other").stderr)
+        self.assertNotIn("LEGACY_ORIGINAL_COMMAND_MISMATCH", self.diagnose("invocation-error", *fix, original).stderr)
+
+    def test_run_still_refuses_what_needs_a_shell(self):
+        self.ok(self.override())
+        before = support.read_gate(self.host_wt)
+        for command in self.SHELL_FORMS:
+            with self.subTest(command=command):
+                run = self.tg("run", "--command", command)
+                self.assertEqual(run.returncode, 42)
+                self.assertIn("UNSAFE_FINAL_GATE_SHELL", run.stderr)
+                self.assertFalse(self.xcode_log.exists())
+                self.assertEqual(support.read_gate(self.host_wt), before)
+
+
 class RepeatedBuild(support.GateFixture, unittest.TestCase):
     """C10: a test fails, the policy makes the same command a build, and the build passes."""
 

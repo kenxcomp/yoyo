@@ -187,6 +187,11 @@ A build proves no behavior. Its pass goes to `testGate.buildRuns`, never to
 `verifiedFullRuns`, so it cannot satisfy `verify-final-gate --require-verified`. A failed
 build needs a diagnosis like a failed test. A later pass of the same build resolves it. A
 build can correct a malformed build, but not a failed test (`CORRECTION_KIND_MISMATCH`).
+`record-full-failure`, `--corrected-command` and `--target-command` read the command itself,
+also in `<command> | tee log`, with a redirection, behind `command -p` or in `sh -c`. A
+managed run still refuses these forms, so run the plain command to settle the failure. If a
+text has several commands that count, its failure is recorded for the whole text, and a
+correction or a target is refused (`AMBIGUOUS_COMMAND`).
 The same build is refused twice on one HEAD, also while a failed test of the same command is
 open, because no build resolves that failure. After a repo-wide pass, name a different
 build with `unlock-final --allow-repo-wide --target-command '<command>'`.

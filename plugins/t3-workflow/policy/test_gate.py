@@ -773,8 +773,9 @@ def _peel_env_and_wrappers(tokens, cur_cwd, *, expand_env_split=True):
 
 
 def parse_final_gate_invocation(cmd_str, argv, base_cwd):
-    """Single-source-of-truth parser for final-gate managed runs (always executed with shell=False).
+    """Whether a managed run may start this command directly (always with shell=False), and how.
 
+    Only for a command that is about to start. `read_command` tells what a command is, also one that is refused here.
     Accepts either direct argv (`run -- <cmd...>`) or a single simple `--command` string
     (with optional single leading `cd <dir> &&`), rejecting shell operators (; || | & newlines),
     subshells, command substitutions, negation (!), and shell binaries (sh/bash/zsh/eval).
@@ -812,7 +813,7 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
 
     if not raw_tokens or raw_tokens[0] == "!":
         raise ValueError("UNSAFE_FINAL_GATE_SHELL: negation or empty command forbidden in final-gate runs")
-    if any(t in (">", ">>", "2>", "2>>", "&>", "1>", "<", "2>&1") for t in raw_tokens):
+    if _has_redirection(segment) or any(t in (">", ">>", "2>", "2>>", "&>", "1>", "<", "2>&1") for t in raw_tokens):
         raise ValueError("UNSAFE_FINAL_GATE_SHELL: shell redirections require a shell; pass direct test command via 'run -- <cmd>'")
 
     # Keep real wrapper binaries (timeout/xcrun/nice/nohup/time/arch/caffeinate) intact for execution,
@@ -863,6 +864,11 @@ def _safe_split_tokens(segment):
         return shlex.split(segment, posix=True)
     except ValueError:
         return segment.split()
+
+
+def _has_redirection(segment):
+    """Whether the shell takes a redirection out of this text, also `>log`. A quoted or escaped `>` is none."""
+    return bool(re.search("[<>]", re.sub(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*\"""", "", segment, flags=re.DOTALL)))
 
 
 def _strip_redirections(tokens):
@@ -1040,10 +1046,11 @@ class PushTrace:
         return found
 
 
-def expand_commands(command, base_cwd, depth=0, trace=None):
+def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
     """Expand shell command into [(candidate_cwds_tuple, raw_segment, unwrapped_tokens, env_overrides, heredoc_body)] recursively.
 
-    `trace` collects the publication targets and never changes the result."""
+    `trace` collects the publication targets and never changes the result. With `start_dirs`, the directories are those
+    in which the shell starts the segment, before `env -C` or `make -C`."""
     if depth > 6 or not command or not command.strip():
         if trace and depth > 6 and "push" in (command or ""):
             trace.unresolved()
@@ -1052,7 +1059,7 @@ def expand_commands(command, base_cwd, depth=0, trace=None):
 
     def nested(text, cwds, inner):
         for i, cand_cwd in enumerate(cwds):
-            results.extend(expand_commands(text, cand_cwd, depth + 1, None if i else inner))
+            results.extend(expand_commands(text, cand_cwd, depth + 1, None if i else inner, start_dirs))
 
     cur_cwd = Path(base_cwd).resolve()
     old_cwd = cur_cwd
@@ -1170,7 +1177,8 @@ def expand_commands(command, base_cwd, depth=0, trace=None):
             nested(inner, seg_cwds, trace and trace.enter(here))
             continue
 
-        results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, seg_hd_body))
+        found_cwds = possible_cwds if start_dirs else seg_cwds
+        results.append((tuple(dict.fromkeys(found_cwds)), seg, unwrapped, env_overrides, seg_hd_body))
     return results
 
 
@@ -2040,6 +2048,35 @@ def decide_segment(raw_segment, tokens, policy, *, exec_argv=None):
         tier = "task-full"
     return Decision(tier, framework, count, hint, heavy.reason,
                     build_evidence.VERIFICATION if is_test else build_evidence.BUILD)
+
+
+def read_command(command, cwd, ctx, option=None):
+    """What a command text runs, as (suite key, tier, evidence kind). It does not ask how the command can be started.
+
+    The key is the one of a managed run of the same command. That run counts from its start directory, also for
+    `make -C`, and keeps every quoted word. A text without one clear command gives its raw hash and no tier, or an
+    error that names `option` when the caller needs one command."""
+    found = []
+    for cwds, segment, tokens, _, _ in expand_commands(command, cwd, start_dirs=True):
+        if tokens[0] in ("cd", "pushd", "popd"):
+            continue
+        words = written = _safe_split_tokens(segment)
+        if _has_redirection(segment):
+            words = _strip_redirections(words)
+        while words[0] in SHELL_GRAMMAR_PREFIXES:
+            words = words[1:]
+        if words != written:
+            segment = shlex.join(words)  # The patterns match the command, not what only the shell reads.
+        where, env, argv = _peel_env_and_wrappers(words, cwds[0])
+        decision = decide_segment(segment, argv, ctx["policy"], exec_argv=words)
+        found.append((suite_identity_hash(where, ctx["info"]["worktreeRoot"], argv, env), decision.tier, decision.evidence_kind))
+    full = [row for row in found if TIER_RANK[row[1]] >= TIER_RANK["task-full"]]
+    if len(full or found) == 1:
+        return (full or found)[0]
+    require(option is None, f"AMBIGUOUS_COMMAND: {option} must name one command, and this text has {len(full or found)} "
+                            "that count. Pass only the test or build that you mean, without the others")
+    is_build = full and all(row[2] == build_evidence.BUILD for row in full)
+    return command_hash(command), None, build_evidence.BUILD if is_build else build_evidence.VERIFICATION
 
 
 def _heavy_hint(raw_segment, tier):
@@ -3023,10 +3060,7 @@ def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl
             tgt_tier = None
             tgt_kind = build_evidence.VERIFICATION
             if isinstance(target_command, str) and target_command.strip():
-                tspec = parse_final_gate_invocation(target_command, None, cwd)
-                tgt_skey = suite_identity_hash(tspec["cwd"], wt, tspec["argv"], env_overrides=tspec["env_overrides"])
-                target = decide_segment(tspec["segment"], tspec["argv"], ctx["policy"], exec_argv=tspec["exec_argv"])
-                tgt_tier, tgt_kind = target.tier, target.evidence_kind
+                tgt_skey, tgt_tier, tgt_kind = read_command(target_command, cwd, ctx, "--target-command")
             prev_rw = _already_verified(
                 tg, head, "repo-wide", target_command_suite_key=tgt_skey, target_command_tier=tgt_tier,
                 evidence_kind=tgt_kind,
@@ -3427,13 +3461,7 @@ def record_full_failure(cwd, *, command, tier, exit_code, duration_ms):
             "PENDING_FAILURE_DIAGNOSIS_REQUIRED: resolve existing failure diagnosis before recording another failure",
         )
         head = ctx["info"]["head"]
-        kind = build_evidence.VERIFICATION
-        try:
-            spec = parse_final_gate_invocation(command, None, cwd)
-            skey = suite_identity_hash(spec["cwd"], ctx["info"]["worktreeRoot"], spec["argv"], spec["env_overrides"])
-            kind = decide_segment(spec["segment"], spec["argv"], ctx["policy"], exec_argv=spec["exec_argv"]).evidence_kind
-        except ValueError:
-            skey = command_hash(command)
+        skey, _, kind = read_command(command, cwd, ctx)
         pending = {
             "headSha": head,
             "tier": tier,
@@ -3477,16 +3505,13 @@ def record_failure_cause(
             isinstance(raw_cmd, str) and raw_cmd.strip(),
             "INVOCATION_ERROR_MISSING_CORRECTED_COMMAND: --corrected-command is required for category=invocation-error",
         )
-        spec = parse_final_gate_invocation(raw_cmd, None, cwd)
-        c_hash = suite_identity_hash(spec["cwd"], ctx["info"]["worktreeRoot"], spec["argv"], env_overrides=spec["env_overrides"])
+        c_hash, c_tier, c_kind = read_command(raw_cmd, cwd, ctx, "--corrected-command")
         require(c_hash != source_hash, "INVOCATION_CHAIN_CYCLE: --corrected-command resolves to the same suite as the failed command")
-        target = decide_segment(spec["segment"], spec["argv"], ctx["policy"], exec_argv=spec["exec_argv"])
-        c_tier = target.tier
         source_kind = build_evidence.failure_kind(candidate_base or {})
         require(
-            target.evidence_kind == source_kind,
+            c_kind == source_kind,
             f"CORRECTION_KIND_MISMATCH: the failed command is recorded as {source_kind} and --corrected-command is "
-            f"{target.evidence_kind}. A build corrects only a build, and a test only a test. "
+            f"{c_kind}. A build corrects only a build, and a test only a test. "
             "A failure without a recorded kind counts as verification",
         )
         eff_source_tier = source_tier if source_tier in TIER_RANK else "task-full"
@@ -3596,7 +3621,7 @@ def record_failure_cause(
                         "LEGACY_ORIGINAL_COMMAND_REQUIRED: archived failureHistory record lacks commandSummary; pass --original-command matching its recorded commandHash",
                     )
                     orig_cmd = original_command.strip()
-                    cand_hashes = {command_hash(orig_cmd)}
+                    cand_hashes = {command_hash(orig_cmd), read_command(orig_cmd, cwd, ctx)[0]}
                     try:
                         orig_spec = parse_final_gate_invocation(orig_cmd, None, cwd)
                         cand_hashes.add(
