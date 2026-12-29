@@ -73,6 +73,75 @@ git add . && git commit -qm base
 BASE_SHA=$(git rev-parse main)
 git switch -qc feat/t3 && printf 'b\n' >> app.txt && git commit -qam change
 
+# A separate worktree keeps the obligation fixtures out of the existing suite.
+(
+  set -e
+  git worktree add -qb feat/build-obligations "$TMP/build-obligations" HEAD
+  cd "$TMP/build-obligations"
+  fixture="$HERE/../../t3-workflow/tests/fixtures/build_obligations.json"
+  head=$(git rev-parse HEAD)
+  gdir=$(git rev-parse --absolute-git-dir)
+  owner=build-obligations
+  clean="$TMP/build-clean.json"
+  printf '%s\n' '{"summary":"Clean.","verdict":"clean","findings":[],"step_back":[],"out_of_scope":[]}' > "$clean"
+  bash "$ST" init >/dev/null
+  for purpose in initial-full confirmation-full; do
+    round=$(bash "$ST" prepare --purpose "$purpose" --mode full --base main --slots s1 --owner "$owner" | kv ROUND_DIR)
+    slot=("$round" --slot s1 --attempt 1 --owner "$owner")
+    bash "$ST" claim-slot "${slot[@]}" --provider codex --model gpt-6.2-sol --options-json '{}' >/dev/null
+    bash "$ST" record-dispatch "${slot[@]}" --task-id "$purpose" --child-thread-id "child-$purpose" >/dev/null
+    bash "$ST" record-result "${slot[@]}" --task-id "$purpose" --input "$clean" >/dev/null
+    bash "$ST" finish "$round" --merged "$clean" >/dev/null
+  done
+  bash "$ST" mark-converged --base main >/dev/null
+  bash "$ST" verify-final-gate --base main >/dev/null
+  python3 -B - "$fixture" "$gdir" "$head" "$ST" <<'PYTEST'
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+fixture, git_dir, head, script = sys.argv[1:]
+state = Path(git_dir) / "t3-workflow-state.json"
+failures = []
+
+
+def verify(*args):
+    return subprocess.run(["bash", script, "verify-final-gate", "--base", "main", *args],
+                          capture_output=True, text=True, timeout=15)
+
+
+for row in json.loads(Path(fixture).read_text().replace("@HEAD@", head)):
+    state.write_text(json.dumps({"testGate": row["testGate"]}))
+    result = verify("--require-verified")
+    if row["open"]:
+        matches = result.returncode != 0 and "not been re-verified after diagnosis" in result.stdout
+    else:
+        matches = result.returncode == 0 and "FINAL_GATE_OK=1" in result.stdout
+    if not matches:
+        failures.append(row["name"] + ": " + (result.stdout or result.stderr).strip())
+
+state.write_text(json.dumps({"testGate": {"activeRun": {"runId": "superseded", "headSha": "0" * 40}}}))
+strict = verify()
+if strict.returncode == 0 or "activeRun" not in strict.stdout:
+    failures.append("strict gate must refuse a superseded active run")
+allowed = verify("--allow-superseded-run")
+if allowed.returncode != 0 or "SUPERSEDED_RUN=superseded" not in allowed.stdout:
+    failures.append("the pre-gate option must report and allow a superseded active run")
+combined = verify("--allow-superseded-run", "--require-verified")
+if combined.returncode == 0 or "cannot be combined" not in combined.stderr:
+    failures.append("the pre-gate option must refuse combination with --require-verified")
+for failure in failures:
+    print("FAIL: build obligations: " + failure)
+raise SystemExit(bool(failures))
+PYTEST
+)
+expect "build obligations" "0" "$?"
+if [ "${1:-}" = "--only-build-obligations" ]; then
+  [ "$FAIL" -eq 0 ]
+  exit $?
+fi
+
 # --- 1. Unconfigured detection, config-set, capability validation, effort key mapping & intersection ---
 expect "unconfigured detected" "0" "$(bash "$ST" config-show | kv CONFIGURED)"
 

@@ -1,0 +1,484 @@
+[
+  {
+    "name": "untyped non-test",
+    "testGate": {
+      "failureHistory": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "task-full",
+          "exitCode": 1,
+          "durationMs": 50,
+          "failedAt": "2026-01-01T00:00:00Z",
+          "diagnosedAt": "2026-01-01T00:00:01Z",
+          "causeCategory": "flaky-or-env",
+          "summary": "Fixture",
+          "preventionHint": "Retry",
+          "gateRevision": 2,
+          "actualTier": "non-test"
+        }
+      ],
+      "buildRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "repo-wide",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z",
+          "reason": "heavy-pattern"
+        }
+      ],
+      "verifiedFullRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "tier": "task-full",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z"
+        }
+      ]
+    },
+    "open": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ]
+  },
+  {
+    "name": "untyped on old HEAD non-test",
+    "testGate": {
+      "failureHistory": [
+        {
+          "headSha": "0000000000000000000000000000000000000000",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "task-full",
+          "exitCode": 1,
+          "durationMs": 50,
+          "failedAt": "2026-01-01T00:00:00Z",
+          "diagnosedAt": "2026-01-01T00:00:01Z",
+          "causeCategory": "flaky-or-env",
+          "summary": "Fixture",
+          "preventionHint": "Retry",
+          "gateRevision": 2,
+          "actualTier": "non-test"
+        }
+      ],
+      "buildRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "repo-wide",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z",
+          "reason": "heavy-pattern"
+        }
+      ],
+      "verifiedFullRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "tier": "task-full",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z"
+        }
+      ]
+    },
+    "open": []
+  },
+  {
+    "name": "untyped focused",
+    "testGate": {
+      "failureHistory": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "task-full",
+          "exitCode": 1,
+          "durationMs": 50,
+          "failedAt": "2026-01-01T00:00:00Z",
+          "diagnosedAt": "2026-01-01T00:00:01Z",
+          "causeCategory": "flaky-or-env",
+          "summary": "Fixture",
+          "preventionHint": "Retry",
+          "gateRevision": 2,
+          "actualTier": "focused"
+        }
+      ],
+      "buildRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "repo-wide",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z",
+          "reason": "heavy-pattern"
+        }
+      ],
+      "verifiedFullRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "tier": "task-full",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z"
+        }
+      ]
+    },
+    "open": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ]
+  },
+  {
+    "name": "untyped on old HEAD focused",
+    "testGate": {
+      "failureHistory": [
+        {
+          "headSha": "0000000000000000000000000000000000000000",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "task-full",
+          "exitCode": 1,
+          "durationMs": 50,
+          "failedAt": "2026-01-01T00:00:00Z",
+          "diagnosedAt": "2026-01-01T00:00:01Z",
+          "causeCategory": "flaky-or-env",
+          "summary": "Fixture",
+          "preventionHint": "Retry",
+          "gateRevision": 2,
+          "actualTier": "focused"
+        }
+      ],
+      "buildRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "repo-wide",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z",
+          "reason": "heavy-pattern"
+        }
+      ],
+      "verifiedFullRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "tier": "task-full",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z"
+        }
+      ]
+    },
+    "open": []
+  },
+  {
+    "name": "untyped task-full",
+    "testGate": {
+      "failureHistory": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "task-full",
+          "exitCode": 1,
+          "durationMs": 50,
+          "failedAt": "2026-01-01T00:00:00Z",
+          "diagnosedAt": "2026-01-01T00:00:01Z",
+          "causeCategory": "flaky-or-env",
+          "summary": "Fixture",
+          "preventionHint": "Retry",
+          "gateRevision": 2,
+          "actualTier": "task-full"
+        }
+      ],
+      "buildRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "repo-wide",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z",
+          "reason": "heavy-pattern"
+        }
+      ],
+      "verifiedFullRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "tier": "task-full",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z"
+        }
+      ]
+    },
+    "open": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ]
+  },
+  {
+    "name": "untyped on old HEAD task-full",
+    "testGate": {
+      "failureHistory": [
+        {
+          "headSha": "0000000000000000000000000000000000000000",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "task-full",
+          "exitCode": 1,
+          "durationMs": 50,
+          "failedAt": "2026-01-01T00:00:00Z",
+          "diagnosedAt": "2026-01-01T00:00:01Z",
+          "causeCategory": "flaky-or-env",
+          "summary": "Fixture",
+          "preventionHint": "Retry",
+          "gateRevision": 2,
+          "actualTier": "task-full"
+        }
+      ],
+      "buildRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "repo-wide",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z",
+          "reason": "heavy-pattern"
+        }
+      ],
+      "verifiedFullRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "tier": "task-full",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z"
+        }
+      ]
+    },
+    "open": []
+  },
+  {
+    "name": "untyped repo-wide",
+    "testGate": {
+      "failureHistory": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "task-full",
+          "exitCode": 1,
+          "durationMs": 50,
+          "failedAt": "2026-01-01T00:00:00Z",
+          "diagnosedAt": "2026-01-01T00:00:01Z",
+          "causeCategory": "flaky-or-env",
+          "summary": "Fixture",
+          "preventionHint": "Retry",
+          "gateRevision": 2,
+          "actualTier": "repo-wide"
+        }
+      ],
+      "buildRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "repo-wide",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z",
+          "reason": "heavy-pattern"
+        }
+      ],
+      "verifiedFullRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "tier": "task-full",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z"
+        }
+      ]
+    },
+    "open": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ]
+  },
+  {
+    "name": "untyped on old HEAD repo-wide",
+    "testGate": {
+      "failureHistory": [
+        {
+          "headSha": "0000000000000000000000000000000000000000",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "task-full",
+          "exitCode": 1,
+          "durationMs": 50,
+          "failedAt": "2026-01-01T00:00:00Z",
+          "diagnosedAt": "2026-01-01T00:00:01Z",
+          "causeCategory": "flaky-or-env",
+          "summary": "Fixture",
+          "preventionHint": "Retry",
+          "gateRevision": 2,
+          "actualTier": "repo-wide"
+        }
+      ],
+      "buildRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "repo-wide",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z",
+          "reason": "heavy-pattern"
+        }
+      ],
+      "verifiedFullRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "tier": "task-full",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z"
+        }
+      ]
+    },
+    "open": []
+  },
+  {
+    "name": "build retry",
+    "testGate": {
+      "failureHistory": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "task-full",
+          "exitCode": 1,
+          "durationMs": 50,
+          "failedAt": "2026-01-01T00:00:00Z",
+          "diagnosedAt": "2026-01-01T00:00:01Z",
+          "causeCategory": "flaky-or-env",
+          "summary": "Fixture",
+          "preventionHint": "Retry",
+          "gateRevision": 2,
+          "evidenceKind": "build"
+        }
+      ],
+      "buildRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "task-full",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z",
+          "reason": "xcode"
+        }
+      ],
+      "verifiedFullRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "tier": "task-full",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z"
+        }
+      ]
+    },
+    "open": []
+  },
+  {
+    "name": "reclassified runner",
+    "testGate": {
+      "failureHistory": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "task-full",
+          "exitCode": 1,
+          "durationMs": 50,
+          "failedAt": "2026-01-01T00:00:00Z",
+          "diagnosedAt": "2026-01-01T00:00:01Z",
+          "causeCategory": "flaky-or-env",
+          "summary": "Fixture",
+          "preventionHint": "Retry",
+          "gateRevision": 2,
+          "evidenceKind": "verification"
+        }
+      ],
+      "buildRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "task-full",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z",
+          "reason": "heavy-pattern"
+        }
+      ],
+      "verifiedFullRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "tier": "task-full",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z"
+        }
+      ]
+    },
+    "open": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ]
+  },
+  {
+    "name": "independent kinds",
+    "testGate": {
+      "failureHistory": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "task-full",
+          "exitCode": 1,
+          "durationMs": 50,
+          "failedAt": "2026-01-01T00:00:00Z",
+          "diagnosedAt": "2026-01-01T00:00:01Z",
+          "causeCategory": "flaky-or-env",
+          "summary": "Fixture",
+          "preventionHint": "Retry",
+          "gateRevision": 2,
+          "evidenceKind": "verification"
+        },
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "task-full",
+          "exitCode": 1,
+          "durationMs": 50,
+          "failedAt": "2026-01-01T00:00:00Z",
+          "diagnosedAt": "2026-01-01T00:00:01Z",
+          "causeCategory": "flaky-or-env",
+          "summary": "Fixture",
+          "preventionHint": "Retry",
+          "gateRevision": 4,
+          "evidenceKind": "build"
+        }
+      ],
+      "buildRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "task-full",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z",
+          "reason": "heavy-pattern"
+        }
+      ],
+      "verifiedFullRuns": [
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "tier": "task-full",
+          "gateRevision": 5,
+          "recordedAt": "2026-01-01T00:00:04Z"
+        },
+        {
+          "headSha": "@HEAD@",
+          "commandHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tier": "task-full",
+          "gateRevision": 3,
+          "recordedAt": "2026-01-01T00:00:04Z"
+        }
+      ]
+    },
+    "open": []
+  }
+]
