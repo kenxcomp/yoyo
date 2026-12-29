@@ -1,6 +1,6 @@
 # Baseline of the affected suites
 
-Measured on the contract setup `2292568b`, whose production code equals `21fec6c6` except for the command stubs. Each module ran through the test gate, four at a time on a busy computer (load 80 to 230 on 16 cores).
+Measured on the contract setup `39153977`, whose production code equals `21fec6c6` except for the command stubs. Each module ran through the test gate, four at a time on a busy computer (load 80 to 230 on 16 cores).
 
 | Suite | Tests | Result | Seconds |
 | --- | --- | --- | --- |

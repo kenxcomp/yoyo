@@ -2,8 +2,8 @@
 
 ## Red
 
-- Contract: `2292568b9035ea31d15cb4e2f021eb17de8ddaee`
-- Red delegate commit: `a5bed4b75abbda48054e50949400293b6b725edd`, applied as `7724d9d68a043612cf6e940cbdfa4e512a7785b3`
+- Contract: `3915397789867697976d47f3330b0303392366c2`
+- Red delegate commit: `a5bed4b75abbda48054e50949400293b6b725edd`, applied as `12f9f4275004cc150ff9f38d630df73901b2cafc`
 - Commands: the five of `tdd-contract.md` section 5, each through the test gate
 
 All 61 new IDs failed through an assertion, none through an error or a skip. The three preserved IDs passed. 48 of them stop at the same first step, because `prepare` is a stub. So their guards are also checked with mutations after Green. The table shows the first failed assertion of each ID.
@@ -78,7 +78,7 @@ The first Green run showed errors in the fixtures, so the Red files changed afte
 
 ## Green
 
-`de585ba` is the applied Blue patch. 50 of the 61 IDs passed at once. The others had these causes, and no assertion was weakened:
+`ac453b0` is the applied Blue patch. 50 of the 61 IDs passed at once. The others had these causes, and no assertion was weakened:
 
 | ID | Cause | Change |
 | --- | --- | --- |
