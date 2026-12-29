@@ -22,7 +22,7 @@ class Watches(Followup):
             self.assertIs(watch["endTurn"], True)
             self.assertEqual(watch["hostCalls"], [call("link_pull_request", url=self.urls[0], threadId=self.lead),
                                                  call("watch_pull_request", url=self.urls[0], threadId=self.lead)])
-            self.assertFalse(any(entry["code"] == "continuation_missing" for entry in plan["remaining"]))
+            self.assertFalse({"continuation_missing", "watch_moved"} & {entry["code"] for entry in plan["remaining"]})
         self.play(watch)
         self.assertIn(self.lead, self.host.ended)
         self.assertIn((LEAD, self.urls[0]), self.host.watches)

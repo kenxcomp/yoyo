@@ -39,7 +39,7 @@ class Rotation(PatrolScenario):
         self.rotate()
         self.move_patrol(enabled=True, inject=lambda: self.submit_cli("new-work", lead=self.lead))
 
-    def waive_after_delete(self):
+    def waive_after_delete(self, *, rebinding=False):
         self.start_patrol(paused=True)
         self.rotate()
         check = self.check()
@@ -47,6 +47,12 @@ class Rotation(PatrolScenario):
             check = self.check(self.reading(check))
         self.assertEqual(check["action"], "takeover")
         self.host.answer(check["hostCall"], self.lead)
+        if rebinding:
+            # The rebind makes the session active again, so only the marker of the first rotation still says "paused".
+            check = self.check()
+            while check["action"] == "observe":
+                check = self.check(self.reading(check))
+            self.assertEqual(check["action"], "rebind")
         self.outcome(self.rotation("finish", "--waive", "Confirmed"), "finished")
 
     def test_missing_schedule_after_waive_prepare_and_cancel(self):
@@ -56,10 +62,12 @@ class Rotation(PatrolScenario):
         self.move_patrol(enabled=False)
 
     def test_second_rotation_in_between(self):
-        self.waive_after_delete()
-        self.host.wake(self.lead, "Yes, rotate again")
-        self.rotate(confirmation="message:second")
-        self.move_patrol(enabled=False)
+        for rebinding in (False, True):
+            with self.subTest(rebinding=rebinding):
+                self.waive_after_delete(rebinding=rebinding)
+                self.host.wake(self.lead, "Yes, rotate again")
+                self.rotate(confirmation="message:second")
+                self.move_patrol(enabled=False)
 
     def test_finished_migration_repairs_as_enabled(self):
         self.start_patrol(paused=True)
