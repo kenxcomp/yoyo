@@ -138,6 +138,22 @@ class System:
             return None
         return parse_snapshot(listed.stdout) if listed.returncode == 0 else None
 
+    def is_absent(self, number, *, is_group=False):
+        """Whether no process has this ID, or no process is in this group. Only this answer of the system proves it.
+
+        It needs no process list, and signal 0 is only a question. A zombie is not absent yet."""
+        if number <= 0:
+            return True
+        if is_group and number == 1:
+            return False  # killpg(1) would ask about every process.
+        try:
+            (os.killpg if is_group else os.kill)(number, 0)
+        except ProcessLookupError:
+            return True
+        except (OSError, OverflowError):
+            pass
+        return False
+
     def session(self, pid):
         try:
             return os.getsid(pid)
@@ -208,6 +224,13 @@ def _own_lineage(processes, system):
     return lineage
 
 
+def _identity_in_group(pid, pgid, system):
+    """The start identity of a process that is in this group now, else None. Both come from one record, because a process
+    can leave its group and keep its start identity, and its ID can be used again."""
+    found = system.start_and_group(pid)
+    return found[0] if found and found[1] == pgid else None
+
+
 def _group_state(run, processes, known, system):
     """(gone, reused, owned or unknown, the verified members, one sentence)."""
     pgid = run.get("pgid") or 0
@@ -230,7 +253,7 @@ def _group_state(run, processes, known, system):
     else:
         # The ID of a group is not used again while a member remains, so one known member proves the whole group.
         witness, proven = next(((pid, identity) for pid, identity in known
-                                if pid in group and system.start_identity(pid) == identity), (None, None))
+                                if pid in group and _identity_in_group(pid, pgid, system) == identity), (None, None))
         if witness is None:
             return "unknown", (), "the group leader has ended and no remaining process was verified before"
     lineage = _own_lineage(processes, system)
@@ -240,14 +263,28 @@ def _group_state(run, processes, known, system):
     if (lineage is None or pgid == system.own_pgid() or set(lineage) & set(group)
             or session is None or session == system.session(system.own_pid())):
         return "unknown", (), "the process group is not separate from this process"
-    others = [pid for pid in sorted(group) if pid != witness][:MEMBER_LIMIT - 1]
-    identities = [(pid, system.start_identity(pid)) for pid in others]
-    # Read last, because a signal can follow directly after this proof. A process can leave its group and keep its start
-    # identity, so one record has to show both.
-    if system.start_and_group(witness) != (proven, pgid):
+    others = [pid for pid in sorted(group) if pid != witness and group[pid].uid == system.own_uid()][:MEMBER_LIMIT - 1]
+    identities = [(pid, _identity_in_group(pid, pgid, system)) for pid in others]
+    # Read last, because a signal can follow directly after this proof.
+    if _identity_in_group(witness, pgid, system) != proven:
         return "unknown", (), "the process that proved the group has changed during the proof"
     members = ((pid, identity) for pid, identity in identities if identity)
     return "owned", ((witness, proven), *members), "the process group is verified"
+
+
+def _gone_since_boot(run, system):
+    """The observation of a run from before the last start of the system, else None."""
+    if started_later(system.boot_time(), run.get("startedAt")):
+        return Observation(PROVEN_GONE, True, (), "the system was started again after this run", group_ended=True)
+    return None
+
+
+def _observe_without_list(run, system):
+    """Only the absence of every recorded ID or a later boot is a proof here, and nothing proves ownership."""
+    if system.is_absent(run.get("pid") or 0) and system.is_absent(run.get("pgid") or 0, is_group=True):
+        return Observation(PROVEN_GONE, False, (), "no recorded process is alive", group_ended=True)
+    return (_gone_since_boot(run, system)
+            or Observation(UNKNOWN, False, (), "the process list could not be read completely"))
 
 
 def observe(run, *, members=(), system=None, timeout=None):
@@ -256,7 +293,7 @@ def observe(run, *, members=(), system=None, timeout=None):
     processes = system.snapshot(timeout)
     # The list must at least have the process that asked for it.
     if not processes or system.own_pid() not in processes:
-        return Observation(UNKNOWN, False, (), "the process list could not be read completely")
+        return _observe_without_list(run, system)
     group, verified, reason = _group_state(run, processes, members, system)
     if group == "owned":
         return Observation(OWNED_LIVE, False, verified, reason)
@@ -265,8 +302,9 @@ def observe(run, *, members=(), system=None, timeout=None):
     has_ended = group != "unknown"
     if has_ended and runner in ("gone", "reused"):
         return Observation(PROVEN_GONE, is_reused, (), "no recorded process is alive", group_ended=True)
-    if started_later(system.boot_time(), run.get("startedAt")):
-        return Observation(PROVEN_GONE, True, (), "the system was started again after this run", group_ended=True)
+    gone = _gone_since_boot(run, system)
+    if gone:
+        return gone
     has_leader = is_living(processes.get(run.get("pgid") or 0)) and group != "reused"
     is_pending = runner in ("living", "unknown") and not has_leader
     if has_ended:

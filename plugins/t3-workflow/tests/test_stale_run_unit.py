@@ -39,7 +39,7 @@ class Clock(process_identity.System):
 
     def __init__(self, processes=None, identities=None):
         self.now, self.processes, self.identities = 100.0, processes, identities or {}
-        self.signals = []
+        self.signals, self.absent = [], ()
 
     def own_pid(self):
         return 1000
@@ -52,6 +52,9 @@ class Clock(process_identity.System):
 
     def boot_time(self):
         return 0.0
+
+    def is_absent(self, number, *, is_group=False):
+        return number <= 0 or number in self.absent
 
     def session(self, pid):
         return self.processes[pid].pgid if pid in self.processes else None
@@ -262,6 +265,8 @@ class Pauses(GateFixture):
                                  is_held)
         self.clock.processes = None
         self.assertTrue(pause_fence._is_held_by_another(PAUSE, self.clock, 1), "an unreadable list proves nothing")
+        self.clock.absent = (7,)
+        self.assertFalse(pause_fence._is_held_by_another(PAUSE, self.clock, 1), "the system answers without a list")
 
     def test_finish_revokes_only_what_the_fence_covers(self):
         for issued, is_dropped in ((None, True), (5, True), (6, False)):

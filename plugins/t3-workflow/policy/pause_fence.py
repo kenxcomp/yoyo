@@ -46,6 +46,8 @@ def _is_held_by_another(pause, system, timeout):
         # The holder never changes its user, and macOS does not tell the start identity of another user's process.
         if not is_living(processes.get(pid)) or processes[pid].uid != system.own_uid():
             return False
+    elif system.is_absent(pid):
+        return False
     identity = system.start_identity(pid)
     return not (start and identity and start != identity)
 
@@ -221,8 +223,9 @@ def run_report(cwd, *, request, find_slot, publish, emit, is_decision=lambda val
 def _explain(ended, problem=None):
     """One line for a pause that is not finished, or that did not open because of `problem`."""
     if ended["status"] == "incomplete":
-        text = (f"The pause is recorded but not finished: {ended['reason']}. The next claim, unlock or override "
-                "continues it. To end the run now, use t3-test-gate.py abort-run --kill")
+        # The failure can be from before the state was read, so it is not known that a pause is recorded.
+        text = (f"A pause of this task can still be open: {ended['reason']}. The next claim, unlock or override "
+                "finishes it. To end the run now, use t3-test-gate.py abort-run --kill")
     elif not problem or ended["status"] == "finished":
         return
     elif ended["status"] == "held":
@@ -313,10 +316,17 @@ def finish_pause(cwd, *, seconds=CANCEL_SECONDS, system=None, checkpoint=None):
     return {"status": status, "reason": reason}
 
 
-def finish_after_commit(worktree):
-    """Finish the pause of a Worker after a consumer has committed. A failure is reported and undoes nothing."""
-    if not worktree or not Path(worktree).is_dir():
-        return  # The Worker runs on another machine, or its worktree is gone together with its state.
-    ended = finish_pause(worktree)
+def finish_after_commit(find_worktree):
+    """Finish the pause of a Worker after a consumer has committed. `find_worktree()` returns its path, or None.
+
+    A failure, also of the lookup, is reported and undoes nothing."""
+    try:
+        worktree = find_worktree()
+        if not worktree or not Path(worktree).is_dir():
+            return  # The Worker runs on another machine, or its worktree is gone together with its state.
+    except PROBLEMS as exc:
+        ended = {"status": "incomplete", "reason": _sentence(exc)}
+    else:
+        ended = finish_pause(worktree)
     if ended["status"] == "incomplete":
         _explain(ended)

@@ -169,6 +169,53 @@ class Recognition(unittest.TestCase):
                 tiers = [test_gate.decide_segment(raw, tokens, policy()).tier for _, raw, tokens, _, _ in segments]
                 self.assertIn("task-full", tiers)
 
+    # Every wrapper option that is read, in front of the command that it runs.
+    WRAPPED = ("xcrun -- ", "xcrun --sdk macosx -- ", "xcrun --log -- ", "command -- ", "command -p ", "command -p -- ",
+               "command -pp ", "nohup -- ", "exec -- ", "exec -a x ", "exec -ax ", "exec -cl ", "exec -c -la x -- ",
+               "setsid -f -w ", "setsid -cfw -- ", "setsid --ctty --fork --wait ", "command -p nohup -- xcrun -- ",
+               "env A=1 command -- ")
+    LOOKUPS = ("command -v xcodebuild archive", "command -V xcodebuild archive", "command -pv pytest",
+               "command -p -v pytest", "command -vp -- pytest", "env A=1 command -v pytest",
+               "xcrun --find xcodebuild archive", "xcrun -f xcodebuild archive", "xcrun --sdk macosx --find xcodebuild",
+               "xcrun --show-sdk-path", "xcrun --show-sdk-version archive")
+
+    def test_wrapper_options_do_not_hide_the_command(self):
+        """C1: an option of a wrapper is not the command."""
+        for prefix in self.WRAPPED:
+            self.assert_tiers([
+                (prefix + "xcodebuild archive", "task-full", "build"),
+                (prefix + "xcodebuild test -configuration Release", "repo-wide", "verification"),
+            ])
+            if "--sdk" in prefix or "--log" in prefix:
+                continue  # The suite identity keeps these options, so a plain test behind them is read as before.
+            with self.subTest(prefix=prefix):
+                plain, wrapped = (test_gate.expand_commands(text, os.getcwd())[-1]
+                                  for text in ("pytest", prefix + "pytest"))
+                self.assertEqual(wrapped[2], plain[2])
+                self.assertEqual(decide(prefix + "pytest")[:2], ("repo-wide", decide("pytest").framework))
+
+    def test_lookups_run_nothing(self):
+        """C1: a lookup stays free. It keeps its wrapper, so that nobody takes its operand for the command."""
+        for command in self.LOOKUPS:
+            with self.subTest(command=command):
+                self.assertEqual((decide(command).tier, decide(command).heavy_reason), ("non-test", None))
+        for command in self.LOOKUPS[:5]:
+            with self.subTest(command=command):
+                words = command.split()
+                self.assertEqual(invocation_error.peel_command_wrappers(words)[2:], (words, False))
+
+    def test_words_of_a_suite_stay(self):
+        """C1: control. The identity of a suite is made of these words, so they are the ones from before."""
+        for command, words in (
+            ("command pytest -v", "pytest -v"), ("nohup pytest -p x", "pytest -p x"), ("exec pytest -a", "pytest -a"),
+            ("setsid pytest -c x", "pytest -c x"), ("xcrun swift test", "swift test"), ("time -p pytest", "pytest"),
+            ("xcrun --sdk macosx swift test", "--sdk macosx swift test"), ("xcrun --find swift", "--find swift"),
+            ("command nohup A=1 pytest -- -v", "pytest -- -v"), ("nohup --help", "--help"),
+            ("exec -z pytest", "-z pytest"),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(invocation_error.peel_command_wrappers(command.split())[2], words.split())
+
     def test_configuration_names(self):
         table = {name: True for name in (
             "Release", "release", "RELEASE", "Release-Prod", "Release_AdHoc", "App Release", "App.Release",
@@ -271,6 +318,21 @@ class Evidence(unittest.TestCase):
         self.assertEqual(find("build", build_evidence.BUILD)["gateRevision"], 3)
         self.assertIsNone(test_gate._already_verified(dict(gate, verifiedFullRuns=[]), self.HEAD, "repo-wide", "test"))
 
+    def test_obligation_that_allows_a_repetition(self):
+        """C10: only an obligation that a pass of this kind can settle is a reason to repeat a passed command."""
+        build, test = build_evidence.BUILD, build_evidence.VERIFICATION
+        wide = lambda revision, kind=None: self.record(revision, kind, tier="repo-wide")
+        for failed, kind, is_repeated in ((test, build, False), (None, build, False), (build, build, True),
+                                          (test, test, True), (build, test, True)):
+            gate = {"failureHistory": [wide(5, failed)], "buildRuns": [wide(3)], "verifiedFullRuns": [wide(3)]}
+            for name, keys in (("claim", dict(suite_key="suite")),
+                               ("unlock", dict(target_command_suite_key="suite", target_command_tier="repo-wide"))):
+                with self.subTest(failed=failed, kind=kind, at=name):
+                    found = test_gate._already_verified(gate, self.HEAD, "repo-wide", evidence_kind=kind, **keys)
+                    self.assertEqual(found is None, is_repeated)
+        self.assertEqual([build_evidence.satisfies(*kinds) for kinds in
+                          ((test, test), (test, build), (build, build), (build, test))], [True, True, True, False])
+
 
 class LeadingDirectory(support.GateFixture, unittest.TestCase):
     """C2: every consumer matches the policy patterns against the text that admission has matched."""
@@ -322,6 +384,89 @@ class LeadingDirectory(support.GateFixture, unittest.TestCase):
         self.assertEqual(self.tg("run", "--", "xcodebuild", "archive", "-bad").returncode, 64)
         self.ok(self.tg("record-failure-cause", "--category", "invocation-error", "--summary", "Rejected option",
                         "--prevention", "Use known options", "--corrected-command", self.BUILD))
+
+
+class WrappedCommands(support.GateFixture, unittest.TestCase):
+    """C1: the hook, `check` and `run` see the command behind the options of its wrappers."""
+
+    def setUp(self):
+        super().setUp()
+        self.xcode()
+
+    def check(self, command):
+        return json.loads(self.tg("check", "--json", "--command", command).stdout)
+
+    def test_archive_waits_for_the_final_gate(self):
+        for prefix in ("xcrun -- ", "command -- ", "command -p ", "nohup -- ", "exec -a x "):
+            with self.subTest(prefix=prefix):
+                command = prefix + "xcodebuild archive"
+                request = json.dumps(dict(tool_name="Bash", tool_input={"command": command}, cwd=str(self.host_wt)))
+                answer = json.loads(self.ok(self.tg("hook", "--harness", "claude", input_text=request)))
+                self.assertEqual(answer.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+                self.assertEqual(self.check(command)["code"], "TASK_FULL_FORBIDDEN_IN_STAGE")
+
+    def test_run_starts_the_command_behind_the_options(self):
+        for command in ("command -- xcodebuild archive", "command -p -- xcodebuild -configuration Release"):
+            with self.subTest(command=command):
+                self.ok(self.override())
+                self.ok(self.tg("run", "--command", command))
+                self.assertEqual(support.read_gate(self.host_wt)["buildRuns"][-1]["commandSummary"], command)
+        self.assertEqual(self.xcode_log.read_text().split(), ["archive", "-configuration", "Release"])
+
+    def test_release_test_needs_repo_wide(self):
+        command = "command -- xcodebuild test -configuration Release"
+        self.ok(self.override())
+        checked = self.check(command)
+        self.assertEqual((checked["code"], checked["tier"], checked["evidenceKind"]),
+                         ("REPO_WIDE_FORBIDDEN_EVEN_IN_FINAL_GATE", "repo-wide", "verification"))
+        self.assertEqual(self.tg("run", "--command", command).returncode, 42)
+        self.assertFalse(self.xcode_log.exists())
+        self.ok(self.override("--allow-repo-wide"))
+        self.ok(self.tg("run", "--command", command))
+        self.assertEqual(len(support.read_gate(self.host_wt)["verifiedFullRuns"]), 1)
+
+
+class RepeatedBuild(support.GateFixture, unittest.TestCase):
+    """C10: a test fails, the policy makes the same command a build, and the build passes."""
+
+    COMMAND = "make bundle"
+
+    def test_open_test_failure_does_not_repeat_a_passed_build(self):
+        make = self.tmp / "make"
+        make.write_text('#!/bin/sh\nexit "${MAKE_EXIT:-0}"\n')
+        make.chmod(0o755)
+        self.env.update(PATH=f"{self.tmp}:{os.environ['PATH']}", MAKE_EXIT="1")
+        policy = dict(repoWidePatterns=["^make bundle"], allowRepoWideInFinalGate=True)
+        self.user_policy(**policy)
+        self.ok(self.unlock("--allow-repo-wide"))
+        self.assertEqual(self.tg("run", "--command", self.COMMAND).returncode, 1)
+        self.ok(self.tg("record-failure-cause", "--category", "flaky-or-env", "--summary", "No disk space",
+                        "--prevention", "Free the disk"))
+        self.env["MAKE_EXIT"] = "0"
+        self.user_policy(**policy, heavyBuildPatterns=["^make bundle"])
+        target = ("--allow-repo-wide", "--target-command", self.COMMAND)
+        self.ok(self.unlock(*target))
+        self.ok(self.tg("run", "--command", self.COMMAND))
+        gate, head = support.read_gate(self.host_wt), self.git("rev-parse", "HEAD")
+        self.assertEqual((len(gate["buildRuns"]), gate["verifiedFullRuns"]), (1, []))
+
+        checked = json.loads(self.tg("check", "--json", "--command", self.COMMAND).stdout)
+        self.assertEqual((checked["code"], checked["evidenceKind"]), ("ALREADY_VERIFIED_FOR_HEAD", "build"))
+        with support.host_environment(self), self.assertRaisesRegex(ValueError, "ALREADY_VERIFIED_FOR_HEAD"):
+            test_gate.claim_active_run(self.host_wt, command=self.COMMAND, tier="repo-wide",
+                                       suite_key=checked["suiteKey"], evidence_kind="build")
+        refused = self.unlock(*target)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("ALREADY_VERIFIED_FOR_HEAD", refused.stderr)
+        opened = invocation_error.resolve_unsatisfied_obligations(support.read_gate(self.host_wt), head)["obligations"]
+        self.assertEqual([row["evidenceKind"] for row in opened], ["verification"])
+
+        # The test itself is still allowed, and so is a build with an explicit override.
+        self.user_policy(**policy)
+        self.assertTrue(json.loads(self.tg("check", "--json", "--command", self.COMMAND).stdout)["allowed"])
+        self.user_policy(**policy, heavyBuildPatterns=["^make bundle"])
+        self.ok(self.override("--allow-repo-wide"))
+        self.ok(self.tg("run", "--command", self.COMMAND))
 
 
 if __name__ == "__main__":

@@ -18,9 +18,12 @@ def _finish_pause(root, group_id, task_id):
     """After the locks, also for a duplicate. The Worker can have died before it finished the pause of its report."""
     from policy import pause_fence
     from . import store
-    group = groups.find_group(root, group_id=group_id, strict=False) or {}
-    if group.get("groupScopeId"):
-        pause_fence.finish_after_commit(store.peek(root, group["groupScopeId"], task_id).get("worker"))
+
+    def worktree():
+        group = groups.find_group(root, group_id=group_id, strict=False) or {}
+        return group.get("groupScopeId") and store.peek(root, group["groupScopeId"], task_id).get("worker")
+
+    pause_fence.finish_after_commit(worktree)
 
 
 def _wip_ended(root, *, no_send=False, **rows):

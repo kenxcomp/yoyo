@@ -187,7 +187,8 @@ A build proves no behavior. Its pass goes to `testGate.buildRuns`, never to
 `verifiedFullRuns`, so it cannot satisfy `verify-final-gate --require-verified`. A failed
 build needs a diagnosis like a failed test. A later pass of the same build resolves it. A
 build can correct a malformed build, but not a failed test (`CORRECTION_KIND_MISMATCH`).
-The same build is refused twice on one HEAD. After a repo-wide pass, name a different
+The same build is refused twice on one HEAD, also while a failed test of the same command is
+open, because no build resolves that failure. After a repo-wide pass, name a different
 build with `unlock-final --allow-repo-wide --target-command '<command>'`.
 
 ## Runs that are ended automatically
@@ -215,7 +216,7 @@ neither a pass nor a failure and needs no diagnosis. `status` lists the last 20 
 | `ACTIVE_RUN_UNVERIFIED` | Nothing was signalled. Inspect the processes with the printed `ps` command, end them yourself, then use plain `abort-run`. |
 | `[T3_TEST_GATE_NOT_STARTED]` | The run could not be recorded, so the command did not start. The lease is kept. Retry. |
 | `[T3_TEST_GATE_RUN_CLEARED]` | Someone cleared the record while the command ran. There is no result. |
-| `[T3_PAUSE]` in stderr of `result`, `consume` or `reconcile` | No pause was opened, or it is not finished yet. The report itself is valid. The line says whether `abort-run --kill` is needed. |
+| `[T3_PAUSE]` in stderr of `result`, `consume` or `reconcile` | No pause was opened, or one can still be open. The report itself is valid. The line says whether `abort-run --kill` is needed. |
 
 New optional keys of `testGate` are `buildRuns`, `cancelledRuns` and `pause`. Leases and
 runs carry `issuedRevision`, runs also `runnerStart`, `groupStart` and `cancel`, and

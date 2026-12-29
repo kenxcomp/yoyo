@@ -816,7 +816,7 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
         raise ValueError("UNSAFE_FINAL_GATE_SHELL: shell redirections require a shell; pass direct test command via 'run -- <cmd>'")
 
     # Keep real wrapper binaries (timeout/xcrun/nice/nohup/time/arch/caffeinate) intact for execution,
-    # peeling ONLY leading shell KEY=VAL assignments (and shell builtin `command`) for exec_argv!
+    # peeling ONLY leading shell KEY=VAL assignments (and shell builtin `command` with its options) for exec_argv!
     exec_cwd = eff_cwd
     exec_env = {}
     exec_idx = 0
@@ -828,8 +828,10 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
             exec_idx += 1
             continue
         if Path(tok).name == "command":
-            exec_idx += 1
-            continue
+            behind = invocation_error.skip_wrapper_options("command", raw_tokens, exec_idx + 1)
+            if behind is not None:
+                exec_idx = behind
+                continue
         break
     exec_argv = raw_tokens[exec_idx:]
 
@@ -2497,14 +2499,15 @@ def _already_verified(tg, head_sha, tier, suite_key=None, *, target_command_suit
                       evidence_kind=build_evidence.VERIFICATION):
     """Per-(HEAD, canonical suiteKey) dedup with I-26 unified failure-obligation bypass.
     Delegates directly to resolve_unsatisfied_obligations so unrelated repo-wide passes never block
-    re-running a suite that satisfies an unsatisfied failure obligation on current HEAD.
+    re-running a suite that satisfies an unsatisfied failure obligation on current HEAD. An obligation that a pass of
+    this kind cannot settle is no reason to repeat it.
     """
     from policy.invocation_error import needs_repo_wide_unlock, suite_satisfies_unsatisfied_obligation
 
-    if suite_key and suite_satisfies_unsatisfied_obligation(tg, head_sha, suite_key):
+    if suite_key and suite_satisfies_unsatisfied_obligation(tg, head_sha, suite_key, evidence_kind):
         return None
     if not suite_key and tier == "repo-wide" and needs_repo_wide_unlock(
-        tg, head_sha, target_suite_key=target_command_suite_key, target_tier=target_command_tier
+        tg, head_sha, evidence_kind, target_suite_key=target_command_suite_key, target_tier=target_command_tier
     ):
         return None
 

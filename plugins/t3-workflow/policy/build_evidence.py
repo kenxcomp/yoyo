@@ -14,10 +14,15 @@ def failure_kind(record):
     return BUILD if record.get("evidenceKind") == BUILD else VERIFICATION
 
 
+def satisfies(pass_kind, obligation_kind):
+    """Whether a pass of one kind can settle an obligation of the other. A build proves nothing about a test."""
+    return pass_kind == VERIFICATION or obligation_kind == BUILD
+
+
 def passes_for(test_gate, kind):
     """The pass records that can satisfy a failure of this kind."""
-    passes = list(test_gate.get("verifiedFullRuns") or [])
-    return passes + list(test_gate.get("buildRuns") or []) if kind == BUILD else passes
+    return [entry for pass_kind, key in ((VERIFICATION, "verifiedFullRuns"), (BUILD, "buildRuns"))
+            if satisfies(pass_kind, kind) for entry in test_gate.get(key) or []]
 
 
 def record_pass(test_gate, entry, kind, reason):

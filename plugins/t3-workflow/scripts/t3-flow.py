@@ -423,16 +423,15 @@ def _pause_slot(root, args, current):
         return None
     meta = current["taskMeta"]
     route = meta["modelConfig"]["_routing"]
-    group_id, task = route.get("groupId"), route["task"]
-    scope = route["thread"] if group_id else meta["coordinatorThreadId"]
-    flow = peek(root, scope, task)
-    if args.request != (flow.get("command") or {}).get("request"):
+    group_id, task, scope = route.get("groupId"), route["task"], route.get("thread")
+    if group_id and args.request != (peek(root, scope, task).get("command") or {}).get("request"):
         return None
     incident = decode(args.read_incident())
     if not isinstance(incident, dict) or incident.get("event") != "decision.required":
         return None
     if not group_id:
-        # Known before the report is published, and read without a Git process that could reach its time limit.
+        # Nothing is looked up that could fail or reach a time limit. The claim is taken only after `worker()` has
+        # published, and for an ungrouped task that refuses everything but the open request of this thread and worktree.
         claim = pause_fence.claim_file(discovery.git_dir_of(root), args.request)
         return pause_fence.Slot("ungrouped", claim.name, None, None, claim)
     is_direct = bool(args.human_direct)
@@ -636,7 +635,7 @@ def check_activation(root, args, record, group=None):
 def _finish_pause(args, r):
     """After the locks. A Worker that died after its report can have left its pause open."""
     if args.op == "consume":
-        pause_fence.finish_after_commit(r.get("worker"))
+        pause_fence.finish_after_commit(lambda: r.get("worker"))
 
 
 def _wip_gate(root, args):

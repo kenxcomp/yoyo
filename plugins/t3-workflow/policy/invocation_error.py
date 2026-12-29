@@ -1,9 +1,11 @@
 """AC-8 invocation-error evidence capture, legacy proof checks, and unified failure-obligation resolution (I-26)."""
+import contextlib
 import hashlib
 import marshal
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import signal
 import subprocess
@@ -168,6 +170,38 @@ def expand_env_split_string(token, next_token=None):
     return expanded, consumed, False
 
 
+# The documented options of the wrappers that run a command and have only these: letters without a value, letters with
+# one, long names. `command` has -v and -V too, which only look the command up.
+_WRAPPER_OPTIONS = {
+    "command": ("p", "", ()),
+    "exec": ("cl", "a", ()),
+    "nohup": ("", "", ()),
+    "setsid": ("cfw", "", ("--ctty", "--fork", "--wait")),
+}
+
+
+def skip_wrapper_options(wrapper, tokens, idx):
+    """The index behind the options of a wrapper, which begin at `idx`, or None if the wrapper runs nothing.
+
+    An option that the wrapper does not have stays in the place of the command."""
+    flags, value_flags, long_names = _WRAPPER_OPTIONS[wrapper]
+    lookups = "vV" if wrapper == "command" else ""
+    while idx < len(tokens) and tokens[idx].startswith("-") and tokens[idx] != "-":
+        option = tokens[idx]
+        if option == "--":
+            return idx + 1
+        if option not in long_names:
+            letters = option[1:].lstrip(flags + lookups)
+            if letters and letters[0] in value_flags:
+                idx += len(letters) == 1  # The value is the next word.
+            elif letters:
+                return idx
+            elif set(option) & set(lookups):
+                return None
+        idx += 1
+    return min(idx, len(tokens))
+
+
 def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, expand_env_split=True):
     """Single canonical wrapper/env peeler shared by test_gate and invocation_error (C5, C30).
 
@@ -254,7 +288,7 @@ def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, 
         if base == "xcrun":
             idx += 1
             if peel_xcrun_exec_flags:
-                while idx < len(toks) and toks[idx].startswith("-"):
+                while idx < len(toks) and toks[idx].startswith("-") and toks[idx] != "--":
                     flag = toks[idx]
                     if flag in ("--sdk", "-sdk", "--toolchain", "-toolchain"):
                         if idx + 1 >= len(toks):
@@ -266,12 +300,19 @@ def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, 
                         idx += 1
                     else:
                         return cwd, env_overrides, toks[idx:], True
+            if toks[idx:idx + 1] == ["--"]:
+                idx += 1
             continue
-        if base in ("nohup", "command", "time", "exec", "setsid"):
+        if base in _WRAPPER_OPTIONS:
+            behind = skip_wrapper_options(base, toks, idx + 1)
+            if behind is None:
+                break  # A lookup. With its own name in front, nobody takes its operand for the command.
+            idx = behind
+            continue
+        if base == "time":
             idx += 1
-            if base == "time":
-                while idx < len(toks) and toks[idx].startswith("-"):
-                    idx += 1
+            while idx < len(toks) and toks[idx].startswith("-"):
+                idx += 1
             continue
         if base in ("timeout", "gtimeout"):
             idx += 1
@@ -693,6 +734,23 @@ def _write_all(fd, data):
         data = data[os.write(fd, data):]
 
 
+def _wait_for_end(pid):
+    """Wait until this child has ended, and leave its exit status unread. So the ID still belongs to it afterwards."""
+    if hasattr(os, "waitid"):
+        try:
+            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+        except ChildProcessError:
+            pass
+        return
+    # Python on macOS has no waitid before 3.13.
+    with contextlib.closing(select.kqueue()) as queue:
+        try:
+            queue.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 0)
+        except ProcessLookupError:
+            return  # It has ended already.
+        queue.control(None, 1)
+
+
 class _Launch:
     """The launcher process of one managed run and its two private pipes."""
 
@@ -745,16 +803,11 @@ class _Launch:
                 pass
 
     def wait(self):
-        # Wait without reading the exit status first, so that `forward` stops before the ID is free.
-        if hasattr(os, "waitid") and self.proc.returncode is None:
-            try:
-                os.waitid(os.P_PID, self.proc.pid, os.WEXITED | os.WNOWAIT)
-            except ChildProcessError:
-                pass
-            self._is_reaped = True
-        exit_code = self.proc.wait()
+        # `forward` stops before the exit status is read, because the ID is free after that.
+        if self.proc.returncode is None:
+            _wait_for_end(self.proc.pid)
         self._is_reaped = True
-        return exit_code
+        return self.proc.wait()
 
     def discard(self):
         """End a launcher that got no orders."""
@@ -1027,20 +1080,24 @@ def resolve_unsatisfied_obligations(tg, head_sha):
     return {"codeDefects": [], "cycleError": None, "obligations": unsatisfied}
 
 
-def suite_satisfies_unsatisfied_obligation(tg, head_sha, suite_key):
+def suite_satisfies_unsatisfied_obligation(tg, head_sha, suite_key, evidence_kind):
+    """Whether a pass of this kind for this suite can settle an open obligation."""
     if not suite_key:
         return False
     res = resolve_unsatisfied_obligations(tg, head_sha)
     if res["codeDefects"] or res["cycleError"]:
         return False
-    return any(ob["suiteKey"] == suite_key for ob in res["obligations"])
+    return any(ob["suiteKey"] == suite_key and build_evidence.satisfies(evidence_kind, ob["evidenceKind"])
+               for ob in res["obligations"])
 
 
-def needs_repo_wide_unlock(tg, head_sha, *, target_suite_key=None, target_tier=None):
+def needs_repo_wide_unlock(tg, head_sha, evidence_kind, *, target_suite_key=None, target_tier=None):
     res = resolve_unsatisfied_obligations(tg, head_sha)
     if res["codeDefects"] or res["cycleError"]:
         return False
     for ob in res["obligations"]:
+        if not build_evidence.satisfies(evidence_kind, ob["evidenceKind"]):
+            continue
         if ob["requiredTier"] == "repo-wide" or ob["targetTier"] == "repo-wide":
             return True
         if target_suite_key and ob["suiteKey"] == target_suite_key and target_tier == "repo-wide":
