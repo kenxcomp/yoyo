@@ -173,8 +173,13 @@ hold regular expressions for other tools. `releaseBuildPatterns` is for release 
 distribution work and `heavyBuildPatterns` for cost of any other kind. Both have the same
 effect and the same limits as the existing lists. They match the command without its
 redirections, so the name of a log makes no build. The older lists also match the text as
-you wrote it. A trusted `allowCommands` entry frees a command for Host and child, also a
-heavy one.
+you wrote it. The flags of a custom runner also count in front of the executable, such as
+`--toolchain` of `xcrun`. A trusted `allowCommands` entry frees a command for Host and
+child, also a heavy one.
+
+The gate reads `$(...)`, backticks, `<(...)` and `>(...)` as one argument each. The words in
+them never change what the outer command is. Commands in `$(...)` and backticks are
+checked as commands of their own.
 
 ```json
 {"heavyBuildPatterns": ["^make bundle\\b"], "releaseBuildPatterns": ["^fastlane (beta|release)\\b"]}

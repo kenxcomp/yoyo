@@ -388,49 +388,13 @@ def _extract_command_substitutions(text):
             in_double = not in_double
             i += 1
             continue
-        if not in_single:
-            if ch == "$" and i + 1 < n and text[i + 1] == "(":
-                depth = 1
-                j = i + 2
-                s_q = False
-                d_q = False
-                while j < n and depth > 0:
-                    c = text[j]
-                    if c == "\\" and not s_q and j + 1 < n:
-                        j += 2
-                        continue
-                    if c == "'" and not d_q:
-                        s_q = not s_q
-                    elif c == '"' and not s_q:
-                        d_q = not d_q
-                    elif not s_q and not d_q:
-                        if c == "(":
-                            depth += 1
-                        elif c == ")":
-                            depth -= 1
-                    j += 1
-                if depth == 0:
-                    inner = text[i + 2 : j - 1].strip()
-                    if inner:
-                        subs.append(inner)
-                    i = j
-                    continue
-            if ch == "`":
-                j = i + 1
-                while j < n:
-                    if text[j] == "\\" and j + 1 < n:
-                        j += 2
-                        continue
-                    if text[j] == "`":
-                        inner = text[i + 1 : j].strip()
-                        if inner:
-                            subs.append(inner)
-                        i = j + 1
-                        break
-                    j += 1
-                else:
-                    i += 1
-                continue
+        end = i if in_single else _nested_end(text, i)
+        if end > i:
+            inner = text[i + (2 if ch == "$" else 1) : end - 1].strip()
+            if inner:
+                subs.append(inner)
+            i = end
+            continue
         i += 1
     return subs
 
@@ -442,6 +406,13 @@ def _prefix_allows_subshell(prefix_text):
         return True
     toks = stripped.split()
     return all(t in SHELL_GRAMMAR_PREFIXES or t in TRANSPARENT_WRAPPERS for t in toks)
+
+
+_NESTED_RE = re.compile(r"\$\(|`")
+_BACKTICKS_RE = re.compile(r"`(?:\\.|[^`\\])*`", re.DOTALL)
+# A comment, or a heredoc up to the line that ends it.
+_UNREAD_RE = re.compile(r"""(?<=[\s;|&(])\#[^\n]*|(?<!<)<<-?[ \t]*(["']?)\\?([^\s"'\\;|&()<>]+)\1[^\n]*\n"""
+                        r"""(?:[^\n]*\n)*?\t*\2[ \t\r]*(?=\n|$)""")
 
 
 def _skip_balanced_parens(command, start_idx):
@@ -456,6 +427,14 @@ def _skip_balanced_parens(command, start_idx):
         if c == "\\" and not sq and i + 1 < n:
             i += 2
             continue
+        # Neither a bracket nor a quote counts in another nested part, a comment or the body of a heredoc.
+        if not sq and command.startswith("$(", i):
+            i = _skip_balanced_parens(command, i + 1)
+            continue
+        skipped = None if sq else _BACKTICKS_RE.match(command, i) or not dq and _UNREAD_RE.match(command, i)
+        if skipped:
+            i = skipped.end()
+            continue
         if c == "'" and not dq:
             sq = not sq
         elif c == '"' and not sq:
@@ -467,6 +446,15 @@ def _skip_balanced_parens(command, start_idx):
                 depth -= 1
         i += 1
     return i
+
+
+def _nested_end(text, index):
+    """The index behind the complete `$(...)` or backticks at `index`, also in double quotes. Without one, `index`."""
+    if text.startswith("$(", index):
+        end = _skip_balanced_parens(text, index + 1)
+        return end if text[end - 1] == ")" else index
+    ticks = _BACKTICKS_RE.match(text, index)
+    return ticks.end() if ticks else index
 
 
 def _strip_heredocs_with_bodies(command):
@@ -493,6 +481,11 @@ def _strip_heredocs_with_bodies(command):
             out.append(command[i + 1])
             i += 2
             continue
+        end = i if in_single else _nested_end(command, i)
+        if end > i:
+            out.append(command[i:end])
+            i = end
+            continue
         if ch == "'" and not in_double:
             in_single = not in_single
             out.append(ch)
@@ -512,11 +505,6 @@ def _strip_heredocs_with_bodies(command):
                 else:
                     out.append(command[i:nl])
                     i = nl
-                continue
-            if ch == "$" and i + 1 < n and command[i + 1] == "(":
-                end = _skip_balanced_parens(command, i + 1)
-                out.append(command[i:end])
-                i = end
                 continue
             if ch == "(":
                 end = _skip_balanced_parens(command, i)
@@ -613,6 +601,10 @@ def _count_top_level_heredocs(segment):
         if ch == "\\" and not sq and i + 1 < n:
             i += 2
             continue
+        end = i if sq else _nested_end(segment, i)
+        if end > i:
+            i = end
+            continue
         if ch == "'" and not dq:
             sq = not sq
             i += 1
@@ -627,9 +619,6 @@ def _count_top_level_heredocs(segment):
                 if nl == -1:
                     break
                 i = nl + 1
-                continue
-            if ch == "$" and i + 1 < n and segment[i + 1] == "(":
-                i = _skip_balanced_parens(segment, i + 1)
                 continue
             if ch == "(":
                 i = _skip_balanced_parens(segment, i)
@@ -681,6 +670,11 @@ def split_shell_segments_with_ops(command, *, _heredocs_stripped=False):
             buf.append(command[i + 1])
             i += 2
             continue
+        end = i if in_single else _nested_end(command, i)
+        if end > i:
+            buf.append(command[i:end])
+            i = end
+            continue
         if ch == "'" and not in_double:
             in_single = not in_single
             buf.append(ch)
@@ -692,31 +686,6 @@ def split_shell_segments_with_ops(command, *, _heredocs_stripped=False):
             i += 1
             continue
         if not in_single and not in_double:
-            if ch == "$" and i + 1 < n and command[i + 1] == "(":
-                sub_depth = 1
-                buf.append(ch)
-                buf.append("(")
-                i += 2
-                s_q = False
-                d_q = False
-                while i < n and sub_depth > 0:
-                    c = command[i]
-                    buf.append(c)
-                    if c == "\\" and not s_q and i + 1 < n:
-                        buf.append(command[i + 1])
-                        i += 2
-                        continue
-                    if c == "'" and not d_q:
-                        s_q = not s_q
-                    elif c == '"' and not s_q:
-                        d_q = not d_q
-                    elif not s_q and not d_q:
-                        if c == "(":
-                            sub_depth += 1
-                        elif c == ")":
-                            sub_depth -= 1
-                    i += 1
-                continue
             if ch == "(":
                 prefix_str = "".join(buf)
                 if paren_depth == 0 and _prefix_allows_subshell(prefix_str):
@@ -798,10 +767,10 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
         for seg, is_sub, sep_b, sep_a, sub_neg in segs:
             if is_sub or sub_neg or sep_b in (";", "||", "|", "&", "\n") or sep_a in (";", "||", "|", "&", "\n"):
                 raise ValueError("UNSAFE_FINAL_GATE_SHELL: shell operators (;, ||, |, &, subshells, !) are forbidden in final-gate runs; pass direct argv via 'run -- <cmd>'")
-        texts = [_shell_text(seg[0]) for seg in segs]
-        is_redirected = any(row[1] for row in texts)
+        texts = [_read_shell(seg[0]) for seg in segs]
+        is_redirected = any(row[2] for row in texts)
         if len(segs) == 2:
-            first_toks = _safe_split_tokens(texts[0][0])
+            first_toks = texts[0][1]
             if not (first_toks and first_toks[0] == "cd" and segs[0][3] == "&&"):
                 raise ValueError(
                     "COMPOUND_MULTI_SUITE_FORBIDDEN_IN_FINAL_GATE: only a single 'cd <dir> && <cmd>' prefix is allowed; run each suite separately via 'run -- <cmd>'"
@@ -811,7 +780,7 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
                 raise ValueError("UNSAFE_FINAL_GATE_SHELL: explicit directory path required for 'cd' in final-gate")
             cand = Path(target).expanduser()
             eff_cwd = (cand if cand.is_absolute() else (eff_cwd / cand)).resolve()
-        segment, raw_tokens = segs[-1][0], _safe_split_tokens(texts[-1][0])
+        segment, raw_tokens = segs[-1][0], texts[-1][1]
 
     if not raw_tokens or raw_tokens[0] == "!":
         raise ValueError("UNSAFE_FINAL_GATE_SHELL: negation or empty command forbidden in final-gate runs")
@@ -868,54 +837,80 @@ def _safe_split_tokens(segment):
         return segment.split()
 
 
-# A redirection with its file descriptor, the start of a process substitution, and the pieces of a shell text that a
-# bracket in them does not end.
+# A redirection with its file descriptor, the start of a process substitution, and the pieces of a shell text that are
+# neither in double quotes nor a nested part.
 _REDIRECTION_RE = re.compile(r"&>>?|(\d*)(?:<<<|<<-?|<>|[<>]&-?|>>?\|?|<)")
-_PROCESS_RE = re.compile(r"\d*[<>]\(")
-_PIECE_RE = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|`[^`]*`|[ \t\r\n]+|\d+|[^ \t\r\n\d\\'"`$<>&]+|.""", re.DOTALL)
+_PROCESS_RE = re.compile(r"\d*[<>]\(|=\(")
+_PIECE_RE = re.compile(r"""\\.|'[^']*'|[ \t\r\n]+|\d+|[^ \t\r\n\d\\'"`$<>&]+|.""", re.DOTALL)
+
+# The newline of a line continuation at the end is already gone.
+_CONTINUATION_RE = re.compile(r"\\(?:\n|$)|(\\.)", re.DOTALL)
 
 
-def _shell_text(segment):
-    """The text of a segment that the shell splits into words, and whether it takes a redirection out of it.
+def _double_quoted(text, index):
+    """The index behind the string in double quotes at `index`, and its value. A nested part stays as it is written."""
+    value, end = "", index + 1
+    while end < len(text) and text[end] != '"':
+        start, end = end, _nested_end(text, end)
+        if end == start:
+            end += 2 if text[start] == "\\" else 1
+        piece = text[start:end]
+        value += {"\\\n": "", '\\"': '"', "\\\\": "\\"}.get(piece, piece)
+    return (end + 1, value) if end < len(text) else (index + 1, '"')
 
-    Line continuations go too. A quoted or escaped bracket stays, and digits are a file descriptor only if a word
-    starts with them. `<(...)` is a part of a word, so it stays as a whole or goes with the target of a redirection.
-    `<<` loses only what is attached, because another function reads its content."""
-    out, index, state, is_redirected = [], 0, "blank", False
+
+def _read_shell(segment):
+    """The text of a segment without what only the shell reads, its words, and whether it has a redirection.
+
+    Every reader of a command text uses these words. A nested part, which is `$(...)`, `$((...))`, backticks, `<(...)`,
+    `>(...)` or `=(...)`, is one word with all that is attached to it, so its inner words are never arguments of the
+    outer command. Line continuations go. Digits are a file descriptor only if a word starts with them. A process
+    substitution that is the target of a redirection goes with it. `<<` loses only what is attached, because another
+    function reads its content."""
+    out, words, index, state, is_redirected = [], [], 0, "blank", False
     while index < len(segment):
         operator = _REDIRECTION_RE.match(segment, index)
-        is_process = bool(_PROCESS_RE.match(segment, index))
-        is_redirected = is_redirected or bool(operator)
+        process = _PROCESS_RE.match(segment, index)
+        # `=(...)` is one only in zsh and at the start of a word.
+        is_process = bool(process) and (process[0] != "=(" or state == "blank")
+        is_redirected = is_redirected or bool(operator) or is_process
         if operator and not is_process and (state in ("blank", "closed") or not operator[1]):
             is_attached = operator[0].strip("0123456789-") == "<<"
             state = "target" if is_attached else "closed" if operator[0].endswith("&-") else "operator"
             index = operator.end()
             continue
         # In zsh, `>>(...)` is `>` with a process substitution, so the bracket behind an operator counts too.
-        is_nested = (is_process or segment.startswith("$(", index)
-                     or segment[index] == "(" and state in ("operator", "target"))
-        end = (_skip_balanced_parens(segment, segment.index("(", index)) if is_nested
-               else _PIECE_RE.match(segment, index).end())
-        piece, index = segment[index:end], end
-        if piece.startswith(("$(", "`")) and not piece.startswith("$(("):
-            cut = 2 if piece[0] == "$" else 1
-            piece = piece[:cut] + _shell_text(piece[cut:-1])[0] + piece[-1] if len(piece) > cut else piece
-        elif piece[0] in '\\"':
-            # A line continuation, also in quotes. The newline of one at the end is already gone.
-            piece = re.sub(r"\\(?:\n|$)|(\\.)", r"\1", piece, flags=re.DOTALL)
-        if not piece.strip(" \t\r\n"):  # Shells and shlex split at no other blank, such as a no-break space.
+        is_process = is_process or segment[index] == "(" and state in ("operator", "target")
+        end = _skip_balanced_parens(segment, segment.index("(", index)) if is_process else _nested_end(segment, index)
+        if end > index:
+            piece = value = segment[index:end]
+            if not is_process and not piece.startswith("$(("):
+                cut = 2 if piece[0] == "$" else 1
+                piece = piece[:cut] + _read_shell(piece[cut:-1])[0] + piece[-1]
+        elif segment[index] == '"':
+            end, value = _double_quoted(segment, index)
+            piece = _CONTINUATION_RE.sub(r"\1", segment[index:end])
+        else:
+            end = _PIECE_RE.match(segment, index).end()
+            piece = value = segment[index:end]
+            if piece[0] == "\\":
+                piece = _CONTINUATION_RE.sub(r"\1", piece)
+                value = piece[1:]
+            elif piece[0] == "'" and len(piece) > 1:
+                value = piece[1:-1]
+        index = end
+        if not piece.strip(" \t\r\n"):  # Shells split at no other blank, such as a no-break space.
             state = "blank" if piece and state != "operator" else state
         elif state in ("operator", "target"):
             state = "target"
+        elif state == "word":
+            out[-1] += piece
+            words[-1] += value
         else:
-            out.append(piece if state == "word" or not out else " " + piece)
+            out.append(piece)
+            words.append(value)
             state = "word"
-    return "".join(out), is_redirected
-
-
-def _shell_words(segment):
-    """The words that the shell makes of a segment. Every reader of a command text uses them."""
-    return _safe_split_tokens(_shell_text(segment)[0])
+    return " ".join(out), words, is_redirected
 
 
 def _strip_shell_grammar(tokens):
@@ -949,21 +944,9 @@ def _working_directory(start, tokens):
     words = _executable_words(tokens)
     if words and Path(words[0]).name in ("git", "make", "pnpm"):
         for option, value in zip(words[1:], words[2:]):
-            if option in ("-C", "--dir"):
+            if option in ("-C", "--dir") and not _NESTED_RE.search(value):
                 return (start / Path(value).expanduser()).resolve()
     return start
-
-
-def _join_substitutions(tokens):
-    """Undo the split of an unquoted `$(a b)` or of backticks, so that it stays one word."""
-    out = []
-    for token in tokens:
-        last = out[-1] if out else ""
-        if ("$(" in last and last.count("(") > last.count(")")) or last.count("`") % 2:
-            out[-1] = f"{last} {token}"
-        else:
-            out.append(token)
-    return out
 
 
 def _literal_path(word, base):
@@ -1018,7 +1001,7 @@ class PushTrace:
 
     def segment(self, segment):
         """Record a push or an exported GIT_DIR. Returns the directory and GIT_DIR that a nested shell inherits."""
-        tokens = _strip_shell_grammar(_join_substitutions(_shell_words(segment)))
+        tokens = _strip_shell_grammar(_read_shell(segment)[1])
         directory, env, words, aborted = invocation_error.peel_command_wrappers(tokens, cur_cwd=self.directory)
         if directory != self.directory:
             directory = _literal_path(str(directory), None)
@@ -1127,7 +1110,7 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
         for sub in _extract_command_substitutions(seg):
             nested(sub, possible_cwds, trace and trace.enter())
 
-        tokens = _strip_shell_grammar(_shell_words(seg))
+        tokens = _strip_shell_grammar(_read_shell(seg)[1])
         if not tokens:
             prev_was_cd = False
             continue
@@ -1152,7 +1135,8 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
                     cur_cwd = (cand if cand.is_absolute() else (prev_cwd / cand)).resolve()
             possible_cwds = list(dict.fromkeys([cur_cwd, prev_cwd]))
             results.append((tuple(possible_cwds), seg, tokens, {}, ""))
-            prev_was_cd = True
+            # Only the shell knows what a nested part prints, so the directory before it stays a candidate.
+            prev_was_cd = not any(_NESTED_RE.search(token) for token in tokens)
             continue
 
         if tokens[0] == "popd":
@@ -2059,14 +2043,17 @@ Decision = namedtuple("Decision", "tier framework target_count hint heavy_reason
 
 def _command_text(raw_segment):
     """The text of the command that a segment runs, without what only the shell reads, and whether that was a redirection."""
-    text, is_redirected = _shell_text(raw_segment)
+    text, _, is_redirected = _read_shell(raw_segment)
     return _OUTER_GRAMMAR_RE.sub("", text), is_redirected
 
 
 def decide_segment(raw_segment, tokens, policy):
     """The one decision about a command for hook, check, run, unlock, failure capture and correction."""
     (text, is_redirected), words = _command_text(raw_segment), _executable_words(tokens)
-    tier, framework, count, hint = classify_segment(text, tokens, policy, (raw_segment,))
+    # A pattern can also be written for the words that shlex makes of a nested part or a line continuation.
+    split = invocation_error.peel_command_wrappers(_strip_shell_grammar(_safe_split_tokens(raw_segment)))[2]
+    written = (raw_segment, " ".join(split))
+    tier, framework, count, hint = classify_segment(text, tokens, policy, written)
     decided = Decision(tier, framework, count, hint, None, VERIFICATION)
     # `run` decides about its inner command itself, so a pattern must not match that text here.
     if not tokens or _is_managed_cli(words):
@@ -2080,11 +2067,16 @@ def decide_segment(raw_segment, tokens, policy):
     if heavy.reason is None:
         return decided
     joined = " ".join(tokens)
-    tier, framework, count, hint = classify_segment(text, words, policy, (raw_segment, joined))
+    tier, framework, count, hint = classify_segment(text, words, policy, (*written, joined))
+    # The flags of a custom runner can stand in front of the executable. A detector is no reason for the higher tier,
+    # because it takes the value of an option for an action.
+    if (decided.framework.startswith("custom:") and framework != "policy-allow"
+            and TIER_RANK[decided.tier] > TIER_RANK[tier]):
+        tier, framework, count, hint = decided[:4]
     # A tier pattern is no proof of a test, and neither is a file name that only contains the word.
     plain = dict(policy, allowCommands=[], repoWidePatterns=[], taskFullPatterns=[], focusedPatterns=[])
     # The name of a log is no proof either, and a managed run of the same command would not see it.
-    detected, detector, _, _ = classify_segment(text, words, plain, (joined,) if is_redirected else (raw_segment, joined))
+    detected, detector, _, _ = classify_segment(text, words, plain, (joined,) if is_redirected else (*written, joined))
     is_test = detected != "non-test" and detector != "test-script"
     if heavy.xcode:
         # The detector above also takes the value of an option for an action.
@@ -2124,7 +2116,7 @@ def _managed_arguments(raw_segment, suite_key, root, cwd, start):
     text, _ = _command_text(raw_segment)
     # What the shell still expands would be quoted below. In double quotes, that is only `$` and a backtick.
     unquoted = re.sub(r"""\\.|'[^']*'|"((?:\\.|[^"\\])*)\"""", lambda found: re.sub(r"\\.|[^$`]", "", found[1] or ""), text)
-    words = _strip_shell_grammar(_safe_split_tokens(text))
+    words = _strip_shell_grammar(_read_shell(raw_segment)[1])
     for directory in () if re.search(r"""[$`*?\[~{(#'"]""", unquoted) else (cwd, start):
         try:
             spec = parse_final_gate_invocation(None, words, directory)
@@ -2434,6 +2426,7 @@ def _strip_unquoted_shell_comments(text):
 
 def _segment_mutates_state_file(raw_seg, tokens, *, heredoc_body="", seg_cwd=None, state_file=None):
     """Return True iff raw_seg/tokens performs an output redirection or mutating operation targeting t3-workflow-state.json."""
+    # `_read_shell` removes redirections, and here they are what counts, also those in a nested part.
     try:
         lexer = shlex.shlex(_strip_unquoted_shell_comments(raw_seg), posix=True, punctuation_chars="><|&")
         lexer.whitespace_split = True
@@ -2537,7 +2530,7 @@ def _segment_mutates_state_file(raw_seg, tokens, *, heredoc_body="", seg_cwd=Non
         for line in heredoc_body.splitlines():
             line_s = line.strip()
             if line_s and "t3-workflow-state.json" in line_s:
-                ltoks = _strip_shell_grammar(_shell_words(line_s))
+                ltoks = _strip_shell_grammar(_read_shell(line_s)[1])
                 if _segment_mutates_state_file(line_s, ltoks):
                     return True
     return False

@@ -515,6 +515,15 @@ class WrappedCommands(support.GateFixture, unittest.TestCase):
         gate = support.read_gate(self.host_wt)
         self.assertEqual((len(gate["verifiedFullRuns"]), gate.get("buildRuns", [])), (1, []))
 
+    def test_flag_of_a_runner_in_front_of_the_executable_needs_repo_wide(self):
+        """C2: the managed run asks for the same tier as the hook."""
+        self.user_policy(customRunners=[{"name": "app", "commandPattern": "xcodebuild archive",
+                                         "repoWideFlags": ["--toolchain"], "defaultWithoutFocus": "task-full"}])
+        self.ok(self.override())
+        command = "xcrun --sdk macosx --toolchain swift xcodebuild archive"
+        self.assertEqual(self.check(command)["code"], "REPO_WIDE_FORBIDDEN_EVEN_IN_FINAL_GATE")
+        self.assertEqual((self.tg("run", "--command", command).returncode, self.xcode_log.exists()), (42, False))
+
     def test_release_test_needs_repo_wide(self):
         command = "command -- xcodebuild test -configuration Release"
         self.ok(self.override())
@@ -637,6 +646,8 @@ class ReadingKeys(unittest.TestCase):
         ("^CI=1 xcodebuild archive$", "CI=1 xcodebuild archive>log 2>&1", "CI=1 xcodebuild archive", "build"),
         # The arguments from the executable on.
         ("^xcodebuild archive$", "xcrun --sdk macosx xcodebuild archive", None, "build"),
+        # The words without quotes, also behind a line continuation.
+        ("^xcodebuild archive -scheme A B \\n -quiet$", "CI=1 xcodebuild archive -scheme 'A B' \\\n -quiet", None, "build"),
     )
 
     def test_a_pattern_of_each_list_matches_each_text(self):
@@ -656,6 +667,83 @@ class ReadingKeys(unittest.TestCase):
                     self.assertEqual(expected[1:], (tier, "verification" if is_runner else kind))
                     self.assertEqual(self.hook(command)["framework"], framework)
                     self.assert_reading(command, expected)
+
+    # C1: every form of a nested part, and inner words that would change the command as its own arguments.
+    NESTED = ("$({})", '"$({})"', "`{}`", "<({})", ">({})")
+    INNER = ("./gen -version 2", "cat test settings.xcconfig", "./gen -configuration Release x", "./gen archive x",
+             "./gen 'a -version b' x", './gen ")" -version x', "./gen '(' test x", './gen "a -version \'b" x',
+             "./gen a; echo -version x", "cat <<'E'\nit's -version ) test x\nE\n")
+    # As an argument, attached to one and alone.
+    PLACES = ("-xcconfig {}", "-xcconfig={}x", "A=a{}b -scheme App", "{}")
+
+    def test_inner_words_are_no_arguments_of_a_build(self):
+        """C1: an archive stays a build and nothing else, and what is free without the nested part stays free."""
+        forms = [form.format(inner) for form in self.NESTED for inner in self.INNER] + ["$((1 + (2) * 3))"]
+        for place in self.PLACES:
+            for nested in forms:
+                command = "xcodebuild archive " + place.format(nested)
+                with self.subTest(command=command):
+                    self.assert_reading(command, (self.hook(command)["suiteKey"], "task-full", "build"))
+                    self.assertIn(" run -- <the same command>. For one build", self.hook(command)["hint"])
+                command = "xcodebuild build -scheme App " + place.format(nested)
+                with self.subTest(command=command):
+                    self.assertEqual(self.hook(command)["code"], "ALLOWED_NON_TEST")
+
+    def test_a_nested_part_is_one_word(self):
+        """C1: with all that is attached to it. The command behind it is still found."""
+        for text, words in (
+            ('-a=$(gen a "b )")x\\ y -z', ['-a=$(gen a "b )")x y', "-z"]), ('"$(gen "a b" -c) d"e f', ['$(gen "a b" -c) de', "f"]),
+            ('"\\"`gen "a b"` c" d', ['"`gen "a b"` c', "d"]), ("a$((1 + (2)))b 'c d'>(tee a b) e", ["a$((1 + (2)))b", "c d>(tee a b)", "e"]),
+            ("$(gen a # don't )\n) b", ["$(gen a # don't )\n)", "b"]), ('$(gen "$(gen ")" a)" b) c', ['$(gen "$(gen ")" a)" b)', "c"]),
+            ("=(gen a b) c", ["=(gen a b)", "c"]), ("'$(a b)' \\$x \\`c", ["$(a b)", "$x", "`c"]),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(test_gate.expand_commands("echo " + text, os.getcwd())[-1][2], ["echo", *words])
+        for nested in ("\"$(cat <<'E'\nit's )\nE\n)\"", '"$(gen "a;b" `c|d`)"', "`gen a; gen b`"):
+            with self.subTest(nested=nested):
+                self.assertEqual(self.hook(f"git commit -m {nested} && xcodebuild archive")["tier"], "task-full")
+
+    def test_a_printed_directory_does_not_hide_the_start(self):
+        """C1: `..` in a nested part leads nowhere, because only the shell knows what the part prints."""
+        for nested in ("$(cat ../../dir x)", '"$(cat ../../dir x)"'):
+            for command in (f"cd {nested} && xcodebuild archive", f"make -C {nested} test"):
+                with self.subTest(command=command):
+                    self.assertIn(Path.cwd().resolve(), test_gate.expand_commands(command, os.getcwd())[-1][0])
+
+    FRONT, BEHIND = "xcrun --sdk macosx --toolchain {} xcodebuild archive", "xcrun --sdk macosx xcodebuild archive --toolchain {}"
+
+    def test_custom_runner_keeps_the_tier_of_its_flags(self):
+        """C2: a flag counts in front of the executable as behind it."""
+        for kind, default, tier, hint in (
+            ("repoWideFlags", "task-full", "repo-wide", "invoked with repo-wide flag"),
+            ("taskFullFlags", "focused", "task-full", "invoked in task-full mode"),
+            ("focusFlags", "focused", "task-full", "has 4 focus targets"),
+            ("focusFlags", "repo-wide", "repo-wide", "Pass a focus flag"),
+        ):
+            for form in (self.FRONT, self.BEHIND):
+                command = form.format("a" if default == "repo-wide" else "a,b,c,d")
+                if default == "repo-wide" and form == self.BEHIND:
+                    tier, hint = "task-full", ""  # The focus is known in both readings.
+                with self.subTest(kind=kind, default=default, command=command):
+                    runner = {"name": "app", "commandPattern": "xcodebuild archive", kind: ["--toolchain"], "defaultWithoutFocus": default}
+                    self.ctx["policy"] = policy(customRunners=[runner])
+                    hook = self.hook(command)
+                    self.assertEqual((hook["tier"], hook["framework"]), (tier, "custom:app"))
+                    self.assertIn(hint, hook["hint"])
+                    self.assert_reading(command, self.managed(command))
+                    self.ctx["policy"] = policy(customRunners=[runner], allowCommands=["^xcodebuild archive"])
+                    self.assertEqual(self.hook(command)["framework"], "policy-allow")
+                    self.assertEqual(self.managed(command)[1], "non-test")
+
+    def test_detectors_do_not_raise_the_tier_of_a_build(self):
+        """C2: control. In front of the executable they take the value of an option for an action."""
+        command = "xcrun --sdk macosx xcodebuild archive -scheme test"
+        runner = {"name": "app", "commandPattern": "xcodebuild archive", "defaultWithoutFocus": "task-full"}
+        for lists in ({}, {"customRunners": [runner]}, {"taskFullPatterns": ["archive"]}):
+            with self.subTest(lists=lists):
+                self.ctx["policy"] = policy(**lists)
+                self.assertEqual(self.hook(command)["tier"], "task-full")
+                self.assert_reading(command, self.managed(command))
 
     def test_other_words_are_other_suites(self):
         """C1, C2: control. The keys above are equal because the commands are, not because the reader drops words."""
@@ -767,6 +855,17 @@ class RecordedByHand(support.GateFixture, unittest.TestCase):
             with self.subTest(command=command):
                 support.seed_gate(self.host_wt, pendingFailureDiagnosis=None)
                 self.assertEqual(self.record(command + ">b.log"), (self.key(command), "build"))
+
+    def test_nested_part_keeps_key_and_kind(self):
+        """C1: both texts of the review. `run` refuses them, because only a shell can start them."""
+        self.ok(self.override())
+        for command in ("xcodebuild archive -xcconfig <(./generate-xcconfig -version 2)",
+                        "xcodebuild archive -xcconfig <(cat test settings.xcconfig)"):
+            with self.subTest(command=command):
+                run = self.tg("run", "--command", command)
+                self.assertEqual((run.returncode, self.xcode_log.exists()), (42, False))
+                support.seed_gate(self.host_wt, pendingFailureDiagnosis=None)
+                self.assertEqual(self.record(command), (self.key(command), "build"))
 
     def test_gate_accepts_the_settled_failure(self):
         self.record("xcodebuild archive | tee log")
