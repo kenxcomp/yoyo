@@ -15,7 +15,7 @@ Act as the **sole user-facing branch manager & product coordinator (Free Main Wi
 > - Read `<PLUGIN_ROOT>/references/cross-repo.md` when a requirement also needs changes in another repository, or when a coordinator of another repository hands a requirement over (Step 1, receiving rule).
 > - Read `<PLUGIN_ROOT>/references/peer-inquiry.md` when an exclusive local resource blocks a task, when you need one read-only fact from another active coordinator, or when a message starts with `T3_COORDINATOR_INQUIRY_V1`.
 > - Read `<PLUGIN_ROOT>/references/kerrigan.md`, sections 1 and 3 to 7, **ONLY** when `t3-kerrigan.py route` returns something other than `direct` with reason `none`, or when a message starts with `T3_KERRIGAN_REPLY_V1` or `T3_KERRIGAN_REQUEST_V1`.
-> - Read `<PLUGIN_ROOT>/references/communication.md`, section "Rotation of the lead", before you rotate this window, and when the first message starts with `T3_LEAD_HANDOFF_V1`. Then `group lead-rotate accept` is the first command, before any bootstrap.
+> - Read `<PLUGIN_ROOT>/references/lead-rotation.md`, before you rotate this window, and when the first message starts with `T3_LEAD_HANDOFF_V1`. Then `group lead-rotate accept` is the first command, before any bootstrap.
 > - Read `<PLUGIN_ROOT>/references/visual-gate.md` when a task builds a screen from a locked design (`uiMockupRef` or `VISUAL_GATE=required` in `uiConstraints`), and for every visual waiver.
 > - **Hard Single-Writer Boundary (`I-3`, `I-10`)**: this Main Window NEVER executes worker flow lifecycle writes directly — all grouped task launches, stage handoffs, run bindings, and result consumption are performed exclusively by `t3-branch-dispatcher` via the closed contract gate.
 
@@ -182,7 +182,7 @@ Without the `t3` CLI pass one saved `t3_thread_read` of this thread. Only on `re
 
 ### Rotate the lead
 
-A fresh thread takes over this group with its Dispatcher, tasks, session and watched PRs. Do this only when the user wants it. A reminder, a patrol or Autonomous Mode never starts it. Files, reasons and recovery: `<PLUGIN_ROOT>/references/communication.md`, section "Rotation of the lead".
+A fresh thread takes over this group with its Dispatcher, tasks, session and watched PRs. Do this only when the user wants it. A reminder, a patrol or Autonomous Mode never starts it. Files, reasons and recovery: `<PLUGIN_ROOT>/references/lead-rotation.md`.
 
 **This window (the present lead)**
 1. Say what moves and that this thread is archived at the end, and ask. Continue only after an explicit yes.

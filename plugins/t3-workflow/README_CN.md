@@ -199,7 +199,7 @@ python3 -B scripts/t3-flow.py wip inspect
 - **任何时刻只有一个主持线程。** 新线程接受之前，仍由旧线程主持。新线程如果没有启动，一切保持原样，也可以取消。
 - **不会悄悄丢失内容。** 新线程会读取旧线程里后来收到的消息，执行其中的指令前先问你。只有旧线程空闲且全部内容都已移交，才会归档它。无法完成的步骤会告诉你。
 
-详见[轮换说明](references/communication.md#rotation-of-the-lead)。
+详见[轮换说明](references/lead-rotation.md)。
 
 ### Kerrigan：一个线程对接所有统筹线程
 

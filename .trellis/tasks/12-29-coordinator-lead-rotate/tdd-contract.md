@@ -154,7 +154,7 @@ The document test looks for these names and for nothing else in the wording:
 
 - `skills/t3-branch-coordinator/SKILL.md`: `group lead-turn` in step 4 before the Kerrigan `route` or directly next to it, `leadRefreshDue`, `lead-rotate prepare`, `lead-rotate accept`, `lead-rotate cancel`, `lead-rotate status`, `lead-rotate finish`, `T3_LEAD_HANDOFF_V1`. The line with `accept` stands before the first `group bootstrap` command.
 - `skills/t3-autonomous-mode/SKILL.md` and `references/autonomous-mode-protocol.md`: `--lead` in the grouped session writes. The first `text` block of section 3B in the protocol has `--lead` in each of them. The protocol names `enabled: false` for `rebind`.
-- `references/communication.md`: `lead-rotate`, `lead-turn`, `leadContinuity`. `references/sidebar.md`: `lead-rotate`.
+- `references/communication.md`: `lead-rotate`, `lead-turn`, `leadContinuity`, with a pointer to `references/lead-rotation.md`, which holds the details. The first file is read by every coordinator and has a size budget (`benchmarks/test_replay.py`). `references/sidebar.md`: `lead-rotate`.
 - `README.md` and `README_CN.md` of the plugin: `lead-rotate`.
 
 ## 5. Test IDs
@@ -199,6 +199,7 @@ New behavior, Red on the contract commit. IDs are `<module>.<class>.<method>`. O
 `test_lead_rotate_races.Transfer` (LR-04)
 - `test_two_accepts_have_one_winner`
 - `test_accept_against_cancel`
+- `test_role_that_appears_under_the_lock_is_refused` (guard D5)
 
 `test_lead_rotate_races.LateWrites` (LR-06)
 - `test_takeover_and_close_with_a_stuck_rotation` (guard D4)

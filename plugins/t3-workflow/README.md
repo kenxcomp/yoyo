@@ -199,7 +199,7 @@ A coordinator thread that has led for many turns gets slow and forgets details. 
 - **One lead at every moment.** The old thread leads until the new one has accepted. If the new thread never starts, nothing has changed, and you can cancel.
 - **Nothing is dropped silently.** The new thread reads what arrived in the old one and asks you before it follows an instruction from there. It archives the old thread only when that thread is idle and everything has moved. A step that cannot be done is shown to you.
 
-See the [rotation reference](references/communication.md#rotation-of-the-lead).
+See the [rotation reference](references/lead-rotation.md).
 
 ### Kerrigan: one thread for all coordinators
 
