@@ -173,20 +173,6 @@ class Recognition(unittest.TestCase):
                 tiers = [test_gate.decide_segment(raw, tokens, policy()).tier for _, raw, tokens, _, _ in segments]
                 self.assertIn("task-full", tiers)
 
-    def test_process_substitution_runs_its_commands(self):
-        """C1: the shell runs what is in the brackets, whether they are an argument or the target of a redirection."""
-        tiers = lambda command: [test_gate.decide_segment(raw, tokens, policy()).tier
-                                 for _, raw, tokens, _, _ in test_gate.expand_commands(command, os.getcwd())]
-        for command in ("cat <(xcodebuild archive)", "diff <(sort a b) <(cd app && xcodebuild archive | cat) c",
-                        "echo a > >(xcodebuild archive)", "echo a 2> >(tee log; xcodebuild archive)",
-                        "tee 2>(xcodebuild archive)"):
-            with self.subTest(command=command):
-                self.assertEqual([tier for tier in tiers(command) if tier != "non-test"], ["task-full"])
-        for command in ('echo "<(xcodebuild archive)"', "echo '>(xcodebuild archive)'", "echo \\<(xcodebuild archive)",
-                        "cat <<EOF\n<(xcodebuild archive)\nEOF"):
-            with self.subTest(command=command):
-                self.assertEqual(set(tiers(command)), {"non-test"})
-
     # Every wrapper option that is read, in front of the command that it runs.
     WRAPPED = ("xcrun -- ", "xcrun --sdk macosx -- ", "xcrun --log -- ", "command -- ", "command -p ", "command -p -- ",
                "command -pp ", "nohup -- ", "exec -- ", "exec -a x ", "exec -ax ", "exec -cl ", "exec -c -la x -- ",

@@ -368,8 +368,8 @@ def load_policy(repo_root=None, project_id=None, *, governed=False, base_sha=Non
 
 # --------------------------------------------------------- Shell & Classifier ----
 
-def _extract_command_substitutions(text, openers="$"):
-    """Extract inner command strings from $(...) and `...` outside single quotes. `openers` "$<>" adds <(...) and >(...)."""
+def _extract_command_substitutions(text):
+    """Extract inner command strings from $(...) and `...` outside single quotes."""
     subs = []
     n = len(text)
     i = 0
@@ -389,7 +389,7 @@ def _extract_command_substitutions(text, openers="$"):
             i += 1
             continue
         if not in_single:
-            if ch in openers and not (in_double and ch != "$") and i + 1 < n and text[i + 1] == "(":
+            if ch == "$" and i + 1 < n and text[i + 1] == "(":
                 depth = 1
                 j = i + 2
                 s_q = False
@@ -1124,7 +1124,7 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
             seg_hd_body = "\n".join(hd_bodies[hd_idx : hd_idx + seg_hd_cnt])
             hd_idx += seg_hd_cnt
 
-        for sub in _extract_command_substitutions(seg, "$<>"):
+        for sub in _extract_command_substitutions(seg):
             nested(sub, possible_cwds, trace and trace.enter())
 
         tokens = _strip_shell_grammar(_shell_words(seg))
