@@ -466,9 +466,12 @@ def run_result(args, *, root=None, system=None, checkpoint=None):
         send()
         print(encode(value), flush=True)
 
+    def is_decision(report):
+        return isinstance(report[0], dict) and report[0].get("event") == "decision.required"
+
     return pause_fence.run_report(root, request=args.request, slot=_pause_slot(root, args, current),
                                   publish=lambda: worker(root, args, head, current), emit=emit,
-                                  system=system, checkpoint=checkpoint)[0]
+                                  is_decision=is_decision, system=system, checkpoint=checkpoint)[0]
 
 
 def delegate_selection(settings, batch, role):

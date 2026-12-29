@@ -17,7 +17,12 @@ CANCEL_SECONDS = 6.0
 TERM_SECONDS = 2.0
 KILL_SECONDS = 1.0
 POLL_SECONDS = 0.05
+# What a wait for somebody else leaves of the time limit for the own write.
+CLOSE_SECONDS = 1.0
 CANCELLED_HISTORY = 20
+# `cancel.leaseRevision` of an intent that names no lease. Every issued lease has a higher revision. A null names a
+# lease of an older version, which has no revision.
+NO_LEASE = 0
 
 NEWER_STATE, DECISION_REQUIRED, OPERATOR_ABORT = "newer-state", "decision-required", "operator-abort"
 
@@ -112,8 +117,11 @@ class Gate:
                 raise Expired("the state lock is busy") from None
             raise
 
-    def observe(self, run, members=()):
+    def observe(self, run, members=None):
+        """Observe the run. By default with the members of its intent, which prove a group without its leader."""
         self.require_time()
+        if members is None:
+            members = _members(run) if run.get("cancel") else ()
         return process_identity.observe(run, members=members, system=self.system, timeout=self.remaining())
 
 
@@ -196,8 +204,8 @@ def close_run(cwd, run_id, *, seconds=CANCEL_SECONDS, system=None, checkpoint=No
                 return _is_cancelled(stored, run_id)
             if not run.get("cancel"):
                 return False
-            if close_after is None and gate.observe(run, _members(run)).group_ended:
-                close_after = gate.system.monotonic() + grace
+            if close_after is None and gate.observe(run).group_ended:
+                close_after = min(gate.system.monotonic() + grace, gate.deadline - CLOSE_SECONDS)
             if close_after is not None and gate.system.monotonic() >= close_after:
                 return _close(gate, run_id, outcome)
             gate.pause()
@@ -210,17 +218,22 @@ def _members(run):
     return tuple((row["pid"], row["start"]) for row in run["cancel"]["members"])
 
 
-def _write_intent(gate, run_id, reason, members):
-    """Commit the intent, or accept the one that is already there. None if the run has ended in the meantime."""
+def _write_intent(gate, run_id, reason, members, lease):
+    """Commit the intent, or accept the one that is already there. None if the run has ended in the meantime.
+
+    `lease` is the one that an abort has found at its start. The stored one can be newer and is not read here."""
     from policy.test_gate import now_utc
 
     def change(stored):
         run = _active(stored, run_id)
         if run is None or run.get("cancel"):
             return None
-        source = stored.get("lease") or {} if reason == OPERATOR_ABORT else run
+        if reason == OPERATOR_ABORT:
+            lease_revision = lease.get("issuedRevision") if lease else NO_LEASE
+        else:
+            lease_revision = run.get("issuedRevision")
         run["cancel"] = {"operationId": str(uuid4()), "reason": reason, "requestedAt": now_utc(),
-                         "leaseRevision": source.get("issuedRevision"),
+                         "leaseRevision": lease_revision,
                          "members": [{"pid": pid, "start": start} for pid, start in members]}
         return run["cancel"]["operationId"]
 
@@ -270,10 +283,11 @@ def _escalate(gate, run, is_own):
     return INCOMPLETE, "the run could not be closed"
 
 
-def _cancel(gate, run_id, reason):
+def _cancel(gate, run_id, reason, start):
     is_own = False
     while True:
         stored = gate.read() or {}
+        start = start or stored
         run = _active(stored, run_id)
         if run is None:
             return ((CANCELLED, "the run was cancelled") if _is_cancelled(stored, run_id)
@@ -284,7 +298,7 @@ def _cancel(gate, run_id, reason):
         gate.checkpoint("observed")
         gate.waits_for = seen.reason if seen.is_pending else None
         if seen.status == OWNED_LIVE:
-            is_own = _write_intent(gate, run_id, reason, seen.members) is not None
+            is_own = _write_intent(gate, run_id, reason, seen.members, start.get("lease")) is not None
             if is_own:
                 gate.checkpoint("intent-written")
         elif seen.status == PROVEN_GONE:
@@ -298,12 +312,15 @@ def _cancel(gate, run_id, reason):
             gate.pause()
 
 
-def cancel_run(cwd, run_id, reason, *, seconds=CANCEL_SECONDS, system=None, checkpoint=None):
-    """End one recorded run. Returns {"status", "runId", "reason"} and never raises for a refusal."""
+def cancel_run(cwd, run_id, reason, *, start=None, seconds=CANCEL_SECONDS, system=None, checkpoint=None):
+    """End one recorded run. Returns {"status", "runId", "reason"} and never raises for a refusal.
+
+    `start` is the testGate on which an OPERATOR_ABORT was decided, by default the one that this call reads first. The
+    abort revokes the lease in it and no later one. Other reasons go by the run."""
     gate = None
     try:
         gate = Gate(cwd, seconds, system, checkpoint)
-        status, text = _cancel(gate, run_id, reason)
+        status, text = _cancel(gate, run_id, reason, start)
     except (ValueError, OSError) as exc:
         waits_for = gate and gate.waits_for
         status, text = (RETAINED, waits_for) if waits_for else (INCOMPLETE, str(exc) or type(exc).__name__)

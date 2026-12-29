@@ -285,7 +285,8 @@ def cmd_run(args, *, system=None, checkpoint=None):
             final_spec["cwd"], target_wt, final_spec["argv"], env_overrides=final_spec["env_overrides"]
         )
         # The evidence belongs to the executed command, also when a leading `cd` was the segment that was reported.
-        decision = test_gate.decide_segment(cmd_str, final_spec["argv"], ctx["policy"], exec_argv=final_spec["exec_argv"])
+        decision = test_gate.decide_segment(final_spec["segment"], final_spec["argv"], ctx["policy"],
+                                            exec_argv=final_spec["exec_argv"])
         evidence = {"evidence_kind": decision.evidence_kind, "heavy_reason": decision.heavy_reason}
         if decision.evidence_kind == build_evidence.BUILD:
             metrics = None

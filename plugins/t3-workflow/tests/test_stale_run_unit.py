@@ -1,4 +1,7 @@
 """Lease rules, time limits, platform parsers, pause slots and the size and schema of the cancellation modules."""
+import argparse
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -17,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 from communication import continuation, group_store
 from policy import pause_fence, process_identity, stale_run, test_gate
 from policy.process_identity import OWNED_LIVE, PROVEN_GONE, Observation, Process
+import stale_run_support as support
 
 HEAD, OTHER = "a" * 40, "b" * 40
 PAUSE = dict(state="actionable", request="r", slot=dict(kind="ungrouped", receipt="c"), holderPid=7, holderStart="own",
@@ -35,9 +39,27 @@ class Clock(process_identity.System):
 
     def __init__(self, processes=None, identities=None):
         self.now, self.processes, self.identities = 100.0, processes, identities or {}
+        self.signals = []
 
     def own_pid(self):
         return 1000
+
+    def own_pgid(self):
+        return 1000
+
+    def own_uid(self):
+        return 501
+
+    def boot_time(self):
+        return 0.0
+
+    def session(self, pid):
+        return self.processes[pid].pgid if pid in self.processes else None
+
+    def killpg(self, pgid, signum):
+        """The whole group ends at once."""
+        self.signals.append((pgid, signum))
+        self.processes = {pid: process for pid, process in self.processes.items() if process.pgid != pgid}
 
     def monotonic(self):
         return self.now
@@ -110,6 +132,12 @@ class LeaseRules(unittest.TestCase):
                 else:
                     found = stale_run.older_run(run, HEAD, **options)
                     self.assertEqual(found, stale_run.OlderRun(run) if answer else None)
+
+
+def processes(**others):
+    """This process and `others`, which are named p<PID>=(pgid, uid)."""
+    return {1000: Process(1, 1000, 501, "S"),
+            **{int(name[1:]): Process(1, pgid, uid, "S") for name, (pgid, uid) in others.items()}}
 
 
 class GateFixture(unittest.TestCase):
@@ -199,6 +227,20 @@ class TimeLimits(GateFixture):
                 self.assertIsNone(self.stored["lease"])
 
 
+    def test_grace_ends_before_the_limit(self):
+        """C8: a group that ends late in the limit is still closed."""
+        intent = dict(operationId="o", reason=stale_run.NEWER_STATE, requestedAt="t", leaseRevision=5, members=[])
+        for ended_at, closed_at in ((0, 2), (3.5, 5), (5.5, 5.5)):
+            with self.subTest(ended_at=ended_at):
+                self.stored = dict(revision=5, lease=None, activeRun=run_record(cancel=intent))
+                began = self.clock.now
+                observe = lambda run, **options: GONE if self.clock.now >= began + ended_at else LIVE
+                with mock.patch.object(process_identity, "observe", observe):
+                    self.assertTrue(stale_run.close_run(self.repo, "run", system=self.clock, grace=2.0))
+                self.assertIsNone(self.stored["activeRun"])
+                self.assertAlmostEqual(self.clock.now - began, closed_at, delta=2 * stale_run.POLL_SECONDS)
+
+
 class Pauses(GateFixture):
     def finish(self, **options):
         return pause_fence.finish_pause(self.repo, system=self.clock, **options)["status"]
@@ -258,6 +300,65 @@ class Pauses(GateFixture):
         self.assertEqual(len(lines), 1)
         self.assertRegex(lines[0], r"^\[T3_PAUSE\] .*cannot be created.*abort-run --kill")
         self.assertNotIn("pause", self.stored)
+
+
+    def test_holder_id_of_another_user(self):
+        """C7: the pause of a dead reporter ends, although its ID belongs to a process of another user now."""
+        self.clock.processes = processes(p7=(7, 0))
+        self.stored = dict(revision=9, lease=dict(headSha=HEAD, issuedRevision=5), activeRun=None, pause=PAUSE)
+        self.assertEqual(self.finish(), "finished")
+        self.assertIsNone(self.stored["lease"])
+        self.assertNotIn("pause", self.stored)
+
+    def test_replay_finishes_the_pause_of_a_dead_worker(self):
+        """C5: a repeated decision opens nothing, but recovers the pause that its first process has left."""
+        flow = support.load_script("t3-flow.py")
+        decision, other = dict(event="decision.required", summary="x"), dict(event="stage.completed")
+        for event, issued, holder, pause_ends, lease_ends in (
+            (decision, 5, None, True, True), (decision, 6, None, True, False), (decision, 5, "own", False, False),
+            (other, 5, None, False, False), ("published", 5, None, False, False),
+        ):
+            with self.subTest(event=event, issued=issued, holder=holder):
+                lease = dict(headSha=HEAD, issuedRevision=issued)
+                self.stored = dict(revision=9, lease=lease, activeRun=None, pause=PAUSE)
+                self.clock.processes = processes(**({"p7": (7, 501)} if holder else {}))
+                self.clock.identities = {7: holder}
+                order, out = [], io.StringIO()
+                args = argparse.Namespace(request="r", incident="-", receipt_id="result-r", pr_published=False)
+                with mock.patch.object(flow.state, "snapshot", return_value=(HEAD, {})), \
+                        mock.patch.object(flow, "worker", return_value=(event, lambda: order.append("wake"))), \
+                        contextlib.redirect_stdout(out):
+                    value = flow.run_result(args, root=self.repo, system=self.clock, checkpoint=order.append)
+                self.assertEqual((value, out.getvalue()), (event, flow.encode(event) + "\n"))
+                self.assertEqual(order[:3], ["published", "wake", "emitted"])
+                self.assertEqual(self.stored.get("pause"), None if pause_ends else PAUSE)
+                self.assertEqual(self.stored["lease"], None if lease_ends else lease)
+                self.assertNotIn("pause-try", order)
+
+    def test_first_git_call_at_its_limit_still_uses_up_the_right(self):
+        """C9: a report without a fence creates its claim file, so its repetition cannot take a newer fence."""
+        run, calls = subprocess.run, []
+
+        def slow_once(args, **options):
+            calls.append(args)
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired(args, 1)
+            return run(args, **options)
+
+        slot = pause_fence.Slot("ungrouped", "c", None, None)
+        lease = dict(headSha=HEAD, issuedRevision=5)
+        self.stored["lease"] = lease
+        for attempt in ("timeout", "repetition"):
+            with self.subTest(attempt=attempt), mock.patch.object(subprocess, "run", slow_once), \
+                    mock.patch.object(sys, "stderr", io.StringIO()) as stderr:
+                points, shown = [], []
+                pause_fence.run_report(self.repo, request="r", slot=slot, publish=lambda: "report",
+                                       emit=shown.append, system=self.clock, checkpoint=points.append)
+                self.assertTrue(pause_fence.claim_file(self.repo / ".git", "r").is_file())
+                self.assertEqual(shown, ["report"])
+                self.assertNotIn("actionable", points)
+                self.assertRegex(stderr.getvalue(), r"^\[T3_PAUSE\] .*abort-run --kill\n$")
+                self.assertEqual((self.stored["lease"], self.stored["revision"]), (lease, 5))
 
 
 class PauseSlots(unittest.TestCase):

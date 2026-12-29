@@ -10,8 +10,10 @@ from policy import invocation_error
 
 XCODE, HEAVY_PATTERN, RELEASE_PATTERN = "xcode", "heavy-pattern", "release-pattern"
 
-# `reason` is None or one of the three above. `is_test` tells whether the command has an explicit Xcode test action.
-Heavy = namedtuple("Heavy", "reason is_test")
+# `reason` is None or one of the three above. `xcode` is the reading of an xcodebuild command, else None.
+Heavy = namedtuple("Heavy", "reason xcode")
+# `is_test` tells whether an explicit test action runs, and `only_testing` has the values of -only-testing.
+Xcode = namedtuple("Xcode", "is_heavy is_test only_testing")
 
 # How a refusal names the reason.
 LABELS = {
@@ -65,8 +67,8 @@ def is_release(configuration):
 
 
 def _recognize_xcodebuild(words):
-    """(whether the work is heavy, whether it is a test) of the arguments of xcodebuild."""
-    actions, flags, configurations = set(), set(), []
+    """The Xcode reading of the arguments of xcodebuild. The value of an option is never an action or a flag."""
+    actions, flags, configurations, only_testing = set(), set(), [], []
     index = 0
     while index < len(words):
         word, name = words[index], words[index].lower()
@@ -77,21 +79,24 @@ def _recognize_xcodebuild(words):
             if index < len(words) and not (name == "-sdk" and words[index].startswith("-")):
                 if name == "-configuration":
                     configurations.append(words[index])
+                elif name == "-only-testing":
+                    only_testing.append(words[index].strip())
                 index += 1
         elif name.startswith("-configuration=") or word.startswith("CONFIGURATION="):
             configurations.append(word.split("=", 1)[1])
+        elif name.startswith("-only-testing:"):
+            only_testing.append(word.split(":", 1)[1].strip())
         elif name.startswith("-"):
             flags.add(name)
         elif name in ACTIONS:
             actions.add(name)
     if flags & QUERY_FLAGS:
-        return False, False
-    is_test = bool(actions & TEST_ACTIONS)
-    if "archive" in actions or "-exportarchive" in flags:
-        return True, is_test
+        return Xcode(False, False, ())
     # Without an action, Xcode builds.
     builds = actions & BUILD_ACTIONS or not actions and not flags & OTHER_MODES
-    return bool(builds) and any(map(is_release, configurations)), is_test
+    is_heavy = ("archive" in actions or "-exportarchive" in flags
+                or bool(builds) and any(map(is_release, configurations)))
+    return Xcode(is_heavy, bool(actions & TEST_ACTIONS), tuple(filter(None, only_testing)))
 
 
 def recognize(raw_segment, tokens, policy):
@@ -99,11 +104,11 @@ def recognize(raw_segment, tokens, policy):
     _cwd, _env, words, aborted = invocation_error.peel_command_wrappers(tokens, peel_xcrun_exec_flags=True)
     if aborted or not words:
         words = list(tokens)
-    is_heavy, is_test = False, False
+    xcode = None
     if words and os.path.basename(words[0]).lower() == "xcodebuild":
-        is_heavy, is_test = _recognize_xcodebuild(words[1:])
+        xcode = _recognize_xcodebuild(words[1:])
     texts = (raw_segment, " ".join(words))
     for reason, key in ((RELEASE_PATTERN, "releaseBuildPatterns"), (HEAVY_PATTERN, "heavyBuildPatterns")):
         if any(re.search(pattern, text) for pattern in policy.get(key) or () for text in texts):
-            return Heavy(reason, is_test)
-    return Heavy(XCODE if is_heavy else None, is_test)
+            return Heavy(reason, xcode)
+    return Heavy(XCODE if xcode and xcode.is_heavy else None, xcode)

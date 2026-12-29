@@ -778,10 +778,13 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
     Accepts either direct argv (`run -- <cmd...>`) or a single simple `--command` string
     (with optional single leading `cd <dir> &&`), rejecting shell operators (; || | & newlines),
     subshells, command substitutions, negation (!), and shell binaries (sh/bash/zsh/eval).
+    `segment` of the result is the raw text of the executed command without that `cd`. Admission matches the policy
+    patterns against the same text, so every later decision about the run has to use it too.
     """
     eff_cwd = Path(base_cwd).resolve()
     if argv is not None:
         raw_tokens = list(argv)
+        segment = cmd_str or shlex.join(raw_tokens)
     else:
         if not cmd_str or not cmd_str.strip():
             raise ValueError("UNSAFE_FINAL_GATE_SHELL: empty final-gate command")
@@ -804,9 +807,8 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
                 raise ValueError("UNSAFE_FINAL_GATE_SHELL: explicit directory path required for 'cd' in final-gate")
             cand = Path(target).expanduser()
             eff_cwd = (cand if cand.is_absolute() else (eff_cwd / cand)).resolve()
-            raw_tokens = _safe_split_tokens(segs[1][0])
-        else:
-            raw_tokens = _safe_split_tokens(segs[0][0])
+        segment = segs[-1][0]
+        raw_tokens = _safe_split_tokens(segment)
 
     if not raw_tokens or raw_tokens[0] == "!":
         raise ValueError("UNSAFE_FINAL_GATE_SHELL: negation or empty command forbidden in final-gate runs")
@@ -840,6 +842,7 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
             f"UNSAFE_FINAL_GATE_SHELL: invoking shell '{cmd0}' in final-gate is forbidden so exit codes cannot be masked; pass the test command directly via 'run -- <cmd>'"
         )
     return {
+        "segment": segment,
         "cwd": suite_cwd,
         "env_overrides": env_overrides,
         "argv": unwrapped,
@@ -1210,7 +1213,11 @@ def _classify_xcodebuild(tokens, policy):
                 only_targets.append(val)
             i += 1
         i += 1
+    return _xcodebuild_test_scope(only_targets, policy)
 
+
+def _xcodebuild_test_scope(only_targets, policy):
+    """The classification of an xcodebuild test by the values of its -only-testing options."""
     if not only_targets:
         return (
             "repo-wide",
@@ -2015,12 +2022,18 @@ def decide_segment(raw_segment, tokens, policy, *, exec_argv=None):
     # A tier pattern is no proof of a test, and neither is a file name that only contains the word.
     plain = dict(policy, allowCommands=[], repoWidePatterns=[], taskFullPatterns=[], focusedPatterns=[])
     detected, detector, _, _ = classify_segment(raw_segment, tokens, plain)
-    is_test = heavy.is_test or detected != "non-test" and detector != "test-script"
+    is_test = detected != "non-test" and detector != "test-script"
+    if heavy.xcode:
+        # The detector above also takes the value of an option for an action, and does not see through xcrun options.
+        is_test = heavy.xcode.is_test or is_test and detector.startswith("custom:")
+        if not framework.startswith(("policy-", "custom:")):
+            tier, framework, count, hint = (_xcodebuild_test_scope(heavy.xcode.only_testing, policy)
+                                            if heavy.xcode.is_test else ("non-test", "xcodebuild", 0, ""))
     # A trusted allowCommands entry keeps its result for every role.
     if framework != "policy-allow" and TIER_RANK[tier] < TIER_RANK["task-full"]:
         tier = "task-full"
-    return decided._replace(tier=tier, heavy_reason=heavy.reason,
-                            evidence_kind=build_evidence.VERIFICATION if is_test else build_evidence.BUILD)
+    return Decision(tier, framework, count, hint, heavy.reason,
+                    build_evidence.VERIFICATION if is_test else build_evidence.BUILD)
 
 
 def _heavy_hint(raw_segment, tier):
@@ -2814,10 +2827,12 @@ def _run_limited(args, *, cwd, env, seconds):
         try:
             out, err = proc.communicate(timeout=seconds)
         except BaseException:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
+            # An interrupted communicate() can have reaped the child. Its ID can then belong to another group.
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
             raise
     return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
@@ -3003,7 +3018,7 @@ def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl
             if isinstance(target_command, str) and target_command.strip():
                 tspec = parse_final_gate_invocation(target_command, None, cwd)
                 tgt_skey = suite_identity_hash(tspec["cwd"], wt, tspec["argv"], env_overrides=tspec["env_overrides"])
-                target = decide_segment(target_command, tspec["argv"], ctx["policy"], exec_argv=tspec["exec_argv"])
+                target = decide_segment(tspec["segment"], tspec["argv"], ctx["policy"], exec_argv=tspec["exec_argv"])
                 tgt_tier, tgt_kind = target.tier, target.evidence_kind
             prev_rw = _already_verified(
                 tg, head, "repo-wide", target_command_suite_key=tgt_skey, target_command_tier=tgt_tier,
@@ -3242,8 +3257,8 @@ def _abort(gate, run_id, kill_alive):
     if seen.status == process_identity.UNKNOWN and not (kill_alive and seen.is_pending or ar.get("cancel") and seen.group_ended):
         raise _unverified_run(ar, seen.reason)
     if seen.status != process_identity.PROVEN_GONE or ar.get("cancel"):
-        ended = stale_run.cancel_run(gate.worktree, ar["runId"], stale_run.OPERATOR_ABORT, seconds=gate.remaining(),
-                                     system=gate.system, checkpoint=gate.checkpoint)
+        ended = stale_run.cancel_run(gate.worktree, ar["runId"], stale_run.OPERATOR_ABORT, start=tg,
+                                     seconds=gate.remaining(), system=gate.system, checkpoint=gate.checkpoint)
         if ended["status"] == stale_run.RETAINED:
             raise _unverified_run(ar, ended["reason"])
         if ended["status"] == stale_run.INCOMPLETE:
@@ -3409,7 +3424,7 @@ def record_full_failure(cwd, *, command, tier, exit_code, duration_ms):
         try:
             spec = parse_final_gate_invocation(command, None, cwd)
             skey = suite_identity_hash(spec["cwd"], ctx["info"]["worktreeRoot"], spec["argv"], spec["env_overrides"])
-            kind = decide_segment(command, spec["argv"], ctx["policy"], exec_argv=spec["exec_argv"]).evidence_kind
+            kind = decide_segment(spec["segment"], spec["argv"], ctx["policy"], exec_argv=spec["exec_argv"]).evidence_kind
         except ValueError:
             skey = command_hash(command)
         pending = {
@@ -3458,7 +3473,7 @@ def record_failure_cause(
         spec = parse_final_gate_invocation(raw_cmd, None, cwd)
         c_hash = suite_identity_hash(spec["cwd"], ctx["info"]["worktreeRoot"], spec["argv"], env_overrides=spec["env_overrides"])
         require(c_hash != source_hash, "INVOCATION_CHAIN_CYCLE: --corrected-command resolves to the same suite as the failed command")
-        target = decide_segment(raw_cmd, spec["argv"], ctx["policy"], exec_argv=spec["exec_argv"])
+        target = decide_segment(spec["segment"], spec["argv"], ctx["policy"], exec_argv=spec["exec_argv"])
         c_tier = target.tier
         source_kind = build_evidence.failure_kind(candidate_base or {})
         require(

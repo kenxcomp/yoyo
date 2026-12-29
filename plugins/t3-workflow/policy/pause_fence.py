@@ -42,8 +42,10 @@ def _is_held_by_another(pause, system, timeout):
     if pid == system.own_pid() and start in ("", system.start_identity(pid)):
         return False
     processes = system.snapshot(max(timeout, 0.01))
-    if processes and system.own_pid() in processes and not is_living(processes.get(pid)):
-        return False
+    if processes and system.own_pid() in processes:
+        # The holder never changes its user, and macOS does not tell the start identity of another user's process.
+        if not is_living(processes.get(pid)) or processes[pid].uid != system.own_uid():
+            return False
     identity = system.start_identity(pid)
     return not (start and identity and start != identity)
 
@@ -171,10 +173,11 @@ def _report_ungrouped(cwd, request, slot, publish, seconds, system, notify):
     value = publish()
     notify("published")
     try:
-        if gate:
-            # Also without a fence, so that a repeated report cannot take a newer one.
-            _claim(gate, request)
-            notify("claimed")
+        # Also without a fence, so that a repeated report cannot take a newer one. The first Gate can have failed at its
+        # time limit.
+        gate = gate or stale_run.Gate(cwd, FENCE_SECONDS, system, notify)
+        _claim(gate, request)
+        notify("claimed")
         if problem is None:
             _open(_limited(gate), request, slot, ACTIONABLE, fence, seconds)
             notify("actionable")
@@ -183,18 +186,20 @@ def _report_ungrouped(cwd, request, slot, publish, seconds, system, notify):
     return value, problem
 
 
-def run_report(cwd, *, request, slot, publish, emit, seconds=CANCEL_SECONDS, system=None, checkpoint=None):
+def run_report(cwd, *, request, slot, publish, emit, is_decision=lambda value: False, seconds=CANCEL_SECONDS,
+               system=None, checkpoint=None):
     """Publish one report. `slot` is None when it opens no pause. `publish()` validates and stores the report,
-    `emit(value)` sends the wake and prints it. A failure of the pause never changes either."""
+    `emit(value)` sends the wake and prints it. A failure of the pause never changes either.
+
+    Without a slot, `is_decision(value)` tells whether the report repeats a stored decision.required event. Its first
+    process can have died, so the repetition finishes the pause that is still open."""
     notify = checkpoint or (lambda name: None)
     if slot is None:
-        value = publish()
+        value, problem = publish(), None
         notify("published")
-        emit(value)
-        notify("emitted")
-        return value
-    report = _report_grouped if slot.is_free else _report_ungrouped
-    value, problem = report(cwd, request, slot, publish, seconds, system, notify)
+    else:
+        report = _report_grouped if slot.is_free else _report_ungrouped
+        value, problem = report(cwd, request, slot, publish, seconds, system, notify)
     failure = None
     try:
         emit(value)
@@ -202,7 +207,8 @@ def run_report(cwd, *, request, slot, publish, emit, seconds=CANCEL_SECONDS, sys
         failure = exc  # The report is stored, so its pause does not depend on the wake or the output.
     else:
         notify("emitted")
-    _explain(finish_pause(cwd, seconds=seconds, system=system, checkpoint=checkpoint), problem)
+    if slot or is_decision(value):
+        _explain(finish_pause(cwd, seconds=seconds, system=system, checkpoint=checkpoint), problem)
     if failure:
         raise failure
     return value

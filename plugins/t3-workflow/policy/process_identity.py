@@ -171,6 +171,9 @@ def _runner_state(run, processes, system):
     pid = run.get("pid") or 0
     if pid <= 0 or not is_living(processes.get(pid)):
         return "gone"
+    # The runner never changes its user, and macOS does not tell the start identity of another user's process.
+    if processes[pid].uid != system.own_uid():
+        return "reused"
     identity = system.start_identity(pid)
     if identity is None:
         return "unknown"
@@ -210,11 +213,11 @@ def _group_state(run, processes, known, system):
             return "unknown", (), "the start identity of the group leader cannot be read"
         if identity != start:
             return "reused", (), "another process has the ID of the group leader"
-        witness = leader
+        witness, proven = leader, start
     else:
         # The ID of a group is not used again while a member remains, so one known member proves the whole group.
-        witness = next((pid for pid, identity in known
-                        if pid in group and system.start_identity(pid) == identity), None)
+        witness, proven = next(((pid, identity) for pid, identity in known
+                                if pid in group and system.start_identity(pid) == identity), (None, None))
         if witness is None:
             return "unknown", (), "the group leader has ended and no remaining process was verified before"
     lineage = _own_lineage(processes, system)
@@ -225,8 +228,12 @@ def _group_state(run, processes, known, system):
             or session is None or session == system.session(system.own_pid())):
         return "unknown", (), "the process group is not separate from this process"
     others = [pid for pid in sorted(group) if pid != witness][:MEMBER_LIMIT - 1]
-    identities = [(pid, system.start_identity(pid)) for pid in [witness, *others]]
-    return "owned", tuple((pid, identity) for pid, identity in identities if identity), "the process group is verified"
+    identities = [(pid, system.start_identity(pid)) for pid in others]
+    # Read last, because a signal can follow directly after this proof.
+    if system.start_identity(witness) != proven:
+        return "unknown", (), "the process that proved the group has changed during the proof"
+    members = ((pid, identity) for pid, identity in identities if identity)
+    return "owned", ((witness, proven), *members), "the process group is verified"
 
 
 def observe(run, *, members=(), system=None, timeout=None):

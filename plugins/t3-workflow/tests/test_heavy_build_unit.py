@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from policy import build_evidence, heavy_build, invocation_error, test_gate
+import stale_run_support as support
 
 
 def policy(**lists):
@@ -83,10 +84,41 @@ class Recognition(unittest.TestCase):
             ("xcodebuild test -configuration Release -only-testing:App/Case", "task-full", "verification"),
             ("xcodebuild test-without-building -configuration Release -only-testing:A/B", "task-full", "verification"),
             ("xcodebuild test -configuration Release", "repo-wide", "verification"),
-            ("xcodebuild TEST -configuration Release", "task-full", "verification"),
+            ("xcodebuild TEST -configuration Release", "repo-wide", "verification"),
             ("xcodebuild test archive -only-testing:App/Case", "task-full", "verification"),
             ("xcodebuild test -only-testing:App/Case", "focused", "verification"),
         ])
+
+    def test_option_values_and_wrappers_keep_kind_and_scope(self):
+        """C1: one reading of the Xcode words decides about the evidence and about the scope of a test."""
+        self.assert_tiers([(command, "task-full", "build") for command in (
+            "xcodebuild archive -scheme test",
+            "xcodebuild archive -archivePath test",
+            "xcodebuild build -configuration Release -scheme test-without-building",
+            "xcrun --sdk macosx xcodebuild archive -scheme test",
+        )])
+        self.assert_tiers([
+            ("xcodebuild archive test", "repo-wide", "verification"),
+            ("xcrun xcodebuild test -configuration Release", "repo-wide", "verification"),
+            ("xcrun --sdk macosx xcodebuild test -configuration Release", "repo-wide", "verification"),
+            ("xcrun --sdk macosx xcodebuild test -configuration Release -only-testing App/Case", "task-full",
+             "verification"),
+            ("xcodebuild test -configuration Release -scheme -only-testing:App/Case", "repo-wide", "verification"),
+            # Without a heavy reason, the result is the one from before this feature.
+            ("xcodebuild build -scheme test", "repo-wide", "verification"),
+            ("xcrun --sdk macosx xcodebuild test", "non-test", "verification"),
+        ])
+        archive = "xcodebuild archive -scheme test"
+        for lists, tier, kind in (
+            ({"allowCommands": ["archive"]}, "non-test", "build"),
+            ({"repoWidePatterns": ["archive"]}, "repo-wide", "build"),
+            ({"focusedPatterns": ["archive"]}, "task-full", "build"),
+            ({"heavyBuildPatterns": ["archive"]}, "task-full", "build"),
+            ({"customRunners": [{"name": "app", "commandPattern": "^xcodebuild"}]}, "repo-wide", "verification"),
+        ):
+            with self.subTest(lists=lists):
+                decision = decide(archive, policy(**lists))
+                self.assertEqual((decision.tier, decision.evidence_kind), (tier, kind))
 
     def test_wrappers_and_compound_forms(self):
         for command in (
@@ -212,6 +244,48 @@ class Evidence(unittest.TestCase):
         self.assertIsNone(find("other build", build_evidence.BUILD))
         self.assertEqual(find("build", build_evidence.BUILD)["gateRevision"], 3)
         self.assertIsNone(test_gate._already_verified(dict(gate, verifiedFullRuns=[]), self.HEAD, "repo-wide", "test"))
+
+
+class LeadingDirectory(support.GateFixture, unittest.TestCase):
+    """C2: every consumer matches the policy patterns against the text that admission has matched."""
+
+    BUILD = "cd . && MODE=production cargo build --release"
+
+    def setUp(self):
+        super().setUp()
+        self.xcode()
+        cargo = self.tmp / "cargo"
+        cargo.write_text("#!/bin/sh\nexit 0\n")
+        cargo.chmod(0o755)
+        self.user_policy(releaseBuildPatterns=["^MODE=production cargo build --release$"], allowRepoWideInFinalGate=True)
+
+    def test_run_stores_build_evidence(self):
+        self.ok(self.override())
+        checked = json.loads(self.ok(self.tg("check", "--json", "--command", self.BUILD)))
+        self.assertEqual((checked["tier"], checked["evidenceKind"]), ("task-full", "build"))
+        self.ok(self.tg("run", "--command", self.BUILD))
+        gate = support.read_gate(self.host_wt)
+        self.assertEqual(gate["verifiedFullRuns"], [])
+        self.assertEqual([(row["commandSummary"], row["commandHash"], row["reason"]) for row in gate["buildRuns"]],
+                         [(self.BUILD, checked["suiteKey"], "release-pattern")])
+
+    def test_targeted_unlock_is_for_a_build(self):
+        self.ok(self.unlock("--allow-repo-wide"))
+        self.ok(self.tg("run", "--", "xcodebuild", "test"))
+        self.ok(self.unlock("--allow-repo-wide", "--target-command", self.BUILD))
+
+    def test_recorded_failure_is_a_build(self):
+        self.ok(self.tg("record-full-failure", "--command", self.BUILD, "--tier", "task-full", "--exit-code", "1",
+                        "--duration-ms", "10"))
+        pending = support.read_gate(self.host_wt)["pendingFailureDiagnosis"]
+        self.assertEqual((pending["evidenceKind"], pending["commandSummary"]), ("build", self.BUILD))
+
+    def test_correction_of_a_build(self):
+        (self.tmp / "xcodebuild").write_text("#!/bin/sh\necho 'xcodebuild: error: invalid option -bad' >&2\nexit 64\n")
+        self.ok(self.unlock())
+        self.assertEqual(self.tg("run", "--", "xcodebuild", "archive", "-bad").returncode, 64)
+        self.ok(self.tg("record-failure-cause", "--category", "invocation-error", "--summary", "Rejected option",
+                        "--prevention", "Use known options", "--corrected-command", self.BUILD))
 
 
 if __name__ == "__main__":
