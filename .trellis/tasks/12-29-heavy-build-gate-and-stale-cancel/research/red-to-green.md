@@ -132,3 +132,10 @@ The four failed peer-inquiry tests (`Racing.test_lockfile_staged_before_the_acti
 Linux (container, kernel 6.12, Python 3.12, no Xcode): `test_process_identity` 7, `test_stale_run` 19, `test_stale_run_flow` 17 and `test_stale_run_unit` 22 tests, all OK. All four were repeated on `955f33d`, also because a fixture with a start one minute in the past failed on a virtual machine that had just booted.
 
 Not run in this stage: the full list of `CLAUDE.md` on one final commit. It belongs to the final gate of Stage 3.
+
+## Review of Stage 3
+
+The reviews found defects that the tests above did not cover. The regression tests are in the unit files, and each failed on the code before its fix. Two Red-owned files changed, and both were replayed on the contract stubs:
+
+- `fixtures/build_obligations.json` has two new rows for corrections of both kinds that share a suite. On the stubs, `test_build_evidence.SharedObligations.test_fixtures` and the shell block `build obligations` still fail, now also for the first new row. On the code before the fix, the first new row failed in both resolvers.
+- `ObservedSystem` in `test_process_identity.py` also answers the new question for the current group of a process, so that its invented IDs never reach the system. The same IDs fail on the stubs as before.

@@ -45,6 +45,9 @@ class ObservedSystem(identity.System):
     def session(self, pid):
         return self.sessions.get(pid)
 
+    def current_group(self, pid):
+        return self.rows[pid].pgid if pid in self.rows else None
+
     def start_identity(self, pid):
         return self.starts.get(pid)
 
