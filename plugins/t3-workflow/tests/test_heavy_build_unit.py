@@ -173,6 +173,20 @@ class Recognition(unittest.TestCase):
                 tiers = [test_gate.decide_segment(raw, tokens, policy()).tier for _, raw, tokens, _, _ in segments]
                 self.assertIn("task-full", tiers)
 
+    def test_process_substitution_runs_its_commands(self):
+        """C1: the shell runs what is in the brackets, whether they are an argument or the target of a redirection."""
+        tiers = lambda command: [test_gate.decide_segment(raw, tokens, policy()).tier
+                                 for _, raw, tokens, _, _ in test_gate.expand_commands(command, os.getcwd())]
+        for command in ("cat <(xcodebuild archive)", "diff <(sort a b) <(cd app && xcodebuild archive | cat) c",
+                        "echo a > >(xcodebuild archive)", "echo a 2> >(tee log; xcodebuild archive)",
+                        "tee 2>(xcodebuild archive)"):
+            with self.subTest(command=command):
+                self.assertEqual([tier for tier in tiers(command) if tier != "non-test"], ["task-full"])
+        for command in ('echo "<(xcodebuild archive)"', "echo '>(xcodebuild archive)'", "echo \\<(xcodebuild archive)",
+                        "cat <<EOF\n<(xcodebuild archive)\nEOF"):
+            with self.subTest(command=command):
+                self.assertEqual(set(tiers(command)), {"non-test"})
+
     # Every wrapper option that is read, in front of the command that it runs.
     WRAPPED = ("xcrun -- ", "xcrun --sdk macosx -- ", "xcrun --log -- ", "command -- ", "command -p ", "command -p -- ",
                "command -pp ", "nohup -- ", "exec -- ", "exec -a x ", "exec -ax ", "exec -cl ", "exec -c -la x -- ",
@@ -279,6 +293,13 @@ class PolicyOrder(unittest.TestCase):
                 with self.subTest(lists=lists, prefix=prefix):
                     decision = decide(prefix + test, policy(**lists))
                     self.assertEqual((decision.tier, decision.evidence_kind), ("repo-wide", "verification"))
+
+    def test_name_of_a_log_changes_no_kind(self):
+        """C5: the older lists match it as before, but a log makes neither a build nor a test."""
+        runner = {"name": "app", "commandPattern": "app", "defaultWithoutFocus": "repo-wide"}
+        decision = decide("xcodebuild archive > app.log", policy(customRunners=[runner]))
+        self.assertEqual((decision.tier, decision.framework, decision.evidence_kind), ("repo-wide", "custom:app", "build"))
+        self.assertIsNone(decide("make x > app.log", policy(releaseBuildPatterns=["app"])).heavy_reason)
 
     def test_layers_append_in_their_order(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -481,6 +502,33 @@ class WrappedCommands(support.GateFixture, unittest.TestCase):
                 self.assertFalse(self.xcode_log.exists())
                 self.assertEqual(support.read_gate(self.host_wt), before)
 
+    def test_run_refuses_a_redirection_on_the_leading_cd(self):
+        """C6: a shell stops at a `cd` whose log it cannot open."""
+        (self.host_wt / "app").mkdir()
+        self.ok(self.override())
+        before = support.read_gate(self.host_wt)
+        for redirection in (">missing/cd.log", "2>/dev/null", "> >(tee cd.log)"):
+            with self.subTest(redirection=redirection):
+                run = self.tg("run", "--command", f"cd app {redirection} && xcodebuild archive")
+                self.assertEqual(run.returncode, 42)
+                self.assertIn("UNSAFE_FINAL_GATE_SHELL: shell redirections require a shell", run.stderr)
+                self.assertFalse(self.xcode_log.exists())
+                self.assertEqual(support.read_gate(self.host_wt), before)
+        self.ok(self.tg("run", "--command", "cd app && xcodebuild archive"))
+        self.assertEqual(self.xcode_log.read_text().split(), ["archive"])
+
+    def test_run_uses_the_matches_of_the_hook(self):
+        """C2, C5: a pattern for the arguments of a wrapper, and one for the text as it was written."""
+        self.user_policy(repoWidePatterns=["^--sdk macosx xcodebuild archive$"], customRunners=[
+            {"name": "app", "commandPattern": "^CI=1  xcodebuild archive$", "defaultWithoutFocus": "task-full"}])
+        self.ok(self.override())
+        wrapped = "xcrun --sdk macosx xcodebuild archive"
+        self.assertEqual(self.check(wrapped)["code"], "REPO_WIDE_FORBIDDEN_EVEN_IN_FINAL_GATE")
+        self.assertEqual(self.tg("run", "--command", wrapped).returncode, 42)
+        self.ok(self.tg("run", "--command", "CI=1  xcodebuild archive"))
+        gate = support.read_gate(self.host_wt)
+        self.assertEqual((len(gate["verifiedFullRuns"]), gate.get("buildRuns", [])), (1, []))
+
     def test_release_test_needs_repo_wide(self):
         command = "command -- xcodebuild test -configuration Release"
         self.ok(self.override())
@@ -531,6 +579,9 @@ class ReadingKeys(unittest.TestCase):
         *(f"{{}} {operator}log" for operator in ("2>", "2>>", "2>|", "0<", "3<>", "2> ", "0< ")),
         "{}>&2", "{} 2>&1", "{} 2>&-", "{}>log2>&1", "{}<in>'my log'", "2>log {}", "<in >log {}", "{} <<< 'two words'",
         "{}>log-$(date +%s).txt", "{} >`date +%s`.log", "{} \\\n  > \\\n log", "{} > >(tee)", "{{ {}>log; }}", "{{ {} }}",
+        # C1: a process substitution as the target goes away up to its last bracket.
+        "{} > >(tee -a build.log)", "{}> >(tee 'a) b' c)", "{} > >(tee a.log) 2> >(tee b.log >&2)",
+        "{} 3> >(tee $(date) x)>log", "< <(cat a b) {}", "{} >>(tee a b)",
         # C2: a shell behind the options of wrappers.
         "xcrun --sdk macosx sh -c '{}'", "xcrun -sdk macosx --log -- bash -lc '{}>log'", "time -o x zsh -c '{}'",
         "xcrun --toolchain x env A=1 sh -c '{}'",
@@ -581,6 +632,44 @@ class ReadingKeys(unittest.TestCase):
                         continue  # `command` takes no assignment.
                     self.assert_reading(around.format(command), self.managed(command))
         self.assert_reading("(cd app; pytest) | cat", self.managed("cd app && pytest"))
+        self.assert_reading("cd app >cd.log && xcodebuild archive", self.managed("cd app && xcodebuild archive"))
+
+    # A pattern, a command text that it matches, the command of its managed run, and the evidence kind.
+    MATCHES = (
+        # C5: the text as it was written.
+        ("^CI=1  pytest$", "CI=1  pytest", None, "verification"),
+        ("^CI=1  xcodebuild archive$", "CI=1  xcodebuild archive", None, "build"),
+        ("^pytest \\\\\n -q$", "pytest \\\n -q", None, "verification"),
+        # C2: the arguments that a wrapper leaves.
+        ("^--sdk macosx xcodebuild archive$", "xcrun --sdk macosx xcodebuild archive", None, "build"),
+        ("^--sdk macosx xcodebuild archive$", "timeout 9 xcrun --sdk macosx xcodebuild archive >log",
+         "timeout 9 xcrun --sdk macosx xcodebuild archive", "build"),
+        ("^--sdk macosx xcodebuild test -configuration Release$",
+         "xcrun --sdk macosx xcodebuild test -configuration Release", None, "verification"),
+        # The command without what only the shell reads.
+        ("^CI=1 pytest$", "{ CI=1 pytest>log; }", "CI=1 pytest", "verification"),
+        ("^CI=1 xcodebuild archive$", "CI=1 xcodebuild archive>log 2>&1", "CI=1 xcodebuild archive", "build"),
+        # The arguments from the executable on.
+        ("^xcodebuild archive$", "xcrun --sdk macosx xcodebuild archive", None, "build"),
+    )
+
+    def test_a_pattern_of_each_list_matches_each_text(self):
+        """C2, C5: hook, `check`, a recorded failure and the managed run find the same match."""
+        for pattern, command, managed, kind in self.MATCHES:
+            is_heavy = "xcodebuild" in command
+            for name, framework, tier in (
+                ("allowCommands", "policy-allow", "non-test"), ("repoWidePatterns", "policy-repo-wide", "repo-wide"),
+                ("taskFullPatterns", "policy-task-full", "task-full"), ("customRunners", "custom:app", "repo-wide"),
+                ("focusedPatterns", "policy-focused", "task-full" if is_heavy else "focused"),
+            ):
+                with self.subTest(pattern=pattern, command=command, list=name):
+                    is_runner = name == "customRunners"
+                    entry = {"name": "app", "commandPattern": pattern} if is_runner else pattern
+                    self.ctx["policy"] = policy(**{name: [entry]})
+                    expected = self.managed(managed or command)
+                    self.assertEqual(expected[1:], (tier, "verification" if is_runner else kind))
+                    self.assertEqual(self.hook(command)["framework"], framework)
+                    self.assert_reading(command, expected)
 
     def test_other_words_are_other_suites(self):
         """C1, C2: control. The keys above are equal because the commands are, not because the reader drops words."""
@@ -601,6 +690,7 @@ class ReadingKeys(unittest.TestCase):
         for command, runs in (
             (long, long), ("xcodebuild archive \\\n  -scheme \\\n 'A  B'", plain), (plain, plain),
             (f"if true; then {plain}; fi", plain), (f"{{ {plain}; }}", plain), (f"{plain}>'my log' 2>&1", plain),
+            (f"{plain} > >(tee -a build.log)", plain), (f"{plain} > >(tee a.log) 2> >(tee b.log >&2)", plain),
             (f'sh -c "{plain}"', plain), (f"MODE='a b' timeout 9 {plain} | tee log", f"MODE='a b' timeout 9 {plain}"),
             ("xcodebuild archive -scheme '$HOME *'", "xcodebuild archive -scheme '$HOME *'"),
             ("make -C app bundle >log", "make -C app bundle"),
@@ -624,7 +714,8 @@ class ReadingKeys(unittest.TestCase):
         """C4: `run` cannot start these, or quotes would stop what the shell of the caller still expands."""
         for command in ("command -p xcodebuild archive", "exec xcodebuild archive", 'xcodebuild archive -archivePath "$OUT/A"',
                         "xcodebuild archive -archivePath ~/A", "xcodebuild archive -scheme `cat name`",
-                        "xcodebuild archive -xcconfig *.xcconfig", "xcodebuild archive # the last one"):
+                        "xcodebuild archive -xcconfig *.xcconfig", "xcodebuild archive # the last one",
+                        "xcodebuild archive -exportOptionsPlist <(cat plist)", "xcodebuild archive 2>(tee -a log)"):
             with self.subTest(command=command):
                 self.assertIn(" run -- <the same command>. For one build", self.hook(command)["hint"])
 
@@ -645,7 +736,7 @@ class RecordedByHand(support.GateFixture, unittest.TestCase):
     ARCHIVE = "xcodebuild archive"
     SHELL_FORMS = ("command -p xcodebuild archive", "xcodebuild archive | tee log", "xcodebuild archive > log 2>&1",
                    "xcodebuild archive >log", "sh -c 'xcodebuild archive'", "xcodebuild archive>log",
-                   "xcrun --sdk macosx sh -c 'xcodebuild archive'")
+                   "xcrun --sdk macosx sh -c 'xcodebuild archive'", "xcodebuild archive > >(tee -a build.log)")
 
     def setUp(self):
         super().setUp()

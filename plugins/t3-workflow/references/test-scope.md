@@ -171,8 +171,10 @@ never runs one.
 Two optional lists in `.t3-test-policy.json` and `~/.config/t3-workflow/test-policy.json`
 hold regular expressions for other tools. `releaseBuildPatterns` is for release and
 distribution work and `heavyBuildPatterns` for cost of any other kind. Both have the same
-effect and the same limits as the existing lists. A trusted `allowCommands` entry frees a
-command for Host and child, also a heavy one.
+effect and the same limits as the existing lists. They match the command without its
+redirections, so the name of a log makes no build. The older lists also match the text as
+you wrote it. A trusted `allowCommands` entry frees a command for Host and child, also a
+heavy one. The gate also reads the commands in `$(...)`, `<(...)` and `>(...)`.
 
 ```json
 {"heavyBuildPatterns": ["^make bundle\\b"], "releaseBuildPatterns": ["^fastlane (beta|release)\\b"]}

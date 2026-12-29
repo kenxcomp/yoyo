@@ -368,8 +368,8 @@ def load_policy(repo_root=None, project_id=None, *, governed=False, base_sha=Non
 
 # --------------------------------------------------------- Shell & Classifier ----
 
-def _extract_command_substitutions(text):
-    """Extract inner command strings from $(...) and `...` outside single quotes."""
+def _extract_command_substitutions(text, openers="$"):
+    """Extract inner command strings from $(...) and `...` outside single quotes. `openers` "$<>" adds <(...) and >(...)."""
     subs = []
     n = len(text)
     i = 0
@@ -389,7 +389,7 @@ def _extract_command_substitutions(text):
             i += 1
             continue
         if not in_single:
-            if ch == "$" and i + 1 < n and text[i + 1] == "(":
+            if ch in openers and not (in_double and ch != "$") and i + 1 < n and text[i + 1] == "(":
                 depth = 1
                 j = i + 2
                 s_q = False
@@ -780,7 +780,7 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
     Accepts either direct argv (`run -- <cmd...>`) or a single simple `--command` string
     (with optional single leading `cd <dir> &&`), rejecting shell operators (; || | & newlines),
     subshells, command substitutions, negation (!), and shell binaries (sh/bash/zsh/eval).
-    `segment` of the result is the text of the executed command without that `cd`. Admission matches the policy
+    `segment` of the result is the raw text of the executed command without that `cd`. Admission matches the policy
     patterns against the same text, so every later decision about the run has to use it too.
     """
     eff_cwd, is_redirected = Path(base_cwd).resolve(), False
@@ -798,8 +798,10 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
         for seg, is_sub, sep_b, sep_a, sub_neg in segs:
             if is_sub or sub_neg or sep_b in (";", "||", "|", "&", "\n") or sep_a in (";", "||", "|", "&", "\n"):
                 raise ValueError("UNSAFE_FINAL_GATE_SHELL: shell operators (;, ||, |, &, subshells, !) are forbidden in final-gate runs; pass direct argv via 'run -- <cmd>'")
+        texts = [_shell_text(seg[0]) for seg in segs]
+        is_redirected = any(row[1] for row in texts)
         if len(segs) == 2:
-            first_toks = _shell_words(segs[0][0])
+            first_toks = _safe_split_tokens(texts[0][0])
             if not (first_toks and first_toks[0] == "cd" and segs[0][3] == "&&"):
                 raise ValueError(
                     "COMPOUND_MULTI_SUITE_FORBIDDEN_IN_FINAL_GATE: only a single 'cd <dir> && <cmd>' prefix is allowed; run each suite separately via 'run -- <cmd>'"
@@ -809,8 +811,7 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
                 raise ValueError("UNSAFE_FINAL_GATE_SHELL: explicit directory path required for 'cd' in final-gate")
             cand = Path(target).expanduser()
             eff_cwd = (cand if cand.is_absolute() else (eff_cwd / cand)).resolve()
-        segment, is_redirected = _shell_text(segs[-1][0])
-        raw_tokens = _safe_split_tokens(segment)
+        segment, raw_tokens = segs[-1][0], _safe_split_tokens(texts[-1][0])
 
     if not raw_tokens or raw_tokens[0] == "!":
         raise ValueError("UNSAFE_FINAL_GATE_SHELL: negation or empty command forbidden in final-gate runs")
@@ -867,8 +868,10 @@ def _safe_split_tokens(segment):
         return segment.split()
 
 
-# A redirection with its file descriptor, and the pieces of a shell text that a bracket in them does not end.
+# A redirection with its file descriptor, the start of a process substitution, and the pieces of a shell text that a
+# bracket in them does not end.
 _REDIRECTION_RE = re.compile(r"&>>?|(\d*)(?:<<<|<<-?|<>|[<>]&-?|>>?\|?|<)")
+_PROCESS_RE = re.compile(r"\d*[<>]\(")
 _PIECE_RE = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|`[^`]*`|[ \t\r\n]+|\d+|[^ \t\r\n\d\\'"`$<>&]+|.""", re.DOTALL)
 
 
@@ -876,18 +879,22 @@ def _shell_text(segment):
     """The text of a segment that the shell splits into words, and whether it takes a redirection out of it.
 
     Line continuations go too. A quoted or escaped bracket stays, and digits are a file descriptor only if a word
-    starts with them. `<(...)` and `<<` lose only what is attached, because other functions read their content."""
+    starts with them. `<(...)` is a part of a word, so it stays as a whole or goes with the target of a redirection.
+    `<<` loses only what is attached, because another function reads its content."""
     out, index, state, is_redirected = [], 0, "blank", False
     while index < len(segment):
         operator = _REDIRECTION_RE.match(segment, index)
-        is_process = bool(operator) and segment.startswith("(", operator.end())
-        is_redirected = is_redirected or is_process
-        if operator and (state in ("blank", "closed") or not operator[1] and not (state == "word" and is_process)):
-            is_attached = is_process or operator[0].strip("0123456789-") == "<<"
+        is_process = bool(_PROCESS_RE.match(segment, index))
+        is_redirected = is_redirected or bool(operator)
+        if operator and not is_process and (state in ("blank", "closed") or not operator[1]):
+            is_attached = operator[0].strip("0123456789-") == "<<"
             state = "target" if is_attached else "closed" if operator[0].endswith("&-") else "operator"
-            index, is_redirected = operator.end(), True
+            index = operator.end()
             continue
-        end = (_skip_balanced_parens(segment, index + 1) if segment.startswith("$(", index)
+        # In zsh, `>>(...)` is `>` with a process substitution, so the bracket behind an operator counts too.
+        is_nested = (is_process or segment.startswith("$(", index)
+                     or segment[index] == "(" and state in ("operator", "target"))
+        end = (_skip_balanced_parens(segment, segment.index("(", index)) if is_nested
                else _PIECE_RE.match(segment, index).end())
         piece, index = segment[index:end], end
         if piece.startswith(("$(", "`")) and not piece.startswith("$(("):
@@ -1117,7 +1124,7 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
             seg_hd_body = "\n".join(hd_bodies[hd_idx : hd_idx + seg_hd_cnt])
             hd_idx += seg_hd_cnt
 
-        for sub in _extract_command_substitutions(seg):
+        for sub in _extract_command_substitutions(seg, "$<>"):
             nested(sub, possible_cwds, trace and trace.enter())
 
         tokens = _strip_shell_grammar(_shell_words(seg))
@@ -1736,29 +1743,34 @@ def _is_managed_cli(tokens):
     return bool(kind == "script" and target and Path(target).name == HOOK_MARKER)
 
 
-def classify_segment(raw_segment, tokens, policy):
-    """Classify one unwrapped command segment into (tier, framework, target_count, hint)."""
+def classify_segment(raw_segment, tokens, policy, more_texts=()):
+    """Classify one unwrapped command segment into (tier, framework, target_count, hint).
+
+    A policy pattern matches the segment, the joined tokens or one of `more_texts`. The detectors read only the tokens."""
     if not tokens:
         return "non-test", "none", 0, ""
-    joined = " ".join(tokens)
+    texts = (raw_segment, " ".join(tokens), *more_texts)
+
+    def matches(pattern):
+        return any(re.search(pattern, text) for text in texts)
 
     # 1. Explicit policy overrides first.
     for pat in policy["allowCommands"]:
-        if re.search(pat, raw_segment) or re.search(pat, joined):
+        if matches(pat):
             return "non-test", "policy-allow", 0, ""
     for pat in policy["repoWidePatterns"]:
-        if re.search(pat, raw_segment) or re.search(pat, joined):
+        if matches(pat):
             return "repo-wide", "policy-repo-wide", 0, "Matched repoWidePatterns in test policy; use focused test arguments."
     for pat in policy["taskFullPatterns"]:
-        if re.search(pat, raw_segment) or re.search(pat, joined):
+        if matches(pat):
             return "task-full", "policy-task-full", 0, "Matched taskFullPatterns in test policy; allowed only in final-gate."
     for pat in policy["focusedPatterns"]:
-        if re.search(pat, raw_segment) or re.search(pat, joined):
+        if matches(pat):
             return "focused", "policy-focused", 1, ""
 
     # 2. Project-configured custom runners.
     for runner in policy["customRunners"]:
-        if re.search(runner["commandPattern"], joined) or re.search(runner["commandPattern"], raw_segment):
+        if matches(runner["commandPattern"]):
             rname = f"custom:{runner['name']}"
             if runner.get("repoWideFlags") and _count_flag_targets(tokens[1:], runner["repoWideFlags"]) > 0:
                 return "repo-wide", rname, 0, f"Custom runner {runner['name']} invoked with repo-wide flag."
@@ -2046,14 +2058,15 @@ Decision = namedtuple("Decision", "tier framework target_count hint heavy_reason
 
 
 def _command_text(raw_segment):
-    """The text of the command that a segment runs. The policy patterns match it, not what only the shell reads."""
-    return _OUTER_GRAMMAR_RE.sub("", _shell_text(raw_segment)[0])
+    """The text of the command that a segment runs, without what only the shell reads, and whether that was a redirection."""
+    text, is_redirected = _shell_text(raw_segment)
+    return _OUTER_GRAMMAR_RE.sub("", text), is_redirected
 
 
 def decide_segment(raw_segment, tokens, policy):
     """The one decision about a command for hook, check, run, unlock, failure capture and correction."""
-    text, words = _command_text(raw_segment), _executable_words(tokens)
-    tier, framework, count, hint = classify_segment(text, tokens, policy)
+    (text, is_redirected), words = _command_text(raw_segment), _executable_words(tokens)
+    tier, framework, count, hint = classify_segment(text, tokens, policy, (raw_segment,))
     decided = Decision(tier, framework, count, hint, None, VERIFICATION)
     # `run` decides about its inner command itself, so a pattern must not match that text here.
     if not tokens or _is_managed_cli(words):
@@ -2066,10 +2079,12 @@ def decide_segment(raw_segment, tokens, policy):
     heavy = heavy_build.recognize(text, words, policy)
     if heavy.reason is None:
         return decided
-    tier, framework, count, hint = classify_segment(text, words, policy)
+    joined = " ".join(tokens)
+    tier, framework, count, hint = classify_segment(text, words, policy, (raw_segment, joined))
     # A tier pattern is no proof of a test, and neither is a file name that only contains the word.
     plain = dict(policy, allowCommands=[], repoWidePatterns=[], taskFullPatterns=[], focusedPatterns=[])
-    detected, detector, _, _ = classify_segment(text, words, plain)
+    # The name of a log is no proof either, and a managed run of the same command would not see it.
+    detected, detector, _, _ = classify_segment(text, words, plain, (joined,) if is_redirected else (raw_segment, joined))
     is_test = detected != "non-test" and detector != "test-script"
     if heavy.xcode:
         # The detector above also takes the value of an option for an action.
@@ -2106,7 +2121,7 @@ def read_command(command, cwd, ctx, option=None):
 
 def _managed_arguments(raw_segment, suite_key, root, cwd, start):
     """What `run` needs to start exactly this suite from `cwd`, or a placeholder if no such line is certain."""
-    text = _command_text(raw_segment)
+    text, _ = _command_text(raw_segment)
     # What the shell still expands would be quoted below. In double quotes, that is only `$` and a backtick.
     unquoted = re.sub(r"""\\.|'[^']*'|"((?:\\.|[^"\\])*)\"""", lambda found: re.sub(r"\\.|[^$`]", "", found[1] or ""), text)
     words = _strip_shell_grammar(_safe_split_tokens(text))
