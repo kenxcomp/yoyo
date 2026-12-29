@@ -2,6 +2,7 @@
 cross-worktree inheritance, base-pinned policy loading, monotonic-revision CAS,
 multi-harness PreToolUse hooks and idempotent hook installer.
 """
+from collections import namedtuple
 from datetime import datetime, timedelta, timezone
 import errno
 import functools
@@ -19,7 +20,7 @@ from uuid import uuid4
 
 from communication.contracts import ROOT, decode, encode, require
 from communication.state import common, git, project_key
-from policy import invocation_error
+from policy import build_evidence, heavy_build, invocation_error, pause_fence, process_identity, stale_run
 
 TIERS = ("non-test", "focused", "task-full", "repo-wide")
 TIER_RANK = {name: idx for idx, name in enumerate(TIERS)}
@@ -45,9 +46,13 @@ DEFAULT_POLICY = {
     "focusedPatterns": [],
     "taskFullPatterns": [],
     "repoWidePatterns": [],
+    "heavyBuildPatterns": [],
+    "releaseBuildPatterns": [],
     "allowCommands": [],
     "customRunners": [],
 }
+PATTERN_LISTS = ("focusedPatterns", "taskFullPatterns", "repoWidePatterns", "heavyBuildPatterns", "releaseBuildPatterns",
+                 "allowCommands")
 
 TRANSPARENT_WRAPPERS = frozenset({"time", "nohup", "command", "exec", "setsid", "xcrun"})
 SHELL_BINARIES = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
@@ -200,7 +205,7 @@ def validate_policy(data):
     for key in ("allowRepoWideInFinalGate", "allowWholeTargetInFocused", "strictUnknownScripts"):
         if key in data:
             require(type(data[key]) is bool, f"{key} must be boolean")
-    for key in ("focusedPatterns", "taskFullPatterns", "repoWidePatterns", "allowCommands"):
+    for key in PATTERN_LISTS:
         if key in data:
             _check_regex_list(data[key], key)
     if "customRunners" in data:
@@ -261,7 +266,7 @@ def _merge_policy(base, layer):
     for k in ("maxFocusedTargets", "allowRepoWideInFinalGate", "allowWholeTargetInFocused", "strictUnknownScripts"):
         if k in layer:
             out[k] = layer[k]
-    for k in ("focusedPatterns", "taskFullPatterns", "repoWidePatterns", "allowCommands"):
+    for k in PATTERN_LISTS:
         if k in layer:
             out[k] = list(out[k]) + list(layer[k])
     if "customRunners" in layer:
@@ -1669,6 +1674,16 @@ def _count_flag_targets(tokens, flags):
     return count
 
 
+def _is_managed_cli(tokens):
+    cmd0 = Path(tokens[0]).name
+    if cmd0 == HOOK_MARKER:
+        return True
+    if not invocation_error.is_python_executable(cmd0):
+        return False
+    kind, target, _ = invocation_error.parse_python_invocation(tokens[1:])
+    return bool(kind == "script" and target and Path(target).name == HOOK_MARKER)
+
+
 def classify_segment(raw_segment, tokens, policy):
     """Classify one unwrapped command segment into (tier, framework, target_count, hint)."""
     if not tokens:
@@ -1717,12 +1732,8 @@ def classify_segment(raw_segment, tokens, policy):
     cmd0 = Path(tokens[0]).name
 
     # Never classify Yoyo's own test-gate wrapper invocation as a raw test (exact script position only).
-    if cmd0 == "t3-test-gate.py":
+    if _is_managed_cli(tokens):
         return "non-test", "t3-test-gate", 0, ""
-    if invocation_error.is_python_executable(cmd0):
-        py_kind, py_target, py_args = invocation_error.parse_python_invocation(tokens[1:])
-        if py_kind == "script" and py_target and Path(py_target).name == "t3-test-gate.py":
-            return "non-test", "t3-test-gate", 0, ""
 
     if cmd0 == "xcodebuild":
         return _classify_xcodebuild(tokens, policy)
@@ -1976,6 +1987,49 @@ def classify_segment(raw_segment, tokens, policy):
         return "focused", "test-script", 1, ""
 
     return "non-test", "none", 0, ""
+
+
+# `tier` is the admission tier. `evidence_kind` tells what a pass of the command proves.
+Decision = namedtuple("Decision", "tier framework target_count hint heavy_reason evidence_kind")
+
+
+def _execution_words(raw_segment, tokens):
+    """The words of a segment without its wrappers, also when xcrun has options that the suite identity keeps."""
+    words = _strip_shell_grammar(_strip_redirections(_safe_split_tokens(raw_segment)))
+    _, _, words, aborted = invocation_error.peel_command_wrappers(words, peel_xcrun_exec_flags=True)
+    return list(tokens) if aborted else _strip_shell_grammar(words) or list(tokens)
+
+
+def decide_segment(raw_segment, tokens, policy, *, exec_argv=None):
+    """The one decision about a command for hook, check, run, unlock, failure capture and correction.
+
+    `exec_argv` replaces the words of the raw text when the caller has already parsed them."""
+    tier, framework, count, hint = classify_segment(raw_segment, tokens, policy)
+    decided = Decision(tier, framework, count, hint, None, build_evidence.VERIFICATION)
+    # `run` decides about its inner command itself, so a pattern must not match that text here.
+    if not tokens or _is_managed_cli(tokens):
+        return decided
+    heavy = heavy_build.recognize(raw_segment, exec_argv or _execution_words(raw_segment, tokens), policy)
+    if heavy.reason is None:
+        return decided
+    # A tier pattern is no proof of a test, and neither is a file name that only contains the word.
+    plain = dict(policy, allowCommands=[], repoWidePatterns=[], taskFullPatterns=[], focusedPatterns=[])
+    detected, detector, _, _ = classify_segment(raw_segment, tokens, plain)
+    is_test = heavy.is_test or detected != "non-test" and detector != "test-script"
+    # A trusted allowCommands entry keeps its result for every role.
+    if framework != "policy-allow" and TIER_RANK[tier] < TIER_RANK["task-full"]:
+        tier = "task-full"
+    return decided._replace(tier=tier, heavy_reason=heavy.reason,
+                            evidence_kind=build_evidence.VERIFICATION if is_test else build_evidence.BUILD)
+
+
+def _heavy_hint(raw_segment, tier):
+    wide = " --allow-repo-wide" if tier == "repo-wide" else ""
+    script = f'python3 -B "{ROOT / "scripts" / HOOK_MARKER}"'
+    return (f"after convergence: {script} unlock-final --purpose <purpose>{wide} --reason '...', then "
+            f"{script} run -- {command_summary(raw_segment)}. For one build before that: "
+            f"{script} grant-override{wide} --reason '...', then the same run. "
+            "A build that is always free needs an allowCommands entry in the trusted test policy.")
 
 
 def classify_command(command, cwd, policy):
@@ -2426,7 +2480,8 @@ def _lease_valid(tg, head_sha):
     return True, lease
 
 
-def _already_verified(tg, head_sha, tier, suite_key=None, *, target_command_suite_key=None, target_command_tier=None):
+def _already_verified(tg, head_sha, tier, suite_key=None, *, target_command_suite_key=None, target_command_tier=None,
+                      evidence_kind=build_evidence.VERIFICATION):
     """Per-(HEAD, canonical suiteKey) dedup with I-26 unified failure-obligation bypass.
     Delegates directly to resolve_unsatisfied_obligations so unrelated repo-wide passes never block
     re-running a suite that satisfies an unsatisfied failure obligation on current HEAD.
@@ -2439,6 +2494,10 @@ def _already_verified(tg, head_sha, tier, suite_key=None, *, target_command_suit
         tg, head_sha, target_suite_key=target_command_suite_key, target_tier=target_command_tier
     ):
         return None
+
+    # Only the same build repeats a build. No other pass stands for it, and it stands for no test.
+    if evidence_kind == build_evidence.BUILD:
+        return build_evidence.passed_build(tg, head_sha, suite_key or target_command_suite_key)
 
     for rec in reversed(tg.get("verifiedFullRuns") or []):
         if rec.get("headSha") != head_sha:
@@ -2474,7 +2533,9 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, 
             "context": ctx,
         }
 
-    tier, fw, cnt, hint = classify_segment(raw_seg, tokens, ctx["policy"])
+    decision = decide_segment(raw_seg, tokens, ctx["policy"])
+    tier, fw, cnt, hint = decision[:4]
+    heavy = decision.heavy_reason
     skey = suite_identity_hash(seg_cwd, ctx["info"]["worktreeRoot"], tokens, env_overrides=env_overrides)
     base_res = {
         "governed": True,
@@ -2486,6 +2547,8 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, 
         "framework": fw,
         "targetCount": cnt,
         "hint": hint,
+        "heavyReason": heavy,
+        "evidenceKind": decision.evidence_kind,
         "matchedSegment": raw_seg,
         "effectiveCwd": str(seg_cwd),
         "suiteKey": skey,
@@ -2495,6 +2558,18 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, 
 
     if tier in ("non-test", "focused"):
         return dict(base_res, allowed=True, code="ALLOWED_" + tier.upper().replace("-", "_"), reason="Allowed.")
+
+    if ctx["role"] == "child-delegate" and heavy:
+        return dict(
+            base_res,
+            allowed=False,
+            code="CHILD_DELEGATE_FOCUSED_ONLY",
+            reason=(
+                f"'{command_summary(raw_seg)}' is a heavy build ({heavy_build.LABELS[heavy]}). A child delegate worktree "
+                f"({ctx.get('matchedBy', 'delegate')}) cannot run it. Only the host runs heavy builds, once in final-gate."
+            ),
+            hint="Report to the host that this build is needed. Use a Debug build or focused tests here.",
+        )
 
     if ctx["role"] == "child-delegate":
         return dict(
@@ -2523,14 +2598,15 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, 
     lease_ok, lease = _lease_valid(tg, head)
     is_override = bool(lease_ok and lease and lease.get("purpose") == "override")
 
-    prev = _already_verified(tg, head, tier, skey)
+    prev = _already_verified(tg, head, tier, skey, evidence_kind=decision.evidence_kind)
     if prev is not None and not is_override:
         return dict(
             base_res,
             allowed=False,
             code="ALREADY_VERIFIED_FOR_HEAD",
             reason=(
-                f"HEAD {head[:12]} already passed this {prev['tier']} suite at {prev['recordedAt']} "
+                f"HEAD {head[:12]} already passed this {prev['tier']} "
+                f"{'build' if decision.evidence_kind == build_evidence.BUILD else 'suite'} at {prev['recordedAt']} "
                 f"({prev['durationMs']}ms). Reuse existing evidence instead of re-running on unchanged HEAD."
             ),
             hint="Cite the recorded verification evidence for this HEAD, run a different required suite, or commit new changes before re-verifying.",
@@ -2541,6 +2617,17 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, 
         extra = ""
         if tg.get("lease") and tg["lease"].get("headSha") != head:
             extra = f" (previous final-gate lease for {tg['lease']['headSha'][:12]} expired because HEAD moved to {head[:12]})"
+        if heavy:
+            return dict(
+                base_res,
+                allowed=False,
+                code=code,
+                reason=(
+                    f"'{command_summary(raw_seg)}' is a heavy build ({heavy_build.LABELS[heavy]}) and is deferred to final-gate. "
+                    f"It is blocked in stage '{stage}' (scope={effective_scope}, HEAD={head[:12]}){extra}."
+                ),
+                hint=_heavy_hint(raw_seg, tier) + (f" {hint}" if hint else ""),
+            )
         return dict(
             base_res,
             allowed=False,
@@ -2559,7 +2646,7 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, 
             allowed=False,
             code="REPO_WIDE_FORBIDDEN_EVEN_IN_FINAL_GATE",
             reason=(
-                f"Unfiltered repo-wide test run ({fw}) is blocked even in final-gate "
+                f"{'Repo-wide heavy build' if heavy else 'Unfiltered repo-wide test run'} ({fw}) is blocked even in final-gate "
                 f"(HEAD={head[:12]}). Final-gate unlocks task-scoped full tests (Red-team + change-affected suites), "
                 "not whole-repository suites, unless explicitly authorized via operator policy or grant-override."
             ),
@@ -2706,21 +2793,50 @@ class ConflictError(ValueError):
     pass
 
 
-def _save_test_gate_cas(worktree_root, tg, expected_revision):
+class RunGoneError(ValueError):
+    """The activeRun is no longer the run that the caller has started."""
+
+
+class Unchanged:
+    """The result of a transition that has nothing to store."""
+
+    def __init__(self, value):
+        self.value = value
+
+
+LOCK_IS_BUSY = "the state lock is busy"
+
+
+def _run_limited(args, *, cwd, env, seconds):
+    """Run a command and end its whole group at the limit, so that no part of it writes later."""
+    with subprocess.Popen(args, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          start_new_session=True) as proc:
+        try:
+            out, err = proc.communicate(timeout=seconds)
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            raise
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+
+
+def _save_test_gate_cas(worktree_root, tg, expected_revision, seconds=None):
+    """Write `tg` if its revision is still the expected one. `seconds` limits the wait for the lock and the write."""
     script = ROOT / "scripts/t3-workflow-state.sh"
     args = [
         "bash", str(script), "update-test-gate",
         "--expected-revision", str(int(expected_revision)),
         "--json", encode(tg),
     ]
-    proc = subprocess.run(
-        args,
-        cwd=worktree_root,
-        capture_output=True,
-        text=True,
-        timeout=20,
-        env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
-    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    if seconds is None:
+        proc = subprocess.run(args, cwd=worktree_root, capture_output=True, text=True, timeout=20, env=env)
+    else:
+        # The helper needs a moment beside its wait for the lock.
+        env["T3_WF_LOCK_WAIT_MS"] = str(max(0, int(seconds * 1000)))
+        proc = _run_limited(args, cwd=worktree_root, env=env, seconds=max(0.0, seconds) + 0.3)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "update-test-gate failed").strip()
         if "STATE_CONFLICT" in err:
@@ -2740,8 +2856,10 @@ def _require_host_context(cwd):
     return ctx
 
 
-def _mutate_host_test_gate(cwd, mutator):
-    """Execute a read-validate-commit transition with monotonic-revision CAS retries under flock."""
+def _mutate_host_test_gate(cwd, mutator, before_save=None):
+    """Execute a read-validate-commit transition with monotonic-revision CAS retries under flock.
+
+    `before_save` is called before each write."""
     for _ in range(5):
         ctx = _require_host_context(cwd)
         wt = ctx["info"]["worktreeRoot"]
@@ -2750,12 +2868,54 @@ def _mutate_host_test_gate(cwd, mutator):
         expected_rev = int(tg.get("revision", 0))
         tg["revision"] = expected_rev
         result = mutator(ctx, tg)
+        if isinstance(result, Unchanged):
+            return ctx, result.value
+        if before_save:
+            before_save()
         try:
             _save_test_gate_cas(wt, tg, expected_rev)
             return ctx, result
         except ConflictError:
             continue
     raise ValueError("STATE_CONFLICT: concurrent testGate updates exceeded retry limit")
+
+
+def _pause_in_progress():
+    return ValueError("PAUSE_IN_PROGRESS: a report that pauses this task is being written. Wait a moment and retry")
+
+
+def _admit(cwd, evaluate, *, system=None, checkpoint=None):
+    """Write what `evaluate(ctx, tg)` admits. An older run that is its only obstacle is ended first, outside the CAS.
+
+    `evaluate` names that run with Unchanged(OlderRun). It is then asked once more, with the state after the end."""
+    notify = checkpoint or (lambda name: None)
+    is_first = True
+    # A resumed task starts nothing before the pause of its last report is finished.
+    pause = pause_fence.finish_pause(_require_host_context(cwd)["info"]["worktreeRoot"], system=system,
+                                     checkpoint=checkpoint)
+    if pause["status"] == "incomplete":
+        raise ValueError(f"CANCELLATION_INCOMPLETE: the pause of this task is not finished: {pause['reason']}. "
+                         "Retry, or end its run with abort-run --kill")
+    if pause["status"] == "held":
+        raise _pause_in_progress()
+
+    def _apply(ctx, tg):
+        nonlocal is_first
+        if tg.get("pause"):
+            raise _pause_in_progress()
+        result = evaluate(ctx, tg)
+        if is_first:
+            is_first = False
+            notify("evaluated")
+        return result
+
+    ctx, result = _mutate_host_test_gate(cwd, _apply, lambda: notify("issue-try"))
+    if isinstance(result, stale_run.OlderRun):
+        stale_run.end_older_run(ctx["info"]["worktreeRoot"], result.run, system=system, checkpoint=checkpoint)
+        _, result = _mutate_host_test_gate(cwd, _apply, lambda: notify("issue-try"))
+        if isinstance(result, stale_run.OlderRun):
+            raise stale_run.run_in_progress(result.run, "it started during this operation, so retry")
+    return result
 
 
 def _require_clean_tree(worktree_root):
@@ -2772,7 +2932,7 @@ def _has_head_code_defect(tg, head):
     return None
 
 
-def _verify_cr_final_gate(ctx, *, cr_base=None):
+def _verify_cr_final_gate(ctx, *, cr_base=None, allow_superseded_run=False):
     cr_script = ROOT.parent / "t3-cr-loop/scripts/t3-cr-state.sh"
     wt = ctx["info"]["worktreeRoot"]
     branch = ctx["info"]["branch"]
@@ -2788,7 +2948,8 @@ def _verify_cr_final_gate(ctx, *, cr_base=None):
     base = cr_base or ctx["state"]["taskMeta"].get("baseRef") or ctx["state"]["taskMeta"].get("targetBranch")
     require(bool(base), "stage3-final unlock requires --base or taskMeta.baseRef when CR state is active")
     proc = subprocess.run(
-        ["bash", str(cr_script), "verify-final-gate", "--base", base, "--head", ctx["info"]["head"]],
+        ["bash", str(cr_script), "verify-final-gate", "--base", base, "--head", ctx["info"]["head"],
+         *(["--allow-superseded-run"] if allow_superseded_run else [])],
         cwd=wt,
         capture_output=True,
         text=True,
@@ -2820,9 +2981,8 @@ def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl
                 f"cannot unlock final-gate while stage is '{stage}'")
         require(tg["pendingFailureDiagnosis"] is None,
                 "PENDING_FAILURE_DIAGNOSIS_REQUIRED: record root cause via record-failure-cause before re-unlocking")
-        existing_ar = tg.get("activeRun")
-        if _active_run_is_alive(existing_ar):
-            raise ValueError(f"RUN_ALREADY_IN_PROGRESS: active run {existing_ar['runId']} is still alive")
+        # The CR gate refuses every recorded run, so its unlock also clears an older one that has no process left.
+        older = stale_run.older_run(tg.get("activeRun"), head, keeps_dead=purpose != "stage3-final", system=system)
         _require_clean_tree(wt)
 
         defect = _has_head_code_defect(tg, head)
@@ -2839,23 +2999,27 @@ def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl
             )
             tgt_skey = None
             tgt_tier = None
+            tgt_kind = build_evidence.VERIFICATION
             if isinstance(target_command, str) and target_command.strip():
                 tspec = parse_final_gate_invocation(target_command, None, cwd)
                 tgt_skey = suite_identity_hash(tspec["cwd"], wt, tspec["argv"], env_overrides=tspec["env_overrides"])
-                tgt_tier, _, _, _ = classify_segment(target_command, tspec["argv"], ctx["policy"])
+                target = decide_segment(target_command, tspec["argv"], ctx["policy"], exec_argv=tspec["exec_argv"])
+                tgt_tier, tgt_kind = target.tier, target.evidence_kind
             prev_rw = _already_verified(
-                tg, head, "repo-wide", target_command_suite_key=tgt_skey, target_command_tier=tgt_tier
+                tg, head, "repo-wide", target_command_suite_key=tgt_skey, target_command_tier=tgt_tier,
+                evidence_kind=tgt_kind,
             )
             if prev_rw is not None:
                 raise ValueError(
                     f"ALREADY_VERIFIED_FOR_HEAD: HEAD {head[:12]} already passed repo-wide at {prev_rw['recordedAt']}"
+                    + ("" if tgt_skey else ". For a different build, name it with --target-command '<command>'")
                 )
 
         active_delegates = [d for d in (ow.get("allDelegates") or []) if d.get("terminalState") == "active"]
         if purpose == "stage3-final":
             require(stage == "stage3-cr-pr",
                     f"stage3-final unlock requires stage3-cr-pr (got {stage})")
-            _verify_cr_final_gate(ctx, cr_base=cr_base)
+            _verify_cr_final_gate(ctx, cr_base=cr_base, allow_superseded_run=older is not None)
         elif purpose == "stage2-final":
             require(stage in ("stage2-implementing", "stage2-calibrated"),
                     f"stage2-final unlock requires stage2-implementing or stage2-calibrated (got {stage})")
@@ -2874,6 +3038,8 @@ def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl
             require(bool(meta.get("implementationAuthorized")), "implementationAuthorized must be true for standard-final")
             require(not active_delegates, f"cannot unlock standard-final while {len(active_delegates)} active delegate(s) remain")
             require(ms.get("activeMergeIntent") is None, "cannot unlock standard-final while activeMergeIntent is open")
+        if older:
+            return Unchanged(older)
 
         issued = datetime.now(timezone.utc)
         expires = (issued + timedelta(seconds=ttl_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ") if ttl_seconds > 0 else ""
@@ -2886,11 +3052,11 @@ def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl
             "reason": reason.strip(),
             "issuedAt": issued.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "expiresAt": expires,
+            "issuedRevision": tg["revision"] + 1,
         }
         return {"unlocked": True, "head": head, "scope": "final-gate", "lease": tg["lease"]}
 
-    _, res = _mutate_host_test_gate(cwd, _apply)
-    return res
+    return _admit(cwd, _apply, system=system, checkpoint=checkpoint)
 
 
 def grant_override(cwd, *, reason, allow_repo_wide=False, allow_planning_baseline=False, runs=1, ttl_seconds=1800,
@@ -2919,6 +3085,9 @@ def grant_override(cwd, *, reason, allow_repo_wide=False, allow_planning_baselin
                 f"CODE_DEFECT_REQUIRES_NEW_HEAD: failure on HEAD {head[:12]} was diagnosed as "
                 f"'{defect['causeCategory']}'; commit a fix on a new HEAD before granting override"
             )
+        older = stale_run.older_run(tg.get("activeRun"), head, refuses_same_state=False, system=system)
+        if older:
+            return Unchanged(older)
         issued = datetime.now(timezone.utc)
         expires = (issued + timedelta(seconds=ttl_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ") if ttl_seconds > 0 else ""
         tg["scope"] = "final-gate"
@@ -2930,6 +3099,7 @@ def grant_override(cwd, *, reason, allow_repo_wide=False, allow_planning_baselin
             "reason": reason.strip(),
             "issuedAt": issued.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "expiresAt": expires,
+            "issuedRevision": tg["revision"] + 1,
         }
         tg["overrides"].append({
             "headSha": head,
@@ -2939,17 +3109,20 @@ def grant_override(cwd, *, reason, allow_repo_wide=False, allow_planning_baselin
         })
         return {"overrideGranted": True, "head": head, "lease": tg["lease"]}
 
-    _, res = _mutate_host_test_gate(cwd, _apply)
-    return res
+    return _admit(cwd, _apply, system=system, checkpoint=checkpoint)
 
 
 def claim_active_run(cwd, *, command, tier, suite_key, pid=None, pgid=0, expected_stage=None,
-                     system=None, checkpoint=None):
-    """Internal atomic activeRun claim under flock. Never replaces a live process/process-group."""
+                     evidence_kind=build_evidence.VERIFICATION, system=None, checkpoint=None):
+    """Internal atomic activeRun claim under flock. A live run of this HEAD refuses, one of another HEAD is ended first."""
     require(tier in TIERS, "invalid run tier")
     owner_pid = int(pid) if pid is not None else os.getpid()
     require(owner_pid > 0, "valid pid required")
     owner_pgid = max(0, int(pgid or 0))
+    system = system or process_identity.SYSTEM
+    # A group of another parent gets no identity, so no process ever signals it.
+    identities = {"runnerStart": system.start_identity(owner_pid),
+                  "groupStart": process_identity.child_group_identity(owner_pgid, system=system) if owner_pgid else None}
 
     def _apply(ctx, tg):
         wt = ctx["info"]["worktreeRoot"]
@@ -2962,20 +3135,18 @@ def claim_active_run(cwd, *, command, tier, suite_key, pid=None, pgid=0, expecte
         require(lease_ok, "no active valid final-gate lease for current HEAD")
         require(tg["pendingFailureDiagnosis"] is None, "PENDING_FAILURE_DIAGNOSIS_REQUIRED")
 
-        existing = tg.get("activeRun")
-        if _active_run_is_alive(existing):
-            raise ValueError(
-                f"RUN_ALREADY_IN_PROGRESS: active run {existing['runId']} (pid={existing.get('pid')}, pgid={existing.get('pgid', 0)}) is still running on HEAD {existing['headSha'][:12]}"
-            )
+        older = stale_run.older_run(tg.get("activeRun"), head, system=system)
 
         cmd_h = command_hash(command)
         is_override = lease.get("purpose") == "override"
         if tier in ("task-full", "repo-wide") and not is_override:
-            prev = _already_verified(tg, head, tier, suite_key)
+            prev = _already_verified(tg, head, tier, suite_key, evidence_kind=evidence_kind)
             if prev is not None:
                 raise ValueError(
                     f"ALREADY_VERIFIED_FOR_HEAD: HEAD {head[:12]} already passed this {prev['tier']} suite at {prev['recordedAt']}"
                 )
+        if older:
+            return Unchanged(older)
 
         run_id = str(uuid4())
         tg["activeRun"] = {
@@ -2989,72 +3160,110 @@ def claim_active_run(cwd, *, command, tier, suite_key, pid=None, pgid=0, expecte
             "commandHash": cmd_h,
             "commandSummary": command_summary(command),
             "startedAt": now_utc(),
+            **{key: value for key, value in identities.items() if value},
         }
+        if "issuedRevision" in lease:
+            tg["activeRun"]["issuedRevision"] = lease["issuedRevision"]
         return {"claimed": True, "runId": run_id, "pid": owner_pid, "pgid": owner_pgid, "headSha": head, "treeHash": tree_hash, "suiteKey": suite_key}
 
-    _, res = _mutate_host_test_gate(cwd, _apply)
-    return res
+    return _admit(cwd, _apply, system=system, checkpoint=checkpoint)
 
 
-def update_active_run_pgid(cwd, *, run_id, pgid):
-    """Attach the spawned child process-group ID (start_new_session=True) to the activeRun record."""
+def update_active_run_pgid(cwd, *, run_id, pgid, system=None, before_save=None):
+    """Attach the process group of the waiting launcher to the activeRun. Without True, the command must not start."""
     if not isinstance(pgid, int) or pgid <= 0:
-        return
+        return False
+    # Without an identity the run is allowed, and no other process ever signals it.
+    identity = process_identity.child_group_identity(pgid, system=system)
+
     def _apply(ctx, tg):
         ar = tg.get("activeRun")
-        if isinstance(ar, dict) and ar.get("runId") == run_id:
-            ar["pgid"] = pgid
+        if not isinstance(ar, dict) or ar.get("runId") != run_id:
+            return Unchanged(False)
+        ar["pgid"] = pgid
+        if identity:
+            ar["groupStart"] = identity
         return True
+
+    try:
+        return _mutate_host_test_gate(cwd, _apply, before_save)[1]
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def release_unstarted_run(cwd, *, run_id):
+    """Remove the claim of a run whose command never started. The lease and its count stay."""
+    def _apply(ctx, tg):
+        ar = tg.get("activeRun")
+        if not isinstance(ar, dict) or ar.get("runId") != run_id or ar.get("cancel"):
+            return Unchanged(None)
+        tg["activeRun"] = None
+        return None
+
     try:
         _mutate_host_test_gate(cwd, _apply)
-    except ValueError:
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        # The record has no living process, so the next claim takes its place.
         pass
 
 
+def _unverified_run(ar, reason):
+    pid, pgid = ar.get("pid") or 0, ar.get("pgid") or 0
+    return ValueError(
+        f"ACTIVE_RUN_UNVERIFIED: activeRun {ar['runId']} (pid={pid}, pgid={pgid}) is not proven to be yours or to have "
+        f"ended, so nothing was signalled: {reason}. Inspect it with: ps -A -o pid,ppid,pgid,uid,lstart,command | "
+        f"awk '$1=={pid} || $3=={pgid}'. End what is left of it yourself, then repeat abort-run without --kill"
+    )
+
+
 def abort_active_run(cwd, *, run_id=None, kill_alive=False, seconds=None, system=None, checkpoint=None):
-    """Clear a dead/legacy activeRun (or terminate+wait its live process group when kill_alive=True) and revoke lease."""
-    killed_run_id = [None]
+    """Clear a run whose processes are proven gone and revoke the lease. With kill_alive, end an owned run before."""
+    ctx = _require_host_context(cwd)
+    gate = stale_run.Gate(ctx["info"]["worktreeRoot"], stale_run.CANCEL_SECONDS if seconds is None else seconds,
+                          system, checkpoint)
+    try:
+        return _abort(gate, run_id, kill_alive)
+    except stale_run.Expired as exc:
+        raise ValueError(f"CANCELLATION_INCOMPLETE: {exc}. Repeat abort-run --kill") from None
 
-    def _apply(ctx, tg):
-        ar = tg.get("activeRun")
-        if ar is None and killed_run_id[0] is not None:
-            # The managed runner settled its own termination during our kill wait; accept as clean abort!
-            tg["scope"] = "focused-only"
-            tg["lease"] = None
-            return {"aborted": True, "runId": killed_run_id[0], "settledDuringAbort": True}
-        require(isinstance(ar, dict), "no activeRun to abort")
-        if run_id:
-            require(ar.get("runId") == run_id, "activeRun runId mismatch")
-        pid = ar.get("pid") or 0
-        pgid = ar.get("pgid") or 0
-        if _active_run_is_alive(ar):
-            if not kill_alive:
-                raise ValueError(
-                    f"ACTIVE_RUN_PROCESS_ALIVE: activeRun {ar['runId']} (pid={pid}, pgid={pgid}) is still running; wait for exit or pass --kill"
-                )
-            killed_run_id[0] = ar["runId"]
-            if pgid > 0:
-                try:
-                    os.killpg(pgid, signal.SIGTERM)
-                except OSError:
-                    pass
-            if pid > 0:
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except OSError:
-                    pass
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline and _active_run_is_alive(ar):
-                time.sleep(0.05)
-            if _active_run_is_alive(ar):
-                raise ValueError(f"ACTIVE_RUN_PROCESS_ALIVE: pid={pid}/pgid={pgid} did not exit after SIGTERM")
-        tg["activeRun"] = None
-        tg["scope"] = "focused-only"
-        tg["lease"] = None
-        return {"aborted": True, "runId": ar["runId"]}
 
-    _, res = _mutate_host_test_gate(cwd, _apply)
-    return res
+def _abort(gate, run_id, kill_alive):
+    tg = gate.read() or {}
+    ar, lease = tg.get("activeRun"), tg.get("lease")
+    require(isinstance(ar, dict), "no activeRun to abort")
+    require(not run_id or ar.get("runId") == run_id, "activeRun runId mismatch")
+    result = {"aborted": True, "runId": ar["runId"]}
+    seen = gate.observe(ar)
+    if seen.status == process_identity.OWNED_LIVE and not kill_alive:
+        raise ValueError(
+            f"ACTIVE_RUN_PROCESS_ALIVE: activeRun {ar['runId']} (pid={ar['pid']}, pgid={ar['pgid']}) is still running; "
+            "wait for exit or pass --kill"
+        )
+    if seen.status == process_identity.UNKNOWN and not (kill_alive and seen.is_pending or ar.get("cancel") and seen.group_ended):
+        raise _unverified_run(ar, seen.reason)
+    if seen.status != process_identity.PROVEN_GONE or ar.get("cancel"):
+        ended = stale_run.cancel_run(gate.worktree, ar["runId"], stale_run.OPERATOR_ABORT, seconds=gate.remaining(),
+                                     system=gate.system, checkpoint=gate.checkpoint)
+        if ended["status"] == stale_run.RETAINED:
+            raise _unverified_run(ar, ended["reason"])
+        if ended["status"] == stale_run.INCOMPLETE:
+            raise stale_run.Expired(ended["reason"])
+        if ended["status"] == stale_run.SETTLED:
+            result["settledDuringAbort"] = True
+
+    def _finish(stored):
+        current, changed = stored.get("activeRun"), False
+        if isinstance(current, dict) and current.get("runId") == ar["runId"] and not current.get("cancel"):
+            stored["activeRun"] = None
+            changed = True
+        # A lease from after the start of this abort belongs to another decision and stays.
+        if lease and stored.get("lease") and stored["lease"].get("issuedRevision") == lease.get("issuedRevision"):
+            stale_run.drop_lease(stored)
+            changed = True
+        return True if changed else None
+
+    gate.write(_finish, "abort-try")
+    return result
 
 
 def settle_active_run(
@@ -3070,6 +3279,9 @@ def settle_active_run(
     spawn_failure_kind=None,
     pre_exec_usage_rejected=None,
     output_evidence_digest=None,
+    evidence_kind=build_evidence.VERIFICATION,
+    heavy_reason=None,
+    before_save=None,
 ):
     """Atomically settle a claimed final-gate run verifying runId, tier, suiteKey, commandHash, and zero drift.
 
@@ -3086,8 +3298,13 @@ def settle_active_run(
         wt = ctx["info"]["worktreeRoot"]
         live_head = ctx["info"]["head"]
         ar = tg.get("activeRun")
-        require(isinstance(ar, dict) and ar.get("runId") == run_id,
-                "UNVERIFIED_PASS_REQUIRES_ACTIVE_RUN: no matching claimed activeRun for runId")
+        if any(row.get("runId") == run_id for row in tg.get("cancelledRuns") or []):
+            return Unchanged({"cancelled": True, "recorded": False})
+        if not isinstance(ar, dict) or ar.get("runId") != run_id:
+            raise RunGoneError("UNVERIFIED_PASS_REQUIRES_ACTIVE_RUN: no matching claimed activeRun for runId")
+        # The intent was committed first, so this result does not count.
+        if ar.get("cancel"):
+            return Unchanged({"cancelled": True, "recorded": False})
         require(ar.get("tier") == tier, f"activeRun tier mismatch (claimed={ar.get('tier')}, settled={tier})")
         require(ar.get("suiteKey") == suite_key, "activeRun suiteKey mismatch")
         require(ar.get("commandHash") == command_hash(command), "command does not match claimed activeRun")
@@ -3104,16 +3321,17 @@ def settle_active_run(
         # State transitions cannot cross a live claim and clear leases on leaving planning.
         # This also handles old planning overrides without changing persisted state.
         planning = ctx["state"]["stage"] == "stage1-planning"
-        if exit_code != 0 or drifted:
+        lease = tg.get("lease")
+        if not lease:
             tg["scope"] = "focused-only"
-            tg["lease"] = None
-        elif planning or tier in ("task-full", "repo-wide"):
-            lease = tg.get("lease")
-            if (lease and lease.get("headSha") == expected_head and lease["remainingRuns"] > 1):
-                lease["remainingRuns"] -= 1
-            else:
-                tg["lease"] = None
-                tg["scope"] = "focused-only"
+        elif stale_run.owns_lease(ar, lease):
+            if exit_code != 0 or drifted:
+                stale_run.drop_lease(tg)
+            elif planning or tier in ("task-full", "repo-wide"):
+                if lease["remainingRuns"] > 1:
+                    lease["remainingRuns"] -= 1
+                else:
+                    stale_run.drop_lease(tg)
 
         if planning:
             return {"planningBaseline": True, "drifted": drifted, "recorded": False}
@@ -3135,6 +3353,7 @@ def settle_active_run(
                 "durationMs": duration_ms,
                 "failedAt": now_utc(),
                 "diagnosisRequired": True,
+                "evidenceKind": evidence_kind,
             }
             if pre_exec_usage_rejected is not None:
                 pending["preExecUsageRejected"] = bool(pre_exec_usage_rejected)
@@ -3163,10 +3382,10 @@ def settle_active_run(
             "durationMs": duration_ms,
             "recordedAt": now_utc(),
         }
-        tg["verifiedFullRuns"].append(entry)
+        entry = build_evidence.record_pass(tg, entry, evidence_kind, heavy_reason)
         return {"drifted": False, "recorded": True, "entry": entry, "scope": tg["scope"]}
 
-    _, res = _mutate_host_test_gate(cwd, _apply)
+    _, res = _mutate_host_test_gate(cwd, _apply, before_save)
     return res
 
 
@@ -3179,16 +3398,18 @@ def record_full_failure(cwd, *, command, tier, exit_code, duration_ms):
         require(ctx["state"]["stage"] != "stage1-planning",
                 "Record planning baseline failures in the task plan, outside final verification")
         ar = tg.get("activeRun")
-        if _active_run_is_alive(ar):
+        if _active_run_is_alive(ar) or ar and ar.get("cancel"):
             raise ValueError(f"RUN_ALREADY_IN_PROGRESS: cannot overwrite live activeRun {ar['runId']}")
         require(
             tg.get("pendingFailureDiagnosis") is None,
             "PENDING_FAILURE_DIAGNOSIS_REQUIRED: resolve existing failure diagnosis before recording another failure",
         )
         head = ctx["info"]["head"]
+        kind = build_evidence.VERIFICATION
         try:
             spec = parse_final_gate_invocation(command, None, cwd)
             skey = suite_identity_hash(spec["cwd"], ctx["info"]["worktreeRoot"], spec["argv"], spec["env_overrides"])
+            kind = decide_segment(command, spec["argv"], ctx["policy"], exec_argv=spec["exec_argv"]).evidence_kind
         except ValueError:
             skey = command_hash(command)
         pending = {
@@ -3200,6 +3421,7 @@ def record_full_failure(cwd, *, command, tier, exit_code, duration_ms):
             "durationMs": duration_ms,
             "failedAt": now_utc(),
             "diagnosisRequired": True,
+            "evidenceKind": kind,
         }
         tg["scope"] = "focused-only"
         tg["lease"] = None
@@ -3236,7 +3458,15 @@ def record_failure_cause(
         spec = parse_final_gate_invocation(raw_cmd, None, cwd)
         c_hash = suite_identity_hash(spec["cwd"], ctx["info"]["worktreeRoot"], spec["argv"], env_overrides=spec["env_overrides"])
         require(c_hash != source_hash, "INVOCATION_CHAIN_CYCLE: --corrected-command resolves to the same suite as the failed command")
-        c_tier, _, _, _ = classify_segment(raw_cmd, spec["argv"], ctx["policy"])
+        target = decide_segment(raw_cmd, spec["argv"], ctx["policy"], exec_argv=spec["exec_argv"])
+        c_tier = target.tier
+        source_kind = build_evidence.failure_kind(candidate_base or {})
+        require(
+            target.evidence_kind == source_kind,
+            f"CORRECTION_KIND_MISMATCH: the failed command is recorded as {source_kind} and --corrected-command is "
+            f"{target.evidence_kind}. A build corrects only a build, and a test only a test. "
+            "A failure without a recorded kind counts as verification",
+        )
         eff_source_tier = source_tier if source_tier in TIER_RANK else "task-full"
         require(
             TIER_RANK.get(c_tier, 0) >= TIER_RANK.get(eff_source_tier, 2),
@@ -3322,8 +3552,9 @@ def record_failure_cause(
                     "preventionHint": prevention_hint.strip(),
                     "diagnosedAt": now_utc(),
                 }
-                if pending.get("actualTier"):
-                    record_item["actualTier"] = pending["actualTier"]
+                for opt_k in ("actualTier", "evidenceKind"):
+                    if pending.get(opt_k):
+                        record_item[opt_k] = pending[opt_k]
                 tg["failureHistory"].append(record_item)
                 tg["pendingFailureDiagnosis"] = None
             else:
@@ -3414,7 +3645,8 @@ def record_failure_cause(
             "preventionHint": prevention_hint.strip(),
             "diagnosedAt": now_utc(),
         }
-        for opt_k in ("actualTier", "runId", "spawnFailureKind", "preExecUsageRejected", "outputEvidenceDigest"):
+        for opt_k in ("actualTier", "runId", "spawnFailureKind", "preExecUsageRejected", "outputEvidenceDigest",
+                      "evidenceKind"):
             if opt_k in pending:
                 record_item[opt_k] = pending[opt_k]
         if category == "invocation-error":

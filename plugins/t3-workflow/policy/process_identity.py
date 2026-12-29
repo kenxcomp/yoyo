@@ -1,73 +1,278 @@
 """Ownership proof for a recorded managed run, and the one verified group signal.
 
-Contract stub: nothing can be proven, so nothing is ever signalled.
+A process ID can be reused, so a recorded ID alone proves nothing. A start identity is an opaque string that belongs
+to one process of one boot. It stays the same over `exec`.
 """
 from collections import namedtuple
+import ctypes
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import time
 
 OWNED_LIVE, PROVEN_GONE, UNKNOWN = "owned-live", "proven-gone", "unknown"
+MEMBER_LIMIT = 64
+SNAPSHOT_SECONDS = 5.0
 
 # One process of a snapshot. `stat` is the state column of ps.
 Process = namedtuple("Process", "ppid pgid uid stat")
 
 # `status` is OWNED_LIVE, PROVEN_GONE or UNKNOWN. `reused` tells that a recorded ID is held by another process.
 # `members` are the verified members of the group as (pid, start identity). `reason` is one sentence for people.
-Observation = namedtuple("Observation", "status reused members reason")
+# `is_pending` is only for UNKNOWN: the runner can still live and its command does not, so the run is about to start
+# or to settle by itself. `group_ended` tells that no process of the group is left, also while the runner lives.
+Observation = namedtuple("Observation", "status reused members reason is_pending group_ended", defaults=(False, False))
+
+DARWIN, LINUX = "darwin-bsdinfo:", "linux-proc:"
+PROC_PIDTBSDINFO = 3
+# struct proc_bsdinfo of <sys/proc_info.h>. Its last two members are the start time in seconds and microseconds.
+BSDINFO = struct.Struct("=12I16s32s5Ii2Q")
+
+
+def parse_snapshot(text):
+    """{pid: Process} of `ps -A -o pid=,ppid=,pgid=,uid=,stat=`, or None if a line is not readable."""
+    found = {}
+    for line in text.splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        try:
+            pid, ppid, pgid, uid = map(int, fields[:4])
+            found[pid] = Process(ppid, pgid, uid, fields[4])
+        except (ValueError, IndexError):
+            return None
+    return found or None
+
+
+def parse_bsdinfo(data):
+    if len(data) != BSDINFO.size:
+        return None
+    seconds, microseconds = BSDINFO.unpack(data)[-2:]
+    return f"{DARWIN}{seconds}.{microseconds}" if seconds else None
+
+
+def parse_proc_stat(text, boot_id):
+    """The name in the second field can contain spaces and brackets, so the fields count from its last bracket."""
+    fields = text.rpartition(")")[2].split()
+    if len(fields) < 20 or not fields[19].isdigit() or not boot_id.strip():
+        return None
+    return f"{LINUX}{boot_id.strip()}:{fields[19]}"
 
 
 class System:
     """What the proof reads from the operating system, and the only place that sends a signal. Tests subclass it."""
 
     def own_pid(self):
-        return 0
+        return os.getpid()
 
     def own_pgid(self):
-        return 0
+        return os.getpgrp()
 
     def own_uid(self):
-        return -1
+        return os.getuid()
 
     def start_identity(self, pid):
         """Opaque start identity of a readable process, else None."""
+        try:
+            if sys.platform == "darwin":
+                buffer = ctypes.create_string_buffer(BSDINFO.size)
+                size = _libsystem().proc_pidinfo(pid, PROC_PIDTBSDINFO, ctypes.c_uint64(0), buffer, BSDINFO.size)
+                return parse_bsdinfo(buffer.raw[:size]) if size > 0 else None
+            if sys.platform.startswith("linux"):
+                return parse_proc_stat(Path(f"/proc/{int(pid)}/stat").read_text(errors="replace"), _boot_id())
+        except (OSError, AttributeError, ValueError, ctypes.ArgumentError):
+            pass
         return None
 
     def start_time(self, identity):
         """Seconds since the epoch at which the process of this identity started, else None."""
+        try:
+            if identity.startswith(DARWIN):
+                seconds, microseconds = identity[len(DARWIN):].split(".")
+                return int(seconds) + int(microseconds) / 1_000_000
+            if identity.startswith(LINUX) and identity.split(":")[1] == _boot_id():
+                return self.boot_time() + int(identity.rsplit(":", 1)[1]) / os.sysconf("SC_CLK_TCK")
+        except (OSError, AttributeError, ValueError, TypeError):
+            pass
         return None
 
     def boot_time(self):
         """Seconds since the epoch at which the system booted, else None."""
-        return None
+        try:
+            if sys.platform == "darwin":
+                value = (ctypes.c_int64 * 2)()
+                size = ctypes.c_size_t(ctypes.sizeof(value))
+                if _libsystem().sysctlbyname(b"kern.boottime", value, ctypes.byref(size), None, ctypes.c_size_t(0)):
+                    return None
+                return float(value[0]) or None
+            # The start ticks of /proc count on this clock.
+            return time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
+        except (OSError, AttributeError):
+            return None
 
     def snapshot(self, timeout=None):
         """Every process as {pid: Process}, or None when the list is not complete."""
-        return None
+        limit = SNAPSHOT_SECONDS if timeout is None else timeout
+        if limit <= 0:
+            return None
+        try:
+            listed = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid=,uid=,stat="], capture_output=True, text=True,
+                                    timeout=limit, stdin=subprocess.DEVNULL, env={**os.environ, "LC_ALL": "C"})
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+        return parse_snapshot(listed.stdout) if listed.returncode == 0 else None
 
     def session(self, pid):
-        return None
+        try:
+            return os.getsid(pid)
+        except OSError:
+            return None
 
     def killpg(self, pgid, signum):
-        raise OSError("contract stub")
+        os.killpg(pgid, signum)
 
     def monotonic(self):
-        return 0.0
+        return time.monotonic()
 
     def sleep(self, seconds):
-        return None
+        time.sleep(seconds)
+
+
+def _libsystem():
+    return ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+
+
+def _boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
 SYSTEM = System()
 
 
+def is_living(process):
+    """A zombie has ended. Only its parent has not read the exit status yet."""
+    return process is not None and not process.stat.startswith("Z")
+
+
+def started_later(moment, started_at):
+    """Whether `moment` is in a later second than the recorded time, which has no fraction."""
+    try:
+        recorded = datetime.strptime(started_at or "", "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    return moment is not None and moment >= recorded.timestamp() + 1
+
+
+def _runner_state(run, processes, system):
+    """gone, reused, living or unknown."""
+    pid = run.get("pid") or 0
+    if pid <= 0 or not is_living(processes.get(pid)):
+        return "gone"
+    identity = system.start_identity(pid)
+    if identity is None:
+        return "unknown"
+    if run.get("runnerStart"):
+        return "living" if identity == run["runnerStart"] else "reused"
+    # The runner exists before it claims, so a process from a later second is another one.
+    return "reused" if started_later(system.start_time(identity), run.get("startedAt")) else "unknown"
+
+
+def _own_lineage(processes, system):
+    """This process and its ancestors, or None if the snapshot does not have them."""
+    lineage, pid = [], system.own_pid()
+    while pid > 1 and pid not in lineage:
+        if pid not in processes:
+            # A parent in another PID namespace has the number 0 and ends the walk above.
+            return None
+        lineage.append(pid)
+        pid = processes[pid].ppid
+    return lineage
+
+
+def _group_state(run, processes, known, system):
+    """(gone, reused, owned or unknown, the verified members, one sentence)."""
+    pgid = run.get("pgid") or 0
+    if pgid <= 0:
+        return "gone", (), "no process group is recorded"
+    group = {pid: process for pid, process in processes.items() if process.pgid == pgid and is_living(process)}
+    if not group:
+        return "reused" if is_living(processes.get(pgid)) else "gone", (), "the process group is empty"
+    start = run.get("groupStart")
+    if not start:
+        return "unknown", (), "the process group has no recorded start identity"
+    leader = pgid if pgid in group else None
+    if leader:
+        identity = system.start_identity(leader)
+        if identity is None:
+            return "unknown", (), "the start identity of the group leader cannot be read"
+        if identity != start:
+            return "reused", (), "another process has the ID of the group leader"
+        witness = leader
+    else:
+        # The ID of a group is not used again while a member remains, so one known member proves the whole group.
+        witness = next((pid for pid, identity in known
+                        if pid in group and system.start_identity(pid) == identity), None)
+        if witness is None:
+            return "unknown", (), "the group leader has ended and no remaining process was verified before"
+    lineage = _own_lineage(processes, system)
+    if pgid <= 1 or group[witness].uid != system.own_uid():
+        return "unknown", (), "the process group belongs to another user"
+    session = system.session(witness)
+    if (lineage is None or pgid == system.own_pgid() or set(lineage) & set(group)
+            or session is None or session == system.session(system.own_pid())):
+        return "unknown", (), "the process group is not separate from this process"
+    others = [pid for pid in sorted(group) if pid != witness][:MEMBER_LIMIT - 1]
+    identities = [(pid, system.start_identity(pid)) for pid in [witness, *others]]
+    return "owned", tuple((pid, identity) for pid, identity in identities if identity), "the process group is verified"
+
+
 def observe(run, *, members=(), system=None, timeout=None):
     """Observe the processes of an activeRun record. `members` were verified earlier by the same cancellation."""
-    return Observation(UNKNOWN, False, (), "contract stub")
+    system = system or SYSTEM
+    processes = system.snapshot(timeout)
+    # The list must at least have the process that asked for it.
+    if not processes or system.own_pid() not in processes:
+        return Observation(UNKNOWN, False, (), "the process list could not be read completely")
+    group, verified, reason = _group_state(run, processes, members, system)
+    if group == "owned":
+        return Observation(OWNED_LIVE, False, verified, reason)
+    runner = _runner_state(run, processes, system)
+    is_reused = "reused" in (group, runner)
+    has_ended = group != "unknown"
+    if has_ended and runner in ("gone", "reused"):
+        return Observation(PROVEN_GONE, is_reused, (), "no recorded process is alive", group_ended=True)
+    if started_later(system.boot_time(), run.get("startedAt")):
+        return Observation(PROVEN_GONE, True, (), "the system was started again after this run", group_ended=True)
+    has_leader = is_living(processes.get(run.get("pgid") or 0)) and group != "reused"
+    is_pending = runner in ("living", "unknown") and not has_leader
+    if has_ended:
+        reason = "the runner is alive and its command is not"
+    return Observation(UNKNOWN, is_reused, (), reason, is_pending, has_ended)
 
 
 def child_group_identity(pgid, *, system=None):
     """Start identity of `pgid` when its leader is a living child of this process in its own session, else None."""
-    return None
+    system = system or SYSTEM
+    own = system.own_pid()
+    if pgid <= 1 or pgid in (own, system.own_pgid()) or system.session(pgid) != pgid:
+        return None
+    leader = (system.snapshot() or {}).get(pgid)
+    if not is_living(leader) or leader.ppid != own or leader.pgid != pgid or system.session(own) == pgid:
+        return None
+    return system.start_identity(pgid)
 
 
 def signal_group(run, signum, *, members=(), system=None, timeout=None):
     """Prove ownership again and send `signum` to the group. Returns the observation, signals only OWNED_LIVE."""
-    return observe(run, members=members, system=system, timeout=timeout)
+    system = system or SYSTEM
+    observation = observe(run, members=members, system=system, timeout=timeout)
+    if observation.status == OWNED_LIVE:
+        try:
+            system.killpg(run["pgid"], signum)
+        except OSError:
+            # The group ended after the proof. The next observation tells.
+            pass
+    return observation

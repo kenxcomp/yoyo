@@ -1,5 +1,6 @@
 """AC-8 invocation-error evidence capture, legacy proof checks, and unified failure-obligation resolution (I-26)."""
 import hashlib
+import marshal
 import os
 from pathlib import Path
 import re
@@ -9,6 +10,8 @@ import subprocess
 import sys
 import threading
 import time
+
+from policy import build_evidence
 
 TIER_ORDER = ("non-test", "focused", "task-full", "repo-wide")
 TIER_RANK = {name: idx for idx, name in enumerate(TIER_ORDER)}
@@ -628,47 +631,179 @@ def verify_legacy_evidence_file(
     return hashlib.sha256(raw_bytes).hexdigest()
 
 
-def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_session=True, runner=None):
-    """Run managed command with shell=False, live unbuffered terminal streaming (C27), and runner-scoped O(1)-memory analysis (C11, C20)."""
+# A managed command starts through this program, so that its process group is recorded before anything of it runs. It
+# waits for its orders and then becomes the command, with the same process ID, group, session and start identity. It
+# uses built-in modules only, because every managed run waits for it. Without complete orders it ends.
+_LAUNCHER = """
+import marshal, posix, sys, _signal
+if _signal.getsignal(_signal.SIGINT) is not _signal.SIG_IGN:
+    _signal.signal(_signal.SIGINT, _signal.SIG_DFL)
+orders, failure = int(sys.argv[1]), int(sys.argv[2])
+posix.set_inheritable(failure, False)
+data = b""
+while True:
+    chunk = posix.read(orders, 65536)
+    if not chunk:
+        break
+    data += chunk
+if len(data) < 8 or int.from_bytes(data[:8], "big") != len(data) - 8:
+    posix._exit(1)
+posix.close(orders)
+paths, argv, env = marshal.loads(data[8:])
+for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
+    if hasattr(_signal, name):
+        _signal.signal(getattr(_signal, name), _signal.SIG_DFL)
+code = 0
+for path in paths:
+    try:
+        posix.execve(path, argv, env)
+    except OSError as exc:
+        # As in subprocess: the first error that is not about a missing file counts, else the last one.
+        last = exc.errno
+        if not code and not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+            code = last
+posix.write(failure, str(code or last).encode())
+posix._exit(127)
+"""
+
+
+def _orders(exec_argv, env):
+    """What the launcher reads: the candidates for the executable, the arguments and the environment."""
+    argv = [os.fsencode(arg) for arg in exec_argv]
+    if os.path.dirname(argv[0]):
+        paths = [argv[0]]
+    else:
+        paths = [os.path.join(os.fsencode(place), argv[0]) for place in os.get_exec_path(env)]
+    data = marshal.dumps((paths, argv, {os.fsencode(k): os.fsencode(v) for k, v in env.items()}))
+    return len(data).to_bytes(8, "big") + data
+
+
+def _spawn_failure(exc, started, runner):
+    kind, exit_code = (("exec-not-found", 127) if isinstance(exc, FileNotFoundError)
+                       else ("exec-permission", 126) if isinstance(exc, PermissionError) else ("exec-os-error", 127))
+    sys.stderr.write(f"t3-test-gate: failed to execute command: {exc}\n")
+    duration_ms = max(0, int((time.monotonic() - started) * 1000))
+    evidence = analyze_pre_exec_evidence("", str(exc), exit_code=exit_code, duration_ms=duration_ms,
+                                         spawn_failure_kind=kind, runner=runner)
+    return {"exitCode": exit_code, "durationMs": duration_ms, **evidence}
+
+
+def _write_all(fd, data):
+    while data:
+        data = data[os.write(fd, data):]
+
+
+class _Launch:
+    """The launcher process of one managed run and its two private pipes."""
+
+    def __init__(self, cwd, start_new_session):
+        orders, self._orders = os.pipe()
+        self._failure, failure = os.pipe()
+        try:
+            self.proc = subprocess.Popen(
+                [sys.executable, "-I", "-S", "-c", _LAUNCHER, str(orders), str(failure)],
+                cwd=cwd, env={}, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                pass_fds=(orders, failure), start_new_session=start_new_session,
+            )
+        except BaseException:
+            self.close()
+            raise
+        finally:
+            os.close(orders)
+            os.close(failure)
+        self._is_reaped = False
+
+    def close(self):
+        """Close this side of the pipes. A launcher that still waits ends at once and starts nothing."""
+        for name in ("_orders", "_failure"):
+            fd = getattr(self, name)
+            if fd is not None:
+                setattr(self, name, None)
+                os.close(fd)
+
+    def start(self, orders):
+        """Let the launcher become the command. Returns the error number of a failed start, else None."""
+        try:
+            _write_all(self._orders, orders)
+        except BrokenPipeError:
+            # A signal ended the launcher. The exit status tells it.
+            pass
+        fd, self._orders = self._orders, None
+        os.close(fd)
+        code = b""
+        while chunk := os.read(self._failure, 16):
+            code += chunk
+        return int(code) if code else None
+
+    def forward(self, signum, _frame=None):
+        # No subprocess and no lock, because this runs in a signal handler. After the exit status is read, another
+        # group can have this ID.
+        if not self._is_reaped:
+            try:
+                os.killpg(self.proc.pid, signum)
+            except OSError:
+                pass
+
+    def wait(self):
+        # Wait without reading the exit status first, so that `forward` stops before the ID is free.
+        if hasattr(os, "waitid") and self.proc.returncode is None:
+            try:
+                os.waitid(os.P_PID, self.proc.pid, os.WEXITED | os.WNOWAIT)
+            except ChildProcessError:
+                pass
+            self._is_reaped = True
+        exit_code = self.proc.wait()
+        self._is_reaped = True
+        return exit_code
+
+    def discard(self):
+        """End a launcher that got no orders."""
+        self.close()
+        self.wait()
+        self.proc.stdout.close()
+        self.proc.stderr.close()
+
+
+def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_session=True, runner=None, on_running=None):
+    """Run managed command with shell=False, live unbuffered terminal streaming (C27), and runner-scoped O(1)-memory analysis (C11, C20).
+
+    The command starts only after `on_started(pgid)` has returned. With the result False nothing of it runs, and the
+    result has `notStarted`. `on_running()` is called when the command has started."""
     started = time.monotonic()
     runner = runner or detect_runner(exec_argv=exec_argv)
-    out_collector = _StreamCollector(runner=runner)
-    err_collector = _StreamCollector(runner=runner)
-    spawn_kind = None
-    exec_rc = 127
+    orders = _orders(exec_argv, env)
+    try:
+        launch = _Launch(cwd, start_new_session)
+    except OSError as exc:
+        return _spawn_failure(exc, started, runner)
+    previous = {signum: signal.signal(signum, launch.forward) for signum in (signal.SIGTERM, signal.SIGINT)}
+
+    def restore_signals():
+        while previous:
+            signal.signal(*previous.popitem())
 
     try:
-        proc = subprocess.Popen(
-            exec_argv,
-            cwd=cwd,
-            env=env,
-            shell=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=start_new_session,
-        )
-    except FileNotFoundError as exc:
-        sys.stderr.write(f"t3-test-gate: failed to execute command: {exc}\n")
-        spawn_kind = "exec-not-found"
-        duration_ms = max(0, int((time.monotonic() - started) * 1000))
-        ev = analyze_pre_exec_evidence("", str(exc), exit_code=127, duration_ms=duration_ms, spawn_failure_kind=spawn_kind, runner=runner)
-        return {"exitCode": 127, "durationMs": duration_ms, **ev}
-    except PermissionError as exc:
-        sys.stderr.write(f"t3-test-gate: failed to execute command: {exc}\n")
-        spawn_kind = "exec-permission"
-        duration_ms = max(0, int((time.monotonic() - started) * 1000))
-        ev = analyze_pre_exec_evidence("", str(exc), exit_code=126, duration_ms=duration_ms, spawn_failure_kind=spawn_kind, runner=runner)
-        return {"exitCode": 126, "durationMs": duration_ms, **ev}
-    except OSError as exc:
-        sys.stderr.write(f"t3-test-gate: failed to execute command: {exc}\n")
-        spawn_kind = "exec-os-error"
-        duration_ms = max(0, int((time.monotonic() - started) * 1000))
-        ev = analyze_pre_exec_evidence("", str(exc), exit_code=127, duration_ms=duration_ms, spawn_failure_kind=spawn_kind, runner=runner)
-        return {"exitCode": 127, "durationMs": duration_ms, **ev}
+        if on_started is not None and on_started(launch.proc.pid) is False:
+            launch.discard()
+            evidence = analyze_pre_exec_evidence("", "", exit_code=1, duration_ms=0, runner="wrapper")
+            return {"exitCode": 1, "durationMs": 0, **evidence, "notStarted": True}
+        started = time.monotonic()
+        code = launch.start(orders)
+        if code is not None:
+            launch.discard()
+            return _spawn_failure(OSError(code, os.strerror(code), exec_argv[0]), started, runner)
+        return _tee(launch, started, runner, on_running, restore_signals)
+    finally:
+        # After an exception the launcher still waits. This ends it without a start.
+        launch.close()
+        restore_signals()
 
-    child_pgid = proc.pid
-    if on_started is not None:
-        on_started(child_pgid)
+
+def _tee(launch, started, runner, on_running, restore_signals):
+    """Stream the output of the running command until it ends, and describe its result."""
+    out_collector = _StreamCollector(runner=runner)
+    err_collector = _StreamCollector(runner=runner)
+    proc = launch.proc
 
     def _pump(pipe, dest, collector):
         fd = pipe.fileno()
@@ -699,21 +834,12 @@ def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_sess
     t_out.start()
     t_err.start()
 
-    def _forward_signal(signum, _frame):
-        try:
-            os.killpg(child_pgid, signum)
-        except OSError:
-            pass
-
-    prev_term = signal.signal(signal.SIGTERM, _forward_signal)
-    prev_int = signal.signal(signal.SIGINT, _forward_signal)
-    try:
-        exec_rc = proc.wait()
-    finally:
-        signal.signal(signal.SIGTERM, prev_term)
-        signal.signal(signal.SIGINT, prev_int)
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
+    if on_running is not None:
+        on_running()
+    exec_rc = launch.wait()
+    restore_signals()
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
 
     duration_ms = max(0, int((time.monotonic() - started) * 1000))
     out_b = out_collector.bounded_text()
@@ -841,6 +967,7 @@ def resolve_unsatisfied_obligations(tg, head_sha):
                     tgt_tier = req_tier
                 raw_obligations.append({
                     "kind": "invocation-chain",
+                    "evidenceKind": build_evidence.failure_kind(start_rec),
                     "suiteKey": tgt_hash,
                     "requiredTier": req_tier,
                     "targetTier": tgt_tier,
@@ -858,6 +985,7 @@ def resolve_unsatisfied_obligations(tg, head_sha):
         t = f.get("actualTier") or f.get("tier") or "task-full"
         raw_obligations.append({
             "kind": "real-failure",
+            "evidenceKind": build_evidence.failure_kind(f),
             "suiteKey": ch,
             "requiredTier": t,
             "targetTier": t,
@@ -866,10 +994,11 @@ def resolve_unsatisfied_obligations(tg, head_sha):
             "sourceHashes": [ch],
         })
 
-    # Merge obligations targeting the same suiteKey by taking strictest tier & latest rev/ts
+    # Merge obligations targeting the same suiteKey by taking strictest tier & latest rev/ts. Builds and verification
+    # stay apart, so a later build failure cannot reopen a verification failure that its own pass has settled.
     merged = {}
     for ob in raw_obligations:
-        key = ob["suiteKey"]
+        key = (ob["suiteKey"], ob["evidenceKind"])
         if key not in merged:
             merged[key] = dict(ob)
             continue
@@ -886,13 +1015,13 @@ def resolve_unsatisfied_obligations(tg, head_sha):
             if sh not in cur["sourceHashes"]:
                 cur["sourceHashes"].append(sh)
 
-    passes = [
-        r for r in (tg.get("verifiedFullRuns") or [])
-        if isinstance(r, dict) and r.get("headSha") == head_sha
-    ]
+    passes = {
+        kind: [r for r in build_evidence.passes_for(tg, kind) if isinstance(r, dict) and r.get("headSha") == head_sha]
+        for kind in (build_evidence.BUILD, build_evidence.VERIFICATION)
+    }
     unsatisfied = [
         ob for ob in merged.values()
-        if not any(_pass_satisfies(p, ob) for p in passes)
+        if not any(_pass_satisfies(p, ob) for p in passes[ob["evidenceKind"]])
     ]
     return {"codeDefects": [], "cycleError": None, "obligations": unsatisfied}
 

@@ -212,6 +212,14 @@ With several coordinators running, their questions are spread over several threa
 
 PR merges, releases and other irreversible steps need a fresh answer that names the number. Mockups, model settings and secrets stay in the coordinator thread. In autonomous mode only opened and merged PRs, finished tasks, the end of the session and real external blockers reach Kerrigan. Handoffs and peer inquiries still go directly from coordinator to coordinator. See the [Kerrigan reference](references/kerrigan.md).
 
+### Heavy builds and outdated runs
+
+With the test-gate hook installed, archives, exports and Release builds wait for the final gate, like a full test suite. Debug builds stay free. Add your own expensive commands with `heavyBuildPatterns` and `releaseBuildPatterns` in the test policy. A build that passes is recorded as a build and never counts as a test.
+
+A managed run that nobody needs any more ends by itself: after a new commit, the next unlock or run replaces it, and a Worker that pauses for your decision stops its own run. The gate signals only processes that are proven to be its own. Everything else stays untouched, and the message says what to do. See [heavy builds, automatic ends, limits and the upgrade order](references/test-scope.md#heavy-builds).
+
+Update `t3-workflow` and `t3-cr-loop` together, for every agent on the machine, while no managed run is active.
+
 ### Build outputs and disk audit
 
 Builds of a task leave gigabytes behind. With the test-gate hook installed, folders that `xcodebuild`, `swift build` and build scripts name on the command line are registered for the task. A missing `-derivedDataPath` gives a hint with a folder to use, and no command is ever changed or blocked for it. When a coordinated task is wrapped up, its receipt is compared with these folders and the disk. If something is missing, the Worker corrects its report before the task is settled.

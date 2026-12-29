@@ -154,3 +154,101 @@ eligible clean exact-version results only if all required inputs and coverage
 match. Reconcile actual IDs and unresolved transfers before signing off.
 Release selection runs on the authorized candidate only. It grants no permission
 to publish or to bypass platform constraints, shared locks or runner policies.
+
+## Heavy builds
+
+Archives, exports and Release builds wait for the final gate of the Host, like a full
+suite. The test gate defers them in the hook, in `check` and in `run`. A child delegate
+never runs one.
+
+| Command | Decision |
+| --- | --- |
+| `xcodebuild` with `archive` or `-exportArchive` | Heavy |
+| Any `xcodebuild` build or test action with an explicit Release configuration, also `Release-Prod` or `App.Release` | Heavy. A Release test stays a test and counts as one. |
+| Debug and default builds, information queries, `clean` alone, a dry run | As before |
+| `Production`, `Staging`, `AppStore` and other project names, `swift build`, `cargo build --release` | As before. Add a pattern if one of them is expensive in your project. |
+
+Two optional lists in `.t3-test-policy.json` and `~/.config/t3-workflow/test-policy.json`
+hold regular expressions for other tools. `releaseBuildPatterns` is for release and
+distribution work and `heavyBuildPatterns` for cost of any other kind. Both have the same
+effect and the same limits as the existing lists. A trusted `allowCommands` entry frees a
+command for Host and child, also a heavy one.
+
+```json
+{"heavyBuildPatterns": ["^make bundle\\b"], "releaseBuildPatterns": ["^fastlane (beta|release)\\b"]}
+```
+
+`check --json` answers with `heavyReason` (`xcode`, `heavy-pattern`, `release-pattern` or
+null) and `evidenceKind` (`build` or `verification`). A blocked command names the way out:
+`unlock-final` and then `run -- <command>` after convergence, or `grant-override` for one
+build before it.
+
+A build proves no behavior. Its pass goes to `testGate.buildRuns`, never to
+`verifiedFullRuns`, so it cannot satisfy `verify-final-gate --require-verified`. A failed
+build needs a diagnosis like a failed test. A later pass of the same build resolves it. A
+build can correct a malformed build, but not a failed test (`CORRECTION_KIND_MISMATCH`).
+The same build is refused twice on one HEAD. After a repo-wide pass, name a different
+build with `unlock-final --allow-repo-wide --target-command '<command>'`.
+
+## Runs that are ended automatically
+
+A managed run (`t3-test-gate.py run`) whose result nobody needs any more is ended in two cases:
+
+- **Newer state.** `unlock-final`, `grant-override` or the next `run` finds a live run of
+  another HEAD. It checks everything else first, ends that run and goes on. A live run of
+  the same HEAD still refuses with `RUN_ALREADY_IN_PROGRESS`.
+- **Pause.** A `decision.required` report of `t3-flow.py result` revokes the lease and ends
+  the run that existed before the report. The report, its wake and its exit status do not
+  change. The resumed task unlocks again.
+
+The run gets `SIGTERM`, two seconds later `SIGKILL`, and the whole operation takes six
+seconds at most. It prints `[T3_TEST_GATE_CANCELLED]` and exits with 42. A cancelled run is
+neither a pass nor a failure and needs no diagnosis. `status` lists the last 20 in
+`cancelledRuns`. Only a process group that is proven to be the recorded one gets a signal.
+
+| Message | Meaning and next step |
+| --- | --- |
+| `PAUSE_IN_PROGRESS` | A report is being written. Wait a moment and retry. |
+| `CANCELLATION_INCOMPLETE` | The time limit ended. Retry, or use `abort-run --kill`. |
+| `RUN_ALREADY_IN_PROGRESS` | A run of this HEAD is active, or the ownership of an older one is not proven. Wait, or use `abort-run`. |
+| `ACTIVE_RUN_PROCESS_ALIVE` | Plain `abort-run` clears only a run that has ended. `abort-run --kill` ends it. |
+| `ACTIVE_RUN_UNVERIFIED` | Nothing was signalled. Inspect the processes with the printed `ps` command, end them yourself, then use plain `abort-run`. |
+| `[T3_TEST_GATE_NOT_STARTED]` | The run could not be recorded, so the command did not start. The lease is kept. Retry. |
+| `[T3_TEST_GATE_RUN_CLEARED]` | Someone cleared the record while the command ran. There is no result. |
+| `[T3_PAUSE]` in stderr of `result`, `consume` or `reconcile` | No pause was opened, or it is not finished yet. The report itself is valid. The line says whether `abort-run --kill` is needed. |
+
+New optional keys of `testGate` are `buildRuns`, `cancelledRuns` and `pause`. Leases and
+runs carry `issuedRevision`, runs also `runnerStart`, `groupStart` and `cancel`, and
+diagnoses `evidenceKind`. The files in `t3-pause-claims` of the Git directory are empty and
+belong to the reports of ungrouped tasks. Leave them in place.
+
+### Limits
+
+- (a) A process that has left the recorded process group is not ended. Between the proof
+  and the signal remains the small gap that POSIX has.
+- (b) A command that ends by itself just before its cancellation is recorded counts as
+  cancelled. This costs one repeated run.
+- (c) A run without a recorded start identity, for example from an older version, is never
+  signalled. End it yourself and then use `abort-run`.
+- (d) A plugin version from before these keys cannot work on a task state that has them. It
+  refuses the state, names the key and changes nothing. Finish or retire such tasks before
+  you go back.
+- (e) A failure that an older version recorded is not satisfied or corrected by a build. A
+  new HEAD resolves it.
+- (f) If the claim file of an ungrouped pause cannot be created, for example on a full disk,
+  the report is still published. Its repetition after the disk has recovered can then end a
+  run of the same worktree that was started in between.
+
+### Upgrade order
+
+Both plugins ship together. An old `abort-run --kill` sends its signals before it notices
+the new keys, so no old copy may stay in use.
+
+1. Let the managed runs of all worktrees end, or end them with the old version. Repeat a
+   diagnosed failure that still needs a pass on its HEAD.
+2. Install `t3-workflow` and `t3-cr-loop` for every harness on the machine. Check each
+   target with `install-skills.sh --check --with-hooks` and compare the script path of the
+   installed test-gate hooks with the new one.
+3. Restart sessions that still use the old skill or hook path. Only then start new runs or
+   add one of the new pattern keys to a shared base. An older loader drops the whole policy
+   file that contains one.

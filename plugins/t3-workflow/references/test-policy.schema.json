@@ -26,6 +26,16 @@
       "maxItems": 64,
       "items": { "type": "string", "minLength": 1, "maxLength": 512 }
     },
+    "heavyBuildPatterns": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+    },
+    "releaseBuildPatterns": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+    },
     "allowCommands": {
       "type": "array",
       "maxItems": 64,

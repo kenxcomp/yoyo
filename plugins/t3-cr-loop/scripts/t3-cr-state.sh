@@ -27,7 +27,7 @@
 #   (ack-rules | downgrade-p1 | accept-risk | adjudicate-scope) --standing-decision FILE FP [--base REF] [--ignore-project-config|--use-project-config]
 #   post-rebase-check --old-base REF --new-base REF --pre-head REF [--head REF] [--ignore-project-config]
 #   mark-converged [--post-rebase | --post-rebase-fast-pass] [--base REF] [--round ROUND_DIR] [--ignore-project-config]
-#   verify-final-gate --base REF [--head SHA] [--ignore-project-config]
+#   verify-final-gate --base REF [--head SHA] [--require-verified | --allow-superseded-run] [--ignore-project-config]
 #   release-state get | set KEY=VAL... | clear
 #   diagnose [--base REF] [--ignore-project-config]
 #   note TEXT...
@@ -6180,18 +6180,20 @@ cmd_tree_clean() {
 }
 
 cmd_verify_final_gate() {
-  base_arg=""; exp_head=""; ign_arg=""; req_ver=0
+  base_arg=""; exp_head=""; ign_arg=""; req_ver=0; allow_sup=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --base) [ $# -ge 2 ] || die "verify-final-gate: --base requires a value"; base_arg="$2"; shift 2 ;;
       --head) [ $# -ge 2 ] || die "verify-final-gate: --head requires a value"; exp_head="$2"; shift 2 ;;
       --require-verified) req_ver=1; shift ;;
+      --allow-superseded-run) allow_sup=1; shift ;;
       --ignore-project-config) ign_arg=1; shift ;;
       --use-project-config) ign_arg=0; shift ;;
       *) die "verify-final-gate: unknown arg $1" ;;
     esac
   done
   [ -n "$base_arg" ] || die "verify-final-gate: --base <ref> is required"
+  [ "$req_ver$allow_sup" != "11" ] || die "verify-final-gate: --allow-superseded-run cannot be combined with --require-verified"
   resolve_paths
   head=$(git rev-parse --verify --quiet HEAD) || die "verify-final-gate: cannot resolve HEAD"
   base_sha=$(git rev-parse --verify --quiet "$base_arg^{commit}") || die "verify-final-gate: --base '$base_arg' does not resolve"
@@ -6263,7 +6265,14 @@ cmd_verify_final_gate() {
       my $j = eval { JSON::PP->new->utf8->decode($raw) };
       exit 0 unless ref($j) eq "HASH" && ref($j->{testGate}) eq "HASH";
       my $tg = $j->{testGate};
-      if (defined $tg->{activeRun}) { print "ACTIVE_RUN\n"; exit 0; }
+      if (defined(my $run = $tg->{activeRun})) {
+        # Only the start of a new gate may pass over the run of another commit. The gate then ends that run.
+        my ($id, $sha) = ref($run) eq "HASH" ? ($run->{runId} // "", $run->{headSha} // "") : ("", "");
+        if ($ARGV[3] ne "1" || $id !~ /\A[A-Za-z0-9._:-]+\z/ || $sha !~ /\A[0-9a-f]{40,64}\z/ || $sha eq $ARGV[1]) {
+          print "ACTIVE_RUN\n"; exit 0;
+        }
+        print "SUPERSEDED_RUN=$id\n";
+      }
       if (defined $tg->{pendingFailureDiagnosis}) { print "PENDING\n"; exit 0; }
       my $fh_list = ref($tg->{failureHistory}) eq "ARRAY" ? $tg->{failureHistory} : [];
       my %TRANK = ("non-test" => 0, "focused" => 1, "task-full" => 2, "repo-wide" => 3);
@@ -6297,6 +6306,11 @@ cmd_verify_final_gate() {
       if ($ARGV[2] eq "1") {
         my $vr = ref($tg->{verifiedFullRuns}) eq "ARRAY" ? $tg->{verifiedFullRuns} : [];
         my @passes = grep { ref($_) eq "HASH" && ($_->{headSha} // "") eq $ARGV[1] } @$vr;
+        # A build pass is no test. It satisfies only a failure that was recorded as a build.
+        # policy/build_evidence.py of t3-workflow has the same rule, and both read the same test fixtures.
+        my $br = ref($tg->{buildRuns}) eq "ARRAY" ? $tg->{buildRuns} : [];
+        my @build_passes = grep { ref($_) eq "HASH" && ($_->{headSha} // "") eq $ARGV[1] } @$br;
+        my $kind_of = sub { my ($r) = @_; return ($r->{evidenceKind} // "") eq "build" ? "build" : "verification"; };
         if (!@passes) {
           print "MISSING_VERIFIED_RUN\n";
           exit 0;
@@ -6312,6 +6326,7 @@ cmd_verify_final_gate() {
         my @obs;
         for my $p (@inv) {
           my ($cur_i, $cur) = @$p;
+          my $kind = $kind_of->($cur);
           my %vis;
           my $req_tier = $cur->{actualTier} // $cur->{tier} // "task-full";
           my $max_rev  = $rev_of->($cur);
@@ -6333,7 +6348,7 @@ cmd_verify_final_gate() {
             my @nexts = grep { $cmp_ord->($_->[1], $_->[0], $cur, $cur_i) > 0 } @{$edges{$tgt} || []};
             if (!@nexts) {
               if ($vis{$tgt}) { print "INVOCATION_CHAIN_CYCLE\n"; exit 0; }
-              push @obs, { suite => $tgt, tier => $req_tier, rev => $max_rev, ts => $max_ts };
+              push @obs, { suite => $tgt, kind => $kind, tier => $req_tier, rev => $max_rev, ts => $max_ts };
               last;
             }
             ($cur_i, $cur) = @{$nexts[-1]};
@@ -6343,6 +6358,7 @@ cmd_verify_final_gate() {
           my $f = $p->[1];
           push @obs, {
             suite => ($f->{commandHash} // ""),
+            kind  => $kind_of->($f),
             tier  => ($f->{actualTier} // $f->{tier} // "task-full"),
             rev   => $rev_of->($f),
             ts    => $fts_of->($f),
@@ -6350,7 +6366,7 @@ cmd_verify_final_gate() {
         }
         my %merged_obs;
         for my $ob (@obs) {
-          my $sk = $ob->{suite} // "";
+          my $sk = $ob->{kind} . ":" . ($ob->{suite} // "");
           if (!exists $merged_obs{$sk}) {
             $merged_obs{$sk} = { %$ob };
           } else {
@@ -6366,7 +6382,7 @@ cmd_verify_final_gate() {
         }
         for my $ob (values %merged_obs) {
           my $ok = 0;
-          for my $pr (@passes) {
+          for my $pr (@passes, ($ob->{kind} eq "build" ? @build_passes : ())) {
             next unless ($pr->{commandHash} // "") eq $ob->{suite};
             my $pt = $pr->{actualTier} // $pr->{tier} // "task-full";
             next if ($TRANK{$pt} // 2) < ($TRANK{$ob->{tier}} // 2);
@@ -6385,7 +6401,12 @@ cmd_verify_final_gate() {
           }
         }
       }
-    ' -- "$wf_state_file" "$head" "$req_ver" 2>/dev/null || true)
+    ' -- "$wf_state_file" "$head" "$req_ver" "$allow_sup" 2>/dev/null || true)
+    case "$wf_tg_block" in
+      SUPERSEDED_RUN=*)
+        printf '%s\n' "$wf_tg_block" | head -n 1
+        wf_tg_block=$(printf '%s\n' "$wf_tg_block" | sed 1d) ;;
+    esac
     if [ "$wf_tg_block" = "ACTIVE_RUN" ]; then
       printf 'FINAL_GATE_OK=0\nHEAD=%s\nBASE_SHA=%s\nTREE=clean\nCONVERGENCE_RECORDED=1\nREASON=final-gate test run still in progress (activeRun)\n' "$head" "$base_sha"
       exit 1

@@ -130,7 +130,7 @@ Run t3-cr-loop reconfigure
 7. 分层测试策略、脚本强制的步骤 8 门和冷热参考拆分（v1.3.0）：
    - **中间例行修复轮（`5b`）**：只运行本轮 diff 直接影响的最小聚焦测试（共享逻辑未触及平台专属文件时只用一个主开发平台），提交前必须通过；中间轮跳过完整任务测试、跨平台模拟器、完整构建和全仓 lint。
    - **结构性 `step-back` 轮（`4s`）**：运行受影响层的模块边界测试和步骤 `5c` 回归保护，提交前必须通过。
-   - **收敛后的最终完整验证门（步骤 8，由 `t3-cr-state.sh verify-final-gate` 强制）**：校验工作区干净、固定的 `HEAD == LAST_REVIEWED_HEAD`、已记录收敛（`CONVERGENCE_RECORDED=1`，含 `POST_REBASE_CONFIRMED=1`）以及范围限定的 `git diff --check "$BASE_SHA...$HEAD"`，然后在最终收敛的 `LAST_REVIEWED_HEAD` 上**只运行一次**任务范围完整验证（完整测试 + 跨平台测试/构建 + lint）；任何代码修复都会推进 `HEAD`，并且必须回到步骤 3 重新收敛。
+   - **收敛后的最终完整验证门（步骤 8，由 `t3-cr-state.sh verify-final-gate` 强制）**：校验工作区干净、固定的 `HEAD == LAST_REVIEWED_HEAD`、已记录收敛（`CONVERGENCE_RECORDED=1`，含 `POST_REBASE_CONFIRMED=1`）以及范围限定的 `git diff --check "$BASE_SHA...$HEAD"`，然后在最终收敛的 `LAST_REVIEWED_HEAD` 上**只运行一次**任务范围完整验证（完整测试 + 跨平台测试/构建 + lint）；任何代码修复都会推进 `HEAD`，并且必须回到步骤 3 重新收敛。门禁前的检查使用 `--allow-superseded-run`：旧提交遗留的受管运行只会被报告，由随后的解锁操作结束；其他各处检查遇到任何活动运行仍会拦截。
    - **热路径 / 冷路径拆分**：主 `review-protocol.md` 和 `SKILL.md` 只承载精简热路径（默认提示词上下文缩小约 60%），罕见或恢复分支（`4h`、`4r`、`4c`、`5a`、崩溃恢复、会审合并、PR 变基/强推/`gh` 回退）放在按需读取的 `references/edge-cases.md` 和 `references/pr-fallback-and-recovery.md` 中。
 8. 务实的严重度校准、升级版 `4r` 与 PR 风险档位预设（v1.4.0）：
    - **严格的正向 P0/P1 双门槛评分，默认降级**（`write_prompt` `WHAT TO REPORT`）：每个 `P1` 必须同时满足 (a) 可在正常用户/API 路径上复现，不依赖狭窄的时序交错或刻意构造的主机环境，以及 (b) 造成实质功能失败、契约破坏或错误的持久状态——任一不满足即默认归为 `P2`/`P3`（例如狭窄竞态、失败即关闭且零错误写入的可重试边缘情况、平台/OS API 限制、不破坏功能的 UX/文案不精确）。
