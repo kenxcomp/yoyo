@@ -319,6 +319,17 @@ class ClassifierTests(unittest.TestCase):
             with self.subTest(form=form):
                 self.assertIn("repo-wide", {d.tier for d in self.decisions(form.format(self.MANAGED), policy)})
 
+    def test_plain_spelling_is_read_in_linear_time(self):
+        """A spelling that is not plain ends the search at once, also behind many parts that could be read in two ways."""
+        parts = ("a", "$X", "$$", "$ ", "${X}", "$(x)", "`x`", "$((1))", "\\a", "'a'", '"a"', '"$X"', "{a}", "x#", " #", ">a ",
+                 "2>&1 ", "&>a ", "<&>", "<<<a ", "<<E ", '"$(x "$X")"')
+        inner = [f'"{part * 40}"' for part in parts if '"' not in part]
+        nested = [f"$({part * 40})" for part in ("a", "$X", "\\a", "'a'", '"$X"', ">a ", "<a ")]
+        start = time.monotonic()
+        for text in [part * 40 for part in parts] + inner + nested:
+            self.assertIsNone(test_gate._PLAIN_COMMAND_RE.fullmatch(f"{self.MANAGED} {text} <(x)"), text)
+        self.assertLess(time.monotonic() - start, 5)
+
 
 class WorkflowTestGateIntegrationTests(unittest.TestCase):
     def setUp(self):

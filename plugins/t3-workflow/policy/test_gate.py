@@ -1775,14 +1775,15 @@ def _is_managed_cli(tokens):
 # The plain spelling of one simple command. `expand_commands` reads it as the shells do, so every command beside it and in
 # its `$(...)` is a segment of its own. All that needs more grammar is absent on purpose: process substitutions, `$'...'`,
 # brackets, a second nested part or a `case` in a nested part, and a `#` or a brace in an unusual place.
+# No two alternatives in a repeated group may match the same text. Otherwise the time grows exponentially.
 _PLAIN_PARAMETER = r"""\$[\w?!@*$-]|\$\{[^{}()"'`\\$<>|&;\n]*\}"""
 _PLAIN_NESTED = r"""\$\((?:(?!\bcase\b)[^()"'`\\$<>#]|\\[^\n()]|<(?![<(])|>(?!\()|PARAMETER
         |'[^'()]*'|"(?:[^"()`\\$]|\\[^\n()]|PARAMETER)*")*\)
     |`[^()"'`\\$<#]*`|\$\(\([^()"'`\\$<>|&;#\n]*\)\)"""
-_PLAIN_REDIRECTION = r"""<<-?(["']?)\w+\1(?=\s|$)|<(?:<<|[&>])?(?![<(])|&?>>?[&|]?(?![>(])"""
+_PLAIN_REDIRECTION = r"""<<-?(["']?)\w+\1(?=\s|$)|<(?:<<|[&>])?(?![<>&(])|&?>>?[&|]?(?![<>&|(])"""
 _PLAIN_COMMAND_RE = re.compile(r"""(?:\{[ \t])?
     (?:[ \t]|\\.|[^\s(){}"'`\\$<>|&;#]\#*|\{[\w.,/-]*\}|PARAMETER|NESTED|REDIRECTION|'[^']*'
-        |"(?:[^"`\\$]|\\.|\$(?![({])|PARAMETER|NESTED)*")*
+        |"(?:[^"`\\$]|\\.|\$(?![\w?!@*$({-])|PARAMETER|NESTED)*")*
     (?:(?<=[^\\][ \t])\#[^()"'`\\$<>\n]*)?""".replace("NESTED", _PLAIN_NESTED)
     .replace("REDIRECTION", _PLAIN_REDIRECTION).replace("PARAMETER", _PLAIN_PARAMETER), re.DOTALL | re.VERBOSE)
 
