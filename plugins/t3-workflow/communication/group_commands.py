@@ -27,7 +27,7 @@ from .group_store import (
     make_command_wake_outbox, normalize_target_ref, normalize_worktree_path,
     now_iso, publish_immutable_json, read_private_json, rebind_lead_outbox,
     refresh_threshold, refuse_settled_hold, require_active_dispatcher, require_active_group,
-    transfer_permit, upsert_or_transition_decision,
+    require_live_lead, transfer_permit, upsert_or_transition_decision,
 )
 
 __all__ = [
@@ -82,8 +82,7 @@ def submit(repo, command, *, payload=None, lead_thread=None, dossier=None):
     with standing as check_standing, \
             group_transaction(repo, target_ref, stream=existing_group.get("stream"), write=True) as group:
         require_active_group(group, group_id)
-        if lead_thread is not None:
-            require(group.get("leadThreadId") == lead_thread, "submit --lead does not match active leadThreadId")
+        require_live_lead(group, lead_thread, "submit")
         commands = group.setdefault("commands", {})
         if cmd_id in commands:
             existing = commands[cmd_id]

@@ -251,6 +251,6 @@ def collect(args):
             record = store.read(SENT, name)
             record["final"]["late"], record["resume"] = late, resume or record["resume"]
             store.write(SENT, name, record)
-    sessions.conclude(store, SENT, name, ".")
+    sessions.conclude(store, SENT, name, ".", group["leadThreadId"])
     return {"inquiryId": record["inquiryId"], "terminal": True, **final, "late": late, "resume": resume,
             "nextStep": NEXT_STEP.get(final["outcome"], FALLBACK)}

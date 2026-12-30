@@ -37,6 +37,7 @@ def register_group_parser(commands):
     c.add_argument("--lead-link", default="")
     c.add_argument("--no-inherit-prefs", action="store_true")
     c.add_argument("--refresh-threshold", type=int)
+    c.add_argument("--lead-refresh-threshold", metavar="N", help="turns of the lead until the board says leadRefreshDue")
     c.add_argument("--takeover", action="store_true")
     c.add_argument("--dispatcher-batch")
     c.add_argument("--expected-dispatcher-model")
@@ -47,6 +48,7 @@ def register_group_parser(commands):
     c = sub.add_parser("bind-dispatcher")
     c.add_argument("--group", required=True)
     c.add_argument("--dispatcher", required=True)
+    c.add_argument("--lead", help="caller lead thread ID; required after a rotation of the lead")
     c.add_argument("--dispatcher-link", default="")
     c.add_argument("--rotate", action="store_true")
     c.add_argument("--dead-evidence")
@@ -247,6 +249,33 @@ def register_group_parser(commands):
     c.add_argument("--todo-id", required=True)
     c.add_argument("--subtask-id")
 
+    c = sub.add_parser("lead-turn")
+    c.add_argument("--group", required=True)
+    c.add_argument("--lead", required=True)
+    c.add_argument("--file", required=True, help="own thread as shown by the host, or -")
+    c.add_argument("--reset", action="store_true")
+
+    rotate = sub.add_parser("lead-rotate").add_subparsers(dest="rotate_op", required=True)
+    for name in ("prepare", "accept", "cancel", "status", "record", "finish"):
+        c = rotate.add_parser(name)
+        c.add_argument("--group", required=True)
+        c.add_argument("--lead", required=True, help="the caller's own threadId")
+        if name in ("prepare", "accept", "status", "finish"):
+            c.add_argument("--file", required=name in ("prepare", "accept"), help="host observation JSON file or -")
+        if name == "prepare":
+            c.add_argument("--confirmed-by", required=True, metavar="REF", help="message ID or claim ID of the yes")
+            c.add_argument("--summary-file", required=True)
+        elif name == "accept":
+            c.add_argument("--handoff", required=True, metavar="ID")
+            c.add_argument("--no-send", action="store_true")
+        elif name == "record":
+            which = c.add_mutually_exclusive_group(required=True)
+            which.add_argument("--reviewed-through", type=int, metavar="POSITION")
+            which.add_argument("--continuation", action="store_true")
+            which.add_argument("--archive-before", metavar="OBS")
+        elif name == "finish":
+            c.add_argument("--waive", metavar="REASON")
+
     c = sub.add_parser("watchdog")
     c.add_argument("--json", action="store_true")
     c.add_argument("--include-autonomous", action="store_true")
@@ -307,6 +336,7 @@ def _dispatch(root, args):
             dispatcher_batch=args.dispatcher_batch,
             expected_dispatcher_model=args.expected_dispatcher_model,
             stream=args.stream, pr_prefix=args.pr_prefix, kerrigan_request=args.kerrigan_request,
+            lead_refresh_threshold=args.lead_refresh_threshold,
         )
         from uuid import uuid4
         from policy.stop_guard import format_lead_bind_token
@@ -323,7 +353,7 @@ def _dispatch(root, args):
             root, group_id=args.group, dispatcher_thread=args.dispatcher,
             dispatcher_link=args.dispatcher_link, rotate=args.rotate,
             old_dispatcher_dead_evidence=args.dead_evidence,
-            model_selection=_read_json(args.selection) if args.selection else None,
+            model_selection=_read_json(args.selection) if args.selection else None, lead_thread=args.lead,
         )
         if args.deliver or args.no_send:
             from . import transport
@@ -576,6 +606,13 @@ def _dispatch(root, args):
             root, group_id=args.group, task_id=args.task,
             todo_id=args.todo_id, subtask_id=args.subtask_id,
         )
+    if op == "lead-turn":
+        from . import lead_turns
+        return lead_turns.report(root, group_id=args.group, lead=args.lead, reset=args.reset,
+                                 read=lambda: _read_bytes(args.file))
+    if op == "lead-rotate":
+        from . import lead_rotate
+        return lead_rotate.run(root, args)
     if op == "watchdog":
         from . import watchdog
         return watchdog.run_watchdog(root, include_autonomous=bool(args.include_autonomous))

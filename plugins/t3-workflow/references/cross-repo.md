@@ -244,7 +244,7 @@ Only an explicit `task.settle` ends the task, with the existing `remote-legacy` 
 | Enabled, without it | `confirmation_required` with `pendingItem` and `queuePending`, and no call |
 | Damaged, contradictory or of another scope | Error |
 
-`queuePending` holds the arguments of `scripts/t3-autonomous-state.sh`, starting with `queue-pending --session ID`. Add `--file` with the saved `pendingItem`. Pass `--user-trigger` only when the user asked for the cross-repo work in the current turn. A patrol never passes it. The statement is a declaration and no proof.
+`queuePending` holds the arguments of `scripts/t3-autonomous-state.sh`, starting with `queue-pending --session ID`. For the grouped session it also has `--lead` with the live lead. Add `--file` with the saved `pendingItem`. Pass `--user-trigger` only when the user asked for the cross-repo work in the current turn. A patrol never passes it. The statement is a declaration and no proof.
 
 `group submit` accepts an autonomous `task.launch` only with `transportMode: "local-v2"`.
 

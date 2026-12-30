@@ -40,7 +40,7 @@ standing_match_keys() {
     rule-file-edit-4h) _smk_cr=ack-rules ;;
     p1-dispute-or-downgrade) _smk_cr=downgrade-p1 ;;
     *)
-      [ -z "$GROUP_ARG$WORKTREE_GROUP_HINT" ] || _smk_choice="t3-flow.py group submit --decision DOSSIER"
+      [ -z "$GROUP_ARG$WORKTREE_GROUP_HINT" ] || _smk_choice="t3-flow.py group submit --decision DOSSIER --lead LEAD_THREAD_ID"
       printf '%s\nSTANDING_NEXT=%s\n' "$_smk_out" "$_smk_choice"
       return 0 ;;
   esac

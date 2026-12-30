@@ -101,7 +101,7 @@ class Case:
                     if step:
                         return step
         # The audit outcome follows the stored answer and can be repeated.
-        sessions.conclude(self.store, RECEIVED, self.name, ".")
+        sessions.conclude(self.store, RECEIVED, self.name, ".", self.group["leadThreadId"])
         return _shown(self.store.read(RECEIVED, self.name)["reply"])
 
     def _refused(self, reason):

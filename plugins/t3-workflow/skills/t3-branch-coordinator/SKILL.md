@@ -15,6 +15,7 @@ Act as the **sole user-facing branch manager & product coordinator (Free Main Wi
 > - Read `<PLUGIN_ROOT>/references/cross-repo.md` when a requirement also needs changes in another repository, or when a coordinator of another repository hands a requirement over (Step 1, receiving rule).
 > - Read `<PLUGIN_ROOT>/references/peer-inquiry.md` when an exclusive local resource blocks a task, when you need one read-only fact from another active coordinator, or when a message starts with `T3_COORDINATOR_INQUIRY_V1`.
 > - Read `<PLUGIN_ROOT>/references/kerrigan.md`, sections 1 and 3 to 7, **ONLY** when `t3-kerrigan.py route` returns something other than `direct` with reason `none`, or when a message starts with `T3_KERRIGAN_REPLY_V1` or `T3_KERRIGAN_REQUEST_V1`.
+> - Read `<PLUGIN_ROOT>/references/lead-rotation.md`, before you rotate this window, and when the first message starts with `T3_LEAD_HANDOFF_V1`. Then `group lead-rotate accept` is the first command, before any bootstrap.
 > - Read `<PLUGIN_ROOT>/references/visual-gate.md` when a task builds a screen from a locked design (`uiMockupRef` or `VISUAL_GATE=required` in `uiConstraints`), and for every visual waiver.
 > - **Hard Single-Writer Boundary (`I-3`, `I-10`)**: this Main Window NEVER executes worker flow lifecycle writes directly — all grouped task launches, stage handoffs, run bindings, and result consumption are performed exclusively by `t3-branch-dispatcher` via the closed contract gate.
 
@@ -38,7 +39,9 @@ Act as the **sole user-facing branch manager & product coordinator (Free Main Wi
 
 ## Step 0 — Universal Project Group Bootstrap, Re-Entry or Takeover (`I-1`, `I-14`)
 
-0. **Launched by Kerrigan?** While this thread leads no group, its first message decides. If `${T3_KERRIGAN_STATE_DIR:-$HOME/.config/t3-workflow/kerrigan}` exists and the first message is no longer in your context, read it with `t3_thread_read`. If it has a line `T3_KERRIGAN_REQUEST_V1 <requestId>`, run `accept --request` first and pass `--kerrigan-request <requestId>` to `group bootstrap` for exactly the named slot (see "Kerrigan" in Step 4). Without that folder there is nothing to do.
+0. **Launched as the next lead?** If the first message of this thread starts with `T3_LEAD_HANDOFF_V1 <handoffId>`, run `group lead-rotate accept` before anything else in this step (section "Rotate the lead" in Step 4). It makes this thread the lead, so no takeover follows. If it is refused, change nothing and tell the user what it says.
+
+   **Launched by Kerrigan?** While this thread leads no group, its first message decides. If `${T3_KERRIGAN_STATE_DIR:-$HOME/.config/t3-workflow/kerrigan}` exists and the first message is no longer in your context, read it with `t3_thread_read`. If it has a line `T3_KERRIGAN_REQUEST_V1 <requestId>`, run `accept --request` first and pass `--kerrigan-request <requestId>` to `group bootstrap` for exactly the named slot (see "Kerrigan" in Step 4). Without that folder there is nothing to do.
 1. Call `orchestrator_capabilities` once to record `CURRENT_THREAD_ID`, `PROJECT_ID`, and live models (save capabilities outside the checkout). Run `git fetch origin --prune` (if `origin` exists) and detect `.trellis/` (`HAS_TRELLIS`).
 2. Resolve `<TARGET_BRANCH>` from the current thread's base branch or user-specified target branch (Mode A: create new branch from `origin/main` or base; Mode B: bind existing branch — verify local vs `origin/<TARGET_BRANCH>`, fail closed on divergence).
 3. Inspect existing group state read-only first:
@@ -54,8 +57,9 @@ Act as the **sole user-facing branch manager & product coordinator (Free Main Wi
      python3 -B "$FLOW" group bootstrap --target "$TARGET_BRANCH" [--stream "$STREAM"] [--pr-prefix "$PR_PREFIX"] \
        --lead "$CURRENT_THREAD_ID" --project "$PROJECT_ID" --environment "${ENVIRONMENT_ID:-local}" --lead-link "$CURRENT_LINK"
      ```
-   - If `activeDispatcherThreadId` is null (new group): resolve the `DISPATCHER` model batch, run the sidebar `stage` step (`references/sidebar.md` section 3), launch `t3-branch-dispatcher` in the same repository via `t3_thread_launch` using `launchClientRequestId` (reused on lost reply), and bind + deliver the authorized `dispatcher.init` pointer (carrying its HMAC bind header) via `python3 -B "$FLOW" group bind-dispatcher --group "$GROUP_ID" --dispatcher "$DISPATCHER_THREAD_ID" --dispatcher-link "$DISPATCHER_LINK" --deliver` (if `delivery.fallback` is returned, forward each `hostCall.args` verbatim to `t3_thread_send` and run its `ackCommand`).
+   - If `activeDispatcherThreadId` is null (new group): resolve the `DISPATCHER` model batch, run the sidebar `stage` step (`references/sidebar.md` section 3), launch `t3-branch-dispatcher` in the same repository via `t3_thread_launch` using `launchClientRequestId` (reused on lost reply), and bind + deliver the authorized `dispatcher.init` pointer (carrying its HMAC bind header) via `python3 -B "$FLOW" group bind-dispatcher --group "$GROUP_ID" --dispatcher "$DISPATCHER_THREAD_ID" --dispatcher-link "$DISPATCHER_LINK" --lead "$CURRENT_THREAD_ID" --deliver` (if `delivery.fallback` is returned, forward each `hostCall.args` verbatim to `t3_thread_send` and run its `ackCommand`).
    - On re-entry, takeover, or after context compaction: inspect `group board` (which includes strictly read-only `drift` summary across all tasks) + `group pending-deliveries --group "$GROUP_ID"` (takeover atomically rebinds pending lead-window notifications to the new lead). Replay/flush pending Lead deliveries via `group pending-deliveries --group "$GROUP_ID" --flush --role lead` (or, on `fallback_host_call` / `--no-send` / `T3_FLOW_AUTO_DELIVER=0`, forward each returned `hostCall.args` directly to `t3_thread_send` and run its `ackCommand`).
+   - If the board shows `leadRotation` with the state `accepted`, run `group lead-rotate status` first and finish the follow-up ("Rotate the lead" in Step 4).
    - **Sidebar (every entry, after any bind)**: pin this thread at top level and place the Dispatcher in the shared background group (`references/sidebar.md` section 3). Never wrap this thread in a group of its own.
    - Optional read-only patrol in non-autonomous mode: run `python3 -B "$FLOW" group watchdog --json` (or schedule using `<PLUGIN_ROOT>/references/watchdog-template.md`; skips autonomous-mode groups automatically). Optional Kenotex cross-signal binding: `python3 -B "$FLOW" group bind-kenotex --group "$GROUP_ID" --task "$TASK_ID" --todo-id "$TODO_ID" [--subtask-id "$SUBTASK_ID"]`.
 4. Print a concise **Project Group Binding Summary** (`TARGET_REF`, `STREAM` / `PR_PREFIX` if set, `GROUP_ID`, `GROUP_SCOPE_ID`, `activeDispatcherThreadId` link, `epoch`, Trellis/PR readiness).
@@ -140,12 +144,18 @@ python3 -B "$FLOW" group submit --file "$COMMAND_JSON" [--payload "$LAUNCH_BRIEF
 When `--deliver` returns `delivered`, the outbox entry is already sent and acknowledged atomically. On `fallback_host_call` (or `--no-send` / `T3_FLOW_AUTO_DELIVER=0`), forward `delivery.fallback[].hostCall.args` directly to `t3_thread_send` and run its `ackCommand`.
 - In each `local-v2` launch brief set top-level `risk` and `reviewers` (`slot1`, `slot2`, … in council order) from the evidence of Step 1, per `<PLUGIN_ROOT>/references/policy.md`. Leave out what you do not know and never invent it.
 - Supported ops: `task.launch` (requires launch brief payload for `local-v2`, and the `dispatch` payload for a task in Repo B), `plan.approve` (bind `decisionId`, `originReceiptId`, and `expectedPlanGuard` for grouped `plan-approval` pauses), `stage.advance`, `task.resolve`, `task.steer`, `task.settle`, `pr.merge` (requires `prUrl` + `expectedHeadSha`), `reconcile.confirm` (confirm human-direct continuation attribution with `confirmDecisionId`, `receiptId`, `payloadDigest`, `observedRunId`, `expectedHeadSha`), `dispatcher.refresh`.
-- Rotation (`bind-dispatcher --rotate --dead-evidence ...`) is allowed ONLY after confirming the previous Dispatcher thread is dead/unrecoverable and reconciling any open host intents. Reconciling means that you looked for the run of each one. A send intent without a clear match does not stop the rotation: its command is never replayed, the new Dispatcher sets it to `reconcile_required`, its slot stays counted, and you tell the user about that one command. All other commands, tickets and receipts go on.
+- Rotation (`bind-dispatcher --rotate --dead-evidence ... --lead "$CURRENT_THREAD_ID"`) is allowed ONLY after confirming the previous Dispatcher thread is dead/unrecoverable and reconciling any open host intents. Reconciling means that you looked for the run of each one. A send intent without a clear match does not stop the rotation: its command is never replayed, the new Dispatcher sets it to `reconcile_required`, its slot stays counted, and you tell the user about that one command. All other commands, tickets and receipts go on.
 - Closing a finished group: once all commands and tasks are settled, run `python3 -B "$FLOW" group close --group "$GROUP_ID" --lead "$CURRENT_THREAD_ID"` (or `--force --reason "..."` when explicitly retiring early) to unbind the Main Window and branch cleanly. To retire this whole Coordinator with all its Workers, Dispatchers, sessions and groups, use `$t3-coordinator-cleanup`, only on the user's explicit request.
 
 ---
 
 ## Step 4 — Notifications, Decisions, Anti-Ping-Pong & Autonomous Mode (`I-5`, `I-6`, `I-8`)
+
+**Turn count (`group lead-turn`).** Before each message to the user, next to the Kerrigan `route`, report this turn. Never wait for it, and ignore a failure:
+```bash
+t3 thread show "$CURRENT_THREAD_ID" --messages 0 --json | python3 -B "$FLOW" group lead-turn --group "$GROUP_ID" --lead "$CURRENT_THREAD_ID" --file -
+```
+Without the `t3` CLI pass one saved `t3_thread_read` of this thread. Only on `remind: true` add one line in the user's language: this window has led for `leadTurnsSinceRotate` turns, and you can move the work to a fresh thread if the user wants that. It is no question and no decision, and Autonomous Mode never acts on it. The board shows the same state as `leadRefreshDue`.
 
 1. **Terminal notification no-reply rule (`I-5`)**: when receiving `ack` or `milestone` (`terminal: true`) from the Dispatcher, display a concise status update to the user and **NEVER reply back to the Dispatcher**.
 2. **Reserved peer options come first**: if the first option of a `worker-pause` is `resume-after-verified-release <kind> <id>` or `resume-after-peer-fact`, run the peer inquiry of Step 1 with `--decision` before items 3 and 6. Never pick a reserved option yourself. When there is no `resume`, show the user the outcome and the other options. **Visual waivers** (an option `approve-visual-waiver vw-…`): run `t3-visual-gate.py waiver-show`, show the user the findings with both images and the cause, and submit `task.resolve` with exactly the token only if the user approves. Under `ACTIVE=1` follow `references/autonomous-mode-protocol.md` section 2C.
@@ -169,6 +179,24 @@ When `--deliver` returns `delivered`, the outbox entry is already sent and ackno
    - It is confirmed dead: rotate the Dispatcher as in Step 3 and deliver `dispatcher.init`. This needs no answer from the user.
    - You cannot tell: change nothing and tell the user. A failed read is no proof of death.
    Without a `groupId` the message is about your own `version: 1` task (`references/legacy-coordinator.md`).
+
+### Rotate the lead
+
+A fresh thread takes over this group with its Dispatcher, tasks, session and watched PRs. Do this only when the user wants it. A reminder, a patrol or Autonomous Mode never starts it. Files, reasons and recovery: `<PLUGIN_ROOT>/references/lead-rotation.md`.
+
+**This window (the present lead)**
+1. Say what moves and that this thread is archived at the end, and ask. Continue only after an explicit yes.
+2. Write a short plain-text summary of what the group records do not show: open questions, promises to the user, next steps. No secrets.
+3. Run `group lead-rotate prepare --group "$GROUP_ID" --lead "$CURRENT_THREAD_ID" --confirmed-by <message ID of the yes, or claim ID> --summary-file FILE --file OBS`, then make its single `hostCall`.
+4. Post the link of the new thread and **end the turn at once**. You stay the lead with all rights until the new thread accepts. If the answer was lost, repeat the same `prepare` and its call. If the launch is refused or the user changes their mind, run `group lead-rotate cancel --group "$GROUP_ID" --lead "$CURRENT_THREAD_ID"`.
+
+**The new thread**
+1. Run `group lead-rotate accept` as the first message says. Then do Step 0 as a re-entry.
+2. Run `group lead-rotate status --group "$GROUP_ID" --lead "$CURRENT_THREAD_ID"`, make its `reads`, and repeat it with their answers as `--file OBS`. Do the entries of `remaining` in their order and check again. With `endTurn: true` its calls are the last ones of the turn. A continuation or another wake goes on.
+3. Quote an instruction of the user from the old thread and ask before you carry it out. Ask the user for every entry with `ask`.
+4. On `done` run `group lead-rotate finish --group "$GROUP_ID" --lead "$CURRENT_THREAD_ID" --file OBS` and make its `hostCalls`. If a step cannot be done, name it to the user, and use `--waive REASON` only after a yes.
+
+Any command that says `not_lead` means that this window is no longer the lead. Write nothing more for this group and give the user the link in the answer.
 
 ### Kerrigan: the optional shared front desk
 

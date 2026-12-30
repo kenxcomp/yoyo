@@ -1,0 +1,10 @@
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Reuse the transfer, outbox, HMAC, lock and archive checks instead of new variants"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Group record, session, Kerrigan state and host each own their facts"}
+{"file": "docs/agent-architecture.md", "reason": "Stage authority, evidence and recovery rules"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Group commands, takeover, outbox delivery and receipts"}
+{"file": "plugins/t3-workflow/references/autonomous-mode-protocol.md", "reason": "Patrol answers, schedule lookup and prompt templates"}
+{"file": "plugins/t3-workflow/references/sidebar.md", "reason": "Pin, archive guards and archive-check, and the archive rule that gets an exception"}
+{"file": "plugins/t3-workflow/references/kerrigan.md", "reason": "Route, claims, local answers and ended replies"}
+{"file": "plugins/t3-workflow/references/peer-inquiry.md", "reason": "Audit entries of an inquiry that spans a rotation"}
+{"file": "plugins/t3-workflow/references/coordinator-cleanup.md", "reason": "Retirement ledger and its archive of a former lead"}
+{"file": ".trellis/tasks/12-29-coordinator-lead-rotate/research/plans/review-ledger.md", "reason": "Dispositions, guards and implementation checks"}

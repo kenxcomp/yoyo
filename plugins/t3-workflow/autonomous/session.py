@@ -112,12 +112,41 @@ def has_open_takeover(group, data):
     return takeovers(group) > _settled_transfers(data)
 
 
+def acceptance(group):
+    """The accepted rotation that began the present ownership period, or None, for example after a plain takeover."""
+    continuity = group.get("leadContinuity")
+    found = continuity.get("acceptance") if isinstance(continuity, dict) else None
+    current = (isinstance(found, dict) and found.get("leadThreadId") == group["leadThreadId"]
+               and found.get("period") == takeovers(group))
+    return found if current else None
+
+
+def keeps_pause(group, data):
+    """Whether an accepted rotation moved this session while it was idle, and its schedule was not seen since.
+
+    Only then may the schedule of the new lead be created disabled. A handoff that was waived, replaced or cancelled
+    later changes nothing here, and a plain takeover starts another ownership period.
+    """
+    found = acceptance(group)
+    return bool(found) and found.get("pausedSessionId") == data["sessionId"] and has_open_takeover(group, data)
+
+
 def former_leads(group, data):
     """The threads whose turns can still create or change a schedule of this session."""
     rows = (group.get("previousLeads") or [])[_settled_transfers(data):]
     found = [row.get("threadId") if isinstance(row, dict) else None for row in rows]
     require(all(map(is_text, found)), "the group record names a previous lead without a thread ID")
     return [thread for thread in dict.fromkeys(found) if thread != group["leadThreadId"]]
+
+
+def is_retiring(common, thread):
+    """Whether a confirmed retirement of this Coordinator is unfinished, or its ledger is damaged."""
+    # Loaded here, because the workflow commands import this module and never load the retirement.
+    from retirement import ledger
+    try:
+        return ledger.is_active(ledger.load(common, thread))
+    except ledger.Damaged:
+        return True
 
 
 def check_command(group_id, target_ref, session_id, lead=None):

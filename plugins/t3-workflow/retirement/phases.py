@@ -150,13 +150,15 @@ def _delete_schedule(_unit, step, _ledger):
     return _host(step, call, {"session": step.target["id"]})
 
 
-def disable_session(_unit, step, ledger, failed=None):
+def disable_session(unit, step, ledger, failed=None):
     """`failed` is the schedule that could not be deleted."""
     session = step.target
     bound = session["schedule"]
     status = "none" if not bound else "failed" if failed else "deleted" if bound in ledger["deletedSchedules"] \
         else "not-found"
+    group = next((group for group in unit.scope.groups if ["--group", group["groupId"]] == session["select"][:2]), None)
     argv = ["bash", AUTONOMOUS, "disable", "--session", session["id"], *session["select"],
+            *(["--lead", group["leadThreadId"]] if group else []),
             "--schedule-cleanup-status", status]
     return _command(step, argv, {"failedSchedule": failed})
 

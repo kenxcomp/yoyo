@@ -106,12 +106,12 @@ if [ "$MODE" != uninstall ]; then
            retirement/{__init__,admission,direct,evidence,execute,facts,gitfacts,ledger,listings,messages,phases,plan,preflight,scope,settled}.py \
            recommendations/{__init__,cache,evidence,panel}.py \
            policy/{__init__,preferences,routing,dispatch,shadow,standard,push_guard,test_gate,test_scope,tdd,invocation_error,stop_debt,stop_guard,hook_installer}.py \
-           communication/{__init__,contracts,delivery,state,cards,store,evidence,group_outbox,group_store,groups,group_receipts,group_commands,group_cli,cleanup_correction,continuation,reconcile,settlement,transport,drift,kenotex_signal,watchdog}.py \
+           communication/{__init__,contracts,delivery,state,cards,store,evidence,group_outbox,group_store,groups,group_receipts,group_commands,group_cli,cleanup_correction,continuation,reconcile,settlement,transport,drift,kenotex_signal,watchdog,lead_evidence,lead_followup,lead_rotate,lead_turns}.py \
            buildoutputs/{__init__,audit,audit_text,cli,detect,discovery,observe,paths,reconcile,register,scan,shell}.py \
            wip/{__init__,allocator,cli,delivery,evidence,flow,marked,origins,projection,recovery,repair,storage}.py \
            visualgate/{__init__,captures,contract,fingerprint,gate,judge,waiver}.py \
            observability/{__init__,__main__,report,store,scope,cleanup,insights,quality,quality_report,comparisons,retention,contribution,contribution_report,review_evidence,review_stats}.py \
-           references/{autonomous-mode-protocol,build-outputs,coordinator-cleanup,cross-repo,sidebar,standing-rules,communication,legacy-coordinator,requirement-interview,kerrigan,test-scope,stage2,stage3,delivery,incident,insights,contributions,observability,model-calibration,native-ui-bridge,peer-inquiry,policy,standard,visual-gate,watchdog-template,wip-cap}.md \
+           references/{autonomous-mode-protocol,build-outputs,coordinator-cleanup,cross-repo,sidebar,standing-rules,communication,legacy-coordinator,requirement-interview,kerrigan,test-scope,stage2,stage3,delivery,incident,insights,lead-rotation,contributions,observability,model-calibration,native-ui-bridge,peer-inquiry,policy,standard,visual-gate,watchdog-template,wip-cap}.md \
            references/recommend-example.json references/{command,event,risk,strategy,quality-event,disposition,test-policy,group-command,group-notification,group-cleanup-receipt,autonomous-state,standing-dossier,standing-rules,standing-audit,autonomous-confirmation,visual-judge}.schema.json; do
     [ -r "$PLUGIN_ROOT/$f" ] || die "missing workflow resource: $f"
   done

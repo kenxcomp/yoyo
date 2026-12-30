@@ -33,6 +33,9 @@
 #   panel [--session ID | --rules-only] [--group ID] [--target-ref REF] [--coordinator ID] [--scope KEY] --t3-preview
 #          (review the session and manage standing rules in a local page; prints its URL as JSON)
 #
+# enable, bind-schedule, record-decision, queue-pending, record-patrol and disable take --lead THREAD for a grouped
+# session: the caller's own thread ID, which must be the live lead. After a lead rotation of the group it is required.
+#
 # Exit codes:
 #   0 = success (or ALLOWED=1)
 #   1 = decision disallowed (defer-retry / block-unready-pr / escalate-external-blocker / manual-required)
@@ -191,6 +194,42 @@ lookup_group_status_readonly() {
     }
     print "closed\n";
   ' -- "$_lgs_common/t3-project-groups-v1/groups" "$_lgs_gid" "$_lgs_tref" "$_lgs_with"
+}
+
+# Refuse a session write that does not come from the live lead of the group. Each writer calls this before and, because
+# the script then starts again under the session lock, also while it holds the lock that an accepted lead rotation takes.
+# A wrong --lead is always refused. A missing one only for a group that had a rotation, so all other calls stay valid.
+require_live_lead() {
+  if [ -z "$RESOLVED_GROUP_ID" ]; then
+    [ "$LEAD_GIVEN" -eq 0 ] || die "--lead needs the session of a project group; this session has none"
+    return 0
+  fi
+  _rll_dir="$GIT_COMMON_DIR/t3-project-groups-v1/groups"
+  _rll_row=""
+  if [ -n "$GIT_COMMON_DIR" ] && [ -d "$_rll_dir" ]; then
+    _rll_row=$(perl -MJSON::PP -MEncode -e '
+      use strict; use warnings;
+      my ($gdir, $gid) = @ARGV;
+      opendir(my $dh, $gdir) or exit 1;
+      for my $f (map { "$gdir/$_" } sort grep { /\.json\z/ } readdir($dh)) {
+        next if -l $f || !-f $f;
+        open(my $fh, "<:raw", $f) or next;
+        local $/; my $raw = <$fh>; close $fh;
+        my $d = eval { JSON::PP->new->utf8->decode($raw) };
+        next unless ref($d) eq "HASH" && ($d->{groupId} // "") eq $gid;
+        my $c = $d->{leadContinuity};
+        print ref($c) eq "HASH" && $c->{identityRequired} ? "1:" : "0:", Encode::encode("UTF-8", $d->{leadThreadId} // "");
+        exit 0;
+      }
+    ' -- "$_rll_dir" "$RESOLVED_GROUP_ID") || die "cannot read project group $RESOLVED_GROUP_ID to check --lead"
+  fi
+  if [ "$LEAD_GIVEN" -eq 0 ]; then
+    case "$_rll_row" in
+      1:*) die "project group $RESOLVED_GROUP_ID had a lead rotation; pass --lead with the thread ID of its live lead" ;;
+    esac
+  elif [ -z "$LEAD_ARG" ] || [ "${_rll_row#?:}" != "$LEAD_ARG" ]; then
+    die "--lead is not the live lead of project group $RESOLVED_GROUP_ID"
+  fi
 }
 
 load_standing_lib() {
@@ -2141,6 +2180,8 @@ SCOPE_ARG=""
 COORD_ARG=""
 COORD_LINK_ARG=""
 GROUP_ARG=""
+LEAD_ARG=""
+LEAD_GIVEN=0
 TARGET_REF_ARG=""
 SESS_ARG=""
 TARGET_BRANCH_ARG=""
@@ -2175,6 +2216,7 @@ while [ $# -gt 0 ]; do
     --coordinator)             [ $# -ge 2 ] || die "--coordinator requires a value"; COORD_ARG="$2"; shift 2 ;;
     --coordinator-link)        [ $# -ge 2 ] || die "--coordinator-link requires a value"; COORD_LINK_ARG="$2"; shift 2 ;;
     --group)                   [ $# -ge 2 ] || die "--group requires a value"; GROUP_ARG="$2"; shift 2 ;;
+    --lead)                    [ $# -ge 2 ] || die "--lead requires a value"; LEAD_ARG="$2"; LEAD_GIVEN=1; shift 2 ;;
     --target-ref)              [ $# -ge 2 ] || die "--target-ref requires a value"; TARGET_REF_ARG="$2"; shift 2 ;;
     --session)                 [ $# -ge 2 ] || die "--session requires a value"; SESS_ARG="$2"; shift 2 ;;
     --target-branch)           [ $# -ge 2 ] || die "--target-branch requires a value"; TARGET_BRANCH_ARG="$2"; shift 2 ;;
@@ -2321,6 +2363,7 @@ case "$CMD" in
       fi
       project_enable_held "$_pdir" || die "project enable lock is not held (unset T3_PROJECT_ENABLE_HELD)"
     fi
+    require_live_lead
     if [ "${T3_AUTO_LOCK_HELD:-0}" != "1" ]; then
       with_session_lock "$RESOLVED_LOCK_FILE" "${ORIG_ARGS[@]}"
     fi
@@ -2341,6 +2384,7 @@ case "$CMD" in
       die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
     fi
     [ -f "$RESOLVED_STATE_FILE" ] || die "autonomous mode is not active (no state file)"
+    require_live_lead
     if [ "${T3_AUTO_LOCK_HELD:-0}" != "1" ]; then
       with_session_lock "$RESOLVED_LOCK_FILE" "${ORIG_ARGS[@]}"
     fi
@@ -2355,6 +2399,7 @@ case "$CMD" in
       die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
     fi
     [ -f "$RESOLVED_STATE_FILE" ] || die "autonomous mode is not active (no state file)"
+    require_live_lead
     if [ "${T3_AUTO_LOCK_HELD:-0}" != "1" ]; then
       with_session_lock "$RESOLVED_LOCK_FILE" "${ORIG_ARGS[@]}"
     fi
@@ -2371,6 +2416,7 @@ case "$CMD" in
       die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
     fi
     [ -f "$RESOLVED_STATE_FILE" ] || die "autonomous mode is not active (no state file)"
+    require_live_lead
     if [ "${T3_AUTO_LOCK_HELD:-0}" != "1" ]; then
       with_session_lock "$RESOLVED_LOCK_FILE" "${ORIG_ARGS[@]}"
     fi
@@ -2388,6 +2434,7 @@ case "$CMD" in
       die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
     fi
     [ -f "$RESOLVED_STATE_FILE" ] || die "autonomous mode is not active (no state file)"
+    require_live_lead
     if [ "${T3_AUTO_LOCK_HELD:-0}" != "1" ]; then
       with_session_lock "$RESOLVED_LOCK_FILE" "${ORIG_ARGS[@]}"
     fi
@@ -2403,6 +2450,7 @@ case "$CMD" in
     if [ "$DISCOVERY_AMBIGUOUS" -eq 1 ]; then
       die "multiple active sessions ($DISCOVERY_ACTIVE_LIST) — specify --coordinator or --session"
     fi
+    require_live_lead
     if [ ! -f "$RESOLVED_STATE_FILE" ]; then
       printf 'IDEMPOTENT_NOOP=1\nACTIVE=0\nLAST_SESSION_ID=\n'
       exit 0

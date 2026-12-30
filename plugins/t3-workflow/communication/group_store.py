@@ -515,6 +515,16 @@ def require_active_group(group, group_id=None):
     return group
 
 
+def require_live_lead(group, lead_thread, command):
+    """The lead identity of a group command. A wrong ID is always refused, a missing one only after a rotation."""
+    if lead_thread is not None:
+        require(group.get("leadThreadId") == lead_thread, f"{command} --lead does not match active leadThreadId")
+    else:
+        # A former lead without the option would pass for the live one.
+        require(not (group.get("leadContinuity") or {}).get("identityRequired"),
+                f"this group had a lead rotation, so {command} needs --lead with the live leadThreadId")
+
+
 def require_active_dispatcher(group, group_id, dispatcher_thread, epoch):
     """Single authoritative active-group + active-dispatcher + epoch guard (C19 / I-10)."""
     require_active_group(group, group_id)

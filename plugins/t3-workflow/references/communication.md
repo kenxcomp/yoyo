@@ -161,7 +161,13 @@ When operating under a Project Group (`t3-branch-coordinator` Main Window + `t3-
   - Producers support `--deliver` / `--no-send` and `group pending-deliveries --flush [--role lead|dispatcher]` (ACP primary transport; bare `t3` CLI lacking idempotency flags fails safe to `hostCall` + `ackCommand`; kill-switch precedence `--no-send` > `T3_FLOW_AUTO_DELIVER=0` > `~/.config/t3-workflow/reporting.json` / group `autoDeliver: false`).
   - Optional three-harness reporting `Stop` hook (`scripts/t3-reporting-guard.py`, installed independently via `install-skills.sh --hooks-only --reporting-hooks`) uses group-scoped 256-bit HMAC bind keys in `hook-state/bind-key-<groupId>.key` (zero token leakage into `board`/status/business JSON), 6 role-local self-dischargeable debts (`policy/stop_debt.py`), and a single-transaction `turnKey` budget breaker.
 - **Read-Only Drift, Optional Kenotex Signal & Watchdog (`I-31`)**: `group board --json` and `group watchdog --json` (unpaginated, skipping autonomous-mode groups; optional `references/watchdog-template.md`) run per-item fail-soft sidecar/worktree drift checks and optional Kenotex hints (`group bind-kenotex`, ≤1 `/health` probe & ≤2.0s cumulative command HTTP budget).
-- **Control Plane Subcommands**: `t3-flow.py group <bootstrap|bind-dispatcher|board|submit|claim|permit|verify-merge|complete|notify|pending-deliveries|freeze-cleanup|bind-cleanup|cleanup-receipt|settle-cleanup|remote-state|task-state|verify-task|wake|reconcile|ack-wake|bind-kenotex|watchdog|validate|canonicalize>`.
+- **Control Plane Subcommands**: `t3-flow.py group <bootstrap|bind-dispatcher|board|submit|claim|permit|verify-merge|complete|notify|pending-deliveries|freeze-cleanup|bind-cleanup|cleanup-receipt|settle-cleanup|remote-state|task-state|verify-task|wake|reconcile|ack-wake|bind-kenotex|lead-turn|lead-rotate|watchdog|validate|canonicalize>`.
+
+## Rotation of the lead
+
+`group lead-turn` counts the turns of the lead, and `group lead-rotate` moves the ownership of a group to a fresh thread after a
+yes of the user. Both, and the fields `leadRotation` and `leadContinuity`, are described in [lead-rotation.md](lead-rotation.md).
+Read it only for a rotation.
 
 ## Slots of direct commands
 

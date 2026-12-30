@@ -191,6 +191,16 @@ Two features often need the same port, lockfile or simulator. When one blocks a 
 
 It works between coordinators on this machine. In autonomous mode both sides record the inquiry in the audit. See the [peer inquiry reference](references/peer-inquiry.md).
 
+### A fresh thread for a long-running coordinator
+
+A coordinator thread that has led for many turns gets slow and forgets details. After 20 turns it adds one line that suggests a fresh thread, and again after each further 20. Change the number with `group bootstrap --lead-refresh-threshold N`. Nothing happens without your yes.
+
+- **One confirmation.** After your yes, `group lead-rotate` starts a new thread that takes over the branch, the Dispatcher, running tasks, autonomous mode and watched PRs. Workers go on without a break.
+- **One lead at every moment.** The old thread leads until the new one has accepted. If the new thread never starts, nothing has changed, and you can cancel.
+- **Nothing is dropped silently.** The new thread reads what arrived in the old one and asks you before it follows an instruction from there. It archives the old thread only when that thread is idle and everything has moved. A step that cannot be done is shown to you.
+
+See the [rotation reference](references/lead-rotation.md).
+
 ### Kerrigan: one thread for all coordinators
 
 With several coordinators running, their questions are spread over several threads. Open `/t3-kerrigan` in any thread to get one place for all of them. It is optional, works for every repository on this machine, and there is only one at a time.

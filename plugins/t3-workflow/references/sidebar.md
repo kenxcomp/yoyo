@@ -224,7 +224,12 @@ Limits:
 - Archiving also archives the Worker's side chats. `unarchive` restores them.
 
 A Dispatcher or Coordinator is archived only by [`$t3-coordinator-cleanup`](coordinator-cleanup.md), after the user confirmed
-the retirement of the whole Coordinator.
+the retirement of the whole Coordinator. There is one exception: after a confirmed
+[rotation of the lead](lead-rotation.md) the new lead archives the former one as the last step of
+`group lead-rotate status`. The former lead must be idle, unpinned and without another role, and everything else must have
+moved first. Like a Worker it need not be alone in its sidebar group, and unlike a Worker it need not be settled. The same
+comparison as in `archive-check` runs after the call, also in a later turn. A cancelled message leads to `unarchive` or to a
+question to the user.
 
 ## 6. Tidy existing threads
 

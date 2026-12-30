@@ -27,6 +27,7 @@ _URL = re.compile(r"https://(?P<host>[^/]+)/(?P<repository>[^/]+/.+?)/(?:-/)?"
                   r"(?:pull|pulls|pull-requests|merge_requests)/(?P<number>[0-9]+)(?:[/?#].*)?")
 _TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 _SNAPSHOT = re.compile(r"[0-9a-f]{64}")
+_WATCH_TASK = "pull-request-watch:"
 
 
 def identity(url):
@@ -195,6 +196,19 @@ def failure(result):
     return None
 
 
+def _only_watches(row):
+    """Whether the thread waits for nothing but its own pull requests. The host then shows it as `waiting`."""
+    tasks = row.get("pendingBackgroundTasks")
+    return (row["status"] == "waiting" and isinstance(tasks, list) and bool(tasks)
+            and all(isinstance(task, dict) and str(task.get("taskId")).startswith(_WATCH_TASK) for task in tasks))
+
+
+def is_busy(row, *, strict=False):
+    """Whether a turn of the thread runs or is due. A watch is no turn, but with `strict` it counts as one."""
+    return (row["activeRunId"] is not None or row["pendingRequestCount"] != 0
+            or row["status"] not in IDLE_STATUSES and (strict or not _only_watches(row)))
+
+
 def _seconds(value):
     require(isinstance(value, str) and _TIME.fullmatch(value), "--file: invalid request.issuedAt")
     return calendar.timegm(time.strptime(value, "%Y-%m-%dT%H:%M:%SZ"))
@@ -244,8 +258,8 @@ class Observation:
                                  rows[0] if isinstance(rows, list) and len(rows) == 1 else None)
         return None
 
-    def lead_reason(self, thread):
-        """Why the turn of a former lead is not proven to be over, or None."""
+    def lead_reason(self, thread, *, strict):
+        """Why the turn of a former lead is not proven to be over, or None. `strict` is the one of `is_busy`."""
         was_read, result = self.find("t3_thread_read", {"threadId": thread})
         if not was_read:
             return reason("read_missing", None, thread)
@@ -256,8 +270,7 @@ class Observation:
         if not (isinstance(row, dict) and row.get("threadId", thread) == thread and "activeRunId" in row
                 and is_count(row.get("pendingRequestCount")) and is_text(row.get("status"))):
             return reason("read_invalid", None, thread)
-        busy = row["activeRunId"] is not None or row["pendingRequestCount"] or row["status"] not in IDLE_STATUSES
-        return reason("lead_active", None, thread) if busy else None
+        return reason("lead_active", None, thread) if is_busy(row, strict=strict) else None
 
 
 def _schedule(result, wanted, row):

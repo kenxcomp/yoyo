@@ -1,0 +1,8 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Verify that each fact has one owner"}
+{"file": "docs/agent-architecture.md", "reason": "Verify that stage authority and evidence rules still hold"}
+{"file": "plugins/t3-workflow/references/group-command.schema.json", "reason": "Verify that the closed schema is unchanged"}
+{"file": "plugins/t3-workflow/references/group-notification.schema.json", "reason": "Verify that the closed schema is unchanged"}
+{"file": "plugins/t3-workflow/references/autonomous-state.schema.json", "reason": "Verify that the closed schema is unchanged"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Verify that existing payload, delivery and receipt contracts are unchanged"}
+{"file": ".trellis/tasks/12-29-coordinator-lead-rotate/design.md", "reason": "Verify invariants I-1 to I-8 and the test table LR-01 to LR-10"}
+{"file": ".trellis/tasks/12-29-coordinator-lead-rotate/research/plans/review-ledger.md", "reason": "Verify the implementation checks and the guards of the recurring classes"}

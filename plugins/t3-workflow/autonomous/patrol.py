@@ -140,7 +140,10 @@ class Check:
                 "the answer shows another schedule than the bound one; pass the state of the bound schedule. "
                 "Delete a schedule that you just created")
         if self.needs_former_leads:
-            blocked = list(filter(None, map(seen.lead_reason, session.former_leads(self.group, self.data))))
+            # The follow-up of a confirmed rotation moves the watches after this check, so they cannot hold it up.
+            strict = session.acceptance(self.group) is None
+            blocked = list(filter(None, (seen.lead_reason(thread, strict=strict)
+                                         for thread in session.former_leads(self.group, self.data))))
             if blocked:
                 return self._answer("wait", purpose, reads=self._ownership_reads(), reasons=blocked)
         if rebinding and kind == "found" and schedule_id != self.bound:
@@ -165,6 +168,10 @@ class Check:
         """The schedule was seen with the current lead, which ends a takeover."""
         if self.data["schedule"].get("transfers", 0) != session.takeovers(self.group):
             self.data["schedule"]["transfers"] = session.takeovers(self.group)
+            if session.acceptance(self.group):
+                # After a confirmed rotation the session also names its new Coordinator. Its scope key stays.
+                self.data.update(coordinatorThreadId=self.group["leadThreadId"],
+                                 coordinatorLink=self.group.get("leadLink") or "")
 
     def _run_patrols(self):
         """The host reported the schedule enabled. Nothing else removes an operation."""
@@ -183,12 +190,13 @@ class Check:
             self._new_operation(REBIND)
         self._save()
         label = self.data.get("scopeLabel") or self.group["targetRef"]
-        return self._answer("rebind", "settle", reads=[],
+        return self._answer("rebind", "settle", reads=[], enabled=not session.keeps_pause(self.group, self.data),
                             title=f"Autonomous Mode Hourly Patrol ({label} / {self.data['sessionId']})")
 
     def _adopt(self, schedule):
         advice = "delete the schedule that you just created, or correct it, and run the check again"
-        require(schedule["enabled"], f"the new schedule is paused; {advice}")
+        stays_paused = not schedule["enabled"] and session.keeps_pause(self.group, self.data)
+        require(schedule["enabled"] or stays_paused, f"the new schedule is paused; {advice}")
         require(schedule["boundThreadId"] == self.group["leadThreadId"],
                 f"the new schedule is not bound to the lead's own thread; {advice}")
         require(self.data["sessionId"] in (schedule.get("title") or ""),
@@ -197,6 +205,12 @@ class Check:
         if isinstance(schedule.get("nextRunAt"), str):
             self.data["schedule"]["nextRunAt"] = schedule["nextRunAt"]
         self._note_owner()
+        if stays_paused:
+            # Bound before the proof is read, so the digest includes the new schedule. `_paused` settles or resumes it.
+            self._new_operation(PAUSE)
+            self._save()
+            self._scan = None
+            return self._observe("settle")
         self._run_patrols()
         self._save()
         return self._answer("active", "check")
