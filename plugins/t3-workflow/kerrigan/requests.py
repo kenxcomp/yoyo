@@ -172,6 +172,8 @@ class Case:
                 self.args.environment_links), linked_projects=self.args.linked_projects), None).resolve()
         if selected["outcome"] in ("local", "ambiguous"):
             return selected
+        if selected["outcome"] == "evidence_required":
+            raise Stop(**selected)
         with self._change() as (state, row):
             store.end(state, row, selected["outcome"])
             told = inbox.tell(state, REQUESTS, row, self.talk)

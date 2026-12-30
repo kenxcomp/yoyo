@@ -5,16 +5,15 @@ count the file as missing evidence.
 """
 from pathlib import Path
 
+from communication import host_response
 from communication.contracts import decode, require
 
 from . import layout
 
 ROW_FIELDS = ("threadId", "projectId", "title", "status", "settled", "pinned", "group", "latestRunId",
-              "waitingForInput", "pendingBackgroundTasks", "relationshipToParent")
+              "waitingForInput", "pendingBackgroundTasks", "relationshipToParent", "archived")
 # A title is only shown, so a rename between two listings is not a conflict.
 COMPARED_FIELDS = tuple(name for name in ROW_FIELDS if name not in ("title", "group"))
-_TEXT_FIELDS = ("projectId", "title", "status", "latestRunId", "relationshipToParent")
-_FLAG_FIELDS = ("settled", "pinned", "waitingForInput")
 
 
 def is_text(value):
@@ -36,24 +35,27 @@ def load(path):
     return parse(raw)
 
 
-def parse_row(raw):
-    """Keep the fields that the planner uses. An absent field becomes null, which proves nothing."""
-    require(isinstance(raw, dict) and is_text(raw.get("threadId")), "invalid thread row")
-    row = {name: raw.get(name) for name in ROW_FIELDS}
-    require(all(row[name] is None or isinstance(row[name], str) for name in _TEXT_FIELDS), "invalid thread row")
-    require(all(row[name] is None or isinstance(row[name], bool) for name in _FLAG_FIELDS), "invalid thread row")
-    require(row["pendingBackgroundTasks"] is None or isinstance(row["pendingBackgroundTasks"], list),
-            "invalid thread row")
-    group = row["group"]
-    require(group is None or isinstance(group, dict) and is_text(group.get("id")), "invalid thread group")
-    return row
+def project_row(row):
+    """Keep the fields of a decoded row that the planner uses."""
+    return {name: row[name] for name in ROW_FIELDS}
+
+
+def parse_row(raw, project=None):
+    """A raw row of a page of `project`. A field that proves nothing is null."""
+    return project_row(host_response.listing_row(raw, project))
+
+
+def _stored_row(raw):
+    """A row of an envelope. It was decoded before, so an absent field stays unknown."""
+    return project_row(host_response.listing_row(raw, stored=True))
 
 
 def group_id(row):
     return row["group"]["id"] if row["group"] else None
 
 
-def _same(a, b):
+def is_same(a, b):
+    """Whether two rows of one thread say the same."""
     return group_id(a) == group_id(b) and all(a[name] == b[name] for name in COMPARED_FIELDS)
 
 
@@ -61,14 +63,28 @@ def read_thread(path):
     """The `thread` object of a saved read, or None when the file is not a usable read."""
     try:
         data = load(path)
+        return host_response.header(data.get("thread") if isinstance(data, dict) else None)
     except ValueError:
         return None
-    thread = data.get("thread") if isinstance(data, dict) else None
-    return thread if isinstance(thread, dict) else None
 
 
 def _is_page(value):
     return isinstance(value, dict) and isinstance(value.get("threads"), list) and "version" not in value
+
+
+def _rows_of(pages):
+    """The rows of raw pages. A plain array of rows is one page that names no project."""
+    return [parse_row(raw, host_response.page_project(page)) for page in pages for raw in page["threads"]]
+
+
+def _refused(data):
+    """Every thread that a file names. The file cannot be used, so nothing may use another row of these threads."""
+    pages = [data] if isinstance(data, dict) else data if isinstance(data, list) else []
+    rows = [item for page in pages if isinstance(page, dict)
+            for item in (page["threads"] if isinstance(page.get("threads"), list) else [page])]
+    named = data.get("refusedThreads") if isinstance(data, dict) else None
+    found = [row.get("threadId") for row in rows if isinstance(row, dict)]
+    return {name for name in [*found, *(named if isinstance(named, list) else ())] if is_text(name)}
 
 
 def _pages_complete(pages, project, rows):
@@ -81,37 +97,45 @@ def _pages_complete(pages, project, rows):
 
 def make_envelope(raw, environment, project):
     """Turn raw host output into an envelope. Return it with an error text, or None."""
-    rows, complete, error = [], False, None
+    rows, complete, error, data = [], False, None, None
     try:
         data = parse(raw)
         pages = [data] if _is_page(data) else data
         require(isinstance(pages, list), "unknown listing shape")
         if pages and all(_is_page(page) for page in pages):
-            rows = [parse_row(raw_row) for page in pages for raw_row in page["threads"]]
+            rows = _rows_of(pages)
             complete = _pages_complete(pages, project, rows)
         else:
-            rows = [parse_row(raw_row) for raw_row in pages]
+            rows = _rows_of([{"threads": pages}])
             complete = True
     except ValueError as exc:
         rows, complete, error = [], False, str(exc)
+    refused = sorted(_refused(data)) if error else []
     return {"version": 1, "environmentId": environment, "projectId": project,
-            "complete": complete and all(row["projectId"] == project for row in rows), "threads": rows}, error
+            "complete": complete and all(row["projectId"] == project for row in rows), "threads": rows,
+            **({"refusedThreads": refused} if refused else {})}, error
 
 
 def parse_envelope(data):
     require(isinstance(data, dict) and type(data.get("version")) is int and data["version"] == 1
             and is_text(data.get("environmentId")) and is_text(data.get("projectId"))
             and isinstance(data.get("complete"), bool) and isinstance(data.get("threads"), list), "invalid envelope")
-    rows = [parse_row(raw) for raw in data["threads"]]
-    complete = data["complete"] and all(row["projectId"] == data["projectId"] for row in rows)
+    refused = data.get("refusedThreads", [])
+    require(isinstance(refused, list) and all(map(is_text, refused)), "invalid refusedThreads")
+    rows = [_stored_row(raw) for raw in data["threads"]]
+    complete = data["complete"] and not refused and all(row["projectId"] == data["projectId"] for row in rows)
     return {**data, "threads": rows, "complete": complete}
 
 
 class Listings:
-    """Merged thread rows by (environmentId, threadId). Different rows for one thread are a conflict."""
+    """Merged thread rows by (environmentId, threadId). Different rows for one thread are a conflict.
+
+    `refused` has each thread that an unusable file names. No other row can make up for it.
+    """
 
     def __init__(self):
         self.rows = {}
+        self.refused = set()
         self.complete = set()
         self.usable = False
 
@@ -119,14 +143,28 @@ class Listings:
         self.usable = True
         for row in rows:
             known = self.rows.setdefault((environment, row["threadId"]), [])
-            if not any(_same(row, other) for other in known):
+            if not any(is_same(row, other) for other in known):
                 known.append(row)
+
+    def _refuse(self, environment, data):
+        if is_text(environment):
+            self.refused.update((environment, name) for name in _refused(data))
 
     def add_envelope(self, path):
         try:
-            data = parse_envelope(load(path))
+            data = load(path)
         except ValueError:
             return
+        self._add_envelope(data)
+
+    def _add_envelope(self, raw):
+        try:
+            data = parse_envelope(raw)
+        except ValueError:
+            if isinstance(raw, dict):
+                self._refuse(raw.get("environmentId"), raw)
+            return
+        self.refused.update((data["environmentId"], name) for name in data.get("refusedThreads", ()))
         self._merge(data["environmentId"], data["threads"])
         if data["complete"]:
             self.complete.add((data["environmentId"], data["projectId"]))
@@ -135,16 +173,24 @@ class Listings:
         """Add any listing form. An array or a page belongs to `environment`."""
         try:
             data = load(path)
-            if isinstance(data, dict) and "version" in data:
-                return self.add_envelope(path)
-            require(isinstance(data, list) or _is_page(data), "unknown listing shape")
-            rows = [parse_row(raw) for raw in (data["threads"] if _is_page(data) else data)]
         except ValueError:
-            return None
-        return self._merge(environment, rows)
+            return
+        if isinstance(data, dict) and "version" in data:
+            self._add_envelope(data)
+            return
+        pages = [data] if _is_page(data) else data
+        try:
+            require(isinstance(pages, list), "unknown listing shape")
+            rows = _rows_of(pages if pages and all(map(_is_page, pages)) else [{"threads": pages}])
+        except ValueError:
+            self._refuse(environment, data)
+            return
+        self._merge(environment, rows)
 
     def lookup(self, key):
         """Return (row, None) or (None, reason code)."""
+        if key in self.refused:
+            return None, "listing_conflict"
         if not self.usable:
             return None, "listing_unavailable"
         rows = self.rows.get(key)
@@ -153,9 +199,13 @@ class Listings:
         return (rows[0], None) if len(rows) == 1 else (None, "listing_conflict")
 
     def members(self, environment, group):
-        """Every thread with any row in the sidebar group, conflicting ones included."""
-        return sorted(key for key, rows in self.rows.items()
-                      if key[0] == environment and any(group_id(row) == group for row in rows))
+        """Every thread with any row in the sidebar group, conflicting ones included. An archived one is no member."""
+        return sorted(key for key, rows in self.rows.items() if key[0] == environment
+                      and any(group_id(row) == group for row in rows) and not self.is_archived(key))
+
+    def is_archived(self, key):
+        row = self.lookup(key)[0]
+        return bool(row and row["archived"])
 
     def shown(self, key):
         return (self.rows.get(key) or [{}])[0]
@@ -202,6 +252,8 @@ def coverage(inventories, listings):
         if inventory.get("linkedEnvironments") is None:
             missing.add((layout.LOCAL, None))
         expected.update(inventory.get("linkedEnvironments") or ())
+    # A refused thread can be in any sidebar group.
+    missing.update((environment, None) for environment, _thread in listings.refused)
     for environment in expected:
         found = by_environment.get(environment, [])
         # Two inventories of one environment cannot both be the current one.

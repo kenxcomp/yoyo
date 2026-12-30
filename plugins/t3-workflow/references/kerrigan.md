@@ -13,7 +13,7 @@ The CLI never calls T3. It reads saved host results and prints the calls that th
 
 Every command prints one JSON object on one line with a text field `outcome`. Exit 0 is a determined outcome. Exit 2 is an error: stdout is empty, and stderr has one line that starts with `t3-kerrigan:`. A result has at most one `hostCall`, `{"tool", "args"}`, which the agent makes once and unchanged.
 
-`evidence_required` has `calls` (read-only host calls) and `missing` (`{threadId, reason}`, reason `read`, `stale` or `link`). Make the calls, save the results and repeat the command.
+`evidence_required` has `calls` (read-only host calls) and `missing` (`{threadId, reason}`, reason `read`, `stale` or `link`, or `{projectId, reason}`, reason `full_identity`). Make the calls, save the results and repeat the command.
 
 | Option | File content |
 |---|---|
@@ -135,6 +135,7 @@ The quotes are the requirement in the user's own words. It is stored at once. `-
 | `none` | No coordinator. Print `text`, which offers the default branch. The user confirms it or names another |
 | `slot_occupied` | The slot belongs to an inactive lead (`link`). Print `text` and ask for a new stream name |
 | `ambiguous` | Several projects. Print `text` and let the user choose |
+| `evidence_required` with `full_identity` | The name can still mean another project. Add each `t3_project_read` answer to the project listing as in [cross-repo.md](cross-repo.md), section 3, and repeat the command with the same quotes. The request stays open |
 | `launch_pending` | `pending` is the label of an earlier launch for this slot. Wait for it or dismiss it |
 | `remote_only`, `not_registered`, `not_a_repository` | Report as is |
 | `origin_missing`, `origin_unreachable`, `remote_head_missing`, `local_head_missing`, `head_stale` | There is no certain default branch. Print `text` and let the user name one |

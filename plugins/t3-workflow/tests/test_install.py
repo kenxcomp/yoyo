@@ -180,6 +180,7 @@ class Installation(unittest.TestCase):
             ("t3-workflow", "communication/drift.py"),
             ("t3-workflow", "communication/kenotex_signal.py"),
             ("t3-workflow", "communication/watchdog.py"),
+            ("t3-workflow", "communication/host_response.py"),
             ("t3-workflow", "communication/lead_evidence.py"),
             ("t3-workflow", "communication/lead_followup.py"),
             ("t3-workflow", "communication/lead_rotate.py"),

@@ -5,6 +5,7 @@ import os
 import re
 from uuid import uuid4
 
+from communication import host_response
 from communication.contracts import decode, digest, require
 from communication.group_store import group_transaction
 from communication.state import common
@@ -30,7 +31,7 @@ class Transcript:
             raise self._needed(reason)
         pages = guard._saved_pages(host.load(path, "--own-read"), "--own-read")
         self.found = messages.parse(pages, thread)
-        self.head = pages[0]["thread"]
+        self.head = host_response.header(pages[0]["thread"])
         self.run = self.head.get("activeRunId")
         self.earlier = pages[-1].get("earlierPosition")
         require(host.is_text(self.run), "--own-read shows no running run")

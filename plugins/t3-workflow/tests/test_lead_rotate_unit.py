@@ -219,6 +219,30 @@ class Evidence(Refusals):
                 self.refused("thread_foreign", self.judge, **change)
         self.refused("thread_not_top_level", self.judge, own={"relationshipToParent": "subagent"})
 
+    def test_the_launch_item_shows_its_source_in_both_forms(self):
+        compact = {name: value for name, value in self.first.items()
+                   if name not in ("visibility", "sourceThreadId", "textTruncated")}
+        self.assertEqual(len(compact), len(self.first) - 3)
+        for form, item in (("full", self.first), ("compact", compact)):
+            with self.subTest(form):
+                self.assertEqual(self.judge(items=[item])["threadId"], NEW)
+            for name, change, code in (("foreign", {"sourceThreadId": LEAD}, "thread_foreign"),
+                                       ("inherited", {"visibility": "inherited"}, "evidence_missing")):
+                with self.subTest(form, change=name):
+                    self.refused(code, self.judge, items=[{**item, **change}])
+            for name, change in (("wrong visibility", {"visibility": None}), ("wrong source", {"sourceThreadId": 1}),
+                                 ("wrong sender", {"senderThreadId": 1}), ("wrong author", {"createdBy": []})):
+                with self.subTest(form, change=name):
+                    self.refused("evidence_invalid", self.judge, items=[{**item, **change}])
+            for change in ({"nextTextOffset": 9}, {"nextTextOffset": None}, {"textTruncated": None}):
+                with self.subTest(form, change=change):
+                    self.refused("evidence_missing", self.judge, items=[{**item, **change}])
+        # The host sends the source with every full item, so a full one without it is damaged.
+        for name in ("sourceThreadId", "visibility"):
+            with self.subTest("deleted", field=name):
+                self.refused("thread_foreign", self.judge, items=[
+                    {field: value for field, value in self.first.items() if field != name}])
+
     def test_missing_and_malformed_answers(self):
         for name, change in (("cut", {"first": {"textTruncated": True}}), ("no message", {"items": []}),
                              ("wrong start", {"args": {"threadId": NEW}}), ("listing of a linked machine", {
@@ -395,6 +419,16 @@ class FollowUp(Refusals):
         self.threads[LEAD] = thread(LEAD)
         with patch.object(lead_followup, "role_of", return_value="lead"):
             self.assertEqual(self.codes(), [("archive", "role_conflict")])
+
+    def test_a_listing_without_one_row_for_the_lead_gives_no_pin_command(self):
+        good, other = row(NEW, pinned=False), row(NEW, pinned=True)
+        for name, rows in (("two rows", [good, other]), ("two rows, turned", [other, good]),
+                           ("invalid", [{**good, "pinned": "no"}]), ("invalid first", [{**good, "pinned": "no"}, good]),
+                           ("invalid last", [good, {**good, "pinned": "no"}])):
+            with self.subTest(name):
+                self.rows = dict(enumerate([row(LEAD), *rows]))
+                found = self.entry("pin")
+                self.assertEqual((found["code"], found["command"], found["hostCalls"]), ("evidence_missing", None, []))
 
     def test_archive_attempts(self):
         success = {"tool": "t3_thread_organize", "args": {"action": "archive", "threadId": LEAD},

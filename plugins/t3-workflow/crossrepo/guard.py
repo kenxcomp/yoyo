@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from communication import settlement
+from communication import host_response, settlement
 from communication.contracts import decode, digest, require
 from communication.group_store import (
     load_verified_frozen_command, normalize_target_ref, normalize_worktree_path, now_iso, ref_digest,
@@ -375,9 +375,10 @@ def _check_worktree(worktree, repository):
 def _check_binding(group, command_id, target, thread, worktree, worker_read):
     """The first message proves that this thread came from this launch, and not only from Repo B (I-5)."""
     pages = _saved_pages(worker_read)
-    found = _worker_messages(pages, thread)
+    found, head = _worker_messages(pages, thread), {}
     for page in pages:
-        head = page["thread"]
+        # The newest page shows both. An older one can show only the thread itself, but what it does show has to agree.
+        head = {**head, **host_response.header(page["thread"])}
         require(head.get("projectId") == target["projectId"], "the Worker is in another project")
         shown = head.get("worktreePath")
         # Links of this machine say nothing about a path on a linked one.
@@ -385,8 +386,7 @@ def _check_binding(group, command_id, target, thread, worktree, worker_read):
                 and normalize_worktree_path(shown) == normalize_worktree_path(worktree), "the Worker has another worktree")
     sender = (group["commands"].get(command_id) or {}).get("sendIntentBy")
     require(sender, "the send intent of this launch is not recorded")
-    first = next((item for item in found.items if item["type"] == "user_message"), None)
-    require(first and messages.marked_runs(found, [first], marker(group["groupId"], command_id), sender),
+    require(messages.is_launched(found, marker(group["groupId"], command_id), sender),
             "the first message of the Worker does not come from this launch")
 
 

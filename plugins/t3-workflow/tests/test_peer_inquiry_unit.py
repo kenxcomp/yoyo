@@ -768,6 +768,31 @@ class Gates(unittest.TestCase):
             with self.subTest(name):
                 self.check(expected, change)
 
+    def test_a_malformed_or_reduced_read_proves_no_state(self):
+        def changed(name, **fields):
+            return lambda f: f.host.threads[name].update(fields)
+
+        def reduced(facts):
+            facts.host.threads["worker"] = {"threadId": "worker", "title": "Worker", "link": "x"}
+
+        def foreign(facts):
+            facts.host.threads["lead"] = {"threadId": "lead", "title": "Lead", "link": "x"}
+
+        for name, code, change in (
+            ("negative count", "worker_unproven", changed("worker", runCount=-1)),
+            ("negative pending count", "worker_unproven", changed("worker", pendingRequestCount=-1)),
+            ("boolean count", "worker_unproven", changed("worker", runCount=True)),
+            ("settlement that denies its time", "worker_unproven",
+             changed("worker", settled=False, settledAt="2026-01-02T03:04:05.000Z")),
+            ("Worker folder that is no text", "worker_unproven", changed("worker", worktreePath=["/work/a"])),
+            ("reduced header of the Worker", "worker_unproven", reduced),
+            ("folder that is no text", "thread_unproven", changed("lead", worktreePath=["/work/a"])),
+            ("folder that is false", "thread_unproven", changed("lead", worktreePath=False)),
+            ("reduced header of a busy thread", "thread_unproven", foreign),
+        ):
+            with self.subTest(name):
+                self.check(("declined", "lifecycle_unproven", 2, code), change)
+
     def test_pull_requests(self):
         def pull(state, url=self.PULL):
             def change(facts):

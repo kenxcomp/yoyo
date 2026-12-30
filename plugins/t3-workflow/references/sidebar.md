@@ -36,13 +36,24 @@ A call for a thread in another environment also carries `environmentId`. A local
   `thread` object.
 - **Listing** (`--listing`): the array from `t3 thread list --json`, one `t3_thread_list` page, or an envelope. An array
   or page belongs to the environment of the thread that the command names. `--listing` repeats, and rows are merged. A
-  missing or malformed file counts as no listing.
+  missing file, or a malformed one that names no thread, counts as no listing.
+- **Compact rows.** Inside a thread, T3 Code 0.1.18 leaves out of a `t3_thread_list` row every field with its default
+  value. A row with `status`, `settledAt` and `snoozedUntil`, without `settled`, `snoozed` and `latestRunId`, and
+  without any field at its default value is read as such a row: it is settled when `settledAt` is a time, and an absent
+  `pinned`, `waitingForInput`, `pendingBackgroundTasks` or `projectId` means false, none or the project of the page. In
+  every other row an absent field stays unknown. No compact row shows the latest run. `t3 thread list --json` gives
+  complete rows, also inside a thread.
+- **Refused files.** A wrong type, or a flag that is false beside the time of its state, makes the whole file unusable.
+  Each thread that such a file names then gives `listing_conflict`, whatever another file shows and in whatever order.
+  Collect the listing again.
 - **Envelope** (output of `envelope`, input of `tidy --threads`):
-  `{"version": 1, "environmentId": E, "projectId": P, "complete": bool, "threads": [row]}`. A row keeps `threadId`,
-  `projectId`, `title`, `status`, `settled`, `pinned`, `group`, `latestRunId`, `waitingForInput`,
-  `pendingBackgroundTasks` and `relationshipToParent`. Standard input is a CLI array, one MCP page or an array of MCP
-  pages. An array of threads is complete. Pages are complete when the last `nextCursor` is null, every page reports the same
-  `total`, and they hold exactly `total` distinct threads. A row of another project makes the envelope incomplete.
+  `{"version": 1, "environmentId": E, "projectId": P, "complete": bool, "threads": [row]}`.
+  A row keeps `threadId`, `projectId`, `title`, `status`, `settled`, `pinned`, `group`, `latestRunId`,
+  `waitingForInput`, `pendingBackgroundTasks`, `relationshipToParent` and `archived`, which is true when the row shows
+  an archive and null otherwise. The optional `refusedThreads` lists the thread IDs of an input that could not be used.
+  Then `threads` is empty and `complete` is false. Standard input is a CLI array, one MCP page or an array of MCP
+  pages. An array of threads is complete. Pages are complete when the last `nextCursor` is null, every page reports the
+  same `total`, and they hold exactly `total` distinct threads. A row of another project makes the envelope incomplete.
 - **Inventory** (`--inventory`, one file per environment):
   `{"environmentId": E, "projects": [{"id": P, "workspaceRoot": DIR}], "complete": bool, "linkedEnvironments": [E2]}`.
   Exactly one file is for `local`. Only that file needs `linkedEnvironments`.
@@ -69,7 +80,8 @@ options are required together. `PLAN` is the saved `tidy` output that the user s
 | --- | --- |
 | `already_placed` | Nothing to do |
 | `listing_unavailable` | No usable listing. `place` still returns `group`, and `pin` still returns `pin` |
-| `thread_not_listed`, `listing_conflict` | The listing lacks the thread, or has two different rows for it |
+| `thread_not_listed`, `listing_conflict` | The listing lacks the thread, or has two different rows for it or a refused file names it |
+| `already_archived` | The listing shows the thread as archived. No call |
 | `not_recorded` | With `--group`: T has no matching role in that group |
 | `recorded_coordinator` | `place` was asked to move a recorded Coordinator |
 | `recorded_background_role` | `pin` was asked to pin a recorded Dispatcher or Worker |
@@ -131,8 +143,12 @@ confirmed [Coordinator retirement](coordinator-cleanup.md) can accept it.
   phase, and archive is the other.
 - `--limit` counts items, `items` first. A `confirm` group is never split. `remaining` is the number left out.
 - `skipped` uses the codes above and `subagent`, `settled_by_user`, `unrecorded_in_background`,
-  `incomplete_coverage` and `unrelated_member`. A thread that needs nothing is not listed.
-- `coverage.missing` holds `{"environmentId", "projectId"}`, with a null project for a missing inventory.
+  `incomplete_coverage`, `unrelated_member` and `latest_run_unproven`. A thread that needs nothing is not listed, and
+  neither is one that the listing shows as archived.
+- `latest_run_unproven` is the last reason of a cleaned Worker whose row does not show its latest run. It may hide newer
+  work, so tidy plans no archive and no move that only prepares one. See section 6.
+- `coverage.missing` holds `{"environmentId", "projectId"}`, with a null project for a missing inventory and for an
+  environment with a refused thread, because its sidebar group is unknown.
 
 ## 2. Shared steps
 
@@ -249,6 +265,19 @@ Only on the user's request, in the Coordinator. It can be repeated at any time.
    `archive-worker`, so that its `--repo` options are kept. Leave any open `task.settle` command to its Dispatcher.
 4. **Repeat** from step 1 with `--done` for every earlier plan of this run. Stop when `items` and `confirm` are empty.
    Report each failure once. Threads that failed are tried again in a later run without `--done`.
+
+A settled, cleaned Worker with `latest_run_unproven` has three ways:
+
+- On this machine save the listing with `t3 thread list --json`, which shows the run. Tidy then keeps its whole plan.
+- A Worker of a linked machine outside every other sidebar group needs only `archive-worker` with a fresh, complete read
+  (section 5).
+- In another sidebar group it must leave that group first. `place` does this with a compact listing only when a member
+  stays there. Otherwise the group is emptied only through the confirmation of a tidy plan with complete listings, made
+  on the Worker's own machine. The user's agreement in the chat does not replace it. Without it the Worker stays, and
+  you report `cannot_leave_group`.
+
+A compact row shows a settled thread without a stored time as unsettled. Only the import of old threads leaves that
+state, never the settle call. Tidy can then offer a pin or move that a complete row would skip, but never an archive.
 
 Tidy never touches a thread without a workflow record. Such threads in the background group are listed by title for the
 user to drag out.

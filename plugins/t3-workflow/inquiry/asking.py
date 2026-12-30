@@ -2,6 +2,7 @@
 import os
 import time
 
+from communication import host_response
 from communication.contracts import encode, require
 from crossrepo import host
 from retirement import messages
@@ -120,7 +121,7 @@ def _replies(page, record):
 
 def _answers(page, record):
     return [item for item in page.items if item["type"] == "assistant_message" and item.get("runId") == record["runId"]
-            and item.get("visibility") == "local"]
+            and host_response.is_local(item, page.thread)]
 
 
 def _find_run(page, record, complete):

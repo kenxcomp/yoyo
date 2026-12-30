@@ -26,8 +26,9 @@ class Planner:
         self.confirm, self.leaves, self.skipped, self._blockers = {}, {}, {}, {}
         background = {key for environment in {key[0] for key in listings.rows}
                       for key in listings.members(environment, BACKGROUND)}
-        # A recorded thread that no listing shows may be archived. It gets no call.
-        for key in sorted(k for k in listings.rows if k in background or self.index.kinds(k)):
+        # A recorded thread that no listing shows may be archived. It gets no call, like one that is shown as archived.
+        for key in sorted(k for k in listings.rows.keys() | listings.refused
+                          if (k in background or self.index.kinds(k)) and not listings.is_archived(k)):
             self._classify(key)
 
     # ---- classification (design section 5.2) ----

@@ -4,6 +4,14 @@ from dataclasses import dataclass
 from . import layout, observations, records
 
 BACKGROUND = layout.BACKGROUND_GROUP["id"]
+# The listing speaks against every call for the thread. A missing listing does not.
+_NO_CALL = ("thread_not_listed", "listing_conflict", "already_archived")
+
+
+def _shown_row(listings, key):
+    """The row of a thread that can still be moved or pinned, or (None, why not)."""
+    row, code = listings.lookup(key)
+    return (None, "already_archived") if row and row["archived"] else (row, code)
 
 
 def stays(index, listings, key):
@@ -126,8 +134,8 @@ def place(context, key, group_id=None, launched_by=None):
     reasons = context.target_failures(key, group_id, records.DISPATCHERS | records.WORKERS)
     if context.recorded.kinds(key) & records.COORDINATORS:
         reasons.append("recorded_coordinator")
-    row, code = context.listings.lookup(key)
-    if reasons or code in ("thread_not_listed", "listing_conflict"):
+    row, code = _shown_row(context.listings, key)
+    if reasons or code in _NO_CALL:
         return {"calls": [], "reasons": reasons + ([code] if code else [])}
     join = layout.group(thread, environment)
     if code:
@@ -157,8 +165,8 @@ def pin(context, thread, group_id=None):
     # An orphan flow record names a Worker too, but it never outweighs a Coordinator role.
     if kinds & (records.DISPATCHERS | records.WORKERS) or kinds == {records.ORPHAN}:
         reasons.append("recorded_background_role")
-    row, code = context.listings.lookup(key)
-    if reasons or code in ("thread_not_listed", "listing_conflict"):
+    row, code = _shown_row(context.listings, key)
+    if reasons or code in _NO_CALL:
         return {"calls": [], "reasons": reasons + ([code] if code else [])}
     group = observations.group_id(row) if row else None
     if not _leads_now(context, key, group_id):

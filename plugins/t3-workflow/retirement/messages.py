@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import re
 
+from communication import host_response
 from communication.contracts import require
 
 _ORDINAL = re.compile(r"ordinal:(\d+)$")
@@ -15,6 +16,7 @@ def ordinal(run_id):
 
 
 def is_cut(items):
+    """Whether a text is not proven to be complete. `parse` has set the flag of each item."""
     return any(item.get("textTruncated") is not False for item in items)
 
 
@@ -80,7 +82,7 @@ def parse(pages, thread):
         # field only position 0 proves the start of the thread.
         require(("earlierPosition" in page or positions[:1] == [0]) and (before is None or type(before) is int),
                 "invalid earlierPosition")
-        items = page["items"] + items
+        items = [host_response.message(item, thread) for item in page["items"]] + items
         for run in page.get("recentRuns") or []:
             require(isinstance(run, dict) and isinstance(run.get("runId"), str), "invalid run")
             runs.setdefault(run["runId"], run)
@@ -103,9 +105,9 @@ def _is_from_user(item):
 
 def human_failure(messages, item):
     """Why this message does not count as written by a human just now, or None."""
-    human = (item["type"] == "user_message" and item.get("visibility") == "local"
-             and item.get("sourceThreadId") == messages.thread and item.get("createdBy") == "user"
-             and item.get("creationSource") in ("web", "mobile") and item.get("senderThreadId") is None
+    human = (item["type"] == "user_message" and host_response.is_local(item, messages.thread)
+             and item.get("createdBy") == "user" and item.get("creationSource") in ("web", "mobile")
+             and item.get("senderThreadId") is None
              and isinstance(item.get("messageId"), str) and not item["messageId"].startswith(SCHEDULED))
     if not human:
         return "confirmation_not_human"
@@ -181,6 +183,13 @@ def marked_runs(messages, window, marker, sender):
     return list(dict.fromkeys(
         item.get("runId") for item in window if item["type"] == "user_message" and item.get("senderThreadId") == sender
         and marker in text_of(item).splitlines()))
+
+
+def is_launched(messages, marker, sender):
+    """Whether the first user message was written in this thread itself, by `sender` and with this marker line."""
+    first = next((item for item in messages.items if item["type"] == "user_message"), None)
+    return bool(first and host_response.is_local(first, messages.thread)
+                and marked_runs(messages, [first], marker, sender))
 
 
 def final_reply(window, run_id):
