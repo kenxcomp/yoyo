@@ -1872,7 +1872,7 @@ def _classify_managed(raw_segment, policy):
         text, words, _ = _read_shell(raw)
         splits = [words, _safe_split_tokens(raw)]
         splits += [invocation_error.peel_command_wrappers(_strip_shell_grammar(split))[2] for split in splits]
-        forms = (text, raw, *map(" ".join, splits))
+        forms = (text, raw, _CONTINUATION_RE.sub(r"\1", raw), *map(" ".join, splits))
         found.append(_match_policy(forms, words or [raw], policy) or found[0])
     return max(found, key=lambda row: TIER_RANK[row[0]])
 
