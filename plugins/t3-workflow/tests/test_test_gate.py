@@ -286,7 +286,9 @@ class ClassifierTests(unittest.TestCase):
             f"{self.RAW} && {self.MANAGED}", f"bash -c '{status}; {self.RAW}'",
             *(f"{status} {nested.format(self.RAW)}" for nested in (
                 "$({})", '"$({})"', "`{}`", "<({})", ">({})", "=({})", "< =({})", "x<({})", "$'\\'' <({})", "> >({})", "2>&1 > >(cat x | {})", "< <(cat <({}))",
-                "<(cd /x && {})", "<(bash -c '{}')", "<<< \"$({})\"", "<<E <({})\nx\nE")),
+                "<(cd /x && {})", "<(bash -c '{}')", "<<< \"$({})\"", "<<E <({})\nx\nE",
+                # Texts that the split into segments misreads.
+                "# c \\\n{}", "$'\\'' ; {}", "\"$($'\\'' ; {})\"", "$(< <({}))", "<(case x in x) {};; esac)")),
             f"{status} <({self.MANAGED}; {self.RAW})", f"{status} <((cd /x && {self.MANAGED}) && ({self.RAW}))",
             f"FOO=$({self.RAW}) {status}", f"env FOO=<({self.RAW}) {status}",
         ]
@@ -301,6 +303,11 @@ class ClassifierTests(unittest.TestCase):
                          f"# such as <({self.RAW} )", f"\\<\\({self.RAW} \\)", "<(cd ~no-such-user && pwd)"):
             with self.subTest(argument=argument):
                 self.assertEqual({d.tier for d in self.decisions(f"{self.MANAGED} {argument}", policy)}, {"non-test"})
+        for form in ("{};", "{} > log 2>&1 &", "{} |& tee log", "{} &> log", "{} >| log", "( {} )", "{{ {}; }}", "x=$({})",
+                     "if true; then {}; fi", "bash -c '{}'", "{} # note; more)\n", "{} 'b;c|d&e)' \"f;g)\" a\\;b", "{} <<E\nb;c\nE",
+                     "{} \\\n --flag", "{} \"$(git log --format='%H;%s')\" ${{X:-1}} $((1+2))"):
+            with self.subTest(form=form):
+                self.assertEqual({d.tier for d in self.decisions(form.format(self.MANAGED), policy)}, {"non-test"})
         # A pattern reads a process substitution in the forms of any other command: as written and without quotes.
         for spelling in ("'App/scripts/run-tests.sh' all", '"App/scripts/run-tests.sh" all', "App/scripts/run-tests.sh\\\n all",
                          "App/scripts/run-'tests'.sh all", "App/scripts/run-tests.sh>log all"):
@@ -311,7 +318,9 @@ class ClassifierTests(unittest.TestCase):
         for prefix in ("", "A=1 ", "env A=1 ", "2>&1 ", "{ "):
             with self.subTest(prefix=prefix):
                 self.assertEqual([d.tier for d in self.decisions(f"{status} <({prefix}{self.RAW})", anchored)], ["task-full"])
-        # It reads the whole text, also across the commands in it.
+        # It reads the brackets and the whole text, also across the commands in it.
+        bracket = test_gate._merge_policy(self.policy, {"taskFullPatterns": [r"<\(App/scripts/run"]})
+        self.assertEqual([d.tier for d in self.decisions(f"{status} <({self.RAW})", bracket)], ["task-full"])
         layered = test_gate._merge_policy(self.policy, {"taskFullPatterns": [r"bash -c 'cat <\(App/scripts/run"]})
         command = f"{status} <(bash -c 'cat <({self.RAW})')"
         self.assertEqual([d.tier for d in self.decisions(command, layered)], ["task-full"])

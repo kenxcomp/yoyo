@@ -957,23 +957,41 @@ def _read_shell(segment):
 # start of a word or of the target of a redirection.
 _LITERAL_RE = re.compile(r"""\\.|\$'(?:\\.|[^'\\])*'|'[^']*'|(?<!\S)\#[^\n]*""", re.DOTALL)
 _PROCESS_START_RE = re.compile(r"[<>]\(|(?<![^\s<>])=\(")
+# The end of a command. `>&`, `&>` and `>|` are redirections.
+_COMMAND_END_RE = re.compile(r"[;)]|(?<![<>])[&|](?!>)")
+_CASE_RE = re.compile(r"\bcase\s(?:(?!\bcase\s).)*?\sin\s", re.DOTALL)
 
 
-def _process_substitutions(segment):
-    """The command text of each `<(...)`, `>(...)` and `=(...)` that the shell runs for this segment."""
-    found, index = [], 0
+def _texts_beside(segment):
+    """What the shell runs besides the one simple command of this segment.
+
+    That is each nested part, with and without its brackets, and the lines behind the command, such as a heredoc or
+    what follows a comment with a final backslash. The whole segment counts if `expand_commands` misread it: another end
+    of a command is left in it, a nested part has no end, or one has a `case`, whose `x)` looks like its end."""
+    found, index, is_quoted = [], 0, False
     while index < len(segment):
-        literal = _LITERAL_RE.match(segment, index)
+        literal = None if is_quoted and segment[index] != "\\" else _LITERAL_RE.match(segment, index)
         if literal:
-            end = literal.end()
-        elif segment[index] == '"':
-            end = _double_quoted(segment, index)[0]
+            index = literal.end()
+            continue
+        end, cut = _nested_end(segment, index), 1 if segment[index] == "`" else 2
+        if end == index and not is_quoted:
+            if _PROCESS_START_RE.match(segment, index):
+                end = _skip_balanced_parens(segment, index + 1)
+            elif segment[index] == "\n":
+                return [*found, segment[index + 1:]]
+            elif _COMMAND_END_RE.match(segment, index):
+                return [segment]
+        if end > index:
+            if _CASE_RE.search(segment, index, end):
+                return [segment]
+            found += [segment[index:end], segment[index + cut:end - 1]]
+        elif _NESTED_RE.match(segment, index):
+            return [segment]
         else:
-            end = _nested_end(segment, index)  # A segment of its own.
-        if end == index and _PROCESS_START_RE.match(segment, index):
-            end = _skip_balanced_parens(segment, index + 1)
-            found.append(segment[index + 2:end].removesuffix(")"))
-        index = max(end, index + 1)
+            is_quoted ^= segment[index] == '"'
+            end = index + 1
+        index = end
     return found
 
 
@@ -1847,10 +1865,10 @@ def _classify_managed(raw_segment, policy):
     """The class of a call of Yoyo's own wrapper, which comes before every pattern of the project.
 
     A pattern that matches the wrapped command would block the managed run that the gate itself demands. `run` decides
-    about that command. A process substitution is no part of it and no segment of its own, so the patterns still read
-    its whole text, in each form that they read of any other command."""
+    about that command. The patterns still read all that the shell runs beside it, in each form that they read of any
+    other command."""
     found = [("non-test", "t3-test-gate", 0, "")]
-    for raw in _process_substitutions(raw_segment):
+    for raw in _texts_beside(raw_segment):
         text, words, _ = _read_shell(raw)
         splits = [words, _safe_split_tokens(raw)]
         splits += [invocation_error.peel_command_wrappers(_strip_shell_grammar(split))[2] for split in splits]
