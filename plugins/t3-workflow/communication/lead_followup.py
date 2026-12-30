@@ -10,7 +10,7 @@ import shlex
 import time
 
 from autonomous import session
-from sidebar import archive, layout, observations
+from sidebar import archive, layout
 
 from .contracts import ROOT
 from .group_store import group_transaction, is_pending_outbox
@@ -194,7 +194,10 @@ class Plan:
 
     def _pin(self):
         rows, _complete = self.seen.listed(self.record["projectId"])
-        if (rows.get(self.me) or {}).get("pinned") is not True:
+        row = rows.get(self.me, {})
+        if row is None:
+            self.entries.append(_entry("pin", MISSING, [self.me]))
+        elif row.get("pinned") is not True:
             script = shlex.quote(str(Path(ROOT) / "scripts/t3-sidebar.py"))
             words = ["pin", "--thread", self.me, "--group", self.args.group]
             self.entries.append(_entry("pin", "not_pinned", [self.me],
@@ -351,11 +354,7 @@ def _archive_failure(thread, listed):
     """Why the present state does not allow the archive. A former lead need not be settled, as in the retirement."""
     if listed is None:
         return MISSING
-    try:
-        row = observations.parse_row(listed)
-    except ValueError:
-        return MISSING
-    found = archive.lead_failures(thread, row)
+    found = archive.lead_failures(thread, listed)
     return "busy" if "busy" in found else MISSING if found else None
 
 

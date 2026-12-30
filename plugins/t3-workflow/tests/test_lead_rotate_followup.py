@@ -1,3 +1,6 @@
+from copy import deepcopy
+
+from host_compat_support import compact_page, full_listing_row
 from kerrigan_support import CLI, HUB, OPTIONS
 from lead_rotate_support import LEAD, LOCAL, LeadFixture, call, failure
 
@@ -188,6 +191,33 @@ class Archive(Followup):
                 self.assertFalse(any(entry["code"] == "ready" for entry in plan["remaining"]))
                 self.refused_rotation(self.rotation("record", "--archive-before", self.file(body)), "steps_open")
                 self.assertFalse(old["archived"])
+
+    def of_project(self, body, project, *, compact, labeled=True):
+        """The follow-up file with its thread listing as an answer for this project."""
+        body = deepcopy(body)
+        for entry in body["answers"]:
+            if entry["tool"] == "t3_thread_list":
+                rows = [{**full_listing_row(row), "projectId": project} for row in entry["result"]["threads"]]
+                page = {**entry["result"], "threads": rows, **({"projectId": project} if labeled else {})}
+                entry["result"] = compact_page(page) if compact else page
+        return body
+
+    def test_a_listing_of_another_project_never_leads_to_an_archive(self):
+        self.begin()
+        _, body = self.advance(stop="ready")
+        for compact, labeled in ((True, True), (False, True), (False, False)):
+            with self.subTest(compact=compact, labeled=labeled):
+                plan, _ = self.check_plan(observations=self.of_project(body, self.project, compact=compact,
+                                                                       labeled=labeled))
+                self.entry(plan, "ready")
+                foreign = self.of_project(body, "another-project", compact=compact, labeled=labeled)
+                plan, _ = self.check_plan(observations=foreign)
+                # The own pin is unproven too, and the archive waits for that step.
+                self.assertEqual([(entry["step"], entry["code"], entry["command"], entry["hostCalls"])
+                                  for entry in plan["remaining"]],
+                                 [("pin", "evidence_missing", None, []), ("archive", "blocked", None, [])])
+                self.refused_rotation(self.rotation("record", "--archive-before", self.file(foreign)), "steps_open")
+                self.assertFalse(self.host.thread(LEAD)["archived"])
 
     def test_message_during_the_archive_is_found_later(self):
         for lose_answer in (False, True):

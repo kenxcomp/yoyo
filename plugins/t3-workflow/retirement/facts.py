@@ -308,6 +308,13 @@ class Unit:
         self.evidence.problem(code, "listing", subject, text, environment)
         self.rows[environment] = None
 
+    @staticmethod
+    def _contradicts(row, found):
+        """Whether a row speaks against the read. A row without a run or an archive says nothing about them."""
+        return bool(row["settled"] != found["settled"] or row["status"] != found["status"]
+                    or row["showsRun"] and row["latestRunId"] != found["latestRunId"]
+                    or row["archived"] and not found["archived"])
+
     def _cross_check(self):
         """A read and a listing row of one thread must agree, and an unarchived thread must be listed."""
         for key in sorted(self.scope.owned_keys):
@@ -326,10 +333,10 @@ class Unit:
                 continue
             needed = ["settled", "status", "waitingForInput", "pendingBackgroundTasks",
                       *(["pinned"] if key == self.own_key else [])]
-            if any(row[name] is None for name in needed) or not row["hasGroup"]:
+            if any(row[name] is None for name in needed):
                 self._listing_problem("evidence_missing", found, environment,
                                       f"the row of {ownership.subject(key)} is incomplete")
-            elif any(row[name] != found[name] for name in ("settled", "status", "latestRunId")):
+            elif self._contradicts(row, found):
                 self.evidence.problem("evidence_invalid", "thread", thread,
                                       "the thread read and the listing contradict each other", environment)
 

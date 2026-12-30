@@ -1,7 +1,7 @@
 """The four gates of a release. `gather` reads local facts, and `evaluate` turns them into one verdict."""
 from dataclasses import dataclass, field
 
-from communication import continuation
+from communication import continuation, host_response
 from retirement import gitfacts, listings
 from retirement.facts import _PR_URL
 from retirement.messages import ordinal
@@ -15,8 +15,7 @@ IN_USE, RETAINED, NOT_OWNED, DECLINED = "in_use", "idle_retained", "not_owned", 
 UNPROVEN = "lifecycle_unproven"
 NAMES = ("ownership", "lifecycle", "stale_holder", "bounded")
 ACTIVE_LIMIT = 20
-WORKER_FIELDS = {"archived": bool, "settled": bool, "status": str, "latestRunId": str, "activeRunId": (str, type(None)),
-                 "pendingRequestCount": int, "runCount": int}
+WORKER_FIELDS = ("archived", "settled", "status", "latestRunId", "activeRunId", "pendingRequestCount", "runCount")
 
 
 class Missing(Exception):
@@ -174,10 +173,18 @@ def _publications(facts, uses):
     return list(dict.fromkeys(match[1] for match in named))
 
 
+def _check_state(row, code, *names):
+    """Stop unless the read shows these fields. Its thread is already identified."""
+    try:
+        host_response.header(row, *names)
+    except ValueError:
+        raise Stop(DECLINED, code, UNPROVEN) from None
+
+
 def _check_worker(row, cleanup):
     """Whether nothing ran in this Worker after its cleanup run."""
-    if (any(name not in row or not isinstance(row[name], kind) or kind is int and type(row[name]) is not int
-            for name, kind in WORKER_FIELDS.items()) or ordinal(cleanup) is None):
+    _check_state(row, "worker_unproven", *WORKER_FIELDS)
+    if row["latestRunId"] is None or ordinal(cleanup) is None:
         raise Stop(DECLINED, "worker_unproven", UNPROVEN)
     if row["status"] not in archive.IDLE_STATUSES or row["activeRunId"] or row["pendingRequestCount"]:
         raise Stop(IN_USE, "worker_running")
@@ -215,8 +222,8 @@ def _check_listings(facts, rows, workers):
         raise Stop(DECLINED, "too_many_threads", UNPROVEN)
     reads = [facts.host.thread(name) for name in active]
     facts.host.settle()
-    if any("worktreePath" not in read for read in reads):
-        raise Stop(DECLINED, "thread_unproven", UNPROVEN)
+    for read in reads:
+        _check_state(read, "thread_unproven", "worktreePath")
     if any(read["worktreePath"] and probe.is_inside(read["worktreePath"], root) for read in reads
            for root in _roots(facts)):
         raise Stop(IN_USE, "thread_in_worktree")

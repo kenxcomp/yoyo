@@ -21,7 +21,7 @@ Every command prints one JSON object on one line, with a text field `outcome`. E
 | `--projects FILE`, `--environment-links FILE`, `--linked-projects ENV=FILE` | As in [cross-repo.md](cross-repo.md), section 2 |
 | `--read THREAD=FILE` | One `t3_thread_read` result of that thread. Repeatable |
 | `--own-read FILE` | The newest page of the caller's own thread, read with `limit: 100`, `maxCharsPerItem: 20000` and `runLimit: 50` |
-| `--listing PROJECT=FILE` | Every `t3_thread_list` page of that project in order, read with `includeSubagents: true`: an array of the plain results, or one result. Repeatable |
+| `--listing PROJECT=FILE` | Every `t3_thread_list` page of that project in order, read with `includeSubagents: true`: an array of the plain results, or one result. Compact rows of T3 Code 0.1.18 are accepted. Two different rows for one thread are an error, also from two projects. Repeatable |
 | `--pr URL=FILE` | The `pull_request_read` result of that pull request. Repeatable |
 
 The age of a file is its modification time. `discover` accepts 300 seconds, every other command 60 seconds. A missing or older file gives `evidence_required` with `calls` and `missing` as `{subject, reason}`, where `reason` is `read` or `stale`.

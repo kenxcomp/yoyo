@@ -4,6 +4,7 @@ It only judges. The caller applies the judgment at the lease revision that was j
 """
 from dataclasses import dataclass, field
 
+from communication import host_response
 from communication.contracts import require
 from crossrepo import guard
 
@@ -88,14 +89,25 @@ def _head(pages):
     return head if isinstance(head, dict) else {}
 
 
+def _shown_idle(pages):
+    """What the newest header says itself: idle, busy or damaged, or None for a header that leaves it open."""
+    try:
+        head = host_response.header(_head(pages))
+    except ValueError:
+        return False
+    if head.get("activeRunId") is not None or head.get("pendingRequestCount", 0) != 0:
+        return False
+    return True if {"activeRunId", "pendingRequestCount"} <= head.keys() else None
+
+
 def _judge_pages(lease, thread, pages, is_idle):
     taken = proven_by_origin(lease)
     if lease["commands"] and len(taken) == len(lease["commands"]) and not lease["request"]:
         return Judgment(True, "commands_rejected", taken)
     try:
-        found, head = _messages(pages, thread), _head(pages)
+        found = _messages(pages, thread)
         # The header is part of the same reading, so it wins over the flag of the caller.
-        is_idle = is_idle and not head.get("activeRunId") and not (head.get("pendingRequestCount") or 0) > 0
+        is_idle = is_idle and _shown_idle(pages) is not False
         if not is_idle or any(run.get("status") not in TERMINAL for run in found.runs.values()):
             return _held("not_idle", taken)
         if lease["request"]:
@@ -153,8 +165,7 @@ def is_running(lease, thread, pages):
 
 def shows_idle(pages):
     """The idle flag that saved pages carry themselves: no active run and no pending request in the newest page."""
-    head = _head(pages)
-    return head.get("activeRunId", "") is None and not head.get("pendingRequestCount")
+    return _shown_idle(pages) is True
 
 
 def close(registry, lease, judgment, *, observed=True):

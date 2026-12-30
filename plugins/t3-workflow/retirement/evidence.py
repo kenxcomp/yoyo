@@ -9,6 +9,7 @@ import subprocess
 from uuid import uuid4
 
 from autonomous.session import has_open_takeover, is_count
+from communication import host_response
 from communication.contracts import decode, digest, require
 from communication.group_store import autonomous_group_paths, read_private_json
 from sidebar import layout, observations, records
@@ -22,6 +23,8 @@ ALWAYS = ("preflight", "confirm", "next")
 _TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?Z")
 _SHA = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 _ABSENT = object()
+_THREAD_FIELDS = ("archived", "settled", "status", "latestRunId", "activeRunId", "worktreePath", "pendingRequestCount",
+                  "runCount")
 
 
 class Unusable(ValueError):
@@ -150,10 +153,6 @@ def _is(*types):
     return lambda value: type(value) in types
 
 
-def _count(value):
-    return type(value) is int and value >= 0
-
-
 def _read_identity(result, request, _origin):
     require(isinstance(result, dict), "not a listing page")
     return _field(result, "currentThreadId", observations.is_text)
@@ -166,15 +165,10 @@ def _read_thread(result, request, _origin):
         return None
     thread = _field(result, "thread", _is(dict))
     require(_field(thread, "threadId", _is(str)) == request["subject"], "the read shows another thread")
-    for name in ("archived", "settled"):
-        _field(thread, name, _is(bool))
-    _field(thread, "status", _is(str))
-    for name in ("latestRunId", "activeRunId", "worktreePath"):
-        _field(thread, name, _is(str, type(None)))
-    for name in ("link", "projectId"):
-        require(isinstance(thread.get(name), (str, type(None))), f"invalid {name}")
-    for name in ("pendingRequestCount", "runCount"):
-        _field(thread, name, _count)
+    try:
+        host_response.header(thread, *_THREAD_FIELDS)
+    except host_response.Missing as exc:
+        raise Unusable("evidence_missing", str(exc)) from None
     # The number may be ahead of `runCount`: the host does not count every run that it numbered.
     if thread["latestRunId"] is not None and messages.ordinal(thread["latestRunId"]) is None:
         raise Unusable("evidence_missing", "the last run has no readable number")

@@ -2,6 +2,7 @@
 import os
 import time
 
+from communication import host_response
 from communication.contracts import encode, require
 from crossrepo import host
 from retirement import messages
@@ -120,7 +121,7 @@ def _replies(page, record):
 
 def _answers(page, record):
     return [item for item in page.items if item["type"] == "assistant_message" and item.get("runId") == record["runId"]
-            and item.get("visibility") == "local"]
+            and host_response.is_local(item, page.thread)]
 
 
 def _find_run(page, record, complete):
@@ -132,7 +133,8 @@ def _find_run(page, record, complete):
     marker, created = f"{wire.INQUIRY} {record['inquiryId']}", wire.moment(record["createdAt"])
     if not page.whole and not (page.items and wire.moment(page.items[0]["updatedAt"]) < created):
         return None, "evidence_incomplete"
-    runs = [run for item in page.items
+    # A marked message of an unproven source proves no run, but it still counts, so it cannot hide a second one.
+    runs = [run if host_response.is_local(item, page.thread) else None for item in page.items
             for run in messages.marked_runs(page, [item], marker, record["source"]["leadThreadId"])]
     if runs == [None] and not complete:
         return None, None

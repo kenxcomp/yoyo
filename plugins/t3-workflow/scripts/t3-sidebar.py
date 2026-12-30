@@ -28,7 +28,7 @@ NOTES = {
     "stale_epoch": "The Dispatcher epoch is not the current one.",
     "group_closed": "The Project Group is closed.",
     "archive_deferred": "The Coordinator archives this Worker itself. Complete the command and do not archive.",
-    "already_archived": "The Worker is already archived.",
+    "already_archived": "The thread is already archived.",
     "new_run": "A message arrived during the archive. After unarchive, tell the user that it must be sent again.",
     "not_archived": "The thread is not archived.",
     "thread_mismatch": "The saved read shows another thread.",

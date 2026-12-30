@@ -47,6 +47,14 @@ def call(action, thread=None, environment=LOCAL):
     return {"tool": tool, "args": args}
 
 
+def emit(row, fields):
+    """The host shape of a stored thread. The time is the one that belongs to `settled`, as the host sends it."""
+    shown = {key: deepcopy(row[key]) for key in fields if key in row}
+    if "settled" in shown and "settledAt" in shown:
+        shown["settledAt"] = (shown["settledAt"] or HOST["listRow"]["settledAt"]) if shown["settled"] else None
+    return shown
+
+
 class HostRefused(Exception):
     pass
 
@@ -113,12 +121,12 @@ class MemoryHost:
 
     def read(self, thread, environment=LOCAL):
         row = self.thread(thread, environment)
-        return {"thread": {key: deepcopy(row[key]) for key in HOST["show"]["thread"] if key in row},
+        return {"thread": emit(row, HOST["show"]["thread"]),
                 "messages": [], "error": None}
 
     def list(self, environment=LOCAL, project=None):
         return [
-            {key: deepcopy(row[key]) for key in HOST["listRow"] if key in row}
+            emit(row, HOST["listRow"])
             for (env, _), row in self.threads.items()
             if env == environment and not row["archived"] and project in (None, row["projectId"])
         ]

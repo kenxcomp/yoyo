@@ -156,11 +156,14 @@ def _state_failures(state, required, run_id):
 
 def row_failures(row, run_id, *, alone):
     """Check a listing row. Without a read beside it (`alone`), the row must also show the run state."""
-    required = {"waitingForInput", "pendingBackgroundTasks"} | ({"settled", "status", "latestRunId"} if alone else set())
+    is_unproven = alone and row["latestRunId"] is None
+    required = {"waitingForInput", "pendingBackgroundTasks"} | ({"settled", "status"} if alone else set())
     # A row field that the host did not send is null here, and null is never a value of these fields.
     reasons = _state_failures({name: row[name] for name in observations.ROW_FIELDS if row[name] is not None},
                               required, run_id)
     _add(reasons, "in_other_group", observations.group_id(row) not in (None, layout.BACKGROUND_GROUP["id"]))
+    # The row can hide a newer run, so it never proves the archive by itself.
+    _add(reasons, "latest_run_unproven", is_unproven)
     return reasons
 
 
