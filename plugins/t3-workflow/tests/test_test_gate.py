@@ -289,9 +289,11 @@ class ClassifierTests(unittest.TestCase):
                 "<(cd /x && {})", "<(bash -c '{}')", "<<< \"$({})\"", "<<E <({})\nx\nE",
                 # Texts that the split into segments misreads.
                 "# c \\\n{}", "$'\\'' ; {}", "\"$($'\\'' ; {})\"", "$(< <({}))", "<(case x in x) {};; esac)", "\"$(case 'a b' in *) {};; esac)\"",
-                "\"$(case y in y) ls;; esac)\" <({})",
-                # A `#` in a word starts no comment, also behind a line continuation or an escaped blank.
-                "x\\\n#<({})", "x\\ #<({})", "x \\\n# it's \\\n{}")),
+                "\"$(case y in y) ls;; esac)\" <({})", "\"$(if true; then case y in y) {};; esac; fi)\"",
+                "\"$(! case y in y) {};; esac)\"", "\"$(ls\n case y in y) {};; esac)\"", "\"$(ls; \\\ncase y in y) {};; esac)\"",
+                "\"$(2>&1 case y in y) {};; esac)\"", "> >(\"$(if true; then case y in y) ls <({});; esac; fi)\")",
+                # A `#` in a word starts no comment, also behind a line continuation or a blank that ends no word.
+                "x\\\n#<({})", "x\\ #<({})", "x\u00a0#<({})", "${{v:- #<({})}}", "x $'\\''\t# \" \\\n{}", "x \\\n# it's \\\n{}")),
             f"{status} <({self.MANAGED}; {self.RAW})", f"{status} <((cd /x && {self.MANAGED}) && ({self.RAW}))",
             f"FOO=$({self.RAW}) {status}", f"env FOO=<({self.RAW}) {status}",
         ]
@@ -310,6 +312,7 @@ class ClassifierTests(unittest.TestCase):
                      "if true; then {}; fi", "bash -c '{}'", "{} # note; more)\n", "{} 'b;c|d&e)' \"f;g)\" a\\;b", "{} <<E\nb;c\nE",
                      "{} \\\n --flag", "{} \"$(git log --format='%H;%s')\" ${{X:-1}} $((1+2))",
                      "{} \"$(printf '%s' 'case a in b')\" $(echo \"case a in b\")", "{} x \\\n# such as <(run-tests.sh )",
+                     "DEMO=\"$(printf %s case a in b)\" {}", "DEMO=$(echo then; echo case a in b) {}",
                      "{} \"$(case yes in \"yes\") printf ok;; esac)\" $(case a in a|b) ls;; esac)"):
             with self.subTest(form=form):
                 self.assertEqual({d.tier for d in self.decisions(form.format(self.MANAGED), policy)}, {"non-test"})

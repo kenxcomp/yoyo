@@ -960,9 +960,13 @@ _PROCESS_START_RE = re.compile(r"[<>]\(|(?<![^\s<>])=\(")
 # What ends a simple command or is no part of one. `>&`, `&>` and `>|` are redirections.
 _COMMAND_END_RE = re.compile(r"[;()\n]|(?<![<>])[&|](?!>)")
 _WORD_CHARACTER_RE = re.compile(r"""[^\s"'`\\$(){}<>|&;#]""")
-# A nested part that ends at the pattern of the first branch of a `case`. In a quoted text, a quote is left open there.
-_CASE_CUT_RE = re.compile(r"""\bcase\s(?:(?!\bcase\s).)*?\sin\s+P(?:\s*\|\s*P)*\s*\)$""".replace(
-    "P", r"""(?:\\.|"[^"]*"|'[^']*'|[^\s"'()|\\])+"""), re.DOTALL)
+# The first branch of a `case` up to its `)`, which ends the nested part around it, or one in it, too early. `case` counts
+# at the start of a command and behind a redirection. Behind any other word it is an argument.
+_CASE_CUT_RE = re.compile((
+    r"""(?:[(`;&|)\n]|[<>][&|>]?[^\S\n]*[^\s<>&|]+[^\S\n]"""
+    r"""|(?<![^\s;&|()`])(?:[!{]|if|then|elif|else|while|until|do|coproc|time(?:\s+-p)?)[^\S\n])"""
+    r"""[^\S\n]*case\s(?:(?!\bcase\s).)*?\sin\s+P(?:\s*\|\s*P)*\s*\)"""
+).replace("P", r"""(?:\\.|"[^"]*"|'[^']*'|[^\s"'()|\\])+"""), re.DOTALL)
 
 
 def _texts_beside(segment):
@@ -972,7 +976,7 @@ def _texts_beside(segment):
     every reader takes the rest by them. A nested part and all behind the end of the command also count alone. Such an
     end is before a heredoc and behind a comment with a final backslash, or `expand_commands` misread the segment: it
     left another end of a command there, a nested part has no end, or one was cut at the `x)` of a `case`."""
-    found, rest, index, is_quoted, in_word = [], [], 0, False, False
+    found, rest, index, is_quoted, in_word, braces = [], [], 0, False, False, 0
     while index < len(segment):
         char, end = segment[index], _nested_end(segment, index)
         if end == index and not is_quoted:
@@ -991,12 +995,14 @@ def _texts_beside(segment):
         if literal:
             end = literal.end()
             in_word = in_word or literal[0] != "\\\n"  # A line continuation is nothing, so a word goes on behind it.
-        elif char == "#" and not in_word and not is_quoted:
+        elif char == "#" and not in_word:
             end = (segment + "\n").index("\n", index)
         else:
             end = index + 1
+            if not is_quoted:
+                braces = max(0, braces + segment.startswith("${", index) - (char == "}"))
             is_quoted ^= char == '"'
-            in_word = is_quoted or not char.isspace()
+            in_word = is_quoted or braces > 0 or char not in " \t\n"  # No other blank ends a word.
         rest.append(_WORD_CHARACTER_RE.sub(" ", segment[index:end]))
         index = end
     if index < len(segment):
