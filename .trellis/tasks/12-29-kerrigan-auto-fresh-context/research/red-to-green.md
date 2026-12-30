@@ -118,3 +118,10 @@ C1: an older hub version refuses the new options, so it never set the count back
 
 - Red, on the code of `0e160e8`: `Compatibility.test_an_older_hub_refreshes_once`, `Doorbells.test_fresh_call_from_the_twelfth_turn` and both wording tests failed by assertion on the missing sentence.
 - Green: 26 of 26 refresh tests, 36 unit tests, 26 delivery tests and 3 isolation tests.
+
+## Review round 2
+
+C4: the C1 fix ran `start` before the first command that checks the epoch. A doorbell that waited while the user closed the hub would have opened it again. Now the plain `turn` comes first, and `start` follows only when it succeeds.
+
+- Red, on the code of `375de36`: both older-hub tests, the literal message tests and both wording tests failed by assertion on the old order.
+- Green: 27 of 27 refresh tests, 36 unit tests, 26 delivery tests and 3 isolation tests. The retired hub keeps the exact bytes of its state.

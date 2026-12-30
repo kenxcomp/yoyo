@@ -87,7 +87,7 @@ Run it first in every turn. `outcome` is `turn`, or `evidence_required`, which c
 | Pending token without a read, or with one that does not reach the start of the running run | `evidence_required`. Read once more. If that does not help, run `turn` without both options |
 | `--own-read` is stale or missing | `evidence_required` |
 | `--own-read` is malformed or shows no running run | Exit 2. Run `turn` without both options |
-| An older version, which does not know these options | Exit 2. Run `start`, which sets the count to 0, then `turn` without both options. Otherwise each new doorbell would clear the context again |
+| An older version, which does not know these options | Exit 2. Run `turn` without both options, which checks the epoch. Only when that `turn` succeeds, run `start` after it, which sets the count to 0. Otherwise each new doorbell would clear the context again. On a closed hub `start` would open it again |
 | Pending token, not proven | A normal turn. The token stays pending, and the next new doorbell is fresh again |
 | Unknown or used token | A normal turn. It needs no read |
 

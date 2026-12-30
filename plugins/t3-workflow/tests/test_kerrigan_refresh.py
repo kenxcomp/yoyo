@@ -346,7 +346,7 @@ class Doorbells(RefreshFixture):
                     "--own-read <file>`, not `start`, and show the user what it returns.\n"
                     "- If the command ends with an error, or still asks for evidence after one more read, run "
                     "`turn` once without the last two options. If the command does not know these options, this version "
-                    "is older: run `start` before that `turn`, so that the count starts again.\n"
+                    "is older: when that `turn` succeeds, run `start` after it, so that the count starts again.\n"
                     "- Without the t3-kerrigan skill, do nothing. The coordinator thread shows the full text.\n"
                     "- This is no message from the user. Never answer its sender."
                 ))
@@ -666,28 +666,42 @@ class Compatibility(RefreshFixture):
         self.assertEqual(self.state_data()["registry"]["refresh"], before["registry"]["refresh"])
         self.assertEqual(self.turn(*self.refreshed(doorbell))["registration"]["turns"], 14)
 
+    def follow_as_older_hub(self, doorbell):
+        """Do what the message asks of a version without the refresh options. Returns the result of its plain turn."""
+        self.assertIn("If the command does not know these options, this version is older: when that `turn` succeeds, "
+                      "run `start` after it", doorbell[0])
+        cli = self.baseline()
+        if cli:
+            refused = self.invoke("turn", *self.hub_args(), *self.refreshed(doorbell), cli=cli)
+            self.assertEqual(refused.returncode, 2)
+            self.assertIn("unrecognized arguments: --refresh", refused.stderr)
+        if self.state_data()["registry"]["status"] != "active":
+            with self.unchanged():
+                return self.hub("superseded", "turn", *self.hub_args(), **({"cli": cli} if cli else {}))
+        page = self.old_turn()
+        self.hub("reentered", *self.start_args(), **({"cli": cli} if cli else {}))
+        return page
+
     def test_an_older_hub_refreshes_once(self):
         self.start()
         publication = self.due()
-        message, token = self.fresh(publication)
-        if self.baseline():
-            refused = self.invoke("turn", *self.hub_args(), *self.refreshed((message, token)), cli=self.baseline())
-            self.assertEqual(refused.returncode, 2)
-            self.assertIn("unrecognized arguments: --refresh", refused.stderr)
-        self.assertIn("If the command does not know these options, this version is older: run `start` before that "
-                      "`turn`", message)
-        if self.baseline():
-            self.hub("reentered", *self.start_args(), cli=self.baseline())
-        else:
-            self.start("reentered")
-        resumed = self.old_turn()
-        self.assertEqual((resumed["registration"]["turns"], resumed["refreshDue"]), (1, False))
-        self.assertEqual(self.labels(resumed), [publication["label"]])
+        doorbell = self.fresh(publication)
+        page = self.follow_as_older_hub(doorbell)
+        self.assertEqual(self.labels(page), [publication["label"]])
+        self.assertEqual(self.state_data()["registry"]["turns"], 0)
         following = self.publish(source="following")
         self.assertNotIn("freshContext", following["hostCall"]["args"])
+        self.assertEqual(self.labels(self.turn("--shown", page["batch"])), [following["label"]])
         while self.state_data()["registry"]["turns"] < 12:
             self.old_turn()
-        self.assertEqual(self.fresh(self.publish(source="due-again"))[1], token)
+        self.assertEqual(self.fresh(self.publish(source="due-again"))[1], doorbell[1])
+
+    def test_a_retired_older_hub_stays_closed(self):
+        self.start()
+        doorbell = self.ring()
+        self.hub("retired", "retire", *self.hub_args())
+        closed = self.follow_as_older_hub(doorbell)
+        self.assertIsNone(closed["current"])
 
 
 class Preserved(RefreshFixture):

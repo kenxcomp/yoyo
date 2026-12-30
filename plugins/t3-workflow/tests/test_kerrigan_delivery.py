@@ -396,7 +396,7 @@ class Wording(unittest.TestCase):
         self.check(
             "skills/t3-kerrigan/SKILL.md", "## After a refresh", "--refresh TOKEN --own-read FILE", "not `start`",
             "run `turn` once without the last two options", "does not know these options",
-            "run `start` before that `turn`", "new read in each run", "`receipt`",
+            "when that `turn` succeeds, run `start` after it", "new read in each run", "`receipt`",
             "line of its own", "before the next command", "`--shown`", "names this same thread", "`turn --item LABEL`",
             "without a label", "is named after the refresh", "once after a refresh", "`/compact`", "`refreshDue`")
 
@@ -405,7 +405,7 @@ class Wording(unittest.TestCase):
             "references/kerrigan.md", "[--shown BATCH] [--refresh TOKEN] [--own-read FILE] [--item LABEL]",
             "[kr <batch number> <8 hex digits>]", "`receipt`", "`freshContext: true`", "from the 12th turn on",
             "`refreshDue: true`", "`accept --failed`", "waits for a later page", "never changes the count",
-            "does not know these options")
+            "does not know these options", "Only when that `turn` succeeds, run `start` after it")
 
 
 if __name__ == "__main__":

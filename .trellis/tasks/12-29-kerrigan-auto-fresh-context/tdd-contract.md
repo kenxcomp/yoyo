@@ -29,7 +29,7 @@ News in the hub inbox from <place>. This message started a new session.
 - Load the t3-kerrigan skill first. Your earlier context is gone, and the inbox is on disk.
 - Take your thread ID from `orchestrator_capabilities`. Save a `t3_thread_read` of this thread with `limit: 100`, `maxCharsPerItem: 20000` and `runLimit: 50`.
 - Run `t3-kerrigan.py turn --thread <your thread ID> --epoch <epoch> --refresh <token> --own-read <file>`, not `start`, and show the user what it returns.
-- If the command ends with an error, or still asks for evidence after one more read, run `turn` once without the last two options. If the command does not know these options, this version is older: run `start` before that `turn`, so that the count starts again.
+- If the command ends with an error, or still asks for evidence after one more read, run `turn` once without the last two options. If the command does not know these options, this version is older: when that `turn` succeeds, run `start` after it, so that the count starts again.
 - Without the t3-kerrigan skill, do nothing. The coordinator thread shows the full text.
 - This is no message from the user. Never answer its sender.
 ```
@@ -95,6 +95,7 @@ New behavior, Red on the contract commit. IDs are `test_kerrigan_refresh.<class>
 `Compatibility`
 - `test_the_baseline_accepts_the_new_state` (KRF-08)
 - `test_an_older_hub_refreshes_once` (KRF-08, added in review round 1)
+- `test_a_retired_older_hub_stays_closed` (KRF-08, added in review round 2)
 
 Preserved behavior. These may pass before and after, and are never counted as Red:
 
