@@ -147,4 +147,8 @@ git clone https://github.com/kenxcomp/yoyo.git yoyo-legacy &&
 
 </details>
 
+## 友情链接
+
+- [LINUX DO](https://linux.do/)
+
 **许可证** · MIT
