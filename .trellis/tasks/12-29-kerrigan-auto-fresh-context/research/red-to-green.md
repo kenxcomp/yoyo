@@ -125,3 +125,10 @@ C4: the C1 fix ran `start` before the first command that checks the epoch. A doo
 
 - Red, on the code of `375de36`: both older-hub tests, the literal message tests and both wording tests failed by assertion on the old order.
 - Green: 27 of 27 refresh tests, 36 unit tests, 26 delivery tests and 3 isolation tests. The retired hub keeps the exact bytes of its state.
+
+## Review round 4 (step-back)
+
+C4 again: the check and the reset of an older hub stayed two commands. The user approved another rule (Kerrigan #63): a new doorbell is fresh only when a version with refresh support counted the latest turn. It replaces the approach of rounds 1 and 2, and no message sends a hub to `start`.
+
+- Red, on `4ec41f3` (tests and contract only): the three older-version tests failed by assertion, and so did the literal message test. The other 23 refresh tests passed.
+- Green, on `027c5ad`: 28 of 28 refresh tests, 37 unit tests, 26 delivery tests, 31 tests of `test_kerrigan.py` and 3 isolation tests.
