@@ -958,7 +958,7 @@ def _read_shell(segment):
 _LITERAL_RE = re.compile(r"""\\.|\$'(?:\\.|[^'\\])*'|'[^']*'""", re.DOTALL)
 _PROCESS_START_RE = re.compile(r"[<>]\(|(?<![^\s<>])=\(")
 # What ends a simple command or is no part of one. `>&`, `&>` and `>|` are redirections.
-_COMMAND_END_RE = re.compile(r"[;()]|(?<![<>])[&|](?!>)")
+_COMMAND_END_RE = re.compile(r"[;()\n]|(?<![<>])[&|](?!>)")
 _WORD_CHARACTER_RE = re.compile(r"""[^\s"'`\\$(){}<>|&;#]""")
 # A nested part that ends at the pattern of the first branch of a `case`. In a quoted text, a quote is left open there.
 _CASE_CUT_RE = re.compile(r"""\bcase\s(?:(?!\bcase\s).)*?\sin\s+P(?:\s*\|\s*P)*\s*\)$""".replace(
@@ -969,30 +969,24 @@ def _texts_beside(segment):
     """What the shell runs besides the one simple command of this segment.
 
     That is the segment with blanks for the words of this command. Characters with a meaning for the shell stay, because
-    every reader takes the rest by them. A nested part and the lines behind the command also count alone. Such lines are
-    a heredoc, or what follows a comment with a final backslash. The whole segment counts if `expand_commands` misread
-    it: another end of a command is left in it, a nested part has no end, or one was cut at the `x)` of a `case`."""
+    every reader takes the rest by them. A nested part and all behind the end of the command also count alone. Such an
+    end is before a heredoc and behind a comment with a final backslash, or `expand_commands` misread the segment: it
+    left another end of a command there, a nested part has no end, or one was cut at the `x)` of a `case`."""
     found, rest, index, is_quoted, in_word = [], [], 0, False, False
     while index < len(segment):
         char, end = segment[index], _nested_end(segment, index)
         if end == index and not is_quoted:
             if _PROCESS_START_RE.match(segment, index):
                 end = _skip_balanced_parens(segment, index + 1)
-            elif char == "\n":
-                found.append(segment[index + 1:])
-                rest.append(segment[index:])
-                break
             elif _COMMAND_END_RE.match(segment, index):
-                return [segment]
+                break
+        if _NESTED_RE.match(segment, index) and end == index or _CASE_CUT_RE.search(segment, index, end):
+            break
         if end > index:
-            if _CASE_CUT_RE.search(segment, index, end):
-                return [segment]
             found.append(segment[index + (1 if char == "`" else 2):end - 1])
             rest.append(segment[index:end])
             index, in_word = end, True
             continue
-        if _NESTED_RE.match(segment, index):
-            return [segment]
         literal = _LITERAL_RE.match(segment, index) if char == "\\" or not is_quoted else None
         if literal:
             end = literal.end()
@@ -1005,6 +999,9 @@ def _texts_beside(segment):
             in_word = is_quoted or not char.isspace()
         rest.append(_WORD_CHARACTER_RE.sub(" ", segment[index:end]))
         index = end
+    if index < len(segment):
+        found.append(segment[index + 1:])
+        rest.append(segment[index:])
     return [*found, "".join(rest)] if found else []
 
 

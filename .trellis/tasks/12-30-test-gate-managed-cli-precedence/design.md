@@ -10,7 +10,7 @@
 - The gate does not split these texts into commands. Two attempts to do so counted commands twice, followed directories
   that do not exist and lost patterns that span several commands.
 - `expand_commands` misreads a few texts, for example `$'\''` or `case x in x)` in a nested part. Where the segment shows
-  that, the patterns read all of it, as before this change. A managed run in such a text stays blocked.
+  that, the words up to there stay exempt, and the patterns read all behind it, as before this change.
 - An anchored pattern finds a runner only as the first command of a nested part. It now finds some there that it missed
   before. A built-in detector finds none in a process substitution, as before.
 - One accidental match is gone. The word split read `F=<(ls` as an assignment and dropped it, so `^run-tests.sh` matched
