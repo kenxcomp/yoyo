@@ -38,7 +38,7 @@ The fresh message tells the receiver, in this order:
 1. Load the `t3-kerrigan` skill. The earlier context is gone, and the inbox is on disk.
 2. Take the thread ID from `orchestrator_capabilities`, and save a `t3_thread_read` of this thread with the limits of `--own-read`.
 3. Run `turn --thread <own ID> --epoch <epoch> --refresh <token> --own-read <file>`, not `start`, and show the user the result. The epoch and token are filled in.
-4. If the command ends with an error, or still asks for evidence after one more read, run `turn` once without the last two options.
+4. If the command ends with an error, or still asks for evidence after one more read, run `turn` once without the last two options. If the command does not know these options, this version is older: run `start` before that `turn`, so that the count starts again.
 5. The two last rules of the normal doorbell: do nothing without the skill, and never answer the sender.
 
 If a Coordinator stops before the send, the count stays due and the next new doorbell is fresh too. Several fresh doorbells can wait in the queue. Each clears the context, one resets the count, and each finds the receipts.
@@ -114,7 +114,7 @@ The unit is the page, as in `--shown`. A page of which only a part was printed c
 
 Changes stay in `kerrigan/registry.py`, `inbox.py`, `replies.py`, `requests.py`, `wire.py`, the CLI, the skill, the reference and the Kerrigan tests. The installer lists the modules by name, so there is no new module. The Native Bridge calls `inbox.survey` and `inbox._refresh`, and their signatures stay.
 
-An older version accepts the new state, because it does not check inner keys of `registry`. It builds normal doorbells, also for a repeat of a fresh one. That can cause one more doorbell while two versions run, and loses nothing. An older CLI refuses the new options with exit 2, and step 4 of the message leads to a plain `turn`. A rollback reverts code and documents and leaves the state as it is.
+An older version accepts the new state, because it does not check inner keys of `registry`. It builds normal doorbells, also for a repeat of a fresh one. That can cause one more doorbell while two versions run, and loses nothing. An older CLI refuses the new options with exit 2, and step 4 of the message leads to `start`, which sets the count to 0, and a plain `turn`. A rollback reverts code and documents and leaves the state as it is.
 
 ## Acceptance and evidence
 

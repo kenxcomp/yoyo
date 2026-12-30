@@ -111,3 +111,10 @@ The Kerrigan part of `run_isolation_acceptance.py` passed: 12 runs, 0 failed. `r
 
 - The live check with several queued fresh messages in an isolated hub was not run. It needs an authorized isolated hub. The fixtures do not prove host behavior.
 - With `/usr/bin/python3` (3.9.6) `test_kerrigan_unit.py` ends with errors on the contract and on the baseline code too: `wip/storage.py` uses `dict | None` in annotations. The file is outside the scope of this task.
+
+## Review round 1
+
+C1: an older hub version refuses the new options, so it never set the count back and every later doorbell cleared the context again. The message, the skill and the reference now send such a hub to `start`.
+
+- Red, on the code of `0e160e8`: `Compatibility.test_an_older_hub_refreshes_once`, `Doorbells.test_fresh_call_from_the_twelfth_turn` and both wording tests failed by assertion on the missing sentence.
+- Green: 26 of 26 refresh tests, 36 unit tests, 26 delivery tests and 3 isolation tests.

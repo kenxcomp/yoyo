@@ -395,7 +395,8 @@ class Wording(unittest.TestCase):
     def test_the_skill(self):
         self.check(
             "skills/t3-kerrigan/SKILL.md", "## After a refresh", "--refresh TOKEN --own-read FILE", "not `start`",
-            "run `turn` once without the last two options", "new read in each run", "`receipt`",
+            "run `turn` once without the last two options", "does not know these options",
+            "run `start` before that `turn`", "new read in each run", "`receipt`",
             "line of its own", "before the next command", "`--shown`", "names this same thread", "`turn --item LABEL`",
             "without a label", "is named after the refresh", "once after a refresh", "`/compact`", "`refreshDue`")
 
@@ -403,7 +404,8 @@ class Wording(unittest.TestCase):
         self.check(
             "references/kerrigan.md", "[--shown BATCH] [--refresh TOKEN] [--own-read FILE] [--item LABEL]",
             "[kr <batch number> <8 hex digits>]", "`receipt`", "`freshContext: true`", "from the 12th turn on",
-            "`refreshDue: true`", "`accept --failed`", "waits for a later page", "never changes the count")
+            "`refreshDue: true`", "`accept --failed`", "waits for a later page", "never changes the count",
+            "does not know these options")
 
 
 if __name__ == "__main__":

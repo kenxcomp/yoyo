@@ -53,7 +53,8 @@ You are in such a session when the doorbell says "This message started a new ses
    the message. Make a new read in each run. One of an earlier run proves nothing.
 2. Run the command of the message first, not `start`: `turn` with your `--thread`, its `--epoch`, and
    `--refresh TOKEN --own-read FILE`. On `evidence_required`, make the listed read and repeat once. If it still asks for
-   evidence, or the command ends with an error, run `turn` once without the last two options.
+   evidence, or the command ends with an error, run `turn` once without the last two options. If the command does not
+   know these options, it is an older version: run `start` before that `turn`, so that the count starts again.
 3. Show the result as in every turn. For further pages run `turn --shown BATCH`.
 
 You no longer know what you printed or asked, so read it in the saved read:
