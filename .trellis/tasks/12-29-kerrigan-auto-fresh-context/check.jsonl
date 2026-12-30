@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Verify that each fact has one owner"}
+{"file": "docs/agent-architecture.md", "reason": "Verify that stage authority and evidence rules still hold"}
+{"file": "plugins/t3-workflow/references/kerrigan.md", "reason": "Verify that the reference describes the shipped behavior and that existing outcomes are unchanged"}
+{"file": "plugins/t3-workflow/references/native-ui-bridge.md", "reason": "Verify that the Native Bridge contract is unchanged"}
+{"file": ".trellis/tasks/12-29-kerrigan-auto-fresh-context/prd.md", "reason": "Verify Locked Decisions, Non-Goals and AC-1 to AC-12"}
+{"file": ".trellis/tasks/12-29-kerrigan-auto-fresh-context/design.md", "reason": "Verify invariants I-1 to I-7, the evidence table, the situation table and KRF-01 to KRF-09"}
+{"file": ".trellis/tasks/12-29-kerrigan-auto-fresh-context/tdd-contract.md", "reason": "Verify the mandatory guards, first of all D2 and D3"}
