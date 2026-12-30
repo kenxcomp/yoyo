@@ -1003,19 +1003,6 @@ def _executable_words(tokens):
     return _strip_shell_grammar(words) or list(tokens)
 
 
-def _inline_script(words):
-    """The command text of `sh -c TEXT` or `eval TEXT`, or None."""
-    name = Path(words[0]).name
-    if name == "eval" and len(words) > 1:
-        return " ".join(words[1:])
-    for option, value in zip(words[1:], words[2:]) if name in SHELL_BINARIES else ():
-        if option == "--":
-            break
-        if option.startswith("-") and not option.startswith("--") and "c" in option[1:]:
-            return value
-    return None
-
-
 def _runs_xcodebuild(words):
     return bool(words) and os.path.basename(words[0]).lower() == "xcodebuild"
 
@@ -1254,9 +1241,17 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
         first_base = Path(executed[0]).name
 
         # Recursively expand sh/bash/zsh -c "..." (or stdin heredoc) and eval "..."
-        inner = _inline_script(executed)
         if first_base in SHELL_BINARIES:
-            if inner is not None:
+            c_idx = None
+            for k in range(1, len(executed)):
+                arg = executed[k]
+                if arg == "--":
+                    break
+                if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
+                    c_idx = k
+                    break
+            if c_idx is not None and c_idx + 1 < len(executed):
+                inner = executed[c_idx + 1]
                 nested(inner, seg_cwds, trace and trace.enter(here))
                 if "t3-workflow-state.json" in seg:
                     results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, ""))
@@ -1266,7 +1261,8 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
                 if "t3-workflow-state.json" in seg:
                     results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, ""))
                 continue
-        if first_base == "eval" and inner is not None:
+        if first_base == "eval" and len(executed) > 1:
+            inner = " ".join(executed[1:])
             nested(inner, seg_cwds, trace and trace.enter(here))
             continue
 
@@ -1800,34 +1796,8 @@ def _is_managed_cli(tokens):
     return bool(kind == "script" and target and Path(target).name == HOOK_MARKER)
 
 
-def _classify_managed(raw_segment, policy):
-    """The class of a call of Yoyo's own wrapper, which comes before every pattern of the project.
-
-    A pattern that matches the wrapped command would block the managed run that the gate itself demands. `run` decides
-    about that command. A process substitution is no part of it and no segment of its own, so it is classified here."""
-    found, texts = [("non-test", "t3-test-gate", 0, "")], _process_substitutions(raw_segment)
-    while texts:
-        for segment, is_sub, *_ in split_shell_segments_with_ops(texts.pop()):
-            words = [] if is_sub else _executable_words(_strip_shell_grammar(_read_shell(segment)[1]))
-            inner = segment if is_sub else words and _inline_script(words)
-            if inner:
-                texts.append(inner)
-            else:
-                found.append(classify_segment(segment, words, policy))
-    return max(found, key=lambda row: TIER_RANK[row[0]])
-
-
-def classify_segment(raw_segment, tokens, policy, more_texts=()):
-    """Classify one unwrapped command segment into (tier, framework, target_count, hint).
-
-    A policy pattern matches the segment, the joined tokens or one of `more_texts`. The detectors read only the tokens."""
-    if not tokens:
-        return "non-test", "none", 0, ""
-    # Exact script position only, so the name in an argument changes nothing.
-    if _is_managed_cli(_executable_words(tokens)):
-        return _classify_managed(raw_segment, policy)
-    texts = (raw_segment, " ".join(tokens), *more_texts)
-
+def _match_policy(texts, tokens, policy):
+    """What the patterns of the policy say about a command with these texts, or None if none matches."""
     def matches(pattern):
         return any(re.search(pattern, text) for text in texts)
 
@@ -1870,6 +1840,33 @@ def classify_segment(raw_segment, tokens, policy, more_texts=()):
             default_tier = runner.get("defaultWithoutFocus", "repo-wide")
             hint = f"Pass a focus flag ({', '.join(focus_flags[:4])}) to {runner['name']}." if focus_flags else f"Use focused scope for {runner['name']}."
             return default_tier, rname, 0, hint
+    return None
+
+
+def _classify_managed(raw_segment, policy):
+    """The class of a call of Yoyo's own wrapper, which comes before every pattern of the project.
+
+    A pattern that matches the wrapped command would block the managed run that the gate itself demands. `run` decides
+    about that command. A process substitution is no part of it and no segment of its own, so the patterns still read
+    its whole text, as in any other command."""
+    found = [("non-test", "t3-test-gate", 0, "")]
+    for text in _process_substitutions(raw_segment):
+        found.append(_match_policy((text,), _read_shell(text)[1] or [text], policy) or found[0])
+    return max(found, key=lambda row: TIER_RANK[row[0]])
+
+
+def classify_segment(raw_segment, tokens, policy, more_texts=()):
+    """Classify one unwrapped command segment into (tier, framework, target_count, hint).
+
+    A policy pattern matches the segment, the joined tokens or one of `more_texts`. The detectors read only the tokens."""
+    if not tokens:
+        return "non-test", "none", 0, ""
+    # Exact script position only, so the name in an argument changes nothing.
+    if _is_managed_cli(_executable_words(tokens)):
+        return _classify_managed(raw_segment, policy)
+    matched = _match_policy((raw_segment, " ".join(tokens), *more_texts), tokens, policy)
+    if matched:
+        return matched
 
     # 3. Built-in generic framework detectors.
     cmd0 = Path(tokens[0]).name
