@@ -140,7 +140,7 @@ class Answers:
     def listed(self, project):
         """The canonical rows of the thread listing by ID, and whether no page is missing.
 
-        A thread with an invalid row or two different rows has None.
+        A thread with an invalid row, a row of another project or two different rows has None.
         """
         pages, complete = self._chain("t3_thread_list", lambda args: args.get("projectId") == project, None,
                                       lambda page: page.get("nextCursor"), "cursor")
@@ -148,7 +148,8 @@ class Answers:
         for page in pages:
             found = page.get("threads") if isinstance(page, dict) else None
             try:
-                project_id, is_page = host_response.page_project(page), isinstance(found, list)
+                project_id = host_response.page_project(page)
+                is_page = isinstance(found, list) and project_id in (None, project)
             except (AttributeError, ValueError):
                 project_id, is_page = None, False
             complete = complete and is_page
@@ -156,6 +157,7 @@ class Answers:
                 try:
                     require(is_page, "invalid listing page")
                     row = observations.parse_row(raw, project_id)
+                    require(row["projectId"] == project, "a thread row of another project")
                 except ValueError:
                     row = None
                 name = raw.get("threadId") if isinstance(raw, dict) else None

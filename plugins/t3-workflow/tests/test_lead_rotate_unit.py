@@ -215,6 +215,20 @@ class Evidence(Refusals):
                 self.assertEqual(listed(projectId=value, threads=[{"threadId": LEAD}]), ({LEAD: None}, False))
         self.assertEqual(listed(threads=None), ({}, False))
 
+    def test_a_listing_of_another_project_proves_no_thread(self):
+        own = {"threadId": LEAD, "projectId": PROJECT}
+        for name, page, rows, wanted in (
+                ("same project", {"projectId": PROJECT}, [own], (True, True)),
+                ("no project on the page", {}, [own], (True, True)),
+                ("page of another project", {"projectId": "other"}, [{**own, "projectId": "other"}], (False, False)),
+                ("row of another project", {}, [{**own, "projectId": "other"}], (False, False)),
+                ("row without a project", {}, [{"threadId": LEAD}], (False, False)),
+                ("empty page of another project", {"projectId": "other"}, [], (None, False))):
+            with self.subTest(name):
+                found, complete = lead_evidence.Answers([("t3_thread_list", {"projectId": PROJECT}, {
+                    "threads": rows, "nextCursor": None, **page})]).listed(PROJECT)
+                self.assertEqual((found[LEAD] is not None if rows else None, complete), wanted)
+
     def test_the_launched_thread_is_accepted(self):
         self.assertEqual(self.judge()["threadId"], NEW)
         self.assertEqual(self.judge(own={"worktreePath": str(self.home), "parentThreadId": LEAD})["threadId"], NEW)
@@ -420,7 +434,8 @@ class FollowUp(Refusals):
                 ("background task", {}, {"pendingBackgroundTasks": [{}]}, "busy"),
                 ("waiting", {}, {"waitingForInput": True}, "busy"),
                 ("no count", {"runCount": None}, {}, "evidence_missing"),
-                ("no flag", {}, {"waitingForInput": None}, "evidence_missing")):
+                ("no flag", {}, {"waitingForInput": None}, "evidence_missing"),
+                ("another project", {}, {"projectId": "other"}, "evidence_missing")):
             with self.subTest(name):
                 self.threads[LEAD], self.rows[LEAD] = thread(LEAD, **state), row(LEAD, **listed)
                 self.assertEqual(self.codes(), [("archive", wanted)])
