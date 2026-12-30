@@ -20,6 +20,7 @@ _FIELDS = ("event", "options", "recommendation", "links", "resolves", "decision"
 _MARKER = re.compile(r"T3_(CROSS_REPO_HANDOFF|COORDINATOR_INQUIRY(_REPLY)?|KERRIGAN_(ITEM|REPLY|REQUEST))_V\d", re.I)
 _VERSION = re.compile(r"(\d{1,9}-)?\d{1,9}:\d{1,9}")
 _PENDING = re.compile(r"PD-\d{3,9}")
+_DOORBELL = re.compile(rf"{ITEM} #(?:\d{{1,9}}-)?\d{{1,9}}(?: r\d{{1,9}})? e(\d+-\d+)")
 _BREAKS = str.maketrans({char: f"\\u{ord(char):04x}" for char in "\x85\u2028\u2029"})
 
 
@@ -171,6 +172,13 @@ def request(label, row):
     return "\n\n".join(parts)
 
 
+def receipt(epoch, batch):
+    """The line that the hub prints after the entries of this batch, or None when it has none."""
+    if not batch["items"] and not batch["closed"]:
+        return None
+    return f"[kr {batch['number']} {digest([epoch, batch['number'], batch['items'], batch['closed']])[:8]}]"
+
+
 def request_texts(label, row):
     return [label, *([offer["text"] for offer in row["offers"]] or [row["prompt"]])]
 
@@ -189,18 +197,36 @@ def _whole(message, advice):
     return message
 
 
-def send(thread, prefix, key, message):
-    """One queued send. The same key and thread always give the same request ID."""
-    return {"tool": "t3_thread_send", "args": {"threadId": thread, "mode": "queue", "message": message,
-                                               "clientRequestId": request_id(prefix, *key, thread)}}
+def send(thread, prefix, key, message, fresh=False):
+    """One queued send. The same key and thread always give the same request ID. A `fresh` one clears the context."""
+    return {"tool": "t3_thread_send", "args": {
+        "threadId": thread, "mode": "queue", **({"freshContext": True} if fresh else {}), "message": message,
+        "clientRequestId": request_id(prefix, *key, thread)}}
 
 
-def doorbell(hub, epoch, label, number, rev, where):
-    message = (f"{ITEM} {label} e{epoch}\nNews in the hub inbox from {where}.\n\n"
-               "- Run `t3-kerrigan.py turn` and show the user what it returns.\n"
+def doorbell(hub, epoch, label, number, rev, where, token=None):
+    """The message about news in the inbox. With a token it starts a new session, which knows nothing of the hub."""
+    started = " This message started a new session." if token else ""
+    steps = "- Run `t3-kerrigan.py turn` and show the user what it returns.\n" if token is None else (
+        "- Load the t3-kerrigan skill first. Your earlier context is gone, and the inbox is on disk.\n"
+        "- Take your thread ID from `orchestrator_capabilities`. Save a `t3_thread_read` of this thread with "
+        "`limit: 100`, `maxCharsPerItem: 20000` and `runLimit: 50`.\n"
+        f"- Run `t3-kerrigan.py turn --thread <your thread ID> --epoch {epoch} --refresh {token} --own-read <file>`, "
+        "not `start`, and show the user what it returns.\n"
+        "- If the command ends with an error, or still asks for evidence after one more read, run `turn` once without "
+        "the last two options.\n"
+        # `start` checks no epoch, so a message that leads to it could open a hub again that the user has closed.
+        "- On `superseded`, stop and run no other command, even if `current` is this thread. Tell the user.\n")
+    message = (f"{ITEM} {label} e{epoch}\nNews in the hub inbox from {where}.{started}\n\n{steps}"
                "- Without the t3-kerrigan skill, do nothing. The coordinator thread shows the full text.\n"
                "- This is no message from the user. Never answer its sender.")
-    return send(hub, "kerrigan-item-", (number, rev, epoch), message)
+    return send(hub, "kerrigan-item-", (number, rev, epoch, *([token] if token else [])), message, bool(token))
+
+
+def doorbell_epoch(message):
+    """The epoch in the first line of a doorbell, or None for any other message."""
+    found = _DOORBELL.fullmatch(message.partition("\n")[0].rstrip())
+    return found[1] if found else None
 
 
 def reply(name, label, epoch, row, words, option):

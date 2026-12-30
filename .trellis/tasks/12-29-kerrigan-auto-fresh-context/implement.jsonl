@@ -1,0 +1,8 @@
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "Reuse Transcript, _confirm, the message parser and the doorbell renderer instead of new variants"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "State file, CLI output, visible transcript and host call must agree on who owns each fact"}
+{"file": "docs/agent-architecture.md", "reason": "Stage authority, evidence and recovery rules"}
+{"file": "plugins/t3-workflow/references/kerrigan.md", "reason": "Contract of every hub and coordinator command that changes here"}
+{"file": "plugins/t3-workflow/skills/t3-kerrigan/SKILL.md", "reason": "Instructions of the hub that change here"}
+{"file": "plugins/t3-workflow/references/cross-repo.md", "reason": "Host facts about queued sends, freshContext and clientRequestId"}
+{"file": "plugins/t3-workflow/references/native-ui-bridge.md", "reason": "Reader of the hub state that must stay unchanged"}
+{"file": ".trellis/tasks/12-29-kerrigan-auto-fresh-context/tdd-contract.md", "reason": "Contract and the guards of D1 to D13"}

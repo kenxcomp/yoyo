@@ -1,0 +1,21 @@
+{
+ "implementation": [
+  "plugins/t3-workflow/kerrigan/inbox.py",
+  "plugins/t3-workflow/kerrigan/registry.py",
+  "plugins/t3-workflow/kerrigan/replies.py",
+  "plugins/t3-workflow/kerrigan/requests.py",
+  "plugins/t3-workflow/kerrigan/wire.py",
+  "plugins/t3-workflow/scripts/t3-kerrigan.py",
+  "plugins/t3-workflow/skills/t3-kerrigan/SKILL.md",
+  "plugins/t3-workflow/references/kerrigan.md"
+ ],
+ "unit": [
+  "plugins/t3-workflow/tests/test_kerrigan.py",
+  "plugins/t3-workflow/tests/test_kerrigan_delivery.py",
+  "plugins/t3-workflow/tests/test_kerrigan_unit.py",
+  "plugins/t3-workflow/tests/test_observation_isolation.py"
+ ],
+ "integration": [
+  "plugins/t3-workflow/tests/test_kerrigan_refresh.py"
+ ]
+}

@@ -37,7 +37,7 @@ def parser():
     _command(commands, "start", "--thread", "--projects", files=("--read",), optional=("--takeover",),
              flags=("--recover",))
     _command(commands, "retire", *hub)
-    _command(commands, "turn", *hub, optional=("--item",), numbers=("--shown",))
+    _command(commands, "turn", *hub, optional=("--item", "--refresh", "--own-read"), numbers=("--shown",))
     _command(commands, "reply", *hub, "--item", "--quotes", files=("--read",), optional=("--own-read",),
              numbers=("--option",))
     request = _command(commands, "request", *hub, "--quotes", "--projects", files=("--read", "--linked-projects"),
@@ -62,7 +62,7 @@ def parser():
 def run(args):
     from kerrigan import inbox, registry, replies, requests, store
     try:
-        return {"start": registry.start, "retire": inbox.retire, "turn": inbox.turn, "reply": replies.reply,
+        return {"start": registry.start, "retire": inbox.retire, "turn": replies.turn, "reply": replies.reply,
                 "request": requests.request, "dismiss": requests.dismiss, "route": inbox.route,
                 "publish": inbox.publish, "accept": requests.accept}[args.command](args)
     except store.Stop as exc:

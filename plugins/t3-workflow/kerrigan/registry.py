@@ -3,6 +3,7 @@ import contextlib
 import os
 import subprocess
 import time
+from uuid import uuid4
 
 from communication.contracts import require
 from communication.group_store import GROUPS_DIR_NAME, wait_flock
@@ -15,6 +16,7 @@ from .store import Stop
 
 READ_AGE = CANDIDATE_SECONDS = 60
 PREVIOUS = 20
+REFRESH_TURNS = 12
 _ROLES = {records.LEAD, records.LEGACY, records.ORPHAN, *records.DISPATCHERS, *records.WORKERS}
 
 
@@ -40,6 +42,54 @@ def fence(state, args, *, retired=False):
     raise Stop("superseded", current=holder and {"threadId": holder["threadId"], "link": holder["link"]})
 
 
+# ---- the refresh of the hub context ----
+def _refresh(state):
+    """The optional refresh data: the pending token, the last known batch and the doorbells that were built fresh."""
+    return state["registry"].setdefault("refresh", {"token": None, "last": None, "calls": {}})
+
+
+def note_batch(state):
+    """Note when the batch got its number. Every command that raises the number calls this."""
+    if state["registry"]:
+        _refresh(state)["last"] = {"batch": state["batch"]["number"], "at": time.time()}
+
+
+def doorbell_token(state, number, rev, new):
+    """The token of the doorbell for this record, or None for a normal one. A repeat gets what the first call had."""
+    registry, name = state["registry"], str(number)
+    calls = registry.get("refresh", {}).get("calls", {})
+    if not new:
+        entry = calls.get(name)
+        return entry[1] if entry and entry[0] == rev else None
+    # Without a `last` of the current number an older version counted the latest turn. Such a hub cannot confirm a
+    # refresh, so each new doorbell would clear its context again.
+    last = registry.get("refresh", {}).get("last")
+    if registry["turns"] < REFRESH_TURNS or not last or last["batch"] != state["batch"]["number"]:
+        calls.pop(name, None)
+        return None
+    refresh = _refresh(state)
+    refresh["token"] = refresh["token"] or uuid4().hex
+    known = {str(row["number"]) for kind in (store.ITEMS, store.REQUESTS) for row in state[kind]}
+    refresh["calls"] = {**{key: entry for key, entry in refresh["calls"].items() if key in known},
+                        name: [rev, refresh["token"]]}
+    return refresh["token"]
+
+
+def is_pending(state, token):
+    return token is not None and state["registry"].get("refresh", {}).get("token") == token
+
+
+def use_token(state, token, started):
+    """Use up the pending token, when its run `started` after the last turn was counted. Otherwise change nothing."""
+    last = state["registry"].get("refresh", {}).get("last")
+    if (not is_pending(state, token) or started is None or not last or last["batch"] != state["batch"]["number"]
+            or started <= last["at"]):
+        return False
+    _refresh(state)["token"] = None
+    return True
+
+
+# ---- who may speak ----
 def unusable(state, reads):
     """Why a coordinator speaks to the user directly, or None. `reads` is the saved read of the hub thread."""
     if not state or not state["registry"]:
