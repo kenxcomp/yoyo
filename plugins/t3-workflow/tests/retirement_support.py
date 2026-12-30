@@ -361,7 +361,8 @@ class RetirementFixture(SidebarFixture):
             return self.host.list(env, None if subject == "*" else subject)
         if kind == "active_children":
             rows = [row for row in self.host.list(env) if row["status"] in request["args"]["statuses"]]
-            return {"projectId": PROJECT, "currentThreadId": LEAD, "threads": rows, "nextCursor": None,
+            # The host names no project on a page of all projects.
+            return {"projectId": None, "currentThreadId": LEAD, "threads": rows, "nextCursor": None,
                     "total": len(rows)}
         if kind == "schedules":
             return {"tasks": deepcopy(self.host.schedules)}
