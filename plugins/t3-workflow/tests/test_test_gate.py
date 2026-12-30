@@ -301,7 +301,17 @@ class ClassifierTests(unittest.TestCase):
                          f"# such as <({self.RAW} )", f"\\<\\({self.RAW} \\)", "<(cd ~no-such-user && pwd)"):
             with self.subTest(argument=argument):
                 self.assertEqual({d.tier for d in self.decisions(f"{self.MANAGED} {argument}", policy)}, {"non-test"})
-        # A pattern reads the whole text of a process substitution, also across the commands in it.
+        # A pattern reads a process substitution in the forms of any other command: as written and without quotes.
+        for spelling in ("'App/scripts/run-tests.sh' all", '"App/scripts/run-tests.sh" all', "App/scripts/run-tests.sh\\\n all",
+                         "App/scripts/run-'tests'.sh all", "App/scripts/run-tests.sh>log all"):
+            with self.subTest(spelling=spelling):
+                self.assertEqual([d.tier for d in self.decisions(f"{status} <({spelling})", policy)], ["repo-wide"])
+        # An anchored pattern also finds it behind a prefix of the command.
+        anchored = test_gate._merge_policy(self.policy, {"taskFullPatterns": [r"^App/scripts/run-tests\.sh\s"]})
+        for prefix in ("", "A=1 ", "env A=1 ", "2>&1 ", "{ "):
+            with self.subTest(prefix=prefix):
+                self.assertEqual([d.tier for d in self.decisions(f"{status} <({prefix}{self.RAW})", anchored)], ["task-full"])
+        # It reads the whole text, also across the commands in it.
         layered = test_gate._merge_policy(self.policy, {"taskFullPatterns": [r"bash -c 'cat <\(App/scripts/run"]})
         command = f"{status} <(bash -c 'cat <({self.RAW})')"
         self.assertEqual([d.tier for d in self.decisions(command, layered)], ["task-full"])

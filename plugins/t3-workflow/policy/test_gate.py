@@ -1848,10 +1848,14 @@ def _classify_managed(raw_segment, policy):
 
     A pattern that matches the wrapped command would block the managed run that the gate itself demands. `run` decides
     about that command. A process substitution is no part of it and no segment of its own, so the patterns still read
-    its whole text, as in any other command."""
+    its whole text, in each form that they read of any other command."""
     found = [("non-test", "t3-test-gate", 0, "")]
-    for text in _process_substitutions(raw_segment):
-        found.append(_match_policy((text,), _read_shell(text)[1] or [text], policy) or found[0])
+    for raw in _process_substitutions(raw_segment):
+        text, words, _ = _read_shell(raw)
+        splits = [words, _safe_split_tokens(raw)]
+        splits += [invocation_error.peel_command_wrappers(_strip_shell_grammar(split))[2] for split in splits]
+        forms = (text, raw, *map(" ".join, splits))
+        found.append(_match_policy(forms, words or [raw], policy) or found[0])
     return max(found, key=lambda row: TIER_RANK[row[0]])
 
 
