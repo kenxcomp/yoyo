@@ -80,14 +80,14 @@ Run it first in every turn. `outcome` is `turn`, or `evidence_required`, which c
 
 **What confirms a page.** `--shown` with the current `batch`, or a usable `--own-read` in which an answer of this thread has the receipt of the current batch as a line. Either one is enough, with or without a token. `dismiss` and `request` look for the receipt in their own read too. When they find it, their `batch` holds only the new end. A page without a confirmation comes again as a whole.
 
-**Refresh.** When the count is 12 or more, `publish` and `accept --failed` return a doorbell with `freshContext: true` and a token. It is queued, and starts a new session in the same thread. The message has the first command, `turn … --refresh TOKEN --own-read FILE`. The turn that proves the token uses it up and sets the count to 1. The proof is that this doorbell began the running run, and that no turn was counted since.
+**Refresh.** When the count is 12 or more, and a version with refresh support counted the latest turn, `publish` and `accept --failed` return a new doorbell with `freshContext: true` and a token. After a turn of an older version they return the normal doorbell, because that version could not confirm the refresh. So right after an upgrade the refresh comes one doorbell later. The fresh doorbell is queued, and starts a new session in the same thread. The message has the first command, `turn … --refresh TOKEN --own-read FILE`. The turn that proves the token uses it up and sets the count to 1. The proof is that this doorbell began the running run, and that no turn was counted since.
 
 | Evidence | Result |
 |---|---|
 | Pending token without a read, or with one that does not reach the start of the running run | `evidence_required`. Read once more. If that does not help, run `turn` without both options |
 | `--own-read` is stale or missing | `evidence_required` |
 | `--own-read` is malformed or shows no running run | Exit 2. Run `turn` without both options |
-| An older version, which does not know these options | Exit 2. Run `turn` without both options, which checks the epoch. Only when that `turn` succeeds, run `start` after it, which sets the count to 0. Otherwise each new doorbell would clear the context again. On a closed hub `start` would open it again |
+| An older version, which does not know these options | Exit 2. Run `turn` without both options, which checks the epoch. Never run `start` for this: it would open a closed hub again |
 | Pending token, not proven | A normal turn. The token stays pending, and the next new doorbell is fresh again |
 | Unknown or used token | A normal turn. It needs no read |
 

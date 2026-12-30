@@ -345,6 +345,7 @@ class Requesting(Confirming):
         normal = fail("#1")
         with store.change() as state:
             state["registry"]["turns"] = registry.REFRESH_TURNS
+            registry.note_batch(state)
         fresh = fail("#2")
         self.assertEqual([call["args"].get("freshContext") for call in (normal, fresh)], [None, True])
         self.start("reentered")
@@ -390,14 +391,15 @@ class Wording(unittest.TestCase):
         for phrase in phrases:
             with self.subTest(path=path, phrase=phrase):
                 self.assertIn(phrase, words)
-        self.assertNotRegex(words, r"can be compacted|sets the count back\.")
+        self.assertNotRegex(words, r"can be compacted|sets the count back\.|run `start` after it")
 
     def test_the_skill(self):
         self.check(
             "skills/t3-kerrigan/SKILL.md", "## After a refresh", "--refresh TOKEN --own-read FILE", "not `start`",
-            "run `turn` once without the last two options", "does not know these options",
-            "when that `turn` succeeds, run `start` after it", "new read in each run", "`receipt`",
-            "line of its own", "before the next command", "`--shown`", "names this same thread", "`turn --item LABEL`",
+            "run `turn` once without the last two options",
+            "latest turn came from an older version gets normal doorbells until its next turn",
+            "new read in each run", "`receipt`", "line of its own", "before the next command", "`--shown`",
+            "names this same thread", "`turn --item LABEL`",
             "without a label", "is named after the refresh", "once after a refresh", "`/compact`", "`refreshDue`")
 
     def test_the_reference(self):
@@ -405,7 +407,9 @@ class Wording(unittest.TestCase):
             "references/kerrigan.md", "[--shown BATCH] [--refresh TOKEN] [--own-read FILE] [--item LABEL]",
             "[kr <batch number> <8 hex digits>]", "`receipt`", "`freshContext: true`", "from the 12th turn on",
             "`refreshDue: true`", "`accept --failed`", "waits for a later page", "never changes the count",
-            "does not know these options", "Only when that `turn` succeeds, run `start` after it")
+            "does not know these options", "Never run `start` for this",
+            "a version with refresh support counted the latest turn",
+            "right after an upgrade the refresh comes one doorbell later")
 
 
 if __name__ == "__main__":

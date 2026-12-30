@@ -47,15 +47,14 @@ After a manual `/compact` or `/clear`, a new session or an interruption, run `st
 ## After a refresh
 
 From the 12th turn on, the next new doorbell clears your context by itself. The thread, its messages and the inbox stay.
-You are in such a session when the doorbell says "This message started a new session".
+You are in such a session when the doorbell says "This message started a new session". A hub whose latest turn came from
+an older version gets normal doorbells until its next turn.
 
 1. Take your thread ID from `orchestrator_capabilities` and save a `t3_thread_read` of this thread with the limits in
    the message. Make a new read in each run. One of an earlier run proves nothing.
 2. Run the command of the message first, not `start`: `turn` with your `--thread`, its `--epoch`, and
    `--refresh TOKEN --own-read FILE`. On `evidence_required`, make the listed read and repeat once. If it still asks for
-   evidence, or the command ends with an error, run `turn` once without the last two options. If the command does not
-   know these options, it is an older version: when that `turn` succeeds, run `start` after it, so that the count starts
-   again. Not on `superseded`: its own rule applies, and on a closed hub `start` would open it again.
+   evidence, or the command ends with an error, run `turn` once without the last two options.
 3. Show the result as in every turn. For further pages run `turn --shown BATCH`.
 
 You no longer know what you printed or asked, so read it in the saved read:

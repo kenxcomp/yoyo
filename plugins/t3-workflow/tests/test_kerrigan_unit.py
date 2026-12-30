@@ -284,8 +284,7 @@ class Doorbells(unittest.TestCase):
                 "- Run `t3-kerrigan.py turn --thread <your thread ID> --epoch 0-1 --refresh " + token +
                 " --own-read <file>`, not `start`, and show the user what it returns.\n"
                 "- If the command ends with an error, or still asks for evidence after one more read, run `turn` once "
-                "without the last two options. If the command does not know these options, this version is older: when "
-                "that `turn` succeeds, run `start` after it, so that the count starts again.\n"
+                "without the last two options.\n"
                 "- Without the t3-kerrigan skill, do nothing. The coordinator thread shows the full text.\n"
                 "- This is no message from the user. Never answer its sender.",
                 "clientRequestId": "kerrigan-item-f0ab04f13da91572942400918469990f"}}))
@@ -320,15 +319,17 @@ class Tokens(unittest.TestCase):
         self.assertIsNone(registry.doorbell_token(state, 1, 1, False), "a repeat of a normal doorbell stays normal")
         self.assertNotIn("refresh", state["registry"])
         with patch.object(registry.time, "time", return_value=50.0):
-            token = registry.doorbell_token(state, 1, 1, True)
+            registry.note_batch(state)
+        token = registry.doorbell_token(state, 1, 1, True)
         self.assertRegex(token, r"\A[0-9a-f]{32}\Z")
         self.assertEqual(state["registry"]["refresh"], {
             "token": token, "last": {"batch": 4, "at": 50.0}, "calls": {"1": [1, token]}})
         # The same batch number keeps its time. The one pending token goes to every new doorbell.
         self.assertEqual(registry.doorbell_token(state, 90, 1, True), token)
         self.assertEqual(state["registry"]["refresh"]["last"]["at"], 50.0)
-        # An older version has raised the number.
+        # A later turn of this version has raised the number.
         state["batch"]["number"] = 6
+        registry.note_batch(state)
         self.assertEqual(registry.doorbell_token(state, 2, 1, True), token)
         self.assertEqual(state["registry"]["refresh"]["last"]["batch"], 6)
         self.assertGreater(state["registry"]["refresh"]["last"]["at"], 50.0)
@@ -347,6 +348,22 @@ class Tokens(unittest.TestCase):
         second = registry.doorbell_token(state, 3, 4, True)
         self.assertNotEqual(second, token)
         self.assertEqual(state["registry"]["refresh"]["calls"], {"90": [1, token], "3": [4, second]})
+
+    def test_only_a_hub_that_can_confirm_it_gets_a_token(self):
+        for turns in (registry.REFRESH_TURNS, registry.REFRESH_TURNS + 1):
+            with self.subTest("no refresh data", turns=turns):
+                state = self.state(turns, 1)
+                self.assertIsNone(registry.doorbell_token(state, 1, 2, True))
+                self.assertEqual(state, self.state(turns, 1))
+            for last, fresh in ((None, False), ({"batch": 3, "at": 50.0}, False), ({"batch": 5, "at": 50.0}, False),
+                                ({"batch": 4, "at": 50.0}, True)):
+                with self.subTest(turns=turns, last=last):
+                    refresh = {"token": "t", "last": last, "calls": {"1": [1, "t"], "90": [1, "t"]}}
+                    state = self.state(turns, 1, refresh=deepcopy(refresh))
+                    self.assertEqual(registry.doorbell_token(state, 90, 1, False), "t", "a repeat stays as it was")
+                    self.assertEqual(registry.doorbell_token(state, 1, 2, True), "t" if fresh else None)
+                    calls = {"90": [1, "t"], **({"1": [2, "t"]} if fresh else {})}
+                    self.assertEqual(state["registry"]["refresh"], {**refresh, "calls": calls})
 
     def test_only_a_later_run_uses_the_token_up(self):
         refresh = {"token": "t", "last": {"batch": 4, "at": 50.0}, "calls": {}}
@@ -432,6 +449,7 @@ class Refreshing(HubFixture):
         self.start()
         with store.change() as state:
             state["registry"]["turns"] = registry.REFRESH_TURNS
+            registry.note_batch(state)
         message = self.publish(gid, envelope())["hostCall"]["args"]["message"]
         token = self.state()["registry"]["refresh"]["token"]
         self.assertIn(f"--refresh {token} ", message)

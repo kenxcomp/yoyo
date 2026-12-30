@@ -61,13 +61,13 @@ def doorbell_token(state, number, rev, new):
     if not new:
         entry = calls.get(name)
         return entry[1] if entry and entry[0] == rev else None
-    if registry["turns"] < REFRESH_TURNS:
+    # Without a `last` of the current number an older version counted the latest turn. Such a hub cannot confirm a
+    # refresh, so each new doorbell would clear its context again.
+    last = registry.get("refresh", {}).get("last")
+    if registry["turns"] < REFRESH_TURNS or not last or last["batch"] != state["batch"]["number"]:
         calls.pop(name, None)
         return None
     refresh = _refresh(state)
-    if not refresh["last"] or refresh["last"]["batch"] != state["batch"]["number"]:
-        # An older version has raised the number and noted no time.
-        note_batch(state)
     refresh["token"] = refresh["token"] or uuid4().hex
     known = {str(row["number"]) for kind in (store.ITEMS, store.REQUESTS) for row in state[kind]}
     refresh["calls"] = {**{key: entry for key, entry in refresh["calls"].items() if key in known},
