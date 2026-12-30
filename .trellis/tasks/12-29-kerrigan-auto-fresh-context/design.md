@@ -5,7 +5,7 @@ When a new publication finds the hub at 12 turns or more, its Coordinator gets o
 ## Invariants
 
 - **I-1.** One state file, one active holder, one count. A refresh keeps the thread, its visible messages, the epoch and all stored work.
-- **I-2.** `publish` and `accept` never change `turns`. While the count is due, every new doorbell is fresh and carries the one pending token. The first `turn` that proves the token uses it up and sets the count to 1. When the proof is not certain, the turn counts as usual and the token stays pending.
+- **I-2.** `publish` and `accept` never change `turns`. While the count is due and `last` has the current batch number, every new doorbell is fresh and carries the one pending token. The first `turn` that proves the token uses it up and sets the count to 1. When the proof is not certain, the turn counts as usual and the token stays pending.
 - **I-3.** Within one registration, a repeat of a `publish` or `accept --failed` that returned a call returns the same call byte for byte and writes nothing.
 - **I-4.** Outside `reply`, only two things confirm a page: `--shown` with the current batch in `turn`, as today, or the receipt of the current batch in the own transcript. Both confirm the whole page through `_confirm`. No text of an entry is compared.
 - **I-5.** The block of an item, the entries in `closed`, and every check of an answer stay as they are. A successful `reply` still marks its item `listed` after its own showing check.
@@ -21,12 +21,13 @@ When a new publication finds the hub at 12 turns or more, its Coordinator gets o
  "calls": {"<record number>": [<revision>, "<token>"]}}
 ```
 
-`token` is the pending refresh. `calls` names the doorbells that were built fresh, so that a repeat can build them again. `last` is the newest known batch number and the time of its change. The batch number only rises: every counted `turn` of every version raises it, `dismiss` and an ended `request` too, and `start` does not touch it. The code that raises it also writes `last`. A new fresh doorbell writes `last` when it is missing or has another number, because an older version was at work then. A missing `refresh` key means none of the three.
+`token` is the pending refresh. `calls` names the doorbells that were built fresh, so that a repeat can build them again. `last` is the newest known batch number and the time of its change. The batch number only rises: every counted `turn` of every version raises it, `dismiss` and an ended `request` too, and `start` does not touch it. The code that raises it also writes `last`. So `last` has the current number exactly when a version with refresh support counted the latest turn. When it is missing or has another number, an older version was at work. A missing `refresh` key means none of the three.
 
 `registry.py` owns this data and the constant `REFRESH_TURNS`. One function there takes the state, the record number, the revision and whether the doorbell is new. It returns the token for the call, or none.
 
 - **New doorbell, count below 12.** No token. The entry of an older revision of this record is dropped. The call is the one of today, byte for byte, without `freshContext`.
-- **New doorbell, count at 12 or more.** It takes the pending token or creates one, and writes `calls[number] = [revision, token]` in the transaction that stores the publication. Entries whose record no longer exists are dropped here.
+- **New doorbell, count at 12 or more, but `last` is missing or has another number.** As below 12: no token and the normal call. An older version could not confirm a refresh, so each new doorbell would clear its context again. The first counted turn of a version with refresh support writes `last`, and the next new doorbell is fresh. The user approved this exception to the literal Locked Decision 1 in review round 4 (Kerrigan #63). It replaces a message text that sent an older hub to `start`, which no epoch check protects.
+- **New doorbell, count at 12 or more, and `last` has the current number.** It takes the pending token or creates one, and writes `calls[number] = [revision, token]` in the transaction that stores the publication. Entries whose record no longer exists are dropped here.
 - **Repeat.** It only looks up `calls`. An entry with this revision gives its token, also after the token was used up. Otherwise the call is the normal one, whatever the count is now.
 
 `wire.doorbell` builds both forms. The fresh form is a pure function of the arguments of today and the token. It has `freshContext: true` after `mode`, a `clientRequestId` that also hashes the token, and the first line `T3_KERRIGAN_ITEM_V1 <label> e<epoch>`.
@@ -38,7 +39,7 @@ The fresh message tells the receiver, in this order:
 1. Load the `t3-kerrigan` skill. The earlier context is gone, and the inbox is on disk.
 2. Take the thread ID from `orchestrator_capabilities`, and save a `t3_thread_read` of this thread with the limits of `--own-read`.
 3. Run `turn --thread <own ID> --epoch <epoch> --refresh <token> --own-read <file>`, not `start`, and show the user the result. The epoch and token are filled in.
-4. If the command ends with an error, or still asks for evidence after one more read, run `turn` once without the last two options. If the command does not know these options, this version is older: when that `turn` succeeds, run `start` after it, so that the count starts again.
+4. If the command ends with an error, or still asks for evidence after one more read, run `turn` once without the last two options.
 5. The two last rules of the normal doorbell: do nothing without the skill, and never answer the sender.
 
 If a Coordinator stops before the send, the count stays due and the next new doorbell is fresh too. Several fresh doorbells can wait in the queue. Each clears the context, one resets the count, and each finds the receipts.
@@ -114,7 +115,7 @@ The unit is the page, as in `--shown`. A page of which only a part was printed c
 
 Changes stay in `kerrigan/registry.py`, `inbox.py`, `replies.py`, `requests.py`, `wire.py`, the CLI, the skill, the reference and the Kerrigan tests. The installer lists the modules by name, so there is no new module. The Native Bridge calls `inbox.survey` and `inbox._refresh`, and their signatures stay.
 
-An older version accepts the new state, because it does not check inner keys of `registry`. It builds normal doorbells, also for a repeat of a fresh one. That can cause one more doorbell while two versions run, and loses nothing. An older CLI refuses the new options with exit 2, and step 4 of the message leads to a plain `turn`, which checks the epoch, and only when it succeeds to `start`, which sets the count to 0. Before the check, `start` could open a hub again that the user had closed. A rollback reverts code and documents and leaves the state as it is.
+An older version accepts the new state, because it does not check inner keys of `registry`. It builds normal doorbells, also for a repeat of a fresh one. That can cause one more doorbell while two versions run, and loses nothing. A hub of an older version gets normal doorbells only and keeps its present behavior. When the version goes back between a fresh doorbell and its run, the older CLI refuses the new options with exit 2, and step 4 of the message leads to a plain `turn`, which checks the epoch. It changes the batch number without `last`, so the next new doorbell is normal. No message sends a hub to `start`, because `start` could open a hub again that the user had closed. A rollback reverts code and documents and leaves the state as it is.
 
 ## Acceptance and evidence
 

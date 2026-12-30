@@ -29,7 +29,7 @@ News in the hub inbox from <place>. This message started a new session.
 - Load the t3-kerrigan skill first. Your earlier context is gone, and the inbox is on disk.
 - Take your thread ID from `orchestrator_capabilities`. Save a `t3_thread_read` of this thread with `limit: 100`, `maxCharsPerItem: 20000` and `runLimit: 50`.
 - Run `t3-kerrigan.py turn --thread <your thread ID> --epoch <epoch> --refresh <token> --own-read <file>`, not `start`, and show the user what it returns.
-- If the command ends with an error, or still asks for evidence after one more read, run `turn` once without the last two options. If the command does not know these options, this version is older: when that `turn` succeeds, run `start` after it, so that the count starts again.
+- If the command ends with an error, or still asks for evidence after one more read, run `turn` once without the last two options.
 - Without the t3-kerrigan skill, do nothing. The coordinator thread shows the full text.
 - This is no message from the user. Never answer its sender.
 ```
@@ -38,7 +38,7 @@ News in the hub inbox from <place>. This message started a new session.
 
 ## 3. State
 
-`registry["refresh"]` is `{"token": TOKEN or null, "last": {"batch": NUMBER, "at": SECONDS}, "calls": {"<number>": [REV, TOKEN]}}`. `at` is `time.time()`. The key may be absent, and each command accepts that. Every command that raises the batch number writes `last`, so the key can exist without a token. `registration` in the outputs keeps its keys.
+`registry["refresh"]` is `{"token": TOKEN or null, "last": {"batch": NUMBER, "at": SECONDS}, "calls": {"<number>": [REV, TOKEN]}}`. `at` is `time.time()`. The key may be absent, and each command accepts that. Every command that raises the batch number writes `last`, so the key can exist without a token. A new doorbell is fresh only when the count is 12 or more and `last.batch` is the current batch number. Otherwise it is the normal call, and its entry in `calls` is dropped. `registration` in the outputs keeps its keys.
 
 ## 4. Receipt
 
@@ -94,7 +94,8 @@ New behavior, Red on the contract commit. IDs are `test_kerrigan_refresh.<class>
 
 `Compatibility`
 - `test_the_baseline_accepts_the_new_state` (KRF-08)
-- `test_an_older_hub_refreshes_once` (KRF-08, added in review round 1)
+- `test_an_older_hub_gets_normal_doorbells` (KRF-08, added in review round 4 in place of the one of round 1)
+- `test_an_upgraded_hub_refreshes_after_one_turn` (KRF-08, added in review round 4)
 - `test_a_retired_older_hub_stays_closed` (KRF-08, added in review round 2)
 
 Preserved behavior. These may pass before and after, and are never counted as Red:
