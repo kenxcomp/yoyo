@@ -34,9 +34,9 @@ A call for a thread in another environment also carries `environmentId`. A local
   local, and its host environment means `local` for its own task only.
 - **Read** (`--read`, `--before`, `--after`): the saved result of `t3 thread show --json` or `t3_thread_read`. Both have a
   `thread` object.
-- **Listing** (`--listing`): the array from `t3 thread list --json`, one `t3_thread_list` page, or an envelope. An array
-  or page belongs to the environment of the thread that the command names. `--listing` repeats, and rows are merged. A
-  missing file, or a malformed one that names no thread, counts as no listing.
+- **Listing** (`--listing`): the array from `t3 thread list --json`, one `t3_thread_list` page, an array of such
+  pages, or an envelope. An array or page belongs to the environment of the thread that the command names. `--listing`
+  repeats, and rows are merged. A missing file, or a malformed one that names no thread, counts as no listing.
 - **Compact rows.** Inside a thread, T3 Code 0.1.18 leaves out of a `t3_thread_list` row every field with its default
   value. A row with `status`, `settledAt` and `snoozedUntil`, without `settled`, `snoozed` and `latestRunId`, and
   without any field at its default value is read as such a row: it is settled when `settledAt` is a time, and an absent
