@@ -150,8 +150,10 @@ treats a marked event as malformed, so update all readers together.
 
 ### Delivery feedback
 
-After a delivery the user can say how it went. Run this only with their explicit answer. There is no
-default outcome, and **no feedback means unknown, never clean**.
+The coordinator does not ask for feedback at a merge or settlement, because the real outcome cannot be judged
+yet. Run this only when the user later explicitly reports an outcome after real-world use, or annotates a
+delivery during a `$t3-insights` review. There is no default outcome, and **no feedback means unknown, never
+clean**.
 
 ```bash
 python3 -B scripts/t3-quality.py delivery-feedback --repo "$REPO" --group "$GROUP_ID" --task "$TASK_ID" --outcome clean
