@@ -1772,53 +1772,29 @@ def _is_managed_cli(tokens):
     return bool(kind == "script" and target and Path(target).name == HOOK_MARKER)
 
 
-# The plain spelling of one simple command, which `expand_commands` certainly reads as the shells do. All that needs more
-# grammar is absent on purpose: process substitutions, `$'...'`, brackets, a second nested part, a `case` in a nested part,
-# and a `#` or a brace in an unusual place. No two alternatives in a repeated group may match the same text, because
-# otherwise the time grows exponentially.
-_PLAIN_PARAMETER = r"""\$[\w?!@*#$-]|\$\{[^{}()"'`\\$<>|&;\n]*\}"""
-_PLAIN_NESTED = r"""\$\((?:(?!\bcase\b)[^()"'`\\$<>#]|\\[^\n()]|<(?![<(])|>(?!\()|PARAMETER
-        |'[^']*'|"(?:[^"`\\$]|\\[^\n]|PARAMETER)*")*\)
-    |`[^()"'`\\$<#]*`|\$\(\([^()"'`\\$<>|&;#\n]*\)\)""".replace("PARAMETER", _PLAIN_PARAMETER)
-_PLAIN_PIECE = r"""(?:\\.|[^\s(){}"'`\\$<>|&;#]\#*|\{[\w.,/-]*\}|PARAMETER|NESTED|'[^']*'
-    |"(?:[^"`\\$]|\\.|\$(?![\w?!@*#$({\\-])|PARAMETER|NESTED)*")""".replace(
-        "NESTED", _PLAIN_NESTED).replace("PARAMETER", _PLAIN_PARAMETER)
-_PLAIN_REDIRECTION = r"""<<-?[ \t]*(["']?)\\?\w+\1(?=\s|$)|<(?:<<|[&>])?(?![<>&(])|&?>>?[&|]?(?![<>&|(])"""
-_PLAIN_PIECE_RE = re.compile(_PLAIN_PIECE, re.DOTALL | re.VERBOSE)
-_PLAIN_WORD_RE = re.compile(f"{_PLAIN_PIECE}+", re.DOTALL | re.VERBOSE)
-_PLAIN_COMMAND_RE = re.compile(rf"""\s*(?:\{{[ \t])?(?:[ \t]|{_PLAIN_PIECE}|{_PLAIN_REDIRECTION})*
-    (?:(?<=[^\\][ \t])\#[^\n]*)?\s*""", re.DOTALL | re.VERBOSE)
-# An executable that is one word for the shell and no assignment, such as `X+=/t3-test-gate.py`.
-_PLAIN_EXECUTABLE_RE = re.compile(r"(?:\$\w+/|\$\{\w+\}/)?[\w@%+.:~/-]+")
+# The plain spelling of one simple command that starts no other command: words, quotes, parameters, arithmetic, redirections
+# and a final comment. All that can run a command or needs more grammar is absent on purpose: `$(...)`, backticks, process
+# substitutions, `$'...'`, other brackets, a heredoc without quotes, whose text the shell expands, and `${X:=...}`, which
+# hands its text to the next command. No two alternatives in the repeated group may match the same text, because otherwise
+# the time grows exponentially.
+_PLAIN_PARAMETER = r"""\$[\w?!@*#$-]|\$\{[\w?!@*#-][^{}()"'`\\$<>|&;\n=]*\}|\$\(\([^()"'`\\$<>|&;#\n]*\)\)"""
+_PLAIN_COMMAND_RE = re.compile(r"""(?:\{[ \t])?(?:[ \t]|\\.|[^\s(){}"'`\\$<>|&;#]\#*|\{[\w.,/-]*\}|PARAMETER|'[^']*'
+    |"(?:[^"`\\$]|\\.|\$(?![\w?!@*#$({\\-])|PARAMETER)*"
+    |<<-?[ \t]*(?:'\w+'|"\w+"|\\\w+)(?=\s|$)|<(?:<<|[&>])?(?![<>&(])|&?>>?[&|]?(?![<>&|(]))*
+    (?:(?<=[^\\][ \t])\#[^\n]*)?""".replace("PARAMETER", _PLAIN_PARAMETER), re.DOTALL | re.VERBOSE)
+# An executable that is one word for the shell and no assignment, unlike `$X/t3-test-gate.py` and `X+=/t3-test-gate.py`.
+_PLAIN_EXECUTABLE_RE = re.compile(r"[\w@%+.:~/-]+")
+_MANAGED_CLASS = ("non-test", "t3-test-gate", 0, "")
 
 
-def _classify_managed(raw_segment, words, policy):
-    """The class of a plain call of Yoyo's own wrapper, or None for any other segment.
+def _is_plain_managed_call(raw_segment, words):
+    """Whether a segment is a call of Yoyo's own wrapper and certainly starts nothing else.
 
     A pattern that matches the wrapped command would block the managed run that the gate itself demands. `run` decides
-    about that command, so no pattern reads the words of the call. The patterns still read each word with a nested part,
-    because the shell runs that part and `expand_commands` does not return every command in it. A call in another
-    spelling can hide more, so it is decided like any other command."""
-    if not (_is_managed_cli(words) and _PLAIN_EXECUTABLE_RE.fullmatch(words[0]) and _PLAIN_COMMAND_RE.fullmatch(raw_segment)):
-        return None
-    start = next((word.start() for word in _PLAIN_WORD_RE.finditer(raw_segment)
-                  if re.sub("[\"']", "", word[0]) == words[0]), None)
-    if start is None:
-        return None
-
-    def is_nested(text):
-        return text[:1] not in ("'", "\\") and ("$(" in text or "`" in text)
-
-    prefix = raw_segment[:start]
-    rest = _PLAIN_PIECE_RE.sub(lambda piece: piece[0] if is_nested(piece[0]) else "x", raw_segment[start:])
-    if is_nested(prefix):
-        rest = prefix + rest
-    if is_nested(rest):
-        split = invocation_error.peel_command_wrappers(_strip_shell_grammar(_safe_split_tokens(rest)))[2]
-        found = classify_segment(_command_text(rest)[0], _read_shell(rest)[1], policy, (rest, " ".join(split)))
-        if TIER_RANK[found[0]] and found[1].startswith(("policy-", "custom:")):
-            return found
-    return "non-test", "t3-test-gate", 0, ""
+    about that command, so no pattern reads such a call. In another spelling, the segment can hide a command that
+    `expand_commands` does not return, so it is decided like any other command."""
+    return bool(_is_managed_cli(words) and _PLAIN_EXECUTABLE_RE.fullmatch(words[0])
+                and _PLAIN_COMMAND_RE.fullmatch(raw_segment.strip()))
 
 
 def classify_segment(raw_segment, tokens, policy, more_texts=()):
@@ -1828,9 +1804,8 @@ def classify_segment(raw_segment, tokens, policy, more_texts=()):
     if not tokens:
         return "non-test", "none", 0, ""
     # With more texts, this one is cut already, and the caller has asked about the text as written.
-    managed = None if more_texts else _classify_managed(raw_segment, _executable_words(tokens), policy)
-    if managed:
-        return managed
+    if not more_texts and _is_plain_managed_call(raw_segment, _executable_words(tokens)):
+        return _MANAGED_CLASS
     texts = (raw_segment, " ".join(tokens), *more_texts)
 
     def matches(pattern):
@@ -2150,9 +2125,8 @@ def _command_text(raw_segment):
 def decide_segment(raw_segment, tokens, policy):
     """The one decision about a command for hook, check, run, unlock, failure capture and correction."""
     (text, is_redirected), words = _command_text(raw_segment), _executable_words(tokens)
-    managed = _classify_managed(raw_segment, words, policy) if tokens else None
-    if managed:
-        return Decision(*managed, None, VERIFICATION)
+    if tokens and _is_plain_managed_call(raw_segment, words):
+        return Decision(*_MANAGED_CLASS, None, VERIFICATION)
     # A pattern can also be written for the words that shlex makes of a nested part or a line continuation.
     split = invocation_error.peel_command_wrappers(_strip_shell_grammar(_safe_split_tokens(raw_segment)))[2]
     written = (raw_segment, " ".join(split))

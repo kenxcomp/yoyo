@@ -289,6 +289,8 @@ class ClassifierTests(unittest.TestCase):
                 "<(cd /x && {})", "<<< \"$({})\"", "<<E <({})\nx\nE", "\"$(echo \"$({})\")\"", "$(bash -c '> >({})')",
                 # `expand_commands` does not return the command.
                 "\"$(bash -c -e '{}')\"", "$(S='{}'; eval \"$S\")", "\"$(bash -c '\"$@\"' _ {})\"", "`S={}; $S`", ">$(S='{}' sh -c '$S')",
+                "<<< '{}' > \"$(bash)x\"", "\"${{X:={}}}\" \"$(eval \"$X\")\"", "\"${{X:={}}}\"; $X",
+                "<<E '{}'\n$(bash)\nE",
                 # Texts that `expand_commands` misreads.
                 "\"$\\\n({})\"",
                 "# c \\\n{}", "x \\\n# it's \\\n{}", "x $'\\''\t# \" \\\n{}", "$'\\'' ; {}", "\"$($'\\'' ; {})\"",
@@ -299,6 +301,8 @@ class ClassifierTests(unittest.TestCase):
                 "x\\\n#<({})", "x\\ #<({})", "x\u00a0#<({})", "2>&1#<({})", "${{v:- #<({})}}")),
             f"{status} <({self.MANAGED}; {self.RAW})", f"FOO=$({self.RAW}) {status}", f"env FOO=<({self.RAW}) {status}",
             f"A=\"$(S='{self.RAW}'; $S)\" {status}", f"env A=$(bash -c -- '{self.RAW}') {status}",
+            f"true && \\\n  A=$(bash -c -e '{self.RAW}') {status}", f"'env' A=$(bash -c -e '{self.RAW}') {status}",
+            f"X='{self.RAW} '; $X/t3-test-gate.py {self.RAW}",
         ]
         for name, policy, tier in self.runner_policies():
             if tier in ("repo-wide", "task-full"):
@@ -309,33 +313,29 @@ class ClassifierTests(unittest.TestCase):
     def test_managed_call_in_usual_surroundings_is_free(self):
         policy = next(self.runner_policies())[1]
         for form in ("{};", "{} > log 2>&1 &", "{} |& tee log", "{} &> log", "{} >| log", "{} </dev/null >&2", "( {} )",
-                     "{{ {}; }}", "x=$({})", "out=\"$({})\"", "A=\"$(date +%s)\" {}", "if true; then {}; fi", "! {}",
-                     "for i in 1 2; do {}; done", "bash -c '{}'", "cd App && {} && echo ok", "{} # note; more)\n", "{} <<E\nb;c\nE",
-                     "{} <<'E'\nb;c\nE", "{} << E\nb\nE", "{} << 'E'\nit's\nE", "{} <<< x",
-                     "{} # it's slow, $5 (once)", "{} $# '$(x) `y`' \"$ROOT/App/run-tests.sh\"", "{} -k 'a and (b or c)' \"f;g)\" a\\;b a\\ b", "{} '<(cat x)' \"it's\" 'a\nb'",
-                     "{} \\\n --flag=x#y {{a,b}} *.py", "{} \"$V\" ${{X:-1}} \"${{A[@]}}\" $? $((1+2))",
-                     "{} \"$(git log --format='%H;%s' | head -1)\" $(git rev-parse HEAD) `date`",
-                     "{} \"$(basename \"$PWD\")\" \"$(printf '%s (%s)' 'case result in report')\""):
+                     "{{ {}; }}", "x=$({})", "out=\"$({})\"", "if true; then {}; fi", "! {}", "for i in 1 2; do {}; done",
+                     "bash -c '{}'", "cd \"$(git rev-parse --show-toplevel)\" && {} && echo ok", "{} # note; more)\n",
+                     "{} # it's slow, $5 (once)", "{} <<'E'\nb;c\nE", "{} << 'E'\nit's\nE", "{} <<\\E\n$(x)\nE", "{} <<< x",
+                     "{} $# '$(x) `y`' \"$ROOT/App/run-tests.sh\"", "{} -k 'a and (b or c)' \"f;g)\" a\\;b a\\ b",
+                     "{} '<(cat x)' \"it's\" 'a\nb'", "{} \\\n --flag=x#y {{a,b}} *.py",
+                     "{} \"$V\" ${{X:-1}} \"${{A[@]}}\" $? $((1+2))"):
             with self.subTest(form=form):
                 self.assertEqual({d.tier for d in self.decisions(form.format(self.MANAGED), policy)}, {"non-test"})
-        for script in ('python3 -B "$PLUGIN_ROOT/scripts/t3-test-gate.py"', '"${ROOT}/t3-test-gate.py"', "./t3-test-gate.py"):
+        for script in ('python3 -B "$PLUGIN_ROOT/scripts/t3-test-gate.py"', "./t3-test-gate.py"):
             with self.subTest(script=script):
                 self.assertEqual({d.tier for d in self.decisions(f"{script} run -- {self.RAW}", policy)}, {"non-test"})
-        # The patterns still read a call that needs more shell grammar, because such a text can hide a command.
-        for form in ("{} <(cat list)", "{} > >(tee log)", "{} $'a'", "{} \"$(echo $(date))\"",
-                     "{} \"$(case a in a) ls;; esac)\""):
+        # The patterns still read a call that can start another command, or that needs more shell grammar.
+        for form in ("{} \"$(date)\"", "{} `date`", "A=$(date) {}", "{} <(cat list)", "{} > >(tee log)", "{} $'a'", "{} <<E\nb\nE"):
             with self.subTest(form=form):
                 self.assertIn("repo-wide", {d.tier for d in self.decisions(form.format(self.MANAGED), policy)})
 
     def test_plain_spelling_is_read_in_linear_time(self):
         """A spelling that is not plain ends the search at once, also behind many parts that could be read in two ways."""
-        parts = ("a", "$X", "$$", "$ ", "${X}", "$(x)", "`x`", "$((1))", "\\a", "'a'", '"a"', '"$X"', "{a}", "x#", ">a ",
-                 "2>&1 ", "&>a ", "<&>", "<<<a ", "<<E ", '"$(x "$X")"')
-        inner = [f'"{part * 40}"' for part in parts if '"' not in part]
-        nested = [f"$({part * 40})" for part in ("a", "$X", "\\a", "'a'", '"$X"', ">a ", "<a ")]
+        parts = ("a", "$X", "$$", "${X}", "$((1))", "\\a", "'a'", '"a"', '"$X"', "{a}", "x#", " ", "\t", " #", ">a ", "2>&1 ",
+                 "&>a ", "<&>", "<<<a ", "<<'E' ")
         start = time.monotonic()
-        for text in [part * 40 for part in parts] + inner + nested:
-            self.assertIsNone(test_gate._PLAIN_COMMAND_RE.fullmatch(f"{self.MANAGED} {text} <(x)"), text)
+        for text in [part * 20000 for part in parts] + [f'"{part * 20000}"' for part in ("a", "$X", "$ ", "${X}", "\\a")]:
+            self.assertIsNone(test_gate._PLAIN_COMMAND_RE.fullmatch(f"{self.MANAGED} {text}\n<(x)"), text[:40])
         self.assertLess(time.monotonic() - start, 5)
 
 
