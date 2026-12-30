@@ -1,0 +1,53 @@
+{
+ "implementation": [
+  "plugins/t3-workflow/policy/heavy_build.py",
+  "plugins/t3-workflow/policy/build_evidence.py",
+  "plugins/t3-workflow/policy/process_identity.py",
+  "plugins/t3-workflow/policy/stale_run.py",
+  "plugins/t3-workflow/policy/pause_fence.py",
+  "plugins/t3-workflow/policy/test_gate.py",
+  "plugins/t3-workflow/policy/invocation_error.py",
+  "plugins/t3-workflow/scripts/t3-test-gate.py",
+  "plugins/t3-workflow/scripts/t3-flow.py",
+  "plugins/t3-workflow/scripts/t3-workflow-state.sh",
+  "plugins/t3-workflow/scripts/install-skills.sh",
+  "plugins/t3-workflow/communication/continuation.py",
+  "plugins/t3-workflow/communication/delivery.py",
+  "plugins/t3-workflow/communication/reconcile.py",
+  "plugins/t3-workflow/communication/group_cli.py",
+  "plugins/t3-workflow/communication/evidence.py",
+  "plugins/t3-workflow/references/test-policy.schema.json",
+  "plugins/t3-workflow/references/workflow-state.schema.json",
+  "plugins/t3-workflow/references/test-scope.md",
+  "plugins/t3-workflow/references/stage2.md",
+  "plugins/t3-workflow/references/stage3.md",
+  "plugins/t3-workflow/skills/t3-tdd-adversarial/SKILL.md",
+  "plugins/t3-workflow/skills/t3-branch-coordinator/SKILL.md",
+  "plugins/t3-workflow/skills/t3-branch-dispatcher/SKILL.md",
+  "plugins/t3-workflow/README.md",
+  "plugins/t3-workflow/README_CN.md",
+  "plugins/t3-cr-loop/scripts/t3-cr-state.sh",
+  "plugins/t3-cr-loop/references/review-protocol.md",
+  "plugins/t3-cr-loop/README.md",
+  "plugins/t3-cr-loop/README_CN.md",
+  "plugins/t3-cr-loop/skills/t3-cr-loop/SKILL.md",
+  "plugins/t3-cr-loop/skills/t3-cr-loop-merge/SKILL.md",
+  "plugins/t3-cr-loop/skills/t3-cr-loop-pr/SKILL.md"
+ ],
+ "unit": [
+  "plugins/t3-workflow/tests/test_heavy_build_unit.py",
+  "plugins/t3-workflow/tests/test_stale_run_unit.py",
+  "plugins/t3-workflow/tests/test_install.py",
+  "plugins/t3-workflow/tests/test_observation_isolation.py"
+ ],
+ "integration": [
+  "plugins/t3-workflow/tests/stale_run_support.py",
+  "plugins/t3-workflow/tests/fixtures/build_obligations.json",
+  "plugins/t3-workflow/tests/test_heavy_build.py",
+  "plugins/t3-workflow/tests/test_build_evidence.py",
+  "plugins/t3-workflow/tests/test_process_identity.py",
+  "plugins/t3-workflow/tests/test_stale_run.py",
+  "plugins/t3-workflow/tests/test_stale_run_flow.py",
+  "plugins/t3-cr-loop/scripts/test-t3-cr-state.sh"
+ ]
+}

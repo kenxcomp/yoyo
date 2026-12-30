@@ -1,14 +1,19 @@
 """AC-8 invocation-error evidence capture, legacy proof checks, and unified failure-obligation resolution (I-26)."""
+import contextlib
 import hashlib
+import marshal
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import signal
 import subprocess
 import sys
 import threading
 import time
+
+from policy import BUILD, VERIFICATION
 
 TIER_ORDER = ("non-test", "focused", "task-full", "repo-wide")
 TIER_RANK = {name: idx for idx, name in enumerate(TIER_ORDER)}
@@ -165,10 +170,59 @@ def expand_env_split_string(token, next_token=None):
     return expanded, consumed, False
 
 
+_ARCHITECTURES = ("-32", "-64", "-i386", "-x86_64", "-x86_64h", "-arm64", "-arm64e")
+# The documented options of the wrappers that run a command, except env and xcrun: letters without a value, letters
+# with one, long names without a value and long names with one. `command` has -v and -V too, which only look it up.
+_WRAPPER_OPTIONS = {
+    "command": ("p", "", "", ""),
+    "exec": ("cl", "a", "", ""),
+    "nohup": ("", "", "", ""),
+    "setsid": ("cfw", "", "--ctty --fork --wait", ""),
+    "time": ("ahlpqvV", "of", "--append --portability --quiet --verbose --version", "--output --format"),
+    "timeout": ("fpv", "ks", "--foreground --preserve-status --verbose", "--kill-after --signal"),
+    "gtimeout": ("fpv", "ks", "--foreground --preserve-status --verbose", "--kill-after --signal"),
+    "nice": ("-0123456789", "n", "", "--adjustment"),
+    "caffeinate": ("dimsu", "tw", "", ""),
+    "stdbuf": ("", "ioe", "", "--input --output --error"),
+    "arch": ("", "", " ".join((*_ARCHITECTURES, "-c")), "-arch -d -e"),
+}
+
+
+def skip_wrapper_options(wrapper, tokens, idx):
+    """The index behind the options of a wrapper, which begin at `idx`, or None if the wrapper runs nothing.
+
+    An option that the wrapper does not have stays in the place of the command."""
+    flags, value_flags, names, value_names = _WRAPPER_OPTIONS[wrapper]
+    lookups = "vV" if wrapper == "command" else ""
+    while idx < len(tokens) and tokens[idx].startswith("-") and tokens[idx] != "-":
+        option = tokens[idx]
+        if option == "--":
+            return idx + 1
+        name, attached, _ = option.partition("=")
+        if name in value_names.split():
+            idx += not attached  # The value is the next word.
+        elif option not in names.split():
+            letters = option[1:].lstrip(flags + lookups)
+            if letters and letters[0] in value_flags:
+                idx += len(letters) == 1
+            elif letters:
+                return idx
+            elif set(option) & set(lookups):
+                return None
+        idx += 1
+    return min(idx, len(tokens))
+
+
+def _cleared(env_overrides):
+    """The overrides after an option that clears the environment, which keeps the options that choose the program."""
+    return {"*": None, **{name: value for name, value in env_overrides.items() if name.startswith("-")}}
+
+
 def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, expand_env_split=True):
     """Single canonical wrapper/env peeler shared by test_gate and invocation_error (C5, C30).
 
     Returns `(cwd, env_overrides, remaining_tokens, aborted)` preserving empty-string tokens.
+    In the overrides, a name with a dash is an option that chooses the program. It is no variable.
     """
     toks = [str(x) for x in tokens]
     env_overrides = {}
@@ -191,6 +245,17 @@ def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, 
                 if t == "--":
                     idx += 1
                     break
+                if re.match(r"-[0iv]+[0ivaCPSu]", t):  # Combined, such as -iu NAME.
+                    toks[idx:idx + 1] = [t[:2], "-" + t[2:]]
+                    continue
+                if t.startswith("-P") and len(t) > 2:
+                    toks[idx:idx + 1] = ["-P", t[2:]]
+                    continue
+                if t in ("-P", "-a", "--argv0") and idx + 1 < len(toks):
+                    if t == "-P":
+                        env_overrides[t] = toks[idx + 1]
+                    idx += 2
+                    continue
                 if t in ("-C", "--chdir") and idx + 1 < len(toks):
                     if cwd is not None:
                         cand = Path(toks[idx + 1]).expanduser()
@@ -210,7 +275,7 @@ def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, 
                     idx += 1
                     continue
                 if t in ("-i", "-", "--ignore-environment"):
-                    env_overrides = {"*": None}
+                    env_overrides = _cleared(env_overrides)
                     idx += 1
                     continue
                 if t in ("-S", "--split-string") or t.startswith("--split-string=") or (t.startswith("-S") and len(t) > 2):
@@ -251,7 +316,7 @@ def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, 
         if base == "xcrun":
             idx += 1
             if peel_xcrun_exec_flags:
-                while idx < len(toks) and toks[idx].startswith("-"):
+                while idx < len(toks) and toks[idx].startswith("-") and toks[idx] != "--":
                     flag = toks[idx]
                     if flag in ("--sdk", "-sdk", "--toolchain", "-toolchain"):
                         if idx + 1 >= len(toks):
@@ -263,51 +328,26 @@ def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, 
                         idx += 1
                     else:
                         return cwd, env_overrides, toks[idx:], True
-            continue
-        if base in ("nohup", "command", "time", "exec", "setsid"):
-            idx += 1
-            if base == "time":
-                while idx < len(toks) and toks[idx].startswith("-"):
-                    idx += 1
-            continue
-        if base in ("timeout", "gtimeout"):
-            idx += 1
-            while idx < len(toks) and toks[idx].startswith("-"):
-                flag = toks[idx]
+            if toks[idx:idx + 1] == ["--"]:
                 idx += 1
-                if flag in ("-k", "--kill-after", "-s", "--signal") and idx < len(toks):
-                    idx += 1
-            if idx < len(toks):
+            continue
+        if base in _WRAPPER_OPTIONS:
+            behind = skip_wrapper_options(base, toks, idx + 1)
+            if behind is None:
+                break  # A lookup. With its own name in front, nobody takes its operand for the command.
+            if base == "arch":  # Like env, it changes the environment of the command.
+                for option, value in zip(toks[idx + 1:behind], [*toks[idx + 2:behind], ""]):
+                    if option in ("-d", "-e"):
+                        name, _, text = value.partition("=")
+                        env_overrides[name] = text if option == "-e" else None
+                    elif option == "-c":
+                        env_overrides = _cleared(env_overrides)
+                    elif option == "-arch" or option in _ARCHITECTURES:  # It tries them in this order.
+                        name = value if option == "-arch" else option[1:]
+                        env_overrides["-arch"] = f"{env_overrides.get('-arch', '')} {name}".strip()
+            idx = behind
+            if base in ("timeout", "gtimeout") and idx < len(toks) and not toks[idx].startswith("-"):
                 idx += 1  # duration argument
-            continue
-        if base == "nice":
-            idx += 1
-            while idx < len(toks) and toks[idx].startswith("-"):
-                flag = toks[idx]
-                idx += 1
-                if flag == "-n" and idx < len(toks):
-                    idx += 1
-            continue
-        if base == "caffeinate":
-            idx += 1
-            while idx < len(toks) and toks[idx].startswith("-"):
-                flag = toks[idx]
-                idx += 1
-                if flag in ("-t", "-w") and idx < len(toks):
-                    idx += 1
-            continue
-        if base == "stdbuf":
-            idx += 1
-            while idx < len(toks) and toks[idx].startswith("-"):
-                flag = toks[idx]
-                idx += 1
-                if flag in ("-i", "-o", "-e") and idx < len(toks):
-                    idx += 1
-            continue
-        if base == "arch":
-            idx += 1
-            while idx < len(toks) and toks[idx].startswith("-"):
-                idx += 1
             continue
         break
     return cwd, env_overrides, toks[idx:], False
@@ -628,47 +668,191 @@ def verify_legacy_evidence_file(
     return hashlib.sha256(raw_bytes).hexdigest()
 
 
-def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_session=True, runner=None):
-    """Run managed command with shell=False, live unbuffered terminal streaming (C27), and runner-scoped O(1)-memory analysis (C11, C20)."""
+# A managed command starts through this program, so that its process group is recorded before anything of it runs. It
+# waits for its orders and then becomes the command, with the same process ID, group, session and start identity. It
+# uses built-in modules only, because every managed run waits for it. Without complete orders it ends.
+_LAUNCHER = """
+import marshal, posix, sys, _signal
+if _signal.getsignal(_signal.SIGINT) is not _signal.SIG_IGN:
+    _signal.signal(_signal.SIGINT, _signal.SIG_DFL)
+orders, failure = int(sys.argv[1]), int(sys.argv[2])
+posix.set_inheritable(failure, False)
+data = b""
+while True:
+    chunk = posix.read(orders, 65536)
+    if not chunk:
+        break
+    data += chunk
+if len(data) < 8 or int.from_bytes(data[:8], "big") != len(data) - 8:
+    posix._exit(1)
+posix.close(orders)
+paths, argv, env = marshal.loads(data[8:])
+for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
+    if hasattr(_signal, name):
+        _signal.signal(getattr(_signal, name), _signal.SIG_DFL)
+code = 0
+for path in paths:
+    try:
+        posix.execve(path, argv, env)
+    except OSError as exc:
+        # As in subprocess: the first error that is not about a missing file counts, else the last one.
+        last = exc.errno
+        if not code and not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+            code = last
+posix.write(failure, str(code or last).encode())
+posix._exit(127)
+"""
+
+
+def _orders(exec_argv, env):
+    """What the launcher reads: the candidates for the executable, the arguments and the environment."""
+    argv = [os.fsencode(arg) for arg in exec_argv]
+    if os.path.dirname(argv[0]):
+        paths = [argv[0]]
+    else:
+        paths = [os.path.join(os.fsencode(place), argv[0]) for place in os.get_exec_path(env)]
+    data = marshal.dumps((paths, argv, {os.fsencode(k): os.fsencode(v) for k, v in env.items()}))
+    return len(data).to_bytes(8, "big") + data
+
+
+def _spawn_failure(exc, started, runner):
+    kind, exit_code = (("exec-not-found", 127) if isinstance(exc, FileNotFoundError)
+                       else ("exec-permission", 126) if isinstance(exc, PermissionError) else ("exec-os-error", 127))
+    sys.stderr.write(f"t3-test-gate: failed to execute command: {exc}\n")
+    duration_ms = max(0, int((time.monotonic() - started) * 1000))
+    evidence = analyze_pre_exec_evidence("", str(exc), exit_code=exit_code, duration_ms=duration_ms,
+                                         spawn_failure_kind=kind, runner=runner)
+    return {"exitCode": exit_code, "durationMs": duration_ms, **evidence}
+
+
+def _write_all(fd, data):
+    while data:
+        data = data[os.write(fd, data):]
+
+
+def _wait_for_end(pid):
+    """Wait until this child has ended, and leave its exit status unread. So the ID still belongs to it afterwards."""
+    if hasattr(os, "waitid"):
+        try:
+            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+        except ChildProcessError:
+            pass
+        return
+    # Python on macOS has no waitid before 3.13.
+    with contextlib.closing(select.kqueue()) as queue:
+        try:
+            queue.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 0)
+        except ProcessLookupError:
+            return  # It has ended already.
+        queue.control(None, 1)
+
+
+class _Launch:
+    """The launcher process of one managed run and its two private pipes."""
+
+    def __init__(self, cwd, start_new_session):
+        orders, self._orders = os.pipe()
+        self._failure, failure = os.pipe()
+        try:
+            self.proc = subprocess.Popen(
+                [sys.executable, "-I", "-S", "-c", _LAUNCHER, str(orders), str(failure)],
+                cwd=cwd, env={}, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                pass_fds=(orders, failure), start_new_session=start_new_session,
+            )
+        except BaseException:
+            self.close()
+            raise
+        finally:
+            os.close(orders)
+            os.close(failure)
+        self._is_reaped = False
+
+    def close(self):
+        """Close this side of the pipes. A launcher that still waits ends at once and starts nothing."""
+        for name in ("_orders", "_failure"):
+            fd = getattr(self, name)
+            if fd is not None:
+                setattr(self, name, None)
+                os.close(fd)
+
+    def start(self, orders):
+        """Let the launcher become the command. Returns the error number of a failed start, else None."""
+        try:
+            _write_all(self._orders, orders)
+        except BrokenPipeError:
+            # A signal ended the launcher. The exit status tells it.
+            pass
+        fd, self._orders = self._orders, None
+        os.close(fd)
+        code = b""
+        while chunk := os.read(self._failure, 16):
+            code += chunk
+        return int(code) if code else None
+
+    def forward(self, signum, _frame=None):
+        # No subprocess and no lock, because this runs in a signal handler. After the exit status is read, another
+        # group can have this ID.
+        if not self._is_reaped:
+            try:
+                os.killpg(self.proc.pid, signum)
+            except OSError:
+                pass
+
+    def wait(self):
+        # `forward` stops before the exit status is read, because the ID is free after that.
+        if self.proc.returncode is None:
+            _wait_for_end(self.proc.pid)
+        self._is_reaped = True
+        return self.proc.wait()
+
+    def discard(self):
+        """End a launcher that got no orders."""
+        self.close()
+        self.wait()
+        self.proc.stdout.close()
+        self.proc.stderr.close()
+
+
+def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_session=True, runner=None, on_running=None):
+    """Run managed command with shell=False, live unbuffered terminal streaming (C27), and runner-scoped O(1)-memory analysis (C11, C20).
+
+    The command starts only after `on_started(pgid)` has returned. With the result False nothing of it runs, and the
+    result has `notStarted`. `on_running()` is called when the command has started."""
     started = time.monotonic()
     runner = runner or detect_runner(exec_argv=exec_argv)
-    out_collector = _StreamCollector(runner=runner)
-    err_collector = _StreamCollector(runner=runner)
-    spawn_kind = None
-    exec_rc = 127
+    orders = _orders(exec_argv, env)
+    try:
+        launch = _Launch(cwd, start_new_session)
+    except OSError as exc:
+        return _spawn_failure(exc, started, runner)
+    previous = {signum: signal.signal(signum, launch.forward) for signum in (signal.SIGTERM, signal.SIGINT)}
+
+    def restore_signals():
+        while previous:
+            signal.signal(*previous.popitem())
 
     try:
-        proc = subprocess.Popen(
-            exec_argv,
-            cwd=cwd,
-            env=env,
-            shell=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=start_new_session,
-        )
-    except FileNotFoundError as exc:
-        sys.stderr.write(f"t3-test-gate: failed to execute command: {exc}\n")
-        spawn_kind = "exec-not-found"
-        duration_ms = max(0, int((time.monotonic() - started) * 1000))
-        ev = analyze_pre_exec_evidence("", str(exc), exit_code=127, duration_ms=duration_ms, spawn_failure_kind=spawn_kind, runner=runner)
-        return {"exitCode": 127, "durationMs": duration_ms, **ev}
-    except PermissionError as exc:
-        sys.stderr.write(f"t3-test-gate: failed to execute command: {exc}\n")
-        spawn_kind = "exec-permission"
-        duration_ms = max(0, int((time.monotonic() - started) * 1000))
-        ev = analyze_pre_exec_evidence("", str(exc), exit_code=126, duration_ms=duration_ms, spawn_failure_kind=spawn_kind, runner=runner)
-        return {"exitCode": 126, "durationMs": duration_ms, **ev}
-    except OSError as exc:
-        sys.stderr.write(f"t3-test-gate: failed to execute command: {exc}\n")
-        spawn_kind = "exec-os-error"
-        duration_ms = max(0, int((time.monotonic() - started) * 1000))
-        ev = analyze_pre_exec_evidence("", str(exc), exit_code=127, duration_ms=duration_ms, spawn_failure_kind=spawn_kind, runner=runner)
-        return {"exitCode": 127, "durationMs": duration_ms, **ev}
+        if on_started is not None and on_started(launch.proc.pid) is False:
+            launch.discard()
+            evidence = analyze_pre_exec_evidence("", "", exit_code=1, duration_ms=0, runner="wrapper")
+            return {"exitCode": 1, "durationMs": 0, **evidence, "notStarted": True}
+        started = time.monotonic()
+        code = launch.start(orders)
+        if code is not None:
+            launch.discard()
+            return _spawn_failure(OSError(code, os.strerror(code), exec_argv[0]), started, runner)
+        return _tee(launch, started, runner, on_running, restore_signals)
+    finally:
+        # After an exception the launcher still waits. This ends it without a start.
+        launch.close()
+        restore_signals()
 
-    child_pgid = proc.pid
-    if on_started is not None:
-        on_started(child_pgid)
+
+def _tee(launch, started, runner, on_running, restore_signals):
+    """Stream the output of the running command until it ends, and describe its result."""
+    out_collector = _StreamCollector(runner=runner)
+    err_collector = _StreamCollector(runner=runner)
+    proc = launch.proc
 
     def _pump(pipe, dest, collector):
         fd = pipe.fileno()
@@ -699,21 +883,12 @@ def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_sess
     t_out.start()
     t_err.start()
 
-    def _forward_signal(signum, _frame):
-        try:
-            os.killpg(child_pgid, signum)
-        except OSError:
-            pass
-
-    prev_term = signal.signal(signal.SIGTERM, _forward_signal)
-    prev_int = signal.signal(signal.SIGINT, _forward_signal)
-    try:
-        exec_rc = proc.wait()
-    finally:
-        signal.signal(signal.SIGTERM, prev_term)
-        signal.signal(signal.SIGINT, prev_int)
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
+    if on_running is not None:
+        on_running()
+    exec_rc = launch.wait()
+    restore_signals()
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
 
     duration_ms = max(0, int((time.monotonic() - started) * 1000))
     out_b = out_collector.bounded_text()
@@ -776,6 +951,7 @@ def resolve_unsatisfied_obligations(tg, head_sha):
       1) Acyclic invocation-error chain terminal targets (with max requiredTier, terminal correctedTier, max rev/ts)
       2) Every unrecovered non-invocation-error real failure (including intermediate chain nodes)
     """
+    from policy import build_evidence
     failures = [
         (idx, f) for idx, f in enumerate(tg.get("failureHistory") or [])
         if isinstance(f, dict) and f.get("headSha") == head_sha
@@ -788,10 +964,11 @@ def resolve_unsatisfied_obligations(tg, head_sha):
     inv_records = [(idx, f) for idx, f in failures if f.get("causeCategory") == "invocation-error"]
     real_records = [(idx, f) for idx, f in failures if f.get("causeCategory") not in CODE_DEFECT_CAUSES and f.get("causeCategory") != "invocation-error"]
 
-    # Map source hash -> list of invocation-error records sorted chronologically
+    # Map (source hash, evidence kind) -> list of invocation-error records sorted chronologically. A command can change
+    # its kind with the policy, and the correction of a build says nothing about a test.
     edges_by_src = {}
     for idx, f in inv_records:
-        src = f.get("commandHash") or ""
+        src = (f.get("commandHash") or "", build_evidence.failure_kind(f))
         edges_by_src.setdefault(src, []).append((idx, f))
     for src in edges_by_src:
         edges_by_src[src].sort(key=lambda pair: _order_key(pair[1], pair[0]))
@@ -830,7 +1007,7 @@ def resolve_unsatisfied_obligations(tg, head_sha):
 
             # Follow a newer outgoing invocation-error edge from tgt_hash if one exists
             next_candidates = [
-                pair for pair in edges_by_src.get(tgt_hash, [])
+                pair for pair in edges_by_src.get((tgt_hash, build_evidence.failure_kind(start_rec)), [])
                 if _order_key(pair[1], pair[0]) > _order_key(cur_rec, cur_idx)
             ]
             if not next_candidates:
@@ -841,6 +1018,7 @@ def resolve_unsatisfied_obligations(tg, head_sha):
                     tgt_tier = req_tier
                 raw_obligations.append({
                     "kind": "invocation-chain",
+                    "evidenceKind": build_evidence.failure_kind(start_rec),
                     "suiteKey": tgt_hash,
                     "requiredTier": req_tier,
                     "targetTier": tgt_tier,
@@ -858,6 +1036,7 @@ def resolve_unsatisfied_obligations(tg, head_sha):
         t = f.get("actualTier") or f.get("tier") or "task-full"
         raw_obligations.append({
             "kind": "real-failure",
+            "evidenceKind": build_evidence.failure_kind(f),
             "suiteKey": ch,
             "requiredTier": t,
             "targetTier": t,
@@ -866,10 +1045,11 @@ def resolve_unsatisfied_obligations(tg, head_sha):
             "sourceHashes": [ch],
         })
 
-    # Merge obligations targeting the same suiteKey by taking strictest tier & latest rev/ts
+    # Merge obligations targeting the same suiteKey by taking strictest tier & latest rev/ts. Builds and verification
+    # stay apart, so a later build failure cannot reopen a verification failure that its own pass has settled.
     merged = {}
     for ob in raw_obligations:
-        key = ob["suiteKey"]
+        key = (ob["suiteKey"], ob["evidenceKind"])
         if key not in merged:
             merged[key] = dict(ob)
             continue
@@ -886,31 +1066,37 @@ def resolve_unsatisfied_obligations(tg, head_sha):
             if sh not in cur["sourceHashes"]:
                 cur["sourceHashes"].append(sh)
 
-    passes = [
-        r for r in (tg.get("verifiedFullRuns") or [])
-        if isinstance(r, dict) and r.get("headSha") == head_sha
-    ]
+    passes = {
+        kind: [r for r in build_evidence.passes_for(tg, kind) if isinstance(r, dict) and r.get("headSha") == head_sha]
+        for kind in (BUILD, VERIFICATION)
+    }
     unsatisfied = [
         ob for ob in merged.values()
-        if not any(_pass_satisfies(p, ob) for p in passes)
+        if not any(_pass_satisfies(p, ob) for p in passes[ob["evidenceKind"]])
     ]
     return {"codeDefects": [], "cycleError": None, "obligations": unsatisfied}
 
 
-def suite_satisfies_unsatisfied_obligation(tg, head_sha, suite_key):
+def suite_satisfies_unsatisfied_obligation(tg, head_sha, suite_key, evidence_kind):
+    """Whether a pass of this kind for this suite can settle an open obligation."""
+    from policy import build_evidence
     if not suite_key:
         return False
     res = resolve_unsatisfied_obligations(tg, head_sha)
     if res["codeDefects"] or res["cycleError"]:
         return False
-    return any(ob["suiteKey"] == suite_key for ob in res["obligations"])
+    return any(ob["suiteKey"] == suite_key and build_evidence.satisfies(evidence_kind, ob["evidenceKind"])
+               for ob in res["obligations"])
 
 
-def needs_repo_wide_unlock(tg, head_sha, *, target_suite_key=None, target_tier=None):
+def needs_repo_wide_unlock(tg, head_sha, evidence_kind, *, target_suite_key=None, target_tier=None):
+    from policy import build_evidence
     res = resolve_unsatisfied_obligations(tg, head_sha)
     if res["codeDefects"] or res["cycleError"]:
         return False
     for ob in res["obligations"]:
+        if not build_evidence.satisfies(evidence_kind, ob["evidenceKind"]):
+            continue
         if ob["requiredTier"] == "repo-wide" or ob["targetTier"] == "repo-wide":
             return True
         if target_suite_key and ob["suiteKey"] == target_suite_key and target_tier == "repo-wide":

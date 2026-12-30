@@ -414,6 +414,28 @@ def find_receipt_by_id(repo, group_id, receipt_id, *, include_cleanup=False):
     return None, None
 
 
+def is_pause_slot_free(repo, record, *, group_id, task_id, request_id, op_key=None):
+    """Whether no report is stored yet where the publishers below would store this one. With `op_key`, a human-direct
+    event has a slot of its own, and a normal result does not occupy it."""
+    if (record.get("command") or {}).get("request") != request_id:
+        return False
+    if op_key is not None:
+        path = cont_receipt_path(repo, group_id, task_id, request_id, op_key)
+        return not (path.exists() or path.is_symlink())
+    return not record.get("event") and find_active_normal_result(repo, group_id, task_id, request_id, record)[0] is None
+
+
+def pause_slot_holds_decision(repo, record, *, group_id, task_id, request_id, human_direct_receipt=None):
+    """Whether the slot of a report holds a decision.required event. The human-direct slot is named by its receipt."""
+    if human_direct_receipt is None:
+        existing = find_active_normal_result(repo, group_id, task_id, request_id, record)[1]
+    else:
+        require(_is_safe_receipt_id(human_direct_receipt), "invalid receipt ID")
+        path = receipts_dir(repo) / f"{human_direct_receipt}.json"
+        existing = read_private_json(path) if path.is_file() else None
+    return ((existing or {}).get("event") or {}).get("event") == "decision.required"
+
+
 def _is_archived_request(record, request_id):
     for h in (record.get("history") or []):
         if h.get("request") == request_id:

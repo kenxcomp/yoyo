@@ -2,6 +2,7 @@
 cross-worktree inheritance, base-pinned policy loading, monotonic-revision CAS,
 multi-harness PreToolUse hooks and idempotent hook installer.
 """
+from collections import namedtuple
 from datetime import datetime, timedelta, timezone
 import errno
 import functools
@@ -19,7 +20,9 @@ from uuid import uuid4
 
 from communication.contracts import ROOT, decode, encode, require
 from communication.state import common, git, project_key
-from policy import invocation_error
+# The hook loads this module for each Bash call of an agent, so the modules that only a build, a managed run or a pause
+# needs are imported in the functions that use them.
+from policy import BUILD, VERIFICATION, invocation_error
 
 TIERS = ("non-test", "focused", "task-full", "repo-wide")
 TIER_RANK = {name: idx for idx, name in enumerate(TIERS)}
@@ -45,15 +48,20 @@ DEFAULT_POLICY = {
     "focusedPatterns": [],
     "taskFullPatterns": [],
     "repoWidePatterns": [],
+    "heavyBuildPatterns": [],
+    "releaseBuildPatterns": [],
     "allowCommands": [],
     "customRunners": [],
 }
+PATTERN_LISTS = ("focusedPatterns", "taskFullPatterns", "repoWidePatterns", "heavyBuildPatterns", "releaseBuildPatterns",
+                 "allowCommands")
 
 TRANSPARENT_WRAPPERS = frozenset({"time", "nohup", "command", "exec", "setsid", "xcrun"})
 SHELL_BINARIES = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 SCRIPT_INTERPRETERS = frozenset({"python", "python3", "node", "ruby", "perl"})
 SHELL_GRAMMAR_PREFIXES = frozenset({"{", "!", "if", "then", "do", "else", "elif", "while", "until", "coproc"})
 SHELL_GRAMMAR_SUFFIXES = frozenset({"}", "fi", "done"})
+_OUTER_GRAMMAR_RE = re.compile(r"^(?:(?:%s)(?:\s+|$))+|(?:\s+\})+$" % "|".join(map(re.escape, SHELL_GRAMMAR_PREFIXES)))
 GENERIC_FOCUS_FLAGS = frozenset({
     "--only-testing", "-only-testing", "--filter", "-k", "--target",
     "--class", "--test", "--tests", "-t", "--file", "--suite", "--case", "--id",
@@ -200,7 +208,7 @@ def validate_policy(data):
     for key in ("allowRepoWideInFinalGate", "allowWholeTargetInFocused", "strictUnknownScripts"):
         if key in data:
             require(type(data[key]) is bool, f"{key} must be boolean")
-    for key in ("focusedPatterns", "taskFullPatterns", "repoWidePatterns", "allowCommands"):
+    for key in PATTERN_LISTS:
         if key in data:
             _check_regex_list(data[key], key)
     if "customRunners" in data:
@@ -261,7 +269,7 @@ def _merge_policy(base, layer):
     for k in ("maxFocusedTargets", "allowRepoWideInFinalGate", "allowWholeTargetInFocused", "strictUnknownScripts"):
         if k in layer:
             out[k] = layer[k]
-    for k in ("focusedPatterns", "taskFullPatterns", "repoWidePatterns", "allowCommands"):
+    for k in PATTERN_LISTS:
         if k in layer:
             out[k] = list(out[k]) + list(layer[k])
     if "customRunners" in layer:
@@ -360,9 +368,39 @@ def load_policy(repo_root=None, project_id=None, *, governed=False, base_sha=Non
 
 # --------------------------------------------------------- Shell & Classifier ----
 
-def _extract_command_substitutions(text):
-    """Extract inner command strings from $(...) and `...` outside single quotes."""
+def _names_xcodebuild(text):
+    """Whether no quote, separator or nested command in a comment of this text counts. Other texts are read as before."""
+    return "xcodebuild" in text.lower()
+
+
+_PATTERN_FLAG_RE = re.compile(r"(?<=\()#[^\s()]+\)")  # Such as `(#i)` in zsh.
+
+
+def _comments(text):
+    """The start and the end of each comment outside of quotes, nested parts and `${...}`."""
+    found, index, quote, braces, is_start = {}, 0, "", 0, True
+    while "#" in text and index < len(text):
+        char, end = text[index], index + 1
+        if char == "\\" and quote != "'":
+            end += 1
+            is_start = is_start and text[end - 1:end] == "\n"  # A line continuation is nothing.
+        elif quote != "'" and _nested_end(text, index) > index:
+            end, is_start = _nested_end(text, index), False
+        elif quote or char in "'\"":
+            quote, is_start = ("" if char == quote else quote or char), False
+        elif char == "#" and is_start and not braces and not _PATTERN_FLAG_RE.match(text, index):
+            end = found[index] = (text + "\n").index("\n", index)
+        else:
+            braces = max(0, braces + text.startswith("${", index) - (char == "}"))
+            is_start = char in " \t\n;|&("
+        index = end
+    return found
+
+
+def _extract_command_substitutions(text, has_comments=False):
+    """Extract inner command strings from $(...) and `...` outside single quotes and comments."""
     subs = []
+    comments = _comments(text) if has_comments else {}
     n = len(text)
     i = 0
     in_single = False
@@ -380,49 +418,14 @@ def _extract_command_substitutions(text):
             in_double = not in_double
             i += 1
             continue
-        if not in_single:
-            if ch == "$" and i + 1 < n and text[i + 1] == "(":
-                depth = 1
-                j = i + 2
-                s_q = False
-                d_q = False
-                while j < n and depth > 0:
-                    c = text[j]
-                    if c == "\\" and not s_q and j + 1 < n:
-                        j += 2
-                        continue
-                    if c == "'" and not d_q:
-                        s_q = not s_q
-                    elif c == '"' and not s_q:
-                        d_q = not d_q
-                    elif not s_q and not d_q:
-                        if c == "(":
-                            depth += 1
-                        elif c == ")":
-                            depth -= 1
-                    j += 1
-                if depth == 0:
-                    inner = text[i + 2 : j - 1].strip()
-                    if inner:
-                        subs.append(inner)
-                    i = j
-                    continue
-            if ch == "`":
-                j = i + 1
-                while j < n:
-                    if text[j] == "\\" and j + 1 < n:
-                        j += 2
-                        continue
-                    if text[j] == "`":
-                        inner = text[i + 1 : j].strip()
-                        if inner:
-                            subs.append(inner)
-                        i = j + 1
-                        break
-                    j += 1
-                else:
-                    i += 1
-                continue
+        end = i if in_single else _nested_end(text, i)
+        end = comments.get(i, end)
+        if end > i:
+            inner = "" if ch == "#" else text[i + (2 if ch == "$" else 1) : end - 1].strip()
+            if inner:
+                subs.append(inner)
+            i = end
+            continue
         i += 1
     return subs
 
@@ -434,6 +437,13 @@ def _prefix_allows_subshell(prefix_text):
         return True
     toks = stripped.split()
     return all(t in SHELL_GRAMMAR_PREFIXES or t in TRANSPARENT_WRAPPERS for t in toks)
+
+
+_NESTED_RE = re.compile(r"\$\(|`")
+_BACKTICKS_RE = re.compile(r"`(?:\\.|[^`\\])*`", re.DOTALL)
+# A plain `${...}`, a comment, or a heredoc up to the line that ends it.
+_UNREAD_RE = re.compile(r"""\$\{[^{}"'`\\\n]*\}|(?<=[\s;|&(])\#[^\n]*|(?<!<)<<-?[ \t]*(["']?)\\?([^\s"'\\;|&()<>]+)\1[^\n]*\n"""
+                        r"""(?:[^\n]*\n)*?\t*\2[ \t\r]*(?=\n|$)""")
 
 
 def _skip_balanced_parens(command, start_idx):
@@ -448,6 +458,14 @@ def _skip_balanced_parens(command, start_idx):
         if c == "\\" and not sq and i + 1 < n:
             i += 2
             continue
+        # Neither a bracket nor a quote counts in another nested part, a comment or the body of a heredoc.
+        if not sq and command.startswith("$(", i):
+            i = _skip_balanced_parens(command, i + 1)
+            continue
+        skipped = None if sq else _BACKTICKS_RE.match(command, i) or not dq and _UNREAD_RE.match(command, i)
+        if skipped:
+            i = skipped.end()
+            continue
         if c == "'" and not dq:
             sq = not sq
         elif c == '"' and not sq:
@@ -459,6 +477,15 @@ def _skip_balanced_parens(command, start_idx):
                 depth -= 1
         i += 1
     return i
+
+
+def _nested_end(text, index):
+    """The index behind the complete `$(...)` or backticks at `index`, also in double quotes. Without one, `index`."""
+    if text.startswith("$(", index):
+        end = _skip_balanced_parens(text, index + 1)
+        return end if text[end - 1] == ")" else index
+    ticks = _BACKTICKS_RE.match(text, index)
+    return ticks.end() if ticks else index
 
 
 def _strip_heredocs_with_bodies(command):
@@ -485,6 +512,11 @@ def _strip_heredocs_with_bodies(command):
             out.append(command[i + 1])
             i += 2
             continue
+        end = i if in_single else _nested_end(command, i)
+        if end > i:
+            out.append(command[i:end])
+            i = end
+            continue
         if ch == "'" and not in_double:
             in_single = not in_single
             out.append(ch)
@@ -504,11 +536,6 @@ def _strip_heredocs_with_bodies(command):
                 else:
                     out.append(command[i:nl])
                     i = nl
-                continue
-            if ch == "$" and i + 1 < n and command[i + 1] == "(":
-                end = _skip_balanced_parens(command, i + 1)
-                out.append(command[i:end])
-                i = end
                 continue
             if ch == "(":
                 end = _skip_balanced_parens(command, i)
@@ -605,6 +632,10 @@ def _count_top_level_heredocs(segment):
         if ch == "\\" and not sq and i + 1 < n:
             i += 2
             continue
+        end = i if sq else _nested_end(segment, i)
+        if end > i:
+            i = end
+            continue
         if ch == "'" and not dq:
             sq = not sq
             i += 1
@@ -619,9 +650,6 @@ def _count_top_level_heredocs(segment):
                 if nl == -1:
                     break
                 i = nl + 1
-                continue
-            if ch == "$" and i + 1 < n and segment[i + 1] == "(":
-                i = _skip_balanced_parens(segment, i + 1)
                 continue
             if ch == "(":
                 i = _skip_balanced_parens(segment, i)
@@ -643,6 +671,7 @@ def split_shell_segments_with_ops(command, *, _heredocs_stripped=False):
         command = _strip_heredocs(command)
     segments = []
     buf = []
+    comments = _comments(command) if _names_xcodebuild(command) else {}
     n = len(command)
     i = 0
     in_single = False
@@ -673,6 +702,12 @@ def split_shell_segments_with_ops(command, *, _heredocs_stripped=False):
             buf.append(command[i + 1])
             i += 2
             continue
+        end = i if in_single else _nested_end(command, i)
+        end = comments.get(i, end)
+        if end > i:
+            buf.append(command[i:end])
+            i = end
+            continue
         if ch == "'" and not in_double:
             in_single = not in_single
             buf.append(ch)
@@ -684,31 +719,6 @@ def split_shell_segments_with_ops(command, *, _heredocs_stripped=False):
             i += 1
             continue
         if not in_single and not in_double:
-            if ch == "$" and i + 1 < n and command[i + 1] == "(":
-                sub_depth = 1
-                buf.append(ch)
-                buf.append("(")
-                i += 2
-                s_q = False
-                d_q = False
-                while i < n and sub_depth > 0:
-                    c = command[i]
-                    buf.append(c)
-                    if c == "\\" and not s_q and i + 1 < n:
-                        buf.append(command[i + 1])
-                        i += 2
-                        continue
-                    if c == "'" and not d_q:
-                        s_q = not s_q
-                    elif c == '"' and not s_q:
-                        d_q = not d_q
-                    elif not s_q and not d_q:
-                        if c == "(":
-                            sub_depth += 1
-                        elif c == ")":
-                            sub_depth -= 1
-                    i += 1
-                continue
             if ch == "(":
                 prefix_str = "".join(buf)
                 if paren_depth == 0 and _prefix_allows_subshell(prefix_str):
@@ -737,14 +747,12 @@ def split_shell_segments_with_ops(command, *, _heredocs_stripped=False):
                     i += 1
                     continue
                 if ch in "|&":
-                    # Preserve fd redirections (2>&1, 1>&2, >&2, <&0, &>/dev/null) intact!
-                    if ch == "&":
-                        prev_c = command[i - 1] if i > 0 else ""
-                        next_c = command[i + 1] if i + 1 < n else ""
-                        if prev_c in (">", "<") or next_c == ">":
-                            buf.append(ch)
-                            i += 1
-                            continue
+                    # Preserve redirections (2>&1, 1>&2, >&2, <&0, &>/dev/null, >|log) intact!
+                    is_behind = buf[-1:] == [">"] or ch == "&" and buf[-1:] == ["<"]
+                    if is_behind and buf[-2:-1] != ["\\"] or command.startswith("&>", i):
+                        buf.append(ch)
+                        i += 1
+                        continue
                     op = ch * 2 if (i + 1 < n and command[i + 1] == ch) else ch
                     flush(op)
                     i += len(op)
@@ -768,19 +776,24 @@ def _peel_env_and_wrappers(tokens, cur_cwd, *, expand_env_split=True):
 
 
 def parse_final_gate_invocation(cmd_str, argv, base_cwd):
-    """Single-source-of-truth parser for final-gate managed runs (always executed with shell=False).
+    """Whether a managed run may start this command directly (always with shell=False), and how.
 
+    Only for a command that is about to start. `read_command` tells what a command is, also one that is refused here.
     Accepts either direct argv (`run -- <cmd...>`) or a single simple `--command` string
     (with optional single leading `cd <dir> &&`), rejecting shell operators (; || | & newlines),
     subshells, command substitutions, negation (!), and shell binaries (sh/bash/zsh/eval).
+    `segment` of the result is the raw text of the executed command without that `cd`. Admission matches the policy
+    patterns against the same text, so every later decision about the run has to use it too.
     """
-    eff_cwd = Path(base_cwd).resolve()
+    eff_cwd, is_redirected = Path(base_cwd).resolve(), False
     if argv is not None:
         raw_tokens = list(argv)
+        segment = cmd_str or shlex.join(raw_tokens)
     else:
         if not cmd_str or not cmd_str.strip():
             raise ValueError("UNSAFE_FINAL_GATE_SHELL: empty final-gate command")
-        if _extract_command_substitutions(cmd_str) or "`" in cmd_str:
+        comments = _comments(cmd_str) if _names_xcodebuild(cmd_str) else {}
+        if _extract_command_substitutions(cmd_str, bool(comments)) or "`" in cmd_str[:min(comments, default=None)]:
             raise ValueError("UNSAFE_FINAL_GATE_SHELL: command substitutions are forbidden in final-gate runs; pass direct argv via 'run -- <cmd>'")
         segs = split_shell_segments_with_ops(cmd_str)
         if not segs or len(segs) > 2:
@@ -788,8 +801,10 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
         for seg, is_sub, sep_b, sep_a, sub_neg in segs:
             if is_sub or sub_neg or sep_b in (";", "||", "|", "&", "\n") or sep_a in (";", "||", "|", "&", "\n"):
                 raise ValueError("UNSAFE_FINAL_GATE_SHELL: shell operators (;, ||, |, &, subshells, !) are forbidden in final-gate runs; pass direct argv via 'run -- <cmd>'")
+        texts = [_read_shell(seg[0]) for seg in segs]
+        is_redirected = any(row[2] for row in texts)
         if len(segs) == 2:
-            first_toks = _safe_split_tokens(segs[0][0])
+            first_toks = texts[0][1]
             if not (first_toks and first_toks[0] == "cd" and segs[0][3] == "&&"):
                 raise ValueError(
                     "COMPOUND_MULTI_SUITE_FORBIDDEN_IN_FINAL_GATE: only a single 'cd <dir> && <cmd>' prefix is allowed; run each suite separately via 'run -- <cmd>'"
@@ -799,17 +814,15 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
                 raise ValueError("UNSAFE_FINAL_GATE_SHELL: explicit directory path required for 'cd' in final-gate")
             cand = Path(target).expanduser()
             eff_cwd = (cand if cand.is_absolute() else (eff_cwd / cand)).resolve()
-            raw_tokens = _safe_split_tokens(segs[1][0])
-        else:
-            raw_tokens = _safe_split_tokens(segs[0][0])
+        segment, raw_tokens = segs[-1][0], texts[-1][1]
 
     if not raw_tokens or raw_tokens[0] == "!":
         raise ValueError("UNSAFE_FINAL_GATE_SHELL: negation or empty command forbidden in final-gate runs")
-    if any(t in (">", ">>", "2>", "2>>", "&>", "1>", "<", "2>&1") for t in raw_tokens):
+    if is_redirected:
         raise ValueError("UNSAFE_FINAL_GATE_SHELL: shell redirections require a shell; pass direct test command via 'run -- <cmd>'")
 
     # Keep real wrapper binaries (timeout/xcrun/nice/nohup/time/arch/caffeinate) intact for execution,
-    # peeling ONLY leading shell KEY=VAL assignments (and shell builtin `command`) for exec_argv!
+    # peeling ONLY leading shell KEY=VAL assignments (and shell builtin `command` with its options) for exec_argv!
     exec_cwd = eff_cwd
     exec_env = {}
     exec_idx = 0
@@ -821,20 +834,27 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
             exec_idx += 1
             continue
         if Path(tok).name == "command":
-            exec_idx += 1
-            continue
+            behind = invocation_error.skip_wrapper_options("command", raw_tokens, exec_idx + 1)
+            if behind is not None:
+                if any(t != "--" for t in raw_tokens[exec_idx + 1:behind]):
+                    # `-p` searches the system default PATH, which only the shell builtin knows. The launcher would
+                    # find the program on PATH of the caller, so it could run and record another one.
+                    raise ValueError("UNSAFE_FINAL_GATE_SHELL: 'command -p' searches another PATH than this run; pass the command without it via 'run -- <cmd>', with an absolute path if the program matters")
+                exec_idx = behind
+                continue
         break
     exec_argv = raw_tokens[exec_idx:]
 
     suite_cwd, env_overrides, unwrapped = _peel_env_and_wrappers(raw_tokens, eff_cwd)
     if not unwrapped or not exec_argv:
         raise ValueError("UNSAFE_FINAL_GATE_SHELL: missing executable command")
-    cmd0 = Path(unwrapped[0]).name
-    if cmd0 in SHELL_BINARIES or cmd0 in ("eval", "exec", "source", "."):
-        raise ValueError(
-            f"UNSAFE_FINAL_GATE_SHELL: invoking shell '{cmd0}' in final-gate is forbidden so exit codes cannot be masked; pass the test command directly via 'run -- <cmd>'"
-        )
+    for cmd0 in (Path(exec_argv[0]).name, Path(_executable_words(unwrapped)[0]).name):
+        if cmd0 in SHELL_BINARIES or cmd0 in ("eval", "exec", "source", "."):
+            raise ValueError(
+                f"UNSAFE_FINAL_GATE_SHELL: invoking shell '{cmd0}' in final-gate is forbidden so exit codes cannot be masked; pass the test command directly via 'run -- <cmd>'"
+            )
     return {
+        "segment": segment,
         "cwd": suite_cwd,
         "env_overrides": env_overrides,
         "argv": unwrapped,
@@ -851,57 +871,126 @@ def _safe_split_tokens(segment):
         return segment.split()
 
 
-def _strip_redirections(tokens):
-    out = []
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok in (">", ">>", "2>", "2>>", "&>", "1>", "<", "2>&1"):
-            if tok != "2>&1":
-                i += 2
-            else:
-                i += 1
+# A redirection with its file descriptor, the start of a process substitution, and the pieces of a shell text that are
+# neither in double quotes nor a nested part.
+_REDIRECTION_RE = re.compile(r"&>>?|(\d*)(?:<<<|<<-?|<>|[<>]&-?|>>?\|?|<)")
+_PROCESS_RE = re.compile(r"\d*[<>]\(|=\(")
+_PIECE_RE = re.compile(r"""\\.|'[^']*'|[ \t\r\n]+|\d+|[^ \t\r\n\d\\'"`$<>&]+|.""", re.DOTALL)
+
+# The newline of a line continuation at the end is already gone.
+_CONTINUATION_RE = re.compile(r"\\(?:\n|$)|(\\.)", re.DOTALL)
+
+
+def _double_quoted(text, index):
+    """The index behind the string in double quotes at `index`, and its value. A nested part stays as it is written."""
+    value, end = "", index + 1
+    while end < len(text) and text[end] != '"':
+        start, end = end, _nested_end(text, end)
+        if end == start:
+            end += 2 if text[start] == "\\" else 1
+        piece = text[start:end]
+        value += {"\\\n": "", '\\"': '"', "\\\\": "\\", "\\$": "$", "\\`": "`"}.get(piece, piece)
+    return (end + 1, value) if end < len(text) else (index + 1, '"')
+
+
+def _read_shell(segment):
+    """The text of a segment without what only the shell reads, its words, and whether it has a redirection.
+
+    Every reader of a command text uses these words. A nested part, which is `$(...)`, `$((...))`, backticks, `<(...)`,
+    `>(...)` or `=(...)`, is one word with all that is attached to it, so its inner words are never arguments of the
+    outer command. Line continuations go. Digits are a file descriptor only if a word starts with them. A process
+    substitution that is the target of a redirection goes with it. `<<` loses only what is attached, because another
+    function reads its content."""
+    out, words, index, state, is_redirected = [], [], 0, "blank", False
+    comments = _comments(segment)
+    while index < len(segment):
+        # The comment behind any other command is still read, so that no tier outside of heavy builds changes.
+        end = comments.get(index)
+        if end and _runs_xcodebuild(_executable_words(_strip_shell_grammar(words))):
+            index = end
             continue
-        if re.match(r"^(?:[0-9]*>>?|[0-9]*<|&>)", tok):
-            i += 1
+        operator = _REDIRECTION_RE.match(segment, index)
+        process = _PROCESS_RE.match(segment, index)
+        # `=(...)` is one only in zsh and at the start of a word.
+        is_process = bool(process) and (process[0] != "=(" or state == "blank")
+        is_redirected = is_redirected or bool(operator) or is_process
+        if operator and not is_process and (state in ("blank", "closed") or not operator[1]):
+            is_attached = operator[0].strip("0123456789-") == "<<"
+            state = "target" if is_attached else "closed" if operator[0].endswith("&-") else "operator"
+            index = operator.end()
             continue
-        out.append(tok)
-        i += 1
-    return out
+        # In zsh, `>>(...)` is `>` with a process substitution, so the bracket behind an operator counts too.
+        is_process = is_process or segment[index] == "(" and state in ("operator", "target")
+        end = _skip_balanced_parens(segment, segment.index("(", index)) if is_process else _nested_end(segment, index)
+        if end > index:
+            piece = value = segment[index:end]
+            if not is_process and not piece.startswith("$(("):
+                cut = 2 if piece[0] == "$" else 1
+                piece = piece[:cut] + _read_shell(piece[cut:-1])[0] + piece[-1]
+        elif segment[index] == '"':
+            end, value = _double_quoted(segment, index)
+            piece = _CONTINUATION_RE.sub(r"\1", segment[index:end])
+        else:
+            end = _PIECE_RE.match(segment, index).end()
+            piece = value = segment[index:end]
+            if piece[0] == "\\":
+                piece = _CONTINUATION_RE.sub(r"\1", piece)
+                value = piece[1:]
+            elif piece[0] == "'" and len(piece) > 1:
+                value = piece[1:-1]
+        index = end
+        if not piece.strip(" \t\r\n"):  # Shells split at no other blank, such as a no-break space.
+            state = "blank" if piece and state != "operator" else state
+        elif state in ("operator", "target"):
+            state = "target"
+        elif state == "word":
+            out[-1] += piece
+            words[-1] += value
+        else:
+            out.append(piece)
+            words.append(value)
+            state = "word"
+    return " ".join(out), words, is_redirected
 
 
 def _strip_shell_grammar(tokens):
-    """Strip leading compound shell keywords/braces (!, {, if, then, do, ...) and trailing }/fi/done."""
+    """Strip leading shell keywords and braces (!, {, if, then, fi, done, ...) and the `}` that ends a zsh group.
+
+    `fi` and `done` are keywords only in the place of a command, so elsewhere they are arguments."""
     out = list(tokens)
+    is_group = False
     while out:
-        if out[0] in SHELL_GRAMMAR_PREFIXES:
+        if out[0] in SHELL_GRAMMAR_PREFIXES or out[0] in SHELL_GRAMMAR_SUFFIXES:
             out.pop(0)
-            continue
-        if out[0].startswith("{") and len(out[0]) > 1:
-            out[0] = out[0][1:]
-            continue
-        break
-    while out:
-        if out[-1] in SHELL_GRAMMAR_SUFFIXES:
-            out.pop()
-            continue
-        if out[-1].endswith("}") and len(out[-1]) > 1 and "${" not in out[-1]:
-            out[-1] = out[-1][:-1]
-            continue
-        break
-    return out
-
-
-def _join_substitutions(tokens):
-    """Undo the split of an unquoted `$(a b)` or of backticks, so that it stays one word."""
-    out = []
-    for token in tokens:
-        last = out[-1] if out else ""
-        if ("$(" in last and last.count("(") > last.count(")")) or last.count("`") % 2:
-            out[-1] = f"{last} {token}"
+        elif out[0].startswith("{") and len(out[0]) > 1:
+            out[0], is_group = out[0][1:], True
         else:
-            out.append(token)
+            break
+    while out and out[-1] == "}":
+        out.pop()
+    if out and is_group and out[-1].endswith("}") and "${" not in out[-1]:
+        out[-1] = out[-1][:-1]
     return out
+
+
+def _executable_words(tokens):
+    """The words from the executable on, also behind the xcrun options that a suite identity keeps."""
+    words = invocation_error.peel_command_wrappers(["xcrun", *tokens], peel_xcrun_exec_flags=True)[2]
+    return _strip_shell_grammar(words) or list(tokens)
+
+
+def _runs_xcodebuild(words):
+    return bool(words) and os.path.basename(words[0]).lower() == "xcodebuild"
+
+
+def _working_directory(start, tokens):
+    """Where `git -C`, `make -C` or `pnpm --dir` works. A suite key keeps the start directory, like a managed run."""
+    words = _executable_words(tokens)
+    if words and Path(words[0]).name in ("git", "make", "pnpm"):
+        for option, value in zip(words[1:], words[2:]):
+            if option in ("-C", "--dir") and not _NESTED_RE.search(value):
+                return (start / Path(value).expanduser()).resolve()
+    return start
 
 
 def _literal_path(word, base):
@@ -956,7 +1045,7 @@ class PushTrace:
 
     def segment(self, segment):
         """Record a push or an exported GIT_DIR. Returns the directory and GIT_DIR that a nested shell inherits."""
-        tokens = _strip_shell_grammar(_strip_redirections(_join_substitutions(_safe_split_tokens(segment))))
+        tokens = _strip_shell_grammar(_read_shell(segment)[1])
         directory, env, words, aborted = invocation_error.peel_command_wrappers(tokens, cur_cwd=self.directory)
         if directory != self.directory:
             directory = _literal_path(str(directory), None)
@@ -1026,10 +1115,11 @@ class PushTrace:
         return found
 
 
-def expand_commands(command, base_cwd, depth=0, trace=None):
+def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
     """Expand shell command into [(candidate_cwds_tuple, raw_segment, unwrapped_tokens, env_overrides, heredoc_body)] recursively.
 
-    `trace` collects the publication targets and never changes the result."""
+    `trace` collects the publication targets and never changes the result. With `start_dirs`, the directories are those
+    of the suite keys, before `make -C`."""
     if depth > 6 or not command or not command.strip():
         if trace and depth > 6 and "push" in (command or ""):
             trace.unresolved()
@@ -1038,7 +1128,7 @@ def expand_commands(command, base_cwd, depth=0, trace=None):
 
     def nested(text, cwds, inner):
         for i, cand_cwd in enumerate(cwds):
-            results.extend(expand_commands(text, cand_cwd, depth + 1, None if i else inner))
+            results.extend(expand_commands(text, cand_cwd, depth + 1, None if i else inner, True))
 
     cur_cwd = Path(base_cwd).resolve()
     old_cwd = cur_cwd
@@ -1047,6 +1137,7 @@ def expand_commands(command, base_cwd, depth=0, trace=None):
     prev_was_cd = False
 
     stripped_cmd, hd_bodies = _strip_heredocs_with_bodies(command)
+    has_comments = _names_xcodebuild(stripped_cmd)
     hd_idx = 0
 
     for seg, is_sub, sep_before, sep_after, _ in split_shell_segments_with_ops(stripped_cmd, _heredocs_stripped=True):
@@ -1061,11 +1152,11 @@ def expand_commands(command, base_cwd, depth=0, trace=None):
             seg_hd_body = "\n".join(hd_bodies[hd_idx : hd_idx + seg_hd_cnt])
             hd_idx += seg_hd_cnt
 
-        for sub in _extract_command_substitutions(seg):
+        for sub in _extract_command_substitutions(seg, has_comments):
             nested(sub, possible_cwds, trace and trace.enter())
 
-        tokens = _strip_shell_grammar(_strip_redirections(_safe_split_tokens(seg)))
-        if not tokens:
+        tokens = _strip_shell_grammar(_read_shell(seg)[1])
+        if not tokens or has_comments and tokens[0].startswith("#"):
             prev_was_cd = False
             continue
         if trace and tokens[0] in ("cd", "pushd", "popd"):
@@ -1089,7 +1180,8 @@ def expand_commands(command, base_cwd, depth=0, trace=None):
                     cur_cwd = (cand if cand.is_absolute() else (prev_cwd / cand)).resolve()
             possible_cwds = list(dict.fromkeys([cur_cwd, prev_cwd]))
             results.append((tuple(possible_cwds), seg, tokens, {}, ""))
-            prev_was_cd = True
+            # Only the shell knows what a nested part prints, so the directory before it stays a candidate.
+            prev_was_cd = not any(_NESTED_RE.search(token) for token in tokens)
             continue
 
         if tokens[0] == "popd":
@@ -1121,27 +1213,21 @@ def expand_commands(command, base_cwd, depth=0, trace=None):
         if not unwrapped:
             continue
 
-        # Track git -C / make -C / pnpm -C directory hints.
-        first_base = Path(unwrapped[0]).name
-        if first_base in ("git", "make", "pnpm") and len(unwrapped) >= 3:
-            for k in range(1, len(unwrapped) - 1):
-                if unwrapped[k] in ("-C", "--dir"):
-                    cand = Path(unwrapped[k + 1]).expanduser()
-                    seg_cwds = [(cand if cand.is_absolute() else (c / cand)).resolve() for c in seg_cwds]
-                    break
+        executed = _executable_words(unwrapped)
+        first_base = Path(executed[0]).name
 
         # Recursively expand sh/bash/zsh -c "..." (or stdin heredoc) and eval "..."
         if first_base in SHELL_BINARIES:
             c_idx = None
-            for k in range(1, len(unwrapped)):
-                arg = unwrapped[k]
+            for k in range(1, len(executed)):
+                arg = executed[k]
                 if arg == "--":
                     break
                 if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
                     c_idx = k
                     break
-            if c_idx is not None and c_idx + 1 < len(unwrapped):
-                inner = unwrapped[c_idx + 1]
+            if c_idx is not None and c_idx + 1 < len(executed):
+                inner = executed[c_idx + 1]
                 nested(inner, seg_cwds, trace and trace.enter(here))
                 if "t3-workflow-state.json" in seg:
                     results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, ""))
@@ -1151,13 +1237,16 @@ def expand_commands(command, base_cwd, depth=0, trace=None):
                 if "t3-workflow-state.json" in seg:
                     results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, ""))
                 continue
-        if first_base == "eval" and len(unwrapped) > 1:
-            inner = " ".join(unwrapped[1:])
+        if first_base == "eval" and len(executed) > 1:
+            inner = " ".join(executed[1:])
             nested(inner, seg_cwds, trace and trace.enter(here))
             continue
 
         results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, seg_hd_body))
-    return results
+    if start_dirs:
+        return results
+    return [(tuple(dict.fromkeys(_working_directory(start, tokens) for start in starts)), seg, tokens, *rest)
+            for starts, seg, tokens, *rest in results]
 
 
 def _is_wildcard_filter(val):
@@ -1205,7 +1294,11 @@ def _classify_xcodebuild(tokens, policy):
                 only_targets.append(val)
             i += 1
         i += 1
+    return _xcodebuild_test_scope(only_targets, policy)
 
+
+def _xcodebuild_test_scope(only_targets, policy):
+    """The classification of an xcodebuild test by the values of its -only-testing options."""
     if not only_targets:
         return (
             "repo-wide",
@@ -1669,37 +1762,54 @@ def _count_flag_targets(tokens, flags):
     return count
 
 
-def classify_segment(raw_segment, tokens, policy):
-    """Classify one unwrapped command segment into (tier, framework, target_count, hint)."""
+def _is_managed_cli(tokens):
+    cmd0 = Path(tokens[0]).name
+    if cmd0 == HOOK_MARKER:
+        return True
+    if not invocation_error.is_python_executable(cmd0):
+        return False
+    kind, target, _ = invocation_error.parse_python_invocation(tokens[1:])
+    return bool(kind == "script" and target and Path(target).name == HOOK_MARKER)
+
+
+def classify_segment(raw_segment, tokens, policy, more_texts=()):
+    """Classify one unwrapped command segment into (tier, framework, target_count, hint).
+
+    A policy pattern matches the segment, the joined tokens or one of `more_texts`. The detectors read only the tokens."""
     if not tokens:
         return "non-test", "none", 0, ""
-    joined = " ".join(tokens)
+    texts = (raw_segment, " ".join(tokens), *more_texts)
+
+    def matches(pattern):
+        return any(re.search(pattern, text) for text in texts)
 
     # 1. Explicit policy overrides first.
     for pat in policy["allowCommands"]:
-        if re.search(pat, raw_segment) or re.search(pat, joined):
+        if matches(pat):
             return "non-test", "policy-allow", 0, ""
     for pat in policy["repoWidePatterns"]:
-        if re.search(pat, raw_segment) or re.search(pat, joined):
+        if matches(pat):
             return "repo-wide", "policy-repo-wide", 0, "Matched repoWidePatterns in test policy; use focused test arguments."
     for pat in policy["taskFullPatterns"]:
-        if re.search(pat, raw_segment) or re.search(pat, joined):
+        if matches(pat):
             return "task-full", "policy-task-full", 0, "Matched taskFullPatterns in test policy; allowed only in final-gate."
     for pat in policy["focusedPatterns"]:
-        if re.search(pat, raw_segment) or re.search(pat, joined):
+        if matches(pat):
             return "focused", "policy-focused", 1, ""
 
     # 2. Project-configured custom runners.
     for runner in policy["customRunners"]:
-        if re.search(runner["commandPattern"], joined) or re.search(runner["commandPattern"], raw_segment):
+        if matches(runner["commandPattern"]):
             rname = f"custom:{runner['name']}"
-            if runner.get("repoWideFlags") and _count_flag_targets(tokens[1:], runner["repoWideFlags"]) > 0:
+            # The suite identity keeps the options of xcrun, so the first token can be a flag.
+            args = tokens if tokens[0].startswith("-") else tokens[1:]
+            if runner.get("repoWideFlags") and _count_flag_targets(args, runner["repoWideFlags"]) > 0:
                 return "repo-wide", rname, 0, f"Custom runner {runner['name']} invoked with repo-wide flag."
-            if runner.get("taskFullFlags") and _count_flag_targets(tokens[1:], runner["taskFullFlags"]) > 0:
+            if runner.get("taskFullFlags") and _count_flag_targets(args, runner["taskFullFlags"]) > 0:
                 return "task-full", rname, 0, f"Custom runner {runner['name']} invoked in task-full mode."
             focus_flags = runner.get("focusFlags") or []
             if focus_flags:
-                cnt = _count_flag_targets(tokens[1:], focus_flags)
+                cnt = _count_flag_targets(args, focus_flags)
                 if cnt > 0:
                     if cnt <= policy["maxFocusedTargets"]:
                         return "focused", rname, cnt, ""
@@ -1717,12 +1827,8 @@ def classify_segment(raw_segment, tokens, policy):
     cmd0 = Path(tokens[0]).name
 
     # Never classify Yoyo's own test-gate wrapper invocation as a raw test (exact script position only).
-    if cmd0 == "t3-test-gate.py":
+    if _is_managed_cli(tokens):
         return "non-test", "t3-test-gate", 0, ""
-    if invocation_error.is_python_executable(cmd0):
-        py_kind, py_target, py_args = invocation_error.parse_python_invocation(tokens[1:])
-        if py_kind == "script" and py_target and Path(py_target).name == "t3-test-gate.py":
-            return "non-test", "t3-test-gate", 0, ""
 
     if cmd0 == "xcodebuild":
         return _classify_xcodebuild(tokens, policy)
@@ -1976,6 +2082,105 @@ def classify_segment(raw_segment, tokens, policy):
         return "focused", "test-script", 1, ""
 
     return "non-test", "none", 0, ""
+
+
+# `tier` is the admission tier. `evidence_kind` tells what a pass of the command proves.
+Decision = namedtuple("Decision", "tier framework target_count hint heavy_reason evidence_kind")
+
+
+def _command_text(raw_segment):
+    """The text of the command that a segment runs, without what only the shell reads, and whether that was a redirection."""
+    text, _, is_redirected = _read_shell(raw_segment)
+    return _OUTER_GRAMMAR_RE.sub("", text), is_redirected
+
+
+def decide_segment(raw_segment, tokens, policy):
+    """The one decision about a command for hook, check, run, unlock, failure capture and correction."""
+    (text, is_redirected), words = _command_text(raw_segment), _executable_words(tokens)
+    # A pattern can also be written for the words that shlex makes of a nested part or a line continuation.
+    split = invocation_error.peel_command_wrappers(_strip_shell_grammar(_safe_split_tokens(raw_segment)))[2]
+    written = (raw_segment, " ".join(split))
+    tier, framework, count, hint = classify_segment(text, tokens, policy, written)
+    decided = Decision(tier, framework, count, hint, None, VERIFICATION)
+    # `run` decides about its inner command itself, so a pattern must not match that text here.
+    if not tokens or _is_managed_cli(words):
+        return decided
+    # Only these commands can be heavy. The others end here, without the module.
+    if not (_runs_xcodebuild(words) or policy.get("heavyBuildPatterns") or policy.get("releaseBuildPatterns")):
+        return decided
+    from policy import heavy_build
+    heavy = heavy_build.recognize(text, words, policy)
+    if heavy.reason is None:
+        return decided
+    joined = " ".join(tokens)
+    tier, framework, count, hint = classify_segment(text, words, policy, (*written, joined))
+    # The flags of a custom runner can stand in front of the executable. A detector is no reason for the higher tier,
+    # because it takes the value of an option for an action.
+    if (decided.framework.startswith("custom:") and framework != "policy-allow"
+            and TIER_RANK[decided.tier] > TIER_RANK[tier]):
+        tier, framework, count, hint = decided[:4]
+    # A tier pattern is no proof of a test, and neither is a file name that only contains the word.
+    plain = dict(policy, allowCommands=[], repoWidePatterns=[], taskFullPatterns=[], focusedPatterns=[])
+    # The name of a log is no proof either, and a managed run of the same command would not see it.
+    detected, detector, _, _ = classify_segment(text, words, plain, (joined,) if is_redirected else (*written, joined))
+    is_test = detected != "non-test" and detector != "test-script"
+    if heavy.xcode:
+        # The detector above also takes the value of an option for an action.
+        is_test = heavy.xcode.is_test or is_test and detector.startswith("custom:")
+        if not framework.startswith(("policy-", "custom:")):
+            tier, framework, count, hint = (_xcodebuild_test_scope(heavy.xcode.only_testing, policy)
+                                            if heavy.xcode.is_test else ("non-test", "xcodebuild", 0, ""))
+    # A trusted allowCommands entry keeps its result for every role.
+    if framework != "policy-allow" and TIER_RANK[tier] < TIER_RANK["task-full"]:
+        tier = "task-full"
+    return Decision(tier, framework, count, hint, heavy.reason,
+                    VERIFICATION if is_test else BUILD)
+
+
+def read_command(command, cwd, ctx, option=None):
+    """What a command text runs, as (suite key, tier, evidence kind). It does not ask how the command can be started.
+
+    The key is the one of a managed run of the same command. A text without one clear command gives its raw hash and
+    no tier, or an error that names `option` when the caller needs one command."""
+    found = []
+    for starts, segment, tokens, env, _ in expand_commands(command, cwd, start_dirs=True):
+        if tokens[0] in ("cd", "pushd", "popd"):
+            continue
+        decision = decide_segment(segment, tokens, ctx["policy"])
+        found.append((suite_identity_hash(starts[0], ctx["info"]["worktreeRoot"], tokens, env), decision.tier, decision.evidence_kind))
+    full = [row for row in found if TIER_RANK[row[1]] >= TIER_RANK["task-full"]]
+    if len(full or found) == 1:
+        return (full or found)[0]
+    require(option is None, f"AMBIGUOUS_COMMAND: {option} must name one command, and this text has {len(full or found)} "
+                            "that count. Pass only the test or build that you mean, without the others")
+    is_build = full and all(row[2] == BUILD for row in full)
+    return command_hash(command), None, BUILD if is_build else VERIFICATION
+
+
+def _managed_arguments(raw_segment, suite_key, root, cwd, start):
+    """What `run` needs to start exactly this suite from `cwd`, or a placeholder if no such line is certain."""
+    text, _ = _command_text(raw_segment)
+    # What the shell still expands would be quoted below. In double quotes, that is only `$` and a backtick.
+    unquoted = re.sub(r"""\\.|'[^']*'|"((?:\\.|[^"\\])*)\"""", lambda found: re.sub(r"\\.|[^$`]", "", found[1] or ""), text)
+    words = _strip_shell_grammar(_read_shell(raw_segment)[1])
+    for directory in () if re.search(r"""[$`*?\[~{(#'"]""", unquoted) else (cwd, start):
+        try:
+            spec = parse_final_gate_invocation(None, words, directory)
+        except ValueError:
+            break
+        if suite_identity_hash(spec["cwd"], root, spec["argv"], spec["env_overrides"]) == suite_key:
+            option = "" if directory == cwd else f"--cwd {shlex.quote(str(directory))} "
+            return f"{option}-- {shlex.join(words)}"
+    return "-- <the same command>"
+
+
+def _heavy_hint(arguments, tier):
+    wide = " --allow-repo-wide" if tier == "repo-wide" else ""
+    script = f'python3 -B "{ROOT / "scripts" / HOOK_MARKER}"'
+    return (f"after convergence: {script} unlock-final --purpose <purpose>{wide} --reason '...', then "
+            f"{script} run {arguments}. For one build before that: "
+            f"{script} grant-override{wide} --reason '...', then the same run. "
+            "A build that is always free needs an allowCommands entry in the trusted test policy.")
 
 
 def classify_command(command, cwd, policy):
@@ -2267,6 +2472,7 @@ def _strip_unquoted_shell_comments(text):
 
 def _segment_mutates_state_file(raw_seg, tokens, *, heredoc_body="", seg_cwd=None, state_file=None):
     """Return True iff raw_seg/tokens performs an output redirection or mutating operation targeting t3-workflow-state.json."""
+    # `_read_shell` removes redirections, and here they are what counts, also those in a nested part.
     try:
         lexer = shlex.shlex(_strip_unquoted_shell_comments(raw_seg), posix=True, punctuation_chars="><|&")
         lexer.whitespace_split = True
@@ -2370,7 +2576,7 @@ def _segment_mutates_state_file(raw_seg, tokens, *, heredoc_body="", seg_cwd=Non
         for line in heredoc_body.splitlines():
             line_s = line.strip()
             if line_s and "t3-workflow-state.json" in line_s:
-                ltoks = _strip_shell_grammar(_strip_redirections(_safe_split_tokens(line_s)))
+                ltoks = _strip_shell_grammar(_read_shell(line_s)[1])
                 if _segment_mutates_state_file(line_s, ltoks):
                     return True
     return False
@@ -2426,19 +2632,26 @@ def _lease_valid(tg, head_sha):
     return True, lease
 
 
-def _already_verified(tg, head_sha, tier, suite_key=None, *, target_command_suite_key=None, target_command_tier=None):
+def _already_verified(tg, head_sha, tier, suite_key=None, *, target_command_suite_key=None, target_command_tier=None,
+                      evidence_kind=VERIFICATION):
     """Per-(HEAD, canonical suiteKey) dedup with I-26 unified failure-obligation bypass.
     Delegates directly to resolve_unsatisfied_obligations so unrelated repo-wide passes never block
-    re-running a suite that satisfies an unsatisfied failure obligation on current HEAD.
+    re-running a suite that satisfies an unsatisfied failure obligation on current HEAD. An obligation that a pass of
+    this kind cannot settle is no reason to repeat it.
     """
+    from policy import build_evidence
     from policy.invocation_error import needs_repo_wide_unlock, suite_satisfies_unsatisfied_obligation
 
-    if suite_key and suite_satisfies_unsatisfied_obligation(tg, head_sha, suite_key):
+    if suite_key and suite_satisfies_unsatisfied_obligation(tg, head_sha, suite_key, evidence_kind):
         return None
     if not suite_key and tier == "repo-wide" and needs_repo_wide_unlock(
-        tg, head_sha, target_suite_key=target_command_suite_key, target_tier=target_command_tier
+        tg, head_sha, evidence_kind, target_suite_key=target_command_suite_key, target_tier=target_command_tier
     ):
         return None
+
+    # Only the same build repeats a build. No other pass stands for it, and it stands for no test.
+    if evidence_kind == BUILD:
+        return build_evidence.passed_build(tg, head_sha, suite_key or target_command_suite_key)
 
     for rec in reversed(tg.get("verifiedFullRuns") or []):
         if rec.get("headSha") != head_sha:
@@ -2450,7 +2663,9 @@ def _already_verified(tg, head_sha, tier, suite_key=None, *, target_command_suit
     return None
 
 
-def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, heredoc_body=""):
+def _evaluate_segment_in_ctx(cwd, start, raw_seg, tokens, ctx, env_overrides=None, heredoc_body=""):
+    """Decide about one segment of a text that starts in `cwd`. The segment itself starts in `start`."""
+    seg_cwd = _working_directory(start, tokens)
     tamper = _detect_segment_tampering(raw_seg, tokens, ctx, heredoc_body=heredoc_body, seg_cwd=seg_cwd)
     state = ctx["state"]
     tg = state["testGate"]
@@ -2474,8 +2689,10 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, 
             "context": ctx,
         }
 
-    tier, fw, cnt, hint = classify_segment(raw_seg, tokens, ctx["policy"])
-    skey = suite_identity_hash(seg_cwd, ctx["info"]["worktreeRoot"], tokens, env_overrides=env_overrides)
+    decision = decide_segment(raw_seg, tokens, ctx["policy"])
+    tier, fw, cnt, hint = decision[:4]
+    heavy = decision.heavy_reason
+    skey = suite_identity_hash(start, ctx["info"]["worktreeRoot"], tokens, env_overrides=env_overrides)
     base_res = {
         "governed": True,
         "role": ctx["role"],
@@ -2486,6 +2703,8 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, 
         "framework": fw,
         "targetCount": cnt,
         "hint": hint,
+        "heavyReason": heavy,
+        "evidenceKind": decision.evidence_kind,
         "matchedSegment": raw_seg,
         "effectiveCwd": str(seg_cwd),
         "suiteKey": skey,
@@ -2495,6 +2714,20 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, 
 
     if tier in ("non-test", "focused"):
         return dict(base_res, allowed=True, code="ALLOWED_" + tier.upper().replace("-", "_"), reason="Allowed.")
+
+    if heavy:
+        from policy import heavy_build
+    if ctx["role"] == "child-delegate" and heavy:
+        return dict(
+            base_res,
+            allowed=False,
+            code="CHILD_DELEGATE_FOCUSED_ONLY",
+            reason=(
+                f"'{command_summary(raw_seg)}' is a heavy build ({heavy_build.LABELS[heavy]}). A child delegate worktree "
+                f"({ctx.get('matchedBy', 'delegate')}) cannot run it. Only the host runs heavy builds, once in final-gate."
+            ),
+            hint="Report to the host that this build is needed. Use a Debug build or focused tests here.",
+        )
 
     if ctx["role"] == "child-delegate":
         return dict(
@@ -2523,14 +2756,15 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, 
     lease_ok, lease = _lease_valid(tg, head)
     is_override = bool(lease_ok and lease and lease.get("purpose") == "override")
 
-    prev = _already_verified(tg, head, tier, skey)
+    prev = _already_verified(tg, head, tier, skey, evidence_kind=decision.evidence_kind)
     if prev is not None and not is_override:
         return dict(
             base_res,
             allowed=False,
             code="ALREADY_VERIFIED_FOR_HEAD",
             reason=(
-                f"HEAD {head[:12]} already passed this {prev['tier']} suite at {prev['recordedAt']} "
+                f"HEAD {head[:12]} already passed this {prev['tier']} "
+                f"{'build' if decision.evidence_kind == BUILD else 'suite'} at {prev['recordedAt']} "
                 f"({prev['durationMs']}ms). Reuse existing evidence instead of re-running on unchanged HEAD."
             ),
             hint="Cite the recorded verification evidence for this HEAD, run a different required suite, or commit new changes before re-verifying.",
@@ -2541,6 +2775,18 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, 
         extra = ""
         if tg.get("lease") and tg["lease"].get("headSha") != head:
             extra = f" (previous final-gate lease for {tg['lease']['headSha'][:12]} expired because HEAD moved to {head[:12]})"
+        if heavy:
+            return dict(
+                base_res,
+                allowed=False,
+                code=code,
+                reason=(
+                    f"'{command_summary(raw_seg)}' is a heavy build ({heavy_build.LABELS[heavy]}) and is deferred to final-gate. "
+                    f"It is blocked in stage '{stage}' (scope={effective_scope}, HEAD={head[:12]}){extra}."
+                ),
+                hint=_heavy_hint(_managed_arguments(raw_seg, skey, ctx["info"]["worktreeRoot"], cwd, start), tier)
+                + (f" {hint}" if hint else ""),
+            )
         return dict(
             base_res,
             allowed=False,
@@ -2559,7 +2805,7 @@ def _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=None, 
             allowed=False,
             code="REPO_WIDE_FORBIDDEN_EVEN_IN_FINAL_GATE",
             reason=(
-                f"Unfiltered repo-wide test run ({fw}) is blocked even in final-gate "
+                f"{'Repo-wide heavy build' if heavy else 'Unfiltered repo-wide test run'} ({fw}) is blocked even in final-gate "
                 f"(HEAD={head[:12]}). Final-gate unlocks task-scoped full tests (Red-team + change-affected suites), "
                 "not whole-repository suites, unless explicitly authorized via operator policy or grant-override."
             ),
@@ -2593,18 +2839,19 @@ def _build_segments(command, cwd, places, ctx_for):
 
 
 def _places(expanded, cwd):
-    return list(dict.fromkeys([Path(cwd).resolve(), *(place for entry in expanded for place in entry[0])]))
+    return list(dict.fromkeys([Path(cwd).resolve(), *(_working_directory(start, tokens)
+                                                      for starts, _, tokens, *_ in expanded for start in starts)]))
 
 
 def build_segments(argv, cwd):
     """What the build output observer reads from a process that starts without a shell."""
-    return _build_segments(argv, cwd, _places(expand_commands(shlex.join(argv), cwd), cwd),
+    return _build_segments(argv, cwd, _places(expand_commands(shlex.join(argv), cwd, start_dirs=True), cwd),
                            functools.cache(discover_context))
 
 
 def evaluate_command(command, cwd, trace=None):
     """Evaluate EVERY expanded segment against ALL its candidate worktree contexts."""
-    expanded = expand_commands(command, cwd, trace=trace)
+    expanded = expand_commands(command, cwd, trace=trace, start_dirs=True)
     ctx_cache = {}
 
     def ctx_for(path_obj):
@@ -2628,17 +2875,18 @@ def evaluate_command(command, cwd, trace=None):
     governed_worktrees = []
     full_invocation_count = 0
     any_governed = False
-    for seg_cwds, raw_seg, tokens, env_overrides, heredoc_body in expanded:
+    for starts, raw_seg, tokens, env_overrides, heredoc_body in expanded:
         seg_had_full = False
-        for seg_cwd in seg_cwds:
-            ctx = ctx_for(seg_cwd)
+        for start in starts:
+            ctx = ctx_for(_working_directory(start, tokens))
             if ctx is None:
                 continue
             any_governed = True
             wt_str = str(ctx["info"]["worktreeRoot"])
             if wt_str not in governed_worktrees:
                 governed_worktrees.append(wt_str)
-            res = _evaluate_segment_in_ctx(seg_cwd, raw_seg, tokens, ctx, env_overrides=env_overrides, heredoc_body=heredoc_body)
+            res = _evaluate_segment_in_ctx(Path(cwd).resolve(), start, raw_seg, tokens, ctx, env_overrides=env_overrides,
+                                           heredoc_body=heredoc_body)
             if not res["allowed"]:
                 res["governedWorktrees"] = governed_worktrees
                 res["fullSuiteCount"] = full_invocation_count
@@ -2706,21 +2954,52 @@ class ConflictError(ValueError):
     pass
 
 
-def _save_test_gate_cas(worktree_root, tg, expected_revision):
+class RunGoneError(ValueError):
+    """The activeRun is no longer the run that the caller has started."""
+
+
+class Unchanged:
+    """The result of a transition that has nothing to store."""
+
+    def __init__(self, value):
+        self.value = value
+
+
+LOCK_IS_BUSY = "the state lock is busy"
+
+
+def _run_limited(args, *, cwd, env, seconds):
+    """Run a command and end its whole group at the limit, so that no part of it writes later."""
+    with subprocess.Popen(args, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          start_new_session=True) as proc:
+        try:
+            out, err = proc.communicate(timeout=seconds)
+        except BaseException:
+            # An interrupted communicate() can have reaped the child. Its ID can then belong to another group.
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            raise
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+
+
+def _save_test_gate_cas(worktree_root, tg, expected_revision, seconds=None):
+    """Write `tg` if its revision is still the expected one. `seconds` limits the wait for the lock and the write."""
     script = ROOT / "scripts/t3-workflow-state.sh"
     args = [
         "bash", str(script), "update-test-gate",
         "--expected-revision", str(int(expected_revision)),
         "--json", encode(tg),
     ]
-    proc = subprocess.run(
-        args,
-        cwd=worktree_root,
-        capture_output=True,
-        text=True,
-        timeout=20,
-        env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
-    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    if seconds is None:
+        proc = subprocess.run(args, cwd=worktree_root, capture_output=True, text=True, timeout=20, env=env)
+    else:
+        # The helper needs a moment beside its wait for the lock.
+        env["T3_WF_LOCK_WAIT_MS"] = str(max(0, int(seconds * 1000)))
+        proc = _run_limited(args, cwd=worktree_root, env=env, seconds=max(0.0, seconds) + 0.3)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "update-test-gate failed").strip()
         if "STATE_CONFLICT" in err:
@@ -2740,8 +3019,10 @@ def _require_host_context(cwd):
     return ctx
 
 
-def _mutate_host_test_gate(cwd, mutator):
-    """Execute a read-validate-commit transition with monotonic-revision CAS retries under flock."""
+def _mutate_host_test_gate(cwd, mutator, before_save=None):
+    """Execute a read-validate-commit transition with monotonic-revision CAS retries under flock.
+
+    `before_save` is called before each write."""
     for _ in range(5):
         ctx = _require_host_context(cwd)
         wt = ctx["info"]["worktreeRoot"]
@@ -2750,12 +3031,55 @@ def _mutate_host_test_gate(cwd, mutator):
         expected_rev = int(tg.get("revision", 0))
         tg["revision"] = expected_rev
         result = mutator(ctx, tg)
+        if isinstance(result, Unchanged):
+            return ctx, result.value
+        if before_save:
+            before_save()
         try:
             _save_test_gate_cas(wt, tg, expected_rev)
             return ctx, result
         except ConflictError:
             continue
     raise ValueError("STATE_CONFLICT: concurrent testGate updates exceeded retry limit")
+
+
+def _pause_in_progress():
+    return ValueError("PAUSE_IN_PROGRESS: a report that pauses this task is being written. Wait a moment and retry")
+
+
+def _admit(cwd, evaluate, *, system=None, checkpoint=None):
+    """Write what `evaluate(ctx, tg)` admits. An older run that is its only obstacle is ended first, outside the CAS.
+
+    `evaluate` names that run with Unchanged(OlderRun). It is then asked once more, with the state after the end."""
+    from policy import pause_fence, stale_run
+    notify = checkpoint or (lambda name: None)
+    is_first = True
+    # A resumed task starts nothing before the pause of its last report is finished.
+    pause = pause_fence.finish_pause(_require_host_context(cwd)["info"]["worktreeRoot"], system=system,
+                                     checkpoint=checkpoint)
+    if pause["status"] == "incomplete":
+        raise ValueError(f"CANCELLATION_INCOMPLETE: the pause of this task is not finished: {pause['reason']}. "
+                         "Retry, or end its run with abort-run --kill")
+    if pause["status"] == "held":
+        raise _pause_in_progress()
+
+    def _apply(ctx, tg):
+        nonlocal is_first
+        if tg.get("pause"):
+            raise _pause_in_progress()
+        result = evaluate(ctx, tg)
+        if is_first:
+            is_first = False
+            notify("evaluated")
+        return result
+
+    ctx, result = _mutate_host_test_gate(cwd, _apply, lambda: notify("issue-try"))
+    if isinstance(result, stale_run.OlderRun):
+        stale_run.end_older_run(ctx["info"]["worktreeRoot"], result.run, system=system, checkpoint=checkpoint)
+        _, result = _mutate_host_test_gate(cwd, _apply, lambda: notify("issue-try"))
+        if isinstance(result, stale_run.OlderRun):
+            raise stale_run.run_in_progress(result.run, "it started during this operation, so retry")
+    return result
 
 
 def _require_clean_tree(worktree_root):
@@ -2772,7 +3096,7 @@ def _has_head_code_defect(tg, head):
     return None
 
 
-def _verify_cr_final_gate(ctx, *, cr_base=None):
+def _verify_cr_final_gate(ctx, *, cr_base=None, allow_superseded_run=False):
     cr_script = ROOT.parent / "t3-cr-loop/scripts/t3-cr-state.sh"
     wt = ctx["info"]["worktreeRoot"]
     branch = ctx["info"]["branch"]
@@ -2788,7 +3112,8 @@ def _verify_cr_final_gate(ctx, *, cr_base=None):
     base = cr_base or ctx["state"]["taskMeta"].get("baseRef") or ctx["state"]["taskMeta"].get("targetBranch")
     require(bool(base), "stage3-final unlock requires --base or taskMeta.baseRef when CR state is active")
     proc = subprocess.run(
-        ["bash", str(cr_script), "verify-final-gate", "--base", base, "--head", ctx["info"]["head"]],
+        ["bash", str(cr_script), "verify-final-gate", "--base", base, "--head", ctx["info"]["head"],
+         *(["--allow-superseded-run"] if allow_superseded_run else [])],
         cwd=wt,
         capture_output=True,
         text=True,
@@ -2801,7 +3126,9 @@ def _verify_cr_final_gate(ctx, *, cr_base=None):
     )
 
 
-def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl_seconds=0, cr_base=None, target_command=None):
+def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl_seconds=0, cr_base=None, target_command=None,
+                 system=None, checkpoint=None):
+    from policy import stale_run
     require(purpose in ("stage3-final", "stage2-final", "direct-final", "standard-final"), "invalid unlock purpose")
     require(isinstance(reason, str) and reason.strip(), "non-empty --reason is required")
     require(type(max_runs) is int and 1 <= max_runs <= 10, "--max-runs must be 1..10")
@@ -2819,9 +3146,8 @@ def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl
                 f"cannot unlock final-gate while stage is '{stage}'")
         require(tg["pendingFailureDiagnosis"] is None,
                 "PENDING_FAILURE_DIAGNOSIS_REQUIRED: record root cause via record-failure-cause before re-unlocking")
-        existing_ar = tg.get("activeRun")
-        if _active_run_is_alive(existing_ar):
-            raise ValueError(f"RUN_ALREADY_IN_PROGRESS: active run {existing_ar['runId']} is still alive")
+        # The CR gate refuses every recorded run, so its unlock also clears an older one that has no process left.
+        older = stale_run.older_run(tg.get("activeRun"), head, keeps_dead=purpose != "stage3-final", system=system)
         _require_clean_tree(wt)
 
         defect = _has_head_code_defect(tg, head)
@@ -2838,23 +3164,24 @@ def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl
             )
             tgt_skey = None
             tgt_tier = None
+            tgt_kind = VERIFICATION
             if isinstance(target_command, str) and target_command.strip():
-                tspec = parse_final_gate_invocation(target_command, None, cwd)
-                tgt_skey = suite_identity_hash(tspec["cwd"], wt, tspec["argv"], env_overrides=tspec["env_overrides"])
-                tgt_tier, _, _, _ = classify_segment(target_command, tspec["argv"], ctx["policy"])
+                tgt_skey, tgt_tier, tgt_kind = read_command(target_command, cwd, ctx, "--target-command")
             prev_rw = _already_verified(
-                tg, head, "repo-wide", target_command_suite_key=tgt_skey, target_command_tier=tgt_tier
+                tg, head, "repo-wide", target_command_suite_key=tgt_skey, target_command_tier=tgt_tier,
+                evidence_kind=tgt_kind,
             )
             if prev_rw is not None:
                 raise ValueError(
                     f"ALREADY_VERIFIED_FOR_HEAD: HEAD {head[:12]} already passed repo-wide at {prev_rw['recordedAt']}"
+                    + ("" if tgt_skey else ". For a different build, name it with --target-command '<command>'")
                 )
 
         active_delegates = [d for d in (ow.get("allDelegates") or []) if d.get("terminalState") == "active"]
         if purpose == "stage3-final":
             require(stage == "stage3-cr-pr",
                     f"stage3-final unlock requires stage3-cr-pr (got {stage})")
-            _verify_cr_final_gate(ctx, cr_base=cr_base)
+            _verify_cr_final_gate(ctx, cr_base=cr_base, allow_superseded_run=older is not None)
         elif purpose == "stage2-final":
             require(stage in ("stage2-implementing", "stage2-calibrated"),
                     f"stage2-final unlock requires stage2-implementing or stage2-calibrated (got {stage})")
@@ -2873,6 +3200,8 @@ def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl
             require(bool(meta.get("implementationAuthorized")), "implementationAuthorized must be true for standard-final")
             require(not active_delegates, f"cannot unlock standard-final while {len(active_delegates)} active delegate(s) remain")
             require(ms.get("activeMergeIntent") is None, "cannot unlock standard-final while activeMergeIntent is open")
+        if older:
+            return Unchanged(older)
 
         issued = datetime.now(timezone.utc)
         expires = (issued + timedelta(seconds=ttl_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ") if ttl_seconds > 0 else ""
@@ -2885,16 +3214,18 @@ def unlock_final(cwd, *, purpose, reason, allow_repo_wide=False, max_runs=4, ttl
             "reason": reason.strip(),
             "issuedAt": issued.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "expiresAt": expires,
+            "issuedRevision": tg["revision"] + 1,
         }
         return {"unlocked": True, "head": head, "scope": "final-gate", "lease": tg["lease"]}
 
-    _, res = _mutate_host_test_gate(cwd, _apply)
-    return res
+    return _admit(cwd, _apply, system=system, checkpoint=checkpoint)
 
 
-def grant_override(cwd, *, reason, allow_repo_wide=False, allow_planning_baseline=False, runs=1, ttl_seconds=1800):
+def grant_override(cwd, *, reason, allow_repo_wide=False, allow_planning_baseline=False, runs=1, ttl_seconds=1800,
+                   system=None, checkpoint=None):
     require(isinstance(reason, str) and reason.strip(), "non-empty --reason is required for override")
     require(type(runs) is int and 1 <= runs <= 5, "override runs must be 1..5")
+    from policy import stale_run
 
     def _apply(ctx, tg):
         head = ctx["info"]["head"]
@@ -2917,6 +3248,9 @@ def grant_override(cwd, *, reason, allow_repo_wide=False, allow_planning_baselin
                 f"CODE_DEFECT_REQUIRES_NEW_HEAD: failure on HEAD {head[:12]} was diagnosed as "
                 f"'{defect['causeCategory']}'; commit a fix on a new HEAD before granting override"
             )
+        older = stale_run.older_run(tg.get("activeRun"), head, refuses_same_state=False, system=system)
+        if older:
+            return Unchanged(older)
         issued = datetime.now(timezone.utc)
         expires = (issued + timedelta(seconds=ttl_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ") if ttl_seconds > 0 else ""
         tg["scope"] = "final-gate"
@@ -2928,6 +3262,7 @@ def grant_override(cwd, *, reason, allow_repo_wide=False, allow_planning_baselin
             "reason": reason.strip(),
             "issuedAt": issued.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "expiresAt": expires,
+            "issuedRevision": tg["revision"] + 1,
         }
         tg["overrides"].append({
             "headSha": head,
@@ -2937,16 +3272,21 @@ def grant_override(cwd, *, reason, allow_repo_wide=False, allow_planning_baselin
         })
         return {"overrideGranted": True, "head": head, "lease": tg["lease"]}
 
-    _, res = _mutate_host_test_gate(cwd, _apply)
-    return res
+    return _admit(cwd, _apply, system=system, checkpoint=checkpoint)
 
 
-def claim_active_run(cwd, *, command, tier, suite_key, pid=None, pgid=0, expected_stage=None):
-    """Internal atomic activeRun claim under flock. Never replaces a live process/process-group."""
+def claim_active_run(cwd, *, command, tier, suite_key, pid=None, pgid=0, expected_stage=None,
+                     evidence_kind=VERIFICATION, system=None, checkpoint=None):
+    """Internal atomic activeRun claim under flock. A live run of this HEAD refuses, one of another HEAD is ended first."""
+    from policy import process_identity, stale_run
     require(tier in TIERS, "invalid run tier")
     owner_pid = int(pid) if pid is not None else os.getpid()
     require(owner_pid > 0, "valid pid required")
     owner_pgid = max(0, int(pgid or 0))
+    system = system or process_identity.SYSTEM
+    # A group of another parent gets no identity, so no process ever signals it.
+    identities = {"runnerStart": system.start_identity(owner_pid),
+                  "groupStart": process_identity.child_group_identity(owner_pgid, system=system) if owner_pgid else None}
 
     def _apply(ctx, tg):
         wt = ctx["info"]["worktreeRoot"]
@@ -2959,20 +3299,18 @@ def claim_active_run(cwd, *, command, tier, suite_key, pid=None, pgid=0, expecte
         require(lease_ok, "no active valid final-gate lease for current HEAD")
         require(tg["pendingFailureDiagnosis"] is None, "PENDING_FAILURE_DIAGNOSIS_REQUIRED")
 
-        existing = tg.get("activeRun")
-        if _active_run_is_alive(existing):
-            raise ValueError(
-                f"RUN_ALREADY_IN_PROGRESS: active run {existing['runId']} (pid={existing.get('pid')}, pgid={existing.get('pgid', 0)}) is still running on HEAD {existing['headSha'][:12]}"
-            )
+        older = stale_run.older_run(tg.get("activeRun"), head, system=system)
 
         cmd_h = command_hash(command)
         is_override = lease.get("purpose") == "override"
         if tier in ("task-full", "repo-wide") and not is_override:
-            prev = _already_verified(tg, head, tier, suite_key)
+            prev = _already_verified(tg, head, tier, suite_key, evidence_kind=evidence_kind)
             if prev is not None:
                 raise ValueError(
                     f"ALREADY_VERIFIED_FOR_HEAD: HEAD {head[:12]} already passed this {prev['tier']} suite at {prev['recordedAt']}"
                 )
+        if older:
+            return Unchanged(older)
 
         run_id = str(uuid4())
         tg["activeRun"] = {
@@ -2986,72 +3324,113 @@ def claim_active_run(cwd, *, command, tier, suite_key, pid=None, pgid=0, expecte
             "commandHash": cmd_h,
             "commandSummary": command_summary(command),
             "startedAt": now_utc(),
+            **{key: value for key, value in identities.items() if value},
         }
+        if "issuedRevision" in lease:
+            tg["activeRun"]["issuedRevision"] = lease["issuedRevision"]
         return {"claimed": True, "runId": run_id, "pid": owner_pid, "pgid": owner_pgid, "headSha": head, "treeHash": tree_hash, "suiteKey": suite_key}
 
-    _, res = _mutate_host_test_gate(cwd, _apply)
-    return res
+    return _admit(cwd, _apply, system=system, checkpoint=checkpoint)
 
 
-def update_active_run_pgid(cwd, *, run_id, pgid):
-    """Attach the spawned child process-group ID (start_new_session=True) to the activeRun record."""
+def update_active_run_pgid(cwd, *, run_id, pgid, system=None, before_save=None):
+    """Attach the process group of the waiting launcher to the activeRun. Without True, the command must not start."""
+    from policy import process_identity
     if not isinstance(pgid, int) or pgid <= 0:
-        return
+        return False
+    # Without an identity the run is allowed, and no other process ever signals it.
+    identity = process_identity.child_group_identity(pgid, system=system)
+
     def _apply(ctx, tg):
         ar = tg.get("activeRun")
-        if isinstance(ar, dict) and ar.get("runId") == run_id:
-            ar["pgid"] = pgid
+        if not isinstance(ar, dict) or ar.get("runId") != run_id:
+            return Unchanged(False)
+        ar["pgid"] = pgid
+        if identity:
+            ar["groupStart"] = identity
         return True
+
+    try:
+        return _mutate_host_test_gate(cwd, _apply, before_save)[1]
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def release_unstarted_run(cwd, *, run_id):
+    """Remove the claim of a run whose command never started. The lease and its count stay."""
+    def _apply(ctx, tg):
+        ar = tg.get("activeRun")
+        if not isinstance(ar, dict) or ar.get("runId") != run_id or ar.get("cancel"):
+            return Unchanged(None)
+        tg["activeRun"] = None
+        return None
+
     try:
         _mutate_host_test_gate(cwd, _apply)
-    except ValueError:
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        # The record has no living process, so the next claim takes its place.
         pass
 
 
-def abort_active_run(cwd, *, run_id=None, kill_alive=False):
-    """Clear a dead/legacy activeRun (or terminate+wait its live process group when kill_alive=True) and revoke lease."""
-    killed_run_id = [None]
+def _unverified_run(ar, reason):
+    pid, pgid = ar.get("pid") or 0, ar.get("pgid") or 0
+    return ValueError(
+        f"ACTIVE_RUN_UNVERIFIED: activeRun {ar['runId']} (pid={pid}, pgid={pgid}) is not proven to be yours or to have "
+        f"ended, so nothing was signalled: {reason}. Inspect it with: ps -A -o pid,ppid,pgid,uid,lstart,command | "
+        f"awk '$1=={pid} || $3=={pgid}'. End what is left of it yourself, then repeat abort-run without --kill"
+    )
 
-    def _apply(ctx, tg):
-        ar = tg.get("activeRun")
-        if ar is None and killed_run_id[0] is not None:
-            # The managed runner settled its own termination during our kill wait; accept as clean abort!
-            tg["scope"] = "focused-only"
-            tg["lease"] = None
-            return {"aborted": True, "runId": killed_run_id[0], "settledDuringAbort": True}
-        require(isinstance(ar, dict), "no activeRun to abort")
-        if run_id:
-            require(ar.get("runId") == run_id, "activeRun runId mismatch")
-        pid = ar.get("pid") or 0
-        pgid = ar.get("pgid") or 0
-        if _active_run_is_alive(ar):
-            if not kill_alive:
-                raise ValueError(
-                    f"ACTIVE_RUN_PROCESS_ALIVE: activeRun {ar['runId']} (pid={pid}, pgid={pgid}) is still running; wait for exit or pass --kill"
-                )
-            killed_run_id[0] = ar["runId"]
-            if pgid > 0:
-                try:
-                    os.killpg(pgid, signal.SIGTERM)
-                except OSError:
-                    pass
-            if pid > 0:
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except OSError:
-                    pass
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline and _active_run_is_alive(ar):
-                time.sleep(0.05)
-            if _active_run_is_alive(ar):
-                raise ValueError(f"ACTIVE_RUN_PROCESS_ALIVE: pid={pid}/pgid={pgid} did not exit after SIGTERM")
-        tg["activeRun"] = None
-        tg["scope"] = "focused-only"
-        tg["lease"] = None
-        return {"aborted": True, "runId": ar["runId"]}
 
-    _, res = _mutate_host_test_gate(cwd, _apply)
-    return res
+def abort_active_run(cwd, *, run_id=None, kill_alive=False, seconds=None, system=None, checkpoint=None):
+    """Clear a run whose processes are proven gone and revoke the lease. With kill_alive, end an owned run before."""
+    from policy import stale_run
+    ctx = _require_host_context(cwd)
+    gate = stale_run.Gate(ctx["info"]["worktreeRoot"], stale_run.CANCEL_SECONDS if seconds is None else seconds,
+                          system, checkpoint)
+    try:
+        return _abort(gate, run_id, kill_alive)
+    except stale_run.Expired as exc:
+        raise ValueError(f"CANCELLATION_INCOMPLETE: {exc}. Repeat abort-run --kill") from None
+
+
+def _abort(gate, run_id, kill_alive):
+    from policy import process_identity, stale_run
+    tg = gate.read() or {}
+    ar, lease = tg.get("activeRun"), tg.get("lease")
+    require(isinstance(ar, dict), "no activeRun to abort")
+    require(not run_id or ar.get("runId") == run_id, "activeRun runId mismatch")
+    result = {"aborted": True, "runId": ar["runId"]}
+    seen = gate.observe(ar)
+    if seen.status == process_identity.OWNED_LIVE and not kill_alive:
+        raise ValueError(
+            f"ACTIVE_RUN_PROCESS_ALIVE: activeRun {ar['runId']} (pid={ar['pid']}, pgid={ar['pgid']}) is still running; "
+            "wait for exit or pass --kill"
+        )
+    if seen.status == process_identity.UNKNOWN and not (kill_alive and seen.is_pending or ar.get("cancel") and seen.group_ended):
+        raise _unverified_run(ar, seen.reason)
+    if seen.status != process_identity.PROVEN_GONE or ar.get("cancel"):
+        ended = stale_run.cancel_run(gate.worktree, ar["runId"], stale_run.OPERATOR_ABORT, start=tg,
+                                     seconds=gate.remaining(), system=gate.system, checkpoint=gate.checkpoint)
+        if ended["status"] == stale_run.RETAINED:
+            raise _unverified_run(ar, ended["reason"])
+        if ended["status"] == stale_run.INCOMPLETE:
+            raise stale_run.Expired(ended["reason"])
+        if ended["status"] == stale_run.SETTLED:
+            result["settledDuringAbort"] = True
+
+    def _finish(stored):
+        current, changed = stored.get("activeRun"), False
+        if isinstance(current, dict) and current.get("runId") == ar["runId"] and not current.get("cancel"):
+            stored["activeRun"] = None
+            changed = True
+        # A lease from after the start of this abort belongs to another decision and stays.
+        if lease and stored.get("lease") and stored["lease"].get("issuedRevision") == lease.get("issuedRevision"):
+            stale_run.drop_lease(stored)
+            changed = True
+        return True if changed else None
+
+    gate.write(_finish, "abort-try")
+    return result
 
 
 def settle_active_run(
@@ -3067,6 +3446,9 @@ def settle_active_run(
     spawn_failure_kind=None,
     pre_exec_usage_rejected=None,
     output_evidence_digest=None,
+    evidence_kind=VERIFICATION,
+    heavy_reason=None,
+    before_save=None,
 ):
     """Atomically settle a claimed final-gate run verifying runId, tier, suiteKey, commandHash, and zero drift.
 
@@ -3075,6 +3457,7 @@ def settle_active_run(
     Passing final-gate runs (including focused suites and --final-check commands) persist
     verification evidence in verifiedFullRuns so delivery checks work for small/focused tasks too.
     """
+    from policy import build_evidence, stale_run
     require(isinstance(run_id, str) and run_id.strip(), "run_id required")
     require(type(duration_ms) is int and duration_ms >= 0, "duration_ms must be non-negative int")
     require(type(exit_code) is int, "exit_code must be int")
@@ -3083,8 +3466,13 @@ def settle_active_run(
         wt = ctx["info"]["worktreeRoot"]
         live_head = ctx["info"]["head"]
         ar = tg.get("activeRun")
-        require(isinstance(ar, dict) and ar.get("runId") == run_id,
-                "UNVERIFIED_PASS_REQUIRES_ACTIVE_RUN: no matching claimed activeRun for runId")
+        if any(row.get("runId") == run_id for row in tg.get("cancelledRuns") or []):
+            return Unchanged({"cancelled": True, "recorded": False})
+        if not isinstance(ar, dict) or ar.get("runId") != run_id:
+            raise RunGoneError("UNVERIFIED_PASS_REQUIRES_ACTIVE_RUN: no matching claimed activeRun for runId")
+        # The intent was committed first, so this result does not count.
+        if ar.get("cancel"):
+            return Unchanged({"cancelled": True, "recorded": False})
         require(ar.get("tier") == tier, f"activeRun tier mismatch (claimed={ar.get('tier')}, settled={tier})")
         require(ar.get("suiteKey") == suite_key, "activeRun suiteKey mismatch")
         require(ar.get("commandHash") == command_hash(command), "command does not match claimed activeRun")
@@ -3101,16 +3489,17 @@ def settle_active_run(
         # State transitions cannot cross a live claim and clear leases on leaving planning.
         # This also handles old planning overrides without changing persisted state.
         planning = ctx["state"]["stage"] == "stage1-planning"
-        if exit_code != 0 or drifted:
+        lease = tg.get("lease")
+        if not lease:
             tg["scope"] = "focused-only"
-            tg["lease"] = None
-        elif planning or tier in ("task-full", "repo-wide"):
-            lease = tg.get("lease")
-            if (lease and lease.get("headSha") == expected_head and lease["remainingRuns"] > 1):
-                lease["remainingRuns"] -= 1
-            else:
-                tg["lease"] = None
-                tg["scope"] = "focused-only"
+        elif stale_run.owns_lease(ar, lease):
+            if exit_code != 0 or drifted:
+                stale_run.drop_lease(tg)
+            elif planning or tier in ("task-full", "repo-wide"):
+                if lease["remainingRuns"] > 1:
+                    lease["remainingRuns"] -= 1
+                else:
+                    stale_run.drop_lease(tg)
 
         if planning:
             return {"planningBaseline": True, "drifted": drifted, "recorded": False}
@@ -3132,6 +3521,7 @@ def settle_active_run(
                 "durationMs": duration_ms,
                 "failedAt": now_utc(),
                 "diagnosisRequired": True,
+                "evidenceKind": evidence_kind,
             }
             if pre_exec_usage_rejected is not None:
                 pending["preExecUsageRejected"] = bool(pre_exec_usage_rejected)
@@ -3160,10 +3550,10 @@ def settle_active_run(
             "durationMs": duration_ms,
             "recordedAt": now_utc(),
         }
-        tg["verifiedFullRuns"].append(entry)
+        entry = build_evidence.record_pass(tg, entry, evidence_kind, heavy_reason)
         return {"drifted": False, "recorded": True, "entry": entry, "scope": tg["scope"]}
 
-    _, res = _mutate_host_test_gate(cwd, _apply)
+    _, res = _mutate_host_test_gate(cwd, _apply, before_save)
     return res
 
 
@@ -3176,18 +3566,14 @@ def record_full_failure(cwd, *, command, tier, exit_code, duration_ms):
         require(ctx["state"]["stage"] != "stage1-planning",
                 "Record planning baseline failures in the task plan, outside final verification")
         ar = tg.get("activeRun")
-        if _active_run_is_alive(ar):
+        if _active_run_is_alive(ar) or ar and ar.get("cancel"):
             raise ValueError(f"RUN_ALREADY_IN_PROGRESS: cannot overwrite live activeRun {ar['runId']}")
         require(
             tg.get("pendingFailureDiagnosis") is None,
             "PENDING_FAILURE_DIAGNOSIS_REQUIRED: resolve existing failure diagnosis before recording another failure",
         )
         head = ctx["info"]["head"]
-        try:
-            spec = parse_final_gate_invocation(command, None, cwd)
-            skey = suite_identity_hash(spec["cwd"], ctx["info"]["worktreeRoot"], spec["argv"], spec["env_overrides"])
-        except ValueError:
-            skey = command_hash(command)
+        skey, _, kind = read_command(command, cwd, ctx)
         pending = {
             "headSha": head,
             "tier": tier,
@@ -3197,6 +3583,7 @@ def record_full_failure(cwd, *, command, tier, exit_code, duration_ms):
             "durationMs": duration_ms,
             "failedAt": now_utc(),
             "diagnosisRequired": True,
+            "evidenceKind": kind,
         }
         tg["scope"] = "focused-only"
         tg["lease"] = None
@@ -3224,16 +3611,22 @@ def record_failure_cause(
     require(isinstance(prevention_hint, str) and prevention_hint.strip(), "non-empty --prevention is required")
 
     def _classify_corrected(ctx, raw_cmd, source_hash, source_tier, tg, head, *, replace_idx=None, candidate_base=None):
+        from policy import build_evidence
         from policy.invocation_error import TIER_RANK, resolve_unsatisfied_obligations
 
         require(
             isinstance(raw_cmd, str) and raw_cmd.strip(),
             "INVOCATION_ERROR_MISSING_CORRECTED_COMMAND: --corrected-command is required for category=invocation-error",
         )
-        spec = parse_final_gate_invocation(raw_cmd, None, cwd)
-        c_hash = suite_identity_hash(spec["cwd"], ctx["info"]["worktreeRoot"], spec["argv"], env_overrides=spec["env_overrides"])
+        c_hash, c_tier, c_kind = read_command(raw_cmd, cwd, ctx, "--corrected-command")
         require(c_hash != source_hash, "INVOCATION_CHAIN_CYCLE: --corrected-command resolves to the same suite as the failed command")
-        c_tier, _, _, _ = classify_segment(raw_cmd, spec["argv"], ctx["policy"])
+        source_kind = build_evidence.failure_kind(candidate_base or {})
+        require(
+            c_kind == source_kind,
+            f"CORRECTION_KIND_MISMATCH: the failed command is recorded as {source_kind} and --corrected-command is "
+            f"{c_kind}. A build corrects only a build, and a test only a test. "
+            "A failure without a recorded kind counts as verification",
+        )
         eff_source_tier = source_tier if source_tier in TIER_RANK else "task-full"
         require(
             TIER_RANK.get(c_tier, 0) >= TIER_RANK.get(eff_source_tier, 2),
@@ -3319,8 +3712,9 @@ def record_failure_cause(
                     "preventionHint": prevention_hint.strip(),
                     "diagnosedAt": now_utc(),
                 }
-                if pending.get("actualTier"):
-                    record_item["actualTier"] = pending["actualTier"]
+                for opt_k in ("actualTier", "evidenceKind"):
+                    if pending.get(opt_k):
+                        record_item[opt_k] = pending[opt_k]
                 tg["failureHistory"].append(record_item)
                 tg["pendingFailureDiagnosis"] = None
             else:
@@ -3340,7 +3734,7 @@ def record_failure_cause(
                         "LEGACY_ORIGINAL_COMMAND_REQUIRED: archived failureHistory record lacks commandSummary; pass --original-command matching its recorded commandHash",
                     )
                     orig_cmd = original_command.strip()
-                    cand_hashes = {command_hash(orig_cmd)}
+                    cand_hashes = {command_hash(orig_cmd), read_command(orig_cmd, cwd, ctx)[0]}
                     try:
                         orig_spec = parse_final_gate_invocation(orig_cmd, None, cwd)
                         cand_hashes.add(
@@ -3411,7 +3805,8 @@ def record_failure_cause(
             "preventionHint": prevention_hint.strip(),
             "diagnosedAt": now_utc(),
         }
-        for opt_k in ("actualTier", "runId", "spawnFailureKind", "preExecUsageRejected", "outputEvidenceDigest"):
+        for opt_k in ("actualTier", "runId", "spawnFailureKind", "preExecUsageRejected", "outputEvidenceDigest",
+                      "evidenceKind"):
             if opt_k in pending:
                 record_item[opt_k] = pending[opt_k]
         if category == "invocation-error":

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate T3 arguments and verify results. No provider calls or Git mutations."""
 import argparse
+import functools
 from pathlib import Path
 import subprocess
 import sys
@@ -11,21 +12,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "model-settings"))
 from autonomous import hints
 from batches import host_selection, receipt_path
 from settings import Settings
-from buildoutputs import cli as build_outputs
+from buildoutputs import cli as build_outputs, discovery
 from communication import cards, continuation, delivery, evidence, group_cli, group_commands, groups, settlement, state
 from communication.contracts import decode, encode, require, validate
-from communication.store import Busy, transaction
+from communication.store import Busy, peek, transaction
 from observability import record
 from observability.store import collection_enabled
-from policy import dispatch, routing, standard, tdd
+from policy import dispatch, pause_fence, routing, standard, tdd
 from policy.preferences import read_launch_preferences
 from visualgate import gate, waiver
 from wip import Waiting, cli as wip_commands, flow as wip_flow
 from wip.delivery import Note
 
+# The answer of an operation that has printed its report itself. None is an ordinary answer and prints as null.
+PRINTED = object()
+
+
+def read_raw(path):
+    return Path(path).read_bytes() if path != "-" else sys.stdin.buffer.read()
+
 
 def read(path):
-    return decode(Path(path).read_bytes() if path != "-" else sys.stdin.buffer.read())
+    return decode(read_raw(path))
 
 
 def parser():
@@ -156,6 +164,7 @@ def _emit_worker_delivery_meta(root, *, group_id, task_id, res, wake_kind, args)
 
 
 def worker(root, args, head, current):
+    """The answer of `context` and `checkpoint`. For `result`, the stored report and a function that sends its wake."""
     meta = current["taskMeta"]
     route = meta["modelConfig"]["_routing"]
     task = route["task"]
@@ -351,7 +360,7 @@ def worker(root, args, head, current):
             event["head"] = head
             standing_facts = None
             if args.incident:
-                extra = read(args.incident)
+                extra = decode(args.read_incident())
                 if isinstance(extra, dict):
                     from standing.worker_facts import take_facts
                     standing_facts = take_facts(extra)
@@ -395,12 +404,74 @@ def worker(root, args, head, current):
                     current_pr_url=continuation.published_pr_url(current),
                     current_head=head,
                 )
+
     # Run outbound wake delivery & stderr attestation strictly OUTSIDE flow_store lock (I-20).
-    if pending_delivery is not None:
-        res_obj, wkind = pending_delivery
-        _emit_worker_delivery_meta(root, group_id=group_id, task_id=task, res=res_obj,
-                                   wake_kind=wkind, args=args)
-    return out_val
+    def send():
+        if pending_delivery is not None:
+            res_obj, wkind = pending_delivery
+            _emit_worker_delivery_meta(root, group_id=group_id, task_id=task, res=res_obj,
+                                       wake_kind=wkind, args=args)
+
+    return out_val, send
+
+
+def _pause_slot(root, args, current):
+    """Where a decision.required report of the current request is stored. None for every other report.
+
+    The caller handles every failure. If its reason also concerns the report, the report itself refuses."""
+    if not args.incident or args.receipt_id or args.pr_published:
+        return None
+    meta = current["taskMeta"]
+    route = meta["modelConfig"]["_routing"]
+    group_id, task, scope = route.get("groupId"), route["task"], route.get("thread")
+    if group_id and args.request != (peek(root, scope, task).get("command") or {}).get("request"):
+        return None
+    incident = decode(args.read_incident())
+    if not isinstance(incident, dict) or incident.get("event") != "decision.required":
+        return None
+    if not group_id:
+        # Nothing is looked up that could fail or reach a time limit. The claim is taken only after `worker()` has
+        # published, and for an ungrouped task that refuses everything but the open request of this thread and worktree.
+        claim = pause_fence.claim_file(discovery.git_dir_of(root), args.request)
+        return pause_fence.Slot("ungrouped", claim.name, None, None, claim)
+    is_direct = bool(args.human_direct)
+    op_key = args.op_key.strip() if is_direct and args.op_key else None
+    if is_direct and not op_key:
+        return None
+    path = (continuation.cont_receipt_path(root, group_id, task, args.request, op_key) if is_direct
+            else continuation.normal_result_path(root, group_id, task, args.request))
+    place = dict(group_id=group_id, task_id=task, request_id=args.request)
+
+    def is_free():
+        now = peek(root, scope, task)
+        return (args.thread == now.get("thread") == meta["taskThreadId"] and str(root) == now.get("worker")
+                and continuation.is_pause_slot_free(root, now, op_key=op_key, **place))
+
+    def holds_decision():
+        return continuation.pause_slot_holds_decision(
+            root, peek(root, scope, task), human_direct_receipt=path.stem if is_direct else None, **place)
+
+    return pause_fence.Slot("human-direct" if is_direct else "normal", path.stem, is_free, holds_decision)
+
+
+def run_result(args, *, root=None, system=None, checkpoint=None):
+    """The whole `result` operation. It prints the report itself, because the work on a pause comes after that."""
+    root = Path(root or Path.cwd()).resolve()
+    head, current = state.snapshot(root)
+    # Standard input can be read only once, and two readers need the incident.
+    args.read_incident = functools.cache(lambda: read_raw(args.incident))
+
+    def emit(report):
+        value, send = report
+        send()
+        print(encode(value), flush=True)
+
+    def is_decision(report):
+        return isinstance(report[0], dict) and report[0].get("event") == "decision.required"
+
+    return pause_fence.run_report(root, request=args.request, find_slot=lambda: _pause_slot(root, args, current),
+                                  publish=lambda: worker(root, args, head, current), emit=emit,
+                                  is_decision=is_decision, system=system, checkpoint=checkpoint)[0]
 
 
 def delegate_selection(settings, batch, role):
@@ -561,6 +632,12 @@ def check_activation(root, args, record, group=None):
             "visual_gate_flag_required: this command activates the visual gate, repeat prepare with --visual-gate")
 
 
+def _finish_pause(args, r):
+    """After the locks. A Worker that died after its report can have left its pause open."""
+    if args.op == "consume":
+        pause_fence.finish_after_commit(lambda: r.get("worker"))
+
+
 def _wip_gate(root, args):
     if args.op != "prepare":
         return None
@@ -623,6 +700,7 @@ def _run_fenced_flow(root, args):
                 check_activation(root, args, r)
             event = read_result(args, r) if args.op == "consume" else None
             result = coordinator(root, args, r, event, admit=wip and wip.admit)
+        _finish_pause(args, r)
         if wip:
             wip.reserved = None  # The record is committed, so an error from here on cancels nothing.
         observe(args, r, result, event)
@@ -669,6 +747,7 @@ def _run_fenced_flow(root, args):
                                  authorized_by=fence_meta.get("authorizedBy"),
                                  legacy_plan_confirmed=fence_meta.get("legacyPlanConfirmed", False),
                                  admit=wip and wip.admit)
+    _finish_pause(args, r)
     if wip:
         wip.reserved = None
     observe(args, r, result, event)
@@ -698,7 +777,10 @@ def main(args):
                     read(args.evidence), contract=merge["contractSha"],
                     ids=meta["expectedTestIds"], command=meta["testCommand"],
                     environment=args.environment))
-    if args.op in ("project", "context", "result", "evidence", "checkpoint"):
+    if args.op == "result":
+        run_result(args, root=root)
+        return PRINTED
+    if args.op in ("project", "context", "evidence", "checkpoint"):
         head, current = state.snapshot(root)
         if args.op == "project":
             return state.project(current, args.role)
@@ -724,7 +806,8 @@ if __name__ == "__main__":
             output = wip_commands.main(sys.argv[2:])
         else:
             output = main(parser().parse_args())
-        print(output if isinstance(output, str) else encode(output))
+        if output is not PRINTED:
+            print(output if isinstance(output, str) else encode(output))
     except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError,
             subprocess.TimeoutExpired) as exc:
         # Standing refusals are written for people; other subclasses may quote raw input.

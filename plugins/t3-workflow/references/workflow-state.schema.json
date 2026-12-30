@@ -336,7 +336,8 @@
             "remainingRuns": { "type": "integer", "minimum": 1 },
             "reason": { "type": "string", "minLength": 1 },
             "issuedAt": { "type": "string", "minLength": 1 },
-            "expiresAt": { "type": "string" }
+            "expiresAt": { "type": "string" },
+            "issuedRevision": { "type": "integer", "minimum": 0, "description": "The testGate.revision that the issuing write produced." }
           }
         },
         "activeRun": {
@@ -353,7 +354,34 @@
             "suiteKey": { "type": "string", "minLength": 1 },
             "commandHash": { "type": "string", "minLength": 1 },
             "commandSummary": { "type": "string" },
-            "startedAt": { "type": "string", "minLength": 1 }
+            "startedAt": { "type": "string", "minLength": 1 },
+            "issuedRevision": { "type": "integer", "minimum": 0, "description": "Copied from the lease under which the run was claimed." },
+            "runnerStart": { "type": "string", "minLength": 1, "description": "Start identity of pid." },
+            "groupStart": { "type": "string", "minLength": 1, "description": "Start identity of the group leader pgid." },
+            "cancel": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["operationId", "reason", "requestedAt", "leaseRevision", "members"],
+              "properties": {
+                "operationId": { "type": "string", "minLength": 1 },
+                "reason": { "type": "string", "enum": ["newer-state", "decision-required", "operator-abort"] },
+                "requestedAt": { "type": "string", "minLength": 1 },
+                "leaseRevision": { "type": ["integer", "null"], "minimum": 0 },
+                "members": {
+                  "type": "array",
+                  "maxItems": 64,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["pid", "start"],
+                    "properties": {
+                      "pid": { "type": "integer", "minimum": 1 },
+                      "start": { "type": "string", "minLength": 1 }
+                    }
+                  }
+                }
+              }
+            }
           }
         },
         "verifiedFullRuns": {
@@ -374,6 +402,67 @@
             }
           }
         },
+        "buildRuns": {
+          "type": "array",
+          "description": "Passes of pure heavy builds. They never prove that tests ran.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["headSha", "tier", "commandHash", "commandSummary", "durationMs", "recordedAt", "reason"],
+            "properties": {
+              "headSha": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
+              "tier": { "type": "string", "enum": ["task-full", "repo-wide"] },
+              "actualTier": { "type": "string", "enum": ["non-test", "focused", "task-full", "repo-wide"] },
+              "gateRevision": { "type": "integer", "minimum": 0 },
+              "commandHash": { "type": "string", "minLength": 1 },
+              "commandSummary": { "type": "string" },
+              "durationMs": { "type": "integer", "minimum": 0 },
+              "recordedAt": { "type": "string", "minLength": 1 },
+              "reason": { "type": "string", "enum": ["xcode", "heavy-pattern", "release-pattern"] }
+            }
+          }
+        },
+        "cancelledRuns": {
+          "type": "array",
+          "maxItems": 20,
+          "description": "The last cancelled runs, unique by runId.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["runId", "headSha", "treeHash", "commandSummary", "reason", "outcome", "requestedAt", "endedAt"],
+            "properties": {
+              "runId": { "type": "string", "minLength": 1 },
+              "headSha": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
+              "treeHash": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
+              "commandSummary": { "type": "string" },
+              "reason": { "type": "string", "enum": ["newer-state", "decision-required", "operator-abort"] },
+              "outcome": { "type": "string", "enum": ["terminated", "killed", "ended"] },
+              "requestedAt": { "type": "string", "minLength": 1 },
+              "endedAt": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "pause": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "request", "slot", "holderPid", "holderStart", "revision"],
+          "properties": {
+            "state": { "type": "string", "enum": ["prepared", "actionable"] },
+            "request": { "type": "string", "minLength": 1 },
+            "slot": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "receipt"],
+              "properties": {
+                "kind": { "type": "string", "enum": ["normal", "human-direct", "ungrouped"] },
+                "receipt": { "type": "string", "minLength": 1 }
+              }
+            },
+            "holderPid": { "type": "integer", "minimum": 1 },
+            "holderStart": { "type": "string" },
+            "revision": { "type": "integer", "minimum": 0 }
+          }
+        },
         "pendingFailureDiagnosis": {
           "type": ["object", "null"],
           "additionalProperties": false,
@@ -387,6 +476,7 @@
             "spawnFailureKind": { "type": ["string", "null"], "enum": ["exec-not-found", "exec-permission", "exec-os-error", null] },
             "preExecUsageRejected": { "type": "boolean" },
             "outputEvidenceDigest": { "type": "string" },
+            "evidenceKind": { "type": "string", "enum": ["build", "verification"], "description": "What a failure can be recovered with. Without the key only a test pass counts." },
             "commandHash": { "type": "string", "minLength": 1 },
             "commandSummary": { "type": "string" },
             "exitCode": { "type": "integer", "minimum": 1 },
@@ -410,6 +500,7 @@
               "spawnFailureKind": { "type": ["string", "null"], "enum": ["exec-not-found", "exec-permission", "exec-os-error", null] },
               "preExecUsageRejected": { "type": "boolean" },
               "outputEvidenceDigest": { "type": "string" },
+              "evidenceKind": { "type": "string", "enum": ["build", "verification"], "description": "What a failure can be recovered with. Without the key only a test pass counts." },
               "correctedCommandHash": { "type": "string", "minLength": 1 },
               "correctedTier": { "type": "string", "enum": ["non-test", "focused", "task-full", "repo-wide"] },
               "reclassificationEvidenceSha256": { "type": "string", "minLength": 1 },

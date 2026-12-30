@@ -14,6 +14,18 @@ def _read_json(path):
     return decode(_read_bytes(path))
 
 
+def _finish_pause(root, group_id, task_id):
+    """After the locks, also for a duplicate. The Worker can have died before it finished the pause of its report."""
+    from policy import pause_fence
+    from . import store
+
+    def worktree():
+        group = groups.find_group(root, group_id=group_id, strict=False) or {}
+        return group.get("groupScopeId") and store.peek(root, group["groupScopeId"], task_id).get("worker")
+
+    pause_fence.finish_after_commit(worktree)
+
+
 def _wip_ended(root, *, no_send=False, **rows):
     """Release what the committed records of these rows ended. The answer goes through `attach` of the result (wip-cap.md)."""
     from wip import delivery, recovery
@@ -562,6 +574,7 @@ def _dispatch(root, args):
                 publication=_read_json(args.publication) if args.publication else None,
                 confirm_command_id=args.confirm_command_id,
             )
+        _finish_pause(root, args.group, args.task)
         if args.deliver or args.no_send:
             from . import transport
             ob = res.get("outbox")

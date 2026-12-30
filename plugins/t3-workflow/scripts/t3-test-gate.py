@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 
 from communication.contracts import encode
 from observability.quality import record_quality
-from policy import invocation_error, test_gate
+from policy import BUILD, VERIFICATION, invocation_error, test_gate
 
 BLOCK_EXIT_CODE = 42
 
@@ -60,6 +60,11 @@ def _emit_quality(ctx, *, event_id, outcome, scope=None, duration_ms=None, failu
         record_quality(project=project, coordinator=coordinator, task=task, event=event)
     except Exception:
         pass
+
+
+def _metrics_context(result):
+    """The context for a quality event. A build is no test run, so it has none."""
+    return None if result.get("evidenceKind") == BUILD else result.get("context")
 
 
 def _safe_event_id(prefix, *parts):
@@ -134,7 +139,8 @@ def cmd_hook(args):
             allowed=False,
             code="FINAL_GATE_REQUIRES_MANAGED_RUN",
             reason=(
-                f"Final-gate {result['tier']} test run MUST execute through managed wrapper "
+                f"Final-gate {result['tier']} {'heavy build' if result.get('heavyReason') else 'test run'} MUST execute "
+                "through managed wrapper "
                 "so clean-tree binding, lease consumption, same-SHA dedup, and failure diagnosis are enforced."
             ),
             hint=f'python3 -B "{script_abs}" run -- {command}',
@@ -155,7 +161,7 @@ def cmd_hook(args):
     if ctx:
         test_gate.record_blocked_best_effort(ctx)
         _emit_quality(
-            ctx,
+            _metrics_context(result),
             event_id=_safe_event_id("blk", result.get("head", ""), result["code"], time.time_ns()),
             outcome="blocked",
             scope=result["tier"] if result["tier"] in ("focused", "task-full", "repo-wide") else None,
@@ -173,13 +179,14 @@ def cmd_hook(args):
 def cmd_check(args):
     cmd_str, _ = _command_from_args(args)
     result = test_gate.evaluate_command(cmd_str, args.cwd)
-    public = {k: v for k, v in result.items() if k not in ("context", "buildSegments")}
+    public = {"heavyReason": None, "evidenceKind": VERIFICATION,
+              **{k: v for k, v in result.items() if k not in ("context", "buildSegments")}}
     if not result["allowed"]:
         ctx = result.get("context")
         if ctx and not args.dry_run:
             test_gate.record_blocked_best_effort(ctx)
             _emit_quality(
-                ctx,
+                _metrics_context(result),
                 event_id=_safe_event_id("chk", result.get("head", ""), result["code"], time.time_ns()),
                 outcome="blocked",
                 scope=result["tier"] if result["tier"] in ("focused", "task-full", "repo-wide") else None,
@@ -194,7 +201,33 @@ def cmd_check(args):
     return 0
 
 
-def cmd_run(args):
+def _is_attached(cwd, run_id, pgid, system, checkpoint):
+    """Record the group of the waiting launcher. The command starts only with True."""
+    checkpoint("launcher-started")
+    is_attached = test_gate.update_active_run_pgid(cwd, run_id=run_id, pgid=pgid, system=system,
+                                                   before_save=lambda: checkpoint("attach-try"))
+    if is_attached:
+        checkpoint("attached")
+    return is_attached
+
+
+def _end_of_cancelled_run(cwd, run_id, exit_code, system):
+    """Help to close a run with an intent, and tell the caller that its command gave no result."""
+    from policy import stale_run
+    # The canceller knows whether its second signal was needed, so it gets a moment to write the record itself.
+    outcome = stale_run.KILLED if exit_code == -signal.SIGKILL else stale_run.TERMINATED
+    is_closed = stale_run.close_run(cwd, run_id, system=system, outcome=outcome, grace=2.0)
+    sys.stderr.write(
+        f"\n[T3_TEST_GATE_CANCELLED] Run {run_id} was cancelled. Its result is not recorded and needs no diagnosis.\n"
+    )
+    if not is_closed:
+        sys.stderr.write("Processes of the run are left, so its record stays. End it with: "
+                         f"python3 -B \"{Path(__file__).resolve()}\" abort-run --kill\n")
+    return BLOCK_EXIT_CODE
+
+
+def cmd_run(args, *, system=None, checkpoint=None):
+    checkpoint = checkpoint or (lambda name: None)
     cmd_str, argv = _command_from_args(args)
     result = test_gate.evaluate_command(cmd_str, args.cwd)
     if not result["allowed"]:
@@ -202,7 +235,7 @@ def cmd_run(args):
         if ctx:
             test_gate.record_blocked_best_effort(ctx)
             _emit_quality(
-                ctx,
+                _metrics_context(result),
                 event_id=_safe_event_id("runblk", result.get("head", ""), result["code"], time.time_ns()),
                 outcome="blocked",
                 scope=result["tier"] if result["tier"] in ("focused", "task-full", "repo-wide") else None,
@@ -235,6 +268,7 @@ def cmd_run(args):
     target_wt = str(ctx["info"]["worktreeRoot"]) if (result.get("governed") and ctx) else args.cwd
     suite_key = result.get("suiteKey") or test_gate.command_hash(cmd_str)
     final_spec = None
+    metrics, evidence = ctx, {}
 
     if managed_final:
         if len(gov_wts) > 1:
@@ -251,6 +285,11 @@ def cmd_run(args):
         suite_key = test_gate.suite_identity_hash(
             final_spec["cwd"], target_wt, final_spec["argv"], env_overrides=final_spec["env_overrides"]
         )
+        # The evidence belongs to the executed command, also when a leading `cd` was the segment that was reported.
+        decision = test_gate.decide_segment(final_spec["segment"], final_spec["argv"], ctx["policy"])
+        evidence = {"evidence_kind": decision.evidence_kind, "heavy_reason": decision.heavy_reason}
+        if decision.evidence_kind == BUILD:
+            metrics = None
 
     run_id = None
     if managed_final:
@@ -262,11 +301,15 @@ def cmd_run(args):
                 suite_key=suite_key,
                 pid=os.getpid(),
                 expected_stage=result["stage"],
+                evidence_kind=evidence["evidence_kind"],
+                system=system,
+                checkpoint=checkpoint,
             )
             run_id = claim["runId"]
         except ValueError as exc:
             sys.stderr.write(f"[T3_TEST_GATE_BLOCKED] {exc}\n")
             return BLOCK_EXIT_CODE
+        checkpoint("claimed")
 
     notice = _record_builds(result, *((final_spec["exec_argv"], final_spec["exec_cwd"]) if managed_final else ()))
     if notice:
@@ -288,8 +331,17 @@ def cmd_run(args):
                 env=run_env,
                 start_new_session=True,
                 runner=invocation_error.detect_runner(exec_argv=final_spec["exec_argv"]),
-                on_started=lambda pgid: test_gate.update_active_run_pgid(target_wt, run_id=run_id, pgid=pgid),
+                on_started=lambda pgid: _is_attached(target_wt, run_id, pgid, system, checkpoint),
+                on_running=lambda: checkpoint("command-started"),
             )
+            if run_res.get("notStarted"):
+                test_gate.release_unstarted_run(target_wt, run_id=run_id)
+                sys.stderr.write(
+                    f"[T3_TEST_GATE_NOT_STARTED] Run {run_id} could not be recorded, so nothing of the command ran. "
+                    "The lease and its count are unchanged. Please retry the same command.\n"
+                )
+                return BLOCK_EXIT_CODE
+            checkpoint("command-ended")
             exec_rc = run_res["exitCode"]
             duration_ms = run_res["durationMs"]
             spawn_failure_kind = run_res["spawnFailureKind"]
@@ -313,22 +365,34 @@ def cmd_run(args):
         duration_ms = max(0, int((time.monotonic() - started) * 1000))
 
     if managed_final and run_id is not None:
-        settled = test_gate.settle_active_run(
-            target_wt,
-            run_id=run_id,
-            command=cmd_str,
-            tier=tier,
-            suite_key=suite_key,
-            exit_code=exec_rc,
-            duration_ms=duration_ms,
-            final_check=bool(args.final_check),
-            spawn_failure_kind=spawn_failure_kind,
-            pre_exec_usage_rejected=pre_exec_usage_rejected,
-            output_evidence_digest=output_evidence_digest,
-        )
+        try:
+            settled = test_gate.settle_active_run(
+                target_wt,
+                run_id=run_id,
+                command=cmd_str,
+                tier=tier,
+                suite_key=suite_key,
+                exit_code=exec_rc,
+                duration_ms=duration_ms,
+                final_check=bool(args.final_check),
+                spawn_failure_kind=spawn_failure_kind,
+                pre_exec_usage_rejected=pre_exec_usage_rejected,
+                output_evidence_digest=output_evidence_digest,
+                before_save=lambda: checkpoint("settle-try"),
+                **evidence,
+            )
+        except test_gate.RunGoneError:
+            sys.stderr.write(f"\n[T3_TEST_GATE_RUN_CLEARED] The record of run {run_id} was cleared while its command ran "
+                             f"(exit={exec_rc}). Nothing was recorded. Run the command again if you need its result.\n")
+            return BLOCK_EXIT_CODE
+        if settled.get("cancelled"):
+            exit_code = _end_of_cancelled_run(target_wt, run_id, exec_rc, system)
+            checkpoint("settled")
+            return exit_code
+        checkpoint("settled")
         if settled.get("planningBaseline"):
             if tier in ("focused", "task-full", "repo-wide"):
-                _emit_quality(ctx, event_id=_safe_event_id("baseline", result["head"], tier, run_id),
+                _emit_quality(metrics, event_id=_safe_event_id("baseline", result["head"], tier, run_id),
                               outcome="failed" if exec_rc else "ran", scope=tier, duration_ms=duration_ms)
             sys.stderr.write(
                 f"\n[T3_TEST_GATE_PLANNING_BASELINE] HEAD {result['head'][:12]} "
@@ -342,7 +406,7 @@ def cmd_run(args):
         if exec_rc != 0:
             obs_tier = tier if tier in ("task-full", "repo-wide") else "task-full"
             _emit_quality(
-                ctx,
+                metrics,
                 event_id=_safe_event_id("fail", result["head"], obs_tier, run_id),
                 outcome="failed",
                 scope=obs_tier,
@@ -363,7 +427,7 @@ def cmd_run(args):
             return BLOCK_EXIT_CODE
         if tier in ("task-full", "repo-wide"):
             _emit_quality(
-                ctx,
+                metrics,
                 event_id=_safe_event_id("pass", result["head"], tier, suite_key),
                 outcome="ran",
                 scope=tier,
@@ -400,6 +464,9 @@ def cmd_status(args):
         "lease": lease if lease_ok else None,
         "activeRun": tg.get("activeRun"),
         "verifiedFullRuns": tg["verifiedFullRuns"],
+        "buildRuns": tg.get("buildRuns") or [],
+        "cancelledRuns": tg.get("cancelledRuns") or [],
+        "pause": tg.get("pause"),
         "pendingFailureDiagnosis": tg["pendingFailureDiagnosis"],
         "failureHistoryCount": len(tg["failureHistory"]),
         "blockedCount": tg["blockedCount"],
@@ -454,6 +521,7 @@ def cmd_abort_run(args):
 
 
 def cmd_record_full_failure(args):
+    from policy import build_evidence
     ctx = test_gate.discover_context(args.cwd)
     res = test_gate.record_full_failure(
         args.cwd,
@@ -462,7 +530,7 @@ def cmd_record_full_failure(args):
         exit_code=args.exit_code,
         duration_ms=args.duration_ms,
     )
-    if ctx:
+    if ctx and build_evidence.failure_kind(res["pendingFailureDiagnosis"]) != BUILD:
         _emit_quality(
             ctx,
             event_id=_safe_event_id("fail", res["pendingFailureDiagnosis"]["headSha"], args.tier, time.time_ns()),
@@ -475,6 +543,7 @@ def cmd_record_full_failure(args):
 
 
 def cmd_record_failure_cause(args):
+    from policy import build_evidence
     ctx = test_gate.discover_context(args.cwd)
     res = test_gate.record_failure_cause(
         args.cwd,
@@ -486,7 +555,7 @@ def cmd_record_failure_cause(args):
         evidence_file=args.evidence_file,
         original_command=args.original_command,
     )
-    if ctx:
+    if ctx and build_evidence.failure_kind(res["record"]) != BUILD:
         _emit_quality(
             ctx,
             event_id=_safe_event_id("diag", res["record"]["headSha"], args.category, time.time_ns()),

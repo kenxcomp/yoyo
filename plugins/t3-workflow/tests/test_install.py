@@ -107,6 +107,8 @@ class Installation(unittest.TestCase):
                      ("t3-workflow", "scripts/t3-native-bridge.py"), ("t3-workflow", "references/native-ui-bridge.md")]
         packages += [("t3-workflow", f) for f in ("scripts/t3-visual-gate.py", "policy/push_guard.py", "references/visual-gate.md",
                                                   "references/visual-judge.schema.json")]
+        packages += [("t3-workflow", f"policy/{name}.py") for name in (
+            "heavy_build", "build_evidence", "process_identity", "stale_run", "pause_fence")]
         for name, file in (
             *packages,
             ("t3-workflow", "scripts/t3-sidebar.py"),
