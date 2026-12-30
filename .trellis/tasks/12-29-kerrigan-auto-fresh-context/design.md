@@ -40,7 +40,8 @@ The fresh message tells the receiver, in this order:
 2. Take the thread ID from `orchestrator_capabilities`, and save a `t3_thread_read` of this thread with the limits of `--own-read`.
 3. Run `turn --thread <own ID> --epoch <epoch> --refresh <token> --own-read <file>`, not `start`, and show the user the result. The epoch and token are filled in.
 4. If the command ends with an error, or still asks for evidence after one more read, run `turn` once without the last two options.
-5. The two last rules of the normal doorbell: do nothing without the skill, and never answer the sender.
+5. On `superseded`, stop and run no other command, even if `current` is this thread, and tell the user.
+6. The two last rules of the normal doorbell: do nothing without the skill, and never answer the sender.
 
 If a Coordinator stops before the send, the count stays due and the next new doorbell is fresh too. Several fresh doorbells can wait in the queue. Each clears the context, one resets the count, and each finds the receipts.
 
@@ -104,7 +105,7 @@ The unit is the page, as in `--shown`. A page of which only a part was printed c
 - `refreshDue` stays in the output and only says that the next new doorbell will refresh. The skill no longer asks the user to compact.
 - After a manual `/compact` or `/clear` the skill keeps its rule to run `start` again, which sets the count back, and then runs `turn` with `--own-read`. If the hub only gets a doorbell, that turn counts as usual and the next due doorbell refreshes.
 - `open` in `turn` also has the line of an open item whose block waits for a later page, so the first turn after a refresh names every open item. A further page needs only `turn --shown`.
-- `superseded` with this same thread as `current` means that the doorbell is older than the registration. Then the hub runs `start` as in any new session, and `turn` with `--own-read`.
+- `superseded` with this same thread as `current` means that the doorbell is older than the registration. Then the hub stops and tells the user that they can ask to continue Kerrigan. No message leads to `start`, because `start` checks no epoch and could open a hub again that the user has closed in the meantime. The inbox stays, and the next new doorbell has the current epoch. This replaces the first answer to D13 (review round 5).
 - **Short answers.** Before mapping an answer without a label, the hub loads every candidate with `turn --item` and reads the last showing in the own read. It acts only when target and meaning are certain, otherwise it asks.
 - **Conversation without a label.** A refresh can come between a hub question and its answer, for example which project a new requirement is for. After a refresh the hub reads the latest human messages and its own output after them in the saved read. If its last question has no label, it continues there and quotes both the earlier requirement and the new reply, which `Statement` accepts today. If the meaning is unclear, it asks and names the earlier message. It never takes such a reply as the answer to an open item because only one is open.
 - The user sees the receipt as one short line at the end of a page. The skill says nothing more about it.

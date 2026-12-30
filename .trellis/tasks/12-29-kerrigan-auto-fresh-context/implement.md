@@ -71,7 +71,7 @@ The design review was closed by a user decision after five rounds (`dispose_and_
 - [ ] D11, I-5, `tests/test_kerrigan_delivery.py`: test_a_sent_answer_stays_visible unchanged
 - [ ] D12, I-5, `tests/test_kerrigan_replies.py` and `tests/test_kerrigan_requests.py`: KRF-08 existing reply and request suites unchanged
 
-Advisory, in the skill text: an open request choice is printed once after a refresh (D9), and `superseded` that names this same thread leads to `start` and `turn --own-read` (D13).
+Advisory, in the skill text: an open request choice is printed once after a refresh (D9), and `superseded` that names this same thread ends the handling of the message, without `start` (D13, changed in review round 5).
 
 The baseline version for KRF-04 and KRF-08 is the code of `21fec6c`. Take it with `git show` into the temporary folder of the test, or build its writes in the test when Git history is not available, as in a shallow checkout. Say in the test which one it uses.
 

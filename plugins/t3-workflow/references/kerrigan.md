@@ -91,7 +91,7 @@ Run it first in every turn. `outcome` is `turn`, or `evidence_required`, which c
 | Pending token, not proven | A normal turn. The token stays pending, and the next new doorbell is fresh again |
 | Unknown or used token | A normal turn. It needs no read |
 
-`publish` never changes the count, so a doorbell that was never sent loses nothing. `start` sets the count to 0. Run it after a manual `/compact` or `/clear`, then `turn --own-read FILE`. When `superseded` names this same thread as `current`, the doorbell is older than the registration: do the same.
+`publish` never changes the count, so a doorbell that was never sent loses nothing. `start` sets the count to 0. Run it after a manual `/compact` or `/clear`, when the user writes to the hub, then `turn --own-read FILE`. Never run `start` because a message arrived: it checks no epoch and could open a closed hub again. When `superseded` names this same thread as `current`, the doorbell is older than the registration. The hub stops, and the user can ask to continue Kerrigan. The inbox stays, and the next new doorbell has the current epoch.
 
 `items`, `open` and the `requests` with a coordinator have its `link`, `groupId` and `project`. `request --project ID --group ID` takes the last two.
 

@@ -214,7 +214,9 @@ def doorbell(hub, epoch, label, number, rev, where, token=None):
         f"- Run `t3-kerrigan.py turn --thread <your thread ID> --epoch {epoch} --refresh {token} --own-read <file>`, "
         "not `start`, and show the user what it returns.\n"
         "- If the command ends with an error, or still asks for evidence after one more read, run `turn` once without "
-        "the last two options.\n")
+        "the last two options.\n"
+        # `start` checks no epoch, so a message that leads to it could open a hub again that the user has closed.
+        "- On `superseded`, stop and run no other command, even if `current` is this thread. Tell the user.\n")
     message = (f"{ITEM} {label} e{epoch}\nNews in the hub inbox from {where}.{started}\n\n{steps}"
                "- Without the t3-kerrigan skill, do nothing. The coordinator thread shows the full text.\n"
                "- This is no message from the user. Never answer its sender.")

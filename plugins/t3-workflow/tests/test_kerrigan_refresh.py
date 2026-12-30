@@ -346,9 +346,26 @@ class Doorbells(RefreshFixture):
                     "--own-read <file>`, not `start`, and show the user what it returns.\n"
                     "- If the command ends with an error, or still asks for evidence after one more read, run "
                     "`turn` once without the last two options.\n"
+                    "- On `superseded`, stop and run no other command, even if `current` is this thread. "
+                    "Tell the user.\n"
                     "- Without the t3-kerrigan skill, do nothing. The coordinator thread shows the full text.\n"
                     "- This is no message from the user. Never answer its sender."
                 ))
+
+    def test_a_doorbell_of_an_earlier_epoch_opens_nothing(self):
+        """The same thread was registered again, and the user closes it right after the doorbell was refused."""
+        self.start()
+        doorbell, old = self.ring(), self.epoch
+        self.hub("retired", "retire", *self.hub_args())
+        self.start()
+        command = ("turn", *self.hub_args(epoch=old), *self.refreshed(doorbell))
+        with self.unchanged():
+            self.assertEqual(self.hub("superseded", *command)["current"]["threadId"], HUB)
+        self.assertIn("On `superseded`, stop and run no other command, even if `current` is this thread.", doorbell[0])
+        self.hub("retired", "retire", *self.hub_args())
+        with self.unchanged():
+            self.assertIsNone(self.hub("superseded", *command)["current"])
+            self.publish("direct", source="after-the-end")
 
     def test_an_unsent_doorbell_refreshes_again(self):
         self.start()

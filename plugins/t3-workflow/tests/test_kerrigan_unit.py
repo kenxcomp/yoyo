@@ -285,6 +285,7 @@ class Doorbells(unittest.TestCase):
                 " --own-read <file>`, not `start`, and show the user what it returns.\n"
                 "- If the command ends with an error, or still asks for evidence after one more read, run `turn` once "
                 "without the last two options.\n"
+                "- On `superseded`, stop and run no other command, even if `current` is this thread. Tell the user.\n"
                 "- Without the t3-kerrigan skill, do nothing. The coordinator thread shows the full text.\n"
                 "- This is no message from the user. Never answer its sender.",
                 "clientRequestId": "kerrigan-item-f0ab04f13da91572942400918469990f"}}))

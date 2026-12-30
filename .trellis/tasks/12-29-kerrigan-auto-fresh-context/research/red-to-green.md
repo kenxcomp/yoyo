@@ -132,3 +132,10 @@ C4 again: the check and the reset of an older hub stayed two commands. The user 
 
 - Red, on `4ec41f3` (tests and contract only): the three older-version tests failed by assertion, and so did the literal message test. The other 23 refresh tests passed.
 - Green, on `027c5ad`: 28 of 28 refresh tests, 37 unit tests, 26 delivery tests, 31 tests of `test_kerrigan.py` and 3 isolation tests.
+
+## Review round 5
+
+C4, the last part: on `superseded` for this same thread the skill and the reference still sent the hub to `start`. The user could close the hub between the two commands, and `start` would open it again. Now a `superseded` ends the handling of the message, and no message leads to `start`. This applies the rule of Kerrigan #63 and replaces the first answer to D13.
+
+- Red, on the code of `3a74ddf`: `test_a_doorbell_of_an_earlier_epoch_opens_nothing`, both literal message tests and both wording tests failed by assertion on the missing or old sentence.
+- Green: 29 of 29 refresh tests, 37 unit tests, 26 delivery tests, 31 tests of `test_kerrigan.py` and 3 isolation tests.

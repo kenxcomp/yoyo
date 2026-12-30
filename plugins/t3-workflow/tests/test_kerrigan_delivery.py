@@ -391,7 +391,7 @@ class Wording(unittest.TestCase):
         for phrase in phrases:
             with self.subTest(path=path, phrase=phrase):
                 self.assertIn(phrase, words)
-        self.assertNotRegex(words, r"can be compacted|sets the count back\.|run `start` after it")
+        self.assertNotRegex(words, r"can be compacted|sets the count back\.|run `start` after it|only old: run `start`|: do the same")
 
     def test_the_skill(self):
         self.check(
@@ -399,7 +399,7 @@ class Wording(unittest.TestCase):
             "run `turn` once without the last two options",
             "latest turn came from an older version gets normal doorbells until its next turn",
             "new read in each run", "`receipt`", "line of its own", "before the next command", "`--shown`",
-            "names this same thread", "`turn --item LABEL`",
+            "names this same thread", "Never run `start` because a message arrived", "`turn --item LABEL`",
             "without a label", "is named after the refresh", "once after a refresh", "`/compact`", "`refreshDue`")
 
     def test_the_reference(self):
@@ -407,7 +407,7 @@ class Wording(unittest.TestCase):
             "references/kerrigan.md", "[--shown BATCH] [--refresh TOKEN] [--own-read FILE] [--item LABEL]",
             "[kr <batch number> <8 hex digits>]", "`receipt`", "`freshContext: true`", "from the 12th turn on",
             "`refreshDue: true`", "`accept --failed`", "waits for a later page", "never changes the count",
-            "does not know these options", "Never run `start` for this",
+            "does not know these options", "Never run `start` for this", "Never run `start` because a message arrived",
             "a version with refresh support counted the latest turn",
             "right after an upgrade the refresh comes one doorbell later")
 
