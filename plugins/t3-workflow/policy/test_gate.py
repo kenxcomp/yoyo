@@ -953,64 +953,6 @@ def _read_shell(segment):
     return " ".join(out), words, is_redirected
 
 
-# What the shell takes literally, and the start of a process substitution. `=(` is one only in zsh and at the start of a
-# word or of the target of a redirection.
-_LITERAL_RE = re.compile(r"""\\.|\$'(?:\\.|[^'\\])*'|'[^']*'""", re.DOTALL)
-_PROCESS_START_RE = re.compile(r"[<>]\(|(?<![^\s<>])=\(")
-# What ends a simple command or is no part of one. `>&`, `&>` and `>|` are redirections.
-_COMMAND_END_RE = re.compile(r"[;()\n]|(?<![<>])[&|](?!>)")
-_WORD_CHARACTER_RE = re.compile(r"""[^\s"'`\\$(){}<>|&;#]""")
-# The first branch of a `case` up to its `)`, which ends the nested part around it, or one in it, too early. `case` counts
-# at the start of a command and behind a redirection. Behind any other word it is an argument.
-_CASE_CUT_RE = re.compile((
-    r"""(?:[(`;&|)\n]|[<>][&|>]?[^\S\n]*[^\s<>&|]+[^\S\n]"""
-    r"""|(?<![^\s;&|()`])(?:[!{]|if|then|elif|else|while|until|do|coproc|time(?:\s+-p)?)[^\S\n])"""
-    r"""[^\S\n]*case\s(?:(?!\bcase\s).)*?\sin\s+P(?:\s*\|\s*P)*\s*\)"""
-).replace("P", r"""(?:\\.|"[^"]*"|'[^']*'|[^\s"'()|\\])+"""), re.DOTALL)
-
-
-def _texts_beside(segment):
-    """What the shell runs besides the one simple command of this segment.
-
-    That is the segment with blanks for the words of this command. Characters with a meaning for the shell stay, because
-    every reader takes the rest by them. A nested part and all behind the end of the command also count alone. Such an
-    end is before a heredoc and behind a comment with a final backslash, or `expand_commands` misread the segment: it
-    left another end of a command there, a nested part has no end, or one was cut at the `x)` of a `case`."""
-    found, rest, index, is_quoted, in_word, braces = [], [], 0, False, False, 0
-    while index < len(segment):
-        char, end = segment[index], _nested_end(segment, index)
-        if end == index and not is_quoted:
-            if _PROCESS_START_RE.match(segment, index):
-                end = _skip_balanced_parens(segment, index + 1)
-            elif _COMMAND_END_RE.match(segment, index):
-                break
-        if _NESTED_RE.match(segment, index) and end == index or _CASE_CUT_RE.search(segment, index, end):
-            break
-        if end > index:
-            found.append(segment[index + (1 if char == "`" else 2):end - 1])
-            rest.append(segment[index:end])
-            index, in_word = end, True
-            continue
-        literal = _LITERAL_RE.match(segment, index) if char == "\\" or not is_quoted else None
-        if literal:
-            end = literal.end()
-            in_word = in_word or literal[0] != "\\\n"  # A line continuation is nothing, so a word goes on behind it.
-        elif char == "#" and not in_word:
-            end = (segment + "\n").index("\n", index)
-        else:
-            end = index + 1
-            if not is_quoted:
-                braces = max(0, braces + segment.startswith("${", index) - (char == "}"))
-            is_quoted ^= char == '"'
-            in_word = is_quoted or braces > 0 or char not in " \t\n"  # No other blank ends a word.
-        rest.append(_WORD_CHARACTER_RE.sub(" ", segment[index:end]))
-        index = end
-    if index < len(segment):
-        found.append(segment[index + 1:])
-        rest.append(segment[index:])
-    return [*found, "".join(rest)] if found else []
-
-
 def _strip_shell_grammar(tokens):
     """Strip leading shell keywords and braces (!, {, if, then, fi, done, ...) and the `}` that ends a zsh group.
 
@@ -1830,8 +1772,40 @@ def _is_managed_cli(tokens):
     return bool(kind == "script" and target and Path(target).name == HOOK_MARKER)
 
 
-def _match_policy(texts, tokens, policy):
-    """What the patterns of the policy say about a command with these texts, or None if none matches."""
+# The plain spelling of one simple command. `expand_commands` reads it as the shells do, so every command beside it and in
+# its `$(...)` is a segment of its own. All that needs more grammar is absent on purpose: process substitutions, `$'...'`,
+# brackets, a second nested part or a `case` in a nested part, and a `#` or a brace in an unusual place.
+_PLAIN_PARAMETER = r"""\$[\w?!@*$-]|\$\{[^{}()"'`\\$<>|&;\n]*\}"""
+_PLAIN_NESTED = r"""\$\((?:(?!\bcase\b)[^()"'`\\$<>#]|\\[^\n()]|<(?![<(])|>(?!\()|PARAMETER
+        |'[^'()]*'|"(?:[^"()`\\$]|\\[^\n()]|PARAMETER)*")*\)
+    |`[^()"'`\\$<#]*`|\$\(\([^()"'`\\$<>|&;#\n]*\)\)"""
+_PLAIN_REDIRECTION = r"""<<-?(["']?)\w+\1(?=\s|$)|<(?:<<|[&>])?(?![<(])|&?>>?[&|]?(?![>(])"""
+_PLAIN_COMMAND_RE = re.compile(r"""(?:\{[ \t])?
+    (?:[ \t]|\\.|[^\s(){}"'`\\$<>|&;#]\#*|\{[\w.,/-]*\}|PARAMETER|NESTED|REDIRECTION|'[^']*'
+        |"(?:[^"`\\$]|\\.|\$(?![({])|PARAMETER|NESTED)*")*
+    (?:(?<=[^\\][ \t])\#[^()"'`\\$<>\n]*)?""".replace("NESTED", _PLAIN_NESTED)
+    .replace("REDIRECTION", _PLAIN_REDIRECTION).replace("PARAMETER", _PLAIN_PARAMETER), re.DOTALL | re.VERBOSE)
+
+
+def _is_plain_managed_call(raw_segment, words):
+    """Whether a segment is nothing but a call of Yoyo's own wrapper, which no pattern of the project may match.
+
+    A pattern that matches the wrapped command would block the managed run that the gate itself demands. `run` decides
+    about that command. A call in another spelling can hide a command of its own, so the patterns still read it."""
+    return _is_managed_cli(words) and bool(_PLAIN_COMMAND_RE.fullmatch(raw_segment.strip()))
+
+
+def classify_segment(raw_segment, tokens, policy, more_texts=()):
+    """Classify one unwrapped command segment into (tier, framework, target_count, hint).
+
+    A policy pattern matches the segment, the joined tokens or one of `more_texts`. The detectors read only the tokens."""
+    if not tokens:
+        return "non-test", "none", 0, ""
+    # With more texts, this one is cut already, and `decide_segment` has asked about the text as written.
+    if not more_texts and _is_plain_managed_call(raw_segment, _executable_words(tokens)):
+        return "non-test", "t3-test-gate", 0, ""
+    texts = (raw_segment, " ".join(tokens), *more_texts)
+
     def matches(pattern):
         return any(re.search(pattern, text) for text in texts)
 
@@ -1874,40 +1848,13 @@ def _match_policy(texts, tokens, policy):
             default_tier = runner.get("defaultWithoutFocus", "repo-wide")
             hint = f"Pass a focus flag ({', '.join(focus_flags[:4])}) to {runner['name']}." if focus_flags else f"Use focused scope for {runner['name']}."
             return default_tier, rname, 0, hint
-    return None
-
-
-def _classify_managed(raw_segment, policy):
-    """The class of a call of Yoyo's own wrapper, which comes before every pattern of the project.
-
-    A pattern that matches the wrapped command would block the managed run that the gate itself demands. `run` decides
-    about that command. The patterns still read all that the shell runs beside it, in each form that they read of any
-    other command."""
-    found = [("non-test", "t3-test-gate", 0, "")]
-    for raw in _texts_beside(raw_segment):
-        text, words, _ = _read_shell(raw)
-        splits = [words, _safe_split_tokens(raw)]
-        splits += [invocation_error.peel_command_wrappers(_strip_shell_grammar(split))[2] for split in splits]
-        forms = (text, raw, _CONTINUATION_RE.sub(r"\1", raw), *map(" ".join, splits))
-        found.append(_match_policy(forms, words or [raw], policy) or found[0])
-    return max(found, key=lambda row: TIER_RANK[row[0]])
-
-
-def classify_segment(raw_segment, tokens, policy, more_texts=()):
-    """Classify one unwrapped command segment into (tier, framework, target_count, hint).
-
-    A policy pattern matches the segment, the joined tokens or one of `more_texts`. The detectors read only the tokens."""
-    if not tokens:
-        return "non-test", "none", 0, ""
-    # Exact script position only, so the name in an argument changes nothing.
-    if _is_managed_cli(_executable_words(tokens)):
-        return _classify_managed(raw_segment, policy)
-    matched = _match_policy((raw_segment, " ".join(tokens), *more_texts), tokens, policy)
-    if matched:
-        return matched
 
     # 3. Built-in generic framework detectors.
     cmd0 = Path(tokens[0]).name
+
+    # Never classify Yoyo's own test-gate wrapper invocation as a raw test (exact script position only).
+    if _is_managed_cli(tokens):
+        return "non-test", "t3-test-gate", 0, ""
 
     if cmd0 == "xcodebuild":
         return _classify_xcodebuild(tokens, policy)
@@ -2176,14 +2123,15 @@ def _command_text(raw_segment):
 def decide_segment(raw_segment, tokens, policy):
     """The one decision about a command for hook, check, run, unlock, failure capture and correction."""
     (text, is_redirected), words = _command_text(raw_segment), _executable_words(tokens)
-    if tokens and _is_managed_cli(words):  # With its redirections, which can run a process substitution.
-        return Decision(*_classify_managed(raw_segment, policy), None, VERIFICATION)
+    if tokens and _is_plain_managed_call(raw_segment, words):
+        return Decision("non-test", "t3-test-gate", 0, "", None, VERIFICATION)
     # A pattern can also be written for the words that shlex makes of a nested part or a line continuation.
     split = invocation_error.peel_command_wrappers(_strip_shell_grammar(_safe_split_tokens(raw_segment)))[2]
     written = (raw_segment, " ".join(split))
     tier, framework, count, hint = classify_segment(text, tokens, policy, written)
     decided = Decision(tier, framework, count, hint, None, VERIFICATION)
-    if not tokens:
+    # `run` decides about its inner command itself, so a pattern must not match that text here.
+    if not tokens or _is_managed_cli(words):
         return decided
     # Only these commands can be heavy. The others end here, without the module.
     if not (_runs_xcodebuild(words) or policy.get("heavyBuildPatterns") or policy.get("releaseBuildPatterns")):

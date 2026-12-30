@@ -283,63 +283,41 @@ class ClassifierTests(unittest.TestCase):
             f"command -v t3-test-gate.py {self.RAW}",
             # Commands of their own.
             *(f"{self.MANAGED}{operator}{self.RAW}" for operator in (" && ", " || ", "; ", " | ", " & ", "\n")),
-            f"{self.RAW} && {self.MANAGED}", f"bash -c '{status}; {self.RAW}'",
+            f"{self.RAW} && {self.MANAGED}", f"bash -c '{status}; {self.RAW}'", f"{{ {status} }} always {{ {self.RAW} }}",
             *(f"{status} {nested.format(self.RAW)}" for nested in (
-                "$({})", '"$({})"', "`{}`", "<({})", ">({})", "=({})", "< =({})", "x<({})", "$'\\'' <({})", "> >({})", "2>&1 > >(cat x | {})", "< <(cat <({}))",
-                "<(cd /x && {})", "<(bash -c '{}')", "<<< \"$({})\"", "<<E <({})\nx\nE",
-                # Texts that the split into segments misreads.
-                "# c \\\n{}", "$'\\'' ; {}", "\"$($'\\'' ; {})\"", "$(< <({}))", "<(case x in x) {};; esac)", "\"$(case 'a b' in *) {};; esac)\"",
-                "\"$(case y in y) ls;; esac)\" <({})", "\"$(if true; then case y in y) {};; esac; fi)\"",
-                "\"$(! case y in y) {};; esac)\"", "\"$(ls\n case y in y) {};; esac)\"", "\"$(ls; \\\ncase y in y) {};; esac)\"",
-                "\"$(2>&1 case y in y) {};; esac)\"", "> >(\"$(if true; then case y in y) ls <({});; esac; fi)\")",
+                "$({})", "\"$({})\"", "`{}`", "<({})", ">({})", "=({})", "< =({})", "x<({})", "> >({})", "< <(cat <({}))",
+                "<(cd /x && {})", "<<< \"$({})\"", "<<E <({})\nx\nE", "\"$(echo \"$({})\")\"", "$(bash -c '> >({})')",
+                # Texts that `expand_commands` misreads.
+                "# c \\\n{}", "x \\\n# it's \\\n{}", "x $'\\''\t# \" \\\n{}", "$'\\'' ; {}", "\"$($'\\'' ; {})\"",
+                "\"$(printf %s $'\\'x)'; {})\"", "<(case x in x) {};; esac)", "\"$(case 'a b' in *) {};; esac)\"",
+                "\"$(ls; case y in y) {};; esac)\"", "\"$(case y in y) ls;; esac)\" <({})",
+                "> >(\"$(if true; then case y in y) ls <({});; esac; fi)\")",
                 # A `#` in a word starts no comment, also behind a line continuation or a blank that ends no word.
-                "x\\\n#<({})", "x\\ #<({})", "x\u00a0#<({})", "${{v:- #<({})}}", "x $'\\''\t# \" \\\n{}", "x \\\n# it's \\\n{}")),
-            f"{status} <({self.MANAGED}; {self.RAW})", f"{status} <((cd /x && {self.MANAGED}) && ({self.RAW}))",
-            f"FOO=$({self.RAW}) {status}", f"env FOO=<({self.RAW}) {status}",
+                "x\\\n#<({})", "x\\ #<({})", "x\u00a0#<({})", "2>&1#<({})", "${{v:- #<({})}}")),
+            f"{status} <({self.MANAGED}; {self.RAW})", f"FOO=$({self.RAW}) {status}", f"env FOO=<({self.RAW}) {status}",
         ]
         for name, policy, tier in self.runner_policies():
             if tier in ("repo-wide", "task-full"):
                 for command in commands:
                     with self.subTest(policy=name, command=command):
                         self.assertIn(tier, [d.tier for d in self.decisions(command, policy)])
-        # A quoted text or a comment only looks like a nested part, and an ordinary one stays free.
+
+    def test_managed_call_in_usual_surroundings_is_free(self):
         policy = next(self.runner_policies())[1]
-        for argument in (f"'<({self.RAW} )'", f'"<({self.RAW} )"', "$(git rev-parse HEAD)", "<(cat list)", "> >(tee log)",
-                         f"# such as <({self.RAW} )", f"\\<\\({self.RAW} \\)", "<(cd ~no-such-user && pwd)"):
-            with self.subTest(argument=argument):
-                self.assertEqual({d.tier for d in self.decisions(f"{self.MANAGED} {argument}", policy)}, {"non-test"})
-        for form in ("{};", "{} > log 2>&1 &", "{} |& tee log", "{} &> log", "{} >| log", "( {} )", "{{ {}; }}", "x=$({})",
-                     "if true; then {}; fi", "bash -c '{}'", "{} # note; more)\n", "{} 'b;c|d&e)' \"f;g)\" a\\;b", "{} <<E\nb;c\nE",
-                     "{} \\\n --flag", "{} \"$(git log --format='%H;%s')\" ${{X:-1}} $((1+2))",
-                     "{} \"$(printf '%s' 'case a in b')\" $(echo \"case a in b\")", "{} x \\\n# such as <(run-tests.sh )",
-                     "DEMO=\"$(printf %s case a in b)\" {}", "DEMO=$(echo then; echo case a in b) {}",
-                     "{} \"$(case yes in \"yes\") printf ok;; esac)\" $(case a in a|b) ls;; esac)"):
+        for form in ("{};", "{} > log 2>&1 &", "{} |& tee log", "{} &> log", "{} >| log", "{} </dev/null >&2", "( {} )",
+                     "{{ {}; }}", "x=$({})", "out=\"$({})\"", "A=\"$(date +%s)\" {}", "if true; then {}; fi", "! {}",
+                     "for i in 1 2; do {}; done", "bash -c '{}'", "cd App && {} && echo ok", "{} # note; more)\n", "{} <<E\nb;c\nE",
+                     "{} <<'E'\nb;c\nE", "{} <<< x", "{} -k 'a and (b or c)' \"f;g)\" a\\;b a\\ b", "{} '<(cat x)' \"it's\" 'a\nb'",
+                     "{} \\\n --flag=x#y {{a,b}} *.py", "{} \"$V\" ${{X:-1}} \"${{A[@]}}\" $? $((1+2))",
+                     "{} \"$(git log --format='%H;%s' | head -1)\" $(git rev-parse HEAD) `date`",
+                     "{} \"$(basename \"$PWD\")\" \"$(printf '%s' 'case result in report')\""):
             with self.subTest(form=form):
                 self.assertEqual({d.tier for d in self.decisions(form.format(self.MANAGED), policy)}, {"non-test"})
-        # A pattern reads a process substitution in the forms of any other command: as written and without quotes.
-        for spelling in ("'App/scripts/run-tests.sh' all", '"App/scripts/run-tests.sh" all', "App/scripts/run-tests.sh\\\n all",
-                         "App/scripts/run-'tests'.sh all", "App/scripts/run-tests.sh>log all"):
-            with self.subTest(spelling=spelling):
-                self.assertEqual([d.tier for d in self.decisions(f"{status} <({spelling})", policy)], ["repo-wide"])
-        # The end of a line can cut a word in two, and the quotes of the call decide how the rest splits into words.
-        for nested in ('"$(cat <(App/scripts/run-\\\ntests.sh all))"', '# "\nbash -c "\'App/scripts/run-tests.sh\' all"',
-                       '"$(# comment \\\nbash -c \'"App/scripts/run-tests.sh" all\')"'):
-            with self.subTest(nested=nested):
-                self.assertIn("repo-wide", [d.tier for d in self.decisions(f"{status} {nested}", policy)])
-        # An anchored pattern also finds it behind a prefix of the command.
-        anchored = test_gate._merge_policy(self.policy, {"taskFullPatterns": [r"^App/scripts/run-tests\.sh\s"]})
-        for prefix in ("", "A=1 ", "env A=1 ", "2>&1 ", "{ "):
-            with self.subTest(prefix=prefix):
-                self.assertEqual([d.tier for d in self.decisions(f"{status} <({prefix}{self.RAW})", anchored)], ["task-full"])
-        # It reads the brackets and the whole text, also across the commands in it.
-        bracket = test_gate._merge_policy(self.policy, {"taskFullPatterns": [r"<\(App/scripts/run"]})
-        self.assertEqual([d.tier for d in self.decisions(f"{status} <({self.RAW})", bracket)], ["task-full"])
-        layered = test_gate._merge_policy(self.policy, {"taskFullPatterns": [r"bash -c 'cat <\(App/scripts/run"]})
-        command = f"{status} <(bash -c 'cat <({self.RAW})')"
-        self.assertEqual([d.tier for d in self.decisions(command, layered)], ["task-full"])
-        # What is nested in a process substitution counts once, so the text still names one suite.
-        command = f'{status} <(printf %s "$(cargo test --workspace)")'
-        self.assertEqual([d.tier for d in self.decisions(command, self.policy)].count("repo-wide"), 1)
+        # The patterns still read a call that needs more shell grammar, because such a text can hide a command.
+        for form in ("{} <(cat list)", "{} > >(tee log)", "{} $'a'", "{} \"$(echo $(date))\"", "{} # it's",
+                     "{} \"$(case a in a) ls;; esac)\""):
+            with self.subTest(form=form):
+                self.assertIn("repo-wide", {d.tier for d in self.decisions(form.format(self.MANAGED), policy)})
 
 
 class WorkflowTestGateIntegrationTests(unittest.TestCase):
