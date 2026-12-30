@@ -313,9 +313,11 @@ class ClassifierTests(unittest.TestCase):
                          "App/scripts/run-'tests'.sh all", "App/scripts/run-tests.sh>log all"):
             with self.subTest(spelling=spelling):
                 self.assertEqual([d.tier for d in self.decisions(f"{status} <({spelling})", policy)], ["repo-wide"])
-        # The end of a line can also cut a word in two.
-        command = f'{status} "$(cat <(App/scripts/run-\\\ntests.sh all))"'
-        self.assertIn("repo-wide", [d.tier for d in self.decisions(command, policy)])
+        # The end of a line can cut a word in two, and the quotes of the call decide how the rest splits into words.
+        for nested in ('"$(cat <(App/scripts/run-\\\ntests.sh all))"', '# "\nbash -c "\'App/scripts/run-tests.sh\' all"',
+                       '"$(# comment \\\nbash -c \'"App/scripts/run-tests.sh" all\')"'):
+            with self.subTest(nested=nested):
+                self.assertIn("repo-wide", [d.tier for d in self.decisions(f"{status} {nested}", policy)])
         # An anchored pattern also finds it behind a prefix of the command.
         anchored = test_gate._merge_policy(self.policy, {"taskFullPatterns": [r"^App/scripts/run-tests\.sh\s"]})
         for prefix in ("", "A=1 ", "env A=1 ", "2>&1 ", "{ "):

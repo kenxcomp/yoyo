@@ -959,19 +959,22 @@ _LITERAL_RE = re.compile(r"""\\.|\$'(?:\\.|[^'\\])*'|'[^']*'|(?<!\S)\#[^\n]*""",
 _PROCESS_START_RE = re.compile(r"[<>]\(|(?<![^\s<>])=\(")
 # The end of a command. `>&`, `&>` and `>|` are redirections.
 _COMMAND_END_RE = re.compile(r"[;)]|(?<![<>])[&|](?!>)")
+_WORD_CHARACTER_RE = re.compile(r"""[^\s"'\\]""")
 _CASE_RE = re.compile(r"\bcase\s(?:(?!\bcase\s).)*?\sin\s", re.DOTALL)
 
 
 def _texts_beside(segment):
     """What the shell runs besides the one simple command of this segment.
 
-    That is each nested part, with and without its brackets, and the lines behind the command, such as a heredoc or
-    what follows a comment with a final backslash. The whole segment counts if `expand_commands` misread it: another end
-    of a command is left in it, a nested part has no end, or one has a `case`, whose `x)` looks like its end."""
-    found, index, is_quoted = [], 0, False
+    That is the segment with blanks for the words of this command. Their quotes stay, because a split into words reads
+    the rest by them. A nested part and the lines behind the command also count alone. Such lines are a heredoc, or what
+    follows a comment with a final backslash. The whole segment counts if `expand_commands` misread it: another end of a
+    command is left in it, a nested part has no end, or one has a `case`, whose `x)` looks like its end."""
+    found, rest, index, is_quoted = [], [], 0, False
     while index < len(segment):
         literal = None if is_quoted and segment[index] != "\\" else _LITERAL_RE.match(segment, index)
         if literal:
+            rest.append(_WORD_CHARACTER_RE.sub(" ", literal[0]))
             index = literal.end()
             continue
         end, cut = _nested_end(segment, index), 1 if segment[index] == "`" else 2
@@ -979,20 +982,24 @@ def _texts_beside(segment):
             if _PROCESS_START_RE.match(segment, index):
                 end = _skip_balanced_parens(segment, index + 1)
             elif segment[index] == "\n":
-                return [*found, segment[index + 1:]]
+                found.append(segment[index + 1:])
+                rest.append(segment[index:])
+                break
             elif _COMMAND_END_RE.match(segment, index):
                 return [segment]
         if end > index:
             if _CASE_RE.search(segment, index, end):
                 return [segment]
-            found += [segment[index:end], segment[index + cut:end - 1]]
+            found.append(segment[index + cut:end - 1])
+            rest.append(segment[index:end])
         elif _NESTED_RE.match(segment, index):
             return [segment]
         else:
             is_quoted ^= segment[index] == '"'
+            rest.append(_WORD_CHARACTER_RE.sub(" ", segment[index]))
             end = index + 1
         index = end
-    return found
+    return [*found, "".join(rest)] if found else []
 
 
 def _strip_shell_grammar(tokens):
