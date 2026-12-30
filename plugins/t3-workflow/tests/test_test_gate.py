@@ -303,6 +303,14 @@ class ClassifierTests(unittest.TestCase):
             f"A=\"$(S='{self.RAW}'; $S)\" {status}", f"env A=$(bash -c -- '{self.RAW}') {status}",
             f"true && \\\n  A=$(bash -c -e '{self.RAW}') {status}", f"'env' A=$(bash -c -e '{self.RAW}') {status}",
             f"X='{self.RAW} '; $X/t3-test-gate.py {self.RAW}",
+            # The shell expands a value again.
+            f"X='a[$({self.RAW})]' Y=$((X)) {status}", f"X='$({self.RAW})' Y=${{X@P}} {status}", f"{status} >&'$({self.RAW})'",
+            f"{status} >&2'$({self.RAW})'", f"X='a[$({self.RAW})]' Z=abc Y=\"$Z[X]\" {status}",
+            # An expansion before the script makes another word the command.
+            f"env A=1$IFS{self.RAW} {status}", f"env -u $X -u {self.RAW} {status}", f"timeout {{5,{self.RAW}}} {status}",
+            f"env -u {{fd}}>x -u {self.RAW} {status}", f"env -u t3-test-gate.py {{a,{self.RAW}}} {status}",
+            f"X+=/t3-test-gate.py env -u t3-test-gate.py {self.RAW}", f"env -u \"$X/t3-test-gate.py {self.RAW}\" {status} <(x)",
+            f"python3 -W $X -W -c 'import os; os.system(\"{self.RAW}\")#/t3-test-gate.py'",
         ]
         for name, policy, tier in self.runner_policies():
             if tier in ("repo-wide", "task-full"):
@@ -321,7 +329,9 @@ class ClassifierTests(unittest.TestCase):
                      "{} \"$V\" ${{X:-1}} \"${{A[@]}}\" $? $((1+2))"):
             with self.subTest(form=form):
                 self.assertEqual({d.tier for d in self.decisions(form.format(self.MANAGED), policy)}, {"non-test"})
-        for script in ('python3 -B "$PLUGIN_ROOT/scripts/t3-test-gate.py"', "./t3-test-gate.py"):
+        for script in ('python3 -B "$PLUGIN_ROOT/scripts/t3-test-gate.py"', "python3 $ROOT/t3-test-gate.py", "./t3-test-gate.py",
+                       "python3 \"${ROOT}\"/t3-test-gate.py", "FOO='a b' BAR=\"$X/${Y}\" \\\n  python3 -B '/a b/t3-test-gate.py'",
+                       "{ ! timeout 60 python3 /x/t3-test-gate.py"):
             with self.subTest(script=script):
                 self.assertEqual({d.tier for d in self.decisions(f"{script} run -- {self.RAW}", policy)}, {"non-test"})
         # The patterns still read a call that can start another command, or that needs more shell grammar.
@@ -332,10 +342,11 @@ class ClassifierTests(unittest.TestCase):
     def test_plain_spelling_is_read_in_linear_time(self):
         """A spelling that is not plain ends the search at once, also behind many parts that could be read in two ways."""
         parts = ("a", "$X", "$$", "${X}", "$((1))", "\\a", "'a'", '"a"', '"$X"', "{a}", "x#", " ", "\t", " #", ">a ", "2>&1 ",
-                 "&>a ", "<&>", "<<<a ", "<<'E' ")
+                 "&>a ", "<&>", "<<<a ", "<<'E' ", "a ", "t3-test-gate.py ", "\\\n", 'A="$X" ')
         start = time.monotonic()
         for text in [part * 20000 for part in parts] + [f'"{part * 20000}"' for part in ("a", "$X", "$ ", "${X}", "\\a")]:
-            self.assertIsNone(test_gate._PLAIN_COMMAND_RE.fullmatch(f"{self.MANAGED} {text}\n<(x)"), text[:40])
+            for segment in (f"{self.MANAGED} {text}\n<(x)", f"env {text} {self.MANAGED}\n<(x)"):
+                self.assertFalse(test_gate._is_plain_managed_call(segment), segment[:80])
         self.assertLess(time.monotonic() - start, 5)
 
 
