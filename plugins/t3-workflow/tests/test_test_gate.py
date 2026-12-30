@@ -301,6 +301,12 @@ class ClassifierTests(unittest.TestCase):
                          f"# such as <({self.RAW} )", f"\\<\\({self.RAW} \\)", "<(cd ~no-such-user && pwd)"):
             with self.subTest(argument=argument):
                 self.assertEqual({d.tier for d in self.decisions(f"{self.MANAGED} {argument}", policy)}, {"non-test"})
+        # A pattern for the start of a command also finds one that a shell in a process substitution starts.
+        anchored = test_gate._merge_policy(self.policy, {"taskFullPatterns": [r"^App/scripts/run-tests\.sh all$"]})
+        for nested in ("{}", "cd /x && {}", "(cd /x; {})", "bash -c '{}'", "env A=1 sh -ec '{}; x'", "eval {}", "zsh -c \"bash -c '{}'\""):
+            with self.subTest(nested=nested):
+                command = f"{status} <({nested.format(self.RAW)})"
+                self.assertEqual([d.tier for d in self.decisions(command, anchored)], ["task-full"])
         # What is nested in a process substitution counts once, so the text still names one suite.
         command = f'{status} <(printf %s "$(cargo test --workspace)")'
         self.assertEqual([d.tier for d in self.decisions(command, self.policy)].count("repo-wide"), 1)

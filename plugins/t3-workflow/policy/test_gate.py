@@ -1003,6 +1003,19 @@ def _executable_words(tokens):
     return _strip_shell_grammar(words) or list(tokens)
 
 
+def _inline_script(words):
+    """The command text of `sh -c TEXT` or `eval TEXT`, or None."""
+    name = Path(words[0]).name
+    if name == "eval" and len(words) > 1:
+        return " ".join(words[1:])
+    for option, value in zip(words[1:], words[2:]) if name in SHELL_BINARIES else ():
+        if option == "--":
+            break
+        if option.startswith("-") and not option.startswith("--") and "c" in option[1:]:
+            return value
+    return None
+
+
 def _runs_xcodebuild(words):
     return bool(words) and os.path.basename(words[0]).lower() == "xcodebuild"
 
@@ -1241,17 +1254,9 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
         first_base = Path(executed[0]).name
 
         # Recursively expand sh/bash/zsh -c "..." (or stdin heredoc) and eval "..."
+        inner = _inline_script(executed)
         if first_base in SHELL_BINARIES:
-            c_idx = None
-            for k in range(1, len(executed)):
-                arg = executed[k]
-                if arg == "--":
-                    break
-                if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
-                    c_idx = k
-                    break
-            if c_idx is not None and c_idx + 1 < len(executed):
-                inner = executed[c_idx + 1]
+            if inner is not None:
                 nested(inner, seg_cwds, trace and trace.enter(here))
                 if "t3-workflow-state.json" in seg:
                     results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, ""))
@@ -1261,8 +1266,7 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
                 if "t3-workflow-state.json" in seg:
                     results.append((tuple(dict.fromkeys(seg_cwds)), seg, unwrapped, env_overrides, ""))
                 continue
-        if first_base == "eval" and len(executed) > 1:
-            inner = " ".join(executed[1:])
+        if first_base == "eval" and inner is not None:
             nested(inner, seg_cwds, trace and trace.enter(here))
             continue
 
@@ -1804,10 +1808,11 @@ def _classify_managed(raw_segment, policy):
     found, texts = [("non-test", "t3-test-gate", 0, "")], _process_substitutions(raw_segment)
     while texts:
         for segment, is_sub, *_ in split_shell_segments_with_ops(texts.pop()):
-            if is_sub:
-                texts.append(segment)
+            words = [] if is_sub else _executable_words(_strip_shell_grammar(_read_shell(segment)[1]))
+            inner = segment if is_sub else words and _inline_script(words)
+            if inner:
+                texts.append(inner)
             else:
-                words = _executable_words(_strip_shell_grammar(_read_shell(segment)[1]))
                 found.append(classify_segment(segment, words, policy))
     return max(found, key=lambda row: TIER_RANK[row[0]])
 
