@@ -10,6 +10,7 @@ from autonomous.session import acceptance, takeovers
 
 from .contracts import decode, require
 from .group_store import atomic_write_json, file_lock, find_group, groups_root, read_private_json
+from .host_response import header
 
 DEFAULT_THRESHOLD = 20
 _NUMBER = re.compile(r"[1-9][0-9]{0,8}")
@@ -87,7 +88,7 @@ def rotation_field(group):
 def own_run(raw, lead):
     """The ordinal of the run that executes now, from the host's answer about the lead's own thread, or None."""
     try:
-        thread = decode(raw).get("thread")
+        thread = header(decode(raw).get("thread"), "threadId", "activeRunId")
         return ordinal(thread["activeRunId"]) if thread["threadId"] == lead else None
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return None

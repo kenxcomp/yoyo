@@ -1,0 +1,9 @@
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "One decoder instead of a field default in each consumer"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Host answers, canonical rows and domain gates each have one owner"}
+{"file": "docs/agent-architecture.md", "reason": "Stage authority, evidence and recovery rules"}
+{"file": ".trellis/tasks/12-30-compat-t3-0-1-18-mcp-schema/research/host-schema.md", "reason": "Fields that each host shape sends and omits"}
+{"file": "plugins/t3-workflow/references/sidebar.md", "reason": "Envelope format, reason codes, archive proof and group confirmation"}
+{"file": "plugins/t3-workflow/references/cross-repo.md", "reason": "Saved project listings, name selection and evidence_required"}
+{"file": "plugins/t3-workflow/references/coordinator-cleanup.md", "reason": "Retirement evidence, archive steps and recovery"}
+{"file": "plugins/t3-workflow/references/kerrigan.md", "reason": "Request lifecycle and human-quote checks"}
+{"file": "plugins/t3-workflow/references/peer-inquiry.md", "reason": "Release gates and answer evidence"}

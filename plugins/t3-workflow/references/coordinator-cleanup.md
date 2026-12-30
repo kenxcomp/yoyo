@@ -161,6 +161,16 @@ is not below its own total, or a last page without rows, unless it is the only p
 a malformed page or `parentThreadId`, two different rows of one thread, or a row of another project. A single page must have
 as many threads as its total.
 
+**Listing rows.** Complete rows and the compact ones of T3 Code 0.1.18 ([sidebar](sidebar.md), "Compact rows") are both
+accepted. A row must agree with the read of its thread in the settlement and the status, in the latest run when the row
+shows it, and in an archive that the row shows. Otherwise the result is `evidence_invalid`. When a compact row of an
+imported thread contradicts its settled read, collect a complete listing with `t3 thread list --json`.
+
+**Hidden sidebar groups.** A row without `group` means that the listing shows no membership. The host leaves the field
+out for a thread without a group, and for every thread while "Thread groups" is off. Both count as no other sidebar
+group: no `ungroup-worker` is planned, and an outstanding one is done. The host refuses `ungroup` while groups are off,
+an archive does not change the stored group, and `unarchive` restores the thread with it.
+
 **`active_children`** is one request per environment with `allProjects`, `includeSubagents`, `limit: 1000` and the
 `statuses` `preparing`, `queued`, `starting`, `running` and `waiting`. It must be one complete page with a null cursor and
 as many threads as its total. Its rows are used only to find working children of the Coordinator (`coordinator_busy`),
@@ -370,7 +380,9 @@ where an unchanged target gives `action_refused`.
 
 Checked against T3 Code 0.1.17. A message counts as written by a human only when every line holds:
 
-1. `type` is `user_message`, `visibility` is `local` and `sourceThreadId` is this thread.
+1. `type` is `user_message`, `visibility` is `local` and `sourceThreadId` is this thread. In the compact form of 0.1.18
+   both can be absent with this meaning. An item that still shows any field at its default value has the complete form,
+   and then an absent one fails.
 2. `createdBy` is `user` and `creationSource` is `web` or `mobile`. Agents, the CLI, automations and providers get other
    values.
 3. `senderThreadId` is absent and `messageId` does not start with `scheduled-task-message:`. A scheduled prompt keeps the

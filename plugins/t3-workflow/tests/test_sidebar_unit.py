@@ -809,6 +809,262 @@ class TidyTest(RepositoryCase):
         self.assertEqual(self.plan(row("legacy", "G"), row("L0"))["items"], [])
 
 
+AT, NEWER = "2026-01-02T03:04:05.000Z", "run:thread:W:ordinal:3"
+
+
+def full(thread, group=None, *, settled=True, **fields):
+    """A complete raw row, as the CLI gives it."""
+    base = {"threadId": thread, "projectId": "p1", "title": thread, "status": "completed", "settled": settled,
+            "settledAt": AT if settled else None, "snoozed": False, "snoozedUntil": None, "pinned": False,
+            "waitingForInput": False, "blockedOnThreadWait": False, "pendingBackgroundTasks": [],
+            "interactionMode": "default", "latestRunId": RUN, "parentThreadId": None, "relationshipToParent": None,
+            **({"group": {"id": group, "name": group}} if group else {})}
+    return {**base, **fields}
+
+
+def compact(raw):
+    """The same row as T3 Code 0.1.18 sends it to a caller inside a thread."""
+    default, dropped = full("x"), ("settled", "projectId", "latestRunId")
+    kept = ("threadId", "title", "status", "settledAt", "snoozedUntil")
+    return {name: value for name, value in raw.items()
+            if name in kept or name not in dropped and (name not in default or value != default[name])}
+
+
+class HostFormCase(RepositoryCase):
+    """Decisions from raw host rows, through the envelope as the commands read it."""
+
+    def enveloped(self, *rows, project="p1"):
+        page = {"projectId": project, "threads": list(rows), "total": len(rows), "nextCursor": None}
+        return observations.make_envelope(json.dumps(page), "local", project)[0]
+
+    def listings(self, *files):
+        found = observations.Listings()
+        for data in files:
+            found.add(self.save(data), "local")
+        return found
+
+    def context(self, *files, confirmation=None):
+        return placement.Context(self.load(), [], self.listings(*files), confirmation)
+
+    def place(self, *files, **options):
+        return placement.place(self.context(*files, **options), ("local", "W"), self.gid)
+
+    def pin(self, *files, **options):
+        return placement.pin(self.context(*files, **options), "L", self.gid)
+
+    def archived(self, *files, **state):
+        return archive.archive_worker(self.load(), [], group_id=self.gid, task_id="t1", thread="W", read=read(**state),
+                                      listing_paths=[self.save(data) for data in files])
+
+    def tidied(self, *envelopes, projects=("p1",)):
+        inventory = [{"environmentId": "local", "complete": True, "linkedEnvironments": [],
+                      "projects": [{"id": name, "workspaceRoot": str(self.repo)} for name in projects]}]
+        listings = observations.Listings()
+        for data in envelopes:
+            listings.add_envelope(self.save(data))
+        return tidy.Planner([self.load()], listings, observations.coverage(inventory, listings)).plan()
+
+    def planned(self, plan):
+        return {*self.show(plan), *(pair for entry in plan["confirm"] for pair in self.show(entry))}
+
+    def skipped(self, plan):
+        return {entry["threadId"]: entry["reasons"] for entry in plan["skipped"]}
+
+
+class HostFormsTest(HostFormCase):
+    def test_a_compact_plan_has_nothing_that_newer_work_could_forbid(self):
+        self.cleaned_task()
+        lead = full("L", settled=False, pinned=True)
+        for name, rows in {
+            "settled in the background": [full("W", BG), lead],
+            "settled beside a staying member": [full("W", "G"), full("L", "G", settled=False)],
+            "settled and to be confirmed": [full("W", "G"), lead],
+            "unsettled": [full("W", settled=False), lead],
+            "unsettled in a manual group": [full("W", "G", settled=False), lead],
+        }.items():
+            for deferred in (False, True):
+                with self.subTest(name, deferred=deferred):
+                    if deferred:
+                        self.defer()
+                    newer = self.tidied(self.enveloped({**rows[0], "latestRunId": NEWER}, rows[1]))
+                    plan = self.tidied(self.enveloped(*map(compact, rows)))
+                    self.assertTrue(plan["coverage"]["complete"])
+                    self.assertLessEqual(self.planned(plan), self.planned(newer))
+                    self.assertEqual(plan["counts"]["archive"], 0)
+                    self.assertEqual(self.skipped(plan)["W"][-1], "latest_run_unproven")
+                    self.assertEqual("archive_deferred" in self.skipped(plan)["W"], deferred)
+                    self.undefer()
+
+    def defer(self):
+        self.submit("c-t1", "task.settle", taskId="t1", workerThreadId="W",
+                    payload={"worktreePath": "/tmp/wt-w", "archiveBy": "lead"})
+
+    def undefer(self):
+        with self.edit() as group:
+            group["commands"].pop("c-t1", None)
+
+    def test_a_full_row_still_plans_the_archive(self):
+        self.cleaned_task()
+        self.assertEqual(self.show(self.tidied(self.enveloped(full("W", BG)))), [("archive", "W")])
+        self.assertEqual(self.tidied(self.enveloped(full("W", "G")))["counts"], {"pin": 0, "move": 1, "archive": 1})
+
+    def test_a_settled_worker_alone_in_a_manual_group_stays_there(self):
+        self.cleaned_task()
+        shown = self.enveloped(compact(full("W", "G")))
+        plan = self.tidied(shown)
+        self.assertEqual((plan["items"], plan["confirm"]), ([], []))
+        self.assertEqual(plan["counts"], {"pin": 0, "move": 0, "archive": 0})
+        self.assertEqual(self.skipped(plan), {"W": ["in_other_group", "latest_run_unproven"]})
+        self.assertEqual(self.place(shown), {"calls": [], "reasons": ["cannot_leave_group"]})
+        self.assertEqual(self.archived(shown), {"calls": [], "reasons": ["in_other_group"]})
+        # Outside another group the fresh read alone proves the archive.
+        self.assertEqual(actions(self.archived(self.enveloped(compact(full("W", BG))))), ["archive"])
+
+    def test_a_shown_archive_gets_no_call(self):
+        self.cleaned_task()
+        gone = {"calls": [], "reasons": ["already_archived"]}
+        for form in (dict, compact):
+            for change in ({"archivedAt": AT}, {"archived": True}):
+                for group in (None, "G"):
+                    with self.subTest(form=form.__name__, change=change, group=group):
+                        shown = self.enveloped(*(form({**full(name, group), **change}) for name in "WL"))
+                        self.assertEqual((self.place(shown), self.pin(shown)), (gone, gone))
+                        self.assertEqual(self.archived(shown), {"calls": [], "reasons": [
+                            "already_archived", *(["in_other_group"] if group else [])]})
+                        plan = self.tidied(shown)
+                        self.assertEqual((plan["items"], plan["confirm"], plan["skipped"]), ([], [], []))
+
+    def test_an_archived_thread_is_no_member_of_its_group(self):
+        self.task()
+        lead = {**full("L", "G", settled=False), "archivedAt": AT}
+        shown = self.enveloped(full("W", "G", settled=False), lead)
+        self.assertEqual(self.place(shown)["reasons"], ["cannot_leave_group"])
+        (entry,) = self.tidied(shown)["confirm"]
+        self.assertEqual([member["threadId"] for member in entry["members"]], ["W"])
+
+    def test_an_older_envelope_is_no_conflict(self):
+        self.cleaned_task()
+        shown = self.enveloped(full("W", BG))
+        older = {**shown, "threads": [{name: value for name, value in row.items() if name != "archived"}
+                                      for row in shown["threads"]]}
+        self.assertEqual(len(older["threads"][0]), len(shown["threads"][0]) - 1)
+        denied = self.enveloped({**full("W", BG), "archived": False, "archivedAt": None})
+        for files in ((older,), (older, shown), (shown, older), (older, denied), (denied, older)):
+            self.assertEqual(self.archived(*files), {"calls": [layout.organize("archive", "W")], "reasons": []})
+            self.assertEqual(self.show(self.tidied(*files)), [("archive", "W")])
+        archived = self.enveloped({**full("W", BG), "archivedAt": AT})
+        self.assertEqual(self.archived(older, archived)["reasons"], ["listing_conflict"])
+
+    def test_a_higher_run_count_alone_does_not_block_an_unarchived_worker(self):
+        self.cleaned_task()
+        shown = self.enveloped(full("W", BG))
+        self.assertEqual(self.archived(shown, runCount=5), {"calls": [layout.organize("archive", "W")], "reasons": []})
+        self.assertEqual(self.archived(shown, runCount=5, latestRunId=NEWER)["reasons"], ["newer_run"])
+
+
+class RefusedEvidenceTest(HostFormCase):
+    """A file that cannot be used speaks against each thread that it names, whatever another file shows."""
+    CONFLICT = {"calls": [], "reasons": ["listing_conflict"]}
+
+    def setUp(self):
+        super().setUp()
+        self.cleaned_task()
+        self.usable = self.enveloped(full("W", BG), full("L", settled=False))
+        damaged = [{**full("W", BG), "settled": 0}, full("L", settled=False)]
+        page = {"projectId": "p1", "total": 2, "nextCursor": None}
+        envelope = {"version": 1, "environmentId": "local", "projectId": "p1", "complete": True}
+        good = self.usable["threads"]
+        self.raw = {"array": damaged, "one page": {**page, "threads": damaged},
+                    "two pages": [{**page, "threads": damaged[:1]}, {**page, "threads": damaged[1:]}],
+                    "rows of another project": {**page, "projectId": "p2", "threads": [full("W"), full("L")]}}
+        self.stored = {**{"envelope of " + name: observations.make_envelope(json.dumps(data), "local", "p1")[0]
+                          for name, data in self.raw.items()},
+                       "malformed stored row": {**envelope, "threads": damaged},
+                       "invalid envelope field": {**envelope, "complete": "yes", "threads": good},
+                       "invalid refused list": {**envelope, "threads": good, "refusedThreads": ["W", 1]},
+                       "refused list only": {**envelope, "threads": [], "refusedThreads": ["L", "W"]},
+                       "refused list beside rows": {**envelope, "threads": good, "refusedThreads": ["W"]}}
+
+    def orders(self, bad):
+        return {"alone": (bad,), "first": (bad, self.usable), "last": (self.usable, bad)}.items()
+
+    def test_the_usable_file_alone_allows_every_call(self):
+        self.assertEqual(actions(self.pin(self.usable)), ["pin"])
+        self.assertEqual(self.place(self.usable)["reasons"], ["already_placed"])
+        self.assertEqual(actions(self.archived(self.usable)), ["archive"])
+        self.assertEqual(self.planned(self.tidied(self.usable)), {("pin", "L")})
+
+    def test_an_unusable_file_blocks_every_decision(self):
+        for name, bad in {**self.raw, **self.stored}.items():
+            if name in self.stored and name.startswith("envelope of"):
+                self.assertEqual((bad["threads"], bad["complete"], bad["refusedThreads"]), ([], False, ["L", "W"]))
+            for order, files in self.orders(bad):
+                with self.subTest(name, order=order):
+                    self.assertEqual(self.place(*files), self.CONFLICT)
+                    self.assertEqual(self.pin(*files), self.CONFLICT)
+                    self.assertEqual(self.archived(*files), self.CONFLICT)
+
+    def test_tidy_skips_each_refused_thread(self):
+        for name, bad in self.stored.items():
+            for order, files in self.orders(bad):
+                with self.subTest(name, order=order):
+                    plan = self.tidied(*files)
+                    self.assertEqual((plan["items"], plan["confirm"]), ([], []))
+                    self.assertEqual(self.skipped(plan), {"L": ["listing_conflict"], "W": ["listing_conflict"]})
+                    self.assertIn({"environmentId": "local", "projectId": None}, plan["coverage"]["missing"])
+
+    def test_a_refused_thread_voids_a_confirmation(self):
+        self.task("t2", "W2")
+        shown = self.enveloped(full("W2", "G", settled=False))
+        agreed = self.tidied(shown)
+        self.assertEqual(self.planned(agreed), {("move", "W2")})
+        inventories = [{"environmentId": "local", "complete": True, "linkedEnvironments": [],
+                        "projects": [{"id": "p1"}]}]
+        for name, bad in {"nothing": None, **self.stored}.items():
+            for files in ((shown,),) if bad is None else ((bad, shown), (shown, bad)):
+                with self.subTest(name, first=files[0] is bad):
+                    context = self.context(*files, confirmation=placement.Confirmation("G", agreed, inventories))
+                    result = placement.place(context, ("local", "W2"), self.gid)
+                    self.assertEqual(actions(result), ["ungroup", "group"] if bad is None else [])
+                    plan = self.tidied(*files)
+                    self.assertEqual(len(plan["confirm"]), int(bad is None))
+                    if bad is not None:
+                        self.assertEqual(result["reasons"], ["confirmation_invalid", "cannot_leave_group"])
+                        self.assertEqual(self.skipped(plan)["W"], ["listing_conflict"])
+
+    def test_an_unusable_file_shows_no_row(self):
+        for name, bad in {**self.raw, **self.stored}.items():
+            with self.subTest(name):
+                self.assertEqual(self.listings(bad).rows, {})
+
+    def test_an_envelope_of_an_unusable_file_allows_no_call_for_another_thread(self):
+        self.task("t2", "W2")
+        bad = self.stored["refused list only"]
+        self.assertEqual(placement.place(self.context(bad), ("local", "W2"), self.gid),
+                         {"calls": [], "reasons": ["thread_not_listed"]})
+
+    def test_an_empty_page_of_an_invalid_project_is_unusable(self):
+        page = {"projectId": 1, "threads": [], "total": 0, "nextCursor": None}
+        envelope, error = observations.make_envelope(json.dumps(page), "local", "p1")
+        self.assertIn("projectId", error)
+        self.assertIs(envelope["complete"], False)
+        self.assertEqual(self.listings(page).lookup(("local", "W")), (None, "listing_unavailable"))
+
+    def test_a_missing_file_refuses_nothing(self):
+        listings = observations.Listings()
+        listings.add(str(self.tmp / "gone.json"), "local")
+        listings.add(self.save({"threads": [{"threadId": ""}]}), "local")
+        context = placement.Context(self.load(), [], listings)
+        self.assertEqual((listings.refused, listings.lookup(("local", "W"))), (set(), (None, "listing_unavailable")))
+        self.assertEqual(actions(placement.pin(context, "L", self.gid)), ["pin"])
+        # The same thread ID in another environment is another thread.
+        other = observations.Listings()
+        other.add(self.save(self.raw["array"]), "env-2")
+        other.add_envelope(self.save(self.usable))
+        self.assertIsNone(other.lookup(("local", "W"))[1])
+        self.assertEqual(other.lookup(("env-2", "W"))[1], "listing_conflict")
+
+
 class CleanupBindingTest(RepositoryCase):
     """A confirmed cleanup proves nothing about a Worker that no current record binds."""
 

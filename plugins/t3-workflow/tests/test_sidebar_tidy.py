@@ -445,3 +445,48 @@ class Tidy(SidebarFixture):
         self.assertIsNone(failure)
         self.assert_empty(evidence.plan(done=[first, second]))
         self.assert_counts(evidence.plan(), pin=1, move=1)
+
+    def test_a_refused_listing_blocks_tidy_and_every_item_command(self):
+        gid = self.bootstrap()
+        self.cleaned(gid, group=MANUAL)
+        self.complete(gid, "cleanup")
+        self.host.add(LEAD, pinned=True)
+        self.host.add(DISPATCHER, group=BACKGROUND)
+        evidence = TidyEvidence(self)
+        usable, = evidence.envelopes()
+        agreed = evidence.plan()
+        item, = agreed["confirm"][0]["items"]
+        self.assertEqual(item["threadId"], WORKER)
+        invalid = [dict(row, pinned="no") if row["threadId"] == DISPATCHER else row for row in usable["threads"]]
+        only = [row for row in invalid if row["threadId"] == DISPATCHER]
+
+        def saved(rows):
+            return self.sidebar("envelope", "--environment", LOCAL, "--project", PROJECT, body=rows)
+
+        def place(files, thread=WORKER, confirm=()):
+            return self.sidebar("place", "--thread", thread, "--group", gid, *evidence.evidence_args(files), *confirm)
+
+        self.assertEqual(saved(only)["refusedThreads"], [DISPATCHER])
+        everyone = {WORKER, DISPATCHER, LEAD}
+        for case, bad, named in (
+            ("saved", saved(invalid), everyone), ("malformed stored row", dict(usable, threads=invalid), everyone),
+            ("invalid field", dict(usable, complete="yes"), everyone), ("one thread", saved(only), {DISPATCHER}),
+        ):
+            for order, files in (("alone", [bad]), ("first", [bad, usable]), ("last", [usable, bad])):
+                with self.subTest(case=case, order=order):
+                    plan = evidence.plan(envelopes=files)
+                    self.assert_empty(plan)
+                    self.assertFalse(plan["coverage"]["complete"])
+                    for thread in named:
+                        self.assertEqual(evidence.skip_reasons(plan, thread), {"listing_conflict"})
+                        if thread != LEAD:
+                            self.assert_calls(place(files, thread), reason="listing_conflict")
+                    if LEAD in named:
+                        self.assert_calls(self.sidebar("pin", "--thread", LEAD, "--group", gid,
+                                                       *evidence.evidence_args(files)), reason="listing_conflict")
+                        result = self.archive(gid, listing=self.file(files[0]), extra=evidence.evidence_args(files))
+                        self.assert_calls(result, reason="listing_conflict")
+                    # The Dispatcher can be in the confirmed group, whatever the complete listing shows.
+                    self.assertEqual(place(files, confirm=evidence.confirm_args(agreed))["calls"], [])
+        self.assertEqual(place([usable], confirm=evidence.confirm_args(agreed))["calls"],
+                         [call("ungroup", WORKER), call("group", WORKER)])

@@ -1,4 +1,7 @@
 """Thread listings: which projects are listed, and what one listing or its page chain proves."""
+from itertools import repeat
+
+from communication import host_response
 from communication.contracts import require
 from sidebar import observations
 
@@ -85,20 +88,22 @@ def _check_chain(pages):
         raise Incomplete("the last page is empty")
 
 
-def _rows(raw):
+def _rows(raw, projects=repeat(None)):
+    """{thread ID: row}. `projects` has the project of the page of each row, or None."""
     rows = {}
-    for item in raw:
-        parent = item.get("parentThreadId") if isinstance(item, dict) else None
-        require(parent is None or observations.is_text(parent), "invalid parentThreadId")
-        row = {**observations.parse_row(item), "parent": parent,
-               "waits": item.get("blockedOnThreadWait"), "hasGroup": "group" in item}
+    for item, project in zip(raw, projects):
+        found = host_response.listing_row(item, project)
+        row = {**observations.project_row(found), "parent": found["parentThreadId"],
+               "waits": found["blockedOnThreadWait"], "showsRun": found["showsRun"]}
         require(rows.setdefault(row["threadId"], row) == row, "two different rows for one thread")
     return rows
 
 
 def _read_pages(pages):
     _check_chain(pages)
-    rows = _rows([row for page in pages for row in page["threads"]])
+    projects = [host_response.page_project(page) for page in pages]
+    rows = _rows([row for page in pages for row in page["threads"]],
+                 [project for page, project in zip(pages, projects) for _row in page["threads"]])
     # Only between two requests can a thread come, go or appear twice.
     if len(pages) == 1 and len(rows) != pages[0]["total"]:
         raise Incomplete("the page has fewer threads than its total")

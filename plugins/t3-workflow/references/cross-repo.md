@@ -11,7 +11,7 @@ Every command prints one JSON object on one line, with a text field `outcome`.
 - Exit 0: a determined outcome, including a question for the user.
 - Exit 2: an error. stdout is empty and stderr has one line that starts with `t3-cross-repo:`.
 - `hostCall` is `{"tool", "args"}`. It exists only when `outcome` is `ready`. `dispatch` is `ready` without a `hostCall`, because `group submit` is the next step.
-- `calls` lists read-only `t3_thread_read` calls that are still needed. It exists only with `evidence_required`.
+- `calls` lists read-only host calls that are still needed: `t3_thread_read`, or `t3_project_read` for a name (section 3). It exists only with `evidence_required`.
 
 Damaged or incomplete input is always exit 2. It never becomes an empty result.
 
@@ -25,11 +25,15 @@ Damaged or incomplete input is always exit 2. It never becomes an empty result.
 | `--read THREAD=FILE` | One `t3_thread_read` result of exactly that thread. Repeatable |
 | `--worker-read FILE` | Every `t3_thread_read` page of the Worker thread, newest first, back to the page without an `earlierPosition` or with null there: `[{"requestedCursor": null, "page": {...}}, {"requestedCursor": 42, "page": {...}}]`. `requestedCursor` is the `beforePosition` of that read. The first one is null and each later one equals the `earlierPosition` of the page before it. No other key is allowed. A single read that reaches the start of the thread can be saved as its plain page object. Read with `maxCharsPerItem: 20000` and `runLimit: 50` |
 
+The newest page of `--worker-read` must show the project and the worktree. T3 Code 0.1.18 shows only the thread itself on the later pages, and what they repeat must agree with the newest one.
+
 A cut text in `--worker-read` matters only where the missing part could change the proof. Its last visible line never counts as a complete line. A binding needs the complete marker line in the visible part of the oldest user message. For `group complete`, every later user message from `sendIntentBy` that is cut must show the marker of this command as a complete line. Otherwise the read is refused.
 
-Every project needs a text `id`, `title` and `workspaceRoot`. `archivedAt` and `deletedAt` are null or text. One project ID with two different rows is an error, and so is a repeated cursor.
+Every project needs a text `id`, `title` and `workspaceRoot`. `archivedAt`, `deletedAt`, `pinnedAt` and `repositoryIdentity` can be absent, which means null. T3 Code 0.1.18 leaves them out for a caller inside a thread, and it shows of the repository only the `canonicalKey`. The times are otherwise null or text. One project ID with two different rows is an error, and so is a repeated cursor.
 
-A `--read` file is either a result with a `thread` object, or the host's answer that the thread does not exist: `{"_tag": "OrchestratorMcpFailure", "code": "thread_not_found", ...}`. The `thread` needs the same `threadId`, boolean `settled` and `archived`, a text `projectId` and a present `relationshipToParent` that is null or text. `link` is optional. Anything else is an error.
+The array of `--projects` and `--linked-projects` can also hold `{"read": ANSWER}` entries at any place, where `ANSWER` is the unchanged answer of `t3_project_read`. Such a read supplies the complete identity of its project for `--name`. Its project must be in the pages, and its ID, title, workspace root, archive state and canonical key must agree with the row there. A difference is an error: collect the listing again. A read without a remote URL changes nothing. Never edit a saved row.
+
+A `--read` file is either a result with a `thread` object, or the host's answer that the thread does not exist: `{"_tag": "OrchestratorMcpFailure", "code": "thread_not_found", ...}`. The `thread` needs the same `threadId`, boolean `settled` and `archived`, a text `projectId` and a present `relationshipToParent` that is null or text. `settled` or `archived` false beside a time of that state is an error. `link` is optional. Anything else is an error.
 
 The age of a read is the modification time of its file. Save the read immediately before the command. More than 300 seconds is stale for `discover`, more than 60 seconds for `handoff`.
 
@@ -56,8 +60,15 @@ The age of a read is the modification time of its file. Save the read immediatel
 | `not_registered` | `unchecked`, and `linkedUnchecked` with linked environments that have no saved listing |
 | `ambiguous` | `candidates` as `{projectId, title, workspaceRoot, environmentId}`. Ask the user, then run again with `--project` |
 | `not_a_repository` | `projectId`, `workspaceRoot`. The folder is outside Git |
+| `evidence_required` | Only with `--name`. `calls` has one `t3_project_read` for each project that can still match, and `missing` has `{projectId, reason: "full_identity"}` in the same order |
 
 `unchecked` has `{projectId, workspaceRoot}` rows. With several projects in one repository, `projectId` is the requested one, then the one at the exact path, then the one at the main checkout. Otherwise `projectId` and `workspaceRoot` are null. `discover`, `default-branch` and `handoff` still work then. `launch` and `dispatch` return `ambiguous`.
+
+A listing that shows only the canonical key of a project hides its remote URL. The key `host/owner/name` still proves the names `owner/name` and `name`. For a name with `:` or `%`, a name that starts with `/`, `.` or `~`, and a key of another form the command asks for the complete project first, also when another project matches already:
+
+1. Make the `calls`, append each answer as `{"read": ANSWER}` to the array of the listing of the same environment, and run the same command again.
+2. The host can answer once with a null `repositoryIdentity`. When `evidence_required` comes again for a project, read it once more.
+3. When it comes a third time, ask the user to select the project by ID, path or title. Use `--project` or `--path`, which never ask for a read.
 
 Each later command returns this outcome itself when it is not `local`. The only exception is `dispatch --environment ENV`, which needs `remote_only`.
 

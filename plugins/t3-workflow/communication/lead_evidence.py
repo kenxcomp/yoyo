@@ -10,10 +10,11 @@ import time
 
 from autonomous import pr_evidence
 from autonomous.pr_evidence import is_busy  # noqa: F401 - the follow-up reads it with the other evidence
-from autonomous.session import is_count, is_text
+from autonomous.session import is_text
+from sidebar import observations
 from sidebar.placement import is_subagent
 
-from . import state
+from . import host_response, state
 from .contracts import decode, require
 from .group_store import normalize_worktree_path
 from .lead_turns import ordinal
@@ -124,10 +125,11 @@ class Answers:
         if failure:
             return None, GONE if failure == GONE else MISSING
         row = result.get("thread") if isinstance(result, dict) else None
-        ok = (isinstance(row, dict) and row.get("threadId") == thread and "activeRunId" in row
-              and isinstance(row["activeRunId"], (str, type(None))) and is_count(row.get("pendingRequestCount"))
-              and is_text(row.get("status")))
-        return (row, None) if ok else (None, INVALID)
+        try:
+            host_response.header(row, "threadId", "status", "activeRunId", "pendingRequestCount")
+        except ValueError:
+            return None, INVALID
+        return (row, None) if row["threadId"] == thread else (None, INVALID)
 
     def pages(self, thread):
         """The message pages of a thread, newest first."""
@@ -136,15 +138,33 @@ class Answers:
                            "beforePosition")
 
     def listed(self, project):
-        """The rows of the thread listing by ID, and whether no page is missing."""
+        """The canonical rows of the thread listing by ID, and whether no page is missing.
+
+        A thread with an invalid row, a row of another project or two different rows has None.
+        """
         pages, complete = self._chain("t3_thread_list", lambda args: args.get("projectId") == project, None,
                                       lambda page: page.get("nextCursor"), "cursor")
         rows = {}
         for page in pages:
             found = page.get("threads") if isinstance(page, dict) else None
-            complete = complete and isinstance(found, list)
-            rows.update({row["threadId"]: row for row in found or () if isinstance(row, dict)
-                         and is_text(row.get("threadId"))} if isinstance(found, list) else {})
+            try:
+                project_id = host_response.page_project(page)
+                is_page = isinstance(found, list) and project_id in (None, project)
+            except (AttributeError, ValueError):
+                project_id, is_page = None, False
+            complete = complete and is_page
+            for raw in found if isinstance(found, list) else ():
+                try:
+                    require(is_page, "invalid listing page")
+                    row = observations.parse_row(raw, project_id)
+                    require(row["projectId"] == project, "a thread row of another project")
+                except ValueError:
+                    row = None
+                name = raw.get("threadId") if isinstance(raw, dict) else None
+                if is_text(name):
+                    known = rows.setdefault(name, row)
+                    rows[name] = row if row and known and observations.is_same(row, known) else None
+                complete = complete and row is not None and rows[name] is not None
         return rows, complete
 
     # ---- pull requests and schedules ----
@@ -226,7 +246,7 @@ def messages(pages, thread):
         # The host leaves the field out on the oldest page, and then only position 0 proves the start of the thread.
         require(type(before) is int or before is None and ("earlierPosition" in page or positions[:1] == [0]),
                 "invalid earlierPosition")
-        items = page["items"] + items
+        items = [host_response.message(item, thread) for item in page["items"]] + items
         for run in page.get("recentRuns") or []:
             require(isinstance(run, dict) and isinstance(run.get("runId"), str), "invalid run")
             runs.setdefault(run["runId"], run)
@@ -318,11 +338,16 @@ def launched_thread(repo, answers, record, caller, message):
           and (None in (environment, record["environmentId"]) or environment == record["environmentId"])
           and _in_workspace(repo, record, thread), "thread_foreign",
           "the project, environment or workspace is not the one of the handoff")
-    first = next((item for item in read["items"] if item.get("type") == "user_message"
-                  and item.get("visibility", "local") == "local"), None)
+    asked = [host_response.message(item, caller) for item in read["items"] if item.get("type") == "user_message"]
+    first = next((item for item in asked if item.get("visibility") not in ("inherited", "synthetic")), None)
     check(first, MISSING, "the first message of the own thread")
-    check(first.get("textTruncated") is False, MISSING, "the first message is cut; read it with maxCharsPerItem 20000")
-    check((first.get("createdBy"), first.get("creationSource"), first.get("senderThreadId"), text_of(first))
+    try:
+        host_response.check_provenance(first)
+    except ValueError as exc:
+        refuse(INVALID, str(exc))
+    check(first["textTruncated"] is False, MISSING, "the first message is cut; read it with maxCharsPerItem 20000")
+    check(host_response.is_local(first, caller) and (
+        first.get("createdBy"), first.get("creationSource"), first.get("senderThreadId"), text_of(first))
           == ("agent", "mcp", record["fromLeadThreadId"], message), "thread_foreign",
           "the former lead did not launch this thread for this handoff")
     return thread

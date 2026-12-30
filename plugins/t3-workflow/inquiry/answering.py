@@ -2,6 +2,7 @@
 import subprocess
 import time
 
+from communication import host_response
 from communication.contracts import require
 from crossrepo import host
 from retirement import gitfacts, ledger, listings, messages
@@ -42,7 +43,10 @@ class Evidence:
         row = data.get("thread") or {}
         require(row.get("threadId") == name or data.get("code", "thread_not_found") == "thread_not_found" and not row,
                 f"--read: not a read of thread {name}")
-        return row
+        try:
+            return host_response.header(row)
+        except ValueError as exc:
+            raise ValueError(f"--read: {exc} of thread {name}") from None
 
     def pull_request(self, url):
         """The state of a pull request."""
@@ -57,7 +61,8 @@ class Evidence:
         for project in self.projects:
             data = self._load("--listing", project, "t3_thread_list", projectId=project, includeSubagents=True,
                               limit=100)
-            found.update(listings.read(data, project) if data else {})
+            for name, row in (listings.read(data, project) if data else {}).items():
+                require(found.setdefault(name, row) == row, "--listing: two different rows for one thread")
         return found
 
 
@@ -66,9 +71,9 @@ def _running(page, lead, run):
     """The message of another agent that started the running run."""
     require(run and page.holds_start_of(run), "the own read does not show the start of a running run")
     asked = [item for item in page.items if item["type"] == "user_message" and item["runId"] == run]
-    marked = [item for item in asked if wire.marked_id(messages.text_of(item)) and not messages.is_cut([item]) and (
-        item.get("visibility"), item.get("sourceThreadId"), item.get("createdBy"), item.get("creationSource"))
-        == ("local", lead, "agent", "mcp") and wire.is_text(item.get("senderThreadId"))]
+    marked = [item for item in asked if wire.marked_id(messages.text_of(item)) and not messages.is_cut([item])
+              and host_response.is_local(item, lead) and wire.is_text(item.get("senderThreadId"))
+              and (item.get("createdBy"), item.get("creationSource")) == ("agent", "mcp")]
     require(len(marked) == 1 and marked[0] is asked[0], "no single inquiry started the running run")
     return marked[0]
 
@@ -226,7 +231,8 @@ def answer(args):
         return peers.evidence_required([(peers.thread_call(args.lead, "--own-read", **PAGE), args.lead, reason)])
     saved = host.load(args.own_read, "--own-read")
     page = messages.parse([saved], args.lead)
-    item = _running(page, args.lead, saved["thread"].get("activeRunId"))
+    lead = host_response.header(saved["thread"])
+    item = _running(page, args.lead, lead.get("activeRunId"))
     try:
         data = wire.parse_inquiry(messages.text_of(item))
     except (ValueError, RecursionError):
@@ -242,4 +248,4 @@ def answer(args):
     reason = wire.refusal(data, marked, own)
     if reason:
         return _shown(wire.reply(marked, own, gates.DECLINED, reason))
-    return Case(args, near, repository, group, data, saved["thread"]).run()
+    return Case(args, near, repository, group, data, lead).run()

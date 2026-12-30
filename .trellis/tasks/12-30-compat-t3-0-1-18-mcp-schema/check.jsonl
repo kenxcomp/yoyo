@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Verify that no consumer reads an affected field from a raw answer"}
+{"file": "docs/agent-architecture.md", "reason": "Verify that stage authority and evidence rules still hold"}
+{"file": ".trellis/tasks/12-30-compat-t3-0-1-18-mcp-schema/research/host-schema.md", "reason": "Verify the marker tables and the samples against the host fields"}
+{"file": "plugins/t3-workflow/references/sidebar.md", "reason": "Verify that the documented omissions and reasons match the code"}
+{"file": "plugins/t3-workflow/references/cross-repo.md", "reason": "Verify the documented read entries and the selection outcomes"}
+{"file": "plugins/t3-workflow/references/lead-rotation.md", "reason": "Verify that launch evidence and the pin step keep their rules"}
+{"file": "plugins/t3-workflow/references/wip-cap.md", "reason": "Verify that idle evidence keeps its rules"}

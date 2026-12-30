@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import time
 
+from communication import host_response
 from communication.contracts import require
 from sidebar.layout import LOCAL
 from sidebar.observations import is_text, load as load_json
@@ -26,13 +27,8 @@ def assignment(value, name):
 
 
 # ---- listings ----
-def _check_project(row):
-    require(isinstance(row, dict) and all(is_text(row.get(name)) for name in ("id", "title", "workspaceRoot"))
-            and all(name in row and (row[name] is None or is_text(row[name])) for name in ("archivedAt", "deletedAt"))
-            and isinstance(row.get("repositoryIdentity"), (dict, type(None))), "invalid project row")
-
-
-def _read_pages(pages, archived):
+def _page_rows(pages):
+    """{project ID: row} of a complete page chain, archived and deleted projects included."""
     require(isinstance(pages, list) and pages, "no project page")
     rows, expected, seen = {}, None, set()
     for number, item in enumerate(pages):
@@ -45,18 +41,51 @@ def _read_pages(pages, archived):
         expected = page["nextCursor"]
         require(expected is None or type(expected) in (int, str) and expected not in seen, "invalid or repeated cursor")
         seen.add(expected)
-        for row in page["projects"]:
-            _check_project(row)
+        for row in map(host_response.project, page["projects"]):
             require(rows.setdefault(row["id"], row) == row, f"two different rows for project {row['id']}")
     require(expected is None, "the last project page is missing")
+    return rows
+
+
+def _live(rows, archived):
     return [row for row in rows.values() if (archived or row["archivedAt"] is None) and row["deletedAt"] is None]
 
 
+def _read_pages(pages, archived):
+    return _live(_page_rows(pages), archived)
+
+
+def _shape(row):
+    """What a listing and a read of one project must agree in."""
+    return (row["title"], row["workspaceRoot"], row["archivedAt"] is None, row["deletedAt"] is None)
+
+
+def _add_read(rows, answer):
+    """Take the full identity from one answer of `t3_project_read`. An answer without one changes nothing."""
+    read = host_response.project(answer)
+    name, identity = read["id"], read["repositoryIdentity"]
+    require(name in rows, f"project {name} is not in the listing")
+    known = rows[name]["repositoryIdentity"] or {}
+    require(_shape(read) == _shape(rows[name])
+            and (identity is None or identity.get("canonicalKey") == known.get("canonicalKey")),
+            f"two different rows for project {name}")
+    if host_response.remote_url(read):
+        rows[name] = {**rows[name], "repositoryIdentity": identity}
+
+
+def _is_read(entry):
+    return isinstance(entry, dict) and entry.keys() == {"read"}
+
+
 def projects(path, name, *, archived=False):
-    """The live projects of one saved page chain. `archived` keeps the archived ones too."""
-    pages = load(path, name)
+    """The live projects of one saved page chain with its `read` entries. `archived` keeps the archived ones too."""
+    entries = load(path, name)
     try:
-        return _read_pages(pages, archived)
+        require(isinstance(entries, list), "no project page")
+        rows = _page_rows([entry for entry in entries if not _is_read(entry)])
+        for entry in filter(_is_read, entries):
+            _add_read(rows, entry["read"])
+        return _live(rows, archived)
     except ValueError as exc:
         raise ValueError(f"{name}: {exc}") from None
 
@@ -91,11 +120,34 @@ def inspect(rows):
 
 
 def _names(row):
-    identity = row.get("repositoryIdentity") or {}
-    locator = identity.get("locator") if isinstance(identity.get("locator"), dict) else {}
-    found = (row["title"], os.path.basename(row["workspaceRoot"].rstrip("/")), identity.get("name"),
-             identity.get("displayName"), identity.get("canonicalKey"), locator.get("remoteUrl"))
+    identity = row["repositoryIdentity"] or {}
+    found = [row["title"], os.path.basename(row["workspaceRoot"].rstrip("/")), identity.get("name"),
+             identity.get("displayName"), identity.get("canonicalKey"), host_response.remote_url(row)]
+    path = host_response.hosted_path(identity.get("canonicalKey")) if host_response.has_reduced_identity(row) else None
+    if path:
+        # The host takes the display name and the name from the same path.
+        found += [path, path.rpartition("/")[2]]
     return {name.casefold() for name in found if isinstance(name, str)}
+
+
+def _is_open(row, name):
+    """Whether only the full identity can show that this row does not match the name.
+
+    A canonical key hides the spelling of the remote: its URL, an escape in its path, and everything when the key has no
+    hosted form.
+    """
+    return (host_response.has_reduced_identity(row) and name.casefold() not in _names(row)
+            and (":" in name or "%" in name or name.startswith(("/", ".", "~"))
+                 or host_response.hosted_path(row["repositoryIdentity"].get("canonicalKey")) is None))
+
+
+def _identities_required(found):
+    """`found` holds (environmentId, project ID) pairs."""
+    return {"outcome": "evidence_required",
+            "calls": [{"tool": "t3_project_read", "args": {
+                "projectId": project, **({} if environment == LOCAL else {"environmentId": environment})}}
+                      for environment, project in found],
+            "missing": [{"projectId": project, "reason": "full_identity"} for _environment, project in found]}
 
 
 def _shown(row):
@@ -150,8 +202,19 @@ class Selection:
                     "workspaceRoot": row["workspaceRoot"]}
         return ambiguous(found) if found else None
 
+    def _open(self):
+        """The projects in the searched listings that can still match the name."""
+        searched = self.listings.items() if self.environment is None else [
+            (self.environment, self.listings.get(self.environment, ()))]
+        rows = [(LOCAL, row) for row in self.rows if self.environment is None]
+        rows += [(environment, row) for environment, listed in searched for row in listed]
+        return [(environment, row["id"]) for environment, row in rows if _is_open(row, self.args.name.strip())]
+
     def resolve(self):
         args = self.args
+        unread = self._open() if args.name is not None else []
+        if unread:
+            return _identities_required(unread)
         if self.environment is not None:
             return self._linked([self.environment]) or self._missing([])
         if args.name is not None:
@@ -214,11 +277,11 @@ class Reads:
             return None
         row = data.get("thread")
         require(isinstance(row, dict) and row.get("threadId") == thread, f"--read: not a read of thread {thread}")
-        require(all(type(row.get(name)) is bool for name in ("settled", "archived"))
-                and (is_text(row.get("projectId")) or not project and row.get("projectId") is None)
-                and "relationshipToParent" in row
-                and all(isinstance(row.get(name), (str, type(None))) for name in ("relationshipToParent", "link")),
-                f"--read: incomplete read of thread {thread}")
+        try:
+            host_response.header(row, "settled", "archived", "relationshipToParent")
+            require(is_text(row.get("projectId")) or not project and row.get("projectId") is None, "no project")
+        except ValueError as exc:
+            raise ValueError(f"--read: incomplete read of thread {thread}: {exc}") from None
         return row
 
 

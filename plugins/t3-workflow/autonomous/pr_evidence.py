@@ -9,13 +9,13 @@ from pathlib import Path
 import re
 import time
 
-from communication import continuation, groups, settlement, state
+from communication import continuation, groups, host_response, settlement, state
 from communication.contracts import decode, require
 from communication.group_store import load_verified_frozen_command
 from sidebar.archive import IDLE_STATUSES
 from sidebar.layout import LOCAL as THIS_MACHINE
 
-from .session import DAMAGED, collection, is_count, is_text, reason
+from .session import DAMAGED, collection, is_text, reason
 
 DIMENSION = "openPullRequests"
 MAX_AGE = 600
@@ -267,8 +267,10 @@ class Observation:
         if code:
             return None if code == "thread_not_found" else reason("read_failed", None, thread)
         row = result.get("thread") if isinstance(result, dict) else None
-        if not (isinstance(row, dict) and row.get("threadId", thread) == thread and "activeRunId" in row
-                and is_count(row.get("pendingRequestCount")) and is_text(row.get("status"))):
+        try:
+            host_response.header(row, "status", "activeRunId", "pendingRequestCount")
+            require(row.get("threadId", thread) == thread, "a read of another thread")
+        except ValueError:
             return reason("read_invalid", None, thread)
         return reason("lead_active", None, thread) if is_busy(row, strict=strict) else None
 

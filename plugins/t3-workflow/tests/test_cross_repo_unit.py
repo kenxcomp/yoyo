@@ -12,6 +12,7 @@ from cross_repo_support import (
     BRIEF, CARD, CLI, DISPATCHER, LEAD, LEAD_B, LINKED, OWN_ENVIRONMENT, PROJECT_A, PROJECT_B, SHAPES, WORKER,
     CrossRepoFixture,
 )
+from kerrigan_support import WORDING, KerriganFixture
 from communication import group_receipts, group_store
 from crossrepo import discovery, guard, host, payload, routes
 from retirement import facts
@@ -71,9 +72,11 @@ class ListingTests(Files):
                             ("repositoryIdentity", "x")):
             with self.subTest(name):
                 self.fails("invalid project row", self.read, [self.page(None, None, self.row(**{name: value}))])
-        incomplete = self.row()
-        del incomplete["archivedAt"]
-        self.fails("invalid project row", self.read, [self.page(None, None, incomplete)])
+        for name in ("archivedAt", "deletedAt"):
+            compact = self.row()
+            del compact[name]
+            with self.subTest("omitted " + name):
+                self.assertEqual(self.read([self.page(None, None, compact)]), ["p"])
 
     def test_environment_links(self):
         self.assertEqual(host.environment_links(None), (None, None))
@@ -83,6 +86,76 @@ class ListingTests(Files):
                       {"environmentId": 1, "links": []}, {"environmentId": "own", "links": ["x"]}, "{"):
             with self.subTest(value):
                 self.fails("--environment-links", host.environment_links, self.file(value))
+
+
+URL, ESCAPED = "git@git.example:team/sample.git", "%72epo"
+IDENTITIES = {
+    URL: {"canonicalKey": "git.example/team/sample", "name": "sample", "displayName": "team/sample",
+          "locator": {"remoteUrl": URL}},
+    ESCAPED: {"canonicalKey": "git.example/team/repo", "name": ESCAPED, "displayName": "team/" + ESCAPED,
+              "locator": {"remoteUrl": f"https://git.example/team/{ESCAPED}.git"}}}
+
+
+def reduced(identity):
+    return {"canonicalKey": identity["canonicalKey"]}
+
+
+class NameTests(Files):
+    """A name that one project has as its title and another one can have in its hidden identity."""
+
+    row, page = ListingTests.row, ListingTests.page
+
+    def chain(self, name, *reads):
+        """The titled project beside the one with a reduced identity, and the answers for the second one."""
+        hidden = self.row("hidden", workspaceRoot="/srv/hidden")
+        titled = self.row("titled", title=name, workspaceRoot="/srv/titled", repositoryIdentity=None)
+        return [self.page(None, None, titled, {**hidden, "repositoryIdentity": reduced(IDENTITIES[name])}),
+                *({"read": {**hidden, "repositoryIdentity": identity}} for identity in reads)]
+
+    def resolve(self, name, chain, environment="local"):
+        local = [self.page(None, None)] if environment != "local" else chain
+        linked = [f"{environment}={self.file(chain)}"] if environment != "local" else []
+        return host.Selection(SimpleNamespace(
+            projects=self.file(local), environment_links=None, linked_projects=linked, environment=None, name=name,
+            project=None, path=None), None).resolve()
+
+    def test_a_matching_title_waits_for_an_open_identity(self):
+        for name, identity in IDENTITIES.items():
+            for environment in ("local", LINKED):
+                scope = {} if environment == "local" else {"environmentId": environment}
+                for reads in ((), (None,), (reduced(identity),), ({**identity, "locator": {"remoteUrl": " "}}, None)):
+                    with self.subTest(name, environment=environment, reads=reads):
+                        self.assertEqual(self.resolve(name, self.chain(name, *reads), environment), {
+                            "outcome": "evidence_required",
+                            "calls": [{"tool": "t3_project_read", "args": {"projectId": "hidden", **scope}}],
+                            "missing": [{"projectId": "hidden", "reason": "full_identity"}]})
+                for reads in ((identity,), (None, identity), (identity, None)):
+                    with self.subTest(name, environment=environment, usable=reads):
+                        found = self.resolve(name, self.chain(name, *reads), environment)
+                        self.assertEqual((found["outcome"], [row["projectId"] for row in found["candidates"]]),
+                                         ("ambiguous", ["hidden", "titled"]))
+
+    def test_a_plain_name_and_a_full_identity_are_never_open(self):
+        chain = self.chain(URL)
+        self.assertEqual(self.resolve("unknown", chain)["outcome"], "not_registered")
+        for name in ("sample", "Team/Sample", "git.example/team/sample"):
+            with self.subTest(name):
+                self.assertEqual([row["projectId"] for row in self.resolve(name, chain)["candidates"]], ["hidden"])
+        opaque = self.chain(URL)
+        opaque[0]["page"]["projects"][1]["repositoryIdentity"] = {"canonicalKey": "opaque"}
+        self.assertEqual(self.resolve("unknown", opaque)["outcome"], "evidence_required")
+
+    def test_a_read_must_fit_its_listing(self):
+        identity = IDENTITIES[URL]
+        differs, other = "two different rows for project", {**identity, "canonicalKey": "git.example/x/y"}
+        for change, phrase in (
+                ({"id": "other"}, "is not in the listing"), ({"title": "x"}, differs),
+                ({"workspaceRoot": "/x"}, differs), ({"archivedAt": "2026-01-01"}, differs),
+                ({"repositoryIdentity": other}, differs), ({"title": None}, "invalid project row")):
+            chain = self.chain(URL, identity)
+            chain[1]["read"].update(change)
+            with self.subTest(change):
+                self.fails("^--projects: .*" + phrase, self.resolve, URL, chain)
 
 
 class ReadTests(Files):
@@ -443,12 +516,14 @@ class ProofTests(CrossRepoFixture):
 
     def test_a_cut_text_blocks_a_binding_only_in_the_marker_line(self):
         code, cut = guard.marker(GROUP, COMMAND), {"textTruncated": True}
-        unknown = self.message(code + "\nGoal")
-        del unknown["textTruncated"]
+        unknown, whole, offset = self.message(code + "\nGoal"), self.message(code), self.message(code, nextTextOffset=9)
+        for item in (unknown, whole, offset):
+            del item["textTruncated"]
         launch = self.message(code + "\nGoal")
         for name, items in {
             "cut launch": [self.message(code + "\nGoal", **cut)], "after a host line": [self.message(f"From\n{code}\nGo", **cut)],
             "cut after the line end": [self.message(code + "\n", **cut)], "no flag": [unknown],
+            "no flag after the marker line": [whole],
             "cut reply": [launch, self.reply(1, **cut)],
             "cut later messages": [launch, self.message("Go", position=1, **cut), self.message("Go", position=2, sender="x", **cut)],
         }.items():
@@ -456,6 +531,7 @@ class ProofTests(CrossRepoFixture):
                 self.bind_check(self.one_page(*items))
         for name, items in {
             "marker line cut": [self.message(code, **cut)], "invalid flag": [self.message("From\n" + code, textTruncated=None)],
+            "offset without a flag": [offset],
             "marker not visible": [self.message("Goal\nGo", **cut)], "quoted": [self.message(f"See {code}\nGo", **cut)],
             "other sender": [self.message(code + "\nGoal", sender="x", **cut)],
             "later marker": [self.message("Hello\nGo", **cut), self.message(code + "\nGoal", ordinal=2, position=1)],
@@ -531,6 +607,34 @@ class ProofTests(CrossRepoFixture):
         self.assertEqual({key: row["status"] for key, row in group["decisions"].items()},
                          {"mine": "superseded", "done": "resolved", "other": "open"})
         self.assertEqual([row.get("state") for row in group["outbox"]], ["superseded", None, None])
+
+
+class OpenNames(KerriganFixture):
+    """The rule of `NameTests` through the commands."""
+
+    def listed(self, name, *reads):
+        shown = self.project(PROJECT_A, self.repo, name, repositoryIdentity=None)
+        hidden = self.project(PROJECT_B, self.other, "Repo B")
+        page = self.listing([shown, {**hidden, "repositoryIdentity": reduced(IDENTITIES[name])}])
+        return self.saved([*page, *({"read": {**hidden, "repositoryIdentity": identity}} for identity in reads)])
+
+    def test_every_command_waits_for_the_open_identity(self):
+        self.start()
+        wanted = [{"tool": "t3_project_read", "args": {"projectId": PROJECT_B}}]
+        for ordinal, (name, identity) in enumerate(IDENTITIES.items(), 1):
+            proof = self.proof([(ordinal, "human", WORDING)], active=ordinal)
+            for command, run in (
+                    ("resolve", lambda options: self.cross("resolve", *options)),
+                    ("discover", lambda options: self.cross("discover", *options)),
+                    ("Kerrigan", lambda options: json.loads(self.invoke(
+                        "request", *self.hub_args(), *proof, *options).stdout))):
+                with self.subTest(name, command=command):
+                    seen = [run(["--projects", self.listed(name, *reads), "--name", name])
+                            for reads in ((), (None,), (None, identity))]
+                    self.assertEqual([found["outcome"] for found in seen],
+                                     ["evidence_required", "evidence_required", "ambiguous"])
+                    self.assertEqual([found["calls"] for found in seen[:2]], [wanted, wanted])
+                    self.assertEqual(len({found.get("label") for found in seen}), 1)
 
 
 class SessionTests(CrossRepoFixture):

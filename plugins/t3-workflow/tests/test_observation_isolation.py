@@ -66,8 +66,9 @@ EXEMPT = {WORKFLOW + path: (tuple(classes.split()), reason) for path, classes, r
     ("tests/test_build_outputs_unit.py", "Fixture DiskFixture AuditTests CorrectionTests FindingTests HookTests PathTests "
      "ReaderTests RootCommandTests RowTests ScanTests VerdictTests", "Fixture.setUp sets its own temporary HOME first"),
     ("tests/test_cross_repo.py", "CoordinatorIntakeTests", "reads skill text"),
-    ("tests/test_cross_repo_unit.py", "Files ListingTests ReadTests LeadTests PayloadTests ProbeTests ShapeTests", "file fixtures, transport probes and validators"),
+    ("tests/test_cross_repo_unit.py", "Files ListingTests NameTests ReadTests LeadTests PayloadTests ProbeTests ShapeTests", "file fixtures, transport probes and validators"),
     ("tests/test_heavy_build_unit.py", "Recognition PolicyOrder Evidence ReadingKeys", "command recognition, policy layers and evidence in memory"),
+    ("tests/test_host_response_unit.py", "Projects ListingRows Headers Messages", "pure decoder of host answers"),
     ("tests/test_kerrigan_delivery.py", "Passing Wording", "in-memory Autonomous Mode filter, reads skill text"),
     ("tests/test_kerrigan_unit.py", "Filter Doorbells Tokens", "in-memory filter, message texts and token rules"),
     ("tests/test_loopback_unit.py", "LoopbackHelpers", "loopback helpers"),
