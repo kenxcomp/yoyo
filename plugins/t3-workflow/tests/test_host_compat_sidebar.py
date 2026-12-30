@@ -30,7 +30,11 @@ class SidebarInputs(SidebarFixture):
             ("grouped", {"group": BACKGROUND}), ("archived", {"archivedAt": STAMP, "group": MANUAL}),
         ):
             self.host.add(thread, **fields)
-            yield name, full_listing_row(self.host.list()[0])
+            row = full_listing_row(self.host.list()[0])
+            if name == "archived":
+                # The simulated listing has no archive time, which a host listing can show.
+                row["archivedAt"] = STAMP
+            yield name, row
 
 
 class Envelopes(SidebarInputs):
@@ -88,10 +92,9 @@ class Envelopes(SidebarInputs):
         self.host.add(LEAD)
         good, other = self.host.list()
         bad = dict(good, pinned="invalid")
-        conflict = dict(good, pinned=True)
-        for rows in ([bad, other, bad], [good, other, conflict]):
+        for rows in ([bad, other, bad], [good, other, bad]):
             for split in (False, True):
-                with self.subTest(split=split, malformed=rows[0] == bad):
+                with self.subTest(split=split, first=rows[0]["pinned"]):
                     page = self.pages(rows, compact=False, split=split)
                     if not split:
                         page = rows
@@ -105,6 +108,17 @@ class Envelopes(SidebarInputs):
                     self.assertEqual(result.get("threads"), [])
                     self.assertEqual(result.get("refusedThreads"), sorted([WORKER, LEAD]))
                     self.assertIn("the listing is not usable", proc.stderr)
+        # Two valid rows that differ do not spoil the file. It keeps both, and they block their own thread.
+        gid = self.bootstrap()
+        conflict = dict(good, pinned=True)
+        for rows in ([good, other, conflict], [conflict, other, good]):
+            with self.subTest(first=rows[0]["pinned"], conflict=True):
+                kept = self.envelope(rows)
+                self.assertEqual([row["threadId"] for row in kept["threads"]], [WORKER, LEAD, WORKER])
+                self.assertNotIn("refusedThreads", kept)
+                for listing in (rows, kept):
+                    result = self.sidebar("place", "--thread", WORKER, "--group", gid, "--listing", self.file(listing))
+                    self.assert_calls(result, reason="listing_conflict")
 
     def test_a_row_of_another_project_completes_nothing(self):
         row = dict(threadId=WORKER, status="completed", settled=False, pinned=False)
@@ -120,9 +134,6 @@ class Decisions(SidebarInputs):
         for command, thread in (("place", DISPATCHER), ("pin", LEAD)):
             for state, row in self.matrix(thread):
                 with self.subTest(command=command, state=state):
-                    if state == "archived":
-                        # Full listings may also retain archivedAt on 0.1.18.
-                        row["archivedAt"] = STAMP
                     args = (command, "--thread", thread, "--group", gid, "--listing")
                     full = self.sidebar(*args, self.file(self.pages([row], compact=False)))
                     compact = self.sidebar(*args, self.file(self.pages([row], compact=True)))

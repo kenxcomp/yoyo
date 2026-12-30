@@ -100,6 +100,8 @@ class RetirementConfirmation(RetirementExecutionFixture):
         for compact in (False, True):
             with self.subTest(compact=compact):
                 if compact:
+                    # One reply answers one showing, so the next one needs the plan again.
+                    self.show(plan)
                     self.host.say(plan["code"])
                 result = self.confirm(plan, evidence=self.consent_evidence(compact))
                 self.assertIs(result.get("confirmed"), True, result)

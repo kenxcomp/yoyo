@@ -167,11 +167,12 @@ class ProjectNames(ProjectInputs):
 
     def test_a_contradicting_read_is_refused(self):
         row = self.repository()
+        differs = f"two different rows for project {row['id']}"
         for change, phrase in (({"id": "absent"}, "is not in the listing"),
-                               ({"title": "Other"}, "two different rows for project ID"),
-                               ({"workspaceRoot": "/tmp/other"}, "two different rows for project ID"),
-                               ({"archivedAt": STAMP}, "two different rows for project ID"),
-                               ({"repositoryIdentity": {"canonicalKey": "other"}}, "two different rows for project ID"),
+                               ({"title": "Other"}, differs),
+                               ({"workspaceRoot": "/tmp/other"}, differs),
+                               ({"archivedAt": STAMP}, differs),
+                               ({"repositoryIdentity": {"canonicalKey": "other"}}, differs),
                                ({"id": None}, "invalid project row")):
             for linked in (False, True):
                 with self.subTest(change=change, linked=linked):
