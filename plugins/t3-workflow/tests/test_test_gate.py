@@ -285,8 +285,9 @@ class ClassifierTests(unittest.TestCase):
             *(f"{self.MANAGED}{operator}{self.RAW}" for operator in (" && ", " || ", "; ", " | ", " & ", "\n")),
             f"{self.RAW} && {self.MANAGED}", f"bash -c '{status}; {self.RAW}'",
             *(f"{status} {nested.format(self.RAW)}" for nested in (
-                "$({})", '"$({})"', "`{}`", "<({})", ">({})", "=({})", "x<({})", "> >({})", "2>&1 > >(cat x | {})", "< <(cat <({}))",
+                "$({})", '"$({})"', "`{}`", "<({})", ">({})", "=({})", "< =({})", "x<({})", "$'\\'' <({})", "> >({})", "2>&1 > >(cat x | {})", "< <(cat <({}))",
                 "<(cd /x && {})", "<(bash -c '{}')", "<<< \"$({})\"", "<<E <({})\nx\nE")),
+            f"{status} <({self.MANAGED}; {self.RAW})", f"{status} <((cd /x && {self.MANAGED}) && ({self.RAW}))",
             f"FOO=$({self.RAW}) {status}", f"env FOO=<({self.RAW}) {status}",
         ]
         for name, policy, tier in self.runner_policies():
@@ -294,11 +295,15 @@ class ClassifierTests(unittest.TestCase):
                 for command in commands:
                     with self.subTest(policy=name, command=command):
                         self.assertIn(tier, [d.tier for d in self.decisions(command, policy)])
-        # A quoted text only looks like a nested part, and an ordinary one stays free.
+        # A quoted text or a comment only looks like a nested part, and an ordinary one stays free.
         policy = next(self.runner_policies())[1]
-        for argument in (f"'<({self.RAW} )'", f'"<({self.RAW} )"', "$(git rev-parse HEAD)", "<(cat list)", "> >(tee log)"):
+        for argument in (f"'<({self.RAW} )'", f'"<({self.RAW} )"', "$(git rev-parse HEAD)", "<(cat list)", "> >(tee log)",
+                         f"# such as <({self.RAW} )", f"\\<\\({self.RAW} \\)", "<(cd ~no-such-user && pwd)"):
             with self.subTest(argument=argument):
                 self.assertEqual({d.tier for d in self.decisions(f"{self.MANAGED} {argument}", policy)}, {"non-test"})
+        # What is nested in a process substitution counts once, so the text still names one suite.
+        command = f'{status} <(printf %s "$(cargo test --workspace)")'
+        self.assertEqual([d.tier for d in self.decisions(command, self.policy)].count("repo-wide"), 1)
 
 
 class WorkflowTestGateIntegrationTests(unittest.TestCase):
@@ -572,7 +577,7 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
                 self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "converged").returncode, 0)
                 for command in (managed, f"env FOO=1 {managed}", f"command {managed}"):
                     self.assertEqual(self.hook_denial(command), "", command)
-                for command in (raw, f"{managed} && {raw}", f"{managed} $({raw})", f"{managed} <({raw})",
+                for command in (raw, f"{managed} && {raw}", f"{managed} $({raw})", f"{managed} <({raw})", f"{managed} < =({raw})",
                                 f"{raw} t3-test-gate.py", f"{raw} --note t3-test-gate.py"):
                     self.assertIn("FINAL_GATE_REQUIRES_MANAGED_RUN", self.hook_denial(command), command)
 

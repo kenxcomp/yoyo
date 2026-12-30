@@ -893,14 +893,14 @@ def _double_quoted(text, index):
     return (end + 1, value) if end < len(text) else (index + 1, '"')
 
 
-def _read_shell(segment, processes=None):
+def _read_shell(segment):
     """The text of a segment without what only the shell reads, its words, and whether it has a redirection.
 
     Every reader of a command text uses these words. A nested part, which is `$(...)`, `$((...))`, backticks, `<(...)`,
     `>(...)` or `=(...)`, is one word with all that is attached to it, so its inner words are never arguments of the
     outer command. Line continuations go. Digits are a file descriptor only if a word starts with them. A process
     substitution that is the target of a redirection goes with it. `<<` loses only what is attached, because another
-    function reads its content. A list in `processes` receives the command text of each process substitution."""
+    function reads its content."""
     out, words, index, state, is_redirected = [], [], 0, "blank", False
     comments = _comments(segment)
     while index < len(segment):
@@ -922,8 +922,6 @@ def _read_shell(segment, processes=None):
         # In zsh, `>>(...)` is `>` with a process substitution, so the bracket behind an operator counts too.
         is_process = is_process or segment[index] == "(" and state in ("operator", "target")
         end = _skip_balanced_parens(segment, segment.index("(", index)) if is_process else _nested_end(segment, index)
-        if is_process and processes is not None:
-            processes.append(segment[segment.index("(", index) + 1:end].removesuffix(")"))
         if end > index:
             piece = value = segment[index:end]
             if not is_process and not piece.startswith("$(("):
@@ -953,6 +951,30 @@ def _read_shell(segment, processes=None):
             words.append(value)
             state = "word"
     return " ".join(out), words, is_redirected
+
+
+# What the shell takes literally or skips, and the start of a process substitution. `=(` is one only in zsh and at the
+# start of a word or of the target of a redirection.
+_LITERAL_RE = re.compile(r"""\\.|\$'(?:\\.|[^'\\])*'|'[^']*'|(?<!\S)\#[^\n]*""", re.DOTALL)
+_PROCESS_START_RE = re.compile(r"[<>]\(|(?<![^\s<>])=\(")
+
+
+def _process_substitutions(segment):
+    """The command text of each `<(...)`, `>(...)` and `=(...)` that the shell runs for this segment."""
+    found, index = [], 0
+    while index < len(segment):
+        literal = _LITERAL_RE.match(segment, index)
+        if literal:
+            end = literal.end()
+        elif segment[index] == '"':
+            end = _double_quoted(segment, index)[0]
+        else:
+            end = _nested_end(segment, index)  # A segment of its own.
+        if end == index and _PROCESS_START_RE.match(segment, index):
+            end = _skip_balanced_parens(segment, index + 1)
+            found.append(segment[index + 2:end].removesuffix(")"))
+        index = max(end, index + 1)
+    return found
 
 
 def _strip_shell_grammar(tokens):
@@ -1217,13 +1239,6 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
 
         executed = _executable_words(unwrapped)
         first_base = Path(executed[0]).name
-
-        # No policy pattern reads the text of a managed call, so what the shell itself runs beside it is a segment too.
-        if _is_managed_cli(executed):
-            processes = []
-            _read_shell(seg, processes)
-            for text in processes:
-                nested(text, possible_cwds, None)
 
         # Recursively expand sh/bash/zsh -c "..." (or stdin heredoc) and eval "..."
         if first_base in SHELL_BINARIES:
@@ -1781,16 +1796,31 @@ def _is_managed_cli(tokens):
     return bool(kind == "script" and target and Path(target).name == HOOK_MARKER)
 
 
+def _classify_managed(raw_segment, policy):
+    """The class of a call of Yoyo's own wrapper, which comes before every pattern of the project.
+
+    A pattern that matches the wrapped command would block the managed run that the gate itself demands. `run` decides
+    about that command. A process substitution is no part of it and no segment of its own, so it is classified here."""
+    found, texts = [("non-test", "t3-test-gate", 0, "")], _process_substitutions(raw_segment)
+    while texts:
+        for segment, is_sub, *_ in split_shell_segments_with_ops(texts.pop()):
+            if is_sub:
+                texts.append(segment)
+            else:
+                words = _executable_words(_strip_shell_grammar(_read_shell(segment)[1]))
+                found.append(classify_segment(segment, words, policy))
+    return max(found, key=lambda row: TIER_RANK[row[0]])
+
+
 def classify_segment(raw_segment, tokens, policy, more_texts=()):
     """Classify one unwrapped command segment into (tier, framework, target_count, hint).
 
     A policy pattern matches the segment, the joined tokens or one of `more_texts`. The detectors read only the tokens."""
     if not tokens:
         return "non-test", "none", 0, ""
-    # Yoyo's own wrapper comes before every pattern of the project (exact script position only). A pattern that matches
-    # the wrapped command would block the managed run that the gate itself demands. `run` decides about that command.
+    # Exact script position only, so the name in an argument changes nothing.
     if _is_managed_cli(_executable_words(tokens)):
-        return "non-test", "t3-test-gate", 0, ""
+        return _classify_managed(raw_segment, policy)
     texts = (raw_segment, " ".join(tokens), *more_texts)
 
     def matches(pattern):
@@ -2106,13 +2136,14 @@ def _command_text(raw_segment):
 def decide_segment(raw_segment, tokens, policy):
     """The one decision about a command for hook, check, run, unlock, failure capture and correction."""
     (text, is_redirected), words = _command_text(raw_segment), _executable_words(tokens)
+    if tokens and _is_managed_cli(words):  # With its redirections, which can run a process substitution.
+        return Decision(*_classify_managed(raw_segment, policy), None, VERIFICATION)
     # A pattern can also be written for the words that shlex makes of a nested part or a line continuation.
     split = invocation_error.peel_command_wrappers(_strip_shell_grammar(_safe_split_tokens(raw_segment)))[2]
     written = (raw_segment, " ".join(split))
     tier, framework, count, hint = classify_segment(text, tokens, policy, written)
     decided = Decision(tier, framework, count, hint, None, VERIFICATION)
-    # `run` decides about its inner command itself, so a build pattern must not match that text here either.
-    if not tokens or _is_managed_cli(words):
+    if not tokens:
         return decided
     # Only these commands can be heavy. The others end here, without the module.
     if not (_runs_xcodebuild(words) or policy.get("heavyBuildPatterns") or policy.get("releaseBuildPatterns")):
