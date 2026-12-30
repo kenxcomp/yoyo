@@ -280,14 +280,17 @@ class ClassifierTests(unittest.TestCase):
             f"{self.RAW} --note t3-test-gate.py", f"{self.RAW} t3-test-gate.py run -- x", f"python3 {self.RAW} t3-test-gate.py",
             f"python3 -m t3-test-gate.py {self.RAW}", f"python3 -c 'code' t3-test-gate.py {self.RAW}",
             f"echo t3-test-gate.py {self.RAW}", f"python3 other.py t3-test-gate.py run -- {self.RAW}",
-            f"command -v t3-test-gate.py {self.RAW}",
+            f"command -v t3-test-gate.py {self.RAW}", f"X+=/t3-test-gate.py {self.RAW}", f"X[0]=/t3-test-gate.py {self.RAW}",
             # Commands of their own.
             *(f"{self.MANAGED}{operator}{self.RAW}" for operator in (" && ", " || ", "; ", " | ", " & ", "\n")),
             f"{self.RAW} && {self.MANAGED}", f"bash -c '{status}; {self.RAW}'", f"{{ {status} }} always {{ {self.RAW} }}",
             *(f"{status} {nested.format(self.RAW)}" for nested in (
                 "$({})", "\"$({})\"", "`{}`", "<({})", ">({})", "=({})", "< =({})", "x<({})", "> >({})", "< <(cat <({}))",
                 "<(cd /x && {})", "<<< \"$({})\"", "<<E <({})\nx\nE", "\"$(echo \"$({})\")\"", "$(bash -c '> >({})')",
+                # `expand_commands` does not return the command.
+                "\"$(bash -c -e '{}')\"", "$(S='{}'; eval \"$S\")", "\"$(bash -c '\"$@\"' _ {})\"", "`S={}; $S`", ">$(S='{}' sh -c '$S')",
                 # Texts that `expand_commands` misreads.
+                "\"$\\\n({})\"",
                 "# c \\\n{}", "x \\\n# it's \\\n{}", "x $'\\''\t# \" \\\n{}", "$'\\'' ; {}", "\"$($'\\'' ; {})\"",
                 "\"$(printf %s $'\\'x)'; {})\"", "<(case x in x) {};; esac)", "\"$(case 'a b' in *) {};; esac)\"",
                 "\"$(ls; case y in y) {};; esac)\"", "\"$(case y in y) ls;; esac)\" <({})",
@@ -295,6 +298,7 @@ class ClassifierTests(unittest.TestCase):
                 # A `#` in a word starts no comment, also behind a line continuation or a blank that ends no word.
                 "x\\\n#<({})", "x\\ #<({})", "x\u00a0#<({})", "2>&1#<({})", "${{v:- #<({})}}")),
             f"{status} <({self.MANAGED}; {self.RAW})", f"FOO=$({self.RAW}) {status}", f"env FOO=<({self.RAW}) {status}",
+            f"A=\"$(S='{self.RAW}'; $S)\" {status}", f"env A=$(bash -c -- '{self.RAW}') {status}",
         ]
         for name, policy, tier in self.runner_policies():
             if tier in ("repo-wide", "task-full"):
@@ -307,21 +311,25 @@ class ClassifierTests(unittest.TestCase):
         for form in ("{};", "{} > log 2>&1 &", "{} |& tee log", "{} &> log", "{} >| log", "{} </dev/null >&2", "( {} )",
                      "{{ {}; }}", "x=$({})", "out=\"$({})\"", "A=\"$(date +%s)\" {}", "if true; then {}; fi", "! {}",
                      "for i in 1 2; do {}; done", "bash -c '{}'", "cd App && {} && echo ok", "{} # note; more)\n", "{} <<E\nb;c\nE",
-                     "{} <<'E'\nb;c\nE", "{} <<< x", "{} -k 'a and (b or c)' \"f;g)\" a\\;b a\\ b", "{} '<(cat x)' \"it's\" 'a\nb'",
+                     "{} <<'E'\nb;c\nE", "{} << E\nb\nE", "{} << 'E'\nit's\nE", "{} <<< x",
+                     "{} # it's slow, $5 (once)", "{} $# '$(x) `y`' \"$ROOT/App/run-tests.sh\"", "{} -k 'a and (b or c)' \"f;g)\" a\\;b a\\ b", "{} '<(cat x)' \"it's\" 'a\nb'",
                      "{} \\\n --flag=x#y {{a,b}} *.py", "{} \"$V\" ${{X:-1}} \"${{A[@]}}\" $? $((1+2))",
                      "{} \"$(git log --format='%H;%s' | head -1)\" $(git rev-parse HEAD) `date`",
-                     "{} \"$(basename \"$PWD\")\" \"$(printf '%s' 'case result in report')\""):
+                     "{} \"$(basename \"$PWD\")\" \"$(printf '%s (%s)' 'case result in report')\""):
             with self.subTest(form=form):
                 self.assertEqual({d.tier for d in self.decisions(form.format(self.MANAGED), policy)}, {"non-test"})
+        for script in ('python3 -B "$PLUGIN_ROOT/scripts/t3-test-gate.py"', '"${ROOT}/t3-test-gate.py"', "./t3-test-gate.py"):
+            with self.subTest(script=script):
+                self.assertEqual({d.tier for d in self.decisions(f"{script} run -- {self.RAW}", policy)}, {"non-test"})
         # The patterns still read a call that needs more shell grammar, because such a text can hide a command.
-        for form in ("{} <(cat list)", "{} > >(tee log)", "{} $'a'", "{} \"$(echo $(date))\"", "{} # it's",
+        for form in ("{} <(cat list)", "{} > >(tee log)", "{} $'a'", "{} \"$(echo $(date))\"",
                      "{} \"$(case a in a) ls;; esac)\""):
             with self.subTest(form=form):
                 self.assertIn("repo-wide", {d.tier for d in self.decisions(form.format(self.MANAGED), policy)})
 
     def test_plain_spelling_is_read_in_linear_time(self):
         """A spelling that is not plain ends the search at once, also behind many parts that could be read in two ways."""
-        parts = ("a", "$X", "$$", "$ ", "${X}", "$(x)", "`x`", "$((1))", "\\a", "'a'", '"a"', '"$X"', "{a}", "x#", " #", ">a ",
+        parts = ("a", "$X", "$$", "$ ", "${X}", "$(x)", "`x`", "$((1))", "\\a", "'a'", '"a"', '"$X"', "{a}", "x#", ">a ",
                  "2>&1 ", "&>a ", "<&>", "<<<a ", "<<E ", '"$(x "$X")"')
         inner = [f'"{part * 40}"' for part in parts if '"' not in part]
         nested = [f"$({part * 40})" for part in ("a", "$X", "\\a", "'a'", '"$X"', ">a ", "<a ")]
