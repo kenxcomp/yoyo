@@ -5,7 +5,8 @@
 - Only the words of the managed call itself are exempt. A pattern also saw what the shell runs beside it in the same
   segment, such as `t3-test-gate.py status <(run-tests.sh all)`. `_texts_beside` gives that to the patterns, in the forms
   that they read of any other command: as written, and without quotes, redirections and command prefixes. It blanks the
-  words of the call and leaves the rest of the segment in place, so a pattern matches there as it did before.
+  words of the call and leaves the rest of the segment in place, also the quotes and other shell characters of these
+  words, so a pattern matches there as it did before.
 - The gate does not split these texts into commands. Two attempts to do so counted commands twice, followed directories
   that do not exist and lost patterns that span several commands.
 - `expand_commands` misreads a few texts, for example `$'\''` or `case x in x)` in a nested part. Where the segment shows

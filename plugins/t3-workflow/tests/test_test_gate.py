@@ -288,7 +288,9 @@ class ClassifierTests(unittest.TestCase):
                 "$({})", '"$({})"', "`{}`", "<({})", ">({})", "=({})", "< =({})", "x<({})", "$'\\'' <({})", "> >({})", "2>&1 > >(cat x | {})", "< <(cat <({}))",
                 "<(cd /x && {})", "<(bash -c '{}')", "<<< \"$({})\"", "<<E <({})\nx\nE",
                 # Texts that the split into segments misreads.
-                "# c \\\n{}", "$'\\'' ; {}", "\"$($'\\'' ; {})\"", "$(< <({}))", "<(case x in x) {};; esac)")),
+                "# c \\\n{}", "$'\\'' ; {}", "\"$($'\\'' ; {})\"", "$(< <({}))", "<(case x in x) {};; esac)", "\"$(case 'a b' in *) {};; esac)\"",
+                # A `#` in a word starts no comment, also behind a line continuation or an escaped blank.
+                "x\\\n#<({})", "x\\ #<({})", "x \\\n# it's \\\n{}")),
             f"{status} <({self.MANAGED}; {self.RAW})", f"{status} <((cd /x && {self.MANAGED}) && ({self.RAW}))",
             f"FOO=$({self.RAW}) {status}", f"env FOO=<({self.RAW}) {status}",
         ]
@@ -305,7 +307,8 @@ class ClassifierTests(unittest.TestCase):
                 self.assertEqual({d.tier for d in self.decisions(f"{self.MANAGED} {argument}", policy)}, {"non-test"})
         for form in ("{};", "{} > log 2>&1 &", "{} |& tee log", "{} &> log", "{} >| log", "( {} )", "{{ {}; }}", "x=$({})",
                      "if true; then {}; fi", "bash -c '{}'", "{} # note; more)\n", "{} 'b;c|d&e)' \"f;g)\" a\\;b", "{} <<E\nb;c\nE",
-                     "{} \\\n --flag", "{} \"$(git log --format='%H;%s')\" ${{X:-1}} $((1+2))"):
+                     "{} \\\n --flag", "{} \"$(git log --format='%H;%s')\" ${{X:-1}} $((1+2))",
+                     "{} \"$(printf '%s' 'case a in b')\" $(echo \"case a in b\")", "{} x \\\n# such as <(run-tests.sh )"):
             with self.subTest(form=form):
                 self.assertEqual({d.tier for d in self.decisions(form.format(self.MANAGED), policy)}, {"non-test"})
         # A pattern reads a process substitution in the forms of any other command: as written and without quotes.

@@ -953,51 +953,57 @@ def _read_shell(segment):
     return " ".join(out), words, is_redirected
 
 
-# What the shell takes literally or skips, and the start of a process substitution. `=(` is one only in zsh and at the
-# start of a word or of the target of a redirection.
-_LITERAL_RE = re.compile(r"""\\.|\$'(?:\\.|[^'\\])*'|'[^']*'|(?<!\S)\#[^\n]*""", re.DOTALL)
+# What the shell takes literally, and the start of a process substitution. `=(` is one only in zsh and at the start of a
+# word or of the target of a redirection.
+_LITERAL_RE = re.compile(r"""\\.|\$'(?:\\.|[^'\\])*'|'[^']*'""", re.DOTALL)
 _PROCESS_START_RE = re.compile(r"[<>]\(|(?<![^\s<>])=\(")
-# The end of a command. `>&`, `&>` and `>|` are redirections.
-_COMMAND_END_RE = re.compile(r"[;)]|(?<![<>])[&|](?!>)")
-_WORD_CHARACTER_RE = re.compile(r"""[^\s"'\\]""")
-_CASE_RE = re.compile(r"\bcase\s(?:(?!\bcase\s).)*?\sin\s", re.DOTALL)
+# What ends a simple command or is no part of one. `>&`, `&>` and `>|` are redirections.
+_COMMAND_END_RE = re.compile(r"[;()]|(?<![<>])[&|](?!>)")
+_WORD_CHARACTER_RE = re.compile(r"""[^\s"'`\\$(){}<>|&;#]""")
+# A nested part that ends at the pattern of the first branch of a `case`. In a quoted text, a quote is left open there.
+_CASE_CUT_RE = re.compile(r"""\bcase\s(?:(?!\bcase\s).)*?\sin\s+P(?:\s*\|\s*P)*\s*\)$""".replace(
+    "P", r"""(?:\\.|"[^"]*"|'[^']*'|[^\s"'()|\\])+"""), re.DOTALL)
 
 
 def _texts_beside(segment):
     """What the shell runs besides the one simple command of this segment.
 
-    That is the segment with blanks for the words of this command. Their quotes stay, because a split into words reads
-    the rest by them. A nested part and the lines behind the command also count alone. Such lines are a heredoc, or what
-    follows a comment with a final backslash. The whole segment counts if `expand_commands` misread it: another end of a
-    command is left in it, a nested part has no end, or one has a `case`, whose `x)` looks like its end."""
-    found, rest, index, is_quoted = [], [], 0, False
+    That is the segment with blanks for the words of this command. Characters with a meaning for the shell stay, because
+    every reader takes the rest by them. A nested part and the lines behind the command also count alone. Such lines are
+    a heredoc, or what follows a comment with a final backslash. The whole segment counts if `expand_commands` misread
+    it: another end of a command is left in it, a nested part has no end, or one was cut at the `x)` of a `case`."""
+    found, rest, index, is_quoted, in_word = [], [], 0, False, False
     while index < len(segment):
-        literal = None if is_quoted and segment[index] != "\\" else _LITERAL_RE.match(segment, index)
-        if literal:
-            rest.append(_WORD_CHARACTER_RE.sub(" ", literal[0]))
-            index = literal.end()
-            continue
-        end, cut = _nested_end(segment, index), 1 if segment[index] == "`" else 2
+        char, end = segment[index], _nested_end(segment, index)
         if end == index and not is_quoted:
             if _PROCESS_START_RE.match(segment, index):
                 end = _skip_balanced_parens(segment, index + 1)
-            elif segment[index] == "\n":
+            elif char == "\n":
                 found.append(segment[index + 1:])
                 rest.append(segment[index:])
                 break
             elif _COMMAND_END_RE.match(segment, index):
                 return [segment]
         if end > index:
-            if _CASE_RE.search(segment, index, end):
+            if _CASE_CUT_RE.search(segment, index, end):
                 return [segment]
-            found.append(segment[index + cut:end - 1])
+            found.append(segment[index + (1 if char == "`" else 2):end - 1])
             rest.append(segment[index:end])
-        elif _NESTED_RE.match(segment, index):
+            index, in_word = end, True
+            continue
+        if _NESTED_RE.match(segment, index):
             return [segment]
+        literal = _LITERAL_RE.match(segment, index) if char == "\\" or not is_quoted else None
+        if literal:
+            end = literal.end()
+            in_word = in_word or literal[0] != "\\\n"  # A line continuation is nothing, so a word goes on behind it.
+        elif char == "#" and not in_word and not is_quoted:
+            end = (segment + "\n").index("\n", index)
         else:
-            is_quoted ^= segment[index] == '"'
-            rest.append(_WORD_CHARACTER_RE.sub(" ", segment[index]))
             end = index + 1
+            is_quoted ^= char == '"'
+            in_word = is_quoted or not char.isspace()
+        rest.append(_WORD_CHARACTER_RE.sub(" ", segment[index:end]))
         index = end
     return [*found, "".join(rest)] if found else []
 
