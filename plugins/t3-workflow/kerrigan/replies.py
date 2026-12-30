@@ -65,13 +65,13 @@ class Transcript:
         return line is not None and any(
             line in map(str.strip, messages.text_of(guard._complete_lines(item)).splitlines())
             for item in self.found.items if item["type"] == "assistant_message"
-            and (item.get("visibility"), item.get("sourceThreadId")) == ("local", self.thread))
+            and host_response.is_local(item, self.thread))
 
 
 def _is_agent_message(item, thread):
     """Whether another thread sent this message to `thread` with an MCP tool."""
-    return [item.get(name) for name in ("visibility", "sourceThreadId", "createdBy", "creationSource")] == [
-        "local", thread, "agent", "mcp"]
+    return (host_response.is_local(item, thread) and item.get("createdBy") == "agent"
+            and item.get("creationSource") == "mcp")
 
 
 def _seconds(value):

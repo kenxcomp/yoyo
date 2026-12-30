@@ -982,7 +982,8 @@ class RefusedEvidenceTest(HostFormCase):
                        "malformed stored row": {**envelope, "threads": damaged},
                        "invalid envelope field": {**envelope, "complete": "yes", "threads": good},
                        "invalid refused list": {**envelope, "threads": good, "refusedThreads": ["W", 1]},
-                       "refused list only": {**envelope, "threads": [], "refusedThreads": ["L", "W"]}}
+                       "refused list only": {**envelope, "threads": [], "refusedThreads": ["L", "W"]},
+                       "refused list beside rows": {**envelope, "threads": good, "refusedThreads": ["W"]}}
 
     def orders(self, bad):
         return {"alone": (bad,), "first": (bad, self.usable), "last": (self.usable, bad)}.items()
@@ -1030,6 +1031,24 @@ class RefusedEvidenceTest(HostFormCase):
                     if bad is not None:
                         self.assertEqual(result["reasons"], ["confirmation_invalid", "cannot_leave_group"])
                         self.assertEqual(self.skipped(plan)["W"], ["listing_conflict"])
+
+    def test_an_unusable_file_shows_no_row(self):
+        for name, bad in {**self.raw, **self.stored}.items():
+            with self.subTest(name):
+                self.assertEqual(self.listings(bad).rows, {})
+
+    def test_an_envelope_of_an_unusable_file_allows_no_call_for_another_thread(self):
+        self.task("t2", "W2")
+        bad = self.stored["refused list only"]
+        self.assertEqual(placement.place(self.context(bad), ("local", "W2"), self.gid),
+                         {"calls": [], "reasons": ["thread_not_listed"]})
+
+    def test_an_empty_page_of_an_invalid_project_is_unusable(self):
+        page = {"projectId": 1, "threads": [], "total": 0, "nextCursor": None}
+        envelope, error = observations.make_envelope(json.dumps(page), "local", "p1")
+        self.assertIn("projectId", error)
+        self.assertIs(envelope["complete"], False)
+        self.assertEqual(self.listings(page).lookup(("local", "W")), (None, "listing_unavailable"))
 
     def test_a_missing_file_refuses_nothing(self):
         listings = observations.Listings()

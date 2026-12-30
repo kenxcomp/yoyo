@@ -1,13 +1,15 @@
-"""The Kerrigan context refresh with compact host messages."""
+"""The Kerrigan messages between agents in the compact host form: refresh, receipt and order."""
 import json
 
 from cross_repo_support import LEAD
 from host_compat_support import read_page
 from test_kerrigan_refresh import RefreshFixture
+from test_kerrigan_replies import ReplyFixture
 
 BAD_SOURCE = {
     "inherited": {"visibility": "inherited"}, "foreign": {"sourceThreadId": "foreign-thread"},
     "visibility type": {"visibility": []}, "source type": {"sourceThreadId": 1},
+    "message type": {"messageId": 1}, "sender type": {"senderThreadId": 1},
 }
 CUT = {"cut": {"textTruncated": True}, "cut flag type": {"textTruncated": "false"}, "offset": {"nextTextOffset": 9}}
 
@@ -55,3 +57,24 @@ class CompactRefresh(RefreshFixture):
                 receipt = self.receipt(self.turn())
                 read = self.read_file([(2, "human", "Resume"), (2, "assistant", receipt)], compact=True, change=change)
                 self.assertEqual(self.labels(self.turn("--own-read", read)), [label])
+
+
+class CompactOrder(ReplyFixture):
+    damage = None
+
+    def received(self, *args, **kwargs):
+        option, path = super().received(*args, **kwargs)
+        page = read_page(json.loads(path.read_text()), compact=True)
+        page["items"][0].update(self.damage or {})
+        return option, self.file(page)
+
+    def test_only_an_order_of_a_proven_source_is_accepted(self):
+        self.start()
+        label, shown = self.question_item()
+        order = self.order(label, shown)
+        for name, change in BAD_SOURCE.items():
+            with self.subTest(name=name), self.unchanged():
+                self.damage = change
+                self.claim_reply(order, "foreign_sender")
+        self.damage = None
+        self.assertEqual(self.claim_reply(order)["label"], label)

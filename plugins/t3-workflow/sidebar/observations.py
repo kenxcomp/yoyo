@@ -74,7 +74,8 @@ def _is_page(value):
 
 def _rows_of(pages):
     """The rows of raw pages. A plain array of rows is one page that names no project."""
-    return [parse_row(raw, host_response.page_project(page)) for page in pages for raw in page["threads"]]
+    projects = [host_response.page_project(page) for page in pages]
+    return [parse_row(raw, project) for page, project in zip(pages, projects) for raw in page["threads"]]
 
 
 def _refused(data):
@@ -121,7 +122,9 @@ def parse_envelope(data):
             and is_text(data.get("environmentId")) and is_text(data.get("projectId"))
             and isinstance(data.get("complete"), bool) and isinstance(data.get("threads"), list), "invalid envelope")
     refused = data.get("refusedThreads", [])
-    require(isinstance(refused, list) and all(map(is_text, refused)), "invalid refusedThreads")
+    # An unusable listing leaves only the names of its threads.
+    require(isinstance(refused, list) and all(map(is_text, refused)) and not (refused and data["threads"]),
+            "invalid refusedThreads")
     rows = [_stored_row(raw) for raw in data["threads"]]
     complete = data["complete"] and not refused and all(row["projectId"] == data["projectId"] for row in rows)
     return {**data, "threads": rows, "complete": complete}
@@ -165,6 +168,7 @@ class Listings:
                 self._refuse(raw.get("environmentId"), raw)
             return
         self.refused.update((data["environmentId"], name) for name in data.get("refusedThreads", ()))
+        # Without rows it still counts as a listing, so a thread that it does not name gets no call either.
         self._merge(data["environmentId"], data["threads"])
         if data["complete"]:
             self.complete.add((data["environmentId"], data["projectId"]))

@@ -163,7 +163,8 @@ class ListingRows(unittest.TestCase):
                 host.page_project({"projectId": value})
 
     def test_a_flag_that_denies_its_time_is_refused(self):
-        for change in ({"settled": False, "settledAt": AT}, {"archived": False, "archivedAt": AT}):
+        for change in ({"settled": False, "settledAt": AT}, {"archived": False, "archivedAt": AT},
+                       {"archived": True, "archivedAt": None}):
             with self.subTest(change), self.assertRaisesRegex(ValueError, "contradictory"):
                 host.listing_row({**FULL_ROW, **change}, PAGE)
         # An old import settled threads without a time.
@@ -202,7 +203,8 @@ class Headers(unittest.TestCase):
     def test_wrong_values_are_invalid_and_not_missing(self):
         for change in ({"threadId": 1}, {"settled": 1}, {"archived": "no"}, {"runCount": True}, {"runCount": -1},
                        {"pendingRequestCount": 1.0}, {"activeRunId": 1}, {"worktreePath": []}, {"settledAt": 0},
-                       {"settled": False, "settledAt": AT}, {"archivedAt": AT}, {"pendingBackgroundTasks": {}},
+                       {"settled": False, "settledAt": AT}, {"archivedAt": AT}, {"archived": True, "archivedAt": None},
+                       {"pendingBackgroundTasks": {}},
                        {"waitingForInput": "no"}, {"group": "g"}):
             with self.subTest(change), self.assertRaises(ValueError) as caught:
                 host.header({**self.HEADER, **change})
@@ -210,6 +212,10 @@ class Headers(unittest.TestCase):
         for value in (None, [], "x"):
             with self.subTest(value), self.assertRaises(ValueError):
                 host.header(value)
+
+    def test_an_archive_needs_no_time(self):
+        self.assertIs(host.header({**self.HEADER, "archived": True})["archived"], True)
+        self.assertIs(host.header({**self.HEADER, "archived": True, "archivedAt": AT})["archived"], True)
 
     def test_a_null_state_proves_nothing(self):
         row = {**self.HEADER, "runCount": None}
@@ -274,7 +280,7 @@ class Messages(unittest.TestCase):
                 self.assertTrue(host.is_local(host.message(without(COMPACT_ITEM, name), THREAD), THREAD))
                 self.assertTrue(host.is_local(host.message({**FULL_ITEM, name: None}, THREAD), THREAD))
 
-    def test_a_question_with_a_wrong_source_type_proves_no_run(self):
+    def test_a_question_of_an_unproven_source_proves_no_run(self):
         record = {"runId": None, "inquiryId": "q", "createdAt": AT, "source": {"leadThreadId": "asker"}}
         asked = {**COMPACT_ITEM, "type": "user_message", "text": f"{asking.wire.INQUIRY} q", "createdBy": "agent",
                  "creationSource": "mcp", "senderThreadId": "asker"}
@@ -285,7 +291,8 @@ class Messages(unittest.TestCase):
             return asking._find_run(asking.messages.Messages(THREAD, items, {}, True), record, True)
 
         self.assertEqual(find({}), ("run-0", None))
-        for change in ({"createdBy": {}}, {"creationSource": []}, {"messageId": 1}, {"sourceThreadId": 1}):
+        for change in ({"createdBy": {}}, {"creationSource": []}, {"messageId": 1}, {"sourceThreadId": 1},
+                       {"visibility": "inherited"}, {"sourceThreadId": "another"}):
             with self.subTest(change):
                 self.assertEqual(find(change), (None, "delivery_unproven"))
                 self.assertEqual(find({}, change), (None, "delivery_unproven"))

@@ -43,7 +43,7 @@ A call for a thread in another environment also carries `environmentId`. A local
   `pinned`, `waitingForInput`, `pendingBackgroundTasks` or `projectId` means false, none or the project of the page. In
   every other row an absent field stays unknown. No compact row shows the latest run. `t3 thread list --json` gives
   complete rows, also inside a thread.
-- **Refused files.** A wrong type, or a flag that is false beside the time of its state, makes the whole file unusable.
+- **Refused files.** A wrong type, or a flag that contradicts the time of its state, makes the whole file unusable.
   Each thread that such a file names then gives `listing_conflict`, whatever another file shows and in whatever order.
   Collect the listing again.
 - **Envelope** (output of `envelope`, input of `tidy --threads`):

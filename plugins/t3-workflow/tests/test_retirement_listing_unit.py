@@ -96,6 +96,7 @@ class Pages(unittest.TestCase):
                     "a page and a row": ([good, row("b")], self.INVALID),
                     "a row and a page": ([row("b"), good], self.INVALID),
                     "an empty object": ({}, self.INVALID),
+                    "an empty page of an invalid project": ({**page("", 0), "projectId": 1}, self.INVALID),
                     "a text": ("threads", self.INVALID)})
 
     def test_totals(self):

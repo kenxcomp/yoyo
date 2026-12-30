@@ -204,6 +204,17 @@ class Evidence(Refusals):
         with patch.object(lead_evidence.state, "git", return_value=f"worktree {self.home}\nHEAD x\n"):
             return lead_evidence.launched_thread(self.home, answers, self.record, NEW, self.message)
 
+    def test_a_listing_with_an_invalid_page_is_incomplete(self):
+        def listed(**page):
+            return lead_evidence.Answers([("t3_thread_list", {"projectId": "p"}, {
+                "projectId": "p", "threads": [], "nextCursor": None, **page})]).listed("p")
+        self.assertEqual(listed(), ({}, True))
+        for value in (1, ""):
+            with self.subTest(value):
+                self.assertEqual(listed(projectId=value), ({}, False))
+                self.assertEqual(listed(projectId=value, threads=[{"threadId": LEAD}]), ({LEAD: None}, False))
+        self.assertEqual(listed(threads=None), ({}, False))
+
     def test_the_launched_thread_is_accepted(self):
         self.assertEqual(self.judge()["threadId"], NEW)
         self.assertEqual(self.judge(own={"worktreePath": str(self.home), "parentThreadId": LEAD})["threadId"], NEW)

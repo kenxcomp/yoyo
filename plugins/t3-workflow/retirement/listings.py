@@ -101,8 +101,9 @@ def _rows(raw, projects=repeat(None)):
 
 def _read_pages(pages):
     _check_chain(pages)
+    projects = [host_response.page_project(page) for page in pages]
     rows = _rows([row for page in pages for row in page["threads"]],
-                 [host_response.page_project(page) for page in pages for _row in page["threads"]])
+                 [project for page, project in zip(pages, projects) for _row in page["threads"]])
     # Only between two requests can a thread come, go or appear twice.
     if len(pages) == 1 and len(rows) != pages[0]["total"]:
         raise Incomplete("the page has fewer threads than its total")

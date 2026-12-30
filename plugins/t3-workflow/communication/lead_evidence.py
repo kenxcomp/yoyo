@@ -147,10 +147,15 @@ class Answers:
         rows = {}
         for page in pages:
             found = page.get("threads") if isinstance(page, dict) else None
-            complete = complete and isinstance(found, list)
+            try:
+                project_id, is_page = host_response.page_project(page), isinstance(found, list)
+            except (AttributeError, ValueError):
+                project_id, is_page = None, False
+            complete = complete and is_page
             for raw in found if isinstance(found, list) else ():
                 try:
-                    row = observations.parse_row(raw, host_response.page_project(page))
+                    require(is_page, "invalid listing page")
+                    row = observations.parse_row(raw, project_id)
                 except ValueError:
                     row = None
                 name = raw.get("threadId") if isinstance(raw, dict) else None

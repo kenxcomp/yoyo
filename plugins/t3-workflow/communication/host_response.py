@@ -50,9 +50,11 @@ def _check(raw, fields, name):
 
 
 def _check_times(raw, name):
-    """A flag that denies a state cannot stand beside the time of that state. A state without a time is legal."""
+    """A flag and the time of its state have to agree. Only a settlement can have no known time."""
     for flag, at in (("settled", "settledAt"), ("archived", "archivedAt")):
         require(raw.get(flag) is not False or raw.get(at) is None, f"contradictory {name}: {flag} and {at}")
+    require(raw.get("archived") is not True or raw.get("archivedAt", "") is not None,
+            f"contradictory {name}: archived and archivedAt")
 
 
 def _has_marker(raw, markers):
@@ -217,19 +219,14 @@ def check_provenance(item):
     _check(item, _PROVENANCE, "message item")
 
 
-def has_valid_provenance(item):
-    """Whether no field that says where the message comes from has a value of a wrong type. An absent one is legal."""
-    try:
-        check_provenance(item)
-    except ValueError:
-        return False
-    return True
-
-
 def is_local(item, thread):
     """Whether the message was written in this thread itself and not taken over from another one.
 
     A wrong type in any field of its provenance leaves the message unproven, also when the reader ignores that field.
+    An absent field is legal.
     """
-    return (item.get("visibility") == "local" and item.get("sourceThreadId") == thread
-            and has_valid_provenance(item))
+    try:
+        check_provenance(item)
+    except ValueError:
+        return False
+    return item.get("visibility") == "local" and item.get("sourceThreadId") == thread
