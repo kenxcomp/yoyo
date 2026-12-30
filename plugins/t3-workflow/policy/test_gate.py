@@ -1772,12 +1772,56 @@ def _is_managed_cli(tokens):
     return bool(kind == "script" and target and Path(target).name == HOOK_MARKER)
 
 
+# The plain spelling of a managed call, which certainly starts nothing but the wrapper. The shells can run a command in
+# most of their expansions, so only these are plain: a variable without an operator or a subscript, and in the arguments a
+# brace. Up to the script, all words are literal, because an expansion there can make another word the command. Only an
+# assignment may have a variable in double quotes, and the path of the script may start with one. Redirections and a
+# comment stand behind the script. A heredoc needs a quoted delimiter, because the shell expands its text otherwise, and
+# `>&` a digit, because bash 3.2 expands a word there twice. No word follows `&>file`, because it is a command of its own
+# in a POSIX shell. No two alternatives in a repeated group may match the same text, because otherwise the time grows
+# exponentially.
+_PLAIN_VARIABLE = r"""(?:\$\w+(?!\w)|\$\{\w+\})(?![\[\\:])"""
+_PLAIN_HEAD_RE = re.compile(r"""BLANK*
+    (?:(?:(?:LITERAL|'(?:LITERAL|[ ])*'|(?<!\w=)"(?:LITERAL|[ ])*"|(?<=\w=)"(?:LITERAL|[ ]|VARIABLE)*")+|[{!])BLANK+)*?
+    (?:"(?:VARIABLE)?(?:LITERAL|[ ])*SCRIPT"|'(?:LITERAL|[ ])*SCRIPT'|(?:VARIABLE|"VARIABLE")?LITERAL*SCRIPT)(?=\s|$)"""
+    .replace("BLANK", r"(?:[ \t]|(?<!\S)\\\n)").replace("LITERAL", "[\\w@%+.,:=/~-]").replace("VARIABLE", _PLAIN_VARIABLE)
+    .replace("SCRIPT", re.escape(HOOK_MARKER)), re.VERBOSE)
+_PLAIN_ARGUMENTS_RE = re.compile(r"""(?:[ \t]|\\.|[^\s(){}"'`\\$<>|&;#]\#*|\{[\w.,/-]*\}|VARIABLE|'[^']*'
+    |"(?:[^"`\\$]|\\.|\$(?=[\s"])|VARIABLE)*"
+    |<<-?[ \t]*(?:'\w+'|"\w+"|\\\w+)(?=\s|$)|[<>]&[\d-](?=\s|$)|<(?:<<|>)?(?![<>&(])|>>?\|?(?![<>&|(]))*
+    (?:&>>?\|?[ \t]*(?:[^\s(){}"'`\\$<>|&;#]|VARIABLE)+(?:[ \t]+\d>&\d)?[ \t]*)?
+    (?:(?<=[^\\][ \t])\#[^\n]*)?""".replace("VARIABLE", _PLAIN_VARIABLE), re.DOTALL | re.VERBOSE)
+# An executable that is no assignment, unlike `X+=/t3-test-gate.py`, and no variable that can hold a command.
+_PLAIN_EXECUTABLE_RE = re.compile(r"[\w@%+.:~/-]+")
+# The options of Python that read no code and take no value.
+_PLAIN_PYTHON_OPTION_RE = re.compile(r"-[BEIOPSqsu]+")
+_MANAGED_CLASS = ("non-test", "t3-test-gate", 0, "")
+
+
+def _is_plain_managed_call(raw_segment):
+    """Whether a segment is a call of Yoyo's own wrapper and certainly starts nothing else.
+
+    A pattern that matches the wrapped command would block the managed run that the gate itself demands. `run` decides
+    about that command, so no pattern reads such a call. In another spelling, the segment can hide a command that
+    `expand_commands` does not return, so it is decided like any other command."""
+    text = raw_segment.strip()
+    head = _PLAIN_HEAD_RE.match(text)
+    if not head or not _PLAIN_ARGUMENTS_RE.fullmatch(text, head.end()):
+        return False
+    words = _executable_words(_strip_shell_grammar(_safe_split_tokens(head[0].replace("\\\n", " "))))
+    return bool(_PLAIN_EXECUTABLE_RE.fullmatch(words[0]) and _is_managed_cli(words)
+                and all(map(_PLAIN_PYTHON_OPTION_RE.fullmatch, words[1:-1])))
+
+
 def classify_segment(raw_segment, tokens, policy, more_texts=()):
     """Classify one unwrapped command segment into (tier, framework, target_count, hint).
 
     A policy pattern matches the segment, the joined tokens or one of `more_texts`. The detectors read only the tokens."""
     if not tokens:
         return "non-test", "none", 0, ""
+    # With more texts, this one is cut already, and the caller has asked about the text as written.
+    if not more_texts and _is_plain_managed_call(raw_segment):
+        return _MANAGED_CLASS
     texts = (raw_segment, " ".join(tokens), *more_texts)
 
     def matches(pattern):
@@ -2097,6 +2141,8 @@ def _command_text(raw_segment):
 def decide_segment(raw_segment, tokens, policy):
     """The one decision about a command for hook, check, run, unlock, failure capture and correction."""
     (text, is_redirected), words = _command_text(raw_segment), _executable_words(tokens)
+    if tokens and _is_plain_managed_call(raw_segment):
+        return Decision(*_MANAGED_CLASS, None, VERIFICATION)
     # A pattern can also be written for the words that shlex makes of a nested part or a line continuation.
     split = invocation_error.peel_command_wrappers(_strip_shell_grammar(_safe_split_tokens(raw_segment)))[2]
     written = (raw_segment, " ".join(split))
