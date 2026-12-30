@@ -309,6 +309,8 @@ class ClassifierTests(unittest.TestCase):
             f"{status} >&2'$({self.RAW})'", f"X='a[$({self.RAW})]' Z=abc Y=\"$Z[X]\" {status}",
             f"{status} $path['$({self.RAW})']", f"{status} \"$[a[\\$({self.RAW})]]\"",
             f"{status} '$({self.RAW})' ${{BASH_COMMAND@P}}",
+            # `&` ends the command in a POSIX shell.
+            *(f"dash -c '{status} {word}log {self.RAW}'" for word in ("&>", "&>>", "&>|", "x &> ")),
             # The script is not the only code that the command reads.
             f"python3 -i ./t3-test-gate.py <<< 'import os; os.system(\"{self.RAW}\")'",
             # `env -S` splits its value at more characters than the lexer here.
@@ -327,8 +329,9 @@ class ClassifierTests(unittest.TestCase):
 
     def test_managed_call_in_usual_surroundings_is_free(self):
         policy = next(self.runner_policies())[1]
-        for form in ("{};", "{} > log 2>&1 &", "{} |& tee log", "{} &> log", "{} >| log", "{} </dev/null >&2", "( {} )",
-                     "{{ {}; }}", "x=$({})", "out=\"$({})\"", "if true; then {}; fi", "! {}", "for i in 1 2; do {}; done",
+        for form in ("{};", "{} > log 2>&1 &", "{} |& tee log", "{} &> log", "{} &>>$DIR/log 2>&1 # x", "{} >| log",
+                     "{} </dev/null >&2", "( {} )", "{{ {}; }}", "x=$({})", "out=\"$({})\"", "if true; then {}; fi", "! {}",
+                     "for i in 1 2; do {}; done",
                      "bash -c '{}'", "cd \"$(git rev-parse --show-toplevel)\" && {} && echo ok", "{} # note; more)\n",
                      "{} # it's slow, $5 (once)", "{} <<'E'\nb;c\nE", "{} << 'E'\nit's\nE", "{} <<\\E\n$(x)\nE", "{} <<< x",
                      "{} '$(x) `y`' \"$ROOT/App/run-tests.sh\"", "{} -k 'a and (b or c)' \"f;g)\" a\\;b a\\ b",
@@ -350,7 +353,7 @@ class ClassifierTests(unittest.TestCase):
     def test_plain_spelling_is_read_in_linear_time(self):
         """A spelling that is not plain ends the search at once, also behind many parts that could be read in two ways."""
         parts = ("a", "$X", "${X}", "\\a", "'a'", '"a"', '"$X"', "{a}", "x#", " ", "\t", " #", ">a ", "2>&1 ",
-                 "&>a ", "<&>", "<<<a ", "<<'E' ", "a ", "t3-test-gate.py ", "\\\n", 'A="$X" ')
+                 "&>a ", "&>a", "<&>", "<<<a ", "<<'E' ", "a ", "t3-test-gate.py ", "\\\n", 'A="$X" ')
         start = time.monotonic()
         for text in [part * 20000 for part in parts] + [f'"{part * 20000}"' for part in ("a", "$X", "$ ", "${X}", "\\a")]:
             for segment in (f"{self.MANAGED} {text}\n<(x)", f"env {text} {self.MANAGED}\n<(x)"):

@@ -1777,8 +1777,9 @@ def _is_managed_cli(tokens):
 # brace. Up to the script, all words are literal, because an expansion there can make another word the command. Only an
 # assignment may have a variable in double quotes, and the path of the script may start with one. Redirections and a
 # comment stand behind the script. A heredoc needs a quoted delimiter, because the shell expands its text otherwise, and
-# `>&` a digit, because bash 3.2 expands a word there twice. No two alternatives in a repeated group may match the same
-# text, because otherwise the time grows exponentially.
+# `>&` a digit, because bash 3.2 expands a word there twice. No word follows `&>file`, because it is a command of its own
+# in a POSIX shell. No two alternatives in a repeated group may match the same text, because otherwise the time grows
+# exponentially.
 _PLAIN_VARIABLE = r"""(?:\$\w+(?!\w)|\$\{\w+\})(?![\[\\:])"""
 _PLAIN_HEAD_RE = re.compile(r"""BLANK*
     (?:(?:(?:LITERAL|'(?:LITERAL|[ ])*'|(?<!\w=)"(?:LITERAL|[ ])*"|(?<=\w=)"(?:LITERAL|[ ]|VARIABLE)*")+|[{!])BLANK+)*?
@@ -1787,7 +1788,8 @@ _PLAIN_HEAD_RE = re.compile(r"""BLANK*
     .replace("SCRIPT", re.escape(HOOK_MARKER)), re.VERBOSE)
 _PLAIN_ARGUMENTS_RE = re.compile(r"""(?:[ \t]|\\.|[^\s(){}"'`\\$<>|&;#]\#*|\{[\w.,/-]*\}|VARIABLE|'[^']*'
     |"(?:[^"`\\$]|\\.|\$(?=[\s"])|VARIABLE)*"
-    |<<-?[ \t]*(?:'\w+'|"\w+"|\\\w+)(?=\s|$)|[<>]&[\d-](?=\s|$)|<(?:<<|>)?(?![<>&(])|&?>>?\|?(?![<>&|(]))*
+    |<<-?[ \t]*(?:'\w+'|"\w+"|\\\w+)(?=\s|$)|[<>]&[\d-](?=\s|$)|<(?:<<|>)?(?![<>&(])|>>?\|?(?![<>&|(]))*
+    (?:&>>?\|?[ \t]*(?:[^\s(){}"'`\\$<>|&;#]|VARIABLE)+(?:[ \t]+\d>&\d)?[ \t]*)?
     (?:(?<=[^\\][ \t])\#[^\n]*)?""".replace("VARIABLE", _PLAIN_VARIABLE), re.DOTALL | re.VERBOSE)
 # An executable that is no assignment, unlike `X+=/t3-test-gate.py`, and no variable that can hold a command.
 _PLAIN_EXECUTABLE_RE = re.compile(r"[\w@%+.:~/-]+")
