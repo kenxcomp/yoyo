@@ -5,4 +5,4 @@
 {"file": "plugins/t3-workflow/skills/t3-kerrigan/SKILL.md", "reason": "Instructions of the hub that change here"}
 {"file": "plugins/t3-workflow/references/cross-repo.md", "reason": "Host facts about queued sends, freshContext and clientRequestId"}
 {"file": "plugins/t3-workflow/references/native-ui-bridge.md", "reason": "Reader of the hub state that must stay unchanged"}
-{"file": ".trellis/tasks/12-29-kerrigan-auto-fresh-context/research/plans/review-ledger.md", "reason": "Dispositions and guards of D1 to D13"}
+{"file": ".trellis/tasks/12-29-kerrigan-auto-fresh-context/tdd-contract.md", "reason": "Contract and the guards of D1 to D13"}

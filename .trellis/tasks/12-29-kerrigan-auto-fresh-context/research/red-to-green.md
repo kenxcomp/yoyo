@@ -139,3 +139,12 @@ C4, the last part: on `superseded` for this same thread the skill and the refere
 
 - Red, on the code of `3a74ddf`: `test_a_doorbell_of_an_earlier_epoch_opens_nothing`, both literal message tests and both wording tests failed by assertion on the missing or old sentence.
 - Green: 29 of 29 refresh tests, 37 unit tests, 26 delivery tests, 31 tests of `test_kerrigan.py` and 3 isolation tests.
+
+## Final branch
+
+The branch was rebased onto newer versions of `main`, so the commits named above are from before the rebases. The patches are equal, except for the neighboring lines in the class list of `test_observation_isolation.py`, where both sides are kept.
+
+- Red: the final `test_kerrigan_refresh.py` ran against the code before the feature (the contract commit) in a temporary worktree. All 27 tests of changed behavior failed by assertion, none with an error. The 2 tests of preserved behavior passed.
+- Green: the same 29 tests pass on the final code.
+
+The generated `research/plans/review-ledger.md` ends with an empty line, which `git diff --check` refuses, and the plan state is bound to its exact bytes. It is therefore no longer tracked. The commit that locks the plan has its content.
