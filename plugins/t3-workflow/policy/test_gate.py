@@ -1772,26 +1772,27 @@ def _is_managed_cli(tokens):
     return bool(kind == "script" and target and Path(target).name == HOOK_MARKER)
 
 
-# The plain spelling of a managed call, which certainly starts nothing but the wrapper. Up to the script, every word is
-# literal, because an expansion there can make another word the command. Only an assignment may have a simple variable in
-# double quotes. Behind the script stand words, quotes, parameters, arithmetic, redirections and a final comment. All that
-# can run a command or needs more grammar is absent on purpose: `$(...)`, backticks, process substitutions, `$'...'`, other
-# brackets, a heredoc without quotes, whose text the shell expands, `${X:=...}`, which hands its text to the next command,
-# and `>&word`, which bash 3.2 expands twice. No two alternatives in a repeated group may match the same text, because
-# otherwise the time grows exponentially.
-_PLAIN_BLANK = r"""(?:[ \t]|(?<!\S)\\\n)"""
-_PLAIN_VARIABLE = r"""(?:\$\w+(?![\w\[])|\$\{\w+\})"""
-_PLAIN_HEAD_RE = re.compile(r"""BLANK*(?:(?:(?:[\w@%+.,:=/~-]|'[^'$`]*'|(?<!\w=)"[^"$`\\]*"|(?<=\w=)"(?:[^"$`\\]|VARIABLE)*")+
-        |[{!])BLANK+)*?
-    (?:"VARIABLE?[^"$`\\]*SCRIPT"|'[^'$`]*SCRIPT'|(?:VARIABLE|"VARIABLE")?[\w@%+.,:/~-]*SCRIPT)(?=\s|$)"""
-    .replace("BLANK", _PLAIN_BLANK).replace("VARIABLE", _PLAIN_VARIABLE).replace("SCRIPT", re.escape(HOOK_MARKER)), re.VERBOSE)
-_PLAIN_PARAMETER = r"""\$[\w?!@*#$-]|\$\{[\w?!@*#-][^{}()"'`\\$<>|&;\n=]*\}|\$\(\([^()"'`\\$<>|&;#\n]*\)\)"""
-_PLAIN_ARGUMENTS_RE = re.compile(r"""(?:[ \t]|\\.|[^\s(){}"'`\\$<>|&;#]\#*|\{[\w.,/-]*\}|PARAMETER|'[^']*'
-    |"(?:[^"`\\$]|\\.|\$(?![\w?!@*#$({\\-])|PARAMETER)*"
+# The plain spelling of a managed call, which certainly starts nothing but the wrapper. The shells can run a command in
+# most of their expansions, so only these are plain: a variable without an operator or a subscript, and in the arguments a
+# brace. Up to the script, all words are literal, because an expansion there can make another word the command. Only an
+# assignment may have a variable in double quotes, and the path of the script may start with one. Redirections and a
+# comment stand behind the script. A heredoc needs a quoted delimiter, because the shell expands its text otherwise, and
+# `>&` a digit, because bash 3.2 expands a word there twice. No two alternatives in a repeated group may match the same
+# text, because otherwise the time grows exponentially.
+_PLAIN_VARIABLE = r"""(?:\$\w+(?!\w)|\$\{\w+\})(?![\[\\:])"""
+_PLAIN_HEAD_RE = re.compile(r"""BLANK*
+    (?:(?:(?:LITERAL|'(?:LITERAL|[ ])*'|(?<!\w=)"(?:LITERAL|[ ])*"|(?<=\w=)"(?:LITERAL|[ ]|VARIABLE)*")+|[{!])BLANK+)*?
+    (?:"(?:VARIABLE)?(?:LITERAL|[ ])*SCRIPT"|'(?:LITERAL|[ ])*SCRIPT'|(?:VARIABLE|"VARIABLE")?LITERAL*SCRIPT)(?=\s|$)"""
+    .replace("BLANK", r"(?:[ \t]|(?<!\S)\\\n)").replace("LITERAL", "[\\w@%+.,:=/~-]").replace("VARIABLE", _PLAIN_VARIABLE)
+    .replace("SCRIPT", re.escape(HOOK_MARKER)), re.VERBOSE)
+_PLAIN_ARGUMENTS_RE = re.compile(r"""(?:[ \t]|\\.|[^\s(){}"'`\\$<>|&;#]\#*|\{[\w.,/-]*\}|VARIABLE|'[^']*'
+    |"(?:[^"`\\$]|\\.|\$(?=[\s"])|VARIABLE)*"
     |<<-?[ \t]*(?:'\w+'|"\w+"|\\\w+)(?=\s|$)|[<>]&[\d-](?=\s|$)|<(?:<<|>)?(?![<>&(])|&?>>?\|?(?![<>&|(]))*
-    (?:(?<=[^\\][ \t])\#[^\n]*)?""".replace("PARAMETER", _PLAIN_PARAMETER), re.DOTALL | re.VERBOSE)
+    (?:(?<=[^\\][ \t])\#[^\n]*)?""".replace("VARIABLE", _PLAIN_VARIABLE), re.DOTALL | re.VERBOSE)
 # An executable that is no assignment, unlike `X+=/t3-test-gate.py`, and no variable that can hold a command.
 _PLAIN_EXECUTABLE_RE = re.compile(r"[\w@%+.:~/-]+")
+# The options of Python that read no code and take no value.
+_PLAIN_PYTHON_OPTION_RE = re.compile(r"-[BEIOPSqsu]+")
 _MANAGED_CLASS = ("non-test", "t3-test-gate", 0, "")
 
 
@@ -1806,7 +1807,8 @@ def _is_plain_managed_call(raw_segment):
     if not head or not _PLAIN_ARGUMENTS_RE.fullmatch(text, head.end()):
         return False
     words = _executable_words(_strip_shell_grammar(_safe_split_tokens(head[0].replace("\\\n", " "))))
-    return bool(_PLAIN_EXECUTABLE_RE.fullmatch(words[0]) and _is_managed_cli(words))
+    return bool(_PLAIN_EXECUTABLE_RE.fullmatch(words[0]) and _is_managed_cli(words)
+                and all(map(_PLAIN_PYTHON_OPTION_RE.fullmatch, words[1:-1])))
 
 
 def classify_segment(raw_segment, tokens, policy, more_texts=()):

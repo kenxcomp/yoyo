@@ -288,7 +288,8 @@ class ClassifierTests(unittest.TestCase):
                 "$({})", "\"$({})\"", "`{}`", "<({})", ">({})", "=({})", "< =({})", "x<({})", "> >({})", "< <(cat <({}))",
                 "<(cd /x && {})", "<<< \"$({})\"", "<<E <({})\nx\nE", "\"$(echo \"$({})\")\"", "$(bash -c '> >({})')",
                 # `expand_commands` does not return the command.
-                "\"$(bash -c -e '{}')\"", "$(S='{}'; eval \"$S\")", "\"$(bash -c '\"$@\"' _ {})\"", "`S={}; $S`", ">$(S='{}' sh -c '$S')",
+                "\"$(bash -c -e '{}')\"", "$(S='{}'; eval \"$S\")", "\"$(bash -c '\"$@\"' _ {})\"", "`S={}; $S`",
+                ">$(S='{}' sh -c '$S')",
                 "<<< '{}' > \"$(bash)x\"", "\"${{X:={}}}\" \"$(eval \"$X\")\"", "\"${{X:={}}}\"; $X",
                 "<<E '{}'\n$(bash)\nE",
                 # Texts that `expand_commands` misreads.
@@ -306,6 +307,12 @@ class ClassifierTests(unittest.TestCase):
             # The shell expands a value again.
             f"X='a[$({self.RAW})]' Y=$((X)) {status}", f"X='$({self.RAW})' Y=${{X@P}} {status}", f"{status} >&'$({self.RAW})'",
             f"{status} >&2'$({self.RAW})'", f"X='a[$({self.RAW})]' Z=abc Y=\"$Z[X]\" {status}",
+            f"{status} $path['$({self.RAW})']", f"{status} \"$[a[\\$({self.RAW})]]\"",
+            f"{status} '$({self.RAW})' ${{BASH_COMMAND@P}}",
+            # The script is not the only code that the command reads.
+            f"python3 -i ./t3-test-gate.py <<< 'import os; os.system(\"{self.RAW}\")'",
+            # `env -S` splits its value at more characters than the lexer here.
+            f"env -S 'A=1\v{self.RAW}' {status}", f"env -S 'A=1\\_{self.RAW}' {status}",
             # An expansion before the script makes another word the command.
             f"env A=1$IFS{self.RAW} {status}", f"env -u $X -u {self.RAW} {status}", f"timeout {{5,{self.RAW}}} {status}",
             f"env -u {{fd}}>x -u {self.RAW} {status}", f"env -u t3-test-gate.py {{a,{self.RAW}}} {status}",
@@ -324,9 +331,9 @@ class ClassifierTests(unittest.TestCase):
                      "{{ {}; }}", "x=$({})", "out=\"$({})\"", "if true; then {}; fi", "! {}", "for i in 1 2; do {}; done",
                      "bash -c '{}'", "cd \"$(git rev-parse --show-toplevel)\" && {} && echo ok", "{} # note; more)\n",
                      "{} # it's slow, $5 (once)", "{} <<'E'\nb;c\nE", "{} << 'E'\nit's\nE", "{} <<\\E\n$(x)\nE", "{} <<< x",
-                     "{} $# '$(x) `y`' \"$ROOT/App/run-tests.sh\"", "{} -k 'a and (b or c)' \"f;g)\" a\\;b a\\ b",
+                     "{} '$(x) `y`' \"$ROOT/App/run-tests.sh\"", "{} -k 'a and (b or c)' \"f;g)\" a\\;b a\\ b",
                      "{} '<(cat x)' \"it's\" 'a\nb'", "{} \\\n --flag=x#y {{a,b}} *.py",
-                     "{} \"$V\" ${{X:-1}} \"${{A[@]}}\" $? $((1+2))"):
+                     "{} \"$V\" $V/a ${{X}}_b \"$A, ${{B}} $\" '[a]' a[1]"):
             with self.subTest(form=form):
                 self.assertEqual({d.tier for d in self.decisions(form.format(self.MANAGED), policy)}, {"non-test"})
         for script in ('python3 -B "$PLUGIN_ROOT/scripts/t3-test-gate.py"', "python3 $ROOT/t3-test-gate.py", "./t3-test-gate.py",
@@ -335,13 +342,14 @@ class ClassifierTests(unittest.TestCase):
             with self.subTest(script=script):
                 self.assertEqual({d.tier for d in self.decisions(f"{script} run -- {self.RAW}", policy)}, {"non-test"})
         # The patterns still read a call that can start another command, or that needs more shell grammar.
-        for form in ("{} \"$(date)\"", "{} `date`", "A=$(date) {}", "{} <(cat list)", "{} > >(tee log)", "{} $'a'", "{} <<E\nb\nE"):
+        for form in ("{} \"$(date)\"", "{} `date`", "A=$(date) {}", "{} <(cat list)", "{} > >(tee log)", "{} $'a'",
+                     "{} <<E\nb\nE", "{} ${{X:-1}}", "{} \"$@\"", "{} $((1+2))"):
             with self.subTest(form=form):
                 self.assertIn("repo-wide", {d.tier for d in self.decisions(form.format(self.MANAGED), policy)})
 
     def test_plain_spelling_is_read_in_linear_time(self):
         """A spelling that is not plain ends the search at once, also behind many parts that could be read in two ways."""
-        parts = ("a", "$X", "$$", "${X}", "$((1))", "\\a", "'a'", '"a"', '"$X"', "{a}", "x#", " ", "\t", " #", ">a ", "2>&1 ",
+        parts = ("a", "$X", "${X}", "\\a", "'a'", '"a"', '"$X"', "{a}", "x#", " ", "\t", " #", ">a ", "2>&1 ",
                  "&>a ", "<&>", "<<<a ", "<<'E' ", "a ", "t3-test-gate.py ", "\\\n", 'A="$X" ')
         start = time.monotonic()
         for text in [part * 20000 for part in parts] + [f'"{part * 20000}"' for part in ("a", "$X", "$ ", "${X}", "\\a")]:
