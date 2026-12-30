@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from communication import host_response as host
+from inquiry import asking
 from sidebar import observations
 
 AT = "2026-01-02T03:04:05.000Z"
@@ -262,6 +263,32 @@ class Messages(unittest.TestCase):
                        {"creationSource": 0}, {"senderThreadId": False}):
             with self.subTest(change), self.assertRaises(ValueError):
                 host.check_provenance({**FULL_ITEM, **change})
+
+    def test_a_wrong_source_type_never_proves_a_local_message(self):
+        for base in (FULL_ITEM, COMPACT_ITEM):
+            for change in ({"messageId": 1}, {"createdBy": {}}, {"creationSource": []}, {"senderThreadId": True}):
+                with self.subTest(change, full=base is FULL_ITEM):
+                    self.assertFalse(host.is_local(host.message({**base, **change}, THREAD), THREAD))
+        for name in ("messageId", "createdBy", "creationSource", "senderThreadId"):
+            with self.subTest(name, legal=True):
+                self.assertTrue(host.is_local(host.message(without(COMPACT_ITEM, name), THREAD), THREAD))
+                self.assertTrue(host.is_local(host.message({**FULL_ITEM, name: None}, THREAD), THREAD))
+
+    def test_a_question_with_a_wrong_source_type_proves_no_run(self):
+        record = {"runId": None, "inquiryId": "q", "createdAt": AT, "source": {"leadThreadId": "asker"}}
+        asked = {**COMPACT_ITEM, "type": "user_message", "text": f"{asking.wire.INQUIRY} q", "createdBy": "agent",
+                 "creationSource": "mcp", "senderThreadId": "asker"}
+
+        def find(*changes):
+            items = [host.message({**asked, "runId": f"run-{number}", **change}, THREAD)
+                     for number, change in enumerate(changes)]
+            return asking._find_run(asking.messages.Messages(THREAD, items, {}, True), record, True)
+
+        self.assertEqual(find({}), ("run-0", None))
+        for change in ({"createdBy": {}}, {"creationSource": []}, {"messageId": 1}, {"sourceThreadId": 1}):
+            with self.subTest(change):
+                self.assertEqual(find(change), (None, "delivery_unproven"))
+                self.assertEqual(find({}, change), (None, "delivery_unproven"))
 
     def test_the_answer_of_the_host_is_not_changed(self):
         raw = dict(COMPACT_ITEM)

@@ -133,7 +133,8 @@ def _find_run(page, record, complete):
     marker, created = f"{wire.INQUIRY} {record['inquiryId']}", wire.moment(record["createdAt"])
     if not page.whole and not (page.items and wire.moment(page.items[0]["updatedAt"]) < created):
         return None, "evidence_incomplete"
-    runs = [run for item in page.items
+    # A marked message of a malformed source proves no run, but it still counts, so it cannot hide a second one.
+    runs = [run if host_response.has_valid_provenance(item) else None for item in page.items
             for run in messages.marked_runs(page, [item], marker, record["source"]["leadThreadId"])]
     if runs == [None] and not complete:
         return None, None
