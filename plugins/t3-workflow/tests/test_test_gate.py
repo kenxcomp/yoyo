@@ -240,6 +240,66 @@ class ClassifierTests(unittest.TestCase):
         self.assertEqual(self.classify("./tools/verify.sh", custom), "repo-wide")
         self.assertEqual(self.classify("bash scripts/custom-test-helper.sh", custom), "repo-wide")
 
+    RUNNER = r"(?:^|[\s/])run[-_]tests\.(?:sh|py)(?:\s|$)"
+    RAW = "App/scripts/run-tests.sh all"
+    MANAGED = "python3 -B /plugins/t3-test-gate.py run -- " + RAW
+
+    def runner_policies(self):
+        """One policy for each list that can match the runner, with the tier that a raw command gets from it."""
+        runner = {"name": "app", "commandPattern": self.RUNNER, "defaultWithoutFocus": "repo-wide"}
+        for lists, tier in (
+            ({"customRunners": [runner]}, "repo-wide"),
+            ({"repoWidePatterns": [self.RUNNER]}, "repo-wide"),
+            ({"taskFullPatterns": [self.RUNNER]}, "task-full"),
+            ({"focusedPatterns": [self.RUNNER]}, "focused"),
+            ({"allowCommands": [self.RUNNER]}, "non-test"),
+        ):
+            yield next(iter(lists)), test_gate._merge_policy(self.policy, lists), tier
+
+    def decisions(self, command, policy):
+        return [test_gate.decide_segment(raw, tokens, policy)
+                for _, raw, tokens, _, _ in test_gate.expand_commands(command, "/tmp")]
+
+    def test_managed_call_comes_before_every_policy_pattern(self):
+        managed = ("non-test", "t3-test-gate", 0, "")
+        for name, policy, tier in self.runner_policies():
+            for prefix in ("", "env FOO=1 ", "FOO=1 ", "command ", "env -u BAR command ", "timeout 60 ", "xcrun --sdk macosx "):
+                command = prefix + self.MANAGED
+                with self.subTest(policy=name, command=command):
+                    # The words with their wrappers, and those that the hook reads.
+                    self.assertEqual(test_gate.classify_segment(command, shlex.split(command), policy), managed)
+                    self.assertEqual(test_gate.decide_segment(command, shlex.split(command), policy)[:4], managed)
+                    self.assertEqual([d[:4] for d in self.decisions(command, policy)], [managed])
+            with self.subTest(policy=name, command=self.RAW):
+                self.assertEqual(self.classify(self.RAW, policy), tier)
+
+    def test_managed_call_frees_nothing_beside_it(self):
+        status = "python3 -B /plugins/t3-test-gate.py status"
+        commands = [
+            # The name of the script outside of the place of the script.
+            f"{self.RAW} --note t3-test-gate.py", f"{self.RAW} t3-test-gate.py run -- x", f"python3 {self.RAW} t3-test-gate.py",
+            f"python3 -m t3-test-gate.py {self.RAW}", f"python3 -c 'code' t3-test-gate.py {self.RAW}",
+            f"echo t3-test-gate.py {self.RAW}", f"python3 other.py t3-test-gate.py run -- {self.RAW}",
+            f"command -v t3-test-gate.py {self.RAW}",
+            # Commands of their own.
+            *(f"{self.MANAGED}{operator}{self.RAW}" for operator in (" && ", " || ", "; ", " | ", " & ", "\n")),
+            f"{self.RAW} && {self.MANAGED}", f"bash -c '{status}; {self.RAW}'",
+            *(f"{status} {nested.format(self.RAW)}" for nested in (
+                "$({})", '"$({})"', "`{}`", "<({})", ">({})", "=({})", "x<({})", "> >({})", "2>&1 > >(cat x | {})", "< <(cat <({}))",
+                "<(cd /x && {})", "<(bash -c '{}')", "<<< \"$({})\"", "<<E <({})\nx\nE")),
+            f"FOO=$({self.RAW}) {status}", f"env FOO=<({self.RAW}) {status}",
+        ]
+        for name, policy, tier in self.runner_policies():
+            if tier in ("repo-wide", "task-full"):
+                for command in commands:
+                    with self.subTest(policy=name, command=command):
+                        self.assertIn(tier, [d.tier for d in self.decisions(command, policy)])
+        # A quoted text only looks like a nested part, and an ordinary one stays free.
+        policy = next(self.runner_policies())[1]
+        for argument in (f"'<({self.RAW} )'", f'"<({self.RAW} )"', "$(git rev-parse HEAD)", "<(cat list)", "> >(tee log)"):
+            with self.subTest(argument=argument):
+                self.assertEqual({d.tier for d in self.decisions(f"{self.MANAGED} {argument}", policy)}, {"non-test"})
+
 
 class WorkflowTestGateIntegrationTests(unittest.TestCase):
     def setUp(self):
@@ -471,6 +531,59 @@ class WorkflowTestGateIntegrationTests(unittest.TestCase):
         r_fc = self.tg("run", "--final-check", "--command", "true")
         self.assertEqual(r_fc.returncode, 42)
         self.assertIn("FINAL_CHECK_REQUIRES_ACTIVE_LEASE", r_fc.stderr)
+
+    def hook_denial(self, command):
+        """What the PreToolUse hook answers: the reason of its denial, or an empty text."""
+        event = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(self.host_wt)}
+        r = self.tg("hook", "--harness", "claude", input_text=json.dumps(event))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        output = json.loads(r.stdout).get("hookSpecificOutput", {})
+        self.assertIn(output.get("permissionDecision"), (None, "deny"))
+        return output.get("permissionDecisionReason", "")
+
+    def test_managed_run_of_a_custom_runner_passes_its_own_hook(self):
+        config = self.home / ".config/t3-workflow/test-policy.json"
+        config.parent.mkdir(parents=True)
+        pattern = ClassifierTests.RUNNER
+        raw = "App/run-tests.sh all"
+        managed = f"{shlex.quote(sys.executable)} -B {shlex.quote(str(TG_CLI))} run -- {raw}"
+        script = self.host_wt / "App/run-tests.sh"
+        script.parent.mkdir()
+        script.write_text("#!/bin/sh\necho runner-ran\n", encoding="utf-8")
+        script.chmod(0o755)
+        for lists in (
+            {"customRunners": [{"name": "app", "commandPattern": pattern, "defaultWithoutFocus": "task-full"}]},
+            {"taskFullPatterns": [pattern]},
+            {"repoWidePatterns": [pattern], "allowRepoWideInFinalGate": True},
+        ):
+            with self.subTest(policy=next(iter(lists))):
+                config.write_text(json.dumps({"v": 1, "default": lists}), encoding="utf-8")
+                run_cmd(["git", "add", "."], self.host_wt)
+                self.assertEqual(run_cmd(["git", "commit", "--allow-empty", "-qm", "runner"], self.host_wt).returncode, 0)
+
+                # Without a lease the hook lets the managed call pass, and `run` itself refuses the suite.
+                self.assertIn("_FORBIDDEN_IN_STAGE", self.hook_denial(raw))
+                self.assertEqual(self.hook_denial(managed), "")
+                r = self.tg("run", "--", *shlex.split(raw))
+                self.assertEqual(r.returncode, 42)
+                self.assertIn("_FORBIDDEN_IN_STAGE", r.stderr)
+                self.assertNotIn("runner-ran", r.stdout)
+
+                self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "converged").returncode, 0)
+                for command in (managed, f"env FOO=1 {managed}", f"command {managed}"):
+                    self.assertEqual(self.hook_denial(command), "", command)
+                for command in (raw, f"{managed} && {raw}", f"{managed} $({raw})", f"{managed} <({raw})",
+                                f"{raw} t3-test-gate.py", f"{raw} --note t3-test-gate.py"):
+                    self.assertIn("FINAL_GATE_REQUIRES_MANAGED_RUN", self.hook_denial(command), command)
+
+                # `run` still needs a clean tree, runs the suite once and records it.
+                (self.host_wt / "dirty.txt").write_text("x\n", encoding="utf-8")
+                self.assertEqual(self.tg("run", "--", *shlex.split(raw)).returncode, 42)
+                (self.host_wt / "dirty.txt").unlink()
+                r = self.tg("run", "--", *shlex.split(raw))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("runner-ran", r.stdout)
+                self.assertIn("ALREADY_VERIFIED_FOR_HEAD", self.tg("run", "--", *shlex.split(raw)).stderr)
 
     def test_unexpected_final_failure_diagnosis_observability_and_cas_safety(self):
         self.assertEqual(self.tg("unlock-final", "--purpose", "stage2-final", "--reason", "final").returncode, 0)

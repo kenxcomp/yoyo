@@ -893,14 +893,14 @@ def _double_quoted(text, index):
     return (end + 1, value) if end < len(text) else (index + 1, '"')
 
 
-def _read_shell(segment):
+def _read_shell(segment, processes=None):
     """The text of a segment without what only the shell reads, its words, and whether it has a redirection.
 
     Every reader of a command text uses these words. A nested part, which is `$(...)`, `$((...))`, backticks, `<(...)`,
     `>(...)` or `=(...)`, is one word with all that is attached to it, so its inner words are never arguments of the
     outer command. Line continuations go. Digits are a file descriptor only if a word starts with them. A process
     substitution that is the target of a redirection goes with it. `<<` loses only what is attached, because another
-    function reads its content."""
+    function reads its content. A list in `processes` receives the command text of each process substitution."""
     out, words, index, state, is_redirected = [], [], 0, "blank", False
     comments = _comments(segment)
     while index < len(segment):
@@ -922,6 +922,8 @@ def _read_shell(segment):
         # In zsh, `>>(...)` is `>` with a process substitution, so the bracket behind an operator counts too.
         is_process = is_process or segment[index] == "(" and state in ("operator", "target")
         end = _skip_balanced_parens(segment, segment.index("(", index)) if is_process else _nested_end(segment, index)
+        if is_process and processes is not None:
+            processes.append(segment[segment.index("(", index) + 1:end].removesuffix(")"))
         if end > index:
             piece = value = segment[index:end]
             if not is_process and not piece.startswith("$(("):
@@ -1215,6 +1217,13 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
 
         executed = _executable_words(unwrapped)
         first_base = Path(executed[0]).name
+
+        # No policy pattern reads the text of a managed call, so what the shell itself runs beside it is a segment too.
+        if _is_managed_cli(executed):
+            processes = []
+            _read_shell(seg, processes)
+            for text in processes:
+                nested(text, possible_cwds, None)
 
         # Recursively expand sh/bash/zsh -c "..." (or stdin heredoc) and eval "..."
         if first_base in SHELL_BINARIES:
@@ -1778,6 +1787,10 @@ def classify_segment(raw_segment, tokens, policy, more_texts=()):
     A policy pattern matches the segment, the joined tokens or one of `more_texts`. The detectors read only the tokens."""
     if not tokens:
         return "non-test", "none", 0, ""
+    # Yoyo's own wrapper comes before every pattern of the project (exact script position only). A pattern that matches
+    # the wrapped command would block the managed run that the gate itself demands. `run` decides about that command.
+    if _is_managed_cli(_executable_words(tokens)):
+        return "non-test", "t3-test-gate", 0, ""
     texts = (raw_segment, " ".join(tokens), *more_texts)
 
     def matches(pattern):
@@ -1825,10 +1838,6 @@ def classify_segment(raw_segment, tokens, policy, more_texts=()):
 
     # 3. Built-in generic framework detectors.
     cmd0 = Path(tokens[0]).name
-
-    # Never classify Yoyo's own test-gate wrapper invocation as a raw test (exact script position only).
-    if _is_managed_cli(tokens):
-        return "non-test", "t3-test-gate", 0, ""
 
     if cmd0 == "xcodebuild":
         return _classify_xcodebuild(tokens, policy)
@@ -2102,7 +2111,7 @@ def decide_segment(raw_segment, tokens, policy):
     written = (raw_segment, " ".join(split))
     tier, framework, count, hint = classify_segment(text, tokens, policy, written)
     decided = Decision(tier, framework, count, hint, None, VERIFICATION)
-    # `run` decides about its inner command itself, so a pattern must not match that text here.
+    # `run` decides about its inner command itself, so a build pattern must not match that text here either.
     if not tokens or _is_managed_cli(words):
         return decided
     # Only these commands can be heavy. The others end here, without the module.
