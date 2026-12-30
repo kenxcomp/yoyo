@@ -191,8 +191,9 @@ class Evidence(Refusals):
         self.message = lead_rotate.message_of(self.record, self.record["handoffId"])
         self.own = thread(NEW, activeRunId=ACCEPT_RUN, projectId=PROJECT, relationshipToParent=None,
                           link=f"[new](t3-thread://v2/env/{NEW})")
-        self.first = {"position": 0, "type": "user_message", "visibility": "local", "createdBy": "agent",
-                      "creationSource": "mcp", "senderThreadId": LEAD, "text": self.message, "textTruncated": False}
+        self.first = {"position": 0, "type": "user_message", "visibility": "local", "sourceThreadId": NEW,
+                      "createdBy": "agent", "creationSource": "mcp", "senderThreadId": LEAD,
+                      "text": self.message, "textTruncated": False}
 
     def judge(self, *, own=(), first=(), current=NEW, args=None, listing=None, items=None):
         read = {"thread": {**self.own, **dict(own)}, "items": items if items is not None

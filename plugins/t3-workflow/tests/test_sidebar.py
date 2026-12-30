@@ -231,7 +231,7 @@ class Sidebar(SidebarFixture):
             self.assert_calls(self.archive(gid, read=read), reason="thread_mismatch")
         with self.subTest(field="conflicting row"):
             rows = self.host.list()
-            self.assert_calls(self.archive(gid, listing=self.file(rows + [dict(rows[0], settled=False)])),
+            self.assert_calls(self.archive(gid, listing=self.file(rows + [dict(rows[0], settled=False, settledAt=None)])),
                               reason="listing_conflict")
         with self.subTest(field="missing row"):
             self.assert_calls(self.archive(gid, listing=self.file([])), reason="thread_not_listed")
