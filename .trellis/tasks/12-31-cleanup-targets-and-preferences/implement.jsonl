@@ -1,0 +1,12 @@
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Preferences, host reads, group records, journal, ledger and Git refs meet in one deletion; check each boundary"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "One executor and one evidence producer for three entries; reuse Git, process, lock and message readers"}
+{"file": ".trellis/tasks/12-31-cleanup-targets-and-preferences/design.md", "reason": "Contract with invariants I-1 to I-10, reason, reconciliation and transition tables"}
+{"file": ".trellis/tasks/12-31-cleanup-targets-and-preferences/research/plans/review-ledger.md", "reason": "Dispositions and codified guard tests of D1 to D16"}
+{"file": "docs/agent-architecture.md", "reason": "Stage authority, evidence and recovery rules that must not change"}
+{"file": "docs/execution-policy.md", "reason": "Preference layers that get the two cleanup profiles"}
+{"file": "plugins/t3-workflow/references/coordinator-cleanup.md", "reason": "Retirement contract that gets the reclaim step and the target rows"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Settle envelope, lock order, receipts and archive protocol"}
+{"file": "plugins/t3-workflow/references/policy.md", "reason": "Strategy file, revisions and CLI contract"}
+{"file": "plugins/t3-workflow/references/sidebar.md", "reason": "Archive proof, host envelope and reason codes that the archive check reuses"}
+{"file": "plugins/t3-workflow/references/peer-inquiry.md", "reason": "Exclusive-use rule and peer resources that must be closed before a removal"}
+{"file": "plugins/t3-workflow/skills/t3-task-cleanup/SKILL.md", "reason": "Internal cleanup that stays unchanged and the final standalone step"}
