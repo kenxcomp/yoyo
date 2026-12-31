@@ -114,9 +114,14 @@ python3 -B "$T3CT" prepare --worktree "$WORKTREE" --thread "$T" --choice "$CHOIC
 - `conditional` for a worktree means that it holds ignored files with no identical copy in the main checkout. The worktree is removed only if the
   task cleanup clears them, and kept otherwise. Its local branch is conditional with it.
 - `inventory` of the worktree lists the ignored files. `copies` have an identical file in the main checkout and are deleted with the worktree.
-  `unknown` ones keep it.
+  `unknown` ones keep it. A `keep` row of a selected worktree has an inventory too: when the internal cleanup removes the obstacle, for
+  example a scratch file, and the final checks pass, the worktree is deleted together with these copies. So `keep` is the result of now,
+  and no promise. A copy that no row has shown is never deleted.
 
-Always show the user the three rows and every path of the inventory before the deletion, also with a saved preference.
+Always show the user the three rows and every path of the inventory before the deletion, also with a saved preference and also for a `keep` row.
+
+`plan` returns `cleanupTargets: null` when the command cannot carry targets, for example while a paused bisect or rebase has detached the
+worktree. The rows name the reason. Leave the field out of the payload then: the settlement goes on, and all targets stay.
 
 `--target-branch` is only for a worktree without a workflow state. `prepare` refuses with `operation_open` when an earlier operation of this worktree
 has already started. Finish that one with `resume`.
@@ -140,14 +145,20 @@ Start them outside of the worktree that may be deleted. The main checkout is the
 | `evidence_needed` | Collect into a new folder (section 3) and run the same command again. `rows` shows what is done already |
 | `busy` | `operation_running` or `overlapping_operation`: another process works on these targets. `liveness_unknown`: it is not proven that an earlier one has ended. Nothing was changed. Try again later |
 | `no_targets` | The settlement has no selection, or a retirement owns it. Nothing to do |
-| `refused` | Report `reason`. `inside_target`: start it from the main checkout |
+| `refused` | Report `reason`. `inside_target`: start it from the main checkout. `operation_not_started`: see below. `operation_unknown`: there is no such operation, or a new `prepare` has replaced it |
 
 Each row has `status` `deleted`, `skipped`, `retained` or `pending`, with `reason` and `detail`. `attribution: "unknown"` means that the target is gone, but it is
 not proven that this operation removed it.
 
 **Open operation.** Each result is stored in `<git common dir>/t3-cleanup-targets-v1/` before the next target starts. After an interruption, `resume` finishes an
 open settlement or standalone operation from the main checkout. It needs neither the worktree nor a new selection, decides finished targets never again
-and never changes the record of the group. A retirement is continued with `next` instead. Never edit or delete a file of that folder.
+and never changes the record of the group. A retirement is continued with `next` instead.
+
+The first `run --operation` of a standalone operation says that the internal cleanup and its audit are finished. `resume` cannot say that, so it refuses an
+operation that no `run` has ever claimed with `operation_not_started` and changes nothing. Finish the internal cleanup and its audit first, and then use `run`. A
+run that was interrupted or that ended with `evidence_needed` can be resumed.
+
+Never edit or delete a file of that folder.
 
 ## 6. What is kept, and why
 
@@ -159,7 +170,7 @@ and a branch is deleted only at the exact expected commit.
 | All three | `merge_unproven`, `pr_open`, `commits_after_merge` | Merge or close the work first |
 | All three | `tracked_changes`, `untracked_changes`, `index_visibility_unknown`, `git_operation_active` | Commit or discard the changes, or end the merge, rebase or bisect |
 | All three | `cleanup_unfinished`, `resource_open`, `archive_unproven` | Finish the task cleanup, the open resource or the archive |
-| All three | `protected_branch`, `default_branch_unproven`, `protected_checkout`, `foreign_repository`, `ownership_unproven`, `owned_by_workflow` | Nothing: the target is protected, or its owner is not proven |
+| All three | `protected_branch`, `default_branch_unproven`, `protected_checkout`, `foreign_repository`, `ownership_unproven`, `owned_by_workflow` | Nothing: the target is protected, or its owner is not proven. The target branch of an active Project Group is protected, and in the standalone lane also the checkout of an active Coordinator |
 | All three | `branch_checked_out`, `local_tip_moved`, `remote_tip_moved`, `confirmed_facts_changed` | Look at the new commits or the other checkout, then select again |
 | All three | `worktree_in_use` | End the named processes or threads, then start again |
 | All three | `remote_unreachable`, `remote_destination_ambiguous`, `evidence_unreadable` | Restore the access. `detail` names `git fetch` when a commit is missing locally |
@@ -176,7 +187,9 @@ A deleted worktree cannot be restored. A deleted branch can be created again fro
 ## 7. The three flows
 
 **Standalone.** `prompt --worktree`, `choose` when asked, `observe` and `prepare` before the internal cleanup, then the internal cleanup, and `run --operation`
-as the last command of the session from `mainRoot`. A worktree of an unsettled group task or of a Worker of an active retirement is kept with `owned_by_workflow`.
+as the last command of the session from `mainRoot`. Never start that `run` before the audit is complete, also not after an interruption. A worktree of an unsettled group task or of a Worker of an active retirement is kept with `owned_by_workflow`,
+and one in which the Coordinator of an active group works with `protected_checkout`. A Coordinator thread that the host does not show at that moment is not noticed,
+unless it started the cleanup itself.
 
 **Settlement.** The Main Window runs `prompt`, `choose`, `observe` and `plan`, shows the rows, and puts the returned `cleanupTargets` unchanged into the payload of
 `task.settle`. `group submit` checks it and freezes it. After the settlement and the verified archive, the Dispatcher runs `observe` and

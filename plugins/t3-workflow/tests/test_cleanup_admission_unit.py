@@ -9,7 +9,7 @@ from sidebar_support import CLEANUP
 from test_retirement_phases import RetirementExecutionFixture
 from cleanup_targets import choice, commands, execute, prompts, remote
 from cleanup_targets.store import Store
-from communication import cleanup_admission, group_commands
+from communication import cleanup_admission, group_commands, groups
 from policy import cleanup_preferences
 from policy.cleanup_preferences import TARGETS
 from retirement import gitfacts
@@ -74,8 +74,6 @@ class SettlementTargets(SettlementSupport, RetirementExecutionFixture):
         self.assertIs(type(caught.exception), ValueError)
         self.assertEqual({path: path.read_bytes() for path in (self.repo / ".git").rglob("*.json")}, files)
 
-
-class Admission(SettlementTargets):
     def check(self, gid, field, source):
         """The admission alone, for a source whose command needs more fields."""
         command = {"groupId": gid, "commandId": "x", "taskId": TASK, "op": "task.settle", "authSource": source,
@@ -83,6 +81,13 @@ class Admission(SettlementTargets):
         payload = {"worktreePath": str(self.path), "cleanupTargets": field}
         return cleanup_admission.before_submit(self.repo, command, payload)(self.record(gid))
 
+    def integrate_into_the_task(self):
+        """Another active group that has the branch of this task as its target."""
+        groups.bootstrap(self.repo, target_ref=f"refs/heads/feat/{TASK}", lead_thread="another-lead", project="p",
+                         inherit_prefs=False)
+
+
+class Admission(SettlementTargets):
     def test_a_saved_choice_has_to_be_the_current_one(self):
         gid = self.unit()
         path = self.member(gid)
@@ -207,6 +212,12 @@ class SettlementExecution(SettlementTargets):
         self.show(WORKER)
         self.assertEqual(self.outcome(self.execute(gid, directory)), [("retained", "archive_unproven")] * 3)
 
+    def test_the_target_branch_of_an_active_group_keeps_the_targets(self):
+        gid = self.settled()
+        self.integrate_into_the_task()
+        self.assertEqual(self.outcome(self.execute(gid)), [("retained", "protected_branch")] * 3)
+        self.assertTrue(self.path.exists())
+
     def test_an_unsettled_cleanup_keeps_the_targets_without_evidence(self):
         self.payload = lambda _gid, path: {**self.saved(), "identity": self.identity(path)}
         gid = self.unit()
@@ -261,6 +272,46 @@ class Plans(SettlementTargets):
         self.assertTrue(self.try_submit(gid, answer["cleanupTargets"])["submitted"])
         with self.assertRaisesRegex(choice.Refused, "selection_consumed"):
             self.plan(gid, {key: value for key, value in answer["cleanupTargets"].items() if key != "identity"})
+
+    def test_every_payload_of_a_plan_is_admitted(self):
+        gid = self.unit()
+        path = self.member(gid)
+        git = lambda *args: self.git(*args, at=path)
+        pause = lambda: (git("bisect", "start"), git("checkout", "-q", "--detach", "HEAD~1"))
+        for label, change, chosen, is_bound, reason in (
+                ("attached", lambda: None, ALL, True, None),
+                ("detached", lambda: git("checkout", "-q", "--detach"), flags("worktree"), True, None),
+                ("detached with branches", lambda: None, ALL, False, "ownership_unproven"),
+                ("paused", lambda: (git("checkout", "-q", f"feat/{TASK}"), git("bisect", "start")), ALL, True,
+                 "git_operation_active"),
+                ("paused and detached", pause, ALL, False, "git_operation_active"),
+                ("paused and detached, the worktree alone", lambda: None, flags("worktree"), False, "git_operation_active")):
+            with self.subTest(label):
+                change()
+                answer = self.plan(gid, self.saved(chosen))
+                self.assertEqual((answer["rows"][0]["reason"], answer["cleanupTargets"] is not None), (reason, is_bound))
+                if is_bound:
+                    self.check(gid, answer["cleanupTargets"], "user-confirmed")
+                else:
+                    self.assertEqual({row["disposition"] for row in answer["rows"]}, {"keep"})
+
+    def test_the_payload_binds_the_copies_of_a_kept_worktree(self):
+        gid = self.unit()
+        path = self.member(gid)
+        (self.repo / ".git/info/exclude").write_text(".env\n")
+        for root in (self.repo, path):
+            (root / ".env").write_text("same")
+        (path / "scratch").touch()
+        answer = self.plan(gid, self.saved())
+        self.assertEqual([row["reason"] for row in answer["rows"]][:2], ["untracked_changes"] * 2)
+        self.assertEqual(answer["rows"][0]["inventory"]["copies"], [".env"])
+        self.assertEqual(answer["cleanupTargets"]["identity"]["ignored"], answer["rows"][0]["inventory"])
+
+    def test_the_target_branch_of_an_active_group_is_planned_to_stay(self):
+        gid = self.unit()
+        self.member(gid)
+        self.integrate_into_the_task()
+        self.assertEqual([row["reason"] for row in self.plan(gid, self.saved())["rows"]][:2], ["protected_branch"] * 2)
 
     def test_a_plan_without_targets_needs_no_evidence(self):
         gid = self.unit()

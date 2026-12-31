@@ -83,8 +83,8 @@ def keep_all(subject, code, detail, *, observed=None):
     return [row(target, subject, (observed or {}).get(target), KEEP, code, detail) for target in TARGETS]
 
 
-def _keep(target, subject, result, code, detail=None):
-    return row(target, subject, result.observed[target], KEEP, code, detail or TABLE[code].text)
+def _keep(target, subject, result, code, detail=None, inventory=None):
+    return row(target, subject, result.observed[target], KEEP, code, detail or TABLE[code].text, inventory)
 
 
 def _worktree(subject, result, _flags, _above, case):
@@ -92,7 +92,8 @@ def _worktree(subject, result, _flags, _above, case):
         return _keep(WORKTREE, subject, result, "already_absent")
     found = result.findings.of(WORKTREE)
     if found:
-        return _keep(WORKTREE, subject, result, *found)
+        # The task cleanup can remove the obstacle, and then the worktree goes with these files.
+        return _keep(WORKTREE, subject, result, *found, result.inventory)
     unknown, observed = result.inventory.unknown, result.observed[WORKTREE]
     if unknown:
         return row(WORKTREE, subject, observed, CONDITIONAL, "ignored_files_present",
@@ -132,8 +133,8 @@ _ROWS = {WORKTREE: _worktree, LOCAL_BRANCH: _local, REMOTE_BRANCH: _remote}
 
 
 def rows(case, flags):
-    """(the three rows, the ignored files) of a worktree. Every shared check counts for every selected target. One that
-    an earlier cleanup has removed leaves only its branches to decide."""
+    """(the three rows, the ignored files that they show) of a worktree. Every shared check counts for every selected
+    target. One that an earlier cleanup has removed leaves only its branches to decide."""
     result, found = examine(case), []
     for target in TARGETS:
         is_selected = flags[target] and (target == WORKTREE or case.subject.branch is not None)
@@ -141,4 +142,5 @@ def rows(case, flags):
             found.append(_keep(target, case.subject, result, "not_selected"))
         else:
             found.append(_ROWS[target](case.subject, result, flags, found[0] if found else None, case))
-    return found, result.inventory
+    # An operation may only delete what the user has seen, so it binds the files of the row.
+    return found, local.Inventory(**found[0]["inventory"])

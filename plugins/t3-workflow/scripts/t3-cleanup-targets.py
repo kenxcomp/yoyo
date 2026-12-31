@@ -93,7 +93,7 @@ def run(args, network):
         return commands.prepare(context, args.worktree, args.thread, choice.load(args.choice, choice.TASK), args.evidence,
                                 args.target_branch)
     if args.op == "resume":
-        return commands.run(context, args.evidence, operation=args.operation)
+        return commands.run(context, args.evidence, is_resumed=True, operation=args.operation)
     return commands.run(context, args.evidence, group=args.group, command=args.command, operation=args.operation,
                         retirement=args.retirement, action=args.action)
 

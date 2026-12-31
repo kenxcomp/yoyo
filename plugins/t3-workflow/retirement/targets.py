@@ -409,12 +409,13 @@ def operation(book, repository, cwd, thread, action):
     record = book.read(name)
     if record is None:
         bound = entry.bound
+        origin = bound["origin"] and {**bound["origin"], "onOrigin": bound["onOrigin"]}
         record = journal.new(
             name, journal.RETIREMENT, {"coordinator": thread, "confirmationId": data["confirmation"]["id"],
                                        "thread": worker},
             plan["targets"]["choice"],
             Subject(bound["worktreePath"], bound["taskBranch"], bound["expectedHeadSha"], bound["targetBranch"]),
-            main=repository.main, registration=bound["registration"], ignored=bound["ignored"], origin=bound["origin"])
+            main=repository.main, registration=bound["registration"], ignored=bound["ignored"], origin=origin)
         for row in plan["targets"]["rows"]:
             if row["worker"] == worker and row["disposition"] == planning.KEEP:
                 journal.finish_row(record, row["target"], row["reason"], row["detail"], observed=row["observedSha"],

@@ -6,7 +6,7 @@ from inquiry import probe
 from policy.cleanup_preferences import TARGETS
 from retirement import gitfacts
 
-from . import facts as local, remote
+from . import claims, facts as local, remote
 from .reasons import LOCAL_BRANCH, REMOTE_BRANCH, WORKTREE, Findings
 
 PROTECTED = ("main", "master")
@@ -127,6 +127,12 @@ def _branch(case, found, observed):
         return
     if subject.branch in (*PROTECTED, subject.target):
         found.add("protected_branch", f"{subject.branch} is never deleted")
+    groups = claims.load(main)
+    if group := claims.integrating(groups, subject.branch):
+        found.add("protected_branch", f"{subject.branch} is the target branch of the active group {group}")
+    elif groups.unreadable:
+        # The record can be the one of a group with this target branch.
+        found.add("owned_by_workflow", claims.unreadable(groups))
     others = local.holders(case.repository, subject.branch, None if case.tree == GONE else subject.path)
     if others:
         found.add("branch_checked_out", f"{others[0]} has or reserves it")
@@ -160,6 +166,9 @@ def _origin(case, found, observed):
     observed[REMOTE_BRANCH] = tip
     if tip not in (None, case.subject.expected):
         found.add("remote_tip_moved", f"origin has {_short(tip)}, expected {_short(case.subject.expected)}")
+    elif tip and bound and bound.get("onOrigin") is False:
+        # Only a retirement binds this. The user has confirmed that origin has no such branch.
+        found.add("confirmed_facts_changed", "the branch exists on origin again")
 
 
 # ---- the merge ----

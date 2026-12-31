@@ -5,7 +5,7 @@ from inquiry import probe
 from sidebar import archive, records
 from sidebar.layout import LOCAL
 
-from . import choice, journal, observe, usage
+from . import choice, claims, journal, observe, usage
 from .eligibility import Subject
 from .journal import SETTLEMENT
 
@@ -83,8 +83,17 @@ class Standalone(Entry):
     """A directly invoked cleanup. The prepared operation is its proof, and its own thread may still be there."""
     is_own, wait_seconds = True, 0
 
-    def __init__(self, thread, path):
-        self.threads, self.path = (thread,), path
+    def __init__(self, thread, path, main):
+        self.threads, self.path, self.main = (thread,), path, main
+        self._protected = None
+
+    @property
+    def protected(self):
+        """The worktree itself while an active Coordinator works in it."""
+        if self._protected is None:
+            is_led = claims.is_led(claims.load(self.main), self.path, self.threads[0])
+            self._protected = (self.path,) if is_led else ()
+        return self._protected
 
     def prove(self, found, threads):
         thread = threads[self.threads[0]]
@@ -145,7 +154,8 @@ def settlement(cwd, group_id, command_id, start):
 
 # ---- standalone ----
 def standalone(record):
-    return Standalone(record["binding"]["thread"], record["identity"]["worktreePath"])
+    identity = record["identity"]
+    return Standalone(record["binding"]["thread"], identity["worktreePath"], identity["mainRoot"])
 
 
 def subject_of(path):

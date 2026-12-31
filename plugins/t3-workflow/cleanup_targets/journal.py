@@ -46,7 +46,7 @@ def new(name, entry, binding, choice, subject, *, main, registration, ignored, o
         "targets": [{"target": target, **({"path": subject.path} if target == WORKTREE else {"ref": ref}),
                      "expectedSha": subject.expected, "observedSha": None, "status": PENDING, "reason": None,
                      "detail": "", "attribution": None} for target in TARGETS],
-        "createdAt": now, "updatedAt": now}
+        "createdAt": now, "startedAt": None, "updatedAt": now}
 
 
 def shown(record):
@@ -137,13 +137,16 @@ class Journal:
     def claim(self, record):
         """Make this process the owner of the operation, and return its current record.
 
-        `record` is the one to create when none exists. Other operations on the same worktree or branch must not run."""
+        `record` is the one to create when none exists. Only `prepare` creates a standalone one, so None says that a new
+        preparation has replaced it. Other operations on the same worktree or branch must not run."""
         # `ps` can be slow, so the processes are observed before the lock is taken.
         seen = {_workers(other): liveness(other) for _name, other in self._claimed() if other}
         with self.store.lock(OPERATIONS):
             own = self.read(record["operationId"])
             if own and own["state"] == FINISHED:
                 return own
+            if own is None and record["entry"] == STANDALONE:
+                return None
             own = own or record
             for name, other in self._claimed():
                 is_own = name == own["operationId"]
@@ -154,7 +157,8 @@ class Journal:
                 if state != ENDED:
                     raise Busy("liveness_unknown" if state == UNCLEAR else
                                "operation_running" if is_own else "overlapping_operation", own)
-            own = {**own, "owner": own_identity(), "child": None}
+            own = {**own, "owner": own_identity(), "child": None,
+                   "startedAt": own["startedAt"] or evidence.iso(evidence.now())}
             self._write(own)
             return own
 

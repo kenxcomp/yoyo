@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from cleanup_targets import (choice, claims, commands, facts as local, journal, mutations, observe, planning, prompts,
                              reasons, remote, store, usage)
+from communication import groups
 from inquiry import probe
 from policy import cleanup_preferences
 from policy.cleanup_preferences import TARGETS
@@ -159,6 +160,15 @@ case "$*" in *upload-pack*) exec git upload-pack {self.bare};; *receive-pack*) e
 
     def reasons(self, *args, **kwargs):
         return [row["reason"] for row in self.plan(*args, **kwargs).values()]
+
+    def group(self, target="main", lead="lead", *, status="active"):
+        """The record of a Project Group in this repository."""
+        found = groups.bootstrap(self.main, target_ref=f"refs/heads/{target}", lead_thread=lead, project="p",
+                                 inherit_prefs=False)
+        path = next(path for path in (self.main / ".git/t3-project-groups-v1/groups").glob("*.json")
+                    if json.loads(path.read_text())["leadThreadId"] == lead)
+        path.write_text(json.dumps({**json.loads(path.read_text()), "status": status}))
+        return found
 
 
 GH = '''import json, sys
@@ -395,6 +405,32 @@ class NumberedReplies(ChoiceFixture):
         second = self.ask()
         self.answer(second)
         self.assertEqual(self.seal(second, self.pages())["reason"], "answer_used")
+
+    def test_a_prompt_turn_that_is_not_shown_from_its_start(self):
+        """An earlier item of the same run can hold another question that the number answers."""
+        prompt = self.ask()
+        self.items, self.runs = [], []
+        self.item("user_message", 1, "Clean up")
+        self.item("assistant_message", 1, "Merge it?\n1. Yes")
+        self.item("assistant_message", 1, prompt["text"]["en"])
+        self.item("user_message", 2, "1")
+        self.assertEqual(self.seal(prompt, self.pages())["reason"], "prompt_not_alone")
+        answer = self.pages()
+        newest, older = dict(answer["pages"][0]), dict(answer["pages"][0])
+        newest.update(items=self.items[2:], earlierPosition=3)
+        self.assertEqual(self.seal(prompt, {**answer, "pages": [newest]})["reason"], "prompt_not_shown")
+        older.update(items=self.items[:2])
+        self.assertEqual(self.seal(prompt, {**answer, "pages": [newest, older]})["reason"], "prompt_not_alone")
+
+    def test_a_message_of_another_run_inside_the_prompt_turn(self):
+        prompt = self.ask()
+        self.items, self.runs = [], []
+        self.item("user_message", 1, "Clean up")
+        self.item("assistant_message", 1, "One moment.")
+        self.item("user_message", 2, "Wait")
+        self.item("assistant_message", 1, prompt["text"]["en"])
+        self.item("user_message", 3, "1")
+        self.assertEqual(self.seal(prompt, self.pages())["reason"], "answer_not_next")
 
     def test_both_languages_in_one_turn(self):
         prompt = self.ask()
@@ -688,6 +724,14 @@ class PlannedRows(TargetsFixture):
         self.assertEqual([row["reason"] for row in rows.values()], [None, "not_selected", "not_selected"])
         self.assertIsNone(rows["localBranch"]["ref"])
 
+    def test_the_target_branch_of_an_active_group_is_protected(self):
+        self.group("feat/one", status="closed")
+        self.assertEqual(self.reasons(), [None] * 3)
+        self.group("feat/one", "another")
+        for chosen in (ALL, flags("remoteBranch")):
+            self.assertEqual(self.reasons(chosen)[2], "protected_branch")
+        self.assertEqual(self.reasons(), ["protected_branch"] * 3)
+
     def test_a_lock_keeps_the_worktree_and_its_branch(self):
         self.git("worktree", "lock", self.path)
         self.assertEqual(self.reasons(), ["worktree_locked", "worktree_retained", None])
@@ -718,6 +762,15 @@ class Inventories(TargetsFixture):
         self.assertEqual(rows["worktree"]["inventory"], {"copies": [".env"], "unknown": ["build/"]})
         self.assertEqual([(row["disposition"], row["reason"]) for row in rows.values()], [
             ("conditional", "ignored_files_present"), ("conditional", "worktree_retained"), ("delete", None)])
+
+    def test_a_kept_worktree_shows_its_inventory_too(self):
+        """The task cleanup can remove the obstacle, and then the copies go with the worktree."""
+        self.put(".env")
+        (self.path / "scratch").touch()
+        row = self.plan()["worktree"]
+        self.assertEqual((row["disposition"], row["reason"]), ("keep", "untracked_changes"))
+        self.assertEqual(row["inventory"], {"copies": [".env"], "unknown": []})
+        self.assertEqual(self.plan(flags("remoteBranch"))["worktree"]["inventory"], {"copies": [], "unknown": []})
 
     def test_only_a_regular_file_with_the_same_bytes_is_a_copy(self):
         self.put("x.log")
@@ -958,6 +1011,36 @@ class Execution(ExecutorFixture):
                 self.assertEqual(rows[1], ("retained", code if count == 3 else "worktree_retained"))
                 self.assertEqual(self.left()[:2], [True, True])
 
+    def test_an_operation_binds_only_the_copies_that_its_rows_show(self):
+        (self.main / ".git/info/exclude").write_text("*.log\n")
+        for root in (self.main, self.path):
+            (root / "old.log").write_text("same")
+        self.assertEqual(self.record(self.operation(flags("remoteBranch")))["ignored"], {"copies": [], "unknown": []})
+        (self.path / "scratch").touch()
+        answer = self.prepare()
+        self.assertEqual([row["reason"] for row in answer["rows"]], ["untracked_changes"] * 3)
+        self.assertEqual(answer["rows"][0]["inventory"]["copies"], ["old.log"])
+        self.assertEqual(self.record(answer["operationId"])["ignored"], answer["rows"][0]["inventory"])
+        (self.path / "scratch").unlink()
+        self.assertEqual(self.outcome(self.execute(answer["operationId"])), [DONE] * 3)
+
+    def test_only_a_confirmed_plan_binds_the_absence_on_origin(self):
+        self.git("update-ref", "-d", "refs/heads/feat/one", at=self.bare)
+        name = self.operation()
+        self.push("feat/one")
+        self.assertEqual(self.outcome(self.execute(name)), [DONE] * 3)
+
+    def test_a_worktree_that_is_gone_needs_no_evidence_of_its_use(self):
+        def kinds():
+            found = commands.collect(self.context, self.evidence_directory(), operation=name)
+            return [row["kind"] for row in found["missing"]]
+        name = self.operation()
+        self.assertEqual(kinds(), ["active_children"])
+        shutil.rmtree(self.path)
+        self.assertEqual(kinds(), ["active_children"])      # its registration is left
+        self.git("worktree", "prune")
+        self.assertEqual(kinds(), [])
+
     def test_missing_evidence_is_counted_by_its_collection(self):
         name, directory = self.operation(), self.evidence_directory()
         for _again in range(2):
@@ -1069,6 +1152,53 @@ class Execution(ExecutorFixture):
         self.assertEqual(rows[2], ("retained", "remote_tip_moved"))
 
 
+class Coordinators(ExecutorFixture):
+    """The standalone lane next to the active groups of the repository."""
+
+    def assert_protected(self, reason, protect):
+        """At the preparation, and in the run of an operation that is older than the group."""
+        name = self.operation()
+        directory = self.usable(name)
+        protect()
+        self.assertEqual(self.outcome(self.execute(name, directory)), [("retained", reason)] * 3)
+        answer = self.prepare()
+        self.assertEqual([(row["disposition"], row["reason"]) for row in answer["rows"]], [("keep", reason)] * 3)
+        self.assertEqual(self.outcome(self.execute(answer["operationId"])), [("retained", reason)] * 3)
+        self.assertEqual(self.left(), [True] * 3)
+
+    def test_the_invoking_thread_leads_a_group(self):
+        self.assert_protected("protected_checkout", lambda: self.group(lead=THREAD))
+
+    def test_another_idle_coordinator_works_in_the_worktree(self):
+        real, seen = observe.live_thread, []
+
+        def look(name):
+            seen.append(name)
+            return real(name)
+
+        def protect():
+            self.thread("lead", status="idle", activeRunId=None)
+            self.group()
+        with patch.object(observe, "live_thread", look):
+            self.assert_protected("protected_checkout", protect)
+        self.assertEqual(seen.count("lead"), 3)         # one read for each run and for the preparation
+
+    def test_the_branch_is_the_target_of_a_group(self):
+        self.assert_protected("protected_branch", lambda: self.group("feat/one"))
+
+    def test_a_closed_group_protects_nothing(self):
+        self.thread("lead")
+        self.group("feat/one", status="closed")
+        self.group(lead=THREAD, status="closed")
+        self.assertEqual(self.outcome(self.execute(self.operation())), [DONE] * 3)
+
+    def test_a_coordinator_elsewhere_or_without_an_answer_does_not_block(self):
+        self.thread("lead", worktreePath=str(self.main))
+        self.group()
+        self.group("next", "silent")
+        self.assertEqual(self.outcome(self.execute(self.operation())), [DONE] * 3)
+
+
 class Recovery(ExecutorFixture):
     """A run ends on each side of each record and each mutation, and the next one continues it."""
 
@@ -1142,22 +1272,52 @@ class Recovery(ExecutorFixture):
             self.git("worktree", "remove", self.path)
             self.git("worktree", "add", "-q", self.path, "feat/one")
 
-        def part():
-            (self.path / "one.txt").unlink()
         for label, change, done, expected in (
                 ("gone with a success", lambda: self.git("worktree", "remove", self.path), True, DONE),
                 ("gone without one", lambda: self.git("worktree", "remove", self.path), False, ("skipped", "already_absent")),
                 ("unchanged", lambda: None, False, DONE), ("added again", again, False, ("retained", "confirmed_facts_changed")),
                 ("added again after a success", again, True, ("retained", "confirmed_facts_changed")),
-                ("a part of the files", part, False, ("retained", "removal_incomplete")),
+                # Nothing tells these from a deletion by the user.
+                ("a part of the files", (lambda: (self.path / "one.txt").unlink()), False, ("retained", "tracked_changes")),
+                ("a staged deletion", lambda: self.git("rm", "-q", "one.txt", at=self.path), False,
+                 ("retained", "tracked_changes")),
                 ("only the registration", lambda: shutil.rmtree(self.path), False, ("retained", "removal_incomplete")),
                 ("no pointer", lambda: (self.path / ".git").unlink(), False, ("retained", "removal_incomplete"))):
             with self.subTest(label):
                 self.setUp()
                 rows = self.outcome(self.interrupted("worktree", change, done=done))
                 self.assertEqual(rows[0], expected)
-                self.assertEqual(rows[1:], {"confirmed_facts_changed": [expected] * 2, "removal_incomplete": [
-                    ("retained", "worktree_retained"), DONE]}.get(expected[1], [DONE] * 2))
+                self.assertEqual(rows[1:], {
+                    "confirmed_facts_changed": [expected] * 2, "tracked_changes": [expected] * 2,
+                    "removal_incomplete": [("retained", "worktree_retained"), DONE]}.get(expected[1], [DONE] * 2))
+                if expected[1] == "tracked_changes":
+                    self.assertEqual(self.left(), [True] * 3)
+
+    def test_a_resume_needs_an_earlier_run(self):
+        """The prepared operation alone does not say that the internal cleanup has ended."""
+        name = self.operation()
+        directory, before = self.usable(name), self.record(name)
+        resume = lambda: commands.run(self.context, directory, is_resumed=True, operation=name)
+        self.assertEqual(resume(), {"status": "refused", "operationId": name, "reason": "operation_not_started"})
+        self.assertEqual((self.record(name), self.left()), (before, [True] * 3))
+        with self.end_at(1, "before"), self.assertRaises(Crash):
+            self.execute(name, directory)
+        self.assertEqual(self.outcome(resume()), [DONE] * 3)
+
+    def test_a_run_without_evidence_can_be_resumed(self):
+        name = self.operation()
+        self.assertEqual(self.execute(name, self.evidence_directory())["status"], "evidence_needed")
+        started = self.record(name)["startedAt"]
+        answer = commands.run(self.context, self.usable(name), is_resumed=True, operation=name)
+        self.assertEqual(self.outcome(answer), [DONE] * 3)
+        self.assertEqual(self.record(name)["startedAt"], started)
+
+    def test_an_unreadable_group_can_protect_a_remaining_branch(self):
+        def change():
+            self.git("worktree", "remove", self.path)
+            self.group()
+            next((self.main / ".git/t3-project-groups-v1/groups").glob("*.json")).write_text("{")
+        self.assertEqual(self.outcome(self.interrupted("localBranch", change))[1:], [("retained", "owned_by_workflow")] * 2)
 
     def test_a_moved_branch_wins_over_an_open_attempt(self):
         def move():
@@ -1247,6 +1407,20 @@ class ClaimedOperations(ExecutorFixture):
         answer = self.prepare()
         self.assertEqual((answer["reason"], answer["operationId"]), ("operation_open", second))
 
+    def test_a_replaced_operation_is_not_created_again(self):
+        """An old run has read its operation, and the user then selects nothing."""
+        name, new, real = self.operation(), [], journal.Journal.claim
+        directory = self.usable(name)
+
+        def claim(book, record):
+            new.append(self.operation(flags()))
+            return real(book, record)
+        with patch.object(journal.Journal, "claim", claim):
+            answer = self.execute(name, directory)
+        self.assertEqual(answer, {"status": "refused", "operationId": name, "reason": "operation_unknown"})
+        self.assertEqual(self.context.store.names("operations"), new)
+        self.assertEqual(self.left(), [True] * 3)
+
     def test_a_damaged_operation_is_refused(self):
         name = self.operation()
         path = self.context.store.root / f"operations/{name}.json"
@@ -1298,6 +1472,14 @@ exec {git} "$@"''')
         self.assertEqual(mutations.run(["touch", str(self.tmp / "ran")], register=seen.append), 0)
         self.assertTrue((self.tmp / "ran").exists() and seen[0]["start"])
         self.assertIsNone(mutations.run(["sleep", "60"], register=seen.append, seconds=0.2))
+
+    def test_the_script_tells_a_resume_from_a_run(self):
+        name = self.operation()
+        directory = self.usable(name)
+        answer = json.loads(self.script("resume", "--operation", name, "--evidence", directory).stdout)
+        self.assertEqual((answer["status"], answer["reason"]), ("refused", "operation_not_started"))
+        self.assertEqual(self.outcome(json.loads(
+            self.script("run", "--operation", name, "--evidence", directory).stdout)), [DONE] * 3)
 
     def test_a_run_from_inside_the_target_is_refused(self):
         name = self.operation()

@@ -55,7 +55,7 @@ Read [cleanup targets](../../references/cleanup-targets.md) first. It has the ex
    python3 -B "$T3CT" observe --worktree "$HOST_ROOT" --thread "$T3CODE_THREAD_ID" --evidence "$D"
    python3 -B "$T3CT" prepare --worktree "$HOST_ROOT" --thread "$T3CODE_THREAD_ID" --choice "$CHOICE_JSON" --evidence "$D"
    ```
-4. Show the user the three `rows` with their reasons and every path of the inventory, also with a saved preference. Say that a deleted worktree cannot be restored. Keep `operationId` and `mainRoot` for Step 6.
+4. Show the user the three `rows` with their reasons and every path of the inventory, also with a saved preference. The inventory of a `keep` row counts too: those files are deleted along with the worktree when Steps 1 to 5 remove the obstacle and the final checks pass. Say that a deleted worktree cannot be restored. Keep `operationId` and `mainRoot` for Step 6.
 5. If the choice or `prepare` is refused, tell the user the reason and go on without Step 6. For `operation_open`, an earlier cleanup of this worktree is unfinished: use its `operationId` in Step 6.
 
 From here on, commit nothing: a later commit keeps all targets.
@@ -261,7 +261,7 @@ Only after Step 0a prepared an operation, and after Step 5 is complete: every au
    ```
    On `evidence_needed` repeat 1 and 2 from `MAIN_ROOT` with a new folder, because an earlier target can be deleted already. After `finished` run no further command in the worktree.
 3. Report the Step 5 results and the three rows with their reasons. If the worktree was deleted, tell the user that the worktree is gone and to close or archive this thread.
-4. If the run was interrupted, `resume` finishes it later from the main checkout. Give the user the operation ID:
+4. If the run of step 2 was interrupted, `resume` finishes it later from the main checkout. If it answers `operation_not_started`, step 2 has never run: finish Steps 1 to 5 with their audit first, and then use `run`. Give the user the operation ID:
    ```bash
    cd "$MAIN_ROOT" && python3 -B "$T3CT" resume --operation "$OPERATION_ID" --evidence "$D"
    ```

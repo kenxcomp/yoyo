@@ -143,7 +143,8 @@ def _prompt_turn(messages, record):
                     None)
         if run is None or rest is None:
             continue
-        _require(not human_evidence.is_cut(items), "prompt_not_shown")
+        # An item that the pages do not show can ask something else in the same turn.
+        _require(messages.holds_start_of(run) and not human_evidence.is_cut(items), "prompt_not_shown")
         # The same prompt in the other language asks the same.
         for text in record["text"].values():
             found = _without(rest, text)
@@ -171,8 +172,9 @@ def _numbered(answer, record):
     reply = replies[0]
     between = [item for item in after if item["position"] < reply["position"] and item["type"] == "assistant_message"]
     # A message in the middle of the prompt turn was written before the prompt was complete.
-    inside = [item for item in messages.items if item["type"] == "user_message" and item.get("runId") == run
-              and item["position"] > shown[0]["position"]]
+    inside = [item for item in messages.items if item["type"] == "user_message"
+              and item["position"] > shown[0]["position"]
+              and (item.get("runId") == run or item["position"] < shown[-1]["position"])]
     _require(len(replies) == 1 and not between and not inside, "answer_not_next")
     _require(not human_evidence.is_cut([reply]), "answer_cut")
     failure = human_evidence.human_failure(messages, reply)

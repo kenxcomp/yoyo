@@ -11,6 +11,7 @@ from test_cleanup_targets_unit import HOSTED
 from test_retirement_unit import RunFixture
 from cleanup_targets import choice, claims, commands, execute as executor, journal, mutations, remote, usage
 from cleanup_targets.store import Store
+from communication import groups
 from policy import cleanup_preferences
 from policy.cleanup_preferences import TARGETS
 from retirement import execute, gitfacts, ledger, targets
@@ -196,6 +197,23 @@ class Planned(TargetsRun):
         for name in (".env", "cache"):
             place = str(self.path.resolve() / name)
             self.assertEqual(len([text for text in plan["mustInclude"] if text.startswith(place)]), 1)
+
+    def test_the_copies_of_a_kept_worktree_are_no_deletion(self):
+        self.grouped()
+        (self.repo / ".git/info/exclude").write_text(".env\n")
+        for root in (self.repo, self.path):
+            (root / ".env").write_text("same\n")
+        self.git("worktree", "lock", self.path)
+        plan = self.preflight()
+        self.assertEqual(self.reasons(plan=plan), ["worktree_locked", "worktree_retained", None], plan["blockers"])
+        self.assertFalse([text for text in plan["mustInclude"] if ".env" in text])
+        self.assertEqual([row["target"] for row in plan["dryRun"]["targets"]], ["remoteBranch"])
+
+    def test_the_target_branch_of_an_active_group_stays(self):
+        self.grouped()
+        groups.bootstrap(self.repo, target_ref=f"refs/heads/feat/{TASK}", lead_thread="another-lead", project="p",
+                         inherit_prefs=False)
+        self.assertEqual(self.reasons(), ["protected_branch"] * 3)
 
     def test_what_changes_the_digest(self):
         self.grouped()
@@ -437,6 +455,25 @@ class Transitions(TargetsRun):
     def test_a_moved_branch_on_origin_ends_the_confirmation(self):
         self.assert_ends_the_confirmation("remote_tip_moved", lambda: self.git(
             "push", "-q", "-f", self.bare, f"main:feat/{TASK}"))
+
+    def test_a_branch_that_is_on_origin_again_ends_the_confirmation(self):
+        """The expected commit does not help: the user has confirmed that origin has no such branch."""
+        self.grouped()
+        self.git("push", "-q", self.bare, f":feat/{TASK}")
+        action = self.until("reclaim-targets")
+        self.git("push", "-q", self.bare, f"feat/{TASK}")
+        rows = self.reclaim(action)["rows"]
+        self.assertEqual([row["reason"] for row in rows], ["confirmed_facts_changed"] * 2 + ["already_absent"], rows)
+        self.assertEqual(self.refs(), (True, True, True))
+        self.assert_void(self.next("ok"), WORKER, "confirmed_facts_changed")
+
+    def test_a_branch_that_origin_loses_changes_nothing(self):
+        self.grouped()
+        action = self.until("reclaim-targets")
+        self.git("push", "-q", self.bare, f":feat/{TASK}")
+        self.assertEqual([(row["status"], row["reason"]) for row in self.reclaim(action)["rows"]],
+                         [("deleted", None), ("deleted", None), ("skipped", "already_absent")])
+        self.assertEqual(self.next("ok")["action"]["step"], "close-group")
 
     def test_another_default_branch_ends_the_confirmation(self):
         def change():

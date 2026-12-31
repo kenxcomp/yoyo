@@ -20,6 +20,7 @@ from .reasons import ALL, LOCAL_BRANCH, REMOTE_BRANCH, TABLE, WORKTREE
 from .store import Damaged
 
 COLLECTIONS = 2
+NOT_STARTED = "operation_not_started"
 STALE_REF = "a later git fetch --prune removes the tracking ref of origin"
 
 
@@ -49,27 +50,20 @@ class _Run:
                      attribution=UNKNOWN)
 
     # ---- what is there now ----
-    def _registered(self):
-        return gitfacts.registrations(self.main)
-
     def _tree(self):
-        """How much of the task checkout is left. Another one at the same path counts as present."""
-        listed, exists = self.path in self._registered(), os.path.lexists(self.path)
-        return PRESENT if listed and exists else PARTIAL if listed or exists else GONE
+        return tree_left(self.main, self.path)
 
     def _attempted_tree(self):
         """(the state of the checkout after an attempt, whether it is another one)."""
-        registered, common = self._registered(), local.Repository.load(self.main).common
-        state = self._tree()
+        repository, state = local.Repository.load(self.main), self._tree()
         if state != PRESENT:
             return state, False
-        if gitfacts.path_class(self.path, common, registered) != gitfacts.VALID:
+        if gitfacts.path_class(self.path, repository.common, repository.registered) != gitfacts.VALID:
             return PARTIAL, False
-        if local.registration(gitfacts.git_directory(self.path, common)) != self.record["identity"]["registration"]:
-            return PRESENT, True
-        changes, _ignored = gitfacts.tree_status(self.path)
-        is_partly_removed = changes and all("D" in change[0] for change in changes)
-        return PARTIAL if is_partly_removed else PRESENT, False
+        # Missing files prove nothing here: the user can have deleted them. So a checkout that Git can still read is
+        # examined completely again.
+        directory = gitfacts.git_directory(self.path, repository.common)
+        return PRESENT, local.registration(directory) != self.record["identity"]["registration"]
 
     def _bound(self):
         return {"registration": self.record["identity"]["registration"], "ignored": self.record["ignored"],
@@ -187,7 +181,7 @@ class _Run:
         """The requests for evidence that is still needed, or None when the checks can go on."""
         if self.facts:
             return None
-        need = need_of(self.record, self.entry, self.network, self._tree() != GONE)
+        need = need_of(self.record, self.entry, self.network)
         facts = observe.load(self.directory, need)
         if facts.missing:
             seen = self.record["collections"]
@@ -351,13 +345,21 @@ class _Run:
         return []
 
 
-def need_of(record, entry, network, has_tree=True):
-    """The host evidence that a run of this operation needs. The executor observes origin itself."""
+def tree_left(main, path):
+    """How much of the checkout at `path` is left. Another one at the same path counts as present."""
+    listed, exists = path in gitfacts.registrations(main), os.path.lexists(path)
+    return PRESENT if listed and exists else PARTIAL if listed or exists else GONE
+
+
+def need_of(record, entry, network):
+    """The host evidence that a run of this operation needs. The executor observes origin itself, and nobody uses a
+    worktree that is gone."""
     identity = record["identity"]
     found = planning.destination(network, identity["mainRoot"])
     branches = (identity["taskBranch"],) if identity["taskBranch"] else ()
     return observe.Need(("run",), branches, found if isinstance(found, remote.Destination) else None,
-                        threads=tuple(entry.threads), usage=has_tree)
+                        threads=tuple(entry.threads),
+                        usage=tree_left(identity["mainRoot"], identity["worktreePath"]) != GONE)
 
 
 def _answer(status, record, **fields):
@@ -374,8 +376,10 @@ def is_inside_target(path):
     return any(probe.is_inside(place, path) for place in (os.getcwd(), Path(sys.argv[0]).resolve(), __file__))
 
 
-def run(book, record, entry, directory, network):
-    """Continue one operation, or start `record`. Every answer releases the claim."""
+def run(book, record, entry, directory, network, *, is_resumed=False):
+    """Continue one operation, or start `record`. Every answer releases the claim.
+
+    The first `run` of a standalone operation says that the internal cleanup has ended, so `is_resumed` needs one."""
     try:
         known = book.read(record["operationId"])
     except Damaged:
@@ -384,10 +388,15 @@ def run(book, record, entry, directory, network):
         return finished(known)
     if is_inside_target(record["identity"]["worktreePath"]):
         return _answer("refused", record, reason="inside_target")
+    if is_resumed and record["entry"] == journal.STANDALONE and not (known or record)["startedAt"]:
+        return _answer("refused", record, reason=NOT_STARTED)
     try:
-        record = book.claim(record)
+        claimed = book.claim(record)
     except journal.Busy as exc:
         return _answer("busy", record, reason=exc.reason)
+    if claimed is None:
+        return _answer("refused", record, reason="operation_unknown")
+    record = claimed
     if record["state"] == journal.FINISHED:
         return finished(record)
     try:
