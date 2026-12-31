@@ -162,19 +162,7 @@ def is_registered(common, path, bound):
         return True
 
 
-def tree_left(repository, path, bound):
-    """How much is left of the checkout at `path` with the registration `bound`. The one place that decides it.
-
-    Only what is proven to be missing counts as removed. Another checkout at the same path and every damage are PRESENT, so
-    that the complete checks decide about them."""
-    if is_missing(path):
-        # Git does not list a registration that it cannot read, and that one still holds its branch.
-        is_left = path in repository.registered or is_registered(repository.common, path, bound)
-        return PARTIAL if is_left else GONE
-    return PARTIAL if is_missing(Path(path) / ".git") else PRESENT
-
-
-def leads_nowhere(path, common):
+def _leads_nowhere(path, common):
     """Whether the pointer at `path` names a registration of this repository that is gone for certain."""
     try:
         lines = _lines(Path(path) / ".git")
@@ -184,6 +172,21 @@ def leads_nowhere(path, common):
         return False
     directory = Path(os.path.realpath(Path(path) / lines[0].removeprefix("gitdir: ")))
     return directory.parent == common / "worktrees" and is_missing(directory)
+
+
+def tree_left(repository, path, bound):
+    """How much is left of the checkout at `path` with the registration `bound`. The one place that decides it.
+
+    Only what is proven to be missing counts as removed. Another checkout at the same path and every damage are PRESENT, so
+    that the complete checks decide about them."""
+    # Git does not list a registration that it cannot read, and that one still holds its branch.
+    is_left = path in repository.registered or is_registered(repository.common, path, bound)
+    if is_missing(path):
+        return PARTIAL if is_left else GONE
+    # Git ends the registration also when it could not delete the folder, and then the pointer can be left.
+    if is_missing(Path(path) / ".git") or not is_left and _leads_nowhere(path, repository.common):
+        return PARTIAL
+    return PRESENT
 
 
 def unfinished_operation(directory):

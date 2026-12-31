@@ -1765,8 +1765,10 @@ class Recovery(ExecutorFixture):
                     self.forget_path()
                 elif registration == "gone":
                     (registrations / "one").rename(saved)
-                self.assertEqual(left(), {"no pointer": "partial", "missing": "gone" if registration == "gone" else "partial"}
-                                 .get(folder, "present"))
+                # Git ends the registration also when it could not delete the folder.
+                rest = {"no pointer": "partial", "missing": "partial"} if registration != "gone" else {
+                    "complete": "partial", "no pointer": "partial", "missing": "gone"}
+                self.assertEqual(left(), rest.get(folder, "present"))
                 if registration == "gone":
                     saved.rename(registrations / "one")
                 (registrations / "one/gitdir").write_text(f"{pointer}\n")

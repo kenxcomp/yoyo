@@ -511,6 +511,13 @@ class PartialRemovals(TargetsRun):
         """The real failure: Git ends the registration, and leaves a folder with its pointer."""
         if os.geteuid() == 0:
             self.skipTest("root can delete everything")
+        for chosen, expected in ((flags("worktree"), [("retained", "not_selected")] * 2),
+                                 (ALL, [("retained", "worktree_retained"), ("deleted", None)])):
+            with self.subTest(chosen=chosen):
+                self.setUp()
+                self.assert_continues_after_a_failure(chosen, expected)
+
+    def assert_continues_after_a_failure(self, chosen, expected):
         self.grouped()
         folder = self.path / "fixed"
         folder.mkdir()
@@ -519,11 +526,12 @@ class PartialRemovals(TargetsRun):
         self.git("commit", "-qm", "Add a folder", at=self.path)
         self.git("merge", "-q", "--no-ff", "-m", "Merge", f"feat/{TASK}")
         self.git("push", "-q", self.bare, "main", f"feat/{TASK}")
-        self.choose(flags("worktree"))
+        self.choose(chosen)
         action = self.until("reclaim-targets")
         folder.chmod(0o555)
         self.addCleanup(lambda: folder.exists() and folder.chmod(0o755))
-        self.assertEqual(self.reclaim(action)["rows"][0]["reason"], "removal_incomplete")
+        self.assertEqual([(row["status"], row["reason"]) for row in self.reclaim(action)["rows"]],
+                         [("retained", "removal_incomplete"), *expected])
         self.assertTrue((self.path / ".git").exists())
         self.assertEqual((self.next("ok")["action"] or {}).get("step"), "close-group")
         self.assertIn(("worktree_foreign", WORKER), self.blockers())

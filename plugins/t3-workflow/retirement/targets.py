@@ -11,7 +11,7 @@ from cleanup_targets import choice, claims, facts as local_facts, journal, obser
 from cleanup_targets.claims import Coordinators
 from cleanup_targets.eligibility import Subject
 from cleanup_targets.entries import Entry, Refused
-from cleanup_targets.facts import GONE, PRESENT
+from cleanup_targets.facts import GONE, PARTIAL, PRESENT
 from cleanup_targets.reasons import TABLE, VOID, WORKTREE, status_of
 from cleanup_targets.store import Damaged, Store
 from communication.contracts import ROOT, digest
@@ -282,16 +282,6 @@ def _operation(data, worker):
                                 digest(data["plan"]["facts"]["targets"][worker]))
 
 
-def _is_rest(local, path, bound):
-    """Whether only a part of exactly this worktree is at `path`. A checkout that is complete or damaged in another way, and
-    another one, is not."""
-    if local_facts.tree_left(local, path, bound) != PRESENT:
-        return True
-    # Git ends the registration also when it could not delete the folder, and then the pointer can be left.
-    return (path not in local.registered and not local_facts.is_registered(local.common, path, bound)
-            and local_facts.leads_nowhere(path, local.common))
-
-
 class Progress:
     """How far the targets of a confirmed plan are. Everything stays empty for a plan without them."""
 
@@ -314,9 +304,10 @@ class Progress:
         row = _worktree_row(record) if record else {}
         if "acknowledged" not in row:
             return
-        if local_facts.tree_left(self.local, path, bound["registration"]) == GONE:
+        left = local_facts.tree_left(self.local, path, bound["registration"])
+        if left == GONE:
             self._reclaimed.update(bound["workers"])
-        elif row["reason"] == "removal_incomplete" and _is_rest(self.local, path, bound["registration"]):
+        elif row["reason"] == "removal_incomplete" and left == PARTIAL:
             for key, place in self.local.places.items():
                 if ownership.subject(key) in bound["workers"] and probe.is_same(place.path, path):
                     self.local.places[key] = replace(place, kind=gitfacts.MISSING, state=None, error=None)
