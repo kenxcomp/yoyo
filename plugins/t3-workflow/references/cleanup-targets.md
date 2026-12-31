@@ -114,13 +114,15 @@ python3 -B "$T3CT" prepare --worktree "$WORKTREE" --thread "$T" --choice "$CHOIC
 `plan` changes nothing. `prepare` stores the operation of a standalone cleanup. Both return three `rows`, one per target:
 
 - `disposition`: `delete`, `conditional` or `keep`, with `reason` and `detail`.
-- `conditional` means: deleted only if the task cleanup has cleared the files that `detail` names, and kept otherwise. It has two reasons:
+- `conditional` means: deleted only if what `detail` names has happened, and kept otherwise. For the worktree and the branch on `origin` the task
+  cleanup must have cleared the named files. The local branch goes only after the worktree. The reasons are:
   - `untracked_changes`: untracked files, for example a scratch file, are the only obstacle. They keep all three targets, so each selected
     target is conditional.
   - `ignored_files_present`: the worktree holds ignored files with no identical copy in the main checkout. The row on `origin` does not depend on them.
+  - `worktree_retained`: only on the local branch, when the worktree is conditional for ignored files.
 
-  A local branch that depends on a conditional worktree is conditional with it. In a retirement untracked files give `keep`, because it executes only
-  the rows that the user has confirmed.
+  So the local branch stays if any file keeps the worktree, also one that its own row does not name. In a retirement untracked files give
+  `keep`, because it executes only the rows that the user has confirmed.
 - `inventory` of the worktree lists the ignored files. `copies` have an identical file in the main checkout and are deleted with the worktree.
   `unknown` ones keep it. A copy that no row has shown is never deleted.
 - `keep` is the result of now, and no promise. The task cleanup does not remove such an obstacle. But if somebody removes it before the `run` of a

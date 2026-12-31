@@ -55,7 +55,7 @@ Read [cleanup targets](../../references/cleanup-targets.md) first. It has the ex
    python3 -B "$T3CT" observe --worktree "$HOST_ROOT" --thread "$T3CODE_THREAD_ID" --evidence "$D"
    python3 -B "$T3CT" prepare --worktree "$HOST_ROOT" --thread "$T3CODE_THREAD_ID" --choice "$CHOICE_JSON" --evidence "$D"
    ```
-4. Show the user the three `rows` with their reasons and every path of the inventory, also with a saved preference. A `conditional` row is deleted only if Steps 1 to 5 clear the untracked or ignored files that its `detail` names, and kept otherwise. The inventory copies of a selected worktree are deleted along with it, also when its row is `keep` now and somebody removes the obstacle before Step 6. Say that a deleted worktree cannot be restored. Keep `operationId` and `mainRoot` for Step 6.
+4. Show the user the three `rows` with their reasons and every path of the inventory, also with a saved preference. A `conditional` row is deleted only if Steps 1 to 5 clear the untracked or ignored files that its `detail` names, and kept otherwise. A conditional local branch goes only after the worktree. The inventory copies of a selected worktree are deleted along with it, also when its row is `keep` now and somebody removes the obstacle before Step 6. Say that a deleted worktree cannot be restored. Keep `operationId` and `mainRoot` for Step 6.
 5. If the choice or `prepare` is refused, tell the user the reason and go on without Step 6. For `operation_open`, an earlier cleanup of this worktree is unfinished: use its `operationId` in Step 6.
 
 From here on, commit nothing: a later commit keeps all targets.

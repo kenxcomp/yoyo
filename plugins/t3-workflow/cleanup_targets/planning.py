@@ -102,6 +102,12 @@ def _if_cleared(target, subject, result, code, names, inventory=None):
                f"deleted only if the task cleanup has cleared {names}, kept otherwise", inventory)
 
 
+def _after_worktree(subject, result, code):
+    """The worktree can stay for more files than the ones that keep the branch."""
+    return row(LOCAL_BRANCH, subject, result.observed[LOCAL_BRANCH], CONDITIONAL, code,
+               "deleted only after the worktree, kept otherwise")
+
+
 def _worktree(subject, result, _flags, _above, case, clears_untracked):
     if case.tree == GONE:
         return _keep(WORKTREE, subject, result, "already_absent")
@@ -130,10 +136,9 @@ def _local(subject, result, flags, above, case, clears_untracked):
     if not flags[WORKTREE] or above["disposition"] == KEEP:
         return _keep(LOCAL_BRANCH, subject, result, "worktree_retained")
     if untracked:
-        return _if_cleared(LOCAL_BRANCH, subject, result, CLEARED, untracked)
+        return _after_worktree(subject, result, CLEARED)
     if above["disposition"] == CONDITIONAL:
-        return row(LOCAL_BRANCH, subject, observed, CONDITIONAL, "worktree_retained",
-                   "deleted only after the worktree, kept otherwise")
+        return _after_worktree(subject, result, "worktree_retained")
     return row(LOCAL_BRANCH, subject, observed, DELETE, None, READY)
 
 

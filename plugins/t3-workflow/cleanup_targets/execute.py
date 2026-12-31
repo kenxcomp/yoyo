@@ -195,13 +195,18 @@ class _Run:
     def _unanswered(self):
         return some([f"{kind} {name}" for kind, name in self.facts.unknown(self.need)])
 
-    def _threads(self):
-        """The threads of the workflow, read again when the host answers."""
-        found = {}
-        for name in self.need.threads:
+    def _threads(self, state):
+        """(the threads of the workflow, those without an answer), read again when the host answers. One that leads a group
+        since the evidence was collected has no saved answer."""
+        self.entry.refresh()
+        found, silent = {}, []
+        for name in (*self.entry.threads, *(self.entry.leads if state != GONE else ())):
             is_known, thread = observe.live_thread(name)
-            found[name] = thread if is_known else self.facts.threads[name]
-        return found
+            if is_known or name in self.facts.threads:
+                found[name] = thread if is_known else self.facts.threads[name]
+            else:
+                silent.append(name)
+        return found, silent
 
     def _workflow(self, found, repository):
         """The steps before the deletion and the owners of the checkout. After its removal the journal stands for them."""
@@ -233,11 +238,13 @@ class _Run:
         while True:
             repository = local.Repository.load(self.main)
             destination, origin = self._probe()
-            threads = self._threads()
+            threads, silent = self._threads(state)
             result = examine(Case(repository, self.subject, destination, origin,
                                   self.facts.pull_requests.get(self.branch), self.entry.protected(threads), self._bound(),
                                   state))
             found = result.findings
+            if silent:
+                found.add("evidence_unreadable", f"no usable answer for the Coordinator {some(silent)}")
             guard(found, lambda: self.entry.prove(found, threads))
             if state == PRESENT:
                 guard(found, lambda: self._workflow(found, repository))
@@ -352,8 +359,8 @@ def tree_left(main, path):
     """How much of the checkout at `path` is left. Another one at the same path counts as present, and so does everything
     that is not proven to be missing."""
     repository = local.Repository.load(main)
-    # Git does not list a registration that it cannot read, although the pointer still leads to it.
-    listed = path in repository.registered or gitfacts.git_directory(path, repository.common) is not None
+    # Git does not list a registration that it cannot read, and a pointer can be damaged at the same time.
+    listed = path in repository.registered or not local.is_missing(Path(path) / ".git")
     exists = not local.is_missing(path)
     return PRESENT if listed and exists else PARTIAL if listed or exists else GONE
 

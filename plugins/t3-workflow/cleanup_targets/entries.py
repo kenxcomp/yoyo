@@ -30,6 +30,9 @@ class Entry:
     def admit(self, record):
         """Raise `Refused` when the operation may not start yet. It runs under the lock of the operations."""
 
+    def refresh(self):
+        """Read `leads` again."""
+
     def protected(self, threads):
         """Further checkouts that are never removed. `threads` are the host reads of `leads`."""
         return ()
@@ -93,9 +96,13 @@ class Standalone(Entry):
     is_own, wait_seconds = True, 0
 
     def __init__(self, thread, path, main):
-        self.threads, self.path = (thread,), path
-        leads = claims.leads(claims.load(main))
-        self.is_lead = thread in leads
+        self.threads, self.path, self.main = (thread,), path, main
+        self.refresh()
+
+    def refresh(self):
+        # A group can start at any time, also between the evidence and the deletion.
+        leads = claims.leads(claims.load(self.main))
+        self.is_lead = self.threads[0] in leads
         # Its own group already protects the worktree, so no other one has to be read.
         self.leads = () if self.is_lead else tuple(leads)
 

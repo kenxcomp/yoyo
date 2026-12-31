@@ -782,8 +782,9 @@ class Inventories(TargetsFixture):
         waiting, unselected = ("conditional", "untracked_changes"), ("keep", "not_selected")
         rows = self.plan()
         self.assertEqual(self.dispositions(), [waiting] * 3)
-        self.assertEqual({row["detail"] for row in rows.values()},
-                         {"deleted only if the task cleanup has cleared scratch, kept otherwise"})
+        cleared, after = "deleted only if the task cleanup has cleared scratch, kept otherwise", \
+            "deleted only after the worktree, kept otherwise"
+        self.assertEqual([rows[name]["detail"] for name in TARGETS], [cleared, after, cleared])
         self.assertEqual(rows["worktree"]["inventory"], {"copies": [".env"], "unknown": []})
         self.assertEqual(self.dispositions(flags("remoteBranch")), [unselected, unselected, waiting])
         self.assertEqual(self.dispositions(flags("localBranch")), [unselected, ("keep", "worktree_retained"), unselected])
@@ -791,6 +792,8 @@ class Inventories(TargetsFixture):
         rows = self.plan()
         self.assertEqual(self.dispositions(), [waiting] * 3)
         self.assertIn("scratch and the ignored x.log", rows["worktree"]["detail"])
+        # Only the worktree waits for the ignored file, and the local branch waits for the worktree.
+        self.assertEqual([rows[name]["detail"] for name in TARGETS[1:]], [after, cleared])
         self.assertEqual(rows["worktree"]["inventory"], {"copies": [".env"], "unknown": ["x.log"]})
 
     def test_a_retirement_keeps_what_untracked_files_retain(self):
@@ -1258,6 +1261,26 @@ class Coordinators(ExecutorFixture):
         self.thread("lead")
         self.assertEqual(self.outcome(self.execute(name, directory)), [("retained", "protected_checkout")] * 3)
 
+    def test_a_group_that_starts_after_the_evidence(self):
+        """The run has read its evidence and the Coordinators before the group is there."""
+        for label, lead, expected in (("another", "lead", "protected_checkout"), ("silent", "silent", "evidence_unreadable"),
+                                      ("invoking", THREAD, "protected_checkout"), ("elsewhere", "far", None)):
+            with self.subTest(label):
+                self.setUp()
+                self.thread("lead", status="idle", activeRunId=None)
+                self.thread("far", worktreePath=str(self.main))
+                name = self.operation()
+                directory, load = self.usable(name), observe.load
+
+                def late(*args):
+                    facts = load(*args)
+                    self.group(lead=lead)
+                    return facts
+                with patch.object(observe, "load", late):
+                    rows = self.outcome(self.execute(name, directory))
+                self.assertEqual(rows, [("retained", expected)] * 3 if expected else [DONE] * 3)
+                self.assertEqual(self.left(), [bool(expected)] * 3)
+
     def test_a_coordinator_without_an_answer_keeps_everything(self):
         """The listing of the active threads does not show an idle one."""
         name = self.operation()
@@ -1434,6 +1457,9 @@ class Recovery(ExecutorFixture):
                  "foreign": lambda: pointer.write_text(f"gitdir: {self.tmp}")}
         if os.geteuid():
             cases["unreadable"] = unreadable
+        for label in ("damaged", "foreign", "unreadable"):
+            if change := cases.get(label):
+                cases[f"unlisted and {label}"] = lambda change=change: (unlisted(), change())
         for label, change in cases.items():
             for chosen in (ALL, flags("worktree", "remoteBranch")):
                 with self.subTest(label, chosen=chosen):
@@ -1463,6 +1489,10 @@ class Recovery(ExecutorFixture):
         self.assertEqual(execute.tree_left(str(self.main), path), "partial")
         self.git("worktree", "prune")
         self.assertEqual(execute.tree_left(str(self.main), path), "gone")
+        self.path.mkdir()
+        self.assertEqual(execute.tree_left(str(self.main), path), "partial")
+        (self.path / ".git").write_text("damaged")
+        self.assertEqual(execute.tree_left(str(self.main), path), "present")
 
     def test_an_unreadable_group_can_protect_a_remaining_branch(self):
         def change():
