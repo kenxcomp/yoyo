@@ -65,7 +65,12 @@ class RetirementTargetsFixture(TargetFixture):
         steps, answer = self.drive(until=step)
         self.assertEqual((answer.get("state"), (answer.get("action") or {}).get("step")),
                          ("action", step), (steps, answer))
-        return steps, answer["action"]
+        return steps, self.with_summary(answer)
+
+    @staticmethod
+    def with_summary(answer):
+        """The action, with the facts of the final summary that `next` returns beside it."""
+        return {**answer["action"], **({"summary": answer["summary"]} if answer["summary"] else {})}
 
     def state(self):
         return self.retire("status", "--thread", LEAD)
@@ -218,11 +223,14 @@ class RetirementTargets(RetirementTargetsFixture):
         self.flow_record(LEAD, task=TASK, worker=WORKER, completedPublication={"prUrl": merged["url"]})
         self.host.pr(2, BRANCH, before[2], state="OPEN", base="other-base")["headRepository"] = "fork/repo"
         scope = self.target_scope()
-        requests = [row for row in scope["requests"] if row["kind"] == "target_pr_pages"]
-        self.assertTrue(requests, scope)
-        self.assertIn("preflight", requests[0]["for"])
-        self.assertIn("confirm", requests[0]["for"])
-        directory, _ = self.collect_targets(fill=False)
+        # The page chain is only needed after `gh` gave no usable answer, which `collect` finds out.
+        directory, collected = self.collect_targets(fill=False)
+        for kinds, answer in ((("target_origin", "target_pr_head", "target_pr_base"), scope["requests"]),
+                              (("target_pr_pages",), collected["missing"])):
+            for kind in kinds:
+                requests = [row for row in answer if row["kind"] == kind]
+                self.assertTrue(requests, (kind, answer))
+                self.assertEqual(requests[0]["for"], ["preflight", "confirm"])
         blocked = self.target_preflight(evidence=directory, verdict="blocked")
         self.assertIn("target_pr_pages", [row["kind"] for row in blocked["evidenceNeeded"]])
         refused = self.retire("confirm", "--thread", LEAD, "--plan", "0" * 64, "--targets", self.choice,

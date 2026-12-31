@@ -17,7 +17,7 @@ class RetirementTargetsFlow(RetirementTargetsFixture):
                 continue
             self.assertEqual(answer["state"], "action", answer)
             if answer["action"]["step"] == "deliver-summary":
-                return answer["action"]
+                return self.with_summary(answer)
             result = self.perform(answer["action"])
         self.fail("Retirement did not reach its summary")
 

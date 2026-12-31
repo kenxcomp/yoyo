@@ -1,7 +1,7 @@
 from itertools import combinations
 import json
 
-from cleanup_targets_support import BRANCH, REF, SCRIPTS, TARGETS, WORKER, TargetFixture, fixture
+from cleanup_targets_support import BRANCH, REF, SCRIPTS, TARGETS, TASK, WORKER, TargetFixture, fixture
 
 
 class CleanupTargetsExecutor(TargetFixture):
@@ -81,7 +81,12 @@ class CleanupTargetsExecutor(TargetFixture):
                     case.git("switch", "--detach", at=path)
                     case.host.thread(WORKER)["branch"] = None
                 operation = case.prepare(path, *selection)["operationId"]
+                if detached:
+                    # The workflow state can only be written on the task branch.
+                    case.git("switch", BRANCH, at=path)
                 case.finish_standalone(path)
+                if detached:
+                    case.git("switch", "--detach", at=path)
                 private = case.workflow_file(path).parent
                 case.git("bisect", "start", "--no-checkout", at=path)
                 case.git("bisect", "bad", "HEAD", at=path)
@@ -219,24 +224,45 @@ finally:
         self.assert_targets(path, before)
 
     def test_protected_main_and_foreign_checkouts_remain(self):
-        for foreign in (False, True):
-            with self.subTest(foreign=foreign), fixture() as case:
-                path = case.new_repo("foreign") if foreign else case.repo
-                case.host.add(WORKER, worktreePath=str(path), branch="main")
-                before = case.git_state(path)
-                choice = case.file(case.saved_choice("remoteBranch"))
-                entry = case.entry(path, fallback="main")
-                evidence, _ = case.observe(*entry)
-                answer = case.target("prepare", *entry, "--choice", choice, "--evidence", evidence,
-                                     status="prepared")
-                row = answer["rows"][2]
-                self.assertEqual((row["disposition"], row["reason"]),
-                                 ("keep", "foreign_repository" if foreign else "protected_checkout"))
-                case.assert_targets(path, before)
+        with self.subTest("main"), fixture() as case:
+            path = case.repo
+            case.git("fetch", "-q", path, "+refs/heads/main:refs/heads/main", at=case.bare)
+            case.host.add(WORKER, worktreePath=str(path), branch="main")
+            before = case.git_state(path, "refs/heads/main")
+            choice = case.file(case.saved_choice("remoteBranch"))
+            entry = case.entry(path, fallback="main")
+            evidence, _ = case.observe(*entry)
+            answer = case.target("prepare", *entry, "--choice", choice, "--evidence", evidence, status="prepared")
+            row = answer["rows"][2]
+            self.assertEqual((row["disposition"], row["reason"]), ("keep", "protected_checkout"))
+            case.assert_targets(path, before, ref="refs/heads/main")
+        with self.subTest("another repository"), fixture() as case:
+            foreign = case.new_repo("foreign")
+            case.host.add(WORKER, worktreePath=str(foreign), branch="main")
+            before = case.git("rev-parse", "HEAD", at=foreign)
+            choice = case.file(case.saved_choice("remoteBranch"))
+            answer = case.target("prepare", *case.entry(foreign, fallback="main"), "--choice", choice,
+                                 "--evidence", case.new_evidence(), status="refused")
+            self.assertEqual(answer["reason"], "subject_unknown")
+            self.assertEqual(case.git("rev-parse", "HEAD", at=foreign), before)
+        with self.subTest("another repository at the registered path"), fixture() as case:
+            path = case.standalone()
+            operation = case.prepare(path, *TARGETS)["operationId"]
+            case.finish_standalone(path)
+            path.rename(case.tmp / "moved-task")
+            case.new_repo("foreign").rename(path)
+            before = case.git_state(path)
+            answer = case.execute(operation)
+            for target in TARGETS:
+                case.assert_reason(answer, target, "foreign_repository")
+            case.assert_targets(path, before)
 
     def test_protected_master_task_branch_retains_remote_ref(self):
-        path = self.standalone()
+        path = self.tree(TASK)
+        self.publish()
+        self.host.add(WORKER, worktreePath=str(path), branch=BRANCH)
         self.git("branch", "-m", "master", at=path)
+        self.workflow(path)
         master = "refs/heads/master"
         self.git("fetch", "-q", self.repo, f"{master}:{master}", at=self.bare)
         self.host.thread(WORKER)["branch"] = "master"
