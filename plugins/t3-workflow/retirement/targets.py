@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 from cleanup_targets import choice, claims, facts as local_facts, journal, observe, planning
 from cleanup_targets.claims import Coordinators
-from cleanup_targets.eligibility import Subject
+from cleanup_targets.eligibility import Subject, some
 from cleanup_targets.entries import Entry, Refused
 from cleanup_targets.facts import GONE, PARTIAL, PRESENT
 from cleanup_targets.reasons import TABLE, VOID, WORKTREE, status_of
@@ -156,6 +156,7 @@ class Selection:
         local.reclaimed = _reclaimed(self.book, local)
         self.destination = None if self.is_empty else planning.destination(self.network, self.repository.main)
         self.candidates = {key: found for key, place in local.places.items() if (found := self._candidate(key, place))}
+        self.coordinators = _others(self.repository.main, local.thread)
 
     def _candidate(self, key, place):
         """None stands for a checkout that is not here and that no operation has removed."""
@@ -183,7 +184,7 @@ class Selection:
                     if not found.failure and ownership.subject(key) not in retained]
         if self.is_empty or not subjects:
             return observe.Need(USES)
-        return planning.need(USES, subjects, self.destination)
+        return planning.need(USES, subjects, self.destination, threads=self.coordinators.evidence)
 
     def requests(self):
         return observe.requests(self._need())
@@ -192,18 +193,19 @@ class Selection:
         return observe.collect(directory, self._need(), self.network, self.repository.main, thread=self.local.thread)
 
     def planner(self, directory):
-        """What `plan.Plan` calls with its unit and its decision. A Coordinator that gives no answer now protects nothing."""
-        coordinators = Coordinators(self.repository.main, without=self.local.thread)
-
+        """What `plan.Plan` calls with its unit and its decision."""
         def select(unit, decision):
             facts = observe.load(directory, self._need(decision.retained), thread=self.local.thread)
             if facts.missing:
                 return Rows(self.choice, [], {}, facts.missing)
-            answers = {} if self.is_empty else coordinators.ask(observe.live_thread)
+
+            def read(name):
+                # A group can start after the collection, and then only the host can tell where its Coordinator works.
+                return (True, facts.threads[name]) if name in facts.threads else observe.live_thread(name)
+            answers = {} if self.is_empty else self.coordinators.ask(read)
             rows, bound = [], {}
             for view in unit.workers.values():
-                found, bound[view.subject] = self._worker(
-                    unit, decision, view, facts, lambda path: coordinators.judge(path, answers)[0])
+                found, bound[view.subject] = self._worker(unit, decision, view, facts, answers)
                 rows += [{**row, "worker": view.subject} for row in found]
             return Rows(self.choice, rows, bound, [])
         return select
@@ -246,8 +248,8 @@ class Selection:
         owner = claims.running(claims.load(self.repository.main), found.subject.path, coordinator=unit.scope.thread)
         return ("owned_by_workflow", owner) if owner else None
 
-    def _worker(self, unit, decision, view, facts, led):
-        """(the three rows, the facts that they rest on). `led` returns the folders of the other Coordinators."""
+    def _worker(self, unit, decision, view, facts, answers):
+        """(the three rows, the facts that they rest on). `answers` are the reads of the other Coordinators."""
         found, sharing = self.candidates.get(view.key), self._sharing(unit, view)
         subject = found.subject if found else Subject(view.place.path, view.place.branch, None, None)
         kept, inventory = self._kept(unit, decision, view, sharing), local_facts.Inventory()
@@ -258,8 +260,10 @@ class Selection:
                     row.update(reason="not_selected", detail=TABLE["not_selected"].text)
         else:
             own = (unit.coordinator or {}).get("worktreePath") or self.repository.main
+            protected, silent = ((), ()) if found.earlier else self.coordinators.judge(subject.path, answers)
             rows, inventory = planning.rows(planning.case_of(
-                self.repository, subject, self.destination, facts, protected=(own, *led(subject.path)),
+                self.repository, subject, self.destination, facts, protected=(own, *protected),
+                unanswered=some([f"thread {name}" for name in silent]),
                 tree=GONE if found.earlier else PRESENT), self.choice["targets"], clears_untracked=False)
         rows = [{**row, "attribution": None} for row in rows]
         is_untouched = kept and kept[0] in ("linked_machine", "worker_retained")
@@ -273,6 +277,11 @@ class Selection:
             "onOrigin": bool(subject.expected) and rows[-1]["observedSha"] == subject.expected,
             "ignored": inventory.shown(), "earlier": found.earlier["operationId"] if found and found.earlier else None,
             "workers": [other.subject for other in sharing] or [view.subject]}
+
+
+def _others(main, thread):
+    """The Coordinators beside the one of this retirement, whose own checkout is bound."""
+    return Coordinators(main, without=thread, is_required=True)
 
 
 # ---- the step ----
@@ -307,7 +316,8 @@ class Progress:
         left = local_facts.tree_left(self.local, path, bound["registration"])
         if left == GONE:
             self._reclaimed.update(bound["workers"])
-        elif row["reason"] == "removal_incomplete" and left == PARTIAL:
+        elif left == PARTIAL and (row["status"] == journal.ATTEMPTING or row["reason"] == "removal_incomplete"):
+            # The executor can have ended before it has recorded what is left. Its next run does that.
             for key, place in self.local.places.items():
                 if ownership.subject(key) in bound["workers"] and probe.is_same(place.path, path):
                     self.local.places[key] = replace(place, kind=gitfacts.MISSING, state=None, error=None)
@@ -404,7 +414,7 @@ class RetirementEntry(Entry):
         self.threads = tuple(self.bound["workers"])
         self.exempt = {"coordinator": thread}
         self.protected = tuple(row["subject"] for row in data["plan"]["stays"] if row["kind"] == "checkout")
-        self.coordinators = Coordinators(cwd, without=thread)
+        self.coordinators = _others(cwd, thread)
 
     def fence(self):
         _outstanding(self.common, self.thread, self.action)

@@ -448,8 +448,8 @@ A saved preference only skips the question about the targets. The complete Dry-R
 - **Partial removal.** If Git could not delete a worktree completely, its row is `removal_incomplete` and the retirement goes on. The rest of the folder is a result
   of this plan only in this run. A new preflight reports it as a blocker.
 - **Other Coordinators.** A worktree in which the Coordinator of another active group works is kept with `protected_checkout`, in the Dry-Run and before each
-  target. This is best effort: when the host gives no usable answer about such a Coordinator, it protects nothing, and there is no request for it in
-  `evidenceNeeded`. `next` does not read them. The row of the executor decides.
+  target. Their threads are part of the reads for the targets. When the host gives no usable answer about one, the targets are kept with `evidence_unreadable`, and
+  the retirement goes on. `next` does not read them. The row of the executor decides.
 - **Summary.** `summary.targets` has one row per Worker and target, with result and reason. Each `text` is in `mustInclude`.
 - **A worktree that is already gone.** It gets the row `keep`, `already_absent`. Its branches can still be deleted when an earlier operation proves what was removed.
   Otherwise they are kept with `ownership_unproven`.

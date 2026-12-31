@@ -1240,6 +1240,21 @@ class Execution(ExecutorFixture):
                                  [kept, kept, ("skipped", "already_absent") if is_absent else kept])
                 self.assertEqual(self.left(), [True, True, not is_absent])
 
+    def test_a_branch_that_goes_between_the_probes(self):
+        """The latest answer of origin counts, whatever keeps the rest."""
+        name = self.operation(flags("remoteBranch"))
+        directory, real, seen = self.usable(name), remote.observe, []
+        (self.path / "new").touch()
+
+        def probe_origin(*args):
+            if seen:
+                self.git("update-ref", "-d", "refs/heads/feat/one", at=self.bare)
+            seen.append(args)
+            return real(*args)
+        with patch.object(remote, "observe", probe_origin):
+            self.assertEqual(self.outcome(self.execute(name, directory)), [NOT_SELECTED] * 2 + [("skipped", "already_absent")])
+        self.assertEqual(len(seen), 2)
+
     def test_a_worktree_at_the_same_path_is_another_one(self):
         name = self.operation()
         directory = self.usable(name)

@@ -156,11 +156,13 @@ class _Run:
 
     def _absent_on_origin(self):
         """Write the row of a branch that the bound origin does not have."""
-        destination, origin = self._probe()
-        if not self._is_bound(destination) or not isinstance(origin, remote.Origin) or origin.tip(self.branch):
+        if not self._lacks_branch(*self._probe()):
             return False
         self._finish(REMOTE_BRANCH, "already_absent", f"origin has no such branch. If there is one, {STALE_REF}")
         return True
+
+    def _lacks_branch(self, destination, origin):
+        return self._is_bound(destination) and isinstance(origin, remote.Origin) and origin.tip(self.branch) is None
 
     def _shared(self):
         """The reason of an earlier target that retains this one too."""
@@ -217,7 +219,8 @@ class _Run:
                 found.add("resource_open", some(left))
 
     def _examine(self, target):
-        """(findings, observed commits, how much of the checkout is left), with everything read again."""
+        """(findings and observed commits, how much of the checkout is left, destination, observation of origin), with
+        everything read again."""
         deadline, attempted = time.monotonic() + self.entry.wait_seconds, "acknowledged" in self._row(WORKTREE)
         while True:
             # The answers of others can take minutes, so everything on this machine is read after them.
@@ -247,11 +250,8 @@ class _Run:
             if self.record["entry"] == journal.STANDALONE and not self.record.get("auditedAt"):
                 # The claim lets a state pass that contradicts the end of the cleanup, and it can change since then.
                 found.add("cleanup_unfinished", "no audit of this operation proves the end of the task cleanup")
-            if found.of(target) or state != PRESENT:
-                return result, state, destination
-            is_free = self._is_free(found, deadline)
-            if is_free is not None:
-                return result, state, destination
+            if found.of(target) or state != PRESENT or self._is_free(found, deadline) is not None:
+                return result, state, destination, origin
 
     def _used_by_threads(self, found, threads):
         names = usage.threads(self.path, {name: self.facts.threads[name] for name in self.facts.active
@@ -277,15 +277,16 @@ class _Run:
         return answer[0]
 
     def _take(self, target):
-        result, tree, destination = self._examine(target)
+        result, tree, destination, origin = self._examine(target)
         observed = result.observed[target]
         reason = result.findings.of(target)
-        if reason:
+        if target == REMOTE_BRANCH and self._lacks_branch(destination, origin):
+            # Somebody has deleted it since the probe before the checks, so nothing is left to keep.
+            self._finish(target, "already_absent", "origin has no such branch any more")
+        elif reason:
             self._finish(target, *reason, observed=observed)
         elif target == LOCAL_BRANCH and tree != GONE:
             self._finish(target, "worktree_retained", TABLE["worktree_retained"].text, observed=observed)
-        elif target == REMOTE_BRANCH and observed is None:
-            self._finish(target, "already_absent", "origin has no such branch")
         elif target == REMOTE_BRANCH and planning.destination(self.network, self.main) != destination:
             self._finish(target, "confirmed_facts_changed", "origin was configured in another way during the checks")
         else:

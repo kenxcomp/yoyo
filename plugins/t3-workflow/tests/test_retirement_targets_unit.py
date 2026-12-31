@@ -230,31 +230,53 @@ class Planned(TargetsRun):
         self.grouped()
         groups.bootstrap(self.repo, target_ref=f"refs/heads/feat/{TASK}", lead_thread="another-lead", project="p",
                          inherit_prefs=False)
+        self.lead_works_in(self.repo)
         self.assertEqual(self.reasons(), ["protected_branch"] * 3)
 
     def test_another_coordinator_in_the_worktree_keeps_it(self):
         self.grouped()
         self.lead()
-        self.assertEqual(self.reasons(), [None] * 3)            # No answer protects nothing.
         for folder, reason in ((self.repo, None), (self.path, "protected_checkout"), (self.path / "sub", "protected_checkout")):
             with self.subTest(folder=folder):
                 self.lead_works_in(folder)
                 self.assertEqual(self.reasons(), [reason] * 3)
-        self.assertFalse([row for row in self.preflight()["evidenceNeeded"] if row.get("subject") == "another-lead"])
+
+    def test_a_coordinator_without_an_answer_keeps_everything(self):
+        self.grouped()
+        self.lead()
+        directory = self.evidence()
+        plan = self.preflight(evidence=directory)
+        self.assertEqual((plan["verdict"], [row["subject"] for row in plan["evidenceNeeded"]]), ("blocked", ["another-lead"]))
+        for _collection in range(observe.TRIES - 1):
+            execute.collect(self.repo, LEAD, directory, self.option)
+        plan = self.preflight(evidence=directory)
+        self.assertEqual((plan["verdict"], plan["evidenceNeeded"]), ("clean", []), plan["blockers"])
+        self.assertEqual(self.reasons(plan=plan), ["evidence_unreadable"] * 3)
 
     def test_a_workflow_that_starts_during_the_reads_of_the_host(self):
+        for running, reason in ((claims.running, "evidence_unreadable"), (late_group, "owned_by_workflow")):
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.assert_late_group_counts(running, reason)
+
+    def assert_late_group_counts(self, running, reason):
         self.grouped()
         self.lead(self.repo)
         self.git("branch", "later", "main")
-        real, seen = observe.live_thread, []
+        real, load, seen = observe.live_thread, observe.load, []
 
         def look(name):
             seen.append(name)
-            groups.bootstrap(self.repo, target_ref="refs/heads/later", lead_thread="late", project="p", inherit_prefs=False)
             return real(name)
-        with patch.object(observe, "live_thread", look), patch.object(claims, "running", late_group):
-            self.assertEqual(self.reasons(), ["owned_by_workflow"] * 3)
-        self.assertEqual(seen, ["another-lead", "late"])        # The own Coordinator is bound in another way.
+
+        def late(*args, **options):
+            facts = load(*args, **options)
+            groups.bootstrap(self.repo, target_ref="refs/heads/later", lead_thread="late", project="p", inherit_prefs=False)
+            return facts
+        with patch.object(observe, "live_thread", look), patch.object(observe, "load", late), patch.object(
+                claims, "running", running):
+            self.assertEqual(self.reasons(), [reason] * 3)
+        self.assertEqual(seen, ["late"])       # The evidence has the other one, and the own one is bound in another way.
 
     def test_what_changes_the_digest(self):
         self.grouped()
@@ -500,6 +522,19 @@ class PartialRemovals(TargetsRun):
         self.assertEqual([(row["status"], row["reason"]) for row in answer["summary"]["targets"]], [
             ("retained", "removal_incomplete"), ("retained", "worktree_retained"), ("deleted", None)])
 
+    def test_an_executor_that_ends_before_it_records_the_rest(self):
+        self.grouped()
+        action, self.run_git = self.until("reclaim-targets"), mutations.run
+        with patch.object(mutations, "run", self.without_pointer):
+            self.interrupted(action)
+        self.assertEqual(self.operations()[-1]["targets"][0]["status"], "attempting")
+        self.later()
+        again = self.next()
+        self.assertEqual((again["action"] or {}).get("step"), "reclaim-targets", again)
+        self.assertEqual([(row["status"], row["reason"]) for row in self.reclaim(again["action"])["rows"]], [
+            ("retained", "removal_incomplete"), ("retained", "worktree_retained"), ("deleted", None)])
+        self.assertEqual((self.next("ok")["action"] or {}).get("step"), "close-group")
+
     def test_the_proof_of_a_direct_worker_holds(self):
         self.path = self.version1(state=True)
         self.assertEqual(self.reclaimed_in_part(), [
@@ -569,6 +604,18 @@ class Transitions(TargetsRun):
         self.assertNotEqual(answer["action"]["id"], action["id"])
         self.assertEqual({row["reason"] for row in self.reclaim(answer["action"])["rows"]}, {"protected_checkout"})
         self.assertEqual(self.refs(), (True, True, True))
+
+    def test_a_lead_that_gives_no_answer_to_the_executor(self):
+        self.grouped()
+        self.lead(self.repo)
+        action = self.until("reclaim-targets")
+        (self.threads / "another-lead.json").unlink()
+        answer = self.reclaim(action)
+        self.assertEqual([row["subject"] for row in answer.get("evidenceNeeded", ())], ["another-lead"], answer)
+        answer = self.reclaim(action)
+        self.assertEqual({row["reason"] for row in answer["rows"]}, {"evidence_unreadable"}, answer)
+        self.assertEqual(self.refs(), (True, True, True))
+        self.assertEqual(self.next("ok")["action"]["step"], "close-group")
 
     def assert_ends_the_confirmation(self, reason, change):
         self.grouped()

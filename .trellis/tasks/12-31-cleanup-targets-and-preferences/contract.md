@@ -284,7 +284,8 @@ prepared invocation.
 - Without the option every answer, digest, ledger field and text is that of `BASELINE`.
 - With a refused choice, `scope` has `status: "refused"` and `collect` returns its empty answer, `preflight` has `verdict: "refused"`, and `confirm` is not confirmed. The
   code is in `reasons`.
-- `scope --targets` lists the requests of section 4 with `for: ["preflight", "confirm"]`. `collect` produces them.
+- `scope --targets` lists the requests of section 4 with `for: ["preflight", "confirm"]`. `collect` produces them. They include a `thread` read of the lead of every other active
+  group, as in the standalone lane, and so does the evidence of the step. Without a usable answer the targets are kept with `evidence_unreadable`.
 - `preflight` has the additional top-level key `evidenceNeeded`. While it is not empty, `verdict` is `blocked` with the reason `evidence_missing`. `confirm` then returns
   `evidence_missing`.
 - `dryRun.targets` lists the `delete` and `conditional` rows: the planned row plus `worker` (the Worker subject) and `text`. A `keep` row is in `dryRun.stays` as

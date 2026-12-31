@@ -99,9 +99,9 @@ Evidence is valid for 15 minutes. When an answer is `evidence_needed`, use a **n
 without a usable result the affected targets are kept with `evidence_unreadable`, so this always ends. Delete the folder at the end of the turn: it
 contains thread contents.
 
-The standalone lane also needs a read of the Coordinator thread of every active Project Group in this repository, because an idle one is
-in no listing of active threads. A host without the CLI gets one request for each. A settlement and a retirement make the same reads themselves and never
-request one from you (section 6).
+The standalone lane and a retirement also need a read of the Coordinator thread of every other active Project Group in this repository, because an idle
+one is in no listing of active threads. A host without the CLI gets one request for each. A settlement makes the same reads itself and never requests one
+from you (section 6).
 
 An idle thread that no record names cannot be found by these reads. Say so when you report that nobody uses the worktree.
 
@@ -200,8 +200,8 @@ and a branch is deleted only at the exact expected commit.
 
 **Active Coordinators.** All three flows look for a Coordinator of an active group in the worktree or in a folder inside of it, for the plan and again before each
 target. An answer of the host that shows one there keeps all targets with `protected_checkout`. The flows differ only without a usable answer: the
-standalone lane keeps all targets with `evidence_unreadable`, while a settlement and a retirement go on. **So in these two an idle Coordinator that the
-host does not show is not protected.** A retirement leaves its own Coordinator out, whose checkout is protected in another way.
+standalone lane and a retirement keep all targets with `evidence_unreadable`, while a settlement goes on. **So in a settlement an idle Coordinator that
+the host does not show is not protected.** A retirement leaves its own Coordinator out, whose checkout is protected in another way.
 
 **A partial removal.** When Git could not delete the worktree completely, its row is `removal_incomplete` and the local branch stays with
 `worktree_retained`. The branch on `origin` can still go. A registration that Git does not list or that is not readable counts as a part that is left.
