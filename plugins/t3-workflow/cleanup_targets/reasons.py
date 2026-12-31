@@ -84,11 +84,10 @@ class Findings:
                 row = ("worktree_retained", f"the worktree stays: {code}")
             self._found[target].append((len(scope) != len(ALL), row))
 
-    def codes(self, target):
-        return {code for _is_partial, (code, _detail) in self._found[target]}
+    def all(self, target):
+        """[(code, detail)]. A shared reason goes first, because it says more than one about this target alone."""
+        return [row for _is_partial, row in sorted(self._found[target], key=lambda pair: pair[0])]
 
     def of(self, target):
-        """(code, detail), or None when nothing speaks against the target. A shared reason goes first, because it says
-        more than one about this target alone."""
-        rows = sorted(self._found[target], key=lambda pair: pair[0])
-        return rows[0][1] if rows else None
+        """The first (code, detail), or None when nothing speaks against the target."""
+        return next(iter(self.all(target)), None)

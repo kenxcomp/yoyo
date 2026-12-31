@@ -7,9 +7,9 @@ from unittest.mock import patch
 
 from retirement_support import CLI, LEAD, TASK, WORKER
 from sidebar_support import REMOTE
-from test_cleanup_targets_unit import HOSTED
+from test_cleanup_targets_unit import HOSTED, late_group
 from test_retirement_unit import RunFixture
-from cleanup_targets import choice, claims, commands, execute as executor, journal, mutations, remote, usage
+from cleanup_targets import choice, claims, commands, execute as executor, journal, mutations, observe, remote, usage
 from cleanup_targets.store import Store
 from communication import groups
 from policy import cleanup_preferences
@@ -138,6 +138,17 @@ class TargetsRun(RunFixture):
         return (self.path.exists(), bool(self.git("for-each-ref", f"refs/heads/{branch}")),
                 bool(self.git("for-each-ref", f"refs/heads/{branch}", at=self.bare)))
 
+    def lead(self, folder=None):
+        """Another active group. Without a folder the host gives no answer for its Coordinator."""
+        self.git("branch", "next", "main")
+        groups.bootstrap(self.repo, target_ref="refs/heads/next", lead_thread="another-lead", project="p", inherit_prefs=False)
+        if folder:
+            self.lead_works_in(folder)
+
+    def lead_works_in(self, folder):
+        (self.threads / "another-lead.json").write_text(json.dumps({"thread": {
+            **self.host.read(LEAD)["thread"], "threadId": "another-lead", "worktreePath": str(folder)}}))
+
     def interrupted(self, action):
         """The executor ends directly after Git has removed the worktree."""
         real, directory = mutations.run, self.execution_evidence(action)
@@ -220,6 +231,30 @@ class Planned(TargetsRun):
         groups.bootstrap(self.repo, target_ref=f"refs/heads/feat/{TASK}", lead_thread="another-lead", project="p",
                          inherit_prefs=False)
         self.assertEqual(self.reasons(), ["protected_branch"] * 3)
+
+    def test_another_coordinator_in_the_worktree_keeps_it(self):
+        self.grouped()
+        self.lead()
+        self.assertEqual(self.reasons(), [None] * 3)            # No answer protects nothing.
+        for folder, reason in ((self.repo, None), (self.path, "protected_checkout"), (self.path / "sub", "protected_checkout")):
+            with self.subTest(folder=folder):
+                self.lead_works_in(folder)
+                self.assertEqual(self.reasons(), [reason] * 3)
+        self.assertFalse([row for row in self.preflight()["evidenceNeeded"] if row.get("subject") == "another-lead"])
+
+    def test_a_workflow_that_starts_during_the_reads_of_the_host(self):
+        self.grouped()
+        self.lead(self.repo)
+        self.git("branch", "later", "main")
+        real, seen = observe.live_thread, []
+
+        def look(name):
+            seen.append(name)
+            groups.bootstrap(self.repo, target_ref="refs/heads/later", lead_thread="late", project="p", inherit_prefs=False)
+            return real(name)
+        with patch.object(observe, "live_thread", look), patch.object(claims, "running", late_group):
+            self.assertEqual(self.reasons(), ["owned_by_workflow"] * 3)
+        self.assertEqual(seen, ["another-lead", "late"])        # The own Coordinator is bound in another way.
 
     def test_what_changes_the_digest(self):
         self.grouped()
@@ -436,6 +471,70 @@ class Executed(TargetsRun):
         self.assertEqual(stopped.exception.reason, "archive_unproven")
 
 
+class PartialRemovals(TargetsRun):
+    """A worktree that Git could not delete completely is a result of the plan in this run, and a blocker of the next one."""
+
+    def without_pointer(self, argv, **options):
+        if "remove" not in argv:
+            return self.run_git(argv, **options)
+        (self.path / ".git").unlink()
+        return 255
+
+    def reclaimed_in_part(self):
+        action, self.run_git = self.until("reclaim-targets"), mutations.run
+        with patch.object(mutations, "run", self.without_pointer):
+            return [(row["status"], row["reason"]) for row in self.reclaim(action)["rows"]]
+
+    def blockers(self):
+        return {(row["code"], row["subject"]) for row in self.preflight()["blockers"]}
+
+    def test_the_run_goes_on_and_its_summary_shows_it(self):
+        self.grouped()
+        self.assertEqual(self.reclaimed_in_part(), [
+            ("retained", "removal_incomplete"), ("retained", "worktree_retained"), ("deleted", None)])
+        answer = self.next("ok")
+        self.assertEqual((answer["action"] or {}).get("step"), "close-group", answer)
+        self.assertIn(("worktree_foreign", WORKER), self.blockers())
+        self.assertEqual(self.perform(answer["action"]), "ok")
+        _steps, answer = self.drive(until="deliver-summary")
+        self.assertEqual([(row["status"], row["reason"]) for row in answer["summary"]["targets"]], [
+            ("retained", "removal_incomplete"), ("retained", "worktree_retained"), ("deleted", None)])
+
+    def test_the_proof_of_a_direct_worker_holds(self):
+        self.path = self.version1(state=True)
+        self.assertEqual(self.reclaimed_in_part(), [
+            ("retained", "removal_incomplete"), ("retained", "worktree_retained"), ("deleted", None)])
+        answer = self.next("ok")
+        self.assertEqual(answer["state"], "action", answer)
+
+    def test_a_folder_that_git_cannot_delete(self):
+        """The real failure: Git ends the registration, and leaves a folder with its pointer."""
+        if os.geteuid() == 0:
+            self.skipTest("root can delete everything")
+        self.grouped()
+        folder = self.path / "fixed"
+        folder.mkdir()
+        (folder / "file").write_text("text")
+        self.git("add", "fixed", at=self.path)
+        self.git("commit", "-qm", "Add a folder", at=self.path)
+        self.git("merge", "-q", "--no-ff", "-m", "Merge", f"feat/{TASK}")
+        self.git("push", "-q", self.bare, "main", f"feat/{TASK}")
+        self.choose(flags("worktree"))
+        action = self.until("reclaim-targets")
+        folder.chmod(0o555)
+        self.addCleanup(lambda: folder.exists() and folder.chmod(0o755))
+        self.assertEqual(self.reclaim(action)["rows"][0]["reason"], "removal_incomplete")
+        self.assertTrue((self.path / ".git").exists())
+        self.assertEqual((self.next("ok")["action"] or {}).get("step"), "close-group")
+        self.assertIn(("worktree_foreign", WORKER), self.blockers())
+
+    def test_another_repository_in_its_place_ends_the_confirmation(self):
+        self.grouped()
+        self.reclaimed_in_part()
+        self.git("init", "-q", self.path)
+        self.assertEqual(self.next("ok")["reason"], "confirmation_void")
+
+
 class Transitions(TargetsRun):
     def test_a_failed_observation_keeps_the_targets_and_the_run_goes_on(self):
         self.grouped()
@@ -446,6 +545,22 @@ class Transitions(TargetsRun):
         self.assertEqual({row["reason"] for row in rows}, {"worktree_in_use"})
         self.assertEqual(self.refs(), (True, True, True))
         self.assertEqual(self.next("ok")["action"]["step"], "close-group")
+
+    def test_a_lead_that_gives_no_answer_any_more_changes_nothing_in_next(self):
+        """The rows of the executor decide about the Coordinators of now."""
+        self.grouped()
+        self.lead(self.repo)
+        action = self.until("reclaim-targets")
+        self.shim("t3", "exit 1")
+        with patch.object(observe, "live_thread", side_effect=AssertionError("`next` must not ask the host")):
+            self.later()
+            answer = self.next()
+        self.assertEqual((answer["action"] or {}).get("step"), "reclaim-targets", answer)
+        self.shim("t3", f'exec cat "{self.threads}/$3.json"')
+        self.lead_works_in(self.path / "sub")
+        self.assertNotEqual(answer["action"]["id"], action["id"])
+        self.assertEqual({row["reason"] for row in self.reclaim(answer["action"])["rows"]}, {"protected_checkout"})
+        self.assertEqual(self.refs(), (True, True, True))
 
     def assert_ends_the_confirmation(self, reason, change):
         self.grouped()

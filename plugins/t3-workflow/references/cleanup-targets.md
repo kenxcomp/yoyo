@@ -100,7 +100,8 @@ without a usable result the affected targets are kept with `evidence_unreadable`
 contains thread contents.
 
 The standalone lane also needs a read of the Coordinator thread of every active Project Group in this repository, because an idle one is
-in no listing of active threads. A host without the CLI gets one request for each.
+in no listing of active threads. A host without the CLI gets one request for each. A settlement and a retirement make the same reads themselves and never
+request one from you (section 6).
 
 An idle thread that no record names cannot be found by these reads. Say so when you report that nobody uses the worktree.
 
@@ -117,7 +118,7 @@ python3 -B "$T3CT" prepare --worktree "$WORKTREE" --thread "$T" --choice "$CHOIC
 - `conditional` means: deleted only if what `detail` names has happened, and kept otherwise. For the worktree and the branch on `origin` the task
   cleanup must have cleared the named files. The local branch goes only after the worktree. The reasons are:
   - `untracked_changes`: untracked files, for example a scratch file, are the only obstacle. They keep all three targets, so each selected
-    target is conditional.
+    target is conditional. With another obstacle that the task cleanup does not clear, for example a Git lock, the row is `keep` and names that one.
   - `ignored_files_present`: the worktree holds ignored files with no identical copy in the main checkout. The row on `origin` does not depend on them.
   - `worktree_retained`: only on the local branch, when the worktree is conditional for ignored files.
 
@@ -151,9 +152,9 @@ For a retirement, the action `reclaim-targets` holds this command in `argv`. Rep
 Start `run` and `resume` outside of the worktree that may be deleted. The main checkout is the usual place. `audited` works inside of it too.
 
 **Audited.** `prepare` runs before the internal cleanup of a standalone operation, so the operation alone does not prove that this cleanup has ended. Run
-`audited` after the complete internal cleanup and its final audit, and before `run`. Do it always. It is required for a worktree without a workflow
-state, and harmless for one with a state, whose stage and gates are checked anyway. It answers `{"status": "audited", "operationId": …}`, and a repetition
-changes nothing. It answers `refused` with `operation_unknown` when there is no such open standalone operation, with `subject_unknown` when the prepared
+`audited` after the complete internal cleanup and its final audit, and before `run`. Every operation that has a target selected requires it, also one for
+a worktree with a workflow state: the stage `cleaned-up` can come from an earlier cleanup. The stage, the gates and the resources are checked in addition.
+It answers `{"status": "audited", "operationId": …}`, and a repetition changes nothing. It answers `refused` with `operation_unknown` when there is no such open standalone operation, with `subject_unknown` when the prepared
 worktree is not there any more, and `busy` while a `run` works on the operation. A new `prepare` starts without this record.
 
 | Answer | Do |
@@ -171,8 +172,9 @@ not proven that this operation removed it.
 open settlement or standalone operation from the main checkout. It needs neither the worktree nor a new selection, decides finished targets never again
 and never changes the record of the group. A retirement is continued with `next` instead.
 
-`run` and `resume` of a standalone operation both answer `audit_not_recorded` and change nothing while the worktree is there without a workflow state and
-`audited` has not run. An operation with nothing selected needs no audit. Never run `audited` only to get past this answer.
+`run` and `resume` of a standalone operation both answer `audit_not_recorded` and change nothing while `audited` has not run and the worktree is there
+without a workflow state or with the stage `cleaned-up`. With another stage or an unreadable state they keep every target with `cleanup_unfinished` or
+`evidence_unreadable`, and the operation is over. An operation with nothing selected needs no audit. Never run `audited` only to get past this answer.
 
 Never edit or delete a file of that folder.
 
@@ -186,7 +188,7 @@ and a branch is deleted only at the exact expected commit.
 | All three | `merge_unproven`, `pr_open`, `commits_after_merge` | Merge or close the work first |
 | All three | `tracked_changes`, `untracked_changes`, `index_visibility_unknown`, `git_operation_active` | Commit or discard the changes, or end the merge, rebase or bisect |
 | All three | `cleanup_unfinished`, `resource_open`, `archive_unproven` | Finish the task cleanup, the open resource or the archive |
-| All three | `protected_branch`, `default_branch_unproven`, `protected_checkout`, `foreign_repository`, `ownership_unproven`, `owned_by_workflow` | Nothing: the target is protected, or its owner is not proven. The target branch of an active Project Group is protected, and in the standalone lane also the checkout of an active Coordinator |
+| All three | `protected_branch`, `default_branch_unproven`, `protected_checkout`, `foreign_repository`, `ownership_unproven`, `owned_by_workflow` | Nothing: the target is protected, or its owner is not proven. The target branch of an active Project Group is protected, and so is a worktree in which an active Coordinator works |
 | All three | `branch_checked_out`, `local_tip_moved`, `remote_tip_moved`, `confirmed_facts_changed` | Look at the new commits or the other checkout, then select again |
 | All three | `worktree_in_use` | End the named processes or threads, then start again |
 | All three | `remote_unreachable`, `remote_destination_ambiguous`, `evidence_unreadable` | Restore the access. `detail` names `git fetch` when a commit is missing locally |
@@ -194,7 +196,15 @@ and a branch is deleted only at the exact expected commit.
 | Worktree and local branch | `ignored_files_present`, `worktree_locked`, `removal_incomplete` | Look at the named files, the lock or the rest of the folder |
 | Local branch | `worktree_retained` | The branch is still checked out in the kept worktree |
 | Remote branch | `pr_base_open`, `remote_rejected` | An open PR uses the branch as its base, or the server refused |
-| That target | `not_selected`, `no_origin`, `already_absent` | Nothing |
+| That target | `not_selected`, `no_origin`, `already_absent` | Nothing. A branch that `origin` does not have is `already_absent` also when another reason keeps the rest |
+
+**Active Coordinators.** All three flows look for a Coordinator of an active group in the worktree or in a folder inside of it, for the plan and again before each
+target. An answer of the host that shows one there keeps all targets with `protected_checkout`. The flows differ only without a usable answer: the
+standalone lane keeps all targets with `evidence_unreadable`, while a settlement and a retirement go on. **So in these two an idle Coordinator that the
+host does not show is not protected.** A retirement leaves its own Coordinator out, whose checkout is protected in another way.
+
+**A partial removal.** When Git could not delete the worktree completely, its row is `removal_incomplete` and the local branch stays with
+`worktree_retained`. The branch on `origin` can still go. A registration that Git does not list or that is not readable counts as a part that is left.
 
 After a deletion on `origin` the local tracking ref can remain. `git fetch --prune` removes it.
 
@@ -205,8 +215,7 @@ A deleted worktree cannot be restored. A deleted branch can be created again fro
 **Standalone.** `prompt --worktree`, `choose` when asked, `observe` and `prepare` before the internal cleanup, then the internal cleanup with its audit, `audited`,
 and `run --operation` as the last command of the session from `mainRoot`. Never record `audited` before the audit is complete, also not after an interruption.
 A worktree of an unsettled group task or of a Worker of an active retirement is kept with `owned_by_workflow`, and one in which the Coordinator of an active
-group works with `protected_checkout`. If the host gives no usable answer about such a Coordinator, all targets are kept with `evidence_unreadable`. One whose thread
-is deleted or has no worktree protects nothing.
+group works with `protected_checkout` (section 6). A Coordinator whose thread is deleted or has no worktree protects nothing.
 
 **Settlement.** The Main Window runs `prompt`, `choose`, `observe` and `plan`, shows the rows, and puts the returned `cleanupTargets` unchanged into the payload of
 `task.settle`. `group submit` checks it and freezes it. After the settlement and the verified archive, the Dispatcher runs `observe` and

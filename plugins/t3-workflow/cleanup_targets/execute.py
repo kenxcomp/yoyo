@@ -13,8 +13,9 @@ from policy.cleanup_preferences import TARGETS
 from retirement import gitfacts
 
 from . import claims, facts as local, journal, mutations, observe, planning, remote, usage
-from .eligibility import GONE, PARTIAL, PRESENT, Case, Subject, examine, guard, some
-from .entries import Refused
+from .eligibility import Case, Subject, examine, guard, some
+from .entries import CLEANED, Refused
+from .facts import GONE, PARTIAL, PRESENT
 from .journal import ATTEMPTING, DELETED, EXECUTOR, TERMINAL, UNKNOWN
 from .reasons import ALL, LOCAL_BRANCH, REMOTE_BRANCH, TABLE, WORKTREE
 from .store import Damaged
@@ -50,19 +51,7 @@ class _Run:
 
     # ---- what is there now ----
     def _tree(self):
-        return tree_left(self.main, self.path)
-
-    def _attempted_tree(self):
-        """(the state of the checkout after an attempt, whether it is another one)."""
-        state = self._tree()
-        if state == PRESENT and local.is_missing(Path(self.path) / ".git"):
-            state = PARTIAL
-        if state != PRESENT:
-            return state, False
-        # Nothing else proves a removal. The user can have deleted other files, and a pointer that is damaged or not
-        # readable says nothing. So the checkout is examined completely again, and what is not readable retains it.
-        found = local.registration_of(local.Repository.load(self.main), self.path)
-        return PRESENT, found not in (None, self.record["identity"]["registration"])
+        return tree_of(self.record["identity"])
 
     def _bound(self):
         return {"registration": self.record["identity"]["registration"], "ignored": self.record["ignored"],
@@ -100,10 +89,11 @@ class _Run:
         return True
 
     def _read_worktree(self, done, tried):
-        state, is_other = self._attempted_tree()
+        state, bound = self._tree(), self.record["identity"]["registration"]
         if state == GONE:
             return self._gone(WORKTREE, done, "the folder and its registration are gone")
-        if is_other or done and state == PRESENT:
+        if state == PRESENT and (done or local.registration_of(local.Repository.load(self.main), self.path) not in (
+                None, bound)):
             self._finish(WORKTREE, "confirmed_facts_changed", "the worktree was added again after the attempt")
         elif state == PARTIAL:
             self._finish(WORKTREE, "removal_incomplete", f"only a part of {self.path} or its registration is left")
@@ -155,18 +145,21 @@ class _Run:
     def _absent(self, target):
         """Write the row of a target that is gone without an attempt of this operation."""
         if target == REMOTE_BRANCH:
-            destination, origin = self._probe()
-            if destination is None and self.record["origin"] is None:
-                self._finish(target, "no_origin", TABLE["no_origin"].text)
-            elif (self._is_bound(destination) and isinstance(origin, remote.Origin)
-                  and origin.tip(self.branch) is None):
-                self._finish(target, "already_absent", f"origin has no such branch. If there is one, {STALE_REF}")
-            else:
+            if self.record["origin"] is not None or planning.destination(self.network, self.main) is not None:
                 return False
+            self._finish(target, "no_origin", TABLE["no_origin"].text)
             return True
         if self._tree() != GONE if target == WORKTREE else local.has_ref(self.main, self.branch):
             return False
         self._finish(target, *self.entry.absent(target))
+        return True
+
+    def _absent_on_origin(self):
+        """Write the row of a branch that the bound origin does not have."""
+        destination, origin = self._probe()
+        if not self._is_bound(destination) or not isinstance(origin, remote.Origin) or origin.tip(self.branch):
+            return False
+        self._finish(REMOTE_BRANCH, "already_absent", f"origin has no such branch. If there is one, {STALE_REF}")
         return True
 
     def _shared(self):
@@ -195,62 +188,65 @@ class _Run:
     def _unanswered(self):
         return some([f"{kind} {name}" for kind, name in self.facts.unknown(self.need)])
 
-    def _threads(self, state):
-        """(the threads of the workflow, those without an answer), read again when the host answers. One that leads a group
-        since the evidence was collected has no saved answer."""
-        self.entry.refresh()
-        found, silent = {}, []
-        for name in (*self.entry.threads, *(self.entry.leads if state != GONE else ())):
-            is_known, thread = observe.live_thread(name)
-            if is_known or name in self.facts.threads:
-                found[name] = thread if is_known else self.facts.threads[name]
-            else:
-                silent.append(name)
-        return found, silent
+    def _thread(self, name):
+        """(whether the thread is known, the thread), read again when the host answers."""
+        is_known, thread = observe.live_thread(name)
+        return (True, thread) if is_known else (name in self.facts.threads, self.facts.threads.get(name))
 
-    def _workflow(self, found, repository):
-        """The steps before the deletion and the owners of the checkout. After its removal the journal stands for them."""
-        path, common = self.path, repository.common
-        owner = claims.running(claims.load(self.main), path, **self.entry.exempt)
+    def _owner(self, found):
+        owner = claims.running(claims.load(self.main), self.path, **self.entry.exempt)
         if owner:
             found.add("owned_by_workflow", owner)
+
+    def _resources(self, found, common):
+        opened = local.registered_resources(common, self.path)
+        if opened:
+            found.add("resource_open", some(opened))
+
+    def _workflow(self, found, repository):
+        """What the checkout itself says about the steps before the deletion."""
+        path, common = self.path, repository.common
         state = gitfacts.workflow_state(path, common)
         if state:
-            if state["stage"] != "cleaned-up":
+            if state["stage"] != CLEANED:
                 found.add("cleanup_unfinished", f"the stage of the workflow is {state['stage']}")
             for reason in gitfacts.stage_gate(path)[:1]:
                 found.add("cleanup_unfinished", reason)
             left = gitfacts.leftovers(path, self.branch, gitfacts.read_tree(path, common, repository.registered, state))
             if left:
                 found.add("resource_open", some(left))
-        elif self.record["entry"] == journal.STANDALONE and not self.record.get("auditedAt"):
-            # The claim has seen a state, and it is gone now.
-            found.add("cleanup_unfinished", "no workflow state and no recorded audit prove the end of the task cleanup")
-        opened = local.registered_resources(common, path)
-        if opened:
-            found.add("resource_open", some(opened))
 
     def _examine(self, target):
         """(findings, observed commits, how much of the checkout is left), with everything read again."""
         deadline, attempted = time.monotonic() + self.entry.wait_seconds, "acknowledged" in self._row(WORKTREE)
-        # A part of a checkout tells nothing. Only the checks before an attempt can speak for it.
-        state = self._attempted_tree()[0] if attempted else GONE if self._tree() == GONE else PRESENT
         while True:
-            repository = local.Repository.load(self.main)
+            # The answers of others can take minutes, so everything on this machine is read after them.
             destination, origin = self._probe()
-            threads, silent = self._threads(state)
+            threads = {name: thread for name in self.entry.threads for is_known, thread in [self._thread(name)] if is_known}
+            answers = self.entry.coordinators.ask(self._thread) if self._tree() != GONE else {}
+            repository, state = local.Repository.load(self.main), self._tree()
+            if state == PARTIAL and not attempted:
+                # A part of a checkout tells nothing. Only the checks before an attempt can speak for it.
+                state = PRESENT
+            protected, silent = self.entry.coordinators.judge(self.path, answers) if state != GONE else ((), ())
             result = examine(Case(repository, self.subject, destination, origin,
-                                  self.facts.pull_requests.get(self.branch), self.entry.protected(threads), self._bound(),
-                                  state))
+                                  self.facts.pull_requests.get(self.branch), (*self.entry.protected, *protected),
+                                  self._bound(), state))
             found = result.findings
             if silent:
                 found.add("evidence_unreadable", f"no usable answer for the Coordinator {some(silent)}")
             guard(found, lambda: self.entry.prove(found, threads))
+            if state != GONE:
+                guard(found, lambda: self._owner(found))
+                guard(found, lambda: self._resources(found, repository.common))
             if state == PRESENT:
                 guard(found, lambda: self._workflow(found, repository))
                 guard(found, lambda: self._used_by_threads(found, threads))
             elif state == GONE and not attempted:
                 self.entry.prove_absence(found)
+            if self.record["entry"] == journal.STANDALONE and not self.record.get("auditedAt"):
+                # The claim lets a state pass that contradicts the end of the cleanup, and it can change since then.
+                found.add("cleanup_unfinished", "no audit of this operation proves the end of the task cleanup")
             if found.of(target) or state != PRESENT:
                 return result, state, destination
             is_free = self._is_free(found, deadline)
@@ -339,11 +335,16 @@ class _Run:
                 continue
             if row["status"] == ATTEMPTING and self._read_back(target, tried=False):
                 continue
-            reason = self._shared() or self.entry.unready()
+            is_new = row["status"] != ATTEMPTING
+            reason = self.entry.unready()
+            if not reason and target == REMOTE_BRANCH and is_new and self._absent_on_origin():
+                # Nothing is left to keep, whatever has kept an earlier target.
+                continue
+            reason = reason or self._shared()
             if reason:
                 self._finish(target, *reason)
                 continue
-            if row["status"] != ATTEMPTING and self._absent(target):
+            if is_new and self._absent(target):
                 continue
             missing = self._missing()
             if missing:
@@ -355,25 +356,20 @@ class _Run:
         return []
 
 
-def tree_left(main, path):
-    """How much of the checkout at `path` is left. Another one at the same path counts as present, and so does everything
-    that is not proven to be missing."""
-    repository = local.Repository.load(main)
-    # Git does not list a registration that it cannot read, and a pointer can be damaged at the same time.
-    listed = path in repository.registered or not local.is_missing(Path(path) / ".git")
-    exists = not local.is_missing(path)
-    return PRESENT if listed and exists else PARTIAL if listed or exists else GONE
+def tree_of(identity):
+    """How much is left now of the checkout that an operation has bound."""
+    return local.tree_left(local.Repository.load(identity["mainRoot"]), identity["worktreePath"], identity["registration"])
 
 
 def need_of(record, entry, network):
     """The host evidence that a run of this operation needs. The executor observes origin itself, and nobody uses or leads
     from a worktree that is gone."""
     identity = record["identity"]
-    is_there = tree_left(identity["mainRoot"], identity["worktreePath"]) != GONE
+    is_there = tree_of(identity) != GONE
     found = planning.destination(network, identity["mainRoot"])
     branches = (identity["taskBranch"],) if identity["taskBranch"] else ()
     return observe.Need(("run",), branches, found if isinstance(found, remote.Destination) else None,
-                        threads=(*entry.threads, *(entry.leads if is_there else ())), usage=is_there)
+                        threads=(*entry.threads, *(entry.coordinators.evidence if is_there else ())), usage=is_there)
 
 
 def _answer(status, record, **fields):

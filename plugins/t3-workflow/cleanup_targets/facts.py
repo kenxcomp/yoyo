@@ -15,6 +15,8 @@ HEADS = "refs/heads/"
 OPERATIONS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer")
 _CHUNK = 1024 * 1024
 PROBE_SECONDS = 20
+# How much of a task checkout is left.
+PRESENT, PARTIAL, GONE = "present", "partial", "gone"
 
 
 class Unreadable(ValueError):
@@ -89,19 +91,27 @@ def _held_branches(directory):
     return {name.removeprefix(HEADS) for name in (*head, *paused, *bisected, *updated) if name.startswith(HEADS)}
 
 
-def _private_directories(common):
-    """(private directory, path of its worktree) of every checkout, also of one whose folder is gone."""
-    yield common, None
+def _registrations(common):
+    """The private directory of every linked worktree, also of one that Git does not list."""
     folder = common / "worktrees"
-    if _exists(folder):
-        try:
-            names = sorted(os.listdir(folder))
-        except OSError as exc:
-            raise Unreadable(f"the worktree registrations are not readable: {type(exc).__name__}") from None
-        for name in names:
-            pointer = _lines(folder / name / "gitdir")
-            if pointer:
-                yield folder / name, os.path.realpath(os.path.dirname(folder / name / pointer[0]))
+    try:
+        return [folder / name for name in sorted(os.listdir(folder))] if _exists(folder) else []
+    except OSError as exc:
+        raise Unreadable(f"the worktree registrations are not readable: {type(exc).__name__}") from None
+
+
+def _registered_path(directory):
+    """The worktree of a registration, or None when its `gitdir` names none."""
+    pointer = _lines(directory / "gitdir")
+    return os.path.realpath(os.path.dirname(directory / pointer[0])) if pointer and pointer[0] else None
+
+
+def _private_directories(common):
+    """(private directory, path of its worktree) of every checkout, also of one whose folder is gone. A registration that
+    names no worktree stands for itself, because it can still hold a branch."""
+    yield common, None
+    for directory in _registrations(common):
+        yield directory, _registered_path(directory) or str(directory)
 
 
 def holders(repository, branch, path):
@@ -133,6 +143,47 @@ def registration_of(repository, path):
         return registration(directory) if directory else None
     except Unreadable:
         return None
+
+
+def _is_bound(directory, path, bound):
+    """Whether this can be the registration with the identity `bound`. Without one its path decides."""
+    try:
+        return registration(directory) == bound if bound else _registered_path(directory) in (path, None)
+    except Unreadable:
+        # One that another process has just removed is no damaged one.
+        return not is_missing(directory)
+
+
+def is_registered(common, path, bound):
+    """Whether the bound registration is left, listed by Git or not. An error counts as a yes."""
+    try:
+        return any(_is_bound(directory, path, bound) for directory in _registrations(common))
+    except Unreadable:
+        return True
+
+
+def tree_left(repository, path, bound):
+    """How much is left of the checkout at `path` with the registration `bound`. The one place that decides it.
+
+    Only what is proven to be missing counts as removed. Another checkout at the same path and every damage are PRESENT, so
+    that the complete checks decide about them."""
+    if is_missing(path):
+        # Git does not list a registration that it cannot read, and that one still holds its branch.
+        is_left = path in repository.registered or is_registered(repository.common, path, bound)
+        return PARTIAL if is_left else GONE
+    return PARTIAL if is_missing(Path(path) / ".git") else PRESENT
+
+
+def leads_nowhere(path, common):
+    """Whether the pointer at `path` names a registration of this repository that is gone for certain."""
+    try:
+        lines = _lines(Path(path) / ".git")
+    except Unreadable:
+        return False
+    if len(lines) != 1 or not lines[0].startswith("gitdir: "):
+        return False
+    directory = Path(os.path.realpath(Path(path) / lines[0].removeprefix("gitdir: ")))
+    return directory.parent == common / "worktrees" and is_missing(directory)
 
 
 def unfinished_operation(directory):

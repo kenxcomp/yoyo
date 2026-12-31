@@ -1,9 +1,12 @@
 """The rows that a user sees before anything is deleted, one for each target."""
+from typing import NamedTuple
+
 from policy.cleanup_preferences import TARGETS
 from retirement import gitfacts
 
 from . import facts as local, observe, remote
-from .eligibility import GONE, Case, Subject, examine, some
+from .eligibility import Case, Subject, examine, some
+from .facts import GONE
 from .reasons import LOCAL_BRANCH, REMOTE_BRANCH, TABLE, WORKTREE
 
 DELETE, CONDITIONAL, KEEP = "delete", "conditional", "keep"
@@ -88,13 +91,20 @@ def _keep(target, subject, result, code, detail=None, inventory=None):
     return row(target, subject, result.observed[target], KEEP, code, detail or TABLE[code].text, inventory)
 
 
-def _obstacle(target, result, clears_untracked):
-    """(what keeps the target, the untracked files that keep it only until the task cleanup has cleared them). At most one
-    of the two is there."""
-    found = result.findings.of(target)
-    if clears_untracked and result.findings.codes(target) == {CLEARED}:
-        return None, found[1]
-    return found, None
+class Obstacles(NamedTuple):
+    """What speaks against one target: the first reason that stays, and the files that the task cleanup can clear."""
+    hard: tuple             # (code, detail), or None
+    untracked: str          # names, or None
+    ignored: str            # names, or an empty text
+
+
+def _split(target, result, clears_untracked):
+    """The one place that tells a hard obstacle from a clearable one. Every row is derived from it."""
+    found = result.findings.all(target)
+    untracked = [detail for code, detail in found if clears_untracked and code == CLEARED]
+    hard = [row for row in found if not (untracked and row[0] == CLEARED)]
+    return Obstacles(next(iter(hard), None), next(iter(untracked), None),
+                     some(result.inventory.unknown) if target == WORKTREE else "")
 
 
 def _if_cleared(target, subject, result, code, names, inventory=None):
@@ -102,56 +112,47 @@ def _if_cleared(target, subject, result, code, names, inventory=None):
                f"deleted only if the task cleanup has cleared {names}, kept otherwise", inventory)
 
 
-def _after_worktree(subject, result, code):
-    """The worktree can stay for more files than the ones that keep the branch."""
-    return row(LOCAL_BRANCH, subject, result.observed[LOCAL_BRANCH], CONDITIONAL, code,
-               "deleted only after the worktree, kept otherwise")
-
-
-def _worktree(subject, result, _flags, _above, case, clears_untracked):
+def _worktree(subject, result, obstacles, _flags, _above, case):
     if case.tree == GONE:
         return _keep(WORKTREE, subject, result, "already_absent")
-    found, untracked = _obstacle(WORKTREE, result, clears_untracked)
-    if found:
+    hard, untracked, ignored = obstacles
+    if hard:
         # The user can remove the obstacle before the run, and then the worktree goes with these files.
-        return _keep(WORKTREE, subject, result, *found, result.inventory)
-    unknown = some(result.inventory.unknown)
+        return _keep(WORKTREE, subject, result, *hard, result.inventory)
     if untracked:
-        names = f"{untracked} and the ignored {unknown}" if unknown else untracked
+        names = f"{untracked} and the ignored {ignored}" if ignored else untracked
         return _if_cleared(WORKTREE, subject, result, CLEARED, names, result.inventory)
-    if unknown:
-        return _if_cleared(WORKTREE, subject, result, "ignored_files_present", unknown, result.inventory)
+    if ignored:
+        return _if_cleared(WORKTREE, subject, result, "ignored_files_present", ignored, result.inventory)
     return row(WORKTREE, subject, result.observed[WORKTREE], DELETE, None, READY, result.inventory)
 
 
-def _local(subject, result, flags, above, case, clears_untracked):
+def _local(subject, result, obstacles, flags, above, case):
     observed = result.observed[LOCAL_BRANCH]
-    found, untracked = _obstacle(LOCAL_BRANCH, result, clears_untracked)
-    if found:
-        return _keep(LOCAL_BRANCH, subject, result, *found)
+    if obstacles.hard:
+        return _keep(LOCAL_BRANCH, subject, result, *obstacles.hard)
     if observed is None:
         return _keep(LOCAL_BRANCH, subject, result, "already_absent")
-    if case.tree == GONE:
-        return row(LOCAL_BRANCH, subject, observed, DELETE, None, READY)
-    if not flags[WORKTREE] or above["disposition"] == KEEP:
-        return _keep(LOCAL_BRANCH, subject, result, "worktree_retained")
-    if untracked:
-        return _after_worktree(subject, result, CLEARED)
-    if above["disposition"] == CONDITIONAL:
-        return _after_worktree(subject, result, "worktree_retained")
+    if case.tree != GONE:
+        # The worktree can stay for more files than the ones that keep the branch, so its row decides.
+        if not flags[WORKTREE] or above["disposition"] == KEEP:
+            return _keep(LOCAL_BRANCH, subject, result, "worktree_retained")
+        if above["disposition"] == CONDITIONAL:
+            return row(LOCAL_BRANCH, subject, observed, CONDITIONAL,
+                       CLEARED if above["reason"] == CLEARED else "worktree_retained",
+                       "deleted only after the worktree, kept otherwise")
     return row(LOCAL_BRANCH, subject, observed, DELETE, None, READY)
 
 
-def _remote(subject, result, _flags, _above, case, clears_untracked):
+def _remote(subject, result, obstacles, _flags, _above, case):
     if case.destination is None:
         return _keep(REMOTE_BRANCH, subject, result, "no_origin")
     if isinstance(case.origin, remote.Origin) and result.observed[REMOTE_BRANCH] is None:
         return _keep(REMOTE_BRANCH, subject, result, "already_absent")
-    found, untracked = _obstacle(REMOTE_BRANCH, result, clears_untracked)
-    if found:
-        return _keep(REMOTE_BRANCH, subject, result, *found)
-    if untracked:
-        return _if_cleared(REMOTE_BRANCH, subject, result, CLEARED, untracked)
+    if obstacles.hard:
+        return _keep(REMOTE_BRANCH, subject, result, *obstacles.hard)
+    if obstacles.untracked:
+        return _if_cleared(REMOTE_BRANCH, subject, result, CLEARED, obstacles.untracked)
     return row(REMOTE_BRANCH, subject, result.observed[REMOTE_BRANCH], DELETE, None, READY)
 
 
@@ -170,7 +171,7 @@ def rows(case, flags, *, clears_untracked):
         if not is_selected and not (target == WORKTREE and case.tree == GONE):
             found.append(_keep(target, case.subject, result, "not_selected"))
         else:
-            found.append(_ROWS[target](case.subject, result, flags, found[0] if found else None, case,
-                                       clears_untracked))
+            found.append(_ROWS[target](case.subject, result, _split(target, result, clears_untracked), flags,
+                                       found[0] if found else None, case))
     # An operation may only delete what the user has seen, so it binds the files of the row.
     return found, local.Inventory(**found[0]["inventory"])

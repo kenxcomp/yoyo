@@ -57,7 +57,9 @@ def shown(record):
 
 def has_attempt(record):
     """Whether this operation may have changed something."""
-    return any(row["status"] in (ATTEMPTING, DELETED) or row["attribution"] for row in record["targets"])
+    # A row keeps `acknowledged` of its attempt for good, also one that ends as retained.
+    return any(row["status"] in (ATTEMPTING, DELETED) or row["attribution"] or "acknowledged" in row
+               for row in record["targets"])
 
 
 # ---- processes ----

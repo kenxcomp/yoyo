@@ -131,6 +131,8 @@ class Run:
         self.answer = step and step["answer"]
 
     def _load(self):
+        # It explains worktrees that a step has removed, so the unit is read after it.
+        self.targets = targets.Progress(self.local, self.data)
         self.unit = admission.load_unit(self.local, self.directory, "next", self.data,
                                         **admission.freshness(self.data))
         for code, request, text in self.unit.evidence.problems:
@@ -138,7 +140,6 @@ class Run:
         if self.unit.evidence.get("identity", self.local.thread) != self.local.thread:
             raise halt("evidence_invalid", self.local.thread, "The host shows another current thread.")
         self.data["usedCollections"] = [*self.data["usedCollections"], self.unit.evidence.collection["id"]]
-        self.targets = targets.Progress(self.local, self.data)
 
     def _nobody_vanished(self):
         """No later check can rely on a thread that the host has deleted since the confirmation."""
@@ -404,7 +405,7 @@ class Run:
         expected = self._expected()
         found = [{"subject": row["subject"], "field": row["code"]} for row in rows]
         found += plans.changes(stored["facts"], self.unit, expected, self._cleaned(expected), self._archived(),
-                               self.targets.reclaimed(self.unit))
+                               self.targets.reclaimed)
         found += self._follow_steps()
         if found:
             raise halt("confirmation_void", found[0]["subject"], changes=found)

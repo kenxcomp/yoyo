@@ -1,4 +1,5 @@
-"""Who else owns a worktree or a branch: the task groups and the confirmed retirements of this repository."""
+"""Who else owns a worktree or a branch: the task groups, their Coordinators and the confirmed retirements of this
+repository."""
 import os
 
 from communication.contracts import require
@@ -8,6 +9,8 @@ from retirement import ledger
 from sidebar import records
 
 from .facts import HEADS
+
+PASSES = 3                              # of the host reads, because a group can start during them
 
 
 def _paths(use):
@@ -85,3 +88,57 @@ def running(repository, path, *, task=None, coordinator=None):
 
 def load(cwd):
     return records.load_repository(cwd)
+
+
+# ---- the active Coordinators ----
+class Coordinators:
+    """Where the active Coordinators of a repository work: the one lookup of every plan and before every deletion.
+
+    An idle Coordinator is in no listing of active threads and can have no process, so no other check finds it. An entry
+    names only its own exemption and its policy.
+
+    `invoking` is the thread that works in the target itself, so its own group needs no host read. `without` has its checkout
+    bound by the entry, and `also` counts without an active group. When an answer `is_required`, a Coordinator without one
+    keeps every target. Otherwise only an answer protects."""
+
+    def __init__(self, main, *, invoking=None, without=None, also=None, is_required=False):
+        self.main, self.invoking, self.without, self.also = main, invoking, without, also
+        self.is_required = is_required
+
+    def _names(self):
+        """Read each time, because a group can start at any moment."""
+        found = {*leads(load(self.main)), self.also} - {self.without, None}
+        return [self.invoking] if self.invoking in found else sorted(found)
+
+    def _asked(self):
+        return [name for name in self._names() if name != self.invoking]
+
+    @property
+    def evidence(self):
+        """The threads whose host reads the entry has to have."""
+        return tuple(self._asked()) if self.is_required else ()
+
+    def ask(self, read):
+        """{name: thread, or None for a deleted one} of all that answer. `read` returns (whether it is known, the thread).
+
+        A group can start during these reads, so the names are compared again. After the last pass a new one has no answer."""
+        answers, asked = {}, set()
+        for _pass in range(PASSES):
+            new = [name for name in self._asked() if name not in asked]
+            if not new:
+                break
+            for name in new:
+                asked.add(name)
+                is_known, thread = read(name)
+                if is_known:
+                    answers[name] = thread
+        return answers
+
+    def judge(self, path, answers):
+        """(the folders in which the Coordinators of now work, those whose missing answer keeps the targets)."""
+        names = self._names()
+        if self.invoking in names:
+            return (path,), ()
+        folders = [answers[name]["worktreePath"] for name in names if answers.get(name)]
+        silent = [name for name in names if name not in answers] if self.is_required else ()
+        return tuple(filter(None, folders)), tuple(silent)

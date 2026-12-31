@@ -1,5 +1,6 @@
 """Unit tests of the cleanup targets: the reason table, prompts, evidence, facts and planned rows, with real Git."""
 from datetime import datetime, timedelta, timezone
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -15,8 +16,9 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from cleanup_targets import (choice, claims, commands, execute, facts as local, journal, mutations, observe, planning,
-                             prompts, reasons, remote, store, usage)
+import test_cleanup_admission_unit as settlement
+from cleanup_targets import (choice, claims, commands, eligibility, facts as local, journal, mutations, observe,
+                             planning, prompts, reasons, remote, store, usage)
 from communication import groups
 from inquiry import probe, wire
 from policy import cleanup_preferences
@@ -733,9 +735,67 @@ class PlannedRows(TargetsFixture):
             self.assertEqual(self.reasons(chosen)[2], "protected_branch")
         self.assertEqual(self.reasons(), ["protected_branch"] * 3)
 
+    def test_a_registration_without_a_path_holds_its_branch(self):
+        """Git does not list it, and `update-ref` would delete the branch under it."""
+        self.git("worktree", "add", "-q", "--force", self.tmp / "trees/two", "feat/one")
+        for label, spoil in (("empty", lambda file: file.write_text("")), ("missing", lambda file: file.unlink())):
+            with self.subTest(label):
+                spoil(self.main / ".git/worktrees/two/gitdir")
+                rows = self.plan()
+                self.assertEqual([row["reason"] for row in rows.values()], ["branch_checked_out"] * 3)
+                self.assertIn(str(self.main / ".git/worktrees/two"), rows["localBranch"]["detail"])
+
     def test_a_lock_keeps_the_worktree_and_its_branch(self):
         self.git("worktree", "lock", self.path)
         self.assertEqual(self.reasons(), ["worktree_locked", "worktree_retained", None])
+
+
+class Obstacles(unittest.TestCase):
+    """Every combination of the obstacles that can meet in one worktree."""
+    CODES = {"untracked": "untracked_changes", "large": "ignored_files_present", "locked": "worktree_locked",
+             "tracked": "tracked_changes", "base": "pr_base_open"}
+
+    def rows(self, present, clears_untracked):
+        result = eligibility.Result(observed=dict.fromkeys(TARGETS, SHA))
+        for name, code in self.CODES.items():
+            if name in present:
+                result.findings.add(code, name)
+        if "ignored" in present:
+            result.inventory.unknown.append("x.log")
+        case = eligibility.Case(None, eligibility.Subject("/tree", "feat/one", SHA, "main"), object(), None, [])
+        with patch.object(planning, "examine", return_value=result):
+            found, _inventory = planning.rows(case, ALL, clears_untracked=clears_untracked)
+        return [(row["disposition"], row["reason"]) for row in found]
+
+    @staticmethod
+    def expected(present, clears_untracked):
+        """[(disposition, the reasons that are true)] by the meaning of each obstacle."""
+        is_waiting = "untracked" in present and clears_untracked
+        shared = {code for name, code in (("tracked", "tracked_changes"), ("untracked", "untracked_changes"))
+                  if name in present and not (name == "untracked" and clears_untracked)}
+        hard = shared | {code for name, code in (("locked", "worktree_locked"), ("large", "ignored_files_present"))
+                         if name in present}
+        waiting = ("conditional", {"untracked_changes"})
+        if hard:
+            worktree, branch = ("keep", hard), ("keep", shared or {"worktree_retained"})
+        elif is_waiting:
+            worktree = branch = waiting
+        elif "ignored" in present:
+            worktree, branch = ("conditional", {"ignored_files_present"}), ("conditional", {"worktree_retained"})
+        else:
+            worktree = branch = ("delete", {None})
+        blocking = shared | ({"pr_base_open"} if "base" in present else set())
+        return [worktree, branch, ("keep", blocking) if blocking else waiting if is_waiting else ("delete", {None})]
+
+    def test_each_combination_names_a_reason_that_stays(self):
+        names = (*self.CODES, "ignored")
+        for picked, clears_untracked in product(product((False, True), repeat=len(names)), (False, True)):
+            present = {name for name, is_there in zip(names, picked) if is_there}
+            with self.subTest(present=sorted(present), clears_untracked=clears_untracked):
+                for (way, reason), (expected, true) in zip(self.rows(present, clears_untracked),
+                                                           self.expected(present, clears_untracked)):
+                    self.assertEqual(way, expected)
+                    self.assertIn(reason, true)
 
 
 class Inventories(TargetsFixture):
@@ -801,17 +861,20 @@ class Inventories(TargetsFixture):
         self.assertEqual(self.dispositions(clears_untracked=False), [("keep", "untracked_changes")] * 3)
 
     def test_another_obstacle_beside_untracked_files_stays(self):
+        """The row names what the task cleanup cannot clear."""
+        waiting = ("conditional", "untracked_changes")
         (self.path / "scratch").touch()
         self.git("worktree", "lock", self.path)
-        self.assertEqual(self.dispositions(), [("keep", "untracked_changes")] * 2 + [("conditional", "untracked_changes")])
+        self.assertEqual(self.dispositions(), [("keep", "worktree_locked"), ("keep", "worktree_retained"), waiting])
+        self.assertEqual(self.dispositions(clears_untracked=False)[1:], [("keep", "untracked_changes")] * 2)
         self.git("worktree", "unlock", self.path)
         with patch.object(local, "INVENTORY_ENTRIES", 0):
             self.put(".env")
-            self.assertEqual(self.dispositions()[0], ("keep", "untracked_changes"))
+            self.assertEqual(self.dispositions(), [("keep", "ignored_files_present"), ("keep", "worktree_retained"), waiting])
         self.answer_pulls(pull(3, "feat/three", SHA, state="OPEN", base="feat/one"))
-        self.assertEqual([row[0] for row in self.dispositions()], ["conditional", "conditional", "keep"])
+        self.assertEqual(self.dispositions(), [waiting, waiting, ("keep", "pr_base_open")])
         (self.path / "one.txt").write_text("changed")
-        self.assertEqual({row[0] for row in self.dispositions()}, {"keep"})
+        self.assertEqual(self.dispositions(), [("keep", "tracked_changes")] * 3)
 
     def test_only_a_regular_file_with_the_same_bytes_is_a_copy(self):
         self.put("x.log")
@@ -1159,8 +1222,23 @@ class Execution(ExecutorFixture):
         self.git("worktree", "remove", self.path)
         self.git("update-ref", "-d", "refs/heads/feat/one", at=self.bare)
         self.assertEqual(self.outcome(self.execute(name, directory)), [
-            ("skipped", "already_absent"), ("retained", "cleanup_unfinished"), ("retained", "cleanup_unfinished")])
+            ("skipped", "already_absent"), ("retained", "cleanup_unfinished"), ("skipped", "already_absent")])
         self.assertEqual(self.left(), [False, True, False])
+
+    def test_a_shared_reason_keeps_only_what_is_there(self):
+        """Nothing is retained on origin when it has no such branch."""
+        for is_absent in (True, False):
+            with self.subTest(is_absent=is_absent):
+                self.setUp()
+                name = self.operation()
+                directory = self.usable(name)
+                (self.path / "new").touch()
+                if is_absent:
+                    self.git("update-ref", "-d", "refs/heads/feat/one", at=self.bare)
+                kept = ("retained", "untracked_changes")
+                self.assertEqual(self.outcome(self.execute(name, directory)),
+                                 [kept, kept, ("skipped", "already_absent") if is_absent else kept])
+                self.assertEqual(self.left(), [True, True, not is_absent])
 
     def test_a_worktree_at_the_same_path_is_another_one(self):
         name = self.operation()
@@ -1212,6 +1290,11 @@ class Execution(ExecutorFixture):
         with patch.object(mutations, "run", push):
             rows = self.outcome(self.execute(self.operation(flags("remoteBranch"))))
         self.assertEqual(rows[2], ("retained", "remote_tip_moved"))
+
+
+def late_group(repository, *_args, **_kwargs):
+    """Stands for a check of the group records. Only records that are read after the start of the late group show it."""
+    return "g/t" if "late" in claims.leads(repository) else None
 
 
 class Coordinators(ExecutorFixture):
@@ -1281,6 +1364,69 @@ class Coordinators(ExecutorFixture):
                 self.assertEqual(rows, [("retained", expected)] * 3 if expected else [DONE] * 3)
                 self.assertEqual(self.left(), [bool(expected)] * 3)
 
+    def test_a_folder_inside_of_the_worktree_counts(self):
+        def protect():
+            self.thread("lead", worktreePath=str(self.path / "sub"))
+            self.group()
+        self.assert_protected("protected_checkout", protect)
+
+    def test_a_group_that_starts_during_the_reads_of_the_host(self):
+        """The answer for the first Coordinator can take minutes."""
+        for label, folder, expected in (("inside", self.path, "protected_checkout"), ("elsewhere", self.main, None)):
+            with self.subTest(label):
+                self.setUp()
+                self.thread("first", worktreePath=str(self.main))
+                self.thread("late", worktreePath=str(self.path if expected else self.main))
+                self.group(lead="first")
+                name = self.operation()
+                directory, real = self.usable(name), observe.live_thread
+
+                def look(thread):
+                    if thread == "first" and "late" not in claims.leads(claims.load(self.main)):
+                        self.group("next", "late")
+                    return real(thread)
+                with patch.object(observe, "live_thread", look):
+                    rows = self.outcome(self.execute(name, directory))
+                self.assertEqual(rows, [("retained", expected)] * 3 if expected else [DONE] * 3)
+
+    def test_groups_that_never_stop_to_start_end_the_reads(self):
+        """The last one has no answer, and that keeps everything."""
+        self.thread("lead-0", worktreePath=str(self.main))
+        self.group(lead="lead-0")
+        name = self.operation(flags("worktree"))
+        directory, real, seen = self.usable(name), observe.live_thread, []
+
+        def look(thread):
+            if thread.startswith("lead-"):
+                seen.append(thread)
+                self.thread(f"lead-{len(seen)}", worktreePath=str(self.main))
+                self.group(f"next-{len(seen)}", f"lead-{len(seen)}")
+            return real(thread)
+        with patch.object(observe, "live_thread", look):
+            answer = self.execute(name, directory)
+        self.assertEqual(self.outcome(answer)[0], ("retained", "evidence_unreadable"))
+        self.assertIn(f"lead-{claims.PASSES}", answer["rows"][0]["detail"])
+        self.assertEqual(seen, [f"lead-{number}" for number in range(claims.PASSES)])
+
+    def test_a_workflow_and_a_target_branch_that_come_during_the_reads(self):
+        self.thread("lead", worktreePath=str(self.main))
+        self.group()
+        self.thread("late", worktreePath=str(self.main))
+        real = observe.live_thread
+        for check, reason in (("running", "owned_by_workflow"), ("integrating", "protected_branch")):
+            with self.subTest(reason):
+                name = self.operation()
+                directory = self.usable(name)
+
+                def look(thread):
+                    if "late" not in claims.leads(claims.load(self.main)):
+                        self.group("next", "late")
+                    return real(thread)
+                with patch.object(observe, "live_thread", look), patch.object(claims, check, late_group):
+                    self.assertEqual(self.outcome(self.execute(name, directory)), [("retained", reason)] * 3)
+                shutil.rmtree(self.main / ".git/t3-project-groups-v1")
+                self.group()
+
     def test_a_coordinator_without_an_answer_keeps_everything(self):
         """The listing of the active threads does not show an idle one."""
         name = self.operation()
@@ -1346,6 +1492,74 @@ class Coordinators(ExecutorFixture):
         self.group()
         self.group("next", "idle")
         self.assertEqual(self.outcome(self.execute(self.operation())), [DONE] * 3)
+
+
+class SettledCoordinators(settlement.SettlementTargets):
+    """The settlement asks the same lookup, and only an answer protects there."""
+    context, settled, show, usable, execute, outcome = (vars(settlement.SettlementExecution)[name] for name in (
+        "context", "settled", "show", "usable", "execute", "outcome"))
+    plan = settlement.Plans.plan
+
+    def submit(self, gid, command, op, *, payload=None, **fields):
+        if op == "task.settle":
+            payload = {**payload, "cleanupTargets": self.payload(gid, payload["worktreePath"])}
+        return super().submit(gid, command, op, payload=payload, **fields)
+
+    def lead(self, folder):
+        """Another active group. Without a folder the host gives no answer for its Coordinator."""
+        self.git("branch", "next", "main")
+        groups.bootstrap(self.repo, target_ref="refs/heads/next", lead_thread="another-lead", project="p",
+                         inherit_prefs=False)
+        if folder:
+            (self.threads / "another-lead.json").write_text(json.dumps({"thread": {
+                **self.host.read(settlement.LEAD)["thread"], "threadId": "another-lead", "worktreePath": str(folder)}}))
+
+    def test_the_plan(self):
+        gid = self.unit()
+        path = self.member(gid)
+        self.lead(None)
+        for folder, reason in ((None, None), (self.repo, None), (path, "protected_checkout"),
+                               (path / "sub", "protected_checkout")):
+            with self.subTest(folder=folder):
+                if folder:
+                    self.git("branch", "-D", "next")
+                    self.lead(folder)
+                answer = self.plan(gid, self.saved())
+                self.assertEqual([row["reason"] for row in answer["rows"]][:2], [reason] * 2, answer)
+
+    def test_a_workflow_that_starts_during_the_reads_of_the_plan(self):
+        gid = self.unit()
+        self.member(gid)
+        self.lead(self.repo)
+        self.git("branch", "later", "main")
+        real = observe.live_thread
+
+        def look(name):
+            groups.bootstrap(self.repo, target_ref="refs/heads/later", lead_thread="late", project="p", inherit_prefs=False)
+            return real(name)
+        with patch.object(observe, "live_thread", look), patch.object(claims, "running", late_group):
+            self.assertEqual([row["reason"] for row in self.plan(gid, self.saved())["rows"]], ["owned_by_workflow"] * 3)
+
+    def test_the_run_with_a_coordinator_inside(self):
+        gid = self.settled()
+        self.lead(self.path / "sub")
+        self.assertEqual(self.outcome(self.execute(gid))[:2], [("retained", "protected_checkout")] * 2)
+        self.assertTrue(self.path.exists())
+
+    def test_the_run_with_the_own_coordinator_inside(self):
+        """It can move into the worktree after the evidence."""
+        gid = self.settled(flags("localBranch", "remoteBranch"))
+        directory = self.usable(group=gid, command=settlement.CLEANUP)
+        self.host.thread(settlement.LEAD)["worktreePath"] = str(self.path)
+        self.show(settlement.LEAD)
+        self.assertEqual(self.outcome(self.execute(gid, directory))[1], ("retained", "protected_checkout"))
+
+    def test_the_run_without_an_answer(self):
+        gid = self.settled()
+        self.lead(None)
+        found = commands.collect(self.context, self.tmp / "asked", group=gid, command=settlement.CLEANUP)
+        self.assertNotIn("another-lead", [row.get("subject") for row in found["missing"]])
+        self.assertEqual(self.outcome(self.execute(gid))[:2], [DONE] * 2)
 
 
 class Recovery(ExecutorFixture):
@@ -1431,6 +1645,8 @@ class Recovery(ExecutorFixture):
                 ("a staged deletion", lambda: self.git("rm", "-q", "one.txt", at=self.path), False,
                  ("retained", "tracked_changes")),
                 ("only the registration", lambda: shutil.rmtree(self.path), False, ("retained", "removal_incomplete")),
+                ("only a registration that Git does not list", lambda: (shutil.rmtree(self.path), self.forget_path()), True,
+                 ("retained", "removal_incomplete")),
                 ("no pointer", lambda: (self.path / ".git").unlink(), False, ("retained", "removal_incomplete"))):
             with self.subTest(label):
                 self.setUp()
@@ -1438,9 +1654,69 @@ class Recovery(ExecutorFixture):
                 self.assertEqual(rows[0], expected)
                 self.assertEqual(rows[1:], {
                     "confirmed_facts_changed": [expected] * 2, "tracked_changes": [expected] * 2,
-                    "removal_incomplete": [("retained", "worktree_retained"), DONE]}.get(expected[1], [DONE] * 2))
+                    # Nothing says whose registration it is without a path, so it holds the branch like another checkout.
+                    "removal_incomplete": [("retained", "branch_checked_out")] * 2 if "not list" in label else
+                    [("retained", "worktree_retained"), DONE]}.get(expected[1], [DONE] * 2))
                 if expected[1] == "tracked_changes":
                     self.assertEqual(self.left(), [True] * 3)
+
+    def forget_path(self):
+        """Git does not list a registration without a readable path, and it still holds its branch."""
+        (self.main / ".git/worktrees/one/gitdir").write_text("")
+
+    def test_a_folder_that_is_gone_before_the_first_attempt(self):
+        """Its registration is there, so nobody can tell what was lost."""
+        for is_listed in (True, False):
+            with self.subTest(is_listed=is_listed):
+                self.setUp()
+                name = self.operation()
+                directory = self.usable(name)
+                shutil.rmtree(self.path)
+                if not is_listed:
+                    self.forget_path()
+                self.assertEqual(self.outcome(self.execute(name, directory)), [
+                    ("retained", "evidence_unreadable" if is_listed else "branch_checked_out")] * 3)
+                self.assertTrue(self.git("for-each-ref", "refs/heads/feat/one"))
+                self.assertTrue(self.git("for-each-ref", "refs/heads/feat/one", at=self.bare))
+
+    def test_a_checkout_that_is_repaired_during_the_remote_probe(self):
+        """The checks inside of the folder must not depend on what was there before a slow answer."""
+        pointer, real, seen = self.path / ".git", remote.observe, []
+        text = pointer.read_text()
+
+        def probe_origin(*args):
+            if not pointer.exists():
+                seen.append(1)
+                if len(seen) == 2:      # The first one looks only for the branch.
+                    pointer.write_text(text)
+                    (self.path / "new").write_text("work")
+            return real(*args)
+        with patch.object(remote, "observe", probe_origin):
+            rows = self.outcome(self.interrupted("worktree", pointer.unlink, chosen=flags("worktree", "remoteBranch")))
+        self.assertEqual(rows, [("retained", "removal_incomplete"), NOT_SELECTED, ("retained", "untracked_changes")])
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(self.left(), [True] * 3)
+
+    def test_the_rest_of_a_checkout_keeps_the_checks_that_need_no_folder(self):
+        for label, code, patcher, change in (
+                ("nothing", None, None, lambda: None),
+                ("resource", "resource_open", patch.object(local, "registered_resources", return_value=["port"]), lambda: None),
+                ("workflow", "owned_by_workflow", patch.object(claims, "running", return_value="g/t"), lambda: None),
+                ("Coordinator", "protected_checkout", None, lambda: self.thread("lead"))):
+            for rest in ("no pointer", "no folder"):
+                with self.subTest(label, rest=rest):
+                    self.setUp()
+                    self.thread("lead", worktreePath=str(self.main))
+                    self.group()
+
+                    def spoil():
+                        change()
+                        (self.path / ".git").unlink() if rest == "no pointer" else shutil.rmtree(self.path)
+                    with patcher or patch.object(self, "maxDiff", None):
+                        rows = self.outcome(self.interrupted("worktree", spoil))
+                    self.assertEqual(rows[0], ("retained", "removal_incomplete"))
+                    self.assertEqual(rows[1:], [("retained", code)] * 2 if code else [("retained", "worktree_retained"), DONE])
+                    self.assertEqual(bool(self.git("for-each-ref", "refs/heads/feat/one", at=self.bare)), bool(code))
 
     def test_an_unproven_pointer_is_no_partial_removal(self):
         """Only a missing one is. What the user has added since the attempt retains the ref on origin too."""
@@ -1450,16 +1726,13 @@ class Recovery(ExecutorFixture):
             pointer.chmod(0)
             self.addCleanup(lambda: pointer.exists() and pointer.chmod(0o600))
 
-        def unlisted():
-            # Git does not list a registration without a readable path, and the pointer still leads to it.
-            (self.main / ".git/worktrees/one/gitdir").write_text("")
-        cases = {"damaged": lambda: pointer.write_text("gitdir: "), "unlisted": unlisted,
+        cases = {"damaged": lambda: pointer.write_text("gitdir: "), "unlisted": self.forget_path,
                  "foreign": lambda: pointer.write_text(f"gitdir: {self.tmp}")}
         if os.geteuid():
             cases["unreadable"] = unreadable
         for label in ("damaged", "foreign", "unreadable"):
             if change := cases.get(label):
-                cases[f"unlisted and {label}"] = lambda change=change: (unlisted(), change())
+                cases[f"unlisted and {label}"] = lambda change=change: (self.forget_path(), change())
         for label, change in cases.items():
             for chosen in (ALL, flags("worktree", "remoteBranch")):
                 with self.subTest(label, chosen=chosen):
@@ -1476,23 +1749,50 @@ class Recovery(ExecutorFixture):
                     self.assertTrue(self.git("for-each-ref", "refs/heads/feat/one", at=self.bare))
                     self.assertTrue(self.git("for-each-ref", "refs/heads/feat/one"))
 
-    def test_only_a_missing_folder_is_gone(self):
-        path = str(self.path)
-        self.assertEqual(execute.tree_left(str(self.main), path), "present")
-        if os.geteuid():
-            self.path.parent.chmod(0)
-            try:
-                self.assertEqual(execute.tree_left(str(self.main), path), "present")
-            finally:
-                self.path.parent.chmod(0o755)
+    def test_what_is_left_of_a_checkout(self):
+        """Every combination of the folder, its pointer and the bound registration."""
+        path, registrations, pointer = str(self.path), self.main / ".git/worktrees", self.path / ".git"
+        bound, saved, text = local.registration_of(self.repository(), path), self.tmp / "saved", pointer.read_text()
+
+        def left(identity=bound):
+            return local.tree_left(self.repository(), path, identity)
+        folders = {"complete": lambda: None, "no pointer": pointer.unlink, "damaged pointer": lambda: pointer.write_text("x"),
+                   "missing": lambda: shutil.rmtree(self.path)}
+        for folder, registration in product(folders, ("listed", "unlisted", "gone")):
+            with self.subTest(folder=folder, registration=registration):
+                folders[folder]()
+                if registration == "unlisted":
+                    self.forget_path()
+                elif registration == "gone":
+                    (registrations / "one").rename(saved)
+                self.assertEqual(left(), {"no pointer": "partial", "missing": "gone" if registration == "gone" else "partial"}
+                                 .get(folder, "present"))
+                if registration == "gone":
+                    saved.rename(registrations / "one")
+                (registrations / "one/gitdir").write_text(f"{pointer}\n")
+                self.path.mkdir(exist_ok=True)
+                pointer.write_text(text)
         shutil.rmtree(self.path)
-        self.assertEqual(execute.tree_left(str(self.main), path), "partial")
-        self.git("worktree", "prune")
-        self.assertEqual(execute.tree_left(str(self.main), path), "gone")
-        self.path.mkdir()
-        self.assertEqual(execute.tree_left(str(self.main), path), "partial")
-        (self.path / ".git").write_text("damaged")
-        self.assertEqual(execute.tree_left(str(self.main), path), "present")
+        self.forget_path()
+        self.assertEqual(left(None), "partial")                     # It can be the one that nobody has bound.
+        (registrations / "one/commondir").unlink()
+        self.assertEqual((left(), left("0" * 64)), ("partial",) * 2)    # It cannot be compared.
+        shutil.rmtree(registrations / "one")
+        self.assertEqual((left(), left(None)), ("gone",) * 2)
+
+    def test_what_is_not_readable_is_no_removal(self):
+        path, registrations = str(self.path), self.main / ".git/worktrees"
+        bound = local.registration_of(self.repository(), path)
+        if os.geteuid() == 0:
+            self.skipTest("root can read everything")
+        repository = self.repository()
+        for folder in (self.path.parent, registrations):
+            folder.chmod(0)
+            try:
+                self.assertEqual(local.tree_left(repository, path, bound), "present")
+                self.assertTrue(folder != registrations or local.is_registered(repository.common, path, bound))
+            finally:
+                folder.chmod(0o755)
 
     def test_an_unreadable_group_can_protect_a_remaining_branch(self):
         def change():
@@ -1500,6 +1800,27 @@ class Recovery(ExecutorFixture):
             self.group()
             next((self.main / ".git/t3-project-groups-v1/groups").glob("*.json")).write_text("{")
         self.assertEqual(self.outcome(self.interrupted("localBranch", change))[1:], [("retained", "owned_by_workflow")] * 2)
+
+    def test_no_preparation_replaces_a_recorded_partial_removal(self):
+        """The branches of this operation are still to be decided."""
+        name = self.operation()
+        directory = self.usable(name)
+        real = mutations.run
+
+        def fail(argv, **options):
+            if "remove" not in argv:
+                return real(argv, **options)
+            (self.path / ".git").unlink()
+            return 255
+        # The attempt, its answer and the terminal row of the worktree are written.
+        with patch.object(mutations, "run", fail), self.end_at(3, "after"), self.assertRaises(Crash):
+            self.execute(name, directory)
+        row = self.record(name)["targets"][0]
+        self.assertEqual((row["status"], row["reason"]), ("retained", "removal_incomplete"))
+        answer = self.prepare()
+        self.assertEqual((answer["status"], answer["reason"], answer["operationId"]), ("refused", "operation_open", name), answer)
+        self.assertEqual(self.outcome(self.execute(name, directory)),
+                         [("retained", "removal_incomplete"), ("retained", "worktree_retained"), DONE])
 
     def test_a_moved_branch_wins_over_an_open_attempt(self):
         def move():
@@ -1528,7 +1849,7 @@ class Recovery(ExecutorFixture):
 
 
 class Audits(ExecutorFixture):
-    """Without a workflow state only the recorded audit proves that the task cleanup has ended."""
+    """Only the audit that is recorded for this operation proves that its task cleanup has ended."""
 
     def prepared(self, chosen=None):
         return self.prepare(chosen)["operationId"]
@@ -1552,6 +1873,35 @@ class Audits(ExecutorFixture):
         name = self.prepared()
         self.audit(name)
         self.assertEqual(self.outcome(self.execute(name)), [DONE] * 3)
+
+    def staged(self, *stages):
+        """The stage of the workflow at each look. The last one stays."""
+        left = list(stages)
+
+        def state(*_args):
+            return {"stage": left.pop(0) if len(left) > 1 else left[0], "taskMeta": {"targetBranch": "main"},
+                    "ownership": {kind: [] for kind in gitfacts.OWNED_KINDS}}
+        return patch.multiple(gitfacts, workflow_state=state, stage_gate=lambda *_args: [])
+
+    def test_the_stage_of_an_earlier_cleanup_is_no_audit(self):
+        name = self.prepared()
+        directory, before = self.usable(name), self.record(name)
+        with self.staged("cleaned-up"):
+            for _again in range(2):
+                self.assertEqual(self.execute(name, directory), self.refusal(name))
+            self.assertEqual((self.record(name), self.left()), (before, [True] * 3))
+            self.audit(name)
+            self.assertEqual(self.outcome(self.execute(name, directory)), [DONE] * 3)
+
+    def test_another_stage_is_left_to_the_checks(self):
+        """Also when it is `cleaned-up` behind the claim, before the first check reads it again."""
+        for stages in (("completed",), ("completed", "cleaned-up")):
+            with self.subTest(stages=stages):
+                name = self.prepared()
+                directory = self.usable(name)
+                with self.staged(*stages):
+                    self.assertEqual(self.outcome(self.execute(name, directory)), [("retained", "cleanup_unfinished")] * 3)
+                self.assertEqual(self.left(), [True] * 3)
 
     def test_an_empty_choice_needs_no_audit(self):
         name = self.prepared(flags())

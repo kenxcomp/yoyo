@@ -94,10 +94,10 @@ def _task(context, group_id, task_id):
     return use, path, is_here
 
 
-def _need_for_task(context, uses, path, target, leads=()):
+def _need_for_task(context, uses, path, target, coordinators=()):
     subject = planning.subject_at(context.repository, path, target)
     found = planning.destination(context.network, context.main)
-    return subject, found, planning.need(uses, [subject], found, threads=leads)
+    return subject, found, planning.need(uses, [subject], found, threads=coordinators)
 
 
 def plan(context, group_id, task_id, chosen, evidence):
@@ -122,15 +122,23 @@ def plan(context, group_id, task_id, chosen, evidence):
         subject = planning.subject_at(context.repository, path, target)
         return answer(planning.keep_all(subject, "not_selected", "not selected"), {**chosen, "identity": None})
     subject, found, need = _need_for_task(context, ("plan",), path, target)
-    owner = claims.running(claims.load(context.cwd), path, task=(group_id, task_id))
-    if owner:
-        return answer(planning.keep_all(subject, "owned_by_workflow", owner))
+
+    def owner():
+        return claims.running(claims.load(context.cwd), path, task=(group_id, task_id))
+    if name := owner():
+        return answer(planning.keep_all(subject, "owned_by_workflow", name))
     facts = observe.load(evidence, need)
     if facts.missing:
         return _needed(facts, cleanupTargets=None)
+    coordinators = entries.settling(context.main, use.group)
+    answers = coordinators.ask(observe.live_thread)
+    # These reads can take minutes, and another workflow can start meanwhile.
+    if name := owner():
+        return answer(planning.keep_all(subject, "owned_by_workflow", name))
     # The Coordinator runs this in its own checkout.
     own = gitfacts.git_line(context.cwd, "rev-parse", "--show-toplevel")
-    case = planning.case_of(context.repository, subject, found, facts, protected=(own,))
+    case = planning.case_of(context.repository, subject, found, facts,
+                            protected=(own, *coordinators.judge(path, answers)[0]))
     rows, inventory = planning.rows(case, flags, clears_untracked=True)
     if subject.branch is None and (flags["localBranch"] or flags["remoteBranch"]):
         # The frozen choice cannot name a branch that is not there, so the command goes without targets.
@@ -159,8 +167,8 @@ def _standalone_rows(context, path, thread, chosen, evidence, option):
     except (ValueError, OSError, RecursionError):
         target, damage = None, "the workflow state is not readable"
     target = target and target.removeprefix(local.HEADS)
-    entry = entries.Standalone(thread, path, context.main)
-    subject, found, need = _need_for_task(context, ("prepare",), path, target, entry.leads)
+    coordinators = entries.Standalone(thread, path, context.main).coordinators
+    subject, found, need = _need_for_task(context, ("prepare",), path, target, coordinators.evidence)
     bound = planning.origin_facts(found, None)
     kept = None
     if choice.is_empty(chosen):
@@ -174,9 +182,9 @@ def _standalone_rows(context, path, thread, chosen, evidence, option):
     facts = observe.load(evidence, need)
     if facts.missing:
         return subject, [], None, bound, facts
-    silent = [f"thread {name}" for name in entry.leads if name not in facts.threads]
-    case = planning.case_of(context.repository, subject, found, facts, protected=entry.protected(facts.threads),
-                            unanswered=some(silent))
+    protected, silent = coordinators.judge(path, facts.threads)
+    case = planning.case_of(context.repository, subject, found, facts, protected=protected,
+                            unanswered=some([f"thread {name}" for name in silent]))
     rows, inventory = planning.rows(case, chosen["targets"], clears_untracked=True)
     return subject, rows, inventory, planning.origin_facts(found, facts.origin), None
 
@@ -209,7 +217,7 @@ def prepare(context, path, thread, chosen, evidence, target=None):
 
 def audited(context, name):
     """Record that the task cleanup of a standalone operation and its final audit have ended. Only then `run` may delete a
-    worktree that has no workflow state."""
+    target, whatever the workflow state says."""
     try:
         record, _entry = _by_operation(context, name)
         if record["entry"] != journal.STANDALONE or record["state"] != journal.OPEN:
@@ -278,7 +286,7 @@ def collect(context, evidence, *, group=None, task=None, worktree=None, thread=N
         is_needed = found and not choice.is_empty(found[0]["choice"])
         need = execute.need_of(*found, context.network) if is_needed else observe.Need(("run",))
     else:
-        leads = ()
+        required = ()
         if task:
             use, path, is_here = _task(context, group, task)
             target, uses = use.group["targetRef"].removeprefix(local.HEADS), ("plan",)
@@ -286,6 +294,6 @@ def collect(context, evidence, *, group=None, task=None, worktree=None, thread=N
             is_needed = is_here and path in context.repository.registered
         else:
             path, uses, is_needed = context.worktree(worktree), ("prepare",), True
-            leads = entries.Standalone(thread, path, context.main).leads
-        need = _need_for_task(context, uses, path, target, leads)[2] if is_needed else observe.Need(uses)
+            required = entries.Standalone(thread, path, context.main).coordinators.evidence
+        need = _need_for_task(context, uses, path, target, required)[2] if is_needed else observe.Need(uses)
     return observe.collect(evidence, need, context.network, context.main)

@@ -3,12 +3,15 @@
 A plan without a choice never comes here. Nothing in this module deletes a target or writes the journal of the operations:
 the action of the step starts the shared executor, and `next` only reads what that has recorded.
 """
+from dataclasses import replace
 import os
 from typing import NamedTuple
 
 from cleanup_targets import choice, claims, facts as local_facts, journal, observe, planning
-from cleanup_targets.eligibility import GONE, PRESENT, Subject
+from cleanup_targets.claims import Coordinators
+from cleanup_targets.eligibility import Subject
 from cleanup_targets.entries import Entry, Refused
+from cleanup_targets.facts import GONE, PRESENT
 from cleanup_targets.reasons import TABLE, VOID, WORKTREE, status_of
 from cleanup_targets.store import Damaged, Store
 from communication.contracts import ROOT, digest
@@ -54,25 +57,30 @@ def _has_ended(common, record):
                                      and data["confirmation"]["id"] == record["binding"]["confirmationId"])
 
 
+def _worktree_row(record):
+    return next(row for row in record["targets"] if row["target"] == WORKTREE)
+
+
 def _has_removed(common, record):
-    row = next(row for row in record["targets"] if row["target"] == WORKTREE)
+    row = _worktree_row(record)
     if row["status"] == journal.ATTEMPTING:
         # The attempt was written after every check. A settlement or standalone operation can still be resumed.
         return record["entry"] == journal.RETIREMENT and _has_ended(common, record)
     return "acknowledged" in row and row["status"] in (journal.DELETED, "skipped")
 
 
-def _earlier(book, common, path, thread):
+def _earlier(book, local, path, thread):
     """The last operation for this Worker that has removed the worktree at `path`, or None. No other fact tells who did."""
     found = [record for _name, record in book.records()
              if record and record["binding"]["thread"] == thread
              and probe.is_same(record["identity"]["worktreePath"], path)
-             and _has_removed(common, record) and journal.liveness(record) == journal.ENDED]
+             and _has_removed(local.common, record) and journal.liveness(record) == journal.ENDED
+             and local_facts.tree_left(local, path, record["identity"]["registration"]) == GONE]
     return max(found, key=lambda record: record["createdAt"], default=None)
 
 
 def _attribution(record):
-    row = next(row for row in record["targets"] if row["target"] == WORKTREE)
+    row = _worktree_row(record)
     return journal.EXECUTOR if row["status"] == journal.DELETED else journal.UNKNOWN
 
 
@@ -81,7 +89,7 @@ def _reclaimed(book, local):
     found = set()
     for key, place in local.places.items():
         if place.kind == gitfacts.MISSING and _is_gone(place.path, local.registered):
-            record = _earlier(book, local.common, place.path, key[1])
+            record = _earlier(book, local, os.path.realpath(place.path), key[1])
             if record and record["state"] == journal.FINISHED:
                 found.add(ownership.subject(key))
     return frozenset(found)
@@ -161,7 +169,7 @@ class Selection:
                                  local_facts.registration_of(self.repository, path))
             except (local_facts.Unreadable, gitfacts.GitError) as exc:
                 return Candidate(Subject(path, place.branch, None, target), failure=str(exc))
-        record = _earlier(self.book, self.repository.common, path, key[1]) \
+        record = _earlier(self.book, self.repository, path, key[1]) \
             if _is_gone(place.path, self.repository.registered) else None
         if record is None:
             return None
@@ -184,14 +192,18 @@ class Selection:
         return observe.collect(directory, self._need(), self.network, self.repository.main, thread=self.local.thread)
 
     def planner(self, directory):
-        """What `plan.Plan` calls with its unit and its decision."""
+        """What `plan.Plan` calls with its unit and its decision. A Coordinator that gives no answer now protects nothing."""
+        coordinators = Coordinators(self.repository.main, without=self.local.thread)
+
         def select(unit, decision):
             facts = observe.load(directory, self._need(decision.retained), thread=self.local.thread)
             if facts.missing:
                 return Rows(self.choice, [], {}, facts.missing)
+            answers = {} if self.is_empty else coordinators.ask(observe.live_thread)
             rows, bound = [], {}
             for view in unit.workers.values():
-                found, bound[view.subject] = self._worker(unit, decision, view, facts)
+                found, bound[view.subject] = self._worker(
+                    unit, decision, view, facts, lambda path: coordinators.judge(path, answers)[0])
                 rows += [{**row, "worker": view.subject} for row in found]
             return Rows(self.choice, rows, bound, [])
         return select
@@ -230,11 +242,12 @@ class Selection:
             return "evidence_unreadable", found.failure
         if len({name for name in view.place.targets.values() if name}) > 1:
             return "ownership_unproven", "its tasks name several target branches"
-        owner = claims.running(unit.scope.repository, found.subject.path, coordinator=unit.scope.thread)
+        # Another workflow can have started since the unit was read, because the host reads take time.
+        owner = claims.running(claims.load(self.repository.main), found.subject.path, coordinator=unit.scope.thread)
         return ("owned_by_workflow", owner) if owner else None
 
-    def _worker(self, unit, decision, view, facts):
-        """(the three rows, the facts that they rest on)."""
+    def _worker(self, unit, decision, view, facts, led):
+        """(the three rows, the facts that they rest on). `led` returns the folders of the other Coordinators."""
         found, sharing = self.candidates.get(view.key), self._sharing(unit, view)
         subject = found.subject if found else Subject(view.place.path, view.place.branch, None, None)
         kept, inventory = self._kept(unit, decision, view, sharing), local_facts.Inventory()
@@ -246,7 +259,7 @@ class Selection:
         else:
             own = (unit.coordinator or {}).get("worktreePath") or self.repository.main
             rows, inventory = planning.rows(planning.case_of(
-                self.repository, subject, self.destination, facts, protected=(own,),
+                self.repository, subject, self.destination, facts, protected=(own, *led(subject.path)),
                 tree=GONE if found.earlier else PRESENT), self.choice["targets"], clears_untracked=False)
         rows = [{**row, "attribution": None} for row in rows]
         is_untouched = kept and kept[0] in ("linked_machine", "worker_retained")
@@ -269,6 +282,16 @@ def _operation(data, worker):
                                 digest(data["plan"]["facts"]["targets"][worker]))
 
 
+def _is_rest(local, path, bound):
+    """Whether only a part of exactly this worktree is at `path`. A checkout that is complete or damaged in another way, and
+    another one, is not."""
+    if local_facts.tree_left(local, path, bound) != PRESENT:
+        return True
+    # Git ends the registration also when it could not delete the folder, and then the pointer can be left.
+    return (path not in local.registered and not local_facts.is_registered(local.common, path, bound)
+            and local_facts.leads_nowhere(path, local.common))
+
+
 class Progress:
     """How far the targets of a confirmed plan are. Everything stays empty for a plan without them."""
 
@@ -276,9 +299,28 @@ class Progress:
         self.local, self.data, self.plan = local, data, data["plan"].get("targets")
         self.bound = data["plan"]["facts"]["targets"] if self.plan else {}
         self.rows = self.plan["rows"] if self.plan else []
-        self.book = journal.Journal(Store(local.common))
+        self.book, self._reclaimed = journal.Journal(Store(local.common)), set()
         if self.plan:
             local.reclaimed = _reclaimed(self.book, local)
+            for worker in filter(self._planned, self.bound):
+                self._explain(worker, self.bound[worker])
+
+    def _explain(self, worker, bound):
+        """Take what the step of this Worker has done to its worktree as a result of the plan.
+
+        A folder that Git could not delete completely is no worktree any more. For this run it is as good as gone, and only
+        a new preflight reports it. So this has to happen before the unit is read."""
+        record, path = self._record(worker), bound["worktreePath"]
+        row = _worktree_row(record) if record else {}
+        if "acknowledged" not in row:
+            return
+        if local_facts.tree_left(self.local, path, bound["registration"]) == GONE:
+            self._reclaimed.update(bound["workers"])
+        elif row["reason"] == "removal_incomplete" and _is_rest(self.local, path, bound["registration"]):
+            for key, place in self.local.places.items():
+                if ownership.subject(key) in bound["workers"] and probe.is_same(place.path, path):
+                    self.local.places[key] = replace(place, kind=gitfacts.MISSING, state=None, error=None)
+                    self._reclaimed.add(ownership.subject(key))
 
     def _planned(self, worker):
         return [row for row in self.rows if row["worker"] == worker and row["disposition"] != planning.KEEP]
@@ -317,15 +359,11 @@ class Progress:
                        changes=[{"subject": worker, "field": reason} for reason in dict.fromkeys(reasons)])
         return True
 
-    def reclaimed(self, unit):
-        """The Workers whose worktree this confirmation has removed, which explains every fact that went with it."""
-        found = set()
-        for worker, bound in self.bound.items():
-            record = self._record(worker) if self._planned(worker) else None
-            if record and _is_gone(bound["worktreePath"], unit.local.registered) and any(
-                    row["target"] == WORKTREE and "acknowledged" in row for row in record["targets"]):
-                found.update(bound["workers"])
-        return found
+    @property
+    def reclaimed(self):
+        """The Workers whose worktree this confirmation has removed, completely or in part, which explains every fact that
+        went with it."""
+        return frozenset(self._reclaimed)
 
     def action(self, unit, step):
         accepted, workers = self.data["plan"]["accepted"], self.bound[step.subject]["workers"]
@@ -374,9 +412,8 @@ class RetirementEntry(Entry):
         self.bound = data["plan"]["facts"]["targets"][data["outstanding"]["subject"]]
         self.threads = tuple(self.bound["workers"])
         self.exempt = {"coordinator": thread}
-
-    def protected(self, _threads):
-        return tuple(row["subject"] for row in self.data["plan"]["stays"] if row["kind"] == "checkout")
+        self.protected = tuple(row["subject"] for row in data["plan"]["stays"] if row["kind"] == "checkout")
+        self.coordinators = Coordinators(cwd, without=thread)
 
     def fence(self):
         _outstanding(self.common, self.thread, self.action)
@@ -389,7 +426,9 @@ class RetirementEntry(Entry):
             return
         seen = evidence.Evidence()
         seen.results = {("thread", layout.LOCAL, name): threads[name] for name in self.threads}
-        unit = Unit(Local(self.cwd, self.thread), seen, self.data["proofs"])
+        here = Local(self.cwd, self.thread)
+        Progress(here, self.data)       # The proof of a direct Worker holds only when `here` explains its worktree.
+        unit = Unit(here, seen, self.data["proofs"])
         views = {view.subject: view for view in unit.workers.values()}
         for name in self.threads:
             if name not in views or not phases.is_archived(unit, views[name], self.data["plan"]["accepted"]):

@@ -251,7 +251,7 @@ Report concisely in **English** when returning the completion receipt/message to
 
 Only after Step 0a prepared an operation, and after Step 5 is complete: every audit result is captured, the workflow state is updated, and no process of this task works in the worktree any more. The executor repeats every check itself. Never delete the worktree or a branch in another way when it keeps them.
 
-1. Record that the internal cleanup and its audit are complete. Do this always, and never before Step 5 has ended. Then collect fresh evidence into a new folder outside of the worktree, with the host results of its `missing` requests:
+1. Record that the internal cleanup and its audit are complete. Every operation with a selected target needs this record of its own, also when the workflow state already says `cleaned-up`, and never before Step 5 has ended. Then collect fresh evidence into a new folder outside of the worktree, with the host results of its `missing` requests:
    ```bash
    python3 -B "$T3CT" audited --operation "$OPERATION_ID"
    python3 -B "$T3CT" observe --operation "$OPERATION_ID" --evidence "$D"

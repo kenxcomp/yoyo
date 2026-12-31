@@ -445,6 +445,11 @@ A saved preference only skips the question about the targets. The complete Dry-R
   repeated action continues the same operation.
 - **Kept during the run.** A failed observation, a Git lock or an ignored file keeps the target, and the retirement goes on. If a confirmed fact has changed, for example a new
   commit on the branch, `next` answers `halt` with `confirmation_void` and names the Worker and the reason in `changes`. The next preflight then shows the target as kept.
+- **Partial removal.** If Git could not delete a worktree completely, its row is `removal_incomplete` and the retirement goes on. The rest of the folder is a result
+  of this plan only in this run. A new preflight reports it as a blocker.
+- **Other Coordinators.** A worktree in which the Coordinator of another active group works is kept with `protected_checkout`, in the Dry-Run and before each
+  target. This is best effort: when the host gives no usable answer about such a Coordinator, it protects nothing, and there is no request for it in
+  `evidenceNeeded`. `next` does not read them. The row of the executor decides.
 - **Summary.** `summary.targets` has one row per Worker and target, with result and reason. Each `text` is in `mustInclude`.
 - **A worktree that is already gone.** It gets the row `keep`, `already_absent`. Its branches can still be deleted when an earlier operation proves what was removed.
   Otherwise they are kept with `ownership_unproven`.

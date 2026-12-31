@@ -6,13 +6,14 @@ from retirement import gitfacts
 from sidebar import archive, records
 from sidebar.layout import LOCAL
 
-from . import choice, claims, facts as local, journal, observe, usage
-from .eligibility import Subject
+from . import choice, facts as local, journal, usage
+from .claims import Coordinators
+from .eligibility import UNREADABLE, Subject
 from .journal import SETTLEMENT
 
 ARCHIVED = {"already_archived", "thread_not_listed"}
 GONE_BEFORE = "already_absent", "it was gone before this cleanup started"
-WORKFLOW_STATE = "t3-workflow-state.json"
+CLEANED = "cleaned-up"
 
 
 class Refused(ValueError):
@@ -24,18 +25,12 @@ class Entry:
     is_own = False                      # whether the invoking thread and process may work in the target
     wait_seconds = usage.WAIT_SECONDS   # an archived provider process can live on for a moment
     threads = ()                        # the host reads that `prove` needs
-    leads = ()                          # the Coordinators whose host reads `protected` needs while the worktree is there
+    coordinators = None                 # every entry names its `Coordinators`
+    protected = ()                      # further folders whose checkout is never removed
     exempt = {}                         # the workflow that may own the worktree
 
     def admit(self, record):
         """Raise `Refused` when the operation may not start yet. It runs under the lock of the operations."""
-
-    def refresh(self):
-        """Read `leads` again."""
-
-    def protected(self, threads):
-        """Further checkouts that are never removed. `threads` are the host reads of `leads`."""
-        return ()
 
     def unready(self):
         """Why the records of the workflow do not allow the deletion, as (code, detail), or None."""
@@ -62,14 +57,7 @@ class Settlement(Entry):
         self.key = worker
         self.threads = (worker[1],)
         self.exempt = {"task": (group["groupId"], command["taskId"])}
-        self._protected = None
-
-    def protected(self, _threads):
-        """The checkout of the Coordinator, as far as the host shows it now."""
-        if self._protected is None:
-            is_known, lead = observe.live_thread(self.group["leadThreadId"])
-            self._protected = (lead["worktreePath"],) if is_known and lead and lead["worktreePath"] else ()
-        return self._protected
+        self.coordinators = settling(repository.cwd, group)
 
     def unready(self):
         intent = self.use.intent if self.use else {}
@@ -90,36 +78,25 @@ class Settlement(Entry):
             found.add("archive_unproven", ", ".join(left) or "the thread is not archived")
 
 
+def settling(main, group):
+    """The Coordinators for a task of this group. Its own one counts also after the close of the group."""
+    return Coordinators(main, also=group["leadThreadId"])
+
+
 class Standalone(Entry):
-    """A directly invoked cleanup, whose own thread may still be there. The workflow state proves that the task cleanup has
-    ended, and without one the recorded audit does."""
+    """A directly invoked cleanup, whose own thread may still be there. Only the audit that is recorded for this operation
+    proves that the task cleanup before it has ended. A workflow state can come from an earlier one."""
     is_own, wait_seconds = True, 0
 
     def __init__(self, thread, path, main):
-        self.threads, self.path, self.main = (thread,), path, main
-        self.refresh()
-
-    def refresh(self):
-        # A group can start at any time, also between the evidence and the deletion.
-        leads = claims.leads(claims.load(self.main))
-        self.is_lead = self.threads[0] in leads
-        # Its own group already protects the worktree, so no other one has to be read.
-        self.leads = () if self.is_lead else tuple(leads)
+        self.threads, self.path = (thread,), path
+        self.coordinators = Coordinators(main, invoking=thread, is_required=True)
 
     def admit(self, record):
         # An empty choice deletes nothing, so it needs no proof.
         is_proven = record.get("auditedAt") or choice.is_empty(record["choice"])
-        directory = None if is_proven else bound_directory(record)
-        # A state that is there or not readable is left to the checks of each target.
-        if directory and local.is_missing(directory / WORKFLOW_STATE):
+        if not is_proven and _seems_finished(record):
             raise Refused("audit_not_recorded")
-
-    def protected(self, threads):
-        """The worktree itself while an active Coordinator works in it."""
-        found = [threads[name] for name in self.leads if threads.get(name)]
-        is_led = self.is_lead or any(lead["worktreePath"] and probe.is_inside(lead["worktreePath"], self.path)
-                                     for lead in found)
-        return (self.path,) if is_led else ()
 
     def prove(self, found, threads):
         thread = threads[self.threads[0]]
@@ -190,6 +167,20 @@ def bound_directory(record):
     path, repository = identity["worktreePath"], local.Repository.load(identity["mainRoot"])
     found = local.registration_of(repository, path)
     return gitfacts.git_directory(path, repository.common) if found and found == identity["registration"] else None
+
+
+def _seems_finished(record):
+    """Whether the bound worktree is there and its workflow state does not contradict the end of the task cleanup. Every
+    other state, also one that is not readable, is left to the checks of each target, which keep them all."""
+    try:
+        directory = bound_directory(record)
+        if directory is None:
+            return False
+        identity = record["identity"]
+        state = gitfacts.workflow_state(identity["worktreePath"], local.Repository.load(identity["mainRoot"]).common)
+        return state is None or state["stage"] == CLEANED
+    except UNREADABLE:
+        return False
 
 
 def subject_of(path):

@@ -7,12 +7,10 @@ from policy.cleanup_preferences import TARGETS
 from retirement import gitfacts
 
 from . import claims, facts as local, remote
+from .facts import GONE, PRESENT
 from .reasons import LOCAL_BRANCH, REMOTE_BRANCH, WORKTREE, Findings
 
 PROTECTED = ("main", "master")
-# How much of the task checkout is left. Its own facts are only read while it is PRESENT. After an attempt that removed a
-# part of it, its registration can still hold the branch.
-PRESENT, PARTIAL, GONE = "present", "partial", "gone"
 UNREADABLE = (OSError, ValueError, LookupError, TypeError, AttributeError, RecursionError)
 
 
@@ -33,9 +31,9 @@ class Case:
     destination: object                 # remote.Destination, remote.Unavailable, or None without an origin
     origin: object                      # remote.Origin or remote.Unavailable
     pull_requests: list                 # None when they are not known
-    protected: tuple = ()               # checkouts that are never removed
+    protected: tuple = ()               # folders whose checkout is never removed
     bound: dict = field(default_factory=dict)
-    tree: str = PRESENT
+    tree: str = PRESENT                 # how much of the checkout is left, which decides what can be read there
     unanswered: str = None              # what the host was asked for in vain, beside the pull requests
 
 
@@ -51,14 +49,21 @@ def _short(sha):
 
 
 # ---- the worktree ----
+def _is_protected(case, found):
+    """This needs no folder, so it holds for the rest of a checkout too."""
+    path = case.subject.path
+    if path == case.repository.main or any(probe.is_inside(place, path) for place in case.protected):
+        found.add("protected_checkout", f"{path} is the main checkout or the one of a Coordinator")
+        return True
+    return False
+
+
 def _place(case, found):
-    """Whether the path is the own, unprotected worktree. Without that nothing else is read there."""
+    """Whether the path is the own worktree. Without that nothing else is read there."""
     path, repository = case.subject.path, case.repository
     kind = gitfacts.path_class(path, repository.common, repository.registered)
-    if path == repository.main or any(probe.is_same(path, place) for place in case.protected):
-        found.add("protected_checkout", f"{path} is the main checkout or the one of the Coordinator")
-    elif kind == gitfacts.MISSING:
-        found.add("removal_incomplete", f"Git lists {path}, but the folder is gone")
+    if kind == gitfacts.MISSING:
+        found.add("removal_incomplete", f"the registration of {path} is left, but the folder is gone")
         # Nobody can tell any more whether it was clean.
         found.add("evidence_unreadable", f"the folder {path} is gone", REMOTE_BRANCH)
     elif kind == gitfacts.FOREIGN:
@@ -216,9 +221,10 @@ def examine(case):
     result = Result()
     found, observed = result.findings, result.observed
     steps = [lambda: _branch(case, found, observed), lambda: _origin(case, found, observed), lambda: _merge(case, found)]
-    if case.tree == PRESENT:
+    if case.tree != GONE:
         def tree():
-            if _place(case, found):
+            # The rest of a checkout says nothing about its branch and its files any more.
+            if not _is_protected(case, found) and case.tree == PRESENT and _place(case, found):
                 _checkout(case, found, observed)
                 _files(case, result)
         steps.insert(0, tree)
