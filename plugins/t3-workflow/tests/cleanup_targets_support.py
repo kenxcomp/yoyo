@@ -139,7 +139,13 @@ esac
         return path
 
     def finish_standalone(self, path):
+        """The end of the internal cleanup, with the audit of every prepared operation."""
         self.workflow_state("patch", "--json", json.dumps({"stage": "cleaned-up"}), at=path)
+        for record in sorted((self.repo / ".git/t3-cleanup-targets-v1/operations").glob("*.json")):
+            operation = json.loads(record.read_text())
+            if (operation["entry"], operation["state"], operation["identity"]["worktreePath"]) == (
+                    "standalone", "open", str(path)):
+                self.target("audited", "--operation", operation["operationId"], status="audited")
         self.host.finish(self.invoker)
 
     def saved_choice(self, *selected, workflow=PROFILES[0]):
