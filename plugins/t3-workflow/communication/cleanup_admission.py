@@ -5,8 +5,8 @@ publication, so a refused command leaves it for the next one.
 """
 from contextlib import contextmanager
 
-from cleanup_targets import choice
-from cleanup_targets.store import Store
+from cleanup_targets import choice, facts as local
+from cleanup_targets.store import ADMISSIONS, Damaged, Store
 
 from .contracts import digest, require
 from .group_receipts import authoritative_task_binding
@@ -27,6 +27,11 @@ def _plain_refusal():
         raise ValueError(exc.code) from None
 
 
+def admission_id(group_id, command_id, command, payload):
+    """Durable identifier binding a submitted settlement command to its admitted worktree registration."""
+    return "ct-admit-" + digest([group_id, command_id, command, payload])[:32]
+
+
 def _registered(repo, path):
     """(commit, full branch ref or None) of a registered worktree, or None."""
     for block in git(repo, "worktree", "list", "--porcelain", "-z").split("\0\0"):
@@ -41,13 +46,14 @@ class Admission:
 
     def __init__(self, repo, command, payload):
         self.repo, self.command, self.payload = repo, command, payload
-        self.error = self.chosen = self.identity = self.live = self.store = None
+        self.error = self.chosen = self.identity = self.live = self.registration = self.store = None
         try:
             # A replay of a published command needs none of these facts, so a failure waits for the check.
             self.chosen, self.identity = choice.decode_payload(payload[FIELD])
             self.store, self.project = Store(common(repo)), project_key(repo)
             if self.identity:
                 self.live = _registered(repo, self.identity["worktreePath"])
+                self.registration = local.registration_of(local.Repository.load(repo), self.identity["worktreePath"])
         except (ValueError, OSError) as exc:
             self.error = exc.code if isinstance(exc, choice.Refused) else "identity_mismatch"
 
@@ -80,6 +86,7 @@ class Admission:
         branch = found["taskBranch"] and "refs/heads/" + found["taskBranch"]
         return (bool(bound) and normalize_worktree_path(bound) == found["worktreePath"]
                 and found["targetRef"] == group["targetRef"] == self.command["targetRef"]
+                and bool(self.registration)
                 and self.live == (found["expectedHeadSha"], branch))
 
     def check(self, group):
@@ -96,6 +103,18 @@ class Admission:
         if self.chosen["source"] == choice.USER:
             with _plain_refusal():
                 choice.consume(self.store, self.chosen, self.subject, self.consumer)
+        if self.identity:
+            name = admission_id(self.command["groupId"], self.command["commandId"], self.command, self.payload)
+            try:
+                with self.store.lock(ADMISSIONS):
+                    if self.store.read(ADMISSIONS, name) is None:
+                        self.store.write(ADMISSIONS, name, {
+                            "version": 1, "id": name,
+                            "worktreePath": self.identity["worktreePath"],
+                            "registration": self.registration,
+                        })
+            except Damaged:
+                raise ValueError("identity_mismatch") from None
 
 
 def before_submit(repo, command, payload):

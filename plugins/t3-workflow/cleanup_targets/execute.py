@@ -223,10 +223,10 @@ class _Run:
         everything read again."""
         deadline, attempted = time.monotonic() + self.entry.wait_seconds, "acknowledged" in self._row(WORKTREE)
         while True:
-            # The answers of others can take minutes, so everything on this machine is read after them.
-            destination, origin = self._probe()
+            # The answers of others can take minutes, so origin and everything on this machine are read after them.
             threads = {name: thread for name in self.entry.threads for is_known, thread in [self._thread(name)] if is_known}
             answers = self.entry.coordinators.ask(self._thread) if self._tree() != GONE else {}
+            destination, origin = self._probe()
             repository, state = local.Repository.load(self.main), self._tree()
             if state == PARTIAL and not attempted:
                 # A part of a checkout tells nothing. Only the checks before an attempt can speak for it.

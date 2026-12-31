@@ -488,6 +488,27 @@ class Destinations(TargetsFixture):
         self.assertEqual(remote.observe(self.network, str(self.main), target, ["feat/one", "gone"]).tips,
                          {"feat/one": self.head()})
 
+    def test_ports_and_nested_paths_distinguish_repositories(self):
+        """C13: fetch and push URLs must name the same service endpoint and full repository path."""
+        for fetch_url, push_url, allowed in (
+                ("ssh://git@github.com:2222/sample/repo.git", "ssh://git@github.com:2223/sample/repo.git", False),
+                ("ssh://git@github.com:2222/sample/repo.git", "git@github.com:sample/repo.git", False),
+                ("ssh://git@github.com:2222/sample/repo.git", "https://github.com/sample/repo.git", False),
+                ("https://gitlab.example.com/group/sub/repo-a.git", "https://gitlab.example.com/group/sub/repo-b.git", False),
+                ("git@gitlab.example.com:group/sub/repo-a.git", "https://gitlab.example.com/group/sub/repo-b.git", False),
+                ("https://github.com/sample/repo.git", "git@github.com:sample/repo.git", True),
+                ("https://github.com:443/sample/repo", "ssh://git@github.com:22/sample/repo.git", True),
+                ("https://gitlab.example.com/group/sub/repo-a.git", "git@gitlab.example.com:group/sub/repo-a.git", True)):
+            with self.subTest(fetch=fetch_url, push=push_url):
+                self.git("remote", "set-url", "origin", fetch_url)
+                self.git("remote", "set-url", "--push", "origin", push_url)
+                found = self.code()
+                if allowed:
+                    self.assertIsInstance(found, remote.Destination)
+                    self.assertEqual(found.url, push_url)
+                else:
+                    self.assertEqual(found, "remote_destination_ambiguous")
+
 
 class Observations(TargetsFixture):
     def kinds(self, answer):
@@ -1306,6 +1327,53 @@ class Execution(ExecutorFixture):
             rows = self.outcome(self.execute(self.operation(flags("remoteBranch"))))
         self.assertEqual(rows[2], ("retained", "remote_tip_moved"))
 
+    def test_origin_moving_during_host_lookup_vetoes_local_targets(self):
+        """C15: origin is re-probed after potentially slow host lookups before local mutations."""
+        for label, chosen, pre_remove in (
+                ("worktree-only", flags("worktree"), False),
+                ("local-branch-recovery", flags("worktree", "localBranch"), True)):
+            with self.subTest(label):
+                self.setUp()
+                name = self.operation(chosen)
+                directory = self.usable(name)
+                if pre_remove:
+                    # Simulate recovery after worktree was already deleted by this operation.
+                    record = self.context.book.read(name)
+                    record["targets"][0].update(status="deleted", acknowledged=True, attribution="executor")
+                    self.context.book.save(record)
+                    self.git("worktree", "remove", self.path)
+                real, moved = observe.live_thread, []
+
+                def delayed(thread_name):
+                    if not moved:
+                        moved.append(thread_name)
+                        self.git("update-ref", "refs/heads/feat/one", "main", at=self.bare)
+                    return real(thread_name)
+                with patch.object(observe, "live_thread", delayed):
+                    rows = self.outcome(self.execute(name, directory))
+                if pre_remove:
+                    self.assertEqual(rows[1], ("retained", "remote_tip_moved"))
+                    self.assertTrue(self.left()[1])
+                else:
+                    self.assertEqual(rows[0], ("retained", "remote_tip_moved"))
+                    self.assertTrue(self.left()[0])
+
+    def test_same_folder_observe_loop_terminates_unreadable_prepare(self):
+        """C16: repeating observe on one folder ends prepare with evidence_unreadable."""
+        self.shim("gh", "exit 1")
+        self.group(lead="silent")
+        directory = self.evidence_directory()
+        for _ in range(observe.TRIES):
+            answer = commands.collect(self.context, directory, worktree=self.path, thread=THREAD, target="main")
+            if not answer["missing"]:
+                break
+        self.assertEqual(answer["missing"], [])
+        prepared = commands.prepare(self.context, self.path, THREAD,
+                                    choice.saved(self.view("")["profiles"][choice.TASK], choice.TASK), directory, "main")
+        self.assertEqual(prepared["status"], "prepared")
+        self.assertEqual([(row["disposition"], row["reason"]) for row in prepared["rows"]],
+                         [("keep", "evidence_unreadable")] * 3)
+
 
 def late_group(repository, *_args, **_kwargs):
     """Stands for a check of the group records. Only records that are read after the start of the late group show it."""
@@ -1568,6 +1636,22 @@ class SettledCoordinators(settlement.SettlementTargets):
         self.host.thread(settlement.LEAD)["worktreePath"] = str(self.path)
         self.show(settlement.LEAD)
         self.assertEqual(self.outcome(self.execute(gid, directory))[1], ("retained", "protected_checkout"))
+
+    def test_replacement_worktree_after_settlement_admission_is_retained(self):
+        """C14: re-adding the same path/branch/SHA after admission cannot be deleted under the old selection."""
+        gid = self.settled(ALL)
+        branch = self.git("branch", "--show-current", at=self.path)
+        bare = self.tmp / "origin.git"
+        self.git("init", "--bare", "-q", bare)
+        self.git("remote", "add", "origin", bare)
+        self.git("push", "-q", "origin", "main", branch)
+        self.git("worktree", "remove", self.path)
+        self.git("worktree", "add", "-q", self.path, branch)
+        rows = self.outcome(self.execute(gid))
+        self.assertEqual(rows, [("retained", "confirmed_facts_changed")] * 3)
+        self.assertTrue(self.path.exists())
+        self.assertTrue(local.has_ref(str(self.repo), branch))
+        self.assertTrue(bool(self.git("ls-remote", "--heads", bare, branch)))
 
     def test_the_run_without_an_answer(self):
         gid = self.settled()

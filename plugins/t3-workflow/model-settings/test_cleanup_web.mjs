@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {CLEANUP_FLAGS, acceptCleanup, isCleanupDirty, renderCleanupCards, resolveCleanup} from './web/cleanup.js';
+import {acceptPolicyRevision, policyDraft} from './web/profiles.js';
 import {messages} from './web/i18n.js';
 
 /** Only what the cards use. */
@@ -127,4 +128,17 @@ test('an own save moves only the drafts of the same revision', () => {
   assert.equal(drafts.coordinatorCleanup.revision, 'r0');
   assert.equal(isCleanupDirty(state, {taskCleanup: drafts.taskCleanup}, 'global'), false);
   assert.equal(isCleanupDirty({}, drafts, 'global'), false);
+});
+
+test('C17: an own cleanup save advances a matching strategy draft revision without masking foreign writes', () => {
+  const before = {revision: 'r1', metrics: false, layers: {global: {tier: '', shadow: null}}};
+  const after = {revision: 'r2', metrics: false, layers: {global: {tier: '', shadow: null}}};
+  const matching = {policy: {...policyDraft(before, 'global', null), tier: 'standard'}};
+  acceptPolicyRevision(before, after, matching);
+  assert.equal(matching.policy.revision, 'r2');
+  assert.equal(matching.policy.tier, 'standard');
+
+  const stale = {policy: {...policyDraft({...before, revision: 'r0'}, 'global', null), tier: 'standard'}};
+  acceptPolicyRevision(before, after, stale);
+  assert.equal(stale.policy.revision, 'r0');
 });

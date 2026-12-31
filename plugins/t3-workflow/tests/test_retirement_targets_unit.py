@@ -756,3 +756,18 @@ class CommandLine(TargetsRun):
         _steps, answer = self.drive(until="deliver-summary")
         self.assertNotIn("targets", answer["summary"])
         self.assertTrue(self.path.exists())
+
+    def test_repeating_collect_on_same_folder_terminates_unreadable_preflight(self):
+        """C16: repeating collect on one folder gives up unreadable Coordinator reads and finishes preflight."""
+        self.grouped()
+        self.git("branch", "next", "main")
+        groups.bootstrap(self.repo, target_ref="refs/heads/next", lead_thread="silent-lead", project="p",
+                         inherit_prefs=False)
+        directory = self.evidence(collect=False)
+        for _ in range(observe.TRIES):
+            answer = execute.collect(self.repo, LEAD, directory, self.option)
+            if not any(row["subject"] == "silent-lead" for row in answer["missing"]):
+                break
+        plan = self.preflight(evidence=directory)
+        self.assertEqual(plan["verdict"], "clean", plan["blockers"])
+        self.assertEqual(self.reasons(plan=plan), ["evidence_unreadable"] * 3)

@@ -50,7 +50,7 @@ Read [cleanup targets](../../references/cleanup-targets.md) first. It has the ex
    python3 -B "$T3CT" prompt --workflow taskCleanup --thread "$T3CODE_THREAD_ID" --worktree "$HOST_ROOT"
    python3 -B "$T3CT" choose --prompt "$PROMPT_ID" --thread "$T3CODE_THREAD_ID" --answer "$ANSWER_JSON"
    ```
-3. Collect the evidence until nothing is missing that you can read, and prepare. On `evidence_needed` repeat both with a new folder. Add `--target-branch "$TARGET_BRANCH"` to both only when no workflow state exists:
+3. Collect the evidence on the **same** folder `$D` until `observe` reports no missing requests (repeating `observe` on `$D` up to three times lets unreadable reads terminate as `evidence_unreadable`; use a new folder only if `$D` expired after 15 minutes), then run `prepare`. Add `--target-branch "$TARGET_BRANCH"` to both only when no workflow state exists:
    ```bash
    python3 -B "$T3CT" observe --worktree "$HOST_ROOT" --thread "$T3CODE_THREAD_ID" --evidence "$D"
    python3 -B "$T3CT" prepare --worktree "$HOST_ROOT" --thread "$T3CODE_THREAD_ID" --choice "$CHOICE_JSON" --evidence "$D"

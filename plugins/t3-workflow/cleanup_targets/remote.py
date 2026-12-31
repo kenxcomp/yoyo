@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import os
 import signal
 import subprocess
+from urllib.parse import urlsplit
 
 from communication.contracts import digest
 from retirement import gitfacts
@@ -105,10 +106,53 @@ def _urls(network, main, *options):
     return [line for line in text.split("\n") if line] if code == 0 else []
 
 
+_DEFAULT_PORTS = {"https": 443, "http": 80, "ssh": 22, "git": 9418}
+
+
+def _clean_repo_path(path):
+    """Normalized full repository path without leading/trailing slashes or `.git`, or None."""
+    raw = path.strip("/")
+    if not raw or "?" in raw or "#" in raw:
+        return None
+    raw = raw.removesuffix(".git")
+    parts = raw.split("/")
+    if len(parts) < 2 or any(part in ("", ".", "..") for part in parts):
+        return None
+    return "/".join(parts).lower()
+
+
+def _repository_identity(url):
+    """Endpoint and full repository path, or None when transport equivalence cannot be proven."""
+    if "://" in url:
+        parsed = urlsplit(url)
+        scheme = parsed.scheme.lower()
+        if scheme == "file" or parsed.query or parsed.fragment or not parsed.hostname:
+            return None
+        try:
+            port = parsed.port
+        except ValueError:
+            return None
+        repo_path = _clean_repo_path(parsed.path)
+        if repo_path is None:
+            return None
+        host = parsed.hostname.lower()
+        if scheme in ("https", "ssh") and port in (None, _DEFAULT_PORTS[scheme]):
+            return ("default", host, repo_path)
+        return (scheme, host, port if port is not None else _DEFAULT_PORTS.get(scheme), repo_path)
+    authority, colon, path = url.partition(":")
+    if not colon or "/" in authority:
+        return None
+    host = authority.rpartition("@")[2].strip().lower()
+    if not host or ":" in host:
+        return None
+    repo_path = _clean_repo_path(path)
+    return ("default", host, repo_path) if repo_path is not None else None
+
+
 def _same_repository(fetch, push):
     if fetch == push:
         return True
-    ours, theirs = gitfacts.hosted_repository(fetch), gitfacts.hosted_repository(push)
+    ours, theirs = _repository_identity(fetch), _repository_identity(push)
     return ours is not None and ours == theirs
 
 

@@ -10,6 +10,7 @@ from . import choice, facts as local, journal, usage
 from .claims import Coordinators
 from .eligibility import UNREADABLE, Subject
 from .journal import SETTLEMENT
+from .store import ADMISSIONS, Damaged, Store
 
 ARCHIVED = {"already_archived", "thread_not_listed"}
 GONE_BEFORE = "already_absent", "it was gone before this cleanup started"
@@ -151,7 +152,21 @@ def settlement(cwd, group_id, command_id, start):
         raise Refused("identity_mismatch")
     name = journal.operation_id(SETTLEMENT, group_id, command_id, digest(frozen))
     binding = {"groupId": group_id, "commandId": command_id, "taskId": command["taskId"], "thread": worker[1]}
-    record = start(name, SETTLEMENT, binding, chosen, subject, identity and identity["ignored"])
+    registration = None
+    if identity is not None:
+        from communication.cleanup_admission import admission_id
+        admitted_name = admission_id(group_id, command_id, command, frozen["payload"])
+        try:
+            admitted = Store(repository.common).read(ADMISSIONS, admitted_name)
+        except Damaged:
+            admitted = None
+        if (admitted and admitted.get("worktreePath") == identity["worktreePath"]
+                and isinstance(admitted.get("registration"), str) and admitted["registration"]):
+            registration = admitted["registration"]
+        else:
+            registration = "admission-unproven"
+    record = start(name, SETTLEMENT, binding, chosen, subject, identity and identity["ignored"],
+                   registration=registration)
     return record, Settlement(repository, group, command, use, worker, path)
 
 

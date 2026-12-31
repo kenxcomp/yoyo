@@ -44,8 +44,8 @@ class Context:
             raise Refused("subject_unknown")
         return place
 
-    def new_or_known(self, name, entry, binding, chosen, subject, ignored):
-        """The record of an operation. A first run binds what is there now."""
+    def new_or_known(self, name, entry, binding, chosen, subject, ignored, *, registration=None):
+        """The record of an operation. A first run binds what is there now, unless the entry bound a registration."""
         known = self.book.read(name)
         if known:
             return known
@@ -55,8 +55,9 @@ class Context:
                 origin = remote.observe(self.network, self.main, found, [])
             except remote.Unavailable:
                 pass        # The first check finds this again and retains the targets.
+        bound_registration = local.registration_of(self.repository, subject.path) if registration is None else registration
         return journal.new(name, entry, binding, chosen, subject, main=self.main,
-                           registration=local.registration_of(self.repository, subject.path),
+                           registration=bound_registration,
                            ignored=ignored or {"copies": [], "unknown": []}, origin=planning.origin_facts(found, origin))
 
 

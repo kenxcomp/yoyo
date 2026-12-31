@@ -44,7 +44,7 @@ If an active run was confirmed without `--targets`, continue it without them.
 
 ## Evidence
 
-Do this again before every `preflight`, `confirm` and `next`, always with a new folder:
+Do this again before every `preflight`, `confirm` and `next`, starting a fresh folder per phase (or when expired):
 
 1. `python3 -B "$RETIRE" scope --thread "$T3CODE_THREAD_ID" [--targets "$TARGETS"]`. On `refused`, tell the user the reason and stop.
 2. `python3 -B "$RETIRE" collect --thread "$T3CODE_THREAD_ID" --dir "$D" [--targets "$TARGETS"]`. It runs the local reads itself.
@@ -60,7 +60,7 @@ Repeat step 3 until `missing` has nothing more that you can read.
 If `t3_thread_read` answers `thread_not_found`, save that error object as the raw result: the thread was deleted. If any
 other result cannot be read, go on without it. The CLI then names the missing evidence.
 
-A request without `tool` is one that `collect` runs itself. If `preflight` returns `evidenceNeeded`, collect again and repeat it before you show anything.
+A request without `tool` is one that `collect` runs itself. If `preflight` returns `evidenceNeeded`, repeat `collect` on the **same** folder `$D` until no missing request remains (three calls per unreadable request let `preflight` finish with `evidence_unreadable` rows instead of looping; use a new folder only when `$D` has expired) and then re-run `preflight` before you show anything.
 Before `next`, collect without `--targets`.
 
 ## 1. Check

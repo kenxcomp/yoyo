@@ -95,9 +95,7 @@ It runs the local reads itself and prints `{"collection", "written", "missing"}`
 `args`, save the raw result as `$D/raw/<id>.json`, and run the same `observe` again until nothing is missing that you can read. Save the pages of
 `pull_request_list` as one array in the order of reading. A request without `tool` is one that `observe` runs itself, so only repeat the command.
 
-Evidence is valid for 15 minutes. When an answer is `evidence_needed`, use a **new** folder and repeat the same command. After two collections
-without a usable result the affected targets are kept with `evidence_unreadable`, so this always ends. Delete the folder at the end of the turn: it
-contains thread contents.
+Evidence is valid for 15 minutes. For `plan` and `prepare`, repeat `observe` on the **same** folder until no missing request remains (three calls per unreadable request give up so `plan`/`prepare` ends with `evidence_unreadable` rows); use a new folder only when the collection has expired. For `run` and `resume`, when an answer is `evidence_needed`, use a **new** folder and repeat the same command — after two collections without a usable result the affected targets are kept with `evidence_unreadable`, so this always ends. Delete the folder at the end of the turn: it contains thread contents.
 
 The standalone lane and a retirement also need a read of the Coordinator thread of every other active Project Group in this repository, because an idle
 one is in no listing of active threads. A host without the CLI gets one request for each. A settlement makes the same reads itself and never requests one

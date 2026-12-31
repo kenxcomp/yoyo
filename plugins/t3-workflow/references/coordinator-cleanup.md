@@ -434,7 +434,7 @@ A saved preference only skips the question about the targets. The complete Dry-R
 
 - **Refused choice.** `scope` answers `refused`, `collect` returns its empty answer, `preflight` has the verdict `refused`, and `confirm` stores nothing. `reasons` holds the code.
 - **Evidence.** `scope` and `collect` also list the reads for the targets. `preflight` has the additional key `evidenceNeeded`. While it is not empty, the
-  verdict is `blocked` with `evidence_missing`: collect these requests and run it again. After two collections without a usable result, the affected targets are kept.
+  verdict is `blocked` with `evidence_missing`: repeat `collect` on the **same** evidence folder until no missing request remains (three calls per unreadable request give up so `preflight` finishes with `evidence_unreadable` rows); start a new folder only when the collection has expired. During execution (`reclaim-targets`), use a new folder on `evidence_needed` (after two collections without a usable result the affected targets are kept).
 - **Dry-Run.** Each Worker has exactly three rows. `dryRun.targets` holds those with `delete` and `conditional`. A kept one is in `dryRun.stays` with the kind `cleanup_target`.
   These rows replace the two `stays` rows for the Worker's worktree and branch. The `text` of each row and each path of an inventory are in `mustInclude`.
 - **Step.** `reclaim-targets` handles all selected targets of one Worker, directly after its archive. A Worker that is archived already gets it at the same place. Nothing is

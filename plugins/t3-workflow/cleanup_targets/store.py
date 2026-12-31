@@ -7,8 +7,8 @@ from communication.contracts import digest, require
 from communication.group_store import atomic_write_json, ensure_private_dir, read_private_json, wait_flock
 
 DIRECTORY = "t3-cleanup-targets-v1"
-PROMPTS, SELECTIONS, OPERATIONS = "prompts", "selections", "operations"
-FOLDERS = (PROMPTS, SELECTIONS, OPERATIONS)
+PROMPTS, SELECTIONS, ADMISSIONS, OPERATIONS = "prompts", "selections", "admissions", "operations"
+FOLDERS = (PROMPTS, SELECTIONS, ADMISSIONS, OPERATIONS)
 _NAME = re.compile(r"[a-z0-9-]{1,80}")
 
 

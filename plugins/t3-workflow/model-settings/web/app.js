@@ -1,4 +1,4 @@
-import {activeRecommendation, consume, pendingPolicy, renderProfiles, resetProfile, roleRecommendations, sameChoice, supportsRole} from './profiles.js';
+import {acceptPolicyRevision, activeRecommendation, consume, pendingPolicy, renderProfiles, resetProfile, roleRecommendations, sameChoice, supportsRole} from './profiles.js';
 import {profileCopy} from './profile-copy.js';
 import {acceptCleanup, isCleanupDirty, renderCleanupCards} from './cleanup.js';
 import {element, field, hue, icon} from './elements.js';
@@ -81,6 +81,7 @@ async function request(body, notice) {
     if (body?.action === 'cleanup') {
       delete cleanupDrafts[body.profile];
       acceptCleanup(state, cleanupDrafts, data.cleanup);
+      acceptPolicyRevision(state.policy, data.policy);
       state.policy = data.policy;
       renderCleanup();
       notify(notice);
