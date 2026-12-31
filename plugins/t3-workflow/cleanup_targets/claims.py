@@ -12,6 +12,14 @@ def _paths(use):
     return filter(None, (use.task.get("worktreePath"), use.flow.get("worker"), use.intent.get("expectedWorktree")))
 
 
+def _is_settled(use):
+    """Whether the group has finished with the worktree. A completed task still waits for its settlement, but not in a
+    closed group."""
+    if use.is_open or use.leftovers():
+        return False
+    return use.intent.get("settled") is True or use.group.get("status", "active") != "active"
+
+
 def _retirements(common):
     """Every active retirement. A damaged ledger raises."""
     folder = common / ledger.DIRECTORY
@@ -35,7 +43,7 @@ def running(repository, path, *, task=None, coordinator=None):
         return f"the workflow record {repository.unreadable[0][0]} is not readable"
     for use in repository.uses:
         name = use.group["groupId"], use.task_id
-        if (name != task and use.group["leadThreadId"] != coordinator and (use.is_open or use.leftovers())
+        if (name != task and use.group["leadThreadId"] != coordinator and not _is_settled(use)
                 and any(probe.is_same(found, path) for found in _paths(use))):
             return f"the task {'/'.join(name)} is not settled"
     for record in repository.orphans:

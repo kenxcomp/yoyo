@@ -150,4 +150,3 @@ def standalone(record):
 
 def subject_of(path):
     return f"worktree:{path}"
-

@@ -295,7 +295,14 @@ class _Run:
         self.entry.fence()
         row = self._row(target)
         row.update(status=ATTEMPTING, observedSha=observed, acknowledged=False)
-        self.book.save(self.record)
+        try:
+            self.book.save(self.record)
+        except (OSError, ValueError):
+            # No Git command has started. Without a record of the attempt none may.
+            del row["acknowledged"]
+            self._finish(target, "evidence_unreadable", "the attempt could not be recorded, so nothing was deleted",
+                         observed=observed)
+            return
         options = {}
         if target == WORKTREE:
             argv = mutations.remove_worktree(self.main, self.path)

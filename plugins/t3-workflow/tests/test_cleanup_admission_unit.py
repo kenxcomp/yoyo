@@ -68,8 +68,10 @@ class SettlementTargets(SettlementSupport, RetirementExecutionFixture):
 
     def assert_refused(self, code, *args, **kwargs):
         files = {path: path.read_bytes() for path in (self.repo / ".git").rglob("*.json")}
-        with self.assertRaisesRegex(ValueError, code):
+        with self.assertRaisesRegex(ValueError, code) as caught:
             self.try_submit(*args, **kwargs)
+        # `t3-flow.py` hides the text of a subclass.
+        self.assertIs(type(caught.exception), ValueError)
         self.assertEqual({path: path.read_bytes() for path in (self.repo / ".git").rglob("*.json")}, files)
 
 

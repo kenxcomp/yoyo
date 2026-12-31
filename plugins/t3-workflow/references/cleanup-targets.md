@@ -130,6 +130,8 @@ python3 -B "$T3CT" run --retirement "$T" --action "$ACTION_ID" --evidence "$D"
 python3 -B "$T3CT" resume --operation "$OPERATION_ID" --evidence "$D"
 ```
 
+For a retirement, the action `reclaim-targets` holds this command in `argv`. Replace its `{evidence}` with the folder.
+
 Start them outside of the worktree that may be deleted. The main checkout is the usual place.
 
 | Answer | Do |
@@ -186,4 +188,4 @@ the `resume` command, and the Main Window runs it when the user asks for it.
 `identity_mismatch` run `observe` and `plan` again. For `profile_changed` and the codes that start with `selection_`, start again with `prompt`.
 
 **Retirement.** One choice file serves `scope`, `collect`, `preflight` and `confirm` (`--targets`). Each Worker gets three rows in the Dry-Run and the step
-`reclaim-targets` after its archive. See [coordinator retirement](coordinator-cleanup.md#8-cleanup-targets).
+`reclaim-targets` after its archive. The text of each row is in `mustInclude`. See [coordinator retirement](coordinator-cleanup.md#8-cleanup-targets).

@@ -797,15 +797,19 @@ class Claims(TargetsFixture):
     def repository_with(self, *uses, orphans=(), unreadable=()):
         return SimpleNamespace(common=self.main / ".git", uses=uses, orphans=orphans, unreadable=unreadable)
 
-    def use(self, *, is_open=True, leftovers=(), path=None):
-        return SimpleNamespace(group={"groupId": "g", "leadThreadId": "lead"}, task_id="t", is_open=is_open,
-                               leftovers=lambda: leftovers, task={"worktreePath": path or str(self.path)}, flow={}, intent={})
+    def use(self, *, is_open=True, leftovers=(), path=None, status="active", **intent):
+        return SimpleNamespace(group={"groupId": "g", "leadThreadId": "lead", "status": status}, task_id="t", is_open=is_open,
+                               leftovers=lambda: leftovers, task={"worktreePath": path or str(self.path)}, flow={},
+                               intent=intent)
 
-    def test_only_a_running_task_of_somebody_else_owns_the_worktree(self):
+    def test_only_an_unsettled_task_of_somebody_else_owns_the_worktree(self):
         run = lambda *uses, **fields: claims.running(self.repository_with(*uses), str(self.path), **fields)
         self.assertIn("g/t", run(self.use()))
         self.assertIn("g/t", run(self.use(is_open=False, leftovers=("x",))))
-        self.assertIsNone(run(self.use(is_open=False)))
+        self.assertIn("g/t", run(self.use(is_open=False)))
+        self.assertIn("g/t", run(self.use(is_open=False, leftovers=("x",), status="closed")))
+        self.assertIsNone(run(self.use(is_open=False, settled=True)))
+        self.assertIsNone(run(self.use(is_open=False, status="closed")))
         self.assertIsNone(run(self.use(path=str(self.main))))
         self.assertIsNone(run(self.use(), task=("g", "t")))
         self.assertIsNone(run(self.use(), coordinator="lead"))
@@ -1169,10 +1173,16 @@ class Recovery(ExecutorFixture):
     def test_an_unwritable_attempt_changes_nothing(self):
         name = self.operation()
         directory = self.usable(name)
-        with patch.object(journal.Journal, "save", side_effect=OSError), self.assertRaises(OSError):
-            self.execute(name, directory)
+        write = journal.Journal.save
+
+        def save(book, record):
+            if any(row["status"] == "attempting" for row in record["targets"]):
+                raise OSError
+            write(book, record)
+        with patch.object(journal.Journal, "save", save):
+            answer = self.execute(name, directory)
+        self.assertEqual(self.outcome(answer), [("retained", "evidence_unreadable")] * 3)
         self.assertEqual(self.left(), [True] * 3)
-        self.assertEqual(self.outcome(self.execute(name, directory)), [DONE] * 3)
 
 
 class ClaimedOperations(ExecutorFixture):

@@ -3,6 +3,8 @@
 Git is read before the group lock, and the records are checked under it. The user's selection is used directly before the
 publication, so a refused command leaves it for the next one.
 """
+from contextlib import contextmanager
+
 from cleanup_targets import choice
 from cleanup_targets.store import Store
 
@@ -14,6 +16,15 @@ from .state import common, git, project_key
 FIELD = "cleanupTargets"
 CONFIRMED = "user-confirmed"
 SOURCES = {CONFIRMED: (choice.SAVED, choice.USER), "autonomous-policy": (choice.SAVED,)}
+
+
+@contextmanager
+def _plain_refusal():
+    """The group commands show the text of a plain ValueError only, so a refused choice becomes one with its code."""
+    try:
+        yield
+    except choice.Refused as exc:
+        raise ValueError(exc.code) from None
 
 
 def _registered(repo, path):
@@ -77,12 +88,14 @@ class Admission:
         require(self.chosen["source"] in SOURCES.get(self.command["authSource"], ()), "source_refused")
         require(self._is_local(group), "task_not_local")
         require(self.identity is None or self._is_same_task(group), "identity_mismatch")
-        choice.check(self.store, self.chosen, self.project, self.subject, self.consumer)
+        with _plain_refusal():
+            choice.check(self.store, self.chosen, self.project, self.subject, self.consumer)
         return self._use
 
     def _use(self):
         if self.chosen["source"] == choice.USER:
-            choice.consume(self.store, self.chosen, self.subject, self.consumer)
+            with _plain_refusal():
+                choice.consume(self.store, self.chosen, self.subject, self.consumer)
 
 
 def before_submit(repo, command, payload):

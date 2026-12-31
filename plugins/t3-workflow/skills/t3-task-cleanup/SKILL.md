@@ -260,7 +260,7 @@ Only after Step 0a prepared an operation, and after Step 5 is complete: every au
    cd "$MAIN_ROOT" && python3 -B "$T3CT" run --operation "$OPERATION_ID" --evidence "$D"
    ```
    On `evidence_needed` repeat 1 and 2 from `MAIN_ROOT` with a new folder, because an earlier target can be deleted already. After `finished` run no further command in the worktree.
-3. Report the Step 5 results and the three rows with their reasons. If the worktree was deleted, tell the user that this thread has no worktree any more and can be closed or archived.
+3. Report the Step 5 results and the three rows with their reasons. If the worktree was deleted, tell the user that the worktree is gone and to close or archive this thread.
 4. If the run was interrupted, `resume` finishes it later from the main checkout. Give the user the operation ID:
    ```bash
    cd "$MAIN_ROOT" && python3 -B "$T3CT" resume --operation "$OPERATION_ID" --evidence "$D"
