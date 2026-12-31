@@ -3,6 +3,7 @@
 For each target: every check, the durable `attempting`, the Git command, its recorded success, the read back, and the durable
 terminal row. Only then the next target starts, so a run that ends anywhere can be continued.
 """
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import sys
@@ -223,10 +224,30 @@ class _Run:
         everything read again."""
         deadline, attempted = time.monotonic() + self.entry.wait_seconds, "acknowledged" in self._row(WORKTREE)
         while True:
-            # The answers of others can take minutes, so origin and everything on this machine are read after them.
-            threads = {name: thread for name in self.entry.threads for is_known, thread in [self._thread(name)] if is_known}
-            answers = self.entry.coordinators.ask(self._thread) if self._tree() != GONE else {}
-            destination, origin = self._probe()
+            # Probe origin and read host threads concurrently, then refresh whichever finished earlier if it did not veto.
+            def read_probe():
+                return self._probe(), time.monotonic()
+
+            def read_host():
+                got_threads = {name: thread for name in self.entry.threads
+                               for is_known, thread in [self._thread(name)] if is_known}
+                t_threads = time.monotonic()
+                got_answers = self.entry.coordinators.ask(self._thread) if self._tree() != GONE else {}
+                return got_threads, got_answers, t_threads, time.monotonic()
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                probe_future = pool.submit(read_probe)
+                host_future = pool.submit(read_host)
+                (destination, origin), t_probe = probe_future.result()
+                threads, answers, t_threads, t_coord = host_future.result()
+            if t_probe > t_coord and self._tree() != GONE:
+                protected_now, silent_now = self.entry.coordinators.judge(self.path, answers)
+                if not silent_now and not any(probe.is_inside(place, self.path) for place in protected_now):
+                    answers = self.entry.coordinators.ask(self._thread)
+            elif max(t_threads, t_coord) > t_probe:
+                if (isinstance(origin, remote.Origin)
+                        and (self.branch is None or origin.tip(self.branch) in (self.expected, None))):
+                    destination, origin = self._probe()
             repository, state = local.Repository.load(self.main), self._tree()
             if state == PARTIAL and not attempted:
                 # A part of a checkout tells nothing. Only the checks before an attempt can speak for it.

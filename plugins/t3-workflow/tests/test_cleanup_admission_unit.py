@@ -343,6 +343,19 @@ class Plans(SettlementTargets):
         answer = commands.prepare(context, path, WORKER, self.saved(), "/nonexistent", "main")
         self.assertEqual([row["reason"] for row in answer["rows"]], ["owned_by_workflow"] * 3, answer)
 
+    def test_unreadable_registration_omits_payload_so_settlement_proceeds(self):
+        """C7: a listed worktree with a damaged .git pointer retains targets and omits cleanupTargets."""
+        gid = self.unit()
+        path = self.member(gid)
+        (path / ".git").write_text("not a gitdir pointer\n")
+        answer = self.plan(gid, self.saved())
+        self.assertEqual(answer["status"], "planned")
+        self.assertEqual({row["disposition"] for row in answer["rows"]}, {"keep"})
+        self.assertIsNone(answer["cleanupTargets"])
+        submitted = super(Plans, self).submit(gid, "settle-ordinary", "task.settle",
+                                              payload={"worktreePath": str(path)}, taskId=TASK, workerThreadId=WORKER)
+        self.assertTrue(submitted["submitted"])
+
 
 del SettlementSupport, RetirementExecutionFixture
 if __name__ == "__main__":

@@ -80,8 +80,9 @@ async function request(body, notice) {
     }
     if (body?.action === 'cleanup') {
       delete cleanupDrafts[body.profile];
+      const matched = body.cleanupRevision === state.cleanup?.revision;
       acceptCleanup(state, cleanupDrafts, data.cleanup);
-      acceptPolicyRevision(state.policy, data.policy);
+      if (matched) acceptPolicyRevision(state.policy, data.policy);
       state.policy = data.policy;
       renderCleanup();
       notify(notice);

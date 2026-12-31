@@ -95,6 +95,21 @@ def _projections(settings, data):
     return store._view(data, settings.keys), cleanup_preferences.view(data, settings.git_project_key)
 
 
+def read_projections(settings):
+    """Build both panel projections from one strategy.json read so revisions always describe the same snapshot."""
+    has_policy = (ROOT / "policy/preferences.py").is_file()
+    has_cleanup = (ROOT / "policy/cleanup_preferences.py").is_file()
+    if not has_policy:
+        return None, cleanup_view(settings) if has_cleanup else None
+    from policy import preferences as store
+    data = store._read()
+    policy = store._view(data, settings.keys)
+    if not has_cleanup:
+        return policy, None
+    from policy import cleanup_preferences
+    return policy, cleanup_preferences.view(data, settings.git_project_key)
+
+
 def set_cleanup(settings, request):
     from policy import cleanup_preferences as store
     project, workflow, scope, value = settings.git_project_key, request["profile"], request["scope"], request["value"]
@@ -475,6 +490,7 @@ def panel_state(settings, data, layers, *, include_personal=True, refresh_person
     saved_ids = set(data.get("confirmed", []))
     confirmed_providers = set(data.get("confirmedProviders", []))
     excluded_providers = set(data.get("excludedProviders", []))
+    policy_proj, cleanup_proj = read_projections(settings)
     result.update(recommendation=current, refresh=refresh_status(current, data),
                   research=research.read_research(data),
                   demotedScopes=demoted_scopes,
@@ -487,8 +503,8 @@ def panel_state(settings, data, layers, *, include_personal=True, refresh_person
                   excludedProviders=sorted(excluded_providers),
                   rollback=[s for s, key in {"global": "global", **settings.keys}.items()
                             if key and key in data.get("previous", {})],
-                  policy=preferences(settings.keys),
-                  cleanup=cleanup_view(settings),
+                  policy=policy_proj,
+                  cleanup=cleanup_proj,
                   personal=personal(settings, data, models, refresh=refresh_personal) if include_personal else None)
     return result
 

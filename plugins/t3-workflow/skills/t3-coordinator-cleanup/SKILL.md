@@ -60,7 +60,7 @@ Repeat step 3 until `missing` has nothing more that you can read.
 If `t3_thread_read` answers `thread_not_found`, save that error object as the raw result: the thread was deleted. If any
 other result cannot be read, go on without it. The CLI then names the missing evidence.
 
-A request without `tool` is one that `collect` runs itself. If `preflight` returns `evidenceNeeded`, repeat `collect` on the **same** folder `$D` until no missing request remains (three calls per unreadable request let `preflight` finish with `evidence_unreadable` rows instead of looping; use a new folder only when `$D` has expired) and then re-run `preflight` before you show anything.
+A request without `tool` is one that `collect` runs itself. For both `preflight` and `confirm` with `--targets`, if `preflight` returns `evidenceNeeded` or `confirm` refuses with `evidence_missing` because a target read remains unreadable, repeat `collect` on the **same** phase folder `$D` until no missing target request remains (three calls per unreadable request exhaust it so `preflight` emits retained `evidence_unreadable` rows and `confirm` reproduces the matching retained plan once the human confirmation message is present; start a new folder only if `$D` expired after 15 minutes), then re-run `preflight` or `confirm`.
 Before `next`, collect without `--targets`.
 
 ## 1. Check
@@ -98,7 +98,7 @@ threads can. A `conditional` worktree is removed only if the cleanup of its task
 Then ask the user to send the `code` as a message of its own while this thread is idle, and end the turn. An answer in a
 dialog does not count.
 
-In the next turn run `confirm` with the same `--accept` and `--targets` options and the digest of the plan that you showed. On
+In the next turn start a fresh confirmation folder `$D`, collect the human message and target evidence (repeating `collect` on that **same** `$D` up to three times for any unreadable target request if `confirm` returns `evidence_missing`), and run `confirm` with the same `--accept` and `--targets` options and the digest of the plan that you showed. On
 `plan_changed`, show what `preflight` says now and ask again. On `confirmation_queued`, ask the user to send the code
 again. On `plan_not_shown`, show the complete Dry-Run again and ask for the code again. On `confirmation_not_human`,
 explain that only the user's own message in the app counts.

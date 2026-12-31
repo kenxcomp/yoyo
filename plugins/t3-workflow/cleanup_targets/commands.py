@@ -147,6 +147,9 @@ def plan(context, group_id, task_id, chosen, evidence):
     if subject.branch != context.repository.registered[path]["branch"]:
         # A paused operation hides the branch, and `group submit` accepts only what the worktree shows. Every row is kept.
         return answer(rows)
+    if not local.registration_of(context.repository, path):
+        # Without a readable registration `group submit` refuses the payload, while every row is already kept.
+        return answer(rows)
     return answer(rows, {**chosen, "identity": {
         "worktreePath": path, "taskBranch": subject.branch, "expectedHeadSha": subject.expected, "targetRef": target_ref,
         "ignored": inventory.shown()}})

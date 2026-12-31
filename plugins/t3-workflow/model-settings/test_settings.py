@@ -304,6 +304,40 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(cleared["policy"]["effective"]["tier"], "deep")
         self.assertEqual(cleared["cleanup"]["profiles"]["taskCleanup"]["status"], "not_configured")
 
+    def test_panel_state_reads_strategy_once_so_cleanup_save_cannot_mask_concurrent_policy_write(self):
+        """C17: policy and cleanup projections share one strategy.json read so concurrent strategy edits conflict."""
+        from policy import preferences as policy_store
+        request = self.start_api()
+        calls = []
+        real_read = policy_store._read
+
+        def counting_read(*args, **kwargs):
+            calls.append(1)
+            return real_read(*args, **kwargs)
+
+        with unittest.mock.patch.object(policy_store, "_read", counting_read):
+            status, initial = request()
+        self.assertEqual(status, 200)
+        self.assertEqual(len(calls), 1)
+        # Concurrent strategy edit after initial GET invalidates the initial cleanupRevision too.
+        concurrent_status, concurrent = request(dict(
+            action="policy", scope="global", tier="deep", policyRevision=initial["policy"]["revision"]))
+        self.assertEqual(concurrent_status, 200)
+        value = dict(worktree=True, localBranch=False, remoteBranch=False, dontAskAgain=False)
+        stale_cleanup_status, _ = request(dict(
+            action="cleanup", profile="taskCleanup", scope="global", value=value,
+            cleanupRevision=initial["cleanup"]["revision"]))
+        self.assertEqual(stale_cleanup_status, 409)
+        # A stale strategy draft using the old policy revision still conflicts after a fresh cleanup save.
+        fresh_status, fresh = request(dict(
+            action="cleanup", profile="taskCleanup", scope="global", value=value,
+            cleanupRevision=concurrent["cleanup"]["revision"]))
+        self.assertEqual(fresh_status, 200)
+        stale_policy_status, _ = request(dict(
+            action="policy", scope="global", tier="fast", policyRevision=initial["policy"]["revision"]))
+        self.assertEqual(stale_policy_status, 409)
+        self.assertEqual(request()[1]["policy"]["effective"]["tier"], "deep")
+
 
 if __name__ == "__main__":
     unittest.main()

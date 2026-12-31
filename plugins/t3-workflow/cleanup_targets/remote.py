@@ -107,22 +107,34 @@ def _urls(network, main, *options):
 
 
 _DEFAULT_PORTS = {"https": 443, "http": 80, "ssh": 22, "git": 9418}
+_HOSTED_EQUIVALENT = frozenset({"github.com", "gitlab.com", "bitbucket.org"})
 
 
-def _clean_repo_path(path):
-    """Normalized full repository path without leading/trailing slashes or `.git`, or None."""
+def _clean_repo_path(path, *, lowercase=False, preserve_leading=False):
+    """Normalized full repository path without trailing slash or `.git`, or None."""
+    if not path or "?" in path or "#" in path:
+        return None
+    leading = path.startswith("/")
     raw = path.strip("/")
-    if not raw or "?" in raw or "#" in raw:
+    if not raw:
         return None
     raw = raw.removesuffix(".git")
     parts = raw.split("/")
     if len(parts) < 2 or any(part in ("", ".", "..") for part in parts):
         return None
-    return "/".join(parts).lower()
+    joined = "/".join(parts)
+    if lowercase:
+        joined = joined.lower()
+    return ("/" if preserve_leading and leading else "") + joined
 
 
 def _repository_identity(url):
-    """Endpoint and full repository path, or None when transport equivalence cannot be proven."""
+    """Endpoint and full repository path, or None when transport equivalence cannot be proven.
+
+    Cross-transport (HTTPS <-> SSH/SCP) and case-insensitive path equivalence apply only to known
+    case-insensitive Git hosts where SSH paths are virtual repository slugs. Generic SSH servers
+    preserve exact path case and absolute versus home-relative semantics.
+    """
     if "://" in url:
         parsed = urlsplit(url)
         scheme = parsed.scheme.lower()
@@ -132,12 +144,13 @@ def _repository_identity(url):
             port = parsed.port
         except ValueError:
             return None
-        repo_path = _clean_repo_path(parsed.path)
+        host = parsed.hostname.lower()
+        if host in _HOSTED_EQUIVALENT and scheme in ("https", "ssh") and port in (None, _DEFAULT_PORTS[scheme]):
+            repo_path = _clean_repo_path(parsed.path, lowercase=True)
+            return ("hosted", host, repo_path) if repo_path is not None else None
+        repo_path = _clean_repo_path(parsed.path, lowercase=False, preserve_leading=True)
         if repo_path is None:
             return None
-        host = parsed.hostname.lower()
-        if scheme in ("https", "ssh") and port in (None, _DEFAULT_PORTS[scheme]):
-            return ("default", host, repo_path)
         return (scheme, host, port if port is not None else _DEFAULT_PORTS.get(scheme), repo_path)
     authority, colon, path = url.partition(":")
     if not colon or "/" in authority:
@@ -145,8 +158,14 @@ def _repository_identity(url):
     host = authority.rpartition("@")[2].strip().lower()
     if not host or ":" in host:
         return None
-    repo_path = _clean_repo_path(path)
-    return ("default", host, repo_path) if repo_path is not None else None
+    if host in _HOSTED_EQUIVALENT and not path.startswith("/"):
+        repo_path = _clean_repo_path(path, lowercase=True)
+        return ("hosted", host, repo_path) if repo_path is not None else None
+    repo_path = _clean_repo_path(path, lowercase=False, preserve_leading=True)
+    if repo_path is None:
+        return None
+    kind = "ssh" if path.startswith("/") else "scp-rel"
+    return (kind, host, 22, repo_path)
 
 
 def _same_repository(fetch, push):

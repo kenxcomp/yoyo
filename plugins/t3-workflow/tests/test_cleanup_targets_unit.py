@@ -489,16 +489,21 @@ class Destinations(TargetsFixture):
                          {"feat/one": self.head()})
 
     def test_ports_and_nested_paths_distinguish_repositories(self):
-        """C13: fetch and push URLs must name the same service endpoint and full repository path."""
+        """C13: fetch and push URLs must preserve endpoint, full path, case, and absolute vs relative SSH semantics."""
         for fetch_url, push_url, allowed in (
                 ("ssh://git@github.com:2222/sample/repo.git", "ssh://git@github.com:2223/sample/repo.git", False),
                 ("ssh://git@github.com:2222/sample/repo.git", "git@github.com:sample/repo.git", False),
                 ("ssh://git@github.com:2222/sample/repo.git", "https://github.com/sample/repo.git", False),
                 ("https://gitlab.example.com/group/sub/repo-a.git", "https://gitlab.example.com/group/sub/repo-b.git", False),
                 ("git@gitlab.example.com:group/sub/repo-a.git", "https://gitlab.example.com/group/sub/repo-b.git", False),
+                ("https://gitlab.example.com/group/sub/repo-a.git", "git@gitlab.example.com:group/sub/repo-a.git", False),
+                ("ssh://git@server.example/srv/Team/repo.git", "ssh://git@server.example/srv/team/repo.git", False),
+                ("git@server.example:Team/repo.git", "git@server.example:team/repo.git", False),
+                ("git@server.example:/srv/team/repo.git", "git@server.example:srv/team/repo.git", False),
+                ("ssh://git@server.example/srv/team/repo.git", "git@server.example:srv/team/repo.git", False),
                 ("https://github.com/sample/repo.git", "git@github.com:sample/repo.git", True),
                 ("https://github.com:443/sample/repo", "ssh://git@github.com:22/sample/repo.git", True),
-                ("https://gitlab.example.com/group/sub/repo-a.git", "git@gitlab.example.com:group/sub/repo-a.git", True)):
+                ("https://gitlab.com/group/sub/repo-a.git", "git@gitlab.com:group/sub/repo-a.git", True)):
             with self.subTest(fetch=fetch_url, push=push_url):
                 self.git("remote", "set-url", "origin", fetch_url)
                 self.git("remote", "set-url", "--push", "origin", push_url)
@@ -1426,6 +1431,28 @@ class Coordinators(ExecutorFixture):
         directory = self.usable(name)
         self.thread("lead")
         self.assertEqual(self.outcome(self.execute(name, directory)), [("retained", "protected_checkout")] * 3)
+
+    def test_coordinator_moving_during_slow_origin_probe_is_retained(self):
+        """C6: an idle Coordinator attaching during a delayed origin probe still protects checkout and refs."""
+        self.thread("lead", status="idle", activeRunId=None, worktreePath=str(self.main))
+        self.group()
+        name = self.operation()
+        directory = self.usable(name)
+        real_observe = remote.observe
+        moved = []
+
+        def slow_probe(*args, **kwargs):
+            result = real_observe(*args, **kwargs)
+            if not moved:
+                time.sleep(0.08)
+                self.thread("lead", status="idle", activeRunId=None, worktreePath=str(self.path))
+                moved.append(True)
+            return result
+
+        with patch.object(remote, "observe", slow_probe):
+            rows = self.outcome(self.execute(name, directory))
+        self.assertEqual(rows, [("retained", "protected_checkout")] * 3)
+        self.assertEqual(self.left(), [True] * 3)
 
     def test_a_group_that_starts_after_the_evidence(self):
         """The run has read its evidence and the Coordinators before the group is there."""

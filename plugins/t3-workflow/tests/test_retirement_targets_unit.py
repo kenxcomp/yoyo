@@ -758,7 +758,7 @@ class CommandLine(TargetsRun):
         self.assertTrue(self.path.exists())
 
     def test_repeating_collect_on_same_folder_terminates_unreadable_preflight(self):
-        """C16: repeating collect on one folder gives up unreadable Coordinator reads and finishes preflight."""
+        """C16: repeating collect on one phase folder finishes both preflight and confirm with unreadable Coordinator."""
         self.grouped()
         self.git("branch", "next", "main")
         groups.bootstrap(self.repo, target_ref="refs/heads/next", lead_thread="silent-lead", project="p",
@@ -771,3 +771,12 @@ class CommandLine(TargetsRun):
         plan = self.preflight(evidence=directory)
         self.assertEqual(plan["verdict"], "clean", plan["blockers"])
         self.assertEqual(self.reasons(plan=plan), ["evidence_unreadable"] * 3)
+        self.show(plan)
+        self.host.say(plan["code"])
+        confirm_dir = self.evidence(collect=False)
+        for _ in range(observe.TRIES):
+            answer = execute.collect(self.repo, LEAD, confirm_dir, self.option)
+            if not any(row["subject"] == "silent-lead" for row in answer["missing"]):
+                break
+        confirmed = self.confirm(plan, evidence=confirm_dir)
+        self.assertTrue(confirmed["confirmed"], confirmed)
