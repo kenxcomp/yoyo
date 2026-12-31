@@ -170,7 +170,7 @@ open settlement or standalone operation from the main checkout. It needs neither
 and never changes the record of the group. A retirement is continued with `next` instead.
 
 `run` and `resume` of a standalone operation both answer `audit_not_recorded` and change nothing while the worktree is there without a workflow state and
-`audited` has not run. Never run `audited` only to get past this answer.
+`audited` has not run. An operation with nothing selected needs no audit. Never run `audited` only to get past this answer.
 
 Never edit or delete a file of that folder.
 

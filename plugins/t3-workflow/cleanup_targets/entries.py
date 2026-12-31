@@ -100,7 +100,9 @@ class Standalone(Entry):
         self.leads = () if self.is_lead else tuple(leads)
 
     def admit(self, record):
-        directory = None if record.get("auditedAt") else bound_directory(record)
+        # An empty choice deletes nothing, so it needs no proof.
+        is_proven = record.get("auditedAt") or choice.is_empty(record["choice"])
+        directory = None if is_proven else bound_directory(record)
         # A state that is there or not readable is left to the checks of each target.
         if directory and local.is_missing(directory / WORKFLOW_STATE):
             raise Refused("audit_not_recorded")

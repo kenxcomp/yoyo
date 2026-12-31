@@ -258,7 +258,7 @@ resume --operation ID --evidence DIR              open settlement or standalone 
 | `{"status": "evidence_needed", "operationId", "rows": [3], "evidenceNeeded": [requests]}` | No terminal row was written in this run for the affected targets |
 | `{"status": "busy", "operationId", "reason"}` | `operation_running`, `overlapping_operation`, or `liveness_unknown` |
 | `{"status": "no_targets", "operationId": null, "rows": []}` | The settle command has no `cleanupTargets`, or it is owned by a retirement |
-| `{"status": "refused", "operationId": null or ID, "reason"}` | `inside_target` (started inside the target worktree), `operation_unknown`, `operation_damaged`, `command_unknown`, `action_not_outstanding`, `retirement_operation` (`resume` of a retirement), `audit_not_recorded` (`run` or `resume` of a standalone operation without `audited`, while its worktree is there without a workflow state) |
+| `{"status": "refused", "operationId": null or ID, "reason"}` | `inside_target` (started inside the target worktree), `operation_unknown`, `operation_damaged`, `command_unknown`, `action_not_outstanding`, `retirement_operation` (`resume` of a retirement), `audit_not_recorded` (`run` or `resume` of a standalone operation without `audited`, with a selection, while its worktree is there without a workflow state) |
 
 Execution rows have at least `target`, `path` or `ref`, `expectedSha`, `observedSha`, `status`, `reason`, `detail`, `attribution`. `status` is `pending`, `deleted`,
 `skipped` or `retained`. `attribution` is `executor` for `deleted`, `unknown` for a target that disappeared after an attempt without a recorded success, and otherwise

@@ -1512,16 +1512,21 @@ class Audits(ExecutorFixture):
         return file
 
     def test_a_prepared_operation_deletes_nothing_before_its_audit(self):
-        for chosen in (ALL, flags("remoteBranch"), flags()):
+        for chosen in (ALL, flags("remoteBranch")):
             with self.subTest(chosen=chosen):
                 name = self.prepared(chosen)
-                directory, before = self.usable(name) if any(chosen.values()) else "/nonexistent", self.record(name)
+                directory, before = self.usable(name), self.record(name)
                 for _again in range(2):
                     self.assertEqual(self.execute(name, directory), self.refusal(name))
                 self.assertEqual((self.record(name), self.left()), (before, [True] * 3))
         name = self.prepared()
         self.audit(name)
         self.assertEqual(self.outcome(self.execute(name)), [DONE] * 3)
+
+    def test_an_empty_choice_needs_no_audit(self):
+        name = self.prepared(flags())
+        self.assertEqual(self.outcome(self.execute(name, "/nonexistent")), [("retained", "not_selected")] * 3)
+        self.assertEqual(self.left(), [True] * 3)
 
     def test_the_record_is_durable_and_written_once(self):
         name = self.prepared()
