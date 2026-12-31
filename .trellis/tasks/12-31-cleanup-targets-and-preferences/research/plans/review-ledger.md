@@ -143,4 +143,3 @@
 - **Disposition Note**: resume by operation ID from the main checkout, also after the command is completed.
 
 ## Implementation checks
-
