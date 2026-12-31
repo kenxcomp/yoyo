@@ -57,6 +57,7 @@ function renderCard(workflow, {state, scope, scopes, text, drafts, onDraft, onSa
   const {cleanup} = state;
   const found = resolveCleanup(cleanup, workflow, scope);
   const draft = drafts[workflow];
+  const cardRevision = draft?.revision ?? cleanup.revision;
   const values = draft?.values || found.values;
   const changed = !!draft && !same(draft.values, found.values);
   const [name, detail] = text.cleanupProfiles[workflow];
@@ -80,7 +81,7 @@ function renderCard(workflow, {state, scope, scopes, text, drafts, onDraft, onSa
   reset.hidden = !found.editable || !found.hasEntry;
   reset.title = text.cleanupResetHint(scopes[scope]);
   reset.setAttribute('aria-label', text.cleanupResetLabel(name, scopes[scope]));
-  reset.onclick = () => onReset(workflow, name);
+  reset.onclick = () => onReset(workflow, cardRevision, name);
   meta.append(reset);
   head.append(info, meta);
 
@@ -98,7 +99,7 @@ function renderCard(workflow, {state, scope, scopes, text, drafts, onDraft, onSa
     input.setAttribute('aria-describedby', input.id + '-hint');
     input.onchange = () => onDraft(workflow, {
       values: {...values, [flag]: input.checked},
-      revision: draft?.revision ?? cleanup.revision
+      revision: cardRevision
     }, input.id);
     const copy = element('span', 'cleanup-copy');
     const more = element('small', '', hint);
@@ -119,7 +120,7 @@ function renderCard(workflow, {state, scope, scopes, text, drafts, onDraft, onSa
     save.setAttribute('aria-label', text.cleanupSaveLabel(name, scopes[scope]));
     // Without an entry here, a save of the shown values is a choice of its own.
     save.disabled = !changed && !!found.stored;
-    save.onclick = () => onSave(workflow, values, draft?.revision ?? cleanup.revision, name);
+    save.onclick = () => onSave(workflow, values, cardRevision, name);
     actions.append(save);
     card.append(actions);
   }

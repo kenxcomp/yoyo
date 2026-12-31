@@ -517,6 +517,17 @@ class Destinations(TargetsFixture):
                 else:
                     self.assertEqual(found, "remote_destination_ambiguous")
 
+    def test_trailing_newline_repository_path_is_refused(self):
+        """C13: two bare repositories differing only by a trailing newline cannot alias."""
+        sibling = self.tmp / "sibling.git"
+        newline_repo = self.tmp / "sibling.git\n"
+        for repo_path in (sibling, newline_repo):
+            self.git("init", "--bare", "-q", repo_path)
+            self.git("push", "-q", repo_path, "main", "feat/one")
+        self.git("remote", "set-url", "origin", str(newline_repo))
+        self.assertEqual(self.code(), "remote_destination_ambiguous")
+        self.assertTrue(bool(self.git("ls-remote", "--heads", sibling, "feat/one")))
+
 
 class Observations(TargetsFixture):
     def kinds(self, answer):
@@ -1355,9 +1366,11 @@ class Execution(ExecutorFixture):
                 def delayed(thread_name):
                     if not moved:
                         moved.append(thread_name)
+                        time.sleep(0.06)
                         self.git("update-ref", "refs/heads/feat/one", "main", at=self.bare)
                     return real(thread_name)
-                with patch.object(observe, "live_thread", delayed):
+                from cleanup_targets import execute as ct_execute
+                with patch.object(ct_execute, "FRESH_SECONDS", 0.04), patch.object(observe, "live_thread", delayed):
                     rows = self.outcome(self.execute(name, directory))
                 if pre_remove:
                     self.assertEqual(rows[1], ("retained", "remote_tip_moved"))
@@ -1452,49 +1465,114 @@ class Coordinators(ExecutorFixture):
                 moved.append(True)
             return result
 
-        with patch.object(remote, "observe", slow_probe):
+        from cleanup_targets import execute as ct_execute
+        with patch.object(ct_execute, "FRESH_SECONDS", 0.04), patch.object(remote, "observe", slow_probe):
             rows = self.outcome(self.execute(name, directory))
         self.assertEqual(rows, [("retained", "protected_checkout")] * 3)
         self.assertEqual(self.left(), [True] * 3)
 
-    def test_aged_observation_during_second_refresh_retains_targets(self):
-        """C6/C15: if a second probe or Coordinator refresh ages the paired observation past FRESH_SECONDS, retain."""
-        for label in ("slow-second-probe", "slow-second-coordinator"):
+    def test_freshness_matrix_covers_multi_lead_local_checks_and_slow_hosts(self):
+        """C6/C15/C18: per-read freshness catches multi-lead and local-check races while allowing steady slow hosts."""
+        from cleanup_targets import execute as ct_execute
+
+        # 1. Two idle Coordinators: lead-a fast, lead-b slow (> FRESH_SECONDS); lead-a moves in during lead-b.
+        self.setUp()
+        self.thread("lead-a", status="idle", activeRunId=None, worktreePath=str(self.main))
+        self.thread("lead-b", status="idle", activeRunId=None, worktreePath=str(self.main))
+        self.group("feat/a", "lead-a")
+        self.group("feat/b", "lead-b")
+        name = self.operation()
+        directory = self.usable(name)
+        real_thread = observe.live_thread
+        moved = []
+
+        def slow_second_lead(thread_name):
+            if thread_name == "lead-b" and not moved:
+                time.sleep(0.08)
+                self.thread("lead-a", status="idle", activeRunId=None, worktreePath=str(self.path))
+                moved.append(True)
+            return real_thread(thread_name)
+
+        with patch.object(ct_execute, "FRESH_SECONDS", 0.04), patch.object(observe, "live_thread", slow_second_lead):
+            rows = self.outcome(self.execute(name, directory))
+        self.assertEqual(rows, [("retained", "protected_checkout")] * 3)
+        self.assertEqual(self.left(), [True] * 3)
+
+        # 2. Slow process scan during which origin moves or Coordinator attaches -> Phase 2 catches it directly.
+        for label, mutate, expected in (
+                ("origin-moves-in-process-scan",
+                 lambda: self.git("update-ref", "refs/heads/feat/one", "main", at=self.bare),
+                 "remote_tip_moved"),
+                ("coordinator-moves-in-process-scan",
+                 lambda: self.thread("lead", status="idle", activeRunId=None, worktreePath=str(self.path)),
+                 "protected_checkout")):
             with self.subTest(label):
                 self.setUp()
                 self.thread("lead", status="idle", activeRunId=None, worktreePath=str(self.main))
                 self.group()
                 name = self.operation(flags("worktree"))
                 directory = self.usable(name)
-                real_observe, real_thread = remote.observe, observe.live_thread
-                probe_calls, lead_calls = [0], [0]
+                real_procs = usage.processes
 
-                def wrapped_probe(*args, **kwargs):
-                    probe_calls[0] += 1
-                    if label == "slow-second-coordinator" and probe_calls[0] == 1:
-                        time.sleep(0.06)
-                    if label == "slow-second-probe" and probe_calls[0] == 2:
-                        time.sleep(0.08)
-                        self.thread("lead", status="idle", activeRunId=None, worktreePath=str(self.path))
-                    return real_observe(*args, **kwargs)
+                def slow_procs(*args, **kwargs):
+                    mutate()
+                    return real_procs(*args, **kwargs)
 
-                def wrapped_thread(thread_name):
-                    if thread_name == "lead":
-                        lead_calls[0] += 1
-                        if label == "slow-second-probe" and lead_calls[0] == 1:
-                            time.sleep(0.06)
-                        if label == "slow-second-coordinator" and lead_calls[0] == 2:
-                            time.sleep(0.08)
-                            self.git("update-ref", "refs/heads/feat/one", "main", at=self.bare)
-                    return real_thread(thread_name)
-
-                from cleanup_targets import execute as ct_execute
-                with (patch.object(ct_execute, "FRESH_SECONDS", 0.04),
-                      patch.object(remote, "observe", wrapped_probe),
-                      patch.object(observe, "live_thread", wrapped_thread)):
+                with patch.object(usage, "processes", slow_procs):
                     rows = self.outcome(self.execute(name, directory))
-                self.assertEqual(rows[0], ("retained", "evidence_unreadable"))
+                self.assertEqual(rows[0], ("retained", expected))
                 self.assertTrue(self.left()[0])
+
+        # 3. Steadily slow host (> FRESH_SECONDS on both origin and two Coordinators concurrently) still deletes.
+        self.setUp()
+        self.thread("lead-a", status="idle", activeRunId=None, worktreePath=str(self.main))
+        self.thread("lead-b", status="idle", activeRunId=None, worktreePath=str(self.main))
+        self.group("feat/a", "lead-a")
+        self.group("feat/b", "lead-b")
+        name = self.operation(flags("worktree"))
+        directory = self.usable(name)
+        real_observe, real_thread = remote.observe, observe.live_thread
+
+        def steady_probe(*args, **kwargs):
+            time.sleep(0.6)
+            return real_observe(*args, **kwargs)
+
+        def steady_thread(thread_name):
+            if thread_name.startswith("lead-"):
+                time.sleep(0.6)
+            return real_thread(thread_name)
+
+        with (patch.object(ct_execute, "FRESH_SECONDS", 0.4),
+              patch.object(remote, "observe", steady_probe),
+              patch.object(observe, "live_thread", steady_thread)):
+            rows = self.outcome(self.execute(name, directory))
+        self.assertEqual(rows[0], DONE)
+        self.assertFalse(self.left()[0])
+
+        # 4. Persistent skew leaves operation open (retryable busy) so a later fast run finishes cleanly.
+        self.setUp()
+        self.thread("lead-a", status="idle", activeRunId=None, worktreePath=str(self.main))
+        self.thread("lead-b", status="idle", activeRunId=None, worktreePath=str(self.main))
+        self.group("feat/a", "lead-a")
+        self.group("feat/b", "lead-b")
+        name = self.operation(flags("worktree"))
+        directory = self.usable(name)
+        real_thread = observe.live_thread
+
+        def skewed_thread(thread_name):
+            if thread_name == "lead-b":
+                time.sleep(0.08)
+            return real_thread(thread_name)
+
+        with patch.object(ct_execute, "FRESH_SECONDS", 0.04), patch.object(observe, "live_thread", skewed_thread):
+            first = self.execute(name, directory)
+        self.assertEqual((first["status"], first["reason"]), ("busy", "observations_aged"))
+        self.assertEqual(first["rows"][0]["status"], "pending")
+        self.assertTrue(self.left()[0])
+        # Once host timing stabilizes, resuming the exact same operation deletes cleanly.
+        second = self.execute(name, directory)
+        self.assertEqual(self.outcome(second)[0], DONE)
+        self.assertFalse(self.left()[0])
 
     def test_a_group_that_starts_after_the_evidence(self):
         """The run has read its evidence and the Coordinators before the group is there."""

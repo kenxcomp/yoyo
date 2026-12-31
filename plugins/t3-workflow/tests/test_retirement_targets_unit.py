@@ -780,3 +780,14 @@ class CommandLine(TargetsRun):
                 break
         confirmed = self.confirm(plan, evidence=confirm_dir)
         self.assertTrue(confirmed["confirmed"], confirmed)
+
+    def test_retiring_coordinator_moving_into_worker_after_issue_is_retained(self):
+        """C6: live check covers the retiring Coordinator too when it moves into a Worker checkout after issue."""
+        self.grouped()
+        action = self.until("reclaim-targets")
+        self.host.thread(LEAD)["worktreePath"] = str(self.path)
+        answer = self.reclaim(action)
+        self.assertEqual(answer["status"], "finished")
+        self.assertEqual([(row["status"], row["reason"]) for row in answer["rows"]],
+                         [("retained", "protected_checkout")] * 3)
+        self.assertEqual(self.refs(), (True, True, True))

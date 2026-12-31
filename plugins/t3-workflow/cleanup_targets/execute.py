@@ -18,12 +18,17 @@ from .eligibility import Case, Subject, examine, guard, some
 from .entries import CLEANED, Refused
 from .facts import GONE, PARTIAL, PRESENT
 from .journal import ATTEMPTING, DELETED, EXECUTOR, TERMINAL, UNKNOWN
-from .reasons import ALL, LOCAL_BRANCH, REMOTE_BRANCH, TABLE, WORKTREE
+from .reasons import ALL, LOCAL_BRANCH, REMOTE_BRANCH, TABLE, WORKTREE, Findings
 from .store import Damaged
 
 COLLECTIONS = 2
 FRESH_SECONDS = 5.0
+FRESH_WAVES = 2
 STALE_REF = "a later git fetch --prune removes the tracking ref of origin"
+
+
+class _Aged(Exception):
+    """Live observations could not complete within FRESH_SECONDS; leave pending for retry."""
 
 
 class _Run:
@@ -220,69 +225,86 @@ class _Run:
             if left:
                 found.add("resource_open", some(left))
 
+    def _observe_wave(self, need_coordinators):
+        """Run origin probe, entry.threads, and all active Coordinator reads concurrently, stamping each answer."""
+        def read_probe():
+            return self._probe(), time.monotonic()
+
+        def read_threads():
+            return {name: thread for name in self.entry.threads
+                    for is_known, thread in [self._thread(name)] if is_known}
+
+        coord_times = {}
+
+        def read_coordinators():
+            return self.entry.coordinators.ask(self._thread, timestamps=coord_times) if need_coordinators else {}
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            probe_future = pool.submit(read_probe)
+            threads_future = pool.submit(read_threads)
+            coords_future = pool.submit(read_coordinators)
+            (destination, origin), t_probe = probe_future.result()
+            threads = threads_future.result()
+            answers = coords_future.result()
+        return destination, origin, t_probe, threads, answers, coord_times
+
     def _examine(self, target):
-        """(findings and observed commits, how much of the checkout is left, destination, observation of origin), with
-        everything read again."""
+        """(findings and observed commits, how much of the checkout is left, destination, observation of origin).
+
+        Phase 1 runs potentially slow local checks (resources, workflow state, process wait) first.
+        Phase 2 then executes one concurrent observation wave (origin + entry threads + per-read-stamped
+        Coordinators) and verifies per-observation freshness directly before returning to _attempt.
+        """
         deadline, attempted = time.monotonic() + self.entry.wait_seconds, "acknowledged" in self._row(WORKTREE)
         while True:
-            # Probe origin and read host threads concurrently, then refresh whichever finished earlier if it did not veto.
-            def read_probe():
-                return self._probe(), time.monotonic()
+            # Phase 1: run potentially slow local prerequisite checks before the final live wave.
+            local_found = Findings()
+            pre_repo, pre_state = local.Repository.load(self.main), self._tree()
+            if pre_state == PARTIAL and not attempted:
+                pre_state = PRESENT
+            if pre_state != GONE:
+                guard(local_found, lambda: self._resources(local_found, pre_repo.common))
+            if pre_state == PRESENT:
+                guard(local_found, lambda: self._workflow(local_found, pre_repo))
+                if not local_found.of(target) and self._is_free(local_found, deadline) is None:
+                    # A process exited after waiting; re-verify slow local checks before the final wave.
+                    continue
 
-            def read_host():
-                got_threads = {name: thread for name in self.entry.threads
-                               for is_known, thread in [self._thread(name)] if is_known}
-                t_threads = time.monotonic()
-                got_answers = self.entry.coordinators.ask(self._thread) if self._tree() != GONE else {}
-                return got_threads, got_answers, t_threads, time.monotonic()
-
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                probe_future = pool.submit(read_probe)
-                host_future = pool.submit(read_host)
-                (destination, origin), t_probe = probe_future.result()
-                threads, answers, t_threads, t_coord = host_future.result()
-            if t_probe > t_coord and self._tree() != GONE:
-                protected_now, silent_now = self.entry.coordinators.judge(self.path, answers)
-                if not silent_now and not any(probe.is_inside(place, self.path) for place in protected_now):
-                    answers = self.entry.coordinators.ask(self._thread)
-                    t_coord = time.monotonic()
-            elif max(t_threads, t_coord) > t_probe:
-                if (isinstance(origin, remote.Origin)
-                        and (self.branch is None or origin.tip(self.branch) in (self.expected, None))):
-                    destination, origin = self._probe()
-                    t_probe = time.monotonic()
-            now = time.monotonic()
-            repository, state = local.Repository.load(self.main), self._tree()
-            if state == PARTIAL and not attempted:
-                # A part of a checkout tells nothing. Only the checks before an attempt can speak for it.
-                state = PRESENT
-            protected, silent = self.entry.coordinators.judge(self.path, answers) if state != GONE else ((), ())
-            result = examine(Case(repository, self.subject, destination, origin,
-                                  self.facts.pull_requests.get(self.branch), (*self.entry.protected, *protected),
-                                  self._bound(), state))
-            found = result.findings
-            if silent:
-                found.add("evidence_unreadable", f"no usable answer for the Coordinator {some(silent)}")
-            if (state != GONE and self.entry.coordinators._asked() and now - t_coord > FRESH_SECONDS
-                    and not silent and not any(probe.is_inside(place, self.path) for place in protected)):
-                found.add("evidence_unreadable", "Coordinator observation aged during the origin probe")
-            if (isinstance(origin, remote.Origin) and now - t_probe > FRESH_SECONDS
-                    and (self.branch is None or origin.tip(self.branch) in (self.expected, None))):
-                found.add("evidence_unreadable", "origin observation aged during host lookups")
-            guard(found, lambda: self.entry.prove(found, threads))
-            if state != GONE:
-                guard(found, lambda: self._owner(found))
-                guard(found, lambda: self._resources(found, repository.common))
-            if state == PRESENT:
-                guard(found, lambda: self._workflow(found, repository))
-                guard(found, lambda: self._used_by_threads(found, threads))
-            elif state == GONE and not attempted:
-                self.entry.prove_absence(found)
-            if self.record["entry"] == journal.STANDALONE and not self.record.get("auditedAt"):
-                # The claim lets a state pass that contradicts the end of the cleanup, and it can change since then.
-                found.add("cleanup_unfinished", "no audit of this operation proves the end of the task cleanup")
-            if found.of(target) or state != PRESENT or self._is_free(found, deadline) is not None:
-                return result, state, destination, origin
+            # Phase 2: concurrent final wave + cheap final validation directly before mutation.
+            for _wave in range(FRESH_WAVES):
+                destination, origin, t_probe, threads, answers, coord_times = self._observe_wave(
+                    self._tree() != GONE)
+                repository, state = local.Repository.load(self.main), self._tree()
+                if state == PARTIAL and not attempted:
+                    # A part of a checkout tells nothing. Only the checks before an attempt can speak for it.
+                    state = PRESENT
+                protected, silent = self.entry.coordinators.judge(self.path, answers) if state != GONE else ((), ())
+                result = examine(Case(repository, self.subject, destination, origin,
+                                      self.facts.pull_requests.get(self.branch), (*self.entry.protected, *protected),
+                                      self._bound(), state))
+                found = result.findings
+                if silent:
+                    found.add("evidence_unreadable", f"no usable answer for the Coordinator {some(silent)}")
+                guard(found, lambda: self.entry.prove(found, threads))
+                if state != GONE:
+                    guard(found, lambda: self._owner(found))
+                found.extend(local_found)
+                if state == PRESENT:
+                    guard(found, lambda: self._used_by_threads(found, threads))
+                elif state == GONE and not attempted:
+                    self.entry.prove_absence(found)
+                if self.record["entry"] == journal.STANDALONE and not self.record.get("auditedAt"):
+                    # The claim lets a state pass that contradicts the end of the cleanup, and it can change since then.
+                    found.add("cleanup_unfinished", "no audit of this operation proves the end of the task cleanup")
+                if found.of(target):
+                    return result, state, destination, origin
+                eval_now = time.monotonic()
+                probe_aged = isinstance(origin, remote.Origin) and eval_now - t_probe > FRESH_SECONDS
+                coord_aged = state != GONE and any(
+                    eval_now - ts > FRESH_SECONDS for name, ts in coord_times.items() if name in answers)
+                if not probe_aged and not coord_aged:
+                    return result, state, destination, origin
+            raise _Aged()
 
     def _used_by_threads(self, found, threads):
         names = usage.threads(self.path, {name: self.facts.threads[name] for name in self.facts.active
@@ -441,6 +463,8 @@ def run(book, record, entry, directory, network):
         return finished(record)
     try:
         missing = _Run(book, record, entry, directory, network).all()
+    except _Aged:
+        return _answer("busy", record, reason="observations_aged", rows=journal.shown(record))
     except Refused as exc:
         return _answer("refused", record, reason=str(exc))
     finally:

@@ -111,6 +111,7 @@ async function request(body, notice) {
       } else {
         renderScopes();
         renderPresets();
+        renderCleanup();
         updateSummary();
       }
       notify(body.action === 'delete' ? text.deleted : text.presetSaved(body.name));
@@ -203,9 +204,9 @@ function renderCleanup(focus) {
     onDraft: (workflow, draft, id) => { cleanupDrafts[workflow] = draft; renderCleanup(id); },
     onSave: (profile, value, cleanupRevision, name) =>
       request({action:'cleanup', profile, scope, value, cleanupRevision}, text.cleanupSaved(name, scopes[scope])),
-    onReset: (profile, name) => {
+    onReset: (profile, cleanupRevision, name) => {
       if (confirm(text.cleanupResetPrompt(name, scopes[scope]))) {
-        request({action:'cleanup', profile, scope, value:null, cleanupRevision:state.cleanup.revision},
+        request({action:'cleanup', profile, scope, value:null, cleanupRevision},
           text.cleanupResetDone(name, scopes[scope]));
       }
     }

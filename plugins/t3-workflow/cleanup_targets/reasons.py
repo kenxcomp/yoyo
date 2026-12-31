@@ -84,6 +84,11 @@ class Findings:
                 row = ("worktree_retained", f"the worktree stays: {code}")
             self._found[target].append((len(scope) != len(ALL), row))
 
+    def extend(self, other):
+        """Append findings from another Findings bag while preserving target scopes and priority ordering."""
+        for target in TARGETS:
+            self._found[target].extend(other._found[target])
+
     def all(self, target):
         """[(code, detail)]. A shared reason goes first, because it says more than one about this target alone."""
         return [row for _is_partial, row in sorted(self._found[target], key=lambda pair: pair[0])]

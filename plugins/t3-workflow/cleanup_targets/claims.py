@@ -1,6 +1,8 @@
 """Who else owns a worktree or a branch: the task groups, their Coordinators and the confirmed retirements of this
 repository."""
+from concurrent.futures import ThreadPoolExecutor
 import os
+import time
 
 from communication.contracts import require
 from communication.group_store import ensure_private_dir, read_private_json
@@ -118,20 +120,36 @@ class Coordinators:
         """The threads whose host reads the entry has to have."""
         return tuple(self._asked()) if self.is_required else ()
 
-    def ask(self, read):
+    def ask(self, read, *, timestamps=None):
         """{name: thread, or None for a deleted one} of all that answer. `read` returns (whether it is known, the thread).
 
-        A group can start during these reads, so the names are compared again. After the last pass a new one has no answer."""
+        Each pass queries newly discovered leads concurrently and records each answer's completion timestamp when
+        `timestamps` is provided. A group can start during these reads, so the names are compared again.
+        """
         answers, asked = {}, set()
         for _pass in range(PASSES):
             new = [name for name in self._asked() if name not in asked]
             if not new:
                 break
-            for name in new:
-                asked.add(name)
+            asked.update(new)
+            if len(new) == 1:
+                name = new[0]
                 is_known, thread = read(name)
                 if is_known:
                     answers[name] = thread
+                    if timestamps is not None:
+                        timestamps[name] = time.monotonic()
+            else:
+                def look(lead_name):
+                    found = read(lead_name)
+                    return lead_name, found, time.monotonic()
+
+                with ThreadPoolExecutor(max_workers=len(new)) as pool:
+                    for name, (is_known, thread), finished_at in [f.result() for f in [pool.submit(look, n) for n in new]]:
+                        if is_known:
+                            answers[name] = thread
+                            if timestamps is not None:
+                                timestamps[name] = finished_at
         return answers
 
     def judge(self, path, answers):

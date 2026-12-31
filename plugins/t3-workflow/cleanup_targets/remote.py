@@ -103,7 +103,12 @@ def _ambiguous(detail):
 
 def _urls(network, main, *options):
     code, text = network.run(main, "remote", "get-url", "--all", *options, "origin", ok=(0, 1, 2, 128))
-    return [line for line in text.split("\n") if line] if code == 0 else []
+    if code != 0 or not text:
+        return []
+    # Git terminates each emitted URL with a single '\n'; stripping exactly one trailing '\n'
+    # preserves any embedded or trailing newline in a configured URL so destination() rejects it.
+    body = text[:-1] if text.endswith("\n") else text
+    return body.split("\n")
 
 
 _DEFAULT_PORTS = {"https": 443, "ssh": 22}
@@ -161,8 +166,13 @@ def destination(network, main):
     if any(value[-1].lower() not in ("false", "no", "off", "0") for name, value in own.items()
            if name == "remote.origin.mirror"):
         raise _ambiguous("origin is a mirror")
+    if any(not value or "\n" in value or "\r" in value
+           for name in ("remote.origin.url", "remote.origin.pushurl") for value in own.get(name, ())):
+        raise _ambiguous("origin URL is empty or contains a line break")
     fetch, push = _urls(network, main), _urls(network, main, "--push")
-    if len(fetch) != 1 or len(push) != 1 or not _same_repository(fetch[0], push[0]):
+    if (len(fetch) != 1 or len(push) != 1 or not fetch[0] or not push[0]
+            or any("\n" in u or "\r" in u for u in (fetch[0], push[0]))
+            or not _same_repository(fetch[0], push[0])):
         raise _ambiguous("origin has no single URL for fetch and push")
     url = push[0]
     rewrites = [prefix for name, values in settings.items() if name.startswith("url.")

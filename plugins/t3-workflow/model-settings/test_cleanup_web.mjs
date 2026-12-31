@@ -115,8 +115,25 @@ test('an empty choice can be saved where nothing is stored, and a reset names it
   page.get('cleanup-taskCleanup-reset').onclick();
   assert.deepEqual(page.calls, [
     ['save', 'coordinatorCleanup', NONE, 'r1', page.text.cleanupProfiles.coordinatorCleanup[0]],
-    ['reset', 'taskCleanup', page.text.cleanupProfiles.taskCleanup[0]]]);
+    ['reset', 'taskCleanup', 'r1', page.text.cleanupProfiles.taskCleanup[0]]]);
   assert.equal(page.get('cleanup-coordinatorCleanup-reset').hidden, true);
+});
+
+test('C17: a previously rendered cleanup card binds reset to its render-time revision', () => {
+  const shared = view(profile(ALL));
+  const calls = [];
+  const text = messages('en');
+  const section = renderCleanupCards({
+    state: {cleanup: shared}, scope: 'global', scopes: text.scopes, text, drafts: {},
+    onDraft: (...args) => calls.push(['draft', ...args]),
+    onSave: (...args) => calls.push(['save', ...args]),
+    onReset: (...args) => calls.push(['reset', ...args])
+  });
+  const reset = [...section.walk()].find(node => node.id === 'cleanup-taskCleanup-reset');
+  // Simulate a later snapshot mutating state.cleanup.revision before reset is clicked.
+  shared.revision = 'r2';
+  reset.onclick();
+  assert.deepEqual(calls, [['reset', 'taskCleanup', 'r1', text.cleanupProfiles.taskCleanup[0]]]);
 });
 
 test('an own save moves only the drafts of the same revision', () => {

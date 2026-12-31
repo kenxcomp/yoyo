@@ -414,7 +414,7 @@ class RetirementEntry(Entry):
         self.threads = tuple(self.bound["workers"])
         self.exempt = {"coordinator": thread}
         self.protected = tuple(row["subject"] for row in data["plan"]["stays"] if row["kind"] == "checkout")
-        self.coordinators = _others(cwd, thread)
+        self.coordinators = Coordinators(cwd, also=thread, is_required=True)
 
     def fence(self):
         _outstanding(self.common, self.thread, self.action)
