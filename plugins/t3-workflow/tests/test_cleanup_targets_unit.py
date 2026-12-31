@@ -501,6 +501,9 @@ class Destinations(TargetsFixture):
                 ("git@server.example:Team/repo.git", "git@server.example:team/repo.git", False),
                 ("git@server.example:/srv/team/repo.git", "git@server.example:srv/team/repo.git", False),
                 ("ssh://git@server.example/srv/team/repo.git", "git@server.example:srv/team/repo.git", False),
+                ("ssh://git@server.example/srv/team/repo.git", "ssh://git@server.example/srv/team/repo", False),
+                ("alice@server.example:team/repo.git", "bob@server.example:team/repo.git", False),
+                ("git@github.com:/sample/repo.git", "git@github.com:sample/repo.git", False),
                 ("https://github.com/sample/repo.git", "git@github.com:sample/repo.git", True),
                 ("https://github.com:443/sample/repo", "ssh://git@github.com:22/sample/repo.git", True),
                 ("https://gitlab.com/group/sub/repo-a.git", "git@gitlab.com:group/sub/repo-a.git", True)):
@@ -1453,6 +1456,45 @@ class Coordinators(ExecutorFixture):
             rows = self.outcome(self.execute(name, directory))
         self.assertEqual(rows, [("retained", "protected_checkout")] * 3)
         self.assertEqual(self.left(), [True] * 3)
+
+    def test_aged_observation_during_second_refresh_retains_targets(self):
+        """C6/C15: if a second probe or Coordinator refresh ages the paired observation past FRESH_SECONDS, retain."""
+        for label in ("slow-second-probe", "slow-second-coordinator"):
+            with self.subTest(label):
+                self.setUp()
+                self.thread("lead", status="idle", activeRunId=None, worktreePath=str(self.main))
+                self.group()
+                name = self.operation(flags("worktree"))
+                directory = self.usable(name)
+                real_observe, real_thread = remote.observe, observe.live_thread
+                probe_calls, lead_calls = [0], [0]
+
+                def wrapped_probe(*args, **kwargs):
+                    probe_calls[0] += 1
+                    if label == "slow-second-coordinator" and probe_calls[0] == 1:
+                        time.sleep(0.06)
+                    if label == "slow-second-probe" and probe_calls[0] == 2:
+                        time.sleep(0.08)
+                        self.thread("lead", status="idle", activeRunId=None, worktreePath=str(self.path))
+                    return real_observe(*args, **kwargs)
+
+                def wrapped_thread(thread_name):
+                    if thread_name == "lead":
+                        lead_calls[0] += 1
+                        if label == "slow-second-probe" and lead_calls[0] == 1:
+                            time.sleep(0.06)
+                        if label == "slow-second-coordinator" and lead_calls[0] == 2:
+                            time.sleep(0.08)
+                            self.git("update-ref", "refs/heads/feat/one", "main", at=self.bare)
+                    return real_thread(thread_name)
+
+                from cleanup_targets import execute as ct_execute
+                with (patch.object(ct_execute, "FRESH_SECONDS", 0.04),
+                      patch.object(remote, "observe", wrapped_probe),
+                      patch.object(observe, "live_thread", wrapped_thread)):
+                    rows = self.outcome(self.execute(name, directory))
+                self.assertEqual(rows[0], ("retained", "evidence_unreadable"))
+                self.assertTrue(self.left()[0])
 
     def test_a_group_that_starts_after_the_evidence(self):
         """The run has read its evidence and the Coordinators before the group is there."""

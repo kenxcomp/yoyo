@@ -22,6 +22,7 @@ from .reasons import ALL, LOCAL_BRANCH, REMOTE_BRANCH, TABLE, WORKTREE
 from .store import Damaged
 
 COLLECTIONS = 2
+FRESH_SECONDS = 5.0
 STALE_REF = "a later git fetch --prune removes the tracking ref of origin"
 
 
@@ -244,10 +245,13 @@ class _Run:
                 protected_now, silent_now = self.entry.coordinators.judge(self.path, answers)
                 if not silent_now and not any(probe.is_inside(place, self.path) for place in protected_now):
                     answers = self.entry.coordinators.ask(self._thread)
+                    t_coord = time.monotonic()
             elif max(t_threads, t_coord) > t_probe:
                 if (isinstance(origin, remote.Origin)
                         and (self.branch is None or origin.tip(self.branch) in (self.expected, None))):
                     destination, origin = self._probe()
+                    t_probe = time.monotonic()
+            now = time.monotonic()
             repository, state = local.Repository.load(self.main), self._tree()
             if state == PARTIAL and not attempted:
                 # A part of a checkout tells nothing. Only the checks before an attempt can speak for it.
@@ -259,6 +263,12 @@ class _Run:
             found = result.findings
             if silent:
                 found.add("evidence_unreadable", f"no usable answer for the Coordinator {some(silent)}")
+            if (state != GONE and self.entry.coordinators._asked() and now - t_coord > FRESH_SECONDS
+                    and not silent and not any(probe.is_inside(place, self.path) for place in protected)):
+                found.add("evidence_unreadable", "Coordinator observation aged during the origin probe")
+            if (isinstance(origin, remote.Origin) and now - t_probe > FRESH_SECONDS
+                    and (self.branch is None or origin.tip(self.branch) in (self.expected, None))):
+                found.add("evidence_unreadable", "origin observation aged during host lookups")
             guard(found, lambda: self.entry.prove(found, threads))
             if state != GONE:
                 guard(found, lambda: self._owner(found))
