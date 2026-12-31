@@ -46,7 +46,7 @@ def new(name, entry, binding, choice, subject, *, main, registration, ignored, o
         "targets": [{"target": target, **({"path": subject.path} if target == WORKTREE else {"ref": ref}),
                      "expectedSha": subject.expected, "observedSha": None, "status": PENDING, "reason": None,
                      "detail": "", "attribution": None} for target in TARGETS],
-        "createdAt": now, "startedAt": None, "updatedAt": now}
+        "createdAt": now, "auditedAt": None, "updatedAt": now}
 
 
 def shown(record):
@@ -134,11 +134,12 @@ class Journal:
         return [(name, record) for name, record in self.records()
                 if record is None or record["owner"] or record["child"]]
 
-    def claim(self, record):
+    def claim(self, record, admit):
         """Make this process the owner of the operation, and return its current record.
 
         `record` is the one to create when none exists. Only `prepare` creates a standalone one, so None says that a new
-        preparation has replaced it. Other operations on the same worktree or branch must not run."""
+        preparation has replaced it. Other operations on the same worktree or branch must not run. `admit` gets the current
+        record before anything is written, and raises when this operation may not run yet."""
         # `ps` can be slow, so the processes are observed before the lock is taken.
         seen = {_workers(other): liveness(other) for _name, other in self._claimed() if other}
         with self.store.lock(OPERATIONS):
@@ -157,10 +158,29 @@ class Journal:
                 if state != ENDED:
                     raise Busy("liveness_unknown" if state == UNCLEAR else
                                "operation_running" if is_own else "overlapping_operation", own)
-            own = {**own, "owner": own_identity(), "child": None,
-                   "startedAt": own["startedAt"] or evidence.iso(evidence.now())}
+            admit(own)
+            own = {**own, "owner": own_identity(), "child": None}
             self._write(own)
             return own
+
+    def audit(self, name):
+        """Record once that the task cleanup before this operation has ended. False without such an open operation."""
+        seen = self.read(name)
+        state = liveness(seen) if seen else ENDED
+        with self.store.lock(OPERATIONS):
+            own = self.read(name)
+            if own is None or own["state"] != OPEN:
+                return False
+            if own.get("auditedAt"):
+                return True
+            if _workers(own) != _workers(seen):
+                state = LIVE        # A run has started since the observation.
+            if state != ENDED:
+                # The owner of a claim writes without the lock, so one of the two records would be lost.
+                raise Busy("liveness_unknown" if state == UNCLEAR else "operation_running", own)
+            own["auditedAt"] = evidence.iso(evidence.now())
+            self._write(own)
+        return True
 
     def _write(self, record):
         record["updatedAt"] = evidence.iso(evidence.now())

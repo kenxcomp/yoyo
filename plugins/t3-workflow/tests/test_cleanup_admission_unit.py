@@ -295,7 +295,7 @@ class Plans(SettlementTargets):
                 else:
                     self.assertEqual({row["disposition"] for row in answer["rows"]}, {"keep"})
 
-    def test_the_payload_binds_the_copies_of_a_kept_worktree(self):
+    def test_the_payload_binds_the_copies_of_a_conditional_worktree(self):
         gid = self.unit()
         path = self.member(gid)
         (self.repo / ".git/info/exclude").write_text(".env\n")
@@ -303,9 +303,11 @@ class Plans(SettlementTargets):
             (root / ".env").write_text("same")
         (path / "scratch").touch()
         answer = self.plan(gid, self.saved())
-        self.assertEqual([row["reason"] for row in answer["rows"]][:2], ["untracked_changes"] * 2)
+        self.assertEqual([(row["disposition"], row["reason"]) for row in answer["rows"]][:2],
+                         [("conditional", "untracked_changes")] * 2)
         self.assertEqual(answer["rows"][0]["inventory"]["copies"], [".env"])
         self.assertEqual(answer["cleanupTargets"]["identity"]["ignored"], answer["rows"][0]["inventory"])
+        self.check(gid, answer["cleanupTargets"], "user-confirmed")
 
     def test_the_target_branch_of_an_active_group_is_planned_to_stay(self):
         gid = self.unit()

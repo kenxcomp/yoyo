@@ -7,7 +7,6 @@ from inquiry import probe
 from retirement import ledger
 from sidebar import records
 
-from . import observe
 from .facts import HEADS
 
 
@@ -53,17 +52,9 @@ def integrating(repository, branch):
                  if _is_active(group) and group["targetRef"] == HEADS + branch), None)
 
 
-def is_led(repository, path, thread):
-    """Whether this is the checkout of an active Coordinator: the invoking `thread` is one, or the host shows one in it.
-    A Coordinator that the host does not show now is not found."""
-    leads = {group["leadThreadId"] for group in repository.groups if _is_active(group)}
-    if thread in leads:
-        return True
-    for name in sorted(leads):
-        is_known, lead = observe.live_thread(name)
-        if is_known and lead and lead["worktreePath"] and probe.is_inside(lead["worktreePath"], path):
-            return True
-    return False
+def leads(repository):
+    """The Coordinator thread of every active group."""
+    return sorted({group["leadThreadId"] for group in repository.groups if _is_active(group)})
 
 
 def running(repository, path, *, task=None, coordinator=None):

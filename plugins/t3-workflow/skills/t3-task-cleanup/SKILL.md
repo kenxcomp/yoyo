@@ -55,7 +55,7 @@ Read [cleanup targets](../../references/cleanup-targets.md) first. It has the ex
    python3 -B "$T3CT" observe --worktree "$HOST_ROOT" --thread "$T3CODE_THREAD_ID" --evidence "$D"
    python3 -B "$T3CT" prepare --worktree "$HOST_ROOT" --thread "$T3CODE_THREAD_ID" --choice "$CHOICE_JSON" --evidence "$D"
    ```
-4. Show the user the three `rows` with their reasons and every path of the inventory, also with a saved preference. The inventory of a `keep` row counts too: those files are deleted along with the worktree when Steps 1 to 5 remove the obstacle and the final checks pass. Say that a deleted worktree cannot be restored. Keep `operationId` and `mainRoot` for Step 6.
+4. Show the user the three `rows` with their reasons and every path of the inventory, also with a saved preference. A `conditional` row is deleted only if Steps 1 to 5 clear the untracked or ignored files that its `detail` names, and kept otherwise. The inventory copies of a selected worktree are deleted along with it, also when its row is `keep` now and somebody removes the obstacle before Step 6. Say that a deleted worktree cannot be restored. Keep `operationId` and `mainRoot` for Step 6.
 5. If the choice or `prepare` is refused, tell the user the reason and go on without Step 6. For `operation_open`, an earlier cleanup of this worktree is unfinished: use its `operationId` in Step 6.
 
 From here on, commit nothing: a later commit keeps all targets.
@@ -251,17 +251,18 @@ Report concisely in **English** when returning the completion receipt/message to
 
 Only after Step 0a prepared an operation, and after Step 5 is complete: every audit result is captured, the workflow state is updated, and no process of this task works in the worktree any more. The executor repeats every check itself. Never delete the worktree or a branch in another way when it keeps them.
 
-1. Collect fresh evidence into a new folder outside of the worktree, with the host results of its `missing` requests:
+1. Record that the internal cleanup and its audit are complete. Do this always, and never before Step 5 has ended. Then collect fresh evidence into a new folder outside of the worktree, with the host results of its `missing` requests:
    ```bash
+   python3 -B "$T3CT" audited --operation "$OPERATION_ID"
    python3 -B "$T3CT" observe --operation "$OPERATION_ID" --evidence "$D"
    ```
 2. Run the executor from the main checkout as the **last** command of this session, with absolute paths:
    ```bash
    cd "$MAIN_ROOT" && python3 -B "$T3CT" run --operation "$OPERATION_ID" --evidence "$D"
    ```
-   On `evidence_needed` repeat 1 and 2 from `MAIN_ROOT` with a new folder, because an earlier target can be deleted already. After `finished` run no further command in the worktree.
+   On `evidence_needed` repeat `observe` and `run` from `MAIN_ROOT` with a new folder, because an earlier target can be deleted already. On `audit_not_recorded` nothing was changed: finish Steps 1 to 5 with their audit first, then record `audited` and repeat. After `finished` run no further command in the worktree.
 3. Report the Step 5 results and the three rows with their reasons. If the worktree was deleted, tell the user that the worktree is gone and to close or archive this thread.
-4. If the run of step 2 was interrupted, `resume` finishes it later from the main checkout. If it answers `operation_not_started`, step 2 has never run: finish Steps 1 to 5 with their audit first, and then use `run`. Give the user the operation ID:
+4. If the run of step 2 was interrupted, `resume` finishes it later from the main checkout. `audit_not_recorded` means the same there. Give the user the operation ID:
    ```bash
    cd "$MAIN_ROOT" && python3 -B "$T3CT" resume --operation "$OPERATION_ID" --evidence "$D"
    ```

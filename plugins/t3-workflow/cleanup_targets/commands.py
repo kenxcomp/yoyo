@@ -10,7 +10,7 @@ from sidebar import records
 from sidebar.layout import LOCAL
 
 from . import choice, claims, entries, execute, facts as local, journal, observe, planning, prompts, remote
-from .eligibility import Subject
+from .eligibility import Subject, some
 from .entries import Refused
 from .reasons import WORKTREE
 from .store import Damaged, Store
@@ -94,10 +94,10 @@ def _task(context, group_id, task_id):
     return use, path, is_here
 
 
-def _need_for_task(context, uses, path, target):
+def _need_for_task(context, uses, path, target, leads=()):
     subject = planning.subject_at(context.repository, path, target)
     found = planning.destination(context.network, context.main)
-    return subject, found, planning.need(uses, [subject], found)
+    return subject, found, planning.need(uses, [subject], found, threads=leads)
 
 
 def plan(context, group_id, task_id, chosen, evidence):
@@ -131,7 +131,7 @@ def plan(context, group_id, task_id, chosen, evidence):
     # The Coordinator runs this in its own checkout.
     own = gitfacts.git_line(context.cwd, "rev-parse", "--show-toplevel")
     case = planning.case_of(context.repository, subject, found, facts, protected=(own,))
-    rows, inventory = planning.rows(case, flags)
+    rows, inventory = planning.rows(case, flags, clears_untracked=True)
     if subject.branch is None and (flags["localBranch"] or flags["remoteBranch"]):
         # The frozen choice cannot name a branch that is not there, so the command goes without targets.
         return answer(planning.keep_all(subject, "ownership_unproven", "the worktree has no branch checked out"))
@@ -159,7 +159,8 @@ def _standalone_rows(context, path, thread, chosen, evidence, option):
     except (ValueError, OSError, RecursionError):
         target, damage = None, "the workflow state is not readable"
     target = target and target.removeprefix(local.HEADS)
-    subject, found, need = _need_for_task(context, ("prepare",), path, target)
+    entry = entries.Standalone(thread, path, context.main)
+    subject, found, need = _need_for_task(context, ("prepare",), path, target, entry.leads)
     bound = planning.origin_facts(found, None)
     kept = None
     if choice.is_empty(chosen):
@@ -173,9 +174,10 @@ def _standalone_rows(context, path, thread, chosen, evidence, option):
     facts = observe.load(evidence, need)
     if facts.missing:
         return subject, [], None, bound, facts
-    protected = entries.Standalone(thread, path, context.main).protected
-    rows, inventory = planning.rows(planning.case_of(context.repository, subject, found, facts, protected=protected),
-                                    chosen["targets"])
+    silent = [f"thread {name}" for name in entry.leads if name not in facts.threads]
+    case = planning.case_of(context.repository, subject, found, facts, protected=entry.protected(facts.threads),
+                            unanswered=some(silent))
+    rows, inventory = planning.rows(case, chosen["targets"], clears_untracked=True)
     return subject, rows, inventory, planning.origin_facts(found, facts.origin), None
 
 
@@ -203,6 +205,26 @@ def prepare(context, path, thread, chosen, evidence, target=None):
         execute.need_of(record, entries.standalone(record), context.network))
     return {"status": "prepared", "operationId": name, "rows": rows, "mainRoot": context.main, "argv": [
         "python3", "-B", str(SCRIPT), "run", "--operation", name, "--evidence", "{evidence}"], "evidenceNeeded": needed}
+
+
+def audited(context, name):
+    """Record that the task cleanup of a standalone operation and its final audit have ended. Only then `run` may delete a
+    worktree that has no workflow state."""
+    try:
+        record, _entry = _by_operation(context, name)
+        if record["entry"] != journal.STANDALONE or record["state"] != journal.OPEN:
+            raise Refused("operation_unknown")
+        if entries.bound_directory(record) is None:
+            raise Refused("subject_unknown")
+        if not context.book.audit(name):
+            raise Refused("operation_unknown")
+    except journal.Busy as exc:
+        return {"status": "busy", "operationId": name, "reason": exc.reason}
+    except Damaged:
+        return refused("operation_damaged", operationId=name)
+    except Refused as exc:
+        return refused(str(exc), operationId=name)
+    return {"status": "audited", "operationId": name}
 
 
 # ---- execution ----
@@ -237,25 +259,26 @@ def _find(context, *, group=None, command=None, operation=None, retirement=None,
         raise Refused("operation_damaged") from None
 
 
-def run(context, evidence, *, is_resumed=False, **subject):
-    """`subject` names one operation in one of the forms of `_find`. `is_resumed` tells `resume` from `run`."""
+def run(context, evidence, **subject):
+    """`subject` names one operation in one of the forms of `_find`."""
     try:
         found = _find(context, **subject)
     except Refused as exc:
         return refused(str(exc), operationId=subject.get("operation"))
     if found is None:
         return {"status": "no_targets", "operationId": None, "rows": []}
-    return execute.run(context.book, *found, evidence, context.network, is_resumed=is_resumed)
+    return execute.run(context.book, *found, evidence, context.network)
 
 
 # ---- evidence ----
-def collect(context, evidence, *, group=None, task=None, worktree=None, target=None, **subject):
+def collect(context, evidence, *, group=None, task=None, worktree=None, thread=None, target=None, **subject):
     """Run the local reads for a plan or for an execution. The store stays as it is."""
     if any(subject.values()):
         found = _find(context, group=group, **subject)
         is_needed = found and not choice.is_empty(found[0]["choice"])
         need = execute.need_of(*found, context.network) if is_needed else observe.Need(("run",))
     else:
+        leads = ()
         if task:
             use, path, is_here = _task(context, group, task)
             target, uses = use.group["targetRef"].removeprefix(local.HEADS), ("plan",)
@@ -263,5 +286,6 @@ def collect(context, evidence, *, group=None, task=None, worktree=None, target=N
             is_needed = is_here and path in context.repository.registered
         else:
             path, uses, is_needed = context.worktree(worktree), ("prepare",), True
-        need = _need_for_task(context, uses, path, target)[2] if is_needed else observe.Need(uses)
+            leads = entries.Standalone(thread, path, context.main).leads
+        need = _need_for_task(context, uses, path, target, leads)[2] if is_needed else observe.Need(uses)
     return observe.collect(evidence, need, context.network, context.main)

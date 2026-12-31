@@ -202,7 +202,8 @@ the other forms for execution.
 ```
 
 `disposition` is `delete`, `conditional` or `keep`. `reason` is null for `delete`, `ignored_files_present` for a conditional worktree, `worktree_retained`
-for the conditional local branch, and a code of the reason table for `keep`. A conditional worktree does not change the remote row. A `null` SHA means that it
+for the conditional local branch, and a code of the reason table for `keep`. In `plan` and `prepare`, `untracked_changes` is a second reason of `conditional`: when it is
+the only finding against a selected target, alone or with unknown ignored files, each target that it retains is `conditional`. In a retirement such a row is `keep`. A conditional worktree does not change the remote row. A `null` SHA means that it
 was not observed. A detached worktree has `ref: null` rows with `not_selected`. Conditions of steps that lie in the future (cleanup, settlement, archive) are no
 planning result.
 
@@ -230,6 +231,18 @@ with `ownership_unproven`. A worktree of an unsettled group task or of a Worker 
 `owned_by_workflow`. A new `prepare` for the worktree replaces an operation that has attempted nothing. After an attempt it is refused with `operation_open`
 and the key `operationId`.
 
+The `thread` reads of the standalone lane include the lead of every active group of the repository, in `observe --worktree`, `prepare` and, while the worktree is there,
+execution. Without a usable answer all targets are retained with `evidence_unreadable`. A deleted lead or one without a worktree path protects nothing, and one inside
+the worktree gives `protected_checkout`. If the invoking thread is such a lead, this holds without a further read.
+
+```
+audited --operation ID
+```
+
+Records durably that the internal cleanup and its final audit have ended, inside or outside of the worktree. The answer is `{"status": "audited", "operationId": ID}`, also for a
+repetition. It is `refused` with `operation_unknown` (no such open standalone operation), `operation_damaged`, `retirement_operation` or `subject_unknown` (the bound worktree or its
+registration is gone), and `busy` like `run` while a run has the claim. A new `prepare` starts without the record.
+
 ### `run` and `resume`
 
 ```
@@ -245,7 +258,7 @@ resume --operation ID --evidence DIR              open settlement or standalone 
 | `{"status": "evidence_needed", "operationId", "rows": [3], "evidenceNeeded": [requests]}` | No terminal row was written in this run for the affected targets |
 | `{"status": "busy", "operationId", "reason"}` | `operation_running`, `overlapping_operation`, or `liveness_unknown` |
 | `{"status": "no_targets", "operationId": null, "rows": []}` | The settle command has no `cleanupTargets`, or it is owned by a retirement |
-| `{"status": "refused", "operationId": null or ID, "reason"}` | `inside_target` (started inside the target worktree), `operation_unknown`, `operation_damaged`, `command_unknown`, `action_not_outstanding`, `retirement_operation` (`resume` of a retirement) |
+| `{"status": "refused", "operationId": null or ID, "reason"}` | `inside_target` (started inside the target worktree), `operation_unknown`, `operation_damaged`, `command_unknown`, `action_not_outstanding`, `retirement_operation` (`resume` of a retirement), `audit_not_recorded` (`run` or `resume` of a standalone operation without `audited`, while its worktree is there without a workflow state) |
 
 Execution rows have at least `target`, `path` or `ref`, `expectedSha`, `observedSha`, `status`, `reason`, `detail`, `attribution`. `status` is `pending`, `deleted`,
 `skipped` or `retained`. `attribution` is `executor` for `deleted`, `unknown` for a target that disappeared after an attempt without a recorded success, and otherwise

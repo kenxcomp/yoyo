@@ -2,15 +2,17 @@
 from communication.contracts import digest
 from communication.group_store import load_verified_frozen_command
 from inquiry import probe
+from retirement import gitfacts
 from sidebar import archive, records
 from sidebar.layout import LOCAL
 
-from . import choice, claims, journal, observe, usage
+from . import choice, claims, facts as local, journal, observe, usage
 from .eligibility import Subject
 from .journal import SETTLEMENT
 
 ARCHIVED = {"already_archived", "thread_not_listed"}
 GONE_BEFORE = "already_absent", "it was gone before this cleanup started"
+WORKFLOW_STATE = "t3-workflow-state.json"
 
 
 class Refused(ValueError):
@@ -22,8 +24,15 @@ class Entry:
     is_own = False                      # whether the invoking thread and process may work in the target
     wait_seconds = usage.WAIT_SECONDS   # an archived provider process can live on for a moment
     threads = ()                        # the host reads that `prove` needs
-    protected = ()                      # further checkouts that are never removed
+    leads = ()                          # the Coordinators whose host reads `protected` needs while the worktree is there
     exempt = {}                         # the workflow that may own the worktree
+
+    def admit(self, record):
+        """Raise `Refused` when the operation may not start yet. It runs under the lock of the operations."""
+
+    def protected(self, threads):
+        """Further checkouts that are never removed. `threads` are the host reads of `leads`."""
+        return ()
 
     def unready(self):
         """Why the records of the workflow do not allow the deletion, as (code, detail), or None."""
@@ -52,8 +61,7 @@ class Settlement(Entry):
         self.exempt = {"task": (group["groupId"], command["taskId"])}
         self._protected = None
 
-    @property
-    def protected(self):
+    def protected(self, _threads):
         """The checkout of the Coordinator, as far as the host shows it now."""
         if self._protected is None:
             is_known, lead = observe.live_thread(self.group["leadThreadId"])
@@ -80,20 +88,29 @@ class Settlement(Entry):
 
 
 class Standalone(Entry):
-    """A directly invoked cleanup. The prepared operation is its proof, and its own thread may still be there."""
+    """A directly invoked cleanup, whose own thread may still be there. The workflow state proves that the task cleanup has
+    ended, and without one the recorded audit does."""
     is_own, wait_seconds = True, 0
 
     def __init__(self, thread, path, main):
-        self.threads, self.path, self.main = (thread,), path, main
-        self._protected = None
+        self.threads, self.path = (thread,), path
+        leads = claims.leads(claims.load(main))
+        self.is_lead = thread in leads
+        # Its own group already protects the worktree, so no other one has to be read.
+        self.leads = () if self.is_lead else tuple(leads)
 
-    @property
-    def protected(self):
+    def admit(self, record):
+        directory = None if record.get("auditedAt") else bound_directory(record)
+        # A state that is there or not readable is left to the checks of each target.
+        if directory and local.is_missing(directory / WORKFLOW_STATE):
+            raise Refused("audit_not_recorded")
+
+    def protected(self, threads):
         """The worktree itself while an active Coordinator works in it."""
-        if self._protected is None:
-            is_led = claims.is_led(claims.load(self.main), self.path, self.threads[0])
-            self._protected = (self.path,) if is_led else ()
-        return self._protected
+        found = [threads[name] for name in self.leads if threads.get(name)]
+        is_led = self.is_lead or any(lead["worktreePath"] and probe.is_inside(lead["worktreePath"], self.path)
+                                     for lead in found)
+        return (self.path,) if is_led else ()
 
     def prove(self, found, threads):
         thread = threads[self.threads[0]]
@@ -156,6 +173,14 @@ def settlement(cwd, group_id, command_id, start):
 def standalone(record):
     identity = record["identity"]
     return Standalone(record["binding"]["thread"], identity["worktreePath"], identity["mainRoot"])
+
+
+def bound_directory(record):
+    """The private Git directory of the worktree that the operation has bound, or None when it is not there any more."""
+    identity = record["identity"]
+    path, repository = identity["worktreePath"], local.Repository.load(identity["mainRoot"])
+    found = local.registration_of(repository, path)
+    return gitfacts.git_directory(path, repository.common) if found and found == identity["registration"] else None
 
 
 def subject_of(path):

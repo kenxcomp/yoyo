@@ -20,7 +20,6 @@ from .reasons import ALL, LOCAL_BRANCH, REMOTE_BRANCH, TABLE, WORKTREE
 from .store import Damaged
 
 COLLECTIONS = 2
-NOT_STARTED = "operation_not_started"
 STALE_REF = "a later git fetch --prune removes the tracking ref of origin"
 
 
@@ -55,15 +54,15 @@ class _Run:
 
     def _attempted_tree(self):
         """(the state of the checkout after an attempt, whether it is another one)."""
-        repository, state = local.Repository.load(self.main), self._tree()
+        state = self._tree()
+        if state == PRESENT and local.is_missing(Path(self.path) / ".git"):
+            state = PARTIAL
         if state != PRESENT:
             return state, False
-        if gitfacts.path_class(self.path, repository.common, repository.registered) != gitfacts.VALID:
-            return PARTIAL, False
-        # Missing files prove nothing here: the user can have deleted them. So a checkout that Git can still read is
-        # examined completely again.
-        directory = gitfacts.git_directory(self.path, repository.common)
-        return PRESENT, local.registration(directory) != self.record["identity"]["registration"]
+        # Nothing else proves a removal. The user can have deleted other files, and a pointer that is damaged or not
+        # readable says nothing. So the checkout is examined completely again, and what is not readable retains it.
+        found = local.registration_of(local.Repository.load(self.main), self.path)
+        return PRESENT, found not in (None, self.record["identity"]["registration"])
 
     def _bound(self):
         return {"registration": self.record["identity"]["registration"], "ignored": self.record["ignored"],
@@ -199,7 +198,7 @@ class _Run:
     def _threads(self):
         """The threads of the workflow, read again when the host answers."""
         found = {}
-        for name in self.entry.threads:
+        for name in self.need.threads:
             is_known, thread = observe.live_thread(name)
             found[name] = thread if is_known else self.facts.threads[name]
         return found
@@ -219,6 +218,9 @@ class _Run:
             left = gitfacts.leftovers(path, self.branch, gitfacts.read_tree(path, common, repository.registered, state))
             if left:
                 found.add("resource_open", some(left))
+        elif self.record["entry"] == journal.STANDALONE and not self.record.get("auditedAt"):
+            # The claim has seen a state, and it is gone now.
+            found.add("cleanup_unfinished", "no workflow state and no recorded audit prove the end of the task cleanup")
         opened = local.registered_resources(common, path)
         if opened:
             found.add("resource_open", some(opened))
@@ -231,10 +233,11 @@ class _Run:
         while True:
             repository = local.Repository.load(self.main)
             destination, origin = self._probe()
-            result = examine(Case(repository, self.subject, destination, origin,
-                                  self.facts.pull_requests.get(self.branch), self.entry.protected, self._bound(), state))
-            found = result.findings
             threads = self._threads()
+            result = examine(Case(repository, self.subject, destination, origin,
+                                  self.facts.pull_requests.get(self.branch), self.entry.protected(threads), self._bound(),
+                                  state))
+            found = result.findings
             guard(found, lambda: self.entry.prove(found, threads))
             if state == PRESENT:
                 guard(found, lambda: self._workflow(found, repository))
@@ -346,20 +349,24 @@ class _Run:
 
 
 def tree_left(main, path):
-    """How much of the checkout at `path` is left. Another one at the same path counts as present."""
-    listed, exists = path in gitfacts.registrations(main), os.path.lexists(path)
+    """How much of the checkout at `path` is left. Another one at the same path counts as present, and so does everything
+    that is not proven to be missing."""
+    repository = local.Repository.load(main)
+    # Git does not list a registration that it cannot read, although the pointer still leads to it.
+    listed = path in repository.registered or gitfacts.git_directory(path, repository.common) is not None
+    exists = not local.is_missing(path)
     return PRESENT if listed and exists else PARTIAL if listed or exists else GONE
 
 
 def need_of(record, entry, network):
-    """The host evidence that a run of this operation needs. The executor observes origin itself, and nobody uses a
-    worktree that is gone."""
+    """The host evidence that a run of this operation needs. The executor observes origin itself, and nobody uses or leads
+    from a worktree that is gone."""
     identity = record["identity"]
+    is_there = tree_left(identity["mainRoot"], identity["worktreePath"]) != GONE
     found = planning.destination(network, identity["mainRoot"])
     branches = (identity["taskBranch"],) if identity["taskBranch"] else ()
     return observe.Need(("run",), branches, found if isinstance(found, remote.Destination) else None,
-                        threads=tuple(entry.threads),
-                        usage=tree_left(identity["mainRoot"], identity["worktreePath"]) != GONE)
+                        threads=(*entry.threads, *(entry.leads if is_there else ())), usage=is_there)
 
 
 def _answer(status, record, **fields):
@@ -376,10 +383,8 @@ def is_inside_target(path):
     return any(probe.is_inside(place, path) for place in (os.getcwd(), Path(sys.argv[0]).resolve(), __file__))
 
 
-def run(book, record, entry, directory, network, *, is_resumed=False):
-    """Continue one operation, or start `record`. Every answer releases the claim.
-
-    The first `run` of a standalone operation says that the internal cleanup has ended, so `is_resumed` needs one."""
+def run(book, record, entry, directory, network):
+    """Continue one operation, or start `record`. Every answer releases the claim."""
     try:
         known = book.read(record["operationId"])
     except Damaged:
@@ -388,12 +393,12 @@ def run(book, record, entry, directory, network, *, is_resumed=False):
         return finished(known)
     if is_inside_target(record["identity"]["worktreePath"]):
         return _answer("refused", record, reason="inside_target")
-    if is_resumed and record["entry"] == journal.STANDALONE and not (known or record)["startedAt"]:
-        return _answer("refused", record, reason=NOT_STARTED)
     try:
-        claimed = book.claim(record)
+        claimed = book.claim(record, entry.admit)
     except journal.Busy as exc:
         return _answer("busy", record, reason=exc.reason)
+    except Refused as exc:
+        return _answer("refused", record, reason=str(exc))
     if claimed is None:
         return _answer("refused", record, reason="operation_unknown")
     record = claimed

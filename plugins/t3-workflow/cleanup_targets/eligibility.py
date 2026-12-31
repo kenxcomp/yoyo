@@ -36,6 +36,7 @@ class Case:
     protected: tuple = ()               # checkouts that are never removed
     bound: dict = field(default_factory=dict)
     tree: str = PRESENT
+    unanswered: str = None              # what the host was asked for in vain, beside the pull requests
 
 
 @dataclass
@@ -223,6 +224,8 @@ def examine(case):
         steps.insert(0, tree)
     for step in steps:
         guard(found, step)
+    if case.unanswered:
+        found.add("evidence_unreadable", f"no usable answer for {case.unanswered}")
     return result
 
 

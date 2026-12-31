@@ -209,6 +209,12 @@ class Planned(TargetsRun):
         self.assertFalse([text for text in plan["mustInclude"] if ".env" in text])
         self.assertEqual([row["target"] for row in plan["dryRun"]["targets"]], ["remoteBranch"])
 
+    def test_untracked_files_keep_every_target(self):
+        """A later cleanup can remove them, but the retirement executes only the rows that it has confirmed."""
+        self.grouped()
+        (self.path / "scratch").touch()
+        self.assertEqual(self.rows(), {(WORKER, target): ("keep", "untracked_changes") for target in TARGETS})
+
     def test_the_target_branch_of_an_active_group_stays(self):
         self.grouped()
         groups.bootstrap(self.repo, target_ref=f"refs/heads/feat/{TASK}", lead_thread="another-lead", project="p",

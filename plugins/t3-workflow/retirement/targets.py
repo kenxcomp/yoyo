@@ -40,7 +40,7 @@ class Candidate(NamedTuple):
 
 
 def _is_gone(path, registered):
-    return bool(path) and not os.path.lexists(path) and os.path.realpath(path) not in registered
+    return bool(path) and local_facts.is_missing(path) and os.path.realpath(path) not in registered
 
 
 # ---- earlier operations ----
@@ -247,7 +247,7 @@ class Selection:
             own = (unit.coordinator or {}).get("worktreePath") or self.repository.main
             rows, inventory = planning.rows(planning.case_of(
                 self.repository, subject, self.destination, facts, protected=(own,),
-                tree=GONE if found.earlier else PRESENT), self.choice["targets"])
+                tree=GONE if found.earlier else PRESENT), self.choice["targets"], clears_untracked=False)
         rows = [{**row, "attribution": None} for row in rows]
         is_untouched = kept and kept[0] in ("linked_machine", "worker_retained")
         if not is_untouched and _is_gone(view.place.path, self.repository.registered):
@@ -373,8 +373,10 @@ class RetirementEntry(Entry):
         self.cwd, self.common, self.thread, self.action, self.data = cwd, common, thread, action, data
         self.bound = data["plan"]["facts"]["targets"][data["outstanding"]["subject"]]
         self.threads = tuple(self.bound["workers"])
-        self.protected = tuple(row["subject"] for row in data["plan"]["stays"] if row["kind"] == "checkout")
         self.exempt = {"coordinator": thread}
+
+    def protected(self, _threads):
+        return tuple(row["subject"] for row in self.data["plan"]["stays"] if row["kind"] == "checkout")
 
     def fence(self):
         _outstanding(self.common, self.thread, self.action)

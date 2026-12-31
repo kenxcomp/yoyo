@@ -43,6 +43,7 @@ def parser():
     command("plan", "--group", "--task", "--choice", "--evidence", help="the rows of a group task before its settlement")
     command("prepare", "--worktree", "--thread", "--choice", "--evidence", optional=("--target-branch",),
             help="the operation of a directly invoked cleanup")
+    command("audited", "--operation", help="record the end of the task cleanup before the run of a prepared operation")
     command("run", "--evidence", optional=("--group", "--command", "--operation", "--retirement", "--action"),
             help="delete, or report why not")
     command("resume", "--operation", "--evidence", help="finish an open operation")
@@ -85,15 +86,17 @@ def run(args, network):
         return prompts.seal(context.store, args.prompt, args.thread, answer_of(args.answer))
     if args.op == "observe":
         return commands.collect(context, args.evidence, group=args.group, task=args.task, command=args.command,
-                                worktree=args.worktree, target=args.target_branch, operation=args.operation,
-                                retirement=args.retirement, action=args.action)
+                                worktree=args.worktree, thread=args.thread, target=args.target_branch,
+                                operation=args.operation, retirement=args.retirement, action=args.action)
     if args.op == "plan":
         return commands.plan(context, args.group, args.task, choice.load(args.choice, choice.TASK), args.evidence)
     if args.op == "prepare":
         return commands.prepare(context, args.worktree, args.thread, choice.load(args.choice, choice.TASK), args.evidence,
                                 args.target_branch)
+    if args.op == "audited":
+        return commands.audited(context, args.operation)
     if args.op == "resume":
-        return commands.run(context, args.evidence, is_resumed=True, operation=args.operation)
+        return commands.run(context, args.evidence, operation=args.operation)
     return commands.run(context, args.evidence, group=args.group, command=args.command, operation=args.operation,
                         retirement=args.retirement, action=args.action)
 

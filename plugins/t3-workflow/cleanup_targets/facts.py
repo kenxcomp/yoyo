@@ -61,6 +61,14 @@ def _exists(path):
     return True
 
 
+def is_missing(path):
+    """Whether nothing is there for certain. An error is no proof of that."""
+    try:
+        return not _exists(Path(path))
+    except Unreadable:
+        return False
+
+
 def _lines(path):
     """The lines of a small file of Git, or none without the file."""
     if not _exists(path):
@@ -284,7 +292,7 @@ def inventory(path, main):
 # ---- resources ----
 def _is_open(row, budget):
     if row["resource"]["kind"] == wire.LOCKFILE:
-        return os.path.lexists(row["resource"]["id"])
+        return not is_missing(row["resource"]["id"])
     if row["resource"]["kind"] != wire.PORT:
         # No check exists for this kind. The settled cleanup ends one that lasts as long as the task.
         return row["lifetime"] != "task"
