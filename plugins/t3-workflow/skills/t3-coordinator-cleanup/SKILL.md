@@ -12,7 +12,8 @@ Resolve `PLUGIN_ROOT` two levels above the **real** directory of this SKILL.md. 
 [the contract](../../references/coordinator-cleanup.md) before the first command. Answer the user in their language.
 
 ```bash
-RETIRE="$PLUGIN_ROOT/scripts/t3-coordinator-cleanup.py"   # run it in the Coordinator's repository
+RETIRE="$PLUGIN_ROOT/scripts/t3-coordinator-cleanup.py"   # run both in the Coordinator's repository
+T3CT="$PLUGIN_ROOT/scripts/t3-cleanup-targets.py"
 ```
 
 ## Rules
@@ -20,17 +21,33 @@ RETIRE="$PLUGIN_ROOT/scripts/t3-coordinator-cleanup.py"   # run it in the Coordi
 - The CLI decides. Execute only the action that `next` returned, once and unchanged. Never replace it with your own Git,
   T3 or workflow command, and never edit a record, the ledger or an evidence file.
 - A `blocked`, `refused` or `halt` answer stops the run. Do not work around it.
-- Never delete the Coordinator's checkout, a Worker's own worktree or its task branch.
+- Never delete the Coordinator's checkout. A Worker's own worktree and its task branches stay unless the user selected them and
+  every check succeeds. Then only the action `reclaim-targets` deletes them, never you.
 - Threads that `scope` lists as unproven get no call at all, not even a read.
 - Evidence files contain thread contents. Keep them in a private folder from `mktemp -d` and remove that folder at the end
   of each turn.
+
+## Cleanup targets
+
+Before the first `scope`, resolve once which targets of the Workers may be deleted. Read
+[cleanup targets](../../references/cleanup-targets.md), sections 1 and 2, then run
+`python3 -B "$T3CT" prompt --workflow coordinatorCleanup --thread "$T3CODE_THREAD_ID" --retirement`:
+
+- `saved`: use its `choice` without a question, and tell the user what it selects.
+- `prompt`: ask the user, and get `choice` from `choose`. Save the preference when `save` is not null.
+
+Write `choice` to `$TARGETS`, a private file outside of the evidence folder that you keep until the run is confirmed. Pass `--targets "$TARGETS"`
+to every `scope`, `collect`, `preflight` and `confirm`, also when nothing is selected. `next`, `status` and `check-inputs` do not take it. If `reasons` names a refused
+choice, start again with `prompt`. A saved preference never replaces the Dry-Run or its code.
+
+If an active run was confirmed without `--targets`, continue it without them.
 
 ## Evidence
 
 Do this again before every `preflight`, `confirm` and `next`, always with a new folder:
 
-1. `python3 -B "$RETIRE" scope --thread "$T3CODE_THREAD_ID"`. On `refused`, tell the user the reason and stop.
-2. `python3 -B "$RETIRE" collect --thread "$T3CODE_THREAD_ID" --dir "$D"`. It runs the local reads itself.
+1. `python3 -B "$RETIRE" scope --thread "$T3CODE_THREAD_ID" [--targets "$TARGETS"]`. On `refused`, tell the user the reason and stop.
+2. `python3 -B "$RETIRE" collect --thread "$T3CODE_THREAD_ID" --dir "$D" [--targets "$TARGETS"]`. It runs the local reads itself.
 3. For each request in `missing`, make exactly the call in `tool` and `args`, save the raw result as
    `$D/raw/<id>.json`, then run `collect` again. Read every page of a listing or message view and save them as one array,
    in the order in which you read them. For `pull_request_list`, also read each listed PR whose head and base branch are
@@ -42,6 +59,9 @@ Repeat step 3 until `missing` has nothing more that you can read.
 
 If `t3_thread_read` answers `thread_not_found`, save that error object as the raw result: the thread was deleted. If any
 other result cannot be read, go on without it. The CLI then names the missing evidence.
+
+A request without `tool` is one that `collect` runs itself. If `preflight` returns `evidenceNeeded`, collect again and repeat it before you show anything.
+Before `next`, collect without `--targets`.
 
 ## 1. Check
 
@@ -64,7 +84,8 @@ For `clean`, show the complete Dry-Run:
 
 1. every thread with its verbatim `link`, role, branch, PR, worktree, status and merge proof;
 2. the exact actions in order;
-3. everything that stays, with the reason;
+3. for each Worker, the three rows of its worktree, local branch and remote branch: deleted, conditional or kept, with the reason and every listed
+   ignored file. Then everything else that stays, with the reason;
 4. what was not checked, including other repositories, and the state of simulators. Explain `idle_children`: a child of this
    Coordinator that is idle, but has background work or waits for input, may have been missed. If a Worker has the note
    `lost_message_not_checked`, say that a message to it that was cancelled earlier cannot be found any more.
@@ -72,11 +93,12 @@ For `clean`, show the complete Dry-Run:
 Include every text of `mustInclude` unchanged, all in the same turn, and each action as the plain line given
 there. `confirm` checks this.
 
-Say plainly that child worktrees and temporary branches cannot be restored afterwards, and that archived threads can.
+Say plainly that child worktrees, temporary branches and the worktrees listed for deletion cannot be restored afterwards, and that archived
+threads can. A `conditional` worktree is removed only if the cleanup of its task clears the named files.
 Then ask the user to send the `code` as a message of its own while this thread is idle, and end the turn. An answer in a
 dialog does not count.
 
-In the next turn run `confirm` with the same `--accept` options and the digest of the plan that you showed. On
+In the next turn run `confirm` with the same `--accept` and `--targets` options and the digest of the plan that you showed. On
 `plan_changed`, show what `preflight` says now and ask again. On `confirmation_queued`, ask the user to send the code
 again. On `plan_not_shown`, show the complete Dry-Run again and ask for the code again. On `confirmation_not_human`,
 explain that only the user's own message in the app counts.
@@ -89,6 +111,7 @@ Repeat with fresh evidence: call `next`, execute, then call `next` with the resu
 | --- | --- |
 | `action`, `kind: host` | Make this T3 call. Use `--result ok` or `--result refused` in the following `next` |
 | `action`, `kind: command` | Write `files`, replace their placeholders and run `argv`. A command that fails counts as refused. For `settle-task`, forward each `delivery.fallback[].hostCall` and run its `ackCommand` |
+| `action`, step `reclaim-targets` | See below |
 | `action`, `kind: message` | See below |
 | `wait` | Tell the user what is running and end the turn. A milestone usually continues the run. Say that they can also write here at any time |
 | `wait` with `wake_unsent` | Forward the `delivery.fallback` of the last command now, run its `ackCommand` and call `next` again. If that fails, tell the user. The next run returns the command again |
@@ -101,6 +124,12 @@ yourself.
 
 If the action is `unarchive-worker` or `unarchive-dispatcher`, tell the user that the last message to that thread was
 cancelled and must be sent again.
+
+**`reclaim-targets`.** Fill a new folder `$E` with
+`python3 -B "$T3CT" observe --retirement "$T3CODE_THREAD_ID" --action "$ACTION_ID" --evidence "$E"`, where `$ACTION_ID` is the `id` of the action, and add the results of its
+`missing` requests as in the section Evidence. Then replace `{evidence}` in `argv` with `$E` and run it. On `evidence_needed` repeat both with another new folder and the same
+action. On `finished` tell the user the three rows and call `next --result ok`, also when a target was kept. On `refused` use `--result refused`. On `busy` or without an answer
+call `next` without `--result`.
 
 **`deliver-summary`.** Write the final summary from `summary` as your final reply of the turn. Include every text of
 `mustInclude` unchanged. Say that archiving this thread is the next step, not that it happened. Ask the user to send

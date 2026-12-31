@@ -90,6 +90,7 @@ class Local:
         self.scope = ownership.load(cwd, thread)
         self.common = self.scope.repository.common
         self.registered, self.origin, self.places = {}, None, {}
+        self.reclaimed = frozenset()    # the Workers whose worktree a finished cleanup of its targets has removed
         if self.scope.status == "refused":
             return
         try:

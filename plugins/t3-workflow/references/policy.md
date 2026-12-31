@@ -134,6 +134,10 @@ removes a ceiling, and `--clear` returns to the default. A lower value never sto
 tier, risk and authorization. The cap does not count an undeclared `remote-legacy` launch, a raw `non-shared-legacy` card, a raw host call, an
 older plugin version or a run that a person starts directly. Commands, answers and recovery are in [wip-cap.md](wip-cap.md).
 
+## Cleanup preferences
+
+Which targets a cleanup may delete is no execution tier either. `t3-policy.py cleanup read|set|clear|reset` manages one entry for `taskCleanup` and one for `coordinatorCleanup`, global and per project, in the same `strategy.json`. A project entry replaces the global one as a whole. There is no coordinator or task layer. Commands, question and effect: [cleanup targets](cleanup-targets.md#1-when-the-user-is-asked).
+
 ## Evaluate changes offline
 
 With [collection enabled](insights.md), every accepted grouped `local-v2` launch stores one

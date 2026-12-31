@@ -1,14 +1,13 @@
 """The command `next`, which returns one verified step at a time."""
 from communication import continuation, drift
 from communication.cleanup_correction import history_runs
-from communication.contracts import digest
 from sidebar import archive
 from sidebar.layout import LOCAL
 from wip import recovery
 from wip.delivery import Note
 
 from . import admission, direct, evidence, ledger as ledgers, messages, phases, plan as plans, preflight, \
-    scope as ownership
+    scope as ownership, targets
 from .admission import collect, confirm, run_preflight, scope, status  # noqa: F401  (every command in one place)
 from .facts import Local, Unit
 from .phases import Stop, halt, wait
@@ -139,6 +138,7 @@ class Run:
         if self.unit.evidence.get("identity", self.local.thread) != self.local.thread:
             raise halt("evidence_invalid", self.local.thread, "The host shows another current thread.")
         self.data["usedCollections"] = [*self.data["usedCollections"], self.unit.evidence.collection["id"]]
+        self.targets = targets.Progress(self.local, self.data)
 
     def _nobody_vanished(self):
         """No later check can rely on a thread that the host has deleted since the confirmation."""
@@ -192,6 +192,8 @@ class Run:
             raise wait("issuing_run_active", step["subject"])
         if step["step"] == "send-cleanup":
             reached = self._sent(step)
+        elif step["step"] == "reclaim-targets":
+            reached = self.targets.is_finished(step["subject"])
         else:
             reached = phases.is_reached(self.unit, step)
             if reached:
@@ -377,14 +379,12 @@ class Run:
         return found
 
     def _archived(self):
-        """Workers whose archive has the proof that `archive-worker` needs, whoever made it."""
         accepted = self.data["plan"]["accepted"]
-        return {view.subject for view in self.unit.workers.values() if view.archived and not view.uncleaned
-                and set(phases.archive_failures(self.unit, view, accepted)) <= {"already_archived", "thread_not_listed"}}
+        return {view.subject for view in self.unit.workers.values() if phases.is_archived(self.unit, view, accepted)}
 
     def _follow_steps(self):
         """Close every confirmed action that the facts no longer ask for. Return what was never confirmed."""
-        self.steps = plans.steps(self.unit, frozenset(self.data["plan"]["retained"]))
+        self.steps = plans.steps(self.unit, frozenset(self.data["plan"]["retained"]), self.targets.open)
         self.data["plan"]["open"], found = plans.still_open(self.data["plan"]["open"], self.steps)
         return found
 
@@ -403,7 +403,8 @@ class Run:
             raise wait("refresh_pending", rows[0]["subject"])
         expected = self._expected()
         found = [{"subject": row["subject"], "field": row["code"]} for row in rows]
-        found += plans.changes(stored["facts"], self.unit, expected, self._cleaned(expected), self._archived())
+        found += plans.changes(stored["facts"], self.unit, expected, self._cleaned(expected), self._archived(),
+                               self.targets.reclaimed(self.unit))
         found += self._follow_steps()
         if found:
             raise halt("confirmation_void", found[0]["subject"], changes=found)
@@ -439,7 +440,10 @@ class Run:
             self._ready(step)
         before, summary = {}, None
         if step.step == "deliver-summary":
-            action, before, summary = phases.deliver_summary(self.unit, step, self.data, self.data["revision"])
+            action, before, summary = phases.deliver_summary(self.unit, step, self.data, self.data["revision"],
+                                                             self.targets.summary())
+        elif step.step == "reclaim-targets":
+            action, before = self.targets.action(self.unit, step)
         elif step.step == "disable-session":
             action, before = phases.disable_session(self.unit, step, self.data, self.failed_schedule)
         else:
@@ -470,8 +474,7 @@ class Run:
         attempt = 2 if self.data["retry"] == step.action else 1
         environment, thread = step.key
         run = own["activeRunId"] or own["latestRunId"]
-        action = {"id": f"{step.step}-{digest([confirmation['id'], step.step, step.subject, self.data['revision']])[:12]}",
-                  **action}
+        action = {"id": phases.action_id(confirmation, step.step, step.subject, self.data["revision"]), **action}
         confirmation["phase"] = step.phase
         if summary is not None:
             self.data["summary"] = {**before, "issuedRunId": run}

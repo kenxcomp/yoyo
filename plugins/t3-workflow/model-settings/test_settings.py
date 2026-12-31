@@ -281,6 +281,29 @@ class PanelTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_cleanup_profiles_need_a_repository_for_the_project_scope(self):
+        value = dict(worktree=True, localBranch=False, remoteBranch=False, dontAskAgain=True)
+        request = self.start_api()
+        cleanup = request()[1]["cleanup"]
+        self.assertEqual((cleanup["projectKey"], cleanup["status"]), ("", "ok"))
+        body = dict(action="cleanup", profile="taskCleanup", scope="project", value=value,
+                    cleanupRevision=cleanup["revision"])
+        self.assertEqual(request(body)[0], 400)
+        status, saved = request(dict(body, scope="global"))
+        self.assertEqual((status, set(saved)), (200, {"cleanup", "policy"}))
+        self.assertEqual(saved["cleanup"]["profiles"]["taskCleanup"]["effective"], value)
+        self.assertEqual(request(dict(body, scope="global"))[0], 409)
+        for change in (dict(scope="thread"), dict(profile="wipCap"), dict(scope="global", value={"worktree": True})):
+            self.assertEqual(request({**body, "cleanupRevision": saved["cleanup"]["revision"], **change})[0], 400)
+        # Every save returns both projections of the one saved document.
+        status, policy = request(dict(action="policy", scope="global", tier="deep",
+                                      policyRevision=saved["policy"]["revision"]))
+        self.assertEqual((status, set(policy)), (200, {"revision", "layers", "metrics", "effective", "cleanup"}))
+        status, cleared = request(dict(body, scope="global", value=None, cleanupRevision=policy["cleanup"]["revision"]))
+        self.assertEqual(status, 200)
+        self.assertEqual(cleared["policy"]["effective"]["tier"], "deep")
+        self.assertEqual(cleared["cleanup"]["profiles"]["taskCleanup"]["status"], "not_configured")
+
 
 if __name__ == "__main__":
     unittest.main()

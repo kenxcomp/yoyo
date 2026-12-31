@@ -82,8 +82,46 @@ def preferences(keys):
     return read_preferences(keys)
 
 
-def set_preferences(keys, request):
-    from policy.preferences import _UNSET, save_preferences
+def cleanup_view(settings):
+    if not (ROOT / "policy/cleanup_preferences.py").is_file():
+        return None
+    from policy import cleanup_preferences
+    return cleanup_preferences.read(settings.git_project_key)
+
+
+def _projections(settings, data):
+    """(policy, cleanup) of one saved document. Both revisions cover the whole document, so a save changes both."""
+    from policy import cleanup_preferences, preferences as store
+    return store._view(data, settings.keys), cleanup_preferences.view(data, settings.git_project_key)
+
+
+def set_cleanup(settings, request):
+    from policy import cleanup_preferences as store
+    project, workflow, scope, value = settings.git_project_key, request["profile"], request["scope"], request["value"]
+    if workflow not in store.WORKFLOWS or scope not in store.SCOPES:
+        raise SettingsError("清理偏好只能保存在全局或当前项目。", "Cleanup preferences belong to Global or Project.")
+    if scope == "project" and not project:
+        raise SettingsError("此目录不是 Git 仓库，无法保存项目的清理偏好。",
+                            "This folder is no Git repository, so it has no cleanup preferences of its own.")
+    if value is not None and not store.is_profile(value):
+        raise SettingsError("清理偏好格式无效。", "Invalid cleanup preferences.")
+    current = store.read(project)
+    if current["status"] != "ok":
+        raise SettingsError("策略文件已损坏，已保留原文件。", "The strategy file is damaged. The original file is unchanged.")
+    try:
+        data = store.change(project, workflow, [scope], value, request["cleanupRevision"])
+    except ValueError as exc:
+        if str(exc) == store.STALE:
+            raise Conflict("清理偏好已在别处更改，请刷新后重试。",
+                           "Cleanup preferences changed elsewhere. Reload and try again.") from exc
+        raise
+    policy, cleanup = _projections(settings, data)
+    return dict(cleanup=cleanup, policy=policy)
+
+
+def set_preferences(settings, request):
+    from policy.preferences import _UNSET, change_preferences
+    keys = settings.keys
     metrics = request["metrics"] if "metrics" in request else _UNSET
     if metrics is not _UNSET and metrics is not None and request["scope"] != "global":
         raise SettingsError("请在全局范围修改统计。", "Change metrics under Global.")
@@ -99,7 +137,7 @@ def set_preferences(keys, request):
     if "uiDesignPrompt" in request:
         kwargs["ui_design_prompt"] = request["uiDesignPrompt"]
     try:
-        return save_preferences(keys, revision=request["policyRevision"], scope=request["scope"], **kwargs)
+        data = change_preferences(keys, revision=request["policyRevision"], scope=request["scope"], **kwargs)
     except ValueError as exc:
         if preferences(keys)["revision"] != request["policyRevision"]:
             raise Conflict("策略已更改，请刷新。", "Strategy changed. Reload and retry.") from exc
@@ -113,6 +151,8 @@ def set_preferences(keys, request):
         if "ui design mode" in msg:
             raise SettingsError("UI 设计方式无效。", "Invalid UI design mode.") from exc
         raise
+    policy, cleanup = _projections(settings, data)
+    return dict(policy, cleanup=cleanup)
 
 
 def assigned(result, mode):
@@ -448,6 +488,7 @@ def panel_state(settings, data, layers, *, include_personal=True, refresh_person
                   rollback=[s for s, key in {"global": "global", **settings.keys}.items()
                             if key and key in data.get("previous", {})],
                   policy=preferences(settings.keys),
+                  cleanup=cleanup_view(settings),
                   personal=personal(settings, data, models, refresh=refresh_personal) if include_personal else None)
     return result
 

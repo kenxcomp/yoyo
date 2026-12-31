@@ -287,7 +287,8 @@ def _collection(directory, thread, *, used=(), after=None):
     return data, started
 
 
-def _read(directory, request, collection, started, origin, fixed_totals):
+def envelope(directory, request, collection, started):
+    """The host result in the file of this request, with every check that does not depend on its kind."""
     data = _load(directory / f"{request['id']}.json")
     try:
         require(isinstance(data, dict) and data.get("version") == 1 and data.get("collection") == collection["id"]
@@ -301,10 +302,17 @@ def _read(directory, request, collection, started, origin, fixed_totals):
         if "result" not in data:
             raise Unusable("evidence_missing", "the file has no result")
         require(data.get("sha256") == digest(data["result"]), "the hash does not match")
-        found = READERS[request["kind"]](data["result"], request, origin)
-        if fixed_totals and request["kind"] == "listing":
-            listings.check_totals(data["result"])
-        return found
+    except Unusable:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise Unusable("evidence_invalid", str(exc) if type(exc) is ValueError else "malformed result") from None
+    return data["result"]
+
+
+def usable(read, result, *args):
+    """What a reader finds in a host result, or Unusable."""
+    try:
+        return read(result, *args)
     except Unusable:
         raise
     except listings.Incomplete as exc:
@@ -312,6 +320,14 @@ def _read(directory, request, collection, started, origin, fixed_totals):
     except (ValueError, TypeError, AttributeError, KeyError, RecursionError) as exc:
         # A field of an unexpected type can fail anywhere in a reader. The text of such an error may hold its value.
         raise Unusable("evidence_invalid", str(exc) if type(exc) is ValueError else "malformed result") from None
+
+
+def _read(directory, request, collection, started, origin, fixed_totals):
+    result = envelope(directory, request, collection, started)
+    found = usable(READERS[request["kind"]], result, request, origin)
+    if fixed_totals and request["kind"] == "listing":
+        usable(listings.check_totals, result)
+    return found
 
 
 class Evidence:
@@ -384,6 +400,15 @@ def _run(argv):
         return None
 
 
+def save_result(directory, collection, request, result, observed):
+    """Write the file of one host result. A title can be cut inside a surrogate pair, which has no UTF-8 form to hash."""
+    result = decode(json.dumps(result, ensure_ascii=False).encode("utf-8", "replace"))
+    _write(directory / f"{request['id']}.json", {
+        "version": 1, "collection": collection["id"], "request": request["id"], "kind": request["kind"],
+        "environmentId": request["environmentId"], "subject": request["subject"], "observedAt": iso(observed),
+        "sha256": digest(result), "result": result})
+
+
 def collect(directory, wanted, thread, origin, *, used=(), after=None, fixed_totals=False):
     """Fill the evidence directory. Nothing is sent to the host except the allowlisted local reads."""
     directory = Path(directory)
@@ -414,12 +439,7 @@ def collect(directory, wanted, thread, origin, *, used=(), after=None, fixed_tot
         result, observed = source
         if request["kind"] == "messages" and isinstance(result, dict):
             result = [result]
-        # A title can be cut inside a surrogate pair, which has no UTF-8 form to hash.
-        result = decode(json.dumps(result, ensure_ascii=False).encode("utf-8", "replace"))
-        _write(target, {"version": 1, "collection": collection["id"], "request": request["id"],
-                        "kind": request["kind"], "environmentId": request["environmentId"],
-                        "subject": request["subject"], "observedAt": iso(observed), "sha256": digest(result),
-                        "result": result})
+        save_result(directory, collection, request, result, observed)
         written.append(request["id"])
 
     for request in wanted:

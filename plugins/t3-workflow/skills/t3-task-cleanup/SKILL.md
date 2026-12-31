@@ -20,6 +20,8 @@ Execute the **Task Wrap-Up Protocol** once — as the **sole host wrap-up step**
 > - **Remote grouped tasks (`remote-legacy`)**: include the exact correlation marker `[t3-cleanup:<groupId>:<commandId>]` plus the complete Step 5 cleanliness, worktree/branch/simulator/DerivedData audit, and `df -h .` summary in the final message of the cleanup run so the Dispatcher can verify and record `group cleanup-receipt --from-dispatcher` before `settle`. Answer a correction message with the corrected receipt JSON as the final message of that run.
 > - **Legacy standalone coordinator tasks**: report the Step 5 receipt back via `t3_thread_send(..., mode: "queue")` to the coordinator.
 
+**This task's own worktree and branches (cleanup targets).** Only a cleanup that the user started directly (trigger 1) may delete them, and only through Steps 0a and 6. A run that a coordinator or Dispatcher ordered skips Steps 0a and 6: it does the internal steps, keeps its own worktree and branches, and leaves the selected targets to the sender.
+
 ## Step 0 — Restore Authoritative Ownership Manifest (`t3-workflow-state.sh`)
 
 Because long tasks may have crossed 1–2 same-thread `freshContext: true` transitions (Stage 1 → Stage 2 → Stage 3), **never assume conversation history alone holds the complete manifest**:
@@ -34,6 +36,29 @@ Because long tasks may have crossed 1–2 same-thread `freshContext: true` trans
    - **Fail-closed gate**: if `check-stage-ready --for cleanup` returns `READY=0` (e.g. `activeMergeIntent` is non-null, any delegate has `terminalState == "active"`, or branch/worktree mismatches), **STOP immediately** — resolve/verify terminal state first and never delete anything while `READY=0`.
 3. **When `STATE_EXISTS=0`** (e.g. standalone or small direct task that never initialized `t3-workflow-state.json`):
    - Fall back strictly to items explicitly verifiable from this thread's own records; **never** bulk-scan unknown worktrees, branches, simulators, or `DerivedData`.
+
+---
+
+## Step 0a — Resolve and Prepare the Cleanup Targets (Direct Invocation Only)
+
+Read [cleanup targets](../../references/cleanup-targets.md) first. It has the exact answers. Do this before Step 1, while the worktree is unchanged. Keep `$CHOICE_JSON` and the evidence folder `$D` outside of the worktree.
+
+1. `HOST_ROOT` and `MAIN_ROOT` are defined in Step 2. In the main checkout itself there is nothing to delete: skip Steps 0a and 6.
+2. Get the choice. `saved` asks nobody. For `prompt`, ask the user as the reference says, check the answer with `choose`, and save the preference when `save` is not null:
+   ```bash
+   T3CT="$PLUGIN_ROOT/scripts/t3-cleanup-targets.py"
+   python3 -B "$T3CT" prompt --workflow taskCleanup --thread "$T3CODE_THREAD_ID" --worktree "$HOST_ROOT"
+   python3 -B "$T3CT" choose --prompt "$PROMPT_ID" --thread "$T3CODE_THREAD_ID" --answer "$ANSWER_JSON"
+   ```
+3. Collect the evidence until nothing is missing that you can read, and prepare. On `evidence_needed` repeat both with a new folder. Add `--target-branch "$TARGET_BRANCH"` to both only when no workflow state exists:
+   ```bash
+   python3 -B "$T3CT" observe --worktree "$HOST_ROOT" --thread "$T3CODE_THREAD_ID" --evidence "$D"
+   python3 -B "$T3CT" prepare --worktree "$HOST_ROOT" --thread "$T3CODE_THREAD_ID" --choice "$CHOICE_JSON" --evidence "$D"
+   ```
+4. Show the user the three `rows` with their reasons and every path of the inventory, also with a saved preference. Say that a deleted worktree cannot be restored. Keep `operationId` and `mainRoot` for Step 6.
+5. If the choice or `prepare` is refused, tell the user the reason and go on without Step 6. For `operation_open`, an earlier cleanup of this worktree is unfinished: use its `operationId` in Step 6.
+
+From here on, commit nothing: a later commit keeps all targets.
 
 ---
 
@@ -66,8 +91,8 @@ Before deleting ANY file, worktree, or branch, verify ALL four preconditions:
    - Session simulators in `SIMULATORS[]`: recorded with `udid`, `hostId` (if opened via T3 Device panel), `origin` (`"session-created"` vs `"pre-existing"`), and `openedInDevicePanel` (`true`/`false`).
    - Session build/DerivedData outputs in `BUILD_OUTPUTS[]`: explicit session-owned `--output-dir`, `-derivedDataPath`, or `derived-data-*` paths created exclusively by this task. A row with `source: "hook"` only says that a command named this path. It is no proof of exclusive use.
    - **NEVER** bulk-scan or delete worktrees, branches, simulators, or `DerivedData` belonging to other sessions (other `~/.t3/worktrees/`, `.codex/worktrees/`, `.claude/worktrees/`, `orca/workspaces/`, global `~/Library/Developer/Xcode/DerivedData/`, or shared `/tmp/*.lock` kernel flock files).
-   - **NEVER** remove the main repository checkout root or the host's own active worktree (`realpath "$(git rev-parse --show-toplevel)"`).
-4. **Protected Branch Denylist**: NEVER delete `main`, `master`, `<TARGET_BRANCH>`, the host's active `<TASK_BRANCH>`, or any branch checked out in any remaining worktree.
+   - **NEVER** remove the main repository checkout root. Never remove the host's own active worktree (`realpath "$(git rev-parse --show-toplevel)"`) yourself: it stays without a selection or with a failed check, and otherwise only the command of Step 6 removes it.
+4. **Protected Branch Denylist**: NEVER delete `main`, `master`, `<TARGET_BRANCH>`, or any branch checked out in any remaining worktree. In Steps 1 to 5 the same holds for the host's active `<TASK_BRANCH>`: it stays without a selection or with a failed check, and otherwise only the command of Step 6 deletes it.
 
 ---
 
@@ -219,3 +244,24 @@ Report concisely in **English** when returning the completion receipt/message to
    - Simulators closed/shut down/deleted (UDID + `origin` + method: `device_close` / `simctl`) and any retained simulators (with reason)
    - Session-owned `DerivedData` / build output roots removed (paths + approximate reclaimed size) and any retained roots with their reason (`buildOutputs[]` of the receipt)
    - Registered exclusive resources stopped, kept with a reason, or left alone (kind + ID)
+
+---
+
+## Step 6 — Delete the Selected Targets (Direct Invocation Only, Last Command)
+
+Only after Step 0a prepared an operation, and after Step 5 is complete: every audit result is captured, the workflow state is updated, and no process of this task works in the worktree any more. The executor repeats every check itself. Never delete the worktree or a branch in another way when it keeps them.
+
+1. Collect fresh evidence into a new folder outside of the worktree, with the host results of its `missing` requests:
+   ```bash
+   python3 -B "$T3CT" observe --operation "$OPERATION_ID" --evidence "$D"
+   ```
+2. Run the executor from the main checkout as the **last** command of this session, with absolute paths:
+   ```bash
+   cd "$MAIN_ROOT" && python3 -B "$T3CT" run --operation "$OPERATION_ID" --evidence "$D"
+   ```
+   On `evidence_needed` repeat 1 and 2 from `MAIN_ROOT` with a new folder, because an earlier target can be deleted already. After `finished` run no further command in the worktree.
+3. Report the Step 5 results and the three rows with their reasons. If the worktree was deleted, tell the user that this thread has no worktree any more and can be closed or archived.
+4. If the run was interrupted, `resume` finishes it later from the main checkout. Give the user the operation ID:
+   ```bash
+   cd "$MAIN_ROOT" && python3 -B "$T3CT" resume --operation "$OPERATION_ID" --evidence "$D"
+   ```

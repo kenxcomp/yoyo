@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read strategy preferences, preview a recommendation or replay historical inputs."""
+"""Read strategy preferences, manage the saved cleanup targets, preview a recommendation or replay historical inputs."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -10,19 +10,45 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "model-settings")]
 from communication.contracts import decode, encode, require, validate
 from communication.state import project_key
+from policy import cleanup_preferences
 from policy.preferences import read_preferences, read_wip, save_wip, TIERS
 from policy.routing import evaluate, record, replay, validate_strategy
 from settings import Settings
 from wip.delivery import Note
 
 
+def project_or_empty(repo):
+    """The project key, or empty outside of a repository."""
+    try:
+        return project_key(repo)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return ""
+
+
+def cleanup(args):
+    """The saved targets of the cleanup workflows. A write names every scope that it touched."""
+    project = project_or_empty(args.repo)
+    if args.cleanup_op == "read":
+        view = cleanup_preferences.read(project)
+        if args.profile:
+            view["profiles"] = {args.profile: view["profiles"][args.profile]}
+        return view
+    if args.cleanup_op == "reset":
+        scopes = [scope for scope in cleanup_preferences.SCOPES if scope == "global" or project]
+    else:
+        scopes = [args.scope]
+    value = None
+    if args.cleanup_op == "set":
+        value = decode(args.value)
+        require(cleanup_preferences.is_profile(value), "a cleanup profile needs exactly its four true or false values")
+    data = cleanup_preferences.change(project, args.profile, scopes, value, args.revision)
+    return {**cleanup_preferences.view(data, project), "affected": scopes}
+
+
 def wip(args):
     """The ceilings of the coding cap. A write can make room, so an allocation pass follows it."""
-    try:
-        project = project_key(args.repo)
-    except (ValueError, OSError, subprocess.SubprocessError):
-        require(args.scope == "global", "the project scope needs a Git repository")
-        project = ""
+    project = project_or_empty(args.repo)
+    require(project or args.scope == "global", "the project scope needs a Git repository")
     if args.set is None and not args.clear:
         require(args.revision is None, "--revision belongs to --set or --clear")
         return read_wip(args.scope, project)
@@ -52,6 +78,18 @@ def main():
     change.add_argument("--set", type=int, metavar="N")
     change.add_argument("--clear", action="store_true")
     c.add_argument("--revision")
+    c = cmds.add_parser("cleanup", help="saved targets of the task cleanup and the coordinator retirement")
+    ops = c.add_subparsers(dest="cleanup_op", required=True)
+    for op in ("read", "set", "clear", "reset"):
+        c = ops.add_parser(op)
+        c.add_argument("--repo", type=Path, default=Path.cwd())
+        c.add_argument("--profile", choices=cleanup_preferences.WORKFLOWS, required=op != "read")
+        if op != "read":
+            c.add_argument("--revision", required=True, help="revision of the last answer")
+        if op in ("set", "clear"):
+            c.add_argument("--scope", choices=cleanup_preferences.SCOPES, required=True)
+        if op == "set":
+            c.add_argument("--value", required=True, help="JSON object with the four true or false values")
     c = cmds.add_parser("replay")
     source = c.add_mutually_exclusive_group(required=True)
     source.add_argument("--repo", type=Path)
@@ -65,6 +103,8 @@ def main():
     args = cli.parse_args()
     if args.op == "wip":
         return wip(args)
+    if args.op == "cleanup":
+        return cleanup(args)
     if args.op == "test-gate":
         from policy import test_gate
         repo = args.repo.expanduser().resolve()

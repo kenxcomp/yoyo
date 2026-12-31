@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import copy
 import fcntl
+from functools import cached_property
 import hashlib
 import json
 import os
@@ -228,6 +229,16 @@ class Settings:
         if not self.keys.get(self.scope, self.scope == "global"):
             raise ValueError("此范围缺少项目、统筹线程或任务标识。")
 
+    @cached_property
+    def git_project_key(self):
+        """The project key of the cleanup profiles. Unlike `keys`, it is empty for a folder outside of Git."""
+        import profiles  # It puts the plugin root on the import path.
+        from communication.state import project_key
+        try:
+            return project_key(self.repo)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return ""
+
     def load(self):
         empty = {"version": 1, "global": {}, "projects": {}, "threads": {}, "tasks": {}, "presets": {}}
         if self.path.is_symlink():
@@ -323,7 +334,9 @@ class Settings:
                 result["active"] = latest
             return result
         if action == "policy":
-            return profiles.set_preferences(self.keys, request)
+            return profiles.set_preferences(self, request)
+        if action == "cleanup":
+            return profiles.set_cleanup(self, request)
         if action == "personalPreview":
             data = self.load()
             models = profiles.checked_catalog(self.models, data)

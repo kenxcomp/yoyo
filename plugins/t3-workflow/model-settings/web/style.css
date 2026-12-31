@@ -348,6 +348,29 @@ input { cursor: text; background: var(--surface) }
 .ui-mode-external .roles { opacity: .82 }
 .ui-mode-external .roles:hover, .ui-mode-external .roles:focus-within { opacity: 1 }
 
+/* Saved cleanup targets, after the stages. */
+#cleanup { margin-top: 18px }
+.cleanup-intro { padding: 14px 20px 0 }
+.cleanup-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 14px; padding: 16px }
+.cleanup-card {
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: 16px; padding: 16px 18px;
+  display: grid; gap: 14px; align-content: start; min-width: 0;
+}
+.cleanup-card.from-explicit { box-shadow: inset 4px 0 0 var(--accent) }
+.cleanup-options { display: grid; gap: 8px }
+.cleanup-option {
+  display: flex; gap: 12px; align-items: flex-start; padding: 10px 12px; cursor: pointer;
+  background: var(--surface); border: 1px solid var(--line-strong); border-radius: 11px;
+}
+.cleanup-option:hover { border-color: var(--accent) }
+.cleanup-option:has(input:disabled) { cursor: not-allowed; border-style: dashed; border-color: var(--line-strong) }
+.cleanup-option input { flex: none; width: 18px; min-height: 18px; height: 18px; margin: 2px 0 0; padding: 0; accent-color: var(--accent); cursor: inherit }
+.cleanup-copy { display: grid; min-width: 0 }
+.cleanup-copy strong { font-size: 14.5px; font-weight: 620 }
+.cleanup-copy small { font-size: 12.5px; color: var(--muted) }
+.cleanup-actions { display: flex; justify-content: flex-end }
+.cleanup-actions .outline { padding: 7px 14px; font-size: 13.5px }
+
 /* Dialog and toast. */
 dialog { border: 1px solid var(--line); border-radius: 20px; width: min(440px, calc(100% - 32px)); padding: 28px; color: var(--ink); background: var(--surface); box-shadow: 0 24px 80px #0c0d1440 }
 dialog::backdrop { background: #0d0e1499; backdrop-filter: blur(3px) }

@@ -43,18 +43,27 @@ def git_line(cwd, *args):
     return git(cwd, *args)[1].strip("\n")
 
 
-def worktrees(cwd):
-    """Registered worktrees by resolved path, the main checkout first."""
+def registrations(cwd):
+    """Every registered worktree by resolved path, the main checkout first. `locked` and `prunable` hold the text that Git
+    shows, which can be empty, or None."""
     found, entry = {}, None
     for line in git(cwd, "worktree", "list", "--porcelain", "-z")[1].split("\0"):
         name, _, value = line.partition(" ")
         if name == "worktree":
-            entry = found.setdefault(os.path.realpath(value), {"head": None, "branch": None})
+            entry = found.setdefault(os.path.realpath(value), {
+                "head": None, "branch": None, "locked": None, "prunable": None})
         elif name == "HEAD":
             entry["head"] = value
         elif name == "branch":
             entry["branch"] = value.removeprefix("refs/heads/")
+        elif name in ("locked", "prunable"):
+            entry[name] = value
     return found
+
+
+def worktrees(cwd):
+    """Registered worktrees by resolved path, the main checkout first."""
+    return {path: {"head": row["head"], "branch": row["branch"]} for path, row in registrations(cwd).items()}
 
 
 def git_directory(path, common):
@@ -182,6 +191,31 @@ def child_rows(tree):
     return [[child["path"], child["class"], child["branch"], child["head"]] for child in tree["children"]]
 
 
+def leftovers(path, branch, tree):
+    """Resources of the ownership manifest that no cleanup has brought to their intended end. `branch` is the one of the
+    worktree itself."""
+    found = []
+    for child in tree["children"]:
+        if child["removable"]:
+            name = child["recorded"][0]
+            kept = name and name != branch and exists(path, f"refs/heads/{name}")
+            # A deleted folder that Git still lists is not removed.
+            present = child["class"] != MISSING or child["listed"]
+            if present or kept:
+                found.append(child["path"] if present else name)
+    ownership = tree["ownership"]
+    found += [f"{row.get('role')} is active" for row in ownership["allDelegates"] if row.get("terminalState") == "active"]
+    for row in ownership["simulators"]:
+        ended = row.get("disposition") in ("deleted", "retained") or (
+            row.get("disposition") == "closed" and row.get("origin") == "pre-existing")
+        if not ended:
+            found.append(f"simulator {row.get('udid')}")
+    for row in ownership["buildOutputs"]:
+        if row.get("disposition") not in KEPT and os.path.lexists(os.path.join(path, str(row.get("path")))):
+            found.append(str(row.get("path")))
+    return found
+
+
 def same_manifest(before, after):
     """Whether only the disposition of recorded resources moved to a finished one. Cleanup may also decide to keep one."""
     if before is None or after is None:
@@ -272,15 +306,18 @@ def _exact_content(cwd, head, target):
     return any(not paths & _changed_paths(cwd, head, commit) for commit in commits)
 
 
-def merge_proof(cwd, head, branch, target, prs):
-    """(proof, None) or (None, (code, evidence)). `target` None allows only the proof by a merged PR."""
+def merge_proof(cwd, head, branch, target, prs, *, tips=None, strict=False):
+    """(proof, None) or (None, (code, evidence)). `target` None allows only the proof by a merged PR.
+
+    A deletion passes the target commits that it accepts as `tips`, and `strict`: then commits after the merged pull
+    request are refused before any content is compared."""
     opened = next((pr for pr in prs if pr["state"] == "open"), None)
     if opened:
         return None, ("pr_open", f"{opened['url']} is open")
     after = None
     try:
-        refs = target_refs(cwd, target) if target else []
-        if target and not refs:
+        refs = tips if tips is not None else target_refs(cwd, target) if target else []
+        if target and not refs and tips is None:
             return None, ("target_unproven", f"the target branch {target} does not exist in this repository")
         if any(_is_ancestor(cwd, head, ref) for ref in refs):
             return "ancestor", None
@@ -291,6 +328,8 @@ def merge_proof(cwd, head, branch, target, prs):
                 return "merged_pr", None
             if exists(cwd, pr["head"]) and _is_ancestor(cwd, pr["head"], head):
                 after = pr["url"]
+        if strict and after:
+            return None, ("commits_after_merge", f"{head} has commits after the merge of {after}")
         if any(_exact_content(cwd, head, ref) for ref in refs):
             return "exact_content", None
     except GitError as exc:

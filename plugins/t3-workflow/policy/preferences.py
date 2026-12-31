@@ -1,4 +1,5 @@
 """Scoped workflow choices are separate from role overrides and model receipts."""
+from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path
@@ -126,6 +127,24 @@ def _write_atomic(path, data):
             Path(tmp.name).unlink(missing_ok=True)
 
 
+@contextmanager
+def locked_strategy(wait=None):
+    """The path of the strategy document under its lock. Read again and write inside of this block.
+
+    wait: seconds until a held lock is reported as busy."""
+    path = _path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(not path.parent.is_symlink(), "unsafe strategy directory")
+    fd = os.open(path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+") as lock:
+        if wait is None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            from communication.group_store import wait_flock
+            wait_flock(lock, "strategy", timeout=wait)
+        yield path
+
+
 def _prompt_value(layers, scope, prompt):
     """What a layer stores for a prompt. None means no entry, so the prompt of an outer scope applies."""
     if prompt is None:
@@ -146,22 +165,20 @@ def is_prompt_saved(layers, scope, prompt):
     return layers[scope].get("uiDesignPrompt") == _prompt_value(layers, scope, prompt)
 
 
-def save_preferences(keys, *, revision, scope, tier=_UNSET, shadow=_UNSET, metrics=_UNSET,
-                     ui_design=_UNSET, ui_design_prompt=_UNSET, wait=None, start=None):
-    """wait: seconds until a held lock is reported as busy. start: called once under the lock, before the write."""
+def save_preferences(keys, **changes):
+    """Store the changes and return the new view. The arguments are those of `change_preferences`."""
+    return _view(change_preferences(keys, **changes), keys)
+
+
+def change_preferences(keys, *, revision, scope, tier=_UNSET, shadow=_UNSET, metrics=_UNSET,
+                       ui_design=_UNSET, ui_design_prompt=_UNSET, wait=None, start=None):
+    """Store the changes and return the saved document.
+
+    wait: seconds until a held lock is reported as busy. start: called once under the lock, before the write."""
     require(scope in SCOPES and (scope == "global" or KEY.fullmatch(keys.get(scope, ""))),
             "missing scope identity")
     require(metrics is _UNSET or metrics is None or type(metrics) is bool, "invalid collection toggle")
-    path = _path()
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    require(not path.parent.is_symlink(), "unsafe strategy directory")
-    fd = os.open(path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "r+") as lock:
-        if wait is None:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        else:
-            from communication.group_store import wait_flock
-            wait_flock(lock, "strategy", timeout=wait)
+    with locked_strategy(wait) as path:
         data = _read()
         require(_view(data, keys)["revision"] == revision, "strategy changed, reload before saving")
         layer = dict(data["global_layer"] if scope == "global" else data[scope].get(keys[scope], {}))
@@ -198,7 +215,7 @@ def save_preferences(keys, *, revision, scope, tier=_UNSET, shadow=_UNSET, metri
         if start:
             start()
         _write_atomic(path, data)
-    return _view(data, keys)
+    return data
 
 
 def _wip_cap(layer):
@@ -230,12 +247,7 @@ def save_wip(scope, project, value, revision):
     """Store the ceiling of one scope, or remove it with None. Every other field stays as it is."""
     require(scope in ("global", "project") and (scope == "global" or KEY.fullmatch(project)), "missing scope identity")
     require(value is None or type(value) is int and 0 <= value <= WIP_MAX, "invalid wip cap")
-    path = _path()
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    require(not path.parent.is_symlink(), "unsafe strategy directory")
-    fd = os.open(path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "r+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with locked_strategy() as path:
         data = _read()
         require(_wip_view(data, scope, project)["revision"] == revision, "strategy changed, reload before saving")
         layer = data["global_layer"] if scope == "global" else data["project"].setdefault(project, {})

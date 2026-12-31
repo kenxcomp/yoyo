@@ -1,0 +1,394 @@
+"""The only code that deletes a selected target. One set of checks and one order of records serve all three entries.
+
+For each target: every check, the durable `attempting`, the Git command, its recorded success, the read back, and the durable
+terminal row. Only then the next target starts, so a run that ends anywhere can be continued.
+"""
+import os
+from pathlib import Path
+import sys
+import time
+
+from inquiry import probe
+from policy.cleanup_preferences import TARGETS
+from retirement import gitfacts
+
+from . import claims, facts as local, journal, mutations, observe, planning, remote, usage
+from .eligibility import GONE, PARTIAL, PRESENT, Case, Subject, examine, guard, some
+from .entries import Refused
+from .journal import ATTEMPTING, DELETED, EXECUTOR, TERMINAL, UNKNOWN
+from .reasons import ALL, LOCAL_BRANCH, REMOTE_BRANCH, TABLE, WORKTREE
+from .store import Damaged
+
+COLLECTIONS = 2
+STALE_REF = "a later git fetch --prune removes the tracking ref of origin"
+
+
+class _Run:
+    def __init__(self, book, record, entry, directory, network):
+        self.book, self.record, self.entry, self.network = book, record, entry, network
+        self.directory, self.facts = directory, None
+        identity = record["identity"]
+        self.main, self.path, self.branch = identity["mainRoot"], identity["worktreePath"], identity["taskBranch"]
+        self.expected = identity["expectedHeadSha"]
+        self.subject = Subject(self.path, self.branch, self.expected, identity["targetBranch"])
+
+    # ---- records ----
+    def _row(self, target):
+        return next(row for row in self.record["targets"] if row["target"] == target)
+
+    def _finish(self, target, code, detail, **fields):
+        journal.finish_row(self.record, target, code, detail, **fields)
+        self.book.save(self.record)
+
+    def _deleted(self, target, detail):
+        self._finish(target, None, detail, status=DELETED, attribution=EXECUTOR)
+
+    def _vanished(self, target):
+        """Gone after an attempt whose success nobody has recorded."""
+        self._finish(target, "already_absent", "it is gone after an attempt without a recorded success",
+                     attribution=UNKNOWN)
+
+    # ---- what is there now ----
+    def _registered(self):
+        return gitfacts.registrations(self.main)
+
+    def _tree(self):
+        """How much of the task checkout is left. Another one at the same path counts as present."""
+        listed, exists = self.path in self._registered(), os.path.lexists(self.path)
+        return PRESENT if listed and exists else PARTIAL if listed or exists else GONE
+
+    def _attempted_tree(self):
+        """(the state of the checkout after an attempt, whether it is another one)."""
+        registered, common = self._registered(), local.Repository.load(self.main).common
+        state = self._tree()
+        if state != PRESENT:
+            return state, False
+        if gitfacts.path_class(self.path, common, registered) != gitfacts.VALID:
+            return PARTIAL, False
+        if local.registration(gitfacts.git_directory(self.path, common)) != self.record["identity"]["registration"]:
+            return PRESENT, True
+        changes, _ignored = gitfacts.tree_status(self.path)
+        is_partly_removed = changes and all("D" in change[0] for change in changes)
+        return PARTIAL if is_partly_removed else PRESENT, False
+
+    def _bound(self):
+        return {"registration": self.record["identity"]["registration"], "ignored": self.record["ignored"],
+                "origin": self.record["origin"]}
+
+    def _probe(self):
+        """(destination, observation of origin), each possibly a failure."""
+        found = planning.destination(self.network, self.main)
+        if not isinstance(found, remote.Destination):
+            return found, None
+        try:
+            names = [name for name in (self.branch, self.subject.target) if name]
+            return found, remote.observe(self.network, self.main, found, names)
+        except remote.Unavailable as exc:
+            return found, exc
+
+    def _is_bound(self, destination):
+        bound = self.record["origin"]
+        return (isinstance(destination, remote.Destination) and bound is not None
+                and (bound["destination"], bound["routing"]) == (destination.digest, destination.routing))
+
+    # ---- after an attempt ----
+    def _read_back(self, target, *, tried):
+        """Write the terminal row that the state of an attempted target proves. False leaves an unchanged one to a new
+        attempt, which only a run that has not `tried` yet may make."""
+        done = self._row(target).get("acknowledged") is True
+        return {WORKTREE: self._read_worktree, LOCAL_BRANCH: self._read_local,
+                REMOTE_BRANCH: self._read_remote}[target](done, tried)
+
+    def _gone(self, target, done, detail):
+        if done:
+            self._deleted(target, detail)
+        else:
+            self._vanished(target)
+        return True
+
+    def _read_worktree(self, done, tried):
+        state, is_other = self._attempted_tree()
+        if state == GONE:
+            return self._gone(WORKTREE, done, "the folder and its registration are gone")
+        if is_other or done and state == PRESENT:
+            self._finish(WORKTREE, "confirmed_facts_changed", "the worktree was added again after the attempt")
+        elif state == PARTIAL:
+            self._finish(WORKTREE, "removal_incomplete", f"only a part of {self.path} or its registration is left")
+        elif tried:
+            self._finish(WORKTREE, "removal_incomplete", "Git refused to remove the worktree")
+        else:
+            return False
+        return True
+
+    def _read_local(self, done, tried):
+        found = local.tip(self.main, self.branch)
+        if local.is_symbolic(self.main, self.branch):
+            self._finish(LOCAL_BRANCH, "ownership_unproven", "the branch is a symbolic ref now")
+        elif found is None:
+            return self._gone(LOCAL_BRANCH, done, "the ref is gone")
+        elif found != self.expected:
+            self._finish(LOCAL_BRANCH, "local_tip_moved", f"the branch is at {found[:12]} now", observed=found)
+        elif done:
+            self._finish(LOCAL_BRANCH, "confirmed_facts_changed", "the branch was created again", observed=found)
+        elif tried:
+            self._finish(LOCAL_BRANCH, "removal_incomplete", "Git refused to delete the ref", observed=found)
+        else:
+            return False
+        return True
+
+    def _read_remote(self, done, tried):
+        destination, origin = self._probe()
+        if not self._is_bound(destination):
+            self._finish(REMOTE_BRANCH, "confirmed_facts_changed", "origin is configured in another way since the attempt")
+            return True
+        if not isinstance(origin, remote.Origin):
+            said = "Git reported the deletion, but" if done else "after the attempt"
+            self._finish(REMOTE_BRANCH, "remote_unreachable", f"{said} origin gives no answer")
+            return True
+        found = origin.tip(self.branch)
+        if found is None:
+            return self._gone(REMOTE_BRANCH, done, f"origin has no such branch any more, and {STALE_REF}")
+        if found != self.expected:
+            self._finish(REMOTE_BRANCH, "remote_tip_moved", f"origin has {found[:12]} now", observed=found)
+        elif done:
+            self._finish(REMOTE_BRANCH, "confirmed_facts_changed", "the branch was created again", observed=found)
+        elif tried:
+            self._finish(REMOTE_BRANCH, "remote_rejected", "origin still has the branch after the push", observed=found)
+        else:
+            return False
+        return True
+
+    # ---- before an attempt ----
+    def _absent(self, target):
+        """Write the row of a target that is gone without an attempt of this operation."""
+        if target == REMOTE_BRANCH:
+            destination, origin = self._probe()
+            if destination is None and self.record["origin"] is None:
+                self._finish(target, "no_origin", TABLE["no_origin"].text)
+            elif (self._is_bound(destination) and isinstance(origin, remote.Origin)
+                  and origin.tip(self.branch) is None):
+                self._finish(target, "already_absent", f"origin has no such branch. If there is one, {STALE_REF}")
+            else:
+                return False
+            return True
+        if self._tree() != GONE if target == WORKTREE else local.has_ref(self.main, self.branch):
+            return False
+        self._finish(target, *self.entry.absent(target))
+        return True
+
+    def _shared(self):
+        """The reason of an earlier target that retains this one too."""
+        for row in self.record["targets"]:
+            if row["status"] == "retained" and TABLE[row["reason"]].veto == ALL:
+                return row["reason"], row["detail"]
+        return None
+
+    def _missing(self):
+        """The requests for evidence that is still needed, or None when the checks can go on."""
+        if self.facts:
+            return None
+        need = need_of(self.record, self.entry, self.network, self._tree() != GONE)
+        facts = observe.load(self.directory, need)
+        if facts.missing:
+            seen = self.record["collections"]
+            if facts.collection and facts.collection not in seen:
+                self.record["collections"] = [*seen, facts.collection]
+                self.book.save(self.record)
+            if len(self.record["collections"]) < COLLECTIONS:
+                return facts.missing
+        self.facts, self.need = facts, need
+        return None
+
+    def _unanswered(self):
+        return some([f"{kind} {name}" for kind, name in self.facts.unknown(self.need)])
+
+    def _threads(self):
+        """The threads of the workflow, read again when the host answers."""
+        found = {}
+        for name in self.entry.threads:
+            is_known, thread = observe.live_thread(name)
+            found[name] = thread if is_known else self.facts.threads[name]
+        return found
+
+    def _workflow(self, found, repository):
+        """The steps before the deletion and the owners of the checkout. After its removal the journal stands for them."""
+        path, common = self.path, repository.common
+        owner = claims.running(claims.load(self.main), path, **self.entry.exempt)
+        if owner:
+            found.add("owned_by_workflow", owner)
+        state = gitfacts.workflow_state(path, common)
+        if state:
+            if state["stage"] != "cleaned-up":
+                found.add("cleanup_unfinished", f"the stage of the workflow is {state['stage']}")
+            for reason in gitfacts.stage_gate(path)[:1]:
+                found.add("cleanup_unfinished", reason)
+            left = gitfacts.leftovers(path, self.branch, gitfacts.read_tree(path, common, repository.registered, state))
+            if left:
+                found.add("resource_open", some(left))
+        opened = local.registered_resources(common, path)
+        if opened:
+            found.add("resource_open", some(opened))
+
+    def _examine(self, target):
+        """(findings, observed commits, how much of the checkout is left), with everything read again."""
+        deadline, attempted = time.monotonic() + self.entry.wait_seconds, "acknowledged" in self._row(WORKTREE)
+        # A part of a checkout tells nothing. Only the checks before an attempt can speak for it.
+        state = self._attempted_tree()[0] if attempted else GONE if self._tree() == GONE else PRESENT
+        while True:
+            repository = local.Repository.load(self.main)
+            destination, origin = self._probe()
+            result = examine(Case(repository, self.subject, destination, origin,
+                                  self.facts.pull_requests.get(self.branch), self.entry.protected, self._bound(), state))
+            found = result.findings
+            threads = self._threads()
+            guard(found, lambda: self.entry.prove(found, threads))
+            if state == PRESENT:
+                guard(found, lambda: self._workflow(found, repository))
+                guard(found, lambda: self._used_by_threads(found, threads))
+            elif state == GONE and not attempted:
+                self.entry.prove_absence(found)
+            if found.of(target) or state != PRESENT:
+                return result, state, destination
+            is_free = self._is_free(found, deadline)
+            if is_free is not None:
+                return result, state, destination
+
+    def _used_by_threads(self, found, threads):
+        names = usage.threads(self.path, {name: self.facts.threads[name] for name in self.facts.active
+                                          if name not in (self.entry.threads if self.entry.is_own else ())})
+        if names:
+            found.add("worktree_in_use", f"the active thread {some(names)}")
+
+    def _is_free(self, found, deadline):
+        """True without a process inside, and False with a finding. None means that the wait was long enough to make the
+        checks before it old."""
+        answer = [False]
+
+        def look():
+            if not usage.processes(self.path, exempt_self=self.entry.is_own):
+                answer[0] = True
+                return
+            names = usage.processes(self.path, exempt_self=self.entry.is_own, deadline=deadline)
+            if names:
+                found.add("worktree_in_use", some(names))
+            else:
+                answer[0] = None
+        guard(found, look)
+        return answer[0]
+
+    def _take(self, target):
+        result, tree, destination = self._examine(target)
+        observed = result.observed[target]
+        reason = result.findings.of(target)
+        if reason:
+            self._finish(target, *reason, observed=observed)
+        elif target == LOCAL_BRANCH and tree != GONE:
+            self._finish(target, "worktree_retained", TABLE["worktree_retained"].text, observed=observed)
+        elif target == REMOTE_BRANCH and observed is None:
+            self._finish(target, "already_absent", "origin has no such branch")
+        elif target == REMOTE_BRANCH and planning.destination(self.network, self.main) != destination:
+            self._finish(target, "confirmed_facts_changed", "origin was configured in another way during the checks")
+        else:
+            self._attempt(target, observed, destination)
+
+    def _attempt(self, target, observed, destination):
+        self.entry.fence()
+        row = self._row(target)
+        row.update(status=ATTEMPTING, observedSha=observed, acknowledged=False)
+        self.book.save(self.record)
+        options = {}
+        if target == WORKTREE:
+            argv = mutations.remove_worktree(self.main, self.path)
+        elif target == LOCAL_BRANCH:
+            argv = mutations.delete_branch(self.main, self.branch, self.expected)
+        else:
+            argv = remote.delete_command(self.main, destination, self.branch, self.expected)
+            options = {"environment": self.network.environment, "seconds": mutations.PUSH_SECONDS}
+        code = mutations.run(argv, register=self._register, **options)
+        row["acknowledged"], self.record["child"] = code == 0, None
+        self.book.save(self.record)
+        self._read_back(target, tried=True)
+
+    def _register(self, child):
+        self.record["child"] = child
+        self.book.save(self.record)
+
+    # ---- all targets ----
+    def _is_selected(self, target):
+        return self.record["choice"]["targets"][target] and (target == WORKTREE or self.branch is not None)
+
+    def all(self):
+        """The requests that are missing, or an empty list once every row is terminal."""
+        for target in TARGETS:
+            row = self._row(target)
+            if row["status"] in TERMINAL:
+                continue
+            if not self._is_selected(target):
+                self._finish(target, "not_selected", TABLE["not_selected"].text)
+                continue
+            if row["status"] == ATTEMPTING and self._read_back(target, tried=False):
+                continue
+            reason = self._shared() or self.entry.unready()
+            if reason:
+                self._finish(target, *reason)
+                continue
+            if row["status"] != ATTEMPTING and self._absent(target):
+                continue
+            missing = self._missing()
+            if missing:
+                return missing
+            if self.facts.unknown(self.need):
+                self._finish(target, "evidence_unreadable", f"no usable answer for {self._unanswered()}")
+                continue
+            self._take(target)
+        return []
+
+
+def need_of(record, entry, network, has_tree=True):
+    """The host evidence that a run of this operation needs. The executor observes origin itself."""
+    identity = record["identity"]
+    found = planning.destination(network, identity["mainRoot"])
+    branches = (identity["taskBranch"],) if identity["taskBranch"] else ()
+    return observe.Need(("run",), branches, found if isinstance(found, remote.Destination) else None,
+                        threads=tuple(entry.threads), usage=has_tree)
+
+
+def _answer(status, record, **fields):
+    return {"status": status, "operationId": record["operationId"], **fields}
+
+
+def finished(record):
+    rows = journal.shown(record)
+    return _answer("finished", record, rows=rows, report=[planning.describe(row, row["status"], full=True) for row in rows])
+
+
+def is_inside_target(path):
+    """Whether this program would lose its folder or its own files with the target."""
+    return any(probe.is_inside(place, path) for place in (os.getcwd(), Path(sys.argv[0]).resolve(), __file__))
+
+
+def run(book, record, entry, directory, network):
+    """Continue one operation, or start `record`. Every answer releases the claim."""
+    try:
+        known = book.read(record["operationId"])
+    except Damaged:
+        return _answer("refused", record, reason="operation_damaged")
+    if known and known["state"] == journal.FINISHED:
+        return finished(known)
+    if is_inside_target(record["identity"]["worktreePath"]):
+        return _answer("refused", record, reason="inside_target")
+    try:
+        record = book.claim(record)
+    except journal.Busy as exc:
+        return _answer("busy", record, reason=exc.reason)
+    if record["state"] == journal.FINISHED:
+        return finished(record)
+    try:
+        missing = _Run(book, record, entry, directory, network).all()
+    except Refused as exc:
+        return _answer("refused", record, reason=str(exc))
+    finally:
+        book.release(record)
+    if missing:
+        return _answer("evidence_needed", record, rows=journal.shown(record), evidenceNeeded=missing)
+    return finished(record)

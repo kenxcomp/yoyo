@@ -328,3 +328,20 @@ test('resolveUiDesign follows scope precedence and UI design mode copy localizes
   assert.equal(empty.prompt, '');
   assert.equal(empty.promptKind, 'none');
 });
+
+test('the cleanup cards have complete texts in both languages', () => {
+  const flat = value => typeof value === 'function' ? value('N', 'S')
+    : value && typeof value === 'object' ? Object.values(value).map(flat).join(' ') : value;
+  const [en, zh] = ['en', 'zh-CN'].map(messages);
+  const keys = Object.keys(en).filter(key => key.startsWith('cleanup'));
+  assert.ok(keys.length > 15);
+  assert.deepEqual(keys, Object.keys(zh).filter(key => key.startsWith('cleanup')));
+  for (const key of keys) {
+    assert.doesNotMatch(flat(en[key]), /\p{Script=Han}/u, key);
+    assert.match(flat(zh[key]), /\p{Script=Han}/u, key);
+  }
+  for (const text of [en, zh]) {
+    assert.deepEqual(Object.keys(text.cleanupProfiles), ['taskCleanup', 'coordinatorCleanup']);
+    assert.deepEqual(Object.keys(text.cleanupFlags), ['worktree', 'localBranch', 'remoteBranch', 'dontAskAgain']);
+  }
+});
