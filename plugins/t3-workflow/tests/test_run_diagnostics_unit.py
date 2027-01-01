@@ -238,6 +238,55 @@ class Recovery(Case):
         self.assertEqual(self.codes(record(fresh())), [])
         self.assertEqual(self.codes(record(fresh()), seen=Observation("busy")), [])
 
+    def test_an_answer_from_before_the_run_hides_no_deadline(self):
+        """C1: the early answer is an error beside the finding, and the drift scan learns about it."""
+        for quiet, wall, code in ((60, 3600, "test_gate_run_stalled"), (0, 60, "test_gate_run_timed_out")):
+            for state in (IDLE, GONE):
+                with self.subTest(code=code, state=state):
+                    run = record(Recorder(-100, quiet=quiet, wall=wall).at(-100), started=-100)
+                    gate = self.examine(run, seen=worker(state, seconds=-110))
+                    finding, error = gate.items
+                    self.assertEqual((finding["code"], finding["recoveryCommand"]), (code, ABORT + " --kill"))
+                    self.assertEqual(diagnostics.notification(GROUP, finding)["state"], code)
+                    self.assertEqual((error["code"], error["reason"], error["gateRunId"]),
+                                     ("worker_observation_error", "observation_predates_gate_run", "gate-1"))
+                    self.assertTrue(gate.observation_predates_gate)
+        self.assertTrue(self.examine(record(fresh()), seen=worker(seconds=-61)).observation_predates_gate)
+        for seen in (worker(), worker(seconds=-60), Observation("busy"), Observation("unknown")):
+            self.assertFalse(self.examine(record(fresh()), seen=seen).observation_predates_gate)
+
+    def test_the_last_record_decides_whether_the_answer_was_early(self):
+        run = record(Recorder(-100, quiet=60).at(-100), started=-100)
+        def unreadable():
+            raise ValueError("gone")
+        for name, seconds, again, expected in (
+                ("finished", -110, lambda: {"activeRun": None}, (True, ["gate-1"])),
+                ("a later run", -50, lambda: {"activeRun": {**run, "runId": "gate-2", "startedAt": stamp(-10)}},
+                 (True, ["gate-2"])),
+                ("broken", -110, lambda: {"activeRun": {**run, "pid": "x"}}, (True, ["gate-1"])),
+                ("unreadable", -110, unreadable, (True, ["gate-1"]))):
+            with self.subTest(case=name):
+                gate = self.examine(run, seen=worker(seconds=seconds), again=again)
+                self.assertEqual((gate.observation_predates_gate, [item["gateRunId"] for item in gate.items]), expected)
+
+    def test_a_broken_time_of_the_lock_holder_is_no_warning(self):
+        """C7: only a usable field of the build guard can name a holder that stands still."""
+        for moment in ("soon", stamp(99999), None, 5):
+            with self.subTest(moment=moment):
+                item = self.one(record({**fresh(), "lastHolderStalledAt": moment}))
+                self.assertEqual((item["code"], item["reason"], item["fields"]),
+                                 ("test_gate_probe_error", "invalid_watch", ["lastHolderStalledAt"]))
+                self.assertIsNone(diagnostics.notification(GROUP, item))
+                for field, value in (("lastHolderStalledPid", 77), ("holderStalledCount", 2)):
+                    watch = {**fresh(), "lastHolderStalledAt": moment, field: value}
+                    holder, error = self.examine(record(watch)).items
+                    self.assertEqual((holder["code"], holder[field]), ("test_gate_lock_holder_stalled", value))
+                    self.assertNotIn("lastHolderStalledAt", holder)
+                    self.assertEqual(error["reason"], "invalid_watch")
+                    self.assertIsNotNone(diagnostics.notification(GROUP, holder))
+        item = self.one(record({**fresh(), "lastHolderStalledAt": stamp(-10)}))
+        self.assertEqual((item["code"], item["lastHolderStalledAt"]), ("test_gate_lock_holder_stalled", stamp(-10)))
+
     def test_the_build_lock_holder_is_named_beside_the_run(self):
         feed = Recorder(-60).feed(-30, b"[xcodebuild-guard] WARNING: lock holder pid=77 appears STALLED\n", is_stderr=True)
         item = self.one(record(feed.at(-5)))
@@ -318,6 +367,22 @@ class Probing(Case):
             with self.subTest(case=name):
                 gate = self.examine(run, again=again)
                 self.assertEqual((gate.items, gate.has_run), ([], has_run))
+
+    def test_a_changed_intent_keeps_the_deadline_without_a_kill_command(self):
+        """C6: the proof belongs to the record before the change, so it permits no abort."""
+        run = record(Recorder(-700).at(-600), started=-700)
+        members = [{"pid": LEADER, "start": f"start-{LEADER}"}]
+        marked = {**run, "watch": {**run["watch"], "termination": {
+            "phase": "incomplete", "status": "stalled", "triggeredAt": stamp(-60), "members": members}}}
+        self.assertEqual(self.one(run)["recoveryCommand"], ABORT + " --kill")
+        for name, first, last in (("cancel added", run, {**run, "cancel": {"members": members}}),
+                                  ("termination removed", marked, run)):
+            with self.subTest(case=name):
+                item = self.one(first, again=lambda: {"activeRun": last})
+                self.assertEqual((item["code"], item["abortEligibility"]), ("test_gate_run_stalled", "unknown-inspect"))
+                self.assertNotIn("recoveryCommand", item)
+                self.assertNotIn("--kill", str(item))
+                self.assertNotIn("authorized abort", diagnostics.notification(GROUP, item)["summary"])
 
 
 class Notifications(Case):

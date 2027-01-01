@@ -141,6 +141,19 @@ class Freshness(Case):
             with self.subTest(stamp=stamp):
                 self.assertEqual(self.seen(read(stamp=stamp))[1], "invalid_observed_at")
 
+    def test_an_explicit_null_is_a_broken_time_and_not_a_missing_one(self):
+        """I-39: a null neither takes the time of the batch nor counts as an answer without a time."""
+        null = {**read(stamp=None), "observedAt": None}
+        bare = read(stamp=None)
+        for name, row, envelope, expected in (
+                ("null in a timed batch", null, dict(observedAt=at(0)), "invalid_observed_at"),
+                ("null without a batch time", null, {}, "invalid_observed_at"),
+                ("null of the batch", bare, dict(observedAt=None), "invalid_observed_at"),
+                ("no time at all", bare, {}, "unverified_capture_time"),
+                ("own time in a batch with a null", read(), dict(observedAt=None), None)):
+            with self.subTest(case=name):
+                self.assertEqual(self.observe(self.load(row, **envelope)).reason, expected)
+
     def test_a_raw_answer_has_no_verified_time_in_a_file_or_on_stdin(self):
         raw = read()["result"]
         self.assertEqual(self.observe(observations.load([self.file(raw)])).reason, "unverified_capture_time")
@@ -212,6 +225,11 @@ class Liveness(Case):
             del thread[name]
             with self.subTest(missing=name):
                 self.assertEqual(self.seen(read(thread))[1], "missing_liveness_evidence")
+        for changes in (dict(activeRunId=""), dict(pendingRequestCount=False), dict(pendingRequestCount=None)):
+            with self.subTest(changes=changes):
+                found = self.observe(self.load(read(**changes)))
+                self.assertEqual(found.state, "unknown")
+                self.assertTrue(found.reason == "missing_liveness_evidence" or found.defects, found)
         for name in ("waitingForInput", "blockedOnThreadWait", "pendingBackgroundTasks"):
             with self.subTest(null=name):
                 self.assertEqual(self.seen(read(**{name: None}))[1], "missing_liveness_evidence")
@@ -228,7 +246,8 @@ class Liveness(Case):
             page = {"projectId": "p1", "threads": [{"threadId": WORKER, "title": "x", "status": "completed",
                                                     "pinned": False, "settled": False, "snoozed": False,
                                                     "archived": False, **row}]}
-            return {"tool": observations.LIST, "args": {}, "observedAt": stamp, "result": page}
+            answer = {"tool": observations.LIST, "args": {}, "result": page}
+            return answer if stamp is None else {**answer, "observedAt": stamp}
         self.assertEqual(self.seen(listing()), ("unknown", None))
         self.assertEqual(self.seen(listing(stamp=None)), ("unknown", "unverified_capture_time"))
         self.assertEqual(self.seen(listing(status="running")), ("busy", None))
@@ -239,12 +258,25 @@ class Liveness(Case):
         found = self.observe(self.load(read(stamp=at(-5), latestRunId=run(2)), read(stamp=at(-50))))
         self.assertEqual((found.latest_run, found.relation, found.observed_at), (run(2), "later", at(-5)))
 
+    def test_a_damaged_run_page_never_makes_an_idle_worker(self):
+        whole = {"runId": run(1), "ordinal": 1, "status": "completed", "startedAt": at(-60)}
+        self.assertEqual(self.seen(read(recent=[whole]))[0], "idle")
+        later = {"runId": run(2), "ordinal": 2, "status": "cancelled", "startedAt": None}
+        self.assertEqual(self.seen(read(recent=[later, whole]))[0], "idle")
+        for name, page in (("no status", [{key: value for key, value in whole.items() if key != "status"}]),
+                           ("null status", [{**whole, "status": None}]),
+                           ("null ordinal", [{**whole, "ordinal": None}]),
+                           ("broken start", [{**whole, "startedAt": 5}]),
+                           ("cancelled after its start", [{**later, "startedAt": at(-30)}, whole])):
+            with self.subTest(case=name):
+                self.assertEqual(self.seen(read(recent=page)), ("unknown", "unorderable_run_id"))
+
 
 class RunOrder(unittest.TestCase):
     def test_run_order_matrix_is_mutually_exclusive_and_rejects_contradictions(self):
         """I-36: only an ordered page makes a run equal to the bound one or later than it."""
-        row = lambda name, number=None, status="completed": {
-            "runId": name, **({} if number is None else {"ordinal": number}), "status": status}
+        row = lambda name, number=None, status="completed", **fields: {
+            "runId": name, **({} if number is None else {"ordinal": number}), "status": status, **fields}
         stale, broken = (None, "stale_run_generation"), (None, "unorderable_run_id")
         equal, later = ("equal", None), ("later", None)
         for name, latest, bound, archived, recent, expected in (
@@ -264,6 +296,12 @@ class RunOrder(unittest.TestCase):
                 ("wrong ordinal", run(2), run(1), (), [row(run(2), 9), row(run(1), 1)], broken),
                 ("the same row twice", run(2), run(1), (), [row(run(2)), row(run(2))], broken),
                 ("cancelled before its start", run(2), run(2), (), [row(run(3), 3, "cancelled"), row(run(2), 2)], equal),
+                ("cancelled after its start", run(2), run(2), (),
+                 [row(run(3), 3, "cancelled", startedAt=at(-5)), row(run(2), 2)], broken),
+                ("opaque run cancelled after its start", "a", "a", (),
+                 [row("b", status="cancelled", startedAt=at(-5)), row("a")], broken),
+                ("older run cancelled after its start", run(2), run(2), (),
+                 [row(run(2), 2), row(run(1), 1, "cancelled", startedAt=at(-5))], equal),
                 ("newer finished run", run(2), run(2), (), [row(run(3), 3), row(run(2), 2)], broken),
                 ("newer started run", run(2), run(2), (), [row(run(3), 3, "running"), row(run(2), 2)], broken),
                 ("unknown status", run(2), run(2), (), [row(run(2), 2, "working")], broken),

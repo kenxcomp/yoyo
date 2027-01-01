@@ -127,28 +127,28 @@ def candidates_of(repo, group, *, flows=None):
             )
             try:
                 data = continuation.validate_receipt_shape(read_private_json(entry), kind_hint=kind_hint)
+                tid = data.get("taskId")
+                rec = flows.get(tid) or {}
+                rid = data.get("receiptId") or entry.stem
+                if data.get("kind") == "pr.published" or entry.name.startswith(f"pub-{group_id}-"):
+                    if settlement.receipt_state(tasks.get(tid), data, rec, receipt_id=rid) != "actionable":
+                        continue
+                    if tid in flows and tid not in published:
+                        wt = rec.get("worker") or tasks[tid].get("worktreePath")
+                        published[tid] = _published_state(wt) if wt else (None, None)
+                    cur_pr, cur_hd = published.get(tid, (None, None))
+                    if settlement.receipt_state(
+                        tasks.get(tid), data, rec, receipt_id=rid, current_pr_url=cur_pr, current_head=cur_hd,
+                    ) != "actionable":
+                        continue
+                    candidates.append({"kind": "publication", "taskId": tid, "receiptId": rid, "file": entry.name, "receipt": data})
+                else:
+                    if continuation.classify_receipt_state(data, rec, receipt_id=rid) != "actionable":
+                        continue
+                    candidates.append({"kind": data.get("kind") or "result", "taskId": tid, "receiptId": rid, "file": entry.name, "receipt": data})
             except Exception as exc:
+                # A damaged flow record breaks only the receipts of its own task (I-31).
                 errors.append({"file": entry.name, "error": str(exc)})
-                continue
-            tid = data.get("taskId")
-            rec = flows.get(tid) or {}
-            rid = data.get("receiptId") or entry.stem
-            if data.get("kind") == "pr.published" or entry.name.startswith(f"pub-{group_id}-"):
-                if settlement.receipt_state(tasks.get(tid), data, rec, receipt_id=rid) != "actionable":
-                    continue
-                if tid in flows and tid not in published:
-                    wt = rec.get("worker") or tasks[tid].get("worktreePath")
-                    published[tid] = _published_state(wt) if wt else (None, None)
-                cur_pr, cur_hd = published.get(tid, (None, None))
-                if settlement.receipt_state(
-                    tasks.get(tid), data, rec, receipt_id=rid, current_pr_url=cur_pr, current_head=cur_hd,
-                ) != "actionable":
-                    continue
-                candidates.append({"kind": "publication", "taskId": tid, "receiptId": rid, "file": entry.name, "receipt": data})
-            else:
-                if continuation.classify_receipt_state(data, rec, receipt_id=rid) != "actionable":
-                    continue
-                candidates.append({"kind": data.get("kind") or "result", "taskId": tid, "receiptId": rid, "file": entry.name, "receipt": data})
     return {"groupId": group_id, "epoch": group["epoch"], "candidates": candidates,
             "pendingConvergences": pending_convs, "errors": errors}
 

@@ -84,23 +84,12 @@ def _read_worktree_state_readonly(worktree_path):
         return None, str(exc)
 
 
-def _scan_group_sidecars_failsoft(repo, group_id):
-    """Per-item fail-soft scan of all group receipt sidecars (I-31)."""
-    out = {
-        "results": [], "continuations": [], "publications": [], "cleanups": [],
-        "conflicts": [], "late_conflicts": [], "errors": [],
-    }
+def _scan_sidecars(repo, prefixes):
+    """Per-item fail-soft scan of the sidecars with these `(file name prefix, key of the answer, kind)` (I-31)."""
+    out = {**{key: [] for _, key, _ in prefixes}, "errors": []}
     rdir = receipts_dir(repo)
     if not rdir.is_dir() or rdir.is_symlink():
         return out
-    prefixes = (
-        (f"result-{group_id}-", "results", "result"),
-        (f"cont-{group_id}-", "continuations", "continuation"),
-        (f"pub-{group_id}-", "publications", "pr.published"),
-        (f"cleanup-{group_id}-", "cleanups", "cleanup"),
-        (f"conflict-{group_id}-", "conflicts", None),
-        (f"late-conflict-{group_id}-", "late_conflicts", None),
-    )
     for entry in sorted(rdir.iterdir(), key=lambda p: p.name):
         if not entry.name.endswith(".json"):
             continue
@@ -115,6 +104,25 @@ def _scan_group_sidecars_failsoft(repo, group_id):
     return out
 
 
+def _scan_group_sidecars_failsoft(repo, group_id):
+    """All receipt sidecars of a group."""
+    return _scan_sidecars(repo, (
+        (f"result-{group_id}-", "results", "result"),
+        (f"cont-{group_id}-", "continuations", "continuation"),
+        (f"pub-{group_id}-", "publications", "pr.published"),
+        (f"cleanup-{group_id}-", "cleanups", "cleanup"),
+        (f"conflict-{group_id}-", "conflicts", None),
+        (f"late-conflict-{group_id}-", "late_conflicts", None),
+    ))
+
+
+def _scan_task_event_sidecars_failsoft(repo, group_id, task_id):
+    """Only the results and continuations of one task. No other file is opened."""
+    keys = {"result": "results", "continuation": "continuations"}
+    return _scan_sidecars(repo, [(prefix, keys[kind], kind) for prefix, kind
+                                 in continuation.event_receipt_prefixes(group_id, task_id).items()])
+
+
 # ---- runtime diagnosis ----
 def _worker_thread(facts):
     return facts.rec.get("thread") or facts.entry.get("workerThreadId")
@@ -125,11 +133,13 @@ def _receipt_verdict(repo, group, facts, sidecars):
     gid, task_id, rec = group["groupId"], facts.task_id, facts.rec
     request = rec["command"]["request"]
     wanted = {"priorRequest": request, "priorBoundRun": rec["run"], "priorReceipt": rec.get("receipt") or ""}
+    # A receipt must name its own scope. Only the group scope can be absent, because the first writer has none.
+    scope = {"groupId": gid, "taskId": task_id, "workerThreadId": rec["thread"]}
     is_partial = has_match = False
     for kind in ("results", "continuations"):
         for _name, stem, data in sidecars[kind]:
-            if (data.get("taskId") != task_id or data.get("groupId", gid) != gid
-                    or data.get("workerThreadId", rec["thread"]) != rec["thread"]
+            if (any(data.get(name) != value for name, value in scope.items())
+                    or data.get("groupScopeId") not in (None, group["groupScopeId"])
                     or continuation.classify_receipt_state(data, rec, receipt_id=data.get("receiptId") or stem)
                     != "actionable"):
                 continue
@@ -224,7 +234,8 @@ def _orphan_finding(repo, group, facts, subject, sidecars, worker, gate):
         names = ("command", "run", "thread", "worker")
         if error or not _is_in_flight(group, again) or any(rec.get(name) != facts.rec.get(name) for name in names):
             return None
-        is_covered, doubt = _receipt_verdict(repo, group, again, _scan_group_sidecars_failsoft(repo, group["groupId"]))
+        is_covered, doubt = _receipt_verdict(
+            repo, group, again, _scan_task_event_sidecars_failsoft(repo, group["groupId"], facts.task_id))
     if is_covered:
         return None
     known = {"workerThreadId": _worker_thread(facts), "runId": subject.run, "request": subject.request}
@@ -270,7 +281,9 @@ def _diagnose(repo, group, facts, sidecars, scan, links):
     if is_text(thread) and (is_in_flight or gate.is_owned):
         scan.request_read(thread)
     found = []
-    if is_in_flight and worker.state in (worker_observations.IDLE, worker_observations.GONE):
+    has_ended = worker.state in (worker_observations.IDLE, worker_observations.GONE)
+    # A Worker that was read before its own gate run has worked since then (I-39). The gate items report that.
+    if is_in_flight and has_ended and not gate.observation_predates_gate:
         found.append(_orphan_finding(repo, group, facts, subject, sidecars, worker, gate))
     found += gate.items
     reasons = [*worker.defects, *([worker.reason] if worker.reason and (is_in_flight or gate.is_owned) else [])]
@@ -289,12 +302,26 @@ def compute_task_drift(repo, group, task_id, entry, *, sidecars=None, kenotex_ct
     """
     if sidecars is None and group.get("status", "active") == "active":
         sidecars = _scan_group_sidecars_failsoft(repo, group["groupId"])
-    result, facts = _task_drift(repo, group, task_id, entry, sidecars, kenotex_ctx, skip_worktree)
+    try:
+        result, facts = _task_drift(repo, group, task_id, entry, sidecars, kenotex_ctx, skip_worktree)
+    except _DAMAGED as exc:
+        damage = _damage(exc)
+        return {"taskId": task_id, "drifts": [damage], "worktreeProbeError": damage["detail"], "kenotexHint": None}
     if facts and include_runtime_diagnostics:
         scan = scan or run_diagnostics.Scan()
         links = scan.evidence.links([_worker_thread(facts)])
-        result["drifts"] += _diagnose(repo, group, facts, sidecars, scan, links)
+        try:
+            result["drifts"] += _diagnose(repo, group, facts, sidecars, scan, links)
+        except _DAMAGED as exc:
+            result["drifts"].append(_damage(exc))
     return result
+
+
+def _damage(exc):
+    """The drift of a task whose record breaks its own scan, so that its siblings keep theirs (I-31).
+
+    The text of such an error can hold paths and raw input, so only its type is shown."""
+    return {"code": "flow_read_error", "detail": f"damaged record ({type(exc).__name__})"}
 
 
 def _task_drift(repo, group, task_id, entry, sidecars, kenotex_ctx, skip_worktree):
@@ -314,9 +341,13 @@ def _task_drift(repo, group, task_id, entry, sidecars, kenotex_ctx, skip_worktre
 
     epoch = group.get("epoch")
     dispatcher = group.get("activeDispatcherThreadId")
-    if rec.get("pendingGroupConvergence") is not None:
-        drifts.append({"code": "pending_group_convergence",
-                       "convergenceId": rec["pendingGroupConvergence"].get("convergenceId")})
+    pgc, command, cleanup_intent = rec.get("pendingGroupConvergence"), rec.get("command"), entry.get("cleanupIntent")
+    if isinstance(pgc, dict):
+        drifts.append({"code": "pending_group_convergence", "convergenceId": pgc.get("convergenceId")})
+    elif pgc is not None:
+        drifts.append({"code": "flow_read_error", "detail": "invalid_pending_group_convergence"})
+    if command is not None and not isinstance(command, dict):
+        drifts.append({"code": "flow_read_error", "detail": "invalid_command"})
 
     pcc = entry.get("pendingContinuationCheck")
     if isinstance(pcc, dict) and pcc.get("state") in ("waiting", "wait_timeout_no_next", "host_wait_unsupported", "terminal_error"):
@@ -330,7 +361,7 @@ def _task_drift(repo, group, task_id, entry, sidecars, kenotex_ctx, skip_worktre
             if h.get("sidecarReceiptId"):
                 consumed_rids.add(h["sidecarReceiptId"])
     settled_pubs = {s.get("receiptId") for s in (rec.get("settledPublications") or []) if isinstance(s, dict) and s.get("receiptId")}
-    active_req = (rec.get("command") or {}).get("request")
+    active_req = command.get("request") if isinstance(command, dict) else None
 
     wt_path = rec.get("worker") or entry.get("worktreePath")
     wf_state, wt_error = (None, None)
@@ -374,7 +405,8 @@ def _task_drift(repo, group, task_id, entry, sidecars, kenotex_ctx, skip_worktre
     for _fn, stem, data in sidecars["cleanups"]:
         if data.get("taskId") != task_id:
             continue
-        if not (entry.get("cleanupIntent") or {}).get("settled") and continuation.cleanup_needs_worker_wake(data):
+        is_settled = isinstance(cleanup_intent, dict) and cleanup_intent.get("settled")
+        if not is_settled and continuation.cleanup_needs_worker_wake(data):
             unconsumed_wake_targets.append((stem, data, True))
 
     if not is_closed_task:
@@ -465,16 +497,24 @@ def compute_group_drift(repo, group, *, kenotex_ctx=None, skip_worktree=frozense
                              "outboxIds": [o["outboxId"] for o in disp_ob]})
     if sidecars["errors"]:
         group_drifts.append({"code": "corrupt_sidecar", "count": len(sidecars["errors"])})
-    tasks = group.get("tasks") or {}
-    results = {tid: _task_drift(repo, group, tid, tasks[tid], sidecars, kenotex_ctx, skip_worktree)
-               for tid in sorted(tasks)}
+    tasks, results = group.get("tasks") or {}, {}
+    for tid in sorted(tasks):
+        try:
+            results[tid] = _task_drift(repo, group, tid, tasks[tid], sidecars, kenotex_ctx, skip_worktree)
+        except _DAMAGED as exc:
+            damage = _damage(exc)
+            results[tid] = {"taskId": tid, "drifts": [damage], "worktreeProbeError": damage["detail"],
+                            "kenotexHint": None}, None
     if include_runtime_diagnostics:
         scan = scan or run_diagnostics.Scan()
         readable = [(res, facts) for res, facts in results.values() if facts]
         # A host environment that two Workers of the group claim is not proven, so the links need every task.
         links = scan.evidence.links({thread for _, facts in readable if is_text(thread := _worker_thread(facts))})
         for res, facts in sorted(readable, key=lambda row: row[1].task_id != first_task):
-            res["drifts"] += _diagnose(repo, group, facts, sidecars, scan, links)
+            try:
+                res["drifts"] += _diagnose(repo, group, facts, sidecars, scan, links)
+            except _DAMAGED as exc:
+                res["drifts"].append(_damage(exc))
     task_drifts = {tid: res for tid, (res, _) in results.items()
                    if res["drifts"] or res["worktreeProbeError"] or res["kenotexHint"]}
 

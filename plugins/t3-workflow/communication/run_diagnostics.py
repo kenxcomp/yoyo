@@ -43,7 +43,8 @@ Subject = namedtuple("Subject", "group_id task_id request run worktree")
 Process = namedtuple("Process", "status reused reason is_pending group_ended is_probed is_deferred",
                      defaults=(False, False, True, False))
 # `is_owned` tells that the worktree has an active run that belongs to this task. `has_run` is None when unverified.
-Gate = namedtuple("Gate", "items has_run run_id is_owned", defaults=(None, False))
+# `observation_predates_gate` means that the Worker was read before that run was claimed, so it says nothing about now.
+Gate = namedtuple("Gate", "items has_run run_id is_owned observation_predates_gate", defaults=(None, False, False))
 
 
 class _Snapshots:
@@ -126,6 +127,7 @@ class Watch:
         self.raw = raw if isinstance(raw, dict) else {}
         self.claimed = utc_seconds(run["startedAt"])
         self.started = self.progress = self.heartbeat_until = self.quiet = self.wall = self.termination = None
+        self.holder_stalled_at = None
         self.is_unstarted = self.is_timed = False
         if self.is_legacy:
             return
@@ -168,8 +170,9 @@ class Watch:
                 self._refuse(name)
         self.started = self._moment("executionStartedAt")
         self.progress = self._moment("lastProgressAt")
-        for name in ("lastOutputAt", "lastHolderStalledAt"):
-            self._moment(name)
+        self._moment("lastOutputAt")
+        if self._moment("lastHolderStalledAt") is not None:
+            self.holder_stalled_at = raw["lastHolderStalledAt"]
         self._read_heartbeat()
         self._read_termination()
         if "executionStartedAt" not in raw:
@@ -238,7 +241,7 @@ class Watch:
         pid, count = self.raw.get("lastHolderStalledPid"), self.raw.get("holderStalledCount")
         found = {"lastHolderStalledPid": pid if _is_count(pid, 1) else None,
                  "holderStalledCount": count if _is_count(count, 1) else None,
-                 "lastHolderStalledAt": self.details().get("lastHolderStalledAt")}
+                 "lastHolderStalledAt": self.holder_stalled_at}
         waited = self.raw.get("lockWaitedSeconds")
         found = {name: value for name, value in found.items() if value is not None}
         return {**found, "lockWaitedSeconds": waited} if found and _is_count(waited) else found
@@ -280,6 +283,8 @@ def _inspect(subject, text="The owner of the recorded processes is not proven. "
 
 
 def _recovery(subject, run_id, process):
+    if process.is_deferred:
+        return _inspect(subject, "The record changed after the look at its processes. ")
     if process.group_ended:
         return _abort(subject, run_id, kill=False)
     return _abort(subject, run_id, kill=True) if process.status == OWNED_LIVE else _inspect(subject)
@@ -299,10 +304,17 @@ def probe_error(subject, reason, **fields):
     return item(PROBE_ERROR, subject, reason=reason, **{"recovery": _inspect(subject, "")["recovery"], **fields})
 
 
+def _early_read(subject, run, worker):
+    """The error about a Worker that was read as ended before this run was claimed, or None."""
+    if worker.state in (IDLE, GONE) and worker.time < int(utc_seconds(run["startedAt"])):
+        return item(OBSERVATION_ERROR, subject, reason="observation_predates_gate_run", gateRunId=run["runId"])
+    return None
+
+
 def _primary(subject, run, watch, process, worker, common):
-    """The one finding that explains the run best, or an error about the Worker evidence, or None."""
+    """The one finding that explains the run best, or None."""
     run_id, termination = run["runId"], watch.termination
-    eligibility = KILLABLE if process.status == OWNED_LIVE else INSPECT
+    eligibility = KILLABLE if process.status == OWNED_LIVE and not process.is_deferred else INSPECT
     if not process.is_deferred:
         if termination and watch.is_termination_overdue:
             recovery = ("group_ended_settle" if process.group_ended
@@ -313,9 +325,8 @@ def _primary(subject, run, watch, process, worker, common):
             return item(RUN_STALE, subject, **common, **_abort(subject, run_id, kill=False))
         # A claim without a process group is about to start its command.
         is_starting = process.is_pending and run["pgid"] == 0 and watch.now - watch.claimed <= GRACE
-        if worker.state in (IDLE, GONE) and process.is_probed and not is_starting:
-            if worker.time < int(watch.claimed):
-                return item(OBSERVATION_ERROR, subject, reason="observation_predates_gate_run", gateRunId=run_id)
+        is_ended = worker.state in (IDLE, GONE) and worker.time >= int(watch.claimed)
+        if is_ended and process.is_probed and not is_starting:
             return item(RUN_ORPHANED, subject, **common, workerState=worker.state, latestRunRelation=worker.relation,
                         observedAt=worker.observed_at, abortEligibility=eligibility,
                         **_recovery(subject, run_id, process._replace(group_ended=False)))
@@ -348,7 +359,8 @@ def _assess(subject, run, process, missing, worker, now):
         errors.append(probe_error(subject, "unconfirmed_claim_overdue", **known))
     if missing:
         errors.append(probe_error(subject, missing, **known))
-    return [finding for finding in found if finding], errors
+    errors.append(_early_read(subject, run, worker))
+    return [finding for finding in found if finding], [error for error in errors if error]
 
 
 def _probe_view(run, now):
@@ -390,21 +402,25 @@ def examine(scan, subject, test_gate, worker, *, check_owner, reread):
         return Gate([probe_error(subject, reason, field=field)], None, None, run is not None)
     process, missing = scan.observe(_probe_view(run, scan.now))
     found, errors = _assess(subject, run, process, missing, worker, scan.now)
+    is_early = _early_read(subject, run, worker) is not None
     if not found:
-        return Gate(errors, True, run["runId"], True)
+        return Gate(errors, True, run["runId"], True, is_early)
     try:
         current = active_run(reread())
     except ValueError:
-        return Gate(errors, None, None, True)
+        return Gate(errors, None, None, True, is_early)
     if current is None:
-        return Gate([], False)
+        early = _early_read(subject, run, worker)
+        return Gate([early] if early else [], False, None, False, is_early)
     if _broken_field(current) or _identity(current) != _identity(run):
-        return Gate([], True, None, True)
+        # No process of this run was probed, but its claim can still be later than the read of the Worker.
+        early = _early_read(subject, run if _broken_field(current) else current, worker)
+        return Gate([early] if early else [], True, None, True, early is not None)
     if current != run:
         if _intent(current) != _intent(run):
             process = process._replace(is_deferred=True)
         found, errors = _assess(subject, current, process, missing, worker, scan.now)
-    return Gate(found + errors, True, run["runId"], True)
+    return Gate(found + errors, True, run["runId"], True, is_early)
 
 
 # ---- notification ----

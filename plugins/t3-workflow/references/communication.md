@@ -184,19 +184,24 @@ transition. All codes are advisory for the sidebar and the retirement.
 `runId` is the run of the Worker, `gateRunId` the run of the test gate.
 
 **Worker evidence.** The commands read no host themselves. `group watchdog --list-thread-reads` returns the needed calls
-in `threadReads`. Save the unchanged answers and pass the file with `--thread-observations FILE` (repeatable, `-` once
-for stdin, 8 MiB and 2,000 rows in total):
+in `threadReads`. It skips groups in autonomous mode, and so does the scheduled watchdog patrol. A Dispatcher that
+diagnoses its own group adds `--include-autonomous` and makes only the listed calls for the Workers of that group. The
+listing form of `group reconcile` and `group board` never skip one. Save the unchanged answers and pass the file with
+`--thread-observations FILE` (repeatable, `-` once for stdin, 8 MiB and 2,000 rows in total):
 
 ```json
 {"answers": [{"tool": "t3_thread_read", "args": {"threadId": "..."}, "observedAt": "2026-01-02T12:00:00Z", "result": {"thread": {}}}]}
 ```
 
 - `observedAt` is the UTC time directly before the read. An answer counts for 120 seconds. One `observedAt` beside
-  `answers` is allowed for a batch and must be the time before its **first** read.
+  `answers` is allowed for a batch and must be the time before its **first** read. An explicit null in an answer is
+  `invalid_observed_at`, also when the batch has a time.
 - A raw answer without a time can only show that a Worker is busy. Otherwise it gives `unverified_capture_time`.
 - `t3_thread_list` pages can only show work too. An idle row proves nothing.
 - The thread, project, worktree and environment must be those of the task, and the last run must be the bound run or a
   later one. An answer that shows work prevents every finding about the Worker.
+- An idle or gone Worker that was read before its recorded test-gate run began gives `observation_predates_gate_run`
+  instead of `orphan_running_task` or `test_gate_run_orphaned`. The limits of the run still count.
 - An input that cannot be read is in `observationErrors` and hides no other result.
 
 All process lists of one command share five seconds. `probe_budget_exhausted` marks a run without a look at its

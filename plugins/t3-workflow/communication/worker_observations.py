@@ -31,6 +31,8 @@ STALE_GENERATION, UNORDERABLE = "stale_run_generation", "unorderable_run_id"
 INVALID_ENVIRONMENT = "invalid_environment_value"
 CONFLICTING_ANCHOR, CONFLICTING_LINK = "conflicting_environment_anchor", "conflicting_environment_link"
 CONFLICTING_ANSWERS = "conflicting_answers"
+# The stamp of an answer whose `observedAt` is an explicit null. It is a broken time, not a missing one.
+_NULL_STAMP = object()
 
 _TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|\+00:00)")
 
@@ -141,6 +143,14 @@ def _decoded(answer):
     return [answer]
 
 
+def _stamp_of(row, data):
+    """The time that the answer, or else its envelope, gives. None means that neither names one."""
+    for owner in (row, data):
+        if "observedAt" in owner:
+            return _NULL_STAMP if owner["observedAt"] is None else owner["observedAt"]
+    return None
+
+
 def _answers_of(data, source):
     """The answers of one input: a timestamped envelope, a raw thread read or a raw page of the thread listing."""
     if not isinstance(data, dict):
@@ -162,9 +172,7 @@ def _answers_of(data, source):
             named = args.get("threadId") if isinstance(args, dict) else None
             found.append(Answer(source, position, None, {}, None, threads=(named,), defect="invalid_answer"))
         elif row["tool"] in (READ, LIST):
-            stamp = row.get("observedAt")
-            found.append(Answer(source, position, row["tool"], args, row["result"],
-                                data.get("observedAt") if stamp is None else stamp))
+            found.append(Answer(source, position, row["tool"], args, row["result"], _stamp_of(row, data)))
     return found
 
 
@@ -262,7 +270,7 @@ def _scope_problem(answer, local, links):
 
 # ---- run order ----
 def _page_rows(recent):
-    """([(run ID, ordinal or None, status)], whether the page contradicts itself)."""
+    """([(run ID, ordinal or None, status, whether it was started)], whether the page contradicts itself)."""
     from sidebar.archive import IDLE_STATUSES
     from .lead_turns import ordinal
     if recent is None:
@@ -275,11 +283,12 @@ def _page_rows(recent):
             is_broken = True
             continue
         suffix, supplied, status = ordinal(raw["runId"]), raw.get("ordinal"), raw.get("status")
-        is_number = type(supplied) is int
-        is_broken |= (supplied is not None and not is_number or is_number and suffix not in (None, supplied)
-                      or status is not None and status not in IDLE_STATUSES)
-        rows.append((raw["runId"], suffix if suffix is not None else supplied if is_number else None, status))
-    numbers = [number for _, number, _ in rows if number is not None]
+        is_number, started = type(supplied) is int, raw.get("startedAt")
+        is_broken |= ("ordinal" in raw and not is_number or is_number and suffix not in (None, supplied)
+                      or status not in IDLE_STATUSES or started is not None and not is_text(started))
+        rows.append((raw["runId"], suffix if suffix is not None else supplied if is_number else None, status,
+                     started is not None))
+    numbers = [row[1] for row in rows if row[1] is not None]
     # A strictly falling list is ordered for every pair, also across rows without a number.
     is_broken |= any(a <= b for a, b in zip(numbers, numbers[1:])) or len({row[0] for row in rows}) < len(rows)
     return rows, is_broken
@@ -301,8 +310,8 @@ def classify_run_order(latest, bound, archived, recent):
         return rows[place][1] if number is None and place is not None else number
 
     latest_number, bound_number = number_of(latest, at_latest), number_of(bound, at_bound)
-    for place, (run, number, status) in enumerate(rows):
-        if run == latest or status == "cancelled":
+    for place, (run, number, status, was_started) in enumerate(rows):
+        if run == latest or status == "cancelled" and not was_started:
             continue
         is_newer = latest_number is not None and number is not None and number > latest_number
         is_above = place < at_latest if at_latest is not None else None in (latest_number, number)
@@ -347,8 +356,9 @@ def _has_liveness(thread):
         host_response.header(thread, "activeRunId", "pendingRequestCount")
     except ValueError:
         return False
-    return all(thread.get(name, ()) is not None
-               for name in ("waitingForInput", "blockedOnThreadWait", "pendingBackgroundTasks"))
+    count = thread["pendingRequestCount"]
+    return thread["activeRunId"] is None and type(count) is int and count == 0 and all(
+        thread.get(name, ()) is not None for name in ("waitingForInput", "blockedOnThreadWait", "pendingBackgroundTasks"))
 
 
 def _listed(answer, local, now):

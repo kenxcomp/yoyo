@@ -175,6 +175,26 @@ class DriftAndWatchdogTest(unittest.TestCase):
         self.assertEqual(debts, [])
 
 
+    def test_an_error_in_the_scan_of_one_task_stays_with_that_task(self):
+        """C5 and I-31: whatever a damaged record raises, the other tasks keep their drift."""
+        with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g:
+            for tid in ("t1", "t2"):
+                g["tasks"][tid] = {"taskId": tid, "transportMode": "local-v2", "status": "running",
+                                   "worktreePath": str(self.tmp / "missing")}
+        group = groups.find_group(self.repo, group_id=self.gid)
+        group["tasks"]["t3"] = {**group["tasks"]["t1"], "taskId": "t3", "cleanupIntent": True}
+        for error in (ValueError, KeyError, TypeError, AttributeError):
+            def diagnose(repo, group, facts, *rest):
+                if facts.task_id == "t1":
+                    raise error("/private/path")
+                return []
+            with self.subTest(error=error.__name__), mock.patch.object(drift, "_diagnose", side_effect=diagnose):
+                found = drift.compute_group_drift(self.repo, group)["taskDrifts"]
+                codes = {tid: [item["code"] for item in result["drifts"]] for tid, result in found.items()}
+                self.assertEqual(codes, {"t1": ["worktree_probe_error", "flow_read_error"],
+                                         "t2": ["worktree_probe_error"], "t3": ["flow_read_error"]})
+                self.assertEqual(found["t1"]["drifts"][1]["detail"], f"damaged record ({error.__name__})")
+
     def test_the_requested_task_is_diagnosed_first_and_the_answer_keeps_its_order(self):
         """The probe budget is shared, so the task of `board --task` must not wait behind the others."""
         with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g:

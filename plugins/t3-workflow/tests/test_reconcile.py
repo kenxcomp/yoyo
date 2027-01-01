@@ -2022,13 +2022,13 @@ class ReconcileSuiteTest(unittest.TestCase):
     def _utc(self, later=0):
         return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + later))
 
-    def _capture(self, *, drop=(), **changes):
-        """A saved read of the idle Worker."""
+    def _capture(self, *, drop=(), age=0, **changes):
+        """A saved read of the idle Worker, `age` seconds old."""
         thread = {"threadId": "W1", "projectId": "proj-1", "worktreePath": str(self.worker), "status": "completed",
                   "latestRunId": "R1", "activeRunId": None, "pendingRequestCount": 0, **changes}
         thread = {name: value for name, value in thread.items() if name not in drop}
         return str(self._wjson("capture", {"answers": [{
-            "tool": "t3_thread_read", "args": {"threadId": "W1"}, "observedAt": self._utc(), "result": {"thread": thread}}]}))
+            "tool": "t3_thread_read", "args": {"threadId": "W1"}, "observedAt": self._utc(-age), "result": {"thread": thread}}]}))
 
     def _seed_run(self, *, started=-60, **changes):
         """Record a run of the processes of `Host`. The tests pass that table, so no proof depends on this machine."""
@@ -2050,13 +2050,14 @@ class ReconcileSuiteTest(unittest.TestCase):
     def _diagnosed(self, *paths, **options):
         return [item["code"] for item in self._drifts(*paths, **options) if item["code"] in run_diagnostics.CODES]
 
-    def _receipt(self, slot, **fields):
+    def _receipt(self, slot, *, drop=(), **fields):
         """A result receipt in the slot of the request `slot`. Fields replace those of a receipt without a predecessor."""
         event = {"v": 1, "stage": 1, "task": "task-1", "request": slot, "head": self.base_sha,
                  "event": "decision.required", "summary": "Need input", "options": ["A", "B"], "recommendation": "A",
                  "evidenceRef": "incident"}
         data = {"version": 1, "kind": "result", "groupId": self.gid, "taskId": "task-1", "workerThreadId": "W1",
                 "event": event, **fields}
+        data = {name: value for name, value in data.items() if name not in drop}
         path = continuation.normal_result_path(self.repo, self.gid, "task-1", slot)
         group_store.ensure_private_dir(path.parent, create=True)
         group_store.atomic_write_json(path, data)
@@ -2067,7 +2068,7 @@ class ReconcileSuiteTest(unittest.TestCase):
         req, _ = self._launch_task()
         capture = self._capture()
         self.assertEqual(self._diagnosed(capture), ["orphan_running_task"])
-        scan_receipts = drift._scan_group_sidecars_failsoft
+        scan_receipts = drift._scan_task_event_sidecars_failsoft
         full = {"request": req, "priorRequest": req, "priorBoundRun": "R1", "priorReceipt": ""}
         for name, fields, expected in (
                 ("complete", full, []),
@@ -2075,6 +2076,12 @@ class ReconcileSuiteTest(unittest.TestCase):
                 ("other run", {**full, "priorBoundRun": "R0"}, ["orphan_running_task"]),
                 ("other receipt", {**full, "priorReceipt": "x"}, ["orphan_running_task"]),
                 ("other Worker", {**full, "workerThreadId": "W2"}, ["orphan_running_task"]),
+                ("no Worker", {**full, "drop": ("workerThreadId",)}, ["orphan_running_task"]),
+                ("no group", {**full, "drop": ("groupId",)}, ["orphan_running_task"]),
+                ("other group", {**full, "groupId": "g-other"}, ["orphan_running_task"]),
+                ("own group scope", {**full, "groupScopeId": self.scope}, []),
+                ("other group scope", {**full, "groupScopeId": "s-other"}, ["orphan_running_task"]),
+                ("legacy without a Worker", {"request": req, "drop": ("workerThreadId",)}, ["orphan_running_task"]),
                 ("partial", {"request": req, "priorBoundRun": "R1"}, ["orphan_receipt_uncertain"]),
                 ("partial mismatch", {"request": req, "priorBoundRun": "R0"}, ["orphan_running_task"]),
                 ("legacy", {"request": req}, []),
@@ -2090,15 +2097,110 @@ class ReconcileSuiteTest(unittest.TestCase):
                         path = self._receipt(req, **fields)
                         found = self._diagnosed(capture)
                     else:
-                        pages = iter((lambda: None, lambda: self._receipt(req, **fields)))
+                        arrived = []
                         def scanned(*args):
-                            next(pages)()
+                            arrived.append(self._receipt(req, **fields))
                             return scan_receipts(*args)
-                        with mock.patch.object(drift, "_scan_group_sidecars_failsoft", side_effect=scanned):
+                        with mock.patch.object(drift, "_scan_task_event_sidecars_failsoft", side_effect=scanned):
                             found = self._diagnosed(capture)
-                        self.assertIsNone(next(pages, None))
+                        path, = arrived
                     path.unlink()
                     self.assertEqual(found, expected)
+
+    def test_the_last_look_opens_only_the_event_receipts_of_its_task(self):
+        """C8: the files of other tasks and other kinds cost nothing in the second scan."""
+        req, _ = self._launch_task()
+        capture = self._capture()
+        event = {"request": req, "priorRequest": req, "priorBoundRun": "R1", "priorReceipt": ""}
+        folder = group_store.ensure_private_dir(group_store.receipts_dir(self.repo), create=True)
+        unrelated = [continuation.normal_result_path(self.repo, self.gid, "task-2", req),
+                     continuation.cont_receipt_path(self.repo, self.gid, "task-2", req, "op"),
+                     continuation.pub_receipt_path(self.repo, self.gid, "task-1", "0" * 16),
+                     folder / f"cleanup-{self.gid}-c1.json"]
+        for path in unrelated:
+            path.write_text("{}")
+            path.chmod(0o600)
+        opened, read, scan = [], drift.read_private_json, drift._scan_task_event_sidecars_failsoft
+        def spy(path):
+            opened.append(Path(path).name)
+            return read(path)
+        def look(*args):
+            self.assertLessEqual({path.name for path in unrelated}, set(opened))
+            opened.clear()
+            arrived.append(self._receipt(req, **event))
+            return scan(*args)
+        arrived = []
+        with mock.patch.object(drift, "read_private_json", side_effect=spy), \
+                mock.patch.object(drift, "_scan_task_event_sidecars_failsoft", side_effect=look):
+            self.assertEqual(self._diagnosed(capture), [])
+        self.assertEqual(opened, [arrived[0].name])
+
+    def test_an_answer_from_before_the_gate_run_is_no_orphan_and_hides_no_deadline(self):
+        """C1, C2 and I-39: the Worker has started the run after the answer, so the answer is out of date."""
+        self._launch_task()
+        capture = self._capture(age=110)
+        self.assertEqual(self._diagnosed(capture), ["orphan_running_task"])
+        for name, quiet, wall, expected in (("healthy", 300, 3600, []), ("stalled", 60, 3600, ["test_gate_run_stalled"]),
+                                            ("timed out", 300, 60, ["test_gate_run_timed_out"])):
+            with self.subTest(case=name), mock.patch.object(process_identity, "SYSTEM", Host()):
+                run = self._seed_run(started=-100)
+                seed_gate(self.worker, activeRun={**run, "watch": {
+                    **run["watch"], "quietTimeoutSeconds": quiet, "wallTimeoutSeconds": wall}})
+                found = reconcile.list_candidates(self.repo, group_id=self.gid, thread_observations=[capture])
+                items = found["diagnostics"]
+                self.assertEqual([item["code"] for item in items], expected + ["worker_observation_error"])
+                self.assertEqual((items[-1]["reason"], items[-1]["gateRunId"]), ("observation_predates_gate_run", "gate-1"))
+                self.assertEqual(["notification" in item for item in items], [True] * len(expected) + [False])
+
+    def test_a_damaged_flow_record_hides_nothing_of_its_siblings(self):
+        """C5 and I-31: one broken record is one drift of its own task, in every read-only command."""
+        req, _ = self._launch_task()
+        self._seed_run(started=-900)
+        receipt = self._receipt(req, request=req)
+        with flow_store.transaction(self.repo, self.scope, "task-1", write=False) as rec:
+            whole = {**rec, "task": "task-0", "thread": "W0", "run": "R0"}
+        entry = groups.find_group(self.repo, group_id=self.gid, strict=True)["tasks"]["task-1"]
+        with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as group:
+            group["tasks"]["task-0"] = {**entry, "taskId": "task-0", "workerThreadId": "W0", "worktreePath": None}
+        broken = continuation.cont_receipt_path(self.repo, self.gid, "task-0", "r0", "op")
+        event = {"v": 1, "stage": 1, "task": "task-0", "request": "r0", "head": self.base_sha, "event": "blocked",
+                 "summary": "s", "evidenceRef": "incident"}
+        group_store.atomic_write_json(broken, {"version": 1, "kind": "continuation", "groupId": self.gid,
+                                               "taskId": "task-0", "workerThreadId": "W0", "event": event})
+        for field, detail in (("pendingGroupConvergence", "invalid_pending_group_convergence"),
+                              ("command", "damaged record (AttributeError)"), ("history", "damaged record (TypeError)")):
+            with self.subTest(field=field), mock.patch.object(process_identity, "SYSTEM", Host()):
+                with flow_store.transaction(self.repo, self.scope, "task-0") as rec:
+                    rec.clear()
+                    rec.update({**whole, "worker": None, field: True})
+                listed = reconcile.list_candidates(self.repo, group_id=self.gid)
+                self.assertIn(receipt.name, [row["file"] for row in listed["candidates"]])
+                self.assertIn("test_gate_run_stalled",
+                              [item["code"] for item in listed["diagnostics"] if item["taskId"] == "task-1"])
+                watched, = watchdog.run_watchdog(self.repo)["groupsWithDrift"]
+                board = groups.board(self.repo, group_id=self.gid)["group"]["drift"]
+                for report in (watched, board):
+                    found = {task: result["drifts"] for task, result in report["taskDrifts"].items()}
+                    self.assertIn({"code": "flow_read_error", "detail": detail}, found["task-0"])
+                    self.assertLessEqual({"unconsumed_result_receipt", "test_gate_run_stalled"},
+                                         {item["code"] for item in found["task-1"]})
+
+    def test_a_dispatcher_lists_the_reads_of_an_autonomous_group(self):
+        """C9: the patrol leaves an autonomous group alone, but its own Dispatcher can still diagnose it."""
+        self._launch_task()
+        with mock.patch.dict(os.environ, {"HOME": self.env["HOME"]}):
+            session, _ = group_store.autonomous_group_paths(self.repo, self.gid, "refs/heads/main")
+        session.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        group_store.atomic_write_json(session, {"enabled": True, "groupId": self.gid, "targetRef": "refs/heads/main"})
+        command = ("group", "watchdog", "--list-thread-reads", "--json")
+        patrol = json.loads(self._flow(self.repo, *command).stdout)
+        self.assertEqual((patrol["threadReads"], [row["groupId"] for row in patrol["skippedAutonomousGroups"]]),
+                         ([], [self.gid]))
+        own = json.loads(self._flow(self.repo, *command, "--include-autonomous").stdout)
+        self.assertEqual((own["threadReads"], own["skippedAutonomousGroups"]),
+                         ([{"tool": "t3_thread_read", "args": {"threadId": "W1"}}], []))
+        text = (ROOT / "skills/t3-branch-dispatcher/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("group watchdog --list-thread-reads --include-autonomous --json", text)
 
     def test_unreadable_archived_result_does_not_hide_current_orphan(self):
         """I-41: the slot in the file name tells whether an unreadable file can hold the open report."""
