@@ -1,0 +1,1 @@
+{"file": "plugins/t3-workflow/communication/group_store.py", "reason": "Verify LOCK_RANKS preserves strict global lock hierarchy and rejects all invalid inversions"}

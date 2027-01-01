@@ -1,0 +1,30 @@
+{
+  "id": "fix-rank6-lock-order-reconcile",
+  "name": "fix-rank6-lock-order-reconcile",
+  "title": "Fix rank-6 lock-order violation during reconcile.confirm for Standard delivery receipts",
+  "description": "",
+  "status": "in_progress",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "worker",
+  "assignee": "worker",
+  "createdAt": "2027-01-01",
+  "completedAt": null,
+  "branch": "fix/rank6-lock-order-reconcile",
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [
+    "plugins/t3-workflow/communication/group_store.py",
+    "plugins/t3-workflow/communication/reconcile.py",
+    "plugins/t3-workflow/communication/group_receipts.py"
+  ],
+  "notes": "",
+  "meta": {}
+}
