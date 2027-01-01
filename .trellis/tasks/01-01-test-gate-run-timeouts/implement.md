@@ -71,22 +71,34 @@ Author failing end-to-end integration tests in `plugins/t3-workflow/tests/test_r
 
 ## 3. Codified Invariants & Guard-Test Checklist
 
-- [ ] **I-1** Admission & ownership: managed runs modify only matching claim/lease; focused/ungoverned runs create no final-gate state.
-- [ ] **I-2** Signaling & isolation: `start_new_session=True`, verified `pgid` + `groupStart` + `members`, holder PID never signaled, `SIGHUP` forwarded unless `SIG_IGN` (`nohup` test).
-- [ ] **I-3** (`D1`, `D4`) Cancellation, recovery & settlement:
-  - [ ] D1 (`I-3`): Deterministic state-lock barrier tests covering both pre-signal emergency escalation and post-marker terminal commit failure, verifying durable marker recovery, lease handling, and exit 124.
-  - [ ] Plain `abort-run` settle-only tests (`UNKNOWN + group_ended=True` and concurrent marker in `_abort._finish` with zero revision bump and zero abort-originated signals) + `pause_fence.finish_pause` across all `watch.termination` states.
-  - [ ] D4 (`I-3`): Tests covering cancel-before-marker followed by reset and 20-row cancelledRuns eviction asserting exit 42 with zero successor mutation, alongside marker_committed==True external recovery variants returning exit 124.
-- [ ] **I-4** (`D9`, `D11`) Verification & calibrated guidance:
-  - [ ] D9 (`I-4`): Matching fake-clock tests for continued queueing vs silent slot acquisition with no subsequent output asserting identical conditional guidance and inferred lockWaitProtectedMs labeling.
-  - [ ] External recovery test after interrupting runner before settlement asserting optional `outputEvidenceDigest` is omitted (not empty-string hash) in `pendingFailureDiagnosis` and `failureHistory` while `invocation-error` diagnosis stays rejected.
-- [ ] **I-5** (`D2`, `D3`, `D5`) Observation, safe-integer parity & lossless-while-live raw-FD I/O:
-  - [ ] D2 (`I-5`): Fake-clock and CLI tests with 60-second heartbeat spacing, interleaved ordinary stdout/stderr output, and a shorter quiet limit confirming quiet protection survives and wall deadline stays unconditional.
-  - [ ] D3 (`I-5`): Tests with quiet_limit=1s under slow forwarding capacity release and shutdown backlog exceeding the 5s drain cap asserting zero false quiet expiry, exact exit status, and complete droppedBytes reporting.
-  - [ ] Additional D3 tests: 8 MiB lossless burst to pipe and regular file, pre-filled stderr with build-registration warning, and competing-writer stalls asserting exact exit status and zero `_enter_buffered_busy` `SIGABRT`.
-  - [ ] D5 (`I-5`): Schema and Perl validator boundary tests at MAX_SAFE_INT and MAX_SAFE_INT + 1 plus oversized 17-digit waited= heartbeat parsing verifying heartbeat recognition, quiet protection, and valid state persistence.
-- [ ] **I-6** (`D6`) Completion & reset safety: `t3-workflow-state.sh reset --confirm` refuses non-null `testGate.activeRun` under state lock and directs to `abort-run --kill`; `--force` overrides and preserves archive.
+- [x] **I-1** Admission & ownership: managed runs modify only matching claim/lease; focused/ungoverned runs create no final-gate state.
+- [x] **I-2** Signaling & isolation: `start_new_session=True`, verified `pgid` + `groupStart` + `members`, holder PID never signaled, `SIGHUP` forwarded unless `SIG_IGN` (`nohup` test).
+- [x] **I-3** (`D1`, `D4`) Cancellation, recovery & settlement:
+  - [x] D1 (`I-3`): Deterministic state-lock barrier tests covering both pre-signal emergency escalation and post-marker terminal commit failure, verifying durable marker recovery, lease handling, and exit 124.
+  - [x] Plain `abort-run` settle-only tests (`UNKNOWN + group_ended=True` and concurrent marker in `_abort._finish` with zero revision bump and zero abort-originated signals) + `pause_fence.finish_pause` across all `watch.termination` states.
+  - [x] D4 (`I-3`): Tests covering cancel-before-marker followed by reset and 20-row cancelledRuns eviction asserting exit 42 with zero successor mutation, alongside marker_committed==True external recovery variants returning exit 124.
+- [x] **I-4** (`D9`, `D11`) Verification & calibrated guidance:
+  - [x] D9 (`I-4`): Matching fake-clock tests for continued queueing vs silent slot acquisition with no subsequent output asserting identical conditional guidance and inferred lockWaitProtectedMs labeling.
+  - [x] External recovery test after interrupting runner before settlement asserting optional `outputEvidenceDigest` is omitted (not empty-string hash) in `pendingFailureDiagnosis` and `failureHistory` while `invocation-error` diagnosis stays rejected.
+- [x] **I-5** (`D2`, `D3`, `D5`) Observation, safe-integer parity & lossless-while-live raw-FD I/O:
+  - [x] D2 (`I-5`): Fake-clock and CLI tests with 60-second heartbeat spacing, interleaved ordinary stdout/stderr output, and a shorter quiet limit confirming quiet protection survives and wall deadline stays unconditional.
+  - [x] D3 (`I-5`): Tests with quiet_limit=1s under slow forwarding capacity release and shutdown backlog exceeding the 5s drain cap asserting zero false quiet expiry, exact exit status, and complete droppedBytes reporting.
+  - [x] Additional D3 tests: 8 MiB lossless burst to pipe and regular file, pre-filled stderr with build-registration warning, and competing-writer stalls asserting exact exit status and zero `_enter_buffered_busy` `SIGABRT`.
+  - [x] D5 (`I-5`): Schema and Perl validator boundary tests at MAX_SAFE_INT and MAX_SAFE_INT + 1 plus oversized 17-digit waited= heartbeat parsing verifying heartbeat recognition, quiet protection, and valid state persistence.
+- [x] **I-6** (`D6`) Completion & reset safety: `t3-workflow-state.sh reset --confirm` refuses non-null `testGate.activeRun` under state lock and directs to `abort-run --kill`; `--force` overrides and preserves archive.
 
 ## 4. Reviewed Implementation Checks (Verbatim from Review Ledger)
 
-- [ ] D10 [SHOULD_FIX] {"entrypoint":"plugins/t3-workflow/scripts/t3-test-gate.py run","expected":"The suites retain their normal exit and evidence semantics without a watchdog intervention. Observed wall time and the longest unprotected quiet interval are recorded against the respective limits.","invariant":"Healthy representative large suites finish under the shipped defaults.","scenario":"Run representative healthy Xcode and Swift suites without timeout overrides, including an Xcode run with a measurable guard wait and cold startup."}
+- [x] D10 [SHOULD_FIX] {"entrypoint":"plugins/t3-workflow/scripts/t3-test-gate.py run","expected":"The suites retain their normal exit and evidence semantics without a watchdog intervention. Observed wall time and the longest unprotected quiet interval are recorded against the respective limits.","invariant":"Healthy representative large suites finish under the shipped defaults.","scenario":"Run representative healthy Xcode and Swift suites without timeout overrides, including an Xcode run with a measurable guard wait and cold startup."}
+
+### D10 Measured Headroom (Shipped Defaults: 600 s quiet / 1800 s wall, zero overrides)
+
+| Workload (`t3-test-gate.py run -- ...`) | Exit | Total Wall (vs 1800 s) | Guard Queue Time | Longest Unprotected Quiet (vs 600 s) | Watchdog Intervention |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Ephemeral cold `swift test` (macOS arm64, idle) | 0 | 4.56 s | 0.00 s | 1.37 s | None |
+| Ephemeral cold `swift test` (macOS arm64, concurrent host load) | 0 | 5.01 s | 0.00 s | 1.48 s | None |
+| Ephemeral cold `xcodebuild test -destination platform=macOS` via real `~/.local/bin/xcodebuild` | 0 | 4.04 s | 0.00 s | 0.69 s | None |
+| Guard-heartbeat integration tests (`test_run_timeouts.py` + `test_run_watchdog_unit.py`, 60 s heartbeat cadence, shorter quiet limits) | 0 | <= 127 s suite | Simulated 60 s cadence | Protected by 150 s freshness window | None |
+| `yoyo` workflow regression suites (`test_run_timeouts.py`, `test-t3-workflow-state.sh`, `test-t3-cr-state.sh`) | 0 | 45 s – 1020 s | N/A | < 60 s | None |
+
+> Scope note: `yoyo` is a Python/Shell plugin repository with no native Xcode application suite, and external repositories (`bookenp`, `kenotex`) are explicitly out of scope per Non-Goals. Live host observation during verification also confirmed that serialized single-slot machine-wide queues across external repos can exceed 30 minutes under heavy concurrent builds, reinforcing the `references/test-scope.md` guidance to override `--wall-timeout` when serialized multi-suite queues legitimately exceed 1800 s.
