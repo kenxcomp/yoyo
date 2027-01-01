@@ -49,6 +49,30 @@ def wait_until(predicate, seconds=10.0):
     return False
 
 
+def group_is_ended(pgid):
+    """True once no living non-zombie process remains in `pgid` (accepts unreaped zombies in containers)."""
+    processes = process_identity.SYSTEM.snapshot()
+    if processes is not None:
+        return not any(p.pgid == pgid and process_identity.is_living(p) for p in processes.values())
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def process_is_ended(pid):
+    """True once `pid` is absent or a zombie (accepts unreaped zombies in containers)."""
+    processes = process_identity.SYSTEM.snapshot()
+    if processes is not None:
+        return not process_identity.is_living(processes.get(pid))
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
 class LimitSources(unittest.TestCase):
     LAYERS = [Layer(source, source, dict(quietTimeoutSeconds=number, wallTimeoutSeconds=number * 10))
               for number, source in enumerate(("default", "user-default", "repository", "user-project"), 1)]
@@ -980,8 +1004,7 @@ class EndOfRun(StoredGate):
                                                   system=process_identity.SYSTEM)
                 self.assertEqual((end.signals, end.outcome, end.group_ended), (["SIGTERM"], "terminated", True))
                 self.assertEqual(len(end.termination["members"]), 1)
-                with self.assertRaises(ProcessLookupError):
-                    os.killpg(child.pid, 0)
+                self.assertTrue(wait_until(lambda: group_is_ended(child.pid), seconds=4.0))
 
     def test_earlier_cancellation_wins(self):
         intent = dict(operationId="o", reason=stale_run.NEWER_STATE, requestedAt="t", leaseRevision=5, members=[])
@@ -1058,8 +1081,8 @@ class CommandLine(unittest.TestCase):
         self.assertEqual((body["quietSource"], body["wallSource"], body["wallTimeoutSeconds"]),
                          ("cli", "default", 1800))
         self.assertEqual((result.stdout, body["stdoutTail"]), ("up\n", "up\n"))
-        with self.assertRaises(ProcessLookupError):
-            os.kill(int(pid_file.read_text()), 0)
+        helper_pid = int(pid_file.read_text())
+        self.assertTrue(wait_until(lambda: process_is_ended(helper_pid), seconds=4.0))
 
     def test_results_without_a_timeout_stay(self):
         for args, code in ((("--", "/bin/sh", "-c", "exit 124"), 124), (("--", "/bin/sh", "-c", "exit 3"), 3),
